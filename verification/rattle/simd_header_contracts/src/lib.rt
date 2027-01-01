@@ -522,3 +522,116 @@ pub fn avx512_header_index_refill_base(p: usize, he: usize) -> usize
     }
 }
 
+/// Models `marbhttp-header/src/simd.rs::load16_sse2` 16-byte SIMD vector load safety:
+/// given `off + 16 <= len`, the load `[off..off+16)` is strictly in bounds.
+#[total]
+pub fn sse2_load16_in_bounds(off: usize, len: usize) -> bool
+    requires { off ≤ len }
+    ensures { result ≡ true ↔ off + 16 ≤ len }
+    ensures { result ≡ false ↔ len - off < 16 }
+{
+    len - off >= 16
+}
+
+/// Models `marbhttp-header/src/simd.rs::path_scan` AVX2 32-byte chunk stride selection:
+/// returns `32` if `len - pos >= 32`, `16` if `len - pos >= 16`, else `0` (scalar tail).
+#[total]
+pub fn avx2_path_scan_stride(pos: usize, len: usize) -> usize
+    requires { pos ≤ len }
+    ensures { len - pos ≥ 32 → (result ≡ 32) × (pos + 32 ≤ len) }
+    ensures { 16 ≤ len - pos → len - pos < 32 → (result ≡ 16) × (pos + 16 ≤ len) }
+    ensures { len - pos < 16 → result ≡ 0 }
+{
+    let rem = len - pos;
+    if rem >= 32 {
+        32
+    } else if rem >= 16 {
+        16
+    } else {
+        0
+    }
+}
+
+/// Models `marbhttp-header/src/simd.rs::find_colon_or_eol_swar_slice` 8-byte SWAR hit position:
+/// given `off + 8 <= len` and trailing-zero lane index `lane < 8`, `off + lane < len`.
+#[total]
+pub fn swar_hit_offset_in_bounds(off: usize, lane: usize, len: usize) -> usize
+    requires { off + 8 ≤ len }
+    requires { lane < 8 }
+    ensures { result ≡ off + lane }
+    ensures { result < len }
+{
+    off + lane
+}
+
+/// Models `marbhttp-header/src/simd.rs::uninit_headers_from_raw` initialized prefix length:
+/// clamps reported initialized count to buffer capacity `cap`.
+#[total]
+pub fn simd_init_headers_count(written: usize, cap: usize) -> usize
+    ensures { result ≤ cap }
+    ensures { result ≤ written }
+    ensures { written ≤ cap → result ≡ written }
+    ensures { cap < written → result ≡ cap }
+{
+    if written <= cap {
+        written
+    } else {
+        cap
+    }
+}
+
+/// Models `marbhttp-header/src/simd.rs::TCHAR_A_NO_US` underscore-rejection refinement:
+/// returns `true` iff byte is `0x5f` (`'_'`), which strict mode rejects in header names.
+#[total]
+pub fn simd_is_underscore_byte(b: u8) -> bool
+    ensures { b ≡ 95 → result ≡ true }
+    ensures { b ≢ 95 → result ≡ false }
+{
+    b == 95
+}
+
+/// Models `marbhttp-header/src/simd.rs::PCHAR_LO_T` nibble split:
+/// splits byte `b` into low nibble `b % 16` (`< 16`) and high nibble `b / 16` (`< 16`).
+#[total]
+pub fn simd_nibble_lut_indices(b: u8) -> (u8, u8)
+    ensures { result.0 < 16 }
+    ensures { result.1 < 16 }
+    ensures { result.1 * 16 + result.0 ≡ b }
+{
+    (b & 15, b >> 4)
+}
+
+/// Models `marbhttp-header/src/simd.rs::HOST_LO_T` dual-load overlap window for 32-byte AVX2 tail:
+/// given `32 <= len` and `pos <= len`, returns `min(pos, len - 32)` with `result + 32 <= len`.
+#[total]
+pub fn avx2_clamped_tail_base(pos: usize, len: usize) -> usize
+    requires { 32 ≤ len }
+    requires { pos ≤ len }
+    ensures { result + 32 ≤ len }
+    ensures { result ≤ pos }
+    ensures { pos - result ≤ 32 }
+{
+    let max_base = len - 32;
+    if pos <= max_base {
+        pos
+    } else {
+        max_base
+    }
+}
+
+/// Models `marbhttp-header/src/simd.rs::InitBuf` remaining writable capacity check:
+/// given `len <= cap`, returns `Some(len + add)` iff `add <= cap - len`.
+#[total]
+pub fn init_buf_reserve_step(len: usize, add: usize, cap: usize) -> Option<usize>
+    requires { len ≤ cap }
+    ensures { add > cap - len → result ≡ None }
+    ensures { add ≤ cap - len → result ≡ Some (len + add) }
+{
+    if add > cap - len {
+        None
+    } else {
+        Some(len + add)
+    }
+}
+
+

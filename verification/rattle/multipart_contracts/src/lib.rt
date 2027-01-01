@@ -969,3 +969,128 @@ pub fn multipart_effective_max_boundary_len(configured_max: usize) -> usize
     }
 }
 
+/// Models `marbhttp-body/src/multipart.rs::MAX_DELIM_LEN` RFC 2046 delimiter buffer bound:
+/// `\r\n--` (4 bytes) + `boundary_len` (`<= 70`) fits within `74` bytes.
+#[total]
+pub fn multipart_delim_buf_len(boundary_len: usize) -> Option<usize>
+    ensures { boundary_len ≡ 0 → result ≡ None }
+    ensures { 70 < boundary_len → result ≡ None }
+    ensures { 1 ≤ boundary_len → boundary_len ≤ 70 → result ≡ Some (boundary_len + 4) }
+{
+    if boundary_len == 0 || boundary_len > 70 {
+        None
+    } else {
+        Some(boundary_len + 4)
+    }
+}
+
+/// Models `marbhttp-body/src/multipart.rs::is_bchar` RFC 2046 boundary character check:
+/// allows ASCII alphanumeric, space (`0x20`), or `'()+_,-./:=?`.
+#[total]
+pub fn multipart_is_bchar_byte(b: u8) -> bool
+    ensures { 48 ≤ b → b ≤ 57 → result ≡ true }
+    ensures { 65 ≤ b → b ≤ 90 → result ≡ true }
+    ensures { 97 ≤ b → b ≤ 122 → result ≡ true }
+    ensures { b < 32 → result ≡ false }
+    ensures { 123 ≤ b → result ≡ false }
+{
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 32
+        || b == 39
+        || b == 40
+        || b == 41
+        || b == 43
+        || b == 44
+        || b == 45
+        || b == 46
+        || b == 47
+        || b == 58
+        || b == 61
+        || b == 63
+        || b == 95
+}
+
+/// Models `marbhttp-body-secure/src/multipart.rs::SecureMultipartConfig::check_header`:
+/// enforces maximum header name length and optional strict underscore prohibition.
+#[total]
+pub fn secure_multipart_header_name_ok(
+    name_len: usize,
+    max_name_len: usize,
+    has_underscore: bool,
+    strict_no_underscores: bool,
+) -> bool
+    ensures { name_len ≡ 0 → result ≡ false }
+    ensures { max_name_len < name_len → result ≡ false }
+    ensures { strict_no_underscores ≡ true → has_underscore ≡ true → result ≡ false }
+{
+    name_len >= 1 && name_len <= max_name_len && !(strict_no_underscores && has_underscore)
+}
+
+/// Models `marbhttp-body-secure/src/multipart.rs::SecureMultipartEncodePolicy::check_body`:
+/// enforces cumulative part body budget `part_used + chunk <= part_max` and `total_used + chunk <= total_max`.
+#[total]
+pub fn secure_multipart_body_budget_ok(
+    part_used: u64,
+    total_used: u64,
+    chunk: u64,
+    part_max: u64,
+    total_max: u64,
+) -> Option<(u64, u64)>
+    requires { part_used ≤ part_max }
+    requires { total_used ≤ total_max }
+    ensures { chunk > part_max - part_used → result ≡ None }
+    ensures { chunk > total_max - total_used → result ≡ None }
+    ensures { chunk ≤ part_max - part_used → chunk ≤ total_max - total_used → result ≡ Some (part_used + chunk, total_used + chunk) }
+{
+    if chunk > part_max - part_used || chunk > total_max - total_used {
+        None
+    } else {
+        Some((part_used + chunk, total_used + chunk))
+    }
+}
+
+/// Models `marbhttp-body/src/multipart.rs::MAX_TRANSPORT_PAD` RFC 2046 transport padding cap (`<= max_pad`).
+#[total]
+pub fn multipart_transport_pad_admit(pad_len: usize, max_pad: usize) -> bool
+    ensures { pad_len ≤ max_pad → result ≡ true }
+    ensures { max_pad < pad_len → result ≡ false }
+{
+    pad_len <= max_pad
+}
+
+/// Models `marbhttp-header-secure/src/content_disposition.rs::is_encode_ctl`:
+/// rejects CR (`13`), LF (`10`), NUL (`0`), and DEL (`127`) during Content-Disposition encoding.
+#[total]
+pub fn disposition_is_encode_ctl_byte(b: u8) -> bool
+    ensures { b < 32 → result ≡ true }
+    ensures { b ≡ 127 → result ≡ true }
+    ensures { 32 ≤ b → b ≤ 126 → result ≡ false }
+{
+    b < 32 || b == 127
+}
+
+/// Models `marbhttp-body/src/multipart.rs::is_safe_q` quoted-string safe byte predicate:
+/// rejects control bytes, `"` (`34`), and `\` (`92`).
+#[total]
+pub fn multipart_is_safe_quoted_byte(b: u8) -> bool
+    ensures { b < 32 → result ≡ false }
+    ensures { 127 ≤ b → result ≡ false }
+    ensures { b ≡ 34 → result ≡ false }
+    ensures { b ≡ 92 → result ≡ false }
+{
+    b >= 32 && b <= 126 && b != 34 && b != 92
+}
+
+/// Models `marbhttp-body/src/multipart.rs::MAX_INLINE_FIELD_RULES`:
+/// returns `true` when `rule_count <= 8` fits in the inline rule slot table.
+#[total]
+pub fn multipart_field_rules_inline_fit(rule_count: usize) -> bool
+    ensures { rule_count ≤ 8 → result ≡ true }
+    ensures { 8 < rule_count → result ≡ false }
+{
+    rule_count <= 8
+}
+
+

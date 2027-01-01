@@ -186,3 +186,153 @@ pub fn content_length_within_limit(cl: u64, max_body: u64) -> bool
     cl <= max_body
 }
 
+/// Models `marbhttp-header-secure/src/types.rs::ConnectionSignals::persists`:
+/// HTTP/1.1 persists unless `close` is set; HTTP/1.0 persists only if `keep_alive && !close`.
+#[total]
+pub fn connection_signals_persists(is_http11: bool, has_close: bool, has_keep_alive: bool) -> bool
+    ensures { has_close ≡ true → result ≡ false }
+    ensures { is_http11 ≡ true → has_close ≡ false → result ≡ true }
+    ensures { is_http11 ≡ false → has_close ≡ false → has_keep_alive ≡ true → result ≡ true }
+    ensures { is_http11 ≡ false → has_keep_alive ≡ false → result ≡ false }
+{
+    if has_close {
+        false
+    } else if is_http11 {
+        true
+    } else {
+        has_keep_alive
+    }
+}
+
+/// Models `marbhttp-header-secure/src/types.rs::is_no_body_response`:
+/// HEAD requests, `1xx`/`204`/`304` statuses, and `2xx` CONNECT responses carry no body.
+#[total]
+pub fn is_no_body_response_complete(is_head: bool, is_connect: bool, status: u16) -> bool
+    requires { 100 ≤ status }
+    requires { status ≤ 599 }
+    ensures { is_head ≡ true → result ≡ true }
+    ensures { status < 200 → result ≡ true }
+    ensures { status ≡ 204 → result ≡ true }
+    ensures { status ≡ 304 → result ≡ true }
+    ensures { is_connect ≡ true → 200 ≤ status → status < 300 → result ≡ true }
+{
+    is_head || is_no_body_status(status) || is_connect_2xx_response(is_connect, status)
+}
+
+/// Models `marbhttp-header-secure/src/http1_encode.rs::hdr_wire_step`:
+/// computes exact wire length `name_len + 2 + val_len + 2` (`": "` + `"\r\n"`) if it fits in `rem`.
+#[total]
+pub fn http1_header_wire_len_checked(name_len: usize, val_len: usize, rem: usize) -> Option<usize>
+    requires { name_len ≤ 65536 }
+    requires { val_len ≤ 1048576 }
+    ensures { name_len + val_len + 4 > rem → result ≡ None }
+    ensures { name_len + val_len + 4 ≤ rem → result ≡ Some (name_len + val_len + 4) }
+{
+    let need = name_len + val_len + 4;
+    if need > rem {
+        None
+    } else {
+        Some(need)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/http1_encode.rs::http1_status_prefix_version`:
+/// HTTP/1.1 status line prefix `"HTTP/1.1 XXX "` is always 13 bytes plus reason length plus `"\r\n"` (2 bytes).
+#[total]
+pub fn http1_status_line_wire_len(reason_len: usize, cap: usize) -> Option<usize>
+    requires { reason_len ≤ 65536 }
+    ensures { reason_len + 15 > cap → result ≡ None }
+    ensures { reason_len + 15 ≤ cap → result ≡ Some (reason_len + 15) }
+{
+    let need = reason_len + 15;
+    if need > cap {
+        None
+    } else {
+        Some(need)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/http1_encode.rs::http1_req_version_bytes`:
+/// request line `"METHOD TARGET HTTP/1.1\r\n"` requires `method_len + 1 + target_len + 11` bytes.
+#[total]
+pub fn http1_request_line_wire_len(method_len: usize, target_len: usize, cap: usize) -> Option<usize>
+    requires { 1 ≤ method_len }
+    requires { method_len ≤ 64 }
+    requires { 1 ≤ target_len }
+    requires { target_len ≤ 65536 }
+    ensures { method_len + target_len + 12 > cap → result ≡ None }
+    ensures { method_len + target_len + 12 ≤ cap → result ≡ Some (method_len + target_len + 12) }
+{
+    let need = method_len + target_len + 12;
+    if need > cap {
+        None
+    } else {
+        Some(need)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/validate.rs::FusedScan` CL+TE bitmask conflict check:
+/// `FL_CL = 4`, `FL_TE_CHUNKED = 8`; both set simultaneously (`(flags & 12) == 12`) is forbidden.
+#[total]
+pub fn fused_scan_cl_te_conflict(flags: u8) -> bool
+    ensures { (flags ≡ 12) → result ≡ true }
+    ensures { (flags ≡ 0) → result ≡ false }
+    ensures { (flags ≡ 4) → result ≡ false }
+    ensures { (flags ≡ 8) → result ≡ false }
+{
+    (flags & 12) == 12
+}
+
+/// Models `marbhttp-header-secure/src/validate.rs::FusedScan` Host header requirement:
+/// HTTP/1.1 requires `has_host == true` (bit `16`), whereas HTTP/1.0 allows missing Host.
+#[total]
+pub fn fused_scan_host_requirement_ok(is_http11: bool, has_host: bool) -> bool
+    ensures { is_http11 ≡ false → result ≡ true }
+    ensures { is_http11 ≡ true → has_host ≡ true → result ≡ true }
+    ensures { is_http11 ≡ true → has_host ≡ false → result ≡ false }
+{
+    !is_http11 || has_host
+}
+
+/// Models `marbhttp-header-secure/src/http1_encode.rs::finish_req_checks`:
+/// rejects `CONNECT` requests that carry a `Content-Length` or `Transfer-Encoding` header.
+#[total]
+pub fn http1_encode_connect_body_ok(is_connect: bool, has_cl: bool, has_te: bool) -> bool
+    ensures { is_connect ≡ false → result ≡ true }
+    ensures { is_connect ≡ true → has_cl ≡ true → result ≡ false }
+    ensures { is_connect ≡ true → has_te ≡ true → result ≡ false }
+    ensures { is_connect ≡ true → has_cl ≡ false → has_te ≡ false → result ≡ true }
+{
+    !is_connect || (!has_cl && !has_te)
+}
+
+/// Models `marbhttp-header-secure/src/http1_encode.rs::canonical_reason`:
+/// validates HTTP status code classes (`1xx`..`5xx`) and maps to `status / 100` in `1..=5`.
+#[total]
+pub fn http1_status_class(status: u16) -> Option<u8>
+    ensures { status < 100 → result ≡ None }
+    ensures { 600 ≤ status → result ≡ None }
+    ensures { 100 ≤ status → status < 200 → result ≡ Some 1 }
+    ensures { 200 ≤ status → status < 300 → result ≡ Some 2 }
+    ensures { 300 ≤ status → status < 400 → result ≡ Some 3 }
+    ensures { 400 ≤ status → status < 500 → result ≡ Some 4 }
+    ensures { 500 ≤ status → status ≤ 599 → result ≡ Some 5 }
+{
+    if status < 100 || status > 599 {
+        None
+    } else {
+        Some((status / 100) as u8)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/head.rs::with_version` HTTP/1.x minor version validation:
+/// only minor versions `0` (HTTP/1.0) and `1` (HTTP/1.1) are valid HTTP/1.x wire versions.
+#[total]
+pub fn http1_minor_version_valid(minor: u8) -> bool
+    ensures { minor ≤ 1 → result ≡ true }
+    ensures { 1 < minor → result ≡ false }
+{
+    minor <= 1
+}
+
+

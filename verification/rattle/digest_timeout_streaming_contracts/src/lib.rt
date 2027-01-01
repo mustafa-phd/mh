@@ -191,3 +191,143 @@ pub fn constant_time_eq_slice(a: &[u8], b: &[u8]) -> bool
     diff == 0
 }
 
+/// Models `marbhttp-body-secure/src/digest.rs::decode_fixed_digest` SHA-256 / SHA-512 expected byte lengths:
+/// algorithm `0 = sha-256` (32 bytes), `1 = sha-512` (64 bytes).
+#[total]
+pub fn digest_expected_raw_len(alg_id: u8) -> Option<usize>
+    ensures { alg_id ≡ 0 → result ≡ Some 32 }
+    ensures { alg_id ≡ 1 → result ≡ Some 64 }
+    ensures { 1 < alg_id → result ≡ None }
+{
+    if alg_id == 0 {
+        Some(32)
+    } else if alg_id == 1 {
+        Some(64)
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-body-secure/src/digest.rs::decode_fixed_digest` base64-encoded wire length:
+/// `sha-256` (32B) encodes to 44 chars, `sha-512` (64B) encodes to 88 chars.
+#[total]
+pub fn digest_expected_b64_len(alg_id: u8) -> Option<usize>
+    ensures { alg_id ≡ 0 → result ≡ Some 44 }
+    ensures { alg_id ≡ 1 → result ≡ Some 88 }
+    ensures { 1 < alg_id → result ≡ None }
+{
+    if alg_id == 0 {
+        Some(44)
+    } else if alg_id == 1 {
+        Some(88)
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-body-secure/src/timeout.rs::exceeds_duration` monotonic deadline check:
+/// returns `true` iff `now_ms >= start_ms` and `now_ms - start_ms > limit_ms`.
+#[total]
+pub fn timeout_elapsed_exceeds_ms(start_ms: u64, now_ms: u64, limit_ms: u64) -> bool
+    requires { start_ms ≤ now_ms }
+    ensures { now_ms - start_ms > limit_ms → result ≡ true }
+    ensures { now_ms - start_ms ≤ limit_ms → result ≡ false }
+{
+    now_ms - start_ms > limit_ms
+}
+
+/// Models `marbhttp-body-secure/src/timeout.rs::check_deadlines` combined total + idle timeout gate:
+/// returns `0 = Ok`, `1 = TotalTimeout`, `2 = IdleTimeout`.
+#[total]
+pub fn timeout_check_total_and_idle(total_elapsed_ms: u64, max_total_ms: u64, idle_elapsed_ms: u64, max_idle_ms: u64) -> u8
+    ensures { total_elapsed_ms > max_total_ms → result ≡ 1 }
+    ensures { total_elapsed_ms ≤ max_total_ms → idle_elapsed_ms > max_idle_ms → result ≡ 2 }
+    ensures { total_elapsed_ms ≤ max_total_ms → idle_elapsed_ms ≤ max_idle_ms → result ≡ 0 }
+{
+    if total_elapsed_ms > max_total_ms {
+        1
+    } else if idle_elapsed_ms > max_idle_ms {
+        2
+    } else {
+        0
+    }
+}
+
+/// Models `marbhttp-body/src/sse.rs::has_cr_lf_or_nul` single-byte SSE field injection guard:
+/// rejects NUL (`0x00`), LF (`0x0a`), and CR (`0x0d`).
+#[total]
+pub fn sse_is_forbidden_line_byte(b: u8) -> bool
+    ensures { b ≡ 0 → result ≡ true }
+    ensures { b ≡ 10 → result ≡ true }
+    ensures { b ≡ 13 → result ≡ true }
+    ensures { b ≢ 0 → b ≢ 10 → b ≢ 13 → result ≡ false }
+{
+    b == 0 || b == 10 || b == 13
+}
+
+/// Models `marbhttp-body/src/sse.rs::SseDecoder::charge_stream` per-event field-count admission.
+#[total]
+pub fn sse_event_field_count_admit(fields: usize, max_fields: usize) -> Option<usize>
+    requires { fields ≤ max_fields }
+    ensures { fields ≡ max_fields → result ≡ None }
+    ensures { fields < max_fields → result ≡ Some (fields + 1) }
+{
+    if fields >= max_fields {
+        None
+    } else {
+        Some(fields + 1)
+    }
+}
+
+/// Models `marbhttp-body/src/sse.rs::SseDecoder::charge_stream` per-event byte budget admission.
+#[total]
+pub fn sse_event_bytes_admit(used: usize, add: usize, max_event_bytes: usize) -> Option<usize>
+    requires { used ≤ max_event_bytes }
+    ensures { add > max_event_bytes - used → result ≡ None }
+    ensures { add ≤ max_event_bytes - used → result ≡ Some (used + add) }
+{
+    if add > max_event_bytes - used {
+        None
+    } else {
+        Some(used + add)
+    }
+}
+
+/// Models `marbhttp-body/src/ndjson.rs::NdjsonDecoder` line-length admission against `max_line_bytes`.
+#[total]
+pub fn ndjson_line_len_admit(line_len: usize, max_line_bytes: usize) -> bool
+    ensures { line_len ≤ max_line_bytes → result ≡ true }
+    ensures { max_line_bytes < line_len → result ≡ false }
+{
+    line_len <= max_line_bytes
+}
+
+/// Models `marbhttp-body/src/ndjson.rs::RS` RFC 7464 JSON Text Sequence record separator (`0x1e`).
+#[total]
+pub fn ndjson_is_record_separator(b: u8) -> bool
+    ensures { b ≡ 30 → result ≡ true }
+    ensures { b ≢ 30 → result ≡ false }
+{
+    b == 30
+}
+
+/// Models `marbhttp-body/src/form.rs::is_form_safe` application/x-www-form-urlencoded unescaped byte predicate
+/// (`0-9`, `A-Z`, `a-z`, `*`, `-`, `.`, `_`).
+#[total]
+pub fn is_form_urlencoded_safe_byte(b: u8) -> bool
+    ensures { 48 ≤ b → b ≤ 57 → result ≡ true }
+    ensures { 65 ≤ b → b ≤ 90 → result ≡ true }
+    ensures { 97 ≤ b → b ≤ 122 → result ≡ true }
+    ensures { b < 42 → result ≡ false }
+    ensures { 122 < b → result ≡ false }
+{
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 42
+        || b == 45
+        || b == 46
+        || b == 95
+}
+
+

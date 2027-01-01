@@ -1454,4 +1454,136 @@ pub fn qpack_entry_fits_capacity(name_len: usize, val_len: usize, max_table_cap:
     }
 }
 
+/// Models RFC 7541 Appendix A HPACK static table entry count (`61`) for `marbhttp-h2/src/hpack/table.rs::materialize_static`:
+/// returns `true` iff `1 <= idx <= 61` (exact static range, disjoint from dynamic indices `>= 62`).
+#[total]
+pub fn hpack_is_static_table_slot(idx: usize) -> bool
+    ensures { 1 ≤ idx → idx ≤ 61 → result ≡ true }
+    ensures { idx ≡ 0 → result ≡ false }
+    ensures { 61 < idx → result ≡ false }
+{
+    idx >= 1 && idx <= 61
+}
+
+/// Models RFC 7541 §2.3.3 HPACK dynamic table index conversion (`idx >= 62 => dyn_idx = idx - 62 < dyn_len`),
+/// matching `marbhttp-h2/src/hpack/table.rs::DynamicTable`.
+#[total]
+pub fn hpack_dynamic_index_to_offset(idx: usize, dyn_len: usize) -> Option<usize>
+    ensures { idx < 62 → result ≡ None }
+    ensures { 62 ≤ idx → idx - 62 < dyn_len → result ≡ Some (idx - 62) }
+    ensures { 62 ≤ idx → dyn_len ≤ idx - 62 → result ≡ None }
+{
+    if idx < 62 || idx - 62 >= dyn_len {
+        None
+    } else {
+        Some(idx - 62)
+    }
+}
+
+/// Models `marbhttp-h2/src/hpack/decode.rs::BLOCK_WIRE_MAX` HPACK block wire length admission.
+#[total]
+pub fn hpack_block_wire_within_cap(wire_len: usize, max_wire: usize) -> bool
+    ensures { wire_len ≤ max_wire → result ≡ true }
+    ensures { max_wire < wire_len → result ≡ false }
+{
+    wire_len <= max_wire
+}
+
+/// Models `marbhttp-h2/src/hpack/decode.rs::TAIL_CACHE_SLOTS` power-of-two tail cache slot mask (`sig % slots < slots`).
+#[total]
+pub fn hpack_tail_cache_slot(sig: usize, slots: usize) -> usize
+    requires { 1 ≤ slots }
+    ensures { result < slots }
+{
+    sig % slots
+}
+
+/// Models `marbhttp-h2/src/hpack/encode.rs::SENSITIVE_STATIC_MASK` never-indexed policy decision:
+/// if a field is marked sensitive, encoder must emit never-indexed representation (`2`), else indexed/incremental (`1` or `0`).
+#[total]
+pub fn hpack_encode_index_mode(is_sensitive: bool, allow_insert: bool) -> u8
+    ensures { is_sensitive ≡ true → result ≡ 2 }
+    ensures { is_sensitive ≡ false → allow_insert ≡ true → result ≡ 1 }
+    ensures { is_sensitive ≡ false → allow_insert ≡ false → result ≡ 0 }
+{
+    if is_sensitive {
+        2
+    } else if allow_insert {
+        1
+    } else {
+        0
+    }
+}
+
+/// Models RFC 7541 §5.2 Huffman padding-bit count (`0..=7`) from accumulated bit length `total_bits`:
+/// returns `(8 - (total_bits % 8)) % 8`.
+#[total]
+pub fn huffman_padding_bit_count(total_bits: usize) -> usize
+    ensures { result < 8 }
+    ensures { (total_bits % 8) ≡ 0 → result ≡ 0 }
+{
+    let rem = total_bits % 8;
+    if rem == 0 {
+        0
+    } else {
+        8 - rem
+    }
+}
+
+/// Models RFC 7541 Appendix B HPACK/QPACK Huffman code bit-length bounds (`5..=30` bits for symbols 0..=255),
+/// matching `marbhttp-header-secure/src/huffman.rs::huffman_decode`.
+#[total]
+pub fn huffman_symbol_bit_len_valid(bits: u8) -> bool
+    ensures { 5 ≤ bits → bits ≤ 30 → result ≡ true }
+    ensures { bits < 5 → result ≡ false }
+    ensures { 30 < bits → result ≡ false }
+{
+    bits >= 5 && bits <= 30
+}
+
+/// Models `marbhttp-h3/src/qpack_enc.rs::MAX_TRACKED_SECTIONS_PER_STREAM` per-stream tracked QPACK section cap.
+#[total]
+pub fn qpack_tracked_sections_admit(tracked: usize, max_tracked: usize) -> Option<usize>
+    requires { tracked ≤ max_tracked }
+    ensures { tracked ≡ max_tracked → result ≡ None }
+    ensures { tracked < max_tracked → result ≡ Some (tracked + 1) }
+{
+    if tracked >= max_tracked {
+        None
+    } else {
+        Some(tracked + 1)
+    }
+}
+
+/// Models RFC 9204 §4.5.1 QPACK Required Insert Count (`RIC`) wire-encoding modulo wrap bound:
+/// `max_entries = max_table_cap / 32`, `wire_ric = (ric % (2 * max_entries)) + 1` when `ric > 0`.
+#[total]
+pub fn qpack_encode_ric_wire(ric: u64, max_entries: u64) -> Option<u64>
+    ensures { ric ≡ 0 → result ≡ Some 0 }
+    ensures { 0 < ric → max_entries ≡ 0 → result ≡ None }
+{
+    if ric == 0 {
+        Some(0)
+    } else if max_entries == 0 || max_entries > 4_611_686_018_427_387_903 {
+        None
+    } else {
+        Some((ric % (2 * max_entries)) + 1)
+    }
+}
+
+/// Models `marbhttp-h3/src/qpack.rs::REF_COUNT_MASK` QPACK dynamic entry reference increment without overflow.
+#[total]
+pub fn qpack_ref_count_acquire(ref_count: u32, max_refs: u32) -> Option<u32>
+    requires { ref_count ≤ max_refs }
+    ensures { ref_count ≡ max_refs → result ≡ None }
+    ensures { ref_count < max_refs → result ≡ Some (ref_count + 1) }
+{
+    if ref_count >= max_refs {
+        None
+    } else {
+        Some(ref_count + 1)
+    }
+}
+
+
 

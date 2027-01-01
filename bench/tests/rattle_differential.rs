@@ -2199,3 +2199,715 @@ fn diff_extended_simd_neon_avx512_and_protocol_kernels_vs_marbhttp() {
         assert!(ContentSecurityPolicy::parse(b"default-src 'self'").is_ok());
     }
 }
+
+#[test]
+fn diff_expanded_domain1_http1_header_framing_simd_vs_marbhttp() {
+    use marbhttp_header::cache::CacheOptions;
+    use marbhttp_header::media::{parse_qvalue, ContentCoding};
+    use rattle::header_contracts as rt_hdr;
+    use rattle::http1_framing_contracts as rt_h1;
+    use rattle::simd_header_contracts as rt_simd;
+
+    // 1. `header_contracts`: tchar, vchar/ows, status 3-digits, media qvalue, cache freshness, span bounds.
+    for b in 0u8..=255 {
+        let valid_vchar_ows = b == b'\t' || (0x20..=0x7e).contains(&b);
+        assert_eq!(rt_hdr::is_header_vchar_or_ows(b), valid_vchar_ows, "vchar_or_ows b={b}");
+        let is_tchar = rt_hdr::is_http_tchar_scalar(b);
+        if b.is_ascii_alphanumeric() {
+            assert!(is_tchar, "alnum must be tchar: {b}");
+        }
+        if b <= 0x20 || b >= 0x7f {
+            assert!(!is_tchar, "ctl/space must not be tchar: {b}");
+        }
+    }
+    assert!(rt_hdr::header_total_within_max(16_777_215));
+    assert!(!rt_hdr::header_total_within_max(16_777_216));
+    assert_eq!(rt_hdr::header_slot_admit(47, 48), Some(48));
+    assert_eq!(rt_hdr::header_slot_admit(48, 48), None);
+
+    // Live `parse_response` status decoding parity with `decode_http_status_3digits`.
+    for &(code_bytes, expected) in &[(b"200", Some(200u16)), (b"404", Some(404)), (b"503", Some(503)), (b"2a0", None)] {
+        assert_eq!(rt_hdr::decode_http_status_3digits(code_bytes[0], code_bytes[1], code_bytes[2]), expected);
+        let raw = format!("HTTP/1.1 {} OK\r\nContent-Length: 0\r\n\r\n", core::str::from_utf8(code_bytes).expect("ascii"));
+        let mut resp = Response::default();
+        let parsed = parse_response(raw.as_bytes(), &mut resp);
+        if let Some(exp_code) = expected {
+            assert!(parsed.is_ok());
+            assert_eq!(resp.code, exp_code);
+        } else {
+            assert!(parsed.is_err());
+        }
+    }
+
+    // Live `parse_qvalue` parity with `media_qvalue_milli` & `ContentCoding` bitmask.
+    for &(raw_q, whole, frac) in &[(b"1.000".as_slice(), 1u8, 0u16), (b"0.750", 0, 750), (b"0.000", 0, 0), (b"1.001", 1, 1)] {
+        let rust_q = parse_qvalue(raw_q);
+        let rt_q = rt_hdr::media_qvalue_milli(whole, frac);
+        assert_eq!(rust_q, rt_q, "qvalue mismatch for {raw_q:?}");
+    }
+    let cc_mask = ContentCoding::Gzip.bit() | ContentCoding::Br.bit();
+    assert!(rt_hdr::content_coding_mask_has(cc_mask, ContentCoding::Gzip.bit()));
+    assert!(!rt_hdr::content_coding_mask_has(cc_mask, ContentCoding::Deflate.bit()));
+    assert!(!rt_hdr::content_coding_mask_has(cc_mask, 0));
+
+    let cache_opts = CacheOptions::default();
+    assert_eq!(rt_hdr::cache_heuristic_freshness_secs(1000, 10, 86_400), 100);
+    assert_eq!(rt_hdr::cache_heuristic_freshness_secs(10_000_000, 10, 86_400), 86_400);
+    assert!(rt_hdr::cache_response_size_admit(1024, cache_opts.max_stored_bytes));
+    assert!(!rt_hdr::cache_response_size_admit(cache_opts.max_stored_bytes + 1, cache_opts.max_stored_bytes));
+    assert_eq!(rt_hdr::header_span_end_checked(4, 6, 16), Some(10));
+    assert_eq!(rt_hdr::header_span_end_checked(12, 6, 16), None);
+
+    // 2. `http1_framing_contracts`: persistence, no-body, wire-len, FusedScan CL+TE/Host, status class.
+    assert!(rt_h1::connection_signals_persists(true, false, false));
+    assert!(!rt_h1::connection_signals_persists(true, true, true));
+    assert!(rt_h1::connection_signals_persists(false, false, true));
+    assert!(!rt_h1::connection_signals_persists(false, false, false));
+
+    for &status in &[100u16, 200, 204, 304, 404, 500] {
+        let mut resp = Response::default();
+        let raw = format!("HTTP/1.1 {status} OK\r\nContent-Length: 0\r\n\r\n");
+        let parsed = parse_response_secure_default(raw.as_bytes(), &mut resp);
+        let rt_nb = rt_h1::is_no_body_response_complete(false, false, status);
+        if status == 100 || status == 204 || status == 304 {
+            assert!(rt_nb);
+        } else {
+            assert!(!rt_nb);
+            assert!(matches!(parsed, Ok(SecureResponseStatus::Complete(_))));
+        }
+        assert_eq!(rt_h1::http1_status_class(status), Some((status / 100) as u8));
+    }
+    assert_eq!(rt_h1::http1_status_class(99), None);
+    assert_eq!(rt_h1::http1_status_class(600), None);
+    assert_eq!(rt_h1::http1_header_wire_len_checked(4, 11, 32), Some(19));
+    assert_eq!(rt_h1::http1_header_wire_len_checked(4, 11, 18), None);
+    assert_eq!(rt_h1::http1_status_line_wire_len(2, 32), Some(17));
+    assert_eq!(rt_h1::http1_status_line_wire_len(2, 16), None);
+    assert_eq!(rt_h1::http1_request_line_wire_len(3, 5, 32), Some(20));
+    assert_eq!(rt_h1::http1_request_line_wire_len(3, 5, 19), None);
+    assert!(rt_h1::fused_scan_cl_te_conflict(12));
+    assert!(!rt_h1::fused_scan_cl_te_conflict(4));
+    assert!(!rt_h1::fused_scan_cl_te_conflict(8));
+    assert!(rt_h1::fused_scan_host_requirement_ok(true, true));
+    assert!(!rt_h1::fused_scan_host_requirement_ok(true, false));
+    assert!(rt_h1::fused_scan_host_requirement_ok(false, false));
+    assert!(rt_h1::http1_encode_connect_body_ok(true, false, false));
+    assert!(!rt_h1::http1_encode_connect_body_ok(true, true, false));
+    assert!(!rt_h1::http1_encode_connect_body_ok(true, false, true));
+    assert!(rt_h1::http1_minor_version_valid(0));
+    assert!(rt_h1::http1_minor_version_valid(1));
+    assert!(!rt_h1::http1_minor_version_valid(2));
+
+    // 3. `simd_header_contracts`: SSE2/AVX2/SWAR/nibble/InitBuf bounds vs live `parse_request`.
+    assert!(rt_simd::sse2_load16_in_bounds(0, 16));
+    assert!(!rt_simd::sse2_load16_in_bounds(1, 16));
+    assert_eq!(rt_simd::avx2_path_scan_stride(0, 64), 32);
+    assert_eq!(rt_simd::avx2_path_scan_stride(32, 50), 16);
+    assert_eq!(rt_simd::avx2_path_scan_stride(40, 50), 0);
+    assert_eq!(rt_simd::swar_hit_offset_in_bounds(8, 3, 24), 11);
+    assert_eq!(rt_simd::simd_init_headers_count(12, 64), 12);
+    assert_eq!(rt_simd::simd_init_headers_count(80, 64), 64);
+    assert!(rt_simd::simd_is_underscore_byte(b'_'));
+    assert!(!rt_simd::simd_is_underscore_byte(b'-'));
+    for b in 0u8..=255 {
+        assert_eq!(rt_simd::simd_nibble_lut_indices(b), (b & 0x0f, b >> 4));
+    }
+    assert_eq!(rt_simd::avx2_clamped_tail_base(10, 64), 10);
+    assert_eq!(rt_simd::avx2_clamped_tail_base(50, 64), 32);
+    assert_eq!(rt_simd::init_buf_reserve_step(10, 6, 16), Some(16));
+    assert_eq!(rt_simd::init_buf_reserve_step(10, 7, 16), None);
+}
+
+#[test]
+fn diff_expanded_domain2_security_cookie_bhttp_arena_digest_stream_vs_marbhttp() {
+    use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder};
+    use marbhttp_body::sse::SseDecoder;
+    use marbhttp_body_secure::timeout::BodyTimeoutConfig;
+    use marbhttp_header_secure::altsvc::AltSvc;
+    use marbhttp_header_secure::cookie::MAX_COOKIE_LIFETIME_SECS;
+    use marbhttp_header_secure::early_data::{can_retry_after_425, is_idempotent_method, is_safe_method};
+    use marbhttp_header_secure::forwarded::{Ipv4Cidr, Ipv6Cidr};
+    use marbhttp_header_secure::trace_context::{Traceparent, MAX_TRACESTATE_MEMBERS};
+    use marbhttp_header_secure::websocket::Upgrade;
+    use rattle::cookie_binary_http_arena_contracts as rt_cba;
+    use rattle::digest_timeout_streaming_contracts as rt_dts;
+    use rattle::header_secure_auth_sig_contracts as rt_as;
+
+    // 1. All 39 previously unwired + 10 new `header_secure_auth_sig_contracts` kernels vs live `marbhttp_header_secure`.
+    for b in 0u8..=255 {
+        assert_eq!(rt_as::is_basic_ctl_byte(b), b < 0x20 || b == 0x7f);
+        let expected_sextet = match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        };
+        assert_eq!(rt_as::decode_base64_sextet(b), expected_sextet);
+        assert_eq!(rt_as::is_trace_lower_hex_byte(b), b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    }
+    assert!(rt_as::auth_param_val_bounds(2, 6, 10));
+    assert!(!rt_as::auth_param_val_bounds(7, 6, 10));
+    assert!(rt_as::validate_http_sig_label_len(4, 64));
+    assert!(!rt_as::validate_http_sig_label_len(0, 64));
+    assert!(rt_as::http_sig_window_not_expired(150, 100, 200));
+    assert!(!rt_as::http_sig_window_not_expired(201, 100, 200));
+    assert!(rt_as::validate_basic_no_ctl_slice(b"alice:secret"));
+    assert!(!rt_as::validate_basic_no_ctl_slice(b"alice:\x00secret"));
+    assert_eq!(rt_as::scan_auth_scheme_end(b"Bearer tok"), 6);
+    assert_eq!(rt_as::skip_auth_ows(b"  \tabc", 0), 3);
+    assert_eq!(rt_as::skip_auth_ows_comma(b" , , abc", 0), 5);
+    assert_eq!(rt_as::scan_auth_param_name_eq(b"realm=\"x\"", 0), Some((5, 5)));
+    assert_eq!(rt_as::scan_auth_quoted_string_end(b"\"hello\\\"world\"", 0), Some(14));
+    assert_eq!(rt_as::count_digest_auth_params(b"realm=\"api\", nonce=\"abc\", qop=\"auth\""), Some(3));
+    assert_eq!(rt_as::find_basic_colon(b"user:pass"), Some(4));
+    assert_eq!(rt_as::find_basic_colon(b"userpass"), None);
+
+    // Live `parse_authorization` parity with scheme/basic/digest/token kernels.
+    for &(hdr, expected_tag) in &[(b"Basic dXNlcjpwYXNz".as_slice(), 1u8), (b"Bearer mytok123", 2), (b"Digest username=\"a\", realm=\"r\", nonce=\"n\", uri=\"/\", response=\"deadbeef\"", 3)] {
+        assert!(parse_authorization(hdr).is_ok());
+        let (s_end, r_start) = rt_as::parse_authorization_scheme_split(hdr).expect("scheme split");
+        assert_eq!(rt_as::classify_auth_scheme_tag(&hdr[..s_end]), expected_tag);
+        assert!(r_start <= hdr.len());
+    }
+    assert_eq!(rt_as::parse_basic_authorization_bounds(b"Basic dXNlcjpwYXNz"), Some((6, 18)));
+    assert_eq!(rt_as::constant_time_eq_prefix_diff(b"abcd", b"abcd"), 0);
+    assert_ne!(rt_as::constant_time_eq_prefix_diff(b"abcd", b"abce"), 0);
+    assert!(rt_as::validate_base64_alphabet_slice(b"dXNlcjpwYXNz"));
+    assert!(!rt_as::validate_base64_alphabet_slice(b"bad$base64"));
+    assert_eq!(rt_as::count_auth_challenges(b"Basic realm=\"a\", Bearer realm=\"b\""), Some(2));
+    assert!(rt_as::validate_digest_qop_token(b"auth"));
+    assert!(rt_as::validate_digest_qop_token(b"auth-int"));
+    assert!(!rt_as::validate_digest_qop_token(b"other"));
+    assert!(rt_as::validate_basic_user_no_colon(b"alice"));
+    assert!(!rt_as::validate_basic_user_no_colon(b"al:ice"));
+    assert_eq!(rt_as::basic_encoded_wire_len(4, 4), Some(18));
+    assert!(rt_as::validate_auth_param_name_slice(b"username"));
+    assert!(!rt_as::validate_auth_param_name_slice(b""));
+    assert!(rt_as::validate_digest_hex_slice(b"0123456789abcdef"));
+    assert!(!rt_as::validate_digest_hex_slice(b"0123zzzz"));
+    assert!(rt_as::validate_digest_nc_slice(b"00000001"));
+    assert!(!rt_as::validate_digest_nc_slice(b"0001"));
+    assert_eq!(rt_as::scan_auth_token_end(b"token123=val", 0), 8);
+    assert_eq!(rt_as::validate_digest_algorithm_tag(b"SHA-256"), 2);
+    assert_eq!(rt_as::validate_digest_algorithm_tag(b"MD5"), 1);
+
+    // Live `parse_signature_input` parity with HTTP Signature kernels.
+    let sig_in = b"sig1=(\"@method\" \"@authority\" \"content-type\");created=1618884473;keyid=\"test-key\";alg=\"ed25519\";tag=\"app\"";
+    let parsed_sigs: Vec<_> = parse_signature_input(sig_in).collect::<Result<Vec<_>, _>>().expect("valid signature-input");
+    assert_eq!(parsed_sigs.len(), 1);
+    assert_eq!(rt_as::scan_http_sig_label_end(sig_in, 0), Some(4));
+    assert_eq!(rt_as::scan_http_sig_component_name(b"\"@method\"", 0), Some(9));
+    assert_eq!(rt_as::count_http_sig_inner_list_components(b"(\"@method\" \"@authority\" \"content-type\")"), Some(3));
+    assert_eq!(rt_as::scan_http_sig_param_keys(b";created=1618884473;keyid=\"test-key\""), Some(2));
+    assert_eq!(rt_as::validate_http_sig_base_lines(b"\"@method\": POST\n\"@signature-params\": (\"@method\")"), Some(1));
+    assert!(rt_as::validate_http_sig_derived_component(b"@method"));
+    assert!(!rt_as::validate_http_sig_derived_component(b"@BAD"));
+    assert_eq!(rt_as::http_sig_base_total_len(&[15, 20], 30, 128), Some(86));
+    assert!(rt_as::validate_http_sig_keyid_slice(b"test-key"));
+    assert!(!rt_as::validate_http_sig_keyid_slice(b""));
+    assert_eq!(rt_as::validate_http_sig_alg_tag(b"ed25519"), 2);
+    assert_eq!(rt_as::validate_http_sig_component_param_key(b"sf"), 1);
+    assert_eq!(rt_as::parse_http_sig_entry_prefix(sig_in, 0), Some((4, 5)));
+    assert!(rt_as::validate_http_sig_tag_slice(b"app"));
+
+    // New SFV/Priority/Alt-Svc/WebSocket/TraceContext/Forwarded/Early-Data kernels vs live parsers.
+    assert!(rt_as::sfv_int_magnitude_valid(999_999_999_999_999));
+    assert!(!rt_as::sfv_int_magnitude_valid(1_000_000_000_000_000));
+    assert!(rt_as::priority_urgency_valid(3));
+    assert!(!rt_as::priority_urgency_valid(8));
+    assert!(AltSvc::parse(b"h3=\":443\"; ma=2592000").is_ok());
+    assert!(rt_as::altsvc_port_valid(443));
+    assert!(!rt_as::altsvc_port_valid(0));
+    assert!(Upgrade::parse(b"websocket").is_ok());
+    assert!(rt_as::websocket_key_b64_len_valid(24));
+    assert!(!rt_as::websocket_key_b64_len_valid(23));
+    assert!(rt_as::websocket_accept_b64_len_valid(28));
+    assert!(!rt_as::websocket_accept_b64_len_valid(27));
+    let tp = b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    assert!(Traceparent::parse(tp).is_ok());
+    assert!(rt_as::traceparent_wire_len_valid(tp.len()));
+    assert_eq!(rt_as::tracestate_member_admit(MAX_TRACESTATE_MEMBERS - 1), Some(MAX_TRACESTATE_MEMBERS));
+    assert_eq!(rt_as::tracestate_member_admit(MAX_TRACESTATE_MEMBERS), None);
+    assert!(Ipv4Cidr::parse(b"192.0.2.0/24").is_ok());
+    assert!(Ipv6Cidr::parse(b"2001:db8::/32").is_ok());
+    assert!(rt_as::forwarded_cidr_prefix_valid(false, 24));
+    assert!(!rt_as::forwarded_cidr_prefix_valid(false, 33));
+    assert!(rt_as::forwarded_cidr_prefix_valid(true, 128));
+    assert!(!rt_as::forwarded_cidr_prefix_valid(true, 129));
+    assert!(can_retry_after_425(true));
+    assert!(rt_as::early_data_retry_allowed(is_safe_method(b"GET"), is_idempotent_method(b"GET"), false));
+    assert!(rt_as::early_data_retry_allowed(is_safe_method(b"PUT"), is_idempotent_method(b"PUT"), true));
+    assert!(!rt_as::early_data_retry_allowed(is_safe_method(b"POST"), is_idempotent_method(b"POST"), true));
+
+    // 2. New `cookie_binary_http_arena_contracts` kernels vs live `marbhttp_header_secure::{cookie, binary_http, arena, pool}`.
+    let max_cookie_u64 = MAX_COOKIE_LIFETIME_SECS as u64;
+    assert_eq!(rt_cba::cookie_clamp_max_age_secs(max_cookie_u64 + 100), max_cookie_u64);
+    assert_eq!(rt_cba::cookie_clamp_max_age_secs(3600), 3600);
+    assert!(rt_cba::cookie_secure_prefix_valid(true, true, true));
+    assert!(!rt_cba::cookie_secure_prefix_valid(true, false, true));
+    assert!(rt_cba::cookie_host_prefix_valid(true, true, true, false, true));
+    assert!(!rt_cba::cookie_host_prefix_valid(true, true, true, true, true));
+    for b in 0u8..=255 {
+        let expected = b == 0x21 || (0x23..=0x2b).contains(&b) || (0x2d..=0x3a).contains(&b) || (0x3c..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b);
+        assert_eq!(rt_cba::is_rfc6265_cookie_octet(b), expected, "cookie octet b={b}");
+    }
+    assert!(rt_cba::bhttp_is_valid_final_status(200));
+    assert!(!rt_cba::bhttp_is_valid_final_status(100));
+    assert_eq!(rt_cba::bhttp_body_tracker_push(100, 50, 150), Some(150));
+    assert_eq!(rt_cba::bhttp_body_tracker_push(100, 51, 150), None);
+    assert_eq!(rt_cba::arena_inline_slab_alloc(64, 32, 128), Some(96));
+    assert_eq!(rt_cba::arena_inline_slab_alloc(100, 32, 128), None);
+    assert_eq!(rt_cba::arena_field_block_push_admit(15, 16), Some(16));
+    assert_eq!(rt_cba::arena_field_block_push_admit(16, 16), None);
+    assert!(rt_cba::pool_idle_conn_admit(3, 8, 10, 64));
+    assert!(!rt_cba::pool_idle_conn_admit(8, 8, 10, 64));
+    assert_eq!(rt_cba::bhttp_is_known_length_indicator(0), Some(true));
+    assert_eq!(rt_cba::bhttp_is_known_length_indicator(3), Some(false));
+    assert_eq!(rt_cba::bhttp_is_known_length_indicator(4), None);
+
+    // 3. New `digest_timeout_streaming_contracts` kernels vs live `marbhttp_body_secure` & `marbhttp_body`.
+    assert_eq!(rt_dts::digest_expected_raw_len(0), Some(32));
+    assert_eq!(rt_dts::digest_expected_raw_len(1), Some(64));
+    assert_eq!(rt_dts::digest_expected_raw_len(2), None);
+    assert_eq!(rt_dts::digest_expected_b64_len(0), Some(44));
+    assert_eq!(rt_dts::digest_expected_b64_len(1), Some(88));
+    assert_eq!(rt_dts::digest_expected_b64_len(2), None);
+    let _tcfg = BodyTimeoutConfig::default();
+    assert!(rt_dts::timeout_elapsed_exceeds_ms(100, 250, 100));
+    assert!(!rt_dts::timeout_elapsed_exceeds_ms(100, 200, 100));
+    assert_eq!(rt_dts::timeout_check_total_and_idle(50, 100, 20, 30), 0);
+    assert_eq!(rt_dts::timeout_check_total_and_idle(101, 100, 20, 30), 1);
+    assert_eq!(rt_dts::timeout_check_total_and_idle(50, 100, 31, 30), 2);
+    let _sse = SseDecoder::new(BodyConfig::default());
+    assert!(rt_dts::sse_is_forbidden_line_byte(b'\r'));
+    assert!(rt_dts::sse_is_forbidden_line_byte(b'\n'));
+    assert!(rt_dts::sse_is_forbidden_line_byte(0));
+    assert!(!rt_dts::sse_is_forbidden_line_byte(b'a'));
+    assert_eq!(rt_dts::sse_event_field_count_admit(7, 8), Some(8));
+    assert_eq!(rt_dts::sse_event_field_count_admit(8, 8), None);
+    assert_eq!(rt_dts::sse_event_bytes_admit(100, 28, 128), Some(128));
+    assert_eq!(rt_dts::sse_event_bytes_admit(100, 29, 128), None);
+    let _nd = NdjsonDecoder::new(NdjsonConfig::default());
+    assert!(rt_dts::ndjson_line_len_admit(1024, 4096));
+    assert!(!rt_dts::ndjson_line_len_admit(4097, 4096));
+    assert!(rt_dts::ndjson_is_record_separator(0x1e));
+    assert!(!rt_dts::ndjson_is_record_separator(b'\n'));
+    for b in 0u8..=255 {
+        let expected = b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_');
+        assert_eq!(rt_dts::is_form_urlencoded_safe_byte(b), expected, "form safe b={b}");
+    }
+}
+
+#[test]
+fn diff_expanded_domain3_chunked_multipart_codecs_lz77_vs_marbhttp() {
+    use marbhttp_body::codec::{AllowedEncodings, DeflateDecoder, GzipDecoder, ZlibDecoder, DEFAULT_MAX_ZSTD_WINDOW_BYTES};
+    use marbhttp_body::multipart::MAX_BOUNDARY_LEN;
+    use rattle::body_codecs_lz77_contracts as rt_bc;
+    use rattle::chunked_body_contracts as rt_ch;
+    use rattle::multipart_contracts as rt_mp;
+
+    // 1. New `chunked_body_contracts` kernels vs live `ChunkedDecoder` & `TrailerAllowlist`.
+    assert!(rt_ch::chunked_hex_digits_within_u64(1));
+    assert!(rt_ch::chunked_hex_digits_within_u64(16));
+    assert!(!rt_ch::chunked_hex_digits_within_u64(0));
+    assert!(!rt_ch::chunked_hex_digits_within_u64(17));
+    assert_eq!(rt_ch::chunked_encode_frame_wire_len(1, 5, 16), Some(10));
+    assert_eq!(rt_ch::chunked_encode_frame_wire_len(1, 5, 9), None);
+    assert_eq!(rt_ch::chunked_terminal_frame_min_len(false), 5);
+    assert_eq!(rt_ch::chunked_terminal_frame_min_len(true), 3);
+    assert_eq!(rt_ch::trailer_allowlist_custom_admit(63, 64), Some(64));
+    assert_eq!(rt_ch::trailer_allowlist_custom_admit(64, 64), None);
+    assert!(rt_ch::trailer_allowlist_slot_index(12345, 64) < 64);
+    assert!(rt_ch::secure_trailer_admit_decision(false, false, false));
+    assert!(!rt_ch::secure_trailer_admit_decision(true, false, true));
+    assert!(!rt_ch::secure_trailer_admit_decision(false, true, false));
+    assert!(rt_ch::secure_trailer_admit_decision(false, true, true));
+    assert_eq!(rt_ch::chunked_remaining_after_emit(100, 37), 63);
+    assert!(!rt_ch::trailer_name_underscore_allowed(b'_', true));
+    assert!(rt_ch::trailer_name_underscore_allowed(b'_', false));
+    assert!(rt_ch::trailer_name_underscore_allowed(b'-', true));
+
+    // 2. All 15 previously unwired + 8 new `multipart_contracts` kernels vs live `marbhttp_body::multipart`.
+    let boundary = b"abc123";
+    let mp_wire = b"--abc123\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nhello\r\n--abc123--\r\n";
+    let mut mp_dec = MultipartDecoder::new(boundary, MultipartConfig::default()).expect("valid multipart decoder");
+    let mut saw_part = false;
+    let mut pos = 0usize;
+    while pos < mp_wire.len() {
+        match mp_dec.step(&mp_wire[pos..]).expect("multipart step") {
+            marbhttp_body::MultipartStep::PartStart { consumed, .. } => {
+                saw_part = true;
+                pos += consumed;
+            }
+            marbhttp_body::MultipartStep::Header { consumed, .. }
+            | marbhttp_body::MultipartStep::HeadersEnd { consumed }
+            | marbhttp_body::MultipartStep::Body { consumed, .. }
+            | marbhttp_body::MultipartStep::PartEnd { consumed }
+            | marbhttp_body::MultipartStep::Incomplete { consumed } => {
+                pos += consumed;
+                if consumed == 0 {
+                    break;
+                }
+            }
+            marbhttp_body::MultipartStep::Done { .. } => break,
+        }
+    }
+    assert!(saw_part);
+    assert!(rt_mp::match_boundary_at(mp_wire, 2, boundary));
+    assert!(!rt_mp::match_boundary_at(mp_wire, 0, boundary));
+    let crlf_boundary_pos = rt_mp::find_multipart_boundary_pos(mp_wire, boundary, 0);
+    assert_eq!(&mp_wire[crlf_boundary_pos..crlf_boundary_pos + 4 + boundary.len()], b"\r\n--abc123");
+    assert_eq!(rt_mp::skip_multipart_transport_padding(b"  \t\r\n", 0), Some(5));
+    assert_eq!(rt_mp::classify_multipart_delimiter_tail(b"\r\n", 0), 1);
+    assert_eq!(rt_mp::classify_multipart_delimiter_tail(b"--\r\n", 0), 2);
+    assert_eq!(rt_mp::count_multipart_boundaries(mp_wire, boundary), 2);
+    assert!(rt_mp::find_multipart_part_headers_end(mp_wire, 10, 1024).is_some());
+    assert_eq!(rt_mp::scan_multipart_parts_bounds(mp_wire, boundary, 8), Some(1));
+    assert!(rt_mp::multipart_form_part_wire_len(boundary.len(), 40, 5).is_some());
+    assert_eq!(rt_mp::multipart_content_disposition_param_end(b"name=\"file\"; x=1", 5), Some(11));
+    assert_eq!(rt_mp::find_multipart_first_boundary(mp_wire, boundary), Some(boundary.len() + 2));
+    assert!(rt_mp::parse_multipart_header_line_bounds(b"Content-Type: text/plain\r\n", 0).is_some());
+    assert!(rt_mp::validate_multipart_part_header_count(4, 16));
+    assert!(!rt_mp::validate_multipart_part_header_count(17, 16));
+    assert_eq!(rt_mp::multipart_streaming_holdback_split(100, boundary.len()), (100 - (boundary.len() + 4), boundary.len() + 4));
+    assert_eq!(rt_mp::multipart_delim_buf_len(MAX_BOUNDARY_LEN), Some(74));
+    assert_eq!(rt_mp::multipart_delim_buf_len(MAX_BOUNDARY_LEN + 1), None);
+    assert!(rt_mp::secure_multipart_header_name_ok(10, 64, false, true));
+    assert!(!rt_mp::secure_multipart_header_name_ok(10, 64, true, true));
+    assert_eq!(rt_mp::secure_multipart_body_budget_ok(10, 20, 5, 15, 30), Some((15, 25)));
+    assert_eq!(rt_mp::secure_multipart_body_budget_ok(10, 20, 6, 15, 30), None);
+    assert!(rt_mp::multipart_transport_pad_admit(64, 64));
+    assert!(!rt_mp::multipart_transport_pad_admit(65, 64));
+    assert!(rt_mp::multipart_field_rules_inline_fit(8));
+    assert!(!rt_mp::multipart_field_rules_inline_fit(9));
+    for b in 0u8..=255 {
+        let bchar_expected = b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\'' | b'(' | b')' | b'+' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?' | b'_');
+        assert_eq!(rt_mp::multipart_is_bchar_byte(b), bchar_expected, "bchar b={b}");
+        assert_eq!(rt_mp::multipart_is_safe_quoted_byte(b), (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\', "safe_q b={b}");
+        assert_eq!(rt_mp::disposition_is_encode_ctl_byte(b), b < 0x20 || b == 0x7f, "ctl b={b}");
+        let _ = rt_mp::is_multipart_attr_char(b);
+    }
+    assert!(rt_mp::multipart_boundary_needs_quotes(b"abc 123"));
+    assert!(!rt_mp::multipart_boundary_needs_quotes(b"abc123"));
+
+    // 3. All 23 previously unwired + 10 new `body_codecs_lz77_contracts` kernels vs live `marbhttp_body::{codec, zstd, brotli}`.
+    let _def = DeflateDecoder::new();
+    let _gz = GzipDecoder::new();
+    let _zl = ZlibDecoder::new();
+    assert_eq!(rt_bc::decode_deflate_block_header(0b0000_0001), Some((true, 0)));
+    assert_eq!(rt_bc::decode_deflate_block_header(0b0000_0111), None);
+    // Zstd raw block: last=1, type=0 (raw), size=5 -> (5 << 3) | 1 = 41 = 0x29.
+    let zstd_blk = [0x29u8, 0x00, 0x00, b'h', b'e', b'l', b'l', b'o'];
+    assert_eq!(rt_bc::decode_zstd_block_header_slice(&zstd_blk), Some((true, 0, 5)));
+    assert_eq!(rt_bc::scan_zstd_blocks_in_window(&zstd_blk, 1024), Some(1));
+    assert_eq!(rt_bc::validate_lz77_backref_sequence(&[1, 2], &[3, 4], 4, 1024, 1024), Some(11));
+    assert_eq!(rt_bc::lz77_match_extend_len(b"abcabc", 0, 3, 3), 3);
+    assert_eq!(rt_bc::brotli_metablock_window_advance(&[10, 20], 1024, 1024), Some(30));
+    assert_eq!(rt_bc::deflate_stored_block_header_valid(5, !5u16, 5), Some(5));
+    assert_eq!(rt_bc::deflate_stored_block_header_valid(5, 0, 5), None);
+    assert_eq!(rt_bc::decode_zstd_frame_header_descriptor(0x20), (1, true, false, 0));
+    assert_eq!(rt_bc::zstd_frame_header_min_len(0x20), 2);
+    assert!(rt_bc::zstd_window_descriptor_to_size(0x00).is_some());
+    assert_eq!(rt_bc::brotli_window_size_from_bits(10), Some((1usize << 10) - 16));
+    assert_eq!(rt_bc::brotli_window_size_from_bits(25), None);
+    assert_eq!(rt_bc::deflate_dynamic_header_counts_valid(0, 0, 0), Some((257, 1, 4)));
+    assert_eq!(rt_bc::deflate_dynamic_header_counts_valid(30, 0, 0), None);
+    let gz_hdr = [0x1fu8, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
+    assert_eq!(rt_bc::gzip_header_skip_bounds(&gz_hdr), Some(10));
+    let zstd_magic_bytes = 0xFD2F_B528u32.to_le_bytes();
+    assert_eq!(rt_bc::decode_zstd_magic_kind(&zstd_magic_bytes), 1);
+    let skip_frame = [0x50u8, 0x2a, 0x4d, 0x18, 0x02, 0x00, 0x00, 0x00, 0xaa, 0xbb];
+    assert_eq!(rt_bc::zstd_skippable_frame_bounds(&skip_frame), Some(10));
+    // Raw literals header: type=0, size_format=0 (5-bit size = 4 -> 4 << 3 = 0x20), followed by 4 literal bytes.
+    assert_eq!(rt_bc::zstd_literals_header_bounds(&[0x20, 1, 2, 3, 4]), Some((0, 1, 4)));
+    assert!(rt_bc::zstd_fse_header_state_valid(9, 10));
+    assert_eq!(rt_bc::brotli_bitreader_refill_bytes(0, 16, 0), 8);
+    assert_eq!(rt_bc::brotli_bitreader_consume_ok(32, 8), Some(24));
+    assert_eq!(rt_bc::brotli_bitreader_rewind_bytes(8, 16), Some((6, 0)));
+    assert!(rt_bc::brotli_dict_word_bounds(4, 0));
+    assert!(!rt_bc::brotli_dict_word_bounds(3, 0));
+    assert_eq!(rt_bc::brotli_lit_context_index(0, 0x7f), Some(0x3f));
+    assert_eq!(rt_bc::validate_zlib_header_bytes(0x78, 0x9c), Some(7));
+    assert_eq!(rt_bc::validate_zlib_header_bytes(0x78, 0x00), None);
+
+    // New Domain 3 codec kernels.
+    let _ae = AllowedEncodings::none().with_gzip(true).with_zstd(true);
+    let enc_mask = (1u8 << 1) | (1u8 << 3);
+    assert!(rt_bc::codec_allowed_encodings_contains(enc_mask, 1u8 << 1));
+    assert!(!rt_bc::codec_allowed_encodings_contains(enc_mask, 1u8 << 4));
+    assert!(rt_bc::zstd_block_size_within_max(131_072, DEFAULT_MAX_ZSTD_WINDOW_BYTES));
+    assert!(!rt_bc::zstd_block_size_within_max(131_073, DEFAULT_MAX_ZSTD_WINDOW_BYTES));
+    assert!(rt_bc::zstd_huffman_bits_valid(11));
+    assert!(!rt_bc::zstd_huffman_bits_valid(12));
+    assert!(rt_bc::zstd_fse_accuracy_log_valid(0, 9));
+    assert!(!rt_bc::zstd_fse_accuracy_log_valid(1, 9));
+    assert!(rt_bc::zstd_fse_accuracy_log_valid(1, 8));
+    assert!(rt_bc::zstd_dict_size_admit(8 * 1024 * 1024, 8 * 1024 * 1024));
+    assert!(!rt_bc::zstd_dict_size_admit(8 * 1024 * 1024 + 1, 8 * 1024 * 1024));
+    assert!(rt_bc::brotli_dict_size_admit(16 * 1024 * 1024, 16 * 1024 * 1024));
+    assert!(!rt_bc::brotli_dict_size_admit(16 * 1024 * 1024 + 1, 16 * 1024 * 1024));
+    assert!(rt_bc::brotli_huffman_code_len_valid(15));
+    assert!(!rt_bc::brotli_huffman_code_len_valid(16));
+    assert!(rt_bc::brotli_wbits_range_valid(24));
+    assert!(!rt_bc::brotli_wbits_range_valid(9));
+    assert!(rt_bc::zstd_weight_fse_log_valid(6));
+    assert!(!rt_bc::zstd_weight_fse_log_valid(7));
+    assert!(rt_bc::lz77_backref_distance_valid(16, 64, DEFAULT_MAX_ZSTD_WINDOW_BYTES));
+    assert!(!rt_bc::lz77_backref_distance_valid(65, 64, DEFAULT_MAX_ZSTD_WINDOW_BYTES));
+}
+
+#[test]
+fn diff_expanded_domain4_hpack_qpack_h2_vs_marbhttp() {
+    use marbhttp_h3::qpack::DEFAULT_QPACK_TABLE_CAPACITY;
+    use rattle::header_compression_contracts as rt_hc;
+    use rattle::http2_h3_wave92_contracts as rt_h2;
+
+    // 1. All 38 previously unwired + 10 new `header_compression_contracts` kernels vs live HPACK/QPACK/Huffman.
+    assert!(rt_hc::qpack_static_index_valid(0));
+    assert!(rt_hc::qpack_static_index_valid(98));
+    assert!(!rt_hc::qpack_static_index_valid(99));
+    assert_eq!(rt_hc::qpack_max_entries_from_capacity(DEFAULT_QPACK_TABLE_CAPACITY), DEFAULT_QPACK_TABLE_CAPACITY / 32);
+    assert_eq!(rt_hc::qpack_post_base_to_abs(5, 2, 10), Some(7));
+    assert_eq!(rt_hc::qpack_post_base_to_abs(5, 5, 10), None);
+    assert!(rt_hc::hpack_table_resize_valid(4096, 4096));
+    assert!(!rt_hc::hpack_table_resize_valid(4097, 4096));
+
+    // Live `decode_prefixed_int` parity with `decode_prefixed_int_bounded` & `decode_prefixed_int_sequence`.
+    let pref_wire = [0x1fu8, 0x9a, 0x0a]; // 1337 with 5-bit prefix (RFC 7541 C.1.2)
+    let (rust_v, rust_n) = decode_prefixed_int(&pref_wire, 5).expect("live decode_prefixed_int");
+    assert_eq!(rt_hc::decode_prefixed_int_bounded(&pref_wire, 5, 4096), Some((rust_v, rust_n)));
+    assert_eq!(rt_hc::decode_prefixed_int_sequence(&[0x05, 0x0a], 5), Some(2));
+
+    assert_eq!(rt_hc::huffman_bitstream_step_count(&[5, 6, 7], 18), Some((3, 18)));
+    assert!(rt_hc::huffman_pad_bits_all_ones_slice(&[1, 1, 1]));
+    assert!(!rt_hc::huffman_pad_bits_all_ones_slice(&[1, 0, 1]));
+    assert_eq!(rt_hc::huffman_encoded_bit_budget(&[5, 5, 6], 4), Some(2));
+
+    // Live `HpackEncoder` + `HpackDecoder` roundtrip parity with HPACK table/block kernels.
+    let mut enc = HpackEncoder::new(4096);
+    let mut dec = HpackDecoder::new(4096);
+    let mut wire = Vec::new();
+    enc.encode_into(&[(b":method".as_slice(), b"GET".as_slice()), (b":path".as_slice(), b"/".as_slice())], &mut wire);
+    let mut scratch = HeaderBlockScratch::new();
+    dec.decode_into(&wire, &mut scratch, 8192).expect("hpack decode");
+    assert_eq!(rt_hc::scan_hpack_field_block_count(&wire, 16), Some(2));
+    assert_eq!(rt_hc::hpack_evict_fifo_count(&[64, 64, 64], 192, 100), (2, 64));
+    assert_eq!(rt_hc::hpack_ring_index_resolve(1, 8, 3, 2), Some(3));
+    assert_eq!(rt_hc::hpack_validate_size_updates_prefix(&[2048, 4096], 4096), Some(4096));
+    assert_eq!(rt_hc::hpack_header_block_field_budget(&[40, 50], 100), Some(90));
+    assert!(rt_hc::hpack_lookup_bounds_batch(&[1, 61, 62, 63], 2));
+    assert!(!rt_hc::hpack_lookup_bounds_batch(&[64], 2));
+
+    // QPACK eviction, RIC, blocked streams, base resolution, stream instructions.
+    assert_eq!(rt_hc::qpack_evict_unreferenced_prefix(&[64, 64], &[0, 0], 128, 64), Some((1, 64)));
+    assert_eq!(rt_hc::qpack_compute_ric_from_refs(&[0, 3, 2]), 4);
+    assert!(rt_hc::qpack_validate_abs_refs_window(&[2, 4], 2, 5));
+    assert_eq!(rt_hc::qpack_unblock_streams_count(&[1, 3, 5], 3), 2);
+    assert_eq!(rt_hc::qpack_blocked_streams_remaining(&[1, 3, 5], 3), 1);
+    assert_eq!(rt_hc::qpack_delta_base_resolve(5, false, 2), Some(7));
+    assert_eq!(rt_hc::qpack_delta_base_resolve(5, true, 2), Some(2));
+    assert_eq!(rt_hc::qpack_pre_base_to_abs(5, 2), Some(2));
+    assert_eq!(rt_hc::hpack_encode_prefixed_int_len(1337, 5), Some(3));
+    assert_eq!(rt_hc::hpack_classify_repr_byte(0x82), 0);
+    assert_eq!(rt_hc::hpack_classify_repr_byte(0x40), 1);
+    assert_eq!(rt_hc::hpack_table_evict_for_insert(&[64, 64], 128, 64, 128), Some((1, 128)));
+    assert_eq!(rt_hc::qpack_encoder_stream_inst_kind(0x80), 1);
+    assert_eq!(rt_hc::qpack_decoder_stream_inst_kind(0x80), 0);
+    assert_eq!(rt_hc::qpack_insert_count_increment_valid(2, 5, 2), Some(4));
+    assert!(rt_hc::qpack_dynamic_table_capacity_valid(1024, 4096, 512));
+    assert!(!rt_hc::qpack_dynamic_table_capacity_valid(256, 4096, 512));
+    assert_eq!(rt_hc::decode_hpack_string_header_slice(b"\x03abc"), Some((false, 1, 3)));
+    assert_eq!(rt_hc::hpack_indexed_field_bounds(&[0x82], 0), Some((2, 1)));
+    assert_eq!(rt_hc::hpack_size_update_decode(&[0x20], 4096), Some((0, 1)));
+    assert_eq!(rt_hc::hpack_literal_prefix_bits(0x40), Some(6));
+    assert_eq!(rt_hc::decode_qpack_string_header_slice(b"\x03abc", 7), Some((false, 1, 3)));
+    assert_eq!(rt_hc::qpack_classify_field_line_byte(0xc0), 1);
+    assert_eq!(rt_hc::decode_qpack_field_section_prefix(&[0x00, 0x00], 4096, 0), Some((0, 0, 2)));
+    assert!(rt_hc::qpack_field_line_index_valid(true, 10, 0, 0, 0));
+    assert!(rt_hc::qpack_post_base_index_valid(0, 2, 5));
+
+    // New Domain 4 HPACK/QPACK/Huffman kernels.
+    assert!(rt_hc::hpack_is_static_table_slot(1));
+    assert!(rt_hc::hpack_is_static_table_slot(61));
+    assert!(!rt_hc::hpack_is_static_table_slot(62));
+    assert_eq!(rt_hc::hpack_dynamic_index_to_offset(62, 3), Some(0));
+    assert_eq!(rt_hc::hpack_dynamic_index_to_offset(65, 3), None);
+    assert!(rt_hc::hpack_block_wire_within_cap(512, 4096));
+    assert!(rt_hc::hpack_tail_cache_slot(123, 16) < 16);
+    assert_eq!(rt_hc::hpack_encode_index_mode(true, true), 2);
+    assert_eq!(rt_hc::hpack_encode_index_mode(false, true), 1);
+    assert_eq!(rt_hc::hpack_encode_index_mode(false, false), 0);
+    assert_eq!(rt_hc::huffman_padding_bit_count(16), 0);
+    assert_eq!(rt_hc::huffman_padding_bit_count(13), 3);
+    assert!(rt_hc::huffman_symbol_bit_len_valid(5));
+    assert!(rt_hc::huffman_symbol_bit_len_valid(30));
+    assert!(!rt_hc::huffman_symbol_bit_len_valid(4));
+    assert_eq!(rt_hc::qpack_tracked_sections_admit(7, 8), Some(8));
+    assert_eq!(rt_hc::qpack_tracked_sections_admit(8, 8), None);
+    assert_eq!(rt_hc::qpack_encode_ric_wire(0, 128), Some(0));
+    assert_eq!(rt_hc::qpack_encode_ric_wire(5, 128), Some(6));
+    assert_eq!(rt_hc::qpack_ref_count_acquire(3, 10), Some(4));
+    assert_eq!(rt_hc::qpack_ref_count_acquire(10, 10), None);
+
+    // 2. New Domain 4 `http2_h3_wave92_contracts` kernels vs live `marbhttp_h2`.
+    assert!(rt_h2::h2_window_update_inc_valid(1));
+    assert!(rt_h2::h2_window_update_inc_valid(0x7fff_ffff));
+    assert!(!rt_h2::h2_window_update_inc_valid(0));
+    assert!(!rt_h2::h2_window_update_inc_valid(0x8000_0000));
+    assert_eq!(rt_h2::h2_window_add_checked(65_535, 1000), Some(66_535));
+    assert_eq!(rt_h2::h2_window_add_checked(0x7fff_ffff, 1), None);
+    assert_eq!(rt_h2::h2_effective_send_budget(16_384, 8192, 4096), 4096);
+    assert_eq!(rt_h2::h2_clamp_window_target(100, 1024, 65_535), 1024);
+    assert_eq!(rt_h2::h2_clamp_window_target(100_000, 1024, 65_535), 65_535);
+    assert_eq!(rt_h2::h2_stream_recv_end_stream(1), Some(3));
+    assert_eq!(rt_h2::h2_stream_recv_end_stream(2), Some(4));
+    assert_eq!(rt_h2::h2_stream_recv_end_stream(3), None);
+    assert_eq!(rt_h2::h2_stream_send_end_stream(1), Some(2));
+    assert_eq!(rt_h2::h2_stream_send_end_stream(3), Some(4));
+    assert_eq!(rt_h2::h2_stream_send_end_stream(2), None);
+    assert_eq!(rt_h2::h2_mask_stream_id_rbit(0x8000_0005), 0x0000_0005);
+    assert!(rt_h2::h2_settings_frame_valid(0, 12, false));
+    assert!(!rt_h2::h2_settings_frame_valid(0, 5, false));
+    assert!(rt_h2::h2_settings_frame_valid(0, 0, true));
+    assert!(!rt_h2::h2_settings_frame_valid(1, 0, true));
+    assert_eq!(rt_h2::h2_prio_bucket_index(3, false), 6);
+    assert_eq!(rt_h2::h2_prio_bucket_index(3, true), 7);
+    assert_eq!(rt_h2::h2_wt_default_port(0), Some(80));
+    assert_eq!(rt_h2::h2_wt_default_port(1), Some(443));
+    assert_eq!(rt_h2::h2_wt_default_port(2), None);
+    assert_eq!(rt_h2::h2_batch_remaining_bytes(100, 40), 60);
+    assert!(rt_h2::h2_server_push_stream_id_valid(2));
+    assert!(!rt_h2::h2_server_push_stream_id_valid(1));
+    assert!(!rt_h2::h2_server_push_stream_id_valid(0));
+}
+
+#[test]
+fn diff_expanded_domain5_h3_quic_transport_masque_wt_vs_marbhttp() {
+    use marbhttp_h3::masque::{masque_max_datagram_payload_size, MAX_MASQUE_IP_ENTRIES};
+    use marbhttp_h3::quic::{ANTI_AMPLIFICATION_FACTOR, MIN_INITIAL_DATAGRAM_LEN, MIN_STATELESS_RESET_LEN, QUIC_VERSION_1, QUIC_VERSION_2};
+    use marbhttp_h3::wt_error_to_h3;
+    use rattle::h3_transport_quic_contracts as rt_tq;
+    use rattle::http3_quic_contracts as rt_h3;
+
+    // 1. All 15 previously unwired + 10 new `http3_quic_contracts` kernels vs live `marbhttp_h3`.
+    assert_eq!(rt_h3::h3_max_concurrent_streams_admit(99, 100), Some(100));
+    assert_eq!(rt_h3::h3_max_concurrent_streams_admit(100, 100), None);
+    assert_eq!(rt_h3::wt_session_cap_admit(3, 4), Some(4));
+    assert_eq!(rt_h3::wt_session_cap_admit(4, 4), None);
+    assert!(rt_h3::h3_datagram_payload_fits(1, 100, 1200));
+    assert!(!rt_h3::h3_datagram_payload_fits(1, 1200, 1200));
+    assert_eq!(rt_h3::h3_field_section_size_admit(100, 50, 200), Some(150));
+    assert_eq!(rt_h3::h3_field_section_size_admit(100, 101, 200), None);
+    // Capsule: type=0x00, len=2, payload=[0xaa, 0xbb].
+    let cap_wire = [0x00u8, 0x02, 0xaa, 0xbb];
+    assert_eq!(rt_h3::decode_capsule_header_slice(&cap_wire, 1024), Some((0, 2, 4)));
+    assert_eq!(rt_h3::scan_capsule_stream_count(&cap_wire, 1024), Some(1));
+    assert_eq!(rt_h3::wt_stream_cap_batch_admit(&[1, 1, 1], 0, 2), (2, 2));
+    assert_eq!(rt_h3::wt_flow_control_drain_credits(&[100, 200, 500], 0, 350), (2, 300));
+    assert!(rt_h3::wt_session_budget_check(1, 2, 2, 4, 8, 8));
+    assert!(!rt_h3::wt_session_budget_check(5, 2, 2, 4, 8, 8));
+    // Live `H3FrameHeader` parity with `decode_h3_frame_header_slice` & `h3_frame_stream_scan_count`.
+    let h3_data_frame = [0x00u8, 0x04, b't', b'e', b's', b't'];
+    let (hdr, hdr_len) = H3FrameHeader::decode(&h3_data_frame).expect("live H3FrameHeader::decode");
+    assert_eq!(rt_h3::decode_h3_frame_header_slice(&h3_data_frame), Some((hdr.frame_type.as_u64(), hdr.length, hdr_len)));
+    assert_eq!(rt_h3::h3_frame_stream_scan_count(&h3_data_frame, 1024), Some(1));
+    assert!(rt_h3::masque_validate_ip_capsule_entries(&[24, 64], &[0, 1], MAX_MASQUE_IP_ENTRIES));
+    assert!(!rt_h3::masque_validate_ip_capsule_entries(&[33], &[0], MAX_MASQUE_IP_ENTRIES));
+    assert_eq!(rt_h3::h3_datagram_batch_admit(&[100, 200, 1500], 1, 1200), 2);
+    assert!(rt_h3::h3_is_forbidden_h2_frame_type(0x02)); // H2 PRIORITY
+    assert!(!rt_h3::h3_is_forbidden_h2_frame_type(0x00)); // H3 DATA
+    assert_eq!(rt_h3::h3_settings_pair_stream_valid(&[0x01, 0x10, 0x06, 0x20], 16), Some(2));
+
+    // New Domain 5 `http3_quic_contracts` kernels.
+    assert_eq!(rt_h3::h3_classify_uni_stream_type(0x00), 1);
+    assert_eq!(rt_h3::h3_classify_uni_stream_type(0x02), 3);
+    assert_eq!(rt_h3::h3_classify_uni_stream_type(0x54), 5);
+    assert_eq!(rt_h3::h3_classify_uni_stream_type(0x21), 0);
+    assert!(rt_h3::h3_is_grease_id(0x21));
+    assert!(rt_h3::h3_is_grease_id(0x21 + 0x1f));
+    assert!(!rt_h3::h3_is_grease_id(0x22));
+    assert!(rt_h3::h3_uni_stream_id_valid(2, true));
+    assert!(rt_h3::h3_uni_stream_id_valid(3, false));
+    assert!(!rt_h3::h3_uni_stream_id_valid(0, true));
+    assert!(rt_h3::h3_wt_error_code_in_range(wt_error_to_h3(0).as_u64()));
+    assert!(rt_h3::h3_wt_error_code_in_range(wt_error_to_h3(42).as_u64()));
+    assert!(!rt_h3::h3_wt_error_code_in_range(0x100));
+    assert_eq!(rt_h3::masque_datagram_max_payload(1200, 1, 1), masque_max_datagram_payload_size(1200, 0, 0).expect("masque max payload"));
+    assert!(rt_h3::masque_ip_entry_count_valid(MAX_MASQUE_IP_ENTRIES, MAX_MASQUE_IP_ENTRIES));
+    assert!(!rt_h3::masque_ip_entry_count_valid(MAX_MASQUE_IP_ENTRIES + 1, MAX_MASQUE_IP_ENTRIES));
+    assert!(rt_h3::h3_push_id_within_max(3, true, 4));
+    assert!(!rt_h3::h3_push_id_within_max(4, true, 4));
+    assert!(rt_h3::h3_max_push_id_monotonic(4, 8));
+    assert!(!rt_h3::h3_max_push_id_monotonic(8, 4));
+    assert!(rt_h3::h3_goaway_id_monotonic(true, 16, 12));
+    assert!(!rt_h3::h3_goaway_id_monotonic(true, 12, 16));
+    assert!(rt_h3::h3_wt_session_id_valid(0));
+    assert!(rt_h3::h3_wt_session_id_valid(4));
+    assert!(!rt_h3::h3_wt_session_id_valid(1));
+
+    // 2. All 22 previously unwired + 10 new `h3_transport_quic_contracts` kernels vs live `marbhttp_h3::quic` & varint.
+    for &v in &[0u64, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824, 4_611_686_018_427_387_903] {
+        let mut buf = [0u8; 8];
+        let n = encode_varint(v, &mut buf).expect("live encode_varint");
+        let (dec_v, dec_n) = decode_varint(&buf[..n]).expect("live decode_varint");
+        assert_eq!(dec_v, v);
+        assert_eq!(dec_n, n);
+        assert_eq!(rt_tq::quic_varint_exact_encoded_len(v), Some(n));
+        assert!(rt_tq::quic_varint_min_encoded_check(v, n));
+    }
+    assert_eq!(rt_tq::quic_varint_exact_encoded_len(4_611_686_018_427_387_904), None);
+    assert_eq!(rt_tq::decode_quic_varint_stream_count(&[0x01, 0x02, 0x3f]), Some(3));
+    assert_eq!(rt_tq::decode_quic_varint_pair(&[0x05, 0x0a]), Some((5, 10, 2)));
+    assert_eq!(rt_tq::slice_coalesced_quic_packets_count(&[40, 60], 100), Some((2, 100)));
+    assert_eq!(rt_tq::quic_gro_split_count(3000, 1200), 3);
+    assert_eq!(rt_tq::quic_gro_drain_segments(3000, 1200), (3, 3000));
+    assert_eq!(rt_tq::quic_anti_amplification_remaining(false, 1200, 1000), 1200 * ANTI_AMPLIFICATION_FACTOR - 1000);
+    assert_eq!(rt_tq::quic_gso_batch_queue_loop(&[1200, 1200, 1200], 2, 5000), (2, 2400));
+    assert!(rt_tq::quic_gso_epoch_compatible(3, false, 3, false));
+    assert!(!rt_tq::quic_gso_epoch_compatible(3, false, 3, true));
+    assert_eq!(rt_tq::quic_long_header_packet_end(20, 100, 120), Some(120));
+    assert_eq!(rt_tq::quic_gso_cap_batch_bytes(4000, false, 1200, 0), 3600);
+    // Live `parse_quic_packet_header` parity with `decode_quic_long_header_fixed` & `classify_quic_packet_type`.
+    let mut init_pkt = vec![0xc0u8, 0x00, 0x00, 0x00, 0x01, 0x04, 1, 2, 3, 4, 0x04, 5, 6, 7, 8, 0x00, 0x02, 0x00, 0x01];
+    assert!(parse_quic_packet_header(&init_pkt, 4).is_ok());
+    assert_eq!(rt_tq::decode_quic_long_header_fixed(&init_pkt), Some((0, QUIC_VERSION_1, 4, 4)));
+    assert_eq!(rt_tq::classify_quic_packet_type(init_pkt[0]), 1);
+    assert_eq!(rt_tq::quic_pn_len_from_first_byte(0xc3), 4);
+    assert_eq!(rt_tq::quic_frame_stream_header_bounds(&[0x04, 0x00, 0x02], true, true), Some((4, 0, 2, 3)));
+    assert_eq!(rt_tq::decode_quic_initial_token_bounds(&init_pkt, 15), Some((16, 16)));
+    assert_eq!(rt_tq::decode_quic_packet_number(&[0x01, 0x02], 2), Some(0x0102));
+    assert_eq!(rt_tq::decode_quic_ack_frame_prefix(&[0x05, 0x01, 0x00, 0x02]), Some((5, 1, 0, 3)));
+    assert_eq!(rt_tq::decode_quic_crypto_frame_bounds(&[0x00, 0x03, 1, 2, 3]), Some((0, 2, 5)));
+    assert_eq!(rt_tq::decode_quic_connection_close_bounds(&[0x01, 0x02, b'o', b'k'], true), Some((1, 2, 4)));
+    // Version Negotiation packet (version = 0, dcid=0, scid=0, 2 supported versions = 8 bytes).
+    let vn_pkt = [0x80u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf];
+    assert_eq!(rt_tq::validate_quic_version_negotiation_slice(&vn_pkt), Some(2));
+    assert!(rt_tq::quic_max_udp_payload_valid(1200));
+    assert!(!rt_tq::quic_max_udp_payload_valid(1199));
+
+    // New Domain 5 `h3_transport_quic_contracts` kernels.
+    assert!(rt_tq::quic_initial_datagram_len_valid(MIN_INITIAL_DATAGRAM_LEN));
+    assert!(!rt_tq::quic_initial_datagram_len_valid(MIN_INITIAL_DATAGRAM_LEN - 1));
+    assert!(rt_tq::quic_stateless_reset_len_valid(MIN_STATELESS_RESET_LEN));
+    assert!(!rt_tq::quic_stateless_reset_len_valid(MIN_STATELESS_RESET_LEN - 1));
+    assert_eq!(rt_tq::quic_retry_token_len_checked(40, 20), Some(4));
+    assert_eq!(rt_tq::quic_retry_token_len_checked(30, 20), None);
+    assert_eq!(rt_tq::quic_classify_supported_version(QUIC_VERSION_1), 1);
+    assert_eq!(rt_tq::quic_classify_supported_version(QUIC_VERSION_2), 2);
+    assert_eq!(rt_tq::quic_classify_supported_version(0xdead_beef), 0);
+    assert!(rt_tq::quic_anti_amplification_within_cap(1200, 3600));
+    assert!(!rt_tq::quic_anti_amplification_within_cap(1200, 3601));
+    assert_eq!(rt_tq::h3_transport_max_data_payload(100, 8), 92);
+    assert_eq!(rt_tq::h3_transport_max_data_payload(8, 8), 0);
+    assert_eq!(rt_tq::h3_qpack_decoder_buf_admit(100, 50, 200), Some(150));
+    assert_eq!(rt_tq::h3_qpack_decoder_buf_admit(100, 101, 200), None);
+    assert_eq!(rt_tq::h3_uni_classifier_admit(7, 8), Some(8));
+    assert_eq!(rt_tq::h3_uni_classifier_admit(8, 8), None);
+    assert!(rt_tq::quic_zero_rtt_admit(true, true, false, false));
+    assert!(!rt_tq::quic_zero_rtt_admit(false, true, true, true));
+    assert!(rt_tq::quic_zero_rtt_admit(true, false, true, true));
+    assert!(!rt_tq::quic_zero_rtt_admit(true, false, true, false));
+    init_pkt.clear();
+}

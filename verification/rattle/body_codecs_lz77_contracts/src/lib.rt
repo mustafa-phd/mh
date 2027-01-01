@@ -987,3 +987,114 @@ pub fn gzip_trailer_isize_matches(total_out: u64, trailer_isize: u32) -> bool
     (total_out as u32) == trailer_isize
 }
 
+/// Models `marbhttp-body/src/codec.rs::AllowedEncodings` bitmask membership check
+/// (`IDENTITY=1, GZIP=2, DEFLATE=4, ZSTD=8, BR=16`).
+#[total]
+pub fn codec_allowed_encodings_contains(mask: u8, bit: u8) -> bool
+    requires { bit ≤ 16 }
+    ensures { bit ≡ 0 → result ≡ false }
+{
+    bit != 0 && (mask & bit) != 0
+}
+
+/// Models `marbhttp-body/src/zstd.rs::MAX_BLOCK_SIZE` RFC 8878 §3.1.1.2.3 Zstd block size cap (`<= 131_072` bytes).
+#[total]
+pub fn zstd_block_size_within_max(block_size: usize, window_size: usize) -> bool
+    ensures { 131072 < block_size → result ≡ false }
+    ensures { window_size < block_size → result ≡ false }
+    ensures { block_size ≤ 131072 → block_size ≤ window_size → result ≡ true }
+{
+    block_size <= 131_072 && block_size <= window_size
+}
+
+/// Models `marbhttp-body/src/zstd.rs::MAX_HUFF_BITS` RFC 8878 §4.2.1 Zstd Huffman max code bit length (`<= 11`).
+#[total]
+pub fn zstd_huffman_bits_valid(bits: u8) -> bool
+    ensures { 1 ≤ bits → bits ≤ 11 → result ≡ true }
+    ensures { bits ≡ 0 → result ≡ false }
+    ensures { 11 < bits → result ≡ false }
+{
+    bits >= 1 && bits <= 11
+}
+
+/// Models `marbhttp-body/src/zstd.rs::MAX_LL_LOG`, `MAX_OF_LOG`, `MAX_ML_LOG` FSE accuracy log limits:
+/// kind `0 = LL (<=9)`, `1 = OF (<=8)`, `2 = ML (<=9)`.
+#[total]
+pub fn zstd_fse_accuracy_log_valid(kind: u8, log: u8) -> bool
+    ensures { kind ≡ 0 → log ≤ 9 → result ≡ true }
+    ensures { kind ≡ 0 → 9 < log → result ≡ false }
+    ensures { kind ≡ 1 → log ≤ 8 → result ≡ true }
+    ensures { kind ≡ 1 → 8 < log → result ≡ false }
+    ensures { kind ≡ 2 → log ≤ 9 → result ≡ true }
+    ensures { kind ≡ 2 → 9 < log → result ≡ false }
+    ensures { 2 < kind → result ≡ false }
+{
+    if kind == 0 || kind == 2 {
+        log <= 9
+    } else if kind == 1 {
+        log <= 8
+    } else {
+        false
+    }
+}
+
+/// Models `marbhttp-body/src/zstd.rs::DEFAULT_MAX_ZSTD_DICT_BYTES` dictionary size admission.
+#[total]
+pub fn zstd_dict_size_admit(dict_len: usize, max_dict_bytes: usize) -> bool
+    ensures { dict_len ≤ max_dict_bytes → result ≡ true }
+    ensures { max_dict_bytes < dict_len → result ≡ false }
+{
+    dict_len <= max_dict_bytes
+}
+
+/// Models `marbhttp-body/src/brotli.rs::DEFAULT_MAX_BROTLI_DICT_BYTES` shared dictionary size admission.
+#[total]
+pub fn brotli_dict_size_admit(dict_len: usize, max_dict_bytes: usize) -> bool
+    ensures { dict_len ≤ max_dict_bytes → result ≡ true }
+    ensures { max_dict_bytes < dict_len → result ≡ false }
+{
+    dict_len <= max_dict_bytes
+}
+
+/// Models `marbhttp-body/src/brotli.rs::BR_FAST_BITS` RFC 7932 §3.2 Huffman code length ceiling (`1..=15` bits).
+#[total]
+pub fn brotli_huffman_code_len_valid(code_bits: u8) -> bool
+    ensures { 1 ≤ code_bits → code_bits ≤ 15 → result ≡ true }
+    ensures { code_bits ≡ 0 → result ≡ false }
+    ensures { 15 < code_bits → result ≡ false }
+{
+    code_bits >= 1 && code_bits <= 15
+}
+
+/// Models `marbhttp-body/src/brotli.rs::BR_FAST_BITS` Brotli window bits range (`10..=24` per RFC 7932 §9.1).
+#[total]
+pub fn brotli_wbits_range_valid(wbits: u8) -> bool
+    ensures { 10 ≤ wbits → wbits ≤ 24 → result ≡ true }
+    ensures { wbits < 10 → result ≡ false }
+    ensures { 24 < wbits → result ≡ false }
+{
+    wbits >= 10 && wbits <= 24
+}
+
+/// Models `marbhttp-body/src/zstd.rs::MAX_WEIGHT_FSE_LOG` Zstd Huffman weight FSE log ceiling (`<= 6`).
+#[total]
+pub fn zstd_weight_fse_log_valid(log: u8) -> bool
+    ensures { log ≤ 6 → result ≡ true }
+    ensures { 6 < log → result ≡ false }
+{
+    log <= 6
+}
+
+/// Models `marbhttp-body/src/codec.rs::DEFAULT_MAX_ZSTD_WINDOW_BYTES` LZ77 back-reference distance validity:
+/// distance must be `>= 1`, `<= produced`, and `<= max_window`.
+#[total]
+pub fn lz77_backref_distance_valid(distance: usize, produced: usize, max_window: usize) -> bool
+    ensures { distance ≡ 0 → result ≡ false }
+    ensures { produced < distance → result ≡ false }
+    ensures { max_window < distance → result ≡ false }
+    ensures { 1 ≤ distance → distance ≤ produced → distance ≤ max_window → result ≡ true }
+{
+    distance >= 1 && distance <= produced && distance <= max_window
+}
+
+

@@ -96,3 +96,161 @@ pub fn scan_path_end_scalar(buf: &[u8], start: usize) -> usize
     }
     i
 }
+
+/// Validates RFC 9110 §5.6.2 HTTP `tchar` byte predicate (alphanumeric or token punctuation),
+/// matching `marbhttp-header/src/simd.rs::TCHAR_A`.
+#[total]
+pub fn is_http_tchar_scalar(b: u8) -> bool
+    ensures { b < 33 → result ≡ false }
+    ensures { 127 ≤ b → result ≡ false }
+    ensures { 48 ≤ b → b ≤ 57 → result ≡ true }
+    ensures { 65 ≤ b → b ≤ 90 → result ≡ true }
+    ensures { 97 ≤ b → b ≤ 122 → result ≡ true }
+{
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 33
+        || b == 35
+        || b == 36
+        || b == 37
+        || b == 38
+        || b == 39
+        || b == 42
+        || b == 43
+        || b == 45
+        || b == 46
+        || b == 94
+        || b == 95
+        || b == 96
+        || b == 124
+        || b == 126
+}
+
+/// Validates HTTP header field-value VCHAR/OWS byte (`0x21..=0x7e`, SP `0x20`, HTAB `0x09`),
+/// matching `marbhttp-header/src/scalar.rs::pack_fused`.
+#[total]
+pub fn is_header_vchar_or_ows(b: u8) -> bool
+    ensures { b ≡ 9 → result ≡ true }
+    ensures { 32 ≤ b → b ≤ 126 → result ≡ true }
+    ensures { b < 32 → b ≢ 9 → result ≡ false }
+    ensures { 127 ≤ b → result ≡ false }
+{
+    b == 9 || (b >= 32 && b <= 126)
+}
+
+/// Models `marbhttp-header/src/scalar.rs::MAX_TOTAL` header-block size admission bound:
+/// ensures total parsed header bytes stay within the 32-bit packed fused offset limit (`<= 0x00ff_ffff`).
+#[total]
+pub fn header_total_within_max(total: usize) -> bool
+    ensures { total ≤ 16777215 → result ≡ true }
+    ensures { 16777215 < total → result ≡ false }
+{
+    total <= 16_777_215
+}
+
+/// Models `marbhttp-header/src/span.rs::MAX_HEADERS` fixed-capacity header slot admission.
+#[total]
+pub fn header_slot_admit(count: usize, max_headers: usize) -> Option<usize>
+    requires { count ≤ max_headers }
+    ensures { count ≡ max_headers → result ≡ None }
+    ensures { count < max_headers → result ≡ Some (count + 1) }
+{
+    if count >= max_headers {
+        None
+    } else {
+        Some(count + 1)
+    }
+}
+
+/// Models `marbhttp-header/src/span.rs::status_code` three-ASCII-digit HTTP status decoding
+/// (`100..=599` or general `0..=999` decimal decoding from 3 ASCII digits).
+#[total]
+pub fn decode_http_status_3digits(d0: u8, d1: u8, d2: u8) -> Option<u16>
+    ensures { d0 < 48 → result ≡ None }
+    ensures { 57 < d0 → result ≡ None }
+    ensures { d1 < 48 → result ≡ None }
+    ensures { 57 < d1 → result ≡ None }
+    ensures { d2 < 48 → result ≡ None }
+    ensures { 57 < d2 → result ≡ None }
+    ensures {
+        48 ≤ d0 → d0 ≤ 57 → 48 ≤ d1 → d1 ≤ 57 → 48 ≤ d2 → d2 ≤ 57
+        → result ≡ Some ((d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48))
+    }
+{
+    if d0 >= 48 && d0 <= 57 && d1 >= 48 && d1 <= 57 && d2 >= 48 && d2 <= 57 {
+        Some(((d0 - 48) as u16) * 100 + ((d1 - 48) as u16) * 10 + ((d2 - 48) as u16))
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-header/src/media.rs::parse_qvalue` milli-weight ceiling (`0..=1000`):
+/// accepts `1.000` (`whole == 1 && frac == 0`) or `0.xxx` (`whole == 0 && frac <= 999`).
+#[total]
+pub fn media_qvalue_milli(whole: u8, frac: u16) -> Option<u16>
+    ensures { whole ≡ 0 → frac ≤ 999 → result ≡ Some frac }
+    ensures { whole ≡ 0 → 999 < frac → result ≡ None }
+    ensures { whole ≡ 1 → frac ≡ 0 → result ≡ Some 1000 }
+    ensures { whole ≡ 1 → 0 < frac → result ≡ None }
+    ensures { 1 < whole → result ≡ None }
+{
+    if whole == 0 && frac <= 999 {
+        Some(frac)
+    } else if whole == 1 && frac == 0 {
+        Some(1000)
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-header/src/cache.rs::DEFAULT_HEURISTIC_PERCENT` heuristic freshness lifetime:
+/// computes `min(delta_secs * pct / 100, max_age)` without overflow for bounded deltas.
+#[total]
+pub fn cache_heuristic_freshness_secs(delta_secs: u64, pct: u64, max_age: u64) -> u64
+    requires { pct ≤ 100 }
+    requires { delta_secs ≤ 1000000000000 }
+    ensures { result ≤ max_age }
+    ensures { result ≤ delta_secs }
+{
+    let raw = (delta_secs * pct) / 100;
+    if raw <= max_age {
+        raw
+    } else {
+        max_age
+    }
+}
+
+/// Models `marbhttp-header/src/cache.rs::DEFAULT_MAX_STORED_BYTES` cache response storage admission.
+#[total]
+pub fn cache_response_size_admit(body_len: usize, max_stored: usize) -> bool
+    ensures { body_len ≤ max_stored → result ≡ true }
+    ensures { max_stored < body_len → result ≡ false }
+{
+    body_len <= max_stored
+}
+
+/// Models `marbhttp-header/src/span.rs::match_header_span` safe slice extraction:
+/// returns `Some(off + len)` when `off + len <= buf_len`.
+#[total]
+pub fn header_span_end_checked(off: usize, len: usize, buf_len: usize) -> Option<usize>
+    requires { off ≤ buf_len }
+    ensures { len > buf_len - off → result ≡ None }
+    ensures { len ≤ buf_len - off → result ≡ Some (off + len) }
+{
+    if len > buf_len - off {
+        None
+    } else {
+        Some(off + len)
+    }
+}
+
+/// Models `marbhttp-header/src/media.rs::ContentCoding` bitmask membership check (`bit != 0`).
+#[total]
+pub fn content_coding_mask_has(mask: u8, bit: u8) -> bool
+    requires { bit ≤ 31 }
+    ensures { bit ≡ 0 → result ≡ false }
+{
+    bit != 0 && (mask & bit) != 0
+}
+
