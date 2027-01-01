@@ -1,4 +1,4 @@
-use crate::common::enc_with;
+use crate::common::{assert_enc_err, enc_with, with_sink};
 use marbhttp_header_secure::{
     auth::{decode_basic_into, encode_basic, encode_bearer, encode_challenge, encode_challenge_token68, is_valid_token68, parse_authorization, parse_challenges, AuthError, AuthPayload, AuthScheme, Credentials},
     classify_known_header,
@@ -312,16 +312,12 @@ fn auth_credentials_basic_ct_and_challenges() {
     ] {
         assert_eq!(decode_basic_into(b64, &mut dec), Err(err));
     }
-    let (mut wire, mut tiny) = ([0u8; 128], [0u8; 4]);
-    assert_eq!((encode_basic(b"a:b", b"c", &mut SliceSink::new(&mut wire)), encode_basic(b"a", b"b\r\nc", &mut SliceSink::new(&mut wire))), (Err(AuthError::InvalidSyntax), Err(AuthError::InvalidControlByte)));
+    assert_enc_err(128, AuthError::InvalidSyntax, |s| encode_basic(b"a:b", b"c", s));
+    assert_enc_err(128, AuthError::InvalidControlByte, |s| encode_basic(b"a", b"b\r\nc", s));
     let bwire = enc_with(128, |s| encode_bearer(b"eyJhbGciOiJIUzI1NiJ9.payload.sig==", s));
-    let (bcred, mut tsink) = (parse_authorization(&bwire).unwrap(), SliceSink::new(&mut tiny));
-    assert!(
-        matches!(bcred, Credentials::Bearer(b"eyJhbGciOiJIUzI1NiJ9.payload.sig=="))
-            && !format!("{bcred:?}").contains("eyJhbGci")
-            && encode_bearer(b"abcdef", &mut tsink) == Err(AuthError::BufferTooSmall)
-            && tsink.as_slice().is_empty()
-    );
+    let bcred = parse_authorization(&bwire).unwrap();
+    assert!(matches!(bcred, Credentials::Bearer(b"eyJhbGciOiJIUzI1NiJ9.payload.sig==")) && !format!("{bcred:?}").contains("eyJhbGci"));
+    assert_enc_err(4, AuthError::BufferTooSmall, |s| encode_bearer(b"abcdef", s));
     let Credentials::Digest(iter) = parse_authorization(br#"Digest username="Mufasa", realm="http-auth@example.org", qop=auth"#).unwrap() else { panic!("expected Digest") };
     let params: Vec<_> = iter.collect::<Result<_, _>>().unwrap();
     assert_eq!(
@@ -373,30 +369,22 @@ fn auth_simd_token68_and_chunked_basic_boundaries() {
     ] {
         assert_eq!(parse_authorization(raw), exp);
     }
-    let mut tmp = [0u8; 64];
-    assert_eq!(
-        (
-            encode_bearer(b"tok\x01", &mut SliceSink::new(&mut tmp)),
-            encode_bearer(b"bad tok", &mut SliceSink::new(&mut tmp)),
-            encode_challenge_token68(AuthScheme::Bearer, b"tok\x01", &mut SliceSink::new(&mut tmp)),
-            encode_basic(b"u:s\x01", b"p", &mut SliceSink::new(&mut tmp))
-        ),
-        (Err(AuthError::InvalidControlByte), Err(AuthError::InvalidToken68), Err(AuthError::InvalidControlByte), Err(AuthError::InvalidSyntax))
-    );
-    let (mut wire, mut dec) = ([0u8; 512], [0u8; 512]);
+    assert_enc_err(64, AuthError::InvalidControlByte, |s| encode_bearer(b"tok\x01", s));
+    assert_enc_err(64, AuthError::InvalidToken68, |s| encode_bearer(b"bad tok", s));
+    assert_enc_err(64, AuthError::InvalidControlByte, |s| encode_challenge_token68(AuthScheme::Bearer, b"tok\x01", s));
+    assert_enc_err(64, AuthError::InvalidSyntax, |s| encode_basic(b"u:s\x01", b"p", s));
+    let mut dec = [0u8; 512];
     for ulen in [0usize, 1, 2, 3, 7, 11, 12, 13, 25, 48, 70] {
         for plen in [0usize, 1, 2, 3, 11, 12, 13, 35, 60, 110] {
             let (user, pass): (Vec<u8>, Vec<u8>) = ((0..ulen).map(|i| b'a' + (i % 26) as u8).collect(), (0..plen).map(|i| b'0' + (i % 10) as u8).collect());
-            let mut sink = SliceSink::new(&mut wire);
-            let n = encode_basic(&user, &pass, &mut sink).unwrap();
-            assert_eq!(n, sink.as_slice().len());
-            let Credentials::Basic(b64) = parse_authorization(sink.as_slice()).unwrap() else { panic!("expected Basic") };
+            let wire = enc_with(512, |s| encode_basic(&user, &pass, s));
+            let Credentials::Basic(b64) = parse_authorization(&wire).unwrap() else { panic!("expected Basic") };
             let pair = decode_basic_into(b64, &mut dec).unwrap();
             assert_eq!((pair.user_id, pair.password), (user.as_slice(), pass.as_slice()));
             #[cfg(feature = "alloc")]
             {
                 let mut vsink = Vec::new();
-                assert_eq!((encode_basic(&user, &pass, &mut vsink).unwrap(), vsink.as_slice()), (n, sink.as_slice()));
+                assert_eq!((encode_basic(&user, &pass, &mut vsink).unwrap(), vsink.as_slice()), (wire.len(), wire.as_slice()));
             }
         }
     }
@@ -406,7 +394,7 @@ fn auth_simd_token68_and_chunked_basic_boundaries() {
 }
 #[test]
 fn auth_basic_bridge_61_to_96_byte_credentials_regression() {
-    let (mut wire, mut dec) = ([0u8; 256], [0u8; 128]);
+    let mut dec = [0u8; 128];
     // Exhaustively cover total credential lengths 61..=96 (the bridge-buffer window inside
     // encode_basic_into and encode_basic_sink's enc_len <= 128 path) across all ulen % 3
     // residues as well as empty-password tail cases (blen = 1, 2, 3).
@@ -415,17 +403,16 @@ fn auth_basic_bridge_61_to_96_byte_credentials_regression() {
             let ulen = total - 1 - plen;
             let user: Vec<u8> = (0..ulen).map(|i| b'a' + (i % 26) as u8).collect();
             let pass: Vec<u8> = (0..plen).map(|i| b'!' + (i % 90) as u8).collect();
-            let mut sink = SliceSink::new(&mut wire);
-            let n = encode_basic(&user, &pass, &mut sink).unwrap();
+            let (n, wire) = with_sink::<256, _>(|s| encode_basic(&user, &pass, s).unwrap());
             let expected_len = 6 + total.div_ceil(3) * 4;
-            assert_eq!((n, sink.as_slice().len()), (expected_len, expected_len), "total={total}, ulen={ulen}, plen={plen}");
-            let Credentials::Basic(b64) = parse_authorization(sink.as_slice()).unwrap() else { panic!("expected Basic") };
+            assert_eq!((n, wire.len()), (expected_len, expected_len), "total={total}, ulen={ulen}, plen={plen}");
+            let Credentials::Basic(b64) = parse_authorization(&wire).unwrap() else { panic!("expected Basic") };
             let pair = decode_basic_into(b64, &mut dec).unwrap();
             assert_eq!((pair.user_id, pair.password), (user.as_slice(), pass.as_slice()));
             #[cfg(feature = "alloc")]
             {
                 let mut vsink = Vec::new();
-                assert_eq!((encode_basic(&user, &pass, &mut vsink).unwrap(), vsink.as_slice()), (n, sink.as_slice()));
+                assert_eq!((encode_basic(&user, &pass, &mut vsink).unwrap(), vsink.as_slice()), (n, wire.as_slice()));
             }
             let mut short = [0u8; 256];
             let mut short_sink = SliceSink::new(&mut short[..expected_len - 1]);

@@ -971,13 +971,10 @@ mod perf_cliffs {
         let cl_name = push(b"content-length");
         let cl_val = push(b"42");
         let hdrs = [Header { name: h_name, value: h_val }, Header { name: cl_name, value: cl_val }];
-        let mut wire_buf = [0u8; 256];
-        let mut wire_sink = marbhttp_header_secure::SliceSink::new(&mut wire_buf);
-        let direct = write_verified_http1_request((m, a, p, Some(h_val)), &hdrs, &buf, &cfg, &mut wire_sink).unwrap();
-        let wire = wire_sink.as_slice();
-        let re_verified = verify_http1_request_head(wire, &cfg).unwrap();
+        let (direct, wire) = super::with_sink::<256, _>(|s| write_verified_http1_request((m, a, p, Some(h_val)), &hdrs, &buf, &cfg, s).unwrap());
+        let re_verified = verify_http1_request_head(&wire, &cfg).unwrap();
         assert_eq!(direct, re_verified);
-        assert_eq!(direct.host.map(|s| s.as_slice(wire)), re_verified.host.map(|s| s.as_slice(wire)));
+        assert_eq!(direct.host.map(|s| s.as_slice(&wire)), re_verified.host.map(|s| s.as_slice(&wire)));
     }
     #[test]
     fn range_5_to_8_digit_fast_path() {
@@ -1089,21 +1086,15 @@ mod perf_cliffs {
     }
     #[test]
     fn api_harmonization_and_header_dedup_parity() {
-        use core::hash::{Hash, Hasher};
+        use crate::common::hash_of;
         use marbhttp_header::span::diagnostic::SyntaxErrorKind;
         use marbhttp_header::span::SpanConfig;
         use marbhttp_header::uri::{PathNormError, UriNormalizeError};
         use marbhttp_header::ParserConfig;
-        use std::collections::hash_map::DefaultHasher;
         // SyntaxErrorKind implements core::error::Error
         let err_ref: &dyn core::error::Error = &SyntaxErrorKind::Method;
         assert!(!err_ref.to_string().is_empty());
         // ParserConfig and SpanConfig implement Hash
-        fn hash_of<T: Hash>(v: &T) -> u64 {
-            let mut h = DefaultHasher::new();
-            v.hash(&mut h);
-            h.finish()
-        }
         let mut pc_mod = ParserConfig::new();
         pc_mod.allow_spaces_after_header_name_in_responses(true);
         let mut sc_mod = SpanConfig::new();
@@ -1141,10 +1132,9 @@ mod perf_cliffs {
             use marbhttp_header::uri::{resolve_reference_slice, UriBuilder};
             use marbhttp_header::websocket::{SecWebSocketAccept, SecWebSocketKey};
             let key = SecWebSocketKey::parse(b"dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+            let (_, uri_out) = super::with_sink::<64, _>(|s| UriBuilder::new().path(b"/reexport").write_into(s).unwrap());
             let mut out = [0u8; 64];
-            let mut s = marbhttp_header::SliceSink::new(&mut out);
-            UriBuilder::new().path(b"/reexport").write_into(&mut s).unwrap();
-            assert_eq!((SecWebSocketAccept::from(key).as_bytes(), s.as_slice()), (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", b"/reexport".as_slice()));
+            assert_eq!((SecWebSocketAccept::from(key).as_bytes(), uri_out.as_slice()), (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", b"/reexport".as_slice()));
             assert_eq!(resolve_reference_slice(b"http://a/b/c/d;p?q", b"../g", &mut out).unwrap(), b"http://a/b/g");
         }
         // From<UriNormalizeError> for PathNormError
@@ -1166,7 +1156,7 @@ mod perf_cliffs {
     }
 }
 
-mod wave_46a_header_tests {
+mod header_codec_and_lenient_tests {
     use marbhttp_header::cond::{CacheControl, EntityTag};
     use marbhttp_header::media::{Accept, AcceptLanguage, ContentEncoding, MediaType};
     use marbhttp_header::range::{parse_byte_ranges_into, parse_range_header, ByteRangeSpec};
@@ -1188,9 +1178,8 @@ mod wave_46a_header_tests {
 
         // Direct encoding / Display parity for MediaType, EntityTag, CacheControl, ContentEncoding
         fn check_fmt<T: core::fmt::Display>(v: T, enc: impl FnOnce(&T, &mut SliceSink<'_>) -> usize, expected: &str) {
-            let mut buf = [0u8; 128];
-            let n = enc(&v, &mut SliceSink::new(&mut buf));
-            assert_eq!((&buf[..n], v.to_string().as_str()), (expected.as_bytes(), expected));
+            let (n, out) = crate::common::with_sink::<128, _>(|s| enc(&v, s));
+            assert_eq!((&out[..n], v.to_string().as_str()), (expected.as_bytes(), expected));
         }
         check_fmt(MediaType::APPLICATION_JSON, |v, s| v.encode(s).unwrap(), "application/json");
         check_fmt(EntityTag::parse(br#"W/"v42-etag""#).unwrap(), |v, s| v.encode(s).unwrap(), r#"W/"v42-etag""#);
@@ -1259,7 +1248,7 @@ mod wave_46a_header_tests {
     }
 }
 
-mod wave_55a2_header_simd_tests {
+mod header_simd_and_lazy_tests {
     use marbhttp_header::lazy::{build_header_index, index_headers, parse_head};
     use marbhttp_header::span::{
         parse_headers_resume, parse_request, parse_request_resume, parse_request_resume_with_headers, parse_request_secure, parse_request_secure_default, parse_request_secure_default_resume, parse_request_secure_resume,

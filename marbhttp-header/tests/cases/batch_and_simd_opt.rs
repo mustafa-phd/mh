@@ -233,7 +233,7 @@ fn uri_origin_and_abs_http_boundaries_and_ports() {
 }
 
 #[test]
-fn wave112_pipelined_batch_with_offsets_plain_and_secure() {
+fn pipelined_batch_with_offsets_plain_and_secure() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::span::{self, Request, Response, SecureConfig};
 
@@ -284,7 +284,7 @@ fn wave112_pipelined_batch_with_offsets_plain_and_secure() {
 }
 
 #[test]
-fn wave112_lazy_batch_41b_boundary_and_offsets() {
+fn lazy_batch_41b_boundary_and_offsets() {
     use crate::tiers::with_all_tiers;
     use marbhttp_header::lazy::{self, LazyHead};
 
@@ -316,7 +316,7 @@ fn wave112_lazy_batch_41b_boundary_and_offsets() {
 }
 
 #[test]
-fn wave113_accept_negotiate_64_slot_and_overflow_fallback() {
+fn accept_negotiate_64_slot_and_overflow_fallback() {
     use marbhttp_header::media::Accept;
 
     let offered64: Vec<String> = (0..64).map(|i| format!("application/vnd.t{i:02}+json; v=\"{i}\"")).collect();

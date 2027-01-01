@@ -1,3 +1,4 @@
+use crate::common::{enc_with, with_sink};
 use marbhttp_header_secure::{
     base64::{self, decode_url_nopad_into_sink, encode_url_nopad_into_sink},
     client_cert, compression_dict,
@@ -8,7 +9,7 @@ use marbhttp_header_secure::{
         self, is_compressible_content_type, negotiate_transcoding, parse_qvalue, AcceptEncoding, TranscodeAction, TranscodeEncoding, TranscodeError, TranscodeGuardReason, TranscodePolicy, TranscodeRequest,
         DEFAULT_TRANSCODE_PREFERENCE,
     },
-    ByteSink, SinkOverflow, SliceSink,
+    ByteSink, SinkOverflow,
 };
 
 #[test]
@@ -214,18 +215,16 @@ fn builder_and_sink_uniformity_cors_redirect_and_base64() {
     assert!(!cfg.strip_sensitive_entries);
 
     // base64 sink helpers accept both concrete ByteSink and &mut dyn ByteSink
-    let mut enc_buf = [0u8; 32];
-    let mut enc_sink = SliceSink::new(&mut enc_buf);
-    let n = encode_url_nopad_into_sink(b"wave114e", &mut enc_sink).unwrap();
-    let mut dec_buf = [0u8; 32];
-    let mut dec_sink = SliceSink::new(&mut dec_buf);
-    let dyn_sink: &mut dyn ByteSink = &mut dec_sink;
-    let m = decode_url_nopad_into_sink(&enc_buf[..n], dyn_sink, SinkOverflow).unwrap();
-    assert_eq!(&dec_buf[..m], b"wave114e");
+    let enc_out = enc_with(32, |s| encode_url_nopad_into_sink(b"wave114e", s));
+    let (m, dec_out) = with_sink::<32, _>(|s| {
+        let dyn_sink: &mut dyn ByteSink = s;
+        decode_url_nopad_into_sink(&enc_out, dyn_sink, SinkOverflow).unwrap()
+    });
+    assert_eq!((m, dec_out.as_slice()), (8, b"wave114e".as_slice()));
 }
 
 #[test]
-fn transcode_csp_redirect_compression_client_cert_base64_wave111a() {
+fn transcode_csp_redirect_compression_client_cert_base64() {
     assert!(transcode::has_no_transform(b"public, max-age=60, No-Transform"));
     assert!(!transcode::has_no_transform(b"public, foo=\"no-transform\", max-age=60"));
     assert!(!transcode::has_no_transform(b"no-store"));
@@ -240,20 +239,12 @@ fn transcode_csp_redirect_compression_client_cert_base64_wave111a() {
     assert_eq!(pol.get_name(b"default-src").unwrap().sources().count(), 3);
 
     let uad = compression_dict::UseAsDictionary::parse(b"match=\"/app/*\", id=\"v1\", type=raw").unwrap();
-    let mut enc = [0u8; 128];
-    let mut sink = SliceSink::new(&mut enc);
-    uad.encode(&mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"match=\"/app/*\", id=\"v1\", type=raw");
+    assert_eq!(enc_with(128, |s| uad.encode(s)), b"match=\"/app/*\", id=\"v1\", type=raw");
 
     let der = [0x30u8; 128];
-    let mut cert_buf = [0u8; 256];
-    let mut cert_sink = SliceSink::new(&mut cert_buf);
-    client_cert::encode_client_cert(&der, &mut cert_sink).unwrap();
-    let parsed = client_cert::ClientCert::parse(cert_sink.as_slice()).unwrap();
-    let mut decoded_buf = [0u8; 128];
-    let mut decoded_sink = SliceSink::new(&mut decoded_buf);
-    parsed.decode_der_into(&mut decoded_sink).unwrap();
-    assert_eq!(decoded_sink.as_slice(), &der);
+    let cert_out = enc_with(256, |s| client_cert::encode_client_cert(&der, s));
+    let parsed = client_cert::ClientCert::parse(&cert_out).unwrap();
+    assert_eq!(enc_with(128, |s| parsed.decode_der_into(s)), der);
 
     let mut b64_out = [0u8; 64];
     let n = base64::decode_url_nopad_into(b"SGVsbG8td29ybGRfMTIz", &mut b64_out).unwrap();
