@@ -643,7 +643,19 @@ fn parse_origin_content_encoding(raw: Option<&[u8]>) -> ParsedOriginEncoding {
     }
 }
 
-fn parse_qvalue(raw: &[u8]) -> Option<u16> {
+/// Parses an RFC 9110 §12.4.2 qvalue (`0`, `0.`, `0.0..0.999`, `1`, `1.`, `1.0..1.000`)
+/// into fixed-point thousandths (`0..=1000`), returning `None` on invalid syntax.
+///
+/// ```
+/// use marbhttp_header_secure::transcode::parse_qvalue;
+///
+/// assert_eq!(parse_qvalue(b"1"), Some(1000));
+/// assert_eq!(parse_qvalue(b"0.75"), Some(750));
+/// assert_eq!(parse_qvalue(b"0.001"), Some(1));
+/// assert_eq!(parse_qvalue(b"0"), Some(0));
+/// assert_eq!(parse_qvalue(b"1.5"), None);
+/// ```
+pub fn parse_qvalue(raw: &[u8]) -> Option<u16> {
     let s = trim_ows(raw);
     if s.is_empty() {
         return None;
@@ -682,20 +694,40 @@ fn parse_qvalue(raw: &[u8]) -> Option<u16> {
     None
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ParsedAcceptEncoding {
+/// Parsed RFC 9110 §12.5.3 `Accept-Encoding` preference table with fixed-point q-values (`0..=1000`).
+///
+/// Zero-allocation and `no_std`-compatible.
+///
+/// ```
+/// use marbhttp_header_secure::transcode::{
+///     AcceptEncoding, TranscodeEncoding, DEFAULT_TRANSCODE_PREFERENCE,
+/// };
+///
+/// let ae = AcceptEncoding::parse(b"gzip;q=0.75, br;q=0.9, zstd;q=1.0").unwrap();
+/// assert_eq!(ae.quality(TranscodeEncoding::Zstd), 1000);
+/// assert_eq!(ae.quality(TranscodeEncoding::Brotli), 900);
+/// assert_eq!(ae.quality(TranscodeEncoding::Gzip), 750);
+/// assert_eq!(ae.select(&DEFAULT_TRANSCODE_PREFERENCE, false), Some(TranscodeEncoding::Zstd));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AcceptEncoding {
     explicit: [Option<u16>; 7],
     wildcard: Option<u16>,
 }
 
-impl ParsedAcceptEncoding {
-    const fn identity_only() -> Self {
+crate::impl_default!(AcceptEncoding => Self::identity_only());
+
+impl AcceptEncoding {
+    /// Returns an [`AcceptEncoding`] accepting only `identity` (`q=1.0`).
+    #[inline(always)]
+    pub const fn identity_only() -> Self {
         let mut explicit = [None; 7];
         explicit[TranscodeEncoding::Identity.index()] = Some(1000);
         Self { explicit, wildcard: None }
     }
 
-    fn parse(raw: &[u8]) -> Result<Self, TranscodeError> {
+    /// Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value with zero heap allocations.
+    pub fn parse(raw: &[u8]) -> Result<Self, TranscodeError> {
         let trimmed = trim_ows(raw);
         if trimmed.is_empty() {
             return Ok(Self::identity_only());
@@ -712,6 +744,7 @@ impl ParsedAcceptEncoding {
             let coding = trim_ows(parts.next().unwrap_or(b""));
             ensure!(!coding.is_empty(), TranscodeError::InvalidAcceptEncoding);
             let mut q = 1000u16;
+            let mut saw_q = false;
             for param in parts {
                 let p = trim_ows(param);
                 if p.is_empty() {
@@ -721,13 +754,18 @@ impl ParsedAcceptEncoding {
                 let pname = trim_ows(&p[..eq]);
                 let pval = trim_ows(&p[eq + 1..]);
                 if pname.len() == 1 && (pname[0] == b'q' || pname[0] == b'Q') {
+                    ensure!(!saw_q, TranscodeError::InvalidAcceptEncoding);
                     q = parse_qvalue(pval).ok_or(TranscodeError::InvalidAcceptEncoding)?;
+                    saw_q = true;
                 }
             }
             if coding == b"*" {
                 out.wildcard = Some(q);
             } else if let Some(enc) = TranscodeEncoding::parse_token(coding) {
-                out.explicit[enc.index()] = Some(q);
+                let slot = &mut out.explicit[enc.index()];
+                if slot.is_none_or(|prev| q > prev) {
+                    *slot = Some(q);
+                }
             }
         }
         if !any_item {
@@ -736,50 +774,73 @@ impl ParsedAcceptEncoding {
         Ok(out)
     }
 
-    #[inline]
-    fn q_for(&self, enc: TranscodeEncoding) -> u16 {
+    /// Returns the explicit q-value (`0..=1000`) declared for `enc`, if any.
+    #[inline(always)]
+    pub const fn explicit_quality(self, enc: TranscodeEncoding) -> Option<u16> {
+        self.explicit[enc.index()]
+    }
+
+    /// Returns the wildcard (`*`) q-value (`0..=1000`), if present.
+    #[inline(always)]
+    pub const fn wildcard_quality(self) -> Option<u16> {
+        self.wildcard
+    }
+
+    /// Returns the effective q-value (`0..=1000`) for `enc`.
+    ///
+    /// Explicit entries take precedence over `*`. When neither `identity` nor `*` is listed,
+    /// `identity` remains acceptable as a lowest-priority fallback (`1`) per RFC 9110 §12.5.3
+    /// so explicitly requested codings (e.g. `gzip;q=0.8`) are preferred over implicit `identity`.
+    #[inline(always)]
+    pub const fn quality(self, enc: TranscodeEncoding) -> u16 {
         if let Some(q) = self.explicit[enc.index()] {
             return q;
         }
         if let Some(w) = self.wildcard {
             return w;
         }
-        if enc == TranscodeEncoding::Identity {
+        if matches!(enc, TranscodeEncoding::Identity) {
             1
         } else {
             0
         }
     }
 
-    #[inline]
-    fn accepts(&self, enc: TranscodeEncoding) -> bool {
-        self.q_for(enc) > 0
+    /// Returns `true` if `enc` is acceptable (`quality(enc) > 0`).
+    #[inline(always)]
+    pub const fn accepts(self, enc: TranscodeEncoding) -> bool {
+        self.quality(enc) > 0
     }
 
-    fn select(&self, preference: &[TranscodeEncoding; 5], allow_dict: bool) -> Option<TranscodeEncoding> {
+    /// Selects the highest-quality acceptable encoding matching `allow`, breaking ties by `preference` order.
+    #[inline]
+    pub fn select_filtered(self, preference: &[TranscodeEncoding], mut allow: impl FnMut(TranscodeEncoding) -> bool) -> Option<TranscodeEncoding> {
         let mut best: Option<(TranscodeEncoding, u16)> = None;
         for &enc in preference {
-            if enc.is_dictionary_compressed() && !allow_dict {
+            if !allow(enc) {
                 continue;
             }
-            let q = self.q_for(enc);
+            let q = self.quality(enc);
             if q == 0 {
                 continue;
             }
-            let better = match best {
-                None => true,
-                Some((_, best_q)) => q > best_q,
-            };
-            if better {
+            if best.is_none_or(|(_, best_q)| q > best_q) {
                 best = Some((enc, q));
             }
         }
         best.map(|(enc, _)| enc)
     }
+
+    /// Selects the highest-quality acceptable encoding from `preference`, optionally permitting
+    /// RFC 9842 dictionary-compressed codings (`dcb`/`dcz`) when `allow_dict` is `true`.
+    #[inline]
+    pub fn select(self, preference: &[TranscodeEncoding], allow_dict: bool) -> Option<TranscodeEncoding> {
+        self.select_filtered(preference, |enc| allow_dict || !enc.is_dictionary_compressed())
+    }
 }
 
 /// Returns `true` if `content_type` is generally compressible (skipping already-compressed image,
-/// audio, video, font, and archive media types).
+/// audio, video, font, archive, and opaque binary media types).
 pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
     let media = content_type.split(|&b| b == b';').next().unwrap_or(content_type);
     let media = trim_ows(media);
@@ -789,8 +850,8 @@ pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
     let Some(slash) = media.iter().position(|&b| b == b'/') else {
         return true;
     };
-    let ty = &media[..slash];
-    let sub = &media[slash + 1..];
+    let ty = trim_ows(&media[..slash]);
+    let sub = trim_ows(&media[slash + 1..]);
     if eq_ascii_ci_fast(ty, b"audio") || eq_ascii_ci_fast(ty, b"video") {
         return false;
     }
@@ -801,15 +862,8 @@ pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
         return !(eq_ascii_ci_fast(sub, b"woff") || eq_ascii_ci_fast(sub, b"woff2"));
     }
     if eq_ascii_ci_fast(ty, b"application") {
-        return !(eq_ascii_ci_fast(sub, b"zip")
-            || eq_ascii_ci_fast(sub, b"gzip")
-            || eq_ascii_ci_fast(sub, b"x-gzip")
-            || eq_ascii_ci_fast(sub, b"zstd")
-            || eq_ascii_ci_fast(sub, b"x-bzip2")
-            || eq_ascii_ci_fast(sub, b"x-xz")
-            || eq_ascii_ci_fast(sub, b"x-7z-compressed")
-            || eq_ascii_ci_fast(sub, b"x-rar-compressed")
-            || eq_ascii_ci_fast(sub, b"pdf"));
+        const INCOMPRESSIBLE_APP: &[&[u8]] = &[b"octet-stream", b"pdf", b"zip", b"gzip", b"x-gzip", b"zstd", b"br", b"x-rar-compressed", b"x-7z-compressed", b"x-bzip2", b"x-xz"];
+        return !INCOMPRESSIBLE_APP.iter().any(|&s| eq_ascii_ci_fast(sub, s));
     }
     true
 }
@@ -907,8 +961,8 @@ pub fn negotiate_transcoding(req: &TranscodeRequest<'_>, policy: &TranscodePolic
     };
 
     let accept = match req.accept_encoding {
-        Some(hdr) => ParsedAcceptEncoding::parse(hdr)?,
-        None => ParsedAcceptEncoding::identity_only(),
+        Some(hdr) => AcceptEncoding::parse(hdr)?,
+        None => AcceptEncoding::identity_only(),
     };
 
     let mut target = if origin == TranscodeEncoding::Identity {

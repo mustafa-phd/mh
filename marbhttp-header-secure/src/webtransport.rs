@@ -12,7 +12,7 @@ use crate::{
     sfv::{self, BareItem, ListMember, SfvError},
     sink::{write_atomic, DynSinkRef},
     uri::{default_port_for_scheme, parse_authority_bytes},
-    ByteSink, SinkOverflow,
+    ByteSink,
 };
 
 /// WebTransport Extended CONNECT `:protocol` token (`"webtransport"`).
@@ -67,12 +67,7 @@ doc_err_enum! {
     }
 }
 
-impl From<SinkOverflow> for WtProtocolError {
-    #[inline]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(WtProtocolError => BufferTooSmall);
 
 impl From<SfvError> for WtProtocolError {
     #[inline]

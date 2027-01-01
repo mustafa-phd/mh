@@ -32,7 +32,7 @@
 
 #[cfg(feature = "alloc")]
 use crate::HeaderMap;
-use crate::{doc_err_enum, ensure, eq_ascii_ci_fast, uri, write_atomic, ByteSink, KnownHeader, SinkOverflow};
+use crate::{doc_err_enum, ensure, eq_ascii_ci_fast, uri, write_atomic, ByteSink, KnownHeader};
 doc_err_enum! {
     /// Error returned when classifying or sanitizing a redirect between two URIs.
     #[non_exhaustive]
@@ -44,12 +44,7 @@ doc_err_enum! {
         BufferTooSmall => "Destination [`ByteSink`] lacked capacity for formatted redirect header.", "redirect sink buffer too small";
     }
 }
-impl From<SinkOverflow> for RedirectError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(RedirectError => BufferTooSmall);
 /// Origin and transport-security relationship between a redirect source and target URI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RedirectRelation {
@@ -104,17 +99,13 @@ impl RedirectSanitizeConfig {
     pub const fn new() -> Self {
         Self::DEFAULT
     }
-    /// Configures whether `Referer` is stripped on TLS -> non-TLS scheme downgrades.
-    #[inline(always)]
-    pub const fn with_strip_referer_on_downgrade(mut self, strip: bool) -> Self {
-        self.strip_referer_on_downgrade = strip;
-        self
-    }
-    /// Configures whether `HeaderMap` entries marked sensitive are stripped on cross-origin/downgrade redirects.
-    #[inline(always)]
-    pub const fn with_strip_sensitive_entries(mut self, strip: bool) -> Self {
-        self.strip_sensitive_entries = strip;
-        self
+    crate::const_setters! {
+        /// Configures whether `Authorization`, `Proxy-Authorization`, `Cookie`, and `Cookie2` are stripped on cross-origin or scheme-downgrade redirects.
+        with_strip_credentials(strip: bool) => strip_credentials = strip,
+        /// Configures whether `Referer` is stripped on TLS -> non-TLS scheme downgrades.
+        with_strip_referer_on_downgrade(strip: bool) => strip_referer_on_downgrade = strip,
+        /// Configures whether `HeaderMap` entries marked sensitive are stripped on cross-origin/downgrade redirects.
+        with_strip_sensitive_entries(strip: bool) => strip_sensitive_entries = strip,
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]

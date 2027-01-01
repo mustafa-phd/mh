@@ -453,12 +453,10 @@ fn emit_lowercased<E>(name: &[u8], value: &[u8], sensitive: bool, emit: &mut imp
     }
     if name.len() <= 128 {
         let mut buf = [0u8; 128];
-        for (dst, &b) in buf[..name.len()].iter_mut().zip(name) {
-            *dst = b.to_ascii_lowercase();
-        }
+        crate::_swar::copy_lower_ascii_swar(&mut buf[..name.len()], name);
         return emit(&buf[..name.len()], value, sensitive);
     }
-    let lower: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
+    let lower = crate::to_ascii_lower_box(name);
     emit(&lower, value, sensitive)
 }
 fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_trailers: bool, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {

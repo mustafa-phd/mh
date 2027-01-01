@@ -30,9 +30,10 @@
 //! ```
 
 use crate::{
-    altsvc::{cmp_ascii_lower, to_ascii_lower_box, AltSvcCache, CachedAltSvc, OriginKey, OriginKeyRef},
-    doc_err_enum,
+    altsvc::{AltSvcCache, CachedAltSvc, OriginKey, OriginKeyLike, OriginKeyRef},
+    cmp_ascii_lower, doc_err_enum,
     origin::{OriginPayloadError, OriginPayloadIter},
+    to_ascii_lower_box,
     uri::parse_origin_tuple,
 };
 use alloc::{
@@ -350,6 +351,10 @@ pub struct PoolConfig {
     pub max_total_idle: usize,
     /// Global cap on tracked multiplexed H2/H3 connections across all origins/contexts (default `256`).
     pub max_total_mux: usize,
+    /// Maximum number of RFC 8336 / RFC 9412 coalesced origins retained per multiplexed connection (default `64`).
+    pub max_coalesced_origins_per_conn: usize,
+    /// Global cap on total coalesced origin mappings across all multiplexed connections (default `1024`).
+    pub max_total_coalesced_origins: usize,
     /// Idle TTL in monotonic seconds; idle connections older than this are evicted (default `90`).
     pub idle_timeout_secs: u64,
     /// Idle connection reuse order (`Lifo` or `Fifo`; default `Lifo`).
@@ -360,7 +365,16 @@ impl PoolConfig {
     /// Constructs a [`PoolConfig`] with balanced defaults.
     #[inline(always)]
     pub const fn new() -> Self {
-        Self { max_idle_per_origin: 8, max_active_per_origin: 32, max_total_idle: 256, max_total_mux: 256, idle_timeout_secs: 90, reuse_order: ReuseOrder::Lifo }
+        Self {
+            max_idle_per_origin: 8,
+            max_active_per_origin: 32,
+            max_total_idle: 256,
+            max_total_mux: 256,
+            max_coalesced_origins_per_conn: 64,
+            max_total_coalesced_origins: 1024,
+            idle_timeout_secs: 90,
+            reuse_order: ReuseOrder::Lifo,
+        }
     }
     crate::const_setters! {
         /// Sets the maximum idle connections retained per origin.
@@ -371,6 +385,10 @@ impl PoolConfig {
         with_max_total_idle(max: usize) => max_total_idle = max,
         /// Sets the global cap on tracked multiplexed H2/H3 connections across all origins.
         with_max_total_mux(max: usize) => max_total_mux = max,
+        /// Sets the maximum number of coalesced origins retained per multiplexed connection.
+        with_max_coalesced_origins_per_conn(max: usize) => max_coalesced_origins_per_conn = max,
+        /// Sets the global cap on total coalesced origin mappings across all multiplexed connections.
+        with_max_total_coalesced_origins(max: usize) => max_total_coalesced_origins = max,
         /// Sets the idle connection TTL in monotonic seconds.
         with_idle_timeout_secs(secs: u64) => idle_timeout_secs = secs,
         /// Sets the idle reuse order ([`ReuseOrder::Lifo`] or [`ReuseOrder::Fifo`]).
@@ -615,16 +633,17 @@ fn proto_preference_rank(preferred: &[&[u8]], alpn: Option<&[u8]>) -> Option<usi
     preferred.iter().position(|&p| p == proto)
 }
 
-/// Parses an RFC 8336 / RFC 9412 ASCII `https` origin serialization (`https://host[:port]`) into an [`OriginKey`].
+/// Parses an RFC 8336 / RFC 9412 ASCII `https` origin serialization (`https://host[:port]`) into a borrowed [`OriginKeyRef`].
 ///
-/// Non-`https` schemes are rejected per RFC 8336 §2.1.
-fn parse_ascii_origin(raw: &[u8]) -> Option<OriginKey> {
+/// Non-`https` schemes are rejected per RFC 8336 §2.1 without allocating.
+#[inline]
+fn parse_ascii_origin_ref(raw: &[u8]) -> Option<OriginKeyRef<'_>> {
     let (scheme, auth, rest) = parse_origin_tuple(raw)?;
     if !scheme.eq_ignore_ascii_case(b"https") {
         return None;
     }
     let host = auth.host_slice(rest);
-    Some(OriginKey::new(scheme, host, auth.port().unwrap_or(443)))
+    Some(OriginKeyRef::new(scheme, host, auth.port().unwrap_or(443)))
 }
 
 /// Protocol-agnostic, sans-IO connection pool and lease manager supporting both exclusive HTTP/1.1
@@ -640,6 +659,7 @@ pub struct ConnectionPool<T> {
     mux_idle_head: Option<MuxConnId>,
     mux_idle_tail: Option<MuxConnId>,
     coalesce_index: BTreeMap<OriginKey, BTreeSet<MuxConnId>>,
+    total_coalesced_entries: usize,
     total_idle: usize,
     total_active: usize,
     total_active_streams: usize,
@@ -670,6 +690,7 @@ impl<T> ConnectionPool<T> {
             mux_idle_head: None,
             mux_idle_tail: None,
             coalesce_index: BTreeMap::new(),
+            total_coalesced_entries: 0,
             total_idle: 0,
             total_active: 0,
             total_active_streams: 0,
@@ -1425,6 +1446,7 @@ impl<T> ConnectionPool<T> {
         if entry.state == MuxConnState::Draining {
             self.draining_mux_count = self.draining_mux_count.saturating_sub(1);
         }
+        self.total_coalesced_entries = self.total_coalesced_entries.saturating_sub(entry.coalesced_origins.len());
         for origin in &entry.coalesced_origins {
             let mut remove_origin = false;
             if let Some(set) = self.coalesce_index.get_mut(origin) {
@@ -1449,7 +1471,9 @@ impl<T> ConnectionPool<T> {
     /// Registers additional authoritative `https` origins that an HTTPS multiplexed connection `id`
     /// may serve (e.g. from TLS SAN + DNS or an RFC 8336 / RFC 9412 `ORIGIN` frame).
     ///
-    /// Non-`https` origins are ignored, and non-`https` connections cannot participate in coalescing.
+    /// Non-`https` origins are ignored, non-`https` connections cannot participate in coalescing,
+    /// and insertions stop once [`PoolConfig::max_coalesced_origins_per_conn`] or
+    /// [`PoolConfig::max_total_coalesced_origins`] is reached.
     /// Returns `false` if `id` is not found in the pool or is not an `https` connection.
     pub fn register_coalesced_origins(&mut self, id: MuxConnId, origins: &[OriginKey]) -> bool {
         let Some(entry) = self.mux_conns.get_mut(&id) else {
@@ -1458,9 +1482,15 @@ impl<T> ConnectionPool<T> {
         if entry.key.0.origin().scheme() != b"https" {
             return false;
         }
+        let max_per_conn = self.config.max_coalesced_origins_per_conn;
+        let max_total = self.config.max_total_coalesced_origins;
         for origin in origins {
+            if entry.coalesced_origins.len() >= max_per_conn || self.total_coalesced_entries >= max_total {
+                break;
+            }
             if origin.scheme() == b"https" && entry.coalesced_origins.insert(origin.clone()) {
                 self.coalesce_index.entry(origin.clone()).or_default().insert(id);
+                self.total_coalesced_entries += 1;
             }
         }
         true
@@ -1476,6 +1506,8 @@ impl<T> ConnectionPool<T> {
     ///   initializes the connection's Origin Set, suppressing implicit authority for the
     ///   connection's default origin unless explicitly listed in an `ORIGIN` frame.
     /// - Individual unparseable or non-`https` origin entries are ignored.
+    /// - Newly registered origins are strictly capped by [`PoolConfig::max_coalesced_origins_per_conn`]
+    ///   and [`PoolConfig::max_total_coalesced_origins`] without intermediate heap allocations.
     ///
     /// Returns the number of newly registered `https` origins, or [`OriginPayloadError::Truncated`]
     /// if the length-prefixed frame payload on a tracked `https` connection is truncated.
@@ -1486,21 +1518,40 @@ impl<T> ConnectionPool<T> {
         if entry.key.0.origin().scheme() != b"https" {
             return Ok(0);
         }
-        let mut parsed = Vec::new();
+        // Validate frame length-prefix boundaries without allocating so truncated frames never partially mutate state.
         for item in OriginPayloadIter::new(origin_frame_payload) {
-            if let Some(origin) = parse_ascii_origin(item?) {
-                parsed.push(origin);
-            }
+            let _ = item?;
         }
         let Some(entry) = self.mux_conns.get_mut(&id) else {
             return Ok(0);
         };
         entry.origin_set_initialized = true;
+        let max_per_conn = self.config.max_coalesced_origins_per_conn;
+        let max_total = self.config.max_total_coalesced_origins;
+        let mut remaining = max_per_conn.saturating_sub(entry.coalesced_origins.len()).min(max_total.saturating_sub(self.total_coalesced_entries));
+        if remaining == 0 {
+            return Ok(0);
+        }
         let mut added = 0usize;
-        for origin in parsed {
-            if entry.coalesced_origins.insert(origin.clone()) {
-                self.coalesce_index.entry(origin).or_default().insert(id);
+        for item in OriginPayloadIter::new(origin_frame_payload) {
+            let Ok(raw) = item else {
+                break;
+            };
+            let Some(origin_ref) = parse_ascii_origin_ref(raw) else {
+                continue;
+            };
+            if entry.coalesced_origins.contains(&origin_ref as &dyn OriginKeyLike) {
+                continue;
+            }
+            let owned = origin_ref.to_owned_key();
+            if entry.coalesced_origins.insert(owned.clone()) {
+                self.coalesce_index.entry(owned).or_default().insert(id);
+                self.total_coalesced_entries += 1;
                 added += 1;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
         Ok(added)

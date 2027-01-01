@@ -315,9 +315,8 @@ pub const fn url_nopad_decoded_len(n: usize) -> Option<usize> {
         Some((n / 4) * 3 + r.saturating_sub(1))
     }
 }
-/// Decodes unpadded Base64URL `input` into `out`, rolling back `out` on error.
 #[inline(never)]
-pub fn decode_url_nopad_into_sink<E: From<crate::SinkOverflow>>(input: &[u8], out: &mut dyn crate::ByteSink, invalid_err: E) -> Result<usize, E> {
+fn decode_url_nopad_into_sink_dyn<E: From<crate::SinkOverflow>>(input: &[u8], out: &mut dyn crate::ByteSink, invalid_err: E) -> Result<usize, E> {
     let Some(dl) = url_nopad_decoded_len(input.len()) else {
         return Err(invalid_err);
     };
@@ -338,9 +337,13 @@ pub fn decode_url_nopad_into_sink<E: From<crate::SinkOverflow>>(input: &[u8], ou
     }
     Ok(dl)
 }
-/// Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow.
+/// Decodes unpadded Base64URL `input` into `out`, rolling back `out` on error.
+#[inline]
+pub fn decode_url_nopad_into_sink<E: From<crate::SinkOverflow>, S: crate::ByteSink + ?Sized>(input: &[u8], out: &mut S, invalid_err: E) -> Result<usize, E> {
+    decode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out), invalid_err)
+}
 #[inline(never)]
-pub fn encode_url_nopad_into_sink(input: &[u8], out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
+fn encode_url_nopad_into_sink_dyn(input: &[u8], out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
     let (el, start) = (url_nopad_encoded_len(input.len()), out.len());
     if let Some(dst) = out.try_claim_slice(el) {
         let _ = encode_url_nopad_into(input, dst);
@@ -355,6 +358,11 @@ pub fn encode_url_nopad_into_sink(input: &[u8], out: &mut dyn crate::ByteSink) -
         rem = &rem[take..];
     }
     Ok(el)
+}
+/// Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow.
+#[inline]
+pub fn encode_url_nopad_into_sink<S: crate::ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, crate::SinkOverflow> {
+    encode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out))
 }
 /// Encodes `src` as unpadded Base64URL into `dst`, returning the number of bytes written or `None` if `dst` is too small.
 #[inline]
