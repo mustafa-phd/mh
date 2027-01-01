@@ -1226,6 +1226,22 @@ impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, cons
         best
     }
     #[inline(always)]
+    fn probe_with_dict(&self, win: &[u8], (pos, win_base, cand): (usize, u32, u32), max_chain: usize, mut best: (usize, usize), dict: Option<(&Self, &[u8], usize)>, require_gain3: bool) -> (usize, usize) {
+        if best.0 < 32 {
+            let hc_best = self.probe(win, pos, win_base, cand, max_chain, best);
+            if !require_gain3 || best.0 == 0 || hc_best.0 >= best.0 + 3 {
+                best = hc_best;
+            }
+            if best.0 < 32
+                && let Some((dhc, dprefix, dict_slid)) = dict
+                && pos + dict_slid < MAX_DIST
+            {
+                best = dhc.probe_dict(dprefix, win, pos, dprefix.len() + pos + dict_slid, max_chain, best);
+            }
+        }
+        best
+    }
+    #[inline(always)]
     fn try_lazy_match(&mut self, win: &[u8], span: (usize, usize, u32), use_prev: bool, max_chain: usize, lens: (usize, usize)) -> Option<(usize, usize)> {
         let ((pos, end, win_base), (best_len, probe_floor)) = (span, lens);
         if best_len < 32 && pos + 5 <= end {
@@ -1422,6 +1438,44 @@ fn for_each_nonzero_len(lengths: &[u8], mut f: impl FnMut(usize, u8) -> Result<(
         }
     }
     Ok(())
+}
+/// Shared canonical Huffman length validation and `next_code` preparation for DEFLATE and Brotli.
+#[cfg(feature = "alloc")]
+#[inline]
+fn prepare_canonical_huff(lengths: &[u8], nz_out: &mut [u16], allow_single_sym: bool, allow_incomplete_single: bool) -> Result<(u8, usize, u16, [u16; 16], bool), CodecError> {
+    let (mut counts, mut max_bits, mut non_zero, mut last_sym) = ([0u16; 16], 0u8, 0usize, 0u16);
+    for_each_nonzero_len(lengths, |sym, l| {
+        if l > 15 {
+            return Err(CodecError::InvalidData);
+        }
+        counts[usize::from(l)] += 1;
+        max_bits = max_bits.max(l);
+        if non_zero < nz_out.len() {
+            nz_out[non_zero] = ((sym as u16) << 4) | u16::from(l);
+        }
+        non_zero += 1;
+        last_sym = sym as u16;
+        Ok(())
+    })?;
+    if max_bits == 0 || (allow_single_sym && non_zero == 1) {
+        return Ok((max_bits, non_zero, last_sym, [0u16; 16], false));
+    }
+    let mut left = 1i32;
+    for &c in &counts[1..=usize::from(max_bits)] {
+        left = (left << 1) - i32::from(c);
+        if left < 0 {
+            return Err(CodecError::InvalidData);
+        }
+    }
+    if left > 0 && !(allow_incomplete_single && max_bits == 1 && counts[1] == 1) {
+        return Err(CodecError::InvalidData);
+    }
+    let (mut next_code, mut code) = ([0u16; 16], 0u16);
+    for b in 1..=usize::from(max_bits) {
+        next_code[b] = code;
+        code = code.wrapping_add(counts[b]) << 1;
+    }
+    Ok((max_bits, non_zero, last_sym, next_code, left > 0))
 }
 /// Shared LSB-first bit-writer used by DEFLATE, Zstandard, and Brotli encoders.
 #[cfg(feature = "alloc")]
@@ -2007,38 +2061,18 @@ mod inflate {
             Ok(())
         }
         fn build(&mut self, lengths: &[u8], allow_single: bool) -> Result<(), CE> {
-            let (mut counts, mut max_bits) = ([0u16; 16], 0u8);
             bail_if!(lengths.len() > MAX_SYMS, CE::InvalidData);
             let mut nz = [0u16; MAX_SYMS];
-            let mut nz_cnt = 0usize;
-            super::for_each_nonzero_len(lengths, |sym, l| {
-                bail_if!(l > 15, CE::InvalidData);
-                counts[l as usize] += 1;
-                max_bits = max_bits.max(l);
-                nz[nz_cnt] = ((sym as u16) << 4) | u16::from(l);
-                nz_cnt += 1;
-                Ok(())
-            })?;
+            let (max_bits, nz_cnt, _, mut next_code, incomplete) = super::prepare_canonical_huff(lengths, &mut nz, false, allow_single)?;
             self.max_bits = max_bits;
             if max_bits == 0 {
                 bail_if!(!allow_single, CE::InvalidData);
                 (self.fast_mask, self.fast[0]) = (0, 0);
                 return Ok(());
             }
-            let mut left = 1i32;
-            for &cnt in &counts[1..=usize::from(max_bits)] {
-                left = (left << 1) - i32::from(cnt);
-                bail_if!(left < 0, CE::InvalidData);
-            }
-            bail_if!(left > 0 && !(allow_single && max_bits == 1 && counts[1] == 1), CE::InvalidData);
-            let (mut next_code, mut code) = ([0u16; 16], 0u16);
-            for b in 1..=usize::from(max_bits) {
-                next_code[b] = code;
-                code = code.wrapping_add(counts[b]) << 1;
-            }
             let table_size = 1usize << usize::from(max_bits).min(FAST_BITS);
             self.fast_mask = (table_size as u64) - 1;
-            if left > 0 || usize::from(max_bits) > FAST_BITS {
+            if incomplete || usize::from(max_bits) > FAST_BITS {
                 self.fast[..table_size].fill(0);
             }
             if usize::from(max_bits) > FAST_BITS {
@@ -2046,9 +2080,8 @@ mod inflate {
             }
             let fast = &mut self.fast[..table_size];
             for &p in &nz[..nz_cnt] {
-                let sym = (p >> 4) as usize;
-                let len = (p & 0x0F) as u8;
-                let l = len as usize;
+                let (sym, len) = ((p >> 4) as usize, (p & 0x0F) as u8);
+                let l = usize::from(len);
                 let rev = bit_rev_u16(next_code[l], len);
                 next_code[l] += 1;
                 Self::fill_fast(fast, sym, l, rev);
