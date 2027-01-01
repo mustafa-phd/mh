@@ -123,3 +123,34 @@ simd_form_pairs_bounded_spec pairs cap = leb pairs cap
 
 abbrev pub simd_header_lines_bounded_spec : ℕ → ℕ → Bool
 simd_header_lines_bounded_spec lines cap = leb lines cap
+
+abbrev pub simd_avx512_lanes_scanned_spec : ℕ → ℕ → Bool
+simd_avx512_lanes_scanned_spec scanned total = leb scanned total
+
+abbrev pub simd_nibble_lut_bad_zero_spec : ℕ → Bool
+simd_nibble_lut_bad_zero_spec bad = eqb bad 0
+
+abbrev pub simd_byte_ranges_count_bounded_spec : ℕ → ℕ → Bool
+simd_byte_ranges_count_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub simd_ows_trimmed_bounds_spec : ℕ → ℕ → Bool
+simd_ows_trimmed_bounds_spec trimmed total = leb trimmed total
+
+abbrev pub simd_known_header_hits_bounded_spec : ℕ → ℕ → Bool
+simd_known_header_hits_bounded_spec hits total = leb hits total
+
+abbrev pub simd_host_pchar_valid_len_spec : ℕ → ℕ → Bool
+simd_host_pchar_valid_len_spec len cap = leb len cap
+
+abbrev pub simd_eol_crlf_count_bounded_spec : ℕ → ℕ → Bool
+simd_eol_crlf_count_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub simd_typeid_buckets_bounded_spec : ℕ → ℕ → Bool
+simd_typeid_buckets_bounded_spec used cap = leb used cap
+
+abbrev pub simd_token_list_items_bounded_spec : ℕ → ℕ → Bool
+simd_token_list_items_bounded_spec items cap = leb items cap
+
+abbrev pub simd_form_unquoted_runs_bounded_spec : ℕ → ℕ → Bool
+simd_form_unquoted_runs_bounded_spec runs total = leb runs total
+

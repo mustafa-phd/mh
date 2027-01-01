@@ -316,3 +316,47 @@ auth_sig_components_bounded_spec comps cap = leb comps cap
 
 abbrev pub auth_altsvc_entries_bounded_spec : ℕ → ℕ → Bool
 auth_altsvc_entries_bounded_spec entries cap = leb entries cap
+
+-- Wave 124-F5: ClearSiteData quoted-comma/escape, HTTP Sig MAX_COVERED_COMPONENTS & Fetch Metadata specs
+abbrev pub auth_csd_mask_valid_spec : ℕ → Bool
+auth_csd_mask_valid_spec mask = leb 1 mask && leb mask 63
+
+abbrev pub auth_csd_wire_len_bounded_spec : ℕ → Bool
+auth_csd_wire_len_bounded_spec wlen = leb wlen 80
+
+abbrev pub auth_csd_directives_bounded_spec : ℕ → ℕ → Bool
+auth_csd_directives_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub auth_sig_covered_max64_spec : ℕ → Bool
+auth_sig_covered_max64_spec cnt = leb cnt 64
+
+abbrev pub auth_sig_alg_id_valid_spec : ℕ → Bool
+auth_sig_alg_id_valid_spec alg = leb alg 6
+
+abbrev pub auth_sig_base_bytes_bounded_spec : ℕ → ℕ → Bool
+auth_sig_base_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub auth_fetch_meta_decision_valid_spec : ℕ → Bool
+auth_fetch_meta_decision_valid_spec dec = leb dec 2
+
+abbrev pub auth_perm_policy_features_bounded_spec : ℕ → ℕ → Bool
+auth_perm_policy_features_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub auth_perm_policy_origins_bounded_spec : ℕ → ℕ → Bool
+auth_perm_policy_origins_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub auth_client_cert_chain_bounded_spec : ℕ → ℕ → Bool
+auth_client_cert_chain_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub auth_client_cert_der_bounded_spec : ℕ → ℕ → Bool
+auth_client_cert_der_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub auth_hsts_max_age_bounded_spec : ℕ → ℕ → Bool
+auth_hsts_max_age_bounded_spec age cap = leb age cap
+
+abbrev pub auth_csd_escape_byte_valid_spec : ℕ → Bool
+auth_csd_escape_byte_valid_spec b = eqb b 34 || eqb b 92
+
+abbrev pub auth_csd_vchar_sp_valid_spec : ℕ → Bool
+auth_csd_vchar_sp_valid_spec b = leb 32 b && leb b 126
+

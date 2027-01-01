@@ -2,6 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_h3_wave92_contracts.crate.given use
+    w92_h2_h3_full_duplex_gateway_bridge_fsm_loop-given,
+    w92_rfc9297_capsule_tlv_multiplex_fsm_loop-given,
+    w92_rfc9218_priority_scheduler_8buckets_fsm_loop-given,
+    w92_alpn_0rtt_early_data_and_goaway_drain_fsm_loop-given,
+    w92_h2_h3_push_promise_pool_and_cancel_fsm_loop-given,
     w92_h2_h3_alt_svc_migration_and_coalescing_fsm_loop-given,
     w92_h2_h3_extended_connect_and_capsule_fsm_loop-given,
     w92_h2_h3_request_pseudo_and_conn_audit_loop-given,
@@ -93,3 +98,34 @@ w92_h2_h3_extended_connect_and_capsule_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.active_tunnels ≤ now.max_tunnels);
   loop-i-measure = λ now. length now.events - now.i;
 }
+
+abbrev pub w92_h2_h3_full_duplex_gateway_bridge_fsm_loop {𝓁} : w92_h2_h3_full_duplex_gateway_bridge_fsm_loop-given {𝓁, _}
+w92_h2_h3_full_duplex_gateway_bridge_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active_streams ≤ now.max_streams) × (now.bridged_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_rfc9297_capsule_tlv_multiplex_fsm_loop {𝓁} : w92_rfc9297_capsule_tlv_multiplex_fsm_loop-given {𝓁, _}
+w92_rfc9297_capsule_tlv_multiplex_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ctypes.now) × (now.i ≤ now.n) × (now.cnt ≤ now.max_capsules) × (now.total_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ctypes - now.i;
+}
+
+abbrev pub w92_rfc9218_priority_scheduler_8buckets_fsm_loop {𝓁} : w92_rfc9218_priority_scheduler_8buckets_fsm_loop-given {𝓁, _}
+w92_rfc9218_priority_scheduler_8buckets_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active_slots ≤ now.max_slots) × (now.best_u ≤ 7);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_alpn_0rtt_early_data_and_goaway_drain_fsm_loop {𝓁} : w92_alpn_0rtt_early_data_and_goaway_drain_fsm_loop-given {𝓁, _}
+w92_alpn_0rtt_early_data_and_goaway_drain_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.alpn ≤ 3) × (now.early_ok ≤ now.max_early) × (now.goaway_id ≤ now.max_goaway_id);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_h2_h3_push_promise_pool_and_cancel_fsm_loop {𝓁} : w92_h2_h3_push_promise_pool_and_cancel_fsm_loop-given {𝓁, _}
+w92_h2_h3_push_promise_pool_and_cancel_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.pool_cnt ≤ now.max_pool) × (now.last_pid ≤ now.max_push_id);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+

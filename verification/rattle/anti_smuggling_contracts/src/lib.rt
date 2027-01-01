@@ -919,3 +919,308 @@ pub fn smug_allowlist_seed_and_desync_guard_fsm_loop(
     let _diag = (heap_spill_cnt, total_name_bytes, max_name_len, std_safe_cnt, custom_x_cnt, folded_rounds);
     Some((accepted, inline_cnt, seed))
 }
+
+/// Models RFC 9112 §6.3 HTTP/1.1 CL.TE / TE.CL / TE.TE request smuggling matrix, duplicate `Content-Length`
+/// reconciliation, and `Transfer-Encoding` final-`chunked` enforcement
+/// (`marbhttp-header-secure/src/lib.rs::te_list_line`, `marbhttp-header-secure/src/validate.rs::FusedScan`).
+#[total]
+pub fn smug_rfc9112_cl_te_desync_matrix_fsm_loop(ops: &[u8], vals: &[usize], max_headers: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { max_headers ≥ 2 }
+    ensures { (hdrs : ℕ) → (conflicts : ℕ) → (v2 : ℕ) → result ≡ Some (hdrs, conflicts, v2) → specs.smug_header_count_within_cap_spec hdrs max_headers ≡ true }
+    ensures { (hdrs : ℕ) → (conflicts : ℕ) → (v2 : ℕ) → result ≡ Some (hdrs, conflicts, v2) → specs.smug_cl_te_conflict_free_spec conflicts ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut has_cl = false;
+    let mut cl_val: usize = 0;
+    let mut cl_count: usize = 0;
+    let mut has_te = false;
+    let mut te_chunked_seen = false;
+    let mut te_after_chunked = false;
+    let mut te_tokens: usize = 0;
+    let mut host_count: usize = 0;
+    let mut conflicts: usize = 0;
+    let mut framing_mode: usize = 0;
+    let mut expect_100 = false;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op == 0 {
+            if hdrs >= max_headers { return None; }
+            if has_te { conflicts += 1; return None; }
+            if has_cl {
+                if v != cl_val { conflicts += 1; return None; }
+            } else {
+                has_cl = true;
+                cl_val = v;
+                framing_mode = 1;
+            }
+            cl_count += 1;
+            hdrs += 1;
+        } else if op == 1 {
+            if hdrs >= max_headers || has_cl { conflicts += 1; return None; }
+            if te_chunked_seen { te_after_chunked = true; conflicts += 1; return None; }
+            if v == 1 { te_chunked_seen = true; framing_mode = 2; }
+            else if v >= 2 && v <= 5 { te_tokens += 1; }
+            else { return None; }
+            has_te = true;
+            te_tokens += 1;
+            hdrs += 1;
+        } else if op == 2 {
+            if hdrs >= max_headers || host_count >= 1 || v == 0 { return None; }
+            host_count += 1;
+            hdrs += 1;
+        } else if op == 3 {
+            if hdrs >= max_headers || v == 0 { return None; }
+            hdrs += 1;
+        } else if op == 4 {
+            if hdrs >= max_headers { return None; }
+            expect_100 = v == 1;
+            hdrs += 1;
+        } else if op == 5 {
+            if has_te && !te_chunked_seen { conflicts += 1; return None; }
+            if host_count != 1 { return None; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (has_cl, cl_val, cl_count, has_te, te_chunked_seen, te_after_chunked, te_tokens, host_count, expect_100);
+    Some((hdrs, conflicts, framing_mode))
+}
+
+/// Models strict wire-line sanitizer rejecting obs-fold (`CRLF SP`/`CRLF HTAB`), bare CR, bare LF, NUL (`0x00`),
+/// and whitespace before header-name colon (`marbhttp-header-secure/src/validate.rs::FusedScan`,
+/// `marbhttp-header/src/scalar.rs::pack_fused`).
+#[total]
+pub fn smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop(buf: &[u8], max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≥ 1 }
+    requires { max_bytes ≥ 1 }
+    ensures { (scanned : ℕ) → (folds : ℕ) → (bad_eol : ℕ) → result ≡ Some (scanned, folds, bad_eol) → specs.smug_fused_scan_bytes_bounded_spec scanned max_bytes ≡ true }
+    ensures { (scanned : ℕ) → (folds : ℕ) → (bad_eol : ℕ) → result ≡ Some (scanned, folds, bad_eol) → specs.smug_obs_fold_rejected_spec folds ≡ true }
+    ensures { (scanned : ℕ) → (folds : ℕ) → (bad_eol : ℕ) → result ≡ Some (scanned, folds, bad_eol) → specs.smug_bare_cr_lf_absent_spec bad_eol ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut scanned: usize = 0;
+    let mut folds: usize = 0;
+    let mut bad_eol: usize = 0;
+    let mut state: u8 = 0;
+    let mut lines: usize = 0;
+    let mut name_len: usize = 0;
+    let mut val_len: usize = 0;
+    let mut saw_cr = false;
+    while i < n {
+        if scanned >= max_bytes { return None; }
+        let b = buf[i];
+        if b == 0 { return None; }
+        if saw_cr {
+            if b != b'\n' { bad_eol += 1; return None; }
+            saw_cr = false;
+            lines += 1;
+            state = 2;
+            scanned += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'\r' {
+            if state == 0 && name_len > 0 { return None; }
+            saw_cr = true;
+        } else if b == b'\n' {
+            bad_eol += 1;
+            return None;
+        } else if state == 2 {
+            if b == b' ' || b == b'\t' { folds += 1; return None; }
+            if b < 0x21 || b > 0x7e || b == b':' { return None; }
+            state = 0;
+            name_len = 1;
+            val_len = 0;
+        } else if state == 0 {
+            if b == b':' {
+                if name_len == 0 { return None; }
+                state = 1;
+            } else if b == b' ' || b == b'\t' {
+                return None;
+            } else if b < 0x21 || b > 0x7e {
+                return None;
+            } else {
+                name_len += 1;
+            }
+        } else {
+            if (b < 0x20 && b != b'\t') || b == 0x7f { return None; }
+            val_len += 1;
+        }
+        scanned += 1;
+        i += 1;
+    }
+    if saw_cr { return None; }
+    let _diag = (state, lines, name_len, val_len);
+    Some((scanned, folds, bad_eol))
+}
+
+/// Models proxy hop-by-hop header stripping (`Connection` option-nominated headers, `Keep-Alive`, `Proxy-Connection`,
+/// `TE`, `Upgrade`) and HTTP/1.1 -> HTTP/2 gateway translation sanitization
+/// (`marbhttp-header-secure/src/trailer_allowlist.rs::known_has`, `marbhttp-header-secure/src/trailer_allowlist.rs::next_allowlist_slot`).
+#[total]
+pub fn smug_proxy_hop_by_hop_and_h2_gateway_strip_fsm_loop(hdr_kinds: &[u8], conn_nominated: &[u8], max_stripped: usize) -> Option<(usize, usize, usize)>
+    requires { length hdr_kinds.now ≡ length conn_nominated.now }
+    requires { max_stripped ≥ 1 }
+    ensures { (stripped : ℕ) → (h2_bad : ℕ) → (v2 : ℕ) → result ≡ Some (stripped, h2_bad, v2) → specs.smug_hop_by_hop_stripped_bounded_spec stripped max_stripped ≡ true }
+    ensures { (stripped : ℕ) → (h2_bad : ℕ) → (v2 : ℕ) → result ≡ Some (stripped, h2_bad, v2) → specs.smug_h2_conn_hdr_rejected_spec h2_bad ≡ true }
+{
+    let n = hdr_kinds.len();
+    let mut i: usize = 0;
+    let mut stripped: usize = 0;
+    let mut forwarded: usize = 0;
+    let mut h2_bad: usize = 0;
+    let mut conn_hdrs_seen: usize = 0;
+    let mut te_trailers_kept: usize = 0;
+    let mut keep_alive_stripped: usize = 0;
+    let mut upgrade_stripped: usize = 0;
+    let mut nominated_stripped: usize = 0;
+    while i < n {
+        let hk = hdr_kinds[i];
+        let nom = conn_nominated[i];
+        if hk == 0 {
+            if nom == 1 {
+                if stripped >= max_stripped { return None; }
+                stripped += 1;
+                nominated_stripped += 1;
+            } else {
+                forwarded += 1;
+            }
+        } else if hk == 1 {
+            if stripped >= max_stripped { return None; }
+            stripped += 1;
+            conn_hdrs_seen += 1;
+        } else if hk == 2 {
+            if stripped >= max_stripped { return None; }
+            stripped += 1;
+            keep_alive_stripped += 1;
+        } else if hk == 3 {
+            if stripped >= max_stripped { return None; }
+            stripped += 1;
+            upgrade_stripped += 1;
+        } else if hk == 4 {
+            if nom == 1 { te_trailers_kept += 1; forwarded += 1; }
+            else {
+                if stripped >= max_stripped { return None; }
+                stripped += 1;
+            }
+        } else if hk == 5 {
+            h2_bad += 1;
+            return None;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (conn_hdrs_seen, te_trailers_kept, keep_alive_stripped, upgrade_stripped, nominated_stripped);
+    Some((stripped, h2_bad, forwarded))
+}
+
+/// Models `Host` header vs HTTP/2 `:authority` vs absolute-form request-target URI reconciliation
+/// and request-line length bounding (`marbhttp-header/src/span.rs::match_header_span`,
+/// `marbhttp-header/src/scalar.rs::MAX_TOTAL`).
+#[total]
+pub fn smug_host_authority_and_abs_uri_reconcile_fsm_loop(ops: &[u8], hashes: &[usize], lens: &[usize], max_req_line: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length hashes.now }
+    requires { length ops.now ≡ length lens.now }
+    requires { max_req_line ≥ 64 }
+    ensures { (mismatches : ℕ) → (peak_line : ℕ) → (v2 : ℕ) → result ≡ Some (mismatches, peak_line, v2) → specs.smug_authority_host_reconciled_spec mismatches ≡ true }
+    ensures { (mismatches : ℕ) → (peak_line : ℕ) → (v2 : ℕ) → result ≡ Some (mismatches, peak_line, v2) → specs.smug_request_line_len_bounded_spec peak_line max_req_line ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut has_host = false;
+    let mut host_hash: usize = 0;
+    let mut has_auth = false;
+    let mut auth_hash: usize = 0;
+    let mut has_abs_uri = false;
+    let mut abs_hash: usize = 0;
+    let mut mismatches: usize = 0;
+    let mut peak_line: usize = 0;
+    let mut reqs_reconciled: usize = 0;
+    let mut port_stripped_cnt: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let h = hashes[i];
+        let l = lens[i];
+        if op == 0 {
+            if l == 0 || l > max_req_line { return None; }
+            if l > peak_line { peak_line = l; }
+            if h != 0 { has_abs_uri = true; abs_hash = h; }
+        } else if op == 1 {
+            if has_host || h == 0 || l == 0 || l > 255 { return None; }
+            has_host = true;
+            host_hash = h;
+            if has_auth && auth_hash != host_hash { mismatches += 1; return None; }
+            if has_abs_uri && abs_hash != host_hash { mismatches += 1; return None; }
+        } else if op == 2 {
+            if has_auth || h == 0 || l == 0 || l > 255 { return None; }
+            has_auth = true;
+            auth_hash = h;
+            if has_host && host_hash != auth_hash { mismatches += 1; return None; }
+        } else if op == 3 {
+            if !has_host && !has_auth { return None; }
+            if has_host && has_auth && host_hash != auth_hash { mismatches += 1; return None; }
+            if has_abs_uri && has_host && abs_hash != host_hash { mismatches += 1; return None; }
+            reqs_reconciled += 1;
+            has_host = false;
+            has_auth = false;
+            has_abs_uri = false;
+        } else if op == 4 {
+            if l == 80 || l == 443 { port_stripped_cnt += 1; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (has_host, host_hash, has_auth, auth_hash, has_abs_uri, abs_hash, port_stripped_cnt);
+    Some((mismatches, peak_line, reqs_reconciled))
+}
+
+/// Models chunk-extension anti-smuggling audit: rejecting bare-LF in chunk-ext, bounding extension count,
+/// and rejecting malformed hex-size prefixes (`marbhttp-header-secure/src/lib.rs::te_list_line`,
+/// `marbhttp-header-secure/src/trailer_allowlist.rs::ALLOWLIST_INLINE_MAX`).
+#[total]
+pub fn smug_chunk_ext_smuggling_and_hex_prefix_fsm_loop(ops: &[u8], vals: &[usize], max_exts: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { max_exts ≥ 1 }
+    requires { max_exts ≤ 64 }
+    ensures { (exts : ℕ) → (bad_eol : ℕ) → (v2 : ℕ) → result ≡ Some (exts, bad_eol, v2) → specs.smug_chunk_ext_count_bounded_spec exts max_exts ≡ true }
+    ensures { (exts : ℕ) → (bad_eol : ℕ) → (v2 : ℕ) → result ≡ Some (exts, bad_eol, v2) → specs.smug_bare_cr_lf_absent_spec bad_eol ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut exts: usize = 0;
+    let mut bad_eol: usize = 0;
+    let mut hex_digits: usize = 0;
+    let mut chunk_val: usize = 0;
+    let mut chunks_audited: usize = 0;
+    let mut quoted_ext_vals: usize = 0;
+    let mut token_ext_vals: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op == 0 {
+            if v > 15 || hex_digits >= 16 { return None; }
+            if chunk_val > 0x0FFF_FFFF { return None; }
+            chunk_val = chunk_val * 16 + v;
+            hex_digits += 1;
+        } else if op == 1 {
+            if hex_digits == 0 || exts >= max_exts || v == 0 || v > 128 { return None; }
+            exts += 1;
+            token_ext_vals += 1;
+        } else if op == 2 {
+            if hex_digits == 0 || exts >= max_exts || v == 0 || v > 256 { return None; }
+            exts += 1;
+            quoted_ext_vals += 1;
+        } else if op == 3 {
+            if hex_digits == 0 || v != 2 { bad_eol += 1; return None; }
+            chunks_audited += 1;
+            hex_digits = 0;
+            chunk_val = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (hex_digits, chunk_val, quoted_ext_vals, token_ext_vals);
+    Some((exts, bad_eol, chunks_audited))
+}
+

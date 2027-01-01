@@ -2767,3 +2767,1322 @@ pub fn chunked_rolling_checksum_and_size_histogram_fsm_loop(
     let _diag = (tiny_chunks, small_chunks, medium_chunks, large_chunks, huge_chunks, min_chunk, max_chunk, trailing_after_zero, max_consecutive_tiny, crc_rounds, aligned_chunks, unaligned_chunks);
     Some((chunks, total_bytes, rolling_acc))
 }
+
+/// Models RFC 7464 JSON-SEQ & NDJSON streaming decoder/encoder framing, RS (`0x1E`) delimiter handling,
+/// line length caps, and reader/writer buffer flushing (`marbhttp-body/src/ndjson.rs::NdjsonDecoder`,
+/// `marbhttp-body/src/ndjson.rs::NdjsonEncoder`, `marbhttp-body/src/ndjson.rs::NdjsonFormat`,
+/// `marbhttp-body/src/ndjson.rs::NdjsonReader`, `marbhttp-body/src/ndjson.rs::NdjsonWriter`).
+#[total]
+pub fn chunked_ndjson_jsonseq_streaming_codec_fsm_loop(ops: &[u8], rec_lens: &[usize], fmt_flags: &[u8], max_recs: usize, max_line_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length rec_lens.now }
+    requires { length ops.now ≡ length fmt_flags.now }
+    requires { max_recs ≥ 1 }
+    requires { max_line_bytes ≥ 64 }
+    ensures { (recs : ℕ) → (peak_line : ℕ) → (v2 : ℕ) → result ≡ Some (recs, peak_line, v2) → specs.ndjson_records_bounded_spec recs max_recs ≡ true }
+    ensures { (recs : ℕ) → (peak_line : ℕ) → (v2 : ℕ) → result ≡ Some (recs, peak_line, v2) → specs.ndjson_line_bytes_bounded_spec peak_line max_line_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut mode_jsonseq = false;
+    let mut records: usize = 0;
+    let mut cur_line: usize = 0;
+    let mut peak_line: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut empty_lines_skipped: usize = 0;
+    let mut rs_prefixes_seen: usize = 0;
+    let mut truncated_recs: usize = 0;
+    let mut crlf_lines: usize = 0;
+    let mut lf_lines: usize = 0;
+    let mut flushed_batches: usize = 0;
+    let mut buffered_bytes: usize = 0;
+    let mut in_record = false;
+    let mut eof_seen = false;
+    while i < n {
+        let op = ops[i];
+        let rlen = rec_lens[i];
+        let fl = fmt_flags[i];
+        if op == 0 {
+            if records > 0 || in_record { return None; }
+            mode_jsonseq = fl != 0;
+        } else if op == 1 {
+            if eof_seen || rlen == 0 { return None; }
+            if mode_jsonseq && !in_record {
+                if fl == 1 { rs_prefixes_seen += 1; in_record = true; }
+                else { return None; }
+            } else { in_record = true; }
+            if cur_line + rlen > max_line_bytes { return None; }
+            cur_line += rlen;
+            buffered_bytes += rlen;
+            if cur_line > peak_line { peak_line = cur_line; }
+        } else if op == 2 {
+            if eof_seen { return None; }
+            if !in_record && cur_line == 0 {
+                if mode_jsonseq { return None; }
+                empty_lines_skipped += 1;
+            } else {
+                if records >= max_recs { return None; }
+                records += 1;
+                total_bytes += cur_line;
+                if fl == 1 { crlf_lines += 1; total_bytes += 2; } else { lf_lines += 1; total_bytes += 1; }
+                cur_line = 0;
+                in_record = false;
+            }
+        } else if op == 3 {
+            if eof_seen || !mode_jsonseq { return None; }
+            if in_record && cur_line > 0 { truncated_recs += 1; cur_line = 0; }
+            rs_prefixes_seen += 1;
+            in_record = true;
+        } else if op == 4 {
+            if buffered_bytes > 0 {
+                flushed_batches += 1;
+                buffered_bytes = 0;
+            }
+        } else if op == 5 {
+            if eof_seen { return None; }
+            eof_seen = true;
+            if in_record && cur_line > 0 {
+                if records >= max_recs { return None; }
+                records += 1;
+                total_bytes += cur_line;
+                cur_line = 0;
+                in_record = false;
+            }
+        } else if op == 6 {
+            if eof_seen || rlen == 0 || rlen > max_line_bytes { return None; }
+            if records >= max_recs { return None; }
+            records += 1;
+            if rlen > peak_line { peak_line = rlen; }
+            total_bytes += rlen + if mode_jsonseq { 2 } else { 1 };
+            if mode_jsonseq { rs_prefixes_seen += 1; }
+            lf_lines += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (mode_jsonseq, cur_line, empty_lines_skipped, rs_prefixes_seen, truncated_recs, crlf_lines, lf_lines, flushed_batches, buffered_bytes, in_record, eof_seen);
+    Some((records, peak_line, total_bytes))
+}
+
+/// Models WHATWG Server-Sent Events (`text/event-stream`) incremental decoder, `SecureSseConfig` /
+/// `SecureSseEncodePolicy` line-injection/NUL/CRLF guards, event dispatch, and retry/last-event-id tracking
+/// (`marbhttp-body/src/sse.rs::SseDecoder`, `marbhttp-body/src/sse.rs::SseEventDecoder`,
+/// `marbhttp-body/src/sse.rs::SseEncoder`, `marbhttp-body-secure/src/sse.rs::SecureSseConfig`,
+/// `marbhttp-body-secure/src/sse.rs::SecureSseEncodePolicy`).
+#[total]
+pub fn chunked_secure_sse_event_stream_codec_fsm_loop(ops: &[u8], field_lens: &[usize], extra_vals: &[usize], max_data_bytes: usize, max_fields: usize, max_id_len: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length field_lens.now }
+    requires { length ops.now ≡ length extra_vals.now }
+    requires { max_data_bytes ≥ 64 }
+    requires { max_fields ≥ 4 }
+    requires { max_id_len ≥ 16 }
+    ensures { (peak_data : ℕ) → (peak_fields : ℕ) → (peak_id : ℕ) → result ≡ Some (peak_data, peak_fields, peak_id) → specs.sse_secure_data_bytes_bounded_spec peak_data max_data_bytes ≡ true }
+    ensures { (peak_data : ℕ) → (peak_fields : ℕ) → (peak_id : ℕ) → result ≡ Some (peak_data, peak_fields, peak_id) → specs.sse_secure_fields_bounded_spec peak_fields max_fields ≡ true }
+    ensures { (peak_data : ℕ) → (peak_fields : ℕ) → (peak_id : ℕ) → result ≡ Some (peak_data, peak_fields, peak_id) → specs.sse_reconnection_id_len_bounded_spec peak_id max_id_len ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bom_stripped = false;
+    let mut cur_data_bytes: usize = 0;
+    let mut peak_data_bytes: usize = 0;
+    let mut cur_fields: usize = 0;
+    let mut peak_fields: usize = 0;
+    let mut cur_id_len: usize = 0;
+    let mut peak_id_len: usize = 0;
+    let mut events_dispatched: usize = 0;
+    let mut comments_skipped: usize = 0;
+    let mut retry_ms: usize = 3000;
+    let mut has_event_type = false;
+    let mut has_data = false;
+    let mut unknown_fields: usize = 0;
+    let mut nul_rejected: usize = 0;
+    let mut crlf_eols: usize = 0;
+    let mut lf_eols: usize = 0;
+    let mut cr_eols: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let flen = field_lens[i];
+        let ev = extra_vals[i];
+        if op == 0 {
+            if i != 0 || bom_stripped || flen != 3 { return None; }
+            bom_stripped = true;
+        } else if op == 1 {
+            if ev == 1 { nul_rejected += 1; return None; }
+            if cur_fields >= max_fields { return None; }
+            let add = if has_data { flen + 1 } else { flen };
+            if cur_data_bytes + add > max_data_bytes { return None; }
+            cur_data_bytes += add;
+            cur_fields += 1;
+            has_data = true;
+            if cur_data_bytes > peak_data_bytes { peak_data_bytes = cur_data_bytes; }
+            if cur_fields > peak_fields { peak_fields = cur_fields; }
+            if ev == 2 { crlf_eols += 1; } else if ev == 3 { cr_eols += 1; } else { lf_eols += 1; }
+        } else if op == 2 {
+            if ev == 1 { nul_rejected += 1; return None; }
+            if cur_fields >= max_fields || flen > 256 { return None; }
+            cur_fields += 1;
+            has_event_type = flen > 0;
+            if cur_fields > peak_fields { peak_fields = cur_fields; }
+        } else if op == 3 {
+            if ev == 1 { nul_rejected += 1; return None; }
+            if cur_fields >= max_fields || flen > max_id_len { return None; }
+            cur_fields += 1;
+            cur_id_len = flen;
+            if cur_id_len > peak_id_len { peak_id_len = cur_id_len; }
+            if cur_fields > peak_fields { peak_fields = cur_fields; }
+        } else if op == 4 {
+            if cur_fields >= max_fields || ev > 3600000 { return None; }
+            cur_fields += 1;
+            retry_ms = ev;
+            if cur_fields > peak_fields { peak_fields = cur_fields; }
+        } else if op == 5 {
+            if flen > max_data_bytes { return None; }
+            comments_skipped += 1;
+        } else if op == 6 {
+            if cur_fields >= max_fields { return None; }
+            cur_fields += 1;
+            unknown_fields += 1;
+            if cur_fields > peak_fields { peak_fields = cur_fields; }
+        } else if op == 7 {
+            if has_data { events_dispatched += 1; }
+            cur_data_bytes = 0;
+            cur_fields = 0;
+            has_data = false;
+            has_event_type = false;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (bom_stripped, cur_data_bytes, cur_fields, cur_id_len, events_dispatched, comments_skipped, retry_ms);
+    let _diag2 = (has_event_type, has_data, unknown_fields, nul_rejected, crlf_eols, lf_eols, cr_eols);
+    Some((peak_data_bytes, peak_fields, peak_id_len))
+}
+
+/// Models `BodyTimeoutGuard` and `SecureTimeoutConfig` slowloris protection: total body timeout,
+/// inter-chunk idle timeout, and minimum throughput byte-rate enforcement
+/// (`marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard`, `marbhttp-body-secure/src/timeout.rs::SecureTimeoutConfig`,
+/// `marbhttp-body-secure/src/timeout.rs::TimeoutBody`, `marbhttp-body-secure/src/timeout.rs::TimeoutReader`).
+#[total]
+pub fn chunked_body_timeout_guard_slowloris_fsm_loop(ops: &[u8], dt_ms: &[usize], rx_bytes: &[usize], max_total_ms: usize, max_idle_ms: usize, max_body_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length dt_ms.now }
+    requires { length ops.now ≡ length rx_bytes.now }
+    requires { max_total_ms ≥ 100 }
+    requires { max_idle_ms ≥ 10 }
+    requires { max_body_bytes ≥ 64 }
+    ensures { (elapsed : ℕ) → (peak_idle : ℕ) → (total_rx : ℕ) → result ≡ Some (elapsed, peak_idle, total_rx) → specs.timeout_guard_total_ms_bounded_spec elapsed max_total_ms ≡ true }
+    ensures { (elapsed : ℕ) → (peak_idle : ℕ) → (total_rx : ℕ) → result ≡ Some (elapsed, peak_idle, total_rx) → specs.timeout_guard_idle_ms_bounded_spec peak_idle max_idle_ms ≡ true }
+    ensures { (elapsed : ℕ) → (peak_idle : ℕ) → (total_rx : ℕ) → result ≡ Some (elapsed, peak_idle, total_rx) → specs.timeout_guard_min_rate_bytes_ok_spec total_rx max_body_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut elapsed_ms: usize = 0;
+    let mut cur_idle_ms: usize = 0;
+    let mut peak_idle_ms: usize = 0;
+    let mut total_rx: usize = 0;
+    let mut min_rate_bps: usize = 1024;
+    let mut grace_ms: usize = 1000;
+    let mut chunks_rx: usize = 0;
+    let mut pending_polls: usize = 0;
+    let mut rate_checks_passed: usize = 0;
+    let mut completed = false;
+    let mut last_progress_ms: usize = 0;
+    let mut peak_chunk_bytes: usize = 0;
+    let mut tiny_chunk_streak: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let dt = dt_ms[i];
+        let b = rx_bytes[i];
+        if op == 0 {
+            if elapsed_ms > 0 || chunks_rx > 0 { return None; }
+            min_rate_bps = b;
+            grace_ms = if dt <= max_total_ms { dt } else { max_total_ms };
+        } else if op == 1 {
+            if completed { return None; }
+            if elapsed_ms + dt > max_total_ms { return None; }
+            elapsed_ms += dt;
+            if cur_idle_ms + dt > max_idle_ms { return None; }
+            cur_idle_ms += dt;
+            if cur_idle_ms > peak_idle_ms { peak_idle_ms = cur_idle_ms; }
+            pending_polls += 1;
+        } else if op == 2 {
+            if completed || b == 0 { return None; }
+            if elapsed_ms + dt > max_total_ms { return None; }
+            elapsed_ms += dt;
+            if cur_idle_ms + dt > max_idle_ms { return None; }
+            if cur_idle_ms + dt > peak_idle_ms { peak_idle_ms = cur_idle_ms + dt; }
+            if total_rx + b > max_body_bytes { return None; }
+            total_rx += b;
+            chunks_rx += 1;
+            cur_idle_ms = 0;
+            last_progress_ms = elapsed_ms;
+            if b > peak_chunk_bytes { peak_chunk_bytes = b; }
+            if b < 16 { tiny_chunk_streak += 1; if tiny_chunk_streak > 32 { return None; } }
+            else { tiny_chunk_streak = 0; }
+            if elapsed_ms > grace_ms && min_rate_bps > 0 {
+                let active_s = (elapsed_ms - grace_ms) / 1000;
+                if active_s > 0 && total_rx < active_s * min_rate_bps { return None; }
+                rate_checks_passed += 1;
+            }
+        } else if op == 3 {
+            if completed { return None; }
+            if elapsed_ms + dt > max_total_ms { return None; }
+            elapsed_ms += dt;
+            if cur_idle_ms + dt > max_idle_ms { return None; }
+            if cur_idle_ms + dt > peak_idle_ms { peak_idle_ms = cur_idle_ms + dt; }
+            completed = true;
+            cur_idle_ms = 0;
+        } else if op == 4 {
+            if completed { return None; }
+            if elapsed_ms > grace_ms && min_rate_bps > 0 {
+                let active_s = (elapsed_ms - grace_ms) / 1000;
+                if active_s > 0 && total_rx < active_s * min_rate_bps { return None; }
+                rate_checks_passed += 1;
+            }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (cur_idle_ms, min_rate_bps, grace_ms, chunks_rx, pending_polls, rate_checks_passed, completed, last_progress_ms, peak_chunk_bytes, tiny_chunk_streak);
+    Some((elapsed_ms, peak_idle_ms, total_rx))
+}
+
+/// Models HTTP/1.1 chunked wire encoder state machine: hex-size prefix framing, optional chunk extensions,
+/// CRLF delimiting, final `0\r\n` terminator, and trailer section serialization
+/// (`marbhttp-body/src/lib.rs::ChunkedEncoder`, `marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`).
+#[total]
+pub fn chunked_wire_encoder_framing_and_trailers_fsm_loop(ops: &[u8], sizes: &[usize], ext_lens: &[usize], max_frames: usize, max_wire_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length ext_lens.now }
+    requires { max_frames ≥ 1 }
+    requires { max_wire_bytes ≥ 64 }
+    ensures { (frames : ℕ) → (wire : ℕ) → (v2 : ℕ) → result ≡ Some (frames, wire, v2) → specs.chunked_wire_encoder_frames_bounded_spec frames max_frames ≡ true }
+    ensures { (frames : ℕ) → (wire : ℕ) → (v2 : ℕ) → result ≡ Some (frames, wire, v2) → specs.chunked_wire_encoder_bytes_bounded_spec wire max_wire_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut frames: usize = 0;
+    let mut wire_bytes: usize = 0;
+    let mut payload_bytes: usize = 0;
+    let mut trailers_written: usize = 0;
+    let mut ext_bytes_written: usize = 0;
+    let mut zero_chunk_written = false;
+    let mut crlf_finalized = false;
+    let mut hex_overhead_bytes: usize = 0;
+    let mut max_single_chunk: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let ex = ext_lens[i];
+        if op == 0 {
+            if zero_chunk_written || sz == 0 || frames >= max_frames { return None; }
+            let hex_len = if sz < 16 { 1 } else if sz < 256 { 2 } else if sz < 4096 { 3 } else if sz < 65536 { 4 } else if sz < 1048576 { 5 } else { 8 };
+            let frame_wire = hex_len + ex + 2 + sz + 2;
+            if wire_bytes + frame_wire > max_wire_bytes { return None; }
+            frames += 1;
+            wire_bytes += frame_wire;
+            payload_bytes += sz;
+            ext_bytes_written += ex;
+            hex_overhead_bytes += hex_len + 4;
+            if sz > max_single_chunk { max_single_chunk = sz; }
+        } else if op == 1 {
+            if zero_chunk_written { return None; }
+            let term_wire = 1 + ex + 2;
+            if wire_bytes + term_wire > max_wire_bytes { return None; }
+            zero_chunk_written = true;
+            wire_bytes += term_wire;
+            ext_bytes_written += ex;
+            hex_overhead_bytes += 3;
+        } else if op == 2 {
+            if !zero_chunk_written || crlf_finalized || sz == 0 || ex == 0 { return None; }
+            let tr_wire = sz + 2 + ex + 2;
+            if wire_bytes + tr_wire > max_wire_bytes { return None; }
+            trailers_written += 1;
+            wire_bytes += tr_wire;
+        } else if op == 3 {
+            if !zero_chunk_written || crlf_finalized { return None; }
+            if wire_bytes + 2 > max_wire_bytes { return None; }
+            wire_bytes += 2;
+            crlf_finalized = true;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (trailers_written, ext_bytes_written, zero_chunk_written, crlf_finalized, hex_overhead_bytes, max_single_chunk);
+    Some((frames, wire_bytes, payload_bytes))
+}
+
+/// Models fixed-length & chunked body tee/pipe backpressure, high-watermark buffering, and EOF reconciliation
+/// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`, `marbhttp-body/src/sse.rs::BodySse`,
+/// `marbhttp-body/src/ndjson.rs::NdjsonReader`).
+#[total]
+pub fn chunked_body_backpressure_watermark_pipe_fsm_loop(ops: &[u8], amounts: &[usize], max_buffered: usize, max_total: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length amounts.now }
+    requires { max_buffered ≥ 64 }
+    requires { max_total ≥ 64 }
+    ensures { (peak_buf : ℕ) → (total_out : ℕ) → (v2 : ℕ) → result ≡ Some (peak_buf, total_out, v2) → specs.chunked_stream_body_within_cap_spec peak_buf max_buffered ≡ true }
+    ensures { (peak_buf : ℕ) → (total_out : ℕ) → (v2 : ℕ) → result ≡ Some (peak_buf, total_out, v2) → specs.chunked_wire_encoder_bytes_bounded_spec total_out max_total ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut cur_buf: usize = 0;
+    let mut peak_buf: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut backpressure_pauses: usize = 0;
+    let mut resumes: usize = 0;
+    let mut paused = false;
+    let mut upstream_eof = false;
+    let mut downstream_closed = false;
+    let mut high_wm = (max_buffered * 3) / 4;
+    let mut low_wm = max_buffered / 4;
+    let mut wake_signals: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let amt = amounts[i];
+        if op == 0 {
+            if upstream_eof || downstream_closed || amt == 0 { return None; }
+            if cur_buf + amt > max_buffered || total_in + amt > max_total { return None; }
+            cur_buf += amt;
+            total_in += amt;
+            if cur_buf > peak_buf { peak_buf = cur_buf; }
+            if !paused && cur_buf >= high_wm { paused = true; backpressure_pauses += 1; }
+        } else if op == 1 {
+            if downstream_closed || amt == 0 || amt > cur_buf { return None; }
+            if total_out + amt > max_total { return None; }
+            cur_buf -= amt;
+            total_out += amt;
+            if paused && cur_buf <= low_wm { paused = false; resumes += 1; wake_signals += 1; }
+        } else if op == 2 {
+            if upstream_eof { return None; }
+            upstream_eof = true;
+            wake_signals += 1;
+        } else if op == 3 {
+            if downstream_closed { return None; }
+            downstream_closed = true;
+            cur_buf = 0;
+        } else if op == 4 {
+            if amt == 0 || amt > max_buffered { return None; }
+            high_wm = amt;
+            low_wm = amt / 3;
+            if !paused && cur_buf >= high_wm { paused = true; backpressure_pauses += 1; }
+            else if paused && cur_buf <= low_wm { paused = false; resumes += 1; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (cur_buf, total_in, backpressure_pauses, resumes, paused, upstream_eof, downstream_closed, high_wm, low_wm, wake_signals);
+    Some((peak_buf, total_out, backpressure_pauses))
+}
+
+/// Models HTTP/1.1 multipart/byteranges & chunked body boundary + trailer validation pipeline
+/// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`, `marbhttp-body/src/sse.rs::SseEvent`,
+/// `marbhttp-body-secure/src/sse.rs::SecureSseConfig`).
+#[total]
+pub fn chunked_incremental_decoder_eof_and_trailers_fsm_loop(ops: &[u8], lens: &[usize], max_chunks: usize, max_trailers: usize, max_body: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { max_chunks ≥ 1 }
+    requires { max_trailers ≥ 1 }
+    requires { max_body ≥ 64 }
+    ensures { (chunks : ℕ) → (trailers : ℕ) → (body : ℕ) → result ≡ Some (chunks, trailers, body) → specs.chunked_verified_chunks_bounded_spec chunks max_chunks ≡ true }
+    ensures { (chunks : ℕ) → (trailers : ℕ) → (body : ℕ) → result ≡ Some (chunks, trailers, body) → specs.chunked_trailer_count_within_cap_spec trailers max_trailers ≡ true }
+    ensures { (chunks : ℕ) → (trailers : ℕ) → (body : ℕ) → result ≡ Some (chunks, trailers, body) → specs.chunked_stream_body_within_cap_spec body max_body ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut state: u8 = 0;
+    let mut chunks: usize = 0;
+    let mut trailers: usize = 0;
+    let mut body_bytes: usize = 0;
+    let mut rem_chunk: usize = 0;
+    let mut ext_seen: usize = 0;
+    let mut trailer_bytes: usize = 0;
+    let mut crlf_checks: usize = 0;
+    let mut partial_reads: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = lens[i];
+        if op == 0 {
+            if state != 0 { return None; }
+            if v == 0 { state = 3; }
+            else {
+                if chunks >= max_chunks || body_bytes + v > max_body { return None; }
+                rem_chunk = v;
+                chunks += 1;
+                state = 1;
+            }
+        } else if op == 1 {
+            if state != 0 && state != 1 { return None; }
+            if v > 256 { return None; }
+            ext_seen += 1;
+        } else if op == 2 {
+            if state != 1 || v == 0 || v > rem_chunk { return None; }
+            rem_chunk -= v;
+            body_bytes += v;
+            if rem_chunk == 0 { state = 2; } else { partial_reads += 1; }
+        } else if op == 3 {
+            if state != 2 { return None; }
+            crlf_checks += 1;
+            state = 0;
+        } else if op == 4 {
+            if state != 3 || v == 0 || trailers >= max_trailers || trailer_bytes + v > 16384 { return None; }
+            trailers += 1;
+            trailer_bytes += v;
+        } else if op == 5 {
+            if state != 3 { return None; }
+            crlf_checks += 1;
+            state = 4;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (state, rem_chunk, ext_seen, trailer_bytes, crlf_checks, partial_reads);
+    Some((chunks, trailers, body_bytes))
+}
+
+/// Models RFC 9112 §7.1 strict chunk-size hex-digit parsing, chunk-extension token & quoted-string validation,
+/// CRLF framing, zero-chunk termination, and trailer-section allowlist enforcement
+/// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`, `marbhttp-body/src/lib.rs::BodyConfig`).
+#[total]
+pub fn chunked_rfc9112_strict_hex_ext_trailer_pipeline_fsm_loop(ops: &[u8], vals: &[usize], max_chunks: usize, max_ext_bytes: usize, max_body: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { 1 ≤ max_chunks }
+    requires { 16 ≤ max_ext_bytes }
+    requires { 64 ≤ max_body }
+    ensures { (ch : ℕ) → (ex : ℕ) → (bd : ℕ) → result ≡ Some (ch, ex, bd) → specs.chunked_verified_chunks_bounded_spec ch max_chunks ≡ true }
+    ensures { (ch : ℕ) → (ex : ℕ) → (bd : ℕ) → result ≡ Some (ch, ex, bd) → specs.chunked_stream_body_within_cap_spec bd max_body ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut phase: usize = 0;
+    let mut cur_size: usize = 0;
+    let mut hex_digits: usize = 0;
+    let mut rem_data: usize = 0;
+    let mut chunks: usize = 0;
+    let mut ext_bytes: usize = 0;
+    let mut ext_params: usize = 0;
+    let mut body_bytes: usize = 0;
+    let mut trailers_ok: usize = 0;
+    let mut trailer_bytes: usize = 0;
+    let mut crlf_delims: usize = 0;
+    let mut quoted_exts: usize = 0;
+    let mut bare_cr_rejected = false;
+    let mut eof_clean = false;
+    let mut peak_chunk: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op == 0 {
+            if phase != 0 || v > 15 || hex_digits >= 16 { return None; }
+            if cur_size > (max_body / 16) + 1 { return None; }
+            cur_size = cur_size * 16 + v;
+            hex_digits += 1;
+        } else if op == 1 {
+            if phase != 0 || hex_digits == 0 || v == 0 { return None; }
+            if ext_bytes + v > max_ext_bytes { return None; }
+            ext_bytes += v;
+            ext_params += 1;
+            if v >= 4 { quoted_exts += 1; }
+        } else if op == 2 {
+            if phase != 0 || hex_digits == 0 { return None; }
+            crlf_delims += 1;
+            if cur_size == 0 {
+                phase = 3;
+            } else {
+                if chunks >= max_chunks || body_bytes + cur_size > max_body { return None; }
+                rem_data = cur_size;
+                if cur_size > peak_chunk { peak_chunk = cur_size; }
+                chunks += 1;
+                phase = 1;
+            }
+            cur_size = 0;
+            hex_digits = 0;
+        } else if op == 3 {
+            if phase != 1 || v == 0 || v > rem_data { return None; }
+            rem_data -= v;
+            body_bytes += v;
+            if rem_data == 0 { phase = 2; }
+        } else if op == 4 {
+            if phase != 2 { return None; }
+            crlf_delims += 1;
+            phase = 0;
+        } else if op == 5 {
+            if phase != 3 || v == 0 || v > 4096 { return None; }
+            trailers_ok += 1;
+            trailer_bytes += v;
+            crlf_delims += 1;
+        } else if op == 6 {
+            if phase != 3 { return None; }
+            crlf_delims += 1;
+            phase = 4;
+            eof_clean = true;
+        } else if op == 7 {
+            bare_cr_rejected = true;
+            return None;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (phase, cur_size, hex_digits, rem_data, ext_params, trailers_ok, trailer_bytes);
+    let _diag2 = (crlf_delims, quoted_exts, bare_cr_rejected, eof_clean, peak_chunk);
+    Some((chunks, ext_bytes, body_bytes))
+}
+
+/// Models HTTP body adapter composition: Limited length cap, RangeBody inclusive byte-range slicing,
+/// ReplayBody prefix buffering & clone eligibility, and Chain/Fuse EOF semantics
+/// (`marbhttp-body/src/body.rs::RangeBody`, `marbhttp-body/src/body.rs::ReplayBody`, `marbhttp-body/src/body.rs::Limited`).
+#[total]
+pub fn chunked_range_replay_and_limited_body_adapter_fsm_loop(ops: &[u8], sizes: &[usize], range_start: usize, range_end: usize, max_limit: usize, max_replay: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { range_start ≤ range_end }
+    requires { 64 ≤ max_limit }
+    requires { 64 ≤ max_replay }
+    ensures { (em : ℕ) → (rp : ℕ) → (tot : ℕ) → result ≡ Some (em, rp, tot) → specs.chunked_stream_body_within_cap_spec em max_limit ≡ true }
+    ensures { (em : ℕ) → (rp : ℕ) → (tot : ℕ) → result ≡ Some (em, rp, tot) → specs.chunked_wire_encoder_bytes_bounded_spec rp max_replay ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut total_seen: usize = 0;
+    let mut emitted_bytes: usize = 0;
+    let mut replay_buf_len: usize = 0;
+    let mut replay_overflowed = false;
+    let mut chain_part: usize = 0;
+    let mut fused_eof = false;
+    let mut frames_in: usize = 0;
+    let mut frames_emitted: usize = 0;
+    let mut skipped_prefix: usize = 0;
+    let mut clipped_suffix: usize = 0;
+    let mut trailers_forwarded: usize = 0;
+    let mut clone_attempts_ok: usize = 0;
+    let mut clone_attempts_denied: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if fused_eof || sz == 0 { return None; }
+            if total_seen + sz > max_limit { return None; }
+            frames_in += 1;
+            let seg_start = total_seen;
+            let seg_end = total_seen + sz;
+            total_seen = seg_end;
+            if !replay_overflowed {
+                if replay_buf_len + sz <= max_replay {
+                    replay_buf_len += sz;
+                } else {
+                    replay_overflowed = true;
+                }
+            }
+            if seg_end <= range_start {
+                skipped_prefix += sz;
+            } else if seg_start > range_end {
+                clipped_suffix += sz;
+            } else {
+                let lo = if seg_start > range_start { seg_start } else { range_start };
+                let hi = if seg_end <= range_end + 1 { seg_end } else { range_end + 1 };
+                if hi > lo {
+                    let take = hi - lo;
+                    if emitted_bytes + take > max_limit { return None; }
+                    emitted_bytes += take;
+                    frames_emitted += 1;
+                }
+            }
+        } else if op == 1 {
+            if fused_eof { return None; }
+            trailers_forwarded += 1;
+        } else if op == 2 {
+            if fused_eof { return None; }
+            if chain_part == 0 {
+                chain_part = 1;
+            } else {
+                fused_eof = true;
+            }
+        } else if op == 3 {
+            if !replay_overflowed && replay_buf_len <= max_replay {
+                clone_attempts_ok += 1;
+            } else {
+                clone_attempts_denied += 1;
+            }
+        } else if op == 4 {
+            fused_eof = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (replay_overflowed, chain_part, fused_eof, frames_in, frames_emitted, skipped_prefix);
+    let _diag2 = (clipped_suffix, trailers_forwarded, clone_attempts_ok, clone_attempts_denied);
+    Some((emitted_bytes, replay_buf_len, total_seen))
+}
+
+/// Models WHATWG Server-Sent Events incremental parser: UTF-8 BOM stripping, CRLF/LF/CR line endings,
+/// data/event/id/retry field dispatch, comment skipping, NUL rejection in id, and retry clamping
+/// (`marbhttp-body/src/sse.rs::SseEvent`, `marbhttp-body-secure/src/sse.rs::SecureSseConfig`).
+#[total]
+pub fn chunked_sse_multiline_retry_and_last_event_id_fsm_loop(ops: &[u8], lens: &[usize], max_events: usize, max_id_len: usize, max_data_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { 1 ≤ max_events }
+    requires { 16 ≤ max_id_len }
+    requires { 64 ≤ max_data_bytes }
+    ensures { (ev : ℕ) → (idl : ℕ) → (db : ℕ) → result ≡ Some (ev, idl, db) → specs.chunked_verified_chunks_bounded_spec ev max_events ≡ true }
+    ensures { (ev : ℕ) → (idl : ℕ) → (db : ℕ) → result ≡ Some (ev, idl, db) → specs.sse_reconnection_id_len_bounded_spec idl max_id_len ≡ true }
+    ensures { (ev : ℕ) → (idl : ℕ) → (db : ℕ) → result ≡ Some (ev, idl, db) → specs.chunked_stream_body_within_cap_spec db max_data_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bom_stripped = false;
+    let mut events_dispatched: usize = 0;
+    let mut cur_data_lines: usize = 0;
+    let mut cur_data_bytes: usize = 0;
+    let mut total_data_bytes: usize = 0;
+    let mut last_event_id_len: usize = 0;
+    let mut retry_ms: usize = 3000;
+    let mut custom_event_types: usize = 0;
+    let mut comments_skipped: usize = 0;
+    let mut empty_dispatches_ignored: usize = 0;
+    let mut nul_ids_ignored: usize = 0;
+    let mut retry_updates: usize = 0;
+    let mut unknown_fields_ignored: usize = 0;
+    let mut crlf_lines: usize = 0;
+    let mut lf_lines: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = lens[i];
+        if op == 0 {
+            if i == 0 && !bom_stripped { bom_stripped = true; }
+            else { return None; }
+        } else if op == 1 {
+            let add = if cur_data_lines > 0 { v + 1 } else { v };
+            if total_data_bytes + add > max_data_bytes { return None; }
+            cur_data_lines += 1;
+            cur_data_bytes += add;
+            total_data_bytes += add;
+            lf_lines += 1;
+        } else if op == 2 {
+            if v == 0 || v > 128 { return None; }
+            custom_event_types += 1;
+            crlf_lines += 1;
+        } else if op == 3 {
+            if v > max_id_len { return None; }
+            if v == 0 {
+                last_event_id_len = 0;
+            } else {
+                last_event_id_len = v;
+            }
+            lf_lines += 1;
+        } else if op == 4 {
+            nul_ids_ignored += 1;
+        } else if op == 5 {
+            if v == 0 || v > 300000 { return None; }
+            retry_ms = v;
+            retry_updates += 1;
+        } else if op == 6 {
+            comments_skipped += 1;
+            lf_lines += 1;
+        } else if op == 7 {
+            if cur_data_lines > 0 {
+                if events_dispatched >= max_events { return None; }
+                events_dispatched += 1;
+                cur_data_lines = 0;
+                cur_data_bytes = 0;
+            } else {
+                empty_dispatches_ignored += 1;
+            }
+            crlf_lines += 1;
+        } else if op == 8 {
+            unknown_fields_ignored += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (bom_stripped, cur_data_lines, cur_data_bytes, retry_ms, custom_event_types, comments_skipped);
+    let _diag2 = (empty_dispatches_ignored, nul_ids_ignored, retry_updates, unknown_fields_ignored, crlf_lines, lf_lines);
+    Some((events_dispatched, last_event_id_len, total_data_bytes))
+}
+
+/// Models NDJSON & RFC 7464 application/json-seq streaming reader/writer: RS (0x1E) prefixing,
+/// LF delimiting, max record size & max records cap, brace-depth balance, and buffer compaction
+/// (`marbhttp-body/src/ndjson.rs::NdjsonReader`, `marbhttp-body/src/body.rs::BodyFrame`).
+#[total]
+pub fn chunked_ndjson_rfc7464_record_stream_fsm_loop(ops: &[u8], sizes: &[usize], max_records: usize, max_rec_bytes: usize, max_total: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { 1 ≤ max_records }
+    requires { 32 ≤ max_rec_bytes }
+    requires { 64 ≤ max_total }
+    ensures { (rc : ℕ) → (pk : ℕ) → (tot : ℕ) → result ≡ Some (rc, pk, tot) → specs.chunked_verified_chunks_bounded_spec rc max_records ≡ true }
+    ensures { (rc : ℕ) → (pk : ℕ) → (tot : ℕ) → result ≡ Some (rc, pk, tot) → specs.chunked_wire_encoder_bytes_bounded_spec pk max_rec_bytes ≡ true }
+    ensures { (rc : ℕ) → (pk : ℕ) → (tot : ℕ) → result ≡ Some (rc, pk, tot) → specs.chunked_stream_body_within_cap_spec tot max_total ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut json_seq_mode = false;
+    let mut rs_seen = false;
+    let mut cur_rec_len: usize = 0;
+    let mut peak_rec_len: usize = 0;
+    let mut records_ok: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut empty_lines_skipped: usize = 0;
+    let mut truncated_records: usize = 0;
+    let mut compactions: usize = 0;
+    let mut buf_offset: usize = 0;
+    let mut buf_len: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            json_seq_mode = sz != 0;
+        } else if op == 1 {
+            if !json_seq_mode { return None; }
+            if rs_seen && cur_rec_len > 0 { truncated_records += 1; }
+            rs_seen = true;
+            cur_rec_len = 0;
+            brace_depth = 0;
+        } else if op == 2 {
+            if sz == 0 || cur_rec_len + sz > max_rec_bytes { return None; }
+            if total_bytes + sz > max_total { return None; }
+            if json_seq_mode && !rs_seen { return None; }
+            cur_rec_len += sz;
+            total_bytes += sz;
+            buf_len += sz;
+            if cur_rec_len > peak_rec_len { peak_rec_len = cur_rec_len; }
+        } else if op == 3 {
+            if brace_depth >= 64 { return None; }
+            brace_depth += 1;
+        } else if op == 4 {
+            if brace_depth == 0 { return None; }
+            brace_depth -= 1;
+        } else if op == 5 {
+            if cur_rec_len == 0 {
+                empty_lines_skipped += 1;
+            } else {
+                if brace_depth != 0 || records_ok >= max_records { return None; }
+                records_ok += 1;
+                buf_offset += cur_rec_len;
+                cur_rec_len = 0;
+                rs_seen = false;
+                if buf_offset >= 4096 && buf_offset <= buf_len {
+                    buf_len -= buf_offset;
+                    buf_offset = 0;
+                    compactions += 1;
+                }
+            }
+        } else if op == 6 {
+            if buf_offset > 0 && buf_offset <= buf_len {
+                buf_len -= buf_offset;
+                buf_offset = 0;
+                compactions += 1;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (json_seq_mode, rs_seen, cur_rec_len, brace_depth, empty_lines_skipped, truncated_records, compactions, buf_offset, buf_len);
+    Some((records_ok, peak_rec_len, total_bytes))
+}
+
+/// Models RFC 9530 Content-Digest / Repr-Digest incremental streaming verification with chunked trailers,
+/// trailer allowlist filtering, and forbidden hop-by-hop trailer rejection
+/// (`marbhttp-body-secure/src/lib.rs::validate_trailers_slow`, `marbhttp-body-secure/src/lib.rs::check_trailer_name_with_allowlist`).
+#[total]
+pub fn chunked_body_digest_trailers_and_te_verify_fsm_loop(ops: &[u8], vals: &[usize], max_trailers: usize, max_body: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { 1 ≤ max_trailers }
+    requires { 64 ≤ max_body }
+    ensures { (tr : ℕ) → (bd : ℕ) → (ver : ℕ) → result ≡ Some (tr, bd, ver) → specs.chunked_trailer_count_within_cap_spec tr max_trailers ≡ true }
+    ensures { (tr : ℕ) → (bd : ℕ) → (ver : ℕ) → result ≡ Some (tr, bd, ver) → specs.chunked_stream_body_within_cap_spec bd max_body ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut body_bytes: usize = 0;
+    let mut running_acc: usize = 0;
+    let mut sha256_active = false;
+    let mut sha512_active = false;
+    let mut body_eof = false;
+    let mut trailers_accepted: usize = 0;
+    let mut allowlist_hits: usize = 0;
+    let mut forbidden_blocked: usize = 0;
+    let mut digests_verified: usize = 0;
+    let mut te_trailers_declared = false;
+    let mut trailer_hdr_names: usize = 0;
+    let mut chunks_hashed: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op == 0 {
+            if v == 1 { sha256_active = true; }
+            else if v == 2 { sha512_active = true; }
+            else if v == 3 { sha256_active = true; sha512_active = true; }
+            else { return None; }
+        } else if op == 1 {
+            te_trailers_declared = true;
+            trailer_hdr_names += v;
+        } else if op == 2 {
+            if body_eof || v == 0 || body_bytes + v > max_body { return None; }
+            body_bytes += v;
+            running_acc = (running_acc + v * 31) % 65521;
+            chunks_hashed += 1;
+        } else if op == 3 {
+            if body_eof { return None; }
+            body_eof = true;
+        } else if op == 4 {
+            if !body_eof || trailers_accepted >= max_trailers { return None; }
+            if v == 0 {
+                forbidden_blocked += 1;
+                return None;
+            }
+            trailers_accepted += 1;
+            allowlist_hits += 1;
+        } else if op == 5 {
+            if !body_eof || (!sha256_active && !sha512_active) { return None; }
+            if v != running_acc { return None; }
+            digests_verified += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (running_acc, sha256_active, sha512_active, body_eof, allowlist_hits, forbidden_blocked);
+    let _diag2 = (te_trailers_declared, trailer_hdr_names, chunks_hashed);
+    Some((trailers_accepted, body_bytes, digests_verified))
+}
+
+/// Models Slowloris defense: per-chunk idle timeout, total body deadline, sliding-window minimum
+/// throughput rate enforcement, and retained I/O buffer capacity clamping
+/// (`marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard`, `marbhttp-body/src/io.rs::RETAINED_CAP`).
+#[total]
+pub fn chunked_timeout_guard_min_throughput_and_io_cap_fsm_loop(ops: &[u8], vals: &[usize], max_idle_ms: usize, max_total_ms: usize, max_buf_cap: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { 100 ≤ max_idle_ms }
+    requires { 1000 ≤ max_total_ms }
+    requires { 1024 ≤ max_buf_cap }
+    ensures { (pk_i : ℕ) → (tot_ms : ℕ) → (cap : ℕ) → result ≡ Some (pk_i, tot_ms, cap) → specs.timeout_guard_idle_ms_bounded_spec pk_i max_idle_ms ≡ true }
+    ensures { (pk_i : ℕ) → (tot_ms : ℕ) → (cap : ℕ) → result ≡ Some (pk_i, tot_ms, cap) → specs.timeout_guard_min_rate_bytes_ok_spec cap max_buf_cap ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut elapsed_ms: usize = 0;
+    let mut cur_idle_ms: usize = 0;
+    let mut peak_idle_ms: usize = 0;
+    let mut window_bytes: usize = 0;
+    let mut window_ms: usize = 0;
+    let mut total_rx_bytes: usize = 0;
+    let mut cur_buf_cap: usize = 1024;
+    let mut peak_buf_cap: usize = 1024;
+    let mut min_rate_bps: usize = 512;
+    let mut shrink_events: usize = 0;
+    let mut grow_events: usize = 0;
+    let mut rate_checks_ok: usize = 0;
+    let mut reads_ok: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op == 0 {
+            if elapsed_ms + v > max_total_ms { return None; }
+            if cur_idle_ms + v > max_idle_ms { return None; }
+            elapsed_ms += v;
+            cur_idle_ms += v;
+            window_ms += v;
+            if cur_idle_ms > peak_idle_ms { peak_idle_ms = cur_idle_ms; }
+        } else if op == 1 {
+            if v == 0 { return None; }
+            cur_idle_ms = 0;
+            window_bytes += v;
+            total_rx_bytes += v;
+            reads_ok += 1;
+            if v > cur_buf_cap {
+                let next_cap = if v <= max_buf_cap { v } else { max_buf_cap };
+                cur_buf_cap = next_cap;
+                if cur_buf_cap > peak_buf_cap { peak_buf_cap = cur_buf_cap; }
+                grow_events += 1;
+            }
+        } else if op == 2 {
+            if window_ms >= 1000 {
+                let required = (min_rate_bps * window_ms) / 1000;
+                if window_bytes < required { return None; }
+                rate_checks_ok += 1;
+                window_bytes = 0;
+                window_ms = 0;
+            }
+        } else if op == 3 {
+            if cur_buf_cap > 4096 {
+                cur_buf_cap = 4096;
+                shrink_events += 1;
+            }
+        } else if op == 4 {
+            if v == 0 || v > 1048576 { return None; }
+            min_rate_bps = v;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (cur_idle_ms, window_bytes, window_ms, total_rx_bytes, cur_buf_cap, min_rate_bps);
+    let _diag2 = (shrink_events, grow_events, rate_checks_ok, reads_ok);
+    Some((peak_idle_ms, elapsed_ms, peak_buf_cap))
+}
+
+/// Models HTTP/1.1 chunked streaming + transparent decompression + trailer-verification pipeline:
+/// chunk framing, gzip/deflate/brotli/zstd expansion ratio bomb guard, output cap, and trailer allowlist
+/// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`, `marbhttp-body/src/lib.rs::BodyConfig`).
+#[total]
+pub fn chunked_decompress_bomb_ratio_and_trailer_pipeline_fsm_loop(ops: &[u8], comp_lens: &[usize], raw_lens: &[usize], max_ratio: usize, max_raw: usize, max_trailers: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length comp_lens.now && length ops.now ≡ length raw_lens.now && 1 ≤ max_ratio && 64 ≤ max_raw && 1 ≤ max_trailers }
+    ensures { (rb : ℕ) → (tr : ℕ) → (ch : ℕ) → result ≡ Some (rb, tr, ch) → specs.chunked_stream_body_within_cap_spec rb max_raw ≡ true }
+    ensures { (rb : ℕ) → (tr : ℕ) → (ch : ℕ) → result ≡ Some (rb, tr, ch) → specs.chunked_trailer_count_within_cap_spec tr max_trailers ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut codec_id: usize = 0;
+    let mut comp_total: usize = 0;
+    let mut raw_total: usize = 0;
+    let mut chunks_ok: usize = 0;
+    let mut trailers_ok: usize = 0;
+    let mut zero_chunk_seen = false;
+    let mut stream_eof = false;
+    let mut gzip_members: usize = 0;
+    let mut zstd_frames: usize = 0;
+    let mut brotli_metablocks: usize = 0;
+    let mut deflate_blocks: usize = 0;
+    let mut crc_checks_ok: usize = 0;
+    let mut ratio_warnings: usize = 0;
+    let mut flush_points: usize = 0;
+    let mut slack_budget: usize = 4096;
+    while i < n {
+        let op = ops[i];
+        let cl = comp_lens[i];
+        let rl = raw_lens[i];
+        if op == 0 {
+            if cl > 4 { return None; }
+            codec_id = cl;
+            if rl >= 1024 && rl <= 65536 { slack_budget = rl; }
+        } else if op == 1 {
+            if zero_chunk_seen || stream_eof || cl == 0 { return None; }
+            if raw_total + rl > max_raw { return None; }
+            let next_comp = comp_total + cl;
+            let next_raw = raw_total + rl;
+            if next_raw > slack_budget && next_raw > next_comp * max_ratio { return None; }
+            if next_raw > next_comp * (max_ratio / 2 + 1) { ratio_warnings += 1; }
+            comp_total = next_comp;
+            raw_total = next_raw;
+            chunks_ok += 1;
+            if codec_id == 1 { gzip_members += 1; }
+            else if codec_id == 2 { deflate_blocks += 1; }
+            else if codec_id == 3 { brotli_metablocks += 1; }
+            else if codec_id == 4 { zstd_frames += 1; }
+        } else if op == 2 {
+            if zero_chunk_seen { return None; }
+            zero_chunk_seen = true;
+            crc_checks_ok += 1;
+        } else if op == 3 {
+            if !zero_chunk_seen || stream_eof || trailers_ok >= max_trailers { return None; }
+            if cl == 0 { return None; }
+            trailers_ok += 1;
+        } else if op == 4 {
+            if !zero_chunk_seen || stream_eof { return None; }
+            stream_eof = true;
+        } else if op == 5 {
+            flush_points += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (codec_id, comp_total, zero_chunk_seen, stream_eof, gzip_members, zstd_frames, brotli_metablocks);
+    let _diag2 = (deflate_blocks, crc_checks_ok, ratio_warnings, flush_points, slack_budget);
+    Some((raw_total, trailers_ok, chunks_ok))
+}
+
+/// Models BodyPullBuf ring/compact sliding-window buffer management, vectored scatter-gather reads,
+/// high/low watermark refill scheduling, and zero-copy slice handoff
+/// (`marbhttp-body/src/body.rs::Collect`, `marbhttp-body/src/io.rs::RETAINED_CAP`).
+#[total]
+pub fn chunked_pull_buf_compact_and_refill_scheduler_fsm_loop(ops: &[u8], amounts: &[usize], max_buf: usize, max_total: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length amounts.now && 64 ≤ max_buf && 64 ≤ max_total }
+    ensures { (pk : ℕ) → (tot : ℕ) → (cmp : ℕ) → result ≡ Some (pk, tot, cmp) → specs.chunked_stream_body_within_cap_spec pk max_buf ≡ true }
+    ensures { (pk : ℕ) → (tot : ℕ) → (cmp : ℕ) → result ≡ Some (pk, tot, cmp) → specs.chunked_wire_encoder_bytes_bounded_spec tot max_total ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut head: usize = 0;
+    let mut tail: usize = 0;
+    let mut peak_active: usize = 0;
+    let mut total_pulled: usize = 0;
+    let mut total_consumed: usize = 0;
+    let mut compactions: usize = 0;
+    let mut clears_at_empty: usize = 0;
+    let mut refills_ok: usize = 0;
+    let mut refills_eof: usize = 0;
+    let mut upstream_eof = false;
+    let mut zero_copy_slices: usize = 0;
+    let mut high_wm_hits: usize = 0;
+    let mut low_wm_refills: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let amt = amounts[i];
+        if op == 0 {
+            if upstream_eof || amt == 0 { return None; }
+            let active = tail - head;
+            if active + amt > max_buf || total_pulled + amt > max_total { return None; }
+            if tail + amt > max_buf {
+                tail = active;
+                head = 0;
+                compactions += 1;
+            }
+            tail += amt;
+            total_pulled += amt;
+            refills_ok += 1;
+            let cur = tail - head;
+            if cur > peak_active { peak_active = cur; }
+            if cur * 4 >= max_buf * 3 { high_wm_hits += 1; }
+        } else if op == 1 {
+            let active = tail - head;
+            if amt == 0 || amt > active { return None; }
+            head += amt;
+            total_consumed += amt;
+            zero_copy_slices += 1;
+            if head == tail {
+                head = 0;
+                tail = 0;
+                clears_at_empty += 1;
+            } else if (tail - head) * 4 <= max_buf {
+                low_wm_refills += 1;
+            }
+        } else if op == 2 {
+            if head > 0 {
+                let active = tail - head;
+                tail = active;
+                head = 0;
+                compactions += 1;
+            }
+        } else if op == 3 {
+            upstream_eof = true;
+            refills_eof += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (head, tail, total_consumed, clears_at_empty, refills_ok, refills_eof, upstream_eof);
+    let _diag2 = (zero_copy_slices, high_wm_hits, low_wm_refills);
+    Some((peak_active, total_pulled, compactions))
+}
+
+/// Models HTTP/1.1 -> HTTP/2/3 body transcoding bridge: chunked-to-DATA re-framing,
+/// Content-Length synthesis for buffered small bodies, trailer frame conversion, and RST/EOF propagation
+/// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`, `marbhttp-body/src/body.rs::BodyFrame`).
+#[total]
+pub fn chunked_to_h2_h3_data_frame_transcode_bridge_fsm_loop(ops: &[u8], sizes: &[usize], max_frame: usize, max_frames: usize, max_body: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now && 64 ≤ max_frame && 1 ≤ max_frames && 64 ≤ max_body }
+    ensures { (fr : ℕ) → (bd : ℕ) → (tr : ℕ) → result ≡ Some (fr, bd, tr) → specs.chunked_wire_encoder_frames_bounded_spec fr max_frames ≡ true }
+    ensures { (fr : ℕ) → (bd : ℕ) → (tr : ℕ) → result ≡ Some (fr, bd, tr) → specs.chunked_stream_body_within_cap_spec bd max_body ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut in_eof = false;
+    let mut out_fin = false;
+    let mut frames_emitted: usize = 0;
+    let mut body_emitted: usize = 0;
+    let mut trailers_emitted: usize = 0;
+    let mut splits_performed: usize = 0;
+    let mut coalesced_small: usize = 0;
+    let mut pending_coalesce: usize = 0;
+    let mut cl_synthesized = false;
+    let mut rst_propagated = false;
+    let mut chunks_in: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if in_eof || out_fin || sz == 0 { return None; }
+            if body_emitted + pending_coalesce + sz > max_body { return None; }
+            chunks_in += 1;
+            if sz < max_frame / 4 && pending_coalesce + sz <= max_frame {
+                pending_coalesce += sz;
+                coalesced_small += 1;
+            } else {
+                if pending_coalesce > 0 {
+                    if frames_emitted >= max_frames { return None; }
+                    frames_emitted += 1;
+                    body_emitted += pending_coalesce;
+                    pending_coalesce = 0;
+                }
+                let take = if sz <= max_frame { sz } else { max_frame };
+                if sz > max_frame { splits_performed += 1; }
+                if frames_emitted >= max_frames { return None; }
+                frames_emitted += 1;
+                body_emitted += take;
+            }
+        } else if op == 1 {
+            if pending_coalesce > 0 {
+                if frames_emitted >= max_frames { return None; }
+                frames_emitted += 1;
+                body_emitted += pending_coalesce;
+                pending_coalesce = 0;
+            }
+        } else if op == 2 {
+            if in_eof { return None; }
+            in_eof = true;
+            if pending_coalesce > 0 {
+                if frames_emitted >= max_frames { return None; }
+                frames_emitted += 1;
+                body_emitted += pending_coalesce;
+                pending_coalesce = 0;
+            }
+            if frames_emitted <= 1 { cl_synthesized = true; }
+        } else if op == 3 {
+            if !in_eof || out_fin || sz == 0 { return None; }
+            trailers_emitted += 1;
+        } else if op == 4 {
+            if !in_eof || out_fin { return None; }
+            out_fin = true;
+        } else if op == 5 {
+            rst_propagated = true;
+            out_fin = true;
+            in_eof = true;
+            pending_coalesce = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (in_eof, out_fin, splits_performed, coalesced_small, pending_coalesce, cl_synthesized, rst_propagated, chunks_in);
+    Some((frames_emitted, body_emitted, trailers_emitted))
+}
+
+/// Models Body::collect() bounded in-memory body collection with preallocation hint clamping,
+/// chunk coalescing, and trailer preservation (`marbhttp-body/src/body.rs::Collect`,
+/// `marbhttp-body/src/body.rs::Limited`).
+#[total]
+pub fn chunked_collect_bounded_coalesce_and_hint_fsm_loop(ops: &[u8], sizes: &[usize], max_bytes: usize, max_trailers: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now && 64 ≤ max_bytes && 1 ≤ max_trailers }
+    ensures { (tot : ℕ) → (tr : ℕ) → (cap : ℕ) → result ≡ Some (tot, tr, cap) → specs.chunked_stream_body_within_cap_spec tot max_bytes ≡ true }
+    ensures { (tot : ℕ) → (tr : ℕ) → (cap : ℕ) → result ≡ Some (tot, tr, cap) → specs.chunked_trailer_count_within_cap_spec tr max_trailers ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut alloc_cap: usize = 0;
+    let mut trailers: usize = 0;
+    let mut frames_collected: usize = 0;
+    let mut empty_frames: usize = 0;
+    let mut reallocs: usize = 0;
+    let mut eof_reached = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if alloc_cap == 0 {
+                alloc_cap = if sz <= max_bytes { sz } else { max_bytes };
+            }
+        } else if op == 1 {
+            if eof_reached { return None; }
+            if sz == 0 { empty_frames += 1; }
+            else {
+                if total_bytes + sz > max_bytes { return None; }
+                total_bytes += sz;
+                frames_collected += 1;
+                if total_bytes > alloc_cap {
+                    let doubled = if alloc_cap == 0 { 64 } else { alloc_cap * 2 };
+                    let next_c = if doubled >= total_bytes { doubled } else { total_bytes };
+                    alloc_cap = if next_c <= max_bytes { next_c } else { max_bytes };
+                    reallocs += 1;
+                }
+            }
+        } else if op == 2 {
+            if eof_reached || trailers >= max_trailers { return None; }
+            trailers += 1;
+        } else if op == 3 {
+            eof_reached = true;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (frames_collected, empty_frames, reallocs, eof_reached);
+    Some((total_bytes, trailers, alloc_cap))
+}
+
+/// Models HTTP/1.1 chunked body streaming with Content-Encoding transcoding (gzip <-> br <-> zstd)
+/// buffer budget and flush-boundary alignment (`marbhttp-body/src/lib.rs::ChunkedEncoder`,
+/// `marbhttp-body/src/lib.rs::BodyConfig`).
+#[total]
+pub fn chunked_content_encoding_transcode_flush_fsm_loop(ops: &[u8], in_lens: &[usize], out_lens: &[usize], max_in: usize, max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length in_lens.now && length ops.now ≡ length out_lens.now && 64 ≤ max_in && 64 ≤ max_out }
+    ensures { (ib : ℕ) → (ob : ℕ) → (fl : ℕ) → result ≡ Some (ib, ob, fl) → specs.chunked_stream_body_within_cap_spec ib max_in ≡ true }
+    ensures { (ib : ℕ) → (ob : ℕ) → (fl : ℕ) → result ≡ Some (ib, ob, fl) → specs.chunked_wire_encoder_bytes_bounded_spec ob max_out ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut in_bytes: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut flushes: usize = 0;
+    let mut pending_in: usize = 0;
+    let mut finished = false;
+    let mut src_codec: usize = 1;
+    let mut dst_codec: usize = 3;
+    let mut sync_flushes: usize = 0;
+    let mut blocks_transcoded: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let il = in_lens[i];
+        let ol = out_lens[i];
+        if op == 0 {
+            if il > 4 || ol > 4 { return None; }
+            src_codec = il;
+            dst_codec = ol;
+        } else if op == 1 {
+            if finished || il == 0 || in_bytes + il > max_in || out_bytes + ol > max_out { return None; }
+            in_bytes += il;
+            pending_in += il;
+            out_bytes += ol;
+            blocks_transcoded += 1;
+        } else if op == 2 {
+            if finished || out_bytes + ol > max_out { return None; }
+            out_bytes += ol;
+            pending_in = 0;
+            flushes += 1;
+            sync_flushes += 1;
+        } else if op == 3 {
+            if finished || out_bytes + ol > max_out { return None; }
+            out_bytes += ol;
+            pending_in = 0;
+            flushes += 1;
+            finished = true;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (pending_in, finished, src_codec, dst_codec, sync_flushes, blocks_transcoded);
+    Some((in_bytes, out_bytes, flushes))
+}
+
+/// Models HTTP/1.1 chunked trailer-section RFC 9110 §6.5.1 validation: forbidden framing/routing
+/// trailer rejection, allowlist matching, and trailer byte-budget capping
+/// (`marbhttp-body-secure/src/lib.rs::validate_trailers_slow`, `marbhttp-body-secure/src/lib.rs::is_forbidden_classified`).
+#[total]
+pub fn chunked_trailer_section_forbidden_and_cap_fsm_loop(kinds: &[u8], sizes: &[usize], max_trailers: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length kinds.now ≡ length sizes.now && 1 ≤ max_trailers && 32 ≤ max_bytes }
+    ensures { (tr : ℕ) → (tb : ℕ) → (al : ℕ) → result ≡ Some (tr, tb, al) → specs.chunked_trailer_count_within_cap_spec tr max_trailers ≡ true }
+    ensures { (tr : ℕ) → (tb : ℕ) → (al : ℕ) → result ≡ Some (tr, tb, al) → specs.chunked_wire_encoder_bytes_bounded_spec tb max_bytes ≡ true }
+{
+    let n = kinds.len();
+    let mut i: usize = 0;
+    let mut trailers: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut allowlisted: usize = 0;
+    let mut digest_trailers: usize = 0;
+    let mut timing_trailers: usize = 0;
+    let mut grpc_trailers: usize = 0;
+    let mut custom_trailers: usize = 0;
+    let mut forbidden_seen: usize = 0;
+    while i < n {
+        let k = kinds[i];
+        let sz = sizes[i];
+        if k == 0 {
+            forbidden_seen += 1;
+            return None;
+        } else if k == 1 || k == 2 || k == 3 || k == 4 {
+            if sz == 0 || trailers >= max_trailers || total_bytes + sz > max_bytes { return None; }
+            trailers += 1;
+            total_bytes += sz;
+            allowlisted += 1;
+            if k == 1 { digest_trailers += 1; }
+            else if k == 2 { timing_trailers += 1; }
+            else if k == 3 { grpc_trailers += 1; }
+            else { custom_trailers += 1; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (digest_trailers, timing_trailers, grpc_trailers, custom_trailers, forbidden_seen);
+    Some((trailers, total_bytes, allowlisted))
+}
+
+
+
+

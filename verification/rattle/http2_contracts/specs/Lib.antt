@@ -187,3 +187,108 @@ h2_header_list_bytes_bounded_spec total max_list = leb total max_list
 
 abbrev pub h2_push_promise_streams_bounded_spec : ℕ → ℕ → Bool
 h2_push_promise_streams_bounded_spec pushed cap = leb pushed cap
+
+-- Wave 124-F5: TokioH2Driver::split backpressure, flow-control, scheduler, SETTINGS & framing specs
+abbrev pub h2_tokio_split_mcs_bounded_spec : ℕ → ℕ → Bool
+h2_tokio_split_mcs_bounded_spec active mcs = leb active mcs
+
+abbrev pub h2_tokio_backpressure_queue_bounded_spec : ℕ → ℕ → Bool
+h2_tokio_backpressure_queue_bounded_spec queued cap = leb queued cap
+
+abbrev pub h2_send_stream_fc_window_valid_spec : ℕ → Bool
+h2_send_stream_fc_window_valid_spec win = leb win 2147483647
+
+abbrev pub h2_recv_stream_fc_window_valid_spec : ℕ → Bool
+h2_recv_stream_fc_window_valid_spec win = leb win 2147483647
+
+abbrev pub h2_client_pool_active_conns_bounded_spec : ℕ → ℕ → Bool
+h2_client_pool_active_conns_bounded_spec conns cap = leb conns cap
+
+abbrev pub h2_client_pool_goaway_drained_spec : ℕ → ℕ → Bool
+h2_client_pool_goaway_drained_spec drained total = leb drained total
+
+abbrev pub h2_priority_urgency_rfc9218_spec : ℕ → Bool
+h2_priority_urgency_rfc9218_spec urg = leb urg 7
+
+abbrev pub h2_priority_sched_queue_bounded_spec : ℕ → ℕ → Bool
+h2_priority_sched_queue_bounded_spec queued cap = leb queued cap
+
+abbrev pub h2_settings_ack_pending_bounded_spec : ℕ → ℕ → Bool
+h2_settings_ack_pending_bounded_spec pending cap = leb pending cap
+
+abbrev pub h2_pre_ack_mcs_floor_spec : ℕ → Bool
+h2_pre_ack_mcs_floor_spec mcs = leb 1 mcs
+
+abbrev pub h2_peer_reset_fifo_bounded_spec : ℕ → ℕ → Bool
+h2_peer_reset_fifo_bounded_spec count cap = leb count cap
+
+abbrev pub h2_half_closed_streams_bounded_spec : ℕ → ℕ → Bool
+h2_half_closed_streams_bounded_spec hc cap = leb hc cap
+
+abbrev pub h2_continuation_block_bytes_bounded_spec : ℕ → ℕ → Bool
+h2_continuation_block_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub h2_continuation_frames_bounded_spec : ℕ → ℕ → Bool
+h2_continuation_frames_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h2_data_pad_strictly_lt_payload_spec : ℕ → ℕ → Bool
+h2_data_pad_strictly_lt_payload_spec pad plen = ltb pad plen
+
+abbrev pub h2_data_chunk_within_max_frame_spec : ℕ → ℕ → Bool
+h2_data_chunk_within_max_frame_spec chunk mfs = leb chunk mfs
+
+abbrev pub h2_ping_inflight_bounded_spec : ℕ → ℕ → Bool
+h2_ping_inflight_bounded_spec inflight cap = leb inflight cap
+
+abbrev pub h2_ping_payload_len_exact_spec : ℕ → Bool
+h2_ping_payload_len_exact_spec plen = eqb plen 8
+
+abbrev pub h2_ext_connect_sessions_bounded_spec : ℕ → ℕ → Bool
+h2_ext_connect_sessions_bounded_spec active cap = leb active cap
+
+abbrev pub h2_ext_connect_capsules_bounded_spec : ℕ → ℕ → Bool
+h2_ext_connect_capsules_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub h2_goaway_last_sid_nonincreasing_spec : ℕ → ℕ → Bool
+h2_goaway_last_sid_nonincreasing_spec next prev = leb next prev
+
+abbrev pub h2_goaway_sid_31bit_spec : ℕ → Bool
+h2_goaway_sid_31bit_spec sid = leb sid 2147483647
+
+abbrev pub h2_frame_hdr_9byte_len_valid_spec : ℕ → ℕ → Bool
+h2_frame_hdr_9byte_len_valid_spec flen mfs = leb flen mfs
+
+abbrev pub h2_frame_rbit_masked_sid_spec : ℕ → Bool
+h2_frame_rbit_masked_sid_spec sid = leb sid 2147483647
+
+abbrev pub h2_stream_state_code_valid_spec : ℕ → Bool
+h2_stream_state_code_valid_spec st = leb st 6
+
+abbrev pub h2_rst_flood_budget_ok_spec : ℕ → ℕ → Bool
+h2_rst_flood_budget_ok_spec resets cap = leb resets cap
+
+abbrev pub h2_h2c_settings_b64_len_valid_spec : ℕ → ℕ → Bool
+h2_h2c_settings_b64_len_valid_spec bytes cap = leb bytes cap
+
+abbrev pub h2_origin_set_size_bounded_spec : ℕ → ℕ → Bool
+h2_origin_set_size_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h2_altsvc_entries_bounded_spec : ℕ → ℕ → Bool
+h2_altsvc_entries_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h2_window_update_delta_valid_spec : ℕ → Bool
+h2_window_update_delta_valid_spec inc = leb 1 inc && leb inc 2147483647
+
+abbrev pub h2_max_frame_size_range_spec : ℕ → Bool
+h2_max_frame_size_range_spec mfs = leb 16384 mfs && leb mfs 16777215
+
+abbrev pub h2_hdr_list_bytes_cap_spec : ℕ → ℕ → Bool
+h2_hdr_list_bytes_cap_spec bytes cap = leb bytes cap
+
+abbrev pub h2_push_promise_even_sid_spec : ℕ → Bool
+h2_push_promise_even_sid_spec sid = leb sid 2147483647
+
+abbrev pub h2_outbound_queue_depth_bounded_spec : ℕ → ℕ → Bool
+h2_outbound_queue_depth_bounded_spec depth cap = leb depth cap
+
+

@@ -113,3 +113,34 @@ w92_coalesced_origins_bounded_spec cnt cap = leb cnt cap
 
 abbrev pub w92_ext_connect_tunnels_bounded_spec : ℕ → ℕ → Bool
 w92_ext_connect_tunnels_bounded_spec active cap = leb active cap
+
+abbrev pub w92_h2_h3_gateway_streams_bounded_spec : ℕ → ℕ → Bool
+w92_h2_h3_gateway_streams_bounded_spec act cap = leb act cap
+
+abbrev pub w92_h2_h3_gateway_bytes_bounded_spec : ℕ → ℕ → Bool
+w92_h2_h3_gateway_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub w92_capsule_tlv_count_bounded_spec : ℕ → ℕ → Bool
+w92_capsule_tlv_count_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub w92_capsule_tlv_bytes_bounded_spec : ℕ → ℕ → Bool
+w92_capsule_tlv_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub w92_priority_tree_slots_bounded_spec : ℕ → ℕ → Bool
+w92_priority_tree_slots_bounded_spec slots cap = leb slots cap
+
+abbrev pub w92_priority_urgency_0_7_spec : ℕ → Bool
+w92_priority_urgency_0_7_spec u = leb u 7
+
+abbrev pub w92_h2_h3_push_pool_bounded_spec : ℕ → ℕ → Bool
+w92_h2_h3_push_pool_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub w92_h2_h3_goaway_id_bounded_spec : ℕ → ℕ → Bool
+w92_h2_h3_goaway_id_bounded_spec id cap = leb id cap
+
+abbrev pub w92_h2_h3_tls_alpn_proto_valid_spec : ℕ → Bool
+w92_h2_h3_tls_alpn_proto_valid_spec p = leb p 3
+
+abbrev pub w92_h2_h3_early_data_reqs_bounded_spec : ℕ → ℕ → Bool
+w92_h2_h3_early_data_reqs_bounded_spec reqs cap = leb reqs cap
+

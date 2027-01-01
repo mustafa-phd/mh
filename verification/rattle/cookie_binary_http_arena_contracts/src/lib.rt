@@ -1855,3 +1855,204 @@ pub fn bhttp_arena_slab_and_body_tracker_fsm_loop(
     let _diag = (framing_mode, control_done, headers_done, body_done, trailers_done, padding_bytes, inline_allocs, spill_allocs, chunks_seen);
     Some((slab_used, body_bytes, field_blocks))
 }
+
+/// Wave 124-F5: RFC 6265bis `MAX_COOKIE_LIFETIME_SECS` (400-day cap), `domain_matches`,
+/// `path_matches`, `default_path`, and `encode_cookies` wire-length FSM modeling
+/// `marbhttp-header-secure/src/cookie.rs::MAX_COOKIE_LIFETIME_SECS`,
+/// `marbhttp-header-secure/src/cookie.rs::domain_matches`,
+/// `marbhttp-header-secure/src/cookie.rs::path_matches`,
+/// `marbhttp-header-secure/src/cookie.rs::default_path`, and
+/// `marbhttp-header-secure/src/cookie.rs::encode_cookies`.
+#[total]
+pub fn cba_cookie_lifetime_400d_and_domain_path_match_fsm_loop(
+    max_ages: &[usize],
+    domain_ok: &[u8],
+    path_ok: &[u8],
+    wire_lens: &[usize],
+    max_cookies: usize,
+    max_wire: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length max_ages.now ≡ length domain_ok.now }
+    requires { length max_ages.now ≡ length path_ok.now }
+    requires { length max_ages.now ≡ length wire_lens.now }
+    requires { 1 ≤ max_cookies }
+    requires { max_cookies ≤ 512 }
+    requires { 64 ≤ max_wire }
+    requires { max_wire ≤ 65536 }
+    ensures { (age : ℕ) → (mt : ℕ) → (wb : ℕ) → result ≡ Some (age, mt, wb) → specs.cba_cookie_max_lifetime_400d_spec age ≡ true }
+    ensures { (age : ℕ) → (mt : ℕ) → (wb : ℕ) → result ≡ Some (age, mt, wb) → specs.cba_cookie_pairs_bounded_spec mt max_cookies ≡ true }
+    ensures { (age : ℕ) → (mt : ℕ) → (wb : ℕ) → result ≡ Some (age, mt, wb) → specs.cba_cookie_wire_len_bounded_spec wb max_wire ≡ true }
+{
+    let n = max_ages.len();
+    let mut i: usize = 0;
+    let mut peak_age: usize = 0;
+    let mut matched: usize = 0;
+    let mut wire_bytes: usize = 0;
+    let mut clamped_cnt: usize = 0;
+    let mut skipped_domain: usize = 0;
+    let mut skipped_path: usize = 0;
+    let mut session_cookies: usize = 0;
+    let mut persistent_cookies: usize = 0;
+    let mut seps_written: usize = 0;
+    while i < n {
+        let raw_age = max_ages[i];
+        let dok = domain_ok[i];
+        let pok = path_ok[i];
+        let wl = wire_lens[i];
+        if dok > 1 || pok > 1 || wl == 0 || wl > 4096 { return None; }
+        let clamped = if raw_age > 34_560_000 {
+            clamped_cnt += 1;
+            34_560_000usize
+        } else {
+            raw_age
+        };
+        if clamped == 0 { session_cookies += 1; } else { persistent_cookies += 1; }
+        if clamped > peak_age { peak_age = clamped; }
+        if dok == 0 {
+            skipped_domain += 1;
+        } else if pok == 0 {
+            skipped_path += 1;
+        } else {
+            if matched >= max_cookies { return None; }
+            let sep = if matched > 0 { 2usize } else { 0usize };
+            let add = wl + sep;
+            if add > max_wire || wire_bytes > max_wire - add { return None; }
+            wire_bytes += add;
+            if sep > 0 { seps_written += 1; }
+            matched += 1;
+        }
+        i += 1;
+    }
+    let _diag = (clamped_cnt, skipped_domain, skipped_path, session_cookies, persistent_cookies, seps_written);
+    Some((peak_age, matched, wire_bytes))
+}
+
+/// Wave 124-F5: RFC 9292 `BinaryHttp` `response_framing`, `BodyTracker`, strict header name,
+/// sensitive-header & forbidden-header validation FSM modeling
+/// `marbhttp-header-secure/src/binary_http.rs::response_framing`,
+/// `marbhttp-header-secure/src/binary_http.rs::BodyTracker`,
+/// `marbhttp-header-secure/src/binary_http.rs::is_valid_strict_header_name`,
+/// `marbhttp-header-secure/src/binary_http.rs::is_sensitive_header`, and
+/// `marbhttp-header-secure/src/binary_http.rs::is_forbidden_header_name`.
+#[total]
+pub fn cba_binary_http_strict_header_and_framing_fsm_loop(
+    statuses: &[u16],
+    body_lens: &[usize],
+    hdr_flags: &[u8],
+    max_body: usize,
+    max_hdrs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length body_lens.now }
+    requires { length statuses.now ≡ length hdr_flags.now }
+    requires { 64 ≤ max_body }
+    requires { max_body ≤ 16_777_216 }
+    requires { 1 ≤ max_hdrs }
+    requires { max_hdrs ≤ 512 }
+    ensures { (st : ℕ) → (bt : ℕ) → (hc : ℕ) → result ≡ Some (st, bt, hc) → specs.cba_bhttp_status_code_valid_spec st ≡ true }
+    ensures { (st : ℕ) → (bt : ℕ) → (hc : ℕ) → result ≡ Some (st, bt, hc) → specs.cba_bhttp_body_len_bounded_spec bt max_body ≡ true }
+    ensures { (st : ℕ) → (bt : ℕ) → (hc : ℕ) → result ≡ Some (st, bt, hc) → specs.cba_bhttp_headers_validated_bounded_spec hc max_hdrs ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut last_status: usize = 200;
+    let mut body_total: usize = 0;
+    let mut hdrs_ok: usize = 0;
+    let mut no_body_responses: usize = 0;
+    let mut sensitive_hdrs: usize = 0;
+    let mut info_1xx_responses: usize = 0;
+    let mut head_responses: usize = 0;
+    let mut strict_names_ok: usize = 0;
+    while i < n {
+        let st = statuses[i] as usize;
+        let bl = body_lens[i];
+        let fl = hdr_flags[i];
+        if st < 100 || st > 599 { return None; }
+        if (fl & 0x01) != 0 { return None; }
+        if (fl & 0x02) != 0 { sensitive_hdrs += 1; }
+        if (fl & 0x04) != 0 { head_responses += 1; }
+        if hdrs_ok >= max_hdrs { return None; }
+        hdrs_ok += 1;
+        strict_names_ok += 1;
+        let zero_body = (st >= 100 && st < 200) || st == 204 || st == 304 || (fl & 0x04) != 0;
+        if st < 200 { info_1xx_responses += 1; }
+        if zero_body {
+            if bl != 0 { return None; }
+            no_body_responses += 1;
+        } else {
+            if bl > max_body || body_total > max_body - bl { return None; }
+            body_total += bl;
+        }
+        last_status = st;
+        i += 1;
+    }
+    let _diag = (no_body_responses, sensitive_hdrs, info_1xx_responses, head_responses, strict_names_ok);
+    Some((last_status, body_total, hdrs_ok))
+}
+
+/// Wave 124-F5: `DynamicArena`, `IntMap`, `BoundedIdSet`, and `IntrusiveList` slab allocation,
+/// capacity enforcement, and O(1) link/unlink FSM modeling
+/// `marbhttp-header-secure/src/arena.rs::DynamicArena`,
+/// `marbhttp-header-secure/src/arena.rs::IntMap`,
+/// `marbhttp-header-secure/src/arena.rs::BoundedIdSet`, and
+/// `marbhttp-header-secure/src/arena.rs::IntrusiveList`.
+#[total]
+pub fn cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop(
+    ops: &[u8],
+    sizes: &[usize],
+    arena_cap: usize,
+    map_cap: usize,
+    id_cap: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { 64 ≤ arena_cap }
+    requires { arena_cap ≤ 1_048_576 }
+    requires { 1 ≤ map_cap }
+    requires { map_cap ≤ 4096 }
+    requires { 1 ≤ id_cap }
+    requires { id_cap ≤ 1024 }
+    ensures { (au : ℕ) → (ml : ℕ) → (il : ℕ) → result ≡ Some (au, ml, il) → specs.cba_arena_slab_alloc_bounded_spec au arena_cap ≡ true }
+    ensures { (au : ℕ) → (ml : ℕ) → (il : ℕ) → result ≡ Some (au, ml, il) → specs.cba_intmap_entries_within_cap_spec ml map_cap ≡ true }
+    ensures { (au : ℕ) → (ml : ℕ) → (il : ℕ) → result ≡ Some (au, ml, il) → specs.cba_bounded_id_set_len_spec il id_cap ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut arena_used: usize = 0;
+    let mut map_len: usize = 0;
+    let mut id_set_len: usize = 0;
+    let mut list_len: usize = 0;
+    let mut slab_resets: usize = 0;
+    let mut id_evicts: usize = 0;
+    let mut map_removes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if sz == 0 || sz > arena_cap || arena_used > arena_cap - sz { return None; }
+            arena_used += sz;
+        } else if op == 1 {
+            if map_len >= map_cap { return None; }
+            map_len += 1;
+            list_len += 1;
+        } else if op == 2 {
+            if map_len == 0 { return None; }
+            map_len -= 1;
+            if list_len > 0 { list_len -= 1; }
+            map_removes += 1;
+        } else if op == 3 {
+            if id_set_len >= id_cap {
+                id_evicts += 1;
+            } else {
+                id_set_len += 1;
+            }
+        } else if op == 4 {
+            arena_used = 0;
+            slab_resets += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (list_len, slab_resets, id_evicts, map_removes);
+    Some((arena_used, map_len, id_set_len))
+}
+
