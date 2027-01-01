@@ -3,9 +3,13 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_contracts.crate.given use
     apply_window_updates_batch-given,
+    h2_flow_control_window_trace-given,
+    h2_frame_stream_parse_loop-given,
+    h2_header_block_fragment_reassembly-given,
+    h2_settings_payload_validate_loop-given,
     scan_h2_frames_batch_count-given
 from Rattle.http2_contracts.specs use apply_window_updates_spec
-from RattleGenerated.Prelude use drop, length, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub apply_window_updates_batch {𝓁} : apply_window_updates_batch-given {𝓁, _}
 apply_window_updates_batch = record {
@@ -25,4 +29,43 @@ scan_h2_frames_batch_count = record {
     × (now.pos ≤ now.n)
     × (now.count ≤ now.pos);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_frame_stream_parse_loop {𝓁} : h2_frame_stream_parse_loop-given {𝓁, _}
+h2_frame_stream_parse_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count * 9 + now.payload_total ≡ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h2_settings_payload_validate_loop {𝓁} : h2_settings_payload_validate_loop-given {𝓁, _}
+h2_settings_payload_validate_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.payload.now)
+    × (now.pos ≤ now.n)
+    × (now.count * 6 ≡ now.pos);
+  loop-pos-measure = λ now. length now.payload - now.pos;
+}
+
+abbrev pub h2_flow_control_window_trace {𝓁} : h2_flow_control_window_trace-given {𝓁, _}
+h2_flow_control_window_trace = record {
+  loop-i = λ now.
+    (now.n ≡ length now.ops.now)
+    × (now.n ≡ length now.deltas.now)
+    × (now.i ≤ now.n)
+    × (now.win ≤ 2147483647);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_header_block_fragment_reassembly {𝓁} : h2_header_block_fragment_reassembly-given {𝓁, _}
+h2_header_block_fragment_reassembly = record {
+  loop-i = λ now.
+    (now.n ≡ length now.frag_lens.now)
+    × (now.n ≡ length now.pad_lens.now)
+    × (now.n ≡ length now.end_flags.now)
+    × (now.i ≤ now.n)
+    × (now.total ≤ now.max_block_size);
+  loop-i-measure = λ now. length now.frag_lens - now.i;
 }

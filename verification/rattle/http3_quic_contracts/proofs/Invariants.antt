@@ -8,9 +8,11 @@ from Rattle.http3_quic_contracts.crate.given use
     h3_control_frame_dispatch_loop-given,
     h3_datagram_batch_admit-given,
     h3_settings_pair_stream_valid-given,
+    masque_address_assign_capsule_scan-given,
     masque_validate_ip_capsule_entries-given,
     scan_capsule_stream_count-given,
     validate_goaway_sequence-given,
+    webtransport_protocols_sfv_scan-given,
     wt_flow_control_drain_credits-given,
     wt_stream_cap_batch_admit-given
 from Rattle.http3_quic_contracts.specs use is_monotone_noninc_from, is_monotone_noninc_spec
@@ -153,4 +155,22 @@ h3_capsule_dispatch_loop = record {
     × (now.count ≤ now.max_capsules)
     × (now.count ≤ now.pos);
   loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub masque_address_assign_capsule_scan {𝓁} : masque_address_assign_capsule_scan-given {𝓁, _}
+masque_address_assign_capsule_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.count * 7 ≤ now.pos);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub webtransport_protocols_sfv_scan {𝓁} : webtransport_protocols_sfv_scan-given {𝓁, _}
+webtransport_protocols_sfv_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i ≤ now.n)
+    × (now.count ≤ now.max_protos);
+  loop-i-measure = λ now. length now.buf - now.i;
 }

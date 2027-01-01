@@ -475,6 +475,163 @@ pub fn cookie_path_match_loop(req_path: &[u8], cookie_path: &[u8]) -> bool
     rlen == plen || cookie_path[plen - 1] == b'/' || req_path[plen] == b'/'
 }
 
+/// Stateful RFC 6265 §4.2 `Cookie` header pair scanner modeling
+/// `marbhttp-header-secure/src/cookie.rs::Cookies`.
+/// Walks `; `-separated `name=value` cookie pairs, validating RFC 9110 token names and RFC 6265
+/// cookie-octet values (with optional surrounding `"` quotes), returning `Some(pair_count)`.
+#[total]
+pub fn cookie_header_pairs_scan_loop(buf: &[u8], max_cookies: usize) -> Option<usize>
+    ensures { length buf.now ≡ 0 → result ≡ None }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → (1 ≤ cnt) × (cnt ≤ max_cookies) }
+{
+    let n = buf.len();
+    if n == 0 || max_cookies == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut count: usize = 0;
+    while i < n {
+        while i < n && (buf[i] == b' ' || buf[i] == b'\t') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < n && buf[i] != b'=' {
+            let b = buf[i];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.'
+                || b == b'!'
+                || b == b'#'
+                || b == b'$'
+                || b == b'%'
+                || b == b'&'
+                || b == b'*'
+                || b == b'+'
+                || b == b'^'
+                || b == b'`'
+                || b == b'|'
+                || b == b'~';
+            if !ok {
+                return None;
+            }
+            i += 1;
+        }
+        if i == name_start || i >= n || buf[i] != b'=' {
+            return None;
+        }
+        i += 1;
+        let val_start = i;
+        while i < n && buf[i] != b';' {
+            let b = buf[i];
+            let valid_oct = b == 0x21
+                || (b >= 0x23 && b <= 0x2B)
+                || (b >= 0x2D && b <= 0x3A)
+                || (b >= 0x3C && b <= 0x5B)
+                || (b >= 0x5D && b <= 0x7E)
+                || b == b'"';
+            if !valid_oct {
+                return None;
+            }
+            i += 1;
+        }
+        let val_end = i;
+        if val_end > val_start && buf[val_start] == b'"' {
+            if val_end - val_start < 2 || buf[val_end - 1] != b'"' {
+                return None;
+            }
+        }
+        if count >= max_cookies {
+            return None;
+        }
+        count += 1;
+        if i < n {
+            i += 1;
+            if i == n {
+                return None;
+            }
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(count)
+    }
+}
+
+/// Stateful RFC 9292 §3.6 Binary HTTP known-length field-section scanner modeling
+/// `marbhttp-header-secure/src/binary_http.rs::validate_name`.
+/// Walks `(name_len: varint, name, val_len: varint, val)` entries across `buf`, enforcing
+/// lowercase strict header-name bytes (`a-z`, `0-9`, `-`, `_`, `.`) and `field_count <= max_fields`,
+/// returning `Some(field_count)`.
+#[total]
+pub fn bhttp_known_length_fields_scan_loop(buf: &[u8], max_fields: usize) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → cnt ≤ max_fields }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos < n {
+        if count >= max_fields {
+            return None;
+        }
+        let b0 = buf[pos];
+        let l0: usize = 1usize << ((b0 >> 6) as u32);
+        if l0 > n - pos {
+            return None;
+        }
+        let mut nlen: u64 = (b0 & 0x3F) as u64;
+        let mut k0: usize = 1;
+        while k0 < l0 {
+            nlen = (nlen << 8) | (buf[pos + k0] as u64);
+            k0 += 1;
+        }
+        pos += l0;
+        if nlen == 0 || nlen > (n - pos) as u64 {
+            return None;
+        }
+        let nend = pos + (nlen as usize);
+        let mut ni = pos;
+        while ni < nend {
+            let b = buf[ni];
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.';
+            if !ok {
+                return None;
+            }
+            ni += 1;
+        }
+        pos = nend;
+        if pos >= n {
+            return None;
+        }
+        let b1 = buf[pos];
+        let l1: usize = 1usize << ((b1 >> 6) as u32);
+        if l1 > n - pos {
+            return None;
+        }
+        let mut vlen: u64 = (b1 & 0x3F) as u64;
+        let mut k1: usize = 1;
+        while k1 < l1 {
+            vlen = (vlen << 8) | (buf[pos + k1] as u64);
+            k1 += 1;
+        }
+        pos += l1;
+        if vlen > (n - pos) as u64 {
+            return None;
+        }
+        pos += vlen as usize;
+        count += 1;
+    }
+    Some(count)
+}
+
+
 
 
 
