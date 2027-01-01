@@ -377,10 +377,7 @@ const BF_DNS_LABEL: u8 = 1 << 2;
 const BF_DIGIT: u8 = 1 << 3;
 const BF_BRACKET: u8 = 1 << 4;
 
-#[repr(C, align(64))]
-struct AlignedMasqueFlags([u8; 256]);
-
-static MASQUE_BYTE_FLAGS: AlignedMasqueFlags = {
+static MASQUE_BYTE_FLAGS: marbhttp_header_secure::Aligned64<[u8; 256]> = {
     let mut t = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -404,7 +401,7 @@ static MASQUE_BYTE_FLAGS: AlignedMasqueFlags = {
         t[i] = f;
         i += 1;
     }
-    AlignedMasqueFlags(t)
+    marbhttp_header_secure::Aligned64(t)
 };
 
 #[inline]
@@ -796,27 +793,23 @@ pub struct IpPacketInfo {
     pub ttl: u8,
 }
 
-macro_rules! define_ip_packet_error {
-    ($($var:ident => ($doc:literal, $msg:literal);)*) => {
-        /// Validation or forwarding error returned by [`validate_ip_packet`] and [`decrement_ip_ttl`].
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum IpPacketError { $(#[doc = $doc] $var,)* }
-        impl core::fmt::Display for IpPacketError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match self { $(Self::$var => $msg,)* }) } }
-        impl core::error::Error for IpPacketError {}
-    };
-}
-define_ip_packet_error! {
-    Truncated => ("Packet slice was shorter than the minimum IPv4 (20 bytes) or IPv6 (40 bytes) header.", "IP packet is truncated");
-    UnsupportedVersion => ("IP version nibble was neither `4` nor `6`.", "unsupported IP version");
-    InvalidHeaderLength => ("IPv4 IHL was `< 5` or exceeded the packet slice length.", "invalid IPv4 header length");
-    LengthMismatch => ("IPv4 Total Length or IPv6 `40 + Payload Length` did not equal the packet slice length.", "IP packet length mismatch");
-    InvalidChecksum => ("IPv4 header 16-bit one's-complement checksum was invalid.", "invalid IPv4 header checksum");
-    TtlExpired => ("IPv4 TTL or IPv6 Hop Limit was `<= 1` and cannot be forwarded.", "IP packet TTL/Hop Limit expired");
-    BufferTooSmall => ("Output [`ByteSink`] did not have enough capacity to write the IP/ICMP packet.", "output buffer too small");
-    NotIcmpError => ("Packet was not an ICMPv4 or ICMPv6 error message.", "packet is not an ICMPv4 or ICMPv6 error message");
-    InvalidIcmpChecksum => ("ICMPv4 or ICMPv6 16-bit one's-complement checksum was invalid.", "invalid ICMPv4 or ICMPv6 checksum");
-    InvalidInvokingPacket => ("Embedded invoking IP packet inside an ICMP error was malformed or mismatched the outer IP version.", "malformed or mismatched invoking IP packet in ICMP error");
-    SpoofedInvokingPacket => ("Embedded invoking IP packet failed outer-destination, assigned-address, or route-authorization anti-spoofing checks.", "invoking IP packet failed anti-spoofing validation");
+marbhttp_header_secure::doc_err_enum! {
+    /// Validation or forwarding error returned by [`validate_ip_packet`] and [`decrement_ip_ttl`].
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum IpPacketError {
+        Truncated => "Packet slice was shorter than the minimum IPv4 (20 bytes) or IPv6 (40 bytes) header.", "IP packet is truncated";
+        UnsupportedVersion => "IP version nibble was neither `4` nor `6`.", "unsupported IP version";
+        InvalidHeaderLength => "IPv4 IHL was `< 5` or exceeded the packet slice length.", "invalid IPv4 header length";
+        LengthMismatch => "IPv4 Total Length or IPv6 `40 + Payload Length` did not equal the packet slice length.", "IP packet length mismatch";
+        InvalidChecksum => "IPv4 header 16-bit one's-complement checksum was invalid.", "invalid IPv4 header checksum";
+        TtlExpired => "IPv4 TTL or IPv6 Hop Limit was `<= 1` and cannot be forwarded.", "IP packet TTL/Hop Limit expired";
+        BufferTooSmall => "Output [`ByteSink`] did not have enough capacity to write the IP/ICMP packet.", "output buffer too small";
+        NotIcmpError => "Packet was not an ICMPv4 or ICMPv6 error message.", "packet is not an ICMPv4 or ICMPv6 error message";
+        InvalidIcmpChecksum => "ICMPv4 or ICMPv6 16-bit one's-complement checksum was invalid.", "invalid ICMPv4 or ICMPv6 checksum";
+        InvalidInvokingPacket => "Embedded invoking IP packet inside an ICMP error was malformed or mismatched the outer IP version.", "malformed or mismatched invoking IP packet in ICMP error";
+        SpoofedInvokingPacket => "Embedded invoking IP packet failed outer-destination, assigned-address, or route-authorization anti-spoofing checks.", "invoking IP packet failed anti-spoofing validation";
+    }
 }
 
 #[doc = "IPv4 Protocol number for ICMPv4 (`1`, RFC 792)."]

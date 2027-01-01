@@ -282,7 +282,7 @@ fn bad_av_no_semi16(c: &[u8; 16]) -> [u8; 16] {
 fn is_valid_av_no_semi(val: &[u8]) -> bool {
     !val.is_empty() && scan_all_16_8_1(val, bad_av_no_semi16, swar_bad_av8, |b| (0x20..=0x7e).contains(&b) && b != b';')
 }
-#[inline(always)]
+#[inline]
 fn parse_max_age(val: &[u8]) -> Result<i64, CookieError> {
     let (neg, digits) = val.strip_prefix(b"-").map_or((false, val), |d| (true, d));
     ensure!(!digits.is_empty(), CookieError::InvalidAttribute);

@@ -73,7 +73,7 @@ mod priority;
 pub mod range;
 pub mod redirect;
 pub mod server_timing;
-mod sig_crypto;
+pub mod sig_crypto;
 mod sink;
 pub mod trace_context;
 mod trailer_allowlist;
@@ -83,6 +83,7 @@ mod types;
 pub mod uri;
 mod validate;
 pub mod websocket;
+pub mod webtransport;
 #[cfg(feature = "alloc")]
 pub use altsvc::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};
 pub use binary_http::RequestMethod;
@@ -140,12 +141,14 @@ pub use validate::{
 };
 #[doc(hidden)]
 pub use validate::{matches_obfuscated_header, OBF_CONN, OBF_FRAMING, OBF_TRAILER};
+#[doc(hidden)]
+#[macro_export]
 macro_rules! impl_error_display { ($ty:ty { $($var:ident => $msg:literal),+ $(,)? }) => { impl core::fmt::Display for $ty { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { $(Self::$var => $msg,)+ }) } } impl core::error::Error for $ty {} }; }
-pub(crate) use impl_error_display;
+#[doc(hidden)]
+#[macro_export]
 macro_rules! doc_err_enum {
-        ($(#[$m:meta])* pub enum $name:ident { $($var:ident => $doc:literal, $msg:literal;)+ }) => { $(#[$m])* pub enum $name { $(#[doc = $doc] $var,)+ } crate::impl_error_display!($name { $($var => $msg),+ }); };
-        ($(#[$m:meta])* pub enum $name:ident { $($var:ident => $doc:literal;)+ }) => { $(#[$m])* pub enum $name { $(#[doc = $doc] $var,)+ } crate::impl_error_display!($name { $($var => $doc),+ }); }; }
-pub(crate) use doc_err_enum;
+        ($(#[$m:meta])* pub enum $name:ident { $($var:ident => $doc:literal, $msg:literal;)+ }) => { $(#[$m])* pub enum $name { $(#[doc = $doc] $var,)+ } $crate::impl_error_display!($name { $($var => $msg),+ }); };
+        ($(#[$m:meta])* pub enum $name:ident { $($var:ident => $doc:literal;)+ }) => { $(#[$m])* pub enum $name { $(#[doc = $doc] $var,)+ } $crate::impl_error_display!($name { $($var => $doc),+ }); }; }
 macro_rules! impl_from_sink_overflow {
     ($ty:ty => $var:ident) => {
         impl From<crate::SinkOverflow> for $ty {

@@ -140,7 +140,7 @@ fn next_comma_tok<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
     }
     None
 }
-#[inline(always)]
+#[inline]
 fn parse_comma_list<'a>(mut rest: &'a [u8], mut on_tok: impl FnMut(&'a [u8]) -> Result<(), CorsError>) -> Result<(), CorsError> {
     loop {
         let (p, nx) = split_byte_swar(rest, b',');

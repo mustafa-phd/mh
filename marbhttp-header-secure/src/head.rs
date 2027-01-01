@@ -399,6 +399,94 @@ impl RequestHead {
     pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
         encode_http1_request_head_map_version(self.method.as_slice(), self.target.as_slice(), self.version, &self.headers, cfg, out)
     }
+    /// Streams this HTTP/1.x request head as RFC 9113 §8.3.1 / RFC 9114 §4.3.1 HTTP/2 & HTTP/3
+    /// pseudo-headers and lowercase non-hop-by-hop regular headers `(name, value, sensitive)`
+    /// into `emit` without per-header heap allocations.
+    ///
+    /// Emits `:method`, `:scheme` (omitted for standard `CONNECT`), `:authority` (using `authority`
+    /// if provided, else the `Host` header if present), and `:path` (omitted for standard `CONNECT`),
+    /// followed by all non-hop-by-hop headers (stripping `Host`, `Connection`, `Keep-Alive`,
+    /// `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, and normalizing `TE` to `trailers`).
+    pub fn visit_h2_h3_headers<E>(&self, scheme: &[u8], authority: Option<&[u8]>, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
+        let method = self.method.as_slice();
+        let is_connect = method == b"CONNECT";
+        emit(b":method", method, false)?;
+        if !is_connect {
+            emit(b":scheme", scheme, false)?;
+        }
+        let auth = authority.or_else(|| self.headers.get(KnownHeader::Host));
+        if let Some(a) = auth
+            && !a.is_empty()
+        {
+            emit(b":authority", a, false)?;
+        }
+        if !is_connect {
+            emit(b":path", self.target.as_slice(), false)?;
+        }
+        visit_h2_h3_regular_headers(&self.headers, true, true, emit)
+    }
+}
+#[inline]
+fn is_connection_nominated(headers: &HeaderMap, name: &[u8]) -> bool {
+    if (headers.known_mask()[0] & CONN_BIT) == 0 {
+        return false;
+    }
+    if let Some(kh) = classify_known_header(name)
+        && is_protected_connection_target_known(kh)
+    {
+        return false;
+    }
+    for val in headers.get_all(KnownHeader::Connection) {
+        for raw in val.split(|&b| b == b',') {
+            let tok = trim_ows(raw);
+            if !tok.is_empty() && eq_ascii_ci_fast(tok, name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+#[inline]
+fn emit_lowercased<E>(name: &[u8], value: &[u8], sensitive: bool, emit: &mut impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
+    if !name.iter().any(u8::is_ascii_uppercase) {
+        return emit(name, value, sensitive);
+    }
+    if name.len() <= 128 {
+        let mut buf = [0u8; 128];
+        for (dst, &b) in buf[..name.len()].iter_mut().zip(name) {
+            *dst = b.to_ascii_lowercase();
+        }
+        return emit(&buf[..name.len()], value, sensitive);
+    }
+    let lower: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
+    emit(&lower, value, sensitive)
+}
+fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_trailers: bool, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
+    let mut emitted_te = false;
+    for (name, value, sensitive) in headers.iter_with_flags() {
+        if let Some(kh) = classify_known_header(name) {
+            if skip_host && kh == KnownHeader::Host {
+                continue;
+            }
+            if kh == KnownHeader::Te {
+                if keep_te_trailers && !emitted_te && value.split(|&b| b == b',').any(|p| eq_ascii_ci_fast(trim_ows(p), b"trailers")) {
+                    emitted_te = true;
+                    emit(b"te", b"trailers", sensitive)?;
+                }
+                continue;
+            }
+            if is_hop_by_hop_known(kh) || is_connection_nominated(headers, name) {
+                continue;
+            }
+            emit(kh.as_bytes(), value, sensitive)?;
+        } else {
+            if eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection") || is_connection_nominated(headers, name) {
+                continue;
+            }
+            emit_lowercased(name, value, sensitive, &mut emit)?;
+        }
+    }
+    Ok(())
 }
 impl PartialEq for RequestHead {
     #[inline]
@@ -461,6 +549,15 @@ impl ResponseHead {
     #[inline]
     pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
         encode_http1_response_head_map_version(self.version, self.status, &self.headers, cfg, out)
+    }
+    /// Streams this HTTP/1.x response head as RFC 9113 §8.3.2 / RFC 9114 §4.3.2 `:status` and
+    /// lowercase non-hop-by-hop regular headers `(name, value, sensitive)` into `emit` without
+    /// per-header heap allocations.
+    pub fn visit_h2_h3_headers<E>(&self, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
+        let s = self.status;
+        let status_buf = [b'0' + (s / 100) as u8, b'0' + ((s / 10) % 10) as u8, b'0' + (s % 10) as u8];
+        emit(b":status", &status_buf, false)?;
+        visit_h2_h3_regular_headers(&self.headers, false, false, emit)
     }
 }
 impl PartialEq for ResponseHead {

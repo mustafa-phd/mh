@@ -17,358 +17,18 @@
 
 #[cfg(feature = "alloc")]
 use crate::body::{Body, MergeTrailers, NextFrame, WithDeferredTrailers};
-use crate::codec::Aligned64;
 #[cfg(feature = "alloc")]
 use crate::SizeHint;
 #[cfg(feature = "alloc")]
 use alloc::string::String;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+pub use marbhttp_header_secure::sig_crypto::{Sha256, Sha384, Sha512};
 use marbhttp_header_secure::{
     base64,
-    digest::{DigestError, WantContentDigest, WantReprDigest},
+    digest::{DigestError, WantContentDigest, WantReprDigest, WantUnencodedDigest},
     ByteSink,
 };
-const SHA256_INIT: [u32; 8] = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
-static SHA256_K: Aligned64<[u32; 64]> = Aligned64([
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-]);
-const SHA512_INIT: [u64; 8] = [0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1, 0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179];
-static SHA512_K: Aligned64<[u64; 80]> = Aligned64([
-    0x428a_2f98_d728_ae22,
-    0x7137_4491_23ef_65cd,
-    0xb5c0_fbcf_ec4d_3b2f,
-    0xe9b5_dba5_8189_dbbc,
-    0x3956_c25b_f348_b538,
-    0x59f1_11f1_b605_d019,
-    0x923f_82a4_af19_4f9b,
-    0xab1c_5ed5_da6d_8118,
-    0xd807_aa98_a303_0242,
-    0x1283_5b01_4570_6fbe,
-    0x2431_85be_4ee4_b28c,
-    0x550c_7dc3_d5ff_b4e2,
-    0x72be_5d74_f27b_896f,
-    0x80de_b1fe_3b16_96b1,
-    0x9bdc_06a7_25c7_1235,
-    0xc19b_f174_cf69_2694,
-    0xe49b_69c1_9ef1_4ad2,
-    0xefbe_4786_384f_25e3,
-    0x0fc1_9dc6_8b8c_d5b5,
-    0x240c_a1cc_77ac_9c65,
-    0x2de9_2c6f_592b_0275,
-    0x4a74_84aa_6ea6_e483,
-    0x5cb0_a9dc_bd41_fbd4,
-    0x76f9_88da_8311_53b5,
-    0x983e_5152_ee66_dfab,
-    0xa831_c66d_2db4_3210,
-    0xb003_27c8_98fb_213f,
-    0xbf59_7fc7_beef_0ee4,
-    0xc6e0_0bf3_3da8_8fc2,
-    0xd5a7_9147_930a_a725,
-    0x06ca_6351_e003_826f,
-    0x1429_2967_0a0e_6e70,
-    0x27b7_0a85_46d2_2ffc,
-    0x2e1b_2138_5c26_c926,
-    0x4d2c_6dfc_5ac4_2aed,
-    0x5338_0d13_9d95_b3df,
-    0x650a_7354_8baf_63de,
-    0x766a_0abb_3c77_b2a8,
-    0x81c2_c92e_47ed_aee6,
-    0x9272_2c85_1482_353b,
-    0xa2bf_e8a1_4cf1_0364,
-    0xa81a_664b_bc42_3001,
-    0xc24b_8b70_d0f8_9791,
-    0xc76c_51a3_0654_be30,
-    0xd192_e819_d6ef_5218,
-    0xd699_0624_5565_a910,
-    0xf40e_3585_5771_202a,
-    0x106a_a070_32bb_d1b8,
-    0x19a4_c116_b8d2_d0c8,
-    0x1e37_6c08_5141_ab53,
-    0x2748_774c_df8e_eb99,
-    0x34b0_bcb5_e19b_48a8,
-    0x391c_0cb3_c5c9_5a63,
-    0x4ed8_aa4a_e341_8acb,
-    0x5b9c_ca4f_7763_e373,
-    0x682e_6ff3_d6b2_b8a3,
-    0x748f_82ee_5def_b2fc,
-    0x78a5_636f_4317_2f60,
-    0x84c8_7814_a1f0_ab72,
-    0x8cc7_0208_1a64_39ec,
-    0x90be_fffa_2363_1e28,
-    0xa450_6ceb_de82_bde9,
-    0xbef9_a3f7_b2c6_7915,
-    0xc671_78f2_e372_532b,
-    0xca27_3ece_ea26_619c,
-    0xd186_b8c7_21c0_c207,
-    0xeada_7dd6_cde0_eb1e,
-    0xf57d_4f7f_ee6e_d178,
-    0x06f0_67aa_7217_6fba,
-    0x0a63_7dc5_a2c8_98a6,
-    0x113f_9804_bef9_0dae,
-    0x1b71_0b35_131c_471b,
-    0x28db_77f5_2304_7d84,
-    0x32ca_ab7b_40c7_2493,
-    0x3c9e_be0a_15c9_bebc,
-    0x431d_67c4_9c10_0d4c,
-    0x4cc5_d4be_cb3e_42b6,
-    0x597f_299c_fc65_7e2a,
-    0x5fcb_6fab_3ad6_faec,
-    0x6c44_198c_4a47_5817,
-]);
-#[inline]
-fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut data: &[u8], mut compress: impl FnMut(&[u8; B])) {
-    if *block_len > 0 {
-        let need = B - *block_len;
-        if data.len() < need {
-            block[*block_len..*block_len + data.len()].copy_from_slice(data);
-            *block_len += data.len();
-            return;
-        }
-        block[*block_len..B].copy_from_slice(&data[..need]);
-        compress(block);
-        *block_len = 0;
-        data = &data[need..];
-    }
-    let (chunks, rem) = data.as_chunks::<B>();
-    for chunk in chunks {
-        compress(chunk);
-    }
-    if !rem.is_empty() {
-        block[..rem.len()].copy_from_slice(rem);
-        *block_len = rem.len();
-    }
-}
-#[inline]
-fn finalize_blocks<const B: usize, const PAD_LIMIT: usize>(block: &mut [u8; B], block_len: &mut usize, len_be: &[u8], mut compress: impl FnMut(&[u8; B])) {
-    block[*block_len] = 0x80;
-    *block_len += 1;
-    if *block_len > PAD_LIMIT {
-        block[*block_len..B].fill(0);
-        compress(block);
-        *block_len = 0;
-    }
-    block[*block_len..PAD_LIMIT].fill(0);
-    block[PAD_LIMIT..B].copy_from_slice(len_be);
-    compress(block);
-}
-macro_rules! impl_sha_hasher {
-    (
-        $name:ident, $doc:literal, $alg:literal,
-        word: $word:ty, word_bytes: $wb:literal,
-        block_len: $bl:literal, pad_limit: $pl:literal,
-        digest_len: $dl:literal, total_ty: $tot:ty,
-        rounds: $rounds:literal, k: $k:ident, init: $init:expr,
-        s0_sched: ($ss0:literal, $ss1:literal, $ss2:literal),
-        s1_sched: ($st0:literal, $st1:literal, $st2:literal),
-        s0_round: ($ra0:literal, $ra1:literal, $ra2:literal),
-        s1_round: ($re0:literal, $re1:literal, $re2:literal)
-    ) => {
-        #[doc = $doc]
-        #[derive(Clone, Debug)]
-        pub struct $name {
-            state: [$word; 8],
-            block: [u8; $bl],
-            block_len: usize,
-            total_bytes: $tot,
-        }
-        marbhttp_header_secure::impl_default!($name => Self::new());
-        impl $name {
-            #[doc = concat!("Output digest size in bytes (`", stringify!($dl), "`).")]
-            pub const DIGEST_LEN: usize = $dl;
-            #[doc = concat!("Internal compression block size in bytes (`", stringify!($bl), "`).")]
-            pub const BLOCK_LEN: usize = $bl;
-            #[doc = concat!("Creates a new ", $alg, " streaming hasher.")]
-            #[inline(always)]
-            pub const fn new() -> Self {
-                Self { state: $init, block: [0u8; $bl], block_len: 0, total_bytes: 0 }
-            }
-            /// Resets the hasher state to its initial value for reuse.
-            #[inline(always)]
-            pub fn reset(&mut self) {
-                self.state = $init;
-                self.block_len = 0;
-                self.total_bytes = 0;
-            }
-            #[inline(always)]
-            fn encode_state(state: &[$word; 8]) -> [u8; $dl] {
-                let mut out = [0u8; $dl];
-                for (dst, &word) in out.as_chunks_mut::<$wb>().0.iter_mut().zip(state) {
-                    *dst = word.to_be_bytes();
-                }
-                out
-            }
-            #[doc = concat!("Computes the ", $alg, " digest of `data` in one shot.")]
-            #[inline]
-            pub fn digest(data: &[u8]) -> [u8; $dl] {
-                let mut state = $init;
-                let (chunks, rem) = data.as_chunks::<$bl>();
-                for chunk in chunks {
-                    Self::compress(&mut state, chunk);
-                }
-                let (mut block, mut block_len) = ([0u8; $bl], rem.len());
-                block[..block_len].copy_from_slice(rem);
-                let len_be = (data.len() as $tot).wrapping_mul(8).to_be_bytes();
-                finalize_blocks::<$bl, $pl>(&mut block, &mut block_len, &len_be, |blk| Self::compress(&mut state, blk));
-                Self::encode_state(&state)
-            }
-            #[doc = concat!("Feeds `data` into the ", $alg, " hasher.")]
-            pub fn update(&mut self, data: &[u8]) {
-                if data.is_empty() {
-                    return;
-                }
-                self.total_bytes = self.total_bytes.wrapping_add(data.len() as $tot);
-                let state = &mut self.state;
-                update_blocks::<$bl>(&mut self.block, &mut self.block_len, data, |blk| Self::compress(state, blk));
-            }
-            #[doc = concat!("Finalizes the ", $alg, " computation and returns the ", stringify!($dl), "-byte digest.")]
-            #[inline]
-            pub fn finalize(mut self) -> [u8; $dl] {
-                self.finalize_reset()
-            }
-            #[doc = concat!("Finalizes the ", $alg, " computation, returns the ", stringify!($dl), "-byte digest, and resets the hasher for reuse.")]
-            pub fn finalize_reset(&mut self) -> [u8; $dl] {
-                let len_be = self.total_bytes.wrapping_mul(8).to_be_bytes();
-                let state = &mut self.state;
-                finalize_blocks::<$bl, $pl>(&mut self.block, &mut self.block_len, &len_be, |blk| Self::compress(state, blk));
-                let out = Self::encode_state(&self.state);
-                self.reset();
-                out
-            }
-            #[inline]
-            fn compress(state: &mut [$word; 8], block: &[u8; $bl]) {
-                let mut w = [0 as $word; $rounds];
-                for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<$wb>().0) {
-                    *slot = <$word>::from_be_bytes(*chunk);
-                }
-                let sigma1 = |x: $word| x.rotate_right($st0) ^ x.rotate_right($st1) ^ (x >> $st2);
-                let mut i = 16usize;
-                while i < $rounds {
-                    let mut t = [0 as $word; 4];
-                    for (j, slot) in t.iter_mut().enumerate() {
-                        let x = w[i + j - 15];
-                        let s0 = x.rotate_right($ss0) ^ x.rotate_right($ss1) ^ (x >> $ss2);
-                        *slot = w[i + j - 16].wrapping_add(s0).wrapping_add(w[i + j - 7]);
-                    }
-                    let w0 = t[0].wrapping_add(sigma1(w[i - 2]));
-                    let w1 = t[1].wrapping_add(sigma1(w[i - 1]));
-                    let w2 = t[2].wrapping_add(sigma1(w0));
-                    let w3 = t[3].wrapping_add(sigma1(w1));
-                    w[i..i + 4].copy_from_slice(&[w0, w1, w2, w3]);
-                    i += 4;
-                }
-                let mut wk = [0 as $word; $rounds];
-                for ((dst, &wi), &ki) in wk.iter_mut().zip(&w).zip(&$k.0) {
-                    *dst = wi.wrapping_add(ki);
-                }
-                let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-                macro_rules! round {
-                    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
-                        let s1 = $e.rotate_right($re0) ^ $e.rotate_right($re1) ^ $e.rotate_right($re2);
-                        let ch = ($e & $f) ^ ((!$e) & $g);
-                        let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(wk[$idx]);
-                        let s0 = $a.rotate_right($ra0) ^ $a.rotate_right($ra1) ^ $a.rotate_right($ra2);
-                        let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
-                        $d = $d.wrapping_add(t1);
-                        $h = t1.wrapping_add(s0).wrapping_add(maj);
-                    }};
-                }
-                let mut i = 0usize;
-                while i < $rounds {
-                    round!(a, b, c, d, e, f, g, h, i);
-                    round!(h, a, b, c, d, e, f, g, i + 1);
-                    round!(g, h, a, b, c, d, e, f, i + 2);
-                    round!(f, g, h, a, b, c, d, e, i + 3);
-                    round!(e, f, g, h, a, b, c, d, i + 4);
-                    round!(d, e, f, g, h, a, b, c, i + 5);
-                    round!(c, d, e, f, g, h, a, b, i + 6);
-                    round!(b, c, d, e, f, g, h, a, i + 7);
-                    i += 8;
-                }
-                for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-                    *s = s.wrapping_add(v);
-                }
-            }
-        }
-    };
-}
-impl_sha_hasher!(
-    Sha256, "Pure-safe, `no_std` FIPS 180-4 SHA-256 streaming hasher.", "SHA-256",
-    word: u32, word_bytes: 4, block_len: 64, pad_limit: 56, digest_len: 32, total_ty: u64,
-    rounds: 64, k: SHA256_K, init: SHA256_INIT,
-    s0_sched: (7, 18, 3), s1_sched: (17, 19, 10),
-    s0_round: (2, 13, 22), s1_round: (6, 11, 25)
-);
-impl_sha_hasher!(
-    Sha512, "Pure-safe, `no_std` FIPS 180-4 SHA-512 streaming hasher.", "SHA-512",
-    word: u64, word_bytes: 8, block_len: 128, pad_limit: 112, digest_len: 64, total_ty: u128,
-    rounds: 80, k: SHA512_K, init: SHA512_INIT,
-    s0_sched: (1, 8, 7), s1_sched: (19, 61, 6),
-    s0_round: (28, 34, 39), s1_round: (14, 18, 41)
-);
 /// Supported RFC 9530 cryptographic hash algorithms.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -457,7 +117,7 @@ impl DigestAlgorithms {
         }
     }
     /// Enables or disables SHA-256 in the set.
-    #[inline(always)]
+    #[inline]
     pub const fn with_sha256(self, enabled: bool) -> Self {
         if enabled {
             Self(self.0 | Self::SHA256_BIT)
@@ -466,7 +126,7 @@ impl DigestAlgorithms {
         }
     }
     /// Enables or disables SHA-512 in the set.
-    #[inline(always)]
+    #[inline]
     pub const fn with_sha512(self, enabled: bool) -> Self {
         if enabled {
             Self(self.0 | Self::SHA512_BIT)
@@ -497,22 +157,26 @@ pub enum DigestHeaderKind {
     ContentDigest,
     /// RFC 9530 §3 `Repr-Digest` (integrity over decoded representation bytes).
     ReprDigest,
+    /// `Unencoded-Digest` (integrity over unencoded content bytes prior to `Content-Encoding`).
+    UnencodedDigest,
 }
 impl DigestHeaderKind {
-    /// Returns the canonical HTTP/1.1 header/trailer field name (`b"Content-Digest"` or `b"Repr-Digest"`).
+    /// Returns the canonical HTTP/1.1 header/trailer field name (`b"Content-Digest"`, `b"Repr-Digest"`, or `b"Unencoded-Digest"`).
     #[inline(always)]
     pub const fn header_name(self) -> &'static [u8] {
         match self {
             Self::ContentDigest => b"Content-Digest",
             Self::ReprDigest => b"Repr-Digest",
+            Self::UnencodedDigest => b"Unencoded-Digest",
         }
     }
-    /// Returns the lowercase HTTP/2 & HTTP/3 header/trailer field name (`b"content-digest"` or `b"repr-digest"`).
+    /// Returns the lowercase HTTP/2 & HTTP/3 header/trailer field name (`b"content-digest"`, `b"repr-digest"`, or `b"unencoded-digest"`).
     #[inline(always)]
     pub const fn lowercase_name(self) -> &'static [u8] {
         match self {
             Self::ContentDigest => b"content-digest",
             Self::ReprDigest => b"repr-digest",
+            Self::UnencodedDigest => b"unencoded-digest",
         }
     }
 }
@@ -570,6 +234,20 @@ pub fn negotiate_want_repr_digests(want: &WantReprDigest<'_>) -> DigestAlgorithm
     let (p256, p512) = scan_want_weights(want.iter());
     negotiate_all_from_weights(p256, p512)
 }
+/// Selects the highest-preference supported algorithm (`sha-256` or `sha-512`) from a parsed `Want-Unencoded-Digest` header.
+///
+/// Entries with preference weight `0` are excluded; ties prefer `sha-256`.
+#[inline]
+pub fn negotiate_want_unencoded_digest(want: &WantUnencodedDigest<'_>) -> Option<DigestAlgorithm> {
+    let (p256, p512) = scan_want_weights(want.iter());
+    negotiate_from_weights(p256, p512)
+}
+/// Returns all supported algorithms (`sha-256` and/or `sha-512`) requested with non-zero weight in `Want-Unencoded-Digest`.
+#[inline]
+pub fn negotiate_want_unencoded_digests(want: &WantUnencodedDigest<'_>) -> DigestAlgorithms {
+    let (p256, p512) = scan_want_weights(want.iter());
+    negotiate_all_from_weights(p256, p512)
+}
 /// Constant-time encodes a raw 32-byte SHA-256 digest into 44 padded standard Base64 bytes.
 #[inline]
 pub fn encode_sha256_base64(digest: &[u8; 32]) -> [u8; 44] {
@@ -591,7 +269,7 @@ fn write_sfv_entry<const N: usize>(prefix: &[u8; 9], digest: &[u8], dst: &mut [u
     dst[N - 1] = b':';
     N
 }
-#[inline(always)]
+#[inline]
 fn encode_sfv_entry<const N: usize, S: ByteSink + ?Sized>(prefix: &[u8; 9], digest: &[u8], out: &mut S) -> Result<usize, DigestError> {
     if !out.claim_is_zero_fill()
         && let Some(dst) = out.try_claim_slice(N)
@@ -827,6 +505,21 @@ impl<B> DigestBody<B> {
     #[inline]
     pub fn sha512_repr_digest(inner: B) -> Self {
         Self::repr_digest(inner, DigestAlgorithms::sha512())
+    }
+    /// Wraps `inner` to emit an `Unencoded-Digest` trailer for `algorithms` at EOF.
+    #[inline]
+    pub fn unencoded_digest(inner: B, algorithms: DigestAlgorithms) -> Self {
+        Self::new(inner, DigestHeaderKind::UnencodedDigest, algorithms)
+    }
+    /// Wraps `inner` to emit a SHA-256 `Unencoded-Digest` trailer at EOF.
+    #[inline]
+    pub fn sha256_unencoded_digest(inner: B) -> Self {
+        Self::unencoded_digest(inner, DigestAlgorithms::sha256())
+    }
+    /// Wraps `inner` to emit a SHA-512 `Unencoded-Digest` trailer at EOF.
+    #[inline]
+    pub fn sha512_unencoded_digest(inner: B) -> Self {
+        Self::unencoded_digest(inner, DigestAlgorithms::sha512())
     }
     /// Returns a shared reference to the wrapped body.
     #[inline(always)]

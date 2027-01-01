@@ -158,7 +158,7 @@ pub fn encode_config_http2_settings<S: ByteSink + ?Sized>(config: &H2Config, out
 pub fn decode_http2_settings_into<S: ByteSink + ?Sized>(input: &[u8], max_frame_size: u32, out: &mut S) -> Result<usize, H2Error> {
     decode_http2_settings_into_dyn(input, max_frame_size, &mut as_dyn_sink(out))
 }
-#[inline(always)]
+#[inline]
 fn for_each_b64url_setting(input: &[u8], max_frame_size: u32, max_entries: Option<usize>, mut f: impl FnMut([u8; 6], Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
     let dl = b64url_decoded_len(input.len())?;
     if let Some(max_e) = max_entries {
@@ -207,7 +207,7 @@ pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, max_s
     Ok(st)
 }
 
-static TCHAR_LOWER: [u8; 256] = {
+static TCHAR_LOWER: marbhttp_header_secure::Aligned64<[u8; 256]> = marbhttp_header_secure::Aligned64({
     let mut t = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -221,7 +221,7 @@ static TCHAR_LOWER: [u8; 256] = {
         i += 1;
     }
     t
-};
+});
 
 #[inline]
 fn validate_and_lower_token_name(dst: &mut [u8], name: &[u8]) -> Option<bool> {
@@ -668,7 +668,7 @@ fn finish_h2c_pseudos_heap(scratch: &mut HeaderBlockScratch, spilled: bool, (mut
     hbuf.resize(end, 0);
     write_h2c_pseudos_into_slice(hbuf, &mut bp, hhdrs, pseudos, content_length, hi)
 }
-#[inline(always)]
+#[inline]
 fn scan_h1_header_line_start(buf: &[u8], pos: usize, truncated: bool, count: &mut usize, max_headers: usize) -> Result<Option<usize>, H2Error> {
     if pos >= buf.len() {
         return Err(eof_err(truncated));

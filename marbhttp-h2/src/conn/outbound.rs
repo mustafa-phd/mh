@@ -720,7 +720,7 @@ impl H2Connection {
         chunks.iter().try_fold(0usize, |acc, c| acc.checked_add(c.len())).ok_or(H2Error::FrameSizeError)
     }
 
-    #[inline(always)]
+    #[inline]
     fn advance_data_chunks(chunks: &[&[u8]], ci: &mut usize, off: &mut usize, mut left: usize, mut emit: impl FnMut(&[u8]) -> Result<(), H2Error>) -> Result<(), H2Error> {
         while left > 0
             && let Some(slice) = chunks.get(*ci)

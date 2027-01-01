@@ -25,7 +25,7 @@ pub struct SecureFormConfig {
 }
 impl SecureFormConfig {
     #[doc = "Creates a new hardened configuration with conservative caps (`256` fields, `256` B names, `64` KiB values, `1` MiB total, strict `%XX`, NUL rejection, UTF-8 validation)."]
-    #[inline(always)]
+    #[inline]
     pub const fn new() -> Self {
         Self {
             inner: FormConfig::new()

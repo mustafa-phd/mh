@@ -70,16 +70,7 @@ const fn build_static_packed_buf() -> [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE
     }
     buf
 }
-#[repr(C, align(64))]
-pub(super) struct Aligned64<T>(pub(super) T);
-
-impl<T> core::ops::Deref for Aligned64<T> {
-    type Target = T;
-    #[inline(always)]
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
+pub(super) use marbhttp_header_secure::Aligned64;
 
 const STATIC_PACKED_CONST: [u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD] = build_static_packed_buf();
 pub(super) static STATIC_PACKED_BUF: Aligned64<[u8; STATIC_ARENA_LEN + FIELD_BLOCK_INLINE_PAD]> = Aligned64(STATIC_PACKED_CONST);
