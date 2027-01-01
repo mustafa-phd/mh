@@ -108,9 +108,8 @@ impl<'a> EntityTag<'a> {
     pub fn weak_eq(&self, other: &Self) -> bool {
         self.tag == other.tag
     }
-    #[doc = "Encodes this `ETag` into `out` without allocation."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
         if find_etag_stop(self.tag, 0).is_some() {
             return Err(crate::SinkOverflow);
         }
@@ -132,6 +131,11 @@ impl<'a> EntityTag<'a> {
             o.try_extend_from_slice(self.tag)?;
             o.try_push(b'"')
         })
+    }
+    #[doc = "Encodes this `ETag` into `out` without allocation."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes."]
     #[inline]
@@ -474,12 +478,11 @@ impl CacheControl {
     pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
         self.encode(&mut crate::SliceSink::new(dst)).ok()
     }
-    /// Encodes these `Cache-Control` directives into `out` without allocation.
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
         crate::write_atomic(out, |o| {
             let mut wrote = false;
-            let push_sep = |o: &mut S, wrote: &mut bool, src: &[u8]| -> Result<(), crate::SinkOverflow> {
+            let push_sep = |o: &mut dyn crate::ByteSink, wrote: &mut bool, src: &[u8]| -> Result<(), crate::SinkOverflow> {
                 if *wrote {
                     o.try_extend_from_slice(b", ")?;
                 }
@@ -510,6 +513,11 @@ impl CacheControl {
             }
             Ok(())
         })
+    }
+    /// Encodes these `Cache-Control` directives into `out` without allocation.
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
     /// Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`).
     #[inline]

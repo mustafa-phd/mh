@@ -476,6 +476,8 @@ pub struct TranscodeHeaderUpdates {
     pub content_encoding: Option<&'static str>,
     /// Whether `Vary: Accept-Encoding` must be added to the response.
     pub add_vary_accept_encoding: bool,
+    /// Whether `Vary: Available-Dictionary` must be added per RFC 9842 §4.3.
+    pub add_vary_available_dictionary: bool,
     /// Whether `Content-Length` must be removed because encoded byte length changed.
     pub remove_content_length: bool,
     /// Whether a strong `ETag` must be weakened (`W/"..."`).
@@ -701,7 +703,7 @@ pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
 }
 
 #[inline]
-const fn pass_through_plan(encoding: Option<TranscodeEncoding>, guard: Option<TranscodeGuardReason>, vary: bool) -> TranscodePlan {
+const fn pass_through_plan(encoding: Option<TranscodeEncoding>, guard: Option<TranscodeGuardReason>, vary: bool, vary_dict: bool) -> TranscodePlan {
     TranscodePlan {
         action: TranscodeAction::PassThrough { encoding, guard },
         headers: TranscodeHeaderUpdates {
@@ -710,6 +712,7 @@ const fn pass_through_plan(encoding: Option<TranscodeEncoding>, guard: Option<Tr
                 None => None,
             },
             add_vary_accept_encoding: vary,
+            add_vary_available_dictionary: vary_dict,
             remove_content_length: false,
             weaken_etag: false,
             strip_integrity_digests: false,
@@ -758,19 +761,19 @@ pub fn negotiate_transcoding(req: &TranscodeRequest<'_>, policy: &TranscodePolic
 
     // 1. Unified Cache-Control: no-transform enforcement (RFC 9111 §5.2.1.6 / §5.2.2.6).
     if !allows_transcode(req.req_cache_control, req.resp_cache_control) {
-        return Ok(pass_through_plan(single_origin, Some(TranscodeGuardReason::NoTransform), false));
+        return Ok(pass_through_plan(single_origin, Some(TranscodeGuardReason::NoTransform), false, false));
     }
 
     // 2. Do not transcode 206 Partial Content or Content-Range responses (RFC 9110 §14.4 / §15.3.7).
     if req.status_code == Some(206) || req.content_range.is_some() {
-        return Ok(pass_through_plan(single_origin, Some(TranscodeGuardReason::PartialContent), false));
+        return Ok(pass_through_plan(single_origin, Some(TranscodeGuardReason::PartialContent), false, false));
     }
 
     // 3. Stacked Content-Encoding lists and RFC 9842 Compression Dictionary Transport.
     let origin = match parsed_origin {
         ParsedOriginEncoding::Stacked { has_dictionary } => {
             let reason = if has_dictionary && !policy.allow_dictionary_transcode { TranscodeGuardReason::CompressionDictionaryTransport } else { TranscodeGuardReason::StackedContentEncoding };
-            return Ok(pass_through_plan(None, Some(reason), false));
+            return Ok(pass_through_plan(None, Some(reason), false, false));
         }
         ParsedOriginEncoding::Unknown => {
             return Err(TranscodeError::UnsupportedEncoding);
@@ -779,7 +782,7 @@ pub fn negotiate_transcoding(req: &TranscodeRequest<'_>, policy: &TranscodePolic
     };
 
     if !policy.allow_dictionary_transcode && (origin.is_dictionary_compressed() || req.available_dictionary.is_some()) {
-        return Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::CompressionDictionaryTransport), false));
+        return Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::CompressionDictionaryTransport), false, false));
     }
 
     // Validate ETag syntax up front if supplied.
@@ -793,44 +796,46 @@ pub fn negotiate_transcoding(req: &TranscodeRequest<'_>, policy: &TranscodePolic
         None => AcceptEncoding::identity_only(),
     };
 
+    let dict_vary = origin.is_dictionary_compressed() || (policy.allow_dictionary_transcode && req.available_dictionary.is_some());
+
     let mut target = if origin == TranscodeEncoding::Identity {
         if req.content_length.is_some_and(|n| n < policy.min_compress_bytes) {
             if !accept.accepts(TranscodeEncoding::Identity) {
                 return Err(TranscodeError::UnsupportedEncoding);
             }
-            return Ok(pass_through_plan(Some(TranscodeEncoding::Identity), Some(TranscodeGuardReason::TooSmall), false));
+            return Ok(pass_through_plan(Some(TranscodeEncoding::Identity), Some(TranscodeGuardReason::TooSmall), false, false));
         }
         if policy.skip_incompressible_types && req.content_type.is_some_and(|ct| !is_compressible_content_type(ct)) {
             if !accept.accepts(TranscodeEncoding::Identity) {
                 return Err(TranscodeError::UnsupportedEncoding);
             }
-            return Ok(pass_through_plan(Some(TranscodeEncoding::Identity), Some(TranscodeGuardReason::IncompressibleContentType), false));
+            return Ok(pass_through_plan(Some(TranscodeEncoding::Identity), Some(TranscodeGuardReason::IncompressibleContentType), false, false));
         }
         accept.select(&policy.preference, policy.allow_dictionary_transcode).ok_or(TranscodeError::UnsupportedEncoding)?
     } else if policy.prefer_pass_through && accept.accepts(origin) {
-        return Ok(pass_through_plan(Some(origin), None, true));
+        return Ok(pass_through_plan(Some(origin), None, true, dict_vary));
     } else {
         accept.select(&policy.preference, policy.allow_dictionary_transcode).ok_or(TranscodeError::UnsupportedEncoding)?
     };
 
     if target == origin {
-        return Ok(pass_through_plan(Some(origin), None, true));
+        return Ok(pass_through_plan(Some(origin), None, true, dict_vary));
     }
 
     // 4. Strong ETag constraint (RFC 9110 §8.8.3.2): do not mutate if weakening is forbidden.
     if has_strong_etag && !policy.allow_weaken_strong_etag {
-        return Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::StrongETagPreserved), false));
+        return Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::StrongETagPreserved), false, false));
     }
 
     // 5. Integrity digest constraint (Digest / Repr-Digest / Content-Digest / Content-MD5 / Unencoded-Digest).
     if req.has_integrity_digest && !policy.allow_strip_integrity_digests {
-        return Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::IntegrityDigestProtected), false));
+        return Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::IntegrityDigestProtected), false, false));
     }
 
     if target.is_dictionary_compressed() && !policy.allow_dictionary_transcode {
         target = TranscodeEncoding::Identity;
         if target == origin {
-            return Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::CompressionDictionaryTransport), false));
+            return Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::CompressionDictionaryTransport), false, false));
         }
     }
 
@@ -847,6 +852,7 @@ pub fn negotiate_transcoding(req: &TranscodeRequest<'_>, policy: &TranscodePolic
         headers: TranscodeHeaderUpdates {
             content_encoding: target.as_header_value(),
             add_vary_accept_encoding: true,
+            add_vary_available_dictionary: dict_vary || target.is_dictionary_compressed(),
             remove_content_length: true,
             weaken_etag: has_strong_etag,
             strip_integrity_digests: req.has_integrity_digest,
