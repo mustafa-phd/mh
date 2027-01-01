@@ -995,6 +995,41 @@ impl H2Connection {
         self.write_data_parts(stream_id, slot, &hdr[..hdr_len], payload, end_stream, out)
     }
 
+    /// Zero-copy partial-window coalesced multistream `DATA` batch encoder: for each `(stream_id, data, end_stream)` item, encodes as many payload bytes as the connection and stream send windows allow into `out` and records the payload bytes sent per item in `sent_lens` (when provided).
+    ///
+    /// Returns total wire bytes queued into `out`. Items blocked by zero window emit no segments and record `0` in `sent_lens`.
+    pub fn send_data_batch_segments_partial<'a>(&mut self, items: &[(u32, &'a [u8], bool)], out: &mut Vec<FrameSegments<'a>>, mut sent_lens: Option<&mut [usize]>) -> Result<usize, H2Error> {
+        let mut total_wire = 0usize;
+        for (idx, &(sid, data, end_stream)) in items.iter().enumerate() {
+            let mut rem = data;
+            let mut item_sent = 0usize;
+            if rem.is_empty() {
+                let (seg, _) = self.send_data_segments_partial(sid, &[], end_stream)?;
+                if seg.wire_len() > 0 {
+                    total_wire += seg.wire_len();
+                    out.push(seg);
+                }
+            } else {
+                while !rem.is_empty() {
+                    let (seg, n) = self.send_data_segments_partial(sid, rem, end_stream)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total_wire += seg.wire_len();
+                    out.push(seg);
+                    item_sent += n;
+                    rem = &rem[n..];
+                }
+            }
+            if let Some(lens) = sent_lens.as_deref_mut()
+                && let Some(slot) = lens.get_mut(idx)
+            {
+                *slot = item_sent;
+            }
+        }
+        Ok(total_wire)
+    }
+
     /// Encodes a client WebTransport-over-HTTP/2 Extended `CONNECT` request (`:protocol = webtransport`, `:scheme` in `https`/`http`) into `out`, returning the allocated stream ID.
     ///
     /// Requires client role and negotiated WebTransport settings ([`Self::webtransport_negotiated`]).
@@ -1006,8 +1041,18 @@ impl H2Connection {
     fn send_webtransport_request_dyn(&mut self, scheme: &[u8], authority: &[u8], path: &[u8], extra_headers: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client && self.webtransport_negotiated(), H2Error::ProtocolError);
         ensure!(matches!(scheme, b"https" | b"http"), H2Error::InvalidPseudoHeader);
+        let base = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", crate::webtransport::PROTOCOL_WEBTRANSPORT), (b":scheme", scheme), (b":authority", authority), (b":path", path)];
+        if extra_headers.is_empty() {
+            return self.send_request_inner(false, out, OutboundHeaders::Pairs(&base));
+        }
+        if extra_headers.len() <= 11 {
+            let mut stack = [(b"".as_slice(), b"".as_slice()); 16];
+            stack[..5].copy_from_slice(&base);
+            stack[5..5 + extra_headers.len()].copy_from_slice(extra_headers);
+            return self.send_request_inner(false, out, OutboundHeaders::Pairs(&stack[..5 + extra_headers.len()]));
+        }
         let mut hdrs = Vec::with_capacity(5 + extra_headers.len());
-        hdrs.extend_from_slice(&[(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", crate::webtransport::PROTOCOL_WEBTRANSPORT), (b":scheme", scheme), (b":authority", authority), (b":path", path)]);
+        hdrs.extend_from_slice(&base);
         hdrs.extend_from_slice(extra_headers);
         self.send_request_inner(false, out, OutboundHeaders::Pairs(&hdrs))
     }
@@ -1025,13 +1070,19 @@ impl H2Connection {
         if extra_headers.is_empty() {
             return self.send_response_inner(stream_id, false, out, OutboundHeaders::Pairs(&[(b":status", b"200")]));
         }
+        if extra_headers.len() <= 15 {
+            let mut stack = [(b"".as_slice(), b"".as_slice()); 16];
+            stack[0] = (b":status".as_slice(), b"200".as_slice());
+            stack[1..1 + extra_headers.len()].copy_from_slice(extra_headers);
+            return self.send_response_inner(stream_id, false, out, OutboundHeaders::Pairs(&stack[..1 + extra_headers.len()]));
+        }
         let mut hdrs = Vec::with_capacity(1 + extra_headers.len());
         hdrs.push((b":status".as_slice(), b"200".as_slice()));
         hdrs.extend_from_slice(extra_headers);
         self.send_response_inner(stream_id, false, out, OutboundHeaders::Pairs(&hdrs))
     }
 
-    /// Encodes a WebTransport-over-HTTP/2 [`crate::webtransport::WtCapsule`] as `DATA` frame(s) on an active Extended CONNECT `stream_id`.
+    /// Encodes a WebTransport-over-HTTP/2 [`crate::webtransport::WtCapsule`] as `DATA` frame(s) on an active Extended CONNECT `stream_id` with zero heap allocation.
     #[inline(always)]
     pub fn send_wt_capsule(&mut self, stream_id: u32, capsule: &crate::webtransport::WtCapsule<'_>, end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_wt_capsule_dyn(stream_id, capsule, end_stream, &mut as_dyn_sink(out))
@@ -1039,9 +1090,10 @@ impl H2Connection {
     #[inline(never)]
     fn send_wt_capsule_dyn(&mut self, stream_id: u32, capsule: &crate::webtransport::WtCapsule<'_>, end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.is_extended_connect_stream(stream_id), H2Error::CapsuleError);
-        let mut buf = Vec::new();
-        crate::webtransport::encode_wt_capsule(capsule, &mut buf)?;
-        let slot = self.check_send_data_slot(stream_id, buf.len(), end_stream)?;
-        self.write_data_parts(stream_id, slot, &buf, &[], end_stream, out)
+        let mut prefix = [0u8; 32];
+        let (plen, body) = crate::webtransport::encode_wt_capsule_parts(capsule, &mut prefix)?;
+        let total = plen.checked_add(body.len()).ok_or(H2Error::CapsuleError)?;
+        let slot = self.check_send_data_slot(stream_id, total, end_stream)?;
+        self.write_data_parts(stream_id, slot, &prefix[..plen], body, end_stream, out)
     }
 }
