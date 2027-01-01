@@ -371,14 +371,14 @@ fn priority_scheduler_incremental_flag_transitions_preserve_ordering() {
     assert!(conn.set_stream_priority(1, StreamPriority::new(3, false)));
     assert_eq!([sched.next_stream(&conn, true), sched.next_stream(&conn, true), sched.next_stream(&conn, true)], [Some(1), Some(1), Some(1)]);
 
-    // 2. incremental: false -> true must rotate stream behind peers on requeue_if_incremental = true
+    // 2. incremental: false -> true must defer behind remaining non-incremental peer at same urgency
     let (mut conn2, mut sched2) = (srv(16), PriorityScheduler::new());
     open_prio(&mut conn2, &mut sched2, 1, b"GET", b"/a", true, StreamPriority::new(3, false));
     open_prio(&mut conn2, &mut sched2, 3, b"GET", b"/b", true, StreamPriority::new(3, false));
     assert_eq!((sched2.next_stream(&conn2, true), sched2.next_stream(&conn2, true)), (Some(1), Some(1)));
 
     assert!(conn2.set_stream_priority(1, StreamPriority::new(3, true)));
-    assert_eq!((sched2.next_stream(&conn2, true), sched2.next_stream(&conn2, true)), (Some(1), Some(3)));
+    assert_eq!((sched2.next_stream(&conn2, true), sched2.next_stream(&conn2, true)), (Some(3), Some(3)));
 
     // 3. Urgency demotion + incremental flip must pick higher-urgency peer before demoted stream
     assert!(conn2.set_stream_priority(3, StreamPriority::new(5, true)));
