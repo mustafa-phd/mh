@@ -34,7 +34,7 @@ fn queued_goaway_enforces_admission_and_draining_before_flush() {
 
 #[test]
 fn fatal_goaway_after_no_error_at_same_last_stream_id_and_fifo_priority() {
-    let mut s = H2Connection::new(H2Config::new().with_max_outbound_control_frames(1));
+    let mut s = super::common::srv_cfg(super::common::h2_cfg().with_max_outbound_control_frames(1));
     s.feed_frame(&req_f(1, b"GET", b"/a", true)).unwrap();
 
     // Emit NO_ERROR GOAWAY(1) first.
@@ -58,8 +58,8 @@ fn fatal_goaway_after_no_error_at_same_last_stream_id_and_fifo_priority() {
 #[test]
 fn cookie_recombination_enforces_max_headers_validates_values_and_preserves_gt64_never_indexed() {
     // 1. max_headers must be enforced BEFORE cookie recombination collapses N crumbs into 1 header.
-    let cfg = H2Config::new().with_header_security(SecureConfig::new().with_max_headers(6));
-    let mut s = H2Connection::new(cfg);
+    let cfg = super::common::h2_cfg().with_header_security(SecureConfig::new().with_max_headers(6));
+    let mut s = super::common::srv_cfg(cfg);
     let mut hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"cookie", b"a=1"), (b"cookie", b"b=2"), (b"cookie", b"c=3")];
     let blk = enc_headers(&hdrs, 0);
     assert_eq!(s.feed_frame(&hdr_f(1, true, true, &blk)), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
@@ -114,7 +114,7 @@ fn cookie_recombination_enforces_max_headers_validates_values_and_preserves_gt64
 #[test]
 fn streaming_continuation_compressed_wire_budget_and_split_large_literal() {
     // Uncompressed header list <= max_header_list_size (1024), split across tiny 16-byte CONTINUATION chunks.
-    let mut s = H2Connection::new(H2Config::new().with_max_header_list_size(1024).with_max_continuation_frames(64));
+    let mut s = super::common::srv_cfg(super::common::h2_cfg().with_max_header_list_size(1024).with_max_continuation_frames(64));
     let long_val = vec![b'a'; 400];
     let mut enc = HpackEncoder::new(0);
     enc.set_use_huffman(false);
@@ -142,15 +142,15 @@ fn streaming_continuation_compressed_wire_budget_and_split_large_literal() {
 fn h2c_connection_close_method_max_value_and_client_101_validation_and_pooling() {
     let cfg = SecureConfig::new();
     let mut settings_buf = Vec::new();
-    encode_config_http2_settings(&H2Config::new(), &mut settings_buf).unwrap();
+    encode_config_http2_settings(&super::common::h2_cfg(), &mut settings_buf).unwrap();
     let settings = core::str::from_utf8(&settings_buf).unwrap();
 
     // 1. Reject Connection: close in h2c upgrade request.
     let req_close = format!("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings, close\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings}\r\n\r\n");
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), req_close.as_bytes()).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    assert_eq!(H2Connection::from_h2c_upgrade(super::common::h2_cfg(), req_close.as_bytes()).unwrap_err(), H2Error::InvalidH2cUpgrade);
 
     // 2. Enforce cfg.max_value on GET/POST methods in precheck_h2c_upgrade.
-    let tiny_cfg = H2Config::new().with_header_security(SecureConfig::new().with_max_value(2));
+    let tiny_cfg = super::common::h2_cfg().with_header_security(SecureConfig::new().with_max_value(2));
     let req_get = format!("GET / HTTP/1.1\r\nHost: ex\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings}\r\n\r\n");
     assert_eq!(H2Connection::from_h2c_upgrade(tiny_cfg, req_get.as_bytes()).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
 
@@ -167,13 +167,13 @@ fn h2c_connection_close_method_max_value_and_client_101_validation_and_pooling()
     // 4. Pooled client h2c upgrade reuse via from_client_h2c_upgrade_into & from_client_h2c_upgrade_response_into.
     let mut pooled = cli();
     let mut out = Vec::new();
-    let written = pooled.from_client_h2c_upgrade_into(H2Config::new(), RequestMethod::Other, &mut out).unwrap();
+    let written = pooled.from_client_h2c_upgrade_into(super::common::h2_cfg(), RequestMethod::Other, &mut out).unwrap();
     assert_eq!(written, out.len());
     assert!(out.starts_with(CLIENT_PREFACE));
     assert_eq!(pooled.active_stream_count(), 1);
 
     out.clear();
-    let (used, written2) = pooled.from_client_h2c_upgrade_response_into(H2Config::new(), RequestMethod::Head, ok_101, &mut out).unwrap();
+    let (used, written2) = pooled.from_client_h2c_upgrade_response_into(super::common::h2_cfg(), RequestMethod::Head, ok_101, &mut out).unwrap();
     assert_eq!((used, written2), (consumed, out.len()));
     assert_eq!(pooled.active_stream_count(), 1);
 }
@@ -240,8 +240,8 @@ fn rfc9218_response_priority_merge_request_priority_and_push_priority_update() {
     assert_eq!(s.next_writable_stream(), Some(s1));
 
     // 2. Client sends RFC 9218 push priority update (frame 0x11) for a server-pushed stream.
-    let mut push_srv = H2Connection::new(H2Config::new().with_enable_push(true));
-    let mut push_cli = H2Connection::new_client(H2Config::new().with_enable_push(true));
+    let mut push_srv = super::common::srv_cfg(super::common::h2_cfg().with_enable_push(true));
+    let mut push_cli = super::common::cli_cfg(super::common::h2_cfg().with_enable_push(true));
     let mut wire = Vec::new();
     push_cli.send_local_settings(&mut wire).unwrap();
     push_srv.feed_frame(&wire).unwrap();
@@ -357,8 +357,8 @@ fn cached_outbound_enc_sec_slot_preserves_merged_rfc9218_priority() {
     }
 
     // 7. PushPromise records outbound `priority` header on the promised stream.
-    let mut push_srv = H2Connection::new(H2Config::new().with_enable_push(true));
-    let mut push_cli = H2Connection::new_client(H2Config::new().with_enable_push(true));
+    let mut push_srv = super::common::srv_cfg(super::common::h2_cfg().with_enable_push(true));
+    let mut push_cli = super::common::cli_cfg(super::common::h2_cfg().with_enable_push(true));
     let mut wire = Vec::new();
     push_cli.send_local_settings(&mut wire).unwrap();
     push_srv.feed_frame(&wire).unwrap();
@@ -372,7 +372,7 @@ fn cached_outbound_enc_sec_slot_preserves_merged_rfc9218_priority() {
 
 #[test]
 fn rtt_gated_bdp_ewma_srtt_backoff_and_congestion_gating() {
-    let mut s = H2Connection::new(H2Config::new().with_bdp_max_window_size(1_048_576));
+    let mut s = super::common::srv_cfg(super::common::h2_cfg().with_bdp_max_window_size(1_048_576));
     s.record_activity(10_000);
     s.feed_frame(&req_f(1, b"GET", b"/bdp", false)).unwrap();
 
@@ -421,7 +421,7 @@ fn rtt_gated_bdp_ewma_srtt_backoff_and_congestion_gating() {
     assert_eq!(s.smoothed_rtt_us(), Some(11_000));
 
     // Explicit congestion test: high peak BW followed by severe RTT spike suppresses growth.
-    let mut s2 = H2Connection::new(H2Config::new());
+    let mut s2 = super::common::srv();
     let mut w = Vec::new();
     s2.feed_frame(&req_f(1, b"GET", b"/cong", false)).unwrap();
     s2.set_stream_recv_window_size(1, 262_144, &mut w).unwrap();

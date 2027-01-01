@@ -14,11 +14,6 @@ fn zstd_content_encoding_and_defaults_no_std() {
 }
 
 #[cfg(feature = "alloc")]
-use crate::body_drain;
-#[cfg(feature = "alloc")]
-use crate::codec_driver;
-
-#[cfg(feature = "alloc")]
 mod alloc_zstd_tests {
     use alloc::vec;
     use alloc::vec::Vec;
@@ -26,8 +21,8 @@ mod alloc_zstd_tests {
     use marbhttp_body::body::Full;
     use marbhttp_body::codec::{parse_content_encoding, BoundedDecoder, CodecBody, CodecError, ContentEncoding, ContentEncodingDecoder, DecompressionGuardConfig, GzipEncoder, StreamCodec, ZstdDecoder};
 
-    use super::body_drain::drain_body_data;
-    use super::codec_driver::{codec_all, run_codec_chunked};
+    use crate::common::codec::drain_body_data;
+    use crate::common::codec::{codec_all, run_codec_chunked};
 
     fn rle_seq_block(lits: &[u8], ll_sym: u8, of_sym: u8, of_extra: u32, ml_sym: u8) -> Vec<u8> {
         let mut blk = Vec::with_capacity(lits.len() + 10);
@@ -198,7 +193,7 @@ mod alloc_zstd_tests {
     }
 
     fn encode_fse_header(accuracy_log: u8, probs: &[i16]) -> Vec<u8> {
-        let mut bw = crate::bit_writer::LsbBitWriter::new();
+        let mut bw = crate::common::codec::LsbBitWriter::new();
         bw.put(u64::from(accuracy_log - 5), 4);
         let mut remaining = (1i32 << accuracy_log) + 1;
         let mut threshold = 1i32 << accuracy_log;

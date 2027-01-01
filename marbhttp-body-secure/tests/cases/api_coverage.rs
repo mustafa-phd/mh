@@ -40,7 +40,7 @@ mod alloc_coverage {
     use marbhttp_body_secure::multipart::{SecureMultipartBodyBuilder, SecureMultipartConfig};
     use marbhttp_body_secure::{SecureContentTranscoder, SecureTranscodeConfig};
 
-    use crate::codec_driver::{codec_all, run_codec_chunked};
+    use crate::common::codec::{codec_all, run_codec_chunked};
 
     #[test]
     fn alloc_secure_content_transcoder_from_plan_and_multipart_config_builders() {
@@ -72,7 +72,7 @@ mod std_coverage {
     use marbhttp_body_secure::multipart::{SecureMultipartBodyBuilder, SecureMultipartConfig};
     use marbhttp_body_secure::{BodyTimeoutConfig, SecureBodyConfig, SecureDecompressionConfig, SecureTimeoutConfig, TimeoutBody};
 
-    use crate::codec_driver::codec_all;
+    use crate::common::codec::codec_all;
 
     #[test]
     fn std_zlib_deflate_readers_timeout_and_multipart_random_config() {

@@ -4,15 +4,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-#[cfg(feature = "alloc")]
-use crate::body_drain;
 use crate::clock;
-#[cfg(feature = "std")]
-use crate::codec_driver;
-#[cfg(feature = "std")]
-use crate::gzip_fixtures;
-#[cfg(feature = "std")]
-use crate::io_err;
 use clock::{CountingClock, FnBody};
 use core::time::Duration;
 
@@ -270,7 +262,7 @@ fn body_timeout_guard_throughput_u64_fast_path_boundaries_and_overflow() {
 fn secure_multipart_body_builder_reexport_works() {
     let body = marbhttp_body_secure::multipart::MultipartBodyBuilder::<core::convert::Infallible>::new(b"sec-b").unwrap().field(b"token", b"xyz".to_vec()).unwrap().build().unwrap();
     let exact = body.size_hint().exact().unwrap();
-    assert_eq!(body_drain::drain_body_data(body).unwrap().len() as u64, exact);
+    assert_eq!(crate::common::codec::drain_body_data(body).unwrap().len() as u64, exact);
 }
 
 #[cfg(feature = "std")]
@@ -284,7 +276,7 @@ mod std_secure_tests {
     use marbhttp_body_secure::timeout::BodyTimeoutConfig;
     use marbhttp_body_secure::{Body, BodyFrame, Full, SecureBodyConfig, SecureDecompressionConfig, SecureNdjsonConfig};
 
-    use super::gzip_fixtures::{BOMB, G1};
+    use crate::common::codec::{BOMB, G1};
 
     #[test]
     fn secure_writers_ndjson_decompression_caps_and_std_timeout_body() {
@@ -306,7 +298,7 @@ mod std_secure_tests {
 
         let dcfg = SecureDecompressionConfig::new();
         assert_eq!(read_ok(dcfg.gzip_reader(Cursor::new(G1))), b"Hello, marbhttp streaming codec! ".repeat(20));
-        super::io_err::assert_io_err(&dcfg.gzip_reader(Cursor::new(BOMB)).read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
+        crate::common::io::assert_io_err(&dcfg.gzip_reader(Cursor::new(BOMB)).read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
 
         let ncfg = SecureNdjsonConfig::new().with_max_record_bytes(8).with_max_records(2).with_max_stream_bytes(14).with_require_utf8(true).with_allow_trailing_without_lf(false).with_skip_empty_lines(true);
         let mut nw = ncfg.writer(Vec::new());
@@ -335,9 +327,9 @@ mod std_secure_tests {
         // Decompression bomb via SecureDecompressionConfig::gzip_reader stays strictly latched on repeated reads
         let mut bomb_reader = dcfg.gzip_reader(Cursor::new(BOMB));
         let mut tmp = [0u8; 64];
-        super::io_err::assert_io_err(&bomb_reader.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
+        crate::common::io::assert_io_err(&bomb_reader.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
         for _ in 0..3 {
-            super::io_err::assert_io_err(&bomb_reader.read(&mut tmp).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
+            crate::common::io::assert_io_err(&bomb_reader.read(&mut tmp).unwrap_err(), ErrorKind::InvalidData, &marbhttp_body_secure::codec::CodecError::ExpansionRatioExceeded);
         }
 
         // TimeoutBody checks clock BEFORE polling inner body so stalled WouldBlock sockets always time out
@@ -361,10 +353,10 @@ mod std_secure_tests {
         }
     }
 
-    use super::io_err::read_to_vec as read_ok;
+    use crate::common::io::read_to_vec as read_ok;
 
     fn check_codec_err(mut r: impl Read, exp: marbhttp_body_secure::codec::CodecError) {
-        super::io_err::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);
+        crate::common::io::assert_io_err(&r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &exp);
     }
 
     #[test]
@@ -390,15 +382,15 @@ mod std_secure_tests {
 
         let plain = b"SecureDecompressionConfig streaming payload! ".repeat(20);
         let (zstd_1k, zstd_4k) = (zstd_raw_frame(&plain, 0x00), zstd_raw_frame(&plain, 2 << 3));
-        let br_wire = super::codec_driver::codec_all(BrotliEncoder::with_level(CompressionLevel::Default), &plain).unwrap();
+        let br_wire = crate::common::codec::codec_all(BrotliEncoder::with_level(CompressionLevel::Default), &plain).unwrap();
         assert!(br_wire.len() < plain.len());
 
         assert_eq!(read_ok(cfg.zstd_reader(Cursor::new(&zstd_1k))), plain);
         assert_eq!(read_ok(cfg.br_reader(Cursor::new(&br_wire))), plain);
         for (tok, tok_upper, stacked_hdr, wire) in [(b"zstd".as_slice(), b"ZSTD".as_slice(), b"zstd, gzip".as_slice(), zstd_1k.as_slice()), (b"br", b"BR", b"br, gzip", br_wire.as_slice())] {
             assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(wire), tok).unwrap()), plain);
-            assert_eq!(super::body_drain::drain_body_data(cfg.body_for_encoding(Full::new(wire), tok_upper).unwrap()).unwrap(), plain);
-            let stacked = super::codec_driver::codec_all(GzipEncoder::new(), wire).unwrap();
+            assert_eq!(crate::common::codec::drain_body_data(cfg.body_for_encoding(Full::new(wire), tok_upper).unwrap()).unwrap(), plain);
+            let stacked = crate::common::codec::codec_all(GzipEncoder::new(), wire).unwrap();
             assert_eq!(read_ok(cfg.reader_for_encoding(Cursor::new(&stacked), stacked_hdr).unwrap()), plain);
         }
 
@@ -410,31 +402,31 @@ mod std_secure_tests {
         for (tcfg, tok, wire) in [(tight_z, b"zstd".as_slice(), zstd_4k.as_slice()), (tight_b, b"br", br_wire.as_slice())] {
             check_codec_err(tcfg.reader_for_encoding(Cursor::new(wire), tok).unwrap(), CodecError::DecompressedTooLarge);
             assert_eq!(tcfg.decoder_for_encoding(tok).unwrap().process(wire, &mut [0u8; 64], true), Err(CodecError::DecompressedTooLarge));
-            assert_eq!(super::body_drain::drain_body_data(tcfg.body_for_encoding(Full::new(wire), tok).unwrap()), Err(CodecError::DecompressedTooLarge));
+            assert_eq!(crate::common::codec::drain_body_data(tcfg.body_for_encoding(Full::new(wire), tok).unwrap()), Err(CodecError::DecompressedTooLarge));
         }
 
         let z_bomb = zstd_rle_bomb(512 * 1024);
         let mut z_bomb_r = cfg.zstd_reader(Cursor::new(&z_bomb));
-        super::io_err::assert_io_err(&z_bomb_r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &CodecError::ExpansionRatioExceeded);
+        crate::common::io::assert_io_err(&z_bomb_r.read_to_end(&mut Vec::new()).unwrap_err(), ErrorKind::InvalidData, &CodecError::ExpansionRatioExceeded);
         for _ in 0..3 {
-            super::io_err::assert_io_err(&z_bomb_r.read(&mut [0u8; 32]).unwrap_err(), ErrorKind::InvalidData, &CodecError::ExpansionRatioExceeded);
+            crate::common::io::assert_io_err(&z_bomb_r.read(&mut [0u8; 32]).unwrap_err(), ErrorKind::InvalidData, &CodecError::ExpansionRatioExceeded);
         }
         check_codec_err(cfg.reader_for_encoding(Cursor::new(&z_bomb), b"zstd").unwrap(), CodecError::ExpansionRatioExceeded);
 
-        let b_bomb = super::codec_driver::codec_all(BrotliEncoder::with_level(CompressionLevel::Default), &vec![0u8; 512 * 1024]).unwrap();
+        let b_bomb = crate::common::codec::codec_all(BrotliEncoder::with_level(CompressionLevel::Default), &vec![0u8; 512 * 1024]).unwrap();
         assert!(b_bomb.len() < 4096);
         let ratio_cfg = cfg.with_max_output_bytes(2 * 1024 * 1024).with_max_expansion_ratio(20).with_ratio_grace_bytes(4096);
         check_codec_err(ratio_cfg.br_reader(Cursor::new(&b_bomb)), CodecError::ExpansionRatioExceeded);
         check_codec_err(ratio_cfg.reader_for_encoding(Cursor::new(&b_bomb), b"br").unwrap(), CodecError::ExpansionRatioExceeded);
         let cap_cfg = cfg.with_max_output_bytes(16 * 1024).with_max_expansion_ratio(0);
         check_codec_err(cap_cfg.br_reader(Cursor::new(&b_bomb)), CodecError::DecompressedTooLarge);
-        assert_eq!(super::body_drain::drain_body_data(cap_cfg.body_for_encoding(Full::new(b_bomb.as_slice()), b"br").unwrap()), Err(CodecError::DecompressedTooLarge));
+        assert_eq!(crate::common::codec::drain_body_data(cap_cfg.body_for_encoding(Full::new(b_bomb.as_slice()), b"br").unwrap()), Err(CodecError::DecompressedTooLarge));
     }
 
     #[test]
     fn secure_timeout_config_enforces_body_and_timeout_limits() {
         use crate::clock::CountingClock;
-        use crate::scripted_reader::ScriptedReader;
+        use crate::common::io::ScriptedReader;
         use marbhttp_body_secure::{BodyTimeoutConfig, BodyTimeoutError, Framing, SecureBodyConfig, SecureBodyError, SecureTimeoutConfig};
         use std::io::Read;
         use std::time::Duration;

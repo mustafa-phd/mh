@@ -6,7 +6,7 @@ use common::{bidi_stream, cli, drv_tr, feed_bidi, feed_bidi_ok, feed_uni, feed_u
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use marbhttp_h3::{
     decode_capsule, decode_ip_capsule, decode_ip_capsule_raw, decode_webtransport_capsule, encode_address_request, encode_capsule, encode_decoder_instruction, encode_route_advertisement, encode_varint_vec,
-    expand_connect_udp_template, h3_error_to_wt, h3_max_datagram_payload_size, masque_max_datagram_payload_size, wt_error_to_h3, Capsule, CapsuleReader, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Priority,
+    expand_connect_udp_template, h3_error_to_wt, h3_max_datagram_payload_size, masque_max_datagram_payload_size, wt_error_to_h3, Capsule, CapsuleReader, H3Connection, H3Error, H3ErrorCode, H3Event, H3Priority,
     HeaderMap, IpAddressRange, IpCapsule, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackScratch, QuicTransportErrorCode, RequestHead, RequestMethod, RequestedAddress, ResponseHead,
     TransportEvent, UniStreamType, CAPSULE_TYPE_ADDRESS_REQUEST, MAX_VARINT, WT_ERROR_FIRST, WT_ERROR_LAST, WT_SESSION_GONE,
 };
@@ -49,12 +49,12 @@ fn seeded_qpack_and_h3_connection_roundtrip_and_header_map() {
     reused.append(b"x-existing", b"kept").unwrap();
     qp.sc.populate_header_map(&mut reused).unwrap();
     assert_eq!((reused.get(b"x-existing"), reused.get(b"x-multi")), (Some(&b"kept"[..]), Some(&b"v1"[..])));
-    let _ = (H3Connection::new_client_with_seed(H3Config::new(), seed), H3Connection::with_seed(H3Config::new(), seed));
-    let (mut client, mut server) = (H3Connection::new_client_with_seed_established(H3Config::new(), seed), H3Connection::with_seed_established(H3Config::new(), seed));
+    let _ = (H3Connection::new_client_with_seed(crate::common::h3_cfg(), seed), H3Connection::with_seed(crate::common::h3_cfg(), seed));
+    let (mut client, mut server) = (H3Connection::new_client_with_seed_established(crate::common::h3_cfg(), seed), H3Connection::with_seed_established(crate::common::h3_cfg(), seed));
     let mut wire = Vec::new();
     client.encode_headers(0, &headers, &mut wire, None).unwrap();
     assert!(matches!(server.feed_request_frame(0, &wire, true).unwrap().0, H3Event::RequestHeaders { stream_id: 0, fin: true, .. }));
-    let (c2, s2) = exchange_ctrl(H3Config::new());
+    let (c2, s2) = exchange_ctrl(crate::common::h3_cfg());
     assert!(c2.peer_settings_received() && s2.peer_settings_received());
 }
 
@@ -106,7 +106,7 @@ fn generic_rfc9297_capsule_vs_webtransport_capsule_separation() {
 
 #[test]
 fn wt_independent_flow_control_and_stream_scoped_overrun_and_closed_session_preservation() {
-    let cfg = H3Config::new().with_enable_connect_protocol(true).with_wt_enabled(true).with_wt_initial_max_data(10);
+    let cfg = crate::common::h3_cfg().with_enable_connect_protocol(true).with_wt_enabled(true).with_wt_initial_max_data(10);
     let mut server = srv_cfg(cfg);
     let (mut drv, mut tr) = drv_tr(server.clone());
     let wt_req = mk_hdrs(&wt_req_hdrs(b"wt.example", b"/s"));
@@ -160,10 +160,10 @@ fn request_response_head_parity_and_datagram_mtu_helpers() {
         (h3_max_datagram_payload_size(1200, 0), h3_max_datagram_payload_size(1200, 64 * 4), h3_max_datagram_payload_size(1200, 1), masque_max_datagram_payload_size(1200, 0, 0), masque_max_datagram_payload_size(1, 0, 0)),
         (Some(1199), Some(1198), None, Some(1198), None)
     );
-    let mut p = DriverPair::new(H3Config::new().with_enable_h3_datagram(true));
+    let mut p = DriverPair::new(crate::common::h3_cfg().with_enable_h3_datagram(true));
     p.ct.max_dgram = Some(1200);
     assert_eq!(p.c.max_datagram_payload_size(&p.ct, 0), Some(1199));
-    let (c_no_s, mut ct_no_s) = drv_tr(H3Connection::new_client_established(H3Config::new().with_enable_h3_datagram(true)));
+    let (c_no_s, mut ct_no_s) = drv_tr(H3Connection::new_client_established(crate::common::h3_cfg().with_enable_h3_datagram(true)));
     ct_no_s.max_dgram = Some(1200);
     assert_eq!(c_no_s.max_datagram_payload_size(&ct_no_s, 0), None);
     let mut req_head = RequestHead::new(b"POST", b"/submit").unwrap();
@@ -199,7 +199,7 @@ fn request_response_head_parity_and_datagram_mtu_helpers() {
 
 #[test]
 fn stream_registry_o1_scaling_past_32_concurrent_streams() {
-    let mut server = srv_cfg(H3Config::new().with_max_concurrent_streams(256));
+    let mut server = srv_cfg(crate::common::h3_cfg().with_max_concurrent_streams(256));
     let req = mk_req(b"POST", b"scale.example", b"/upload");
     let data = mk_data(b"chunk");
 
@@ -220,7 +220,7 @@ fn stream_registry_o1_scaling_past_32_concurrent_streams() {
 
 #[test]
 fn max_varint_stream_id_guards_all_driver_and_conn_entry_points() {
-    let ((mut drv, mut tr), mut cli_conn) = (drv_tr(srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_wt_enabled(true))), cli());
+    let ((mut drv, mut tr), mut cli_conn) = (drv_tr(srv_cfg(crate::common::h3_cfg().with_enable_connect_protocol(true).with_wt_enabled(true))), cli());
     for bad in [MAX_VARINT + 1, u64::MAX - 3] {
         for r in [
             feed_bidi_ok(&mut drv, &mut tr, bad, &[0x01], false),
@@ -454,7 +454,7 @@ fn h3_with_seed_propagation_aliases_reexports_and_trailers_allowlist() {
     qp.rt(&[(b"content-length", b"0")], false);
     assert_eq!(validate_h3_trailers_allowlist(&qp.sc, &SecureConfig::default(), &[b"content-length"]), Err(H3Error::ForbiddenHeader));
     let mk_seed_cfg = |ms, md, uni, bidi| {
-        H3Config::new().with_enable_connect_protocol(true).with_wt_enabled(true).with_wt_max_sessions(ms).with_wt_initial_max_data(md).with_wt_initial_max_streams_uni(uni).with_wt_initial_max_streams_bidi(bidi)
+        crate::common::h3_cfg().with_enable_connect_protocol(true).with_wt_enabled(true).with_wt_max_sessions(ms).with_wt_initial_max_data(md).with_wt_initial_max_streams_uni(uni).with_wt_initial_max_streams_bidi(bidi)
     };
     let (scfg, ccfg) = (mk_seed_cfg(4, 1024, 3, 5).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8), mk_seed_cfg(2, 512, 2, 2));
     let (mut sdrv, mut cdrv) =
