@@ -2,7 +2,7 @@
 # Shared CLI/target validation helpers for benchmark gate scripts
 # (`scripts/perf_stat_gate.sh` and `scripts/pgo_bolt_gate.sh`).
 
-DEFAULT_BINS="allbench,bodybench,h2bench,h3bench"
+DEFAULT_BINS="allbench,bodybench,h2bench,h3bench,framingbench"
 
 gate_require_val() {
     local tag="$1"
@@ -27,7 +27,7 @@ gate_parse_bins() {
     local b
     for b in "${BINS[@]}"; do
         case "$b" in
-            allbench|bodybench|h2bench|h3bench) ;;
+            allbench|bodybench|h2bench|h3bench|framingbench) ;;
             *)
                 printf '[%s] ERROR: unsupported benchmark binary: %s (expected one of %s)\n' \
                     "$tag" "$b" "$DEFAULT_BINS" >&2
