@@ -414,15 +414,46 @@ struct FastCacheMeta {
 }
 const INVALID_WIRE_LEN: u16 = u16::MAX;
 impl FastCacheMeta {
+    #[cfg(target_feature = "avx2")]
+    #[inline(always)]
+    fn xor16(a: &[u8; 16], b: &[u8; 16]) -> u64 {
+        let (Some(a0), Some(b0), Some(a1), Some(b1)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
+            return 1;
+        };
+        (u64::from_ne_bytes(*a0) ^ u64::from_ne_bytes(*b0)) | (u64::from_ne_bytes(*a1) ^ u64::from_ne_bytes(*b1))
+    }
     #[inline(always)]
     fn eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-        (a.first_chunk::<16>() == b.first_chunk::<16>()) & (a.last_chunk::<16>() == b.last_chunk::<16>())
+        #[cfg(target_feature = "avx2")]
+        {
+            match (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) {
+                (Some(a0), Some(b0), Some(a1), Some(b1)) => (Self::xor16(a0, b0) | Self::xor16(a1, b1)) == 0,
+                _ => false,
+            }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            (a.first_chunk::<16>() == b.first_chunk::<16>()) & (a.last_chunk::<16>() == b.last_chunk::<16>())
+        }
     }
     #[inline(always)]
     fn eq64(a: &[u8; 64], b: &[u8; 64]) -> bool {
-        match (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) {
-            (Some(a0), Some(b0), Some(a1), Some(b1)) => Self::eq32(a0, b0) & Self::eq32(a1, b1),
-            _ => false,
+        #[cfg(target_feature = "avx2")]
+        {
+            let (ac, _) = a.as_chunks::<8>();
+            let (bc, _) = b.as_chunks::<8>();
+            let d0 = (u64::from_ne_bytes(ac[0]) ^ u64::from_ne_bytes(bc[0])) | (u64::from_ne_bytes(ac[1]) ^ u64::from_ne_bytes(bc[1]));
+            let d1 = (u64::from_ne_bytes(ac[2]) ^ u64::from_ne_bytes(bc[2])) | (u64::from_ne_bytes(ac[3]) ^ u64::from_ne_bytes(bc[3]));
+            let d2 = (u64::from_ne_bytes(ac[4]) ^ u64::from_ne_bytes(bc[4])) | (u64::from_ne_bytes(ac[5]) ^ u64::from_ne_bytes(bc[5]));
+            let d3 = (u64::from_ne_bytes(ac[6]) ^ u64::from_ne_bytes(bc[6])) | (u64::from_ne_bytes(ac[7]) ^ u64::from_ne_bytes(bc[7]));
+            ((d0 | d1) | (d2 | d3)) == 0
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            match (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) {
+                (Some(a0), Some(b0), Some(a1), Some(b1)) => Self::eq32(a0, b0) & Self::eq32(a1, b1),
+                _ => false,
+            }
         }
     }
     #[inline(always)]
@@ -433,6 +464,12 @@ impl FastCacheMeta {
             return eq_bytes_fast(a, b);
         }
         if n < 32 {
+            #[cfg(target_feature = "avx2")]
+            return match (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) {
+                (Some(a0), Some(b0), Some(a1), Some(b1)) => (Self::xor16(a0, b0) | Self::xor16(a1, b1)) == 0,
+                _ => false,
+            };
+            #[cfg(not(target_feature = "avx2"))]
             return (a.first_chunk::<16>() == b.first_chunk::<16>()) & (a.last_chunk::<16>() == b.last_chunk::<16>());
         }
         if n < 64 {
@@ -1422,9 +1459,10 @@ const MAX_BLOCKED_SECTIONS_PER_STREAM: usize = 8;
 const DEFAULT_MAX_BLOCKED_BYTES_PER_STREAM: usize = 65_536;
 const MAX_DEFAULT_BLOCKED_BYTES: usize = 4 * 1024 * 1024;
 const TAIL_CACHE_SLOTS: usize = 256;
-const TAIL_RAW_MAX: usize = 30;
+const TAIL_RAW_MAX: usize = 28;
 const TAIL_DEC_MAX: usize = 32;
 type TailValEntry = marbhttp_header_secure::proto_shared::TailCacheEntry<TAIL_RAW_MAX, TAIL_DEC_MAX>;
+const _: () = assert!(core::mem::size_of::<TailValEntry>() == 64);
 #[inline(always)]
 fn tail_val_idx(raw: &[u8]) -> usize {
     const SEED: u64 = 0x517c_c1b7_2722_0a95;
