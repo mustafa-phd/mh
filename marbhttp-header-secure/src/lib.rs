@@ -1541,7 +1541,7 @@ pub(crate) fn scan_all_16_8_1(s: &[u8], bad16: fn(&[u8; 16]) -> [u8; 16], bad8: 
         s.iter().all(|&b| ok1(b))
     }
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn scan_clean_vchar_sp_3<const D1: u8, const D2: u8, const D3: u8>(s: &[u8], mut i: usize) -> usize {
     while i + 16 <= s.len() {
         let c = chunk16(s, i);

@@ -746,3 +746,114 @@ fn pool_ref_keys_counts_clear_mux_mut_and_evict_idle_mux() {
     assert_eq!(pool.evict_oldest_idle_mux(), Some(200));
     assert_eq!(pool.evict_oldest_idle_mux(), None);
 }
+
+#[test]
+fn singleflight_waker_dedup_and_wakeup_on_finish_and_cancel() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::task::{Wake, Waker};
+
+    struct CountWake(AtomicUsize);
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut pool: ConnectionPool<&'static str> = ConnectionPool::new(PoolConfig::new());
+    let key = PoolKey::new(b"https", b"sf.example", 443).with_alpn(b"h2");
+    let w1_cnt = Arc::new(CountWake(AtomicUsize::new(0)));
+    let w2_cnt = Arc::new(CountWake(AtomicUsize::new(0)));
+    let w1 = Waker::from(Arc::clone(&w1_cnt));
+    let w1_dup = Waker::from(Arc::clone(&w1_cnt));
+    let w2 = Waker::from(Arc::clone(&w2_cnt));
+
+    // No dial in progress: register_dial_waker returns false.
+    assert!(!pool.register_dial_waker(&key, &w1));
+    assert_eq!(pool.dial_waker_count(&key), 0);
+
+    // First caller starts dial (waker not stored because caller is the dialer).
+    assert_eq!(pool.begin_dial_with_waker(&key, &w1), Ok(DialOutcome::StartDial));
+    assert_eq!(pool.dial_waker_count(&key), 0);
+
+    // Second and third callers join singleflight; duplicate w1 is deduplicated.
+    assert_eq!(pool.begin_dial_with_waker(&key, &w1), Ok(DialOutcome::JoinInFlight { waiters: 1 }));
+    assert_eq!(pool.begin_dial_ref_with_waker(key.as_ref_key(), &w1_dup), Ok(DialOutcome::JoinInFlight { waiters: 2 }));
+    assert_eq!(pool.dial_waker_count(&key), 1);
+    assert!(pool.register_dial_waker_ref(key.as_ref_key(), &w2));
+    assert_eq!(pool.dial_waker_count(&key), 2);
+
+    // finish_dial wakes both distinct wakers once and clears the queue.
+    let fin = pool.finish_dial(&key, "h2-live", 100, 1, 10).unwrap();
+    assert_eq!(fin.waiters_notified, 2);
+    assert_eq!(w1_cnt.0.load(Ordering::SeqCst), 1);
+    assert_eq!(w2_cnt.0.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.dial_waker_count(&key), 0);
+
+    // Verify cancel_dial also wakes all registered wakers.
+    let key2 = PoolKey::new(b"https", b"sf-cancel.example", 443).with_alpn(b"h2");
+    assert_eq!(pool.begin_dial(&key2), Ok(DialOutcome::StartDial));
+    assert_eq!(pool.begin_dial_with_waker(&key2, &w1), Ok(DialOutcome::JoinInFlight { waiters: 1 }));
+    assert_eq!(pool.begin_dial_with_waker(&key2, &w2), Ok(DialOutcome::JoinInFlight { waiters: 2 }));
+    assert_eq!(pool.dial_waker_count(&key2), 2);
+    assert_eq!(pool.cancel_dial(&key2), 2);
+    assert_eq!(w1_cnt.0.load(Ordering::SeqCst), 2);
+    assert_eq!(w2_cnt.0.load(Ordering::SeqCst), 2);
+    assert_eq!(pool.dial_waker_count(&key2), 0);
+}
+
+#[test]
+fn idle_and_mux_liveness_hooks_skip_and_evict_dead_connections() {
+    // 1. LIFO idle checkout skips dead sockets and returns first live one.
+    let mut lifo: ConnectionPool<(u32, bool)> = ConnectionPool::new(PoolConfig::new());
+    let key = PoolKey::new(b"https", b"live.example", 443);
+    for _ in 0..3 {
+        assert_eq!(lifo.acquire_key(&key, 1), Ok(AcquireOutcome::NeedNew));
+    }
+    for (id, alive) in [(1, true), (2, false), (3, false)] {
+        assert_eq!(lifo.release_key(&key, (id, alive), 2), None);
+    }
+    assert_eq!(lifo.key_counts(&key), (3, 0));
+    assert_eq!(lifo.acquire_key_if(&key, 3, |c| c.1), Ok(AcquireOutcome::Reused((1, true))));
+    assert_eq!(lifo.key_counts(&key), (0, 1));
+    assert_eq!(lifo.stats().total_idle, 0);
+
+    // 2. FIFO idle checkout when all idle sockets are dead falls back to NeedNew.
+    let mut fifo: ConnectionPool<(u32, bool)> = ConnectionPool::new(PoolConfig::new().with_reuse_order(ReuseOrder::Fifo));
+    let fifo_origin = OriginKey::new(b"https", b"fifo.example", 443);
+    assert_eq!(fifo.acquire(&fifo_origin, 1), Ok(AcquireOutcome::NeedNew));
+    assert_eq!(fifo.acquire(&fifo_origin, 1), Ok(AcquireOutcome::NeedNew));
+    assert_eq!(fifo.release(&fifo_origin, (10, false), 2), None);
+    assert_eq!(fifo.release(&fifo_origin, (11, false), 4), None);
+    assert_eq!(fifo.acquire_if(&fifo_origin, 5, |c| c.1), Ok(AcquireOutcome::NeedNew));
+    assert_eq!(fifo.stats().total_idle, 0);
+    assert_eq!(fifo.stats().total_active, 1);
+
+    // 3. Mux liveness hook evicts dead mux conn (and its coalesced origins) and reuses healthy one.
+    let mut mux_pool: ConnectionPool<(u32, bool)> = ConnectionPool::new(PoolConfig::new());
+    let mk = PoolKey::new(b"https", b"mux.example", 443).with_alpn(b"h2");
+    let dead_id = mux_pool.register_mux_conn(&mk, (1, false), 100, 0, 10).unwrap();
+    let live_id = mux_pool.register_mux_conn(&mk, (2, true), 100, 0, 11).unwrap();
+    let co = OriginKey::new(b"https", b"shared.example", 443);
+    assert!(mux_pool.register_coalesced_origins(dead_id, std::slice::from_ref(&co)));
+    assert!(mux_pool.register_coalesced_origins(live_id, std::slice::from_ref(&co)));
+    assert_eq!(mux_pool.mux_stats().coalesced_origins, 1);
+
+    assert_eq!(mux_pool.acquire_mux_stream_if(&mk, 12, |c| c.1), Ok(MuxAcquireOutcome::Reused { id: live_id, active_streams: 1, max_streams: 100 }));
+    assert_eq!(mux_pool.mux_conn(dead_id), None);
+    assert_eq!(mux_pool.mux_stats().mux_connections, 1);
+    assert_eq!(mux_pool.mux_stats().coalesced_origins, 1);
+    assert_eq!(mux_pool.find_coalesced_mux(&PoolKey::from_origin(co.clone()).with_alpn(b"h2")), Some(live_id));
+
+    // Mark the remaining mux conn dead and verify fallback to NeedNew.
+    mux_pool.mux_conn_mut(live_id).unwrap().1 = false;
+    assert_eq!(mux_pool.acquire_mux_stream_if(&mk, 13, |c| c.1), Ok(MuxAcquireOutcome::NeedNew));
+    assert_eq!(mux_pool.mux_stats().mux_connections, 0);
+    assert_eq!(mux_pool.mux_stats().coalesced_origins, 0);
+    assert_eq!(mux_pool.find_coalesced_mux(&PoolKey::from_origin(co).with_alpn(b"h2")), None);
+}

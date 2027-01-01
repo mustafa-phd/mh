@@ -163,7 +163,7 @@ impl<'a> AltSvcEntry<'a> {
         self.protocol_id.len() + self.host.map_or(0, <[u8]>::len) + 10 + usize::from(self.max_age.is_some()) * 16 + usize::from(self.persist) * 11
     }
     #[inline]
-    fn write_into<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), AltSvcError> {
+    fn write_into(&self, s: &mut dyn ByteSink) -> Result<(), AltSvcError> {
         ensure!(is_tchar(self.protocol_id), AltSvcError::InvalidProtocol);
         if let Some(h) = self.host {
             let bare = !h.is_empty() && if h[0] == b'[' { h[h.len() - 1] == b']' } else { !h.contains(&b':') };
@@ -309,7 +309,6 @@ mod cache {
         cmp_ascii_lower, hash_bytes_wy, to_ascii_lower_box,
     };
     use alloc::{boxed::Box, vec::Vec};
-    use core::borrow::Borrow;
     use core::cmp::Ordering;
     use core::hash::{Hash, Hasher};
 
@@ -325,29 +324,6 @@ mod cache {
         }
     }
 
-    macro_rules! impl_dyn_key_ord {
-        ($tr:ident, $eq:expr, $cmp:expr) => {
-            impl PartialEq for dyn $tr + '_ {
-                #[inline]
-                fn eq(&self, other: &Self) -> bool {
-                    $eq(self, other)
-                }
-            }
-            impl Eq for dyn $tr + '_ {}
-            impl PartialOrd for dyn $tr + '_ {
-                #[inline]
-                fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                    Some(self.cmp(other))
-                }
-            }
-            impl Ord for dyn $tr + '_ {
-                #[inline]
-                fn cmp(&self, other: &Self) -> Ordering {
-                    $cmp(self, other)
-                }
-            }
-        };
-    }
     /// Canonicalized HTTP origin key `(scheme, host, port)` with ASCII-lowercased `scheme` and `host`.
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct OriginKey {
@@ -451,41 +427,8 @@ mod cache {
             self.port.hash(state);
         }
     }
-    pub(crate) trait OriginKeyLike {
-        fn origin_parts(&self) -> (&[u8], &[u8], u16);
-    }
-    impl OriginKeyLike for OriginKey {
-        #[inline(always)]
-        fn origin_parts(&self) -> (&[u8], &[u8], u16) {
-            (&self.scheme, &self.host, self.port)
-        }
-    }
-    impl OriginKeyLike for OriginKeyRef<'_> {
-        #[inline(always)]
-        fn origin_parts(&self) -> (&[u8], &[u8], u16) {
-            (self.scheme, self.host, self.port)
-        }
-    }
-    impl<'a> Borrow<dyn OriginKeyLike + 'a> for OriginKey {
-        #[inline(always)]
-        fn borrow(&self) -> &(dyn OriginKeyLike + 'a) {
-            self
-        }
-    }
-    impl_dyn_key_ord!(
-        OriginKeyLike,
-        |a: &dyn OriginKeyLike, b: &dyn OriginKeyLike| {
-            let (s1, h1, p1) = a.origin_parts();
-            let (s2, h2, p2) = b.origin_parts();
-            p1 == p2 && crate::eq_ascii_ci_fast(s1, s2) && crate::eq_ascii_ci_fast(h1, h2)
-        },
-        |a: &dyn OriginKeyLike, b: &dyn OriginKeyLike| {
-            let (s1, h1, p1) = a.origin_parts();
-            let (s2, h2, p2) = b.origin_parts();
-            cmp_ascii_lower(s1, s2).then_with(|| cmp_ascii_lower(h1, h2)).then_with(|| p1.cmp(&p2))
-        }
-    );
     /// Configuration for [`AltSvcCache`].
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct AltSvcCacheConfig {
         /// Maximum number of distinct origins cached concurrently (default `256`).
@@ -1029,6 +972,6 @@ mod cache {
     }
 }
 #[cfg(feature = "alloc")]
-pub(crate) use cache::{hash_origin_ref, OriginKeyLike};
+pub(crate) use cache::hash_origin_ref;
 #[cfg(feature = "alloc")]
 pub use cache::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};

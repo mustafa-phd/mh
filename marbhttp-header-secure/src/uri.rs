@@ -110,7 +110,7 @@ fn hex2_non_ctl(s: &[u8], i: usize) -> bool {
         }
     })
 }
-#[inline(always)]
+#[inline]
 fn parse_v4_oct_val<const LAST: bool>(s: &[u8], i: usize) -> Option<(u8, usize)> {
     let (l, d0) = (s.len(), s.get(i)?.wrapping_sub(b'0'));
     if d0 > 9 {
@@ -167,7 +167,7 @@ pub fn _fast_canonical_ipv4(s: &[u8]) -> bool {
 }
 /// Parses an optional numeric port starting at `v[i]` up to EOF (or `/` / `?` when `allow_tail` is true).
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn _parse_port_tail(v: &[u8], i: usize, allow_tail: bool) -> Option<(Option<u16>, usize)> {
     let rest = &v[i..];
     if allow_tail && rest.len() >= 5 && (rest[4] == b'/' || rest[4] == b'?') {
@@ -757,7 +757,7 @@ fn origin_target_long(s: &[u8]) -> bool {
 pub fn _origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
     len > 0 && off + len <= buf.len() && buf[off] == b'/' && origin_target_fast(buf, off, len)
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
     if len == 1 {
         return true;
@@ -1653,7 +1653,7 @@ impl EncodeSet {
 const fn is_encode_safe_const(b: u8, set: EncodeSet) -> bool {
     is_encode_safe_flags(b, crate::CHAR_FLAGS_CONST[b as usize], set)
 }
-#[inline(always)]
+#[inline]
 fn bad_encode_16(c: &[u8; 16], set: EncodeSet) -> [u8; 16] {
     match set {
         EncodeSet::Unreserved => {
@@ -2122,7 +2122,7 @@ struct ValidatedUri<'a> {
 }
 impl ValidatedUri<'_> {
     #[inline]
-    fn write_parts<S: ByteSink + ?Sized>(&self, s: &mut S) -> Result<(), UriBuildError> {
+    fn write_parts(&self, s: &mut dyn ByteSink) -> Result<(), UriBuildError> {
         if matches!(self.form, TargetForm::Asterisk) {
             s.try_push(b'*')?;
             return Ok(());
@@ -2827,22 +2827,18 @@ pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
         Some(first) => encode_percent_slow::<true, _>(input, EncodeSet::Unreserved, first, UriBuildError::InvalidControlByte, &mut crate::sink::DynSinkRef(out)),
     }
 }
-/// Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.
-///
-/// Rejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`].
-#[inline]
-pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
+#[inline(never)]
+fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
     if pairs.is_empty() {
         return Ok(0);
     }
     let mut total = 0usize;
     let mut all_safe = true;
     for (idx, &(k, v)) in pairs.iter().enumerate() {
-        if find_first_encode_unsafe(k, EncodeSet::Unreserved).is_some() || find_first_encode_unsafe(v, EncodeSet::Unreserved).is_some() {
-            all_safe = false;
-            break;
-        }
         total += usize::from(idx > 0) + k.len() + 1 + v.len();
+        if all_safe && (find_first_encode_unsafe(k, EncodeSet::Unreserved).is_some() || find_first_encode_unsafe(v, EncodeSet::Unreserved).is_some()) {
+            all_safe = false;
+        }
     }
     if all_safe {
         if !out.claim_is_zero_fill()
@@ -2878,13 +2874,20 @@ pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &
             Ok::<(), UriBuildError>(())
         });
     }
-    let est: usize = if out.is_unbounded() { pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum() } else { 0 };
-    crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), est, |st| {
+    let est = if out.is_unbounded() { total } else { 0 };
+    crate::sink::stage_atomic::<128, _>(out, est, |st| {
         for (idx, &(k, v)) in pairs.iter().enumerate() {
             write_query_entry_to((idx > 0).then_some(b'&'), k, Some(v), st)?;
         }
         Ok(())
     })
+}
+/// Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.
+///
+/// Rejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`].
+#[inline]
+pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
+    encode_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out))
 }
 /// Canonical zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].
 ///
