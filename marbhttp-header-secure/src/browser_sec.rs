@@ -24,6 +24,7 @@ macro_rules! def_browser_sec_header {
         (@parse_fetch_dest $s:ident) => {
             match ($s.len(), $s[0]) {
                 (4, b'f') if $s == b"font" => Ok(Self::Font),
+                (4, b'j') if $s == b"json" => Ok(Self::Json),
                 (4, b'x') if $s == b"xslt" => Ok(Self::Xslt),
                 (5, b'a') if $s == b"audio" => Ok(Self::Audio),
                 (5, b'e') if $s == b"embed" => Ok(Self::Embed),
@@ -40,6 +41,7 @@ macro_rules! def_browser_sec_header {
                 (6, b'w') if $s == b"worker" => Ok(Self::Worker),
                 (8, b'd') if $s == b"document" => Ok(Self::Document),
                 (8, b'm') if $s == b"manifest" => Ok(Self::Manifest),
+                (11, b'f') if $s == b"fencedframe" => Ok(Self::Fencedframe),
                 (12, b'a') if $s == b"audioworklet" => Ok(Self::Audioworklet),
                 (12, b'p') if $s == b"paintworklet" => Ok(Self::Paintworklet),
                 (12, b's') if $s == b"sharedworker" => Ok(Self::Sharedworker),
@@ -48,19 +50,67 @@ macro_rules! def_browser_sec_header {
             }
         };
         (@parse $s:ident, true, $($var:ident => $wire:literal),+) => {{ $(if $s.eq_ignore_ascii_case($wire) { return Ok(Self::$var); })+ Err(BrowserSecError::InvalidValue) }};
+        (@parse $s:ident, sfv_token, $($var:ident => $wire:literal),+) => {{
+            match $s {
+                $($wire => Ok(Self::$var),)+
+                _ => {
+                    let item = sfv::parse_item($s).map_err(|_| BrowserSecError::InvalidValue)?;
+                    match item.bare {
+                        sfv::BareItem::Token(tok) => match tok {
+                            $($wire => Ok(Self::$var),)+
+                            _ => Err(BrowserSecError::InvalidValue),
+                        },
+                        _ => Err(BrowserSecError::InvalidValue),
+                    }
+                }
+            }
+        }};
+        (@parse $s:ident, xcto, $($var:ident => $wire:literal),+) => {{
+            if $s.eq_ignore_ascii_case(b"nosniff") {
+                Ok(Self::NoSniff)
+            } else {
+                let comma = crate::find_byte_from($s, 0, b',');
+                ensure!(comma < $s.len() && crate::value_control_free($s), BrowserSecError::InvalidValue);
+                let first = trim_ows(&$s[..comma]);
+                ensure!(first.eq_ignore_ascii_case(b"nosniff"), BrowserSecError::InvalidValue);
+                Ok(Self::NoSniff)
+            }
+        }};
         (@parse $s:ident, referrer, $($var:ident => $wire:literal),+) => {{
-            let c = match ($s.len(), $s[0] | 0x20) {
-                (6, _) => Some(Self::Origin),
-                (10, _) => Some(Self::UnsafeUrl),
-                (11, b'n') => Some(Self::NoReferrer),
-                (11, b's') => Some(Self::SameOrigin),
-                (13, _) => Some(Self::StrictOrigin),
-                (24, _) => Some(Self::OriginWhenCrossOrigin),
-                (26, _) => Some(Self::NoReferrerWhenDowngrade),
-                (31, _) => Some(Self::StrictOriginWhenCrossOrigin),
-                _ => None,
-            };
-            c.filter(|v| $s.eq_ignore_ascii_case(v.as_bytes())).ok_or(BrowserSecError::InvalidValue)
+            #[inline]
+            fn match_tok(tok: &[u8]) -> Option<ReferrerPolicy> {
+                let c = match (tok.len(), tok[0] | 0x20) {
+                    (6, _) => Some(ReferrerPolicy::Origin),
+                    (10, _) => Some(ReferrerPolicy::UnsafeUrl),
+                    (11, b'n') => Some(ReferrerPolicy::NoReferrer),
+                    (11, b's') => Some(ReferrerPolicy::SameOrigin),
+                    (13, _) => Some(ReferrerPolicy::StrictOrigin),
+                    (24, _) => Some(ReferrerPolicy::OriginWhenCrossOrigin),
+                    (26, _) => Some(ReferrerPolicy::NoReferrerWhenDowngrade),
+                    (31, _) => Some(ReferrerPolicy::StrictOriginWhenCrossOrigin),
+                    _ => None,
+                };
+                c.filter(|v| tok.eq_ignore_ascii_case(v.as_bytes()))
+            }
+            if let Some(p) = match_tok($s) {
+                Ok(p)
+            } else if !$s.contains(&b',') {
+                Err(BrowserSecError::InvalidValue)
+            } else {
+                let mut last = None;
+                for part in $s.split(|&b| b == b',') {
+                    let tok = trim_ows(part);
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    if let Some(p) = match_tok(tok) {
+                        last = Some(p);
+                    } else {
+                        ensure!(crate::is_tchar(tok), BrowserSecError::InvalidValue);
+                    }
+                }
+                last.ok_or(BrowserSecError::InvalidValue)
+            }
         }};
         (@parse $s:ident, cross_domain, $($var:ident => $wire:literal),+) => {{
             let c = match $s.len() {
@@ -113,29 +163,65 @@ def_browser_sec_header! { /// W3C Fetch Metadata `Sec-Fetch-Dest` request header
 pub enum SecFetchDest (b"sec-fetch-dest", fetch_dest) {
     Audio => (b"audio", "`audio`"), Audioworklet => (b"audioworklet", "`audioworklet`"),
     Document => (b"document", "`document`"), Embed => (b"embed", "`embed`"),
-    Empty => (b"empty", "`empty`"), Font => (b"font", "`font`"), Frame => (b"frame", "`frame`"),
+    Empty => (b"empty", "`empty`"), Fencedframe => (b"fencedframe", "`fencedframe`"),
+    Font => (b"font", "`font`"), Frame => (b"frame", "`frame`"),
     Iframe => (b"iframe", "`iframe`"), Image => (b"image", "`image`"),
-    Manifest => (b"manifest", "`manifest`"), Object => (b"object", "`object`"),
-    Paintworklet => (b"paintworklet", "`paintworklet`"), Report => (b"report", "`report`"),
-    Script => (b"script", "`script`"), Serviceworker => (b"serviceworker", "`serviceworker`"),
-    Sharedworker => (b"sharedworker", "`sharedworker`"), Style => (b"style", "`style`"),
-    Track => (b"track", "`track`"), Video => (b"video", "`video`"),
-    Worker => (b"worker", "`worker`"), Xslt => (b"xslt", "`xslt`"),
+    Json => (b"json", "`json`"), Manifest => (b"manifest", "`manifest`"),
+    Object => (b"object", "`object`"), Paintworklet => (b"paintworklet", "`paintworklet`"),
+    Report => (b"report", "`report`"), Script => (b"script", "`script`"),
+    Serviceworker => (b"serviceworker", "`serviceworker`"), Sharedworker => (b"sharedworker", "`sharedworker`"),
+    Style => (b"style", "`style`"), Track => (b"track", "`track`"),
+    Video => (b"video", "`video`"), Worker => (b"worker", "`worker`"),
+    Xslt => (b"xslt", "`xslt`"),
 } }
 def_browser_sec_header! { /// W3C Fetch Metadata `Sec-Fetch-User` request header value (`?1`).
 pub enum SecFetchUser (b"sec-fetch-user", false) { UserActivated => (b"?1", "`?1` (request triggered by user activation)") } }
-def_browser_sec_header! { /// HTML `Cross-Origin-Opener-Policy` response header value.
-pub enum CrossOriginOpenerPolicy (b"cross-origin-opener-policy", false) {
+def_browser_sec_header! { /// HTML `Cross-Origin-Opener-Policy` response header value (RFC 9651 Structured Field Item).
+pub enum CrossOriginOpenerPolicy (b"cross-origin-opener-policy", sfv_token) {
     UnsafeNone => (b"unsafe-none", "`unsafe-none`"),
     SameOriginAllowPopups => (b"same-origin-allow-popups", "`same-origin-allow-popups`"),
-    SameOrigin => (b"same-origin", "`same-origin`")
+    SameOrigin => (b"same-origin", "`same-origin`"),
+    NoopenerAllowPopups => (b"noopener-allow-popups", "`noopener-allow-popups`"),
 } }
-def_browser_sec_header! { /// HTML `Cross-Origin-Embedder-Policy` response header value.
-pub enum CrossOriginEmbedderPolicy (b"cross-origin-embedder-policy", false) {
+impl CrossOriginOpenerPolicy {
+    /// Parses a `Cross-Origin-Opener-Policy` RFC 9651 Structured Field Item, returning both the policy and its zero-copy [`sfv::Params`] (e.g. `; report-to="..."`).
+    #[inline]
+    pub fn parse_with_params(input: &[u8]) -> Result<(Self, sfv::Params<'_>), BrowserSecError> {
+        let s = trim_ows(input);
+        ensure!(!s.is_empty(), BrowserSecError::Empty);
+        let item = sfv::parse_item(s).map_err(|_| BrowserSecError::InvalidValue)?;
+        let policy = match item.bare {
+            sfv::BareItem::Token(b"unsafe-none") => Self::UnsafeNone,
+            sfv::BareItem::Token(b"same-origin-allow-popups") => Self::SameOriginAllowPopups,
+            sfv::BareItem::Token(b"same-origin") => Self::SameOrigin,
+            sfv::BareItem::Token(b"noopener-allow-popups") => Self::NoopenerAllowPopups,
+            _ => return Err(BrowserSecError::InvalidValue),
+        };
+        Ok((policy, item.params))
+    }
+}
+def_browser_sec_header! { /// HTML `Cross-Origin-Embedder-Policy` response header value (RFC 9651 Structured Field Item).
+pub enum CrossOriginEmbedderPolicy (b"cross-origin-embedder-policy", sfv_token) {
     UnsafeNone => (b"unsafe-none", "`unsafe-none`"),
     RequireCorp => (b"require-corp", "`require-corp`"),
     Credentialless => (b"credentialless", "`credentialless`")
 } }
+impl CrossOriginEmbedderPolicy {
+    /// Parses a `Cross-Origin-Embedder-Policy` RFC 9651 Structured Field Item, returning both the policy and its zero-copy [`sfv::Params`] (e.g. `; report-to="..."`).
+    #[inline]
+    pub fn parse_with_params(input: &[u8]) -> Result<(Self, sfv::Params<'_>), BrowserSecError> {
+        let s = trim_ows(input);
+        ensure!(!s.is_empty(), BrowserSecError::Empty);
+        let item = sfv::parse_item(s).map_err(|_| BrowserSecError::InvalidValue)?;
+        let policy = match item.bare {
+            sfv::BareItem::Token(b"unsafe-none") => Self::UnsafeNone,
+            sfv::BareItem::Token(b"require-corp") => Self::RequireCorp,
+            sfv::BareItem::Token(b"credentialless") => Self::Credentialless,
+            _ => return Err(BrowserSecError::InvalidValue),
+        };
+        Ok((policy, item.params))
+    }
+}
 def_browser_sec_header! { /// Fetch `Cross-Origin-Resource-Policy` response header value.
 pub enum CrossOriginResourcePolicy (b"cross-origin-resource-policy", false) {
     SameSite => (b"same-site", "`same-site`"),
@@ -143,7 +229,7 @@ pub enum CrossOriginResourcePolicy (b"cross-origin-resource-policy", false) {
     CrossOrigin => (b"cross-origin", "`cross-origin`")
 } }
 def_browser_sec_header! { /// Fetch `X-Content-Type-Options` response header value (`nosniff`).
-pub enum XContentTypeOptions (b"x-content-type-options", true) { NoSniff => (b"nosniff", "`nosniff`") } }
+pub enum XContentTypeOptions (b"x-content-type-options", xcto) { NoSniff => (b"nosniff", "`nosniff`") } }
 def_browser_sec_header! { /// RFC 7034 / HTML `X-Frame-Options` response header value.
 pub enum XFrameOptions (b"x-frame-options", true) { Deny => (b"deny", "`deny`"), SameOrigin => (b"sameorigin", "`sameorigin`") } }
 def_browser_sec_header! { /// W3C Referrer Policy `Referrer-Policy` response header value.
@@ -219,7 +305,8 @@ impl ClearSiteData {
     }
     /// Parses a comma-separated `Clear-Site-Data` header value in a single pass.
     ///
-    /// Rejects empty values, unquoted tokens, unknown directives, trailing commas, and control bytes.
+    /// Ignores valid unknown quoted directives (such as `"prefetchCache"` or `"prerenderCache"`) per W3C Clear Site Data §3.1,
+    /// while rejecting empty values, unquoted or malformed quoted tokens, trailing/leading commas, control bytes, and headers with no recognized directives.
     pub fn parse(input: &[u8]) -> Result<Self, BrowserSecError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), BrowserSecError::Empty);
@@ -231,18 +318,28 @@ impl ClearSiteData {
             let bit = match inner.len() {
                 1 if inner == b"*" => Self::ALL.0,
                 5 if inner == b"cache" => Self::CACHE.0,
-                7 => match inner[0] {
-                    b'c' if inner == b"cookies" => Self::COOKIES.0,
-                    b's' if inner == b"storage" => Self::STORAGE.0,
-                    _ => return Err(BrowserSecError::InvalidValue),
-                },
+                7 if inner == b"cookies" => Self::COOKIES.0,
+                7 if inner == b"storage" => Self::STORAGE.0,
                 11 if inner == b"clientHints" => Self::CLIENT_HINTS.0,
                 17 if inner == b"executionContexts" => Self::EXECUTION_CONTEXTS.0,
-                _ => return Err(BrowserSecError::InvalidValue),
+                _ => {
+                    let mut i = 0usize;
+                    while i < inner.len() {
+                        let b = inner[i];
+                        if b == b'\\' {
+                            ensure!(matches!(inner.get(i + 1), Some(b'\\' | b'"')), BrowserSecError::InvalidValue);
+                            i += 2;
+                        } else {
+                            ensure!((0x20..=0x7e).contains(&b) && b != b'"', BrowserSecError::InvalidValue);
+                            i += 1;
+                        }
+                    }
+                    0
+                }
             };
             mask |= bit;
         }
-        ensure!(mask != 0, BrowserSecError::Empty);
+        ensure!(mask != 0, BrowserSecError::InvalidValue);
         Ok(Self(mask))
     }
     #[inline]
@@ -319,8 +416,9 @@ impl<'a> PermissionsPolicy<'a> {
     /// Validates and wraps a `Permissions-Policy` header value in a single pass using [`crate::sfv::parse_dict`].
     ///
     /// Each dictionary member must be either wildcard `*` or a parenthesized inner list whose items are
-    /// `self`, `*`, or a valid RFC 6454 origin string (e.g. `"https://example.com"`). Rejects empty values,
-    /// non-inner-list items (other than `*`), unexpected parameters, invalid origins, and control bytes.
+    /// `self`, `*`, or a valid RFC 6454 origin string (e.g. `"https://example.com"`). Valid RFC 9651 SFV
+    /// parameters on dictionary members and inner-list items are accepted per W3C Permissions Policy §6.
+    /// Rejects empty values, non-inner-list items (other than `*`), invalid origins, malformed SFV parameters, and control bytes.
     pub fn parse(input: &'a [u8]) -> Result<Self, BrowserSecError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), BrowserSecError::Empty);
@@ -329,12 +427,10 @@ impl<'a> PermissionsPolicy<'a> {
             let (_key, member) = entry.map_err(|_| BrowserSecError::InvalidValue)?;
             match member {
                 sfv::ListMember::Item(it) => {
-                    ensure!(it.params.is_empty() && matches!(it.bare, sfv::BareItem::Token(b"*")), BrowserSecError::InvalidValue);
+                    ensure!(matches!(it.bare, sfv::BareItem::Token(b"*")), BrowserSecError::InvalidValue);
                 }
                 sfv::ListMember::InnerList(il) => {
-                    ensure!(il.params.is_empty(), BrowserSecError::InvalidValue);
                     for it in il.iter() {
-                        ensure!(it.params.is_empty(), BrowserSecError::InvalidValue);
                         match it.bare {
                             sfv::BareItem::Token(b"self" | b"*") => {}
                             sfv::BareItem::String(orig) => ensure!(is_valid_permissions_origin(orig), BrowserSecError::InvalidValue),

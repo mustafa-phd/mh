@@ -715,7 +715,16 @@ fn permissions_policy_parse_builder_and_errors() {
     // Undersized sink returns SinkOverflow.
     assert_enc_err(8, SinkOverflow, |s| pp.encode(s));
 
-    // Reject empty, non-inner-list items (other than `*`), invalid origins, parameters, and CTLs.
+    // Valid RFC 9651 SFV extension parameters on members and inner-list items are accepted per W3C Permissions Policy §6.
+    for ok_with_params in
+        [b"geolocation=(self);k=1".as_slice(), b"geolocation=(self;k=1)", b"fullscreen=*;report-to=\"default\"", b"camera=();report-to=\"cam\", geolocation=(self;foo=bar \"https://maps.example.com\";baz=?1);ext=\"v1\""]
+    {
+        let parsed = PermissionsPolicy::parse(ok_with_params).unwrap();
+        assert_eq!(parsed.as_bytes(), ok_with_params);
+        assert_eq!(enc_with(256, |s| parsed.encode(s)), ok_with_params);
+    }
+
+    // Reject empty, non-inner-list items (other than `*`), invalid origins, malformed SFV parameters, and CTLs.
     assert_eq!(PermissionsPolicy::parse(b""), Err(BrowserSecError::Empty));
     assert_eq!(PermissionsPolicy::parse(b"  "), Err(BrowserSecError::Empty));
     for bad in [
@@ -728,8 +737,9 @@ fn permissions_policy_parse_builder_and_errors() {
         b"geolocation=(\"https://example.com/path\")",
         b"geolocation=(foo)",
         b"geolocation=(123)",
-        b"geolocation=(self);k=1",
-        b"geolocation=(self;k=1)",
+        b"geolocation=(self);BAD=1",
+        b"geolocation=(self;k=\"unclosed)",
+        b"fullscreen=*;report-to=\"a\r\nb\"",
         b"geolocation=*\r\n",
         b"BAD_KEY=()",
     ] {
@@ -908,17 +918,19 @@ fn browser_sec_o1_token_dispatch_and_staged_encoders() {
     use marbhttp_header_secure::server_timing::{encode_server_timing, ServerTimingError, ServerTimingMetric};
     use marbhttp_header_secure::{ByteSink, SliceSink};
 
-    // All 21 SecFetchDest variants + same-(len, first_byte) negatives
+    // All 23 SecFetchDest variants + same-(len, first_byte) negatives
     let all_dests: &[(&[u8], SecFetchDest)] = &[
         (b"audio", SecFetchDest::Audio),
         (b"audioworklet", SecFetchDest::Audioworklet),
         (b"document", SecFetchDest::Document),
         (b"embed", SecFetchDest::Embed),
         (b"empty", SecFetchDest::Empty),
+        (b"fencedframe", SecFetchDest::Fencedframe),
         (b"font", SecFetchDest::Font),
         (b"frame", SecFetchDest::Frame),
         (b"iframe", SecFetchDest::Iframe),
         (b"image", SecFetchDest::Image),
+        (b"json", SecFetchDest::Json),
         (b"manifest", SecFetchDest::Manifest),
         (b"object", SecFetchDest::Object),
         (b"paintworklet", SecFetchDest::Paintworklet),
@@ -936,7 +948,7 @@ fn browser_sec_o1_token_dispatch_and_staged_encoders() {
         assert_eq!(SecFetchDest::parse(wire), Ok(expected));
         assert_eq!(expected.as_bytes(), wire);
     }
-    for bad in [b"emxxx".as_slice(), b"audi0", b"font1", b"serviceworkeX", b"AUDIO", b"x"] {
+    for bad in [b"emxxx".as_slice(), b"audi0", b"font1", b"jsoX", b"JSON", b"fencedframX", b"FENCEDFRAME", b"serviceworkeX", b"AUDIO", b"x"] {
         assert_eq!(SecFetchDest::parse(bad), Err(BrowserSecError::InvalidValue));
     }
     assert_eq!(SecFetchSite::parse(b"same-origin"), Ok(SecFetchSite::SameOrigin));
@@ -1054,4 +1066,125 @@ fn cors_vary_mask_all_16_combinations() {
             assert_eq!(headers.get(b"vary"), Some(expected.as_slice()), "mask={mask}");
         }
     }
+}
+
+#[test]
+fn browser_sec_w3c_whatwg_rfc9651_conformance_and_adversarial() {
+    use marbhttp_header_secure::browser_sec::{ClearSiteData, PermissionsPolicy};
+    use marbhttp_header_secure::sfv::BareItem;
+
+    // 1. Referrer-Policy (W3C Referrer Policy §8.1): comma-separated fallback lists, last recognized wins, unknown tokens ignored.
+    for &(raw, expected) in &[
+        (b"no-referrer, strict-origin-when-cross-origin".as_slice(), ReferrerPolicy::StrictOriginWhenCrossOrigin),
+        (b"strict-origin-when-cross-origin, unknown-future-policy", ReferrerPolicy::StrictOriginWhenCrossOrigin),
+        (b"unknown-a, origin, unknown-b", ReferrerPolicy::Origin),
+        (b"NO-REFERRER, Same-Origin", ReferrerPolicy::SameOrigin),
+        (b"no-referrer, , origin, ", ReferrerPolicy::Origin),
+        (b", no-referrer", ReferrerPolicy::NoReferrer),
+        (b"unsafe-url, no-referrer-when-downgrade, strict-origin, origin-when-cross-origin", ReferrerPolicy::OriginWhenCrossOrigin),
+    ] {
+        assert_eq!(ReferrerPolicy::parse(raw), Ok(expected), "referrer ok={raw:?}");
+    }
+    assert_eq!(ReferrerPolicy::parse(b""), Err(BrowserSecError::Empty));
+    assert_eq!(ReferrerPolicy::parse(b" \t "), Err(BrowserSecError::Empty));
+    for bad in [
+        b"unknown-only".as_slice(),
+        b"unknown-a, unknown-b",
+        b",",
+        b" , , ",
+        b"no-referrer, bad token",
+        b"no-referrer, \"origin\"",
+        b"no-referrer;foo=bar",
+        b"no-referrer, origin;foo=bar",
+        b"no-referrer, foo\r\n",
+        b"no-referrer, \x00",
+    ] {
+        assert_eq!(ReferrerPolicy::parse(bad), Err(BrowserSecError::InvalidValue), "referrer bad={bad:?}");
+    }
+
+    // 2. COOP & COEP (HTML / RFC 9651 SFV Item): accept valid parameters (e.g. report-to) and COOP noopener-allow-popups.
+    for &(raw, expected, report_to) in &[
+        (b"noopener-allow-popups".as_slice(), CrossOriginOpenerPolicy::NoopenerAllowPopups, None),
+        (b"same-origin; report-to=\"coop-endpoint\"", CrossOriginOpenerPolicy::SameOrigin, Some(b"coop-endpoint".as_slice())),
+        (b"same-origin-allow-popups; report-to=\"default\"; extra=1", CrossOriginOpenerPolicy::SameOriginAllowPopups, Some(b"default")),
+        (b"noopener-allow-popups; report-to=\"nap\"", CrossOriginOpenerPolicy::NoopenerAllowPopups, Some(b"nap")),
+        (b"unsafe-none; flag", CrossOriginOpenerPolicy::UnsafeNone, None),
+    ] {
+        assert_eq!(CrossOriginOpenerPolicy::parse(raw), Ok(expected), "coop ok={raw:?}");
+        let (pol, params) = CrossOriginOpenerPolicy::parse_with_params(raw).unwrap();
+        assert_eq!(pol, expected);
+        assert_eq!(params.get(b"report-to"), report_to.map(BareItem::String));
+    }
+    assert_eq!(enc_with(32, |s| CrossOriginOpenerPolicy::NoopenerAllowPopups.encode(s)), b"noopener-allow-popups");
+    assert_eq!(CrossOriginOpenerPolicy::parse_with_params(b"  "), Err(BrowserSecError::Empty));
+    for bad in [
+        b"SAME-ORIGIN".as_slice(),
+        b"\"same-origin\"",
+        b"same-origin; BAD_KEY=1",
+        b"same-origin; report-to=\"unclosed",
+        b"same-origin; report-to=\"a\r\nb\"",
+        b"same-origin, unsafe-none",
+        b"same-origin; ",
+        b"unknown-coop; report-to=\"x\"",
+    ] {
+        assert_eq!(CrossOriginOpenerPolicy::parse(bad), Err(BrowserSecError::InvalidValue), "coop bad={bad:?}");
+        assert_eq!(CrossOriginOpenerPolicy::parse_with_params(bad), Err(BrowserSecError::InvalidValue), "coop_p bad={bad:?}");
+    }
+
+    for &(raw, expected, report_to) in &[
+        (b"require-corp; report-to=\"coep-endpoint\"".as_slice(), CrossOriginEmbedderPolicy::RequireCorp, Some(b"coep-endpoint".as_slice())),
+        (b"credentialless; report-to=\"default\"", CrossOriginEmbedderPolicy::Credentialless, Some(b"default")),
+        (b"unsafe-none; report-to=\"none\"; k=?1", CrossOriginEmbedderPolicy::UnsafeNone, Some(b"none")),
+    ] {
+        assert_eq!(CrossOriginEmbedderPolicy::parse(raw), Ok(expected), "coep ok={raw:?}");
+        let (pol, params) = CrossOriginEmbedderPolicy::parse_with_params(raw).unwrap();
+        assert_eq!(pol, expected);
+        assert_eq!(params.get(b"report-to"), report_to.map(BareItem::String));
+    }
+    assert_eq!(CrossOriginEmbedderPolicy::parse_with_params(b""), Err(BrowserSecError::Empty));
+    for bad in [b"REQUIRE-CORP".as_slice(), b"\"require-corp\"", b"require-corp; BAD=1", b"require-corp; report-to=\"a\n\"", b"require-corp, credentialless", b"unknown; report-to=\"x\""] {
+        assert_eq!(CrossOriginEmbedderPolicy::parse(bad), Err(BrowserSecError::InvalidValue), "coep bad={bad:?}");
+        assert_eq!(CrossOriginEmbedderPolicy::parse_with_params(bad), Err(BrowserSecError::InvalidValue), "coep_p bad={bad:?}");
+    }
+
+    // 3. Clear-Site-Data (W3C Clear Site Data §3.1): ignore valid unknown quoted directives, reject malformed/control/unquoted.
+    assert_eq!(ClearSiteData::parse(b"\"cache\", \"prefetchCache\""), Ok(ClearSiteData::CACHE));
+    assert_eq!(ClearSiteData::parse(b"\"prefetchCache\", \"cookies\", \"prerenderCache\", \"clientHints\""), Ok(ClearSiteData::COOKIES | ClearSiteData::CLIENT_HINTS));
+    assert_eq!(ClearSiteData::parse(b"\"*\", \"prefetchCache\""), Ok(ClearSiteData::ALL));
+    assert_eq!(ClearSiteData::parse(b"\"storage\", \"ext\\\\\\\"val\""), Ok(ClearSiteData::STORAGE));
+    for bad in [
+        b"\"prefetchCache\"".as_slice(),
+        b"\"cache\", unquoted",
+        b"\"cache\", \"\"",
+        b"\"cache\", \"bad\"quote\"",
+        b"\"cache\", \"bad\\x\"",
+        b"\"cache\", \"trailing\\\"",
+        b"\"cache\", \"ctl\r\n\"",
+        b"\"cache\", \"ctl\x00\"",
+        b"\"cache\", \"del\x7f\"",
+        b"\"cache\", \"nonascii\x80\"",
+    ] {
+        assert_eq!(ClearSiteData::parse(bad), Err(BrowserSecError::InvalidValue), "csd bad={bad:?}");
+    }
+
+    // 4. X-Content-Type-Options (WHATWG Fetch): first comma-separated token case-insensitive `nosniff`.
+    for ok in [b"nosniff".as_slice(), b"NOSNIFF", b"nosniff, nosniff", b"nosniff, foo", b"  NoSniff , bar, baz", b"nosniff,"] {
+        assert_eq!(XContentTypeOptions::parse(ok), Ok(XContentTypeOptions::NoSniff), "xcto ok={ok:?}");
+    }
+    assert_eq!(XContentTypeOptions::parse(b""), Err(BrowserSecError::Empty));
+    for bad in [b"foo, nosniff".as_slice(), b", nosniff", b"nosniff\r\n", b"nosniff, foo\r\n", b"nosniff, \x00", b"nosniff;foo=1", b"sniff"] {
+        assert_eq!(XContentTypeOptions::parse(bad), Err(BrowserSecError::InvalidValue), "xcto bad={bad:?}");
+    }
+
+    // 5. Sec-Fetch-Dest (W3C Fetch Metadata): fencedframe and json.
+    assert_eq!(SecFetchDest::parse(b"fencedframe"), Ok(SecFetchDest::Fencedframe));
+    assert_eq!(SecFetchDest::parse(b"json"), Ok(SecFetchDest::Json));
+    assert_eq!(enc_with(16, |s| SecFetchDest::Fencedframe.encode(s)), b"fencedframe");
+    assert_eq!(enc_with(16, |s| SecFetchDest::Json.encode(s)), b"json");
+    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Fencedframe), true), FetchMetadataDecision::Allow);
+    assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Cors), Some(SecFetchDest::Json), true), FetchMetadataDecision::Reject);
+
+    // 6. Permissions-Policy (W3C Permissions Policy §6): accept valid SFV params on members and inner-list items.
+    let pp = PermissionsPolicy::parse(b"fullscreen=*;report-to=\"fs\", geolocation=(self;k=1 \"https://example.com\";v=\"a\");report-to=\"geo\"").unwrap();
+    assert_eq!(pp.iter().count(), 2);
 }
