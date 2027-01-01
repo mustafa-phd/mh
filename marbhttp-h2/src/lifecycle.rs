@@ -517,9 +517,15 @@ impl H2Connection {
             self.conn_recv_window += increment as i32;
             self.cold_mut().active_conn_recv_window = cur_active + increment;
         }
+        let prev_window = self.config.initial_connection_window_size;
         self.config.initial_connection_window_size = clamped;
-        if self.config.window_update_threshold > 0 {
-            self.config.window_update_threshold = (clamped / 2).max(1);
+        let prev_thresh = self.config.window_update_threshold;
+        if prev_thresh > 0 {
+            if prev_thresh == 32_768 || prev_thresh == (prev_window / 2).max(1) {
+                self.config.window_update_threshold = (clamped / 2).max(1);
+            } else if prev_thresh > clamped {
+                self.config.window_update_threshold = clamped;
+            }
         }
     }
     /// Resizes the connection receive-window target at runtime (`65_535..=2^31 - 1`), emitting a `WINDOW_UPDATE` if increased.
@@ -716,5 +722,21 @@ impl H2Connection {
         self.record_reset(stream_id, true);
         self.commit_conn_window_release(conn_plan);
         Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{H2Config, H2Connection};
+    use alloc::vec::Vec;
+
+    #[test]
+    fn custom_window_update_threshold_is_preserved_across_resize() {
+        let mut conn = H2Connection::new(H2Config::new().with_window_update_threshold(4096));
+        let mut wire = Vec::new();
+        conn.set_conn_recv_window_target(262_144, &mut wire).unwrap();
+        assert_eq!(conn.config().window_update_threshold, 4096);
+        conn.set_conn_recv_window_target(65_535, &mut wire).unwrap();
+        assert_eq!(conn.config().window_update_threshold, 4096);
     }
 }

@@ -1487,8 +1487,8 @@ pub use qpack::*;
 pub use quic::*;
 #[cfg(feature = "quinn")]
 pub use quinn_async::{
-    QuinnH3BidiStream, QuinnH3Capsule, QuinnH3Connection, QuinnH3Error, QuinnH3RecvStream, QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame, QuinnH3UniStream,
-    QuinnH3WebTransportBidiRecvStream, QuinnH3WebTransportBidiSendStream, QuinnH3WebTransportBidiStream, QuinnH3WebTransportUniSendStream, QuinnH3WebTransportUniStream,
+    QuinnH3BidiStream, QuinnH3Capsule, QuinnH3Connection, QuinnH3Error, QuinnH3MasqueTunnel, QuinnH3RecvStream, QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame, QuinnH3UniStream,
+    QuinnH3WebTransportBidiRecvStream, QuinnH3WebTransportBidiSendStream, QuinnH3WebTransportBidiStream, QuinnH3WebTransportUniSendStream, QuinnH3WebTransportUniStream, ZeroRttSettingsCache,
 };
 #[cfg(feature = "tokio-quiche")]
 pub use transport::TokioQuicheTransport;

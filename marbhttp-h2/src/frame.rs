@@ -737,7 +737,7 @@ pub fn decode_frames_batch<'a>(buf: &'a [u8], max_frame_size: u32, mut on_frame:
     Ok((count, pos))
 }
 
-static ZERO_PAD: [u8; 255] = [0u8; 255];
+static ZERO_PAD: marbhttp_header_secure::Aligned64<[u8; 255]> = marbhttp_header_secure::Aligned64([0u8; 255]);
 
 /// Zero-copy vectored representation of an encoded HTTP/2 frame (`DATA`, `HEADERS`, or `CONTINUATION`).
 ///
@@ -801,6 +801,40 @@ impl<'a> FrameSegments<'a> {
     pub fn encode_continuation(stream_id: u32, end_headers: bool, header_block: &'a [u8]) -> Result<Self, H2Error> {
         check_sid!(stream_id);
         Self::build(FrameType::Continuation, flag_if!(end_headers, FrameFlags::END_HEADERS), stream_id, &[], header_block, 0)
+    }
+
+    /// Encodes a `WINDOW_UPDATE` control frame inline on the stack as zero-copy [`FrameSegments`].
+    #[inline]
+    pub fn encode_window_update(stream_id: u32, increment: u32) -> Result<Self, H2Error> {
+        ensure!(stream_id <= 0x7FFF_FFFF && increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::ProtocolError);
+        Self::build(FrameType::WindowUpdate, 0, stream_id, &(increment & 0x7FFF_FFFF).to_be_bytes(), &[], 0)
+    }
+
+    /// Encodes a `PING` control frame (or `PING ACK`) inline on the stack as zero-copy [`FrameSegments`].
+    #[inline]
+    pub fn encode_ping(opaque_data: [u8; 8], ack: bool) -> Self {
+        let mut header_and_prefix = [0u8; 18];
+        header_and_prefix[2] = 8;
+        header_and_prefix[3] = FrameType::Ping.as_u8();
+        header_and_prefix[4] = flag_if!(ack, FrameFlags::ACK);
+        header_and_prefix[9..17].copy_from_slice(&opaque_data);
+        Self { header_and_prefix, header_len: 17, payload: &[], pad_len: 0 }
+    }
+
+    /// Encodes an `RST_STREAM` control frame inline on the stack as zero-copy [`FrameSegments`].
+    #[inline]
+    pub fn encode_rst_stream(stream_id: u32, error_code: ErrorCode) -> Result<Self, H2Error> {
+        check_sid!(stream_id);
+        Self::build(FrameType::RstStream, 0, stream_id, &error_code.as_u32().to_be_bytes(), &[], 0)
+    }
+
+    /// Encodes an empty `SETTINGS ACK` control frame inline on the stack as zero-copy [`FrameSegments`].
+    #[inline]
+    pub const fn encode_settings_ack() -> Self {
+        let mut header_and_prefix = [0u8; 18];
+        header_and_prefix[3] = FrameType::Settings.as_u8();
+        header_and_prefix[4] = FrameFlags::ACK;
+        Self { header_and_prefix, header_len: 9, payload: &[], pad_len: 0 }
     }
 
     pub_getters! {
@@ -871,15 +905,16 @@ impl<'a> FrameSegments<'a> {
         }
     }
 
-    /// Writes all frames in `batch` to `writer` using coalesced [`std::io::Write::write_vectored`] calls (up to 64 `IoSlice`s per syscall), handling partial writes and `Interrupted`.
+    /// Writes all frames in `batch` to `writer` using coalesced [`std::io::Write::write_vectored`] calls (up to 256 `IoSlice`s per syscall), handling partial writes and `Interrupted` in a single pass without re-zeroing the slice array on each iteration.
     #[cfg(feature = "std")]
     pub fn write_batch_vectored_all<W: std::io::Write + ?Sized>(batch: &[Self], writer: &mut W) -> std::io::Result<usize> {
-        const MAX_IOV: usize = 64;
-        let total = Self::batch_wire_len(batch);
+        const MAX_IOV: usize = 256;
+        let mut io_buf = [std::io::IoSlice::new(&[]); MAX_IOV];
+        let mut total_written = 0usize;
         let (mut fi, mut si, mut off) = (0usize, 0usize, 0usize);
         while fi < batch.len() {
-            let mut io_buf = [std::io::IoSlice::new(&[]); MAX_IOV];
             let mut n_io = 0usize;
+            let mut chunk_bytes = 0usize;
             let (mut cfi, mut csi, mut coff) = (fi, si, off);
             while cfi < batch.len() && n_io < MAX_IOV {
                 let (slices, count) = batch[cfi].as_slices();
@@ -888,6 +923,7 @@ impl<'a> FrameSegments<'a> {
                     if !part.is_empty() {
                         io_buf[n_io] = std::io::IoSlice::new(part);
                         n_io += 1;
+                        chunk_bytes += part.len();
                     }
                     csi += 1;
                     coff = 0;
@@ -903,6 +939,11 @@ impl<'a> FrameSegments<'a> {
             match writer.write_vectored(&io_buf[..n_io]) {
                 Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole vectored HTTP/2 frame batch")),
                 Ok(mut written) => {
+                    total_written += written;
+                    if written == chunk_bytes {
+                        (fi, si, off) = (cfi, csi, coff);
+                        continue;
+                    }
                     while written > 0 && fi < batch.len() {
                         let (slices, count) = batch[fi].as_slices();
                         while written > 0 && si < count {
@@ -926,7 +967,7 @@ impl<'a> FrameSegments<'a> {
                 Err(e) => return Err(e),
             }
         }
-        Ok(total)
+        Ok(total_written)
     }
 
     /// Writes all segments to `writer` using [`std::io::Write::write_vectored`], handling partial writes and `Interrupted`.
@@ -1009,3 +1050,47 @@ marbhttp_header_secure::define_capsule_reader!(
     map_capsule_err,
     Capsule::from_raw
 );
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn frame_segments_control_constructors_match_encode_frame() {
+        let mut flat = Vec::new();
+        let mut segs = Vec::new();
+        encode_frame(&Frame::WindowUpdate { stream_id: 1, increment: 4096 }, &mut flat).unwrap();
+        FrameSegments::encode_window_update(1, 4096).unwrap().for_each_slice(|s| segs.extend_from_slice(s));
+        assert_eq!(segs, flat);
+
+        flat.clear();
+        segs.clear();
+        encode_frame(&Frame::Ping { opaque_data: *b"12345678", ack: true }, &mut flat).unwrap();
+        FrameSegments::encode_ping(*b"12345678", true).for_each_slice(|s| segs.extend_from_slice(s));
+        assert_eq!(segs, flat);
+
+        flat.clear();
+        segs.clear();
+        encode_frame(&Frame::RstStream { stream_id: 3, error_code: ErrorCode::Cancel }, &mut flat).unwrap();
+        FrameSegments::encode_rst_stream(3, ErrorCode::Cancel).unwrap().for_each_slice(|s| segs.extend_from_slice(s));
+        assert_eq!(segs, flat);
+
+        flat.clear();
+        segs.clear();
+        encode_frame(&Frame::Settings { ack: true, payload: &[] }, &mut flat).unwrap();
+        FrameSegments::encode_settings_ack().for_each_slice(|s| segs.extend_from_slice(s));
+        assert_eq!(segs, flat);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn write_batch_vectored_all_coalesces_120_streams() {
+        let payload = b"abc";
+        let batch: Vec<_> = (0..120u32).map(|i| FrameSegments::encode_data(i * 2 + 1, false, payload, 0).unwrap()).collect();
+        let mut out = Vec::new();
+        let written = FrameSegments::write_batch_vectored_all(&batch, &mut out).unwrap();
+        assert_eq!(written, 120 * (FRAME_HEADER_LEN + payload.len()));
+        assert_eq!(out.len(), written);
+    }
+}

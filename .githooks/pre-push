@@ -103,7 +103,13 @@ case "$(uname -m)" in
             _arm_cc=1
         fi
         if [ "$_arm_target" -eq 1 ]; then
-            run_step env RUSTFLAGS="-D warnings" cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu --target-dir "${TARGET_DIR}/simd-aarch64"
+            run_step env RUSTFLAGS="-D warnings" cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header --target-dir "${TARGET_DIR}/simd-aarch64"
+        else
+            if [ "${STRICT_AARCH64:-0}" = "1" ]; then
+                printf '[pre-push] FAILED: STRICT_AARCH64=1 requires rustup target aarch64-unknown-linux-gnu (install: rustup target add aarch64-unknown-linux-gnu)\n' >&2
+                exit 1
+            fi
+            printf '[pre-push] WARNING: rustup target aarch64-unknown-linux-gnu is not installed; skipping `cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header` (install: rustup target add aarch64-unknown-linux-gnu; set STRICT_AARCH64=1 to enforce)\n' >&2
         fi
         if [ "$_arm_target" -eq 1 ] && [ "$_arm_cc" -eq 1 ] && [ -n "$_arm_qemu" ]; then
             run_step env \
@@ -111,16 +117,15 @@ case "$(uname -m)" in
                 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$_arm_qemu" \
                 RUSTFLAGS="-D warnings" \
                 cargo test --release -p marbhttp-header --tests --target aarch64-unknown-linux-gnu --target-dir "${TARGET_DIR}/simd-aarch64"
-        else
+        elif [ "$_arm_target" -eq 1 ]; then
             _arm_missing=""
-            [ "$_arm_target" -eq 1 ] || _arm_missing="${_arm_missing:+${_arm_missing}, }rustup target aarch64-unknown-linux-gnu"
             [ "$_arm_cc" -eq 1 ] || _arm_missing="${_arm_missing:+${_arm_missing}, }aarch64-linux-gnu-gcc"
             [ -n "$_arm_qemu" ] || _arm_missing="${_arm_missing:+${_arm_missing}, }qemu-aarch64"
             if [ "${STRICT_AARCH64:-0}" = "1" ]; then
-                printf '[pre-push] FAILED: STRICT_AARCH64=1 requires aarch64 cross-compile + NEON tests (missing: %s)\n' "$_arm_missing" >&2
+                printf '[pre-push] FAILED: STRICT_AARCH64=1 requires aarch64 NEON tests (missing: %s)\n' "$_arm_missing" >&2
                 exit 1
             fi
-            printf '[pre-push] SKIP: aarch64 cross-compile / NEON tests (missing: %s; install: rustup target add aarch64-unknown-linux-gnu && apt install gcc-aarch64-linux-gnu qemu-user; set STRICT_AARCH64=1 to enforce)\n' "$_arm_missing"
+            printf '[pre-push] WARNING: skipping aarch64 NEON test execution (missing: %s; install: apt install gcc-aarch64-linux-gnu qemu-user; set STRICT_AARCH64=1 to enforce)\n' "$_arm_missing" >&2
         fi
         ;;
 esac

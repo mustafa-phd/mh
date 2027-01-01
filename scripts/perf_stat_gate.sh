@@ -35,7 +35,7 @@ usage() {
 Usage: scripts/perf_stat_gate.sh [options]
 
 Runs local Linux `perf stat` hardware-counter regression checks across hot
-marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`, `framingbench`)
+marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`, `framingbench`, `e2e_bench`)
 using deterministic fixed-iteration workloads (`--iters N`) and normalizes
 counters per operation (`cycles_per_op`, `instructions_per_op`, misses/op).
 
@@ -47,7 +47,7 @@ Counters collected:
   L1-dcache-load-misses, branch-misses, LLC-load-misses (raw + per-op)
 
 Options:
-  --bins <csv>                      Comma-separated subset of allbench,bodybench,h2bench,h3bench,framingbench
+  --bins <csv>                      Comma-separated subset of allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench
                                     (default: allbench,bodybench,h2bench,h3bench,framingbench).
   --iters <N>                       Fixed iterations per workload passed to each binary (default: 10000).
   --save-baseline <path>            Write measured hardware counters as deterministic JSON.
@@ -275,7 +275,9 @@ def load_workloads(json_path):
         # `perf stat -r REPEAT` concatenates REPEAT JSON objects into stdout;
         # decode the first complete JSON document cleanly.
         data, _ = json.JSONDecoder().raw_decode(raw)
-        results = data.get("results", [])
+        results = data.get("results")
+        if results is None:
+            results = data.get("benchmarks", [])
         if not isinstance(results, list) or len(results) == 0:
             raise ValueError("benchmark JSON contains zero results")
         return len(results)
@@ -464,9 +466,22 @@ PY
             _PERF_GATE_SELFTEST_CHILD=1 bash "$0" $bad_args --self-test >/dev/null 2>&1 || bad_rc=$?
             [ "$bad_rc" -eq 2 ] || { echo "[perf-stat] SELF-TEST FAIL: expected exit 2 for '$bad_args', got $bad_rc" >&2; exit 1; }
         done
-        # Verify --json flag is accepted on CLI.
+        # Verify --json and --bins e2e_bench flags are accepted on CLI.
         _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --json --self-test failed" >&2; exit 1; }
+        _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; exit 1; }
     fi
+    # Verify e2e_bench JSON (`benchmarks` array) workload extraction works cleanly.
+    cat > "${st_dir}/e2e_bench.json" <<'EOF'
+{"schema_version":1,"iters":1000,"benchmarks":[{"name":"h1_keepalive_get","p50_us":12.5},{"name":"h2c_get","p50_us":18.0}]}
+EOF
+    cp "${st_dir}/allbench.csv" "${st_dir}/e2e_bench.csv"
+    analyze_perf_results "$st_dir" "e2e_bench" "1000" "${st_dir}/e2e_base.json" "" "5.0" "10.0" "5.0" >/dev/null
+    python3 -B - "${st_dir}/e2e_base.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    d = json.load(fh)
+assert d["benchmarks"]["e2e_bench"]["workloads"] == 2
+PY
     log_msg "[perf-stat] SELF-TEST PASS: native RUSTFLAGS, hybrid CPU summing, --json purity, CLI numeric validation, concatenated JSON parsing, per-op normalization (schema v2), zero-overlap gate, and regression detection verified."
 }
 

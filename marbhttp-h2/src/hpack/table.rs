@@ -432,7 +432,7 @@ impl HeaderBlockScratch {
 
     #[inline(always)]
     pub(crate) fn begin_h2c_inline(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-        if self.slow_dirty || self.static_key != 0 || self.block.inline_parts_mut().is_none() {
+        if self.slow_dirty || self.static_key != 0 {
             self.clear_cold();
         }
         let parts = self.block.inline_parts_mut()?;

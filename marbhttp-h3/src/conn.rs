@@ -856,6 +856,14 @@ impl H3Connection {
         "Internal helper." => pub(crate) record_wt_peer_fc(s, session_id: u64, metric: WtFcMetric, add: u64) -> () = { let _ = s.with_wt_fc_mut(session_id, |fc| fc.check_and_add(false, metric, add)); };
         "Internal helper." => pub(crate) update_wt_local_max(s, session_id: u64, metric: WtFcMetric, val: u64) -> () = if s.is_webtransport_session(session_id) { s.update_wt_max(session_id, true, metric, val); };
     }
+    #[cfg(feature = "quinn")]
+    #[inline]
+    pub(crate) fn rollback_wt_peer_fc(&mut self, session_id: u64, metric: WtFcMetric, sub: u64) {
+        let _ = self.with_wt_fc_mut(session_id, |fc| {
+            fc.rollback_peer(metric, sub);
+            Ok(())
+        });
+    }
     #[doc = "Returns `true` after a final graceful `GOAWAY` has been sent and all active bidirectional, push, and WebTransport streams/sessions have drained (matching `marbhttp-h2`'s `H2Connection::is_drained`)."]
     #[inline]
     pub fn is_drained(&self) -> bool {
@@ -3079,6 +3087,39 @@ impl H3Connection {
         Ok((ev, consumed))
     }
     #[inline(always)]
+    fn decode_fast_headers_for_data(&mut self, hdr_sec: &[u8], plen2: usize) -> Option<H3RequestHead> {
+        if let Some(h) = self.scratch.try_cached_conn_request::<true>(hdr_sec) {
+            return h.content_length.is_none_or(|cl| cl <= self.config.max_body && cl == plen2 as u64).then(|| H3RequestHead::from(h));
+        }
+        if hdr_sec.len() >= 2
+            && (hdr_sec[0] | hdr_sec[1]) == 0
+            && matches!(self.qpack.try_decode_static_template_inline(&hdr_sec[2..], &mut self.scratch, self.config.max_field_section_size), Ok(true))
+            && let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security)
+            && h.content_length.is_none_or(|cl| cl <= self.config.max_body && cl == plen2 as u64)
+        {
+            return Some(H3RequestHead::from(h));
+        }
+        None
+    }
+    #[inline(always)]
+    fn note_fast_headers_data_stats(&mut self, stream_id: u64, hdr_len: usize, data_len: usize) {
+        self.note_accepted_request_fast(stream_id);
+        let (f, c1) = self.stats.0[1].overflowing_add(2);
+        let (b3, c3) = self.stats.0[3].overflowing_add(hdr_len as u32);
+        let (b5, c5) = self.stats.0[5].overflowing_add(data_len as u32);
+        let (s6, c6) = self.stats.0[6].overflowing_add(1);
+        let (s7, c7) = self.stats.0[7].overflowing_add(1);
+        (self.stats.0[1], self.stats.0[3], self.stats.0[5], self.stats.0[6], self.stats.0[7]) = (f, b3, b5, s6, s7);
+        let hi3 = ((hdr_len as u64) >> 32) + u64::from(c3);
+        let hi5 = ((data_len as u64) >> 32) + u64::from(c5);
+        if ((c1 as u64) | (c6 as u64) | (c7 as u64) | hi3 | hi5) != 0 {
+            self.add_stat_hi_pair_cold(c1, c6, 6, 3, hi3 as u32);
+            if c7 || hi5 != 0 {
+                self.add_stat_hi_pair_cold(false, c7, 7, 5, hi5 as u32);
+            }
+        }
+    }
+    #[inline(always)]
     pub(crate) fn try_feed_request_headers_data_fin<'a, F: FnMut(H3Event<'a>, &Self)>(&mut self, stream_id: u64, data: &'a [u8], on_event: &mut F) -> bool {
         if self.lifecycle.is_one_rtt_open()
             && (stream_id & 0xc000_0000_0000_0003) == 0
@@ -3107,34 +3148,8 @@ impl H3Connection {
                 };
                 if plen2 <= max_p && hlen2 + plen2 == rest.len() && (plen2 as u64) <= self.config.max_body {
                     let hdr_sec = &data[hlen1..end1];
-                    let fast_head = if let Some(h) = self.scratch.try_cached_conn_request::<true>(hdr_sec) {
-                        h.content_length.is_none_or(|cl| cl <= self.config.max_body && cl == plen2 as u64).then(|| H3RequestHead::from(h))
-                    } else if hdr_sec.len() >= 2
-                        && (hdr_sec[0] | hdr_sec[1]) == 0
-                        && matches!(self.qpack.try_decode_static_template_inline(&hdr_sec[2..], &mut self.scratch, self.config.max_field_section_size), Ok(true))
-                        && let Some((h, false)) = self.scratch.try_fast_request(&self.config.header_security)
-                        && h.content_length.is_none_or(|cl| cl <= self.config.max_body && cl == plen2 as u64)
-                    {
-                        Some(H3RequestHead::from(h))
-                    } else {
-                        None
-                    };
-                    if let Some(head) = fast_head {
-                        self.note_accepted_request_fast(stream_id);
-                        let (f, c1) = self.stats.0[1].overflowing_add(2);
-                        let (b3, c3) = self.stats.0[3].overflowing_add(hdr_sec.len() as u32);
-                        let (b5, c5) = self.stats.0[5].overflowing_add(plen2 as u32);
-                        let (s6, c6) = self.stats.0[6].overflowing_add(1);
-                        let (s7, c7) = self.stats.0[7].overflowing_add(1);
-                        (self.stats.0[1], self.stats.0[3], self.stats.0[5], self.stats.0[6], self.stats.0[7]) = (f, b3, b5, s6, s7);
-                        let hi3 = ((hdr_sec.len() as u64) >> 32) + u64::from(c3);
-                        let hi5 = ((plen2 as u64) >> 32) + u64::from(c5);
-                        if ((c1 as u64) | (c6 as u64) | (c7 as u64) | hi3 | hi5) != 0 {
-                            self.add_stat_hi_pair_cold(c1, c6, 6, 3, hi3 as u32);
-                            if c7 || hi5 != 0 {
-                                self.add_stat_hi_pair_cold(false, c7, 7, 5, hi5 as u32);
-                            }
-                        }
+                    if let Some(head) = self.decode_fast_headers_for_data(hdr_sec, plen2) {
+                        self.note_fast_headers_data_stats(stream_id, hdr_sec.len(), plen2);
                         on_event(H3Event::RequestHeaders { stream_id, head, fin: false, level: EncryptionLevel::OneRtt }, self);
                         on_event(H3Event::Data { stream_id, data: &rest[hlen2..], fin: true }, self);
                         return true;

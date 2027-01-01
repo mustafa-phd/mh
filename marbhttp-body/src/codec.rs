@@ -610,8 +610,8 @@ fn crc32_fold_lut(vec: u32, lut: &[[u32; 16]; 8]) -> u32 {
 #[inline(always)]
 fn crc32_step4(c: u32, ch: [u8; 4]) -> u32 {
     let t = &CRC32_TABLES.0;
-    let w = c ^ u32::from_le_bytes(ch);
-    (t[3][(w & 0xFF) as usize] ^ t[2][((w >> 8) & 0xFF) as usize]) ^ (t[1][((w >> 16) & 0xFF) as usize] ^ t[0][(w >> 24) as usize])
+    let b = (c ^ u32::from_le_bytes(ch)).to_le_bytes();
+    t[3][usize::from(b[0])] ^ t[2][usize::from(b[1])] ^ t[1][usize::from(b[2])] ^ t[0][usize::from(b[3])]
 }
 #[inline(always)]
 fn crc32_step8(c: u32, ch: [u8; 8]) -> u32 {
@@ -729,13 +729,13 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 #[cfg(feature = "deflate")]
-static LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+static LEN_BASE: Aligned64<[u16; 29]> = Aligned64([3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]);
 #[cfg(feature = "deflate")]
-static LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+static LEN_EXTRA: Aligned64<[u8; 29]> = Aligned64([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]);
 #[cfg(feature = "deflate")]
-static DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+static DIST_BASE: Aligned64<[u16; 30]> = Aligned64([1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]);
 #[cfg(feature = "deflate")]
-static DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+static DIST_EXTRA: Aligned64<[u8; 30]> = Aligned64([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]);
 #[cfg(feature = "deflate")]
 static CL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
@@ -1998,7 +1998,7 @@ mod inflate_deflate {
             TAG_EOB | (len as u32)
         } else if sym <= 285 {
             let idx = sym - 257;
-            TAG_LEN | ((LEN_BASE[idx] as u32) << 16) | ((LEN_EXTRA[idx] as u32) << 8) | (len as u32)
+            TAG_LEN | ((LEN_BASE.0[idx] as u32) << 16) | ((LEN_EXTRA.0[idx] as u32) << 8) | (len as u32)
         } else {
             TAG_INV | (len as u32)
         }
@@ -2006,7 +2006,7 @@ mod inflate_deflate {
     #[inline(always)]
     const fn pack_dist_entry(sym: usize, len: usize) -> u32 {
         if sym < 30 {
-            ((DIST_BASE[sym] as u32) << 16) | ((DIST_EXTRA[sym] as u32) << 8) | (len as u32)
+            ((DIST_BASE.0[sym] as u32) << 16) | ((DIST_EXTRA.0[sym] as u32) << 8) | (len as u32)
         } else {
             DIST_INV_FLAG | (len as u32)
         }
@@ -2105,7 +2105,8 @@ mod inflate_deflate {
         }
         #[inline(always)]
         fn fill_fast(fast: &mut [u32], sym: usize, l: usize, rev: u16) {
-            let (entry, step, mut idx) = (pack_entry::<KIND>(sym, l), 1usize << l, rev as usize);
+            let (entry, step) = (pack_entry::<KIND>(sym, l), 1usize << l);
+            let mut idx = usize::from(rev);
             while idx < fast.len() {
                 fast[idx] = entry;
                 idx += step;
@@ -2413,6 +2414,11 @@ mod inflate_deflate {
             (dec_lit, dec_lit2, dec_dist): (impl Fn(u64) -> Result<u32, CE>, impl Fn(u64) -> u32, impl Fn(u64) -> Result<u32, CE>),
         ) -> Result<bool, CE> {
             let (mut bits, mut nbits, mut ip, mut op) = (*state.0, *state.1, *state.2, *state.3);
+            if nbits >= 64 && ip > 0 {
+                ip -= 1;
+                nbits -= 8;
+                bits &= (1u64 << nbits) - 1;
+            }
             let res: Result<bool, CE> = (|| {
                 while op <= out_fast_end {
                     if nbits < 48 {
@@ -2483,7 +2489,9 @@ mod inflate_deflate {
                 }
                 Ok(false)
             })();
-            bits &= (1u64 << nbits) - 1;
+            if nbits < 64 {
+                bits &= (1u64 << nbits) - 1;
+            }
             (*state.0, *state.1, *state.2, *state.3) = (bits, nbits, ip, op);
             res
         }
@@ -4591,8 +4599,8 @@ mod deflate_enc {
         let mut t = [0u8; 259];
         let mut idx = 0usize;
         while idx < 29 {
-            let base = LEN_BASE[idx] as usize;
-            let end = if idx == 28 { 259 } else { LEN_BASE[idx + 1] as usize };
+            let base = LEN_BASE.0[idx] as usize;
+            let end = if idx == 28 { 259 } else { LEN_BASE.0[idx + 1] as usize };
             let mut l = base;
             while l < end {
                 t[l] = idx as u8;
@@ -4731,10 +4739,10 @@ mod deflate_enc {
         fn record_match(&mut self, len: usize, dist: usize) {
             let lidx = usize::from(LEN_CODE_TABLE.0[len]);
             self.lit[257 + lidx] += 1;
-            self.extra_bits += u64::from(LEN_EXTRA[lidx]);
+            self.extra_bits += u64::from(LEN_EXTRA.0[lidx]);
             let didx = dist_code_index(dist);
             self.dist[didx] += 1;
-            self.extra_bits += u64::from(DIST_EXTRA[didx]);
+            self.extra_bits += u64::from(DIST_EXTRA.0[didx]);
             self.match_count += 1;
         }
     }
@@ -5054,13 +5062,13 @@ mod deflate_enc {
                     let lidx = usize::from(LEN_CODE_TABLE.0[len]);
                     let lsym = 257 + lidx;
                     let llen = lit_lens[lsym];
-                    let lextra = LEN_EXTRA[lidx];
-                    let lbits = u32::from(lit_codes[lsym]) | (((len - usize::from(LEN_BASE[lidx])) as u32) << llen);
+                    let lextra = LEN_EXTRA.0[lidx];
+                    let lbits = u32::from(lit_codes[lsym]) | (((len - usize::from(LEN_BASE.0[lidx])) as u32) << llen);
                     bw.put_bits_fast(lbits, llen + lextra);
                     let didx = dist_code_index(dist);
                     let (dcode, dlen) = if IS_DYN { (u32::from(dist_codes[didx]), dist_lens[didx]) } else { (u32::from((didx as u8).reverse_bits() >> 3), 5) };
-                    let dextra = DIST_EXTRA[didx];
-                    let dbits = dcode | (((dist - usize::from(DIST_BASE[didx])) as u32) << dlen);
+                    let dextra = DIST_EXTRA.0[didx];
+                    let dbits = dcode | (((dist - usize::from(DIST_BASE.0[didx])) as u32) << dlen);
                     bw.put_bits_fast(dbits, dlen + dextra);
                 }
             }
@@ -5214,7 +5222,7 @@ mod deflate_enc {
         }
         #[inline]
         fn is_incompressible_block(block: &[u8]) -> bool {
-            if block.len() < 4096 {
+            if block.len() <= 4096 {
                 return false;
             }
             let mut seen = [0u64; 4];
@@ -6074,19 +6082,18 @@ mod std_io {
         }
         fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
             let mut total = 0usize;
-            for slice in bufs {
-                let s = slice.as_ref();
-                if s.is_empty() {
-                    continue;
-                }
-                let mut pos = 0usize;
-                while pos < s.len() {
-                    let n = self.write(&s[pos..])?;
-                    if n == 0 {
-                        return if total > 0 { Ok(total) } else { Err(io::Error::new(ErrorKind::WriteZero, CodecError::AlreadyFinished)) };
+            for b in bufs {
+                let mut slice: &[u8] = b;
+                while !slice.is_empty() {
+                    match self.write(slice) {
+                        Ok(0) => return Ok(total),
+                        Ok(n) => {
+                            total += n;
+                            slice = &slice[n..];
+                        }
+                        Err(_) if total > 0 => return Ok(total),
+                        Err(e) => return Err(e),
                     }
-                    pos += n;
-                    total += n;
                 }
             }
             Ok(total)

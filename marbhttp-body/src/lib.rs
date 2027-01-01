@@ -3663,19 +3663,29 @@ impl ChunkedPullCore {
     #[cold]
     #[inline(never)]
     fn step_slow_rare<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
-        let res = self.step_slow_tx::<STREAM, P, F>(buf, policy, on_trailer);
-        self.latch_result::<P, _>(res)
+        let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
+        match self.step_slow_rare_core(buf, mb, me, max_ext_total, st) {
+            Ok(step) => Ok(step),
+            Err(SlowErr::Errored) => Err(self.latched_error::<P>()),
+            Err(SlowErr::Trailers(ts)) => self.pull_trailers_inner::<STREAM, P, F>(policy, buf, ts, on_trailer),
+            Err(SlowErr::Body(e)) => Err(self.latch_if_needed::<P>(P::Error::from(e))),
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn step_slow_rare_core<'a>(&mut self, buf: &'a [u8], mb: u64, me: usize, max_ext_total: usize, st: bool) -> Result<Step<'a>, SlowErr> {
+        self.step_slow_tx_core(buf, mb, me, max_ext_total, st)
     }
     #[inline]
-    fn step_slow_tx<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
-        let ((total, read), (mb, me, st), (max_ext_total, _)) = ((self.total, self.read), policy.limits(), policy.total_budgets());
+    fn step_slow_tx_core<'a>(&mut self, buf: &'a [u8], mb: u64, me: usize, max_ext_total: usize, st: bool) -> Result<Step<'a>, SlowErr> {
+        let (total, read) = (self.total, self.read);
         if read - total < 102_390 && self.state == PS::Size && buf.len() >= 3 && buf[0] == b'0' && starts_with_crlf(&buf[1..]) {
             self.clear_aux();
             self.state = PS::Trailers;
-            return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 3, on_trailer);
+            return Err(SlowErr::Trailers(3));
         }
         let rem = match self.state {
-            PS::Errored => return Err(self.latched_error::<P>()),
+            PS::Errored => return Err(SlowErr::Errored),
             PS::Data if buf.is_empty() => return Ok(Step::Incomplete { consumed: 0 }),
             PS::Data => {
                 let take = usize::try_from(self.remaining).map_or(buf.len(), |r| buf.len().min(r));
@@ -3687,14 +3697,14 @@ impl ChunkedPullCore {
                     self.trailer_cursor = 0;
                     self.finish_crlf(take, after)
                 };
-                return Ok(Step::Data { data, consumed: self.commit_advance(adv)? });
+                return Ok(Step::Data { data, consumed: self.commit_advance(adv).map_err(SlowErr::Body)? });
             }
             PS::Size | PS::SizeCached => buf,
-            PS::DataCrlf => match self.crlf_step(buf, st)? {
+            PS::DataCrlf => match self.crlf_step(buf, st).map_err(SlowErr::Body)? {
                 Some(rest) => rest,
                 None => return Ok(Step::Incomplete { consumed: 0 }),
             },
-            PS::Trailers => return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 0, on_trailer),
+            PS::Trailers => return Err(SlowErr::Trailers(0)),
             PS::Done | PS::Fixed => return Ok(Step::End { trailers: &[], consumed: 0 }),
         };
         let prev_ext = self.budget_bytes;
@@ -3706,37 +3716,37 @@ impl ChunkedPullCore {
                 if self.state == PS::Size && self.total < (self.read >> 2) {
                     self.trailer_cursor = 0;
                 }
-                bail_if!(overhead_exceeded(self.read.saturating_add(rem.len() as u64), self.total), P::Error::from(BE::OverheadTooLarge));
+                bail_if!(overhead_exceeded(self.read.saturating_add(rem.len() as u64), self.total), SlowErr::Body(BE::OverheadTooLarge));
                 return Ok(Step::Incomplete { consumed: pos });
             }
-            Err(e) => return Err(P::Error::from(e)),
+            Err(e) => return Err(SlowErr::Body(e)),
         };
-        bail_if!(sz > mb.saturating_sub(self.total), P::Error::from(BE::BodyTooLarge));
+        bail_if!(sz > mb.saturating_sub(self.total), SlowErr::Body(BE::BodyTooLarge));
         let hdr = buf.len() - after_hdr.len();
         if sz == 0 {
             self.clear_aux();
             if starts_with_crlf(after_hdr) {
-                let consumed = self.commit_advance(hdr + 2)?;
+                let consumed = self.commit_advance(hdr + 2).map_err(SlowErr::Body)?;
                 self.state = PS::Done;
                 return Ok(Step::End { trailers: &[], consumed });
             }
             self.state = PS::Trailers;
-            return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, hdr, on_trailer);
+            return Err(SlowErr::Trailers(hdr));
         }
         if sz > after_hdr.len() as u64 {
             let av = after_hdr.len();
             self.trailer_cursor = 0;
             if av == 0 {
                 (self.remaining, self.state) = (sz, PS::Data);
-                return Ok(Step::Incomplete { consumed: self.commit_advance(buf.len())? });
+                return Ok(Step::Incomplete { consumed: self.commit_advance(buf.len()).map_err(SlowErr::Body)? });
             }
             (self.remaining, self.state, self.total) = (sz - av as u64, PS::Data, self.total + av as u64);
-            return Ok(Step::Data { data: after_hdr, consumed: self.commit_advance(buf.len())? });
+            return Ok(Step::Data { data: after_hdr, consumed: self.commit_advance(buf.len()).map_err(SlowErr::Body)? });
         }
         let (rsz, (data, after_data)) = (sz as usize, after_hdr.split_at(sz as usize));
         self.total += rsz as u64;
         let adv = self.finish_crlf(hdr + rsz, after_data);
-        let consumed = self.commit_advance(adv)?;
+        let consumed = self.commit_advance(adv).map_err(SlowErr::Body)?;
         if self.state == PS::Size
             && self.budget_bytes == prev_ext
             && self.total >= (self.read >> 2)
@@ -3890,6 +3900,11 @@ impl ChunkedPullCore {
             }
         }
     }
+}
+enum SlowErr {
+    Errored,
+    Trailers(usize),
+    Body(BE),
 }
 enum InPlaceLoopOut {
     Step(InPlaceStep),

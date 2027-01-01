@@ -16,12 +16,12 @@ const MAX_OF_LOG: u8 = 8;
 const MAX_ML_LOG: u8 = 9;
 const MAX_WEIGHT_FSE_LOG: u8 = 6;
 static LL_BASE: Aligned64<[u32; 36]> = Aligned64([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]);
-static LL_BITS: [u8; 36] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+static LL_BITS: Aligned64<[u8; 36]> = Aligned64([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 static ML_BASE: Aligned64<[u32; 53]> = Aligned64([
     3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387,
     32771, 65539,
 ]);
-static ML_BITS: [u8; 53] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+static ML_BITS: Aligned64<[u8; 53]> = Aligned64([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 const PREDEF_LL_DIST: [i16; 36] = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1];
 const PREDEF_ML_DIST: [i16; 53] = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1];
 const PREDEF_OF_DIST: [i16; 29] = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1];
@@ -417,7 +417,7 @@ impl SeqKind {
         match self {
             Self::Ll => {
                 let code = if (sym as usize) < LL_BASE.0.len() { sym as usize } else { LL_BASE.0.len() - 1 };
-                SeqFseEntry { base: LL_BASE.0[code], baseline, num_bits, extra_bits: LL_BITS[code] }
+                SeqFseEntry { base: LL_BASE.0[code], baseline, num_bits, extra_bits: LL_BITS.0[code] }
             }
             Self::Of => {
                 let code = sym & 31;
@@ -425,7 +425,7 @@ impl SeqKind {
             }
             Self::Ml => {
                 let code = if (sym as usize) < ML_BASE.0.len() { sym as usize } else { ML_BASE.0.len() - 1 };
-                SeqFseEntry { base: ML_BASE.0[code], baseline, num_bits, extra_bits: ML_BITS[code] }
+                SeqFseEntry { base: ML_BASE.0[code], baseline, num_bits, extra_bits: ML_BITS.0[code] }
             }
         }
     }
@@ -2345,7 +2345,7 @@ fn encode_ll(ll: usize) -> (u8, u32, u8) {
         let log2 = (usize::BITS - 1 - ll.leading_zeros()) as usize;
         (19 + log2).min(35)
     };
-    (code as u8, (ll - LL_BASE.0[code] as usize) as u32, LL_BITS[code])
+    (code as u8, (ll - LL_BASE.0[code] as usize) as u32, LL_BITS.0[code])
 }
 #[inline(always)]
 fn encode_ml(ml: usize) -> (u8, u32, u8) {
@@ -2356,7 +2356,7 @@ fn encode_ml(ml: usize) -> (u8, u32, u8) {
         let log2 = (usize::BITS - 1 - adj.leading_zeros()) as usize;
         (36 + log2).min(52)
     };
-    (code as u8, (ml - ML_BASE.0[code] as usize) as u32, ML_BITS[code])
+    (code as u8, (ml - ML_BASE.0[code] as usize) as u32, ML_BITS.0[code])
 }
 #[inline(always)]
 fn encode_of(offset_val: u32) -> (u8, u32, u8) {
@@ -2729,14 +2729,56 @@ fn encode_huff_weights_fse(weights: &[u8], out: &mut Vec<u8>) -> bool {
     true
 }
 fn encode_huff_stream(data: &[u8], codes: &[u16; 256], bits: &[u8; 256], out: &mut Vec<u8>) {
-    let mut bw = LsbBitWriter::new(out);
+    out.reserve(data.len() + 8);
+    let (mut bit_buf, mut bit_len) = (0u64, 0u8);
     let mut i = data.len();
+    while i >= 4 {
+        i -= 4;
+        let (s3, s2, s1, s0) = (usize::from(data[i + 3]), usize::from(data[i + 2]), usize::from(data[i + 1]), usize::from(data[i]));
+        let (l3, l2, l1, l0) = (bits[s3], bits[s2], bits[s1], bits[s0]);
+        let mut combined = u64::from(codes[s3]);
+        let mut n = l3;
+        combined |= u64::from(codes[s2]) << n;
+        n += l2;
+        combined |= u64::from(codes[s1]) << n;
+        n += l1;
+        combined |= u64::from(codes[s0]) << n;
+        n += l0;
+        if bit_len + n > 64 {
+            let flush = bit_len >> 3;
+            out.extend_from_slice(&bit_buf.to_le_bytes()[..usize::from(flush)]);
+            bit_buf >>= flush * 8;
+            bit_len -= flush * 8;
+        }
+        bit_buf |= combined << bit_len;
+        bit_len += n;
+        if bit_len >= 32 {
+            out.extend_from_slice(&(bit_buf as u32).to_le_bytes());
+            bit_buf >>= 32;
+            bit_len -= 32;
+        }
+    }
     while i > 0 {
         i -= 1;
         let s = usize::from(data[i]);
-        bw.put_bits_fast(u32::from(codes[s]), bits[s]);
+        bit_buf |= u64::from(codes[s]) << bit_len;
+        bit_len += bits[s];
+        if bit_len >= 32 {
+            out.extend_from_slice(&(bit_buf as u32).to_le_bytes());
+            bit_buf >>= 32;
+            bit_len -= 32;
+        }
     }
-    bw.finish_with_sentinel();
+    bit_buf |= 1u64 << bit_len;
+    bit_len += 1;
+    while bit_len >= 8 {
+        out.push((bit_buf & 0xFF) as u8);
+        bit_buf >>= 8;
+        bit_len -= 8;
+    }
+    if bit_len > 0 {
+        out.push((bit_buf & 0xFF) as u8);
+    }
 }
 fn finish_huff_literals_streams(literals: &[u8], (codes, lens): (&[u16; 256], &[u8; 256]), lit_type: u8, total_bits: usize, body_start: usize, raw_total: usize, huff_buf: &mut Vec<u8>) -> Option<usize> {
     let regen_size = literals.len();
@@ -2861,7 +2903,7 @@ fn try_build_huff_literals_with_prev(literals: &[u8], prev_huff: Option<&EncHuff
             codes[s] = (start >> (wu - 1)) as u16;
         }
     }
-    // Reserve 5 bytes at front for literals section header (we will slice to exact header size).
+    // Reserve 5 bytes at front for literals section header (returned `hdr_start` slices directly without shifting).
     huff_buf.clear();
     huff_buf.resize(5, 0);
     let tree_start = huff_buf.len();
@@ -3704,7 +3746,7 @@ impl ZstdEncoder {
             }
         } else if input.len() >= level.zstd_huff_min_literals()
             && let Some(hdr_start) = try_build_huff_literals(input, &mut inner.huff_tmp)
-            && inner.huff_tmp.len() - hdr_start + 1 < input.len()
+            && (inner.huff_tmp.len() - hdr_start) + 1 < input.len()
         {
             let hslice = &inner.huff_tmp[hdr_start..];
             let hlen = hslice.len();
