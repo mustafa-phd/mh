@@ -79,7 +79,7 @@ Options:
   --pre-commit             Run full pre-commit gates (guardrails + locked metadata + rustfmt +
                            clippy feature matrix + fuzz clippy; used by `.githooks/pre-commit`).
   --feature-matrix         Also run `--no-default-features`, `--no-default-features --features alloc`
-                           (HTTP/1.x + H3), `--all-features` (HTTP/1.x + H2, plus H3
+                           (HTTP/1.x + H2 + H3), `--all-features` (HTTP/1.x + H2, plus H3
                            `--features std,quinn-proto,quinn-proto-ring,quinn`) debug tests, and on x86_64 an
                            `+avx2,+bmi1,+bmi2` compile check for header crates.
   --skip-rattle-diff       Skip `cargo test -p bench --test rattle_differential`.
@@ -1386,13 +1386,16 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
 
     log_msg "[guardrails] Running offline shell syntax & perf/PGO gate self-tests..."
     run_cmd_logged sh -n .githooks/pre-commit .githooks/pre-push scripts/_compliance_common.sh
-    for d in scripts bench/competitors_ext bench/verify verification/antt verification/rattle; do
+    for d in scripts bench/competitors_ext bench/verify bench/rattle-benchmark/tools verification/antt verification/rattle; do
         if [ -d "$d" ]; then
             for s in "$d"/*.sh; do
                 [ -f "$s" ] && run_cmd_logged bash -n "$s"
             done
         fi
     done
+    if [ -f bench/rattle-benchmark/tools/proofs.sh ]; then
+        run_cmd_logged bash -n bench/rattle-benchmark/tools/proofs.sh
+    fi
     run_cmd_logged bash scripts/perf_stat_gate.sh --self-test
     run_cmd_logged bash scripts/pgo_bolt_gate.sh --self-test
     run_cmd_logged bash bench/verify/run_security_verify.sh --self-test
@@ -1502,7 +1505,7 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     run_cmd_logged rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
     run_cmd_logged rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
     run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
-    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
+    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --workspace --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
