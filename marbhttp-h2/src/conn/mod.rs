@@ -410,12 +410,15 @@ impl CapsuleState {
     #[inline]
     fn record_pending_eof(&mut self, sid: u32) {
         if self.pending_eof_capsules.insert(sid as u64) {
-            if self.pending_eof_capsule_queue.len() >= MAX_PENDING_EOF_CAPSULES
-                && let Some(ev) = self.pending_eof_capsule_queue.pop_front()
-            {
-                self.pending_eof_capsules.remove(ev as u64);
-                if let Some(r) = self.capsule_readers.remove(ev as u64) {
-                    self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(r.buffered_len());
+            if self.pending_eof_capsule_queue.len() >= MAX_PENDING_EOF_CAPSULES {
+                self.pending_eof_capsule_queue.retain(|&id| self.pending_eof_capsules.contains(id as u64));
+                if self.pending_eof_capsule_queue.len() >= MAX_PENDING_EOF_CAPSULES
+                    && let Some(ev) = self.pending_eof_capsule_queue.pop_front()
+                {
+                    self.pending_eof_capsules.remove(ev as u64);
+                    if let Some(r) = self.capsule_readers.remove(ev as u64) {
+                        self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_sub(r.buffered_len());
+                    }
                 }
             }
             self.pending_eof_capsule_queue.push_back(sid);
@@ -473,6 +476,7 @@ pub(crate) struct ColdQueues {
     pub(crate) pending_local_settings: VecDeque<PendingLocalSettings>,
     pub(super) local_reset_streams: BoundedIdSet,
     pub(super) peer_reset_streams: BoundedIdSet,
+    pub(super) active_wt_sessions: u32,
     pub(super) goaway_aborted_streams: Vec<u32>,
     pub(super) outbound_pending_min: Option<u32>,
     pub(super) outbound_pending_final: Option<u32>,
@@ -905,8 +909,12 @@ impl H2Connection {
     }
     #[inline]
     fn reset_for_upgrade(&mut self, config: &H2Config, clear_scratch: bool) {
-        self.config = *config;
-        let (enc_cap, flags) = Self::normalize_config_in_place(&mut self.config);
+        let (enc_cap, flags) = if &self.config == config {
+            Self::config_enc_cap_and_flags(&self.config)
+        } else {
+            self.config = *config;
+            Self::normalize_config_in_place(&mut self.config)
+        };
         self.hpack.reset_for_upgrade(self.config.header_table_size);
         if clear_scratch {
             self.scratch.clear();
@@ -1201,11 +1209,14 @@ impl H2Connection {
     #[inline]
     pub(super) fn remove_stream_slot_inner(&mut self, slot: u32, keep_capsules: bool) {
         let e = self.streams.get_slot(slot);
-        let (sid, state) = (e.sid, e.state);
+        let (sid, state, is_wt) = (e.sid, e.state, e.has_flag(crate::sched::FLAG_WT_SESSION));
         if state.is_counted_active() {
             self.dec_open_stream(sid);
         } else if matches!(state, StreamState::ReservedRemote | StreamState::ReservedLocal) {
             self.dec_reserved_stream(state == StreamState::ReservedRemote);
+        }
+        if is_wt && let Some(c) = self.cold.as_deref_mut() {
+            c.active_wt_sessions = c.active_wt_sessions.saturating_sub(1);
         }
         self.queues.remove_slot(&mut self.streams, slot);
         if keep_capsules || self.cold.is_some() {
@@ -1487,6 +1498,11 @@ impl H2Connection {
     pub fn peer_wt_max_sessions(&self) -> Option<u32> {
         self.peer_wt_settings().and_then(|w| w.max_sessions)
     }
+    /// Returns the current number of active WebTransport session streams tracked on this connection.
+    #[inline]
+    pub fn active_wt_sessions(&self) -> u32 {
+        self.cold.as_deref().map_or(0, |c| c.active_wt_sessions)
+    }
     /// Returns the peer's advertised `SETTINGS_WT_INITIAL_MAX_DATA` (`0x2b61`), if received.
     #[inline]
     pub fn peer_wt_initial_max_data(&self) -> Option<u32> {
@@ -1746,15 +1762,23 @@ impl H2Connection {
         Ok((parsed.head, parsed.consumed))
     }
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes into an existing pooled [`H2Connection`], reusing its retained header scratch capacity without heap allocation (RFC 7540 §3.2). On error, `self` is left cleanly reset.
-    pub fn from_h2c_upgrade_into(&mut self, config: H2Config, raw: &[u8]) -> Result<(H2RequestHead, usize), H2Error> {
-        let pre = match precheck_h2c_upgrade(&config, raw) {
+    ///
+    /// Accepts either `&H2Config` (zero-copy) or `H2Config` via [`core::borrow::Borrow`].
+    #[inline]
+    pub fn from_h2c_upgrade_into(&mut self, config: impl core::borrow::Borrow<H2Config>, raw: &[u8]) -> Result<(H2RequestHead, usize), H2Error> {
+        self.apply_h2c_upgrade_into(config.borrow(), raw)
+    }
+
+    #[inline(never)]
+    fn apply_h2c_upgrade_into(&mut self, config: &H2Config, raw: &[u8]) -> Result<(H2RequestHead, usize), H2Error> {
+        let pre = match precheck_h2c_upgrade(config, raw) {
             Ok(p) => p,
             Err(e) => {
-                self.reset_for_upgrade(&config, true);
+                self.reset_for_upgrade(config, true);
                 return Err(e);
             }
         };
-        self.reset_for_upgrade(&config, false);
+        self.reset_for_upgrade(config, false);
         self.finish_h2c_upgrade_prechecked(raw, pre).inspect_err(|_| {
             self.scratch.clear();
             self.cold = None;

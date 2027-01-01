@@ -294,6 +294,12 @@ pub use marbhttp_header_secure::{
 pub use validate::{
     evaluate_h2_early_data, validate_h2_request, validate_h2_response, validate_h2_trailers, validate_h2_trailers_allowlist, validate_h2_trailers_with_allowlist, Framing, H2RequestHead, H2ResponseHead, RequestMethod,
 };
+/// Opt-in async Tokio transport driver (enabled via the `tokio-async` feature).
+#[cfg(feature = "tokio-async")]
+pub mod tokio_async;
+#[cfg(feature = "tokio-async")]
+pub use tokio_async::{TokioH2Driver, TokioH2Error, TokioH2Event, TokioH2Stream};
+
 pub use webtransport::{
     check_same_origin, decode_wt_capsule, decode_wt_capsule_wire, decode_wt_protocol, encode_wt_available_protocols, encode_wt_capsule, encode_wt_protocol, negotiate_wt_protocol, parse_webtransport_request,
     parse_wt_available_protocols, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, OriginPolicy, WebTransportConfig,

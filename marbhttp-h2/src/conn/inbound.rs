@@ -242,7 +242,7 @@ impl H2Connection {
         &mut self, stream_id: u32, session: &mut crate::webtransport::WebTransportSession, data: &[u8], end_stream: bool, mut on_capsule: F,
     ) -> Result<(), H2Error> {
         let mut wt_err = None;
-        self.feed_capsule_data(stream_id, data, end_stream, |ev, _| {
+        let feed_res = self.feed_capsule_data(stream_id, data, end_stream, |ev, _| {
             if wt_err.is_some() {
                 return;
             }
@@ -252,11 +252,12 @@ impl H2Connection {
                     Err(e) => wt_err = Some(e),
                 }
             }
-        })?;
+        });
         if let Some(err) = wt_err {
+            self.remove_stream(stream_id);
             return Err(self.record_stream_error(stream_id, err));
         }
-        Ok(())
+        feed_res
     }
 
     #[cold]
@@ -796,9 +797,14 @@ impl H2Connection {
 
     #[cold]
     #[inline(never)]
-    fn mark_ext_connect_cold(&mut self, stream_id: u32) {
+    fn mark_ext_connect_cold(&mut self, stream_id: u32, is_wt_session: bool) {
         if let Some(e) = self.streams.get_mut(stream_id) {
             e.set_flag(crate::sched::FLAG_EXT_CONNECT, true);
+            if is_wt_session {
+                e.set_flag(crate::sched::FLAG_WT_SESSION, true);
+                let c = self.cold_mut();
+                c.active_wt_sessions = c.active_wt_sessions.saturating_add(1);
+            }
         }
     }
     #[cold]
@@ -822,6 +828,10 @@ impl H2Connection {
     fn finish_request_headers_slow<'a>(&mut self, stream_id: u32, end_stream: bool, cold_none: bool) -> Result<H2Event<'a>, H2Error> {
         let head = validate_req_cold(&self.scratch, &self.config.header_security)?;
         let (method, is_ext_connect) = (head.request_method(&self.scratch), head.protocol.is_some());
+        let is_wt_session = is_ext_connect && head.protocol(&self.scratch).is_some_and(|p| p.eq_ignore_ascii_case(b"webtransport"));
+        if is_wt_session && self.config.role == H2Role::Server && self.config.wt_max_sessions > 0 {
+            ensure!(self.active_wt_sessions() < self.config.wt_max_sessions, H2Error::MaxConcurrentStreamsExceeded);
+        }
         if let Some(cl) = head.content_length {
             ensure!(cl <= self.config.max_body, H2Error::BodyTooLarge);
             if end_stream {
@@ -830,20 +840,21 @@ impl H2Connection {
         }
         let prio = if cold_none && !self.scratch.has_priority() { StreamPriority::DEFAULT } else { self.on_request_headers_cold(stream_id) };
         let active_iws = if cold_none { self.config.initial_window_size } else { self.active_initial_window_size() };
+        let seed = self.stream_hash_seed();
         let large = self.queues.insert_request_stream(
             &mut self.streams,
             stream_id,
             (active_iws, self.remote_initial_window_size),
             (if method == RequestMethod::Connect { u64::MAX } else { self.config.max_body }, head.content_length),
             (end_stream, method, prio),
-            0,
+            seed,
         );
         if let Some(bt) = large {
             self.insert_large_in_body_cold(stream_id, bt);
         }
         self.remote_open_streams += 1;
         if is_ext_connect {
-            self.mark_ext_connect_cold(stream_id);
+            self.mark_ext_connect_cold(stream_id, is_wt_session);
         }
         Ok(H2Event::RequestHeaders { stream_id, head, end_stream })
     }
@@ -867,7 +878,8 @@ impl H2Connection {
         }
         let prio = if cold_none && !self.scratch.has_priority() { StreamPriority::DEFAULT } else { self.on_request_headers_cold(stream_id) };
         let active_iws = if cold_none { self.config.initial_window_size } else { self.active_initial_window_size() };
-        let large = self.queues.insert_request_stream(&mut self.streams, stream_id, (active_iws, self.remote_initial_window_size), (self.config.max_body, cl), (end_stream, RequestMethod::Other, prio), 0);
+        let seed = self.stream_hash_seed();
+        let large = self.queues.insert_request_stream(&mut self.streams, stream_id, (active_iws, self.remote_initial_window_size), (self.config.max_body, cl), (end_stream, RequestMethod::Other, prio), seed);
         if let Some(bt) = large {
             self.insert_large_in_body_cold(stream_id, bt);
         }
@@ -1314,5 +1326,55 @@ impl H2Connection {
         }
         self.record_control_frame()?;
         Ok(H2Event::Ignored { frame_type: FrameType::Data, stream_id })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        encode_frame,
+        webtransport::{encode_wt_capsule, WebTransportConfig, WebTransportSession, WtCapsule},
+        Frame, H2Config, H2Connection, H2Error, H2Role, HpackEncoder,
+    };
+    use alloc::vec::Vec;
+
+    fn wt_connect_frame(sid: u32) -> Vec<u8> {
+        let mut enc = HpackEncoder::default();
+        let mut blk = Vec::new();
+        enc.encode_into(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt")], &mut blk);
+        let mut wire = Vec::new();
+        encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut wire).unwrap();
+        wire
+    }
+
+    #[test]
+    fn server_enforces_advertised_wt_max_sessions_cap() {
+        let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_wt_max_sessions(1));
+        srv.feed_frame(&wt_connect_frame(1)).unwrap();
+        assert_eq!(srv.active_wt_sessions(), 1);
+        assert_eq!(srv.feed_frame(&wt_connect_frame(3)), Err(H2Error::MaxConcurrentStreamsExceeded));
+        assert_eq!(srv.active_wt_sessions(), 1);
+        // Closing stream 1 decrements active_wt_sessions so stream 5 is accepted.
+        let mut rst = Vec::new();
+        encode_frame(&Frame::RstStream { stream_id: 1, error_code: crate::ErrorCode::Cancel }, &mut rst).unwrap();
+        srv.feed_frame(&rst).unwrap();
+        assert_eq!(srv.active_wt_sessions(), 0);
+        srv.feed_frame(&wt_connect_frame(5)).unwrap();
+        assert_eq!(srv.active_wt_sessions(), 1);
+    }
+
+    #[test]
+    fn feed_wt_capsule_data_cleans_up_stream_and_preserves_wt_error() {
+        let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_wt_max_sessions(4));
+        srv.feed_frame(&wt_connect_frame(1)).unwrap();
+        let mut sess = WebTransportSession::new(H2Role::Server, WebTransportConfig::new().with_initial_max_data(4));
+        // First capsule violates session flow control (5 > 4), followed by a truncated malformed capsule in the same chunk.
+        let mut chunk = Vec::new();
+        encode_wt_capsule(&WtCapsule::Stream { stream_id: 0, data: b"12345", fin: false }, &mut chunk).unwrap();
+        chunk.extend_from_slice(&[0x40]); // truncated varint at EOF
+        let err = srv.feed_wt_capsule_data(1, &mut sess, &chunk, true, |_| {}).unwrap_err();
+        assert_eq!(err, H2Error::FlowControlError);
+        assert_eq!(srv.active_wt_sessions(), 0);
+        assert_eq!(srv.stream_state(1), crate::StreamState::Closed);
     }
 }
