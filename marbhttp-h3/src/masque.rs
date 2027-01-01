@@ -1089,13 +1089,13 @@ pub fn parse_icmp_error_packet(packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketE
     bail_if!(invoking.version != outer.version, IpPacketError::InvalidInvokingPacket);
     Ok(IcmpErrorInfo { version: outer.version, icmp_type, icmp_code, rest_of_header, outer, invoking, invoking_len: embedded.len() })
 }
-/// Validates a tunneled ICMPv4/ICMPv6 error packet for a CONNECT-IP client per RFC 9484 §6/§9, verifying outer/invoking consistency (`outer.dst == invoking.src`), assigned client IP ownership, and (when non-empty)
-/// advertised route authorization to block cross-client ICMP spoofing.
+/// Validates a tunneled ICMPv4/ICMPv6 error packet for a CONNECT-IP client per RFC 9484 §6/§9, verifying outer/invoking consistency (`outer.dst == invoking.src`), assigned client IP ownership, and advertised route
+/// authorization to block cross-client ICMP spoofing (failing closed when either `assigned_addresses` or `allowed_routes` is empty).
 pub fn validate_tunneled_icmp_error(packet: &[u8], assigned_addresses: &[AssignedAddress], allowed_routes: &[IpAddressRange]) -> Result<IcmpErrorInfo, IpPacketError> {
     let info = parse_icmp_error_packet(packet)?;
     bail_if!(info.outer.dst != info.invoking.src, IpPacketError::SpoofedInvokingPacket);
     bail_if!(!assigned_addresses.iter().any(|a| a.contains(info.invoking.src)), IpPacketError::SpoofedInvokingPacket);
-    bail_if!(!allowed_routes.is_empty() && !allowed_routes.iter().any(|r| r.matches(info.invoking.dst, info.invoking.ip_protocol)), IpPacketError::SpoofedInvokingPacket);
+    bail_if!(!allowed_routes.iter().any(|r| r.matches(info.invoking.dst, info.invoking.ip_protocol)), IpPacketError::SpoofedInvokingPacket);
     Ok(info)
 }
 /// Validates an encapsulated IPv4 or IPv6 packet in a single O(1), allocation-free pass per RFC 9484 §6.
@@ -1428,42 +1428,45 @@ pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_
             sfv::BareItem::String(raw) => ProxyId::String(ps_decode_str(raw)?),
             _ => return Err(H3Error::InvalidHeaderValue),
         };
-        let mut entry = ProxyStatusEntry::from_id(id);
-        let mut param_count = 0usize;
-        for (key, val) in item.params.iter() {
-            param_count += 1;
-            bail_if!(param_count > MAX_PROXY_STATUS_PARAMS, H3Error::InvalidHeaderValue);
-            match key {
-                b"error" => match val {
-                    sfv::BareItem::Token(raw) => entry.error = ProxyErrorType::from_token_str(ps_decode_tok(raw)?),
-                    _ => return Err(H3Error::InvalidHeaderValue),
-                },
-                b"rcode" => match val {
-                    sfv::BareItem::String(raw) => entry.rcode = Some(ps_decode_str(raw)?),
-                    _ => return Err(H3Error::InvalidHeaderValue),
-                },
-                b"details" => match val {
-                    sfv::BareItem::String(raw) => entry.details = Some(ps_decode_str(raw)?),
-                    _ => return Err(H3Error::InvalidHeaderValue),
-                },
-                b"received-status" => match val {
-                    sfv::BareItem::Integer(v) if (100..=999).contains(&v) => entry.received_status = Some(v as u16),
-                    _ => return Err(H3Error::InvalidHeaderValue),
-                },
-                b"next-hop" => match val {
-                    sfv::BareItem::Token(raw) => entry.next_hop = Some(Cow::Borrowed(ps_decode_tok(raw)?)),
-                    sfv::BareItem::String(raw) => entry.next_hop = Some(ps_decode_str(raw)?),
-                    _ => return Err(H3Error::InvalidHeaderValue),
-                },
-                b"next-protocol" => match val {
-                    sfv::BareItem::Token(raw) => entry.next_protocol = Some(Cow::Borrowed(ps_decode_tok(raw)?.as_bytes())),
-                    sfv::BareItem::ByteSequence(raw) => entry.next_protocol = Some(ps_decode_b64(raw)?),
-                    _ => return Err(H3Error::InvalidHeaderValue),
-                },
-                _ => {}
+        entries.push(ProxyStatusEntry::from_id(id));
+        if !item.params.is_empty()
+            && let Some(entry) = entries.last_mut()
+        {
+            let mut param_count = 0usize;
+            for (key, val) in item.params.iter() {
+                param_count += 1;
+                bail_if!(param_count > MAX_PROXY_STATUS_PARAMS, H3Error::InvalidHeaderValue);
+                match key {
+                    b"error" => match val {
+                        sfv::BareItem::Token(raw) => entry.error = ProxyErrorType::from_token_str(ps_decode_tok(raw)?),
+                        _ => return Err(H3Error::InvalidHeaderValue),
+                    },
+                    b"rcode" => match val {
+                        sfv::BareItem::String(raw) => entry.rcode = Some(ps_decode_str(raw)?),
+                        _ => return Err(H3Error::InvalidHeaderValue),
+                    },
+                    b"details" => match val {
+                        sfv::BareItem::String(raw) => entry.details = Some(ps_decode_str(raw)?),
+                        _ => return Err(H3Error::InvalidHeaderValue),
+                    },
+                    b"received-status" => match val {
+                        sfv::BareItem::Integer(v) if (100..=999).contains(&v) => entry.received_status = Some(v as u16),
+                        _ => return Err(H3Error::InvalidHeaderValue),
+                    },
+                    b"next-hop" => match val {
+                        sfv::BareItem::Token(raw) => entry.next_hop = Some(Cow::Borrowed(ps_decode_tok(raw)?)),
+                        sfv::BareItem::String(raw) => entry.next_hop = Some(ps_decode_str(raw)?),
+                        _ => return Err(H3Error::InvalidHeaderValue),
+                    },
+                    b"next-protocol" => match val {
+                        sfv::BareItem::Token(raw) => entry.next_protocol = Some(Cow::Borrowed(ps_decode_tok(raw)?.as_bytes())),
+                        sfv::BareItem::ByteSequence(raw) => entry.next_protocol = Some(ps_decode_b64(raw)?),
+                        _ => return Err(H3Error::InvalidHeaderValue),
+                    },
+                    _ => {}
+                }
             }
         }
-        entries.push(entry);
     }
     bail_if!(entries.is_empty(), H3Error::InvalidHeaderValue);
     Ok(entries)
