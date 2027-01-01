@@ -9,64 +9,55 @@
 //! assert_eq!(negotiate_wt_protocol(&offered, &[b"h3.v1"]).unwrap(), Some(b"h3.v1".as_slice()));
 //! assert!(check_same_origin(b"https://app.example.com", b"https", b"app.example.com"));
 //! ```
-
 use crate::{error::H3Error, qpack::QpackScratch, validate::H3RequestHead};
 use alloc::vec::Vec;
+pub use marbhttp_header_secure::webtransport::{
+    check_same_origin, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, OriginPolicy, WebTransportRequest,
+    ORIGIN_HEADER, PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER, WT_PROTOCOL_HEADER,
+};
 use marbhttp_header_secure::{
     uri::parse_authority_bytes,
     webtransport::{self as wt, WtProtocolError},
     ByteSink,
 };
-
-pub use marbhttp_header_secure::webtransport::{
-    check_same_origin, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, OriginPolicy, WebTransportRequest,
-    ORIGIN_HEADER, PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER, WT_PROTOCOL_HEADER,
-};
-
-#[inline]
-const fn map_wt_err(err: WtProtocolError) -> H3Error {
-    match err {
-        WtProtocolError::BufferTooSmall => H3Error::BufferTooSmall,
-        WtProtocolError::OriginRejected => H3Error::RequestRejected,
-        _ => H3Error::InvalidHeaderValue,
-    }
+impl_fns! {
+    const fn map_wt_err(err: WtProtocolError) -> H3Error { match err { WtProtocolError::BufferTooSmall => H3Error::BufferTooSmall, WtProtocolError::OriginRejected => H3Error::RequestRejected,
+    _ => H3Error::InvalidHeaderValue, } }
 }
-
 #[doc = "Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for the `WT-Available-Protocols` header."]
 #[inline]
 pub fn encode_wt_available_protocols<S: ByteSink + ?Sized>(protocols: &[&[u8]], out: &mut S) -> Result<usize, H3Error> {
     wt::encode_wt_available_protocols(protocols, out).map_err(map_wt_err)
 }
-
 #[doc = "Transactionally encodes a single selected WebTransport subprotocol as an RFC 9651 Structured Field String for the `WT-Protocol` header."]
 #[inline]
 pub fn encode_wt_protocol<S: ByteSink + ?Sized>(protocol: &[u8], out: &mut S) -> Result<usize, H3Error> {
     wt::encode_wt_protocol(protocol, out).map_err(map_wt_err)
 }
-
-#[doc = "Parses a `WT-Available-Protocols` RFC 9651 Structured Field List of Strings, unescaping `\\\"` and `\\\\` and ignoring unknown item parameters.\n\nRejects empty lists, inner lists, non-string items, and malformed SFV syntax with [`H3Error::InvalidHeaderValue`]."]
+/// Parses a `WT-Available-Protocols` RFC 9651 Structured Field List of Strings, unescaping `\"` and `\\` and ignoring unknown item parameters.
+///
+/// Rejects empty lists, inner lists, non-string items, and malformed SFV syntax with [`H3Error::InvalidHeaderValue`].
 #[inline]
 pub fn parse_wt_available_protocols(header_value: &[u8]) -> Result<Vec<Vec<u8>>, H3Error> {
     wt::parse_wt_available_protocols(header_value).map_err(map_wt_err)
 }
-
-#[doc = "Decodes a `WT-Protocol` RFC 9651 Structured Field String item, unescaping `\\\"` and `\\\\` and ignoring unknown item parameters.\n\nRejects non-string items and malformed SFV syntax with [`H3Error::InvalidHeaderValue`]."]
+/// Decodes a `WT-Protocol` RFC 9651 Structured Field String item, unescaping `\"` and `\\` and ignoring unknown item parameters.
+///
+/// Rejects non-string items and malformed SFV syntax with [`H3Error::InvalidHeaderValue`].
 #[inline]
 pub fn decode_wt_protocol(header_value: &[u8]) -> Result<Vec<u8>, H3Error> {
     wt::decode_wt_protocol(header_value).map_err(map_wt_err)
 }
-
-/// Selects the first client-offered subprotocol in `offered_header` (`WT-Available-Protocols`) that appears in
-/// `supported`, preserving client preference order.
+/// Selects the first client-offered subprotocol in `offered_header` (`WT-Available-Protocols`) that appears in `supported`, preserving client preference order.
 ///
-/// Validates all members in `offered_header`, ignores unknown SFV item parameters, and returns `Ok(None)` when no
-/// offered subprotocol matches `supported`.
+/// Validates all members in `offered_header`, ignores unknown SFV item parameters, and returns `Ok(None)` when no offered subprotocol matches `supported`.
 #[inline]
 pub fn negotiate_wt_protocol<'a>(offered_header: &[u8], supported: &[&'a [u8]]) -> Result<Option<&'a [u8]>, H3Error> {
     wt::negotiate_wt_protocol(offered_header, supported).map_err(map_wt_err)
 }
-
-#[doc = "Owned connection-level policy for validating the HTTP `Origin` header on incoming WebTransport Extended CONNECT requests.\n\nDefaults to [`Self::SameOrigin`] to protect against Cross-Site WebTransport Hijacking."]
+/// Owned connection-level policy for validating the HTTP `Origin` header on incoming WebTransport Extended CONNECT requests.
+///
+/// Defaults to [`Self::SameOrigin`] to protect against Cross-Site WebTransport Hijacking.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum H3OriginPolicy {
     #[doc = "Requires any present `Origin` header to match the request's `(:scheme, :authority)` via [`check_same_origin`] (permits non-browser clients that omit `Origin`)."]
@@ -77,7 +68,6 @@ pub enum H3OriginPolicy {
     #[doc = "Accepts any request regardless of `Origin` (use only when authentication is enforced out-of-band)."]
     AllowAny,
 }
-
 pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScratch, policy: &H3OriginPolicy) -> Result<(), H3Error> {
     let scheme = head.scheme(scratch).filter(|s| *s == b"https").ok_or(H3Error::InvalidPseudoHeader)?;
     let authority = head.authority(scratch).filter(|a| !a.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
@@ -97,13 +87,11 @@ pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScr
     };
     res.map_err(map_wt_err)
 }
-
 /// Server-side WebTransport over HTTP/3 Extended CONNECT request validator.
 ///
 /// Validates `:method = CONNECT`, `:protocol = webtransport`, non-empty `:scheme`, valid non-empty `:authority`, and
 /// non-empty `:path`, enforces `origin_policy` against the `Origin` header (rejecting duplicate `Origin` headers with
-/// [`H3Error::InvalidHeaderValue`] and disallowed origins with [`H3Error::RequestRejected`]), and negotiates an
-/// optional subprotocol from `WT-Available-Protocols` via [`negotiate_wt_protocol`].
+/// [`H3Error::InvalidHeaderValue`] and disallowed origins with [`H3Error::RequestRejected`]), and negotiates an optional subprotocol from `WT-Available-Protocols` via [`negotiate_wt_protocol`].
 pub fn parse_webtransport_request<'a, 'b>(head: &H3RequestHead, scratch: &'a QpackScratch, origin_policy: OriginPolicy<'_>, supported_protocols: &[&'b [u8]]) -> Result<WebTransportRequest<'a, 'b>, H3Error> {
     bail_if!(head.method(scratch) != b"CONNECT" || head.protocol(scratch) != Some(PROTOCOL_WEBTRANSPORT), H3Error::InvalidPseudoHeader);
     let scheme = head.scheme(scratch).filter(|s| *s == b"https").ok_or(H3Error::InvalidPseudoHeader)?;
