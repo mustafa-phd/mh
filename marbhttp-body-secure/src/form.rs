@@ -25,7 +25,6 @@ pub struct SecureFormConfig {
 }
 impl SecureFormConfig {
     #[doc = "Creates a new hardened configuration with conservative caps (`256` fields, `256` B names, `64` KiB values, `1` MiB total, strict `%XX`, NUL rejection, UTF-8 validation)."]
-    #[inline]
     pub const fn new() -> Self {
         Self {
             inner: FormConfig::new()
@@ -39,7 +38,6 @@ impl SecureFormConfig {
         }
     }
     #[doc = "Sets the underlying [`FormConfig`] limits while keeping `strict_percent = true`."]
-    #[inline(always)]
     pub const fn with_limits(mut self, limits: FormConfig) -> Self {
         (self.inner = limits.with_strict_percent(true), self).1
     }
@@ -54,13 +52,11 @@ impl SecureFormConfig {
 }
 marbhttp_header_secure::impl_default!(SecureFormConfig => Self::new());
 impl marbhttp_body::form::FormPolicy for SecureFormConfig {
-    #[inline(always)]
     fn config(&self) -> FormConfig {
         self.inner.with_strict_percent(true)
     }
 }
 impl marbhttp_body::form::FormEncodePolicy for SecureFormConfig {
-    #[inline(always)]
     fn limits(&self) -> Option<FormConfig> {
         Some(self.inner.with_strict_percent(true))
     }
@@ -73,18 +69,15 @@ pub type SecureFormDecoder = FormDecoder<SecureFormConfig>;
 pub struct SecureFormEncoder(FormEncoder<SecureFormConfig>);
 impl SecureFormEncoder {
     #[doc = "Creates a new hardened form encoder enforcing `config`."]
-    #[inline(always)]
     pub const fn new(config: SecureFormConfig) -> Self {
         Self(FormEncoder::with_policy(config))
     }
     #[doc = "Consumes this encoder and returns the underlying policy-parameterized [`FormEncoder`]."]
-    #[inline(always)]
     pub const fn into_inner(self) -> FormEncoder<SecureFormConfig> {
         self.0
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureFormWriter`]."]
-    #[inline(always)]
     pub const fn into_writer<W>(self, writer: W) -> SecureFormWriter<W> {
         FormWriter::new(writer, self)
     }
