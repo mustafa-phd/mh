@@ -343,3 +343,85 @@ fn multipart_utf8_filename_single_pass_with_and_without_extra_headers() {
     assert_eq!(bodies, vec![b"hello1".as_slice(), b"hello2".as_slice(), b"hello3".as_slice()]);
     assert!(wire.windows(18).any(|w| w == b"filename*=UTF-8''r"));
 }
+
+#[test]
+fn brotli_default_level_static_dict_and_transcoder_pipeline() {
+    use alloc::vec;
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CompressionLevel, ContentEncoding, ContentTranscoder, GzipEncoder, StreamCodec, ZstdDecoder};
+
+    let text = b"<!DOCTYPE html><html><head><title>Documentation</title></head><body><div class=\"container\"><h1>Welcome to the documentation</h1><p>This is a standard web response with common English words, headers, content-type, authorization, and application/json payloads.</p></div></body></html>";
+    let mut br_enc = BrotliEncoder::with_level(CompressionLevel::Default);
+    let mut br_out = vec![0u8; text.len() + 256];
+    let ep = br_enc.process(text, &mut br_out, true).unwrap();
+    assert!(ep.finished);
+    br_out.truncate(ep.produced);
+    assert!(br_out.len() < text.len());
+    let mut br_dec = BrotliDecoder::new();
+    let mut back = vec![0u8; text.len() + 64];
+    let dp = br_dec.process(&br_out, &mut back, true).unwrap();
+    assert!(dp.finished);
+    assert_eq!(&back[..dp.produced], text.as_slice());
+
+    // Transcode gzip -> zstd via both stack-direct fast path and tiny-output spill path.
+    let mut gz = GzipEncoder::new();
+    let mut gz_wire = vec![0u8; text.len() + 256];
+    let gp = gz.process(text, &mut gz_wire, true).unwrap();
+    assert!(gp.finished);
+    gz_wire.truncate(gp.produced);
+
+    for out_chunk in [2048usize, 24usize] {
+        let mut tc = ContentTranscoder::from_encodings(ContentEncoding::Gzip, ContentEncoding::Zstd, CompressionLevel::Default).unwrap();
+        let mut zstd_wire = alloc::vec::Vec::new();
+        let mut tmp = vec![0u8; out_chunk];
+        let mut pos = 0usize;
+        loop {
+            let p = tc.process(&gz_wire[pos..], &mut tmp, true).unwrap();
+            pos += p.consumed;
+            zstd_wire.extend_from_slice(&tmp[..p.produced]);
+            if p.finished {
+                break;
+            }
+            assert!(p.consumed > 0 || p.produced > 0);
+        }
+        let mut zd = ZstdDecoder::new();
+        let mut dec = vec![0u8; text.len() + 64];
+        let zp = zd.process(&zstd_wire, &mut dec, true).unwrap();
+        assert!(zp.finished);
+        assert_eq!(&dec[..zp.produced], text.as_slice());
+    }
+}
+
+#[test]
+fn codec_oneshot_streaming_parity_and_rodata_boundaries() {
+    use alloc::vec;
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CompressionLevel, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder};
+    fn check_parity<E: StreamCodec, D: StreamCodec>(mut enc: E, mut d1: D, mut d2: D, raw: &[u8]) {
+        let mut wire = vec![0u8; raw.len() + 512];
+        let ep = enc.process(raw, &mut wire, true).unwrap();
+        assert!(ep.finished);
+        wire.truncate(ep.produced);
+        let mut one = vec![0u8; raw.len() + 64];
+        let p1 = d1.process(&wire, &mut one, true).unwrap();
+        assert!(p1.finished && &one[..p1.produced] == raw);
+        let (mut st, mut tmp, mut pos) = (alloc::vec::Vec::new(), [0u8; 7], 0usize);
+        loop {
+            let end = (pos + 1).min(wire.len());
+            let p = d2.process(&wire[pos..end], &mut tmp, end == wire.len()).unwrap();
+            pos += p.consumed;
+            st.extend_from_slice(&tmp[..p.produced]);
+            if p.finished {
+                break;
+            }
+            assert!(p.consumed > 0 || p.produced > 0);
+        }
+        assert_eq!((pos, st.as_slice()), (wire.len(), raw));
+    }
+    for len in [31usize, 64, 130] {
+        let raw: alloc::vec::Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        check_parity(ZlibEncoder::new(), ZlibDecoder::new(), ZlibDecoder::new(), &raw);
+        check_parity(GzipEncoder::new(), GzipDecoder::new(), GzipDecoder::new(), &raw);
+    }
+    let br = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>The quick brown fox jumps over the lazy dog. \x80\xfe\xff\x01\x7f</body></html>".repeat(8);
+    check_parity(BrotliEncoder::with_level(CompressionLevel::Default), BrotliDecoder::new(), BrotliDecoder::new(), &br);
+    check_parity(ZstdEncoder::new().with_checksum(true), ZstdDecoder::new(), ZstdDecoder::new(), &vec![b'Z'; 4096]);
+}

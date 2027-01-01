@@ -352,3 +352,141 @@ fn seeded_direct_dir_lifecycle_and_collision_overflow() {
     dir.clear();
     assert!(!dir.is_allocated());
 }
+
+#[test]
+fn pub_api_no_std_coverage_compression_early_forwarded_sig_origin_timing_trailer() {
+    use core::net::{Ipv4Addr, Ipv6Addr};
+    use marbhttp_header_secure::compression_dict::UseAsDictionary;
+    use marbhttp_header_secure::early_data::{EarlyDataDecision, EarlyDataPolicy, EarlyDataRequest, TooEarlyReason};
+    use marbhttp_header_secure::forwarded::{parse_ipv4_addr, parse_ipv6_addr};
+    use marbhttp_header_secure::http_sig::{encode_signature_b64, parse_signature_input, ComponentId, DerivedComponent, HttpSigError};
+    use marbhttp_header_secure::origin::{self, payload_len};
+    use marbhttp_header_secure::server_timing::is_valid_duration;
+    use marbhttp_header_secure::{KnownHeader, SliceSink, TrailerAllowlist, TrailerAllowlistError};
+
+    // UseAsDictionary::with_id, with_type
+    let dict = UseAsDictionary::new(b"/app/*.js").with_id(b"dict-v1").with_type(b"raw");
+    assert_eq!((dict.id, dict.dict_type), (Some(b"dict-v1".as_slice()), Some(b"raw".as_slice())));
+
+    // EarlyDataPolicy::with_allow_safe_methods, with_allow_query_string, with_allow_authenticated
+    let deny_safe = EarlyDataPolicy::new().with_allow_safe_methods(false);
+    assert_eq!(deny_safe.evaluate(&EarlyDataRequest::new(b"GET", b"/ok").with_has_early_data_header(true)), EarlyDataDecision::RejectTooEarly(TooEarlyReason::PolicyRejectAll));
+    let allow_all = EarlyDataPolicy::new().with_allow_safe_methods(true).with_allow_query_string(true).with_allow_authenticated(true);
+    let auth_q = EarlyDataRequest::new(b"GET", b"/items?p=1").with_has_early_data_header(true).with_has_credentials(true);
+    assert_eq!(allow_all.evaluate(&auth_q), EarlyDataDecision::Allow);
+    assert_eq!(
+        EarlyDataPolicy::new().with_allow_query_string(false).evaluate(&EarlyDataRequest::new(b"GET", b"/a?b=1").with_has_early_data_header(true)),
+        EarlyDataDecision::RejectTooEarly(TooEarlyReason::QueryStringDisallowed)
+    );
+    assert_eq!(
+        EarlyDataPolicy::new().with_allow_authenticated(false).evaluate(&EarlyDataRequest::new(b"GET", b"/a").with_has_early_data_header(true).with_has_credentials(true)),
+        EarlyDataDecision::RejectTooEarly(TooEarlyReason::AuthenticatedDisallowed)
+    );
+
+    // forwarded::parse_ipv4_addr, parse_ipv6_addr
+    assert_eq!(parse_ipv4_addr(b"192.0.2.42"), Some(Ipv4Addr::new(192, 0, 2, 42)));
+    assert_eq!(parse_ipv4_addr(b"01.2.3.4"), None);
+    assert_eq!(parse_ipv4_addr(b"1.2.3"), None);
+    assert_eq!(parse_ipv6_addr(b"2001:db8::1"), Some(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
+    assert_eq!(parse_ipv6_addr(b"::ffff:192.0.2.1"), Some(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc000, 0x0201)));
+    assert_eq!(parse_ipv6_addr(b"not-an-ip"), None);
+
+    // http_sig: ComponentId::with_tr, is_derived; SignatureInputEntry::inner_list; encode_signature_b64
+    let tr_comp = ComponentId::field(b"x-trailer").with_tr(true);
+    assert!(tr_comp.tr && !tr_comp.is_derived());
+    assert!(ComponentId::derived(DerivedComponent::Method).is_derived());
+    let entry = parse_signature_input(b"sig1=(\"@method\" \"@authority\");created=1700000000").next().unwrap().unwrap();
+    assert_eq!(entry.inner_list().iter().count(), 2);
+    let mut sig_buf = [0u8; 64];
+    let n = encode_signature_b64(b"sig1", b"AAAA", &mut SliceSink::new(&mut sig_buf)).unwrap();
+    assert_eq!(&sig_buf[..n], b"sig1=:AAAA:");
+    assert_eq!(encode_signature_b64(b"BAD!", b"AAAA", &mut SliceSink::new(&mut sig_buf)), Err(HttpSigError::InvalidLabel));
+
+    // origin::write_payload_into_slice
+    let origins: &[&[u8]] = &[b"https://a.example", b"https://b.example"];
+    let mut obuf = [0u8; 64];
+    let olen = origin::write_payload_into_slice(origins, &mut obuf);
+    assert_eq!(olen, payload_len(origins).unwrap());
+    assert_eq!(&obuf[..2], &(17u16).to_be_bytes());
+    assert_eq!(&obuf[2..19], b"https://a.example");
+
+    // server_timing::is_valid_duration
+    assert!(is_valid_duration(b"0") && is_valid_duration(b"123.45"));
+    assert!(!is_valid_duration(b"") && !is_valid_duration(b".5") && !is_valid_duration(b"12.") && !is_valid_duration(b"-1"));
+
+    // TrailerAllowlist: empty_with_seed, with_known, try_from_slice_with_seed, from_slice_with_seed, from_slice, from_trailer_header_with_seed
+    let al_known = TrailerAllowlist::empty_with_seed(0x1234_5678).with_known(KnownHeader::ETag);
+    assert!(al_known.contains(b"ETag") && !al_known.contains(b"X-Other"));
+    let al_try = TrailerAllowlist::try_from_slice_with_seed(&[b"X-Sig", b"ETag"], 0xCAFE).unwrap();
+    assert!(al_try.contains(b"x-sig") && al_try.contains(b"etag"));
+    let al_slice_seed = TrailerAllowlist::from_slice_with_seed(&[b"X-Hash"], 0xBEEF);
+    assert!(al_slice_seed.contains(b"x-hash") && !al_slice_seed.is_overflowed());
+    let al_slice = TrailerAllowlist::from_slice(&[b"X-Check"]);
+    assert!(al_slice.contains(b"x-check") && !al_slice.is_overflowed());
+    let too_many: [&[u8]; 17] = [b"x-0", b"x-1", b"x-2", b"x-3", b"x-4", b"x-5", b"x-6", b"x-7", b"x-8", b"x-9", b"x-a", b"x-b", b"x-c", b"x-d", b"x-e", b"x-f", b"x-g"];
+    assert_eq!(TrailerAllowlist::try_from_slice_with_seed(&too_many, 1), Err(TrailerAllowlistError::Overflow));
+    assert!(TrailerAllowlist::from_slice(&too_many).is_overflowed());
+    let al_hdr = TrailerAllowlist::from_trailer_header_with_seed(b"X-Trace, ETag", 0x9999).unwrap();
+    assert!(al_hdr.contains(b"x-trace") && al_hdr.contains(b"etag"));
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn pub_api_alloc_coverage_altsvc_cookie_head_map_pool() {
+    extern crate alloc;
+    use marbhttp_header_secure::altsvc::{AltSvc, AltSvcCache, AltSvcCacheConfig};
+    use marbhttp_header_secure::cookie::{CookieJar, Cookies, HttpDate, SetCookie};
+    use marbhttp_header_secure::pool::{AcquireOutcome, ConnectionPool, PoolConfig};
+    use marbhttp_header_secure::redirect::{RedirectRelation, RedirectSanitizeConfig};
+    use marbhttp_header_secure::{HeaderMap, OriginKey, RequestHead, SliceSink};
+
+    // AltSvcCache::ingest, clear_origin; CachedAltSvc::is_expired, is_h3
+    let origin = OriginKey::new(b"https", b"example.com", 443);
+    let mut cache = AltSvcCache::new(AltSvcCacheConfig::new());
+    let parsed = AltSvc::parse(b"h3=\":443\"; ma=60, h2=\":8443\"; ma=120").unwrap();
+    cache.ingest(&origin, parsed, 100);
+    let alts = cache.lookup(&origin, 100);
+    assert_eq!(alts.len(), 2);
+    assert!(alts[0].is_h3() && !alts[0].is_expired(159) && alts[0].is_expired(160));
+    assert!(!alts[1].is_h3() && !alts[1].is_expired(200));
+    cache.clear_origin(&origin);
+    assert!(cache.lookup(&origin, 100).is_empty());
+
+    // Cookies::combine; CookieJar::store_set_cookie_at, write_cookie_header_at
+    let mut cookies = Cookies::from_headers([b"a=1".as_slice()]).unwrap();
+    cookies.combine(b"b=2; c=3").unwrap();
+    assert_eq!((cookies.get(b"a"), cookies.get(b"b"), cookies.get(b"c")), (Some(b"1".as_slice()), Some(b"2".as_slice()), Some(b"3".as_slice())));
+    let mut jar = CookieJar::new();
+    let now = HttpDate::from_unix_secs(1_700_000_000).unwrap();
+    let sc = SetCookie::parse(b"sid=xyz; Path=/; Max-Age=3600; Secure").unwrap();
+    assert!(jar.store_set_cookie_at(&sc, b"example.com", b"/", true, now).unwrap());
+    let mut cbuf = [0u8; 64];
+    let clen = jar.write_cookie_header_at(b"example.com", b"/app", true, now, &mut SliceSink::new(&mut cbuf)).unwrap();
+    assert_eq!(&cbuf[..clen], b"sid=xyz");
+
+    // RequestHead::sanitize_redirect_with_config
+    let mut head = RequestHead::new(b"GET", b"/old").unwrap();
+    head.headers_mut().append(b"authorization", b"Bearer secret").unwrap();
+    head.headers_mut().append(b"x-keep", b"1").unwrap();
+    let rel = head.sanitize_redirect_with_config(b"https://a.example/old", b"https://b.example/new", &RedirectSanitizeConfig::new()).unwrap();
+    assert_eq!(rel, RedirectRelation::CrossOrigin);
+    assert!(head.headers().get(b"authorization").is_none() && head.headers().get(b"x-keep") == Some(b"1".as_slice()));
+
+    // HeaderMap::retain_with_flags
+    let mut map = HeaderMap::new();
+    map.append_sensitive(b"authorization", b"secret").unwrap();
+    map.append(b"x-public", b"ok").unwrap();
+    map.retain_with_flags(|_name, _val, sensitive| !sensitive);
+    assert_eq!(map.len(), 1);
+    assert!(map.get(b"authorization").is_none() && map.get(b"x-public") == Some(b"ok".as_slice()));
+
+    // ConnectionPool::clear_origin
+    let mut pool: ConnectionPool<u32> = ConnectionPool::new(PoolConfig::new());
+    assert_eq!(pool.acquire(&origin, 100), Ok(AcquireOutcome::NeedNew));
+    assert_eq!(pool.acquire(&origin, 100), Ok(AcquireOutcome::NeedNew));
+    assert_eq!(pool.release(&origin, 7, 101), None);
+    assert_eq!(pool.release(&origin, 8, 102), None);
+    let evicted = pool.clear_origin(&origin);
+    assert_eq!(evicted, alloc::vec![7, 8]);
+    assert_eq!(pool.stats().total_idle, 0);
+}

@@ -399,3 +399,173 @@ fn request_head_with_uri_builder_inline_and_heap_targets() {
     let heap_req = RequestHead::with_uri_builder(b"GET", &UriBuilder::new().scheme(b"https").host(b"api.example.com").port(8443).path(b"/v2/orders/12345/items").query(b"limit=50&cursor=abc_123"), &cfg).unwrap();
     assert_eq!((inline_req.target(), heap_req.target()), (b"/v2/orders/12345?limit=50".as_slice(), b"https://api.example.com:8443/v2/orders/12345/items?limit=50&cursor=abc_123".as_slice()));
 }
+
+#[test]
+fn hot_path_validation_underscore_17_32_connection_and_ge32_values() {
+    use marbhttp_header_secure::{
+        altsvc::{encode_entries, AltSvc, AltSvcEntry},
+        redirect::{classify_redirect, format_host_for_uri, parse_uri_origin, RedirectError, RedirectRelation},
+        server_timing::{encode_server_timing, parse_server_timing, ServerTimingMetric},
+        validate_preparsed_request_headers, validate_request_headers_strict, Header, SecureError, SliceSink, Span,
+    };
+
+    // 1. Single-token custom Connection header stays valid; framing header in Connection rejected
+    let raw_custom_conn = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: x-custom-hop\r\n\r\n";
+    let hs_custom = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }, Header { name: Span { off: 35, len: 10 }, value: Span { off: 47, len: 12 } }];
+    let cfg = SecureConfig::default();
+    let m1 = validate_request_headers_strict(raw_custom_conn, &hs_custom, &cfg, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
+    let m2 = validate_preparsed_request_headers(raw_custom_conn, &hs_custom, &cfg, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
+    assert_eq!(m1, m2);
+    assert!(!m1.connection.has_close() && !m1.connection.has_keep_alive() && !m1.connection.has_upgrade());
+
+    let raw_bad_conn = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Content-Length\r\n\r\n";
+    let hs_bad = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }, Header { name: Span { off: 35, len: 10 }, value: Span { off: 47, len: 14 } }];
+    assert_eq!(validate_request_headers_strict(raw_bad_conn, &hs_bad, &cfg, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })), Err(SecureError::ConnectionListsFramingHeader));
+    assert_eq!(validate_preparsed_request_headers(raw_bad_conn, &hs_bad, &cfg, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })), Err(SecureError::ConnectionListsFramingHeader));
+
+    // 2. 17..=32B header name with underscore on trusted path with strict_no_underscores
+    let raw_us = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Custom-Long_Header: ok\r\n\r\n";
+    let hs_us = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }, Header { name: Span { off: 35, len: 20 }, value: Span { off: 57, len: 2 } }];
+    let strict_us = SecureConfig::default().with_strict_no_underscores(true);
+    assert_eq!(validate_preparsed_request_headers(raw_us, &hs_us, &strict_us, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })), Err(SecureError::UnderscoreInHeaderName));
+
+    // 3. >= 32B and > 64B header value validation (exercises is_all_ascii_range_32_64 and _gt64)
+    let mut raw_long = [0u8; 256];
+    let prefix = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Long: ";
+    raw_long[..prefix.len()].copy_from_slice(prefix);
+    for len in [32usize, 48, 64, 65, 128] {
+        let voff = prefix.len();
+        raw_long[voff..voff + len].fill(b'a');
+        raw_long[voff + len..voff + len + 4].copy_from_slice(b"\r\n\r\n");
+        let total = voff + len + 4;
+        let hs = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }, Header { name: Span { off: 35, len: 6 }, value: Span { off: voff as u32, len: len as u32 } }];
+        assert!(validate_request_headers_strict(&raw_long[..total], &hs, &cfg, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
+
+        // Inject CTL byte at last position -> must fail
+        raw_long[voff + len - 1] = 0x07;
+        assert_eq!(validate_request_headers_strict(&raw_long[..total], &hs, &cfg, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })), Err(SecureError::MalformedHeaderValue));
+    }
+
+    // 4. Alt-Svc merged :port" encoding, Server-Timing SWAR scan, Redirect single-pass scan
+    let mut abuf = [0u8; 128];
+    let mut asink = SliceSink::new(&mut abuf);
+    encode_entries(&[AltSvcEntry::new(b"h3", Some(b"cdn.example.com"), 443).with_max_age(3600).with_persist(true), AltSvcEntry::new(b"h2", None, 8443)], &mut asink).unwrap();
+    assert_eq!(asink.as_slice(), b"h3=\"cdn.example.com:443\"; ma=3600; persist=1, h2=\":8443\"");
+    assert_eq!(AltSvc::parse(asink.as_slice()).unwrap().iter().count(), 2);
+
+    let mut stbuf = [0u8; 128];
+    let mut stsink = SliceSink::new(&mut stbuf);
+    encode_server_timing(&[ServerTimingMetric::new(b"database-query-primary").with_dur(b"12.34").with_desc(b"hit")], &mut stsink).unwrap();
+    let parsed_m = parse_server_timing(stsink.as_slice()).next().unwrap().unwrap();
+    assert_eq!((parsed_m.name, parsed_m.dur, parsed_m.desc), (b"database-query-primary".as_slice(), Some(b"12.34".as_slice()), Some(b"hit".as_slice())));
+
+    assert_eq!(parse_uri_origin(b"https://user:pass@example.com/a"), Err(RedirectError::InvalidUri));
+    assert_eq!(parse_uri_origin(b"https://example.com/a\r\nb"), Err(RedirectError::InvalidUri));
+    assert_eq!(classify_redirect(b"https://example.com:443/a", b"https://example.com/b").unwrap(), RedirectRelation::SameOrigin);
+    assert_eq!(classify_redirect(b"https://example.com/a", b"http://example.com/b").unwrap(), RedirectRelation::SchemeDowngrade);
+    let mut hbuf = [0u8; 64];
+    let mut hsink = SliceSink::new(&mut hbuf);
+    format_host_for_uri(b"https://example.com:8443/path", &mut hsink).unwrap();
+    assert_eq!(hsink.as_slice(), b"example.com:8443");
+}
+
+#[test]
+fn static_lookup_tables_are_64b_cache_line_aligned() {
+    use marbhttp_header_secure::{_swar, HEX_LUT_STATIC, TE_TOKEN_CHARS_STATIC};
+
+    let check = |ptr: *const (), name: &str| {
+        assert_eq!(ptr.addr() % 64, 0, "{name} must be 64-byte aligned");
+    };
+    check(core::ptr::from_ref(&HEX_LUT_STATIC).cast(), "HEX_LUT_STATIC");
+    check(core::ptr::from_ref(&TE_TOKEN_CHARS_STATIC).cast(), "TE_TOKEN_CHARS_STATIC");
+    check(core::ptr::from_ref(&_swar::CHAR_FLAGS).cast(), "_swar::CHAR_FLAGS");
+    check(core::ptr::from_ref(&_swar::DEC_PAIRS_STATIC).cast(), "_swar::DEC_PAIRS_STATIC");
+    check(core::ptr::from_ref(&_swar::HEX_LOWER_STATIC).cast(), "_swar::HEX_LOWER_STATIC");
+    check(core::ptr::from_ref(&_swar::HEX_UPPER_STATIC).cast(), "_swar::HEX_UPPER_STATIC");
+    check(core::ptr::from_ref(&_swar::SHA256_K).cast(), "_swar::SHA256_K");
+    check(core::ptr::from_ref(&_swar::SHA512_K).cast(), "_swar::SHA512_K");
+}
+
+#[test]
+fn value_control_free_avx2_chunk_boundaries() {
+    use marbhttp_header_secure::value_control_free;
+
+    for &len in &[0usize, 1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129, 255, 256, 512, 1024, 2048, 4096] {
+        let mut buf = vec![b'a'; len];
+        assert!(value_control_free(&buf), "clean len={len}");
+        if len > 0 {
+            for &pos in &[0, len / 2, len - 1, 31.min(len - 1), 32.min(len - 1), 63.min(len - 1), 64.min(len - 1)] {
+                for &bad in &[0x00u8, 0x01, 0x0a, 0x0d, 0x1f, 0x7f] {
+                    buf[pos] = bad;
+                    assert!(!value_control_free(&buf), "expected false for len={len} pos={pos} bad={bad:#x}");
+                }
+                buf[pos] = b'\t';
+                assert!(value_control_free(&buf), "HTAB allowed at len={len} pos={pos}");
+                buf[pos] = 0x80;
+                assert!(value_control_free(&buf), "obs-text allowed at len={len} pos={pos}");
+                buf[pos] = b'a';
+            }
+        }
+    }
+}
+
+#[test]
+fn value_control_free_and_relaxed_accumulated_simd_boundaries() {
+    use marbhttp_header_secure::{validate_response_headers, value_control_free, Header, Span};
+
+    let lengths = [0usize, 1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129, 217, 231, 256, 300];
+    let mut buf = [b'a'; 300];
+
+    for &len in &lengths {
+        let slice = &mut buf[..len];
+        slice.fill(b'x');
+        assert!(value_control_free(slice), "clean len={len}");
+
+        // Tab is permitted in strict control-free values (via slow-path fallback)
+        if len > 0 {
+            for pos in [0, len / 2, len - 1] {
+                slice[pos] = b'\t';
+                assert!(value_control_free(slice), "tab allowed len={len} pos={pos}");
+                slice[pos] = b'x';
+            }
+        }
+
+        // Forbidden control bytes at every critical boundary position
+        for bad in [0x00u8, 0x01, 0x08, 0x0a, 0x0d, 0x1f, 0x7f] {
+            for pos in [0, 1, 31, 32, 63, 64, 95, 96, 127, 128, len.saturating_sub(33), len.saturating_sub(32), len.saturating_sub(1)] {
+                if pos < len {
+                    slice[pos] = bad;
+                    assert!(!value_control_free(slice), "bad=0x{bad:02x} len={len} pos={pos}");
+                    slice[pos] = b'x';
+                }
+            }
+        }
+    }
+
+    // Exercise relaxed response value validation path (`value_relaxed_free_ge32`)
+    // across lengths >= 32 (32, 63, 64, 65, 96, 128, 217, 231)
+    let cfg_relaxed = SecureConfig::new().with_allow_relaxed_header_values(true);
+    let mut resp = [0u8; 320];
+    let prefix = b"HTTP/1.1 200 OK\r\nX-Cookie: ";
+    for &vlen in &[32usize, 63, 64, 65, 96, 128, 217, 231] {
+        let total = prefix.len() + vlen + 4;
+        resp[..prefix.len()].copy_from_slice(prefix);
+        resp[prefix.len()..prefix.len() + vlen].fill(b'v');
+        resp[prefix.len() + vlen..total].copy_from_slice(b"\r\n\r\n");
+        let hdrs = [Header { name: Span { off: 17, len: 8 }, value: Span { off: 27, len: vlen as u32 } }];
+        // Clean relaxed value with non-NUL/CR/LF control byte 0x01 passes under relaxed response values
+        resp[prefix.len() + vlen - 1] = 0x01;
+        assert!(validate_response_headers(&resp[..total], &hdrs, &cfg_relaxed, 1, Some(200)).is_ok(), "relaxed 0x01 vlen={vlen}");
+
+        // NUL, CR, LF must be rejected even under relaxed response values at start, middle, and end
+        for bad in [0x00u8, b'\r', b'\n'] {
+            for pos in [0, 31, 32, 63, 64, vlen / 2, vlen - 1] {
+                if pos < vlen {
+                    resp[prefix.len() + pos] = bad;
+                    assert!(validate_response_headers(&resp[..total], &hdrs, &cfg_relaxed, 1, Some(200)).is_err(), "relaxed bad=0x{bad:02x} vlen={vlen} pos={pos}");
+                    resp[prefix.len() + pos] = b'v';
+                }
+            }
+        }
+    }
+}

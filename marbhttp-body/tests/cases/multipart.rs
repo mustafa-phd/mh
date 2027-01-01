@@ -1687,3 +1687,35 @@ fn utf8_filename_single_pass_boundaries_and_rollback() {
         assert_eq!(from_body[1].body, b"payload");
     }
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn multipart_rule_session_and_cd_parity() {
+    use alloc::vec::Vec;
+    use marbhttp_body::multipart::{collect_multipart_bounded_with_rules, parse_content_disposition, FieldRule, MultipartConfig, MultipartDecoder, MultipartError, MultipartFieldRules, MultipartStep};
+    let cd = parse_content_disposition(b"form-data; name=\"f\\\"01\"; filename=\"a.txt\"").unwrap();
+    assert_eq!((cd.disposition_type, cd.name, cd.filename), (b"form-data".as_slice(), Some(b"f\\\"01".as_slice()), Some(b"a.txt".as_slice())));
+    let names: Vec<alloc::string::String> = (0..20).map(|i| alloc::format!("field_{i:02}")).collect();
+    let rule_vec: Vec<FieldRule<'_>> = names.iter().map(|n| FieldRule::new(n.as_bytes()).with_max_body(4)).collect();
+    let (rules, wire) = (MultipartFieldRules::allowlist(&rule_vec), b"--b\r\nContent-Disposition: form-data; name=\"field_19\"\r\n\r\n1234\r\n--b--\r\n");
+    let mut dec = MultipartDecoder::new(b"b", MultipartConfig::new()).unwrap();
+    let parts = collect_multipart_bounded_with_rules(&mut dec, wire, 1024, &rules).unwrap();
+    assert_eq!((parts.len(), parts[0].name.as_deref(), parts[0].body.as_slice()), (1, Some(b"field_19".as_slice()), b"1234".as_slice()));
+    dec.reset();
+    let (mut sess, mut pos) = (dec.rule_session(&rules), 0usize);
+    while !sess.is_done() {
+        pos += match sess.step(&wire[pos..]).unwrap() {
+            MultipartStep::PartStart { consumed }
+            | MultipartStep::Header { consumed, .. }
+            | MultipartStep::HeadersEnd { consumed }
+            | MultipartStep::Body { consumed, .. }
+            | MultipartStep::PartEnd { consumed }
+            | MultipartStep::Done { consumed }
+            | MultipartStep::Incomplete { consumed } => consumed,
+        };
+    }
+    assert_eq!(pos, wire.len());
+    drop(sess);
+    dec.reset();
+    assert_eq!(collect_multipart_bounded_with_rules(&mut dec, b"--b\r\nContent-Disposition: form-data; name=\"field_19\"\r\n\r\n12345\r\n--b--\r\n", 1024, &rules), Err(MultipartError::PartBodyTooLarge));
+}

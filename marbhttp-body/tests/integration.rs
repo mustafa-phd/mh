@@ -71,8 +71,6 @@ mod multipart;
 mod sse_form;
 #[path = "cases/streaming_codecs.rs"]
 mod streaming_codecs;
-#[path = "cases/wave112a.rs"]
-mod wave112a;
 #[path = "cases/zstd_conformance.rs"]
 mod zstd_conformance;
 #[cfg(feature = "alloc")]

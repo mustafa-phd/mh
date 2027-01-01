@@ -250,3 +250,21 @@ fn retain_repeated_1024_known_and_custom_correctness() {
         assert_map_consistent(&map, &expected);
     }
 }
+
+#[test]
+fn header_map_retain_small_multi_value_and_single_value() {
+    let mut m = marbhttp_header_secure::HeaderMap::new();
+    m.append(b"x-a", b"1").unwrap();
+    m.append(b"set-cookie", b"c1=v1").unwrap();
+    m.append(b"host", b"example.com").unwrap();
+    m.append(b"set-cookie", b"c2=v2").unwrap();
+    m.append(b"x-b", b"2").unwrap();
+    m.append(b"set-cookie", b"c3=v3").unwrap();
+    m.retain(|name, val| !(name.eq_ignore_ascii_case(b"set-cookie") && val == b"c2=v2") && !name.eq_ignore_ascii_case(b"x-a"));
+    assert_eq!(m.len(), 4);
+    assert_eq!(m.get(b"host"), Some(&b"example.com"[..]));
+    assert_eq!(m.get(b"x-a"), None);
+    assert_eq!(m.get(b"x-b"), Some(&b"2"[..]));
+    let cookies: Vec<&[u8]> = m.get_all(b"set-cookie").collect();
+    assert_eq!(cookies, vec![&b"c1=v1"[..], &b"c3=v3"[..]]);
+}

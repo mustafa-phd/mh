@@ -28,27 +28,16 @@ mod header_map_retain;
 mod hot_paths_and_avx2;
 #[path = "cases/parity_codecs.rs"]
 mod parity_codecs;
+#[cfg(feature = "alloc")]
+#[path = "cases/pool.rs"]
+mod pool;
 #[path = "cases/security_and_unwind_regressions.rs"]
 mod security_and_unwind_regressions;
 #[path = "cases/shared_primitives.rs"]
 mod shared_primitives;
 #[path = "cases/suite.rs"]
 mod suite;
+#[path = "cases/transcode.rs"]
+mod transcode;
 #[path = "cases/uri_cookie_sink.rs"]
 mod uri_cookie_sink;
-#[path = "cases/wave100_rfc_and_perf.rs"]
-mod wave100_rfc_and_perf;
-#[path = "cases/wave101_early_data_altsvc_pool.rs"]
-mod wave101_early_data_altsvc_pool;
-#[path = "cases/wave107_2_unification.rs"]
-mod wave107_2_unification;
-#[path = "cases/wave110_vectored_pool_perf.rs"]
-mod wave110_vectored_pool_perf;
-#[path = "cases/wave111a_perf_compaction.rs"]
-mod wave111a_perf_compaction;
-#[path = "cases/wave112d_pool_altsvc_transcode.rs"]
-mod wave112d_pool_altsvc_transcode;
-#[path = "cases/wave112i_pool_security_and_simd.rs"]
-mod wave112i_pool_security_and_simd;
-#[path = "cases/wave114e_pool_transcode_uniformity.rs"]
-mod wave114e_pool_transcode_uniformity;

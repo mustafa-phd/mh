@@ -688,3 +688,32 @@ mod alloc_zstd_tests {
         assert_eq!(run_codec_chunked(&mut ZstdDecoder::new(), &multi_frame, 19, 97).unwrap(), expected);
     }
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn zstd_oneshot_256k_ratio_and_multiblock_decode() {
+    use alloc::vec;
+    use marbhttp_body::codec::{StreamCodec, ZstdDecoder, ZstdEncoder};
+
+    let pattern = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: public, max-age=3600\r\n{\"status\":\"ok\",\"service\":\"marbhttp\",\"items\":[1,2,3,4,5,6,7,8]}\r\n";
+    let mut raw = alloc::vec::Vec::with_capacity(256 * 1024);
+    while raw.len() < 256 * 1024 {
+        let take = (256 * 1024 - raw.len()).min(pattern.len());
+        raw.extend_from_slice(&pattern[..take]);
+    }
+    let mut enc = ZstdEncoder::new();
+    let mut compressed = vec![0u8; raw.len() + 4096];
+    let ep = enc.process(&raw, &mut compressed, true).unwrap();
+    assert!(ep.finished);
+    assert_eq!(ep.consumed, raw.len());
+    compressed.truncate(ep.produced);
+    // Cross-block LZ77 history must keep 256 KiB repetitive payload tightly compressed (< 4% of raw).
+    assert!(compressed.len() < raw.len() / 25, "expected strong 256 KiB Zstd oneshot compression ratio, got {} / {} bytes", compressed.len(), raw.len());
+
+    let mut dec = ZstdDecoder::new();
+    let mut decoded = vec![0u8; raw.len() + 64];
+    let dp = dec.process(&compressed, &mut decoded, true).unwrap();
+    assert!(dp.finished);
+    assert_eq!(dp.consumed, compressed.len());
+    assert_eq!(&decoded[..dp.produced], raw.as_slice());
+}

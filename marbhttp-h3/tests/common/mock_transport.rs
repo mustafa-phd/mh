@@ -205,3 +205,66 @@ impl QuicTransport for MockTransport {
         Ok(())
     }
 }
+
+pub struct VectoredMock {
+    pub inner: MockTransport,
+    pub vectored_calls: usize,
+    pub vectored_slice_counts: Vec<usize>,
+    pub max_chunk: Option<usize>,
+}
+
+impl VectoredMock {
+    pub fn new() -> Self {
+        Self { inner: MockTransport::default(), vectored_calls: 0, vectored_slice_counts: Vec::new(), max_chunk: None }
+    }
+}
+
+impl QuicTransport for VectoredMock {
+    type Error = MockErr;
+    fn send_bidi_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, Self::Error> {
+        self.inner.send_bidi_stream(stream_id, data, fin)
+    }
+    fn send_stream_vectored(&mut self, stream_id: u64, is_uni: bool, slices: &[&[u8]], fin: bool) -> Result<usize, Self::Error> {
+        self.vectored_calls += 1;
+        self.vectored_slice_counts.push(slices.iter().filter(|s| !s.is_empty()).count());
+        let total: usize = slices.iter().map(|s| s.len()).sum();
+        let limit = self.max_chunk.map_or(total, |m| m.min(total));
+        let mut flat = Vec::with_capacity(limit);
+        let mut rem = limit;
+        for s in slices {
+            if rem == 0 {
+                break;
+            }
+            let take = s.len().min(rem);
+            flat.extend_from_slice(&s[..take]);
+            rem -= take;
+        }
+        let send_fin = fin && limit == total;
+        if is_uni {
+            self.inner.send_uni_stream_fin(stream_id, &flat, send_fin)
+        } else {
+            self.inner.send_bidi_stream(stream_id, &flat, send_fin)
+        }
+    }
+    fn send_uni_stream(&mut self, stream_id: u64, data: &[u8]) -> Result<usize, Self::Error> {
+        self.inner.send_uni_stream(stream_id, data)
+    }
+    fn reset_stream(&mut self, stream_id: u64, error_code: H3ErrorCode) -> Result<(), Self::Error> {
+        self.inner.reset_stream(stream_id, error_code)
+    }
+    fn stop_sending(&mut self, stream_id: u64, error_code: H3ErrorCode) -> Result<(), Self::Error> {
+        self.inner.stop_sending(stream_id, error_code)
+    }
+    fn close_connection(&mut self, error_code: H3ErrorCode, reason: &[u8]) -> Result<(), Self::Error> {
+        self.inner.close_connection(error_code, reason)
+    }
+    fn max_datagram_size(&self) -> Option<usize> {
+        Some(1200)
+    }
+    fn send_datagram(&mut self, data: &[u8]) -> Result<usize, Self::Error> {
+        self.inner.send_datagram(data)
+    }
+    fn is_stream_error(&self, err: &Self::Error) -> bool {
+        self.inner.is_stream_error(err)
+    }
+}
