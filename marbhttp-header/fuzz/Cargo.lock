@@ -183,7 +183,6 @@ version = "0.0.0"
 dependencies = [
  "bench",
  "libfuzzer-sys",
- "marbhttp-body-secure",
 ]
 
 [[package]]

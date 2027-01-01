@@ -382,6 +382,7 @@ items! {
         verify_h3_wt_udp_loopback()?;
         verify_httpbin_loopback()?;
         verify_h1_qpack_wire_diff()?;
+        bench::stateful_fuzz::verify_wave112_114_invariants()?;
         #[cfg(feature = "h3-quic")]
         h3_quic::verify_h3_quic_loopback()?;
         let tmp = std::env::temp_dir().join(format!("marbhttp_proto_harness_{}", std::process::id())); let _ = fs::remove_dir_all(&tmp);
@@ -470,159 +471,16 @@ items! {
 #[cfg(feature = "h3-quic")]
 mod h3_quic {
     use super::H3_GET_BODY;
+    use bench::loopback::quic_tls::{build_interop_client_config, build_pinned_client_config, build_server_config};
     use marbhttp_h3::{H3Config, QuinnH3BidiStream, QuinnH3Connection, QuinnH3StreamFrame};
-    use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-    use quinn::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use quinn::rustls::crypto::{CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, WebPkiSupportedAlgorithms};
-    use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-    use quinn::rustls::sign::SigningKey;
-    use quinn::rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
-    use quinn::{ClientConfig, Endpoint, ServerConfig};
-    use std::collections::hash_map::RandomState;
+    use quinn::{ClientConfig, Endpoint};
     use std::fs;
-    use std::hash::{BuildHasher, Hasher};
     use std::io::Write;
     use std::net::{SocketAddr, ToSocketAddrs};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
-
-    const TEST_CERT_B64: &str = concat!(
-        "MIIBgjCCASmgAwIBAgIUYaLh6RLDI4oRGSVIzhW9NM2V8PgwCgYIKoZIzj0EAwIw",
-        "FjEUMBIGA1UEAwwLZXhhbXBsZS5jb20wIBcNMjYxMjI2MDMxOTQyWhgPMjEyNjEy",
-        "MDIwMzE5NDJaMBYxFDASBgNVBAMMC2V4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYI",
-        "KoZIzj0DAQcDQgAEszb9UyjAvp18Jn005tOBaLXREtJoJ1xV8uJ6YyrEUYhXpXLq",
-        "x3yUYPSHBFTFMwOxDz9ICV/0rprET1/VYxQFtaNTMFEwHQYDVR0OBBYEFEbqGiHQ",
-        "My7dLQXvmmDY8mKKjf9WMB8GA1UdIwQYMBaAFEbqGiHQMy7dLQXvmmDY8mKKjf9W",
-        "MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgQh4UYrRqL0nTW0dZ",
-        "j4kLX3Hgomn1hHsxPJCC4DpFgBkCIDo+ruCeC6ylYJFE8ZoX2KayyL48yWroY/65",
-        "jxx1eK6n"
-    );
-
-    const TEST_KEY_B64: &str =
-        concat!("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6r7HVPuKgxlzkTQH", "GBzoBrwFp3QT/y8ldnHhfKPLKMShRANCAASzNv1TKMC+nXwmfTTm04FotdES0mgn", "XFXy4npjKsRRiFelcurHfJRg9IcEVMUzA7EPP0gJX/SumsRPX9VjFAW1");
-
-    fn decode_b64(input: &str) -> Result<Vec<u8>, String> {
-        let cleaned: Vec<u8> = input.bytes().filter(|b| !matches!(b, b'\n' | b'\r' | b' ')).collect();
-        let mut out = vec![0u8; (cleaned.len() / 4) * 3];
-        let (n, bad) = marbhttp_header_secure::base64::decode_standard_ct(&cleaned, &mut out).ok_or_else(|| "invalid base64 length/padding".to_string())?;
-        if bad != 0 {
-            return Err("invalid base64 byte".to_string());
-        }
-        out.truncate(n);
-        Ok(out)
-    }
-
-    #[derive(Debug)]
-    struct HarnessRingProvider;
-
-    impl SecureRandom for HarnessRingProvider {
-        fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
-            static COUNTER: AtomicU64 = AtomicU64::new(1);
-            for chunk in buf.chunks_mut(8) {
-                let mut h = RandomState::new().build_hasher();
-                h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-                let bytes = h.finish().to_ne_bytes();
-                chunk.copy_from_slice(&bytes[..chunk.len()]);
-            }
-            Ok(())
-        }
-    }
-
-    impl KeyProvider for HarnessRingProvider {
-        fn load_private_key(&self, key_der: PrivateKeyDer<'static>) -> Result<Arc<dyn SigningKey>, RustlsError> {
-            quinn::rustls::crypto::ring::sign::any_supported_type(&key_der)
-        }
-    }
-
-    fn crypto_provider() -> Arc<CryptoProvider> {
-        Arc::new(CryptoProvider {
-            cipher_suites: quinn::rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec(),
-            kx_groups: quinn::rustls::crypto::ring::DEFAULT_KX_GROUPS.to_vec(),
-            signature_verification_algorithms: WebPkiSupportedAlgorithms { all: &[], mapping: &[] },
-            secure_random: &HarnessRingProvider,
-            key_provider: &HarnessRingProvider,
-        })
-    }
-
-    #[derive(Debug)]
-    struct PinnedCertVerifier {
-        expected: Vec<u8>,
-    }
-
-    impl ServerCertVerifier for PinnedCertVerifier {
-        fn verify_server_cert(
-            &self, end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _server_name: &ServerName<'_>, _ocsp_response: &[u8], _now: UnixTime,
-        ) -> Result<ServerCertVerified, RustlsError> {
-            if end_entity.as_ref() == self.expected.as_slice() {
-                Ok(ServerCertVerified::assertion())
-            } else {
-                Err(RustlsError::InvalidCertificate(quinn::rustls::CertificateError::UnknownIssuer))
-            }
-        }
-
-        fn verify_tls12_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ECDSA_NISTP384_SHA384, SignatureScheme::ED25519]
-        }
-    }
-
-    fn build_server_config() -> Result<(ServerConfig, Vec<u8>), String> {
-        let cert_der = decode_b64(TEST_CERT_B64)?;
-        let key_der = decode_b64(TEST_KEY_B64)?;
-        let mut tls_server = quinn::rustls::ServerConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
-            .map_err(|e| format!("tls13 server config: {e}"))?
-            .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(cert_der.clone())], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
-            .map_err(|e| format!("tls cert/key: {e}"))?;
-        tls_server.alpn_protocols = vec![b"h3".to_vec()];
-        let quic_srv = QuicServerConfig::try_from(tls_server).map_err(|e| format!("quic server config: {e}"))?;
-        Ok((ServerConfig::with_crypto(Arc::new(quic_srv)), cert_der))
-    }
-
-    #[derive(Debug)]
-    struct InteropCertVerifier;
-
-    impl ServerCertVerifier for InteropCertVerifier {
-        fn verify_server_cert(
-            &self, _end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _server_name: &ServerName<'_>, _ocsp_response: &[u8], _now: UnixTime,
-        ) -> Result<ServerCertVerified, RustlsError> {
-            Ok(ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ECDSA_NISTP384_SHA384, SignatureScheme::ED25519]
-        }
-    }
-
-    fn build_interop_client_config() -> Result<ClientConfig, String> {
-        let mut tls_client = quinn::rustls::ClientConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
-            .map_err(|e| format!("tls13 client config: {e}"))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InteropCertVerifier))
-            .with_no_client_auth();
-        tls_client.alpn_protocols = vec![b"h3".to_vec()];
-        Ok(ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_client).map_err(|e| format!("quic client config: {e}"))?)))
-    }
 
     fn parse_h3_target(target: &str) -> Result<(SocketAddr, String, String), String> {
         let stripped = target.strip_prefix("https://").or_else(|| target.strip_prefix("http://")).unwrap_or(target);
@@ -843,14 +701,7 @@ mod h3_quic {
 
     pub fn verify_h3_quic_loopback() -> Result<(), String> {
         let (server_cfg, cert_der) = build_server_config()?;
-        let mut tls_client = quinn::rustls::ClientConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
-            .map_err(|e| format!("tls13 client config: {e}"))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { expected: cert_der }))
-            .with_no_client_auth();
-        tls_client.alpn_protocols = vec![b"h3".to_vec()];
-        let client_cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_client).map_err(|e| format!("quic client config: {e}"))?));
+        let client_cfg = build_pinned_client_config(cert_der)?;
 
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("tokio runtime: {e}"))?;
         rt.block_on(async move {

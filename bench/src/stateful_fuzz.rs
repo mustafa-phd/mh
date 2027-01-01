@@ -1,13 +1,22 @@
 use crate::diff_oracle::Rng;
-use marbhttp_h2::{encode_frame, encode_settings, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, HpackEncoder, Setting, SettingId, WebTransportConfig, WtCapsule, CLIENT_PREFACE, MAX_WINDOW_SIZE};
+use marbhttp_body::codec::{CodecError, CompressionLevel, DecompressionGuardConfig, StreamCodec};
+use marbhttp_body::{BodyConfig, BodyDecoder, ContentEncoding, ContentTranscoder, Framing};
+use marbhttp_body_secure::{SecureBodyConfig, SecureBodyDecoder};
+use marbhttp_h2::{
+    encode_frame, encode_settings, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Role, HpackEncoder, Setting, SettingId, WebTransportConfig, WebTransportSession, WebTransportStreamDir, WtCapsule,
+    CLIENT_PREFACE, MAX_WINDOW_SIZE,
+};
 use marbhttp_h3::{
     decode_capsule, decode_h3_datagram, decode_varint, decode_varint_minimal, decode_webtransport_capsule, detect_stateless_reset, encode_capsule, encode_connection_close, encode_h3_datagram, encode_h3_frame,
     encode_h3_settings, encode_quic_packet_header, encode_varint, iter_coalesced_quic_packets, parse_connection_close, parse_quic_packet_header,
     qpack::{encode_decoder_instruction_into, QpackDecoderInstruction},
     transport::{H3TransportDriver, QuicTransport, TransportEvent},
-    Capsule, CapsuleReader, ConnectionCloseFrame, EncryptionLevel, H3Config, H3Connection, H3Error, H3ErrorScope, H3Frame, H3Role, H3Setting, H3SettingId, QpackEncoder, QuicGsoBatcher, QuicLifecycle, QuicPacketHeader,
-    UniStreamType, ZeroRttPolicy, MAX_VARINT,
+    Capsule, CapsuleReader, ConnectionCloseFrame, EarlyDataDecision, EarlyDataPolicy, EncryptionLevel, H3Config, H3Connection, H3Error, H3ErrorScope, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, QpackEncoder,
+    QuicGsoBatcher, QuicLifecycle, QuicPacketHeader, UniStreamType, ZeroRttPolicy, MAX_VARINT,
 };
+use marbhttp_header_secure::altsvc::{AltSvcCache, AltSvcCacheConfig, OriginKey};
+use marbhttp_header_secure::early_data::{EarlyData, EarlyDataRequest, TooEarlyReason};
+use marbhttp_header_secure::pool::{AcquireOutcome, ConnectionPool, PoolConfig, PoolError};
 
 pub const STATEFUL_MODE_COUNT: usize = 4;
 pub const STATEFUL_MODE_NAMES: [&str; STATEFUL_MODE_COUNT] = ["stateful_h2", "stateful_h3", "stateful_quic", "stateful_wt"];
@@ -141,6 +150,24 @@ fn new_h2_stateful_pair() -> Result<(H2Config, H2Connection, H2Connection), Stri
     Ok((cfg, srv, cli))
 }
 
+fn pick_h2_sid(to_client: bool, cli_open: &[u32], srv_open: &[u32], next_client_sid: u32) -> u32 {
+    if to_client {
+        cli_open.last().copied().unwrap_or(1)
+    } else {
+        srv_open.last().copied().unwrap_or_else(|| next_client_sid.saturating_sub(2).max(1))
+    }
+}
+
+fn reset_h2_client(cli: &mut H2Connection, cli_enc: &mut HpackEncoder, prev_cli_goaway: &mut Option<u32>, next_push_sid: &mut u32, cli_open_streams: &mut Vec<u32>) -> Result<(), String> {
+    let (_, _, fresh_cli) = new_h2_stateful_pair()?;
+    *cli = fresh_cli;
+    *cli_enc = HpackEncoder::new(4096);
+    *prev_cli_goaway = None;
+    *next_push_sid = 2;
+    cli_open_streams.clear();
+    Ok(())
+}
+
 fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bool) -> Result<(), String> {
     let (cfg, mut srv, mut cli) = new_h2_stateful_pair()?;
     let mut srv_enc = HpackEncoder::new(4096);
@@ -167,15 +194,8 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
             tmp_out.clear();
             match cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"fuzz.local"), (b":path", b"/cli")], false, &mut tmp_out) {
                 Ok(sid) => cli_open_streams.push(sid),
-                Err(e) if e.is_connection_error() => {
-                    let (_, _, fresh_cli) = new_h2_stateful_pair()?;
-                    cli = fresh_cli;
-                    cli_enc = HpackEncoder::new(4096);
-                    prev_cli_goaway = None;
-                    next_push_sid = 2;
-                    cli_open_streams.clear();
-                }
-                Err(_) => {}
+                Err(e) if e.is_connection_error() || e == marbhttp_h2::H2Error::RefusedStream => reset_h2_client(&mut cli, &mut cli_enc, &mut prev_cli_goaway, &mut next_push_sid, &mut cli_open_streams)?,
+                Err(e) => return Err(format!("h2 cli send_request unexpected stream error: {e:?}")),
             }
         }
 
@@ -260,7 +280,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
             }
             3 => {
                 // DATA (valid, padded, empty, or end_stream)
-                let sid = if to_client { cli_open_streams.last().copied().unwrap_or(1) } else { srv_open_streams.last().copied().unwrap_or_else(|| next_client_sid.saturating_sub(2).max(1)) };
+                let sid = pick_h2_sid(to_client, &cli_open_streams, &srv_open_streams, next_client_sid);
                 let plen = src.below(32);
                 let payload: Vec<u8> = (0..plen).map(|i| b'a' + ((i + step) % 26) as u8).collect();
                 let pad_len = if src.below(3) == 0 { src.below(8) as u8 } else { 0 };
@@ -276,13 +296,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
             }
             4 => {
                 // WINDOW_UPDATE (connection or stream, small or overflow)
-                let sid = if src.below(2) == 0 {
-                    0
-                } else if to_client {
-                    cli_open_streams.last().copied().unwrap_or(1)
-                } else {
-                    srv_open_streams.last().copied().unwrap_or_else(|| next_client_sid.saturating_sub(2).max(1))
-                };
+                let sid = if src.below(2) == 0 { 0 } else { pick_h2_sid(to_client, &cli_open_streams, &srv_open_streams, next_client_sid) };
                 let inc = match src.below(4) {
                     0 => 0,
                     1 => 16,
@@ -300,7 +314,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
             }
             5 => {
                 // PRIORITY_UPDATE (RFC 9218)
-                let sid = if to_client { cli_open_streams.last().copied().unwrap_or(1) } else { srv_open_streams.last().copied().unwrap_or_else(|| next_client_sid.saturating_sub(2).max(1)) };
+                let sid = pick_h2_sid(to_client, &cli_open_streams, &srv_open_streams, next_client_sid);
                 let pval: &[u8] = match src.below(4) {
                     0 => b"u=0, i",
                     1 => b"u=7",
@@ -327,7 +341,7 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
             }
             9 => {
                 // PUSH_PROMISE (valid on client or illegal on server without desyncing srv_enc)
-                let assoc = if to_client { cli_open_streams.last().copied().unwrap_or(1) } else { srv_open_streams.last().copied().unwrap_or_else(|| next_client_sid.saturating_sub(2).max(1)) };
+                let assoc = pick_h2_sid(to_client, &cli_open_streams, &srv_open_streams, next_client_sid);
                 let promised = if to_client {
                     let p = next_push_sid;
                     next_push_sid = next_push_sid.saturating_add(2);
@@ -341,10 +355,11 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     .map_err(|e| format!("h2 encode push_promise: {e:?}"))?;
             }
             10 => {
-                // Wave 112: WebTransport-over-H2 session negotiation + capsule exchange
+                // Wave 112: WebTransport-over-H2 session negotiation + capsule exchange (no silent drops)
                 let wt_cfg = WebTransportConfig::default();
-                let mut wt_srv = H2Connection::new(cfg);
-                let mut wt_cli = H2Connection::new_client(cfg);
+                let wt_h2_cfg = cfg.with_wt_max_sessions(4);
+                let mut wt_srv = H2Connection::new(wt_h2_cfg);
+                let mut wt_cli = H2Connection::new_client(wt_h2_cfg);
                 wt_srv.set_local_wt_settings(&wt_cfg);
                 wt_cli.set_local_wt_settings(&wt_cfg);
                 wt_srv.feed_preface(CLIENT_PREFACE).map_err(|e| format!("h2 wt preface: {e:?}"))?;
@@ -355,39 +370,46 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 wt_srv.send_local_settings(&mut tmp_out).map_err(|e| format!("h2 wt srv settings: {e:?}"))?;
                 wt_cli.feed_frame(&tmp_out).map_err(|e| format!("h2 wt cli feed settings: {e:?}"))?;
                 tmp_out.clear();
-                if let Ok(wt_sid) = wt_cli.send_webtransport_request(b"https", b"fuzz.local", b"/wt", &[], &mut tmp_out) {
-                    let _ = wt_srv.feed_frames_batch_progress(&tmp_out, |_, _| Ok(()));
-                    tmp_out.clear();
-                    if wt_srv.accept_webtransport_request(wt_sid, &[], &mut tmp_out).is_ok() {
-                        let _ = wt_cli.feed_frames_batch_progress(&tmp_out, |_, _| Ok(()));
-                    }
-                    if let Ok(mut srv_sess) = wt_srv.open_webtransport_session() {
-                        fill_fuzz_bytes(src, 1, 48, &mut scratch_a);
-                        let cap = match src.below(4) {
-                            0 => WtCapsule::Datagram { payload: &scratch_a },
-                            1 => WtCapsule::Stream { stream_id: 0, data: &scratch_a, fin: src.below(2) == 0 },
-                            2 => WtCapsule::MaxData { max_data: 4096 },
-                            _ => WtCapsule::DrainSession {},
-                        };
-                        tmp_out.clear();
-                        if wt_cli.send_wt_capsule(wt_sid, &cap, false, &mut tmp_out).is_ok() {
-                            cap_bytes.clear();
-                            let _ = wt_srv.feed_frames_batch_progress(&tmp_out, |ev, _| {
-                                if let marbhttp_h2::H2Event::Data { data, .. } = ev {
-                                    cap_bytes.extend_from_slice(data);
-                                }
-                                Ok(())
-                            });
-                            if !cap_bytes.is_empty() {
-                                let _ = wt_srv.feed_wt_capsule_data(wt_sid, &mut srv_sess, &cap_bytes, false, |_| {});
-                            }
+                let wt_sid = wt_cli.send_webtransport_request(b"https", b"fuzz.local", b"/wt", &[], &mut tmp_out).map_err(|e| format!("h2 wt send req: {e:?}"))?;
+                wt_srv.feed_frames_batch_progress(&tmp_out, |_, _| Ok(())).map_err(|e| format!("h2 wt srv feed req: {e:?}"))?;
+                tmp_out.clear();
+                wt_srv.accept_webtransport_request(wt_sid, &[], &mut tmp_out).map_err(|e| format!("h2 wt accept: {e:?}"))?;
+                wt_cli.feed_frames_batch_progress(&tmp_out, |_, _| Ok(())).map_err(|e| format!("h2 wt cli feed accept: {e:?}"))?;
+                let mut srv_sess = wt_srv.open_webtransport_session().map_err(|e| format!("h2 wt open session: {e:?}"))?;
+                fill_fuzz_bytes(src, 1, 48, &mut scratch_a);
+                let cap = match src.below(4) {
+                    0 => WtCapsule::Datagram { payload: &scratch_a },
+                    1 => WtCapsule::Stream { stream_id: 0, data: &scratch_a, fin: src.below(2) == 0 },
+                    2 => WtCapsule::MaxData { max_data: 4096 },
+                    _ => WtCapsule::DrainSession {},
+                };
+                tmp_out.clear();
+                wt_cli.send_wt_capsule(wt_sid, &cap, false, &mut tmp_out).map_err(|e| format!("h2 wt send capsule: {e:?}"))?;
+                cap_bytes.clear();
+                wt_srv
+                    .feed_frames_batch_progress(&tmp_out, |ev, _| {
+                        if let marbhttp_h2::H2Event::Data { data, .. } = ev {
+                            cap_bytes.extend_from_slice(data);
                         }
-                    }
+                        Ok(())
+                    })
+                    .map_err(|e| format!("h2 wt srv feed capsule data: {e:?}"))?;
+                if cap_bytes.is_empty() {
+                    return Err("h2 wt capsule produced zero DATA payload bytes".into());
                 }
+                let mut delivered = 0usize;
+                wt_srv.feed_wt_capsule_data(wt_sid, &mut srv_sess, &cap_bytes, false, |_| delivered += 1).map_err(|e| format!("h2 wt feed capsule: {e:?}"))?;
+                if delivered != 1 {
+                    return Err(format!("h2 wt expected 1 delivered capsule, got {delivered}"));
+                }
+                let (mut wt_srv_ga, mut wt_cli_ga) = (None, None);
+                check_h2_conn_invariants("h2_wt_srv", &wt_srv, cfg.max_concurrent_streams, &mut wt_srv_ga)?;
+                check_h2_conn_invariants("h2_wt_cli", &wt_cli, cfg.max_concurrent_streams, &mut wt_cli_ga)?;
+                ok_frames += 1;
                 continue;
             }
             11 => {
-                // Wave 112: Vectored DATA segments + HPACK tail-value cache pressure
+                // Wave 112: Vectored DATA segments + HPACK tail-value cache pressure (no silent drops)
                 fill_fuzz_ascii(src, 4, 32, &mut scratch_a);
                 let sid = next_client_sid;
                 next_client_sid = next_client_sid.saturating_add(2);
@@ -397,14 +419,13 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 fill_fuzz_bytes(src, 1, 40, &mut scratch_b);
                 let mut vec_cli = H2Connection::new_client(cfg);
                 tmp_out.clear();
-                if let Ok(vsid) = vec_cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"fuzz.local"), (b":path", b"/vec")], false, &mut tmp_out) {
-                    let mut segs = Vec::with_capacity(4);
-                    if let Ok(written) = vec_cli.send_data_vectored_segments(vsid, &[scratch_a.as_slice(), scratch_b.as_slice()], true, &mut segs) {
-                        let expected_payload: usize = segs.iter().map(|s| s.wire_len()).sum();
-                        if written != expected_payload || written < scratch_a.len() + scratch_b.len() {
-                            return Err(format!("h2 vectored segments mismatch: written={written} total={expected_payload}"));
-                        }
-                    }
+                let vsid =
+                    vec_cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"fuzz.local"), (b":path", b"/vec")], false, &mut tmp_out).map_err(|e| format!("h2 vec send_request: {e:?}"))?;
+                let mut segs = Vec::with_capacity(4);
+                let written = vec_cli.send_data_vectored_segments(vsid, &[scratch_a.as_slice(), scratch_b.as_slice()], true, &mut segs).map_err(|e| format!("h2 vec send_data: {e:?}"))?;
+                let expected_payload: usize = segs.iter().map(|s| s.wire_len()).sum();
+                if written != expected_payload || written < scratch_a.len() + scratch_b.len() {
+                    return Err(format!("h2 vectored segments mismatch: written={written} total={expected_payload}"));
                 }
                 srv_open_streams.push(sid);
             }
@@ -439,14 +460,10 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
         }
         check_h2_conn_invariants(label, conn, cfg.max_concurrent_streams, prev_ga)?;
         if reset_needed {
-            let (_, fresh_srv, fresh_cli) = new_h2_stateful_pair()?;
             if to_client {
-                cli = fresh_cli;
-                cli_enc = HpackEncoder::new(4096);
-                prev_cli_goaway = None;
-                next_push_sid = 2;
-                cli_open_streams.clear();
+                reset_h2_client(&mut cli, &mut cli_enc, &mut prev_cli_goaway, &mut next_push_sid, &mut cli_open_streams)?;
             } else {
+                let (_, fresh_srv, _) = new_h2_stateful_pair()?;
                 srv = fresh_srv;
                 srv_enc = HpackEncoder::new(4096);
                 prev_srv_goaway = None;
@@ -731,8 +748,8 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 }
             }
             _ => {
-                // Adversarial mutated control/request bytes (up to 160B)
-                let len = 1 + src.below(160);
+                // Adversarial mutated control/request bytes (up to 1024B)
+                let len = 1 + src.below(1024);
                 wire.extend((0..len).map(|_| src.next_u8()));
                 if let Err(e) = srv.feed_request_frame(next_req_sid, &wire, src.below(2) == 0) {
                     classify_h3_err("h3_mutated_req", e, &mut reset_srv)?;
@@ -990,8 +1007,8 @@ fn fuzz_quic_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: 
                 }
             }
             _ => {
-                // Mutated coalesced datagram edge cases (must never panic)
-                let len = src.below(64);
+                // Mutated coalesced datagram edge cases up to full MTU (1500B; must never panic)
+                let len = src.below(1500);
                 pkt.extend((0..len).map(|_| src.next_u8()));
                 let mut consumed = 0usize;
                 for item in iter_coalesced_quic_packets(&pkt, 8) {
@@ -1317,4 +1334,165 @@ pub fn fuzz_quic_bytes(data: &[u8]) -> Result<(), String> {
 pub fn fuzz_wt_bytes(data: &[u8]) -> Result<(), String> {
     let mut src = ByteSource::new(data);
     fuzz_wt_impl(&mut src, MAX_LIBFUZZER_STEPS, false)
+}
+
+/// Deterministic invariant verification for Wave 112-114 APIs:
+/// `WebTransportSession`, `H3TransportDriver`, `BatchDecodeStep`, `ContentTranscoder` safety guards,
+/// `ConnectionPool`, `AltSvcCache`, and RFC 8470 Early-Data.
+pub fn verify_wave112_114_invariants() -> Result<(), String> {
+    // 1. Wave 112: WebTransportSession (over H2) stream + capsule + close invariants
+    let wt_cfg = WebTransportConfig::default();
+    let mut wt_cli = WebTransportSession::new(H2Role::Client, wt_cfg);
+    let mut wt_srv = WebTransportSession::new(H2Role::Server, wt_cfg);
+    let bidi_id = wt_cli.open_stream(WebTransportStreamDir::Bidi).map_err(|e| format!("wt_sess open_stream bidi: {e:?}"))?;
+    let mut cap_wire = Vec::new();
+    wt_cli.send_stream_capsule(bidi_id, b"wave112-wt", true, &mut cap_wire).map_err(|e| format!("wt_sess send_stream: {e:?}"))?;
+    let (dec_cap, n) = marbhttp_h2::decode_wt_capsule_wire(&cap_wire, 65_536).map_err(|e| format!("wt_sess decode_capsule: {e:?}"))?;
+    if n != cap_wire.len() {
+        return Err(format!("wt_sess capsule len mismatch: {n} != {}", cap_wire.len()));
+    }
+    wt_srv.on_capsule(&dec_cap).map_err(|e| format!("wt_sess srv on_capsule: {e:?}"))?;
+    cap_wire.clear();
+    wt_cli.send_close_session(0, b"bye", &mut cap_wire).map_err(|e| format!("wt_sess close: {e:?}"))?;
+    let (close_cap, _) = marbhttp_h2::decode_wt_capsule_wire(&cap_wire, 65_536).map_err(|e| format!("wt_sess decode close: {e:?}"))?;
+    wt_srv.on_capsule(&close_cap).map_err(|e| format!("wt_sess srv close: {e:?}"))?;
+    if wt_cli.open_stream(WebTransportStreamDir::Uni).is_ok() {
+        return Err("wt_sess allowed opening stream after close".into());
+    }
+
+    // 2. Wave 113: BatchDecodeStep (BodyDecoder & SecureBodyDecoder zero-copy batch decode)
+    let chunked_wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let mut fast_dec = BodyDecoder::new(Framing::Chunked, BodyConfig::default()).map_err(|e| format!("fast_dec init: {e:?}"))?;
+    let mut sec_dec = SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::default()).map_err(|e| format!("sec_dec init: {e:?}"))?;
+    let (mut fast_out, mut sec_out) = (Vec::new(), Vec::new());
+    let (mut fpos, mut spos) = (0usize, 0usize);
+    let mut slots: [&[u8]; 4] = [&[]; 4];
+    loop {
+        let step = fast_dec.decode_batch_slices(&chunked_wire[fpos..], &mut slots).map_err(|e| format!("batch fast decode: {e:?}"))?;
+        for s in &slots[..step.slices] {
+            fast_out.extend_from_slice(s);
+        }
+        fpos += step.consumed;
+        if step.finished {
+            break;
+        }
+    }
+    loop {
+        let step = sec_dec.decode_batch_slices(&chunked_wire[spos..], &mut slots).map_err(|e| format!("batch secure decode: {e:?}"))?;
+        for s in &slots[..step.slices] {
+            sec_out.extend_from_slice(s);
+        }
+        spos += step.consumed;
+        if step.finished {
+            break;
+        }
+    }
+    if fast_out != b"hello world" || sec_out != fast_out || fpos != chunked_wire.len() || spos != chunked_wire.len() {
+        return Err(format!("BatchDecodeStep mismatch: fast={fast_out:?} sec={sec_out:?}"));
+    }
+
+    // 3. Wave 113: ContentTranscoder decompression bomb guard
+    let bomb_plain = vec![b'A'; 16 * 1024];
+    let gzip_bomb = crate::encode_codec_vec(marbhttp_body::codec::GzipEncoder::new(), &bomb_plain);
+    let mut strict_guard = DecompressionGuardConfig::default();
+    strict_guard.max_output_bytes = 2048;
+    strict_guard.max_expansion_ratio = 10;
+    strict_guard.ratio_grace_bytes = 16;
+    let mut transcoder = ContentTranscoder::from_encodings_with_guard(ContentEncoding::Gzip, ContentEncoding::Identity, CompressionLevel::Default, strict_guard).map_err(|e| format!("transcoder init: {e:?}"))?;
+    let mut out_buf = [0u8; 512];
+    let mut pos = 0usize;
+    let mut bomb_rejected = false;
+    for _ in 0..64 {
+        match transcoder.process(&gzip_bomb[pos..], &mut out_buf, true) {
+            Ok(p) => {
+                pos += p.consumed;
+                if p.finished {
+                    break;
+                }
+            }
+            Err(CodecError::ExpansionRatioExceeded | CodecError::DecompressedTooLarge) => {
+                bomb_rejected = true;
+                break;
+            }
+            Err(e) => return Err(format!("transcoder unexpected error: {e:?}")),
+        }
+    }
+    if !bomb_rejected {
+        return Err("ContentTranscoder failed to reject gzip decompression bomb under strict guard".into());
+    }
+
+    // 4. Wave 114: ConnectionPool acquire/release/cap/evict invariants
+    let pool_origin = OriginKey::new(b"https", b"pool.example", 443);
+    let mut pool: ConnectionPool<u32> = ConnectionPool::new(PoolConfig { max_idle_per_origin: 2, max_active_per_origin: 2, max_total_idle: 4, idle_timeout_secs: 10, ..PoolConfig::default() });
+    let a1 = pool.acquire(&pool_origin, 100).map_err(|e| format!("pool acquire 1: {e:?}"))?;
+    let a2 = pool.acquire(&pool_origin, 100).map_err(|e| format!("pool acquire 2: {e:?}"))?;
+    if !matches!(a1, AcquireOutcome::NeedNew) || !matches!(a2, AcquireOutcome::NeedNew) {
+        return Err("pool expected NeedNew for first two acquires".into());
+    }
+    if pool.acquire(&pool_origin, 100) != Err(PoolError::OriginLimitReached) {
+        return Err("pool failed to enforce max_active_per_origin cap".into());
+    }
+    if pool.release(&pool_origin, 42u32, 100).is_some() {
+        return Err("pool unexpectedly rejected idle connection within cap".into());
+    }
+    if pool.acquire(&pool_origin, 105) != Ok(AcquireOutcome::Reused(42u32)) {
+        return Err("pool failed to reuse released idle connection".into());
+    }
+    pool.discard(&pool_origin);
+    pool.release(&pool_origin, 99u32, 105);
+    let evicted = pool.evict_expired(120);
+    let st = pool.stats();
+    if evicted != vec![99u32] || st.total_active != 0 || st.total_idle != 0 {
+        return Err(format!("pool eviction invariant failed: evicted={evicted:?} stats={st:?}"));
+    }
+
+    // 5. Wave 114: AltSvcCache ingest/lookup/broken-backoff/network-change invariants
+    let mut altsvc = AltSvcCache::new(AltSvcCacheConfig::default());
+    let alt_origin = OriginKey::new(b"https", b"alt.example", 443);
+    altsvc.ingest_header(&alt_origin, b"h3=\":443\"; ma=3600, h2=\":443\"; ma=3600", 1000).map_err(|e| format!("altsvc ingest: {e:?}"))?;
+    let best = altsvc.best_alternative(&alt_origin, &[b"h3", b"h2"], 1001).ok_or_else(|| "altsvc missing best_alternative".to_string())?;
+    if !best.is_h3() {
+        return Err("altsvc did not prefer h3".into());
+    }
+    let _ = altsvc.mark_h3_broken(&alt_origin, 1002);
+    if !altsvc.is_h3_broken(&alt_origin, 1003) {
+        return Err("altsvc h3 not marked broken after mark_h3_broken".into());
+    }
+    let fallback = altsvc.best_alternative(&alt_origin, &[b"h3", b"h2"], 1003).ok_or_else(|| "altsvc missing h2 fallback".to_string())?;
+    if fallback.is_h3() {
+        return Err("altsvc returned broken h3 instead of h2 fallback".into());
+    }
+    altsvc.mark_h3_healthy(&alt_origin);
+    if altsvc.is_h3_broken(&alt_origin, 1004) {
+        return Err("altsvc h3 still broken after mark_h3_healthy".into());
+    }
+    altsvc.on_network_change();
+    let _ = altsvc.prune_expired(5000);
+
+    // 6. Wave 114: RFC 8470 Early-Data policy + H3Connection::evaluate_early_data invariants
+    EarlyData::parse(b"1").map_err(|e| format!("EarlyData::parse(1): {e:?}"))?;
+    if EarlyData::parse(b"2").is_ok() {
+        return Err("EarlyData::parse accepted invalid value '2'".into());
+    }
+    let ed_policy = EarlyDataPolicy::default();
+    let safe_req = EarlyDataRequest { method: b"GET", target: b"/static/app.js", received_in_early_data: true, has_early_data_header: true, has_credentials: false };
+    if ed_policy.evaluate(&safe_req) != EarlyDataDecision::Allow {
+        return Err("EarlyDataPolicy rejected safe 0-RTT GET".into());
+    }
+    let unsafe_post = EarlyDataRequest { method: b"POST", target: b"/pay", received_in_early_data: true, has_early_data_header: false, has_credentials: false };
+    if ed_policy.evaluate(&unsafe_post) != EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod) {
+        return Err("EarlyDataPolicy did not reject 0-RTT POST with UnsafeMethod".into());
+    }
+    let (_, _, mut h3_srv, _) = new_h3_stateful_pair()?;
+    let (mut fsec, mut wire) = (Vec::new(), Vec::new());
+    QpackEncoder::new(0, false).encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ed.example"), (b":path", b"/submit"), (b"early-data", b"1")], &mut fsec, None);
+    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fsec }, &mut wire).map_err(|e| format!("h3 ed encode: {e:?}"))?;
+    let (ev, _) = h3_srv.feed_request_frame(0, &wire, true).map_err(|e| format!("h3 ed feed: {e:?}"))?;
+    let H3Event::RequestHeaders { head, .. } = ev else {
+        return Err("h3 ed expected RequestHeaders event".into());
+    };
+    if !matches!(h3_srv.evaluate_early_data(EncryptionLevel::ZeroRtt, &head, &ed_policy), EarlyDataDecision::RejectTooEarly(TooEarlyReason::UnsafeMethod)) {
+        return Err("H3Connection::evaluate_early_data did not reject 0-RTT POST".into());
+    }
+    Ok(())
 }

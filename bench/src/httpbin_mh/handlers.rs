@@ -2304,7 +2304,7 @@ fn percent_decode_cow(input: &str, plus_as_space: bool) -> Cow<'_, str> {
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                if let (Some(hi), Some(lo)) = (crate::hex_nibble(bytes[i + 1]), crate::hex_nibble(bytes[i + 2])) {
                     out.push((hi << 4) | lo);
                     i += 3;
                 } else {
@@ -2323,16 +2323,6 @@ fn percent_decode_cow(input: &str, plus_as_space: bool) -> Cow<'_, str> {
 
 fn percent_decode(input: &str, plus_as_space: bool) -> String {
     percent_decode_cow(input, plus_as_space).into_owned()
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn parse_multipart_body(body: &[u8], boundary: &[u8], form: &mut Vec<(String, Vec<String>)>, files: &mut Vec<(String, Vec<String>)>) {
