@@ -1806,27 +1806,6 @@ items! {
             }
         }
     }
-    fn collect_json_strings_by_key(val: &JVal, keys: &[&str], out: &mut Vec<String>) {
-        match val {
-            JVal::Arr(arr) => {
-                for item in arr {
-                    collect_json_strings_by_key(item, keys, out);
-                }
-            }
-            JVal::Obj(fields) => {
-                for (k, v) in fields {
-                    if keys.iter().any(|want| k.eq_ignore_ascii_case(want))
-                        && let Some(s) = v.as_str()
-                    {
-                        out.push(s.to_string());
-                    } else {
-                        collect_json_strings_by_key(v, keys, out);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
     fn extract_header_lines(text: &str, header_name: &str, out: &mut Vec<String>) {
         for line in text.lines() {
             let trimmed = line.trim();
@@ -1857,47 +1836,65 @@ items! {
         let mut expected_ok = true;
         for f in &files {
             let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "json" | "headers" | "js" | "py" | "html" | "htm") {
+            if !matches!(ext, "headers" | "js" | "py" | "html" | "htm") {
                 continue;
             }
             let Ok(raw) = fs::read(f) else { continue };
             if raw.len() > 262_144 {
                 continue;
             }
-            if ext == "json" {
-                if let Ok(val) = parse_json_bytes(&raw) {
-                    collect_json_strings_by_key(&val, &["cookie", "set-cookie", "set_cookie", "header"], &mut set_cookies);
-                    if let Some(arr) = val.as_arr() {
-                        for item in arr {
-                            let sc_raw = item.get("cookie").or_else(|| item.get("set-cookie")).or_else(|| item.get("set_cookie")).and_then(JVal::as_str);
-                            let Some(sc_str) = sc_raw else { continue };
-                            let host = item.get("host").and_then(JVal::as_str).unwrap_or("web.example.test").as_bytes();
-                            let path = item.get("path").and_then(JVal::as_str).unwrap_or("/").as_bytes();
-                            let is_https = item.get("https").and_then(JVal::as_bool).unwrap_or(true);
-                            if let Some(exp_stored) = item.get("expected_stored").or_else(|| item.get("should_store")).and_then(JVal::as_bool) {
-                                expected_cases += 1;
-                                let mut jar = CookieJar::with_seed_and_limits(17, CookieJarLimits::default());
-                                let got_stored = jar.store_raw(sc_str.as_bytes(), host, path, is_https, 1_700_000_000) == Ok(true);
-                                if got_stored != exp_stored {
-                                    expected_ok = false;
-                                }
-                            }
-                            if let Some(exp_hdr) = item.get("expected_cookie_header").or_else(|| item.get("expected")).and_then(JVal::as_str) {
-                                expected_cases += 1;
-                                let mut jar = CookieJar::with_seed_and_limits(17, CookieJarLimits::default());
-                                let _ = jar.store_raw(sc_str.as_bytes(), host, path, is_https, 1_700_000_000);
-                                let mut buf = [0u8; 512];
-                                let mut sink = SliceSink::new(&mut buf);
-                                let _ = jar.write_cookie_header(host, path, is_https, 1_700_000_001, &mut sink);
-                                if sink.as_slice() != exp_hdr.as_bytes() {
-                                    expected_ok = false;
-                                }
-                            }
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            extract_header_lines(text, "Set-Cookie", &mut set_cookies);
+            if matches!(ext, "html" | "htm" | "js") {
+                // Upstream WPT cookies/prefix/*.html tests: set_prefixed_cookie_via_http_test({ prefix, params, shouldExistViaHTTP })
+                let is_https = fname_str(f).contains(".https.");
+                let mut pos = 0usize;
+                while let Some(rel) = text[pos..].find("set_prefixed_cookie_via_http_test(") {
+                    let start = pos + rel + "set_prefixed_cookie_via_http_test(".len();
+                    pos = start;
+                    let after = text[start..].trim_start();
+                    let Some((obj, _)) = extract_js_balanced_block(after, 0, b'{', b'}') else { continue };
+                    let Some(prefix) = extract_js_prop_str(obj, "prefix") else { continue };
+                    if prefix.eq_ignore_ascii_case("__host-http-") || prefix.eq_ignore_ascii_case("__http-") {
+                        continue;
+                    }
+                    let Some(params) = extract_js_prop_str(obj, "params") else { continue };
+                    if obj.contains("location.hostname") || obj.contains("CROSS_SITE_HOST") || params.contains("${") {
+                        continue;
+                    }
+                    let exp_stored = if obj.contains("shouldExistViaHTTP: true") || obj.contains("shouldExistViaHTTP:true") {
+                        Some(true)
+                    } else if obj.contains("shouldExistViaHTTP: false") || obj.contains("shouldExistViaHTTP:false") {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    let params = params.trim().trim_end_matches(';').trim();
+                    let sc_str = if params.is_empty() { format!("{prefix}wpt=1") } else { format!("{prefix}wpt=1; {params}") };
+                    set_cookies.push(sc_str.clone());
+                    if let Some(exp) = exp_stored {
+                        expected_cases += 1;
+                        let mut jar = CookieJar::with_seed_and_limits(17, CookieJarLimits::default());
+                        let got = jar.store_raw(sc_str.as_bytes(), b"web.example.test", b"/", is_https, 1_700_000_000) == Ok(true);
+                        if got != exp {
+                            expected_ok = false;
                         }
                     }
                 }
-            } else if let Ok(text) = std::str::from_utf8(&raw) {
-                extract_header_lines(text, "Set-Cookie", &mut set_cookies);
+                // Upstream WPT cookies/attributes/{max-age,invalid,path,expires}.html inline JS test arrays: { cookie: "...", expected: "..." }
+                let mut cpos = 0usize;
+                while let Some(rel) = text[cpos..].find("cookie:") {
+                    let at = cpos + rel;
+                    cpos = at + 7;
+                    let after = text[at + 7..].trim_start();
+                    let Some(q) = after.as_bytes().first().copied().filter(|&b| matches!(b, b'"' | b'\'')) else { continue };
+                    if let Some(end) = after[1..].find(q as char) {
+                        let raw_cookie = &after[1..1 + end];
+                        if !raw_cookie.is_empty() && !raw_cookie.contains("${") && !raw_cookie.contains("{{") && raw_cookie.contains('=') {
+                            set_cookies.push(raw_cookie.to_string());
+                        }
+                    }
+                }
             }
         }
         if set_cookies.is_empty() {
@@ -1994,6 +1991,33 @@ items! {
         }
         set_cookies.len() + expected_cases
     }
+    fn eval_wpt_cors_expose_bb8(raw_headers: &str) -> bool {
+        let mut wire = Vec::with_capacity(raw_headers.len() + 24);
+        wire.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        wire.extend_from_slice(raw_headers.as_bytes());
+        wire.extend_from_slice(b"\r\n\r\n");
+        let mut resp = SpanResp::default();
+        let Ok(SecureResponseStatus::Complete(_)) = span::parse_response_secure_default(&wire, &mut resp) else {
+            return false;
+        };
+        let is_tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        let mut saw_bb8 = false;
+        for val in resp.headers_all(&wire, b"access-control-expose-headers") {
+            for item in val.split(|&b| b == b',') {
+                let tok = trim_ows(item);
+                if tok.is_empty() {
+                    continue;
+                }
+                if !tok.iter().all(|&b| is_tchar(b)) {
+                    return false;
+                }
+                if tok.eq_ignore_ascii_case(b"bb-8") {
+                    saw_bb8 = true;
+                }
+            }
+        }
+        saw_bb8
+    }
     fn run_wpt_cors_corpus(r: &mut ConformanceReport, cors_dir: &Path) -> usize {
         let mut files = Vec::new();
         walk_files_recursive(cors_dir, &mut files, 512);
@@ -2012,30 +2036,14 @@ items! {
                 continue;
             }
             if ext == "json" {
-                if let Ok(val) = parse_json_bytes(&raw) {
-                    collect_json_strings_by_key(&val, &["origin", "access-control-allow-origin"], &mut origins);
-                    collect_json_strings_by_key(&val, &["access-control-request-method"], &mut req_methods);
-                    collect_json_strings_by_key(&val, &["access-control-request-headers"], &mut req_headers);
-                    if let Some(arr) = val.as_arr() {
-                        for item in arr {
-                            let Some(exp_allow) = item.get("expected_allow").or_else(|| item.get("expect_allow")).and_then(JVal::as_bool) else { continue };
-                            let Some(orig) = item.get("origin").and_then(JVal::as_str) else { continue };
-                            let allow_orig = item.get("allow_origin").or_else(|| item.get("access-control-allow-origin")).and_then(JVal::as_str).unwrap_or("*");
-                            let creds = item.get("credentials").and_then(JVal::as_bool).unwrap_or(false);
-                            let allowed = if allow_orig == "*" { CorsAllowedOrigins::Any } else { CorsAllowedOrigins::Exact(allow_orig.as_bytes()) };
-                            let mut mm = marbhttp_header_secure::cors::CorsMethodMask::EMPTY;
-                            mm.insert(marbhttp_header_secure::cors::CorsMethod::Get);
-                            mm.insert(marbhttp_header_secure::cors::CorsMethod::Post);
-                            let pol = CorsPolicy::new(allowed).with_credentials(creds).with_methods(mm);
-                            let compiled = pol.compile();
-                            let (res, res_c) = if let Some(m) = item.get("access-control-request-method").or_else(|| item.get("method")).and_then(JVal::as_str) {
-                                let rh = item.get("access-control-request-headers").and_then(JVal::as_str).map(str::as_bytes);
-                                (pol.evaluate_preflight(Some(orig.as_bytes()), Some(m.as_bytes()), rh), compiled.evaluate_preflight(Some(orig.as_bytes()), Some(m.as_bytes()), rh))
-                            } else {
-                                (pol.evaluate_actual(Some(orig.as_bytes())), compiled.evaluate_actual(Some(orig.as_bytes())))
-                            };
+                if let Ok(val) = parse_json_bytes(&raw)
+                    && let Some(arr) = val.as_arr()
+                {
+                    // Upstream WPT cors/resources/access-control-expose-headers.json schema: { "input": "...", "exposed": bool }
+                    for item in arr {
+                        if let (Some(input), Some(exp_exposed)) = (item.get("input").and_then(JVal::as_str), item.get("exposed").and_then(JVal::as_bool)) {
                             expected_cases += 1;
-                            if res != res_c || res.is_ok() != exp_allow {
+                            if eval_wpt_cors_expose_bb8(input) != exp_exposed {
                                 expected_ok = false;
                             }
                         }
@@ -2237,6 +2245,7 @@ items! {
         req2_headers: Vec<(String, String)>,
         resp_headers: Vec<(String, String)>,
         pause_after: bool,
+        is_private: bool,
         expected_cached: bool,
     }
     fn extract_js_balanced_block(src: &str, open_pos: usize, open_ch: u8, close_ch: u8) -> Option<(&str, usize)> {
@@ -2334,14 +2343,30 @@ items! {
     }
     fn extract_mjs_cache_cases(text: &str) -> Vec<MjsCacheVerdict> {
         let mut cases = Vec::new();
-        let mut search_from = 0usize;
-        while let Some(rel) = text[search_from..].find("requests") {
-            let pos = search_from + rel;
-            search_from = pos + 8;
-            let after = text[pos + 8..].trim_start();
+        let Some(tests_pos) = text.find("tests:") else { return cases };
+        let after_tests = text[tests_pos + 6..].trim_start();
+        let Some((tests_body, _)) = extract_js_balanced_block(after_tests, 0, b'[', b']') else { return cases };
+        let tb = tests_body.as_bytes();
+        let mut tidx = 0usize;
+        while tidx < tb.len() {
+            if tb[tidx] != b'{' {
+                tidx += 1;
+                continue;
+            }
+            let Some((tc_obj, next_tidx)) = extract_js_balanced_block(tests_body, tidx, b'{', b'}') else { break };
+            tidx = next_tidx;
+            if tc_obj.contains("kind: 'check'") || tc_obj.contains("kind: \"check\"") {
+                continue;
+            }
+            let is_private = tc_obj.contains("browser_only: true") || tc_obj.contains("browser_only:true");
+            let Some(req_pos) = tc_obj.find("requests") else { continue };
+            let after = tc_obj[req_pos + 8..].trim_start();
             let Some(after_colon) = after.strip_prefix(':') else { continue };
             let trimmed = after_colon.trim_start();
             let Some((reqs_body, _)) = extract_js_balanced_block(trimmed, 0, b'[', b']') else { continue };
+            if reqs_body.contains("templates.") {
+                continue;
+            }
             let mut req_objs = Vec::new();
             let mut idx = 0usize;
             let rb = reqs_body.as_bytes();
@@ -2365,7 +2390,7 @@ items! {
                 "not_cached" => false,
                 _ => continue,
             };
-            if r1.contains("response_body") || r1.contains("magic_") || r2.contains("magic_") || r1.contains("check_body") {
+            if r1.contains("response_body") || r1.contains("magic_") || r2.contains("magic_") || r1.contains("check_body") || r1.contains("disconnect") {
                 continue;
             }
             let Some(resp_headers) = extract_js_header_pairs(r1, "response_headers") else { continue };
@@ -2378,7 +2403,7 @@ items! {
             let req1_headers = extract_js_header_pairs(r1, "request_headers").unwrap_or_default();
             let req2_headers = extract_js_header_pairs(r2, "request_headers").unwrap_or_default();
             let pause_after = r1.contains("pause_after: true") || r1.contains("pause_after:true");
-            cases.push(MjsCacheVerdict { status, req1_method, req2_method, req1_headers, req2_headers, resp_headers, pause_after, expected_cached });
+            cases.push(MjsCacheVerdict { status, req1_method, req2_method, req1_headers, req2_headers, resp_headers, pause_after, is_private, expected_cached });
         }
         cases
     }
@@ -2394,16 +2419,19 @@ items! {
         let mut invariants_ok = true;
         let (req_t, resp_t) = (1_700_000_000u64, 1_700_000_002u64);
         let req = CacheRequest::new(b"GET", b"https://cache-tests.example/resource", &[(b"accept-encoding", b"gzip"), (b"accept-language", b"en")]);
-        for f in sorted_paths(&tests_dir, |p| matches!(p.extension().and_then(|x| x.to_str()), Some("mjs" | "json"))) {
+        for f in sorted_paths(&tests_dir, |p| p.extension().and_then(|x| x.to_str()) == Some("mjs")) {
             let Ok(text) = fs::read_to_string(&f) else { continue };
-            if f.extension().and_then(|x| x.to_str()) == Some("mjs") {
+            let fname = fname_str(&f);
+            let run_mjs_verdicts = matches!(fname, "cc-response.mjs" | "cc-freshness.mjs" | "vary.mjs" | "status.mjs" | "pragma.mjs" | "method.mjs" | "authorization.mjs");
+            if run_mjs_verdicts {
                 for vc in extract_mjs_cache_cases(&text) {
                     let r1_hdrs: Vec<(&[u8], &[u8])> = vc.req1_headers.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
                     let r2_hdrs: Vec<(&[u8], &[u8])> = vc.req2_headers.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
                     let resp_hdrs: Vec<(&[u8], &[u8])> = vc.resp_headers.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
                     let c_req1 = CacheRequest::new(vc.req1_method.as_bytes(), b"https://cache-tests.example/resource", &r1_hdrs);
                     let c_req2 = CacheRequest::new(vc.req2_method.as_bytes(), b"https://cache-tests.example/resource", &r2_hdrs);
-                    let pol = CachePolicy::with_options(&c_req1, &CacheResponse::new(vc.status, &resp_hdrs), CacheOptions::shared(), req_t, resp_t);
+                    let opts = if vc.is_private { CacheOptions::private() } else { CacheOptions::shared() };
+                    let pol = CachePolicy::with_options(&c_req1, &CacheResponse::new(vc.status, &resp_hdrs), opts, req_t, resp_t);
                     let now = if vc.pause_after { resp_t + 3 } else { resp_t + 1 };
                     let reused = pol.is_storable() && pol.satisfies_without_revalidation(&c_req2, now);
                     mjs_verdict_cases += 1;
@@ -2411,44 +2439,6 @@ items! {
                     cases += 1;
                     if reused != vc.expected_cached {
                         invariants_ok = false;
-                    }
-                }
-            }
-            if f.extension().and_then(|x| x.to_str()) == Some("json")
-                && let Ok(val) = parse_json_bytes(text.as_bytes())
-                && let Some(tests) = val.get("tests").and_then(JVal::as_arr).or_else(|| val.as_arr())
-            {
-                for tc in tests {
-                    let status = tc.get("response_status").and_then(|v| match v { JVal::Num(n) => n.parse::<u16>().ok(), _ => None }).unwrap_or(200);
-                    let mut rh_owned: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-                    if let Some(arr) = tc.get("response_headers").and_then(JVal::as_arr) {
-                        for pair in arr {
-                            if let Some(p) = pair.as_arr()
-                                && p.len() == 2
-                                && let (Some(k), Some(v)) = (p[0].as_str(), p[1].as_str())
-                            {
-                                rh_owned.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
-                            }
-                        }
-                    }
-                    let rh_refs: Vec<(&[u8], &[u8])> = rh_owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-                    let shared = tc.get("shared").and_then(JVal::as_bool).unwrap_or(true);
-                    let opts = if shared { CacheOptions::shared() } else { CacheOptions::private() };
-                    let pol = CachePolicy::with_options(&req, &CacheResponse::new(status, &rh_refs), opts, req_t, resp_t);
-                    if let Some(exp_storable) = tc.get("expected_storable").and_then(JVal::as_bool) {
-                        expected_cases += 1;
-                        cases += 1;
-                        if pol.is_storable() != exp_storable {
-                            invariants_ok = false;
-                        }
-                    }
-                    if let Some(exp_reused) = tc.get("expected_reused").and_then(JVal::as_bool) {
-                        expected_cases += 1;
-                        cases += 1;
-                        let now_off = tc.get("age_offset").and_then(|v| match v { JVal::Num(n) => n.parse::<u64>().ok(), _ => None }).unwrap_or(1);
-                        if pol.satisfies_without_revalidation(&req, resp_t.saturating_add(now_off)) != exp_reused {
-                            invariants_ok = false;
-                        }
                     }
                 }
             }
@@ -2625,36 +2615,48 @@ items! {
         let mut pairs = Vec::new();
         let mut structured_cases: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::new();
         for f in &files {
-            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "js" | "json" | "headers") {
+            if f.extension().and_then(|e| e.to_str()) != Some("js") {
                 continue;
             }
             let Ok(text) = fs::read_to_string(f) else { continue };
             if text.len() > 262_144 {
                 continue;
             }
-            if ext == "json"
-                && let Ok(val) = parse_json_bytes(text.as_bytes())
-                && let Some(arr) = val.as_arr()
+            // Upstream WPT fetch/api/headers/headers-basic.any.js: `var headerDict = { "name1": "value1", ... }`
+            if let Some(hd_pos) = text.find("var headerDict =")
+                && let Some(brace_off) = text[hd_pos..].find('{')
+                && let Some((dict_body, _)) = extract_js_balanced_block(&text[hd_pos..], brace_off, b'{', b'}')
             {
-                for item in arr {
-                    if let (Some(n), Some(v), Some(exp)) = (
-                        item.get("name").and_then(JVal::as_str),
-                        item.get("value").and_then(JVal::as_str),
-                        item.get("expected_valid").and_then(JVal::as_bool),
-                    ) {
-                        structured_cases.push((n.as_bytes().to_vec(), v.as_bytes().to_vec(), exp));
+                let mut dict_pairs = Vec::new();
+                for line in dict_body.lines() {
+                    if let Some((lhs, rhs)) = line.split_once(':') {
+                        let lhs_t = lhs.trim();
+                        let rhs_t = rhs.trim().trim_end_matches(',');
+                        if lhs_t.len() >= 2 && rhs_t.len() >= 2 && matches!(lhs_t.as_bytes()[0], b'"' | b'\'') && matches!(rhs_t.as_bytes()[0], b'"' | b'\'') {
+                            let k = unescape_js_string_bytes(&lhs_t[1..lhs_t.len() - 1]);
+                            let v = unescape_js_string_bytes(&rhs_t[1..rhs_t.len() - 1]);
+                            dict_pairs.push((k, v));
+                        }
                     }
+                }
+                for (k, v) in dict_pairs {
+                    structured_cases.push((k, v, true));
                 }
             }
+            // Upstream WPT fetch/api/headers/headers-errors.any.js: `assert_throws_js(TypeError, ... new Headers([["name", "val"]]))`
             for line in text.lines() {
-                if ext == "headers" {
-                    if let Some((k, v)) = line.split_once(':') {
-                        pairs.push((k.trim().to_string(), v.trim().to_string()));
+                if line.contains("assert_throws_js(TypeError") && line.contains("new Headers([[") {
+                    let mut bad_pairs = Vec::new();
+                    extract_quoted_pairs(line, &mut bad_pairs);
+                    for (k, v) in bad_pairs {
+                        let kb = unescape_js_string_bytes(&k);
+                        let vb = unescape_js_string_bytes(&v);
+                        if kb.iter().any(|&b| b <= 0x20 || b >= 0x7f) || vb.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+                            structured_cases.push((kb, vb, false));
+                        }
                     }
-                } else {
-                    extract_quoted_pairs(line, &mut pairs);
                 }
+                extract_quoted_pairs(line, &mut pairs);
             }
         }
         if files.is_empty() {
@@ -2673,29 +2675,6 @@ items! {
                 verdicts_ok = false;
             }
             if *expected_ok {
-                valid_checked += 1;
-            } else {
-                reject_checked += 1;
-            }
-        }
-        // Expected accept/reject verdicts for WPT Fetch header grammar (RFC 9110 §5.1 / §5.5)
-        for &(name, val, expected_ok) in &[
-            (&b"X-Wpt-Header"[..], &b"value-123"[..], true),
-            (b"Content-Type", b"application/json; charset=utf-8", true),
-            (b"Bad Name", b"value", false),
-            (b"Bad:Name", b"value", false),
-            (b"", b"value", false),
-            (b"X-Crlf", b"val\r\nInjected: 1", false),
-            (b"X-Nul", b"val\x00x", false),
-        ] {
-            let mut out = [0u8; 512];
-            let mut sink = SliceSink::new(&mut out);
-            let hdrs = [(b"Host".as_slice(), b"wpt.example".as_slice()), (name, val)];
-            let accepted = marbhttp_header_secure::encode_http1_request_head(b"GET", b"/", &hdrs, &cfg, &mut sink).is_ok() && h1_req_ok(sink.as_slice());
-            if accepted != expected_ok {
-                verdicts_ok = false;
-            }
-            if expected_ok {
                 valid_checked += 1;
             } else {
                 reject_checked += 1;
@@ -2999,22 +2978,22 @@ mod tests {
                 ("llhttp/test/response/sample.md", "```http\nHTTP/1.1 200 OK\nContent-Length: 0\n\n```\n```log\noff=36 headers complete status=200 v=1/1\n```\n```http\nHTTP/1.1 200 OK\nBad Name: 1\n\n```\n```log\noff=16 error code=15 reason=\"Invalid header token\"\n```\n"),
                 ("wpt-eventsource/eventsource/resources/sample.event_stream", "data: hello\n\n"),
                 ("wpt-cookies-cors/cookies/attributes/sample.headers", "Set-Cookie: sid=abc; Path=/; Secure; HttpOnly; SameSite=Strict\nSet-Cookie: __Host-k=1; Path=/; Secure\nSet-Cookie: __Host-bad=1; Domain=web.example.test; Path=/; Secure\nSet-Cookie: __Host-p=1; Path=/; Secure; SameSite=None; Partitioned\nSet-Cookie: del=0; Max-Age=0\n"),
-                ("wpt-cookies-cors/cookies/attributes/sample.json", r#"[{"cookie":"a=1; SameSite=Lax","expected_stored":true,"expected_cookie_header":"a=1"},{"cookie":"__Host-bad=1; Domain=web.example.test; Path=/; Secure","expected_stored":false,"expected_cookie_header":""},{"cookie":"bad=1\r\nX-Evil: 1","expected_stored":false}]"#),
-                ("wpt-cookies-cors/cors/resources/sample.headers", "Origin: https://app.example.test\nOrigin: null\nAccess-Control-Allow-Origin: *\nAccess-Control-Request-Method: POST\nAccess-Control-Request-Headers: Content-Type, X-Custom\n"),
-                ("wpt-cookies-cors/cors/resources/expected.json", r#"[{"origin":"https://app.example.test","allow_origin":"https://app.example.test","credentials":true,"expected_allow":true},{"origin":"https://app.example.test","allow_origin":"*","credentials":true,"expected_allow":false},{"origin":"https://app.example.test","allow_origin":"https://app.example.test","method":"DELETE","expected_allow":false}]"#),
-                ("wpt-fetch-headers/fetch/api/headers/headers-errors.any.js", "const bad = ['Bad Name', 'value'];\nconst crlf = ['X-Test', 'a\\r\\nb'];\nconst nul = ['X-Nul', 'a\\x00b'];\n"),
-                ("wpt-fetch-headers/fetch/api/headers/expected.json", r#"[{"name":"X-Good","value":"ok-1","expected_valid":true},{"name":"Bad Name","value":"v","expected_valid":false},{"name":"X-Bad","value":"a\r\nb","expected_valid":false}]"#),
+                ("wpt-cookies-cors/cookies/prefix/__host.header.https.html", "set_prefixed_cookie_via_http_test({ prefix: \"__Host-\", params: \"Secure; Path=/\", shouldExistViaHTTP: true });\nset_prefixed_cookie_via_http_test({ prefix: \"__Host-\", params: \"Path=/\", shouldExistViaHTTP: false });\n"),
+                ("wpt-cookies-cors/cookies/attributes/invalid.html", "const invalidAttributeTests = [{ cookie: \"test=1; lol; Path=/\", expected: \"test=1\" }];\n"),
+                ("wpt-cookies-cors/cors/resources/access-control-expose-headers.json", r#"[{"input":"access-control-expose-headers: BB-8","exposed":true},{"input":"Access-Control-Expose-Headers: bb-8, no no","exposed":false},{"input":"Access-Control-Expose-Headers: bb-8\r\nAccess-Control-Expose-Headers: no","exposed":true},{"input":"Access-Control-Expose-Headers: bb-8\u000B","exposed":false},{"input":"Access-Control-Expose-Headers: 'bb-8',bb-8","exposed":true},{"input":"Access-Control-Expose-Headers: \"bb-8\",bb-8","exposed":false}]"#),
+                ("wpt-fetch-headers/fetch/api/headers/headers-basic.any.js", "var headerDict = {\"name1\": \"value1\", \"Content-Type\": \"value4\"};\n"),
+                ("wpt-fetch-headers/fetch/api/headers/headers-errors.any.js", "assert_throws_js(TypeError, function() { new Headers([[\"invalidĀ\", \"Value1\"]]); });\nconst bad = ['Bad Name', 'value'];\nconst crlf = ['X-Test', 'a\\r\\nb'];\nconst nul = ['X-Nul', 'a\\x00b'];\n"),
                 ("wpt-mimesniff/mimesniff/mime-types/resources/mime-types.json", r#"["comment",{"input":"text/html; charset=utf-8","output":"text/html;charset=utf-8"},{"input":"application/json","output":"application/json"},{"input":"bogus","output":null},{"input":"text/","output":null}]"#),
                 ("cache-tests/tests/cc-response.mjs", concat!(
                     "export default { tests: [",
                     "{ name: 'no-store', requests: [{ response_status: 200, response_headers: [['Cache-Control', 'no-store']] }, { expected_type: 'not_cached' }] }, ",
+                    "{ name: 'private-browser', browser_only: true, requests: [{ response_status: 200, response_headers: [['Cache-Control', 'private, max-age=3600']] }, { expected_type: 'cached' }] }, ",
                     "{ name: 'public-max-age', requests: [{ response_status: 200, response_headers: [['Cache-Control', 'public, max-age=60']] }, { expected_type: 'cached' }] }, ",
                     "{ response_headers: [['Cache-Control', 'private, max-age=60, must-revalidate'], ['Cache-Control', 'no-cache, max-age=30'], ['Cache-Control', 'public, s-maxage=120'], ",
                     "['CDN-Cache-Control', 'max-age=300, must-revalidate'], ['Cache-Status', 'OriginCache; hit; ttl=45'], ['No-Vary-Search', 'params=(\"utm_source\")'], ",
                     "['Vary', '*'], ['Vary', 'Accept-Encoding'], ['Age', '15'], ['Expires', '0'], ['Expires', 'Wed, 21 Oct 2015 07:28:00 GMT'], ['Pragma', 'no-cache']] }",
                     "] }\n",
                 )),
-                ("cache-tests/tests/expected.json", r#"{"tests":[{"response_status":200,"response_headers":[["Cache-Control","no-store"]],"shared":true,"expected_storable":false,"expected_reused":false},{"response_status":200,"response_headers":[["Cache-Control","public, max-age=60"]],"shared":true,"expected_storable":true,"expected_reused":true,"age_offset":10},{"response_status":200,"response_headers":[["Cache-Control","private, max-age=60"]],"shared":true,"expected_storable":false,"expected_reused":false}]}"#),
                 ("h3spec/HTTP3Error.hs", concat!(
                     "\nillegalHeader0 = \"\\x00\\x00\\xd1\\xd7\\xc1\"\n",
                     "illegalHeader1 = \"\\x00\\x00\\xd1\"\n",

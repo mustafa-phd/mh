@@ -18,8 +18,17 @@ ITERS=10000
 STRICT=0
 CHECK_ONLY=0
 SELF_TEST=0
+EMIT_JSON=0
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 EVENTS="cycles,instructions,L1-dcache-load-misses,branch-misses,LLC-load-misses"
+
+log_msg() {
+    if [ "$EMIT_JSON" -eq 1 ]; then
+        printf '%s\n' "$*" >&2
+    else
+        printf '%s\n' "$*"
+    fi
+}
 
 usage() {
     cat <<'EOF'
@@ -51,8 +60,10 @@ Options:
   --strict                          Fail non-zero if `perf` or PMU counters are unavailable
                                     (default: degrade gracefully with diagnostic and exit 0).
   --check, --dry-run                Probe `perf` / PMU availability and validate targets only.
-  --self-test                       Run offline contract test (RUSTFLAGS, CSV parsing, per-op normalization,
-                                    and regression detection) without requiring `perf` or building binaries.
+  --json                            Emit machine-readable JSON report to stdout (human logs go to stderr).
+  --self-test                       Run offline contract test (RUSTFLAGS, CSV parsing, hybrid CPU summing,
+                                    per-op normalization, --json output, CLI validation, and regression detection)
+                                    without requiring `perf` or building binaries.
   -h, --help                        Show this help message and exit.
 EOF
 }
@@ -66,6 +77,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --bins=*)
             BINS_CSV="${1#*=}"
+            gate_require_val "perf-stat" "--bins" "$BINS_CSV"
             shift
             ;;
         --iters)
@@ -75,6 +87,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --iters=*)
             ITERS="${1#*=}"
+            gate_require_val "perf-stat" "--iters" "$ITERS"
             shift
             ;;
         --save-baseline)
@@ -84,6 +97,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --save-baseline=*)
             SAVE_BASELINE="${1#*=}"
+            gate_require_val "perf-stat" "--save-baseline" "$SAVE_BASELINE"
             shift
             ;;
         --compare-baseline)
@@ -93,6 +107,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --compare-baseline=*)
             COMPARE_BASELINE="${1#*=}"
+            gate_require_val "perf-stat" "--compare-baseline" "$COMPARE_BASELINE"
             shift
             ;;
         --max-cycles-regression-pct)
@@ -102,6 +117,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --max-cycles-regression-pct=*)
             MAX_CYCLES_REG_PCT="${1#*=}"
+            gate_require_val "perf-stat" "--max-cycles-regression-pct" "$MAX_CYCLES_REG_PCT"
             shift
             ;;
         --max-miss-regression-pct)
@@ -111,6 +127,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --max-miss-regression-pct=*)
             MAX_MISS_REG_PCT="${1#*=}"
+            gate_require_val "perf-stat" "--max-miss-regression-pct" "$MAX_MISS_REG_PCT"
             shift
             ;;
         --min-ipc-drop-pct)
@@ -120,6 +137,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --min-ipc-drop-pct=*)
             MIN_IPC_DROP_PCT="${1#*=}"
+            gate_require_val "perf-stat" "--min-ipc-drop-pct" "$MIN_IPC_DROP_PCT"
             shift
             ;;
         --repeat)
@@ -129,6 +147,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --repeat=*)
             REPEAT="${1#*=}"
+            gate_require_val "perf-stat" "--repeat" "$REPEAT"
             shift
             ;;
         --strict)
@@ -137,6 +156,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --check|--dry-run)
             CHECK_ONLY=1
+            shift
+            ;;
+        --json)
+            EMIT_JSON=1
             shift
             ;;
         --self-test)
@@ -156,11 +179,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 gate_parse_bins "perf-stat" "$BINS_CSV"
-
-if ! [[ "$ITERS" =~ ^[1-9][0-9]*$ ]]; then
-    printf '[perf-stat] ERROR: --iters expects a positive integer >= 1, got: %s\n' "$ITERS" >&2
-    exit 2
-fi
+gate_require_pos_int "perf-stat" "--iters" "$ITERS"
+gate_require_pos_int "perf-stat" "--repeat" "$REPEAT"
+gate_require_nonneg_float "perf-stat" "--max-cycles-regression-pct" "$MAX_CYCLES_REG_PCT"
+gate_require_nonneg_float "perf-stat" "--max-miss-regression-pct" "$MAX_MISS_REG_PCT"
+gate_require_nonneg_float "perf-stat" "--min-ipc-drop-pct" "$MIN_IPC_DROP_PCT"
 
 if [ -n "$COMPARE_BASELINE" ] && [ ! -f "$COMPARE_BASELINE" ]; then
     printf '[perf-stat] ERROR: baseline file not found: %s\n' "$COMPARE_BASELINE" >&2
@@ -176,9 +199,10 @@ analyze_perf_results() {
     local max_cycles_pct="$6"
     local max_miss_pct="$7"
     local min_ipc_drop_pct="$8"
+    local emit_json="${9:-0}"
 
     python3 -B - "$tmp_dir" "$bins_csv" "$iters" "$save_path" "$compare_path" \
-        "$max_cycles_pct" "$max_miss_pct" "$min_ipc_drop_pct" <<'PY'
+        "$max_cycles_pct" "$max_miss_pct" "$min_ipc_drop_pct" "$emit_json" <<'PY'
 import json
 import os
 import sys
@@ -191,6 +215,8 @@ compare_path = sys.argv[5]
 max_cycles_pct = float(sys.argv[6])
 max_miss_pct = float(sys.argv[7])
 min_ipc_drop_pct = float(sys.argv[8])
+emit_json = sys.argv[9] == "1"
+human_out = sys.stderr if emit_json else sys.stdout
 
 def parse_perf_csv(path, workloads, fixed_iters):
     metrics = {}
@@ -208,12 +234,16 @@ def parse_perf_csv(path, workloads, fixed_iters):
             if "/" in ev_key:
                 ev_key = ev_key.strip("/").split("/")[-1]
             if val_s in ("<not supported>", "<not counted>", ""):
-                metrics[ev_key] = None
+                # On hybrid CPUs (cpu_core + cpu_atom), never overwrite an earlier valid count.
+                metrics.setdefault(ev_key, None)
             else:
                 try:
-                    metrics[ev_key] = float(val_s)
+                    val = float(val_s)
                 except ValueError:
-                    metrics[ev_key] = None
+                    metrics.setdefault(ev_key, None)
+                else:
+                    prev_val = metrics.get(ev_key)
+                    metrics[ev_key] = val if prev_val is None else (prev_val + val)
     total_ops = max(1, workloads) * max(1, fixed_iters)
     cycles = metrics.get("cycles")
     instr = metrics.get("instructions")
@@ -260,8 +290,8 @@ report = {
     "benchmarks": {},
 }
 
-print(f"{'binary':<12} {'ops':>10} {'cyc/op':>10} {'ins/op':>10} {'IPC':>7} {'L1m/op':>10} {'brm/op':>10} {'LLCm/op':>10}")
-print("-" * 86)
+print(f"{'binary':<12} {'ops':>10} {'cyc/op':>10} {'ins/op':>10} {'IPC':>7} {'L1m/op':>10} {'brm/op':>10} {'LLCm/op':>10}", file=human_out)
+print("-" * 86, file=human_out)
 for b in bins:
     w = load_workloads(os.path.join(tmp_dir, f"{b}.json"))
     m = parse_perf_csv(os.path.join(tmp_dir, f"{b}.csv"), w, iters)
@@ -275,7 +305,8 @@ for b in bins:
         f"{fmt_num(m.get('instructions_per_op')):>10} {fmt_num(m.get('ipc')):>7} "
         f"{fmt_num(m.get('l1_dcache_load_misses_per_op'), 4):>10} "
         f"{fmt_num(m.get('branch_misses_per_op'), 4):>10} "
-        f"{fmt_num(m.get('llc_load_misses_per_op'), 4):>10}"
+        f"{fmt_num(m.get('llc_load_misses_per_op'), 4):>10}",
+        file=human_out,
     )
 
 if save_path:
@@ -285,7 +316,7 @@ if save_path:
     with open(save_path, "w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2, sort_keys=True)
         fh.write("\n")
-    print(f"[perf-stat] Saved baseline to {save_path}")
+    print(f"[perf-stat] Saved baseline to {save_path}", file=human_out)
 
 if compare_path:
     with open(compare_path, "r", encoding="utf-8") as fh:
@@ -293,12 +324,12 @@ if compare_path:
     base_benches = base.get("benchmarks", {})
     regressions = []
     compared = 0
-    print("\nBaseline comparison (per-op normalized):")
+    print("\nBaseline comparison (per-op normalized):", file=human_out)
     for b in bins:
         cur = report["benchmarks"][b]
         prev = base_benches.get(b)
         if not prev:
-            print(f"  {b}: no baseline entry (skipping)")
+            print(f"  {b}: no baseline entry (skipping)", file=human_out)
             continue
         compared += 1
         def pct(old, new):
@@ -316,7 +347,7 @@ if compare_path:
         llc_pct = pct(*metric_pair("llc_load_misses_per_op", "LLC-load-misses"))
         def fdelta(p):
             return "n/a" if p is None else f"{p:+.2f}%"
-        print(f"  {b:<12} cyc/op={fdelta(c_pct)} ipc={fdelta(i_pct)} L1/op={fdelta(l1_pct)} br/op={fdelta(br_pct)} LLC/op={fdelta(llc_pct)}")
+        print(f"  {b:<12} cyc/op={fdelta(c_pct)} ipc={fdelta(i_pct)} L1/op={fdelta(l1_pct)} br/op={fdelta(br_pct)} LLC/op={fdelta(llc_pct)}", file=human_out)
         if c_pct is not None and c_pct > max_cycles_pct:
             regressions.append(f"{b} cycles/op regressed {c_pct:+.2f}% (> {max_cycles_pct:.2f}%)")
         if i_pct is not None and (-i_pct) > min_ipc_drop_pct:
@@ -328,11 +359,19 @@ if compare_path:
         sys.stderr.write(f"[perf-stat] FAILED: zero overlapping benchmarks between current run ({bins}) and baseline ({sorted(base_benches.keys())})\n")
         sys.exit(1)
     if regressions:
+        if emit_json:
+            report["regressions"] = regressions
+            json.dump(report, sys.stdout, indent=2, sort_keys=True)
+            sys.stdout.write("\n")
         sys.stderr.write("[perf-stat] FAILED: hardware counter regression(s) detected:\n")
         for r in regressions:
             sys.stderr.write(f"  - {r}\n")
         sys.exit(1)
-    print("[perf-stat] OK: all hardware counters within regression thresholds.")
+    print("[perf-stat] OK: all hardware counters within regression thresholds.", file=human_out)
+
+if emit_json:
+    json.dump(report, sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
 PY
 }
 
@@ -388,7 +427,47 @@ EOF
         echo "[perf-stat] SELF-TEST FAIL: expected zero-overlap baseline failure was not triggered" >&2
         exit 1
     fi
-    printf '[perf-stat] SELF-TEST PASS: native RUSTFLAGS, concatenated JSON parsing, per-op normalization (schema v2), zero-overlap gate, and regression detection verified.\n'
+    # Verify hybrid Intel CPU rows (cpu_core + cpu_atom): sum valid counts and never overwrite with <not counted>.
+    cat > "${st_dir}/hybrid.csv" <<'EOF'
+1500000,,cpu_core/cycles/,1000000,100.00
+<not counted>,,cpu_atom/cycles/,0,100.00
+2500000,,cpu_core/instructions/,1000000,100.00
+500000,,cpu_atom/instructions/,250000,100.00
+<not counted>,,cpu_atom/L1-dcache-load-misses/,0,100.00
+1000,,cpu_core/L1-dcache-load-misses/,1000000,100.00
+600,,cpu_core/branch-misses/,1000000,100.00
+400,,cpu_atom/branch-misses/,250000,100.00
+<not supported>,,cpu_core/LLC-load-misses/,0,100.00
+<not supported>,,cpu_atom/LLC-load-misses/,0,100.00
+EOF
+    cp "${st_dir}/allbench.json" "${st_dir}/hybrid.json"
+    local json_out
+    json_out="$(analyze_perf_results "$st_dir" "hybrid" "1000" "" "" "5.0" "10.0" "5.0" "1" 2>/dev/null)"
+    python3 -B - "$json_out" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["schema_version"] == 2 and d["tool"] == "perf_stat_gate"
+h = d["benchmarks"]["hybrid"]
+assert abs(h["cycles"] - 1500000.0) < 1e-6, f"cpu_atom <not counted> overwrote cpu_core cycles: {h}"
+assert abs(h["instructions"] - 3000000.0) < 1e-6, f"hybrid instructions not summed: {h}"
+assert abs(h["ipc"] - 2.0) < 1e-6, f"hybrid ipc wrong: {h}"
+assert abs(h["L1-dcache-load-misses"] - 1000.0) < 1e-6, f"hybrid L1 misses wrong: {h}"
+assert abs(h["branch-misses"] - 1000.0) < 1e-6, f"hybrid branch misses not summed: {h}"
+assert h["LLC-load-misses"] is None, f"unsupported counter should be None: {h}"
+PY
+    # Verify CLI numeric option validation rejects non-numeric / negative / zero values with exit 2.
+    if [ "${_PERF_GATE_SELFTEST_CHILD:-0}" != "1" ]; then
+        local bad_rc
+        for bad_args in "--iters 0" "--repeat 0" "--repeat abc" "--max-cycles-regression-pct -1" "--max-miss-regression-pct nope" "--min-ipc-drop-pct NaN" "--iters="; do
+            bad_rc=0
+            # shellcheck disable=SC2086
+            _PERF_GATE_SELFTEST_CHILD=1 bash "$0" $bad_args --self-test >/dev/null 2>&1 || bad_rc=$?
+            [ "$bad_rc" -eq 2 ] || { echo "[perf-stat] SELF-TEST FAIL: expected exit 2 for '$bad_args', got $bad_rc" >&2; exit 1; }
+        done
+        # Verify --json flag is accepted on CLI.
+        _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --json --self-test failed" >&2; exit 1; }
+    fi
+    log_msg "[perf-stat] SELF-TEST PASS: native RUSTFLAGS, hybrid CPU summing, --json purity, CLI numeric validation, concatenated JSON parsing, per-op normalization (schema v2), zero-overlap gate, and regression detection verified."
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -402,7 +481,15 @@ degrade_or_fail() {
     if [ "$STRICT" -eq 1 ]; then
         exit 1
     fi
-    printf '[perf-stat] SKIP: hardware counter gate degraded gracefully (pass --strict to require PMU access).\n'
+    if [ "$EMIT_JSON" -eq 1 ]; then
+        python3 -B - "$reason" "$BINS_CSV" "$ITERS" <<'PY'
+import json, sys
+json.dump({"schema_version": 2, "tool": "perf_stat_gate", "status": "skipped", "reason": sys.argv[1], "bins": sys.argv[2].split(","), "iters": int(sys.argv[3]), "benchmarks": {}}, sys.stdout, indent=2, sort_keys=True)
+sys.stdout.write("\n")
+PY
+    else
+        printf '[perf-stat] SKIP: hardware counter gate degraded gracefully (pass --strict to require PMU access).\n'
+    fi
     exit 0
 }
 
@@ -421,12 +508,40 @@ PROBE_OUT="$(perf stat -x , -e cycles,instructions -- true 2>&1)" || PROBE_RC=$?
 if [ "$PROBE_RC" -ne 0 ]; then
     degrade_or_fail "perf stat probe failed (rc=$PROBE_RC, perf_event_paranoid=$PARANOID): $(printf '%s' "$PROBE_OUT" | tr '\n' ' ' | cut -c1-240)"
 fi
-if printf '%s\n' "$PROBE_OUT" | grep -qiE 'not supported|not counted|permission|Access to performance monitoring'; then
+if printf '%s\n' "$PROBE_OUT" | grep -qiE 'permission|Access to performance monitoring'; then
+    degrade_or_fail "hardware PMU counters unavailable in this environment (perf_event_paranoid=$PARANOID; try 'sudo sysctl -w kernel.perf_event_paranoid=1' on bare metal)"
+fi
+if ! python3 -B - "$PROBE_OUT" <<'PY'
+import sys
+have = set()
+for raw in sys.argv[1].splitlines():
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) < 3:
+        continue
+    ev = parts[2].split(":")[0]
+    if "/" in ev:
+        ev = ev.strip("/").split("/")[-1]
+    try:
+        float(parts[0])
+        have.add(ev)
+    except ValueError:
+        pass
+sys.exit(0 if ("cycles" in have and "instructions" in have) else 1)
+PY
+then
     degrade_or_fail "hardware PMU counters unavailable in this environment (perf_event_paranoid=$PARANOID; try 'sudo sysctl -w kernel.perf_event_paranoid=1' on bare metal)"
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
-    printf '[perf-stat] OK: perf available (perf_event_paranoid=%s), targets=%s, iters=%s\n' "$PARANOID" "$BINS_CSV" "$ITERS"
+    if [ "$EMIT_JSON" -eq 1 ]; then
+        python3 -B - "$PARANOID" "$BINS_CSV" "$ITERS" <<'PY'
+import json, sys
+json.dump({"schema_version": 2, "tool": "perf_stat_gate", "status": "ok", "perf_event_paranoid": sys.argv[1], "bins": sys.argv[2].split(","), "iters": int(sys.argv[3])}, sys.stdout, indent=2, sort_keys=True)
+sys.stdout.write("\n")
+PY
+    else
+        printf '[perf-stat] OK: perf available (perf_event_paranoid=%s), targets=%s, iters=%s\n' "$PARANOID" "$BINS_CSV" "$ITERS"
+    fi
     exit 0
 fi
 
@@ -435,8 +550,12 @@ for b in "${BINS[@]}"; do
     BUILD_ARGS+=(--bin "$b")
 done
 NATIVE_RUSTFLAGS="$(gate_native_rustflags "${RUSTFLAGS:-}")"
-printf '[perf-stat] Building release benchmark binaries (%s, RUSTFLAGS="%s")...\n' "$BINS_CSV" "$NATIVE_RUSTFLAGS"
-RUSTFLAGS="$NATIVE_RUSTFLAGS" cargo "${BUILD_ARGS[@]}"
+log_msg "[perf-stat] Building release benchmark binaries (${BINS_CSV}, RUSTFLAGS=\"${NATIVE_RUSTFLAGS}\")..."
+if [ "$EMIT_JSON" -eq 1 ]; then
+    RUSTFLAGS="$NATIVE_RUSTFLAGS" cargo "${BUILD_ARGS[@]}" >&2
+else
+    RUSTFLAGS="$NATIVE_RUSTFLAGS" cargo "${BUILD_ARGS[@]}"
+fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mh_perf_stat.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -449,9 +568,9 @@ for b in "${BINS[@]}"; do
     fi
     CSV_OUT="${TMP_DIR}/${b}.csv"
     JSON_OUT="${TMP_DIR}/${b}.json"
-    printf '[perf-stat] Measuring %s (iters=%s, repeat=%s, events=%s)...\n' "$b" "$ITERS" "$REPEAT" "$EVENTS"
+    log_msg "[perf-stat] Measuring ${b} (iters=${ITERS}, repeat=${REPEAT}, events=${EVENTS})..."
     perf stat -r "$REPEAT" -x , -e "$EVENTS" -o "$CSV_OUT" -- "$BIN_PATH" --json --iters "$ITERS" > "$JSON_OUT"
 done
 
 analyze_perf_results "$TMP_DIR" "$BINS_CSV" "$ITERS" "$SAVE_BASELINE" "$COMPARE_BASELINE" \
-    "$MAX_CYCLES_REG_PCT" "$MAX_MISS_REG_PCT" "$MIN_IPC_DROP_PCT"
+    "$MAX_CYCLES_REG_PCT" "$MAX_MISS_REG_PCT" "$MIN_IPC_DROP_PCT" "$EMIT_JSON"
