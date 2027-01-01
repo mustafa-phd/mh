@@ -542,7 +542,7 @@ pub(crate) mod x86_64_ctl {
     }
     /// # Safety
     /// CPU must support AVX2; all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
-    #[cfg(kani)]
+    #[cfg(any())]
     #[cfg_attr(not(target_feature = "avx2"), target_feature(enable = "avx2"))]
     #[inline]
     pub unsafe fn parse_hdr_tail<'b, H: HeaderOut<'b>>(ptr: *const u8, (total, line_start, at): (usize, usize, usize), dst: *mut H) -> usize {

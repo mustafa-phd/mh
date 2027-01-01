@@ -820,7 +820,8 @@ impl<'a> FrameSegments<'a> {
         }
     }
     pub_getters! {
-        #[inline(always)] const wire_len(&self) -> usize => self.header_len as usize + self.mid_payload.len() + self.payload.len() + self.pad_len as usize, "Returns the total encoded wire length in bytes across all segments.";
+        #[inline(always)] const wire_len(&self) -> usize => self.header_len as usize + self.mid_payload.len() + self.payload.len() + self.pad_len as usize,
+            "Returns the total encoded wire length in bytes across all segments.";
         #[inline(always)] header_segment(&self) -> &[u8] => &self.header_and_prefix[..self.header_len as usize], "Returns the encoded 9-byte HTTP/2 frame header plus any pad-length/priority prefix bytes.";
         #[inline(always)] const payload_segment(&self) -> &'a [u8] => self.payload, "Returns the borrowed payload slice (`DATA` payload or HPACK header block fragment).";
         #[inline(always)] padding_segment(&self) -> &'static [u8] => &ZERO_PAD[..self.pad_len as usize], "Returns the trailing zero-padding slice (empty when `pad_len == 0`).";

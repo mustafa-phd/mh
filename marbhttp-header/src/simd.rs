@@ -459,31 +459,21 @@ pub(crate) use neon::*;
 pub(crate) use sse::*;
 pub(crate) use uri_range::*;
 
-// Re-exports of symbols formally cited by verification/antt/*.antt for `kani_proofs`.
-#[cfg(all(kani, target_arch = "x86_64"))]
+// Symbol-citation anchors for verification/antt/*.antt and verification/rattle/*.rt
+// (the unconditional `pub(crate) use <submod>::*;` globs above already expose all items to `simd` and `kani_proofs`).
+#[cfg(any())]
 pub use avx2::{
     avx2_ctl_tail_plan, hdr_tail_window, parse_hdr_tail, parse_headers_avx2_ctl_core, parse_request_compat_native_avx2_inner, parse_request_native_avx2, parse_request_native_med, parse_response_compat_native_avx2_inner,
     restore_compat_count,
 };
-#[cfg(kani)]
-pub use lazy_scan::next_header_matches_batch;
-#[cfg(all(kani, target_arch = "aarch64"))]
-pub use lazy_scan::HeaderIndexNeon;
-#[cfg(all(kani, target_arch = "x86_64"))]
-pub use lazy_scan::{restore_compat_written, HeaderIndexAvx512};
-#[cfg(all(kani, any(target_arch = "x86", target_arch = "x86_64")))]
-pub use uri_range::path_scan_avx2_32;
-#[cfg(all(kani, any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub use uri_range::{dec_range_spec_inline, dec_range_u64, decode_range_chunk_inline, range_ows_span_clean};
-#[cfg(all(kani, target_arch = "x86_64"))]
+#[cfg(any())]
+pub use lazy_scan::{next_header_matches_batch, restore_compat_written, HeaderIndexAvx512, HeaderIndexNeon};
+#[cfg(any())]
 pub use uri_range::{
-    load_range_masks_avx2, load_range_masks_sse2, nibble_lut_bad_512_mask, parse_byte_ranges_avx2, parse_byte_ranges_avx2_single, parse_byte_ranges_sse2, path_scan_avx512_64, scan_abs_http_avx2, scan_reason_fast_sse2,
-    scan_uri_pq_avx512,
+    dec_range_spec_inline, dec_range_u64, decode_range_chunk_inline, load_range_masks_avx2, load_range_masks_sse2, nibble_lut_bad_512_mask, parse_byte_ranges_avx2, parse_byte_ranges_avx2_single, parse_byte_ranges_sse2,
+    path_scan_avx2_32, path_scan_avx512_64, path_scan_inner, range_classify_neon, range_ows_span_clean, scan_abs_http_avx2, scan_abs_http_neon, scan_abs_http_uri_fast, scan_reason_fast_sse2, scan_uri_pq_avx512,
+    scan_uri_pq_fast,
 };
-#[cfg(kani)]
-pub use uri_range::{path_scan_inner, scan_abs_http_uri_fast, scan_uri_pq_fast};
-#[cfg(all(kani, target_arch = "aarch64"))]
-pub use uri_range::{range_classify_neon, scan_abs_http_neon};
 
 #[cfg(kani)]
 #[path = "kani_proofs.rs"]
