@@ -1338,9 +1338,14 @@ impl<'a> OutboundHeaderValidator<'a> {
         } else {
             validate_name_inline(name, cfg)?;
         }
-        bail_if!(!safe_reg && is_forbidden_regular(name, value), BinaryHttpError::ForbiddenHeader);
         let (mut is_priority, mut is_capsule_protocol) = (false, false);
         let check_val = match (name.len(), name[0]) {
+            (2, b't') if !safe_reg && name == b"te" && value != b"trailers" => return Err(BinaryHttpError::ForbiddenHeader),
+            (7, b'u') if !safe_reg && name == b"upgrade" => return Err(BinaryHttpError::ForbiddenHeader),
+            (10, b'c') if !safe_reg && name == b"connection" => return Err(BinaryHttpError::ForbiddenHeader),
+            (10, b'k') if !safe_reg && name == b"keep-alive" => return Err(BinaryHttpError::ForbiddenHeader),
+            (16, b'p') if !safe_reg && name == b"proxy-connection" => return Err(BinaryHttpError::ForbiddenHeader),
+            (17, b't') if !safe_reg && name == b"transfer-encoding" => return Err(BinaryHttpError::ForbiddenHeader),
             (4, b'h') if name == b"host" && matches!(self.mode, OutboundMode::Request) => {
                 bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
                 if self.authority != Some(value) {

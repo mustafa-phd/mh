@@ -65,10 +65,9 @@ pub enum ContentRange {
     },
 }
 #[inline(always)]
-fn write_lit(buf: &mut [u8], pos: &mut usize, lit: &[u8]) -> Option<()> {
-    buf.get_mut(*pos..*pos + lit.len())?.copy_from_slice(lit);
+fn write_lit(dst: &mut [u8], pos: &mut usize, lit: &[u8]) {
+    dst[*pos..*pos + lit.len()].copy_from_slice(lit);
     *pos += lit.len();
-    Some(())
 }
 impl ContentRange {
     #[doc = "Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`."]
@@ -95,59 +94,48 @@ impl ContentRange {
         }
     }
     #[inline]
-    fn encoded_len(self) -> usize {
-        match self {
-            Self::Bytes { start, end, complete_len } => {
-                8 + crate::_swar::u64_dec_len_rt(start)
-                    + crate::_swar::u64_dec_len_rt(end)
-                    + match complete_len {
-                        Some(len) => crate::_swar::u64_dec_len_rt(len),
-                        None => 1,
-                    }
-            }
-            Self::Unsatisfied { complete_len } => 8 + crate::_swar::u64_dec_len_rt(complete_len),
+    fn write_into_buf72(&self, buf: &mut [u8; 72]) -> usize {
+        #[inline(always)]
+        fn put_u64(buf: &mut [u8; 72], pos: &mut usize, v: u64) {
+            let n = crate::_swar::u64_dec_len_rt(v);
+            crate::fmt_u64_back(v, &mut buf[*pos..*pos + n]);
+            *pos += n;
         }
-    }
-    #[inline]
-    fn write_into_bytes_unchecked(&self, buf: &mut [u8]) -> Option<usize> {
         let mut pos = 0usize;
         match *self {
             Self::Bytes { start, end, complete_len } => {
-                write_lit(buf, &mut pos, b"bytes ")?;
-                pos += crate::_swar::write_u64_slice(start, buf.get_mut(pos..)?)?;
-                write_lit(buf, &mut pos, b"-")?;
-                pos += crate::_swar::write_u64_slice(end, buf.get_mut(pos..)?)?;
-                write_lit(buf, &mut pos, b"/")?;
+                write_lit(buf, &mut pos, b"bytes ");
+                put_u64(buf, &mut pos, start);
+                buf[pos] = b'-';
+                pos += 1;
+                put_u64(buf, &mut pos, end);
+                buf[pos] = b'/';
+                pos += 1;
                 if let Some(len) = complete_len {
-                    pos += crate::_swar::write_u64_slice(len, buf.get_mut(pos..)?)?;
+                    put_u64(buf, &mut pos, len);
                 } else {
-                    write_lit(buf, &mut pos, b"*")?;
+                    buf[pos] = b'*';
+                    pos += 1;
                 }
+                pos
             }
             Self::Unsatisfied { complete_len } => {
-                write_lit(buf, &mut pos, b"bytes */")?;
-                pos += crate::_swar::write_u64_slice(complete_len, buf.get_mut(pos..)?)?;
+                write_lit(buf, &mut pos, b"bytes */");
+                put_u64(buf, &mut pos, complete_len);
+                pos
             }
         }
-        Some(pos)
-    }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
-        if !self.is_valid() {
-            return Err(SinkOverflow);
-        }
-        if let Some(dst) = out.try_claim_slice(self.encoded_len()) {
-            return self.write_into_bytes_unchecked(dst).ok_or(SinkOverflow);
-        }
-        let mut buf = [0u8; 72];
-        let written = self.write_into_bytes_unchecked(&mut buf).ok_or(SinkOverflow)?;
-        out.try_extend_from_slice(&buf[..written])?;
-        Ok(written)
     }
     #[doc = "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows."]
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+        if !self.is_valid() {
+            return Err(SinkOverflow);
+        }
+        let mut buf = [0u8; 72];
+        let written = self.write_into_buf72(&mut buf);
+        out.try_extend_from_slice(&buf[..written])?;
+        Ok(written)
     }
     #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."]
     #[inline]
@@ -155,8 +143,11 @@ impl ContentRange {
         if !self.is_valid() {
             return None;
         }
-        let n = self.write_into_bytes_unchecked(buf)?;
-        core::str::from_utf8(&buf[..n]).ok()
+        let mut tmp = [0u8; 72];
+        let n = self.write_into_buf72(&mut tmp);
+        let dst = buf.get_mut(..n)?;
+        dst.copy_from_slice(&tmp[..n]);
+        core::str::from_utf8(dst).ok()
     }
 }
 impl fmt::Display for ContentRange {

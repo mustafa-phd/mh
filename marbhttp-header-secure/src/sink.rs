@@ -775,7 +775,7 @@ pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, E: From<SinkOve
     while i < len {
         while i + 8 <= len {
             let w = crate::read_le_u64(input, i);
-            let ok = crate::_swar::word_has_mask(w, b'_') | crate::_swar::word_has_mask(w, b'.');
+            let ok = crate::_swar::word_has_mask(w, b'_') | crate::_swar::word_has_mask(w, b'.') | crate::_swar::word_has_mask(w, b'-') | crate::_swar::word_has_mask(w, b'~');
             if (crate::swar_bad_alnum8(w) & !ok) != 0 {
                 break;
             }

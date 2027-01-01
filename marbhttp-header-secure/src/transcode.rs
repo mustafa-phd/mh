@@ -674,32 +674,55 @@ impl AcceptEncoding {
     }
 }
 
+#[inline]
+fn is_incompressible_app_subtype(sub: &[u8]) -> bool {
+    match (sub.len(), sub.first().map(|&b| b | 0x20)) {
+        (2, Some(b'b')) => eq_ascii_ci_fast(sub, b"br"),
+        (3, Some(b'p')) => eq_ascii_ci_fast(sub, b"pdf"),
+        (3, Some(b'z')) => eq_ascii_ci_fast(sub, b"zip"),
+        (4, Some(b'g')) => eq_ascii_ci_fast(sub, b"gzip"),
+        (4, Some(b'z')) => eq_ascii_ci_fast(sub, b"zstd"),
+        (4, Some(b'x')) => eq_ascii_ci_fast(sub, b"x-xz"),
+        (6, Some(b'x')) => eq_ascii_ci_fast(sub, b"x-gzip"),
+        (7, Some(b'x')) => eq_ascii_ci_fast(sub, b"x-bzip2"),
+        (12, Some(b'o')) => eq_ascii_ci_fast(sub, b"octet-stream"),
+        (15, Some(b'x')) => eq_ascii_ci_fast(sub, b"x-7z-compressed"),
+        (16, Some(b'x')) => eq_ascii_ci_fast(sub, b"x-rar-compressed"),
+        _ => false,
+    }
+}
+
 /// Returns `true` if `content_type` is generally compressible (skipping already-compressed image,
 /// audio, video, font, archive, and opaque binary media types).
 pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
-    let (ty, sub) = if let Ok(mt) = crate::media::parse_media_type(content_type) {
-        (mt.ty, mt.subtype)
-    } else {
-        let media = trim_ows(content_type.split(|&b| b == b';').next().unwrap_or(content_type));
-        let Some(slash) = media.iter().position(|&b| b == b'/') else {
-            return true;
-        };
-        (trim_ows(&media[..slash]), trim_ows(&media[slash + 1..]))
+    let media = trim_ows(match crate::_swar::find_byte_swar(content_type, b';') {
+        Some(semi) => &content_type[..semi],
+        None => content_type,
+    });
+    let Some(slash) = crate::_swar::find_byte_swar(media, b'/') else {
+        return true;
     };
-    if eq_ascii_ci_fast(ty, b"audio") || eq_ascii_ci_fast(ty, b"video") {
-        return false;
+    let ty = trim_ows(&media[..slash]);
+    let sub = trim_ows(&media[slash + 1..]);
+    match (ty.len(), ty.first().map(|&b| b | 0x20)) {
+        (4, Some(b't')) if eq_ascii_ci_fast(ty, b"text") => true,
+        (5, Some(b'a')) if eq_ascii_ci_fast(ty, b"audio") => false,
+        (5, Some(b'v')) if eq_ascii_ci_fast(ty, b"video") => false,
+        (5, Some(b'i')) if eq_ascii_ci_fast(ty, b"image") => match (sub.len(), sub.first().map(|&b| b | 0x20)) {
+            (3, Some(b'b')) => eq_ascii_ci_fast(sub, b"bmp"),
+            (6, Some(b'x')) => eq_ascii_ci_fast(sub, b"x-icon"),
+            (7, Some(b's')) => eq_ascii_ci_fast(sub, b"svg+xml"),
+            (18, Some(b'v')) => eq_ascii_ci_fast(sub, b"vnd.microsoft.icon"),
+            _ => false,
+        },
+        (4, Some(b'f')) if eq_ascii_ci_fast(ty, b"font") => match sub.len() {
+            4 => !eq_ascii_ci_fast(sub, b"woff"),
+            5 => !eq_ascii_ci_fast(sub, b"woff2"),
+            _ => true,
+        },
+        (11, Some(b'a')) if eq_ascii_ci_fast(ty, b"application") => !is_incompressible_app_subtype(sub),
+        _ => true,
     }
-    if eq_ascii_ci_fast(ty, b"image") {
-        return eq_ascii_ci_fast(sub, b"svg+xml") || eq_ascii_ci_fast(sub, b"bmp") || eq_ascii_ci_fast(sub, b"x-icon") || eq_ascii_ci_fast(sub, b"vnd.microsoft.icon");
-    }
-    if eq_ascii_ci_fast(ty, b"font") {
-        return !(eq_ascii_ci_fast(sub, b"woff") || eq_ascii_ci_fast(sub, b"woff2"));
-    }
-    if eq_ascii_ci_fast(ty, b"application") {
-        const INCOMPRESSIBLE_APP: &[&[u8]] = &[b"octet-stream", b"pdf", b"zip", b"gzip", b"x-gzip", b"zstd", b"br", b"x-rar-compressed", b"x-7z-compressed", b"x-bzip2", b"x-xz"];
-        return !INCOMPRESSIBLE_APP.iter().any(|&s| eq_ascii_ci_fast(sub, s));
-    }
-    true
 }
 
 #[inline]

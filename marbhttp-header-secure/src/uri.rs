@@ -1622,6 +1622,30 @@ const fn swar_bad_unreserved8(w: u64) -> u64 {
 #[inline]
 fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
     let len = input.len();
+    if matches!(set, EncodeSet::Unreserved) {
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let m = swar_bad_unreserved8(read_le_u64(input, i));
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() >> 3) as usize);
+            }
+            i += 8;
+        }
+        if len >= 8 {
+            let m = swar_bad_unreserved8(read_le_u64(input, len - 8));
+            if m != 0 {
+                return Some((len - 8) + (m.trailing_zeros() >> 3) as usize);
+            }
+            return None;
+        }
+        while i < len {
+            if !is_encode_safe(input[i], EncodeSet::Unreserved) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
     if len >= 16 {
         let ((chunks, rem), mut i) = (input.as_chunks::<16>(), 0usize);
         for c in chunks {
@@ -1631,22 +1655,6 @@ fn find_first_encode_unsafe(input: &[u8], set: EncodeSet) -> Option<usize> {
             i += 16;
         }
         return (!rem.is_empty() && crate::is_nonzero16(bad_encode_16(chunk16(input, len - 16), set))).then(|| find_first_encode_unsafe_from(input, set, i)).flatten();
-    }
-    if matches!(set, EncodeSet::Unreserved) {
-        if len >= 8 {
-            if (swar_bad_unreserved8(read_le_u64(input, 0)) | swar_bad_unreserved8(read_le_u64(input, len - 8))) == 0 {
-                return None;
-            }
-        } else {
-            let mut i = 0usize;
-            while i < len {
-                if !is_encode_safe(input[i], EncodeSet::Unreserved) {
-                    return Some(i);
-                }
-                i += 1;
-            }
-            return None;
-        }
     }
     find_first_encode_unsafe_from(input, set, 0)
 }
@@ -2702,6 +2710,33 @@ fn write_query_entry_to(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: 
 }
 #[inline]
 fn write_query_entry(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<usize, UriBuildError> {
+    if find_first_encode_unsafe(key, EncodeSet::Unreserved).is_none() && value.is_none_or(|v| find_first_encode_unsafe(v, EncodeSet::Unreserved).is_none()) {
+        let total = usize::from(sep.is_some()) + key.len() + value.map_or(0, |v| 1 + v.len());
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(total)
+        {
+            let mut pos = 0usize;
+            if let Some(s) = sep {
+                dst[0] = s;
+                pos = 1;
+            }
+            dst[pos..pos + key.len()].copy_from_slice(key);
+            pos += key.len();
+            if let Some(v) = value {
+                dst[pos] = b'=';
+                pos += 1;
+                dst[pos..pos + v.len()].copy_from_slice(v);
+            }
+            return Ok(total);
+        }
+        let sep_arr = [sep.unwrap_or(0)];
+        let sep_slice: &[u8] = if sep.is_some() { &sep_arr } else { b"" };
+        match value {
+            Some(v) => crate::sink::write_slices::<128>(out, &[sep_slice, key, b"=", v])?,
+            None => crate::sink::write_slices::<128>(out, &[sep_slice, key])?,
+        }
+        return Ok(total);
+    }
     crate::sink::stage_atomic::<128, _>(out, 0, |st| write_query_entry_to(sep, key, value, st))
 }
 /// Transactionally percent-encodes a single URI query key or value into `out` using RFC 3986
@@ -2726,6 +2761,47 @@ pub fn encode_query_component<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
 pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
     if pairs.is_empty() {
         return Ok(0);
+    }
+    let mut total = 0usize;
+    let mut all_safe = true;
+    for (idx, &(k, v)) in pairs.iter().enumerate() {
+        if find_first_encode_unsafe(k, EncodeSet::Unreserved).is_some() || find_first_encode_unsafe(v, EncodeSet::Unreserved).is_some() {
+            all_safe = false;
+            break;
+        }
+        total += usize::from(idx > 0) + k.len() + 1 + v.len();
+    }
+    if all_safe {
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(total)
+        {
+            let mut pos = 0usize;
+            for (idx, &(k, v)) in pairs.iter().enumerate() {
+                if idx > 0 {
+                    dst[pos] = b'&';
+                    pos += 1;
+                }
+                dst[pos..pos + k.len()].copy_from_slice(k);
+                pos += k.len();
+                dst[pos] = b'=';
+                pos += 1;
+                dst[pos..pos + v.len()].copy_from_slice(v);
+                pos += v.len();
+            }
+            return Ok(total);
+        }
+        if out.is_unbounded() {
+            out.reserve(total);
+            for (idx, &(k, v)) in pairs.iter().enumerate() {
+                if idx > 0 {
+                    out.try_push(b'&')?;
+                }
+                out.try_extend_from_slice(k)?;
+                out.try_push(b'=')?;
+                out.try_extend_from_slice(v)?;
+            }
+            return Ok(total);
+        }
     }
     let est: usize = if out.is_unbounded() { pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum() } else { 0 };
     crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), est, |st| {

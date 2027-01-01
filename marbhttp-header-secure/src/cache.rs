@@ -1624,6 +1624,29 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let host = host_bytes.map_or(RANGE_NONE, |h| push_exact(&mut buf, h));
     let etag = etag_bytes.map_or(RANGE_NONE, |e| push_exact(&mut buf, e));
     let no_vary_search = nvs_bytes.map_or(RANGE_NONE, |n| push_exact(&mut buf, n));
+    let (nvs_flags, nvs_list) = match nvs_bytes.and_then(|n| crate::cdn_cache::NoVarySearch::parse(n).ok()) {
+        Some(nvs) => {
+            let mut flags = NVS_FLAG_PRESENT | u8::from(nvs.key_order);
+            let list_range = match nvs.params {
+                crate::cdn_cache::NoVarySearchParams::None => RANGE_NONE,
+                crate::cdn_cache::NoVarySearchParams::All => {
+                    flags |= NVS_MODE_ALL;
+                    if let Some(il) = nvs.except {
+                        flags |= NVS_FLAG_EXCEPT;
+                        push_exact(&mut buf, il.raw_inner())
+                    } else {
+                        RANGE_NONE
+                    }
+                }
+                crate::cdn_cache::NoVarySearchParams::List(il) => {
+                    flags |= NVS_MODE_LIST;
+                    push_exact(&mut buf, il.raw_inner())
+                }
+            };
+            (flags, list_range)
+        }
+        None => (0u8, RANGE_NONE),
+    };
 
     match vary_src {
         VarySource::None => {}
@@ -1654,8 +1677,21 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
             }
         }
     }
-    Some(CachePolicy { meta, buf, vary_len_mask, vary_first_mask, method, uri, host, etag, no_vary_search, vary_count: vary_count as u8 })
+    Some(CachePolicy { meta, buf, vary_len_mask, vary_first_mask, method, uri, host, etag, no_vary_search, nvs_list, vary_count: vary_count as u8, nvs_flags })
 }
+
+#[cfg(feature = "alloc")]
+const NVS_FLAG_KEY_ORDER: u8 = 1 << 0;
+#[cfg(feature = "alloc")]
+const NVS_MODE_ALL: u8 = 1 << 1;
+#[cfg(feature = "alloc")]
+const NVS_MODE_LIST: u8 = 2 << 1;
+#[cfg(feature = "alloc")]
+const NVS_MODE_MASK: u8 = 3 << 1;
+#[cfg(feature = "alloc")]
+const NVS_FLAG_EXCEPT: u8 = 1 << 3;
+#[cfg(feature = "alloc")]
+const NVS_FLAG_PRESENT: u8 = 1 << 7;
 
 /// Owned RFC 9111 HTTP Cache Policy decision engine (requires `alloc` or `std`).
 ///
@@ -1696,7 +1732,9 @@ pub struct CachePolicy {
     host: ByteRange,
     etag: ByteRange,
     no_vary_search: ByteRange,
+    nvs_list: ByteRange,
     vary_count: u8,
+    nvs_flags: u8,
 }
 
 #[cfg(feature = "alloc")]
@@ -1791,7 +1829,20 @@ impl CachePolicy {
     #[inline]
     fn non_storable(mut meta: CachePolicyMeta) -> Self {
         meta.set_storable(false);
-        Self { meta, buf: Vec::new(), vary_len_mask: 0, vary_first_mask: 0, method: ByteRange::default(), uri: ByteRange::default(), host: RANGE_NONE, etag: RANGE_NONE, no_vary_search: RANGE_NONE, vary_count: 0 }
+        Self {
+            meta,
+            buf: Vec::new(),
+            vary_len_mask: 0,
+            vary_first_mask: 0,
+            method: ByteRange::default(),
+            uri: ByteRange::default(),
+            host: RANGE_NONE,
+            etag: RANGE_NONE,
+            no_vary_search: RANGE_NONE,
+            nvs_list: RANGE_NONE,
+            vary_count: 0,
+            nvs_flags: 0,
+        }
     }
 
     /// Returns the underlying allocation-free [`CachePolicyMeta`].
@@ -1831,6 +1882,21 @@ impl CachePolicy {
     }
 
     #[inline]
+    fn parsed_no_vary_search(&self) -> Option<crate::cdn_cache::NoVarySearch<'_>> {
+        if (self.nvs_flags & NVS_FLAG_PRESENT) == 0 {
+            return None;
+        }
+        let key_order = (self.nvs_flags & NVS_FLAG_KEY_ORDER) != 0;
+        let mode = self.nvs_flags & NVS_MODE_MASK;
+        let (params, except) = match mode {
+            NVS_MODE_ALL => (crate::cdn_cache::NoVarySearchParams::All, ((self.nvs_flags & NVS_FLAG_EXCEPT) != 0).then(|| crate::sfv::InnerList::from_validated_inner(self.nvs_list.get(&self.buf)))),
+            NVS_MODE_LIST => (crate::cdn_cache::NoVarySearchParams::List(crate::sfv::InnerList::from_validated_inner(self.nvs_list.get(&self.buf))), None),
+            _ => (crate::cdn_cache::NoVarySearchParams::None, None),
+        };
+        Some(crate::cdn_cache::NoVarySearch { key_order, params, except })
+    }
+
+    #[inline]
     fn match_request_inner(&self, req: &CacheRequest<'_>, parse_cc: bool, reject_no_cache: bool) -> Option<CacheControl> {
         if !self.meta.is_storable() || self.meta.vary_any() {
             return None;
@@ -1841,7 +1907,7 @@ impl CachePolicy {
         }
         let stored_uri = self.uri.get(&self.buf);
         if stored_uri != req.uri {
-            let nvs_match = self.no_vary_search().is_some_and(|raw| crate::cdn_cache::NoVarySearch::parse(raw).is_ok_and(|nvs| nvs.urls_equivalent(stored_uri, req.uri)));
+            let nvs_match = self.parsed_no_vary_search().is_some_and(|nvs| nvs.urls_equivalent(stored_uri, req.uri));
             if !nvs_match {
                 return None;
             }

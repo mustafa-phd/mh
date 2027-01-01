@@ -260,28 +260,63 @@ pub(crate) struct TranscodeAcceptEncoding {
     pub(crate) wildcard: Option<u16>,
     pub(crate) any: bool,
 }
+#[inline(always)]
+fn scan_short_token_end(b: &[u8], mut i: usize) -> usize {
+    let len = b.len();
+    while i < len && crate::is_tchar_byte(b[i]) {
+        i += 1;
+    }
+    i
+}
+#[inline(always)]
+fn skip_ows_fast(b: &[u8], mut i: usize) -> usize {
+    let len = b.len();
+    while i < len && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+#[inline(always)]
+fn skip_ows_comma_fast(b: &[u8], mut i: usize) -> usize {
+    let len = b.len();
+    while i < len && matches!(b[i], b' ' | b'\t' | b',') {
+        i += 1;
+    }
+    i
+}
 #[inline]
 pub(crate) fn parse_accept_encoding_transcode(input: &[u8]) -> Result<TranscodeAcceptEncoding, MediaError> {
     let (len, mut i, mut explicit, mut wildcard, mut any) = (input.len(), 0usize, [None; 7], None, false);
     while i < len {
-        i = skip_ows_sep(input, i, b',');
-        if i >= len {
-            break;
+        let b0 = input[i];
+        if b0 == b' ' || b0 == b'\t' || b0 == b',' {
+            i = skip_ows_comma_fast(input, i + 1);
+            if i >= len {
+                break;
+            }
         }
         any = true;
         let ts = i;
-        i = crate::_swar::scan_token_end(input, i);
+        i = scan_short_token_end(input, i);
         ensure!(i > ts, MediaError::InvalidAcceptEncoding);
         let tok = &input[ts..i];
         let mut q = 1000u16;
-        i = skip_ows(input, i);
-        if i < len && input[i] == b';' {
-            (q, i) = parse_weight_param::<true>(input, i + 1)?;
-            i = skip_ows(input, i);
-        }
         if i < len {
-            ensure!(input[i] == b',', MediaError::InvalidAcceptEncoding);
-            i += 1;
+            let mut b = input[i];
+            if b == b' ' || b == b'\t' {
+                i = skip_ows_fast(input, i + 1);
+                b = if i < len { input[i] } else { 0 };
+            }
+            if b == b';' {
+                (q, i) = parse_weight_param::<true>(input, i + 1)?;
+                if i < len && (input[i] == b' ' || input[i] == b'\t') {
+                    i = skip_ows_fast(input, i + 1);
+                }
+            }
+            if i < len {
+                ensure!(input[i] == b',', MediaError::InvalidAcceptEncoding);
+                i += 1;
+            }
         }
         let slot_idx = match classify_coding(tok) {
             0 => Some(1),
@@ -324,17 +359,35 @@ fn parse_qvalue_at<const VALIDATE: bool>(b: &[u8], mut i: usize) -> Result<(u16,
     let mut q = if first == b'1' { 1000u16 } else { 0u16 };
     if i < len && b[i] == b'.' {
         i += 1;
-        for mul in [100u16, 10, 1] {
-            let Some(&c) = b.get(i) else { break };
-            let d = c.wrapping_sub(b'0');
-            if d > 9 {
-                break;
+        if i < len {
+            let d0 = b[i].wrapping_sub(b'0');
+            if d0 <= 9 {
+                if VALIDATE {
+                    ensure!(first == b'0' || d0 == 0, MediaError::InvalidWeight);
+                }
+                q += (d0 as u16) * 100;
+                i += 1;
+                if i < len {
+                    let d1 = b[i].wrapping_sub(b'0');
+                    if d1 <= 9 {
+                        if VALIDATE {
+                            ensure!(first == b'0' || d1 == 0, MediaError::InvalidWeight);
+                        }
+                        q += (d1 as u16) * 10;
+                        i += 1;
+                        if i < len {
+                            let d2 = b[i].wrapping_sub(b'0');
+                            if d2 <= 9 {
+                                if VALIDATE {
+                                    ensure!(first == b'0' || d2 == 0, MediaError::InvalidWeight);
+                                }
+                                q += d2 as u16;
+                                i += 1;
+                            }
+                        }
+                    }
+                }
             }
-            if VALIDATE {
-                ensure!(first == b'0' || d == 0, MediaError::InvalidWeight);
-            }
-            q += (d as u16) * mul;
-            i += 1;
         }
         if VALIDATE {
             ensure!(i == len || !b[i].is_ascii_digit(), MediaError::InvalidWeight);
@@ -351,7 +404,7 @@ pub fn parse_qvalue(input: &[u8]) -> Option<u16> {
 }
 #[inline(always)]
 fn parse_weight_param<const VALIDATE: bool>(b: &[u8], i: usize) -> Result<(u16, usize), MediaError> {
-    let i = skip_ows(b, i);
+    let i = if i < b.len() && (b[i] == b' ' || b[i] == b'\t') { skip_ows_fast(b, i + 1) } else { i };
     if VALIDATE {
         ensure!(i + 2 <= b.len() && (b[i] | 0x20) == b'q' && b[i + 1] == b'=', MediaError::InvalidWeight);
     }
@@ -361,22 +414,33 @@ fn parse_weight_param<const VALIDATE: bool>(b: &[u8], i: usize) -> Result<(u16, 
 pub fn parse_accept_encoding(input: &[u8]) -> Result<AcceptEncoding, MediaError> {
     let (len, mut i, mut accepted, mut rejected, mut weights) = (input.len(), 0usize, 0u8, 0u8, [0u16; 6]);
     while i < len {
-        i = skip_ows_sep(input, i, b',');
-        if i >= len {
-            break;
+        let b0 = input[i];
+        if b0 == b' ' || b0 == b'\t' || b0 == b',' {
+            i = skip_ows_comma_fast(input, i + 1);
+            if i >= len {
+                break;
+            }
         }
         let ts = i;
-        i = crate::_swar::scan_token_end(input, i);
+        i = scan_short_token_end(input, i);
         ensure!(i > ts, MediaError::InvalidAcceptEncoding);
         let (idx, mut q) = (classify_coding(&input[ts..i]), 1000u16);
-        i = skip_ows(input, i);
-        if i < len && input[i] == b';' {
-            (q, i) = parse_weight_param::<true>(input, i + 1)?;
-            i = skip_ows(input, i);
-        }
         if i < len {
-            ensure!(input[i] == b',', MediaError::InvalidAcceptEncoding);
-            i += 1;
+            let mut b = input[i];
+            if b == b' ' || b == b'\t' {
+                i = skip_ows_fast(input, i + 1);
+                b = if i < len { input[i] } else { 0 };
+            }
+            if b == b';' {
+                (q, i) = parse_weight_param::<true>(input, i + 1)?;
+                if i < len && (input[i] == b' ' || input[i] == b'\t') {
+                    i = skip_ows_fast(input, i + 1);
+                }
+            }
+            if i < len {
+                ensure!(input[i] == b',', MediaError::InvalidAcceptEncoding);
+                i += 1;
+            }
         }
         if idx < 6 {
             let bit = 1u8 << idx;
