@@ -21,7 +21,18 @@ use marbhttp_header_secure::{
     trim_ows,
 };
 
-def_err_enum!(#[doc = "Errors returned when parsing `Accept-Encoding`, `Accept`, `Accept-Language`, `Content-Encoding`, or `Content-Type` (`MediaType`) header values."] pub enum MediaError { InvalidAcceptEncoding => "invalid Accept-Encoding header", InvalidWeight => "invalid quality weight", InvalidMediaType => "invalid Content-Type media-type", InvalidParameter => "invalid media-type parameter", InvalidAccept => "invalid Accept header", InvalidAcceptLanguage => "invalid Accept-Language header", InvalidContentEncoding => "invalid Content-Encoding header" });
+def_err_enum!(
+    #[doc = "Errors returned when parsing `Accept-Encoding`, `Accept`, `Accept-Language`, `Content-Encoding`, or `Content-Type` (`MediaType`) header values."]
+    pub enum MediaError {
+        InvalidAcceptEncoding => "invalid Accept-Encoding header",
+        InvalidWeight => "invalid quality weight",
+        InvalidMediaType => "invalid Content-Type media-type",
+        InvalidParameter => "invalid media-type parameter",
+        InvalidAccept => "invalid Accept header",
+        InvalidAcceptLanguage => "invalid Accept-Language header",
+        InvalidContentEncoding => "invalid Content-Encoding header",
+    }
+);
 #[doc = "Standard HTTP content-coding tokens supported by [`AcceptEncoding::negotiate`]."]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ContentCoding {
@@ -61,22 +72,111 @@ pub struct AcceptEncoding {
     rejected: u8,
     weights: [u16; 6],
 }
-macro_rules! ae_flag_fns { ($($c:ident = $bit:expr, $cdoc:literal; $fn:ident, $fdoc:literal);* $(;)?) => { impl AcceptEncoding { $(#[doc = $cdoc] pub const $c: u8 = $bit;)*
-                #[doc = "Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, MediaError> { parse_accept_encoding(input) }
-                #[doc = "Returns the raw bitmask of explicitly accepted (`q > 0`) codings."] #[inline(always)] pub const fn bits(self) -> u8 { self.accepted }
-                #[doc = "Returns the raw bitmask of explicitly rejected (`q = 0`) codings."] #[inline(always)] pub const fn rejected_bits(self) -> u8 { self.rejected }
-                $(#[doc = $fdoc] #[inline(always)] pub const fn $fn(self) -> bool { (self.accepted & Self::$c) != 0 && (self.rejected & Self::$c) == 0 })*
-                #[doc = "Returns `true` if any coding bit in `mask` was explicitly rejected with `q=0`."] #[inline(always)] pub const fn is_rejected(self, mask: u8) -> bool { (self.rejected & mask) != 0 }
-                #[doc = "Returns `true` if the coding(s) in `mask` are acceptable (explicitly accepted or covered by `*`, and not rejected with `q=0`)."] #[inline(always)] pub const fn accepts(self, mask: u8) -> bool { mask != 0 && (self.rejected & mask) == 0 && ((self.accepted & mask) == mask || self.wildcard()) }
-                #[doc = "Returns `true` if `identity` (unencoded) is acceptable per RFC 9110 §12.5.3."] #[inline(always)] pub const fn accepts_identity(self) -> bool { if (self.rejected & Self::IDENTITY) != 0 { false } else if (self.accepted & Self::IDENTITY) != 0 { true } else { (self.rejected & Self::WILDCARD) == 0 } }
-                #[doc = "Returns the explicit quality weight (`0..=1000`) for `coding` (`0` if rejected or not explicitly listed)."] #[inline(always)] pub const fn coding_weight(self, coding: ContentCoding) -> u16 { self.weights[coding as usize] }
-                #[doc = "Returns the quality weight (`0..=1000`) for `*` (`0` if rejected or absent)."] #[inline(always)] pub const fn wildcard_weight(self) -> u16 { self.weights[5] }
-                #[doc = "Selects the highest-ranked coding from `offered` per RFC 9110 §12.5.3 (honoring `q=0`, `*`, and implicit `identity` fallback, breaking ties by `offered` order)."]
-                #[inline] pub fn negotiate(self, offered: &[ContentCoding]) -> Option<ContentCoding> { let (mut best, mut best_rank) = (None, (0u8, 0u16)); for &c in offered { let bit = c.bit();
-                        let rank = if (self.rejected & bit) != 0 { (0, 0) } else if (self.accepted & bit) != 0 { (2, self.weights[c as usize]) } else if (self.rejected & Self::WILDCARD) != 0 { (0, 0) } else if (self.accepted & Self::WILDCARD) != 0 { (2, self.weights[5]) } else if matches!(c, ContentCoding::Identity) { (1, 1) } else { (0, 0) };
-                        if rank > best_rank { (best_rank, best) = (rank, Some(c)); } } best } #[doc = "Merges another `Accept-Encoding` header value into `self` (explicit `q=0` rejections remain fail-closed)."] #[inline] pub fn merge(&mut self, other: Self) {
-                    self.rejected |= other.rejected; self.accepted = (self.accepted | other.accepted) & !self.rejected;
-                    let mut i = 0; while i < 6 { self.weights[i] = if (self.rejected & (1u8 << i)) != 0 { 0 } else if other.weights[i] > self.weights[i] { other.weights[i] } else { self.weights[i] }; i += 1; } } } }; }
+macro_rules! ae_flag_fns {
+    ($($c:ident = $bit:expr, $cdoc:literal; $fn:ident, $fdoc:literal);* $(;)?) => {
+        impl AcceptEncoding {
+            $(
+                #[doc = $cdoc]
+                pub const $c: u8 = $bit;
+                #[doc = $fdoc]
+                #[inline(always)]
+                pub const fn $fn(self) -> bool {
+                    (self.accepted & Self::$c) != 0 && (self.rejected & Self::$c) == 0
+                }
+            )*
+        }
+    };
+}
+impl AcceptEncoding {
+    /// Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value.
+    #[inline]
+    pub fn parse(input: &[u8]) -> Result<Self, MediaError> {
+        parse_accept_encoding(input)
+    }
+    /// Returns the raw bitmask of explicitly accepted (`q > 0`) codings.
+    #[inline(always)]
+    pub const fn bits(self) -> u8 {
+        self.accepted
+    }
+    /// Returns the raw bitmask of explicitly rejected (`q = 0`) codings.
+    #[inline(always)]
+    pub const fn rejected_bits(self) -> u8 {
+        self.rejected
+    }
+    /// Returns `true` if any coding bit in `mask` was explicitly rejected with `q=0`.
+    #[inline(always)]
+    pub const fn is_rejected(self, mask: u8) -> bool {
+        (self.rejected & mask) != 0
+    }
+    /// Returns `true` if the coding(s) in `mask` are acceptable (explicitly accepted or covered by `*`, and not rejected with `q=0`).
+    #[inline(always)]
+    pub const fn accepts(self, mask: u8) -> bool {
+        mask != 0 && (self.rejected & mask) == 0 && ((self.accepted & mask) == mask || self.wildcard())
+    }
+    /// Returns `true` if `identity` (unencoded) is acceptable per RFC 9110 §12.5.3.
+    #[inline(always)]
+    pub const fn accepts_identity(self) -> bool {
+        if (self.rejected & Self::IDENTITY) != 0 {
+            false
+        } else if (self.accepted & Self::IDENTITY) != 0 {
+            true
+        } else {
+            (self.rejected & Self::WILDCARD) == 0
+        }
+    }
+    /// Returns the explicit quality weight (`0..=1000`) for `coding` (`0` if rejected or not explicitly listed).
+    #[inline(always)]
+    pub const fn coding_weight(self, coding: ContentCoding) -> u16 {
+        self.weights[coding as usize]
+    }
+    /// Returns the quality weight (`0..=1000`) for `*` (`0` if rejected or absent).
+    #[inline(always)]
+    pub const fn wildcard_weight(self) -> u16 {
+        self.weights[5]
+    }
+    /// Selects the highest-ranked coding from `offered` per RFC 9110 §12.5.3 (honoring `q=0`, `*`, and implicit `identity` fallback, breaking ties by `offered` order).
+    #[inline]
+    pub fn negotiate(self, offered: &[ContentCoding]) -> Option<ContentCoding> {
+        let (mut best, mut best_rank) = (None, (0u8, 0u16));
+        for &c in offered {
+            let bit = c.bit();
+            let rank = if (self.rejected & bit) != 0 {
+                (0, 0)
+            } else if (self.accepted & bit) != 0 {
+                (2, self.weights[c as usize])
+            } else if (self.rejected & Self::WILDCARD) != 0 {
+                (0, 0)
+            } else if (self.accepted & Self::WILDCARD) != 0 {
+                (2, self.weights[5])
+            } else if matches!(c, ContentCoding::Identity) {
+                (1, 1)
+            } else {
+                (0, 0)
+            };
+            if rank > best_rank {
+                (best_rank, best) = (rank, Some(c));
+            }
+        }
+        best
+    }
+    /// Merges another `Accept-Encoding` header value into `self` (explicit `q=0` rejections remain fail-closed).
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.rejected |= other.rejected;
+        self.accepted = (self.accepted | other.accepted) & !self.rejected;
+        let mut i = 0;
+        while i < 6 {
+            self.weights[i] = if (self.rejected & (1u8 << i)) != 0 {
+                0
+            } else if other.weights[i] > self.weights[i] {
+                other.weights[i]
+            } else {
+                self.weights[i]
+            };
+            i += 1;
+        }
+    }
+}
 ae_flag_fns!(
         GZIP = 1 << 0, "Bitmask flag for `gzip` (and RFC 9110 §8.4.1.3 alias `x-gzip`)."; gzip, "Returns `true` if `gzip` (or `x-gzip`) was explicitly accepted (`q > 0`) and not rejected.";
         BR = 1 << 1, "Bitmask flag for `br` (Brotli)."; br, "Returns `true` if `br` was explicitly accepted (`q > 0`) and not rejected.";
@@ -1448,7 +1548,12 @@ impl LangRangeSpan {
     }
 }
 macro_rules! def_negotiated_header {
-    ($ty:ident, $iter:ident, $item:ident, $span:ident, $inline_cap:literal, $offered_ty:ident, $kh:ident, $parse_fn:ident, $scan:ident, $parse_cand:expr, $neg_ops:ty, $range_meta:expr, $matches_one:expr, $score_offered:expr, $tdoc:literal, $idoc:literal, $pdoc:literal, $itdoc:literal, $qdoc:literal, $ndoc:literal, $pfdoc:literal) => {
+    (
+        $ty:ident, $iter:ident, $item:ident, $span:ident, $inline_cap:literal, $offered_ty:ident, $kh:ident,
+        $parse_fn:ident, $scan:ident, $parse_cand:expr, $neg_ops:ty, $range_meta:expr, $matches_one:expr,
+        $score_offered:expr, $tdoc:literal, $idoc:literal, $pdoc:literal, $itdoc:literal, $qdoc:literal,
+        $ndoc:literal, $pfdoc:literal
+    ) => {
         #[doc = $idoc]
         #[derive(Clone, Debug)]
         pub struct $iter<'a> {

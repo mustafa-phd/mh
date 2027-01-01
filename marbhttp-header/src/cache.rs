@@ -1366,32 +1366,10 @@ fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_buf_len
 
 #[cfg(feature = "alloc")]
 #[inline]
-fn push_normalized_multi_masked(buf: &mut Vec<u8>, mut mask: u64, headers: &[(&[u8], &[u8])], max_buf_len: usize) -> Option<ByteRange> {
+fn push_normalized_multi_iter<'a>(buf: &mut Vec<u8>, vals: impl Iterator<Item = &'a [u8]>, max_buf_len: usize) -> Option<ByteRange> {
     let off = buf.len();
     let mut first = true;
-    while mask != 0 {
-        let idx = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        if !first {
-            if buf.len().checked_add(2)? > max_buf_len {
-                return None;
-            }
-            buf.extend_from_slice(b", ");
-        }
-        first = false;
-        push_normalized_single_bounded(buf, trim_ows(headers[idx].1), max_buf_len)?;
-    }
-    Some(ByteRange { off: off as u32, len: (buf.len() - off) as u32 })
-}
-#[cfg(feature = "alloc")]
-#[inline]
-fn push_normalized_multi_bounded(buf: &mut Vec<u8>, field_name: &[u8], headers: &[(&[u8], &[u8])], max_buf_len: usize) -> Option<ByteRange> {
-    let off = buf.len();
-    let mut first = true;
-    for &(name, val) in headers {
-        if !crate::simd::eq_ci(name, field_name) {
-            continue;
-        }
+    for val in vals {
         if !first {
             if buf.len().checked_add(2)? > max_buf_len {
                 return None;
@@ -1402,6 +1380,29 @@ fn push_normalized_multi_bounded(buf: &mut Vec<u8>, field_name: &[u8], headers: 
         push_normalized_single_bounded(buf, trim_ows(val), max_buf_len)?;
     }
     Some(ByteRange { off: off as u32, len: (buf.len() - off) as u32 })
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+fn push_normalized_multi_masked(buf: &mut Vec<u8>, mut mask: u64, headers: &[(&[u8], &[u8])], max_buf_len: usize) -> Option<ByteRange> {
+    push_normalized_multi_iter(
+        buf,
+        core::iter::from_fn(|| {
+            if mask == 0 {
+                return None;
+            }
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some(headers[idx].1)
+        }),
+        max_buf_len,
+    )
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+fn push_normalized_multi_bounded(buf: &mut Vec<u8>, field_name: &[u8], headers: &[(&[u8], &[u8])], max_buf_len: usize) -> Option<ByteRange> {
+    push_normalized_multi_iter(buf, headers.iter().filter(|&&(name, _)| crate::simd::eq_ci(name, field_name)).map(|&(_, val)| val), max_buf_len)
 }
 
 #[cfg(feature = "alloc")]
