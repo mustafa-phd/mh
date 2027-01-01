@@ -14,8 +14,6 @@ use core::convert::Infallible;
 use core::fmt;
 use core::marker::PhantomData;
 
-#[cfg(feature = "alloc")]
-use crate::CollectedBody;
 use crate::SizeHint;
 
 #[doc = "One streaming HTTP body frame: either payload [`Self::Data`] or trailing headers [`Self::Trailers`]."]
@@ -101,19 +99,16 @@ pub trait Body {
         Limited::new(self, limit)
     }
     #[doc = "Wraps this body in a [`MapFrame`] combinator transforming each yielded [`BodyFrame`]."]
-    fn map_frame<F, D2, T2>(self, f: F) -> MapFrame<Self, F>
+    fn map_frame<F: FnMut(BodyFrame<Self::Data, Self::Trailers>) -> BodyFrame<D2, T2>, D2: AsRef<[u8]>, T2>(self, f: F) -> MapFrame<Self, F>
     where
         Self: Sized,
-        D2: AsRef<[u8]>,
-        F: FnMut(BodyFrame<Self::Data, Self::Trailers>) -> BodyFrame<D2, T2>,
     {
         MapFrame::new(self, f)
     }
     #[doc = "Wraps this body in a [`MapErr`] combinator transforming any yielded error."]
-    fn map_err<F, E2>(self, f: F) -> MapErr<Self, F>
+    fn map_err<F: FnMut(Self::Error) -> E2, E2>(self, f: F) -> MapErr<Self, F>
     where
         Self: Sized,
-        F: FnMut(Self::Error) -> E2,
     {
         MapErr::new(self, f)
     }
@@ -126,21 +121,17 @@ pub trait Body {
         WithTrailers::new(self, trailers)
     }
     #[doc = "Wraps this body in a [`WithDeferredTrailers`] combinator folding streamed data slices into `state` via `on_data` and emitting optional computed trailers at EOF via `finish`."]
-    fn with_deferred_trailers<S, O, F, T>(self, state: S, on_data: O, finish: F) -> WithDeferredTrailers<Self, S, O, F>
+    fn with_deferred_trailers<S, O: FnMut(&mut S, &[u8]), F: FnOnce(S) -> Option<T>, T>(self, state: S, on_data: O, finish: F) -> WithDeferredTrailers<Self, S, O, F>
     where
         Self: Sized,
-        Self::Data: AsRef<[u8]>,
-        O: FnMut(&mut S, &[u8]),
-        F: FnOnce(S) -> Option<T>,
         Self::Trailers: MergeTrailers<T>,
     {
         WithDeferredTrailers::new(self, state, on_data, finish)
     }
     #[doc = "Chains `other` immediately after this body finishes."]
-    fn chain<B>(self, other: B) -> Chain<Self, B>
+    fn chain<B: Body<Data = Self::Data, Trailers = Self::Trailers, Error = Self::Error>>(self, other: B) -> Chain<Self, B>
     where
         Self: Sized,
-        B: Body<Data = Self::Data, Trailers = Self::Trailers, Error = Self::Error>,
     {
         Chain::new(self, other)
     }
@@ -152,18 +143,16 @@ pub trait Body {
         Fuse::new(self)
     }
     #[doc = "Wraps this body in an [`InspectFrame`] combinator invoking `f` on every yielded [`BodyFrame`]."]
-    fn inspect_frame<F>(self, f: F) -> InspectFrame<Self, F>
+    fn inspect_frame<F: FnMut(&BodyFrame<Self::Data, Self::Trailers>)>(self, f: F) -> InspectFrame<Self, F>
     where
         Self: Sized,
-        F: FnMut(&BodyFrame<Self::Data, Self::Trailers>),
     {
         InspectFrame::new(self, f)
     }
     #[doc = "Wraps this body in an [`InspectErr`] combinator invoking `f` on every yielded error."]
-    fn inspect_err<F>(self, f: F) -> InspectErr<Self, F>
+    fn inspect_err<F: FnMut(&Self::Error)>(self, f: F) -> InspectErr<Self, F>
     where
         Self: Sized,
-        F: FnMut(&Self::Error),
     {
         InspectErr::new(self, f)
     }
@@ -206,7 +195,7 @@ pub trait Body {
         SyncBoxBody::new(self)
     }
     #[cfg(feature = "alloc")]
-    #[doc = "Wraps this body in a [`Collect`] combinator that gathers all data and trailers into a [`CollectedBody`]."]
+    #[doc = "Wraps this body in a [`Collect`] combinator that gathers all data and trailers into a [`crate::CollectedBody`]."]
     fn collect(self) -> Collect<Self>
     where
         Self: Sized,
@@ -415,11 +404,7 @@ impl<B: Body, F: FnMut(BodyFrame<B::Data, B::Trailers>) -> BodyFrame<D2, T2>, D2
         self.inner.is_end_stream()
     }
     fn size_hint(&self) -> SizeHint {
-        if self.inner.is_end_stream() {
-            SizeHint::with_exact(0)
-        } else {
-            SizeHint::default()
-        }
+        size_hint_done(self.inner.is_end_stream())
     }
 }
 macro_rules! impl_forward_body_meta {
@@ -606,6 +591,13 @@ where
     }
     Ok(take_extra(extra_state).map(|t| BodyFrame::Trailers(B::Trailers::from_extra(t))))
 }
+pub(crate) fn size_hint_done(done: bool) -> SizeHint {
+    if done {
+        SizeHint::with_exact(0)
+    } else {
+        SizeHint::default()
+    }
+}
 fn size_hint_if_done<B: Body>(done: bool, inner: &B) -> SizeHint {
     if done {
         SizeHint::with_exact(0)
@@ -613,10 +605,7 @@ fn size_hint_if_done<B: Body>(done: bool, inner: &B) -> SizeHint {
         inner.size_hint()
     }
 }
-impl<B: Body, T> Body for WithTrailers<B, T>
-where
-    B::Trailers: MergeTrailers<T>,
-{
+impl<B: Body<Trailers: MergeTrailers<T>>, T> Body for WithTrailers<B, T> {
     type Data = B::Data;
     type Trailers = <B::Trailers as MergeTrailers<T>>::Output;
     type Error = B::Error;
@@ -645,14 +634,7 @@ impl<B, S, O, F> WithDeferredTrailers<B, S, O, F> {
     }
     impl_inner_accessors!(B);
 }
-impl<B, S, O, F, T> Body for WithDeferredTrailers<B, S, O, F>
-where
-    B: Body,
-    B::Data: AsRef<[u8]>,
-    O: FnMut(&mut S, &[u8]),
-    F: FnOnce(S) -> Option<T>,
-    B::Trailers: MergeTrailers<T>,
-{
+impl<B: Body<Trailers: MergeTrailers<T>>, S, O: FnMut(&mut S, &[u8]), F: FnOnce(S) -> Option<T>, T> Body for WithDeferredTrailers<B, S, O, F> {
     type Data = B::Data;
     type Trailers = <B::Trailers as MergeTrailers<T>>::Output;
     type Error = B::Error;
@@ -792,11 +774,7 @@ impl<B: Body> Body for Fuse<B> {
         self.done || self.inner.is_end_stream()
     }
     fn size_hint(&self) -> SizeHint {
-        if self.done {
-            SizeHint::with_exact(0)
-        } else {
-            self.inner.size_hint()
-        }
+        size_hint_if_done(self.done, &self.inner)
     }
 }
 #[doc = "Iterator adapter yielding `Result<BodyFrame<B::Data, B::Trailers>, B::Error>` from any [`Body`]."]
@@ -843,121 +821,114 @@ impl<B: Body> Iterator for BodyDataIter<B> {
     }
 }
 #[cfg(feature = "alloc")]
-macro_rules! define_box_body {
-    ($($doc:literal, $new_doc:literal, $name:ident $(+ $bound:path)*;)*) => {
-        $(
-            #[cfg(feature = "alloc")]
-            #[doc = $doc]
-            pub struct $name<D, T = (), E = Infallible> {
-                inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> $(+ $bound)* + 'static>,
-            }
-            #[cfg(feature = "alloc")]
-            impl<D, T, E> fmt::Debug for $name<D, T, E> {
-                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.debug_struct(stringify!($name)).finish_non_exhaustive()
+mod alloc_body {
+    use super::{Body, BodyFrame, Infallible, NextFrame, OwnedTrailers, SizeHint};
+    use crate::CollectedBody;
+    use core::fmt;
+    macro_rules! define_box_body {
+        ($($doc:literal, $new_doc:literal, $name:ident $(+ $bound:path)*;)*) => {
+            $(
+                #[doc = $doc]
+                pub struct $name<D, T = (), E = Infallible> {
+                    inner: alloc::boxed::Box<dyn Body<Data = D, Trailers = T, Error = E> $(+ $bound)* + 'static>,
                 }
-            }
-            #[cfg(feature = "alloc")]
-            impl<D: AsRef<[u8]>, T, E> $name<D, T, E> {
-                #[doc = $new_doc]
-                pub fn new<B: Body<Data = D, Trailers = T, Error = E> $(+ $bound)* + 'static>(body: B) -> Self {
-                    Self { inner: alloc::boxed::Box::new(body) }
-                }
-            }
-            #[cfg(feature = "alloc")]
-            impl<D: AsRef<[u8]>, T, E> Body for $name<D, T, E> {
-                type Data = D;
-                type Trailers = T;
-                type Error = E;
-                fn next_frame(&mut self) -> NextFrame<D, T, E> {
-                    self.inner.next_frame()
-                }
-                fn is_end_stream(&self) -> bool {
-                    self.inner.is_end_stream()
-                }
-                fn size_hint(&self) -> SizeHint {
-                    self.inner.size_hint()
-                }
-            }
-        )*
-    };
-}
-#[cfg(feature = "alloc")]
-define_box_body!(
-    "Type-erased, heap-allocated [`Body`] backed by dynamic dispatch.", "Boxes any compatible `Send + 'static` [`Body`] behind dynamic dispatch.", BoxBody + Send;
-    "Type-erased, heap-allocated `!Send` [`Body`] for single-threaded dynamic dispatch.", "Boxes any compatible `'static` [`Body`] (including `!Send` bodies) behind dynamic dispatch.", LocalBoxBody;
-    "Type-erased, heap-allocated `Send + Sync` [`Body`] backed by dynamic dispatch.", "Boxes any compatible `Send + Sync + 'static` [`Body`] behind dynamic dispatch.", SyncBoxBody + Send + Sync;
-);
-#[cfg(feature = "alloc")]
-#[doc = "Conversion trait for appending [`Body::Trailers`] frames into a [`CollectedBody`]."]
-pub trait IntoCollectedTrailers {
-    #[doc = "Appends all trailers from `self` into `out`."]
-    fn extend_trailers(self, out: &mut OwnedTrailers);
-}
-#[cfg(feature = "alloc")]
-impl IntoCollectedTrailers for () {
-    fn extend_trailers(self, _: &mut OwnedTrailers) {}
-}
-#[cfg(feature = "alloc")]
-impl IntoCollectedTrailers for OwnedTrailers {
-    fn extend_trailers(mut self, out: &mut OwnedTrailers) {
-        if out.is_empty() {
-            *out = self;
-        } else {
-            out.append(&mut self);
-        }
-    }
-}
-#[cfg(feature = "alloc")]
-impl IntoCollectedTrailers for &[(&[u8], &[u8])] {
-    fn extend_trailers(self, out: &mut OwnedTrailers) {
-        out.reserve(self.len());
-        for &(k, v) in self {
-            out.push((k.to_vec(), v.to_vec()));
-        }
-    }
-}
-#[cfg(feature = "alloc")]
-#[doc = "Streaming [`Body`] combinator collecting all data frames and trailers into a [`CollectedBody`]."]
-#[derive(Clone, Debug)]
-pub struct Collect<B> {
-    inner: B,
-}
-#[cfg(feature = "alloc")]
-impl<B: Body> Collect<B>
-where
-    B::Trailers: IntoCollectedTrailers,
-{
-    #[doc = "Creates a new [`Collect`] combinator over `inner`."]
-    pub const fn new(inner: B) -> Self {
-        Self { inner }
-    }
-    #[doc = "Drives the inner [`Body`] to completion and returns the [`CollectedBody`] containing all payload bytes and trailers."]
-    pub fn collect(mut self) -> Result<CollectedBody, B::Error> {
-        let mut out = CollectedBody { body: alloc::vec::Vec::new(), trailers: alloc::vec::Vec::new() };
-        while let Some(frame) = self.inner.next_frame()? {
-            match frame {
-                BodyFrame::Data(d) => {
-                    let bytes = d.as_ref();
-                    if !bytes.is_empty() {
-                        if out.body.is_empty() {
-                            let sh = self.inner.size_hint();
-                            let hint = if let Some(exact) = sh.exact() {
-                                (bytes.len() as u64).saturating_add(exact).min(16 * 1024 * 1024) as usize
-                            } else {
-                                (bytes.len() as u64).saturating_add(sh.lower).min(64 * 1024) as usize
-                            };
-                            out.body.reserve(hint);
-                        }
-                        out.body.extend_from_slice(bytes);
+                impl<D, T, E> fmt::Debug for $name<D, T, E> {
+                    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.debug_struct(stringify!($name)).finish_non_exhaustive()
                     }
                 }
-                BodyFrame::Trailers(t) => t.extend_trailers(&mut out.trailers),
+                impl<D: AsRef<[u8]>, T, E> $name<D, T, E> {
+                    #[doc = $new_doc]
+                    pub fn new<B: Body<Data = D, Trailers = T, Error = E> $(+ $bound)* + 'static>(body: B) -> Self {
+                        Self { inner: alloc::boxed::Box::new(body) }
+                    }
+                }
+                impl<D: AsRef<[u8]>, T, E> Body for $name<D, T, E> {
+                    type Data = D;
+                    type Trailers = T;
+                    type Error = E;
+                    fn next_frame(&mut self) -> NextFrame<D, T, E> {
+                        self.inner.next_frame()
+                    }
+                    fn is_end_stream(&self) -> bool {
+                        self.inner.is_end_stream()
+                    }
+                    fn size_hint(&self) -> SizeHint {
+                        self.inner.size_hint()
+                    }
+                }
+            )*
+        };
+    }
+    define_box_body!(
+        "Type-erased, heap-allocated [`Body`] backed by dynamic dispatch.", "Boxes any compatible `Send + 'static` [`Body`] behind dynamic dispatch.", BoxBody + Send;
+        "Type-erased, heap-allocated `!Send` [`Body`] for single-threaded dynamic dispatch.", "Boxes any compatible `'static` [`Body`] (including `!Send` bodies) behind dynamic dispatch.", LocalBoxBody;
+        "Type-erased, heap-allocated `Send + Sync` [`Body`] backed by dynamic dispatch.", "Boxes any compatible `Send + Sync + 'static` [`Body`] behind dynamic dispatch.", SyncBoxBody + Send + Sync;
+    );
+    #[doc = "Conversion trait for appending [`Body::Trailers`] frames into a [`crate::CollectedBody`]."]
+    pub trait IntoCollectedTrailers {
+        #[doc = "Appends all trailers from `self` into `out`."]
+        fn extend_trailers(self, out: &mut OwnedTrailers);
+    }
+    impl IntoCollectedTrailers for () {
+        fn extend_trailers(self, _: &mut OwnedTrailers) {}
+    }
+    impl IntoCollectedTrailers for OwnedTrailers {
+        fn extend_trailers(mut self, out: &mut OwnedTrailers) {
+            if out.is_empty() {
+                *out = self;
+            } else {
+                out.append(&mut self);
             }
         }
-        Ok(out)
+    }
+    impl IntoCollectedTrailers for &[(&[u8], &[u8])] {
+        fn extend_trailers(self, out: &mut OwnedTrailers) {
+            out.reserve(self.len());
+            for &(k, v) in self {
+                out.push((k.to_vec(), v.to_vec()));
+            }
+        }
+    }
+    #[doc = "Streaming [`Body`] combinator collecting all data frames and trailers into a [`crate::CollectedBody`]."]
+    #[derive(Clone, Debug)]
+    pub struct Collect<B> {
+        inner: B,
+    }
+    impl<B: Body<Trailers: IntoCollectedTrailers>> Collect<B> {
+        #[doc = "Creates a new [`Collect`] combinator over `inner`."]
+        pub const fn new(inner: B) -> Self {
+            Self { inner }
+        }
+        #[doc = "Drives the inner [`Body`] to completion and returns the [`crate::CollectedBody`] containing all payload bytes and trailers."]
+        pub fn collect(mut self) -> Result<CollectedBody, B::Error> {
+            let mut out = CollectedBody { body: alloc::vec::Vec::new(), trailers: alloc::vec::Vec::new() };
+            while let Some(frame) = self.inner.next_frame()? {
+                match frame {
+                    BodyFrame::Data(d) => {
+                        let bytes = d.as_ref();
+                        if !bytes.is_empty() {
+                            if out.body.is_empty() {
+                                let sh = self.inner.size_hint();
+                                let hint = if let Some(exact) = sh.exact() {
+                                    (bytes.len() as u64).saturating_add(exact).min(16 * 1024 * 1024) as usize
+                                } else {
+                                    (bytes.len() as u64).saturating_add(sh.lower).min(64 * 1024) as usize
+                                };
+                                out.body.reserve(hint);
+                            }
+                            out.body.extend_from_slice(bytes);
+                        }
+                    }
+                    BodyFrame::Trailers(t) => t.extend_trailers(&mut out.trailers),
+                }
+            }
+            Ok(out)
+        }
     }
 }
+#[cfg(feature = "alloc")]
+pub use alloc_body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, SyncBoxBody};
 
 /// Zero-copy sliced chunk yielded by [`RangeBody`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1071,306 +1042,280 @@ impl<B: Body> Body for RangeBody<B> {
 }
 
 #[cfg(feature = "alloc")]
-/// Bounded replayable/retry [`Body`] wrapper for HTTP 307/308 redirects and idempotent request retries.
-///
-/// Streams frames transparently from `inner` while retaining up to `max_buffer_bytes` of payload bytes. If the streamed payload exceeds `max_buffer_bytes`, the retained buffer is cleared and
-/// streaming continues transparently without failing; [`Self::try_clone_replay`] and [`Self::try_into_replay`] then return `None`.
-#[derive(Clone, Debug)]
-pub struct ReplayBody<B> {
-    inner: B,
-    max_buffer_bytes: usize,
-    buffer: alloc::vec::Vec<u8>,
-    overflowed: bool,
-    finished: bool,
-}
-#[cfg(feature = "alloc")]
-impl<B> ReplayBody<B> {
-    /// Wraps `inner`, retaining up to `max_buffer_bytes` of streamed payload bytes for replay.
-    pub const fn new(inner: B, max_buffer_bytes: usize) -> Self {
-        Self { inner, max_buffer_bytes, buffer: alloc::vec::Vec::new(), overflowed: false, finished: false }
+mod alloc_pull {
+    use super::{Body, BodyFrame, Full, NextFrame, SizeHint};
+    /// Bounded replayable/retry [`Body`] wrapper for HTTP 307/308 redirects and idempotent request retries.
+    ///
+    /// Streams frames transparently from `inner` while retaining up to `max_buffer_bytes` of payload bytes. If the streamed payload exceeds `max_buffer_bytes`, the retained buffer is cleared and
+    /// streaming continues transparently without failing; [`Self::try_clone_replay`] and [`Self::try_into_replay`] then return `None`.
+    #[derive(Clone, Debug)]
+    pub struct ReplayBody<B> {
+        inner: B,
+        max_buffer_bytes: usize,
+        buffer: alloc::vec::Vec<u8>,
+        overflowed: bool,
+        finished: bool,
     }
-    /// Returns the configured maximum replay buffer capacity in bytes.
-    pub const fn max_buffer_bytes(&self) -> usize {
-        self.max_buffer_bytes
+    impl<B> ReplayBody<B> {
+        /// Wraps `inner`, retaining up to `max_buffer_bytes` of streamed payload bytes for replay.
+        pub const fn new(inner: B, max_buffer_bytes: usize) -> Self {
+            Self { inner, max_buffer_bytes, buffer: alloc::vec::Vec::new(), overflowed: false, finished: false }
+        }
+        /// Returns the configured maximum replay buffer capacity in bytes.
+        pub const fn max_buffer_bytes(&self) -> usize {
+            self.max_buffer_bytes
+        }
+        /// Returns the payload bytes retained so far (empty if the body overflowed `max_buffer_bytes`).
+        pub fn buffered(&self) -> &[u8] {
+            &self.buffer
+        }
+        /// Returns `true` if the streamed body exceeded `max_buffer_bytes` and can no longer be replayed.
+        pub const fn has_overflowed(&self) -> bool {
+            self.overflowed
+        }
+        /// Returns `true` if the body has finished streaming within `max_buffer_bytes` and can be replayed.
+        pub const fn is_replayable(&self) -> bool {
+            self.finished && !self.overflowed
+        }
+        /// Clones the retained payload into a replayable [`Full`] body if the stream completed within `max_buffer_bytes`.
+        pub fn try_clone_replay(&self) -> Option<Full<alloc::vec::Vec<u8>>> {
+            self.is_replayable().then(|| Full::new(self.buffer.clone()))
+        }
+        /// Moves the retained payload into a replayable [`Full`] body without copying if the stream completed within `max_buffer_bytes`.
+        pub fn try_into_replay(self) -> Option<Full<alloc::vec::Vec<u8>>> {
+            self.is_replayable().then(|| Full::new(self.buffer))
+        }
+        impl_inner_accessors!(B);
     }
-    /// Returns the payload bytes retained so far (empty if the body overflowed `max_buffer_bytes`).
-    pub fn buffered(&self) -> &[u8] {
-        &self.buffer
-    }
-    /// Returns `true` if the streamed body exceeded `max_buffer_bytes` and can no longer be replayed.
-    pub const fn has_overflowed(&self) -> bool {
-        self.overflowed
-    }
-    /// Returns `true` if the body has finished streaming within `max_buffer_bytes` and can be replayed.
-    pub const fn is_replayable(&self) -> bool {
-        self.finished && !self.overflowed
-    }
-    /// Clones the retained payload into a replayable [`Full`] body if the stream completed within `max_buffer_bytes`.
-    pub fn try_clone_replay(&self) -> Option<Full<alloc::vec::Vec<u8>>> {
-        self.is_replayable().then(|| Full::new(self.buffer.clone()))
-    }
-    /// Moves the retained payload into a replayable [`Full`] body without copying if the stream completed within `max_buffer_bytes`.
-    pub fn try_into_replay(self) -> Option<Full<alloc::vec::Vec<u8>>> {
-        self.is_replayable().then(|| Full::new(self.buffer))
-    }
-    impl_inner_accessors!(B);
-}
-#[cfg(feature = "alloc")]
-impl<B: Body> Body for ReplayBody<B> {
-    type Data = B::Data;
-    type Trailers = B::Trailers;
-    type Error = B::Error;
-    fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
-        let frame = self.inner.next_frame()?;
-        match &frame {
-            Some(BodyFrame::Data(d)) => {
-                if !self.overflowed {
-                    let bytes = d.as_ref();
-                    if self.buffer.len().checked_add(bytes.len()).is_some_and(|n| n <= self.max_buffer_bytes) {
-                        self.buffer.extend_from_slice(bytes);
-                    } else {
-                        self.overflowed = true;
-                        self.buffer.clear();
+    impl<B: Body> Body for ReplayBody<B> {
+        type Data = B::Data;
+        type Trailers = B::Trailers;
+        type Error = B::Error;
+        fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
+            let frame = self.inner.next_frame()?;
+            match &frame {
+                Some(BodyFrame::Data(d)) => {
+                    if !self.overflowed {
+                        let bytes = d.as_ref();
+                        if self.buffer.len().checked_add(bytes.len()).is_some_and(|n| n <= self.max_buffer_bytes) {
+                            self.buffer.extend_from_slice(bytes);
+                        } else {
+                            self.overflowed = true;
+                            self.buffer.clear();
+                        }
                     }
                 }
+                Some(BodyFrame::Trailers(_)) => {}
+                None => self.finished = true,
             }
-            Some(BodyFrame::Trailers(_)) => {}
-            None => self.finished = true,
+            Ok(frame)
         }
-        Ok(frame)
-    }
-    fn is_end_stream(&self) -> bool {
-        self.finished || self.inner.is_end_stream()
-    }
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-#[cfg(feature = "alloc")]
-pub(crate) enum PullRefillError<E> {
-    Body(E),
-    BufferFull,
-}
-
-#[cfg(feature = "alloc")]
-impl<E> PullRefillError<E> {
-    pub(crate) fn map_into<T>(self, on_src: impl FnOnce(E) -> T, on_full: impl FnOnce() -> T) -> T {
-        match self {
-            Self::Body(e) => on_src(e),
-            Self::BufferFull => on_full(),
+        fn is_end_stream(&self) -> bool {
+            self.finished || self.inner.is_end_stream()
+        }
+        fn size_hint(&self) -> SizeHint {
+            self.inner.size_hint()
         }
     }
-}
-
-#[cfg(feature = "alloc")]
-pub(crate) trait PullByteSource {
-    type SourceError;
-    fn base_and_buffered(&self) -> (usize, &[u8]);
-    fn buffered(&self) -> &[u8];
-    fn slice_range(&self, start: usize, end: usize) -> &[u8];
-    fn maybe_reset(&mut self);
-    fn advance(&mut self, n: usize, compact: bool);
-    fn refill(&mut self, max_buf: usize, prealloc_hint: usize) -> Result<bool, PullRefillError<Self::SourceError>>;
-}
-
-#[cfg(feature = "alloc")]
-pub(crate) struct BodyPullBuf<B: Body> {
-    body: B,
-    current: Option<B::Data>,
-    cur_pos: usize,
-    buf: alloc::vec::Vec<u8>,
-    pos: usize,
-    eof: bool,
-}
-
-#[cfg(feature = "alloc")]
-impl<B: Body> BodyPullBuf<B> {
-    pub(crate) const fn new(body: B) -> Self {
-        Self { body, current: None, cur_pos: 0, buf: alloc::vec::Vec::new(), pos: 0, eof: false }
+    pub(crate) enum PullRefillError<E> {
+        Body(E),
+        BufferFull,
     }
-    pub(crate) const fn body(&self) -> &B {
-        &self.body
-    }
-    pub(crate) const fn body_mut(&mut self) -> &mut B {
-        &mut self.body
-    }
-    pub(crate) fn into_body(self) -> B {
-        self.body
-    }
-    pub(crate) const fn has_current(&self) -> bool {
-        self.current.is_some()
-    }
-    pub(crate) fn buf_len(&self) -> usize {
-        self.buf.len()
-    }
-    pub(crate) fn active_slice(&self) -> &[u8] {
-        if self.pos < self.buf.len() {
-            &self.buf[self.pos..]
-        } else if let Some(ref cur) = self.current {
-            &cur.as_ref()[self.cur_pos..]
-        } else {
-            &[]
+    impl<E> PullRefillError<E> {
+        pub(crate) fn map_into<T>(self, on_src: impl FnOnce(E) -> T, on_full: impl FnOnce() -> T) -> T {
+            match self {
+                Self::Body(e) => on_src(e),
+                Self::BufferFull => on_full(),
+            }
         }
     }
-    pub(crate) fn base_and_buffered(&self) -> (usize, &[u8]) {
-        if self.pos < self.buf.len() {
-            (self.buf.as_ptr().addr(), &self.buf[self.pos..])
-        } else if let Some(ref cur) = self.current {
-            let s = cur.as_ref();
-            (s.as_ptr().addr(), &s[self.cur_pos..])
-        } else {
-            (0, &[])
+    pub(crate) trait PullByteSource {
+        type SourceError;
+        fn base_and_buffered(&self) -> (usize, &[u8]);
+        fn buffered(&self) -> &[u8];
+        fn slice_range(&self, start: usize, end: usize) -> &[u8];
+        fn maybe_reset(&mut self);
+        fn advance(&mut self, n: usize, compact: bool);
+        fn refill(&mut self, max_buf: usize, prealloc_hint: usize) -> Result<bool, PullRefillError<Self::SourceError>>;
+    }
+    pub(crate) struct BodyPullBuf<B: Body> {
+        body: B,
+        current: Option<B::Data>,
+        cur_pos: usize,
+        buf: alloc::vec::Vec<u8>,
+        pos: usize,
+        eof: bool,
+    }
+    impl<B: Body> BodyPullBuf<B> {
+        pub(crate) const fn new(body: B) -> Self {
+            Self { body, current: None, cur_pos: 0, buf: alloc::vec::Vec::new(), pos: 0, eof: false }
+        }
+        pub(crate) const fn body(&self) -> &B {
+            &self.body
+        }
+        pub(crate) const fn body_mut(&mut self) -> &mut B {
+            &mut self.body
+        }
+        pub(crate) fn into_body(self) -> B {
+            self.body
+        }
+        pub(crate) const fn has_current(&self) -> bool {
+            self.current.is_some()
+        }
+        pub(crate) fn buf_len(&self) -> usize {
+            self.buf.len()
+        }
+        pub(crate) fn active_slice(&self) -> &[u8] {
+            if self.pos < self.buf.len() {
+                &self.buf[self.pos..]
+            } else if let Some(ref cur) = self.current {
+                &cur.as_ref()[self.cur_pos..]
+            } else {
+                &[]
+            }
+        }
+        pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] {
+            if !self.buf.is_empty() {
+                &self.buf[start..end]
+            } else if let Some(ref cur) = self.current {
+                &cur.as_ref()[start..end]
+            } else {
+                &[]
+            }
         }
     }
-    pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] {
-        if !self.buf.is_empty() {
-            &self.buf[start..end]
-        } else if let Some(ref cur) = self.current {
-            &cur.as_ref()[start..end]
-        } else {
-            &[]
+    impl<B: Body + core::fmt::Debug> core::fmt::Debug for BodyPullBuf<B> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("BodyPullBuf")
+                .field("body", &self.body)
+                .field("has_current", &self.current.is_some())
+                .field("cur_pos", &self.cur_pos)
+                .field("buf_len", &self.buf.len())
+                .field("pos", &self.pos)
+                .field("eof", &self.eof)
+                .finish()
         }
     }
-    pub(crate) fn clear_if_empty(&mut self) {
-        if self.pos >= self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
+    impl<B: Body> PullByteSource for BodyPullBuf<B> {
+        type SourceError = B::Error;
+        fn base_and_buffered(&self) -> (usize, &[u8]) {
+            if self.pos < self.buf.len() {
+                (self.buf.as_ptr().addr(), &self.buf[self.pos..])
+            } else if let Some(ref cur) = self.current {
+                let s = cur.as_ref();
+                (s.as_ptr().addr(), &s[self.cur_pos..])
+            } else {
+                (0, &[])
+            }
         }
-        if let Some(ref cur) = self.current
-            && self.cur_pos >= cur.as_ref().len()
-        {
-            self.current = None;
-            self.cur_pos = 0;
+        fn buffered(&self) -> &[u8] {
+            self.active_slice()
         }
-    }
-    pub(crate) fn advance(&mut self, n: usize, compact: bool) {
-        if self.pos < self.buf.len() {
-            self.pos += n;
-            if compact && self.pos >= self.buf.len() {
+        fn slice_range(&self, start: usize, end: usize) -> &[u8] {
+            BodyPullBuf::slice_range(self, start, end)
+        }
+        fn maybe_reset(&mut self) {
+            if self.pos >= self.buf.len() {
                 self.buf.clear();
                 self.pos = 0;
             }
-        } else if self.current.is_some() {
-            self.cur_pos += n;
-            if compact {
-                self.clear_if_empty();
-            }
-        }
-    }
-    pub(crate) fn refill(&mut self, max_buf: usize, prealloc_hint: usize) -> Result<bool, PullRefillError<B::Error>> {
-        if self.pos > 0 {
-            if self.pos >= self.buf.len() {
-                self.buf.clear();
-            } else {
-                self.buf.copy_within(self.pos.., 0);
-                self.buf.truncate(self.buf.len() - self.pos);
-            }
-            self.pos = 0;
-        }
-        // Spill unread bytes from `current` into `buf` (enforcing `max_buf` before copying).
-        if let Some(cur) = self.current.take() {
-            let rem = &cur.as_ref()[self.cur_pos..];
-            if !rem.is_empty() {
-                let was_empty = self.buf.is_empty();
-                if (was_empty && rem.len() >= max_buf) || self.buf.len() >= max_buf {
-                    self.current = Some(cur);
-                    return Err(PullRefillError::BufferFull);
-                }
-                if was_empty && self.buf.capacity() == 0 && prealloc_hint > 0 {
-                    self.buf.reserve(prealloc_hint.min(max_buf).max(rem.len()));
-                }
-                let take = rem.len().min(max_buf - self.buf.len());
-                self.buf.extend_from_slice(&rem[..take]);
-                if take < rem.len() {
-                    self.cur_pos += take;
-                    self.current = Some(cur);
-                } else {
-                    self.cur_pos = 0;
-                }
-                if !was_empty {
-                    return Ok(true);
-                }
-            } else {
+            if let Some(ref cur) = self.current
+                && self.cur_pos >= cur.as_ref().len()
+            {
+                self.current = None;
                 self.cur_pos = 0;
             }
         }
-        marbhttp_header_secure::bail_if!(self.buf.len() >= max_buf, PullRefillError::BufferFull);
-        if self.eof {
-            return Ok(false);
+        fn advance(&mut self, n: usize, compact: bool) {
+            if self.pos < self.buf.len() {
+                self.pos += n;
+                if compact && self.pos >= self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+            } else if self.current.is_some() {
+                self.cur_pos += n;
+                if compact {
+                    self.maybe_reset();
+                }
+            }
         }
-        loop {
-            match self.body.next_frame().map_err(PullRefillError::Body)? {
-                Some(BodyFrame::Data(chunk)) => {
-                    let s = chunk.as_ref();
-                    if s.is_empty() {
-                        continue;
+        fn refill(&mut self, max_buf: usize, prealloc_hint: usize) -> Result<bool, PullRefillError<B::Error>> {
+            if self.pos > 0 {
+                if self.pos >= self.buf.len() {
+                    self.buf.clear();
+                } else {
+                    self.buf.copy_within(self.pos.., 0);
+                    self.buf.truncate(self.buf.len() - self.pos);
+                }
+                self.pos = 0;
+            }
+            if let Some(cur) = self.current.take() {
+                let rem = &cur.as_ref()[self.cur_pos..];
+                if !rem.is_empty() {
+                    let was_empty = self.buf.is_empty();
+                    if (was_empty && rem.len() >= max_buf) || self.buf.len() >= max_buf {
+                        self.current = Some(cur);
+                        return Err(PullRefillError::BufferFull);
                     }
-                    if self.buf.is_empty() {
-                        // Zero-copy fast path: hold chunk directly without copying into heap Vec.
-                        self.current = Some(chunk);
+                    if was_empty && self.buf.capacity() == 0 && prealloc_hint > 0 {
+                        self.buf.reserve(prealloc_hint.min(max_buf).max(rem.len()));
+                    }
+                    let take = rem.len().min(max_buf - self.buf.len());
+                    self.buf.extend_from_slice(&rem[..take]);
+                    if take < rem.len() {
+                        self.cur_pos += take;
+                        self.current = Some(cur);
+                    } else {
                         self.cur_pos = 0;
+                    }
+                    if !was_empty {
                         return Ok(true);
                     }
-                    let room = max_buf - self.buf.len();
-                    if self.buf.capacity() == 0 && prealloc_hint > 0 {
-                        self.buf.reserve(prealloc_hint.min(max_buf).max(s.len().min(room)));
-                    }
-                    if s.len() <= room {
-                        self.buf.extend_from_slice(s);
-                    } else {
-                        self.buf.extend_from_slice(&s[..room]);
-                        self.current = Some(chunk);
-                        self.cur_pos = room;
-                    }
-                    return Ok(true);
+                } else {
+                    self.cur_pos = 0;
                 }
-                Some(BodyFrame::Trailers(_)) => {}
-                None => {
-                    self.eof = true;
-                    return Ok(false);
+            }
+            marbhttp_header_secure::bail_if!(self.buf.len() >= max_buf, PullRefillError::BufferFull);
+            if self.eof {
+                return Ok(false);
+            }
+            loop {
+                match self.body.next_frame().map_err(PullRefillError::Body)? {
+                    Some(BodyFrame::Data(chunk)) => {
+                        let s = chunk.as_ref();
+                        if s.is_empty() {
+                            continue;
+                        }
+                        if self.buf.is_empty() {
+                            self.current = Some(chunk);
+                            self.cur_pos = 0;
+                            return Ok(true);
+                        }
+                        let room = max_buf - self.buf.len();
+                        if self.buf.capacity() == 0 && prealloc_hint > 0 {
+                            self.buf.reserve(prealloc_hint.min(max_buf).max(s.len().min(room)));
+                        }
+                        if s.len() <= room {
+                            self.buf.extend_from_slice(s);
+                        } else {
+                            self.buf.extend_from_slice(&s[..room]);
+                            self.current = Some(chunk);
+                            self.cur_pos = room;
+                        }
+                        return Ok(true);
+                    }
+                    Some(BodyFrame::Trailers(_)) => {}
+                    None => {
+                        self.eof = true;
+                        return Ok(false);
+                    }
                 }
             }
         }
     }
 }
-
 #[cfg(feature = "alloc")]
-impl<B: Body + core::fmt::Debug> core::fmt::Debug for BodyPullBuf<B> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("BodyPullBuf")
-            .field("body", &self.body)
-            .field("has_current", &self.current.is_some())
-            .field("cur_pos", &self.cur_pos)
-            .field("buf_len", &self.buf.len())
-            .field("pos", &self.pos)
-            .field("eof", &self.eof)
-            .finish()
-    }
-}
-
+pub use alloc_pull::ReplayBody;
 #[cfg(feature = "alloc")]
-impl<B: Body> PullByteSource for BodyPullBuf<B>
-where
-    B::Data: AsRef<[u8]>,
-{
-    type SourceError = B::Error;
-    fn base_and_buffered(&self) -> (usize, &[u8]) {
-        BodyPullBuf::base_and_buffered(self)
-    }
-    fn buffered(&self) -> &[u8] {
-        self.active_slice()
-    }
-    fn slice_range(&self, start: usize, end: usize) -> &[u8] {
-        BodyPullBuf::slice_range(self, start, end)
-    }
-    fn maybe_reset(&mut self) {
-        self.clear_if_empty();
-    }
-    fn advance(&mut self, n: usize, compact: bool) {
-        BodyPullBuf::advance(self, n, compact);
-    }
-    fn refill(&mut self, max_buf: usize, prealloc_hint: usize) -> Result<bool, PullRefillError<Self::SourceError>> {
-        BodyPullBuf::refill(self, max_buf, prealloc_hint)
-    }
-}
+pub(crate) use alloc_pull::{BodyPullBuf, PullByteSource, PullRefillError};

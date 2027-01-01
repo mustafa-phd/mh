@@ -599,130 +599,129 @@ impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
 define_io_codec_error!(#[doc = "Error returned by [`NdjsonReader`]."] NdjsonReadError, Ndjson(NE) => "NDJSON/JSON-seq framing or DoS-limit error from the decoder.");
 define_io_codec_error!(#[doc = "Error returned by [`NdjsonWriter`]."] NdjsonWriteError, Ndjson(NE) => "NDJSON/JSON-seq encoding error from the encoder.");
 #[cfg(feature = "std")]
-#[doc = "Ergonomic streaming NDJSON / RFC 7464 JSON-seq reader over any [`std::io::Read`]."]
-#[derive(Debug)]
-pub struct NdjsonReader<R, const BUF: usize = 4096> {
-    io: crate::io::BufferedReaderCore<R, BUF>,
-    decoder: NdjsonDecoder,
-    done: bool,
-    latched_err: Option<NE>,
-}
-#[cfg(feature = "std")]
-impl<R, const BUF: usize> NdjsonReader<R, BUF> {
-    crate::io::impl_stream_reader_accessors!("NDJSON / JSON-seq", NdjsonDecoder, "decoder", { done: false, latched_err: None });
-}
-#[cfg(feature = "std")]
-impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
-    fn refill(&mut self) -> Result<bool, NdjsonReadError> {
-        let cap = self.decoder.config().max_record_bytes.saturating_add(5);
-        self.io.refill(cap, NdjsonReadError::Io, || NdjsonReadError::Ndjson(NE::RecordTooLarge))
+mod std_ndjson {
+    use super::{ByteSink, NdjsonDecoder, NdjsonEncoder, NdjsonReadError, NdjsonStreamEncoder, NdjsonWriteError, SinkOverflow, NE, NS};
+    #[doc = "Ergonomic streaming NDJSON / RFC 7464 JSON-seq reader over any [`std::io::Read`]."]
+    #[derive(Debug)]
+    pub struct NdjsonReader<R, const BUF: usize = 4096> {
+        io: crate::io::BufferedReaderCore<R, BUF>,
+        decoder: NdjsonDecoder,
+        done: bool,
+        latched_err: Option<NE>,
     }
-    fn latch(slot: &mut Option<NE>, e: NE) -> NdjsonReadError {
-        *slot = Some(e);
-        NdjsonReadError::Ndjson(e)
+    impl<R, const BUF: usize> NdjsonReader<R, BUF> {
+        crate::io::impl_stream_reader_accessors!("NDJSON / JSON-seq", NdjsonDecoder, "decoder", { done: false, latched_err: None });
     }
-    fn copy_into_sink<S: ByteSink + ?Sized>(out: &mut S, data: &[u8]) -> Result<(), SinkOverflow> {
-        out.truncate(0);
-        if out.try_extend_from_slice(data).is_err() {
+    impl<R: std::io::Read, const BUF: usize> NdjsonReader<R, BUF> {
+        fn refill(&mut self) -> Result<bool, NdjsonReadError> {
+            let cap = self.decoder.config().max_record_bytes.saturating_add(5);
+            self.io.refill(cap, NdjsonReadError::Io, || NdjsonReadError::Ndjson(NE::RecordTooLarge))
+        }
+        fn latch(slot: &mut Option<NE>, e: NE) -> NdjsonReadError {
+            *slot = Some(e);
+            NdjsonReadError::Ndjson(e)
+        }
+        fn copy_into_sink<S: ByteSink + ?Sized>(out: &mut S, data: &[u8]) -> Result<(), SinkOverflow> {
             out.truncate(0);
-            return Err(SinkOverflow);
+            if out.try_extend_from_slice(data).is_err() {
+                out.truncate(0);
+                return Err(SinkOverflow);
+            }
+            Ok(())
         }
-        Ok(())
-    }
-    /// Reads the next record into any [`ByteSink`] `out` (clearing and reusing it), returning `Ok(true)` if a record was read or `Ok(false)` at EOF.
-    ///
-    /// If `out` overflows, returns `Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))` without advancing the stream or corrupting reader state, allowing retry with a larger sink.
-    pub fn next_record_into_sink<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<bool, NdjsonReadError> {
-        if let Some(e) = self.latched_err {
-            return Err(NdjsonReadError::Ndjson(e));
-        }
-        if self.done {
-            return Ok(false);
-        }
-        loop {
-            self.io.maybe_reset();
-            match self.decoder.step_with_sink(self.io.buffered(), |data| Self::copy_into_sink(out, data)) {
-                Ok(NS::Record { consumed, .. }) => {
-                    self.io.advance(consumed, true);
-                    return Ok(true);
-                }
-                Ok(NS::Incomplete { consumed }) => {
-                    self.io.advance(consumed, true);
-                    let refilled = self.refill().map_err(|err| match err {
-                        NdjsonReadError::Ndjson(e) => Self::latch(&mut self.latched_err, e),
-                        other => other,
-                    })?;
-                    if !refilled {
-                        let tail = match self.decoder.finish_eof_with_sink(self.io.buffered(), |rec| Self::copy_into_sink(out, rec)) {
-                            Ok(t) => t,
-                            Err(NE::SinkOverflow) => return Err(NdjsonReadError::Ndjson(NE::SinkOverflow)),
-                            Err(e) => return Err(Self::latch(&mut self.latched_err, e)),
-                        };
-                        if tail.is_some() {
-                            let n = self.io.buffered().len();
-                            self.io.advance(n, true);
-                            self.done = true;
-                            return Ok(true);
-                        }
-                        self.done = true;
-                        return Ok(false);
+        /// Reads the next record into any [`ByteSink`] `out` (clearing and reusing it), returning `Ok(true)` if a record was read or `Ok(false)` at EOF.
+        ///
+        /// If `out` overflows, returns `Err(NdjsonReadError::Ndjson(NdjsonError::SinkOverflow))` without advancing the stream or corrupting reader state, allowing retry with a larger sink.
+        pub fn next_record_into_sink<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<bool, NdjsonReadError> {
+            if let Some(e) = self.latched_err {
+                return Err(NdjsonReadError::Ndjson(e));
+            }
+            if self.done {
+                return Ok(false);
+            }
+            loop {
+                self.io.maybe_reset();
+                match self.decoder.step_with_sink(self.io.buffered(), |data| Self::copy_into_sink(out, data)) {
+                    Ok(NS::Record { consumed, .. }) => {
+                        self.io.advance(consumed, true);
+                        return Ok(true);
                     }
+                    Ok(NS::Incomplete { consumed }) => {
+                        self.io.advance(consumed, true);
+                        let refilled = self.refill().map_err(|err| match err {
+                            NdjsonReadError::Ndjson(e) => Self::latch(&mut self.latched_err, e),
+                            other => other,
+                        })?;
+                        if !refilled {
+                            let tail = match self.decoder.finish_eof_with_sink(self.io.buffered(), |rec| Self::copy_into_sink(out, rec)) {
+                                Ok(t) => t,
+                                Err(NE::SinkOverflow) => return Err(NdjsonReadError::Ndjson(NE::SinkOverflow)),
+                                Err(e) => return Err(Self::latch(&mut self.latched_err, e)),
+                            };
+                            if tail.is_some() {
+                                let n = self.io.buffered().len();
+                                self.io.advance(n, true);
+                                self.done = true;
+                                return Ok(true);
+                            }
+                            self.done = true;
+                            return Ok(false);
+                        }
+                    }
+                    Err(NE::SinkOverflow) => return Err(NdjsonReadError::Ndjson(NE::SinkOverflow)),
+                    Err(e) => return Err(Self::latch(&mut self.latched_err, e)),
                 }
-                Err(NE::SinkOverflow) => return Err(NdjsonReadError::Ndjson(NE::SinkOverflow)),
-                Err(e) => return Err(Self::latch(&mut self.latched_err, e)),
             }
         }
+        #[doc = "Reads the next record into `out` (clearing and reusing its buffer), returning `Ok(true)` if a record was read or `Ok(false)` at EOF."]
+        pub fn next_record_into(&mut self, out: &mut alloc::vec::Vec<u8>) -> Result<bool, NdjsonReadError> {
+            self.next_record_into_sink(out)
+        }
+        #[doc = "Reads and returns the next record as an owned `Vec<u8>`, or `Ok(None)` at EOF."]
+        pub fn next_record(&mut self) -> Result<Option<alloc::vec::Vec<u8>>, NdjsonReadError> {
+            let mut out = alloc::vec::Vec::new();
+            Ok(self.next_record_into(&mut out)?.then_some(out))
+        }
     }
-    #[doc = "Reads the next record into `out` (clearing and reusing its buffer), returning `Ok(true)` if a record was read or `Ok(false)` at EOF."]
-    pub fn next_record_into(&mut self, out: &mut alloc::vec::Vec<u8>) -> Result<bool, NdjsonReadError> {
-        self.next_record_into_sink(out)
+    impl<R: std::io::Read, const BUF: usize> core::iter::Iterator for NdjsonReader<R, BUF> {
+        type Item = Result<alloc::vec::Vec<u8>, NdjsonReadError>;
+        fn next(&mut self) -> Option<Self::Item> {
+            self.next_record().transpose()
+        }
     }
-    #[doc = "Reads and returns the next record as an owned `Vec<u8>`, or `Ok(None)` at EOF."]
-    pub fn next_record(&mut self) -> Result<Option<alloc::vec::Vec<u8>>, NdjsonReadError> {
-        let mut out = alloc::vec::Vec::new();
-        Ok(self.next_record_into(&mut out)?.then_some(out))
+    #[doc = "Ergonomic streaming NDJSON / RFC 7464 JSON-seq writer over any [`std::io::Write`] and [`NdjsonStreamEncoder`]."]
+    #[derive(Debug)]
+    pub struct NdjsonWriter<W, E = NdjsonEncoder> {
+        io: crate::io::BufferedWriterCore<W>,
+        encoder: E,
+    }
+    impl<W, E> NdjsonWriter<W, E> {
+        crate::io::impl_stream_writer_accessors!("NDJSON / JSON-seq", "encoder");
+    }
+    impl<W: std::io::Write, E: NdjsonStreamEncoder> NdjsonWriter<W, E> {
+        #[doc = "Encodes and writes one framed record to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O, returning wire bytes written."]
+        pub fn write_record(&mut self, record: &[u8]) -> Result<usize, NdjsonWriteError> {
+            let (w, scratch) = self.io.parts_mut();
+            self.encoder.write_record_vectored(record, w, scratch)
+        }
+        #[doc = "Encodes and writes a slice of framed records to the underlying writer using coalesced zero-copy vectored [`std::io::IoSlice`] I/O, returning total wire bytes written."]
+        pub fn write_records_vectored(&mut self, records: &[&[u8]]) -> Result<usize, NdjsonWriteError> {
+            let (w, scratch) = self.io.parts_mut();
+            self.encoder.write_records_vectored(records, w, scratch)
+        }
+        #[doc = "Flushes the underlying writer."]
+        pub fn flush(&mut self) -> Result<(), NdjsonWriteError> {
+            self.io.flush()
+        }
+        #[doc = "Returns the number of records written so far."]
+        pub fn records_written(&self) -> usize {
+            self.encoder.records_written()
+        }
+        #[doc = "Returns total wire bytes written so far."]
+        pub fn wire_written(&self) -> u64 {
+            self.encoder.wire_written()
+        }
     }
 }
 #[cfg(feature = "std")]
-impl<R: std::io::Read, const BUF: usize> core::iter::Iterator for NdjsonReader<R, BUF> {
-    type Item = Result<alloc::vec::Vec<u8>, NdjsonReadError>;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.next_record().transpose()
-    }
-}
-#[cfg(feature = "std")]
-#[doc = "Ergonomic streaming NDJSON / RFC 7464 JSON-seq writer over any [`std::io::Write`] and [`NdjsonStreamEncoder`]."]
-#[derive(Debug)]
-pub struct NdjsonWriter<W, E = NdjsonEncoder> {
-    io: crate::io::BufferedWriterCore<W>,
-    encoder: E,
-}
-#[cfg(feature = "std")]
-impl<W, E> NdjsonWriter<W, E> {
-    crate::io::impl_stream_writer_accessors!("NDJSON / JSON-seq", "encoder");
-}
-#[cfg(feature = "std")]
-impl<W: std::io::Write, E: NdjsonStreamEncoder> NdjsonWriter<W, E> {
-    #[doc = "Encodes and writes one framed record to the underlying writer using zero-copy vectored [`std::io::IoSlice`] I/O, returning wire bytes written."]
-    pub fn write_record(&mut self, record: &[u8]) -> Result<usize, NdjsonWriteError> {
-        let (w, scratch) = self.io.parts_mut();
-        self.encoder.write_record_vectored(record, w, scratch)
-    }
-    #[doc = "Encodes and writes a slice of framed records to the underlying writer using coalesced zero-copy vectored [`std::io::IoSlice`] I/O, returning total wire bytes written."]
-    pub fn write_records_vectored(&mut self, records: &[&[u8]]) -> Result<usize, NdjsonWriteError> {
-        let (w, scratch) = self.io.parts_mut();
-        self.encoder.write_records_vectored(records, w, scratch)
-    }
-    #[doc = "Flushes the underlying writer."]
-    pub fn flush(&mut self) -> Result<(), NdjsonWriteError> {
-        self.io.flush()
-    }
-    #[doc = "Returns the number of records written so far."]
-    pub fn records_written(&self) -> usize {
-        self.encoder.records_written()
-    }
-    #[doc = "Returns total wire bytes written so far."]
-    pub fn wire_written(&self) -> u64 {
-        self.encoder.wire_written()
-    }
-}
+pub use std_ndjson::{NdjsonReader, NdjsonWriter};
