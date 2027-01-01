@@ -218,7 +218,7 @@ min_ipc_drop_pct = float(sys.argv[8])
 emit_json = sys.argv[9] == "1"
 human_out = sys.stderr if emit_json else sys.stdout
 
-def parse_perf_csv(path, workloads, fixed_iters):
+def parse_perf_csv(path, workloads, fixed_iters, total_ops):
     metrics = {}
     with open(path, "r", encoding="utf-8") as fh:
         for raw in fh:
@@ -244,7 +244,6 @@ def parse_perf_csv(path, workloads, fixed_iters):
                 else:
                     prev_val = metrics.get(ev_key)
                     metrics[ev_key] = val if prev_val is None else (prev_val + val)
-    total_ops = max(1, workloads) * max(1, fixed_iters)
     cycles = metrics.get("cycles")
     instr = metrics.get("instructions")
     ipc = (instr / cycles) if (cycles and instr and cycles > 0) else None
@@ -263,7 +262,7 @@ def parse_perf_csv(path, workloads, fixed_iters):
         metrics[per_op_k] = (v / total_ops) if (v is not None and total_ops > 0) else None
     return metrics
 
-def load_workloads(json_path):
+def load_workloads_and_ops(json_path, fixed_iters):
     if not os.path.isfile(json_path):
         sys.stderr.write(f"[perf-stat] FAILED: benchmark JSON output not found: {json_path}\n")
         sys.exit(1)
@@ -280,7 +279,24 @@ def load_workloads(json_path):
             results = data.get("benchmarks", [])
         if not isinstance(results, list) or len(results) == 0:
             raise ValueError("benchmark JSON contains zero results")
-        return len(results)
+        workloads = len(results)
+        explicit_reqs = [
+            int(entry["requests"])
+            for entry in results
+            if isinstance(entry, dict)
+            and isinstance(entry.get("requests"), (int, float))
+            and not isinstance(entry.get("requests"), bool)
+            and entry["requests"] > 0
+        ]
+        if len(explicit_reqs) == workloads:
+            total_ops = sum(explicit_reqs)
+        else:
+            conc = data.get("concurrency")
+            if isinstance(conc, (int, float)) and not isinstance(conc, bool) and conc > 0:
+                total_ops = max(1, workloads) * max(1, fixed_iters) * int(conc)
+            else:
+                total_ops = max(1, workloads) * max(1, fixed_iters)
+        return workloads, total_ops
     except Exception as exc:
         sys.stderr.write(f"[perf-stat] FAILED: could not parse workload count from {json_path}: {exc}\n")
         sys.exit(1)
@@ -295,8 +311,8 @@ report = {
 print(f"{'binary':<12} {'ops':>10} {'cyc/op':>10} {'ins/op':>10} {'IPC':>7} {'L1m/op':>10} {'brm/op':>10} {'LLCm/op':>10}", file=human_out)
 print("-" * 86, file=human_out)
 for b in bins:
-    w = load_workloads(os.path.join(tmp_dir, f"{b}.json"))
-    m = parse_perf_csv(os.path.join(tmp_dir, f"{b}.csv"), w, iters)
+    w, ops = load_workloads_and_ops(os.path.join(tmp_dir, f"{b}.json"), iters)
+    m = parse_perf_csv(os.path.join(tmp_dir, f"{b}.csv"), w, iters, ops)
     report["benchmarks"][b] = m
     def fmt_num(v, prec=2):
         if v is None:
@@ -470,9 +486,9 @@ PY
         _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --json --self-test failed" >&2; exit 1; }
         _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; exit 1; }
     fi
-    # Verify e2e_bench JSON (`benchmarks` array) workload extraction works cleanly.
+    # Verify e2e_bench JSON (`benchmarks` array) workload & concurrent request count extraction works cleanly.
     cat > "${st_dir}/e2e_bench.json" <<'EOF'
-{"schema_version":1,"iters":1000,"benchmarks":[{"name":"h1_keepalive_get","p50_us":12.5},{"name":"h2c_get","p50_us":18.0}]}
+{"schema_version":1,"iters":1000,"concurrency":4,"benchmarks":[{"name":"h1_keepalive_get","requests":4000,"p50_us":12.5},{"name":"h2c_get","requests":4000,"p50_us":18.0}]}
 EOF
     cp "${st_dir}/allbench.csv" "${st_dir}/e2e_bench.csv"
     analyze_perf_results "$st_dir" "e2e_bench" "1000" "${st_dir}/e2e_base.json" "" "5.0" "10.0" "5.0" >/dev/null
@@ -480,7 +496,8 @@ EOF
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     d = json.load(fh)
-assert d["benchmarks"]["e2e_bench"]["workloads"] == 2
+b = d["benchmarks"]["e2e_bench"]
+assert b["workloads"] == 2 and b["total_ops"] == 8000, f"unexpected concurrent e2e_bench totals: {b}"
 PY
     log_msg "[perf-stat] SELF-TEST PASS: native RUSTFLAGS, hybrid CPU summing, --json purity, CLI numeric validation, concatenated JSON parsing, per-op normalization (schema v2), zero-overlap gate, and regression detection verified."
 }

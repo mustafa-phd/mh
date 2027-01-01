@@ -928,8 +928,8 @@ pub fn run_h3_wt_udp_loopback() -> Result<H3WtLoopbackOutcome, String> {
     let mut got_cap = Vec::new();
     while got_cap.is_empty() {
         recv_one(&mut cli, &mut cli_tx, &mut rbuf, |ev, _| match ev {
-            H3Event::Capsule { stream_id: 8, capsule: Capsule::Datagram { payload } } => got_cap.extend_from_slice(payload),
-            H3Event::Data { stream_id: 8, data, .. } => {
+            H3Event::Capsule { stream_id: 8, capsule: Capsule::Datagram { payload } } if got_cap.is_empty() => got_cap.extend_from_slice(payload),
+            H3Event::Data { stream_id: 8, data, .. } if got_cap.is_empty() => {
                 if let Ok((Capsule::Datagram { payload }, _)) = decode_capsule(data, 65_536) {
                     got_cap.extend_from_slice(payload);
                 }

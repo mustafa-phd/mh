@@ -354,6 +354,18 @@ assert s["workloads"] == 2 and s["geomean_speedup"] > 1.09 and len(s["regression
 PY
     # Verify non-LBR fallback passes --no-lbr to perf2bolt.
     grep -q -- '--no-lbr' "$0" || { echo "[pgo-bolt] SELF-TEST FAIL: missing --no-lbr fallback for perf2bolt" >&2; exit 1; }
+    # Verify --check --json --strict-bolt emits status=error (not ok) when strict tools are missing.
+    if [ "${_PGO_GATE_SELFTEST_CHILD:-0}" != "1" ]; then
+        local strict_json strict_rc=0
+        strict_json="$(_PGO_GATE_SELFTEST_CHILD=1 bash "$0" --check --json --strict --strict-bolt 2>/dev/null)" || strict_rc=$?
+        if [ "$strict_rc" -ne 0 ]; then
+            python3 -B - "$strict_json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "error", f"expected status=error on strict check failure, got: {d}"
+PY
+        fi
+    fi
     log_msg "[pgo-bolt] SELF-TEST PASS: native RUSTFLAGS, geomean speedup summary, --json purity, CLI numeric validation, zero-overlap gate, --no-lbr fallback, and regression detection verified."
 }
 
@@ -398,10 +410,20 @@ if [ "$BOLT_MODE" != "off" ] && [ -n "$LLVM_BOLT_BIN" ] && [ -n "$PERF2BOLT_BIN"
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
+    CHECK_STATUS="ok"
+    CHECK_RC=0
+    if [ -z "$LLVM_PROFDATA_BIN" ] && [ "$STRICT" -eq 1 ]; then
+        CHECK_STATUS="error"
+        CHECK_RC=1
+    fi
+    if [ "$BOLT_AVAILABLE" -eq 0 ] && [ "$STRICT_BOLT" -eq 1 ]; then
+        CHECK_STATUS="error"
+        CHECK_RC=1
+    fi
     if [ "$EMIT_JSON" -eq 1 ]; then
-        python3 -B - "$BINS_CSV" "${LLVM_PROFDATA_BIN:-}" "${LLVM_BOLT_BIN:-}" "${PERF2BOLT_BIN:-}" "${PERF_BIN:-}" "$BOLT_AVAILABLE" <<'PY'
+        python3 -B - "$BINS_CSV" "${LLVM_PROFDATA_BIN:-}" "${LLVM_BOLT_BIN:-}" "${PERF2BOLT_BIN:-}" "${PERF_BIN:-}" "$BOLT_AVAILABLE" "$CHECK_STATUS" <<'PY'
 import json, sys
-json.dump({"schema_version": 1, "tool": "pgo_bolt_gate", "status": "ok", "bins": sys.argv[1].split(","), "llvm_profdata": sys.argv[2] or None, "llvm_bolt": sys.argv[3] or None, "perf2bolt": sys.argv[4] or None, "perf": sys.argv[5] or None, "bolt_ready": sys.argv[6] == "1"}, sys.stdout, indent=2, sort_keys=True)
+json.dump({"schema_version": 1, "tool": "pgo_bolt_gate", "status": sys.argv[7], "bins": sys.argv[1].split(","), "llvm_profdata": sys.argv[2] or None, "llvm_bolt": sys.argv[3] or None, "perf2bolt": sys.argv[4] or None, "perf": sys.argv[5] or None, "bolt_ready": sys.argv[6] == "1"}, sys.stdout, indent=2, sort_keys=True)
 sys.stdout.write("\n")
 PY
     else
@@ -412,19 +434,20 @@ PY
         printf '  perf:          %s\n' "${PERF_BIN:-not installed}"
         printf '  bolt-ready:    %s\n' "$( [ "$BOLT_AVAILABLE" -eq 1 ] && printf 'yes' || printf 'no' )"
     fi
-    if [ -z "$LLVM_PROFDATA_BIN" ] && [ "$STRICT" -eq 1 ]; then
-        exit 1
-    fi
-    if [ "$BOLT_AVAILABLE" -eq 0 ] && [ "$STRICT_BOLT" -eq 1 ]; then
-        exit 1
-    fi
-    exit 0
+    exit "$CHECK_RC"
 fi
 
 if [ -z "$LLVM_PROFDATA_BIN" ]; then
     printf '[pgo-bolt] UNAVAILABLE: `llvm-profdata` not found on PATH or in rustc sysroot.\n' >&2
     printf '[pgo-bolt] Hint: install via `rustup component add llvm-tools-preview` or apt/brew LLVM tools.\n' >&2
     if [ "$STRICT" -eq 1 ]; then
+        if [ "$EMIT_JSON" -eq 1 ]; then
+            python3 -B - "$BINS_CSV" <<'PY'
+import json, sys
+json.dump({"schema_version": 1, "tool": "pgo_bolt_gate", "status": "error", "reason": "llvm-profdata not found", "bins": sys.argv[1].split(","), "benchmarks": {}}, sys.stdout, indent=2, sort_keys=True)
+sys.stdout.write("\n")
+PY
+        fi
         exit 1
     fi
     if [ "$EMIT_JSON" -eq 1 ]; then
@@ -441,6 +464,13 @@ fi
 
 if [ "$BOLT_AVAILABLE" -eq 0 ] && [ "$STRICT_BOLT" -eq 1 ]; then
     printf '[pgo-bolt] ERROR: --strict-bolt requested but llvm-bolt/perf2bolt/perf are unavailable or perf record is blocked.\n' >&2
+    if [ "$EMIT_JSON" -eq 1 ]; then
+        python3 -B - "$BINS_CSV" <<'PY'
+import json, sys
+json.dump({"schema_version": 1, "tool": "pgo_bolt_gate", "status": "error", "reason": "bolt toolchain unavailable or perf record blocked", "bins": sys.argv[1].split(","), "benchmarks": {}}, sys.stdout, indent=2, sort_keys=True)
+sys.stdout.write("\n")
+PY
+    fi
     exit 1
 fi
 

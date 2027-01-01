@@ -2,7 +2,7 @@ use std::hint::black_box;
 use std::io::{self, IoSlice, Write};
 use std::path::Path;
 
-use bench::{run_codec_all, run_proto_bin, TableRunner};
+use bench::{export_manifest_payloads, run_codec_all, run_proto_bin, TableRunner};
 use marbhttp_body::codec::{CodecWriter, GzipDecoder, GzipEncoder};
 use marbhttp_body::multipart::{MultipartEncoder, MultipartWriter};
 use marbhttp_body::ndjson::{NdjsonEncoder, NdjsonWriter};
@@ -204,8 +204,20 @@ fn verify_all(p: &FramingPayloads) {
     assert_eq!(&decoded[2048..], p.chunk_2k_b.as_slice());
 }
 
-fn export_framing_payloads(_dir: &Path, _p: &FramingPayloads) -> Result<(), String> {
-    Ok(())
+fn export_framing_payloads(dir: &Path, p: &FramingPayloads) -> Result<(), String> {
+    export_manifest_payloads(
+        dir,
+        &[
+            ("h1-framing", "h1_request_head", "framing_h1_req_head.bin", &p.h1_req_head, None, 1),
+            ("h1-framing", "h1_response_head", "framing_h1_resp_head.bin", &p.h1_head, None, 1),
+            ("h1-framing", "chunk_2k_a", "framing_chunk_2k_a.bin", &p.chunk_2k_a, None, 1),
+            ("h1-framing", "chunk_2k_b", "framing_chunk_2k_b.bin", &p.chunk_2k_b, None, 1),
+            ("h2-framing", "chunk_4k", "framing_chunk_4k.bin", &p.chunk_4k, None, 1),
+            ("h2-h3-framing", "payload_16k", "framing_payload_16k.bin", &p.payload_16k, None, 1),
+            ("body-framing", "ndjson_1k", "framing_ndjson_1k.bin", &p.ndjson_1k, None, 1),
+            ("body-framing", "sse_1k", "framing_sse_1k.bin", &p.sse_1k, None, 1),
+        ],
+    )
 }
 
 fn run_all(r: &mut TableRunner, p: &FramingPayloads) {
@@ -385,5 +397,21 @@ mod tests {
         let lines: Vec<&str> = tsv.lines().collect();
         assert_eq!(lines[0], "workload\tns_per_op\tgibs");
         assert_eq!(lines.len(), r.report.results.len() + 1);
+    }
+
+    #[test]
+    fn framing_export_payloads_writes_manifest_and_files() {
+        let p = FramingPayloads::build();
+        let dir = std::env::temp_dir().join(format!("marb_framing_export_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        export_framing_payloads(&dir, &p).unwrap();
+        let manifest = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
+        assert!(manifest.contains("framing_h1_req_head.bin"));
+        assert!(manifest.contains("framing_payload_16k.bin"));
+        assert!(manifest.contains("framing_sse_1k.bin"));
+        assert_eq!(std::fs::read(dir.join("framing_h1_req_head.bin")).unwrap(), p.h1_req_head);
+        assert_eq!(std::fs::read(dir.join("framing_payload_16k.bin")).unwrap(), p.payload_16k);
+        assert_eq!(std::fs::read(dir.join("framing_sse_1k.bin")).unwrap(), p.sse_1k);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

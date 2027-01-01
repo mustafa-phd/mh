@@ -337,6 +337,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     int rc = 0;
+    if (strcmp(mode, "oneshot") != 0 && strcmp(mode, "streaming") != 0 && strcmp(mode, "all") != 0) {
+        fprintf(stderr, "c-libbrotli unknown --mode '%s' (expected oneshot, streaming, or all)\n", mode);
+        free(sizes_copy);
+        free(arena.base);
+        return 2;
+    }
+
     char *saveptr = NULL;
     for (char *tok = strtok_r(sizes_copy, ",", &saveptr); tok != NULL; tok = strtok_r(NULL, ",", &saveptr)) {
         size_t sz = (size_t)strtoull(tok, NULL, 10);

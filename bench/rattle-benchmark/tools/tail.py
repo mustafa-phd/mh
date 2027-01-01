@@ -25,7 +25,7 @@ from pathlib import Path
 
 import psutil
 
-from bench import LINUX, LOAD_CPUS, SERVER_CPUS, footprint_mb, pinned, resolve_mh_bin, resolve_variant_env
+from bench import LINUX, LOAD_CPUS, SERVER_CPUS, cpu_seconds, footprint_mb, pinned, proof_marker_paths, resolve_mh_bin, resolve_variant_env, tree
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = ROOT.parent.parent
@@ -110,8 +110,8 @@ def run(variant, path_body, duration, rate):
         trace = tempfile.NamedTemporaryFile("w+", suffix=".gctrace", delete=False)
     p = subprocess.Popen(pinned(SERVER_CPUS, [str(binary)]), cwd=cwd, env=env, stdout=subprocess.DEVNULL,
                          stderr=trace or subprocess.DEVNULL, start_new_session=True)
-    proc = psutil.Process(p.pid)
     try:
+        proc = psutil.Process(p.pid)
         for _ in range(100):
             if subprocess.run(["curl", "-sf", "-o", "/dev/null", f"http://127.0.0.1:{PORT}/get"]).returncode == 0:
                 break
@@ -123,12 +123,22 @@ def run(variant, path_body, duration, rate):
         if trace:
             trace.flush()
             mark = os.path.getsize(trace.name)
-        c0 = sum(proc.cpu_times()[:2])
+        c0 = cpu_seconds(proc)
         res = oha(path_body, duration, rate)
-        res["cpu_s_per_1k"] = round((sum(proc.cpu_times()[:2]) - c0) / max(res["requests"], 1) * 1000, 4)
-        res["rss_mb_after"] = round(proc.memory_info().rss / 2**20, 2)
-        fp_after = footprint_mb(proc.pid)
-        res["pss_mb_after"] = round(fp_after, 2) if (LINUX and fp_after is not None) else None
+        res["cpu_s_per_1k"] = round((cpu_seconds(proc) - c0) / max(res["requests"], 1) * 1000, 4)
+        procs = tree(proc)
+        rss_bytes = 0
+        pss_vals = []
+        for child in procs:
+            try:
+                rss_bytes += child.memory_info().rss
+            except psutil.NoSuchProcess:
+                pass
+            fp = footprint_mb(child.pid)
+            if fp is not None:
+                pss_vals.append(fp)
+        res["rss_mb_after"] = round(rss_bytes / 2**20, 2)
+        res["pss_mb_after"] = round(sum(pss_vals), 2) if (LINUX and pss_vals) else None
         if trace:
             trace.flush()
             with open(trace.name) as f:
@@ -168,9 +178,24 @@ def main():
     ap.add_argument("--rate", type=int, default=3000)
     ap.add_argument("--size-kb", type=int, default=64)
     ap.add_argument("--variants", nargs="*", default=["httpbin_mh"])
+    ap.add_argument(
+        "--allow-unproved",
+        action="store_true",
+        default=os.environ.get("ALLOW_UNPROVED", "") == "1",
+        help="explicitly opt in to benchmarking an unproved Rattle binary built with --unproved",
+    )
     ap.add_argument("--out", default=str(OUT))
     args = ap.parse_args()
     validate_variants(args.variants)
+    if "rattle" in args.variants and not args.allow_unproved:
+        candidates = proof_marker_paths()
+        if not any(p.is_file() for p in candidates):
+            raise SystemExit(
+                "error: refusing to benchmark `rattle` variant without verified proof marker "
+                f"(checked: {', '.join(str(p) for p in candidates)}); run verified proofs via "
+                "`bench/rattle-benchmark/tools/proofs.sh` or pass --allow-unproved (or ALLOW_UNPROVED=1) "
+                "to explicitly opt in."
+            )
     payload = ROOT / "results" / f"tail-body-{args.size_kb}k.json"
     payload.parent.mkdir(parents=True, exist_ok=True)
     payload.write_text(body(args.size_kb))
@@ -181,6 +206,8 @@ def main():
     meta = {"date": datetime.datetime.now().isoformat(timespec="seconds"),
             "go": go_ver,
             "workload": f"POST /post, {payload.stat().st_size} byte JSON body, open loop {args.rate} rps, c=64",
+            "size_kb": args.size_kb,
+            "rate_rps": args.rate,
             "load_before": [round(x, 2) for x in os.getloadavg()],
             "duration_s": args.duration, "rounds": args.rounds, "order": "rotated every round",
             "server_cpus": SERVER_CPUS, "load_cpus": LOAD_CPUS,

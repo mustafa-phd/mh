@@ -1,0 +1,3 @@
+Origin: https://app.example.com:8443
+Access-Control-Request-Method: PATCH
+Access-Control-Request-Headers: authorization, x-custom-token, content-type

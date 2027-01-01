@@ -90,13 +90,20 @@ def main():
             if w in servers["rust-axum"]["max_rps"] and rps("rust-axum", w):
                 ratios[f"rattle_src_rustc_vs_axum_{w}"] = round(rps("rattle-src-rustc", w) / rps("rust-axum", w), 3)
 
+    tail_meta = tail.get("meta", {}) if isinstance(tail, dict) else {}
+    tail_size_kb = tail_meta.get("size_kb", 64)
+    tail_rate = tail_meta.get("rate_rps", 1000)
+    tail_key = f"tail_{tail_size_kb}k_{tail_rate}rps"
+
     out = {
         "servers": servers,
-        "tail_64k_1000rps": latency,
+        tail_key: latency,
         "build_medians_s": builds.get("medians", {}),
         "proofs": proofs,
         "ratios": ratios,
     }
+    if tail_key != "tail_64k_1000rps":
+        out["tail"] = {"size_kb": tail_size_kb, "rate_rps": tail_rate, "variants": latency}
     data.mkdir(parents=True, exist_ok=True)
     (data / "results.json").write_text(json.dumps(out, indent=1))
     print(json.dumps(out, indent=1))

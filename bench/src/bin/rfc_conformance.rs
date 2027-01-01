@@ -320,6 +320,19 @@ items! {
             ("h3_valid_resp", h3_dec(&[(b":status", b"200")], &mut qsc) && validate_h3_response(&qsc, &sec_cfg).is_ok(), "valid H3 resp"), ("h3_resp_not_trailer", validate_h3_trailers(&qsc, &sec_cfg).is_err(), "H3 resp as trailer"),
             ("h3_stateful_headers_data_trailers", n1 + n2 + n3 == h3_wire.len() && matches!(ev1, marbhttp_h3::H3Event::RequestHeaders { .. }) && matches!(ev2, marbhttp_h3::H3Event::Data { data, .. } if data == b"body3") && matches!(ev3, marbhttp_h3::H3Event::Trailers { .. }), "stateful H3"),
             ("h3_stateful_ctrl_goaway_ok", h3_srv.feed_control_frame(&gw).is_ok(), "GOAWAY on ctrl"), ("h3_rfc9297_capsule_rt", cap_ok, "Capsule RT"), ("qpack_nonzero_blocked_unblock", qpack_blk_ok, "QPACK unblock"),
+            ("qpack_capacity_shrink_to_zero", {
+                let mut d = QpackDecoder::new(4096, 0);
+                let mut ins = Vec::new();
+                encode_encoder_instruction(&QpackEncoderInstruction::SetDynamicTableCapacity(256), false, &mut ins);
+                encode_encoder_instruction(&QpackEncoderInstruction::InsertWithLiteralName { name: b"x-k".to_vec(), value: b"v1".to_vec() }, false, &mut ins);
+                encode_encoder_instruction(&QpackEncoderInstruction::SetDynamicTableCapacity(0), false, &mut ins);
+                d.feed_encoder_stream(&ins) == Ok(ins.len())
+            }, "QPACK capacity shrink to 0"),
+            ("qpack_decoder_stream_cancel_ok", {
+                let mut c = H3Connection::new_established(H3Config::new());
+                // RFC 9204 §4.4.2 Stream Cancellation for stream 4: 01xxxxxx => 0x44
+                c.feed_qpack_decoder_stream(&[0x44]).is_ok()
+            }, "QPACK stream cancellation"),
         ]);
         r.check_map(s, &[("h3_forbidden_connection", (&b"connection"[..], &b"close"[..])), ("h3_forbidden_te_chunked", (b"transfer-encoding", b"chunked")), ("h3_uppercase_hdr", (b"X-Upper", b"1")), ("h3_crlf_injection", (b"x-a", b"ok\r\nX-Smug: 1"))], |&e| h3_dec(&get_req_with(e), &mut qsc) && validate_h3_request(&qsc, &sec_cfg).is_err(), "invalid H3 req");
     }
@@ -488,10 +501,44 @@ items! {
         let mut err_buf = [0u8; 128];
         let dup_rej = encode_signature_base(&dup_comps, &params, |_| Some(b"GET".as_slice()), &mut SliceSink::new(&mut err_buf)) == Err(HttpSigError::DuplicateComponent);
         let miss_rej = encode_signature_base(&[ComponentId::field(b"x-missing")], &params, |_| None, &mut SliceSink::new(&mut err_buf)) == Err(HttpSigError::MissingComponent);
+        // RFC 9421 Appendix B.2.1 minimal signature + B.2.2 extended params + multi-signature header parsing.
+        let b21_comps = [ComponentId::derived(DerivedComponent::Authority), ComponentId::field(b"date")];
+        let b21_params = SignatureParams::new().with_created(1_618_884_473).with_keyid(b"test-key-rsa-pss").with_alg(b"rsa-pss-sha512");
+        let mut b21_buf = [0u8; 256];
+        let mut b21_sink = SliceSink::new(&mut b21_buf);
+        let b21_ok = encode_signature_base(
+            &b21_comps,
+            &b21_params,
+            |c| match c.name {
+                b"@authority" => Some(b"example.com".as_slice()),
+                b"date" => Some(b"Tue, 20 Apr 2021 02:07:55 GMT".as_slice()),
+                _ => None,
+            },
+            &mut b21_sink,
+        )
+        .is_ok()
+            && b21_sink.as_slice()
+                == concat!(
+                    "\"@authority\": example.com\n",
+                    "\"date\": Tue, 20 Apr 2021 02:07:55 GMT\n",
+                    "\"@signature-params\": (\"@authority\" \"date\");created=1618884473;alg=\"rsa-pss-sha512\";keyid=\"test-key-rsa-pss\""
+                )
+                .as_bytes();
+        let multi_inp = b"sig1=(\"@method\" \"@path\");created=1618884473;expires=1618884773;nonce=\"n1\";tag=\"app\", sig2=(\"content-type\");keyid=\"k2\"";
+        let multi_parsed: Vec<_> = parse_signature_input(multi_inp).filter_map(Result::ok).collect();
+        let multi_ok = multi_parsed.len() == 2
+            && multi_parsed[0].label == b"sig1"
+            && multi_parsed[0].params.expires == Some(1_618_884_773)
+            && multi_parsed[0].params.nonce == Some(b"n1".as_slice())
+            && multi_parsed[0].params.tag == Some(b"app".as_slice())
+            && multi_parsed[1].label == b"sig2"
+            && multi_parsed[1].params.keyid == Some(b"k2".as_slice());
         r.check_all(s, &[
             ("rfc9421_signature_input_encode", inp_ok, "Signature-Input encode"),
             ("rfc9421_signature_input_parse", parsed_inp_ok, "Signature-Input parse"),
             ("rfc9421_signature_base_appendix_b", base_ok, "RFC 9421 Appendix B signature base"),
+            ("rfc9421_signature_base_appendix_b21", b21_ok, "RFC 9421 Appendix B.2.1 minimal signature base"),
+            ("rfc9421_multi_signature_input_params", multi_ok, "RFC 9421 multi-signature + expires/nonce/tag params"),
             ("rfc9421_signature_byte_seq_roundtrip", sig_rt_ok, "Signature byte-seq roundtrip"),
             ("rfc9421_duplicate_component_rejected", dup_rej, "duplicate component rejected"),
             ("rfc9421_missing_component_rejected", miss_rej, "missing component rejected"),
@@ -596,6 +643,7 @@ items! {
         let r_get = h1_exchange(addr, b"GET /get?oracle=live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         let r_204 = h1_exchange(addr, b"GET /status/204 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         let r_gz = h1_exchange(addr, b"GET /gzip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let r_zstd = h1_exchange(addr, b"GET /zstd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         let r_smug = h1_exchange(addr, b"POST /anything HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n");
         let r_redir_ssrf = h1_exchange(addr, b"GET /redirect-to?url=http://127.0.0.1/secret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         let r_resp_ct = h1_exchange(addr, b"GET /response-headers?Content-Type=text/html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
@@ -604,6 +652,7 @@ items! {
         let get_ok = r_get.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 200 ") && b.windows(16).any(|w| w == b"\"oracle\": \"live\""));
         let status_ok = r_204.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 204 "));
         let gz_ok = r_gz.as_ref().is_ok_and(|b| b.windows(4).position(|w| w == b"\r\n\r\n").is_some_and(|p| b[p + 4..].starts_with(&[0x1f, 0x8b])));
+        let zstd_ok = r_zstd.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 200 ") && b.windows(4).position(|w| w == b"\r\n\r\n").is_some_and(|p| b[p + 4..].starts_with(&[0x28, 0xb5, 0x2f, 0xfd])));
         let smug_ok = r_smug.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 400 "));
         let redir_ssrf_ok = r_redir_ssrf.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 403 "));
         let resp_hdr_guard_ok = r_resp_ct.as_ref().is_ok_and(|b| b.starts_with(b"HTTP/1.1 400 "))
@@ -665,30 +714,80 @@ items! {
                     .stderr(std::process::Stdio::null())
                     .status()
                     .is_ok_and(|x| x.success());
-            let (judge_ok, judge_note) = if run_ok && has_py_httpbin {
-                let jst = Command::new("python3").args(["-B", "bench/rattle-benchmark/tools/judge.py", "--target", &target, "--corpus", "bench/rattle-benchmark/corpus.jsonl"]).status();
-                let ok = jst.as_ref().is_ok_and(|x| x.success());
-                (ok, if ok { " + judge.py differential passed" } else { " (judge.py differential failed)" })
+            let (py_status_inner, py_detail_inner) = if !run_ok {
+                (H2SpecStatus::Failed, format!("test_httpbin.py failed: {st:?}"))
+            } else if !has_py_httpbin {
+                let status = if strict { H2SpecStatus::MissingFailed } else { H2SpecStatus::MissingSkipped };
+                (status, "executed test_httpbin.py; python3 httpbin not installed, skipped judge.py differential".to_string())
             } else {
-                (true, "")
+                struct RefChildGuard(std::process::Child);
+                impl Drop for RefChildGuard {
+                    fn drop(&mut self) {
+                        let _ = self.0.kill();
+                        let _ = self.0.wait();
+                    }
+                }
+                let py_srv_code = concat!(
+                    "import httpbin, sys\n",
+                    "from werkzeug.serving import make_server\n",
+                    "srv = make_server('127.0.0.1', 0, httpbin.app, threaded=True)\n",
+                    "print(f'READY {srv.server_port}', flush=True)\n",
+                    "srv.serve_forever()\n"
+                );
+                let ref_res = Command::new("python3")
+                    .args(["-B", "-c", py_srv_code])
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                match ref_res {
+                    Ok(child) => {
+                        let mut guard = RefChildGuard(child);
+                        let ready_line = guard.0.stdout.take().and_then(|out| {
+                            use std::io::BufRead as _;
+                            let mut line = String::new();
+                            std::io::BufReader::new(out).read_line(&mut line).ok().map(|_| line)
+                        });
+                        if let Some(port) = ready_line.as_deref().and_then(|l| l.trim().strip_prefix("READY ")) {
+                            let ref_url = format!("http://127.0.0.1:{port}");
+                            let mut corpora = vec!["bench/rattle-benchmark/corpus.jsonl"];
+                            if Path::new("bench/rattle-benchmark/corpus-holdout.jsonl").is_file() {
+                                corpora.push("bench/rattle-benchmark/corpus-holdout.jsonl");
+                            }
+                            let mut all_jok = true;
+                            for corpus_path in &corpora {
+                                let jst = Command::new("python3")
+                                    .args(["-B", "bench/rattle-benchmark/tools/judge.py", "--a", &ref_url, "--b", &target, "--corpus", corpus_path, "--no-log"])
+                                    .status();
+                                if !jst.as_ref().is_ok_and(|x| x.success()) {
+                                    all_jok = false;
+                                }
+                            }
+                            if all_jok {
+                                (H2SpecStatus::Passed, format!("executed upstream test_httpbin.py + judge.py differential ({} corpora) against live httpbin_mh", corpora.len()))
+                            } else {
+                                (H2SpecStatus::Failed, "test_httpbin.py passed, but judge.py differential failed".to_string())
+                            }
+                        } else {
+                            (H2SpecStatus::Failed, "failed to start reference Python httpbin server for judge.py".to_string())
+                        }
+                    }
+                    Err(e) => (H2SpecStatus::Failed, format!("failed to spawn reference Python httpbin server: {e}")),
+                }
             };
-            if run_ok && judge_ok {
-                (H2SpecStatus::Passed, format!("executed upstream test_httpbin.py against live httpbin_mh{judge_note}"))
-            } else {
-                (H2SpecStatus::Failed, format!("test_httpbin.py/judge.py failed: {st:?}{judge_note}"))
-            }
+            (py_status_inner, py_detail_inner)
         } else {
             let status = if strict { H2SpecStatus::MissingFailed } else { H2SpecStatus::MissingSkipped };
             (status, "python3 requests/werkzeug not installed; skipped external test_httpbin.py / judge.py".to_string())
         };
         let srv_ok = srv.stop().is_ok();
-        let probes_ok = get_ok && status_ok && gz_ok && smug_ok && redir_ssrf_ok && resp_hdr_guard_ok && cookie_dom_ok && parity_helpers_ok && srv_ok;
+        let probes_ok = get_ok && status_ok && gz_ok && zstd_ok && smug_ok && redir_ssrf_ok && resp_hdr_guard_ok && cookie_dom_ok && parity_helpers_ok && srv_ok;
         let oracle_status = if !probes_ok { H2SpecStatus::Failed } else { py_status };
         r.httpbin_py_oracle = OracleReport { status: oracle_status, required: strict, detail: py_detail.clone() };
         r.check_all(s, &[
             ("httpbin_live_get_json", get_ok, "httpbin /get live probe"),
             ("httpbin_live_status_204", status_ok, "httpbin /status/204 live probe"),
             ("httpbin_live_gzip", gz_ok, "httpbin /gzip live probe"),
+            ("httpbin_live_zstd", zstd_ok, "httpbin /zstd live probe"),
             ("httpbin_live_cl_te_reject_400", smug_ok, "httpbin CL+TE 400 probe"),
             ("httpbin_live_redirect_ssrf_reject_400", redir_ssrf_ok, "httpbin /redirect-to SSRF 400 probe"),
             ("httpbin_live_response_headers_guard_400", resp_hdr_guard_ok, "httpbin /response-headers guard 400 probe"),
@@ -1309,7 +1408,11 @@ items! {
                     let port = it.get("port").and_then(JVal::as_str).filter(|p| !p.is_empty()).and_then(|p| p.parse::<u16>().ok()).is_none_or(|p| t.authority().and_then(|a| a.port) == Some(p));
                     let q = it.get("search").and_then(JVal::as_str).and_then(|q| q.strip_prefix('?')).filter(|q| !inp.contains('\'') || !q.contains("%27")).is_none_or(|q| t.query_slice(b) == Some(q.as_bytes()));
                     let h = it.get("hostname").and_then(JVal::as_str).or_else(|| it.get("host").and_then(JVal::as_str)).filter(|h| !raw_pct && !h.is_empty() && h.is_ascii() && !h.starts_with('[') && !h.contains('%')).is_none_or(|h| t.authority().is_some_and(|a| a.host_unbracketed(b).eq_ignore_ascii_case(h.as_bytes())));
-                    if !(sch && port && q && h) { rfc3986_ok = false; }
+                    let p = it.get("pathname").and_then(JVal::as_str).filter(|p| !p.is_empty() && p.starts_with('/') && p.is_ascii() && !inp.contains('\\') && !inp.contains("/.") && !inp.contains('%') && !p.contains('%')).is_none_or(|p| {
+                        let tp = t.path_slice(b).unwrap_or(b"");
+                        tp == p.as_bytes() || (tp.is_empty() && p == "/")
+                    });
+                    if !(sch && port && q && h && p) { rfc3986_ok = false; }
                 }
             }
             checked += 1;
@@ -1476,7 +1579,8 @@ items! {
                     Some(false)
                 } else if !lenient && !has_err && has_hdrs_done {
                     let has_end = cur.windows(4).any(|w| w == b"\r\n\r\n");
-                    let clean_req = !is_resp && has_end && cur.starts_with(b"GET ") && cur.windows(10).any(|w| w == b"HTTP/1.1\r\n") && cur.windows(6).any(|w| w.eq_ignore_ascii_case(b"\r\nhost")) && !cur.contains(&b'_');
+                    let known_method = ["GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS "].iter().any(|m| cur.starts_with(m.as_bytes()));
+                    let clean_req = !is_resp && has_end && known_method && cur.windows(10).any(|w| w == b"HTTP/1.1\r\n") && cur.windows(6).any(|w| w.eq_ignore_ascii_case(b"\r\nhost")) && !cur.contains(&b'_');
                     let clean_resp = is_resp && has_end && cur.starts_with(b"HTTP/1.1 ") && cur.get(12) == Some(&b' ') && !cur.contains(&b'_');
                     (clean_req || clean_resp).then_some(true)
                 } else {
@@ -1608,7 +1712,7 @@ items! {
         };
         let (stop, srv_stop) = { let s = Arc::new(AtomicBool::new(false)); (Arc::clone(&s), s) };
         let srv = thread::spawn(move || { while !srv_stop.load(Ordering::SeqCst) { let Ok((st, _)) = listener.accept() else { break }; if srv_stop.load(Ordering::SeqCst) { break; } thread::spawn(move || serve_h2_conn(st, b"ok-marbhttp-h2", b"proto")); } });
-        let status = Command::new(bin).args(["-h", "127.0.0.1", "-p", &addr.port().to_string(), "-o", "2"]).status();
+        let status = Command::new(bin).args(["-h", "127.0.0.1", "-p", &addr.port().to_string(), "-o", "2", "--strict"]).status();
         stop.store(true, Ordering::SeqCst); let _ = (TcpStream::connect(addr), srv.join());
         let ok = status.as_ref().is_ok_and(|s| s.success());
         r.h2spec_status = if ok { H2SpecStatus::Passed } else { H2SpecStatus::Failed };
@@ -2467,7 +2571,9 @@ items! {
                     for (k, v) in bad_pairs {
                         let kb = unescape_js_string_bytes(&k);
                         let vb = unescape_js_string_bytes(&v);
-                        if kb.iter().any(|&b| b <= 0x20 || b >= 0x7f) || vb.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+                        let bad_name = kb.is_empty() || kb.iter().any(|&b| b <= 0x20 || b >= 0x7f || matches!(b, b'(' | b')' | b'<' | b'>' | b'@' | b',' | b';' | b':' | b'\\' | b'"' | b'/' | b'[' | b']' | b'?' | b'=' | b'{' | b'}'));
+                        let bad_val = vb.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f);
+                        if bad_name || bad_val {
                             structured_cases.push((kb, vb, false));
                         }
                     }
@@ -2562,6 +2668,13 @@ items! {
                             total += 1;
                             valid_checked += 1;
                             if !mt.is_type(exp_ty.as_bytes(), exp_sub.as_bytes()) {
+                                verdicts_ok = false;
+                            }
+                            if !input.contains('"')
+                                && let Some(exp_cs) = expected_out.split(';').skip(1).find_map(|p| p.trim().strip_prefix("charset="))
+                                && !exp_cs.contains('"')
+                                && mt.param(b"charset").is_some_and(|got| !got.eq_ignore_ascii_case(exp_cs.as_bytes()))
+                            {
                                 verdicts_ok = false;
                             }
                         } else if has_only_rfc_ascii && !input.contains('"') && !input.contains(';') && !input.starts_with(' ') && !input.ends_with(' ') {

@@ -199,11 +199,25 @@ def crate_fingerprint(crate_name, src_path, features, marbhttp_libs):
                 h.update(os.path.relpath(full, crate_root).encode("utf-8"))
                 h.update(b"\0")
                 sha256_file(h, full)
+    manifest = os.path.join(crate_root, "Cargo.toml")
+    declared_deps = set()
+    if os.path.isfile(manifest):
+        h.update(b"Cargo.toml\0")
+        sha256_file(h, manifest)
+        with open(manifest, "r", encoding="utf-8") as mf:
+            manifest_txt = mf.read()
+        for dep_name in marbhttp_libs:
+            dep_kebab = dep_name.replace("_", "-")
+            if dep_name == crate_name or dep_kebab in manifest_txt or dep_name in manifest_txt:
+                declared_deps.add(dep_name)
+    else:
+        declared_deps = set(marbhttp_libs.keys())
     readme = os.path.join(crate_root, "README.md")
     if os.path.isfile(readme):
         h.update(b"README.md\0")
         sha256_file(h, readme)
-    for dep_name, (_, dep_rlib, _) in sorted(marbhttp_libs.items()):
+    for dep_name in sorted(declared_deps):
+        _, dep_rlib, _ = marbhttp_libs[dep_name]
         st = os.stat(dep_rlib)
         h.update(f"{dep_name}:{os.path.basename(dep_rlib)}:{st.st_size}:{st.st_mtime_ns}\0".encode("utf-8"))
     return h.hexdigest()

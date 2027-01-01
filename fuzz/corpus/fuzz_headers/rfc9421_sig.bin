@@ -1,0 +1,1 @@
+sig1=("@method" "@authority" "@path" "content-digest");created=1618884473;keyid="test-key";alg="ed25519";nonce="abc";tag="app", sig2=("@status");expires=1618885000
