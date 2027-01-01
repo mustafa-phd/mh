@@ -99,6 +99,17 @@ pub mod sfv {
         #[doc = "Parameters attached to the inner list."]
         pub params: Params<'a>,
     }
+    #[cfg(feature = "alloc")]
+    impl<'a> InnerList<'a> {
+        #[inline(always)]
+        pub(crate) const fn raw_inner(&self) -> &'a [u8] {
+            self.inner
+        }
+        #[inline(always)]
+        pub(crate) const fn from_validated_inner(inner: &'a [u8]) -> Self {
+            Self { inner, params: Params { raw: b"" } }
+        }
+    }
     #[doc = "Zero-copy iterator over [`Item`] elements of an [`InnerList`]."]
     #[derive(Clone, Debug)]
     pub struct InnerListIter<'a> {

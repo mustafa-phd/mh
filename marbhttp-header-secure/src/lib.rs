@@ -1132,7 +1132,7 @@ fn eq_ascii_ci_16<const FORBID_DELIM: bool>(a: &[u8; 16], b: &[u8; 16]) -> bool 
     }
     !is_nonzero16(bad)
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn eq_ascii_ci_fast_ex<const FORBID_DELIM: bool>(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     if len != b.len() {

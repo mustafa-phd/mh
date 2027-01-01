@@ -232,12 +232,9 @@ impl<'a> Cookie<'a> {
         })
     }
 }
-#[inline]
-fn write_cookie_pairs_to_sink<'a, S: ByteSink + ?Sized, I>(total: usize, pairs: I, out: &mut S) -> Result<usize, SinkOverflow>
-where
-    I: Iterator<Item = (&'a [u8], &'a [u8])>,
-{
-    let write_all = |s: &mut dyn ByteSink| -> Result<(), SinkOverflow> {
+#[inline(never)]
+fn write_cookie_pairs_dyn<'a>(total: usize, pairs: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
+    fn emit_pairs<'a>(pairs: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>, s: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
         for (idx, (name, value)) in pairs.enumerate() {
             if idx > 0 {
                 s.try_extend_from_slice(b"; ")?;
@@ -247,17 +244,24 @@ where
             s.try_extend_from_slice(value)?;
         }
         Ok(())
-    };
+    }
     if !out.claim_is_zero_fill()
         && let Some(dst) = out.try_claim_slice(total)
     {
-        let _ = write_all(&mut crate::SliceSink::new(dst));
+        let _ = emit_pairs(pairs, &mut crate::SliceSink::new(dst));
         return Ok(total);
     }
     if out.is_unbounded() {
         out.reserve(total);
     }
-    write_atomic(out, |s| write_all(&mut crate::sink::DynSinkRef(s)))
+    write_atomic(out, |s| emit_pairs(pairs, s))
+}
+#[inline]
+fn write_cookie_pairs_to_sink<'a, S: ByteSink + ?Sized, I>(total: usize, mut pairs: I, out: &mut S) -> Result<usize, SinkOverflow>
+where
+    I: Iterator<Item = (&'a [u8], &'a [u8])>,
+{
+    write_cookie_pairs_dyn(total, &mut pairs, &mut crate::sink::DynSinkRef(out))
 }
 #[inline(never)]
 fn validate_cookie_pairs_len(pairs: &[(&[u8], &[u8])]) -> Result<usize, CookieError> {

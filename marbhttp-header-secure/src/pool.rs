@@ -516,6 +516,7 @@ struct IdleEntry<T> {
 struct MuxEntry<T> {
     key: PoolKey,
     bucket_slot: u32,
+    bucket_heap_pos: usize,
     conn: T,
     active_streams: usize,
     max_streams: usize,
@@ -543,11 +544,22 @@ impl<T> MuxEntry<T> {
             self.key.origin() == origin || self.coalesced_origins.contains(origin)
         }
     }
+    #[inline(always)]
+    fn heap_key(&self, id: MuxConnId, bucket_origin: &OriginKey) -> (bool, usize, u64) {
+        let unavailable = self.state != MuxConnState::Active || self.active_streams >= self.max_streams || !self.is_authoritative_for(bucket_origin);
+        (unavailable, self.active_streams, id.0)
+    }
 }
 
 #[inline(always)]
 fn mux_idle_link<T>(mux_conns: &mut IntMap<MuxEntry<T>>, id: u64) -> Option<&mut IntrusiveLink<u64>> {
     mux_conns.get_mut(id).map(|e| &mut e.idle_link)
+}
+
+#[derive(Debug)]
+struct CoalesceBucket {
+    origin: OriginKey,
+    ids: Vec<MuxConnId>,
 }
 
 #[derive(Debug)]
@@ -558,21 +570,21 @@ struct OriginBucket<T> {
     pending_mux_dials: usize,
     dial_in_flight: bool,
     in_flight_dial_waiters: usize,
-    mux_ids: BTreeSet<MuxConnId>,
+    mux_heap: Vec<MuxConnId>,
 }
 
 impl<T> OriginBucket<T> {
     #[inline]
     fn new(key: PoolKey) -> Self {
-        Self { key, idle: VecDeque::new(), active: 0, pending_mux_dials: 0, dial_in_flight: false, in_flight_dial_waiters: 0, mux_ids: BTreeSet::new() }
+        Self { key, idle: VecDeque::new(), active: 0, pending_mux_dials: 0, dial_in_flight: false, in_flight_dial_waiters: 0, mux_heap: Vec::new() }
     }
     #[inline]
     fn is_empty(&self) -> bool {
-        self.active == 0 && self.pending_mux_dials == 0 && !self.dial_in_flight && self.in_flight_dial_waiters == 0 && self.idle.is_empty() && self.mux_ids.is_empty()
+        self.active == 0 && self.pending_mux_dials == 0 && !self.dial_in_flight && self.in_flight_dial_waiters == 0 && self.idle.is_empty() && self.mux_heap.is_empty()
     }
     #[inline]
     fn total_active_slots(&self) -> usize {
-        self.active.saturating_add(self.pending_mux_dials).saturating_add(self.mux_ids.len())
+        self.active.saturating_add(self.pending_mux_dials).saturating_add(self.mux_heap.len())
     }
 }
 
@@ -608,7 +620,9 @@ pub struct ConnectionPool<T> {
     idle_index: BTreeMap<(u64, u64), u32>,
     mux_conns: IntMap<MuxEntry<T>>,
     mux_idle: IntrusiveList<u64>,
-    coalesce_index: BTreeMap<OriginKey, BTreeSet<MuxConnId>>,
+    coalesce_index: KeyValTable<u32>,
+    coalesce_buckets: Vec<Option<CoalesceBucket>>,
+    free_coalesce: Vec<u32>,
     total_coalesced_entries: usize,
     total_idle: usize,
     total_active: usize,
@@ -640,7 +654,9 @@ impl<T> ConnectionPool<T> {
             idle_index: BTreeMap::new(),
             mux_conns: IntMap::new(),
             mux_idle: IntrusiveList::EMPTY,
-            coalesce_index: BTreeMap::new(),
+            coalesce_index: KeyValTable::new(),
+            coalesce_buckets: Vec::new(),
+            free_coalesce: Vec::new(),
             total_coalesced_entries: 0,
             total_idle: 0,
             total_active: 0,
@@ -874,7 +890,8 @@ impl<T> ConnectionPool<T> {
     pub fn release_key_ref(&mut self, key: PoolKeyRef<'_>, conn: T, now_secs: u64) -> Option<T> {
         let can_pool = !(self.draining || self.config.max_idle_per_origin == 0 || self.config.max_total_idle == 0 || self.config.idle_timeout_secs == 0);
         let mut evicted = None;
-        if let Some((_, slot)) = self.find_bucket_slot(key)
+        let mut found_slot = self.find_bucket_slot(key).map(|(_, s)| s);
+        if let Some(slot) = found_slot
             && let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut)
         {
             if bucket.active > 0 {
@@ -896,16 +913,25 @@ impl<T> ConnectionPool<T> {
         } else if !can_pool {
             return Some(conn);
         }
-        if self.total_idle >= self.config.max_total_idle
-            && let Some(global_old) = self.evict_globally_oldest_idle()
-            && evicted.is_none()
-        {
-            evicted = Some(global_old);
+        if self.total_idle >= self.config.max_total_idle {
+            if let Some(global_old) = self.evict_globally_oldest_idle()
+                && evicted.is_none()
+            {
+                evicted = Some(global_old);
+            }
+            if let Some(s) = found_slot
+                && !self.buckets.get(s as usize).and_then(Option::as_ref).is_some_and(|b| pool_key_ref_eq(b.key.as_ref_key(), key))
+            {
+                found_slot = None;
+            }
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let entry = IdleEntry { conn, idle_since: now_secs, seq };
-        let slot = if let Some((_, slot)) = self.find_bucket_slot(key) { slot } else { self.insert_new_bucket(key.to_owned_key()) };
+        let slot = match found_slot {
+            Some(s) => s,
+            None => self.insert_new_bucket(key.to_owned_key()),
+        };
         if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
             bucket.idle.push_back(entry);
         }
@@ -1145,7 +1171,136 @@ impl<T> ConnectionPool<T> {
         }
     }
 
-    fn pick_least_loaded_mux(&self, ids: &BTreeSet<MuxConnId>, origin: &OriginKey, mut filter: impl FnMut(&MuxEntry<T>) -> bool) -> Option<MuxConnId> {
+    #[inline]
+    fn find_coalesce_slot(&self, origin: OriginKeyRef<'_>) -> Option<(usize, u32)> {
+        if self.coalesce_index.len() == 0 {
+            return None;
+        }
+        let h = hash_origin_ref(origin, self.coalesce_index.seed());
+        let buckets = &self.coalesce_buckets;
+        let bucket = self.coalesce_index.find_by(h, |&slot| buckets.get(slot as usize).and_then(Option::as_ref).is_some_and(|b| b.origin.as_ref_key() == origin))?;
+        Some((bucket, self.coalesce_index.vals[bucket]))
+    }
+
+    fn insert_coalesce_id(&mut self, origin: OriginKey, id: MuxConnId) {
+        if let Some((_, slot)) = self.find_coalesce_slot(origin.as_ref_key()) {
+            if let Some(cb) = self.coalesce_buckets.get_mut(slot as usize).and_then(Option::as_mut)
+                && !cb.ids.contains(&id)
+            {
+                cb.ids.push(id);
+            }
+            return;
+        }
+        let oref = origin.as_ref_key();
+        let seed = self.coalesce_index.ensure_seed();
+        let h = hash_origin_ref(oref, seed);
+        let cb = CoalesceBucket { origin, ids: alloc::vec![id] };
+        let slot = if let Some(free) = self.free_coalesce.pop() {
+            if let Some(cell) = self.coalesce_buckets.get_mut(free as usize) {
+                *cell = Some(cb);
+            }
+            free
+        } else {
+            let idx = self.coalesce_buckets.len() as u32;
+            self.coalesce_buckets.push(Some(cb));
+            idx
+        };
+        let _ = self.coalesce_index.insert_new_fill(h, slot, u32::MAX);
+    }
+
+    fn remove_coalesce_id(&mut self, origin: &OriginKey, id: MuxConnId) {
+        let Some((bucket_idx, slot)) = self.find_coalesce_slot(origin.as_ref_key()) else {
+            return;
+        };
+        let mut empty = false;
+        if let Some(cb) = self.coalesce_buckets.get_mut(slot as usize).and_then(Option::as_mut) {
+            if let Some(pos) = cb.ids.iter().position(|&x| x == id) {
+                cb.ids.swap_remove(pos);
+            }
+            empty = cb.ids.is_empty();
+        }
+        if empty {
+            self.coalesce_index.delete_at_copy(bucket_idx);
+            if let Some(cell) = self.coalesce_buckets.get_mut(slot as usize) {
+                *cell = None;
+            }
+            self.free_coalesce.push(slot);
+        }
+    }
+
+    #[inline]
+    fn mux_heap_key(mux_conns: &IntMap<MuxEntry<T>>, id: MuxConnId, bucket_origin: &OriginKey) -> (bool, usize, u64) {
+        mux_conns.get(id.0).map_or((true, usize::MAX, id.0), |e| e.heap_key(id, bucket_origin))
+    }
+
+    fn heap_sift_up(heap: &mut [MuxConnId], mux_conns: &mut IntMap<MuxEntry<T>>, bucket_origin: &OriginKey, mut pos: usize) {
+        while pos > 0 {
+            let parent = (pos - 1) >> 1;
+            let (cid, pid) = (heap[pos], heap[parent]);
+            if Self::mux_heap_key(mux_conns, cid, bucket_origin) < Self::mux_heap_key(mux_conns, pid, bucket_origin) {
+                heap.swap(pos, parent);
+                if let Some(e) = mux_conns.get_mut(cid.0) {
+                    e.bucket_heap_pos = parent;
+                }
+                if let Some(e) = mux_conns.get_mut(pid.0) {
+                    e.bucket_heap_pos = pos;
+                }
+                pos = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn heap_sift_down(heap: &mut [MuxConnId], mux_conns: &mut IntMap<MuxEntry<T>>, bucket_origin: &OriginKey, mut pos: usize) {
+        let len = heap.len();
+        loop {
+            let left = (pos << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut best = left;
+            if right < len && Self::mux_heap_key(mux_conns, heap[right], bucket_origin) < Self::mux_heap_key(mux_conns, heap[left], bucket_origin) {
+                best = right;
+            }
+            let (cid, bid) = (heap[pos], heap[best]);
+            if Self::mux_heap_key(mux_conns, bid, bucket_origin) < Self::mux_heap_key(mux_conns, cid, bucket_origin) {
+                heap.swap(pos, best);
+                if let Some(e) = mux_conns.get_mut(bid.0) {
+                    e.bucket_heap_pos = pos;
+                }
+                if let Some(e) = mux_conns.get_mut(cid.0) {
+                    e.bucket_heap_pos = best;
+                }
+                pos = best;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn reheap_mux_at(&mut self, id: MuxConnId, bucket_slot: u32, pos: usize) {
+        let Some(bucket) = self.buckets.get_mut(bucket_slot as usize).and_then(Option::as_mut) else {
+            return;
+        };
+        if bucket.mux_heap.len() <= 1 || pos >= bucket.mux_heap.len() || bucket.mux_heap[pos] != id {
+            return;
+        }
+        Self::heap_sift_up(&mut bucket.mux_heap, &mut self.mux_conns, bucket.key.origin(), pos);
+        let new_pos = self.mux_conns.get(id.0).map_or(pos, |e| e.bucket_heap_pos);
+        Self::heap_sift_down(&mut bucket.mux_heap, &mut self.mux_conns, bucket.key.origin(), new_pos);
+    }
+
+    fn reheap_mux(&mut self, id: MuxConnId) {
+        let Some((bucket_slot, pos)) = self.mux_conns.get(id.0).map(|e| (e.bucket_slot, e.bucket_heap_pos)) else {
+            return;
+        };
+        self.reheap_mux_at(id, bucket_slot, pos);
+    }
+
+    fn pick_least_loaded_mux(&self, ids: &[MuxConnId], origin: &OriginKey, mut filter: impl FnMut(&MuxEntry<T>) -> bool) -> Option<MuxConnId> {
         let mut best: Option<(MuxConnId, usize)> = None;
         for &id in ids {
             if let Some(entry) = self.mux_conns.get(id.0)
@@ -1153,7 +1308,7 @@ impl<T> ConnectionPool<T> {
                 && entry.active_streams < entry.max_streams
                 && entry.is_authoritative_for(origin)
                 && filter(entry)
-                && best.is_none_or(|(_, load)| entry.active_streams < load)
+                && best.is_none_or(|(bid, load)| entry.active_streams < load || (entry.active_streams == load && id.0 < bid.0))
             {
                 best = Some((id, entry.active_streams));
             }
@@ -1161,9 +1316,18 @@ impl<T> ConnectionPool<T> {
         best.map(|(id, _)| id)
     }
 
+    #[inline]
+    fn select_mux_in_slot(&self, slot: u32, origin: &OriginKey) -> Option<MuxConnId> {
+        let bucket = self.buckets.get(slot as usize)?.as_ref()?;
+        let &id = bucket.mux_heap.first()?;
+        let entry = self.mux_conns.get(id.0)?;
+        (entry.state == MuxConnState::Active && entry.active_streams < entry.max_streams && entry.is_authoritative_for(origin)).then_some(id)
+    }
+
+    #[inline]
     fn select_mux_in_bucket(&self, key: &PoolKey) -> Option<MuxConnId> {
-        let bucket = self.get_bucket(key.as_ref_key())?;
-        self.pick_least_loaded_mux(&bucket.mux_ids, key.origin(), |_| true)
+        let (_, slot) = self.find_bucket_slot(key.as_ref_key())?;
+        self.select_mux_in_slot(slot, key.origin())
     }
 
     /// Finds an existing non-draining HTTPS multiplexed connection with available stream capacity that
@@ -1174,14 +1338,15 @@ impl<T> ConnectionPool<T> {
         if key.origin().scheme() != b"https" {
             return None;
         }
-        let candidates = self.coalesce_index.get(key.origin())?;
+        let (_, slot) = self.find_coalesce_slot(key.origin().as_ref_key())?;
+        let candidates = &self.coalesce_buckets.get(slot as usize)?.as_ref()?.ids;
         self.pick_least_loaded_mux(candidates, key.origin(), |entry| {
             entry.key.origin().scheme() == key.origin().scheme() && entry.key.tls_context_id == key.tls_context_id && entry.key.proxy == key.proxy && key.alpn().is_none_or(|req_alpn| entry.key.alpn() == Some(req_alpn))
         })
     }
 
     fn checkout_mux_stream_by_id(&mut self, id: MuxConnId, now_secs: u64) -> Option<(usize, usize)> {
-        let was_idle = {
+        let (was_idle, active_streams, max_streams, bucket_slot, heap_pos) = {
             let entry = self.mux_conns.get_mut(id.0)?;
             if entry.state != MuxConnState::Active || entry.active_streams >= entry.max_streams {
                 return None;
@@ -1190,19 +1355,20 @@ impl<T> ConnectionPool<T> {
             entry.active_streams += 1;
             entry.idle_since = now_secs;
             self.total_active_streams += 1;
-            idle
+            (idle, entry.active_streams, entry.max_streams, entry.bucket_slot, entry.bucket_heap_pos)
         };
         if was_idle {
             self.unlink_mux_idle(id);
         }
-        self.mux_conns.get(id.0).map(|e| (e.active_streams, e.max_streams))
+        self.reheap_mux_at(id, bucket_slot, heap_pos);
+        Some((active_streams, max_streams))
     }
 
-    fn reserve_mux_dial(&mut self, key: &PoolKey) -> Result<(), PoolError> {
+    fn reserve_mux_dial_slot(&mut self, key: &PoolKey, found_slot: Option<u32>) -> Result<(), PoolError> {
         if self.config.max_active_per_origin == 0 || self.config.max_total_mux == 0 {
             return Err(PoolError::OriginLimitReached);
         }
-        if let Some((_, slot)) = self.find_bucket_slot(key.as_ref_key())
+        if let Some(slot) = found_slot
             && let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut)
         {
             if bucket.total_active_slots() >= self.config.max_active_per_origin {
@@ -1219,18 +1385,25 @@ impl<T> ConnectionPool<T> {
         Ok(())
     }
 
+    fn reserve_mux_dial(&mut self, key: &PoolKey) -> Result<(), PoolError> {
+        let slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
+        self.reserve_mux_dial_slot(key, slot)
+    }
+
     /// Acquires a concurrent stream slot on an existing non-draining multiplexed connection for `key`,
     /// or reserves a pending dial slot ([`MuxAcquireOutcome::NeedNew`]) if no connection has free capacity.
     pub fn acquire_mux_stream(&mut self, key: &PoolKey, now_secs: u64) -> Result<MuxAcquireOutcome, PoolError> {
         if self.draining {
             return Err(PoolError::Draining);
         }
-        if let Some(id) = self.select_mux_in_bucket(key)
+        let slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
+        if let Some(s) = slot
+            && let Some(id) = self.select_mux_in_slot(s, key.origin())
             && let Some((active_streams, max_streams)) = self.checkout_mux_stream_by_id(id, now_secs)
         {
             return Ok(MuxAcquireOutcome::Reused { id, active_streams, max_streams });
         }
-        self.reserve_mux_dial(key)?;
+        self.reserve_mux_dial_slot(key, slot)?;
         Ok(MuxAcquireOutcome::NeedNew)
     }
 
@@ -1258,12 +1431,13 @@ impl<T> ConnectionPool<T> {
             self.discard_mux_dial(key);
             return Err(conn);
         }
-        let has_pending_dial = self.get_bucket(key.as_ref_key()).is_some_and(|b| b.pending_mux_dials > 0);
-        if !has_pending_dial {
-            let at_origin_limit = self.config.max_active_per_origin == 0 || self.get_bucket(key.as_ref_key()).is_some_and(|b| b.total_active_slots() >= self.config.max_active_per_origin);
-            if at_origin_limit {
-                return Err(conn);
-            }
+        let mut found_slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
+        let (has_pending_dial, at_origin_limit) = match found_slot.and_then(|s| self.buckets.get(s as usize)?.as_ref()) {
+            Some(b) => (b.pending_mux_dials > 0, self.config.max_active_per_origin == 0 || b.total_active_slots() >= self.config.max_active_per_origin),
+            None => (false, self.config.max_active_per_origin == 0),
+        };
+        if !has_pending_dial && at_origin_limit {
+            return Err(conn);
         }
         let mut evicted_idle = None;
         if self.mux_conns.len() >= self.config.max_total_mux {
@@ -1272,28 +1446,36 @@ impl<T> ConnectionPool<T> {
                 self.discard_mux_dial(key);
                 return Err(conn);
             }
+            if let Some(s) = found_slot
+                && !self.buckets.get(s as usize).and_then(Option::as_ref).is_some_and(|b| pool_key_ref_eq(b.key.as_ref_key(), key.as_ref_key()))
+            {
+                found_slot = None;
+            }
         }
         let id = MuxConnId(self.next_mux_id);
         self.next_mux_id = self.next_mux_id.wrapping_add(1).max(1);
-        let bucket_slot = if let Some((_, slot)) = self.find_bucket_slot(key.as_ref_key()) {
+        let (bucket_slot, heap_pos) = if let Some(slot) = found_slot {
+            let mut pos = 0usize;
             if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
                 if bucket.pending_mux_dials > 0 {
                     bucket.pending_mux_dials -= 1;
                     self.total_pending_mux_dials = self.total_pending_mux_dials.saturating_sub(1);
                 }
-                bucket.mux_ids.insert(id);
+                pos = bucket.mux_heap.len();
+                bucket.mux_heap.push(id);
             }
-            slot
+            (slot, pos)
         } else {
             let slot = self.insert_new_bucket(key.clone());
             if let Some(bucket) = self.buckets.get_mut(slot as usize).and_then(Option::as_mut) {
-                bucket.mux_ids.insert(id);
+                bucket.mux_heap.push(id);
             }
-            slot
+            (slot, 0)
         };
         let entry = MuxEntry {
             key: key.clone(),
             bucket_slot,
+            bucket_heap_pos: heap_pos,
             conn,
             active_streams: initial_streams,
             max_streams,
@@ -1305,6 +1487,9 @@ impl<T> ConnectionPool<T> {
             coalesced_origins: BTreeSet::new(),
         };
         self.mux_conns.insert(id.0, entry);
+        if heap_pos > 0 {
+            self.reheap_mux_at(id, bucket_slot, heap_pos);
+        }
         self.total_active_streams = self.total_active_streams.saturating_add(initial_streams);
         if initial_streams == 0 {
             self.link_mux_idle_tail(id);
@@ -1369,6 +1554,7 @@ impl<T> ConnectionPool<T> {
     pub fn update_mux_max_streams(&mut self, id: MuxConnId, max_streams: usize) -> bool {
         if let Some(entry) = self.mux_conns.get_mut(id.0) {
             entry.max_streams = max_streams;
+            self.reheap_mux(id);
             true
         } else {
             false
@@ -1380,7 +1566,7 @@ impl<T> ConnectionPool<T> {
     /// If `id` is in [`MuxConnState::Draining`] (due to `GOAWAY` or pool drain) and its final
     /// active stream just finished, the connection is removed and returned as [`MuxReleaseOutcome::Drained`].
     pub fn release_mux_stream(&mut self, id: MuxConnId, now_secs: u64) -> MuxReleaseOutcome<T> {
-        let (should_drain_remove, became_idle) = {
+        let (should_drain_remove, became_idle, active_streams, bucket_slot, heap_pos) = {
             let Some(entry) = self.mux_conns.get_mut(id.0) else {
                 return MuxReleaseOutcome::Unknown;
             };
@@ -1392,7 +1578,7 @@ impl<T> ConnectionPool<T> {
             if now_idle {
                 entry.idle_since = now_secs;
             }
-            (entry.state == MuxConnState::Draining && now_idle, now_idle && entry.state == MuxConnState::Active)
+            (entry.state == MuxConnState::Draining && now_idle, now_idle && entry.state == MuxConnState::Active, entry.active_streams, entry.bucket_slot, entry.bucket_heap_pos)
         };
         if should_drain_remove && let Some(conn) = self.remove_mux_conn(id) {
             return MuxReleaseOutcome::Drained(conn);
@@ -1400,7 +1586,7 @@ impl<T> ConnectionPool<T> {
         if became_idle {
             self.link_mux_idle_tail(id);
         }
-        let active_streams = self.mux_conns.get(id.0).map_or(0, |e| e.active_streams);
+        self.reheap_mux_at(id, bucket_slot, heap_pos);
         MuxReleaseOutcome::StillActive { active_streams }
     }
 
@@ -1422,6 +1608,7 @@ impl<T> ConnectionPool<T> {
         if remove_now {
             self.remove_mux_conn(id)
         } else {
+            self.reheap_mux(id);
             None
         }
     }
@@ -1437,17 +1624,22 @@ impl<T> ConnectionPool<T> {
         }
         self.total_coalesced_entries = self.total_coalesced_entries.saturating_sub(entry.coalesced_origins.len());
         for origin in &entry.coalesced_origins {
-            let mut remove_origin = false;
-            if let Some(set) = self.coalesce_index.get_mut(origin) {
-                set.remove(&id);
-                remove_origin = set.is_empty();
-            }
-            if remove_origin {
-                self.coalesce_index.remove(origin);
-            }
+            self.remove_coalesce_id(origin, id);
         }
         if let Some(bucket) = self.buckets.get_mut(entry.bucket_slot as usize).and_then(Option::as_mut) {
-            bucket.mux_ids.remove(&id);
+            let pos = entry.bucket_heap_pos;
+            if pos < bucket.mux_heap.len() && bucket.mux_heap[pos] == id {
+                bucket.mux_heap.swap_remove(pos);
+                if pos < bucket.mux_heap.len() {
+                    let moved_id = bucket.mux_heap[pos];
+                    if let Some(me) = self.mux_conns.get_mut(moved_id.0) {
+                        me.bucket_heap_pos = pos;
+                    }
+                    Self::heap_sift_up(&mut bucket.mux_heap, &mut self.mux_conns, bucket.key.origin(), pos);
+                    let new_pos = self.mux_conns.get(moved_id.0).map_or(pos, |e| e.bucket_heap_pos);
+                    Self::heap_sift_down(&mut bucket.mux_heap, &mut self.mux_conns, bucket.key.origin(), new_pos);
+                }
+            }
         }
         self.prune_slot_if_empty(entry.bucket_slot);
         Some(entry.conn)
@@ -1473,15 +1665,20 @@ impl<T> ConnectionPool<T> {
         }
         let max_per_conn = self.config.max_coalesced_origins_per_conn;
         let max_total = self.config.max_total_coalesced_origins;
+        let mut to_index = Vec::new();
         for origin in origins {
             if entry.coalesced_origins.len() >= max_per_conn || self.total_coalesced_entries >= max_total {
                 break;
             }
             if origin.scheme() == b"https" && entry.coalesced_origins.insert(origin.clone()) {
-                self.coalesce_index.entry(origin.clone()).or_default().insert(id);
+                to_index.push(origin.clone());
                 self.total_coalesced_entries += 1;
             }
         }
+        for origin in to_index {
+            self.insert_coalesce_id(origin, id);
+        }
+        self.reheap_mux(id);
         true
     }
 
@@ -1519,9 +1716,11 @@ impl<T> ConnectionPool<T> {
         let max_total = self.config.max_total_coalesced_origins;
         let mut remaining = max_per_conn.saturating_sub(entry.coalesced_origins.len()).min(max_total.saturating_sub(self.total_coalesced_entries));
         if remaining == 0 {
+            self.reheap_mux(id);
             return Ok(0);
         }
         let mut added = 0usize;
+        let mut to_index = Vec::new();
         for item in OriginPayloadIter::new(origin_frame_payload) {
             let Ok(raw) = item else {
                 break;
@@ -1534,7 +1733,7 @@ impl<T> ConnectionPool<T> {
             }
             let owned = origin_ref.to_owned_key();
             if entry.coalesced_origins.insert(owned.clone()) {
-                self.coalesce_index.entry(owned).or_default().insert(id);
+                to_index.push(owned);
                 self.total_coalesced_entries += 1;
                 added += 1;
                 remaining -= 1;
@@ -1543,6 +1742,10 @@ impl<T> ConnectionPool<T> {
                 }
             }
         }
+        for origin in to_index {
+            self.insert_coalesce_id(origin, id);
+        }
+        self.reheap_mux(id);
         Ok(added)
     }
 

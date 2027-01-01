@@ -503,7 +503,9 @@ impl Sha384 {
 // ============================================================================
 
 const MASK51: u64 = (1u64 << 51) - 1;
-// 4 * p in 5x51-bit limbs: prevents underflow when subtracting limbs < 2^52.
+// 2 * p and 4 * p in 5x51-bit limbs: prevent underflow without per-op carry propagation.
+const TWO_P0: u64 = 2 * ((1u64 << 51) - 19);
+const TWO_PN: u64 = 2 * ((1u64 << 51) - 1);
 const FOUR_P0: u64 = 4 * ((1u64 << 51) - 19);
 const FOUR_PN: u64 = 4 * ((1u64 << 51) - 1);
 /// Element of GF(2^255 - 19) in 5 radix-2^51 limbs.
@@ -512,7 +514,6 @@ struct Fe([u64; 5]);
 impl Fe {
     const ZERO: Self = Self([0; 5]);
     const ONE: Self = Self([1, 0, 0, 0, 0]);
-    const TWO: Self = Self([2, 0, 0, 0, 0]);
     /// Edwards curve constant `d = -121665 / 121666 mod p`.
     const D: Self = Self([929_955_233_495_203, 466_365_720_129_213, 1_662_059_464_998_953, 2_033_849_074_728_123, 1_442_794_654_840_575]);
     /// `2 * d mod p`.
@@ -531,8 +532,8 @@ impl Fe {
         h[4] &= MASK51;
         Self(h)
     }
-    #[inline]
-    fn reduce_u128([mut t0, mut t1, mut t2, mut t3, mut t4]: [u128; 5]) -> Self {
+    #[inline(always)]
+    const fn reduce_u128([mut t0, mut t1, mut t2, mut t3, mut t4]: [u128; 5]) -> Self {
         let mut r0 = (t0 as u64) & MASK51;
         t1 += t0 >> 51;
         let mut r1 = (t1 as u64) & MASK51;
@@ -547,20 +548,24 @@ impl Fe {
         r1 += (t0 >> 51) as u64;
         Self([r0, r1, r2, r3, r4])
     }
-    #[inline]
+    #[inline(always)]
     const fn add(self, rhs: Self) -> Self {
-        Self::carry([self.0[0] + rhs.0[0], self.0[1] + rhs.0[1], self.0[2] + rhs.0[2], self.0[3] + rhs.0[3], self.0[4] + rhs.0[4]])
+        Self([self.0[0] + rhs.0[0], self.0[1] + rhs.0[1], self.0[2] + rhs.0[2], self.0[3] + rhs.0[3], self.0[4] + rhs.0[4]])
     }
-    #[inline]
+    #[inline(always)]
+    const fn sub2(self, rhs: Self) -> Self {
+        Self([self.0[0] + TWO_P0 - rhs.0[0], self.0[1] + TWO_PN - rhs.0[1], self.0[2] + TWO_PN - rhs.0[2], self.0[3] + TWO_PN - rhs.0[3], self.0[4] + TWO_PN - rhs.0[4]])
+    }
+    #[inline(always)]
     const fn sub(self, rhs: Self) -> Self {
-        Self::carry([self.0[0] + FOUR_P0 - rhs.0[0], self.0[1] + FOUR_PN - rhs.0[1], self.0[2] + FOUR_PN - rhs.0[2], self.0[3] + FOUR_PN - rhs.0[3], self.0[4] + FOUR_PN - rhs.0[4]])
+        Self([self.0[0] + FOUR_P0 - rhs.0[0], self.0[1] + FOUR_PN - rhs.0[1], self.0[2] + FOUR_PN - rhs.0[2], self.0[3] + FOUR_PN - rhs.0[3], self.0[4] + FOUR_PN - rhs.0[4]])
     }
-    #[inline]
+    #[inline(always)]
     const fn neg(self) -> Self {
-        Self::ZERO.sub(self)
+        Self::ZERO.sub2(self)
     }
     #[inline]
-    fn mul(self, rhs: Self) -> Self {
+    const fn mul(self, rhs: Self) -> Self {
         let [a0, a1, a2, a3, a4] = [self.0[0] as u128, self.0[1] as u128, self.0[2] as u128, self.0[3] as u128, self.0[4] as u128];
         let [b0, b1, b2, b3, b4] = [rhs.0[0] as u128, rhs.0[1] as u128, rhs.0[2] as u128, rhs.0[3] as u128, rhs.0[4] as u128];
         let [b1_19, b2_19, b3_19, b4_19] = [b1 * 19, b2 * 19, b3 * 19, b4 * 19];
@@ -573,13 +578,13 @@ impl Fe {
         ])
     }
     #[inline]
-    fn sq(self) -> Self {
+    const fn sq(self) -> Self {
         let [a0, a1, a2, a3, a4] = [self.0[0] as u128, self.0[1] as u128, self.0[2] as u128, self.0[3] as u128, self.0[4] as u128];
         let [a0_2, a1_2, a3_19, a4_19] = [a0 * 2, a1 * 2, a3 * 19, a4 * 19];
         let [a3_38, a4_38] = [a3_19 * 2, a4_19 * 2];
         Self::reduce_u128([a0 * a0 + a1 * a4_38 + a2 * a3_38, a0_2 * a1 + a2 * a4_38 + a3 * a3_19, a0_2 * a2 + a1 * a1 + a3 * a4_38, a0_2 * a3 + a1_2 * a2 + a4 * a4_19, a0_2 * a4 + a1_2 * a3 + a2 * a2])
     }
-    fn sq_n(mut self, n: usize) -> Self {
+    const fn sq_n(mut self, n: usize) -> Self {
         let mut i = 0usize;
         while i < n {
             self = self.sq();
@@ -588,7 +593,7 @@ impl Fe {
         self
     }
     /// Computes `self^((p - 5) / 8) = self^(2^252 - 3)`.
-    fn pow22523(self) -> Self {
+    const fn pow22523(self) -> Self {
         let t0 = self.sq(); // 2
         let t1 = t0.sq_n(2); // 8
         let t2 = self.mul(t1); // 9
@@ -605,7 +610,7 @@ impl Fe {
         t12.sq_n(2).mul(self) // 2^252 - 3
     }
     /// Computes `self^(p - 2) = self^(-1) mod p` (returns 0 for 0).
-    fn invert(self) -> Self {
+    const fn invert(self) -> Self {
         // p - 2 = 2^255 - 21 = 8 * (2^252 - 3) + 3.
         let p2523 = self.pow22523();
         let x3 = self.sq().mul(self);
@@ -647,10 +652,32 @@ impl Fe {
         }
         Some((Self([h0, h1, h2, h3, h4]), sign))
     }
-    #[inline]
+    #[inline(always)]
     const fn ct_select(a: Self, b: Self, choice: u64) -> Self {
         let mask = 0u64.wrapping_sub(choice & 1);
         Self([a.0[0] ^ (mask & (a.0[0] ^ b.0[0])), a.0[1] ^ (mask & (a.0[1] ^ b.0[1])), a.0[2] ^ (mask & (a.0[2] ^ b.0[2])), a.0[3] ^ (mask & (a.0[3] ^ b.0[3])), a.0[4] ^ (mask & (a.0[4] ^ b.0[4]))])
+    }
+}
+/// Precomputed affine Niels representation `(y + x, y - x, 2 * d * x * y)` for 7M mixed addition.
+#[derive(Clone, Copy)]
+struct NielsPoint {
+    y_plus_x: Fe,
+    y_minus_x: Fe,
+    xy2d: Fe,
+}
+impl NielsPoint {
+    const IDENTITY: Self = Self { y_plus_x: Fe::ONE, y_minus_x: Fe::ONE, xy2d: Fe::ZERO };
+    #[inline(always)]
+    const fn from_affine(x: Fe, y: Fe) -> Self {
+        Self { y_plus_x: y.add(x), y_minus_x: y.sub2(x), xy2d: x.mul(y).mul(Fe::D2) }
+    }
+    #[inline(always)]
+    const fn neg(self) -> Self {
+        Self { y_plus_x: self.y_minus_x, y_minus_x: self.y_plus_x, xy2d: self.xy2d.neg() }
+    }
+    #[inline(always)]
+    const fn ct_select(a: Self, b: Self, choice: u64) -> Self {
+        Self { y_plus_x: Fe::ct_select(a.y_plus_x, b.y_plus_x, choice), y_minus_x: Fe::ct_select(a.y_minus_x, b.y_minus_x, choice), xy2d: Fe::ct_select(a.xy2d, b.xy2d, choice) }
     }
 }
 /// Precomputed cached representation `(Y - X, Y + X, 2*Z, 2*d*T)` for fast unified addition.
@@ -662,14 +689,10 @@ struct CachedPoint {
     t2d: Fe,
 }
 impl CachedPoint {
-    const IDENTITY: Self = Self { y_minus_x: Fe::ONE, y_plus_x: Fe::ONE, z2: Fe::TWO, t2d: Fe::ZERO };
+    const IDENTITY: Self = Self { y_minus_x: Fe::ONE, y_plus_x: Fe::ONE, z2: Fe([2, 0, 0, 0, 0]), t2d: Fe::ZERO };
     #[inline]
-    fn from_point(p: Point) -> Self {
+    const fn from_point(p: Point) -> Self {
         Self { y_minus_x: p.y.sub(p.x), y_plus_x: p.y.add(p.x), z2: p.z.add(p.z), t2d: p.t.mul(Fe::D2) }
-    }
-    #[inline]
-    const fn ct_select(a: Self, b: Self, choice: u64) -> Self {
-        Self { y_minus_x: Fe::ct_select(a.y_minus_x, b.y_minus_x, choice), y_plus_x: Fe::ct_select(a.y_plus_x, b.y_plus_x, choice), z2: Fe::ct_select(a.z2, b.z2, choice), t2d: Fe::ct_select(a.t2d, b.t2d, choice) }
     }
 }
 /// Extended twisted Edwards point `(X : Y : Z : T)` with `x = X/Z`, `y = Y/Z`, `x*y = T/Z`.
@@ -680,6 +703,79 @@ struct Point {
     z: Fe,
     t: Fe,
 }
+const fn batch_to_niels<const N: usize>(pts: &[Point; N]) -> [NielsPoint; N] {
+    let mut prods = [Fe::ONE; N];
+    let mut out = [NielsPoint::IDENTITY; N];
+    prods[0] = pts[0].z;
+    let mut i = 1usize;
+    while i < N {
+        prods[i] = prods[i - 1].mul(pts[i].z);
+        i += 1;
+    }
+    let mut inv = prods[N - 1].invert();
+    let mut j = N;
+    while j > 1 {
+        j -= 1;
+        let z_inv = inv.mul(prods[j - 1]);
+        inv = inv.mul(pts[j].z);
+        out[j] = NielsPoint::from_affine(pts[j].x.mul(z_inv), pts[j].y.mul(z_inv));
+    }
+    out[0] = NielsPoint::from_affine(pts[0].x.mul(inv), pts[0].y.mul(inv));
+    out
+}
+const fn build_base_table() -> [[NielsPoint; 8]; 16] {
+    let mut flat = [Point::IDENTITY; 128];
+    let mut base = Point::BASE;
+    let mut p = 0usize;
+    while p < 16 {
+        let base_cached = CachedPoint::from_point(base);
+        let mut cur = base;
+        flat[p * 8] = cur;
+        let mut m = 1usize;
+        while m < 8 {
+            cur = cur.add_cached(base_cached);
+            flat[p * 8 + m] = cur;
+            m += 1;
+        }
+        let mut d = 0usize;
+        while d < 15 {
+            base = base.double_no_t();
+            d += 1;
+        }
+        base = base.double();
+        p += 1;
+    }
+    let niels = batch_to_niels(&flat);
+    let mut table = [[NielsPoint::IDENTITY; 8]; 16];
+    let mut idx = 0usize;
+    while idx < 128 {
+        table[idx >> 3][idx & 7] = niels[idx];
+        idx += 1;
+    }
+    table
+}
+const fn build_base_window_16() -> [NielsPoint; 16] {
+    let mut pts = [Point::IDENTITY; 15];
+    let base_cached = CachedPoint::from_point(Point::BASE);
+    let mut cur = Point::BASE;
+    pts[0] = cur;
+    let mut i = 1usize;
+    while i < 15 {
+        cur = cur.add_cached(base_cached);
+        pts[i] = cur;
+        i += 1;
+    }
+    let niels = batch_to_niels(&pts);
+    let mut out = [NielsPoint::IDENTITY; 16];
+    let mut j = 0usize;
+    while j < 15 {
+        out[j + 1] = niels[j];
+        j += 1;
+    }
+    out
+}
+static BASE_TABLE: [[NielsPoint; 8]; 16] = build_base_table();
+static BASE_WINDOW_16: [NielsPoint; 16] = build_base_window_16();
 impl Point {
     const IDENTITY: Self = Self { x: Fe::ZERO, y: Fe::ONE, z: Fe::ONE, t: Fe::ZERO };
     /// Standard Ed25519 base point `B` (RFC 8032 §5.1).
@@ -691,26 +787,52 @@ impl Point {
     };
     /// Dedicated doubling for `a = -1` twisted Edwards curves (`dbl-2008-hwcd`).
     #[inline]
-    fn double(self) -> Self {
+    const fn double(self) -> Self {
         let a = self.x.sq();
         let b = self.y.sq();
         let c = self.z.sq();
         let c = c.add(c);
-        let g = b.sub(a);
+        let g = b.sub2(a);
         let f = c.sub(g);
         let h = a.add(b);
         let e = self.x.add(self.y).sq().sub(h);
         Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
     }
+    /// Doubling without computing `T` (safe when immediately followed by another doubling).
+    #[inline]
+    const fn double_no_t(self) -> Self {
+        let a = self.x.sq();
+        let b = self.y.sq();
+        let c = self.z.sq();
+        let c = c.add(c);
+        let g = b.sub2(a);
+        let f = c.sub(g);
+        let h = a.add(b);
+        let e = self.x.add(self.y).sq().sub(h);
+        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: Fe::ZERO }
+    }
     /// Complete unified addition with a [`CachedPoint`] (`add-2008-hwcd-3`).
     #[inline]
-    fn add_cached(self, rhs: CachedPoint) -> Self {
-        let a = self.y.sub(self.x).mul(rhs.y_minus_x);
+    const fn add_cached(self, rhs: CachedPoint) -> Self {
+        let a = self.y.sub2(self.x).mul(rhs.y_minus_x);
         let b = self.y.add(self.x).mul(rhs.y_plus_x);
         let c = self.t.mul(rhs.t2d);
         let d = self.z.mul(rhs.z2);
-        let e = b.sub(a);
-        let f = d.sub(c);
+        let e = b.sub2(a);
+        let f = d.sub2(c);
+        let g = d.add(c);
+        let h = b.add(a);
+        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+    }
+    /// Complete mixed addition with an affine [`NielsPoint`] (7M, `Z2 = 1`).
+    #[inline]
+    const fn add_niels(self, rhs: NielsPoint) -> Self {
+        let a = self.y.sub2(self.x).mul(rhs.y_minus_x);
+        let b = self.y.add(self.x).mul(rhs.y_plus_x);
+        let c = self.t.mul(rhs.xy2d);
+        let d = self.z.add(self.z);
+        let e = b.sub2(a);
+        let f = d.sub2(c);
         let g = d.add(c);
         let h = b.add(a);
         Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
@@ -733,48 +855,78 @@ impl Point {
         table
     }
     #[inline]
-    fn ct_lookup_window(table: &[CachedPoint; 16], idx: u8) -> CachedPoint {
-        let mut res = table[0];
-        let mut i = 1usize;
-        while i < 16 {
-            let eq = (((idx ^ (i as u8)) as u64).wrapping_sub(1) >> 63) & 1;
-            res = CachedPoint::ct_select(res, table[i], eq);
+    fn ct_lookup_niels(table: &[NielsPoint; 8], digit: i8) -> NielsPoint {
+        let sign = ((digit >> 7) as u8) & 1;
+        let mask = digit >> 7;
+        let abs = ((digit + mask) ^ mask) as u8;
+        let mut res = NielsPoint::IDENTITY;
+        let mut j = 1u8;
+        while j <= 8 {
+            let eq = (((abs ^ j) as u64).wrapping_sub(1) >> 63) & 1;
+            res = NielsPoint::ct_select(res, table[(j - 1) as usize], eq);
+            j += 1;
+        }
+        NielsPoint::ct_select(res, res.neg(), sign as u64)
+    }
+    /// Constant-time fixed-base scalar multiplication `scalar * B` for `scalar < 2^255`.
+    fn scalar_mul_base(scalar: &[u8; 32]) -> Self {
+        let mut e = [0i8; 64];
+        let mut i = 0usize;
+        while i < 32 {
+            e[2 * i] = (scalar[i] & 0x0f) as i8;
+            e[2 * i + 1] = (scalar[i] >> 4) as i8;
             i += 1;
         }
-        res
-    }
-    /// Constant-time 4-bit fixed-window scalar multiplication `scalar * self`.
-    fn scalar_mul(self, scalar: &[u8; 32]) -> Self {
-        let table = self.build_window_table();
+        let mut carry = 0i8;
+        let mut j = 0usize;
+        while j < 63 {
+            e[j] += carry;
+            carry = (e[j] + 8) >> 4;
+            e[j] -= carry << 4;
+            j += 1;
+        }
+        e[63] += carry;
         let mut acc = Self::IDENTITY;
-        let mut nibble_idx = 64usize;
-        while nibble_idx > 0 {
-            nibble_idx -= 1;
-            if nibble_idx < 63 {
-                acc = acc.double().double().double().double();
+        let mut pass = 4usize;
+        while pass > 0 {
+            pass -= 1;
+            if pass < 3 {
+                acc = acc.double_no_t().double_no_t().double_no_t().double();
             }
-            let nib = (scalar[nibble_idx >> 1] >> ((nibble_idx & 1) << 2)) & 0x0f;
-            acc = acc.add_cached(Self::ct_lookup_window(&table, nib));
+            let mut p = 0usize;
+            while p < 16 {
+                acc = acc.add_niels(Self::ct_lookup_niels(&BASE_TABLE[p], e[4 * p + pass]));
+                p += 1;
+            }
         }
         acc
     }
-    /// Constant-time 4-bit Shamir's trick double scalar multiplication `s1 * p1 + s2 * p2`.
-    fn double_scalar_mul(s1: &[u8; 32], p1: Self, s2: &[u8; 32], p2: Self) -> Self {
-        let t1 = p1.build_window_table();
+    /// Variable-time 4-bit Shamir's trick `s1 * B + s2 * p2` for public verification inputs.
+    fn double_scalar_mul_base(s1: &[u8; 32], s2: &[u8; 32], p2: Self) -> Self {
         let t2 = p2.build_window_table();
         let mut acc = Self::IDENTITY;
+        let mut started = false;
         let mut nibble_idx = 64usize;
         while nibble_idx > 0 {
             nibble_idx -= 1;
-            if nibble_idx < 63 {
-                acc = acc.double().double().double().double();
-            }
             let byte_idx = nibble_idx >> 1;
             let shift = (nibble_idx & 1) << 2;
             let n1 = (s1[byte_idx] >> shift) & 0x0f;
             let n2 = (s2[byte_idx] >> shift) & 0x0f;
-            acc = acc.add_cached(Self::ct_lookup_window(&t1, n1));
-            acc = acc.add_cached(Self::ct_lookup_window(&t2, n2));
+            if !started {
+                if (n1 | n2) == 0 {
+                    continue;
+                }
+                started = true;
+            } else {
+                acc = acc.double_no_t().double_no_t().double_no_t().double();
+            }
+            if n1 != 0 {
+                acc = acc.add_niels(BASE_WINDOW_16[n1 as usize]);
+            }
+            if n2 != 0 {
+                acc = acc.add_cached(t2[n2 as usize]);
+            }
         }
         acc
     }
@@ -790,7 +942,7 @@ impl Point {
     fn from_bytes(bytes: &[u8; 32]) -> Option<Self> {
         let (y, sign) = Fe::from_compressed_y(bytes)?;
         let y2 = y.sq();
-        let u = y2.sub(Fe::ONE);
+        let u = y2.sub2(Fe::ONE);
         let v = Fe::D.mul(y2).add(Fe::ONE);
         // x = u * v^3 * (u * v^7)^((p - 5) / 8)
         let v2 = v.sq();
@@ -802,7 +954,7 @@ impl Point {
         let vx2 = v.mul(x.sq());
         let vx2_bytes = vx2.to_bytes();
         let u_bytes = u.to_bytes();
-        let neg_u_bytes = u.neg().to_bytes();
+        let neg_u_bytes = Fe::ZERO.sub(u).to_bytes();
         if ct_eq(&vx2_bytes, &u_bytes) {
             // x is valid
         } else if ct_eq(&vx2_bytes, &neg_u_bytes) {
@@ -816,7 +968,7 @@ impl Point {
             return None;
         }
         if (x_bytes[0] & 1) != sign {
-            x = x.neg();
+            x = Fe::carry(x.neg().0);
         }
         Some(Self { x, y, z: Fe::ONE, t: x.mul(y) })
     }
@@ -912,17 +1064,17 @@ fn ed25519_expand_seed(seed: &[u8; 32]) -> (crate::auth::ZeroizeBuf<64>, crate::
 /// Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.
 pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
     let (_h, a) = ed25519_expand_seed(seed);
-    Point::BASE.scalar_mul(&a.0).to_bytes()
+    Point::scalar_mul_base(&a.0).to_bytes()
 }
 /// Signs `msg` with a 32-byte RFC 8032 Ed25519 private seed, returning the 64-byte signature `(R || S)`.
 pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
     let (h, a) = ed25519_expand_seed(seed);
-    let pk = Point::BASE.scalar_mul(&a.0).to_bytes();
+    let pk = Point::scalar_mul_base(&a.0).to_bytes();
     let mut r_hash = Sha512::new();
     r_hash.update(&h.0[32..64]);
     r_hash.update(msg);
     let r = crate::auth::ZeroizeBuf(scalar_from_hash64(&crate::auth::ZeroizeBuf(r_hash.finalize()).0));
-    let cap_r = Point::BASE.scalar_mul(&r.0).to_bytes();
+    let cap_r = Point::scalar_mul_base(&r.0).to_bytes();
     let mut k_hash = Sha512::new();
     k_hash.update(&cap_r);
     k_hash.update(&pk);
@@ -937,7 +1089,7 @@ pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
 /// Verifies an RFC 8032 Ed25519 signature over `msg` against `public_key`.
 ///
 /// Enforces canonical scalar `S < L` and canonical point decoding for both
-/// `public_key` and `R`, checking `S * B - k * A == R` in constant time.
+/// `public_key` and `R`, checking `S * B - k * A == R`.
 pub fn ed25519_verify(public_key: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -> bool {
     let mut r_bytes = [0u8; 32];
     let mut s_bytes = [0u8; 32];
@@ -957,7 +1109,7 @@ pub fn ed25519_verify(public_key: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -
     k_hash.update(public_key);
     k_hash.update(msg);
     let k = scalar_from_hash64(&k_hash.finalize());
-    let check = Point::double_scalar_mul(&s_bytes, Point::BASE, &k, a_point.neg());
+    let check = Point::double_scalar_mul_base(&s_bytes, &k, a_point.neg());
     let rx_z = r_point.x.mul(check.z);
     let ry_z = r_point.y.mul(check.z);
     ct_eq(&check.x.to_bytes(), &rx_z.to_bytes()) & ct_eq(&check.y.to_bytes(), &ry_z.to_bytes())

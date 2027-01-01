@@ -352,24 +352,6 @@ impl<'a> Tracestate<'a> {
         for &(k, v) in slice {
             total = total.checked_add(1).and_then(|n| n.checked_add(k.len())).and_then(|n| n.checked_add(v.len())).ok_or(TraceContextError::Overflow)?;
         }
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(total)
-        {
-            let mut pos = 0usize;
-            for (idx, &(k, v)) in slice.iter().enumerate() {
-                if idx > 0 {
-                    dst[pos] = b',';
-                    pos += 1;
-                }
-                dst[pos..pos + k.len()].copy_from_slice(k);
-                pos += k.len();
-                dst[pos] = b'=';
-                pos += 1;
-                dst[pos..pos + v.len()].copy_from_slice(v);
-                pos += v.len();
-            }
-            return Ok(total);
-        }
         self.encode_dyn(total, &mut crate::sink::DynSinkRef(out))
     }
 }

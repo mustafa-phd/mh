@@ -21,7 +21,7 @@ use crate::{
     cors::{parse_origin, Origin},
     doc_err_enum, ensure,
     sfv::{self, BareItem, ListMember, SfvError},
-    sink::{write_atomic, DynSinkRef},
+    sink::{stage_atomic, DynSinkRef},
     uri::{default_port_for_scheme, parse_authority_bytes},
     ByteSink,
 };
@@ -94,12 +94,13 @@ impl From<SfvError> for WtProtocolError {
 #[inline(never)]
 fn encode_wt_available_protocols_dyn(protocols: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, WtProtocolError> {
     ensure!(!protocols.is_empty(), WtProtocolError::InvalidHeaderValue);
-    write_atomic(out, |sink| {
+    let est = protocols.iter().fold(protocols.len().saturating_sub(1).saturating_mul(2), |acc, p| acc.saturating_add(p.len().saturating_add(2)));
+    stage_atomic::<256, _>(out, est, |sink| {
         for (idx, &proto) in protocols.iter().enumerate() {
             if idx > 0 {
                 sink.try_extend_from_slice(b", ")?;
             }
-            sfv::encode_item(BareItem::String(proto), &[], sink).map_err(WtProtocolError::from)?;
+            sfv::write_bare_item(BareItem::String(proto), sink).map_err(WtProtocolError::from)?;
         }
         Ok(())
     })
@@ -297,8 +298,23 @@ pub fn validate_origin_same_origin(origin: Option<&[u8]>, scheme: &[u8], host: &
 /// Validates a required `Origin` header against an iterator of allowed serialized origins.
 pub fn validate_origin_allowlist<'a>(origin: Option<&[u8]>, mut allowed: impl Iterator<Item = &'a [u8]>) -> Result<(), WtProtocolError> {
     let raw_origin = origin.ok_or(WtProtocolError::OriginRejected)?;
-    let (os, oh, op) = parse_origin_tuple(raw_origin)?;
-    let matched = allowed.any(|cand| matches!(parse_origin(cand), Ok(Origin::Tuple { scheme: cs, host: ch, port: cp, .. }) if origins_match_tuple(os, oh, op, cs, ch, cp)));
+    let raw_trimmed = crate::trim_ows(raw_origin);
+    let (os, oh, op) = parse_origin_tuple(raw_trimmed)?;
+    let eff_port = op.or_else(|| default_port_for_scheme(os));
+    let min_prefix = os.len() + 3 + oh.len();
+    let matched = allowed.any(|cand| {
+        if cand == raw_origin || cand == raw_trimmed {
+            return true;
+        }
+        let c = crate::trim_ows(cand);
+        if c.len() < min_prefix || &c[os.len()..os.len() + 3] != b"://" || !c[..os.len()].eq_ignore_ascii_case(os) || !c[os.len() + 3..min_prefix].eq_ignore_ascii_case(oh) {
+            return false;
+        }
+        if c.len() == min_prefix {
+            return eff_port == default_port_for_scheme(os);
+        }
+        matches!(parse_origin(c), Ok(Origin::Tuple { scheme: cs, host: ch, port: cp, .. }) if origins_match_tuple(os, oh, op, cs, ch, cp))
+    });
     ensure!(matched, WtProtocolError::OriginRejected);
     Ok(())
 }

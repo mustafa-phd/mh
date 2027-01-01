@@ -334,13 +334,26 @@ impl<'a> Baggage<'a> {
     /// Returns the last [`BaggageMember`] matching `key` (per W3C Baggage deduplication rules).
     #[inline]
     pub fn get(&self, key: &[u8]) -> Option<BaggageMember<'a>> {
-        let mut found = None;
-        for m in self.iter().flatten() {
-            if m.key == key {
-                found = Some(m);
+        let mut rem = self.raw;
+        while !rem.is_empty() {
+            let (seg, prev) = match rem.iter().rposition(|&b| b == b',') {
+                Some(idx) => (&rem[idx + 1..], &rem[..idx]),
+                None => (rem, b"".as_slice()),
+            };
+            let s = trim_ows(seg);
+            if let (raw_key, Some(after_eq)) = split_byte_swar(s, b'=') {
+                let k = trim_ows(raw_key);
+                if k == key {
+                    let (raw_val, raw_props) = match split_byte_swar(after_eq, b';') {
+                        (v, Some(p)) => (v, p),
+                        (v, None) => (v, b"".as_slice()),
+                    };
+                    return Some(BaggageMember { key: k, value: trim_ows(raw_val), raw_properties: raw_props });
+                }
             }
+            rem = prev;
         }
-        found
+        None
     }
     /// Transactionally encodes this validated `baggage` header into `out`.
     #[inline]

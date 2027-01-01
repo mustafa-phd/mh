@@ -510,6 +510,75 @@ mod vectored {
     const STACK_HEAD_CAP: usize = 1024;
     const STACK_IOVECS: usize = 64;
 
+    #[inline]
+    fn advance_vectored(head: &[u8], body: &[IoSlice<'_>], head_off: &mut usize, body_idx: &mut usize, body_off: &mut usize, mut rem: usize) {
+        if *head_off < head.len() {
+            let avail = head.len() - *head_off;
+            let take = rem.min(avail);
+            *head_off += take;
+            rem -= take;
+        }
+        while rem > 0 && *body_idx < body.len() {
+            let avail = body[*body_idx].len().saturating_sub(*body_off);
+            if rem < avail {
+                *body_off += rem;
+                rem = 0;
+            } else {
+                rem -= avail;
+                *body_idx += 1;
+                *body_off = 0;
+            }
+        }
+        while *body_idx < body.len() && body[*body_idx].is_empty() {
+            *body_idx += 1;
+        }
+    }
+
+    #[inline(never)]
+    fn write_vectored_buf<const N: usize, W: Write + ?Sized>(writer: &mut W, head: &[u8], body: &[IoSlice<'_>], mut head_off: usize, mut body_idx: usize) -> std::io::Result<usize> {
+        let mut body_off = 0usize;
+        let mut total_written = 0usize;
+        let mut iovs: [IoSlice<'_>; N] = [IoSlice::new(&[]); N];
+        loop {
+            let mut count = 0usize;
+            let mut offered = 0usize;
+            if head_off < head.len() {
+                let rem_head = &head[head_off..];
+                iovs[count] = IoSlice::new(rem_head);
+                count += 1;
+                offered = offered.saturating_add(rem_head.len());
+            }
+            let mut bi = body_idx;
+            let mut bo = body_off;
+            while bi < body.len() && count < N {
+                let sl = &body[bi][bo..];
+                if !sl.is_empty() {
+                    iovs[count] = IoSlice::new(sl);
+                    count += 1;
+                    offered = offered.saturating_add(sl.len());
+                }
+                bi += 1;
+                bo = 0;
+            }
+            if count == 0 {
+                return Ok(total_written);
+            }
+            match writer.write_vectored(&iovs[..count]) {
+                Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "failed to write whole vectored HTTP/1.1 frame")),
+                Ok(n) => {
+                    let step = n.min(offered);
+                    total_written = total_written.saturating_add(step);
+                    advance_vectored(head, body, &mut head_off, &mut body_idx, &mut body_off, step);
+                    if head_off >= head.len() && body_idx >= body.len() {
+                        return Ok(total_written);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Writes a pre-serialized HTTP/1.1 `head` paired with zero-copy `body` [`IoSlice`]s to `writer`
     /// using [`Write::write_vectored`], avoiding body copies and heap allocations.
     ///
@@ -529,61 +598,47 @@ mod vectored {
             return Ok(0);
         }
 
-        let mut iovs: [IoSlice<'_>; STACK_IOVECS] = [IoSlice::new(&[]); STACK_IOVECS];
+        let max_slices = usize::from(!head.is_empty()) + (body.len() - body_idx);
+        if max_slices > 2 {
+            return if max_slices <= 8 {
+                write_vectored_buf::<8, W>(writer, head, body, head_off, body_idx)
+            } else if max_slices <= 16 {
+                write_vectored_buf::<16, W>(writer, head, body, head_off, body_idx)
+            } else {
+                write_vectored_buf::<STACK_IOVECS, W>(writer, head, body, head_off, body_idx)
+            };
+        }
 
         loop {
-            let mut count = 0usize;
-            let mut offered = 0usize;
-            if head_off < head.len() {
+            let (res, offered) = if head_off < head.len() {
                 let rem_head = &head[head_off..];
-                iovs[count] = IoSlice::new(rem_head);
-                count += 1;
-                offered = offered.saturating_add(rem_head.len());
-            }
-            let mut bi = body_idx;
-            let mut bo = body_off;
-            while bi < body.len() && count < STACK_IOVECS {
-                let sl = &body[bi][bo..];
-                if !sl.is_empty() {
-                    iovs[count] = IoSlice::new(sl);
-                    count += 1;
-                    offered = offered.saturating_add(sl.len());
+                if body_idx < body.len() {
+                    let rem_body = &body[body_idx][body_off..];
+                    let iovs = [IoSlice::new(rem_head), IoSlice::new(rem_body)];
+                    (writer.write_vectored(&iovs), rem_head.len().saturating_add(rem_body.len()))
+                } else {
+                    let iovs = [IoSlice::new(rem_head)];
+                    (writer.write_vectored(&iovs), rem_head.len())
                 }
-                bi += 1;
-                bo = 0;
-            }
-            if count == 0 {
+            } else if body_idx < body.len() {
+                let rem_b0 = &body[body_idx][body_off..];
+                if body_idx + 1 < body.len() && !body[body_idx + 1].is_empty() {
+                    let rem_b1 = &body[body_idx + 1][..];
+                    let iovs = [IoSlice::new(rem_b0), IoSlice::new(rem_b1)];
+                    (writer.write_vectored(&iovs), rem_b0.len().saturating_add(rem_b1.len()))
+                } else {
+                    let iovs = [IoSlice::new(rem_b0)];
+                    (writer.write_vectored(&iovs), rem_b0.len())
+                }
+            } else {
                 return Ok(total_written);
-            }
-
-            match writer.write_vectored(&iovs[..count]) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(ErrorKind::WriteZero, "failed to write whole vectored HTTP/1.1 frame"));
-                }
+            };
+            match res {
+                Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "failed to write whole vectored HTTP/1.1 frame")),
                 Ok(n) => {
                     let step = n.min(offered);
                     total_written = total_written.saturating_add(step);
-                    let mut rem = step;
-                    if head_off < head.len() {
-                        let avail = head.len() - head_off;
-                        let take = rem.min(avail);
-                        head_off += take;
-                        rem -= take;
-                    }
-                    while rem > 0 && body_idx < body.len() {
-                        let avail = body[body_idx].len().saturating_sub(body_off);
-                        if rem < avail {
-                            body_off += rem;
-                            rem = 0;
-                        } else {
-                            rem -= avail;
-                            body_idx += 1;
-                            body_off = 0;
-                        }
-                    }
-                    while body_idx < body.len() && body[body_idx].is_empty() {
-                        body_idx += 1;
-                    }
+                    advance_vectored(head, body, &mut head_off, &mut body_idx, &mut body_off, step);
                     if head_off >= head.len() && body_idx >= body.len() {
                         return Ok(total_written);
                     }

@@ -712,6 +712,9 @@ impl<'a> NoVarySearch<'a> {
     /// for repeated keys. Fails closed (`false`) if rule or non-ignored query parameter counts
     /// exceed bounded stack limits.
     pub fn queries_equivalent(&self, query_a: &[u8], query_b: &[u8]) -> bool {
+        if matches!(self.params, NoVarySearchParams::All) && self.except.is_none() {
+            return true;
+        }
         let qa = query_a.strip_prefix(b"?").unwrap_or(query_a);
         let qb = query_b.strip_prefix(b"?").unwrap_or(query_b);
         if qa == qb {
@@ -909,8 +912,18 @@ impl<'a, const FORM: bool> Iterator for DecodedIter<'a, FORM> {
         Some(b)
     }
 }
+#[inline(always)]
+fn has_encoded_byte<const FORM: bool>(s: &[u8]) -> bool {
+    if crate::_swar::find_byte_swar(s, b'%').is_some() {
+        return true;
+    }
+    FORM && crate::_swar::find_byte_swar(s, b'+').is_some()
+}
 #[inline]
 fn decoded_eq<const FORM_A: bool, const FORM_B: bool>(a: &[u8], b: &[u8]) -> bool {
+    if !has_encoded_byte::<FORM_A>(a) && !has_encoded_byte::<FORM_B>(b) {
+        return a == b;
+    }
     if FORM_A == FORM_B && a == b {
         return true;
     }
@@ -928,6 +941,9 @@ fn decoded_eq<const FORM_A: bool, const FORM_B: bool>(a: &[u8], b: &[u8]) -> boo
 fn form_decoded_cmp(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
     if a == b {
         return core::cmp::Ordering::Equal;
+    }
+    if !has_encoded_byte::<true>(a) && !has_encoded_byte::<true>(b) {
+        return a.cmp(b);
     }
     let mut ia = DecodedIter::<true> { s: a, pos: 0 };
     let mut ib = DecodedIter::<true> { s: b, pos: 0 };

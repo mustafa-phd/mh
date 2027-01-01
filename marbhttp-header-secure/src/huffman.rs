@@ -112,7 +112,7 @@ const SLOW_SYMS_COUNT: usize = {
     }
     c
 };
-#[repr(align(64))]
+#[repr(C, align(64))]
 struct HuffmanTables {
     fast: [u32; FAST_SIZE],
     first_code: [u32; SLOW_LENS],
@@ -216,9 +216,8 @@ pub fn huffman_encode_into_slice(input: &[u8], dst: &mut [u8]) -> Option<usize> 
     }
     Some(pos)
 }
-#[doc = "Encodes `input` using the RFC 7541/9204 static Huffman code into any [`ByteSink`]."]
-#[inline]
-pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
+#[inline(never)]
+fn huffman_encode_into_dyn(input: &[u8], out: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
     out.reserve(input.len());
     let (mut tmp, mut pos) = ([0u8; 64], 0usize);
     let tail_opt = encode_bits_bf64(input, |b8| {
@@ -242,6 +241,11 @@ pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> R
         out.try_extend_from_slice(&tmp[..pos])?;
     }
     Ok(())
+}
+#[doc = "Encodes `input` using the RFC 7541/9204 static Huffman code into any [`ByteSink`]."]
+#[inline]
+pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
+    huffman_encode_into_dyn(input, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Encodes `input` using the RFC 7541/9204 static Huffman code, appending to `out`."]
 #[cfg(feature = "alloc")]
