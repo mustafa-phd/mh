@@ -4,10 +4,8 @@ mod e2e_common;
 use bench::httpbin_mh::serve_multi_ready;
 use bench::loopback::{h2_connect_and_handshake, serve_h1_static_conn, serve_h2_conn, serve_tcp_loop};
 use bench::{decode_base64_standard, die_arg, parse_flags, parse_json_value, parse_usize_flag, take_flag_val};
-use e2e_common::{
-    announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_http1_response_from, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, scheduled_instant, ChildGuard,
-    PeakProcMemSampler, SyncGate,
-};
+use e2e_common::proc_metrics::{read_proc_pss_kib, read_proc_rss_kib};
+use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_http1_response_from, run_concurrent_workers_sampled, scheduled_instant, ChildGuard, PeakMemSample, SyncGate};
 use marbhttp_h2::H2Event;
 #[cfg(not(feature = "h3-quic"))]
 use marbhttp_h3::{
@@ -227,19 +225,14 @@ struct MetricContext {
     server_pid: Option<u32>,
 }
 
-fn summarize(ctx: MetricContext, mut samples_ns: Vec<u64>, wall: Duration, peak_srv_mem: Option<(u64, u64)>) -> BenchMetric {
+fn summarize(ctx: MetricContext, mut samples_ns: Vec<u64>, wall: Duration, peak_mem: PeakMemSample) -> BenchMetric {
     samples_ns.sort_unstable();
     let requests = samples_ns.len();
     let elapsed_s = wall.as_secs_f64().max(1e-9);
-    let client_rss_kib = read_proc_rss_kib(None);
-    let client_pss_kib = read_proc_pss_kib(None);
-    let (server_rss_kib, server_pss_kib) = match peak_srv_mem {
-        Some(pair) => pair,
-        None => match ctx.server_pid {
-            Some(pid) => (read_proc_rss_kib(Some(pid)), read_proc_pss_kib(Some(pid))),
-            None => (client_rss_kib, client_pss_kib),
-        },
-    };
+    let client_rss_kib = peak_mem.client_rss_kib;
+    let client_pss_kib = peak_mem.client_pss_kib;
+    let server_rss_kib = peak_mem.server_rss_kib;
+    let server_pss_kib = peak_mem.server_pss_kib;
     BenchMetric {
         name: ctx.name,
         protocol: ctx.protocol,
@@ -380,10 +373,8 @@ fn run_concurrent_workers<F>(concurrency: usize, iters: usize, label: &'static s
 where
     F: Fn(usize, &SyncGate) -> Result<Vec<u64>, String> + Send + Sync + 'static,
 {
-    let mem_sampler = PeakProcMemSampler::start(ctx.server_pid);
-    let (all_samples, wall) = run_concurrent_workers_raw(concurrency, iters, label, worker_fn)?;
-    let peak_srv_mem = mem_sampler.finish();
-    Ok(summarize(ctx, all_samples, wall, Some(peak_srv_mem)))
+    let (all_samples, wall, peak_mem) = run_concurrent_workers_sampled(concurrency, iters, label, ctx.server_pid, worker_fn)?;
+    Ok(summarize(ctx, all_samples, wall, peak_mem))
 }
 
 fn serve_tcp_multithreaded(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, handler: impl Fn(TcpStream) + Send + Sync + 'static) {
@@ -2187,10 +2178,25 @@ mod h3_quic_tls {
                 join_set.spawn(run_one_h3_stream(client.clone(), t0));
                 sent += 1;
             }
-            if let Some(res) = join_set.join_next().await {
-                let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
-                if record_samples {
-                    samples.push(ns);
+            if !join_set.is_empty() {
+                let next_due = (target_rps > 0 && sent < iters && join_set.len() < max_in_flight).then(|| scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, target_rps));
+                let joined = if let Some(dl) = next_due {
+                    let wait = dl.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        continue;
+                    }
+                    match tokio::time::timeout(wait, join_set.join_next()).await {
+                        Ok(res) => res,
+                        Err(_) => continue,
+                    }
+                } else {
+                    join_set.join_next().await
+                };
+                if let Some(res) = joined {
+                    let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
+                    if record_samples {
+                        samples.push(ns);
+                    }
                 }
             }
         }
@@ -2432,7 +2438,11 @@ fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
     let mut out = String::with_capacity(1536);
     let _ = write!(
         out,
-        "{{\"schema_version\":1,\"iters\":{},\"warmup\":{},\"concurrency\":{},\"h2_in_flight\":{},\"server_threads\":{},\"target_rps\":{},\"tcp_transport\":\"{}\",\"udp_offload\":{},\"allocator\":\"{}\",\"rss_kib\":{},\"pss_kib\":{},\"benchmarks\":[",
+        concat!(
+            "{{\"schema_version\":1,\"iters\":{},\"warmup\":{},\"concurrency\":{},\"h2_in_flight\":{},",
+            "\"server_threads\":{},\"target_rps\":{},\"tcp_transport\":\"{}\",\"udp_offload\":{},",
+            "\"allocator\":\"{}\",\"rss_kib\":{},\"pss_kib\":{},\"benchmarks\":["
+        ),
         cli.iters,
         cli.warmup,
         cli.concurrency,

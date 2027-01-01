@@ -652,6 +652,9 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
         i += ch.len_utf8();
     }
     cur = out;
+    cur = cur
+        .replace("((cmf * 256 + flg) % 31) != 0", "!(cmf * 256 + flg).is_multiple_of(31)")
+        .replace("let tmp = r2;\n                r2 = r1;\n                r1 = tmp;\n                tmp", "std::mem::swap(&mut r2, &mut r1);\n                r1");
     cur
 }
 

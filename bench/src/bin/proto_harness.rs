@@ -1,512 +1,663 @@
-use bench::items;
+use bench::{
+    httpbin_mh,
+    loopback::{handle_h1_bytes, serve_h1_conn, serve_h2_conn, verify_h1_loopback_suite, verify_h2c_loopback_roundtrip, verify_h3_wt_udp_loopback, verify_httpbin_core_probes, HttpbinLoopback},
+    split_flag,
+};
+use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig};
+use marbhttp_h2::{parse_frame, Frame, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
+use marbhttp_h3::{decode_varint, encode_encoder_instruction, encode_h3_frame, encode_varint, parse_h3_frame, H3Frame, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackEncoderInstruction, QpackScratch};
+use marbhttp_header_secure::uri::parse_target_bytes;
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, UdpSocket},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+const SEED_HDRS: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"example.com")];
+const USAGE: &str = concat!(
+    "Usage: proto_harness [OPTIONS]\n\n",
+    "Lightweight stdin, loopback TCP (HTTP/1.1 + h2c + httpbin_mh), live UDP/QUIC+TLS HTTP/3,\n",
+    "qlog/qvis trace, QIFS QPACK differential, and ABNF seed-corpus harness.\n\n",
+    "Options:\n",
+    "  --self-test                  Run deterministic in-memory + loopback TCP/UDP/QUIC+TLS + qlog + QIFS checks.\n",
+    "  --stdin <mode>               Read raw bytes from stdin and parse (h1|h2|h3|uri|range|chunked).\n",
+    "  --tcp-server <addr>          Run loopback HTTP/1.1 stateful TCP server on <addr> (e.g. 127.0.0.1:18080).\n",
+    "  --h2-tcp-server <addr>       Run loopback HTTP/2 (h2c) TCP server on <addr> (e.g. 127.0.0.1:18082).\n",
+    "  --h3-udp-server <addr>       Run live UDP HTTP/3 frame/QPACK server on <addr> (e.g. 127.0.0.1:18083).\n",
+    "  --h3-quic-server <addr>      Run real QUIC+TLS 1.3 HTTP/3 server (quinn) on <addr> (requires --features h3-quic).\n",
+    "  --h3-quic-client <url|addr>  Run real QUIC+TLS 1.3 HTTP/3 client GET against <url|addr> (requires --features h3-quic).\n",
+    "  --quic-interop-endpoint      Run quic-interop-runner endpoint adapter (ROLE, TESTCASE, WWW, DOWNLOADS, REQUESTS).\n",
+    "  --httpbin-server <addr>      Run live httpbin_mh HTTP/1.1 oracle server on <addr> (e.g. 127.0.0.1:18084).\n",
+    "  --emit-qlog <path>           Emit a qlog JSON-SEQ trace (compatible with qvis) for an H3/QUIC session.\n",
+    "  --emit-h3i-qlog <path>       Emit a qlog JSON-SEQ replay file for h3i --qlog-input.\n",
+    "  --qpack-encode-qifs          Encode QIF headers from stdin (or built-in vectors) to QIFS binary wire stream on stdout.\n",
+    "  --qpack-decode-qifs          Decode a QIFS binary wire stream from stdin to canonical QIF lines on stdout.\n",
+    "  --dump-grammar-seeds <dir>   Export RFC/ABNF seed files into <dir> for external fuzzers.\n",
+    "  -h, --help                   Show this help message and exit."
+);
 
-items! {
-    use std::{
-        fs,
-        io::{Read, Write},
-        net::{TcpListener, UdpSocket},
-        path::{Path, PathBuf},
-        process::ExitCode,
-        sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-            Arc,
-        },
-        time::Duration,
-    };
-    use bench::{
-        httpbin_mh,
-        loopback::{handle_h1_bytes, serve_h1_conn, serve_h2_conn, verify_h1_loopback_suite, verify_h2c_loopback_roundtrip, verify_h3_wt_udp_loopback, verify_httpbin_core_probes, HttpbinLoopback},
-        split_flag,
-    };
-    use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig};
-    use marbhttp_h2::{parse_frame, Frame, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
-    use marbhttp_h3::{
-        decode_varint, encode_encoder_instruction, encode_h3_frame, encode_varint, parse_h3_frame, H3Frame, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackEncoderInstruction, QpackScratch,
-    };
-    use marbhttp_header_secure::uri::parse_target_bytes;
-    const SEED_HDRS: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"example.com")];
-    const USAGE: &str = concat!(
-        "Usage: proto_harness [OPTIONS]\n\n",
-        "Lightweight stdin, loopback TCP (HTTP/1.1 + h2c + httpbin_mh), live UDP/QUIC+TLS HTTP/3,\n",
-        "qlog/qvis trace, QIFS QPACK differential, and ABNF seed-corpus harness.\n\n",
-        "Options:\n",
-        "  --self-test                  Run deterministic in-memory + loopback TCP/UDP/QUIC+TLS + qlog + QIFS checks.\n",
-        "  --stdin <mode>               Read raw bytes from stdin and parse (h1|h2|h3|uri|range|chunked).\n",
-        "  --tcp-server <addr>          Run loopback HTTP/1.1 stateful TCP server on <addr> (e.g. 127.0.0.1:18080).\n",
-        "  --h2-tcp-server <addr>       Run loopback HTTP/2 (h2c) TCP server on <addr> (e.g. 127.0.0.1:18082).\n",
-        "  --h3-udp-server <addr>       Run live UDP HTTP/3 frame/QPACK server on <addr> (e.g. 127.0.0.1:18083).\n",
-        "  --h3-quic-server <addr>      Run real QUIC+TLS 1.3 HTTP/3 server (quinn) on <addr> (requires --features h3-quic).\n",
-        "  --h3-quic-client <url|addr>  Run real QUIC+TLS 1.3 HTTP/3 client GET against <url|addr> (requires --features h3-quic).\n",
-        "  --quic-interop-endpoint      Run quic-interop-runner endpoint adapter (ROLE, TESTCASE, WWW, DOWNLOADS, REQUESTS).\n",
-        "  --httpbin-server <addr>      Run live httpbin_mh HTTP/1.1 oracle server on <addr> (e.g. 127.0.0.1:18084).\n",
-        "  --emit-qlog <path>           Emit a qlog JSON-SEQ trace (compatible with qvis) for an H3/QUIC session.\n",
-        "  --emit-h3i-qlog <path>       Emit a qlog JSON-SEQ replay file for h3i --qlog-input.\n",
-        "  --qpack-encode-qifs          Encode QIF headers from stdin (or built-in vectors) to QIFS binary wire stream on stdout.\n",
-        "  --qpack-decode-qifs          Decode a QIFS binary wire stream from stdin to canonical QIF lines on stdout.\n",
-        "  --dump-grammar-seeds <dir>   Export RFC/ABNF seed files into <dir> for external fuzzers.\n",
-        "  -h, --help                   Show this help message and exit."
-    );
-
-    fn handle_stdin_mode(mode: &str, data: &[u8]) -> Result<usize, &'static str> {
-        match mode {
-            "h1" => handle_h1_bytes(data),
-            "h2" => { let (f, c) = parse_frame(data, MIN_MAX_FRAME_SIZE).map_err(|_| "bad_h2_frame")?; if let Frame::Headers { header_block, .. } = f { let (mut d, mut s) = (HpackDecoder::default(), HeaderBlockScratch::new()); d.decode_into(header_block, &mut s, 65_536).map_err(|_| "bad_hpack")?; return Ok(s.len()); } Ok(c) }
-            "h3" => { let (f, c) = parse_h3_frame(data, 65_536).map_err(|_| "bad_h3_frame")?; if let H3Frame::Headers { encoded_field_section } = f { let (mut d, mut s) = (QpackDecoder::new(4096, 100), QpackScratch::new()); d.decode_field_section(encoded_field_section, &mut s, 65_536).map_err(|_| "bad_qpack")?; return Ok(s.len()); } Ok(c) }
-            "uri" => parse_target_bytes(data).map(|_| data.len()).map_err(|_| "bad_uri"),
-            "range" => marbhttp_header::range::parse_byte_ranges_into(data, &mut [marbhttp_header::range::ByteRangeSpec::From(0); 16]).map_err(|_| "bad_range"),
-            "chunked" => { let mut n = 0; decode_secure_chunked_with(data, &SecureBodyConfig::default(), |c| n += c.len()).map_err(|_| "bad_chunked")?; Ok(n) }
-            _ => Err("unknown_mode"),
-        }
-    }
-    const H2_GET_BODY: &[u8] = b"ok-marbhttp-h2";
-    const H3_GET_BODY: &[u8] = b"ok-marbhttp-h3";
-    const MAX_CONCURRENT_TCP_CONNS: usize = 64;
-    struct ConnSlotGuard(Arc<AtomicUsize>);
-    impl Drop for ConnSlotGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    fn try_acquire_conn_slot(active: &Arc<AtomicUsize>, limit: usize) -> Option<ConnSlotGuard> {
-        let mut cur = active.load(Ordering::Acquire);
-        loop {
-            if cur >= limit {
-                return None;
+fn handle_stdin_mode(mode: &str, data: &[u8]) -> Result<usize, &'static str> {
+    match mode {
+        "h1" => handle_h1_bytes(data),
+        "h2" => {
+            let (f, c) = parse_frame(data, MIN_MAX_FRAME_SIZE).map_err(|_| "bad_h2_frame")?;
+            if let Frame::Headers { header_block, .. } = f {
+                let (mut d, mut s) = (HpackDecoder::default(), HeaderBlockScratch::new());
+                d.decode_into(header_block, &mut s, 65_536).map_err(|_| "bad_hpack")?;
+                return Ok(s.len());
             }
-            match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(ConnSlotGuard(Arc::clone(active))),
-                Err(next) => cur = next,
+            Ok(c)
+        }
+        "h3" => {
+            let (f, c) = parse_h3_frame(data, 65_536).map_err(|_| "bad_h3_frame")?;
+            if let H3Frame::Headers { encoded_field_section } = f {
+                let (mut d, mut s) = (QpackDecoder::new(4096, 100), QpackScratch::new());
+                d.decode_field_section(encoded_field_section, &mut s, 65_536).map_err(|_| "bad_qpack")?;
+                return Ok(s.len());
             }
+            Ok(c)
+        }
+        "uri" => parse_target_bytes(data).map(|_| data.len()).map_err(|_| "bad_uri"),
+        "range" => marbhttp_header::range::parse_byte_ranges_into(data, &mut [marbhttp_header::range::ByteRangeSpec::From(0); 16]).map_err(|_| "bad_range"),
+        "chunked" => {
+            let mut n = 0;
+            decode_secure_chunked_with(data, &SecureBodyConfig::default(), |c| n += c.len()).map_err(|_| "bad_chunked")?;
+            Ok(n)
+        }
+        _ => Err("unknown_mode"),
+    }
+}
+const H2_GET_BODY: &[u8] = b"ok-marbhttp-h2";
+const H3_GET_BODY: &[u8] = b"ok-marbhttp-h3";
+const MAX_CONCURRENT_TCP_CONNS: usize = 64;
+struct ConnSlotGuard(Arc<AtomicUsize>);
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+fn try_acquire_conn_slot(active: &Arc<AtomicUsize>, limit: usize) -> Option<ConnSlotGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ConnSlotGuard(Arc::clone(active))),
+            Err(next) => cur = next,
         }
     }
-    fn serve_listener(l: TcpListener, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> {
-        eprintln!("[proto_harness] {tag} listening on {}", l.local_addr().map_err(|e| e.to_string())?);
-        let active = Arc::new(AtomicUsize::new(0));
-        for inc in l.incoming() {
-            let stream = inc.map_err(|e| format!("accept error: {e}"))?;
-            let Some(guard) = try_acquire_conn_slot(&active, MAX_CONCURRENT_TCP_CONNS) else {
-                drop(stream);
-                continue;
-            };
-            std::thread::spawn(move || {
-                let _guard = guard;
-                handle(stream);
-            });
-        }
-        Ok(())
+}
+fn serve_listener(l: TcpListener, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> {
+    eprintln!("[proto_harness] {tag} listening on {}", l.local_addr().map_err(|e| e.to_string())?);
+    let active = Arc::new(AtomicUsize::new(0));
+    for inc in l.incoming() {
+        let stream = inc.map_err(|e| format!("accept error: {e}"))?;
+        let Some(guard) = try_acquire_conn_slot(&active, MAX_CONCURRENT_TCP_CONNS) else {
+            drop(stream);
+            continue;
+        };
+        std::thread::spawn(move || {
+            let _guard = guard;
+            handle(stream);
+        });
     }
-    fn run_server(addr: &str, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> { serve_listener(TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?, tag, handle) }
-    fn handle_h3_udp_datagram(pkt: &[u8], out: &mut Vec<u8>) {
-        out.clear();
-        let (mut pos, mut saw_headers, mut valid) = (0usize, false, !pkt.is_empty());
-        let (mut dec, mut sc) = (QpackDecoder::new(4096, 100), QpackScratch::new());
-        while pos < pkt.len() {
-            match parse_h3_frame(&pkt[pos..], 65_536) {
-                Ok((H3Frame::Headers { encoded_field_section }, consumed)) => {
-                    sc.clear();
-                    if dec.decode_field_section(encoded_field_section, &mut sc, 65_536).is_err() {
-                        valid = false;
-                        break;
-                    }
-                    let (mut has_method, mut has_path) = (false, false);
-                    for (n, v) in sc.iter() {
-                        if n == b":method" && !v.is_empty() { has_method = true; }
-                        if n == b":path" && !v.is_empty() { has_path = true; }
-                    }
-                    if !has_method || !has_path {
-                        valid = false;
-                        break;
-                    }
-                    saw_headers = true;
-                    pos += consumed;
-                }
-                Ok((_, consumed)) => {
-                    pos += consumed;
-                }
-                Err(_) => {
+    Ok(())
+}
+fn run_server(addr: &str, tag: &str, handle: fn(std::net::TcpStream)) -> Result<(), String> {
+    serve_listener(TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?, tag, handle)
+}
+fn handle_h3_udp_datagram(pkt: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    let (mut pos, mut saw_headers, mut valid) = (0usize, false, !pkt.is_empty());
+    let (mut dec, mut sc) = (QpackDecoder::new(4096, 100), QpackScratch::new());
+    while pos < pkt.len() {
+        match parse_h3_frame(&pkt[pos..], 65_536) {
+            Ok((H3Frame::Headers { encoded_field_section }, consumed)) => {
+                sc.clear();
+                if dec.decode_field_section(encoded_field_section, &mut sc, 65_536).is_err() {
                     valid = false;
                     break;
                 }
-            }
-        }
-        if valid && saw_headers {
-            let mut hdr_blk = Vec::new();
-            let resp_hdrs: [(&[u8], &[u8]); 3] = [(b":status", b"200"), (b"server", b"marbhttp-h3"), (b"content-type", b"text/plain")];
-            QpackEncoder::new(0, false).encode_field_section(&resp_hdrs, &mut hdr_blk, None);
-            let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &hdr_blk }, out);
-            let _ = encode_h3_frame(&H3Frame::Data { payload: H3_GET_BODY }, out);
-        } else {
-            let _ = encode_h3_frame(&H3Frame::GoAway { id: 0 }, out);
-        }
-    }
-    fn serve_h3_udp_socket(sock: UdpSocket, stop: Option<Arc<AtomicBool>>) -> Result<(), String> {
-        if stop.is_some() {
-            sock.set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| e.to_string())?;
-        }
-        let (mut buf, mut resp) = ([0u8; 65_535], Vec::with_capacity(256));
-        loop {
-            if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
-                return Ok(());
-            }
-            match sock.recv_from(&mut buf) {
-                Ok((n, peer)) => {
-                    handle_h3_udp_datagram(&buf[..n], &mut resp);
-                    let _ = sock.send_to(&resp, peer);
-                }
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
-                Err(e) => return Err(format!("h3 udp recv_from: {e}")),
-            }
-        }
-    }
-    fn run_h3_udp_server(addr: &str) -> Result<(), String> {
-        let sock = UdpSocket::bind(addr).map_err(|e| format!("bind udp {addr}: {e}"))?;
-        eprintln!("[proto_harness] h3-udp listening on {}", sock.local_addr().map_err(|e| e.to_string())?);
-        serve_h3_udp_socket(sock, None)
-    }
-    fn run_httpbin_server(addr: &str) -> Result<(), String> {
-        let l = TcpListener::bind(addr).map_err(|e| format!("bind httpbin {addr}: {e}"))?;
-        eprintln!("[proto_harness] httpbin_mh listening on {}", l.local_addr().map_err(|e| e.to_string())?);
-        httpbin_mh::serve_listener(l, None).map_err(|e| format!("httpbin_mh server error: {e}"))
-    }
-    fn verify_h3_udp_loopback() -> Result<(), String> {
-        let srv = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("h3 udp bind: {e}"))?;
-        let addr = srv.local_addr().map_err(|e| e.to_string())?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || serve_h3_udp_socket(srv, Some(stop_bg)));
-        let cli = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("h3 udp client bind: {e}"))?;
-        cli.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
-        // 1. Valid H3 HEADERS + DATA datagram -> expect HEADERS(:status=200) + DATA(ok-marbhttp-h3)
-        let (mut hdr_blk, mut req) = (Vec::new(), Vec::new());
-        QpackEncoder::new(0, false).encode_field_section(SEED_HDRS, &mut hdr_blk, None);
-        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &hdr_blk }, &mut req).map_err(|e| format!("encode h3 req headers: {e:?}"))?;
-        encode_h3_frame(&H3Frame::Data { payload: b"ping" }, &mut req).map_err(|e| format!("encode h3 req data: {e:?}"))?;
-        cli.send_to(&req, addr).map_err(|e| format!("h3 udp send valid: {e}"))?;
-        let mut rbuf = [0u8; 2048];
-        let (rn, _) = cli.recv_from(&mut rbuf).map_err(|e| format!("h3 udp recv valid: {e}"))?;
-        let (f1, c1) = parse_h3_frame(&rbuf[..rn], 65_536).map_err(|e| format!("parse h3 resp headers: {e:?}"))?;
-        let H3Frame::Headers { encoded_field_section } = f1 else { return Err("expected H3 HEADERS response".into()); };
-        let (mut qdec, mut qsc) = (QpackDecoder::new(4096, 100), QpackScratch::new());
-        qdec.decode_field_section(encoded_field_section, &mut qsc, 65_536).map_err(|e| format!("decode h3 resp qpack: {e:?}"))?;
-        if !qsc.iter().any(|(n, v)| n == b":status" && v == b"200") {
-            return Err("expected :status 200 in H3 UDP response".into());
-        }
-        let (f2, _) = parse_h3_frame(&rbuf[c1..rn], 65_536).map_err(|e| format!("parse h3 resp data: {e:?}"))?;
-        if !matches!(f2, H3Frame::Data { payload } if payload == H3_GET_BODY) {
-            return Err("expected H3 DATA body in H3 UDP response".into());
-        }
-        // 2. Malformed H3 frame (truncated length) -> expect GOAWAY
-        cli.send_to(&[0x01, 0x3f], addr).map_err(|e| format!("h3 udp send malformed: {e}"))?;
-        let (mn, _) = cli.recv_from(&mut rbuf).map_err(|e| format!("h3 udp recv malformed: {e}"))?;
-        let (mf, _) = parse_h3_frame(&rbuf[..mn], 65_536).map_err(|e| format!("parse h3 goaway: {e:?}"))?;
-        if !matches!(mf, H3Frame::GoAway { id: 0 }) {
-            return Err("expected H3 GOAWAY for malformed UDP datagram".into());
-        }
-        stop.store(true, Ordering::Relaxed);
-        handle.join().map_err(|_| "h3 udp thread panicked".to_string())??;
-        Ok(())
-    }
-    fn verify_httpbin_loopback() -> Result<(), String> {
-        let srv = HttpbinLoopback::spawn()?;
-        let res = verify_httpbin_core_probes(srv.addr);
-        srv.stop()?;
-        res
-    }
-    fn emit_qlog_trace(path: &Path) -> Result<usize, String> {
-        if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p).map_err(|e| format!("create_dir_all: {e}"))?; }
-        let (mut vb, mut blk, mut dec, mut sc) = ([0u8; 8], Vec::new(), QpackDecoder::new(0, 0), QpackScratch::new());
-        let vlen = encode_varint(15293, &mut vb).map_err(|e| format!("encode_varint: {e:?}"))?;
-        let (vdec, vcons) = decode_varint(&vb[..vlen]).map_err(|e| format!("decode_varint: {e:?}"))?; assert_eq!((vdec, vcons), (15293, 2));
-        QpackEncoder::new(0, false).encode_field_section(SEED_HDRS, &mut blk, None); dec.decode_field_section(&blk, &mut sc, 65_536).map_err(|e| format!("qpack decode: {e:?}"))?; assert_eq!(sc.len(), 4);
-        let qlog = format!("\x1e{{\"qlog_format\":\"JSON-SEQ\",\"qlog_version\":\"0.4\",\"title\":\"marbhttp-h3 verification trace\",\"trace\":{{\"vantage_point\":{{\"type\":\"server\"}},\"common_fields\":{{\"protocol_type\":[\"QUIC\",\"HTTP3\"]}}}}}}\n\x1e{{\"time\":0.0,\"name\":\"http:frame_parsed\",\"data\":{{\"stream_id\":0,\"frame\":{{\"frame_type\":\"headers\",\"headers_count\":{},\"encoded_bytes\":{}}}}}}}\n\x1e{{\"time\":0.1,\"name\":\"quic:varint_verified\",\"data\":{{\"value\":{vdec},\"wire_bytes\":{vcons}}}}}\n", sc.len(), blk.len());
-        fs::write(path, qlog.as_bytes()).map_err(|e| format!("write qlog: {e}"))?; Ok(qlog.len())
-    }
-    fn emit_h3i_qlog_replay(path: &Path) -> Result<usize, String> {
-        if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(p).map_err(|e| format!("create_dir_all: {e}"))?;
-        }
-        let qlog = concat!(
-            "\x1e{\"qlog_format\":\"JSON-SEQ\",\"qlog_version\":\"0.4\",\"title\":\"marbhttp-h3i-replay\",",
-            "\"trace\":{\"vantage_point\":{\"type\":\"client\"},\"common_fields\":{\"protocol_type\":[\"QUIC\",\"HTTP3\"]}}}\n",
-            "\x1e{\"time\":0.0,\"name\":\"http:frame_created\",\"data\":{\"stream_id\":0,\"frame\":",
-            "{\"frame_type\":\"headers\",\"headers\":[",
-            "{\"name\":\":method\",\"value\":\"GET\"},",
-            "{\"name\":\":scheme\",\"value\":\"https\"},",
-            "{\"name\":\":authority\",\"value\":\"example.com\"},",
-            "{\"name\":\":path\",\"value\":\"/\"}]}}}\n",
-            "\x1e{\"time\":1.0,\"name\":\"quic:stream_data_moved\",\"data\":",
-            "{\"stream_id\":0,\"offset\":0,\"length\":0,\"from\":\"application\",\"to\":\"transport\",\"fin\":true}}\n"
-        );
-        fs::write(path, qlog.as_bytes()).map_err(|e| format!("write h3i qlog: {e}"))?;
-        Ok(qlog.len())
-    }
-    fn encode_qifs_blocks(blocks: &[Vec<(Vec<u8>, Vec<u8>)>], cap: usize) -> Vec<u8> {
-        let mut enc = QpackEncoder::new(cap, true);
-        let mut stream = Vec::new();
-        if cap > 0 {
-            let mut init = Vec::new();
-            encode_encoder_instruction(&QpackEncoderInstruction::SetDynamicTableCapacity(cap as u64), false, &mut init);
-            stream.extend_from_slice(&0u64.to_be_bytes());
-            stream.extend_from_slice(&(init.len() as u32).to_be_bytes());
-            stream.extend_from_slice(&init);
-        }
-        for (idx, block) in blocks.iter().enumerate() {
-            let refs: Vec<(&[u8], &[u8])> = block.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-            let (mut enc_ins, mut field_sec) = (Vec::new(), Vec::new());
-            enc.encode_field_section(&refs, &mut field_sec, Some(&mut enc_ins));
-            if !enc_ins.is_empty() {
-                stream.extend_from_slice(&0u64.to_be_bytes());
-                stream.extend_from_slice(&(enc_ins.len() as u32).to_be_bytes());
-                stream.extend_from_slice(&enc_ins);
-            }
-            let sid = (idx as u64) + 1;
-            stream.extend_from_slice(&sid.to_be_bytes());
-            stream.extend_from_slice(&(field_sec.len() as u32).to_be_bytes());
-            stream.extend_from_slice(&field_sec);
-        }
-        stream
-    }
-    fn parse_qif_text(input: &str) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut blocks = Vec::new();
-        let mut cur = Vec::new();
-        for raw_line in input.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            if line.is_empty() {
-                if !cur.is_empty() {
-                    blocks.push(std::mem::take(&mut cur));
-                }
-            } else if !line.starts_with('#')
-                && let Some((k, v)) = line.split_once('\t')
-            {
-                cur.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
-            }
-        }
-        if !cur.is_empty() {
-            blocks.push(cur);
-        }
-        blocks
-    }
-    fn default_qifs_blocks() -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
-        vec![
-            vec![
-                (b":method".to_vec(), b"GET".to_vec()),
-                (b":scheme".to_vec(), b"https".to_vec()),
-                (b":authority".to_vec(), b"oracle.example".to_vec()),
-                (b":path".to_vec(), b"/v1/qpack".to_vec()),
-                (b"x-qpack-oracle".to_vec(), b"marbhttp-h3".to_vec()),
-            ],
-            vec![
-                (b":method".to_vec(), b"POST".to_vec()),
-                (b":scheme".to_vec(), b"https".to_vec()),
-                (b":authority".to_vec(), b"oracle.example".to_vec()),
-                (b":path".to_vec(), b"/v1/qpack".to_vec()),
-                (b"content-type".to_vec(), b"application/json".to_vec()),
-                (b"x-qpack-oracle".to_vec(), b"marbhttp-h3".to_vec()),
-            ],
-        ]
-    }
-    type HeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;
-    fn decode_qifs_stream_to_qif(raw: &[u8], cap: usize, max_blocked: u64) -> Result<String, String> {
-        let mut dec = QpackDecoder::new(cap, max_blocked);
-        let mut sc = QpackScratch::new();
-        let mut enc_buf = Vec::new();
-        let mut decoded_blocks: Vec<(u64, HeaderPairs)> = Vec::new();
-        let mut pos = 0usize;
-        while pos + 12 <= raw.len() {
-            let sid = u64::from_be_bytes(raw[pos..pos + 8].try_into().map_err(|_| "qifs sid".to_string())?);
-            let len = u32::from_be_bytes(raw[pos + 8..pos + 12].try_into().map_err(|_| "qifs len".to_string())?) as usize;
-            let pl = raw.get(pos + 12..pos + 12 + len).ok_or_else(|| "truncated QIFS record".to_string())?;
-            pos += 12 + len;
-            if sid == 0 {
-                enc_buf.extend_from_slice(pl);
-                let n = dec.feed_encoder_stream(&enc_buf).map_err(|e| format!("qpack encoder stream: {e:?}"))?;
-                enc_buf.drain(..n);
-                while let Some(res) = dec.pop_unblocked(&mut sc) {
-                    let (u, _) = res.map_err(|e| format!("qpack unblock: {e:?}"))?;
-                    let pairs = sc.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
-                    decoded_blocks.push((u, pairs));
-                }
-            } else {
-                match dec.decode_field_section_or_block(sid, pl, &mut sc, 1_048_576) {
-                    Ok(QpackDecodeStatus::Decoded(_)) => {
-                        let pairs = sc.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
-                        decoded_blocks.push((sid, pairs));
+                let (mut has_method, mut has_path) = (false, false);
+                for (n, v) in sc.iter() {
+                    if n == b":method" && !v.is_empty() {
+                        has_method = true;
                     }
-                    Ok(QpackDecodeStatus::Blocked { .. }) => {}
-                    Err(e) => return Err(format!("qpack decode stream {sid}: {e:?}")),
+                    if n == b":path" && !v.is_empty() {
+                        has_path = true;
+                    }
                 }
+                if !has_method || !has_path {
+                    valid = false;
+                    break;
+                }
+                saw_headers = true;
+                pos += consumed;
+            }
+            Ok((_, consumed)) => {
+                pos += consumed;
+            }
+            Err(_) => {
+                valid = false;
+                break;
             }
         }
-        if pos != raw.len() || !enc_buf.is_empty() || dec.blocked_stream_count() != 0 {
-            return Err("incomplete QIFS stream or remaining blocked streams".into());
+    }
+    if valid && saw_headers {
+        let mut hdr_blk = Vec::new();
+        let resp_hdrs: [(&[u8], &[u8]); 3] = [(b":status", b"200"), (b"server", b"marbhttp-h3"), (b"content-type", b"text/plain")];
+        QpackEncoder::new(0, false).encode_field_section(&resp_hdrs, &mut hdr_blk, None);
+        let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &hdr_blk }, out);
+        let _ = encode_h3_frame(&H3Frame::Data { payload: H3_GET_BODY }, out);
+    } else {
+        let _ = encode_h3_frame(&H3Frame::GoAway { id: 0 }, out);
+    }
+}
+fn serve_h3_udp_socket(sock: UdpSocket, stop: Option<Arc<AtomicBool>>) -> Result<(), String> {
+    if stop.is_some() {
+        sock.set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| e.to_string())?;
+    }
+    let (mut buf, mut resp) = ([0u8; 65_535], Vec::with_capacity(256));
+    loop {
+        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Ok(());
         }
-        decoded_blocks.sort_by_key(|(sid, _)| *sid);
-        let mut out = String::new();
-        for (_, pairs) in decoded_blocks {
-            for (k, v) in pairs {
-                let ks = std::str::from_utf8(&k).map_err(|_| "non-utf8 header name".to_string())?;
-                let vs = std::str::from_utf8(&v).map_err(|_| "non-utf8 header value".to_string())?;
-                out.push_str(ks);
-                out.push('\t');
-                out.push_str(vs);
-                out.push('\n');
+        match sock.recv_from(&mut buf) {
+            Ok((n, peer)) => {
+                handle_h3_udp_datagram(&buf[..n], &mut resp);
+                let _ = sock.send_to(&resp, peer);
             }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(format!("h3 udp recv_from: {e}")),
+        }
+    }
+}
+fn run_h3_udp_server(addr: &str) -> Result<(), String> {
+    let sock = UdpSocket::bind(addr).map_err(|e| format!("bind udp {addr}: {e}"))?;
+    eprintln!("[proto_harness] h3-udp listening on {}", sock.local_addr().map_err(|e| e.to_string())?);
+    serve_h3_udp_socket(sock, None)
+}
+fn run_httpbin_server(addr: &str) -> Result<(), String> {
+    let l = TcpListener::bind(addr).map_err(|e| format!("bind httpbin {addr}: {e}"))?;
+    eprintln!("[proto_harness] httpbin_mh listening on {}", l.local_addr().map_err(|e| e.to_string())?);
+    httpbin_mh::serve_listener(l, None).map_err(|e| format!("httpbin_mh server error: {e}"))
+}
+fn verify_h3_udp_loopback() -> Result<(), String> {
+    let srv = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("h3 udp bind: {e}"))?;
+    let addr = srv.local_addr().map_err(|e| e.to_string())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || serve_h3_udp_socket(srv, Some(stop_bg)));
+    let cli = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("h3 udp client bind: {e}"))?;
+    cli.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+    // 1. Valid H3 HEADERS + DATA datagram -> expect HEADERS(:status=200) + DATA(ok-marbhttp-h3)
+    let (mut hdr_blk, mut req) = (Vec::new(), Vec::new());
+    QpackEncoder::new(0, false).encode_field_section(SEED_HDRS, &mut hdr_blk, None);
+    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &hdr_blk }, &mut req).map_err(|e| format!("encode h3 req headers: {e:?}"))?;
+    encode_h3_frame(&H3Frame::Data { payload: b"ping" }, &mut req).map_err(|e| format!("encode h3 req data: {e:?}"))?;
+    cli.send_to(&req, addr).map_err(|e| format!("h3 udp send valid: {e}"))?;
+    let mut rbuf = [0u8; 2048];
+    let (rn, _) = cli.recv_from(&mut rbuf).map_err(|e| format!("h3 udp recv valid: {e}"))?;
+    let (f1, c1) = parse_h3_frame(&rbuf[..rn], 65_536).map_err(|e| format!("parse h3 resp headers: {e:?}"))?;
+    let H3Frame::Headers { encoded_field_section } = f1 else {
+        return Err("expected H3 HEADERS response".into());
+    };
+    let (mut qdec, mut qsc) = (QpackDecoder::new(4096, 100), QpackScratch::new());
+    qdec.decode_field_section(encoded_field_section, &mut qsc, 65_536).map_err(|e| format!("decode h3 resp qpack: {e:?}"))?;
+    if !qsc.iter().any(|(n, v)| n == b":status" && v == b"200") {
+        return Err("expected :status 200 in H3 UDP response".into());
+    }
+    let (f2, _) = parse_h3_frame(&rbuf[c1..rn], 65_536).map_err(|e| format!("parse h3 resp data: {e:?}"))?;
+    if !matches!(f2, H3Frame::Data { payload } if payload == H3_GET_BODY) {
+        return Err("expected H3 DATA body in H3 UDP response".into());
+    }
+    // 2. Malformed H3 frame (truncated length) -> expect GOAWAY
+    cli.send_to(&[0x01, 0x3f], addr).map_err(|e| format!("h3 udp send malformed: {e}"))?;
+    let (mn, _) = cli.recv_from(&mut rbuf).map_err(|e| format!("h3 udp recv malformed: {e}"))?;
+    let (mf, _) = parse_h3_frame(&rbuf[..mn], 65_536).map_err(|e| format!("parse h3 goaway: {e:?}"))?;
+    if !matches!(mf, H3Frame::GoAway { id: 0 }) {
+        return Err("expected H3 GOAWAY for malformed UDP datagram".into());
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().map_err(|_| "h3 udp thread panicked".to_string())??;
+    Ok(())
+}
+fn verify_httpbin_loopback() -> Result<(), String> {
+    let srv = HttpbinLoopback::spawn()?;
+    let res = verify_httpbin_core_probes(srv.addr);
+    srv.stop()?;
+    res
+}
+fn emit_qlog_trace(path: &Path) -> Result<usize, String> {
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p).map_err(|e| format!("create_dir_all: {e}"))?;
+    }
+    let (mut vb, mut blk, mut dec, mut sc) = ([0u8; 8], Vec::new(), QpackDecoder::new(0, 0), QpackScratch::new());
+    let vlen = encode_varint(15293, &mut vb).map_err(|e| format!("encode_varint: {e:?}"))?;
+    let (vdec, vcons) = decode_varint(&vb[..vlen]).map_err(|e| format!("decode_varint: {e:?}"))?;
+    assert_eq!((vdec, vcons), (15293, 2));
+    QpackEncoder::new(0, false).encode_field_section(SEED_HDRS, &mut blk, None);
+    dec.decode_field_section(&blk, &mut sc, 65_536).map_err(|e| format!("qpack decode: {e:?}"))?;
+    assert_eq!(sc.len(), 4);
+    let qlog = format!(
+        concat!(
+            "\x1e{{\"qlog_format\":\"JSON-SEQ\",\"qlog_version\":\"0.4\",\"title\":\"marbhttp-h3 verification trace\",",
+            "\"trace\":{{\"vantage_point\":{{\"type\":\"server\"}},\"common_fields\":{{\"protocol_type\":[\"QUIC\",\"HTTP3\"]}}}}}}\n",
+            "\x1e{{\"time\":0.0,\"name\":\"http:frame_parsed\",\"data\":{{\"stream_id\":0,",
+            "\"frame\":{{\"frame_type\":\"headers\",\"headers_count\":{},\"encoded_bytes\":{}}}}}}}\n",
+            "\x1e{{\"time\":0.1,\"name\":\"quic:varint_verified\",\"data\":{{\"value\":{},\"wire_bytes\":{}}}}}\n"
+        ),
+        sc.len(),
+        blk.len(),
+        vdec,
+        vcons
+    );
+    fs::write(path, qlog.as_bytes()).map_err(|e| format!("write qlog: {e}"))?;
+    Ok(qlog.len())
+}
+fn emit_h3i_qlog_replay(path: &Path) -> Result<usize, String> {
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p).map_err(|e| format!("create_dir_all: {e}"))?;
+    }
+    let qlog = concat!(
+        "\x1e{\"qlog_format\":\"JSON-SEQ\",\"qlog_version\":\"0.4\",\"title\":\"marbhttp-h3i-replay\",",
+        "\"trace\":{\"vantage_point\":{\"type\":\"client\"},\"common_fields\":{\"protocol_type\":[\"QUIC\",\"HTTP3\"]}}}\n",
+        "\x1e{\"time\":0.0,\"name\":\"http:frame_created\",\"data\":{\"stream_id\":0,\"frame\":",
+        "{\"frame_type\":\"headers\",\"headers\":[",
+        "{\"name\":\":method\",\"value\":\"GET\"},",
+        "{\"name\":\":scheme\",\"value\":\"https\"},",
+        "{\"name\":\":authority\",\"value\":\"example.com\"},",
+        "{\"name\":\":path\",\"value\":\"/\"}]}}}\n",
+        "\x1e{\"time\":1.0,\"name\":\"quic:stream_data_moved\",\"data\":",
+        "{\"stream_id\":0,\"offset\":0,\"length\":0,\"from\":\"application\",\"to\":\"transport\",\"fin\":true}}\n"
+    );
+    fs::write(path, qlog.as_bytes()).map_err(|e| format!("write h3i qlog: {e}"))?;
+    Ok(qlog.len())
+}
+fn encode_qifs_blocks(blocks: &[Vec<(Vec<u8>, Vec<u8>)>], cap: usize) -> Vec<u8> {
+    let mut enc = QpackEncoder::new(cap, true);
+    let mut stream = Vec::new();
+    if cap > 0 {
+        let mut init = Vec::new();
+        encode_encoder_instruction(&QpackEncoderInstruction::SetDynamicTableCapacity(cap as u64), false, &mut init);
+        stream.extend_from_slice(&0u64.to_be_bytes());
+        stream.extend_from_slice(&(init.len() as u32).to_be_bytes());
+        stream.extend_from_slice(&init);
+    }
+    for (idx, block) in blocks.iter().enumerate() {
+        let refs: Vec<(&[u8], &[u8])> = block.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+        let (mut enc_ins, mut field_sec) = (Vec::new(), Vec::new());
+        enc.encode_field_section(&refs, &mut field_sec, Some(&mut enc_ins));
+        if !enc_ins.is_empty() {
+            stream.extend_from_slice(&0u64.to_be_bytes());
+            stream.extend_from_slice(&(enc_ins.len() as u32).to_be_bytes());
+            stream.extend_from_slice(&enc_ins);
+        }
+        let sid = (idx as u64) + 1;
+        stream.extend_from_slice(&sid.to_be_bytes());
+        stream.extend_from_slice(&(field_sec.len() as u32).to_be_bytes());
+        stream.extend_from_slice(&field_sec);
+    }
+    stream
+}
+fn parse_qif_text(input: &str) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut blocks = Vec::new();
+    let mut cur = Vec::new();
+    for raw_line in input.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !cur.is_empty() {
+                blocks.push(std::mem::take(&mut cur));
+            }
+        } else if !line.starts_with('#')
+            && let Some((k, v)) = line.split_once('\t')
+        {
+            cur.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
+        }
+    }
+    if !cur.is_empty() {
+        blocks.push(cur);
+    }
+    blocks
+}
+fn default_qifs_blocks() -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
+    vec![
+        vec![
+            (b":method".to_vec(), b"GET".to_vec()),
+            (b":scheme".to_vec(), b"https".to_vec()),
+            (b":authority".to_vec(), b"oracle.example".to_vec()),
+            (b":path".to_vec(), b"/v1/qpack".to_vec()),
+            (b"x-qpack-oracle".to_vec(), b"marbhttp-h3".to_vec()),
+        ],
+        vec![
+            (b":method".to_vec(), b"POST".to_vec()),
+            (b":scheme".to_vec(), b"https".to_vec()),
+            (b":authority".to_vec(), b"oracle.example".to_vec()),
+            (b":path".to_vec(), b"/v1/qpack".to_vec()),
+            (b"content-type".to_vec(), b"application/json".to_vec()),
+            (b"x-qpack-oracle".to_vec(), b"marbhttp-h3".to_vec()),
+        ],
+    ]
+}
+type HeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;
+fn decode_qifs_stream_to_qif(raw: &[u8], cap: usize, max_blocked: u64) -> Result<String, String> {
+    let mut dec = QpackDecoder::new(cap, max_blocked);
+    let mut sc = QpackScratch::new();
+    let mut enc_buf = Vec::new();
+    let mut decoded_blocks: Vec<(u64, HeaderPairs)> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 12 <= raw.len() {
+        let sid = u64::from_be_bytes(raw[pos..pos + 8].try_into().map_err(|_| "qifs sid".to_string())?);
+        let len = u32::from_be_bytes(raw[pos + 8..pos + 12].try_into().map_err(|_| "qifs len".to_string())?) as usize;
+        let pl = raw.get(pos + 12..pos + 12 + len).ok_or_else(|| "truncated QIFS record".to_string())?;
+        pos += 12 + len;
+        if sid == 0 {
+            enc_buf.extend_from_slice(pl);
+            let n = dec.feed_encoder_stream(&enc_buf).map_err(|e| format!("qpack encoder stream: {e:?}"))?;
+            enc_buf.drain(..n);
+            while let Some(res) = dec.pop_unblocked(&mut sc) {
+                let (u, _) = res.map_err(|e| format!("qpack unblock: {e:?}"))?;
+                let pairs = sc.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+                decoded_blocks.push((u, pairs));
+            }
+        } else {
+            match dec.decode_field_section_or_block(sid, pl, &mut sc, 1_048_576) {
+                Ok(QpackDecodeStatus::Decoded(_)) => {
+                    let pairs = sc.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+                    decoded_blocks.push((sid, pairs));
+                }
+                Ok(QpackDecodeStatus::Blocked { .. }) => {}
+                Err(e) => return Err(format!("qpack decode stream {sid}: {e:?}")),
+            }
+        }
+    }
+    if pos != raw.len() || !enc_buf.is_empty() || dec.blocked_stream_count() != 0 {
+        return Err("incomplete QIFS stream or remaining blocked streams".into());
+    }
+    decoded_blocks.sort_by_key(|(sid, _)| *sid);
+    let mut out = String::new();
+    for (_, pairs) in decoded_blocks {
+        for (k, v) in pairs {
+            let ks = std::str::from_utf8(&k).map_err(|_| "non-utf8 header name".to_string())?;
+            let vs = std::str::from_utf8(&v).map_err(|_| "non-utf8 header value".to_string())?;
+            out.push_str(ks);
+            out.push('\t');
+            out.push_str(vs);
             out.push('\n');
         }
-        Ok(out)
+        out.push('\n');
     }
-    const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
-    fn read_stdin_bounded() -> Result<Vec<u8>, String> {
-        let mut raw = Vec::new();
-        std::io::stdin().take((MAX_STDIN_BYTES + 1) as u64).read_to_end(&mut raw).map_err(|e| format!("read stdin: {e}"))?;
-        if raw.len() > MAX_STDIN_BYTES {
-            return Err(format!("stdin exceeded {MAX_STDIN_BYTES} bytes"));
-        }
-        Ok(raw)
+    Ok(out)
+}
+const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
+fn read_stdin_bounded() -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    std::io::stdin().take((MAX_STDIN_BYTES + 1) as u64).read_to_end(&mut raw).map_err(|e| format!("read stdin: {e}"))?;
+    if raw.len() > MAX_STDIN_BYTES {
+        return Err(format!("stdin exceeded {MAX_STDIN_BYTES} bytes"));
     }
-    fn run_qpack_encode_qifs() -> Result<(), String> {
-        let raw = read_stdin_bounded()?;
-        let stdin_buf = String::from_utf8(raw).map_err(|e| format!("stdin utf-8: {e}"))?;
-        let blocks = if stdin_buf.trim().is_empty() { default_qifs_blocks() } else { parse_qif_text(&stdin_buf) };
-        if blocks.is_empty() {
-            return Err("no QIF header blocks to encode".into());
-        }
-        let wire = encode_qifs_blocks(&blocks, 4096);
-        std::io::stdout().write_all(&wire).map_err(|e| format!("write stdout: {e}"))
+    Ok(raw)
+}
+fn run_qpack_encode_qifs() -> Result<(), String> {
+    let raw = read_stdin_bounded()?;
+    let stdin_buf = String::from_utf8(raw).map_err(|e| format!("stdin utf-8: {e}"))?;
+    let blocks = if stdin_buf.trim().is_empty() { default_qifs_blocks() } else { parse_qif_text(&stdin_buf) };
+    if blocks.is_empty() {
+        return Err("no QIF header blocks to encode".into());
     }
-    fn run_qpack_decode_qifs() -> Result<(), String> {
-        let raw = read_stdin_bounded()?;
-        let qif = decode_qifs_stream_to_qif(&raw, 4096, 100)?;
-        std::io::stdout().write_all(qif.as_bytes()).map_err(|e| format!("write stdout: {e}"))
+    let wire = encode_qifs_blocks(&blocks, 4096);
+    std::io::stdout().write_all(&wire).map_err(|e| format!("write stdout: {e}"))
+}
+fn run_qpack_decode_qifs() -> Result<(), String> {
+    let raw = read_stdin_bounded()?;
+    let qif = decode_qifs_stream_to_qif(&raw, 4096, 100)?;
+    std::io::stdout().write_all(qif.as_bytes()).map_err(|e| format!("write stdout: {e}"))
+}
+fn dump_grammar_seeds(dir: &Path) -> Result<usize, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create_dir_all: {e}"))?;
+    let (mut h2_blk, mut h3_blk, mut h3_f) = (Vec::new(), Vec::new(), Vec::new());
+    HpackEncoder::new(4096).encode_into(SEED_HDRS, &mut h2_blk);
+    let mut h2_f = vec![0u8, 0, h2_blk.len() as u8, 0x01, 0x04, 0, 0, 0, 1];
+    h2_f.extend_from_slice(&h2_blk);
+    QpackEncoder::new(0, false).encode_field_section(SEED_HDRS, &mut h3_blk, None);
+    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &h3_blk }, &mut h3_f).map_err(|e| format!("encode_h3_frame: {e:?}"))?;
+    let seeds: [(&str, &[u8]); 8] = [
+        ("h1_valid.bin", b"GET /v1/items?a=1 HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"),
+        ("h1_smug_cl_te.bin", b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        ("h1_smug_h2c.bin", b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n"),
+        ("chunked_valid.bin", b"4;ext=1\r\nWiki\r\n0\r\nX-Sig: ok\r\n\r\n"),
+        ("uri_ipv6.bin", b"https://[2001:db8::1]:8443/v1/items?a=1&b=2"),
+        ("range_multi.bin", b"bytes=0-499, 500-999, -200"),
+        ("h2_headers_frame.bin", &h2_f),
+        ("h3_headers_frame.bin", &h3_f),
+    ];
+    for (n, b) in seeds {
+        fs::write(dir.join(n), b).map_err(|e| format!("write {n}: {e}"))?;
     }
-    fn dump_grammar_seeds(dir: &Path) -> Result<usize, String> {
-        fs::create_dir_all(dir).map_err(|e| format!("create_dir_all: {e}"))?;
-        let (mut h2_blk, mut h3_blk, mut h3_f) = (Vec::new(), Vec::new(), Vec::new());
-        HpackEncoder::new(4096).encode_into(SEED_HDRS, &mut h2_blk); let mut h2_f = vec![0u8, 0, h2_blk.len() as u8, 0x01, 0x04, 0, 0, 0, 1]; h2_f.extend_from_slice(&h2_blk);
-        QpackEncoder::new(0, false).encode_field_section(SEED_HDRS, &mut h3_blk, None); encode_h3_frame(&H3Frame::Headers { encoded_field_section: &h3_blk }, &mut h3_f).map_err(|e| format!("encode_h3_frame: {e:?}"))?;
-        let seeds: [(&str, &[u8]); 8] = [("h1_valid.bin", b"GET /v1/items?a=1 HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"), ("h1_smug_cl_te.bin", b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"), ("h1_smug_h2c.bin", b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n"), ("chunked_valid.bin", b"4;ext=1\r\nWiki\r\n0\r\nX-Sig: ok\r\n\r\n"), ("uri_ipv6.bin", b"https://[2001:db8::1]:8443/v1/items?a=1&b=2"), ("range_multi.bin", b"bytes=0-499, 500-999, -200"), ("h2_headers_frame.bin", &h2_f), ("h3_headers_frame.bin", &h3_f)];
-        for (n, b) in seeds { fs::write(dir.join(n), b).map_err(|e| format!("write {n}: {e}"))?; } Ok(seeds.len())
+    Ok(seeds.len())
+}
+fn verify_h1_qpack_wire_diff() -> Result<(), String> {
+    let h1_valid = b"GET /diff/oracle?x=1 HTTP/1.1\r\nHost: oracle.example\r\nAccept: application/json\r\n\r\n";
+    let mut mh_req = marbhttp_header::span::Request::default();
+    let mh_ok = matches!(marbhttp_header::span::parse_request_secure_default(h1_valid, &mut mh_req), Ok(marbhttp_header::span::SecureStatus::Complete(_)));
+    let mut hp_hdrs = [httparse::EMPTY_HEADER; 32];
+    let mut hp_req = httparse::Request::new(&mut hp_hdrs);
+    let hp_ok = matches!(hp_req.parse(h1_valid), Ok(httparse::Status::Complete(_)));
+    let mut ntex_req = ntex_httparse::Request::default();
+    let ntex_ok = matches!(ntex_req.parse(h1_valid), Ok(ntex_httparse::Status::Complete(_)));
+    if !(mh_ok && hp_ok && ntex_ok) {
+        return Err("H1 wire diff oracle failed on valid request".into());
     }
-    fn verify_h1_qpack_wire_diff() -> Result<(), String> {
-        let h1_valid = b"GET /diff/oracle?x=1 HTTP/1.1\r\nHost: oracle.example\r\nAccept: application/json\r\n\r\n";
-        let mut mh_req = marbhttp_header::span::Request::default();
-        let mh_ok = matches!(marbhttp_header::span::parse_request_secure_default(h1_valid, &mut mh_req), Ok(marbhttp_header::span::SecureStatus::Complete(_)));
-        let mut hp_hdrs = [httparse::EMPTY_HEADER; 32];
-        let mut hp_req = httparse::Request::new(&mut hp_hdrs);
-        let hp_ok = matches!(hp_req.parse(h1_valid), Ok(httparse::Status::Complete(_)));
-        let mut ntex_req = ntex_httparse::Request::default();
-        let ntex_ok = matches!(ntex_req.parse(h1_valid), Ok(ntex_httparse::Status::Complete(_)));
-        if !(mh_ok && hp_ok && ntex_ok) {
-            return Err("H1 wire diff oracle failed on valid request".into());
-        }
-        let mut qenc = QpackEncoder::new(4096, true);
-        let (mut enc_stream, mut field_sec) = (Vec::new(), Vec::new());
-        qenc.encode_field_section(
-            &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/diff"), (b":authority", b"oracle.example"), (b"x-wire-diff", b"marbhttp-qpack")],
-            &mut field_sec,
-            Some(&mut enc_stream),
-        );
-        let mut qdec = QpackDecoder::new(4096, 16);
-        let mut qsc = QpackScratch::new();
-        qdec.feed_encoder_stream(&enc_stream).map_err(|e| format!("qpack encoder stream: {e:?}"))?;
-        qdec.decode_field_section(&field_sec, &mut qsc, 65_536).map_err(|e| format!("qpack decode: {e:?}"))?;
-        if !qsc.iter().any(|(n, v)| n == b"x-wire-diff" && v == b"marbhttp-qpack") {
-            return Err("QPACK dynamic wire diff mismatch".into());
-        }
-        Ok(())
+    let mut qenc = QpackEncoder::new(4096, true);
+    let (mut enc_stream, mut field_sec) = (Vec::new(), Vec::new());
+    qenc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/diff"), (b":authority", b"oracle.example"), (b"x-wire-diff", b"marbhttp-qpack")], &mut field_sec, Some(&mut enc_stream));
+    let mut qdec = QpackDecoder::new(4096, 16);
+    let mut qsc = QpackScratch::new();
+    qdec.feed_encoder_stream(&enc_stream).map_err(|e| format!("qpack encoder stream: {e:?}"))?;
+    qdec.decode_field_section(&field_sec, &mut qsc, 65_536).map_err(|e| format!("qpack decode: {e:?}"))?;
+    if !qsc.iter().any(|(n, v)| n == b"x-wire-diff" && v == b"marbhttp-qpack") {
+        return Err("QPACK dynamic wire diff mismatch".into());
     }
-    fn run_self_test() -> Result<(), String> {
-        assert!(handle_stdin_mode("h1", b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").is_ok() && handle_stdin_mode("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n").is_err() && handle_stdin_mode("uri", b"https://api.example.com:8443/v1?x=1").is_ok() && handle_stdin_mode("uri", b"http://evil.com\\@good.com/").is_err());
-        assert_eq!((handle_stdin_mode("range", b"bytes=0-499, 500-999"), handle_stdin_mode("chunked", b"4\r\nWiki\r\n0\r\n\r\n")), (Ok(2), Ok(4)));
-        verify_h1_loopback_suite()?;
-        verify_h2c_loopback_roundtrip(*b"mh2probe", b"/health", b"ok", b"proto", b"loopback-h2c-payload")?;
-        verify_h3_udp_loopback()?;
-        verify_h3_wt_udp_loopback()?;
-        verify_httpbin_loopback()?;
-        verify_h1_qpack_wire_diff()?;
-        bench::stateful_fuzz::verify_wave112_114_invariants()?;
-        #[cfg(feature = "h3-quic")]
-        h3_quic::verify_h3_quic_loopback()?;
-        let tmp = std::env::temp_dir().join(format!("marbhttp_proto_harness_{}", std::process::id())); let _ = fs::remove_dir_all(&tmp);
-        let seeds = dump_grammar_seeds(&tmp.join("seeds"))?;
-        assert_eq!((handle_stdin_mode("h2", &fs::read(tmp.join("seeds/h2_headers_frame.bin")).map_err(|e| e.to_string())?), handle_stdin_mode("h3", &fs::read(tmp.join("seeds/h3_headers_frame.bin")).map_err(|e| e.to_string())?)), (Ok(4), Ok(4)));
-        let qlog_bytes = emit_qlog_trace(&tmp.join("trace.sqlog"))?; assert!(qlog_bytes > 100);
-        let h3i_qlog_bytes = emit_h3i_qlog_replay(&tmp.join("h3i_replay.sqlog"))?; assert!(h3i_qlog_bytes > 100);
-        let qifs_blocks = default_qifs_blocks();
-        let qifs_wire = encode_qifs_blocks(&qifs_blocks, 4096);
-        let qifs_decoded = decode_qifs_stream_to_qif(&qifs_wire, 4096, 100)?;
-        assert_eq!(parse_qif_text(&qifs_decoded), qifs_blocks);
-        let _ = fs::remove_dir_all(&tmp);
-        let h3_quic_tag = if cfg!(feature = "h3-quic") { ", loopback_h3_quic=3/3" } else { "" };
-        println!("proto_harness: PASS (stdin=6 modes, loopback_h1=4/4, loopback_h2c=4/4, loopback_h3_udp=2/2, loopback_h3_wt_udp=10/10{h3_quic_tag}, loopback_httpbin=4/4, wire_diff=h1+qpack+qifs, grammar_seeds={seeds}, qlog_bytes={qlog_bytes}, h3i_qlog_bytes={h3i_qlog_bytes})"); Ok(())
+    Ok(())
+}
+fn run_self_test() -> Result<(), String> {
+    assert!(
+        handle_stdin_mode("h1", b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").is_ok()
+            && handle_stdin_mode("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n").is_err()
+            && handle_stdin_mode("uri", b"https://api.example.com:8443/v1?x=1").is_ok()
+            && handle_stdin_mode("uri", b"http://evil.com\\@good.com/").is_err()
+    );
+    assert_eq!((handle_stdin_mode("range", b"bytes=0-499, 500-999"), handle_stdin_mode("chunked", b"4\r\nWiki\r\n0\r\n\r\n")), (Ok(2), Ok(4)));
+    verify_h1_loopback_suite()?;
+    verify_h2c_loopback_roundtrip(*b"mh2probe", b"/health", b"ok", b"proto", b"loopback-h2c-payload")?;
+    verify_h3_udp_loopback()?;
+    verify_h3_wt_udp_loopback()?;
+    verify_httpbin_loopback()?;
+    verify_h1_qpack_wire_diff()?;
+    bench::stateful_fuzz::verify_wave112_114_invariants()?;
+    #[cfg(feature = "h3-quic")]
+    h3_quic::verify_h3_quic_loopback()?;
+    let tmp = std::env::temp_dir().join(format!("marbhttp_proto_harness_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let seeds = dump_grammar_seeds(&tmp.join("seeds"))?;
+    assert_eq!(
+        (handle_stdin_mode("h2", &fs::read(tmp.join("seeds/h2_headers_frame.bin")).map_err(|e| e.to_string())?), handle_stdin_mode("h3", &fs::read(tmp.join("seeds/h3_headers_frame.bin")).map_err(|e| e.to_string())?)),
+        (Ok(4), Ok(4))
+    );
+    let qlog_bytes = emit_qlog_trace(&tmp.join("trace.sqlog"))?;
+    assert!(qlog_bytes > 100);
+    let h3i_qlog_bytes = emit_h3i_qlog_replay(&tmp.join("h3i_replay.sqlog"))?;
+    assert!(h3i_qlog_bytes > 100);
+    let qifs_blocks = default_qifs_blocks();
+    let qifs_wire = encode_qifs_blocks(&qifs_blocks, 4096);
+    let qifs_decoded = decode_qifs_stream_to_qif(&qifs_wire, 4096, 100)?;
+    assert_eq!(parse_qif_text(&qifs_decoded), qifs_blocks);
+    let _ = fs::remove_dir_all(&tmp);
+    let h3_quic_tag = if cfg!(feature = "h3-quic") { ", loopback_h3_quic=3/3" } else { "" };
+    println!(
+        concat!(
+            "proto_harness: PASS (stdin=6 modes, loopback_h1=4/4, loopback_h2c=4/4, ",
+            "loopback_h3_udp=2/2, loopback_h3_wt_udp=10/10{}, loopback_httpbin=4/4, ",
+            "wire_diff=h1+qpack+qifs, grammar_seeds={}, qlog_bytes={}, h3i_qlog_bytes={})"
+        ),
+        h3_quic_tag, seeds, qlog_bytes, h3i_qlog_bytes
+    );
+    Ok(())
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProtoCmd {
+    Help,
+    SelfTest,
+    Stdin(String),
+    TcpServer(String),
+    H2TcpServer(String),
+    H3UdpServer(String),
+    H3QuicServer(String),
+    H3QuicClient(String),
+    QuicInteropEndpoint,
+    HttpbinServer(String),
+    EmitQlog(PathBuf),
+    EmitH3iQlog(PathBuf),
+    QpackEncodeQifs,
+    QpackDecodeQifs,
+    DumpGrammarSeeds(PathBuf),
+}
+fn parse_cli_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCmd, String> {
+    let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    if args.is_empty() {
+        return Ok(ProtoCmd::Help);
     }
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum ProtoCmd {
-        Help,
-        SelfTest,
-        Stdin(String),
-        TcpServer(String),
-        H2TcpServer(String),
-        H3UdpServer(String),
-        H3QuicServer(String),
-        H3QuicClient(String),
-        QuicInteropEndpoint,
-        HttpbinServer(String),
-        EmitQlog(PathBuf),
-        EmitH3iQlog(PathBuf),
-        QpackEncodeQifs,
-        QpackDecodeQifs,
-        DumpGrammarSeeds(PathBuf),
-    }
-    fn parse_cli_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCmd, String> {
-        let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
-        if args.is_empty() { return Ok(ProtoCmd::Help); }
-        let ((fl, inl), no_extra) = (split_flag(&args[0]), |n: usize| args.get(n).map_or(Ok(()), |e| Err(format!("unexpected trailing argument '{e}'"))));
-        let req_val = |flag: &str, desc: &str| -> Result<String, String> {
-            let (v, n) = match inl { Some(v) => (v, 1), None => (args.get(1).map(String::as_str).ok_or_else(|| format!("{flag} requires {desc}"))?, 2) };
-            if v.is_empty() { return Err(format!("{flag} value cannot be empty")); } no_extra(n)?; Ok(v.to_string())
+    let ((fl, inl), no_extra) = (split_flag(&args[0]), |n: usize| args.get(n).map_or(Ok(()), |e| Err(format!("unexpected trailing argument '{e}'"))));
+    let req_val = |flag: &str, desc: &str| -> Result<String, String> {
+        let (v, n) = match inl {
+            Some(v) => (v, 1),
+            None => (args.get(1).map(String::as_str).ok_or_else(|| format!("{flag} requires {desc}"))?, 2),
         };
-        let opt_addr = |flag: &str, def: &str| -> Result<String, String> { match inl { Some("") => Err(format!("{flag} address cannot be empty")), Some(v) => { no_extra(1)?; Ok(v.to_string()) } None => match args.get(1).map(String::as_str) { None => Ok(def.to_string()), Some(v) if v.is_empty() || v.starts_with('-') => Err(format!("unexpected argument '{v}'")), Some(v) => { no_extra(2)?; Ok(v.to_string()) } } } };
-        match fl {
-            "-h" | "--help" if inl.is_none() => { no_extra(1)?; Ok(ProtoCmd::Help) }
-            "--self-test" if inl.is_none() => { no_extra(1)?; Ok(ProtoCmd::SelfTest) }
-            "--stdin" => { let m = req_val("--stdin", "a mode (h1|h2|h3|uri|range|chunked)")?; if !matches!(m.as_str(), "h1" | "h2" | "h3" | "uri" | "range" | "chunked") { return Err(format!("unknown --stdin mode '{m}'")); } Ok(ProtoCmd::Stdin(m)) }
-            "--tcp-server" => Ok(ProtoCmd::TcpServer(opt_addr("--tcp-server", "127.0.0.1:18080")?)),
-            "--h2-tcp-server" => Ok(ProtoCmd::H2TcpServer(opt_addr("--h2-tcp-server", "127.0.0.1:18082")?)),
-            "--h3-udp-server" => Ok(ProtoCmd::H3UdpServer(opt_addr("--h3-udp-server", "127.0.0.1:18083")?)),
-            "--h3-quic-server" => Ok(ProtoCmd::H3QuicServer(opt_addr("--h3-quic-server", "127.0.0.1:18443")?)),
-            "--h3-quic-client" => Ok(ProtoCmd::H3QuicClient(req_val("--h3-quic-client", "a target URL or host:port")?)),
-            "--quic-interop-endpoint" if inl.is_none() => { no_extra(1)?; Ok(ProtoCmd::QuicInteropEndpoint) }
-            "--httpbin-server" => Ok(ProtoCmd::HttpbinServer(opt_addr("--httpbin-server", "127.0.0.1:18084")?)),
-            "--emit-qlog" => Ok(ProtoCmd::EmitQlog(PathBuf::from(req_val("--emit-qlog", "an output path")?))),
-            "--emit-h3i-qlog" => Ok(ProtoCmd::EmitH3iQlog(PathBuf::from(req_val("--emit-h3i-qlog", "an output path")?))),
-            "--qpack-encode-qifs" if inl.is_none() => { no_extra(1)?; Ok(ProtoCmd::QpackEncodeQifs) }
-            "--qpack-decode-qifs" if inl.is_none() => { no_extra(1)?; Ok(ProtoCmd::QpackDecodeQifs) }
-            "--dump-grammar-seeds" => Ok(ProtoCmd::DumpGrammarSeeds(PathBuf::from(req_val("--dump-grammar-seeds", "an output directory")?))),
-            _ => Err(format!("unknown argument '{}'", args[0])),
+        if v.is_empty() {
+            return Err(format!("{flag} value cannot be empty"));
+        }
+        no_extra(n)?;
+        Ok(v.to_string())
+    };
+    let opt_addr = |flag: &str, def: &str| -> Result<String, String> {
+        match inl {
+            Some("") => Err(format!("{flag} address cannot be empty")),
+            Some(v) => {
+                no_extra(1)?;
+                Ok(v.to_string())
+            }
+            None => match args.get(1).map(String::as_str) {
+                None => Ok(def.to_string()),
+                Some(v) if v.is_empty() || v.starts_with('-') => Err(format!("unexpected argument '{v}'")),
+                Some(v) => {
+                    no_extra(2)?;
+                    Ok(v.to_string())
+                }
+            },
+        }
+    };
+    match fl {
+        "-h" | "--help" if inl.is_none() => {
+            no_extra(1)?;
+            Ok(ProtoCmd::Help)
+        }
+        "--self-test" if inl.is_none() => {
+            no_extra(1)?;
+            Ok(ProtoCmd::SelfTest)
+        }
+        "--stdin" => {
+            let m = req_val("--stdin", "a mode (h1|h2|h3|uri|range|chunked)")?;
+            if !matches!(m.as_str(), "h1" | "h2" | "h3" | "uri" | "range" | "chunked") {
+                return Err(format!("unknown --stdin mode '{m}'"));
+            }
+            Ok(ProtoCmd::Stdin(m))
+        }
+        "--tcp-server" => Ok(ProtoCmd::TcpServer(opt_addr("--tcp-server", "127.0.0.1:18080")?)),
+        "--h2-tcp-server" => Ok(ProtoCmd::H2TcpServer(opt_addr("--h2-tcp-server", "127.0.0.1:18082")?)),
+        "--h3-udp-server" => Ok(ProtoCmd::H3UdpServer(opt_addr("--h3-udp-server", "127.0.0.1:18083")?)),
+        "--h3-quic-server" => Ok(ProtoCmd::H3QuicServer(opt_addr("--h3-quic-server", "127.0.0.1:18443")?)),
+        "--h3-quic-client" => Ok(ProtoCmd::H3QuicClient(req_val("--h3-quic-client", "a target URL or host:port")?)),
+        "--quic-interop-endpoint" if inl.is_none() => {
+            no_extra(1)?;
+            Ok(ProtoCmd::QuicInteropEndpoint)
+        }
+        "--httpbin-server" => Ok(ProtoCmd::HttpbinServer(opt_addr("--httpbin-server", "127.0.0.1:18084")?)),
+        "--emit-qlog" => Ok(ProtoCmd::EmitQlog(PathBuf::from(req_val("--emit-qlog", "an output path")?))),
+        "--emit-h3i-qlog" => Ok(ProtoCmd::EmitH3iQlog(PathBuf::from(req_val("--emit-h3i-qlog", "an output path")?))),
+        "--qpack-encode-qifs" if inl.is_none() => {
+            no_extra(1)?;
+            Ok(ProtoCmd::QpackEncodeQifs)
+        }
+        "--qpack-decode-qifs" if inl.is_none() => {
+            no_extra(1)?;
+            Ok(ProtoCmd::QpackDecodeQifs)
+        }
+        "--dump-grammar-seeds" => Ok(ProtoCmd::DumpGrammarSeeds(PathBuf::from(req_val("--dump-grammar-seeds", "an output directory")?))),
+        _ => Err(format!("unknown argument '{}'", args[0])),
+    }
+}
+fn run_stdin_bytes(mode: &str, buf: &[u8]) -> ExitCode {
+    match handle_stdin_mode(mode, buf) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err("unknown_mode") => {
+            eprintln!("error: unknown stdin mode '{mode}'");
+            ExitCode::from(2)
+        }
+        Err(r) => {
+            eprintln!("proto_harness: stdin {mode} invalid: {r}");
+            ExitCode::FAILURE
         }
     }
-    fn run_stdin_bytes(mode: &str, buf: &[u8]) -> ExitCode { match handle_stdin_mode(mode, buf) { Ok(_) => ExitCode::SUCCESS, Err("unknown_mode") => { eprintln!("error: unknown stdin mode '{mode}'"); ExitCode::from(2) } Err(r) => { eprintln!("proto_harness: stdin {mode} invalid: {r}"); ExitCode::FAILURE } } }
-    fn run_res(res: Result<(), String>) -> ExitCode { match res { Ok(()) => ExitCode::SUCCESS, Err(e) => { eprintln!("proto_harness: {e}"); ExitCode::FAILURE } } }
-    fn main() -> ExitCode {
-        let cmd = match parse_cli_args(std::env::args().skip(1)) { Ok(c) => c, Err(e) => { eprintln!("error: {e}"); return ExitCode::from(2); } };
-        match cmd {
-            ProtoCmd::Help => { println!("{USAGE}"); ExitCode::SUCCESS }
-            ProtoCmd::SelfTest => run_res(run_self_test().map_err(|e| format!("FAIL: {e}"))),
-            ProtoCmd::Stdin(m) => match read_stdin_bounded() { Ok(b) => run_stdin_bytes(&m, &b), Err(e) => { eprintln!("proto_harness: {e}"); ExitCode::FAILURE } }
-            ProtoCmd::TcpServer(a) => run_res(run_server(&a, "h1", serve_h1_conn)),
-            ProtoCmd::H2TcpServer(a) => run_res(run_server(&a, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto"))),
-            ProtoCmd::H3UdpServer(a) => run_res(run_h3_udp_server(&a)),
-            ProtoCmd::H3QuicServer(a) => run_res(h3_quic::run_h3_quic_server(&a)),
-            ProtoCmd::H3QuicClient(t) => run_res(h3_quic::run_h3_quic_client(&t)),
-            ProtoCmd::QuicInteropEndpoint => h3_quic::run_quic_interop_endpoint(),
-            ProtoCmd::HttpbinServer(a) => run_res(run_httpbin_server(&a)),
-            ProtoCmd::EmitQlog(p) => run_res(emit_qlog_trace(&p).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {}", p.display()))),
-            ProtoCmd::EmitH3iQlog(p) => run_res(emit_h3i_qlog_replay(&p).map(|n| println!("proto_harness: wrote h3i qlog JSON-SEQ ({n} bytes) to {}", p.display()))),
-            ProtoCmd::QpackEncodeQifs => run_res(run_qpack_encode_qifs()),
-            ProtoCmd::QpackDecodeQifs => run_res(run_qpack_decode_qifs()),
-            ProtoCmd::DumpGrammarSeeds(d) => run_res(dump_grammar_seeds(&d).map(|n| println!("proto_harness: wrote {n} grammar seed files to {}", d.display()))),
+}
+fn run_res(res: Result<(), String>) -> ExitCode {
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("proto_harness: {e}");
+            ExitCode::FAILURE
         }
+    }
+}
+fn main() -> ExitCode {
+    let cmd = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match cmd {
+        ProtoCmd::Help => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        ProtoCmd::SelfTest => run_res(run_self_test().map_err(|e| format!("FAIL: {e}"))),
+        ProtoCmd::Stdin(m) => match read_stdin_bounded() {
+            Ok(b) => run_stdin_bytes(&m, &b),
+            Err(e) => {
+                eprintln!("proto_harness: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        ProtoCmd::TcpServer(a) => run_res(run_server(&a, "h1", serve_h1_conn)),
+        ProtoCmd::H2TcpServer(a) => run_res(run_server(&a, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto"))),
+        ProtoCmd::H3UdpServer(a) => run_res(run_h3_udp_server(&a)),
+        ProtoCmd::H3QuicServer(a) => run_res(h3_quic::run_h3_quic_server(&a)),
+        ProtoCmd::H3QuicClient(t) => run_res(h3_quic::run_h3_quic_client(&t)),
+        ProtoCmd::QuicInteropEndpoint => h3_quic::run_quic_interop_endpoint(),
+        ProtoCmd::HttpbinServer(a) => run_res(run_httpbin_server(&a)),
+        ProtoCmd::EmitQlog(p) => run_res(emit_qlog_trace(&p).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {}", p.display()))),
+        ProtoCmd::EmitH3iQlog(p) => run_res(emit_h3i_qlog_replay(&p).map(|n| println!("proto_harness: wrote h3i qlog JSON-SEQ ({n} bytes) to {}", p.display()))),
+        ProtoCmd::QpackEncodeQifs => run_res(run_qpack_encode_qifs()),
+        ProtoCmd::QpackDecodeQifs => run_res(run_qpack_decode_qifs()),
+        ProtoCmd::DumpGrammarSeeds(d) => run_res(dump_grammar_seeds(&d).map(|n| println!("proto_harness: wrote {n} grammar seed files to {}", d.display()))),
     }
 }
 
@@ -880,132 +1031,152 @@ mod h3_quic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    items! {
-        #[test] fn proto_harness_self_test_passes() { run_self_test().unwrap(); }
-        #[cfg(feature = "h3-quic")]
-        #[test] fn proto_harness_h3_quic_loopback_passes() { h3_quic::verify_h3_quic_loopback().unwrap(); }
-        #[test] fn proto_harness_cli_supports_inline_and_separate_flags() {
-            for (a, e) in [
-                (&[][..], ProtoCmd::Help),
-                (&["-h"], ProtoCmd::Help),
-                (&["--help"], ProtoCmd::Help),
-                (&["--self-test"], ProtoCmd::SelfTest),
-                (&["--stdin", "h1"], ProtoCmd::Stdin("h1".into())),
-                (&["--stdin=h3"], ProtoCmd::Stdin("h3".into())),
-                (&["--tcp-server"], ProtoCmd::TcpServer("127.0.0.1:18080".into())),
-                (&["--tcp-server", "127.0.0.1:9000"], ProtoCmd::TcpServer("127.0.0.1:9000".into())),
-                (&["--tcp-server=127.0.0.1:9001"], ProtoCmd::TcpServer("127.0.0.1:9001".into())),
-                (&["--h2-tcp-server"], ProtoCmd::H2TcpServer("127.0.0.1:18082".into())),
-                (&["--h2-tcp-server=127.0.0.1:9002"], ProtoCmd::H2TcpServer("127.0.0.1:9002".into())),
-                (&["--h3-udp-server"], ProtoCmd::H3UdpServer("127.0.0.1:18083".into())),
-                (&["--h3-udp-server=127.0.0.1:9003"], ProtoCmd::H3UdpServer("127.0.0.1:9003".into())),
-                (&["--h3-quic-server"], ProtoCmd::H3QuicServer("127.0.0.1:18443".into())),
-                (&["--h3-quic-server=127.0.0.1:9443"], ProtoCmd::H3QuicServer("127.0.0.1:9443".into())),
-                (&["--h3-quic-client", "https://127.0.0.1:9443/"], ProtoCmd::H3QuicClient("https://127.0.0.1:9443/".into())),
-                (&["--h3-quic-client=127.0.0.1:9443"], ProtoCmd::H3QuicClient("127.0.0.1:9443".into())),
-                (&["--quic-interop-endpoint"], ProtoCmd::QuicInteropEndpoint),
-                (&["--httpbin-server"], ProtoCmd::HttpbinServer("127.0.0.1:18084".into())),
-                (&["--httpbin-server=127.0.0.1:9004"], ProtoCmd::HttpbinServer("127.0.0.1:9004".into())),
-                (&["--emit-qlog=/tmp/a.sqlog"], ProtoCmd::EmitQlog("/tmp/a.sqlog".into())),
-                (&["--emit-h3i-qlog", "/tmp/h3i.sqlog"], ProtoCmd::EmitH3iQlog("/tmp/h3i.sqlog".into())),
-                (&["--qpack-encode-qifs"], ProtoCmd::QpackEncodeQifs),
-                (&["--qpack-decode-qifs"], ProtoCmd::QpackDecodeQifs),
-                (&["--dump-grammar-seeds", "/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into())),
-                (&["--dump-grammar-seeds=/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into())),
-            ] {
-                assert_eq!(parse_cli_args(a.iter().copied()), Ok(e));
-            }
+
+    #[test]
+    fn proto_harness_self_test_passes() {
+        run_self_test().unwrap();
+    }
+    #[cfg(feature = "h3-quic")]
+    #[test]
+    fn proto_harness_h3_quic_loopback_passes() {
+        h3_quic::verify_h3_quic_loopback().unwrap();
+    }
+    #[test]
+    fn proto_harness_cli_supports_inline_and_separate_flags() {
+        for (a, e) in [
+            (&[][..], ProtoCmd::Help),
+            (&["-h"], ProtoCmd::Help),
+            (&["--help"], ProtoCmd::Help),
+            (&["--self-test"], ProtoCmd::SelfTest),
+            (&["--stdin", "h1"], ProtoCmd::Stdin("h1".into())),
+            (&["--stdin=h3"], ProtoCmd::Stdin("h3".into())),
+            (&["--tcp-server"], ProtoCmd::TcpServer("127.0.0.1:18080".into())),
+            (&["--tcp-server", "127.0.0.1:9000"], ProtoCmd::TcpServer("127.0.0.1:9000".into())),
+            (&["--tcp-server=127.0.0.1:9001"], ProtoCmd::TcpServer("127.0.0.1:9001".into())),
+            (&["--h2-tcp-server"], ProtoCmd::H2TcpServer("127.0.0.1:18082".into())),
+            (&["--h2-tcp-server=127.0.0.1:9002"], ProtoCmd::H2TcpServer("127.0.0.1:9002".into())),
+            (&["--h3-udp-server"], ProtoCmd::H3UdpServer("127.0.0.1:18083".into())),
+            (&["--h3-udp-server=127.0.0.1:9003"], ProtoCmd::H3UdpServer("127.0.0.1:9003".into())),
+            (&["--h3-quic-server"], ProtoCmd::H3QuicServer("127.0.0.1:18443".into())),
+            (&["--h3-quic-server=127.0.0.1:9443"], ProtoCmd::H3QuicServer("127.0.0.1:9443".into())),
+            (&["--h3-quic-client", "https://127.0.0.1:9443/"], ProtoCmd::H3QuicClient("https://127.0.0.1:9443/".into())),
+            (&["--h3-quic-client=127.0.0.1:9443"], ProtoCmd::H3QuicClient("127.0.0.1:9443".into())),
+            (&["--quic-interop-endpoint"], ProtoCmd::QuicInteropEndpoint),
+            (&["--httpbin-server"], ProtoCmd::HttpbinServer("127.0.0.1:18084".into())),
+            (&["--httpbin-server=127.0.0.1:9004"], ProtoCmd::HttpbinServer("127.0.0.1:9004".into())),
+            (&["--emit-qlog=/tmp/a.sqlog"], ProtoCmd::EmitQlog("/tmp/a.sqlog".into())),
+            (&["--emit-h3i-qlog", "/tmp/h3i.sqlog"], ProtoCmd::EmitH3iQlog("/tmp/h3i.sqlog".into())),
+            (&["--qpack-encode-qifs"], ProtoCmd::QpackEncodeQifs),
+            (&["--qpack-decode-qifs"], ProtoCmd::QpackDecodeQifs),
+            (&["--dump-grammar-seeds", "/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into())),
+            (&["--dump-grammar-seeds=/tmp/seeds"], ProtoCmd::DumpGrammarSeeds("/tmp/seeds".into())),
+        ] {
+            assert_eq!(parse_cli_args(a.iter().copied()), Ok(e));
         }
-        #[test] fn proto_harness_cli_rejects_unknown_and_trailing_flags() {
-            for b in [
-                &["--unknown"][..],
-                &["--self-test", "--extra"],
-                &["--self-test=1"],
-                &["--help", "--extra"],
-                &["--stdin"],
-                &["--stdin="],
-                &["--stdin=bogus"],
-                &["--stdin", "h1", "--extra"],
-                &["--stdin=h1", "extra"],
-                &["--emit-qlog"],
-                &["--emit-qlog="],
-                &["--emit-qlog", "a.sqlog", "extra"],
-                &["--emit-h3i-qlog"],
-                &["--emit-h3i-qlog="],
-                &["--h3-quic-client"],
-                &["--h3-quic-client="],
-                &["--quic-interop-endpoint=1"],
-                &["--qpack-encode-qifs=1"],
-                &["--qpack-decode-qifs=1"],
-                &["--dump-grammar-seeds"],
-                &["--dump-grammar-seeds="],
-                &["--dump-grammar-seeds=/tmp/s", "--extra"],
-                &["--tcp-server="],
-                &["--tcp-server", "--extra"],
-                &["--h2-tcp-server="],
-                &["--h2-tcp-server", "--extra"],
-                &["--h3-udp-server="],
-                &["--h3-udp-server", "--extra"],
-                &["--h3-quic-server="],
-                &["--h3-quic-server", "--extra"],
-                &["--httpbin-server="],
-                &["--httpbin-server", "--extra"],
-            ] {
-                assert!(parse_cli_args(b.iter().copied()).is_err(), "{b:?}");
-            }
+    }
+    #[test]
+    fn proto_harness_cli_rejects_unknown_and_trailing_flags() {
+        for b in [
+            &["--unknown"][..],
+            &["--self-test", "--extra"],
+            &["--self-test=1"],
+            &["--help", "--extra"],
+            &["--stdin"],
+            &["--stdin="],
+            &["--stdin=bogus"],
+            &["--stdin", "h1", "--extra"],
+            &["--stdin=h1", "extra"],
+            &["--emit-qlog"],
+            &["--emit-qlog="],
+            &["--emit-qlog", "a.sqlog", "extra"],
+            &["--emit-h3i-qlog"],
+            &["--emit-h3i-qlog="],
+            &["--h3-quic-client"],
+            &["--h3-quic-client="],
+            &["--quic-interop-endpoint=1"],
+            &["--qpack-encode-qifs=1"],
+            &["--qpack-decode-qifs=1"],
+            &["--dump-grammar-seeds"],
+            &["--dump-grammar-seeds="],
+            &["--dump-grammar-seeds=/tmp/s", "--extra"],
+            &["--tcp-server="],
+            &["--tcp-server", "--extra"],
+            &["--h2-tcp-server="],
+            &["--h2-tcp-server", "--extra"],
+            &["--h3-udp-server="],
+            &["--h3-udp-server", "--extra"],
+            &["--h3-quic-server="],
+            &["--h3-quic-server", "--extra"],
+            &["--httpbin-server="],
+            &["--httpbin-server", "--extra"],
+        ] {
+            assert!(parse_cli_args(b.iter().copied()).is_err(), "{b:?}");
         }
-        #[test] fn proto_harness_stdin_mode_returns_nonzero_on_invalid_input() {
-            for &(m, b, e) in &[("h1", &b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], ExitCode::SUCCESS), ("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", ExitCode::FAILURE), ("uri", b"http://evil.com\\@good.com/", ExitCode::FAILURE), ("range", b"items=0-1", ExitCode::FAILURE), ("chunked", b"ZZ\r\n", ExitCode::FAILURE), ("bogus", b"", ExitCode::from(2))] { assert_eq!(run_stdin_bytes(m, b), e); }
+    }
+    #[test]
+    fn proto_harness_stdin_mode_returns_nonzero_on_invalid_input() {
+        for &(m, b, e) in &[
+            ("h1", &b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], ExitCode::SUCCESS),
+            ("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", ExitCode::FAILURE),
+            ("uri", b"http://evil.com\\@good.com/", ExitCode::FAILURE),
+            ("range", b"items=0-1", ExitCode::FAILURE),
+            ("chunked", b"ZZ\r\n", ExitCode::FAILURE),
+            ("bogus", b"", ExitCode::from(2)),
+        ] {
+            assert_eq!(run_stdin_bytes(m, b), e);
         }
-        #[test] fn proto_harness_h2_server_concurrent_and_negative_window() {
-            use bench::loopback::{h2_connect_and_handshake, h2_connect_client, h2c_client_roundtrip, read_h2_frame};
-            use marbhttp_h2::{H2Event, Setting, SettingId};
-            use std::io::Write;
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = l.local_addr().unwrap();
-            std::thread::spawn(move || { let _ = serve_listener(l, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto")); });
-            // Keep an idle H2 connection open so a single-threaded server would block for 2s.
-            let idle = h2_connect_client(addr).unwrap();
-            let t0 = std::time::Instant::now();
-            assert_eq!(h2c_client_roundtrip(addr, *b"conc1234", b"/health", H2_GET_BODY, b"echo").unwrap(), (true, true, true, true));
-            assert!(t0.elapsed() < std::time::Duration::from_millis(1500), "concurrent H2 connection blocked on idle peer");
-            drop(idle);
-            // Exercise h2spec 6.9.2.2 negative flow-control window with INITIAL_WINDOW_SIZE=3 -> 1.
-            let (mut c, mut cli, mut w, mut rb) = h2_connect_and_handshake(addr).unwrap();
-            w.clear();
-            cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 3 }], &mut w).unwrap();
-            let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"localhost"), (b":path", b"/")], true, &mut w).unwrap();
-            c.write_all(&w).unwrap();
-            let mut body = Vec::new();
-            fn read_data(c: &mut std::net::TcpStream, cli: &mut marbhttp_h2::H2Connection, rb: &mut Vec<u8>, body: &mut Vec<u8>, sid: u32, target_len: Option<usize>) {
-                let mut saw_end = false;
-                while target_len.map_or(!saw_end, |n| body.len() < n) {
-                    read_h2_frame(c, rb).unwrap();
-                    if let (H2Event::Data { stream_id, data, end_stream }, _) = cli.feed_frame(rb).unwrap() {
-                        assert_eq!(stream_id, sid);
-                        if target_len.is_some() {
-                            assert!(!end_stream, "body must exceed initial window for h2spec 6.9.2.2");
-                        }
-                        body.extend_from_slice(data);
-                        saw_end = end_stream;
+    }
+    #[test]
+    fn proto_harness_h2_server_concurrent_and_negative_window() {
+        use bench::loopback::{h2_connect_and_handshake, h2_connect_client, h2c_client_roundtrip, read_h2_frame};
+        use marbhttp_h2::{H2Event, Setting, SettingId};
+        use std::io::Write;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = serve_listener(l, "h2c", |s| serve_h2_conn(s, H2_GET_BODY, b"proto"));
+        });
+        // Keep an idle H2 connection open so a single-threaded server would block for 2s.
+        let idle = h2_connect_client(addr).unwrap();
+        let t0 = std::time::Instant::now();
+        assert_eq!(h2c_client_roundtrip(addr, *b"conc1234", b"/health", H2_GET_BODY, b"echo").unwrap(), (true, true, true, true));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(1500), "concurrent H2 connection blocked on idle peer");
+        drop(idle);
+        // Exercise h2spec 6.9.2.2 negative flow-control window with INITIAL_WINDOW_SIZE=3 -> 1.
+        let (mut c, mut cli, mut w, mut rb) = h2_connect_and_handshake(addr).unwrap();
+        w.clear();
+        cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 3 }], &mut w).unwrap();
+        let sid = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"localhost"), (b":path", b"/")], true, &mut w).unwrap();
+        c.write_all(&w).unwrap();
+        let mut body = Vec::new();
+        fn read_data(c: &mut std::net::TcpStream, cli: &mut marbhttp_h2::H2Connection, rb: &mut Vec<u8>, body: &mut Vec<u8>, sid: u32, target_len: Option<usize>) {
+            let mut saw_end = false;
+            while target_len.map_or(!saw_end, |n| body.len() < n) {
+                read_h2_frame(c, rb).unwrap();
+                if let (H2Event::Data { stream_id, data, end_stream }, _) = cli.feed_frame(rb).unwrap() {
+                    assert_eq!(stream_id, sid);
+                    if target_len.is_some() {
+                        assert!(!end_stream, "body must exceed initial window for h2spec 6.9.2.2");
                     }
+                    body.extend_from_slice(data);
+                    saw_end = end_stream;
                 }
             }
-            read_data(&mut c, &mut cli, &mut rb, &mut body, sid, Some(3));
-            assert_eq!(body, &H2_GET_BODY[..3]);
-            // Shrink INITIAL_WINDOW_SIZE to 1 (stream window becomes -2), then send WINDOW_UPDATE(2) -> 0 and WINDOW_UPDATE(1) -> 1.
-            w.clear();
-            cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 1 }], &mut w).unwrap();
-            cli.send_window_update(sid, 2, &mut w).unwrap();
-            cli.send_window_update(sid, 1, &mut w).unwrap();
-            c.write_all(&w).unwrap();
-            read_data(&mut c, &mut cli, &mut rb, &mut body, sid, Some(4));
-            assert_eq!(body, &H2_GET_BODY[..4]);
-            w.clear();
-            cli.send_window_update(sid, 64, &mut w).unwrap();
-            c.write_all(&w).unwrap();
-            read_data(&mut c, &mut cli, &mut rb, &mut body, sid, None);
-            assert_eq!(body, H2_GET_BODY);
         }
+        read_data(&mut c, &mut cli, &mut rb, &mut body, sid, Some(3));
+        assert_eq!(body, &H2_GET_BODY[..3]);
+        // Shrink INITIAL_WINDOW_SIZE to 1 (stream window becomes -2), then send WINDOW_UPDATE(2) -> 0 and WINDOW_UPDATE(1) -> 1.
+        w.clear();
+        cli.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 1 }], &mut w).unwrap();
+        cli.send_window_update(sid, 2, &mut w).unwrap();
+        cli.send_window_update(sid, 1, &mut w).unwrap();
+        c.write_all(&w).unwrap();
+        read_data(&mut c, &mut cli, &mut rb, &mut body, sid, Some(4));
+        assert_eq!(body, &H2_GET_BODY[..4]);
+        w.clear();
+        cli.send_window_update(sid, 64, &mut w).unwrap();
+        c.write_all(&w).unwrap();
+        read_data(&mut c, &mut cli, &mut rb, &mut body, sid, None);
+        assert_eq!(body, H2_GET_BODY);
     }
 }

@@ -2,7 +2,19 @@
 
 pub const ROBOTS_TXT: &[u8] = b"User-agent: *\nDisallow: /deny\n";
 
-pub const DENY_TXT: &[u8] = b"\n          .-''''''-.\n        .' _      _ '.\n       /   O      O   \\\n      :                :\n      |                |\n      :       __       :\n       \\  .-\"`  `\"-.  /\n        '.          .'\n          '-......-'\n     YOU SHOULDN'T BE HERE\n";
+pub const DENY_TXT: &[u8] = concat!(
+    "\n          .-''''''-.\n",
+    "        .' _      _ '.\n",
+    "       /   O      O   \\\n",
+    "      :                :\n",
+    "      |                |\n",
+    "      :       __       :\n",
+    "       \\  .-\"`  `\"-.  /\n",
+    "        '.          .'\n",
+    "          '-......-'\n",
+    "     YOU SHOULDN'T BE HERE\n"
+)
+.as_bytes();
 
 pub const TEAPOT_TXT: &[u8] = b"\n    -=[ teapot ]=-\n\n       _...._\n     .'  _ _ `.\n    | .\"` ^ `\". _,\n    \\_;`\"---\"`|//\n      |       ;/\n      \\_     _/\n        `\"\"\"`\n";
 
@@ -27,4 +39,10 @@ pub const NOT_FOUND_HTML: &[u8] =
 
 pub const METHOD_NOT_ALLOWED_HTML: &[u8] = b"<!doctype html>\n<html lang=en>\n<title>405 Method Not Allowed</title>\n<h1>Method Not Allowed</h1>\n<p>The method is not allowed for the requested URL.</p>\n";
 
-pub const INTERNAL_SERVER_ERROR_HTML: &[u8] = b"<!doctype html>\n<html lang=en>\n<title>500 Internal Server Error</title>\n<h1>Internal Server Error</h1>\n<p>The server encountered an internal error and was unable to complete your request. Either the server is overloaded or there is an error in the application.</p>\n";
+pub const INTERNAL_SERVER_ERROR_HTML: &[u8] = concat!(
+    "<!doctype html>\n<html lang=en>\n<title>500 Internal Server Error</title>\n",
+    "<h1>Internal Server Error</h1>\n",
+    "<p>The server encountered an internal error and was unable to complete your request. ",
+    "Either the server is overloaded or there is an error in the application.</p>\n"
+)
+.as_bytes();
