@@ -537,3 +537,85 @@ fn single_codec_feature_gating_encoder_decoder_coverage() {
         }
     }
 }
+
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
+#[test]
+fn rfc9842_dictionary_and_stacked_transcode_negotiation_and_pipelines() {
+    use marbhttp_body::codec::{
+        negotiate_transcoding_request, BoundedDecoder, BrotliSharedDictionary, CompressionLevel, ContentTranscoder, DcbDecoder, DcbEncoder, DczDecoder, DczEncoder, DecompressionGuardConfig, StreamCodec, TranscodeAction,
+        TranscodeGuardReason, TranscodePolicy, TranscodeRequest,
+    };
+
+    // 1. RFC 9842 dcb/dcz negotiation: default passes through with CompressionDictionaryTransport; opt-in allows transcode & sets add_vary_available_dictionary.
+    let dcb_req = TranscodeRequest::new().with_content_encoding(b"dcb").with_accept_encoding(b"zstd").with_available_dictionary(b":hash:");
+    let default_dec = negotiate_transcoding_request(&dcb_req, &TranscodePolicy::new()).unwrap();
+    assert_eq!(default_dec.guard_reason, Some(TranscodeGuardReason::CompressionDictionaryTransport));
+    assert!(default_dec.plan.is_pass_through());
+
+    let dict_policy = TranscodePolicy::new().with_allow_dictionary_transcode(true);
+    let dcb_dec = negotiate_transcoding_request(&dcb_req, &dict_policy).unwrap();
+    assert_eq!(dcb_dec.guard_reason, None);
+    assert_eq!(dcb_dec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Br, to: ContentEncoding::Zstd });
+    assert_eq!(dcb_dec.plan.headers.content_encoding, Some("zstd"));
+    assert!(dcb_dec.add_vary_available_dictionary);
+
+    // 2. End-to-end dcb -> zstd and dcz -> gzip streaming transcode pipelines.
+    let dict_bytes = b"shared-rfc9842-dictionary-template-for-http-json-responses ".repeat(32);
+    let payload = b"shared-rfc9842-dictionary-template-for-http-json-responses payload=12345 ".repeat(24);
+    let br_dict = BrotliSharedDictionary::new(&dict_bytes).unwrap();
+    let mut dcb_enc = DcbEncoder::new(br_dict.clone());
+    let mut dcb_wire = alloc::vec![0u8; payload.len() + 512];
+    let dp = dcb_enc.process(&payload, &mut dcb_wire, true).unwrap();
+    assert!(dp.finished);
+    dcb_wire.truncate(dp.produced);
+
+    let mut dcb_tx = ContentTranscoder::from_dcb_decoder(BoundedDecoder::new(DcbDecoder::new(br_dict), DecompressionGuardConfig::new()), ContentEncoding::Zstd, CompressionLevel::Fast);
+    let mut zstd_wire = alloc::vec![0u8; payload.len() + 512];
+    let tp = dcb_tx.process(&dcb_wire, &mut zstd_wire, true).unwrap();
+    assert!(tp.finished);
+    zstd_wire.truncate(tp.produced);
+    let mut zdec = marbhttp_body::codec::ZstdDecoder::new();
+    let mut out = alloc::vec![0u8; payload.len() + 64];
+    let zp = zdec.process(&zstd_wire, &mut out, true).unwrap();
+    assert!(zp.finished && &out[..zp.produced] == payload.as_slice());
+
+    let mut dcz_enc = DczEncoder::new(&dict_bytes).unwrap();
+    let mut dcz_wire = alloc::vec![0u8; payload.len() + 512];
+    let ep = dcz_enc.process(&payload, &mut dcz_wire, true).unwrap();
+    assert!(ep.finished);
+    dcz_wire.truncate(ep.produced);
+    let mut dcz_tx = ContentTranscoder::from_dcz_decoder(BoundedDecoder::new(DczDecoder::new(&dict_bytes).unwrap(), DecompressionGuardConfig::new()), ContentEncoding::Gzip, CompressionLevel::Fast);
+    let mut gz_wire = alloc::vec![0u8; payload.len() + 512];
+    let gtp = dcz_tx.process(&dcz_wire, &mut gz_wire, true).unwrap();
+    assert!(gtp.finished);
+    gz_wire.truncate(gtp.produced);
+    let mut gdec = marbhttp_body::codec::GzipDecoder::new();
+    let gp = gdec.process(&gz_wire, &mut out, true).unwrap();
+    assert!(gp.finished && &out[..gp.produced] == payload.as_slice());
+
+    // 3. Stacked Content-Encoding negotiation + end-to-end gzip, br -> zstd transcode.
+    let stacked_req = TranscodeRequest::new().with_content_encoding(b"gzip, br").with_accept_encoding(b"zstd");
+    let stacked_default = negotiate_transcoding_request(&stacked_req, &TranscodePolicy::new()).unwrap();
+    assert_eq!(stacked_default.guard_reason, Some(TranscodeGuardReason::StackedContentEncoding));
+    let stacked_allowed = negotiate_transcoding_request(&stacked_req, &TranscodePolicy::new().with_allow_stacked_transcode(true)).unwrap();
+    assert_eq!(stacked_allowed.guard_reason, None);
+    assert_eq!(stacked_allowed.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Br, to: ContentEncoding::Zstd });
+
+    let mut gz_enc = marbhttp_body::codec::GzipEncoder::with_level(CompressionLevel::Fast);
+    let mut layer1 = alloc::vec![0u8; payload.len() + 512];
+    let l1 = gz_enc.process(&payload, &mut layer1, true).unwrap();
+    layer1.truncate(l1.produced);
+    let mut br_enc = marbhttp_body::codec::BrotliEncoder::with_level(CompressionLevel::Fast);
+    let mut layer2 = alloc::vec![0u8; layer1.len() + 512];
+    let l2 = br_enc.process(&layer1, &mut layer2, true).unwrap();
+    layer2.truncate(l2.produced);
+
+    let mut stacked_tx = ContentTranscoder::from_header_with_guard(b"gzip, br", ContentEncoding::Zstd, CompressionLevel::Fast, DecompressionGuardConfig::new()).unwrap();
+    let mut zstd_out = alloc::vec![0u8; payload.len() + 512];
+    let stp = stacked_tx.process(&layer2, &mut zstd_out, true).unwrap();
+    assert!(stp.finished);
+    zstd_out.truncate(stp.produced);
+    zdec.reset();
+    let fdp = zdec.process(&zstd_out, &mut out, true).unwrap();
+    assert!(fdp.finished && &out[..fdp.produced] == payload.as_slice());
+}

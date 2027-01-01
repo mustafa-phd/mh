@@ -164,3 +164,68 @@ fn apply_response_transcode_header_mutations_and_integrity_digest_guards() {
     assert_eq!(apply_response_transcode(&mut bad_etag, None, Some(b"br"), None, TranscodeMode::RepresentationChange), Err(TranscodeError::InvalidETag));
     assert!(bad_etag.get(KnownHeader::ContentEncoding).is_none());
 }
+
+#[cfg(all(feature = "alloc", feature = "deflate", feature = "brotli", feature = "zstd"))]
+#[test]
+fn secure_transcode_rfc9842_dictionary_and_stacked_headers() {
+    use marbhttp_body::codec::{BrotliEncoder, BrotliSharedDictionary, CodecError, CompressionLevel, ContentEncoding, DcbEncoder, DczEncoder, GzipDecoder, GzipEncoder, StreamCodec, ZstdDecoder};
+    use marbhttp_body_secure::{SecureDecompressionConfig, SecureTranscodeConfig, TranscodeAction, TranscodePolicy, TranscodeRequest};
+
+    let dict_bytes = b"secure-rfc9842-dict-payload-prefix ".repeat(32);
+    let payload = b"secure-rfc9842-dict-payload-prefix body=hello ".repeat(24);
+    let br_dict = BrotliSharedDictionary::new(&dict_bytes).unwrap();
+
+    // Default SecureTranscodeConfig rejects dcb/dcz transcoders until allow_dictionary_transcode is opted in.
+    let default_cfg = SecureTranscodeConfig::new();
+    assert_eq!(default_cfg.transcoder_for_dcb(br_dict.clone(), ContentEncoding::Zstd, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+    assert_eq!(default_cfg.transcoder_for_dcz(&dict_bytes, ContentEncoding::Gzip, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+
+    // Opt-in dictionary transcode succeeds and propagates add_vary_available_dictionary.
+    let dict_cfg = SecureTranscodeConfig::new().with_policy(TranscodePolicy::new().with_allow_dictionary_transcode(true));
+    let req = TranscodeRequest::new().with_content_encoding(b"dcz").with_accept_encoding(b"gzip").with_available_dictionary(b":hash:");
+    let dec = dict_cfg.negotiate_request(&req).unwrap();
+    assert_eq!(dec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Zstd, to: ContentEncoding::Gzip });
+    assert!(dec.add_vary_available_dictionary);
+
+    let mut dcb_enc = DcbEncoder::new(br_dict.clone());
+    let mut dcb_wire = alloc::vec![0u8; payload.len() + 512];
+    let n = dcb_enc.process(&payload, &mut dcb_wire, true).unwrap().produced;
+    dcb_wire.truncate(n);
+    let mut dcb_tx = dict_cfg.transcoder_for_dcb(br_dict, ContentEncoding::Zstd, CompressionLevel::Fast).unwrap();
+    let mut z_wire = alloc::vec![0u8; payload.len() + 512];
+    let zn = dcb_tx.process(&dcb_wire, &mut z_wire, true).unwrap().produced;
+    z_wire.truncate(zn);
+    let mut zdec = ZstdDecoder::new();
+    let mut out = alloc::vec![0u8; payload.len() + 64];
+    let dp = zdec.process(&z_wire, &mut out, true).unwrap();
+    assert!(dp.finished && &out[..dp.produced] == payload.as_slice());
+
+    let mut dcz_enc = DczEncoder::new(&dict_bytes).unwrap();
+    let mut dcz_wire = alloc::vec![0u8; payload.len() + 512];
+    let dn = dcz_enc.process(&payload, &mut dcz_wire, true).unwrap().produced;
+    dcz_wire.truncate(dn);
+    let mut dcz_tx = dict_cfg.transcoder_for_dcz(&dict_bytes, ContentEncoding::Gzip, CompressionLevel::Fast).unwrap();
+    let mut g_wire = alloc::vec![0u8; payload.len() + 512];
+    let gn = dcz_tx.process(&dcz_wire, &mut g_wire, true).unwrap().produced;
+    g_wire.truncate(gn);
+    let mut gdec = GzipDecoder::new();
+    let gp = gdec.process(&g_wire, &mut out, true).unwrap();
+    assert!(gp.finished && &out[..gp.produced] == payload.as_slice());
+
+    // Stacked header transcode enforces depth/allowlist and decodes gzip, br -> zstd.
+    let mut l1 = alloc::vec![0u8; payload.len() + 512];
+    let n1 = GzipEncoder::with_level(CompressionLevel::Fast).process(&payload, &mut l1, true).unwrap().produced;
+    l1.truncate(n1);
+    let mut l2 = alloc::vec![0u8; l1.len() + 512];
+    let n2 = BrotliEncoder::with_level(CompressionLevel::Fast).process(&l1, &mut l2, true).unwrap().produced;
+    l2.truncate(n2);
+
+    let depth1_cfg = SecureTranscodeConfig::new().with_decompression(SecureDecompressionConfig::new().with_max_encoding_depth(1));
+    assert_eq!(depth1_cfg.transcoder_for_header(b"gzip, br", ContentEncoding::Zstd, CompressionLevel::Fast).unwrap_err(), CodecError::EncodingDepthExceeded);
+
+    let mut stx = default_cfg.transcoder_for_header(b"gzip, br", ContentEncoding::Zstd, CompressionLevel::Fast).unwrap();
+    let sn = stx.process(&l2, &mut z_wire, true).unwrap().produced;
+    zdec.reset();
+    let sdp = zdec.process(&z_wire[..sn], &mut out, true).unwrap();
+    assert!(sdp.finished && &out[..sdp.produced] == payload.as_slice());
+}

@@ -77,8 +77,9 @@ impl BrotliSharedDictionary {
         self.inner.sha256
     }
 }
-/// RFC 7932 Appendix A static dictionary (122,784 bytes) stored in pure `.rodata`.
-const DICT_DATA: &[u8; 122_784] = include_bytes!("brotli_dict.bin");
+/// RFC 7932 Appendix A static dictionary (122,784 bytes) stored in 64-byte-aligned `.rodata`.
+const DICT_DATA_CONST: &[u8; 122_784] = include_bytes!("brotli_dict.bin");
+static DICT_DATA: Aligned64<[u8; 122_784]> = Aligned64(*DICT_DATA_CONST);
 const DICT_MIN_LEN: usize = 4;
 const DICT_MAX_LEN: usize = 24;
 const DICT_SIZE_BITS: [u8; 25] = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5];
@@ -296,36 +297,36 @@ static CTX_LUT2: Aligned64<[u8; 256]> = Aligned64([
     4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
     5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7,
 ]);
-static INSERT_BASE: super::Aligned64<[u16; 24]> = super::Aligned64([0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]);
-static INSERT_EXTRA: super::Aligned64<[u8; 24]> = super::Aligned64([0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]);
-static COPY_BASE: super::Aligned64<[u16; 24]> = super::Aligned64([2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]);
-static COPY_EXTRA: super::Aligned64<[u8; 24]> = super::Aligned64([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]);
-static INSERT_RANGE_LUT: [u8; 11] = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
-static COPY_RANGE_LUT: [u8; 11] = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
-static BLEN_BASE: super::Aligned64<[u16; 26]> = super::Aligned64([1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]);
-static BLEN_EXTRA: super::Aligned64<[u8; 26]> = super::Aligned64([2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]);
-static CL_CODE_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-/// Fixed 4-bit LUT for RFC 7932 §3.5 code-length prefix code: `(symbol_len, bits_consumed)`.
-static CL_FIXED_LUT: super::Aligned64<[(u8, u8); 16]> = super::Aligned64([
-    (0, 2), // 0000
-    (4, 2), // 0001
-    (3, 2), // 0010
-    (2, 3), // 0011
-    (0, 2), // 0100
-    (4, 2), // 0101
-    (3, 2), // 0110
-    (1, 4), // 0111
-    (0, 2), // 1000
-    (4, 2), // 1001
-    (3, 2), // 1010
-    (2, 3), // 1011
-    (0, 2), // 1100
-    (4, 2), // 1101
-    (3, 2), // 1110
-    (5, 4), // 1111
-]);
-static DIST_SHORT_RING_IDX: super::Aligned64<[u8; 16]> = super::Aligned64([0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
-static DIST_SHORT_DELTA: super::Aligned64<[i8; 16]> = super::Aligned64([0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3]);
+#[repr(C, align(64))]
+struct BrotliTables {
+    insert_base: [u16; 24],
+    copy_base: [u16; 24],
+    blen_base: [u16; 26],
+    cl_fixed_lut: [(u8, u8); 16],
+    insert_extra: [u8; 24],
+    copy_extra: [u8; 24],
+    blen_extra: [u8; 26],
+    dist_short_ring_idx: [u8; 16],
+    dist_short_delta: [i8; 16],
+    cl_code_order: [u8; 18],
+    insert_range_lut: [u8; 11],
+    copy_range_lut: [u8; 11],
+}
+static BR_TABLES: BrotliTables = BrotliTables {
+    insert_base: [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594],
+    copy_base: [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118],
+    blen_base: [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625],
+    // Fixed 4-bit LUT for RFC 7932 §3.5 code-length prefix code: `(symbol_len, bits_consumed)`.
+    cl_fixed_lut: [(0, 2), (4, 2), (3, 2), (2, 3), (0, 2), (4, 2), (3, 2), (1, 4), (0, 2), (4, 2), (3, 2), (2, 3), (0, 2), (4, 2), (3, 2), (5, 4)],
+    insert_extra: [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24],
+    copy_extra: [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24],
+    blen_extra: [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24],
+    dist_short_ring_idx: [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],
+    dist_short_delta: [0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3],
+    cl_code_order: [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    insert_range_lut: [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16],
+    copy_range_lut: [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16],
+};
 const MAX_HEADER_BUF: usize = 256 * 1024;
 const BR_FAST_BITS: usize = 9;
 const BR_FAST_SIZE: usize = 1 << BR_FAST_BITS;
@@ -1100,13 +1101,13 @@ impl PrefixCodeParser {
                             return Err(BrReadErr::NeedMore);
                         }
                         let peek = (br.bits & 0x0F) as usize;
-                        let (v, nb) = CL_FIXED_LUT.0[peek];
+                        let (v, nb) = BR_TABLES.cl_fixed_lut[peek];
                         if br.nbits < nb {
                             return Err(BrReadErr::NeedMore);
                         }
                         br.bits >>= nb;
                         br.nbits -= nb;
-                        let cl_sym = usize::from(CL_CODE_ORDER[*idx]);
+                        let cl_sym = usize::from(BR_TABLES.cl_code_order[*idx]);
                         *idx += 1;
                         cl_lens[cl_sym] = v;
                         if v != 0 {
@@ -1260,11 +1261,11 @@ fn read_block_len(br: &mut BitReader<'_>, tree: &PrefixTree) -> Result<u32, BrRe
     let saved = br.save();
     let res = (|| -> Result<u32, BrReadErr> {
         let code = usize::from(tree.decode(br)?);
-        if code >= BLEN_BASE.0.len() {
+        if code >= BR_TABLES.blen_base.len() {
             return Err(BrReadErr::Codec(CE::InvalidData));
         }
-        let extra = br.read_bits(BLEN_EXTRA.0[code])?;
-        Ok(u32::from(BLEN_BASE.0[code]) + extra)
+        let extra = br.read_bits(BR_TABLES.blen_extra[code])?;
+        Ok(u32::from(BR_TABLES.blen_base[code]) + extra)
     })();
     if res.is_err() {
         br.restore(saved);
@@ -1830,8 +1831,8 @@ impl BrotliDecInner {
     #[inline(always)]
     fn decode_br_dist_code(br: &mut BitReader<'_>, dcode: usize, ndirect: usize, npostfix: u8, dist_ring: &[usize; 4], dist_idx: usize) -> Result<(usize, bool), BrReadErr> {
         if dcode < 16 {
-            let r_idx = (dist_idx.wrapping_sub(usize::from(DIST_SHORT_RING_IDX.0[dcode]))) & 3;
-            let val = (dist_ring[r_idx] as i64) + i64::from(DIST_SHORT_DELTA.0[dcode]);
+            let r_idx = (dist_idx.wrapping_sub(usize::from(BR_TABLES.dist_short_ring_idx[dcode]))) & 3;
+            let val = (dist_ring[r_idx] as i64) + i64::from(BR_TABLES.dist_short_delta[dcode]);
             if val <= 0 {
                 return Err(BrReadErr::Codec(CE::InvalidData));
             }
@@ -1857,10 +1858,10 @@ impl BrotliDecInner {
         if group >= 11 {
             return Err(BrReadErr::Codec(CE::InvalidData));
         }
-        let ins_code = usize::from(INSERT_RANGE_LUT[group]) + ((iac >> 3) & 7);
-        let copy_code = usize::from(COPY_RANGE_LUT[group]) + (iac & 7);
-        let ins_len = (u32::from(INSERT_BASE.0[ins_code]) + br.read_bits(INSERT_EXTRA.0[ins_code])?) as usize;
-        let copy_len = (u32::from(COPY_BASE.0[copy_code]) + br.read_bits(COPY_EXTRA.0[copy_code])?) as usize;
+        let ins_code = usize::from(BR_TABLES.insert_range_lut[group]) + ((iac >> 3) & 7);
+        let copy_code = usize::from(BR_TABLES.copy_range_lut[group]) + (iac & 7);
+        let ins_len = (u32::from(BR_TABLES.insert_base[ins_code]) + br.read_bits(BR_TABLES.insert_extra[ins_code])?) as usize;
+        let copy_len = (u32::from(BR_TABLES.copy_base[copy_code]) + br.read_bits(BR_TABLES.copy_extra[copy_code])?) as usize;
         Ok((ins_len, copy_len, group < 2))
     }
     #[inline(always)]
@@ -2160,7 +2161,7 @@ impl BrotliDecInner {
         let transform_id = word_id >> nbits;
         bail_if!(transform_id >= TRANSFORMS.0.len(), CE::InvalidData);
         let off = DICT_OFFSETS.0[clen] as usize + word_idx * clen;
-        let tlen = apply_dict_transform(&DICT_DATA[off..off + clen], transform_id, tmp)?;
+        let tlen = apply_dict_transform(&DICT_DATA.0[off..off + clen], transform_id, tmp)?;
         bail_if!(tlen > meta_rem, CE::InvalidData);
         Ok(tlen)
     }
@@ -2418,13 +2419,13 @@ impl BrotliDecInner {
             if br.nbits == 0 {
                 return Err(BrReadErr::NeedMore);
             }
-            let (v, nb) = CL_FIXED_LUT[(br.bits & 0x0F) as usize];
+            let (v, nb) = BR_TABLES.cl_fixed_lut[(br.bits & 0x0F) as usize];
             if br.nbits < nb {
                 return Err(BrReadErr::NeedMore);
             }
             br.bits >>= nb;
             br.nbits -= nb;
-            let cl_sym = usize::from(CL_CODE_ORDER[idx]);
+            let cl_sym = usize::from(BR_TABLES.cl_code_order[idx]);
             idx += 1;
             cl_lens[cl_sym] = v;
             if v != 0 {
@@ -3082,7 +3083,7 @@ fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8]
     bw.put_bits_fast(0, 2);
     let (n_tokens, cl_lens, cl_codes, cl_nz) = prepare_complex_prefix_code(lens, alphabet_size, tokens);
     let mut space = 32i32;
-    for &cl_sym in &CL_CODE_ORDER {
+    for &cl_sym in &BR_TABLES.cl_code_order {
         let l = cl_lens[usize::from(cl_sym)];
         write_cl_fixed(bw, l);
         if l > 0 {
@@ -3109,7 +3110,7 @@ static INSERT_SMALL_CODE: Aligned64<[u8; 130]> = {
     let mut v = 0usize;
     while v < 130 {
         let mut c = 0usize;
-        while c + 1 < 24 && (INSERT_BASE.0[c + 1] as usize) <= v {
+        while c + 1 < 24 && (BR_TABLES.insert_base[c + 1] as usize) <= v {
             c += 1;
         }
         lut[v] = c as u8;
@@ -3123,7 +3124,7 @@ static COPY_SMALL_CODE: Aligned64<[u8; 132]> = {
     while v < 132 {
         let copy = v + 2;
         let mut c = 0usize;
-        while c + 1 < 24 && (COPY_BASE.0[c + 1] as usize) <= copy {
+        while c + 1 < 24 && (BR_TABLES.copy_base[c + 1] as usize) <= copy {
             c += 1;
         }
         lut[v] = c as u8;
@@ -3145,7 +3146,7 @@ fn find_insert_code(ins: usize) -> (usize, u32, u8) {
     } else {
         23
     };
-    (code, (ins - INSERT_BASE.0[code] as usize) as u32, INSERT_EXTRA.0[code])
+    (code, (ins - BR_TABLES.insert_base[code] as usize) as u32, BR_TABLES.insert_extra[code])
 }
 #[inline(always)]
 fn find_copy_code(copy: usize) -> (usize, u32, u8) {
@@ -3156,7 +3157,7 @@ fn find_copy_code(copy: usize) -> (usize, u32, u8) {
         let log2 = (usize::BITS - 1 - (copy - 70).leading_zeros()) as usize;
         (12 + log2).min(23)
     };
-    (code, (copy - COPY_BASE.0[code] as usize) as u32, COPY_EXTRA.0[code])
+    (code, (copy - BR_TABLES.copy_base[code] as usize) as u32, BR_TABLES.copy_extra[code])
 }
 #[inline]
 fn combine_iac(ins_code: usize, copy_code: usize) -> u16 {
@@ -3341,7 +3342,7 @@ impl BrotliStaticDictIndex {
             let mut widx = 0usize;
             while widx < nwords {
                 let off = base + widx * clen;
-                let h = Self::hash4_at(DICT_DATA, off);
+                let h = Self::hash4_at(DICT_DATA_CONST, off);
                 let entry = ((clen as u16) << 11) | (widx as u16);
                 let mut probe = 0usize;
                 while probe < 8 {
@@ -3372,7 +3373,7 @@ impl BrotliStaticDictIndex {
             }
             let widx = usize::from(entry & 0x07FF);
             let off = DICT_OFFSETS.0[clen] as usize + widx * clen;
-            if DICT_DATA[off..off + clen] == slice[..clen] {
+            if DICT_DATA.0[off..off + clen] == slice[..clen] {
                 let (tlen, tid) = map_match(clen, slice);
                 if best.is_none_or(|b| tlen > b.0) {
                     *best = Some((tlen, clen, widx, tid));
@@ -4104,6 +4105,53 @@ impl BrotliEncInner {
         }
         self.hc.slide_window_tracked(&mut self.window, &mut self.block_start, &mut self.win_base, &mut self.dict_slid);
     }
+    #[inline]
+    fn scan_oneshot_cmds(src: &[u8], level: CompressionLevel, htab: &mut super::OneshotHtab, cmds: &mut Vec<BrCmd>) -> (usize, usize) {
+        cmds.clear();
+        let mut last_dist = [4usize, 11, 15, 16];
+        let end = src.len();
+        if level.as_level() >= 4 && end > 4096 {
+            let (mut pos, mut anchor, mut matched, mut misses) = (0usize, 0usize, 0usize, 0usize);
+            let gen_base = htab.alloc_gen(end);
+            while pos + 4 <= end {
+                let (mut best_len, mut best_dist) = (0usize, 0usize);
+                if let Some(cand) = htab.probe_insert(src, pos, gen_base)
+                    && cand < pos
+                    && pos - cand <= BR_ENC_WIN_SIZE
+                    && src[cand..cand + 4] == src[pos..pos + 4]
+                {
+                    best_len = super::match_len_u64(src, cand, pos, 4, (end - pos).min(16_384));
+                    best_dist = pos - cand;
+                }
+                if best_len < 6
+                    && let Some((tlen, clen, widx, tid)) = BROTLI_STATIC_DICT_INDEX.0.find_match(&src[pos..end])
+                    && tlen >= 6
+                    && tlen > best_len + 1
+                {
+                    misses = 0;
+                    matched += tlen;
+                    push_br_static_dict_cmd(cmds, anchor, pos, (clen, widx, tid), pos.min(BR_ENC_WIN_SIZE));
+                    pos += tlen;
+                    anchor = pos;
+                } else if best_len >= 4 {
+                    misses = 0;
+                    matched += best_len;
+                    push_br_match_cmd(cmds, anchor, pos, best_len, best_dist, &mut last_dist);
+                    pos += best_len;
+                    anchor = pos;
+                } else {
+                    misses += 1;
+                    pos += 1 + (misses >> 5).min(15);
+                }
+            }
+            (anchor, matched)
+        } else {
+            htab.scan::<15, false>(src, 0, |anchor, pos, len, dist| {
+                push_br_match_cmd(cmds, anchor, pos, len, dist, &mut last_dist);
+                0
+            })
+        }
+    }
     #[inline(never)]
     fn encode_oneshot_from_window(&mut self, level: CompressionLevel, output: &mut [u8], out_pos: &mut usize) -> bool {
         let win = &self.window[..];
@@ -4144,50 +4192,7 @@ impl BrotliEncInner {
             self.header_emitted = true;
             return emit_uncomp(&mut self.out_buf, dst, out_pos);
         }
-        self.cmds.clear();
-        let mut last_dist = [4usize, 11, 15, 16];
-        let (cmds, htab) = (&mut self.cmds, &mut self.oneshot_htab);
-        let (anchor, matched_bytes) = if level.as_level() >= 4 && end > 4096 {
-            let (mut pos, mut anchor, mut matched, mut misses) = (0usize, 0usize, 0usize, 0usize);
-            let gen_base = htab.alloc_gen(end);
-            while pos + 4 <= end {
-                let (mut best_len, mut best_dist) = (0usize, 0usize);
-                if let Some(cand) = htab.probe_insert(win, pos, gen_base)
-                    && cand < pos
-                    && pos - cand <= BR_ENC_WIN_SIZE
-                    && win[cand..cand + 4] == win[pos..pos + 4]
-                {
-                    best_len = super::match_len_u64(win, cand, pos, 4, (end - pos).min(16_384));
-                    best_dist = pos - cand;
-                }
-                if best_len < 6
-                    && let Some((tlen, clen, widx, tid)) = BROTLI_STATIC_DICT_INDEX.0.find_match(&win[pos..end])
-                    && tlen >= 6
-                    && tlen > best_len + 1
-                {
-                    misses = 0;
-                    matched += tlen;
-                    push_br_static_dict_cmd(cmds, anchor, pos, (clen, widx, tid), pos.min(BR_ENC_WIN_SIZE));
-                    pos += tlen;
-                    anchor = pos;
-                } else if best_len >= 4 {
-                    misses = 0;
-                    matched += best_len;
-                    push_br_match_cmd(cmds, anchor, pos, best_len, best_dist, &mut last_dist);
-                    pos += best_len;
-                    anchor = pos;
-                } else {
-                    misses += 1;
-                    pos += 1 + (misses >> 5).min(15);
-                }
-            }
-            (anchor, matched)
-        } else {
-            htab.scan::<15, false>(win, 0, |anchor, pos, len, dist| {
-                push_br_match_cmd(cmds, anchor, pos, len, dist, &mut last_dist);
-                0
-            })
-        };
+        let (anchor, matched_bytes) = Self::scan_oneshot_cmds(win, level, &mut self.oneshot_htab, &mut self.cmds);
         let cmds_len = self.cmds.len();
         if cmds_len > 0 && (matched_bytes > cmds_len * 2 + 8 || end < 256) {
             push_br_tail_lits(&mut self.cmds, anchor, end);
@@ -4306,59 +4311,10 @@ impl BrotliEncoder {
         if self.level.as_level() >= 6 {
             return None;
         }
-        if !has_dict && self.is_at_stream_start() && input.len() <= 16_384 && output.len() >= input.len() + 4 {
+        if !has_dict && self.is_at_stream_start() && input.len() <= super::ONESHOT_LZ77_MAX_U16_LEN && output.len() >= input.len() + 4 {
             let inner = ensure_boxed(&mut self.inner, BrotliEncInner::new);
-            inner.cmds.clear();
-            let mut last_dist = [4usize, 11, 15, 16];
             let end = input.len();
-            let cmds = &mut inner.cmds;
-            let (anchor, matched_bytes) = if self.level.as_level() >= 4 && end > 4096 {
-                // Default oneshot payloads in (4 KiB..=16 KiB]: combine oneshot LZ77 with static dictionary probes.
-                let mut pos = 0usize;
-                let mut anchor = 0usize;
-                let mut matched = 0usize;
-                let mut misses = 0usize;
-                let htab = &mut inner.oneshot_htab;
-                let gen_base = htab.alloc_gen(end);
-                while pos + 4 <= end {
-                    let mut best_len = 0usize;
-                    let mut best_dist = 0usize;
-                    if let Some(cand) = htab.probe_insert(input, pos, gen_base)
-                        && cand < pos
-                        && pos - cand <= BR_ENC_WIN_SIZE
-                        && input[cand..cand + 4] == input[pos..pos + 4]
-                    {
-                        best_len = super::match_len_u64(input, cand, pos, 4, (end - pos).min(16_384));
-                        best_dist = pos - cand;
-                    }
-                    if best_len < 6
-                        && let Some((tlen, clen, widx, tid)) = BROTLI_STATIC_DICT_INDEX.0.find_match(&input[pos..end])
-                        && tlen >= 6
-                        && tlen > best_len + 1
-                    {
-                        misses = 0;
-                        matched += tlen;
-                        push_br_static_dict_cmd(cmds, anchor, pos, (clen, widx, tid), pos.min(BR_ENC_WIN_SIZE));
-                        pos += tlen;
-                        anchor = pos;
-                    } else if best_len >= 4 {
-                        misses = 0;
-                        matched += best_len;
-                        push_br_match_cmd(cmds, anchor, pos, best_len, best_dist, &mut last_dist);
-                        pos += best_len;
-                        anchor = pos;
-                    } else {
-                        misses += 1;
-                        pos += 1 + (misses >> 5).min(15);
-                    }
-                }
-                (anchor, matched)
-            } else {
-                inner.oneshot_htab.scan::<15, false>(input, 0, |anchor, pos, len, dist| {
-                    push_br_match_cmd(cmds, anchor, pos, len, dist, &mut last_dist);
-                    0
-                })
-            };
+            let (anchor, matched_bytes) = BrotliEncInner::scan_oneshot_cmds(input, self.level, &mut inner.oneshot_htab, &mut inner.cmds);
             let cmds_len = inner.cmds.len();
             if cmds_len > 0 && (matched_bytes > cmds_len * 2 + 8 || end < 256) {
                 push_br_tail_lits(&mut inner.cmds, anchor, end);
@@ -4414,7 +4370,7 @@ impl StreamCodec for BrotliEncoder {
                         continue;
                     }
                     if is_eof {
-                        if !inner.header_emitted && inner.block_start == 0 && inner.out_buf.is_empty() && inner.dict.is_none() && level.as_level() < 6 && inner.window.len() <= 16_384 {
+                        if !inner.header_emitted && inner.block_start == 0 && inner.out_buf.is_empty() && inner.dict.is_none() && level.as_level() < 6 && inner.window.len() <= super::ONESHOT_LZ77_MAX_U16_LEN {
                             if inner.encode_oneshot_from_window(level, output, &mut out_pos) {
                                 self.state = BrEncState::Done;
                                 return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
