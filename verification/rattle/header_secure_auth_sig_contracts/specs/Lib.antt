@@ -392,3 +392,38 @@ abbrev pub auth_f6_seed_zeroize_clean_spec : ℕ → Bool
 auth_f6_seed_zeroize_clean_spec live = eqb live 0
 
 
+abbrev pub auth_f7_fused_masked_rem_spec : ℕ → ℕ → Bool
+auth_f7_fused_masked_rem_spec rem total = leb rem total
+
+abbrev pub auth_f7_fused_masked_flags_spec : ℕ → Bool
+auth_f7_fused_masked_flags_spec flags = leb flags 63
+
+abbrev pub auth_f7_framing_fast_cold_hdrs_spec : ℕ → ℕ → Bool
+auth_f7_framing_fast_cold_hdrs_spec hdrs cap = leb hdrs cap
+
+abbrev pub auth_f7_framing_cl_bound_spec : ℕ → ℕ → Bool
+auth_f7_framing_cl_bound_spec cl max_cl = leb cl max_cl
+
+abbrev pub auth_f7_ohttp_encap_bytes_spec : ℕ → ℕ → Bool
+auth_f7_ohttp_encap_bytes_spec bytes max_bytes = leb bytes max_bytes
+
+abbrev pub auth_f7_ohttp_suites_count_spec : ℕ → ℕ → Bool
+auth_f7_ohttp_suites_count_spec suites cap = leb suites cap
+
+abbrev pub auth_f7_proxy_status_entries_spec : ℕ → ℕ → Bool
+auth_f7_proxy_status_entries_spec entries cap = leb entries cap
+
+abbrev pub auth_f7_proxy_status_param_len_spec : ℕ → Bool
+auth_f7_proxy_status_param_len_spec plen = leb plen 1024
+
+abbrev pub auth_f7_http_auth_params_spec : ℕ → ℕ → Bool
+auth_f7_http_auth_params_spec params cap = leb params cap
+
+abbrev pub auth_f7_http_auth_token68_spec : ℕ → ℕ → Bool
+auth_f7_http_auth_token68_spec tlen max_len = leb tlen max_len
+
+abbrev pub auth_f7_sig_crypto_blocks_spec : ℕ → ℕ → Bool
+auth_f7_sig_crypto_blocks_spec blocks total = leb blocks total
+
+abbrev pub auth_f7_sig_crypto_zeroized_spec : ℕ → Bool
+auth_f7_sig_crypto_zeroized_spec live = eqb live 0

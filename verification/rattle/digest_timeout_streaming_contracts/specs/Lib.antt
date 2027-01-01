@@ -140,3 +140,38 @@ abbrev pub dts_f6_min_rate_breaches_zero_spec : ℕ → Bool
 dts_f6_min_rate_breaches_zero_spec bad = eqb bad 0
 
 
+abbrev pub dts_f7_want_digest_mask_spec : ℕ → Bool
+dts_f7_want_digest_mask_spec mask = leb mask 3
+
+abbrev pub dts_f7_want_digest_weight_spec : ℕ → Bool
+dts_f7_want_digest_weight_spec w = leb w 10
+
+abbrev pub dts_f7_digest_verify_bytes_spec : ℕ → ℕ → Bool
+dts_f7_digest_verify_bytes_spec bytes max_bytes = leb bytes max_bytes
+
+abbrev pub dts_f7_digest_verify_mismatches_spec : ℕ → Bool
+dts_f7_digest_verify_mismatches_spec mm = eqb mm 0
+
+abbrev pub dts_f7_timeout_elapsed_spec : ℕ → ℕ → Bool
+dts_f7_timeout_elapsed_spec elapsed limit = leb elapsed limit
+
+abbrev pub dts_f7_timeout_polls_spec : ℕ → ℕ → Bool
+dts_f7_timeout_polls_spec polls total = leb polls total
+
+abbrev pub dts_f7_slowloris_rate_ok_spec : ℕ → ℕ → Bool
+dts_f7_slowloris_rate_ok_spec windows total = leb windows total
+
+abbrev pub dts_f7_slowloris_breach_zero_spec : ℕ → Bool
+dts_f7_slowloris_breach_zero_spec breaches = eqb breaches 0
+
+abbrev pub dts_f7_backpressure_queued_spec : ℕ → ℕ → Bool
+dts_f7_backpressure_queued_spec queued cap = leb queued cap
+
+abbrev pub dts_f7_backpressure_stalls_spec : ℕ → ℕ → Bool
+dts_f7_backpressure_stalls_spec stalls total = leb stalls total
+
+abbrev pub dts_f7_ct_eq_checked_spec : ℕ → ℕ → Bool
+dts_f7_ct_eq_checked_spec checked total = leb checked total
+
+abbrev pub dts_f7_ct_eq_diff_zero_spec : ℕ → Bool
+dts_f7_ct_eq_diff_zero_spec diff = eqb diff 0

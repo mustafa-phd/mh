@@ -181,3 +181,38 @@ abbrev pub smug_f6_abs_uri_port_valid_spec : ℕ → Bool
 smug_f6_abs_uri_port_valid_spec port = leb port 65535
 
 
+abbrev pub smug_f7_crlf_leading_empty_spec : ℕ → ℕ → Bool
+smug_f7_crlf_leading_empty_spec empty cap = leb empty cap
+
+abbrev pub smug_f7_crlf_bare_lf_zero_spec : ℕ → Bool
+smug_f7_crlf_bare_lf_zero_spec bare = eqb bare 0
+
+abbrev pub smug_f7_method_name_checked_spec : ℕ → ℕ → Bool
+smug_f7_method_name_checked_spec checked total = leb checked total
+
+abbrev pub smug_f7_method_name_us_zero_spec : ℕ → Bool
+smug_f7_method_name_us_zero_spec us = eqb us 0
+
+abbrev pub smug_f7_finish_framing_cl_spec : ℕ → ℕ → Bool
+smug_f7_finish_framing_cl_spec cl max_cl = leb cl max_cl
+
+abbrev pub smug_f7_finish_framing_conflict_zero_spec : ℕ → Bool
+smug_f7_finish_framing_conflict_zero_spec conflicts = eqb conflicts 0
+
+abbrev pub smug_f7_trailing_crlf_pos_spec : ℕ → ℕ → Bool
+smug_f7_trailing_crlf_pos_spec pos total = leb pos total
+
+abbrev pub smug_f7_trailing_crlf_bad_zero_spec : ℕ → Bool
+smug_f7_trailing_crlf_bad_zero_spec bad = eqb bad 0
+
+abbrev pub smug_f7_hdr_bounds_cnt_spec : ℕ → ℕ → Bool
+smug_f7_hdr_bounds_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f7_hdr_bounds_off_spec : ℕ → ℕ → Bool
+smug_f7_hdr_bounds_off_spec off total = leb off total
+
+abbrev pub smug_f7_trusted_scan_hdrs_spec : ℕ → ℕ → Bool
+smug_f7_trusted_scan_hdrs_spec hdrs cap = leb hdrs cap
+
+abbrev pub smug_f7_trusted_scan_err_zero_spec : ℕ → Bool
+smug_f7_trusted_scan_err_zero_spec errs = eqb errs 0

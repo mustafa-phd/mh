@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    cba_f7_cookie_jar_prefix_evict_fsm_loop-given,
+    cba_f7_traceparent_swar_hex_fsm_loop-given,
+    cba_f7_server_timing_metric_dur_fsm_loop-given,
+    cba_f7_trailer_allowlist_filter_fsm_loop-given,
+    cba_f7_bytesink_bounded_staging_fsm_loop-given,
+    cba_f7_bhttp_indeterminate_chunk_fsm_loop-given,
     cba_f6_header_map_prevalidated_spans_fsm_loop-given,
     cba_f6_bhttp_rfc9292_framed_message_fsm_loop-given,
     cba_f6_arena_slab_alignment_watermark_fsm_loop-given,
@@ -407,5 +413,41 @@ cba_f6_arena_slab_alignment_watermark_fsm_loop = record {
 abbrev pub cba_f6_cookie_prefix_host_secure_400d_fsm_loop {𝓁} : cba_f6_cookie_prefix_host_secure_400d_fsm_loop-given {𝓁, _}
 cba_f6_cookie_prefix_host_secure_400d_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.jar_cnt ≤ now.max_cookies) × (now.prefix_bad ≡ 0) × (now.max_life ≤ 34560000);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f7_cookie_jar_prefix_evict_fsm_loop {𝓁} : cba_f7_cookie_jar_prefix_evict_fsm_loop-given {𝓁, _}
+cba_f7_cookie_jar_prefix_evict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cnt ≤ now.max_cookies) × (now.bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f7_traceparent_swar_hex_fsm_loop {𝓁} : cba_f7_traceparent_swar_hex_fsm_loop-given {𝓁, _}
+cba_f7_traceparent_swar_hex_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_len ≤ 55) × (now.flags ≤ 255);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f7_server_timing_metric_dur_fsm_loop {𝓁} : cba_f7_server_timing_metric_dur_fsm_loop-given {𝓁, _}
+cba_f7_server_timing_metric_dur_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cnt ≤ now.max_metrics) × (now.peak_dur ≤ now.max_dur);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f7_trailer_allowlist_filter_fsm_loop {𝓁} : cba_f7_trailer_allowlist_filter_fsm_loop-given {𝓁, _}
+cba_f7_trailer_allowlist_filter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.passed ≤ now.n) × (now.forb_accepted ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f7_bytesink_bounded_staging_fsm_loop {𝓁} : cba_f7_bytesink_bounded_staging_fsm_loop-given {𝓁, _}
+cba_f7_bytesink_bounded_staging_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.lens.now) × (now.i ≤ now.n) × (now.written ≤ now.cap) × (now.chunks ≤ now.n);
+  loop-i-measure = λ now. length now.lens - now.i;
+}
+
+abbrev pub cba_f7_bhttp_indeterminate_chunk_fsm_loop {𝓁} : cba_f7_bhttp_indeterminate_chunk_fsm_loop-given {𝓁, _}
+cba_f7_bhttp_indeterminate_chunk_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.chunks ≤ now.max_chunks) × (now.bytes ≤ now.max_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }

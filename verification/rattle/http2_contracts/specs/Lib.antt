@@ -355,3 +355,50 @@ h2_f6_goaway_faults_zero_spec bad = eqb bad 0
 
 
 
+abbrev pub h2_f7_read_buf_bytes_spec : ℕ → ℕ → Bool
+h2_f7_read_buf_bytes_spec v cap = leb v cap
+
+abbrev pub h2_f7_read_buf_chunks_spec : ℕ → ℕ → Bool
+h2_f7_read_buf_chunks_spec v cap = leb v cap
+
+abbrev pub h2_f7_poll_frames_spec : ℕ → ℕ → Bool
+h2_f7_poll_frames_spec v cap = leb v cap
+
+abbrev pub h2_f7_poll_bytes_spec : ℕ → ℕ → Bool
+h2_f7_poll_bytes_spec v cap = leb v cap
+
+abbrev pub h2_f7_sched_queued_spec : ℕ → ℕ → Bool
+h2_f7_sched_queued_spec v cap = leb v cap
+
+abbrev pub h2_f7_sched_buckets_spec : ℕ → ℕ → Bool
+h2_f7_sched_buckets_spec v cap = leb v cap
+
+abbrev pub h2_f7_frame_payload_spec : ℕ → ℕ → Bool
+h2_f7_frame_payload_spec v cap = leb v cap
+
+abbrev pub h2_f7_frame_count_spec : ℕ → ℕ → Bool
+h2_f7_frame_count_spec v cap = leb v cap
+
+abbrev pub h2_f7_settings_pending_spec : ℕ → ℕ → Bool
+h2_f7_settings_pending_spec v cap = leb v cap
+
+abbrev pub h2_f7_settings_applied_spec : ℕ → ℕ → Bool
+h2_f7_settings_applied_spec v cap = leb v cap
+
+abbrev pub h2_f7_fc_inflight_spec : ℕ → ℕ → Bool
+h2_f7_fc_inflight_spec v cap = leb v cap
+
+abbrev pub h2_f7_fc_streams_spec : ℕ → ℕ → Bool
+h2_f7_fc_streams_spec v cap = leb v cap
+
+abbrev pub h2_f7_hdr_list_bytes_spec : ℕ → ℕ → Bool
+h2_f7_hdr_list_bytes_spec v cap = leb v cap
+
+abbrev pub h2_f7_hdr_list_cnt_spec : ℕ → ℕ → Bool
+h2_f7_hdr_list_cnt_spec v cap = leb v cap
+
+abbrev pub h2_f7_pool_conns_spec : ℕ → ℕ → Bool
+h2_f7_pool_conns_spec v cap = leb v cap
+
+abbrev pub h2_f7_pool_origins_spec : ℕ → ℕ → Bool
+h2_f7_pool_origins_spec v cap = leb v cap

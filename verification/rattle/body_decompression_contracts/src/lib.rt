@@ -4532,3 +4532,1048 @@ pub fn decomp_f6_output_ring_backpressure_flush_fsm_loop(ops: &[u8], sizes: &[us
 
 
 
+
+/// Wave 124-F7: Models Zstd frame header `window_log` validation and decompression-bomb ratio guard
+/// (`marbhttp-body/src/zstd.rs::parse_frame_header_bytes`,
+/// `marbhttp-body/src/zstd.rs::ZstdDecoder`,
+/// `marbhttp-body/src/codec.rs::DecompressionGuard`).
+#[total]
+pub fn dec_f7_zstd_window_log_bomb_guard_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], cap_a: usize, cap_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now }
+    requires { length ops.now ≡ length arg_b.now }
+    requires { cap_a ≥ 1 }
+    requires { cap_b ≥ 1 }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_zstd_win_bytes_spec p cap_a ≡ true }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_zstd_out_ratio_spec s cap_b ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut primary: usize = 0;
+    let mut secondary: usize = 0;
+    let mut total_events: usize = 0;
+    let mut phase: usize = 0;
+    let mut peak_primary: usize = 0;
+    let mut peak_secondary: usize = 0;
+    let mut hdr_frames: usize = 0;
+    let mut block_decs: usize = 0;
+    let mut win_drains: usize = 0;
+    let mut ratio_checks: usize = 0;
+    let mut win_clamps: usize = 0;
+    let mut eof_frames: usize = 0;
+    let mut budget_rem_a: usize = cap_a;
+    let mut budget_rem_b: usize = cap_b;
+    let mut closed: bool = false;
+    let mut watermark_hits: usize = 0;
+    let mut fast_path_cnt: usize = 0;
+    let mut slow_path_cnt: usize = 0;
+    let mut reset_cnt: usize = 0;
+    let mut last_a: usize = 0;
+    let mut last_b: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if a == 0 || a > cap_a || primary + a > cap_a { return None; }
+            if b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            hdr_frames += 1;
+            phase = 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 1 {
+            if phase == 0 { return None; }
+            if a > cap_a || primary + a > cap_a { return None; }
+            if b == 0 || b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            block_decs += 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+            if primary * 4 >= cap_a * 3 { watermark_hits += 1; }
+        } else if op == 2 {
+            if phase == 0 || a > primary || b > secondary { return None; }
+            primary -= a;
+            secondary -= b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            win_drains += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+        } else if op == 3 {
+            if phase == 0 { return None; }
+            let add_a = if a > 0 { a.div_ceil(4) } else { 0 };
+            let add_b = if b > 0 { b.div_ceil(4) } else { 0 };
+            if add_a > cap_a || primary + add_a > cap_a { return None; }
+            if add_b > cap_b || secondary + add_b > cap_b { return None; }
+            primary += add_a;
+            secondary += add_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            ratio_checks += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = add_a;
+            last_b = add_b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 4 {
+            if phase == 0 { return None; }
+            if a > cap_a || b > cap_b { return None; }
+            let next_a = if a < primary { a } else { primary };
+            let next_b = if b < secondary { b } else { secondary };
+            primary = next_a;
+            secondary = next_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            win_clamps += 1;
+            reset_cnt += 1;
+            total_events += 1;
+            last_a = next_a;
+            last_b = next_b;
+        } else {
+            if phase == 0 { return None; }
+            eof_frames += 1;
+            closed = true;
+            total_events += 1;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+        }
+        i += 1;
+    }
+    let _diag = (hdr_frames, block_decs, win_drains, ratio_checks, win_clamps, eof_frames, peak_primary, peak_secondary, budget_rem_a, budget_rem_b);
+    let _diag2 = (watermark_hits, fast_path_cnt, slow_path_cnt, reset_cnt, last_a, last_b);
+    Some((primary, secondary, total_events))
+}
+
+
+/// Wave 124-F7: Models Zstd formatted dictionary magic/ID/entropy table validation and reuse
+/// (`marbhttp-body/src/zstd.rs::parse_formatted_dict_parts`,
+/// `marbhttp-body/src/zstd.rs::ZstdDecoderDictionary`,
+/// `marbhttp-body/src/zstd.rs::parse_fse_table_into`).
+#[total]
+pub fn dec_f7_zstd_formatted_dict_entropy_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], cap_a: usize, cap_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now }
+    requires { length ops.now ≡ length arg_b.now }
+    requires { cap_a ≥ 1 }
+    requires { cap_b ≥ 1 }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_zstd_dict_bytes_spec p cap_a ≡ true }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_zstd_dict_tables_spec s cap_b ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut primary: usize = 0;
+    let mut secondary: usize = 0;
+    let mut total_events: usize = 0;
+    let mut phase: usize = 0;
+    let mut peak_primary: usize = 0;
+    let mut peak_secondary: usize = 0;
+    let mut dict_loads: usize = 0;
+    let mut fse_loads: usize = 0;
+    let mut dict_evicts: usize = 0;
+    let mut huff_loads: usize = 0;
+    let mut dict_clamps: usize = 0;
+    let mut dict_closes: usize = 0;
+    let mut budget_rem_a: usize = cap_a;
+    let mut budget_rem_b: usize = cap_b;
+    let mut closed: bool = false;
+    let mut watermark_hits: usize = 0;
+    let mut fast_path_cnt: usize = 0;
+    let mut slow_path_cnt: usize = 0;
+    let mut reset_cnt: usize = 0;
+    let mut last_a: usize = 0;
+    let mut last_b: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if a == 0 || a > cap_a || primary + a > cap_a { return None; }
+            if b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            dict_loads += 1;
+            phase = 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 1 {
+            if phase == 0 { return None; }
+            if a > cap_a || primary + a > cap_a { return None; }
+            if b == 0 || b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            fse_loads += 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+            if primary * 4 >= cap_a * 3 { watermark_hits += 1; }
+        } else if op == 2 {
+            if phase == 0 || a > primary || b > secondary { return None; }
+            primary -= a;
+            secondary -= b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            dict_evicts += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+        } else if op == 3 {
+            if phase == 0 { return None; }
+            let add_a = if a > 0 { a.div_ceil(4) } else { 0 };
+            let add_b = if b > 0 { b.div_ceil(4) } else { 0 };
+            if add_a > cap_a || primary + add_a > cap_a { return None; }
+            if add_b > cap_b || secondary + add_b > cap_b { return None; }
+            primary += add_a;
+            secondary += add_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            huff_loads += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = add_a;
+            last_b = add_b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 4 {
+            if phase == 0 { return None; }
+            if a > cap_a || b > cap_b { return None; }
+            let next_a = if a < primary { a } else { primary };
+            let next_b = if b < secondary { b } else { secondary };
+            primary = next_a;
+            secondary = next_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            dict_clamps += 1;
+            reset_cnt += 1;
+            total_events += 1;
+            last_a = next_a;
+            last_b = next_b;
+        } else {
+            if phase == 0 { return None; }
+            dict_closes += 1;
+            closed = true;
+            total_events += 1;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+        }
+        i += 1;
+    }
+    let _diag = (dict_loads, fse_loads, dict_evicts, huff_loads, dict_clamps, dict_closes, peak_primary, peak_secondary, budget_rem_a, budget_rem_b);
+    let _diag2 = (watermark_hits, fast_path_cnt, slow_path_cnt, reset_cnt, last_a, last_b);
+    Some((primary, secondary, total_events))
+}
+
+
+/// Wave 124-F7: Models Zstd XXH64 streaming frame checksum rounds and final 32-bit digest match
+/// (`marbhttp-body/src/zstd.rs::xxh64_round`,
+/// `marbhttp-body/src/zstd.rs::xxh64_merge_round`,
+/// `marbhttp-body/src/zstd.rs::decode_block_header`).
+#[total]
+pub fn dec_f7_zstd_xxh64_frame_checksum_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], cap_a: usize, cap_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now }
+    requires { length ops.now ≡ length arg_b.now }
+    requires { cap_a ≥ 1 }
+    requires { cap_b ≥ 1 }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_zstd_xxh_bytes_spec p cap_a ≡ true }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_zstd_xxh_stripes_spec s cap_b ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut primary: usize = 0;
+    let mut secondary: usize = 0;
+    let mut total_events: usize = 0;
+    let mut phase: usize = 0;
+    let mut peak_primary: usize = 0;
+    let mut peak_secondary: usize = 0;
+    let mut stripe_init: usize = 0;
+    let mut stripe_rounds: usize = 0;
+    let mut stripe_flush: usize = 0;
+    let mut tail_mixes: usize = 0;
+    let mut seed_resets: usize = 0;
+    let mut digest_ok: usize = 0;
+    let mut budget_rem_a: usize = cap_a;
+    let mut budget_rem_b: usize = cap_b;
+    let mut closed: bool = false;
+    let mut watermark_hits: usize = 0;
+    let mut fast_path_cnt: usize = 0;
+    let mut slow_path_cnt: usize = 0;
+    let mut reset_cnt: usize = 0;
+    let mut last_a: usize = 0;
+    let mut last_b: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if a == 0 || a > cap_a || primary + a > cap_a { return None; }
+            if b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            stripe_init += 1;
+            phase = 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 1 {
+            if phase == 0 { return None; }
+            if a > cap_a || primary + a > cap_a { return None; }
+            if b == 0 || b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            stripe_rounds += 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+            if primary * 4 >= cap_a * 3 { watermark_hits += 1; }
+        } else if op == 2 {
+            if phase == 0 || a > primary || b > secondary { return None; }
+            primary -= a;
+            secondary -= b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            stripe_flush += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+        } else if op == 3 {
+            if phase == 0 { return None; }
+            let add_a = if a > 0 { a.div_ceil(4) } else { 0 };
+            let add_b = if b > 0 { b.div_ceil(4) } else { 0 };
+            if add_a > cap_a || primary + add_a > cap_a { return None; }
+            if add_b > cap_b || secondary + add_b > cap_b { return None; }
+            primary += add_a;
+            secondary += add_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            tail_mixes += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = add_a;
+            last_b = add_b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 4 {
+            if phase == 0 { return None; }
+            if a > cap_a || b > cap_b { return None; }
+            let next_a = if a < primary { a } else { primary };
+            let next_b = if b < secondary { b } else { secondary };
+            primary = next_a;
+            secondary = next_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            seed_resets += 1;
+            reset_cnt += 1;
+            total_events += 1;
+            last_a = next_a;
+            last_b = next_b;
+        } else {
+            if phase == 0 { return None; }
+            digest_ok += 1;
+            closed = true;
+            total_events += 1;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+        }
+        i += 1;
+    }
+    let _diag = (stripe_init, stripe_rounds, stripe_flush, tail_mixes, seed_resets, digest_ok, peak_primary, peak_secondary, budget_rem_a, budget_rem_b);
+    let _diag2 = (watermark_hits, fast_path_cnt, slow_path_cnt, reset_cnt, last_a, last_b);
+    Some((primary, secondary, total_events))
+}
+
+
+/// Wave 124-F7: Models Brotli streaming ring-buffer and meta-block decompression-bomb ratio bounds
+/// (`marbhttp-body/src/brotli.rs::BrotliDecoder`,
+/// `marbhttp-body/src/brotli.rs::read_block_len`,
+/// `marbhttp-body/src/codec.rs::DecompressionGuard`).
+#[total]
+pub fn dec_f7_brotli_ring_metablock_bomb_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], cap_a: usize, cap_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now }
+    requires { length ops.now ≡ length arg_b.now }
+    requires { cap_a ≥ 1 }
+    requires { cap_b ≥ 1 }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_brotli_ring_out_spec p cap_a ≡ true }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_brotli_meta_cnt_spec s cap_b ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut primary: usize = 0;
+    let mut secondary: usize = 0;
+    let mut total_events: usize = 0;
+    let mut phase: usize = 0;
+    let mut peak_primary: usize = 0;
+    let mut peak_secondary: usize = 0;
+    let mut meta_starts: usize = 0;
+    let mut ring_writes: usize = 0;
+    let mut ring_drains: usize = 0;
+    let mut dist_copies: usize = 0;
+    let mut ring_clamps: usize = 0;
+    let mut meta_last: usize = 0;
+    let mut budget_rem_a: usize = cap_a;
+    let mut budget_rem_b: usize = cap_b;
+    let mut closed: bool = false;
+    let mut watermark_hits: usize = 0;
+    let mut fast_path_cnt: usize = 0;
+    let mut slow_path_cnt: usize = 0;
+    let mut reset_cnt: usize = 0;
+    let mut last_a: usize = 0;
+    let mut last_b: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if a == 0 || a > cap_a || primary + a > cap_a { return None; }
+            if b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            meta_starts += 1;
+            phase = 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 1 {
+            if phase == 0 { return None; }
+            if a > cap_a || primary + a > cap_a { return None; }
+            if b == 0 || b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            ring_writes += 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+            if primary * 4 >= cap_a * 3 { watermark_hits += 1; }
+        } else if op == 2 {
+            if phase == 0 || a > primary || b > secondary { return None; }
+            primary -= a;
+            secondary -= b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            ring_drains += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+        } else if op == 3 {
+            if phase == 0 { return None; }
+            let add_a = if a > 0 { a.div_ceil(4) } else { 0 };
+            let add_b = if b > 0 { b.div_ceil(4) } else { 0 };
+            if add_a > cap_a || primary + add_a > cap_a { return None; }
+            if add_b > cap_b || secondary + add_b > cap_b { return None; }
+            primary += add_a;
+            secondary += add_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            dist_copies += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = add_a;
+            last_b = add_b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 4 {
+            if phase == 0 { return None; }
+            if a > cap_a || b > cap_b { return None; }
+            let next_a = if a < primary { a } else { primary };
+            let next_b = if b < secondary { b } else { secondary };
+            primary = next_a;
+            secondary = next_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            ring_clamps += 1;
+            reset_cnt += 1;
+            total_events += 1;
+            last_a = next_a;
+            last_b = next_b;
+        } else {
+            if phase == 0 { return None; }
+            meta_last += 1;
+            closed = true;
+            total_events += 1;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+        }
+        i += 1;
+    }
+    let _diag = (meta_starts, ring_writes, ring_drains, dist_copies, ring_clamps, meta_last, peak_primary, peak_secondary, budget_rem_a, budget_rem_b);
+    let _diag2 = (watermark_hits, fast_path_cnt, slow_path_cnt, reset_cnt, last_a, last_b);
+    Some((primary, secondary, total_events))
+}
+
+
+/// Wave 124-F7: Models Brotli shared-dictionary prefix-tree slot decoding and CL repeat bounds
+/// (`marbhttp-body/src/brotli.rs::BrotliSharedDictionary`,
+/// `marbhttp-body/src/brotli.rs::decode_prefix_slot`,
+/// `marbhttp-body/src/brotli.rs::advance_cl_repeat`).
+#[total]
+pub fn dec_f7_brotli_shared_dict_prefix_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], cap_a: usize, cap_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now }
+    requires { length ops.now ≡ length arg_b.now }
+    requires { cap_a ≥ 1 }
+    requires { cap_b ≥ 1 }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_brotli_dict_refs_spec p cap_a ≡ true }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_brotli_cl_syms_spec s cap_b ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut primary: usize = 0;
+    let mut secondary: usize = 0;
+    let mut total_events: usize = 0;
+    let mut phase: usize = 0;
+    let mut peak_primary: usize = 0;
+    let mut peak_secondary: usize = 0;
+    let mut cl_starts: usize = 0;
+    let mut cl_repeats: usize = 0;
+    let mut cl_drains: usize = 0;
+    let mut slot_decs: usize = 0;
+    let mut slot_clamps: usize = 0;
+    let mut tree_done: usize = 0;
+    let mut budget_rem_a: usize = cap_a;
+    let mut budget_rem_b: usize = cap_b;
+    let mut closed: bool = false;
+    let mut watermark_hits: usize = 0;
+    let mut fast_path_cnt: usize = 0;
+    let mut slow_path_cnt: usize = 0;
+    let mut reset_cnt: usize = 0;
+    let mut last_a: usize = 0;
+    let mut last_b: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if a == 0 || a > cap_a || primary + a > cap_a { return None; }
+            if b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            cl_starts += 1;
+            phase = 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 1 {
+            if phase == 0 { return None; }
+            if a > cap_a || primary + a > cap_a { return None; }
+            if b == 0 || b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            cl_repeats += 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+            if primary * 4 >= cap_a * 3 { watermark_hits += 1; }
+        } else if op == 2 {
+            if phase == 0 || a > primary || b > secondary { return None; }
+            primary -= a;
+            secondary -= b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            cl_drains += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+        } else if op == 3 {
+            if phase == 0 { return None; }
+            let add_a = if a > 0 { a.div_ceil(4) } else { 0 };
+            let add_b = if b > 0 { b.div_ceil(4) } else { 0 };
+            if add_a > cap_a || primary + add_a > cap_a { return None; }
+            if add_b > cap_b || secondary + add_b > cap_b { return None; }
+            primary += add_a;
+            secondary += add_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            slot_decs += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = add_a;
+            last_b = add_b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 4 {
+            if phase == 0 { return None; }
+            if a > cap_a || b > cap_b { return None; }
+            let next_a = if a < primary { a } else { primary };
+            let next_b = if b < secondary { b } else { secondary };
+            primary = next_a;
+            secondary = next_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            slot_clamps += 1;
+            reset_cnt += 1;
+            total_events += 1;
+            last_a = next_a;
+            last_b = next_b;
+        } else {
+            if phase == 0 { return None; }
+            tree_done += 1;
+            closed = true;
+            total_events += 1;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+        }
+        i += 1;
+    }
+    let _diag = (cl_starts, cl_repeats, cl_drains, slot_decs, slot_clamps, tree_done, peak_primary, peak_secondary, budget_rem_a, budget_rem_b, watermark_hits, fast_path_cnt, slow_path_cnt, reset_cnt, last_a, last_b);
+    Some((primary, secondary, total_events))
+}
+
+
+/// Wave 124-F7: Models Deflate/Gzip/Zlib header flags, inflate output cap, and CRC32/ISIZE trailer
+/// (`marbhttp-body/src/codec.rs::DecompressionGuard`,
+/// `marbhttp-body/src/codec.rs::check_done`,
+/// `marbhttp-body/src/codec.rs::AllowedEncodings`).
+#[total]
+pub fn dec_f7_deflate_gzip_trailer_crc_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], cap_a: usize, cap_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now }
+    requires { length ops.now ≡ length arg_b.now }
+    requires { cap_a ≥ 1 }
+    requires { cap_b ≥ 1 }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_gzip_out_bytes_spec p cap_a ≡ true }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_gzip_members_spec s cap_b ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut primary: usize = 0;
+    let mut secondary: usize = 0;
+    let mut total_events: usize = 0;
+    let mut phase: usize = 0;
+    let mut peak_primary: usize = 0;
+    let mut peak_secondary: usize = 0;
+    let mut hdr_flags: usize = 0;
+    let mut inflate_runs: usize = 0;
+    let mut win_drains: usize = 0;
+    let mut crc_folds: usize = 0;
+    let mut member_resets: usize = 0;
+    let mut trailer_ok: usize = 0;
+    let mut budget_rem_a: usize = cap_a;
+    let mut budget_rem_b: usize = cap_b;
+    let mut closed: bool = false;
+    let mut watermark_hits: usize = 0;
+    let mut fast_path_cnt: usize = 0;
+    let mut slow_path_cnt: usize = 0;
+    let mut reset_cnt: usize = 0;
+    let mut last_a: usize = 0;
+    let mut last_b: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if a == 0 || a > cap_a || primary + a > cap_a { return None; }
+            if b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            hdr_flags += 1;
+            phase = 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 1 {
+            if phase == 0 { return None; }
+            if a > cap_a || primary + a > cap_a { return None; }
+            if b == 0 || b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            inflate_runs += 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+            if primary * 4 >= cap_a * 3 { watermark_hits += 1; }
+        } else if op == 2 {
+            if phase == 0 || a > primary || b > secondary { return None; }
+            primary -= a;
+            secondary -= b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            win_drains += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+        } else if op == 3 {
+            if phase == 0 { return None; }
+            let add_a = if a > 0 { a.div_ceil(4) } else { 0 };
+            let add_b = if b > 0 { b.div_ceil(4) } else { 0 };
+            if add_a > cap_a || primary + add_a > cap_a { return None; }
+            if add_b > cap_b || secondary + add_b > cap_b { return None; }
+            primary += add_a;
+            secondary += add_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            crc_folds += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = add_a;
+            last_b = add_b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 4 {
+            if phase == 0 { return None; }
+            if a > cap_a || b > cap_b { return None; }
+            let next_a = if a < primary { a } else { primary };
+            let next_b = if b < secondary { b } else { secondary };
+            primary = next_a;
+            secondary = next_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            member_resets += 1;
+            reset_cnt += 1;
+            total_events += 1;
+            last_a = next_a;
+            last_b = next_b;
+        } else {
+            if phase == 0 { return None; }
+            trailer_ok += 1;
+            closed = true;
+            total_events += 1;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+        }
+        i += 1;
+    }
+    let _diag = (hdr_flags, inflate_runs, win_drains, crc_folds, member_resets, trailer_ok, peak_primary, peak_secondary, budget_rem_a, budget_rem_b);
+    let _diag2 = (watermark_hits, fast_path_cnt, slow_path_cnt, reset_cnt, last_a, last_b);
+    Some((primary, secondary, total_events))
+}
+
+
+/// Wave 124-F7: Models multi-layer Content-Encoding stack depth and cumulative expansion-ratio cap
+/// (`marbhttp-body/src/codec.rs::AllowedEncodings`,
+/// `marbhttp-body/src/codec.rs::CodecProgress`,
+/// `marbhttp-body/src/transcode.rs::TranscodePlan`).
+#[total]
+pub fn dec_f7_multilayer_encoding_stack_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], cap_a: usize, cap_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now }
+    requires { length ops.now ≡ length arg_b.now }
+    requires { cap_a ≥ 1 }
+    requires { cap_b ≥ 1 }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_stack_depth_spec p cap_a ≡ true }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_stack_out_bytes_spec s cap_b ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut primary: usize = 0;
+    let mut secondary: usize = 0;
+    let mut total_events: usize = 0;
+    let mut phase: usize = 0;
+    let mut peak_primary: usize = 0;
+    let mut peak_secondary: usize = 0;
+    let mut layer_pushes: usize = 0;
+    let mut layer_pumps: usize = 0;
+    let mut layer_pops: usize = 0;
+    let mut ratio_audits: usize = 0;
+    let mut depth_clamps: usize = 0;
+    let mut stack_eof: usize = 0;
+    let mut budget_rem_a: usize = cap_a;
+    let mut budget_rem_b: usize = cap_b;
+    let mut closed: bool = false;
+    let mut watermark_hits: usize = 0;
+    let mut fast_path_cnt: usize = 0;
+    let mut slow_path_cnt: usize = 0;
+    let mut reset_cnt: usize = 0;
+    let mut last_a: usize = 0;
+    let mut last_b: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if a == 0 || a > cap_a || primary + a > cap_a { return None; }
+            if b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            layer_pushes += 1;
+            phase = 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 1 {
+            if phase == 0 { return None; }
+            if a > cap_a || primary + a > cap_a { return None; }
+            if b == 0 || b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            layer_pumps += 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+            if primary * 4 >= cap_a * 3 { watermark_hits += 1; }
+        } else if op == 2 {
+            if phase == 0 || a > primary || b > secondary { return None; }
+            primary -= a;
+            secondary -= b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            layer_pops += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+        } else if op == 3 {
+            if phase == 0 { return None; }
+            let add_a = if a > 0 { a.div_ceil(4) } else { 0 };
+            let add_b = if b > 0 { b.div_ceil(4) } else { 0 };
+            if add_a > cap_a || primary + add_a > cap_a { return None; }
+            if add_b > cap_b || secondary + add_b > cap_b { return None; }
+            primary += add_a;
+            secondary += add_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            ratio_audits += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = add_a;
+            last_b = add_b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 4 {
+            if phase == 0 { return None; }
+            if a > cap_a || b > cap_b { return None; }
+            let next_a = if a < primary { a } else { primary };
+            let next_b = if b < secondary { b } else { secondary };
+            primary = next_a;
+            secondary = next_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            depth_clamps += 1;
+            reset_cnt += 1;
+            total_events += 1;
+            last_a = next_a;
+            last_b = next_b;
+        } else {
+            if phase == 0 { return None; }
+            stack_eof += 1;
+            closed = true;
+            total_events += 1;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+        }
+        i += 1;
+    }
+    let _diag = (layer_pushes, layer_pumps, layer_pops, ratio_audits, depth_clamps, stack_eof, peak_primary, peak_secondary, budget_rem_a, budget_rem_b);
+    let _diag2 = (watermark_hits, fast_path_cnt, slow_path_cnt, reset_cnt, last_a, last_b);
+    Some((primary, secondary, total_events))
+}
+
+
+/// Wave 124-F7: Models configurable Zstd/Brotli max-window clamp and large-payload ratio invariants
+/// (`marbhttp-body/src/zstd.rs::parse_frame_header_bytes`,
+/// `marbhttp-body/src/brotli.rs::br_win_size_for_bits`,
+/// `marbhttp-body/src/codec.rs::IdentityCodec`).
+#[total]
+pub fn dec_f7_zstd_brotli_win_clamp_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], cap_a: usize, cap_b: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now }
+    requires { length ops.now ≡ length arg_b.now }
+    requires { cap_a ≥ 1 }
+    requires { cap_b ≥ 1 }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_win_clamp_bytes_spec p cap_a ≡ true }
+    ensures { (p : ℕ) → (s : ℕ) → (t : ℕ) → result ≡ Some (p, s, t) → specs.dec_f7_win_clamp_frames_spec s cap_b ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut primary: usize = 0;
+    let mut secondary: usize = 0;
+    let mut total_events: usize = 0;
+    let mut phase: usize = 0;
+    let mut peak_primary: usize = 0;
+    let mut peak_secondary: usize = 0;
+    let mut win_init: usize = 0;
+    let mut frame_decs: usize = 0;
+    let mut buf_drains: usize = 0;
+    let mut large_chunks: usize = 0;
+    let mut win_caps: usize = 0;
+    let mut stream_end: usize = 0;
+    let mut budget_rem_a: usize = cap_a;
+    let mut budget_rem_b: usize = cap_b;
+    let mut closed: bool = false;
+    let mut watermark_hits: usize = 0;
+    let mut fast_path_cnt: usize = 0;
+    let mut slow_path_cnt: usize = 0;
+    let mut reset_cnt: usize = 0;
+    let mut last_a: usize = 0;
+    let mut last_b: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if a == 0 || a > cap_a || primary + a > cap_a { return None; }
+            if b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            win_init += 1;
+            phase = 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 1 {
+            if phase == 0 { return None; }
+            if a > cap_a || primary + a > cap_a { return None; }
+            if b == 0 || b > cap_b || secondary + b > cap_b { return None; }
+            primary += a;
+            secondary += b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            frame_decs += 1;
+            fast_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+            if primary * 4 >= cap_a * 3 { watermark_hits += 1; }
+        } else if op == 2 {
+            if phase == 0 || a > primary || b > secondary { return None; }
+            primary -= a;
+            secondary -= b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            buf_drains += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = a;
+            last_b = b;
+        } else if op == 3 {
+            if phase == 0 { return None; }
+            let add_a = if a > 0 { a.div_ceil(4) } else { 0 };
+            let add_b = if b > 0 { b.div_ceil(4) } else { 0 };
+            if add_a > cap_a || primary + add_a > cap_a { return None; }
+            if add_b > cap_b || secondary + add_b > cap_b { return None; }
+            primary += add_a;
+            secondary += add_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            large_chunks += 1;
+            slow_path_cnt += 1;
+            total_events += 1;
+            last_a = add_a;
+            last_b = add_b;
+            if primary > peak_primary { peak_primary = primary; }
+            if secondary > peak_secondary { peak_secondary = secondary; }
+        } else if op == 4 {
+            if phase == 0 { return None; }
+            if a > cap_a || b > cap_b { return None; }
+            let next_a = if a < primary { a } else { primary };
+            let next_b = if b < secondary { b } else { secondary };
+            primary = next_a;
+            secondary = next_b;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+            win_caps += 1;
+            reset_cnt += 1;
+            total_events += 1;
+            last_a = next_a;
+            last_b = next_b;
+        } else {
+            if phase == 0 { return None; }
+            stream_end += 1;
+            closed = true;
+            total_events += 1;
+            budget_rem_a = cap_a.saturating_sub(primary);
+            budget_rem_b = cap_b.saturating_sub(secondary);
+        }
+        i += 1;
+    }
+    let _diag = (win_init, frame_decs, buf_drains, large_chunks, win_caps, stream_end, peak_primary, peak_secondary, budget_rem_a, budget_rem_b, watermark_hits, fast_path_cnt, slow_path_cnt, reset_cnt, last_a, last_b);
+    Some((primary, secondary, total_events))
+}

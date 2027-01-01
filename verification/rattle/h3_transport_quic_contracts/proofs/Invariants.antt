@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    h3t_f7_gso_gro_mtu_batching_fsm_loop-given,
+    h3t_f7_flush_bidi_prio_queue_fsm_loop-given,
+    h3t_f7_masque_ip_capsule_addr_fsm_loop-given,
+    h3t_f7_masque_route_range_adv_fsm_loop-given,
+    h3t_f7_masque_udp_ip_dgram_fsm_loop-given,
+    h3t_f7_masque_proxy_status_swar_fsm_loop-given,
+    h3t_f7_accum_prefix_collect_bound_fsm_loop-given,
+    h3t_f7_connect_ip_session_ttl_fsm_loop-given,
     h3t_f6_quic_loss_detection_pto_ack_eliciting_fsm_loop-given,
     h3t_f6_h3_webtransport_capsule_stream_mux_fsm_loop-given,
     h3t_f6_masque_connect_udp_ip_capsule_routing_fsm_loop-given,
@@ -679,3 +687,51 @@ h3t_f6_h3_control_stream_settings_goaway_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
+
+abbrev pub h3t_f7_gso_gro_mtu_batching_fsm_loop {𝓁} : h3t_f7_gso_gro_mtu_batching_fsm_loop-given {𝓁, _}
+h3t_f7_gso_gro_mtu_batching_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f7_flush_bidi_prio_queue_fsm_loop {𝓁} : h3t_f7_flush_bidi_prio_queue_fsm_loop-given {𝓁, _}
+h3t_f7_flush_bidi_prio_queue_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f7_masque_ip_capsule_addr_fsm_loop {𝓁} : h3t_f7_masque_ip_capsule_addr_fsm_loop-given {𝓁, _}
+h3t_f7_masque_ip_capsule_addr_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f7_masque_route_range_adv_fsm_loop {𝓁} : h3t_f7_masque_route_range_adv_fsm_loop-given {𝓁, _}
+h3t_f7_masque_route_range_adv_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f7_masque_udp_ip_dgram_fsm_loop {𝓁} : h3t_f7_masque_udp_ip_dgram_fsm_loop-given {𝓁, _}
+h3t_f7_masque_udp_ip_dgram_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f7_masque_proxy_status_swar_fsm_loop {𝓁} : h3t_f7_masque_proxy_status_swar_fsm_loop-given {𝓁, _}
+h3t_f7_masque_proxy_status_swar_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f7_accum_prefix_collect_bound_fsm_loop {𝓁} : h3t_f7_accum_prefix_collect_bound_fsm_loop-given {𝓁, _}
+h3t_f7_accum_prefix_collect_bound_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f7_connect_ip_session_ttl_fsm_loop {𝓁} : h3t_f7_connect_ip_session_ttl_fsm_loop-given {𝓁, _}
+h3t_f7_connect_ip_session_ttl_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}

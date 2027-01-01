@@ -5205,11 +5205,11 @@ pub fn auth_f6_clear_site_data_wildcard_escape_fsm_loop(ops: &[u8], bytes: &[u8]
             in_quote = false;
             tokens += 1;
             if cur_tok_len == 1 { saw_wildcard = true; mask = 31; }
-            else if cur_tok_len == 5 { mask = mask | 1; cache_hits += 1; }
-            else if cur_tok_len == 7 { mask = mask | 2; cookies_hits += 1; }
-            else if cur_tok_len == 8 { mask = mask | 4; storage_hits += 1; }
-            else if cur_tok_len == 17 { mask = mask | 8; exec_ctx_hits += 1; }
-            else if cur_tok_len == 11 { mask = mask | 16; client_hints_hits += 1; }
+            else if cur_tok_len == 5 { mask |= 1; cache_hits += 1; }
+            else if cur_tok_len == 7 { mask |= 2; cookies_hits += 1; }
+            else if cur_tok_len == 8 { mask |= 4; storage_hits += 1; }
+            else if cur_tok_len == 17 { mask |= 8; exec_ctx_hits += 1; }
+            else if cur_tok_len == 11 { mask |= 16; client_hints_hits += 1; }
             else { unknown_tokens += 1; }
             cur_tok_len = 0;
         } else if op == 6 {
@@ -5391,3 +5391,434 @@ pub fn auth_f6_hmac_sha_streaming_and_ct_eq_fsm_loop(ops: &[u8], chunk_lens: &[u
 }
 
 
+
+/// Wave 124-F7: Models branchless `_scan_fused_masked` and `FusedScan` bitmask accumulation
+/// (`marbhttp-header-secure/src/validate.rs::FusedScan`,
+/// `marbhttp-header-secure/src/validate.rs::_scan_fused_masked`,
+/// `marbhttp-header-secure/src/validate.rs::scan_fused_sec_hdr`).
+#[total]
+pub fn auth_f7_branchless_scan_fused_masked_fsm_loop(
+    sec_kinds: &[u8],
+    cl_vals: &[usize],
+    is_resp: bool,
+    max_cl: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length sec_kinds.now ≡ length cl_vals.now }
+    requires { length sec_kinds.now ≥ 1 }
+    requires { max_cl ≥ 1 }
+    ensures { (rem_cnt : ℕ) → (flags : ℕ) → (cl_seen : ℕ) → result ≡ Some (rem_cnt, flags, cl_seen) → specs.auth_f7_fused_masked_rem_spec rem_cnt (length sec_kinds.now) ≡ true }
+    ensures { (rem_cnt : ℕ) → (flags : ℕ) → (cl_seen : ℕ) → result ≡ Some (rem_cnt, flags, cl_seen) → specs.auth_f7_fused_masked_flags_spec flags ≡ true }
+{
+    let n = sec_kinds.len();
+    let mut i: usize = 0;
+    let mut rem_cnt: usize = 0;
+    let mut flags: usize = 0;
+    let mut cl_seen: usize = 0;
+    let mut host_seen: usize = 0;
+    let mut te_seen: usize = 0;
+    let mut conn_seen: usize = 0;
+    let mut last_cl: usize = 0;
+    while i < n {
+        let k = sec_kinds[i];
+        let v = cl_vals[i];
+        if k > 5 {
+            return None;
+        }
+        if k == 0 {
+            if !is_resp {
+                if host_seen > 0 {
+                    return None;
+                }
+                host_seen = 1;
+                flags |= 1;
+            } else {
+                rem_cnt += 1;
+            }
+        } else if k == 1 {
+            if v > max_cl {
+                return None;
+            }
+            if cl_seen > 0 && v != last_cl {
+                return None;
+            }
+            last_cl = v;
+            cl_seen += 1;
+            flags |= 2;
+        } else if k == 2 {
+            if te_seen > 0 {
+                return None;
+            }
+            te_seen = 1;
+            flags |= 4;
+        } else if k == 3 {
+            conn_seen += 1;
+            flags |= 8;
+        } else if k == 4 {
+            flags |= 16;
+            rem_cnt += 1;
+        } else {
+            flags |= 32;
+            rem_cnt += 1;
+        }
+        if cl_seen > 0 && te_seen > 0 {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (host_seen, te_seen, conn_seen, last_cl);
+    Some((rem_cnt, flags, cl_seen))
+}
+
+/// Wave 124-F7: Models `FramingState` fast-slice and cold-path header validation with CL/TE bounds
+/// (`marbhttp-header-secure/src/validate.rs::FramingState`,
+/// `marbhttp-header-secure/src/validate.rs::try_fast_slice`,
+/// `marbhttp-header-secure/src/validate.rs::apply_cold`).
+#[total]
+pub fn auth_f7_framing_try_fast_apply_cold_fsm_loop(
+    ops: &[u8],
+    vals: &[usize],
+    max_hdrs: usize,
+    max_cl: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { max_hdrs ≥ 1 }
+    requires { max_cl ≥ 1 }
+    ensures { (hdrs : ℕ) → (cl_val : ℕ) → (cold_hits : ℕ) → result ≡ Some (hdrs, cl_val, cold_hits) → specs.auth_f7_framing_fast_cold_hdrs_spec hdrs max_hdrs ≡ true }
+    ensures { (hdrs : ℕ) → (cl_val : ℕ) → (cold_hits : ℕ) → result ≡ Some (hdrs, cl_val, cold_hits) → specs.auth_f7_framing_cl_bound_spec cl_val max_cl ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut cl_val: usize = 0;
+    let mut cold_hits: usize = 0;
+    let mut fast_hits: usize = 0;
+    let mut has_cl: bool = false;
+    let mut has_te: bool = false;
+    let mut has_host: bool = false;
+    let mut conn_close: bool = false;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op > 4 {
+            return None;
+        }
+        if hdrs >= max_hdrs {
+            return None;
+        }
+        if op == 0 {
+            if has_host {
+                return None;
+            }
+            has_host = true;
+            fast_hits += 1;
+            hdrs += 1;
+        } else if op == 1 {
+            if v > max_cl || has_te {
+                return None;
+            }
+            if has_cl && cl_val != v {
+                return None;
+            }
+            cl_val = v;
+            has_cl = true;
+            fast_hits += 1;
+            hdrs += 1;
+        } else if op == 2 {
+            if has_cl {
+                return None;
+            }
+            has_te = true;
+            cold_hits += 1;
+            hdrs += 1;
+        } else if op == 3 {
+            if v == 1 {
+                conn_close = true;
+            }
+            fast_hits += 1;
+            hdrs += 1;
+        } else {
+            cold_hits += 1;
+            hdrs += 1;
+        }
+        i += 1;
+    }
+    let _diag = (fast_hits, has_host, conn_close);
+    Some((hdrs, cl_val, cold_hits))
+}
+
+/// Wave 124-F7: Models RFC 9458 OHTTP key-config and encapsulated request/response wire sizing
+/// (`marbhttp-header-secure/src/ohttp.rs::encode_key_config`,
+/// `marbhttp-header-secure/src/ohttp.rs::encode_encapsulated_request`,
+/// `marbhttp-header-secure/src/ohttp.rs::encode_encapsulated_response`).
+#[total]
+pub fn auth_f7_ohttp_key_config_encap_fsm_loop(
+    ops: &[u8],
+    lens: &[usize],
+    max_bytes: usize,
+    max_suites: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { max_bytes ≥ 16 }
+    requires { max_suites ≥ 1 }
+    ensures { (bytes : ℕ) → (suites : ℕ) → (encaps : ℕ) → result ≡ Some (bytes, suites, encaps) → specs.auth_f7_ohttp_encap_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (suites : ℕ) → (encaps : ℕ) → result ≡ Some (bytes, suites, encaps) → specs.auth_f7_ohttp_suites_count_spec suites max_suites ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut suites: usize = 0;
+    let mut encaps: usize = 0;
+    let mut req_encaps: usize = 0;
+    let mut resp_encaps: usize = 0;
+    let mut key_hdr_done: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = lens[i];
+        if op > 3 {
+            return None;
+        }
+        if op == 0 {
+            if sz < 7 || bytes + sz > max_bytes {
+                return None;
+            }
+            bytes += sz;
+            key_hdr_done = true;
+        } else if op == 1 {
+            if !key_hdr_done || suites >= max_suites || bytes + 4 > max_bytes {
+                return None;
+            }
+            bytes += 4;
+            suites += 1;
+        } else if op == 2 {
+            if !key_hdr_done || suites == 0 || sz < 7 || bytes + sz > max_bytes {
+                return None;
+            }
+            bytes += sz;
+            req_encaps += 1;
+            encaps += 1;
+        } else {
+            if req_encaps == 0 || sz < 16 || bytes + sz > max_bytes {
+                return None;
+            }
+            bytes += sz;
+            resp_encaps += 1;
+            encaps += 1;
+        }
+        i += 1;
+    }
+    let _diag = (req_encaps, resp_encaps);
+    Some((bytes, suites, encaps))
+}
+
+/// Wave 124-F7: Models RFC 9209 Proxy-Status SFV token/parameter parsing and 1024B cap
+/// (`marbhttp-header-secure/src/proxy_status.rs::parse_proxy_status_long`,
+/// `marbhttp-header-secure/src/proxy_status.rs::ps_parse_token`,
+/// `marbhttp-header-secure/src/proxy_status.rs::proxy_error_hash`).
+#[total]
+pub fn auth_f7_proxy_status_sfv_token_fsm_loop(
+    ops: &[u8],
+    lens: &[usize],
+    max_entries: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { max_entries ≥ 1 }
+    ensures { (entries : ℕ) → (peak_param : ℕ) → (params : ℕ) → result ≡ Some (entries, peak_param, params) → specs.auth_f7_proxy_status_entries_spec entries max_entries ≡ true }
+    ensures { (entries : ℕ) → (peak_param : ℕ) → (params : ℕ) → result ≡ Some (entries, peak_param, params) → specs.auth_f7_proxy_status_param_len_spec peak_param ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut entries: usize = 0;
+    let mut peak_param: usize = 0;
+    let mut params: usize = 0;
+    let mut in_entry: bool = false;
+    let mut err_params: usize = 0;
+    let mut next_hop_params: usize = 0;
+    let mut detail_params: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = lens[i];
+        if op > 4 {
+            return None;
+        }
+        if op == 0 {
+            if sz == 0 || sz > 256 || entries >= max_entries {
+                return None;
+            }
+            entries += 1;
+            in_entry = true;
+        } else if op == 1 {
+            if !in_entry || sz == 0 || sz > 1024 {
+                return None;
+            }
+            err_params += 1;
+            params += 1;
+            if sz > peak_param {
+                peak_param = sz;
+            }
+        } else if op == 2 {
+            if !in_entry || sz == 0 || sz > 1024 {
+                return None;
+            }
+            next_hop_params += 1;
+            params += 1;
+            if sz > peak_param {
+                peak_param = sz;
+            }
+        } else if op == 3 {
+            if !in_entry || sz > 1024 {
+                return None;
+            }
+            detail_params += 1;
+            params += 1;
+            if sz > peak_param {
+                peak_param = sz;
+            }
+        } else {
+            if !in_entry {
+                return None;
+            }
+            in_entry = false;
+        }
+        i += 1;
+    }
+    let _diag = (err_params, next_hop_params, detail_params);
+    Some((entries, peak_param, params))
+}
+
+/// Wave 124-F7: Models RFC 9110 HTTP Auth Challenge / AuthParam / token68 parsing bounds
+/// (`marbhttp-header-secure/src/auth.rs::Challenge`,
+/// `marbhttp-header-secure/src/auth.rs::AuthParam`,
+/// `marbhttp-header-secure/src/auth.rs::bad_token68_body`).
+#[total]
+pub fn auth_f7_http_auth_challenge_token68_fsm_loop(
+    ops: &[u8],
+    lens: &[usize],
+    max_params: usize,
+    max_t68: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { max_params ≥ 1 }
+    requires { max_t68 ≥ 1 }
+    ensures { (params : ℕ) → (t68_len : ℕ) → (challenges : ℕ) → result ≡ Some (params, t68_len, challenges) → specs.auth_f7_http_auth_params_spec params max_params ≡ true }
+    ensures { (params : ℕ) → (t68_len : ℕ) → (challenges : ℕ) → result ≡ Some (params, t68_len, challenges) → specs.auth_f7_http_auth_token68_spec t68_len max_t68 ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut params: usize = 0;
+    let mut t68_len: usize = 0;
+    let mut challenges: usize = 0;
+    let mut has_scheme: bool = false;
+    let mut has_t68: bool = false;
+    let mut realm_hits: usize = 0;
+    let mut eq_pad_cnt: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = lens[i];
+        if op > 3 {
+            return None;
+        }
+        if op == 0 {
+            if sz == 0 || sz > 64 {
+                return None;
+            }
+            challenges += 1;
+            has_scheme = true;
+            has_t68 = false;
+        } else if op == 1 {
+            if !has_scheme || has_t68 || sz == 0 || sz > max_t68 {
+                return None;
+            }
+            t68_len = sz;
+            has_t68 = true;
+        } else if op == 2 {
+            if !has_scheme || has_t68 || sz == 0 || params >= max_params {
+                return None;
+            }
+            params += 1;
+            if sz == 5 {
+                realm_hits += 1;
+            }
+        } else {
+            if !has_t68 || sz > 2 {
+                return None;
+            }
+            eq_pad_cnt += sz;
+        }
+        i += 1;
+    }
+    let _diag = (realm_hits, eq_pad_cnt);
+    Some((params, t68_len, challenges))
+}
+
+/// Wave 124-F7: Models RFC 9421 sig_crypto streaming block update, finalize, and key zeroization
+/// (`marbhttp-header-secure/src/sig_crypto.rs::update_blocks`,
+/// `marbhttp-header-secure/src/sig_crypto.rs::finalize_blocks`,
+/// `marbhttp-header-secure/src/sig_crypto.rs::zeroize_slice`).
+#[total]
+pub fn auth_f7_sig_crypto_block_zeroize_fsm_loop(
+    ops: &[u8],
+    chunk_lens: &[usize],
+    block_size: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length chunk_lens.now }
+    requires { length ops.now ≥ 1 }
+    requires { block_size ≡ 64 }
+    ensures { (blocks : ℕ) → (live_secrets : ℕ) → (total_bytes : ℕ) → result ≡ Some (blocks, live_secrets, total_bytes) → specs.auth_f7_sig_crypto_blocks_spec blocks (length ops.now) ≡ true }
+    ensures { (blocks : ℕ) → (live_secrets : ℕ) → (total_bytes : ℕ) → result ≡ Some (blocks, live_secrets, total_bytes) → specs.auth_f7_sig_crypto_zeroized_spec live_secrets ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut blocks: usize = 0;
+    let mut live_secrets: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut buf_fill: usize = 0;
+    let mut finalized: bool = false;
+    let mut zeroizes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = chunk_lens[i];
+        if op > 3 {
+            return None;
+        }
+        if op == 0 {
+            if live_secrets > 0 {
+                return None;
+            }
+            live_secrets = 1;
+            finalized = false;
+            buf_fill = 0;
+        } else if op == 1 {
+            if live_secrets == 0 || finalized || sz == 0 || sz > block_size {
+                return None;
+            }
+            total_bytes += sz;
+            let combined = buf_fill + sz;
+            if combined >= block_size {
+                blocks += 1;
+                buf_fill = combined - block_size;
+            } else {
+                buf_fill = combined;
+            }
+        } else if op == 2 {
+            if live_secrets == 0 || finalized {
+                return None;
+            }
+            blocks += 1;
+            buf_fill = 0;
+            finalized = true;
+        } else {
+            if live_secrets == 0 {
+                return None;
+            }
+            live_secrets = 0;
+            buf_fill = 0;
+            zeroizes += 1;
+        }
+        i += 1;
+    }
+    if live_secrets != 0 {
+        return None;
+    }
+    let _diag = (buf_fill, zeroizes);
+    Some((blocks, live_secrets, total_bytes))
+}

@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_h3_wave92_contracts.crate.given use
+    w92_f7_h2_h3_long_mixed_case_parity_fsm_loop-given,
+    w92_f7_rfc9218_urgency_incr_map_fsm_loop-given,
+    w92_f7_goaway_graceful_retry_mono_fsm_loop-given,
+    w92_f7_ext_connect_protocol_parity_fsm_loop-given,
+    w92_f7_settings_0rtt_mismatch_fsm_loop-given,
+    w92_f7_flow_credit_conservation_fsm_loop-given,
+    w92_f7_coop_poll_fairness_parity_fsm_loop-given,
+    w92_f7_trailer_allowlist_h2_h3_fsm_loop-given,
     w92_rfc7838_altsvc_validation_and_ma_clamp_fsm_loop-given,
     w92_h2c_upgrade_reset_and_stream1_transition_fsm_loop-given,
     w92_prune_pending_priorities_and_urgency_fsm_loop-given,
@@ -164,3 +172,51 @@ w92_cross_proto_target_select_fallback_fsm_loop = record {
   loop-i-measure = λ now. length now.prefs - now.i;
 }
 
+
+abbrev pub w92_f7_h2_h3_long_mixed_case_parity_fsm_loop {𝓁} : w92_f7_h2_h3_long_mixed_case_parity_fsm_loop-given {𝓁, _}
+w92_f7_h2_h3_long_mixed_case_parity_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f7_rfc9218_urgency_incr_map_fsm_loop {𝓁} : w92_f7_rfc9218_urgency_incr_map_fsm_loop-given {𝓁, _}
+w92_f7_rfc9218_urgency_incr_map_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f7_goaway_graceful_retry_mono_fsm_loop {𝓁} : w92_f7_goaway_graceful_retry_mono_fsm_loop-given {𝓁, _}
+w92_f7_goaway_graceful_retry_mono_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f7_ext_connect_protocol_parity_fsm_loop {𝓁} : w92_f7_ext_connect_protocol_parity_fsm_loop-given {𝓁, _}
+w92_f7_ext_connect_protocol_parity_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f7_settings_0rtt_mismatch_fsm_loop {𝓁} : w92_f7_settings_0rtt_mismatch_fsm_loop-given {𝓁, _}
+w92_f7_settings_0rtt_mismatch_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f7_flow_credit_conservation_fsm_loop {𝓁} : w92_f7_flow_credit_conservation_fsm_loop-given {𝓁, _}
+w92_f7_flow_credit_conservation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f7_coop_poll_fairness_parity_fsm_loop {𝓁} : w92_f7_coop_poll_fairness_parity_fsm_loop-given {𝓁, _}
+w92_f7_coop_poll_fairness_parity_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f7_trailer_allowlist_h2_h3_fsm_loop {𝓁} : w92_f7_trailer_allowlist_h2_h3_fsm_loop-given {𝓁, _}
+w92_f7_trailer_allowlist_h2_h3_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}

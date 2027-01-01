@@ -1626,7 +1626,7 @@ pub fn hdr_comma_list_folding_and_link_rel_fsm_loop(ops: &[u8], lens: &[usize], 
 /// Models native request/response SIMD tier dispatch across short, medium (`ThreeHdrMed`),
 /// and long paths (`marbhttp-header/src/simd/avx2.rs::parse_request_native_med`,
 /// `marbhttp-header/src/simd/avx2.rs::parse_request_native_long`,
-/// `marbhttp-header/src/simd/avx2.rs::parse_response_native_avx2`).
+/// `marbhttp-header/src/simd/avx2.rs::parse_response_native_long`).
 #[total]
 pub fn hdr_native_req_resp_tier_dispatch_fsm_loop(
     lens: &[usize],
@@ -1908,3 +1908,436 @@ pub fn hdr_fast_1hdr_2hdr_fallback_fsm_loop(
 }
 
 
+
+/// Wave 124-F7: Models request/response line meta parsing and status code validation parity
+/// (`marbhttp-header/src/span.rs::parse_request_line_meta`,
+/// `marbhttp-header/src/span.rs::parse_response_line_meta_scalar`,
+/// `marbhttp-header/src/span.rs::parse_status_code_3`).
+#[total]
+pub fn hdr_f7_span_line_meta_parity_fsm_loop(
+    ops: &[u8],
+    lens: &[usize],
+    codes: &[u16],
+    total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { length ops.now ≡ length codes.now }
+    requires { total_bytes ≥ 1 }
+    ensures { (pos : ℕ) → (last_code : ℕ) → (lines : ℕ) → result ≡ Some (pos, last_code, lines) → specs.hdr_f7_span_line_meta_pos_spec pos total_bytes ≡ true }
+    ensures { (pos : ℕ) → (last_code : ℕ) → (lines : ℕ) → result ≡ Some (pos, last_code, lines) → specs.hdr_f7_span_line_status_spec last_code ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut pos: usize = 0;
+    let mut last_code: usize = 200;
+    let mut lines: usize = 0;
+    let mut req_lines: usize = 0;
+    let mut resp_lines: usize = 0;
+    let mut empty_skipped: usize = 0;
+    let mut reason_spans: usize = 0;
+    let mut strict_crlf: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = lens[i];
+        let code = codes[i] as usize;
+        if op > 4 {
+            return None;
+        }
+        if op == 0 {
+            if sz != 2 || pos + 2 > total_bytes || empty_skipped >= 8 {
+                return None;
+            }
+            pos += 2;
+            empty_skipped += 1;
+            strict_crlf += 1;
+        } else if op == 1 {
+            if sz < 14 || pos + sz > total_bytes {
+                return None;
+            }
+            pos += sz;
+            req_lines += 1;
+            lines += 1;
+        } else if op == 2 {
+            if sz < 14 || pos + sz > total_bytes {
+                return None;
+            }
+            if code < 100 || code > 599 {
+                return None;
+            }
+            pos += sz;
+            last_code = code;
+            resp_lines += 1;
+            lines += 1;
+        } else if op == 3 {
+            if sz == 0 || pos + sz > total_bytes {
+                return None;
+            }
+            pos += sz;
+            reason_spans += 1;
+        } else {
+            if sz != 2 || pos + 2 > total_bytes {
+                return None;
+            }
+            pos += 2;
+            strict_crlf += 1;
+        }
+        i += 1;
+    }
+    let _diag = (req_lines, resp_lines, empty_skipped, reason_spans, strict_crlf);
+    Some((pos, last_code, lines))
+}
+
+/// Wave 124-F7: Models `InitBuf` partial initialization and `RESTORE_ON_ERR` rollback invariants
+/// (`marbhttp-header/src/simd/dispatch.rs::dispatch_parse_compat`,
+/// `marbhttp-header/src/simd/dispatch.rs::dispatch_parse_response_compat`,
+/// `marbhttp-header/src/simd/dispatch.rs::zero_headers_tail`).
+#[total]
+pub fn hdr_f7_compat_initbuf_restore_fsm_loop(
+    ops: &[u8],
+    counts: &[usize],
+    cap: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length counts.now }
+    requires { cap ≥ 1 }
+    ensures { (init_cnt : ℕ) → (rollbacks : ℕ) → (commits : ℕ) → result ≡ Some (init_cnt, rollbacks, commits) → specs.hdr_f7_compat_restore_slots_spec init_cnt cap ≡ true }
+    ensures { (init_cnt : ℕ) → (rollbacks : ℕ) → (commits : ℕ) → result ≡ Some (init_cnt, rollbacks, commits) → specs.hdr_f7_compat_restore_rollbacks_spec rollbacks (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut init_cnt: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_cnt: usize = 0;
+    let mut zeroed_tails: usize = 0;
+    let mut peak_init: usize = 0;
+    let mut in_txn: bool = false;
+    while i < n {
+        let op = ops[i];
+        let c = counts[i];
+        if op > 4 {
+            return None;
+        }
+        if op == 0 {
+            if in_txn {
+                return None;
+            }
+            saved_cnt = init_cnt;
+            in_txn = true;
+        } else if op == 1 {
+            if !in_txn || c == 0 || init_cnt + c > cap {
+                return None;
+            }
+            init_cnt += c;
+            if init_cnt > peak_init {
+                peak_init = init_cnt;
+            }
+        } else if op == 2 {
+            if !in_txn {
+                return None;
+            }
+            commits += 1;
+            saved_cnt = init_cnt;
+            in_txn = false;
+        } else if op == 3 {
+            if !in_txn {
+                return None;
+            }
+            init_cnt = saved_cnt;
+            rollbacks += 1;
+            in_txn = false;
+        } else {
+            if in_txn || c > init_cnt {
+                return None;
+            }
+            zeroed_tails += init_cnt.saturating_sub(c);
+            init_cnt = c;
+            saved_cnt = c;
+        }
+        i += 1;
+    }
+    let _diag = (zeroed_tails, peak_init, saved_cnt);
+    Some((init_cnt, rollbacks, commits))
+}
+
+/// Wave 124-F7: Models incremental `ParseCursor` resumption across request/response headers
+/// (`marbhttp-header/src/span.rs::scalar_parse_request_resume`,
+/// `marbhttp-header/src/span.rs::scalar_parse_response_resume`,
+/// `marbhttp-header/src/span.rs::prepare_secure_resume_prefix`).
+#[total]
+pub fn hdr_f7_parse_cursor_resume_fsm_loop(
+    ops: &[u8],
+    deltas: &[usize],
+    total_bytes: usize,
+    max_hdrs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { total_bytes ≥ 1 }
+    requires { max_hdrs ≥ 1 }
+    ensures { (off : ℕ) → (hdr_cnt : ℕ) → (resumes : ℕ) → result ≡ Some (off, hdr_cnt, resumes) → specs.hdr_f7_cursor_resume_offset_spec off total_bytes ≡ true }
+    ensures { (off : ℕ) → (hdr_cnt : ℕ) → (resumes : ℕ) → result ≡ Some (off, hdr_cnt, resumes) → specs.hdr_f7_cursor_resume_hdrs_spec hdr_cnt max_hdrs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut off: usize = 0;
+    let mut hdr_cnt: usize = 0;
+    let mut resumes: usize = 0;
+    let mut line_parsed: bool = false;
+    let mut head_done: bool = false;
+    let mut partial_waits: usize = 0;
+    let mut lead_shifted: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        if op > 4 {
+            return None;
+        }
+        if op == 0 {
+            if line_parsed || head_done || d == 0 || off + d > total_bytes {
+                return None;
+            }
+            off += d;
+            line_parsed = true;
+        } else if op == 1 {
+            if !line_parsed || head_done || d == 0 || off + d > total_bytes || hdr_cnt >= max_hdrs {
+                return None;
+            }
+            off += d;
+            hdr_cnt += 1;
+        } else if op == 2 {
+            if head_done {
+                return None;
+            }
+            partial_waits += 1;
+            resumes += 1;
+            if d > 0 {
+                if off + d > total_bytes {
+                    return None;
+                }
+                off += d;
+            }
+        } else if op == 3 {
+            if !line_parsed || head_done || off + 2 > total_bytes {
+                return None;
+            }
+            off += 2;
+            head_done = true;
+        } else {
+            if !head_done {
+                return None;
+            }
+            lead_shifted += d;
+            line_parsed = false;
+            head_done = false;
+            hdr_cnt = 0;
+        }
+        i += 1;
+    }
+    let _diag = (partial_waits, lead_shifted);
+    Some((off, hdr_cnt, resumes))
+}
+
+/// Wave 124-F7: Models fast method token matching and HTTP/1.x version parsing
+/// (`marbhttp-header/src/span.rs::match_known_method_u64`,
+/// `marbhttp-header/src/span.rs::method_token_len_slow`,
+/// `marbhttp-header/src/span.rs::version_and_crlf_meta`).
+#[total]
+pub fn hdr_f7_method_version_status_fsm_loop(
+    ops: &[u8],
+    tok_lens: &[usize],
+    vers: &[u8],
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length tok_lens.now }
+    requires { length ops.now ≡ length vers.now }
+    requires { length ops.now ≥ 1 }
+    ensures { (parsed : ℕ) → (last_ver : ℕ) → (known_hits : ℕ) → result ≡ Some (parsed, last_ver, known_hits) → specs.hdr_f7_method_token_count_spec parsed (length ops.now) ≡ true }
+    ensures { (parsed : ℕ) → (last_ver : ℕ) → (known_hits : ℕ) → result ≡ Some (parsed, last_ver, known_hits) → specs.hdr_f7_method_version_valid_spec last_ver ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut parsed: usize = 0;
+    let mut last_ver: usize = 1;
+    let mut known_hits: usize = 0;
+    let mut slow_methods: usize = 0;
+    let mut http10_cnt: usize = 0;
+    let mut http11_cnt: usize = 0;
+    let mut max_tok: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let tlen = tok_lens[i];
+        let v = vers[i] as usize;
+        if op > 2 || v > 1 {
+            return None;
+        }
+        if op == 0 {
+            if tlen < 3 || tlen > 7 {
+                return None;
+            }
+            known_hits += 1;
+            parsed += 1;
+            last_ver = v;
+            if v == 0 {
+                http10_cnt += 1;
+            } else {
+                http11_cnt += 1;
+            }
+            if tlen > max_tok {
+                max_tok = tlen;
+            }
+        } else if op == 1 {
+            if tlen == 0 || tlen > 64 {
+                return None;
+            }
+            slow_methods += 1;
+            parsed += 1;
+            last_ver = v;
+            if v == 0 {
+                http10_cnt += 1;
+            } else {
+                http11_cnt += 1;
+            }
+            if tlen > max_tok {
+                max_tok = tlen;
+            }
+        } else {
+            last_ver = v;
+            parsed += 1;
+        }
+        i += 1;
+    }
+    let _diag = (slow_methods, http10_cnt, http11_cnt, max_tok);
+    Some((parsed, last_ver, known_hits))
+}
+
+/// Wave 124-F7: Models secure native packed request/response bounds checking
+/// (`marbhttp-header/src/span.rs::finish_secure_req_native_packed`,
+/// `marbhttp-header/src/span.rs::finish_secure_resp_native_packed`,
+/// `marbhttp-header/src/span.rs::secure_native_bounds_ok`).
+#[total]
+pub fn hdr_f7_secure_native_packed_bounds_fsm_loop(
+    ops: &[u8],
+    ends: &[usize],
+    hdr_adds: &[usize],
+    total_bytes: usize,
+    max_hdrs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length ends.now }
+    requires { length ops.now ≡ length hdr_adds.now }
+    requires { total_bytes ≥ 1 }
+    requires { max_hdrs ≥ 1 }
+    ensures { (cnt : ℕ) → (end_off : ℕ) → (checked : ℕ) → result ≡ Some (cnt, end_off, checked) → specs.hdr_f7_secure_packed_hdrs_spec cnt max_hdrs ≡ true }
+    ensures { (cnt : ℕ) → (end_off : ℕ) → (checked : ℕ) → result ≡ Some (cnt, end_off, checked) → specs.hdr_f7_secure_packed_end_spec end_off total_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut cnt: usize = 0;
+    let mut end_off: usize = 0;
+    let mut checked: usize = 0;
+    let mut req_packed: usize = 0;
+    let mut resp_packed: usize = 0;
+    let mut host_fast: usize = 0;
+    let mut cl_fast: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let e = ends[i];
+        let ha = hdr_adds[i];
+        if op > 3 {
+            return None;
+        }
+        if op == 0 {
+            if e < end_off || e > total_bytes || cnt + ha > max_hdrs {
+                return None;
+            }
+            end_off = e;
+            cnt += ha;
+            req_packed += 1;
+            checked += 1;
+        } else if op == 1 {
+            if e < end_off || e > total_bytes || cnt + ha > max_hdrs {
+                return None;
+            }
+            end_off = e;
+            cnt += ha;
+            resp_packed += 1;
+            checked += 1;
+        } else if op == 2 {
+            if cnt == 0 || e > total_bytes {
+                return None;
+            }
+            host_fast += 1;
+            checked += 1;
+        } else {
+            if cnt == 0 || e > total_bytes {
+                return None;
+            }
+            cl_fast += 1;
+            checked += 1;
+        }
+        i += 1;
+    }
+    let _diag = (req_packed, resp_packed, host_fast, cl_fast);
+    Some((cnt, end_off, checked))
+}
+
+/// Wave 124-F7: Models secure batch core message draining and head-terminator boundary checks
+/// (`marbhttp-header/src/span.rs::parse_secure_batch_core`,
+/// `marbhttp-header/src/span.rs::ends_with_head_term`,
+/// `marbhttp-header/src/span.rs::clear_tail_if`).
+#[total]
+pub fn hdr_f7_secure_batch_core_drain_fsm_loop(
+    ops: &[u8],
+    msg_lens: &[usize],
+    total_bytes: usize,
+    max_msgs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length msg_lens.now }
+    requires { total_bytes ≥ 1 }
+    requires { max_msgs ≥ 1 }
+    ensures { (done : ℕ) → (consumed : ℕ) → (tails_cleared : ℕ) → result ≡ Some (done, consumed, tails_cleared) → specs.hdr_f7_batch_core_completed_spec done max_msgs ≡ true }
+    ensures { (done : ℕ) → (consumed : ℕ) → (tails_cleared : ℕ) → result ≡ Some (done, consumed, tails_cleared) → specs.hdr_f7_batch_core_bytes_spec consumed total_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut done: usize = 0;
+    let mut consumed: usize = 0;
+    let mut tails_cleared: usize = 0;
+    let mut partials: usize = 0;
+    let mut largest_msg: usize = 0;
+    let mut total_hdrs_est: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let mlen = msg_lens[i];
+        if op > 3 {
+            return None;
+        }
+        if op == 0 {
+            if mlen < 4 || consumed + mlen > total_bytes || done >= max_msgs {
+                return None;
+            }
+            consumed += mlen;
+            done += 1;
+            if mlen > largest_msg {
+                largest_msg = mlen;
+            }
+            total_hdrs_est += mlen.div_ceil(32);
+        } else if op == 1 {
+            if consumed + mlen > total_bytes {
+                return None;
+            }
+            partials += 1;
+            break;
+        } else if op == 2 {
+            if done == 0 {
+                return None;
+            }
+            tails_cleared += 1;
+        } else {
+            if mlen > total_bytes.saturating_sub(consumed) {
+                return None;
+            }
+            consumed += mlen;
+        }
+        i += 1;
+    }
+    let _diag = (partials, largest_msg, total_hdrs_est);
+    Some((done, consumed, tails_cleared))
+}

@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http3_quic_contracts.crate.given use
+    h3_f7_qpack_push_str_gt64b_fsm_loop-given,
+    h3_f7_zero_rtt_peer_settings_fsm_loop-given,
+    h3_f7_quic_long_short_hdr_fsm_loop-given,
+    h3_f7_uni_critical_streams_fsm_loop-given,
+    h3_f7_req_resp_pseudo_cl_fsm_loop-given,
+    h3_f7_webtransport_proto_neg_fsm_loop-given,
+    h3_f7_webtransport_stream_dgram_fsm_loop-given,
+    h3_f7_quinn_async_cursor_driver_fsm_loop-given,
     h3q_f6_quic_loss_pto_ack_coalesce_fsm_loop-given,
     h3q_f6_quic_path_migration_anti_amp_fsm_loop-given,
     h3q_f6_h3_goaway_monotonic_uni_ctrl_fsm_loop-given,
@@ -811,5 +819,53 @@ h3q_f6_h3_goaway_monotonic_uni_ctrl_fsm_loop = record {
 abbrev pub h3q_f6_quic_cc_cwnd_key_update_fsm_loop {𝓁} : h3q_f6_quic_cc_cwnd_key_update_fsm_loop-given {𝓁, _}
 h3q_f6_quic_cc_cwnd_key_update_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.inflight ≤ now.max_cwnd) × (now.key_flips ≤ now.max_flips);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f7_qpack_push_str_gt64b_fsm_loop {𝓁} : h3_f7_qpack_push_str_gt64b_fsm_loop-given {𝓁, _}
+h3_f7_qpack_push_str_gt64b_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f7_zero_rtt_peer_settings_fsm_loop {𝓁} : h3_f7_zero_rtt_peer_settings_fsm_loop-given {𝓁, _}
+h3_f7_zero_rtt_peer_settings_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f7_quic_long_short_hdr_fsm_loop {𝓁} : h3_f7_quic_long_short_hdr_fsm_loop-given {𝓁, _}
+h3_f7_quic_long_short_hdr_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f7_uni_critical_streams_fsm_loop {𝓁} : h3_f7_uni_critical_streams_fsm_loop-given {𝓁, _}
+h3_f7_uni_critical_streams_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f7_req_resp_pseudo_cl_fsm_loop {𝓁} : h3_f7_req_resp_pseudo_cl_fsm_loop-given {𝓁, _}
+h3_f7_req_resp_pseudo_cl_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f7_webtransport_proto_neg_fsm_loop {𝓁} : h3_f7_webtransport_proto_neg_fsm_loop-given {𝓁, _}
+h3_f7_webtransport_proto_neg_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f7_webtransport_stream_dgram_fsm_loop {𝓁} : h3_f7_webtransport_stream_dgram_fsm_loop-given {𝓁, _}
+h3_f7_webtransport_stream_dgram_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f7_quinn_async_cursor_driver_fsm_loop {𝓁} : h3_f7_quinn_async_cursor_driver_fsm_loop-given {𝓁, _}
+h3_f7_quinn_async_cursor_driver_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
   loop-i-measure = λ now. length now.ops - now.i;
 }

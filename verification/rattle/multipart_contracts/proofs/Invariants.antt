@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.multipart_contracts.crate.given use
+    mp_f7_boundary_bchar_preamble_fsm_loop-given,
+    mp_f7_secure_part_policy_disp_fsm_loop-given,
+    mp_f7_form_unquoted_pct_decode_fsm_loop-given,
+    mp_f7_streaming_boundary_prefix_fsm_loop-given,
+    mp_f7_part_count_total_budget_fsm_loop-given,
+    mp_f7_strict_epilogue_delim_fsm_loop-given,
     mp_f6_rule_session_and_field_constraints_fsm_loop-given,
     mp_f6_constraints_table_allowlist_and_seed_fsm_loop-given,
     mp_f6_form_decoder_encoder_vectored_fsm_loop-given,
@@ -958,5 +964,41 @@ mp_f6_form_decoder_encoder_vectored_fsm_loop = record {
 abbrev pub mp_f6_byteranges_and_form_data_wire_len_fsm_loop {𝓁} : mp_f6_byteranges_and_form_data_wire_len_fsm_loop-given {𝓁, _}
 mp_f6_byteranges_and_form_data_wire_len_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.ranges ≤ now.max_ranges) × (now.wire_bytes ≤ now.max_wire);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f7_boundary_bchar_preamble_fsm_loop {𝓁} : mp_f7_boundary_bchar_preamble_fsm_loop-given {𝓁, _}
+mp_f7_boundary_bchar_preamble_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (1 ≤ now.blen) × (now.blen ≤ 70) × (now.parts ≤ now.max_parts);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f7_secure_part_policy_disp_fsm_loop {𝓁} : mp_f7_secure_part_policy_disp_fsm_loop-given {𝓁, _}
+mp_f7_secure_part_policy_disp_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_hdrs) × (now.bad_accepted ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f7_form_unquoted_pct_decode_fsm_loop {𝓁} : mp_f7_form_unquoted_pct_decode_fsm_loop-given {𝓁, _}
+mp_f7_form_unquoted_pct_decode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_len ≤ now.in_len) × (now.pairs ≤ now.max_pairs);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f7_streaming_boundary_prefix_fsm_loop {𝓁} : mp_f7_streaming_boundary_prefix_fsm_loop-given {𝓁, _}
+mp_f7_streaming_boundary_prefix_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.held ≤ now.blen) × (now.emitted ≤ now.total_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f7_part_count_total_budget_fsm_loop {𝓁} : mp_f7_part_count_total_budget_fsm_loop-given {𝓁, _}
+mp_f7_part_count_total_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.parts ≤ now.max_parts) × (now.bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f7_strict_epilogue_delim_fsm_loop {𝓁} : mp_f7_strict_epilogue_delim_fsm_loop-given {𝓁, _}
+mp_f7_strict_epilogue_delim_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.closed ≤ 1) × (now.errs ≡ 0);
   loop-i-measure = λ now. length now.ops - now.i;
 }

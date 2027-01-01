@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use
+    dec_f7_zstd_window_log_bomb_guard_fsm_loop-given,
+    dec_f7_zstd_formatted_dict_entropy_fsm_loop-given,
+    dec_f7_zstd_xxh64_frame_checksum_fsm_loop-given,
+    dec_f7_brotli_ring_metablock_bomb_fsm_loop-given,
+    dec_f7_brotli_shared_dict_prefix_fsm_loop-given,
+    dec_f7_deflate_gzip_trailer_crc_fsm_loop-given,
+    dec_f7_multilayer_encoding_stack_fsm_loop-given,
+    dec_f7_zstd_brotli_win_clamp_fsm_loop-given,
     decomp_f6_streaming_bomb_ratio_and_cap_fsm_loop-given,
     decomp_f6_gzip_zlib_trailer_crc_verify_fsm_loop-given,
     decomp_f6_multilayer_codec_chain_pipeline_fsm_loop-given,
@@ -846,5 +854,53 @@ decomp_f6_multilayer_codec_chain_pipeline_fsm_loop = record {
 abbrev pub decomp_f6_output_ring_backpressure_flush_fsm_loop {𝓁} : decomp_f6_output_ring_backpressure_flush_fsm_loop-given {𝓁, _}
 decomp_f6_output_ring_backpressure_flush_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.buffered ≤ now.ring_cap) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f7_zstd_window_log_bomb_guard_fsm_loop {𝓁} : dec_f7_zstd_window_log_bomb_guard_fsm_loop-given {𝓁, _}
+dec_f7_zstd_window_log_bomb_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f7_zstd_formatted_dict_entropy_fsm_loop {𝓁} : dec_f7_zstd_formatted_dict_entropy_fsm_loop-given {𝓁, _}
+dec_f7_zstd_formatted_dict_entropy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f7_zstd_xxh64_frame_checksum_fsm_loop {𝓁} : dec_f7_zstd_xxh64_frame_checksum_fsm_loop-given {𝓁, _}
+dec_f7_zstd_xxh64_frame_checksum_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f7_brotli_ring_metablock_bomb_fsm_loop {𝓁} : dec_f7_brotli_ring_metablock_bomb_fsm_loop-given {𝓁, _}
+dec_f7_brotli_ring_metablock_bomb_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f7_brotli_shared_dict_prefix_fsm_loop {𝓁} : dec_f7_brotli_shared_dict_prefix_fsm_loop-given {𝓁, _}
+dec_f7_brotli_shared_dict_prefix_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f7_deflate_gzip_trailer_crc_fsm_loop {𝓁} : dec_f7_deflate_gzip_trailer_crc_fsm_loop-given {𝓁, _}
+dec_f7_deflate_gzip_trailer_crc_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f7_multilayer_encoding_stack_fsm_loop {𝓁} : dec_f7_multilayer_encoding_stack_fsm_loop-given {𝓁, _}
+dec_f7_multilayer_encoding_stack_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f7_zstd_brotli_win_clamp_fsm_loop {𝓁} : dec_f7_zstd_brotli_win_clamp_fsm_loop-given {𝓁, _}
+dec_f7_zstd_brotli_win_clamp_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
   loop-i-measure = λ now. length now.ops - now.i;
 }

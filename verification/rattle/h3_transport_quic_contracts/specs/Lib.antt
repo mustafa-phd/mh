@@ -296,3 +296,50 @@ abbrev pub h3t_f6_h3_goaway_monotonic_spec : ℕ → ℕ → Bool
 h3t_f6_h3_goaway_monotonic_spec cur prev = leb cur prev
 
 
+abbrev pub h3t_f7_gso_batch_bytes_spec : ℕ → ℕ → Bool
+h3t_f7_gso_batch_bytes_spec v cap = leb v cap
+
+abbrev pub h3t_f7_gso_segs_spec : ℕ → ℕ → Bool
+h3t_f7_gso_segs_spec v cap = leb v cap
+
+abbrev pub h3t_f7_flushed_bytes_spec : ℕ → ℕ → Bool
+h3t_f7_flushed_bytes_spec v cap = leb v cap
+
+abbrev pub h3t_f7_flushed_streams_spec : ℕ → ℕ → Bool
+h3t_f7_flushed_streams_spec v cap = leb v cap
+
+abbrev pub h3t_f7_ip_entries_spec : ℕ → ℕ → Bool
+h3t_f7_ip_entries_spec v cap = leb v cap
+
+abbrev pub h3t_f7_ip_bytes_spec : ℕ → ℕ → Bool
+h3t_f7_ip_bytes_spec v cap = leb v cap
+
+abbrev pub h3t_f7_route_entries_spec : ℕ → ℕ → Bool
+h3t_f7_route_entries_spec v cap = leb v cap
+
+abbrev pub h3t_f7_route_bytes_spec : ℕ → ℕ → Bool
+h3t_f7_route_bytes_spec v cap = leb v cap
+
+abbrev pub h3t_f7_dgram_bytes_spec : ℕ → ℕ → Bool
+h3t_f7_dgram_bytes_spec v cap = leb v cap
+
+abbrev pub h3t_f7_dgram_cnt_spec : ℕ → ℕ → Bool
+h3t_f7_dgram_cnt_spec v cap = leb v cap
+
+abbrev pub h3t_f7_ps_entries_spec : ℕ → ℕ → Bool
+h3t_f7_ps_entries_spec v cap = leb v cap
+
+abbrev pub h3t_f7_ps_bytes_spec : ℕ → ℕ → Bool
+h3t_f7_ps_bytes_spec v cap = leb v cap
+
+abbrev pub h3t_f7_stage_bytes_spec : ℕ → ℕ → Bool
+h3t_f7_stage_bytes_spec v cap = leb v cap
+
+abbrev pub h3t_f7_stage_items_spec : ℕ → ℕ → Bool
+h3t_f7_stage_items_spec v cap = leb v cap
+
+abbrev pub h3t_f7_ip_fwd_pkts_spec : ℕ → ℕ → Bool
+h3t_f7_ip_fwd_pkts_spec v cap = leb v cap
+
+abbrev pub h3t_f7_ip_icmp_cnt_spec : ℕ → ℕ → Bool
+h3t_f7_ip_icmp_cnt_spec v cap = leb v cap

@@ -190,3 +190,38 @@ abbrev pub wsc_f6_csp_directives_bounded_spec : ℕ → ℕ → Bool
 wsc_f6_csp_directives_bounded_spec cnt cap = leb cnt cap
 
 
+abbrev pub wsc_f7_cache_understood_status_spec : ℕ → Bool
+wsc_f7_cache_understood_status_spec st = leb 100 st && leb st 599
+
+abbrev pub wsc_f7_cache_freshness_entries_spec : ℕ → ℕ → Bool
+wsc_f7_cache_freshness_entries_spec entries cap = leb entries cap
+
+abbrev pub wsc_f7_cors_method_mask_spec : ℕ → Bool
+wsc_f7_cors_method_mask_spec mask = leb mask 511
+
+abbrev pub wsc_f7_cors_headers_count_spec : ℕ → ℕ → Bool
+wsc_f7_cors_headers_count_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f7_redirect_hops_bounded_spec : ℕ → ℕ → Bool
+wsc_f7_redirect_hops_bounded_spec hops cap = leb hops cap
+
+abbrev pub wsc_f7_redirect_downgrade_zero_spec : ℕ → Bool
+wsc_f7_redirect_downgrade_zero_spec dg = eqb dg 0
+
+abbrev pub wsc_f7_pool_mux_active_spec : ℕ → ℕ → Bool
+wsc_f7_pool_mux_active_spec active cap = leb active cap
+
+abbrev pub wsc_f7_pool_idle_nodes_spec : ℕ → ℕ → Bool
+wsc_f7_pool_idle_nodes_spec idle cap = leb idle cap
+
+abbrev pub wsc_f7_vary_etag_checks_spec : ℕ → ℕ → Bool
+wsc_f7_vary_etag_checks_spec checks total = leb checks total
+
+abbrev pub wsc_f7_vary_etag_hits_spec : ℕ → ℕ → Bool
+wsc_f7_vary_etag_hits_spec hits checks = leb hits checks
+
+abbrev pub wsc_f7_hsts_csp_rules_spec : ℕ → ℕ → Bool
+wsc_f7_hsts_csp_rules_spec rules cap = leb rules cap
+
+abbrev pub wsc_f7_hsts_max_age_spec : ℕ → ℕ → Bool
+wsc_f7_hsts_max_age_spec age max_age = leb age max_age

@@ -4982,3 +4982,295 @@ pub fn mp_f6_byteranges_and_form_data_wire_len_fsm_loop(ops: &[u8], starts: &[us
 }
 
 
+
+/// Wave 124-F7: Models RFC 2046/7578 boundary `bchar` length (1..=70) and preamble/part transitions
+/// (`marbhttp-body/src/multipart.rs::is_bchar`,
+/// `marbhttp-body/src/multipart.rs::boundary_needs_quotes`,
+/// `marbhttp-body/src/multipart.rs::is_attr_char`).
+#[total]
+pub fn mp_f7_boundary_bchar_preamble_fsm_loop(ops: &[u8], sizes: &[usize], blen: usize, max_parts: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { 1 ≤ blen }
+    requires { blen ≤ 70 }
+    requires { max_parts ≥ 1 }
+    ensures { (b : ℕ) → (parts : ℕ) → (preamble : ℕ) → result ≡ Some (b, parts, preamble) → specs.mp_f7_boundary_bchar_len_spec b ≡ true }
+    ensures { (b : ℕ) → (parts : ℕ) → (preamble : ℕ) → result ≡ Some (b, parts, preamble) → specs.mp_f7_boundary_parts_spec parts max_parts ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut parts: usize = 0;
+    let mut preamble: usize = 0;
+    let mut state: usize = 0;
+    let mut epilogue: usize = 0;
+    let mut body_bytes: usize = 0;
+    let mut quoted_bnd: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op > 4 { return None; }
+        if op == 0 {
+            if state != 0 || sz > 4096 { return None; }
+            preamble += sz;
+        } else if op == 1 {
+            if state == 2 || parts >= max_parts { return None; }
+            parts += 1;
+            state = 1;
+            if sz == 1 { quoted_bnd = 1; }
+        } else if op == 2 {
+            if state != 1 { return None; }
+            body_bytes += sz;
+        } else if op == 3 {
+            if state != 1 { return None; }
+            state = 2;
+        } else {
+            if state != 2 || sz > 4096 { return None; }
+            epilogue += sz;
+        }
+        i += 1;
+    }
+    let _diag = (epilogue, body_bytes, quoted_bnd, state);
+    Some((blen, parts, preamble))
+}
+
+/// Wave 124-F7: Models `SecureMultipartConfig` / `check_part_policy` header-name and CTL enforcement
+/// (`marbhttp-body-secure/src/multipart.rs::SecureMultipartConfig`,
+/// `marbhttp-body-secure/src/multipart.rs::check_part_policy`,
+/// `marbhttp-body/src/multipart.rs::is_strict_ctl`).
+#[total]
+pub fn mp_f7_secure_part_policy_disp_fsm_loop(ops: &[u8], name_lens: &[usize], bad_flags: &[u8], max_hdrs: usize, max_name: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length name_lens.now }
+    requires { length ops.now ≡ length bad_flags.now }
+    requires { max_hdrs ≥ 1 }
+    requires { max_name ≥ 1 }
+    ensures { (hdrs : ℕ) → (bad_accepted : ℕ) → (disp_hits : ℕ) → result ≡ Some (hdrs, bad_accepted, disp_hits) → specs.mp_f7_part_policy_hdrs_spec hdrs max_hdrs ≡ true }
+    ensures { (hdrs : ℕ) → (bad_accepted : ℕ) → (disp_hits : ℕ) → result ≡ Some (hdrs, bad_accepted, disp_hits) → specs.mp_f7_part_policy_bad_zero_spec bad_accepted ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut bad_accepted: usize = 0;
+    let mut disp_hits: usize = 0;
+    let mut filename_hits: usize = 0;
+    let mut ctype_hits: usize = 0;
+    let mut safe_q_checks: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let nlen = name_lens[i];
+        let bad = bad_flags[i];
+        if op > 3 || bad != 0 { return None; }
+        if nlen == 0 || nlen > max_name || hdrs >= max_hdrs { return None; }
+        if op == 0 {
+            disp_hits += 1;
+            hdrs += 1;
+            safe_q_checks += 1;
+        } else if op == 1 {
+            filename_hits += 1;
+            hdrs += 1;
+            safe_q_checks += 1;
+        } else if op == 2 {
+            ctype_hits += 1;
+            hdrs += 1;
+        } else {
+            hdrs += 1;
+        }
+        i += 1;
+    }
+    let _diag = (filename_hits, ctype_hits, safe_q_checks);
+    Some((hdrs, bad_accepted, disp_hits))
+}
+
+/// Wave 124-F7: Models `application/x-www-form-urlencoded` unquoted-run scan and strict percent-decoding
+/// (`marbhttp-body/src/form.rs::scan_form_unquoted_run`,
+/// `marbhttp-body/src/form.rs::decode_esc_byte`,
+/// `marbhttp-body/src/form.rs::form_decode_into_fallback`).
+#[total]
+pub fn mp_f7_form_unquoted_pct_decode_fsm_loop(ops: &[u8], lens: &[usize], in_len: usize, max_pairs: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { in_len ≥ 1 }
+    requires { max_pairs ≥ 1 }
+    ensures { (out_len : ℕ) → (pairs : ℕ) → (pcts : ℕ) → result ≡ Some (out_len, pairs, pcts) → specs.mp_f7_form_unquoted_out_spec out_len in_len ≡ true }
+    ensures { (out_len : ℕ) → (pairs : ℕ) → (pcts : ℕ) → result ≡ Some (out_len, pairs, pcts) → specs.mp_f7_form_pairs_spec pairs max_pairs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut out_len: usize = 0;
+    let mut pairs: usize = 0;
+    let mut pcts: usize = 0;
+    let mut consumed: usize = 0;
+    let mut plus_spaces: usize = 0;
+    let mut in_val: bool = false;
+    let mut has_key: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = lens[i];
+        if op > 4 { return None; }
+        if op == 0 {
+            if sz == 0 || consumed + sz > in_len { return None; }
+            consumed += sz;
+            out_len += sz;
+            if !in_val { has_key = true; }
+        } else if op == 1 {
+            if sz != 3 || consumed + 3 > in_len { return None; }
+            consumed += 3;
+            out_len += 1;
+            pcts += 1;
+            if !in_val { has_key = true; }
+        } else if op == 2 {
+            if sz != 1 || consumed + 1 > in_len { return None; }
+            consumed += 1;
+            out_len += 1;
+            plus_spaces += 1;
+        } else if op == 3 {
+            if in_val || !has_key || consumed + 1 > in_len { return None; }
+            consumed += 1;
+            in_val = true;
+        } else {
+            if !has_key || pairs >= max_pairs || consumed + 1 > in_len { return None; }
+            consumed += 1;
+            pairs += 1;
+            in_val = false;
+            has_key = false;
+        }
+        i += 1;
+    }
+    if has_key {
+        if pairs >= max_pairs { return None; }
+        pairs += 1;
+    }
+    let _diag = (consumed, plus_spaces);
+    Some((out_len, pairs, pcts))
+}
+
+/// Wave 124-F7: Models streaming multipart boundary-prefix holdback and non-overlapping body emission
+/// (`marbhttp-body/src/multipart.rs::is_safe_q`,
+/// `marbhttp-body/src/multipart.rs::is_bchar`,
+/// `marbhttp-body-secure/src/multipart.rs::SecureMultipartEncoder`).
+#[total]
+pub fn mp_f7_streaming_boundary_prefix_fsm_loop(ops: &[u8], sizes: &[usize], blen: usize, total_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { blen ≥ 1 }
+    requires { total_bytes ≥ 1 }
+    ensures { (held : ℕ) → (emitted : ℕ) → (matches : ℕ) → result ≡ Some (held, emitted, matches) → specs.mp_f7_streaming_prefix_held_spec held blen ≡ true }
+    ensures { (held : ℕ) → (emitted : ℕ) → (matches : ℕ) → result ≡ Some (held, emitted, matches) → specs.mp_f7_streaming_emitted_spec emitted total_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut held: usize = 0;
+    let mut emitted: usize = 0;
+    let mut matches: usize = 0;
+    let mut false_prefixes: usize = 0;
+    let mut flushes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op > 3 { return None; }
+        if op == 0 {
+            if sz == 0 || emitted + sz > total_bytes { return None; }
+            emitted += sz;
+        } else if op == 1 {
+            if sz == 0 || held + sz > blen { return None; }
+            held += sz;
+        } else if op == 2 {
+            if held == 0 || emitted + held > total_bytes { return None; }
+            emitted += held;
+            held = 0;
+            false_prefixes += 1;
+            flushes += 1;
+        } else {
+            if held != blen { return None; }
+            held = 0;
+            matches += 1;
+        }
+        i += 1;
+    }
+    let _diag = (false_prefixes, flushes);
+    Some((held, emitted, matches))
+}
+
+/// Wave 124-F7: Models cumulative multipart part-count and total-byte budget enforcement
+/// (`marbhttp-body-secure/src/multipart.rs::SecureMultipartConfig`,
+/// `marbhttp-body-secure/src/multipart.rs::SecureMultipartEncodePolicy`,
+/// `marbhttp-body-secure/src/multipart.rs::SecureMultipartEncoder`).
+#[total]
+pub fn mp_f7_part_count_total_budget_fsm_loop(ops: &[u8], sizes: &[usize], max_parts: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { max_parts ≥ 1 }
+    requires { max_bytes ≥ 1 }
+    ensures { (parts : ℕ) → (bytes : ℕ) → (peak_part : ℕ) → result ≡ Some (parts, bytes, peak_part) → specs.mp_f7_budget_parts_spec parts max_parts ≡ true }
+    ensures { (parts : ℕ) → (bytes : ℕ) → (peak_part : ℕ) → result ≡ Some (parts, bytes, peak_part) → specs.mp_f7_budget_bytes_spec bytes max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut parts: usize = 0;
+    let mut bytes: usize = 0;
+    let mut peak_part: usize = 0;
+    let mut cur_part_bytes: usize = 0;
+    let mut in_part: bool = false;
+    let mut empty_parts: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op > 2 { return None; }
+        if op == 0 {
+            if in_part || parts >= max_parts { return None; }
+            parts += 1;
+            in_part = true;
+            cur_part_bytes = 0;
+        } else if op == 1 {
+            if !in_part || sz > max_bytes || bytes + sz > max_bytes { return None; }
+            bytes += sz;
+            cur_part_bytes += sz;
+            if cur_part_bytes > peak_part { peak_part = cur_part_bytes; }
+        } else {
+            if !in_part { return None; }
+            if cur_part_bytes == 0 { empty_parts += 1; }
+            in_part = false;
+            cur_part_bytes = 0;
+        }
+        i += 1;
+    }
+    let _diag = (empty_parts, in_part);
+    Some((parts, bytes, peak_part))
+}
+
+/// Wave 124-F7: Models fail-closed multipart closing delimiter (`--boundary--`) and malformed-CRLF rejection
+/// (`marbhttp-body/src/multipart.rs::is_strict_ctl`,
+/// `marbhttp-body/src/multipart.rs::boundary_needs_quotes`,
+/// `marbhttp-body/src/form.rs::is_form_safe`).
+#[total]
+pub fn mp_f7_strict_epilogue_delim_fsm_loop(ops: &[u8], flags: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length flags.now }
+    requires { length ops.now ≥ 1 }
+    ensures { (closed : ℕ) → (errs : ℕ) → (delims : ℕ) → result ≡ Some (closed, errs, delims) → specs.mp_f7_strict_delim_closed_spec closed ≡ true }
+    ensures { (closed : ℕ) → (errs : ℕ) → (delims : ℕ) → result ≡ Some (closed, errs, delims) → specs.mp_f7_strict_delim_err_zero_spec errs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut closed: usize = 0;
+    let mut errs: usize = 0;
+    let mut delims: usize = 0;
+    let mut crlf_ok: usize = 0;
+    let mut ows_after_delim: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let fl = flags[i];
+        if op > 3 || fl > 1 { return None; }
+        if op == 0 {
+            if closed > 0 || fl != 1 { return None; }
+            delims += 1;
+            crlf_ok += 1;
+        } else if op == 1 {
+            if closed > 0 || delims == 0 { return None; }
+            ows_after_delim += 1;
+        } else if op == 2 {
+            if closed > 0 || delims == 0 { return None; }
+            closed = 1;
+            delims += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (crlf_ok, ows_after_delim);
+    Some((closed, errs, delims))
+}

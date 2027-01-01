@@ -1977,6 +1977,137 @@ fn wave124_f6_live_differential_contracts() {
         header_secure_auth_sig_contracts::auth_f6_ed25519_sign_verify_seed_lifecycle_fsm_loop(&[1, 2], &[0, 64], &[32, 64], 16).is_some()
     );
 }
+
+#[test]
+fn wave124_f7_live_differential_contracts() {
+    // Domain 1: chunked_http1_http2 (SIMD AVX-512/AVX2/NEON, span meta, anti-smuggling, H1, chunked/SSE/NDJSON, H2 TokioH2Driver/per-poll)
+    assert!(
+        simd_header_contracts::simd_f7_avx512_masked_tail_compat_fsm_loop(&[0, 1, 4], &[64, 32, 2], &[3, 4, 0], 128, 16).is_some()
+    );
+    assert_eq!(
+        simd_header_contracts::simd_f7_avx512_masked_tail_compat_fsm_loop(&[0], &[65], &[0], 128, 16),
+        None
+    );
+    assert!(
+        header_contracts::hdr_f7_span_line_meta_parity_fsm_loop(&[1, 2], &[20, 20], &[200, 204], 64).is_some()
+    );
+    assert_eq!(
+        header_contracts::hdr_f7_span_line_meta_parity_fsm_loop(&[2], &[20], &[99], 64),
+        None
+    );
+    assert!(
+        anti_smuggling_contracts::smug_f7_finish_framing_cl_te_matrix_fsm_loop(&[0, 0], &[128, 128], 200, 4096).is_some()
+    );
+    assert_eq!(
+        anti_smuggling_contracts::smug_f7_finish_framing_cl_te_matrix_fsm_loop(&[0, 1], &[128, 0], 200, 4096),
+        None
+    );
+    assert!(
+        http1_framing_contracts::h1_f7_head_204_304_zero_body_fsm_loop(&[204, 304, 200], &[0, 0, 1], &[0, 0, 0]).is_some()
+    );
+    assert_eq!(
+        http1_framing_contracts::h1_f7_head_204_304_zero_body_fsm_loop(&[204], &[0], &[1]),
+        None
+    );
+    assert!(
+        chunked_body_contracts::chk_f7_chunked_hex_ext_budget_fsm_loop(&[0, 2, 3, 4], &[4, 16, 16, 0], 1024, 8).is_some()
+    );
+    assert!(
+        http2_contracts::h2_f7_tokio_read_buf_hard_cap_fsm_loop(&[0, 1, 2, 5], &[64, 32, 32, 0], &[1, 1, 1, 0], 4096, 64).is_some()
+    );
+    assert_eq!(
+        http2_contracts::h2_f7_tokio_read_buf_hard_cap_fsm_loop(&[0], &[8192], &[1], 4096, 64),
+        None
+    );
+    assert!(
+        http2_contracts::h2_f7_coop_per_poll_budget_fsm_loop(&[0, 1, 2, 5], &[16, 16, 8, 0], &[128, 128, 64, 0], 64, 4096).is_some()
+    );
+
+    // Domain 2: qpack_hpack_huffman (HPACK DecCache/DynamicTable + QPACK >64B mixed-case fallback)
+    assert!(
+        header_compression_contracts::hc_f7_hpack_deccache_wire_sig_fsm_loop(&[0, 1, 2, 5], &[1, 1, 1, 0], &[1, 1, 1, 0], 64, 64).is_some()
+    );
+    assert!(
+        header_compression_contracts::hc_f7_qpack_long_mixed_case_fallback_fsm_loop(&[0, 1, 3, 5], &[2, 1, 4, 0], &[1, 2, 4, 0], 64, 64).is_some()
+    );
+    assert_eq!(
+        header_compression_contracts::hc_f7_qpack_long_mixed_case_fallback_fsm_loop(&[0], &[128], &[1], 64, 64),
+        None
+    );
+
+    // Domain 3: quic_h3 (QPACK >64B push_str_buf, 0-RTT settings, GSO/GRO, WebTransport, MASQUE CONNECT-IP)
+    assert!(
+        http3_quic_contracts::h3_f7_qpack_push_str_gt64b_fsm_loop(&[0, 1, 2, 5], &[64, 128, 64, 0], &[1, 1, 1, 0], 4096, 64).is_some()
+    );
+    assert!(
+        http3_quic_contracts::h3_f7_zero_rtt_peer_settings_fsm_loop(&[0, 1, 5], &[1, 1, 0], &[4, 4, 0], 16, 64).is_some()
+    );
+    assert!(
+        h3_transport_quic_contracts::h3t_f7_gso_gro_mtu_batching_fsm_loop(&[0, 1, 2, 5], &[1200, 1200, 1200, 0], &[1, 1, 1, 0], 65535, 64).is_some()
+    );
+    assert!(
+        h3_transport_quic_contracts::h3t_f7_masque_ip_capsule_addr_fsm_loop(&[0, 1, 5], &[1, 1, 0], &[16, 16, 0], 16, 1024).is_some()
+    );
+    assert!(
+        http2_h3_wave92_contracts::w92_f7_h2_h3_long_mixed_case_parity_fsm_loop(&[0, 1, 5], &[2, 2, 0], &[128, 128, 0], 64, 4096).is_some()
+    );
+
+    // Domain 4: zstd_brotli_deflate (Zstd window_log/FSE/XXH64, Brotli ring/prefix/wbits, Deflate LZ77)
+    assert!(
+        body_codecs_lz77_contracts::lz_f7_zstd_fse_normalize_table_fsm_loop(&[16, 16], &[0, 0], 5).is_some()
+    );
+    assert!(
+        body_codecs_lz77_contracts::lz_f7_zstd_repeat_offset_seq_fsm_loop(&[0, 1, 2], &[32, 0, 0], &[4, 0, 2], 16).is_some()
+    );
+    assert!(
+        body_decompression_contracts::dec_f7_zstd_window_log_bomb_guard_fsm_loop(&[0, 1, 2, 5], &[64, 128, 64, 0], &[2, 4, 2, 0], 65536, 128).is_some()
+    );
+    assert!(
+        body_decompression_contracts::dec_f7_brotli_ring_metablock_bomb_fsm_loop(&[0, 1, 5], &[256, 256, 0], &[1, 1, 0], 65536, 64).is_some()
+    );
+
+    // Domain 5: multipart (boundary bchar, secure part policy, form percent-decode)
+    assert!(
+        multipart_contracts::mp_f7_boundary_bchar_preamble_fsm_loop(&[0, 1, 2, 3], &[16, 0, 64, 0], 24, 16).is_some()
+    );
+    assert!(
+        multipart_contracts::mp_f7_form_unquoted_pct_decode_fsm_loop(&[0, 3, 0, 1, 4], &[3, 1, 2, 3, 1], 16, 8).is_some()
+    );
+
+    // Domain 6: uri_range (SWAR host/port, SIMD byte ranges, Content-Range coalescing)
+    assert!(
+        uri_range_contracts::uri_f7_host_port_swar_parse_fsm_loop(&[0, 1, 0, 3, 4, 4], &[7, 1, 3, 1, 8, 0], 32).is_some()
+    );
+    assert_eq!(
+        uri_range_contracts::uri_f7_host_port_swar_parse_fsm_loop(&[0, 3, 4, 4, 4, 4, 4], &[4, 1, 9, 9, 9, 9, 9], 32),
+        None
+    );
+    assert!(
+        uri_range_contracts::uri_f7_content_range_coalesce_fsm_loop(&[0, 5, 20], &[9, 12, 25], 100, 8).is_some()
+    );
+
+    // Domain 7: cookie_auth_http_sig (branchless _scan_fused_masked, OHTTP, Proxy-Status, CookieJar, Digest/Timeout)
+    assert!(
+        header_secure_auth_sig_contracts::auth_f7_branchless_scan_fused_masked_fsm_loop(&[0, 1, 3], &[0, 64, 0], false, 4096).is_some()
+    );
+    assert_eq!(
+        header_secure_auth_sig_contracts::auth_f7_branchless_scan_fused_masked_fsm_loop(&[1, 2], &[64, 0], false, 4096),
+        None
+    );
+    assert!(
+        web_security_cache_contracts::wsc_f7_redirect_origin_downgrade_guard_fsm_loop(&[301, 200], &[1, 1], &[1, 1], 5).is_some()
+    );
+    assert_eq!(
+        web_security_cache_contracts::wsc_f7_redirect_origin_downgrade_guard_fsm_loop(&[301], &[0], &[1], 5),
+        None
+    );
+    assert!(
+        cookie_binary_http_arena_contracts::cba_f7_cookie_jar_prefix_evict_fsm_loop(&[1, 2], &[32, 32], &[3, 1], 16, 4096).is_some()
+    );
+    assert!(
+        digest_timeout_streaming_contracts::dts_f7_body_timeout_guard_deadline_fsm_loop(&[0, 1, 0], &[100, 100, 50], 500, 1000).is_some()
+    );
+}
 '''
 
 

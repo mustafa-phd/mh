@@ -274,3 +274,38 @@ codec_f6_deflate_kraft_faults_zero_spec bad = eqb bad 0
 
 
 
+abbrev pub lz_f7_zstd_fse_log_spec : ℕ → Bool
+lz_f7_zstd_fse_log_spec acc_log = leb 5 acc_log && leb acc_log 9
+
+abbrev pub lz_f7_zstd_fse_sum_spec : ℕ → ℕ → Bool
+lz_f7_zstd_fse_sum_spec used total = leb used total
+
+abbrev pub lz_f7_zstd_rep_seqs_spec : ℕ → ℕ → Bool
+lz_f7_zstd_rep_seqs_spec seqs cap = leb seqs cap
+
+abbrev pub lz_f7_zstd_rep_offset_pos_spec : ℕ → Bool
+lz_f7_zstd_rep_offset_pos_spec off = leb 1 off
+
+abbrev pub lz_f7_zstd_huff_streams_spec : ℕ → Bool
+lz_f7_zstd_huff_streams_spec streams = leb streams 4
+
+abbrev pub lz_f7_zstd_huff_weights_spec : ℕ → Bool
+lz_f7_zstd_huff_weights_spec max_w = leb max_w 11
+
+abbrev pub lz_f7_brotli_arena_pos_spec : ℕ → ℕ → Bool
+lz_f7_brotli_arena_pos_spec pos cap = leb pos cap
+
+abbrev pub lz_f7_brotli_mtf_syms_spec : ℕ → ℕ → Bool
+lz_f7_brotli_mtf_syms_spec syms total = leb syms total
+
+abbrev pub lz_f7_brotli_wbits_spec : ℕ → Bool
+lz_f7_brotli_wbits_spec wb = leb 10 wb && leb wb 24
+
+abbrev pub lz_f7_brotli_xform_len_spec : ℕ → Bool
+lz_f7_brotli_xform_len_spec xlen = leb xlen 64
+
+abbrev pub lz_f7_deflate_lz77_dist_spec : ℕ → Bool
+lz_f7_deflate_lz77_dist_spec dist = leb dist 32768
+
+abbrev pub lz_f7_deflate_lz77_out_spec : ℕ → ℕ → Bool
+lz_f7_deflate_lz77_out_spec out_bytes max_out = leb out_bytes max_out

@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.chunked_body_contracts.crate.given use
+    chk_f7_chunked_hex_ext_budget_fsm_loop-given,
+    chk_f7_trailer_section_cap_fsm_loop-given,
+    chk_f7_sse_multiline_retry_id_fsm_loop-given,
+    chk_f7_ndjson_swar_delim_record_fsm_loop-given,
+    chk_f7_transcode_plan_pipeline_fsm_loop-given,
+    chk_f7_limited_body_exact_drain_fsm_loop-given,
     chk_f6_sse_event_decoder_step_into_fsm_loop-given,
     chk_f6_sse_encoder_writer_keepalive_fsm_loop-given,
     chk_f6_chunked_hex_ext_trailer_streaming_fsm_loop-given,
@@ -696,3 +702,39 @@ chk_f6_ndjson_record_and_bom_streaming_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
+
+abbrev pub chk_f7_chunked_hex_ext_budget_fsm_loop {𝓁} : chk_f7_chunked_hex_ext_budget_fsm_loop-given {𝓁, _}
+chk_f7_chunked_hex_ext_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.exts ≤ now.max_exts);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f7_trailer_section_cap_fsm_loop {𝓁} : chk_f7_trailer_section_cap_fsm_loop-given {𝓁, _}
+chk_f7_trailer_section_cap_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_hdrs) × (now.bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f7_sse_multiline_retry_id_fsm_loop {𝓁} : chk_f7_sse_multiline_retry_id_fsm_loop-given {𝓁, _}
+chk_f7_sse_multiline_retry_id_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.events ≤ now.max_events) × (now.cur_bytes ≤ now.max_event_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f7_ndjson_swar_delim_record_fsm_loop {𝓁} : chk_f7_ndjson_swar_delim_record_fsm_loop-given {𝓁, _}
+chk_f7_ndjson_swar_delim_record_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.recs ≤ now.max_recs) × (now.peak_line ≤ now.max_line);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f7_transcode_plan_pipeline_fsm_loop {𝓁} : chk_f7_transcode_plan_pipeline_fsm_loop-given {𝓁, _}
+chk_f7_transcode_plan_pipeline_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_out) × (now.enc_mask ≤ 31);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f7_limited_body_exact_drain_fsm_loop {𝓁} : chk_f7_limited_body_exact_drain_fsm_loop-given {𝓁, _}
+chk_f7_limited_body_exact_drain_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.lens.now) × (now.i ≤ now.n) × (now.consumed ≤ now.limit) × (now.frames ≤ now.n);
+  loop-i-measure = λ now. length now.lens - now.i;
+}

@@ -175,3 +175,50 @@ abbrev pub w92_target_select_fallbacks_spec : ℕ → ℕ → Bool
 w92_target_select_fallbacks_spec fb total = leb fb total
 
 
+abbrev pub w92_f7_mixed_hdrs_spec : ℕ → ℕ → Bool
+w92_f7_mixed_hdrs_spec v cap = leb v cap
+
+abbrev pub w92_f7_mixed_bytes_spec : ℕ → ℕ → Bool
+w92_f7_mixed_bytes_spec v cap = leb v cap
+
+abbrev pub w92_f7_prio_streams_spec : ℕ → ℕ → Bool
+w92_f7_prio_streams_spec v cap = leb v cap
+
+abbrev pub w92_f7_prio_updates_spec : ℕ → ℕ → Bool
+w92_f7_prio_updates_spec v cap = leb v cap
+
+abbrev pub w92_f7_goaway_inflight_spec : ℕ → ℕ → Bool
+w92_f7_goaway_inflight_spec v cap = leb v cap
+
+abbrev pub w92_f7_goaway_retries_spec : ℕ → ℕ → Bool
+w92_f7_goaway_retries_spec v cap = leb v cap
+
+abbrev pub w92_f7_ext_tunnels_spec : ℕ → ℕ → Bool
+w92_f7_ext_tunnels_spec v cap = leb v cap
+
+abbrev pub w92_f7_ext_hdrs_spec : ℕ → ℕ → Bool
+w92_f7_ext_hdrs_spec v cap = leb v cap
+
+abbrev pub w92_f7_settings_params_spec : ℕ → ℕ → Bool
+w92_f7_settings_params_spec v cap = leb v cap
+
+abbrev pub w92_f7_settings_0rtt_spec : ℕ → ℕ → Bool
+w92_f7_settings_0rtt_spec v cap = leb v cap
+
+abbrev pub w92_f7_credit_used_spec : ℕ → ℕ → Bool
+w92_f7_credit_used_spec v cap = leb v cap
+
+abbrev pub w92_f7_credit_streams_spec : ℕ → ℕ → Bool
+w92_f7_credit_streams_spec v cap = leb v cap
+
+abbrev pub w92_f7_coop_units_spec : ℕ → ℕ → Bool
+w92_f7_coop_units_spec v cap = leb v cap
+
+abbrev pub w92_f7_coop_yields_spec : ℕ → ℕ → Bool
+w92_f7_coop_yields_spec v cap = leb v cap
+
+abbrev pub w92_f7_trailer_cnt_spec : ℕ → ℕ → Bool
+w92_f7_trailer_cnt_spec v cap = leb v cap
+
+abbrev pub w92_f7_trailer_bytes_spec : ℕ → ℕ → Bool
+w92_f7_trailer_bytes_spec v cap = leb v cap

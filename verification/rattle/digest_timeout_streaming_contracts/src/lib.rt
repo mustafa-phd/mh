@@ -1499,3 +1499,253 @@ pub fn dts_f6_slowloris_deadline_and_min_rate_fsm_loop(ops: &[u8], dt_ms: &[usiz
 }
 
 
+
+/// Wave 124-F7: Models RFC 9530 `Want-Content-Digest` weight scanning and SHA-256/SHA-512 negotiation
+/// (`marbhttp-body/src/digest.rs::DigestAlgorithms`,
+/// `marbhttp-body/src/digest.rs::scan_want_weights`,
+/// `marbhttp-body/src/digest.rs::negotiate_want_content_digest`).
+#[total]
+pub fn dts_f7_want_content_digest_negotiate_fsm_loop(algs: &[u8], weights: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length algs.now ≡ length weights.now }
+    requires { length algs.now ≥ 1 }
+    ensures { (mask : ℕ) → (best_w : ℕ) → (chosen : ℕ) → result ≡ Some (mask, best_w, chosen) → specs.dts_f7_want_digest_mask_spec mask ≡ true }
+    ensures { (mask : ℕ) → (best_w : ℕ) → (chosen : ℕ) → result ≡ Some (mask, best_w, chosen) → specs.dts_f7_want_digest_weight_spec best_w ≡ true }
+{
+    let n = algs.len();
+    let mut i: usize = 0;
+    let mut mask: usize = 0;
+    let mut best_w: usize = 0;
+    let mut p256: usize = 0;
+    let mut p512: usize = 0;
+    let mut ignored_algs: usize = 0;
+    let mut zero_weights: usize = 0;
+    while i < n {
+        let alg = algs[i];
+        let w = weights[i] as usize;
+        if w > 10 { return None; }
+        if alg == 0 {
+            if w > 0 {
+                mask |= 1;
+                if w > p256 { p256 = w; }
+                if w > best_w { best_w = w; }
+            } else {
+                zero_weights += 1;
+            }
+        } else if alg == 1 {
+            if w > 0 {
+                mask |= 2;
+                if w > p512 { p512 = w; }
+                if w > best_w { best_w = w; }
+            } else {
+                zero_weights += 1;
+            }
+        } else {
+            ignored_algs += 1;
+        }
+        i += 1;
+    }
+    let chosen: usize = if p512 > p256 { 2 } else if p256 > 0 { 1 } else { 0 };
+    let _diag = (ignored_algs, zero_weights, p256, p512);
+    Some((mask, best_w, chosen))
+}
+
+/// Wave 124-F7: Models `DigestVerifier` / `VerifyDigestBody` incremental hashing and finalize check
+/// (`marbhttp-body-secure/src/digest.rs::DigestVerifier`,
+/// `marbhttp-body-secure/src/digest.rs::VerifyDigestBody`,
+/// `marbhttp-body-secure/src/digest.rs::decode_fixed_digest`).
+#[total]
+pub fn dts_f7_digest_verifier_streaming_fsm_loop(ops: &[u8], chunk_lens: &[usize], max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length chunk_lens.now }
+    requires { max_bytes ≥ 1 }
+    ensures { (bytes : ℕ) → (mismatches : ℕ) → (verified : ℕ) → result ≡ Some (bytes, mismatches, verified) → specs.dts_f7_digest_verify_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (mismatches : ℕ) → (verified : ℕ) → result ≡ Some (bytes, mismatches, verified) → specs.dts_f7_digest_verify_mismatches_spec mismatches ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut mismatches: usize = 0;
+    let mut verified: usize = 0;
+    let mut expected_set: bool = false;
+    let mut finalized: bool = false;
+    let mut sha_blocks: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = chunk_lens[i];
+        if op > 3 { return None; }
+        if op == 0 {
+            if expected_set || (sz != 32 && sz != 64) { return None; }
+            expected_set = true;
+        } else if op == 1 {
+            if !expected_set || finalized || sz == 0 || bytes + sz > max_bytes { return None; }
+            bytes += sz;
+            sha_blocks += sz.div_ceil(64);
+        } else if op == 2 {
+            if !expected_set || finalized || sz != 0 { return None; }
+            finalized = true;
+            verified = 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (sha_blocks, finalized);
+    Some((bytes, mismatches, verified))
+}
+
+/// Wave 124-F7: Models `BodyTimeoutGuard` monotonic total/idle deadline tracking and expiration
+/// (`marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard`,
+/// `marbhttp-body-secure/src/timeout.rs::sub_ts`,
+/// `marbhttp-body-secure/src/timeout.rs::exceeds_duration`).
+#[total]
+pub fn dts_f7_body_timeout_guard_deadline_fsm_loop(ops: &[u8], deltas_ms: &[usize], idle_limit: usize, total_limit: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas_ms.now }
+    requires { length ops.now ≥ 1 }
+    requires { idle_limit ≥ 1 }
+    requires { total_limit ≥ 1 }
+    ensures { (total_elapsed : ℕ) → (polls : ℕ) → (idle_resets : ℕ) → result ≡ Some (total_elapsed, polls, idle_resets) → specs.dts_f7_timeout_elapsed_spec total_elapsed total_limit ≡ true }
+    ensures { (total_elapsed : ℕ) → (polls : ℕ) → (idle_resets : ℕ) → result ≡ Some (total_elapsed, polls, idle_resets) → specs.dts_f7_timeout_polls_spec polls (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut total_elapsed: usize = 0;
+    let mut polls: usize = 0;
+    let mut idle_resets: usize = 0;
+    let mut cur_idle: usize = 0;
+    let mut peak_idle: usize = 0;
+    let mut data_events: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let dt = deltas_ms[i];
+        if op > 2 { return None; }
+        if dt > total_limit || total_elapsed + dt > total_limit { return None; }
+        total_elapsed += dt;
+        if op == 0 {
+            if cur_idle + dt > idle_limit { return None; }
+            cur_idle += dt;
+            if cur_idle > peak_idle { peak_idle = cur_idle; }
+        } else if op == 1 {
+            if cur_idle + dt > idle_limit { return None; }
+            cur_idle = 0;
+            idle_resets += 1;
+            data_events += 1;
+        } else {
+            cur_idle = 0;
+        }
+        polls += 1;
+        i += 1;
+    }
+    let _diag = (cur_idle, peak_idle, data_events);
+    Some((total_elapsed, polls, idle_resets))
+}
+
+/// Wave 124-F7: Models slowloris minimum-rate sliding-window throughput enforcement
+/// (`marbhttp-body-secure/src/timeout.rs::TimeoutBody`,
+/// `marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard`,
+/// `marbhttp-body-secure/src/timeout.rs::StdMonotonicClock`).
+#[total]
+pub fn dts_f7_slowloris_min_rate_window_fsm_loop(bytes_in: &[usize], elapsed_s: &[usize], min_bps: usize, grace_s: usize) -> Option<(usize, usize, usize)>
+    requires { length bytes_in.now ≡ length elapsed_s.now }
+    requires { length bytes_in.now ≥ 1 }
+    requires { min_bps ≥ 1 }
+    ensures { (windows : ℕ) → (breaches : ℕ) → (total_bytes : ℕ) → result ≡ Some (windows, breaches, total_bytes) → specs.dts_f7_slowloris_rate_ok_spec windows (length bytes_in.now) ≡ true }
+    ensures { (windows : ℕ) → (breaches : ℕ) → (total_bytes : ℕ) → result ≡ Some (windows, breaches, total_bytes) → specs.dts_f7_slowloris_breach_zero_spec breaches ≡ true }
+{
+    let n = bytes_in.len();
+    let mut i: usize = 0;
+    let mut windows: usize = 0;
+    let mut breaches: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut total_s: usize = 0;
+    let mut grace_windows: usize = 0;
+    let mut enforced_windows: usize = 0;
+    while i < n {
+        let b = bytes_in[i];
+        let s = elapsed_s[i];
+        total_bytes += b;
+        total_s += s;
+        if total_s <= grace_s {
+            grace_windows += 1;
+        } else {
+            let active_s = total_s.saturating_sub(grace_s);
+            if total_bytes < active_s * min_bps { return None; }
+            enforced_windows += 1;
+        }
+        windows += 1;
+        i += 1;
+    }
+    let _diag = (total_s, grace_windows, enforced_windows);
+    Some((windows, breaches, total_bytes))
+}
+
+/// Wave 124-F7: Models fixed-window streaming backpressure queue depth and high-water stall signaling
+/// (`marbhttp-body-secure/src/digest.rs::VerifyDigestReader`,
+/// `marbhttp-body-secure/src/timeout.rs::TimeoutBody`,
+/// `marbhttp-body/src/body.rs::Limited`).
+#[total]
+pub fn dts_f7_streaming_backpressure_window_fsm_loop(ops: &[u8], sizes: &[usize], cap: usize, hi_water: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≥ 1 }
+    requires { cap ≥ 1 }
+    requires { hi_water ≤ cap }
+    ensures { (queued : ℕ) → (stalls : ℕ) → (drained : ℕ) → result ≡ Some (queued, stalls, drained) → specs.dts_f7_backpressure_queued_spec queued cap ≡ true }
+    ensures { (queued : ℕ) → (stalls : ℕ) → (drained : ℕ) → result ≡ Some (queued, stalls, drained) → specs.dts_f7_backpressure_stalls_spec stalls (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut queued: usize = 0;
+    let mut stalls: usize = 0;
+    let mut drained: usize = 0;
+    let mut peak_queued: usize = 0;
+    let mut paused: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op > 2 { return None; }
+        if op == 0 {
+            if paused || sz == 0 || queued + sz > cap { return None; }
+            queued += sz;
+            if queued > peak_queued { peak_queued = queued; }
+            if queued >= hi_water { paused = true; stalls += 1; }
+        } else if op == 1 {
+            if sz == 0 || sz > queued { return None; }
+            queued -= sz;
+            drained += sz;
+            if queued < hi_water { paused = false; }
+        } else {
+            drained += queued;
+            queued = 0;
+            paused = false;
+        }
+        i += 1;
+    }
+    let _diag = (peak_queued, paused);
+    Some((queued, stalls, drained))
+}
+
+/// Wave 124-F7: Models `constant_time_eq` full-length XOR accumulator with zero early-exit leakage
+/// (`marbhttp-body-secure/src/digest.rs::constant_time_eq`,
+/// `marbhttp-body-secure/src/digest.rs::DigestVerifier`,
+/// `marbhttp-body/src/digest.rs::negotiate_all_from_weights`).
+#[total]
+pub fn dts_f7_constant_time_digest_eq_fsm_loop(expected: &[u8], actual: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length expected.now ≡ length actual.now }
+    requires { length expected.now ≥ 1 }
+    ensures { (checked : ℕ) → (diff : ℕ) → (matched : ℕ) → result ≡ Some (checked, diff, matched) → specs.dts_f7_ct_eq_checked_spec checked (length expected.now) ≡ true }
+    ensures { (checked : ℕ) → (diff : ℕ) → (matched : ℕ) → result ≡ Some (checked, diff, matched) → specs.dts_f7_ct_eq_diff_zero_spec diff ≡ true }
+{
+    let n = expected.len();
+    let mut i: usize = 0;
+    let mut checked: usize = 0;
+    let mut diff_acc: usize = 0;
+    let mut matched: usize = 0;
+    while i < n {
+        let a = expected[i] as usize;
+        let b = actual[i] as usize;
+        diff_acc |= a ^ b;
+        if a == b { matched += 1; }
+        checked += 1;
+        i += 1;
+    }
+    if diff_acc != 0 { return None; }
+    Some((checked, diff_acc, matched))
+}

@@ -288,3 +288,50 @@ hc_f6_qpack_queue_bytes_bounded_spec bytes cap = leb bytes cap
 
 
 
+abbrev pub hc_f7_deccache_hits_spec : ℕ → ℕ → Bool
+hc_f7_deccache_hits_spec v cap = leb v cap
+
+abbrev pub hc_f7_deccache_slots_spec : ℕ → ℕ → Bool
+hc_f7_deccache_slots_spec v cap = leb v cap
+
+abbrev pub hc_f7_dyntab_bytes_spec : ℕ → ℕ → Bool
+hc_f7_dyntab_bytes_spec v cap = leb v cap
+
+abbrev pub hc_f7_dyntab_entries_spec : ℕ → ℕ → Bool
+hc_f7_dyntab_entries_spec v cap = leb v cap
+
+abbrev pub hc_f7_stream_list_bytes_spec : ℕ → ℕ → Bool
+hc_f7_stream_list_bytes_spec v cap = leb v cap
+
+abbrev pub hc_f7_stream_items_spec : ℕ → ℕ → Bool
+hc_f7_stream_items_spec v cap = leb v cap
+
+abbrev pub hc_f7_lit_hdrs_spec : ℕ → ℕ → Bool
+hc_f7_lit_hdrs_spec v cap = leb v cap
+
+abbrev pub hc_f7_lit_bytes_spec : ℕ → ℕ → Bool
+hc_f7_lit_bytes_spec v cap = leb v cap
+
+abbrev pub hc_f7_enc_out_bytes_spec : ℕ → ℕ → Bool
+hc_f7_enc_out_bytes_spec v cap = leb v cap
+
+abbrev pub hc_f7_enc_bloom_hits_spec : ℕ → ℕ → Bool
+hc_f7_enc_bloom_hits_spec v cap = leb v cap
+
+abbrev pub hc_f7_qpack_hdrs_emitted_spec : ℕ → ℕ → Bool
+hc_f7_qpack_hdrs_emitted_spec v cap = leb v cap
+
+abbrev pub hc_f7_qpack_long_names_spec : ℕ → ℕ → Bool
+hc_f7_qpack_long_names_spec v cap = leb v cap
+
+abbrev pub hc_f7_qpack_sens_hdrs_spec : ℕ → ℕ → Bool
+hc_f7_qpack_sens_hdrs_spec v cap = leb v cap
+
+abbrev pub hc_f7_qpack_enc_bytes_spec : ℕ → ℕ → Bool
+hc_f7_qpack_enc_bytes_spec v cap = leb v cap
+
+abbrev pub hc_f7_qpack_dyn_refs_spec : ℕ → ℕ → Bool
+hc_f7_qpack_dyn_refs_spec v cap = leb v cap
+
+abbrev pub hc_f7_qpack_ric_bound_spec : ℕ → ℕ → Bool
+hc_f7_qpack_ric_bound_spec v cap = leb v cap

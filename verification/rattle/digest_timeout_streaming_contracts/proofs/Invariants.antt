@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.digest_timeout_streaming_contracts.crate.given use
+    dts_f7_want_content_digest_negotiate_fsm_loop-given,
+    dts_f7_digest_verifier_streaming_fsm_loop-given,
+    dts_f7_body_timeout_guard_deadline_fsm_loop-given,
+    dts_f7_slowloris_min_rate_window_fsm_loop-given,
+    dts_f7_streaming_backpressure_window_fsm_loop-given,
+    dts_f7_constant_time_digest_eq_fsm_loop-given,
     dts_f6_body_digest_hasher_multi_alg_fsm_loop-given,
     dts_f6_sfv_digest_trailer_and_verify_fsm_loop-given,
     dts_f6_digest_reader_writer_streaming_fsm_loop-given,
@@ -238,3 +244,39 @@ dts_f6_slowloris_deadline_and_min_rate_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
+
+abbrev pub dts_f7_want_content_digest_negotiate_fsm_loop {𝓁} : dts_f7_want_content_digest_negotiate_fsm_loop-given {𝓁, _}
+dts_f7_want_content_digest_negotiate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.algs.now) × (now.i ≤ now.n) × (now.mask ≤ 3) × (now.best_w ≤ 10);
+  loop-i-measure = λ now. length now.algs - now.i;
+}
+
+abbrev pub dts_f7_digest_verifier_streaming_fsm_loop {𝓁} : dts_f7_digest_verifier_streaming_fsm_loop-given {𝓁, _}
+dts_f7_digest_verifier_streaming_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.mismatches ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f7_body_timeout_guard_deadline_fsm_loop {𝓁} : dts_f7_body_timeout_guard_deadline_fsm_loop-given {𝓁, _}
+dts_f7_body_timeout_guard_deadline_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.total_elapsed ≤ now.total_limit) × (now.polls ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f7_slowloris_min_rate_window_fsm_loop {𝓁} : dts_f7_slowloris_min_rate_window_fsm_loop-given {𝓁, _}
+dts_f7_slowloris_min_rate_window_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.bytes_in.now) × (now.i ≤ now.n) × (now.windows ≤ now.n) × (now.breaches ≡ 0);
+  loop-i-measure = λ now. length now.bytes_in - now.i;
+}
+
+abbrev pub dts_f7_streaming_backpressure_window_fsm_loop {𝓁} : dts_f7_streaming_backpressure_window_fsm_loop-given {𝓁, _}
+dts_f7_streaming_backpressure_window_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.queued ≤ now.cap) × (now.stalls ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f7_constant_time_digest_eq_fsm_loop {𝓁} : dts_f7_constant_time_digest_eq_fsm_loop-given {𝓁, _}
+dts_f7_constant_time_digest_eq_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.expected.now) × (now.i ≤ now.n) × (now.checked ≤ now.n);
+  loop-i-measure = λ now. length now.expected - now.i;
+}
