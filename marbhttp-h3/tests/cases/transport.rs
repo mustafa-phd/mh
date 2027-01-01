@@ -3060,3 +3060,60 @@ fn gso_queue_packet_backpressure_and_anti_amplification_preserve_packets() {
     let payload = vec![0x55u8; 1200 * 9]; // Exceeds max_gso_segments = 8, forcing flush on 9th chunk.
     assert_eq!(drv3.send_stream_via_gso(&mut tr3, 0, &payload, EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect0), Err(H3Error::BufferTooSmall));
 }
+
+#[test]
+fn quic_gso_server_rejects_zero_rtt_and_send_stream_via_gso_enforces_stream_guards() {
+    // 1. RFC 9001 §4.6: servers MUST NOT transmit 0-RTT packets via GSO, while clients in 0-RTT may.
+    let zrtt_hdr = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: b"\x01\x02", scid: b"\x03", payload_len: 4, pn_len: 1 };
+    let mut srv_lc = QuicLifecycle::new(ZeroRttPolicy::AllowAll).with_server(true);
+    srv_lc.on_handshake_alpn(b"h3").unwrap();
+    srv_lc.on_zero_rtt_packet(&zrtt_hdr).unwrap();
+    srv_lc.record_received_bytes(4096);
+    let mut gso = QuicGsoBatcher::new(8);
+    assert_eq!(gso.try_push_with_ecn(&[0xAA; 1200], EncryptionLevel::ZeroRtt, false, QuicEcnCodepoint::None, Some(&srv_lc)), Err(H3Error::InvalidEncryptionState));
+    let mut cli_lc = QuicLifecycle::new(ZeroRttPolicy::AllowAll).with_server(false);
+    cli_lc.on_handshake_alpn(b"h3").unwrap();
+    cli_lc.on_zero_rtt_packet(&zrtt_hdr).unwrap();
+    cli_lc.record_received_bytes(4096);
+    assert!(gso.try_push_with_ecn(&[0xBB; 1200], EncryptionLevel::ZeroRtt, false, QuicEcnCodepoint::None, Some(&cli_lc)).is_ok());
+
+    // 2. send_stream_via_gso enforces peer-uni direction, closed WT session, and stream_capacity.
+    #[derive(Default)]
+    struct CapTransport {
+        cap: Option<usize>,
+        sent: usize,
+    }
+    impl QuicTransport for CapTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, _: u64, d: &[u8]) -> Result<usize, ()> {
+            Ok(d.len())
+        }
+        fn send_bidi_stream(&mut self, _: u64, d: &[u8], _: bool) -> Result<usize, ()> {
+            Ok(d.len())
+        }
+        fn reset_stream(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn stop_sending(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        fn stream_capacity(&mut self, _: u64) -> Option<usize> {
+            self.cap
+        }
+        fn send_packet_batch(&mut self, coalesced: &[u8], _: usize) -> Result<usize, ()> {
+            self.sent += coalesced.len();
+            Ok(coalesced.len())
+        }
+    }
+    let mut drv = H3TransportDriver::new(srv());
+    let mut tr = CapTransport { cap: Some(100), sent: 0 };
+    // Stream 2 is client-initiated uni (peer-uni for server): must be rejected.
+    assert_eq!(drv.send_stream_via_gso(&mut tr, 2, &[0x11; 64], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::None), Err(H3Error::StreamCreationError));
+    // Stream 0 payload 200B exceeds stream_capacity(0) == 100B: must return BufferTooSmall.
+    assert_eq!(drv.send_stream_via_gso(&mut tr, 0, &[0x22; 200], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::None), Err(H3Error::BufferTooSmall));
+    // Within capacity succeeds.
+    assert!(drv.send_stream_via_gso(&mut tr, 0, &[0x33; 64], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::None).is_ok());
+}

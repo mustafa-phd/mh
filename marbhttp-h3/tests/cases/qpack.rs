@@ -2770,4 +2770,68 @@ mod qpack_security {
         let got: Vec<_> = sc.iter().collect();
         assert_eq!(got, miss_hdrs);
     }
+
+    #[test]
+    fn qpack_tail_cache_rejects_spoofed_tail_name_and_slow_fallback_clears_stale_tail_vpos() {
+        let mut enc = QpackEncoder::new(0, false);
+        let mut dec = QpackDecoder::new(0, 0);
+        let mut sc = QpackScratch::new();
+
+        // Warm prefix + tail-value cache with static-only literal tail `x-request-id`.
+        let base_prefix: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/items"), (b"accept", b"application/json")];
+        for id in [b"req-00000001".as_slice(), b"req-00000002", b"req-00000001"] {
+            let mut hdrs = base_prefix.to_vec();
+            hdrs.push((b"x-request-id", id));
+            let mut wire = Vec::new();
+            enc.encode_field_section(&hdrs, &mut wire, None);
+            dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+            assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+        }
+
+        // 1. Same prefix + same tail value, but DIFFERENT tail header name of identical wire length (`x-spoofed-id`).
+        let mut spoofed = base_prefix.to_vec();
+        spoofed.push((b"x-spoofed-id", b"req-00000001"));
+        let mut spoofed_wire = Vec::new();
+        enc.encode_field_section(&spoofed, &mut spoofed_wire, None);
+        dec.decode_field_section(&spoofed_wire, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.iter().collect::<Vec<_>>(), spoofed, "tail fast path must not reuse cached name when wire name differs");
+
+        // 2. Same prefix + same tail name & value, but NeverIndexed (N=1) bit flipped on the wire.
+        let mut orig = base_prefix.to_vec();
+        orig.push((b"x-request-id", b"req-00000001"));
+        let mut orig_wire = Vec::new();
+        enc.encode_field_section(&orig, &mut orig_wire, None);
+        dec.decode_field_section(&orig_wire, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.iter().collect::<Vec<_>>(), orig);
+        // Flip the literal-with-literal-name N bit (0x10) on the final field line.
+        let mut ni_wire = orig_wire.clone();
+        let needle = b"x-request-id";
+        let name_pos = ni_wire.windows(needle.len()).position(|w| w == needle).expect("uncompressed name in wire");
+        let lit_byte_pos = name_pos - 2; // 0x20 + 7 (len=12 => 0x27, 0x05)
+        ni_wire[lit_byte_pos] |= 0x10;
+        dec.decode_field_section(&ni_wire, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.iter().collect::<Vec<_>>(), orig);
+        assert!(sc.is_never_indexed(orig.len() - 1), "tail fast path must preserve NeverIndexed bit when N=1");
+
+        // 3. Re-warm tail_vpos, then trigger decode_template_hit_slow (2 tail headers), then decode 1-tail-header again.
+        for id in [b"req-00000001".as_slice(), b"req-00000002"] {
+            let mut hdrs = base_prefix.to_vec();
+            hdrs.push((b"x-request-id", id));
+            let mut wire = Vec::new();
+            enc.encode_field_section(&hdrs, &mut wire, None);
+            dec.decode_field_section(&wire, &mut sc, 65_536).unwrap();
+            assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs);
+        }
+        let mut multi_tail = base_prefix.to_vec();
+        multi_tail.push((b"x-request-id", b"req-00000001"));
+        multi_tail.push((b"x-extra", b"second-tail"));
+        let mut multi_wire = Vec::new();
+        enc.encode_field_section(&multi_tail, &mut multi_wire, None);
+        dec.decode_field_section(&multi_wire, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.iter().collect::<Vec<_>>(), multi_tail);
+
+        // Immediately follow with original 1-tail section: must decode cleanly with zero corruption.
+        dec.decode_field_section(&orig_wire, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.iter().collect::<Vec<_>>(), orig);
+    }
 }

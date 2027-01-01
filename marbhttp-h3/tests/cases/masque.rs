@@ -881,3 +881,45 @@ fn connect_ip_malformed_capsules_and_ipv6_session_edge_cases() {
     let (over_cap, _) = decode_capsule(&too_many, 1024).unwrap();
     assert_eq!(sess.apply_capsule(&decode_ip_capsule(over_cap).unwrap()), Err(H3Error::CapsuleError));
 }
+
+#[test]
+fn connect_ip_fail_closed_and_non_zero_host_bits_rejected() {
+    fn mk_v4(src: [u8; 4], dst: [u8; 4], proto: u8) -> [u8; 24] {
+        let mut p = [0u8; 24];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&24u16.to_be_bytes());
+        p[8] = 64;
+        p[9] = proto;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        let mut sum: u32 = p[..20].as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c) as u32).sum();
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        p[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        p
+    }
+    let mut sess = ConnectIpSession::new();
+    let pkt = mk_v4([10, 0, 0, 2], [192, 0, 2, 10], 6);
+
+    // 1. Fresh session with empty assigned_addresses and peer_routes MUST fail CLOSED.
+    assert!(sess.validate_outbound_packet(&pkt).is_err());
+    assert!(sess.validate_inbound_packet(&pkt).is_err());
+
+    // 2. Non-zero host bits in assign_address MUST be rejected.
+    assert_eq!(sess.assign_address(AssignedAddress { request_id: 1, addr: V4(10, 0, 0, 5), prefix_len: 24 }), Err(H3Error::CapsuleError));
+    assert_eq!(sess.assign_address(AssignedAddress { request_id: 2, addr: IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)), prefix_len: 64 }), Err(H3Error::CapsuleError));
+
+    // 3. Assign valid host address: inbound to assigned dest now allowed, outbound still denied until peer_routes populated.
+    sess.assign_address(AssignedAddress { request_id: 1, addr: V4(10, 0, 0, 2), prefix_len: 32 }).unwrap();
+    assert!(sess.validate_outbound_packet(&pkt).is_err(), "outbound must remain fail-closed when peer_routes is empty");
+    let in_pkt = mk_v4([192, 0, 2, 10], [10, 0, 0, 2], 6);
+    assert!(sess.validate_inbound_packet(&in_pkt).is_ok());
+
+    // 4. Advertise matching peer route: outbound now permitted.
+    let mut route_wire = Vec::new();
+    encode_route_advertisement(&[IpAddressRange { start: V4(192, 0, 2, 0), end: V4(192, 0, 2, 255), ip_protocol: 0 }], &mut route_wire).unwrap();
+    let (rcap, _) = decode_capsule(&route_wire, 1024).unwrap();
+    sess.apply_capsule(&decode_ip_capsule(rcap).unwrap()).unwrap();
+    assert!(sess.validate_outbound_packet(&pkt).is_ok());
+}

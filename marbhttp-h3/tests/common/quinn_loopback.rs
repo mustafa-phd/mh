@@ -210,7 +210,7 @@ pub async fn accept_wt_session(server: &QuinnH3Connection) -> (QuinnH3BidiStream
     let mut sess = server.accept_request_stream().await.unwrap();
     let sid = sess.stream_id();
     match sess.recv_frame().await.unwrap().unwrap() {
-        QuinnH3StreamFrame::RequestHeaders(r) => assert_eq!(r.protocol.as_deref(), Some(b"webtransport".as_slice())),
+        QuinnH3StreamFrame::RequestHeaders(r) => assert_eq!(r.protocol(), Some(b"webtransport".as_slice())),
         other => panic!("expected WT CONNECT request, got {other:?}"),
     }
     sess.send_response(&webtransport_response_headers(), false).await.unwrap();
