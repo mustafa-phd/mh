@@ -1424,52 +1424,21 @@ const MAX_DEFAULT_BLOCKED_BYTES: usize = 4 * 1024 * 1024;
 const TAIL_CACHE_SLOTS: usize = 256;
 const TAIL_RAW_MAX: usize = 30;
 const TAIL_DEC_MAX: usize = 32;
-#[repr(C, align(64))]
-#[derive(Clone, Copy, Debug)]
-struct TailValEntry {
-    lb: u8,
-    dec_len_pchar: u8,
-    raw: [u8; TAIL_RAW_MAX],
-    dec: [u8; TAIL_DEC_MAX],
-}
-impl TailValEntry {
-    const EMPTY: Self = Self { lb: 0, dec_len_pchar: 0, raw: [0; TAIL_RAW_MAX], dec: [0; TAIL_DEC_MAX] };
-}
+type TailValEntry = marbhttp_header_secure::proto_shared::TailCacheEntry<TAIL_RAW_MAX, TAIL_DEC_MAX>;
 #[inline(always)]
 fn tail_val_idx(raw: &[u8]) -> usize {
     const SEED: u64 = 0x517c_c1b7_2722_0a95;
-    let h = if let (Some(&f8), Some(&l8)) = (raw.first_chunk::<8>(), raw.last_chunk::<8>()) {
-        (u64::from_ne_bytes(f8) ^ u64::from_ne_bytes(l8).rotate_left(19) ^ SEED ^ (raw.len() as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-    } else {
-        hash_bytes_wy::<false>(raw, SEED)
-    };
-    ((h >> 32) as usize) & (TAIL_CACHE_SLOTS - 1)
+    ((marbhttp_header_secure::proto_shared::fast_tail_hash(raw, SEED) >> 32) as usize) & (TAIL_CACHE_SLOTS - 1)
 }
 #[inline(always)]
 fn tail_val_lookup<'a>(table: &'a [TailValEntry], idx0: usize, lb: u8, raw: &[u8]) -> Option<(&'a TailValEntry, usize, bool)> {
-    let rl = raw.len();
-    for p in 0..4 {
-        let e = &table[(idx0 + p) & (TAIL_CACHE_SLOTS - 1)];
-        ret_if!(e.lb == lb && eq_bytes_fast(&e.raw[..rl], raw), Some((e, (e.dec_len_pchar & 0x7f) as usize, (e.dec_len_pchar & 0x80) != 0)));
-    }
-    None
+    let (e, vlen, flags) = TailValEntry::lookup_entry::<TAIL_CACHE_SLOTS>(table, idx0, (lb as u16) | 0x0100, raw)?;
+    Some((e, vlen, flags != 0))
 }
 #[cold]
 #[inline(never)]
 fn tail_val_insert(slot: &mut Option<Box<[TailValEntry]>>, idx0: usize, lb: u8, raw: &[u8], dec: &[u8], is_pchar: bool) {
-    let table = slot.get_or_insert_with(|| crate::alloc_boxed_slice_cold(TailValEntry::EMPTY, TAIL_CACHE_SLOTS));
-    let mut dst = (idx0 + (((raw.last().copied().unwrap_or(0) as usize) ^ (idx0 >> 2)) & 3)) & (TAIL_CACHE_SLOTS - 1);
-    for p in 0..4 {
-        let i = (idx0 + p) & (TAIL_CACHE_SLOTS - 1);
-        if table[i].lb == 0 {
-            dst = i;
-            break;
-        }
-    }
-    let e = &mut table[dst];
-    (e.lb, e.dec_len_pchar) = (lb, (dec.len() as u8) | (u8::from(is_pchar) << 7));
-    e.raw[..raw.len()].copy_from_slice(raw);
-    e.dec[..dec.len()].copy_from_slice(dec);
+    TailValEntry::insert_with_flags::<TAIL_CACHE_SLOTS>(slot, idx0, (lb as u16) | 0x0100, raw, dec, u8::from(is_pchar));
 }
 #[inline(always)]
 fn literal_val_pos_fast(cur: &[u8]) -> Option<usize> {
@@ -2086,7 +2055,7 @@ impl QpackDecoder {
         let (entry, vlen, is_pchar) = tail_val_lookup(fast_ro.pfx.tail_vals.as_deref()?, tail_val_idx(raw_v), lb, raw_v)?;
         let (hl, vstart) = (fast_ro.pfx.hdr_len as usize + 1, fast_ro.pfx.tail_vstart as usize);
         ret_if!(vstart > FIELD_BLOCK_INLINE_BUF - TAIL_DEC_MAX || vstart + vlen + hl * QPACK_ENTRY_OVERHEAD > max_field_section_size, None);
-        let dec = entry.dec;
+        let dec = entry.val_buf();
         let (fast, mut parts) = scratch.fast_and_block_inline_opt(false)?;
         parts.buf[vstart..vstart + TAIL_DEC_MAX].copy_from_slice(&dec);
         let (prov, has_cap, out_ric) = Self::commit_tail_val(fast, &mut parts, fast.pfx.is_dyn, (hl, vstart + vlen, vlen, is_pchar));
@@ -2526,7 +2495,7 @@ impl QpackDecoder {
             && vstart <= FIELD_BLOCK_INLINE_BUF - TAIL_DEC_MAX
             && vstart + vlen + hl * QPACK_ENTRY_OVERHEAD <= max_field_section_size
         {
-            let dec = entry.dec;
+            let dec = entry.val_buf();
             if let Some((fast, mut parts)) = scratch.fast_and_block_inline_opt(false) {
                 parts.buf[vstart..vstart + TAIL_DEC_MAX].copy_from_slice(&dec);
                 let (prov, has_cap, out_ric) = Self::commit_tail_val(fast, &mut parts, fast.pfx.is_dyn, (hl, vstart + vlen, vlen, is_pchar));

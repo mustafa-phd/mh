@@ -124,112 +124,7 @@ pub(super) fn static_name_hash(seed: u64, static_idx: usize) -> u64 {
 pub(super) fn mix_val_hash(hn: u64, v: &[u8]) -> u64 {
     hash_bytes_wy::<false>(v, hn)
 }
-#[inline(always)]
-fn eq_chunks_diff<const N: usize>(a: &[u8], b: &[u8]) -> u64 {
-    let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<N>(), b.first_chunk::<N>(), a.last_chunk::<N>(), b.last_chunk::<N>()) else { return 1 };
-    if N >= 16 {
-        let (mut d0, mut d1) = (0u128, 0u128);
-        for (ca, cb) in la.as_chunks::<16>().0.iter().zip(lb.as_chunks::<16>().0) {
-            d0 |= u128::from_ne_bytes(*ca) ^ u128::from_ne_bytes(*cb);
-        }
-        for (ca, cb) in fa.as_chunks::<16>().0.iter().zip(fb.as_chunks::<16>().0) {
-            d1 |= u128::from_ne_bytes(*ca) ^ u128::from_ne_bytes(*cb);
-        }
-        return ((d0 | d1) as u64) | (((d0 | d1) >> 64) as u64);
-    }
-    let mut diff = 0u64;
-    for (ca, cb) in la.as_chunks::<8>().0.iter().zip(lb.as_chunks::<8>().0) {
-        diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
-    }
-    for (ca, cb) in fa.as_chunks::<8>().0.iter().zip(fb.as_chunks::<8>().0) {
-        diff |= u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
-    }
-    diff
-}
-#[inline(always)]
-pub(super) fn eq_bounded_diff<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8]) -> u64 {
-    let n = a.len();
-    if MAX <= 16 || n <= 16 {
-        if MIN >= 8 || n >= 8 {
-            eq_chunks_diff::<8>(a, b)
-        } else if MIN >= 4 || n >= 4 {
-            let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else { return 1 };
-            ((u32::from_ne_bytes(*fa) ^ u32::from_ne_bytes(*fb)) | (u32::from_ne_bytes(*la) ^ u32::from_ne_bytes(*lb))) as u64
-        } else if n != 0 {
-            ((a[0] ^ b[0]) | (a[n >> 1] ^ b[n >> 1]) | (a[n - 1] ^ b[n - 1])) as u64
-        } else {
-            0
-        }
-    } else if MAX <= 32 || n <= 32 {
-        eq_chunks_diff::<16>(a, b)
-    } else if MAX <= 64 || n <= 64 {
-        eq_chunks_diff::<32>(a, b)
-    } else if MAX <= 128 || n <= 128 {
-        eq_chunks_diff::<64>(a, b)
-    } else {
-        u64::from(!eq_bytes_eqlen(a, b))
-    }
-}
-#[inline(always)]
-pub(super) fn eq_bounded<const MIN: usize, const MAX: usize>(a: &[u8], b: &[u8]) -> bool {
-    eq_bounded_diff::<MIN, MAX>(a, b) == 0
-}
-
-#[cold]
-#[inline(never)]
-fn hash_tail_short(input: &[u8], seed: u64) -> u64 {
-    hash_bytes_wy::<false>(input, seed)
-}
-#[inline(always)]
-pub(super) fn fast_tail_hash(input: &[u8], seed: u64) -> u64 {
-    if let (Some(f), Some(l)) = (input.first_chunk::<8>(), input.last_chunk::<8>()) {
-        (u64::from_ne_bytes(*f) ^ u64::from_ne_bytes(*l).rotate_left(17) ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-    } else {
-        hash_tail_short(input, seed | 1)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C, align(64))]
-pub(super) struct TailCacheEntry<const K: usize, const V: usize> {
-    tag: u16,
-    val_len: u8,
-    key: [u8; K],
-    val: [u8; V],
-}
-
-impl<const K: usize, const V: usize> TailCacheEntry<K, V> {
-    pub(super) const EMPTY: Self = Self { tag: 0, val_len: 0, key: [0; K], val: [0; V] };
-    #[inline(always)]
-    pub(super) fn lookup<'a, const SLOTS: usize>(table: &'a [Self], idx0: usize, tag: u16, key: &[u8]) -> Option<&'a [u8]> {
-        let kl = key.len();
-        for p in 0..4 {
-            let e = &table[(idx0 + p) & (SLOTS - 1)];
-            if e.tag == tag && eq_bounded::<0, K>(&e.key[..kl], key) {
-                return Some(&e.val[..e.val_len as usize]);
-            }
-            if e.tag == 0 {
-                break;
-            }
-        }
-        None
-    }
-    #[cold]
-    #[inline(never)]
-    pub(super) fn insert<const SLOTS: usize>(slot: &mut Option<alloc::boxed::Box<[Self]>>, idx0: usize, tag: u16, key: &[u8], val: &[u8]) {
-        let table = slot.get_or_insert_with(|| alloc::vec![Self::EMPTY; SLOTS].into_boxed_slice());
-        let mut dst = idx0;
-        for p in 0..4 {
-            let i = (idx0 + p) & (SLOTS - 1);
-            if table[i].tag == 0 {
-                dst = i;
-                break;
-            }
-        }
-        let e = &mut table[dst];
-        (e.tag, e.val_len, _, _) = (tag, val.len() as u8, e.key[..key.len()].copy_from_slice(key), e.val[..val.len()].copy_from_slice(val));
-    }
-}
+pub(super) use marbhttp_header_secure::proto_shared::{check_or_insert_recent, eq_bounded, eq_bounded_diff, fast_tail_hash, TailCacheEntry};
 #[inline(always)]
 pub(super) const fn pack_exact_fp(h: u64, nl: usize, vl: usize) -> u32 {
     ((h as u32) ^ ((nl as u32) << 16) ^ (vl as u32)) | 1
@@ -367,16 +262,6 @@ pub(super) const CACHE_SETS: usize = 8;
 pub(super) const CACHE_WAYS: usize = 4;
 pub(super) const CACHE_SLOTS: usize = CACHE_SETS * CACHE_WAYS;
 pub(super) const CACHE_RECENT_LEN: usize = 64;
-#[inline(always)]
-pub(super) fn check_or_insert_recent(table: &mut [u16; CACHE_RECENT_LEN], sig: u64) -> bool {
-    let tag = ((sig ^ (sig >> 32)) as u16) | 1;
-    let base = (((sig >> 16) as usize) & ((CACHE_RECENT_LEN / 2) - 1)) * 2;
-    if table[base] == tag || table[base + 1] == tag {
-        return true;
-    }
-    (table[base + 1], table[base]) = (table[base], tag);
-    false
-}
 /// Decodes an RFC 7541 §5.1 variable-length integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.
 #[inline]
 pub fn decode_int(buf: &[u8], prefix_bits: u8) -> Result<(usize, usize), H2Error> {

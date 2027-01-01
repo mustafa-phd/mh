@@ -68,11 +68,17 @@ pub mod http_sig;
 pub mod huffman;
 mod known_header;
 pub mod link;
+pub mod masque_ip;
 pub mod media;
+pub mod ohttp;
 pub mod origin;
 #[cfg(feature = "alloc")]
 pub mod pool;
 mod priority;
+#[cfg(feature = "alloc")]
+#[doc(hidden)]
+pub mod proto_shared;
+pub mod proxy_status;
 pub mod range;
 pub mod redirect;
 pub mod server_timing;

@@ -526,7 +526,7 @@ pub fn eq_bytes_gt32(a: &[u8], b: &[u8]) -> bool {
 }
 #[doc = "SWAR-accelerated byte-slice difference accumulator for equal-length slices (returns `0` iff equal)."]
 #[doc(hidden)]
-#[inline]
+#[inline(always)]
 pub fn eq_diff_eqlen<const LONG_INLINE: bool>(a: &[u8], b: &[u8]) -> u64 {
     let n = a.len();
     if n >= 8 {

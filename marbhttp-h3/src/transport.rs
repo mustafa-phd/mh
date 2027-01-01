@@ -347,7 +347,7 @@ pub trait QuicTransport {
             => send_packet_batch_with_ecn(&mut self, batch: &[u8], segment_size: usize, _ecn: crate::quic::QuicEcnCodepoint) -> Result<usize, Self::Error> = self.send_packet_batch(batch, segment_size);
     }
     /// Writes multiple contiguous slices (`bufs`) to a bidirectional or unidirectional QUIC stream, optionally setting `FIN` after the final slice. Coalesces small multi-slice writes into a single stream write call.
-    #[inline(always)]
+    #[inline]
     fn send_stream_vectored(&mut self, stream_id: u64, is_uni: bool, bufs: &[&[u8]], fin: bool) -> Result<usize, Self::Error> {
         #[cold]
         #[inline(never)]

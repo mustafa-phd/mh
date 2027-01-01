@@ -561,3 +561,173 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
         }
     }
 }
+
+/// Error returned by [`TokioH2ClientPool`] operations.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum TokioH2PoolError<E> {
+    /// Pool admission, capacity, or draining error from [`marbhttp_header_secure::pool::ConnectionPool`].
+    Pool(marbhttp_header_secure::pool::PoolError),
+    /// Transport/handshake dial error returned by the caller's dial closure.
+    Dial(E),
+}
+impl<E: fmt::Display> fmt::Display for TokioH2PoolError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pool(e) => write!(f, "H2 pool error: {e}"),
+            Self::Dial(e) => write!(f, "H2 dial error: {e}"),
+        }
+    }
+}
+impl<E: core::error::Error + 'static> core::error::Error for TokioH2PoolError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Pool(e) => Some(e),
+            Self::Dial(e) => Some(e),
+        }
+    }
+}
+struct TokioH2PoolInner<C> {
+    pool: marbhttp_header_secure::pool::ConnectionPool<C>,
+    alt_svc: marbhttp_header_secure::altsvc::AltSvcCache,
+    epoch: std::time::Instant,
+}
+impl<C> TokioH2PoolInner<C> {
+    #[inline]
+    fn now_secs(&self) -> u64 {
+        self.epoch.elapsed().as_secs()
+    }
+}
+struct H2DialGuard<'a, C> {
+    inner: &'a std::sync::Mutex<TokioH2PoolInner<C>>,
+    key: &'a marbhttp_header_secure::pool::PoolKey,
+    armed: bool,
+}
+impl<C> Drop for H2DialGuard<'_, C> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.pool.cancel_dial(self.key);
+        }
+    }
+}
+/// Async HTTP/2 client connection pool integrating [`marbhttp_header_secure::pool::ConnectionPool`]
+/// (singleflight [`core::task::Waker`] dial coalescing, multiplexed stream accounting, and liveness checks)
+/// with [`marbhttp_header_secure::altsvc::AltSvcCache`] RFC 7838 discovery and failure backoff.
+pub struct TokioH2ClientPool<C> {
+    inner: std::sync::Mutex<TokioH2PoolInner<C>>,
+}
+impl<C> TokioH2ClientPool<C> {
+    /// Creates a new [`TokioH2ClientPool`] with the given pool and `Alt-Svc` cache configurations.
+    #[inline]
+    pub fn new(pool_config: marbhttp_header_secure::pool::PoolConfig, alt_svc_config: marbhttp_header_secure::altsvc::AltSvcCacheConfig) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(TokioH2PoolInner {
+                pool: marbhttp_header_secure::pool::ConnectionPool::new(pool_config),
+                alt_svc: marbhttp_header_secure::altsvc::AltSvcCache::new(alt_svc_config),
+                epoch: std::time::Instant::now(),
+            }),
+        }
+    }
+    /// Ingests an RFC 7838 `Alt-Svc` header value or HTTP/2 `ALTSVC` frame payload for `origin`.
+    pub fn record_alt_svc(&self, origin: &marbhttp_header_secure::altsvc::OriginKey, raw_header: &[u8]) -> Result<(), marbhttp_header_secure::altsvc::AltSvcError> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = g.now_secs();
+        g.alt_svc.ingest_header(origin, raw_header, now)
+    }
+    /// Records a dial/handshake failure for an `Alt-Svc` alternative, applying exponential backoff and returning the cooldown timestamp.
+    pub fn report_alt_svc_failure(&self, origin: &marbhttp_header_secure::altsvc::OriginKey, failed_key: &marbhttp_header_secure::pool::PoolKey) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = g.now_secs();
+        let TokioH2PoolInner { pool, alt_svc, .. } = &mut *g;
+        pool.report_alt_svc_failure(origin, failed_key, alt_svc, now)
+    }
+    /// Selects or acquires a multiplexed connection for `base_key`, consulting `Alt-Svc` upgrades and `ORIGIN` coalescing.
+    pub fn select_target(&self, base_key: &marbhttp_header_secure::pool::PoolKey, preferred_protocols: &[&[u8]]) -> Result<marbhttp_header_secure::pool::AltSvcPoolDecision, marbhttp_header_secure::pool::PoolError> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = g.now_secs();
+        let TokioH2PoolInner { pool, alt_svc, .. } = &mut *g;
+        pool.select_and_acquire_mux(base_key, alt_svc, preferred_protocols, now)
+    }
+    /// Releases one active stream slot on multiplexed connection `id`.
+    pub fn release_stream(&self, id: marbhttp_header_secure::pool::MuxConnId) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = g.now_secs();
+        let _ = g.pool.release_mux_stream(id, now);
+    }
+    /// Marks connection `id` as draining upon receiving `GOAWAY`, returning it if no streams remain active.
+    pub fn mark_goaway(&self, id: marbhttp_header_secure::pool::MuxConnId) -> Option<C> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pool.mark_mux_goaway(id)
+    }
+    /// Evicts expired idle connections and returns them for clean closure.
+    pub fn evict_expired(&self) -> Vec<C> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = g.now_secs();
+        g.pool.evict_expired(now)
+    }
+    /// Returns a snapshot of multiplexed connection pool statistics.
+    pub fn mux_stats(&self) -> marbhttp_header_secure::pool::MuxPoolStats {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pool.mux_stats()
+    }
+}
+impl<C: Clone> TokioH2ClientPool<C> {
+    /// Acquires a stream slot on an alive pooled H2 connection for `key`, or coalesces concurrent callers
+    /// behind a singleflight async dial using [`marbhttp_header_secure::pool::ConnectionPool::begin_dial_with_waker`].
+    pub async fn acquire_or_dial<E, F, Fut>(
+        &self, key: &marbhttp_header_secure::pool::PoolKey, max_streams: usize, mut is_alive: impl FnMut(&mut C) -> bool, dial: F,
+    ) -> Result<(marbhttp_header_secure::pool::MuxConnId, C), TokioH2PoolError<E>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: core::future::Future<Output = Result<C, E>>,
+    {
+        enum Step<C> {
+            Reused(marbhttp_header_secure::pool::MuxConnId, C),
+            Leader,
+        }
+        let step = core::future::poll_fn(|cx| {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let now = g.now_secs();
+            match g.pool.acquire_mux_stream_if(key, now, &mut is_alive) {
+                Ok(marbhttp_header_secure::pool::MuxAcquireOutcome::Reused { id, .. }) => {
+                    if let Some(conn) = g.pool.mux_conn(id).cloned() {
+                        return core::task::Poll::Ready(Ok(Step::Reused(id, conn)));
+                    }
+                    let _ = g.pool.release_mux_stream(id, now);
+                }
+                Ok(marbhttp_header_secure::pool::MuxAcquireOutcome::NeedNew) => g.pool.discard_mux_dial(key),
+                Err(e) => return core::task::Poll::Ready(Err(e)),
+            }
+            match g.pool.begin_dial_with_waker(key, cx.waker()) {
+                Ok(marbhttp_header_secure::pool::DialOutcome::StartDial) => core::task::Poll::Ready(Ok(Step::Leader)),
+                Ok(marbhttp_header_secure::pool::DialOutcome::JoinInFlight { .. }) => core::task::Poll::Pending,
+                Err(e) => core::task::Poll::Ready(Err(e)),
+            }
+        })
+        .await
+        .map_err(TokioH2PoolError::Pool)?;
+        match step {
+            Step::Reused(id, conn) => Ok((id, conn)),
+            Step::Leader => {
+                let mut guard = H2DialGuard { inner: &self.inner, key, armed: true };
+                let conn = match dial().await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        guard.armed = false;
+                        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pool.cancel_dial(key);
+                        return Err(TokioH2PoolError::Dial(e));
+                    }
+                };
+                guard.armed = false;
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let now = g.now_secs();
+                let conn_clone = conn.clone();
+                match g.pool.finish_dial(key, conn, max_streams.max(1), 1, now) {
+                    Ok(out) => Ok((out.id, conn_clone)),
+                    Err(_) => Err(TokioH2PoolError::Pool(marbhttp_header_secure::pool::PoolError::OriginLimitReached)),
+                }
+            }
+        }
+    }
+}

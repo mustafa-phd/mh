@@ -62,39 +62,7 @@ pub mod webtransport;
 pub(crate) fn default_hash_seed() -> u64 {
     marbhttp_header_secure::_swar::next_intmap_seed()
 }
-#[inline(always)]
-pub(crate) const fn swar_match_u16x4(word: u64, tag: u16) -> u64 {
-    let diff = word ^ ((tag as u64).wrapping_mul(0x0001_0001_0001_0001));
-    !(diff | ((diff & 0x7fff_7fff_7fff_7fff) + 0x7fff_7fff_7fff_7fff)) & 0x8000_8000_8000_8000
-}
-#[inline(always)]
-pub(crate) fn swar_set_u16x4(word: &mut u64, way: usize, tag: u16) {
-    let shift = way * 16;
-    *word = (*word & !(0xffffu64 << shift)) | ((tag as u64) << shift);
-}
-#[inline(always)]
-pub(crate) fn eq_diff_eqlen<const LONG_INLINE: bool>(a: &[u8], b: &[u8]) -> u64 {
-    let n = a.len();
-    if n >= 8 {
-        if n <= 16 {
-            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else { return 1 };
-            return (u64::from_ne_bytes(a0) ^ u64::from_ne_bytes(b0)) | (u64::from_ne_bytes(a1) ^ u64::from_ne_bytes(b1));
-        }
-        if LONG_INLINE && n <= 32 {
-            let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else { return 1 };
-            let d = (u128::from_ne_bytes(a0) ^ u128::from_ne_bytes(b0)) | (u128::from_ne_bytes(a1) ^ u128::from_ne_bytes(b1));
-            return (d as u64) | ((d >> 64) as u64);
-        }
-        return u64::from(a != b);
-    }
-    if n >= 4 {
-        let (Some(&a0), Some(&b0), Some(&a1), Some(&b1)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else { return 1 };
-        return ((u32::from_ne_bytes(a0) ^ u32::from_ne_bytes(b0)) | (u32::from_ne_bytes(a1) ^ u32::from_ne_bytes(b1))) as u64;
-    }
-    ret_if!(b.len() != n, 1);
-    let (Some(&a0), Some(&b0), Some(&am), Some(&bm), Some(&ae), Some(&be)) = (a.first(), b.first(), a.get(n >> 1), b.get(n >> 1), a.last(), b.last()) else { return u64::from(n != 0) };
-    ((a0 ^ b0) | (am ^ bm) | (ae ^ be)) as u64
-}
+pub(crate) use marbhttp_header_secure::proto_shared::{eq_diff_eqlen, swar_match_u16x4, swar_set_u16x4};
 #[inline(always)]
 pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && eq_diff_eqlen::<true>(a, b) == 0

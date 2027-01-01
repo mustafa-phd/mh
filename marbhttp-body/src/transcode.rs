@@ -44,6 +44,21 @@ pub struct AcceptEncoding(marbhttp_header_secure::transcode::AcceptEncoding);
 marbhttp_header_secure::impl_default!(AcceptEncoding => Self::identity_only());
 
 impl AcceptEncoding {
+    /// Wraps an already-parsed [`marbhttp_header_secure::transcode::AcceptEncoding`] in zero cost.
+    #[inline(always)]
+    pub const fn from_inner(inner: marbhttp_header_secure::transcode::AcceptEncoding) -> Self {
+        Self(inner)
+    }
+    /// Returns a reference to the underlying [`marbhttp_header_secure::transcode::AcceptEncoding`].
+    #[inline(always)]
+    pub const fn as_inner(&self) -> &marbhttp_header_secure::transcode::AcceptEncoding {
+        &self.0
+    }
+    /// Unwraps the underlying [`marbhttp_header_secure::transcode::AcceptEncoding`].
+    #[inline(always)]
+    pub const fn into_inner(self) -> marbhttp_header_secure::transcode::AcceptEncoding {
+        self.0
+    }
     /// Returns an `AcceptEncoding` accepting only `identity` (`q=1.0`).
     #[inline(always)]
     pub const fn identity_only() -> Self {
@@ -88,6 +103,18 @@ impl AcceptEncoding {
     #[inline(always)]
     pub const fn accepts(self, enc: ContentEncoding) -> bool {
         self.0.accepts(to_hs_encoding(enc))
+    }
+}
+impl From<marbhttp_header_secure::transcode::AcceptEncoding> for AcceptEncoding {
+    #[inline(always)]
+    fn from(inner: marbhttp_header_secure::transcode::AcceptEncoding) -> Self {
+        Self(inner)
+    }
+}
+impl From<AcceptEncoding> for marbhttp_header_secure::transcode::AcceptEncoding {
+    #[inline(always)]
+    fn from(ae: AcceptEncoding) -> Self {
+        ae.0
     }
 }
 #[inline(always)]
