@@ -6,7 +6,6 @@ pub struct NoClaimSink {
 }
 
 impl NoClaimSink {
-    #[cfg(feature = "extensions")]
     pub const fn new(cap: usize) -> Self {
         Self { buf: Vec::new(), cap }
     }
