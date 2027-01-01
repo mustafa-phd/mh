@@ -251,10 +251,47 @@ fn parse_uint(s: &str) -> Option<(&str, &str)> {
         return None;
     }
     let mut i = 1;
+    if bytes[0] == b'0' && bytes.len() > 2 && (bytes[1] == b'x' || bytes[1] == b'X') {
+        i = 2;
+        while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+            i += 1;
+        }
+        return Some((&s[..i], &s[i..]));
+    }
     while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
         i += 1;
     }
     Some((&s[..i], &s[i..]))
+}
+
+fn parse_bound(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[0] == b'b' && bytes[1] == b'\'' {
+        let mut i = 2;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                return Some((&s[..=i], &s[i + 1..]));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    parse_uint(s)
+}
+
+fn format_inclusive_range_check(var: &str, lo: &str, hi: &str, negated: bool) -> String {
+    let prefix = if negated { "!" } else { "" };
+    match (lo, hi) {
+        ("b'0'", "b'9'") => format!("{prefix}{var}.is_ascii_digit()"),
+        ("b'a'", "b'z'") => format!("{prefix}{var}.is_ascii_lowercase()"),
+        ("b'A'", "b'Z'") => format!("{prefix}{var}.is_ascii_uppercase()"),
+        _ => format!("{prefix}({lo}..={hi}).contains(&{var})"),
+    }
 }
 
 fn is_expr_boundary(s: &str) -> bool {
@@ -266,10 +303,26 @@ fn is_expr_boundary(s: &str) -> bool {
 /// `.is_multiple_of()`, `.saturating_sub()`, and `Range::contains`) into
 /// clippy-clean Rust without suppressing any lints.
 fn normalize_rattle_for_clippy(src: &str) -> String {
-    let mut cur = src.replace(".len() == 0", ".is_empty()").replace("(total_bits + 7) / 8", "total_bits.div_ceil(8)").replace(
-        "else if segment_size == 0 {\n        1\n    } else {\n        let q = total_len / segment_size;\n        let r = total_len % segment_size;\n        if r == 0 { q } else { q + 1 }\n    }",
-        "else if let Some(q) = total_len.checked_div(segment_size) {\n        let r = total_len % segment_size;\n        if r == 0 { q } else { q + 1 }\n    } else {\n        1\n    }",
-    );
+    let mut cur = src
+        .replace(".len() == 0", ".is_empty()")
+        .replace("(total_bits + 7) / 8", "total_bits.div_ceil(8)")
+        .replace("((cmf << 8) + flg) % 31 != 0", "!((cmf << 8) + flg).is_multiple_of(31)")
+        .replace("((cmf * 256) + flg) % 31 != 0", "!((cmf * 256) + flg).is_multiple_of(31)")
+        .replace("let off = r2;\n                r2 = r1;\n                r1 = off;\n                off", "std::mem::swap(&mut r2, &mut r1);\n                r1")
+        .replace("let off = r2;\n            r2 = r1;\n            r1 = off;\n            off", "std::mem::swap(&mut r2, &mut r1);\n            r1")
+        .replace("if depth > 0 {\n                    depth -= 1;\n                }", "depth = depth.saturating_sub(1);")
+        .replace(
+            "if c >= win_size {\n            fill = win_size;\n            slides += 1;\n        } else if fill + c > win_size {\n            fill = win_size;\n            slides += 1;",
+            "if c >= win_size || fill + c > win_size {\n            fill = win_size;\n            slides += 1;",
+        )
+        .replace(
+            "if val_end > val_start && buf[val_start] == b'\"' {\n            if val_end - val_start < 2 || buf[val_end - 1] != b'\"' {\n                return None;\n            }\n        }",
+            "if val_end > val_start && buf[val_start] == b'\"' && (val_end - val_start < 2 || buf[val_end - 1] != b'\"') {\n            return None;\n        }",
+        )
+        .replace(
+            "else if segment_size == 0 {\n        1\n    } else {\n        let q = total_len / segment_size;\n        let r = total_len % segment_size;\n        if r == 0 { q } else { q + 1 }\n    }",
+            "else if let Some(q) = total_len.checked_div(segment_size) {\n        let r = total_len % segment_size;\n        if r == 0 { q } else { q + 1 }\n    } else {\n        1\n    }",
+        );
     let mut out = String::with_capacity(cur.len());
     let bytes = cur.as_bytes();
     let mut i = 0usize;
@@ -328,6 +381,51 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                                         continue;
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0b. `let Some(<pat>) = <expr> else { return None; };` -> `let <pat> = <expr>?;`
+        if starts_with_kw(bytes, i, b"let") {
+            let after_let = cur[i + 3..].trim_start();
+            if let Some(after_some) = after_let.strip_prefix("Some(") {
+                let mut pdepth = 1usize;
+                let mut close_pat = None;
+                for (off, ch) in after_some.char_indices() {
+                    match ch {
+                        '(' => pdepth += 1,
+                        ')' => {
+                            pdepth -= 1;
+                            if pdepth == 0 {
+                                close_pat = Some(off);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(cp) = close_pat {
+                    let pat = after_some[..cp].trim();
+                    let after_eq = after_some[cp + 1..].trim_start();
+                    if let Some(rhs_and_rest) = after_eq.strip_prefix('=')
+                        && let Some(else_pos) = rhs_and_rest.find(" else ")
+                    {
+                        let expr = rhs_and_rest[..else_pos].trim();
+                        let after_else = rhs_and_rest[else_pos + 6..].trim_start();
+                        if after_else.starts_with('{') {
+                            let b_start = cur.len() - after_else.len();
+                            let b_end = skip_balanced_braces(bytes, b_start);
+                            if b_end > b_start + 1 && cur[b_start + 1..b_end - 1].trim() == "return None;" && cur[b_end..].starts_with(';') {
+                                out.push_str("let ");
+                                out.push_str(pat);
+                                out.push_str(" = ");
+                                out.push_str(expr);
+                                out.push_str("?;");
+                                i = b_end + 1;
+                                continue;
                             }
                         }
                     }
@@ -494,23 +592,23 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                 // `var >= lo && var <= hi` -> `(lo..=hi).contains(&var)`
                 // `var >= lo && var < hi`  -> `(lo..hi).contains(&var)`
                 if let Some(r2) = r1t.strip_prefix(">=")
-                    && let Some((lo, r3)) = parse_uint(r2)
+                    && let Some((lo, r3)) = parse_bound(r2)
                     && let Some(r4) = r3.trim_start().strip_prefix("&&")
                     && let Some((var2, r5)) = parse_ident(r4)
                     && var2 == var
                 {
                     let r5t = r5.trim_start();
                     if let Some(r6) = r5t.strip_prefix("<=")
-                        && let Some((hi, r7)) = parse_uint(r6)
+                        && let Some((hi, r7)) = parse_bound(r6)
                         && is_expr_boundary(r7)
                     {
-                        out.push_str(&format!("({lo}..={hi}).contains(&{var})"));
+                        out.push_str(&format_inclusive_range_check(var, lo, hi, false));
                         i = cur.len() - r7.len();
                         continue;
                     }
                     if let Some(r6) = r5t.strip_prefix('<')
                         && !r6.starts_with('=')
-                        && let Some((hi, r7)) = parse_uint(r6)
+                        && let Some((hi, r7)) = parse_bound(r6)
                         && is_expr_boundary(r7)
                     {
                         out.push_str(&format!("({lo}..{hi}).contains(&{var})"));
@@ -522,14 +620,14 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                 // `var < lo || var >= hi` -> `!(lo..hi).contains(&var)`
                 if let Some(r2) = r1t.strip_prefix('<')
                     && !r2.starts_with('=')
-                    && let Some((lo, r3)) = parse_uint(r2)
+                    && let Some((lo, r3)) = parse_bound(r2)
                     && let Some(r4) = r3.trim_start().strip_prefix("||")
                     && let Some((var2, r5)) = parse_ident(r4)
                     && var2 == var
                 {
                     let r5t = r5.trim_start();
                     if let Some(r6) = r5t.strip_prefix(">=")
-                        && let Some((hi, r7)) = parse_uint(r6)
+                        && let Some((hi, r7)) = parse_bound(r6)
                         && is_expr_boundary(r7)
                     {
                         out.push_str(&format!("!({lo}..{hi}).contains(&{var})"));
@@ -538,10 +636,10 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                     }
                     if let Some(r6) = r5t.strip_prefix('>')
                         && !r6.starts_with('=')
-                        && let Some((hi, r7)) = parse_uint(r6)
+                        && let Some((hi, r7)) = parse_bound(r6)
                         && is_expr_boundary(r7)
                     {
-                        out.push_str(&format!("!({lo}..={hi}).contains(&{var})"));
+                        out.push_str(&format_inclusive_range_check(var, lo, hi, true));
                         i = cur.len() - r7.len();
                         continue;
                     }

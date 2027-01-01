@@ -68,8 +68,8 @@ Runs automated static guardrails and formal verification checks across the marbh
   9. `aarch64` NEON static syntax/safety invariants & cross-compile check:
      - Statically verifies `#[cfg(...target_arch = "aarch64"...)]` blocks and `#[target_feature(enable = "neon")]`
        `unsafe fn` safety invariants in `marbhttp-header/src/`.
-     - Runs `cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu` with `-D warnings`
-       when the `aarch64-unknown-linux-gnu` rustup target is installed, or logs a clear skip status locally.
+     - Runs `cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header` with `-D warnings`
+       when the `aarch64-unknown-linux-gnu` rustup target is installed, or emits an explicit warning locally.
   10. Static per-domain Rattle coverage tracker & non-regression ratchets:
      - Computes per-domain Rust LOC, Rattle function LOC, coverage %, total kernels, and stateful
        slice-and-loop kernels across all 7 protocol domains (all 18 Rattle crates), enforces
@@ -1467,8 +1467,8 @@ fi
 HOST_ARCH="$(uname -m)"
 if [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
     log_msg "[guardrails] Running native aarch64 NEON compile & test check for marbhttp-header..."
-    RUSTFLAGS="-D warnings" run_cmd_logged cargo check -p marbhttp-header --lib
-    record_check "aarch64_cross_compile" "pass" "native aarch64 cargo check -p marbhttp-header --lib passed"
+    RUSTFLAGS="-D warnings" run_cmd_logged cargo check --lib --tests -p marbhttp-header
+    record_check "aarch64_cross_compile" "pass" "native aarch64 cargo check --lib --tests -p marbhttp-header passed"
     RUSTFLAGS="-D warnings" run_cmd_logged cargo test --release -p marbhttp-header --tests
     log_msg "[guardrails] OK: native aarch64 NEON tests passed for marbhttp-header."
     record_check "aarch64_neon_tests" "pass" "native aarch64 NEON cargo test --release -p marbhttp-header --tests passed"
@@ -1478,11 +1478,11 @@ else
         HAS_AARCH64_TARGET=1
     fi
     if [ "$HAS_AARCH64_TARGET" -eq 1 ]; then
-        log_msg "[guardrails] Running aarch64-unknown-linux-gnu cross-compile check (cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu)..."
-        RUSTFLAGS="-D warnings" run_cmd_logged cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu \
+        log_msg "[guardrails] Running aarch64-unknown-linux-gnu cross-compile check (cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header)..."
+        RUSTFLAGS="-D warnings" run_cmd_logged cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header \
             --target-dir "${CARGO_TARGET_DIR:-target}/guardrails-aarch64"
-        log_msg "[guardrails] OK: aarch64-unknown-linux-gnu cross-compile check passed for marbhttp-header."
-        record_check "aarch64_cross_compile" "pass" "cargo check -p marbhttp-header --lib --target aarch64-unknown-linux-gnu passed"
+        log_msg "[guardrails] OK: aarch64-unknown-linux-gnu cross-compile check passed for marbhttp-header (--lib --tests)."
+        record_check "aarch64_cross_compile" "pass" "cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header passed"
     else
         diag_cc="aarch64-unknown-linux-gnu target not installed locally (install: rustup target add aarch64-unknown-linux-gnu)"
         if [ "$REQUIRE_AARCH64" -eq 1 ]; then
@@ -1490,7 +1490,7 @@ else
             record_check "aarch64_cross_compile" "fail" "$diag_cc"
             exit 1
         fi
-        log_msg "[guardrails] SKIP: aarch64_cross_compile — ${diag_cc}"
+        printf '[guardrails] WARNING: aarch64_cross_compile — %s\n' "$diag_cc" >&2
         record_check "aarch64_cross_compile" "skip" "$diag_cc"
     fi
 

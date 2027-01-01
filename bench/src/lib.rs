@@ -408,6 +408,10 @@ pub fn parse_marb_lazy_host(b: &[u8]) -> usize {
     marbhttp_header::lazy::parse_head(b).map_or(0, |(h, n)| n + marbhttp_header::lazy::get_header(b, &h, b"Host").map_or(0, |s| s.len as usize))
 }
 #[inline]
+pub fn parse_marb_lazy_checked(b: &[u8]) -> usize {
+    marbhttp_header::lazy::parse_head(b).map_or(0, |(h, n)| n + marbhttp_header::lazy::get_header_checked(b, &h, b"Host").ok().flatten().map_or(0, |s| s.len as usize))
+}
+#[inline]
 pub fn parse_marb_range(v: &[u8]) -> usize {
     let mut sp = [marbhttp_header::range::ByteRangeSpec::From(0); 8];
     marbhttp_header::range::parse_byte_ranges_into(v, &mut sp).map_or(0, |n| {

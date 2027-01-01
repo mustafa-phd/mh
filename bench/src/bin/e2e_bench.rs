@@ -3,7 +3,7 @@ mod e2e_common;
 
 use bench::httpbin_mh::serve_multi_ready;
 use bench::loopback::{h2_connect_and_handshake, serve_h1_static_conn, serve_h2_conn, serve_tcp_loop};
-use bench::{decode_base64_standard, die_arg, parse_flags, parse_json_value, parse_usize_flag, take_flag_val, JVal};
+use bench::{decode_base64_standard, die_arg, parse_flags, parse_json_value, parse_usize_flag, take_flag_val};
 use e2e_common::{
     announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_http1_response_from, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, scheduled_instant, ChildGuard,
     PeakProcMemSampler, SyncGate,
@@ -1334,6 +1334,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use crate::e2e_common::validate_http1_status_2xx;
+    use bench::JVal;
 
     #[test]
     fn e2e_cli_parsing_and_percentiles() {
