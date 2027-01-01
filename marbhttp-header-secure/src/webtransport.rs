@@ -11,7 +11,7 @@ use crate::{
     doc_err_enum, ensure,
     sfv::{self, BareItem, ListMember, SfvError},
     sink::{write_atomic, DynSinkRef},
-    uri::parse_authority_bytes,
+    uri::{default_port_for_scheme, parse_authority_bytes},
     ByteSink, SinkOverflow,
 };
 
@@ -158,20 +158,23 @@ pub fn decode_wt_protocol(header_value: &[u8]) -> Result<Vec<u8>, WtProtocolErro
 }
 
 /// Selects the first client-offered subprotocol in `offered_header` (`WT-Available-Protocols`) that appears in `supported`, preserving client preference order.
-#[cfg(feature = "alloc")]
 pub fn negotiate_wt_protocol<'a>(offered_header: &[u8], supported: &[&'a [u8]]) -> Result<Option<&'a [u8]>, WtProtocolError> {
     let mut selected: Option<&'a [u8]> = None;
-    let mut scratch = Vec::new();
     for_each_wt_protocol_raw(offered_header, |raw| {
-        let candidate: &[u8] = if raw.contains(&b'\\') {
-            scratch.clear();
-            sfv::unescape_string(raw, &mut scratch).map_err(WtProtocolError::from)?;
-            scratch.as_slice()
-        } else {
-            raw
-        };
-        if selected.is_none()
-            && let Some(&matched) = supported.iter().find(|&&cand| cand == candidate)
+        if raw.contains(&b'\\') {
+            if selected.is_none() {
+                for &cand in supported {
+                    if sfv::unescaped_string_eq(raw, cand).map_err(WtProtocolError::from)? {
+                        selected = Some(cand);
+                        break;
+                    }
+                }
+            } else {
+                // Still validate escape syntax for remaining entries.
+                let _ = sfv::unescaped_string_eq(raw, b"").map_err(WtProtocolError::from)?;
+            }
+        } else if selected.is_none()
+            && let Some(&matched) = supported.iter().find(|&&cand| cand == raw)
         {
             selected = Some(matched);
         }
@@ -202,17 +205,6 @@ pub const fn webtransport_response_headers() -> [(&'static [u8], &'static [u8]);
 #[inline]
 pub const fn webtransport_response_headers_with_protocol(protocol: &[u8]) -> [(&[u8], &[u8]); 2] {
     [(b":status", b"200"), (WT_PROTOCOL_HEADER, protocol)]
-}
-
-#[inline]
-fn default_port_for_scheme(scheme: &[u8]) -> Option<u16> {
-    if scheme.eq_ignore_ascii_case(b"https") {
-        Some(443)
-    } else if scheme.eq_ignore_ascii_case(b"http") {
-        Some(80)
-    } else {
-        None
-    }
 }
 
 /// Compares two normalized `(scheme, host, port)` origin tuples ASCII case-insensitively with default port normalization (`443`/`80`).

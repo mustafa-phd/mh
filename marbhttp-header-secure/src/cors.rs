@@ -169,14 +169,7 @@ fn write_comma_list<T>(items: impl IntoIterator<Item = T>, out: &mut dyn ByteSin
 impl<'a> Origin<'a> {
     #[inline]
     fn parse_tuple_trimmed(s: &'a [u8]) -> Result<Self, CorsError> {
-        let (scheme, auth) = if let Some(sl) = uri::fast_http_scheme_len(s) {
-            (&s[..sl], &s[sl + 3..])
-        } else {
-            let col = s.iter().position(|&b| b == b':').ok_or(CorsError::InvalidOrigin)?;
-            ensure!(s.get(col..col + 3) == Some(b"://") && uri::scheme_valid(&s[..col]), CorsError::InvalidOrigin);
-            (&s[..col], &s[col + 3..])
-        };
-        let parsed = uri::parse_authority_no_empty_port(auth).ok_or(CorsError::InvalidOrigin)?;
+        let (scheme, parsed, auth) = uri::parse_origin_tuple(s).ok_or(CorsError::InvalidOrigin)?;
         Ok(Self::Tuple { scheme, host: parsed.host_slice(auth), host_kind: parsed.kind(), port: parsed.port() })
     }
     #[inline]

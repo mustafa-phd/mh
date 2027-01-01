@@ -30,10 +30,10 @@
 //! ```
 
 use crate::{
-    altsvc::{AltSvcCache, OriginKey, OriginKeyRef},
+    altsvc::{cmp_ascii_lower, to_ascii_lower_box, AltSvcCache, CachedAltSvc, OriginKey, OriginKeyRef},
     doc_err_enum,
     origin::{OriginPayloadError, OriginPayloadIter},
-    uri::parse_authority_bytes,
+    uri::parse_origin_tuple,
 };
 use alloc::{
     boxed::Box,
@@ -43,22 +43,6 @@ use alloc::{
 };
 use core::borrow::Borrow;
 use core::cmp::Ordering;
-
-#[inline]
-fn to_ascii_lower_box(bytes: &[u8]) -> Box<[u8]> {
-    bytes.iter().map(u8::to_ascii_lowercase).collect()
-}
-
-#[inline]
-fn cmp_ascii_lower(a: &[u8], b: &[u8]) -> Ordering {
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    a.len().cmp(&b.len())
-}
 
 #[inline]
 fn cmp_opt_ascii_lower(a: Option<&[u8]>, b: Option<&[u8]>) -> Ordering {
@@ -578,7 +562,7 @@ struct MuxEntry<T> {
     idle_next: Option<MuxConnId>,
     in_idle_list: bool,
     origin_set_initialized: bool,
-    coalesced_origins: Vec<OriginKey>,
+    coalesced_origins: BTreeSet<OriginKey>,
 }
 
 impl<T> MuxEntry<T> {
@@ -607,13 +591,13 @@ struct OriginBucket<T> {
     pending_mux_dials: usize,
     dial_in_flight: bool,
     in_flight_dial_waiters: usize,
-    mux_ids: Vec<MuxConnId>,
+    mux_ids: BTreeSet<MuxConnId>,
 }
 
 impl<T> OriginBucket<T> {
     #[inline]
     fn new(key: SharedPoolKey) -> Self {
-        Self { key, idle: VecDeque::new(), active: 0, pending_mux_dials: 0, dial_in_flight: false, in_flight_dial_waiters: 0, mux_ids: Vec::new() }
+        Self { key, idle: VecDeque::new(), active: 0, pending_mux_dials: 0, dial_in_flight: false, in_flight_dial_waiters: 0, mux_ids: BTreeSet::new() }
     }
     #[inline]
     fn is_empty(&self) -> bool {
@@ -635,22 +619,12 @@ fn proto_preference_rank(preferred: &[&[u8]], alpn: Option<&[u8]>) -> Option<usi
 ///
 /// Non-`https` schemes are rejected per RFC 8336 §2.1.
 fn parse_ascii_origin(raw: &[u8]) -> Option<OriginKey> {
-    let sep = raw.windows(3).position(|w| w == b"://")?;
-    let scheme = &raw[..sep];
+    let (scheme, auth, rest) = parse_origin_tuple(raw)?;
     if !scheme.eq_ignore_ascii_case(b"https") {
         return None;
     }
-    let rest = &raw[sep + 3..];
-    if rest.is_empty() || rest.iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'@')) {
-        return None;
-    }
-    let auth = parse_authority_bytes(rest).ok()?;
-    let host = auth.host.get(rest)?;
-    if host.is_empty() {
-        return None;
-    }
-    let port = auth.port.unwrap_or(443);
-    Some(OriginKey::new(scheme, host, port))
+    let host = auth.host_slice(rest);
+    Some(OriginKey::new(scheme, host, auth.port().unwrap_or(443)))
 }
 
 /// Protocol-agnostic, sans-IO connection pool and lease manager supporting both exclusive HTTP/1.1
@@ -816,6 +790,19 @@ impl<T> ConnectionPool<T> {
         self.acquire_key_ref(key.as_ref_key(), now_secs)
     }
 
+    #[inline]
+    fn prune_bucket_if_empty(&mut self, key: &dyn PoolKeyLike) {
+        if self.buckets.get(key).is_some_and(OriginBucket::is_empty) {
+            self.buckets.remove(key);
+        }
+    }
+
+    #[inline]
+    fn insert_new_bucket(&mut self, owned: PoolKey) -> &mut OriginBucket<T> {
+        let shared = SharedPoolKey(Arc::new(owned));
+        self.buckets.entry(shared.clone()).or_insert_with(|| OriginBucket::new(shared))
+    }
+
     /// Zero-allocation-lookup variant of [`Self::acquire_key`] accepting a borrowed [`PoolKeyRef`].
     pub fn acquire_key_ref(&mut self, key: PoolKeyRef<'_>, now_secs: u64) -> Result<AcquireOutcome<T>, PoolError> {
         if self.draining {
@@ -843,10 +830,7 @@ impl<T> ConnectionPool<T> {
         if self.config.max_active_per_origin == 0 {
             return Err(PoolError::OriginLimitReached);
         }
-        let shared = SharedPoolKey(Arc::new(key.to_owned_key()));
-        let mut bucket = OriginBucket::new(shared.clone());
-        bucket.active = 1;
-        self.buckets.insert(shared, bucket);
+        self.insert_new_bucket(key.to_owned_key()).active = 1;
         self.total_active += 1;
         Ok(AcquireOutcome::NeedNew)
     }
@@ -877,9 +861,7 @@ impl<T> ConnectionPool<T> {
                 self.total_active = self.total_active.saturating_sub(1);
             }
             if !can_pool {
-                if bucket.is_empty() {
-                    self.buckets.remove(&key as &dyn PoolKeyLike);
-                }
+                self.prune_bucket_if_empty(&key as &dyn PoolKeyLike);
                 return Some(conn);
             }
             Self::evict_expired_in_bucket(bucket, &mut self.idle_index, self.config.idle_timeout_secs, now_secs, &mut self.total_idle);
@@ -889,15 +871,6 @@ impl<T> ConnectionPool<T> {
                 self.idle_index.remove(&(old.idle_since, old.seq));
                 self.total_idle = self.total_idle.saturating_sub(1);
                 evicted = Some(old.conn);
-            }
-            if self.total_idle < self.config.max_total_idle {
-                let seq = self.next_seq;
-                self.next_seq = self.next_seq.wrapping_add(1);
-                let shared_key = bucket.key.clone();
-                bucket.idle.push_back(IdleEntry { conn, idle_since: now_secs, seq });
-                self.idle_index.insert((now_secs, seq), shared_key);
-                self.total_idle += 1;
-                return evicted;
             }
         } else if !can_pool {
             return Some(conn);
@@ -915,11 +888,9 @@ impl<T> ConnectionPool<T> {
             bucket.idle.push_back(entry);
             bucket.key.clone()
         } else {
-            let shared = SharedPoolKey(Arc::new(key.to_owned_key()));
-            let mut bucket = OriginBucket::new(shared.clone());
+            let bucket = self.insert_new_bucket(key.to_owned_key());
             bucket.idle.push_back(entry);
-            self.buckets.insert(shared.clone(), bucket);
-            shared
+            bucket.key.clone()
         };
         self.idle_index.insert((now_secs, seq), shared_key);
         self.total_idle += 1;
@@ -941,17 +912,13 @@ impl<T> ConnectionPool<T> {
 
     /// Zero-allocation variant of [`Self::discard_key`] accepting a borrowed [`PoolKeyRef`].
     pub fn discard_key_ref(&mut self, key: PoolKeyRef<'_>) {
-        let mut remove_empty = false;
-        if let Some(bucket) = self.buckets.get_mut(&key as &dyn PoolKeyLike) {
-            if bucket.active > 0 {
-                bucket.active -= 1;
-                self.total_active = self.total_active.saturating_sub(1);
-            }
-            remove_empty = bucket.is_empty();
+        if let Some(bucket) = self.buckets.get_mut(&key as &dyn PoolKeyLike)
+            && bucket.active > 0
+        {
+            bucket.active -= 1;
+            self.total_active = self.total_active.saturating_sub(1);
         }
-        if remove_empty {
-            self.buckets.remove(&key as &dyn PoolKeyLike);
-        }
+        self.prune_bucket_if_empty(&key as &dyn PoolKeyLike);
     }
 
     /// Evicts up to `max_evictions` expired idle exclusive connections at `now_secs` in O(k log M) time,
@@ -1019,18 +986,14 @@ impl<T> ConnectionPool<T> {
     /// Zero-allocation-lookup variant of [`Self::clear_key`] accepting a borrowed [`PoolKeyRef`].
     pub fn clear_key_ref(&mut self, key: PoolKeyRef<'_>) -> Vec<T> {
         let mut out = Vec::new();
-        let mut remove_empty = false;
         if let Some(bucket) = self.buckets.get_mut(&key as &dyn PoolKeyLike) {
             while let Some(entry) = bucket.idle.pop_front() {
                 self.idle_index.remove(&(entry.idle_since, entry.seq));
                 self.total_idle = self.total_idle.saturating_sub(1);
                 out.push(entry.conn);
             }
-            remove_empty = bucket.is_empty();
         }
-        if remove_empty {
-            self.buckets.remove(&key as &dyn PoolKeyLike);
-        }
+        self.prune_bucket_if_empty(&key as &dyn PoolKeyLike);
         out
     }
 
@@ -1128,11 +1091,9 @@ impl<T> ConnectionPool<T> {
         if self.config.max_active_per_origin == 0 || self.config.max_total_mux == 0 {
             return Err(PoolError::OriginLimitReached);
         }
-        let shared = SharedPoolKey(Arc::new(key.to_owned_key()));
-        let mut bucket = OriginBucket::new(shared.clone());
+        let bucket = self.insert_new_bucket(key.to_owned_key());
         bucket.dial_in_flight = true;
         bucket.pending_mux_dials = 1;
-        self.buckets.insert(shared, bucket);
         self.total_pending_mux_dials += 1;
         Ok(DialOutcome::StartDial)
     }
@@ -1183,25 +1144,25 @@ impl<T> ConnectionPool<T> {
         }
     }
 
-    fn select_mux_in_bucket(&self, key: &PoolKey) -> Option<MuxConnId> {
-        let bucket = self.buckets.get(&key.as_ref_key() as &dyn PoolKeyLike)?;
+    fn pick_least_loaded_mux(&self, ids: &BTreeSet<MuxConnId>, origin: &OriginKey, mut filter: impl FnMut(&MuxEntry<T>) -> bool) -> Option<MuxConnId> {
         let mut best: Option<(MuxConnId, usize)> = None;
-        for &id in &bucket.mux_ids {
+        for &id in ids {
             if let Some(entry) = self.mux_conns.get(&id)
                 && entry.state == MuxConnState::Active
                 && entry.active_streams < entry.max_streams
-                && entry.is_authoritative_for(key.origin())
+                && entry.is_authoritative_for(origin)
+                && filter(entry)
+                && best.is_none_or(|(_, load)| entry.active_streams < load)
             {
-                let pick = match best {
-                    None => true,
-                    Some((_, best_load)) => entry.active_streams < best_load,
-                };
-                if pick {
-                    best = Some((id, entry.active_streams));
-                }
+                best = Some((id, entry.active_streams));
             }
         }
         best.map(|(id, _)| id)
+    }
+
+    fn select_mux_in_bucket(&self, key: &PoolKey) -> Option<MuxConnId> {
+        let bucket = self.buckets.get(&key.as_ref_key() as &dyn PoolKeyLike)?;
+        self.pick_least_loaded_mux(&bucket.mux_ids, key.origin(), |_| true)
     }
 
     /// Finds an existing non-draining HTTPS multiplexed connection with available stream capacity that
@@ -1213,34 +1174,12 @@ impl<T> ConnectionPool<T> {
             return None;
         }
         let candidates = self.coalesce_index.get(key.origin())?;
-        let mut best: Option<(MuxConnId, usize)> = None;
-        for &id in candidates {
-            let Some(entry) = self.mux_conns.get(&id) else {
-                continue;
-            };
-            if entry.key.0.origin().scheme() != key.origin().scheme() {
-                continue;
-            }
-            if entry.state != MuxConnState::Active || entry.active_streams >= entry.max_streams || !entry.is_authoritative_for(key.origin()) {
-                continue;
-            }
-            if entry.key.0.tls_context_id != key.tls_context_id || entry.key.0.proxy != key.proxy {
-                continue;
-            }
-            if let Some(req_alpn) = key.alpn()
-                && entry.key.0.alpn() != Some(req_alpn)
-            {
-                continue;
-            }
-            let pick = match best {
-                None => true,
-                Some((_, best_load)) => entry.active_streams < best_load,
-            };
-            if pick {
-                best = Some((id, entry.active_streams));
-            }
-        }
-        best.map(|(id, _)| id)
+        self.pick_least_loaded_mux(candidates, key.origin(), |entry| {
+            entry.key.0.origin().scheme() == key.origin().scheme()
+                && entry.key.0.tls_context_id == key.tls_context_id
+                && entry.key.0.proxy == key.proxy
+                && key.alpn().is_none_or(|req_alpn| entry.key.0.alpn() == Some(req_alpn))
+        })
     }
 
     fn checkout_mux_stream_by_id(&mut self, id: MuxConnId, now_secs: u64) -> Option<(usize, usize)> {
@@ -1271,10 +1210,7 @@ impl<T> ConnectionPool<T> {
             }
             bucket.pending_mux_dials += 1;
         } else {
-            let shared = SharedPoolKey(Arc::new(key.clone()));
-            let mut bucket = OriginBucket::new(shared.clone());
-            bucket.pending_mux_dials = 1;
-            self.buckets.insert(shared, bucket);
+            self.insert_new_bucket(key.clone()).pending_mux_dials = 1;
         }
         self.total_pending_mux_dials += 1;
         Ok(())
@@ -1341,14 +1277,12 @@ impl<T> ConnectionPool<T> {
                 bucket.pending_mux_dials -= 1;
                 self.total_pending_mux_dials = self.total_pending_mux_dials.saturating_sub(1);
             }
-            bucket.mux_ids.push(id);
+            bucket.mux_ids.insert(id);
             bucket.key.clone()
         } else {
-            let shared = SharedPoolKey(Arc::new(key.clone()));
-            let mut bucket = OriginBucket::new(shared.clone());
-            bucket.mux_ids.push(id);
-            self.buckets.insert(shared.clone(), bucket);
-            shared
+            let bucket = self.insert_new_bucket(key.clone());
+            bucket.mux_ids.insert(id);
+            bucket.key.clone()
         };
         let entry = MuxEntry {
             key: shared_key,
@@ -1361,7 +1295,7 @@ impl<T> ConnectionPool<T> {
             idle_next: None,
             in_idle_list: false,
             origin_set_initialized: false,
-            coalesced_origins: Vec::new(),
+            coalesced_origins: BTreeSet::new(),
         };
         self.mux_conns.insert(id, entry);
         self.total_active_streams = self.total_active_streams.saturating_add(initial_streams);
@@ -1373,17 +1307,13 @@ impl<T> ConnectionPool<T> {
 
     /// Discards a reserved pending multiplexed dial slot for `key` when establishing a new H2/H3 connection fails.
     pub fn discard_mux_dial(&mut self, key: &PoolKey) {
-        let mut remove_empty = false;
-        if let Some(bucket) = self.buckets.get_mut(&key.as_ref_key() as &dyn PoolKeyLike) {
-            if bucket.pending_mux_dials > 0 {
-                bucket.pending_mux_dials -= 1;
-                self.total_pending_mux_dials = self.total_pending_mux_dials.saturating_sub(1);
-            }
-            remove_empty = bucket.is_empty();
+        if let Some(bucket) = self.buckets.get_mut(&key.as_ref_key() as &dyn PoolKeyLike)
+            && bucket.pending_mux_dials > 0
+        {
+            bucket.pending_mux_dials -= 1;
+            self.total_pending_mux_dials = self.total_pending_mux_dials.saturating_sub(1);
         }
-        if remove_empty {
-            self.buckets.remove(&key.as_ref_key() as &dyn PoolKeyLike);
-        }
+        self.prune_bucket_if_empty(&key.as_ref_key() as &dyn PoolKeyLike);
     }
 
     /// Returns a shared reference to the multiplexed connection handle `id`, if present.
@@ -1505,14 +1435,10 @@ impl<T> ConnectionPool<T> {
                 self.coalesce_index.remove(origin);
             }
         }
-        let mut remove_bucket = false;
         if let Some(bucket) = self.buckets.get_mut(&entry.key) {
-            bucket.mux_ids.retain(|&mid| mid != id);
-            remove_bucket = bucket.is_empty();
+            bucket.mux_ids.remove(&id);
         }
-        if remove_bucket {
-            self.buckets.remove(&entry.key);
-        }
+        self.prune_bucket_if_empty(&entry.key as &dyn PoolKeyLike);
         Some(entry.conn)
     }
 
@@ -1533,11 +1459,7 @@ impl<T> ConnectionPool<T> {
             return false;
         }
         for origin in origins {
-            if origin.scheme() != b"https" {
-                continue;
-            }
-            if !entry.coalesced_origins.contains(origin) {
-                entry.coalesced_origins.push(origin.clone());
+            if origin.scheme() == b"https" && entry.coalesced_origins.insert(origin.clone()) {
                 self.coalesce_index.entry(origin.clone()).or_default().insert(id);
             }
         }
@@ -1566,8 +1488,7 @@ impl<T> ConnectionPool<T> {
         }
         let mut parsed = Vec::new();
         for item in OriginPayloadIter::new(origin_frame_payload) {
-            let raw = item?;
-            if let Some(origin) = parse_ascii_origin(raw) {
+            if let Some(origin) = parse_ascii_origin(item?) {
                 parsed.push(origin);
             }
         }
@@ -1577,8 +1498,7 @@ impl<T> ConnectionPool<T> {
         entry.origin_set_initialized = true;
         let mut added = 0usize;
         for origin in parsed {
-            if !entry.coalesced_origins.contains(&origin) {
-                entry.coalesced_origins.push(origin.clone());
+            if entry.coalesced_origins.insert(origin.clone()) {
                 self.coalesce_index.entry(origin).or_default().insert(id);
                 added += 1;
             }
@@ -1586,12 +1506,18 @@ impl<T> ConnectionPool<T> {
         Ok(added)
     }
 
-    fn build_alt_pool_key(base_key: &PoolKey, eff_host: &[u8], port: u16, protocol_id: &[u8]) -> PoolKey {
-        let mut alt_key = PoolKey::new(base_key.origin().scheme(), eff_host, port).with_sni(base_key.effective_sni()).with_alpn(protocol_id).with_tls_context_id(base_key.tls_context_id());
+    fn try_acquire_alt_svc(&mut self, base_key: &PoolKey, alt: &CachedAltSvc, now_secs: u64) -> Result<Option<AltSvcPoolDecision>, PoolError> {
+        let eff_host = alt.effective_host(base_key.origin().host());
+        let mut alt_key = PoolKey::new(base_key.origin().scheme(), eff_host, alt.port).with_sni(base_key.effective_sni()).with_alpn(&alt.protocol_id).with_tls_context_id(base_key.tls_context_id());
         if let Some(proxy) = base_key.proxy() {
             alt_key = alt_key.with_proxy(proxy);
         }
-        alt_key
+        match self.acquire_mux_stream(&alt_key, now_secs) {
+            Ok(MuxAcquireOutcome::Reused { id, active_streams, max_streams }) => Ok(Some(AltSvcPoolDecision::AltSvcReused { id, target_key: alt_key, active_streams, max_streams })),
+            Ok(MuxAcquireOutcome::NeedNew) => Ok(Some(AltSvcPoolDecision::AltSvcNeedNew { target_key: alt_key })),
+            Err(PoolError::OriginLimitReached) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Selects and acquires a multiplexed stream slot for `base_key` using integrated
@@ -1628,17 +1554,8 @@ impl<T> ConnectionPool<T> {
             };
             if should_upgrade {
                 alt_attempted = true;
-                let eff_host = alt.effective_host(base_key.origin().host());
-                let alt_key = Self::build_alt_pool_key(base_key, eff_host, alt.port, &alt.protocol_id);
-                match self.acquire_mux_stream(&alt_key, now_secs) {
-                    Ok(MuxAcquireOutcome::Reused { id, active_streams, max_streams }) => {
-                        return Ok(AltSvcPoolDecision::AltSvcReused { id, target_key: alt_key, active_streams, max_streams });
-                    }
-                    Ok(MuxAcquireOutcome::NeedNew) => {
-                        return Ok(AltSvcPoolDecision::AltSvcNeedNew { target_key: alt_key });
-                    }
-                    Err(PoolError::OriginLimitReached) => {}
-                    Err(e) => return Err(e),
+                if let Some(dec) = self.try_acquire_alt_svc(base_key, alt, now_secs)? {
+                    return Ok(dec);
                 }
             }
         }
@@ -1654,19 +1571,11 @@ impl<T> ConnectionPool<T> {
             let via_key = self.mux_conns.get(&id).map_or_else(|| base_key.clone(), |e| (*e.key.0).clone());
             return Ok(AltSvcPoolDecision::Coalesced { id, via_key, active_streams, max_streams });
         }
-        if !alt_attempted && let Some(alt) = best_alt {
-            let eff_host = alt.effective_host(base_key.origin().host());
-            let alt_key = Self::build_alt_pool_key(base_key, eff_host, alt.port, &alt.protocol_id);
-            match self.acquire_mux_stream(&alt_key, now_secs) {
-                Ok(MuxAcquireOutcome::Reused { id, active_streams, max_streams }) => {
-                    return Ok(AltSvcPoolDecision::AltSvcReused { id, target_key: alt_key, active_streams, max_streams });
-                }
-                Ok(MuxAcquireOutcome::NeedNew) => {
-                    return Ok(AltSvcPoolDecision::AltSvcNeedNew { target_key: alt_key });
-                }
-                Err(PoolError::OriginLimitReached) => {}
-                Err(e) => return Err(e),
-            }
+        if !alt_attempted
+            && let Some(alt) = best_alt
+            && let Some(dec) = self.try_acquire_alt_svc(base_key, alt, now_secs)?
+        {
+            return Ok(dec);
         }
         self.reserve_mux_dial(base_key)?;
         Ok(AltSvcPoolDecision::OriginNeedNew { target_key: base_key.clone() })

@@ -1,5 +1,4 @@
-use crate::common as no_claim;
-use no_claim::NoClaimSink;
+use crate::common::NoClaimSink;
 
 use marbhttp_header_secure::{
     auth::{encode_basic, encode_bearer, encode_challenge_token68, AuthScheme},

@@ -768,8 +768,8 @@ impl<const N: usize> ByteSink for StageSink<'_, N> {
         self.inner.is_unbounded()
     }
 }
-#[inline]
-pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, S: ByteSink + ?Sized, E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut S, safe_table: &[u8; 256], safe_mask: u8, ctl_err: E) -> Result<(), E> {
+#[inline(never)]
+pub(crate) fn write_percent_encoded_from<const REJECT_CTL: bool, E: From<SinkOverflow>>(input: &[u8], start: usize, out: &mut dyn ByteSink, safe_table: &[u8; 256], safe_mask: u8, ctl_err: E) -> Result<(), E> {
     let (len, mut run, mut i) = (input.len(), 0usize, start);
     let mut enc_buf = [0u8; 48];
     while i < len {
