@@ -19,7 +19,7 @@
 //!   `dec_range_u64`, `dec_range_spec_inline`, and `uninit_headers_from_raw`)
 
 use super::{
-    assume_init_slice, assume_init_slice_mut, avx512_ctl_tail_mask, dec_range_spec_inline, dec_range_u64, extract_value_span, has_folded_line, merge_range_pair, range_pair_shift, range_tail_shift, shift_range_tail,
+    assume_init_slice, assume_init_slice_mut, avx512_ctl_tail_mask, dec_range_spec_inline, dec_range_u64, extract_value_span, has_folded_line_simd, merge_range_pair, range_pair_shift, range_tail_shift, shift_range_tail,
     simd_block_window, slice_as_uninit_mut, trim_ows_fast, uninit_headers_from_raw, write_header_at, MAX_TOTAL,
 };
 #[cfg(target_arch = "x86_64")]
@@ -888,19 +888,20 @@ fn kani_direct_write_header_and_assume_init_bounds() {
         i += 1;
     }
     // SAFETY: `storage[..n]` was initialized in the loop above.
-    let init_mut = unsafe { assume_init_slice_mut(&mut storage[..n]) };
+    let init_mut = unsafe { assume_init_slice_mut(&mut storage[..n], n) };
     assert_eq!(init_mut.len(), n);
     assert_eq!(init_mut[0].name.off, 0);
     assert_eq!(init_mut[0].name.len, 2);
     let as_uninit = slice_as_uninit_mut(init_mut);
     assert_eq!(as_uninit.len(), n);
     // SAFETY: `as_uninit` aliases initialized `init_mut`.
-    let init_ref = unsafe { assume_init_slice(as_uninit) };
+    let init_ref = unsafe { assume_init_slice(as_uninit, as_uninit.len()) };
     assert_eq!(init_ref.len(), n);
 }
 
 /// Directly verifies `trim_ows_fast` pointer bounds and OWS trimming postconditions.
 #[kani::proof]
+#[kani::unwind(25)]
 fn kani_direct_trim_ows_fast_bounds() {
     let buf: [u8; 24] = kani::any();
     let cp: usize = kani::any();
@@ -912,27 +913,31 @@ fn kani_direct_trim_ows_fast_bounds() {
     assert!(cp + 1 <= vs && vs <= ve && ve <= at);
 }
 
-/// Directly verifies `has_folded_line` bounds and equivalence to byte-by-byte `\n ` / `\n\t` detection.
+/// Directly verifies `has_folded_line_simd` bounds and equivalence to byte-by-byte leading-OWS and `\n ` / `\n\t` detection.
 #[kani::proof]
+#[kani::unwind(21)]
 fn kani_direct_has_folded_line_bounds() {
     let buf: [u8; 20] = kani::any();
     let head_end: usize = kani::any();
     kani::assume(head_end <= buf.len());
-    let got = has_folded_line(&buf, head_end);
-    let mut expected = false;
-    let mut i = 0usize;
-    while i + 1 < head_end {
-        if buf[i] == b'\n' && (buf[i + 1] == b' ' || buf[i + 1] == b'\t') {
-            expected = true;
-            break;
+    let got = has_folded_line_simd(&buf, 0, head_end);
+    let mut expected = head_end > 0 && (buf[0] == b' ' || buf[0] == b'\t');
+    if !expected {
+        let mut i = 0usize;
+        while i + 1 < head_end {
+            if buf[i] == b'\n' && (buf[i + 1] == b' ' || buf[i + 1] == b'\t') {
+                expected = true;
+                break;
+            }
+            i += 1;
         }
-        i += 1;
     }
     assert_eq!(got, expected);
 }
 
 /// Directly verifies `extract_value_span` bounds and OWS trimming invariants.
 #[kani::proof]
+#[kani::unwind(25)]
 fn kani_direct_extract_value_span_bounds() {
     let buf: [u8; 24] = kani::any();
     let he: usize = kani::any();
