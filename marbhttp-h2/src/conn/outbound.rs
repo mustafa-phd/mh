@@ -1,6 +1,6 @@
 //! Outbound HTTP/2 frame encoding, transactional HPACK emission, Server Push (`PUSH_PROMISE`), flow-control window deduction, and RFC 9297 capsule emission.
 
-use super::{is_builtin_frame_type, H2Connection, H2PaddingPolicy, H2Role, StreamState, FLAG_METHOD_MASK, F_HAS_REM_MAX_HDR_LIST, GOAWAY_NONE};
+use super::{is_builtin_frame_type, H2Connection, H2PaddingPolicy, H2Role, StreamState, F_HAS_REM_MAX_HDR_LIST, GOAWAY_NONE};
 use crate::{
     error::{ErrorCode, H2Error},
     frame::{encode_data_segments, encode_frame, write_client_preface, Capsule, Frame, FrameFlags, FrameHeader, FrameSegments, FrameType, StreamPriority, FRAME_HEADER_LEN, MAX_WINDOW_SIZE, STREAM_ID_MASK},
@@ -15,7 +15,11 @@ use marbhttp_header_secure::{
     ByteSink,
 };
 
-macro_rules! h2_encode_aliases { ($($alias:ident($($arg:ident : $ty:ty),*) -> $target:ident, $doc:literal;)*) => { $(#[doc = $doc] #[inline] pub fn $alias(&mut self, $($arg: $ty,)* out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { self.$target($($arg,)* out) })* }; }
+macro_rules! h2_encode_aliases {
+    ($($alias:ident($($arg:ident : $ty:ty),*) -> $target:ident, $doc:literal;)*) => {
+        $(#[doc = $doc] #[inline] pub fn $alias(&mut self, $($arg: $ty,)* out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { self.$target($($arg,)* out) })*
+    };
+}
 
 #[derive(Clone, Copy)]
 enum OutboundPrecond {
@@ -32,63 +36,44 @@ impl H2Connection {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         write_client_preface(out)
     }
-
     /// Encodes a client request (`HEADERS` + `CONTINUATION`) into `out`, returning the allocated odd stream ID.
     #[inline(always)]
     pub fn send_request(&mut self, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         self.send_request_inner(end_stream, &mut as_dyn_sink(out), OutboundHeaders::Pairs(headers))
     }
-
     /// Encodes a client request from a [`marbhttp_header_secure::RequestHead`] into `out`, returning the allocated odd stream ID.
-    #[inline(always)]
     pub fn send_request_head(&mut self, head: &marbhttp_header_secure::RequestHead, scheme: &[u8], authority: Option<&[u8]>, end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
-        self.send_request_head_dyn(head, scheme, authority, end_stream, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_request_head_dyn(&mut self, head: &marbhttp_header_secure::RequestHead, scheme: &[u8], authority: Option<&[u8]>, end_stream: bool, out: &mut dyn ByteSink) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         let pre: RequestHeadPrefix<'_> = build_request_head_prefix(head, scheme, authority, false);
-        self.send_request_inner(end_stream, out, OutboundHeaders::Head { prefix: pre.as_slice(), headers: head.headers(), skip_host: pre.skip_host, skip_protocol: pre.skip_protocol })
+        self.send_request_inner(end_stream, &mut as_dyn_sink(out), OutboundHeaders::Head { prefix: pre.as_slice(), headers: head.headers(), skip_host: pre.skip_host, skip_protocol: pre.skip_protocol })
     }
-
     /// Encodes an RFC 8441 Extended `CONNECT` client request from explicit pseudo-headers and a [`marbhttp_header_secure::HeaderMap`] into `out`, returning the allocated odd stream ID.
-    #[inline(always)]
     pub fn send_extended_connect_head(
         &mut self, protocol: &[u8], (scheme, authority, path): (&[u8], &[u8], &[u8]), headers: &marbhttp_header_secure::HeaderMap, end_stream: bool, out: &mut (impl ByteSink + ?Sized),
     ) -> Result<u32, H2Error> {
-        self.send_extended_connect_head_dyn(protocol, (scheme, authority, path), headers, end_stream, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_extended_connect_head_dyn(
-        &mut self, protocol: &[u8], (scheme, authority, path): (&[u8], &[u8], &[u8]), headers: &marbhttp_header_secure::HeaderMap, end_stream: bool, out: &mut dyn ByteSink,
-    ) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         let pre = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", protocol), (b":scheme", scheme), (b":authority", authority), (b":path", path)];
-        self.send_request_inner(end_stream, out, OutboundHeaders::Head { prefix: &pre, headers, skip_host: true, skip_protocol: false })
+        self.send_request_inner(end_stream, &mut as_dyn_sink(out), OutboundHeaders::Head { prefix: &pre, headers, skip_host: true, skip_protocol: false })
     }
-
     /// Encodes a client request with per-header [`IndexingMode`] control into `out`.
     #[inline(always)]
     pub fn send_request_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         self.send_request_inner(end_stream, &mut as_dyn_sink(out), OutboundHeaders::Modes(headers))
     }
-
-    /// Encodes an RFC 9113 §8.4 `PUSH_PROMISE` (+ `CONTINUATION` if needed) associated with active client stream `stream_id`, returning the allocated even promised stream ID (server role only, requires `enable_push` locally and from peer).
+    /// Encodes an RFC 9113 §8.4 `PUSH_PROMISE` (+ `CONTINUATION`) on active client stream `stream_id`, returning the promised even stream ID (server only, requires `enable_push` on both sides).
     #[inline(always)]
     pub fn send_push_promise(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Server && self.config.enable_push && self.peer_enable_push(), H2Error::ProtocolError);
         self.send_push_promise_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Pairs(headers))
     }
-
     /// Encodes an RFC 9113 §8.4 `PUSH_PROMISE` with per-header [`IndexingMode`] control into `out`, returning the allocated even promised stream ID.
     #[inline(always)]
     pub fn send_push_promise_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Server && self.config.enable_push && self.peer_enable_push(), H2Error::ProtocolError);
         self.send_push_promise_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Modes(headers))
     }
-
     #[inline]
     fn open_reserved_local_slot(&mut self, slot: u32) {
         let (remote_iws, local_iws) = (self.remote_initial_window_size, self.active_initial_window_size());
@@ -101,7 +86,6 @@ impl H2Connection {
         self.cold_mut().local_open_streams += 1;
         self.queues.on_reserved_local_opened_slot(&mut self.streams, slot);
     }
-
     fn send_informational_response_inner(&mut self, stream_id: u32, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
         let (_, _, w) = self.validate_and_write_headers(stream_id, false, H2OutboundKind::Response { informational: true, is_connect: false }, headers, OutboundPrecond::InfoResponse { stream_id }, out)?;
         if let Some(slot) = self.streams.slot_of(stream_id)
@@ -111,33 +95,25 @@ impl H2Connection {
         }
         Ok(w)
     }
-
     /// Encodes a server `1xx` informational response into `out`.
     #[inline(always)]
     pub fn send_informational_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         self.send_informational_response_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Pairs(headers))
     }
-
     /// Encodes a server final response (`HEADERS` + `CONTINUATION`) into `out`.
     #[inline(always)]
     pub fn send_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         self.send_response_inner(stream_id, end_stream, &mut as_dyn_sink(out), OutboundHeaders::Pairs(headers))
     }
-
     /// Encodes an RFC 8470 §5.2 `425 Too Early` final response (`:status: 425`, `content-length: 0`, `END_STREAM`) into `out`.
     #[inline(always)]
     pub fn send_too_early(&mut self, stream_id: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_response(stream_id, &marbhttp_header_secure::early_data::TOO_EARLY_H2_H3_HEADERS, true, out)
     }
     /// Encodes a server response from a [`marbhttp_header_secure::ResponseHead`] into `out`.
-    #[inline(always)]
     pub fn send_response_head(&mut self, stream_id: u32, head: &marbhttp_header_secure::ResponseHead, end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_response_head_dyn(stream_id, head, end_stream, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_response_head_dyn(&mut self, stream_id: u32, head: &marbhttp_header_secure::ResponseHead, end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         let st = head.status();
         let sb = format_status_bytes(st);
@@ -145,19 +121,17 @@ impl H2Connection {
         let hdrs = OutboundHeaders::Head { prefix: &pre, headers: head.headers(), skip_host: false, skip_protocol: false };
         if st < 200 {
             ensure!(!end_stream, H2Error::ProtocolError);
-            self.send_informational_response_inner(stream_id, out, hdrs)
+            self.send_informational_response_inner(stream_id, &mut as_dyn_sink(out), hdrs)
         } else {
-            self.send_response_inner(stream_id, end_stream, out, hdrs)
+            self.send_response_inner(stream_id, end_stream, &mut as_dyn_sink(out), hdrs)
         }
     }
-
     /// Encodes a server final response with per-header [`IndexingMode`] control into `out`.
     #[inline(always)]
     pub fn send_response_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         self.send_response_inner(stream_id, end_stream, &mut as_dyn_sink(out), OutboundHeaders::Modes(headers))
     }
-
     /// Encodes trailing `HEADERS` (`END_STREAM`) into `out`.
     #[inline(always)]
     pub fn send_trailers(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
@@ -168,8 +142,7 @@ impl H2Connection {
     pub fn send_trailers_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_trailers_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Modes(headers))
     }
-
-    /// Encodes trailing `HEADERS` (`END_STREAM`) from a typed [`marbhttp_header_secure::HeaderMap`] into `out`, normalizing mixed-case header names to lowercase and preserving sensitive entries as HPACK never-indexed (`0x10`) literals while enforcing RFC 9113 trailer prohibitions.
+    /// Encodes trailing `HEADERS` (`END_STREAM`) from a [`marbhttp_header_secure::HeaderMap`] into `out`, lowercasing names, keeping sensitive entries never-indexed (`0x10`), and enforcing RFC 9113 trailer rules.
     ///
     /// ```
     /// use marbhttp_h2::{H2Config, H2Connection, H2Event, HeaderMap};
@@ -194,12 +167,10 @@ impl H2Connection {
     pub fn send_trailers_map(&mut self, stream_id: u32, headers: &marbhttp_header_secure::HeaderMap, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_trailers_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Head { prefix: &[], headers, skip_host: false, skip_protocol: false })
     }
-
     /// Encodes a `PING` or `PING ACK` frame into `out`.
     pub fn send_ping(&mut self, opaque_data: [u8; 8], ack: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         encode_frame(&Frame::Ping { ack, opaque_data }, out)
     }
-
     #[inline]
     pub(crate) fn apply_recv_window_inc(&mut self, stream_id: u32, increment: u32) {
         if stream_id == 0 {
@@ -235,7 +206,6 @@ impl H2Connection {
             }
         }
     }
-
     #[inline]
     pub(crate) fn validate_recv_window_inc(&mut self, stream_id: u32, increment: u32) -> Result<(), H2Error> {
         ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow);
@@ -255,33 +225,21 @@ impl H2Connection {
         };
         crate::lifecycle::validate_window_inc(cur, increment)
     }
-
     /// Transactionally replenishes the connection or stream receive window and encodes `WINDOW_UPDATE` into `out`.
-    #[inline(always)]
     pub fn send_window_update(&mut self, stream_id: u32, increment: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_window_update_dyn(stream_id, increment, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_window_update_dyn(&mut self, stream_id: u32, increment: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         self.validate_recv_window_inc(stream_id, increment)?;
         let w = encode_frame(&Frame::WindowUpdate { stream_id, increment }, out)?;
         self.apply_recv_window_inc(stream_id, increment);
         Ok(w)
     }
     /// Resets `stream_id`, records it in the local-reset grace window, and encodes `RST_STREAM` into `out`.
-    #[inline(always)]
     pub fn send_rst_stream(&mut self, stream_id: u32, error_code: ErrorCode, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_rst_stream_dyn(stream_id, error_code, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_rst_stream_dyn(&mut self, stream_id: u32, error_code: ErrorCode, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(stream_id != 0 && self.is_known_stream(stream_id), H2Error::ProtocolError);
         let w = encode_frame(&Frame::RstStream { stream_id, error_code }, out)?;
         self.remove_stream(stream_id);
         self.record_reset(stream_id, true);
         Ok(w)
     }
-
     /// Records `last_stream_id` and encodes a `GOAWAY` frame into `out`.
     #[inline(always)]
     pub fn send_goaway(&mut self, last_stream_id: u32, error_code: ErrorCode, debug_data: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
@@ -302,7 +260,6 @@ impl H2Connection {
             }
         }
     }
-
     #[inline(never)]
     pub(crate) fn send_goaway_dyn(&mut self, last_stream_id: u32, error_code: ErrorCode, debug_data: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(last_stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
@@ -315,33 +272,24 @@ impl H2Connection {
         }
         Ok(w)
     }
-
     /// Encodes an RFC 9218 `PRIORITY_UPDATE` frame (`0x10`) for a request stream into `out` (client role only).
     #[inline(always)]
     pub fn send_priority_update(&mut self, prioritized_element_id: u32, priority_field_value: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_priority_update_dyn(false, prioritized_element_id, priority_field_value, &mut as_dyn_sink(out))
     }
-
     /// Encodes an RFC 9218 `PRIORITY_UPDATE` frame (`0x11`) for a pushed stream into `out` (client role only).
     #[inline(always)]
     pub fn send_push_priority_update(&mut self, push_id: u32, priority_field_value: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_priority_update_dyn(true, push_id, priority_field_value, &mut as_dyn_sink(out))
     }
-
     #[inline(never)]
     fn send_priority_update_dyn(&mut self, push: bool, prioritized_element_id: u32, priority_field_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         ensure!(4usize.saturating_add(priority_field_value.len()) <= self.effective_max_send_frame_size() as usize, H2Error::FrameSizeError);
         encode_frame(&Frame::PriorityUpdate { push, prioritized_element_id, priority_field_value }, out)
     }
-
     /// Encodes an RFC 7838 `ALTSVC` frame (`0x0a`) into `out` (server role only).
-    #[inline(always)]
     pub fn send_altsvc(&mut self, stream_id: u32, origin: &[u8], field_value: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_altsvc_dyn(stream_id, origin, field_value, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_altsvc_dyn(&mut self, stream_id: u32, origin: &[u8], field_value: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
         ensure!((stream_id == 0) != origin.is_empty(), H2Error::ProtocolError);
@@ -351,21 +299,15 @@ impl H2Connection {
         );
         encode_frame(&Frame::AltSvc { stream_id, origin, field_value }, out)
     }
-
     /// Encodes an RFC 8336 `ORIGIN` frame (`0x0c`) into `out` (server role only).
-    #[inline(always)]
     pub fn send_origin(&mut self, origins: &[&[u8]], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_origin_dyn(origins, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_origin_dyn(&mut self, origins: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         let plen = marbhttp_header_secure::origin::payload_len(origins).map_err(|_| H2Error::FrameSizeError)?;
         ensure!(plen <= self.effective_max_send_frame_size() as usize, H2Error::FrameSizeError);
         out.reserve(FRAME_HEADER_LEN + plen);
         let mut hdr = [0u8; FRAME_HEADER_LEN];
         FrameHeader { length: plen as u32, frame_type: FrameType::Origin, flags: 0, stream_id: 0 }.encode(&mut hdr)?;
-        write_atomic(out, |out| -> Result<(), H2Error> {
+        write_atomic(&mut as_dyn_sink(out), |out| -> Result<(), H2Error> {
             out.try_extend_from_slice(&hdr)?;
             marbhttp_header_secure::origin::encode_payload_into(origins, out).map_err(|e| match e {
                 marbhttp_header_secure::origin::OriginEncodeError::SinkOverflow => H2Error::from(marbhttp_header_secure::SinkOverflow),
@@ -374,29 +316,24 @@ impl H2Connection {
             Ok(())
         })
     }
-
-    /// Encodes a validated HTTP/2 extension frame into `out`, rejecting core RFC 9113 (`0x00..=0x09`) and built-in handled (`0x0a`, `0x0c`, `0x10`, `0x11`) frame types and enforcing `STREAM_ID_MASK` and `remote_max_frame_size`.
-    #[inline(always)]
+    /// Encodes a validated HTTP/2 extension frame into `out`, rejecting core RFC 9113 (`0x00..=0x09`) and built-in (`0x0a`, `0x0c`, `0x10`, `0x11`) types and checking `STREAM_ID_MASK` and `remote_max_frame_size`.
     pub fn send_extension_frame(&mut self, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_extension_frame_dyn(frame_type, flags, stream_id, payload, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_extension_frame_dyn(&mut self, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(!is_builtin_frame_type(frame_type), H2Error::ProtocolError);
         ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
         ensure!(payload.len() <= self.effective_max_send_frame_size() as usize, H2Error::FrameSizeError);
         encode_frame(&Frame::Unknown { header: FrameHeader { length: payload.len() as u32, frame_type: FrameType::from_u8(frame_type), flags, stream_id }, payload }, out)
     }
-
     h2_encode_aliases! {
         encode_origin(origins: &[&[u8]]) -> send_origin, "Alias for [`Self::send_origin`] matching `marbhttp-h3::H3Connection::encode_origin`.";
         encode_data(stream_id: u32, data: &[u8], end_stream: bool) -> send_data, "Encodes `DATA` frame(s) into `out` (alias for [`Self::send_data`] matching `marbhttp-h3::H3Connection::encode_data`).";
         encode_trailers(stream_id: u32, headers: &[(&[u8], &[u8])]) -> send_trailers, "Encodes trailing `HEADERS` into `out` (alias for [`Self::send_trailers`] matching `marbhttp-h3::H3Connection::encode_trailers`).";
-        encode_trailers_map(stream_id: u32, headers: &marbhttp_header_secure::HeaderMap) -> send_trailers_map, "Encodes trailing `HEADERS` from a typed [`marbhttp_header_secure::HeaderMap`] into `out` (alias for [`Self::send_trailers_map`]).";
-        encode_goaway(last_stream_id: u32, error_code: ErrorCode, debug_data: &[u8]) -> send_goaway, "Records `last_stream_id` and encodes a `GOAWAY` frame into `out` (alias for [`Self::send_goaway`] matching `marbhttp-h3::H3Connection::encode_goaway`).";
-        encode_priority_update(prioritized_element_id: u32, priority_field_value: &[u8]) -> send_priority_update, "Encodes an RFC 9218 `PRIORITY_UPDATE` frame into `out` (alias for [`Self::send_priority_update`] matching `marbhttp-h3::H3Connection::encode_priority_update`).";
+        encode_trailers_map(stream_id: u32, headers: &marbhttp_header_secure::HeaderMap) -> send_trailers_map,
+            "Encodes trailing `HEADERS` from a [`marbhttp_header_secure::HeaderMap`] into `out` (alias for [`Self::send_trailers_map`]).";
+        encode_goaway(last_stream_id: u32, error_code: ErrorCode, debug_data: &[u8]) -> send_goaway,
+            "Records `last_stream_id` and encodes a `GOAWAY` frame into `out` (alias for [`Self::send_goaway`]).";
+        encode_priority_update(prioritized_element_id: u32, priority_field_value: &[u8]) -> send_priority_update,
+            "Encodes an RFC 9218 `PRIORITY_UPDATE` frame into `out` (alias for [`Self::send_priority_update`]).";
     }
-
     #[inline]
     fn ensure_outbound(&mut self) -> &mut OutboundEncoder {
         let (cap, default_cap, seed, use_huffman) = (self.remote_header_table_size as usize, DEFAULT_HEADER_TABLE_SIZE.min(self.effective_encoder_header_table_size()), self.hpack.hash_seed(), self.config.use_huffman);
@@ -418,7 +355,6 @@ impl H2Connection {
             Box::new(OutboundEncoder { hpack, buf: Vec::new() })
         })
     }
-
     #[inline]
     fn check_reserved_local_open(&self, e: &crate::sched::StreamEntry, max_out: u32, check_window: bool) -> Result<(), H2Error> {
         if e.state == StreamState::ReservedLocal {
@@ -430,7 +366,6 @@ impl H2Connection {
         }
         Ok(())
     }
-
     #[inline]
     fn check_outbound_precond(&self, precond: OutboundPrecond, meta: H2OutboundMeta) -> Result<Option<u64>, H2Error> {
         let max_out = self.remote_max_concurrent_streams().map_or(self.config.max_local_concurrent_streams, |m| m.min(self.config.max_local_concurrent_streams));
@@ -473,14 +408,12 @@ impl H2Connection {
             }
         }
     }
-
     #[inline(always)]
     fn mark_ping_strikes_reset(&mut self) {
         if let Some(tm) = self.timers_mut_existing() {
             tm.reset_ping_strikes = true;
         }
     }
-
     #[inline(always)]
     fn write_single_headers_frame(stream_id: u32, end_stream: bool, buf: &mut [u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let mut hdr = [0u8; FRAME_HEADER_LEN];
@@ -489,7 +422,6 @@ impl H2Connection {
         out.try_extend_from_slice(buf).map_err(H2Error::from)?;
         Ok(buf.len())
     }
-
     #[inline]
     fn header_pad_len(&mut self, block_len: usize, fixed_prefix: usize, max_f: u32) -> u8 {
         if self.config.outbound_padding == H2PaddingPolicy::Disabled {
@@ -505,7 +437,6 @@ impl H2Connection {
             c.padding_rng_state = r;
         }
     }
-
     #[inline(always)]
     fn write_buf_headers_frame(&mut self, stream_id: u32, end_stream: bool, plen: usize, pad_len: u8, max_f: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let ob = self.ensure_outbound();
@@ -515,7 +446,6 @@ impl H2Connection {
             write_header_frames(stream_id, end_stream, &ob.buf[FRAME_HEADER_LEN..], max_f, pad_len, out)
         }
     }
-
     #[inline(never)]
     fn validate_and_write_headers<'a>(
         &mut self, stream_id: u32, end_stream: bool, kind: H2OutboundKind, headers: OutboundHeaders<'a>, precond: OutboundPrecond, out: &mut dyn ByteSink,
@@ -556,7 +486,6 @@ impl H2Connection {
         }
         res
     }
-
     fn send_request_inner(&mut self, end_stream: bool, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
         let sid = self.next_local_stream_id();
         let (meta, _, _) =
@@ -578,11 +507,15 @@ impl H2Connection {
         if meta.is_ext_connect
             && let Some(e) = self.streams.get_mut(sid)
         {
-            e.set_flag(crate::sched::FLAG_EXT_CONNECT, true);
+            e.set_ext_connect(true);
+            if meta.is_wt_session {
+                e.set_flag(crate::sched::FLAG_WT_SESSION, true);
+                let c = self.cold_mut();
+                c.active_wt_sessions = c.active_wt_sessions.saturating_add(1);
+            }
         }
         Ok(sid)
     }
-
     fn send_push_promise_inner(&mut self, assoc_sid: u32, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
         let pid = self.next_local_stream_id();
         let (meta, _, _) = self.validate_and_write_headers(assoc_sid, false, H2OutboundKind::PushPromise, headers, OutboundPrecond::PushPromise { assoc_sid, promised_sid: pid }, out)?;
@@ -597,7 +530,6 @@ impl H2Connection {
         self.cold_mut().reserved_local_streams = self.cold_mut().reserved_local_streams.saturating_add(1);
         Ok(pid)
     }
-
     fn send_response_inner(&mut self, stream_id: u32, end_stream: bool, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
         let slot_res = self.writable_stream_slot(stream_id, false).map(|s| (s, self.streams.get_slot(s).request_method()));
         let is_c = matches!(slot_res, Ok((_, RequestMethod::Connect)));
@@ -607,11 +539,12 @@ impl H2Connection {
         self.set_stream_out_body_expected(slot, stream_id, expected);
         let e = self.streams.get_slot_mut(slot);
         e.set_flag(crate::sched::FLAG_LOCAL_HDRS_SENT, true);
-        if meta.status >= 300 && e.request_method() == RequestMethod::Connect {
-            e.flags &= !FLAG_METHOD_MASK;
-            e.set_flag(crate::sched::FLAG_EXT_CONNECT, false);
+        let clear_connect = meta.status >= 300 && e.request_method() == RequestMethod::Connect;
+        if clear_connect {
+            self.clear_connect_flags_slot(slot);
         }
-        if e.state == StreamState::ReservedLocal {
+        let state = self.streams.get_slot(slot).state;
+        if state == StreamState::ReservedLocal {
             if end_stream {
                 self.remove_stream_slot(slot);
                 self.record_clean_completion();
@@ -627,7 +560,6 @@ impl H2Connection {
         }
         Ok(w)
     }
-
     fn send_trailers_inner(&mut self, stream_id: u32, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
         let slot_res = self.writable_stream_slot(stream_id, true);
         let (_, _, w) = self.validate_and_write_headers(stream_id, true, H2OutboundKind::Trailers, headers, OutboundPrecond::Trailers { slot_res }, out)?;
@@ -635,7 +567,6 @@ impl H2Connection {
         self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
         Ok(w)
     }
-
     #[inline]
     fn finish_data_write_core(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool) {
         if flow_len > 0 {
@@ -657,7 +588,6 @@ impl H2Connection {
             self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
         }
     }
-
     #[inline]
     fn finish_data_write(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool) {
         self.mark_ping_strikes_reset();
@@ -668,7 +598,6 @@ impl H2Connection {
         let total = p0.len().checked_add(p1.len()).ok_or(H2Error::FrameSizeError)?;
         self.write_data_slices(stream_id, slot, &[p0, p1], total, end_stream, out)
     }
-
     fn check_send_data_slot(&self, stream_id: u32, len: usize, end_stream: bool) -> Result<u32, H2Error> {
         let slot = self.writable_stream_slot(stream_id, true)?;
         let e = self.streams.get_slot(slot);
@@ -676,16 +605,10 @@ impl H2Connection {
         ensure!(len == 0 || ((len as i64) <= (self.conn_send_window as i64) && (len as i64) <= (e.send_window as i64)), H2Error::FlowControlError);
         Ok(slot)
     }
-
     /// Encodes `DATA` frame(s) respecting peer `max_frame_size` and deducting connection & stream send windows.
     #[inline(always)]
     pub fn send_data(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_data_dyn(stream_id, data, end_stream, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_data_dyn(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        let slot = self.check_send_data_slot(stream_id, data.len(), end_stream)?;
-        self.write_data_parts(stream_id, slot, data, &[], end_stream, out)
+        self.send_data_vectored(stream_id, &[data], end_stream, out)
     }
     #[inline]
     fn prepare_partial_data(&self, stream_id: u32, total: usize, end_stream: bool) -> Result<(u32, usize), H2Error> {
@@ -694,7 +617,6 @@ impl H2Connection {
         self.check_stream_out_body(slot, stream_id, total, end_stream)?;
         Ok((slot, self.conn_send_window.min(send_win).max(0) as usize))
     }
-
     #[inline(never)]
     fn send_data_slices_partial_dyn(&mut self, stream_id: u32, chunks: &[&[u8]], total: usize, end_stream: bool, out: &mut dyn ByteSink) -> Result<(usize, usize), H2Error> {
         let (slot, avail) = self.prepare_partial_data(stream_id, total, end_stream)?;
@@ -707,18 +629,15 @@ impl H2Connection {
         let n = total.min(avail);
         Ok((n, self.write_data_slices(stream_id, slot, chunks, n, end_stream && n == total, out)?))
     }
-
     /// Encodes as much of `data` as fits in available send windows, returning `(payload_bytes_sent, wire_bytes_written)`.
     #[inline(always)]
     pub fn send_data_partial(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> {
         self.send_data_slices_partial_dyn(stream_id, &[data], data.len(), end_stream, &mut as_dyn_sink(out))
     }
-
     #[inline]
     fn checked_chunks_len(chunks: &[&[u8]]) -> Result<usize, H2Error> {
         chunks.iter().try_fold(0usize, |acc, c| acc.checked_add(c.len())).ok_or(H2Error::FrameSizeError)
     }
-
     #[inline]
     fn advance_data_chunks(chunks: &[&[u8]], ci: &mut usize, off: &mut usize, mut left: usize, mut emit: impl FnMut(&[u8]) -> Result<(), H2Error>) -> Result<(), H2Error> {
         while left > 0
@@ -741,7 +660,6 @@ impl H2Connection {
         }
         Ok(())
     }
-
     #[inline]
     fn write_data_slice_frame(hdr: &[u8; FRAME_HEADER_LEN], chunks: &[&[u8]], ci: &mut usize, off: &mut usize, chunk_len: usize, pad_len: u8, out: &mut dyn ByteSink) -> Result<(), H2Error> {
         let wire_len = chunk_len + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
@@ -772,7 +690,6 @@ impl H2Connection {
         }
         Ok(())
     }
-
     #[inline(never)]
     fn write_data_slices(&mut self, stream_id: u32, slot: u32, chunks: &[&[u8]], total: usize, end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let (max_f, padded) = (self.effective_max_send_frame_size() as usize, self.config.outbound_padding != H2PaddingPolicy::Disabled);
@@ -804,26 +721,17 @@ impl H2Connection {
         self.finish_data_write(slot, total_flow_len, total, end_stream);
         Ok(written)
     }
-
     /// Encodes `DATA` frame(s) directly from a disjoint slice chain `chunks` up to peer `max_frame_size` without intermediate allocations, deducting connection & stream send windows.
-    #[inline(always)]
     pub fn send_data_vectored(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_data_vectored_dyn(stream_id, chunks, end_stream, &mut as_dyn_sink(out))
+        let total = Self::checked_chunks_len(chunks)?;
+        let slot = self.check_send_data_slot(stream_id, total, end_stream)?;
+        self.write_data_slices(stream_id, slot, chunks, total, end_stream, &mut as_dyn_sink(out))
     }
-
     /// Coalesced multistream `DATA` batch writer: pre-reserves `out` once and writes `(stream_id, data, end_stream)` items
     /// across multiple streams in a single pass, returning total wire bytes written. Each item is written transactionally via
     /// `send_data`; on error, earlier committed items remain written.
-    #[inline(always)]
     pub fn send_data_batch(&mut self, items: &[(u32, &[u8], bool)], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_data_batch_dyn(items, &mut as_dyn_sink(out))
-    }
-
-    #[inline(never)]
-    fn send_data_batch_dyn(&mut self, items: &[(u32, &[u8], bool)], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        if items.is_empty() {
-            return Ok(0);
-        }
+        let out = &mut as_dyn_sink(out);
         let max_f = self.effective_max_send_frame_size() as usize;
         let est = items.iter().fold(0usize, |acc, &(_, d, _)| acc.saturating_add(d.len().max(1).div_ceil(max_f).saturating_mul(FRAME_HEADER_LEN)).saturating_add(d.len()));
         out.reserve(est);
@@ -834,20 +742,12 @@ impl H2Connection {
         }
         Ok(written)
     }
-    #[inline(never)]
-    fn send_data_vectored_dyn(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        let total = Self::checked_chunks_len(chunks)?;
-        let slot = self.check_send_data_slot(stream_id, total, end_stream)?;
-        self.write_data_slices(stream_id, slot, chunks, total, end_stream, out)
-    }
-
-    /// Encodes as much of the disjoint slice chain `chunks` as fits in available send windows without intermediate allocations, setting `END_STREAM` only when all payload bytes are sent and returning `(payload_bytes_sent, wire_bytes_written)`.
+    /// Encodes as much of `chunks` as fits in available send windows without intermediate allocations, setting `END_STREAM` only when all bytes are sent and returning `(payload_bytes_sent, wire_bytes_written)`.
     #[inline(always)]
     pub fn send_data_vectored_partial(&mut self, stream_id: u32, chunks: &[&[u8]], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> {
         let total = Self::checked_chunks_len(chunks)?;
         self.send_data_slices_partial_dyn(stream_id, chunks, total, end_stream, &mut as_dyn_sink(out))
     }
-
     fn push_vectored_data_segments<'a>(&mut self, (stream_id, slot): (u32, u32), chunks: &[&'a [u8]], to_send: usize, end_stream: bool, reset_ping: bool, out: &mut Vec<FrameSegments<'a>>) -> Result<usize, H2Error> {
         let (max_f, padded) = (self.effective_max_send_frame_size() as usize, self.config.outbound_padding != H2PaddingPolicy::Disabled);
         let avail_win = self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize;
@@ -866,9 +766,6 @@ impl H2Connection {
             for &chunk in chunks {
                 if rem_payload == 0 {
                     break;
-                }
-                if chunk.is_empty() {
-                    continue;
                 }
                 let mut slice = &chunk[..chunk.len().min(rem_payload)];
                 while !slice.is_empty() {
@@ -898,8 +795,7 @@ impl H2Connection {
         self.finish_data_write_core(slot, item_flow, to_send, end_stream);
         Ok(item_wire)
     }
-
-    /// Zero-copy vectored `DATA` encoder for a disjoint slice chain `chunks`: appends [`FrameSegments`] borrowing each payload slice directly without copying payload bytes, respecting `max_frame_size`, send windows, and padding policy.
+    /// Zero-copy vectored `DATA` encoder for `chunks`: appends [`FrameSegments`] borrowing payload slices directly, respecting `max_frame_size`, send windows, and padding policy.
     ///
     /// Returns total wire bytes queued in `out`; on error, `out` is rolled back cleanly.
     pub fn send_data_vectored_segments<'a>(&mut self, stream_id: u32, chunks: &[&'a [u8]], end_stream: bool, out: &mut Vec<FrameSegments<'a>>) -> Result<usize, H2Error> {
@@ -907,7 +803,6 @@ impl H2Connection {
         let slot = self.check_send_data_slot(stream_id, total, end_stream)?;
         self.push_vectored_data_segments((stream_id, slot), chunks, total, end_stream, true, out)
     }
-
     /// Zero-copy partial vectored `DATA` encoder for a disjoint slice chain `chunks`: appends [`FrameSegments`] for as many
     /// payload bytes as fit in available send windows without copying payload bytes, setting `END_STREAM` only when all
     /// payload bytes are sent and returning `(payload_bytes_sent, wire_bytes_queued)`.
@@ -924,7 +819,6 @@ impl H2Connection {
         let wire = self.push_vectored_data_segments((stream_id, slot), chunks, send_len, end_stream && send_len == total, true, out)?;
         Ok((send_len, wire))
     }
-
     #[inline]
     fn finish_data_segments<'a>(&mut self, stream_id: u32, slot: u32, data: &'a [u8], end_stream: bool, max_f: usize, avail_win: usize) -> Result<FrameSegments<'a>, H2Error> {
         let pad_len = if self.config.outbound_padding != H2PaddingPolicy::Disabled { self.select_pad_len(data.len(), (max_f - data.len()).min(avail_win.saturating_sub(data.len()))) } else { 0 };
@@ -933,7 +827,6 @@ impl H2Connection {
         self.finish_data_write(slot, flow_len, data.len(), end_stream);
         Ok(segs)
     }
-
     /// Encodes a single zero-copy vectored `DATA` frame as [`FrameSegments`] without copying `data` into a flat buffer, deducting connection and stream send windows.
     ///
     /// Returns [`H2Error::FrameSizeError`] if `data.len()` exceeds the peer's `max_frame_size`, or use [`Self::send_data_segments_partial`] to send up to the available frame/window budget.
@@ -944,7 +837,6 @@ impl H2Connection {
         let avail_win = self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize;
         self.finish_data_segments(stream_id, slot, data, end_stream, max_f, avail_win)
     }
-
     /// Encodes up to one zero-copy vectored `DATA` frame as [`FrameSegments`] within the peer's `max_frame_size` and available send windows, returning `(segments, payload_bytes_sent)`.
     ///
     /// When `data` is non-empty and the available send window is zero, returns `Ok((FrameSegments::empty(), 0))` (matching [`Self::send_data_partial`]) so callers can handle zero-window backpressure without erroring.
@@ -961,14 +853,10 @@ impl H2Connection {
         let actual_end = end_stream && send_len == data.len();
         Ok((self.finish_data_segments(stream_id, slot, &data[..send_len], actual_end, max_f, avail_win)?, send_len))
     }
-
-    /// Zero-copy coalesced multistream `DATA` batch encoder: appends [`FrameSegments`] for each `(stream_id, data, end_stream)` item into `out` without copying payload bytes, respecting `max_frame_size`, send windows, and padding policy.
+    /// Zero-copy coalesced multistream `DATA` batch encoder: appends [`FrameSegments`] per `(stream_id, data, end_stream)` item into `out`, respecting `max_frame_size`, send windows, and padding policy.
     ///
-    /// Pair with `FrameSegments::write_batch_vectored_all` (under `std`) or [`FrameSegments::for_each_batch_slice`] (`#![no_std]`) to flush all frames in a single vectored write. Returns total wire bytes queued; on error, earlier committed items remain queued in `out`.
+    /// Pair with `FrameSegments::write_batch_vectored_all` (`std`) or [`FrameSegments::for_each_batch_slice`] (`#![no_std]`). Returns wire bytes queued; on error, earlier committed items remain in `out`.
     pub fn send_data_batch_segments<'a>(&mut self, items: &[(u32, &'a [u8], bool)], out: &mut Vec<FrameSegments<'a>>) -> Result<usize, H2Error> {
-        if items.is_empty() {
-            return Ok(0);
-        }
         let max_f = self.effective_max_send_frame_size() as usize;
         let est_frames: usize = items.iter().map(|&(_, d, _)| if d.is_empty() { 1 } else { d.len().div_ceil(max_f) }).sum();
         out.reserve(est_frames);
@@ -979,121 +867,65 @@ impl H2Connection {
         }
         Ok(total_wire)
     }
-
     /// Encodes an RFC 9297 [`Capsule`] directly as `DATA` frame(s) on an active Extended CONNECT `stream_id` with zero intermediate heap allocations.
-    #[inline(always)]
     pub fn send_capsule(&mut self, stream_id: u32, capsule: &Capsule<'_>, end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_capsule_dyn(stream_id, capsule, end_stream, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_capsule_dyn(&mut self, stream_id: u32, capsule: &Capsule<'_>, end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.is_extended_connect_stream(stream_id), H2Error::CapsuleError);
         let (payload, mut hdr) = (capsule.payload(), [0u8; 16]);
         let hdr_len = marbhttp_header_secure::capsule::encode_raw_capsule_header(capsule.capsule_type(), payload.len() as u64, &mut hdr).map_err(|_| H2Error::CapsuleError)?;
         let total = hdr_len.checked_add(payload.len()).ok_or(H2Error::CapsuleError)?;
         let slot = self.check_send_data_slot(stream_id, total, end_stream)?;
-        self.write_data_parts(stream_id, slot, &hdr[..hdr_len], payload, end_stream, out)
+        self.write_data_parts(stream_id, slot, &hdr[..hdr_len], payload, end_stream, &mut as_dyn_sink(out))
     }
-
-    /// Zero-copy partial-window coalesced multistream `DATA` batch encoder: for each `(stream_id, data, end_stream)` item, encodes as many payload bytes as the connection and stream send windows allow into `out` and records the payload bytes sent per item in `sent_lens` (when provided).
+    /// Zero-copy partial-window multistream `DATA` batch encoder: encodes as many bytes per `(stream_id, data, end_stream)` as send windows allow into `out` and records bytes sent per item in `sent_lens`.
     ///
     /// Returns total wire bytes queued into `out`. Items blocked by zero window emit no segments and record `0` in `sent_lens`.
     pub fn send_data_batch_segments_partial<'a>(&mut self, items: &[(u32, &'a [u8], bool)], out: &mut Vec<FrameSegments<'a>>, mut sent_lens: Option<&mut [usize]>) -> Result<usize, H2Error> {
         let mut total_wire = 0usize;
         for (idx, &(sid, data, end_stream)) in items.iter().enumerate() {
-            let mut rem = data;
-            let mut item_sent = 0usize;
-            if rem.is_empty() {
-                let (seg, _) = self.send_data_segments_partial(sid, &[], end_stream)?;
-                if seg.wire_len() > 0 {
-                    total_wire += seg.wire_len();
-                    out.push(seg);
-                }
-            } else {
-                while !rem.is_empty() {
-                    let (seg, n) = self.send_data_segments_partial(sid, rem, end_stream)?;
-                    if n == 0 {
-                        break;
-                    }
-                    total_wire += seg.wire_len();
-                    out.push(seg);
-                    item_sent += n;
-                    rem = &rem[n..];
-                }
-            }
-            if let Some(lens) = sent_lens.as_deref_mut()
-                && let Some(slot) = lens.get_mut(idx)
-            {
+            let (item_sent, wire) = self.send_data_vectored_segments_partial(sid, &[data], end_stream, out)?;
+            total_wire += wire;
+            if let Some(slot) = sent_lens.as_deref_mut().and_then(|l| l.get_mut(idx)) {
                 *slot = item_sent;
             }
         }
         Ok(total_wire)
     }
-
-    /// Encodes a client WebTransport-over-HTTP/2 Extended `CONNECT` request (`:protocol = webtransport`, `:scheme` in `https`/`http`) into `out`, returning the allocated stream ID.
-    ///
-    /// Requires client role and negotiated WebTransport settings ([`Self::webtransport_negotiated`]).
-    #[inline(always)]
-    pub fn send_webtransport_request(&mut self, scheme: &[u8], authority: &[u8], path: &[u8], extra_headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
-        self.send_webtransport_request_dyn(scheme, authority, path, extra_headers, &mut as_dyn_sink(out))
+    #[inline]
+    fn with_prefixed_pairs<R>(base: &[(&[u8], &[u8])], extra: &[(&[u8], &[u8])], f: impl FnOnce(&[(&[u8], &[u8])]) -> R) -> R {
+        if extra.is_empty() {
+            return f(base);
+        }
+        let total = base.len() + extra.len();
+        if total <= 16 {
+            let mut stack = [(b"".as_slice(), b"".as_slice()); 16];
+            stack[..base.len()].copy_from_slice(base);
+            stack[base.len()..total].copy_from_slice(extra);
+            return f(&stack[..total]);
+        }
+        let mut hdrs = Vec::with_capacity(total);
+        hdrs.extend_from_slice(base);
+        hdrs.extend_from_slice(extra);
+        f(&hdrs)
     }
-    #[inline(never)]
-    fn send_webtransport_request_dyn(&mut self, scheme: &[u8], authority: &[u8], path: &[u8], extra_headers: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<u32, H2Error> {
+    /// Encodes a client WebTransport-over-HTTP/2 Extended `CONNECT` request (`:protocol = webtransport`, `:scheme` in `https`/`http`) into `out`, returning the allocated stream ID.
+    pub fn send_webtransport_request(&mut self, scheme: &[u8], authority: &[u8], path: &[u8], extra_headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client && self.webtransport_negotiated(), H2Error::ProtocolError);
         ensure!(matches!(scheme, b"https" | b"http"), H2Error::InvalidPseudoHeader);
         let base = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", crate::webtransport::PROTOCOL_WEBTRANSPORT), (b":scheme", scheme), (b":authority", authority), (b":path", path)];
-        if extra_headers.is_empty() {
-            return self.send_request_inner(false, out, OutboundHeaders::Pairs(&base));
-        }
-        if extra_headers.len() <= 11 {
-            let mut stack = [(b"".as_slice(), b"".as_slice()); 16];
-            stack[..5].copy_from_slice(&base);
-            stack[5..5 + extra_headers.len()].copy_from_slice(extra_headers);
-            return self.send_request_inner(false, out, OutboundHeaders::Pairs(&stack[..5 + extra_headers.len()]));
-        }
-        let mut hdrs = Vec::with_capacity(5 + extra_headers.len());
-        hdrs.extend_from_slice(&base);
-        hdrs.extend_from_slice(extra_headers);
-        self.send_request_inner(false, out, OutboundHeaders::Pairs(&hdrs))
+        Self::with_prefixed_pairs(&base, extra_headers, |pairs| self.send_request_inner(false, &mut as_dyn_sink(out), OutboundHeaders::Pairs(pairs)))
     }
-
     /// Encodes a server `200` response accepting a WebTransport-over-HTTP/2 Extended `CONNECT` request on `stream_id` into `out`.
-    ///
-    /// Requires server role, negotiated WebTransport settings ([`Self::webtransport_negotiated`]), and an active Extended CONNECT `stream_id`.
-    #[inline(always)]
     pub fn accept_webtransport_request(&mut self, stream_id: u32, extra_headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.accept_webtransport_request_dyn(stream_id, extra_headers, &mut as_dyn_sink(out))
+        ensure!(self.config.role == H2Role::Server && self.webtransport_negotiated() && self.is_wt_session_stream(stream_id), H2Error::ProtocolError);
+        Self::with_prefixed_pairs(&[(b":status", b"200")], extra_headers, |pairs| self.send_response_inner(stream_id, false, &mut as_dyn_sink(out), OutboundHeaders::Pairs(pairs)))
     }
-    #[inline(never)]
-    fn accept_webtransport_request_dyn(&mut self, stream_id: u32, extra_headers: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        ensure!(self.config.role == H2Role::Server && self.webtransport_negotiated() && self.is_extended_connect_stream(stream_id), H2Error::ProtocolError);
-        if extra_headers.is_empty() {
-            return self.send_response_inner(stream_id, false, out, OutboundHeaders::Pairs(&[(b":status", b"200")]));
-        }
-        if extra_headers.len() <= 15 {
-            let mut stack = [(b"".as_slice(), b"".as_slice()); 16];
-            stack[0] = (b":status".as_slice(), b"200".as_slice());
-            stack[1..1 + extra_headers.len()].copy_from_slice(extra_headers);
-            return self.send_response_inner(stream_id, false, out, OutboundHeaders::Pairs(&stack[..1 + extra_headers.len()]));
-        }
-        let mut hdrs = Vec::with_capacity(1 + extra_headers.len());
-        hdrs.push((b":status".as_slice(), b"200".as_slice()));
-        hdrs.extend_from_slice(extra_headers);
-        self.send_response_inner(stream_id, false, out, OutboundHeaders::Pairs(&hdrs))
-    }
-
     /// Encodes a WebTransport-over-HTTP/2 [`crate::webtransport::WtCapsule`] as `DATA` frame(s) on an active Extended CONNECT `stream_id` with zero heap allocation.
-    #[inline(always)]
     pub fn send_wt_capsule(&mut self, stream_id: u32, capsule: &crate::webtransport::WtCapsule<'_>, end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.send_wt_capsule_dyn(stream_id, capsule, end_stream, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn send_wt_capsule_dyn(&mut self, stream_id: u32, capsule: &crate::webtransport::WtCapsule<'_>, end_stream: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        ensure!(self.is_extended_connect_stream(stream_id), H2Error::CapsuleError);
+        ensure!(self.is_wt_session_stream(stream_id), H2Error::CapsuleError);
         let mut prefix = [0u8; 32];
         let (plen, body) = crate::webtransport::encode_wt_capsule_parts(capsule, &mut prefix)?;
         let total = plen.checked_add(body.len()).ok_or(H2Error::CapsuleError)?;
         let slot = self.check_send_data_slot(stream_id, total, end_stream)?;
-        self.write_data_parts(stream_id, slot, &prefix[..plen], body, end_stream, out)
+        self.write_data_parts(stream_id, slot, &prefix[..plen], body, end_stream, &mut as_dyn_sink(out))
     }
 }

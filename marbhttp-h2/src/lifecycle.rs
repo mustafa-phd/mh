@@ -58,10 +58,7 @@ impl BdpState {
     pub(crate) fn record_rtt(&mut self, now: Option<u64>, sent: Option<u64>) -> Option<u64> {
         let rtt = now?.saturating_sub(sent?).max(1);
         self.last_rtt_us = Some(rtt);
-        self.srtt_us = Some(match self.srtt_us {
-            Some(prev) => (prev.saturating_mul(7).saturating_add(rtt) / 8).max(1),
-            None => rtt,
-        });
+        self.srtt_us = Some(self.srtt_us.map_or(rtt, |prev| (prev.saturating_mul(7).saturating_add(rtt) / 8).max(1)));
         Some(rtt)
     }
     #[inline]
@@ -108,12 +105,10 @@ pub(crate) struct PendingLocalSettings {
     pub(crate) initial_window_size: Option<(u32, u32, u32)>,
     pub(crate) enable_push: Option<bool>,
 }
-
 #[inline]
 fn compute_bdp_target(bytes: u64, cur: u32, cap: u32) -> Option<u32> {
     (bytes >= (cur as u64).saturating_mul(2) / 3 && cur < cap).then(|| bytes.saturating_mul(2).max((cur as u64).saturating_mul(2)).min(cap as u64) as u32)
 }
-
 #[cold]
 #[inline(never)]
 fn clamp_stream_window_target(desired: u32, base_iws: u32, active_iws: u32, table: &StreamTable) -> u32 {
@@ -129,7 +124,6 @@ fn clamp_stream_window_target(desired: u32, base_iws: u32, active_iws: u32, tabl
         base_iws
     }
 }
-
 #[inline(always)]
 pub(crate) fn validate_window_inc(cur: i32, inc: u32) -> Result<(), H2Error> {
     ensure!(inc != 0 && inc <= MAX_WINDOW_SIZE && (cur as i64) + (inc as i64) <= MAX_WINDOW_SIZE as i64, H2Error::WindowOverflow);
@@ -143,7 +137,6 @@ struct ConnWindowRelease {
     rep_conn: u32,
     emit_conn: bool,
 }
-
 #[inline(always)]
 fn plan_window_release(total: u32, active: u32, target: u32, threshold: u32) -> (u32, u32, bool) {
     let absorb = total.min(active.saturating_sub(target));
@@ -173,24 +166,21 @@ impl H2Connection {
         Ok(written)
     }
     /// Phase 2 of RFC 9113 §6.8 graceful shutdown: sends `GOAWAY(last_remote_stream_id, NO_ERROR)`.
-    #[inline(always)]
     pub fn finish_graceful_shutdown(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.finish_graceful_shutdown_dyn(&mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn finish_graceful_shutdown_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        let w = self.send_goaway_dyn(self.last_remote_stream_id, ErrorCode::NoError, &[], out)?;
+        let w = self.send_goaway_dyn(self.last_remote_stream_id, ErrorCode::NoError, &[], &mut as_dyn_sink(out))?;
         if let Some(t) = self.timers_mut_existing() {
             (t.graceful_shutdown_ping, t.graceful_shutdown_deadline_us) = (None, None);
         }
         Ok(w)
     }
     pub_getters! {
-        #[inline] is_drained(&self) -> bool => { let ga = self.effective_local_goaway_encoded(); ga != GOAWAY_NONE && (ga - 1) < STREAM_ID_MASK && self.active_stream_count() == 0 }, "Returns `true` when a final `GOAWAY` has been sent and all active streams have drained.";
+        #[inline] is_drained(&self) -> bool =>
+            { let ga = self.effective_local_goaway_encoded(); ga != GOAWAY_NONE && (ga - 1) < STREAM_ID_MASK && self.active_stream_count() == 0 }, "Returns `true` when final `GOAWAY` was sent and all streams drained.";
         #[inline] last_rtt_us(&self) -> Option<u64> => self.timers().and_then(|t| t.bdp.last_rtt_us), "Returns the most recent PING-RTT sample in microseconds recorded by [`Self::on_bdp_ping_ack`].";
         #[inline] smoothed_rtt_us(&self) -> Option<u64> => self.timers().and_then(|t| t.bdp.srtt_us), "Returns the EWMA smoothed PING-RTT in microseconds (α = 1/8) recorded by [`Self::on_bdp_ping_ack`].";
-        #[inline] stream_recv_window_target(&self, stream_id: u32) -> Option<u32> => { self.streams.get(stream_id)?; Some(self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| w.target)).unwrap_or_else(|| self.active_initial_window_size())) },
-            "Returns the active receive-window target for `stream_id` (per-stream override if set, otherwise active `SETTINGS_INITIAL_WINDOW_SIZE`), or `None` if not active.";
+        #[inline] stream_recv_window_target(&self, stream_id: u32) -> Option<u32> =>
+            { self.streams.get(stream_id)?; Some(self.cold.as_deref().and_then(|c| c.stream_recv_windows.get(stream_id as u64).map(|w| w.target)).unwrap_or_else(|| self.active_initial_window_size())) },
+            "Returns the active receive-window target for `stream_id`, or `None` if not active.";
     }
     #[inline(always)]
     fn keep_alive_probing_enabled(&self) -> bool {
@@ -232,7 +222,7 @@ impl H2Connection {
             }
         }
     }
-    #[doc = "Drives sans-IO `SETTINGS ACK` timeout, Phase-2 graceful-shutdown fallback, keep-alive `PING` probing/ACK timeout, and server idle/max-age connection rotation at `now_us`, writing any emitted frames into `out`."]
+    #[doc = "Drives sans-IO `SETTINGS ACK`, graceful-shutdown, keep-alive `PING`, and server idle/max-age rotation timers at `now_us`, writing emitted frames into `out`."]
     #[inline(always)]
     pub fn poll_timers(&mut self, now_us: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.poll_timers_dyn(now_us, &mut as_dyn_sink(out))
@@ -290,7 +280,7 @@ impl H2Connection {
         });
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             if do_shutdown || do_idle {
-                self.finish_graceful_shutdown_dyn(out)?;
+                self.finish_graceful_shutdown(out)?;
             } else if let Some((_, opaque)) = rot_ping {
                 self.begin_graceful_shutdown_dyn(opaque, out)?;
             }
@@ -448,18 +438,13 @@ impl H2Connection {
         self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().rev().find_map(|p| p.initial_window_size.map(|(_, _, f)| f))).unwrap_or_else(|| self.active_initial_window_size())
     }
     /// Resizes local `SETTINGS_INITIAL_WINDOW_SIZE` safely within RFC 9113 §6.9.2 bounds, emitting a `SETTINGS` frame when changed.
-    #[inline(always)]
     pub fn set_stream_recv_window_target(&mut self, target: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.set_stream_recv_window_target_dyn(target, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn set_stream_recv_window_target_dyn(&mut self, target: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let base = self.effective_stream_initial_window_size();
         let safe = clamp_stream_window_target(target, base, self.active_initial_window_size(), &self.streams);
         if safe == base {
             Ok(0)
         } else {
-            self.send_settings_dyn(&[Setting { id: SettingId::InitialWindowSize, value: safe }], out)
+            self.send_settings_dyn(&[Setting { id: SettingId::InitialWindowSize, value: safe }], &mut as_dyn_sink(out))
         }
     }
     #[doc = "Resizes an individual active stream's receive-window target at runtime (`0..=2^31 - 1`), emitting a stream `WINDOW_UPDATE` on growth or absorbing shrinkage during [`Self::release_capacity`]."]
@@ -529,12 +514,7 @@ impl H2Connection {
         }
     }
     /// Resizes the connection receive-window target at runtime (`65_535..=2^31 - 1`), emitting a `WINDOW_UPDATE` if increased.
-    #[inline(always)]
     pub fn set_conn_recv_window_target(&mut self, target: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.set_conn_recv_window_target_dyn(target, &mut as_dyn_sink(out))
-    }
-    #[inline(never)]
-    fn set_conn_recv_window_target_dyn(&mut self, target: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let (clamped, inc) = self.plan_conn_window(target);
         let w = if inc > 0 { encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: inc }, out)? } else { 0 };
         self.commit_conn_window_update(clamped, inc);
@@ -567,10 +547,7 @@ impl H2Connection {
         let Some((ping_sent_us, bytes)) = self.timers().and_then(|t| t.bdp.match_ack(opaque_data)) else { return Ok(None) };
         let cap = max_window.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE);
         let prev_peak_bw = self.timers().map_or(0, |t| t.bdp.peak_bw_bps);
-        let sample_bw = match (now, ping_sent_us) {
-            (Some(n), Some(s)) => Some(bytes.saturating_mul(1_000_000) / n.saturating_sub(s).max(1)),
-            _ => None,
-        };
+        let sample_bw = now.zip(ping_sent_us).map(|(n, s)| bytes.saturating_mul(1_000_000) / n.saturating_sub(s).max(1));
         let bw_allows_growth = sample_bw.is_none_or(|bw| prev_peak_bw == 0 || bw >= prev_peak_bw.saturating_mul(3) / 4);
         let mut conn_target = bw_allows_growth.then(|| compute_bdp_target(bytes, self.config.initial_connection_window_size, cap)).flatten();
         let stream_iws = (bw_allows_growth && self.config.bdp_auto_tune_stream_window)
@@ -700,9 +677,7 @@ impl H2Connection {
             }
             if !emit_s && rep_s > 0 {
                 self.cold_mut().stream_pending_release.insert(stream_id as u64, rep_s);
-            } else if let Some(c) = self.cold.as_deref_mut()
-                && !c.stream_pending_release.is_empty()
-            {
+            } else if let Some(c) = self.cold.as_deref_mut() {
                 c.stream_pending_release.remove(stream_id as u64);
             }
         }

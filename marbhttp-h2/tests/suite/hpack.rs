@@ -2533,3 +2533,39 @@ fn hpack_cookie_recombination_single_pass_edge_cases() {
     assert_eq!(sc.len(), 5);
     assert_eq!(sc.get(4), Some((b"cookie".as_slice(), b"a=1; b=2; c=3".as_slice())));
 }
+
+#[test]
+fn hpack_streaming_many_small_continuation_fragments_tail_compaction() {
+    use marbhttp_h2::{encode_frame, Frame, H2Config};
+    let mut enc = HpackEncoder::new(4096);
+    let mut owned: Vec<(Vec<u8>, Vec<u8>)> =
+        vec![(b":method".to_vec(), b"GET".to_vec()), (b":scheme".to_vec(), b"https".to_vec()), (b":authority".to_vec(), b"stream.example".to_vec()), (b":path".to_vec(), b"/tail-compaction".to_vec())];
+    for i in 0..40u32 {
+        owned.push((format!("x-frag-{i:02}").into_bytes(), format!("value-fragment-{i:04}-payload").into_bytes()));
+    }
+    let refs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+    let mut block = Vec::new();
+    enc.encode_into(&refs, &mut block);
+
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_max_continuation_frames(1000));
+    let chunks: Vec<&[u8]> = block.chunks(3).collect();
+    assert!(chunks.len() > 64);
+    let mut wire = Vec::new();
+    encode_frame(&Frame::Headers { stream_id: 1, end_stream: true, end_headers: false, priority: None, header_block: chunks[0], pad_len: 0 }, &mut wire).unwrap();
+    for (idx, chunk) in chunks[1..].iter().enumerate() {
+        let is_last = idx + 2 == chunks.len();
+        encode_frame(&Frame::Continuation { stream_id: 1, end_headers: is_last, header_block: chunk }, &mut wire).unwrap();
+    }
+
+    let mut pos = 0;
+    let mut got_req = false;
+    while pos < wire.len() {
+        let (ev, n) = srv.feed_frame(&wire[pos..]).unwrap();
+        pos += n;
+        if let H2Event::RequestHeaders { stream_id: 1, end_stream: true, .. } = ev {
+            got_req = true;
+        }
+    }
+    assert!(got_req);
+    assert_scratch_eq(srv.header_scratch(), &refs);
+}

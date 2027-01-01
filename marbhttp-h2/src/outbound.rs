@@ -11,7 +11,6 @@ use marbhttp_header_secure::{
     binary_http::{write_atomic, OutboundHeaderValidator, OutboundMode, RequestMethod},
     ByteSink, HeaderMap, SecureConfig, SecureError,
 };
-
 const PRIO_HAS_URGENCY: u8 = 1 << 3;
 const PRIO_INCREMENTAL: u8 = 1 << 4;
 const PRIO_HAS_INCREMENTAL: u8 = 1 << 5;
@@ -21,7 +20,6 @@ pub(crate) struct OutboundPriority(u8);
 
 impl OutboundPriority {
     pub(crate) const EMPTY: Self = Self(0);
-
     #[inline(always)]
     pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
@@ -32,7 +30,6 @@ impl OutboundPriority {
         let incremental = if (self.0 & PRIO_HAS_INCREMENTAL) != 0 { (self.0 & PRIO_INCREMENTAL) != 0 } else { base.incremental };
         StreamPriority::new(urgency, incremental)
     }
-
     #[cold]
     #[inline(never)]
     pub(crate) fn merge_field(&mut self, value: &[u8]) {
@@ -76,14 +73,15 @@ pub(crate) struct H2OutboundMeta {
     pub(crate) status: u16,
     pub(crate) content_length: Option<u64>,
     pub(crate) is_ext_connect: bool,
+    pub(crate) is_wt_session: bool,
     pub(crate) priority: OutboundPriority,
 }
-
 pub(crate) struct H2OutboundValidator<'a, 'c> {
     inner: OutboundHeaderValidator<'a>,
     kind: H2OutboundKind,
     cfg: &'c SecureConfig,
     max_list: Option<u32>,
+    is_wt_session: bool,
     priority: OutboundPriority,
 }
 
@@ -100,13 +98,16 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
             Some(allow) => OutboundHeaderValidator::new(mode).with_allow_extended_connect(allow),
             None => OutboundHeaderValidator::new(mode),
         };
-        Self { inner, kind, cfg, max_list, priority: OutboundPriority::EMPTY }
+        Self { inner, kind, cfg, max_list, is_wt_session: false, priority: OutboundPriority::EMPTY }
     }
     #[inline]
     pub(crate) fn push(&mut self, name: &[u8], value: &'a [u8]) -> Result<(), H2Error> {
         if name.first() == Some(&b':') {
             match self.kind {
                 H2OutboundKind::Request { allow_connect_proto: false } if name == b":protocol" => return Err(H2Error::ProtocolError),
+                H2OutboundKind::Request { allow_connect_proto: true } if name == b":protocol" => {
+                    self.is_wt_session = value.eq_ignore_ascii_case(crate::webtransport::PROTOCOL_WEBTRANSPORT);
+                }
                 H2OutboundKind::PushPromise if name == b":method" => ensure!(value == b"GET" || value == b"HEAD", H2Error::ProtocolError),
                 _ => {}
             }
@@ -123,24 +124,28 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
         let s = self.inner.finish(self.cfg).map_err(map_err)?;
         ensure!(self.max_list.is_none_or(|lim| s.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
         match self.kind {
-            H2OutboundKind::Request { .. } => {
-                Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: s.content_length, is_ext_connect: s.is_extended_connect, priority: self.priority })
-            }
+            H2OutboundKind::Request { .. } => Ok(H2OutboundMeta {
+                method: s.method.unwrap_or(RequestMethod::Other),
+                status: 0,
+                content_length: s.content_length,
+                is_ext_connect: s.is_extended_connect,
+                is_wt_session: s.is_extended_connect && self.is_wt_session,
+                priority: self.priority,
+            }),
             H2OutboundKind::PushPromise => {
                 ensure!(s.content_length.is_none(), H2Error::ProtocolError);
-                Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: None, is_ext_connect: false, priority: self.priority })
+                Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: None, is_ext_connect: false, is_wt_session: false, priority: self.priority })
             }
             H2OutboundKind::Response { informational, is_connect } => {
                 let status = s.status.unwrap_or(0);
                 ensure!(if informational { status < 200 } else { status >= 200 }, H2Error::InvalidPseudoHeader);
                 ensure!(!(is_connect && status < 300 && s.content_length.is_some()), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
-                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: s.content_length, is_ext_connect: false, priority: self.priority })
+                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: s.content_length, is_ext_connect: false, is_wt_session: false, priority: self.priority })
             }
-            H2OutboundKind::Trailers => Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, priority: OutboundPriority::EMPTY }),
+            H2OutboundKind::Trailers => Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, is_wt_session: false, priority: OutboundPriority::EMPTY }),
         }
     }
 }
-
 #[inline]
 fn write_header_block_frames(stream_id: u32, block: &[u8], max_frame_size: u32, pad_len: u8, fixed_prefix: usize, out: &mut dyn ByteSink, first_frame: impl FnOnce(&[u8], bool) -> Frame<'_>) -> Result<usize, H2Error> {
     let max_f = max_frame_size as usize;
@@ -156,7 +161,6 @@ fn write_header_block_frames(stream_id: u32, block: &[u8], max_frame_size: u32, 
         Ok(())
     })
 }
-
 #[inline]
 pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     write_header_block_frames(stream_id, block, max_frame_size, pad_len, 0, out, |header_block, end_headers| Frame::Headers { stream_id, end_stream, end_headers, priority: None, header_block, pad_len })

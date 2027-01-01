@@ -10,6 +10,8 @@ mod lifecycle;
 mod parity;
 mod sched;
 mod server_push;
+#[cfg(feature = "tokio-async")]
+mod tokio_async;
 mod webtransport;
 
 use common::{
