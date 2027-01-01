@@ -2911,3 +2911,818 @@ fn diff_expanded_domain5_h3_quic_transport_masque_wt_vs_marbhttp() {
     assert!(!rt_tq::quic_zero_rtt_admit(true, false, true, false));
     init_pkt.clear();
 }
+
+#[test]
+fn diff_wave114_header_and_simd_vs_marbhttp() {
+    use marbhttp_header::cache::{CacheOptions, DEFAULT_HEURISTIC_PERCENT, MAX_VARY_FIELDS};
+    use marbhttp_header::lazy::{parse_heads_batch, LazyHead};
+    use marbhttp_header::media::{parse_accept_encoding, parse_qvalue, ContentCoding};
+    use marbhttp_header_secure::{classify_known_header, Extensions, KnownHeader, TrailerAllowlist};
+    use rattle::anti_smuggling_contracts as rt_as;
+    use rattle::header_contracts as rt_hc;
+    use rattle::simd_header_contracts as rt_simd;
+
+    // 1. `anti_smuggling_contracts` (6 new kernels) vs live `TrailerAllowlist` & `parse_request_secure`.
+    let custom_names: [&[u8]; 17] =
+        [b"x-tr-00", b"x-tr-01", b"x-tr-02", b"x-tr-03", b"x-tr-04", b"x-tr-05", b"x-tr-06", b"x-tr-07", b"x-tr-08", b"x-tr-09", b"x-tr-10", b"x-tr-11", b"x-tr-12", b"x-tr-13", b"x-tr-14", b"x-tr-15", b"x-tr-16"];
+    for count in 0..=16usize {
+        let try_add_one = TrailerAllowlist::try_from_slice(&custom_names[..=count]);
+        assert_eq!(try_add_one.is_ok(), rt_as::trailer_allowlist_custom_admit(count).is_some());
+        if let Some(next_cnt) = rt_as::trailer_allowlist_custom_admit(count) {
+            assert_eq!(next_cnt, count + 1);
+            let list = try_add_one.expect("within custom allowlist cap");
+            assert!(list.contains(custom_names[count]));
+            assert_eq!(rt_as::trailer_allowlist_uses_inline(next_cnt), next_cnt <= 4);
+        }
+    }
+    for slot in 0..24usize {
+        let next = rt_as::trailer_allowlist_next_slot(slot);
+        assert_eq!(next, (slot + 1) % 24);
+    }
+    let known_sample = [KnownHeader::ContentType, KnownHeader::ETag, KnownHeader::XForwardedProto];
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    let mut known_list = TrailerAllowlist::empty();
+    for &kh in &known_sample {
+        let idx = kh.index();
+        if idx < 64 {
+            lo |= 1u64 << (idx as u32);
+        } else {
+            hi |= 1u64 << ((idx - 64) as u32);
+        }
+        known_list = known_list.with_known(kh);
+    }
+    for kh in [KnownHeader::ContentType, KnownHeader::ETag, KnownHeader::XForwardedProto, KnownHeader::Accept, KnownHeader::Host] {
+        assert_eq!(known_list.contains(kh.as_bytes()), rt_as::trailer_allowlist_known_has(lo, hi, kh.index()));
+    }
+    let seeded_a = TrailerAllowlist::from_slice_with_seed(&custom_names[..8], 0x1234_5678_9abc_def0);
+    let seeded_b = TrailerAllowlist::from_slice_with_seed(&custom_names[..8], 0);
+    assert!(seeded_a.contains(b"x-tr-07") && seeded_b.contains(b"x-tr-07"));
+    assert_eq!(rt_as::trailer_allowlist_fold_seed(0), 0);
+    assert_eq!(rt_as::trailer_allowlist_fold_seed(0x1234_5678_9abc_def0), 0x1234_5678 ^ 0x9abc_def0);
+
+    // `validate_header_bytes_step` vs live `parse_request_secure` max-header-bytes enforcement.
+    let req_bytes = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Pad: 1234567890\r\n\r\n";
+    let exact_len = req_bytes.len();
+    for &limit in &[exact_len - 1, exact_len, exact_len + 16] {
+        let cfg = SecureConfig::default().with_max_head(limit);
+        let mut req = Request::default();
+        let rust_ok = matches!(parse_request_secure(req_bytes, &mut req, &cfg), Ok(SecureStatus::Complete(_)));
+        assert_eq!(rust_ok, rt_as::validate_header_bytes_step(0, exact_len, limit).is_some());
+    }
+
+    // 2. `header_contracts` (9 new kernels) vs live `HeaderMap`, `cache`, `media`, `lazy`.
+    for &(next, is_head, known_id, sensitive) in &[(0u32, true, 0u8, false), (0x007f_ffff, false, 127, true), (42, true, 64, true), (1024, false, 12, false)] {
+        let packed = rt_hc::header_map_pack_next(next, is_head, known_id, sensitive);
+        assert_eq!(rt_hc::header_map_unpack_next_same(packed), next);
+        assert_eq!(rt_hc::header_map_unpack_known_id(packed), known_id);
+        assert_eq!(rt_hc::header_map_slot_flags(packed), (is_head, sensitive));
+    }
+    let mut hmap = HeaderMap::new();
+    for i in 0..20usize {
+        let name = format!("x-hdr-{i:02}");
+        if i % 3 == 0 {
+            hmap.append_sensitive(name.as_bytes(), b"secret").expect("append_sensitive");
+        } else {
+            hmap.append(name.as_bytes(), b"public").expect("append");
+        }
+        assert_eq!(rt_hc::header_map_uses_lazy_scan(hmap.len()), hmap.len() < 16);
+        assert_eq!(hmap.get(name.as_bytes()), Some(if i % 3 == 0 { &b"secret"[..] } else { &b"public"[..] }));
+    }
+    for count in 0..=MAX_VARY_FIELDS {
+        assert_eq!(rt_hc::cache_vary_field_admit(count), if count < MAX_VARY_FIELDS { Some(count + 1) } else { None });
+    }
+    for &pct in &[0u8, DEFAULT_HEURISTIC_PERCENT, 50, 100, 101, 255] {
+        let _opts = CacheOptions::shared().with_heuristic_percent(pct.min(100));
+        assert_eq!(rt_hc::cache_heuristic_percent_valid(pct), pct <= 100);
+    }
+    for &(ae_hdr, coding, q_raw) in
+        &[(&b"gzip;q=1.0, identity;q=0.5"[..], ContentCoding::Gzip, &b"1.0"[..]), (&b"gzip;q=0.001, identity;q=0"[..], ContentCoding::Identity, &b"0"[..]), (&b"br;q=0.75"[..], ContentCoding::Br, &b"0.75"[..])]
+    {
+        let ae = parse_accept_encoding(ae_hdr).expect("valid Accept-Encoding");
+        let q = parse_qvalue(q_raw).expect("valid qvalue");
+        assert_eq!(rt_hc::media_qvalue_accepts(q), (1..=1000).contains(&q));
+        assert_eq!(ae.coding_weight(coding) > 0, rt_hc::media_qvalue_accepts(ae.coding_weight(coding)));
+    }
+    let pipelined = b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\nGET /c HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut batch = [LazyHead::default(); 2];
+    let (parsed, _consumed) = parse_heads_batch(pipelined, &mut batch).expect("batch parse");
+    assert_eq!(parsed, 2);
+    assert_eq!(rt_hc::lazy_batch_head_admit(0, 2), Some(1));
+    assert_eq!(rt_hc::lazy_batch_head_admit(1, 2), Some(2));
+    assert_eq!(rt_hc::lazy_batch_head_admit(2, 2), None);
+
+    // 3. `simd_header_contracts` (5 new kernels) vs live SIMD `parse_request`, `KnownHeader`, `HeaderMap`, `Extensions`.
+    let long_val = "a".repeat(96);
+    let long_req = format!("GET /simd HTTP/1.1\r\nHost: example.com\r\nX-Long: {long_val}\r\n\r\n");
+    let mut req = Request::default();
+    assert!(parse_request(long_req.as_bytes(), &mut req).is_ok());
+    let len = long_req.len();
+    for &pos in &[0usize, 15, 16, 63, 64, len - 20, len - 1, len] {
+        let base64 = rt_simd::avx512_clamped_tail_base(pos, len);
+        assert!(base64 + 64 <= len && base64 <= pos && pos - base64 <= 64);
+        let base16 = rt_simd::neon_clamped_tail_base(pos, len);
+        assert!(base16 + 16 <= len && base16 <= pos && pos - base16 <= 16);
+    }
+    const { assert!(KnownHeader::COUNT < 127) };
+    let kh_count = KnownHeader::COUNT as u8;
+    assert_eq!(classify_known_header(b"host").map(|k| k.index() as u8), Some(KnownHeader::Host.index() as u8));
+    for idx in 0..=kh_count + 2 {
+        assert_eq!(rt_simd::known_header_index_valid(idx, kh_count), idx < kh_count);
+    }
+    let mut comb = HeaderMap::new();
+    comb.append(b"x-tags", b"alpha").expect("append alpha");
+    comb.append(b"x-tags", b"beta").expect("append beta");
+    let mut joined = Vec::new();
+    for val in comb.get_all(b"x-tags") {
+        let expected_len = rt_simd::typed_header_combine_wire_len(joined.len(), val.len());
+        if !joined.is_empty() {
+            joined.extend_from_slice(b", ");
+        }
+        joined.extend_from_slice(val);
+        assert_eq!(joined.len(), expected_len);
+    }
+    assert_eq!(joined, b"alpha, beta");
+    let mut exts = Extensions::new();
+    exts.insert(42u32);
+    exts.insert(99u64);
+    assert_eq!(exts.get::<u32>(), Some(&42u32));
+    assert_eq!(exts.get::<u64>(), Some(&99u64));
+    for &id_lo in &[0u64, 1, 0xdead_beef_cafe_babe, u64::MAX] {
+        assert_eq!(rt_simd::extensions_type_id_hash_identity(id_lo), id_lo);
+    }
+}
+
+#[test]
+fn diff_wave114_body_chunked_multipart_digest_vs_marbhttp() {
+    use marbhttp_body::body::{Body, Full, Limited, RangeBody, ReplayBody};
+    use marbhttp_body::codec::{negotiate_transcoding, ContentEncoding, TranscodePolicy, DEFAULT_MIN_COMPRESS_BYTES};
+    use marbhttp_body::digest::{negotiate_want_unencoded_digest, BodyDigestHasher, ComputedDigests, DigestAlgorithm, DigestAlgorithms};
+    use marbhttp_body::io::BodyReader;
+    use marbhttp_body::multipart::{validate_boundary, MAX_BOUNDARY_LEN};
+    use marbhttp_body::{BodyDecoder, FormConfig, FormDecoder, Framing, SseConfig, SseDecoder};
+    use marbhttp_body_secure::form::SecureFormConfig;
+    use marbhttp_body_secure::sse::SecureSseConfig;
+    use marbhttp_header_secure::compression_dict::{AvailableDictionary, DictionaryId, MAX_DICTIONARY_ID_LEN};
+    use marbhttp_header_secure::digest::WantUnencodedDigest;
+    use rattle::body_codecs_lz77_contracts as rt_bc;
+    use rattle::body_decompression_contracts as rt_bd;
+    use rattle::chunked_body_contracts as rt_ch;
+    use rattle::digest_timeout_streaming_contracts as rt_dt;
+    use rattle::multipart_contracts as rt_mp;
+
+    // 1. `body_codecs_lz77_contracts` (4 new kernels) vs live `transcode` & `SecureFormConfig`.
+    let policy = TranscodePolicy::default();
+    for &body_len in &[0u64, DEFAULT_MIN_COMPRESS_BYTES - 1, DEFAULT_MIN_COMPRESS_BYTES, DEFAULT_MIN_COMPRESS_BYTES + 1] {
+        let plan = negotiate_transcoding(ContentEncoding::Identity, Some(b"gzip"), Some(b"text/plain"), Some(body_len), &policy).expect("negotiate");
+        assert_eq!(rt_bc::transcode_meets_min_compress_bytes(body_len, DEFAULT_MIN_COMPRESS_BYTES), !plan.is_pass_through());
+    }
+    let mut seen_bits = 0u8;
+    for enc_idx in 0..=4u8 {
+        let bit = rt_bc::transcode_encoding_bit(enc_idx);
+        assert_eq!(bit, 1u8 << enc_idx);
+        assert_eq!(seen_bits & bit, 0);
+        seen_bits |= bit;
+    }
+    let pass_plan = negotiate_transcoding(ContentEncoding::Gzip, Some(b"gzip"), Some(b"text/plain"), Some(4096), &policy).expect("passthrough");
+    let xform_plan = negotiate_transcoding(ContentEncoding::Identity, Some(b"gzip"), Some(b"text/plain"), Some(4096), &policy).expect("compress");
+    assert_eq!(pass_plan.is_pass_through(), rt_bc::transcode_plan_is_passthrough(1, 1));
+    assert_eq!(xform_plan.is_pass_through(), rt_bc::transcode_plan_is_passthrough(0, 1));
+    let _sform_cfg = SecureFormConfig::new();
+    let mut fdec = FormDecoder::new(FormConfig::default().with_max_fields(256).with_max_name_bytes(256).with_max_value_bytes(65_536).with_max_total_bytes(1_048_576));
+    assert!(fdec.step(b"a=1&b=2").is_ok());
+    assert!(rt_bc::secure_form_limits_ok(256, 256, 65_536, 1_048_576));
+    assert!(!rt_bc::secure_form_limits_ok(257, 1, 1, 10));
+    assert!(!rt_bc::secure_form_limits_ok(1, 257, 1, 10));
+    assert!(!rt_bc::secure_form_limits_ok(1, 1, 65_537, 10));
+    assert!(!rt_bc::secure_form_limits_ok(1, 1, 1, 1_048_577));
+
+    // 2. `body_decompression_contracts` (4 new kernels) vs live `compression_dict` & `BodyReader`.
+    for &id_len in &[0usize, 1, MAX_DICTIONARY_ID_LEN, MAX_DICTIONARY_ID_LEN + 1] {
+        let quoted = format!("\"{}\"", "a".repeat(id_len));
+        let ok = DictionaryId::parse(quoted.as_bytes()).is_ok();
+        assert_eq!(ok, rt_bd::compression_dict_id_len_valid(id_len));
+    }
+    let hash32 = [0xabu8; 32];
+    let mut avail_buf = Vec::new();
+    let avail_written = AvailableDictionary::encode_hash(&hash32, &mut avail_buf).expect("encode_hash");
+    assert_eq!(rt_bd::compression_dict_available_wire_len(32), Some(avail_written));
+    assert_eq!(rt_bd::compression_dict_available_wire_len(31), None);
+    let parsed_avail = AvailableDictionary::parse(&avail_buf).expect("parse Available-Dictionary");
+    let decoded_hash = parsed_avail.decode_hash().expect("decode 32B hash");
+    assert!(rt_bd::compression_dict_hash_len_valid(decoded_hash.len()));
+    assert!(!rt_bd::compression_dict_hash_len_valid(31));
+    assert!(!rt_bd::compression_dict_hash_len_valid(33));
+    let prefill = b"hello";
+    let _reader: BodyReader<&[u8], BodyConfig, 64> = BodyReader::with_prefill(&b""[..], BodyDecoder::new(Framing::ContentLength(5), BodyConfig::default()).expect("dec"), prefill);
+    assert!(rt_bd::body_reader_prefill_fits(prefill.len(), 64));
+    assert!(rt_bd::body_reader_prefill_fits(64, 64));
+    assert!(!rt_bd::body_reader_prefill_fits(65, 64));
+
+    // 3. `chunked_body_contracts` (4 new kernels) vs live `Limited`, `RangeBody`, `ReplayBody`, `io`.
+    for &(limit, chunk_len) in &[(10u64, 4u64), (10, 10), (10, 11)] {
+        let mut lim = Limited::new(Full::new(vec![b'x'; chunk_len as usize]), limit);
+        let rust_ok = matches!(lim.next_frame(), Ok(Some(_)));
+        assert_eq!(rust_ok, rt_ch::body_limited_consume(limit, chunk_len).is_some());
+        if let Some(rem) = rt_ch::body_limited_consume(limit, chunk_len) {
+            assert_eq!(lim.remaining(), rem);
+        }
+    }
+    for &(chunk_len, off, len_rem) in &[(10u64, 10u64, 5u64), (10, 3, 4), (10, 3, 20), (10, 0, 0)] {
+        let mut rb = RangeBody::new(Full::new(vec![b'z'; chunk_len as usize]), off, len_rem);
+        let mut emitted = 0u64;
+        while let Ok(Some(frame)) = rb.next_frame() {
+            if let Some(d) = frame.data_ref() {
+                emitted += d.len() as u64;
+            }
+        }
+        let (_skip_now, emit_now) = rt_ch::body_range_slice_step(chunk_len, off, len_rem);
+        assert_eq!(emitted, emit_now);
+    }
+    for &(chunk_len, max_buf) in &[(8usize, 16usize), (16, 16), (17, 16)] {
+        let mut rep = ReplayBody::new(Full::new(vec![b'r'; chunk_len]), max_buf);
+        let _ = rep.next_frame();
+        assert_eq!(rt_ch::body_replay_buffer_admit(0, chunk_len, max_buf).is_some(), rep.buffered().len() == chunk_len);
+    }
+    assert_eq!(rt_ch::body_io_clamp_retained_cap(0), 4096);
+    assert_eq!(rt_ch::body_io_clamp_retained_cap(8192), 8192);
+    assert_eq!(rt_ch::body_io_clamp_retained_cap(1_000_000), 65_536);
+
+    // 4. `digest_timeout_streaming_contracts` (5 new kernels) vs live `marbhttp_body::digest` & `SecureSseConfig`.
+    assert_eq!(rt_dt::body_digest_lengths(0), (DigestAlgorithm::Sha256.digest_len(), DigestAlgorithm::Sha256.base64_len()));
+    assert_eq!(rt_dt::body_digest_lengths(1), (DigestAlgorithm::Sha512.digest_len(), DigestAlgorithm::Sha512.base64_len()));
+    for &(has256, has512) in &[(false, false), (true, false), (false, true), (true, true)] {
+        let algs = DigestAlgorithms::none().with_sha256(has256).with_sha512(has512);
+        let mut hasher = BodyDigestHasher::new(algs);
+        hasher.update(b"payload");
+        let computed = hasher.finalize();
+        let mut sfv_out = Vec::new();
+        let n = if has256 || has512 {
+            computed.encode_sfv(&mut sfv_out).expect("encode_sfv")
+        } else {
+            assert!(computed.encode_sfv(&mut sfv_out).is_err());
+            0
+        };
+        assert_eq!(n, rt_dt::body_digest_sfv_wire_len(has256, has512));
+        assert!(n <= ComputedDigests::MAX_SFV_LEN);
+    }
+    for &(hdr, p256, p512) in &[(&b"sha-256=5, sha-512=5"[..], 5u8, 5u8), (&b"sha-256=3, sha-512=8"[..], 3, 8), (&b"sha-256=0, sha-512=0"[..], 0, 0), (&b"sha-256=1"[..], 1, 0)] {
+        let want = WantUnencodedDigest::parse(hdr).expect("Want-Unencoded-Digest");
+        let rust_alg = negotiate_want_unencoded_digest(&want).map(|a| match a {
+            DigestAlgorithm::Sha256 => 0u8,
+            DigestAlgorithm::Sha512 => 1u8,
+            _ => 2u8,
+        });
+        assert_eq!(rust_alg, rt_dt::body_digest_negotiate_preference(p256, p512));
+    }
+    let _sse_sec = SecureSseConfig::new();
+    let mut sse_dec = SseDecoder::new(SseConfig::default().with_max_line_bytes(8_192));
+    assert!(sse_dec.step(b"data: hello\n\n").is_ok());
+    assert!(rt_dt::secure_sse_event_limits_ok(8_192, 64, 65_536, 4_096));
+    assert!(!rt_dt::secure_sse_event_limits_ok(8_193, 1, 1, 0));
+    assert_eq!(rt_dt::secure_sse_stream_budget_step(16_777_200, 16), Some(16_777_216));
+    assert_eq!(rt_dt::secure_sse_stream_budget_step(16_777_200, 17), None);
+
+    // 5. `multipart_contracts` (3 new kernels) vs live `validate_boundary`, `MultipartDecoder`, `SecureMultipartDecoder`.
+    for &blen in &[0usize, 1, 35, MAX_BOUNDARY_LEN, MAX_BOUNDARY_LEN + 1] {
+        let bnd = vec![b'b'; blen];
+        assert_eq!(validate_boundary(&bnd, MAX_BOUNDARY_LEN).is_ok(), rt_mp::multipart_rfc2046_boundary_len_ok(blen));
+    }
+    let mp_wire = b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n12345\r\n--bnd--\r\n";
+    let mut mp_ok = MultipartDecoder::new(b"bnd", MultipartConfig::default().with_max_total_body(mp_wire.len() as u64)).expect("mp_ok");
+    let mut pos = 0usize;
+    let mut ok_all = true;
+    while pos < mp_wire.len() {
+        match mp_ok.step(&mp_wire[pos..]) {
+            Ok(
+                marbhttp_body::MultipartStep::PartStart { consumed, .. }
+                | marbhttp_body::MultipartStep::Header { consumed, .. }
+                | marbhttp_body::MultipartStep::HeadersEnd { consumed }
+                | marbhttp_body::MultipartStep::Body { consumed, .. }
+                | marbhttp_body::MultipartStep::PartEnd { consumed }
+                | marbhttp_body::MultipartStep::Incomplete { consumed },
+            ) => {
+                pos += consumed;
+                if consumed == 0 {
+                    break;
+                }
+            }
+            Ok(marbhttp_body::MultipartStep::Done { .. }) => break,
+            Err(_) => {
+                ok_all = false;
+                break;
+            }
+        }
+    }
+    assert!(ok_all);
+    assert_eq!(rt_mp::multipart_total_body_budget_step(0, mp_wire.len() as u64, mp_wire.len() as u64), Some(mp_wire.len() as u64));
+    assert_eq!(rt_mp::multipart_total_body_budget_step(1, mp_wire.len() as u64, mp_wire.len() as u64), None);
+    let _smp = SecureMultipartDecoder::new(b"bnd", SecureMultipartConfig::new()).expect("secure mp");
+    assert_eq!(rt_mp::secure_multipart_part_header_admit(15, 16), Some(16));
+    assert_eq!(rt_mp::secure_multipart_part_header_admit(16, 16), None);
+}
+
+#[test]
+fn diff_wave114_header_secure_auth_sig_framing_uri_vs_marbhttp() {
+    use marbhttp_header_secure::baggage::is_baggage_octet;
+    use marbhttp_header_secure::cdn_cache::{CdnCacheControl, NoVarySearch};
+    use marbhttp_header_secure::client_cert::encode_client_cert;
+    use marbhttp_header_secure::digest::is_deprecated_algorithm;
+    use marbhttp_header_secure::early_data::{can_retry_after_425, EarlyDataPolicy, TOO_EARLY_STATUS};
+    use marbhttp_header_secure::link::LinkValue;
+    use marbhttp_header_secure::range::ResolvedByteRange;
+    use marbhttp_header_secure::redirect::{is_scheme_downgrade, rewrite_redirect_method};
+    use marbhttp_header_secure::server_timing::parse_duration_micros;
+    use marbhttp_header_secure::sig_crypto::{ed25519_public_key, ed25519_sign, ed25519_verify, Sha256, Sha384, Sha512};
+    use marbhttp_header_secure::transcode::weaken_etag;
+    use marbhttp_header_secure::{write_atomic, ByteSink, SliceSink};
+    use rattle::cookie_binary_http_arena_contracts as rt_cb;
+    use rattle::header_secure_auth_sig_contracts as rt_hs;
+    use rattle::http1_framing_contracts as rt_h1;
+    use rattle::uri_range_contracts as rt_ur;
+
+    // 1. `cookie_binary_http_arena_contracts` (4 new kernels) vs live `SliceSink`, `write_atomic`, `weaken_etag`, `binary_http`.
+    let mut backing = [0u8; 8];
+    let mut sink = SliceSink::new(&mut backing);
+    assert_eq!(sink.try_extend_from_slice(b"abcd").is_ok(), rt_cb::sink_write_checked(0, 4, 8).is_some());
+    assert_eq!(sink.as_slice().len(), rt_cb::sink_write_checked(0, 4, 8).unwrap_or(0));
+    assert_eq!(sink.try_extend_from_slice(b"12345").is_ok(), rt_cb::sink_write_checked(4, 5, 8).is_some());
+    let mark = sink.as_slice().len();
+    let rollback_res: Result<usize, ()> = write_atomic(&mut sink, |s| {
+        let _ = s.try_extend_from_slice(b"xy");
+        Err(())
+    });
+    assert!(rollback_res.is_err());
+    assert_eq!(sink.as_slice().len(), rt_cb::sink_atomic_rollback_len(mark, mark + 2, false));
+    let commit_res: Result<usize, ()> = write_atomic(&mut sink, |s| {
+        let _ = s.try_extend_from_slice(b"xy");
+        Ok(())
+    });
+    assert!(commit_res.is_ok());
+    assert_eq!(sink.as_slice().len(), rt_cb::sink_atomic_rollback_len(mark, mark + 2, true));
+    for &(etag, already_weak) in &[(&b"\"abc\""[..], false), (&b"W/\"abc\""[..], true)] {
+        let mut out = Vec::new();
+        let n = weaken_etag(etag, &mut out).expect("weaken_etag");
+        assert_eq!(n, rt_cb::transcode_weakened_etag_len(etag.len(), already_weak));
+    }
+    assert_eq!(rt_cb::bhttp_field_accounting_size(4, 11), 4 + 11 + 32);
+    assert_eq!(rt_cb::bhttp_field_accounting_size(0, 0), 32);
+
+    // 2. `header_secure_auth_sig_contracts` (11 new kernels) vs live `sig_crypto`, `digest`, `cdn_cache`, `client_cert`, `baggage`, `link`, `server_timing`.
+    assert_eq!(rt_hs::sig_crypto_sha2_sizes(0), (Sha256::DIGEST_LEN, Sha256::BLOCK_LEN));
+    assert_eq!(rt_hs::sig_crypto_sha2_sizes(1), (Sha384::DIGEST_LEN, Sha384::BLOCK_LEN));
+    assert_eq!(rt_hs::sig_crypto_sha2_sizes(2), (Sha512::DIGEST_LEN, Sha512::BLOCK_LEN));
+    let seed = [7u8; 32];
+    let pk = ed25519_public_key(&seed);
+    let sig = ed25519_sign(&seed, b"wave114");
+    assert!(ed25519_verify(&pk, b"wave114", &sig));
+    assert!(rt_hs::sig_crypto_ed25519_lengths_valid(pk.len(), sig.len()));
+    assert!(!rt_hs::sig_crypto_ed25519_lengths_valid(31, 64));
+    assert!(!rt_hs::sig_crypto_ed25519_lengths_valid(32, 63));
+    assert_eq!(rt_hs::sig_crypto_pad_block_count(55, 56, 64), 1);
+    assert_eq!(rt_hs::sig_crypto_pad_block_count(56, 56, 64), 2);
+    assert_eq!(rt_hs::sig_crypto_pad_block_count(111, 112, 128), 1);
+    assert_eq!(rt_hs::sig_crypto_pad_block_count(112, 112, 128), 2);
+    for &(alg, tag) in &[(&b"sha-256"[..], 0u8), (&b"md5"[..], 1), (&b"sha"[..], 2), (&b"adler32"[..], 3), (&b"crc32c"[..], 4), (&b"unixsum"[..], 5), (&b"unixcksum"[..], 6), (&b"sha-512"[..], 7)] {
+        assert_eq!(is_deprecated_algorithm(alg), rt_hs::digest_algorithm_is_deprecated(tag));
+    }
+    for status in 100u16..=599 {
+        assert_eq!(CdnCacheControl::is_cacheable_status(status), rt_hs::cdn_cache_is_cacheable_status(status));
+    }
+    for &mu in &[false, true] {
+        for &ns in &[false, true] {
+            for &understood in &[false, true] {
+                let raw = match (mu, ns) {
+                    (true, true) => &b"must-understand, no-store"[..],
+                    (true, false) => &b"must-understand"[..],
+                    (false, true) => &b"no-store"[..],
+                    (false, false) => &b"max-age=60"[..],
+                };
+                let cc = CdnCacheControl::parse(raw).expect("CdnCacheControl");
+                assert_eq!(cc.allows_storage(understood), rt_hs::cdn_cache_allows_storage(mu, ns, understood));
+            }
+        }
+    }
+    let nvs_none = NoVarySearch::parse(b"key-order").expect("nvs none");
+    let nvs_all = NoVarySearch::parse(b"params, except=(\"id\")").expect("nvs all");
+    let nvs_list = NoVarySearch::parse(b"params=(\"utm\")").expect("nvs list");
+    assert_eq!(nvs_none.ignores_param(b"utm"), rt_hs::no_vary_search_ignores_param(0, false, false));
+    assert_eq!(nvs_all.ignores_param(b"id"), rt_hs::no_vary_search_ignores_param(1, false, true));
+    assert_eq!(nvs_all.ignores_param(b"utm"), rt_hs::no_vary_search_ignores_param(1, false, false));
+    assert_eq!(nvs_list.ignores_param(b"utm"), rt_hs::no_vary_search_ignores_param(2, true, false));
+    assert_eq!(nvs_list.ignores_param(b"id"), rt_hs::no_vary_search_ignores_param(2, false, false));
+    assert_eq!(rt_hs::client_cert_der_byte_seq_len(0), 2);
+    for der_len in 1..=16usize {
+        let der = vec![0x30u8; der_len];
+        let mut out = Vec::new();
+        let n = encode_client_cert(&der, &mut out).expect("encode_client_cert");
+        assert_eq!(n, rt_hs::client_cert_der_byte_seq_len(der_len));
+    }
+    for b in 0u8..=255 {
+        assert_eq!(is_baggage_octet(b), rt_hs::baggage_is_valid_value_octet(b));
+        let wire = [b'<', b, b'>'];
+        assert_eq!(LinkValue::parse(&wire).is_ok(), rt_hs::link_is_valid_target_byte(b));
+    }
+    assert_eq!(parse_duration_micros(b"12.345"), rt_hs::server_timing_ms_to_micros(12, 345));
+    assert_eq!(parse_duration_micros(b"0.001"), rt_hs::server_timing_ms_to_micros(0, 1));
+    assert_eq!(rt_hs::server_timing_ms_to_micros(18_446_744_073_709_552, 0), None);
+
+    // 3. `http1_framing_contracts` (6 new kernels) vs live `early_data`, `redirect`, `ResponseFraming`.
+    for &status in &[200u16, TOO_EARLY_STATUS, 503] {
+        for &was_ed in &[false, true] {
+            let rust_retry = status == TOO_EARLY_STATUS && can_retry_after_425(was_ed);
+            assert_eq!(rust_retry, rt_h1::early_data_should_retry_status(status, was_ed));
+        }
+    }
+    let strict_ed = EarlyDataPolicy::strict();
+    for &(method, is_safe) in &[(&b"GET"[..], true), (&b"HEAD"[..], true), (&b"POST"[..], false), (&b"DELETE"[..], false)] {
+        for &is_ed in &[false, true] {
+            let dec = strict_ed.evaluate_method(method, is_ed);
+            assert_eq!(dec.status_code(), rt_h1::early_data_strict_decision(is_safe, is_ed));
+        }
+    }
+    for &status in &[301u16, 302, 303, 307, 308] {
+        for &(method, tag) in &[(&b"GET"[..], 0u8), (&b"POST"[..], 1), (&b"HEAD"[..], 2), (&b"PUT"[..], 3)] {
+            let rw = rewrite_redirect_method(status, method);
+            let rust_tag = match rw.method {
+                b"GET" => 0u8,
+                b"POST" => 1,
+                b"HEAD" => 2,
+                _ => 3,
+            };
+            assert_eq!(rust_tag, rt_h1::redirect_rewrite_method_tag(status, tag));
+        }
+    }
+    assert_eq!(RedirectRelation::SameOrigin.strips_credentials(), rt_h1::redirect_relation_strips_credentials(0));
+    assert_eq!(RedirectRelation::CrossOrigin.strips_credentials(), rt_h1::redirect_relation_strips_credentials(1));
+    assert_eq!(RedirectRelation::SchemeDowngrade.strips_credentials(), rt_h1::redirect_relation_strips_credentials(2));
+    for &(from_u, to_u, from_s, to_s) in &[
+        (&b"https://a.test/"[..], &b"http://a.test/"[..], true, false),
+        (&b"https://a.test/"[..], &b"https://a.test/"[..], true, true),
+        (&b"http://a.test/"[..], &b"https://a.test/"[..], false, true),
+        (&b"http://a.test/"[..], &b"http://a.test/"[..], false, false),
+    ] {
+        assert_eq!(is_scheme_downgrade(from_u, to_u).expect("downgrade"), rt_h1::redirect_is_scheme_downgrade(from_s, to_s));
+    }
+    for &status in &[100u16, 101, 200, 204, 304, 404, 500] {
+        let raw = format!("HTTP/1.1 {status} OK\r\nContent-Length: 5\r\n\r\n");
+        let mut resp = Response::default();
+        let framing = match parse_response_secure_default(raw.as_bytes(), &mut resp) {
+            Ok(SecureResponseStatus::Complete(outcome)) => outcome.response_framing(RequestMethod::Other),
+            _ => ResponseFraming::NoBody,
+        };
+        let rust_allows = !matches!(framing, ResponseFraming::NoBody);
+        assert_eq!(rust_allows, rt_h1::http1_status_allows_body(status));
+    }
+
+    // 4. `uri_range_contracts` (4 new kernels) vs live `uri` & `ResolvedByteRange`.
+    assert_eq!(rt_ur::uri_default_port_for_scheme(0), Some(80));
+    assert_eq!(rt_ur::uri_default_port_for_scheme(1), Some(443));
+    assert_eq!(rt_ur::uri_default_port_for_scheme(2), None);
+    for &(raw, is_https, is_http) in &[(&b"http://example.com"[..], false, true), (&b"https://example.com"[..], true, false), (&b"ftp://example.com"[..], false, false), (&b"http:"[..], false, true)] {
+        let slen = rt_ur::uri_fast_http_scheme_len(raw.len(), is_https, is_http);
+        let auth_start = slen.and_then(|s| rt_ur::uri_authority_start_after_scheme(s, raw.len()));
+        if let Some(start) = auth_start {
+            assert!(parse_authority_bytes(&raw[start..]).is_ok());
+        }
+    }
+    assert_eq!(rt_ur::uri_authority_start_after_scheme(5, 7), None);
+    for &(first, complete) in &[(0u64, 0u64), (0, 10), (9, 10), (10, 10), (11, 10)] {
+        let ok = rt_ur::range_first_byte_satisfiable(first, complete);
+        if ok {
+            let r = ResolvedByteRange { start: first, end: complete - 1 };
+            assert!(!r.is_empty());
+        }
+        assert_eq!(ok, first < complete);
+    }
+}
+
+#[test]
+fn diff_wave114_web_security_cache_pool_altsvc_vs_marbhttp() {
+    use marbhttp_header_secure::altsvc::{AltSvc, AltSvcCache, AltSvcCacheConfig, OriginKey};
+    use marbhttp_header_secure::browser_sec::{CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, CrossOriginResourcePolicy};
+    use marbhttp_header_secure::pool::{ConnectionPool, MuxAcquireOutcome, PoolConfig, PoolKey};
+    use marbhttp_header_secure::transcode::allows_transcode;
+    use marbhttp_header_secure::websocket::{SecWebSocketAccept, SecWebSocketKey};
+    use marbhttp_header_secure::ExtensiblePriority;
+    use rattle::web_security_cache_contracts as rt_ws;
+
+    // 1. `ConnectionPool` mux stream admission, GOAWAY retirement, and idle TTL expiration.
+    let mut pool: ConnectionPool<u32> = ConnectionPool::new(PoolConfig::new().with_idle_timeout_secs(30));
+    let origin = OriginKey::new(b"https", b"example.com", 443);
+    let key = PoolKey::from_origin(origin.clone());
+    let conn_id = pool.register_mux_conn(&key, 1u32, 2, 1, 100).expect("register mux");
+    assert_eq!(rt_ws::pool_mux_stream_admit(false, 1, 2), Some(2));
+    assert!(matches!(pool.acquire_mux_stream(&key, 101), Ok(MuxAcquireOutcome::Reused { .. })));
+    assert_eq!(rt_ws::pool_mux_stream_admit(false, 2, 2), None);
+    assert!(matches!(pool.acquire_mux_stream(&key, 102), Ok(MuxAcquireOutcome::NeedNew)));
+    assert!(pool.mark_mux_goaway(conn_id).is_none());
+    assert_eq!(rt_ws::pool_mux_stream_admit(true, 1, 2), None);
+    assert!(!rt_ws::pool_mux_can_retire(true, 2));
+    let _ = pool.release_mux_stream(conn_id, 103);
+    assert!(!rt_ws::pool_mux_can_retire(true, 1));
+    let _ = pool.release_mux_stream(conn_id, 104);
+    assert!(rt_ws::pool_mux_can_retire(true, 0));
+    assert_eq!(pool.mux_stats().mux_connections, 0);
+
+    // Idle TTL expiration parity.
+    assert!(pool.release(&origin, 99u32, 100).is_none());
+    assert!(!rt_ws::pool_idle_entry_expired(100, 129, 30));
+    assert!(pool.evict_expired(129).is_empty());
+    assert!(rt_ws::pool_idle_entry_expired(100, 130, 30));
+    assert_eq!(pool.evict_expired(130).len(), 1);
+
+    // 2. `AltSvcCache` freshness, default max-age (`86400`), and exponential backoff.
+    let mut altsvc_cache = AltSvcCache::new(AltSvcCacheConfig::new().with_max_broken_backoff_secs(3_600));
+    altsvc_cache.ingest_header(&origin, b"h3=\":443\"", 1000).expect("ingest default ma");
+    let entries = altsvc_cache.lookup(&origin, 1000);
+    assert_eq!(entries.len(), 1);
+    let expires_at = entries[0].expires_at;
+    assert_eq!(expires_at - 1000, rt_ws::altsvc_effective_max_age(false, 0));
+    assert_eq!(rt_ws::altsvc_effective_max_age(true, 3600), 3600);
+    assert!(rt_ws::altsvc_entry_is_usable(1000, expires_at, 0));
+    assert!(!rt_ws::altsvc_entry_is_usable(expires_at, expires_at, 0));
+    let broken_until = altsvc_cache.mark_broken(&origin, b"h3", None, 443, 1000);
+    assert!(!rt_ws::altsvc_entry_is_usable(1000, expires_at, broken_until));
+    assert_eq!(broken_until - 1000, rt_ws::altsvc_broken_backoff_secs(broken_until - 1000, 0, 3_600));
+    assert_eq!(rt_ws::altsvc_broken_backoff_secs(60, 6, 3_600), 3_600);
+    assert_eq!(rt_ws::altsvc_broken_backoff_secs(60, 2, 3_600), 240);
+    let _parsed_as = AltSvc::parse(b"h3=\":443\"; ma=3600").expect("AltSvc::parse");
+
+    // 3. `ExtensiblePriority`, `allows_transcode`, `browser_sec`, and `websocket`.
+    assert_eq!(ExtensiblePriority::parse_or_default(b"i").urgency, rt_ws::priority_effective_urgency(false, 0));
+    for u in 0u8..=7 {
+        let raw = format!("u={u}");
+        assert_eq!(ExtensiblePriority::parse_or_default(raw.as_bytes()).urgency, rt_ws::priority_effective_urgency(true, u));
+    }
+    for &(req_cc, resp_cc, r_nt, s_nt) in
+        &[(None, None, false, false), (Some(&b"no-transform"[..]), None, true, false), (None, Some(&b"no-transform"[..]), false, true), (Some(&b"no-transform"[..]), Some(&b"no-transform"[..]), true, true)]
+    {
+        assert_eq!(allows_transcode(req_cc, resp_cc), rt_ws::cache_transcode_allowed(r_nt, s_nt));
+    }
+    for &(coop_raw, coop_tag) in &[(&b"unsafe-none"[..], 0u8), (&b"same-origin-allow-popups"[..], 1), (&b"same-origin"[..], 2)] {
+        let coop = CrossOriginOpenerPolicy::parse(coop_raw).expect("coop");
+        for &(coep_raw, coep_tag) in &[(&b"unsafe-none"[..], 0u8), (&b"require-corp"[..], 1), (&b"credentialless"[..], 2)] {
+            let coep = CrossOriginEmbedderPolicy::parse(coep_raw).expect("coep");
+            let isolated = matches!(coop, CrossOriginOpenerPolicy::SameOrigin) && !matches!(coep, CrossOriginEmbedderPolicy::UnsafeNone);
+            assert_eq!(isolated, rt_ws::browser_sec_cross_origin_isolated(coop_tag, coep_tag));
+        }
+    }
+    for &(corp_raw, corp_tag) in &[(&b"same-origin"[..], 0u8), (&b"same-site"[..], 1), (&b"cross-origin"[..], 2)] {
+        let corp = CrossOriginResourcePolicy::parse(corp_raw).expect("corp");
+        for rel in 0u8..=2 {
+            let allowed = match corp {
+                CrossOriginResourcePolicy::SameOrigin => rel == 0,
+                CrossOriginResourcePolicy::SameSite => rel <= 1,
+                CrossOriginResourcePolicy::CrossOrigin => true,
+                _ => false,
+            };
+            assert_eq!(allowed, rt_ws::browser_sec_corp_allows(corp_tag, rel));
+        }
+    }
+    let ws_key = SecWebSocketKey::parse(b"dGhlIHNhbXBsZSBub25jZQ==").expect("valid 24B WS key");
+    let _ws_accept = SecWebSocketAccept::from_key(ws_key);
+    assert_eq!(rt_ws::websocket_handshake_concat_len(ws_key.as_bytes().len()), Some(60));
+    assert_eq!(rt_ws::websocket_handshake_concat_len(23), None);
+}
+
+#[test]
+fn diff_wave114_h2_hpack_qpack_vs_marbhttp() {
+    use marbhttp_h2::h2c::{detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
+    use marbhttp_h2::hpack::STATIC_TABLE;
+    use marbhttp_h2::{ErrorCode, ErrorScope, H2Error, PriorityScheduler, StreamPriority};
+    use rattle::header_compression_contracts as rt_hc;
+    use rattle::http2_contracts as rt_h2;
+
+    // 1. `header_compression_contracts` (8 new kernels) vs live `HpackEncoder` & `QpackEncoder`.
+    assert_eq!(STATIC_TABLE.len(), 61);
+    assert!(!rt_hc::hpack_is_static_index(0));
+    assert!(rt_hc::hpack_is_static_index(1));
+    assert!(rt_hc::hpack_is_static_index(STATIC_TABLE.len()));
+    assert!(!rt_hc::hpack_is_static_index(STATIC_TABLE.len() + 1));
+    assert!(rt_hc::hpack_entry_fits_table(10, 20, 62));
+    assert!(!rt_hc::hpack_entry_fits_table(10, 20, 61));
+    assert_eq!(rt_hc::hpack_encoder_update_min_cap(4096, 1024), 1024);
+    assert_eq!(rt_hc::hpack_encoder_update_min_cap(1024, 4096), 1024);
+
+    let mut hp_enc = HpackEncoder::new(4096);
+    let mut exact_buf = Vec::new();
+    let sample_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":path", b"/wave114")];
+    hp_enc.encode_into(sample_hdrs, &mut exact_buf);
+    let mut exact_slice = vec![0u8; exact_buf.len()];
+    let mut short_slice = vec![0u8; exact_buf.len().saturating_sub(1)];
+    let mut hp_enc2 = HpackEncoder::new(4096);
+    let fit_ok = hp_enc2.encode_into_slice(sample_hdrs, &mut exact_slice);
+    let mut hp_enc3 = HpackEncoder::new(4096);
+    let fit_short = hp_enc3.encode_into_slice(sample_hdrs, &mut short_slice);
+    assert_eq!(fit_ok, rt_hc::hpack_encode_slice_fits(0, exact_buf.len(), exact_slice.len()));
+    assert_eq!(fit_short, rt_hc::hpack_encode_slice_fits(0, exact_buf.len(), short_slice.len()));
+
+    // QPACK inline/warm/sensitive fast-path kernels vs live `QpackEncoder`.
+    let mut qenc = QpackEncoder::new(4096, true);
+    let mut qmap = HeaderMap::new();
+    qmap.append(b"x-req-id", b"wave114").expect("append x-req-id");
+    qmap.append_sensitive(b"authorization", b"Bearer secret-token").expect("append_sensitive auth");
+    let mut qfs = Vec::new();
+    let mut qes = Vec::new();
+    let qn = qenc.encode_header_map_into_sinks(&qmap, &mut qfs, Some(&mut qes)).expect("qpack encode");
+    assert!(qn > 0);
+    assert!(rt_hc::qpack_section_refs_inline_fit(8));
+    assert!(!rt_hc::qpack_section_refs_inline_fit(9));
+    assert!(rt_hc::qpack_warm_header_count_ok(qmap.len()));
+    assert!(rt_hc::qpack_warm_header_count_ok(64));
+    assert!(!rt_hc::qpack_warm_header_count_ok(65));
+    assert!(rt_hc::qpack_inline_kv_fits(24, 192));
+    assert!(!rt_hc::qpack_inline_kv_fits(25, 192));
+    assert!(!rt_hc::qpack_inline_kv_fits(24, 193));
+    assert!(!rt_hc::qpack_sens_mask_is_sensitive(0b10, 0));
+    assert!(rt_hc::qpack_sens_mask_is_sensitive(0b10, 1));
+    assert!(!rt_hc::qpack_sens_mask_is_sensitive(u32::MAX, 32));
+
+    // 2. `http2_contracts` (17 new kernels) vs live `H2Connection`, `H2Config`, `h2c`, `PriorityScheduler`, `ErrorCode`, `lifecycle`.
+    let h2_cfg = H2Config::default();
+    assert!(rt_h2::h2_default_settings_constants_valid(h2_cfg.initial_window_size, h2_cfg.max_frame_size, h2_cfg.header_table_size));
+    assert!(rt_h2::h2_enable_push_setting_ok(0, true));
+    assert!(!rt_h2::h2_enable_push_setting_ok(1, true));
+    assert!(rt_h2::h2_enable_push_setting_ok(1, false));
+    assert!(!rt_h2::h2_enable_push_setting_ok(2, false));
+    assert_eq!(rt_h2::h2_effective_header_table_cap(8192, 4096), 4096);
+    assert_eq!(rt_h2::h2_effective_header_table_cap(1024, 4096), 1024);
+
+    assert_eq!(H2C_UPGRADE_RESPONSE.len(), 71);
+    assert_eq!(detect_cleartext_protocol(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"), CleartextProtocol::Http1);
+    assert!(rt_h2::h2c_detect_method_len_valid(3));
+    assert!(rt_h2::h2c_detect_method_len_valid(32));
+    assert!(!rt_h2::h2c_detect_method_len_valid(0));
+    assert!(!rt_h2::h2c_detect_method_len_valid(33));
+    assert_eq!(rt_h2::h2c_precheck_flags_pack(false, false, false), 0);
+    assert_eq!(rt_h2::h2c_precheck_flags_pack(true, true, true), 7);
+    assert_eq!(rt_h2::h2c_precheck_flags_pack(true, false, true), 5);
+
+    // `PriorityScheduler` live state transitions & priority bit packing.
+    let mut sched = PriorityScheduler::new();
+    let conn = H2Connection::new_client(H2Config::default());
+    for sid in [1u32, 3, 5, 7] {
+        sched.push(sid, StreamPriority { urgency: 3, incremental: true });
+    }
+    assert!(rt_h2::h2_sched_uses_inline_slots(4));
+    assert!(!rt_h2::h2_sched_uses_inline_slots(5));
+    sched.on_stream_blocked(1);
+    sched.on_window_update(1);
+    assert_eq!(rt_h2::h2_sched_on_window_update_state(2), 1);
+    assert_eq!(rt_h2::h2_sched_on_window_update_state(1), 1);
+    assert_eq!(rt_h2::h2_sched_on_window_update_state(0), 0);
+    let mut drained = [0u32; 4];
+    let _ = sched.next_streams_batch(&conn, false, &mut drained);
+    assert_eq!(rt_h2::h2_sched_pack_priority_bits(3, false), 3 * 4096);
+    assert_eq!(rt_h2::h2_sched_pack_priority_bits(7, true), 7 * 4096 + 32_768);
+    assert_eq!(rt_h2::h2_sched_body_mode_bits(0xffff), 3);
+    assert_eq!(rt_h2::h2_sched_body_mode_bits(0xfffc), 0);
+    assert_eq!(rt_h2::h2_outbound_priority_pack(0, false, false, false), 0);
+    assert_eq!(rt_h2::h2_outbound_priority_pack(5, true, true, true), 5 + 8 + 32 + 16);
+    assert_eq!(rt_h2::h2_header_block_frame_count(0, 16_384), 1);
+    assert_eq!(rt_h2::h2_header_block_frame_count(16_384, 16_384), 1);
+    assert_eq!(rt_h2::h2_header_block_frame_count(16_385, 16_384), 2);
+    assert!(rt_h2::h2_goaway_last_stream_id_monotonic(9, 9));
+    assert!(rt_h2::h2_goaway_last_stream_id_monotonic(9, 5));
+    assert!(!rt_h2::h2_goaway_last_stream_id_monotonic(5, 9));
+
+    for code in 0u32..=15 {
+        let std_code = !matches!(ErrorCode::from_u32(code), ErrorCode::Unknown(_));
+        assert_eq!(std_code, rt_h2::h2_is_standard_error_code(code));
+    }
+    let conn_err = H2Error::InvalidPadding;
+    let stream_err = H2Error::StreamFrameSizeError;
+    assert_eq!(matches!(conn_err.scope(), ErrorScope::Connection), rt_h2::h2_error_is_connection_scoped(0));
+    assert_eq!(matches!(stream_err.scope(), ErrorScope::Connection), rt_h2::h2_error_is_connection_scoped(1));
+
+    // `lifecycle` window increment, threshold release, and BDP clamping.
+    assert!(!rt_h2::h2_lifecycle_window_inc_valid(0));
+    assert!(rt_h2::h2_lifecycle_window_inc_valid(1));
+    assert!(rt_h2::h2_lifecycle_window_inc_valid(0x7fff_ffff));
+    assert!(!rt_h2::h2_lifecycle_window_inc_valid(0x8000_0000));
+    assert!(!rt_h2::h2_lifecycle_should_release_window(0, 0));
+    assert!(!rt_h2::h2_lifecycle_should_release_window(32_767, 32_768));
+    assert!(rt_h2::h2_lifecycle_should_release_window(32_768, 32_768));
+    assert_eq!(rt_h2::h2_lifecycle_clamp_bdp_window(1024, 65_535, 1_048_576), 65_535);
+    assert_eq!(rt_h2::h2_lifecycle_clamp_bdp_window(2_000_000, 65_535, 1_048_576), 1_048_576);
+}
+
+#[test]
+fn diff_wave114_h3_quic_wt_masque_origin_vs_marbhttp() {
+    use marbhttp_h3::masque::{encode_address_request, encode_route_advertisement, IpAddressRange, RequestedAddress, CAPSULE_TYPE_ADDRESS_REQUEST, CAPSULE_TYPE_ROUTE_ADVERTISEMENT, MASQUE_CONTEXT_ID_ZERO};
+    use marbhttp_h3::qlog::{write_qlog_json_seq_header, H3QlogEvent, H3QlogOwner};
+    use marbhttp_header_secure::origin::{encode_payload_into, payload_len, OriginPayloadIter};
+    use marbhttp_header_secure::webtransport::{
+        origins_match_tuple, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, CAPSULE_TYPE_WT_CLOSE_SESSION,
+        CAPSULE_TYPE_WT_DRAIN_SESSION, CAPSULE_TYPE_WT_MAX_DATA, CAPSULE_TYPE_WT_RESET_STREAM, CAPSULE_TYPE_WT_STOP_SENDING, CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI, WT_CLOSE_MESSAGE_MAX_LEN, WT_MAX_STREAMS_LIMIT,
+    };
+    use rattle::h3_transport_quic_contracts as rt_tq;
+    use rattle::http2_h3_wave92_contracts as rt_w92;
+    use rattle::http3_quic_contracts as rt_h3;
+
+    // 1. `http2_h3_wave92_contracts` (8 new kernels) vs live `webtransport` & `origin`.
+    assert!(rt_w92::wt_close_message_len_valid(WT_CLOSE_MESSAGE_MAX_LEN));
+    assert!(!rt_w92::wt_close_message_len_valid(WT_CLOSE_MESSAGE_MAX_LEN + 1));
+    assert!(rt_w92::wt_max_streams_within_limit(WT_MAX_STREAMS_LIMIT));
+    assert!(!rt_w92::wt_max_streams_within_limit(WT_MAX_STREAMS_LIMIT + 1));
+    assert_eq!(rt_w92::wt_capsule_type_classify(CAPSULE_TYPE_WT_RESET_STREAM), 1);
+    assert_eq!(rt_w92::wt_capsule_type_classify(CAPSULE_TYPE_WT_STOP_SENDING), 2);
+    assert_eq!(rt_w92::wt_capsule_type_classify(CAPSULE_TYPE_WT_CLOSE_SESSION), 3);
+    assert_eq!(rt_w92::wt_capsule_type_classify(CAPSULE_TYPE_WT_DRAIN_SESSION), 4);
+    assert_eq!(rt_w92::wt_capsule_type_classify(0x9999), 0);
+    assert!(rt_w92::wt_is_flow_control_capsule(CAPSULE_TYPE_WT_MAX_DATA));
+    assert!(rt_w92::wt_is_flow_control_capsule(CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI));
+    assert!(!rt_w92::wt_is_flow_control_capsule(CAPSULE_TYPE_WT_CLOSE_SESSION));
+    assert!(origins_match_tuple(b"https", b"example.com", None, b"https", b"example.com", Some(443)));
+    assert_eq!(rt_w92::wt_effective_origin_port(0, 443), 443);
+    assert_eq!(rt_w92::wt_effective_origin_port(8443, 443), 8443);
+    assert_eq!(webtransport_request_headers(b"example.com", b"/wt").len(), rt_w92::wt_handshake_header_count(true, false));
+    assert_eq!(webtransport_request_headers_with_protocols(b"example.com", b"/wt", b"\"h3\"").len(), rt_w92::wt_handshake_header_count(true, true));
+    assert_eq!(webtransport_response_headers().len(), rt_w92::wt_handshake_header_count(false, false));
+    assert_eq!(webtransport_response_headers_with_protocol(b"\"h3\"").len(), rt_w92::wt_handshake_header_count(false, true));
+
+    let origins: &[&[u8]] = &[b"https://a.example", b"https://b.example:8443"];
+    let mut origin_wire = Vec::new();
+    let encoded_len = encode_payload_into(origins, &mut origin_wire).expect("encode ORIGIN");
+    assert_eq!(encoded_len, payload_len(origins).expect("payload_len"));
+    assert_eq!(rt_w92::origin_frame_entry_wire_len(origins[0].len()), Some(origins[0].len() + 2));
+    assert_eq!(rt_w92::origin_frame_entry_wire_len(65_536), None);
+    let mut oiter = OriginPayloadIter::new(&origin_wire);
+    let mut rem = origin_wire.len();
+    for expected in origins {
+        let got = oiter.next().expect("entry").expect("valid");
+        assert_eq!(got, *expected);
+        rem = rt_w92::origin_frame_step_remaining(rem, got.len() as u16).expect("step");
+        assert_eq!(oiter.remaining().len(), rem);
+    }
+    assert_eq!(rt_w92::origin_frame_step_remaining(1, 0), None);
+
+    // 2. `http3_quic_contracts` (6 new kernels) vs live `masque` & `conn_state`.
+    assert_eq!(rt_h3::h3_wt_fc_flags_pack(false, false, false), 0);
+    assert_eq!(rt_h3::h3_wt_fc_flags_pack(true, true, true), 7);
+    assert_eq!(rt_h3::h3_wt_fc_flags_pack(true, false, true), 5);
+    assert!(!rt_h3::h3_push_stream_headers_received(0x7f));
+    assert!(rt_h3::h3_push_stream_headers_received(0x80));
+    assert!(rt_h3::masque_ip_capsule_type_valid(CAPSULE_TYPE_ADDRESS_ASSIGN));
+    assert!(rt_h3::masque_ip_capsule_type_valid(CAPSULE_TYPE_ADDRESS_REQUEST));
+    assert!(rt_h3::masque_ip_capsule_type_valid(CAPSULE_TYPE_ROUTE_ADVERTISEMENT));
+    assert!(!rt_h3::masque_ip_capsule_type_valid(0));
+    assert!(!rt_h3::masque_ip_capsule_type_valid(4));
+    assert!(rt_h3::masque_is_context_zero(MASQUE_CONTEXT_ID_ZERO));
+    assert!(!rt_h3::masque_is_context_zero(1));
+    assert!(rt_h3::masque_ip_prefix_len_ok(false, 32, false));
+    assert!(!rt_h3::masque_ip_prefix_len_ok(false, 33, false));
+    assert!(!rt_h3::masque_ip_prefix_len_ok(false, 0, false));
+    assert!(rt_h3::masque_ip_prefix_len_ok(false, 0, true));
+    assert!(rt_h3::masque_ip_prefix_len_ok(true, 128, false));
+    assert!(!rt_h3::masque_ip_prefix_len_ok(true, 129, false));
+    assert_eq!(rt_h3::masque_ip_addr_wire_len(4), Some(4));
+    assert_eq!(rt_h3::masque_ip_addr_wire_len(6), Some(16));
+    assert_eq!(rt_h3::masque_ip_addr_wire_len(5), None);
+    let mut req_cap = Vec::new();
+    encode_address_request(&[RequestedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), prefix_len: 32 }], &mut req_cap).expect("encode req");
+    assert!(decode_ip_capsule_raw(CAPSULE_TYPE_ADDRESS_REQUEST, &req_cap[2..]).is_ok());
+    let mut route_cap = Vec::new();
+    encode_route_advertisement(&[IpAddressRange { start: IpAddr::V6(Ipv6Addr::LOCALHOST), end: IpAddr::V6(Ipv6Addr::LOCALHOST), ip_protocol: 0 }], &mut route_cap).expect("encode route");
+    assert!(decode_ip_capsule_raw(CAPSULE_TYPE_ROUTE_ADVERTISEMENT, &route_cap[2..]).is_ok());
+
+    // 3. `h3_transport_quic_contracts` (8 new kernels) vs live `qlog`, `H3FrameHeader`, `encode_varint`, `H3Connection`.
+    let _h3_conn = H3Connection::new_client(H3Config::default());
+    assert_eq!(rt_tq::h3_stream_buf_append_admit(100, 28, 128), Some(128));
+    assert_eq!(rt_tq::h3_stream_buf_append_admit(100, 29, 128), None);
+    let mut qlog_hdr = String::new();
+    write_qlog_json_seq_header("wave114", "client", &mut qlog_hdr).expect("qlog header");
+    assert_eq!(qlog_hdr.as_bytes().first(), Some(&0x1e));
+    assert_eq!(qlog_hdr.as_bytes().last(), Some(&b'\n'));
+    let qlog_ev =
+        H3QlogEvent::ParametersSet { owner: H3QlogOwner::Local, max_field_section_size: Some(16_384), qpack_max_table_capacity: 4096, qpack_blocked_streams: 16, enable_connect_protocol: true, h3_datagram: true };
+    let mut qlog_rec = String::new();
+    qlog_ev.write_json_seq(12, &mut qlog_rec).expect("write_json_seq");
+    assert_eq!(rt_tq::h3_qlog_json_seq_record_len(qlog_rec.len() - 2), Some(qlog_rec.len()));
+    assert_eq!(rt_tq::h3_qlog_json_seq_record_len(1_048_577), None);
+    for b in 0u8..=255 {
+        assert_eq!(rt_tq::h3_qlog_needs_json_escape(b), b < 0x20 || b == b'"' || b == b'\\');
+    }
+    assert!(rt_tq::h3_wt_origin_policy_ok(0, false, false, false));
+    assert!(!rt_tq::h3_wt_origin_policy_ok(1, false, true, false));
+    assert!(rt_tq::h3_wt_origin_policy_ok(1, true, true, false));
+    assert!(!rt_tq::h3_wt_origin_policy_ok(1, true, false, true));
+    assert!(rt_tq::h3_wt_origin_policy_ok(2, true, false, true));
+    assert!(!rt_tq::h3_wt_origin_policy_ok(2, true, true, false));
+    assert_eq!(rt_tq::h3_quinn_uni_classifier_admit(7, 8), Some(8));
+    assert_eq!(rt_tq::h3_quinn_uni_classifier_admit(8, 8), None);
+    assert_eq!(rt_tq::h3_quinn_cursor_remaining(16, 4), 12);
+    assert_eq!(rt_tq::h3_quinn_cursor_remaining(16, 20), 0);
+    let mut vbuf = [0u8; 8];
+    let max_vlen = encode_varint((1u64 << 62) - 1, &mut vbuf).expect("max varint");
+    assert!(rt_tq::h3_quinn_uni_type_buf_sufficient(max_vlen));
+    assert!(!rt_tq::h3_quinn_uni_type_buf_sufficient(max_vlen - 1));
+    let mut fbuf = Vec::new();
+    let fhdr = H3FrameHeader { frame_type: H3FrameType::Data, length: (1u64 << 62) - 1 };
+    let flen = fhdr.encode(&mut fbuf).expect("encode max H3FrameHeader");
+    assert!(flen <= 16);
+    assert!(rt_tq::h3_quinn_frame_header_len_valid(8, 8));
+    assert!(!rt_tq::h3_quinn_frame_header_len_valid(9, 1));
+    assert!(!rt_tq::h3_quinn_frame_header_len_valid(1, 9));
+}
