@@ -241,6 +241,7 @@ CATEGORY_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V4.1.1", "V15.3.1"],
         "nist_800_53": ["SI-10", "SC-5", "SI-16"],
         "nist_ssdf": ["PW.4", "PW.6", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "RFC/Conformance": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9111 §4.2", "RFC 9112 §6.3", "RFC 9113 §8.2", "RFC 9114 §4.2", "RFC 9204 §4.5", "RFC 9651 §3.3", "RFC 3986 §3.2", "RFC 6265bis §5.4", "RFC 9421 §2.5", "RFC 9530 §2"],
@@ -248,6 +249,7 @@ CATEGORY_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V3.3.1", "V3.4.2", "V4.2.1", "V14.2.2"],
         "nist_800_53": ["SI-10", "SC-5", "CA-2"],
         "nist_ssdf": ["PW.6", "PW.8", "RV.1"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.2"],
     },
     "Diff/Smuggling": {
         "rfcs": ["RFC 9112 §6.3", "RFC 9112 §7.1", "RFC 9113 §8.2", "RFC 9114 §4.2"],
@@ -255,6 +257,7 @@ CATEGORY_COMPLIANCE = {
         "owasp_asvs_5": ["V1.2.6", "V2.2.1", "V4.2.1"],
         "nist_800_53": ["SI-10", "SI-7"],
         "nist_ssdf": ["PW.8", "RV.1"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2", "ISO/IEC/IEEE 29119-4 §5.4"],
     },
     "Fuzz/Sanitizers": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9112 §3", "RFC 9113 §4.1", "RFC 9114 §7.2"],
@@ -262,6 +265,7 @@ CATEGORY_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V15.2.3", "V15.3.1"],
         "nist_800_53": ["SI-10", "SI-16", "SC-5"],
         "nist_ssdf": ["PW.7", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.3", "ISO/IEC/IEEE 29119-4 §5.4"],
     },
     "Rust/Formal": {
         "rfcs": ["RFC 9000 §16", "RFC 9112 §6.3", "RFC 9113 §6.5", "RFC 9114 §4.1"],
@@ -269,10 +273,11 @@ CATEGORY_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V15.2.3", "V15.3.1"],
         "nist_800_53": ["SI-16", "SI-10", "SA-11"],
         "nist_ssdf": ["PW.4", "PW.6", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
 }
 
-FIELDS = ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf")
+FIELDS = ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf", "iso_29119")
 
 def empty_compliance():
     return {k: [] for k in FIELDS}
@@ -414,7 +419,10 @@ run_h3i_against_server() {
     h3i_out="$("$h3i_bin" "example.com:${h3_port}" --connect-to "127.0.0.1:${h3_port}" --verify-peer=false --qlog-input "$qlog_path" 2>&1)" || h3i_rc=$?
     if [ "$h3i_rc" -ne 0 ] || ! printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*200'; then
         printf '%s\n' "$h3i_out" >&2
-        return "${h3i_rc:-1}"
+        if [ "$h3i_rc" -ne 0 ]; then
+            return "$h3i_rc"
+        fi
+        return 1
     fi
     return 0
 }
@@ -722,7 +730,7 @@ EOF
 import json, sys
 
 legacy_403 = {"V5.1.1", "V5.1.3", "V6.2.1", "V6.2.2", "V8.2.1", "V11.1.4", "V12.6.1", "V14.2.1", "V14.4.1", "V14.4.5", "V14.5.1", "V14.5.3"}
-fields = ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf")
+fields = ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf", "iso_29119")
 
 doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 assert doc["schema_version"] == 1
@@ -788,6 +796,16 @@ EOF
         echo "error: self-test failed: run_h3i_against_server did not pass --verify-peer=false and --qlog-input" >&2
         return 1
     }
+    cat > "$st_tmp/mock_h3i_500" <<'EOF'
+#!/usr/bin/env bash
+echo '{"name":":status","value":"500"}'
+exit 0
+EOF
+    chmod +x "$st_tmp/mock_h3i_500"
+    if run_h3i_against_server "$st_tmp/mock_h3i_500" "$st_tmp/mock_proto" "18443" "$st_tmp/h3i_500.sqlog" 2>/dev/null; then
+        echo "error: self-test failed: run_h3i_against_server must exit non-zero when h3i exits 0 with non-200 status" >&2
+        return 1
+    fi
 
     # Verify quic-interop-runner adapter generation
     local qir_impls
@@ -878,12 +896,70 @@ EOF
         fi
     fi
 
-    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + h3i/QIR/QPACK oracles + httpbin/judge non-skip + 10 libFuzzer targets + 2 Kani packages)"
+    # Verify --json stdout purity: progress logs and ASCII summary table must route to stderr, leaving pure JSON on stdout.
+    local st_json_stdout
+    st_json_stdout="$(
+        (
+            EMIT_JSON=1
+            STRICT_MODE=0
+            PASS_COUNT=0
+            DETECTED_COUNT=0
+            SKIP_COUNT=0
+            FAIL_COUNT=0
+            SUMMARY_ROWS=""
+            RESULTS_JSONL="$st_tmp/json_purity.jsonl"
+            exec 3>&1
+            exec 1>&2
+            step "self-test --json stdout purity"
+            echo "  [run] simulated progress log"
+            record_result "Core" "json-purity-check" "PASS" "stdout must contain only JSON"
+            printf '\n====================================================================================================\n'
+            printf '%s\n' "$SUMMARY_ROWS"
+            emit_json_report "" 1 >&3
+        ) 2>/dev/null
+    )"
+    printf '%s\n' "$st_json_stdout" | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1
+assert doc["totals"]["passed"] == 1
+assert doc["compliance_summary"]["iso_29119"]
+' || {
+        echo "error: self-test failed: --json stdout was corrupted with non-JSON output" >&2
+        return 1
+    }
+
+    # Verify .githooks/pre-push run_step does not swallow early command failures inside multi-command POSIX sh functions.
+    local st_prepush_test="$st_tmp/test_prepush_run_step.sh"
+    python3 -B - ".githooks/pre-push" "$st_prepush_test" <<'PY' || return 1
+import re, sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r"run_step\(\)\s*\{.*?\n\}", src, re.S)
+assert m, "run_step() not found in .githooks/pre-push"
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    fh.write("#!/bin/sh\nset -eu\n")
+    fh.write(m.group(0) + "\n")
+    fh.write("multi_cmd_fail_early() {\n    false\n    true\n}\n")
+    fh.write("run_step multi_cmd_fail_early\n")
+PY
+    if /bin/sh "$st_prepush_test" >/dev/null 2>&1; then
+        echo "error: self-test failed: .githooks/pre-push run_step swallowed early failure in multi-command function" >&2
+        return 1
+    fi
+
+    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + ISO 29119 + --json stdout purity + h3i/QIR/QPACK oracles + httpbin/judge non-skip + pre-push run_step + 10 libFuzzer targets + 2 Kani packages)"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
     run_self_test
     exit 0
+fi
+
+JSON_FD_READY=0
+if [ "$EMIT_JSON" -eq 1 ]; then
+    exec 3>&1
+    exec 1>&2
+    JSON_FD_READY=1
 fi
 
 # Detect an external CLI binary (or env-var directory override) when --inventory is enabled.
@@ -949,9 +1025,9 @@ cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-he
 cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
 record_result "Core" "pure no_std tests" "PASS" "split --no-default-features HTTP/1.x and H2/H3 tests passed"
 
-printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure, marbhttp-h3)\n'
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h3
-record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed (HTTP/1.x + H3)"
+printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure, marbhttp-h2, marbhttp-h3)\n'
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3
+record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed (HTTP/1.x + H2 + H3)"
 
 printf '  [run] all-features tests (HTTP/1.x + H2 --all-features, H3 --features std,quinn-proto,quinn-proto-ring,quinn clippy + tests)\n'
 cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2
@@ -1331,7 +1407,7 @@ if [ -n "$H3SPEC_BIN" ] || [ -n "$H3I_BIN" ]; then
             wait "$H3_QUIC_SRV_PID" 2>/dev/null || true
             H3_QUIC_SRV_PID=""
             echo "error: h3i failed to complete GET / -> 200 against proto_harness (exit $h3i_rc)" >&2
-            exit "${h3i_rc:-1}"
+            exit "$h3i_rc"
         fi
         record_result "RFC/Conformance" "h3i (live QUIC+TLS)" "PASS" "GET / -> 200 verified via --verify-peer=false --qlog-input against proto_harness (port ${H3_QUIC_PORT})"
     else
@@ -1552,9 +1628,13 @@ printf '| %-16s | %-30s | %-10s | %s\n' "Category" "Tool" "Status" "Details"
 printf '|------------------|--------------------------------|------------|----------------------------------------------\n'
 printf '%s\n' "$SUMMARY_ROWS"
 printf '====================================================================================================\n'
-printf 'Compliance Traceability: RFC 9110/9111/9112/9113/9114/9204/9651/3986/6265bis/9421/9530 | CWE-20/113/119/190/400/444/755/770 | OWASP ASVS 5.0 V1.2/V2.2/V3.3/V3.4/V4.1/V4.2/V14.2/V15.2/V15.3 | NIST SP 800-53 SI-10/SC-5/SI-16/SA-11 | SSDF PW.4/PW.6/PW.7/PW.8/RV.1\n'
+printf 'Compliance Traceability: RFC 9110/9111/9112/9113/9114/9204/9651/3986/6265bis/9421/9530 | CWE-20/113/119/190/400/444/755/770 | OWASP ASVS 5.0 V1.2/V2.2/V3.3/V3.4/V4.1/V4.2/V14.2/V15.2/V15.3 | NIST SP 800-53 SI-10/SC-5/SI-16/SA-11 | SSDF PW.4/PW.6/PW.7/PW.8/RV.1 | ISO/IEC/IEEE 29119-2/29119-4\n'
 if [ "$EMIT_JSON" -eq 1 ] || [ -n "$REPORT_JSON_PATH" ]; then
-    emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON"
+    if [ "$JSON_FD_READY" -eq 1 ]; then
+        emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON" >&3
+    else
+        emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON"
+    fi
 fi
 if [ "$STRICT_MODE" -eq 1 ] && [ "$SKIP_COUNT" -gt 0 ]; then
     printf '[verify] FAILED (strict mode): %d PASSED, %d DETECTED, %d SKIPPED (refusing exit 0 with skipped gates).\n' "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT" >&2

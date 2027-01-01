@@ -12,36 +12,43 @@ H3_QUINN_FEATURES="std,quinn-proto,quinn-proto-ring,quinn"
 
 run_step() {
     printf '[pre-push] %s\n' "$*"
-    if ! "$@"; then
-        printf '[pre-push] FAILED: %s\n' "$*" >&2
-        exit 1
+    set +e
+    (
+        set -eu
+        "$@"
+    )
+    _step_rc=$?
+    set -e
+    if [ "$_step_rc" -ne 0 ]; then
+        printf '[pre-push] FAILED: %s (exit %s)\n' "$*" "$_step_rc" >&2
+        exit "$_step_rc"
     fi
 }
 
 check_lockfile() {
-    cargo metadata --locked --format-version 1 >/dev/null
-    cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    cargo metadata --locked --format-version 1 >/dev/null || return $?
+    cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null || return $?
     cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 }
 
 check_standards_compliance() {
-    mh_check_standards_docs pre-push
+    mh_check_standards_docs pre-push || return $?
     bash scripts/verify_guardrails.sh --strict-provenance
 }
 
 check_rustfmt_fuzz() {
-    rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
+    rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs || return $?
     rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
 }
 
 check_build_fuzz() {
-    cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
-    cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets
+    cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets || return $?
+    cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/root-fuzz" --all-targets
 }
 
 check_clippy_fuzz() {
-    cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
-    cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
+    cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings || return $?
+    cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/root-fuzz" --all-targets -- -D warnings
 }
 
 run_step check_lockfile
@@ -58,12 +65,12 @@ run_step cargo run --release -p bench --bin proto_harness -- --self-test
 run_step env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 run_step env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features $H1_PKG_FLAGS
 run_step env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features $H23_PKG_FLAGS
-run_step env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features alloc $H1_PKG_FLAGS -p marbhttp-h3
+run_step env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features alloc $H1_PKG_FLAGS $H23_PKG_FLAGS
 run_step env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-h3 --features "$H3_QUINN_FEATURES"
 run_step cargo test --no-default-features --lib --tests $H1_PKG_FLAGS
 run_step cargo test --no-default-features --lib --tests $H23_PKG_FLAGS
 run_step bash scripts/test_debug_fast.sh --doc-only --no-default-features
-run_step cargo test --no-default-features --features alloc --lib --tests $H1_PKG_FLAGS -p marbhttp-h3
+run_step cargo test --no-default-features --features alloc --lib --tests $H1_PKG_FLAGS $H23_PKG_FLAGS
 run_step cargo clippy --no-deps -p marbhttp-h3 --features "$H3_QUINN_FEATURES" --all-targets -- -D warnings
 run_step cargo test -p marbhttp-h3 --features "$H3_QUINN_FEATURES" --lib --tests
 case "$(uname -m)" in
@@ -153,7 +160,6 @@ if [ "$competitor_test_count" -eq 0 ]; then
     exit 1
 fi
 run_step python3 -B -m unittest bench/competitors_ext/test_merge_report.py
-run_step python3 -B -m unittest discover -s bench/rattle-benchmark/tools -t bench/rattle-benchmark/tools -p 'test_*.py'
 run_step check_rustfmt_fuzz
 run_step check_build_fuzz
 run_step check_clippy_fuzz

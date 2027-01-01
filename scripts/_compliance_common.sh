@@ -59,7 +59,7 @@ mh_resolve_cached_corpora_dir() {
 mh_run_rfc_conformance() {
     _tag="${1:-compliance}"
     _strict="${STRICT_CONFORMANCE:-0}"
-    _corpora_dir="$(mh_resolve_cached_corpora_dir "$_tag")"
+    _corpora_dir="$(mh_resolve_cached_corpora_dir "$_tag")" || return $?
 
     if [ "$_strict" = "1" ]; then
         if [ -z "$_corpora_dir" ]; then
@@ -108,7 +108,7 @@ mh_run_httpbin_python_and_judge_tests() {
     _built_httpbin=0
     _ensure_fresh_httpbin() {
         if [ "$_built_httpbin" -eq 0 ]; then
-            cargo build --release -p bench --bin httpbin_mh
+            cargo build --release -p bench --bin httpbin_mh || return $?
             _built_httpbin=1
         fi
     }
@@ -128,7 +128,7 @@ mh_run_httpbin_python_and_judge_tests() {
 
     # 1. Run test_httpbin.py against a live httpbin_mh server (required by default when python3 is available).
     if [ -f "$_test_py" ] && [ -n "$_test_runner" ]; then
-        _ensure_fresh_httpbin
+        _ensure_fresh_httpbin || return $?
         _port="${HTTPBIN_MH_CI_PORT:-18191}"
         printf '[%s] test_httpbin.py against live httpbin_mh (127.0.0.1:%s, runner=%s)\n' "$_tag" "$_port" "$_test_runner"
         BIND="127.0.0.1:${_port}" "$_httpbin_bin" >/dev/null 2>&1 &
@@ -224,7 +224,7 @@ mh_run_httpbin_python_and_judge_tests() {
     fi
 
     if [ -n "$_ref_url" ] && [ -f "$_judge_py" ]; then
-        _ensure_fresh_httpbin
+        _ensure_fresh_httpbin || return $?
         _port="${HTTPBIN_MH_CI_PORT:-18191}"
         printf '[%s] judge.py differential parity (%s vs http://127.0.0.1:%s)\n' "$_tag" "$_ref_url" "$_port"
         BIND="127.0.0.1:${_port}" "$_httpbin_bin" >/dev/null 2>&1 &
@@ -274,7 +274,7 @@ mh_run_httpbin_python_and_judge_tests() {
 mh_run_httpbin_mh_tests() {
     _tag="${1:-compliance}"
     printf '[%s] httpbin_mh smoke & parity tests\n' "$_tag"
-    cargo test --release -p bench --test httpbin_mh_smoke --test httpbin_mh_parity
+    cargo test --release -p bench --test httpbin_mh_smoke --test httpbin_mh_parity || return $?
     mh_run_httpbin_python_and_judge_tests "$_tag"
 }
 
