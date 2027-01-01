@@ -47,10 +47,11 @@ pub use crate::timeout::{BodyClock, BodyTimeoutConfig, BodyTimeoutError, BodyTim
 pub use crate::timeout::{StdMonotonicClock, TimeoutReader};
 pub use marbhttp_body::{
     body, chunk_encoded_len, codec, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, is_compressible_content_type, ndjson, negotiate_transcoding, outbound_request_framing,
-    outbound_response_framing, AcceptEncoding, AllowedEncodings, Body, BodyDataIter, BodyDigestHasher, BodyFrame, BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, CodecBodyError, CodecBodyErrorMap, ComputedDigests,
-    DecodedChunked, DigestAlgorithm, DigestAlgorithms, DigestHeaderKind, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, HeaderUpdates, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame, IntoHeaderPair,
-    IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RangeBody, RangeChunk, RequestMethod, ResumableTrailerEncoder, Sha256, Sha512, SinkOverflow, SizeHint, SliceSink, Step, Trailer,
-    TranscodeAction, TranscodePlan, TranscodePolicy, VectoredChunk, VectoredTrailer, WithDeferredTrailers, WithTrailers, DEFAULT_ENCODING_PREFERENCE, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MIN_COMPRESS_BYTES,
+    outbound_response_framing, AcceptEncoding, AllowedEncodings, BatchDecodeStep, Body, BodyDataIter, BodyDigestHasher, BodyFrame, BodyFrames, BodyPolicy, ByteSink, Chain, ClEncoder, CodecBodyError, CodecBodyErrorMap,
+    ComputedDigests, DecodedChunked, DigestAlgorithm, DigestAlgorithms, DigestHeaderKind, DrainStep, Either, Empty, EncodeError, Framing, Full, Fuse, HeaderUpdates, InPlaceDecoded, InPlaceStep, InspectErr, InspectFrame,
+    IntoHeaderPair, IterBody, LengthLimitError, Limited, LimitedError, MapErr, MapFrame, MergeTrailers, RangeBody, RangeChunk, RequestMethod, ResumableTrailerEncoder, Sha256, Sha512, SinkOverflow, SizeHint, SliceSink,
+    Step, Trailer, TranscodeAction, TranscodePlan, TranscodePolicy, VectoredChunk, VectoredTrailer, WithDeferredTrailers, WithTrailers, DEFAULT_ENCODING_PREFERENCE, DEFAULT_MAX_GZIP_HEADER_BYTES,
+    DEFAULT_MIN_COMPRESS_BYTES,
 };
 #[cfg(feature = "alloc")]
 pub use marbhttp_body::{

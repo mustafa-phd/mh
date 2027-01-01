@@ -1574,11 +1574,18 @@ macro_rules! ctl_mask_256 {
 #[cfg(target_arch = "x86_64")]
 mod x86_64_ctl {
     use super::*;
+    #[cfg(kani)]
     #[inline(always)]
     pub(super) fn hdr_tail_window(total: usize, pos: usize) -> (usize, u32) {
         debug_assert!(total >= 16 && pos < total);
         let shift = (pos + 16).saturating_sub(total);
         (pos - shift, (shift & 15) as u32)
+    }
+    #[inline(always)]
+    pub(super) fn hdr_tail_window_32(total: usize, pos: usize) -> (usize, u32) {
+        debug_assert!(total >= 32 && pos < total);
+        let shift = (pos + 32).saturating_sub(total);
+        (pos - shift, (shift & 31) as u32)
     }
     pub(super) enum Avx2CtlTailPlan {
         Full64 { lo: usize, hi: usize },
@@ -1617,6 +1624,7 @@ mod x86_64_ctl {
         }
         true
     }
+    #[cfg(any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl"))))]
     #[inline(always)]
     pub(super) unsafe fn alnum_dash_mask_16(d: __m128i) -> u32 {
         // SAFETY: Caller guarantees SSE2 (baseline on x86_64).
@@ -1626,36 +1634,32 @@ mod x86_64_ctl {
             _mm_movemask_epi8(_mm_and_si128(_mm_andnot_si128(_mm_cmpeq_epi8(d, _mm_set1_epi8(b'-' as i8)), na), nd)) as u32
         }
     }
-    #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl")))))]
+    #[repr(align(16))]
+    struct AlnumDashLut([u8; 16]);
+    static ALNUM_DASH_LO: AlnumDashLut = AlnumDashLut([10, 14, 14, 14, 14, 14, 14, 14, 14, 14, 12, 4, 4, 5, 4, 4]);
+    static ALNUM_DASH_HI: AlnumDashLut = AlnumDashLut([0, 0, 1, 2, 4, 8, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
     #[inline(always)]
     pub(super) unsafe fn alnum_dash_mask_256(d: __m256i) -> u32 {
-        // SAFETY: Caller guarantees AVX2.
+        // SAFETY: Caller guarantees AVX2. `ALNUM_DASH_LO` and `ALNUM_DASH_HI` are 16-byte static tables.
         unsafe {
-            let na = _mm256_cmpgt_epi8(_mm256_add_epi8(_mm256_or_si256(d, _mm256_set1_epi8(0x20)), _mm256_set1_epi8(31)), _mm256_set1_epi8(-103));
-            let nd = _mm256_cmpgt_epi8(_mm256_add_epi8(d, _mm256_set1_epi8(80)), _mm256_set1_epi8(-119));
-            _mm256_movemask_epi8(_mm256_and_si256(_mm256_andnot_si256(_mm256_cmpeq_epi8(d, _mm256_set1_epi8(b'-' as i8)), na), nd)) as u32
+            let m0f = _mm256_set1_epi8(0x0f);
+            let lo_tbl = _mm256_broadcastsi128_si256(_mm_load_si128(ALNUM_DASH_LO.0.as_ptr().cast()));
+            let hi_tbl = _mm256_broadcastsi128_si256(_mm_load_si128(ALNUM_DASH_HI.0.as_ptr().cast()));
+            let lo = _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(d, m0f));
+            let hi = _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(d, 4), m0f));
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), _mm256_setzero_si256())) as u32
         }
     }
     #[inline(always)]
     pub(super) unsafe fn parse_hdr_tail<'b, H: HeaderOut<'b>>(ptr: *const u8, (total, line_start, at): (usize, usize, usize), dst: *mut H) -> usize {
-        // SAFETY: Caller guarantees SSE2 (baseline on x86_64), `total >= 16`, `line_start < at < total`, and `dst` is valid for writing an `H`.
-        // `hdr_tail_window(total, pos)` yields `(off, shift)` with `off + 16 <= total` and `shift < 16`.
-        // If `nm16 == 0 && shift == 0 && line_start + 16 < at`, `p2 = line_start + 16 < at < total`, so `hdr_tail_window(total, p2)` is also in bounds.
-        // The guard `vs < at` ensures `cp + 2 < at < total`, so `read_le_u16_ptr(ptr, cp)`, `*ptr.add(vs)`, and `*ptr.add(at - 1)` are in bounds.
+        // SAFETY: Caller guarantees AVX2, `total >= 32`, `line_start < at < total`, and `dst` is valid for writing an `H`.
+        // `hdr_tail_window_32(total, line_start)` yields `(off, shift)` with `off + 32 <= total` and `shift < 32`.
+        // The guard `vs < at` ensures `cp + 2 < at < total`, so `read_unaligned_ptr::<u16>(ptr, cp)`, `*ptr.add(vs)`, and `*ptr.add(at - 1)` are in bounds.
         unsafe {
-            let (off1, shift) = hdr_tail_window(total, line_start);
-            let nm16 = alnum_dash_mask_16(load16_ptr(ptr, off1)) >> shift;
-            let mut nlen = nm16.trailing_zeros() as usize;
-            if nlen.wrapping_sub(1) >= 15 {
-                if nlen == 0 || shift != 0 || line_start + 16 >= at {
-                    return 0;
-                }
-                let (off2, sh2) = hdr_tail_window(total, line_start + 16);
-                let nm2 = alnum_dash_mask_16(load16_ptr(ptr, off2)) >> sh2;
-                if nm2 == 0 {
-                    return 0;
-                }
-                nlen = 16 + nm2.trailing_zeros() as usize;
+            let (off, shift) = hdr_tail_window_32(total, line_start);
+            let nlen = (alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off).cast())) >> shift).trailing_zeros() as usize;
+            if nlen.wrapping_sub(1) >= 31 {
+                return 0;
             }
             let (cp, vs) = (line_start + nlen, line_start + nlen + 2);
             if vs >= at || read_unaligned_ptr::<u16>(ptr, cp).to_le() != u16::from_le_bytes(*b": ") || ((*ptr.add(vs) == b' ') | (*ptr.add(at - 1) == b' ')) {
@@ -1681,9 +1685,9 @@ mod x86_64_ctl {
         buf: &'b [u8], hs: usize, hstart: *mut H, mut hcur: *mut H, hend: *mut H, mut sec_mask: u64, mut idx: Option<&mut marbhttp_header_secure::HeaderIndex>,
     ) -> Result<(usize, usize, u64), (usize, usize)> {
         // SAFETY: Caller guarantees AVX2+BMI1+BMI2, `32 <= buf.len() <= MAX_TOTAL`, `hs < buf.len()`, and `hstart <= hcur <= hend` is valid for writes.
-        // Main loop enforces `chunk_base + 64 <= total.saturating_sub(20)`, so every `line_start < at <= total - 21` satisfies
-        // `line_start + 20 <= total`, making 16B loads at `line_start`, `u32` at `line_start + nlen` (`nlen <= 15`), and `u16` at `at`
-        // strictly in bounds. The `>= 16` name branch additionally checks `line_start + 36 <= total` before loading `line_start + 16`.
+        // Main loop enforces `chunk_base + 64 <= total.saturating_sub(31)`, so every `line_start < at <= total - 32` satisfies
+        // `line_start + 32 <= total`, making 32B loads at `line_start` strictly in bounds. Because `ptr[at] == b'\r'` is not alnum-dash,
+        // `cp = line_start + nlen <= at <= total - 32`, so `u32` at `cp` and `u16` at `at` are strictly in bounds.
         // Tail uses `avx2_ctl_tail_plan` + `parse_hdr_tail`.
         unsafe {
             let (total, ptr) = (buf.len(), buf.as_ptr());
@@ -1691,7 +1695,7 @@ mod x86_64_ctl {
             let mut line_start = hs;
             let mut chunk_base = hs;
             let mut skip_bit0 = 0u64;
-            let safe_end = total.saturating_sub(20);
+            let safe_end = total.saturating_sub(31);
             let crlf = u16::from_le_bytes(*b"\r\n");
             let colon_sp = u16::from_le_bytes(*b": ") as u32;
             macro_rules! run_hook {
@@ -1743,7 +1747,8 @@ mod x86_64_ctl {
                         if read_unaligned_ptr::<u16>(ptr, at).to_le() != crlf {
                             break 'main;
                         }
-                        vm &= !(3u64 << bit);
+                        vm &= vm.wrapping_sub(1);
+                        vm &= vm.wrapping_sub(1);
                         if at == line_start {
                             if STOP_ON_EMPTY {
                                 return Ok((at + 2, hcur.offset_from(hstart) as usize, sec_mask));
@@ -1753,16 +1758,9 @@ mod x86_64_ctl {
                         if hcur == hend {
                             break 'main;
                         }
-                        let mut nlen = alnum_dash_mask_16(load16_ptr(ptr, line_start)).trailing_zeros() as usize;
-                        if nlen.wrapping_sub(1) >= 15 {
-                            if HOOK == CTL_HOOK_SEC_REQ || nlen == 0 || line_start + 36 > total {
-                                break 'main;
-                            }
-                            let m2 = alnum_dash_mask_16(load16_ptr(ptr, line_start + 16));
-                            if m2 == 0 {
-                                break 'main;
-                            }
-                            nlen = 16 + m2.trailing_zeros() as usize;
+                        let nlen = alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(line_start).cast())).trailing_zeros() as usize;
+                        if nlen.wrapping_sub(1) >= 31 {
+                            break 'main;
                         }
                         let cp = line_start + nlen;
                         let w = read_unaligned_ptr::<u32>(ptr, cp).to_le();
@@ -1799,7 +1797,8 @@ mod x86_64_ctl {
                         if at + 1 >= total || read_unaligned_ptr::<u16>(ptr, at).to_le() != crlf {
                             break 'main;
                         }
-                        vm &= !(3u64 << bit);
+                        vm &= vm.wrapping_sub(1);
+                        vm &= vm.wrapping_sub(1);
                         if at == line_start {
                             if STOP_ON_EMPTY {
                                 return Ok((at + 2, hcur.offset_from(hstart) as usize, sec_mask));
@@ -2150,6 +2149,10 @@ mod avx2_only {
         // SAFETY: Caller guarantees AVX2+BMI1+BMI2 and `total >= 32`.
         unsafe {
             let w8 = core::ptr::read_unaligned(ptr as *const u64).to_le();
+            let w9 = core::ptr::read_unaligned(ptr.add(9) as *const u64).to_le();
+            if (((w8 ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56)) | u64::from(*ptr.add(8) ^ b' ') | (w9 ^ u64::from_le_bytes(*b"200 OK\r\n"))) == 0 {
+                return Some((((w8 >> 56) & 1) as u8, 200, Span { off: 13, len: 2 }, 17));
+            }
             if ((w8 ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56)) != 0 || *ptr.add(8) != b' ' {
                 return None;
             }
@@ -2740,6 +2743,87 @@ mod avx2_only {
         }
     }
     #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
+    #[inline(never)]
+    unsafe fn parse_response_native_small<const N: usize>(b: &[u8], o: &mut crate::span::ResponseN<N>) -> Result<usize, Error> {
+        let total = b.len();
+        let ptr = b.as_ptr();
+        // SAFETY: Caller verified AVX2+BMI1+BMI2, `77 <= total <= 256`, and `N >= 2`.
+        // Trailing `\r\n\r\n` check guarantees every header EOL `at <= total - 4`, so `at + 2 <= total - 2`
+        // and `cp = line_start + nlen <= at <= total - 4` (giving `cp + 4 <= total`).
+        unsafe {
+            let w8 = read_unaligned_ptr::<u64>(ptr, 0).to_le();
+            let w9 = read_unaligned_ptr::<u64>(ptr, 9).to_le();
+            let tail4 = read_unaligned_ptr::<u32>(ptr, total - 4).to_le();
+            if (((w8 ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56)) | u64::from(*ptr.add(8) ^ b' ') | (w9 ^ u64::from_le_bytes(*b"200 OK\r\n")) | u64::from(tail4 ^ u32::from_le_bytes(*b"\r\n\r\n"))) != 0 {
+                return parse_response_native_long(b, o);
+            }
+            let ver = ((w8 >> 56) & 1) as u8;
+            let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
+            let crlf = u16::from_le_bytes(*b"\r\n");
+            let colon_sp = u16::from_le_bytes(*b": ") as u32;
+            let hstart = o.headers.as_mut_ptr();
+            let hend = hstart.add(N);
+            let mut hcur = hstart;
+            let mut line_start = 17usize;
+            let mut chunk_base = 17usize;
+            let mut skip_bit0 = 0u64;
+            'scan: loop {
+                let rem = total - chunk_base;
+                let (mut vm, is_last) = if rem >= 64 {
+                    (((ctl_mask_256!(_mm256_loadu_si256(ptr.add(chunk_base).cast()), v1, v33) as u64) | ((ctl_mask_256!(_mm256_loadu_si256(ptr.add(chunk_base + 32).cast()), v1, v33) as u64) << 32)) & !skip_bit0, false)
+                } else if rem <= 32 {
+                    (((ctl_mask_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()), v1, v33) >> (32 - rem)) as u64) & !skip_bit0, true)
+                } else {
+                    (((ctl_mask_256!(_mm256_loadu_si256(ptr.add(chunk_base).cast()), v1, v33) as u64) | ((ctl_mask_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()), v1, v33) as u64) << (rem - 32))) & !skip_bit0, true)
+                };
+                while vm != 0 {
+                    let bit = vm.trailing_zeros() as usize;
+                    let at = chunk_base + bit;
+                    if at + 1 >= total || read_unaligned_ptr::<u16>(ptr, at).to_le() != crlf {
+                        break 'scan;
+                    }
+                    vm &= vm.wrapping_sub(1);
+                    vm &= vm.wrapping_sub(1);
+                    if at == line_start {
+                        let prev = o.count.min(N);
+                        finish_native_resp(o, ver, 200, Span { off: 13, len: 2 }, prev, hcur.offset_from(hstart) as usize);
+                        return Ok(at + 2);
+                    }
+                    if hcur == hend {
+                        break 'scan;
+                    }
+                    let nlen = if line_start + 32 <= total {
+                        alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(line_start).cast())).trailing_zeros() as usize
+                    } else {
+                        let (off, shift) = hdr_tail_window_32(total, line_start);
+                        (alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off).cast())) >> shift).trailing_zeros() as usize
+                    };
+                    if nlen.wrapping_sub(1) >= 31 {
+                        break 'scan;
+                    }
+                    let cp = line_start + nlen;
+                    let w = read_unaligned_ptr::<u32>(ptr, cp).to_le();
+                    if ((w & 0xffff) != colon_sp) | (((w >> 16) as u8) == b' ') | (*ptr.add(at - 1) == b' ') {
+                        break 'scan;
+                    }
+                    write_header_len(hcur, line_start, nlen, cp + 2, at - (cp + 2));
+                    hcur = hcur.add(1);
+                    line_start = at + 2;
+                }
+                if is_last {
+                    break 'scan;
+                }
+                skip_bit0 = u64::from(*ptr.add(chunk_base + 63) == b'\r');
+                chunk_base += 64;
+            }
+            let written = hcur.offset_from(hstart) as usize;
+            if written > o.count.min(N) {
+                o.count = written;
+            }
+            parse_response_native_long(b, o)
+        }
+    }
+    #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
     #[cfg_attr(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline(always))]
     pub(super) unsafe fn parse_response_native_avx2<const N: usize>(b: &[u8], o: &mut crate::span::ResponseN<N>) -> Result<usize, Error> {
         let total = b.len();
@@ -2784,6 +2868,8 @@ mod avx2_only {
                         }
                     }
                 }
+            } else if (77..=256).contains(&total) && N >= 2 {
+                return parse_response_native_small(b, o);
             }
             parse_response_native_long(b, o)
         }
