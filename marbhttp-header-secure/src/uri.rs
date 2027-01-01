@@ -66,7 +66,7 @@ pub(crate) fn bad_pchar(c: &[u8; 16]) -> [u8; 16] {
 #[inline(always)]
 fn ipv6_struct_valid(colon_mask: u64, n: usize) -> bool {
     let double = colon_mask & (colon_mask >> 1);
-    if (double & (double >> 1)) != 0 || double.count_ones() > 1 {
+    if (double & (double >> 1)) != 0 || (double & double.wrapping_sub(1)) != 0 {
         return false;
     }
     if ((colon_mask & 1) != 0 && (colon_mask & 2) == 0) || (((colon_mask >> (n - 1)) & 1) != 0 && ((colon_mask >> (n - 2)) & 1) == 0) {
@@ -209,8 +209,13 @@ fn parse_bracketed_ipv6_slow(v: &[u8], start: usize) -> Option<usize> {
     let rel = v[s_off..slow_end].iter().position(|&b| b == b']')?;
     is_bare_ipv6(&v[s_off..s_off + rel]).then_some(s_off + rel)
 }
-#[inline]
-fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> {
+#[inline(always)]
+fn bad_hex_col(c: &[u8; 16]) -> [u8; 16] {
+    crate::map_bytes(c, |b| (b | 0x20).wrapping_sub(b'a').saturating_sub(5).min(b.wrapping_sub(b'0').saturating_sub(10)))
+}
+#[cold]
+#[inline(never)]
+fn parse_bracketed_ipv6_long(v: &[u8], start: usize) -> Option<usize> {
     let s_off = start + 1;
     let max_end = v.len().min(s_off + 40);
     let (mut i, mut colon_mask) = (s_off, 0u64);
@@ -257,6 +262,28 @@ fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+#[inline(always)]
+fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> {
+    let s_off = start + 1;
+    if v.len() - s_off >= 16 {
+        let c = chunk16(v, s_off);
+        let rb = byte_mask_16(c, b']');
+        if rb != 0 {
+            let n = rb.trailing_zeros() as usize;
+            if n < 2 {
+                return None;
+            }
+            let mask = (1u16 << n) - 1;
+            let bad = nonzero_mask_16(bad_hex_col(c)) & mask;
+            if bad == 0 {
+                let col = byte_mask_16(c, b':') & mask;
+                return ipv6_struct_valid(u64::from(col), n).then_some(s_off + n);
+            }
+            return if v[s_off + bad.trailing_zeros() as usize] == b'.' { parse_bracketed_ipv6_slow(v, start) } else { None };
+        }
+    }
+    parse_bracketed_ipv6_long(v, start)
 }
 #[cold]
 #[inline(never)]
@@ -649,11 +676,12 @@ fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
     let len = s.len();
     let q = if len >= 16 {
         if len <= 32 {
-            let (w0, w1, w2, w3) = (read_le_u64(s, 0), read_le_u64(s, 8), read_le_u64(s, len - 16), read_le_u64(s, len - 8));
-            if (_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1) | _swar_bad_pchar8(w2) | _swar_bad_pchar8(w3)) != 0 {
+            let (c0, c1) = (chunk16(s, 0), chunk16(s, len - 16));
+            if crate::is_nonzero16(crate::or16(bad_pchar(c0), bad_pchar(c1))) {
                 return None;
             }
-            find_q_word(w0, 0).or_else(|| find_q_word(w1, 8)).or_else(|| find_q_word(w2, len - 16)).or_else(|| find_q_word(w3, len - 8))
+            let qm = u32::from(byte_mask_16(c0, b'?')) | (u32::from(byte_mask_16(c1, b'?')) << (len - 16));
+            (qm != 0).then(|| qm.trailing_zeros() as usize)
         } else {
             let (mut i, mut q) = (0usize, None);
             while i + 16 <= len {
@@ -989,6 +1017,54 @@ fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedT
                 path_and_query: pq,
             });
         }
+        return parse_abs_after_scheme(ps, ss, base_off, br);
+    }
+    parse_target_other(ps, base_off, br)
+}
+/// Fast-path target parser shared with `marbhttp-header` for short/medium URLs.
+#[doc(hidden)]
+#[inline(always)]
+pub fn _parse_target_fast_direct(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+    parse_target_fast_entry(ps, Span { off: base_off, len: ps.len() as u32 }, ps, br)
+}
+/// Fast-path path-and-query scanner shared with `marbhttp-header`.
+#[doc(hidden)]
+#[inline(always)]
+pub fn _scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
+    scan_pq_fast(s, base_off)
+}
+/// Fast-path absolute HTTP(S) target parser shared with `marbhttp-header` for short/medium URLs.
+#[doc(hidden)]
+#[inline(always)]
+pub fn _parse_abs_http_fast(ps: &[u8], base_off: u32) -> Option<ParsedTarget> {
+    let ss = fast_http_scheme_len(ps)?;
+    let a_start = ss + 3;
+    let (host_len, port, kind, p) = parse_abs_host_fast(ps, a_start)?;
+    let pq = if p == ps.len() { None } else { Some(scan_pq_fast(&ps[p..], base_off + p as u32)?) };
+    Some(ParsedTarget {
+        form: TargetForm::Absolute,
+        scheme: Some(Span { off: base_off, len: ss as u32 }),
+        authority: Some(Authority { host: Span { off: base_off + a_start as u32, len: host_len as u32 }, port, kind }),
+        path_and_query: pq,
+    })
+}
+/// Cold fallback for `marbhttp-header::uri::parse_target_fast` when SIMD fast paths reject or do not cover the input.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn _parse_target_slow(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
+    if ps.is_empty() {
+        return Err(SecureError::MalformedRequestTarget);
+    }
+    if ps[0] == b'/' {
+        if ps.len() == 1 {
+            return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: base_off, len: 1 }, query: None }) });
+        }
+        bail_if!(ps[1] == b'/', SecureError::MalformedRequestTarget);
+        let pq = parse_pq_slow(ps, 0, ps.len(), base_off, br)?;
+        return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
+    }
+    if let Some(ss) = fast_http_scheme_len(ps) {
         return parse_abs_after_scheme(ps, ss, base_off, br);
     }
     parse_target_other(ps, base_off, br)
@@ -2771,37 +2847,24 @@ pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &
         }
         total += usize::from(idx > 0) + k.len() + 1 + v.len();
     }
-    if all_safe {
-        if !out.claim_is_zero_fill()
-            && let Some(dst) = out.try_claim_slice(total)
-        {
-            let mut pos = 0usize;
-            for (idx, &(k, v)) in pairs.iter().enumerate() {
-                if idx > 0 {
-                    dst[pos] = b'&';
-                    pos += 1;
-                }
-                dst[pos..pos + k.len()].copy_from_slice(k);
-                pos += k.len();
-                dst[pos] = b'=';
+    if all_safe
+        && !out.claim_is_zero_fill()
+        && let Some(dst) = out.try_claim_slice(total)
+    {
+        let mut pos = 0usize;
+        for (idx, &(k, v)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                dst[pos] = b'&';
                 pos += 1;
-                dst[pos..pos + v.len()].copy_from_slice(v);
-                pos += v.len();
             }
-            return Ok(total);
+            dst[pos..pos + k.len()].copy_from_slice(k);
+            pos += k.len();
+            dst[pos] = b'=';
+            pos += 1;
+            dst[pos..pos + v.len()].copy_from_slice(v);
+            pos += v.len();
         }
-        if out.is_unbounded() {
-            out.reserve(total);
-            for (idx, &(k, v)) in pairs.iter().enumerate() {
-                if idx > 0 {
-                    out.try_push(b'&')?;
-                }
-                out.try_extend_from_slice(k)?;
-                out.try_push(b'=')?;
-                out.try_extend_from_slice(v)?;
-            }
-            return Ok(total);
-        }
+        return Ok(total);
     }
     let est: usize = if out.is_unbounded() { pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum() } else { 0 };
     crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), est, |st| {
@@ -2946,26 +3009,12 @@ impl QueryBuilder {
         self.flag(key)?;
         Ok(self)
     }
-    #[doc = "Returns the encoded query bytes (without leading `?`)."]
-    #[inline(always)]
-    pub fn as_bytes(&self) -> &[u8] {
-        self.buf.as_bytes()
-    }
-    #[doc = "Returns the encoded query string (without leading `?`)."]
-    #[inline(always)]
-    pub fn as_str(&self) -> &str {
-        self.buf.as_str()
-    }
-    #[doc = "Returns the encoded byte length."]
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.buf.len()
-    }
-    #[doc = "Returns `true` if no parameters have been appended."]
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
+    crate::pub_getters!(
+        #[inline(always)] as_bytes(&self) -> &[u8] => self.buf.as_bytes(), "Returns the encoded query bytes (without leading `?`).";
+        #[inline(always)] as_str(&self) -> &str => self.buf.as_str(), "Returns the encoded query string (without leading `?`).";
+        #[inline(always)] len(&self) -> usize => self.buf.len(), "Returns the encoded byte length.";
+        #[inline(always)] is_empty(&self) -> bool => self.buf.is_empty(), "Returns `true` if no parameters have been appended.";
+    );
     #[doc = "Clears all appended parameters while retaining allocated capacity."]
     #[inline]
     pub fn clear(&mut self) {
@@ -3029,18 +3078,10 @@ pub enum NormalizedPath<'a> {
     Normalized(&'a [u8]),
 }
 impl<'a> NormalizedPath<'a> {
-    #[doc = "Returns the resulting path byte slice."]
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        match *self {
-            Self::Borrowed(b) | Self::Normalized(b) => b,
-        }
-    }
-    #[doc = "Returns `true` if the fast path returned a zero-copy borrow of the original input."]
-    #[inline(always)]
-    pub const fn is_borrowed(&self) -> bool {
-        matches!(*self, Self::Borrowed(_))
-    }
+    crate::pub_getters!(
+        #[inline(always)] const as_bytes(&self) -> &'a [u8] => match *self { Self::Borrowed(b) | Self::Normalized(b) => b }, "Returns the resulting path byte slice.";
+        #[inline(always)] const is_borrowed(&self) -> bool => matches!(*self, Self::Borrowed(_)), "Returns `true` if the fast path returned a zero-copy borrow of the original input.";
+    );
 }
 #[doc = "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."]
 #[inline]
@@ -3074,12 +3115,7 @@ crate::def_err_enum!(
         BufferTooSmall => "destination byte sink overflow while encoding query string",
     }
 );
-impl From<SinkOverflow> for QueryBuildError {
-    #[inline(always)]
-    fn from(_: SinkOverflow) -> Self {
-        Self::BufferTooSmall
-    }
-}
+crate::impl_from_sink_overflow!(QueryBuildError => BufferTooSmall);
 impl From<UriBuildError> for QueryBuildError {
     #[inline(always)]
     fn from(e: UriBuildError) -> Self {
@@ -3133,16 +3169,10 @@ impl<'a, S: ByteSink + ?Sized> SinkQueryBuilder<'a, S> {
         self.count += 1;
         Ok(self)
     }
-    /// Returns the number of bytes written by this builder so far.
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.enc.bytes_written()
-    }
-    /// Returns `true` if no query entries have been appended yet.
-    #[inline(always)]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
+    crate::pub_getters!(
+        #[inline(always)] len(&self) -> usize => self.enc.bytes_written(), "Returns the number of bytes written by this builder so far.";
+        #[inline(always)] const is_empty(&self) -> bool => self.count == 0, "Returns `true` if no query entries have been appended yet.";
+    );
     /// Finishes building and returns the total number of bytes written to the sink.
     #[inline(always)]
     pub fn finish(self) -> usize {

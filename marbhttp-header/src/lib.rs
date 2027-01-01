@@ -267,51 +267,41 @@ impl AsRef<[u8]> for Method {
         self.as_bytes()
     }
 }
-impl TryFrom<&[u8]> for Method {
-    type Error = Error;
-    #[inline]
-    fn try_from(b: &[u8]) -> result::Result<Self, Error> {
-        Self::from_bytes(b).ok_or(Error::Token)
-    }
+macro_rules! impl_str_from_try {
+    ($ty:ty, $err:expr, $from_bytes:ident) => {
+        impl TryFrom<&[u8]> for $ty {
+            type Error = Error;
+            #[inline]
+            fn try_from(b: &[u8]) -> result::Result<Self, Error> {
+                Self::$from_bytes(b).ok_or($err)
+            }
+        }
+        impl TryFrom<&str> for $ty {
+            type Error = Error;
+            #[inline]
+            fn try_from(s: &str) -> result::Result<Self, Error> {
+                Self::$from_bytes(s.as_bytes()).ok_or($err)
+            }
+        }
+        impl str::FromStr for $ty {
+            type Err = Error;
+            #[inline]
+            fn from_str(s: &str) -> result::Result<Self, Error> {
+                Self::try_from(s)
+            }
+        }
+    };
 }
-impl TryFrom<&str> for Method {
-    type Error = Error;
-    #[inline]
-    fn try_from(s: &str) -> result::Result<Self, Error> {
-        Self::from_bytes(s.as_bytes()).ok_or(Error::Token)
-    }
+impl_str_from_try!(Method, Error::Token, from_bytes);
+macro_rules! impl_method_eq {
+    ($(($rhs:ty => $m:ident $($deref:tt)?)),* $(,)?) => {
+        $(impl PartialEq<$rhs> for Method {
+            #[inline]
+            fn eq(&self, o: &$rhs) -> bool { self.$m() == $($deref)? o }
+        })*
+    };
 }
-impl str::FromStr for Method {
-    type Err = Error;
-    #[inline]
-    fn from_str(s: &str) -> result::Result<Self, Error> {
-        Self::try_from(s)
-    }
-}
-impl PartialEq<str> for Method {
-    #[inline]
-    fn eq(&self, o: &str) -> bool {
-        self.as_str() == o
-    }
-}
-impl PartialEq<&str> for Method {
-    #[inline]
-    fn eq(&self, o: &&str) -> bool {
-        self.as_str() == *o
-    }
-}
-impl PartialEq<[u8]> for Method {
-    #[inline]
-    fn eq(&self, o: &[u8]) -> bool {
-        self.as_bytes() == o
-    }
-}
-impl PartialEq<&[u8]> for Method {
-    #[inline]
-    fn eq(&self, o: &&[u8]) -> bool {
-        self.as_bytes() == *o
-    }
-}
+impl_method_eq!((str => as_str), (&str => as_str *), ([u8] => as_bytes), (&[u8] => as_bytes *));
 impl From<Method> for marbhttp_header_secure::RequestMethod {
     #[inline]
     fn from(m: Method) -> Self {
@@ -575,27 +565,7 @@ impl TryFrom<u16> for StatusCode {
         Self::from_u16(c).ok_or(Error::Status)
     }
 }
-impl TryFrom<&[u8]> for StatusCode {
-    type Error = Error;
-    #[inline]
-    fn try_from(b: &[u8]) -> result::Result<Self, Error> {
-        Self::from_bytes(b).ok_or(Error::Status)
-    }
-}
-impl TryFrom<&str> for StatusCode {
-    type Error = Error;
-    #[inline]
-    fn try_from(s: &str) -> result::Result<Self, Error> {
-        Self::from_bytes(s.as_bytes()).ok_or(Error::Status)
-    }
-}
-impl str::FromStr for StatusCode {
-    type Err = Error;
-    #[inline]
-    fn from_str(s: &str) -> result::Result<Self, Error> {
-        Self::try_from(s)
-    }
-}
+impl_str_from_try!(StatusCode, Error::Status, from_bytes);
 impl PartialEq<u16> for StatusCode {
     #[inline]
     fn eq(&self, o: &u16) -> bool {
@@ -800,8 +770,7 @@ macro_rules! def_strict_msg {
             #[inline]
             fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> {
                 let o = core::mem::take(&mut self.headers);
-                let mut ib = simd::InitBuf::from_slice(o);
-                let r = self.parse_core::<true>(buf, cfg, &mut ib);
+                let r = self.parse_core::<true>(buf, cfg, &mut simd::InitBuf::from_slice(o));
                 self.finish_slice(o, r)
             }
             #[inline]
@@ -817,8 +786,7 @@ macro_rules! def_strict_msg {
             #[cold]
             #[inline(never)]
             fn parse_slow_slice(&mut self, buf: &'b [u8], orig: &'h mut [Header<'b>]) -> Result<usize> {
-                let mut ib = simd::InitBuf::from_slice(orig);
-                let r = self.parse_core_slow(buf, &span::SpanConfig::new(), &mut ib);
+                let r = self.parse_core_slow(buf, &span::SpanConfig::new(), &mut simd::InitBuf::from_slice(orig));
                 self.finish_slice(orig, r)
             }
             #[cold]
@@ -832,20 +800,12 @@ macro_rules! def_strict_msg {
             #[inline]
             pub fn parse(&mut self, $nb: &'b [u8]) -> Result<usize> {
                 let orig = core::mem::take(&mut self.headers);
-                let $ns = self;
-                let mut ib = simd::InitBuf::from_slice(&mut *orig);
+                let ($ns, mut ib) = (self, simd::InitBuf::from_slice(&mut *orig));
                 let $no = &mut ib;
                 const $nr: bool = true;
                 match $native {
-                    Some(Ok((pos, c))) => {
-                        $ns.headers = &mut orig[..c];
-                        return Ok(Status::Complete(pos));
-                    }
-                    Some(Err(span::Error::Incomplete)) => {
-                        $($ns.$f = None;)*
-                        $ns.headers = orig;
-                        return Ok(Status::Partial);
-                    }
+                    Some(Ok((pos, c))) => { $ns.headers = &mut orig[..c]; return Ok(Status::Complete(pos)); }
+                    Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* $ns.headers = orig; return Ok(Status::Partial); }
                     Some(Err(_)) => return $ns.parse_slow_slice($nb, orig),
                     None => {}
                 }
@@ -855,19 +815,12 @@ macro_rules! def_strict_msg {
             #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."]
             #[inline]
             pub fn parse_with_uninit_headers(&mut self, $nb: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                let $ns = self;
-                let mut ib = simd::InitBuf::new(h);
+                let ($ns, mut ib) = (self, simd::InitBuf::new(h));
                 let $no = &mut ib;
                 const $nr: bool = false;
                 match $native {
-                    Some(Ok((pos, _))) => {
-                        $ns.headers = ib.into_init_mut();
-                        return Ok(Status::Complete(pos));
-                    }
-                    Some(Err(span::Error::Incomplete)) => {
-                        $($ns.$f = None;)*
-                        return Ok(Status::Partial);
-                    }
+                    Some(Ok((pos, _))) => { $ns.headers = ib.into_init_mut(); return Ok(Status::Complete(pos)); }
+                    Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* return Ok(Status::Partial); }
                     Some(Err(_)) => return $ns.parse_slow_uninit($nb, ib),
                     None => {}
                 }
@@ -1010,15 +963,10 @@ pub mod range {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if input.len() >= 16 && marbhttp_header_secure::range::_has_bytes_eq_fast(input) {
             #[cfg(target_arch = "x86_64")]
-            return match crate::simd::parse_byte_ranges_fast_x86(input, out) {
-                Ok(n) => Ok(n),
-                Err((at, cnt)) => marbhttp_header_secure::range::_parse_byte_ranges_slow(input, at, cnt, out),
-            };
+            let res = crate::simd::parse_byte_ranges_fast_x86(input, out);
             #[cfg(target_arch = "aarch64")]
-            return match crate::simd::parse_byte_ranges_fast_neon(input, out) {
-                Ok(n) => Ok(n),
-                Err((at, cnt)) => marbhttp_header_secure::range::_parse_byte_ranges_slow(input, at, cnt, out),
-            };
+            let res = crate::simd::parse_byte_ranges_fast_neon(input, out);
+            return res.or_else(|(at, cnt)| marbhttp_header_secure::range::_parse_byte_ranges_slow(input, at, cnt, out));
         }
         marbhttp_header_secure::range::parse_byte_ranges_into(input, out)
     }
@@ -1056,18 +1004,18 @@ pub mod uri {
 
     #[cold]
     #[inline(never)]
-    fn parse_target_slow(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
-        marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target)
+    fn parse_target_slow(ps: &[u8], base_off: u32, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
+        marbhttp_header_secure::uri::_parse_target_slow(ps, base_off, allow_browser_target)
     }
     #[inline(always)]
-    fn parse_target_fast(buf: &[u8], span: Span, ps: &[u8], allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
+    fn parse_target_fast(span: Span, ps: &[u8], allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
         let len = ps.len();
         if len == 0 {
             return Err(SecureError::MalformedRequestTarget);
         }
         if ps[0] == b'/' {
-            if len == 1 {
-                return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: span.off, len: 1 }, query: None }) });
+            if len <= 32 {
+                return marbhttp_header_secure::uri::_parse_target_fast_direct(ps, span.off, allow_browser_target);
             }
             if ps[1] == b'/' {
                 return Err(SecureError::MalformedRequestTarget);
@@ -1075,10 +1023,12 @@ pub mod uri {
             if let Some(pq) = crate::simd::scan_uri_pq_fast(ps, span.off) {
                 return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
             }
+        } else if len < 64 {
+            return marbhttp_header_secure::uri::_parse_target_fast_direct(ps, span.off, allow_browser_target);
         } else if let Some(parsed) = crate::simd::scan_abs_http_uri_fast(ps, span.off) {
             return Ok(parsed);
         }
-        parse_target_slow(buf, span, allow_browser_target)
+        parse_target_slow(ps, span.off, allow_browser_target)
     }
     #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
     #[inline(always)]
@@ -1086,7 +1036,7 @@ pub mod uri {
         let start = span.off as usize;
         let end = start.checked_add(span.len as usize).ok_or(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid))?;
         let ps = buf.get(start..end).ok_or(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid))?;
-        parse_target_fast(buf, span, ps, allow_browser_target)
+        parse_target_fast(span, ps, allow_browser_target)
     }
     #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."]
     #[inline(always)]
@@ -1097,6 +1047,6 @@ pub mod uri {
     #[inline(always)]
     pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
         let len = u32::try_from(bytes.len()).map_err(|_| SecureError::Parse(marbhttp_header_secure::ParseError::Invalid))?;
-        parse_target_fast(bytes, Span { off: 0, len }, bytes, false)
+        parse_target_fast(Span { off: 0, len }, bytes, false)
     }
 }

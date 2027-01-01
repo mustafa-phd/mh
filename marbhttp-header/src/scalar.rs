@@ -706,67 +706,11 @@ pub(crate) fn is_ascii_hex_pair(b1: u8, b2: u8) -> bool {
     ((b1.wrapping_sub(b'0') <= 9) | ((b1 | 0x20).wrapping_sub(b'a') <= 5)) & ((b2.wrapping_sub(b'0') <= 9) | ((b2 | 0x20).wrapping_sub(b'a') <= 5))
 }
 #[inline(always)]
-pub(crate) fn check_pct_swar_mask(s: &[u8], base: usize, mut mask: u64) -> bool {
-    while mask != 0 {
-        let idx = base + ((mask.trailing_zeros() >> 3) as usize);
-        if idx + 2 >= s.len() || !is_ascii_hex_pair(s[idx + 1], s[idx + 2]) {
-            return false;
-        }
-        mask &= mask.wrapping_sub(1);
-    }
-    true
-}
-#[inline(always)]
 pub(crate) fn make_uri_pq(base_off: u32, len: usize, q: Option<usize>) -> marbhttp_header_secure::uri::PathAndQuery {
     match q {
         Some(qi) => marbhttp_header_secure::uri::PathAndQuery { path: Span { off: base_off, len: qi as u32 }, query: Some(Span { off: base_off + qi as u32 + 1, len: (len - qi - 1) as u32 }) },
         None => marbhttp_header_secure::uri::PathAndQuery { path: Span { off: base_off, len: len as u32 }, query: None },
     }
-}
-#[inline]
-pub(crate) fn scan_uri_pq_short(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::PathAndQuery> {
-    let len = s.len();
-    if (8..16).contains(&len) {
-        let (w0, w1) = (read_le_u64(s, 0), read_le_u64(s, len - 8));
-        let (bm0, bm1) = (marbhttp_header_secure::uri::_swar_bad_pchar8(w0), marbhttp_header_secure::uri::_swar_bad_pchar8(w1));
-        if (bm0 | bm1) != 0 {
-            let (p0, p1) = (word_has_mask(w0, b'%'), word_has_mask(w1, b'%'));
-            if ((bm0 & !p0) | (bm1 & !p1)) != 0 || !check_pct_swar_mask(s, 0, bm0) || !check_pct_swar_mask(s, len - 8, bm1) {
-                return None;
-            }
-        }
-        let q0 = word_has_mask(w0, b'?');
-        let q = if q0 != 0 {
-            Some((q0.trailing_zeros() >> 3) as usize)
-        } else {
-            let q1 = word_has_mask(w1, b'?');
-            (q1 != 0).then(|| len - 8 + ((q1.trailing_zeros() >> 3) as usize))
-        };
-        return Some(make_uri_pq(base_off, len, q));
-    }
-    if len < 8 {
-        let (mut i, mut q) = (0usize, None);
-        while i < len {
-            let b = s[i];
-            if b == b'?' {
-                if q.is_none() {
-                    q = Some(i);
-                }
-                i += 1;
-            } else if b == b'%' {
-                if i + 2 >= len || !is_ascii_hex_pair(s[i + 1], s[i + 2]) {
-                    return None;
-                }
-                i += 3;
-            } else if (b | 0x20).wrapping_sub(b'a') <= 25 || b.wrapping_sub(b'0') <= 9 || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
-                i += 1;
-            } else {
-                return None;
-            }
-        }
-        return Some(make_uri_pq(base_off, len, q));
-    }
-    None
 }
 #[inline(always)]
 pub(crate) fn parse_http_scheme_len(w: u64) -> Option<usize> {
@@ -794,47 +738,10 @@ pub(crate) fn ipv6_struct_valid(col: u64, n: usize) -> bool {
     bad_struct == 0
 }
 #[inline(always)]
-pub(crate) fn parse_abs_port_inline(ps: &[u8], i: usize) -> Option<(Option<u16>, usize)> {
-    let len = ps.len();
-    if i >= len || ps[i] == b'/' || ps[i] == b'?' {
-        return Some((None, i));
-    }
-    if i + 4 < len {
-        let term = ps[i + 4];
-        if term == b'/' || term == b'?' {
-            let w = u32::from_le_bytes([ps[i], ps[i + 1], ps[i + 2], ps[i + 3]]);
-            let sub = w.wrapping_sub(0x3030_3030);
-            if ((sub | w.wrapping_add(0x4646_4646)) & 0x8080_8080) == 0 {
-                return Some((Some(crate::range::swar_dec4_le(sub) as u16), i + 4));
-            }
-        }
-    }
-    let d0 = ps[i].wrapping_sub(b'0');
-    if d0 > 9 {
-        return None;
-    }
-    let (mut p, mut k, lim) = (d0 as u32, i + 1, len.min(i + 5));
-    while k < lim {
-        let b = ps[k];
-        let d = b.wrapping_sub(b'0');
-        if d <= 9 {
-            (p, k) = (p * 10 + d as u32, k + 1);
-        } else if b == b'/' || b == b'?' {
-            return (p <= 65_535).then_some((Some(p as u16), k));
-        } else {
-            return None;
-        }
-    }
-    if (k < len && ps[k] != b'/' && ps[k] != b'?') || p > 65_535 {
-        return None;
-    }
-    Some((Some(p as u16), k))
-}
-#[inline(always)]
 pub(crate) fn parse_abs_port_after_host(ps: &[u8], end: usize) -> Option<(Option<u16>, usize)> {
     match ps.get(end).copied() {
         None | Some(b'/' | b'?') => Some((None, end)),
-        Some(b':') => parse_abs_port_inline(ps, end + 1),
+        Some(b':') => marbhttp_header_secure::uri::_parse_port_tail(ps, end + 1, true),
         _ => None,
     }
 }
@@ -849,68 +756,4 @@ pub(crate) fn build_abs_target(
         authority: Some(Authority { host: Span { off: base_off + auth_start as u32, len: host_len as u32 }, port, kind }),
         path_and_query: pq,
     }
-}
-#[inline(never)]
-pub(crate) fn scan_abs_http_short(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
-    use marbhttp_header_secure::uri::HostKind;
-    let len = ps.len();
-    let scheme_len = parse_http_scheme_len(read_le_u64(ps, 0))?;
-    let auth_start = scheme_len + 3;
-    if auth_start >= len {
-        return None;
-    }
-    let (host_len, kind) = if ps[auth_start] == b'[' {
-        let s_off = auth_start + 1;
-        let max_end = len.min(s_off + 40);
-        let (mut i, mut colon_mask, mut close_bracket) = (s_off, 0u64, None);
-        while i < max_end {
-            match ps[i] {
-                b']' => {
-                    close_bracket = Some(i - s_off);
-                    break;
-                }
-                b':' => colon_mask |= 1u64 << (i - s_off),
-                b if b.is_ascii_hexdigit() => {}
-                _ => return None,
-            }
-            i += 1;
-        }
-        let addr_len = close_bracket.filter(|&n| (2..=39).contains(&n) && ipv6_struct_valid(colon_mask, n))?;
-        (addr_len + 2, HostKind::Ipv6)
-    } else {
-        if ps[auth_start] == b'.' {
-            return None;
-        }
-        let max_end = len.min(auth_start + 255);
-        let (mut i, mut prev_dot, mut last_ls) = (auth_start, false, auth_start);
-        while i < max_end {
-            let b = ps[i];
-            if b == b'.' {
-                if prev_dot || i - last_ls > 63 {
-                    return None;
-                }
-                (prev_dot, last_ls) = (true, i + 1);
-            } else if (b | 0x20).wrapping_sub(b'a') <= 25 || b.wrapping_sub(b'0') <= 9 || b == b'-' {
-                prev_dot = false;
-            } else {
-                break;
-            }
-            i += 1;
-        }
-        let hlen = i - auth_start;
-        if hlen == 0 || prev_dot || i - last_ls > 63 || ps[last_ls].is_ascii_digit() {
-            return None;
-        }
-        if hlen == 255 && i < len && (ps[i].is_ascii_alphanumeric() || matches!(ps[i], b'-' | b'.')) {
-            return None;
-        }
-        (hlen, HostKind::RegName)
-    };
-    let (port, a_end) = parse_abs_port_after_host(ps, auth_start + host_len)?;
-    let pq = match ps.get(a_end).copied() {
-        None => None,
-        Some(b'/' | b'?') => Some(crate::simd::scan_uri_pq_fast(&ps[a_end..], base_off + a_end as u32)?),
-        _ => return None,
-    };
-    Some(build_abs_target(base_off, scheme_len, auth_start, host_len, port, kind, pq))
 }
