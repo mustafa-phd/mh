@@ -642,7 +642,7 @@ fn with_deferred_trailers_streaming_no_std() {
     );
     assert_eq!(err_body.next_frame(), Err("boom"));
     assert_eq!(err_body.next_frame(), Err("boom"));
-    let _ = err_body.get_mut();
+    assert!(!err_body.get_mut().is_end_stream());
     assert!(!finish_called);
 }
 
@@ -787,7 +787,8 @@ fn body_writer_and_reader_vectored_io_and_direct_next_frame_edges() {
     assert_eq!(w_cl.write_vectored(&[IoSlice::new(b"1234"), IoSlice::new(b"567890")]).unwrap(), 10);
     assert_eq!(w_cl.finish().unwrap(), b"1234567890");
     let mut w_nb = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::NoBody));
-    assert!(w_nb.write_vectored(&[IoSlice::new(b"x")]).is_err());
+    let nb_err = w_nb.write_vectored(&[IoSlice::new(b"x")]).unwrap_err();
+    crate::common::io::assert_io_err(&nb_err, ErrorKind::InvalidInput, &marbhttp_body::EncodeError::LengthOverflow);
 
     // 4. BodyReader::read_vectored on ContentLength (direct bypass) and CloseDelimited.
     let payload: Vec<u8> = (0..128u8).collect();

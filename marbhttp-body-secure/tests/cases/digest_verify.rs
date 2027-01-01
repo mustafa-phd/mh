@@ -424,7 +424,8 @@ fn digest_body_and_verify_digest_body_unencoded_digest() {
         match vb_bad.next_frame() {
             Ok(Some(_)) => {}
             Ok(None) => break,
-            Err(_) => {
+            Err(e) => {
+                assert_eq!(e, VerifyDigestBodyError::Digest(DigestVerifyError::DigestMismatch));
                 saw_err = true;
                 break;
             }
@@ -448,5 +449,6 @@ fn verify_digest_reader_unencoded_digest() {
 
     let mut bad_reader = VerifyDigestReader::from_unencoded_digest(&b"wrong bytes"[..], &header).unwrap();
     let mut bad_out = Vec::new();
-    assert!(bad_reader.read_to_end(&mut bad_out).is_err());
+    let err = bad_reader.read_to_end(&mut bad_out).unwrap_err();
+    crate::common::io::assert_io_err(&err, std::io::ErrorKind::InvalidData, &DigestVerifyError::DigestMismatch);
 }

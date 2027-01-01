@@ -1311,31 +1311,31 @@ impl SecureDecompressionConfig {
     pub fn reader_for_encoding<R>(self, reader: R, content_encoding: &[u8]) -> Result<bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::ContentEncodingDecoder>>, bcodec::CodecError> {
         Ok(bcodec::CodecReader::new(reader, self.decoder_for_encoding(content_encoding)?))
     }
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", feature = "deflate"))]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded gzip [`marbhttp_body::codec::CodecReader`] enforcing `self.max_gzip_header_bytes` and `self.inner`."]
     #[inline]
     pub fn gzip_reader<R>(self, reader: R) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::GzipDecoder>> {
         self.wrap_reader(reader, bcodec::GzipDecoder::new().with_max_header_bytes(self.max_gzip_header_bytes))
     }
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", feature = "deflate"))]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded zlib [`marbhttp_body::codec::CodecReader`]."]
     #[inline]
     pub fn zlib_reader<R>(self, reader: R) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::ZlibDecoder>> {
         self.wrap_reader(reader, bcodec::ZlibDecoder::new())
     }
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", feature = "deflate"))]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded raw deflate [`marbhttp_body::codec::CodecReader`]."]
     #[inline]
     pub fn deflate_reader<R>(self, reader: R) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::DeflateDecoder>> {
         self.wrap_reader(reader, bcodec::DeflateDecoder::new())
     }
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", feature = "zstd"))]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded RFC 8878 Zstandard [`marbhttp_body::codec::CodecReader`] enforcing `self.max_zstd_window_bytes` and `self.inner`."]
     #[inline]
     pub fn zstd_reader<R>(self, reader: R) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::ZstdDecoder>> {
         self.wrap_reader(reader, bcodec::ZstdDecoder::with_max_window_bytes(self.max_zstd_window_bytes))
     }
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", feature = "brotli"))]
     #[doc = "Wraps `reader` in a decompression-bomb-guarded RFC 7932 Brotli [`marbhttp_body::codec::CodecReader`] enforcing `self.max_brotli_window_bytes` and `self.inner`."]
     #[inline]
     pub fn br_reader<R>(self, reader: R) -> bcodec::CodecReader<R, bcodec::BoundedDecoder<bcodec::BrotliDecoder>> {

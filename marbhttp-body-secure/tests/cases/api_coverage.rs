@@ -31,13 +31,108 @@ fn no_std_allowlist_ndjson_decompression_wrap_and_timeout_clock() {
     assert!(tbody.clock().reads.get() > 0);
 }
 
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
+mod alloc_disabled_codec_guards {
+    use marbhttp_body_secure::multipart::{SecureMultipartBodyBuilder, SecureMultipartConfig};
+
+    #[test]
+    fn alloc_multipart_config_builders_and_secure_ndjson_encoder() {
+        let mcfg = SecureMultipartConfig::new();
+        let b1: SecureMultipartBodyBuilder<core::convert::Infallible> = SecureMultipartBodyBuilder::from_random_bytes_with_config([0x22; 30], mcfg).unwrap();
+        assert!(!b1.boundary().is_empty());
+        let b2: SecureMultipartBodyBuilder<core::convert::Infallible> = SecureMultipartBodyBuilder::byteranges_with_config(b"sec-br", mcfg).unwrap();
+        assert_eq!(b2.boundary(), b"sec-br");
+
+        let mut enc: marbhttp_body_secure::SecureNdjsonEncoder = marbhttp_body_secure::SecureNdjsonConfig::new().encoder();
+        let mut out = [0u8; 32];
+        let mut sink = marbhttp_body_secure::SliceSink::new(&mut out);
+        enc.write_record(b"{\"k\":1}", &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b"{\"k\":1}\n");
+    }
+
+    #[cfg(not(feature = "deflate"))]
+    #[test]
+    fn disabled_deflate_secure_guards_return_unsupported_encoding() {
+        use marbhttp_body::body::{Body, Full};
+        use marbhttp_body::codec::{CodecError, CompressionLevel, ContentEncoding, StreamCodec};
+        use marbhttp_body_secure::{SecureDecompressionConfig, SecureTranscodeConfig};
+
+        let dcfg = SecureDecompressionConfig::new();
+        let tcfg = SecureTranscodeConfig::new();
+        let mut out = [0u8; 32];
+        for (hdr, enc) in [(b"gzip".as_slice(), ContentEncoding::Gzip), (b"deflate".as_slice(), ContentEncoding::Deflate)] {
+            let mut dec = dcfg.decoder_for_encoding(hdr).unwrap();
+            assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+            let mut dec_t = dcfg.decoder_for_typed_encoding(enc).unwrap();
+            assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+            let mut body = dcfg.body_for_encoding(Full::new(b"payload".as_slice()), hdr).unwrap();
+            assert_eq!(body.next_frame(), Err(CodecError::UnsupportedEncoding));
+
+            let plan = tcfg.negotiate(enc, Some(b"identity"), Some(b"text/plain"), Some(2048)).unwrap();
+            let mut tc = tcfg.transcoder_for_plan(&plan, CompressionLevel::Fast).unwrap();
+            assert_eq!(tc.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+        }
+    }
+
+    #[cfg(not(feature = "brotli"))]
+    #[test]
+    fn disabled_brotli_secure_guards_return_unsupported_encoding() {
+        use marbhttp_body::body::{Body, Full};
+        use marbhttp_body::codec::{CodecError, CompressionLevel, ContentEncoding, StreamCodec};
+        use marbhttp_body_secure::{SecureDecompressionConfig, SecureTranscodeConfig};
+
+        let dcfg = SecureDecompressionConfig::new();
+        let tcfg = SecureTranscodeConfig::new();
+        let mut out = [0u8; 32];
+
+        let mut dec = dcfg.decoder_for_encoding(b"br").unwrap();
+        assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+        let mut dec_t = dcfg.decoder_for_typed_encoding(ContentEncoding::Br).unwrap();
+        assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+        let mut body = dcfg.body_for_encoding(Full::new(b"payload".as_slice()), b"br").unwrap();
+        assert_eq!(body.next_frame(), Err(CodecError::UnsupportedEncoding));
+
+        let plan = tcfg.negotiate(ContentEncoding::Br, Some(b"identity"), Some(b"text/plain"), Some(2048)).unwrap();
+        let mut tc = tcfg.transcoder_for_plan(&plan, CompressionLevel::Fast).unwrap();
+        assert_eq!(tc.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+    }
+
+    #[cfg(not(feature = "zstd"))]
+    #[test]
+    fn disabled_zstd_secure_guards_return_unsupported_encoding() {
+        use marbhttp_body::body::{Body, Full};
+        use marbhttp_body::codec::{CodecError, CompressionLevel, ContentEncoding, StreamCodec};
+        use marbhttp_body_secure::{SecureDecompressionConfig, SecureTranscodeConfig};
+
+        let dcfg = SecureDecompressionConfig::new();
+        let tcfg = SecureTranscodeConfig::new();
+        let mut out = [0u8; 32];
+
+        let mut dec = dcfg.decoder_for_encoding(b"zstd").unwrap();
+        assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+        let mut dec_t = dcfg.decoder_for_typed_encoding(ContentEncoding::Zstd).unwrap();
+        assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+        let mut body = dcfg.body_for_encoding(Full::new(b"payload".as_slice()), b"zstd").unwrap();
+        assert_eq!(body.next_frame(), Err(CodecError::UnsupportedEncoding));
+
+        let plan = tcfg.negotiate(ContentEncoding::Zstd, Some(b"identity"), Some(b"text/plain"), Some(2048)).unwrap();
+        let mut tc = tcfg.transcoder_for_plan(&plan, CompressionLevel::Fast).unwrap();
+        assert_eq!(tc.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+    }
+}
+
+#[cfg(all(feature = "deflate", feature = "brotli", feature = "zstd"))]
 mod alloc_coverage {
     extern crate alloc;
     use alloc::vec::Vec;
 
     use marbhttp_body::codec::{negotiate_transcoding, CompressionLevel, ContentEncoding, GzipEncoder, TranscodePolicy, ZstdDecoder};
-    use marbhttp_body_secure::multipart::{SecureMultipartBodyBuilder, SecureMultipartConfig};
     use marbhttp_body_secure::{SecureContentTranscoder, SecureTranscodeConfig};
 
     use crate::common::codec::{codec_all, run_codec_chunked};
@@ -52,12 +147,6 @@ mod alloc_coverage {
         assert_eq!((tc.origin(), tc.target()), (ContentEncoding::Gzip, ContentEncoding::Zstd));
         let z_wire: Vec<u8> = run_codec_chunked(&mut tc, &gz, 11, 23).unwrap();
         assert_eq!(codec_all(ZstdDecoder::new(), &z_wire).unwrap(), payload);
-
-        let mcfg = SecureMultipartConfig::new();
-        let b1: SecureMultipartBodyBuilder<core::convert::Infallible> = SecureMultipartBodyBuilder::from_random_bytes_with_config([0x22; 30], mcfg).unwrap();
-        assert!(!b1.boundary().is_empty());
-        let b2: SecureMultipartBodyBuilder<core::convert::Infallible> = SecureMultipartBodyBuilder::byteranges_with_config(b"sec-br", mcfg).unwrap();
-        assert_eq!(b2.boundary(), b"sec-br");
     }
 
     #[test]
@@ -124,18 +213,24 @@ mod std_coverage {
         // Bomb cap enforced by zlib_reader and deflate_reader
         let tiny_cfg = SecureDecompressionConfig::new().with_max_output_bytes(8);
         let mut zr_fail = tiny_cfg.zlib_reader(Cursor::new(zlib_wire));
-        assert!(zr_fail.read_to_end(&mut Vec::new()).is_err());
+        let zerr = zr_fail.read_to_end(&mut Vec::new()).unwrap_err();
+        crate::common::io::assert_io_err(&zerr, std::io::ErrorKind::InvalidData, &marbhttp_body::codec::CodecError::DecompressedTooLarge);
         let mut dr_fail = tiny_cfg.deflate_reader(Cursor::new(deflate_wire));
-        assert!(dr_fail.read_to_end(&mut Vec::new()).is_err());
+        let derr = dr_fail.read_to_end(&mut Vec::new()).unwrap_err();
+        crate::common::io::assert_io_err(&derr, std::io::ErrorKind::InvalidData, &marbhttp_body::codec::CodecError::DecompressedTooLarge);
 
-        // TimeoutBody::with_std_clock
+        // TimeoutBody::with_std_clock & StdMonotonicClock
+        let clk = marbhttp_body_secure::StdMonotonicClock::default();
+        let t0 = marbhttp_body_secure::BodyClock::now(&clk);
+        assert!(marbhttp_body_secure::BodyClock::now(&clk) >= t0);
         let mut tb = TimeoutBody::with_std_clock(Full::new(b"std-clock-body".as_slice()), BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))));
         assert!(matches!(tb.next_frame().unwrap(), Some(BodyFrame::Data(b)) if b == b"std-clock-body"));
 
         // SecureTimeoutConfig::{wrap_reader, body_reader} + TimeoutReader::{get_mut, clock}
         let tcfg = SecureTimeoutConfig::new(SecureBodyConfig::new(), BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))));
         let mut tr = tcfg.wrap_reader(Cursor::new(b"wrapped-reader".to_vec()));
-        let _ = tr.clock();
+        let t_tr = marbhttp_body_secure::BodyClock::now(tr.clock());
+        assert!(marbhttp_body_secure::BodyClock::now(tr.clock()) >= t_tr);
         assert_eq!(tr.get_mut().position(), 0);
         let mut rbuf = Vec::new();
         tr.read_to_end(&mut rbuf).unwrap();
@@ -148,5 +243,14 @@ mod std_coverage {
 
         let b_rand: SecureMultipartBodyBuilder<core::convert::Infallible> = SecureMultipartBodyBuilder::with_random_boundary_and_config(SecureMultipartConfig::new()).unwrap();
         assert!(!b_rand.boundary().is_empty());
+
+        // Direct SecureFormWriter & SecureNdjsonWriter usage
+        let mut fw: marbhttp_body_secure::SecureFormWriter<Vec<u8>> = marbhttp_body_secure::SecureFormEncoder::new(marbhttp_body_secure::SecureFormConfig::new()).into_writer(Vec::new());
+        fw.field(b"a", b"1").unwrap();
+        assert_eq!(fw.into_inner(), b"a=1");
+
+        let mut nw: marbhttp_body_secure::SecureNdjsonWriter<Vec<u8>> = marbhttp_body_secure::SecureNdjsonConfig::new().writer(Vec::new());
+        nw.write_records_vectored(&[b"{\"n\":1}".as_slice(), b"{\"n\":2}".as_slice()]).unwrap();
+        assert_eq!(nw.into_inner(), b"{\"n\":1}\n{\"n\":2}\n");
     }
 }

@@ -1,15 +1,16 @@
-#[cfg(feature = "std")]
+#[cfg(all(feature = "deflate", feature = "zstd"))]
 use crate::common::codec::run_codec_chunked;
-#[cfg(feature = "std")]
+#[cfg(all(feature = "deflate", feature = "zstd"))]
 use marbhttp_body_secure::body::{Body, BodyFrame, Full};
-#[cfg(feature = "std")]
+#[cfg(all(feature = "deflate", feature = "zstd"))]
 use marbhttp_body_secure::codec::{CodecError, CompressionLevel, ContentEncoding, GzipEncoder, ZstdDecoder};
-#[cfg(feature = "std")]
-use marbhttp_body_secure::{AllowedEncodings, SecureDecompressionConfig, SecureTranscodeConfig, TranscodeAction, TranscodeData};
+#[cfg(all(feature = "deflate", feature = "zstd"))]
+use marbhttp_body_secure::{AllowedEncodings, SecureContentTranscoder, SecureDecompressionConfig, SecureTranscodeConfig, TranscodeAction, TranscodeData, TranscodeLevels};
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "deflate", feature = "zstd"))]
 #[test]
 fn secure_transcode_enforces_allowlist_and_bomb_limits() {
+    use alloc::vec::Vec;
     let plain = b"{\"message\":\"secure transcoding pipeline test\",\"items\":[1,2,3,4,5,6,7,8,9,10]}".repeat(25);
     let gz = run_codec_chunked(&mut GzipEncoder::new(), &plain, 64, 256).unwrap();
 
@@ -32,13 +33,82 @@ fn secure_transcode_enforces_allowlist_and_bomb_limits() {
     let roundtrip = run_codec_chunked(&mut ZstdDecoder::new(), &zstd_wire, 64, 256).unwrap();
     assert_eq!(roundtrip, plain);
 
+    // 2b. Per-algorithm TranscodeLevels via SecureTranscodeConfig::{transcoder_for_plan_with_levels, body_for_plan_with_levels} and SecureContentTranscoder::from_plan_with_levels
+    let levels = TranscodeLevels::new().with_gzip(CompressionLevel::Fast).with_zstd(CompressionLevel::Fast);
+    let mut tc_lvl = cfg.transcoder_for_plan_with_levels(&plan, levels).unwrap();
+    assert!(!tc_lvl.is_pass_through());
+    assert_eq!((tc_lvl.origin(), tc_lvl.target()), (ContentEncoding::Gzip, ContentEncoding::Zstd));
+    let zstd_lvl = run_codec_chunked(&mut tc_lvl, &gz, 48, 256).unwrap();
+    assert_eq!(run_codec_chunked(&mut ZstdDecoder::new(), &zstd_lvl, 48, 256).unwrap(), plain);
+
+    let mut tc_direct = SecureContentTranscoder::from_plan_with_levels(&plan, levels, cfg).unwrap();
+    let zstd_direct = run_codec_chunked(&mut tc_direct, &gz, 48, 256).unwrap();
+    assert_eq!(run_codec_chunked(&mut ZstdDecoder::new(), &zstd_direct, 48, 256).unwrap(), plain);
+
+    let mut body_lvl = cfg.body_for_plan_with_levels(Full::new(gz.as_slice()), &plan, levels).unwrap();
+    let mut zstd_body_lvl = Vec::new();
+    while let Some(frame) = body_lvl.next_frame().unwrap() {
+        if let BodyFrame::Data(TranscodeData::Transcoded(chunk)) = frame {
+            zstd_body_lvl.extend_from_slice(&chunk);
+        }
+    }
+    assert_eq!(run_codec_chunked(&mut ZstdDecoder::new(), &zstd_body_lvl, 48, 256).unwrap(), plain);
+
+    let pt_plan = cfg.negotiate(ContentEncoding::Gzip, Some(b"gzip"), Some(b"application/json"), Some(gz.len() as u64)).unwrap();
+    let body_pt = cfg.body_for_plan_with_levels(Full::new(gz.as_slice()), &pt_plan, levels).unwrap();
+    assert!(body_pt.is_pass_through());
+
     // 3. Decompression bomb during gzip -> zstd transcoding is aborted by SecureDecompressionConfig
-    let bomb_plain = vec![b'Z'; 128 * 1024];
+    let bomb_plain = alloc::vec![b'Z'; 128 * 1024];
     let bomb_gz = run_codec_chunked(&mut GzipEncoder::new(), &bomb_plain, 64, 256).unwrap();
     let strict_cfg = SecureTranscodeConfig::new().with_decompression(SecureDecompressionConfig::new().with_max_output_bytes(8192).with_max_expansion_ratio(20).with_ratio_grace_bytes(1024));
     let mut tc = strict_cfg.transcoder_for_plan(&plan, CompressionLevel::Fast).unwrap();
     let err = run_codec_chunked(&mut tc, &bomb_gz, 64, 256).unwrap_err();
     assert!(matches!(err, CodecError::DecompressedTooLarge | CodecError::ExpansionRatioExceeded), "unexpected error: {err:?}");
+}
+
+#[test]
+fn secure_transcode_config_negotiate_request_and_headers_enforces_allowlist_and_guards() {
+    use marbhttp_body_secure::codec::{CodecError, ContentEncoding};
+    use marbhttp_body_secure::{AllowedEncodings, SecureDecompressionConfig, SecureTranscodeConfig, TranscodeAction, TranscodeGuardReason, TranscodePolicy, TranscodeRequest};
+    use marbhttp_header_secure::{HeaderMap, KnownHeader};
+
+    let cfg = SecureTranscodeConfig::new();
+    let req = TranscodeRequest::new().with_status_code(200).with_accept_encoding(b"zstd").with_content_encoding(b"gzip").with_content_type(b"application/json").with_content_length(4096);
+    let dec = cfg.negotiate_request(&req).unwrap();
+    assert_eq!(dec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Gzip, to: ContentEncoding::Zstd });
+    assert_eq!(dec.guard_reason, None);
+
+    // Allowlist rejection on negotiate_request
+    let no_gz = SecureTranscodeConfig::new().with_decompression(SecureDecompressionConfig::new().with_allowed_encodings(AllowedEncodings::all().with_gzip(false)));
+    assert_eq!(no_gz.negotiate_request(&req), Err(CodecError::UnsupportedEncoding));
+
+    // Cache-Control: no-transform guard preserved by negotiate_request
+    let no_tx_req = req.with_req_cache_control(b"private, no-transform");
+    let guarded = cfg.negotiate_request(&no_tx_req).unwrap();
+    assert_eq!(guarded.guard_reason, Some(TranscodeGuardReason::NoTransform));
+    assert!(guarded.plan.is_pass_through());
+
+    // negotiate_headers: normal transcode, allowlist rejection, and no-transform guard
+    let mut req_hdrs = HeaderMap::new();
+    req_hdrs.insert(KnownHeader::AcceptEncoding, b"zstd").unwrap();
+    let mut resp_hdrs = HeaderMap::new();
+    resp_hdrs.insert(KnownHeader::ContentEncoding, b"gzip").unwrap();
+    resp_hdrs.insert(KnownHeader::ContentType, b"application/json").unwrap();
+    resp_hdrs.insert(KnownHeader::ContentLength, b"4096").unwrap();
+
+    let hdec = cfg.negotiate_headers(Some(200), Some(&req_hdrs), &resp_hdrs).unwrap();
+    assert_eq!(hdec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Gzip, to: ContentEncoding::Zstd });
+    assert_eq!(no_gz.negotiate_headers(Some(200), Some(&req_hdrs), &resp_hdrs), Err(CodecError::UnsupportedEncoding));
+
+    resp_hdrs.insert(KnownHeader::CacheControl, b"no-transform").unwrap();
+    let hguarded = cfg.negotiate_headers(Some(200), Some(&req_hdrs), &resp_hdrs).unwrap();
+    assert_eq!(hguarded.guard_reason, Some(TranscodeGuardReason::NoTransform));
+    assert!(hguarded.plan.is_pass_through());
+
+    // Custom TranscodePolicy via with_policy
+    let custom = SecureTranscodeConfig::new().with_policy(TranscodePolicy::new().with_min_compress_bytes(8192));
+    assert_eq!(custom.policy.min_compress_bytes, 8192);
 }
 
 #[test]

@@ -188,9 +188,11 @@ pub fn mk_br_cursor<T: AsRef<[u8]>, const N: usize>(data: T, f: Framing, cfg: Bo
 fn common_io_helpers_smoke() {
     let (mut cw, mut fw, mut sw) = (CountingWriter::default(), FailOnceWriter::new(ErrorKind::BrokenPipe, "once"), ShortWriter::new(2));
     assert_eq!(cw.write(b"ab").unwrap(), 2);
-    assert!(fw.write(b"x").is_err() && fw.write(b"x").unwrap() == 1 && fw.out == b"x");
+    assert_eq!(fw.write(b"x").unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert!(fw.write(b"x").unwrap() == 1 && fw.out == b"x");
     sw.interrupt_once = true;
-    assert!(sw.write(b"ab").is_err() && sw.write(b"ab").unwrap() == 2 && sw.out == b"ab");
+    assert_eq!(sw.write(b"ab").unwrap_err().kind(), ErrorKind::Interrupted);
+    assert!(sw.write(b"ab").unwrap() == 2 && sw.out == b"ab");
     let wire = bw(Vec::new(), Framing::ContentLength(2)).finish().unwrap_err();
     assert_eq!(wire.kind(), ErrorKind::InvalidInput);
     assert_eq!(read_to_vec(mk_br_cursor::<_, 16>(b"ok".as_slice(), Framing::ContentLength(2), BodyConfig::new())), b"ok");

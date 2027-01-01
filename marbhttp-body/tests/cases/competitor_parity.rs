@@ -248,7 +248,8 @@ fn codec_reader_from_content_encoding_stacked() {
 fn content_encoding_encoder_and_codec_body_encode() {
     crate::common::assert_send_sync::<ContentEncodingEncoder>();
     let def_enc = ContentEncodingEncoder::default();
-    let _ = (def_enc.clone(), alloc::format!("{def_enc:?}"));
+    assert_eq!(def_enc.clone().encoding(), ContentEncoding::Identity);
+    assert!(!alloc::format!("{def_enc:?}").is_empty());
     assert_eq!((def_enc.encoding(), def_enc.content_encoding_header()), (ContentEncoding::Identity, None));
     assert_eq!(ContentEncodingEncoder::from_token(b"lz4").unwrap_err(), CodecError::UnsupportedEncoding);
     assert_eq!(ContentEncodingEncoder::from_token_with_level(b"lz4", CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
