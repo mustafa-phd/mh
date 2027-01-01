@@ -6,7 +6,7 @@ items! {
     use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
     use marbhttp_h2::{encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
     use marbhttp_h3::{
-        decode_capsule, decode_varint, decode_varint_minimal, encode_capsule, encode_encoder_instruction, encode_h3_frame, encode_varint, masque, parse_h3_frame, validate_h3_request, validate_h3_response,
+        decode_capsule, decode_varint, decode_varint_minimal, encode_capsule, encode_encoder_instruction, encode_h3_frame, encode_varint, masque, parse_h3_frame, quic, validate_h3_request, validate_h3_response,
         validate_h3_trailers, Capsule, H3Config, H3Connection, H3Error, H3Frame, H3Priority, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackEncoderInstruction, QpackScratch,
     };
     use marbhttp_header::{cache::{calculate_age, calculate_freshness_lifetime, is_heuristically_cacheable_status, vary_matches, CacheOptions, CachePolicy, CacheRequest, CacheResponse, ExpiresHeader}, cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_http_date}, lazy, media::{parse_accept_encoding, parse_media_type, AcceptEncoding}, range::{parse_byte_ranges_into, parse_content_range, parse_if_range, resolve_byte_ranges, ByteRangeSpec, ContentRange, IfRange, ResolvedByteRange}, span::{self, Request as SpanReq, Response as SpanResp, SecureConfig, SecureResponseStatus, SecureStatus}, uri::{parse_authority_bytes, parse_target_bytes, parse_target_with_browser, TargetForm}};
@@ -29,6 +29,7 @@ items! {
             verify_hmac_sha512, ComponentId, DerivedComponent, HttpSigError, SignatureAlgorithm, SignatureInput, SignatureParams,
         },
         link::{encode_link_value, parse_link},
+        ohttp,
         server_timing::{ServerTiming, TimingAllowOrigin},
         sfv,
         trace_context::{Traceparent, Tracestate},
@@ -122,6 +123,23 @@ items! {
             "corpora_wpt_fetch_metadata" => meta(&["W3C Fetch Metadata", "WPT Fetch Metadata"], &["W3C Fetch-Metadata §2"], &["CWE-352", "CWE-20"], &["V3.5.2", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
             "corpora_wpt_permissions_policy" => meta(&["W3C Permissions-Policy", "WPT Permissions-Policy"], &["W3C Permissions-Policy §3", "RFC 9651 §3.2"], &["CWE-20", "CWE-276"], &["V3.4.6", "V2.2.1"], NIST_SI10, SSDF_PW6_PW8),
             "corpora_wpt_server_timing" => meta(&["W3C Server-Timing", "WPT Server-Timing"], &["W3C Server-Timing §3", "W3C Resource-Timing §4.6"], &["CWE-20", "CWE-200"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
+            "corpora_rfc9458_ohttp" | "rfc9458_ohttp" => meta(
+                &["RFC 9458", "OHTTP"],
+                &["RFC 9458 §3.1", "RFC 9458 §4.3", "RFC 9458 §4.4", "RFC 9458 Appendix A"],
+                &["CWE-20", "CWE-327"],
+                &["V2.2.1", "V11.3.1"],
+                &["SC-13", "SI-10"],
+                SSDF_PW6_PW8,
+            ),
+            "corpora_rfc9368_quic_cvn" | "rfc9368_quic_cvn" => meta(
+                &["RFC 9368", "RFC 9369", "QUIC CVN"],
+                &["RFC 9368 §3", "RFC 9368 §4", "RFC 9368 §5.2", "RFC 9368 §6.2"],
+                &["CWE-20", "CWE-757"],
+                &["V2.2.1", "V12.1.1"],
+                &["SC-8", "SI-10"],
+                SSDF_PW6_PW8,
+            ),
+            "corpora_rfc9209_proxy_status" => meta(&["RFC 9209", "Proxy-Status"], &["RFC 9209 §2", "RFC 9209 §3"], &["CWE-20", "CWE-113"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
             "rfc9421_http_sig" => meta(&["RFC 9421"], &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1"], &["CWE-345", "CWE-347", "CWE-208"], &["V4.2.2", "V11.5.1"], &["SC-13", "SI-7", "SI-10"], &["PW.4", "PW.8"]),
             "rfc9530_digest" => meta(&["RFC 9530"], &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"], &["CWE-354", "CWE-208", "CWE-20"], &["V4.2.2", "V11.4.1"], &["SI-7", "SC-13", "SI-10"], &["PW.4", "PW.8"]),
             "rfc9440_client_cert" => meta(&["RFC 9440"], &["RFC 9440 §2.2", "RFC 9440 §2.3"], &["CWE-295", "CWE-20"], &["V2.2.1", "V12.2.1"], &["IA-3", "SI-10"], SSDF_PW6_PW8),
@@ -818,6 +836,71 @@ items! {
             ("w3c_baggage_parse_and_find", bag_ok, "W3C Baggage parse & lookup"),
             ("w3c_server_timing_parse", st_ok, "W3C Server-Timing parse"),
             ("w3c_csp_referrer_browser_sec", csp_ref_ok, "W3C CSP3 + Referrer-Policy + Browser-Sec"),
+        ]);
+
+        // 8. RFC 9458 Oblivious HTTP (OHTTP) Appendix A vectors
+        let kc_bytes = decode_hex("01002031e1f05a740102115220e9af918f738674aec95f54db6e04eb705aae8e79815500080001000100010003").unwrap();
+        let mut kc_out = [0u8; 128];
+        let mut kc_sink = SliceSink::new(&mut kc_out);
+        let ohttp_kc_ok = ohttp::parse_key_config(&kc_bytes).is_ok_and(|(cfg, n)| {
+            n == kc_bytes.len()
+                && cfg.key_id == 1
+                && cfg.kem_id == 0x0020
+                && cfg.suites().count() == 2
+                && ohttp::encode_key_config(&cfg, &mut kc_sink).is_ok()
+                && kc_sink.as_slice() == kc_bytes.as_slice()
+        });
+        let req_bytes = decode_hex("010020000100014b28f881333e7c164ffc499ad9796f877f4e1051ee6d31bad19dec96c208b4726374e469135906992e1268c594d2a10c695d858c40a026e7965e7d86b83dd440b2c0185204b4d63525").unwrap();
+        let mut req_out = [0u8; 256];
+        let mut req_sink = SliceSink::new(&mut req_out);
+        let ohttp_req_ok = ohttp::parse_encapsulated_request(&req_bytes).is_ok_and(|er| {
+            er.key_id == 1
+                && er.kem_id == 0x0020
+                && er.kdf_id == 0x0001
+                && er.aead_id == 0x0001
+                && er.enc.len() == 32
+                && ohttp::encode_encapsulated_request(&er, &mut req_sink).is_ok()
+                && req_sink.as_slice() == req_bytes.as_slice()
+        });
+        let mut info_out = [0u8; 64];
+        let mut info_sink = SliceSink::new(&mut info_out);
+        let ohttp_info_ok = ohttp::encode_request_info(1, 0x0020, 0x0001, 0x0001, &mut info_sink).is_ok()
+            && info_sink.as_slice().starts_with(ohttp::OHTTP_REQUEST_INFO_LABEL)
+            && ohttp::parse_encapsulated_request(&req_bytes[..10]).is_err()
+            && ohttp::parse_key_config(&kc_bytes[..5]).is_err();
+        r.check_all("rfc9458_ohttp", &[
+            ("rfc9458_appendix_a_key_config_rt", ohttp_kc_ok, "RFC 9458 Appendix A key config parse/encode"),
+            ("rfc9458_appendix_a_encapsulated_req_rt", ohttp_req_ok, "RFC 9458 Appendix A encapsulated request parse/encode"),
+            ("rfc9458_hpke_info_and_truncated_reject", ohttp_info_ok, "RFC 9458 HPKE info and truncated reject"),
+        ]);
+
+        // 9. RFC 9368 QUIC Compatible Version Negotiation (v1 <-> v2)
+        let mut vi_buf = [0u8; 64];
+        let mut vi_sink = SliceSink::new(&mut vi_buf);
+        let cvn_rt_ok = quic::TP_VERSION_INFORMATION == 0x11
+            && quic::is_compatible_quic_version(0x0000_0001, 0x6b33_43cf)
+            && quic::encode_version_information(0x0000_0001, &[0x6b33_43cf, 0x0000_0001], &mut vi_sink).is_ok()
+            && quic::decode_version_information(vi_sink.as_slice()).is_ok_and(|vi| {
+                vi.chosen_version == 0x0000_0001
+                    && vi.other_version_count() == 2
+                    && quic::select_compatible_version(0x0000_0001, &vi, &[0x6b33_43cf, 0x0000_0001]) == Ok(0x6b33_43cf)
+            });
+        let mut srv_vi_buf = [0u8; 64];
+        let mut srv_vi_sink = SliceSink::new(&mut srv_vi_buf);
+        let cvn_downgrade_ok = quic::encode_version_information(0x6b33_43cf, &[0x6b33_43cf, 0x0000_0001], &mut srv_vi_sink).is_ok()
+            && quic::decode_version_information(srv_vi_sink.as_slice()).is_ok_and(|svi| {
+                quic::validate_server_version_information(0x6b33_43cf, &[0x6b33_43cf, 0x0000_0001], &svi).is_ok()
+                    && quic::validate_server_version_information(0x0000_0001, &[0x6b33_43cf, 0x0000_0001], &svi).is_err()
+            });
+        let mut vn_buf = [0u8; 64];
+        let mut vn_sink = SliceSink::new(&mut vn_buf);
+        let cvn_pkt_ok = quic::encode_version_negotiation_packet(b"\x01\x02\x03\x04", b"\x05\x06\x07\x08", &[0x0000_0001, 0x6b33_43cf], &mut vn_sink).is_ok()
+            && vn_sink.as_slice().len() >= 18
+            && quic::decode_version_information(&[0x00, 0x00, 0x00]).is_err();
+        r.check_all("rfc9368_quic_cvn", &[
+            ("rfc9368_version_info_and_v1_v2_upgrade", cvn_rt_ok, "RFC 9368 version_information roundtrip & v1->v2 upgrade"),
+            ("rfc9368_downgrade_protection", cvn_downgrade_ok, "RFC 9368 §6.2 server version downgrade protection"),
+            ("rfc9368_vn_packet_and_truncated_reject", cvn_pkt_ok, "RFC 9368 §4 VN packet encode & truncated reject"),
         ]);
     }
 
@@ -1697,19 +1780,37 @@ items! {
             let Some(inp) = it.get("input").and_then(JVal::as_str) else { continue };
             let (b, no_base, fast) = (inp.as_bytes(), matches!(it.get("base"), None | Some(JVal::Null)), parse_target_bytes(inp.as_bytes()));
             if fast != marbhttp_header_secure::uri::parse_target_bytes(b) || parse_authority_bytes(b) != marbhttp_header_secure::uri::parse_authority_bytes(b) || u32::try_from(b.len()).is_ok_and(|len| fast.is_ok() && parse_target_with_browser(b, Span { off: 0, len }, true) != fast) { parity_ok = false; }
-            if no_base && let Ok(t) = fast && t.form() == TargetForm::Absolute {
-                let raw_pct = t.authority().is_some_and(|a| a.host_unbracketed(b).contains(&b'%'));
-                if it.get("failure").and_then(JVal::as_bool) == Some(true) { if !t.scheme_slice(b).is_some_and(|sc| sc.eq_ignore_ascii_case(b"file")) && !raw_pct { rfc3986_ok = false; } } else {
-                    abs_checked += 1;
-                    let sch = it.get("protocol").and_then(JVal::as_str).and_then(|p| p.strip_suffix(':')).or_else(|| it.get("scheme").and_then(JVal::as_str)).is_none_or(|x| t.scheme_slice(b).is_some_and(|sc| sc.eq_ignore_ascii_case(x.as_bytes())));
-                    let port = it.get("port").and_then(JVal::as_str).filter(|p| !p.is_empty()).and_then(|p| p.parse::<u16>().ok()).is_none_or(|p| t.authority().and_then(|a| a.port) == Some(p));
-                    let q = it.get("search").and_then(JVal::as_str).and_then(|q| q.strip_prefix('?')).filter(|q| !inp.contains('\'') || !q.contains("%27")).is_none_or(|q| t.query_slice(b) == Some(q.as_bytes()));
-                    let h = it.get("hostname").and_then(JVal::as_str).or_else(|| it.get("host").and_then(JVal::as_str)).filter(|h| !raw_pct && !h.is_empty() && h.is_ascii() && !h.starts_with('[') && !h.contains('%')).is_none_or(|h| t.authority().is_some_and(|a| a.host_unbracketed(b).eq_ignore_ascii_case(h.as_bytes())));
-                    let p = it.get("pathname").and_then(JVal::as_str).filter(|p| !p.is_empty() && p.starts_with('/') && p.is_ascii() && !inp.contains('\\') && !inp.contains("/.") && !inp.contains('%') && !p.contains('%')).is_none_or(|p| {
-                        let tp = t.path_slice(b).unwrap_or(b"");
-                        tp == p.as_bytes() || (tp.is_empty() && p == "/")
-                    });
-                    if !(sch && port && q && h && p) { rfc3986_ok = false; }
+            let is_failure = it.get("failure").and_then(JVal::as_bool) == Some(true);
+            if no_base {
+                if let Ok(t) = fast {
+                    if t.form() == TargetForm::Absolute {
+                        let raw_pct = t.authority().is_some_and(|a| a.host_unbracketed(b).contains(&b'%'));
+                        if is_failure {
+                            if !t.scheme_slice(b).is_some_and(|sc| sc.eq_ignore_ascii_case(b"file")) && !raw_pct { rfc3986_ok = false; }
+                        } else {
+                            abs_checked += 1;
+                            let sch = it.get("protocol").and_then(JVal::as_str).and_then(|p| p.strip_suffix(':')).or_else(|| it.get("scheme").and_then(JVal::as_str)).is_none_or(|x| t.scheme_slice(b).is_some_and(|sc| sc.eq_ignore_ascii_case(x.as_bytes())));
+                            let port = it.get("port").and_then(JVal::as_str).filter(|p| !p.is_empty()).and_then(|p| p.parse::<u16>().ok()).is_none_or(|p| t.authority().and_then(|a| a.port) == Some(p));
+                            let q = it.get("search").and_then(JVal::as_str).and_then(|q| q.strip_prefix('?')).filter(|q| !inp.contains('\'') || !q.contains("%27")).is_none_or(|q| t.query_slice(b) == Some(q.as_bytes()));
+                            let h = it.get("hostname").and_then(JVal::as_str).or_else(|| it.get("host").and_then(JVal::as_str)).filter(|h| !raw_pct && !h.is_empty() && h.is_ascii() && !h.starts_with('[') && !h.contains('%')).is_none_or(|h| t.authority().is_some_and(|a| a.host_unbracketed(b).eq_ignore_ascii_case(h.as_bytes())));
+                            let p = it.get("pathname").and_then(JVal::as_str).filter(|p| !p.is_empty() && p.starts_with('/') && p.is_ascii() && !inp.contains('\\') && !inp.contains("/.") && !inp.contains('%') && !p.contains('%')).is_none_or(|p| {
+                                let tp = t.path_slice(b).unwrap_or(b"");
+                                tp == p.as_bytes() || (tp.is_empty() && p == "/")
+                            });
+                            if !(sch && port && q && h && p) { rfc3986_ok = false; }
+                        }
+                    }
+                } else if !is_failure {
+                    // Valid pure-RFC3986 http(s) URLs with no WHATWG-only quirks must never be silently skipped on Err.
+                    let is_pure_rfc3986_http = (inp.starts_with("http://") || inp.starts_with("https://"))
+                        && b.iter().all(|&c| (0x21..=0x7e).contains(&c) && !matches!(c, b'\\' | b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`' | b'#'))
+                        && !inp.contains('@')
+                        && !inp.contains('%')
+                        && !inp.contains('[');
+                    if is_pure_rfc3986_http {
+                        abs_checked += 1;
+                        rfc3986_ok = false;
+                    }
                 }
             }
             checked += 1;
@@ -2939,11 +3040,15 @@ items! {
                 let parsed = parse_media_type(ib);
                 match output_val {
                     JVal::Null => {
-                        let invalid_rfc_head = !ib.contains(&b'/')
+                        let is_rfc_invalid = !ib.contains(&b'/')
                             || ib.iter().any(|&b| b < 0x20 || b == 0x7f)
                             || ib.starts_with(b"/")
-                            || ib.ends_with(b"/");
-                        if invalid_rfc_head {
+                            || ib.ends_with(b"/")
+                            || ib.split(|&b| b == b';').next().is_some_and(|ess| {
+                                let ess = trim_ows(ess);
+                                ess.split(|&b| b == b'/').count() != 2 || ess.contains(&b' ')
+                            });
+                        if is_rfc_invalid {
                             total += 1;
                             invalid_checked += 1;
                             if parsed.is_ok() {
@@ -2968,10 +3073,17 @@ items! {
                             {
                                 verdicts_ok = false;
                             }
-                        } else if has_only_rfc_ascii && !input.contains('"') && !input.contains(';') && !input.starts_with(' ') && !input.ends_with(' ') {
-                            total += 1;
-                            valid_checked += 1;
-                            verdicts_ok = false;
+                        } else if has_only_rfc_ascii && !input.contains('"') && !input.starts_with(' ') && !input.ends_with(' ') {
+                            // Strictly check RFC 9110 valid parameterized and bare media types rather than silently skipping on Err.
+                            let rfc_clean_params = input.split(';').skip(1).all(|p| {
+                                let p = p.trim();
+                                p.split_once('=').is_some_and(|(k, v)| !k.is_empty() && !v.is_empty() && !k.contains(' ') && !v.contains(' '))
+                            });
+                            if rfc_clean_params {
+                                total += 1;
+                                valid_checked += 1;
+                                verdicts_ok = false;
+                            }
                         }
                     }
                     _ => {}
@@ -2986,49 +3098,73 @@ items! {
         }
         total
     }
+    fn is_wpt_negative_fixture(path: &Path) -> bool {
+        let low = path.to_string_lossy().to_ascii_lowercase();
+        ["invalid", "malformed", "bad", "error", "fail", "syntax", "corrupt", "broken", "illegal", "empty"].iter().any(|k| low.contains(k))
+    }
+    fn is_wpt_template_val(val: &str) -> bool {
+        val.contains("{{") || val.contains("${") || val.contains("%(") || val.contains("<")
+    }
     fn run_wpt_range_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let range_dir = resolve_dir_or_fallback(root.join("fetch").join("range"), root.to_path_buf());
         let files = walk_corpus_files(&range_dir);
         let (mut ranges, mut content_ranges, mut if_ranges) = (Vec::new(), Vec::new(), Vec::new());
         for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
             let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            extract_header_lines(text, "Range", &mut ranges);
-            extract_header_lines(text, "Content-Range", &mut content_ranges);
-            extract_header_lines(text, "If-Range", &mut if_ranges);
+            let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
+            let mut tmp = Vec::new();
+            extract_header_lines(text, "Range", &mut tmp);
+            ranges.extend(tmp.drain(..).map(|v| (v, strict_valid)));
+            extract_header_lines(text, "Content-Range", &mut tmp);
+            content_ranges.extend(tmp.drain(..).map(|v| (v, strict_valid)));
+            extract_header_lines(text, "If-Range", &mut tmp);
+            if_ranges.extend(tmp.drain(..).map(|v| (v, strict_valid)));
         }
         let mut specs = [ByteRangeSpec::From(0); 16];
         let mut resolved = [ResolvedByteRange { start: 0, end: 0 }; 16];
-        let (mut total, mut invariants_ok) = (0usize, true);
-        for val in &ranges {
+        let (mut total, mut parsed_ok, mut verdicts_ok) = (0usize, 0usize, true);
+        for (val, strict_valid) in &ranges {
+            if is_wpt_template_val(val) { continue; }
             total += 1;
-            if let Ok(n) = parse_byte_ranges_into(val.as_bytes(), &mut specs)
-                && let Ok(rn) = resolve_byte_ranges(&specs[..n], 10_000, &mut resolved)
-            {
-                for seg in &resolved[..rn] {
-                    if seg.start > seg.end || seg.end >= 10_000 {
-                        invariants_ok = false;
+            match parse_byte_ranges_into(val.as_bytes(), &mut specs) {
+                Ok(n) => {
+                    parsed_ok += 1;
+                    if let Ok(rn) = resolve_byte_ranges(&specs[..n], 10_000, &mut resolved) {
+                        for seg in &resolved[..rn] {
+                            if seg.start > seg.end || seg.end >= 10_000 { verdicts_ok = false; }
+                        }
                     }
                 }
+                Err(_) if *strict_valid => verdicts_ok = false,
+                Err(_) => {}
             }
         }
-        for val in &content_ranges {
+        for (val, strict_valid) in &content_ranges {
+            if is_wpt_template_val(val) { continue; }
             total += 1;
-            if let Ok(ContentRange::Bytes { start, end, complete_len }) = parse_content_range(val.as_bytes())
-                && (start > end || complete_len.is_some_and(|cl| end >= cl))
-            {
-                invariants_ok = false;
+            match parse_content_range(val.as_bytes()) {
+                Ok(ContentRange::Bytes { start, end, complete_len }) => {
+                    parsed_ok += 1;
+                    if start > end || complete_len.is_some_and(|cl| end >= cl) { verdicts_ok = false; }
+                }
+                Ok(_) => parsed_ok += 1,
+                Err(_) if *strict_valid => verdicts_ok = false,
+                Err(_) => {}
             }
         }
-        for val in &if_ranges {
+        for (val, strict_valid) in &if_ranges {
+            if is_wpt_template_val(val) { continue; }
             total += 1;
-            let _ = parse_if_range(val.as_bytes());
+            match parse_if_range(val.as_bytes()) {
+                Ok(_) => parsed_ok += 1,
+                Err(_) if *strict_valid => verdicts_ok = false,
+                Err(_) => {}
+            }
         }
         if total > 0 {
-            r.check("corpora_wpt_range", "wpt_range_header_invariants", invariants_ok, "WPT fetch/range invariant mismatch");
-            if !r.quiet_stdout {
-                println!("  [corpora] wpt-range: files={} total={total}", files.len());
-            }
+            r.check("corpora_wpt_range", "wpt_range_header_verdicts", verdicts_ok && parsed_ok > 0, "WPT fetch/range verdict mismatch");
+            if !r.quiet_stdout { println!("  [corpora] wpt-range: files={} total={total} parsed={parsed_ok}", files.len()); }
         }
         total
     }
@@ -3037,84 +3173,107 @@ items! {
         let files = walk_corpus_files(&cache_dir);
         let (mut ccs, mut etags) = (Vec::new(), Vec::new());
         for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm", "json"]) else { continue };
+            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm", "json"]) else { continue };
             let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            extract_header_lines(text, "Cache-Control", &mut ccs);
-            extract_header_lines(text, "ETag", &mut etags);
+            let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
+            let mut tmp = Vec::new();
+            extract_header_lines(text, "Cache-Control", &mut tmp);
+            ccs.extend(tmp.drain(..).map(|v| (v, strict_valid)));
+            extract_header_lines(text, "ETag", &mut tmp);
+            etags.extend(tmp.drain(..).map(|v| (v, strict_valid)));
         }
-        let (mut total, mut invariants_ok) = (0usize, true);
-        for val in &ccs {
+        let (mut total, mut parsed_ok, mut verdicts_ok) = (0usize, 0usize, true);
+        for (val, strict_valid) in &ccs {
+            if is_wpt_template_val(val) { continue; }
             total += 1;
-            if let Ok(cc) = parse_cache_control(val.as_bytes()) {
-                let fresh = calculate_freshness_lifetime(cc, 200, None, ExpiresHeader::Absent, None, 1_700_000_000, &CacheOptions::shared());
-                if cc.no_store() && fresh > 0 && cc.max_age.is_none() && cc.s_maxage.is_none() {
-                    invariants_ok = false;
+            match parse_cache_control(val.as_bytes()) {
+                Ok(cc) => {
+                    parsed_ok += 1;
+                    let fresh = calculate_freshness_lifetime(cc, 200, None, ExpiresHeader::Absent, None, 1_700_000_000, &CacheOptions::shared());
+                    if cc.no_store() && fresh > 0 && cc.max_age.is_none() && cc.s_maxage.is_none() { verdicts_ok = false; }
                 }
+                Err(_) if *strict_valid => verdicts_ok = false,
+                Err(_) => {}
             }
         }
-        for val in &etags {
+        for (val, strict_valid) in &etags {
+            if is_wpt_template_val(val) { continue; }
             total += 1;
-            if let Ok(et) = parse_etag(val.as_bytes()) && if_match(val.as_bytes(), Some(&et)) != Ok(true) && !et.weak {
-                invariants_ok = false;
+            match parse_etag(val.as_bytes()) {
+                Ok(et) => {
+                    parsed_ok += 1;
+                    if !et.weak && if_match(val.as_bytes(), Some(&et)) != Ok(true) { verdicts_ok = false; }
+                }
+                Err(_) if *strict_valid => verdicts_ok = false,
+                Err(_) => {}
             }
         }
         if total > 0 {
-            r.check("corpora_wpt_cache", "wpt_http_cache_invariants", invariants_ok, "WPT fetch/http-cache invariant mismatch");
+            r.check("corpora_wpt_cache", "wpt_http_cache_verdicts", verdicts_ok && parsed_ok > 0, "WPT fetch/http-cache verdict mismatch");
+            if !r.quiet_stdout { println!("  [corpora] wpt-cache: files={} total={total} parsed={parsed_ok}", files.len()); }
+        }
+        total
+    }
+    type HeaderValidator = fn(&[u8]) -> bool;
+
+    fn run_wpt_header_corpus(
+        r: &mut ConformanceReport, suite: &str, tag: &str, check_name: &str, dir: PathBuf,
+        specs: &[(&str, HeaderValidator)], include_py_pairs: bool,
+    ) -> usize {
+        let files = walk_corpus_files(&dir);
+        let (mut total, mut parsed_ok, mut strict_total, mut strict_failed) = (0usize, 0usize, 0usize, 0usize);
+        let mut extracted = Vec::new();
+        for f in &files {
+            let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
+            let Ok(text) = std::str::from_utf8(&raw) else { continue };
+            let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
+            for &(hdr_name, validate_fn) in specs {
+                extracted.clear();
+                extract_header_lines(text, hdr_name, &mut extracted);
+                if include_py_pairs {
+                    extract_py_header_pairs(text, &hdr_name.to_ascii_lowercase(), &mut extracted);
+                }
+                for val in &extracted {
+                    if is_wpt_template_val(val) { continue; }
+                    total += 1;
+                    let ok = validate_fn(val.as_bytes());
+                    if ok {
+                        parsed_ok += 1;
+                    } else if strict_valid {
+                        strict_failed += 1;
+                    }
+                    if strict_valid {
+                        strict_total += 1;
+                    }
+                }
+            }
+        }
+        if total > 0 {
+            let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
+            r.check(suite, check_name, verdicts_ok, &format!("WPT {tag} verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"));
             if !r.quiet_stdout {
-                println!("  [corpora] wpt-cache: files={} total={total}", files.len());
+                println!("  [corpora] {tag}: files={} total={total} parsed={parsed_ok} strict_checked={strict_total} strict_failed={strict_failed}", files.len());
             }
         }
         total
     }
     fn run_wpt_csp_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let csp_dir = resolve_dir_or_fallback(root.join("content-security-policy"), root.to_path_buf());
-        let files = walk_corpus_files(&csp_dir);
-        let mut policies = Vec::new();
-        for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-            let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            extract_header_lines(text, "Content-Security-Policy", &mut policies);
-            extract_header_lines(text, "Content-Security-Policy-Report-Only", &mut policies);
-        }
-        let (mut total, mut parsed_ok) = (0usize, 0usize);
-        for val in &policies {
-            total += 1;
-            if let Ok(pol) = ContentSecurityPolicy::parse(val.as_bytes()) {
-                let _ = pol.directives().count();
-                parsed_ok += 1;
-            }
-        }
-        if total > 0 {
-            r.check("corpora_wpt_csp", "wpt_csp_policy_vectors", parsed_ok > 0, "WPT content-security-policy parsed 0 valid policies");
-            if !r.quiet_stdout {
-                println!("  [corpora] wpt-csp: files={} total={total} parsed={parsed_ok}", files.len());
-            }
-        }
-        total
+        fn check_csp(b: &[u8]) -> bool { ContentSecurityPolicy::parse(b).is_ok_and(|p| p.directives().count() > 0 || b.trim_ascii().is_empty()) }
+        run_wpt_header_corpus(
+            r, "corpora_wpt_csp", "wpt-csp", "wpt_csp_policy_verdicts",
+            resolve_dir_or_fallback(root.join("content-security-policy"), root.to_path_buf()),
+            &[("Content-Security-Policy", check_csp), ("Content-Security-Policy-Report-Only", check_csp)],
+            false,
+        )
     }
     fn run_wpt_referrer_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let ref_dir = resolve_dir_or_fallback(root.join("referrer-policy"), root.to_path_buf());
-        let files = walk_corpus_files(&ref_dir);
-        let mut policies = Vec::new();
-        for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-            let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            extract_header_lines(text, "Referrer-Policy", &mut policies);
-        }
-        let (mut total, mut parsed_ok) = (0usize, 0usize);
-        for val in &policies {
-            total += 1;
-            if ReferrerPolicy::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
-            }
-        }
-        if total > 0 {
-            r.check("corpora_wpt_referrer", "wpt_referrer_policy_vectors", parsed_ok > 0, "WPT referrer-policy parsed 0 valid policies");
-            if !r.quiet_stdout {
-                println!("  [corpora] wpt-referrer: files={} total={total} parsed={parsed_ok}", files.len());
-            }
-        }
-        total
+        fn check_ref(b: &[u8]) -> bool { ReferrerPolicy::parse(b).is_ok() }
+        run_wpt_header_corpus(
+            r, "corpora_wpt_referrer", "wpt-referrer", "wpt_referrer_policy_verdicts",
+            resolve_dir_or_fallback(root.join("referrer-policy"), root.to_path_buf()),
+            &[("Referrer-Policy", check_ref)],
+            false,
+        )
     }
     fn extract_py_header_pairs(text: &str, header_name: &str, out: &mut Vec<String>) {
         let lower_name = header_name.to_ascii_lowercase();
@@ -3138,6 +3297,22 @@ items! {
             }
         }
     }
+    fn is_strict_valid_traceparent_v00(val: &str) -> bool {
+        let b = val.as_bytes();
+        if b.len() != 55 || b[2] != b'-' || b[35] != b'-' || b[52] != b'-' {
+            return false;
+        }
+        let is_lower_hex = |s: &[u8]| s.iter().all(|&c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+        let (ver, tid, pid, flg) = (&b[0..2], &b[3..35], &b[36..52], &b[53..55]);
+        ver == b"00" && is_lower_hex(tid) && is_lower_hex(pid) && is_lower_hex(flg) && tid.iter().any(|&c| c != b'0') && pid.iter().any(|&c| c != b'0')
+    }
+    fn is_known_invalid_traceparent(val: &str) -> bool {
+        let b = val.as_bytes();
+        b.starts_with(b"ff-")
+            || b.len() < 55
+            || (b.len() >= 35 && &b[3..35] == b"00000000000000000000000000000000")
+            || (b.len() >= 52 && &b[36..52] == b"0000000000000000")
+    }
     fn run_w3c_trace_context_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let tc_dir = resolve_dir_or_fallback(root.join("test"), root.to_path_buf());
         let files = walk_corpus_files(&tc_dir);
@@ -3150,18 +3325,32 @@ items! {
             extract_py_header_pairs(text, "traceparent", &mut traceparents);
             extract_py_header_pairs(text, "tracestate", &mut tracestates);
         }
-        let (mut total, mut tp_ok, mut ts_ok, mut rt_ok) = (0usize, 0usize, 0usize, true);
+        let (mut total, mut tp_ok, mut tp_rejected, mut ts_ok, mut verdicts_ok) = (0usize, 0usize, 0usize, 0usize, true);
         for val in &traceparents {
             total += 1;
-            if let Ok(tp) = Traceparent::parse(val.as_bytes()) {
+            let parsed = Traceparent::parse(val.as_bytes());
+            if is_strict_valid_traceparent_v00(val) {
+                match parsed {
+                    Ok(tp) => {
+                        tp_ok += 1;
+                        let mut buf = [0u8; 64];
+                        if tp.encode(&mut SliceSink::new(&mut buf)).ok().and_then(|n| Traceparent::parse(&buf[..n]).ok()).as_ref() != Some(&tp) {
+                            verdicts_ok = false;
+                        }
+                    }
+                    Err(_) => verdicts_ok = false,
+                }
+            } else if is_known_invalid_traceparent(val) {
+                if parsed.is_ok() {
+                    verdicts_ok = false;
+                } else {
+                    tp_rejected += 1;
+                }
+            } else if let Ok(tp) = parsed {
                 tp_ok += 1;
                 let mut buf = [0u8; 64];
-                if let Ok(n) = tp.encode(&mut SliceSink::new(&mut buf)) {
-                    if Traceparent::parse(&buf[..n]).ok().as_ref() != Some(&tp) {
-                        rt_ok = false;
-                    }
-                } else {
-                    rt_ok = false;
+                if tp.encode(&mut SliceSink::new(&mut buf)).ok().and_then(|n| Traceparent::parse(&buf[..n]).ok()).as_ref() != Some(&tp) {
+                    verdicts_ok = false;
                 }
             }
         }
@@ -3173,191 +3362,149 @@ items! {
             }
         }
         if total > 0 {
-            r.check("corpora_w3c_trace_context", "w3c_trace_context_vectors", tp_ok > 0 && ts_ok > 0 && rt_ok, "W3C Trace Context parsed 0 valid vectors or roundtrip failed");
+            r.check("corpora_w3c_trace_context", "w3c_trace_context_verdicts", tp_ok > 0 && ts_ok > 0 && verdicts_ok, "W3C Trace Context verdict or roundtrip failed");
             if !r.quiet_stdout {
-                println!("  [corpora] w3c-trace-context: files={} total={total} traceparent_ok={tp_ok} tracestate_ok={ts_ok}", files.len());
+                println!("  [corpora] w3c-trace-context: files={} total={total} traceparent_ok={tp_ok} traceparent_rejected={tp_rejected} tracestate_ok={ts_ok}", files.len());
             }
         }
         total
     }
     fn run_wpt_clear_site_data_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let csd_dir = resolve_dir_or_fallback(root.join("clear-site-data"), root.to_path_buf());
-        let files = walk_corpus_files(&csd_dir);
-        let mut vals = Vec::new();
-        for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-            let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            extract_header_lines(text, "Clear-Site-Data", &mut vals);
-        }
-        let (mut total, mut parsed_ok) = (0usize, 0usize);
-        for val in &vals {
-            total += 1;
-            if ClearSiteData::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
-            }
-        }
-        if total > 0 {
-            r.check("corpora_wpt_clear_site_data", "wpt_clear_site_data_vectors", parsed_ok > 0, "WPT clear-site-data parsed 0 valid headers");
-            if !r.quiet_stdout {
-                println!("  [corpora] wpt-clear-site-data: files={} total={total} parsed={parsed_ok}", files.len());
-            }
-        }
-        total
+        fn check_csd(b: &[u8]) -> bool { ClearSiteData::parse(b).is_ok() }
+        run_wpt_header_corpus(
+            r, "corpora_wpt_clear_site_data", "wpt-clear-site-data", "wpt_clear_site_data_verdicts",
+            resolve_dir_or_fallback(root.join("clear-site-data"), root.to_path_buf()),
+            &[("Clear-Site-Data", check_csd)],
+            false,
+        )
     }
     fn run_wpt_coop_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let coop_dir = resolve_dir_or_fallback(root.join("html").join("cross-origin-opener-policy"), root.to_path_buf());
-        let files = walk_corpus_files(&coop_dir);
-        let mut vals = Vec::new();
-        for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-            let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            extract_header_lines(text, "Cross-Origin-Opener-Policy", &mut vals);
-            extract_header_lines(text, "Cross-Origin-Opener-Policy-Report-Only", &mut vals);
-        }
-        let (mut total, mut parsed_ok) = (0usize, 0usize);
-        for val in &vals {
-            total += 1;
-            if CrossOriginOpenerPolicy::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
-            }
-        }
-        if total > 0 {
-            r.check("corpora_wpt_coop", "wpt_coop_vectors", parsed_ok > 0, "WPT COOP parsed 0 valid policies");
-            if !r.quiet_stdout {
-                println!("  [corpora] wpt-coop: files={} total={total} parsed={parsed_ok}", files.len());
-            }
-        }
-        total
+        fn check_coop(b: &[u8]) -> bool { CrossOriginOpenerPolicy::parse(b).is_ok() }
+        run_wpt_header_corpus(
+            r, "corpora_wpt_coop", "wpt-coop", "wpt_coop_verdicts",
+            resolve_dir_or_fallback(root.join("html").join("cross-origin-opener-policy"), root.to_path_buf()),
+            &[("Cross-Origin-Opener-Policy", check_coop), ("Cross-Origin-Opener-Policy-Report-Only", check_coop)],
+            false,
+        )
     }
     fn run_wpt_coep_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let coep_dir = resolve_dir_or_fallback(root.join("html").join("cross-origin-embedder-policy"), root.to_path_buf());
-        let files = walk_corpus_files(&coep_dir);
-        let mut vals = Vec::new();
-        for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-            let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            extract_header_lines(text, "Cross-Origin-Embedder-Policy", &mut vals);
-            extract_header_lines(text, "Cross-Origin-Embedder-Policy-Report-Only", &mut vals);
-        }
-        let (mut total, mut parsed_ok) = (0usize, 0usize);
-        for val in &vals {
-            total += 1;
-            if CrossOriginEmbedderPolicy::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
-            }
-        }
-        if total > 0 {
-            r.check("corpora_wpt_coep", "wpt_coep_vectors", parsed_ok > 0, "WPT COEP parsed 0 valid policies");
-            if !r.quiet_stdout {
-                println!("  [corpora] wpt-coep: files={} total={total} parsed={parsed_ok}", files.len());
-            }
-        }
-        total
+        fn check_coep(b: &[u8]) -> bool { CrossOriginEmbedderPolicy::parse(b).is_ok() }
+        run_wpt_header_corpus(
+            r, "corpora_wpt_coep", "wpt-coep", "wpt_coep_verdicts",
+            resolve_dir_or_fallback(root.join("html").join("cross-origin-embedder-policy"), root.to_path_buf()),
+            &[("Cross-Origin-Embedder-Policy", check_coep), ("Cross-Origin-Embedder-Policy-Report-Only", check_coep)],
+            false,
+        )
     }
     fn run_wpt_fetch_metadata_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let fm_dir = resolve_dir_or_fallback(root.join("fetch").join("metadata"), root.to_path_buf());
-        let files = walk_corpus_files(&fm_dir);
-        let (mut sites, mut modes, mut dests, mut users) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-            let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            extract_header_lines(text, "Sec-Fetch-Site", &mut sites);
-            extract_header_lines(text, "Sec-Fetch-Mode", &mut modes);
-            extract_header_lines(text, "Sec-Fetch-Dest", &mut dests);
-            extract_header_lines(text, "Sec-Fetch-User", &mut users);
-            extract_py_header_pairs(text, "sec-fetch-site", &mut sites);
-            extract_py_header_pairs(text, "sec-fetch-mode", &mut modes);
-            extract_py_header_pairs(text, "sec-fetch-dest", &mut dests);
-            extract_py_header_pairs(text, "sec-fetch-user", &mut users);
-        }
-        let (mut total, mut parsed_ok) = (0usize, 0usize);
-        for val in &sites {
-            total += 1;
-            if SecFetchSite::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
-            }
-        }
-        for val in &modes {
-            total += 1;
-            if SecFetchMode::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
-            }
-        }
-        for val in &dests {
-            total += 1;
-            if SecFetchDest::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
-            }
-        }
-        for val in &users {
-            total += 1;
-            if SecFetchUser::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
-            }
-        }
-        if total > 0 {
-            r.check("corpora_wpt_fetch_metadata", "wpt_fetch_metadata_vectors", parsed_ok > 0, "WPT fetch/metadata parsed 0 valid Sec-Fetch-* headers");
-            if !r.quiet_stdout {
-                println!("  [corpora] wpt-fetch-metadata: files={} total={total} parsed={parsed_ok}", files.len());
-            }
-        }
-        total
+        fn check_site(b: &[u8]) -> bool { SecFetchSite::parse(b).is_ok() }
+        fn check_mode(b: &[u8]) -> bool { SecFetchMode::parse(b).is_ok() }
+        fn check_dest(b: &[u8]) -> bool { SecFetchDest::parse(b).is_ok() }
+        fn check_user(b: &[u8]) -> bool { SecFetchUser::parse(b).is_ok() }
+        run_wpt_header_corpus(
+            r, "corpora_wpt_fetch_metadata", "wpt-fetch-metadata", "wpt_fetch_metadata_verdicts",
+            resolve_dir_or_fallback(root.join("fetch").join("metadata"), root.to_path_buf()),
+            &[("Sec-Fetch-Site", check_site), ("Sec-Fetch-Mode", check_mode), ("Sec-Fetch-Dest", check_dest), ("Sec-Fetch-User", check_user)],
+            true,
+        )
     }
     fn run_wpt_permissions_policy_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let pp_dir = resolve_dir_or_fallback(root.join("permissions-policy"), root.to_path_buf());
-        let files = walk_corpus_files(&pp_dir);
-        let mut vals = Vec::new();
-        for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-            let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            extract_header_lines(text, "Permissions-Policy", &mut vals);
-            extract_header_lines(text, "Permissions-Policy-Report-Only", &mut vals);
-        }
-        let (mut total, mut parsed_ok) = (0usize, 0usize);
-        for val in &vals {
-            total += 1;
-            if PermissionsPolicy::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
-            }
-        }
-        if total > 0 {
-            r.check("corpora_wpt_permissions_policy", "wpt_permissions_policy_vectors", parsed_ok > 0, "WPT permissions-policy parsed 0 valid policies");
-            if !r.quiet_stdout {
-                println!("  [corpora] wpt-permissions-policy: files={} total={total} parsed={parsed_ok}", files.len());
-            }
-        }
-        total
+        fn check_pp(b: &[u8]) -> bool { PermissionsPolicy::parse(b).is_ok() }
+        run_wpt_header_corpus(
+            r, "corpora_wpt_permissions_policy", "wpt-permissions-policy", "wpt_permissions_policy_verdicts",
+            resolve_dir_or_fallback(root.join("permissions-policy"), root.to_path_buf()),
+            &[("Permissions-Policy", check_pp), ("Permissions-Policy-Report-Only", check_pp)],
+            false,
+        )
     }
     fn run_wpt_server_timing_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let st_dir = resolve_dir_or_fallback(root.join("server-timing"), root.to_path_buf());
-        let files = walk_corpus_files(&st_dir);
-        let (mut timings, mut taos) = (Vec::new(), Vec::new());
-        for f in &files {
-            let Some((_, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-            let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            extract_header_lines(text, "Server-Timing", &mut timings);
-            extract_header_lines(text, "Timing-Allow-Origin", &mut taos);
-        }
-        let (mut total, mut parsed_ok) = (0usize, 0usize);
-        for val in &timings {
-            total += 1;
-            if ServerTiming::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
+        fn check_st(b: &[u8]) -> bool { ServerTiming::parse(b).is_ok() }
+        fn check_tao(b: &[u8]) -> bool { TimingAllowOrigin::parse(b).is_ok() }
+        run_wpt_header_corpus(
+            r, "corpora_wpt_server_timing", "wpt-server-timing", "wpt_server_timing_verdicts",
+            resolve_dir_or_fallback(root.join("server-timing"), root.to_path_buf()),
+            &[("Server-Timing", check_st), ("Timing-Allow-Origin", check_tao)],
+            false,
+        )
+    }
+    fn run_rfc9458_ohttp_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
+        let Ok(text) = fs::read_to_string(path) else { return 0 };
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let kc_hex = "01002031e1f05a740102115220e9af918f738674aec95f54db6e04eb705aae8e79815500080001000100010003";
+        let req_hex = "010020000100014b28f881333e7c164ffc499ad9796f877f4e1051ee6d31bad19dec96c208b4726374e469135906992e1268c594d2a10c695d858c40a026e7965e7d86b83dd440b2c0185204b4d63525";
+        let (mut checked, mut ok) = (0usize, true);
+        if compact.contains(kc_hex) {
+            checked += 1;
+            let mut out = [0u8; 128];
+            let mut sink = SliceSink::new(&mut out);
+            let kc_bytes = decode_hex(kc_hex).unwrap();
+            if !ohttp::parse_key_config(&kc_bytes).is_ok_and(|(cfg, n)| n == kc_bytes.len() && ohttp::encode_key_config(&cfg, &mut sink).is_ok() && sink.as_slice() == kc_bytes.as_slice()) {
+                ok = false;
             }
         }
-        for val in &taos {
-            total += 1;
-            if TimingAllowOrigin::parse(val.as_bytes()).is_ok() {
-                parsed_ok += 1;
+        if compact.contains(req_hex) {
+            checked += 1;
+            let mut out = [0u8; 256];
+            let mut sink = SliceSink::new(&mut out);
+            let req_bytes = decode_hex(req_hex).unwrap();
+            if !ohttp::parse_encapsulated_request(&req_bytes).is_ok_and(|er| ohttp::encode_encapsulated_request(&er, &mut sink).is_ok() && sink.as_slice() == req_bytes.as_slice()) {
+                ok = false;
             }
         }
-        if total > 0 {
-            r.check("corpora_wpt_server_timing", "wpt_server_timing_vectors", parsed_ok > 0, "WPT server-timing parsed 0 valid headers");
-            if !r.quiet_stdout {
-                println!("  [corpora] wpt-server-timing: files={} total={total} parsed={parsed_ok}", files.len());
+        if checked > 0 {
+            r.check("corpora_rfc9458_ohttp", "rfc9458_appendix_a_vectors", ok, "RFC 9458 Appendix A OHTTP vector mismatch");
+            if !r.quiet_stdout { println!("  [corpora] rfc9458-ohttp: vectors={checked}"); }
+        }
+        checked
+    }
+    fn run_rfc9368_quic_cvn_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
+        let Ok(text) = fs::read_to_string(path) else { return 0 };
+        if !text.contains("version_information") || !text.contains("0x11") {
+            return 0;
+        }
+        let mut buf = [0u8; 64];
+        let mut sink = SliceSink::new(&mut buf);
+        let ok = quic::TP_VERSION_INFORMATION == 0x11
+            && quic::encode_version_information(0x0000_0001, &[0x6b33_43cf, 0x0000_0001], &mut sink).is_ok()
+            && quic::decode_version_information(sink.as_slice()).is_ok_and(|vi| {
+                quic::select_compatible_version(0x0000_0001, &vi, &[0x6b33_43cf, 0x0000_0001]) == Ok(0x6b33_43cf)
+            });
+        r.check("corpora_rfc9368_quic_cvn", "rfc9368_spec_vectors", ok, "RFC 9368 QUIC CVN vector mismatch");
+        if !r.quiet_stdout { println!("  [corpora] rfc9368-quic-cvn: vectors=1"); }
+        1
+    }
+    fn run_rfc9209_proxy_status_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
+        let Ok(text) = fs::read_to_string(path) else { return 0 };
+        let mut vals = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("Proxy-Status:") {
+                let v = rest.trim();
+                // Skip multi-line wrapped RFC examples ending with a trailing semicolon or comma.
+                if !v.is_empty() && !v.ends_with(';') && !v.ends_with(',') && !v.contains("...") {
+                    vals.push(v.to_string());
+                }
             }
         }
-        total
+        let (mut checked, mut ok) = (0usize, true);
+        for v in &vals {
+            checked += 1;
+            let mut out = [0u8; 512];
+            let mut sink = SliceSink::new(&mut out);
+            match masque::parse_proxy_status(v.as_bytes()) {
+                Ok(entries) => {
+                    if entries.is_empty() || masque::encode_proxy_status(&entries, &mut sink).is_err() || masque::parse_proxy_status(sink.as_slice()).is_err() {
+                        ok = false;
+                    }
+                }
+                Err(_) => ok = false,
+            }
+        }
+        if checked > 0 {
+            r.check("corpora_rfc9209_proxy_status", "rfc9209_proxy_status_examples", ok, "RFC 9209 Proxy-Status example vector mismatch");
+            if !r.quiet_stdout { println!("  [corpora] rfc9209-proxy-status: vectors={checked}"); }
+        }
+        checked
     }
     fn run_official_corpora(r: &mut ConformanceReport, dir: &Path, strict: bool) {
         if !dir.is_dir() { return r.check("external_corpora", "corpora_dir_exists", false, &format!("not found: {}", dir.display())); }
@@ -3400,6 +3547,9 @@ items! {
             ("wpt-fetch-metadata", wpt_fetch_metadata_dir, false, run_wpt_fetch_metadata_corpus),
             ("wpt-permissions-policy", wpt_permissions_policy_dir, false, run_wpt_permissions_policy_corpus),
             ("wpt-server-timing", wpt_server_timing_dir, false, run_wpt_server_timing_corpus),
+            ("rfc9458-ohttp", dir.join("rfc9458-ohttp").join("rfc9458.txt"), true, run_rfc9458_ohttp_corpus),
+            ("rfc9368-quic-cvn", dir.join("rfc9368-quic-cvn").join("rfc9368.txt"), true, run_rfc9368_quic_cvn_corpus),
+            ("rfc9209-proxy-status", dir.join("rfc9209-proxy-status").join("rfc9209.txt"), true, run_rfc9209_proxy_status_corpus),
         ] {
             if (is_file && !p.is_file()) || (!is_file && !p.is_dir()) {
                 r.skip("external_corpora", name, &format!("missing corpus: {}", p.display()), strict);
@@ -3591,6 +3741,15 @@ mod tests {
                 ("wpt-fetch-metadata/fetch/metadata/sample.headers", "Sec-Fetch-Site: same-origin\nSec-Fetch-Mode: navigate\nSec-Fetch-Dest: document\nSec-Fetch-User: ?1\n"),
                 ("wpt-permissions-policy/permissions-policy/sample.headers", "Permissions-Policy: geolocation=(self), camera=()\nPermissions-Policy-Report-Only: microphone=(self \"https://example.com\")\n"),
                 ("wpt-server-timing/server-timing/sample.headers", "Server-Timing: db;dur=53;desc=\"SQL\", cache;desc=\"Hit\"\nTiming-Allow-Origin: https://example.com\n"),
+                (
+                    "rfc9458-ohttp/rfc9458.txt",
+                    concat!(
+                        "01002031e1f05a740102115220e9af918f738674aec95f54db6e04eb705aae8e79815500080001000100010003\n",
+                        "010020000100014b28f881333e7c164ffc499ad9796f877f4e1051ee6d31bad19dec96c208b4726374e469135906992e1268c594d2a10c695d858c40a026e7965e7d86b83dd440b2c0185204b4d63525\n",
+                    ),
+                ),
+                ("rfc9368-quic-cvn/rfc9368.txt", "Parameter Name: version_information\nValue: 0x11\n"),
+                ("rfc9209-proxy-status/rfc9209.txt", "   Proxy-Status: revproxy1.example.net, ExampleCDN\n   Proxy-Status: ThisProxy; error=read_timeout\n   Proxy-Status: ExampleCDN; received-status=200\n"),
                 ("cache-tests/tests/cc-response.mjs", concat!(
                     "export default { tests: [",
                     "{ name: 'no-store', requests: [{ response_status: 200, response_headers: [['Cache-Control', 'no-store']] }, { expected_type: 'not_cached' }] }, ",
@@ -3629,7 +3788,7 @@ mod tests {
             fs::create_dir_all(&empty_dir).unwrap();
             run_official_corpora(&mut r, &dir, true); run_official_corpora(&mut missing, &dir.join("nonexistent"), false); run_official_corpora(&mut pd, &empty_dir, false); run_official_corpora(&mut ps, &empty_dir, true);
             assert!(
-                r.passed >= 45 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 24 && ps.has_failures() && ps.failed == 24 && ps.skipped == 0,
+                r.passed >= 48 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 27 && ps.has_failures() && ps.failed == 27 && ps.skipped == 0,
                 "r={r:?} pd={pd:?} ps={ps:?}"
             );
             assert_eq!(unescape_js_string_bytes(r"a\r\nb\x00\u000a"), b"a\r\nb\x00\n");

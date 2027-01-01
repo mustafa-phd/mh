@@ -1,9 +1,16 @@
 //! Live encrypted QUIC + TLS 1.3 HTTP/3 loopback E2E benchmark for `cloudflare/quiche`.
 //!
 //! Spawns a subprocess `quiche` UDP HTTP/3 server (`--serve`) with an ephemeral self-signed TLS
-//! certificate and drives real encrypted QUIC + TLS 1.3 multi-stream HTTP/3 requests from
-//! concurrent client workers, reporting RPS, p50/p95/p99/p99.9/max latency, and server/client
-//! RSS/PSS in the shared `e2e_servers` JSON schema.
+//! certificate and drives real encrypted QUIC + TLS 1.3 workloads from concurrent client workers
+//! using an event-driven `poll(2)` loop (no fixed sleep polling), reporting RPS,
+//! p50/p95/p99/p99.9/max latency, and server/client RSS/PSS in the shared `e2e_servers` JSON schema.
+//!
+//! Supported workloads (`--workload`):
+//! - `h3-1rtt`: Multiplexed 1-RTT HTTP/3 GET `/health`.
+//! - `h3-0rtt`: 0-RTT session-ticket resumed HTTP/3 GET `/health` (early data).
+//! - `h3-dgram`: RFC 9297 HTTP/3 DATAGRAM echo round-trip.
+//! - `wt`: WebTransport over HTTP/3 Extended CONNECT session + datagram echo round-trip.
+//! - `all` (default): Runs all four workloads against the same server subprocess.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -19,10 +26,61 @@ use quiche::h3::NameValue;
 
 const MAX_DATAGRAM_SIZE: usize = 1350;
 const HEALTH_BODY: &[u8] = br#"{"status":"ok"}"#;
+const DGRAM_PAYLOAD: &[u8] = b"quiche-dgram-echo-payload";
 
 #[path = "../../common/proc_metrics.rs"]
 mod proc_metrics;
 use proc_metrics::{percentile_us, read_proc_pss_kib, read_proc_rss_kib};
+
+#[cfg(unix)]
+fn wait_udp_readable(socket: &UdpSocket, timeout: Option<Duration>) {
+    use std::os::unix::io::AsRawFd;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    #[cfg(target_os = "linux")]
+    type Nfds = u64;
+    #[cfg(not(target_os = "linux"))]
+    type Nfds = u32;
+
+    const POLLIN: i16 = 0x0001;
+
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
+    }
+
+    let timeout_ms = match timeout {
+        None => 20,
+        Some(d) if d.is_zero() => 0,
+        Some(d) => d.as_millis().clamp(1, 50) as i32,
+    };
+    let mut pfd = PollFd { fd: socket.as_raw_fd(), events: POLLIN, revents: 0 };
+    // SAFETY: `pfd` is a valid stack-allocated `PollFd` for 1 descriptor.
+    let _ = unsafe { poll(&mut pfd, 1, timeout_ms) };
+}
+
+#[cfg(not(unix))]
+fn wait_udp_readable(_socket: &UdpSocket, timeout: Option<Duration>) {
+    let wait = timeout.unwrap_or(Duration::from_millis(1)).min(Duration::from_millis(1));
+    if !wait.is_zero() {
+        thread::sleep(wait);
+    }
+}
+
+fn handle_timeout(conn: &mut quiche::Connection) -> bool {
+    if let Some(t) = conn.timeout()
+        && t.is_zero()
+    {
+        conn.on_timeout();
+        return true;
+    }
+    false
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct ProcessMem {
@@ -117,6 +175,52 @@ fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
     Ok(v)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Workload {
+    H3OneRtt,
+    H3ZeroRtt,
+    H3Dgram,
+    WebTransport,
+}
+
+impl Workload {
+    fn stack_name(self) -> &'static str {
+        match self {
+            Self::H3OneRtt => "quiche-h3-e2e",
+            Self::H3ZeroRtt => "quiche-h3-0rtt-e2e",
+            Self::H3Dgram => "quiche-h3-dgram-e2e",
+            Self::WebTransport => "quiche-wt-e2e",
+        }
+    }
+
+    fn protocol_name(self) -> &'static str {
+        match self {
+            Self::H3OneRtt => "http/3",
+            Self::H3ZeroRtt => "http/3-0rtt",
+            Self::H3Dgram => "http/3-dgram",
+            Self::WebTransport => "webtransport-h3",
+        }
+    }
+}
+
+fn parse_workloads(raw: &str) -> Result<Vec<Workload>, String> {
+    let mut out = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match item {
+            "all" => return Ok(vec![Workload::H3OneRtt, Workload::H3ZeroRtt, Workload::H3Dgram, Workload::WebTransport]),
+            "h3-1rtt" | "h3" => out.push(Workload::H3OneRtt),
+            "h3-0rtt" | "0rtt" => out.push(Workload::H3ZeroRtt),
+            "h3-dgram" | "dgram" => out.push(Workload::H3Dgram),
+            "wt" | "webtransport" => out.push(Workload::WebTransport),
+            other => return Err(format!("unknown workload '{other}' (expected all|h3-1rtt|h3-0rtt|h3-dgram|wt)")),
+        }
+    }
+    if out.is_empty() {
+        return Err("empty --workload value".into());
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug)]
 struct Config {
     iters: usize,
@@ -124,13 +228,14 @@ struct Config {
     concurrency: usize,
     h3_in_flight: usize,
     target_rps: Option<usize>,
+    workloads: Vec<Workload>,
     json: bool,
     serve: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { iters: 200, warmup: 16, concurrency: 4, h3_in_flight: 4, target_rps: None, json: false, serve: false }
+        Self { iters: 200, warmup: 16, concurrency: 4, h3_in_flight: 4, target_rps: None, workloads: vec![Workload::H3OneRtt, Workload::H3ZeroRtt, Workload::H3Dgram, Workload::WebTransport], json: false, serve: false }
     }
 }
 
@@ -144,10 +249,11 @@ fn parse_args() -> Result<Config, String> {
             "--concurrency" => cfg.concurrency = parse_positive_usize("--concurrency", &next_arg_value(&mut args, "--concurrency")?)?,
             "--h3-in-flight" => cfg.h3_in_flight = parse_positive_usize("--h3-in-flight", &next_arg_value(&mut args, "--h3-in-flight")?)?,
             "--target-rps" => cfg.target_rps = Some(parse_positive_usize("--target-rps", &next_arg_value(&mut args, "--target-rps")?)?),
+            "--workload" => cfg.workloads = parse_workloads(&next_arg_value(&mut args, "--workload")?)?,
             "--json" => cfg.json = true,
             "--serve" => cfg.serve = true,
             "-h" | "--help" => {
-                println!("Usage: quiche_e2e_bench [--iters N] [--warmup N] [--concurrency N] [--h3-in-flight N] [--target-rps N] [--json] [--serve]");
+                println!("Usage: quiche_e2e_bench [--iters N] [--warmup N] [--concurrency N] [--h3-in-flight N] [--target-rps N] [--workload all|h3-1rtt|h3-0rtt|h3-dgram|wt] [--json] [--serve]");
                 std::process::exit(0);
             }
             other if other.starts_with("--iters=") => {
@@ -164,6 +270,9 @@ fn parse_args() -> Result<Config, String> {
             }
             other if other.starts_with("--target-rps=") => {
                 cfg.target_rps = Some(parse_positive_usize("--target-rps", &other["--target-rps=".len()..])?);
+            }
+            other if other.starts_with("--workload=") => {
+                cfg.workloads = parse_workloads(&other["--workload=".len()..])?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -210,7 +319,27 @@ fn configure_quic_common(cfg: &mut quiche::Config) -> Result<(), String> {
     cfg.set_initial_max_streams_bidi(256);
     cfg.set_initial_max_streams_uni(16);
     cfg.set_disable_active_migration(true);
+    cfg.enable_early_data();
+    cfg.enable_dgram(true, 1024, 1024);
     Ok(())
+}
+
+fn configure_h3_common() -> Result<quiche::h3::Config, String> {
+    let mut h3_cfg = quiche::h3::Config::new().map_err(|e| format!("h3::Config::new: {e}"))?;
+    h3_cfg.enable_extended_connect(true);
+    Ok(h3_cfg)
+}
+
+fn encode_varint(val: u64, out: &mut Vec<u8>) {
+    if val < (1 << 6) {
+        out.push(val as u8);
+    } else if val < (1 << 14) {
+        out.extend_from_slice(&((val as u16) | 0x4000).to_be_bytes());
+    } else if val < (1 << 30) {
+        out.extend_from_slice(&((val as u32) | 0x8000_0000).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(val | 0xC000_0000_0000_0000).to_be_bytes());
+    }
 }
 
 fn make_conn_id(seed: u64) -> [u8; quiche::MAX_CONN_ID_LEN] {
@@ -238,7 +367,7 @@ fn run_server() -> Result<(), String> {
     quic_cfg.load_cert_chain_from_pem_file(certs.cert_path.to_str().ok_or("non-utf8 cert path")?).map_err(|e| format!("load_cert_chain_from_pem_file: {e}"))?;
     quic_cfg.load_priv_key_from_pem_file(certs.key_path.to_str().ok_or("non-utf8 key path")?).map_err(|e| format!("load_priv_key_from_pem_file: {e}"))?;
     configure_quic_common(&mut quic_cfg)?;
-    let h3_cfg = quiche::h3::Config::new().map_err(|e| format!("h3::Config::new: {e}"))?;
+    let h3_cfg = configure_h3_common()?;
 
     let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("bind udp: {e}"))?;
     socket.set_nonblocking(true).map_err(|e| format!("set_nonblocking: {e}"))?;
@@ -249,6 +378,7 @@ fn run_server() -> Result<(), String> {
     let mut peers: HashMap<Vec<u8>, ServerPeer> = HashMap::new();
     let mut recv_buf = [0u8; 65_535];
     let mut send_buf = [0u8; MAX_DATAGRAM_SIZE];
+    let mut dgram_buf = [0u8; MAX_DATAGRAM_SIZE];
     let mut scid_seq = 1u64;
 
     loop {
@@ -282,13 +412,17 @@ fn run_server() -> Result<(), String> {
                     if let Some(peer) = peer {
                         let recv_info = quiche::RecvInfo { from, to: local_addr };
                         let _ = peer.conn.recv(pkt, recv_info);
-                        if peer.conn.is_established() && peer.h3.is_none() {
-                            if let Ok(h3_conn) = quiche::h3::Connection::with_transport(&mut peer.conn, &h3_cfg) {
-                                peer.h3 = Some(h3_conn);
-                            }
+                        if (peer.conn.is_established() || peer.conn.is_in_early_data())
+                            && peer.h3.is_none()
+                            && let Ok(h3_conn) = quiche::h3::Connection::with_transport(&mut peer.conn, &h3_cfg)
+                        {
+                            peer.h3 = Some(h3_conn);
                         }
                         if let Some(h3_conn) = peer.h3.as_mut() {
                             poll_server_h3(&mut peer.conn, h3_conn, &mut peer.pending_bodies);
+                        }
+                        while let Ok(n) = peer.conn.dgram_recv(&mut dgram_buf) {
+                            let _ = peer.conn.dgram_send(&dgram_buf[..n]);
                         }
                     }
                 }
@@ -298,12 +432,10 @@ fn run_server() -> Result<(), String> {
         }
 
         let mut closed_keys = Vec::new();
+        let mut min_timeout: Option<Duration> = None;
         for (key, peer) in &mut peers {
-            if let Some(timeout) = peer.conn.timeout() {
-                if timeout.is_zero() {
-                    peer.conn.on_timeout();
-                    did_work = true;
-                }
+            if handle_timeout(&mut peer.conn) {
+                did_work = true;
             }
             if let Some(h3_conn) = peer.h3.as_mut() {
                 flush_pending_server_bodies(&mut peer.conn, h3_conn, &mut peer.pending_bodies);
@@ -318,6 +450,12 @@ fn run_server() -> Result<(), String> {
                     Err(_) => break,
                 }
             }
+            if let Some(t) = peer.conn.timeout() {
+                min_timeout = Some(match min_timeout {
+                    Some(cur) => cur.min(t),
+                    None => t,
+                });
+            }
             if peer.conn.is_closed() {
                 closed_keys.push(key.clone());
             }
@@ -327,7 +465,7 @@ fn run_server() -> Result<(), String> {
         }
 
         if !did_work {
-            thread::sleep(Duration::from_micros(50));
+            wait_udp_readable(&socket, min_timeout);
         }
     }
 }
@@ -335,10 +473,22 @@ fn run_server() -> Result<(), String> {
 fn poll_server_h3(conn: &mut quiche::Connection, h3: &mut quiche::h3::Connection, pending_bodies: &mut HashMap<u64, usize>) {
     let mut scratch = [0u8; 4096];
     let resp_headers = [quiche::h3::Header::new(b":status", b"200"), quiche::h3::Header::new(b"content-type", b"application/json"), quiche::h3::Header::new(b"content-length", b"15")];
+    let wt_headers = [quiche::h3::Header::new(b":status", b"200")];
     loop {
         match h3.poll(conn) {
-            Ok((stream_id, quiche::h3::Event::Headers { .. })) => {
-                if h3.send_response(conn, stream_id, &resp_headers, false).is_ok() {
+            Ok((stream_id, quiche::h3::Event::Headers { list, .. })) => {
+                let mut is_wt_connect = false;
+                let mut is_connect = false;
+                for hdr in &list {
+                    if hdr.name() == b":method" && hdr.value() == b"CONNECT" {
+                        is_connect = true;
+                    } else if hdr.name() == b":protocol" && hdr.value() == b"webtransport" {
+                        is_wt_connect = true;
+                    }
+                }
+                if is_connect && is_wt_connect {
+                    let _ = h3.send_response(conn, stream_id, &wt_headers, false);
+                } else if h3.send_response(conn, stream_id, &resp_headers, false).is_ok() {
                     match h3.send_body(conn, stream_id, HEALTH_BODY, true) {
                         Ok(written) if written < HEALTH_BODY.len() => {
                             pending_bodies.insert(stream_id, written);
@@ -401,6 +551,56 @@ fn spawn_server_subprocess() -> Result<(ChildGuard, SocketAddr, u32), String> {
     Ok((guard, addr, pid))
 }
 
+struct ClientIo {
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+    server_addr: SocketAddr,
+    recv_buf: Vec<u8>,
+    send_buf: [u8; MAX_DATAGRAM_SIZE],
+    body_scratch: [u8; 4096],
+}
+
+impl ClientIo {
+    fn new(server_addr: SocketAddr) -> Result<Self, String> {
+        let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("client bind udp: {e}"))?;
+        socket.set_nonblocking(true).map_err(|e| format!("client set_nonblocking: {e}"))?;
+        let local_addr = socket.local_addr().map_err(|e| format!("client local_addr: {e}"))?;
+        Ok(Self { socket, local_addr, server_addr, recv_buf: vec![0u8; 65_535], send_buf: [0u8; MAX_DATAGRAM_SIZE], body_scratch: [0u8; 4096] })
+    }
+
+    fn flush(&mut self, conn: &mut quiche::Connection) {
+        loop {
+            match conn.send(&mut self.send_buf) {
+                Ok((written, send_info)) => {
+                    let _ = self.socket.send_to(&self.send_buf[..written], send_info.to);
+                }
+                Err(quiche::Error::Done) => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn pump_recv(&mut self, conn: &mut quiche::Connection) -> bool {
+        let mut got_any = false;
+        loop {
+            match self.socket.recv_from(&mut self.recv_buf) {
+                Ok((len, from)) => {
+                    got_any = true;
+                    let recv_info = quiche::RecvInfo { from, to: self.local_addr };
+                    let _ = conn.recv(&mut self.recv_buf[..len], recv_info);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        got_any
+    }
+
+    fn wait_readable(&self, timeout: Option<Duration>) {
+        wait_udp_readable(&self.socket, timeout);
+    }
+}
+
 struct InFlightReq {
     start: Instant,
     recorded: bool,
@@ -408,19 +608,50 @@ struct InFlightReq {
     body_len: usize,
 }
 
-fn drive_h3_phase(
-    socket: &UdpSocket, local_addr: SocketAddr, conn: &mut quiche::Connection, h3: &mut quiche::h3::Connection, req_headers: &[quiche::h3::Header], count: usize, recorded: bool, h3_in_flight: usize,
-    pacer: Option<&OpenLoopPacer>, stop_flag: &AtomicBool, recv_buf: &mut [u8], send_buf: &mut [u8], body_scratch: &mut [u8], latencies_ns: &mut Vec<u64>,
-) -> Result<(), String> {
+struct PhaseOpts<'a> {
+    count: usize,
+    recorded: bool,
+    h3_in_flight: usize,
+    pacer: Option<&'a OpenLoopPacer>,
+    stop_flag: &'a AtomicBool,
+}
+
+fn establish_client_h3(io: &mut ClientIo, quic_cfg: &mut quiche::Config, h3_cfg: &quiche::h3::Config, seed: u64) -> Result<(quiche::Connection, quiche::h3::Connection), String> {
+    let scid_bytes = make_conn_id(seed);
+    let scid = quiche::ConnectionId::from_ref(&scid_bytes);
+    let mut conn = quiche::connect(Some("localhost"), &scid, io.local_addr, io.server_addr, quic_cfg).map_err(|e| format!("quiche::connect: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if Instant::now() > deadline {
+            return Err("quiche QUIC+TLS handshake timed out".into());
+        }
+        io.flush(&mut conn);
+        let got_pkt = io.pump_recv(&mut conn);
+        handle_timeout(&mut conn);
+        if conn.is_established() {
+            let h3 = quiche::h3::Connection::with_transport(&mut conn, h3_cfg).map_err(|e| format!("h3::Connection::with_transport: {e}"))?;
+            io.flush(&mut conn);
+            return Ok((conn, h3));
+        }
+        if conn.is_closed() {
+            return Err("quiche connection closed during handshake".into());
+        }
+        if !got_pkt {
+            io.wait_readable(conn.timeout());
+        }
+    }
+}
+
+fn drive_h3_phase(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut quiche::h3::Connection, req_headers: &[quiche::h3::Header], opts: &PhaseOpts<'_>, latencies_ns: &mut Vec<u64>) -> Result<(), String> {
     let mut sent = 0usize;
     let mut completed = 0usize;
-    let mut in_flight: HashMap<u64, InFlightReq> = HashMap::with_capacity(h3_in_flight);
+    let mut in_flight: HashMap<u64, InFlightReq> = HashMap::with_capacity(opts.h3_in_flight);
     let mut pending_starts: VecDeque<Instant> = VecDeque::new();
 
-    while completed < count && !stop_flag.load(Ordering::Relaxed) {
-        while sent < count && (in_flight.len() + pending_starts.len()) < h3_in_flight {
-            let start = if recorded {
-                if let Some(p) = pacer {
+    while completed < opts.count && !opts.stop_flag.load(Ordering::Relaxed) {
+        while sent < opts.count && (in_flight.len() + pending_starts.len()) < opts.h3_in_flight {
+            let start = if opts.recorded {
+                if let Some(p) = opts.pacer {
                     p.wait_for_slot()
                 } else {
                     Instant::now()
@@ -436,20 +667,16 @@ fn drive_h3_phase(
             match h3.send_request(conn, req_headers, true) {
                 Ok(stream_id) => {
                     pending_starts.pop_front();
-                    in_flight.insert(stream_id, InFlightReq { start, recorded, status_ok: false, body_len: 0 });
+                    in_flight.insert(stream_id, InFlightReq { start, recorded: opts.recorded, status_ok: false, body_len: 0 });
                 }
                 Err(quiche::h3::Error::StreamBlocked) | Err(quiche::h3::Error::Done) => break,
                 Err(e) => return Err(format!("h3 send_request failed: {e}")),
             }
         }
 
-        flush_client_packets(socket, conn, send_buf);
-        let got_pkt = pump_client_recv(socket, local_addr, conn, recv_buf);
-        if let Some(t) = conn.timeout() {
-            if t.is_zero() {
-                conn.on_timeout();
-            }
-        }
+        io.flush(conn);
+        let got_pkt = io.pump_recv(conn);
+        handle_timeout(conn);
 
         let mut progressed = got_pkt;
         loop {
@@ -466,7 +693,7 @@ fn drive_h3_phase(
                 }
                 Ok((stream_id, quiche::h3::Event::Data)) => {
                     progressed = true;
-                    while let Ok(read_n) = h3.recv_body(conn, stream_id, body_scratch) {
+                    while let Ok(read_n) = h3.recv_body(conn, stream_id, &mut io.body_scratch) {
                         if let Some(st) = in_flight.get_mut(&stream_id) {
                             st.body_len += read_n;
                         }
@@ -493,137 +720,379 @@ fn drive_h3_phase(
             }
         }
 
-        if conn.is_closed() && completed < count {
+        if conn.is_closed() && completed < opts.count {
             return Err("quiche connection closed before completing all requests".into());
         }
         if !progressed {
-            thread::sleep(Duration::from_micros(25));
+            io.wait_readable(conn.timeout());
         }
     }
     Ok(())
 }
 
-fn run_client_worker(
-    worker_id: usize, server_addr: SocketAddr, warmup: usize, iters: usize, h3_in_flight: usize, pacer: Option<Arc<OpenLoopPacer>>, gate: Arc<WarmupGate>, stop_flag: Arc<AtomicBool>, seq_gen: Arc<AtomicU64>,
-) -> Result<(Vec<u64>, Instant), String> {
+fn fetch_session_ticket(io: &mut ClientIo, quic_cfg: &mut quiche::Config, h3_cfg: &quiche::h3::Config, seed: u64) -> Result<Vec<u8>, String> {
+    let (mut conn, mut h3) = establish_client_h3(io, quic_cfg, h3_cfg, seed)?;
+    let req_headers = [quiche::h3::Header::new(b":method", b"GET"), quiche::h3::Header::new(b":scheme", b"https"), quiche::h3::Header::new(b":authority", b"localhost"), quiche::h3::Header::new(b":path", b"/health")];
+    let _ = h3.send_request(&mut conn, &req_headers, true).map_err(|e| format!("ticket probe send_request: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ticket: Option<Vec<u8>> = None;
+    while ticket.is_none() {
+        if Instant::now() > deadline {
+            return Err("timed out waiting for TLS 1.3 NewSessionTicket".into());
+        }
+        io.flush(&mut conn);
+        let got_pkt = io.pump_recv(&mut conn);
+        handle_timeout(&mut conn);
+        while let Ok((sid, ev)) = h3.poll(&mut conn) {
+            if let quiche::h3::Event::Data = ev {
+                while h3.recv_body(&mut conn, sid, &mut io.body_scratch).is_ok() {}
+            }
+        }
+        if let Some(sess) = conn.session() {
+            ticket = Some(sess.to_vec());
+            break;
+        }
+        if !got_pkt {
+            io.wait_readable(conn.timeout());
+        }
+    }
+    let _ = conn.close(true, 0, b"ticket-done");
+    io.flush(&mut conn);
+    ticket.ok_or_else(|| "missing TLS 1.3 session ticket".into())
+}
+
+fn drive_h3_0rtt_once(io: &mut ClientIo, quic_cfg: &mut quiche::Config, h3_cfg: &quiche::h3::Config, ticket: &[u8], seed: u64, req_headers: &[quiche::h3::Header]) -> Result<(), String> {
+    let scid_bytes = make_conn_id(seed);
+    let scid = quiche::ConnectionId::from_ref(&scid_bytes);
+    let mut conn = quiche::connect(Some("localhost"), &scid, io.local_addr, io.server_addr, quic_cfg).map_err(|e| format!("0rtt connect: {e}"))?;
+    conn.set_session(ticket).map_err(|e| format!("0rtt set_session: {e}"))?;
+    io.flush(&mut conn);
+    if !conn.is_in_early_data() {
+        return Err("quiche 0-RTT connection did not enter early data after set_session".into());
+    }
+    let mut h3 = quiche::h3::Connection::with_transport(&mut conn, h3_cfg).map_err(|e| format!("0rtt h3::with_transport: {e}"))?;
+    let sid = h3.send_request(&mut conn, req_headers, true).map_err(|e| format!("0rtt send_request: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut status_ok = false;
+    let mut body_len = 0usize;
+    loop {
+        if Instant::now() > deadline {
+            return Err("quiche 0-RTT request timed out".into());
+        }
+        io.flush(&mut conn);
+        let got_pkt = io.pump_recv(&mut conn);
+        handle_timeout(&mut conn);
+        let mut progressed = got_pkt;
+        loop {
+            match h3.poll(&mut conn) {
+                Ok((s, quiche::h3::Event::Headers { list, .. })) if s == sid => {
+                    progressed = true;
+                    for hdr in &list {
+                        if hdr.name() == b":status" && hdr.value() == b"200" {
+                            status_ok = true;
+                        }
+                    }
+                }
+                Ok((s, quiche::h3::Event::Data)) if s == sid => {
+                    progressed = true;
+                    while let Ok(n) = h3.recv_body(&mut conn, s, &mut io.body_scratch) {
+                        body_len += n;
+                    }
+                }
+                Ok((s, quiche::h3::Event::Finished)) if s == sid => {
+                    let _ = conn.close(true, 0, b"0rtt-done");
+                    io.flush(&mut conn);
+                    if !status_ok || body_len != HEALTH_BODY.len() {
+                        return Err(format!("invalid 0-RTT H3 response: status_ok={status_ok} body_len={body_len}"));
+                    }
+                    return Ok(());
+                }
+                Ok((s, quiche::h3::Event::Reset(err))) if s == sid => {
+                    return Err(format!("0-RTT stream {s} reset with code {err}"));
+                }
+                Ok(_) => progressed = true,
+                Err(quiche::h3::Error::Done) => break,
+                Err(e) => return Err(format!("0-RTT h3 poll error: {e}")),
+            }
+        }
+        if conn.is_closed() {
+            return Err("quiche 0-RTT connection closed before response finished".into());
+        }
+        if !progressed {
+            io.wait_readable(conn.timeout());
+        }
+    }
+}
+
+fn drive_dgram_phase(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut quiche::h3::Connection, quarter_stream_id: u64, opts: &PhaseOpts<'_>, latencies_ns: &mut Vec<u64>) -> Result<(), String> {
+    let mut frame = Vec::with_capacity(64);
+    let mut dgram_in = [0u8; MAX_DATAGRAM_SIZE];
+    for seq in 0..opts.count {
+        if opts.stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let start = if opts.recorded {
+            if let Some(p) = opts.pacer {
+                p.wait_for_slot()
+            } else {
+                Instant::now()
+            }
+        } else {
+            Instant::now()
+        };
+        frame.clear();
+        encode_varint(quarter_stream_id, &mut frame);
+        frame.extend_from_slice(&(seq as u64).to_le_bytes());
+        frame.extend_from_slice(DGRAM_PAYLOAD);
+
+        loop {
+            match conn.dgram_send(&frame) {
+                Ok(()) => break,
+                Err(quiche::Error::Done) => {
+                    io.flush(conn);
+                    let _ = io.pump_recv(conn);
+                    io.wait_readable(conn.timeout());
+                }
+                Err(e) => return Err(format!("dgram_send failed: {e}")),
+            }
+        }
+        io.flush(conn);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if Instant::now() > deadline {
+                return Err(format!("timed out waiting for datagram echo seq={seq}"));
+            }
+            let got_pkt = io.pump_recv(conn);
+            handle_timeout(conn);
+            while h3.poll(conn).is_ok() {}
+            let mut matched = false;
+            while let Ok(n) = conn.dgram_recv(&mut dgram_in) {
+                if &dgram_in[..n] == frame.as_slice() {
+                    matched = true;
+                    break;
+                }
+            }
+            io.flush(conn);
+            if matched {
+                if opts.recorded {
+                    latencies_ns.push(start.elapsed().as_nanos() as u64);
+                }
+                break;
+            }
+            if conn.is_closed() {
+                return Err("quiche connection closed during datagram echo".into());
+            }
+            if !got_pkt {
+                io.wait_readable(conn.timeout());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_webtransport_session(io: &mut ClientIo, conn: &mut quiche::Connection, h3: &mut quiche::h3::Connection) -> Result<u64, String> {
+    let wt_req = [
+        quiche::h3::Header::new(b":method", b"CONNECT"),
+        quiche::h3::Header::new(b":protocol", b"webtransport"),
+        quiche::h3::Header::new(b":scheme", b"https"),
+        quiche::h3::Header::new(b":authority", b"localhost"),
+        quiche::h3::Header::new(b":path", b"/wt"),
+    ];
+    let sid = h3.send_request(conn, &wt_req, false).map_err(|e| format!("webtransport CONNECT send_request: {e}"))?;
+    io.flush(conn);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if Instant::now() > deadline {
+            return Err("timed out waiting for WebTransport CONNECT 200".into());
+        }
+        let got_pkt = io.pump_recv(conn);
+        handle_timeout(conn);
+        let mut progressed = got_pkt;
+        loop {
+            match h3.poll(conn) {
+                Ok((s, quiche::h3::Event::Headers { list, .. })) if s == sid => {
+                    for hdr in &list {
+                        if hdr.name() == b":status" && hdr.value() == b"200" {
+                            return Ok(sid);
+                        }
+                    }
+                    return Err("WebTransport CONNECT returned non-200 status".into());
+                }
+                Ok((s, quiche::h3::Event::Reset(err))) if s == sid => {
+                    return Err(format!("WebTransport CONNECT stream {s} reset with code {err}"));
+                }
+                Ok(_) => progressed = true,
+                Err(quiche::h3::Error::Done) => break,
+                Err(e) => return Err(format!("WebTransport h3 poll error: {e}")),
+            }
+        }
+        io.flush(conn);
+        if conn.is_closed() {
+            return Err("quiche connection closed during WebTransport CONNECT".into());
+        }
+        if !progressed {
+            io.wait_readable(conn.timeout());
+        }
+    }
+}
+
+struct WorkerArgs {
+    workload: Workload,
+    worker_id: usize,
+    server_addr: SocketAddr,
+    warmup: usize,
+    iters: usize,
+    h3_in_flight: usize,
+    pacer: Option<Arc<OpenLoopPacer>>,
+    gate: Arc<WarmupGate>,
+    stop_flag: Arc<AtomicBool>,
+    seq_gen: Arc<AtomicU64>,
+}
+
+fn run_client_worker(args: WorkerArgs) -> Result<(Vec<u64>, Instant), String> {
     let res: Result<(Vec<u64>, Instant), String> = (|| {
         let mut quic_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).map_err(|e| format!("client quiche::Config::new: {e}"))?;
         quic_cfg.verify_peer(false);
         configure_quic_common(&mut quic_cfg)?;
-        let h3_cfg = quiche::h3::Config::new().map_err(|e| format!("client h3::Config::new: {e}"))?;
+        let h3_cfg = configure_h3_common()?;
+        let mut io = ClientIo::new(args.server_addr)?;
 
-        let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("client bind udp: {e}"))?;
-        socket.set_nonblocking(true).map_err(|e| format!("client set_nonblocking: {e}"))?;
-        let local_addr = socket.local_addr().map_err(|e| format!("client local_addr: {e}"))?;
-
-        let seed = seq_gen.fetch_add(1, Ordering::Relaxed) + (worker_id as u64) * 997 + 1;
-        let scid_bytes = make_conn_id(seed);
-        let scid = quiche::ConnectionId::from_ref(&scid_bytes);
-        let mut conn = quiche::connect(Some("localhost"), &scid, local_addr, server_addr, &mut quic_cfg).map_err(|e| format!("quiche::connect: {e}"))?;
-
-        let mut recv_buf = [0u8; 65_535];
-        let mut send_buf = [0u8; MAX_DATAGRAM_SIZE];
-        let mut body_scratch = [0u8; 4096];
-
-        // Complete QUIC + TLS 1.3 handshake before measuring.
-        let handshake_deadline = Instant::now() + Duration::from_secs(10);
-        let mut h3: Option<quiche::h3::Connection> = None;
-        while h3.is_none() {
-            if Instant::now() > handshake_deadline {
-                return Err("quiche QUIC+TLS handshake timed out".into());
-            }
-            flush_client_packets(&socket, &mut conn, &mut send_buf);
-            pump_client_recv(&socket, local_addr, &mut conn, &mut recv_buf);
-            if let Some(t) = conn.timeout() {
-                if t.is_zero() {
-                    conn.on_timeout();
-                }
-            }
-            if conn.is_established() {
-                h3 = Some(quiche::h3::Connection::with_transport(&mut conn, &h3_cfg).map_err(|e| format!("h3::Connection::with_transport: {e}"))?);
-                flush_client_packets(&socket, &mut conn, &mut send_buf);
-                break;
-            }
-            if conn.is_closed() {
-                return Err("quiche connection closed during handshake".into());
-            }
-            thread::sleep(Duration::from_micros(50));
-        }
-
-        let mut h3 = h3.ok_or("missing h3 connection")?;
         let req_headers = [quiche::h3::Header::new(b":method", b"GET"), quiche::h3::Header::new(b":scheme", b"https"), quiche::h3::Header::new(b":authority", b"localhost"), quiche::h3::Header::new(b":path", b"/health")];
-        let mut latencies_ns = Vec::with_capacity(iters);
+        let mut latencies_ns = Vec::with_capacity(args.iters);
+        let next_seed = || args.seq_gen.fetch_add(1, Ordering::Relaxed) + (args.worker_id as u64) * 997 + 1;
 
-        if warmup > 0 {
-            drive_h3_phase(&socket, local_addr, &mut conn, &mut h3, &req_headers, warmup, false, h3_in_flight, None, &stop_flag, &mut recv_buf, &mut send_buf, &mut body_scratch, &mut latencies_ns)?;
+        match args.workload {
+            Workload::H3OneRtt => {
+                let (mut conn, mut h3) = establish_client_h3(&mut io, &mut quic_cfg, &h3_cfg, next_seed())?;
+                if args.warmup > 0 {
+                    let opts = PhaseOpts { count: args.warmup, recorded: false, h3_in_flight: args.h3_in_flight, pacer: None, stop_flag: &args.stop_flag };
+                    drive_h3_phase(&mut io, &mut conn, &mut h3, &req_headers, &opts, &mut latencies_ns)?;
+                }
+                let Some(measured_start) = args.gate.arrive() else {
+                    return Err("warmup aborted by sibling worker".into());
+                };
+                if let Some(ref p) = args.pacer {
+                    p.arm(measured_start);
+                }
+                let opts = PhaseOpts { count: args.iters, recorded: true, h3_in_flight: args.h3_in_flight, pacer: args.pacer.as_deref(), stop_flag: &args.stop_flag };
+                drive_h3_phase(&mut io, &mut conn, &mut h3, &req_headers, &opts, &mut latencies_ns)?;
+                let _ = conn.close(true, 0, b"done");
+                io.flush(&mut conn);
+                Ok((latencies_ns, measured_start))
+            }
+            Workload::H3ZeroRtt => {
+                let ticket = fetch_session_ticket(&mut io, &mut quic_cfg, &h3_cfg, next_seed())?;
+                for _ in 0..args.warmup {
+                    if args.stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    drive_h3_0rtt_once(&mut io, &mut quic_cfg, &h3_cfg, &ticket, next_seed(), &req_headers)?;
+                }
+                let Some(measured_start) = args.gate.arrive() else {
+                    return Err("warmup aborted by sibling worker".into());
+                };
+                if let Some(ref p) = args.pacer {
+                    p.arm(measured_start);
+                }
+                for _ in 0..args.iters {
+                    if args.stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let start = if let Some(ref p) = args.pacer { p.wait_for_slot() } else { Instant::now() };
+                    drive_h3_0rtt_once(&mut io, &mut quic_cfg, &h3_cfg, &ticket, next_seed(), &req_headers)?;
+                    latencies_ns.push(start.elapsed().as_nanos() as u64);
+                }
+                Ok((latencies_ns, measured_start))
+            }
+            Workload::H3Dgram => {
+                let (mut conn, mut h3) = establish_client_h3(&mut io, &mut quic_cfg, &h3_cfg, next_seed())?;
+                if conn.dgram_max_writable_len().is_none() {
+                    return Err("peer did not enable QUIC DATAGRAM transport extension".into());
+                }
+                if args.warmup > 0 {
+                    let opts = PhaseOpts { count: args.warmup, recorded: false, h3_in_flight: 1, pacer: None, stop_flag: &args.stop_flag };
+                    drive_dgram_phase(&mut io, &mut conn, &mut h3, 0, &opts, &mut latencies_ns)?;
+                }
+                let Some(measured_start) = args.gate.arrive() else {
+                    return Err("warmup aborted by sibling worker".into());
+                };
+                if let Some(ref p) = args.pacer {
+                    p.arm(measured_start);
+                }
+                let opts = PhaseOpts { count: args.iters, recorded: true, h3_in_flight: 1, pacer: args.pacer.as_deref(), stop_flag: &args.stop_flag };
+                drive_dgram_phase(&mut io, &mut conn, &mut h3, 0, &opts, &mut latencies_ns)?;
+                let _ = conn.close(true, 0, b"done");
+                io.flush(&mut conn);
+                Ok((latencies_ns, measured_start))
+            }
+            Workload::WebTransport => {
+                let (mut conn, mut h3) = establish_client_h3(&mut io, &mut quic_cfg, &h3_cfg, next_seed())?;
+                let session_sid = open_webtransport_session(&mut io, &mut conn, &mut h3)?;
+                let quarter_sid = session_sid / 4;
+                if args.warmup > 0 {
+                    let opts = PhaseOpts { count: args.warmup, recorded: false, h3_in_flight: 1, pacer: None, stop_flag: &args.stop_flag };
+                    drive_dgram_phase(&mut io, &mut conn, &mut h3, quarter_sid, &opts, &mut latencies_ns)?;
+                }
+                let Some(measured_start) = args.gate.arrive() else {
+                    return Err("warmup aborted by sibling worker".into());
+                };
+                if let Some(ref p) = args.pacer {
+                    p.arm(measured_start);
+                }
+                let opts = PhaseOpts { count: args.iters, recorded: true, h3_in_flight: 1, pacer: args.pacer.as_deref(), stop_flag: &args.stop_flag };
+                drive_dgram_phase(&mut io, &mut conn, &mut h3, quarter_sid, &opts, &mut latencies_ns)?;
+                let _ = conn.close(true, 0, b"done");
+                io.flush(&mut conn);
+                Ok((latencies_ns, measured_start))
+            }
         }
-
-        let Some(measured_start) = gate.arrive() else {
-            return Err("warmup aborted by sibling worker".into());
-        };
-        if let Some(ref p) = pacer {
-            p.arm(measured_start);
-        }
-
-        drive_h3_phase(&socket, local_addr, &mut conn, &mut h3, &req_headers, iters, true, h3_in_flight, pacer.as_deref(), &stop_flag, &mut recv_buf, &mut send_buf, &mut body_scratch, &mut latencies_ns)?;
-
-        let _ = conn.close(true, 0, b"done");
-        flush_client_packets(&socket, &mut conn, &mut send_buf);
-        Ok((latencies_ns, measured_start))
     })();
     if res.is_err() {
-        stop_flag.store(true, Ordering::Relaxed);
-        gate.abort();
+        args.stop_flag.store(true, Ordering::Relaxed);
+        args.gate.abort();
     }
     res
 }
 
-fn flush_client_packets(socket: &UdpSocket, conn: &mut quiche::Connection, send_buf: &mut [u8]) {
-    loop {
-        match conn.send(send_buf) {
-            Ok((written, send_info)) => {
-                let _ = socket.send_to(&send_buf[..written], send_info.to);
-            }
-            Err(quiche::Error::Done) => break,
-            Err(_) => break,
-        }
-    }
+struct StackStats {
+    stack: &'static str,
+    protocol: &'static str,
+    mode: &'static str,
+    requests: usize,
+    elapsed_ms: f64,
+    rps: f64,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+    p999_us: f64,
+    max_us: f64,
+    server_mem: ProcessMem,
+    client_mem: ProcessMem,
 }
 
-fn pump_client_recv(socket: &UdpSocket, local_addr: SocketAddr, conn: &mut quiche::Connection, recv_buf: &mut [u8]) -> bool {
-    let mut got_any = false;
-    loop {
-        match socket.recv_from(recv_buf) {
-            Ok((len, from)) => {
-                got_any = true;
-                let recv_info = quiche::RecvInfo { from, to: local_addr };
-                let _ = conn.recv(&mut recv_buf[..len], recv_info);
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(_) => break,
-        }
-    }
-    got_any
-}
-
-fn run_bench(cfg: Config) -> Result<(), String> {
-    let (_server_guard, server_addr, server_pid) = spawn_server_subprocess()?;
-
+fn run_single_workload(cfg: &Config, workload: Workload, server_addr: SocketAddr, server_pid: u32, seq_gen: &Arc<AtomicU64>) -> Result<StackStats, String> {
     let pacer = cfg.target_rps.map(|rps| Arc::new(OpenLoopPacer::new(rps)));
     let gate = Arc::new(WarmupGate::new(cfg.concurrency));
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let seq_gen = Arc::new(AtomicU64::new(1));
 
     let mut handles = Vec::with_capacity(cfg.concurrency);
     for worker_id in 0..cfg.concurrency {
-        let pacer_cl = pacer.clone();
-        let gate_cl = gate.clone();
-        let stop_cl = stop_flag.clone();
-        let seq_cl = seq_gen.clone();
-        let warmup = cfg.warmup;
-        let iters = cfg.iters;
-        let in_flight = cfg.h3_in_flight;
-        handles.push(thread::spawn(move || run_client_worker(worker_id, server_addr, warmup, iters, in_flight, pacer_cl, gate_cl, stop_cl, seq_cl)));
+        let args = WorkerArgs {
+            workload,
+            worker_id,
+            server_addr,
+            warmup: cfg.warmup,
+            iters: cfg.iters,
+            h3_in_flight: cfg.h3_in_flight,
+            pacer: pacer.clone(),
+            gate: gate.clone(),
+            stop_flag: stop_flag.clone(),
+            seq_gen: seq_gen.clone(),
+        };
+        handles.push(thread::spawn(move || run_client_worker(args)));
     }
 
     let mut all_lat_ns = Vec::with_capacity(cfg.iters * cfg.concurrency);
@@ -638,12 +1107,12 @@ fn run_bench(cfg: Config) -> Result<(), String> {
             Ok(Err(e)) => {
                 stop_flag.store(true, Ordering::Relaxed);
                 gate.abort();
-                first_err.get_or_insert_with(|| format!("quiche client worker error: {e}"));
+                first_err.get_or_insert_with(|| format!("quiche client worker ({}) error: {e}", workload.stack_name()));
             }
             Err(_) => {
                 stop_flag.store(true, Ordering::Relaxed);
                 gate.abort();
-                first_err.get_or_insert_with(|| "quiche client worker panicked".to_string());
+                first_err.get_or_insert_with(|| format!("quiche client worker ({}) panicked", workload.stack_name()));
             }
         }
     }
@@ -652,32 +1121,41 @@ fn run_bench(cfg: Config) -> Result<(), String> {
     }
 
     let elapsed = measured_start.map_or(Duration::ZERO, |t0| t0.elapsed());
-    let server_mem: ProcessMem = measure_mem(Some(server_pid));
-    let client_mem: ProcessMem = measure_mem(None);
+    let server_mem = measure_mem(Some(server_pid));
+    let client_mem = measure_mem(None);
     all_lat_ns.sort_unstable();
     let requests = all_lat_ns.len();
     let elapsed_ms = elapsed.as_secs_f64() * 1_000.0;
     let rps = if elapsed.as_secs_f64() > 0.0 { requests as f64 / elapsed.as_secs_f64() } else { 0.0 };
-    let p50_us = percentile_us(&all_lat_ns, 0.50);
-    let p95_us = percentile_us(&all_lat_ns, 0.95);
-    let p99_us = percentile_us(&all_lat_ns, 0.99);
-    let p999_us = percentile_us(&all_lat_ns, 0.999);
-    let max_us = all_lat_ns.last().copied().unwrap_or(0) as f64 / 1_000.0;
-    let mode = if cfg.target_rps.is_some() { "open-loop" } else { "closed-loop" };
-    let stack = "quiche-h3-e2e";
+    Ok(StackStats {
+        stack: workload.stack_name(),
+        protocol: workload.protocol_name(),
+        mode: if cfg.target_rps.is_some() { "open-loop" } else { "closed-loop" },
+        requests,
+        elapsed_ms,
+        rps,
+        p50_us: percentile_us(&all_lat_ns, 0.50),
+        p95_us: percentile_us(&all_lat_ns, 0.95),
+        p99_us: percentile_us(&all_lat_ns, 0.99),
+        p999_us: percentile_us(&all_lat_ns, 0.999),
+        max_us: all_lat_ns.last().copied().unwrap_or(0) as f64 / 1_000.0,
+        server_mem,
+        client_mem,
+    })
+}
 
+fn run_bench(cfg: Config) -> Result<(), String> {
+    let (_server_guard, server_addr, server_pid) = spawn_server_subprocess()?;
+    let seq_gen = Arc::new(AtomicU64::new(1));
+    let mut results = Vec::with_capacity(cfg.workloads.len());
+    for &w in &cfg.workloads {
+        results.push(run_single_workload(&cfg, w, server_addr, server_pid, &seq_gen)?);
+    }
+
+    let client_mem = measure_mem(None);
     if cfg.json {
-        println!(
-            concat!(
-                "{{\"schema_version\":1,\"iters\":{},\"warmup\":{},\"concurrency\":{},",
-                "\"h3_in_flight\":{},\"target_rps\":{},\"rss_kib\":{},\"pss_kib\":{},",
-                "\"stacks\":[{{\"stack\":\"{}\",\"protocol\":\"http/3\",\"load_mode\":\"{}\",",
-                "\"isolation\":\"subprocess\",\"requests\":{},\"elapsed_ms\":{:.3},",
-                "\"rps\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},",
-                "\"p999_us\":{:.2},\"max_us\":{:.2},\"rss_kib\":{},\"pss_kib\":{},",
-                "\"server_rss_kib\":{},\"server_pss_kib\":{},\"client_rss_kib\":{},",
-                "\"client_pss_kib\":{}}}]}}"
-            ),
+        print!(
+            "{{\"schema_version\":1,\"iters\":{},\"warmup\":{},\"concurrency\":{},\"h3_in_flight\":{},\"target_rps\":{},\"rss_kib\":{},\"pss_kib\":{},\"stacks\":[",
             cfg.iters,
             cfg.warmup,
             cfg.concurrency,
@@ -685,25 +1163,44 @@ fn run_bench(cfg: Config) -> Result<(), String> {
             cfg.target_rps.unwrap_or(0),
             client_mem.rss_kib,
             client_mem.pss_kib,
-            stack,
-            mode,
-            requests,
-            elapsed_ms,
-            rps,
-            p50_us,
-            p95_us,
-            p99_us,
-            p999_us,
-            max_us,
-            server_mem.rss_kib,
-            server_mem.pss_kib,
-            server_mem.rss_kib,
-            server_mem.pss_kib,
-            client_mem.rss_kib,
-            client_mem.pss_kib,
         );
+        for (idx, s) in results.iter().enumerate() {
+            if idx > 0 {
+                print!(",");
+            }
+            print!(
+                concat!(
+                    "{{\"stack\":\"{}\",\"protocol\":\"{}\",\"load_mode\":\"{}\",",
+                    "\"isolation\":\"subprocess\",\"requests\":{},\"elapsed_ms\":{:.3},",
+                    "\"rps\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},",
+                    "\"p999_us\":{:.2},\"max_us\":{:.2},\"rss_kib\":{},\"pss_kib\":{},",
+                    "\"server_rss_kib\":{},\"server_pss_kib\":{},\"client_rss_kib\":{},",
+                    "\"client_pss_kib\":{}}}"
+                ),
+                s.stack,
+                s.protocol,
+                s.mode,
+                s.requests,
+                s.elapsed_ms,
+                s.rps,
+                s.p50_us,
+                s.p95_us,
+                s.p99_us,
+                s.p999_us,
+                s.max_us,
+                s.server_mem.rss_kib,
+                s.server_mem.pss_kib,
+                s.server_mem.rss_kib,
+                s.server_mem.pss_kib,
+                s.client_mem.rss_kib,
+                s.client_mem.pss_kib,
+            );
+        }
+        println!("]}}");
     } else {
-        println!("{:<18} {:<10} {:<11} {:>8} {:>10.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2}", stack, "http/3", mode, requests, rps, p50_us, p95_us, p99_us, p999_us, max_us);
+        for s in &results {
+            println!("{:<18} {:<15} {:<11} {:>8} {:>10.1} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2}", s.stack, s.protocol, s.mode, s.requests, s.rps, s.p50_us, s.p95_us, s.p99_us, s.p999_us, s.max_us);
+        }
     }
     Ok(())
 }

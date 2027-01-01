@@ -287,10 +287,6 @@ impl TimingSpec {
     pub const fn new(warmup: Duration, round: Duration, rounds: usize, batch: usize) -> Self {
         Self { warmup, round, rounds, batch, fixed_iters: None }
     }
-    pub const fn with_fixed_iters(mut self, iters: Option<u64>) -> Self {
-        self.fixed_iters = iters;
-        self
-    }
 }
 fn delta_stats(base: f64, curr: f64) -> (f64, f64) {
     let d = curr - base;
@@ -841,17 +837,8 @@ impl JVal {
     pub fn get_str(&self, key: &str) -> Option<&str> {
         self.get(key).and_then(Self::as_str)
     }
-    pub fn get_bool(&self, key: &str) -> Option<bool> {
-        self.get(key).and_then(Self::as_bool)
-    }
-    pub fn get_i64(&self, key: &str) -> Option<i64> {
-        self.get(key).and_then(Self::as_i64)
-    }
     pub fn get_arr(&self, key: &str) -> Option<&[JVal]> {
         self.get(key).and_then(Self::as_arr)
-    }
-    pub fn get_obj(&self, key: &str) -> Option<&[(String, JVal)]> {
-        self.get(key).and_then(Self::as_obj)
     }
 }
 pub fn write_json_str_array(out: &mut String, items: &[&str]) {
@@ -1008,8 +995,8 @@ pub fn parse_json_value(input: &str) -> Result<JVal, String> {
 pub fn parse_json_bytes(raw: &[u8]) -> Result<JVal, String> {
     parse_json_value(std::str::from_utf8(raw).map_err(|_| "utf8")?)
 }
-pub const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-pub const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 #[inline]
 pub const fn hex_pair_lower(b: u8) -> [u8; 2] {
@@ -1071,14 +1058,6 @@ pub fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
 #[path = "../competitors_ext/common/proc_metrics.rs"]
 mod proc_metrics;
 pub use proc_metrics::{percentile_us, read_proc_pss_kib, read_proc_rss_kib};
-
-pub fn read_rss_kib() -> u64 {
-    read_proc_rss_kib(None)
-}
-
-pub fn read_pss_kib() -> u64 {
-    read_proc_pss_kib(None)
-}
 fn parse_json(input: &str) -> Result<BenchReport, String> {
     let (root, mut bin, mut ver, mut res) = (parse_json_value(input)?, None, None, None);
     for (f, v) in root.as_obj().ok_or("obj")? {
@@ -1200,6 +1179,8 @@ pub_structs! {
 }
 
 pub mod diff_oracle;
+#[cfg(target_os = "linux")]
+pub mod epoll_util;
 pub mod loopback;
 
 #[cfg(test)]
@@ -1477,7 +1458,7 @@ mod tests {
         assert!(parse_baseline_args(["--iters", "0"]).is_err());
         assert!(parse_baseline_args(["--iters=abc"]).is_err());
         let mut calls = 0u64;
-        let spec = TimingSpec::EXT.with_fixed_iters(Some(100));
+        let spec = TimingSpec { fixed_iters: Some(100), ..TimingSpec::EXT };
         let ns = bench_gated_ns_per_iter(None, "fixed_test", BenchRole::Gated, spec, || {
             calls += 1;
             1
@@ -1495,7 +1476,7 @@ mod tests {
         write_json_str_array(&mut s, &["a", "b\"c"]);
         assert_eq!(s, "[\"a\",\"b\\\"c\"]");
         let v = parse_json_bytes(br#"{"k":1,"s":"hi","b":true,"a":[1]}"#).unwrap();
-        assert_eq!((v.get_i64("k"), v.get_str("s"), v.get_bool("b"), v.get_arr("a").map(<[JVal]>::len)), (Some(1), Some("hi"), Some(true), Some(1)));
+        assert_eq!((v.get("k").and_then(JVal::as_i64), v.get_str("s"), v.get("b").and_then(JVal::as_bool), v.get_arr("a").map(<[JVal]>::len)), (Some(1), Some("hi"), Some(true), Some(1)));
         assert!(parse_json_bytes(&[0xff]).is_err());
         assert_eq!(hex_nibble(b'a'), Some(10));
         assert_eq!(hex_nibble(b'F'), Some(15));
@@ -1514,7 +1495,7 @@ mod tests {
         assert!((percentile_us(&[1000, 2000, 3000, 4000, 10_000], 1.0) - 10.0).abs() < 1e-6);
         assert_eq!(percentile_us(&[], 0.99), 0.0);
         #[cfg(target_os = "linux")]
-        assert!(read_rss_kib() > 0 && read_pss_kib() > 0);
+        assert!(read_proc_rss_kib(None) > 0 && read_proc_pss_kib(None) > 0);
     }
     #[test]
     fn json_parser_enforces_depth_strict_numbers_and_surrogates() {

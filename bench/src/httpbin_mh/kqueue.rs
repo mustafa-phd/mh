@@ -423,7 +423,7 @@ pub(crate) mod sys {
             }
 
             let max_wait_ms: i32 = if stop.is_some() { 5 } else { 50 };
-            let timeout_ms = state.next_timeout_ms(Instant::now(), max_wait_ms);
+            let timeout_ms = state.next_timeout_ms(max_wait_ms);
             let n = reactor.kq.wait(&reactor.changes, &mut events, timeout_ms)?;
             reactor.changes.clear();
             let now = Instant::now();

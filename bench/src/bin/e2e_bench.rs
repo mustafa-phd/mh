@@ -335,11 +335,23 @@ fn spawn_isolated_server(mode: &str, server_threads: usize, transport: TcpTransp
     Ok(ServerHandle { addr, isolation: "subprocess", kind: ServerGuardKind::Subprocess(child) })
 }
 
+fn bind_tcp_listener_for_bench() -> std::io::Result<TcpListener> {
+    #[cfg(target_os = "linux")]
+    {
+        let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+        bench::epoll_util::bind_reuseport_listener(addr)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        TcpListener::bind("127.0.0.1:0")
+    }
+}
+
 fn start_tcp_server(cfg: RunCfg, mode: &'static str, serve_fn: fn(TcpListener, usize, TcpTransport, Option<Arc<AtomicBool>>)) -> Result<ServerHandle, String> {
     if cfg.isolate {
         return spawn_isolated_server(mode, cfg.server_threads, cfg.transport, cfg.udp_offload);
     }
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("{mode} bind: {e}"))?;
+    let listener = bind_tcp_listener_for_bench().map_err(|e| format!("{mode} bind: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let srv_stop = Arc::clone(&stop);
@@ -405,7 +417,9 @@ mod linux_transport {
     use marbhttp_h2::{ErrorCode, ErrorScope, H2Config, H2Connection, H2Event, CLIENT_PREFACE};
     use marbhttp_header::span::{parse_request_secure_default, Request as SpanReq, SecureStatus};
     use std::collections::HashMap;
-    use std::io::{self, ErrorKind, Read, Write};
+    #[cfg(not(feature = "h3-quic"))]
+    use std::io;
+    use std::io::{ErrorKind, Read, Write};
     #[cfg(not(feature = "h3-quic"))]
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
     use std::net::{TcpListener, TcpStream};
@@ -613,64 +627,47 @@ mod linux_transport {
         }
     }
 
-    struct EpollFd(RawFd);
-
-    impl EpollFd {
-        fn new() -> io::Result<Self> {
-            // SAFETY: `epoll_create1` with `EPOLL_CLOEXEC` is thread-safe and returns a fresh owned fd or -1.
-            let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self(fd))
-        }
-
-        fn ctl(&self, op: libc::c_int, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
-            let mut ev = libc::epoll_event { events, u64: token };
-            // SAFETY: `self.0` is an open epoll fd, `fd` is a valid socket fd, and `ev` is valid for the syscall.
-            let rc = unsafe { libc::epoll_ctl(self.0, op, fd, &raw mut ev) };
-            if rc < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        }
-
-        fn del(&self, fd: RawFd) {
-            // SAFETY: Removing a registered fd with null event pointer is valid on Linux >= 2.6.9.
-            unsafe {
-                let _ = libc::epoll_ctl(self.0, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut());
-            }
-        }
-
-        fn wait(&self, events: &mut [libc::epoll_event], timeout_ms: libc::c_int) -> io::Result<usize> {
-            // SAFETY: `self.0` is an open epoll fd and `events` is a valid writable slice.
-            let n = unsafe { libc::epoll_wait(self.0, events.as_mut_ptr(), events.len() as libc::c_int, timeout_ms) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == ErrorKind::Interrupted {
-                    return Ok(0);
-                }
-                return Err(err);
-            }
-            Ok(n as usize)
-        }
-    }
-
-    impl Drop for EpollFd {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is an owned epoll fd closed once on drop.
-            unsafe {
-                let _ = libc::close(self.0);
-            }
-        }
-    }
+    use bench::epoll_util::{bind_reuseport_listener, Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
+    use marbhttp_header::span::{parse_response_secure_default, Response as SpanResp, SecureResponseStatus};
+    use std::collections::VecDeque;
 
     trait EpollConn {
         fn raw_fd(&self) -> RawFd;
         fn wants_write(&self) -> bool;
         fn on_readable(&mut self) -> bool;
         fn on_writable(&mut self) -> bool;
+    }
+
+    #[inline]
+    fn read_into_buf(stream: &mut TcpStream, rbuf: &mut Vec<u8>, filled: &mut usize) -> (bool, bool) {
+        let mut peer_closed = false;
+        loop {
+            if *filled == rbuf.len() {
+                let new_len = rbuf.len().saturating_mul(2).max(4096);
+                rbuf.resize(new_len, 0);
+            }
+            match stream.read(&mut rbuf[*filled..]) {
+                Ok(0) => {
+                    peer_closed = true;
+                    break;
+                }
+                Ok(n) => *filled += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return (false, false),
+            }
+        }
+        (true, peer_closed)
+    }
+
+    #[inline]
+    fn consume_buf(rbuf: &mut [u8], filled: &mut usize, consumed: usize) {
+        if consumed >= *filled {
+            *filled = 0;
+        } else if consumed > 0 {
+            rbuf.copy_within(consumed..*filled, 0);
+            *filled -= consumed;
+        }
     }
 
     fn flush_nonblocking(stream: &mut TcpStream, wbuf: &mut Vec<u8>, woff: &mut usize) -> bool {
@@ -693,6 +690,7 @@ mod linux_transport {
     struct H1EpollConn {
         stream: TcpStream,
         rbuf: Vec<u8>,
+        filled: usize,
         wbuf: Vec<u8>,
         woff: usize,
         req: SpanReq,
@@ -701,7 +699,7 @@ mod linux_transport {
 
     impl H1EpollConn {
         fn new(stream: TcpStream, resp: &'static [u8]) -> Self {
-            Self { stream, rbuf: Vec::with_capacity(4096), wbuf: Vec::with_capacity(4096), woff: 0, req: SpanReq::default(), resp }
+            Self { stream, rbuf: vec![0u8; 4096], filled: 0, wbuf: Vec::with_capacity(4096), woff: 0, req: SpanReq::default(), resp }
         }
     }
 
@@ -715,30 +713,22 @@ mod linux_transport {
         }
 
         fn on_readable(&mut self) -> bool {
-            let mut tmp = [0u8; 4096];
-            let mut peer_closed = false;
-            loop {
-                match self.stream.read(&mut tmp) {
-                    Ok(0) => {
-                        peer_closed = true;
-                        break;
-                    }
-                    Ok(n) => self.rbuf.extend_from_slice(&tmp[..n]),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => return false,
-                }
+            let (alive, peer_closed) = read_into_buf(&mut self.stream, &mut self.rbuf, &mut self.filled);
+            if !alive {
+                return false;
             }
-            loop {
-                match parse_request_secure_default(&self.rbuf, &mut self.req) {
+            let mut pos = 0usize;
+            while pos < self.filled {
+                match parse_request_secure_default(&self.rbuf[pos..self.filled], &mut self.req) {
                     Ok(SecureStatus::Complete(out)) => {
-                        self.rbuf.drain(..out.consumed);
+                        pos += out.consumed;
                         self.wbuf.extend_from_slice(self.resp);
                     }
                     Ok(SecureStatus::Partial) => break,
                     Err(_) => return false,
                 }
             }
+            consume_buf(&mut self.rbuf, &mut self.filled, pos);
             if !flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff) {
                 return false;
             }
@@ -756,6 +746,7 @@ mod linux_transport {
         max_frame_size: usize,
         preface_done: bool,
         rbuf: Vec<u8>,
+        filled: usize,
         wbuf: Vec<u8>,
         woff: usize,
         bodies: HashMap<u32, Vec<u8>>,
@@ -773,7 +764,8 @@ mod linux_transport {
                 conn: H2Connection::new(cfg),
                 max_frame_size,
                 preface_done: false,
-                rbuf: Vec::with_capacity(8192),
+                rbuf: vec![0u8; 8192],
+                filled: 0,
                 wbuf: Vec::with_capacity(8192),
                 woff: 0,
                 bodies: HashMap::new(),
@@ -819,22 +811,13 @@ mod linux_transport {
         }
 
         fn on_readable(&mut self) -> bool {
-            let mut tmp = [0u8; 4096];
-            let mut peer_closed = false;
-            loop {
-                match self.stream.read(&mut tmp) {
-                    Ok(0) => {
-                        peer_closed = true;
-                        break;
-                    }
-                    Ok(n) => self.rbuf.extend_from_slice(&tmp[..n]),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => return false,
-                }
+            let (alive, peer_closed) = read_into_buf(&mut self.stream, &mut self.rbuf, &mut self.filled);
+            if !alive {
+                return false;
             }
+            let mut pos = 0usize;
             if !self.preface_done {
-                if self.rbuf.len() < CLIENT_PREFACE.len() {
+                if self.filled < CLIENT_PREFACE.len() {
                     return !peer_closed;
                 }
                 if self.conn.feed_preface(&self.rbuf[..CLIENT_PREFACE.len()]).is_err() {
@@ -842,15 +825,14 @@ mod linux_transport {
                     let _ = flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff);
                     return false;
                 }
-                self.rbuf.drain(..CLIENT_PREFACE.len());
+                pos = CLIENT_PREFACE.len();
                 self.preface_done = true;
                 if self.conn.send_local_settings(&mut self.wbuf).is_err() {
                     return false;
                 }
             }
-            let mut pos = 0usize;
             let mut close_after_flush = false;
-            while self.rbuf.len() - pos >= 9 {
+            while self.filled - pos >= 9 {
                 let b = &self.rbuf[pos..pos + 9];
                 let payload_len = ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize);
                 if payload_len > self.max_frame_size {
@@ -859,7 +841,7 @@ mod linux_transport {
                     break;
                 }
                 let frame_len = 9 + payload_len;
-                if self.rbuf.len() - pos < frame_len {
+                if self.filled - pos < frame_len {
                     break;
                 }
                 match self.conn.feed_frame(&self.rbuf[pos..pos + frame_len]) {
@@ -913,9 +895,7 @@ mod linux_transport {
                 }
                 pos += frame_len;
             }
-            if pos > 0 {
-                self.rbuf.drain(..pos);
-            }
+            consume_buf(&mut self.rbuf, &mut self.filled, pos);
             if !flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff) {
                 return false;
             }
@@ -934,20 +914,19 @@ mod linux_transport {
         if listener.set_nonblocking(true).is_err() {
             return;
         }
-        let Ok(ep) = EpollFd::new() else { return };
+        let Ok(ep) = Epoll::new() else { return };
         let lfd = listener.as_raw_fd();
-        let exclusive_ev = (libc::EPOLLIN | libc::EPOLLEXCLUSIVE) as u32;
-        if ep.ctl(libc::EPOLL_CTL_ADD, lfd, exclusive_ev, 0).is_err() && ep.ctl(libc::EPOLL_CTL_ADD, lfd, libc::EPOLLIN as u32, 0).is_err() {
+        if ep.add(lfd, EPOLLIN, 0).is_err() {
             return;
         }
         let mut conns: HashMap<u64, (C, bool)> = HashMap::with_capacity(64);
         let mut next_token = 1u64;
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        let mut events = [EpollEvent { events: 0, data: 0 }; 64];
 
         while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
             let Ok(n) = ep.wait(&mut events, 25) else { break };
             for ev in &events[..n] {
-                let tok = ev.u64;
+                let tok = ev.data;
                 if tok == 0 {
                     loop {
                         match listener.accept() {
@@ -962,13 +941,13 @@ mod linux_transport {
                                 let conn = make_conn(st);
                                 let cfd = conn.raw_fd();
                                 let want_w = conn.wants_write();
-                                let mut mask = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+                                let mut mask = EPOLLIN | EPOLLRDHUP;
                                 if want_w {
-                                    mask |= libc::EPOLLOUT as u32;
+                                    mask |= EPOLLOUT;
                                 }
                                 let id = next_token;
                                 next_token = next_token.wrapping_add(1).max(1);
-                                if ep.ctl(libc::EPOLL_CTL_ADD, cfd, mask, id).is_ok() {
+                                if ep.add(cfd, mask, id).is_ok() {
                                     conns.insert(id, (conn, want_w));
                                 }
                             }
@@ -984,13 +963,13 @@ mod linux_transport {
                 let mut dead_fd: Option<RawFd> = None;
                 if let Some((conn, prev_want_w)) = conns.get_mut(&tok) {
                     let ev_bits = ev.events;
-                    if (ev_bits & (libc::EPOLLERR | libc::EPOLLHUP) as u32) != 0 && (ev_bits & libc::EPOLLIN as u32) == 0 {
+                    if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
                         alive = false;
                     }
-                    if alive && (ev_bits & (libc::EPOLLIN | libc::EPOLLRDHUP) as u32) != 0 {
+                    if alive && (ev_bits & (EPOLLIN | EPOLLRDHUP)) != 0 {
                         alive = conn.on_readable();
                     }
-                    if alive && (ev_bits & libc::EPOLLOUT as u32) != 0 {
+                    if alive && (ev_bits & EPOLLOUT) != 0 {
                         alive = conn.on_writable();
                     }
                     if alive {
@@ -1009,17 +988,33 @@ mod linux_transport {
                     }
                     conns.remove(&tok);
                 } else if let Some((fd, want_w)) = update_mask {
-                    let mut mask = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+                    let mut mask = EPOLLIN | EPOLLRDHUP;
                     if want_w {
-                        mask |= libc::EPOLLOUT as u32;
+                        mask |= EPOLLOUT;
                     }
-                    if ep.ctl(libc::EPOLL_CTL_MOD, fd, mask, tok).is_err() {
+                    if ep.modify(fd, mask, tok).is_err() {
                         ep.del(fd);
                         conns.remove(&tok);
                     }
                 }
             }
         }
+    }
+
+    fn split_reuseport_listeners(listener: TcpListener, threads: usize) -> Vec<TcpListener> {
+        let mut out = Vec::with_capacity(threads);
+        let addr = listener.local_addr().ok();
+        out.push(listener);
+        for _ in 1..threads {
+            if let Some(a) = addr
+                && let Ok(l) = bind_reuseport_listener(a)
+            {
+                out.push(l);
+            } else if let Ok(l) = out[0].try_clone() {
+                out.push(l);
+            }
+        }
+        out
     }
 
     fn serve_epoll_multithreaded<C: EpollConn>(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, make_conn: impl Fn(TcpStream) -> C + Send + Sync + 'static) {
@@ -1029,14 +1024,13 @@ mod linux_transport {
             return;
         }
         let make_conn = Arc::new(make_conn);
-        let mut handles = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            let Ok(l) = listener.try_clone() else { continue };
+        let listeners = split_reuseport_listeners(listener, threads);
+        let mut handles = Vec::with_capacity(listeners.len());
+        for l in listeners {
             let mc = Arc::clone(&make_conn);
             let s = stop.as_ref().map(Arc::clone);
             handles.push(thread::spawn(move || run_epoll_worker(l, s, move |st| mc(st))));
         }
-        drop(listener);
         for h in handles {
             let _ = h.join();
         }
@@ -1050,108 +1044,331 @@ mod linux_transport {
         serve_epoll_multithreaded(listener, server_threads, stop, move |st| H2cEpollConn::new(st, get_body, err_msg));
     }
 
-    struct H1ProxyEpollConn {
+    struct ProxyClient {
         stream: TcpStream,
         rbuf: Vec<u8>,
+        filled: usize,
         wbuf: Vec<u8>,
         woff: usize,
         req: SpanReq,
-        up_addr: std::net::SocketAddr,
-        pool: Arc<std::sync::Mutex<Vec<TcpStream>>>,
-        up_rbuf: Vec<u8>,
-        up_body: Vec<u8>,
-        fwd_req: Vec<u8>,
+        peer_closed: bool,
+        want_w: bool,
+        pending_reqs: VecDeque<Vec<u8>>,
+        in_flight_up: Option<u64>,
     }
 
-    impl H1ProxyEpollConn {
-        fn new(stream: TcpStream, up_addr: std::net::SocketAddr, pool: Arc<std::sync::Mutex<Vec<TcpStream>>>) -> Self {
-            Self {
-                stream,
-                rbuf: Vec::with_capacity(4096),
-                wbuf: Vec::with_capacity(4096),
-                woff: 0,
-                req: SpanReq::default(),
-                up_addr,
-                pool,
-                up_rbuf: Vec::with_capacity(1024),
-                up_body: Vec::with_capacity(256),
-                fwd_req: Vec::with_capacity(256),
+    struct ProxyUpstream {
+        stream: TcpStream,
+        client_tok: u64,
+        wbuf: Vec<u8>,
+        woff: usize,
+        rbuf: Vec<u8>,
+        filled: usize,
+        resp: SpanResp,
+        want_w: bool,
+    }
+
+    fn parse_complete_upstream_body<'a>(buf: &'a [u8], resp: &mut SpanResp) -> Result<Option<(&'a [u8], usize)>, ()> {
+        match parse_response_secure_default(buf, resp) {
+            Ok(SecureResponseStatus::Complete(out)) => {
+                let cl = out.content_length.unwrap_or(0) as usize;
+                let total = out.consumed.saturating_add(cl);
+                if buf.len() < total {
+                    Ok(None)
+                } else {
+                    Ok(Some((&buf[out.consumed..total], total)))
+                }
             }
+            Ok(SecureResponseStatus::Partial) => Ok(None),
+            Err(_) => Err(()),
         }
     }
 
-    impl EpollConn for H1ProxyEpollConn {
-        fn raw_fd(&self) -> RawFd {
-            self.stream.as_raw_fd()
+    fn run_proxy_epoll_worker(listener: TcpListener, stop: Option<Arc<AtomicBool>>, up_addr: std::net::SocketAddr) {
+        if listener.set_nonblocking(true).is_err() {
+            return;
         }
-
-        fn wants_write(&self) -> bool {
-            self.woff < self.wbuf.len()
+        let Ok(ep) = Epoll::new() else { return };
+        if ep.add(listener.as_raw_fd(), EPOLLIN, 0).is_err() {
+            return;
         }
+        let mut clients: HashMap<u64, ProxyClient> = HashMap::with_capacity(64);
+        let mut upstreams: HashMap<u64, ProxyUpstream> = HashMap::with_capacity(64);
+        let mut idle_upstreams: Vec<TcpStream> = Vec::with_capacity(32);
+        let mut next_pair = 1u64;
+        let mut events = [EpollEvent { events: 0, data: 0 }; 64];
 
-        fn on_readable(&mut self) -> bool {
-            let mut tmp = [0u8; 4096];
-            let mut peer_closed = false;
-            loop {
-                match self.stream.read(&mut tmp) {
-                    Ok(0) => {
-                        peer_closed = true;
-                        break;
+        let start_next_upstream = |cli_tok: u64, cli: &mut ProxyClient, upstreams: &mut HashMap<u64, ProxyUpstream>, idle_upstreams: &mut Vec<TcpStream>, next_pair: &mut u64| -> bool {
+            if cli.in_flight_up.is_some() {
+                return true;
+            }
+            let Some(fwd_req) = cli.pending_reqs.pop_front() else {
+                return true;
+            };
+            let mut stream = match idle_upstreams.pop() {
+                Some(s) => s,
+                None => match TcpStream::connect(up_addr) {
+                    Ok(s) => {
+                        let _ = s.set_nodelay(true);
+                        if s.set_nonblocking(true).is_err() {
+                            return false;
+                        }
+                        s
                     }
-                    Ok(n) => self.rbuf.extend_from_slice(&tmp[..n]),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => return false,
+                },
+            };
+            let mut woff = 0usize;
+            let mut wbuf = fwd_req;
+            if !flush_nonblocking(&mut stream, &mut wbuf, &mut woff) {
+                // Reconnect once if a pooled idle upstream was closed by origin.
+                let Ok(fresh) = TcpStream::connect(up_addr) else { return false };
+                let _ = fresh.set_nodelay(true);
+                if fresh.set_nonblocking(true).is_err() {
+                    return false;
+                }
+                stream = fresh;
+                woff = 0;
+                if !flush_nonblocking(&mut stream, &mut wbuf, &mut woff) {
+                    return false;
                 }
             }
-            loop {
-                match parse_request_secure_default(&self.rbuf, &mut self.req) {
-                    Ok(SecureStatus::Complete(out)) => {
-                        let path = std::str::from_utf8(self.req.path_slice(&self.rbuf)).unwrap_or("/health");
-                        self.fwd_req.clear();
-                        let _ = write!(self.fwd_req, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
-                        self.rbuf.drain(..out.consumed);
-
-                        let mut up_stream = match self.pool.lock().ok().and_then(|mut g| g.pop()) {
-                            Some(s) => s,
-                            None => match super::connect_tcp_stream(self.up_addr, "h1-proxy-up") {
-                                Ok(s) => s,
-                                Err(_) => return false,
-                            },
-                        };
-                        let exchange_ok = up_stream.write_all(&self.fwd_req).is_ok() && super::read_http1_response_from(&mut up_stream, &mut self.up_rbuf, false, true, Some(&mut self.up_body)).is_ok();
-                        if !exchange_ok {
-                            let Ok(mut fresh) = super::connect_tcp_stream(self.up_addr, "h1-proxy-up") else { return false };
-                            if fresh.write_all(&self.fwd_req).is_err() || super::read_http1_response_from(&mut fresh, &mut self.up_rbuf, false, true, Some(&mut self.up_body)).is_err() {
-                                return false;
-                            }
-                            up_stream = fresh;
-                        }
-                        if let Ok(mut g) = self.pool.lock()
-                            && g.len() < 32
-                        {
-                            g.push(up_stream);
-                        }
-                        let _ = write!(self.wbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", self.up_body.len());
-                        self.wbuf.extend_from_slice(&self.up_body);
-                    }
-                    Ok(SecureStatus::Partial) => break,
-                    Err(_) => return false,
-                }
+            let want_w = woff < wbuf.len();
+            let up_tok = (*next_pair << 1) | 1;
+            *next_pair = next_pair.wrapping_add(1).max(1);
+            let mut mask = EPOLLIN | EPOLLRDHUP;
+            if want_w {
+                mask |= EPOLLOUT;
             }
-            if !flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff) {
+            if ep.add(stream.as_raw_fd(), mask, up_tok).is_err() {
                 return false;
             }
-            !peer_closed || self.wants_write()
-        }
+            cli.in_flight_up = Some(up_tok);
+            upstreams.insert(up_tok, ProxyUpstream { stream, client_tok: cli_tok, wbuf, woff, rbuf: vec![0u8; 2048], filled: 0, resp: SpanResp::default(), want_w });
+            true
+        };
 
-        fn on_writable(&mut self) -> bool {
-            flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff)
+        while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
+            let Ok(n) = ep.wait(&mut events, 25) else { break };
+            for ev in &events[..n] {
+                let tok = ev.data;
+                if tok == 0 {
+                    loop {
+                        match listener.accept() {
+                            Ok((st, _)) => {
+                                if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+                                    break;
+                                }
+                                let _ = st.set_nodelay(true);
+                                if st.set_nonblocking(true).is_err() {
+                                    continue;
+                                }
+                                let cli_tok = next_pair << 1;
+                                next_pair = next_pair.wrapping_add(1).max(1);
+                                if ep.add(st.as_raw_fd(), EPOLLIN | EPOLLRDHUP, cli_tok).is_ok() {
+                                    clients.insert(
+                                        cli_tok,
+                                        ProxyClient {
+                                            stream: st,
+                                            rbuf: vec![0u8; 4096],
+                                            filled: 0,
+                                            wbuf: Vec::with_capacity(4096),
+                                            woff: 0,
+                                            req: SpanReq::default(),
+                                            peer_closed: false,
+                                            want_w: false,
+                                            pending_reqs: VecDeque::with_capacity(4),
+                                            in_flight_up: None,
+                                        },
+                                    );
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => return,
+                        }
+                    }
+                    continue;
+                }
+
+                let ev_bits = ev.events;
+                if (tok & 1) == 0 {
+                    // Client socket event.
+                    let mut alive = true;
+                    if let Some(cli) = clients.get_mut(&tok) {
+                        if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
+                            alive = false;
+                        }
+                        if alive && (ev_bits & (EPOLLIN | EPOLLRDHUP)) != 0 {
+                            let (ok, closed) = read_into_buf(&mut cli.stream, &mut cli.rbuf, &mut cli.filled);
+                            if !ok {
+                                alive = false;
+                            } else {
+                                cli.peer_closed |= closed;
+                                let mut pos = 0usize;
+                                while pos < cli.filled {
+                                    match parse_request_secure_default(&cli.rbuf[pos..cli.filled], &mut cli.req) {
+                                        Ok(SecureStatus::Complete(out)) => {
+                                            let path = std::str::from_utf8(cli.req.path_slice(&cli.rbuf[pos..cli.filled])).unwrap_or("/health");
+                                            let mut fwd = Vec::with_capacity(128 + path.len());
+                                            let _ = write!(fwd, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
+                                            cli.pending_reqs.push_back(fwd);
+                                            pos += out.consumed;
+                                        }
+                                        Ok(SecureStatus::Partial) => break,
+                                        Err(_) => {
+                                            alive = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                consume_buf(&mut cli.rbuf, &mut cli.filled, pos);
+                                if alive && !start_next_upstream(tok, cli, &mut upstreams, &mut idle_upstreams, &mut next_pair) {
+                                    alive = false;
+                                }
+                            }
+                        }
+                        if alive && (ev_bits & EPOLLOUT) != 0 && !flush_nonblocking(&mut cli.stream, &mut cli.wbuf, &mut cli.woff) {
+                            alive = false;
+                        }
+                        if alive {
+                            let want_w = cli.woff < cli.wbuf.len();
+                            if cli.peer_closed && !want_w && cli.in_flight_up.is_none() && cli.pending_reqs.is_empty() {
+                                alive = false;
+                            } else if want_w != cli.want_w {
+                                cli.want_w = want_w;
+                                let mut mask = EPOLLIN | EPOLLRDHUP;
+                                if want_w {
+                                    mask |= EPOLLOUT;
+                                }
+                                if ep.modify(cli.stream.as_raw_fd(), mask, tok).is_err() {
+                                    alive = false;
+                                }
+                            }
+                        }
+                    }
+                    if !alive && let Some(cli) = clients.remove(&tok) {
+                        ep.del(cli.stream.as_raw_fd());
+                        if let Some(up_tok) = cli.in_flight_up
+                            && let Some(up) = upstreams.remove(&up_tok)
+                        {
+                            ep.del(up.stream.as_raw_fd());
+                        }
+                    }
+                } else {
+                    // Upstream socket event.
+                    let mut up_done: Option<(u64, Option<Vec<u8>>)> = None;
+                    let mut up_alive = true;
+                    if let Some(up) = upstreams.get_mut(&tok) {
+                        if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
+                            up_alive = false;
+                        }
+                        if up_alive && (ev_bits & EPOLLOUT) != 0 && !flush_nonblocking(&mut up.stream, &mut up.wbuf, &mut up.woff) {
+                            up_alive = false;
+                        }
+                        if up_alive && (ev_bits & (EPOLLIN | EPOLLRDHUP)) != 0 {
+                            let (ok, closed) = read_into_buf(&mut up.stream, &mut up.rbuf, &mut up.filled);
+                            if !ok {
+                                up_alive = false;
+                            } else {
+                                match parse_complete_upstream_body(&up.rbuf[..up.filled], &mut up.resp) {
+                                    Ok(Some((body, _))) => {
+                                        up_done = Some((up.client_tok, Some(body.to_vec())));
+                                    }
+                                    Ok(None) if closed => {
+                                        up_alive = false;
+                                    }
+                                    Ok(None) => {}
+                                    Err(()) => {
+                                        up_alive = false;
+                                    }
+                                }
+                            }
+                        }
+                        if up_alive && up_done.is_none() {
+                            let want_w = up.woff < up.wbuf.len();
+                            if want_w != up.want_w {
+                                up.want_w = want_w;
+                                let mut mask = EPOLLIN | EPOLLRDHUP;
+                                if want_w {
+                                    mask |= EPOLLOUT;
+                                }
+                                if ep.modify(up.stream.as_raw_fd(), mask, tok).is_err() {
+                                    up_alive = false;
+                                }
+                            }
+                        }
+                        if !up_alive && up_done.is_none() {
+                            up_done = Some((up.client_tok, None));
+                        }
+                    }
+                    if let Some((cli_tok, body_opt)) = up_done
+                        && let Some(up) = upstreams.remove(&tok)
+                    {
+                        ep.del(up.stream.as_raw_fd());
+                        if let Some(body) = body_opt {
+                            if idle_upstreams.len() < 32 {
+                                idle_upstreams.push(up.stream);
+                            }
+                            let mut cli_alive = true;
+                            if let Some(cli) = clients.get_mut(&cli_tok) {
+                                cli.in_flight_up = None;
+                                let _ = write!(cli.wbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len());
+                                cli.wbuf.extend_from_slice(&body);
+                                if !flush_nonblocking(&mut cli.stream, &mut cli.wbuf, &mut cli.woff) {
+                                    cli_alive = false;
+                                }
+                                if cli_alive && !start_next_upstream(cli_tok, cli, &mut upstreams, &mut idle_upstreams, &mut next_pair) {
+                                    cli_alive = false;
+                                }
+                                if cli_alive {
+                                    let want_w = cli.woff < cli.wbuf.len();
+                                    if cli.peer_closed && !want_w && cli.in_flight_up.is_none() && cli.pending_reqs.is_empty() {
+                                        cli_alive = false;
+                                    } else if want_w != cli.want_w {
+                                        cli.want_w = want_w;
+                                        let mut mask = EPOLLIN | EPOLLRDHUP;
+                                        if want_w {
+                                            mask |= EPOLLOUT;
+                                        }
+                                        if ep.modify(cli.stream.as_raw_fd(), mask, cli_tok).is_err() {
+                                            cli_alive = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if !cli_alive && let Some(cli) = clients.remove(&cli_tok) {
+                                ep.del(cli.stream.as_raw_fd());
+                                if let Some(u2) = cli.in_flight_up
+                                    && let Some(up2) = upstreams.remove(&u2)
+                                {
+                                    ep.del(up2.stream.as_raw_fd());
+                                }
+                            }
+                        } else if let Some(cli) = clients.remove(&cli_tok) {
+                            ep.del(cli.stream.as_raw_fd());
+                        }
+                    }
+                }
+            }
         }
     }
 
-    pub fn serve_h1_proxy_epoll_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, up_addr: std::net::SocketAddr, pool: Arc<std::sync::Mutex<Vec<TcpStream>>>) {
-        serve_epoll_multithreaded(listener, server_threads, stop, move |st| H1ProxyEpollConn::new(st, up_addr, Arc::clone(&pool)));
+    pub fn serve_h1_proxy_epoll_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, up_addr: std::net::SocketAddr) {
+        let threads = server_threads.max(1);
+        if threads == 1 {
+            run_proxy_epoll_worker(listener, stop, up_addr);
+            return;
+        }
+        let listeners = split_reuseport_listeners(listener, threads);
+        let mut handles = Vec::with_capacity(listeners.len());
+        for l in listeners {
+            let s = stop.as_ref().map(Arc::clone);
+            handles.push(thread::spawn(move || run_proxy_epoll_worker(l, s, up_addr)));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
     }
 }
 
@@ -1168,15 +1385,19 @@ fn serve_h1_loop(listener: TcpListener, server_threads: usize, transport: TcpTra
 }
 
 fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
-    let Ok(up_listener) = TcpListener::bind("127.0.0.1:0") else { return };
+    const UPSTREAM_RESP: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 79\r\nConnection: keep-alive\r\n\r\n{\"status\":\"ok\",\"service\":\"upstream-origin\",\"proxy\":\"marbhttp\",\"items\":[1,2,3,4]}";
+    let Ok(up_listener) = bind_tcp_listener_for_bench() else { return };
     let Ok(up_addr) = up_listener.local_addr() else { return };
     let up_stop = stop.as_ref().map(Arc::clone);
+    let up_threads = server_threads.max(1);
     let up_handle = thread::spawn(move || {
-        const UPSTREAM_BODY: &[u8] = br#"{"status":"ok","service":"upstream-origin","proxy":"marbhttp","items":[1,2,3,4]}"#;
-        let mut resp_bytes = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", UPSTREAM_BODY.len()).into_bytes();
-        resp_bytes.extend_from_slice(UPSTREAM_BODY);
-        let resp_bytes: Arc<[u8]> = Arc::from(resp_bytes);
-        serve_tcp_loop(up_listener, up_stop, move |st| serve_h1_static_conn(st, &resp_bytes));
+        #[cfg(target_os = "linux")]
+        if transport.use_epoll() {
+            linux_transport::serve_h1_epoll_loop(up_listener, up_threads, up_stop, UPSTREAM_RESP);
+            return;
+        }
+        serve_tcp_multithreaded(up_listener, up_threads, up_stop, |st| serve_h1_static_conn(st, UPSTREAM_RESP));
     });
 
     let pool: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::with_capacity(32)));
@@ -1241,7 +1462,7 @@ fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, transport: 
     };
     #[cfg(target_os = "linux")]
     if transport.use_epoll() {
-        linux_transport::serve_h1_proxy_epoll_loop(listener, server_threads, stop.clone(), up_addr, Arc::clone(&pool));
+        linux_transport::serve_h1_proxy_epoll_loop(listener, server_threads, stop.clone(), up_addr);
     } else {
         run_blocking(listener);
     }
@@ -1392,7 +1613,7 @@ fn run_serve_mode(mode: &str, server_threads: usize, transport: TcpTransport, ud
     let _ = udp_offload;
     match mode {
         "h1" | "h1-proxy" | "h2c" => {
-            let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return ExitCode::FAILURE };
+            let Ok(listener) = bind_tcp_listener_for_bench() else { return ExitCode::FAILURE };
             let Ok(addr) = listener.local_addr() else { return ExitCode::FAILURE };
             announce_ready(addr);
             match mode {
@@ -1540,21 +1761,20 @@ fn h2_drain_responses(
     if completed > 0 && deadline.is_none() {
         return Ok(completed);
     }
+    if deadline.is_none() {
+        let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
+    }
     loop {
         if in_flight.is_empty() {
             return Ok(completed);
         }
-        let timeout = match deadline {
-            Some(dl) => {
-                let rem = dl.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Ok(completed);
-                }
-                rem
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Ok(completed);
             }
-            None => Duration::from_secs(5),
-        };
-        let _ = st.set_read_timeout(Some(timeout));
+            let _ = st.set_read_timeout(Some(rem));
+        }
         match st.read(&mut tmp) {
             Ok(0) => return Err("h2 server closed connection unexpectedly".into()),
             Ok(n) => {
@@ -1920,15 +2140,20 @@ mod h3_quic_tls {
     async fn run_one_h3_stream(client: QuinnH3Connection, t0: Instant) -> Result<u64, String> {
         let mut s = client.open_request_stream().await.map_err(|e| format!("h3 open stream: {e:?}"))?;
         s.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], true).await.map_err(|e| format!("h3 send req: {e:?}"))?;
-        let mut got_2xx = false;
-        let mut got_body = false;
-        while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), s.recv_frame()).await.map_err(|_| "h3 recv timeout".to_string())?.map_err(|e| format!("h3 recv: {e:?}"))? {
-            match frame {
-                QuinnH3StreamFrame::ResponseHeaders(resp) => got_2xx = (200..300).contains(&resp.status),
-                QuinnH3StreamFrame::Data { data, .. } if !data.is_empty() => got_body = true,
-                _ => {}
+        let (got_2xx, got_body) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut got_2xx = false;
+            let mut got_body = false;
+            while let Some(frame) = s.recv_frame().await.map_err(|e| format!("h3 recv: {e:?}"))? {
+                match frame {
+                    QuinnH3StreamFrame::ResponseHeaders(resp) => got_2xx = (200..300).contains(&resp.status),
+                    QuinnH3StreamFrame::Data { data, .. } if !data.is_empty() => got_body = true,
+                    _ => {}
+                }
             }
-        }
+            Ok::<(bool, bool), String>((got_2xx, got_body))
+        })
+        .await
+        .map_err(|_| "h3 recv timeout".to_string())??;
         if !got_2xx || !got_body {
             return Err(format!("h3 invalid response: status_2xx={got_2xx} body={got_body}"));
         }

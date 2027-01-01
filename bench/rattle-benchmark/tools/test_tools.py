@@ -362,6 +362,32 @@ class TestRattleBenchmarkTools(unittest.TestCase):
                 bench.start("httpbin_mh")
             mock_stop.assert_called_once_with(fake_proc)
 
+    def test_judge_send_preserves_single_100_continue_response(self):
+        import socket
+        import threading
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def serve_once():
+            conn, _ = srv.accept()
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 100 Continue\r\nX-Content-Type-Options: nosniff\r\n\r\n")
+            conn.close()
+            srv.close()
+
+        t = threading.Thread(target=serve_once, daemon=True)
+        t.start()
+        item = {"id": 319, "family": "status", "method": "GET", "path": "/status/100", "headers": [["Host", "httpbin.test"]], "body": ""}
+        resp = judge.send(f"http://127.0.0.1:{port}", item, timeout=5)
+        t.join(timeout=5)
+        self.assertEqual(resp["status"], 100)
+        self.assertNotIn("error", resp)
+        self.assertEqual(resp["body"], b"")
+        self.assertIn(("X-Content-Type-Options", "nosniff"), resp["headers"])
+
 
 if __name__ == "__main__":
     unittest.main()

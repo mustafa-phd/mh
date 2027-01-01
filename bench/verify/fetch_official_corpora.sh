@@ -14,13 +14,13 @@ usage() {
     cat <<'EOF'
 Usage: bench/verify/fetch_official_corpora.sh [OPTIONS]
 
-Idempotently downloads all 23 pinned official upstream HTTP/HPACK/QPACK/Structured-Field/
+Idempotently downloads all 26 pinned official upstream HTTP/HPACK/QPACK/Structured-Field/
 URL/Smuggling/Cookie/CORS/Cache/Fetch/MIME-Sniffing/Range/CSP/Referrer/Trace-Context/
-Browser-Security/Server-Timing test corpora into a private user-owned local cache directory
-(default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora) without ever
-dirtying the git working tree.
+Browser-Security/Server-Timing/OHTTP/QUIC-CVN/Proxy-Status test corpora into a private
+user-owned local cache directory (default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora)
+without ever dirtying the git working tree.
 
-Fetched corpora (23 suites, all pinned to verified commit SHAs / SHA-256 digests):
+Fetched corpora (26 suites, all pinned to verified commit SHAs / SHA-256 digests):
   1. http2jp/hpack-test-case       (RFC 7541 HPACK wire test vectors)
   2. httpwg/structured-field-tests (RFC 9651 / RFC 9218 Priority structured fields)
   3. WPT urltestdata.json          (WHATWG / RFC 3986 URI/URL edge cases)
@@ -44,6 +44,9 @@ Fetched corpora (23 suites, all pinned to verified commit SHAs / SHA-256 digests
  21. WPT fetch/metadata/           (W3C Fetch Metadata Sec-Fetch-* fixtures, via wpt-fetch-metadata)
  22. WPT permissions-policy/       (W3C Permissions-Policy header fixtures, via wpt-permissions-policy)
  23. WPT server-timing/            (W3C Server-Timing & Timing-Allow-Origin fixtures, via wpt-server-timing)
+ 24. IETF RFC 9458 (OHTTP)         (RFC 9458 Appendix A Oblivious HTTP wire vectors, via rfc9458-ohttp)
+ 25. IETF RFC 9368 (QUIC CVN)      (RFC 9368 QUIC Compatible Version Negotiation spec vectors, via rfc9368-quic-cvn)
+ 26. IETF RFC 9209 (Proxy-Status)  (RFC 9209 Proxy-Status header example vectors, via rfc9209-proxy-status)
 
 Note: Built-in offline vectors for RFC 9111 Cache, WPT Cookie/CORS, RFC 9421
 HTTP Message Signatures, and RFC 9530 Digest always run inside rfc_conformance
@@ -462,6 +465,18 @@ main() {
         "https://github.com/web-platform-tests/wpt.git" \
         "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
         "server-timing/"
+    fetch_file "rfc9458-ohttp" \
+        "https://www.rfc-editor.org/rfc/rfc9458.txt" \
+        "rfc9458-ohttp/rfc9458.txt" \
+        "55f13cb7b3501e29f9edbbbbd9c8a3e13b84799d609d0e01443f543effa99350"
+    fetch_file "rfc9368-quic-cvn" \
+        "https://www.rfc-editor.org/rfc/rfc9368.txt" \
+        "rfc9368-quic-cvn/rfc9368.txt" \
+        "b0d89b1a5d4c5b7dbc35b7e630c57dbe327f518354cf65e99df439dd5c34122a"
+    fetch_file "rfc9209-proxy-status" \
+        "https://www.rfc-editor.org/rfc/rfc9209.txt" \
+        "rfc9209-proxy-status/rfc9209.txt" \
+        "f8fad90cdc25954dd7419bd8b5f67620252706dade2f5e08a63f4083406f9da1"
 
     printf '[corpora] Summary: dir=%s fetched=%d cached=%d failed=%d\n' "$CORPORA_DIR" "$FETCHED" "$CACHED" "$FAILED"
     printf '[corpora] Run with: cargo run --release -p bench --bin rfc_conformance -- --corpora-dir %s\n' "$CORPORA_DIR"

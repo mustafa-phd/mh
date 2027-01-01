@@ -24,8 +24,53 @@ use super::parity::{
 };
 use super::{cached_http_date, compress_brotli, compress_gzip, compress_zlib, compress_zstd, return_large_buf, take_large_buf, ConnState, RespBody, MAX_IDLE_BUF_CAP};
 
+const HEADER_NONE_IDX: u8 = u8::MAX;
+const HEADER_TABLE_MASK: usize = 127;
+
+#[derive(Clone, Copy)]
+struct HeaderEntry {
+    name_start: u32,
+    name_end: u32,
+    first_val: u8,
+    last_val: u8,
+}
+
+#[derive(Clone, Copy)]
+struct ValNode {
+    start: u32,
+    end: u32,
+    next: u8,
+}
+
+struct HeaderEchoScratch {
+    names: Vec<u8>,
+    entries: Vec<HeaderEntry>,
+    val_nodes: Vec<ValNode>,
+    table: [u8; 128],
+    used_slots: Vec<u8>,
+    order: Vec<u8>,
+}
+
+impl HeaderEchoScratch {
+    const fn new() -> Self {
+        Self { names: Vec::new(), entries: Vec::new(), val_nodes: Vec::new(), table: [HEADER_NONE_IDX; 128], used_slots: Vec::new(), order: Vec::new() }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.names.clear();
+        self.entries.clear();
+        self.val_nodes.clear();
+        self.order.clear();
+        for &slot in &self.used_slots {
+            self.table[slot as usize] = HEADER_NONE_IDX;
+        }
+        self.used_slots.clear();
+    }
+}
+
 thread_local! {
-    static HEADER_NAME_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static HEADER_ECHO_SCRATCH: RefCell<HeaderEchoScratch> = const { RefCell::new(HeaderEchoScratch::new()) };
 }
 
 /// Non-blocking action returned by [`dispatch`] for the event loop to execute.
@@ -2046,36 +2091,14 @@ fn decode_latin1(bytes: &[u8]) -> String {
 /// (joining duplicates with `","`), filtering `ENV_HEADERS` unless `show_env` is present, and
 /// streaming directly to `out` with zero per-header heap allocations.
 fn write_collected_headers_json(out: &mut Vec<u8>, req: &RequestN<64>, raw: &[u8], query: &str, sort: bool, depth: Option<usize>) {
-    const NONE_IDX: u8 = u8::MAX;
-    const TABLE_MASK: usize = 127;
-
-    #[derive(Clone, Copy)]
-    struct HeaderEntry {
-        name_start: u32,
-        name_end: u32,
-        first_val: u8,
-        last_val: u8,
-    }
-
-    #[derive(Clone, Copy)]
-    struct ValNode {
-        start: u32,
-        end: u32,
-        next: u8,
-    }
-
     let show_env = has_query_key(query, "show_env");
-    let mut entries = [HeaderEntry { name_start: 0, name_end: 0, first_val: NONE_IDX, last_val: NONE_IDX }; 64];
-    let mut val_nodes = [ValNode { start: 0, end: 0, next: NONE_IDX }; 64];
-    let mut table = [NONE_IDX; 128];
-    let mut unique_len = 0usize;
-    let mut val_len = 0usize;
 
-    HEADER_NAME_SCRATCH.with(|cell| {
-        let mut names = cell.borrow_mut();
-        names.clear();
+    HEADER_ECHO_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.reset();
+        let HeaderEchoScratch { names, entries, val_nodes, table, used_slots, order } = &mut *sc;
         for h in req.headers_slice() {
-            if unique_len >= 64 || val_len >= 64 {
+            if entries.len() >= 64 || val_nodes.len() >= 64 {
                 break;
             }
             let Some(name_b) = h.name.get(raw) else {
@@ -2098,18 +2121,17 @@ fn write_collected_headers_json(out: &mut Vec<u8>, req: &RequestN<64>, raw: &[u8
 
             let val_start = h.value.off;
             let val_end = h.value.off + h.value.len;
-            let node_idx = val_len as u8;
-            val_nodes[val_len] = ValNode { start: val_start, end: val_end, next: NONE_IDX };
-            val_len += 1;
+            let node_idx = val_nodes.len() as u8;
+            val_nodes.push(ValNode { start: val_start, end: val_end, next: HEADER_NONE_IDX });
 
-            let mut slot = (hash as usize) & TABLE_MASK;
+            let mut slot = (hash as usize) & HEADER_TABLE_MASK;
             loop {
                 let cur = table[slot];
-                if cur == NONE_IDX {
-                    let entry_idx = unique_len as u8;
-                    entries[unique_len] = HeaderEntry { name_start: name_start as u32, name_end: name_end as u32, first_val: node_idx, last_val: node_idx };
+                if cur == HEADER_NONE_IDX {
+                    let entry_idx = entries.len() as u8;
+                    entries.push(HeaderEntry { name_start: name_start as u32, name_end: name_end as u32, first_val: node_idx, last_val: node_idx });
                     table[slot] = entry_idx;
-                    unique_len += 1;
+                    used_slots.push(slot as u8);
                     break;
                 }
                 let e = &mut entries[cur as usize];
@@ -2119,21 +2141,20 @@ fn write_collected_headers_json(out: &mut Vec<u8>, req: &RequestN<64>, raw: &[u8
                     e.last_val = node_idx;
                     break;
                 }
-                slot = (slot + 1) & TABLE_MASK;
+                slot = (slot + 1) & HEADER_TABLE_MASK;
             }
         }
 
-        if unique_len == 0 {
+        if entries.is_empty() {
             out.extend_from_slice(b"{}");
             return;
         }
 
-        let mut order = [0u8; 64];
-        for (i, slot) in order[..unique_len].iter_mut().enumerate() {
-            *slot = i as u8;
+        for i in 0..entries.len() {
+            order.push(i as u8);
         }
         if sort {
-            order[..unique_len].sort_by(|&a, &b| {
+            order.sort_by(|&a, &b| {
                 let ea = entries[a as usize];
                 let eb = entries[b as usize];
                 names[ea.name_start as usize..ea.name_end as usize].cmp(&names[eb.name_start as usize..eb.name_end as usize])
@@ -2142,14 +2163,14 @@ fn write_collected_headers_json(out: &mut Vec<u8>, req: &RequestN<64>, raw: &[u8
 
         let inner = depth.map(|d| d + 1);
         out.push(b'{');
-        for (idx, &entry_idx) in order[..unique_len].iter().enumerate() {
+        for (idx, &entry_idx) in order.iter().enumerate() {
             write_entry_sep(out, idx, inner);
             let e = entries[entry_idx as usize];
             write_json_latin1_bytes(out, &names[e.name_start as usize..e.name_end as usize]);
             out.extend_from_slice(b": \"");
             let mut node_idx = e.first_val;
             let mut first = true;
-            while node_idx != NONE_IDX {
+            while node_idx != HEADER_NONE_IDX {
                 if !first {
                     out.push(b',');
                 }
@@ -2408,16 +2429,20 @@ fn parse_multipart_body(body: &[u8], boundary: &[u8], form: &mut Vec<(String, Ve
     files.sort_by(|a, b| a.0.cmp(&b.0));
 }
 
-/// Encodes `src` into standard Base64 using `marbhttp_header_secure::base64`.
+/// Encodes `src` directly into `out` as standard Base64 using `marbhttp_header_secure::base64`
+/// with zero intermediate heap allocation or extra copy.
 fn encode_base64_into(src: &[u8], out: &mut String) {
     if src.is_empty() {
         return;
     }
-    let mut buf = vec![0u8; src.len().div_ceil(3) * 4];
-    let n = mh_base64::encode_standard(src, &mut buf);
-    if let Ok(s) = std::str::from_utf8(&buf[..n]) {
-        out.push_str(s);
-    }
+    let enc_len = src.len().div_ceil(3) * 4;
+    // SAFETY: `mh_base64::encode_standard` writes strictly ASCII Base64 bytes (`A-Za-z0-9+/=`),
+    // preserving `String`'s UTF-8 invariant after truncating to `start + n`.
+    let buf = unsafe { out.as_mut_vec() };
+    let start = buf.len();
+    buf.resize(start + enc_len, 0);
+    let n = mh_base64::encode_standard(src, &mut buf[start..]);
+    buf.truncate(start + n);
 }
 
 /// Decodes URL-safe Base64 matching Python's `base64.urlsafe_b64decode`:

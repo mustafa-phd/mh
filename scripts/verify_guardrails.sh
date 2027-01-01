@@ -1071,52 +1071,171 @@ if aarch64_cfg_blocks_checked == 0:
 rattle_domain_specs = [
     (
         "zstd_brotli_deflate",
-        ["marbhttp-body/src/zstd.rs", "marbhttp-body/src/brotli.rs", "marbhttp-body/src/codec.rs", "marbhttp-body/src/lib.rs"],
+        [
+            "marbhttp-body/src/zstd.rs",
+            "marbhttp-body/src/brotli.rs",
+            "marbhttp-body/src/codec.rs",
+            "marbhttp-body/src/lib.rs",
+            "marbhttp-body/src/transcode.rs",
+            "marbhttp-header-secure/src/compression_dict.rs",
+            "marbhttp-header-secure/src/codec.rs",
+        ],
         ["body_codecs_lz77_contracts", "body_decompression_contracts"],
-        1344,
-        14,
+        2900,
+        50,
     ),
     (
         "uri_range",
-        ["marbhttp-header-secure/src/uri.rs", "marbhttp-header-secure/src/range.rs", "marbhttp-header-secure/src/origin.rs", "marbhttp-header-secure/src/redirect.rs", "marbhttp-header-secure/src/link.rs"],
+        [
+            "marbhttp-header-secure/src/uri.rs",
+            "marbhttp-header-secure/src/range.rs",
+            "marbhttp-header-secure/src/origin.rs",
+            "marbhttp-header-secure/src/redirect.rs",
+            "marbhttp-header-secure/src/link.rs",
+            "marbhttp-header/src/simd/uri_range.rs",
+        ],
         ["uri_range_contracts"],
-        399,
-        6,
+        1300,
+        24,
     ),
     (
         "qpack_hpack_huffman",
-        ["marbhttp-h3/src/qpack.rs", "marbhttp-h3/src/qpack_enc.rs", "marbhttp-h2/src/hpack/decode.rs", "marbhttp-h2/src/hpack/encode.rs", "marbhttp-h2/src/hpack/table.rs", "marbhttp-header-secure/src/huffman.rs"],
+        [
+            "marbhttp-h3/src/qpack.rs",
+            "marbhttp-h3/src/qpack_enc.rs",
+            "marbhttp-h2/src/hpack/mod.rs",
+            "marbhttp-h2/src/hpack/decode.rs",
+            "marbhttp-h2/src/hpack/encode.rs",
+            "marbhttp-h2/src/hpack/table.rs",
+            "marbhttp-header-secure/src/huffman.rs",
+        ],
         ["header_compression_contracts"],
-        1494,
-        22,
+        2350,
+        40,
     ),
     (
         "quic_h3",
-        ["marbhttp-h3/src/quic.rs", "marbhttp-h3/src/conn.rs", "marbhttp-h3/src/lib.rs", "marbhttp-h3/src/masque.rs", "marbhttp-h3/src/webtransport.rs"],
+        [
+            "marbhttp-h3/src/quic.rs",
+            "marbhttp-h3/src/conn.rs",
+            "marbhttp-h3/src/conn_state.rs",
+            "marbhttp-h3/src/lib.rs",
+            "marbhttp-h3/src/masque.rs",
+            "marbhttp-h3/src/qlog.rs",
+            "marbhttp-h3/src/quinn_async.rs",
+            "marbhttp-h3/src/transport.rs",
+            "marbhttp-h3/src/webtransport.rs",
+            "marbhttp-header-secure/src/altsvc.rs",
+            "marbhttp-header-secure/src/early_data.rs",
+            "marbhttp-header-secure/src/masque_ip.rs",
+            "marbhttp-header-secure/src/ohttp.rs",
+            "marbhttp-header-secure/src/webtransport.rs",
+        ],
         ["h3_transport_quic_contracts", "http3_quic_contracts"],
-        1763,
-        19,
+        1950,
+        23,
     ),
     (
         "multipart",
-        ["marbhttp-body/src/multipart.rs", "marbhttp-body-secure/src/multipart.rs", "marbhttp-header-secure/src/content_disposition.rs"],
+        [
+            "marbhttp-body/src/multipart.rs",
+            "marbhttp-body-secure/src/multipart.rs",
+            "marbhttp-body/src/form.rs",
+            "marbhttp-body-secure/src/form.rs",
+            "marbhttp-header-secure/src/content_disposition.rs",
+        ],
         ["multipart_contracts"],
-        1059,
-        17,
+        1180,
+        20,
     ),
     (
         "cookie_auth_http_sig",
-        ["marbhttp-header-secure/src/cookie.rs", "marbhttp-header-secure/src/auth.rs", "marbhttp-header-secure/src/binary_http.rs", "marbhttp-header-secure/src/arena.rs"],
+        [
+            "marbhttp-header-secure/src/cookie.rs",
+            "marbhttp-header-secure/src/auth.rs",
+            "marbhttp-header-secure/src/binary_http.rs",
+            "marbhttp-header-secure/src/arena.rs",
+            "marbhttp-header-secure/src/base64.rs",
+            "marbhttp-header-secure/src/browser_sec.rs",
+            "marbhttp-header-secure/src/client_cert.rs",
+            "marbhttp-header-secure/src/cors.rs",
+            "marbhttp-header-secure/src/csp.rs",
+            "marbhttp-header-secure/src/hsts.rs",
+            "marbhttp-header-secure/src/http_sig.rs",
+            "marbhttp-header-secure/src/sig_crypto.rs",
+        ],
         ["cookie_binary_http_arena_contracts", "header_secure_auth_sig_contracts"],
-        2395,
-        39,
+        2600,
+        41,
     ),
     (
         "chunked_http1_http2",
-        ["marbhttp-header/src/lib.rs", "marbhttp-header/src/simd.rs", "marbhttp-header-secure/src/head.rs", "marbhttp-header-secure/src/validate.rs", "marbhttp-h2/src/frame.rs", "marbhttp-h2/src/conn/inbound.rs", "marbhttp-h2/src/conn/outbound.rs", "marbhttp-body/src/ndjson.rs", "marbhttp-body/src/sse.rs", "marbhttp-body/src/digest.rs"],
+        [
+            "marbhttp-header/src/lib.rs",
+            "marbhttp-header/src/cache.rs",
+            "marbhttp-header/src/kani_proofs.rs",
+            "marbhttp-header/src/lazy.rs",
+            "marbhttp-header/src/media.rs",
+            "marbhttp-header/src/scalar.rs",
+            "marbhttp-header/src/simd.rs",
+            "marbhttp-header/src/simd/avx2.rs",
+            "marbhttp-header/src/simd/avx512.rs",
+            "marbhttp-header/src/simd/dispatch.rs",
+            "marbhttp-header/src/simd/lazy_scan.rs",
+            "marbhttp-header/src/simd/neon.rs",
+            "marbhttp-header/src/simd/sse.rs",
+            "marbhttp-header/src/span.rs",
+            "marbhttp-header-secure/src/lib.rs",
+            "marbhttp-header-secure/src/baggage.rs",
+            "marbhttp-header-secure/src/cache.rs",
+            "marbhttp-header-secure/src/cdn_cache.rs",
+            "marbhttp-header-secure/src/cond.rs",
+            "marbhttp-header-secure/src/digest.rs",
+            "marbhttp-header-secure/src/extensions.rs",
+            "marbhttp-header-secure/src/forwarded.rs",
+            "marbhttp-header-secure/src/head.rs",
+            "marbhttp-header-secure/src/header_map.rs",
+            "marbhttp-header-secure/src/http1_encode.rs",
+            "marbhttp-header-secure/src/known_header.rs",
+            "marbhttp-header-secure/src/media.rs",
+            "marbhttp-header-secure/src/pool.rs",
+            "marbhttp-header-secure/src/priority.rs",
+            "marbhttp-header-secure/src/proto_shared.rs",
+            "marbhttp-header-secure/src/proxy_status.rs",
+            "marbhttp-header-secure/src/server_timing.rs",
+            "marbhttp-header-secure/src/sink.rs",
+            "marbhttp-header-secure/src/trace_context.rs",
+            "marbhttp-header-secure/src/trailer_allowlist.rs",
+            "marbhttp-header-secure/src/transcode.rs",
+            "marbhttp-header-secure/src/typed.rs",
+            "marbhttp-header-secure/src/types.rs",
+            "marbhttp-header-secure/src/validate.rs",
+            "marbhttp-header-secure/src/websocket.rs",
+            "marbhttp-h2/src/lib.rs",
+            "marbhttp-h2/src/frame.rs",
+            "marbhttp-h2/src/h2c.rs",
+            "marbhttp-h2/src/lifecycle.rs",
+            "marbhttp-h2/src/outbound.rs",
+            "marbhttp-h2/src/sched.rs",
+            "marbhttp-h2/src/tokio_async.rs",
+            "marbhttp-h2/src/webtransport.rs",
+            "marbhttp-h2/src/conn/mod.rs",
+            "marbhttp-h2/src/conn/inbound.rs",
+            "marbhttp-h2/src/conn/outbound.rs",
+            "marbhttp-h2/src/conn/settings.rs",
+            "marbhttp-body/src/body.rs",
+            "marbhttp-body/src/digest.rs",
+            "marbhttp-body/src/io.rs",
+            "marbhttp-body/src/ndjson.rs",
+            "marbhttp-body/src/sse.rs",
+            "marbhttp-body-secure/src/lib.rs",
+            "marbhttp-body-secure/src/digest.rs",
+            "marbhttp-body-secure/src/sse.rs",
+            "marbhttp-body-secure/src/timeout.rs",
+        ],
         ["anti_smuggling_contracts", "chunked_body_contracts", "digest_timeout_streaming_contracts", "header_contracts", "http1_framing_contracts", "http2_contracts", "http2_h3_wave92_contracts", "simd_header_contracts", "web_security_cache_contracts"],
-        2970,
-        17,
+        3900,
+        35,
     ),
 ]
 
@@ -1193,8 +1312,13 @@ rattle_total_fn_loc = 0
 rattle_total_kernels = 0
 rattle_total_slice_loop = 0
 mapped_rattle_crates = set()
+mapped_rust_src_files = set()
 if os.path.isdir(rattle_root):
     for dname, rs_paths, crate_names, min_fn_loc, min_slice_loop in rattle_domain_specs:
+        for rp in rs_paths:
+            if rp in mapped_rust_src_files:
+                errors.append(f"rattle-coverage-duplicate-rust-src: `{rp}` is mapped to multiple domains")
+            mapped_rust_src_files.add(rp)
         d_rust_loc = count_rust_code_loc(rs_paths)
         d_fn_loc = 0
         d_kernels = 0
@@ -1237,6 +1361,20 @@ if os.path.isdir(rattle_root):
             errors.append(
                 f"rattle-coverage-unmapped-crate: `{entry}` is not mapped to any domain in scripts/verify_guardrails.sh"
             )
+    for crate_dir in sorted(os.listdir(".")):
+        src_root = os.path.join(crate_dir, "src")
+        if not crate_dir.startswith("marbhttp-") or not os.path.isdir(src_root):
+            continue
+        for root, dirs, files in os.walk(src_root):
+            dirs.sort()
+            for fname in sorted(files):
+                if not fname.endswith(".rs"):
+                    continue
+                rel = os.path.relpath(os.path.join(root, fname), ".").replace(os.sep, "/")
+                if rel not in mapped_rust_src_files:
+                    errors.append(
+                        f"rattle-coverage-unmapped-rust-src: `{rel}` is not mapped to any domain in scripts/verify_guardrails.sh"
+                    )
 
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
