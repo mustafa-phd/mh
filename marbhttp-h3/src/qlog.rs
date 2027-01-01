@@ -25,7 +25,6 @@ use crate::error::H3ErrorCode;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt;
-
 /// Compact snapshot of HTTP/3 connection counters exposed by [`crate::H3Connection::stats`] and [`crate::H3TransportDriver::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct H3ConnectionStats {
@@ -64,7 +63,6 @@ pub struct H3ConnectionStats {
     #[doc = "Total HTTP/3 protocol, QPACK, or stream errors observed."]
     pub errors: u64,
 }
-
 /// Endpoint perspective for IETF `http3-16` qlog events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum H3QlogOwner {
@@ -73,7 +71,6 @@ pub enum H3QlogOwner {
     /// Event originated from the remote peer.
     Remote,
 }
-
 /// Structured HTTP/3 qlog event following IETF `http3-16` (`draft-ietf-quic-qlog-h3-events`) semantics.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -141,7 +138,6 @@ pub enum H3QlogEvent {
         stream_id: Option<u64>,
     },
 }
-
 /// Opt-in structured qlog observer callback for [`crate::H3Connection`] and [`crate::H3TransportDriver`].
 ///
 /// Implementations are only invoked when an observer is explicitly attached; when disabled, qlog emission is gated behind a single predicted-not-taken flag check and a `#[cold]` slow path.
@@ -151,16 +147,13 @@ pub trait H3QlogObserver: Send + Sync {
 }
 #[derive(Clone)]
 pub(crate) struct QlogHook(pub(crate) Arc<dyn H3QlogObserver>);
-
 impl fmt::Debug for QlogHook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("QlogHook(..)")
     }
 }
-
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HotStats(pub(crate) [u32; 8]);
-
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ColdStats {
     pub(crate) hot_hi: [u32; 8],
@@ -173,7 +166,6 @@ pub(crate) struct ColdStats {
     pub(crate) extension_uni_streams_opened: u64,
     pub(crate) errors: u64,
 }
-
 impl H3QlogOwner {
     #[doc = "Returns the IETF qlog lowercase perspective string (`\"local\"` or `\"remote\"`)."]
     #[inline]
@@ -227,7 +219,6 @@ impl H3QlogEvent {
             Self::Error { .. } => "http3:error",
         }
     }
-
     #[doc = "Writes this event as a single RFC 7464 JSON-SEQ qlog record (`\\x1e{...}\\n`) with timestamp `time_ms` (in milliseconds) into `out`."]
     pub fn write_json_seq(&self, time_ms: u64, out: &mut impl fmt::Write) -> fmt::Result {
         write!(out, "\x1e{{\"time\":{time_ms},\"name\":\"{}\",\"data\":{{", self.event_name())?;
@@ -260,7 +251,6 @@ impl H3QlogEvent {
         }
         out.write_str("}}\n")
     }
-
     #[doc = "Serializes this event into a single RFC 7464 JSON-SEQ qlog record (`\\x1e{...}\\n`) with timestamp `time_ms` (in milliseconds)."]
     pub fn to_json_seq(&self, time_ms: u64) -> String {
         let mut s = String::with_capacity(128);
@@ -276,14 +266,12 @@ pub fn write_qlog_json_seq_header(title: &str, vantage_point: &str, out: &mut im
     write_json_escaped(vantage_point, out)?;
     out.write_str("},\"event_schemas\":[\"urn:ietf:params:qlog:events:http3-16\"]}}\n")
 }
-
 #[doc = "Formats an IETF qlog JSON-SEQ file header record (`\\x1e{...}\\n`) as a [`String`]."]
 pub fn qlog_json_seq_header(title: &str, vantage_point: &str) -> String {
     let mut s = String::with_capacity(160 + title.len() + vantage_point.len());
     let _ = write_qlog_json_seq_header(title, vantage_point, &mut s);
     s
 }
-
 /// In-memory [`H3QlogObserver`] that records HTTP/3 qlog events directly in IETF JSON-SEQ (`\x1e...\n`) format.
 #[cfg(feature = "std")]
 #[derive(Debug)]
@@ -300,7 +288,6 @@ impl H3QlogJsonSeqCollector {
     pub fn new(title: &str, vantage_point: &str) -> Self {
         Self { start: std::time::Instant::now(), state: std::sync::Mutex::new((qlog_json_seq_header(title, vantage_point), 0)) }
     }
-
     #[doc = "Returns the number of qlog events recorded so far (excluding the initial header record)."]
     pub fn event_count(&self) -> usize {
         self.lock_state().1
