@@ -189,3 +189,38 @@ mp_f6_allowlist_rejections_zero_spec bad = eqb bad 0
 abbrev pub mp_f6_vectored_chunks_bounded_spec : ℕ → ℕ → Bool
 mp_f6_vectored_chunks_bounded_spec chunks cap = leb chunks cap
 
+abbrev pub mp_f7_boundary_bchar_len_spec : ℕ → Bool
+mp_f7_boundary_bchar_len_spec blen = leb 1 blen && leb blen 70
+
+abbrev pub mp_f7_boundary_parts_spec : ℕ → ℕ → Bool
+mp_f7_boundary_parts_spec parts cap = leb parts cap
+
+abbrev pub mp_f7_part_policy_hdrs_spec : ℕ → ℕ → Bool
+mp_f7_part_policy_hdrs_spec hdrs cap = leb hdrs cap
+
+abbrev pub mp_f7_part_policy_bad_zero_spec : ℕ → Bool
+mp_f7_part_policy_bad_zero_spec bad = eqb bad 0
+
+abbrev pub mp_f7_form_unquoted_out_spec : ℕ → ℕ → Bool
+mp_f7_form_unquoted_out_spec out_len in_len = leb out_len in_len
+
+abbrev pub mp_f7_form_pairs_spec : ℕ → ℕ → Bool
+mp_f7_form_pairs_spec pairs cap = leb pairs cap
+
+abbrev pub mp_f7_streaming_prefix_held_spec : ℕ → ℕ → Bool
+mp_f7_streaming_prefix_held_spec held blen = leb held blen
+
+abbrev pub mp_f7_streaming_emitted_spec : ℕ → ℕ → Bool
+mp_f7_streaming_emitted_spec emitted total = leb emitted total
+
+abbrev pub mp_f7_budget_parts_spec : ℕ → ℕ → Bool
+mp_f7_budget_parts_spec parts cap = leb parts cap
+
+abbrev pub mp_f7_budget_bytes_spec : ℕ → ℕ → Bool
+mp_f7_budget_bytes_spec bytes cap = leb bytes cap
+
+abbrev pub mp_f7_strict_delim_closed_spec : ℕ → Bool
+mp_f7_strict_delim_closed_spec closed = leb closed 1
+
+abbrev pub mp_f7_strict_delim_err_zero_spec : ℕ → Bool
+mp_f7_strict_delim_err_zero_spec errs = eqb errs 0

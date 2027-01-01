@@ -2074,3 +2074,380 @@ pub fn wsc_f6_altsvc_cors_csp_policy_merge_fsm_loop(ops: &[u8], mas: &[usize], p
 }
 
 
+
+/// Wave 124-F7: Models RFC 9111 cache understood-status, Expires parsing, and store capacity
+/// (`marbhttp-header-secure/src/cache.rs::is_understood_status`,
+/// `marbhttp-header-secure/src/cache.rs::expires_from_parts`,
+/// `marbhttp-header-secure/src/cache.rs::CacheResponse`).
+#[total]
+pub fn wsc_f7_cache_status_expires_freshness_fsm_loop(
+    statuses: &[u16],
+    ttls: &[usize],
+    flags: &[u8],
+    max_entries: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length ttls.now }
+    requires { length statuses.now ≡ length flags.now }
+    requires { max_entries ≥ 1 }
+    ensures { (last_st : ℕ) → (stored : ℕ) → (revals : ℕ) → result ≡ Some (last_st, stored, revals) → specs.wsc_f7_cache_understood_status_spec last_st ≡ true }
+    ensures { (last_st : ℕ) → (stored : ℕ) → (revals : ℕ) → result ≡ Some (last_st, stored, revals) → specs.wsc_f7_cache_freshness_entries_spec stored max_entries ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut last_st: usize = 200;
+    let mut stored: usize = 0;
+    let mut revals: usize = 0;
+    let mut no_store_skips: usize = 0;
+    let mut stale_hits: usize = 0;
+    let mut evictions: usize = 0;
+    while i < n {
+        let st = statuses[i] as usize;
+        let ttl = ttls[i];
+        let fl = flags[i];
+        if st < 100 || st > 599 {
+            return None;
+        }
+        last_st = st;
+        if (fl & 1) != 0 {
+            no_store_skips += 1;
+        } else if st == 304 {
+            revals += 1;
+        } else if st == 200 || st == 203 || st == 204 || st == 206 || st == 300 || st == 301 || st == 404 || st == 410 {
+            if ttl == 0 {
+                stale_hits += 1;
+            }
+            if stored >= max_entries {
+                evictions += 1;
+            } else {
+                stored += 1;
+            }
+        } else {
+            no_store_skips += 1;
+        }
+        i += 1;
+    }
+    let _diag = (no_store_skips, stale_hits, evictions);
+    Some((last_st, stored, revals))
+}
+
+/// Wave 124-F7: Models CORS preflight method bitmask and allowed-header list bounds
+/// (`marbhttp-header-secure/src/cors.rs::CorsMethodMask`,
+/// `marbhttp-header-secure/src/cors.rs::KnownHeaderMask`,
+/// `marbhttp-header-secure/src/cors.rs::CorsRequestHeaders`).
+#[total]
+pub fn wsc_f7_cors_method_header_mask_fsm_loop(
+    ops: &[u8],
+    bits: &[u8],
+    max_hdrs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length bits.now }
+    requires { max_hdrs ≥ 1 }
+    ensures { (method_mask : ℕ) → (hdr_cnt : ℕ) → (creds_ok : ℕ) → result ≡ Some (method_mask, hdr_cnt, creds_ok) → specs.wsc_f7_cors_method_mask_spec method_mask ≡ true }
+    ensures { (method_mask : ℕ) → (hdr_cnt : ℕ) → (creds_ok : ℕ) → result ≡ Some (method_mask, hdr_cnt, creds_ok) → specs.wsc_f7_cors_headers_count_spec hdr_cnt max_hdrs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut method_mask: usize = 0;
+    let mut hdr_cnt: usize = 0;
+    let mut creds_ok: usize = 0;
+    let mut wildcard_origin: bool = false;
+    let mut allow_creds: bool = false;
+    let mut preflights: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let b = bits[i] as usize;
+        if op > 4 {
+            return None;
+        }
+        if op == 0 {
+            if b > 8 {
+                return None;
+            }
+            method_mask |= 1usize << (b as u32);
+            method_mask &= 511;
+        } else if op == 1 {
+            if hdr_cnt >= max_hdrs {
+                return None;
+            }
+            hdr_cnt += 1;
+        } else if op == 2 {
+            if allow_creds {
+                return None;
+            }
+            wildcard_origin = true;
+        } else if op == 3 {
+            if wildcard_origin {
+                return None;
+            }
+            allow_creds = true;
+            creds_ok = 1;
+        } else {
+            if method_mask == 0 {
+                return None;
+            }
+            preflights += 1;
+        }
+        i += 1;
+    }
+    let _diag = (wildcard_origin, allow_creds, preflights);
+    Some((method_mask, hdr_cnt, creds_ok))
+}
+
+/// Wave 124-F7: Models redirect hop cap, HTTPS-to-HTTP downgrade prevention, and credential stripping
+/// (`marbhttp-header-secure/src/redirect.rs::classify_redirect`,
+/// `marbhttp-header-secure/src/redirect.rs::format_host_for_uri`,
+/// `marbhttp-header-secure/src/redirect.rs::RedirectSanitizeConfig`).
+#[total]
+pub fn wsc_f7_redirect_origin_downgrade_guard_fsm_loop(
+    statuses: &[u16],
+    schemes: &[u8],
+    same_origin: &[u8],
+    max_hops: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length schemes.now }
+    requires { length statuses.now ≡ length same_origin.now }
+    requires { max_hops ≥ 1 }
+    ensures { (hops : ℕ) → (downgrades : ℕ) → (cred_strips : ℕ) → result ≡ Some (hops, downgrades, cred_strips) → specs.wsc_f7_redirect_hops_bounded_spec hops max_hops ≡ true }
+    ensures { (hops : ℕ) → (downgrades : ℕ) → (cred_strips : ℕ) → result ≡ Some (hops, downgrades, cred_strips) → specs.wsc_f7_redirect_downgrade_zero_spec downgrades ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut hops: usize = 0;
+    let mut downgrades: usize = 0;
+    let mut cred_strips: usize = 0;
+    let mut cur_https: bool = true;
+    let mut method_rewrites: usize = 0;
+    let mut done: bool = false;
+    while i < n {
+        let st = statuses[i];
+        let sch = schemes[i];
+        let same = same_origin[i];
+        if sch > 1 || same > 1 {
+            return None;
+        }
+        if done {
+            return None;
+        }
+        if st == 301 || st == 302 || st == 303 || st == 307 || st == 308 {
+            if hops >= max_hops {
+                return None;
+            }
+            let next_https = sch == 1;
+            if cur_https && !next_https {
+                return None;
+            }
+            if same == 0 {
+                cred_strips += 1;
+            }
+            if st == 301 || st == 302 || st == 303 {
+                method_rewrites += 1;
+            }
+            cur_https = next_https;
+            hops += 1;
+        } else if st >= 200 && st < 300 {
+            done = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (method_rewrites, cur_https, done);
+    Some((hops, downgrades, cred_strips))
+}
+
+/// Wave 124-F7: Models connection pool mux/idle intrusive-list checkout and bounded eviction
+/// (`marbhttp-header-secure/src/pool.rs::pool_key_ref_eq`,
+/// `marbhttp-header-secure/src/pool.rs::mux_heap_entry`,
+/// `marbhttp-header-secure/src/pool.rs::idle_global_link`).
+#[total]
+pub fn wsc_f7_pool_mux_idle_eviction_fsm_loop(
+    ops: &[u8],
+    counts: &[usize],
+    max_active: usize,
+    max_idle: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length counts.now }
+    requires { max_active ≥ 1 }
+    requires { max_idle ≥ 1 }
+    ensures { (active : ℕ) → (idle : ℕ) → (evicted : ℕ) → result ≡ Some (active, idle, evicted) → specs.wsc_f7_pool_mux_active_spec active max_active ≡ true }
+    ensures { (active : ℕ) → (idle : ℕ) → (evicted : ℕ) → result ≡ Some (active, idle, evicted) → specs.wsc_f7_pool_idle_nodes_spec idle max_idle ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut active: usize = 0;
+    let mut idle: usize = 0;
+    let mut evicted: usize = 0;
+    let mut reuses: usize = 0;
+    let mut dials: usize = 0;
+    let mut closed: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let c = counts[i];
+        if op > 4 {
+            return None;
+        }
+        if op == 0 {
+            if active >= max_active {
+                return None;
+            }
+            if idle > 0 {
+                idle -= 1;
+                reuses += 1;
+            } else {
+                dials += 1;
+            }
+            active += 1;
+        } else if op == 1 {
+            if active == 0 {
+                return None;
+            }
+            active -= 1;
+            if idle >= max_idle {
+                evicted += 1;
+            } else {
+                idle += 1;
+            }
+        } else if op == 2 {
+            if c > idle {
+                return None;
+            }
+            idle -= c;
+            evicted += c;
+        } else if op == 3 {
+            if active == 0 {
+                return None;
+            }
+            active -= 1;
+            closed += 1;
+        } else {
+            evicted += idle;
+            idle = 0;
+        }
+        i += 1;
+    }
+    let _diag = (reuses, dials, closed);
+    Some((active, idle, evicted))
+}
+
+/// Wave 124-F7: Models Vary/ETag conditional revalidation (`If-None-Match` / `If-Match`) state machine
+/// (`marbhttp-header-secure/src/cache.rs::RevalidationHeaders`,
+/// `marbhttp-header-secure/src/cache.rs::CacheRequest`,
+/// `marbhttp-header-secure/src/cache.rs::CacheOptions`).
+#[total]
+pub fn wsc_f7_vary_etag_conditional_reval_fsm_loop(
+    ops: &[u8],
+    etags: &[usize],
+    vary_ok: &[u8],
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length etags.now }
+    requires { length ops.now ≡ length vary_ok.now }
+    requires { length ops.now ≥ 1 }
+    ensures { (checks : ℕ) → (hits : ℕ) → (not_mod : ℕ) → result ≡ Some (checks, hits, not_mod) → specs.wsc_f7_vary_etag_checks_spec checks (length ops.now) ≡ true }
+    ensures { (checks : ℕ) → (hits : ℕ) → (not_mod : ℕ) → result ≡ Some (checks, hits, not_mod) → specs.wsc_f7_vary_etag_hits_spec hits checks ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut checks: usize = 0;
+    let mut hits: usize = 0;
+    let mut not_mod: usize = 0;
+    let mut stored_etag: usize = 0;
+    let mut has_etag: bool = false;
+    let mut vary_misses: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let et = etags[i];
+        let vok = vary_ok[i];
+        if op > 3 || vok > 1 {
+            return None;
+        }
+        if op == 0 {
+            if et == 0 {
+                return None;
+            }
+            stored_etag = et;
+            has_etag = true;
+            checks += 1;
+        } else if op == 1 {
+            checks += 1;
+            if has_etag && vok == 1 && et == stored_etag {
+                hits += 1;
+                not_mod += 1;
+            } else if vok == 0 {
+                vary_misses += 1;
+            }
+        } else if op == 2 {
+            checks += 1;
+            if has_etag && vok == 1 {
+                hits += 1;
+            } else {
+                vary_misses += 1;
+            }
+        } else {
+            has_etag = false;
+            stored_etag = 0;
+            checks += 1;
+        }
+        i += 1;
+    }
+    let _diag = (vary_misses, stored_etag);
+    Some((checks, hits, not_mod))
+}
+
+/// Wave 124-F7: Models HSTS/CSP/COOP/COEP response security policy enforcement bounds
+/// (`marbhttp-header-secure/src/cache.rs::CacheOptions`,
+/// `marbhttp-header-secure/src/cors.rs::CorsMethodMask`,
+/// `marbhttp-header-secure/src/redirect.rs::RedirectSanitizeConfig`).
+#[total]
+pub fn wsc_f7_hsts_csp_coop_policy_fsm_loop(
+    ops: &[u8],
+    ages: &[usize],
+    max_rules: usize,
+    max_age: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length ages.now }
+    requires { max_rules ≥ 1 }
+    requires { max_age ≥ 1 }
+    ensures { (rules : ℕ) → (hsts_age : ℕ) → (subdomains : ℕ) → result ≡ Some (rules, hsts_age, subdomains) → specs.wsc_f7_hsts_csp_rules_spec rules max_rules ≡ true }
+    ensures { (rules : ℕ) → (hsts_age : ℕ) → (subdomains : ℕ) → result ≡ Some (rules, hsts_age, subdomains) → specs.wsc_f7_hsts_max_age_spec hsts_age max_age ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut rules: usize = 0;
+    let mut hsts_age: usize = 0;
+    let mut subdomains: usize = 0;
+    let mut csp_directives: usize = 0;
+    let mut coop_strict: usize = 0;
+    let mut coep_strict: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = ages[i];
+        if op > 4 || rules >= max_rules {
+            return None;
+        }
+        if op == 0 {
+            if a > max_age {
+                return None;
+            }
+            hsts_age = a;
+            rules += 1;
+        } else if op == 1 {
+            if hsts_age == 0 {
+                return None;
+            }
+            subdomains = 1;
+            rules += 1;
+        } else if op == 2 {
+            csp_directives += 1;
+            rules += 1;
+        } else if op == 3 {
+            coop_strict = 1;
+            rules += 1;
+        } else {
+            coep_strict = 1;
+            rules += 1;
+        }
+        i += 1;
+    }
+    let _diag = (csp_directives, coop_strict, coep_strict);
+    Some((rules, hsts_age, subdomains))
+}

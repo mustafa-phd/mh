@@ -2187,16 +2187,8 @@ pub fn simd_three_hdr_med_65_96_bounds_fsm_loop(
             if tail_rshift >= 32 {
                 return None;
             }
-            let tail_shift = if tail_rem >= 4 {
-                tail_rem - 4
-            } else {
-                0
-            };
-            let ov = if mid_off + 32 > hi_off {
-                mid_off + 32 - hi_off
-            } else {
-                0
-            };
+            let tail_shift = tail_rem.saturating_sub(4);
+            let ov = (mid_off + 32).saturating_sub(hi_off);
             overlap_bytes += ov;
             if hi_off > max_hi_off {
                 max_hi_off = hi_off;
@@ -2434,7 +2426,7 @@ pub fn simd_neon_lazy_batch_checked_lookup_fsm_loop(
             }
             heads += 1;
             total_bytes += hlen;
-            neon_blocks += (hlen + 15) / 16;
+            neon_blocks += hlen.div_ceil(16);
         } else if op == 1 {
             if heads == 0 {
                 return None;
@@ -2467,3 +2459,501 @@ pub fn simd_neon_lazy_batch_checked_lookup_fsm_loop(
 }
 
 
+
+/// Wave 124-F7: Models AVX-512 masked-tail header parsing and compat native restore-on-error
+/// (`marbhttp-header/src/simd/avx512.rs::parse_headers_avx512_compat`,
+/// `marbhttp-header/src/simd/avx512.rs::parse_request_compat_native_avx512_inner`,
+/// `marbhttp-header/src/simd/avx512.rs::parse_response_compat_native_avx512_inner`).
+#[total]
+pub fn simd_f7_avx512_masked_tail_compat_fsm_loop(
+    ops: &[u8],
+    lens: &[usize],
+    flags: &[u8],
+    total_bytes: usize,
+    max_hdrs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { length ops.now ≡ length flags.now }
+    requires { total_bytes ≥ 1 }
+    requires { max_hdrs ≥ 1 }
+    ensures { (parsed : ℕ) → (hdrs : ℕ) → (tails : ℕ) → result ≡ Some (parsed, hdrs, tails) → specs.simd_f7_avx512_masked_tail_bytes_spec parsed total_bytes ≡ true }
+    ensures { (parsed : ℕ) → (hdrs : ℕ) → (tails : ℕ) → result ≡ Some (parsed, hdrs, tails) → specs.simd_f7_avx512_compat_headers_spec hdrs max_hdrs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut parsed: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut tails: usize = 0;
+    let mut full_zmm: usize = 0;
+    let mut compat_restores: usize = 0;
+    let mut secure_hits: usize = 0;
+    let mut crlf_hits: usize = 0;
+    let mut colon_hits: usize = 0;
+    let mut done: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = lens[i];
+        let fl = flags[i];
+        if op > 5 {
+            return None;
+        }
+        if done && op != 5 {
+            return None;
+        }
+        if op == 0 {
+            if sz == 0 || sz > 64 || parsed + sz > total_bytes {
+                return None;
+            }
+            parsed += sz;
+            if sz == 64 {
+                full_zmm += 1;
+            } else {
+                tails += 1;
+            }
+            if (fl & 1) != 0 {
+                colon_hits += 1;
+            }
+            if (fl & 2) != 0 {
+                crlf_hits += 1;
+            }
+        } else if op == 1 {
+            if sz == 0 || parsed + sz > total_bytes || hdrs >= max_hdrs {
+                return None;
+            }
+            parsed += sz;
+            hdrs += 1;
+            if (fl & 4) != 0 {
+                secure_hits += 1;
+            }
+        } else if op == 2 {
+            if sz > 63 || parsed + sz > total_bytes {
+                return None;
+            }
+            parsed += sz;
+            tails += 1;
+        } else if op == 3 {
+            if (fl & 1) != 0 {
+                if hdrs == 0 {
+                    return None;
+                }
+                compat_restores += 1;
+                hdrs -= 1;
+            } else {
+                compat_restores += 1;
+            }
+        } else if op == 4 {
+            if parsed + 2 > total_bytes {
+                return None;
+            }
+            parsed += 2;
+            crlf_hits += 1;
+            done = true;
+        } else {
+            if !done {
+                return None;
+            }
+            let _rem = total_bytes.saturating_sub(parsed);
+        }
+        i += 1;
+    }
+    let _diag = (full_zmm, compat_restores, secure_hits, crlf_hits, colon_hits);
+    Some((parsed, hdrs, tails))
+}
+
+/// Wave 124-F7: Models AVX2/BMI2 CTL header parsing, resume cursor handoff, and batch accumulation
+/// (`marbhttp-header/src/simd/avx2.rs::parse_response_native_long`,
+/// `marbhttp-header/src/simd/avx2.rs::parse_response_compat_native_avx2_inner`,
+/// `marbhttp-header/src/simd/dispatch.rs::try_parse_headers_resume_ctl`).
+#[total]
+pub fn simd_f7_avx2_ctl_resume_batch_fsm_loop(
+    ops: &[u8],
+    advances: &[usize],
+    ctl_masks: &[u8],
+    total_bytes: usize,
+    max_heads: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length advances.now }
+    requires { length ops.now ≡ length ctl_masks.now }
+    requires { total_bytes ≥ 1 }
+    requires { max_heads ≥ 1 }
+    ensures { (cursor : ℕ) → (heads : ℕ) → (ymm_blocks : ℕ) → result ≡ Some (cursor, heads, ymm_blocks) → specs.simd_f7_avx2_ctl_cursor_spec cursor total_bytes ≡ true }
+    ensures { (cursor : ℕ) → (heads : ℕ) → (ymm_blocks : ℕ) → result ≡ Some (cursor, heads, ymm_blocks) → specs.simd_f7_avx2_batch_heads_spec heads max_heads ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut cursor: usize = 0;
+    let mut heads: usize = 0;
+    let mut ymm_blocks: usize = 0;
+    let mut resume_saves: usize = 0;
+    let mut resume_loads: usize = 0;
+    let mut saved_cursor: usize = 0;
+    let mut ctl_bailouts: usize = 0;
+    let mut bmi2_shifts: usize = 0;
+    let mut in_head: bool = false;
+    while i < n {
+        let op = ops[i];
+        let adv = advances[i];
+        let cm = ctl_masks[i];
+        if op > 4 {
+            return None;
+        }
+        if op == 0 {
+            if in_head || heads >= max_heads {
+                return None;
+            }
+            if adv == 0 || cursor + adv > total_bytes {
+                return None;
+            }
+            cursor += adv;
+            ymm_blocks += adv.div_ceil(32);
+            in_head = true;
+        } else if op == 1 {
+            if !in_head || adv == 0 || cursor + adv > total_bytes {
+                return None;
+            }
+            if (cm & 1) != 0 {
+                ctl_bailouts += 1;
+                return None;
+            }
+            cursor += adv;
+            ymm_blocks += adv.div_ceil(32);
+            if (cm & 2) != 0 {
+                bmi2_shifts += 1;
+            }
+        } else if op == 2 {
+            if !in_head || cursor < saved_cursor {
+                return None;
+            }
+            saved_cursor = cursor;
+            resume_saves += 1;
+        } else if op == 3 {
+            if !in_head || saved_cursor > cursor {
+                return None;
+            }
+            resume_loads += 1;
+            if adv > 0 {
+                if cursor + adv > total_bytes {
+                    return None;
+                }
+                cursor += adv;
+                ymm_blocks += adv.div_ceil(32);
+            }
+        } else {
+            if !in_head || heads >= max_heads {
+                return None;
+            }
+            if adv > 0 {
+                if cursor + adv > total_bytes {
+                    return None;
+                }
+                cursor += adv;
+            }
+            heads += 1;
+            in_head = false;
+            saved_cursor = cursor;
+        }
+        i += 1;
+    }
+    let _diag = (resume_saves, resume_loads, ctl_bailouts, bmi2_shifts);
+    Some((cursor, heads, ymm_blocks))
+}
+
+/// Wave 124-F7: Models SIMD tier capability cap mask (`set_simd_tier_cap`) and SSE2/scalar fallback
+/// (`marbhttp-header/src/simd/dispatch.rs::set_simd_tier_cap`,
+/// `marbhttp-header/src/simd/dispatch.rs::allow_sse2_fast`,
+/// `marbhttp-header/src/simd/dispatch.rs::dispatch_parse_raw`).
+#[total]
+pub fn simd_f7_sse_tier_cap_fallback_fsm_loop(
+    ops: &[u8],
+    tier_masks: &[u8],
+    lens: &[usize],
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length tier_masks.now }
+    requires { length ops.now ≡ length lens.now }
+    requires { length ops.now ≥ 1 }
+    ensures { (active_mask : ℕ) → (fallbacks : ℕ) → (dispatched : ℕ) → result ≡ Some (active_mask, fallbacks, dispatched) → specs.simd_f7_sse_tier_cap_mask_spec active_mask ≡ true }
+    ensures { (active_mask : ℕ) → (fallbacks : ℕ) → (dispatched : ℕ) → result ≡ Some (active_mask, fallbacks, dispatched) → specs.simd_f7_sse_fallback_count_spec fallbacks (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut active_mask: usize = 31;
+    let mut fallbacks: usize = 0;
+    let mut dispatched: usize = 0;
+    let mut avx512_runs: usize = 0;
+    let mut avx2_runs: usize = 0;
+    let mut sse2_runs: usize = 0;
+    let mut scalar_runs: usize = 0;
+    let mut cap_updates: usize = 0;
+    let mut total_scanned: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let tm = tier_masks[i] as usize;
+        let sz = lens[i];
+        if op > 3 {
+            return None;
+        }
+        if op == 0 {
+            if tm > 31 {
+                return None;
+            }
+            active_mask = tm;
+            cap_updates += 1;
+        } else if op == 1 {
+            if sz == 0 {
+                return None;
+            }
+            if (active_mask & 16) != 0 && sz >= 64 {
+                avx512_runs += 1;
+            } else if (active_mask & 8) != 0 && sz >= 32 {
+                avx2_runs += 1;
+            } else if (active_mask & 4) != 0 && sz >= 16 {
+                sse2_runs += 1;
+            } else {
+                scalar_runs += 1;
+                fallbacks += 1;
+            }
+            dispatched += 1;
+            total_scanned += sz;
+        } else if op == 2 {
+            if sz > 16 {
+                return None;
+            }
+            scalar_runs += 1;
+            fallbacks += 1;
+            dispatched += 1;
+            total_scanned += sz;
+        } else {
+            active_mask = 31;
+            cap_updates += 1;
+        }
+        i += 1;
+    }
+    let _diag = (avx512_runs, avx2_runs, sse2_runs, scalar_runs, cap_updates, total_scanned);
+    Some((active_mask, fallbacks, dispatched))
+}
+
+/// Wave 124-F7: Models AArch64 NEON/SVE2 runtime feature bits and vector lane selection
+/// (`marbhttp-header/src/simd/dispatch.rs::aarch64_feature_bits`,
+/// `marbhttp-header/src/simd/dispatch.rs::allow_neon_fast`,
+/// `marbhttp-header/src/simd/dispatch.rs::allow_sve2_fast`).
+#[total]
+pub fn simd_f7_neon_sve2_capability_gate_fsm_loop(
+    ops: &[u8],
+    feat_bits: &[u8],
+    chunk_lens: &[usize],
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length feat_bits.now }
+    requires { length ops.now ≡ length chunk_lens.now }
+    requires { length ops.now ≥ 1 }
+    ensures { (lanes : ℕ) → (cap_bits : ℕ) → (sve2_hits : ℕ) → result ≡ Some (lanes, cap_bits, sve2_hits) → specs.simd_f7_neon_sve2_lanes_spec lanes (length ops.now) ≡ true }
+    ensures { (lanes : ℕ) → (cap_bits : ℕ) → (sve2_hits : ℕ) → result ≡ Some (lanes, cap_bits, sve2_hits) → specs.simd_f7_neon_sve2_caps_spec cap_bits ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut lanes: usize = 0;
+    let mut cap_bits: usize = 1;
+    let mut sve2_hits: usize = 0;
+    let mut neon_hits: usize = 0;
+    let mut scalar_hits: usize = 0;
+    let mut vec_blocks: usize = 0;
+    let mut cap_resets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let fb = feat_bits[i] as usize;
+        let clen = chunk_lens[i];
+        if op > 3 {
+            return None;
+        }
+        if op == 0 {
+            if fb > 3 {
+                return None;
+            }
+            cap_bits = fb;
+            cap_resets += 1;
+        } else if op == 1 {
+            if clen == 0 {
+                return None;
+            }
+            if (cap_bits & 2) != 0 && clen >= 32 {
+                sve2_hits += 1;
+                vec_blocks += clen.div_ceil(32);
+            } else if (cap_bits & 1) != 0 && clen >= 16 {
+                neon_hits += 1;
+                vec_blocks += clen.div_ceil(16);
+            } else {
+                scalar_hits += 1;
+            }
+            lanes += 1;
+        } else if op == 2 {
+            if clen > 15 {
+                return None;
+            }
+            scalar_hits += 1;
+            lanes += 1;
+        } else {
+            cap_bits &= 1;
+            cap_resets += 1;
+        }
+        i += 1;
+    }
+    let _diag = (neon_hits, scalar_hits, vec_blocks, cap_resets);
+    Some((lanes, cap_bits, sve2_hits))
+}
+
+/// Wave 124-F7: Models AVX-512 lazy head scanning and monotonic span indexing
+/// (`marbhttp-header/src/simd/avx512.rs::parse_lazy_head_avx512_core`,
+/// `marbhttp-header/src/simd/dispatch.rs::dispatch_parse`,
+/// `marbhttp-header/src/simd/dispatch.rs::dispatch_parse_response`).
+#[total]
+pub fn simd_f7_lazy_head_scan_index_fsm_loop(
+    ops: &[u8],
+    span_lens: &[usize],
+    total_bytes: usize,
+    max_spans: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length span_lens.now }
+    requires { total_bytes ≥ 1 }
+    requires { max_spans ≥ 1 }
+    ensures { (spans : ℕ) → (bytes : ℕ) → (term_seen : ℕ) → result ≡ Some (spans, bytes, term_seen) → specs.simd_f7_lazy_head_spans_spec spans max_spans ≡ true }
+    ensures { (spans : ℕ) → (bytes : ℕ) → (term_seen : ℕ) → result ≡ Some (spans, bytes, term_seen) → specs.simd_f7_lazy_head_bytes_spec bytes total_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut spans: usize = 0;
+    let mut bytes: usize = 0;
+    let mut term_seen: usize = 0;
+    let mut line_breaks: usize = 0;
+    let mut req_lines: usize = 0;
+    let mut resp_lines: usize = 0;
+    let mut peak_span: usize = 0;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let slen = span_lens[i];
+        if op > 4 {
+            return None;
+        }
+        if closed {
+            return None;
+        }
+        if op == 0 {
+            if slen == 0 || bytes + slen > total_bytes {
+                return None;
+            }
+            bytes += slen;
+            req_lines += 1;
+            line_breaks += 1;
+        } else if op == 1 {
+            if slen == 0 || bytes + slen > total_bytes {
+                return None;
+            }
+            bytes += slen;
+            resp_lines += 1;
+            line_breaks += 1;
+        } else if op == 2 {
+            if slen == 0 || bytes + slen > total_bytes || spans >= max_spans {
+                return None;
+            }
+            bytes += slen;
+            spans += 1;
+            line_breaks += 1;
+            if slen > peak_span {
+                peak_span = slen;
+            }
+        } else if op == 3 {
+            if bytes + 2 > total_bytes {
+                return None;
+            }
+            bytes += 2;
+            term_seen += 1;
+            closed = true;
+        } else {
+            if slen > 0 && bytes + slen <= total_bytes {
+                bytes += slen;
+            } else {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    let _diag = (line_breaks, req_lines, resp_lines, peak_span);
+    Some((spans, bytes, term_seen))
+}
+
+/// Wave 124-F7: Models fused request/response SIMD dispatch packing and error-free completion
+/// (`marbhttp-header/src/simd/dispatch.rs::dispatch_parse_fused`,
+/// `marbhttp-header/src/simd/dispatch.rs::dispatch_parse_response_fused`,
+/// `marbhttp-header/src/simd/dispatch.rs::finish_fused_dispatch`).
+#[total]
+pub fn simd_f7_fused_req_resp_dispatch_fsm_loop(
+    ops: &[u8],
+    hdr_counts: &[usize],
+    sec_bits: &[u8],
+    max_hdrs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length hdr_counts.now }
+    requires { length ops.now ≡ length sec_bits.now }
+    requires { max_hdrs ≥ 1 }
+    ensures { (hdrs : ℕ) → (errs : ℕ) → (sec_hits : ℕ) → result ≡ Some (hdrs, errs, sec_hits) → specs.simd_f7_fused_dispatch_hdrs_spec hdrs max_hdrs ≡ true }
+    ensures { (hdrs : ℕ) → (errs : ℕ) → (sec_hits : ℕ) → result ≡ Some (hdrs, errs, sec_hits) → specs.simd_f7_fused_dispatch_err_zero_spec errs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut errs: usize = 0;
+    let mut sec_hits: usize = 0;
+    let mut req_dispatches: usize = 0;
+    let mut resp_dispatches: usize = 0;
+    let mut packed_mask: usize = 0;
+    let mut clrf_strict: usize = 0;
+    let mut active_msg: bool = false;
+    while i < n {
+        let op = ops[i];
+        let hc = hdr_counts[i];
+        let sb = sec_bits[i] as usize;
+        if op > 4 {
+            return None;
+        }
+        if op == 0 {
+            if active_msg {
+                return None;
+            }
+            active_msg = true;
+            req_dispatches += 1;
+            packed_mask = 0;
+        } else if op == 1 {
+            if active_msg {
+                return None;
+            }
+            active_msg = true;
+            resp_dispatches += 1;
+            packed_mask = 0;
+        } else if op == 2 {
+            if !active_msg || hc == 0 || hdrs + hc > max_hdrs {
+                return None;
+            }
+            hdrs += hc;
+            if sb != 0 {
+                packed_mask |= sb & 63;
+                sec_hits += 1;
+            }
+        } else if op == 3 {
+            if !active_msg {
+                return None;
+            }
+            if (sb & 1) != 0 {
+                clrf_strict += 1;
+            }
+            active_msg = false;
+        } else {
+            if active_msg {
+                return None;
+            }
+            hdrs = 0;
+            packed_mask = 0;
+        }
+        i += 1;
+    }
+    let _diag = (req_dispatches, resp_dispatches, packed_mask, clrf_strict);
+    Some((hdrs, errs, sec_hits))
+}

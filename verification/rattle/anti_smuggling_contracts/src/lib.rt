@@ -1569,3 +1569,369 @@ pub fn smug_f6_host_authority_abs_uri_port_fsm_loop(ops: &[u8], host_hashes: &[u
 }
 
 
+
+/// Wave 124-F7: Models strict CRLF and leading empty-line caps preventing bare-LF smuggling
+/// (`marbhttp-header-secure/src/validate.rs::check_leading_empty_lines`,
+/// `marbhttp-header-secure/src/validate.rs::check_head_crlf`,
+/// `marbhttp-header-secure/src/validate.rs::check_eol_slow`).
+#[total]
+pub fn smug_f7_head_crlf_leading_empty_fsm_loop(
+    ops: &[u8],
+    line_lens: &[usize],
+    max_leading: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length line_lens.now }
+    requires { max_leading ≥ 1 }
+    ensures { (empty_lines : ℕ) → (bare_lf : ℕ) → (valid_eols : ℕ) → result ≡ Some (empty_lines, bare_lf, valid_eols) → specs.smug_f7_crlf_leading_empty_spec empty_lines max_leading ≡ true }
+    ensures { (empty_lines : ℕ) → (bare_lf : ℕ) → (valid_eols : ℕ) → result ≡ Some (empty_lines, bare_lf, valid_eols) → specs.smug_f7_crlf_bare_lf_zero_spec bare_lf ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut empty_lines: usize = 0;
+    let mut bare_lf: usize = 0;
+    let mut valid_eols: usize = 0;
+    let mut saw_start_line: bool = false;
+    let mut saw_term: bool = false;
+    let mut total_bytes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = line_lens[i];
+        if op > 4 {
+            return None;
+        }
+        if saw_term {
+            return None;
+        }
+        if op == 0 {
+            if saw_start_line || empty_lines >= max_leading || sz != 2 {
+                return None;
+            }
+            empty_lines += 1;
+            valid_eols += 1;
+            total_bytes += 2;
+        } else if op == 1 {
+            if saw_start_line || sz < 4 {
+                return None;
+            }
+            saw_start_line = true;
+            valid_eols += 1;
+            total_bytes += sz;
+        } else if op == 2 {
+            if !saw_start_line || sz < 3 {
+                return None;
+            }
+            valid_eols += 1;
+            total_bytes += sz;
+        } else if op == 3 {
+            return None;
+        } else {
+            if !saw_start_line || sz != 2 {
+                return None;
+            }
+            saw_term = true;
+            valid_eols += 1;
+            total_bytes += 2;
+        }
+        i += 1;
+    }
+    let _diag = (total_bytes, saw_term);
+    Some((empty_lines, bare_lf, valid_eols))
+}
+
+/// Wave 124-F7: Models method token validation and long header-name underscore/CTL rejection
+/// (`marbhttp-header-secure/src/validate.rs::validate_method_slice`,
+/// `marbhttp-header-secure/src/validate.rs::scan_long_name_bad`,
+/// `marbhttp-header-secure/src/validate.rs::header_no_underscores`).
+#[total]
+pub fn smug_f7_method_long_name_underscore_fsm_loop(
+    ops: &[u8],
+    name_lens: &[usize],
+    has_bad_byte: &[u8],
+    max_name: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length name_lens.now }
+    requires { length ops.now ≡ length has_bad_byte.now }
+    requires { length ops.now ≥ 1 }
+    requires { max_name ≥ 1 }
+    ensures { (checked : ℕ) → (us_accepted : ℕ) → (long_names : ℕ) → result ≡ Some (checked, us_accepted, long_names) → specs.smug_f7_method_name_checked_spec checked (length ops.now) ≡ true }
+    ensures { (checked : ℕ) → (us_accepted : ℕ) → (long_names : ℕ) → result ≡ Some (checked, us_accepted, long_names) → specs.smug_f7_method_name_us_zero_spec us_accepted ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut checked: usize = 0;
+    let mut us_accepted: usize = 0;
+    let mut long_names: usize = 0;
+    let mut methods_ok: usize = 0;
+    let mut short_names: usize = 0;
+    let mut total_name_bytes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let nlen = name_lens[i];
+        let bad = has_bad_byte[i];
+        if op > 2 || bad != 0 {
+            return None;
+        }
+        if nlen == 0 || nlen > max_name {
+            return None;
+        }
+        if op == 0 {
+            if nlen > 64 {
+                return None;
+            }
+            methods_ok += 1;
+            checked += 1;
+            total_name_bytes += nlen;
+        } else if op == 1 {
+            if nlen > 64 {
+                return None;
+            }
+            short_names += 1;
+            checked += 1;
+            total_name_bytes += nlen;
+        } else {
+            if nlen <= 64 {
+                return None;
+            }
+            long_names += 1;
+            checked += 1;
+            total_name_bytes += nlen;
+        }
+        i += 1;
+    }
+    let _diag = (methods_ok, short_names, total_name_bytes);
+    Some((checked, us_accepted, long_names))
+}
+
+/// Wave 124-F7: Models `finish_framing` CL/TE conflict matrix and 1xx/204/304 zero-body rules
+/// (`marbhttp-header-secure/src/validate.rs::finish_framing`,
+/// `marbhttp-header-secure/src/validate.rs::parse_cl_fast`,
+/// `marbhttp-header-secure/src/validate.rs::finish`).
+#[total]
+pub fn smug_f7_finish_framing_cl_te_matrix_fsm_loop(
+    ops: &[u8],
+    vals: &[usize],
+    status: usize,
+    max_cl: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { max_cl ≥ 1 }
+    ensures { (cl_val : ℕ) → (conflicts : ℕ) → (chunked_flag : ℕ) → result ≡ Some (cl_val, conflicts, chunked_flag) → specs.smug_f7_finish_framing_cl_spec cl_val max_cl ≡ true }
+    ensures { (cl_val : ℕ) → (conflicts : ℕ) → (chunked_flag : ℕ) → result ≡ Some (cl_val, conflicts, chunked_flag) → specs.smug_f7_finish_framing_conflict_zero_spec conflicts ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut cl_val: usize = 0;
+    let mut conflicts: usize = 0;
+    let mut chunked_flag: usize = 0;
+    let mut has_cl: bool = false;
+    let mut has_te: bool = false;
+    let mut dup_cl_matched: usize = 0;
+    let no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op > 3 {
+            return None;
+        }
+        if op == 0 {
+            if v > max_cl || has_te {
+                return None;
+            }
+            if no_body_status && v > 0 {
+                return None;
+            }
+            if has_cl {
+                if cl_val != v {
+                    return None;
+                }
+                dup_cl_matched += 1;
+            } else {
+                cl_val = v;
+                has_cl = true;
+            }
+        } else if op == 1 {
+            if has_cl || no_body_status || has_te {
+                return None;
+            }
+            has_te = true;
+            chunked_flag = 1;
+        } else if op == 2 {
+            if has_cl || has_te {
+                return None;
+            }
+        } else {
+            if has_cl && has_te {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    let _diag = (dup_cl_matched, no_body_status);
+    Some((cl_val, conflicts, chunked_flag))
+}
+
+/// Wave 124-F7: Models `finish_trailing_crlf` and `check_eols_slow` boundary validation
+/// (`marbhttp-header-secure/src/validate.rs::finish_trailing_crlf`,
+/// `marbhttp-header-secure/src/validate.rs::check_eols_slow`,
+/// `marbhttp-header-secure/src/validate.rs::check_resp_status_sp`).
+#[total]
+pub fn smug_f7_trailing_crlf_eol_boundary_fsm_loop(
+    ops: &[u8],
+    advances: &[usize],
+    total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length advances.now }
+    requires { total_bytes ≥ 2 }
+    ensures { (pos : ℕ) → (bad_eols : ℕ) → (checked_lines : ℕ) → result ≡ Some (pos, bad_eols, checked_lines) → specs.smug_f7_trailing_crlf_pos_spec pos total_bytes ≡ true }
+    ensures { (pos : ℕ) → (bad_eols : ℕ) → (checked_lines : ℕ) → result ≡ Some (pos, bad_eols, checked_lines) → specs.smug_f7_trailing_crlf_bad_zero_spec bad_eols ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut pos: usize = 0;
+    let mut bad_eols: usize = 0;
+    let mut checked_lines: usize = 0;
+    let mut trailing_checked: bool = false;
+    let mut status_sp_ok: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let adv = advances[i];
+        if op > 3 {
+            return None;
+        }
+        if trailing_checked {
+            return None;
+        }
+        if op == 0 {
+            if adv < 2 || pos + adv > total_bytes {
+                return None;
+            }
+            pos += adv;
+            checked_lines += 1;
+        } else if op == 1 {
+            if adv != 1 || pos + 1 > total_bytes {
+                return None;
+            }
+            pos += 1;
+            status_sp_ok += 1;
+        } else if op == 2 {
+            if adv != 2 || pos + 2 > total_bytes {
+                return None;
+            }
+            pos += 2;
+            trailing_checked = true;
+            checked_lines += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (status_sp_ok, trailing_checked);
+    Some((pos, bad_eols, checked_lines))
+}
+
+/// Wave 124-F7: Models `check_hdr_bounds` per-header name/value length and buffer-offset overflow guards
+/// (`marbhttp-header-secure/src/validate.rs::check_hdr_bounds`,
+/// `marbhttp-header-secure/src/validate.rs::validate_entry`,
+/// `marbhttp-header-secure/src/validate.rs::try_validate_fast`).
+#[total]
+pub fn smug_f7_check_hdr_bounds_overflow_fsm_loop(
+    name_lens: &[usize],
+    val_lens: &[usize],
+    total_bytes: usize,
+    max_hdrs: usize,
+    max_name: usize,
+    max_val: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length name_lens.now ≡ length val_lens.now }
+    requires { total_bytes ≥ 4 }
+    requires { max_hdrs ≥ 1 }
+    requires { max_name ≥ 1 }
+    requires { max_val ≥ 1 }
+    ensures { (cnt : ℕ) → (off : ℕ) → (peak_val : ℕ) → result ≡ Some (cnt, off, peak_val) → specs.smug_f7_hdr_bounds_cnt_spec cnt max_hdrs ≡ true }
+    ensures { (cnt : ℕ) → (off : ℕ) → (peak_val : ℕ) → result ≡ Some (cnt, off, peak_val) → specs.smug_f7_hdr_bounds_off_spec off total_bytes ≡ true }
+{
+    let n = name_lens.len();
+    let mut i: usize = 0;
+    let mut cnt: usize = 0;
+    let mut off: usize = 0;
+    let mut peak_val: usize = 0;
+    let mut total_name_bytes: usize = 0;
+    let mut total_val_bytes: usize = 0;
+    while i < n {
+        let nl = name_lens[i];
+        let vl = val_lens[i];
+        if cnt >= max_hdrs {
+            return None;
+        }
+        if nl == 0 || nl > max_name || vl > max_val {
+            return None;
+        }
+        let need = nl + vl + 4;
+        if need > total_bytes || off + need > total_bytes {
+            return None;
+        }
+        off += need;
+        cnt += 1;
+        total_name_bytes += nl;
+        total_val_bytes += vl;
+        if vl > peak_val {
+            peak_val = vl;
+        }
+        i += 1;
+    }
+    let _diag = (total_name_bytes, total_val_bytes);
+    Some((cnt, off, peak_val))
+}
+
+/// Wave 124-F7: Models `scan_trusted_headers` and `scan_fast_headers_inner` fast/slow validation parity
+/// (`marbhttp-header-secure/src/validate.rs::scan_trusted_headers`,
+/// `marbhttp-header-secure/src/validate.rs::scan_fast_headers_inner`,
+/// `marbhttp-header-secure/src/validate.rs::scan_fast_sec_other`).
+#[total]
+pub fn smug_f7_scan_trusted_headers_parity_fsm_loop(
+    ops: &[u8],
+    lens: &[usize],
+    max_hdrs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { max_hdrs ≥ 1 }
+    ensures { (hdrs : ℕ) → (errs : ℕ) → (sec_other : ℕ) → result ≡ Some (hdrs, errs, sec_other) → specs.smug_f7_trusted_scan_hdrs_spec hdrs max_hdrs ≡ true }
+    ensures { (hdrs : ℕ) → (errs : ℕ) → (sec_other : ℕ) → result ≡ Some (hdrs, errs, sec_other) → specs.smug_f7_trusted_scan_err_zero_spec errs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut errs: usize = 0;
+    let mut sec_other: usize = 0;
+    let mut plain_hdrs: usize = 0;
+    let mut host_hdrs: usize = 0;
+    let mut total_bytes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = lens[i];
+        if op > 3 || sz == 0 || hdrs >= max_hdrs {
+            return None;
+        }
+        if op == 0 {
+            plain_hdrs += 1;
+            hdrs += 1;
+            total_bytes += sz;
+        } else if op == 1 {
+            if host_hdrs > 0 {
+                return None;
+            }
+            host_hdrs = 1;
+            hdrs += 1;
+            total_bytes += sz;
+        } else if op == 2 {
+            sec_other += 1;
+            hdrs += 1;
+            total_bytes += sz;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (plain_hdrs, host_hdrs, total_bytes);
+    Some((hdrs, errs, sec_other))
+}

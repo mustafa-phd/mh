@@ -210,3 +210,38 @@ abbrev pub cba_f6_bhttp_status_valid_spec : ℕ → Bool
 cba_f6_bhttp_status_valid_spec st = leb 100 st && leb st 599
 
 
+abbrev pub cba_f7_cookie_jar_count_spec : ℕ → ℕ → Bool
+cba_f7_cookie_jar_count_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f7_cookie_jar_bytes_spec : ℕ → ℕ → Bool
+cba_f7_cookie_jar_bytes_spec bytes max_bytes = leb bytes max_bytes
+
+abbrev pub cba_f7_traceparent_hex_len_spec : ℕ → Bool
+cba_f7_traceparent_hex_len_spec len = leb len 55
+
+abbrev pub cba_f7_traceparent_flags_spec : ℕ → Bool
+cba_f7_traceparent_flags_spec flags = leb flags 255
+
+abbrev pub cba_f7_server_timing_metrics_spec : ℕ → ℕ → Bool
+cba_f7_server_timing_metrics_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f7_server_timing_dur_spec : ℕ → ℕ → Bool
+cba_f7_server_timing_dur_spec dur max_dur = leb dur max_dur
+
+abbrev pub cba_f7_trailer_allowlist_passed_spec : ℕ → ℕ → Bool
+cba_f7_trailer_allowlist_passed_spec passed total = leb passed total
+
+abbrev pub cba_f7_trailer_forbidden_zero_spec : ℕ → Bool
+cba_f7_trailer_forbidden_zero_spec forb = eqb forb 0
+
+abbrev pub cba_f7_bytesink_written_spec : ℕ → ℕ → Bool
+cba_f7_bytesink_written_spec written cap = leb written cap
+
+abbrev pub cba_f7_bytesink_chunks_spec : ℕ → ℕ → Bool
+cba_f7_bytesink_chunks_spec chunks total = leb chunks total
+
+abbrev pub cba_f7_bhttp_indet_chunks_spec : ℕ → ℕ → Bool
+cba_f7_bhttp_indet_chunks_spec chunks cap = leb chunks cap
+
+abbrev pub cba_f7_bhttp_indet_bytes_spec : ℕ → ℕ → Bool
+cba_f7_bhttp_indet_bytes_spec bytes max_bytes = leb bytes max_bytes

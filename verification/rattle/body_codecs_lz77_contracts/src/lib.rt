@@ -9829,7 +9829,7 @@ pub fn codec_rfc9842_dcb_dcz_stacked_transcode_fsm_loop(ops: &[u8], sizes: &[usi
         } else if op == 4 {
             if !sha256_ok || finished || sz > 4 { return None; }
             target_enc = sz as u8;
-            let enc_add = if out_bytes > 0 { (out_bytes + 7) / 8 } else { 0 };
+            let enc_add = if out_bytes > 0 { out_bytes.div_ceil(8) } else { 0 };
             recompressed_bytes += enc_add;
         } else if op == 5 {
             if !sha256_ok || finished { return None; }
@@ -10354,3 +10354,284 @@ pub fn codec_f6_deflate_dynamic_huff_kraft_rle_fsm_loop(ops: &[u8], bit_lens: &[
 
 
 
+
+/// Wave 124-F7: Models Zstd FSE table normalization and probability sum conservation (`sum == 1 << acc_log`)
+/// (`marbhttp-body/src/zstd.rs::build_fse_into`,
+/// `marbhttp-body/src/zstd.rs::normalize_fse_counts`,
+/// `marbhttp-body/src/zstd.rs::build_fse_enc_runtime`).
+#[total]
+pub fn lz_f7_zstd_fse_normalize_table_fsm_loop(probs: &[usize], is_less_than_one: &[u8], acc_log: usize) -> Option<(usize, usize, usize)>
+    requires { length probs.now ≡ length is_less_than_one.now }
+    requires { 5 ≤ acc_log }
+    requires { acc_log ≤ 9 }
+    ensures { (log_out : ℕ) → (used : ℕ) → (syms : ℕ) → result ≡ Some (log_out, used, syms) → specs.lz_f7_zstd_fse_log_spec log_out ≡ true }
+    ensures { (log_out : ℕ) → (used : ℕ) → (syms : ℕ) → result ≡ Some (log_out, used, syms) → specs.lz_f7_zstd_fse_sum_spec used 512 ≡ true }
+{
+    let n = probs.len();
+    let table_size: usize = 1usize << (acc_log as u32);
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut syms: usize = 0;
+    let mut low_prob_cnt: usize = 0;
+    let mut high_thresh: usize = table_size;
+    let mut zero_prob_cnt: usize = 0;
+    while i < n {
+        let p = probs[i];
+        let lt1 = is_less_than_one[i];
+        if lt1 > 1 { return None; }
+        if lt1 == 1 {
+            if used + 1 > table_size || high_thresh == 0 { return None; }
+            used += 1;
+            high_thresh -= 1;
+            low_prob_cnt += 1;
+            syms += 1;
+        } else if p == 0 {
+            zero_prob_cnt += 1;
+        } else {
+            if p > table_size || used + p > table_size { return None; }
+            used += p;
+            syms += 1;
+        }
+        i += 1;
+    }
+    let _diag = (low_prob_cnt, high_thresh, zero_prob_cnt);
+    Some((acc_log, used, syms))
+}
+
+/// Wave 124-F7: Models Zstd sequence repeat-offset (`rep[0..3]`) LRU update and LL/ML/OF encoding
+/// (`marbhttp-body/src/zstd.rs::encode_repeat_offset`,
+/// `marbhttp-body/src/zstd.rs::push_zstd_seq`,
+/// `marbhttp-body/src/zstd.rs::encode_ll`).
+#[total]
+pub fn lz_f7_zstd_repeat_offset_seq_fsm_loop(ops: &[u8], dists: &[usize], lls: &[usize], max_seqs: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length dists.now }
+    requires { length ops.now ≡ length lls.now }
+    requires { max_seqs ≥ 1 }
+    ensures { (seqs : ℕ) → (rep1 : ℕ) → (rep_hits : ℕ) → result ≡ Some (seqs, rep1, rep_hits) → specs.lz_f7_zstd_rep_seqs_spec seqs max_seqs ≡ true }
+    ensures { (seqs : ℕ) → (rep1 : ℕ) → (rep_hits : ℕ) → result ≡ Some (seqs, rep1, rep_hits) → specs.lz_f7_zstd_rep_offset_pos_spec rep1 ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut seqs: usize = 0;
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    let mut rep_hits: usize = 0;
+    let mut new_offs: usize = 0;
+    let mut zero_ll_seqs: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let d = dists[i];
+        let ll = lls[i];
+        if op > 3 || seqs >= max_seqs { return None; }
+        if ll == 0 { zero_ll_seqs += 1; }
+        if op == 0 {
+            if d == 0 { return None; }
+            rep3 = rep2;
+            rep2 = rep1;
+            rep1 = d;
+            new_offs += 1;
+        } else if op == 1 {
+            rep_hits += 1;
+        } else if op == 2 {
+            let tmp = rep2;
+            rep2 = rep1;
+            rep1 = tmp;
+            rep_hits += 1;
+        } else {
+            let tmp = rep3;
+            rep3 = rep2;
+            rep2 = rep1;
+            rep1 = tmp;
+            rep_hits += 1;
+        }
+        seqs += 1;
+        i += 1;
+    }
+    let _diag = (rep2, rep3, new_offs, zero_ll_seqs);
+    Some((seqs, rep1, rep_hits))
+}
+
+/// Wave 124-F7: Models Zstd Huffman literal weights (<= 11) and 4-stream parallel literal framing
+/// (`marbhttp-body/src/zstd.rs::build_huff_rank_idx`,
+/// `marbhttp-body/src/zstd.rs::encode_huff_weights_fse`,
+/// `marbhttp-body/src/zstd.rs::finish_huff_literals_streams`).
+#[total]
+pub fn lz_f7_zstd_huff_4stream_weights_fsm_loop(ops: &[u8], vals: &[usize]) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { length ops.now ≥ 1 }
+    ensures { (streams : ℕ) → (max_w : ℕ) → (weight_sum : ℕ) → result ≡ Some (streams, max_w, weight_sum) → specs.lz_f7_zstd_huff_streams_spec streams ≡ true }
+    ensures { (streams : ℕ) → (max_w : ℕ) → (weight_sum : ℕ) → result ≡ Some (streams, max_w, weight_sum) → specs.lz_f7_zstd_huff_weights_spec max_w ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut streams: usize = 0;
+    let mut max_w: usize = 0;
+    let mut weight_sum: usize = 0;
+    let mut syms_weighted: usize = 0;
+    let mut total_lit_bytes: usize = 0;
+    let mut prev_reused: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op > 3 { return None; }
+        if op == 0 {
+            if v > 11 || syms_weighted >= 256 { return None; }
+            if v > 0 {
+                let contrib = 1usize << ((v - 1) as u32);
+                if weight_sum + contrib > 2048 { return None; }
+                weight_sum += contrib;
+                if v > max_w { max_w = v; }
+            }
+            syms_weighted += 1;
+        } else if op == 1 {
+            if streams >= 4 || v == 0 { return None; }
+            streams += 1;
+            total_lit_bytes += v;
+        } else if op == 2 {
+            if max_w == 0 { return None; }
+            prev_reused += 1;
+        } else {
+            streams = 1;
+            total_lit_bytes += v;
+        }
+        i += 1;
+    }
+    let _diag = (syms_weighted, total_lit_bytes, prev_reused);
+    Some((streams, max_w, weight_sum))
+}
+
+/// Wave 124-F7: Models Brotli prefix-tree arena allocation and inverse move-to-front (`apply_inverse_mtf`)
+/// (`marbhttp-body/src/brotli.rs::alloc_arena_region`,
+/// `marbhttp-body/src/brotli.rs::build_prefix_slot_from_lengths`,
+/// `marbhttp-body/src/brotli.rs::apply_inverse_mtf`).
+#[total]
+pub fn lz_f7_brotli_prefix_arena_mtf_fsm_loop(ops: &[u8], sizes: &[usize], arena_cap: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≥ 1 }
+    requires { arena_cap ≥ 16 }
+    ensures { (arena_pos : ℕ) → (mtf_syms : ℕ) → (slots_built : ℕ) → result ≡ Some (arena_pos, mtf_syms, slots_built) → specs.lz_f7_brotli_arena_pos_spec arena_pos arena_cap ≡ true }
+    ensures { (arena_pos : ℕ) → (mtf_syms : ℕ) → (slots_built : ℕ) → result ≡ Some (arena_pos, mtf_syms, slots_built) → specs.lz_f7_brotli_mtf_syms_spec mtf_syms (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut arena_pos: usize = 0;
+    let mut mtf_syms: usize = 0;
+    let mut slots_built: usize = 0;
+    let mut simple_trees: usize = 0;
+    let mut complex_trees: usize = 0;
+    let mut mtf_swaps: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op > 3 { return None; }
+        if op == 0 {
+            if sz == 0 || sz > arena_cap || arena_pos + sz > arena_cap { return None; }
+            arena_pos += sz;
+            slots_built += 1;
+            if sz <= 8 { simple_trees += 1; } else { complex_trees += 1; }
+        } else if op == 1 {
+            if sz > 255 { return None; }
+            mtf_syms += 1;
+            if sz > 0 { mtf_swaps += 1; }
+        } else if op == 2 {
+            if sz > 15 { return None; }
+            slots_built += 1;
+        } else {
+            arena_pos = 0;
+        }
+        i += 1;
+    }
+    let _diag = (simple_trees, complex_trees, mtf_swaps);
+    Some((arena_pos, mtf_syms, slots_built))
+}
+
+/// Wave 124-F7: Models Brotli `wbits` (10..=24) window sizing and 64-byte static dictionary transform bounds
+/// (`marbhttp-body/src/brotli.rs::encode_br_wbits`,
+/// `marbhttp-body/src/brotli.rs::br_win_size_for_bits`,
+/// `marbhttp-body/src/brotli.rs::apply_dict_transform`).
+#[total]
+pub fn lz_f7_brotli_wbits_dict_xform_fsm_loop(ops: &[u8], vals: &[usize], init_wb: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { 10 ≤ init_wb }
+    requires { init_wb ≤ 24 }
+    ensures { (wb : ℕ) → (peak_xlen : ℕ) → (xforms : ℕ) → result ≡ Some (wb, peak_xlen, xforms) → specs.lz_f7_brotli_wbits_spec wb ≡ true }
+    ensures { (wb : ℕ) → (peak_xlen : ℕ) → (xforms : ℕ) → result ≡ Some (wb, peak_xlen, xforms) → specs.lz_f7_brotli_xform_len_spec peak_xlen ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut wb: usize = init_wb;
+    let mut peak_xlen: usize = 0;
+    let mut xforms: usize = 0;
+    let mut ferment_ops: usize = 0;
+    let mut lit_ctx_queries: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op > 3 { return None; }
+        if op == 0 {
+            if v < 10 || v > 24 { return None; }
+            wb = v;
+        } else if op == 1 {
+            if v == 0 || v > 64 { return None; }
+            xforms += 1;
+            if v > peak_xlen { peak_xlen = v; }
+        } else if op == 2 {
+            if v > 64 { return None; }
+            ferment_ops += 1;
+        } else {
+            if v > 63 { return None; }
+            lit_ctx_queries += 1;
+        }
+        i += 1;
+    }
+    let _diag = (ferment_ops, lit_ctx_queries);
+    Some((wb, peak_xlen, xforms))
+}
+
+/// Wave 124-F7: Models Deflate/Gzip/Zlib LZ77 sliding-window distance (<= 32768) and CRC32/Adler32 output cap
+/// (`marbhttp-body/src/codec.rs::DecompressionGuard`,
+/// `marbhttp-body/src/codec.rs::AllowedEncodings`,
+/// `marbhttp-body/src/codec.rs::IdentityCodec`).
+#[total]
+pub fn lz_f7_deflate_lz77_crc_adler_fsm_loop(ops: &[u8], lens: &[usize], dists: &[usize], max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { length ops.now ≡ length dists.now }
+    requires { max_out ≥ 1 }
+    ensures { (peak_dist : ℕ) → (out_bytes : ℕ) → (matches : ℕ) → result ≡ Some (peak_dist, out_bytes, matches) → specs.lz_f7_deflate_lz77_dist_spec peak_dist ≡ true }
+    ensures { (peak_dist : ℕ) → (out_bytes : ℕ) → (matches : ℕ) → result ≡ Some (peak_dist, out_bytes, matches) → specs.lz_f7_deflate_lz77_out_spec out_bytes max_out ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut peak_dist: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut matches: usize = 0;
+    let mut literals: usize = 0;
+    let mut rle_matches: usize = 0;
+    let mut crc_updates: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = lens[i];
+        let d = dists[i];
+        if op > 2 { return None; }
+        if op == 0 {
+            if sz == 0 || out_bytes + sz > max_out { return None; }
+            out_bytes += sz;
+            literals += sz;
+            crc_updates += 1;
+        } else if op == 1 {
+            if sz < 3 || sz > 258 || d == 0 || d > 32768 || d > out_bytes { return None; }
+            if out_bytes + sz > max_out { return None; }
+            out_bytes += sz;
+            matches += 1;
+            if d == 1 { rle_matches += 1; }
+            if d > peak_dist { peak_dist = d; }
+            crc_updates += 1;
+        } else {
+            crc_updates += 1;
+        }
+        i += 1;
+    }
+    let _diag = (literals, rle_matches, crc_updates);
+    Some((peak_dist, out_bytes, matches))
+}

@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_contracts.crate.given use
+    hdr_f7_span_line_meta_parity_fsm_loop-given,
+    hdr_f7_compat_initbuf_restore_fsm_loop-given,
+    hdr_f7_parse_cursor_resume_fsm_loop-given,
+    hdr_f7_method_version_status_fsm_loop-given,
+    hdr_f7_secure_native_packed_bounds_fsm_loop-given,
+    hdr_f7_secure_batch_core_drain_fsm_loop-given,
     hdr_native_req_resp_tier_dispatch_fsm_loop-given,
     hdr_compat_restore_on_err_rollback_fsm_loop-given,
     hdr_for_each_checked_header_slot_fsm_loop-given,
@@ -246,3 +252,39 @@ hdr_fast_1hdr_2hdr_fallback_fsm_loop = record {
   loop-i-measure = λ now. length now.hdr_counts - now.i;
 }
 
+
+abbrev pub hdr_f7_span_line_meta_parity_fsm_loop {𝓁} : hdr_f7_span_line_meta_parity_fsm_loop-given {𝓁, _}
+hdr_f7_span_line_meta_parity_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.pos ≤ now.total_bytes) × (100 ≤ now.last_code) × (now.last_code ≤ 599);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f7_compat_initbuf_restore_fsm_loop {𝓁} : hdr_f7_compat_initbuf_restore_fsm_loop-given {𝓁, _}
+hdr_f7_compat_initbuf_restore_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.init_cnt ≤ now.cap) × (now.rollbacks ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f7_parse_cursor_resume_fsm_loop {𝓁} : hdr_f7_parse_cursor_resume_fsm_loop-given {𝓁, _}
+hdr_f7_parse_cursor_resume_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.off ≤ now.total_bytes) × (now.hdr_cnt ≤ now.max_hdrs);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f7_method_version_status_fsm_loop {𝓁} : hdr_f7_method_version_status_fsm_loop-given {𝓁, _}
+hdr_f7_method_version_status_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.parsed ≤ now.n) × (now.last_ver ≤ 1);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f7_secure_native_packed_bounds_fsm_loop {𝓁} : hdr_f7_secure_native_packed_bounds_fsm_loop-given {𝓁, _}
+hdr_f7_secure_native_packed_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cnt ≤ now.max_hdrs) × (now.end_off ≤ now.total_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_f7_secure_batch_core_drain_fsm_loop {𝓁} : hdr_f7_secure_batch_core_drain_fsm_loop-given {𝓁, _}
+hdr_f7_secure_batch_core_drain_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.done ≤ now.max_msgs) × (now.consumed ≤ now.total_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}

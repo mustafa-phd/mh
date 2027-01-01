@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_contracts.crate.given use
+    h2_f7_tokio_read_buf_hard_cap_fsm_loop-given,
+    h2_f7_coop_per_poll_budget_fsm_loop-given,
+    h2_f7_priority_sched_bucket_pack_fsm_loop-given,
+    h2_f7_raw_frame_header_builtin_fsm_loop-given,
+    h2_f7_settings_12b_ack_bounds_fsm_loop-given,
+    h2_f7_flow_control_window_upd_fsm_loop-given,
+    h2_f7_field_value_list_size_fsm_loop-given,
+    h2_f7_client_pool_sni_coalesce_fsm_loop-given,
     h2_f6_rfc9113_stream_lifecycle_fsm_loop-given,
     h2_f6_rfc9218_extensible_priority_sched_fsm_loop-given,
     h2_f6_settings_ack_and_max_frame_size_fsm_loop-given,
@@ -764,3 +772,51 @@ h2_f6_continuation_atomicity_goaway_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
+
+abbrev pub h2_f7_tokio_read_buf_hard_cap_fsm_loop {𝓁} : h2_f7_tokio_read_buf_hard_cap_fsm_loop-given {𝓁, _}
+h2_f7_tokio_read_buf_hard_cap_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f7_coop_per_poll_budget_fsm_loop {𝓁} : h2_f7_coop_per_poll_budget_fsm_loop-given {𝓁, _}
+h2_f7_coop_per_poll_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f7_priority_sched_bucket_pack_fsm_loop {𝓁} : h2_f7_priority_sched_bucket_pack_fsm_loop-given {𝓁, _}
+h2_f7_priority_sched_bucket_pack_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f7_raw_frame_header_builtin_fsm_loop {𝓁} : h2_f7_raw_frame_header_builtin_fsm_loop-given {𝓁, _}
+h2_f7_raw_frame_header_builtin_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f7_settings_12b_ack_bounds_fsm_loop {𝓁} : h2_f7_settings_12b_ack_bounds_fsm_loop-given {𝓁, _}
+h2_f7_settings_12b_ack_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f7_flow_control_window_upd_fsm_loop {𝓁} : h2_f7_flow_control_window_upd_fsm_loop-given {𝓁, _}
+h2_f7_flow_control_window_upd_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f7_field_value_list_size_fsm_loop {𝓁} : h2_f7_field_value_list_size_fsm_loop-given {𝓁, _}
+h2_f7_field_value_list_size_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f7_client_pool_sni_coalesce_fsm_loop {𝓁} : h2_f7_client_pool_sni_coalesce_fsm_loop-given {𝓁, _}
+h2_f7_client_pool_sni_coalesce_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}

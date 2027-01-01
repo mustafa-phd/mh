@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.uri_range_contracts.crate.given use
+    uri_f7_host_port_swar_parse_fsm_loop-given,
+    uri_f7_simd_byte_ranges_parity_fsm_loop-given,
+    uri_f7_content_range_coalesce_fsm_loop-given,
+    uri_f7_pchar_pct_dot_norm_fsm_loop-given,
+    uri_f7_origin_authority_form_fsm_loop-given,
+    uri_f7_ipv6_literal_zone_fsm_loop-given,
     uri_f6_rfc3986_dotseg_normalize_and_resolve_fsm_loop-given,
     uri_f6_byte_range_coalesce_overlap_guard_fsm_loop-given,
     uri_f6_query_builder_pct_encode_sink_fsm_loop-given,
@@ -842,5 +848,41 @@ uri_f6_query_builder_pct_encode_sink_fsm_loop = record {
 abbrev pub uri_f6_authority_host_port_and_if_range_fsm_loop {𝓁} : uri_f6_authority_host_port_and_if_range_fsm_loop-given {𝓁, _}
 uri_f6_authority_host_port_and_if_range_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.resolved ≤ now.max_res) × (now.last_port ≤ 65535);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f7_host_port_swar_parse_fsm_loop {𝓁} : uri_f7_host_port_swar_parse_fsm_loop-given {𝓁, _}
+uri_f7_host_port_swar_parse_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.parsed ≤ now.total_bytes) × (now.port ≤ 65535);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f7_simd_byte_ranges_parity_fsm_loop {𝓁} : uri_f7_simd_byte_ranges_parity_fsm_loop-given {𝓁, _}
+uri_f7_simd_byte_ranges_parity_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cnt ≤ now.max_ranges) × (now.bytes ≤ now.total_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f7_content_range_coalesce_fsm_loop {𝓁} : uri_f7_content_range_coalesce_fsm_loop-given {𝓁, _}
+uri_f7_content_range_coalesce_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.starts.now) × (now.i ≤ now.n) × (now.max_end ≤ now.entity_len) × (now.cnt ≤ now.max_ranges);
+  loop-i-measure = λ now. length now.starts - now.i;
+}
+
+abbrev pub uri_f7_pchar_pct_dot_norm_fsm_loop {𝓁} : uri_f7_pchar_pct_dot_norm_fsm_loop-given {𝓁, _}
+uri_f7_pchar_pct_dot_norm_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_len ≤ now.in_len) × (now.depth ≤ now.max_depth);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f7_origin_authority_form_fsm_loop {𝓁} : uri_f7_origin_authority_form_fsm_loop-given {𝓁, _}
+uri_f7_origin_authority_form_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.parsed ≤ now.n) × (now.errs ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f7_ipv6_literal_zone_fsm_loop {𝓁} : uri_f7_ipv6_literal_zone_fsm_loop-given {𝓁, _}
+uri_f7_ipv6_literal_zone_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.groups ≤ 8) × (now.zlen ≤ now.max_zone);
   loop-i-measure = λ now. length now.ops - now.i;
 }
