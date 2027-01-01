@@ -101,10 +101,13 @@ impl core::iter::FusedIterator for LinkIter<'_> {}
 pub struct Link<'a> {
     raw: &'a [u8],
 }
-crate::priv_fns! {
-    #[inline(always)] fn is_valid_target_byte(b: u8) -> bool => b > 0x20 && b < 0x7f && b != b'<' && b != b'>';
-    #[inline(always)] fn target_stop_mask(w: u64) -> u64 =>
-        (((w.wrapping_sub(0x2121_2121_2121_2121) & !w) | w | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080) | word_has_mask(w, b'<') | word_has_mask(w, b'>');
+#[inline(always)]
+fn is_valid_target_byte(b: u8) -> bool {
+    b > 0x20 && b < 0x7f && b != b'<' && b != b'>'
+}
+#[inline(always)]
+fn target_stop_mask(w: u64) -> u64 {
+    (((w.wrapping_sub(0x2121_2121_2121_2121) & !w) | w | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080) | word_has_mask(w, b'<') | word_has_mask(w, b'>')
 }
 #[inline]
 fn is_valid_target(t: &[u8]) -> bool {
@@ -206,14 +209,18 @@ fn write_param<S: ByteSink>(name: &[u8], value: &[u8], out: &mut S) -> Result<()
 }
 impl<'a> LinkValue<'a> {
     crate::pub_getters! {
-        "Creates a parameter-free [`LinkValue`] targeting `target`." => const fn new(target: &'a [u8]) -> Self = Self { target, params: b"" };
-        #[inline(always)] const params(&self) -> LinkParamsIter<'a> => LinkParamsIter { rest: self.params }, "Returns a zero-copy iterator over all [`LinkParam`] entries of this link-value.";
-        "Looks up the first parameter matching `name` (ASCII case-insensitive)." => param(&self, name: &[u8]) -> Option<LinkParam<'a>> = self.params().find(|p| eq_ascii_ci_fast(p.name, name));
-        "Returns the first `rel` parameter value, if present." => rel(&self) -> Option<&'a [u8]> = self.param(b"rel").map(|p| p.value);
-        "Returns the first `title` parameter value, if present." => title(&self) -> Option<&'a [u8]> = self.param(b"title").map(|p| p.value);
-        "Returns the first `type` parameter value, if present." => media_type(&self) -> Option<&'a [u8]> = self.param(b"type").map(|p| p.value);
-        "Returns the first `hreflang` parameter value, if present." => hreflang(&self) -> Option<&'a [u8]> = self.param(b"hreflang").map(|p| p.value);
-        "Transactionally validates and encodes this [`LinkValue`] into `out`." => sink encode(&self, out) -> Result<usize, LinkError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
+    "Creates a parameter-free [`LinkValue`] targeting `target`." => const fn new(target: &'a [u8]) -> Self = Self { target, params: b"" };
+    #[inline(always)] const params(&self) -> LinkParamsIter<'a> => LinkParamsIter { rest: self.params }, "Returns a zero-copy iterator over all [`LinkParam`] entries of this link-value.";
+    "Looks up the first parameter matching `name` (ASCII case-insensitive)." => param(&self, name: &[u8]) -> Option<LinkParam<'a>> = self.params().find(|p| eq_ascii_ci_fast(p.name, name));
+    "Returns the first `rel` parameter value, if present." => rel(&self) -> Option<&'a [u8]> = self.param(b"rel").map(|p| p.value);
+    "Returns the first `title` parameter value, if present." => title(&self) -> Option<&'a [u8]> = self.param(b"title").map(|p| p.value);
+    "Returns the first `type` parameter value, if present." => media_type(&self) -> Option<&'a [u8]> = self.param(b"type").map(|p| p.value);
+    "Returns the first `hreflang` parameter value, if present." => hreflang(&self) -> Option<&'a [u8]> = self.param(b"hreflang").map(|p| p.value);
+    }
+    #[doc = "Transactionally validates and encodes this [`LinkValue`] into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Parses a single RFC 8288 `link-value` (trimmed of surrounding OWS)."]
     #[inline]
@@ -261,12 +268,18 @@ impl<'a> LinkValue<'a> {
 }
 impl<'a> Link<'a> {
     crate::pub_getters! {
-        "Parses and validates an RFC 8288 `Link` header value containing one or more comma-separated link-values." => fn parse(input: &'a [u8]) -> Result<Self, LinkError> = parse_link(input);
-        #[inline(always)] const iter(&self) -> LinkIter<'a> => LinkIter { rest: self.raw }, "Returns a zero-copy iterator over all validated [`LinkValue`] entries.";
-        #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the underlying validated raw `Link` header slice.";
-        "Transactionally encodes this [`Link`] header value into `out`." => sink encode(&self, out) -> Result<usize, LinkError> = crate::sink::write_atomic_slice(out, self.raw);
-        "Returns the first [`LinkValue`] whose `rel` parameter includes `relation` (ASCII case-insensitive)." =>
-            fn find_rel(&self, relation: &[u8]) -> Option<LinkValue<'a>> = self.iter().find(|lv| lv.has_rel(relation));
+    "Parses and validates an RFC 8288 `Link` header value containing one or more comma-separated link-values." => fn parse(input: &'a [u8]) -> Result<Self, LinkError> = parse_link(input);
+    #[inline(always)] const iter(&self) -> LinkIter<'a> => LinkIter { rest: self.raw }, "Returns a zero-copy iterator over all validated [`LinkValue`] entries.";
+    #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the underlying validated raw `Link` header slice.";
+    }
+    #[doc = "Transactionally encodes this [`Link`] header value into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
+        crate::sink::write_atomic_slice(out, self.raw)
+    }
+    crate::pub_getters! {
+    "Returns the first [`LinkValue`] whose `rel` parameter includes `relation` (ASCII case-insensitive)." =>
+                fn find_rel(&self, relation: &[u8]) -> Option<LinkValue<'a>> = self.iter().find(|lv| lv.has_rel(relation));
     }
 }
 /// Validates an RFC 8288 `Link` header value and invokes `visit` for each [`LinkValue`] in a single pass, returning the number of link-values visited.
@@ -297,11 +310,16 @@ pub fn parse_link_each<'a>(input: &'a [u8], mut visit: impl FnMut(LinkValue<'a>)
     ensure!(count > 0, LinkError::Empty);
     Ok(count)
 }
-crate::pub_getters! {
-    fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> =>
-        { let s = trim_ows(input); parse_link_each(s, |_| {})?; Ok(Link { raw: s }) }, "Parses and validates an RFC 8288 `Link` header value into a zero-copy [`Link`].";
-    #[inline] fn encode_link_value[S: ByteSink + ?Sized](target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> =>
-        encode_link_value_dyn(target, params, &mut crate::sink::DynSinkRef(out)), "Transactionally validates and encodes a single RFC 8288 `link-value` (`<target>; k=v...`) into `out`.";
+#[doc = "Parses and validates an RFC 8288 `Link` header value into a zero-copy [`Link`]."]
+pub fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> {
+    let s = trim_ows(input);
+    parse_link_each(s, |_| {})?;
+    Ok(Link { raw: s })
+}
+#[doc = "Transactionally validates and encodes a single RFC 8288 `link-value` (`<target>; k=v...`) into `out`."]
+#[inline]
+pub fn encode_link_value<S: ByteSink + ?Sized>(target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> {
+    encode_link_value_dyn(target, params, &mut crate::sink::DynSinkRef(out))
 }
 #[inline]
 fn try_encode_bare_target(target: &[u8], no_params: bool, out: &mut dyn ByteSink) -> Result<Option<usize>, LinkError> {

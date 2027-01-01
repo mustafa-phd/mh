@@ -52,27 +52,55 @@ pub enum ContentRange {
         complete_len: u64,
     },
 }
-crate::priv_fns! {
-    #[inline(always)] fn write_lit(dst: &mut [u8], pos: &mut usize, lit: &[u8]) => { dst[*pos..*pos + lit.len()].copy_from_slice(lit); *pos += lit.len(); };
-    #[inline] pub(crate) fn write_u64_dec_sink[S: ByteSink + ?Sized](v: u64, out: &mut S) -> Result<usize, SinkOverflow> => { let b = out.len(); crate::_swar::write_u64_sink(v, out)?; Ok(out.len() - b) };
-    #[inline(always)] fn is_bytes_unit(p: &[u8]) -> bool => eq_ascii_4(p, 0, b"byte") && (p[4] | 0x20) == b's';
+#[inline(always)]
+fn write_lit(dst: &mut [u8], pos: &mut usize, lit: &[u8]) {
+    dst[*pos..*pos + lit.len()].copy_from_slice(lit);
+    *pos += lit.len();
+}
+#[inline]
+pub(crate) fn write_u64_dec_sink<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, SinkOverflow> {
+    let b = out.len();
+    crate::_swar::write_u64_sink(v, out)?;
+    Ok(out.len() - b)
+}
+#[inline(always)]
+fn is_bytes_unit(p: &[u8]) -> bool {
+    eq_ascii_4(p, 0, b"byte") && (p[4] | 0x20) == b's'
 }
 impl ContentRange {
     crate::pub_getters! {
-        "Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`." =>
-            const fn bytes(range: ResolvedByteRange, complete_len: Option<u64>) -> Self = Self::Bytes { start: range.start, end: range.end, complete_len };
-        "Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`)." => const fn unsatisfied(complete_len: u64) -> Self = Self::Unsatisfied { complete_len };
-        "Parses an RFC 9110 §14.4 `Content-Range` header value." => fn parse(input: &[u8]) -> Result<Self, RangeError> = parse_content_range(input);
-        "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows." =>
-            fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
-        #[inline] fn format_into['a](&self, buf: &'a mut [u8]) -> Option<&'a str> => { crate::ret_if!(!self.is_valid(), None); let n = self.write_into_slice(buf)?; core::str::from_utf8(&buf[..n]).ok() },
-            "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small.";
+    "Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`." =>
+                const fn bytes(range: ResolvedByteRange, complete_len: Option<u64>) -> Self = Self::Bytes { start: range.start, end: range.end, complete_len };
+    "Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`)." => const fn unsatisfied(complete_len: u64) -> Self = Self::Unsatisfied { complete_len };
+    "Parses an RFC 9110 §14.4 `Content-Range` header value." => fn parse(input: &[u8]) -> Result<Self, RangeError> = parse_content_range(input);
     }
-    crate::priv_fns! {
-        #[inline(always)] const fn is_valid(self) -> bool =>
-            match self { Self::Bytes { start, end, complete_len: Some(len) } => start <= end && end < len, Self::Bytes { start, end, complete_len: None } => start <= end, Self::Unsatisfied { .. } => true, };
-        #[inline(never)] fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> =>
-            { crate::bail_if!(!self.is_valid(), SinkOverflow); let mut buf = [0u8; 72]; let n = self.write_into_slice(&mut buf).ok_or(SinkOverflow)?; out.try_extend_from_slice(&buf[..n])?; Ok(n) };
+    #[doc = "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+    }
+    #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."]
+    #[inline]
+    pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
+        crate::ret_if!(!self.is_valid(), None);
+        let n = self.write_into_slice(buf)?;
+        core::str::from_utf8(&buf[..n]).ok()
+    }
+    #[inline(always)]
+    const fn is_valid(self) -> bool {
+        match self {
+            Self::Bytes { start, end, complete_len: Some(len) } => start <= end && end < len,
+            Self::Bytes { start, end, complete_len: None } => start <= end,
+            Self::Unsatisfied { .. } => true,
+        }
+    }
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
+        crate::bail_if!(!self.is_valid(), SinkOverflow);
+        let mut buf = [0u8; 72];
+        let n = self.write_into_slice(&mut buf).ok_or(SinkOverflow)?;
+        out.try_extend_from_slice(&buf[..n])?;
+        Ok(n)
     }
     #[inline]
     fn write_into_slice(&self, dst: &mut [u8]) -> Option<usize> {
@@ -117,11 +145,15 @@ impl fmt::Display for ContentRange {
         f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?)
     }
 }
-crate::pub_getters! {
-    #[inline] fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str> =>
-        ContentRange::bytes(range, complete_len).format_into(buf), "Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation.";
-    #[inline] fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str> =>
-        ContentRange::unsatisfied(complete_len).format_into(buf), "Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`.";
+#[doc = "Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation."]
+#[inline]
+pub fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str> {
+    ContentRange::bytes(range, complete_len).format_into(buf)
+}
+#[doc = "Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`."]
+#[inline]
+pub fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str> {
+    ContentRange::unsatisfied(complete_len).format_into(buf)
 }
 #[cold]
 #[inline(never)]

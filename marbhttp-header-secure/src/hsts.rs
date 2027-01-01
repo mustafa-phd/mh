@@ -29,9 +29,13 @@ crate::doc_struct! {
 }
 impl StrictTransportSecurity {
     crate::pub_getters! {
-        "Creates a new `StrictTransportSecurity` value with `max_age` seconds and both flags disabled." => const fn new(max_age: u64) -> Self = Self { max_age, include_sub_domains: false, preload: false };
-        "Parses an RFC 6797 `Strict-Transport-Security` header value." => fn parse(input: &[u8]) -> Result<Self, HstsError> = parse_hsts(input);
-        "Formats this HSTS header value into `dst` without allocation, returning `None` if `dst` is too small." => fn format_into(&self, dst: &mut [u8]) -> Option<usize> = self.write_into_slice(dst);
+    "Creates a new `StrictTransportSecurity` value with `max_age` seconds and both flags disabled." => const fn new(max_age: u64) -> Self = Self { max_age, include_sub_domains: false, preload: false };
+    "Parses an RFC 6797 `Strict-Transport-Security` header value." => fn parse(input: &[u8]) -> Result<Self, HstsError> = parse_hsts(input);
+    }
+    #[doc = "Formats this HSTS header value into `dst` without allocation, returning `None` if `dst` is too small."]
+    #[inline]
+    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
+        self.write_into_slice(dst)
     }
     crate::const_setters! {
         #[doc = "Consuming builder setter for `includeSubDomains`."] with_include_sub_domains(value: bool) => include_sub_domains = value,
@@ -69,9 +73,14 @@ impl fmt::Display for StrictTransportSecurity {
         f.write_str(core::str::from_utf8(&buf[..n]).map_err(|_| fmt::Error)?)
     }
 }
-crate::priv_fns! {
-    #[inline(always)] fn skip_delim(input: &[u8], i: &mut usize) -> Result<(), HstsError> =>
-        { *i = skip_ows(input, *i); if *i < input.len() { ensure!(input[*i] == b';', HstsError::InvalidSyntax); *i += 1; } Ok(()) };
+#[inline(always)]
+fn skip_delim(input: &[u8], i: &mut usize) -> Result<(), HstsError> {
+    *i = skip_ows(input, *i);
+    if *i < input.len() {
+        ensure!(input[*i] == b';', HstsError::InvalidSyntax);
+        *i += 1;
+    }
+    Ok(())
 }
 #[cold]
 #[inline(never)]

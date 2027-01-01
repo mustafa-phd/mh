@@ -78,11 +78,17 @@ impl core::fmt::Display for SinkOverflow {
 impl core::error::Error for SinkOverflow {}
 impl<'a> SliceSink<'a> {
     crate::pub_getters! {
-        #[inline(always)] fn new(buf: &'a mut [u8]) -> Self => Self { buf, pos: 0 }, "Wraps `buf` as an empty [`SliceSink`].";
-        #[inline(always)] as_slice(&self) -> &[u8] => &self.buf[..self.pos], "Returns the written prefix of the backing buffer.";
-        #[inline(always)] into_written(self) -> &'a [u8] => &self.buf[..self.pos], "Consumes the sink and returns the written prefix with lifetime `'a`.";
-        #[inline(always)] fn clear(&mut self) => self.pos = 0, "Resets the write cursor to zero.";
-        #[inline(always)] fn remaining(&self) -> usize => self.buf.len() - self.pos, "Returns the remaining writable capacity in bytes.";
+    #[inline(always)] fn new(buf: &'a mut [u8]) -> Self => Self { buf, pos: 0 }, "Wraps `buf` as an empty [`SliceSink`].";
+    #[inline(always)] as_slice(&self) -> &[u8] => &self.buf[..self.pos], "Returns the written prefix of the backing buffer.";
+    #[inline(always)] into_written(self) -> &'a [u8] => &self.buf[..self.pos], "Consumes the sink and returns the written prefix with lifetime `'a`.";
+    }
+    #[doc = "Resets the write cursor to zero."]
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.pos = 0
+    }
+    crate::pub_getters! {
+    #[inline(always)] fn remaining(&self) -> usize => self.buf.len() - self.pos, "Returns the remaining writable capacity in bytes.";
     }
 }
 impl ByteSink for SliceSink<'_> {
@@ -135,11 +141,15 @@ mod alloc_sinks {
     }
     impl<'a> BoundedVecSink<'a> {
         crate::pub_getters! {
-            #[inline(always)] fn new(buf: &'a mut alloc::vec::Vec<u8>, limit: usize) -> Self => Self { buf, limit }, "Wraps `buf` as a [`BoundedVecSink`] capped at `limit` total bytes.";
-            #[inline(always)] as_slice(&self) -> &[u8] => self.buf.as_slice(), "Returns the current bytes in the backing buffer.";
-            #[inline(always)] const limit(&self) -> usize => self.limit, "Returns the configured byte limit.";
-            #[inline(always)] remaining(&self) -> usize => self.limit.saturating_sub(self.buf.len()), "Returns the remaining writable capacity before reaching `limit`.";
-            #[inline(always)] fn clear(&mut self) => self.buf.clear(), "Clears the backing buffer while retaining its allocation.";
+        #[inline(always)] fn new(buf: &'a mut alloc::vec::Vec<u8>, limit: usize) -> Self => Self { buf, limit }, "Wraps `buf` as a [`BoundedVecSink`] capped at `limit` total bytes.";
+        #[inline(always)] as_slice(&self) -> &[u8] => self.buf.as_slice(), "Returns the current bytes in the backing buffer.";
+        #[inline(always)] const limit(&self) -> usize => self.limit, "Returns the configured byte limit.";
+        #[inline(always)] remaining(&self) -> usize => self.limit.saturating_sub(self.buf.len()), "Returns the remaining writable capacity before reaching `limit`.";
+        }
+        #[doc = "Clears the backing buffer while retaining its allocation."]
+        #[inline(always)]
+        pub fn clear(&mut self) {
+            self.buf.clear()
         }
     }
     impl ByteSink for BoundedVecSink<'_> {
@@ -290,18 +300,57 @@ pub(crate) enum StackSpillBuf<const N: usize> {
 }
 #[cfg(any(feature = "alloc", feature = "extensions"))]
 impl<const N: usize> StackSpillBuf<N> {
-    crate::priv_fns! {
-        #[inline(always)] pub(crate) fn new() -> Self => Self::Inline { buf: [0u8; N], len: 0 };
-        #[cfg(feature = "extensions")] #[inline(always)] pub(crate) fn is_empty(&self) -> bool => self.as_slice().is_empty();
-        #[cfg(feature = "extensions")] #[inline(always)] pub(crate) fn last(&self) -> Option<u8> => self.as_slice().last().copied();
-        #[cfg(feature = "alloc")] #[inline(always)] pub(crate) fn is_inline(&self) -> bool => matches!(self, Self::Inline { .. });
-        #[cfg(feature = "alloc")] #[inline(always)] pub(crate) fn with_zeroed(reserve: usize) -> Self =>
-            if reserve <= N { Self::Inline { buf: [0u8; N], len: reserve as u16 } } else { Self::Heap(alloc::vec![0u8; reserve]) };
-        #[inline(always)] pub(crate) fn as_slice(&self) -> &[u8] => match self { Self::Inline { buf, len } => &buf[..*len as usize], #[cfg(feature = "alloc")] Self::Heap(v) => v, };
-        #[cfg(feature = "alloc")] #[inline(always)] pub(crate) fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> =>
-            match self { Self::Inline { buf, len } => Some((buf, *len as usize)), Self::Heap(_) => None, };
-        #[cfg(feature = "alloc")] #[inline(always)] pub(crate) fn inline_buf_and_len_mut(&mut self) -> Option<(&mut [u8; N], &mut u16)> =>
-            match self { Self::Inline { buf, len } => Some((buf, len)), Self::Heap(_) => None, };
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self::Inline { buf: [0u8; N], len: 0 }
+    }
+    #[cfg(feature = "extensions")]
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+    #[cfg(feature = "extensions")]
+    #[inline(always)]
+    pub(crate) fn last(&self) -> Option<u8> {
+        self.as_slice().last().copied()
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn with_zeroed(reserve: usize) -> Self {
+        if reserve <= N {
+            Self::Inline { buf: [0u8; N], len: reserve as u16 }
+        } else {
+            Self::Heap(alloc::vec![0u8; reserve])
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            #[cfg(feature = "alloc")]
+            Self::Heap(v) => v,
+        }
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn inline_slice_mut(&mut self) -> Option<(&mut [u8; N], usize)> {
+        match self {
+            Self::Inline { buf, len } => Some((buf, *len as usize)),
+            Self::Heap(_) => None,
+        }
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn inline_buf_and_len_mut(&mut self) -> Option<(&mut [u8; N], &mut u16)> {
+        match self {
+            Self::Inline { buf, len } => Some((buf, len)),
+            Self::Heap(_) => None,
+        }
     }
     #[cfg(feature = "alloc")]
     #[inline(always)]
@@ -498,9 +547,10 @@ impl<'a, S: ByteSink + ?Sized> DynSinkRef<'a, S> {
         #[inline(always)] fn new(sink: &'a mut S) -> Self => Self(sink), "Wraps a mutable [`ByteSink`] reference so it can be passed as `&mut dyn ByteSink`.";
     }
 }
-crate::pub_getters! {
-    #[inline(always)] fn as_dyn_sink[S: ByteSink + ?Sized](sink: &mut S) -> DynSinkRef<'_, S> =>
-        DynSinkRef(sink), "Wraps `sink` in a [`DynSinkRef`] so generic callers can invoke `&mut dyn ByteSink` helpers without monomorphization bloat.";
+#[doc = "Wraps `sink` in a [`DynSinkRef`] so generic callers can invoke `&mut dyn ByteSink` helpers without monomorphization bloat."]
+#[inline(always)]
+pub fn as_dyn_sink<S: ByteSink + ?Sized>(sink: &mut S) -> DynSinkRef<'_, S> {
+    DynSinkRef(sink)
 }
 impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
     #[inline(always)]
@@ -551,13 +601,38 @@ pub(crate) struct StageSink<'a, const N: usize> {
     pos: usize,
 }
 impl<'a, const N: usize> StageSink<'a, N> {
-    crate::priv_fns! {
-        #[inline(always)] pub(crate) fn new(inner: &'a mut dyn ByteSink) -> Self => Self { inner, buf: [0u8; N], pos: 0 };
-        #[inline(always)] pub(crate) fn finish(self) -> Result<(), SinkOverflow> => { if self.pos > 0 { self.inner.try_extend_from_slice(&self.buf[..self.pos])?; } Ok(()) };
-        #[inline(always)] pub(crate) fn finish_with(mut self, tail: &[u8]) -> Result<(), SinkOverflow> => { self.try_extend_from_slice(tail)?; self.finish() };
-        #[cold] #[inline(never)] pub(crate) fn flush(&mut self) -> Result<(), SinkOverflow> => { if self.pos > 0 { self.inner.try_extend_from_slice(&self.buf[..self.pos])?; self.pos = 0; } Ok(()) };
-        #[inline(always)] pub(crate) fn push_hdr(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> =>
-            { if self.pos + step <= N { crate::http1_encode::write_hdr_to(&mut self.buf, &mut self.pos, n, v); return Ok(()); } self.push_hdr_slow(n, v, step) };
+    #[inline(always)]
+    pub(crate) fn new(inner: &'a mut dyn ByteSink) -> Self {
+        Self { inner, buf: [0u8; N], pos: 0 }
+    }
+    #[inline(always)]
+    pub(crate) fn finish(self) -> Result<(), SinkOverflow> {
+        if self.pos > 0 {
+            self.inner.try_extend_from_slice(&self.buf[..self.pos])?;
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    pub(crate) fn finish_with(mut self, tail: &[u8]) -> Result<(), SinkOverflow> {
+        self.try_extend_from_slice(tail)?;
+        self.finish()
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn flush(&mut self) -> Result<(), SinkOverflow> {
+        if self.pos > 0 {
+            self.inner.try_extend_from_slice(&self.buf[..self.pos])?;
+            self.pos = 0;
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    pub(crate) fn push_hdr(&mut self, n: &[u8], v: &[u8], step: usize) -> Result<(), SinkOverflow> {
+        if self.pos + step <= N {
+            crate::http1_encode::write_hdr_to(&mut self.buf, &mut self.pos, n, v);
+            return Ok(());
+        }
+        self.push_hdr_slow(n, v, step)
     }
     #[inline(always)]
     pub(crate) fn push_prefixed(&mut self, prefix: &[u8], val: &[u8]) -> Result<(), SinkOverflow> {

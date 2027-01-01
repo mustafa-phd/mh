@@ -53,32 +53,73 @@ macro_rules! impl_head_map_methods {
         impl_head_map_methods!(@typed_builder $kind, typed_header => typed_insert, "Encodes and inserts or replaces a [`TypedHeader`]");
         impl_head_map_methods!(@typed_builder $kind, append_typed_header => typed_append, "Encodes and appends a [`TypedHeader`] without removing existing values");
         crate::pub_getters! {
-            "Returns the first raw value for `key`, if present." => fn get_header[K: HeaderKey](&self, key: K) -> Option<&[u8]> = self.headers.get(key);
-            "Returns the first UTF-8 value for `key`, or `None` if absent." => fn get_header_str[K: HeaderKey](&self, key: K) -> Option<Result<&str, core::str::Utf8Error>> = self.headers.get_str(key);
-            "Returns an iterator over all raw values for `key` in insertion order." => fn get_all_headers[K: HeaderKey](&self, key: K) -> HeaderMapValues<'_> = self.headers.get_all(key);
-            "Looks up and decodes the first [`TypedHeader`] value." => fn typed_get['a, H: TypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = self.headers.typed_get();
-            "Looks up and decodes the first [`TypedHeader`] value, returning `Ok(None)` if absent." =>
+"Returns the first raw value for `key`, if present." => fn get_header[K: HeaderKey](&self, key: K) -> Option<&[u8]> = self.headers.get(key);
+"Returns the first UTF-8 value for `key`, or `None` if absent." => fn get_header_str[K: HeaderKey](&self, key: K) -> Option<Result<&str, core::str::Utf8Error>> = self.headers.get_str(key);
+"Returns an iterator over all raw values for `key` in insertion order." => fn get_all_headers[K: HeaderKey](&self, key: K) -> HeaderMapValues<'_> = self.headers.get_all(key);
+"Looks up and decodes the first [`TypedHeader`] value." => fn typed_get['a, H: TypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = self.headers.typed_get();
+"Looks up and decodes the first [`TypedHeader`] value, returning `Ok(None)` if absent." =>
                 fn typed_try_get['a, H: TypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.headers.typed_try_get();
-            "Returns an iterator decoding all values for [`TypedHeader`] `H` in insertion order." =>
+"Returns an iterator decoding all values for [`TypedHeader`] `H` in insertion order." =>
                 fn typed_get_all['a, H: TypedHeader<'a> + 'a](&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a = self.headers.typed_get_all();
-            "Decodes and combines all values for [`CombinableTypedHeader`] `H` in insertion order." =>
+"Decodes and combines all values for [`CombinableTypedHeader`] `H` in insertion order." =>
                 fn typed_get_combined['a, H: CombinableTypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = self.headers.typed_get_combined();
-            "Decodes and combines all values for [`CombinableTypedHeader`] `H`, returning `Ok(None)` if absent." =>
+"Decodes and combines all values for [`CombinableTypedHeader`] `H`, returning `Ok(None)` if absent." =>
                 fn typed_try_get_combined['a, H: CombinableTypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.headers.typed_try_get_combined();
-            #[inline(always)] const version(&self) -> u8 => self.version, "Returns the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
-            #[inline(always)] const headers(&self) -> &HeaderMap => &self.headers, "Returns a shared reference to the [`HeaderMap`].";
-            #[inline(always)] "Returns a mutable reference to the [`HeaderMap`]." => const fn headers_mut(&mut self) -> &mut HeaderMap = &mut self.headers;
-            "Consumes this builder and returns the owned [`HeaderMap`]." => into_headers(self) -> HeaderMap = self.headers;
-            "Strips RFC 9110 §7.6.1 hop-by-hop headers in place." => fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) -> () = sanitize_hop_by_hop(&mut self.headers, keep_te_trailers);
-            #[inline(always)] const extensions(&self) -> &Extensions => &self.extensions, "Returns a shared reference to the [`Extensions`] type map.";
-            #[inline(always)] "Returns a mutable reference to the [`Extensions`] type map." => const fn extensions_mut(&mut self) -> &mut Extensions = &mut self.extensions;
-            "Replaces the underlying [`HeaderMap`]." => fn with_headers(mut self, headers: HeaderMap) -> Self = { self.headers = headers; self };
-            "Replaces the underlying [`Extensions`] type map." => fn with_extensions(mut self, extensions: Extensions) -> Self = { self.extensions = extensions; self };
-            "Inserts a typed extension value." => fn extension[T: Clone + Send + Sync + 'static](mut self, value: T) -> Self = { let _ = self.extensions.insert(value); self };
-            "Sets the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1) atomically." =>
-                fn set_version(&mut self, version: u8) -> Result<(), SecureError> = { ensure!(version <= 1, SecureError::Parse(ParseError::Invalid)); self.version = version; Ok(()) };
-            "Builder variant of [`Self::set_version`] (`0` for HTTP/1.0, `1` for HTTP/1.1)." => fn with_version(mut self, version: u8) -> Result<Self, SecureError> = { self.set_version(version)?; Ok(self) };
-        }
+#[inline(always)] const version(&self) -> u8 => self.version, "Returns the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
+#[inline(always)] const headers(&self) -> &HeaderMap => &self.headers, "Returns a shared reference to the [`HeaderMap`].";
+}
+            #[doc = "Returns a mutable reference to the [`HeaderMap`]."]
+            #[inline(always)]
+            pub const fn headers_mut(&mut self) -> &mut HeaderMap {
+                &mut self.headers
+            }
+            crate::pub_getters! {
+                "Consumes this builder and returns the owned [`HeaderMap`]." => into_headers(self) -> HeaderMap = self.headers;
+            }
+            #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers in place."]
+            #[inline]
+            pub fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) {
+                sanitize_hop_by_hop(&mut self.headers, keep_te_trailers)
+            }
+            crate::pub_getters! {
+                #[inline(always)] const extensions(&self) -> &Extensions => &self.extensions, "Returns a shared reference to the [`Extensions`] type map.";
+            }
+            #[doc = "Returns a mutable reference to the [`Extensions`] type map."]
+            #[inline(always)]
+            pub const fn extensions_mut(&mut self) -> &mut Extensions {
+                &mut self.extensions
+            }
+            #[doc = "Replaces the underlying [`HeaderMap`]."]
+            #[inline]
+            pub fn with_headers(mut self, headers: HeaderMap) -> Self {
+                self.headers = headers;
+                self
+            }
+            #[doc = "Replaces the underlying [`Extensions`] type map."]
+            #[inline]
+            pub fn with_extensions(mut self, extensions: Extensions) -> Self {
+                self.extensions = extensions;
+                self
+            }
+            #[doc = "Inserts a typed extension value."]
+            #[inline]
+            pub fn extension<T: Clone + Send + Sync + 'static>(mut self, value: T) -> Self {
+                let _ = self.extensions.insert(value);
+                self
+            }
+            #[doc = "Sets the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1) atomically."]
+            #[inline]
+            pub fn set_version(&mut self, version: u8) -> Result<(), SecureError> {
+                ensure!(version <= 1, SecureError::Parse(ParseError::Invalid));
+                self.version = version;
+                Ok(())
+            }
+            #[doc = "Builder variant of [`Self::set_version`] (`0` for HTTP/1.0, `1` for HTTP/1.1)."]
+            #[inline]
+            pub fn with_version(mut self, version: u8) -> Result<Self, SecureError> {
+                self.set_version(version)?;
+                Ok(self)
+            }
     };
 }
 #[inline(never)]
@@ -434,16 +475,31 @@ impl ResponseHead {
     }
     impl_head_map_methods!("response");
     crate::pub_getters! {
-        #[inline(always)] const status(&self) -> u16 => self.status, "Returns the numeric HTTP status code (`100..=599`).";
-        #[inline(always)] const reason(&self) -> &'static str => canonical_reason(self.status), "Returns the canonical RFC 9110 reason phrase for [`Self::status`].";
-        "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place." =>
-            fn apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> = preset.apply_to_header_map(&mut self.headers);
-        #[inline] fn set_status(&mut self, status: u16) -> Result<(), SecureError> =>
-            { ensure!((100..=599).contains(&status), SecureError::Parse(ParseError::Invalid)); self.status = status; Ok(()) }, "Atomically validates and updates the numeric HTTP status code (`100..=599`).";
-        #[inline] fn hardened_headers(mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<Self, SecureError> =>
-            { self.apply_hardened_headers(preset)?; Ok(self) }, "Builder variant of [`Self::apply_hardened_headers`], applying a [`crate::browser_sec::HardenedResponseHeaders`] preset.";
-        #[inline] fn encode_http1[S: ByteSink + ?Sized](&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> =>
-            encode_http1_response_head_map_version(self.version, self.status, &self.headers, cfg, out), "Validates against `cfg` and encodes this HTTP/1.x response head into `out` atomically.";
+    #[inline(always)] const status(&self) -> u16 => self.status, "Returns the numeric HTTP status code (`100..=599`).";
+    #[inline(always)] const reason(&self) -> &'static str => canonical_reason(self.status), "Returns the canonical RFC 9110 reason phrase for [`Self::status`].";
+    }
+    #[doc = "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place."]
+    #[inline]
+    pub fn apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> {
+        preset.apply_to_header_map(&mut self.headers)
+    }
+    #[doc = "Atomically validates and updates the numeric HTTP status code (`100..=599`)."]
+    #[inline]
+    pub fn set_status(&mut self, status: u16) -> Result<(), SecureError> {
+        ensure!((100..=599).contains(&status), SecureError::Parse(ParseError::Invalid));
+        self.status = status;
+        Ok(())
+    }
+    #[doc = "Builder variant of [`Self::apply_hardened_headers`], applying a [`crate::browser_sec::HardenedResponseHeaders`] preset."]
+    #[inline]
+    pub fn hardened_headers(mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<Self, SecureError> {
+        self.apply_hardened_headers(preset)?;
+        Ok(self)
+    }
+    #[doc = "Validates against `cfg` and encodes this HTTP/1.x response head into `out` atomically."]
+    #[inline]
+    pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
+        encode_http1_response_head_map_version(self.version, self.status, &self.headers, cfg, out)
     }
     /// Streams this HTTP/1.x response head as RFC 9113 §8.3.2 / RFC 9114 §4.3.2 `:status` and lowercase non-hop-by-hop regular headers `(name, value, sensitive)` into `emit` without
     /// per-header heap allocations.

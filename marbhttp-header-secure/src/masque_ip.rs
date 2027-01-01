@@ -41,9 +41,16 @@ impl IpAddressRange {
         sb == ab && eb == ab && s <= a && a <= e
     }
 }
-crate::priv_fns! {
-    const fn ip_to_u128_bits(addr: IpAddr) -> (u128, u8) => match addr { IpAddr::V4(v4) => (u32::from_be_bytes(v4.octets()) as u128, 32), IpAddr::V6(v6) => (u128::from_be_bytes(v6.octets()), 128), };
-    const fn fold_ones_complement(mut sum: u32) -> u16 => { sum = (sum & 0xffff) + (sum >> 16); sum = (sum & 0xffff) + (sum >> 16); !(sum as u16) };
+const fn ip_to_u128_bits(addr: IpAddr) -> (u128, u8) {
+    match addr {
+        IpAddr::V4(v4) => (u32::from_be_bytes(v4.octets()) as u128, 32),
+        IpAddr::V6(v6) => (u128::from_be_bytes(v6.octets()), 128),
+    }
+}
+const fn fold_ones_complement(mut sum: u32) -> u16 {
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    !(sum as u16)
 }
 const fn has_nonzero_host_bits(ip: u128, bits: u8, prefix_len: u8) -> bool {
     if prefix_len >= bits {
@@ -382,15 +389,30 @@ mod templates {
             InvalidTemplate => "URI template, target host/IP, port, or request target was invalid.", "invalid MASQUE URI template or target";
         }
     }
-    crate::priv_fns! {
-        const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: bool) -> Result<(), MasqueTemplateError> =>
-            if is_valid_ip_prefix(addr, prefix_len, allow_zero_prefix) { Ok(()) } else { Err(MasqueTemplateError::InvalidTemplate) };
-        fn is_dot_segment(seg: &[u8]) -> bool => { let Some(n1) = is_dot_token(seg) else { return false }; n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len()) };
-        fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, MasqueTemplateError> =>
-            { let len = write_u64_slice(value, buf).unwrap_or(0); core::str::from_utf8(&buf[..len]).map_err(|_| MasqueTemplateError::InvalidTemplate) };
-        #[inline(always)] const fn is_invalid_uri_byte(b: u8) -> bool => b <= 0x20 || b == 0x7f || b == b'#' || b == b'\\';
-        fn has_invalid_uri_chars(s: &str) -> bool => s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b));
-        fn has_dot_segments(s: &str) -> bool => s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment);
+    const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: bool) -> Result<(), MasqueTemplateError> {
+        if is_valid_ip_prefix(addr, prefix_len, allow_zero_prefix) {
+            Ok(())
+        } else {
+            Err(MasqueTemplateError::InvalidTemplate)
+        }
+    }
+    fn is_dot_segment(seg: &[u8]) -> bool {
+        let Some(n1) = is_dot_token(seg) else { return false };
+        n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len())
+    }
+    fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, MasqueTemplateError> {
+        let len = write_u64_slice(value, buf).unwrap_or(0);
+        core::str::from_utf8(&buf[..len]).map_err(|_| MasqueTemplateError::InvalidTemplate)
+    }
+    #[inline(always)]
+    const fn is_invalid_uri_byte(b: u8) -> bool {
+        b <= 0x20 || b == 0x7f || b == b'#' || b == b'\\'
+    }
+    fn has_invalid_uri_chars(s: &str) -> bool {
+        s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b))
+    }
+    fn has_dot_segments(s: &str) -> bool {
+        s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment)
     }
     fn is_dot_token(b: &[u8]) -> Option<usize> {
         if b.first() == Some(&b'.') {

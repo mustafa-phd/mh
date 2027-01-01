@@ -178,10 +178,18 @@ fn validate_dict_with<const STRICT: bool>(input: &[u8], check: fn(BareItem<'_>) 
     ensure!(!deprecated, DigestError::DeprecatedAlgorithm);
     Ok(())
 }
-crate::priv_fns! {
-    #[inline(always)] fn scan_sfv_key_eq(input: &[u8], i: usize) -> Option<usize> => { let end = sfv::scan_key_end(input, i)?; (input.get(end) == Some(&b'=')).then_some(end) };
-    #[inline] fn encode_digest_list_dyn[T](items: &[T], est: impl Fn(&T) -> usize, emit: impl FnMut(&T, &mut dyn ByteSink) -> Result<(), DigestError>, out: &mut dyn ByteSink) -> Result<usize, DigestError> =>
-        { ensure!(!items.is_empty(), DigestError::Empty); if out.is_unbounded() { out.reserve(items.iter().map(est).sum()); } write_atomic(out, |s| write_separated(s, items, b", ", emit)) };
+#[inline(always)]
+fn scan_sfv_key_eq(input: &[u8], i: usize) -> Option<usize> {
+    let end = sfv::scan_key_end(input, i)?;
+    (input.get(end) == Some(&b'=')).then_some(end)
+}
+#[inline]
+fn encode_digest_list_dyn<T>(items: &[T], est: impl Fn(&T) -> usize, emit: impl FnMut(&T, &mut dyn ByteSink) -> Result<(), DigestError>, out: &mut dyn ByteSink) -> Result<usize, DigestError> {
+    ensure!(!items.is_empty(), DigestError::Empty);
+    if out.is_unbounded() {
+        out.reserve(items.iter().map(est).sum());
+    }
+    write_atomic(out, |s| write_separated(s, items, b", ", emit))
 }
 #[inline]
 fn validate_dict_fast<const STRICT: bool>(input: &[u8], parse_val: impl Fn(&[u8], usize, usize) -> Option<(usize, bool)>) -> Option<Result<(), DigestError>> {
@@ -275,9 +283,11 @@ macro_rules! def_digest_dict_header {
                 }
                 found
             }
-            crate::pub_getters! {
-                "Transactionally encodes the validated wire bytes into `out`." => fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> = write_atomic_slice(out, self.raw);
-            }
+            #[doc = "Transactionally encodes the validated wire bytes into `out`."]
+#[inline]
+pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+write_atomic_slice(out, self.raw)
+}
         }
         impl<'a> TypedHeader<'a> for $ty<'a> {
             type DecodeError = DigestError;
@@ -346,11 +356,15 @@ fn encode_digests_dyn(entries: &[DigestEntry<'_>], out: &mut dyn ByteSink) -> Re
         out,
     )
 }
-crate::pub_getters! {
-    "Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`." =>
-        fn encode_digests[S: ByteSink + ?Sized](entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> = encode_digests_dyn(entries, &mut crate::sink::DynSinkRef(out));
-    "Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`." =>
-        fn encode_want_digests[S: ByteSink + ?Sized](prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> = encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out));
+#[doc = "Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`."]
+#[inline]
+pub fn encode_digests<S: ByteSink + ?Sized>(entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> {
+    encode_digests_dyn(entries, &mut crate::sink::DynSinkRef(out))
+}
+#[doc = "Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`."]
+#[inline]
+pub fn encode_want_digests<S: ByteSink + ?Sized>(prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> {
+    encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out))
 }
 #[inline(never)]
 fn encode_want_digests_dyn(prefs: &[DigestPreference<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {

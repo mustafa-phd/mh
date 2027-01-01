@@ -292,18 +292,50 @@ impl NodeId<'_> {
         }
     }
 }
-crate::priv_fns! {
-    #[inline(always)] fn is_obf(s: &[u8]) -> bool => s.len() >= 2 && s[0] == b'_' && s[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    #[inline(always)] fn is_bad_ascii_qbyte(b: u8) -> bool => is_ctl_byte(b) || !b.is_ascii();
-    #[inline] fn is_valid_host(s: &[u8]) -> bool => uri::parse_authority_no_empty_port(s).is_some();
-    #[inline(always)] fn scan_clean_comment(s: &[u8], i: usize) -> usize => crate::scan_clean_vchar_sp_3::<b'(', b')', b'\\'>(s, i);
-    #[inline] fn encode_raw_quoted(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> =>
-        write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out);
-    #[inline] fn encode_param_val(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> =>
-        if is_tchar(val) { Ok(out.try_extend_from_slice(val)?) } else { write_quoted_escaped(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, out) };
-    #[inline] fn parse_forwarded_elem_for_ip(s: &[u8]) -> Result<(Option<NodeId<'_>>, Option<core::net::IpAddr>), ForwardedError> =>
-        { let (el, _) = parse_forwarded_step(s, false)?; Ok(match el.for_node { Some(node) => (Some(node.id), node.id.to_ip_addr()), None => (None, None), }) };
-    #[inline(always)] fn is_unescaped_quote(s: &[u8], i: usize) -> bool => { let (mut bs, mut j) = (0usize, i); while j > 0 && s[j - 1] == b'\\' { bs += 1; j -= 1; } (bs & 1) == 0 };
+#[inline(always)]
+fn is_obf(s: &[u8]) -> bool {
+    s.len() >= 2 && s[0] == b'_' && s[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+#[inline(always)]
+fn is_bad_ascii_qbyte(b: u8) -> bool {
+    is_ctl_byte(b) || !b.is_ascii()
+}
+#[inline]
+fn is_valid_host(s: &[u8]) -> bool {
+    uri::parse_authority_no_empty_port(s).is_some()
+}
+#[inline(always)]
+fn scan_clean_comment(s: &[u8], i: usize) -> usize {
+    crate::scan_clean_vchar_sp_3::<b'(', b')', b'\\'>(s, i)
+}
+#[inline]
+fn encode_raw_quoted(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+    write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
+}
+#[inline]
+fn encode_param_val(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+    if is_tchar(val) {
+        Ok(out.try_extend_from_slice(val)?)
+    } else {
+        write_quoted_escaped(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, out)
+    }
+}
+#[inline]
+fn parse_forwarded_elem_for_ip(s: &[u8]) -> Result<(Option<NodeId<'_>>, Option<core::net::IpAddr>), ForwardedError> {
+    let (el, _) = parse_forwarded_step(s, false)?;
+    Ok(match el.for_node {
+        Some(node) => (Some(node.id), node.id.to_ip_addr()),
+        None => (None, None),
+    })
+}
+#[inline(always)]
+fn is_unescaped_quote(s: &[u8], i: usize) -> bool {
+    let (mut bs, mut j) = (0usize, i);
+    while j > 0 && s[j - 1] == b'\\' {
+        bs += 1;
+        j -= 1;
+    }
+    (bs & 1) == 0
 }
 fn parse_node_port(p: &[u8]) -> Result<NodePort<'_>, ForwardedError> {
     if let Some(n) = uri::parse_port_u16(p) {
@@ -422,10 +454,13 @@ fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(Forwarded
 }
 impl<'a> ForwardedElement<'a> {
     crate::pub_getters! {
-        "Returns the slice of parsed extension `(key, value)` pairs." => extensions(&self) -> &[(&'a [u8], &'a [u8])] = &self.extensions[..self.extension_count as usize];
-        "Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters)." => fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> = parse_forwarded_step(raw, false).map(|(el, _)| el);
-        #[inline] const fn empty() -> Self => Self { by: None, for_node: None, host: None, proto: None, extensions: [(b"", b""); MAX_FORWARDED_EXTENSIONS], extension_count: 0, raw_ext_mask: 0 },
-            "Creates an empty [`ForwardedElement`] for builder-style construction before encoding.";
+    "Returns the slice of parsed extension `(key, value)` pairs." => extensions(&self) -> &[(&'a [u8], &'a [u8])] = &self.extensions[..self.extension_count as usize];
+    "Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters)." => fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> = parse_forwarded_step(raw, false).map(|(el, _)| el);
+    }
+    #[doc = "Creates an empty [`ForwardedElement`] for builder-style construction before encoding."]
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { by: None, for_node: None, host: None, proto: None, extensions: [(b"", b""); MAX_FORWARDED_EXTENSIONS], extension_count: 0, raw_ext_mask: 0 }
     }
     #[doc = "Appends an unescaped extension `(key, value)` pair for builder-style construction."]
     #[inline]
@@ -569,14 +604,22 @@ impl<'a> Iterator for ForwardedIter<'a> {
 }
 impl core::iter::FusedIterator for ForwardedIter<'_> {}
 crate::pub_getters! {
-    "Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]." => const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> = ForwardedIter(StreamCursor::new(input));
-    "Parses an `X-Forwarded-For` header value into a zero-copy iterator of validated IP hops." =>
+"Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]." => const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> = ForwardedIter(StreamCursor::new(input));
+"Parses an `X-Forwarded-For` header value into a zero-copy iterator of validated IP hops." =>
         const fn parse_x_forwarded_for(input: &[u8]) -> XForwardedForIter<'_> = XForwardedForIter(StreamCursor::new(input));
-    "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`." =>
-        fn encode_x_forwarded_proto[S: ByteSink + ?Sized](proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> = crate::sink::write_atomic_slice(out, parse_x_forwarded_proto(proto)?);
-    "Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]." => const fn parse_via(input: &[u8]) -> ViaIter<'_> = ViaIter(StreamCursor::new(input));
-    #[inline] fn append_x_forwarded_for[S: ByteSink + ?Sized](existing: Option<&[u8]>, ip: &[u8], out: &mut S) -> Result<usize, ForwardedError> =>
-        append_x_forwarded_for_dyn(existing, ip, &mut crate::sink::DynSinkRef(out)), "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value.";
+}
+#[doc = "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`."]
+#[inline]
+pub fn encode_x_forwarded_proto<S: ByteSink + ?Sized>(proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
+    crate::sink::write_atomic_slice(out, parse_x_forwarded_proto(proto)?)
+}
+crate::pub_getters! {
+"Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]." => const fn parse_via(input: &[u8]) -> ViaIter<'_> = ViaIter(StreamCursor::new(input));
+}
+#[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."]
+#[inline]
+pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
+    append_x_forwarded_for_dyn(existing, ip, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value."]
 #[inline]

@@ -35,16 +35,47 @@ doc_err_enum! { /// Error returned when parsing or encoding RFC 6455 WebSocket u
     BufferTooSmall => "Destination [`ByteSink`] lacked capacity.", "output buffer too small";
 } }
 crate::impl_from_sink_overflow!(WebSocketError => BufferTooSmall);
-crate::priv_fns! {
-    #[cold] #[inline(never)] fn classify_ws_err(s: &[u8], err: WebSocketError) -> WebSocketError => if !value_control_free(s) { WebSocketError::InvalidControlByte } else { err };
-    #[inline] fn encode_ws_list[S: ByteSink + ?Sized](out: &mut S, raw_len: usize, pad: usize, f: impl FnOnce(&mut S) -> Result<(), SinkOverflow>) -> Result<usize, SinkOverflow> =>
-        { if out.is_unbounded() { out.reserve(raw_len.saturating_add(pad)); } write_atomic(out, f) };
-    #[inline(always)] fn scan_extension_end_trusted(s: &[u8], start: usize) -> Option<(usize, usize)> =>
-        { let ne = crate::scan_param_token_end_trusted(s, start); crate::ret_if!(ne == start, None); Some((ne, scan_comma_outside_quotes(s, ne)?)) };
-    #[inline(always)] fn trim_ws_input(input: &[u8]) -> Result<&[u8], WebSocketError> => { let s = trim_ows(input); ensure!(!s.is_empty(), WebSocketError::Empty); Ok(s) };
-    #[inline] fn sha1_add_state(state: &mut [u32; 5], vals: [u32; 5]) => for (s, v) in state.iter_mut().zip(vals) { *s = s.wrapping_add(v); };
-    #[inline] fn validate_b64_fixed[const N: usize](input: &[u8], expected_pad: usize, invalid_err: WebSocketError) -> Result<[u8; N], WebSocketError> =>
-        { let s = trim_ws_input(input)?; crate::bail_if!(!base64::is_valid_standard_fixed(s, N, expected_pad), classify_ws_err(s, invalid_err)); let mut out = [0u8; N]; out.copy_from_slice(s); Ok(out) };
+#[cold]
+#[inline(never)]
+fn classify_ws_err(s: &[u8], err: WebSocketError) -> WebSocketError {
+    if !value_control_free(s) {
+        WebSocketError::InvalidControlByte
+    } else {
+        err
+    }
+}
+#[inline]
+fn encode_ws_list<S: ByteSink + ?Sized>(out: &mut S, raw_len: usize, pad: usize, f: impl FnOnce(&mut S) -> Result<(), SinkOverflow>) -> Result<usize, SinkOverflow> {
+    if out.is_unbounded() {
+        out.reserve(raw_len.saturating_add(pad));
+    }
+    write_atomic(out, f)
+}
+#[inline(always)]
+fn scan_extension_end_trusted(s: &[u8], start: usize) -> Option<(usize, usize)> {
+    let ne = crate::scan_param_token_end_trusted(s, start);
+    crate::ret_if!(ne == start, None);
+    Some((ne, scan_comma_outside_quotes(s, ne)?))
+}
+#[inline(always)]
+fn trim_ws_input(input: &[u8]) -> Result<&[u8], WebSocketError> {
+    let s = trim_ows(input);
+    ensure!(!s.is_empty(), WebSocketError::Empty);
+    Ok(s)
+}
+#[inline]
+fn sha1_add_state(state: &mut [u32; 5], vals: [u32; 5]) {
+    for (s, v) in state.iter_mut().zip(vals) {
+        *s = s.wrapping_add(v);
+    }
+}
+#[inline]
+fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid_err: WebSocketError) -> Result<[u8; N], WebSocketError> {
+    let s = trim_ws_input(input)?;
+    crate::bail_if!(!base64::is_valid_standard_fixed(s, N, expected_pad), classify_ws_err(s, invalid_err));
+    let mut out = [0u8; N];
+    out.copy_from_slice(s);
+    Ok(out)
 }
 #[inline]
 fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u8], usize) -> Result<(usize, bool), WebSocketError>) -> Result<(&[u8], bool), WebSocketError> {
@@ -281,8 +312,12 @@ def_ws_b64!(
     "Encodes this key into `out`."
 );
 impl SecWebSocketKey {
-    crate::pub_getters! {
-        #[inline] fn from_nonce(nonce: [u8; 16]) -> Self => { let mut out = [0u8; 24]; base64::encode_standard(&nonce, &mut out); Self(out) }, "Base64-encodes a 16-byte random nonce into a [`SecWebSocketKey`].";
+    #[doc = "Base64-encodes a 16-byte random nonce into a [`SecWebSocketKey`]."]
+    #[inline]
+    pub fn from_nonce(nonce: [u8; 16]) -> Self {
+        let mut out = [0u8; 24];
+        base64::encode_standard(&nonce, &mut out);
+        Self(out)
     }
 }
 static WS_GUID_WORDS: crate::Aligned64<[u32; 10]> = crate::Aligned64({
@@ -417,9 +452,12 @@ def_ws_b64!(
     "Encodes this accept value into `out`."
 );
 impl SecWebSocketAccept {
-    crate::pub_getters! {
-        #[inline] fn from_key(key: SecWebSocketKey) -> Self => { let (digest, mut out) = (sha1_ws_accept_digest(&key.0), [0u8; 28]); base64::encode_standard(&digest, &mut out); Self(out) },
-            "Derives the RFC 6455 §1.2 `Sec-WebSocket-Accept` value from a validated [`SecWebSocketKey`].";
+    #[doc = "Derives the RFC 6455 §1.2 `Sec-WebSocket-Accept` value from a validated [`SecWebSocketKey`]."]
+    #[inline]
+    pub fn from_key(key: SecWebSocketKey) -> Self {
+        let (digest, mut out) = (sha1_ws_accept_digest(&key.0), [0u8; 28]);
+        base64::encode_standard(&digest, &mut out);
+        Self(out)
     }
 }
 crate::impl_from!(SecWebSocketKey => SecWebSocketAccept: |key| Self::from_key(key));
@@ -429,12 +467,22 @@ pub struct SecWebSocketVersion(u8);
 impl SecWebSocketVersion {
     #[doc = "RFC 6455 WebSocket protocol version `13`."]
     pub const V13: Self = Self(13);
+    #[doc = "Parses and validates a `Sec-WebSocket-Version` header value (accepts only `13`)."]
+    #[inline]
+    pub fn parse(input: &[u8]) -> Result<Self, WebSocketError> {
+        let s = trim_ws_input(input)?;
+        crate::bail_if!(s != b"13", classify_ws_err(s, WebSocketError::InvalidVersion));
+        Ok(Self::V13)
+    }
+    #[doc = "Encodes this version into `out`."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        out.try_extend_from_slice(self.as_bytes())?;
+        Ok(2)
+    }
     crate::pub_getters! {
-        #[inline] fn parse(input: &[u8]) -> Result<Self, WebSocketError> => { let s = trim_ws_input(input)?; crate::bail_if!(s != b"13", classify_ws_err(s, WebSocketError::InvalidVersion)); Ok(Self::V13) },
-            "Parses and validates a `Sec-WebSocket-Version` header value (accepts only `13`).";
-        #[inline] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> => { out.try_extend_from_slice(self.as_bytes())?; Ok(2) }, "Encodes this version into `out`.";
-        #[inline(always)] const as_u8(self) -> u8 => self.0, "Returns the numeric version (`13`).";
-        #[inline(always)] const as_bytes(self) -> &'static [u8] => b"13", "Returns the wire bytes (`b\"13\"`).";
+    #[inline(always)] const as_u8(self) -> u8 => self.0, "Returns the numeric version (`13`).";
+    #[inline(always)] const as_bytes(self) -> &'static [u8] => b"13", "Returns the wire bytes (`b\"13\"`).";
     }
 }
 impl fmt::Display for SecWebSocketVersion {

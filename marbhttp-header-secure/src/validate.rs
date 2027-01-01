@@ -1,10 +1,10 @@
 //! HTTP/1.x security validation, incremental framing state machine, and trusted/strict header scanners.
 
 use crate::{
-    _swar, bad_alnum, bad_alnum_mask16, bad_relaxed, bad_val, byte_mask_16, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_ci_fast,
-    has_underscore_fast, has_us_le16, host_valid, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19,
-    parse_content_length, read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, value_control_free,
-    value_relaxed_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
+    _swar, bad_alnum, bad_alnum_mask16, bad_relaxed, bad_val, byte_mask_16, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_7, eq_ascii_ci_fast, has_underscore_fast,
+    has_us_le16, host_valid, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length,
+    read_le_u16, read_le_u32, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, value_control_free, value_relaxed_free, ConnectionSignals, Header,
+    ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
 
 /// Typed result of a fused SIMD framing header scan.
@@ -100,8 +100,6 @@ const FS_EXPECT_100: u32 = 1 << 16;
 const FS_BAD_CRLF: u32 = 1 << 17;
 pub(crate) const SEC_LEN_MASK_REQ: u32 = 0x2_44d0;
 pub(crate) const SEC_LEN_MASK_RESP: u32 = 0x2_4480;
-const SEC_HASH_MASK_REQ: u64 = (1 << 12) | (1 << 11) | (1 << 28) | (1 << 13) | (1 << 17) | (1 << 22) | (1 << 37);
-const SEC_HASH_MASK_RESP: u64 = (1 << 28) | (1 << 13) | (1 << 17) | (1 << 37);
 #[inline(always)]
 fn parse_cl_fast(vs: &[u8], max_cl: u64) -> Option<u64> {
     (vs.len().wrapping_sub(1) < 19).then(|| parse_cl_le19(vs).filter(|&v| v <= max_cl)).flatten()
@@ -109,16 +107,41 @@ fn parse_cl_fast(vs: &[u8], max_cl: u64) -> Option<u64> {
 #[inline(always)]
 fn match_conn_known(v: &[u8]) -> u32 {
     match v.len() {
-        10 if (read_le_u64(v, 0) | 0x2020_2000_2020_2020) == _swar::pack8(b"keep-ali", 0) && (read_le_u16(v, 8) | 0x2020) == u16::from_le_bytes(*b"ve") => FS_KA,
-        7 if eq_ascii_4(v, 0, b"upgr") && eq_ascii_4(v, 3, b"rade") => FS_CUPG,
-        5 if (read_le_u32(v, 0) | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (v[4] | 0x20) == b'e' => FS_CLOSE,
+        10 => {
+            if let Ok(b) = <&[u8; 10]>::try_from(v) {
+                let w8 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                let w2 = u16::from_le_bytes([b[8], b[9]]);
+                if (w8 | 0x2020_2000_2020_2020) == _swar::pack8(b"keep-ali", 0) && (w2 | 0x2020) == u16::from_le_bytes(*b"ve") {
+                    return FS_KA;
+                }
+            }
+            0
+        }
+        7 => {
+            if let Ok(b) = <&[u8; 7]>::try_from(v) {
+                let w0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let w1 = u32::from_le_bytes([b[3], b[4], b[5], b[6]]);
+                if (w0 | 0x2020_2020) == u32::from_le_bytes(*b"upgr") && (w1 | 0x2020_2020) == u32::from_le_bytes(*b"rade") {
+                    return FS_CUPG;
+                }
+            }
+            0
+        }
+        5 => {
+            if let Ok(b) = <&[u8; 5]>::try_from(v) {
+                let w0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if (w0 | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (b[4] | 0x20) == b'e' {
+                    return FS_CLOSE;
+                }
+            }
+            0
+        }
         _ => 0,
     }
 }
-#[inline(always)]
-fn match_conn_fast(v: &[u8]) -> Option<u32> {
-    let known = match_conn_known(v);
-    crate::ret_if!(known != 0, Some(known));
+#[cold]
+#[inline(never)]
+fn match_conn_other(v: &[u8]) -> Option<u32> {
     match v.len() {
         0 => return None,
         4 if is_host_name_4(v, 0) => return None,
@@ -128,13 +151,23 @@ fn match_conn_fast(v: &[u8]) -> Option<u32> {
     }
     tchar_name_valid(v).then_some(0)
 }
+#[inline(always)]
+fn match_conn_fast(v: &[u8]) -> Option<u32> {
+    let known = match_conn_known(v);
+    crate::ret_if!(known != 0, Some(known));
+    match_conn_other(v)
+}
 impl FramingState {
     crate::pub_getters! {
-        "Creates a request framing validator from `cfg`." => fn new(cfg: &SecureConfig) -> Self = Self::init(false, cfg);
-        "Creates a response framing validator from `cfg`." => fn new_response(cfg: &SecureConfig) -> Self = Self::init(true, cfg);
-        "Returns the first framing error recorded so far, if any." => error(&self) -> Option<SecureError> = self.error;
-        "Returns `true` if all observed line endings were strict CRLF." => crlf_ok(&self) -> bool = (self.flags & FS_BAD_CRLF) == 0;
-        #[inline(always)] fn record_crlf(&mut self, crlf: bool) => self.flags |= u32::from(!crlf) * FS_BAD_CRLF, "Records whether a line ending was strict CRLF.";
+    "Creates a request framing validator from `cfg`." => fn new(cfg: &SecureConfig) -> Self = Self::init(false, cfg);
+    "Creates a response framing validator from `cfg`." => fn new_response(cfg: &SecureConfig) -> Self = Self::init(true, cfg);
+    "Returns the first framing error recorded so far, if any." => error(&self) -> Option<SecureError> = self.error;
+    "Returns `true` if all observed line endings were strict CRLF." => crlf_ok(&self) -> bool = (self.flags & FS_BAD_CRLF) == 0;
+    }
+    #[doc = "Records whether a line ending was strict CRLF."]
+    #[inline(always)]
+    pub fn record_crlf(&mut self, crlf: bool) {
+        self.flags |= u32::from(!crlf) * FS_BAD_CRLF
     }
     #[inline(always)]
     fn init(resp: bool, c: &SecureConfig) -> Self {
@@ -399,19 +432,24 @@ impl FramingState {
         }
         Some(rem)
     }
-    #[inline]
+    #[inline(always)]
     fn scan_fused_sec_hdr<const IS_RESP: bool>(pre: &[u8], hdr: Header, idx: usize, (ver, code, max_cl, allow_te): (u8, u16, u64, bool), mut scan: FusedScan) -> Option<FusedScan> {
         let (no, nl) = (hdr.name.off as usize, hdr.name.len as usize);
         match nl {
             4 if !IS_RESP => {
-                if pre.len() >= no + 4 && is_host_name_4(pre, no) {
+                if let Some(&b) = pre.get(no..).and_then(<[u8]>::first_chunk::<4>)
+                    && (u32::from_le_bytes(b) | 0x2020_2020) == u32::from_le_bytes(*b"host")
+                {
                     crate::ret_if!(scan.has_host(), None);
                     scan.flags |= FusedScan::FL_HOST;
                     scan.host_p = (hdr.value.off as u64) | ((hdr.value.len as u64) << 32);
                 }
             }
             10 => {
-                if pre.len() >= no + 10 && is_connection_name_10(pre, no) {
+                if let Some(&b) = pre.get(no..).and_then(<[u8]>::first_chunk::<10>)
+                    && (u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) | _swar::LOWER) == u64::from_le_bytes(*b"connecti")
+                    && (u16::from_le_bytes([b[8], b[9]]) | 0x2020) == u16::from_le_bytes(*b"on")
+                {
                     if let Some(b) = match_conn_fast(hdr.value.get(pre)?)
                         && (b & FS_CUPG) == 0
                     {
@@ -422,21 +460,21 @@ impl FramingState {
                 }
             }
             14 => {
-                crate::ret_if!(no + 14 > pre.len(), None);
-                let ns = &pre[no..no + 14];
-                if (ns[0] | 0x20) == b'c' {
+                let ns = pre.get(no..no + 14)?;
+                let b0 = ns[0] | 0x20;
+                if b0 == b'c' {
                     if _swar::is_content_length_14(ns) {
                         crate::ret_if!(scan.has_cl() || (IS_RESP && (code < 200 || code == 204)), None);
                         scan.cl_val = parse_cl_fast(hdr.value.get(pre)?, max_cl)?;
                         scan.flags |= FusedScan::FL_CL;
                     }
-                } else if !IS_RESP && (ns[0] | 0x20) == b'h' {
+                } else if !IS_RESP && b0 == b'h' {
                     scan.rem = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, scan.rem)?;
                 }
             }
             17 => {
-                crate::ret_if!(no + 17 > pre.len(), None);
-                if _swar::is_transfer_encoding_17(&pre[no..no + 17]) {
+                let ns = pre.get(no..no + 17)?;
+                if _swar::is_transfer_encoding_17(ns) {
                     crate::ret_if!(scan.is_chunked() || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)), None);
                     if eq_ascii_7(hdr.value.get(pre)?, b"chun", b"nked") {
                         scan.flags |= FusedScan::FL_TE_CHUNKED;
@@ -447,10 +485,15 @@ impl FramingState {
                     }
                 }
             }
-            6 | 7 => {
+            6 if !IS_RESP => {
                 let b0 = *pre.get(no)?;
-                let hash_bits = if IS_RESP { SEC_HASH_MASK_RESP } else { SEC_HASH_MASK_REQ };
-                if ((hash_bits >> (nl + ((b0 & 31) as usize))) & 1) != 0 {
+                if (b0 | 0x20) == b'e' {
+                    scan.rem = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, scan.rem)?;
+                }
+            }
+            7 => {
+                let b0 = *pre.get(no)?;
+                if (b0 | 0x20) == b'u' {
                     scan.rem = Self::scan_fused_other::<IS_RESP>(pre, hdr, idx, scan.rem)?;
                 }
             }
