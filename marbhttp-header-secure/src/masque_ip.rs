@@ -41,11 +41,9 @@ impl IpAddressRange {
         sb == ab && eb == ab && s <= a && a <= e
     }
 }
-const fn ip_to_u128_bits(addr: IpAddr) -> (u128, u8) {
-    match addr {
-        IpAddr::V4(v4) => (u32::from_be_bytes(v4.octets()) as u128, 32),
-        IpAddr::V6(v6) => (u128::from_be_bytes(v6.octets()), 128),
-    }
+crate::priv_fns! {
+    const fn ip_to_u128_bits(addr: IpAddr) -> (u128, u8) => match addr { IpAddr::V4(v4) => (u32::from_be_bytes(v4.octets()) as u128, 32), IpAddr::V6(v6) => (u128::from_be_bytes(v6.octets()), 128), };
+    const fn fold_ones_complement(mut sum: u32) -> u16 => { sum = (sum & 0xffff) + (sum >> 16); sum = (sum & 0xffff) + (sum >> 16); !(sum as u16) };
 }
 const fn has_nonzero_host_bits(ip: u128, bits: u8, prefix_len: u8) -> bool {
     if prefix_len >= bits {
@@ -66,6 +64,12 @@ pub const fn is_valid_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix:
 }
 crate::pub_getters! {
     #[doc(hidden)] "Returns `(u128_value, bit_width)` for `addr`." => const fn ip_addr_to_u128_bits(addr: IpAddr) -> (u128, u8) = ip_to_u128_bits(addr);
+    "Computes the RFC 1071 16-bit one's-complement internet checksum over `data` (used by IPv4 headers and ICMPv4 messages)." =>
+        fn ipv4_checksum(data: &[u8]) -> u16 = fold_ones_complement(ones_complement_sum(0, data));
+    "Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over the IPv6 pseudo-header (`src`, `dst`, `icmpv6_packet.len()`, `58`) and `icmpv6_packet`." =>
+        fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 = fold_ones_complement(ones_complement_sum(icmpv6_pseudo_sum(src, dst, icmpv6_packet.len()), icmpv6_packet));
+    fn validate_ip_packet(packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> =>
+        parse_ip_header_inner(packet, true), "Validates an encapsulated IPv4 or IPv6 packet in a single O(1), allocation-free pass per RFC 9484 §6.";
 }
 crate::doc_struct! {
     /// Validated metadata extracted from an encapsulated IPv4 or IPv6 packet (RFC 9484 §6).
@@ -135,24 +139,11 @@ fn ones_complement_sum(mut sum: u32, data: &[u8]) -> u32 {
     }
     sum
 }
-const fn fold_ones_complement(mut sum: u32) -> u16 {
-    sum = (sum & 0xffff) + (sum >> 16);
-    sum = (sum & 0xffff) + (sum >> 16);
-    !(sum as u16)
-}
-crate::pub_getters! {
-    "Computes the RFC 1071 16-bit one's-complement internet checksum over `data` (used by IPv4 headers and ICMPv4 messages)." =>
-        fn ipv4_checksum(data: &[u8]) -> u16 = fold_ones_complement(ones_complement_sum(0, data));
-}
 fn icmpv6_pseudo_sum(src: Ipv6Addr, dst: Ipv6Addr, payload_len: usize) -> u32 {
     let mut sum = ones_complement_sum(0, &src.octets());
     sum = ones_complement_sum(sum, &dst.octets());
     sum = ones_complement_sum(sum, &(payload_len as u32).to_be_bytes());
     sum + IP_PROTOCOL_ICMPV6 as u32
-}
-crate::pub_getters! {
-    "Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over the IPv6 pseudo-header (`src`, `dst`, `icmpv6_packet.len()`, `58`) and `icmpv6_packet`." =>
-        fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 = fold_ones_complement(ones_complement_sum(icmpv6_pseudo_sum(src, dst, icmpv6_packet.len()), icmpv6_packet));
 }
 /// RFC 792 / RFC 1191 / RFC 9484 ICMPv4 error message parameters.
 #[non_exhaustive]
@@ -354,10 +345,6 @@ pub fn validate_tunneled_icmp_error(packet: &[u8], assigned_addresses: &[Assigne
     bail_if!(!allowed_routes.iter().any(|r| r.matches(info.invoking.dst, info.invoking.ip_protocol)), IpPacketError::SpoofedInvokingPacket);
     Ok(info)
 }
-/// Validates an encapsulated IPv4 or IPv6 packet in a single O(1), allocation-free pass per RFC 9484 §6.
-pub fn validate_ip_packet(packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
-    parse_ip_header_inner(packet, true)
-}
 /// Validates an encapsulated IPv4 or IPv6 packet and decrements its TTL (IPv4) or Hop Limit (IPv6) in O(1) with an incremental RFC 1624 IPv4 header checksum update.
 ///
 /// If TTL or Hop Limit is `<= 1`, returns [`IpPacketError::TtlExpired`] without mutating `packet`.
@@ -395,12 +382,15 @@ mod templates {
             InvalidTemplate => "URI template, target host/IP, port, or request target was invalid.", "invalid MASQUE URI template or target";
         }
     }
-    const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: bool) -> Result<(), MasqueTemplateError> {
-        if is_valid_ip_prefix(addr, prefix_len, allow_zero_prefix) {
-            Ok(())
-        } else {
-            Err(MasqueTemplateError::InvalidTemplate)
-        }
+    crate::priv_fns! {
+        const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: bool) -> Result<(), MasqueTemplateError> =>
+            if is_valid_ip_prefix(addr, prefix_len, allow_zero_prefix) { Ok(()) } else { Err(MasqueTemplateError::InvalidTemplate) };
+        fn is_dot_segment(seg: &[u8]) -> bool => { let Some(n1) = is_dot_token(seg) else { return false }; n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len()) };
+        fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, MasqueTemplateError> =>
+            { let len = write_u64_slice(value, buf).unwrap_or(0); core::str::from_utf8(&buf[..len]).map_err(|_| MasqueTemplateError::InvalidTemplate) };
+        #[inline(always)] const fn is_invalid_uri_byte(b: u8) -> bool => b <= 0x20 || b == 0x7f || b == b'#' || b == b'\\';
+        fn has_invalid_uri_chars(s: &str) -> bool => s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b));
+        fn has_dot_segments(s: &str) -> bool => s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment);
     }
     fn is_dot_token(b: &[u8]) -> Option<usize> {
         if b.first() == Some(&b'.') {
@@ -410,10 +400,6 @@ mod templates {
         } else {
             None
         }
-    }
-    fn is_dot_segment(seg: &[u8]) -> bool {
-        let Some(n1) = is_dot_token(seg) else { return false };
-        n1 == seg.len() || is_dot_token(&seg[n1..]).is_some_and(|n2| n1 + n2 == seg.len())
     }
     struct ParsedTwoVarTemplate<'a> {
         lit0: &'a str,
@@ -524,10 +510,6 @@ mod templates {
         bail_if!(raw.is_empty() || raw.as_bytes().iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'&' | b'=' | b'\\')), MasqueTemplateError::InvalidTemplate);
         percent_decode_cow(raw.as_bytes()).map_err(|_| MasqueTemplateError::InvalidTemplate)
     }
-    fn format_u64_stack(value: u64, buf: &mut [u8]) -> Result<&str, MasqueTemplateError> {
-        let len = write_u64_slice(value, buf).unwrap_or(0);
-        core::str::from_utf8(&buf[..len]).map_err(|_| MasqueTemplateError::InvalidTemplate)
-    }
     /// Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.
     ///
     /// Percent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped
@@ -556,16 +538,6 @@ mod templates {
         crate::pub_getters! {
             "Returns the parsed [`IpAddr`] if [`Self::host`] is an IPv4 or IPv6 literal, or `None` for a domain name." => ip(&self) -> Option<IpAddr> = self.host.parse::<IpAddr>().ok();
         }
-    }
-    #[inline(always)]
-    const fn is_invalid_uri_byte(b: u8) -> bool {
-        b <= 0x20 || b == 0x7f || b == b'#' || b == b'\\'
-    }
-    fn has_invalid_uri_chars(s: &str) -> bool {
-        s.as_bytes().iter().any(|&b| is_invalid_uri_byte(b))
-    }
-    fn has_dot_segments(s: &str) -> bool {
-        s.split(['?', '#']).next().unwrap_or(s).as_bytes().split(|&b| b == b'/').any(is_dot_segment)
     }
     fn has_invalid_uri_or_dot_segment(s: &str) -> bool {
         let bytes = s.as_bytes();

@@ -47,19 +47,20 @@ crate::def_err_enum! {
     }
 }
 crate::impl_from_sink_overflow!(ProxyStatusError => BufferTooSmall);
-#[cfg(feature = "alloc")]
-#[inline(always)]
-const fn map_sfv_err(err: SfvError) -> ProxyStatusError {
-    match err {
-        SfvError::Overflow => ProxyStatusError::BufferTooSmall,
-        _ => ProxyStatusError::InvalidHeaderValue,
-    }
-}
-#[inline(always)]
-const fn proxy_error_hash(b: &[u8]) -> usize {
-    let n = b.len();
-    let v = (b[0] as u32) | ((b[n - 5] as u32) << 8) | ((b[n - 8] as u32) << 16) | ((n as u32) << 24);
-    (v.wrapping_mul(0xd22f_02f3) >> 26) as usize
+crate::priv_fns! {
+    #[cfg(feature = "alloc")] #[inline(always)] const fn map_sfv_err(err: SfvError) -> ProxyStatusError =>
+        match err { SfvError::Overflow => ProxyStatusError::BufferTooSmall, _ => ProxyStatusError::InvalidHeaderValue, };
+    #[inline(always)] const fn proxy_error_hash(b: &[u8]) -> usize =>
+        { let n = b.len(); let v = (b[0] as u32) | ((b[n - 5] as u32) << 8) | ((b[n - 8] as u32) << 16) | ((n as u32) << 24); (v.wrapping_mul(0xd22f_02f3) >> 26) as usize };
+    #[cfg(feature = "alloc")] #[inline] fn write_ps_str_param(prefix: &[u8], val: &Option<Cow<'_, str>>, sink: &mut dyn ByteSink) -> Result<(), ProxyStatusError> =>
+        { if let Some(s) = val { sink.try_extend_from_slice(prefix)?; write_ps_string_bounded(s, sink)?; } Ok(()) };
+    #[cfg(feature = "alloc")] #[inline(always)] fn ps_parse_token['a, const CHECK_LEN: bool](b: &'a [u8], i: &mut usize) -> Result<&'a str, ProxyStatusError> =>
+        core::str::from_utf8(ps_parse_token_bytes::<CHECK_LEN>(b, i)?).map_err(|_| ProxyStatusError::InvalidHeaderValue);
+    #[cfg(feature = "alloc")] #[cold] #[inline(never)] fn parse_proxy_status_long['a](b: &'a [u8], on_entry: impl FnMut(ProxyStatusEntry<'a>)) -> Result<usize, ProxyStatusError> =>
+        parse_proxy_status_inner::<true>(b, on_entry);
+    #[cfg(feature = "alloc")] #[inline(always)] const fn is_ps_tok_start(b: u8) -> bool => b.is_ascii_alphabetic() || b == b'*';
+    #[cfg(feature = "alloc")] #[inline(always)] fn is_ps_b64(b: u8) -> bool => (CHAR_FLAGS[b as usize] & CF_SFV_B64) != 0;
+    #[cfg(feature = "alloc")] fn is_sfv_token_str(s: &str) -> bool => sfv::scan_token_end(s.as_bytes(), 0) == Some(s.len());
 }
 macro_rules! define_proxy_errors {
     ($($var:ident => ($tok:literal, $code:literal);)*) => {
@@ -140,12 +141,8 @@ pub enum ProxyId<'a> {
 }
 #[cfg(feature = "alloc")]
 impl<'a> ProxyId<'a> {
-    /// Returns the proxy identifier as a string slice.
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Token(s) | Self::String(s) => s.as_ref(),
-        }
+    crate::pub_getters! {
+        #[inline] fn as_str(&self) -> &str => match self { Self::Token(s) | Self::String(s) => s.as_ref(), }, "Returns the proxy identifier as a string slice.";
     }
 }
 #[cfg(feature = "alloc")]
@@ -164,34 +161,24 @@ crate::doc_struct! {
 }
 #[cfg(feature = "alloc")]
 #[inline(always)]
-const fn is_ps_tok_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'*'
-}
-#[cfg(feature = "alloc")]
-#[inline(always)]
 const fn is_ps_qstr(b: u8) -> bool {
     matches!(b, 0x20..=0x7e) && b != b'"' && b != b'\\'
 }
 #[cfg(feature = "alloc")]
-#[inline(always)]
-fn is_ps_b64(b: u8) -> bool {
-    (CHAR_FLAGS[b as usize] & CF_SFV_B64) != 0
-}
-#[cfg(feature = "alloc")]
-fn is_sfv_token_str(s: &str) -> bool {
-    sfv::scan_token_end(s.as_bytes(), 0) == Some(s.len())
-}
-#[cfg(feature = "alloc")]
 impl<'a> ProxyStatusEntry<'a> {
-    /// Creates a new [`ProxyStatusEntry`], choosing [`ProxyId::Token`] when `proxy` is a valid RFC 9651 Token and [`ProxyId::String`] otherwise.
-    #[inline]
-    pub fn new(proxy: impl Into<Cow<'a, str>>) -> Self {
-        let proxy = proxy.into();
-        Self::from_id(if is_sfv_token_str(proxy.as_ref()) { ProxyId::Token(proxy) } else { ProxyId::String(proxy) })
-    }
     crate::pub_getters! {
+        #[inline] fn new(proxy: impl Into<Cow<'a, str>>) -> Self => { let proxy = proxy.into(); Self::from_id(if is_sfv_token_str(proxy.as_ref()) { ProxyId::Token(proxy) } else { ProxyId::String(proxy) }) },
+            "Creates a new [`ProxyStatusEntry`], choosing [`ProxyId::Token`] when `proxy` is a valid RFC 9651 Token and [`ProxyId::String`] otherwise.";
+        #[inline] const fn recommended_status_code(&self) -> u16 =>
+            if let Some(err) = self.error { err.recommended_status_code() } else { 502 }, "Returns the RFC 9209 recommended HTTP status code for [`Self::error`], defaulting to `502` when no error is set.";
+        #[inline] const fn recommended_status_bytes(&self) -> &'static [u8] => if let Some(err) = self.error { err.recommended_status_bytes() } else { b"502" },
+            "Returns the RFC 9209 recommended HTTP status code bytes for [`Self::error`], defaulting to `b\"502\"` when no error is set.";
         "Creates a new [`ProxyStatusEntry`] with an explicit [`ProxyId::Token`]." => fn with_token(token: impl Into<Cow<'a, str>>) -> Self = Self::from_id(ProxyId::Token(token.into()));
         "Creates a new [`ProxyStatusEntry`] with an explicit [`ProxyId::String`]." => fn with_string(name: impl Into<Cow<'a, str>>) -> Self = Self::from_id(ProxyId::String(name.into()));
+        "Sets the RFC 9209 `next-hop` parameter." => fn with_next_hop(mut self, v: impl Into<Cow<'a, str>>) -> Self = { self.next_hop = Some(v.into()); self };
+        "Sets the RFC 9209 `next-protocol` parameter (raw ALPN bytes, e.g. `b\"h3\"`)." => fn with_next_protocol(mut self, v: impl Into<Cow<'a, [u8]>>) -> Self = { self.next_protocol = Some(v.into()); self };
+        "Sets the RFC 9209 `details` parameter." => fn with_details(mut self, v: impl Into<Cow<'a, str>>) -> Self = { self.details = Some(v.into()); self };
+        "Sets the RFC 9209 §2.3.2 `rcode` parameter (for `dns_error`)." => fn with_rcode(mut self, v: impl Into<Cow<'a, str>>) -> Self = { self.rcode = Some(v.into()); self };
     }
     const fn from_id(proxy: ProxyId<'a>) -> Self {
         Self { proxy, error: None, next_hop: None, next_protocol: None, received_status: None, details: None, rcode: None }
@@ -202,30 +189,6 @@ impl<'a> ProxyStatusEntry<'a> {
         /// Sets the RFC 9209 `received-status` parameter (`100..=999`).
         with_received_status(v: u16) => received_status = Some(v),
     }
-    crate::pub_getters! {
-        "Sets the RFC 9209 `next-hop` parameter." => fn with_next_hop(mut self, v: impl Into<Cow<'a, str>>) -> Self = { self.next_hop = Some(v.into()); self };
-        "Sets the RFC 9209 `next-protocol` parameter (raw ALPN bytes, e.g. `b\"h3\"`)." => fn with_next_protocol(mut self, v: impl Into<Cow<'a, [u8]>>) -> Self = { self.next_protocol = Some(v.into()); self };
-        "Sets the RFC 9209 `details` parameter." => fn with_details(mut self, v: impl Into<Cow<'a, str>>) -> Self = { self.details = Some(v.into()); self };
-        "Sets the RFC 9209 §2.3.2 `rcode` parameter (for `dns_error`)." => fn with_rcode(mut self, v: impl Into<Cow<'a, str>>) -> Self = { self.rcode = Some(v.into()); self };
-    }
-    /// Returns the RFC 9209 recommended HTTP status code for [`Self::error`], defaulting to `502` when no error is set.
-    #[inline]
-    pub const fn recommended_status_code(&self) -> u16 {
-        if let Some(err) = self.error {
-            err.recommended_status_code()
-        } else {
-            502
-        }
-    }
-    /// Returns the RFC 9209 recommended HTTP status code bytes for [`Self::error`], defaulting to `b"502"` when no error is set.
-    #[inline]
-    pub const fn recommended_status_bytes(&self) -> &'static [u8] {
-        if let Some(err) = self.error {
-            err.recommended_status_bytes()
-        } else {
-            b"502"
-        }
-    }
 }
 #[cfg(feature = "alloc")]
 #[inline]
@@ -234,15 +197,6 @@ fn write_ps_string_bounded(s: &str, sink: &mut dyn ByteSink) -> Result<(), Proxy
     let before = sink.len();
     sfv::write_bare_item(BareItem::String(s.as_bytes()), sink).map_err(map_sfv_err)?;
     crate::ensure!(sink.len().saturating_sub(before).saturating_sub(2) <= MAX_PROXY_STATUS_PARAM_LEN, ProxyStatusError::InvalidHeaderValue);
-    Ok(())
-}
-#[cfg(feature = "alloc")]
-#[inline]
-fn write_ps_str_param(prefix: &[u8], val: &Option<Cow<'_, str>>, sink: &mut dyn ByteSink) -> Result<(), ProxyStatusError> {
-    if let Some(s) = val {
-        sink.try_extend_from_slice(prefix)?;
-        write_ps_string_bounded(s, sink)?;
-    }
     Ok(())
 }
 #[cfg(feature = "alloc")]
@@ -313,11 +267,6 @@ fn ps_parse_token_bytes<'a, const CHECK_LEN: bool>(b: &'a [u8], i: &mut usize) -
     crate::ensure!(!CHECK_LEN || end - start <= MAX_PROXY_STATUS_PARAM_LEN, ProxyStatusError::InvalidHeaderValue);
     *i = end;
     Ok(&b[start..end])
-}
-#[cfg(feature = "alloc")]
-#[inline(always)]
-fn ps_parse_token<'a, const CHECK_LEN: bool>(b: &'a [u8], i: &mut usize) -> Result<&'a str, ProxyStatusError> {
-    core::str::from_utf8(ps_parse_token_bytes::<CHECK_LEN>(b, i)?).map_err(|_| ProxyStatusError::InvalidHeaderValue)
 }
 #[cfg(feature = "alloc")]
 #[cold]
@@ -498,12 +447,6 @@ fn parse_proxy_status_inner<'a, const CHECK_LEN: bool>(b: &'a [u8], mut on_entry
         crate::ensure!(i < b.len(), ProxyStatusError::InvalidHeaderValue);
     }
     Ok(count)
-}
-#[cfg(feature = "alloc")]
-#[cold]
-#[inline(never)]
-fn parse_proxy_status_long<'a>(b: &'a [u8], on_entry: impl FnMut(ProxyStatusEntry<'a>)) -> Result<usize, ProxyStatusError> {
-    parse_proxy_status_inner::<true>(b, on_entry)
 }
 #[cfg(feature = "alloc")]
 /// Streaming single-pass RFC 9209 `Proxy-Status` parser that invokes `on_entry` for each hop without allocating a `Vec`.

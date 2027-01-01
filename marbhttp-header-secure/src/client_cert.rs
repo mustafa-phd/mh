@@ -54,9 +54,10 @@ impl From<SfvError> for ClientCertError {
         }
     }
 }
-#[inline(always)]
-const fn der_byte_seq_len(der_len: usize) -> usize {
-    der_len.div_ceil(3).saturating_mul(4).saturating_add(2)
+crate::priv_fns! {
+    #[inline(always)] const fn der_byte_seq_len(der_len: usize) -> usize => der_len.div_ceil(3).saturating_mul(4).saturating_add(2);
+    #[inline(never)] fn encode_client_cert_dyn(der: &[u8], out: &mut dyn ByteSink) -> Result<usize, ClientCertError> =>
+        { if out.is_unbounded() && !der.is_empty() { out.reserve(der_byte_seq_len(der.len())); } write_atomic(out, |s| write_der_byte_seq(der, s)) };
 }
 #[inline]
 fn write_der_byte_seq(der: &[u8], out: &mut dyn ByteSink) -> Result<(), ClientCertError> {
@@ -99,12 +100,9 @@ impl<'a> ClientCert<'a> {
         "Transactionally encodes this `Client-Cert` value (`:<base64>:`) into `out`." => sink encode(&self, out) -> Result<usize, ClientCertError> = write_wrapped_slice(out, b':', self.raw_b64, b':');
         "Transactionally decodes the DER-encoded X.509 certificate into `out` without heap allocation." =>
             fn decode_der_into[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, ClientCertError> = self.decode_der_dyn(&mut crate::sink::DynSinkRef(out));
-    }
-    /// Returns the exact decoded DER certificate byte length.
-    #[inline]
-    pub fn decoded_len(&self) -> usize {
-        let pad = base64::pad_len(self.raw_b64).unwrap_or(0);
-        (self.raw_b64.len() / 4) * 3 - pad
+        #[inline] fn decoded_len(&self) -> usize => { let pad = base64::pad_len(self.raw_b64).unwrap_or(0); (self.raw_b64.len() / 4) * 3 - pad }, "Returns the exact decoded DER certificate byte length.";
+        #[cfg(feature = "alloc")] fn decode_der(&self) -> Result<alloc::vec::Vec<u8>, ClientCertError> =>
+            { let mut out = alloc::vec::Vec::with_capacity(self.decoded_len()); self.decode_der_into(&mut out)?; Ok(out) }, "Decodes the DER-encoded X.509 certificate into a newly allocated `Vec<u8>`.";
     }
     #[inline(never)]
     fn decode_der_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, ClientCertError> {
@@ -131,24 +129,12 @@ impl<'a> ClientCert<'a> {
             Ok(())
         })
     }
-    /// Decodes the DER-encoded X.509 certificate into a newly allocated `Vec<u8>`.
-    #[cfg(feature = "alloc")]
-    pub fn decode_der(&self) -> Result<alloc::vec::Vec<u8>, ClientCertError> {
-        let mut out = alloc::vec::Vec::with_capacity(self.decoded_len());
-        self.decode_der_into(&mut out)?;
-        Ok(out)
-    }
-}
-#[inline(never)]
-fn encode_client_cert_dyn(der: &[u8], out: &mut dyn ByteSink) -> Result<usize, ClientCertError> {
-    if out.is_unbounded() && !der.is_empty() {
-        out.reserve(der_byte_seq_len(der.len()));
-    }
-    write_atomic(out, |s| write_der_byte_seq(der, s))
 }
 crate::pub_getters! {
     "Transactionally Base64-encodes a raw DER certificate as an RFC 9440 `Client-Cert` header value (`:<base64>:`)." =>
         fn encode_client_cert[S: ByteSink + ?Sized](der: &[u8], out: &mut S) -> Result<usize, ClientCertError> = encode_client_cert_dyn(der, &mut crate::sink::DynSinkRef(out));
+    "Transactionally Base64-encodes a slice of raw DER certificates as an RFC 9440 `Client-Cert-Chain` header value." =>
+        fn encode_client_cert_chain[S: ByteSink + ?Sized](chain_der: &[&[u8]], out: &mut S) -> Result<usize, ClientCertError> = encode_client_cert_chain_dyn(chain_der, &mut crate::sink::DynSinkRef(out));
 }
 /// Zero-copy iterator over validated [`ClientCert`] entries in an RFC 9440 `Client-Cert-Chain` header.
 #[derive(Clone, Debug)]
@@ -213,8 +199,4 @@ fn encode_client_cert_chain_dyn(chain_der: &[&[u8]], out: &mut dyn ByteSink) -> 
         out.reserve(total);
     }
     write_atomic(out, |s| write_separated(s, chain_der.iter().copied(), b", ", write_der_byte_seq))
-}
-crate::pub_getters! {
-    "Transactionally Base64-encodes a slice of raw DER certificates as an RFC 9440 `Client-Cert-Chain` header value." =>
-        fn encode_client_cert_chain[S: ByteSink + ?Sized](chain_der: &[&[u8]], out: &mut S) -> Result<usize, ClientCertError> = encode_client_cert_chain_dyn(chain_der, &mut crate::sink::DynSinkRef(out));
 }

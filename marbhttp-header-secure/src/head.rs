@@ -438,24 +438,12 @@ impl ResponseHead {
         #[inline(always)] const reason(&self) -> &'static str => canonical_reason(self.status), "Returns the canonical RFC 9110 reason phrase for [`Self::status`].";
         "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place." =>
             fn apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> = preset.apply_to_header_map(&mut self.headers);
-    }
-    #[doc = "Atomically validates and updates the numeric HTTP status code (`100..=599`)."]
-    #[inline]
-    pub fn set_status(&mut self, status: u16) -> Result<(), SecureError> {
-        ensure!((100..=599).contains(&status), SecureError::Parse(ParseError::Invalid));
-        self.status = status;
-        Ok(())
-    }
-    #[doc = "Builder variant of [`Self::apply_hardened_headers`], applying a [`crate::browser_sec::HardenedResponseHeaders`] preset."]
-    #[inline]
-    pub fn hardened_headers(mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<Self, SecureError> {
-        self.apply_hardened_headers(preset)?;
-        Ok(self)
-    }
-    #[doc = "Validates against `cfg` and encodes this HTTP/1.x response head into `out` atomically."]
-    #[inline]
-    pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
-        encode_http1_response_head_map_version(self.version, self.status, &self.headers, cfg, out)
+        #[inline] fn set_status(&mut self, status: u16) -> Result<(), SecureError> =>
+            { ensure!((100..=599).contains(&status), SecureError::Parse(ParseError::Invalid)); self.status = status; Ok(()) }, "Atomically validates and updates the numeric HTTP status code (`100..=599`).";
+        #[inline] fn hardened_headers(mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<Self, SecureError> =>
+            { self.apply_hardened_headers(preset)?; Ok(self) }, "Builder variant of [`Self::apply_hardened_headers`], applying a [`crate::browser_sec::HardenedResponseHeaders`] preset.";
+        #[inline] fn encode_http1[S: ByteSink + ?Sized](&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> =>
+            encode_http1_response_head_map_version(self.version, self.status, &self.headers, cfg, out), "Validates against `cfg` and encodes this HTTP/1.x response head into `out` atomically.";
     }
     /// Streams this HTTP/1.x response head as RFC 9113 §8.3.2 / RFC 9114 §4.3.2 `:status` and lowercase non-hop-by-hop regular headers `(name, value, sensitive)` into `emit` without
     /// per-header heap allocations.

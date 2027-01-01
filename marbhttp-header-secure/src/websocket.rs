@@ -35,20 +35,16 @@ doc_err_enum! { /// Error returned when parsing or encoding RFC 6455 WebSocket u
     BufferTooSmall => "Destination [`ByteSink`] lacked capacity.", "output buffer too small";
 } }
 crate::impl_from_sink_overflow!(WebSocketError => BufferTooSmall);
-#[cold]
-#[inline(never)]
-fn classify_ws_err(s: &[u8], err: WebSocketError) -> WebSocketError {
-    if !value_control_free(s) {
-        WebSocketError::InvalidControlByte
-    } else {
-        err
-    }
-}
-#[inline(always)]
-fn trim_ws_input(input: &[u8]) -> Result<&[u8], WebSocketError> {
-    let s = trim_ows(input);
-    ensure!(!s.is_empty(), WebSocketError::Empty);
-    Ok(s)
+crate::priv_fns! {
+    #[cold] #[inline(never)] fn classify_ws_err(s: &[u8], err: WebSocketError) -> WebSocketError => if !value_control_free(s) { WebSocketError::InvalidControlByte } else { err };
+    #[inline] fn encode_ws_list[S: ByteSink + ?Sized](out: &mut S, raw_len: usize, pad: usize, f: impl FnOnce(&mut S) -> Result<(), SinkOverflow>) -> Result<usize, SinkOverflow> =>
+        { if out.is_unbounded() { out.reserve(raw_len.saturating_add(pad)); } write_atomic(out, f) };
+    #[inline(always)] fn scan_extension_end_trusted(s: &[u8], start: usize) -> Option<(usize, usize)> =>
+        { let ne = crate::scan_param_token_end_trusted(s, start); crate::ret_if!(ne == start, None); Some((ne, scan_comma_outside_quotes(s, ne)?)) };
+    #[inline(always)] fn trim_ws_input(input: &[u8]) -> Result<&[u8], WebSocketError> => { let s = trim_ows(input); ensure!(!s.is_empty(), WebSocketError::Empty); Ok(s) };
+    #[inline] fn sha1_add_state(state: &mut [u32; 5], vals: [u32; 5]) => for (s, v) in state.iter_mut().zip(vals) { *s = s.wrapping_add(v); };
+    #[inline] fn validate_b64_fixed[const N: usize](input: &[u8], expected_pad: usize, invalid_err: WebSocketError) -> Result<[u8; N], WebSocketError> =>
+        { let s = trim_ws_input(input)?; crate::bail_if!(!base64::is_valid_standard_fixed(s, N, expected_pad), classify_ws_err(s, invalid_err)); let mut out = [0u8; N]; out.copy_from_slice(s); Ok(out) };
 }
 #[inline]
 fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u8], usize) -> Result<(usize, bool), WebSocketError>) -> Result<(&[u8], bool), WebSocketError> {
@@ -88,21 +84,6 @@ fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u
     ensure!(count > 0, WebSocketError::Empty);
     Ok((s, canonical))
 }
-#[inline]
-fn validate_b64_fixed<const N: usize>(input: &[u8], expected_pad: usize, invalid_err: WebSocketError) -> Result<[u8; N], WebSocketError> {
-    let s = trim_ws_input(input)?;
-    crate::bail_if!(!base64::is_valid_standard_fixed(s, N, expected_pad), classify_ws_err(s, invalid_err));
-    let mut out = [0u8; N];
-    out.copy_from_slice(s);
-    Ok(out)
-}
-#[inline]
-fn encode_ws_list<S: ByteSink + ?Sized>(out: &mut S, raw_len: usize, pad: usize, f: impl FnOnce(&mut S) -> Result<(), SinkOverflow>) -> Result<usize, SinkOverflow> {
-    if out.is_unbounded() {
-        out.reserve(raw_len.saturating_add(pad));
-    }
-    write_atomic(out, f)
-}
 trait WsWriter {
     type Err;
     fn push_bytes(&mut self, b: &[u8]) -> Result<(), Self::Err>;
@@ -131,6 +112,27 @@ impl WsWriter for FmtWsWriter<'_, '_> {
         let buf = [b];
         self.push_bytes(&buf)
     }
+}
+macro_rules! impl_ws_list {
+    ($ty:ident, $pad:literal, $edoc:literal) => {
+        impl $ty<'_> {
+            #[doc = $edoc]
+            #[inline]
+            pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+                if self.canonical {
+                    out.try_extend_from_slice(self.raw)?;
+                    return Ok(self.raw.len());
+                }
+                encode_ws_list(out, self.raw.len(), $pad, |s| self.write_to(s))
+            }
+        }
+        impl fmt::Display for $ty<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                crate::ret_if!(self.canonical, f.write_str(core::str::from_utf8(self.raw).unwrap_or("")));
+                self.write_to(&mut FmtWsWriter(f))
+            }
+        }
+    };
 }
 #[doc = "Single protocol entry (`protocol-name [\"/\" protocol-version]`) in an RFC 9110 §7.8 `Upgrade` header."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -210,22 +212,8 @@ impl<'a> Upgrade<'a> {
         }
         Ok(())
     }
-    #[doc = "Transactionally encodes this `Upgrade` header value into `out` in canonical `\", \"` form."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        if self.canonical {
-            out.try_extend_from_slice(self.raw)?;
-            return Ok(self.raw.len());
-        }
-        encode_ws_list(out, self.raw.len(), 8, |s| self.write_to(s))
-    }
 }
-impl fmt::Display for Upgrade<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        crate::ret_if!(self.canonical, f.write_str(core::str::from_utf8(self.raw).unwrap_or("")));
-        self.write_to(&mut FmtWsWriter(f))
-    }
-}
+impl_ws_list!(Upgrade, 8, "Transactionally encodes this `Upgrade` header value into `out` in canonical `\", \"` form.");
 macro_rules! def_ws_b64 {
     ($ty:ident, $n:literal, $pad:literal, $err:ident, $sdoc:literal, $pdoc:literal, $bdoc:literal, $stdoc:literal, $edoc:literal) => {
         #[doc = $sdoc]
@@ -293,12 +281,8 @@ def_ws_b64!(
     "Encodes this key into `out`."
 );
 impl SecWebSocketKey {
-    #[doc = "Base64-encodes a 16-byte random nonce into a [`SecWebSocketKey`]."]
-    #[inline]
-    pub fn from_nonce(nonce: [u8; 16]) -> Self {
-        let mut out = [0u8; 24];
-        base64::encode_standard(&nonce, &mut out);
-        Self(out)
+    crate::pub_getters! {
+        #[inline] fn from_nonce(nonce: [u8; 16]) -> Self => { let mut out = [0u8; 24]; base64::encode_standard(&nonce, &mut out); Self(out) }, "Base64-encodes a 16-byte random nonce into a [`SecWebSocketKey`].";
     }
 }
 static WS_GUID_WORDS: crate::Aligned64<[u32; 10]> = crate::Aligned64({
@@ -377,12 +361,6 @@ macro_rules! sha1_sched_round {
     };
 }
 #[inline]
-fn sha1_add_state(state: &mut [u32; 5], vals: [u32; 5]) {
-    for (s, v) in state.iter_mut().zip(vals) {
-        *s = s.wrapping_add(v);
-    }
-}
-#[inline]
 fn sha1_compress_block0(state: &mut [u32; 5], w: &mut [u32; 16]) {
     const K: [u32; 4] = [0x5A82_7999, 0x6ED9_EBA1, 0x8F1B_BCDC, 0xCA62_C1D6];
     let [mut a, mut b, mut c, mut d, mut e] = *state;
@@ -398,18 +376,17 @@ fn sha1_compress_block0(state: &mut [u32; 5], w: &mut [u32; 16]) {
 #[inline]
 fn sha1_compress_precomputed(state: &mut [u32; 5], wk: &[u32; 80]) {
     let [mut a, mut b, mut c, mut d, mut e] = *state;
-    for i in (0..20).step_by(5) {
-        sha1_step5!(sha1_r0, a, b, c, d, e, wk[i], wk[i + 1], wk[i + 2], wk[i + 3], wk[i + 4]);
+    macro_rules! pre_round {
+        ($r:ident, $range:expr) => {
+            for i in ($range).step_by(5) {
+                sha1_step5!($r, a, b, c, d, e, wk[i], wk[i + 1], wk[i + 2], wk[i + 3], wk[i + 4]);
+            }
+        };
     }
-    for i in (20..40).step_by(5) {
-        sha1_step5!(sha1_r1, a, b, c, d, e, wk[i], wk[i + 1], wk[i + 2], wk[i + 3], wk[i + 4]);
-    }
-    for i in (40..60).step_by(5) {
-        sha1_step5!(sha1_r2, a, b, c, d, e, wk[i], wk[i + 1], wk[i + 2], wk[i + 3], wk[i + 4]);
-    }
-    for i in (60..80).step_by(5) {
-        sha1_step5!(sha1_r1, a, b, c, d, e, wk[i], wk[i + 1], wk[i + 2], wk[i + 3], wk[i + 4]);
-    }
+    pre_round!(sha1_r0, 0..20);
+    pre_round!(sha1_r1, 20..40);
+    pre_round!(sha1_r2, 40..60);
+    pre_round!(sha1_r1, 60..80);
     sha1_add_state(state, [a, b, c, d, e]);
 }
 #[inline]
@@ -440,12 +417,9 @@ def_ws_b64!(
     "Encodes this accept value into `out`."
 );
 impl SecWebSocketAccept {
-    #[doc = "Derives the RFC 6455 §1.2 `Sec-WebSocket-Accept` value from a validated [`SecWebSocketKey`]."]
-    #[inline]
-    pub fn from_key(key: SecWebSocketKey) -> Self {
-        let (digest, mut out) = (sha1_ws_accept_digest(&key.0), [0u8; 28]);
-        base64::encode_standard(&digest, &mut out);
-        Self(out)
+    crate::pub_getters! {
+        #[inline] fn from_key(key: SecWebSocketKey) -> Self => { let (digest, mut out) = (sha1_ws_accept_digest(&key.0), [0u8; 28]); base64::encode_standard(&digest, &mut out); Self(out) },
+            "Derives the RFC 6455 §1.2 `Sec-WebSocket-Accept` value from a validated [`SecWebSocketKey`].";
     }
 }
 crate::impl_from!(SecWebSocketKey => SecWebSocketAccept: |key| Self::from_key(key));
@@ -455,22 +429,12 @@ pub struct SecWebSocketVersion(u8);
 impl SecWebSocketVersion {
     #[doc = "RFC 6455 WebSocket protocol version `13`."]
     pub const V13: Self = Self(13);
-    #[doc = "Parses and validates a `Sec-WebSocket-Version` header value (accepts only `13`)."]
-    #[inline]
-    pub fn parse(input: &[u8]) -> Result<Self, WebSocketError> {
-        let s = trim_ws_input(input)?;
-        crate::bail_if!(s != b"13", classify_ws_err(s, WebSocketError::InvalidVersion));
-        Ok(Self::V13)
-    }
     crate::pub_getters! {
+        #[inline] fn parse(input: &[u8]) -> Result<Self, WebSocketError> => { let s = trim_ws_input(input)?; crate::bail_if!(s != b"13", classify_ws_err(s, WebSocketError::InvalidVersion)); Ok(Self::V13) },
+            "Parses and validates a `Sec-WebSocket-Version` header value (accepts only `13`).";
+        #[inline] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> => { out.try_extend_from_slice(self.as_bytes())?; Ok(2) }, "Encodes this version into `out`.";
         #[inline(always)] const as_u8(self) -> u8 => self.0, "Returns the numeric version (`13`).";
         #[inline(always)] const as_bytes(self) -> &'static [u8] => b"13", "Returns the wire bytes (`b\"13\"`).";
-    }
-    #[doc = "Encodes this version into `out`."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        out.try_extend_from_slice(self.as_bytes())?;
-        Ok(2)
     }
 }
 impl fmt::Display for SecWebSocketVersion {
@@ -581,22 +545,8 @@ impl<'a> SecWebSocketProtocol<'a> {
         }
         Ok(())
     }
-    #[doc = "Transactionally encodes this `Sec-WebSocket-Protocol` value into `out` in canonical `\", \"` form."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        if self.canonical {
-            out.try_extend_from_slice(self.raw)?;
-            return Ok(self.raw.len());
-        }
-        encode_ws_list(out, self.raw.len(), 8, |s| self.write_to(s))
-    }
 }
-impl fmt::Display for SecWebSocketProtocol<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        crate::ret_if!(self.canonical, f.write_str(core::str::from_utf8(self.raw).unwrap_or("")));
-        self.write_to(&mut FmtWsWriter(f))
-    }
-}
+impl_ws_list!(SecWebSocketProtocol, 8, "Transactionally encodes this `Sec-WebSocket-Protocol` value into `out` in canonical `\", \"` form.");
 crate::doc_struct! {
     #[doc = "Single parameter (`token [ \"=\" (token | quoted-string) ]`) of an RFC 6455 §9.1 WebSocket extension."]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -700,12 +650,6 @@ fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize, bool), We
     }
     Ok((ne, i, canonical))
 }
-#[inline(always)]
-fn scan_extension_end_trusted(s: &[u8], start: usize) -> Option<(usize, usize)> {
-    let ne = crate::scan_param_token_end_trusted(s, start);
-    crate::ret_if!(ne == start, None);
-    Some((ne, scan_comma_outside_quotes(s, ne)?))
-}
 #[doc = "Zero-copy iterator over validated [`WebSocketExtension`] offers in [`SecWebSocketExtensions`]."]
 #[derive(Clone, Debug)]
 pub struct SecWebSocketExtensionsIter<'a> {
@@ -773,19 +717,5 @@ impl<'a> SecWebSocketExtensions<'a> {
         }
         Ok(())
     }
-    #[doc = "Transactionally encodes this `Sec-WebSocket-Extensions` value into `out`."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        if self.canonical {
-            out.try_extend_from_slice(self.raw)?;
-            return Ok(self.raw.len());
-        }
-        encode_ws_list(out, self.raw.len(), 16, |s| self.write_to(s))
-    }
 }
-impl fmt::Display for SecWebSocketExtensions<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        crate::ret_if!(self.canonical, f.write_str(core::str::from_utf8(self.raw).unwrap_or("")));
-        self.write_to(&mut FmtWsWriter(f))
-    }
-}
+impl_ws_list!(SecWebSocketExtensions, 16, "Transactionally encodes this `Sec-WebSocket-Extensions` value into `out`.");

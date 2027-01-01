@@ -24,21 +24,10 @@ crate::doc_enum! {
     }
 }
 impl TypedHeaderName {
-    #[doc = "Returns the canonical lowercase ASCII header name bytes."]
-    #[inline(always)]
-    pub const fn as_bytes(&self) -> &'static [u8] {
-        match *self {
-            Self::Known(kh) => kh.as_bytes(),
-            Self::Custom(name) => name,
-        }
-    }
-    #[doc = "Returns the [`KnownHeader`] variant if this name is pre-indexed."]
-    #[inline(always)]
-    pub const fn as_known(&self) -> Option<KnownHeader> {
-        match *self {
-            Self::Known(kh) => Some(kh),
-            Self::Custom(_) => None,
-        }
+    crate::pub_getters! {
+        #[inline(always)] const fn as_bytes(&self) -> &'static [u8] => match *self { Self::Known(kh) => kh.as_bytes(), Self::Custom(name) => name, }, "Returns the canonical lowercase ASCII header name bytes.";
+        #[inline(always)] const fn as_known(&self) -> Option<KnownHeader> =>
+            match *self { Self::Known(kh) => Some(kh), Self::Custom(_) => None, }, "Returns the [`KnownHeader`] variant if this name is pre-indexed.";
     }
 }
 #[doc = "Error returned when encoding and inserting/appending a [`TypedHeader`] into a header container."]
@@ -221,25 +210,11 @@ macro_rules! def_validated_slice_header {
         }
     };
 }
-#[inline]
-fn validate_uri_ref_header(s: &[u8]) -> Result<(), SecureError> {
-    crate::ensure!(!s.is_empty() && crate::value_uri_ref_free(s), SecureError::MalformedHeaderValue);
-    Ok(())
-}
-#[inline]
-fn validate_text_header(s: &[u8]) -> Result<(), SecureError> {
-    crate::ensure!(!s.is_empty() && crate::value_control_free(s), SecureError::MalformedHeaderValue);
-    Ok(())
-}
-#[inline]
-fn validate_tchar_header(s: &[u8]) -> Result<(), SecureError> {
-    crate::ensure!(crate::is_tchar(s), SecureError::MalformedHeaderValue);
-    Ok(())
-}
-#[inline]
-fn validate_host_header(s: &[u8]) -> Result<(), SecureError> {
-    let _ = crate::uri::parse_authority_bytes(s)?;
-    Ok(())
+crate::priv_fns! {
+    #[inline] fn validate_uri_ref_header(s: &[u8]) -> Result<(), SecureError> => { crate::ensure!(!s.is_empty() && crate::value_uri_ref_free(s), SecureError::MalformedHeaderValue); Ok(()) };
+    #[inline] fn validate_text_header(s: &[u8]) -> Result<(), SecureError> => { crate::ensure!(!s.is_empty() && crate::value_control_free(s), SecureError::MalformedHeaderValue); Ok(()) };
+    #[inline] fn validate_tchar_header(s: &[u8]) -> Result<(), SecureError> => { crate::ensure!(crate::is_tchar(s), SecureError::MalformedHeaderValue); Ok(()) };
+    #[inline] fn validate_host_header(s: &[u8]) -> Result<(), SecureError> => { let _ = crate::uri::parse_authority_bytes(s)?; Ok(()) };
 }
 def_validated_slice_header! {
     /// Typed RFC 9110 §7.2 `Host` header (`host[:port]` or `[IPv6][:port]`).
@@ -323,23 +298,11 @@ struct CombinedLines<'a> {
     len: u8,
 }
 impl<'a> CombinedLines<'a> {
-    #[inline]
-    fn single(first: &'a [u8]) -> Self {
-        let mut lines = [b"".as_slice(); MAX_COMBINED_LINES];
-        lines[0] = first;
-        Self { lines, len: 1 }
-    }
-    #[inline(always)]
-    fn as_slice(&self) -> &[&'a [u8]] {
-        &self.lines[..self.len as usize]
-    }
-    #[inline]
-    fn push(&mut self, line: &'a [u8]) -> Result<(), SecureError> {
-        let n = self.len as usize;
-        crate::ensure!(n < MAX_COMBINED_LINES, SecureError::TooLarge);
-        self.lines[n] = line;
-        self.len = (n + 1) as u8;
-        Ok(())
+    crate::priv_fns! {
+        #[inline] fn single(first: &'a [u8]) -> Self => { let mut lines = [b"".as_slice(); MAX_COMBINED_LINES]; lines[0] = first; Self { lines, len: 1 } };
+        #[inline(always)] fn as_slice(&self) -> &[&'a [u8]] => &self.lines[..self.len as usize];
+        #[inline] fn push(&mut self, line: &'a [u8]) -> Result<(), SecureError> =>
+            { let n = self.len as usize; crate::ensure!(n < MAX_COMBINED_LINES, SecureError::TooLarge); self.lines[n] = line; self.len = (n + 1) as u8; Ok(()) };
     }
     #[inline]
     fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {

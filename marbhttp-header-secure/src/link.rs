@@ -101,13 +101,10 @@ impl core::iter::FusedIterator for LinkIter<'_> {}
 pub struct Link<'a> {
     raw: &'a [u8],
 }
-#[inline(always)]
-fn is_valid_target_byte(b: u8) -> bool {
-    b > 0x20 && b < 0x7f && b != b'<' && b != b'>'
-}
-#[inline(always)]
-fn target_stop_mask(w: u64) -> u64 {
-    (((w.wrapping_sub(0x2121_2121_2121_2121) & !w) | w | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080) | word_has_mask(w, b'<') | word_has_mask(w, b'>')
+crate::priv_fns! {
+    #[inline(always)] fn is_valid_target_byte(b: u8) -> bool => b > 0x20 && b < 0x7f && b != b'<' && b != b'>';
+    #[inline(always)] fn target_stop_mask(w: u64) -> u64 =>
+        (((w.wrapping_sub(0x2121_2121_2121_2121) & !w) | w | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080) | word_has_mask(w, b'<') | word_has_mask(w, b'>');
 }
 #[inline]
 fn is_valid_target(t: &[u8]) -> bool {
@@ -300,11 +297,11 @@ pub fn parse_link_each<'a>(input: &'a [u8], mut visit: impl FnMut(LinkValue<'a>)
     ensure!(count > 0, LinkError::Empty);
     Ok(count)
 }
-#[doc = "Parses and validates an RFC 8288 `Link` header value into a zero-copy [`Link`]."]
-pub fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> {
-    let s = trim_ows(input);
-    parse_link_each(s, |_| {})?;
-    Ok(Link { raw: s })
+crate::pub_getters! {
+    fn parse_link(input: &[u8]) -> Result<Link<'_>, LinkError> =>
+        { let s = trim_ows(input); parse_link_each(s, |_| {})?; Ok(Link { raw: s }) }, "Parses and validates an RFC 8288 `Link` header value into a zero-copy [`Link`].";
+    #[inline] fn encode_link_value[S: ByteSink + ?Sized](target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> =>
+        encode_link_value_dyn(target, params, &mut crate::sink::DynSinkRef(out)), "Transactionally validates and encodes a single RFC 8288 `link-value` (`<target>; k=v...`) into `out`.";
 }
 #[inline]
 fn try_encode_bare_target(target: &[u8], no_params: bool, out: &mut dyn ByteSink) -> Result<Option<usize>, LinkError> {
@@ -335,9 +332,4 @@ fn encode_link_value_dyn(target: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn
         }
         Ok(())
     })
-}
-#[doc = "Transactionally validates and encodes a single RFC 8288 `link-value` (`<target>; k=v...`) into `out`."]
-#[inline]
-pub fn encode_link_value<S: ByteSink + ?Sized>(target: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, LinkError> {
-    encode_link_value_dyn(target, params, &mut crate::sink::DynSinkRef(out))
 }

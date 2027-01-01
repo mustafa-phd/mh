@@ -80,20 +80,14 @@ impl Clone for ExtensionsInner {
     }
 }
 impl ExtensionsInner {
-    #[inline]
-    const fn new() -> Self {
-        Self::Small { entries: [None, None, None, None], len: 0, seed: 0 }
-    }
-    #[inline]
-    const fn with_seed(seed: u64) -> Self {
-        Self::Small { entries: [None, None, None, None], len: 0, seed }
-    }
-    #[inline(always)]
-    fn len(&self) -> usize {
-        match self {
-            Self::Small { len, .. } => *len as usize,
-            Self::Map(kv) => kv.len(),
-        }
+    crate::priv_fns! {
+        #[inline] const fn new() -> Self => Self::Small { entries: [None, None, None, None], len: 0, seed: 0 };
+        #[inline] const fn with_seed(seed: u64) -> Self => Self::Small { entries: [None, None, None, None], len: 0, seed };
+        #[inline(always)] fn len(&self) -> usize => match self { Self::Small { len, .. } => *len as usize, Self::Map(kv) => kv.len(), };
+        #[inline(always)] fn map_find(kv: &KeyValTable<ExtSlot>, tid: TypeId) -> Option<usize> =>
+            { crate::ret_if!(kv.len() == 0, None); kv.find_by(hash_type_id(tid, kv.seed()), |e| e.as_ref().is_some_and(|e| e.0 == tid)) };
+        #[inline] fn contains(&self, tid: TypeId) -> bool =>
+            match self { Self::Small { entries, len, .. } => entries[..*len as usize].iter().any(|s| s.as_ref().is_some_and(|(id, _)| *id == tid)), Self::Map(kv) => Self::map_find(kv, tid).is_some(), };
     }
     #[cold]
     #[inline(never)]
@@ -124,11 +118,6 @@ impl ExtensionsInner {
         }
     }
     #[inline(always)]
-    fn map_find(kv: &KeyValTable<ExtSlot>, tid: TypeId) -> Option<usize> {
-        crate::ret_if!(kv.len() == 0, None);
-        kv.find_by(hash_type_id(tid, kv.seed()), |e| e.as_ref().is_some_and(|e| e.0 == tid))
-    }
-    #[inline(always)]
     fn map_probe_or_grow(kv: &mut KeyValTable<ExtSlot>, tid: TypeId) -> (u64, usize, bool) {
         let h = hash_type_id(tid, kv.ensure_seed());
         let (slot, existed) = kv.probe_or_grow_with(h, || None, |src, dst, next| next[dst] = src.take(), |e| e.as_ref().is_some_and(|e| e.0 == tid));
@@ -152,13 +141,6 @@ impl ExtensionsInner {
                 let i = Self::map_find(kv, tid)?;
                 kv.vals[i].as_mut().map(|(_, v)| v.as_mut().as_any_mut())
             }
-        }
-    }
-    #[inline]
-    fn contains(&self, tid: TypeId) -> bool {
-        match self {
-            Self::Small { entries, len, .. } => entries[..*len as usize].iter().any(|s| s.as_ref().is_some_and(|(id, _)| *id == tid)),
-            Self::Map(kv) => Self::map_find(kv, tid).is_some(),
         }
     }
     #[inline]
@@ -331,6 +313,7 @@ impl Extensions {
             fn get_or_insert_default[T: Default + Clone + Send + Sync + 'static](&mut self) -> &mut T = self.get_or_insert_with(T::default);
         "Removes and returns the stored value of type `T`, if present." =>
             fn remove[T: Send + Sync + 'static](&mut self) -> Option<T> = self.map.as_deref_mut()?.remove_boxed(TypeId::of::<T>()).and_then(|b| b.into_any().downcast::<T>().ok()).map(|b| *b);
+        #[inline] fn clear(&mut self) => if let Some(inner) = self.map.as_deref_mut() { inner.clear(); }, "Removes all stored extensions while retaining backing table capacity.";
     }
     #[doc = "Inserts a typed value into this map, returning the previous value of the same type if present."]
     #[inline]
@@ -341,13 +324,6 @@ impl Extensions {
     #[inline]
     pub fn get_or_insert_with<T: Clone + Send + Sync + 'static, F: FnOnce() -> T>(&mut self, f: F) -> &mut T {
         self.map.get_or_insert_with(|| Box::new(ExtensionsInner::new())).get_or_insert_with(TypeId::of::<T>(), f)
-    }
-    #[doc = "Removes all stored extensions while retaining backing table capacity."]
-    #[inline]
-    pub fn clear(&mut self) {
-        if let Some(inner) = self.map.as_deref_mut() {
-            inner.clear();
-        }
     }
     #[doc = "Moves all extensions from `other` into `self`, overwriting any colliding types."]
     pub fn extend(&mut self, other: Self) {
