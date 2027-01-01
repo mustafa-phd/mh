@@ -1353,6 +1353,13 @@ marbhttp_body::define_config_builders!(
     }
 );
 impl SecureTranscodeConfig {
+    #[inline(always)]
+    fn check_decision_allowed(&self, decision: TranscodeDecision) -> Result<TranscodeDecision, bcodec::CodecError> {
+        if matches!(decision.plan.action, TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } if !self.decompression.allowed_encodings.allows(from)) {
+            return Err(bcodec::CodecError::UnsupportedEncoding);
+        }
+        Ok(decision)
+    }
     /// Negotiates a [`TranscodePlan`] while enforcing `self.decompression.allowed_encodings` on non-identity origin encodings.
     pub fn negotiate(&self, origin: bcodec::ContentEncoding, accept_encoding: Option<&[u8]>, content_type: Option<&[u8]>, content_length: Option<u64>) -> Result<TranscodePlan, bcodec::CodecError> {
         bail_if!(origin != bcodec::ContentEncoding::Identity && !self.decompression.allowed_encodings.allows(origin), bcodec::CodecError::UnsupportedEncoding);
@@ -1362,21 +1369,13 @@ impl SecureTranscodeConfig {
     /// (`Cache-Control: no-transform`, `206`/`Content-Range`, strong `ETag`, integrity digests, stacked `Content-Encoding`,
     /// and RFC 9842 dictionary transport) plus `self.decompression.allowed_encodings` enforced.
     pub fn negotiate_request(&self, req: &TranscodeRequest<'_>) -> Result<TranscodeDecision, bcodec::CodecError> {
-        let decision = negotiate_transcoding_request(req, &self.policy)?;
-        if matches!(decision.plan.action, TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } if !self.decompression.allowed_encodings.allows(from)) {
-            return Err(bcodec::CodecError::UnsupportedEncoding);
-        }
-        Ok(decision)
+        self.check_decision_allowed(negotiate_transcoding_request(req, &self.policy)?)
     }
     #[cfg(feature = "alloc")]
     /// Negotiates a [`TranscodeDecision`] directly from request/response [`marbhttp_header_secure::HeaderMap`]s
     /// with all proxy safety guards and `self.decompression.allowed_encodings` enforced.
     pub fn negotiate_headers(&self, status_code: Option<u16>, req_headers: Option<&marbhttp_header_secure::HeaderMap>, resp_headers: &marbhttp_header_secure::HeaderMap) -> Result<TranscodeDecision, bcodec::CodecError> {
-        let decision = negotiate_transcoding_headers(status_code, req_headers, resp_headers, &self.policy)?;
-        if matches!(decision.plan.action, TranscodeAction::Decode(from) | TranscodeAction::Transcode { from, .. } if !self.decompression.allowed_encodings.allows(from)) {
-            return Err(bcodec::CodecError::UnsupportedEncoding);
-        }
-        Ok(decision)
+        self.check_decision_allowed(negotiate_transcoding_headers(status_code, req_headers, resp_headers, &self.policy)?)
     }
     #[cfg(feature = "alloc")]
     /// Builds a policy-enforced [`SecureContentTranscoder`] for `plan` at `level`.
@@ -1389,6 +1388,42 @@ impl SecureTranscodeConfig {
         SecureContentTranscoder::from_plan_with_levels(plan, levels, *self)
     }
     #[cfg(feature = "alloc")]
+    /// Builds a policy-enforced [`SecureContentTranscoder`] decoding a single or stacked `Content-Encoding` header
+    /// (e.g. `b"gzip, br"`) into `to`, enforcing all [`SecureDecompressionConfig`] limits and `self.policy.allowed_client`.
+    pub fn transcoder_for_header(&self, content_encoding: &[u8], to: bcodec::ContentEncoding, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
+        bail_if!(!self.policy.allowed_client.allows(to), bcodec::CodecError::UnsupportedEncoding);
+        let dec = self.decompression.decoder_for_encoding(content_encoding)?;
+        let mut outer = bcodec::ContentEncoding::Identity;
+        for part in content_encoding.split(|&b| b == b',') {
+            let tok = trim_ows(part);
+            if !tok.is_empty() {
+                let enc = bcodec::ContentEncoding::from_token(tok)?;
+                if enc != bcodec::ContentEncoding::Identity {
+                    outer = enc;
+                }
+            }
+        }
+        Ok(SecureContentTranscoder { inner: ContentTranscoder::from_guarded_decoder(outer, dec, to, level) })
+    }
+    #[cfg(all(feature = "alloc", feature = "brotli"))]
+    /// Builds a policy-enforced [`SecureContentTranscoder`] decoding an RFC 9842 `dcb` stream with `dict` into `to`,
+    /// enforcing `self.policy.allow_dictionary_transcode`, `self.decompression.allowed_encodings`, `max_brotli_window_bytes`, and decompression-bomb limits.
+    pub fn transcoder_for_dcb(&self, dict: bcodec::BrotliSharedDictionary, to: bcodec::ContentEncoding, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
+        bail_if!(!self.policy.allow_dictionary_transcode || !self.decompression.allowed_encodings.allows(bcodec::ContentEncoding::Br) || !self.policy.allowed_client.allows(to), bcodec::CodecError::UnsupportedEncoding);
+        let dec = self.decompression.wrap(bcodec::DcbDecoder::with_decoder(dict, bcodec::BrotliDecoder::with_max_window_bytes(self.decompression.max_brotli_window_bytes)));
+        Ok(SecureContentTranscoder { inner: ContentTranscoder::from_dcb_decoder(dec, to, level) })
+    }
+    #[cfg(all(feature = "alloc", feature = "zstd"))]
+    /// Builds a policy-enforced [`SecureContentTranscoder`] decoding an RFC 9842 `dcz` stream with `dict_bytes` into `to`,
+    /// enforcing `self.policy.allow_dictionary_transcode`, `self.decompression.allowed_encodings`, `max_zstd_window_bytes`, and decompression-bomb limits.
+    pub fn transcoder_for_dcz(&self, dict_bytes: &[u8], to: bcodec::ContentEncoding, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
+        bail_if!(!self.policy.allow_dictionary_transcode || !self.decompression.allowed_encodings.allows(bcodec::ContentEncoding::Zstd) || !self.policy.allowed_client.allows(to), bcodec::CodecError::UnsupportedEncoding);
+        let dict = bcodec::ZstdDecoderDictionary::new(dict_bytes)?;
+        let sha = Sha256::digest(dict_bytes);
+        let dec = self.decompression.wrap(bcodec::DczDecoder::from_dictionary_and_sha256(dict, sha, self.decompression.max_zstd_window_bytes));
+        Ok(SecureContentTranscoder { inner: ContentTranscoder::from_dcz_decoder(dec, to, level) })
+    }
+    #[cfg(feature = "alloc")]
     /// Wraps `body` in a [`TranscodeBody`] using zero-copy pass-through or a hardened [`SecureContentTranscoder`].
     pub fn body_for_plan<B: Body>(&self, body: B, plan: &TranscodePlan, level: bcodec::CompressionLevel) -> Result<TranscodeBody<B, SecureContentTranscoder>, bcodec::CodecError> {
         if plan.is_pass_through() {
@@ -1398,11 +1433,9 @@ impl SecureTranscodeConfig {
     }
     #[cfg(feature = "alloc")]
     /// Wraps `body` in a [`TranscodeBody`] using zero-copy pass-through or a hardened [`SecureContentTranscoder`] configured with per-algorithm [`TranscodeLevels`].
+    #[inline]
     pub fn body_for_plan_with_levels<B: Body>(&self, body: B, plan: &TranscodePlan, levels: TranscodeLevels) -> Result<TranscodeBody<B, SecureContentTranscoder>, bcodec::CodecError> {
-        if plan.is_pass_through() {
-            return Ok(TranscodeBody::pass_through(body));
-        }
-        Ok(TranscodeBody::with_codec(body, self.transcoder_for_plan_with_levels(plan, levels)?))
+        self.body_for_plan(body, plan, levels.level_for(plan.target))
     }
 }
 #[cfg(feature = "alloc")]

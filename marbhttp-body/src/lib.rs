@@ -3314,6 +3314,56 @@ impl ChunkedPullCore {
         Some(Step::Data { data, consumed })
     }
     #[inline(always)]
+    fn step_fast_partial_hdr<'a>(&mut self, buf: &'a [u8], max_body: u64) -> Option<Step<'a>> {
+        if self.trailer_cursor == 0 || self.read - self.total >= 102_390 {
+            return None;
+        }
+        let (base, s) = match self.state {
+            PS::Size => (0usize, buf),
+            PS::DataCrlf => {
+                if let [b'\r', b'\n', rest @ ..] = buf {
+                    (2, rest)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let h8 = s.first_chunk::<8>()?;
+        let hdr = (self.hex_digits & 7) as usize;
+        let raw = u64::from(self.trailer_count) | ((CRLF_U16 as u64) << ((hdr - 2) * 8));
+        let shift = self.scan_phase as u32;
+        if ((u64::from_le_bytes(*h8) << shift) ^ (raw << shift)) != 0 {
+            return None;
+        }
+        let sz = (self.trailer_cursor as usize) + 7 - hdr;
+        let nt_full = self.total + sz as u64;
+        if nt_full > max_body {
+            return None;
+        }
+        let after = &s[hdr..];
+        if after.len() < sz {
+            self.total += after.len() as u64;
+            self.read += buf.len() as u64;
+            self.remaining = (sz - after.len()) as u64;
+            self.state = PS::Data;
+            return Some(Step::Data { data: after, consumed: buf.len() });
+        }
+        let (data, rest) = after.split_at(sz);
+        let hit = starts_with_crlf(rest);
+        let adv = base + hdr + sz + usize::from(hit) * 2;
+        let new_read = self.read + adv as u64;
+        self.total = nt_full;
+        self.read = new_read;
+        if hit && nt_full <= u32::MAX as u64 && nt_full >= (new_read >> 2) {
+            (self.remaining, self.trailer_count, self.hex_digits, self.state) = (raw << shift, nt_full as u32, hdr as u8, PS::SizeCached);
+        } else {
+            self.remaining = 0;
+            self.state = if hit { PS::Size } else { PS::DataCrlf };
+        }
+        Some(Step::Data { data, consumed: adv })
+    }
+    #[inline(always)]
     fn step_with_mode<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
         if self.state == PS::SizeCached
             && let Some((data, consumed)) = self.step_fast_cached(buf, policy.max_body())
@@ -3581,36 +3631,9 @@ impl ChunkedPullCore {
     #[inline(never)]
     fn step_slow_size<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
         if (self.hex_digits & 0x80) != 0
-            && self.state == PS::Size
-            && self.trailer_cursor != 0
-            && self.read - self.total < 102_390
-            && let Some(h8) = buf.first_chunk::<8>()
+            && let Some(step) = self.step_fast_partial_hdr(buf, policy.max_body())
         {
-            let hdr = (self.hex_digits & 7) as usize;
-            let raw = u64::from(self.trailer_count) | ((CRLF_U16 as u64) << ((hdr - 2) * 8));
-            let shift = self.scan_phase as u32;
-            if ((u64::from_le_bytes(*h8) << shift) ^ (raw << shift)) == 0 {
-                let sz = (self.trailer_cursor as usize) + 7 - hdr;
-                let nt_full = self.total + sz as u64;
-                if nt_full <= policy.max_body() {
-                    let after = &buf[hdr..];
-                    if after.len() < sz {
-                        self.total += after.len() as u64;
-                        self.read += buf.len() as u64;
-                        self.remaining = (sz - after.len()) as u64;
-                        self.state = PS::Data;
-                        return Ok(Step::Data { data: after, consumed: buf.len() });
-                    }
-                    let (data, rest) = after.split_at(sz);
-                    let hit = starts_with_crlf(rest);
-                    let adv = hdr + sz + usize::from(hit) * 2;
-                    self.total = nt_full;
-                    self.read += adv as u64;
-                    self.remaining = 0;
-                    self.state = if hit { PS::Size } else { PS::DataCrlf };
-                    return Ok(Step::Data { data, consumed: adv });
-                }
-            }
+            return Ok(step);
         }
         let ((mb, me, _), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
         if let Some(st) = self.step_non_cached_fast(buf, mb, me, max_ext_total) {

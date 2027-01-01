@@ -1206,3 +1206,220 @@ fn codec_body_multi_frame_reuse_and_trailers() {
     roundtrip(&chunks, BrotliEncoder::with_level(CompressionLevel::Default), BrotliDecoder::new(), &payload);
     roundtrip(&chunks, ZstdEncoder::new(), ZstdDecoder::new(), &payload);
 }
+
+#[cfg(feature = "deflate")]
+#[test]
+fn zlib_fdict_roundtrip_errors_reset_and_full_flush() {
+    use marbhttp_body::codec::{CodecError, CompressionLevel, DeflateDecoder, StreamCodec, ZlibDecoder, ZlibEncoder};
+
+    let dict = b"{\"service\":\"marbhttp\",\"protocol\":\"HTTP/1.1\",\"content_type\":\"application/json\",\"status\":\"ok\"}".repeat(400);
+    assert!(dict.len() > 32_768);
+    let payload = b"{\"service\":\"marbhttp\",\"protocol\":\"HTTP/1.1\",\"content_type\":\"application/json\",\"status\":\"ok\",\"seq\":42}".repeat(20);
+
+    // 1. FDICT roundtrip + compression gain vs no-dict + reset() dictionary preservation.
+    let mut enc = ZlibEncoder::with_dictionary(CompressionLevel::Default, &dict);
+    let mut dec = ZlibDecoder::with_dictionary(&dict);
+    assert_eq!(enc.dictionary_id(), dec.dictionary_id());
+    assert!(enc.dictionary_id().is_some());
+
+    let mut wire = vec![0u8; payload.len() + 256];
+    let ep = enc.process(&payload, &mut wire, true).unwrap();
+    assert!(ep.finished);
+    wire.truncate(ep.produced);
+    assert_ne!(wire[1] & 0x20, 0, "FLG.FDICT must be set");
+    assert_eq!((u16::from(wire[0]) * 256 + u16::from(wire[1])) % 31, 0);
+
+    let mut out = vec![0u8; payload.len() + 64];
+    let dp = dec.process(&wire, &mut out, true).unwrap();
+    assert!(dp.finished && &out[..dp.produced] == payload.as_slice());
+
+    // Error paths: FDICT without decoder dict -> UnsupportedMethod; wrong dict -> InvalidData.
+    let mut no_dict_dec = ZlibDecoder::new();
+    assert_eq!(no_dict_dec.process(&wire, &mut out, true), Err(CodecError::UnsupportedMethod));
+    let mut wrong_dict_dec = ZlibDecoder::with_dictionary(b"wrong-dictionary-bytes");
+    assert_eq!(wrong_dict_dec.process(&wire, &mut out, true), Err(CodecError::InvalidData));
+
+    // Reset preserves dictionary on both encoder and decoder.
+    enc.reset();
+    dec.reset();
+    let mut wire2 = vec![0u8; payload.len() + 256];
+    let ep2 = enc.process(&payload, &mut wire2, true).unwrap();
+    assert!(ep2.finished);
+    wire2.truncate(ep2.produced);
+    let dp2 = dec.process(&wire2, &mut out, true).unwrap();
+    assert!(dp2.finished && &out[..dp2.produced] == payload.as_slice());
+
+    // 2. ZlibEncoder::full_flush emits independent post-flush block decodable by a fresh raw DeflateDecoder.
+    let seg1 = b"prefix-history-alpha-beta-gamma-0123456789 ".repeat(40);
+    let seg2 = b"prefix-history-alpha-beta-gamma-0123456789 ".repeat(40);
+    let mut ff_enc = ZlibEncoder::with_level(CompressionLevel::Default);
+    let mut full_wire = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let p1 = ff_enc.process(&seg1, &mut tmp, false).unwrap();
+    assert_eq!(p1.consumed, seg1.len());
+    full_wire.extend_from_slice(&tmp[..p1.produced]);
+    loop {
+        let fp = ff_enc.full_flush(&mut tmp).unwrap();
+        full_wire.extend_from_slice(&tmp[..fp.produced]);
+        if fp.finished {
+            break;
+        }
+    }
+    let split_off = full_wire.len();
+    let p2 = ff_enc.process(&seg2, &mut tmp, true).unwrap();
+    assert!(p2.finished && p2.consumed == seg2.len());
+    full_wire.extend_from_slice(&tmp[..p2.produced]);
+
+    // Full zlib decode recovers seg1 + seg2.
+    let mut zdec = ZlibDecoder::new();
+    let mut full_out = vec![0u8; seg1.len() + seg2.len() + 64];
+    let zdp = zdec.process(&full_wire, &mut full_out, true).unwrap();
+    assert!(zdp.finished);
+    let mut expected = seg1.clone();
+    expected.extend_from_slice(&seg2);
+    assert_eq!(&full_out[..zdp.produced], expected.as_slice());
+
+    // Independent raw DEFLATE decode starting right after the full_flush boundary recovers seg2 without seg1 history!
+    let post_flush_deflate = &full_wire[split_off..full_wire.len() - 4];
+    let mut indep = DeflateDecoder::new();
+    let mut seg2_out = vec![0u8; seg2.len() + 64];
+    let idp = indep.process(post_flush_deflate, &mut seg2_out, true).unwrap();
+    assert!(idp.finished && &seg2_out[..idp.produced] == seg2.as_slice());
+}
+
+#[cfg(all(feature = "zstd", feature = "brotli"))]
+#[test]
+fn zstd_and_brotli_large_oneshot_and_multiblock_adaptive_fse() {
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CompressionLevel, StreamCodec, ZstdDecoder, ZstdEncoder};
+
+    let sample = b"{\"event\":\"request\",\"path\":\"/api/v1/items\",\"status\":200,\"region\":\"us-west-2\",\"ok\":true}\n";
+    for &target_len in &[16_384usize, 60_000, 131_072] {
+        let mut payload = Vec::with_capacity(target_len + sample.len());
+        while payload.len() < target_len {
+            payload.extend_from_slice(sample);
+        }
+        payload.truncate(target_len);
+
+        for level in [CompressionLevel::Fast, CompressionLevel::Default] {
+            // Zstd oneshot
+            let mut zenc = ZstdEncoder::with_level(level);
+            let mut zwire = vec![0u8; payload.len() + 4096];
+            let zp = zenc.process(&payload, &mut zwire, true).unwrap();
+            assert!(zp.finished && zp.consumed == payload.len());
+            zwire.truncate(zp.produced);
+            assert!(zwire.len() < payload.len() / 5, "zstd {level:?} len={target_len} ratio too weak: {}", zwire.len());
+            let mut zdec = ZstdDecoder::new();
+            let mut zout = vec![0u8; payload.len() + 64];
+            let zdp = zdec.process(&zwire, &mut zout, true).unwrap();
+            assert!(zdp.finished && &zout[..zdp.produced] == payload.as_slice());
+
+            // Brotli oneshot
+            let mut benc = BrotliEncoder::with_level(level);
+            let mut bwire = vec![0u8; payload.len() + 4096];
+            let bp = benc.process(&payload, &mut bwire, true).unwrap();
+            assert!(bp.finished && bp.consumed == payload.len());
+            bwire.truncate(bp.produced);
+            assert!(bwire.len() < payload.len() / 5, "brotli {level:?} len={target_len} ratio too weak: {}", bwire.len());
+            let mut bdec = BrotliDecoder::new();
+            let mut bout = vec![0u8; payload.len() + 64];
+            let bdp = bdec.process(&bwire, &mut bout, true).unwrap();
+            assert!(bdp.finished && &bout[..bdp.produced] == payload.as_slice());
+        }
+    }
+
+    // Multi-block Zstd streaming mixing compressible blocks and an incompressible pseudo-random block
+    // (verifies rollback of entropy state on raw-block fallback without cloning).
+    let mut mixed = Vec::new();
+    for _ in 0..2000 {
+        mixed.extend_from_slice(sample);
+    }
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..140_000 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        mixed.push((rng >> 33) as u8);
+    }
+    for _ in 0..2000 {
+        mixed.extend_from_slice(sample);
+    }
+    let mut zenc = ZstdEncoder::with_level(CompressionLevel::Default);
+    let mut zwire = Vec::new();
+    let mut out_chunk = vec![0u8; 8192];
+    for chunk in mixed.chunks(16_384) {
+        let mut off = 0;
+        while off < chunk.len() {
+            let p = zenc.process(&chunk[off..], &mut out_chunk, false).unwrap();
+            off += p.consumed;
+            zwire.extend_from_slice(&out_chunk[..p.produced]);
+        }
+    }
+    loop {
+        let p = zenc.process(&[], &mut out_chunk, true).unwrap();
+        zwire.extend_from_slice(&out_chunk[..p.produced]);
+        if p.finished {
+            break;
+        }
+    }
+    let mut zdec = ZstdDecoder::new();
+    let mut decoded = Vec::with_capacity(mixed.len());
+    let mut off = 0;
+    loop {
+        let p = zdec.process(&zwire[off..], &mut out_chunk, true).unwrap();
+        off += p.consumed;
+        decoded.extend_from_slice(&out_chunk[..p.produced]);
+        if p.finished {
+            break;
+        }
+    }
+    assert_eq!(decoded, mixed);
+}
+
+#[test]
+fn chunked_split_read_promotion_across_varied_split_sizes() {
+    use marbhttp_body::{BodyConfig, ChunkedDecoder, Step};
+
+    let mut wire = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..12usize {
+        let chunk = vec![b'a' + (i as u8); 128 + i * 37];
+        wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        wire.extend_from_slice(&chunk);
+        wire.extend_from_slice(b"\r\n");
+        expected.extend_from_slice(&chunk);
+    }
+    wire.extend_from_slice(b"0\r\nX-Check: ok\r\n\r\n");
+
+    for &split in &[1usize, 3, 7, 16, 64, 512, 1024] {
+        let mut dec = ChunkedDecoder::new(BodyConfig::new());
+        let mut body = Vec::new();
+        let mut trailers = Vec::new();
+        let mut pos = 0usize;
+        let mut done = false;
+        while !done {
+            let mut end = (pos + split).min(wire.len());
+            loop {
+                let slice = &wire[pos..end];
+                match dec.step(slice).unwrap() {
+                    Step::Incomplete { consumed } => {
+                        pos += consumed;
+                        assert!(end < wire.len(), "stalled at split={split}");
+                        end = (end + split).min(wire.len());
+                    }
+                    Step::Data { data, consumed } => {
+                        body.extend_from_slice(data);
+                        pos += consumed;
+                        break;
+                    }
+                    Step::End { consumed, trailers: trl } => {
+                        trailers.extend_from_slice(trl);
+                        pos += consumed;
+                        done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(pos, wire.len());
+        assert_eq!(body, expected);
+        assert_eq!(trailers, b"X-Check: ok\r\n");
+    }
+}

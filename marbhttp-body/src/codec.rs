@@ -704,15 +704,37 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 #[cfg(feature = "deflate")]
-static LEN_BASE: Aligned64<[u16; 29]> = Aligned64([3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]);
+#[repr(C, align(64))]
+struct DeflateTables {
+    len_base: [u16; 29],
+    dist_base: [u16; 30],
+    len_extra: [u8; 29],
+    dist_extra: [u8; 30],
+    cl_order: [u8; 19],
+}
 #[cfg(feature = "deflate")]
-static LEN_EXTRA: Aligned64<[u8; 29]> = Aligned64([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]);
+static DEFLATE_TABLES: DeflateTables = DeflateTables {
+    len_base: [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258],
+    dist_base: [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577],
+    len_extra: [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0],
+    dist_extra: [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13],
+    cl_order: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15],
+};
 #[cfg(feature = "deflate")]
-static DIST_BASE: Aligned64<[u16; 30]> = Aligned64([1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]);
+#[derive(Clone, Debug)]
+struct ZlibDict {
+    id: u32,
+    bytes: alloc::vec::Vec<u8>,
+}
 #[cfg(feature = "deflate")]
-static DIST_EXTRA: Aligned64<[u8; 30]> = Aligned64([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]);
-#[cfg(feature = "deflate")]
-static CL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+impl ZlibDict {
+    #[inline]
+    fn from_slice(dict: &[u8]) -> alloc::boxed::Box<Self> {
+        let id = adler32_update(1, dict);
+        let tail = &dict[dict.len().saturating_sub(32768)..];
+        alloc::boxed::Box::new(Self { id, bytes: tail.to_vec() })
+    }
+}
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
 static REV8: Aligned64<[u8; 256]> = {
     let mut t = [0u8; 256];
@@ -2177,9 +2199,7 @@ fn build_canonical_codes(lens: &[u8], codes: &mut [u16]) {
 #[cfg(feature = "deflate")]
 mod inflate_deflate {
     use super::inflate::finish_step;
-    use super::{
-        adler32_update, bit_rev_u16, check_done, crc32_update, fill_fixed, CodecError as CE, CodecProgress, GzipHeader, StreamCodec, CL_ORDER, DEFAULT_MAX_GZIP_HEADER_BYTES, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA,
-    };
+    use super::{adler32_update, bit_rev_u16, check_done, crc32_update, fill_fixed, CodecError as CE, CodecProgress, GzipHeader, StreamCodec, ZlibDict, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFLATE_TABLES};
     use alloc::boxed::Box;
     use alloc::vec::Vec;
     use marbhttp_header_secure::bail_if;
@@ -2206,7 +2226,7 @@ mod inflate_deflate {
             TAG_EOB | (len as u32)
         } else if sym <= 285 {
             let idx = sym - 257;
-            TAG_LEN | ((LEN_BASE.0[idx] as u32) << 16) | ((LEN_EXTRA.0[idx] as u32) << 8) | (len as u32)
+            TAG_LEN | ((DEFLATE_TABLES.len_base[idx] as u32) << 16) | ((DEFLATE_TABLES.len_extra[idx] as u32) << 8) | (len as u32)
         } else {
             TAG_INV | (len as u32)
         }
@@ -2214,7 +2234,7 @@ mod inflate_deflate {
     #[inline(always)]
     const fn pack_dist_entry(sym: usize, len: usize) -> u32 {
         if sym < 30 {
-            ((DIST_BASE.0[sym] as u32) << 16) | ((DIST_EXTRA.0[sym] as u32) << 8) | (len as u32)
+            ((DEFLATE_TABLES.dist_base[sym] as u32) << 16) | ((DEFLATE_TABLES.dist_extra[sym] as u32) << 8) | (len as u32)
         } else {
             DIST_INV_FLAG | (len as u32)
         }
@@ -2449,6 +2469,11 @@ mod inflate_deflate {
         #[inline]
         pub fn new() -> Self {
             Self::default()
+        }
+        /// Seeds the 32 KiB DEFLATE history window with the trailing bytes of a preset dictionary without producing output.
+        #[inline]
+        pub(super) fn seed_dictionary(&mut self, dict: &[u8]) {
+            self.push_slice_to_window(dict);
         }
         #[inline(always)]
         fn decode_lit(&self) -> Result<Option<u32>, CE> {
@@ -2922,7 +2947,7 @@ mod inflate_deflate {
                             return Ok(false);
                         }
                     }
-                    dt.cl_lens[usize::from(CL_ORDER[cl_idx])] = (bits & 7) as u8;
+                    dt.cl_lens[usize::from(DEFLATE_TABLES.cl_order[cl_idx])] = (bits & 7) as u8;
                     bits >>= 3;
                     nbits -= 3;
                     cl_idx += 1;
@@ -3148,6 +3173,7 @@ mod inflate_deflate {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ZlibState {
         Header,
+        DictId,
         Body,
         Trailer,
         Done,
@@ -3161,13 +3187,28 @@ mod inflate_deflate {
         buf: [u8; 4],
         buf_len: u8,
         adler: u32,
+        dict: Option<Box<ZlibDict>>,
     }
     marbhttp_header_secure::impl_default!(ZlibDecoder => Self::new());
     impl ZlibDecoder {
         /// Creates a new streaming RFC 1950 zlib decoder.
         #[inline]
         pub fn new() -> Self {
-            Self { state: ZlibState::Header, deflate: DeflateDecoder::new(), buf: [0; 4], buf_len: 0, adler: 1 }
+            Self { state: ZlibState::Header, deflate: DeflateDecoder::new(), buf: [0; 4], buf_len: 0, adler: 1, dict: None }
+        }
+        /// Creates a new streaming RFC 1950 zlib decoder configured with a preset dictionary for `FDICT` streams.
+        ///
+        /// The Adler-32 checksum of `dict` is matched against the 4-byte `DICTID` field when `FLG.FDICT` is set,
+        /// and the trailing `<= 32 KiB` of `dict` seed the DEFLATE sliding window. The dictionary is preserved across
+        /// [`StreamCodec::reset`].
+        #[inline]
+        pub fn with_dictionary(dict: &[u8]) -> Self {
+            Self { dict: Some(ZlibDict::from_slice(dict)), ..Self::new() }
+        }
+        /// Returns the expected RFC 1950 Adler-32 `DICTID` if this decoder was configured with a preset dictionary.
+        #[inline(always)]
+        pub fn dictionary_id(&self) -> Option<u32> {
+            self.dict.as_deref().map(|d| d.id)
         }
     }
     #[inline]
@@ -3252,8 +3293,24 @@ mod inflate_deflate {
                             return Ok(false);
                         }
                         let (cmf, flg) = (self.buf[0], self.buf[1]);
-                        bail_if!((cmf & 0x0F) != 8 || (cmf >> 4) > 7 || (flg & 0x20) != 0, CE::UnsupportedMethod);
+                        bail_if!((cmf & 0x0F) != 8 || (cmf >> 4) > 7, CE::UnsupportedMethod);
                         bail_if!((u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0, CE::InvalidData);
+                        if (flg & 0x20) != 0 {
+                            bail_if!(self.dict.is_none(), CE::UnsupportedMethod);
+                            (self.buf_len, self.state) = (0, ZlibState::DictId);
+                        } else {
+                            (self.buf_len, self.state) = (0, ZlibState::Body);
+                        }
+                    }
+                    ZlibState::DictId => {
+                        if !fill_fixed(&mut self.buf, &mut self.buf_len, 4, input, &mut in_pos) {
+                            return Ok(false);
+                        }
+                        let Some(dict) = self.dict.as_deref() else {
+                            return Err(CE::UnsupportedMethod);
+                        };
+                        bail_if!(u32::from_be_bytes(self.buf) != dict.id, CE::InvalidData);
+                        self.deflate.seed_dictionary(&dict.bytes);
                         (self.buf_len, self.state) = (0, ZlibState::Body);
                     }
                     ZlibState::Body => {
@@ -4754,7 +4811,7 @@ pub use deflate_level::CompressionLevel;
 mod deflate_enc {
     use super::{
         adler32_update, bit_rev_u16, build_canonical_codes, build_huff_lengths, check_done, crc32_update, drain_vec_out, CodecError as CE, CodecProgress, CompressionLevel, HashChain, LsbBitWriter, Lz77ProbeParams,
-        StreamCodec, CL_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA,
+        StreamCodec, ZlibDict, DEFLATE_TABLES,
     };
     use alloc::boxed::Box;
     use alloc::vec::Vec;
@@ -4794,8 +4851,8 @@ mod deflate_enc {
         let mut t = [0u8; 259];
         let mut idx = 0usize;
         while idx < 29 {
-            let base = LEN_BASE.0[idx] as usize;
-            let end = if idx == 28 { 259 } else { LEN_BASE.0[idx + 1] as usize };
+            let base = DEFLATE_TABLES.len_base[idx] as usize;
+            let end = if idx == 28 { 259 } else { DEFLATE_TABLES.len_base[idx + 1] as usize };
             let mut l = base;
             while l < end {
                 t[l] = idx as u8;
@@ -4925,10 +4982,10 @@ mod deflate_enc {
         fn record_match(&mut self, len: usize, dist: usize) {
             let lidx = usize::from(LEN_CODE_TABLE.0[len]);
             self.lit[257 + lidx] += 1;
-            self.extra_bits += u64::from(LEN_EXTRA.0[lidx]);
+            self.extra_bits += u64::from(DEFLATE_TABLES.len_extra[lidx]);
             let didx = dist_code_index(dist);
             self.dist[didx] += 1;
-            self.extra_bits += u64::from(DIST_EXTRA.0[didx]);
+            self.extra_bits += u64::from(DEFLATE_TABLES.dist_extra[didx]);
             self.match_count += 1;
         }
     }
@@ -5038,6 +5095,81 @@ mod deflate_enc {
         pub const fn level(&self) -> CompressionLevel {
             self.level
         }
+        /// Seeds the LZ77 history window and hash chain with the trailing `<= 32 KiB` of `dict` without emitting bytes.
+        pub(super) fn seed_dictionary(&mut self, dict: &[u8]) {
+            if self.level.is_none() || dict.is_empty() {
+                return;
+            }
+            let seed = &dict[dict.len().saturating_sub(WIN_SIZE)..];
+            self.ensure_lz77_tables(4096);
+            self.win[..seed.len()].copy_from_slice(seed);
+            let params = Lz77ProbeParams { hash_shift: 32 - HASH_BITS as u32, hash_mask: HASH_MASK, prev_mask: WIN_MASK, max_chain: self.level.max_chain(), nice_match: self.level.nice_match(), max_insert: seed.len() };
+            let is_fast = self.level.max_chain() <= 1;
+            let (head, prev) = self.hc.slices_mut(HASH_SIZE, if is_fast { 0 } else { WIN_SIZE });
+            if self.level.as_level() >= 6 {
+                DeflateHashChain::insert_range_slices::<false, false>(head, prev, &self.win, (0, seed.len(), 0), seed.len(), self.win_base, params);
+            } else if is_fast {
+                DeflateHashChain::insert_range_slices::<true, true>(head, prev, &self.win, (0, seed.len(), 0), seed.len(), self.win_base, params);
+            } else {
+                DeflateHashChain::insert_range_slices::<true, false>(head, prev, &self.win, (0, seed.len(), 0), seed.len(), self.win_base, params);
+            }
+            (self.pos, self.end, self.block_raw_start) = (seed.len(), seed.len(), seed.len());
+        }
+        fn flush_impl(&mut self, output: &mut [u8], reset_history: bool) -> Result<CodecProgress, CE> {
+            if self.done {
+                return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+            }
+            if !self.finished_encoding && !self.sync_flushing {
+                if !self.win.is_empty() {
+                    if self.level.is_none() {
+                        self.emit_stored_block(false);
+                    } else {
+                        if self.staging {
+                            self.ensure_lz77_tables(self.end / 2 + 1024);
+                        }
+                        if self.pos < self.end {
+                            self.encode_lz77(false, true, usize::MAX);
+                        }
+                        if self.tok_len > 0 {
+                            self.flush_block(false);
+                        }
+                    }
+                }
+                self.emit_sync_marker();
+                if reset_history {
+                    if !self.hc.is_empty() && self.end > 0 {
+                        let advance = (self.end as u32).saturating_add(1);
+                        if let Some(next) = self.win_base.checked_add(advance)
+                            && next < u32::MAX - 16
+                        {
+                            self.win_base = next;
+                        } else {
+                            self.win_base = 1;
+                            self.hash_dirty = true;
+                        }
+                    }
+                    if self.staging {
+                        self.win.clear();
+                        self.staging = false;
+                    }
+                    (self.pos, self.end, self.block_raw_start, self.misses) = (0, 0, 0, 0);
+                }
+                self.sync_flushing = true;
+            }
+            let produced = self.drain_out(output);
+            let drained = self.out_pos == self.out_buf.len();
+            if drained {
+                self.done |= self.finished_encoding;
+                self.sync_flushing = false;
+            }
+            Ok(CodecProgress { consumed: 0, produced, finished: drained })
+        }
+        /// Flushes all pending bytes to a byte boundary (`Z_FULL_FLUSH`) and resets the LZ77 history window
+        /// so subsequent compressed blocks do not reference data emitted before this flush point.
+        #[inline]
+        pub fn full_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+            self.flush_impl(output, true)
+        }
         #[inline(always)]
         fn reset_hash_fields(hc: &mut DeflateHashChain, win_base: &mut u32, hash_dirty: &mut bool, advance: u32) {
             if *hash_dirty || *win_base == 0 || win_base.checked_add(advance).is_none_or(|n| n == u32::MAX) {
@@ -5118,13 +5250,13 @@ mod deflate_enc {
                     let lidx = usize::from(LEN_CODE_TABLE.0[len]);
                     let lsym = 257 + lidx;
                     let llen = lit_lens[lsym];
-                    let lextra = LEN_EXTRA.0[lidx];
-                    let lbits = u32::from(lit_codes[lsym]) | (((len - usize::from(LEN_BASE.0[lidx])) as u32) << llen);
+                    let lextra = DEFLATE_TABLES.len_extra[lidx];
+                    let lbits = u32::from(lit_codes[lsym]) | (((len - usize::from(DEFLATE_TABLES.len_base[lidx])) as u32) << llen);
                     bw.put_bits_fast(lbits, llen + lextra);
                     let didx = dist_code_index(dist);
                     let (dcode, dlen) = if IS_DYN { (u32::from(dist_codes[didx]), dist_lens[didx]) } else { (u32::from((didx as u8).reverse_bits() >> 3), 5) };
-                    let dextra = DIST_EXTRA.0[didx];
-                    let dbits = dcode | (((dist - usize::from(DIST_BASE.0[didx])) as u32) << dlen);
+                    let dextra = DEFLATE_TABLES.dist_extra[didx];
+                    let dbits = dcode | (((dist - usize::from(DEFLATE_TABLES.dist_base[didx])) as u32) << dlen);
                     bw.put_bits_fast(dbits, dlen + dextra);
                 }
             }
@@ -5184,7 +5316,7 @@ mod deflate_enc {
                 cl_lens[other] = 1;
             }
             let mut hclen = 19usize;
-            while hclen > 4 && cl_lens[usize::from(CL_ORDER[hclen - 1])] == 0 {
+            while hclen > 4 && cl_lens[usize::from(DEFLATE_TABLES.cl_order[hclen - 1])] == 0 {
                 hclen -= 1;
             }
             let mut dyn_bits = 3u64 + 14 + (hclen as u64) * 3 + freqs.extra_bits + weighted_bits(&lit_freq[..hlit], &lens[..hlit]) + weighted_bits(&dist_freq[..hdist], &dist_lens[..hdist]);
@@ -5215,7 +5347,7 @@ mod deflate_enc {
             bw.put_bits_fast((plan.hlit - 257) as u32, 5);
             bw.put_bits_fast((plan.hdist - 1) as u32, 5);
             bw.put_bits_fast((plan.hclen - 4) as u32, 4);
-            for &ord in &CL_ORDER[..plan.hclen] {
+            for &ord in &DEFLATE_TABLES.cl_order[..plan.hclen] {
                 bw.put_bits_fast(u32::from(plan.cl_lens[usize::from(ord)]), 3);
             }
             for &(sym, extra) in &plan.rle[..plan.rle_len] {
@@ -5614,35 +5746,7 @@ mod deflate_enc {
             Ok(self.finish_drain(output, out_pos, in_pos))
         }
         fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
-            if self.done {
-                return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
-            }
-            if !self.finished_encoding && !self.sync_flushing {
-                if !self.win.is_empty() {
-                    if self.level.is_none() {
-                        self.emit_stored_block(false);
-                    } else {
-                        if self.staging {
-                            self.ensure_lz77_tables(self.end / 2 + 1024);
-                        }
-                        if self.pos < self.end {
-                            self.encode_lz77(false, true, usize::MAX);
-                        }
-                        if self.tok_len > 0 {
-                            self.flush_block(false);
-                        }
-                    }
-                }
-                self.emit_sync_marker();
-                self.sync_flushing = true;
-            }
-            let produced = self.drain_out(output);
-            let drained = self.out_pos == self.out_buf.len();
-            if drained {
-                self.done |= self.finished_encoding;
-                self.sync_flushing = false;
-            }
-            Ok(CodecProgress { consumed: 0, produced, finished: drained })
+            self.flush_impl(output, false)
         }
         #[inline(always)]
         fn is_finished(&self) -> bool {
@@ -5758,7 +5862,7 @@ mod deflate_enc {
             }
         }
         #[inline]
-        fn sync_flush(&mut self, hdr: &[u8], output: &mut [u8]) -> Result<CodecProgress, CE> {
+        fn flush_with(&mut self, hdr: &[u8], output: &mut [u8], full: bool) -> Result<CodecProgress, CE> {
             let mut out_pos = 0usize;
             loop {
                 match self.state {
@@ -5770,7 +5874,7 @@ mod deflate_enc {
                         self.state = WrapperEncState::Body;
                     }
                     WrapperEncState::Body => {
-                        let p = self.deflate.sync_flush(&mut output[out_pos..])?;
+                        let p = if full { self.deflate.full_flush(&mut output[out_pos..])? } else { self.deflate.sync_flush(&mut output[out_pos..])? };
                         return Ok(CodecProgress { consumed: 0, produced: out_pos + p.produced, finished: p.finished });
                     }
                     WrapperEncState::Trailer | WrapperEncState::Done => {
@@ -5778,6 +5882,10 @@ mod deflate_enc {
                     }
                 }
             }
+        }
+        #[inline]
+        fn sync_flush(&mut self, hdr: &[u8], output: &mut [u8]) -> Result<CodecProgress, CE> {
+            self.flush_with(hdr, output, false)
         }
     }
     #[derive(Clone, Copy, Debug)]
@@ -5816,6 +5924,7 @@ mod deflate_enc {
     pub struct ZlibEncoder {
         core: WrapperEncCore,
         trailer: ZlibTrailer,
+        dict: Option<Box<ZlibDict>>,
     }
     marbhttp_header_secure::impl_default!(ZlibEncoder => Self::new());
     impl ZlibEncoder {
@@ -5827,22 +5936,59 @@ mod deflate_enc {
         /// Creates a new streaming RFC 1950 zlib encoder with the given [`CompressionLevel`].
         #[inline]
         pub fn with_level(level: CompressionLevel) -> Self {
-            Self { core: WrapperEncCore::with_level(level), trailer: ZlibTrailer(1) }
+            Self { core: WrapperEncCore::with_level(level), trailer: ZlibTrailer(1), dict: None }
+        }
+        /// Creates a new streaming RFC 1950 zlib encoder using a preset dictionary (`FLG.FDICT = 1`).
+        ///
+        /// Emits the 4-byte big-endian Adler-32 `DICTID` after the 2-byte zlib header and seeds the DEFLATE
+        /// LZ77 window with the trailing `<= 32 KiB` of `dict`. The dictionary is preserved across
+        /// [`StreamCodec::reset`].
+        #[inline]
+        pub fn with_dictionary(level: CompressionLevel, dict: &[u8]) -> Self {
+            let mut enc = Self::with_level(level);
+            let zd = ZlibDict::from_slice(dict);
+            enc.core.deflate.seed_dictionary(&zd.bytes);
+            enc.dict = Some(zd);
+            enc
         }
         /// Returns the configured [`CompressionLevel`].
         #[inline(always)]
         pub const fn level(&self) -> CompressionLevel {
             self.core.deflate.level()
         }
+        /// Returns the RFC 1950 Adler-32 `DICTID` if this encoder was configured with a preset dictionary.
+        #[inline(always)]
+        pub fn dictionary_id(&self) -> Option<u32> {
+            self.dict.as_deref().map(|d| d.id)
+        }
+        #[inline(always)]
+        fn header_bytes(&self) -> ([u8; 6], usize) {
+            let flg_base = self.core.deflate.level().zlib_flg();
+            let Some(dict) = self.dict.as_deref() else {
+                return ([0x78, flg_base, 0, 0, 0, 0], 2);
+            };
+            let flg_no_check = (flg_base & 0xC0) | 0x20;
+            let rem = (0x7800u16 + u16::from(flg_no_check)) % 31;
+            let flg = flg_no_check | if rem == 0 { 0 } else { (31 - rem) as u8 };
+            let id = dict.id.to_be_bytes();
+            ([0x78, flg, id[0], id[1], id[2], id[3]], 6)
+        }
+        /// Flushes all pending bytes to a byte boundary (`Z_FULL_FLUSH`) and clears the LZ77 compression
+        /// history so subsequent blocks are independently decodable from the sync boundary.
+        #[inline]
+        pub fn full_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
+            let (hdr, hdr_len) = self.header_bytes();
+            self.core.flush_with(&hdr[..hdr_len], output, true)
+        }
     }
     impl StreamCodec for ZlibEncoder {
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
-            let hdr = [0x78u8, self.core.deflate.level().zlib_flg()];
-            self.core.process(&hdr, input, output, is_eof, &mut self.trailer)
+            let (hdr, hdr_len) = self.header_bytes();
+            self.core.process(&hdr[..hdr_len], input, output, is_eof, &mut self.trailer)
         }
         fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
-            let hdr = [0x78u8, self.core.deflate.level().zlib_flg()];
-            self.core.sync_flush(&hdr, output)
+            let (hdr, hdr_len) = self.header_bytes();
+            self.core.sync_flush(&hdr[..hdr_len], output)
         }
         #[inline(always)]
         fn is_finished(&self) -> bool {
@@ -5851,6 +5997,9 @@ mod deflate_enc {
         fn reset(&mut self) {
             self.core.reset();
             self.trailer = ZlibTrailer(1);
+            if let Some(d) = self.dict.as_deref() {
+                self.core.deflate.seed_dictionary(&d.bytes);
+            }
         }
     }
     /// Pure-Rust, zero-dependency streaming RFC 1952 gzip encoder implementing [`StreamCodec`]

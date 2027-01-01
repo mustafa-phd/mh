@@ -563,24 +563,24 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         Ok(())
     }
     #[inline]
-    fn encode_event_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, cfg: Option<&SseConfig>, mut fields: usize, mut ev_bytes: usize, mut c_bytes: usize, out: &mut S) -> Result<usize, SE> {
-        let (base_wire, mut wire, mut base_len) = (self.wire_written, 0usize, 0usize);
+    fn validate_event_headers<const CHECK: bool>(&self, ev: &SseEvent<'_>, cfg: Option<&SseConfig>, fields: &mut usize, ev_bytes: &mut usize, c_bytes: &mut usize, wire: &mut usize) -> Result<(usize, usize), SE> {
+        let (base_wire, mut base_len) = (self.wire_written, 0usize);
         if let Some(text) = ev.comment {
             if text.is_empty() {
                 if CHECK && let Some(c) = cfg {
                     bail_if!(1 > c.max_line_bytes, SE::LineTooLong);
-                    wire = wire.saturating_add(2);
-                    bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge);
+                    *wire = wire.saturating_add(2);
+                    bail_if!(base_wire.saturating_add(*wire as u64) > c.max_stream_bytes, SE::StreamTooLarge);
                 }
                 base_len = base_len.checked_add(2).ok_or(SE::SinkOverflow)?;
             } else {
                 if CHECK && let Some(c) = cfg {
                     let (ll, cl) = (2usize.saturating_add(text.len()), 1usize.saturating_add(text.len()));
-                    c_bytes = c_bytes.saturating_add(cl);
+                    *c_bytes = c_bytes.saturating_add(cl);
                     bail_if!(ll > c.max_line_bytes, SE::LineTooLong);
-                    bail_if!(c_bytes > c.max_comment_bytes, SE::CommentTooLarge);
-                    wire = wire.saturating_add(ll + 1);
-                    bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SE::StreamTooLarge);
+                    bail_if!(*c_bytes > c.max_comment_bytes, SE::CommentTooLarge);
+                    *wire = wire.saturating_add(ll + 1);
+                    bail_if!(base_wire.saturating_add(*wire as u64) > c.max_stream_bytes, SE::StreamTooLarge);
                 }
                 bail_if!(has_cr_lf_or_nul(text), SE::InvalidField);
                 base_len = base_len.checked_add(3).and_then(|n| n.checked_add(text.len())).ok_or(SE::SinkOverflow)?;
@@ -589,7 +589,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         for (val, pre_len) in [(ev.event, 7usize), (ev.id, 4usize)] {
             if let Some(v) = val {
                 if CHECK && let Some(c) = cfg {
-                    Self::check_field_budget_raw(c, pre_len.saturating_add(v.len()), 1, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
+                    Self::check_field_budget_raw(c, pre_len.saturating_add(v.len()), 1, base_wire, fields, ev_bytes, wire)?;
                 }
                 bail_if!(has_cr_lf_or_nul(v), SE::InvalidField);
                 base_len = base_len.checked_add(pre_len + 1).and_then(|n| n.checked_add(v.len())).ok_or(SE::SinkOverflow)?;
@@ -598,13 +598,19 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         let rn = if let Some(ms) = ev.retry {
             let r = u64_dec_len(ms) as usize;
             if CHECK && let Some(c) = cfg {
-                Self::check_field_budget_raw(c, 7usize + r, 1, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
+                Self::check_field_budget_raw(c, 7usize + r, 1, base_wire, fields, ev_bytes, wire)?;
             }
             base_len = base_len.checked_add(8 + r).ok_or(SE::SinkOverflow)?;
             r
         } else {
             0
         };
+        Ok((base_len, rn))
+    }
+    #[inline]
+    fn encode_event_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, cfg: Option<&SseConfig>, mut fields: usize, mut ev_bytes: usize, mut c_bytes: usize, out: &mut S) -> Result<usize, SE> {
+        let (base_wire, mut wire) = (self.wire_written, 0usize);
+        let (base_len, rn) = self.validate_event_headers::<CHECK>(ev, cfg, &mut fields, &mut ev_bytes, &mut c_bytes, &mut wire)?;
         let first_eol = find_eol_simd(ev.data);
         if first_eol.is_none() {
             let dline = if ev.data.is_empty() { 5 } else { 6usize.checked_add(ev.data.len()).ok_or(SE::SinkOverflow)? };
@@ -965,48 +971,18 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
     fn write_encode_event_vectored_impl<W: std::io::Write>(&mut self, ev: &SseEvent<'_>, writer: &mut W) -> Result<usize, SseWriteError> {
         let cfg = self.policy.limits();
         let (mut fields, mut ev_bytes, mut c_bytes) = self.policy.counters_mut().map_or((0, 0, 0), |(ef, eb, cb)| (*ef, *eb, *cb));
-        let (base_wire, mut wire, mut base_len) = (self.wire_written, 0usize, 0usize);
-        if let Some(text) = ev.comment {
-            if text.is_empty() {
-                if let Some(ref c) = cfg {
-                    bail_if!(1 > c.max_line_bytes, SseWriteError::Sse(SE::LineTooLong));
-                    wire = wire.saturating_add(2);
-                    bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SseWriteError::Sse(SE::StreamTooLarge));
-                }
-                base_len = base_len.checked_add(2).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
-            } else {
-                if let Some(ref c) = cfg {
-                    let (ll, cl) = (2usize.saturating_add(text.len()), 1usize.saturating_add(text.len()));
-                    c_bytes = c_bytes.saturating_add(cl);
-                    bail_if!(ll > c.max_line_bytes, SseWriteError::Sse(SE::LineTooLong));
-                    bail_if!(c_bytes > c.max_comment_bytes, SseWriteError::Sse(SE::CommentTooLarge));
-                    wire = wire.saturating_add(ll + 1);
-                    bail_if!(base_wire.saturating_add(wire as u64) > c.max_stream_bytes, SseWriteError::Sse(SE::StreamTooLarge));
-                }
-                bail_if!(has_cr_lf_or_nul(text), SseWriteError::Sse(SE::InvalidField));
-                base_len = base_len.checked_add(3).and_then(|n| n.checked_add(text.len())).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
-            }
-        }
-        for (val, pre_len) in [(ev.event, 7usize), (ev.id, 4usize)] {
-            if let Some(v) = val {
-                if let Some(ref c) = cfg {
-                    Self::check_field_budget_raw(c, pre_len.saturating_add(v.len()), 1, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
-                }
-                bail_if!(has_cr_lf_or_nul(v), SseWriteError::Sse(SE::InvalidField));
-                base_len = base_len.checked_add(pre_len + 1).and_then(|n| n.checked_add(v.len())).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
-            }
-        }
+        let (base_wire, mut wire) = (self.wire_written, 0usize);
+        let (base_len, rn) = if let Some(ref c) = cfg {
+            self.validate_event_headers::<true>(ev, Some(c), &mut fields, &mut ev_bytes, &mut c_bytes, &mut wire)?
+        } else {
+            self.validate_event_headers::<false>(ev, None, &mut fields, &mut ev_bytes, &mut c_bytes, &mut wire)?
+        };
         let mut retry_buf = [0u8; 32];
         let retry_len = if let Some(ms) = ev.retry {
-            let r = u64_dec_len(ms) as usize;
-            if let Some(ref c) = cfg {
-                Self::check_field_budget_raw(c, 7usize + r, 1, base_wire, &mut fields, &mut ev_bytes, &mut wire)?;
-            }
-            base_len = base_len.checked_add(8 + r).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
             retry_buf[..7].copy_from_slice(b"retry: ");
-            let _ = marbhttp_header_secure::_swar::write_u64_slice(ms, &mut retry_buf[7..7 + r]);
-            retry_buf[7 + r] = b'\n';
-            8 + r
+            let _ = marbhttp_header_secure::_swar::write_u64_slice(ms, &mut retry_buf[7..7 + rn]);
+            retry_buf[7 + rn] = b'\n';
+            8 + rn
         } else {
             0
         };
