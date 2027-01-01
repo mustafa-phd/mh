@@ -698,6 +698,245 @@ impl PrefixTree {
         Ok(entry & 0x07FF)
     }
 }
+#[derive(Clone, Copy, Debug)]
+struct PrefixTreeSlot {
+    fast_off: u32,
+    sub_off: u32,
+    fast_mask: u16,
+    single_sym: u16,
+}
+const EMPTY_PREFIX_TREE_SLOT: PrefixTreeSlot = PrefixTreeSlot { fast_off: 0, sub_off: 0, fast_mask: 0, single_sym: u16::MAX };
+/// Flat arena storing all prefix trees for a meta-block category (literal, command, or distance)
+/// in a single contiguous `Vec<u16>`, eliminating up to 512 separate heap allocations per stream.
+#[derive(Clone, Debug)]
+struct PrefixTreeGroup {
+    slots: Vec<PrefixTreeSlot>,
+    arena: Vec<u16>,
+    len: usize,
+}
+impl PrefixTreeGroup {
+    const fn new() -> Self {
+        Self { slots: Vec::new(), arena: Vec::new(), len: 0 }
+    }
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.arena.clear();
+    }
+    #[inline]
+    fn prepare(&mut self, target: usize) {
+        self.len = 0;
+        self.arena.clear();
+        if self.slots.len() < target {
+            self.slots.resize(target, EMPTY_PREFIX_TREE_SLOT);
+        }
+    }
+    #[inline(always)]
+    fn single_sym(&self, idx: usize) -> Option<u16> {
+        let s = self.slots[idx].single_sym;
+        (s != u16::MAX).then_some(s)
+    }
+    #[inline(always)]
+    fn fast_slice_if_no_sub(&self, idx: usize) -> Option<(&[u16], usize)> {
+        let slot = self.slots[idx];
+        if slot.single_sym != u16::MAX || slot.sub_off != 0 {
+            return None;
+        }
+        let off = slot.fast_off as usize;
+        let mask = usize::from(slot.fast_mask);
+        Some((&self.arena[off..off + mask + 1], mask))
+    }
+    #[inline(always)]
+    fn fast_slice(&self, idx: usize) -> (&[u16], usize) {
+        let slot = self.slots[idx];
+        if slot.single_sym != u16::MAX {
+            return (&[], 0);
+        }
+        let off = slot.fast_off as usize;
+        let mask = usize::from(slot.fast_mask);
+        (&self.arena[off..off + mask + 1], mask)
+    }
+    #[inline(always)]
+    fn decode(&self, idx: usize, br: &mut BitReader<'_>) -> Result<u16, BrReadErr> {
+        let slot = self.slots[idx];
+        if slot.single_sym != u16::MAX {
+            return Ok(slot.single_sym);
+        }
+        if br.nbits < 15 {
+            br.refill();
+        }
+        if br.nbits == 0 {
+            return Err(BrReadErr::NeedMore);
+        }
+        let bits = br.bits as usize;
+        let mut entry = self.arena[slot.fast_off as usize + (bits & usize::from(slot.fast_mask))];
+        if (entry & BR_SUB_FLAG) != 0 {
+            let sb = usize::from((entry >> 12) & 7) + 1;
+            let sub_rel = usize::from(entry & 0x0FFF) << 1;
+            let idx2 = (bits >> BR_FAST_BITS) & ((1usize << sb) - 1);
+            entry = self.arena[slot.sub_off as usize + sub_rel + idx2];
+        }
+        let len = (entry >> 11) as u8;
+        if len == 0 {
+            return Err(BrReadErr::Codec(CE::InvalidData));
+        }
+        if br.nbits < len {
+            return Err(BrReadErr::NeedMore);
+        }
+        br.bits >>= len;
+        br.nbits -= len;
+        Ok(entry & 0x07FF)
+    }
+    #[inline]
+    fn set_single(&mut self, idx: usize, sym: u16) {
+        self.slots[idx] = PrefixTreeSlot { fast_off: 0, sub_off: 0, fast_mask: 0, single_sym: sym };
+    }
+    fn build_simple_into(&mut self, idx: usize, syms: &[u16; 4], n: usize, tree_select: u32) {
+        let fast_off = self.arena.len() as u32;
+        let fast_mask: u16 = match n {
+            2 => {
+                let (s0, s1) = if syms[0] < syms[1] { (syms[0], syms[1]) } else { (syms[1], syms[0]) };
+                self.arena.extend_from_slice(&[(1u16 << 11) | s0, (1u16 << 11) | s1]);
+                1
+            }
+            3 => {
+                let (a, b) = if syms[1] < syms[2] { (syms[1], syms[2]) } else { (syms[2], syms[1]) };
+                let e0 = (1u16 << 11) | syms[0];
+                self.arena.extend_from_slice(&[e0, (2u16 << 11) | a, e0, (2u16 << 11) | b]);
+                3
+            }
+            _ if tree_select == 0 => {
+                let mut s = *syms;
+                s.sort_unstable();
+                self.arena.extend_from_slice(&[(2u16 << 11) | s[0], (2u16 << 11) | s[2], (2u16 << 11) | s[1], (2u16 << 11) | s[3]]);
+                3
+            }
+            _ => {
+                let (a, b) = if syms[2] < syms[3] { (syms[2], syms[3]) } else { (syms[3], syms[2]) };
+                let e0 = (1u16 << 11) | syms[0];
+                let e1 = (2u16 << 11) | syms[1];
+                self.arena.extend_from_slice(&[e0, e1, e0, (3u16 << 11) | a, e0, e1, e0, (3u16 << 11) | b]);
+                7
+            }
+        };
+        self.slots[idx] = PrefixTreeSlot { fast_off, sub_off: 0, fast_mask, single_sym: u16::MAX };
+    }
+    fn build_from_lengths_into(&mut self, idx: usize, lengths: &[u8]) -> Result<(), CE> {
+        let mut nz_packed = [0u16; 128];
+        let (max_bits, non_zero, last_sym, mut next_code, _) = super::prepare_canonical_huff(lengths, &mut nz_packed, true, false)?;
+        if non_zero == 0 {
+            return Err(CE::InvalidData);
+        }
+        if non_zero == 1 {
+            self.set_single(idx, last_sym);
+            return Ok(());
+        }
+        let fast_bits = usize::from(max_bits).min(BR_FAST_BITS);
+        let fast_size = 1usize << fast_bits;
+        let fast_off = self.arena.len();
+        self.arena.resize(fast_off + fast_size, 0);
+        if usize::from(max_bits) <= BR_FAST_BITS {
+            let fast = &mut self.arena[fast_off..fast_off + fast_size];
+            if non_zero <= nz_packed.len() {
+                for &pk in &nz_packed[..non_zero] {
+                    let (sym, len) = (pk >> 4, (pk & 0xF) as u8);
+                    let (l, rev) = (usize::from(len), bit_rev_u16(next_code[usize::from(len)], len));
+                    next_code[l] += 1;
+                    PrefixTree::fill_fast(fast, (u16::from(len) << 11) | sym, l, rev);
+                }
+            } else {
+                let _ = super::for_each_nonzero_len(lengths, |sym, len| {
+                    let (l, rev) = (usize::from(len), bit_rev_u16(next_code[usize::from(len)], len));
+                    next_code[l] += 1;
+                    PrefixTree::fill_fast(fast, (u16::from(len) << 11) | (sym as u16), l, rev);
+                    Ok(())
+                });
+            }
+            self.slots[idx] = PrefixTreeSlot { fast_off: fast_off as u32, sub_off: 0, fast_mask: (fast_size - 1) as u16, single_sym: u16::MAX };
+            return Ok(());
+        }
+        let mut long_next_code = next_code;
+        let _ = super::for_each_nonzero_len(lengths, |sym, len| {
+            let l = usize::from(len);
+            let rev = bit_rev_u16(next_code[l], len);
+            next_code[l] += 1;
+            if l <= BR_FAST_BITS {
+                PrefixTree::fill_fast(&mut self.arena[fast_off..fast_off + fast_size], (u16::from(len) << 11) | (sym as u16), l, rev);
+            } else {
+                let p = fast_off + (usize::from(rev) & BR_FAST_MASK);
+                self.arena[p] = self.arena[p].max(u16::from(len - BR_FAST_BITS as u8));
+            }
+            Ok(())
+        });
+        let sub_base = self.arena.len();
+        super::for_each_nonzero_len(lengths, |sym, len| {
+            let l = usize::from(len);
+            let rev = bit_rev_u16(long_next_code[l], len);
+            long_next_code[l] += 1;
+            if l <= BR_FAST_BITS {
+                return Ok(());
+            }
+            let p = fast_off + (usize::from(rev) & BR_FAST_MASK);
+            if (self.arena[p] & BR_SUB_FLAG) == 0 {
+                let sb = self.arena[p] as u8;
+                let sub_size = 1usize << sb;
+                let sub_rel = self.arena.len() - sub_base;
+                bail_if!((sub_rel >> 1) > 0x0FFF, CE::InvalidData);
+                self.arena.resize(self.arena.len() + sub_size, 0);
+                self.arena[p] = BR_SUB_FLAG | (u16::from(sb - 1) << 12) | ((sub_rel >> 1) as u16);
+            }
+            let f = self.arena[p];
+            let sb = usize::from((f >> 12) & 7) + 1;
+            let sub_off = sub_base + (usize::from(f & 0x0FFF) << 1);
+            let sub_size = 1usize << sb;
+            let entry = (u16::from(len) << 11) | (sym as u16);
+            let step = 1usize << (l - BR_FAST_BITS);
+            let idx2 = usize::from(rev) >> BR_FAST_BITS;
+            if let Some(sub_tail) = self.arena[sub_off..sub_off + sub_size].get_mut(idx2..) {
+                for slot in sub_tail.iter_mut().step_by(step) {
+                    *slot = entry;
+                }
+            }
+            Ok(())
+        })?;
+        self.slots[idx] = PrefixTreeSlot { fast_off: fast_off as u32, sub_off: sub_base as u32, fast_mask: (fast_size - 1) as u16, single_sym: u16::MAX };
+        Ok(())
+    }
+}
+trait PrefixTreeSink {
+    fn set_single(&mut self, sym: u16);
+    fn build_simple_into(&mut self, syms: &[u16; 4], n: usize, tree_select: u32);
+    fn build_from_lengths_into(&mut self, lengths: &[u8]) -> Result<(), CE>;
+}
+impl PrefixTreeSink for PrefixTree {
+    #[inline]
+    fn set_single(&mut self, sym: u16) {
+        PrefixTree::set_single(self, sym);
+    }
+    #[inline]
+    fn build_simple_into(&mut self, syms: &[u16; 4], n: usize, tree_select: u32) {
+        PrefixTree::build_simple_into(self, syms, n, tree_select);
+    }
+    #[inline]
+    fn build_from_lengths_into(&mut self, lengths: &[u8]) -> Result<(), CE> {
+        PrefixTree::build_from_lengths_into(self, lengths)
+    }
+}
+struct GroupSlotSink<'a>(&'a mut PrefixTreeGroup, usize);
+impl PrefixTreeSink for GroupSlotSink<'_> {
+    #[inline]
+    fn set_single(&mut self, sym: u16) {
+        self.0.set_single(self.1, sym);
+    }
+    #[inline]
+    fn build_simple_into(&mut self, syms: &[u16; 4], n: usize, tree_select: u32) {
+        self.0.build_simple_into(self.1, syms, n, tree_select);
+    }
+    #[inline]
+    fn build_from_lengths_into(&mut self, lengths: &[u8]) -> Result<(), CE> {
+        self.0.build_from_lengths_into(self.1, lengths)
+    }
+}
 /// Incremental/resumable RFC 7932 §3.5 prefix-code parser (zero rollback across `NeedMore`).
 #[derive(Clone, Debug)]
 enum PrefixCodeParser {
@@ -713,7 +952,7 @@ impl PrefixCodeParser {
     const fn new(alphabet_size: usize) -> Self {
         Self::HSkip { alphabet_size }
     }
-    fn step(&mut self, br: &mut BitReader<'_>, out: &mut PrefixTree, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree) -> Result<(), BrReadErr> {
+    fn step<T: PrefixTreeSink>(&mut self, br: &mut BitReader<'_>, out: &mut T, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree) -> Result<(), BrReadErr> {
         loop {
             match self {
                 Self::HSkip { alphabet_size } => {
@@ -1192,12 +1431,9 @@ struct BrotliDecInner {
     ctx_modes: Vec<u8>,
     cmap_l: Vec<u8>,
     cmap_d: Vec<u8>,
-    trees_l: Vec<PrefixTree>,
-    trees_i: Vec<PrefixTree>,
-    trees_d: Vec<PrefixTree>,
-    trees_l_len: usize,
-    trees_i_len: usize,
-    trees_d_len: usize,
+    trees_l: PrefixTreeGroup,
+    trees_i: PrefixTreeGroup,
+    trees_d: PrefixTreeGroup,
     scratch_lens: Vec<u8>,
     scratch_cl_tree: PrefixTree,
     // Active command state
@@ -1232,12 +1468,9 @@ impl BrotliDecInner {
             ctx_modes: Vec::new(),
             cmap_l: Vec::new(),
             cmap_d: Vec::new(),
-            trees_l: Vec::new(),
-            trees_i: Vec::new(),
-            trees_d: Vec::new(),
-            trees_l_len: 0,
-            trees_i_len: 0,
-            trees_d_len: 0,
+            trees_l: PrefixTreeGroup::new(),
+            trees_i: PrefixTreeGroup::new(),
+            trees_d: PrefixTreeGroup::new(),
             scratch_lens: Vec::new(),
             scratch_cl_tree: PrefixTree::empty(),
             insert_rem: 0,
@@ -1259,9 +1492,9 @@ impl BrotliDecInner {
     fn start_compressed_header(&mut self) {
         self.hdr_parser = CompressedHeaderParser::new();
         self.ctx_modes.clear();
-        self.trees_l_len = 0;
-        self.trees_i_len = 0;
-        self.trees_d_len = 0;
+        self.trees_l.clear();
+        self.trees_i.clear();
+        self.trees_d.clear();
     }
     #[inline(always)]
     fn push_dist_ring(&mut self, dist: usize) {
@@ -1350,15 +1583,8 @@ impl BrotliDecInner {
         res
     }
     #[inline]
-    fn prepare_trees(trees: &mut Vec<PrefixTree>, len: &mut usize, target: usize) {
-        *len = 0;
-        if trees.len() < target {
-            trees.resize_with(target, PrefixTree::empty);
-        }
-    }
-    #[inline]
     fn start_trees_l_phase(&mut self, ntrees_l: usize, ntrees_d: usize) {
-        Self::prepare_trees(&mut self.trees_l, &mut self.trees_l_len, ntrees_l);
+        self.trees_l.prepare(ntrees_l);
         self.hdr_parser.phase = CompressedHeaderPhase::TreesL { ntrees_l, ntrees_d, parser: PrefixCodeParser::new(256) };
     }
     #[inline(always)]
@@ -1469,21 +1695,21 @@ impl BrotliDecInner {
                     }
                     CompressedHeaderPhase::TreesL { ntrees_l, ntrees_d, parser } => {
                         let (ntl, ntd) = (*ntrees_l, *ntrees_d);
-                        Self::step_prefix_trees(br, &mut self.trees_l[..ntl], &mut self.trees_l_len, 256, parser, &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
-                        Self::prepare_trees(&mut self.trees_i, &mut self.trees_i_len, self.blk_i.num_types);
+                        Self::step_prefix_trees(br, &mut self.trees_l, ntl, 256, parser, &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
+                        self.trees_i.prepare(self.blk_i.num_types);
                         self.hdr_parser.phase = CompressedHeaderPhase::TreesI { ntrees_d: ntd, parser: PrefixCodeParser::new(704) };
                     }
                     CompressedHeaderPhase::TreesI { ntrees_d, parser } => {
                         let ntd = *ntrees_d;
                         let target = self.blk_i.num_types;
-                        Self::step_prefix_trees(br, &mut self.trees_i[..target], &mut self.trees_i_len, 704, parser, &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
+                        Self::step_prefix_trees(br, &mut self.trees_i, target, 704, parser, &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
                         let dist_alpha = 16 + self.ndirect + (48usize << self.npostfix);
-                        Self::prepare_trees(&mut self.trees_d, &mut self.trees_d_len, ntd);
+                        self.trees_d.prepare(ntd);
                         self.hdr_parser.phase = CompressedHeaderPhase::TreesD { ntrees_d: ntd, dist_alpha, parser: PrefixCodeParser::new(dist_alpha) };
                     }
                     CompressedHeaderPhase::TreesD { ntrees_d, dist_alpha, parser } => {
                         let (ntd, da) = (*ntrees_d, *dist_alpha);
-                        Self::step_prefix_trees(br, &mut self.trees_d[..ntd], &mut self.trees_d_len, da, parser, &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
+                        Self::step_prefix_trees(br, &mut self.trees_d, ntd, da, parser, &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
                         self.hdr_parser = CompressedHeaderParser::new();
                         return Ok(());
                     }
@@ -1496,12 +1722,13 @@ impl BrotliDecInner {
         res
     }
     fn step_prefix_trees(
-        br: &mut BitReader<'_>, trees: &mut [PrefixTree], done: &mut usize, alphabet: usize, parser: &mut PrefixCodeParser, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree,
+        br: &mut BitReader<'_>, trees: &mut PrefixTreeGroup, target: usize, alphabet: usize, parser: &mut PrefixCodeParser, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree,
     ) -> Result<(), BrReadErr> {
-        while *done < trees.len() {
-            parser.step(br, &mut trees[*done], scratch_lens, scratch_cl_tree)?;
-            *done += 1;
-            if *done < trees.len() {
+        while trees.len < target {
+            let idx = trees.len;
+            parser.step(br, &mut GroupSlotSink(trees, idx), scratch_lens, scratch_cl_tree)?;
+            trees.len += 1;
+            if trees.len < target {
                 *parser = PrefixCodeParser::new(alphabet);
             }
         }
@@ -1554,7 +1781,7 @@ impl BrotliDecInner {
             if br.nbits < 48 {
                 br.refill();
             }
-            let iac = usize::from(self.trees_i[self.blk_i.cur_type].decode(br)?);
+            let iac = usize::from(self.trees_i.decode(self.blk_i.cur_type, br)?);
             let (ins_len, copy_len, use_dist0) = Self::decode_iac_codes(br, iac)?;
             self.blk_i.rem_len -= 1;
             self.insert_rem = ins_len;
@@ -1584,7 +1811,7 @@ impl BrotliDecInner {
             }
             let dctx = self.copy_len.saturating_sub(2).min(3);
             let tree_idx = usize::from(self.cmap_d[self.blk_d.cur_type * 4 + dctx]);
-            let dcode = usize::from(self.trees_d[tree_idx].decode(br)?);
+            let dcode = usize::from(self.trees_d.decode(tree_idx, br)?);
             let (dist, push) = Self::decode_br_dist_code(br, dcode, self.ndirect, self.npostfix, &self.dist_ring, self.dist_idx)?;
             self.blk_d.rem_len -= 1;
             if push && dist <= max_dist {
@@ -1628,7 +1855,7 @@ impl BrotliDecInner {
         }
         let max_run = self.insert_rem.min(avail_out).min(self.meta_rem);
         let dst = &mut output[*out_pos..*out_pos + max_run];
-        if let Some(sym) = self.trees_l[0].single_sym {
+        if let Some(sym) = self.trees_l.single_sym(0) {
             dst.fill(sym as u8);
             *out_pos += max_run;
             self.insert_rem -= max_run;
@@ -1638,12 +1865,11 @@ impl BrotliDecInner {
         let mut produced_run = 0usize;
         let mut err: Option<BrReadErr> = None;
         {
-            let tree = &self.trees_l[0];
-            if tree.sub.is_empty() && !tree.fast.is_empty() {
-                produced_run = Self::decode_fast_literals_4x(br, tree.fast.as_slice(), tree.fast_mask, &mut dst[..max_run]);
+            if let Some((fast, fast_mask)) = self.trees_l.fast_slice_if_no_sub(0) {
+                produced_run = Self::decode_fast_literals_4x(br, fast, fast_mask, &mut dst[..max_run]);
             }
             while produced_run < max_run {
-                match tree.decode(br) {
+                match self.trees_l.decode(0, br) {
                     Ok(sym) => {
                         dst[produced_run] = sym as u8;
                         produced_run += 1;
@@ -1703,7 +1929,7 @@ impl BrotliDecInner {
                     }
                     let ctx = lit_context(mode, prev1, prev2);
                     let tree_idx = usize::from(cmap_row[ctx]);
-                    match trees[tree_idx].decode(br) {
+                    match trees.decode(tree_idx, br) {
                         Ok(sym) => {
                             let b = sym as u8;
                             output[op] = b;
@@ -1735,7 +1961,7 @@ impl BrotliDecInner {
     }
     #[inline]
     fn decode_literals_fast(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize) -> Result<bool, BrReadErr> {
-        if self.blk_l.num_types == 1 && self.trees_l_len == 1 {
+        if self.blk_l.num_types == 1 && self.trees_l.len == 1 {
             let start_out = *out_pos;
             let res = self.decode_literals_single(br, output, out_pos);
             if *out_pos > start_out {
@@ -1747,7 +1973,7 @@ impl BrotliDecInner {
     }
     #[inline]
     fn run_compressed_loop(&mut self, br: &mut BitReader<'_>, output: &mut [u8], out_pos: &mut usize) -> Result<(BrDecState, bool), CE> {
-        if self.blk_l.num_types == 1 && self.trees_l_len == 1 {
+        if self.blk_l.num_types == 1 && self.trees_l.len == 1 {
             let start_out = *out_pos;
             let res = self.run_compressed_loop_impl::<true>(br, output, out_pos);
             if *out_pos > start_out {
@@ -1893,15 +2119,16 @@ impl BrotliDecInner {
         let (win_size, ndirect, npostfix) = (self.window_size, self.ndirect, self.npostfix);
         let (mut dist_ring, mut dist_idx) = (self.dist_ring, self.dist_idx);
         let (mut prev1, mut prev2, mode) = if SINGLE_TREE { (0, 0, 0) } else { (self.prev1, self.prev2, self.ctx_modes[0]) };
-        let (trees_l, tree_i, trees_d) = (&self.trees_l, &self.trees_i[0], &self.trees_d);
+        let (trees_l, trees_i, trees_d) = (&self.trees_l, &self.trees_i, &self.trees_d);
         let (cmap_l, cmap_d) = (if SINGLE_TREE { &[][..] } else { &self.cmap_l[..64] }, if SINGLE_TREE { &[][..] } else { &self.cmap_d[..4] });
-        let (tree_l0, tree_d0) = (&trees_l[0], &trees_d[0]);
-        let (l_single, l_has_fast, l_fast, l_fast_mask) = (tree_l0.single_sym, !tree_l0.fast.is_empty(), tree_l0.fast.as_slice(), tree_l0.fast_mask);
+        let l_single = trees_l.single_sym(0);
+        let (l_fast, l_fast_mask) = trees_l.fast_slice(0);
+        let l_has_fast = !l_fast.is_empty();
         while meta_rem > 0 {
             if br.nbits < 48 {
                 br.refill();
             }
-            let iac = usize::from(tree_i.decode(br)?);
+            let iac = usize::from(trees_i.decode(0, br)?);
             let (ins_len, copy_len, use_dist0) = Self::decode_iac_codes(br, iac)?;
             if ins_len > 0 {
                 if ins_len > meta_rem {
@@ -1920,7 +2147,7 @@ impl BrotliDecInner {
                                     break;
                                 }
                             }
-                            dst[p] = tree_l0.decode(br)? as u8;
+                            dst[p] = trees_l.decode(0, br)? as u8;
                             p += 1;
                         }
                     }
@@ -1929,7 +2156,7 @@ impl BrotliDecInner {
                         if br.nbits < 30 {
                             br.refill();
                         }
-                        let b = trees_l[usize::from(cmap_l[lit_context(mode, prev1, prev2)])].decode(br)? as u8;
+                        let b = trees_l.decode(usize::from(cmap_l[lit_context(mode, prev1, prev2)]), br)? as u8;
                         (*slot, prev2, prev1) = (b, prev1, b);
                     }
                 }
@@ -1946,8 +2173,8 @@ impl BrotliDecInner {
                 if br.nbits < 40 {
                     br.refill();
                 }
-                let dtree = if SINGLE_TREE { tree_d0 } else { &trees_d[usize::from(cmap_d[copy_len.saturating_sub(2).min(3)])] };
-                let dcode = usize::from(dtree.decode(br)?);
+                let dtree_idx = if SINGLE_TREE { 0 } else { usize::from(cmap_d[copy_len.saturating_sub(2).min(3)]) };
+                let dcode = usize::from(trees_d.decode(dtree_idx, br)?);
                 let (d, push) = Self::decode_br_dist_code(br, dcode, ndirect, npostfix, &dist_ring, dist_idx)?;
                 if push && d <= max_dist {
                     dist_idx = (dist_idx + 1) & 3;
@@ -1960,7 +2187,7 @@ impl BrotliDecInner {
                     return Err(BrReadErr::Codec(CE::InvalidData));
                 }
                 if copy_len > 0 {
-                    super::inflate::DeflateDecoder::copy_match_in_output(output, op, dist, copy_len);
+                    super::copy_match_in_output(output, op, dist, copy_len);
                 }
                 copy_len
             } else {
@@ -2001,7 +2228,7 @@ impl BrotliDecInner {
         Ok(true)
     }
     #[inline(always)]
-    fn decode_prefix_tree_oneshot(br: &mut BitReader<'_>, alphabet: usize, out: &mut PrefixTree, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree) -> Result<(), BrReadErr> {
+    fn decode_prefix_tree_oneshot<T: PrefixTreeSink>(br: &mut BitReader<'_>, alphabet: usize, out: &mut T, scratch_lens: &mut Vec<u8>, scratch_cl_tree: &mut PrefixTree) -> Result<(), BrReadErr> {
         let sym_bits = (usize::BITS - (alphabet - 1).leading_zeros()) as u8;
         let need = 4 + sym_bits;
         if br.nbits < need {
@@ -2073,17 +2300,15 @@ impl BrotliDecInner {
                     // Fast single-block-type, single-tree header path (13 bits: 3x nbltypes=1, npostfix, ndirect, ctx_mode, ntrees_l=1, ntrees_d=1).
                     if self.try_consume_single_tree_header_bits(br).is_some() {
                         (self.blk_l.num_types, self.blk_i.num_types, self.blk_d.num_types) = (1, 1, 1);
-                        for (trees, len) in [(&mut self.trees_l, &mut self.trees_l_len), (&mut self.trees_i, &mut self.trees_i_len), (&mut self.trees_d, &mut self.trees_d_len)] {
-                            if trees.is_empty() {
-                                trees.push(PrefixTree::empty());
-                            }
-                            *len = 1;
+                        for trees in [&mut self.trees_l, &mut self.trees_i, &mut self.trees_d] {
+                            trees.prepare(1);
+                            trees.len = 1;
                         }
                         let start_pos = br.byte_pos;
-                        Self::decode_prefix_tree_oneshot(br, 256, &mut self.trees_l[0], &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
-                        Self::decode_prefix_tree_oneshot(br, 704, &mut self.trees_i[0], &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
+                        Self::decode_prefix_tree_oneshot(br, 256, &mut GroupSlotSink(&mut self.trees_l, 0), &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
+                        Self::decode_prefix_tree_oneshot(br, 704, &mut GroupSlotSink(&mut self.trees_i, 0), &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
                         let dist_alpha = 16 + self.ndirect + (48usize << self.npostfix);
-                        Self::decode_prefix_tree_oneshot(br, dist_alpha, &mut self.trees_d[0], &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
+                        Self::decode_prefix_tree_oneshot(br, dist_alpha, &mut GroupSlotSink(&mut self.trees_d, 0), &mut self.scratch_lens, &mut self.scratch_cl_tree)?;
                         if br.byte_pos.saturating_sub(start_pos) > MAX_HEADER_BUF {
                             return Err(BrReadErr::Codec(CE::InvalidData));
                         }
@@ -2091,7 +2316,7 @@ impl BrotliDecInner {
                     } else {
                         self.start_compressed_header();
                         self.parse_compressed_header(br)?;
-                        if self.blk_l.num_types == 1 && self.blk_i.num_types == 1 && self.blk_d.num_types == 1 && self.trees_l_len == 1 && self.trees_d_len == 1 {
+                        if self.blk_l.num_types == 1 && self.blk_i.num_types == 1 && self.blk_d.num_types == 1 && self.trees_l.len == 1 && self.trees_d.len == 1 {
                             self.run_compressed_oneshot::<true>(br, output, out_pos)?;
                         } else if self.blk_l.num_types == 1 && self.blk_i.num_types == 1 && self.blk_d.num_types == 1 {
                             self.run_compressed_oneshot::<false>(br, output, out_pos)?;
@@ -2453,10 +2678,10 @@ impl StreamCodec for BrotliDecoder {
 // ============================================================================
 // Streaming RFC 7932 Brotli Encoder
 // ============================================================================
-const BR_ENC_WIN_SIZE: usize = 65_536 - 16; // WBITS = 16 -> window_size = 65520
+const BR_ENC_WIN_SIZE: usize = (1 << 18) - 16; // WBITS = 18 -> window_size = 262_128 (256 KiB)
 const BR_ENC_BLOCK_MAX: usize = 65_536;
-const BR_ENC_HASH_BITS: usize = 14;
-type BrHashChain = HashChain4<BR_ENC_HASH_BITS, BR_ENC_BLOCK_MAX, BR_ENC_WIN_SIZE, 16_384>;
+const BR_ENC_HASH_BITS: usize = 15;
+type BrHashChain = HashChain4<BR_ENC_HASH_BITS, BR_ENC_WIN_SIZE, BR_ENC_WIN_SIZE, 16_384>;
 #[inline(always)]
 fn write_cl_fixed<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, len: u8) {
     const LUT: [(u8, u8); 6] = [(0b00, 2), (0b0111, 4), (0b011, 3), (0b10, 2), (0b01, 2), (0b1111, 4)];
@@ -2828,17 +3053,128 @@ impl BrotliStaticDictIndex {
             return None;
         }
         let mut best = None;
-        // 1. Direct match (and trailing space / quote / dot / newline transforms).
-        self.probe_slice(slice, &mut best, |clen, s| match s.get(clen) {
-            Some(b' ') => (clen + 1, 1),
-            Some(b'"') => (clen + 1, 19),
-            Some(b'.') => (clen + 1, 20),
-            Some(b'\n') => (clen + 1, 22),
-            _ => (clen, 0),
-        });
-        // 2. Leading-space match (`" " + word` -> transform 6, or `" " + word + " "` -> transform 2).
-        if slice[0] == b' ' && slice.len() >= 5 {
-            self.probe_slice(&slice[1..], &mut best, |clen, sub| if sub.get(clen) == Some(&b' ') { (clen + 2, 2) } else { (clen + 1, 6) });
+        let b0 = slice[0];
+        if b0.is_ascii_lowercase() {
+            // 1. Direct match with common RFC 7932 Appendix B suffixes.
+            self.probe_slice(slice, &mut best, |clen, s| {
+                let tail = &s[clen..];
+                if tail.starts_with(b" the ") {
+                    (clen + 5, 5)
+                } else if tail.starts_with(b" and ") {
+                    (clen + 5, 10)
+                } else if tail.starts_with(b" for ") {
+                    (clen + 5, 25)
+                } else if tail.starts_with(b" with ") {
+                    (clen + 6, 35)
+                } else if tail.starts_with(b" from ") {
+                    (clen + 6, 37)
+                } else if tail.starts_with(b" of ") {
+                    (clen + 4, 8)
+                } else if tail.starts_with(b" in ") {
+                    (clen + 4, 16)
+                } else if tail.starts_with(b" to ") {
+                    (clen + 4, 17)
+                } else if tail.starts_with(b" by ") {
+                    (clen + 4, 38)
+                } else if tail.starts_with(b". ") {
+                    (clen + 2, 31)
+                } else if tail.starts_with(b", ") {
+                    (clen + 2, 14)
+                } else if tail.starts_with(b"\">") {
+                    (clen + 2, 21)
+                } else if tail.starts_with(b"=\"") {
+                    (clen + 2, 70)
+                } else if tail.starts_with(b"='") {
+                    (clen + 2, 86)
+                } else if tail.starts_with(b"\n\t") {
+                    (clen + 2, 50)
+                } else {
+                    match tail.first() {
+                        Some(b' ') => (clen + 1, 1),
+                        Some(b'"') => (clen + 1, 19),
+                        Some(b'.') => (clen + 1, 20),
+                        Some(b'\n') => (clen + 1, 22),
+                        Some(b']') => (clen + 1, 24),
+                        Some(b'\'') => (clen + 1, 36),
+                        Some(b':') => (clen + 1, 51),
+                        Some(b'(') => (clen + 1, 57),
+                        Some(b',') => (clen + 1, 76),
+                        _ => (clen, 0),
+                    }
+                }
+            });
+        } else if b0 == b' ' && slice.len() >= 5 {
+            // 2. Leading-space transforms.
+            self.probe_slice(&slice[1..], &mut best, |clen, sub| {
+                let tail = &sub[clen..];
+                if tail.starts_with(b"=\"") {
+                    (clen + 3, 81)
+                } else if tail.starts_with(b", ") {
+                    (clen + 3, 33)
+                } else if tail.starts_with(b". ") {
+                    (clen + 3, 52)
+                } else if tail.starts_with(b"='") {
+                    (clen + 3, 98)
+                } else {
+                    match tail.first() {
+                        Some(b' ') => (clen + 2, 2),
+                        Some(b'.') => (clen + 2, 71),
+                        Some(b'(') => (clen + 2, 89),
+                        Some(b',') => (clen + 2, 103),
+                        _ => (clen + 1, 6),
+                    }
+                }
+            });
+        } else if b0 == b'.' && slice.len() >= 5 {
+            // 3. Leading-dot transforms.
+            self.probe_slice(&slice[1..], &mut best, |clen, sub| match sub.get(clen) {
+                Some(b'(') => (clen + 2, 67),
+                Some(b' ') => (clen + 2, 77),
+                _ => (clen + 1, 32),
+            });
+        } else if b0 == b',' && slice.len() >= 6 && slice[1] == b' ' {
+            // 4. Leading `", "` transform (`", " + word + " "` -> tid 13).
+            self.probe_slice(&slice[2..], &mut best, |clen, sub| if sub.get(clen) == Some(&b' ') { (clen + 3, 13) } else { (0, 0) });
+            if best.is_some_and(|b| b.0 == 0) {
+                best = None;
+            }
+        } else if b0.is_ascii_uppercase() {
+            // 5. Capitalized-first-letter transforms (RFC 7932 op 10: UppercaseFirst).
+            let mut lc = [0u8; 12];
+            let n = slice.len().min(12);
+            lc[..n].copy_from_slice(&slice[..n]);
+            lc[0] = b0.to_ascii_lowercase();
+            self.probe_slice(&lc[..n], &mut best, |clen, _| {
+                let tail = &slice[clen..];
+                if tail.starts_with(b", ") {
+                    (clen + 2, 58)
+                } else if tail.starts_with(b"\">") {
+                    (clen + 2, 69)
+                } else if tail.starts_with(b". ") {
+                    (clen + 2, 88)
+                } else if tail.starts_with(b"=\"") {
+                    (clen + 2, 104)
+                } else {
+                    match tail.first() {
+                        Some(b' ') => (clen + 1, 4),
+                        Some(b'"') => (clen + 1, 66),
+                        Some(b'\'') => (clen + 1, 74),
+                        Some(b'(') => (clen + 1, 78),
+                        Some(b'.') => (clen + 1, 79),
+                        Some(b',') => (clen + 1, 99),
+                        _ => (clen, 9),
+                    }
+                }
+            });
+        } else {
+            // Fallback for non-ASCII-letter dictionary entries (e.g. HTML tags `<div`, symbols).
+            self.probe_slice(slice, &mut best, |clen, s| match s.get(clen) {
+                Some(b' ') => (clen + 1, 1),
+                Some(b'"') => (clen + 1, 19),
+                Some(b'.') => (clen + 1, 20),
+                Some(b'\n') => (clen + 1, 22),
+                _ => (clen, 0),
+            });
         }
         best
     }
@@ -3107,7 +3443,7 @@ fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, 
     out.buf.reserve_extra(raw_len + 64);
     let mut bw = LsbBitWriter::from_parts(out.buf, *out.bit_buf, *out.bit_len);
     if !out.header_emitted {
-        bw.put_bits_fast(0, 1); // WBITS = 16
+        bw.put_bits_fast(0b0011, 4); // WBITS = 18 (256 KiB window)
     }
     let mlen = raw_len - 1;
     let (mnibbles_code, mlen_bits) = mnibbles_for_mlen(mlen);
@@ -3276,8 +3612,8 @@ impl BrotliEncInner {
     }
     fn ensure_stream_header(&mut self) {
         if !self.header_emitted {
-            // WBITS = 16: single 0 bit
-            self.put_bits(0, 1);
+            // WBITS = 18 (256 KiB window): bit 1 followed by n=1 (3 bits) -> 0b0011
+            self.put_bits(0b0011, 4);
             self.header_emitted = true;
         }
     }
@@ -3536,17 +3872,68 @@ impl BrotliEncoder {
             let mut last_dist = [4usize, 11, 15, 16];
             let end = input.len();
             let cmds = &mut inner.cmds;
-            let (anchor, matched_bytes) = inner.oneshot_htab.scan::<15, false>(input, 0, |anchor, pos, len, dist| {
-                push_br_match_cmd(cmds, anchor, pos, len, dist, &mut last_dist);
-                0
-            });
+            let (anchor, matched_bytes) = if self.level.as_level() >= 4 && end > 4096 {
+                // Default oneshot payloads in (4 KiB..=16 KiB]: combine oneshot LZ77 with static dictionary probes.
+                let mut pos = 0usize;
+                let mut anchor = 0usize;
+                let mut matched = 0usize;
+                let mut misses = 0usize;
+                let htab = &mut inner.oneshot_htab;
+                let gen_base = htab.alloc_gen(end);
+                while pos + 4 <= end {
+                    let mut best_len = 0usize;
+                    let mut best_dist = 0usize;
+                    if let Some(cand) = htab.probe_insert(input, pos, gen_base)
+                        && cand < pos
+                        && pos - cand <= BR_ENC_WIN_SIZE
+                        && input[cand..cand + 4] == input[pos..pos + 4]
+                    {
+                        best_len = super::match_len_u64(input, cand, pos, 4, (end - pos).min(16_384));
+                        best_dist = pos - cand;
+                    }
+                    if best_len < 6
+                        && let Some((tlen, clen, widx, tid)) = BROTLI_STATIC_DICT_INDEX.find_match(&input[pos..end])
+                        && tlen >= 6
+                        && tlen > best_len + 1
+                    {
+                        misses = 0;
+                        matched += tlen;
+                        let ins_len = pos - anchor;
+                        let (ins_c, ins_ex, ins_nb) = find_insert_code(ins_len);
+                        let (copy_c, copy_ex, copy_nb) = find_copy_code(clen);
+                        let iac = combine_iac(ins_c, copy_c);
+                        let max_dist = pos.min(BR_ENC_WIN_SIZE);
+                        let word_id = (tid << usize::from(DICT_SIZE_BITS[clen])) | widx;
+                        let sdist = max_dist + 1 + word_id;
+                        let (dcode, dist_ex, dist_nb) = encode_br_distance(sdist);
+                        cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, iac, ins_ex: ins_ex as u16, copy_ex: copy_ex as u16, dist_ex, dcode, ins_nb, copy_nb, dist_nb });
+                        pos += tlen;
+                        anchor = pos;
+                    } else if best_len >= 4 {
+                        misses = 0;
+                        matched += best_len;
+                        push_br_match_cmd(cmds, anchor, pos, best_len, best_dist, &mut last_dist);
+                        pos += best_len;
+                        anchor = pos;
+                    } else {
+                        misses += 1;
+                        pos += 1 + (misses >> 5).min(15);
+                    }
+                }
+                (anchor, matched)
+            } else {
+                inner.oneshot_htab.scan::<15, false>(input, 0, |anchor, pos, len, dist| {
+                    push_br_match_cmd(cmds, anchor, pos, len, dist, &mut last_dist);
+                    0
+                })
+            };
             let cmds_len = inner.cmds.len();
             if cmds_len > 0 && (matched_bytes > cmds_len * 2 + 8 || end < 256) {
                 push_br_tail_lits(&mut inner.cmds, anchor, end);
                 let scratch = ensure_boxed(&mut inner.huff_scratch, BrotliHuffScratch::new);
-                let (mut bit_buf, mut bit_len) = (0u64, 0u8);
+                let (mut bit_buf, mut bit_len) = (0u64, 1u8);
                 let mut direct = super::SliceOut::<true>::new(output);
-                let meta_out = BrMetaOut { buf: &mut direct, bit_buf: &mut bit_buf, bit_len: &mut bit_len, header_emitted: false, is_last: true, use_ctx_model: false, block_start: 0, prev1: 0, prev2: 0 };
+                let meta_out = BrMetaOut { buf: &mut direct, bit_buf: &mut bit_buf, bit_len: &mut bit_len, header_emitted: true, is_last: true, use_ctx_model: false, block_start: 0, prev1: 0, prev2: 0 };
                 let ok = emit_compressed_meta_from_cmds(input, end, &inner.cmds, scratch, meta_out);
                 if ok && direct.pos != usize::MAX {
                     let produced = direct.pos;

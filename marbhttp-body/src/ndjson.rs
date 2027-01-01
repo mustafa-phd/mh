@@ -44,7 +44,10 @@ impl NdjsonConfig {
     }
 }
 doc_struct_enum!(#[doc = "One explicit-advance pull step from [`NdjsonDecoder::step`]."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum NdjsonStep<'a> {
-    Record => "One complete framed record slice (without RS/CR/LF delimiters)." { data: &'a [u8] => "Zero-copy record payload bytes.", consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
+    Record => "One complete framed record slice (without RS/CR/LF delimiters)." {
+        data: &'a [u8] => "Zero-copy record payload bytes.",
+        consumed: usize => "Number of input wire bytes to advance before the next `step()` call.",
+    }
     Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input wire bytes already consumed before stalling.", }
 });
 type NE = NdjsonError;

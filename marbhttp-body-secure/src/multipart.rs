@@ -224,7 +224,8 @@ impl SecureMultipartEncoder {
     pub const fn from_random_bytes(bytes: [u8; 30], config: SecureMultipartConfig) -> Self {
         Self(MultipartEncoder::from_random_bytes_with_policy(bytes, SecureMultipartEncodePolicy::new(config, config.inner.max_boundary_len >= 60)))
     }
-    #[doc = "Creates a new hardened multipart encoder with a 60-character lowercase hex RFC 2046 boundary derived from 30 caller-supplied CSPRNG bytes, eagerly returning `Err(MultipartError::InvalidBoundary)` if `max_boundary_len < 60`."]
+    /// Creates a new hardened multipart encoder with a 60-character lowercase hex RFC 2046 boundary derived from
+    /// 30 caller-supplied CSPRNG bytes, eagerly returning `Err(MultipartError::InvalidBoundary)` if `max_boundary_len < 60`.
     #[inline]
     pub const fn try_from_random_bytes(bytes: [u8; 30], config: SecureMultipartConfig) -> Result<Self, MultipartError> {
         if config.inner.max_boundary_len < 60 {

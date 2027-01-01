@@ -39,18 +39,24 @@ pub use crate::body::{
 #[cfg(feature = "alloc")]
 pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, ReplayBody, SyncBoxBody};
 pub use crate::codec::{
-    adler32_update, crc32_update, is_compressible_content_type, negotiate_transcoding, parse_dcb_header, parse_dcz_header, AcceptEncoding, AllowedEncodings, BoundedDecoder, CodecBodyError, CodecBodyErrorMap, CodecError,
-    CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, HeaderUpdates, IdentityCodec, StreamCodec, TranscodeAction, TranscodePlan, TranscodePolicy, DCB_MAGIC, DCZ_MAGIC,
-    DEFAULT_ENCODING_PREFERENCE, DEFAULT_MAX_BROTLI_WINDOW_BYTES, DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, DEFAULT_MIN_COMPRESS_BYTES,
+    adler32_update, crc32_update, is_compressible_content_type, negotiate_transcoding, negotiate_transcoding_request, parse_dcb_header, parse_dcz_header, AcceptEncoding, AllowedEncodings, BoundedDecoder, CodecBodyError,
+    CodecBodyErrorMap, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, HeaderUpdates, IdentityCodec, StreamCodec, TranscodeAction, TranscodeDecision, TranscodeGuardReason,
+    TranscodePlan, TranscodePolicy, TranscodeRequest, DCB_MAGIC, DCZ_MAGIC, DEFAULT_ENCODING_PREFERENCE, DEFAULT_MAX_BROTLI_WINDOW_BYTES, DEFAULT_MAX_ENCODING_DEPTH, DEFAULT_MAX_GZIP_HEADER_BYTES,
+    DEFAULT_MAX_ZSTD_WINDOW_BYTES, DEFAULT_MIN_COMPRESS_BYTES,
 };
 #[cfg(feature = "alloc")]
 pub use crate::codec::{
-    parse_content_encoding, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, DcbDecoder, DcbEncoder, DczDecoder,
-    DczEncoder, DeflateDecoder, DeflateEncoder, FallibleCodecBody, FallibleTranscodeBody, GzipDecoder, GzipEncoder, GzipHeader, GzipHeaderBuilder, TranscodeBody, TranscodeData, ZlibDecoder, ZlibEncoder, ZstdDecoder,
-    ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_BROTLI_DICT_BYTES, DEFAULT_MAX_ZSTD_DICT_BYTES,
+    negotiate_transcoding_headers, parse_content_encoding, CodecBody, CompressionLevel, ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, FallibleCodecBody, FallibleTranscodeBody, GzipHeader,
+    GzipHeaderBuilder, TranscodeBody, TranscodeData, TranscodeLevels,
 };
+#[cfg(feature = "brotli")]
+pub use crate::codec::{BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, DcbDecoder, DcbEncoder, DEFAULT_MAX_BROTLI_DICT_BYTES};
 #[cfg(feature = "std")]
 pub use crate::codec::{CodecReader, CodecWriter};
+#[cfg(feature = "zstd")]
+pub use crate::codec::{DczDecoder, DczEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES};
+#[cfg(feature = "deflate")]
+pub use crate::codec::{DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
 #[cfg(feature = "alloc")]
 pub use crate::digest::DigestBody;
 pub use crate::digest::{
@@ -1537,7 +1543,10 @@ impl SizeHint {
 }
 doc_struct_enum!(#[doc = "One step from the explicit-advance pull API (`step()`), carrying exact `consumed` input bytes."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum Step<'a> {
     Data => "Decoded payload slice and total wire bytes consumed." { data: &'a [u8] => "Zero-copy slice of decoded body bytes.", consumed: usize => "Number of input bytes to advance before the next `step()` call.", }
-    End => "Body finished; carries raw trailer block slice and total wire bytes consumed." { trailers: &'a [u8] => "Raw validated trailer block slice (empty if none).", consumed: usize => "Number of input bytes to advance past the body terminator.", }
+    End => "Body finished; carries raw trailer block slice and total wire bytes consumed." {
+        trailers: &'a [u8] => "Raw validated trailer block slice (empty if none).",
+        consumed: usize => "Number of input bytes to advance past the body terminator.",
+    }
     Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input bytes already consumed before stalling.", }
 });
 #[doc = "Outcome of a zero-copy vectored batch decode call on [`BodyDecoder::decode_batch_slices`] or [`BodyDecoder::decode_batch_io_slices`]."]
@@ -4334,7 +4343,8 @@ impl<P: BodyPolicy> BodyDecoder<P> {
     pub const fn expects_100_continue(&self) -> bool {
         (self.core.flags & BD_EXPECT_100) != 0
     }
-    #[doc = "Returns `true` when the server should emit `100 Continue` (or reject early) before reading body bytes: `Expect: 100-continue` was signaled, not yet marked sent, and no body bytes have been read or completed."]
+    /// Returns `true` when the server should emit `100 Continue` (or reject early) before reading body bytes:
+    /// `Expect: 100-continue` was signaled, not yet marked sent, and no body bytes have been read or completed.
     #[inline(always)]
     pub fn needs_100_continue(&self) -> bool {
         (self.core.flags & (BD_EXPECT_100 | BD_100_SENT)) == BD_EXPECT_100 && !self.is_done() && !self.is_errored() && self.wire_read() == 0
