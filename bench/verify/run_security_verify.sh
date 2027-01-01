@@ -34,8 +34,39 @@ H2_SRV_PID=""
 H3_QUIC_SRV_PID=""
 HTTPBIN_SRV_PID=""
 HTTPBIN_REF_PID=""
+JSON_FD_READY=0
+JSON_REPORT_EMITTED=0
+CURRENT_STEP="init"
+LAST_ERR_LINE=""
+LAST_ERR_CMD=""
+
+on_err() {
+    LAST_ERR_LINE="$1"
+    LAST_ERR_CMD="$2"
+}
 
 cleanup() {
+    rc=$?
+    trap - EXIT ERR
+    if [ "$rc" -ne 0 ] && [ "${SELF_TEST:-0}" -eq 0 ] && [ "${JSON_REPORT_EMITTED:-0}" -eq 0 ] && { [ "${EMIT_JSON:-0}" -eq 1 ] || [ -n "${REPORT_JSON_PATH:-}" ]; }; then
+        if [ "${FAIL_COUNT:-0}" -eq 0 ] && [ -n "${RESULTS_JSONL:-}" ]; then
+            err_detail="early exit (rc=${rc}"
+            if [ -n "${LAST_ERR_LINE:-}" ]; then
+                err_detail="${err_detail}, line ${LAST_ERR_LINE}"
+            fi
+            if [ -n "${LAST_ERR_CMD:-}" ]; then
+                err_detail="${err_detail}: ${LAST_ERR_CMD}"
+            fi
+            err_detail="${err_detail})"
+            record_result "Core" "${CURRENT_STEP:-early_exit}" "FAIL" "$err_detail"
+        fi
+        if [ "${JSON_FD_READY:-0}" -eq 1 ]; then
+            emit_json_report "${REPORT_JSON_PATH:-}" "${EMIT_JSON:-0}" "fail" "$rc" >&3 || true
+        else
+            emit_json_report "${REPORT_JSON_PATH:-}" "${EMIT_JSON:-0}" "fail" "$rc" || true
+        fi
+        JSON_REPORT_EMITTED=1
+    fi
     if [ -n "${H1_SRV_PID:-}" ]; then
         kill "$H1_SRV_PID" 2>/dev/null || true
     fi
@@ -57,7 +88,9 @@ cleanup() {
     if [ -n "${RESULTS_JSONL:-}" ] && [ -f "$RESULTS_JSONL" ]; then
         rm -f "$RESULTS_JSONL"
     fi
+    exit "$rc"
 }
+trap 'on_err "${LINENO:-}" "${BASH_COMMAND:-}"' ERR
 trap cleanup EXIT
 
 usage() {
@@ -228,13 +261,22 @@ record_missing_wire_oracle() {
 emit_json_report() {
     out_path="$1"
     emit_stdout="$2"
-    python3 -B - "$RESULTS_JSONL" "$STRICT_MODE" "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT" "$FAIL_COUNT" "$out_path" "$emit_stdout" <<'PY'
+    overall_status="${3:-}"
+    exit_code="${4:-0}"
+    if [ -z "$overall_status" ]; then
+        if [ "${FAIL_COUNT:-0}" -gt 0 ] || { [ "${STRICT_MODE:-0}" -eq 1 ] && [ "${SKIP_COUNT:-0}" -gt 0 ]; } || [ "$exit_code" -ne 0 ]; then
+            overall_status="fail"
+        else
+            overall_status="pass"
+        fi
+    fi
+    python3 -B - "$RESULTS_JSONL" "$STRICT_MODE" "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT" "$FAIL_COUNT" "$out_path" "$emit_stdout" "$overall_status" "$exit_code" <<'PY'
 import datetime
 import json
 import os
 import sys
 
-results_path, strict_s, pass_s, det_s, skip_s, fail_s, out_path, emit_stdout = sys.argv[1:9]
+results_path, strict_s, pass_s, det_s, skip_s, fail_s, out_path, emit_stdout, overall_status, exit_code_s = sys.argv[1:11]
 
 CATEGORY_COMPLIANCE = {
     "Core": {
@@ -279,17 +321,177 @@ CATEGORY_COMPLIANCE = {
     },
 }
 
+TOOL_COMPLIANCE = {
+    "httpbin_mh (live H1 oracle)": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3"],
+        "cwes": ["CWE-20", "CWE-444"],
+        "owasp_asvs_5": ["V2.2.1", "V4.2.1"],
+        "nist_800_53": ["SI-10"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "test_httpbin.py": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 6265bis §5.4"],
+        "cwes": ["CWE-20", "CWE-444"],
+        "owasp_asvs_5": ["V2.2.1", "V3.3.1"],
+        "nist_800_53": ["SI-10", "CA-2"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "judge.py (httpbin diff)": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 6265bis §5.4"],
+        "cwes": ["CWE-20", "CWE-444"],
+        "owasp_asvs_5": ["V2.2.1", "V3.3.1"],
+        "nist_800_53": ["SI-10", "CA-2"],
+        "nist_ssdf": ["PW.8", "RV.1"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "h2spec": {
+        "rfcs": ["RFC 9113 §8.2"],
+        "cwes": ["CWE-400", "CWE-444", "CWE-770"],
+        "owasp_asvs_5": ["V4.2.1"],
+        "nist_800_53": ["SI-10", "SC-5", "CA-2"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "H3 QUIC+TLS (quinn live)": {
+        "rfcs": ["RFC 9114 §4.2", "RFC 9204 §4.5"],
+        "cwes": ["CWE-400", "CWE-770"],
+        "owasp_asvs_5": ["V4.2.1"],
+        "nist_800_53": ["SI-10", "SC-5"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "h3spec (live QUIC+TLS)": {
+        "rfcs": ["RFC 9114 §4.2", "RFC 9204 §4.5"],
+        "cwes": ["CWE-400", "CWE-770"],
+        "owasp_asvs_5": ["V4.2.1"],
+        "nist_800_53": ["SC-5", "CA-2"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "h3i (live QUIC+TLS)": {
+        "rfcs": ["RFC 9114 §4.2"],
+        "cwes": ["CWE-400"],
+        "owasp_asvs_5": ["V4.2.1"],
+        "nist_800_53": ["SC-5", "CA-2"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "quic-interop-runner": {
+        "rfcs": ["RFC 9114 §4.2"],
+        "cwes": ["CWE-400"],
+        "owasp_asvs_5": ["V4.2.1"],
+        "nist_800_53": ["CA-2"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "h1spec (H1 wire diff)": {
+        "rfcs": ["RFC 9112 §6.3"],
+        "cwes": ["CWE-113", "CWE-444"],
+        "owasp_asvs_5": ["V2.2.1", "V4.2.1"],
+        "nist_800_53": ["SI-10", "CA-2"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "h1spec (external H1 wire oracle)": {
+        "rfcs": ["RFC 9112 §6.3"],
+        "cwes": ["CWE-113", "CWE-444"],
+        "owasp_asvs_5": ["V2.2.1", "V4.2.1"],
+        "nist_800_53": ["SI-10", "CA-2"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "ls-qpack (QPACK wire diff)": {
+        "rfcs": ["RFC 9204 §4.5"],
+        "cwes": ["CWE-20", "CWE-400"],
+        "owasp_asvs_5": ["V2.2.1"],
+        "nist_800_53": ["SI-10", "CA-2"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "ls-qpack (external QPACK wire oracle)": {
+        "rfcs": ["RFC 9204 §4.5"],
+        "cwes": ["CWE-20", "CWE-400"],
+        "owasp_asvs_5": ["V2.2.1"],
+        "nist_800_53": ["SI-10", "CA-2"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "fuzz crate metadata": {
+        "rfcs": [],
+        "cwes": ["CWE-20"],
+        "owasp_asvs_5": [],
+        "nist_800_53": [],
+        "nist_ssdf": ["PW.6"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2"],
+    },
+    "fuzz_all": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §3", "RFC 9113 §4.1", "RFC 9114 §7.2"],
+        "cwes": ["CWE-20", "CWE-400", "CWE-755"],
+        "owasp_asvs_5": ["V2.2.1", "V15.3.1"],
+        "nist_800_53": ["SI-10", "SC-5"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.3"],
+    },
+    "libFuzzer (cargo-fuzz)": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §3", "RFC 9113 §4.1", "RFC 9114 §7.2"],
+        "cwes": ["CWE-119", "CWE-400", "CWE-755"],
+        "owasp_asvs_5": ["V15.2.3", "V15.3.1"],
+        "nist_800_53": ["SI-16", "SC-5"],
+        "nist_ssdf": ["PW.7", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.4"],
+    },
+    "ASan": {
+        "rfcs": [],
+        "cwes": ["CWE-119"],
+        "owasp_asvs_5": ["V15.2.3"],
+        "nist_800_53": ["SI-16"],
+        "nist_ssdf": ["PW.7"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.4"],
+    },
+    "Valgrind": {
+        "rfcs": [],
+        "cwes": ["CWE-119", "CWE-400"],
+        "owasp_asvs_5": ["V15.2.3"],
+        "nist_800_53": ["SI-16"],
+        "nist_ssdf": ["PW.7"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.4"],
+    },
+    "c_abi_oracle.c": {
+        "rfcs": ["RFC 9000 §16", "RFC 9112 §6.3"],
+        "cwes": ["CWE-190", "CWE-444"],
+        "owasp_asvs_5": ["V2.2.1"],
+        "nist_800_53": ["SI-10"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.3"],
+    },
+    "Miri (cargo +nightly miri)": {
+        "rfcs": [],
+        "cwes": ["CWE-119", "CWE-190", "CWE-755"],
+        "owasp_asvs_5": ["V15.2.3"],
+        "nist_800_53": ["SI-16", "SA-11"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.3"],
+    },
+}
+
 FIELDS = ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf", "iso_29119")
 
 def empty_compliance():
     return {k: [] for k in FIELDS}
 
+def resolve_tool_compliance(cat, tool):
+    if tool in TOOL_COMPLIANCE:
+        return TOOL_COMPLIANCE[tool]
+    if tool.startswith("c_abi_oracle.c"):
+        return TOOL_COMPLIANCE["c_abi_oracle.c"]
+    return CATEGORY_COMPLIANCE.get(cat, CATEGORY_COMPLIANCE["Core"])
+
 results = []
-by_status = {
-    "verified": empty_compliance(),
-    "skipped": empty_compliance(),
-    "failed": empty_compliance(),
-}
+control_seen = {k: {} for k in FIELDS}
+STATUS_RANK = {"verified": 1, "skipped": 2, "failed": 3}
+
 if os.path.isfile(results_path):
     with open(results_path, "r", encoding="utf-8") as fh:
         for line in fh:
@@ -300,18 +502,18 @@ if os.path.isfile(results_path):
             if len(parts) != 4:
                 continue
             cat, tool, status, note = parts
-            comp = CATEGORY_COMPLIANCE.get(cat, CATEGORY_COMPLIANCE["Core"])
+            comp = resolve_tool_compliance(cat, tool)
             if status == "PASS":
                 cstatus = "verified"
             elif status == "FAIL":
                 cstatus = "failed"
             else:
                 cstatus = "skipped"
-            target = by_status[cstatus]
             for k in FIELDS:
                 for item in comp[k]:
-                    if item not in target[k]:
-                        target[k].append(item)
+                    prev = control_seen[k].get(item)
+                    if prev is None or STATUS_RANK[cstatus] > STATUS_RANK[prev]:
+                        control_seen[k][item] = cstatus
             results.append({
                 "category": cat,
                 "tool": tool,
@@ -321,13 +523,25 @@ if os.path.isfile(results_path):
                 "compliance": comp,
             })
 
+by_status = {
+    "verified": empty_compliance(),
+    "skipped": empty_compliance(),
+    "failed": empty_compliance(),
+}
+for k in FIELDS:
+    for item, cstatus in control_seen[k].items():
+        by_status[cstatus][k].append(item)
+
 compliance_summary = {k: list(by_status["verified"][k]) for k in FIELDS}
 compliance_summary["by_status"] = by_status
+compliance_summary["control_status"] = control_seen
 
 report = {
     "schema_version": 1,
     "tool": "bench/verify/run_security_verify.sh",
     "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "status": overall_status,
+    "exit_code": int(exit_code_s),
     "strict_mode": strict_s == "1",
     "totals": {
         "passed": int(pass_s),
@@ -349,8 +563,10 @@ if emit_stdout == "1":
     sys.stdout.write(rendered)
 PY
 }
+# end emit_json_report
 
 step() {
+    CURRENT_STEP="$1"
     printf '\n==> [verify] %s\n' "$1"
 }
 
@@ -706,7 +922,87 @@ mcs = mixed["compliance_summary"]
 for k in fields:
     assert len(mcs[k]) >= 1, f"verified check must populate compliance_summary.{k}"
     assert mcs[k] == mcs["by_status"]["verified"][k]
+    assert not (set(mcs[k]) & set(mcs["by_status"]["skipped"][k])), f"skipped control leaked into verified.{k}"
+    assert not (set(mcs[k]) & set(mcs["by_status"]["failed"][k])), f"failed control leaked into verified.{k}"
+    for cid in mcs[k]:
+        assert mcs["control_status"][k][cid] == "verified"
+    for cid in mcs["by_status"]["skipped"][k]:
+        assert mcs["control_status"][k][cid] == "skipped"
+    for cid in mcs["by_status"]["failed"][k]:
+        assert mcs["control_status"][k][cid] == "failed"
 assert not (set(mcs["owasp_asvs_5"]) & legacy_403), f"legacy ASVS 4.0.3 ID found in summary: {mcs['owasp_asvs_5']}"
+PY
+
+    # Verify narrow passing tool in a category NEVER marks skipped controls from another tool in the same category as verified.
+    local st_narrow_jsonl="$st_tmp/narrow.jsonl"
+    local st_narrow_json="$st_tmp/narrow.json"
+    (
+        STRICT_MODE=0
+        PASS_COUNT=0
+        DETECTED_COUNT=0
+        SKIP_COUNT=0
+        FAIL_COUNT=0
+        SUMMARY_ROWS=""
+        RESULTS_JSONL="$st_narrow_jsonl"
+        record_result "Fuzz/Sanitizers" "fuzz crate metadata" "PASS" "lockfile metadata valid"
+        record_result "Fuzz/Sanitizers" "ASan" "SKIP" "nightly not installed"
+        record_result "RFC/Conformance" "httpbin_mh (live H1 oracle)" "PASS" "H1 probes passed"
+        record_result "RFC/Conformance" "h2spec" "SKIP" "h2spec not installed"
+        emit_json_report "$st_narrow_json" 0
+    ) || return 1
+    python3 -B - "$st_narrow_json" <<'PY' || return 1
+import json, sys
+
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+cs = doc["compliance_summary"]
+assert cs["control_status"]["owasp_asvs_5"].get("V15.2.3") == "skipped", cs["control_status"]["owasp_asvs_5"]
+assert "V15.2.3" not in cs["owasp_asvs_5"], "skipped ASan V15.2.3 must not be marked verified by fuzz crate metadata"
+assert cs["control_status"]["nist_800_53"].get("SI-16") == "skipped", cs["control_status"]["nist_800_53"]
+assert "SI-16" not in cs["nist_800_53"], "skipped ASan SI-16 must not be marked verified"
+assert cs["control_status"]["rfcs"].get("RFC 9113 §8.2") == "skipped", cs["control_status"]["rfcs"]
+assert "RFC 9113 §8.2" not in cs["rfcs"], "skipped h2spec RFC 9113 must not be marked verified by httpbin_mh"
+assert cs["control_status"]["rfcs"].get("RFC 9110 §5.5") == "verified", cs["control_status"]["rfcs"]
+PY
+
+    # Verify EXIT/ERR trap writes a valid failure JSON summary on early non-zero exit.
+    local st_trap_json="$st_tmp/early_exit.json"
+    local st_trap_rc=0
+    (
+        bash -c '
+            set -eu
+            RESULTS_JSONL="$(mktemp "${TMPDIR:-/tmp}/mh_trap_test.XXXXXX")"
+            REPORT_JSON_PATH="$1"
+            EMIT_JSON=0
+            SELF_TEST=0
+            STRICT_MODE=0
+            PASS_COUNT=0
+            DETECTED_COUNT=0
+            SKIP_COUNT=0
+            FAIL_COUNT=0
+            SUMMARY_ROWS=""
+            JSON_FD_READY=0
+            JSON_REPORT_EMITTED=0
+            CURRENT_STEP="early-trap-check"
+            LAST_ERR_LINE=""
+            LAST_ERR_CMD=""
+            H1_SRV_PID=""; H2_SRV_PID=""; H3_QUIC_SRV_PID=""; HTTPBIN_SRV_PID=""; HTTPBIN_REF_PID=""; ORACLE_TMP_DIR=""
+            eval "$(sed -n "/^on_err()/,/^trap cleanup EXIT/p" bench/verify/run_security_verify.sh)"
+            eval "$(sed -n "/^record_result()/,/^}/p" bench/verify/run_security_verify.sh)"
+            eval "$(sed -n "/^emit_json_report()/,/^# end emit_json_report/p" bench/verify/run_security_verify.sh)"
+            false
+        ' _ "$st_trap_json"
+    ) >/dev/null 2>&1 || st_trap_rc=$?
+    if [ "$st_trap_rc" -eq 0 ] || [ ! -s "$st_trap_json" ]; then
+        echo "error: self-test failed: EXIT/ERR trap did not write failure JSON summary on early exit (rc=$st_trap_rc)" >&2
+        return 1
+    fi
+    python3 -B - "$st_trap_json" <<'PY' || return 1
+import json, sys
+
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert doc["status"] == "fail", f"expected status=fail, got {doc}"
+assert doc["exit_code"] != 0, f"expected non-zero exit_code, got {doc}"
+assert doc["totals"]["failed"] >= 1, f"expected failed >= 1, got {doc['totals']}"
 PY
 
     # Verify h3i helper passes --verify-peer=false and --qlog-input <file>
@@ -927,7 +1223,6 @@ if [ "$SELF_TEST" -eq 1 ]; then
     exit 0
 fi
 
-JSON_FD_READY=0
 if [ "$EMIT_JSON" -eq 1 ]; then
     exec 3>&1
     exec 1>&2
@@ -986,7 +1281,7 @@ record_result "Core" "scripts/test_debug_fast.sh" "PASS" "debug workspace tests 
 
 printf '  [run] cargo test --release -p bench\n'
 cargo test --release -p bench
-record_result "Core" "cargo test --release -p bench" "PASS" "all bench release unit/parity tests passed"
+record_result "Core" "cargo test --release -p bench" "PASS" "all bench release unit/parity tests passed (incl. HTTP/1.1, H2, H3 & body vectored I/O)"
 
 printf '  [run] bash bench/verify/check_bytesink_bloat.sh (ByteSink monomorphization bloat gate)\n'
 bash bench/verify/check_bytesink_bloat.sh
@@ -1061,20 +1356,20 @@ fi
 
 if [ -n "$CORPORA_DIR" ] && [ -d "$CORPORA_DIR" ]; then
     if should_use_strict_rfc_conformance; then
-        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112/9113/9114/9651/3986 + 12 official corpora)\n' "$CORPORA_DIR"
+        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 13 official corpora)\n' "$CORPORA_DIR"
         cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR" --strict
-        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC suite + 12 official corpora (${CORPORA_DIR})"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC/h1spec suite + 13 official corpora (${CORPORA_DIR})"
     else
-        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112/9113/9114/9651/3986 + 12 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
+        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 13 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
         cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR"
-        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC suite + 12 official corpora (${CORPORA_DIR}; h2spec optional)"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC/h1spec suite + 13 official corpora (${CORPORA_DIR}; h2spec optional)"
     fi
 else
-    printf '  [run] rfc_conformance (RFC 9110/9111/9112/9113/9114/9651/3986)\n'
+    printf '  [run] rfc_conformance (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986)\n'
     cargo run --release -p bench --bin rfc_conformance
-    record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC 9110/9111/9112/9113/9114/9651/3986 suite"
-    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 12 upstream corpora not cached."
-    record_result "RFC/Conformance" "official corpora (12 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
+    record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 suite"
+    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 13 upstream corpora not cached."
+    record_result "RFC/Conformance" "official corpora (13 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
 fi
 
 printf '  [run] sec_diff (HTTP smuggling & desync differential corpus)\n'
@@ -1134,7 +1429,7 @@ if [ "$RUN_FUZZ" -eq 0 ]; then
     record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "SKIP" "skipped via --skip-fuzz"
     record_result "Fuzz/Sanitizers" "ASan" "SKIP" "skipped via --skip-fuzz"
 elif has_nightly && cargo +nightly fuzz --version >/dev/null 2>&1; then
-    while read -r fuzz_dir fuzz_target; do
+    list_libfuzzer_targets | while read -r fuzz_dir fuzz_target; do
         dict_path="$(resolve_libfuzzer_dict "$fuzz_target" || true)"
         if [ -n "$dict_path" ] && [ -f "$dict_path" ]; then
             echo "  [run] libFuzzer + ASan on ${fuzz_dir}:${fuzz_target} for ${FUZZ_SECS}s (-dict=${dict_path})"
@@ -1143,7 +1438,7 @@ elif has_nightly && cargo +nightly fuzz --version >/dev/null 2>&1; then
             echo "  [run] libFuzzer + ASan on ${fuzz_dir}:${fuzz_target} for ${FUZZ_SECS}s"
             cargo +nightly fuzz run --fuzz-dir "$fuzz_dir" "$fuzz_target" -- -max_total_time="$FUZZ_SECS"
         fi
-    done < <(list_libfuzzer_targets)
+    done
     record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "PASS" "marbhttp-header/fuzz (fuzz_all) + fuzz (5 focused stateless + 4 stateful targets) ran ${FUZZ_SECS}s each"
     record_result "Fuzz/Sanitizers" "ASan" "PASS" "-Zsanitizer=address via cargo-fuzz (both fuzz crates)"
 else
@@ -1453,9 +1748,9 @@ if [ -n "$H1SPEC_BIN" ]; then
         echo "error: h1spec failed (exit $h1_rc)" >&2
         exit "$h1_rc"
     fi
-    record_result "RFC/Conformance" "h1spec (H1 wire diff)" "PASS" "executed against proto_harness --tcp-server (port ${H1_PORT}) + rfc_conformance"
+    record_result "RFC/Conformance" "h1spec (H1 wire diff)" "PASS" "executed against proto_harness --tcp-server (port ${H1_PORT}) + built-in rfc_conformance h1spec suite"
 else
-    record_missing_wire_oracle "h1spec (external H1 wire oracle)" "built-in H1 diff vs httparse/ntex-httparse covered by rfc_conformance" "h1spec"
+    record_missing_wire_oracle "h1spec (external H1 wire oracle)" "built-in H1/h1spec conformance & httparse/ntex-httparse wire diff verified by rfc_conformance" "h1spec"
 fi
 
 LS_QPACK_ORACLE_BIN="$(resolve_qpack_oracle_bin || true)"
@@ -1539,7 +1834,7 @@ fi
 if cargo kani --version >/dev/null 2>&1; then
     kani_total=0
     kani_summary=""
-    while read -r kani_pkg; do
+    for kani_pkg in $(list_kani_packages); do
         [ -n "$kani_pkg" ] || continue
         echo "  [kani] running cargo kani -p ${kani_pkg}"
         kani_out="$(cargo kani -p "$kani_pkg")"
@@ -1554,7 +1849,7 @@ if cargo kani --version >/dev/null 2>&1; then
         fi
         kani_total=$((kani_total + kani_verified))
         kani_summary="${kani_summary:+${kani_summary}, }${kani_verified} in ${kani_pkg}"
-    done < <(list_kani_packages)
+    done
     record_result "Rust/Formal" "Kani (cargo kani)" "PASS" "${kani_total} proof harness(es) verified (${kani_summary})"
 else
     echo "  [SKIP: install cargo install --locked kani-verifier && cargo kani setup] Kani not installed."
@@ -1631,12 +1926,19 @@ printf '|------------------|--------------------------------|------------|------
 printf '%s\n' "$SUMMARY_ROWS"
 printf '====================================================================================================\n'
 printf 'Compliance Traceability: RFC 9110/9111/9112/9113/9114/9204/9651/3986/6265bis/9421/9530 | CWE-20/113/119/190/400/444/755/770 | OWASP ASVS 5.0 V1.2/V2.2/V3.3/V3.4/V4.1/V4.2/V14.2/V15.2/V15.3 | NIST SP 800-53 SI-10/SC-5/SI-16/SA-11 | SSDF PW.4/PW.6/PW.7/PW.8/RV.1 | ISO/IEC/IEEE 29119-2/29119-4\n'
+final_rc=0
+final_status="pass"
+if [ "$FAIL_COUNT" -gt 0 ] || { [ "$STRICT_MODE" -eq 1 ] && [ "$SKIP_COUNT" -gt 0 ]; }; then
+    final_rc=1
+    final_status="fail"
+fi
 if [ "$EMIT_JSON" -eq 1 ] || [ -n "$REPORT_JSON_PATH" ]; then
     if [ "$JSON_FD_READY" -eq 1 ]; then
-        emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON" >&3
+        emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON" "$final_status" "$final_rc" >&3
     else
-        emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON"
+        emit_json_report "$REPORT_JSON_PATH" "$EMIT_JSON" "$final_status" "$final_rc"
     fi
+    JSON_REPORT_EMITTED=1
 fi
 if [ "$STRICT_MODE" -eq 1 ] && [ "$SKIP_COUNT" -gt 0 ]; then
     printf '[verify] FAILED (strict mode): %d PASSED, %d DETECTED, %d SKIPPED (refusing exit 0 with skipped gates).\n' "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT" >&2

@@ -2813,7 +2813,7 @@ mod tests {
             let total_skipped = totals.iter().find(|(n, _)| n == "skipped").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
             assert_eq!((total_passed, total_failed, total_skipped), (r.passed, r.failed, r.skipped));
             let Some(JVal::Obj(comp_sum)) = get_field("compliance_summary") else { panic!("missing compliance_summary") };
-            let legacy_asvs_403 = ["V5.1.1", "V5.1.3", "V6.2.1", "V6.2.2", "V8.2.1", "V11.1.4", "V12.6.1", "V14.4.1", "V14.4.5", "V14.5.1", "V14.5.3"];
+            let legacy_asvs_403 = ["V5.1.1", "V5.1.3", "V6.2.1", "V6.2.2", "V8.2.1", "V11.1.4", "V12.6.1", "V14.2.1", "V14.4.1", "V14.4.5", "V14.5.1", "V14.5.3"];
             for key in ["rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf"] {
                 let arr = comp_sum.iter().find(|(n, _)| n == key).and_then(|(_, v)| v.as_arr()).unwrap();
                 assert!(!arr.is_empty(), "compliance_summary.{key} must be non-empty");
