@@ -2604,7 +2604,25 @@ impl H3Connection {
         self.record_outbound_hdr_stats(stream_id, res.0);
         Ok(res)
     }
-    #[doc = "Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only)."]
+    /// Encodes a client request `HEADERS` frame from a [`marbhttp_header_secure::RequestHead`] into any [`ByteSink`] (client role only).
+    ///
+    /// Automatically synthesizes `:method`, `:scheme`, `:authority`, and `:path` pseudo-headers, lowercases custom header names,
+    /// and marks sensitive entries Never-Indexed.
+    ///
+    /// ```
+    /// use marbhttp_h3::{H3Config, H3Connection, H3Event, H3Role, RequestHead};
+    ///
+    /// let mut client = H3Connection::with_role_established(H3Config::new(), H3Role::Client);
+    /// let mut server = H3Connection::new_established(H3Config::new());
+    /// let mut head = RequestHead::new(b"GET", b"/v1/items").unwrap();
+    /// head.headers_mut().append(b"accept", b"application/json").unwrap();
+    /// let mut wire = Vec::new();
+    /// client.encode_request_head(0, &head, b"https", Some(b"api.example.com"), &mut wire, None).unwrap();
+    /// let (H3Event::RequestHeaders { stream_id, head: decoded, .. }, _) = server.feed_request_frame(0, &wire, true).unwrap() else { unreachable!() };
+    /// assert_eq!(stream_id, 0);
+    /// assert_eq!(decoded.method(server.header_scratch()), b"GET");
+    /// assert_eq!(decoded.path(server.header_scratch()), Some(b"/v1/items".as_slice()));
+    /// ```
     #[inline(always)]
     pub fn encode_request_head<S: ByteSink + ?Sized>(
         &mut self, stream_id: u64, head: &marbhttp_header_secure::RequestHead, scheme: &[u8], authority: Option<&[u8]>, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
@@ -2626,7 +2644,58 @@ impl H3Connection {
         let pfx = marbhttp_header_secure::binary_http::build_request_head_prefix(head, scheme, authority, true);
         self.encode_header_map_checked(stream_id, pfx.as_slice(), head.headers(), (false, pfx.skip_host, pfx.skip_protocol, body_len, fin), out, encoder_stream_out)
     }
-    #[doc = "Encodes a server response `HEADERS` frame from a [`marbhttp_header_secure::ResponseHead`] into any [`ByteSink`] (server role only)."]
+    /// Encodes an RFC 9220 Extended `CONNECT` client request `HEADERS` frame from explicit pseudo-headers and a [`marbhttp_header_secure::HeaderMap`] into any [`ByteSink`] (client role only).
+    ///
+    /// ```
+    /// use marbhttp_h3::{H3Config, H3Connection, H3Event, H3Role, HeaderMap};
+    ///
+    /// let cfg = H3Config::new().with_enable_connect_protocol(true);
+    /// let mut client = H3Connection::with_role_established(cfg.clone(), H3Role::Client);
+    /// let mut server = H3Connection::new_established(cfg);
+    /// let mut ctrl = Vec::new();
+    /// server.encode_local_control_stream(&mut ctrl).unwrap();
+    /// let (_, n) = client.open_uni_stream(3, &ctrl).unwrap();
+    /// client.feed_control_frame(&ctrl[n..]).unwrap();
+    /// let mut hdrs = HeaderMap::new();
+    /// hdrs.append(b"Capsule-Protocol", b"?1").unwrap();
+    /// let mut wire = Vec::new();
+    /// client.encode_extended_connect_head(0, b"connect-udp", (b"https", b"proxy.example", b"/udp/192.0.2.1/443/"), &hdrs, &mut wire, None).unwrap();
+    /// let (H3Event::RequestHeaders { head, .. }, _) = server.feed_request_frame(0, &wire, false).unwrap() else { unreachable!() };
+    /// assert_eq!(head.protocol(server.header_scratch()), Some(b"connect-udp".as_slice()));
+    /// ```
+    #[inline(always)]
+    pub fn encode_extended_connect_head<S: ByteSink + ?Sized>(
+        &mut self, stream_id: u64, protocol: &[u8], (scheme, authority, path): (&[u8], &[u8], &[u8]), headers: &marbhttp_header_secure::HeaderMap, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>,
+    ) -> Result<usize, H3Error> {
+        self.encode_extended_connect_head_dyn(stream_id, protocol, (scheme, authority, path), headers, &mut as_dyn_sink(out), encoder_stream_out.map(|v| v as &mut dyn ByteSink)).map(|(w, _, _, _)| w)
+    }
+    #[inline(never)]
+    fn encode_extended_connect_head_dyn(
+        &mut self, stream_id: u64, protocol: &[u8], (scheme, authority, path): (&[u8], &[u8], &[u8]), headers: &marbhttp_header_secure::HeaderMap, out: &mut dyn ByteSink, encoder_stream_out: Option<&mut dyn ByteSink>,
+    ) -> OutboundHdrResult {
+        bail_if!(self.config.role != H3Role::Client, H3Error::FrameUnexpected);
+        let pre = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", protocol), (b":scheme", scheme), (b":authority", authority), (b":path", path)];
+        self.encode_header_map_checked(stream_id, &pre, headers, (false, true, false, 0, false), out, encoder_stream_out)
+    }
+    /// Encodes a server response `HEADERS` frame from a [`marbhttp_header_secure::ResponseHead`] into any [`ByteSink`] (server role only).
+    ///
+    /// Automatically formats `:status`, lowercases custom header names, and marks sensitive entries Never-Indexed.
+    ///
+    /// ```
+    /// use marbhttp_h3::{H3Config, H3Connection, H3Event, H3Role, ResponseHead};
+    ///
+    /// let mut client = H3Connection::with_role_established(H3Config::new(), H3Role::Client);
+    /// let mut server = H3Connection::new_established(H3Config::new());
+    /// let mut req_wire = Vec::new();
+    /// client.encode_headers(0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], &mut req_wire, None).unwrap();
+    /// server.feed_request_frame(0, &req_wire, true).unwrap();
+    /// let mut head = ResponseHead::new(200).unwrap();
+    /// head.headers_mut().append(b"content-type", b"text/plain").unwrap();
+    /// let mut resp_wire = Vec::new();
+    /// server.encode_response_head(0, &head, &mut resp_wire, None).unwrap();
+    /// let (H3Event::Response { head: decoded, .. }, _) = client.feed_response_frame(0, &resp_wire, true).unwrap() else { unreachable!() };
+    /// assert_eq!(decoded.status, 200);
+    /// ```
     #[inline(always)]
     pub fn encode_response_head<S: ByteSink + ?Sized>(&mut self, stream_id: u64, head: &marbhttp_header_secure::ResponseHead, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
         self.encode_response_head_checked(stream_id, head, 0, false, out, encoder_stream_out).map(|(w, _, _, _)| w)
@@ -2645,6 +2714,30 @@ impl H3Connection {
         let status_bytes = marbhttp_header_secure::binary_http::format_status_bytes(head.status());
         let prefix = marbhttp_header_secure::binary_http::response_head_prefix(&status_bytes);
         self.encode_header_map_checked(stream_id, &prefix, head.headers(), (false, false, false, body_len, fin), out, encoder_stream_out)
+    }
+    /// Encodes a trailing `HEADERS` frame from a [`marbhttp_header_secure::HeaderMap`] into any [`ByteSink`], lowercasing custom names, keeping sensitive entries Never-Indexed, and enforcing RFC 9114 trailer rules.
+    ///
+    /// ```
+    /// use marbhttp_h3::{H3Config, H3Connection, H3Event, H3Role, HeaderMap};
+    ///
+    /// let mut client = H3Connection::with_role_established(H3Config::new(), H3Role::Client);
+    /// let mut server = H3Connection::new_established(H3Config::new());
+    /// let mut req = Vec::new();
+    /// client.encode_headers(0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], &mut req, None).unwrap();
+    /// server.feed_request_frame(0, &req, true).unwrap();
+    /// let mut resp = Vec::new();
+    /// server.encode_headers(0, &[(b":status", b"200")], &mut resp, None).unwrap();
+    /// let mut trailers = HeaderMap::new();
+    /// trailers.append(b"X-Checksum", b"sha256=ok").unwrap();
+    /// server.encode_trailers_map(0, &trailers, &mut resp, None).unwrap();
+    /// let (_, n) = client.feed_response_frame(0, &resp, false).unwrap();
+    /// let (H3Event::Trailers { stream_id }, _) = client.feed_response_frame(0, &resp[n..], true).unwrap() else { unreachable!() };
+    /// assert_eq!(stream_id, 0);
+    /// assert_eq!(client.header_scratch().get(0), Some((b"x-checksum".as_slice(), b"sha256=ok".as_slice())));
+    /// ```
+    #[inline(always)]
+    pub fn encode_trailers_map<S: ByteSink + ?Sized>(&mut self, stream_id: u64, headers: &marbhttp_header_secure::HeaderMap, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
+        self.encode_header_map_checked(stream_id, &[], headers, (true, false, false, 0, false), &mut as_dyn_sink(out), encoder_stream_out.map(|v| v as &mut dyn ByteSink)).map(|(w, _, _, _)| w)
     }
     #[inline(never)]
     fn encode_local_control_stream_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, H3Error> {

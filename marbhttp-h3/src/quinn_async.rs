@@ -1297,7 +1297,10 @@ impl QuinnH3Connection {
     quinn_fwd! {
         @ref
         "Restores remembered 0-RTT [`PeerSettings`] prior to receiving the peer's 1-RTT `SETTINGS` frame per RFC 9114 §7.2.4.2."
-            => restore_zero_rtt_settings(s, remembered: PeerSettings) -> Result<(), QuinnH3Error> = s.shared.lock_h3().restore_zero_rtt_settings(remembered).map_err(|e| s.shared.propagate_conn_error(e));
+            => restore_zero_rtt_settings(s, remembered: PeerSettings) -> Result<(), QuinnH3Error> = {
+                let res = s.shared.lock_h3().restore_zero_rtt_settings(remembered);
+                res.map_err(|e| s.shared.propagate_conn_error(e))
+            };
         "Returns `true` if this connection is still operating in `0-RTT` early data prior to `1-RTT` handshake confirmation." => is_in_early_data(s) -> bool = s.shared.in_0rtt.load(Ordering::Acquire);
         "Returns remembered 0-RTT [`PeerSettings`], if restored via [`Self::restore_zero_rtt_settings`] or [`Self::from_0rtt_with_settings`]."
             => zero_rtt_peer_settings(s) -> Option<PeerSettings> = s.shared.lock_h3().zero_rtt_peer_settings();

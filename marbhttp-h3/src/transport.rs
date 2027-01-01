@@ -1172,7 +1172,7 @@ impl H3TransportDriver {
     fn send_parts_tracked<T: QuicTransport, const IS_UNI: bool>(&mut self, transport: &mut T, sid: u64, head: &[u8], tail: &[u8], fin: bool, err0: bool) -> Result<usize, (H3Error, bool)> {
         self.send_parts_inner::<T, IS_UNI>(transport, sid, (head, tail, &[]), fin, err0, false)
     }
-    #[inline(always)]
+    #[inline]
     fn tx_parts<'a, const IS_UNI: bool, T: QuicTransport>(transport: &mut T, sid: u64, (mut a, mut b, mut c): (&'a [u8], &'a [u8], &'a [u8]), fin: bool) -> (usize, Option<TxPartsRem<'a>>) {
         let mut sent = 0usize;
         loop {

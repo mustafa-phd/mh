@@ -923,3 +923,62 @@ fn connect_ip_fail_closed_and_non_zero_host_bits_rejected() {
     sess.apply_capsule(&decode_ip_capsule(rcap).unwrap()).unwrap();
     assert!(sess.validate_outbound_packet(&pkt).is_ok());
 }
+
+#[test]
+fn connect_ip_empty_policies_always_fail_closed() {
+    let proxy_v4 = Ipv4Addr::new(192, 0, 2, 254);
+    let client_v4 = [10, 0, 0, 10];
+    let dst_v4 = [198, 51, 100, 5];
+    let assigned_v4 = [AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::from(client_v4)), prefix_len: 32 }];
+    let routes_v4 = [IpAddressRange { start: V4(198, 51, 100, 0), end: V4(198, 51, 100, 255), ip_protocol: 17 }];
+    let invoking_v4 = make_ipv4_packet(client_v4, dst_v4, 17, 1, &[], b"udp-datagram");
+    let (icmp_v4, _) = build_parse_icmp(|o| build_icmpv4_time_exceeded(proxy_v4, &invoking_v4, o));
+
+    // Empty allowed_routes, empty assigned_addresses, and both empty MUST fail closed.
+    assert_eq!(validate_tunneled_icmp_error(&icmp_v4, &assigned_v4, &[]), Err(IpPacketError::SpoofedInvokingPacket));
+    assert_eq!(validate_tunneled_icmp_error(&icmp_v4, &[], &routes_v4), Err(IpPacketError::SpoofedInvokingPacket));
+    assert_eq!(validate_tunneled_icmp_error(&icmp_v4, &[], &[]), Err(IpPacketError::SpoofedInvokingPacket));
+    assert!(validate_tunneled_icmp_error(&icmp_v4, &assigned_v4, &routes_v4).is_ok());
+
+    // IPv6 / ICMPv6 empty policies MUST also fail closed.
+    let proxy_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xff);
+    let client_v6 = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1).octets();
+    let dst_v6 = Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 5).octets();
+    let assigned_v6 = [AssignedAddress { request_id: 2, addr: IpAddr::V6(Ipv6Addr::from(client_v6)), prefix_len: 128 }];
+    let routes_v6 = [IpAddressRange { start: V6(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0), end: V6(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0xffff), ip_protocol: 0 }];
+    let invoking_v6 = make_ipv6_packet(client_v6, dst_v6, 17, 1, b"hello-v6");
+    let (icmp_v6, _) = build_parse_icmp(|o| build_icmpv6_packet_too_big(proxy_v6, &invoking_v6, 1280, o));
+    assert_eq!(validate_tunneled_icmp_error(&icmp_v6, &assigned_v6, &[]), Err(IpPacketError::SpoofedInvokingPacket));
+    assert_eq!(validate_tunneled_icmp_error(&icmp_v6, &[], &routes_v6), Err(IpPacketError::SpoofedInvokingPacket));
+    assert_eq!(validate_tunneled_icmp_error(&icmp_v6, &[], &[]), Err(IpPacketError::SpoofedInvokingPacket));
+    assert!(validate_tunneled_icmp_error(&icmp_v6, &assigned_v6, &routes_v6).is_ok());
+
+    // ConnectIpSession fail-closed checks across empty assigned_addresses, empty peer_routes, and both empty.
+    let mut sess = ConnectIpSession::new();
+    let outbound = make_ipv4_packet(client_v4, dst_v4, 17, 64, &[], b"out");
+    let inbound = make_ipv4_packet(dst_v4, client_v4, 17, 64, &[], b"in");
+    assert_eq!(sess.validate_outbound_packet(&outbound), Err(IpPacketError::AddressNotAssigned));
+    assert_eq!(sess.validate_inbound_packet(&inbound), Err(IpPacketError::AddressNotAssigned));
+    assert_eq!(sess.validate_icmp_error(&icmp_v4), Err(IpPacketError::SpoofedInvokingPacket));
+
+    // Only assigned_addresses populated (peer_routes still empty): outbound + ICMP must fail closed.
+    sess.assign_address(assigned_v4[0]).unwrap();
+    assert!(sess.validate_inbound_packet(&inbound).is_ok());
+    assert_eq!(sess.validate_outbound_packet(&outbound), Err(IpPacketError::RouteNotPermitted));
+    assert_eq!(sess.validate_icmp_error(&icmp_v4), Err(IpPacketError::SpoofedInvokingPacket));
+
+    // Only peer_routes populated (assigned_addresses empty): outbound, inbound, and ICMP must fail closed.
+    let mut route_only = ConnectIpSession::new();
+    let mut route_wire = Vec::new();
+    encode_route_advertisement(&routes_v4, &mut route_wire).unwrap();
+    let (rcap, _) = decode_capsule(&route_wire, 1024).unwrap();
+    route_only.apply_capsule(&decode_ip_capsule(rcap).unwrap()).unwrap();
+    assert_eq!(route_only.validate_outbound_packet(&outbound), Err(IpPacketError::AddressNotAssigned));
+    assert_eq!(route_only.validate_inbound_packet(&inbound), Err(IpPacketError::AddressNotAssigned));
+    assert_eq!(route_only.validate_icmp_error(&icmp_v4), Err(IpPacketError::SpoofedInvokingPacket));
+
+    // Both populated: outbound, inbound, and ICMP all succeed.
+    sess.apply_capsule(&decode_ip_capsule(rcap).unwrap()).unwrap();
+    assert!(sess.validate_outbound_packet(&outbound).is_ok());
+    assert!(sess.validate_icmp_error(&icmp_v4).is_ok());
+}

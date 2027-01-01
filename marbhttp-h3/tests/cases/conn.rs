@@ -3926,4 +3926,67 @@ mod api_parity {
         let bad_scheme = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", b"connect-ip"), (b":scheme", b"ftp"), (b":authority", b"proxy.example"), (b":path", b"/.well-known/masque/ip/*/*/")]);
         assert!(s.feed_request_frame(4, &bad_scheme, false).is_err());
     }
+
+    #[test]
+    fn h3_typed_head_helpers_and_single_pass_large_header_map() {
+        use marbhttp_h3::{HeaderMap, RequestHead, ResponseHead};
+
+        // 1. RequestHead + ResponseHead + TrailersMap roundtrip (fast stack path) + role checks.
+        let (mut c, mut s) = exchange_ctrl(crate::common::h3_cfg().with_enable_connect_protocol(true));
+        let mut req_head = RequestHead::new(b"POST", b"/v1/submit").unwrap();
+        req_head.headers_mut().append(b"accept", b"application/json").unwrap();
+        req_head.headers_mut().append(b"X-Custom-Upper", b"val-1").unwrap();
+        req_head.headers_mut().append_sensitive(b"authorization", b"Bearer secret").unwrap();
+        let mut wire = Vec::new();
+        assert_eq!(s.encode_request_head(0, &req_head, b"https", Some(b"api.example"), &mut wire, None), Err(H3Error::FrameUnexpected));
+        c.encode_request_head(0, &req_head, b"https", Some(b"api.example"), &mut wire, None).unwrap();
+        let (H3Event::RequestHeaders { stream_id: 0, head: dec_req, .. }, _) = s.feed_request_frame(0, &wire, true).unwrap() else { unreachable!() };
+        assert_eq!(dec_req.method(s.header_scratch()), b"POST");
+        assert_eq!(dec_req.path(s.header_scratch()), Some(b"/v1/submit".as_slice()));
+        assert!(s.header_scratch().iter().any(|(k, v)| k == b"x-custom-upper" && v == b"val-1"));
+
+        let mut resp_head = ResponseHead::new(200).unwrap();
+        resp_head.headers_mut().append(b"content-type", b"application/json").unwrap();
+        resp_head.headers_mut().append(b"X-Server-Tag", b"h3").unwrap();
+        let mut resp_wire = Vec::new();
+        assert_eq!(c.encode_response_head(0, &resp_head, &mut resp_wire, None), Err(H3Error::FrameUnexpected));
+        s.encode_response_head(0, &resp_head, &mut resp_wire, None).unwrap();
+        let mut trailers = HeaderMap::new();
+        trailers.append(b"X-Trailer-Digest", b"sha256=abc").unwrap();
+        s.encode_trailers_map(0, &trailers, &mut resp_wire, None).unwrap();
+        let (H3Event::Response { head: dec_resp, .. }, n) = c.feed_response_frame(0, &resp_wire, false).unwrap() else { unreachable!() };
+        assert_eq!(dec_resp.status, 200);
+        let (H3Event::Trailers { stream_id: 0 }, _) = c.feed_response_frame(0, &resp_wire[n..], true).unwrap() else { unreachable!() };
+        assert_eq!(c.header_scratch().get(0), Some((b"x-trailer-digest".as_slice(), b"sha256=abc".as_slice())));
+
+        // 2. Extended CONNECT typed helper + role check.
+        let mut ext_hdrs = HeaderMap::new();
+        ext_hdrs.append(b"Capsule-Protocol", b"?1").unwrap();
+        let mut ext_wire = Vec::new();
+        assert_eq!(s.encode_extended_connect_head(4, b"connect-udp", (b"https", b"proxy.example", b"/udp/192.0.2.1/443/"), &ext_hdrs, &mut ext_wire, None), Err(H3Error::FrameUnexpected));
+        c.encode_extended_connect_head(4, b"connect-udp", (b"https", b"proxy.example", b"/udp/192.0.2.1/443/"), &ext_hdrs, &mut ext_wire, None).unwrap();
+        let (H3Event::RequestHeaders { head: ext_dec, .. }, _) = s.feed_request_frame(4, &ext_wire, false).unwrap() else { unreachable!() };
+        assert_eq!(ext_dec.protocol(s.header_scratch()), Some(b"connect-udp".as_slice()));
+
+        // 3. Large HeaderMap (>16 headers, mixed-case custom names) exercising encode_header_map_heap_cold
+        // in both static-only and dynamic-table QPACK modes.
+        for cap in [0usize, 4096usize] {
+            let cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(cap).with_qpack_blocked_streams(16);
+            let (mut dc, mut ds) = exchange_ctrl(cfg);
+            let mut big_req = RequestHead::new(b"GET", b"/large").unwrap();
+            for i in 0..24u8 {
+                let name = format!("X-Custom-Header-{i:02}");
+                let val = format!("value-{i:02}");
+                big_req.headers_mut().append(name.as_bytes(), val.as_bytes()).unwrap();
+            }
+            let (mut hwire, mut enc_stream) = (Vec::new(), Vec::new());
+            dc.encode_request_head(0, &big_req, b"https", Some(b"big.example"), &mut hwire, (cap > 0).then_some(&mut enc_stream)).unwrap();
+            if !enc_stream.is_empty() {
+                ds.feed_qpack_encoder_stream(&enc_stream).unwrap();
+            }
+            let (H3Event::RequestHeaders { stream_id: 0, head: big_dec, .. }, _) = ds.feed_request_frame(0, &hwire, true).unwrap() else { unreachable!() };
+            assert_eq!(big_dec.path(ds.header_scratch()), Some(b"/large".as_slice()));
+            assert!(ds.header_scratch().iter().any(|(k, v)| k == b"x-custom-header-23" && v == b"value-23"));
+        }
+    }
 }

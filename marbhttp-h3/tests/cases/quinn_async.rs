@@ -2115,3 +2115,19 @@ async fn quinn_wt_concurrent_bidi_teardown_no_deadlock_and_masque_malformed_dgra
     client.close(H3ErrorCode::NoError, b"done");
     let _ = tokio::time::timeout(Duration::from_secs(5), dg_driver).await;
 }
+
+#[tokio::test]
+async fn quinn_restore_zero_rtt_settings_error_path_does_not_deadlock() {
+    let pair = QuinnH3Pair::established(marbhttp_h3::H3Config::new(), marbhttp_h3::H3Config::new(), true).await;
+    // Peer 1-RTT SETTINGS have already been exchanged by QuinnH3Pair::established(..., true),
+    // so calling restore_zero_rtt_settings now returns H3Error::SettingsError (connection-scoped),
+    // which invokes propagate_conn_error -> close_with_h3_code -> lock_h3().
+    let client = pair.client.clone();
+    let res = tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(move || client.restore_zero_rtt_settings(marbhttp_h3::PeerSettings::new().with_max_field_section_size(Some(8192)))))
+        .await
+        .expect("restore_zero_rtt_settings deadlocked on error path")
+        .unwrap();
+    assert!(matches!(res, Err(QuinnH3Error::H3(H3Error::SettingsError))), "expected SettingsError, got {res:?}");
+    let closed = tokio::time::timeout(Duration::from_secs(5), pair.server.closed()).await.unwrap();
+    assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(ref a) if a.error_code.into_inner() == H3ErrorCode::SettingsError.as_u64()), "expected peer SettingsError close, got {closed:?}");
+}
