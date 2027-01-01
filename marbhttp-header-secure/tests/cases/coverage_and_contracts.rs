@@ -1,3 +1,4 @@
+use crate::common::{assert_enc_err, enc_with, with_sink};
 use core::net::{Ipv4Addr, Ipv6Addr};
 use marbhttp_header_secure::{
     altsvc::{AltSvc, AltSvcEntry, AltSvcError},
@@ -18,14 +19,14 @@ fn untested_error_variants_altsvc_digest_trace_context() {
     // AltSvcError::InvalidProtocol: parse and encode paths
     assert_eq!(AltSvc::parse(b"=\"example.com:443\""), Err(AltSvcError::InvalidProtocol));
     let bad_entry = AltSvcEntry { protocol_id: b"h3 bad", authority: b":443", host: None, port: 443, max_age: None, persist: false };
-    assert_eq!(bad_entry.encode(&mut SliceSink::new(&mut [0u8; 64])), Err(AltSvcError::InvalidProtocol));
+    assert_enc_err(64, AltSvcError::InvalidProtocol, |s| bad_entry.encode(s));
 
     // DigestError::Sfv and DigestError::Overflow
     assert_eq!(ContentDigest::parse(b"BAD_KEY=:AAAA:"), Err(DigestError::Sfv(SfvError::InvalidKey)));
     assert_eq!(WantContentDigest::parse(b"BAD_KEY=5"), Err(DigestError::Sfv(SfvError::InvalidKey)));
-    assert_eq!(encode_digests(&[DigestEntry { algorithm: b"BAD_KEY", value: b"AAAA" }], &mut SliceSink::new(&mut [0u8; 64])), Err(DigestError::Sfv(SfvError::InvalidKey)));
-    assert_eq!(encode_digests(&[DigestEntry { algorithm: b"sha-256", value: b"AAAA" }], &mut SliceSink::new(&mut [0u8; 4])), Err(DigestError::Overflow));
-    assert_eq!(encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 5 }], &mut SliceSink::new(&mut [0u8; 4])), Err(DigestError::Overflow));
+    assert_enc_err(64, DigestError::Sfv(SfvError::InvalidKey), |s| encode_digests(&[DigestEntry { algorithm: b"BAD_KEY", value: b"AAAA" }], s));
+    assert_enc_err(4, DigestError::Overflow, |s| encode_digests(&[DigestEntry { algorithm: b"sha-256", value: b"AAAA" }], s));
+    assert_enc_err(4, DigestError::Overflow, |s| encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 5 }], s));
 
     // TraceContextError::Empty, InvalidDelimiter, Overflow
     assert_eq!(Traceparent::parse(b""), Err(TraceContextError::Empty));
@@ -35,9 +36,9 @@ fn untested_error_variants_altsvc_digest_trace_context() {
     assert_eq!(Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7_01"), Err(TraceContextError::InvalidDelimiter));
 
     let tp = Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
-    assert_eq!(tp.encode(&mut SliceSink::new(&mut [0u8; 16])), Err(TraceContextError::Overflow));
+    assert_enc_err(16, TraceContextError::Overflow, |s| tp.encode(s));
     let ts = Tracestate::parse(b"vendor1=val1, vendor2=val2").unwrap();
-    assert_eq!(ts.encode(&mut SliceSink::new(&mut [0u8; 4])), Err(TraceContextError::Overflow));
+    assert_enc_err(4, TraceContextError::Overflow, |s| ts.encode(s));
 }
 
 #[test]
@@ -85,29 +86,20 @@ fn clear_site_data_union_and_hardened_headers_encoding() {
     assert!(!u.contains(ClearSiteData::STORAGE));
     assert_eq!(u.bits(), (ClearSiteData::CACHE | ClearSiteData::COOKIES | ClearSiteData::CLIENT_HINTS).bits());
 
-    let mut buf = [0u8; 64];
-    let mut sink = SliceSink::new(&mut buf);
-    u.encode(&mut sink).unwrap();
-    assert_eq!(sink.as_slice(), b"\"cache\", \"cookies\", \"clientHints\"");
-    assert_eq!(ClearSiteData::parse(sink.as_slice()), Ok(u));
+    let enc_u = enc_with(64, |s| u.encode(s));
+    assert_eq!(enc_u.as_slice(), b"\"cache\", \"cookies\", \"clientHints\"");
+    assert_eq!(ClearSiteData::parse(&enc_u), Ok(u));
 
     let all_u = u.union(ClearSiteData::ALL);
-    let mut sink2 = SliceSink::new(&mut buf);
-    all_u.encode(&mut sink2).unwrap();
-    assert_eq!(sink2.as_slice(), b"\"*\"");
+    assert_eq!(enc_with(64, |s| all_u.encode(s)), b"\"*\"");
 
     // HardenedResponseHeaders::write_http1_headers with ClearSiteData + overflow atomicity
     let h = HardenedResponseHeaders::helmet_defaults().with_clear_site_data(Some(u));
-    let mut out = [0u8; 512];
-    let mut s = SliceSink::new(&mut out);
-    let n = h.write_http1_headers(&mut s).unwrap();
-    assert_eq!(n, s.len());
-    assert!(core::str::from_utf8(s.as_slice()).unwrap().contains("clear-site-data: \"cache\", \"cookies\", \"clientHints\"\r\n"));
+    let (n, out_bytes) = with_sink::<512, _>(|s| h.write_http1_headers(s).unwrap());
+    assert_eq!(n, out_bytes.len());
+    assert!(core::str::from_utf8(&out_bytes).unwrap().contains("clear-site-data: \"cache\", \"cookies\", \"clientHints\"\r\n"));
 
-    let mut tiny = [0u8; 8];
-    let mut tiny_sink = SliceSink::new(&mut tiny);
-    assert_eq!(h.write_http1_headers(&mut tiny_sink), Err(SinkOverflow));
-    assert_eq!(tiny_sink.len(), 0);
+    assert_enc_err(8, SinkOverflow, |s| h.write_http1_headers(s));
 }
 
 #[test]
@@ -140,19 +132,13 @@ fn csp_builder_report_only_and_default_policy() {
     let ro = ContentSecurityPolicyReportOnly::parse(sink.as_slice()).unwrap();
     assert_eq!(ro.as_bytes(), parsed.as_bytes());
     assert_eq!(ro.policies().count(), 2);
-    let mut rt_buf = [0u8; 256];
-    let mut rt_sink = SliceSink::new(&mut rt_buf);
-    assert_eq!(ro.encode(&mut rt_sink), Ok(written));
-    assert_eq!(rt_sink.as_slice(), sink.as_slice());
+    assert_eq!(with_sink::<256, _>(|s| ro.encode(s)), (Ok(written), sink.as_slice().to_vec()));
 
-    let mut def_buf = [0u8; 256];
-    let mut def_sink = SliceSink::new(&mut def_buf);
-    let def_n = encode_default_policy(&mut def_sink).unwrap();
-    assert_eq!(def_n, def_sink.len());
-    assert!(ContentSecurityPolicy::parse(def_sink.as_slice()).is_ok());
+    let (def_n, def_bytes) = with_sink::<256, _>(|s| encode_default_policy(s).unwrap());
+    assert_eq!(def_n, def_bytes.len());
+    assert!(ContentSecurityPolicy::parse(&def_bytes).is_ok());
 
-    let mut tiny = [0u8; 4];
-    assert_eq!(encode_default_policy(&mut SliceSink::new(&mut tiny)), Err(CspError::Overflow));
+    assert_enc_err(4, CspError::Overflow, |s| encode_default_policy(s));
 }
 
 #[test]
@@ -179,21 +165,14 @@ fn base64_url_nopad_and_csp_token_boundaries() {
         let dl = decode_url_nopad_into(&enc[..el], &mut dec).unwrap();
         assert_eq!(&dec[..dl], src);
 
-        let mut enc_sink_buf = [0u8; 200];
-        let mut enc_sink = SliceSink::new(&mut enc_sink_buf);
-        assert_eq!(encode_url_nopad_into_sink(src, &mut enc_sink), Ok(el));
-        assert_eq!(enc_sink.as_slice(), &enc[..el]);
-
-        let mut dec_sink_buf = [0u8; 128];
-        let mut dec_sink = SliceSink::new(&mut dec_sink_buf);
-        assert_eq!(decode_url_nopad_into_sink(&enc[..el], &mut dec_sink, SinkOverflow), Ok(len));
-        assert_eq!(dec_sink.as_slice(), src);
+        assert_eq!(with_sink::<200, _>(|s| encode_url_nopad_into_sink(src, s)), (Ok(el), enc[..el].to_vec()));
+        assert_eq!(with_sink::<128, _>(|s| decode_url_nopad_into_sink(&enc[..el], s, SinkOverflow)), (Ok(len), src.to_vec()));
     }
 
     // Overflow & invalid input checks for url_nopad sinks
-    assert_eq!(encode_url_nopad_into_sink(b"hello", &mut SliceSink::new(&mut [0u8; 2])), Err(SinkOverflow));
-    assert_eq!(decode_url_nopad_into_sink(b"a", &mut SliceSink::new(&mut [0u8; 16]), SinkOverflow), Err(SinkOverflow));
-    assert_eq!(decode_url_nopad_into_sink(b"!!!!", &mut SliceSink::new(&mut [0u8; 16]), SinkOverflow), Err(SinkOverflow));
+    assert_enc_err(2, SinkOverflow, |s| encode_url_nopad_into_sink(b"hello", s));
+    assert_enc_err(16, SinkOverflow, |s| decode_url_nopad_into_sink(b"a", s, SinkOverflow));
+    assert_enc_err(16, SinkOverflow, |s| decode_url_nopad_into_sink(b"!!!!", s, SinkOverflow));
 
     // is_valid_csp_token across 16-byte SIMD chunk boundaries and padding edges
     assert!(!is_valid_csp_token(b""));
@@ -299,11 +278,9 @@ fn cookie_jar_in_context_samesite_chips_and_psl() {
     assert!(matched_nav.iter().any(|c| c.name == b"part"));
 
     // Non-HTTP API omits HttpOnly cookie (lax=2)
-    let mut hdr_buf = [0u8; 256];
-    let mut hdr_sink = SliceSink::new(&mut hdr_buf);
-    let n = jar.write_cookie_header_in_context(b"app.example", b"/", true, now, ctx_a.with_http_api(false), &mut hdr_sink).unwrap();
-    assert_eq!(n, hdr_sink.len());
-    let hdr_str = core::str::from_utf8(hdr_sink.as_slice()).unwrap();
+    let (n, hdr_bytes) = with_sink::<256, _>(|s| jar.write_cookie_header_in_context(b"app.example", b"/", true, now, ctx_a.with_http_api(false), s).unwrap());
+    assert_eq!(n, hdr_bytes.len());
+    let hdr_str = core::str::from_utf8(&hdr_bytes).unwrap();
     assert!(hdr_str.contains("strict=1") && hdr_str.contains("part=3") && !hdr_str.contains("lax=2"));
 }
 
@@ -362,7 +339,7 @@ fn pub_api_no_std_coverage_compression_early_forwarded_sig_origin_timing_trailer
     use marbhttp_header_secure::http_sig::{encode_signature_b64, parse_signature_input, ComponentId, DerivedComponent, HttpSigError};
     use marbhttp_header_secure::origin::{self, payload_len};
     use marbhttp_header_secure::server_timing::is_valid_duration;
-    use marbhttp_header_secure::{KnownHeader, SliceSink, TrailerAllowlist, TrailerAllowlistError};
+    use marbhttp_header_secure::{KnownHeader, TrailerAllowlist, TrailerAllowlistError};
 
     // UseAsDictionary::with_id, with_type
     let dict = UseAsDictionary::new(b"/app/*.js").with_id(b"dict-v1").with_type(b"raw");
@@ -397,10 +374,8 @@ fn pub_api_no_std_coverage_compression_early_forwarded_sig_origin_timing_trailer
     assert!(ComponentId::derived(DerivedComponent::Method).is_derived());
     let entry = parse_signature_input(b"sig1=(\"@method\" \"@authority\");created=1700000000").next().unwrap().unwrap();
     assert_eq!(entry.inner_list().iter().count(), 2);
-    let mut sig_buf = [0u8; 64];
-    let n = encode_signature_b64(b"sig1", b"AAAA", &mut SliceSink::new(&mut sig_buf)).unwrap();
-    assert_eq!(&sig_buf[..n], b"sig1=:AAAA:");
-    assert_eq!(encode_signature_b64(b"BAD!", b"AAAA", &mut SliceSink::new(&mut sig_buf)), Err(HttpSigError::InvalidLabel));
+    assert_eq!(enc_with(64, |s| encode_signature_b64(b"sig1", b"AAAA", s)), b"sig1=:AAAA:");
+    assert_enc_err(64, HttpSigError::InvalidLabel, |s| encode_signature_b64(b"BAD!", b"AAAA", s));
 
     // origin::write_payload_into_slice
     let origins: &[&[u8]] = &[b"https://a.example", b"https://b.example"];
@@ -438,7 +413,7 @@ fn pub_api_alloc_coverage_altsvc_cookie_head_map_pool() {
     use marbhttp_header_secure::cookie::{CookieJar, Cookies, HttpDate, SetCookie};
     use marbhttp_header_secure::pool::{AcquireOutcome, ConnectionPool, PoolConfig};
     use marbhttp_header_secure::redirect::{RedirectRelation, RedirectSanitizeConfig};
-    use marbhttp_header_secure::{HeaderMap, OriginKey, RequestHead, SliceSink};
+    use marbhttp_header_secure::{HeaderMap, OriginKey, RequestHead};
 
     // AltSvcCache::ingest, clear_origin; CachedAltSvc::is_expired, is_h3
     let origin = OriginKey::new(b"https", b"example.com", 443);
@@ -460,9 +435,7 @@ fn pub_api_alloc_coverage_altsvc_cookie_head_map_pool() {
     let now = HttpDate::from_unix_secs(1_700_000_000).unwrap();
     let sc = SetCookie::parse(b"sid=xyz; Path=/; Max-Age=3600; Secure").unwrap();
     assert!(jar.store_set_cookie_at(&sc, b"example.com", b"/", true, now).unwrap());
-    let mut cbuf = [0u8; 64];
-    let clen = jar.write_cookie_header_at(b"example.com", b"/app", true, now, &mut SliceSink::new(&mut cbuf)).unwrap();
-    assert_eq!(&cbuf[..clen], b"sid=xyz");
+    assert_eq!(enc_with(64, |s| jar.write_cookie_header_at(b"example.com", b"/app", true, now, s)), b"sid=xyz");
 
     // RequestHead::sanitize_redirect_with_config
     let mut head = RequestHead::new(b"GET", b"/old").unwrap();

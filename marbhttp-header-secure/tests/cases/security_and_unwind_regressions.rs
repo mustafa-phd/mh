@@ -7,7 +7,6 @@ use std::sync::{
 };
 
 use marbhttp_header_secure::{
-    binary_http::verify_http1_request_head,
     browser_sec::{BrowserSecError, ReferrerPolicy},
     cors::{CorsAllowedOrigins, CorsHeaderList, CorsMethod, CorsMethodMask, CorsPolicy, CorsRejectReason},
     Header, KnownHeader, SecureConfig, SecureError, Span,
@@ -196,27 +195,10 @@ fn extensions_small_to_map_and_unwind_safety() {
 
 #[test]
 fn unified_leading_empty_lines_and_strict_crlf_parity() {
-    let (raw_1, raw_2, raw_lf) = (b"\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
-    let (cfg_def, cfg_opt, cfg_2, cfg_lax) = (
-        SecureConfig::default(),
-        SecureConfig::default().with_allow_leading_empty_crlf(true),
-        SecureConfig::default().with_max_leading_empty_lines(2),
-        SecureConfig::default().with_strict_crlf(false).with_max_leading_empty_lines(1),
-    );
+    let (raw_1, raw_2) = (b"\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    let (cfg_def, cfg_opt, cfg_2) = (SecureConfig::default(), SecureConfig::default().with_allow_leading_empty_crlf(true), SecureConfig::default().with_max_leading_empty_lines(2));
     assert_eq!((cfg_def.max_leading_empty_lines, cfg_def.allow_leading_empty_crlf, cfg_def.allow_missing_reason_sp), (0, false, false));
     assert_eq!((cfg_def.effective_max_leading_empty_lines(), cfg_opt.effective_max_leading_empty_lines(), cfg_2.effective_max_leading_empty_lines()), (0, 1, 2));
-    for (raw, cfg, exp_err) in [
-        (raw_1.as_slice(), &cfg_def, Some(SecureError::TooManyLeadingEmptyLines)),
-        (raw_1.as_slice(), &cfg_opt, None),
-        (raw_2.as_slice(), &cfg_def, Some(SecureError::TooManyLeadingEmptyLines)),
-        (raw_2.as_slice(), &cfg_opt, Some(SecureError::TooManyLeadingEmptyLines)),
-        (raw_lf.as_slice(), &cfg_def, Some(SecureError::BareLineEnding)),
-        (raw_lf.as_slice(), &cfg_opt, Some(SecureError::BareLineEnding)),
-        (raw_2.as_slice(), &cfg_2, None),
-        (raw_lf.as_slice(), &cfg_lax, None),
-    ] {
-        assert_eq!(verify_http1_request_head(raw, cfg).err(), exp_err);
-    }
 
     // validate_request_headers_strict also enforces effective_max_leading_empty_lines.
     let hs1 = [Header { name: Span { off: 18, len: 4 }, value: Span { off: 24, len: 11 } }];

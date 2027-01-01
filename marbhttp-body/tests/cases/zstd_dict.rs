@@ -1,10 +1,8 @@
 extern crate alloc;
 
-use crate::codec_driver;
-
 use alloc::vec::Vec;
 
-use codec_driver::{codec_all, run_codec_chunked};
+use crate::common::codec::{codec_all, run_codec_chunked};
 use marbhttp_body::codec::{CodecError, CompressionLevel, StreamCodec, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES};
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;

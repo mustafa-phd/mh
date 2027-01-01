@@ -3126,7 +3126,7 @@ pub(super) fn verify_h2_invariants(buf: &[u8]) -> Result<(), String> {
             ensure!(c >= 9 && c <= buf.len(), "h2 frame c={c}");
             check_enc_rt!("h2 frame", *f, |v| encode_frame(f, v), |sl| encode_frame(f, sl), |b| parse_frame(b, MIN_MAX_FRAME_SIZE));
         }
-        if let Ok(o) = bh::verify_http1_request_head(buf, &sec_cfg) {
+        if let Ok(o) = span::verify_http1_request_head(buf, &sec_cfg) {
             ensure!(
                 o.consumed <= buf.len() && matches!(span::parse_request_secure_default(buf, &mut SpanReq::default()), Ok(SecureStatus::Complete(st)) if st.consumed == o.consumed && st.header_count == o.header_count),
                 "binary_http h1 parity"
@@ -3165,7 +3165,7 @@ pub(super) fn verify_h2_invariants(buf: &[u8]) -> Result<(), String> {
             if let Ok(req_h) = vr {
                 s.h1.clear();
                 if req_h.write_http1(&s.sc, &mut s.h1).is_ok() {
-                    let o = dbg_ctx("h2 write_http1 verify", bh::verify_http1_request_head(&s.h1, &sec_cfg))?;
+                    let o = dbg_ctx("h2 write_http1 verify", span::verify_http1_request_head(&s.h1, &sec_cfg))?;
                     ensure!(o.consumed == s.h1.len(), "h2 write_http1 consumed mismatch");
                     ensure!(
                         matches!(span::parse_request_secure_default(&s.h1, &mut SpanReq::default()), Ok(SecureStatus::Complete(st)) if st.consumed == o.consumed && st.header_count == o.header_count),

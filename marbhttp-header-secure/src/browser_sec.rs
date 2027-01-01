@@ -662,7 +662,11 @@ pub enum FetchMetadataDecision {
     #[doc = "Cross-site request is rejected as a potential CSRF / XS-Leak vector."]
     Reject,
 }
-#[doc = "Evaluates the standard W3C Fetch Metadata Resource Isolation Policy for CSRF protection.\n\nPermits requests when `Sec-Fetch-Site` is absent (older user agents), `same-origin`, `same-site`, or `none` (direct user navigation). For `cross-site` requests, permits only safe-method (`GET`/`HEAD`) top-level navigations whose destination is not `object` or `embed`."]
+/// Evaluates the standard W3C Fetch Metadata Resource Isolation Policy for CSRF protection.
+///
+/// Permits requests when `Sec-Fetch-Site` is absent (older user agents), `same-origin`, `same-site`,
+/// or `none` (direct user navigation). For `cross-site` requests, permits only safe-method
+/// (`GET`/`HEAD`) top-level navigations whose destination is not `object` or `embed`.
 #[inline]
 pub const fn evaluate_fetch_metadata(site: Option<SecFetchSite>, mode: Option<SecFetchMode>, dest: Option<SecFetchDest>, is_safe_method: bool) -> FetchMetadataDecision {
     match site {

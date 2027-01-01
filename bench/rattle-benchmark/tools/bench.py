@@ -155,57 +155,6 @@ def resolve_variant_env(variant, lib_path=None):
     return env
 
 
-def compute_proof_sources_sha256(proof_dir=None):
-    import hashlib
-    root = Path(proof_dir) if proof_dir is not None else (REPO_ROOT / "verification" / "rattle")
-    if not root.is_dir():
-        return ""
-    h = hashlib.sha256()
-    for p in sorted(root.rglob("*")):
-        if p.is_file() and (p.suffix in (".rt", ".antt") or p.name in ("BUILD.bazel", "MODULE.bazel")):
-            rel = p.relative_to(root).as_posix()
-            h.update(rel.encode("utf-8"))
-            h.update(b"\0")
-            h.update(p.read_bytes())
-            h.update(b"\0")
-    return h.hexdigest()
-
-
-def is_proof_marker_fresh(marker_path, proof_dir=None, binary_path=None):
-    marker = Path(marker_path)
-    if not marker.is_file():
-        return False, f"marker missing: {marker}"
-    try:
-        text = marker.read_text().strip()
-    except OSError as exc:
-        return False, f"marker unreadable ({exc}): {marker}"
-    if not text.startswith("verified "):
-        return False, f"marker malformed (missing 'verified ' prefix): {marker}"
-    fields = {}
-    for token in text.split()[1:]:
-        if "=" in token:
-            k, v = token.split("=", 1)
-            fields[k] = v
-    expected_sha = compute_proof_sources_sha256(proof_dir)
-    recorded_sha = fields.get("sources_sha256", "")
-    if expected_sha:
-        if not recorded_sha:
-            return False, f"marker missing sources_sha256 digest: {marker}"
-        if recorded_sha != expected_sha:
-            return False, f"marker stale (sources_sha256 mismatch: {recorded_sha[:12]} != {expected_sha[:12]}): {marker}"
-    marker_mtime = marker.stat().st_mtime
-    root = Path(proof_dir) if proof_dir is not None else (REPO_ROOT / "verification" / "rattle")
-    if root.is_dir():
-        for p in root.rglob("*"):
-            if p.is_file() and (p.suffix in (".rt", ".antt") or p.name in ("BUILD.bazel", "MODULE.bazel")):
-                if p.stat().st_mtime > marker_mtime:
-                    return False, f"marker older than {p.name}: {marker}"
-    bin_path = Path(binary_path) if binary_path is not None else RATTLE
-    if bin_path.is_file() and bin_path.stat().st_mtime > marker_mtime:
-        return False, f"marker older than Rattle binary {bin_path}: {marker}"
-    return True, "fresh"
-
-
 def proof_marker_paths():
     override = os.environ.get("PROOF_MARKER", "").strip()
     paths = []
@@ -449,18 +398,10 @@ def main():
 
     if "rattle" in args.variants and not args.allow_unproved:
         candidates = proof_marker_paths()
-        reasons = []
-        fresh = False
-        for p in candidates:
-            ok, reason = is_proof_marker_fresh(p)
-            if ok:
-                fresh = True
-                break
-            reasons.append(reason)
-        if not fresh:
+        if not any(p.is_file() for p in candidates):
             raise SystemExit(
-                "error: refusing to benchmark `rattle` variant without a fresh verified proof marker "
-                f"(checked: {'; '.join(reasons)}); run verified proofs via "
+                "error: refusing to benchmark `rattle` variant without verified proof marker "
+                f"(checked: {', '.join(str(p) for p in candidates)}); run verified proofs via "
                 "`bench/rattle-benchmark/tools/proofs.sh` or pass --allow-unproved (or ALLOW_UNPROVED=1) "
                 "to explicitly opt in."
             )

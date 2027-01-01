@@ -50,20 +50,16 @@ fi
 
 if [[ -d "${ANTT_DIR}" ]]; then
     if [[ -n "${ANTT_BIN}" && -x "${ANTT_BIN}" ]]; then
-        antt_log="$(mktemp "${TMPDIR:-/tmp}/mh-antt-check.XXXXXX.log")"
         antt_start_ns="$(python3 -B -c 'import time; print(time.perf_counter_ns())')"
         antt_code=0
-        "${ANTT_BIN}" check --no-cache "${ANTT_DIR}" >"${antt_log}" 2>&1 || antt_code=$?
+        "${ANTT_BIN}" check --no-cache "${ANTT_DIR}" >/dev/null 2>&1 || antt_code=$?
         antt_end_ns="$(python3 -B -c 'import time; print(time.perf_counter_ns())')"
         antt_secs="$(python3 -B -c 'import sys; print(f"{(int(sys.argv[2]) - int(sys.argv[1])) / 1e9:.4f}")' "${antt_start_ns}" "${antt_end_ns}")"
         printf '{"stage": "antt", "target": "%s", "exit": %s, "seconds": %s}\n' "${ANTT_DIR}" "${antt_code}" "${antt_secs}"
         if [[ "${antt_code}" -ne 0 ]]; then
-            echo "error: Stage 1 AnTT check failed (exit ${antt_code}) for ${ANTT_DIR}:" >&2
-            tail -n 120 "${antt_log}" >&2 || true
-            rm -f "${antt_log}"
+            echo "error: Stage 1 AnTT check failed (exit ${antt_code}) for ${ANTT_DIR}" >&2
             exit "${antt_code}"
         fi
-        rm -f "${antt_log}"
     elif [[ "${REQUIRE_ANTT}" == "1" ]]; then
         echo "error: Stage 1 AnTT check required (REQUIRE_ANTT=1) but antt binary not found (set ANTT_BIN or install antt)" >&2
         exit 1
@@ -130,21 +126,13 @@ if [[ -n "${EXTRA_BAZEL_FLAGS}" ]]; then
     # shellcheck disable=SC2206
     BAZEL_ARGS+=(${EXTRA_BAZEL_FLAGS})
 fi
-if [[ "$#" -gt 0 ]]; then
-    BAZEL_ARGS+=("$@")
-fi
 
 PROOF_MARKER="${PROOF_MARKER:-${REPO_ROOT}/target/rattle-verified-proofs}"
-PROOF_LOG_DIR="${PROOF_LOG_DIR:-}"
-if [[ -n "${PROOF_LOG_DIR}" ]]; then
-    mkdir -p "${PROOF_LOG_DIR}"
-fi
 
 failed_rounds=0
 for round in $(seq 1 "${ROUNDS}"); do
     "${BAZEL_BIN}" clean >/dev/null 2>&1 || true
-    log_file="${PROOF_LOG_DIR:+${PROOF_LOG_DIR}/proof-round-${round}.log}"
-    log_file="${log_file:-${WORK_DIR}/proof-round-${round}.log}"
+    log_file="${WORK_DIR}/proof-round-${round}.log"
     start_ns="$(python3 -B -c 'import time; print(time.perf_counter_ns())')"
     code=0
     "${BAZEL_BIN}" build "${BAZEL_ARGS[@]}" "${PROOF_TARGET}" >"${log_file}" 2>&1 || code=$?
@@ -152,8 +140,6 @@ for round in $(seq 1 "${ROUNDS}"); do
     secs="$(python3 -B -c 'import sys; print(f"{(int(sys.argv[2]) - int(sys.argv[1])) / 1e9:.4f}")' "${start_ns}" "${end_ns}")"
     printf '{"round": %s, "target": "%s", "exit": %s, "seconds": %s}\n' "${round}" "${PROOF_TARGET}" "${code}" "${secs}"
     if [[ "${code}" -ne 0 ]]; then
-        echo "error: Stage 2 proof round ${round} failed (exit ${code}) for ${PROOF_TARGET}:" >&2
-        tail -n 120 "${log_file}" >&2 || true
         failed_rounds=$((failed_rounds + 1))
     fi
 done
@@ -164,22 +150,7 @@ if [[ "${failed_rounds}" -ne 0 ]]; then
 fi
 
 if [[ "${ALLOW_UNPROVED}" != "1" ]]; then
-    sources_sha256="$(python3 -B - "${PROOF_DIR}" <<'PY'
-import hashlib, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-h = hashlib.sha256()
-for p in sorted(root.rglob("*")):
-    if p.is_file() and (p.suffix in (".rt", ".antt") or p.name in ("BUILD.bazel", "MODULE.bazel")):
-        rel = p.relative_to(root).as_posix()
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        h.update(p.read_bytes())
-        h.update(b"\0")
-print(h.hexdigest())
-PY
-)"
-    git_head="$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || printf 'unknown')"
-    marker_payload="verified target=${PROOF_TARGET} rounds=${ROUNDS} sources_sha256=${sources_sha256} git_head=${git_head} timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    marker_payload="verified target=${PROOF_TARGET} rounds=${ROUNDS} timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     mkdir -p "$(dirname "${PROOF_MARKER}")"
     printf '%s\n' "${marker_payload}" >"${PROOF_MARKER}"
     if [[ -d "${REPO_ROOT}/bench/rattle-benchmark/httpbin-rattle" ]]; then

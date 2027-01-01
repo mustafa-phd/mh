@@ -24,18 +24,18 @@ Usage: scripts/pgo_bolt_gate.sh [options]
 
 Runs an isolated multi-stage Profile-Guided Optimization (PGO) and optional
 post-link BOLT (`llvm-bolt`) build & latency comparison pipeline across hot
-marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`):
+marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`, `framingbench`):
   1. Build baseline `--release` binaries and capture baseline JSON timings.
   2. Build instrumented binaries (`-Cprofile-generate`) into an isolated target dir.
-  3. Execute training workloads across selected H1/H2/H3/body benchmarks.
+  3. Execute training workloads across selected H1/H2/H3/body/framing benchmarks.
   4. Merge `.profraw` profiles via `llvm-profdata merge`.
   5. Build PGO binaries (`-Cprofile-use`) into an isolated target dir.
   6. Optionally optimize PGO binaries with `llvm-bolt` when installed.
   7. Compare PGO (and BOLT) latency against baseline and emit a summary report.
 
 Options:
-  --bins <csv>                 Comma-separated subset of allbench,bodybench,h2bench,h3bench
-                               (default: allbench,bodybench,h2bench,h3bench).
+  --bins <csv>                 Comma-separated subset of allbench,bodybench,h2bench,h3bench,framingbench
+                               (default: allbench,bodybench,h2bench,h3bench,framingbench).
   --workdir <dir>              Isolated build/profile directory (default: target/pgo-bolt).
   --bolt                       Enable optional BOLT stage if toolchain is present (default: auto).
   --no-bolt                    Skip the post-link BOLT stage even if `llvm-bolt` is installed.

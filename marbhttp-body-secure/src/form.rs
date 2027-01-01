@@ -43,7 +43,14 @@ impl SecureFormConfig {
     pub const fn with_limits(mut self, limits: FormConfig) -> Self {
         (self.inner = limits.with_strict_percent(true), self).1
     }
-    crate::delegate_inner_builders!(with_max_fields(usize) : "Configures the maximum number of form fields."; with_max_name_bytes(usize) : "Configures the maximum decoded byte length of a single field name."; with_max_value_bytes(usize) : "Configures the maximum decoded byte length of a single field value."; with_max_total_bytes(u64) : "Configures the maximum cumulative wire bytes across the form body."; with_reject_nul(bool) : "Configures whether decoded NUL (`0x00`) bytes are rejected."; with_require_utf8(bool) : "Configures whether decoded names and values must be valid UTF-8.";);
+    crate::delegate_inner_builders!(
+        with_max_fields(usize) : "Configures the maximum number of form fields.";
+        with_max_name_bytes(usize) : "Configures the maximum decoded byte length of a single field name.";
+        with_max_value_bytes(usize) : "Configures the maximum decoded byte length of a single field value.";
+        with_max_total_bytes(u64) : "Configures the maximum cumulative wire bytes across the form body.";
+        with_reject_nul(bool) : "Configures whether decoded NUL (`0x00`) bytes are rejected.";
+        with_require_utf8(bool) : "Configures whether decoded names and values must be valid UTF-8.";
+    );
 }
 marbhttp_header_secure::impl_default!(SecureFormConfig => Self::new());
 impl marbhttp_body::form::FormPolicy for SecureFormConfig {

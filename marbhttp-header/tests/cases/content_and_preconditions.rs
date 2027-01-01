@@ -619,18 +619,16 @@ mod precondition_caching {
             cond::{CacheControl, EntityTag, HttpDate, RetryAfter, Vary},
             media::{Accept, AcceptIter, AcceptLanguage, AcceptLanguageIter, MediaType},
             range::{parse_range_header, ByteRangeSpec, ContentRange, RangeError, ResolvedByteRange},
-            Allow, SliceSink, TypedHeader,
+            Allow, TypedHeader,
         };
         fn assert_enc_nonempty<'a, T: TypedHeader<'a>>(v: &T) {
-            let mut b = [0u8; 128];
-            let mut s = SliceSink::new(&mut b);
-            assert!(v.encode(&mut s).is_ok_and(|n| n > 0 && !s.as_slice().is_empty()));
+            let (res, out) = crate::common::with_sink::<128, _>(|s| v.encode(s));
+            assert!(res.is_ok_and(|n| n > 0 && !out.is_empty()));
         }
         assert!(core::mem::size_of::<AcceptIter<'_>>() <= 32 && core::mem::size_of::<AcceptLanguageIter<'_>>() <= 32);
-        let mut buf = [0u8; 128];
         let cr = ContentRange::bytes(ResolvedByteRange { start: 0, end: 99 }, Some(200));
-        let mut sink = SliceSink::new(&mut buf);
-        assert_eq!((<ContentRange as TypedHeader>::encode(&cr, &mut sink), sink.as_slice()), (Ok(14), b"bytes 0-99/200".as_slice()));
+        let (res, out) = crate::common::with_sink::<128, _>(|s| <ContentRange as TypedHeader>::encode(&cr, s));
+        assert_eq!((res, out.as_slice()), (Ok(14), b"bytes 0-99/200".as_slice()));
         assert_enc_nonempty(&Allow::parse(b"GET, HEAD, OPTIONS").unwrap());
         assert_enc_nonempty(&Vary::parse(b"Accept-Encoding, Origin").unwrap());
         assert_enc_nonempty(&MediaType::parse(b"text/html; charset=utf-8").unwrap());
@@ -720,20 +718,20 @@ mod precondition_caching {
             Error as CompatError, Method, SinkOverflow, SliceSink,
         };
         // encode_content_encoding, encode_age, encode_allow
-        let (mut buf, mut tiny) = ([0u8; 32], [0u8; 5]);
+        let mut buf = [0u8; 32];
         let mut s = SliceSink::new(&mut buf);
         assert_eq!((encode_content_encoding(&[], &mut s), encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br, ContentCoding::Zstd], &mut s), s.as_slice()), (Ok(0), Ok(14), b"gzip, br, zstd".as_slice()));
-        assert_eq!(encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br], &mut SliceSink::new(&mut tiny[..4])), Err(SinkOverflow));
+        assert_eq!(crate::common::with_sink::<4, _>(|s| encode_content_encoding(&[ContentCoding::Gzip, ContentCoding::Br], s)).0, Err(SinkOverflow));
 
         s.clear();
         assert_eq!((encode_age(0, &mut s), s.as_slice()), (Ok(1), b"0".as_slice()));
         s.clear();
         assert_eq!((encode_age(u32::MAX, &mut s), s.as_slice()), (Ok(10), b"4294967295".as_slice()));
-        assert_eq!(encode_age(12345, &mut SliceSink::new(&mut tiny[..3])), Err(SinkOverflow));
+        assert_eq!(crate::common::with_sink::<3, _>(|s| encode_age(12345, s)).0, Err(SinkOverflow));
 
         s.clear();
         assert_eq!((encode_allow(&[], &mut s), encode_allow(&[Method::Get, Method::Head, Method::Options], &mut s), s.as_slice()), (Ok(0), Ok(18), b"GET, HEAD, OPTIONS".as_slice()));
-        assert_eq!(encode_allow(&[Method::Get, Method::Post], &mut SliceSink::new(&mut tiny)), Err(SinkOverflow));
+        assert_eq!(crate::common::with_sink::<5, _>(|s| encode_allow(&[Method::Get, Method::Post], s)).0, Err(SinkOverflow));
 
         // RangeError & Display coverage across error enums
         fn assert_display<E: core::fmt::Display>(errs: &[E]) {

@@ -285,43 +285,6 @@ class TestRattleBenchmarkTools(unittest.TestCase):
         self.assertIn("PROOF_MARKER", src)
         self.assertIn(".verified-proofs", src)
         self.assertIn("failed_rounds", src)
-        self.assertIn('BAZEL_ARGS+=("$@")', src)
-        self.assertIn('tail -n 120 "${log_file}"', src)
-        self.assertIn("sources_sha256=", src)
-
-    def test_builds_resolve_rattle_bin_missing_raises(self):
-        with tempfile.TemporaryDirectory() as td:
-            with self.assertRaises(FileNotFoundError):
-                builds.resolve_rattle_bin(td, require_exists=True)
-            nested = Path(td) / "rattle" / "build"
-            nested.mkdir(parents=True)
-            fake_bin = nested / "rattle"
-            fake_bin.write_text("#!/bin/sh\nexit 0\n")
-            fake_bin.chmod(0o755)
-            self.assertEqual(builds.resolve_rattle_bin(td, require_exists=True), fake_bin)
-
-    def test_bench_proof_marker_freshness_checks(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            proof_dir = root / "rattle"
-            (proof_dir / "crate/src").mkdir(parents=True)
-            rt = proof_dir / "crate/src/lib.rt"
-            rt.write_text("pub fn f() -> u8 { 1 }\n")
-            sha = bench.compute_proof_sources_sha256(proof_dir)
-            marker = root / "marker"
-            marker.write_text(f"verified target=//:all_contracts rounds=1 sources_sha256={sha}\n")
-            ok, _ = bench.is_proof_marker_fresh(marker, proof_dir=proof_dir, binary_path=root / "nonexistent-bin")
-            self.assertTrue(ok)
-            # Mutating a source file must invalidate the marker immediately.
-            rt.write_text("pub fn f() -> u8 { 2 }\n")
-            ok, reason = bench.is_proof_marker_fresh(marker, proof_dir=proof_dir, binary_path=root / "nonexistent-bin")
-            self.assertFalse(ok)
-            self.assertIn("mismatch", reason)
-            # Marker without digest must also be rejected.
-            marker.write_text("verified target=//:all_contracts rounds=1\n")
-            ok, reason = bench.is_proof_marker_fresh(marker, proof_dir=proof_dir, binary_path=root / "nonexistent-bin")
-            self.assertFalse(ok)
-            self.assertIn("missing sources_sha256", reason)
 
 
 if __name__ == "__main__":

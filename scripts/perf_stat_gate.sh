@@ -26,7 +26,7 @@ usage() {
 Usage: scripts/perf_stat_gate.sh [options]
 
 Runs local Linux `perf stat` hardware-counter regression checks across hot
-marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`)
+marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`, `framingbench`)
 using deterministic fixed-iteration workloads (`--iters N`) and normalizes
 counters per operation (`cycles_per_op`, `instructions_per_op`, misses/op).
 
@@ -38,8 +38,8 @@ Counters collected:
   L1-dcache-load-misses, branch-misses, LLC-load-misses (raw + per-op)
 
 Options:
-  --bins <csv>                      Comma-separated subset of allbench,bodybench,h2bench,h3bench
-                                    (default: allbench,bodybench,h2bench,h3bench).
+  --bins <csv>                      Comma-separated subset of allbench,bodybench,h2bench,h3bench,framingbench
+                                    (default: allbench,bodybench,h2bench,h3bench,framingbench).
   --iters <N>                       Fixed iterations per workload passed to each binary (default: 10000).
   --save-baseline <path>            Write measured hardware counters as deterministic JSON.
   --compare-baseline <path>         Compare measured per-op counters against JSON baseline at <path>.

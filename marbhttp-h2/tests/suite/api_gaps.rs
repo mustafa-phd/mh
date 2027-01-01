@@ -4,8 +4,8 @@ use super::common::{
 };
 use marbhttp_h2::{
     decode_base64url_no_pad_into, decode_capsule, decode_http2_settings_into, decode_int, encode_capsule, encode_int, encode_int_into, parse_frame, verify_preface, ByteSink, ErrorCode, ErrorScope, FeedError, Frame,
-    FrameHeader, FrameType, H2Capsule, H2CapsuleReader, H2Config, H2Connection, H2Error, H2Event, H2Framing, H2PriorityScheduler, H2Role, PriorityScheduler, RequestHead, SecureError, Setting, SettingId, SinkOverflow,
-    SliceSink, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
+    FrameHeader, FrameType, H2Capsule, H2CapsuleReader, H2Connection, H2Error, H2Event, H2Framing, H2PriorityScheduler, H2Role, PriorityScheduler, RequestHead, SecureError, Setting, SettingId, SinkOverflow, SliceSink,
+    StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
 };
 use std::error::Error;
 
@@ -32,7 +32,7 @@ fn unknown_error_code_setting_id_h2framing_and_error_sources() {
     assert_eq!(H2Framing::NoBody, marbhttp_h2::Framing::NoBody);
     assert!(H2Error::HeaderSecurity(SecureError::MalformedHost).source().is_some() && H2Error::ProtocolError.source().is_none());
 
-    let fe: FeedError = H2Connection::new(H2Config::new()).feed_frame_into(&[], &mut Vec::new()).unwrap_err();
+    let fe: FeedError = super::common::srv().feed_frame_into(&[], &mut Vec::new()).unwrap_err();
     assert_eq!((format!("{fe}"), fe.source().map(ToString::to_string)), (format!("{}", H2Error::Incomplete), Some(format!("{}", H2Error::Incomplete))));
 }
 
@@ -86,8 +86,8 @@ fn h2_capsule_aliases_seeded_scheduler_and_head_helpers() {
     sched.push(3, StreamPriority::new(1, true));
     assert!(!sched.is_empty());
 
-    let mut cli = H2Connection::new_client_with_seed(H2Config::new().with_require_preface(false), 0x1122_3344_5566_7788);
-    let mut srv = H2Connection::with_seed(H2Config::new().with_require_preface(false), 0x8877_6655_4433_2211);
+    let mut cli = H2Connection::new_client_with_seed(super::common::h2_cfg().with_require_preface(false), 0x1122_3344_5566_7788);
+    let mut srv = H2Connection::with_seed(super::common::h2_cfg().with_require_preface(false), 0x8877_6655_4433_2211);
     let req_head_v = req_head(b"GET", b"/v1/ping", &[(b"Host", b"ignored.example", false), (b"X-Trace-Id", b"abc-123", false), (b"accept", b"application/json", false)]);
     let (mut req_buf, mut resp_buf) = ([0u8; 512], [0u8; 512]);
     let mut req_sink = SliceSink::new(&mut req_buf);
@@ -139,9 +139,9 @@ fn api_symmetry_bytesink_and_seeded_constructors() {
     let mut sched = H2PriorityScheduler::with_seed(0xCAFE_BABE);
     sched.push(1, StreamPriority::new(2, false));
     assert!(!sched.is_empty());
-    assert_eq!(H2Connection::with_role_and_seed(H2Config::new(), H2Role::Client, 0x1234_5678).role(), H2Role::Client);
+    assert_eq!(H2Connection::with_role_and_seed(super::common::h2_cfg(), H2Role::Client, 0x1234_5678).role(), H2Role::Client);
     let upgrade_req = upg_req("GET", "/seeded", "example.com", "AAMAAABk", "");
-    let (conn, head, consumed) = H2Connection::from_h2c_upgrade_with_seed(H2Config::new(), &upgrade_req, 0x9988_7766).unwrap();
+    let (conn, head, consumed) = H2Connection::from_h2c_upgrade_with_seed(super::common::h2_cfg(), &upgrade_req, 0x9988_7766).unwrap();
     assert_eq!((consumed, head.path(conn.header_scratch())), (upgrade_req.len(), Some(b"/seeded".as_slice())));
 }
 
@@ -183,7 +183,7 @@ fn typed_extended_connect_head_and_capsule_roundtrip() {
         (Err(H2Error::ProtocolError), true, 0)
     );
 
-    let (mut srv, mut cli) = (H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), cli());
+    let (mut srv, mut cli) = (super::common::srv_cfg(super::common::h2_cfg().with_enable_connect_protocol(true)), cli());
     srv.send_local_settings(&mut wire).unwrap();
     cli.feed_frame(&wire).unwrap();
     wire.clear();
@@ -221,10 +221,10 @@ fn typed_extended_connect_head_and_capsule_roundtrip() {
 fn configurable_local_reset_stream_cap_burst_overflow_and_pruning() {
     use super::common::{data_f, hdr_f};
 
-    assert_eq!(H2Config::new().max_local_reset_streams, 1_024);
+    assert_eq!(super::common::h2_cfg().max_local_reset_streams, 1_024);
 
     // 1. Burst >64 local resets (100 streams) with cap=128 promotes seamlessly from inline to overflow without evicting stream 1.
-    let mut srv = H2Connection::new(H2Config::new().with_max_concurrent_streams(200).with_max_control_frames(1_000).with_max_local_reset_streams(128));
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_max_concurrent_streams(200).with_max_control_frames(1_000).with_max_local_reset_streams(128));
     let req_blk = enc_headers(&get4(b"burst.example", b"/item"), 0);
     let mut rst_out = Vec::new();
     for i in 0..100u32 {
@@ -245,7 +245,7 @@ fn configurable_local_reset_stream_cap_burst_overflow_and_pruning() {
     assert_eq!(srv.feed_frame(&data_f(101, false, b"still-tracked")).unwrap().0, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 101 });
 
     // 2. Tightened inline cap=4 evicts FIFO without heap overflow, and inline prune_local_reset_streams works.
-    let mut small = H2Connection::new(H2Config::new().with_max_local_reset_streams(4));
+    let mut small = super::common::srv_cfg(super::common::h2_cfg().with_max_local_reset_streams(4));
     for i in 0..6u32 {
         let sid = 1 + i * 2;
         small.feed_frame(&hdr_f(sid, false, true, &req_blk)).unwrap();
@@ -263,7 +263,7 @@ fn configurable_local_reset_stream_cap_burst_overflow_and_pruning() {
     assert_eq!(small.feed_frame(&data_f(9, false, b"kept")).unwrap().0, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 9 });
 
     // 3. Cap=0 disables local reset retention completely.
-    let mut zero = H2Connection::new(H2Config::new().with_max_local_reset_streams(0));
+    let mut zero = super::common::srv_cfg(super::common::h2_cfg().with_max_local_reset_streams(0));
     zero.feed_frame(&hdr_f(1, false, true, &req_blk)).unwrap();
     zero.send_rst_stream(1, ErrorCode::Cancel, &mut rst_out).unwrap();
     assert_eq!(zero.local_reset_stream_count(), 0);
@@ -275,8 +275,8 @@ fn configurable_max_settings_entries_inbound_outbound_and_h2c() {
     use super::common::enc_raw_settings;
     use marbhttp_h2::encode_http2_settings;
 
-    assert_eq!(H2Config::new().max_settings_entries, 64);
-    assert_eq!(H2Config::new().with_max_settings_entries(100_000).max_settings_entries, 4_096);
+    assert_eq!(super::common::h2_cfg().max_settings_entries, 64);
+    assert_eq!(super::common::h2_cfg().with_max_settings_entries(100_000).max_settings_entries, 4_096);
 
     let mk_exts = |n: usize| -> Vec<Setting> { (0..n).map(|i| Setting { id: SettingId::Unknown(0x7000 + i as u16), value: i as u32 }).collect() };
     let mk_raw = |n: usize| -> Vec<(u16, u32)> { (0..n).map(|i| (0x7000 + i as u16, i as u32)).collect() };
@@ -287,13 +287,13 @@ fn configurable_max_settings_entries_inbound_outbound_and_h2c() {
     };
 
     let check_cap = |cap: usize, ext_ok: usize| {
-        let cfg = H2Config::new().with_max_settings_entries(cap);
-        let mut s_in = H2Connection::new(cfg);
+        let cfg = super::common::h2_cfg().with_max_settings_entries(cap);
+        let mut s_in = super::common::srv_cfg(cfg);
         assert_eq!(s_in.feed_frame(&enc_raw_settings(&mk_raw(cap))).unwrap().0, H2Event::Settings { ack: false });
         assert_eq!(s_in.remote_extension_settings().len(), cap.min(32));
         assert_eq!(s_in.feed_frame(&enc_raw_settings(&mk_raw(cap + 1))), Err(H2Error::ControlFrameLimitExceeded));
 
-        let (mut out, mut s_out) = (Vec::new(), H2Connection::new(cfg));
+        let (mut out, mut s_out) = (Vec::new(), super::common::srv_cfg(cfg));
         assert_eq!((s_out.send_settings(&mk_exts(cap + 1), &mut out), out.is_empty()), (Err(H2Error::ControlFrameLimitExceeded), true));
         assert!(s_out.send_settings(&mk_exts(cap), &mut out).is_ok());
         out.clear();
@@ -315,14 +315,14 @@ fn configurable_max_settings_entries_inbound_outbound_and_h2c() {
     check_cap(32, 27);
 
     // 2. Raised cap = 128 across inbound (including >64 ext spill & rollback), outbound, and h2c.
-    let cfg128 = H2Config::new().with_max_settings_entries(128);
-    let mut s128_bad = H2Connection::new(cfg128);
+    let cfg128 = super::common::h2_cfg().with_max_settings_entries(128);
+    let mut s128_bad = super::common::srv_cfg(cfg128);
     let mut bad_pairs = mk_raw(100);
     bad_pairs.push((SettingId::MaxFrameSize.as_u16(), 100));
     assert_eq!((s128_bad.feed_frame(&enc_raw_settings(&bad_pairs)), s128_bad.remote_extension_settings().len()), (Err(H2Error::ProtocolError), 0));
 
     let (local128, h2c_conn) = check_cap(128, 123);
-    let mut c128 = H2Connection::new_client(cfg128);
+    let mut c128 = super::common::cli_cfg(cfg128);
     assert_eq!(c128.feed_frame(&local128).unwrap().0, H2Event::Settings { ack: false });
     assert_eq!((c128.remote_extension_setting(0x7000), h2c_conn.remote_extension_setting(0x7000)), (Some(0), Some(0)));
 }

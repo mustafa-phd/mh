@@ -8,17 +8,13 @@
 extern crate alloc;
 
 #[cfg(feature = "alloc")]
-use crate::codec_driver;
-
-#[cfg(feature = "alloc")]
 mod alloc_brotli_tests {
-    use super::codec_driver;
-    use crate::codec_helpers::lcg_bytes;
+    use crate::common::codec::lcg_bytes;
     use alloc::vec;
     use alloc::vec::Vec;
     use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CodecError, CompressionLevel, StreamCodec};
 
-    use crate::bit_writer::LsbBitWriter as BitWriter;
+    use crate::common::codec::LsbBitWriter as BitWriter;
 
     fn make_realistic_json(target_len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(target_len + 128);
@@ -108,8 +104,8 @@ mod alloc_brotli_tests {
 
         // Streaming -> reset -> oneshot -> reset -> streaming must stay byte-identical.
         let mut stream_then_oneshot = BrotliEncoder::new();
-        let streamed = codec_driver::run_codec_chunked(&mut stream_then_oneshot, &real_4k, 512, 256).unwrap();
-        assert_eq!(codec_driver::codec_all(BrotliDecoder::new(), &streamed).unwrap(), real_4k);
+        let streamed = crate::common::codec::run_codec_chunked(&mut stream_then_oneshot, &real_4k, 512, 256).unwrap();
+        assert_eq!(crate::common::codec::codec_all(BrotliDecoder::new(), &streamed).unwrap(), real_4k);
 
         stream_then_oneshot.reset();
         let oneshot_after_stream = encode_oneshot(&mut stream_then_oneshot, &real_4k);
@@ -194,7 +190,7 @@ mod alloc_brotli_tests {
         assert_eq!(decode_all(&mut BrotliDecoder::new(), &single_sym_wire, 200), expected);
         for &(in_chunk, out_chunk) in &[(1, 1), (1, 7), (3, 13), (2, 200)] {
             let mut dec = BrotliDecoder::new();
-            let got = codec_driver::run_codec_chunked(&mut dec, &single_sym_wire, in_chunk, out_chunk).unwrap();
+            let got = crate::common::codec::run_codec_chunked(&mut dec, &single_sym_wire, in_chunk, out_chunk).unwrap();
             assert_eq!(got, expected, "in={in_chunk}, out={out_chunk}");
         }
 
@@ -213,13 +209,13 @@ mod alloc_brotli_tests {
         let wire = encode_oneshot(&mut BrotliEncoder::new(), &small_alpha);
         for &(in_chunk, out_chunk) in &[(1, 1), (1, 5), (2, 3), (3, 7), (5, 11), (17, 64), (4096, 4096)] {
             let mut dec = BrotliDecoder::new();
-            let got = codec_driver::run_codec_chunked(&mut dec, &wire, in_chunk, out_chunk).unwrap();
+            let got = crate::common::codec::run_codec_chunked(&mut dec, &wire, in_chunk, out_chunk).unwrap();
             assert_eq!(got, small_alpha, "4-sym batch chunking in={in_chunk}, out={out_chunk}");
         }
 
         // 3. Truncated compressed stream must return UnexpectedEof on EOF.
         let truncated = &wire[..wire.len() - 1];
-        let err = codec_driver::codec_all(BrotliDecoder::new(), truncated).unwrap_err();
+        let err = crate::common::codec::codec_all(BrotliDecoder::new(), truncated).unwrap_err();
         assert_eq!(err, CodecError::UnexpectedEof);
     }
 
@@ -232,7 +228,7 @@ mod alloc_brotli_tests {
         for (idx, (payload, wire)) in payloads.iter().zip(wires.iter()).enumerate() {
             dec.reset();
             // 1-byte input chunks force `NeedMore` pauses inside `ComplexClLens` and `ComplexSymLens`.
-            let decoded = codec_driver::run_codec_chunked(&mut dec, wire, 1, 512).unwrap();
+            let decoded = crate::common::codec::run_codec_chunked(&mut dec, wire, 1, 512).unwrap();
             assert_eq!(&decoded, payload, "payload {idx} 1-byte streaming");
 
             dec.reset();
@@ -345,7 +341,7 @@ mod alloc_brotli_tests {
         // Test every output/input chunking combination to exercise output-full pauses on literals & copies and NeedMore!
         for &(in_chunk, out_chunk) in &[(1, 1), (1, 2), (1, 3), (1, 5), (2, 1), (3, 4), (64, 1), (64, 9), (64, 12)] {
             let mut dec = BrotliDecoder::new();
-            let got = codec_driver::run_codec_chunked(&mut dec, &wire, in_chunk, out_chunk).unwrap();
+            let got = crate::common::codec::run_codec_chunked(&mut dec, &wire, in_chunk, out_chunk).unwrap();
             assert_eq!(got, expected, "multi-metablock prev1/prev2 in={in_chunk}, out={out_chunk}");
         }
     }
@@ -387,11 +383,11 @@ mod alloc_brotli_tests {
             assert_eq!(&out[..dp.produced], payload, "{label} oneshot parity");
 
             // Small output buffer falls back cleanly from oneshot to streaming drive()
-            let got_small = codec_driver::run_codec_chunked(&mut BrotliDecoder::new(), wire, wire.len(), 32).unwrap();
+            let got_small = crate::common::codec::run_codec_chunked(&mut BrotliDecoder::new(), wire, wire.len(), 32).unwrap();
             assert_eq!(got_small.as_slice(), payload, "{label} small-out fallback");
 
             // 1-byte streaming parity
-            let got_1b = codec_driver::run_codec_chunked(&mut BrotliDecoder::new(), wire, 1, 7).unwrap();
+            let got_1b = crate::common::codec::run_codec_chunked(&mut BrotliDecoder::new(), wire, 1, 7).unwrap();
             assert_eq!(got_1b.as_slice(), payload, "{label} 1-byte streaming");
         }
     }

@@ -280,15 +280,24 @@ impl core::fmt::Display for ParseError {
 impl core::error::Error for ParseError {}
 
 define_secure_config! {
-    max_head: usize = 65_536, with_max_head => "Maximum consumed header length in bytes (default 65,536)."; max_headers: usize = 48, with_max_headers => "Maximum header count (default 48).";
-    max_name: usize = 256, with_max_name => "Maximum header-name length in bytes (default 256)."; max_value: usize = 65_536, with_max_value => "Maximum header-value length in bytes (default 65,536).";
-    strict_no_underscores: bool = true, with_strict_no_underscores => "Reject any header name containing `_` (default true)."; allow_te_list: bool = false, with_allow_te_list => "Accept single- or multi-line Transfer-Encoding lists ending in a single `chunked` (default false).";
-    strict_crlf: bool = true, with_strict_crlf => "Reject bare LF/CR line endings (default true)."; max_leading_empty_lines: usize = 0, with_max_leading_empty_lines => "Maximum leading empty lines before the start line (default 0; set `allow_leading_empty_crlf` or a non-zero cap to opt in).";
-    allow_leading_empty_crlf: bool = false, with_allow_leading_empty_crlf => "Accept a leading empty CRLF line before the start line per RFC 9112 §2.2 (default false)."; allow_missing_reason_sp: bool = false, with_allow_missing_reason_sp => "Accept response status-lines omitting SP after the 3-digit status code per RFC 9112 §4 (default false).";
-    max_content_length: u64 = i64::MAX as u64, with_max_content_length => "Maximum Content-Length value (default 2^63 - 1)."; allow_any_method: bool = false, with_allow_any_method => "Accept any token method instead of the nine known methods (default false).";
-    max_target: usize = 65_536, with_max_target => "Maximum request-target length in bytes (default 65,536)."; allow_browser_target: bool = false, with_allow_browser_target => "Accept extra unencoded printable browser target chars (default false).";
-    allow_spaces_after_header_name_in_responses: bool = false, with_allow_spaces_after_header_name_in_responses => "Accept spaces/tabs before `:` in responses (default false)."; allow_multiple_spaces_in_response_status_delimiters: bool = false, with_allow_multiple_spaces_in_response_status_delimiters => "Accept multiple SP in response status lines (default false).";
-    allow_relaxed_header_values: bool = false, with_allow_relaxed_header_values => "Accept non-dangerous control bytes in response values (default false)."; allow_extended_connect: bool = false, with_allow_extended_connect => "Accept RFC 8441 / RFC 9220 Extended CONNECT (`:protocol`) in binary HTTP requests (default false).";
+    max_head: usize = 65_536, with_max_head => "Maximum consumed header length in bytes (default 65,536).";
+    max_headers: usize = 48, with_max_headers => "Maximum header count (default 48).";
+    max_name: usize = 256, with_max_name => "Maximum header-name length in bytes (default 256).";
+    max_value: usize = 65_536, with_max_value => "Maximum header-value length in bytes (default 65,536).";
+    strict_no_underscores: bool = true, with_strict_no_underscores => "Reject any header name containing `_` (default true).";
+    allow_te_list: bool = false, with_allow_te_list => "Accept single- or multi-line Transfer-Encoding lists ending in a single `chunked` (default false).";
+    strict_crlf: bool = true, with_strict_crlf => "Reject bare LF/CR line endings (default true).";
+    max_leading_empty_lines: usize = 0, with_max_leading_empty_lines => "Maximum leading empty lines before the start line (default 0; set `allow_leading_empty_crlf` or a non-zero cap to opt in).";
+    allow_leading_empty_crlf: bool = false, with_allow_leading_empty_crlf => "Accept a leading empty CRLF line before the start line per RFC 9112 §2.2 (default false).";
+    allow_missing_reason_sp: bool = false, with_allow_missing_reason_sp => "Accept response status-lines omitting SP after the 3-digit status code per RFC 9112 §4 (default false).";
+    max_content_length: u64 = i64::MAX as u64, with_max_content_length => "Maximum Content-Length value (default 2^63 - 1).";
+    allow_any_method: bool = false, with_allow_any_method => "Accept any token method instead of the nine known methods (default false).";
+    max_target: usize = 65_536, with_max_target => "Maximum request-target length in bytes (default 65,536).";
+    allow_browser_target: bool = false, with_allow_browser_target => "Accept extra unencoded printable browser target chars (default false).";
+    allow_spaces_after_header_name_in_responses: bool = false, with_allow_spaces_after_header_name_in_responses => "Accept spaces/tabs before `:` in responses (default false).";
+    allow_multiple_spaces_in_response_status_delimiters: bool = false, with_allow_multiple_spaces_in_response_status_delimiters => "Accept multiple SP in response status lines (default false).";
+    allow_relaxed_header_values: bool = false, with_allow_relaxed_header_values => "Accept non-dangerous control bytes in response values (default false).";
+    allow_extended_connect: bool = false, with_allow_extended_connect => "Accept RFC 8441 / RFC 9220 Extended CONNECT (`:protocol`) in binary HTTP requests (default false).";
     require_authority_or_host: bool = false, with_require_authority_or_host => "Reject http/https binary-HTTP requests missing both `:authority` and `host` headers (default false).";
 }
 define_secure_error! {

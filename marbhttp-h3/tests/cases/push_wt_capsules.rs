@@ -119,7 +119,7 @@ mod priority_origin {
 
     #[test]
     fn server_priority_override_reprioritization_and_rfc9218_response_merging() {
-        let mut p = DriverPair::new(H3Config::new());
+        let mut p = DriverPair::new(crate::common::h3_cfg());
         for (sid, path, pri) in [(0u64, b"/a".as_slice(), b"u=5, i".as_slice()), (4, b"/b", b"u=2")] {
             p.c.send_request(&mut p.ct, sid, &super::req5(b"GET", b"prio.example.com", path, b"priority", pri), None, true).unwrap();
             p.c2s_bidi(sid, true);
@@ -146,7 +146,7 @@ mod priority_origin {
     #[test]
     fn push_priority_storage_cancel_push_clearing_and_bounded_eviction() {
         let (mut srv, mut cli, mut s_wire, mut max_wire, mut pu_wire, mut cancel_wire) =
-            (H3Connection::new_established(H3Config::new().with_max_concurrent_streams(4)), cli(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            (H3Connection::new_established(crate::common::h3_cfg().with_max_concurrent_streams(4)), cli(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         encode_h3_settings(&[], &mut s_wire).unwrap();
         srv.feed_control_frame(&s_wire).unwrap();
         cli.feed_control_frame(&s_wire).unwrap();
@@ -186,7 +186,7 @@ mod priority_origin {
             (Err(H3Error::IdError), Err(H3Error::IdError), Err(H3Error::FrameUnexpected))
         );
         assert!(srv_conn.encode_push_headers(7, &ok_resp, &mut Vec::new(), None).unwrap() > 0 && srv_conn.encode_push_trailers(7, &[(b"x-sum", b"ok")], &mut Vec::new(), None).unwrap() > 0);
-        let mut p = DriverPair::new(H3Config::new().with_max_uni_streams(2));
+        let mut p = DriverPair::new(crate::common::h3_cfg().with_max_uni_streams(2));
         let c_ctrl_before = bidi_stream(&p.ct.uni_fin, 2).0.len();
         p.c.send_max_push_id(&mut p.ct, 4).unwrap();
         feed_uni_ok(&mut p.s, &mut p.st, 2, &bidi_stream(&p.ct.uni_fin, 2).0[c_ctrl_before..], false).unwrap();
@@ -280,7 +280,7 @@ mod priority_origin {
         for bad in [&[0x00u8][..], &[0x00, 0x05, b'a', b'b']] {
             assert_eq!(H3OriginIter::new(bad).next(), Some(Err(H3Error::FrameError)));
         }
-        let mut p = DriverPair::new(H3Config::new());
+        let mut p = DriverPair::new(crate::common::h3_cfg());
         assert_eq!((p.c.connection().encode_origin(&origins, &mut Vec::new()), p.c.send_origin(&mut p.ct, &origins)), (Err(H3Error::FrameUnexpected), Err(H3Error::FrameUnexpected)));
         let s_ctrl_before = bidi_stream(&p.st.uni_fin, 3).0.len();
         p.s.send_origin(&mut p.st, &origins).unwrap();
@@ -321,7 +321,7 @@ mod push_wt {
     use crate::wt::{wt_cfg, wt_req_hdrs};
     use marbhttp_h3::*;
     fn mk_push_promise_frame(push_id: u64, h: &[(&[u8], &[u8])]) -> Vec<u8> {
-        let (mut e, mut o) = (QpackEncoder::new(0, true), Vec::new());
+        let (mut e, mut o) = (crate::common::qenc(0, true), Vec::new());
         e.encode_field_section(h, &mut o, None);
         mk_frame(&H3Frame::PushPromise { push_id, encoded_field_section: &o })
     }
@@ -394,7 +394,7 @@ mod push_wt {
 
     #[test]
     fn transport_driver_outbound_push_apis_and_cancel_push_guards() {
-        let mut p = super::DriverPair::new(H3Config::new());
+        let mut p = super::DriverPair::new(crate::common::h3_cfg());
         let ctrl_before = uni_bytes(&p.ct.uni, 2).len();
         p.c.send_max_push_id(&mut p.ct, 3).unwrap();
         p.c.send_cancel_push(&mut p.ct, 2).unwrap();
@@ -420,7 +420,7 @@ mod push_wt {
         })
         .unwrap();
         assert_eq!(got_pp, Some((0, 1)));
-        let (mut init_cli, mut init_srv) = (H3Connection::new_client(H3Config::new()), H3Connection::new(H3Config::new()));
+        let (mut init_cli, mut init_srv) = (H3Connection::new_client(crate::common::h3_cfg()), H3Connection::new(crate::common::h3_cfg()));
         assert_eq!((init_cli.encode_max_push_id(1, &mut Vec::new()), init_srv.encode_push_stream_header(0, &mut Vec::new())), (Err(H3Error::InvalidEncryptionState), Err(H3Error::InvalidEncryptionState)));
     }
 
@@ -450,7 +450,7 @@ mod push_wt {
         assert_eq!((decode_webtransport_uni_header(&uni_hdr).unwrap(), decode_webtransport_bidi_header(&bidi_hdr).unwrap()), ((0, uni_hdr.len()), (12, bidi_hdr.len())));
         assert_eq!((encode_webtransport_uni_header(1, &mut Vec::new()), encode_webtransport_bidi_header(2, &mut Vec::new())), (Err(H3Error::IdError), Err(H3Error::IdError)));
         assert_eq!((decode_webtransport_uni_header(&bidi_hdr), decode_webtransport_bidi_header(&uni_hdr)), (Err(H3Error::StreamCreationError), Err(H3Error::FrameUnexpected)));
-        let (mut sdrv, mut str_tr) = drv_tr(srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_webtransport_max_sessions(1)));
+        let (mut sdrv, mut str_tr) = drv_tr(srv_cfg(crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_webtransport_max_sessions(1)));
         let wt_connect = mk_headers_frame(&wt_req_hdrs(b"wt.example.com", b"/echo"));
         feed_bidi_ok(&mut sdrv, &mut str_tr, 0, &wt_connect, false).unwrap();
         assert_eq!((sdrv.connection().is_webtransport_session(0), sdrv.connection().active_webtransport_session_count()), (false, 0));
@@ -507,7 +507,7 @@ mod push_wt {
     }
 
     #[test]
-    fn wave26d3_wt_capsule_error_scoping_post_close_and_child_purge() {
+    fn wt_capsule_error_scoping_post_close_and_child_purge() {
         assert_eq!((H3Error::CapsuleError.h3_error_code(), H3Error::CapsuleError.scope()), (H3ErrorCode::MessageError, H3ErrorScope::Stream));
         let (cfg, wt_sw) = (wt_cfg(4), wt_settings(4));
         let mut srv = srv_cfg(cfg);
@@ -540,7 +540,7 @@ mod push_wt {
     }
 
     #[test]
-    fn wave26d3_push_goaway_bounds_and_extended_connect_protocol_gating() {
+    fn push_goaway_bounds_and_extended_connect_protocol_gating() {
         let ws_req = mk_headers_frame(&super::ext_connect_req(b"websocket", b"ws.example", b"/chat"));
         assert_eq!(srv().feed_request_frame(0, &ws_req, false), Err(H3Error::InvalidPseudoHeader));
 
@@ -589,7 +589,7 @@ mod wt_robustness {
 
     #[test]
     fn a0016f45_peer_opened_wt_bidi_preserves_mapping_on_inbound_fin() {
-        let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true);
+        let cfg = crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true);
         let (mut sdrv, mut tr) = drv_tr(srv_cfg(cfg));
         let wt_connect = mk_headers_frame(&crate::wt::wt_req_hdrs(b"wt.example.com", b"/echo"));
         feed_bidi_ok(&mut sdrv, &mut tr, 0, &wt_connect, false).unwrap();
@@ -623,13 +623,13 @@ mod wt_robustness {
 
     #[test]
     fn a0016f45_webtransport_enable_sets_nonzero_default_session_cap() {
-        let default_wt = H3Config::new().with_enable_webtransport(true);
+        let default_wt = crate::common::h3_cfg().with_enable_webtransport(true);
         assert_eq!((default_wt.enable_webtransport, default_wt.webtransport_max_sessions), (true, 64));
         for (cfg, exp) in [
-            (H3Config::new().with_enable_webtransport(true).with_webtransport_max_sessions(2), 2),
-            (H3Config::new().with_webtransport_max_sessions(3).with_enable_webtransport(true), 3),
-            (H3Config::new().with_enable_webtransport(true).with_webtransport_max_sessions(0), 0),
-            (H3Config::new().with_enable_webtransport(false), 0),
+            (crate::common::h3_cfg().with_enable_webtransport(true).with_webtransport_max_sessions(2), 2),
+            (crate::common::h3_cfg().with_webtransport_max_sessions(3).with_enable_webtransport(true), 3),
+            (crate::common::h3_cfg().with_enable_webtransport(true).with_webtransport_max_sessions(0), 0),
+            (crate::common::h3_cfg().with_enable_webtransport(false), 0),
         ] {
             assert_eq!(cfg.webtransport_max_sessions, exp);
         }
@@ -664,9 +664,9 @@ mod wt_capsules_parity {
 
     #[test]
     fn qpack_blocked_push_promise_conn_and_driver() {
-        let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
+        let cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
         let mut client = mk_blocked_cli(cfg, 8);
-        let (mut enc, mut es, mut pp_fs, mut resp_fs) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new());
+        let (mut enc, mut es, mut pp_fs, mut resp_fs) = (crate::common::qenc(4096, true), Vec::new(), Vec::new(), Vec::new());
         enc.encode_field_section(&super::req5(b"GET", b"cdn.blocked.test", b"/style.css", b"x-push-tag", b"v42"), &mut pp_fs, Some(&mut es));
         enc.encode_field_section(&[(b":status", b"200"), (b"x-resp-tag", b"ok99")], &mut resp_fs, Some(&mut es));
         let (pp_wire, resp_wire) = (mk_frame(&H3Frame::PushPromise { push_id: 0, encoded_field_section: &pp_fs }), mk_hdrs_raw(&resp_fs));
@@ -684,7 +684,7 @@ mod wt_capsules_parity {
         assert!(matches!(client.poll_unblocked().unwrap().unwrap(), H3Event::Response { stream_id: 0, head, fin: true } if head.status == 200));
         assert!(client.poll_unblocked().is_none() && !client.is_stream_blocked(0) && !client.take_decoder_stream_bytes().is_empty());
 
-        let mut no_blk = mk_blocked_cli(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(0), 4);
+        let mut no_blk = mk_blocked_cli(crate::common::h3_cfg().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(0), 4);
         assert_eq!(no_blk.feed_response_frame(0, &pp_wire, false), Err(H3Error::QpackBlockedStreamLimit));
 
         let (mut cdrv, mut ctr) = mk_blocked_cdrv(cfg, 8);
@@ -710,13 +710,13 @@ mod wt_capsules_parity {
 
     #[test]
     fn qpack_blocked_push_stream_conn_and_driver() {
-        let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
+        let cfg = crate::common::h3_cfg().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
         let mut client = mk_blocked_cli(cfg, 8);
         let mut pp_static = Vec::new();
-        QpackEncoder::new(0, true).encode_field_section(&req4(b"GET", b"cdn.test", b"/a.js"), &mut pp_static, None);
+        crate::common::qenc(0, true).encode_field_section(&req4(b"GET", b"cdn.test", b"/a.js"), &mut pp_static, None);
         client.feed_response_frame(0, &mk_frame(&H3Frame::PushPromise { push_id: 0, encoded_field_section: &pp_static }), false).unwrap();
         assert_eq!(client.bind_push_stream(15, &[0]).unwrap(), (0, 1));
-        let (mut enc, mut es1, mut hdr_fs, mut es2, mut trl_fs) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut enc, mut es1, mut hdr_fs, mut es2, mut trl_fs) = (crate::common::qenc(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         enc.encode_field_section(&[(b":status", b"200"), (b"x-push-hdr", b"dyn-val")], &mut hdr_fs, Some(&mut es1));
         enc.encode_field_section(&[(b"x-push-trailer", b"done")], &mut trl_fs, Some(&mut es2));
         assert!(matches!(client.feed_push_frame(15, &mk_hdrs_raw(&hdr_fs), false).unwrap().0, H3Event::HeadersBlocked { stream_id: 15 }) && client.is_stream_blocked(15));
@@ -733,7 +733,7 @@ mod wt_capsules_parity {
         assert!(client.is_drained());
         let (mut cdrv, mut ctr) = mk_blocked_cdrv(cfg, 8);
         feed_bidi_ok(&mut cdrv, &mut ctr, 0, &mk_frame(&H3Frame::PushPromise { push_id: 1, encoded_field_section: &pp_static }), false).unwrap();
-        let (mut enc_drv, mut es_all, mut h103, mut h200, mut trl) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut enc_drv, mut es_all, mut h103, mut h200, mut trl) = (crate::common::qenc(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         enc_drv.encode_field_section(&[(b":status", b"103"), (b"link", b"</x.css>; rel=preload")], &mut h103, Some(&mut es_all));
         enc_drv.encode_field_section(&[(b":status", b"200"), (b"x-cdn", b"edge-1")], &mut h200, Some(&mut es_all));
         enc_drv.encode_field_section(&[(b"x-digest", b"sha256")], &mut trl, Some(&mut es_all));
@@ -842,7 +842,7 @@ mod wt_capsules_parity {
 
     #[test]
     fn inbound_extended_connect_capsules_conn_and_driver() {
-        let mut p = DriverPair::new(H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true));
+        let mut p = DriverPair::new(crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true));
         let udp_req = super::ext_connect_req(b"connect-udp", b"masque.example.com", b"/.well-known/masque/udp/192.0.2.6/443/");
         p.c.send_request(&mut p.ct, 0, &udp_req, None, false).unwrap();
         p.c2s_bidi(0, false);
@@ -1078,13 +1078,13 @@ mod security_dos_and_uni_isolation {
 
     #[test]
     fn push_stream_errors_isolated_and_trailing_critical_bytes_ignored() {
-        let cfg = H3Config::new().with_max_uni_streams(4).with_max_body(8).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
+        let cfg = crate::common::h3_cfg().with_max_uni_streams(4).with_max_body(8).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4);
         let (mut cdrv, mut tr) = drv_tr(cli_cfg(cfg));
         cdrv.open_local_control_stream(&mut tr, 2).unwrap();
         cdrv.set_local_qpack_encoder_stream(6);
         cdrv.set_local_qpack_decoder_stream(10);
         cdrv.send_max_push_id(&mut tr, 10).unwrap();
-        let (mut srv_enc, mut enc_inst, mut dyn_bad_fs) = (QpackEncoder::new(4096, false), Vec::new(), Vec::new());
+        let (mut srv_enc, mut enc_inst, mut dyn_bad_fs) = (crate::common::qenc(4096, false), Vec::new(), Vec::new());
         srv_enc.set_max_table_capacity(4096, Some(&mut enc_inst));
         srv_enc.set_max_blocked_streams(4);
         srv_enc.encode_field_section_for_stream(7, &[(b"x-no-status", b"dyn-val")], &mut dyn_bad_fs, Some(&mut enc_inst));
@@ -1115,7 +1115,7 @@ mod security_dos_and_uni_isolation {
 
     #[test]
     fn direct_feed_push_frame_aborts_push_stream_on_data_errors() {
-        let mut c = cli_cfg(H3Config::new().with_max_body(4));
+        let mut c = cli_cfg(crate::common::h3_cfg().with_max_body(4));
         c.encode_max_push_id(10, &mut Vec::new()).unwrap();
         c.bind_push_stream(7, &[0x00]).unwrap();
         c.feed_push_frame(7, &mk_hdrs(&[(b":status", b"200")]), false).unwrap();
@@ -1129,7 +1129,7 @@ mod security_dos_and_uni_isolation {
 
     #[test]
     fn p1_push_id_set_monotonic_compaction_and_high_id_retention() {
-        let mut c = cli_cfg(H3Config::new().with_max_concurrent_streams(2));
+        let mut c = cli_cfg(crate::common::h3_cfg().with_max_concurrent_streams(2));
         c.encode_max_push_id(500, &mut Vec::new()).unwrap();
         c.bind_push_stream(7, &[0x02]).unwrap();
         c.bind_push_stream(11, &[0x01]).unwrap();
@@ -1244,7 +1244,7 @@ mod security_dos_and_uni_isolation {
 
     #[test]
     fn direct_registered_wt_session_accepts_empty_fin_after_close_capsule() {
-        let mut srv = srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true).with_webtransport_max_sessions(4));
+        let mut srv = srv_cfg(crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_webtransport(true).with_webtransport_max_sessions(4));
         srv.register_webtransport_session(0).unwrap();
         assert!(srv.is_webtransport_session(0));
         let (mut close_wire, mut saw_close) = (Vec::new(), false);
@@ -1263,7 +1263,7 @@ mod security_dos_and_uni_isolation {
             (H3SettingId::WtEnabled.as_u64(), H3SettingId::WtMaxSessions.as_u64(), H3SettingId::WtInitialMaxData.as_u64(), H3SettingId::WtInitialMaxStreamsUni.as_u64(), H3SettingId::WtInitialMaxStreamsBidi.as_u64()),
             (0x2c7c_f000, 0x14e9_cd29, 0x2b61, 0x2b64, 0x2b65)
         );
-        let d15_cfg = H3Config::new()
+        let d15_cfg = crate::common::h3_cfg()
             .with_enable_connect_protocol(true)
             .with_enable_h3_datagram(true)
             .with_wt_enabled(true)
@@ -1351,7 +1351,7 @@ mod security_dos_and_uni_isolation {
 
     #[test]
     fn server_push_head_allows_content_length_without_body_and_rejects_body_conn_and_driver() {
-        let mut p = DriverPair::new(H3Config::new());
+        let mut p = DriverPair::new(crate::common::h3_cfg());
         let ctrl_before = uni_bytes(&p.ct.uni, 2).len();
         p.c.send_max_push_id(&mut p.ct, 8).unwrap();
         feed_uni_ok(&mut p.s, &mut p.st, 2, &uni_bytes(&p.ct.uni, 2)[ctrl_before..], false).unwrap();
@@ -1474,7 +1474,7 @@ mod security_dos_and_uni_isolation {
     }
 
     #[test]
-    fn p1_42df55d3_wt_early_stream_reset_cycles_no_unbounded_leak() {
+    fn wt_early_stream_reset_cycles_no_unbounded_leak() {
         let cfg = wt_cfg(4).with_wt_enabled(true).with_wt_max_sessions(4).with_wt_max_buffered_streams(1);
         let mut p = DriverPair::new(cfg);
 
@@ -1927,17 +1927,17 @@ mod security_dos_and_uni_isolation {
     }
 
     #[test]
-    fn wave99_wt_datagram_rfc_security_bounds() {
+    fn wt_datagram_rfc_security_bounds() {
         // 1. RFC 9220 Extended CONNECT must be explicitly negotiated before accepting WebTransport CONNECT.
-        let mut srv_no_ext = srv_cfg(H3Config::new().with_enable_webtransport(true).with_wt_enabled(true));
+        let mut srv_no_ext = srv_cfg(crate::common::h3_cfg().with_enable_webtransport(true).with_wt_enabled(true));
         let wt_req_wire = mk_hdrs(&webtransport_request_headers(b"wt.example", b"/s"));
         assert_eq!(srv_no_ext.feed_request_frame(0, &wt_req_wire, false), Err(H3Error::InvalidPseudoHeader));
-        let mut cli_no_ext = cli_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true));
+        let mut cli_no_ext = cli_cfg(crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_webtransport(true));
         cli_no_ext.feed_control_frame(&mk_settings(&[setting(H3SettingId::EnableWebTransport, 1), setting(H3SettingId::WebTransportMaxSessions, 4)])).unwrap();
         assert_eq!(cli_no_ext.encode_headers(0, &webtransport_request_headers(b"wt.example", b"/s"), &mut Vec::new(), None), Err(H3Error::InvalidPseudoHeader));
 
         // 2. RFC 9297 H3 Datagram requires negotiated SETTINGS; datagrams for inactive/closed streams are silently dropped per RFC 9297 §2.1.
-        let mut srv_dg = srv_cfg(H3Config::new().with_enable_h3_datagram(true));
+        let mut srv_dg = srv_cfg(crate::common::h3_cfg().with_enable_h3_datagram(true));
         let mut dg0 = Vec::new();
         encode_h3_datagram(0, b"hello", &mut dg0).unwrap();
         assert_eq!(srv_dg.feed_datagram(&dg0), Err(H3Error::SettingsError));
@@ -1977,10 +1977,10 @@ mod security_dos_and_uni_isolation {
 
         // 5. Early stream buffering restricted to WT-eligible sessions with per-session caps and non-WT rejection.
         let wt_rej = H3ErrorCode::Unknown(WT_BUFFERED_STREAM_REJECTED);
-        let (mut no_wt_drv, mut no_wt_tr) = drv_tr(srv_cfg(H3Config::new()));
+        let (mut no_wt_drv, mut no_wt_tr) = drv_tr(srv_cfg(crate::common::h3_cfg()));
         assert_eq!(feed_uni_ok(&mut no_wt_drv, &mut no_wt_tr, 6, &super::mk_wt_uni(0, b"nope"), false), Err(H3Error::StreamCreationError));
         assert_eq!(no_wt_drv.buffered_webtransport_stream_count(), 0);
-        let (mut no_ext_drv, mut no_ext_tr) = drv_tr(srv_cfg(H3Config::new().with_enable_webtransport(true)));
+        let (mut no_ext_drv, mut no_ext_tr) = drv_tr(srv_cfg(crate::common::h3_cfg().with_enable_webtransport(true)));
         feed_uni_ok(&mut no_ext_drv, &mut no_ext_tr, 6, &super::mk_wt_uni(0, b"nope"), false).unwrap();
         assert_eq!(no_ext_drv.buffered_webtransport_stream_count(), 0);
         assert!(no_ext_tr.stopped.contains(&(6, wt_rej)));
@@ -2045,7 +2045,7 @@ mod security_dos_and_uni_isolation {
         assert_eq!(srv.feed_request_frame(4, &dup_origin_wt, false), Err(H3Error::InvalidHeaderValue));
 
         // 2. Disabled WebTransport must NOT fall through to a capsule stream when :protocol=webtransport.
-        let mut srv_no_wt = srv_cfg(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(false));
+        let mut srv_no_wt = srv_cfg(crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_webtransport(false));
         let wt_req = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", PROTOCOL_WEBTRANSPORT), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/session"), (b"capsule-protocol", b"?1")]);
         srv_no_wt.feed_request_frame(0, &wt_req, false).unwrap();
         assert!(!srv_no_wt.is_webtransport_session(0));

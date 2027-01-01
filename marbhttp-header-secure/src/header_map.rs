@@ -177,7 +177,17 @@ fn insert_custom_key(custom: &mut KeyValTable<(u32, u32)>, name: &[u8], entries:
     }
     (slot, ex)
 }
-#[doc = "Mutable, alloc-backed HTTP header container with O(1) [`KnownHeader`] slot indexing and DoS-resistant custom-key hashing.\n\nPreserves original header name casing and insertion order while performing ASCII case-insensitive key matching. All mutations validate names (`tchar`) and values (`value_control_free`) before modifying the map. Entries marked sensitive are redacted as `\"Sensitive\"` in [`core::fmt::Debug`] output.\n\n# `no_std` Seeding\n\nUnder `std`, custom-header hashing is seeded automatically from `std::collections::hash_map::RandomState`. In `no_std` builds without ASLR handling untrusted input, construct the map with [`HeaderMap::with_seed`] using a CSPRNG-derived seed to prevent hash-flooding DoS."]
+/// Mutable, alloc-backed HTTP header container with O(1) [`KnownHeader`] slot indexing and DoS-resistant custom-key hashing.
+///
+/// Preserves original header name casing and insertion order while performing ASCII case-insensitive key matching.
+/// All mutations validate names (`tchar`) and values (`value_control_free`) before modifying the map.
+/// Entries marked sensitive are redacted as `"Sensitive"` in [`core::fmt::Debug`] output.
+///
+/// # `no_std` Seeding
+///
+/// Under `std`, custom-header hashing is seeded automatically from `std::collections::hash_map::RandomState`.
+/// In `no_std` builds without ASLR handling untrusted input, construct the map with [`HeaderMap::with_seed`]
+/// using a CSPRNG-derived seed to prevent hash-flooding DoS.
 #[derive(Clone)]
 pub struct HeaderMap {
     buf: Vec<u8>,

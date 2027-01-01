@@ -4,13 +4,13 @@ use marbhttp_header::{
     cond::{parse_etag, CacheControl, Vary},
     media::{parse_accept, parse_accept_encoding, parse_accept_language, parse_content_encoding, parse_media_type, Accept, AcceptEncoding, AcceptLanguage, OfferedLanguages, OfferedMedia},
     uri::{parse_authority_bytes, parse_target_bytes, HostKind, TargetForm},
-    ByteSink, SinkOverflow,
+    SinkOverflow,
 };
 use marbhttp_header_secure::{
     classify_known_header,
     cookie::{CookieError, SameSite, SetCookie},
     uri::_split_digit_end_port,
-    KnownHeader, SliceSink,
+    KnownHeader,
 };
 
 #[test]
@@ -91,14 +91,15 @@ fn cache_control_canonical_order_and_vary_staging() {
         .with_has_max_stale(true);
     (cc.max_stale, cc.max_age, cc.s_maxage, cc.min_fresh, cc.stale_while_revalidate, cc.stale_if_error) = (Some(u32::MAX), Some(u32::MAX), Some(u32::MAX), Some(u32::MAX), Some(u32::MAX), Some(u32::MAX));
     let expected = b"public, private, no-cache, no-store, no-transform, only-if-cached, must-revalidate, proxy-revalidate, immutable, must-understand, max-stale=4294967295, max-age=4294967295, s-maxage=4294967295, min-fresh=4294967295, stale-while-revalidate=4294967295, stale-if-error=4294967295";
-    let (mut buf, mut ebuf) = ([0u8; 320], [0u8; 320]);
-    let (n, en) = (cc.format_into(&mut buf).unwrap(), cc.encode(&mut SliceSink::new(&mut ebuf)).unwrap());
-    assert_eq!((&buf[..n], &ebuf[..en]), (expected.as_slice(), expected.as_slice()));
+    let mut buf = [0u8; 320];
+    let n = cc.format_into(&mut buf).unwrap();
+    let eout = crate::common::enc_ok::<320, _>(|s| cc.encode(s));
+    assert_eq!((&buf[..n], eout.as_slice()), (expected.as_slice(), expected.as_slice()));
     assert!(cc.format_into(&mut buf[..10]).is_none());
 
     let bn = CacheControl::default().with_has_max_stale(true).format_into(&mut buf).unwrap();
-    let vn = Vary::parse(b"Accept-Encoding,  Origin ,User-Agent").unwrap().encode(&mut SliceSink::new(&mut ebuf)).unwrap();
-    assert_eq!((&buf[..bn], &ebuf[..vn]), (b"max-stale".as_slice(), b"Accept-Encoding, Origin, User-Agent".as_slice()));
+    let vout = crate::common::enc_ok::<320, _>(|s| Vary::parse(b"Accept-Encoding,  Origin ,User-Agent").unwrap().encode(s));
+    assert_eq!((&buf[..bn], vout.as_slice()), (b"max-stale".as_slice(), b"Accept-Encoding, Origin, User-Agent".as_slice()));
 
     #[cfg(feature = "alloc")]
     {
@@ -109,8 +110,7 @@ fn cache_control_canonical_order_and_vary_staging() {
     }
     #[cfg(not(feature = "alloc"))]
     {
-        let cn = parse_content_encoding(b"gzip,  br").unwrap().encode(&mut SliceSink::new(&mut buf)).unwrap();
-        assert_eq!(&buf[..cn], b"gzip, br");
+        assert_eq!(crate::common::enc_ok::<320, _>(|s| parse_content_encoding(b"gzip,  br").unwrap().encode(s)), b"gzip, br");
     }
 }
 
@@ -124,22 +124,19 @@ fn set_cookie_staging_and_oversized_fallback() {
         .with_http_only(true)
         .with_same_site(SameSite::Lax)
         .with_partitioned(true);
-    let mut sbuf = [0u8; 256];
-    let n1 = sc.write_to(&mut SliceSink::new(&mut sbuf)).unwrap();
-    assert_eq!(&sbuf[..n1], b"__Host-sid=abc123; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax; Partitioned");
+    let s1 = crate::common::enc_ok::<256, _>(|s| sc.write_to(s));
+    assert_eq!(s1, b"__Host-sid=abc123; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax; Partitioned");
 
     let big_sc = SetCookie::new(b"big", &[b'x'; 600]).with_secure(true).with_same_site(SameSite::Strict);
-    let mut big_buf = [0u8; 700];
-    let bn = big_sc.write_to(&mut SliceSink::new(&mut big_buf)).unwrap();
-    assert!(big_buf[..bn].starts_with(b"big=xxx") && big_buf[..bn].ends_with(b"; Secure; SameSite=Strict"));
-    let mut tiny = [0u8; 64];
-    let mut tiny_sink = SliceSink::new(&mut tiny);
-    assert_eq!((big_sc.write_to(&mut tiny_sink), tiny_sink.len()), (Err(CookieError::Overflow), 0));
+    let big_out = crate::common::enc_ok::<700, _>(|s| big_sc.write_to(s));
+    assert!(big_out.starts_with(b"big=xxx") && big_out.ends_with(b"; Secure; SameSite=Strict"));
+    let (res, tiny_out) = crate::common::with_sink::<64, _>(|s| big_sc.write_to(s));
+    assert_eq!((res, tiny_out.len()), (Err(CookieError::Overflow), 0));
 
     #[cfg(feature = "alloc")]
     {
         let mut vbuf = Vec::new();
-        assert_eq!((sc.write_to(&mut vbuf).unwrap(), &sbuf[..n1]), (n1, vbuf.as_slice()));
+        assert_eq!((sc.write_to(&mut vbuf).unwrap(), s1.as_slice()), (s1.len(), vbuf.as_slice()));
     }
 }
 

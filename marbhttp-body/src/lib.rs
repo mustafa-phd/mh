@@ -1559,8 +1559,16 @@ doc_struct_enum!(#[doc = "Outcome of a bounded [`BodyDecoder::drain`] call."] #[
     LimitExceeded => "Drain budget was exhausted (or body is close-delimited / errored) before completion; close the connection." { consumed: usize => "Total input wire bytes consumed from `buf` before stopping.", }
 });
 doc_struct_enum!(#[doc = "One step from [`InPlaceChunkedDecoder::step`]."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum InPlaceStep {
-    Incomplete => "Need more input bytes; decoded payload is compacted into `&buf[..written]`." { written: usize => "Decoded payload bytes compacted at the start of the buffer.", consumed: usize => "Input wire bytes consumed from the start of the buffer.", }
-    End => "Body finished; payload is in `&buf[..written]` and raw trailers in `&buf[trailers_start..trailers_end]`." { written: usize => "Decoded payload bytes compacted at the start of the buffer.", consumed: usize => "Total input wire bytes consumed from the buffer.", trailers_start: usize => "Start byte offset of raw trailers in the buffer.", trailers_end: usize => "End byte offset of raw trailers in the buffer.", }
+    Incomplete => "Need more input bytes; decoded payload is compacted into `&buf[..written]`." {
+        written: usize => "Decoded payload bytes compacted at the start of the buffer.",
+        consumed: usize => "Input wire bytes consumed from the start of the buffer.",
+    }
+    End => "Body finished; payload is in `&buf[..written]` and raw trailers in `&buf[trailers_start..trailers_end]`." {
+        written: usize => "Decoded payload bytes compacted at the start of the buffer.",
+        consumed: usize => "Total input wire bytes consumed from the buffer.",
+        trailers_start: usize => "Start byte offset of raw trailers in the buffer.",
+        trailers_end: usize => "End byte offset of raw trailers in the buffer.",
+    }
 });
 #[doc = "Result of buffered chunked decoding with `consumed` bytes and raw `trailers` slice."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

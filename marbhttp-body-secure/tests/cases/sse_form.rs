@@ -1,12 +1,8 @@
-use crate::form_driver;
-use crate::hash_util;
-use crate::test_sink;
-
-use hash_util::assert_hash_eq;
+use crate::common::assert_hash_eq;
+use crate::common::TestSink;
 use marbhttp_body_secure::form::{FormError, FormStep, SecureFormConfig, SecureFormDecoder, SecureFormEncoder};
 use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseError, SseEvent, SseStep};
 use marbhttp_body_secure::SliceSink;
-use test_sink::TestSink;
 
 #[test]
 fn secure_form_decoder_encoder_policy_precedence_and_packing() {
@@ -26,7 +22,7 @@ fn secure_form_decoder_encoder_policy_precedence_and_packing() {
     assert_eq!((enc.field(b"extra", b"1", &mut sink), sink.as_slice()), (Err(FormError::TooManyFields), b"user=alice+bob&role=admin".as_slice()));
     let mut dec2 = SecureFormDecoder::new(SecureFormConfig::new());
     assert_eq!(dec2.field_count(), 0);
-    let pairs = form_driver::drive_form_chunked(&mut dec2, sink.as_slice(), usize::MAX).unwrap();
+    let pairs = crate::common::drive_form_chunked(&mut dec2, sink.as_slice(), usize::MAX).unwrap();
     assert_eq!((pairs, dec2.field_count()), (vec![(b"user".to_vec(), b"alice bob".to_vec()), (b"role".to_vec(), b"admin".to_vec())], 2));
     dec2.reset();
     assert_eq!(dec2.field_count(), 0);

@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+use crate::common::{enc_with, with_sink};
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
     cookie::{CookieError, CookieJar, CookieJarLimits, HttpDate, SameSite, SetCookie},
@@ -207,11 +208,8 @@ fn cookie_jar_stack_and_heap_spill_sorting_parity() {
         for pair in matched.windows(2) {
             assert!(pair[0].path.len() > pair[1].path.len() || (pair[0].path.len() == pair[1].path.len() && pair[0].creation_seq < pair[1].creation_seq));
         }
-        let mut buf = [0u8; 2048];
-        let mut sink = SliceSink::new(&mut buf);
-        let n = jar.write_cookie_header(b"many.example.com", b"/a/b/c", true, NOW, &mut sink).unwrap();
         let expected: Vec<u8> = matched.iter().map(|c| [c.name, b"=", c.value].concat()).collect::<Vec<_>>().join(&b"; "[..]);
-        assert_eq!(&sink.as_slice()[..n], expected.as_slice());
+        assert_eq!(enc_with(2048, |s| jar.write_cookie_header(b"many.example.com", b"/a/b/c", true, NOW, s)), expected);
     }
 }
 
@@ -267,12 +265,7 @@ fn cookie_jar_rfc6265bis_samesite_request_context_filtering() {
         assert!(jar.store_raw_in_context(raw, b"api.example.com", b"/", true, NOW, CookieRequestContext::SAME_SITE).unwrap());
     }
 
-    let hdr_ctx = |ctx: CookieRequestContext<'_>| -> Vec<u8> {
-        let mut buf = [0u8; 256];
-        let mut sink = SliceSink::new(&mut buf);
-        let n = jar.write_cookie_header_in_context(b"api.example.com", b"/v1", true, NOW, ctx, &mut sink).unwrap();
-        sink.as_slice()[..n].to_vec()
-    };
+    let hdr_ctx = |ctx: CookieRequestContext<'_>| enc_with(256, |s| jar.write_cookie_header_in_context(b"api.example.com", b"/v1", true, NOW, ctx, s));
 
     // Same-site HTTP request gets all 5 cookies in creation order.
     assert_eq!(hdr_ctx(CookieRequestContext::SAME_SITE), b"strict=1; lax=2; def=3; none_sec=4; http_only=5");
@@ -283,9 +276,7 @@ fn cookie_jar_rfc6265bis_samesite_request_context_filtering() {
     // Cross-site subresource emits ONLY SameSite=None; Secure cookies.
     assert_eq!(hdr_ctx(CookieRequestContext::CROSS_SITE_SUBRESOURCE), b"none_sec=4; http_only=5");
     // Cross-site subresource over insecure HTTP omits even SameSite=None; Secure.
-    let mut empty_buf = [0u8; 64];
-    let mut empty_sink = SliceSink::new(&mut empty_buf);
-    assert_eq!(jar.write_cookie_header_in_context(b"api.example.com", b"/v1", false, NOW, CookieRequestContext::CROSS_SITE_SUBRESOURCE, &mut empty_sink), Ok(0));
+    assert_eq!(with_sink::<64, _>(|s| jar.write_cookie_header_in_context(b"api.example.com", b"/v1", false, NOW, CookieRequestContext::CROSS_SITE_SUBRESOURCE, s)).0, Ok(0));
 }
 
 #[test]
