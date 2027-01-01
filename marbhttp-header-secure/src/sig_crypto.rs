@@ -774,8 +774,8 @@ const fn build_base_window_16() -> [NielsPoint; 16] {
     }
     out
 }
-static BASE_TABLE: [[NielsPoint; 8]; 16] = build_base_table();
-static BASE_WINDOW_16: [NielsPoint; 16] = build_base_window_16();
+static BASE_TABLE: crate::Aligned64<[[NielsPoint; 8]; 16]> = crate::Aligned64(build_base_table());
+static BASE_WINDOW_16: crate::Aligned64<[NielsPoint; 16]> = crate::Aligned64(build_base_window_16());
 impl Point {
     const IDENTITY: Self = Self { x: Fe::ZERO, y: Fe::ONE, z: Fe::ONE, t: Fe::ZERO };
     /// Standard Ed25519 base point `B` (RFC 8032 §5.1).

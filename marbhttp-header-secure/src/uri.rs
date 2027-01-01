@@ -209,7 +209,7 @@ fn parse_bracketed_ipv6_slow(v: &[u8], start: usize) -> Option<usize> {
     let rel = v[s_off..slow_end].iter().position(|&b| b == b']')?;
     is_bare_ipv6(&v[s_off..s_off + rel]).then_some(s_off + rel)
 }
-#[inline(always)]
+#[inline]
 fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> {
     let s_off = start + 1;
     let max_end = v.len().min(s_off + 40);
@@ -644,7 +644,7 @@ fn find_q_word(w: u64, off: usize) -> Option<usize> {
     let m = _swar::word_has_mask(w, b'?');
     (m != 0).then(|| off + ((m.trailing_zeros() >> 3) as usize))
 }
-#[inline(always)]
+#[inline]
 fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
     let len = s.len();
     let q = if len >= 16 {
