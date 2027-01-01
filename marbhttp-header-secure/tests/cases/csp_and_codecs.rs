@@ -1,4 +1,4 @@
-use crate::common::enc_with;
+use crate::common::{assert_enc_err, enc_with, with_sink};
 use marbhttp_header_secure::{
     altsvc::{encode_entries, AltSvc, AltSvcEntry, AltSvcError},
     csp::{encode_default_policy, ContentSecurityPolicy, ContentSecurityPolicyReportOnly, CspBuilder, CspDirective, CspError, CspHashAlgorithm, CspKeyword, CspSource},
@@ -112,9 +112,7 @@ fn csp_builder_injection_guards_and_atomicity() {
     assert_eq!(sink.len(), before);
 
     // Overflow atomicity & default helmet-compatible strict policy
-    let mut tiny = [0u8; 8];
-    let mut tsink = SliceSink::new(&mut tiny);
-    assert_eq!((encode_default_policy(&mut tsink), tsink.len()), (Err(CspError::Overflow), 0));
+    assert_enc_err(8, CspError::Overflow, |s| encode_default_policy(s));
 
     let def_wire = enc_with(320, |s| encode_default_policy(s));
     let def_csp = ContentSecurityPolicy::parse(&def_wire).unwrap();
@@ -144,9 +142,7 @@ fn altsvc_rfc7838_parse_encode_and_typed_header() {
     assert_eq!(reparsed.as_bytes(), wire.as_slice());
     assert_eq!(reparsed.iter().count(), 2);
 
-    let mut tiny = [0u8; 6];
-    let mut tsink = SliceSink::new(&mut tiny);
-    assert_eq!((encode_entries(&entries, &mut tsink), tsink.len()), (Err(AltSvcError::Overflow), 0));
+    assert_enc_err(6, AltSvcError::Overflow, |s| encode_entries(&entries, s));
 
     for (raw, err) in [
         (b"".as_slice(), AltSvcError::Empty),
@@ -307,15 +303,7 @@ fn codec_correctness_regressions_and_origin_api_harmony() {
     assert_eq!(rolled_back.append_header(b"congo=2, vendor=3, rojo=dup"), Err(TraceContextError::DuplicateKey));
     assert_eq!(rolled_back, clean);
     #[cfg(feature = "std")]
-    {
-        use core::hash::{Hash, Hasher};
-        let hash_of = |ts: &Tracestate<'_>| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            ts.hash(&mut h);
-            h.finish()
-        };
-        assert_eq!(hash_of(&rolled_back), hash_of(&clean));
-    }
+    assert_eq!(crate::common::hash_of(&rolled_back), crate::common::hash_of(&clean));
 
     // 3. Traceparent::parse rejects trailing '-' and CTL bytes on future versions (version > 0x00).
     for (bad, err) in [
@@ -330,16 +318,12 @@ fn codec_correctness_regressions_and_origin_api_harmony() {
     }
 
     // 4. AltSvcEntry::encode rejects hosts containing ':port' or trailing ':'.
-    let mut buf = [0u8; 128];
     for bad_host in [b"example.com:8443".as_slice(), b"example.com:", b"[::1]:8443", b"[::1]:", b"127.0.0.1:443"] {
-        let mut sink = SliceSink::new(&mut buf);
-        assert_eq!(AltSvcEntry::new(b"h3", Some(bad_host), 443).encode(&mut sink), Err(AltSvcError::InvalidAuthority));
-        assert_eq!(sink.len(), 0);
+        assert_enc_err(128, AltSvcError::InvalidAuthority, |s| AltSvcEntry::new(b"h3", Some(bad_host), 443).encode(s));
     }
     for ok_host in [b"cdn.example.com".as_slice(), b"[::1]", b"127.0.0.1"] {
-        let mut sink = SliceSink::new(&mut buf);
-        let n = AltSvcEntry::new(b"h3", Some(ok_host), 443).encode(&mut sink).unwrap();
-        let parsed = AltSvc::parse(&sink.as_slice()[..n]).unwrap();
+        let wire = enc_with(128, |s| AltSvcEntry::new(b"h3", Some(ok_host), 443).encode(s));
+        let parsed = AltSvc::parse(&wire).unwrap();
         let entry = parsed.iter().next().unwrap();
         assert_eq!((entry.host, entry.port), (Some(ok_host), 443));
     }
@@ -361,15 +345,15 @@ fn codec_correctness_regressions_and_origin_api_harmony() {
     assert_eq!(multi_csp.policies().count(), 2);
 
     // 6. origin::OriginEncodeError Display/Error/Hash & generic encode_payload_into u16 length check.
-    let mut out = [0u8; 64];
-    let mut osink = SliceSink::new(&mut out);
     let origins: &[&[u8]] = &[b"https://a.example", b"https://b.example"];
     let expected_len = payload_len(origins).unwrap();
-    assert_eq!(encode_payload_into(origins, &mut osink), Ok(expected_len));
-    assert_eq!(&osink.as_slice()[..2], &17u16.to_be_bytes());
-    assert_eq!(&osink.as_slice()[2..19], b"https://a.example");
+    let (res, obytes) = with_sink::<64, _>(|s| encode_payload_into(origins, s));
+    assert_eq!(res, Ok(expected_len));
+    assert_eq!(&obytes[..2], &17u16.to_be_bytes());
+    assert_eq!(&obytes[2..19], b"https://a.example");
 
     let oversized = vec![b'a'; usize::from(u16::MAX) + 1];
+    let mut out = [0u8; 64];
     let mut rollback_sink = SliceSink::new(&mut out);
     rollback_sink.try_extend_from_slice(b"keep").unwrap();
     assert_eq!(encode_payload_into(&[b"https://ok.example".as_slice(), oversized.as_slice()], &mut rollback_sink), Err(OriginEncodeError::OriginTooLong));

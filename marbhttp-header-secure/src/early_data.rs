@@ -97,13 +97,14 @@ pub fn has_early_data_header<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'
     }
     false
 }
-/// Returns `true` if `method` is an RFC 9110 §9.2.1 safe HTTP method (`GET`, `HEAD`, `OPTIONS`, `TRACE`).
+/// Returns `true` if `method` is a safe HTTP method per RFC 9110 §9.2.1 (`GET`, `HEAD`, `OPTIONS`,
+/// `TRACE`) or `draft-ietf-httpbis-safe-method-w-body` (`QUERY`).
 #[inline(always)]
 pub const fn is_safe_method(method: &[u8]) -> bool {
-    matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE")
+    matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE" | b"QUERY")
 }
-/// Returns `true` if `method` is an RFC 9110 §9.2.2 idempotent HTTP method
-/// (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`).
+/// Returns `true` if `method` is an idempotent HTTP method per RFC 9110 §9.2.2
+/// (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `QUERY`, `PUT`, `DELETE`).
 #[inline(always)]
 pub const fn is_idempotent_method(method: &[u8]) -> bool {
     is_safe_method(method) || matches!(method, b"PUT" | b"DELETE")

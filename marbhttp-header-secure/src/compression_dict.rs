@@ -273,3 +273,169 @@ crate::typed::impl_typed_headers! {
     AvailableDictionary<'a> => (TypedHeaderName::Custom(b"available-dictionary"), CompressionDictError, CompressionDictError, Self::parse, Self::encode);
     DictionaryId<'a> => (TypedHeaderName::Custom(b"dictionary-id"), CompressionDictError, CompressionDictError, Self::parse, Self::encode);
 }
+
+/// Default maximum `match` URL pattern length accepted by [`DictionaryMatchPolicy`].
+pub const DEFAULT_MAX_PATTERN_LEN: usize = 2048;
+
+/// RFC 9842 §2.1 / §4.1 Compression Dictionary matching policy.
+///
+/// Evaluates whether a stored dictionary described by [`UseAsDictionary`] is eligible for a
+/// request target under same-origin enforcement, `type=raw` filtering, `match-dest` Fetch
+/// destination matching, and bounded wildcard URL pattern matching (`*`).
+///
+/// ```
+/// use marbhttp_header_secure::compression_dict::{DictionaryMatchPolicy, UseAsDictionary};
+///
+/// let uad = UseAsDictionary::parse(b"match=\"/app/*.js\", match-dest=(\"script\"), type=raw").unwrap();
+/// let policy = DictionaryMatchPolicy::new();
+/// assert!(policy.matches_request(
+///     &uad,
+///     b"https://example.com/dict.bin",
+///     b"https://example.com/app/bundle.js",
+///     Some(b"script"),
+/// ));
+/// assert!(!policy.matches_request(
+///     &uad,
+///     b"https://example.com/dict.bin",
+///     b"https://other.example/app/bundle.js",
+///     Some(b"script"),
+/// ));
+/// assert!(!policy.matches_request(
+///     &uad,
+///     b"https://example.com/dict.bin",
+///     b"https://example.com/app/bundle.js",
+///     Some(b"style"),
+/// ));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DictionaryMatchPolicy {
+    /// Require the dictionary URI and request URI to share the same origin (RFC 9842 §2.1.1).
+    pub require_same_origin: bool,
+    /// Require `type` to be omitted or `raw` (RFC 9842 §2.1.4).
+    pub require_raw_type: bool,
+    /// Maximum `match` pattern length accepted before failing closed.
+    pub max_pattern_len: usize,
+}
+
+crate::impl_default!(DictionaryMatchPolicy => Self::new());
+
+impl DictionaryMatchPolicy {
+    /// Creates a strict RFC 9842 [`DictionaryMatchPolicy`] (same-origin, `raw` type only).
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self { require_same_origin: true, require_raw_type: true, max_pattern_len: DEFAULT_MAX_PATTERN_LEN }
+    }
+
+    crate::const_setters! {
+        /// Configures whether same-origin enforcement is required.
+        with_require_same_origin(require: bool) => require_same_origin = require,
+        /// Configures whether only `type=raw` (or omitted `type`) dictionaries are accepted.
+        with_require_raw_type(require: bool) => require_raw_type = require,
+        /// Configures the maximum accepted `match` URL pattern length.
+        with_max_pattern_len(max_len: usize) => max_pattern_len = max_len,
+    }
+
+    /// Returns `true` if `dict`'s `type` member is permitted by this policy.
+    #[inline(always)]
+    pub fn is_supported_type(&self, dict: &UseAsDictionary<'_>) -> bool {
+        !self.require_raw_type || matches!(dict.dict_type, None | Some(b"raw"))
+    }
+
+    /// Returns `true` if `request_dest` satisfies `dict`'s `match-dest` filter (RFC 9842 §2.1.2).
+    ///
+    /// An omitted or empty `match-dest` matches every destination.
+    #[inline]
+    pub fn matches_dest(&self, dict: &UseAsDictionary<'_>, request_dest: Option<&[u8]>) -> bool {
+        let mut iter = dict.match_dest_iter();
+        let Some(first) = iter.next() else {
+            return true;
+        };
+        let Some(dest) = request_dest else {
+            return false;
+        };
+        first == dest || iter.any(|d| d == dest)
+    }
+
+    /// Matches `target` against `pattern` supporting `*` wildcards in bounded time and O(1) space.
+    #[inline]
+    pub fn matches_url_pattern(&self, pattern: &[u8], target: &[u8]) -> bool {
+        if pattern.is_empty() || pattern.len() > self.max_pattern_len {
+            return false;
+        }
+        wildcard_match_bounded(pattern, target)
+    }
+
+    /// Evaluates whether `dict` (served from `dict_uri`) matches `request_uri` and `request_dest`.
+    pub fn matches_request(&self, dict: &UseAsDictionary<'_>, dict_uri: &[u8], request_uri: &[u8], request_dest: Option<&[u8]>) -> bool {
+        if !self.is_supported_type(dict) || !self.matches_dest(dict, request_dest) {
+            return false;
+        }
+        if self.require_same_origin && crate::redirect::same_origin(dict_uri, request_uri) != Ok(true) {
+            return false;
+        }
+        let req_no_frag = strip_fragment(request_uri);
+        let target = if has_scheme_prefix(dict.match_pattern) { req_no_frag } else { extract_path_and_query(req_no_frag) };
+        self.matches_url_pattern(dict.match_pattern, target)
+    }
+}
+
+#[inline]
+fn strip_fragment(uri: &[u8]) -> &[u8] {
+    &uri[..crate::find_byte_from(uri, 0, b'#')]
+}
+
+#[inline]
+fn has_scheme_prefix(s: &[u8]) -> bool {
+    let colon = crate::find_byte_from(s, 0, b':');
+    colon > 0 && s.get(colon..colon + 3) == Some(b"://")
+}
+
+#[inline]
+fn extract_path_and_query(uri: &[u8]) -> &[u8] {
+    let colon = crate::find_byte_from(uri, 0, b':');
+    if colon > 0 && uri.get(colon..colon + 3) == Some(b"://") {
+        let rest = &uri[colon + 3..];
+        let sl = crate::find_byte_from(rest, 0, b'/');
+        let q = crate::find_byte_from(rest, 0, b'?');
+        let start = sl.min(q);
+        if start < rest.len() {
+            &rest[start..]
+        } else {
+            b"/"
+        }
+    } else {
+        uri
+    }
+}
+
+fn wildcard_match_bounded(pattern: &[u8], text: &[u8]) -> bool {
+    let max_steps = pattern.len().saturating_add(text.len()).saturating_mul(4).max(64);
+    let (mut pi, mut ti, mut steps) = (0usize, 0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+    while ti < text.len() {
+        steps += 1;
+        if steps > max_steps {
+            return false;
+        }
+        if pi < pattern.len() && pattern[pi] == b'*' {
+            while pi < pattern.len() && pattern[pi] == b'*' {
+                pi += 1;
+            }
+            star_p = Some(pi);
+            star_t = ti;
+        } else if pi < pattern.len() && pattern[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_p {
+            star_t += 1;
+            ti = star_t;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}

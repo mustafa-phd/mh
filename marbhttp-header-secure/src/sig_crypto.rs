@@ -180,17 +180,25 @@ macro_rules! def_sha2_hmac {
             #[doc = concat!("Internal compression block size in bytes (`", stringify!($blk), "`).")]
             pub const BLOCK_LEN: usize = $blk;
             const INIT: [$word; 8] = [$($iv),+];
+            #[inline(always)]
+            const fn from_iv(iv: [$word; 8]) -> Self {
+                Self { state: iv, block: [0u8; $blk], block_len: 0, total_bytes: 0 }
+            }
             #[doc = concat!("Creates a new ", $alg, " streaming hasher.")]
             #[inline(always)]
             pub const fn new() -> Self {
-                Self { state: Self::INIT, block: [0u8; $blk], block_len: 0, total_bytes: 0 }
+                Self::from_iv(Self::INIT)
+            }
+            #[inline(always)]
+            fn reset_with_iv(&mut self, iv: [$word; 8]) {
+                self.state = iv;
+                self.block_len = 0;
+                self.total_bytes = 0;
             }
             /// Resets the hasher state to its initial value for reuse.
             #[inline(always)]
             pub fn reset(&mut self) {
-                self.state = Self::INIT;
-                self.block_len = 0;
-                self.total_bytes = 0;
+                self.reset_with_iv(Self::INIT);
             }
             #[inline(always)]
             fn encode_state(state: &[$word; 8]) -> [u8; $dig] {
@@ -268,19 +276,20 @@ macro_rules! def_sha2_hmac {
             pub fn finalize(mut self) -> [u8; $dig] {
                 self.finalize_reset()
             }
-            #[doc = concat!("Finalizes the ", $alg, " computation, returns the ", stringify!($dig), "-byte digest, and resets the hasher for reuse.")]
-            pub fn finalize_reset(&mut self) -> [u8; $dig] {
+            fn finalize_state_reset(&mut self, iv: [$word; 8]) -> [$word; 8] {
                 let len_be = self.total_bytes.wrapping_mul(8).to_be_bytes();
                 let state = &mut self.state;
                 finalize_blocks::<$blk, $pad>(&mut self.block, &mut self.block_len, &len_be, |blk| Self::compress(state, blk));
-                let out = Self::encode_state(&self.state);
-                self.reset();
+                let out = self.state;
+                self.reset_with_iv(iv);
                 out
             }
-            #[doc = concat!("Computes the ", $alg, " digest of `data` in one shot.")]
-            #[inline]
-            pub fn digest(data: &[u8]) -> [u8; $dig] {
-                let mut state = Self::INIT;
+            #[doc = concat!("Finalizes the ", $alg, " computation, returns the ", stringify!($dig), "-byte digest, and resets the hasher for reuse.")]
+            pub fn finalize_reset(&mut self) -> [u8; $dig] {
+                Self::encode_state(&self.finalize_state_reset(Self::INIT))
+            }
+            fn digest_state_with_iv(iv: [$word; 8], data: &[u8]) -> [$word; 8] {
+                let mut state = iv;
                 let (chunks, rem) = data.as_chunks::<$blk>();
                 for chunk in chunks {
                     Self::compress(&mut state, chunk);
@@ -289,7 +298,12 @@ macro_rules! def_sha2_hmac {
                 block[..block_len].copy_from_slice(rem);
                 let len_be = (data.len() as $lty).wrapping_mul(8).to_be_bytes();
                 finalize_blocks::<$blk, $pad>(&mut block, &mut block_len, &len_be, |blk| Self::compress(&mut state, blk));
-                Self::encode_state(&state)
+                state
+            }
+            #[doc = concat!("Computes the ", $alg, " digest of `data` in one shot.")]
+            #[inline]
+            pub fn digest(data: &[u8]) -> [u8; $dig] {
+                Self::encode_state(&Self::digest_state_with_iv(Self::INIT, data))
             }
         }
         #[doc = $hmac_doc]
@@ -435,10 +449,7 @@ def_sha2_hmac! {
 /// Pure-safe, `no_std` FIPS 180-4 SHA-384 streaming hasher sharing [`Sha512`] compression and `SHA512_K`.
 #[derive(Clone, Debug)]
 pub struct Sha384 {
-    state: [u64; 8],
-    block: [u8; 128],
-    block_len: usize,
-    total_bytes: u128,
+    inner: Sha512,
 }
 crate::impl_default!(Sha384 => Self::new());
 impl Sha384 {
@@ -450,14 +461,12 @@ impl Sha384 {
     /// Creates a new SHA-384 streaming hasher.
     #[inline]
     pub const fn new() -> Self {
-        Self { state: Self::INIT, block: [0u8; 128], block_len: 0, total_bytes: 0 }
+        Self { inner: Sha512::from_iv(Self::INIT) }
     }
     /// Resets the hasher state to its initial value for reuse.
     #[inline]
     pub fn reset(&mut self) {
-        self.state = Self::INIT;
-        self.block_len = 0;
-        self.total_bytes = 0;
+        self.inner.reset_with_iv(Self::INIT);
     }
     #[inline]
     fn encode_state(state: &[u64; 8]) -> [u8; 48] {
@@ -468,13 +477,9 @@ impl Sha384 {
         out
     }
     /// Feeds `data` into the SHA-384 hasher.
+    #[inline]
     pub fn update(&mut self, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u128);
-        let state = &mut self.state;
-        update_blocks::<128>(&mut self.block, &mut self.block_len, data, |blk| Sha512::compress(state, blk));
+        self.inner.update(data);
     }
     /// Finalizes the SHA-384 computation and returns the 48-byte digest.
     #[inline]
@@ -482,27 +487,14 @@ impl Sha384 {
         self.finalize_reset()
     }
     /// Finalizes the SHA-384 computation, returns the 48-byte digest, and resets the hasher for reuse.
+    #[inline]
     pub fn finalize_reset(&mut self) -> [u8; 48] {
-        let len_be = self.total_bytes.wrapping_mul(8).to_be_bytes();
-        let state = &mut self.state;
-        finalize_blocks::<128, 112>(&mut self.block, &mut self.block_len, &len_be, |blk| Sha512::compress(state, blk));
-        let out = Self::encode_state(&self.state);
-        self.reset();
-        out
+        Self::encode_state(&self.inner.finalize_state_reset(Self::INIT))
     }
     /// Computes the SHA-384 digest of `data` in one shot.
     #[inline]
     pub fn digest(data: &[u8]) -> [u8; 48] {
-        let mut state = Self::INIT;
-        let (chunks, rem) = data.as_chunks::<128>();
-        for chunk in chunks {
-            Sha512::compress(&mut state, chunk);
-        }
-        let (mut block, mut block_len) = ([0u8; 128], rem.len());
-        block[..block_len].copy_from_slice(rem);
-        let len_be = (data.len() as u128).wrapping_mul(8).to_be_bytes();
-        finalize_blocks::<128, 112>(&mut block, &mut block_len, &len_be, |blk| Sha512::compress(&mut state, blk));
-        Self::encode_state(&state)
+        Self::encode_state(&Sha512::digest_state_with_iv(Self::INIT, data))
     }
 }
 

@@ -125,7 +125,7 @@ fn hpack_size_update_bomb_compaction_and_frames() {
 fn conn_continuation_rapid_reset_and_body_limits() {
     let mut enc = HpackEncoder::default();
     let blk = encode_req(&mut enc, &get4(b"ex.com", b"/a/b/c/d/e/f/g"));
-    let ((p1, p2), mut conn) = (blk.split_at(blk.len() / 2), H2Connection::new(H2Config::new().with_max_continuation_frames(2).with_max_rst_stream_per_conn(2)));
+    let ((p1, p2), mut conn) = (blk.split_at(blk.len() / 2), common::srv_cfg(common::h2_cfg().with_max_continuation_frames(2).with_max_rst_stream_per_conn(2)));
     assert_eq!((conn.feed_frame(&hdr_f(1, true, false, p1)).unwrap().0, conn.feed_frame(&ping_f(false, [0; 8]))), (H2Event::ContinuationPending { stream_id: 1 }, Err(H2Error::ContinuationRequired)));
     let f2 = cont_f(1, true, p2);
     assert!(matches!(conn.feed_frame(&f2).unwrap().0, H2Event::RequestHeaders { stream_id: 1, end_stream: true, .. }) && conn.feed_frame(&f2) == Err(H2Error::UnexpectedContinuation));
@@ -160,7 +160,7 @@ fn conn_continuation_rapid_reset_and_body_limits() {
     mc.feed_frame(&data_f(1, true, b"")).unwrap();
     mc.feed_frame(&rst_f(3)).unwrap();
     assert_eq!((mc.stream_state(1), mc.stream_state(3), mc.stream_state(5), mc.active_stream_count()), (StreamState::Closed, StreamState::Closed, StreamState::Open, 1));
-    let (mut benc, mut bc) = (HpackEncoder::default(), H2Connection::new(H2Config::new().with_max_body(1024)));
+    let (mut benc, mut bc) = (HpackEncoder::default(), common::srv_cfg(common::h2_cfg().with_max_body(1024)));
     let cl_blk = encode_req(&mut benc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/upload"), (b"content-length", b"5")]);
     bc.feed_frame(&hdr_f(1, false, true, &cl_blk)).unwrap();
     assert_eq!(bc.feed_frame(&data_f(1, true, b"hi")), Err(H2Error::ContentLengthMismatch));
@@ -172,7 +172,7 @@ fn conn_continuation_rapid_reset_and_body_limits() {
         (H2Event::Data { stream_id: 7, data: b"hel", end_stream: false }, H2Event::Data { stream_id: 7, data: b"lo", end_stream: false })
     );
     assert_eq!((bc.feed_frame(&hdr_f(7, true, true, &encode_req(&mut benc, &[(b"x-digest", b"sha256=ok")]))).unwrap().0, bc.stream_state(7)), (H2Event::Trailers { stream_id: 7 }, StreamState::HalfClosedRemote));
-    let (mut small, mut senc) = (H2Connection::new(H2Config::new().with_max_body(4)), HpackEncoder::default());
+    let (mut small, mut senc) = (common::srv_cfg(common::h2_cfg().with_max_body(4)), HpackEncoder::default());
     assert_eq!(small.feed_frame(&hdr_f(1, false, true, &encode_req(&mut senc, &post5(b"ex.com", b"/upload", b"content-length", b"5")))), Err(H2Error::BodyTooLarge));
     small.feed_frame(&hdr_f(3, false, true, &encode_req(&mut senc, &post4(b"ex.com", b"/upload")))).unwrap();
     assert_eq!(small.feed_frame(&data_f(3, true, b"12345")), Err(H2Error::BodyTooLarge));
@@ -243,7 +243,7 @@ fn h2c_cleartext_detection_and_settings_decoding() {
 #[test]
 fn h2c_upgrade_lifecycle_and_invalid_request_rejection() {
     let upg = upg_req("GET", "/v1/items?a=1", "api.example.com", "AAMAAABkAAQAAgAA", "X-Trace-Id: abc123\r\n");
-    let (mut conn, head, consumed) = upg_ok(H2Config::new(), &upg);
+    let (mut conn, head, consumed) = upg_ok(common::h2_cfg(), &upg);
     assert_eq!(
         (consumed, conn.last_remote_stream_id(), conn.stream_state(1), conn.active_stream_count(), conn.remote_initial_window_size(), conn.preface_received()),
         (upg.len(), 1, StreamState::HalfClosedRemote, 1, 131_072, false)
@@ -264,23 +264,23 @@ fn h2c_upgrade_lifecycle_and_invalid_request_rejection() {
     let (ev1, n1) = conn.feed_frame(&wire[pos..]).unwrap();
     assert!(conn.preface_received() && matches!(ev1, H2Event::RequestHeaders { stream_id: 3, end_stream: false, .. }));
     assert_eq!(
-        (conn.feed_frame(&wire[pos + n1..]).unwrap().0, conn.stream_state(3), upg_err(H2Config::new().with_allow_h2c_upgrade(false), &upg)),
+        (conn.feed_frame(&wire[pos + n1..]).unwrap().0, conn.stream_state(3), upg_err(common::h2_cfg().with_allow_h2c_upgrade(false), &upg)),
         (H2Event::Data { stream_id: 3, data: b"ok", end_stream: true }, StreamState::HalfClosedRemote, H2Error::H2cUpgradeDisabled)
     );
     let mut pipelined = upg.clone();
     pipelined.extend_from_slice(CLIENT_PREFACE);
-    let (mut c_pipe, _, n_pipe) = upg_ok(H2Config::new(), &pipelined);
+    let (mut c_pipe, _, n_pipe) = upg_ok(common::h2_cfg(), &pipelined);
     assert_eq!((n_pipe, c_pipe.feed_preface(&pipelined[n_pipe..])), (upg.len(), Ok(CLIENT_PREFACE.len())));
     let extra: String = (0..18).map(|i| format!("X-H-{i}: v{i}\r\n")).collect();
     let many = upg_req("GET", "/many", "ex.com", "AAMAAABk", &extra);
-    let (c_many, h_many, n_many) = upg_ok(H2Config::new(), &many);
+    let (c_many, h_many, n_many) = upg_ok(common::h2_cfg(), &many);
     assert_eq!((n_many, h_many.regular_headers(c_many.header_scratch()).len()), (many.len(), 18));
     assert_eq!(
-        (upg_err(H2Config::new().with_header_security(SecureConfig::new().with_max_head(32)), &upg), upg_err(H2Config::new(), b"GET / HTTP/1.1\nHost: ex.com\r\n\r\n"), upg_err(H2Config::new(), b"GET / HTTP/1.1\r")),
+        (upg_err(common::h2_cfg().with_header_security(SecureConfig::new().with_max_head(32)), &upg), upg_err(common::h2_cfg(), b"GET / HTTP/1.1\nHost: ex.com\r\n\r\n"), upg_err(common::h2_cfg(), b"GET / HTTP/1.1\r")),
         (H2Error::HeaderSecurity(SecureError::TooLarge), H2Error::HeaderSecurity(SecureError::BareLineEnding), H2Error::Incomplete)
     );
     let req = |start: &str, extra: &str| format!("{start}\r\nHost: ex.com\r\n{extra}\r\n\r\n").into_bytes();
-    check_table! { |r: Vec<u8>| upg_err(H2Config::new(), &r);
+    check_table! { |r: Vec<u8>| upg_err(common::h2_cfg(), &r);
         req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade; req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2, h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade;
         req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade; req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c") => H2Error::InvalidH2cUpgrade;
         req("GET / HTTP/1.1", "Connection: Upgrade\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade; req("GET / HTTP/1.1", "Connection: HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade;
@@ -292,10 +292,10 @@ fn h2c_upgrade_lifecycle_and_invalid_request_rejection() {
 #[test]
 fn security_smuggling_h2c_path_and_validation_alignment() {
     for body_hdr in ["Content-Length: 5\r\n", "Transfer-Encoding: chunked\r\n"] {
-        assert_eq!(upg_err(H2Config::new(), &upg_req("POST", "/submit", "ex.com", "AAMAAABk", body_hdr)), H2Error::InvalidH2cUpgrade);
+        assert_eq!(upg_err(common::h2_cfg(), &upg_req("POST", "/submit", "ex.com", "AAMAAABk", body_hdr)), H2Error::InvalidH2cUpgrade);
     }
-    assert_eq!(upg_ok(H2Config::new(), &upg_req("POST", "/ok", "ex.com", "AAMAAABk", "Content-Length: 0\r\n")).1.content_length, Some(0));
-    check_table! { |target: &str| { let (c, h, _) = upg_ok(H2Config::new(), &upg_req("GET", target, "ex.com", "AAMAAABk", "X-Test: 1\r\n")); h.path(c.header_scratch()).unwrap().to_vec() };
+    assert_eq!(upg_ok(common::h2_cfg(), &upg_req("POST", "/ok", "ex.com", "AAMAAABk", "Content-Length: 0\r\n")).1.content_length, Some(0));
+    check_table! { |target: &str| { let (c, h, _) = upg_ok(common::h2_cfg(), &upg_req("GET", target, "ex.com", "AAMAAABk", "X-Test: 1\r\n")); h.path(c.header_scratch()).unwrap().to_vec() };
         "http://ex.com?/admin/secret" => b"/?/admin/secret".to_vec(); "http://ex.com?a=1&b=2" => b"/?a=1&b=2".to_vec();
         "http://ex.com" => b"/".to_vec(); "http://ex.com/v1/items?next=/admin" => b"/v1/items?next=/admin".to_vec();
     }
@@ -334,7 +334,7 @@ fn flow_control_replenishment_stream_leaks_and_flood_guards() {
     conn.feed_frame(&[0, 0, 5, 0, FrameFlags::PADDED, 0, 0, 0, 1, 0, b'a', b'b', b'c', b'd']).unwrap();
     assert_eq!((conn.conn_recv_window(), conn.stream_recv_window(1), conn.feed_frame(&wu_f(2, 10))), (65_530, Some(65_530), Err(H2Error::ProtocolError)));
     check_table! { |(sid, inc)| conn.replenish_recv_window(sid, inc); (0, 0) => Err(H2Error::WindowOverflow); (0, MAX_WINDOW_SIZE) => Err(H2Error::WindowOverflow); (2, 100) => Err(H2Error::ProtocolError); (3, 100) => Err(H2Error::ProtocolError); }
-    let (mut c1, bad_blk) = (H2Connection::new(H2Config::new().with_max_concurrent_streams(1).with_max_continuation_frames(1)), encode_req(&mut HpackEncoder::new(0), &[(b":method", b"GET"), (b":path", b"/")]));
+    let (mut c1, bad_blk) = (common::srv_cfg(common::h2_cfg().with_max_concurrent_streams(1).with_max_continuation_frames(1)), encode_req(&mut HpackEncoder::new(0), &[(b":method", b"GET"), (b":path", b"/")]));
     for sid in [1u32, 3, 5] {
         assert_eq!(
             (c1.feed_frame(&hdr_f(sid, false, true, &bad_blk)), c1.active_stream_count(), c1.stream_state(sid), c1.feed_frame(&data_f(sid, false, b"smuggled"))),
@@ -355,7 +355,7 @@ fn flow_control_replenishment_stream_leaks_and_flood_guards() {
         enc_f(&Frame::Priority { stream_id: 1, priority: PrioritySpec { exclusive: false, dependency: 0, weight: 1 } }),
         enc_f(&Frame::Unknown { header: FrameHeader { length: 0, frame_type: FrameType::Unknown(0xEE), flags: 0, stream_id: 0 }, payload: &[] }),
     ] {
-        let mut fc = H2Connection::new(H2Config::new().with_max_control_frames(3));
+        let mut fc = common::srv_cfg(common::h2_cfg().with_max_control_frames(3));
         for _ in 0..3 {
             fc.feed_frame(&frame).unwrap();
         }
@@ -363,7 +363,7 @@ fn flow_control_replenishment_stream_leaks_and_flood_guards() {
         assert_eq!((err, err.error_code()), (H2Error::ControlFrameLimitExceeded, ErrorCode::EnhanceYourCalm));
     }
     for seq in [vec![&b""[..], b"", b"x"], vec![&b""[..], b"", &[b'a'; 128][..], b"", b""]] {
-        let mut ed = H2Connection::new(H2Config::new().with_max_control_frames(2));
+        let mut ed = common::srv_cfg(common::h2_cfg().with_max_control_frames(2));
         ed.feed_frame(&hdr_f(1, false, true, &req_blk)).unwrap();
         for p in seq {
             ed.feed_frame(&data_f(1, false, p)).unwrap();
@@ -395,14 +395,14 @@ fn hpack_rfc7541_double_size_update_and_encoder_hash_sync() {
 }
 #[test]
 fn contract_alignment_aliases_config_clamping_and_error_wording() {
-    let mut cfg = H2Config::new();
+    let mut cfg = common::h2_cfg();
     let _: u32 = cfg.max_concurrent_streams;
     cfg.max_frame_size = 1;
     cfg.initial_window_size = u32::MAX;
-    let c1 = H2Connection::new(cfg);
+    let c1 = common::srv_cfg(cfg);
     assert_eq!((c1.config().max_frame_size, c1.config().initial_window_size), (MIN_MAX_FRAME_SIZE, MAX_WINDOW_SIZE));
     cfg.max_frame_size = u32::MAX;
-    assert_eq!(H2Connection::new(cfg).config().max_frame_size, MAX_MAX_FRAME_SIZE);
+    assert_eq!(common::srv_cfg(cfg).config().max_frame_size, MAX_MAX_FRAME_SIZE);
     let msg = format!("{}", H2Error::BodyTooLarge);
     assert!(!msg.contains("max_body") && msg.contains("maximum size"));
     let (_a, _b, _c, _d, _e): (H2ErrorCode, H2FrameType, H2SettingId, H2Setting, H2Frame<'_>) =
@@ -442,8 +442,7 @@ fn hpack_indexing_modes_and_never_indexed_tracking() {
 }
 #[test]
 fn stateful_outbound_request_response_and_continuation_framing() {
-    let (mut client, mut server, mut c2s, mut s2c) =
-        (H2Connection::new_client(H2Config::new().with_max_header_list_size(128_000)), H2Connection::new(H2Config::new().with_max_header_list_size(128_000)), Vec::new(), Vec::new());
+    let (mut client, mut server, mut c2s, mut s2c) = (common::cli_cfg(common::h2_cfg().with_max_header_list_size(128_000)), common::srv_cfg(common::h2_cfg().with_max_header_list_size(128_000)), Vec::new(), Vec::new());
     assert_eq!((client.write_client_preface(&mut c2s), server.write_client_preface(&mut s2c)), (Ok(24), Err(H2Error::ProtocolError)));
     client.send_local_settings(&mut c2s).unwrap();
     client.send_ping(*b"12345678", false, &mut c2s).unwrap();
@@ -491,7 +490,7 @@ fn stateful_outbound_request_response_and_continuation_framing() {
 }
 #[test]
 fn stateful_outbound_oversized_headers_emit_continuation() {
-    let (mut client, mut server, mut c2s) = (H2Connection::new_client(H2Config::new().with_max_header_list_size(128_000)), H2Connection::new(H2Config::new().with_max_header_list_size(128_000)), Vec::new());
+    let (mut client, mut server, mut c2s) = (common::cli_cfg(common::h2_cfg().with_max_header_list_size(128_000)), common::srv_cfg(common::h2_cfg().with_max_header_list_size(128_000)), Vec::new());
     let bv = vec![b'~'; 4_000];
     assert_eq!(
         client.send_request(
@@ -546,7 +545,7 @@ fn stateful_outbound_flow_control_rst_and_goaway() {
 }
 #[test]
 fn client_role_parity_informational_and_response_framing() {
-    let (mut client, mut server, mut enc, mut out) = (H2Connection::with_role(H2Config::new(), H2Role::Client), srv(), HpackEncoder::default(), Vec::new());
+    let (mut client, mut server, mut enc, mut out) = (H2Connection::with_role(common::h2_cfg(), H2Role::Client), srv(), HpackEncoder::default(), Vec::new());
     assert_eq!((client.role(), server.role()), (H2Role::Client, H2Role::Server));
     let req_blk = encode_req(&mut enc, &get4(b"ex.com", b"/"));
     let (resp_ok, resp_100, resp_head_cl) = (encode_req(&mut enc, STATUS_200), encode_req(&mut enc, &[(b":status", b"100")]), encode_req(&mut enc, &[(b":status", b"200"), (b"content-length", b"100")]));
@@ -560,7 +559,7 @@ fn client_role_parity_informational_and_response_framing() {
             server.send_request(&[(b":method", b"GET")], true, &mut out),
             client.send_response(1, STATUS_200, true, &mut out),
             client.send_informational_response(1, &[(b":status", b"100")], &mut out),
-            H2Connection::from_h2c_upgrade(H2Config::new().with_role(H2Role::Client), &upg).unwrap_err()
+            H2Connection::from_h2c_upgrade(common::h2_cfg().with_role(H2Role::Client), &upg).unwrap_err()
         ),
         (Err(H2Error::ProtocolError), Err(H2Error::ProtocolError), Err(H2Error::ProtocolError), H2Error::ProtocolError)
     );
@@ -603,7 +602,7 @@ fn rfc8441_extended_connect_setting_and_validation() {
 #[test]
 fn rfc8441_extended_connect_e2e_lifecycle() {
     let ws_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example.com"), (b":path", b"/chat")];
-    let (mut s, mut c, mut wire, mut srv_off, ws_blk) = (H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), cli(), Vec::new(), srv(), encode_req(&mut HpackEncoder::default(), ws_hdrs));
+    let (mut s, mut c, mut wire, mut srv_off, ws_blk) = (common::srv_cfg(common::h2_cfg().with_enable_connect_protocol(true)), cli(), Vec::new(), srv(), encode_req(&mut HpackEncoder::default(), ws_hdrs));
     assert_eq!(
         (
             s.local_enable_connect_protocol(),
@@ -660,7 +659,7 @@ fn hpack_zero_cap_outbound_sync_and_static_mask_soundness() {
     let (mut dec, mut sc) = (HpackDecoder::default(), HeaderBlockScratch::new());
     dec.decode_into(&blk, &mut sc, 4096).unwrap();
     assert_eq!((dec.dynamic_table().len(), sc.len()), (0, 4));
-    let (mut c, mut s, mut wire) = (H2Connection::new_client(H2Config::new().with_header_table_size(1024)), H2Connection::new(H2Config::new().with_header_table_size(1024)), Vec::new());
+    let (mut c, mut s, mut wire) = (common::cli_cfg(common::h2_cfg().with_header_table_size(1024)), common::srv_cfg(common::h2_cfg().with_header_table_size(1024)), Vec::new());
     c.feed_frame(&set1(SettingId::HeaderTableSize, u32::MAX)).unwrap();
     assert_eq!(c.remote_header_table_size(), 1024);
     c.feed_frame(&set1(SettingId::HeaderTableSize, 256)).unwrap();
@@ -685,9 +684,9 @@ fn hpack_zero_cap_outbound_sync_and_static_mask_soundness() {
 #[test]
 fn settings_ack_initial_conn_window_and_partial_data() {
     let (mut c, mut s, mut c2s, mut s2c) =
-        (H2Connection::new_client(H2Config::new().with_initial_connection_window_size(262_144)), H2Connection::new(H2Config::new().with_initial_connection_window_size(131_072)), Vec::new(), Vec::new());
+        (common::cli_cfg(common::h2_cfg().with_initial_connection_window_size(262_144)), common::srv_cfg(common::h2_cfg().with_initial_connection_window_size(131_072)), Vec::new(), Vec::new());
     assert_eq!(
-        (c.conn_recv_window(), s.conn_recv_window(), c.pending_settings_acks(), c.feed_frame(&set_ack_f()), H2Connection::new(H2Config::new().with_initial_connection_window_size(100)).conn_recv_window()),
+        (c.conn_recv_window(), s.conn_recv_window(), c.pending_settings_acks(), c.feed_frame(&set_ack_f()), common::srv_cfg(common::h2_cfg().with_initial_connection_window_size(100)).conn_recv_window()),
         (262_144, 131_072, 0, Err(H2Error::ProtocolError), 65_535)
     );
     c.send_local_settings(&mut c2s).unwrap();
@@ -736,14 +735,14 @@ fn closed_stream_flow_control_and_max_concurrent_streams() {
         (tiny.feed_frame(&data_f(1, false, &vec![0u8; 16_383])), tiny.conn_recv_window(), tiny.feed_frame(&data_f(1, false, b"overflow"))),
         (Err(H2Error::ConnectionStreamClosed), 0, Err(H2Error::FlowControlError))
     );
-    let (mut lim, mut enc) = (H2Connection::new(H2Config::new().with_max_concurrent_streams(1)), HpackEncoder::default());
+    let (mut lim, mut enc) = (common::srv_cfg(common::h2_cfg().with_max_concurrent_streams(1)), HpackEncoder::default());
     let (b1, b2, b3) =
         (encode_req(&mut enc, &get5(b"ex.com", b"/1", b"x-sync", b"one")), encode_req(&mut enc, &get5(b"ex.com", b"/2", b"x-sync", b"two")), encode_req(&mut enc, &get5(b"ex.com", b"/2", b"x-sync", b"two")));
     lim.feed_frame(&hdr_f(1, false, true, &b1)).unwrap();
     assert_eq!(lim.feed_frame(&hdr_f(3, true, true, &b2)), Err(H2Error::MaxConcurrentStreamsExceeded));
     lim.feed_frame(&rst_f(1)).unwrap();
     assert!(matches!(lim.feed_frame(&hdr_f(5, true, true, &b3)).unwrap().0, H2Event::RequestHeaders { stream_id: 5, .. }));
-    let mut many = H2Connection::new(H2Config::new().with_max_concurrent_streams(64));
+    let mut many = common::srv_cfg(common::h2_cfg().with_max_concurrent_streams(64));
     for i in 0..40u32 {
         many.feed_frame(&hdr_f(i * 2 + 1, false, true, &blk)).unwrap();
     }
@@ -760,7 +759,7 @@ fn rfc9218_priority_update_and_setting() {
         &[0, 0, 3, 0x10, 0, 0, 0, 0, 0, 0, 0, 1] => Err(H2Error::FrameSizeError);
         &[0, 0, 4, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0] => Err(H2Error::InvalidStreamId);
     }
-    let (mut c, mut s, mut wire) = (cli(), H2Connection::new(H2Config::new().with_max_control_frames(2)), Vec::new());
+    let (mut c, mut s, mut wire) = (cli(), common::srv_cfg(common::h2_cfg().with_max_control_frames(2)), Vec::new());
     c.send_priority_update(1, b"u=0, i", &mut wire).unwrap();
     assert_eq!(s.feed_frame(&wire).unwrap().0, H2Event::PriorityUpdate { push: false, prioritized_element_id: 1, priority_field_value: b"u=0, i" });
     s.feed_frame(&wire).unwrap();
@@ -782,7 +781,7 @@ fn bytesink_slicesink_and_rollback() {
 }
 #[test]
 fn local_settings_ack_sync() {
-    let (mut s, mut out) = (H2Connection::new(H2Config::new().with_max_frame_size(32_768)), Vec::new());
+    let (mut s, mut out) = (common::srv_cfg(common::h2_cfg().with_max_frame_size(32_768)), Vec::new());
     s.feed_frame(&hdr_f(1, false, true, &std_req(b"POST", b"/"))).unwrap();
     assert_eq!(s.stream_recv_window(1), Some(65_535));
     s.send_settings(&[Setting { id: SettingId::MaxFrameSize, value: 16_384 }, Setting { id: SettingId::InitialWindowSize, value: 32_768 }], &mut out).unwrap();
@@ -807,7 +806,7 @@ fn padded_data_flow_control_and_release_capacity() {
 }
 #[test]
 fn refused_stream_continuation_hpack_sync() {
-    let (mut s, mut enc) = (H2Connection::new(H2Config::new().with_max_concurrent_streams(1)), HpackEncoder::default());
+    let (mut s, mut enc) = (common::srv_cfg(common::h2_cfg().with_max_concurrent_streams(1)), HpackEncoder::default());
     let (b1, b2, b3) = (encode_req(&mut enc, &get4(b"ex.com", b"/1")), encode_req(&mut enc, &get5(b"ex.com", b"/2", b"x-custom", b"synced")), encode_req(&mut enc, &get5(b"ex.com", b"/2", b"x-custom", b"synced")));
     s.feed_frame(&hdr_f(1, false, true, &b1)).unwrap();
     let (p1, p2) = b2.split_at(b2.len() / 2);
@@ -838,7 +837,7 @@ fn error_scope_graceful_goaway_and_monotonicity() {
         s.feed_frame(&rst_f(sid)).unwrap();
     }
     assert!(s.is_drained());
-    let mut c = H2Connection::new_client(H2Config::new().with_max_control_frames(3));
+    let mut c = common::cli_cfg(common::h2_cfg().with_max_control_frames(3));
     assert_eq!(c.feed_frame(&goaway_f(5)).unwrap().0, H2Event::GoAway { last_stream_id: 5, error_code: ErrorCode::NoError, debug_data: b"" });
     assert_eq!(c.feed_frame(&goaway_f(7)), Err(H2Error::ProtocolError));
     assert_eq!(c.feed_frame(&goaway_f(3)).unwrap().0, H2Event::GoAway { last_stream_id: 3, error_code: ErrorCode::NoError, debug_data: b"" });
@@ -846,7 +845,7 @@ fn error_scope_graceful_goaway_and_monotonicity() {
 }
 #[test]
 fn flood_guards_1xx_and_h2c_settings() {
-    let (mut c, mut s, mut s2c) = (H2Connection::new_client(H2Config::new().with_max_informational_responses(2)), srv(), Vec::new());
+    let (mut c, mut s, mut s2c) = (common::cli_cfg(common::h2_cfg().with_max_informational_responses(2)), srv(), Vec::new());
     let sid = send_req_sid(&mut c, &mut s, &get4(b"ex.com", b"/"), true);
     for i in 0..3 {
         s2c.clear();
@@ -858,7 +857,7 @@ fn flood_guards_1xx_and_h2c_settings() {
         }
     }
     let b64 = String::from_utf8(b64url_encode_no_pad(&vec![0u8; 390])).unwrap();
-    assert_eq!(upg_err(H2Config::new(), &root_req("GET", "ex.com", &b64, "")), H2Error::ControlFrameLimitExceeded);
+    assert_eq!(upg_err(common::h2_cfg(), &root_req("GET", "ex.com", &b64, "")), H2Error::ControlFrameLimitExceeded);
 }
 #[test]
 fn rfc9218_priority_and_stream_table_stress() {
@@ -866,7 +865,7 @@ fn rfc9218_priority_and_stream_table_stress() {
         b"".as_slice() => StreamPriority::default(); b"u=0, i" => StreamPriority { urgency: 0, incremental: true };
         b"u=7, i=?0, x=ignored" => StreamPriority { urgency: 7, incremental: false }; b"u=8" => StreamPriority::default(); b"u=-1" => StreamPriority::default();
     }
-    let (mut s, mut c) = (H2Connection::new(H2Config::new().with_no_rfc7540_priorities(true)), H2Connection::new_client(H2Config::new().with_no_rfc7540_priorities(true)));
+    let (mut s, mut c) = (common::srv_cfg(common::h2_cfg().with_no_rfc7540_priorities(true)), common::cli_cfg(common::h2_cfg().with_no_rfc7540_priorities(true)));
     assert_eq!((s.local_no_rfc7540_priorities(), s.peer_no_rfc7540_priorities()), (true, false));
     s.feed_frame(&set1(SettingId::NoRfc7540Priorities, 1)).unwrap();
     assert!(s.peer_no_rfc7540_priorities());
@@ -877,7 +876,7 @@ fn rfc9218_priority_and_stream_table_stress() {
         &[0, 0, 4, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 3] => Err(H2Error::InvalidStreamId);
         &[0, 0, 4, 0x05, 0x04, 0, 0, 0, 1, 0, 0, 0, 3] => Err(H2Error::InvalidStreamId);
     }
-    let (mut st, blk) = (H2Connection::new(H2Config::new().with_max_concurrent_streams(256)), std_req(b"POST", b"/s"));
+    let (mut st, blk) = (common::srv_cfg(common::h2_cfg().with_max_concurrent_streams(256)), std_req(b"POST", b"/s"));
     for i in 0..128u32 {
         st.feed_frame(&hdr_f(i * 2 + 1, false, true, &blk)).unwrap();
     }
@@ -936,7 +935,7 @@ fn frame_decode_fast_and_slow_path_edge_cases() {
 }
 #[test]
 fn cve_2025_8671_stream_error_dos_and_error_context() {
-    let mut conn = H2Connection::new(H2Config::new().with_max_rst_stream_per_conn(3).with_max_control_frames(10));
+    let mut conn = common::srv_cfg(common::h2_cfg().with_max_rst_stream_per_conn(3).with_max_control_frames(10));
     let bad_hdr = encode_req(&mut HpackEncoder::default(), &[(b":method", b"GET"), (b":path", b"/")]);
     for sid in [1u32, 3, 5] {
         assert_eq!(conn.feed_frame(&hdr_f(sid, true, true, &bad_hdr)), Err(H2Error::InvalidPseudoHeader));
@@ -944,7 +943,7 @@ fn cve_2025_8671_stream_error_dos_and_error_context() {
         assert_eq!((ctx, conn.take_last_stream_error(), conn.last_stream_error()), (StreamErrorContext { stream_id: sid, error_code: ErrorCode::ProtocolError, error: H2Error::InvalidPseudoHeader }, Some(ctx), None));
     }
     assert_eq!(conn.feed_frame(&hdr_f(7, true, true, &bad_hdr)), Err(H2Error::RapidResetLimitExceeded));
-    let mut conn2 = H2Connection::new(H2Config::new().with_max_rst_stream_per_conn(100).with_max_control_frames(2));
+    let mut conn2 = common::srv_cfg(common::h2_cfg().with_max_rst_stream_per_conn(100).with_max_control_frames(2));
     for (sid, exp) in [(1, H2Error::InvalidPseudoHeader), (3, H2Error::InvalidPseudoHeader), (5, H2Error::ControlFrameLimitExceeded)] {
         assert_eq!(conn2.feed_frame(&hdr_f(sid, true, true, &bad_hdr)), Err(exp));
     }
@@ -975,7 +974,7 @@ fn conn_window_deadlock_and_closed_stream_hpack_sync() {
 }
 #[test]
 fn pipelined_settings_lifecycle_and_remote_header_list_size() {
-    let (mut conn, mut out, mut enc) = (H2Connection::new(H2Config::new().with_max_frame_size(32_768).with_max_header_list_size(8192).with_header_table_size(4096)), Vec::new(), HpackEncoder::default());
+    let (mut conn, mut out, mut enc) = (common::srv_cfg(common::h2_cfg().with_max_frame_size(32_768).with_max_header_list_size(8192).with_header_table_size(4096)), Vec::new(), HpackEncoder::default());
     conn.send_settings(&[Setting { id: SettingId::MaxFrameSize, value: 16_384 }, Setting { id: SettingId::HeaderTableSize, value: 512 }, Setting { id: SettingId::MaxHeaderListSize, value: 256 }], &mut out).unwrap();
     let req = encode_req(&mut enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":path", b"/big"), (b":authority", b"ex.com"), (b"x-pad", &[b'a'; 180])]);
     assert!(matches!(conn.feed_frame(&hdr_f(1, false, true, &req)), Ok((H2Event::RequestHeaders { stream_id: 1, .. }, _))));
@@ -1017,7 +1016,7 @@ fn transactional_slicesink_rollback_all_outbound() {
 }
 #[test]
 fn window_update_coalescing_and_flush() {
-    let (mut s, mut out) = (H2Connection::new(H2Config::new().with_window_update_threshold(256)), Vec::new());
+    let (mut s, mut out) = (common::srv_cfg(common::h2_cfg().with_window_update_threshold(256)), Vec::new());
     s.feed_frame(&hdr_f(1, false, true, &encode_req(&mut HpackEncoder::default(), &[(b":method", b"POST"), (b":scheme", b"https"), (b":path", b"/wu"), (b":authority", b"wu.test")]))).unwrap();
     for b in *b"ab" {
         s.feed_frame(&data_f(1, false, &[b; 100])).unwrap();
@@ -1081,14 +1080,14 @@ fn rfc9218_priority_scheduler_header_parsing_and_encoding() {
 fn h2c_hop_by_hop_stripping_error_scopes_and_preface_enforcement() {
     let settings_b64 = String::from_utf8(b64url_encode_no_pad(&[0, 3, 0, 0, 0, 100])).unwrap();
     let req_hop = format!("GET /items HTTP/1.1\r\nHost: secure.example:443\r\nConnection: Upgrade, HTTP2-Settings, X-Hop-A, x-hop-b\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings_b64}\r\nX-Hop-A: secret\r\nX-Hop-B: drop-me\r\nX-Keep: yes\r\n\r\n");
-    let (conn_hop, head_hop, _) = upg_ok(H2Config::new(), req_hop.as_bytes());
+    let (conn_hop, head_hop, _) = upg_ok(common::h2_cfg(), req_hop.as_bytes());
     assert!(
         head_hop.scheme(conn_hop.header_scratch()) == Some(b"http".as_slice())
             && conn_hop.header_scratch().iter().any(|(k, v)| k == b"x-keep" && v == b"yes")
             && !conn_hop.header_scratch().iter().any(|(k, _)| k == b"x-hop-a" || k == b"x-hop-b")
     );
-    assert_eq!(upg_err(H2Config::new(), &upg_req("GET", "https://api.example/v1", "api.example", &settings_b64, "")), H2Error::InvalidH2cUpgrade);
-    let (conn_abs, head_abs, _) = upg_ok(H2Config::new(), &upg_req("GET", "http://api.example/v1", "api.example", &settings_b64, ""));
+    assert_eq!(upg_err(common::h2_cfg(), &upg_req("GET", "https://api.example/v1", "api.example", &settings_b64, "")), H2Error::InvalidH2cUpgrade);
+    let (conn_abs, head_abs, _) = upg_ok(common::h2_cfg(), &upg_req("GET", "http://api.example/v1", "api.example", &settings_b64, ""));
     assert_eq!((head_abs.scheme(conn_abs.header_scratch()), head_abs.path(conn_abs.header_scratch())), (Some(b"http".as_slice()), Some(b"/v1".as_slice())));
     assert!(
         (H2Error::Incomplete.scope(), H2Error::BufferTooSmall.scope()) == (ErrorScope::Local, ErrorScope::Local)
@@ -1104,7 +1103,7 @@ fn h2c_hop_by_hop_stripping_error_scopes_and_preface_enforcement() {
         (parse_frame(&[0, 0, 4, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0], MIN_MAX_FRAME_SIZE), parse_frame(&[0, 0, 4, 0x8, 0, 0, 0, 0, 1, 0, 0, 0, 0], MIN_MAX_FRAME_SIZE)),
         (Err(H2Error::ProtocolError), Err(H2Error::StreamProtocolError))
     );
-    let (blk, mut fc) = (std_req(b"POST", b"/"), H2Connection::new(H2Config::new().with_initial_window_size(16)));
+    let (blk, mut fc) = (std_req(b"POST", b"/"), common::srv_cfg(common::h2_cfg().with_initial_window_size(16)));
     for sid in [1u32, 3] {
         fc.feed_frame(&hdr_f(sid, false, true, &blk)).unwrap();
     }
@@ -1112,7 +1111,7 @@ fn h2c_hop_by_hop_stripping_error_scopes_and_preface_enforcement() {
     assert!(fc.feed_frame(&data_f(3, true, b"ok")).is_ok());
     fc.feed_frame(&hdr_f(5, false, true, &blk)).unwrap();
     assert_eq!((fc.feed_frame(&wu_f(5, MAX_WINDOW_SIZE)), fc.stream_state(5)), (Err(H2Error::StreamFlowControlError), StreamState::Closed));
-    let (mut nw, mut s_out) = (H2Connection::new(H2Config::new().with_initial_window_size(10)), Vec::new());
+    let (mut nw, mut s_out) = (common::srv_cfg(common::h2_cfg().with_initial_window_size(10)), Vec::new());
     nw.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
     nw.feed_frame(&data_f(1, false, &[b'z'; 10])).unwrap();
     nw.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 0 }], &mut s_out).unwrap();
@@ -1128,21 +1127,21 @@ fn h2c_hop_by_hop_stripping_error_scopes_and_preface_enforcement() {
 #[test]
 fn require_preface_enforces_initial_settings_before_other_frames() {
     let blk = std_req(b"POST", b"/");
-    let mut psrv = H2Connection::new(H2Config::new().with_require_preface(true));
+    let mut psrv = common::srv_cfg(common::h2_cfg().with_require_preface(true));
     assert_eq!(psrv.feed_frame(&set_f(&[])), Err(H2Error::InvalidPreface));
     psrv.feed_preface(CLIENT_PREFACE).unwrap();
     assert!(psrv.preface_received() && !psrv.remote_settings_received());
     assert_eq!((psrv.feed_frame(&set_ack_f()), psrv.feed_frame(&hdr_f(1, true, true, &blk))), (Err(H2Error::ProtocolError), Err(H2Error::ProtocolError)));
     psrv.feed_frame(&set_f(&[])).unwrap();
     assert!(psrv.remote_settings_received() && psrv.feed_frame(&hdr_f(1, true, true, &blk)).is_ok());
-    let (mut pcli, ping) = (H2Connection::new_client(H2Config::new().with_require_preface(true)), ping_f(false, [0; 8]));
+    let (mut pcli, ping) = (common::cli_cfg(common::h2_cfg().with_require_preface(true)), ping_f(false, [0; 8]));
     assert_eq!(pcli.feed_frame(&ping), Err(H2Error::ProtocolError));
     pcli.feed_frame(&set_f(&[])).unwrap();
     assert!(pcli.remote_settings_received() && pcli.feed_frame(&ping).is_ok());
 }
 #[test]
 fn priority_scheduler_o1_rst_decay_and_local_reset_grace() {
-    let (blk, mut sched, mut sc, mut tx) = (std_req(b"POST", b"/"), PriorityScheduler::new(), H2Connection::new(H2Config::new().with_max_concurrent_streams(256)), Vec::new());
+    let (blk, mut sched, mut sc, mut tx) = (std_req(b"POST", b"/"), PriorityScheduler::new(), common::srv_cfg(common::h2_cfg().with_max_concurrent_streams(256)), Vec::new());
     for sid in [1u32, 3, 5] {
         sc.feed_frame(&hdr_f(sid, false, true, &blk)).unwrap();
     }
@@ -1164,7 +1163,7 @@ fn priority_scheduler_o1_rst_decay_and_local_reset_grace() {
     henc.encode_into(&[(b"x-keep", b"val")], &mut hb);
     henc.encode_into(&[(b"x-huge", &[b'q'; 200])], &mut hb2);
     assert_eq!((henc.dynamic_table().len(), decode_vec(&mut hdec, &hb), decode_vec(&mut hdec, &hb2)), (1, vec![(b"x-keep".to_vec(), b"val".to_vec())], vec![(b"x-huge".to_vec(), vec![b'q'; 200])]));
-    let mut dec_c = H2Connection::new(H2Config::new().with_max_rst_stream_per_conn(2));
+    let mut dec_c = common::srv_cfg(common::h2_cfg().with_max_rst_stream_per_conn(2));
     dec_c.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
     dec_c.feed_frame(&rst_f(1)).unwrap();
     assert_eq!(dec_c.rst_stream_count(), 1);
@@ -1190,7 +1189,7 @@ fn priority_scheduler_o1_rst_decay_and_local_reset_grace() {
 }
 #[test]
 fn stream_error_rst_accounting_closed_hpack_sync_and_101_rejection() {
-    let (blk, mut cve) = (std_req(b"POST", b"/"), H2Connection::new(H2Config::new().with_initial_window_size(8).with_max_rst_stream_per_conn(2)));
+    let (blk, mut cve) = (std_req(b"POST", b"/"), common::srv_cfg(common::h2_cfg().with_initial_window_size(8).with_max_rst_stream_per_conn(2)));
     for sid in [1u32, 3, 5] {
         cve.feed_frame(&hdr_f(sid, false, true, &blk)).unwrap();
     }
@@ -1237,7 +1236,7 @@ fn stream_error_rst_accounting_closed_hpack_sync_and_101_rejection() {
 fn pre_ack_settings_grace_scheduler_cleanup_and_decoder_max_table_size() {
     let (blk, mut pre, mut set_out, mut penc) = (
         std_req(b"POST", b"/"),
-        H2Connection::new(H2Config::new().with_initial_window_size(16).with_header_table_size(256).with_max_concurrent_streams(1).with_max_header_list_size(128)),
+        common::srv_cfg(common::h2_cfg().with_initial_window_size(16).with_header_table_size(256).with_max_concurrent_streams(1).with_max_header_list_size(128)),
         Vec::new(),
         HpackEncoder::default(),
     );
@@ -1330,7 +1329,7 @@ fn scratch_reset_and_peer_table_shrink_below_4096() {
     scratch.push_raw(b":authority", b"clean.example").unwrap();
     assert_eq!((scratch.len(), scratch.get(0), scratch.get(3)), (4, Some((b":method".as_slice(), b"GET".as_slice())), Some((b":authority".as_slice(), b"clean.example".as_slice()))));
     assert!(validate_h2_request(&scratch, &SecureConfig::new()).is_ok());
-    let (mut c, mut s, mut s2c, mut c2s) = (H2Connection::new_client(H2Config::new().with_header_table_size(1024)), H2Connection::new(H2Config::new().with_header_table_size(2048)), Vec::new(), Vec::new());
+    let (mut c, mut s, mut s2c, mut c2s) = (common::cli_cfg(common::h2_cfg().with_header_table_size(1024)), common::srv_cfg(common::h2_cfg().with_header_table_size(2048)), Vec::new(), Vec::new());
     s.send_local_settings(&mut s2c).unwrap();
     c.feed_frame(&s2c).unwrap();
     c.send_settings_ack(&mut c2s).unwrap();
@@ -1343,13 +1342,13 @@ fn scratch_reset_and_peer_table_shrink_below_4096() {
 }
 #[test]
 fn pre_ack_streams_local_reset_flood_and_settings_coalesce() {
-    let (blk, mut s, mut out) = (std_req(b"GET", b"/"), H2Connection::new(H2Config::new().with_max_concurrent_streams(10)), Vec::new());
+    let (blk, mut s, mut out) = (std_req(b"GET", b"/"), common::srv_cfg(common::h2_cfg().with_max_concurrent_streams(10)), Vec::new());
     s.send_local_settings(&mut out).unwrap();
     for i in 0..100u32 {
         assert!(matches!(s.feed_frame(&hdr_f(i * 2 + 1, false, true, &blk)), Ok((H2Event::RequestHeaders { .. }, _))));
     }
     assert_eq!(s.feed_frame(&hdr_f(201, false, true, &blk)), Err(H2Error::MaxConcurrentStreamsExceeded));
-    let (mut lr, mut lr_out, mut lr2, mut lr2_out) = (H2Connection::new(H2Config::new().with_max_control_frames(3)), Vec::new(), H2Connection::new(H2Config::new().with_max_control_frames(2)), Vec::new());
+    let (mut lr, mut lr_out, mut lr2, mut lr2_out) = (common::srv_cfg(common::h2_cfg().with_max_control_frames(3)), Vec::new(), common::srv_cfg(common::h2_cfg().with_max_control_frames(2)), Vec::new());
     lr.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
     lr.send_rst_stream(1, ErrorCode::Cancel, &mut lr_out).unwrap();
     for _ in 0..3 {
@@ -1389,7 +1388,7 @@ fn rfc9113_error_scopes_and_priority_window_update() {
         s.feed_frame(&wu_zero_idle).unwrap_err(),
         s.feed_frame(&[0, 0, 4, 0x2, 0, 0, 0, 0, 5, 0, 0, 0, 0]).unwrap_err(),
     );
-    let mut strict = H2Connection::new(H2Config::new().with_require_preface(true));
+    let mut strict = common::srv_cfg(common::h2_cfg().with_require_preface(true));
     strict.feed_preface(CLIENT_PREFACE).unwrap();
     let e_pre = strict.feed_frame(&wu_zero_idle).unwrap_err();
     assert_eq!(
@@ -1405,7 +1404,7 @@ fn rfc9113_error_scopes_and_priority_window_update() {
 }
 #[test]
 fn o1_cold_queues_h2c_extra_hops_fairness_antithrash_and_bdp() {
-    let (blk, mut s, mut out) = (std_req(b"GET", b"/"), H2Connection::new(H2Config::new().with_max_control_frames(1000)), Vec::new());
+    let (blk, mut s, mut out) = (std_req(b"GET", b"/"), common::srv_cfg(common::h2_cfg().with_max_control_frames(1000)), Vec::new());
     s.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
     s.feed_frame(&hdr_f(3, false, true, &blk)).unwrap();
     s.send_rst_stream(3, ErrorCode::Cancel, &mut out).unwrap();
@@ -1415,7 +1414,7 @@ fn o1_cold_queues_h2c_extra_hops_fairness_antithrash_and_bdp() {
     }
     assert!(matches!(s.feed_frame(&data_f(3, false, b"late")), Ok((H2Event::Ignored { frame_type: FrameType::Data, stream_id: 3 }, _))));
     let upg = b"GET /v1/test HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade, HTTP2-Settings, X-Hop-One, X-Hop-Two\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAgAA\r\nX-Hop-One: drop\r\nX-Keep: yes\r\nX-Hop-Two: drop2\r\n\r\n";
-    let (h2c_conn, head, consumed) = upg_ok(H2Config::new(), upg);
+    let (h2c_conn, head, consumed) = upg_ok(common::h2_cfg(), upg);
     assert_eq!(
         (consumed, head.regular_headers(h2c_conn.header_scratch()).iter().map(|h| (h.name.as_slice(h2c_conn.header_scratch().buffer()), h.value.as_slice(h2c_conn.header_scratch().buffer()))).collect::<Vec<_>>()),
         (upg.len(), vec![(b"x-keep".as_slice(), b"yes".as_slice())])
@@ -1445,7 +1444,7 @@ fn o1_cold_queues_h2c_extra_hops_fairness_antithrash_and_bdp() {
     let oversized = vec![b'x'; 200];
     rt_decode(&mut enc, &mut dec, &mut sc, &[(b"date", b"Thu, 24 Dec 2026 00:00:00 GMT"), (b"etag", b"\"v1\""), (b"x-big", &oversized), (b"x-dup", b"same"), (b"x-dup", b"same")]);
     assert_eq!((enc.dynamic_table().len(), sc.len(), sc.get(3), sc.get(4)), (1, 5, Some((b"x-dup".as_slice(), b"same".as_slice())), Some((b"x-dup".as_slice(), b"same".as_slice()))));
-    let (mut bdp_srv, mut wire) = (H2Connection::new(H2Config::new().with_window_update_threshold(32_768)), Vec::new());
+    let (mut bdp_srv, mut wire) = (common::srv_cfg(common::h2_cfg().with_window_update_threshold(32_768)), Vec::new());
     bdp_srv.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
     bdp_srv.send_bdp_ping(1_000, *b"bdpprobe", &mut wire).unwrap();
     assert!(matches!(pf(&wire).0, Frame::Ping { ack: false, opaque_data } if opaque_data == *b"bdpprobe"));
@@ -1492,7 +1491,7 @@ fn canonical_priority_parity_aliases_and_non_exhaustive_event() {
 fn strict_config_scheduler_blocked_and_zero_clone_fallback() {
     let strict_cfg = H2Config::strict();
     assert!(strict_cfg.require_preface);
-    let (mut s, req_blk) = (H2Connection::new(strict_cfg), encode_req(&mut HpackEncoder::new(0), &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"strict.test"), (b":path", b"/")]));
+    let (mut s, req_blk) = (common::srv_cfg(strict_cfg), encode_req(&mut HpackEncoder::new(0), &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"strict.test"), (b":path", b"/")]));
     assert_eq!(s.feed_frame(&set_f(&[])), Err(H2Error::InvalidPreface));
     s.feed_preface(CLIENT_PREFACE).unwrap();
     assert_eq!(s.feed_frame(&hdr_f(1, true, true, &req_blk)), Err(H2Error::ProtocolError));
@@ -1564,7 +1563,7 @@ fn goaway_refused_streams_keep_draining_conn_alive() {
 }
 #[test]
 fn conn_flow_control_bdp_1xx_priority_and_h2c() {
-    let (mut s, mut wire, blk) = (H2Connection::new(H2Config::new().with_window_update_threshold(32_768)), Vec::new(), std_req(b"POST", b"/flow"));
+    let (mut s, mut wire, blk) = (common::srv_cfg(common::h2_cfg().with_window_update_threshold(32_768)), Vec::new(), std_req(b"POST", b"/flow"));
     s.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
     assert!(s.set_conn_recv_window_target(262_144, &mut wire).unwrap() > 0);
     assert_eq!((s.conn_recv_window(), s.config().window_update_threshold), (262_144, 131_072));
@@ -1580,7 +1579,7 @@ fn conn_flow_control_bdp_1xx_priority_and_h2c() {
         s.release_capacity(1, 16_000, &mut wire).unwrap();
     }
     assert_eq!(s.conn_recv_window(), 262_144 - 64_000);
-    let (mut cli_pre, mut srv_pre, mut c2s) = (H2Connection::new_client(H2Config::new().with_initial_connection_window_size(200_000)), srv(), Vec::new());
+    let (mut cli_pre, mut srv_pre, mut c2s) = (common::cli_cfg(common::h2_cfg().with_initial_connection_window_size(200_000)), srv(), Vec::new());
     cli_pre.set_conn_recv_window_target(120_000, &mut c2s).unwrap();
     cli_pre.send_local_settings(&mut c2s).unwrap();
     feed_all(&mut srv_pre, &c2s, |_| {});
@@ -1609,10 +1608,10 @@ fn conn_flow_control_bdp_1xx_priority_and_h2c() {
     out.clear();
     assert_eq!((role_srv.send_priority_update(1, b"u=1, i", &mut out), out.is_empty()), (Err(H2Error::ProtocolError), true));
     let h2c_prio = upg_req("GET", "/prio", "ex.com", "AAMAAABk", "Priority: u=1, i\r\n");
-    let (h2c_conn, _, consumed) = upg_ok(H2Config::new(), &h2c_prio);
+    let (h2c_conn, _, consumed) = upg_ok(common::h2_cfg(), &h2c_prio);
     assert_eq!((consumed, h2c_conn.stream_priority(1)), (h2c_prio.len(), StreamPriority::new(1, true)));
     for bad_hdr in ["Keep_Alive: timeout=5\r\n", "Proxy_Connection: keep-alive\r\n", "T_E: gzip\r\n", "Keep__Alive: timeout=5\r\n"] {
-        assert_eq!(upg_err(H2Config::new(), &upg_req("GET", "/sec", "ex.com", "AAMAAABk", bad_hdr)), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
+        assert_eq!(upg_err(common::h2_cfg(), &upg_req("GET", "/sec", "ex.com", "AAMAAABk", bad_hdr)), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
     }
 }
 #[test]
@@ -1789,7 +1788,7 @@ fn stream_level_bdp_auto_tuning() {
     }
     out.clear();
     assert_eq!((srv_def.on_bdp_ping_ack(*b"defbdp01", 11_000, 1_048_576, &mut out).unwrap(), srv_def.pending_settings_acks(), out.len()), (Some(131_070), 0, 13));
-    let (mut s, mut c, mut c2s, mut s2c) = (H2Connection::new(H2Config::new().with_bdp_auto_tune_stream_window(true)), cli(), Vec::new(), Vec::new());
+    let (mut s, mut c, mut c2s, mut s2c) = (common::srv_cfg(common::h2_cfg().with_bdp_auto_tune_stream_window(true)), cli(), Vec::new(), Vec::new());
     assert_eq!(send_req_sid(&mut c, &mut s, &post4(b"bdp.test", b"/upload"), false), 1);
     s.send_bdp_ping(1_000, *b"strmbdp1", &mut s2c).unwrap();
     for _ in 0..4 {
@@ -1920,9 +1919,9 @@ fn h2c_del_byte_priority_update_pruning_and_table_size_updates() {
     let (mut h2c_ok, mut h2c_del) = (base.to_vec(), base.to_vec());
     h2c_ok.extend_from_slice(b"\xff~aaaaaa\r\n\r\n");
     h2c_del.extend_from_slice(b"\xff\x7faaaaaa\r\n\r\n");
-    assert_eq!(upg_ok(H2Config::new(), &h2c_ok).1.header_count, 5);
-    assert_eq!(upg_err(H2Config::new(), &h2c_del), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
-    let mut cfg0 = H2Config::new();
+    assert_eq!(upg_ok(common::h2_cfg(), &h2c_ok).1.header_count, 5);
+    assert_eq!(upg_err(common::h2_cfg(), &h2c_del), H2Error::HeaderSecurity(SecureError::MalformedHeaderValue));
+    let mut cfg0 = common::h2_cfg();
     cfg0.max_frame_size = 0;
     assert!(H2Connection::from_h2c_upgrade(cfg0, &h2c_ok).is_ok());
     let mut s = srv();
@@ -1989,7 +1988,7 @@ fn outbound_frame_size_and_header_security_rejections() {
 }
 #[test]
 fn flood_guards_flow_control_and_forbidden_trailers() {
-    let (mut s, req_blk, ping) = (H2Connection::new(H2Config::new().with_max_control_frames(6)), std_req(b"GET", b"/"), ping_f(false, [1; 8]));
+    let (mut s, req_blk, ping) = (common::srv_cfg(common::h2_cfg().with_max_control_frames(6)), std_req(b"GET", b"/"), ping_f(false, [1; 8]));
     for _ in 0..5 {
         s.feed_frame(&ping).unwrap();
     }
@@ -1998,13 +1997,13 @@ fn flood_guards_flow_control_and_forbidden_trailers() {
         s.feed_frame(&ping).unwrap();
     }
     assert_eq!(s.feed_frame(&ping), Err(H2Error::ControlFrameLimitExceeded));
-    let mut sc = H2Connection::new(H2Config::new().with_max_control_frames(3).with_max_continuation_frames(4));
+    let mut sc = common::srv_cfg(common::h2_cfg().with_max_control_frames(3).with_max_continuation_frames(4));
     sc.feed_frame(&hdr_f(1, true, false, &req_blk[..2])).unwrap();
     for sl in [&req_blk[2..4], &req_blk[4..6], &req_blk[6..8]] {
         sc.feed_frame(&cont_f(1, false, sl)).unwrap();
     }
     assert_eq!(sc.feed_frame(&cont_f(1, true, &req_blk[8..])), Err(H2Error::ControlFrameLimitExceeded));
-    let (mut sf, mut wire, chunk) = (H2Connection::new(H2Config::new().with_window_update_threshold(32_768)), Vec::new(), vec![b'x'; 16_384]);
+    let (mut sf, mut wire, chunk) = (common::srv_cfg(common::h2_cfg().with_window_update_threshold(32_768)), Vec::new(), vec![b'x'; 16_384]);
     sf.set_conn_recv_window_target(1_048_576, &mut wire).unwrap();
     assert_eq!(sf.config().window_update_threshold, 524_288);
     sf.feed_frame(&hdr_f(1, false, true, &std_req(b"POST", b"/stream"))).unwrap();
@@ -2033,7 +2032,7 @@ fn goaway_connect_frame_reserve_sched_and_timers() {
     assert_eq!((c.send_request(req, true, &mut w), c.active_stream_count()), (Err(H2Error::RefusedStream), 3));
     c.feed_frame(&goaway_f(1)).unwrap();
     assert_eq!((c.active_stream_count(), c.stream_state(1), c.stream_state(3), c.stream_state(5)), (1, StreamState::Open, StreamState::Closed, StreamState::Closed));
-    let (mut s_conn, mut enc) = (H2Connection::new(H2Config::new().with_max_body(32).with_enable_connect_protocol(true)), HpackEncoder::default());
+    let (mut s_conn, mut enc) = (common::srv_cfg(common::h2_cfg().with_max_body(32).with_enable_connect_protocol(true)), HpackEncoder::default());
     let (blk_c, blk_ec) = (
         encode_req(&mut enc, &[(b":method", b"CONNECT"), (b":authority", b"tunnel.example:443")]),
         encode_req(&mut enc, &[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example"), (b":path", b"/chat")]),
@@ -2066,8 +2065,7 @@ fn goaway_connect_frame_reserve_sched_and_timers() {
         sched.remove(2 * i + 1);
     }
     assert!(sched.is_empty());
-    let (mut t_conn, mut tout) =
-        (H2Connection::new(H2Config::new().with_settings_ack_timeout_us(5_000).with_keep_alive_interval_us(10_000).with_keep_alive_timeout_us(2_000).with_keep_alive_while_idle(true)), Vec::new());
+    let (mut t_conn, mut tout) = (common::srv_cfg(common::h2_cfg().with_settings_ack_timeout_us(5_000).with_keep_alive_interval_us(10_000).with_keep_alive_timeout_us(2_000).with_keep_alive_while_idle(true)), Vec::new());
     t_conn.send_local_settings(&mut tout).unwrap();
     assert_eq!((t_conn.poll_timers(1_000, &mut tout).unwrap(), t_conn.next_timeout_us()), (0, Some(6_000)));
     let err = t_conn.poll_timers(6_000, &mut tout).unwrap_err();
@@ -2190,7 +2188,7 @@ fn h2c_settings_cap_encode_validation_and_forbidden_trailers() {
 }
 #[test]
 fn window_update_threshold_header_list_limit_and_stream_churn() {
-    let (mut fc, blk, half, mut wu_out) = (H2Connection::new(H2Config::new().with_window_update_threshold(100_000)), std_req(b"POST", b"/upload"), (DEFAULT_INITIAL_WINDOW_SIZE / 2) as usize, Vec::new());
+    let (mut fc, blk, half, mut wu_out) = (common::srv_cfg(common::h2_cfg().with_window_update_threshold(100_000)), std_req(b"POST", b"/upload"), (DEFAULT_INITIAL_WINDOW_SIZE / 2) as usize, Vec::new());
     fc.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
     fc.feed_frame(&data_f(1, false, &vec![b'a'; 16_384])).unwrap();
     fc.feed_frame(&data_f(1, false, &vec![b'b'; half - 16_384])).unwrap();
@@ -2211,7 +2209,7 @@ fn window_update_threshold_header_list_limit_and_stream_churn() {
         ),
         (Err(H2Error::HeaderListTooLarge), Err(H2Error::HeaderListTooLarge), Err(H2Error::HeaderListTooLarge), true)
     );
-    let mut ms = H2Connection::new(H2Config::new().with_max_concurrent_streams(64));
+    let mut ms = common::srv_cfg(common::h2_cfg().with_max_concurrent_streams(64));
     for i in 0..32u32 {
         let s_id = i * 2 + 1;
         ms.feed_frame(&hdr_f(s_id, false, true, &blk)).unwrap();
@@ -2244,7 +2242,7 @@ fn hpack_eviction_roundtrip_and_warm_dyn_parity() {
 }
 #[test]
 fn outbound_content_length_and_bodyless_framing() {
-    let (mut c, mut s, mut out) = (H2Connection::new_client(H2Config::new().with_enable_connect_protocol(true)), H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), Vec::new());
+    let (mut c, mut s, mut out) = (common::cli_cfg(common::h2_cfg().with_enable_connect_protocol(true)), common::srv_cfg(common::h2_cfg().with_enable_connect_protocol(true)), Vec::new());
     let post_cl5 = post5(b"cl.test", b"/up", b"content-length", b"5");
     assert_eq!((c.send_request(&post_cl5, true, &mut out), out.is_empty()), (Err(H2Error::ContentLengthMismatch), true));
     let s1 = c.send_request(&post_cl5, false, &mut out).unwrap();
@@ -2393,12 +2391,12 @@ fn rfc7838_altsvc_and_rfc8336_origin_conn_apis_and_flood_guards() {
     let H2Event::Origin { payload } = ev2 else { unreachable!() };
     assert_eq!((n1 > 0, n2 == out.len(), marbhttp_h2::H2OriginIter::new(payload).map(Result::unwrap).collect::<Vec<_>>()), (true, true, vec![b"https://a.test".as_slice(), b"https://b.test".as_slice()]));
     let (mut s_flood, as_valid, orig_valid) =
-        (H2Connection::new(H2Config::new().with_max_control_frames(2)), enc_f(&Frame::AltSvc { stream_id: 0, origin: b"https://a.test", field_value: b"h3=\":443\"" }), enc_f(&Frame::Origin { payload: &orig }));
+        (common::srv_cfg(common::h2_cfg().with_max_control_frames(2)), enc_f(&Frame::AltSvc { stream_id: 0, origin: b"https://a.test", field_value: b"h3=\":443\"" }), enc_f(&Frame::Origin { payload: &orig }));
     assert_eq!(
         (s_flood.feed_frame(&as_valid).unwrap().0, s_flood.feed_frame(&orig_valid).unwrap().0, s_flood.feed_frame(&as_valid)),
         (H2Event::Ignored { frame_type: FrameType::AltSvc, stream_id: 0 }, H2Event::Ignored { frame_type: FrameType::Origin, stream_id: 0 }, Err(H2Error::ControlFrameLimitExceeded))
     );
-    let mut c_ign = H2Connection::new_client(H2Config::new().with_max_control_frames(4));
+    let mut c_ign = common::cli_cfg(common::h2_cfg().with_max_control_frames(4));
     for (frame, ty, sid) in [
         (enc_f(&Frame::AltSvc { stream_id: 0, origin: b"", field_value: b"h3=\":443\"" }), FrameType::AltSvc, 0),
         (enc_f(&Frame::AltSvc { stream_id: 1, origin: b"https://a.test", field_value: b"h3=\":443\"" }), FrameType::AltSvc, 1),
@@ -2411,7 +2409,7 @@ fn rfc7838_altsvc_and_rfc8336_origin_conn_apis_and_flood_guards() {
 }
 #[test]
 fn stream_queues_o1_multiplexed_next_writable_stream() {
-    let (mut s, blk, mut out) = (H2Connection::new(H2Config::new().with_max_concurrent_streams(300)), std_req(b"GET", b"/m"), Vec::new());
+    let (mut s, blk, mut out) = (common::srv_cfg(common::h2_cfg().with_max_concurrent_streams(300)), std_req(b"GET", b"/m"), Vec::new());
     assert_eq!(s.next_writable_stream(), None);
     s.feed_frame(&hdr_f(1, true, true, &blk)).unwrap();
     assert_eq!(s.next_writable_stream(), Some(1));
@@ -2441,9 +2439,9 @@ fn h2c_bounded_detection_connection_exclusions_and_single_pass_spill_promotion()
     }
 
     let cl_conn_bad = b"POST /sync HTTP/1.1\r\nHost: sync.example\r\nConnection: Upgrade, HTTP2-Settings, Content-Length, Host\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nContent-Length: 0\r\n\r\n";
-    assert_eq!(upg_err(H2Config::new(), cl_conn_bad), H2Error::HeaderSecurity(SecureError::ConnectionListsFramingHeader));
+    assert_eq!(upg_err(common::h2_cfg(), cl_conn_bad), H2Error::HeaderSecurity(SecureError::ConnectionListsFramingHeader));
     let cl_conn_req = b"POST /sync HTTP/1.1\r\nHost: sync.example\r\nConnection: Upgrade, HTTP2-Settings, X-Drop\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nContent-Length: 0\r\nX-Drop: bye\r\nX-Keep: ok\r\n\r\n";
-    let (c_cl, h_cl, n_cl) = upg_ok(H2Config::new(), cl_conn_req);
+    let (c_cl, h_cl, n_cl) = upg_ok(common::h2_cfg(), cl_conn_req);
     assert_eq!((n_cl, h_cl.content_length), (cl_conn_req.len(), Some(0)));
     assert!(has_hdr(c_cl.header_scratch(), b"content-length", b"0") && c_cl.header_scratch().iter().all(|(k, _)| k != b"x-drop") && has_hdr(c_cl.header_scratch(), b"x-keep", b"ok"));
     let mut warm = srv();
@@ -2452,12 +2450,12 @@ fn h2c_bounded_detection_connection_exclusions_and_single_pass_spill_promotion()
     let spill_raw = format!(
         "POST /promote HTTP/1.1\r\nHost: promote.example\r\nConnection: Upgrade, HTTP2-Settings, X-Strip\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nContent-Length: 0\r\nX-Strip: gone\r\nPriority: u=1, i\r\n{extra}\r\n"
     );
-    let (h_warm, n_warm) = warm.from_h2c_upgrade_into(H2Config::new(), spill_raw.as_bytes()).unwrap();
+    let (h_warm, n_warm) = warm.from_h2c_upgrade_into(common::h2_cfg(), spill_raw.as_bytes()).unwrap();
     assert_eq!(
         (n_warm, h_warm.content_length, h_warm.header_count, warm.stream_priority(1), h_warm.method(warm.header_scratch()), h_warm.authority(warm.header_scratch()), h_warm.path(warm.header_scratch())),
         (spill_raw.len(), Some(0), 32, StreamPriority::new(1, true), b"POST".as_slice(), Some(b"promote.example".as_slice()), Some(b"/promote".as_slice()))
     );
     assert!(has_hdr(warm.header_scratch(), b"content-length", b"0") && warm.header_scratch().iter().all(|(k, _)| k != b"x-strip") && has_hdr(warm.header_scratch(), b"x-hdr-25", b"val-25-0123456789abcdef"));
-    let (h_reused, n_reused) = warm.from_h2c_upgrade_into(H2Config::new(), cl_conn_req).unwrap();
+    let (h_reused, n_reused) = warm.from_h2c_upgrade_into(common::h2_cfg(), cl_conn_req).unwrap();
     assert!((n_reused, h_reused.content_length) == (cl_conn_req.len(), Some(0)) && has_hdr(warm.header_scratch(), b"content-length", b"0"));
 }

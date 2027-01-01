@@ -56,7 +56,13 @@ impl_error_display!(DispositionError {
 });
 crate::impl_from_sink_overflow!(DispositionError => BufferTooSmall);
 doc_enum! { /// RFC 6266 disposition type token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum DispositionType<'a> { "`inline` disposition." => Inline; "`attachment` disposition." => Attachment; "`form-data` disposition (RFC 7578)." => FormData; "Custom RFC 9110 token disposition type." => Other(&'a [u8]); } }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DispositionType<'a> {
+    "`inline` disposition." => Inline;
+    "`attachment` disposition." => Attachment;
+    "`form-data` disposition (RFC 7578)." => FormData;
+    "Custom RFC 9110 token disposition type." => Other(&'a [u8]);
+} }
 impl<'a> DispositionType<'a> {
     #[doc = "Returns the canonical or original disposition type bytes."]
     #[inline]
@@ -195,7 +201,7 @@ fn scan_clean_ext_ascii(val: &[u8], i: usize) -> usize {
 }
 impl<'a> ExtValue<'a> {
     #[inline(never)]
-    fn decode_with_slow<const VALIDATE_UTF8: bool, const REJECT_TAB: bool, S: ByteSink + ?Sized>(&self, clean_prefix: usize, out: &mut S) -> Result<usize, DispositionError> {
+    fn decode_with_slow<const VALIDATE_UTF8: bool, const REJECT_TAB: bool>(&self, clean_prefix: usize, out: &mut dyn ByteSink) -> Result<usize, DispositionError> {
         let (is_utf8, bad_ctl) = (VALIDATE_UTF8 && self.charset.eq_ignore_ascii_case(b"utf-8"), if REJECT_TAB { is_encode_ctl } else { is_ctl_byte });
         if out.is_unbounded() {
             out.reserve(self.value.len());
@@ -261,7 +267,7 @@ impl<'a> ExtValue<'a> {
             out.try_extend_from_slice(self.value)?;
             return Ok(self.value.len());
         }
-        self.decode_with_slow::<VALIDATE_UTF8, REJECT_TAB, S>(clean_prefix, out)
+        self.decode_with_slow::<VALIDATE_UTF8, REJECT_TAB>(clean_prefix, &mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Percent-decodes this RFC 8187 value into `out`, validating UTF-8 when `charset` is `UTF-8`."]
     #[inline]
@@ -481,7 +487,9 @@ impl<'a> ContentDisposition<'a> {
         }
         write_atomic(&mut crate::sink::DynSinkRef(out), |o| self.encode_body(o))
     }
-    #[doc = "Atomically encodes this `Content-Disposition` plus an RFC 8187 UTF-8 `filename*` parameter into `out`, rejecting CR/LF/NUL/CTL injection.\n\nReturns [`DispositionError::DuplicateParameter`] if `self.filename_ext` is already set."]
+    /// Atomically encodes this `Content-Disposition` plus an RFC 8187 UTF-8 `filename*` parameter into `out`, rejecting CR/LF/NUL/CTL injection.
+    ///
+    /// Returns [`DispositionError::DuplicateParameter`] if `self.filename_ext` is already set.
     #[inline]
     pub fn encode_with_filename_utf8<S: ByteSink + ?Sized>(&self, language: Option<&[u8]>, filename_utf8: &str, out: &mut S) -> Result<usize, DispositionError> {
         ensure!(self.filename_ext.is_none(), DispositionError::DuplicateParameter);
@@ -509,12 +517,16 @@ impl<'a> ContentDisposition<'a> {
         String::from_utf8(out).map_err(|_| DispositionError::InvalidUtf8)
     }
 }
+#[inline(always)]
+fn is_rfc8187_attr_char(b: u8) -> bool {
+    crate::is_tchar_byte(b) && !matches!(b, b'%' | b'\'' | b'*')
+}
 #[inline(never)]
 fn write_ext_value_inner(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut dyn ByteSink) -> Result<(), DispositionError> {
     let lang = language.unwrap_or(b"");
     validate_ext_header(charset, lang)?;
     crate::sink::write_slices::<64>(out, &[charset, b"'", lang, b"'"])?;
-    crate::sink::write_percent_encoded_from::<true, _>(raw_value, 0, out, &crate::uri::ENCODE_SAFE_MASK, crate::uri::ENCODE_SAFE_ATTR_CHAR, DispositionError::ControlChar)
+    crate::sink::write_percent_encoded_from::<true, _>(raw_value, 0, out, is_rfc8187_attr_char, DispositionError::ControlChar)
 }
 #[doc = "Transactionally encodes an RFC 8187 extended parameter value (`charset'language'value-chars`) into `out`, rejecting CR/LF/NUL/CTL bytes (`< 0x20` or `0x7F`)."]
 #[inline]

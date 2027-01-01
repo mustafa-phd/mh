@@ -131,9 +131,8 @@ impl ContentRange {
         }
         Some(pos)
     }
-    #[doc = "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
         if !self.is_valid() {
             return Err(SinkOverflow);
         }
@@ -144,6 +143,11 @@ impl ContentRange {
         let written = self.write_into_bytes_unchecked(&mut buf).ok_or(SinkOverflow)?;
         out.try_extend_from_slice(&buf[..written])?;
         Ok(written)
+    }
+    #[doc = "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."]
     #[inline]

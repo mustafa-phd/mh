@@ -3,11 +3,12 @@
 //! - `b95eba7e`: W3C Baggage header codec (`baggage`)
 //! - `69b95f15`: RFC 9213 `CDN-Cache-Control` and RFC 9211 `Cache-Status` codecs (`cdn_cache`)
 
+use crate::common::{assert_enc_err, enc_with};
 use marbhttp_header_secure::{
     baggage::{encode_baggage, encode_baggage_member_with_properties, find_baggage, is_baggage_octet, is_valid_baggage_value, parse_baggage, Baggage, BaggageError, BaggageMember, BaggageProperty},
     cdn_cache::{encode_cache_status, parse_cache_status, CacheIdentifier, CacheStatus, CacheStatusEntry, CacheStatusForward, CdnCacheControl, CdnCacheError},
     redirect::{classify_redirect, is_scheme_downgrade, is_sensitive_redirect_header, parse_uri_origin, same_origin, RedirectError, RedirectRelation},
-    SliceSink, TypedHeader,
+    TypedHeader,
 };
 
 #[test]
@@ -148,23 +149,14 @@ fn w3c_baggage_parse_validate_and_encode_no_std() {
     let bag = Baggage::decode(raw).unwrap();
     assert_eq!((bag.len(), bag.is_empty()), (4, false));
     assert_eq!(bag.get(b"userId").unwrap().value, b"bob");
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = bag.encode(&mut sink).unwrap();
-    assert_eq!(&sink.as_slice()[..n], raw);
+    assert_eq!(enc_with(128, |s| bag.encode(s)), raw);
 
     // Encode members and properties
-    let mut out = [0u8; 128];
-    let mut s = SliceSink::new(&mut out);
     let members = [BaggageMember::new(b"k1", b"v1"), m1];
-    let n = encode_baggage(&members, &mut s).unwrap();
-    assert_eq!(&s.as_slice()[..n], b"k1=v1, serverNode=DF%2028;prop1=val1;flag;p2=");
+    assert_eq!(enc_with(128, |s| encode_baggage(&members, s)), b"k1=v1, serverNode=DF%2028;prop1=val1;flag;p2=");
 
-    let mut out2 = [0u8; 64];
-    let mut s2 = SliceSink::new(&mut out2);
     let props = [BaggageProperty { key: b"env", value: Some(b"prod") }, BaggageProperty { key: b"debug", value: None }];
-    let n2 = encode_baggage_member_with_properties(b"tenant", b"acme", &props, &mut s2).unwrap();
-    assert_eq!(&s2.as_slice()[..n2], b"tenant=acme;env=prod;debug");
+    assert_eq!(enc_with(64, |s| encode_baggage_member_with_properties(b"tenant", b"acme", &props, s)), b"tenant=acme;env=prod;debug");
 
     // Error cases
     assert_eq!(Baggage::parse(b"   "), Err(BaggageError::Empty));
@@ -177,10 +169,7 @@ fn w3c_baggage_parse_validate_and_encode_no_std() {
     assert_eq!(Baggage::parse(b"a=1, "), Err(BaggageError::Empty));
 
     // Sink overflow rolls back atomically
-    let mut tiny = [0u8; 4];
-    let mut tsink = SliceSink::new(&mut tiny);
-    assert_eq!(encode_baggage(&members, &mut tsink), Err(BaggageError::Overflow));
-    assert!(tsink.as_slice().is_empty());
+    assert_enc_err(4, BaggageError::Overflow, |s| encode_baggage(&members, s));
 }
 
 #[test]
@@ -193,25 +182,20 @@ fn rfc9213_cdn_cache_control_and_rfc9211_cache_status_no_std() {
     assert_eq!(cc.stale_while_revalidate, Some(30));
     assert_eq!(cc.stale_if_error, Some(86400));
 
-    let mut buf = [0u8; 128];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = cc.encode(&mut sink).unwrap();
-    assert_eq!(&sink.as_slice()[..n], b"max-age=600, s-maxage=1200, must-revalidate, stale-while-revalidate=30, stale-if-error=86400");
-    assert_eq!(CdnCacheControl::decode(sink.as_slice()), Ok(cc));
+    let cc_wire = enc_with(128, |s| cc.encode(s));
+    assert_eq!(cc_wire.as_slice(), b"max-age=600, s-maxage=1200, must-revalidate, stale-while-revalidate=30, stale-if-error=86400");
+    assert_eq!(CdnCacheControl::decode(&cc_wire), Ok(cc));
 
     // Builder + no-store
     let ns = CdnCacheControl::new().with_no_store(true).with_private(true);
-    let mut buf2 = [0u8; 64];
-    let mut sink2 = SliceSink::new(&mut buf2);
-    ns.encode(&mut sink2).unwrap();
-    assert_eq!(sink2.as_slice(), b"no-store, private");
+    assert_eq!(enc_with(64, |s| ns.encode(s)), b"no-store, private");
 
     // Invalid directives
     assert_eq!(CdnCacheControl::parse(b""), Err(CdnCacheError::Empty));
     assert_eq!(CdnCacheControl::parse(b"max-age=-5"), Err(CdnCacheError::InvalidDirective));
     assert_eq!(CdnCacheControl::parse(b"max-age=\"60\""), Err(CdnCacheError::InvalidDirective));
     assert_eq!(CdnCacheControl::parse(b"no-store=123"), Err(CdnCacheError::InvalidDirective));
-    assert_eq!(CdnCacheControl::new().encode(&mut SliceSink::new(&mut buf2)), Err(CdnCacheError::Empty));
+    assert_enc_err(64, CdnCacheError::Empty, |s| CdnCacheControl::new().encode(s));
 
     // RFC 9211 Cache-Status parse & encode
     let raw_cs = br#"OriginCache; hit; ttl=-5; key="k1"; detail=fast, "CDN Edge"; fwd=uri-miss; fwd-status=200; stored; collapsed=?0; detail="upstream ok""#;
@@ -237,11 +221,9 @@ fn rfc9213_cdn_cache_control_and_rfc9211_cache_status_no_std() {
     assert!(it.next().is_none());
 
     // Round-trip encode_cache_status
-    let mut cs_buf = [0u8; 256];
-    let mut cs_sink = SliceSink::new(&mut cs_buf);
-    let n_cs = encode_cache_status(&[e0, e1], &mut cs_sink).unwrap();
-    let reparsed_0 = parse_cache_status(&cs_sink.as_slice()[..n_cs]).next().unwrap().unwrap();
-    let reparsed_1 = parse_cache_status(&cs_sink.as_slice()[..n_cs]).nth(1).unwrap().unwrap();
+    let cs_wire = enc_with(256, |s| encode_cache_status(&[e0, e1], s));
+    let reparsed_0 = parse_cache_status(&cs_wire).next().unwrap().unwrap();
+    let reparsed_1 = parse_cache_status(&cs_wire).nth(1).unwrap().unwrap();
     assert_eq!((reparsed_0, reparsed_1), (e0, e1));
 
     // All standard fwd tokens round-trip
@@ -266,10 +248,7 @@ fn rfc9213_cdn_cache_control_and_rfc9211_cache_status_no_std() {
     assert_eq!(CacheStatus::parse(b"Edge; ttl=\"10\""), Err(CdnCacheError::InvalidDirective));
 
     // Atomic rollback on overflow
-    let mut tiny = [0u8; 4];
-    let mut tsink = SliceSink::new(&mut tiny);
-    assert_eq!(encode_cache_status(&[CacheStatusEntry::token(b"Edge").with_hit(true)], &mut tsink), Err(CdnCacheError::Overflow));
-    assert!(tsink.as_slice().is_empty());
+    assert_enc_err(4, CdnCacheError::Overflow, |s| encode_cache_status(&[CacheStatusEntry::token(b"Edge").with_hit(true)], s));
 }
 
 #[test]
@@ -289,14 +268,11 @@ fn redirect_uri_tail_rejects_ctls_and_spaces() {
         b"https://example.com#frag\x00tail",
         b"https://[::1]:8443/path\nfoo",
     ];
-    let mut host_buf = [0u8; 64];
     for &uri in bad_uris {
         assert_eq!(parse_uri_origin(uri), Err(RedirectError::InvalidUri), "expected InvalidUri for {uri:?}");
         assert_eq!(classify_redirect(b"https://example.com/start", uri), Err(RedirectError::InvalidUri), "classify_redirect should reject {uri:?}");
         assert_eq!(same_origin(b"https://example.com/start", uri), Err(RedirectError::InvalidUri), "same_origin should reject {uri:?}");
-        let mut sink = SliceSink::new(&mut host_buf);
-        assert_eq!(format_host_for_uri(uri, &mut sink), Err(RedirectError::InvalidUri), "format_host_for_uri should reject {uri:?}");
-        assert!(sink.as_slice().is_empty());
+        assert_enc_err(64, RedirectError::InvalidUri, |s| format_host_for_uri(uri, s));
     }
     // Valid path, query, and fragment bytes continue to parse cleanly.
     let ok = parse_uri_origin(b"https://example.com/p/q?a=1&b=2#frag").unwrap();
@@ -323,19 +299,15 @@ fn cdn_cache_builders_invalid_syntax_and_baggage_raw_properties() {
         .with_proxy_revalidate(true)
         .with_stale_while_revalidate(30)
         .with_stale_if_error(90);
-    let mut cc_buf = [0u8; 256];
-    let mut cc_sink = SliceSink::new(&mut cc_buf);
-    let n_cc = cc.encode(&mut cc_sink).unwrap();
-    assert_eq!(CdnCacheControl::parse(&cc_sink.as_slice()[..n_cc]), Ok(cc));
+    let cc_wire = enc_with(256, |s| cc.encode(s));
+    assert_eq!(CdnCacheControl::parse(&cc_wire), Ok(cc));
 
     // Exercise all CacheStatusEntry builder methods and round-trip encode -> parse
     let entry_tok =
         CacheStatusEntry::token(b"EdgeTok").with_hit(true).with_fwd(CacheStatusForward::Stale).with_fwd_status(200).with_ttl(45).with_stored(true).with_collapsed(false).with_key(b"k1").with_detail_token(b"fast-path");
     let entry_str = CacheStatusEntry::string(b"Edge Str").with_hit(false).with_detail(b"human detail");
-    let mut cs_buf = [0u8; 256];
-    let mut cs_sink = SliceSink::new(&mut cs_buf);
-    let n_cs = encode_cache_status(&[entry_tok, entry_str], &mut cs_sink).unwrap();
-    let mut parsed = parse_cache_status(&cs_sink.as_slice()[..n_cs]);
+    let cs_wire = enc_with(256, |s| encode_cache_status(&[entry_tok, entry_str], s));
+    let mut parsed = parse_cache_status(&cs_wire);
     assert_eq!(parsed.next().unwrap(), Ok(entry_tok));
     assert_eq!(parsed.next().unwrap(), Ok(entry_str));
     assert!(parsed.next().is_none());

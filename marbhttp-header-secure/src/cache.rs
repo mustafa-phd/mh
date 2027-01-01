@@ -232,10 +232,10 @@ pub const fn is_understood_status(status: u16) -> bool {
     }
 }
 
-/// Returns `true` if `method` is cacheable by default per RFC 9111 §3 (`GET` or `HEAD`).
+/// Returns `true` if `method` is cacheable by default per RFC 9111 §3 and `draft-ietf-httpbis-safe-method-w-body` (`GET`, `HEAD`, or `QUERY`).
 #[inline]
 pub const fn is_cacheable_method(method: &[u8]) -> bool {
-    matches!(method, b"GET" | b"HEAD")
+    matches!(method, b"GET" | b"HEAD" | b"QUERY")
 }
 
 #[inline]
@@ -859,6 +859,7 @@ struct ScannedResponse<'a> {
     last_modified: Option<HttpDate>,
     etag: Option<&'a [u8]>,
     first_vary: Option<&'a [u8]>,
+    no_vary_search: Option<&'a [u8]>,
     age: u32,
     flags: u8,
 }
@@ -892,6 +893,11 @@ fn scan_response_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedResp
                 match crate::cdn_cache::CdnCacheControl::parse(val) {
                     Ok(parsed) => out.cdn_cc.merge(cdn_cc_to_cache_control(parsed)),
                     Err(_) => out.flags |= SRESP_INVALID_CDN_CC,
+                }
+            } else if name.len() == 14 && (name[0] | 0x20) == b'n' && crate::_swar::eq_ascii_ci(name, b"no-vary-search") {
+                let trimmed = trim_ows(val);
+                if crate::cdn_cache::NoVarySearch::parse(trimmed).is_ok() {
+                    out.no_vary_search = Some(trimmed);
                 }
             }
             continue;
@@ -1418,7 +1424,7 @@ enum VarySource<'a> {
 }
 
 #[cfg(feature = "alloc")]
-fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8], host_bytes: Option<&[u8]>, etag_bytes: Option<&[u8]>, vary_src: VarySource<'_>) -> Option<CachePolicy> {
+fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8], host_bytes: Option<&[u8]>, etag_bytes: Option<&[u8]>, nvs_bytes: Option<&[u8]>, vary_src: VarySource<'_>) -> Option<CachePolicy> {
     let cap = meta.options.max_stored_bytes;
     let (vary_count, vary_len_mask, vary_first_mask) = match vary_src {
         VarySource::None => (0, 0, 0),
@@ -1431,7 +1437,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let max_total = cap.min(max_u32_str);
     let max_buf_len = vary_meta_bytes + max_total;
 
-    let base_total = method_bytes.len().checked_add(uri_bytes.len())?.checked_add(host_bytes.map_or(0, <[u8]>::len))?.checked_add(etag_bytes.map_or(0, <[u8]>::len))?;
+    let base_total = method_bytes.len().checked_add(uri_bytes.len())?.checked_add(host_bytes.map_or(0, <[u8]>::len))?.checked_add(etag_bytes.map_or(0, <[u8]>::len))?.checked_add(nvs_bytes.map_or(0, <[u8]>::len))?;
     if base_total > max_total {
         return None;
     }
@@ -1494,6 +1500,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     let uri = push_exact(&mut buf, uri_bytes);
     let host = host_bytes.map_or(RANGE_NONE, |h| push_exact(&mut buf, h));
     let etag = etag_bytes.map_or(RANGE_NONE, |e| push_exact(&mut buf, e));
+    let no_vary_search = nvs_bytes.map_or(RANGE_NONE, |n| push_exact(&mut buf, n));
 
     match vary_src {
         VarySource::None => {}
@@ -1524,7 +1531,7 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
             }
         }
     }
-    Some(CachePolicy { meta, buf, vary_len_mask, vary_first_mask, method, uri, host, etag, vary_count: vary_count as u8 })
+    Some(CachePolicy { meta, buf, vary_len_mask, vary_first_mask, method, uri, host, etag, no_vary_search, vary_count: vary_count as u8 })
 }
 
 /// Owned RFC 9111 HTTP Cache Policy decision engine (requires `alloc` or `std`).
@@ -1565,6 +1572,7 @@ pub struct CachePolicy {
     uri: ByteRange,
     host: ByteRange,
     etag: ByteRange,
+    no_vary_search: ByteRange,
     vary_count: u8,
 }
 
@@ -1584,7 +1592,7 @@ pub struct RevalidationResult {
 }
 
 #[cfg(feature = "alloc")]
-type PolicyTarget<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>, Option<&'a [u8]>);
+type PolicyTarget<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>);
 
 #[cfg(feature = "alloc")]
 macro_rules! forward_meta {
@@ -1618,18 +1626,18 @@ impl CachePolicy {
             return Self::non_storable(meta);
         }
         let meta = CachePolicyMeta::from_scanned(resp.status, &sreq, &sresp, true, false, options, (request_time, response_time));
-        Self::pack_with_response_vary(meta, (req.method, req.uri, sreq.host, sresp.etag), &sresp, req.headers, resp.headers)
+        Self::pack_with_response_vary(meta, (req.method, req.uri, sreq.host, sresp.etag, sresp.no_vary_search), &sresp, req.headers, resp.headers)
     }
 
     #[inline]
-    fn pack_or_non_storable(meta: CachePolicyMeta, method: &[u8], uri: &[u8], host: Option<&[u8]>, etag: Option<&[u8]>, vary_src: VarySource<'_>) -> Self {
-        pack_policy_arena(meta, method, uri, host, etag, vary_src).unwrap_or_else(|| Self::non_storable(meta))
+    fn pack_or_non_storable(meta: CachePolicyMeta, target: PolicyTarget<'_>, vary_src: VarySource<'_>) -> Self {
+        let (method, uri, host, etag, nvs) = target;
+        pack_policy_arena(meta, method, uri, host, etag, nvs, vary_src).unwrap_or_else(|| Self::non_storable(meta))
     }
 
     fn pack_with_response_vary(mut meta: CachePolicyMeta, target: PolicyTarget<'_>, sresp: &ScannedResponse<'_>, req_headers: &[(&[u8], &[u8])], resp_headers: &[(&[u8], &[u8])]) -> Self {
-        let (method, uri, host, etag) = target;
         if !sresp.has(SRESP_SAW_VARY) {
-            return Self::pack_or_non_storable(meta, method, uri, host, etag, VarySource::None);
+            return Self::pack_or_non_storable(meta, target, VarySource::None);
         }
         if !sresp.has(SRESP_MULTI_VARY)
             && let Some(val) = sresp.first_vary
@@ -1638,29 +1646,29 @@ impl CachePolicy {
             if let Some(f) = single {
                 let single_arr = [f];
                 let (len_mask, first_mask) = (1u64 << f.len().min(63), 1u32 << (f[0] & 31));
-                return Self::pack_or_non_storable(meta, method, uri, host, etag, VarySource::FromHeaders { fields: &single_arr, req_headers, len_mask, first_mask });
+                return Self::pack_or_non_storable(meta, target, VarySource::FromHeaders { fields: &single_arr, req_headers, len_mask, first_mask });
             }
             meta.flags |= META_VARY_ANY;
-            return Self::pack_or_non_storable(meta, method, uri, host, etag, VarySource::None);
+            return Self::pack_or_non_storable(meta, target, VarySource::None);
         }
         Self::pack_with_multi_vary(meta, target, sresp, req_headers, resp_headers)
     }
 
     #[inline(never)]
-    fn pack_with_multi_vary(mut meta: CachePolicyMeta, (method, uri, host, etag): PolicyTarget<'_>, sresp: &ScannedResponse<'_>, req_headers: &[(&[u8], &[u8])], resp_headers: &[(&[u8], &[u8])]) -> Self {
+    fn pack_with_multi_vary(mut meta: CachePolicyMeta, target: PolicyTarget<'_>, sresp: &ScannedResponse<'_>, req_headers: &[(&[u8], &[u8])], resp_headers: &[(&[u8], &[u8])]) -> Self {
         let mut fields: [&[u8]; MAX_VARY_FIELDS] = [b""; MAX_VARY_FIELDS];
         let (count, vary_any, len_mask, first_mask) = collect_vary_fields(sresp.first_vary, sresp.has(SRESP_MULTI_VARY), resp_headers, &mut fields);
         if vary_any {
             meta.flags |= META_VARY_ANY;
         }
         let vary_src = if vary_any || count == 0 { VarySource::None } else { VarySource::FromHeaders { fields: &fields[..count], req_headers, len_mask, first_mask } };
-        Self::pack_or_non_storable(meta, method, uri, host, etag, vary_src)
+        Self::pack_or_non_storable(meta, target, vary_src)
     }
 
     #[inline]
     fn non_storable(mut meta: CachePolicyMeta) -> Self {
         meta.set_storable(false);
-        Self { meta, buf: Vec::new(), vary_len_mask: 0, vary_first_mask: 0, method: ByteRange::default(), uri: ByteRange::default(), host: RANGE_NONE, etag: RANGE_NONE, vary_count: 0 }
+        Self { meta, buf: Vec::new(), vary_len_mask: 0, vary_first_mask: 0, method: ByteRange::default(), uri: ByteRange::default(), host: RANGE_NONE, etag: RANGE_NONE, no_vary_search: RANGE_NONE, vary_count: 0 }
     }
 
     /// Returns the underlying allocation-free [`CachePolicyMeta`].
@@ -1673,6 +1681,12 @@ impl CachePolicy {
     #[inline]
     pub fn etag(&self) -> Option<&[u8]> {
         self.etag.is_some().then(|| self.etag.get(&self.buf))
+    }
+
+    /// Returns the stored validated `No-Vary-Search` header bytes, if present.
+    #[inline]
+    pub fn no_vary_search(&self) -> Option<&[u8]> {
+        self.no_vary_search.is_some().then(|| self.no_vary_search.get(&self.buf))
     }
 
     forward_meta! {
@@ -1699,8 +1713,15 @@ impl CachePolicy {
             return None;
         }
         let stored_method = self.method.get(&self.buf);
-        if !method_matches(stored_method, req.method) || self.uri.get(&self.buf) != req.uri {
+        if !method_matches(stored_method, req.method) {
             return None;
+        }
+        let stored_uri = self.uri.get(&self.buf);
+        if stored_uri != req.uri {
+            let nvs_match = self.no_vary_search().is_some_and(|raw| crate::cdn_cache::NoVarySearch::parse(raw).is_ok_and(|nvs| nvs.urls_equivalent(stored_uri, req.uri)));
+            if !nvs_match {
+                return None;
+            }
         }
 
         let mut sreq = ScannedRequest::default();
@@ -1913,13 +1934,16 @@ impl CachePolicy {
             let va = if sresp.has(SRESP_SAW_VARY) { eval_vary_any(&sresp, resp.headers) } else { self.meta.vary_any() };
             return RevalidationResult { policy: Self::non_storable(make_meta(false, va)), modified: false };
         }
+        let old_nvs = self.no_vary_search();
         let etag_unchanged = sresp.etag.is_none_or(|new| old_etag == Some(new));
-        if !sresp.has(SRESP_SAW_VARY) && etag_unchanged {
+        let nvs_unchanged = sresp.no_vary_search.is_none_or(|new| old_nvs == Some(new));
+        if !sresp.has(SRESP_SAW_VARY) && etag_unchanged && nvs_unchanged {
             let mut policy = self.clone();
             policy.meta = make_meta(true, self.meta.vary_any());
             return RevalidationResult { policy, modified: false };
         }
-        let (stored_uri, stored_host, merged_etag) = (self.uri.get(&self.buf), self.host.is_some().then(|| self.host.get(&self.buf)), sresp.etag.or(old_etag));
+        let (stored_uri, stored_host, merged_etag, merged_nvs) = (self.uri.get(&self.buf), self.host.is_some().then(|| self.host.get(&self.buf)), sresp.etag.or(old_etag), sresp.no_vary_search.or(old_nvs));
+        let target = (stored_method, stored_uri, stored_host, merged_etag, merged_nvs);
         let policy = if !sresp.has(SRESP_SAW_VARY) {
             let va = self.meta.vary_any();
             let vary_src = if va || self.vary_count == 0 {
@@ -1927,9 +1951,9 @@ impl CachePolicy {
             } else {
                 VarySource::CopyExisting { count: self.vary_count as usize, old_buf: &self.buf, len_mask: self.vary_len_mask, first_mask: self.vary_first_mask }
             };
-            Self::pack_or_non_storable(make_meta(true, va), stored_method, stored_uri, stored_host, merged_etag, vary_src)
+            Self::pack_or_non_storable(make_meta(true, va), target, vary_src)
         } else {
-            Self::pack_with_response_vary(make_meta(true, false), (stored_method, stored_uri, stored_host, merged_etag), &sresp, req.headers, resp.headers)
+            Self::pack_with_response_vary(make_meta(true, false), target, &sresp, req.headers, resp.headers)
         };
         RevalidationResult { policy, modified: false }
     }

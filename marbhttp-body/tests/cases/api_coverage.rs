@@ -232,8 +232,8 @@ mod alloc_coverage {
     use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithms, DigestHeaderKind};
     use marbhttp_body::multipart::{BodyMultipart, MultipartBodyBuilder, MultipartConfig, MultipartDecoder};
 
-    use crate::body_drain::drain_body_data;
-    use crate::codec_driver::{codec_all, run_codec_chunked};
+    use crate::common::codec::drain_body_data;
+    use crate::common::codec::{codec_all, run_codec_chunked};
 
     /// Exercises `oneshot_lz77_scan_chunked` thoroughly across:
     /// 1. Exact u16 window boundary lengths (65_533..=65_538),

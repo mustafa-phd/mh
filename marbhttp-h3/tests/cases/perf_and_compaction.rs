@@ -1,5 +1,5 @@
 use marbhttp_h3::quic::{encode_quic_packet_header, encode_quic_packet_header_into_slice, QuicPacketHeader};
-use marbhttp_h3::{encode_h3_frame, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Role, QpackDecoder, QpackEncoder, QpackScratch};
+use marbhttp_h3::{encode_h3_frame, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Role, QpackScratch};
 
 #[test]
 fn frame_header_encode_into_slice_parity_and_bounds() {
@@ -61,8 +61,8 @@ fn quic_packet_header_encode_into_slice_parity_and_bounds() {
 
 #[test]
 fn stream_registry_64_concurrent_streams_parity() {
-    let mut client = H3Connection::new_client_established(H3Config::new());
-    let mut server = H3Connection::with_role_established(H3Config::new(), H3Role::Server);
+    let mut client = H3Connection::new_client_established(crate::common::h3_cfg());
+    let mut server = H3Connection::with_role_established(crate::common::h3_cfg(), H3Role::Server);
     let req_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/upload"), (b"content-length", b"4")];
 
     // Open 64 concurrent bidirectional request streams (IDs 0, 4, 8, ..., 252).
@@ -95,9 +95,9 @@ fn stream_registry_64_concurrent_streams_parity() {
 
 #[test]
 fn qpack_lazy_inline_refs_materialize_before_eviction_and_second_stream() {
-    let mut enc = QpackEncoder::new(256, true);
+    let mut enc = crate::common::qenc(256, true);
     enc.set_max_blocked_streams(16);
-    let mut dec = QpackDecoder::new(256, 16);
+    let mut dec = crate::common::qdec(256, 16);
     let mut scratch = QpackScratch::new();
 
     let hdrs_a: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/items"), (b"x-tenant", b"alpha-tenant-0001")];

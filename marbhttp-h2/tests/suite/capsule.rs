@@ -1,5 +1,5 @@
 use super::common::{assert_sink_too_small, ext_connect_pair as setup_ext_connect_pair, feed_capsule_collect, open_ext_connect as open_ext_stream, rst_f};
-use marbhttp_h2::{decode_capsule, encode_capsule, Capsule, CapsuleReader, H2Config, H2Connection, H2Error, H2Event, StreamState, CAPSULE_TYPE_DATAGRAM};
+use marbhttp_h2::{decode_capsule, encode_capsule, Capsule, CapsuleReader, H2Connection, H2Error, H2Event, StreamState, CAPSULE_TYPE_DATAGRAM};
 
 fn enc_dgram(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -17,7 +17,7 @@ fn send_recv_data(cli: &mut H2Connection, srv: &mut H2Connection, sid: u32, payl
 
 #[test]
 fn capsule_half_closed_local_eof_complete_and_split() {
-    let (mut srv, mut cli) = setup_ext_connect_pair(H2Config::new());
+    let (mut srv, mut cli) = setup_ext_connect_pair(super::common::h2_cfg());
     let sid = open_ext_stream(&mut cli, &mut srv, b"/eof");
     srv.send_data(sid, b"", true, &mut Vec::new()).unwrap();
     assert_eq!(srv.stream_state(sid), StreamState::HalfClosedLocal);
@@ -38,7 +38,7 @@ fn capsule_half_closed_local_eof_complete_and_split() {
 
 #[test]
 fn capsule_half_closed_local_truncated_eof_returns_error_and_zeroes_buffer() {
-    let (mut srv, mut cli) = setup_ext_connect_pair(H2Config::new());
+    let (mut srv, mut cli) = setup_ext_connect_pair(super::common::h2_cfg());
     let sid = open_ext_stream(&mut cli, &mut srv, b"/trunc-eof");
     srv.send_data(sid, b"", true, &mut Vec::new()).unwrap();
 
@@ -50,7 +50,7 @@ fn capsule_half_closed_local_truncated_eof_returns_error_and_zeroes_buffer() {
 
 #[test]
 fn capsule_rst_stream_clears_pending_eof_state_immediately() {
-    let (mut srv, mut cli) = setup_ext_connect_pair(H2Config::new());
+    let (mut srv, mut cli) = setup_ext_connect_pair(super::common::h2_cfg());
     let sid = open_ext_stream(&mut cli, &mut srv, b"/rst-eof");
     srv.send_data(sid, b"", true, &mut Vec::new()).unwrap();
 
@@ -91,7 +91,7 @@ fn capsule_reader_helpers_and_cross_stream_buffer_cap() {
     reader.clear();
     assert_eq!((reader.buffered_len(), reader.is_empty()), (0, true));
 
-    let (mut srv, mut cli) = setup_ext_connect_pair(H2Config::new().with_max_body(16));
+    let (mut srv, mut cli) = setup_ext_connect_pair(super::common::h2_cfg().with_max_body(16));
     let (s1, s3, big) = (open_ext_stream(&mut cli, &mut srv, b"/c1"), open_ext_stream(&mut cli, &mut srv, b"/c3"), enc_dgram(&[0x55; 12]));
     srv.feed_capsule_data(s1, &big[..12], false, |_, _| {}).unwrap();
     assert_eq!(srv.capsule_buffered_bytes(), 10);
@@ -101,7 +101,7 @@ fn capsule_reader_helpers_and_cross_stream_buffer_cap() {
 
 #[test]
 fn send_capsule_enforces_flow_control_window() {
-    let (mut srv, mut cli) = setup_ext_connect_pair(H2Config::new().with_initial_window_size(8));
+    let (mut srv, mut cli) = setup_ext_connect_pair(super::common::h2_cfg().with_initial_window_size(8));
     let (sid, mut out) = (open_ext_stream(&mut cli, &mut srv, b"/fc"), Vec::new());
     assert_eq!(cli.send_capsule(sid, &Capsule::Datagram { payload: b"0123456789" }, false, &mut out), Err(H2Error::FlowControlError));
     assert!(out.is_empty());

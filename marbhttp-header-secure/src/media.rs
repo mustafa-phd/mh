@@ -426,7 +426,11 @@ pub struct MediaType<'a> {
     charset_sp: (u32, u32),
     boundary_sp: (u32, u32),
 }
-macro_rules! def_media_consts { ($($c:ident => ($t:literal, $s:literal)),* $(,)?) => { impl MediaType<'_> { $(#[doc = concat!("`", $t, "/", $s, "`")] pub const $c: MediaType<'static> = MediaType::new($t.as_bytes(), $s.as_bytes());)* }
+macro_rules! def_media_consts {
+    ($($c:ident => ($t:literal, $s:literal)),* $(,)?) => {
+        impl MediaType<'_> {
+            $(#[doc = concat!("`", $t, "/", $s, "`")] pub const $c: MediaType<'static> = MediaType::new($t.as_bytes(), $s.as_bytes());)*
+        }
         $(#[doc = concat!("`", $t, "/", $s, "` media type constant.")] pub const $c: MediaType<'static> = MediaType::$c;)* }; }
 def_media_consts!(
         TEXT_PLAIN => ("text", "plain"), TEXT_HTML => ("text", "html"), TEXT_CSS => ("text", "css"), TEXT_EVENT_STREAM => ("text", "event-stream"),
@@ -1933,8 +1937,8 @@ fn validate_token_field(s: &[u8], invalid_err: MediaTypeBuildError) -> Result<()
     }
 }
 
-#[inline]
-fn write_media_head<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], out: &mut S) -> Result<(), MediaTypeBuildError> {
+#[inline(never)]
+fn write_media_head(ty: &[u8], subtype: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
     validate_token_field(ty, MediaTypeBuildError::InvalidType)?;
     validate_token_field(subtype, MediaTypeBuildError::InvalidSubtype)?;
     crate::write_atomic(out, |o| {
@@ -1946,8 +1950,8 @@ fn write_media_head<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], out:
     .map(|_| ())
 }
 
-#[inline]
-fn write_media_param<S: crate::ByteSink + ?Sized>(name: &[u8], value: &[u8], out: &mut S) -> Result<(), MediaTypeBuildError> {
+#[inline(never)]
+fn write_media_param(name: &[u8], value: &[u8], out: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
     validate_token_field(name, MediaTypeBuildError::InvalidParamName)?;
     crate::write_atomic(out, |o| {
         o.try_extend_from_slice(b"; ")?;
@@ -2007,7 +2011,7 @@ impl<'a, S: crate::ByteSink + ?Sized> MediaTypeBuilder<'a, S> {
     #[inline(always)]
     pub fn new(ty: &[u8], subtype: &[u8], out: &'a mut S) -> Result<Self, MediaTypeBuildError> {
         let start = out.len();
-        write_media_head(ty, subtype, out)?;
+        write_media_head(ty, subtype, &mut crate::sink::DynSinkRef(out))?;
         Ok(Self { out, start })
     }
 
@@ -2016,7 +2020,7 @@ impl<'a, S: crate::ByteSink + ?Sized> MediaTypeBuilder<'a, S> {
     /// On error, `out` is rolled back atomically to its length prior to this call.
     #[inline(always)]
     pub fn param(&mut self, name: &[u8], value: &[u8]) -> Result<&mut Self, MediaTypeBuildError> {
-        write_media_param(name, value, self.out)?;
+        write_media_param(name, value, &mut crate::sink::DynSinkRef(self.out))?;
         Ok(self)
     }
 
@@ -2051,9 +2055,8 @@ impl<'a, S: crate::ByteSink + ?Sized> MediaTypeBuilder<'a, S> {
     }
 }
 
-/// Encodes a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) atomically into `out`.
-#[inline]
-pub fn encode_media_type<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, MediaTypeBuildError> {
+#[inline(never)]
+fn encode_media_type_dyn(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], out: &mut dyn crate::ByteSink) -> Result<usize, MediaTypeBuildError> {
     crate::write_atomic(out, |o| {
         write_media_head(ty, subtype, o)?;
         for &(k, v) in params {
@@ -2061,6 +2064,12 @@ pub fn encode_media_type<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8],
         }
         Ok(())
     })
+}
+
+/// Encodes a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) atomically into `out`.
+#[inline]
+pub fn encode_media_type<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, MediaTypeBuildError> {
+    encode_media_type_dyn(ty, subtype, params, &mut crate::sink::DynSinkRef(out))
 }
 
 /// Formats a validated RFC 9110 `Content-Type` header (`ty/subtype` + `params`) into `dst` without allocation.

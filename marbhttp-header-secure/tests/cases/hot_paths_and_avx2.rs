@@ -1,4 +1,4 @@
-use crate::common::enc_with;
+use crate::common::{assert_enc_err, enc_with, with_sink};
 use marbhttp_header_secure::{
     binary_http::{validate_trailer_allowlist, BinaryHttpError},
     capsule::{decode_raw_capsule, encode_raw_capsule_parts, CapsuleCodecError},
@@ -18,9 +18,9 @@ use marbhttp_header_secure::{
 
 #[test]
 fn avx2_header_value_boundaries_all_positions() {
-    let (cfg, mut out, valid) = (SecureConfig::default(), [0u8; 512], [b'a'; 256]);
+    let (cfg, valid) = (SecureConfig::default(), [b'a'; 256]);
     for len in [31usize, 32, 33, 47, 48, 63, 64, 65, 95, 96, 127, 128, 129, 256] {
-        assert!(encode_http1_response_head(200, &[(b"x-test", &valid[..len])], &cfg, &mut SliceSink::new(&mut out)).is_ok(), "valid len={len}");
+        assert!(with_sink::<512, _>(|s| encode_http1_response_head(200, &[(b"x-test", &valid[..len])], &cfg, s)).0.is_ok(), "valid len={len}");
         for &pos in &[0, 1, 15, 16, 31, len.saturating_sub(32), len.saturating_sub(16), len - 1] {
             if pos >= len {
                 continue;
@@ -29,7 +29,7 @@ fn avx2_header_value_boundaries_all_positions() {
                 let mut buf = [b'x'; 256];
                 buf[pos] = bad;
                 assert_eq!(
-                    encode_http1_response_head(200, &[(b"x-test", &buf[..len])], &cfg, &mut SliceSink::new(&mut out)),
+                    with_sink::<512, _>(|s| encode_http1_response_head(200, &[(b"x-test", &buf[..len])], &cfg, s)).0,
                     Err(Http1EncodeError::Security(SecureError::MalformedHeaderValue)),
                     "bad=0x{bad:02x} pos={pos} len={len}"
                 );
@@ -37,7 +37,7 @@ fn avx2_header_value_boundaries_all_positions() {
             if pos > 0 && pos + 1 < len {
                 let mut buf = [b'x'; 256];
                 buf[pos] = b'\t';
-                assert!(encode_http1_response_head(200, &[(b"x-test", &buf[..len])], &cfg, &mut SliceSink::new(&mut out)).is_ok(), "HTAB pos={pos} len={len}");
+                assert!(with_sink::<512, _>(|s| encode_http1_response_head(200, &[(b"x-test", &buf[..len])], &cfg, s)).0.is_ok(), "HTAB pos={pos} len={len}");
             }
         }
     }
@@ -52,7 +52,7 @@ fn huffman_short_and_long_sink_decode_boundaries() {
         let n = huffman_decode_into_slice(&enc[..elen], &mut slice_out).unwrap();
         assert_eq!((&slice_out[..n], enc_with(512, |s| huffman_decode_into(&enc[..elen], s, 512)).as_slice()), (plain, plain));
         if !plain.is_empty() {
-            assert_eq!(huffman_decode_into(&enc[..elen], &mut SliceSink::new(&mut [0u8; 512]), plain.len() - 1), Err(HuffmanError::OutputTooLarge));
+            assert_eq!(with_sink::<512, _>(|s| huffman_decode_into(&enc[..elen], s, plain.len() - 1)).0, Err(HuffmanError::OutputTooLarge));
         }
     }
 }
@@ -208,7 +208,7 @@ fn slab_priority_scheduler_pop_or_rotate_next_and_extensions_contains() {
 #[test]
 fn websocket_encoders_slice_overflow_and_round_trip() {
     let upg = Upgrade::parse(b"h2c, websocket, HTTP/2.0").unwrap();
-    assert_eq!(upg.encode(&mut SliceSink::new(&mut [0u8; 4])), Err(SinkOverflow));
+    assert_enc_err(4, SinkOverflow, |s| upg.encode(s));
     assert_eq!(enc_with(128, |s| upg.encode(s)), b"h2c, websocket, HTTP/2.0");
     assert_eq!(enc_with(64, |s| SecWebSocketProtocol::parse(b"chat, superchat, graphql-ws").unwrap().encode(s)), b"chat, superchat, graphql-ws");
     let exts = SecWebSocketExtensions::parse(b"permessage-deflate; client_max_window_bits=15; server_no_context_takeover, x-custom; foo=\"bar\\\"baz\"").unwrap();
@@ -341,7 +341,7 @@ fn digest_trusted_iter_and_flattened_encoders() {
     let wd = WantContentDigest::parse(b"sha-512=10, sha-256=5, custom-alg=0").unwrap();
     assert_eq!((wd.get(b"sha-512"), wd.get(b"sha-256"), wd.get(b"custom-alg"), wd.get(b"missing")), (Some(10), Some(5), Some(0), None));
     assert_eq!(enc_with(128, |s| encode_want_digests(&[DigestPreference { algorithm: b"sha-512", weight: 10 }, DigestPreference { algorithm: b"sha-256", weight: 5 }], s)), b"sha-512=10, sha-256=5");
-    assert_eq!(encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 11 }], &mut SliceSink::new(&mut [0u8; 64])), Err(DigestError::InvalidPreference));
+    assert_enc_err(64, DigestError::InvalidPreference, |s| encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 11 }], s));
 }
 
 #[test]
@@ -351,9 +351,7 @@ fn ext_value_decode_pure_ascii_and_utf8_percent_coalescing() {
     let cd_utf8 = parse_content_disposition(b"attachment; filename*=UTF-8'en'report%202026%20%E2%9C%93%20%C3%A9t%C3%A9%20final.pdf").unwrap();
     assert_eq!(enc_with(128, |s| cd_utf8.filename_ext.unwrap().decode(s)), "report 2026 ✓ été final.pdf".as_bytes());
     let cd_bad = parse_content_disposition(b"attachment; filename*=UTF-8''ok%FFbad").unwrap();
-    let mut out = [0u8; 64];
-    let mut sink = SliceSink::new(&mut out);
-    assert_eq!((cd_bad.filename_ext.unwrap().decode(&mut sink), sink.len()), (Err(DispositionError::InvalidUtf8), 0));
+    assert_enc_err(64, DispositionError::InvalidUtf8, |s| cd_bad.filename_ext.unwrap().decode(s));
 }
 
 #[test]
@@ -406,7 +404,7 @@ fn hot_path_validation_underscore_17_32_connection_and_ge32_values() {
         altsvc::{encode_entries, AltSvc, AltSvcEntry},
         redirect::{classify_redirect, format_host_for_uri, parse_uri_origin, RedirectError, RedirectRelation},
         server_timing::{encode_server_timing, parse_server_timing, ServerTimingMetric},
-        validate_preparsed_request_headers, validate_request_headers_strict, Header, SecureError, SliceSink, Span,
+        validate_preparsed_request_headers, validate_request_headers_strict, Header, SecureError, Span,
     };
 
     // 1. Single-token custom Connection header stays valid; framing header in Connection rejected
@@ -447,26 +445,19 @@ fn hot_path_validation_underscore_17_32_connection_and_ge32_values() {
     }
 
     // 4. Alt-Svc merged :port" encoding, Server-Timing SWAR scan, Redirect single-pass scan
-    let mut abuf = [0u8; 128];
-    let mut asink = SliceSink::new(&mut abuf);
-    encode_entries(&[AltSvcEntry::new(b"h3", Some(b"cdn.example.com"), 443).with_max_age(3600).with_persist(true), AltSvcEntry::new(b"h2", None, 8443)], &mut asink).unwrap();
-    assert_eq!(asink.as_slice(), b"h3=\"cdn.example.com:443\"; ma=3600; persist=1, h2=\":8443\"");
-    assert_eq!(AltSvc::parse(asink.as_slice()).unwrap().iter().count(), 2);
+    let awire = enc_with(128, |s| encode_entries(&[AltSvcEntry::new(b"h3", Some(b"cdn.example.com"), 443).with_max_age(3600).with_persist(true), AltSvcEntry::new(b"h2", None, 8443)], s));
+    assert_eq!(awire.as_slice(), b"h3=\"cdn.example.com:443\"; ma=3600; persist=1, h2=\":8443\"");
+    assert_eq!(AltSvc::parse(&awire).unwrap().iter().count(), 2);
 
-    let mut stbuf = [0u8; 128];
-    let mut stsink = SliceSink::new(&mut stbuf);
-    encode_server_timing(&[ServerTimingMetric::new(b"database-query-primary").with_dur(b"12.34").with_desc(b"hit")], &mut stsink).unwrap();
-    let parsed_m = parse_server_timing(stsink.as_slice()).next().unwrap().unwrap();
+    let stwire = enc_with(128, |s| encode_server_timing(&[ServerTimingMetric::new(b"database-query-primary").with_dur(b"12.34").with_desc(b"hit")], s));
+    let parsed_m = parse_server_timing(&stwire).next().unwrap().unwrap();
     assert_eq!((parsed_m.name, parsed_m.dur, parsed_m.desc), (b"database-query-primary".as_slice(), Some(b"12.34".as_slice()), Some(b"hit".as_slice())));
 
     assert_eq!(parse_uri_origin(b"https://user:pass@example.com/a"), Err(RedirectError::InvalidUri));
     assert_eq!(parse_uri_origin(b"https://example.com/a\r\nb"), Err(RedirectError::InvalidUri));
     assert_eq!(classify_redirect(b"https://example.com:443/a", b"https://example.com/b").unwrap(), RedirectRelation::SameOrigin);
     assert_eq!(classify_redirect(b"https://example.com/a", b"http://example.com/b").unwrap(), RedirectRelation::SchemeDowngrade);
-    let mut hbuf = [0u8; 64];
-    let mut hsink = SliceSink::new(&mut hbuf);
-    format_host_for_uri(b"https://example.com:8443/path", &mut hsink).unwrap();
-    assert_eq!(hsink.as_slice(), b"example.com:8443");
+    assert_eq!(enc_with(64, |s| format_host_for_uri(b"https://example.com:8443/path", s)), b"example.com:8443");
 }
 
 #[test]
