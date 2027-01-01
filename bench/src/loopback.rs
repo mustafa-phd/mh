@@ -67,6 +67,199 @@ impl HttpbinLoopback {
         self.handle.join().map_err(|_| "httpbin thread panicked".to_string())?.map_err(|e| e.to_string())
     }
 }
+
+pub struct HttpResp {
+    pub status: u16,
+    pub raw_head: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+impl HttpResp {
+    pub fn hdr(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers.iter().find(|(k, _)| k == &lower).map(|(_, v)| v.as_str())
+    }
+    pub fn hdrs_all(&self, name: &str) -> Vec<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers.iter().filter(|(k, _)| k == &lower).map(|(_, v)| v.as_str()).collect()
+    }
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+pub struct HttpbinTestServer {
+    pub addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<std::io::Result<()>>>,
+}
+impl HttpbinTestServer {
+    pub fn start() -> Self {
+        let srv = HttpbinLoopback::spawn().expect("spawn httpbin test server");
+        Self { addr: srv.addr, stop: srv.stop, handle: Some(srv.handle) }
+    }
+    pub fn send_raw(&self, req: &[u8]) -> HttpResp {
+        let mut stream = TcpStream::connect(self.addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        stream.write_all(req).expect("write");
+        read_http_response(&mut stream, req.starts_with(b"HEAD "))
+    }
+    pub fn request(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> HttpResp {
+        let mut raw = Vec::with_capacity(256 + body.len());
+        let _ = write!(raw, "{method} {path} HTTP/1.1\r\n");
+        let (mut has_host, mut has_cl, mut has_te, mut has_conn) = (false, false, false, false);
+        for &(k, v) in headers {
+            if k.eq_ignore_ascii_case("host") {
+                has_host = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                has_cl = true;
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                has_te = true;
+            } else if k.eq_ignore_ascii_case("connection") {
+                has_conn = true;
+            }
+            let _ = write!(raw, "{k}: {v}\r\n");
+        }
+        if !has_host {
+            raw.extend_from_slice(b"Host: localhost\r\n");
+        }
+        if !body.is_empty() && !has_cl && !has_te {
+            let _ = write!(raw, "Content-Length: {}\r\n", body.len());
+        }
+        if !has_conn {
+            raw.extend_from_slice(b"Connection: close\r\n");
+        }
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(body);
+        self.send_raw(&raw)
+    }
+    pub fn get(&self, path: &str) -> HttpResp {
+        self.request("GET", path, &[], b"")
+    }
+}
+impl Drop for HttpbinTestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub fn read_http_response(stream: &mut TcpStream, is_head: bool) -> HttpResp {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut tmp).expect("read head");
+        assert!(n > 0, "unexpected EOF before header end");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let raw_head = String::from_utf8_lossy(&buf[..head_end - 4]).into_owned();
+    let mut lines = raw_head.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line.split_whitespace().nth(1).expect("status code").parse().expect("u16 status");
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim().to_owned();
+            if kl == "content-length" {
+                content_length = vt.parse().ok();
+            } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+            headers.push((kl, vt));
+        }
+    }
+    let mut body = buf[head_end..].to_vec();
+    if is_head || status == 204 || status == 304 || (100..200).contains(&status) {
+        return HttpResp { status, raw_head, headers, body: Vec::new() };
+    }
+    if is_chunked {
+        loop {
+            if body.windows(5).any(|w| w == b"0\r\n\r\n") || body.starts_with(b"0\r\n\r\n") {
+                break;
+            }
+            let n = stream.read(&mut tmp).expect("read chunked");
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        let decoded = decode_chunked_simple(&body);
+        return HttpResp { status, raw_head, headers, body: decoded };
+    }
+    if let Some(cl) = content_length {
+        while body.len() < cl {
+            let n = stream.read(&mut tmp).expect("read cl body");
+            assert!(n > 0, "unexpected EOF reading CL body");
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(cl);
+    }
+    HttpResp { status, raw_head, headers, body }
+}
+
+pub fn decode_chunked_simple(wire: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < wire.len() {
+        let crlf = wire[pos..].windows(2).position(|w| w == b"\r\n").expect("chunk size crlf");
+        let sz_str = std::str::from_utf8(&wire[pos..pos + crlf]).expect("chunk size utf8").trim();
+        let sz = usize::from_str_radix(sz_str, 16).expect("hex size");
+        pos += crlf + 2;
+        if sz == 0 {
+            break;
+        }
+        out.extend_from_slice(&wire[pos..pos + sz]);
+        pos += sz + 2;
+    }
+    out
+}
+
+pub fn verify_httpbin_core_probes(addr: SocketAddr) -> Result<(), String> {
+    let r1 = h1_exchange(addr, b"GET /get?probe=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let r1s = String::from_utf8_lossy(&r1);
+    if !r1s.starts_with("HTTP/1.1 200 ") || !r1s.contains("\"probe\": \"1\"") {
+        return Err(format!("httpbin /get mismatch: {r1s}"));
+    }
+    let r2 = h1_exchange(addr, b"GET /status/204 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    if !r2.starts_with(b"HTTP/1.1 204 ") {
+        return Err("httpbin /status/204 did not return 204".into());
+    }
+    let r3 = h1_exchange(addr, b"GET /gzip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let sep = r3.windows(4).position(|w| w == b"\r\n\r\n").ok_or("httpbin /gzip missing header terminator")?;
+    let r3h = String::from_utf8_lossy(&r3[..sep]).to_ascii_lowercase();
+    let r3b = &r3[sep + 4..];
+    if !r3h.starts_with("http/1.1 200 ") || !r3h.contains("content-encoding: gzip") || r3b.len() < 2 || r3b[0] != 0x1f || r3b[1] != 0x8b {
+        return Err("httpbin /gzip did not return valid gzip response".into());
+    }
+    let r4 = h1_exchange(addr, b"POST /anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")?;
+    if !r4.starts_with(b"HTTP/1.1 400 ") {
+        return Err("httpbin did not reject CL+TE smuggling probe with 400".into());
+    }
+    Ok(())
+}
+
+pub fn decompress_all<C: marbhttp_body::codec::StreamCodec>(mut dec: C, wire: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 128 * 1024];
+    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    loop {
+        let p = dec.process(&wire[in_pos..], &mut out[out_pos..], true).expect("decompress");
+        in_pos += p.consumed;
+        out_pos += p.produced;
+        if p.finished {
+            out.truncate(out_pos);
+            return out;
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub enum QuicDir {
     Uni(bool),

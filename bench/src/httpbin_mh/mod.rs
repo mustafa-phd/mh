@@ -615,6 +615,29 @@ struct Connection {
     interest: u32,
 }
 
+#[derive(Clone, Copy)]
+enum NonBlockWrite {
+    Done,
+    WouldBlock,
+    Close,
+}
+
+fn write_all_nb(stream: &mut TcpStream, data: &[u8], pos: &mut usize, last_activity: &mut Instant, now: Instant) -> NonBlockWrite {
+    while *pos < data.len() {
+        match stream.write(&data[*pos..]) {
+            Ok(0) => return NonBlockWrite::Close,
+            Ok(n) => {
+                *pos += n;
+                *last_activity = now;
+            }
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => return NonBlockWrite::WouldBlock,
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return NonBlockWrite::Close,
+        }
+    }
+    NonBlockWrite::Done
+}
+
 impl Connection {
     fn new(stream: TcpStream, peer: SocketAddr, state: ConnState, now: Instant) -> Self {
         Self {
@@ -692,6 +715,13 @@ impl Connection {
         self.phase = ConnPhase::ClosingError { write_pos: 0 };
     }
 
+    fn enter_body_err(&mut self, err: SecureBodyError) {
+        match err {
+            SecureBodyError::BodyTooLarge => self.enter_error(413, "Payload Too Large"),
+            _ => self.enter_error(400, "Bad Request"),
+        }
+    }
+
     fn finish_request(&mut self, keep_alive: bool, total_consumed: usize, now: Instant) -> bool {
         if total_consumed < self.filled {
             self.state.read_buf.copy_within(total_consumed..self.filled, 0);
@@ -759,10 +789,7 @@ impl Connection {
                                 if outcome.is_chunked
                                     && let Err(err) = SecureBodyDecoder::from_secure_outcome(&outcome, BODY_CFG)
                                 {
-                                    match err {
-                                        SecureBodyError::BodyTooLarge => self.enter_error(413, "Payload Too Large"),
-                                        _ => self.enter_error(400, "Bad Request"),
-                                    }
+                                    self.enter_body_err(err);
                                     continue;
                                 }
                                 if outcome.version >= 1 && outcome.has_expect_100_continue() {
@@ -806,24 +833,14 @@ impl Connection {
                         Err(_) => return DriveStatus::Close,
                     }
                 }
-                ConnPhase::SendingContinue { mut offset, outcome, head_len, keep_alive } => {
-                    while offset < CONTINUE_100_BYTES.len() {
-                        match self.stream.write(&CONTINUE_100_BYTES[offset..]) {
-                            Ok(0) => return DriveStatus::Close,
-                            Ok(n) => {
-                                offset += n;
-                                self.last_activity = now;
-                            }
-                            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                                self.phase = ConnPhase::SendingContinue { offset, outcome, head_len, keep_alive };
-                                return DriveStatus::WaitIo;
-                            }
-                            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                            Err(_) => return DriveStatus::Close,
-                        }
+                ConnPhase::SendingContinue { mut offset, outcome, head_len, keep_alive } => match write_all_nb(&mut self.stream, CONTINUE_100_BYTES, &mut offset, &mut self.last_activity, now) {
+                    NonBlockWrite::Done => self.start_body_or_dispatch(outcome, head_len, keep_alive, now, allow_drip),
+                    NonBlockWrite::WouldBlock => {
+                        self.phase = ConnPhase::SendingContinue { offset, outcome, head_len, keep_alive };
+                        return DriveStatus::WaitIo;
                     }
-                    self.start_body_or_dispatch(outcome, head_len, keep_alive, now, allow_drip);
-                }
+                    NonBlockWrite::Close => return DriveStatus::Close,
+                },
                 ConnPhase::ReadingFixedBody { outcome, head_len, cl, mut got, keep_alive } => {
                     let mut closed = false;
                     while got < cl {
@@ -888,10 +905,7 @@ impl Connection {
                         }
                     }
                     if let Some(err) = body_err {
-                        match err {
-                            SecureBodyError::BodyTooLarge => self.enter_error(413, "Payload Too Large"),
-                            _ => self.enter_error(400, "Bad Request"),
-                        }
+                        self.enter_body_err(err);
                         continue;
                     }
                     if let Some(wire_len) = done_wire {
@@ -958,20 +972,13 @@ impl Connection {
                         plan.initial_delay = Duration::ZERO;
                     }
                     // Flush whatever is currently in resp_buf first.
-                    while write_pos < self.state.resp_buf.len() {
-                        match self.stream.write(&self.state.resp_buf[write_pos..]) {
-                            Ok(0) => return DriveStatus::Close,
-                            Ok(n) => {
-                                write_pos += n;
-                                self.last_activity = now;
-                            }
-                            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                                self.phase = ConnPhase::Dripping { next_at, plan, write_pos, head_flushed, final_sent, total_consumed };
-                                return DriveStatus::WaitIo;
-                            }
-                            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                            Err(_) => return DriveStatus::Close,
+                    match write_all_nb(&mut self.stream, &self.state.resp_buf, &mut write_pos, &mut self.last_activity, now) {
+                        NonBlockWrite::Done => {}
+                        NonBlockWrite::WouldBlock => {
+                            self.phase = ConnPhase::Dripping { next_at, plan, write_pos, head_flushed, final_sent, total_consumed };
+                            return DriveStatus::WaitIo;
                         }
+                        NonBlockWrite::Close => return DriveStatus::Close,
                     }
                     if !head_flushed {
                         head_flushed = true;
@@ -1078,20 +1085,9 @@ impl Connection {
                     return DriveStatus::WaitIo;
                 }
                 ConnPhase::ClosingError { mut write_pos } => {
-                    while write_pos < self.state.resp_buf.len() {
-                        match self.stream.write(&self.state.resp_buf[write_pos..]) {
-                            Ok(0) => return DriveStatus::Close,
-                            Ok(n) => {
-                                write_pos += n;
-                                self.last_activity = now;
-                            }
-                            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                                self.phase = ConnPhase::ClosingError { write_pos };
-                                return DriveStatus::WaitIo;
-                            }
-                            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                            Err(_) => return DriveStatus::Close,
-                        }
+                    if let NonBlockWrite::WouldBlock = write_all_nb(&mut self.stream, &self.state.resp_buf, &mut write_pos, &mut self.last_activity, now) {
+                        self.phase = ConnPhase::ClosingError { write_pos };
+                        return DriveStatus::WaitIo;
                     }
                     return DriveStatus::Close;
                 }
@@ -1137,12 +1133,8 @@ impl Connection {
         }
         let decoder = match SecureBodyDecoder::from_secure_outcome(&outcome, BODY_CFG) {
             Ok(d) => d,
-            Err(SecureBodyError::BodyTooLarge) => {
-                self.enter_error(413, "Payload Too Large");
-                return;
-            }
-            Err(_) => {
-                self.enter_error(400, "Bad Request");
+            Err(err) => {
+                self.enter_body_err(err);
                 return;
             }
         };
@@ -1924,17 +1916,7 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn spawn_test_server() -> (SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-        let addr = listener.local_addr().expect("local_addr");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            let _ = serve_listener(listener, Some(stop_bg));
-        });
-        (addr, stop, handle)
-    }
+    use crate::loopback::HttpbinTestServer;
 
     fn read_response_all(stream: &mut TcpStream) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1961,12 +1943,12 @@ mod tests {
 
     #[test]
     fn split_packet_64kb_post_does_not_stall() {
-        let (addr, stop, handle) = spawn_test_server();
+        let srv = HttpbinTestServer::start();
         let body = vec![b'a'; 64 * 1024];
         let head = format!("POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
 
         let t0 = Instant::now();
-        let mut stream = TcpStream::connect(addr).expect("connect");
+        let mut stream = TcpStream::connect(srv.addr).expect("connect");
         stream.set_nodelay(true).expect("nodelay");
         stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
         // Send headers first, pause briefly so server enters ReadingFixedBody and waits in epoll,
@@ -1979,10 +1961,6 @@ mod tests {
         }
         let resp = read_response_all(&mut stream);
         let elapsed = t0.elapsed();
-
-        stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(addr);
-        let _ = handle.join();
 
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {}", &text[..text.len().min(200)]);
@@ -2012,17 +1990,13 @@ mod tests {
 
     #[test]
     fn drip_caps_enforced_in_server_timing() {
-        let (addr, stop, handle) = spawn_test_server();
-        let mut stream = TcpStream::connect(addr).expect("connect");
+        let srv = HttpbinTestServer::start();
+        let mut stream = TcpStream::connect(srv.addr).expect("connect");
         stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
         // Request huge duration/delay/numbytes with HEAD so response is immediate after delay check;
         // verify Server-Timing reflects capped values (<= 10000 ms each) and Content-Length <= 65536.
         stream.write_all(b"HEAD /drip?duration=999999&delay=0&numbytes=99999999 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("write");
         let resp = read_response_all(&mut stream);
-
-        stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(addr);
-        let _ = handle.join();
 
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "resp={text}");
@@ -2097,16 +2071,12 @@ mod tests {
 
     #[test]
     fn expect_100_continue_oversized_body_returns_413_without_100_continue() {
-        let (addr, stop, handle) = spawn_test_server();
-        let mut stream = TcpStream::connect(addr).expect("connect");
+        let srv = HttpbinTestServer::start();
+        let mut stream = TcpStream::connect(srv.addr).expect("connect");
         stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
         let req = format!("POST /post HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", MAX_BODY_BYTES + 1);
         stream.write_all(req.as_bytes()).expect("write");
         let resp = read_response_all(&mut stream);
-
-        stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(addr);
-        let _ = handle.join();
 
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "expected 413 directly without 100 Continue, got: {text}");
@@ -2115,9 +2085,9 @@ mod tests {
 
     #[test]
     fn status_204_and_304_never_emit_message_body() {
-        let (addr, stop, handle) = spawn_test_server();
+        let srv = HttpbinTestServer::start();
         for path in ["/status/204", "/status/304", "/drip?code=204&numbytes=10&duration=0", "/drip?code=304&numbytes=10&duration=0"] {
-            let mut stream = TcpStream::connect(addr).expect("connect");
+            let mut stream = TcpStream::connect(srv.addr).expect("connect");
             stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
             let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             stream.write_all(req.as_bytes()).expect("write");
@@ -2131,9 +2101,6 @@ mod tests {
                 assert!(!head.to_ascii_lowercase().contains("transfer-encoding:"), "204 must not emit Transfer-Encoding: {head}");
             }
         }
-        stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(addr);
-        let _ = handle.join();
     }
 
     #[test]

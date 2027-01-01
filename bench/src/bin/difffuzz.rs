@@ -257,15 +257,29 @@ fn mutate_in_place(rng: &mut Rng, v: &mut Vec<u8>, kind: u8) {
         5 if kind >= 3 => v.push(rng.next_u64() as u8),
         6 if kind >= 4 => apply_byte_mutation(rng, v, toks, 5),
         4 | 5 if kind < 2 => {
-            let mut ls: Vec<&[u8]> = v.split(|&b| b == b'\n').collect();
-            if ls.len() > 3 {
-                let idx = 1 + rng.below(ls.len() - 2);
-                if op == 4 {
-                    ls.remove(idx);
-                } else {
-                    ls.insert(idx, ls[idx]);
+            let line_count = v.iter().filter(|&&b| b == b'\n').count() + 1;
+            if line_count > 3 {
+                let target = 1 + rng.below(line_count - 2);
+                let (mut cur, mut start) = (0usize, 0usize);
+                while cur < target {
+                    if let Some(rel) = v[start..].iter().position(|&b| b == b'\n') {
+                        start += rel + 1;
+                        cur += 1;
+                    } else {
+                        break;
+                    }
                 }
-                *v = ls.join(&b'\n');
+                let end = v[start..].iter().position(|&b| b == b'\n').map_or(v.len(), |r| start + r + 1);
+                if op == 4 {
+                    v.drain(start..end);
+                } else {
+                    let len = end - start;
+                    v.reserve(len);
+                    let old_len = v.len();
+                    v.resize(old_len + len, 0);
+                    v.copy_within(end..old_len, end + len);
+                    v.copy_within(start..end, end);
+                }
             }
         }
         6 if kind == 1 && v.len() >= 12 && v.starts_with(b"HTTP/1.") => v[9..12].copy_from_slice(MUT_CODES[rng.below(MUT_CODES.len())]),

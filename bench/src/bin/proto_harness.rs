@@ -15,7 +15,7 @@ items! {
     };
     use bench::{
         httpbin_mh,
-        loopback::{h1_exchange, handle_h1_bytes, serve_h1_conn, serve_h2_conn, verify_h1_loopback_suite, verify_h2c_loopback_roundtrip, verify_h3_wt_udp_loopback, HttpbinLoopback},
+        loopback::{handle_h1_bytes, serve_h1_conn, serve_h2_conn, verify_h1_loopback_suite, verify_h2c_loopback_roundtrip, verify_h3_wt_udp_loopback, verify_httpbin_core_probes, HttpbinLoopback},
         split_flag,
     };
     use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig};
@@ -152,28 +152,9 @@ items! {
     }
     fn verify_httpbin_loopback() -> Result<(), String> {
         let srv = HttpbinLoopback::spawn()?;
-        let addr = srv.addr;
-        let r1 = h1_exchange(addr, b"GET /get?probe=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-        let r1s = String::from_utf8_lossy(&r1);
-        if !r1s.starts_with("HTTP/1.1 200 ") || !r1s.contains("\"probe\": \"1\"") {
-            return Err(format!("httpbin /get mismatch: {r1s}"));
-        }
-        let r2 = h1_exchange(addr, b"GET /status/204 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-        if !r2.starts_with(b"HTTP/1.1 204 ") {
-            return Err("httpbin /status/204 did not return 204".into());
-        }
-        let r3 = h1_exchange(addr, b"GET /gzip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-        let sep = r3.windows(4).position(|w| w == b"\r\n\r\n").ok_or("httpbin /gzip missing header terminator")?;
-        let r3h = String::from_utf8_lossy(&r3[..sep]).to_ascii_lowercase();
-        let r3b = &r3[sep + 4..];
-        if !r3h.starts_with("http/1.1 200 ") || !r3h.contains("content-encoding: gzip") || r3b.len() < 2 || r3b[0] != 0x1f || r3b[1] != 0x8b {
-            return Err("httpbin /gzip did not return valid gzip response".into());
-        }
-        let r4 = h1_exchange(addr, b"POST /anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")?;
-        if !r4.starts_with(b"HTTP/1.1 400 ") {
-            return Err("httpbin did not reject CL+TE smuggling probe with 400".into());
-        }
-        srv.stop()
+        let res = verify_httpbin_core_probes(srv.addr);
+        srv.stop()?;
+        res
     }
     fn emit_qlog_trace(path: &Path) -> Result<usize, String> {
         if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p).map_err(|e| format!("create_dir_all: {e}"))?; }

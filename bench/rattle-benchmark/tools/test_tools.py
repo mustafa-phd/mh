@@ -250,6 +250,41 @@ class TestRattleBenchmarkTools(unittest.TestCase):
         self.assertIn('"pss_mb"', bench_src)
         self.assertIn('"p95_ms"', tail_src)
         self.assertIn('"pss_mb_after"', tail_src)
+        self.assertNotIn("/usr/lib/x86_64-linux-gnu/libmimalloc.so.3", bench_src)
+        self.assertNotIn("/usr/lib/x86_64-linux-gnu/libmimalloc.so.3", tail_src)
+
+    def test_mimalloc_detection_portable_and_env_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_so = Path(td) / "libmimalloc.so.3"
+            fake_so.write_bytes(b"")
+            with mock.patch.dict(os.environ, {"MIMALLOC_SO": str(fake_so)}, clear=False):
+                self.assertEqual(bench.detect_mimalloc_lib(), str(fake_so))
+                env = bench.resolve_variant_env("httpbin_mh-mi")
+                key = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+                self.assertEqual(env[key], str(fake_so))
+            with mock.patch.dict(os.environ, {"MIMALLOC_SO": str(Path(td) / "missing.so")}, clear=False):
+                self.assertIsNone(bench.detect_mimalloc_lib())
+                with self.assertRaises(RuntimeError):
+                    bench.resolve_variant_env("httpbin_mh-mi")
+
+    def test_judge_main_exits_nonzero_on_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            corpus = Path(td) / "corpus.jsonl"
+            corpus.write_text(json.dumps({"id": 1, "family": "get", "method": "GET", "path": "/get"}) + "\n")
+            ra = {"status": 200, "headers": [], "body": b"ok-a"}
+            rb = {"status": 500, "headers": [], "body": b"err-b"}
+            with mock.patch.object(sys, "argv", ["judge.py", "--a", "http://a", "--b", "http://b", "--corpus", str(corpus), "--no-log"]), \
+                 mock.patch.object(judge, "send", side_effect=[ra, rb]):
+                with self.assertRaises(SystemExit) as ctx:
+                    judge.main()
+                self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_proofs_sh_cleans_before_round_and_writes_marker(self):
+        src = (TOOLS_DIR / "proofs.sh").read_text()
+        self.assertIn('clean >/dev/null 2>&1', src)
+        self.assertIn("PROOF_MARKER", src)
+        self.assertIn(".verified-proofs", src)
+        self.assertIn("failed_rounds", src)
 
 
 if __name__ == "__main__":

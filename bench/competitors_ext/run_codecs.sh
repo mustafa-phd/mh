@@ -81,16 +81,16 @@ run_c_brotli_inproc() {
         [[ -n "${sizes}" ]] && dump_args+=(--sizes "${sizes}")
         local bin_path="${target_dir}/release/codecs-ext-bench"
         if [[ -x "${bin_path}" ]]; then
-            "${bin_path}" "${dump_args[@]}"
+            "${bin_path}" "${dump_args[@]}" >/dev/null
         else
-            (cd "${CODECS_DIR}" && CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="${rustflags}" cargo run --release -- "${dump_args[@]}")
+            (cd "${CODECS_DIR}" && CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="${rustflags}" cargo run --release -- "${dump_args[@]}" >/dev/null)
         fi
 
         local bench_args=(--corpus-dir "${tmp_dir}" --iters "${c_iters}")
         [[ -n "${mode}" ]] && bench_args+=(--mode "${mode}")
         [[ -n "${chunk_size}" ]] && bench_args+=(--chunk-size "${chunk_size}")
         [[ -n "${sizes}" ]] && bench_args+=(--sizes "${sizes}")
-        "${c_bin}" "${bench_args[@]}"
+        "${c_bin}" "${bench_args[@]}" 1>&2
     )
 }
 

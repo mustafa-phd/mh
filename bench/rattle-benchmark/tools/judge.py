@@ -38,6 +38,7 @@ import hashlib
 import http.client
 import json
 import re
+import sys
 import time
 import zlib
 from collections import Counter, defaultdict
@@ -281,6 +282,8 @@ def main():
     print(json.dumps(summary, ensure_ascii=False))
     for fp, v in list(report["fingerprints"].items())[:25]:
         print(f"  {v['count']:4d}  {fp}")
+    if matched != len(corpus) or prints:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,18 @@ source "${REPO_ROOT}/scripts/_bench_gate_common.sh"
 
 run_uwebsockets_e2e() {
     local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6" rustflags="$7"
-    local uws_bin="${UWS_E2E_BIN:-${CACHE_DIR}/bin/uws_e2e_server}"
+    local uws_bin="${UWS_E2E_BIN:-}"
+    if [[ -z "${uws_bin}" ]]; then
+        for cand in \
+            "${CACHE_DIR}/bin/uws_e2e_server" \
+            "${REPO_ROOT}/target/competitors-cache/bin/uws_e2e_server"; do
+            if [[ -x "${cand}" ]]; then
+                uws_bin="${cand}"
+                break
+            fi
+        done
+    fi
+    [[ -z "${uws_bin}" ]] && uws_bin="${CACHE_DIR}/bin/uws_e2e_server"
 
     if [[ ! -x "${uws_bin}" ]]; then
         if [[ "${offline}" -eq 1 ]]; then
@@ -53,18 +64,38 @@ run_uwebsockets_e2e() {
         elif command -v g++ >/dev/null 2>&1; then cxx="g++"
         elif command -v clang++ >/dev/null 2>&1; then cxx="clang++"
         fi
-        local uws_src="${CACHE_DIR}/src/uWebSockets"
-        local usockets_lib="${uws_src}/uSockets/uSockets.a"
-        if [[ -z "${cxx}" || ! -f "${uws_src}/src/App.h" || ! -f "${usockets_lib}" ]]; then
-            echo "[SKIP] uWebSockets live E2E server unavailable (missing C++20 compiler or cached uWebSockets/uSockets build under ${uws_src}); refusing to substitute parser microbench" >&2
+        local uws_src=""
+        for src_cand in \
+            "${CACHE_DIR}/src/uWebSockets" \
+            "${REPO_ROOT}/target/competitors-cache/src/uWebSockets"; do
+            if [[ -f "${src_cand}/src/App.h" ]]; then
+                uws_src="${src_cand}"
+                break
+            fi
+        done
+        if [[ -z "${uws_src}" && -n "${cxx}" ]] && command -v git >/dev/null 2>&1; then
+            uws_src="${CACHE_DIR}/src/uWebSockets"
+            mkdir -p "$(dirname "${uws_src}")"
+            if ! git clone --depth 1 --recurse-submodules https://github.com/uNetworking/uWebSockets.git "${uws_src}" >&2; then
+                rm -rf "${uws_src}"
+                uws_src=""
+            fi
+        fi
+        local usockets_lib="${uws_src:+${uws_src}/uSockets/uSockets.a}"
+        if [[ -n "${uws_src}" && ! -f "${usockets_lib}" && -d "${uws_src}/uSockets" ]] && command -v make >/dev/null 2>&1; then
+            make -C "${uws_src}/uSockets" WITH_LIBUV=0 WITH_OPENSSL=0 >&2 || true
+        fi
+        if [[ -z "${cxx}" || -z "${uws_src}" || ! -f "${uws_src}/src/App.h" || ! -f "${usockets_lib}" ]]; then
+            echo "[SKIP] uWebSockets live E2E server unavailable (missing C++20 compiler or cached uWebSockets/uSockets build under ${uws_src:-${CACHE_DIR}/src/uWebSockets}); refusing to substitute parser microbench" >&2
             return 0
         fi
         mkdir -p "$(dirname "${uws_bin}")"
-        if ! "${cxx}" -std=c++20 -O3 -march=native -DUWS_NO_ZLIB \
+        local build_err=""
+        if ! build_err="$("${cxx}" -std=c++20 -O3 -march=native -DUWS_NO_ZLIB \
             -I"${uws_src}/src" -I"${uws_src}/uSockets/src" \
             "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" "${usockets_lib}" -lz -lpthread \
-            -o "${uws_bin}" 2>/dev/null; then
-            echo "[SKIP] uWebSockets live E2E server build failed; refusing to substitute parser microbench" >&2
+            -o "${uws_bin}" 2>&1)"; then
+            echo "[SKIP] uWebSockets live E2E server build failed (${build_err%%$'\n'*}); refusing to substitute parser microbench" >&2
             return 0
         fi
     fi
@@ -110,7 +141,22 @@ run_uwebsockets_e2e() {
 
 run_quiche_e2e() {
     local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6"
-    local quiche_bin="${QUICHE_E2E_BIN:-${CACHE_DIR}/bin/quiche_e2e_bench}"
+    local quiche_bin="${QUICHE_E2E_BIN:-}"
+    if [[ -z "${quiche_bin}" ]]; then
+        for cand in \
+            "${CACHE_DIR}/bin/quiche_e2e_bench" \
+            "${REPO_ROOT}/target/competitors-h2-h3-cache/build/quiche_e2e_bench" \
+            "${REPO_ROOT}/target/competitors-cache/bin/quiche_e2e_bench"; do
+            if [[ -x "${cand}" ]]; then
+                quiche_bin="${cand}"
+                break
+            fi
+        done
+    fi
+    if [[ -z "${quiche_bin}" ]] && command -v quiche_e2e_bench >/dev/null 2>&1; then
+        quiche_bin="$(command -v quiche_e2e_bench)"
+    fi
+    [[ -z "${quiche_bin}" ]] && quiche_bin="${CACHE_DIR}/bin/quiche_e2e_bench"
 
     if [[ ! -x "${quiche_bin}" ]]; then
         local reason="binary not built at ${quiche_bin}"

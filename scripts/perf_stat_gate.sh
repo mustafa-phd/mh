@@ -235,13 +235,23 @@ def parse_perf_csv(path, workloads, fixed_iters):
 
 def load_workloads(json_path):
     if not os.path.isfile(json_path):
-        return 1
+        sys.stderr.write(f"[perf-stat] FAILED: benchmark JSON output not found: {json_path}\n")
+        sys.exit(1)
     try:
         with open(json_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        return max(1, len(data.get("results", [])))
-    except Exception:
-        return 1
+            raw = fh.read().lstrip()
+        if not raw:
+            raise ValueError("empty benchmark JSON output")
+        # `perf stat -r REPEAT` concatenates REPEAT JSON objects into stdout;
+        # decode the first complete JSON document cleanly.
+        data, _ = json.JSONDecoder().raw_decode(raw)
+        results = data.get("results", [])
+        if not isinstance(results, list) or len(results) == 0:
+            raise ValueError("benchmark JSON contains zero results")
+        return len(results)
+    except Exception as exc:
+        sys.stderr.write(f"[perf-stat] FAILED: could not parse workload count from {json_path}: {exc}\n")
+        sys.exit(1)
 
 report = {
     "schema_version": 2,
@@ -282,6 +292,7 @@ if compare_path:
         base = json.load(fh)
     base_benches = base.get("benchmarks", {})
     regressions = []
+    compared = 0
     print("\nBaseline comparison (per-op normalized):")
     for b in bins:
         cur = report["benchmarks"][b]
@@ -289,6 +300,7 @@ if compare_path:
         if not prev:
             print(f"  {b}: no baseline entry (skipping)")
             continue
+        compared += 1
         def pct(old, new):
             if old is None or new is None or old <= 0:
                 return None
@@ -312,6 +324,9 @@ if compare_path:
         for label, delta in [("L1-dcache-load-misses/op", l1_pct), ("branch-misses/op", br_pct), ("LLC-load-misses/op", llc_pct)]:
             if delta is not None and delta > max_miss_pct:
                 regressions.append(f"{b} {label} regressed {delta:+.2f}% (> {max_miss_pct:.2f}%)")
+    if compared == 0:
+        sys.stderr.write(f"[perf-stat] FAILED: zero overlapping benchmarks between current run ({bins}) and baseline ({sorted(base_benches.keys())})\n")
+        sys.exit(1)
     if regressions:
         sys.stderr.write("[perf-stat] FAILED: hardware counter regression(s) detected:\n")
         for r in regressions:
@@ -333,7 +348,10 @@ run_self_test() {
     local st_dir
     st_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_perf_stat_selftest.XXXXXX")"
     trap 'rm -rf "$st_dir"' RETURN
+    # Simulate `perf stat -r 3` concatenated JSON output and verify workload count is NOT inflated.
     cat > "${st_dir}/allbench.json" <<'EOF'
+{"binary":"allbench","schema_version":1,"results":[{"key":"a","payload_bytes":10,"ns_per_iter":10.0,"role":"gated"},{"key":"b","payload_bytes":20,"ns_per_iter":20.0,"role":"gated"}]}
+{"binary":"allbench","schema_version":1,"results":[{"key":"a","payload_bytes":10,"ns_per_iter":10.0,"role":"gated"},{"key":"b","payload_bytes":20,"ns_per_iter":20.0,"role":"gated"}]}
 {"binary":"allbench","schema_version":1,"results":[{"key":"a","payload_bytes":10,"ns_per_iter":10.0,"role":"gated"},{"key":"b","payload_bytes":20,"ns_per_iter":20.0,"role":"gated"}]}
 EOF
     cat > "${st_dir}/allbench.csv" <<'EOF'
@@ -362,7 +380,15 @@ PY
         echo "[perf-stat] SELF-TEST FAIL: expected regression failure was not triggered" >&2
         exit 1
     fi
-    printf '[perf-stat] SELF-TEST PASS: native RUSTFLAGS, per-op normalization (schema v2), and regression detection verified.\n'
+    # Verify zero-overlap baseline fails non-zero instead of silently passing.
+    cat > "${st_dir}/disjoint_base.json" <<'EOF'
+{"schema_version":2,"tool":"perf_stat_gate","iters":1000,"benchmarks":{"other_bin":{"cycles_per_op":1000.0}}}
+EOF
+    if analyze_perf_results "$st_dir" "allbench" "1000" "" "${st_dir}/disjoint_base.json" "5.0" "10.0" "5.0" >/dev/null 2>&1; then
+        echo "[perf-stat] SELF-TEST FAIL: expected zero-overlap baseline failure was not triggered" >&2
+        exit 1
+    fi
+    printf '[perf-stat] SELF-TEST PASS: native RUSTFLAGS, concatenated JSON parsing, per-op normalization (schema v2), zero-overlap gate, and regression detection verified.\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

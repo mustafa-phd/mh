@@ -1,44 +1,16 @@
+#[path = "../../common/e2e_common.rs"]
+mod e2e_common;
+
+use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, read_proc_pss_kib, read_proc_rss_kib, run_concurrent_workers_raw, ChildGuard};
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::process::{Command, ExitCode};
+use std::sync::Arc;
+#[cfg(feature = "pingora")]
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
-
-struct SyncGate {
-    target: usize,
-    state: Mutex<(usize, bool)>,
-    cvar: Condvar,
-}
-
-impl SyncGate {
-    fn new(target: usize) -> Self {
-        Self { target: target.max(1), state: Mutex::new((0, false)), cvar: Condvar::new() }
-    }
-
-    fn arrive(&self) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.1 {
-            return false;
-        }
-        guard.0 += 1;
-        if guard.0 >= self.target {
-            self.cvar.notify_all();
-            return true;
-        }
-        while guard.0 < self.target && !guard.1 {
-            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        !guard.1
-    }
-
-    fn abort(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.1 = true;
-        self.cvar.notify_all();
-    }
-}
 
 struct BenchResult {
     stack: String,
@@ -58,203 +30,40 @@ struct BenchResult {
     client_pss_kib: u64,
 }
 
-fn read_proc_rss_kib(pid: Option<u32>) -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        let path = match pid {
-            Some(p) => format!("/proc/{p}/status"),
-            None => "/proc/self/status".to_string(),
-        };
-        if let Ok(status) = std::fs::read_to_string(path) {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:")
-                    && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-                {
-                    return kib;
-                }
-            }
-        }
-        0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        0
-    }
-}
-
-fn read_proc_pss_kib(pid: Option<u32>) -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        let (rollup_path, smaps_path) = match pid {
-            Some(p) => (format!("/proc/{p}/smaps_rollup"), format!("/proc/{p}/smaps")),
-            None => ("/proc/self/smaps_rollup".to_string(), "/proc/self/smaps".to_string()),
-        };
-        if let Ok(rollup) = std::fs::read_to_string(rollup_path) {
-            for line in rollup.lines() {
-                if let Some(rest) = line.strip_prefix("Pss:")
-                    && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-                {
-                    return kib;
-                }
-            }
-        }
-        if let Ok(smaps) = std::fs::read_to_string(smaps_path) {
-            let mut sum = 0u64;
-            for line in smaps.lines() {
-                if let Some(rest) = line.strip_prefix("Pss:")
-                    && let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-                {
-                    sum = sum.saturating_add(kib);
-                }
-            }
-            if sum > 0 {
-                return sum;
-            }
-        }
-        0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        0
-    }
-}
-
-fn percentile_us(sorted_ns: &[u64], pct: f64) -> f64 {
-    if sorted_ns.is_empty() {
-        return 0.0;
-    }
-    let idx = (((sorted_ns.len() - 1) as f64) * pct).round() as usize;
-    sorted_ns[idx.min(sorted_ns.len() - 1)] as f64 / 1_000.0
-}
-
-fn validate_http1_status_2xx(head: &str) -> Result<u16, String> {
-    let status_line = head.lines().next().unwrap_or("");
-    let mut parts = status_line.split_whitespace();
-    let version = parts.next().unwrap_or("");
-    let code_str = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/1.") {
-        return Err(format!("invalid HTTP version in status line: '{status_line}'"));
-    }
-    let code = code_str.parse::<u16>().map_err(|_| format!("non-numeric HTTP status in '{status_line}'"))?;
-    if !(200..300).contains(&code) {
-        return Err(format!("non-2xx HTTP status {code} in '{status_line}'"));
-    }
-    Ok(code)
-}
-
-fn read_http1_ok(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), String> {
-    buf.clear();
-    let mut tmp = [0u8; 2048];
-    let head_end;
-    loop {
-        let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("unexpected EOF".into());
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            head_end = pos + 4;
-            break;
-        }
-    }
-    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| "non-utf8 head")?;
-    let _status = validate_http1_status_2xx(head)?;
-    let mut cl = 0usize;
-    for line in head.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            cl = v.trim().parse::<usize>().map_err(|_| format!("invalid content-length header: '{}'", v.trim()))?;
-        }
-    }
-    while buf.len() < head_end + cl {
-        let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("unexpected EOF in body".into());
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-    Ok(())
-}
-
 fn drive_load(addr: SocketAddr, iters: usize, warmup: usize, concurrency: usize, target_rps: usize) -> Result<(Vec<u64>, Duration), String> {
-    let per_worker_interval = if target_rps > 0 {
-        let worker_rps = ((target_rps as f64) / (concurrency.max(1) as f64)).max(1.0);
-        Some(Duration::from_secs_f64(1.0 / worker_rps))
-    } else {
-        None
-    };
-    let gate = Arc::new(SyncGate::new(concurrency + 1));
-    let mut handles = Vec::with_capacity(concurrency);
-    for worker_idx in 0..concurrency {
-        let gate_w = Arc::clone(&gate);
-        handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
-            let mut st = match TcpStream::connect(addr) {
-                Ok(s) => s,
-                Err(e) => {
-                    gate_w.abort();
-                    return Err(e.to_string());
-                }
-            };
-            let _ = st.set_nodelay(true);
-            let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
-            let req = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
-            let mut rbuf = Vec::with_capacity(512);
-            for _ in 0..warmup {
-                if let Err(e) = st.write_all(req).map_err(|e| e.to_string()).and_then(|()| read_http1_ok(&mut st, &mut rbuf)) {
-                    gate_w.abort();
-                    return Err(e);
-                }
-            }
-            if !gate_w.arrive() {
-                return Err("warmup aborted by sibling worker".into());
-            }
-            let mut samples = Vec::with_capacity(iters);
-            let worker_start = Instant::now();
-            let stagger = per_worker_interval.map(|iv| iv.mul_f64((worker_idx as f64) / (concurrency.max(1) as f64)));
-            for i in 0..iters {
-                let t0 = if let Some(iv) = per_worker_interval {
-                    let scheduled = worker_start + stagger.unwrap_or(Duration::ZERO) + iv.saturating_mul(i as u32);
-                    let now = Instant::now();
-                    if scheduled > now {
-                        thread::sleep(scheduled - now);
-                    }
-                    scheduled
-                } else {
-                    Instant::now()
-                };
-                st.write_all(req).map_err(|e| e.to_string())?;
-                read_http1_ok(&mut st, &mut rbuf)?;
-                samples.push(t0.elapsed().as_nanos() as u64);
-            }
-            Ok(samples)
-        }));
-    }
-    let _ = gate.arrive();
-    let start = Instant::now();
-    let mut all = Vec::with_capacity(iters * concurrency);
-    for h in handles {
-        all.extend_from_slice(&h.join().map_err(|_| "worker panicked".to_string())??);
-    }
-    let wall = start.elapsed();
+    let (mut all, wall) = run_concurrent_workers_raw(concurrency, iters, "e2e", move |worker_idx, gate| {
+        let mut st = connect_tcp_stream(addr, "e2e")?;
+        let req = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
+        let mut rbuf = Vec::with_capacity(512);
+        for _ in 0..warmup {
+            st.write_all(req).map_err(|e| e.to_string())?;
+            read_http1_response(&mut st, &mut rbuf)?;
+        }
+        if !gate.arrive() {
+            return Err("warmup aborted by sibling worker".into());
+        }
+        let mut samples = Vec::with_capacity(iters);
+        let worker_start = Instant::now();
+        for i in 0..iters {
+            let t0 = paced_start(worker_start, worker_idx, i, concurrency, target_rps);
+            st.write_all(req).map_err(|e| e.to_string())?;
+            read_http1_response(&mut st, &mut rbuf)?;
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        Ok(samples)
+    })?;
     all.sort_unstable();
     Ok((all, wall))
 }
 
-fn serve_std_tcp() -> Result<(), String> {
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    println!("READY {addr}");
-    let _ = std::io::stdout().flush();
+fn serve_static_h1_listener(listener: TcpListener, resp: Arc<[u8]>) {
     for stream in listener.incoming() {
         let Ok(mut st) = stream else { break };
         let _ = st.set_nodelay(true);
+        let resp_w = Arc::clone(&resp);
         thread::spawn(move || {
             let mut rbuf = Vec::with_capacity(4096);
             let mut tmp = [0u8; 4096];
-            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
             loop {
                 match st.read(&mut tmp) {
                     Ok(0) | Err(_) => break,
@@ -262,13 +71,20 @@ fn serve_std_tcp() -> Result<(), String> {
                 }
                 while let Some(pos) = rbuf.windows(4).position(|w| w == b"\r\n\r\n") {
                     rbuf.drain(..pos + 4);
-                    if st.write_all(resp).is_err() {
+                    if st.write_all(&resp_w).is_err() {
                         return;
                     }
                 }
             }
         });
     }
+}
+
+fn serve_std_tcp() -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    announce_ready(addr);
+    serve_static_h1_listener(listener, Arc::from(*b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"));
     Ok(())
 }
 
@@ -297,13 +113,37 @@ fn serve_xitca() -> Result<(), String> {
 }
 
 #[cfg(feature = "pingora")]
+fn serve_pingora_app<A>(name: &str, app: A) -> Result<(), String>
+where
+    A: pingora_core::apps::http_app::ServeHttp + Send + Sync + 'static,
+{
+    use pingora_core::server::Server;
+    use pingora_core::services::listening::Service;
+
+    let probe = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = probe.local_addr().map_err(|e| e.to_string())?;
+    drop(probe);
+    let mut server = Server::new(None).map_err(|e| e.to_string())?;
+    server.bootstrap();
+    let mut svc = Service::new(name.to_string(), app);
+    svc.add_tcp(&addr.to_string());
+    server.add_service(svc);
+    // Announce READY only after Pingora's listener actually accepts TCP connections.
+    thread::spawn(move || {
+        if wait_tcp_ready(addr).is_ok() {
+            println!("READY {addr}");
+            let _ = std::io::stdout().flush();
+        }
+    });
+    server.run_forever();
+}
+
+#[cfg(feature = "pingora")]
 fn serve_pingora() -> Result<(), String> {
     use async_trait::async_trait;
     use http::{header::CONTENT_LENGTH, Response, StatusCode};
     use pingora_core::apps::http_app::ServeHttp;
     use pingora_core::protocols::http::ServerSession;
-    use pingora_core::server::Server;
-    use pingora_core::services::listening::Service;
 
     struct HealthApp;
     #[async_trait]
@@ -313,17 +153,7 @@ fn serve_pingora() -> Result<(), String> {
         }
     }
 
-    let probe = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let addr = probe.local_addr().map_err(|e| e.to_string())?;
-    drop(probe);
-    let mut server = Server::new(None).map_err(|e| e.to_string())?;
-    server.bootstrap();
-    let mut svc = Service::new("pingora-e2e".to_string(), HealthApp);
-    svc.add_tcp(&addr.to_string());
-    server.add_service(svc);
-    println!("READY {addr}");
-    let _ = std::io::stdout().flush();
-    server.run_forever();
+    serve_pingora_app("pingora-e2e", HealthApp)
 }
 
 #[cfg(feature = "pingora")]
@@ -332,31 +162,9 @@ fn spawn_upstream_origin() -> Result<SocketAddr, String> {
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     thread::spawn(move || {
         const UPSTREAM_BODY: &[u8] = br#"{"status":"ok","service":"upstream-origin","proxy":"pingora","items":[1,2,3,4]}"#;
-        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", UPSTREAM_BODY.len());
-        let mut resp_bytes = resp.into_bytes();
+        let mut resp_bytes = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", UPSTREAM_BODY.len()).into_bytes();
         resp_bytes.extend_from_slice(UPSTREAM_BODY);
-        let resp_arc = Arc::new(resp_bytes);
-        for stream in listener.incoming() {
-            let Ok(mut st) = stream else { break };
-            let _ = st.set_nodelay(true);
-            let resp_w = Arc::clone(&resp_arc);
-            thread::spawn(move || {
-                let mut rbuf = Vec::with_capacity(4096);
-                let mut tmp = [0u8; 4096];
-                loop {
-                    match st.read(&mut tmp) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
-                    }
-                    while let Some(pos) = rbuf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        rbuf.drain(..pos + 4);
-                        if st.write_all(&resp_w).is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-        }
+        serve_static_h1_listener(listener, Arc::from(resp_bytes));
     });
     Ok(addr)
 }
@@ -367,29 +175,18 @@ fn serve_pingora_proxy() -> Result<(), String> {
     use http::{header::CONTENT_LENGTH, header::CONTENT_TYPE, Response, StatusCode};
     use pingora_core::apps::http_app::ServeHttp;
     use pingora_core::protocols::http::ServerSession;
-    use pingora_core::server::Server;
-    use pingora_core::services::listening::Service;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream as AsyncTcpStream;
-    use tokio::sync::Mutex as AsyncMutex;
 
     struct ProxyApp {
         upstream: SocketAddr,
-        pool: AsyncMutex<Vec<AsyncTcpStream>>,
+        // Short-lived std::sync::Mutex never held across .await avoids async lock contention.
+        pool: Mutex<Vec<AsyncTcpStream>>,
     }
 
     impl ProxyApp {
-        async fn forward(&self, path: &str) -> Result<Vec<u8>, String> {
-            let mut stream = match self.pool.lock().await.pop() {
-                Some(s) => s,
-                None => {
-                    let s = AsyncTcpStream::connect(self.upstream).await.map_err(|e| format!("upstream connect: {e}"))?;
-                    let _ = s.set_nodelay(true);
-                    s
-                }
-            };
-            let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: pingora-proxy\r\nConnection: keep-alive\r\n\r\n");
-            stream.write_all(req.as_bytes()).await.map_err(|e| format!("upstream write: {e}"))?;
+        async fn exchange(&self, stream: &mut AsyncTcpStream, req: &[u8]) -> Result<Vec<u8>, String> {
+            stream.write_all(req).await.map_err(|e| format!("upstream write: {e}"))?;
             let mut buf = Vec::with_capacity(512);
             let mut tmp = [0u8; 1024];
             let head_end = loop {
@@ -419,10 +216,29 @@ fn serve_pingora_proxy() -> Result<(), String> {
                 }
                 buf.extend_from_slice(&tmp[..n]);
             }
-            let body = buf[head_end..head_end + cl].to_vec();
-            let mut pool = self.pool.lock().await;
-            if pool.len() < 32 {
-                pool.push(stream);
+            Ok(buf[head_end..head_end + cl].to_vec())
+        }
+
+        async fn forward(&self, path: &str) -> Result<Vec<u8>, String> {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: pingora-proxy\r\nConnection: keep-alive\r\n\r\n");
+            let pooled = self.pool.lock().ok().and_then(|mut g| g.pop());
+            if let Some(mut stream) = pooled
+                && let Ok(body) = self.exchange(&mut stream, req.as_bytes()).await
+            {
+                if let Ok(mut g) = self.pool.lock()
+                    && g.len() < 32
+                {
+                    g.push(stream);
+                }
+                return Ok(body);
+            }
+            let mut stream = AsyncTcpStream::connect(self.upstream).await.map_err(|e| format!("upstream connect: {e}"))?;
+            let _ = stream.set_nodelay(true);
+            let body = self.exchange(&mut stream, req.as_bytes()).await?;
+            if let Ok(mut g) = self.pool.lock()
+                && g.len() < 32
+            {
+                g.push(stream);
             }
             Ok(body)
         }
@@ -441,18 +257,7 @@ fn serve_pingora_proxy() -> Result<(), String> {
 
     let upstream = spawn_upstream_origin()?;
     wait_tcp_ready(upstream)?;
-    let probe = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let addr = probe.local_addr().map_err(|e| e.to_string())?;
-    drop(probe);
-    let mut server = Server::new(None).map_err(|e| e.to_string())?;
-    server.bootstrap();
-    let app = ProxyApp { upstream, pool: AsyncMutex::new(Vec::with_capacity(16)) };
-    let mut svc = Service::new("pingora-proxy-e2e".to_string(), app);
-    svc.add_tcp(&addr.to_string());
-    server.add_service(svc);
-    println!("READY {addr}");
-    let _ = std::io::stdout().flush();
-    server.run_forever();
+    serve_pingora_app("pingora-proxy-e2e", ProxyApp { upstream, pool: Mutex::new(Vec::with_capacity(16)) })
 }
 
 fn wait_tcp_ready(addr: SocketAddr) -> Result<(), String> {
@@ -495,36 +300,11 @@ fn bench_external_addr(stack: String, addr: SocketAddr, server_pid: Option<u32>,
 
 fn bench_isolated_stack(stack: &'static str, iters: usize, warmup: usize, concurrency: usize, target_rps: usize) -> Result<BenchResult, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut child = Command::new(exe).arg("--serve").arg(stack).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("spawn {stack}: {e}"))?;
-    let child_pid = child.id();
-    let stdout = child.stdout.take().ok_or_else(|| format!("missing stdout for {stack}"))?;
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    let read_res = reader.read_line(&mut line);
-    let addr = match read_res {
-        Ok(0) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("{stack} server exited before printing READY"));
-        }
-        Ok(_) => match line.trim().strip_prefix("READY ").and_then(|s| s.parse::<SocketAddr>().ok()) {
-            Some(a) => a,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{stack} invalid READY line: '{}'", line.trim()));
-            }
-        },
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("{stack} read READY failed: {e}"));
-        }
-    };
-    let res = bench_external_addr(stack.to_string(), addr, Some(child_pid), "subprocess", iters, warmup, concurrency, target_rps);
-    let _ = child.kill();
-    let _ = child.wait();
-    res
+    let mut cmd = Command::new(exe);
+    cmd.args(["--serve", stack]);
+    let (child, addr) = ChildGuard::spawn_ready(&mut cmd, stack)?;
+    let _child_guard = child;
+    bench_external_addr(stack.to_string(), addr, Some(_child_guard.pid()), "subprocess", iters, warmup, concurrency, target_rps)
 }
 
 fn format_json(results: &[BenchResult]) -> String {

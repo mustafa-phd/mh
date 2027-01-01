@@ -127,8 +127,11 @@ if [[ -n "${EXTRA_BAZEL_FLAGS}" ]]; then
     BAZEL_ARGS+=(${EXTRA_BAZEL_FLAGS})
 fi
 
-"${BAZEL_BIN}" build "${BAZEL_ARGS[@]}" "${PROOF_TARGET}" >/dev/null 2>&1
+PROOF_MARKER="${PROOF_MARKER:-${REPO_ROOT}/target/rattle-verified-proofs}"
+
+failed_rounds=0
 for round in $(seq 1 "${ROUNDS}"); do
+    "${BAZEL_BIN}" clean >/dev/null 2>&1 || true
     log_file="${WORK_DIR}/proof-round-${round}.log"
     start_ns="$(python3 -B -c 'import time; print(time.perf_counter_ns())')"
     code=0
@@ -136,4 +139,21 @@ for round in $(seq 1 "${ROUNDS}"); do
     end_ns="$(python3 -B -c 'import time; print(time.perf_counter_ns())')"
     secs="$(python3 -B -c 'import sys; print(f"{(int(sys.argv[2]) - int(sys.argv[1])) / 1e9:.4f}")' "${start_ns}" "${end_ns}")"
     printf '{"round": %s, "target": "%s", "exit": %s, "seconds": %s}\n' "${round}" "${PROOF_TARGET}" "${code}" "${secs}"
+    if [[ "${code}" -ne 0 ]]; then
+        failed_rounds=$((failed_rounds + 1))
+    fi
 done
+
+if [[ "${failed_rounds}" -ne 0 ]]; then
+    echo "error: ${failed_rounds}/${ROUNDS} proof round(s) failed for ${PROOF_TARGET}" >&2
+    exit 1
+fi
+
+if [[ "${ALLOW_UNPROVED}" != "1" ]]; then
+    marker_payload="verified target=${PROOF_TARGET} rounds=${ROUNDS} timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    mkdir -p "$(dirname "${PROOF_MARKER}")"
+    printf '%s\n' "${marker_payload}" >"${PROOF_MARKER}"
+    if [[ -d "${REPO_ROOT}/bench/rattle-benchmark/httpbin-rattle" ]]; then
+        printf '%s\n' "${marker_payload}" >"${REPO_ROOT}/bench/rattle-benchmark/httpbin-rattle/.verified-proofs"
+    fi
+fi
