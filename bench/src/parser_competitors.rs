@@ -9,12 +9,12 @@ use std::hint::black_box;
 struct Http1PestParser;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ParsedRequest<'a> {
-    method: &'a [u8],
-    target: &'a [u8],
-    version: u8,
-    header_count: usize,
-    consumed: usize,
+pub struct ParsedRequest<'a> {
+    pub method: &'a [u8],
+    pub target: &'a [u8],
+    pub version: u8,
+    pub header_count: usize,
+    pub consumed: usize,
 }
 #[inline]
 const fn is_target(b: u8) -> bool {
@@ -335,10 +335,76 @@ fn chumsky_http1_req_parser<'a>() -> impl Parser<'a, &'a [u8], ParsedRequest<'a>
 pub fn chumsky_http1_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>> {
     chumsky_http1_req_parser().map(|r| score_req(Some(r)))
 }
-#[cfg(test)]
 #[inline]
 fn parse_chumsky_with<'a, P: Parser<'a, &'a [u8], ParsedRequest<'a>, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> Option<ParsedRequest<'a>> {
     p.parse(input).into_output()
+}
+pub fn verify_combinator_request_parity(head: &[u8], expected: ParsedRequest<'_>) -> Result<(), String> {
+    let cp_req = chumsky_http1_req_parser();
+    let nom_res = nom_impl::parse_nom(head);
+    if nom_res != Some(expected) {
+        return Err(format!("nom request parity mismatch: got {nom_res:?}, expected {expected:?}"));
+    }
+    let winnow_res = winnow_impl::parse_winnow(head);
+    if winnow_res != Some(expected) {
+        return Err(format!("winnow request parity mismatch: got {winnow_res:?}, expected {expected:?}"));
+    }
+    let chumsky_res = parse_chumsky_with(&cp_req, head);
+    if chumsky_res != Some(expected) {
+        return Err(format!("chumsky request parity mismatch: got {chumsky_res:?}, expected {expected:?}"));
+    }
+    if std::str::from_utf8(head).is_ok() {
+        let pest_res = parse_pest(head);
+        if pest_res != Some(expected) {
+            return Err(format!("pest request parity mismatch: got {pest_res:?}, expected {expected:?}"));
+        }
+    }
+    Ok(())
+}
+pub fn verify_combinator_uri_parity(input: &[u8]) -> Result<(), String> {
+    let cu = chumsky_uri_parser();
+    let expected = input.len();
+    let nom_res = parse_nom_uri(input);
+    if nom_res != expected {
+        return Err(format!("nom uri parity mismatch: got {nom_res}, expected {expected} for {:?}", String::from_utf8_lossy(input)));
+    }
+    let winnow_res = parse_winnow_uri(input);
+    if winnow_res != expected {
+        return Err(format!("winnow uri parity mismatch: got {winnow_res}, expected {expected} for {:?}", String::from_utf8_lossy(input)));
+    }
+    let chumsky_res = parse_chumsky_usize_with(&cu, input);
+    if chumsky_res != expected {
+        return Err(format!("chumsky uri parity mismatch: got {chumsky_res}, expected {expected} for {:?}", String::from_utf8_lossy(input)));
+    }
+    if std::str::from_utf8(input).is_ok() {
+        let pest_res = parse_pest_uri(input);
+        if pest_res != expected {
+            return Err(format!("pest uri parity mismatch: got {pest_res}, expected {expected} for {:?}", String::from_utf8_lossy(input)));
+        }
+    }
+    Ok(())
+}
+pub fn verify_combinator_range_parity(input: &[u8], expected_count: usize) -> Result<(), String> {
+    let cr = chumsky_range_parser();
+    let nom_res = parse_nom_range(input);
+    if nom_res != expected_count {
+        return Err(format!("nom range parity mismatch: got {nom_res}, expected {expected_count} for {:?}", String::from_utf8_lossy(input)));
+    }
+    let winnow_res = parse_winnow_range(input);
+    if winnow_res != expected_count {
+        return Err(format!("winnow range parity mismatch: got {winnow_res}, expected {expected_count} for {:?}", String::from_utf8_lossy(input)));
+    }
+    let chumsky_res = parse_chumsky_usize_with(&cr, input);
+    if chumsky_res != expected_count {
+        return Err(format!("chumsky range parity mismatch: got {chumsky_res}, expected {expected_count} for {:?}", String::from_utf8_lossy(input)));
+    }
+    if std::str::from_utf8(input).is_ok() {
+        let pest_res = parse_pest_range(input);
+        if pest_res != expected_count {
+            return Err(format!("pest range parity mismatch: got {pest_res}, expected {expected_count} for {:?}", String::from_utf8_lossy(input)));
+        }
+    }
+    Ok(())
 }
 #[inline]
 pub fn parse_chumsky_usize_with<'a, P: Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> usize {

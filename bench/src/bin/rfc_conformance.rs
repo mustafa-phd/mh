@@ -693,12 +693,12 @@ items! {
             }
         }
     }
-    fn run_live_httpbin_oracle(r: &mut ConformanceReport) {
+    fn run_live_httpbin_oracle(r: &mut ConformanceReport, strict: bool) {
         let s = "live_oracle_httpbin";
         let srv = match HttpbinLoopback::spawn() {
             Ok(v) => v,
             Err(e) => {
-                r.httpbin_py_oracle = OracleReport { status: H2SpecStatus::Failed, required: true, detail: e.clone() };
+                r.httpbin_py_oracle = OracleReport { status: H2SpecStatus::Failed, required: strict, detail: e.clone() };
                 return r.check(s, "httpbin_bind", false, &e);
             }
         };
@@ -755,25 +755,46 @@ items! {
                 && !parity::accepts_any_type("*/*;q=0");
             redir_ok && ct_ok && cookie_ok && num_accept_ok
         };
-        let mut py_detail = "live httpbin_mh HTTP/1.1 probes (8/8) + differential parity helpers passed".to_string();
-        let mut py_ok = true;
         let run_tests_py = Path::new("bench/rattle-benchmark/tools/run_tests.py");
-        if run_tests_py.is_file()
+        let judge_py = Path::new("bench/rattle-benchmark/tools/judge.py");
+        let has_py_deps = run_tests_py.is_file()
             && Command::new("python3")
                 .args(["-B", "-c", "import requests, werkzeug"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
-                .is_ok_and(|st| st.success())
-        {
+                .is_ok_and(|st| st.success());
+        let (py_status, py_detail) = if has_py_deps {
             let target = format!("http://{addr}");
             let st = Command::new("python3").args(["-B", "bench/rattle-benchmark/tools/run_tests.py", "--target", &target, "--label", "httpbin_mh", "--no-log"]).status();
-            py_ok = st.as_ref().is_ok_and(|x| x.success());
-            py_detail = if py_ok { "executed upstream test_httpbin.py against live httpbin_mh".into() } else { format!("test_httpbin.py failed: {st:?}") };
-        }
+            let run_ok = st.as_ref().is_ok_and(|x| x.success());
+            let has_py_httpbin = judge_py.is_file()
+                && Command::new("python3")
+                    .args(["-B", "-c", "import httpbin"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|x| x.success());
+            let (judge_ok, judge_note) = if run_ok && has_py_httpbin {
+                let jst = Command::new("python3").args(["-B", "bench/rattle-benchmark/tools/judge.py", "--target", &target, "--corpus", "bench/rattle-benchmark/corpus.jsonl"]).status();
+                let ok = jst.as_ref().is_ok_and(|x| x.success());
+                (ok, if ok { " + judge.py differential passed" } else { " (judge.py differential failed)" })
+            } else {
+                (true, "")
+            };
+            if run_ok && judge_ok {
+                (H2SpecStatus::Passed, format!("executed upstream test_httpbin.py against live httpbin_mh{judge_note}"))
+            } else {
+                (H2SpecStatus::Failed, format!("test_httpbin.py/judge.py failed: {st:?}{judge_note}"))
+            }
+        } else {
+            let status = if strict { H2SpecStatus::MissingFailed } else { H2SpecStatus::MissingSkipped };
+            (status, "python3 requests/werkzeug not installed; skipped external test_httpbin.py / judge.py".to_string())
+        };
         let srv_ok = srv.stop().is_ok();
-        let all_ok = get_ok && status_ok && gz_ok && smug_ok && redir_ssrf_ok && resp_hdr_guard_ok && cookie_dom_ok && parity_helpers_ok && py_ok && srv_ok;
-        r.httpbin_py_oracle = OracleReport { status: if all_ok { H2SpecStatus::Passed } else { H2SpecStatus::Failed }, required: true, detail: py_detail };
+        let probes_ok = get_ok && status_ok && gz_ok && smug_ok && redir_ssrf_ok && resp_hdr_guard_ok && cookie_dom_ok && parity_helpers_ok && srv_ok;
+        let oracle_status = if !probes_ok { H2SpecStatus::Failed } else { py_status };
+        r.httpbin_py_oracle = OracleReport { status: oracle_status, required: strict, detail: py_detail.clone() };
         r.check_all(s, &[
             ("httpbin_live_get_json", get_ok, "httpbin /get live probe"),
             ("httpbin_live_status_204", status_ok, "httpbin /status/204 live probe"),
@@ -783,9 +804,13 @@ items! {
             ("httpbin_live_response_headers_guard_400", resp_hdr_guard_ok, "httpbin /response-headers guard 400 probe"),
             ("httpbin_live_cookie_domain_reject_400", cookie_dom_ok, "httpbin /cookies/set domain guard 400 probe"),
             ("httpbin_parity_helpers_differential", parity_helpers_ok, "httpbin_mh::parity differential helper checks"),
-            ("httpbin_live_python_suite", py_ok, "upstream test_httpbin.py suite"),
             ("httpbin_live_server_clean_exit", srv_ok, "httpbin_mh server clean exit"),
         ]);
+        match py_status {
+            H2SpecStatus::Passed => r.check(s, "httpbin_live_python_suite", true, &py_detail),
+            H2SpecStatus::Failed => r.check(s, "httpbin_live_python_suite", false, &py_detail),
+            H2SpecStatus::MissingSkipped | H2SpecStatus::MissingFailed | H2SpecStatus::NotRun => r.skip(s, "httpbin_live_python_suite", &py_detail, strict),
+        }
     }
     fn run_live_h1_qpack_wire_diff_oracle(r: &mut ConformanceReport) {
         let s = "live_oracle_wire_diff";
@@ -1527,6 +1552,8 @@ items! {
         let mut files = Vec::new();
         walk_files_recursive(cookies_dir, &mut files, 512);
         let mut set_cookies = Vec::new();
+        let mut expected_cases = 0usize;
+        let mut expected_ok = true;
         for f in &files {
             let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
             if !matches!(ext, "json" | "headers" | "js" | "py" | "html" | "htm") {
@@ -1539,6 +1566,34 @@ items! {
             if ext == "json" {
                 if let Ok(val) = parse_json_bytes(&raw) {
                     collect_json_strings_by_key(&val, &["cookie", "set-cookie", "set_cookie", "header"], &mut set_cookies);
+                    if let Some(arr) = val.as_arr() {
+                        for item in arr {
+                            let sc_raw = item.get("cookie").or_else(|| item.get("set-cookie")).or_else(|| item.get("set_cookie")).and_then(JVal::as_str);
+                            let Some(sc_str) = sc_raw else { continue };
+                            let host = item.get("host").and_then(JVal::as_str).unwrap_or("web.example.test").as_bytes();
+                            let path = item.get("path").and_then(JVal::as_str).unwrap_or("/").as_bytes();
+                            let is_https = item.get("https").and_then(JVal::as_bool).unwrap_or(true);
+                            if let Some(exp_stored) = item.get("expected_stored").or_else(|| item.get("should_store")).and_then(JVal::as_bool) {
+                                expected_cases += 1;
+                                let mut jar = CookieJar::with_seed_and_limits(17, CookieJarLimits::default());
+                                let got_stored = jar.store_raw(sc_str.as_bytes(), host, path, is_https, 1_700_000_000) == Ok(true);
+                                if got_stored != exp_stored {
+                                    expected_ok = false;
+                                }
+                            }
+                            if let Some(exp_hdr) = item.get("expected_cookie_header").or_else(|| item.get("expected")).and_then(JVal::as_str) {
+                                expected_cases += 1;
+                                let mut jar = CookieJar::with_seed_and_limits(17, CookieJarLimits::default());
+                                let _ = jar.store_raw(sc_str.as_bytes(), host, path, is_https, 1_700_000_000);
+                                let mut buf = [0u8; 512];
+                                let mut sink = SliceSink::new(&mut buf);
+                                let _ = jar.write_cookie_header(host, path, is_https, 1_700_000_001, &mut sink);
+                                if sink.as_slice() != exp_hdr.as_bytes() {
+                                    expected_ok = false;
+                                }
+                            }
+                        }
+                    }
                 }
             } else if let Ok(text) = std::str::from_utf8(&raw) {
                 extract_header_lines(text, "Set-Cookie", &mut set_cookies);
@@ -1547,7 +1602,7 @@ items! {
         if set_cookies.is_empty() {
             return 0;
         }
-        let mut invariants_ok = true;
+        let mut invariants_ok = expected_ok;
         let mut valid_parsed = 0usize;
         let mut prefix_checked = 0usize;
         let mut samesite_checked = 0usize;
@@ -1632,11 +1687,11 @@ items! {
                 }
             }
         }
-        r.check("corpora_wpt_cookies_cors", "wpt_cookies_rfc6265_vectors", !set_cookies.is_empty() && valid_parsed > 0 && invariants_ok, "WPT cookie RFC 6265bis invariant mismatch");
+        r.check("corpora_wpt_cookies_cors", "wpt_cookies_rfc6265_vectors", !set_cookies.is_empty() && valid_parsed > 0 && invariants_ok, "WPT cookie RFC 6265bis invariant/expected mismatch");
         if !r.quiet_stdout {
-            println!("  [corpora] wpt-cookies: vectors={} valid_parsed={valid_parsed} prefix={prefix_checked} samesite={samesite_checked} chips={chips_checked}", set_cookies.len());
+            println!("  [corpora] wpt-cookies: vectors={} valid_parsed={valid_parsed} expected_cases={expected_cases} prefix={prefix_checked} samesite={samesite_checked} chips={chips_checked}", set_cookies.len());
         }
-        set_cookies.len()
+        set_cookies.len() + expected_cases
     }
     fn run_wpt_cors_corpus(r: &mut ConformanceReport, cors_dir: &Path) -> usize {
         let mut files = Vec::new();
@@ -1644,6 +1699,8 @@ items! {
         let mut origins = Vec::new();
         let mut req_methods = Vec::new();
         let mut req_headers = Vec::new();
+        let mut expected_cases = 0usize;
+        let mut expected_ok = true;
         for f in &files {
             let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
             if !matches!(ext, "json" | "headers" | "js" | "py" | "html" | "htm") {
@@ -1658,6 +1715,30 @@ items! {
                     collect_json_strings_by_key(&val, &["origin", "access-control-allow-origin"], &mut origins);
                     collect_json_strings_by_key(&val, &["access-control-request-method"], &mut req_methods);
                     collect_json_strings_by_key(&val, &["access-control-request-headers"], &mut req_headers);
+                    if let Some(arr) = val.as_arr() {
+                        for item in arr {
+                            let Some(exp_allow) = item.get("expected_allow").or_else(|| item.get("expect_allow")).and_then(JVal::as_bool) else { continue };
+                            let Some(orig) = item.get("origin").and_then(JVal::as_str) else { continue };
+                            let allow_orig = item.get("allow_origin").or_else(|| item.get("access-control-allow-origin")).and_then(JVal::as_str).unwrap_or("*");
+                            let creds = item.get("credentials").and_then(JVal::as_bool).unwrap_or(false);
+                            let allowed = if allow_orig == "*" { CorsAllowedOrigins::Any } else { CorsAllowedOrigins::Exact(allow_orig.as_bytes()) };
+                            let mut mm = marbhttp_header_secure::cors::CorsMethodMask::EMPTY;
+                            mm.insert(marbhttp_header_secure::cors::CorsMethod::Get);
+                            mm.insert(marbhttp_header_secure::cors::CorsMethod::Post);
+                            let pol = CorsPolicy::new(allowed).with_credentials(creds).with_methods(mm);
+                            let compiled = pol.compile();
+                            let (res, res_c) = if let Some(m) = item.get("access-control-request-method").or_else(|| item.get("method")).and_then(JVal::as_str) {
+                                let rh = item.get("access-control-request-headers").and_then(JVal::as_str).map(str::as_bytes);
+                                (pol.evaluate_preflight(Some(orig.as_bytes()), Some(m.as_bytes()), rh), compiled.evaluate_preflight(Some(orig.as_bytes()), Some(m.as_bytes()), rh))
+                            } else {
+                                (pol.evaluate_actual(Some(orig.as_bytes())), compiled.evaluate_actual(Some(orig.as_bytes())))
+                            };
+                            expected_cases += 1;
+                            if res != res_c || res.is_ok() != exp_allow {
+                                expected_ok = false;
+                            }
+                        }
+                    }
                 }
             } else if let Ok(text) = std::str::from_utf8(&raw) {
                 extract_header_lines(text, "Origin", &mut origins);
@@ -1666,7 +1747,7 @@ items! {
                 extract_header_lines(text, "Access-Control-Request-Headers", &mut req_headers);
             }
         }
-        if origins.is_empty() {
+        if origins.is_empty() && expected_cases == 0 {
             return 0;
         }
         let wild_cred = CorsPolicy::new(CorsAllowedOrigins::Any).with_credentials(true);
@@ -1677,7 +1758,7 @@ items! {
         allowed_methods.insert(marbhttp_header_secure::cors::CorsMethod::Get);
         allowed_methods.insert(marbhttp_header_secure::cors::CorsMethod::Post);
         let allowed_hdrs: [&[u8]; 2] = [b"content-type", b"x-custom"];
-        let mut invariants_ok = true;
+        let mut invariants_ok = expected_ok;
         let mut valid_origins = 0usize;
         let mut preflight_checked = 0usize;
         for orig in &origins {
@@ -1757,11 +1838,11 @@ items! {
             }
             preflight_checked += 1;
         }
-        r.check("corpora_wpt_cookies_cors", "wpt_cors_fetch_vectors", !origins.is_empty() && invariants_ok, "WPT CORS policy invariant mismatch");
+        r.check("corpora_wpt_cookies_cors", "wpt_cors_fetch_vectors", (!origins.is_empty() || expected_cases > 0) && invariants_ok, "WPT CORS policy invariant/expected mismatch");
         if !r.quiet_stdout {
-            println!("  [corpora] wpt-cors: vectors={} valid_origins={valid_origins} preflight_checks={preflight_checked}", origins.len());
+            println!("  [corpora] wpt-cors: vectors={} expected_cases={expected_cases} valid_origins={valid_origins} preflight_checks={preflight_checked}", origins.len());
         }
-        origins.len() + req_methods.len() + req_headers.len()
+        origins.len() + req_methods.len() + req_headers.len() + expected_cases
     }
     fn extract_quoted_pairs(s: &str, out: &mut Vec<(String, String)>) {
         let mut tokens = Vec::new();
@@ -1798,11 +1879,50 @@ items! {
         let mut age_cases = 0usize;
         let mut expires_cases = 0usize;
         let mut cdn_cases = 0usize;
+        let mut expected_cases = 0usize;
         let mut invariants_ok = true;
         let (req_t, resp_t) = (1_700_000_000u64, 1_700_000_002u64);
         let req = CacheRequest::new(b"GET", b"https://cache-tests.example/resource", &[(b"accept-encoding", b"gzip"), (b"accept-language", b"en")]);
         for f in sorted_paths(&tests_dir, |p| matches!(p.extension().and_then(|x| x.to_str()), Some("mjs" | "json"))) {
             let Ok(text) = fs::read_to_string(&f) else { continue };
+            if f.extension().and_then(|x| x.to_str()) == Some("json")
+                && let Ok(val) = parse_json_bytes(text.as_bytes())
+                && let Some(tests) = val.get("tests").and_then(JVal::as_arr).or_else(|| val.as_arr())
+            {
+                for tc in tests {
+                    let status = tc.get("response_status").and_then(|v| match v { JVal::Num(n) => n.parse::<u16>().ok(), _ => None }).unwrap_or(200);
+                    let mut rh_owned: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                    if let Some(arr) = tc.get("response_headers").and_then(JVal::as_arr) {
+                        for pair in arr {
+                            if let Some(p) = pair.as_arr()
+                                && p.len() == 2
+                                && let (Some(k), Some(v)) = (p[0].as_str(), p[1].as_str())
+                            {
+                                rh_owned.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
+                            }
+                        }
+                    }
+                    let rh_refs: Vec<(&[u8], &[u8])> = rh_owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+                    let shared = tc.get("shared").and_then(JVal::as_bool).unwrap_or(true);
+                    let opts = if shared { CacheOptions::shared() } else { CacheOptions::private() };
+                    let pol = CachePolicy::with_options(&req, &CacheResponse::new(status, &rh_refs), opts, req_t, resp_t);
+                    if let Some(exp_storable) = tc.get("expected_storable").and_then(JVal::as_bool) {
+                        expected_cases += 1;
+                        cases += 1;
+                        if pol.is_storable() != exp_storable {
+                            invariants_ok = false;
+                        }
+                    }
+                    if let Some(exp_reused) = tc.get("expected_reused").and_then(JVal::as_bool) {
+                        expected_cases += 1;
+                        cases += 1;
+                        let now_off = tc.get("age_offset").and_then(|v| match v { JVal::Num(n) => n.parse::<u64>().ok(), _ => None }).unwrap_or(1);
+                        if pol.satisfies_without_revalidation(&req, resp_t.saturating_add(now_off)) != exp_reused {
+                            invariants_ok = false;
+                        }
+                    }
+                }
+            }
             let (mut extracted_cc, mut extracted_vary, mut extracted_age, mut extracted_expires, mut extracted_pragma) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let (mut extracted_cdn_cc, mut extracted_cache_status, mut extracted_nvs) = (Vec::new(), Vec::new(), Vec::new());
             let mut pairs = Vec::new();
@@ -1958,9 +2078,9 @@ items! {
             }
         }
         if cases > 0 {
-            r.check("corpora_cache_tests", "http_cache_tests_rfc9111_vectors", invariants_ok, "cache-tests RFC 9111 policy mismatch");
+            r.check("corpora_cache_tests", "http_cache_tests_rfc9111_vectors", invariants_ok, "cache-tests RFC 9111 policy/expected mismatch");
             if !r.quiet_stdout {
-                println!("  [corpora] cache-tests: executed_vectors={cases} vary={vary_cases} age={age_cases} expires={expires_cases} cdn={cdn_cases}");
+                println!("  [corpora] cache-tests: executed_vectors={cases} expected_cases={expected_cases} vary={vary_cases} age={age_cases} expires={expires_cases} cdn={cdn_cases}");
             }
         }
         cases
@@ -1974,6 +2094,7 @@ items! {
         let mut files = Vec::new();
         walk_files_recursive(&headers_dir, &mut files, 256);
         let mut pairs = Vec::new();
+        let mut structured_cases: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::new();
         for f in &files {
             let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
             if !matches!(ext, "js" | "json" | "headers") {
@@ -1982,6 +2103,20 @@ items! {
             let Ok(text) = fs::read_to_string(f) else { continue };
             if text.len() > 262_144 {
                 continue;
+            }
+            if ext == "json"
+                && let Ok(val) = parse_json_bytes(text.as_bytes())
+                && let Some(arr) = val.as_arr()
+            {
+                for item in arr {
+                    if let (Some(n), Some(v), Some(exp)) = (
+                        item.get("name").and_then(JVal::as_str),
+                        item.get("value").and_then(JVal::as_str),
+                        item.get("expected_valid").and_then(JVal::as_bool),
+                    ) {
+                        structured_cases.push((n.as_bytes().to_vec(), v.as_bytes().to_vec(), exp));
+                    }
+                }
             }
             for line in text.lines() {
                 if ext == "headers" {
@@ -2000,6 +2135,20 @@ items! {
         let mut valid_checked = 0usize;
         let mut reject_checked = 0usize;
         let cfg = SecureConfig::default();
+        for (name, val, expected_ok) in &structured_cases {
+            let mut out = [0u8; 512];
+            let mut sink = SliceSink::new(&mut out);
+            let hdrs = [(b"Host".as_slice(), b"wpt.example".as_slice()), (name.as_slice(), val.as_slice())];
+            let accepted = marbhttp_header_secure::encode_http1_request_head(b"GET", b"/", &hdrs, &cfg, &mut sink).is_ok() && h1_req_ok(sink.as_slice());
+            if accepted != *expected_ok {
+                verdicts_ok = false;
+            }
+            if *expected_ok {
+                valid_checked += 1;
+            } else {
+                reject_checked += 1;
+            }
+        }
         // Expected accept/reject verdicts for WPT Fetch header grammar (RFC 9110 §5.1 / §5.5)
         for &(name, val, expected_ok) in &[
             (&b"X-Wpt-Header"[..], &b"value-123"[..], true),
@@ -2103,7 +2252,7 @@ items! {
         run_rfc9530_digest_conformance(&mut r);
         run_loopback_tcp_conformance(&mut r);
         run_loopback_h3_wt_conformance(&mut r);
-        run_live_httpbin_oracle(&mut r);
+        run_live_httpbin_oracle(&mut r, strict || require_external);
         run_live_h1_qpack_wire_diff_oracle(&mut r);
         run_external_checks(&mut r, corpora_dir, h2spec_bin, strict, require_external);
         if json {
@@ -2130,7 +2279,17 @@ mod tests {
     items! {
         #[test] fn rfc_conformance_all_vectors_pass() {
             let (r, mut r_strict, mut r_req_ext) = (run_all_conformance_with(None, None, false), ConformanceReport::default(), ConformanceReport::default());
-            assert!(r.passed >= 90 && !r.has_failures() && r.skipped == 2 && r.h2spec_status == H2SpecStatus::MissingSkipped && !r.h2spec_required && r.exit_code() == ExitCode::SUCCESS, "conformance: {r:?}");
+            let py_skipped = usize::from(r.httpbin_py_oracle.status == H2SpecStatus::MissingSkipped);
+            assert!(
+                r.passed >= 90
+                    && !r.has_failures()
+                    && r.skipped == 2 + py_skipped
+                    && r.h2spec_status == H2SpecStatus::MissingSkipped
+                    && matches!(r.httpbin_py_oracle.status, H2SpecStatus::Passed | H2SpecStatus::MissingSkipped)
+                    && !r.h2spec_required
+                    && r.exit_code() == ExitCode::SUCCESS,
+                "conformance: {r:?}"
+            );
             run_external_checks(&mut r_strict, None, None, true, false);
             assert!(r_strict.has_failures() && r_strict.failed == 2 && r_strict.skipped == 0 && r_strict.h2spec_status == H2SpecStatus::MissingFailed && r_strict.h2spec_required && r_strict.exit_code() == ExitCode::FAILURE, "strict: {r_strict:?}");
             run_external_checks(&mut r_req_ext, None, None, false, true);
@@ -2150,10 +2309,12 @@ mod tests {
             let Some(JVal::Obj(h2spec_obj)) = ext_oracles.iter().find(|(n, _)| n == "h2spec").map(|(_, v)| v) else { panic!("missing external_oracles.h2spec") };
             assert!(h2spec_obj.iter().any(|(n, v)| n == "status" && v.as_str() == Some("missing_skipped")));
             assert!(h2spec_obj.iter().any(|(n, v)| n == "required" && v.as_bool() == Some(false)));
-            for oracle_name in ["quic_h3", "httpbin_py", "wire_diff_h1_qpack"] {
+            for oracle_name in ["quic_h3", "wire_diff_h1_qpack"] {
                 let Some(JVal::Obj(obj)) = ext_oracles.iter().find(|(n, _)| n == oracle_name).map(|(_, v)| v) else { panic!("missing external_oracles.{oracle_name}") };
                 assert!(obj.iter().any(|(n, v)| n == "status" && v.as_str() == Some("passed")), "{oracle_name} should pass: {obj:?}");
             }
+            let Some(JVal::Obj(httpbin_obj)) = ext_oracles.iter().find(|(n, _)| n == "httpbin_py").map(|(_, v)| v) else { panic!("missing external_oracles.httpbin_py") };
+            assert!(httpbin_obj.iter().any(|(n, v)| n == "status" && matches!(v.as_str(), Some("passed" | "missing_skipped"))), "httpbin_py should be truthful passed or missing_skipped: {httpbin_obj:?}");
             let Some(JVal::Obj(totals)) = get_field("totals") else { panic!("missing totals") };
             let total_passed = totals.iter().find(|(n, _)| n == "passed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
             let total_failed = totals.iter().find(|(n, _)| n == "failed").and_then(|(_, v)| match v { JVal::Num(n) => n.parse::<usize>().ok(), _ => None }).unwrap();
@@ -2214,10 +2375,13 @@ mod tests {
                 ("llhttp/test/response/sample.md", "```http\nHTTP/1.1 200 OK\nContent-Length: 0\n\n```\n```log\noff=36 headers complete status=200 v=1/1\n```\n```http\nHTTP/1.1 200 OK\nBad Name: 1\n\n```\n```log\noff=16 error code=15 reason=\"Invalid header token\"\n```\n"),
                 ("wpt-eventsource/eventsource/resources/sample.event_stream", "data: hello\n\n"),
                 ("wpt-cookies-cors/cookies/attributes/sample.headers", "Set-Cookie: sid=abc; Path=/; Secure; HttpOnly; SameSite=Strict\nSet-Cookie: __Host-k=1; Path=/; Secure\nSet-Cookie: __Host-bad=1; Domain=web.example.test; Path=/; Secure\nSet-Cookie: __Host-p=1; Path=/; Secure; SameSite=None; Partitioned\nSet-Cookie: del=0; Max-Age=0\n"),
-                ("wpt-cookies-cors/cookies/attributes/sample.json", r#"[{"cookie":"a=1; SameSite=Lax"},{"cookie":"bad=1\r\nX-Evil: 1"}]"#),
+                ("wpt-cookies-cors/cookies/attributes/sample.json", r#"[{"cookie":"a=1; SameSite=Lax","expected_stored":true,"expected_cookie_header":"a=1"},{"cookie":"__Host-bad=1; Domain=web.example.test; Path=/; Secure","expected_stored":false,"expected_cookie_header":""},{"cookie":"bad=1\r\nX-Evil: 1","expected_stored":false}]"#),
                 ("wpt-cookies-cors/cors/resources/sample.headers", "Origin: https://app.example.test\nOrigin: null\nAccess-Control-Allow-Origin: *\nAccess-Control-Request-Method: POST\nAccess-Control-Request-Headers: Content-Type, X-Custom\n"),
+                ("wpt-cookies-cors/cors/resources/expected.json", r#"[{"origin":"https://app.example.test","allow_origin":"https://app.example.test","credentials":true,"expected_allow":true},{"origin":"https://app.example.test","allow_origin":"*","credentials":true,"expected_allow":false},{"origin":"https://app.example.test","allow_origin":"https://app.example.test","method":"DELETE","expected_allow":false}]"#),
                 ("wpt-fetch-headers/fetch/api/headers/headers-errors.any.js", "const bad = ['Bad Name', 'value'];\nconst crlf = ['X-Test', 'a\\r\\nb'];\n"),
+                ("wpt-fetch-headers/fetch/api/headers/expected.json", r#"[{"name":"X-Good","value":"ok-1","expected_valid":true},{"name":"Bad Name","value":"v","expected_valid":false},{"name":"X-Bad","value":"a\r\nb","expected_valid":false}]"#),
                 ("cache-tests/tests/cc-response.mjs", "export default { tests: [{ response_headers: [['Cache-Control', 'no-store'], ['Cache-Control', 'private, max-age=60, must-revalidate'], ['Cache-Control', 'no-cache, max-age=30'], ['Cache-Control', 'public, s-maxage=120'], ['CDN-Cache-Control', 'max-age=300, must-revalidate'], ['Cache-Status', 'OriginCache; hit; ttl=45'], ['No-Vary-Search', 'params=(\"utm_source\")'], ['Vary', '*'], ['Vary', 'Accept-Encoding'], ['Age', '15'], ['Expires', '0'], ['Expires', 'Wed, 21 Oct 2015 07:28:00 GMT'], ['Pragma', 'no-cache']] }] }\n"),
+                ("cache-tests/tests/expected.json", r#"{"tests":[{"response_status":200,"response_headers":[["Cache-Control","no-store"]],"shared":true,"expected_storable":false,"expected_reused":false},{"response_status":200,"response_headers":[["Cache-Control","public, max-age=60"]],"shared":true,"expected_storable":true,"expected_reused":true,"age_offset":10},{"response_status":200,"response_headers":[["Cache-Control","private, max-age=60"]],"shared":true,"expected_storable":false,"expected_reused":false}]}"#),
                 ("h3spec/HTTP3Error.hs", concat!(
                     "\nillegalHeader0 = \"\\x00\\x00\\xd1\\xd7\\xc1\"\n",
                     "illegalHeader1 = \"\\x00\\x00\\xd1\"\n",

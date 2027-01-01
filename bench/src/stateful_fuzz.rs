@@ -1,5 +1,5 @@
 use crate::diff_oracle::Rng;
-use marbhttp_h2::{encode_frame, encode_settings, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, HpackEncoder, Setting, SettingId, CLIENT_PREFACE, MAX_WINDOW_SIZE};
+use marbhttp_h2::{encode_frame, encode_settings, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, HpackEncoder, Setting, SettingId, WebTransportConfig, WtCapsule, CLIENT_PREFACE, MAX_WINDOW_SIZE};
 use marbhttp_h3::{
     decode_capsule, decode_h3_datagram, decode_varint, decode_varint_minimal, decode_webtransport_capsule, detect_stateless_reset, encode_capsule, encode_connection_close, encode_h3_datagram, encode_h3_frame,
     encode_h3_settings, encode_quic_packet_header, encode_varint, iter_coalesced_quic_packets, parse_connection_close, parse_quic_packet_header,
@@ -73,6 +73,18 @@ impl FuzzSource for ByteSource<'_> {
     }
 }
 
+fn fuzz_bytes<S: FuzzSource>(src: &mut S, min_len: usize, max_len: usize) -> Vec<u8> {
+    let span = max_len.saturating_sub(min_len).saturating_add(1);
+    let len = min_len + src.below(span);
+    (0..len).map(|_| src.next_u8()).collect()
+}
+
+fn fuzz_ascii_value<S: FuzzSource>(src: &mut S, min_len: usize, max_len: usize) -> Vec<u8> {
+    let span = max_len.saturating_sub(min_len).saturating_add(1);
+    let len = min_len + src.below(span);
+    (0..len).map(|_| b'a' + (src.next_u8() % 26)).collect()
+}
+
 fn check_h2_conn_invariants(tag: &str, conn: &H2Connection, max_streams: u32, prev_remote_goaway: &mut Option<u32>) -> Result<(), String> {
     let active = conn.active_stream_count();
     let cap = (max_streams as usize).saturating_add(4);
@@ -142,12 +154,21 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
         wire.clear();
         hblk.clear();
         let to_client = src.below(4) == 0;
-        let op = if force_init_ops && step < 10 { step } else { src.below(11) };
+        let op = if force_init_ops && step < 12 { step } else { src.below(13) };
 
         if to_client && cli_open_streams.is_empty() && matches!(op, 1 | 2 | 3 | 4 | 5 | 6 | 9) {
             tmp_out.clear();
-            if let Ok(sid) = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"fuzz.local"), (b":path", b"/cli")], false, &mut tmp_out) {
-                cli_open_streams.push(sid);
+            match cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"fuzz.local"), (b":path", b"/cli")], false, &mut tmp_out) {
+                Ok(sid) => cli_open_streams.push(sid),
+                Err(e) if e.is_connection_error() => {
+                    let (_, _, fresh_cli) = new_h2_stateful_pair()?;
+                    cli = fresh_cli;
+                    cli_enc = HpackEncoder::new(4096);
+                    prev_cli_goaway = None;
+                    next_push_sid = 2;
+                    cli_open_streams.clear();
+                }
+                Err(_) => {}
             }
         }
 
@@ -312,6 +333,74 @@ fn fuzz_h2_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 encode_frame(&Frame::PushPromise { stream_id: assoc, end_headers: true, promised_stream_id: promised, header_block: &hblk, pad_len: 0 }, &mut wire)
                     .map_err(|e| format!("h2 encode push_promise: {e:?}"))?;
             }
+            10 => {
+                // Wave 112: WebTransport-over-H2 session negotiation + capsule exchange
+                let wt_cfg = WebTransportConfig::default();
+                let mut wt_srv = H2Connection::new(cfg);
+                let mut wt_cli = H2Connection::new_client(cfg);
+                wt_srv.set_local_wt_settings(&wt_cfg);
+                wt_cli.set_local_wt_settings(&wt_cfg);
+                wt_srv.feed_preface(CLIENT_PREFACE).map_err(|e| format!("h2 wt preface: {e:?}"))?;
+                let mut w = Vec::with_capacity(128);
+                wt_cli.send_local_settings(&mut w).map_err(|e| format!("h2 wt cli settings: {e:?}"))?;
+                wt_srv.feed_frame(&w).map_err(|e| format!("h2 wt srv feed settings: {e:?}"))?;
+                w.clear();
+                wt_srv.send_local_settings(&mut w).map_err(|e| format!("h2 wt srv settings: {e:?}"))?;
+                wt_cli.feed_frame(&w).map_err(|e| format!("h2 wt cli feed settings: {e:?}"))?;
+                w.clear();
+                if let Ok(wt_sid) = wt_cli.send_webtransport_request(b"https", b"fuzz.local", b"/wt", &[], &mut w) {
+                    let _ = wt_srv.feed_frames_batch_progress(&w, |_, _| Ok(()));
+                    w.clear();
+                    if wt_srv.accept_webtransport_request(wt_sid, &[], &mut w).is_ok() {
+                        let _ = wt_cli.feed_frames_batch_progress(&w, |_, _| Ok(()));
+                    }
+                    if let Ok(mut srv_sess) = wt_srv.open_webtransport_session() {
+                        let pl = fuzz_bytes(src, 1, 48);
+                        let cap = match src.below(4) {
+                            0 => WtCapsule::Datagram { payload: &pl },
+                            1 => WtCapsule::Stream { stream_id: 0, data: &pl, fin: src.below(2) == 0 },
+                            2 => WtCapsule::MaxData { max_data: 4096 },
+                            _ => WtCapsule::DrainSession {},
+                        };
+                        w.clear();
+                        if wt_cli.send_wt_capsule(wt_sid, &cap, false, &mut w).is_ok() {
+                            let mut cap_bytes = Vec::new();
+                            let _ = wt_srv.feed_frames_batch_progress(&w, |ev, _| {
+                                if let marbhttp_h2::H2Event::Data { data, .. } = ev {
+                                    cap_bytes.extend_from_slice(data);
+                                }
+                                Ok(())
+                            });
+                            if !cap_bytes.is_empty() {
+                                let _ = wt_srv.feed_wt_capsule_data(wt_sid, &mut srv_sess, &cap_bytes, false, |_| {});
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            11 => {
+                // Wave 112: Vectored DATA segments + HPACK tail-value cache pressure
+                let tail = fuzz_ascii_value(src, 4, 32);
+                let sid = next_client_sid;
+                next_client_sid = next_client_sid.saturating_add(2);
+                srv_enc.encode_into(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"fuzz.local"), (b":path", b"/vec"), (b"x-tail", tail.as_slice())], &mut hblk);
+                encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &hblk, pad_len: 0 }, &mut wire).map_err(|e| format!("h2 encode vec headers: {e:?}"))?;
+                let seg_a = fuzz_bytes(src, 1, 40);
+                let seg_b = fuzz_bytes(src, 1, 40);
+                let mut vec_cli = H2Connection::new_client(cfg);
+                tmp_out.clear();
+                if let Ok(vsid) = vec_cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"fuzz.local"), (b":path", b"/vec")], false, &mut tmp_out) {
+                    let mut segs = Vec::new();
+                    if let Ok(written) = vec_cli.send_data_vectored_segments(vsid, &[seg_a.as_slice(), seg_b.as_slice()], true, &mut segs) {
+                        let expected_payload: usize = segs.iter().map(|s| s.wire_len()).sum();
+                        if written != expected_payload || written < seg_a.len() + seg_b.len() {
+                            return Err(format!("h2 vectored segments mismatch: written={written} total={expected_payload}"));
+                        }
+                    }
+                }
+                srv_open_streams.push(sid);
+            }
             _ => {
                 // Unexpected CONTINUATION or raw mutated frame header
                 let mut fh = [0u8; 9];
@@ -466,12 +555,13 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
         match op {
             0 => {
                 // Control stream frames (MAX_PUSH_ID, GOAWAY, CANCEL_PUSH, GREASE, illegal DATA)
+                let grease_payload = fuzz_bytes(src, 1, 64);
                 let frame = match src.below(5) {
                     0 => H3Frame::MaxPushId { push_id: next_push_id.saturating_add(4) },
                     1 => H3Frame::GoAway { id: next_req_sid },
                     2 => H3Frame::CancelPush { push_id: next_push_id },
-                    3 => H3Frame::Unknown { frame_type: 0x21, payload: b"grease" },
-                    _ => H3Frame::Data { payload: b"bad-on-ctrl" },
+                    3 => H3Frame::Unknown { frame_type: 0x21, payload: &grease_payload },
+                    _ => H3Frame::Data { payload: &grease_payload },
                 };
                 encode_h3_frame(&frame, &mut wire).map_err(|e| format!("h3 encode ctrl frame: {e:?}"))?;
                 match srv.feed_control_frame(&wire) {
@@ -490,8 +580,8 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 if !reset_srv {
                     let sid = next_req_sid;
                     next_req_sid = next_req_sid.saturating_add(4);
-                    let val = format!("dyn-v-{step}");
-                    qenc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"h3.local"), (b":path", b"/qpack"), (b"x-dyn", val.as_bytes())], &mut fsec, Some(&mut es));
+                    let val = fuzz_ascii_value(src, 4, 64);
+                    qenc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"h3.local"), (b":path", b"/qpack"), (b"x-dyn", val.as_slice())], &mut fsec, Some(&mut es));
                     let delay_es = src.below(4) == 0;
                     if !es.is_empty() && !delay_es {
                         match srv.feed_qpack_encoder_stream(&es) {
@@ -525,17 +615,18 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 }
             }
             3 => {
-                // Request DATA + trailers on active request stream
+                // Request DATA + trailers on active request stream (fuzz-derived payloads)
                 let sid = next_req_sid.saturating_sub(4);
-                let payload = b"h3-data-chunk";
-                encode_h3_frame(&H3Frame::Data { payload }, &mut wire).map_err(|e| format!("h3 encode req data: {e:?}"))?;
+                let payload = fuzz_bytes(src, 1, 160);
+                encode_h3_frame(&H3Frame::Data { payload: &payload }, &mut wire).map_err(|e| format!("h3 encode req data: {e:?}"))?;
                 match srv.feed_request_frame(sid, &wire, false) {
                     Ok(_) => ok_ops += 1,
                     Err(e) => classify_h3_err("h3_req_data", e, &mut reset_srv)?,
                 }
                 if !reset_srv {
                     wire.clear();
-                    QpackEncoder::new(0, false).encode_field_section(&[(b"x-trl", b"ok")], &mut fsec, None);
+                    let trl_val = fuzz_ascii_value(src, 1, 32);
+                    QpackEncoder::new(0, false).encode_field_section(&[(b"x-trl", trl_val.as_slice())], &mut fsec, None);
                     encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fsec }, &mut wire).map_err(|e| format!("h3 encode req trailers: {e:?}"))?;
                     match srv.feed_request_frame(sid, &wire, true) {
                         Ok(_) => ok_ops += 1,
@@ -572,7 +663,8 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 }
                 if !reset_cli {
                     wire.clear();
-                    encode_h3_frame(&H3Frame::Data { payload: b"push-body" }, &mut wire).map_err(|e| format!("h3 encode push data: {e:?}"))?;
+                    let push_body = fuzz_bytes(src, 1, 128);
+                    encode_h3_frame(&H3Frame::Data { payload: &push_body }, &mut wire).map_err(|e| format!("h3 encode push data: {e:?}"))?;
                     if let Err(e) = cli.feed_push_frame(psid, &wire, true) {
                         classify_h3_err("h3_push_data", e, &mut reset_cli)?;
                     }
@@ -598,13 +690,14 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 }
             }
             6 => {
-                // RFC 9297 Capsule stream feeding (including partial chunks)
+                // RFC 9297 Capsule stream feeding (fuzz-derived payloads + partial chunks)
                 let sid = next_req_sid.saturating_sub(4);
+                let cap_payload = fuzz_bytes(src, 1, 128);
                 let cap = match src.below(4) {
-                    0 => Capsule::Datagram { payload: b"cap-dgram" },
+                    0 => Capsule::Datagram { payload: &cap_payload },
                     1 => Capsule::WtMaxData { max_data: 4096 },
                     2 => Capsule::DrainWebTransportSession,
-                    _ => Capsule::Unknown { capsule_type: 0x21, value: b"ext" },
+                    _ => Capsule::Unknown { capsule_type: 0x21, value: &cap_payload },
                 };
                 encode_capsule(&cap, &mut wire).map_err(|e| format!("h3 encode capsule: {e:?}"))?;
                 let split = (wire.len() / 2).max(1).min(wire.len());
@@ -616,12 +709,12 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 }
             }
             7 => {
-                // RFC 9297 HTTP/3 datagram encode/decode + feed_datagram
+                // RFC 9297 HTTP/3 datagram encode/decode + feed_datagram (fuzz-derived payload)
                 let sid = next_req_sid.saturating_sub(4);
-                let payload = b"h3-dgram-payload";
-                encode_h3_datagram(sid, payload, &mut dgram).map_err(|e| format!("h3 encode dgram: {e:?}"))?;
+                let payload = fuzz_bytes(src, 1, 128);
+                encode_h3_datagram(sid, &payload, &mut dgram).map_err(|e| format!("h3 encode dgram: {e:?}"))?;
                 let (dsid, dpl) = decode_h3_datagram(&dgram).map_err(|e| format!("h3 dgram rt decode: {e:?}"))?;
-                if dsid != sid || dpl != payload {
+                if dsid != sid || dpl != payload.as_slice() {
                     return Err(format!("h3 dgram rt mismatch: ({dsid}, {dpl:?})"));
                 }
                 match srv.feed_datagram(&dgram) {
@@ -630,8 +723,8 @@ fn fuzz_h3_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 }
             }
             _ => {
-                // Adversarial mutated control/request bytes
-                let len = 1 + src.below(24);
+                // Adversarial mutated control/request bytes (up to 160B)
+                let len = 1 + src.below(160);
                 wire.extend((0..len).map(|_| src.next_u8()));
                 if let Err(e) = srv.feed_request_frame(next_req_sid, &wire, src.below(2) == 0) {
                     classify_h3_err("h3_mutated_req", e, &mut reset_srv)?;
@@ -740,7 +833,15 @@ fn fuzz_quic_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: 
             2 => {
                 // 0-RTT packet + method replay safety checks
                 let h_0rtt = QuicPacketHeader::ZeroRtt { version: 1, dcid: &dcid, scid: &scid, payload_len: 8, pn_len: 2 };
-                let _ = ql.on_zero_rtt_packet(&h_0rtt);
+                match ql.on_zero_rtt_packet(&h_0rtt) {
+                    Ok(()) => {
+                        if policy == ZeroRttPolicy::Disabled || ql.is_closed() {
+                            return Err("on_zero_rtt_packet succeeded when disabled or closed".into());
+                        }
+                    }
+                    Err(H3Error::BufferTooSmall) => return Err("on_zero_rtt_packet returned unexpected BufferTooSmall".into()),
+                    Err(_) => {}
+                }
                 let safe_ok = ql.check_method_allowed_at_level(EncryptionLevel::ZeroRtt, b"GET").is_ok();
                 let unsafe_ok = ql.check_method_allowed_at_level(EncryptionLevel::ZeroRtt, b"POST").is_ok();
                 match policy {
@@ -779,21 +880,49 @@ fn fuzz_quic_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: 
                     if ql.on_handshake_alpn(b"h2").is_ok() {
                         return Err("QUIC accepted invalid ALPN h2".into());
                     }
-                    let _ = ql.on_handshake_alpn(b"h3");
+                    if let Err(H3Error::BufferTooSmall) = ql.on_handshake_alpn(b"h3") {
+                        return Err("QUIC on_handshake_alpn(h3) returned BufferTooSmall".into());
+                    }
                     let h_hs = QuicPacketHeader::Handshake { version: 1, dcid: &dcid, scid: &scid, payload_len: 4, pn_len: 1 };
-                    let _ = ql.on_client_handshake(&h_hs);
-                    let _ = ql.confirm_handshake();
+                    if let Err(H3Error::BufferTooSmall) = ql.on_client_handshake(&h_hs) {
+                        return Err("QUIC on_client_handshake returned BufferTooSmall".into());
+                    }
+                    match ql.confirm_handshake() {
+                        Ok(()) => {
+                            if !ql.handshake_confirmed() {
+                                return Err("QUIC confirm_handshake succeeded without setting handshake_confirmed".into());
+                            }
+                        }
+                        Err(H3Error::BufferTooSmall) => return Err("QUIC confirm_handshake returned BufferTooSmall".into()),
+                        Err(_) => {}
+                    }
                 }
             }
             5 => {
                 // 1-RTT Short header + key phase flip + GSO batching with independent budget accounting
                 let kp = src.below(2) == 0;
                 let h_1rtt = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: kp, pn_len: 1, dcid: &dcid };
-                let _ = ql.on_short_header_with_pn(&h_1rtt, step as u64 + 1);
-                let _ = gso.try_push(&[0x40; 32], EncryptionLevel::OneRtt, kp, Some(&ql));
+                if let Err(H3Error::BufferTooSmall) = ql.on_short_header_with_pn(&h_1rtt, step as u64 + 1) {
+                    return Err("QUIC on_short_header_with_pn returned BufferTooSmall".into());
+                }
+                match gso.try_push(&[0x40; 32], EncryptionLevel::OneRtt, kp, Some(&ql)) {
+                    Ok(marbhttp_h3::QuicGsoPushOutcome::Queued) => {
+                        if gso.is_empty() {
+                            return Err("GSO batcher remained empty after Queued try_push".into());
+                        }
+                    }
+                    Ok(marbhttp_h3::QuicGsoPushOutcome::FlushRequired) => {}
+                    Err(H3Error::BufferTooSmall) => return Err("GSO try_push returned BufferTooSmall".into()),
+                    Err(_) => {}
+                }
                 if !gso.is_empty() && src.below(2) == 0 {
                     let was_unvalidated = !ql.address_validated();
-                    if let Ok(Some(drained)) = gso.drain_with(Some(&mut ql), |seg| Ok::<_, H3Error>(seg.data.len()))
+                    let drain_res = if src.below(2) == 0 {
+                        gso.drain_bytes_with(Some(&mut ql), |seg| Ok::<_, H3Error>(seg.data.len())).map(|n| (n > 0).then_some(n))
+                    } else {
+                        gso.drain_with(Some(&mut ql), |seg| Ok::<_, H3Error>(seg.data.len()))
+                    };
+                    if let Ok(Some(drained)) = drain_res
                         && was_unvalidated
                         && !ql.address_validated()
                     {
@@ -814,7 +943,15 @@ fn fuzz_quic_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: 
                     }
                     if src.below(2) == 0 {
                         ql.validate_address();
-                        let _ = ql.on_path_response_migrated();
+                        match ql.on_path_response_migrated() {
+                            Ok(()) => {
+                                if !ql.address_validated() {
+                                    return Err("QUIC address not validated after on_path_response_migrated".into());
+                                }
+                            }
+                            Err(H3Error::BufferTooSmall) => return Err("QUIC on_path_response_migrated returned BufferTooSmall".into()),
+                            Err(_) => {}
+                        }
                     }
                 }
             }
@@ -866,39 +1003,58 @@ fn fuzz_quic_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: 
 
 use crate::loopback::MemQuicTransport as WtMemTransport;
 
-fn drain_wt_to(src: &mut WtMemTransport, ctx: &str, dst: &mut H3TransportDriver, dst_tx: &mut WtMemTransport) -> Result<(), String> {
-    let mut dummy_reset = false;
+fn drain_wt_to(src: &mut WtMemTransport, ctx: &str, dst: &mut H3TransportDriver, dst_tx: &mut WtMemTransport, reset_flag: &mut bool) -> Result<(), String> {
     for (sid, data, fin) in std::mem::take(&mut src.uni) {
         if let Err(e) = dst.process_event(dst_tx, TransportEvent::UniStreamData { stream_id: sid, data: &data, fin }, |_, _| {}) {
-            classify_h3_err(ctx, e, &mut dummy_reset)?;
+            classify_h3_err(ctx, e, reset_flag)?;
         }
     }
     for (sid, data, fin) in std::mem::take(&mut src.bidi) {
         if let Err(e) = dst.process_event(dst_tx, TransportEvent::BidiStreamData { stream_id: sid, data: &data, fin }, |_, _| {}) {
-            classify_h3_err(ctx, e, &mut dummy_reset)?;
+            classify_h3_err(ctx, e, reset_flag)?;
         }
     }
     for dg in std::mem::take(&mut src.dgrams) {
         if let Err(e) = dst.process_event(dst_tx, TransportEvent::Datagram { data: &dg }, |_, _| {}) {
-            classify_h3_err(ctx, e, &mut dummy_reset)?;
+            classify_h3_err(ctx, e, reset_flag)?;
         }
     }
     Ok(())
 }
 
-fn drain_wt_pair(cli: &mut H3TransportDriver, cli_tx: &mut WtMemTransport, srv: &mut H3TransportDriver, srv_tx: &mut WtMemTransport) -> Result<(), String> {
+fn drain_wt_pair(cli: &mut H3TransportDriver, cli_tx: &mut WtMemTransport, srv: &mut H3TransportDriver, srv_tx: &mut WtMemTransport, reset_flag: &mut bool) -> Result<(), String> {
     for _ in 0..8 {
         if cli_tx.is_empty() && srv_tx.is_empty() {
             break;
         }
         if !cli_tx.is_empty() {
-            drain_wt_to(cli_tx, "wt_cli_to_srv", srv, srv_tx)?;
+            drain_wt_to(cli_tx, "wt_cli_to_srv", srv, srv_tx, reset_flag)?;
         }
         if !srv_tx.is_empty() {
-            drain_wt_to(srv_tx, "wt_srv_to_cli", cli, cli_tx)?;
+            drain_wt_to(srv_tx, "wt_srv_to_cli", cli, cli_tx, reset_flag)?;
         }
     }
     Ok(())
+}
+
+fn new_wt_stateful_pair() -> Result<(H3Config, H3Config, H3TransportDriver, WtMemTransport, H3TransportDriver, WtMemTransport), String> {
+    let cli_cfg = wt_stateful_cfg(H3Role::Client);
+    let srv_cfg = wt_stateful_cfg(H3Role::Server);
+    let mut cli = H3TransportDriver::new(H3Connection::new(cli_cfg));
+    let mut srv = H3TransportDriver::new(H3Connection::new(srv_cfg));
+    let (mut cli_tx, mut srv_tx) = (WtMemTransport::default(), WtMemTransport::default());
+    for (d, tx) in [(&mut cli, &mut cli_tx), (&mut srv, &mut srv_tx)] {
+        d.process_event(tx, TransportEvent::HandshakeAlpn { alpn: b"h3" }, |_, _| {}).map_err(|e| format!("wt setup alpn: {e:?}"))?;
+        d.process_event(tx, TransportEvent::HandshakeConfirmed, |_, _| {}).map_err(|e| format!("wt setup confirm: {e:?}"))?;
+    }
+    cli.open_local_control_stream(&mut cli_tx, 2).map_err(|e| format!("wt setup cli ctrl: {e:?}"))?;
+    srv.open_local_control_stream(&mut srv_tx, 3).map_err(|e| format!("wt setup srv ctrl: {e:?}"))?;
+    let mut setup_reset = false;
+    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut setup_reset)?;
+    if setup_reset {
+        return Err("wt setup triggered connection-scoped error".into());
+    }
+    Ok((cli_cfg, srv_cfg, cli, cli_tx, srv, srv_tx))
 }
 
 fn wt_stateful_cfg(role: H3Role) -> H3Config {
@@ -944,19 +1100,7 @@ fn check_wt_driver_invariants(tag: &str, drv: &H3TransportDriver, cfg: &H3Config
 }
 
 fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bool) -> Result<(), String> {
-    let cli_cfg = wt_stateful_cfg(H3Role::Client);
-    let srv_cfg = wt_stateful_cfg(H3Role::Server);
-    let mut cli = H3TransportDriver::new(H3Connection::new(cli_cfg));
-    let mut srv = H3TransportDriver::new(H3Connection::new(srv_cfg));
-    let (mut cli_tx, mut srv_tx) = (WtMemTransport::default(), WtMemTransport::default());
-
-    for (d, tx) in [(&mut cli, &mut cli_tx), (&mut srv, &mut srv_tx)] {
-        d.process_event(tx, TransportEvent::HandshakeAlpn { alpn: b"h3" }, |_, _| {}).map_err(|e| format!("wt setup alpn: {e:?}"))?;
-        d.process_event(tx, TransportEvent::HandshakeConfirmed, |_, _| {}).map_err(|e| format!("wt setup confirm: {e:?}"))?;
-    }
-    cli.open_local_control_stream(&mut cli_tx, 2).map_err(|e| format!("wt setup cli ctrl: {e:?}"))?;
-    srv.open_local_control_stream(&mut srv_tx, 3).map_err(|e| format!("wt setup srv ctrl: {e:?}"))?;
-    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+    let (cli_cfg, srv_cfg, mut cli, mut cli_tx, mut srv, mut srv_tx) = new_wt_stateful_pair()?;
 
     let mut sessions = Vec::new();
     let (mut next_bidi_sid, mut next_uni_sid) = (0u64, 6u64);
@@ -976,13 +1120,17 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 let wt_req: &[(&[u8], &[u8])] = &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.local"), (b":path", b"/session")];
                 match cli.send_request(&mut cli_tx, sid, wt_req, None, false) {
                     Ok(_) => {
-                        drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
-                        match srv.send_response(&mut srv_tx, sid, &[(b":status", b"200")], None, false) {
-                            Ok(_) => {
-                                drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
-                                sessions.push(sid);
+                        drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
+                        if !wt_reset_flag {
+                            match srv.send_response(&mut srv_tx, sid, &[(b":status", b"200")], None, false) {
+                                Ok(_) => {
+                                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
+                                    if !wt_reset_flag {
+                                        sessions.push(sid);
+                                    }
+                                }
+                                Err(e) => classify_h3_err("wt_send_resp", e, &mut wt_reset_flag)?,
                             }
-                            Err(e) => classify_h3_err("wt_send_resp", e, &mut wt_reset_flag)?,
                         }
                     }
                     Err(e) => classify_h3_err("wt_send_req", e, &mut wt_reset_flag)?,
@@ -1001,7 +1149,7 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     if let Err(e) = cli.send_webtransport_uni_data(&mut cli_tx, usid, &payload, src.below(2) == 0) {
                         classify_h3_err("wt_send_uni", e, &mut wt_reset_flag)?;
                     }
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
                 }
             }
             2 => {
@@ -1017,7 +1165,7 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     if let Err(e) = cli.send_webtransport_bidi_data(&mut cli_tx, bsid, &payload, src.below(2) == 0) {
                         classify_h3_err("wt_send_bidi", e, &mut wt_reset_flag)?;
                     }
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
                 }
             }
             3 => {
@@ -1049,7 +1197,7 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     if let Err(e) = cli.send_capsule(&mut cli_tx, sess, &cap, false) {
                         classify_h3_err("wt_send_capsule", e, &mut wt_reset_flag)?;
                     }
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
                     if let Capsule::Datagram { .. } = cap {
                         let (std_cap, std_n) = decode_capsule(&cap_wire, 65_536).map_err(|e| format!("wt std decode capsule: {e:?}"))?;
                         if std_cap != cap || std_n != cap_wire.len() {
@@ -1071,7 +1219,7 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                 raw_hdr.extend_from_slice(&vbuf[..n2]);
                 raw_hdr.extend_from_slice(b"early");
                 cli_tx.send_uni_stream(usid, &raw_hdr).map_err(|()| "wt mem transport send_uni failed".to_string())?;
-                drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
             }
             5 => {
                 // RFC 9297 datagram over WebTransport session
@@ -1079,7 +1227,7 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     if let Err(e) = cli.send_datagram(&mut cli_tx, sess, b"wt-dgram") {
                         classify_h3_err("wt_send_dgram", e, &mut wt_reset_flag)?;
                     }
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
                 }
             }
             6 => {
@@ -1088,7 +1236,7 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     if let Err(e) = srv.drain_webtransport_session(&mut srv_tx, sess) {
                         classify_h3_err("wt_drain_sess", e, &mut wt_reset_flag)?;
                     }
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
                 }
             }
             7 => {
@@ -1097,10 +1245,10 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     if let Err(e) = cli.close_webtransport_session_with_error(&mut cli_tx, sess, (step as u32) & 0xff, b"close") {
                         classify_h3_err("wt_close_with_err", e, &mut wt_reset_flag)?;
                     }
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
                     cli.close_webtransport_session(&mut cli_tx, sess);
                     srv.close_webtransport_session(&mut srv_tx, sess);
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
                     sessions.remove(0);
                 }
             }
@@ -1110,13 +1258,24 @@ fn fuzz_wt_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: bo
                     if let Err(e) = srv.send_capsule(&mut srv_tx, sess, &Capsule::WtMaxData { max_data: 1024 }, false) {
                         classify_h3_err("wt_srv_credit", e, &mut wt_reset_flag)?;
                     }
-                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx)?;
+                    drain_wt_pair(&mut cli, &mut cli_tx, &mut srv, &mut srv_tx, &mut wt_reset_flag)?;
                 }
             }
         }
 
         check_wt_driver_invariants("wt_cli", &cli, &cli_cfg, &sessions)?;
         check_wt_driver_invariants("wt_srv", &srv, &srv_cfg, &sessions)?;
+        if wt_reset_flag {
+            let (_, _, fresh_cli, fresh_cli_tx, fresh_srv, fresh_srv_tx) = new_wt_stateful_pair()?;
+            cli = fresh_cli;
+            cli_tx = fresh_cli_tx;
+            srv = fresh_srv;
+            srv_tx = fresh_srv_tx;
+            sessions.clear();
+            next_bidi_sid = 0;
+            next_uni_sid = 6;
+            wt_reset_flag = false;
+        }
     }
     Ok(())
 }

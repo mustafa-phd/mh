@@ -235,7 +235,12 @@ for spec in specs:
             if not doc_only and exe and profile.get("test"):
                 if exe not in seen_bins:
                     seen_bins.add(exe)
-                    test_bins.append((target.get("name", os.path.basename(exe)), exe))
+                    manifest = msg.get("manifest_path", "")
+                    pkg = os.path.basename(os.path.dirname(manifest)) if manifest else ""
+                    if not pkg:
+                        pkg_id = msg.get("package_id", "")
+                        pkg = pkg_id.split("#", 1)[1].split("@", 1)[0] if "#" in pkg_id else pkg_id.split(" ", 1)[0]
+                    test_bins.append((pkg, target.get("name", os.path.basename(exe)), exe))
             kinds = target.get("kind", [])
             if ("lib" in kinds or "rlib" in kinds or "proc-macro" in kinds) and not profile.get("test"):
                 crate_name = target["name"].replace("-", "_")
@@ -302,28 +307,34 @@ def check_doc_cache(item):
             pass
     return (fp, None)
 
-def est_cost(kind, name, exe=""):
-    key = f"{kind}:{os.path.basename(exe) if exe else name}"
-    if key in prior_timings:
-        return prior_timings[key]
-    fallback = f"{kind}:{name}"
-    if fallback in prior_timings:
-        return prior_timings[fallback]
+def est_cost(kind, pkg, name, exe=""):
+    scoped = f"{pkg}/{name}" if pkg else name
+    exe_key = f"{kind}:{pkg}/{os.path.basename(exe)}" if (exe and pkg) else f"{kind}:{os.path.basename(exe) if exe else scoped}"
+    if exe_key in prior_timings:
+        return prior_timings[exe_key]
+    scoped_key = f"{kind}:{scoped}"
+    if scoped_key in prior_timings:
+        return prior_timings[scoped_key]
     if kind == "doc":
         return {"marbhttp_header_secure": 1.6, "marbhttp_body": 1.3, "marbhttp_h3": 1.1, "marbhttp_h2": 1.1, "marbhttp_header": 1.0, "marbhttp_body_secure": 0.9}.get(name, 1.0)
     cold_costs = {
-        "streaming_codecs": 1.0,
-        "browser_sec_and_cors": 0.7,
-        "suite": 0.5,
-        "fuzz_all": 0.45,
-        "sec_diff": 0.4,
-        "difffuzz": 0.4,
-        "chunked": 0.35,
-        "gzip_zstd_brotli": 0.25,
-        "proto_harness": 0.25,
+        ("marbhttp-body", "integration"): 1.2,
+        ("marbhttp-header-secure", "integration"): 0.9,
+        ("marbhttp-header", "integration"): 0.85,
+        ("marbhttp-h3", "integration"): 0.8,
+        ("marbhttp-h2", "suite"): 0.75,
+        ("marbhttp-body-secure", "integration"): 0.7,
+        ("bench", "httpbin_mh_parity"): 0.65,
+        ("bench", "rattle_differential"): 0.55,
+        ("bench", "fuzz_all"): 0.45,
+        ("bench", "sec_diff"): 0.4,
+        ("bench", "difffuzz"): 0.4,
+        ("bench", "rfc_conformance"): 0.35,
+        ("bench", "httpbin_mh_smoke"): 0.3,
+        ("bench", "proto_harness"): 0.25,
     }
-    if name in cold_costs:
-        return cold_costs[name]
+    if (pkg, name) in cold_costs:
+        return cold_costs[(pkg, name)]
     try:
         return min(0.2, os.path.getsize(exe) / 50_000_000.0)
     except OSError:
@@ -332,7 +343,8 @@ def est_cost(kind, name, exe=""):
 cpu_count = max(2, os.cpu_count() or 4)
 
 def run_test_bin(item):
-    name, exe, threads = item
+    pkg, name, exe, threads = item
+    label = f"{pkg}/{name}" if pkg else name
     ts = time.monotonic()
     p = subprocess.run([exe, "--quiet", f"--test-threads={threads}"], capture_output=True, text=True)
     dt = time.monotonic() - ts
@@ -340,7 +352,8 @@ def run_test_bin(item):
     if p.returncode == 0:
         for m in passed_re.finditer(p.stdout):
             passed += int(m.group(1))
-    return ("test", name, os.path.basename(exe), p.returncode, p.stdout, p.stderr, passed, False, dt)
+    exe_tkey = f"{pkg}/{os.path.basename(exe)}" if pkg else os.path.basename(exe)
+    return ("test", label, exe_tkey, p.returncode, p.stdout, p.stderr, passed, False, dt)
 
 def run_doctest(item):
     name, cmd, src_path, features, libs, cache_file, fp = item
@@ -381,17 +394,17 @@ else:
 cgu = "1" if len(uncached_docs) >= cpu_count else "4"
 for (name, cmd, src_path, features, libs, cache_file), fp in uncached_docs:
     doc_cmd = cmd + ["-C", f"codegen-units={cgu}"]
-    work.append((est_cost("doc", name), run_doctest, (name, doc_cmd, src_path, features, libs, cache_file, fp)))
+    work.append((est_cost("doc", "", name), run_doctest, (name, doc_cmd, src_path, features, libs, cache_file, fp)))
 
-for name, exe in test_bins:
-    cost = est_cost("test", name, exe)
+for pkg, name, exe in test_bins:
+    cost = est_cost("test", pkg, name, exe)
     if len(uncached_docs) == 0 and cost >= 0.25:
         threads = min(cpu_count, 4)
     elif cost >= 0.4:
         threads = 2
     else:
         threads = 1
-    work.append((cost, run_test_bin, (name, exe, threads)))
+    work.append((cost, run_test_bin, (pkg, name, exe, threads)))
 
 work.sort(key=lambda w: w[0], reverse=True)
 # Overlap rustdoc single-threaded frontend/linking across crates when uncached doctests dominate.
@@ -401,12 +414,12 @@ new_timings = dict(prior_timings)
 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
     futures = [pool.submit(fn, arg) for _, fn, arg in work]
     for fut in concurrent.futures.as_completed(futures):
-        kind, name, tkey, rc, stdout, stderr, passed, cached, dt = fut.result()
+        kind, label, tkey, rc, stdout, stderr, passed, cached, dt = fut.result()
         new_timings[f"{kind}:{tkey}"] = round(dt, 4)
-        new_timings[f"{kind}:{name}"] = max(new_timings.get(f"{kind}:{name}", 0.0), round(dt, 4))
+        new_timings[f"{kind}:{label}"] = round(dt, 4)
         if rc != 0:
             failed = True
-            sys.stderr.write(f"[test_debug_fast] FAILED {kind} {name} (exit {rc}):\n{stdout}{stderr}\n")
+            sys.stderr.write(f"[test_debug_fast] FAILED {kind} {label} (exit {rc}):\n{stdout}{stderr}\n")
         elif kind == "doc":
             doc_passed += passed
         else:

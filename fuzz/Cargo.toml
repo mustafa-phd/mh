@@ -24,6 +24,36 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_http1"
+path = "fuzz_targets/fuzz_http1.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_body"
+path = "fuzz_targets/fuzz_body.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_headers"
+path = "fuzz_targets/fuzz_headers.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_h2_stateless"
+path = "fuzz_targets/fuzz_h2_stateless.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_h3_stateless"
+path = "fuzz_targets/fuzz_h3_stateless.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_stateful_h2"
 path = "fuzz_targets/fuzz_stateful_h2.rs"
 test = false

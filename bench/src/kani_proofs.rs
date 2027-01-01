@@ -1101,7 +1101,9 @@ pub fn run_smoke_checks() {
     for s in [
         &b""[..],
         b"GET /v1/items?a=1 HTTP/1.1\r\nHost: example.com:8080\r\nX-A: 1\r\n\r\n",
+        b"GET /api/v2/resources/items?filter=active&sort=desc&limit=50 HTTP/1.1\r\nHost: api.example.com:8443\r\nAccept: application/json\r\nX-Trace: 0123456789abcdef\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/json\r\nCache-Control: max-age=60, public\r\nX-Request-Id: req-0123456789abcdef\r\n\r\n{\"ok\":true}\n",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
         b"HTTP/1.1 204 No Content\r\nContent-Length: 1\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n",
@@ -1152,6 +1154,27 @@ pub fn run_smoke_checks() {
     }
     for s in [&b""[..], b"\x03\x00", b"\x78\x9c\x03\x00\x00\x00\x00\x01", b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00", z_raw.as_slice(), b"\x06", b"\xff\xff\xff\xff"] {
         check_untrusted_bounded_body_codecs(s, 16);
+    }
+    for s in [
+        &b""[..],
+        &[0u8, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0][..],
+        &[0u8, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1][..],
+        &[0u8, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        b"\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+    ] {
+        check_h2_batch_feed_progress_bounds(s);
+    }
+    for wire in [&b"5\r\nhello\r\n0\r\n\r\n"[..], b"4;ext=1\r\nwiki\r\n3\r\nabc\r\n0\r\n\r\n", b"0\r\n\r\n", b"1\r\na\r\n0\r\nX-T: 1\r\n\r\n", b"bad\r\n"] {
+        for split in 0..=wire.len().min(6) {
+            check_chunked_pull_core_saved_partial_header_bounds(wire, split);
+        }
+    }
+    for (l1, l2, rx, flip) in [(16u8, 24u8, 64u16, false), (32, 32, 20, true), (64, 64, 100, false), (8, 8, 0, true)] {
+        check_quic_gso_drain_bytes_with_bounds(l1, l2, rx, flip);
+    }
+    for s in [&b""[..], b"early-data", b"0123456789abcdef"] {
+        check_wt_session_demux_bounds(s, 0, 4);
+        check_wt_session_demux_bounds(s, 1, 5);
     }
 }
 
@@ -1516,19 +1539,49 @@ fn check_untrusted_chunked_and_compression_headers(s: &[u8]) {
         ChunkedDecoder, Step as BodyStep,
     };
     let mut cdec = ChunkedDecoder::new(BodyConfig::default());
-    if let Ok(step) = cdec.step(s) {
-        match step {
-            BodyStep::Data { data, consumed } => assert!(consumed <= s.len() && data.len() <= consumed),
-            BodyStep::End { consumed, .. } | BodyStep::Incomplete { consumed } => assert!(consumed <= s.len()),
+    let mut pos = 0usize;
+    for _ in 0..8 {
+        if pos > s.len() {
+            break;
+        }
+        match cdec.step(&s[pos..]) {
+            Ok(BodyStep::Data { data, consumed }) => {
+                assert!(consumed <= s.len() - pos && data.len() <= consumed);
+                pos += consumed;
+                if consumed == 0 {
+                    break;
+                }
+            }
+            Ok(BodyStep::End { consumed, .. }) => {
+                assert!(consumed <= s.len() - pos);
+                break;
+            }
+            Ok(BodyStep::Incomplete { consumed }) => {
+                assert!(consumed <= s.len() - pos);
+                break;
+            }
+            Err(_) => break,
         }
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; 64];
     macro_rules! check_codec {
         ($dec:expr) => {{
             let mut d = $dec;
-            match d.process(s, &mut out, true) {
-                Ok(p) => assert!(p.consumed <= s.len() && p.produced <= out.len()),
-                Err(e) => assert_eq!(d.process(b"", &mut out, true), Err(e)),
+            let mut off = 0usize;
+            for _ in 0..4 {
+                match d.process(&s[off..], &mut out, true) {
+                    Ok(p) => {
+                        assert!(p.consumed <= s.len() - off && p.produced <= out.len());
+                        off += p.consumed;
+                        if p.finished || (p.consumed == 0 && p.produced == 0) {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        assert_eq!(d.process(b"", &mut out, true), Err(e));
+                        break;
+                    }
+                }
             }
         }};
     }
@@ -1641,45 +1694,94 @@ fn check_untrusted_quic_packet_and_h3_datagram(s: &[u8], dcid_len: u8) {
 
 fn check_untrusted_h2_connection_feed_frame(s: &[u8]) {
     let mut srv = H2Connection::new(H2Config::new().with_require_preface(false));
-    if let Ok((_ev, consumed)) = srv.feed_frame(s) {
-        assert!(consumed >= 9 && consumed <= s.len());
+    let mut pos = 0usize;
+    for _ in 0..4 {
+        if pos >= s.len() {
+            break;
+        }
+        match srv.feed_frame(&s[pos..]) {
+            Ok((_ev, consumed)) => {
+                assert!(consumed >= 9 && consumed <= s.len() - pos);
+                pos += consumed;
+            }
+            Err(_) => break,
+        }
     }
     let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false));
-    if let Ok((_ev, consumed)) = cli.feed_frame(s) {
-        assert!(consumed >= 9 && consumed <= s.len());
+    let mut cpos = 0usize;
+    for _ in 0..4 {
+        if cpos >= s.len() {
+            break;
+        }
+        match cli.feed_frame(&s[cpos..]) {
+            Ok((_ev, consumed)) => {
+                assert!(consumed >= 9 && consumed <= s.len() - cpos);
+                cpos += consumed;
+            }
+            Err(_) => break,
+        }
     }
 }
 
 fn check_untrusted_h3_connection_and_wt_capsule(s: &[u8], stream_id: u64) {
     let mut ctrl_conn = H3Connection::new_established(H3Config::new());
-    if let Ok((_ev, consumed)) = ctrl_conn.feed_control_frame(s) {
-        assert!(consumed >= 2 && consumed <= s.len());
+    let mut cpos = 0usize;
+    for _ in 0..4 {
+        if cpos >= s.len() {
+            break;
+        }
+        match ctrl_conn.feed_control_frame(&s[cpos..]) {
+            Ok((_ev, consumed)) => {
+                assert!(consumed >= 2 && consumed <= s.len() - cpos);
+                cpos += consumed;
+            }
+            Err(_) => break,
+        }
     }
     let mut req_conn = H3Connection::new_established(H3Config::new());
     let bidi_sid = stream_id & !3;
-    if let Ok((_ev, consumed)) = req_conn.feed_request_frame(bidi_sid, s, true) {
-        assert!(consumed >= 2 && consumed <= s.len());
+    let mut rpos = 0usize;
+    for _ in 0..4 {
+        if rpos >= s.len() {
+            break;
+        }
+        let fin = rpos + 2 >= s.len();
+        match req_conn.feed_request_frame(bidi_sid, &s[rpos..], fin) {
+            Ok((_ev, consumed)) => {
+                assert!(consumed >= 2 && consumed <= s.len() - rpos);
+                rpos += consumed;
+            }
+            Err(_) => break,
+        }
     }
     if let Ok((cap, c)) = decode_webtransport_capsule(s, 64) {
         assert!(c >= 2 && c <= s.len());
         check_sink_rt_len!(80, cap, c, |sink| encode_capsule(&cap, sink), |b| decode_webtransport_capsule(b, 64));
     }
+    let (h1, h2) = s.split_at(s.len() / 2);
     let mut cr = H3CapsuleReader::new(64);
-    if cr.feed_webtransport(s, |_| {}).is_ok() {
-        assert!(cr.buffered_len() <= s.len());
+    if cr.feed_webtransport(h1, |_| {}).is_ok() {
+        assert!(cr.buffered_len() <= h1.len());
+        if cr.feed_webtransport(h2, |_| {}).is_ok() {
+            assert!(cr.buffered_len() <= s.len());
+        }
     }
 }
 
 fn check_untrusted_bounded_body_codecs(s: &[u8], max_out_cap: u8) {
     use marbhttp_body::codec::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
-    let max_out = u64::from(max_out_cap % 24);
+    let max_out = u64::from(max_out_cap % 48);
     let gcfg = DecompressionGuardConfig::new().with_max_output_bytes(max_out).with_max_expansion_ratio(4).with_ratio_grace_bytes(4);
-    let mut out = [0u8; 32];
+    let (h1, h2) = s.split_at(s.len() / 2);
+    let mut out = [0u8; 64];
     macro_rules! check_bounded {
         ($dec:expr) => {{
             let mut bd = BoundedDecoder::new($dec, gcfg);
-            if let Ok(p) = bd.process(s, &mut out, true) {
-                assert!(p.consumed <= s.len() && p.produced <= out.len() && bd.guard().out_bytes() <= max_out);
+            if let Ok(p1) = bd.process(h1, &mut out, false) {
+                assert!(p1.consumed <= h1.len() && p1.produced <= out.len() && bd.guard().out_bytes() <= max_out);
+                if let Ok(p2) = bd.process(h2, &mut out, true) {
+                    assert!(p2.consumed <= h2.len() && p2.produced <= out.len() && bd.guard().out_bytes() <= max_out);
+                }
             }
         }};
     }
@@ -1688,6 +1790,205 @@ fn check_untrusted_bounded_body_codecs(s: &[u8], max_out_cap: u8) {
     check_bounded!(GzipDecoder::new());
     check_bounded!(ZstdDecoder::with_max_window_bytes(1024));
     check_bounded!(BrotliDecoder::with_max_window_bytes(1024));
+}
+
+fn check_h2_batch_feed_progress_bounds(s: &[u8]) {
+    let cfg = H2Config::new().with_require_preface(false);
+    for is_client in [false, true] {
+        let mut batch_conn = if is_client { H2Connection::new_client(cfg) } else { H2Connection::new(cfg) };
+        let mut seq_conn = if is_client { H2Connection::new_client(cfg) } else { H2Connection::new(cfg) };
+        let mut batch_events = 0usize;
+        let batch_res = batch_conn.feed_frames_batch_progress(s, |_ev, _n| {
+            batch_events += 1;
+            Ok(())
+        });
+        let mut seq_pos = 0usize;
+        let mut seq_events = 0usize;
+        let mut seq_err: Option<H2Error> = None;
+        while seq_pos < s.len() {
+            match seq_conn.feed_frame(&s[seq_pos..]) {
+                Ok((_ev, n)) => {
+                    assert!(n >= 9 && n <= s.len() - seq_pos);
+                    seq_pos += n;
+                    seq_events += 1;
+                }
+                Err(H2Error::Incomplete) => break,
+                Err(e) => {
+                    seq_err = Some(e);
+                    break;
+                }
+            }
+        }
+        match batch_res {
+            Ok((frames, bytes)) => {
+                assert!(bytes <= s.len());
+                assert_eq!((frames, bytes, batch_events, seq_err), (seq_events, seq_pos, seq_events, None));
+            }
+            Err(be) => {
+                assert!(be.bytes_consumed >= seq_pos && be.bytes_consumed <= s.len());
+                assert_eq!((be.frames_consumed, batch_events, Some(be.error)), (seq_events, seq_events, seq_err));
+            }
+        }
+    }
+}
+
+fn check_chunked_pull_core_saved_partial_header_bounds(s: &[u8], split_at: usize) {
+    use marbhttp_body::{ChunkedDecoder, InPlaceChunkedDecoder, Step as BodyStep};
+    let cfg = BodyConfig::default();
+    let cut = split_at.min(s.len());
+    let run_whole = |wire: &[u8]| -> (Vec<u8>, bool, bool) {
+        let mut dec = ChunkedDecoder::new(cfg);
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        for _ in 0..wire.len().saturating_mul(2) + 4 {
+            match dec.step(&wire[pos..]) {
+                Ok(BodyStep::Data { data, consumed }) => {
+                    assert!(consumed <= wire.len() - pos);
+                    out.extend_from_slice(data);
+                    pos += consumed;
+                    if consumed == 0 {
+                        break;
+                    }
+                }
+                Ok(BodyStep::End { consumed, .. }) => {
+                    assert!(consumed <= wire.len() - pos);
+                    return (out, true, false);
+                }
+                Ok(BodyStep::Incomplete { consumed }) => {
+                    assert!(consumed <= wire.len() - pos);
+                    return (out, false, false);
+                }
+                Err(_) => return (out, false, true),
+            }
+        }
+        (out, false, false)
+    };
+    let run_split = |wire: &[u8], split: usize| -> (Vec<u8>, bool, bool) {
+        let mut dec = ChunkedDecoder::new(cfg);
+        let mut out = Vec::new();
+        let (p1, p2) = wire.split_at(split);
+        let mut pending = Vec::new();
+        for seg in [p1, p2] {
+            pending.extend_from_slice(seg);
+            let mut pos = 0usize;
+            for _ in 0..pending.len().saturating_mul(2) + 4 {
+                match dec.step(&pending[pos..]) {
+                    Ok(BodyStep::Data { data, consumed }) => {
+                        assert!(consumed <= pending.len() - pos);
+                        out.extend_from_slice(data);
+                        pos += consumed;
+                        if consumed == 0 {
+                            break;
+                        }
+                    }
+                    Ok(BodyStep::End { consumed, .. }) => {
+                        assert!(consumed <= pending.len() - pos);
+                        return (out, true, false);
+                    }
+                    Ok(BodyStep::Incomplete { consumed }) => {
+                        assert!(consumed <= pending.len() - pos);
+                        pos += consumed;
+                        break;
+                    }
+                    Err(_) => return (out, false, true),
+                }
+            }
+            pending.drain(..pos);
+        }
+        (out, false, false)
+    };
+    let (w_out, w_done, w_err) = run_whole(s);
+    let (s_out, s_done, s_err) = run_split(s, cut);
+    assert_eq!((w_done, w_err), (s_done, s_err));
+    if w_done {
+        assert_eq!(w_out, s_out);
+    }
+    let mut ip_buf = s.to_vec();
+    let mut ip_dec = InPlaceChunkedDecoder::new(cfg);
+    if let Ok(step) = ip_dec.step(&mut ip_buf) {
+        let (written, consumed) = match step {
+            marbhttp_body::InPlaceStep::Incomplete { written, consumed } => (written, consumed),
+            marbhttp_body::InPlaceStep::End { written, consumed, trailers_start, trailers_end } => {
+                assert!(trailers_start <= trailers_end && trailers_end <= s.len());
+                (written, consumed)
+            }
+        };
+        assert!(written <= consumed && consumed <= s.len());
+    }
+}
+
+fn check_quic_gso_drain_bytes_with_bounds(pkt_len1: u8, pkt_len2: u8, rx_bytes: u16, key_phase_flip: bool) {
+    use marbhttp_h3::{EncryptionLevel, QuicGsoBatcher, QuicGsoPushOutcome, QuicLifecycle, ZeroRttPolicy};
+    let l1 = 1 + usize::from(pkt_len1 % 64);
+    let l2 = 1 + usize::from(pkt_len2 % 64);
+    let rx = usize::from(rx_bytes % 512);
+    let mut ql = QuicLifecycle::new(ZeroRttPolicy::Disabled);
+    ql.record_received_bytes(rx);
+    let initial_budget = ql.remaining_amplification_budget();
+    assert_eq!(initial_budget, (rx as u64).saturating_mul(3));
+    let mut gso = QuicGsoBatcher::new(4);
+    let b1 = [0x41u8; 64];
+    let b2 = [0x42u8; 64];
+    let r1 = gso.try_push(&b1[..l1], EncryptionLevel::OneRtt, false, Some(&ql));
+    let r2 = gso.try_push(&b2[..l2], EncryptionLevel::OneRtt, key_phase_flip, Some(&ql));
+    if r1 == Ok(QuicGsoPushOutcome::Queued) && r2 == Ok(QuicGsoPushOutcome::Queued) && key_phase_flip {
+        // Key phase flip must reject coalescing into the same GSO batch.
+        unreachable!("key_phase_flip must not coalesce into active GSO batch");
+    }
+    let queued = gso.buffered_bytes();
+    assert!((queued as u64) <= initial_budget);
+    let drained = gso.drain_bytes_with(Some(&mut ql), |seg| {
+        assert_eq!(seg.data.len(), queued);
+        Ok::<usize, marbhttp_h3::H3Error>(seg.data.len())
+    });
+    match drained {
+        Ok(n) => {
+            assert_eq!(n, queued);
+            assert!(gso.is_empty());
+            assert_eq!(ql.remaining_amplification_budget(), initial_budget.saturating_sub(n as u64));
+        }
+        Err(_) => unreachable!("drain_bytes_with must succeed for within-budget queued segments"),
+    }
+}
+
+fn check_wt_session_demux_bounds(s: &[u8], sess_id_raw: u8, uni_count: u8) {
+    use marbhttp_h3::{
+        transport::{H3TransportDriver, TransportEvent},
+        H3Role,
+    };
+    let cfg = H3Config::new()
+        .with_role(H3Role::Server)
+        .with_enable_connect_protocol(true)
+        .with_enable_h3_datagram(true)
+        .with_enable_webtransport(true)
+        .with_webtransport_max_sessions(2)
+        .with_wt_enabled(true)
+        .with_wt_max_sessions(2)
+        .with_wt_max_buffered_streams(3)
+        .with_wt_max_buffered_streams_per_session(2)
+        .with_max_total_buffered_bytes(256);
+    let mut drv = H3TransportDriver::new(H3Connection::new(cfg));
+    let mut tx = crate::loopback::MemQuicTransport::default();
+    drv.process_event(&mut tx, TransportEvent::HandshakeAlpn { alpn: b"h3" }, |_, _| {}).expect("wt kani alpn");
+    drv.process_event(&mut tx, TransportEvent::HandshakeConfirmed, |_, _| {}).expect("wt kani confirm");
+    let count = 1 + usize::from(uni_count % 5);
+    let base_sess = u64::from(sess_id_raw & 1) * 4;
+    let payload = &s[..s.len().min(24)];
+    for i in 0..count {
+        let target_sess = base_sess + ((i as u64 & 1) * 4);
+        let usid = 2 + (i as u64) * 4;
+        let mut wire = Vec::with_capacity(32);
+        let mut vbuf = [0u8; 8];
+        let n1 = encode_varint(0x54, &mut vbuf).expect("wt uni type");
+        wire.extend_from_slice(&vbuf[..n1]);
+        let n2 = encode_varint(target_sess, &mut vbuf).expect("wt sess id");
+        wire.extend_from_slice(&vbuf[..n2]);
+        wire.extend_from_slice(payload);
+        let _ = drv.process_event(&mut tx, TransportEvent::UniStreamData { stream_id: usid, data: &wire, fin: false }, |_, _| {});
+        assert!(drv.buffered_webtransport_stream_count() <= cfg.wt_max_buffered_streams);
+        assert!(drv.buffered_stream_bytes() <= cfg.max_total_buffered_bytes);
+        assert!(drv.connection().active_webtransport_session_count() <= 2);
+    }
 }
 
 #[cfg(not(kani))]
@@ -1863,16 +2164,20 @@ pub mod kani_harnesses {
     kani_harness!(kani_huffman_decode_and_roundtrip_bounds, unwind = 40, buf = 16, |s| check_huffman_decode_and_roundtrip_bounds(s));
     kani_harness!(kani_adversarial_hpack_qpack_wire_bounds, unwind = 52, buf = 24, |s| check_adversarial_hpack_qpack_wire_bounds(s, kani::any()));
     kani_harness!(kani_wave90_94_redirect_cdn_baggage_digest_bounds, unwind = 64, buf = 60, |s| check_wave90_94_redirect_cdn_baggage_digest_bounds(s));
-    kani_harness!(kani_h1_request_response_simd_parsers, unwind = 68, buf = 64, |s| check_h1_request_response_simd_parsers(s));
+    kani_harness!(kani_h1_request_response_simd_parsers, unwind = 132, buf = 128, |s| check_h1_request_response_simd_parsers(s));
     kani_harness!(kani_byte_ranges_uri_media_scanners, unwind = 52, buf = 48, |s| check_byte_ranges_uri_media_scanners(s, kani::any()));
-    kani_harness!(kani_untrusted_chunked_and_compression_headers, unwind = 36, buf = 32, |s| check_untrusted_chunked_and_compression_headers(s));
+    kani_harness!(kani_untrusted_chunked_and_compression_headers, unwind = 100, buf = 96, |s| check_untrusted_chunked_and_compression_headers(s));
     kani_harness!(kani_untrusted_digest_and_sfv_codecs, unwind = 52, buf = 48, |s| check_untrusted_digest_and_sfv_codecs(s));
     kani_harness!(kani_untrusted_h2_frame_and_hpack_varint, unwind = 68, buf = 32, |s| check_untrusted_h2_frame_and_hpack_varint(s, kani::any()));
     kani_harness!(kani_untrusted_h3_frame_and_qpack_varint, unwind = 68, buf = 32, |s| check_untrusted_h3_frame_and_qpack_varint(s, kani::any()));
     kani_harness!(kani_untrusted_quic_packet_and_h3_datagram, unwind = 40, buf = 32, |s| check_untrusted_quic_packet_and_h3_datagram(s, kani::any()));
-    kani_harness!(kani_untrusted_h2_connection_feed_frame, unwind = 40, buf = 32, |s| check_untrusted_h2_connection_feed_frame(s));
-    kani_harness!(kani_untrusted_h3_connection_and_wt_capsule, unwind = 40, buf = 32, |s| check_untrusted_h3_connection_and_wt_capsule(s, kani::any()));
-    kani_harness!(kani_untrusted_bounded_body_codecs, unwind = 40, buf = 32, |s| check_untrusted_bounded_body_codecs(s, kani::any()));
+    kani_harness!(kani_untrusted_h2_connection_feed_frame, unwind = 100, buf = 96, |s| check_untrusted_h2_connection_feed_frame(s));
+    kani_harness!(kani_untrusted_h3_connection_and_wt_capsule, unwind = 100, buf = 96, |s| check_untrusted_h3_connection_and_wt_capsule(s, kani::any()));
+    kani_harness!(kani_untrusted_bounded_body_codecs, unwind = 100, buf = 96, |s| check_untrusted_bounded_body_codecs(s, kani::any()));
+    kani_harness!(kani_h2_batch_feed_progress_bounds, unwind = 68, buf = 64, |s| check_h2_batch_feed_progress_bounds(s));
+    kani_harness!(kani_chunked_pull_core_saved_partial_header_bounds, unwind = 40, buf = 32, |s| check_chunked_pull_core_saved_partial_header_bounds(s, kani::any()));
+    kani_harness!(kani_quic_gso_drain_bytes_with_bounds, unwind = 16, check_quic_gso_drain_bytes_with_bounds(kani::any(), kani::any(), kani::any(), kani::any::<u8>() & 1 != 0));
+    kani_harness!(kani_wt_session_demux_bounds, unwind = 40, buf = 32, |s| check_wt_session_demux_bounds(s, kani::any(), kani::any()));
 }
 
 #[cfg(test)]
