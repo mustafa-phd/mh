@@ -4168,3 +4168,219 @@ pub fn mp_nested_boundary_stack_depth_fsm_loop(
     let _diag = (boundaries_pushed, boundaries_popped, leaf_parts, nested_containers, empty_parts);
     Some((peak_depth, total_parts, total_bytes))
 }
+
+/// Models RFC 7578 multipart/form-data streaming state machine: preamble skip, boundary search,
+/// part header parsing (Content-Disposition, Content-Type, Content-Transfer-Encoding), per-field
+/// rule enforcement, and epilogue discard (`marbhttp-body-secure/src/lib.rs::SecureMultipartDecoder`,
+/// `marbhttp-body/src/multipart.rs::DecState`).
+#[total]
+pub fn mp_rfc7578_streaming_part_header_and_field_rule_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_parts: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_parts && 64 ≤ max_bytes }
+    ensures { (pt : ℕ) → (tb : ℕ) → (fl : ℕ) → result ≡ Some (pt, tb, fl) → specs.mp_parts_within_limit_spec pt max_parts ≡ true }
+    ensures { (pt : ℕ) → (tb : ℕ) → (fl : ℕ) → result ≡ Some (pt, tb, fl) → specs.mp_encoded_bytes_within_cap_spec tb max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut state: usize = 0;
+    let mut parts_seen: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut preamble_bytes: usize = 0;
+    let mut epilogue_bytes: usize = 0;
+    let mut cur_part_hdrs: usize = 0;
+    let mut cur_part_bytes: usize = 0;
+    let mut disp_seen = false;
+    let mut filename_present = false;
+    let mut file_parts: usize = 0;
+    let mut text_parts: usize = 0;
+    let mut ctype_hdrs: usize = 0;
+    let mut cte_hdrs: usize = 0;
+    let mut ext_hdrs: usize = 0;
+    let mut crlf_stripped: usize = 0;
+    let mut closing_dash_seen = false;
+    let mut transport_padding_bytes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op == 0 {
+            if state != 0 || total_bytes + a > max_bytes { return None; }
+            preamble_bytes += a;
+            total_bytes += a;
+        } else if op == 1 {
+            if closing_dash_seen || a < 1 || a > 70 { return None; }
+            if parts_seen >= max_parts || total_bytes + a + 4 > max_bytes { return None; }
+            total_bytes += a + 4;
+            transport_padding_bytes += b;
+            parts_seen += 1;
+            cur_part_hdrs = 0;
+            cur_part_bytes = 0;
+            disp_seen = false;
+            filename_present = false;
+            state = 1;
+        } else if op == 2 {
+            if state != 1 || a == 0 || cur_part_hdrs >= 32 { return None; }
+            if total_bytes + a > max_bytes { return None; }
+            if b == 1 { disp_seen = true; }
+            else if b == 2 { disp_seen = true; filename_present = true; }
+            else if b == 3 { ctype_hdrs += 1; }
+            else if b == 4 { cte_hdrs += 1; }
+            else { ext_hdrs += 1; }
+            cur_part_hdrs += 1;
+            total_bytes += a;
+        } else if op == 3 {
+            if state != 1 || !disp_seen { return None; }
+            if filename_present { file_parts += 1; } else { text_parts += 1; }
+            state = 2;
+        } else if op == 4 {
+            if state != 2 || a == 0 || total_bytes + a > max_bytes { return None; }
+            cur_part_bytes += a;
+            total_bytes += a;
+            if b == 1 { crlf_stripped += 1; }
+        } else if op == 5 {
+            if closing_dash_seen || state == 1 { return None; }
+            if total_bytes + a + 6 > max_bytes { return None; }
+            total_bytes += a + 6;
+            closing_dash_seen = true;
+            state = 3;
+        } else if op == 6 {
+            if state != 3 || total_bytes + a > max_bytes { return None; }
+            epilogue_bytes += a;
+            total_bytes += a;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (state, preamble_bytes, epilogue_bytes, cur_part_hdrs, cur_part_bytes, disp_seen, filename_present);
+    let _diag2 = (text_parts, ctype_hdrs, cte_hdrs, ext_hdrs, crlf_stripped, closing_dash_seen, transport_padding_bytes);
+    Some((parts_seen, total_bytes, file_parts))
+}
+
+/// Models RFC 7578 multipart/form-data encoder: boundary collision checking, Content-Disposition
+/// filename escaping (`"` / `\` / CR / LF sanitization), per-part Content-Type serialization,
+/// and exact output byte accounting (`marbhttp-body-secure/src/multipart.rs::SecureMultipartEncoder`,
+/// `marbhttp-body-secure/src/multipart.rs::SecureMultipartEncodePolicy`).
+#[total]
+pub fn mp_secure_encoder_boundary_escape_and_size_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_parts: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_parts && 64 ≤ max_bytes }
+    ensures { (pt : ℕ) → (wb : ℕ) → (esc : ℕ) → result ≡ Some (pt, wb, esc) → specs.mp_parts_within_limit_spec pt max_parts ≡ true }
+    ensures { (pt : ℕ) → (wb : ℕ) → (esc : ℕ) → result ≡ Some (pt, wb, esc) → specs.mp_encoded_bytes_within_cap_spec wb max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut boundary_len: usize = 24;
+    let mut finalized = false;
+    let mut parts_written: usize = 0;
+    let mut wire_bytes: usize = 0;
+    let mut escapes_applied: usize = 0;
+    let mut rfc5987_star_params: usize = 0;
+    let mut custom_ctypes: usize = 0;
+    let mut extra_hdrs: usize = 0;
+    let mut payload_bytes: usize = 0;
+    let mut boundary_checks: usize = 0;
+    let mut zero_len_parts: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op == 0 {
+            if parts_written > 0 || a == 0 || a > 70 { return None; }
+            boundary_len = a;
+        } else if op == 1 {
+            if finalized || parts_written >= max_parts || a == 0 { return None; }
+            let hdr_wire = 2 + boundary_len + 2 + 40 + a + b + 4;
+            if wire_bytes + hdr_wire > max_bytes { return None; }
+            wire_bytes += hdr_wire;
+            parts_written += 1;
+            if b > 0 { escapes_applied += b; }
+        } else if op == 2 {
+            if finalized || parts_written == 0 || a == 0 { return None; }
+            let ext_wire = 16 + a + 2;
+            if wire_bytes + ext_wire > max_bytes { return None; }
+            wire_bytes += ext_wire;
+            if b == 1 { rfc5987_star_params += 1; }
+            else if b == 2 { custom_ctypes += 1; }
+            else { extra_hdrs += 1; }
+        } else if op == 3 {
+            if finalized || parts_written == 0 { return None; }
+            if a == 0 { zero_len_parts += 1; }
+            if wire_bytes + a + 2 > max_bytes { return None; }
+            wire_bytes += a + 2;
+            payload_bytes += a;
+            boundary_checks += 1;
+        } else if op == 4 {
+            if finalized { return None; }
+            let close_wire = 2 + boundary_len + 4;
+            if wire_bytes + close_wire > max_bytes { return None; }
+            wire_bytes += close_wire;
+            finalized = true;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (boundary_len, finalized, rfc5987_star_params, custom_ctypes, extra_hdrs, payload_bytes, boundary_checks, zero_len_parts);
+    Some((parts_written, wire_bytes, escapes_applied))
+}
+
+/// Models application/x-www-form-urlencoded streaming parser & encoder: `&` pair splitting,
+/// `=` key/value separation, `+` to space decoding, `%XX` hex validation, max pair count,
+/// and decoded byte-budget capping (`marbhttp-body-secure/src/form.rs::SecureFormConfig`,
+/// `marbhttp-body/src/multipart.rs::FieldRule`).
+#[total]
+pub fn mp_form_urlencoded_pair_stream_and_hex_fsm_loop(buf: &[u8], max_pairs: usize, max_decoded: usize) -> Option<(usize, usize, usize)>
+    requires { 1 ≤ max_pairs && 16 ≤ max_decoded }
+    ensures { (pr : ℕ) → (dec : ℕ) → (pct : ℕ) → result ≡ Some (pr, dec, pct) → specs.mp_parts_within_limit_spec pr max_pairs ≡ true }
+    ensures { (pr : ℕ) → (dec : ℕ) → (pct : ℕ) → result ≡ Some (pr, dec, pct) → specs.mp_encoded_bytes_within_cap_spec dec max_decoded ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut pairs: usize = 0;
+    let mut decoded_bytes: usize = 0;
+    let mut pct_escapes: usize = 0;
+    let mut plus_spaces: usize = 0;
+    let mut in_val = false;
+    let mut has_pair_content = false;
+    let mut empty_vals: usize = 0;
+    let mut key_bytes: usize = 0;
+    let mut val_bytes: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b == b'&' {
+            if has_pair_content {
+                if pairs >= max_pairs { return None; }
+                pairs += 1;
+                if !in_val { empty_vals += 1; }
+                has_pair_content = false;
+                in_val = false;
+            }
+            i += 1;
+        } else if b == b'=' && !in_val {
+            in_val = true;
+            has_pair_content = true;
+            i += 1;
+        } else if b == b'%' {
+            if i + 2 >= n || decoded_bytes >= max_decoded { return None; }
+            let h1 = buf[i + 1];
+            let h2 = buf[i + 2];
+            let ok1 = (h1 >= b'0' && h1 <= b'9') || (h1 >= b'A' && h1 <= b'F') || (h1 >= b'a' && h1 <= b'f');
+            let ok2 = (h2 >= b'0' && h2 <= b'9') || (h2 >= b'A' && h2 <= b'F') || (h2 >= b'a' && h2 <= b'f');
+            if !ok1 || !ok2 { return None; }
+            pct_escapes += 1;
+            decoded_bytes += 1;
+            if in_val { val_bytes += 1; } else { key_bytes += 1; }
+            has_pair_content = true;
+            i += 3;
+        } else {
+            if decoded_bytes >= max_decoded { return None; }
+            if b == b'+' { plus_spaces += 1; }
+            decoded_bytes += 1;
+            if in_val { val_bytes += 1; } else { key_bytes += 1; }
+            has_pair_content = true;
+            i += 1;
+        }
+    }
+    if has_pair_content {
+        if pairs >= max_pairs { return None; }
+        pairs += 1;
+    }
+    let _diag = (plus_spaces, in_val, empty_vals, key_bytes, val_bytes);
+    Some((pairs, decoded_bytes, pct_escapes))
+}
+

@@ -208,3 +208,84 @@ h3q_bidi_streams_bounded_spec opened max_bidi = leb opened max_bidi
 
 abbrev pub h3q_transport_params_count_bounded_spec : ℕ → ℕ → Bool
 h3q_transport_params_count_bounded_spec cnt cap = leb cnt cap
+
+-- Wave 124-F5: RFC 9368 version info, CONNECT-IP capsule reconciliation, ZeroRttSettingsCache & OHTTP specs
+abbrev pub h3q_ver_info_entries_bounded_spec : ℕ → Bool
+h3q_ver_info_entries_bounded_spec cnt = leb cnt 64
+
+abbrev pub h3q_ver_info_nonzero_chosen_spec : ℕ → Bool
+h3q_ver_info_nonzero_chosen_spec ver = leb 1 ver
+
+abbrev pub h3q_masque_ip_entries_bounded_spec : ℕ → ℕ → Bool
+h3q_masque_ip_entries_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h3q_masque_prefix_len_v4_valid_spec : ℕ → Bool
+h3q_masque_prefix_len_v4_valid_spec plen = leb plen 32
+
+abbrev pub h3q_masque_prefix_len_v6_valid_spec : ℕ → Bool
+h3q_masque_prefix_len_v6_valid_spec plen = leb plen 128
+
+abbrev pub h3q_zero_rtt_cache_origins_bounded_spec : ℕ → ℕ → Bool
+h3q_zero_rtt_cache_origins_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h3q_early_data_425_status_spec : ℕ → Bool
+h3q_early_data_425_status_spec code = eqb code 425
+
+abbrev pub h3q_ip_ttl_nonzero_after_dec_spec : ℕ → Bool
+h3q_ip_ttl_nonzero_after_dec_spec ttl = leb 1 ttl
+
+abbrev pub h3q_icmp_err_payload_bounded_spec : ℕ → ℕ → Bool
+h3q_icmp_err_payload_bounded_spec plen cap = leb plen cap
+
+abbrev pub h3q_ohttp_key_configs_bounded_spec : ℕ → ℕ → Bool
+h3q_ohttp_key_configs_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h3q_ohttp_suites_bounded_spec : ℕ → ℕ → Bool
+h3q_ohttp_suites_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h3q_quic_initial_min_1200_spec : ℕ → Bool
+h3q_quic_initial_min_1200_spec len = leb 1200 len
+
+abbrev pub h3q_quic_cid_len_bounded_spec : ℕ → Bool
+h3q_quic_cid_len_bounded_spec cid_len = leb cid_len 20
+
+abbrev pub h3q_quic_anti_amp_3x_spec : ℕ → ℕ → Bool
+h3q_quic_anti_amp_3x_spec sent recvd = leb sent (recvd + recvd + recvd)
+
+abbrev pub h3q_retry_tag_len_16_spec : ℕ → Bool
+h3q_retry_tag_len_16_spec tlen = eqb tlen 16
+
+abbrev pub h3q_qlog_events_bounded_spec : ℕ → ℕ → Bool
+h3q_qlog_events_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h3q_qlog_bytes_bounded_spec : ℕ → ℕ → Bool
+h3q_qlog_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub h3q_masque_capsule_kind_valid_spec : ℕ → Bool
+h3q_masque_capsule_kind_valid_spec kind = leb 1 kind && leb kind 3
+
+abbrev pub h3q_quic_v1_v2_ver_valid_spec : ℕ → Bool
+h3q_quic_v1_v2_ver_valid_spec ver = eqb ver 1 || eqb ver 1798521807
+
+abbrev pub h3q_quic_long_hdr_type_valid_spec : ℕ → Bool
+h3q_quic_long_hdr_type_valid_spec ptype = leb ptype 3
+
+abbrev pub h3q_masque_ctx_zero_valid_spec : ℕ → Bool
+h3q_masque_ctx_zero_valid_spec ctx = eqb ctx 0
+
+abbrev pub h3q_masque_udp_mtu_bounded_spec : ℕ → ℕ → Bool
+h3q_masque_udp_mtu_bounded_spec plen mtu = leb plen mtu
+
+abbrev pub h3q_ctrl_stream_settings_first_spec : ℕ → Bool
+h3q_ctrl_stream_settings_first_spec ftype = eqb ftype 4
+
+abbrev pub h3q_ctrl_goaway_id_noninc_spec : ℕ → ℕ → Bool
+h3q_ctrl_goaway_id_noninc_spec cur prev = leb cur prev
+
+abbrev pub h3q_grease_frame_mod31_spec : ℕ → Bool
+h3q_grease_frame_mod31_spec ftype = eqb (ftype % 31) 2
+
+abbrev pub h3q_early_data_policy_valid_spec : ℕ → Bool
+h3q_early_data_policy_valid_spec pol = leb pol 2
+
+

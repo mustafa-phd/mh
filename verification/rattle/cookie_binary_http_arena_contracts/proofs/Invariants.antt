@@ -2,6 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    cba_cookie_lifetime_400d_and_domain_path_match_fsm_loop-given,
+    cba_binary_http_strict_header_and_framing_fsm_loop-given,
+    cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop-given,
     bhttp_arena_slab_and_body_tracker_fsm_loop-given,
     cba_bhttp_indeterminate_chunked_fsm_loop-given,
     cba_set_cookie_prefix_and_attrs_fsm_loop-given,
@@ -358,5 +361,23 @@ cba_bhttp_indeterminate_chunked_fsm_loop = record {
 abbrev pub bhttp_arena_slab_and_body_tracker_fsm_loop {𝓁} : bhttp_arena_slab_and_body_tracker_fsm_loop-given {𝓁, _}
 bhttp_arena_slab_and_body_tracker_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.slab_used ≤ now.slab_cap) × (now.body_bytes ≤ now.max_body);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_cookie_lifetime_400d_and_domain_path_match_fsm_loop {𝓁} : cba_cookie_lifetime_400d_and_domain_path_match_fsm_loop-given {𝓁, _}
+cba_cookie_lifetime_400d_and_domain_path_match_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.max_ages.now) × (now.i ≤ now.n) × (now.peak_age ≤ 34560000) × (now.matched ≤ now.max_cookies) × (now.wire_bytes ≤ now.max_wire);
+  loop-i-measure = λ now. length now.max_ages - now.i;
+}
+
+abbrev pub cba_binary_http_strict_header_and_framing_fsm_loop {𝓁} : cba_binary_http_strict_header_and_framing_fsm_loop-given {𝓁, _}
+cba_binary_http_strict_header_and_framing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (100 ≤ now.last_status) × (now.last_status ≤ 599) × (now.body_total ≤ now.max_body) × (now.hdrs_ok ≤ now.max_hdrs);
+  loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop {𝓁} : cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop-given {𝓁, _}
+cba_dynamic_arena_intmap_and_bounded_id_set_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.arena_used ≤ now.arena_cap) × (now.map_len ≤ now.map_cap) × (now.id_set_len ≤ now.id_cap);
   loop-i-measure = λ now. length now.ops - now.i;
 }

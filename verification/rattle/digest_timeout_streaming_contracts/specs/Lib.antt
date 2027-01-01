@@ -83,3 +83,34 @@ streaming_digest_blocks_bounded_spec blocks max_blocks = leb blocks max_blocks
 
 abbrev pub dts_streaming_digest_bytes_bounded_spec : ℕ → ℕ → Bool
 dts_streaming_digest_bytes_bounded_spec hashed cap = leb hashed cap
+
+abbrev pub dts_digest_alg_mask_valid_spec : ℕ → Bool
+dts_digest_alg_mask_valid_spec mask = leb mask 63
+
+abbrev pub dts_digest_verified_cnt_bounded_spec : ℕ → ℕ → Bool
+dts_digest_verified_cnt_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub dts_want_digest_prefs_bounded_spec : ℕ → ℕ → Bool
+dts_want_digest_prefs_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub dts_form_fields_bounded_spec : ℕ → ℕ → Bool
+dts_form_fields_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub dts_form_bytes_bounded_spec : ℕ → ℕ → Bool
+dts_form_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub dts_deadline_ticks_bounded_spec : ℕ → ℕ → Bool
+dts_deadline_ticks_bounded_spec elapsed cap = leb elapsed cap
+
+abbrev pub dts_sse_events_bounded_spec : ℕ → ℕ → Bool
+dts_sse_events_bounded_spec evs cap = leb evs cap
+
+abbrev pub dts_ndjson_frames_bounded_spec : ℕ → ℕ → Bool
+dts_ndjson_frames_bounded_spec frames cap = leb frames cap
+
+abbrev pub dts_ct_eq_rounds_bounded_spec : ℕ → ℕ → Bool
+dts_ct_eq_rounds_bounded_spec rounds cap = leb rounds cap
+
+abbrev pub dts_repr_digest_headers_bounded_spec : ℕ → ℕ → Bool
+dts_repr_digest_headers_bounded_spec cnt cap = leb cnt cap
+

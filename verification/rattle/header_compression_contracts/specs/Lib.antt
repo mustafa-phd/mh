@@ -151,3 +151,53 @@ qpack_ric_bounded_by_max_entries_spec ric ins_cnt = leb ric ins_cnt
 
 abbrev pub hc_hpack_dyn_size_bounded_spec : ℕ → ℕ → Bool
 hc_hpack_dyn_size_bounded_spec cur_sz max_sz = leb cur_sz max_sz
+
+-- Wave 124-F5: HPACK DynamicTable FIFO eviction, Huffman decoder bounds & QPACK RIC/blocked-stream specs
+abbrev pub hc_hpack_entry_overhead_spec : ℕ → ℕ → ℕ → Bool
+hc_hpack_entry_overhead_spec nlen vlen total = eqb total (nlen + vlen + 32)
+
+abbrev pub hc_hpack_fifo_evict_bounded_spec : ℕ → ℕ → Bool
+hc_hpack_fifo_evict_bounded_spec cur_sz max_sz = leb cur_sz max_sz
+
+abbrev pub hc_huffman_decoded_len_bounded_spec : ℕ → ℕ → Bool
+hc_huffman_decoded_len_bounded_spec out_len max_out = leb out_len max_out
+
+abbrev pub hc_huffman_pad_bits_lt_8_spec : ℕ → Bool
+hc_huffman_pad_bits_lt_8_spec pad = ltb pad 8
+
+abbrev pub hc_hpack_enc_mode_valid_spec : ℕ → Bool
+hc_hpack_enc_mode_valid_spec mode = leb mode 2
+
+abbrev pub hc_hpack_enc_out_bounded_spec : ℕ → ℕ → Bool
+hc_hpack_enc_out_bounded_spec out_len max_out = leb out_len max_out
+
+abbrev pub hc_hpack_cookie_list_bounded_spec : ℕ → ℕ → Bool
+hc_hpack_cookie_list_bounded_spec list_sz max_list = leb list_sz max_list
+
+abbrev pub hc_hpack_scratch_fields_bounded_spec : ℕ → ℕ → Bool
+hc_hpack_scratch_fields_bounded_spec cnt max_cnt = leb cnt max_cnt
+
+abbrev pub hc_qpack_blocked_streams_bounded_spec : ℕ → ℕ → Bool
+hc_qpack_blocked_streams_bounded_spec blocked max_blocked = leb blocked max_blocked
+
+abbrev pub hc_qpack_blocked_bytes_bounded_spec : ℕ → ℕ → Bool
+hc_qpack_blocked_bytes_bounded_spec bytes max_bytes = leb bytes max_bytes
+
+abbrev pub hc_qpack_ric_bucket_valid_spec : ℕ → ℕ → Bool
+hc_qpack_ric_bucket_valid_spec ric max_ric = leb ric max_ric
+
+abbrev pub hc_qpack_krc_le_insert_count_spec : ℕ → ℕ → Bool
+hc_qpack_krc_le_insert_count_spec krc ins = leb krc ins
+
+abbrev pub hc_qpack_dyn_cap_bounded_spec : ℕ → ℕ → Bool
+hc_qpack_dyn_cap_bounded_spec used cap = leb used cap
+
+abbrev pub hc_qpack_draining_not_evicted_spec : ℕ → ℕ → Bool
+hc_qpack_draining_not_evicted_spec dropped krc = leb dropped krc
+
+abbrev pub hc_qpack_enc_inst_valid_spec : ℕ → Bool
+hc_qpack_enc_inst_valid_spec kind = leb kind 3
+
+abbrev pub hc_qpack_ack_sync_bounded_spec : ℕ → ℕ → Bool
+hc_qpack_ack_sync_bounded_spec acked sent = leb acked sent
+

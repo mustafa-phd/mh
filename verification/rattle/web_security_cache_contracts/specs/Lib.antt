@@ -127,3 +127,34 @@ wsc_cache_age_within_cap_spec age max_age = leb age max_age
 
 abbrev pub wsc_sec_directives_bounded_spec : ℕ → ℕ → Bool
 wsc_sec_directives_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_altsvc_cache_entries_bounded_spec : ℕ → ℕ → Bool
+wsc_altsvc_cache_entries_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_pool_active_conns_bounded_spec : ℕ → ℕ → Bool
+wsc_pool_active_conns_bounded_spec active cap = leb active cap
+
+abbrev pub wsc_pool_idle_conns_bounded_spec : ℕ → ℕ → Bool
+wsc_pool_idle_conns_bounded_spec idle cap = leb idle cap
+
+abbrev pub wsc_cors_preflight_max_age_spec : ℕ → Bool
+wsc_cors_preflight_max_age_spec secs = leb secs 86400
+
+abbrev pub wsc_csp_policy_sources_bounded_spec : ℕ → ℕ → Bool
+wsc_csp_policy_sources_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_redirect_hops_bounded_spec : ℕ → ℕ → Bool
+wsc_redirect_hops_bounded_spec hops cap = leb hops cap
+
+abbrev pub wsc_vary_header_keys_bounded_spec : ℕ → Bool
+wsc_vary_header_keys_bounded_spec cnt = leb cnt 32
+
+abbrev pub wsc_cache_stored_bytes_bounded_spec : ℕ → ℕ → Bool
+wsc_cache_stored_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub wsc_ws_handshake_subprotos_bounded_spec : ℕ → ℕ → Bool
+wsc_ws_handshake_subprotos_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_priority_urgency_valid_spec : ℕ → Bool
+wsc_priority_urgency_valid_spec u = leb u 7
+

@@ -4688,3 +4688,301 @@ pub fn auth_digest_and_altsvc_authority_fsm_loop(
     let _diag = (h2_entries, clear_seen, persist_cnt, min_ma, max_ma, nonce_count, qop_auth_cnt, qop_auth_int_cnt, sha256_cnt, sha512_cnt, stale_retries, bearer_tokens);
     Some((entries, h3_entries, digest_verified))
 }
+
+/// Wave 124-F5: W3C `Clear-Site-Data` single-pass quoted-string, quoted-comma & `\"`/`\\` escape
+/// scanner + canonical wildcard `"*"` wire-length FSM modeling
+/// `marbhttp-header-secure/src/browser_sec.rs::ClearSiteData`.
+#[total]
+pub fn auth_clear_site_data_quoted_comma_escape_fsm_loop(buf: &[u8]) -> Option<(usize, usize, usize)>
+    ensures { (mask : ℕ) → (wlen : ℕ) → (dirs : ℕ) → result ≡ Some (mask, wlen, dirs) → specs.auth_csd_mask_valid_spec mask ≡ true }
+    ensures { (mask : ℕ) → (wlen : ℕ) → (dirs : ℕ) → result ≡ Some (mask, wlen, dirs) → specs.auth_csd_wire_len_bounded_spec wlen ≡ true }
+{
+    let n = buf.len();
+    let mut start: usize = 0;
+    let mut end: usize = n;
+    let mut i: usize = 0;
+    let mut mask: usize = 0;
+    let mut directives: usize = 0;
+    let mut unknown_quoted: usize = 0;
+    let mut escape_count: usize = 0;
+    let mut quoted_commas: usize = 0;
+    if n == 0 { return None; }
+    'ows1: while i < n && (buf[i] == b' ' || buf[i] == b'\t') { i += 1; }
+    start = i;
+    if start >= n { return None; }
+    while i < n {
+        if buf[i] != b'"' { return None; }
+        i += 1;
+        let inner_start = i;
+        let mut has_escape = false;
+        let mut closed = false;
+        'qscan: while i < n {
+            let b = buf[i];
+            if b == b'"' {
+                closed = true;
+                break;
+            } else if b == b'\\' {
+                if i + 1 >= n { return None; }
+                let nxt = buf[i + 1];
+                if nxt != b'\\' && nxt != b'"' { return None; }
+                has_escape = true;
+                escape_count += 1;
+                i += 2;
+            } else {
+                if b < 0x20 || b > 0x7e { return None; }
+                if b == b',' { quoted_commas += 1; }
+                i += 1;
+            }
+        }
+        if !closed || i == inner_start { return None; }
+        let inner_end = i;
+        let ilen = inner_end - inner_start;
+        if !has_escape {
+            if ilen == 1 && buf[inner_start] == b'*' { mask |= 32; }
+            else if ilen == 5 && buf[inner_start] == b'c' && buf[inner_start + 1] == b'a' && buf[inner_start + 2] == b'c' && buf[inner_start + 3] == b'h' && buf[inner_start + 4] == b'e' { mask |= 1; }
+            else if ilen == 7 && buf[inner_start] == b'c' && buf[inner_start + 1] == b'o'
+                && buf[inner_start + 5] == b'e' && buf[inner_start + 6] == b's' { mask |= 2; }
+            else if ilen == 7 && buf[inner_start] == b's' && buf[inner_start + 1] == b't'
+                && buf[inner_start + 5] == b'g' && buf[inner_start + 6] == b'e' { mask |= 4; }
+            else if ilen == 11 && buf[inner_start] == b'c' && buf[inner_start + 1] == b'l' && buf[inner_start + 6] == b'H' && buf[inner_start + 10] == b's' { mask |= 16; }
+            else if ilen == 17 && buf[inner_start] == b'e' && buf[inner_start + 9] == b'C' && buf[inner_start + 16] == b's' { mask |= 8; }
+            else { unknown_quoted += 1; }
+        } else {
+            unknown_quoted += 1;
+        }
+        directives += 1;
+        i = inner_end + 1;
+        'ows2: while i < n && (buf[i] == b' ' || buf[i] == b'\t') { i += 1; }
+        if i == n { break; }
+        if buf[i] != b',' { return None; }
+        i += 1;
+        'ows3: while i < n && (buf[i] == b' ' || buf[i] == b'\t') { i += 1; }
+        if i >= n { return None; }
+    }
+    if mask == 0 { return None; }
+    let mut wire_len: usize = 0;
+    if (mask & 32) != 0 {
+        wire_len = 3;
+    } else {
+        if (mask & 1) != 0 { wire_len += 7; }
+        if (mask & 2) != 0 { if wire_len > 0 { wire_len += 2; } wire_len += 9; }
+        if (mask & 4) != 0 { if wire_len > 0 { wire_len += 2; } wire_len += 9; }
+        if (mask & 8) != 0 { if wire_len > 0 { wire_len += 2; } wire_len += 19; }
+        if (mask & 16) != 0 { if wire_len > 0 { wire_len += 2; } wire_len += 13; }
+    }
+    if wire_len > 80 { return None; }
+    let _diag = (start, end, unknown_quoted, escape_count, quoted_commas);
+    Some((mask, wire_len, directives))
+}
+
+/// Wave 124-F5: RFC 9421 HTTP Message Signatures `MAX_COVERED_COMPONENTS = 64`, component
+/// parameter flags (`sf`/`key`/`bs`/`req`/`tr`), and `Accept-Signature` algorithm negotiation FSM
+/// modeling `marbhttp-header-secure/src/http_sig.rs::MAX_COVERED_COMPONENTS`,
+/// `marbhttp-header-secure/src/http_sig.rs::parse_signature_input`,
+/// `marbhttp-header-secure/src/http_sig.rs::encode_signature_base`, and
+/// `marbhttp-header-secure/src/http_sig.rs::negotiate_accept_signature`.
+#[total]
+pub fn auth_http_sig_covered_components_max64_fsm_loop(
+    comp_kinds: &[u8],
+    param_masks: &[u8],
+    val_lens: &[usize],
+    max_base_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length comp_kinds.now ≡ length param_masks.now }
+    requires { length comp_kinds.now ≡ length val_lens.now }
+    requires { 64 ≤ max_base_bytes }
+    requires { max_base_bytes ≤ 1_048_576 }
+    ensures { (cov : ℕ) → (bb : ℕ) → (alg : ℕ) → result ≡ Some (cov, bb, alg) → specs.auth_sig_covered_max64_spec cov ≡ true }
+    ensures { (cov : ℕ) → (bb : ℕ) → (alg : ℕ) → result ≡ Some (cov, bb, alg) → specs.auth_sig_base_bytes_bounded_spec bb max_base_bytes ≡ true }
+    ensures { (cov : ℕ) → (bb : ℕ) → (alg : ℕ) → result ≡ Some (cov, bb, alg) → specs.auth_sig_alg_id_valid_spec alg ≡ true }
+{
+    let n = comp_kinds.len();
+    let mut i: usize = 0;
+    let mut covered: usize = 0;
+    let mut base_bytes: usize = 0;
+    let mut chosen_alg: usize = 1;
+    let mut derived_comps: usize = 0;
+    let mut field_comps: usize = 0;
+    let mut sf_flags: usize = 0;
+    let mut bs_flags: usize = 0;
+    let mut req_flags: usize = 0;
+    let mut tr_flags: usize = 0;
+    let mut key_flags: usize = 0;
+    let mut seen_derived_mask: usize = 0;
+    let mut has_created = false;
+    let mut has_expires = false;
+    let mut has_nonce = false;
+    let mut has_keyid = false;
+    while i < n {
+        let ck = comp_kinds[i];
+        let pm = param_masks[i];
+        let vl = val_lens[i];
+        if ck > 5 || vl > 65536 { return None; }
+        if ck <= 1 {
+            if covered >= 64 { return None; }
+            if (pm & 0x01) != 0 && (pm & 0x04) != 0 { return None; }
+            if (pm & 0x01) != 0 { sf_flags += 1; }
+            if (pm & 0x02) != 0 { key_flags += 1; }
+            if (pm & 0x04) != 0 { bs_flags += 1; }
+            if (pm & 0x08) != 0 { req_flags += 1; }
+            if (pm & 0x10) != 0 { tr_flags += 1; }
+            let line_sz = vl + 12;
+            if line_sz > max_base_bytes || base_bytes > max_base_bytes - line_sz { return None; }
+            base_bytes += line_sz;
+            covered += 1;
+            if ck == 0 {
+                derived_comps += 1;
+                seen_derived_mask |= 1usize << ((pm as usize) & 7);
+            } else {
+                field_comps += 1;
+            }
+        } else if ck == 2 {
+            if pm > 6 { return None; }
+            chosen_alg = pm as usize;
+        } else if ck == 3 {
+            has_created = true;
+            if pm == 1 { has_expires = true; }
+        } else if ck == 4 {
+            if vl == 0 || vl > 256 { return None; }
+            has_nonce = true;
+        } else {
+            if vl == 0 || vl > 256 { return None; }
+            has_keyid = true;
+        }
+        i += 1;
+    }
+    let _diag = (derived_comps, field_comps, sf_flags, bs_flags, req_flags, tr_flags, key_flags, seen_derived_mask, has_created, has_expires, has_nonce, has_keyid);
+    Some((covered, base_bytes, chosen_alg))
+}
+
+/// Wave 124-F5: W3C Fetch Metadata (`Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`)
+/// CSRF isolation & `Permissions-Policy` origin allowlist FSM modeling
+/// `marbhttp-header-secure/src/browser_sec.rs::evaluate_fetch_metadata`,
+/// `marbhttp-header-secure/src/browser_sec.rs::SecFetchSite`,
+/// `marbhttp-header-secure/src/browser_sec.rs::SecFetchMode`, and
+/// `marbhttp-header-secure/src/browser_sec.rs::PermissionsPolicy`.
+#[total]
+pub fn auth_browser_sec_fetch_metadata_and_permissions_fsm_loop(
+    sites: &[u8],
+    modes: &[u8],
+    dests: &[u8],
+    safe_methods: &[u8],
+    max_features: usize,
+    max_origins: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length sites.now ≡ length modes.now }
+    requires { length sites.now ≡ length dests.now }
+    requires { length sites.now ≡ length safe_methods.now }
+    requires { 1 ≤ max_features }
+    requires { max_features ≤ 64 }
+    requires { 1 ≤ max_origins }
+    requires { max_origins ≤ 128 }
+    ensures { (dec : ℕ) → (ft : ℕ) → (org : ℕ) → result ≡ Some (dec, ft, org) → specs.auth_fetch_meta_decision_valid_spec dec ≡ true }
+    ensures { (dec : ℕ) → (ft : ℕ) → (org : ℕ) → result ≡ Some (dec, ft, org) → specs.auth_perm_policy_features_bounded_spec ft max_features ≡ true }
+    ensures { (dec : ℕ) → (ft : ℕ) → (org : ℕ) → result ≡ Some (dec, ft, org) → specs.auth_perm_policy_origins_bounded_spec org max_origins ≡ true }
+{
+    let n = sites.len();
+    let mut i: usize = 0;
+    let mut last_decision: usize = 0;
+    let mut features_ok: usize = 0;
+    let mut origins_ok: usize = 0;
+    let mut allow_cnt: usize = 0;
+    let mut reject_cnt: usize = 0;
+    let mut nav_exempt: usize = 0;
+    let mut same_origin_hits: usize = 0;
+    let mut cross_site_hits: usize = 0;
+    let mut coop_strict: usize = 0;
+    let mut coep_strict: usize = 0;
+    let mut corp_same_origin: usize = 0;
+    while i < n {
+        let s = sites[i];
+        let m = modes[i];
+        let d = dests[i];
+        let safe = safe_methods[i];
+        if s > 3 || m > 4 || d > 5 || safe > 1 { return None; }
+        let dec = if s == 0 || s == 1 || s == 2 {
+            same_origin_hits += 1;
+            allow_cnt += 1;
+            0usize
+        } else {
+            cross_site_hits += 1;
+            if m == 0 && safe == 1 && (d == 0 || d == 1) {
+                nav_exempt += 1;
+                allow_cnt += 1;
+                1usize
+            } else {
+                reject_cnt += 1;
+                2usize
+            }
+        };
+        last_decision = dec;
+        if features_ok < max_features { features_ok += 1; }
+        if origins_ok < max_origins { origins_ok += 1; }
+        if d == 0 { coop_strict += 1; }
+        if d == 1 { coep_strict += 1; }
+        if s == 1 { corp_same_origin += 1; }
+        i += 1;
+    }
+    let _diag = (allow_cnt, reject_cnt, nav_exempt, same_origin_hits, cross_site_hits, coop_strict, coep_strict, corp_same_origin);
+    Some((last_decision, features_ok, origins_ok))
+}
+
+/// Wave 124-F5: RFC 9440 `Client-Cert` / `Client-Cert-Chain` SFV byte-sequence depth & DER cap
+/// + RFC 6797 HSTS `max-age`/`includeSubDomains`/`preload` policy FSM modeling
+/// `marbhttp-header-secure/src/browser_sec.rs::PermissionsPolicy` and
+/// `marbhttp-header-secure/src/http_sig.rs::SignatureParams`.
+#[total]
+pub fn auth_client_cert_and_hsts_preload_policy_fsm_loop(
+    ops: &[u8],
+    sizes: &[usize],
+    max_chain: usize,
+    max_der_bytes: usize,
+    max_age_cap: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { 1 ≤ max_chain }
+    requires { max_chain ≤ 16 }
+    requires { 64 ≤ max_der_bytes }
+    requires { max_der_bytes ≤ 65536 }
+    requires { 1 ≤ max_age_cap }
+    requires { max_age_cap ≤ 63_072_000 }
+    ensures { (ch : ℕ) → (der : ℕ) → (age : ℕ) → result ≡ Some (ch, der, age) → specs.auth_client_cert_chain_bounded_spec ch max_chain ≡ true }
+    ensures { (ch : ℕ) → (der : ℕ) → (age : ℕ) → result ≡ Some (ch, der, age) → specs.auth_client_cert_der_bounded_spec der max_der_bytes ≡ true }
+    ensures { (ch : ℕ) → (der : ℕ) → (age : ℕ) → result ≡ Some (ch, der, age) → specs.auth_hsts_max_age_bounded_spec age max_age_cap ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut chain_len: usize = 0;
+    let mut der_bytes: usize = 0;
+    let mut max_age: usize = 0;
+    let mut include_subdomains = false;
+    let mut preload = false;
+    let mut preload_eligible = false;
+    let mut leaf_verified = false;
+    let mut revoked_checks: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if chain_len >= max_chain || sz == 0 || sz > max_der_bytes || der_bytes > max_der_bytes - sz { return None; }
+            chain_len += 1;
+            der_bytes += sz;
+            if chain_len == 1 { leaf_verified = true; }
+        } else if op == 1 {
+            if sz > max_age_cap { max_age = max_age_cap; } else { max_age = sz; }
+        } else if op == 2 {
+            include_subdomains = true;
+        } else if op == 3 {
+            preload = true;
+        } else if op == 4 {
+            revoked_checks += 1;
+        } else {
+            return None;
+        }
+        if include_subdomains && preload && max_age >= 31_536_000 { preload_eligible = true; }
+        i += 1;
+    }
+    let _diag = (include_subdomains, preload, preload_eligible, leaf_verified, revoked_checks);
+    Some((chain_len, der_bytes, max_age))
+}
+

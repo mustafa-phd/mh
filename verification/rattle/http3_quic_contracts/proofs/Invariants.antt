@@ -2,6 +2,17 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http3_quic_contracts.crate.given use
+    h3q_quic_v1_v2_packet_type_and_spin_bit_fsm_loop-given,
+    h3q_masque_udp_datagram_context_zero_and_mtu_fsm_loop-given,
+    h3q_h3_control_stream_settings_and_goaway_fsm_loop-given,
+    h3q_early_data_idempotent_replay_and_grease_frame_fsm_loop-given,
+    h3q_rfc9368_version_info_max64_and_grease_fsm_loop-given,
+    h3q_connect_ip_capsule_reconcile_and_routes_fsm_loop-given,
+    h3q_zero_rtt_settings_cache_origin_replay_fsm_loop-given,
+    h3q_masque_ip_ttl_and_icmp_error_validation_fsm_loop-given,
+    h3q_ohttp_hpke_key_config_and_encap_fsm_loop-given,
+    h3q_quic_initial_anti_amp_and_retry_tag_fsm_loop-given,
+    h3q_qlog_json_seq_event_budget_and_stats_fsm_loop-given,
     h3q_quic_transport_params_negotiation_fsm_loop-given,
     h3q_quic_max_streams_credit_accounting_fsm_loop-given,
     h3q_quic_rtt_ack_range_and_loss_fsm_loop-given,
@@ -665,4 +676,70 @@ abbrev pub h3q_quic_transport_params_negotiation_fsm_loop {𝓁} : h3q_quic_tran
 h3q_quic_transport_params_negotiation_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.param_ids.now) × (now.i ≤ now.n) × (now.seen_params ≤ now.max_params) × (1200 ≤ now.max_udp_payload);
   loop-i-measure = λ now. length now.param_ids - now.i;
+}
+
+abbrev pub h3q_rfc9368_version_info_max64_and_grease_fsm_loop {𝓁} : h3q_rfc9368_version_info_max64_and_grease_fsm_loop-given {𝓁, _}
+h3q_rfc9368_version_info_max64_and_grease_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.offered_versions.now) × (now.i ≤ now.n) × (now.accepted ≤ 64) × (1 ≤ now.selected_ver);
+  loop-i-measure = λ now. length now.offered_versions - now.i;
+}
+
+abbrev pub h3q_connect_ip_capsule_reconcile_and_routes_fsm_loop {𝓁} : h3q_connect_ip_capsule_reconcile_and_routes_fsm_loop-given {𝓁, _}
+h3q_connect_ip_capsule_reconcile_and_routes_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.capsule_kinds.now) × (now.i ≤ now.n) × (now.active_entries ≤ now.max_entries) × (now.last_v4_prefix ≤ 32) × (now.last_v6_prefix ≤ 128);
+  loop-i-measure = λ now. length now.capsule_kinds - now.i;
+}
+
+abbrev pub h3q_zero_rtt_settings_cache_origin_replay_fsm_loop {𝓁} : h3q_zero_rtt_settings_cache_origin_replay_fsm_loop-given {𝓁, _}
+h3q_zero_rtt_settings_cache_origin_replay_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cached_origins ≤ now.max_origins);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3q_masque_ip_ttl_and_icmp_error_validation_fsm_loop {𝓁} : h3q_masque_ip_ttl_and_icmp_error_validation_fsm_loop-given {𝓁, _}
+h3q_masque_ip_ttl_and_icmp_error_validation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ttls.now) × (now.i ≤ now.n) × (1 ≤ now.min_live_ttl) × (now.peak_icmp ≤ now.max_icmp_len);
+  loop-i-measure = λ now. length now.ttls - now.i;
+}
+
+abbrev pub h3q_ohttp_hpke_key_config_and_encap_fsm_loop {𝓁} : h3q_ohttp_hpke_key_config_and_encap_fsm_loop-given {𝓁, _}
+h3q_ohttp_hpke_key_config_and_encap_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.kem_ids.now) × (now.i ≤ now.n) × (now.configs_ok ≤ now.max_configs) × (now.suites_ok ≤ now.max_suites);
+  loop-i-measure = λ now. length now.kem_ids - now.i;
+}
+
+abbrev pub h3q_quic_initial_anti_amp_and_retry_tag_fsm_loop {𝓁} : h3q_quic_initial_anti_amp_and_retry_tag_fsm_loop-given {𝓁, _}
+h3q_quic_initial_anti_amp_and_retry_tag_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.pkt_kinds.now) × (now.i ≤ now.n) × (now.max_cid_seen ≤ 20) × (1200 ≤ now.min_initial_seen);
+  loop-i-measure = λ now. length now.pkt_kinds - now.i;
+}
+
+abbrev pub h3q_qlog_json_seq_event_budget_and_stats_fsm_loop {𝓁} : h3q_qlog_json_seq_event_budget_and_stats_fsm_loop-given {𝓁, _}
+h3q_qlog_json_seq_event_budget_and_stats_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.event_kinds.now) × (now.i ≤ now.n) × (now.events_stored ≤ now.max_events) × (now.bytes_stored ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.event_kinds - now.i;
+}
+
+abbrev pub h3q_quic_v1_v2_packet_type_and_spin_bit_fsm_loop {𝓁} : h3q_quic_v1_v2_packet_type_and_spin_bit_fsm_loop-given {𝓁, _}
+h3q_quic_v1_v2_packet_type_and_spin_bit_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.versions.now) × (now.i ≤ now.n) × (now.last_ptype ≤ 3);
+  loop-i-measure = λ now. length now.versions - now.i;
+}
+
+abbrev pub h3q_masque_udp_datagram_context_zero_and_mtu_fsm_loop {𝓁} : h3q_masque_udp_datagram_context_zero_and_mtu_fsm_loop-given {𝓁, _}
+h3q_masque_udp_datagram_context_zero_and_mtu_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ctx_ids.now) × (now.i ≤ now.n) × (now.peak_payload ≤ now.mtu);
+  loop-i-measure = λ now. length now.ctx_ids - now.i;
+}
+
+abbrev pub h3q_h3_control_stream_settings_and_goaway_fsm_loop {𝓁} : h3q_h3_control_stream_settings_and_goaway_fsm_loop-given {𝓁, _}
+h3q_h3_control_stream_settings_and_goaway_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.frame_types.now) × (now.i ≤ now.n);
+  loop-i-measure = λ now. length now.frame_types - now.i;
+}
+
+abbrev pub h3q_early_data_idempotent_replay_and_grease_frame_fsm_loop {𝓁} : h3q_early_data_idempotent_replay_and_grease_frame_fsm_loop-given {𝓁, _}
+h3q_early_data_idempotent_replay_and_grease_frame_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.frame_types.now) × (now.i ≤ now.n) × (now.last_pol ≤ 2);
+  loop-i-measure = λ now. length now.frame_types - now.i;
 }

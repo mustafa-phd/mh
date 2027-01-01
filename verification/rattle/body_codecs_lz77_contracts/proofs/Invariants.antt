@@ -2,6 +2,15 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
+    codec_brotli_metablock_switch_and_ring_window_fsm_loop-given,
+    codec_zstd_frame_block_fse_and_xxh64_fsm_loop-given,
+    codec_deflate_gzip_zlib_window_and_crc_fsm_loop-given,
+    codec_brotli_with_window_bits_clamp_and_wbits_fsm_loop-given,
+    codec_zstd_with_window_log_and_window_desc_fsm_loop-given,
+    codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop-given,
+    codec_brotli_ring_distance_cache_and_oneshot_fsm_loop-given,
+    codec_zstd_sequence_exec_and_repcode_fsm_loop-given,
+    codec_lz77_hash_chain_and_lazy_match_fsm_loop-given,
     lz77_ring_buffer_repeat_offset_fsm_loop-given,
     codec_zstd_frame_and_blocks_fsm_loop-given,
     codec_brotli_wbits_and_metablocks_fsm_loop-given,
@@ -1800,4 +1809,58 @@ abbrev pub lz77_ring_buffer_repeat_offset_fsm_loop {𝓁} : lz77_ring_buffer_rep
 lz77_ring_buffer_repeat_offset_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.token_kinds.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_output);
   loop-i-measure = λ now. length now.token_kinds - now.i;
+}
+
+abbrev pub codec_brotli_with_window_bits_clamp_and_wbits_fsm_loop {𝓁} : codec_brotli_with_window_bits_clamp_and_wbits_fsm_loop-given {𝓁, _}
+codec_brotli_with_window_bits_clamp_and_wbits_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.req_wbits.now) × (now.i ≤ now.n) × (10 ≤ now.last_wbits) × (now.last_wbits ≤ 24) × (now.total_bits ≤ now.i * 7);
+  loop-i-measure = λ now. length now.req_wbits - now.i;
+}
+
+abbrev pub codec_zstd_with_window_log_and_window_desc_fsm_loop {𝓁} : codec_zstd_with_window_log_and_window_desc_fsm_loop-given {𝓁, _}
+codec_zstd_with_window_log_and_window_desc_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.req_wlogs.now) × (now.i ≤ now.n) × (10 ≤ now.last_wlog) × (now.last_wlog ≤ 23) × (now.last_desc ≤ 255);
+  loop-i-measure = λ now. length now.req_wlogs - now.i;
+}
+
+abbrev pub codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop {𝓁} : codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop-given {𝓁, _}
+codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.table_kinds.now) × (now.i ≤ now.n) × (now.max_ll ≤ 9) × (now.max_ml ≤ 9) × (now.max_of ≤ 8);
+  loop-i-measure = λ now. length now.table_kinds - now.i;
+}
+
+abbrev pub codec_brotli_ring_distance_cache_and_oneshot_fsm_loop {𝓁} : codec_brotli_ring_distance_cache_and_oneshot_fsm_loop-given {𝓁, _}
+codec_brotli_ring_distance_cache_and_oneshot_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.produced ≤ now.max_output) × (1 ≤ now.last_dist);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub codec_zstd_sequence_exec_and_repcode_fsm_loop {𝓁} : codec_zstd_sequence_exec_and_repcode_fsm_loop-given {𝓁, _}
+codec_zstd_sequence_exec_and_repcode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ll_lens.now) × (now.i ≤ now.n) × (now.out_len ≤ now.max_output) × (1 ≤ now.rep1) × (1 ≤ now.rep2) × (1 ≤ now.rep3);
+  loop-i-measure = λ now. length now.ll_lens - now.i;
+}
+
+abbrev pub codec_lz77_hash_chain_and_lazy_match_fsm_loop {𝓁} : codec_lz77_hash_chain_and_lazy_match_fsm_loop-given {𝓁, _}
+codec_lz77_hash_chain_and_lazy_match_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.probe_steps.now) × (now.i ≤ now.n) × (now.max_depth_seen ≤ now.max_chain_depth) × (now.emitted ≤ now.max_output);
+  loop-i-measure = λ now. length now.probe_steps - now.i;
+}
+
+abbrev pub codec_brotli_metablock_switch_and_ring_window_fsm_loop {𝓁} : codec_brotli_metablock_switch_and_ring_window_fsm_loop-given {𝓁, _}
+codec_brotli_metablock_switch_and_ring_window_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub codec_zstd_frame_block_fse_and_xxh64_fsm_loop {𝓁} : codec_zstd_frame_block_fse_and_xxh64_fsm_loop-given {𝓁, _}
+codec_zstd_frame_block_fse_and_xxh64_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub codec_deflate_gzip_zlib_window_and_crc_fsm_loop {𝓁} : codec_deflate_gzip_zlib_window_and_crc_fsm_loop-given {𝓁, _}
+codec_deflate_gzip_zlib_window_and_crc_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

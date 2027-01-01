@@ -2991,8 +2991,8 @@ pub fn qpack_hpack_prefixed_int_stream_scan(
     Some((m, sum, pos))
 }
 
-/// Stateful HPACK FastMetaAcc wire-signature & pseudo-header metadata walker modeling
-/// `marbhttp-h2/src/hpack/decode.rs::FastMetaAcc`.
+/// Stateful HPACK wire-signature & pseudo-header metadata walker modeling
+/// `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
 /// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
@@ -3577,7 +3577,7 @@ pub fn hpack_enc_mix_kv_sig_batch_loop(
 }
 
 /// Stateful HPACK outbound header-name uppercase rejection scanner modeling
-/// `marbhttp-h2/src/hpack/encode.rs::first_ascii_upper`.
+/// `marbhttp-h2/src/hpack/encode.rs::HpackEncoder`.
 /// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
@@ -4876,8 +4876,8 @@ pub fn hpack_dec_aux_entry_bounds_scan(
     Some((items, total_payload, pos))
 }
 
-/// Stateful HPACK EncSecSlot wire-slice cache-slot probe & verify scanner modeling
-/// `marbhttp-h2/src/hpack/encode.rs::EncSecSlot`.
+/// Stateful HPACK wire-slice cache-slot probe & verify scanner modeling
+/// `marbhttp-h2/src/hpack/encode.rs::HpackEncoder`.
 /// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
@@ -5854,7 +5854,7 @@ pub fn hpack_huffman_eos_and_padding_audit_loop(buf: &[u8], sym_bit_lens: &[u8])
 }
 
 /// Wave 124-F4: RFC 7541 HPACK dynamic table eviction, wire-size cap, and pseudo-header order FSM
-/// (`marbhttp-h2/src/hpack/decode.rs::BLOCK_WIRE_MAX`, `marbhttp-h2/src/hpack/decode.rs::FastMetaAcc`).
+/// (`marbhttp-h2/src/hpack/decode.rs::BLOCK_WIRE_MAX`, `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`).
 #[total]
 pub fn hc_hpack_dyn_table_and_pseudo_order_fsm_loop(
     ops: &[u8],
@@ -5942,3 +5942,636 @@ pub fn hc_hpack_dyn_table_and_pseudo_order_fsm_loop(
     let _diag2 = (size_updates_prefix, evictions, static_hits, dyn_hits, literal_never_idx, wire_bytes);
     Some((cur_table_size, dyn_entries, decoded_fields))
 }
+
+/// Wave 124-F5: RFC 7541 §4.1 HPACK `DynamicTable` FIFO eviction, `+32` entry overhead, and
+/// `set_max_size` shrink FSM modeling `marbhttp-h2/src/hpack/table.rs::DynamicTable` and
+/// `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`.
+#[total]
+pub fn hc_hpack_dynamic_table_fifo_eviction_and_resize_fsm_loop(
+    ops: &[u8],
+    name_lens: &[usize],
+    val_lens: &[usize],
+    proto_max: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length name_lens.now }
+    requires { length ops.now ≡ length val_lens.now }
+    requires { 32 ≤ proto_max }
+    requires { proto_max ≤ 65536 }
+    ensures { (cur : ℕ) → (cnt : ℕ) → (ev : ℕ) → result ≡ Some (cur, cnt, ev) → specs.hc_hpack_fifo_evict_bounded_spec cur proto_max ≡ true }
+    ensures { (cur : ℕ) → (cnt : ℕ) → (ev : ℕ) → result ≡ Some (cur, cnt, ev) → specs.hc_hpack_dyn_size_bounded_spec cur proto_max ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut active_max: usize = proto_max;
+    let mut cur_size: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut oversized_clears: usize = 0;
+    let mut resize_ops: usize = 0;
+    let mut lookups_ok: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let nl = name_lens[i];
+        let vl = val_lens[i];
+        if op == 0 {
+            if nl > 65536 || vl > 65536 { return None; }
+            let esz = nl + vl + 32;
+            if esz > active_max {
+                if entries > 0 { evictions += entries; }
+                cur_size = 0;
+                entries = 0;
+                oversized_clears += 1;
+            } else {
+                if cur_size > active_max - esz {
+                    evictions += 1;
+                    cur_size = 0;
+                    entries = 0;
+                }
+                cur_size += esz;
+                entries += 1;
+            }
+        } else if op == 1 {
+            if nl > proto_max { return None; }
+            active_max = nl;
+            resize_ops += 1;
+            if cur_size > active_max {
+                if entries > 0 { evictions += entries; }
+                cur_size = 0;
+                entries = 0;
+            }
+        } else if op == 2 {
+            if nl == 0 || nl > 61 + entries { return None; }
+            lookups_ok += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (active_max, oversized_clears, resize_ops, lookups_ok);
+    Some((cur_size, entries, evictions))
+}
+
+/// Wave 124-F5: RFC 7541 Appendix B Huffman decoder output cap, bit-accumulator alignment, and
+/// EOS/non-1s padding rejection FSM modeling `marbhttp-header-secure/src/huffman.rs::huffman_decode_into_slice_checked`
+/// and `marbhttp-header-secure/src/huffman.rs::huffman_encode_into_slice`.
+#[total]
+pub fn hc_hpack_huffman_decoder_bounds_and_eos_fsm_loop(
+    code_lens: &[u8],
+    eos_flags: &[u8],
+    pad_ones: &[u8],
+    max_out_len: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length code_lens.now ≡ length eos_flags.now }
+    requires { length code_lens.now ≡ length pad_ones.now }
+    requires { 1 ≤ max_out_len }
+    requires { max_out_len ≤ 65536 }
+    ensures { (out : ℕ) → (rem : ℕ) → (bits : ℕ) → result ≡ Some (out, rem, bits) → specs.hc_huffman_decoded_len_bounded_spec out max_out_len ≡ true }
+    ensures { (out : ℕ) → (rem : ℕ) → (bits : ℕ) → result ≡ Some (out, rem, bits) → specs.hc_huffman_pad_bits_lt_8_spec rem ≡ true }
+{
+    let n = code_lens.len();
+    let mut i: usize = 0;
+    let mut out_len: usize = 0;
+    let mut total_bits: usize = 0;
+    let mut rem_bits: usize = 0;
+    let mut short_syms: usize = 0;
+    let mut long_syms: usize = 0;
+    let mut pad_checks: usize = 0;
+    while i < n {
+        let cl = code_lens[i] as usize;
+        let is_eos = eos_flags[i];
+        let p_ok = pad_ones[i];
+        if is_eos != 0 { return None; }
+        if cl < 5 || cl > 30 { return None; }
+        if out_len >= max_out_len { return None; }
+        out_len += 1;
+        if total_bits <= 134_217_728 { total_bits += cl; }
+        rem_bits = (rem_bits + cl) & 7;
+        if cl <= 8 { short_syms += 1; } else { long_syms += 1; }
+        if i + 1 == n && rem_bits > 0 {
+            if p_ok == 0 { return None; }
+            pad_checks += 1;
+        }
+        i += 1;
+    }
+    let _diag = (short_syms, long_syms, pad_checks);
+    Some((out_len, rem_bits, total_bits))
+}
+
+/// Wave 124-F5: `HpackEncoder` indexing-mode routing (indexed / incremental / never-indexed),
+/// Huffman toggle generation bump, and output buffer bound FSM modeling
+/// `marbhttp-h2/src/hpack/encode.rs::HpackEncoder`.
+#[total]
+pub fn hc_hpack_encoder_indexing_mode_and_cache_fsm_loop(
+    modes: &[u8],
+    wire_lens: &[usize],
+    max_out_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length modes.now ≡ length wire_lens.now }
+    requires { 1 ≤ max_out_bytes }
+    requires { max_out_bytes ≤ 1_048_576 }
+    ensures { (out : ℕ) → (mode : ℕ) → (gen : ℕ) → result ≡ Some (out, mode, gen) → specs.hc_hpack_enc_out_bounded_spec out max_out_bytes ≡ true }
+    ensures { (out : ℕ) → (mode : ℕ) → (gen : ℕ) → result ≡ Some (out, mode, gen) → specs.hc_hpack_enc_mode_valid_spec mode ≡ true }
+{
+    let n = modes.len();
+    let mut i: usize = 0;
+    let mut out_bytes: usize = 0;
+    let mut last_mode: usize = 0;
+    let mut dyn_gen: usize = 0;
+    let mut use_huffman = true;
+    let mut indexed_hits: usize = 0;
+    let mut never_indexed_cnt: usize = 0;
+    let mut cache_hits: usize = 0;
+    while i < n {
+        let m = modes[i] as usize;
+        let wl = wire_lens[i];
+        if m == 3 {
+            use_huffman = !use_huffman;
+            dyn_gen += 1;
+        } else if m <= 2 {
+            if wl == 0 || wl > max_out_bytes || out_bytes > max_out_bytes - wl { return None; }
+            out_bytes += wl;
+            last_mode = m;
+            if m == 0 {
+                indexed_hits += 1;
+                cache_hits += 1;
+            } else if m == 1 {
+                dyn_gen += 1;
+            } else {
+                never_indexed_cnt += 1;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (use_huffman, indexed_hits, never_indexed_cnt, cache_hits);
+    Some((out_bytes, last_mode, dyn_gen))
+}
+
+/// Wave 124-F5: `HeaderBlockScratch` RFC 9113 §8.2.3 `; ` cookie recombination and
+/// `max_header_list_size` enforcement FSM modeling `marbhttp-h2/src/hpack/table.rs::HeaderBlockScratch`.
+#[total]
+pub fn hc_hpack_cookie_recombine_and_scratch_cap_fsm_loop(
+    is_cookie: &[u8],
+    name_lens: &[usize],
+    val_lens: &[usize],
+    max_list_bytes: usize,
+    max_fields: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length is_cookie.now ≡ length name_lens.now }
+    requires { length is_cookie.now ≡ length val_lens.now }
+    requires { 64 ≤ max_list_bytes }
+    requires { max_list_bytes ≤ 1_048_576 }
+    requires { 1 ≤ max_fields }
+    requires { max_fields ≤ 1024 }
+    ensures { (lb : ℕ) → (fc : ℕ) → (ck : ℕ) → result ≡ Some (lb, fc, ck) → specs.hc_hpack_cookie_list_bounded_spec lb max_list_bytes ≡ true }
+    ensures { (lb : ℕ) → (fc : ℕ) → (ck : ℕ) → result ≡ Some (lb, fc, ck) → specs.hc_hpack_scratch_fields_bounded_spec fc max_fields ≡ true }
+{
+    let n = is_cookie.len();
+    let mut i: usize = 0;
+    let mut list_bytes: usize = 0;
+    let mut fields: usize = 0;
+    let mut cookies: usize = 0;
+    let mut cookie_wire_len: usize = 0;
+    let mut non_cookies: usize = 0;
+    let mut recombined_seps: usize = 0;
+    while i < n {
+        let ck = is_cookie[i];
+        let nl = name_lens[i];
+        let vl = val_lens[i];
+        if ck > 1 || nl == 0 || nl > 4096 || vl > 65536 { return None; }
+        if fields >= max_fields { return None; }
+        let entry_sz = nl + vl + 32;
+        if entry_sz > max_list_bytes || list_bytes > max_list_bytes - entry_sz { return None; }
+        list_bytes += entry_sz;
+        fields += 1;
+        if ck == 1 {
+            if cookies > 0 {
+                recombined_seps += 1;
+                if cookie_wire_len <= 1_048_576 { cookie_wire_len += 2; }
+            }
+            cookies += 1;
+            if cookie_wire_len <= 1_048_576 { cookie_wire_len += vl; }
+        } else {
+            non_cookies += 1;
+        }
+        i += 1;
+    }
+    let _diag = (cookie_wire_len, non_cookies, recombined_seps);
+    Some((list_bytes, fields, cookies))
+}
+
+/// Wave 124-F5: RFC 9204 `QpackDecoder` Required Insert Count (`ric`) bucketing,
+/// `max_blocked_streams` & `max_blocked_bytes` admission/unblocking FSM modeling
+/// `marbhttp-h3/src/qpack.rs::QpackDecoder` and `marbhttp-h3/src/qpack.rs::QpackDecodeStatus`.
+#[total]
+pub fn hc_qpack_ric_buckets_and_blocked_streams_fsm_loop(
+    ops: &[u8],
+    rics: &[usize],
+    block_lens: &[usize],
+    max_blocked_streams: usize,
+    max_blocked_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length rics.now }
+    requires { length ops.now ≡ length block_lens.now }
+    requires { 1 ≤ max_blocked_streams }
+    requires { max_blocked_streams ≤ 1024 }
+    requires { 64 ≤ max_blocked_bytes }
+    requires { max_blocked_bytes ≤ 1_048_576 }
+    ensures { (bs : ℕ) → (bb : ℕ) → (ins : ℕ) → result ≡ Some (bs, bb, ins) → specs.hc_qpack_blocked_streams_bounded_spec bs max_blocked_streams ≡ true }
+    ensures { (bs : ℕ) → (bb : ℕ) → (ins : ℕ) → result ≡ Some (bs, bb, ins) → specs.hc_qpack_blocked_bytes_bounded_spec bb max_blocked_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut insert_count: usize = 0;
+    let mut blocked_streams: usize = 0;
+    let mut blocked_bytes: usize = 0;
+    let mut unblocked_total: usize = 0;
+    let mut canceled_total: usize = 0;
+    let mut immediate_decodes: usize = 0;
+    let mut peak_ric: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let ric = rics[i];
+        let blen = block_lens[i];
+        if op == 0 {
+            if ric <= insert_count {
+                immediate_decodes += 1;
+            } else {
+                if blocked_streams >= max_blocked_streams { return None; }
+                if blen > max_blocked_bytes || blocked_bytes > max_blocked_bytes - blen { return None; }
+                blocked_streams += 1;
+                blocked_bytes += blen;
+                if ric > peak_ric { peak_ric = ric; }
+            }
+        } else if op == 1 {
+            if ric == 0 || ric > 65536 { return None; }
+            insert_count += ric;
+            if blocked_streams > 0 && blen <= blocked_bytes {
+                blocked_streams -= 1;
+                blocked_bytes -= blen;
+                unblocked_total += 1;
+            }
+        } else if op == 2 {
+            if blocked_streams == 0 || blen > blocked_bytes { return None; }
+            blocked_streams -= 1;
+            blocked_bytes -= blen;
+            canceled_total += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (unblocked_total, canceled_total, immediate_decodes, peak_ric);
+    Some((blocked_streams, blocked_bytes, insert_count))
+}
+
+/// Wave 124-F5: RFC 9204 `QpackDynamicTable` Known Received Count (`krc`), draining-index
+/// protection, and `set_capacity` FSM modeling `marbhttp-h3/src/qpack.rs::QpackDynamicTable`
+/// and `marbhttp-h3/src/qpack.rs::DEFAULT_QPACK_TABLE_CAPACITY`.
+#[total]
+pub fn hc_qpack_dynamic_table_draining_and_capacity_fsm_loop(
+    ops: &[u8],
+    sizes: &[usize],
+    max_capacity: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { 32 ≤ max_capacity }
+    requires { max_capacity ≤ 65536 }
+    ensures { (used : ℕ) → (krc : ℕ) → (ins : ℕ) → result ≡ Some (used, krc, ins) → specs.hc_qpack_dyn_cap_bounded_spec used max_capacity ≡ true }
+    ensures { (used : ℕ) → (krc : ℕ) → (ins : ℕ) → result ≡ Some (used, krc, ins) → specs.hc_qpack_krc_le_insert_count_spec krc ins ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut cur_cap: usize = max_capacity;
+    let mut used_bytes: usize = 0;
+    let mut insert_count: usize = 0;
+    let mut krc: usize = 0;
+    let mut dropped: usize = 0;
+    let mut cap_updates: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 0 {
+            if sz < 32 || sz > cur_cap { return None; }
+            if used_bytes > cur_cap - sz {
+                if dropped >= krc { return None; }
+                dropped = krc;
+                used_bytes = 0;
+            }
+            used_bytes += sz;
+            insert_count += 1;
+        } else if op == 1 {
+            if sz == 0 || sz > insert_count - krc { return None; }
+            krc += sz;
+        } else if op == 2 {
+            if sz > max_capacity { return None; }
+            cur_cap = sz;
+            cap_updates += 1;
+            if used_bytes > cur_cap {
+                if dropped >= krc { return None; }
+                dropped = krc;
+                used_bytes = 0;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (cur_cap, dropped, cap_updates);
+    Some((used_bytes, krc, insert_count))
+}
+
+/// Wave 124-F5: RFC 9204 `QpackEncoder` encoder-stream instruction encoding & decoder-stream
+/// Section Acknowledgement / Stream Cancellation sync FSM modeling
+/// `marbhttp-h3/src/qpack_enc.rs::QpackEncoder` and `marbhttp-h3/src/qpack.rs::QpackEncoderInstruction`.
+#[total]
+pub fn hc_qpack_encoder_stream_and_ack_sync_fsm_loop(
+    inst_kinds: &[u8],
+    ack_events: &[u8],
+) -> Option<(usize, usize, usize)>
+    requires { length inst_kinds.now ≡ length ack_events.now }
+    ensures { (ack : ℕ) → (sent : ℕ) → (lk : ℕ) → result ≡ Some (ack, sent, lk) → specs.hc_qpack_ack_sync_bounded_spec ack sent ≡ true }
+    ensures { (ack : ℕ) → (sent : ℕ) → (lk : ℕ) → result ≡ Some (ack, sent, lk) → specs.hc_qpack_enc_inst_valid_spec lk ≡ true }
+{
+    let n = inst_kinds.len();
+    let mut i: usize = 0;
+    let mut sent_sections: usize = 0;
+    let mut acked: usize = 0;
+    let mut last_kind: usize = 0;
+    let mut cap_insts: usize = 0;
+    let mut name_ref_insts: usize = 0;
+    let mut lit_name_insts: usize = 0;
+    let mut dup_insts: usize = 0;
+    let mut cancels: usize = 0;
+    while i < n {
+        let ik = inst_kinds[i] as usize;
+        let ae = ack_events[i];
+        if ik > 3 || ae > 3 { return None; }
+        last_kind = ik;
+        if ik == 0 { cap_insts += 1; }
+        else if ik == 1 { name_ref_insts += 1; }
+        else if ik == 2 { lit_name_insts += 1; }
+        else { dup_insts += 1; }
+        if ae == 1 {
+            sent_sections += 1;
+        } else if ae == 2 {
+            if acked >= sent_sections { return None; }
+            acked += 1;
+        } else if ae == 3 {
+            if acked >= sent_sections { return None; }
+            acked += 1;
+            cancels += 1;
+        }
+        i += 1;
+    }
+    let _diag = (cap_insts, name_ref_insts, lit_name_insts, dup_insts, cancels);
+    Some((acked, sent_sections, last_kind))
+}
+
+/// Models RFC 7541 HPACK full wire decoder state machine: indexed header field, literal with incremental
+/// indexing, literal without indexing, literal never indexed, dynamic table size update ordering,
+/// and 61-entry static table + dynamic ring eviction (`marbhttp-h2/src/hpack/decode.rs::HpackDecoder`,
+/// `marbhttp-h2/src/hpack/decode.rs::DecCache`).
+#[total]
+pub fn hc_hpack_full_wire_decoder_and_table_sync_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_dyn_bytes: usize, max_hdrs: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 64 ≤ max_dyn_bytes && 1 ≤ max_hdrs }
+    ensures { (db : ℕ) → (hc : ℕ) → (ev : ℕ) → result ≡ Some (db, hc, ev) → specs.hc_qpack_draining_not_evicted_spec db max_dyn_bytes ≡ true }
+    ensures { (db : ℕ) → (hc : ℕ) → (ev : ℕ) → result ≡ Some (db, hc, ev) → specs.hc_qpack_ack_sync_bounded_spec hc max_hdrs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut cur_cap: usize = max_dyn_bytes;
+    let mut dyn_bytes: usize = 0;
+    let mut dyn_entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut hdrs_emitted: usize = 0;
+    let mut allow_size_update = true;
+    let mut size_updates_seen: usize = 0;
+    let mut static_hits: usize = 0;
+    let mut dyn_hits: usize = 0;
+    let mut lit_inc_idx: usize = 0;
+    let mut lit_no_idx: usize = 0;
+    let mut lit_never_idx: usize = 0;
+    let mut huffman_names: usize = 0;
+    let mut huffman_vals: usize = 0;
+    let mut raw_names: usize = 0;
+    let mut raw_vals: usize = 0;
+    let mut dec_cache_hits: usize = 0;
+    let mut dec_cache_misses: usize = 0;
+    let mut pseudo_cnt: usize = 0;
+    let mut regular_cnt: usize = 0;
+    let mut wire_bytes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op == 0 {
+            if !allow_size_update || a > max_dyn_bytes || size_updates_seen >= 2 { return None; }
+            cur_cap = a;
+            size_updates_seen += 1;
+            if dyn_bytes > cur_cap {
+                let drop_b = dyn_bytes - cur_cap;
+                dyn_bytes = cur_cap;
+                evictions += (drop_b / 32) + 1;
+                if dyn_entries > 0 { dyn_entries -= 1; }
+            }
+            wire_bytes += 2;
+        } else if op == 1 {
+            allow_size_update = false;
+            if a == 0 || hdrs_emitted >= max_hdrs { return None; }
+            if a <= 61 { static_hits += 1; if a <= 14 { pseudo_cnt += 1; } else { regular_cnt += 1; } }
+            else { if a - 61 > dyn_entries { return None; } dyn_hits += 1; regular_cnt += 1; dec_cache_hits += 1; }
+            hdrs_emitted += 1;
+            wire_bytes += 1;
+        } else if op == 2 {
+            allow_size_update = false;
+            if hdrs_emitted >= max_hdrs || a == 0 { return None; }
+            let esz = a + b + 32;
+            lit_inc_idx += 1;
+            if (a & 1) == 0 { huffman_names += 1; } else { raw_names += 1; }
+            if (b & 1) == 0 { huffman_vals += 1; } else { raw_vals += 1; }
+            if esz > cur_cap {
+                dyn_bytes = 0;
+                if dyn_entries > 0 { evictions += dyn_entries; dyn_entries = 0; }
+            } else {
+                if dyn_bytes + esz > cur_cap {
+                    let need = (dyn_bytes + esz) - cur_cap;
+                    dyn_bytes = if dyn_bytes >= need { dyn_bytes - need } else { 0 };
+                    evictions += 1;
+                    if dyn_entries > 0 { dyn_entries -= 1; }
+                }
+                dyn_bytes += esz;
+                dyn_entries += 1;
+            }
+            hdrs_emitted += 1;
+            regular_cnt += 1;
+            dec_cache_misses += 1;
+            wire_bytes += a + b + 2;
+        } else if op == 3 {
+            allow_size_update = false;
+            if hdrs_emitted >= max_hdrs || a == 0 { return None; }
+            lit_no_idx += 1;
+            if (a & 1) == 0 { huffman_names += 1; } else { raw_names += 1; }
+            if (b & 1) == 0 { huffman_vals += 1; } else { raw_vals += 1; }
+            hdrs_emitted += 1;
+            regular_cnt += 1;
+            wire_bytes += a + b + 2;
+        } else if op == 4 {
+            allow_size_update = false;
+            if hdrs_emitted >= max_hdrs || a == 0 { return None; }
+            lit_never_idx += 1;
+            raw_names += 1;
+            raw_vals += 1;
+            hdrs_emitted += 1;
+            regular_cnt += 1;
+            wire_bytes += a + b + 2;
+        } else if op == 5 {
+            allow_size_update = true;
+            size_updates_seen = 0;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (cur_cap, dyn_entries, allow_size_update, size_updates_seen, static_hits, dyn_hits, lit_inc_idx);
+    let _diag2 = (lit_no_idx, lit_never_idx, huffman_names, huffman_vals, raw_names, raw_vals, dec_cache_hits);
+    let _diag3 = (dec_cache_misses, pseudo_cnt, regular_cnt, wire_bytes);
+    Some((dyn_bytes, hdrs_emitted, evictions))
+}
+
+/// Models RFC 9204 QPACK full field-section decoder: Required Insert Count (RIC) wire decoding,
+/// Delta Base sign/magnitude reconstruction, post-base vs pre-base relative indexing, blocked stream
+/// buffering, and Section Acknowledgement / Stream Cancellation emission
+/// (`marbhttp-h2/src/hpack/encode.rs::EncCache`, `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`).
+#[total]
+pub fn hc_qpack_field_section_ric_and_base_decode_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_blocked: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_blocked && 1 ≤ max_entries }
+    ensures { (blk : ℕ) → (ins : ℕ) → (sec : ℕ) → result ≡ Some (blk, ins, sec) → specs.hc_qpack_draining_not_evicted_spec blk max_blocked ≡ true }
+    ensures { (blk : ℕ) → (ins : ℕ) → (sec : ℕ) → result ≡ Some (blk, ins, sec) → specs.hc_qpack_ack_sync_bounded_spec ins max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut insert_count: usize = 0;
+    let mut known_received: usize = 0;
+    let mut blocked_streams: usize = 0;
+    let mut peak_blocked: usize = 0;
+    let mut sections_decoded: usize = 0;
+    let mut acks_emitted: usize = 0;
+    let mut cancels_emitted: usize = 0;
+    let mut static_refs: usize = 0;
+    let mut prebase_refs: usize = 0;
+    let mut postbase_refs: usize = 0;
+    let mut lit_name_refs: usize = 0;
+    let mut lit_postbase_refs: usize = 0;
+    let mut lit_raw_hdrs: usize = 0;
+    let mut base_pos: usize = 0;
+    let mut unblocked_resumes: usize = 0;
+    let mut ic_increments: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op == 0 {
+            if insert_count + a > max_entries || a == 0 { return None; }
+            insert_count += a;
+            ic_increments += 1;
+            if blocked_streams > 0 {
+                let wake = if a <= blocked_streams { a } else { blocked_streams };
+                blocked_streams -= wake;
+                unblocked_resumes += wake;
+            }
+        } else if op == 1 {
+            let ric = a;
+            if ric > insert_count {
+                if blocked_streams >= max_blocked { return None; }
+                blocked_streams += 1;
+                if blocked_streams > peak_blocked { peak_blocked = blocked_streams; }
+            } else {
+                base_pos = if b == 0 { ric } else if b <= ric { ric - b } else { ric };
+                if ric > known_received { known_received = ric; }
+                sections_decoded += 1;
+                if ric > 0 { acks_emitted += 1; }
+            }
+        } else if op == 2 {
+            if a <= 98 { static_refs += 1; } else { return None; }
+        } else if op == 3 {
+            if a >= base_pos && base_pos > 0 { return None; }
+            prebase_refs += 1;
+        } else if op == 4 {
+            if base_pos + a >= insert_count && insert_count > 0 { return None; }
+            postbase_refs += 1;
+        } else if op == 5 {
+            if b == 0 { lit_name_refs += 1; }
+            else if b == 1 { lit_postbase_refs += 1; }
+            else { lit_raw_hdrs += 1; }
+        } else if op == 6 {
+            if blocked_streams > 0 { blocked_streams -= 1; }
+            cancels_emitted += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (known_received, blocked_streams, acks_emitted, cancels_emitted, static_refs, prebase_refs);
+    let _diag2 = (postbase_refs, lit_name_refs, lit_postbase_refs, lit_raw_hdrs, base_pos, unblocked_resumes, ic_increments);
+    Some((peak_blocked, insert_count, sections_decoded))
+}
+
+/// Models RFC 7541 Appendix B canonical Huffman table lookup, 8-bit fast-path vs slow-path bit
+/// accumulator, EOS padding validation (<= 7 all-1s bits), and output buffer cap enforcement
+/// (`marbhttp-h2/src/hpack/decode.rs::HpackDecoder`, `marbhttp-h2/src/hpack/decode.rs::BLOCK_WIRE_MAX`).
+#[total]
+pub fn hc_huffman_bit_accumulator_fast_slow_eos_fsm_loop(bytes: &[u8], max_out: usize) -> Option<(usize, usize, usize)>
+    requires { 1 ≤ max_out }
+    ensures { (out_l : ℕ) → (fast : ℕ) → (slow : ℕ) → result ≡ Some (out_l, fast, slow) → specs.hc_qpack_draining_not_evicted_spec out_l max_out ≡ true }
+{
+    let n = bytes.len();
+    let mut i: usize = 0;
+    let mut acc: usize = 0;
+    let mut bits: usize = 0;
+    let mut out_len: usize = 0;
+    let mut fast_syms: usize = 0;
+    let mut slow_syms: usize = 0;
+    let mut ascii_lower: usize = 0;
+    let mut ascii_digits: usize = 0;
+    let mut ascii_punct: usize = 0;
+    let mut high_bytes: usize = 0;
+    let mut eos_pad_bits: usize = 0;
+    let mut table_reloads: usize = 0;
+    while i < n {
+        let b = bytes[i] as usize;
+        acc = ((acc & 0x00FF_FFFF) << 8) | b;
+        bits += 8;
+        table_reloads += 1;
+        if bits >= 8 {
+            let top8 = (acc >> (bits - 8)) & 0xFF;
+            if top8 < 0x80 {
+                if out_len >= max_out { return None; }
+                out_len += 1;
+                fast_syms += 1;
+                bits -= 5;
+                if top8 < 0x30 { ascii_digits += 1; }
+                else if top8 < 0x60 { ascii_lower += 1; }
+                else { ascii_punct += 1; }
+            } else if top8 < 0xF0 {
+                if out_len >= max_out { return None; }
+                out_len += 1;
+                fast_syms += 1;
+                bits -= 7;
+                ascii_lower += 1;
+            } else if bits >= 10 {
+                if out_len >= max_out { return None; }
+                out_len += 1;
+                slow_syms += 1;
+                bits -= 10;
+                high_bytes += 1;
+            }
+        }
+        i += 1;
+    }
+    if bits > 7 { return None; }
+    eos_pad_bits = bits;
+    let mask = if bits == 0 { 0 } else { (1usize << bits) - 1 };
+    if (acc & mask) != mask { return None; }
+    let _diag = (acc, bits, ascii_lower, ascii_digits, ascii_punct, high_bytes, eos_pad_bits, table_reloads);
+    Some((out_len, fast_syms, slow_syms))
+}
+
+

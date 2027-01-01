@@ -9067,3 +9067,700 @@ pub fn lz77_ring_buffer_repeat_offset_fsm_loop(
     let _diag = (rep1, rep2, rep3, rle_matches, overlap_matches, far_matches, rep_hits, bit_pos, refill_cnt, max_dist_seen);
     Some((out_bytes, literal_bytes, match_count))
 }
+
+/// Wave 124-F5: RFC 7932 `BrotliEncoder::with_window_bits` (`10..=24`) clamping, WBITS bitstream
+/// header encoding (1/4/7-bit forms), and sliding-window ring cap FSM modeling
+/// `marbhttp-body/src/brotli.rs::BrotliEncoder`, `marbhttp-body/src/brotli.rs::BrotliSharedDictionary`,
+/// and `marbhttp-body/src/codec.rs::DEFAULT_MAX_BROTLI_WINDOW_BYTES`.
+#[total]
+pub fn codec_brotli_with_window_bits_clamp_and_wbits_fsm_loop(
+    req_wbits: &[u8],
+    chunk_lens: &[usize],
+    max_window_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length req_wbits.now ≡ length chunk_lens.now }
+    requires { 1024 ≤ max_window_bytes }
+    requires { max_window_bytes ≤ 16_777_216 }
+    ensures { (w : ℕ) → (bits : ℕ) → (win : ℕ) → result ≡ Some (w, bits, win) → specs.brotli_enc_wbits_clamped_spec w ≡ true }
+    ensures { (w : ℕ) → (bits : ℕ) → (win : ℕ) → result ≡ Some (w, bits, win) → specs.brotli_window_ring_bounded_spec win max_window_bytes ≡ true }
+{
+    let n = req_wbits.len();
+    let mut i: usize = 0;
+    let mut last_wbits: usize = 20;
+    let mut total_bits: usize = 0;
+    let mut peak_win_bytes: usize = 0;
+    let mut one_bit_hdrs: usize = 0;
+    let mut four_bit_hdrs: usize = 0;
+    let mut seven_bit_hdrs: usize = 0;
+    let mut clamped_low: usize = 0;
+    let mut clamped_high: usize = 0;
+    let mut dict_refs: usize = 0;
+    let mut total_payload: usize = 0;
+    let mut ring_wraps: usize = 0;
+    let mut last_code: usize = 0;
+    let mut metablocks: usize = 0;
+    let mut oneshot_hits: usize = 0;
+    while i < n {
+        let raw_w = req_wbits[i] as usize;
+        let clen = chunk_lens[i];
+        let w = if raw_w < 10 {
+            clamped_low += 1;
+            10
+        } else if raw_w > 24 {
+            clamped_high += 1;
+            24
+        } else {
+            raw_w
+        };
+        let (hdr_bits, hdr_code) = if w == 16 {
+            one_bit_hdrs += 1;
+            (1usize, 0usize)
+        } else if w >= 18 && w <= 24 {
+            four_bit_hdrs += 1;
+            (4usize, ((w - 17) << 1) | 1)
+        } else if w == 17 {
+            seven_bit_hdrs += 1;
+            (7usize, 0x01)
+        } else {
+            seven_bit_hdrs += 1;
+            (7usize, ((w - 10) << 4) | 0x11)
+        };
+        let mut win_sz = (1usize << w) - 16;
+        if win_sz > max_window_bytes { win_sz = max_window_bytes; }
+        if win_sz > peak_win_bytes { peak_win_bytes = win_sz; }
+        if clen > 16_777_216 { return None; }
+        if clen == 0 {
+            oneshot_hits += 1;
+        } else {
+            metablocks += 1;
+            if clen > win_sz { ring_wraps += 1; }
+            if clen >= 4096 { dict_refs += 1; }
+            if total_payload <= 134_217_728 { total_payload += clen; }
+        }
+        last_wbits = w;
+        last_code = hdr_code;
+        total_bits += hdr_bits;
+        i += 1;
+    }
+    let _diag = (one_bit_hdrs, four_bit_hdrs, seven_bit_hdrs, clamped_low, clamped_high, dict_refs, total_payload, ring_wraps, last_code, metablocks, oneshot_hits);
+    Some((last_wbits, total_bits, peak_win_bytes))
+}
+
+/// Wave 124-F5: RFC 8878 `ZstdEncoder::with_window_log` (`10..=23`) clamping, `Window_Descriptor`
+/// `(exponent << 3) | mantissa` byte encoding, and `Frame_Content_Size` header FSM modeling
+/// `marbhttp-body/src/zstd.rs::ZstdEncoder`, `marbhttp-body/src/zstd.rs::ZstdEncoderDictionary`,
+/// and `marbhttp-body/src/codec.rs::DEFAULT_MAX_ZSTD_WINDOW_BYTES`.
+#[total]
+pub fn codec_zstd_with_window_log_and_window_desc_fsm_loop(
+    req_wlogs: &[u8],
+    fcs_lens: &[usize],
+    flags: &[u8],
+) -> Option<(usize, usize, usize)>
+    requires { length req_wlogs.now ≡ length fcs_lens.now }
+    requires { length req_wlogs.now ≡ length flags.now }
+    ensures { (wl : ℕ) → (desc : ℕ) → (hdrs : ℕ) → result ≡ Some (wl, desc, hdrs) → specs.zstd_enc_wlog_clamped_spec wl ≡ true }
+    ensures { (wl : ℕ) → (desc : ℕ) → (hdrs : ℕ) → result ≡ Some (wl, desc, hdrs) → specs.zstd_window_desc_byte_valid_spec desc ≡ true }
+{
+    let n = req_wlogs.len();
+    let mut i: usize = 0;
+    let mut last_wlog: usize = 20;
+    let mut last_desc: usize = 80;
+    let mut total_hdr_bytes: usize = 0;
+    let mut clamped_low: usize = 0;
+    let mut clamped_high: usize = 0;
+    let mut single_seg_frames: usize = 0;
+    let mut checksum_frames: usize = 0;
+    let mut dict_id_frames: usize = 0;
+    let mut fcs_1b: usize = 0;
+    let mut fcs_2b: usize = 0;
+    let mut fcs_4b: usize = 0;
+    let mut fcs_8b: usize = 0;
+    let mut max_win_bytes: usize = 0;
+    let mut frames_ok: usize = 0;
+    while i < n {
+        let raw_wl = req_wlogs[i] as usize;
+        let fcs = fcs_lens[i];
+        let fl = flags[i];
+        let wl = if raw_wl < 10 {
+            clamped_low += 1;
+            10
+        } else if raw_wl > 23 {
+            clamped_high += 1;
+            23
+        } else {
+            raw_wl
+        };
+        let mantissa = (fl & 0x07) as usize;
+        let exp = wl - 10;
+        let desc = (exp << 3) | mantissa;
+        if desc > 255 { return None; }
+        let single_seg = (fl & 0x20) != 0;
+        let has_checksum = (fl & 0x04) != 0;
+        let has_dict = (fl & 0x08) != 0;
+        let mut hdr_sz: usize = 5;
+        if single_seg {
+            single_seg_frames += 1;
+        } else {
+            hdr_sz += 1;
+        }
+        if has_dict {
+            dict_id_frames += 1;
+            hdr_sz += 4;
+        }
+        if has_checksum { checksum_frames += 1; }
+        if fcs <= 255 {
+            if single_seg { hdr_sz += 1; fcs_1b += 1; }
+        } else if fcs <= 65791 {
+            hdr_sz += 2;
+            fcs_2b += 1;
+        } else if fcs <= 4_294_967_295 {
+            hdr_sz += 4;
+            fcs_4b += 1;
+        } else {
+            hdr_sz += 8;
+            fcs_8b += 1;
+        }
+        let win_base = 1usize << wl;
+        let win_bytes = win_base + ((win_base >> 3) * mantissa);
+        if win_bytes > max_win_bytes { max_win_bytes = win_bytes; }
+        last_wlog = wl;
+        last_desc = desc;
+        if total_hdr_bytes <= 134_217_728 { total_hdr_bytes += hdr_sz; }
+        frames_ok += 1;
+        i += 1;
+    }
+    let _diag = (clamped_low, clamped_high, single_seg_frames, checksum_frames, dict_id_frames, fcs_1b, fcs_2b, fcs_4b, fcs_8b, max_win_bytes, frames_ok);
+    Some((last_wlog, last_desc, total_hdr_bytes))
+}
+
+/// Wave 124-F5: RFC 8878 §4.1.1 Zstd FSE accuracy log bounds (`MAX_LL_LOG=9`, `MAX_ML_LOG=9`,
+/// `MAX_OF_LOG=8`) and normalized distribution table sum FSM modeling
+/// `marbhttp-body/src/zstd.rs::ZstdDecoder` and `marbhttp-body/src/zstd.rs::ZstdEncoder`.
+#[total]
+pub fn codec_zstd_fse_accuracy_logs_and_norm_counts_fsm_loop(
+    table_kinds: &[u8],
+    acc_logs: &[u8],
+    norm_sums: &[usize],
+) -> Option<(usize, usize, usize)>
+    requires { length table_kinds.now ≡ length acc_logs.now }
+    requires { length table_kinds.now ≡ length norm_sums.now }
+    ensures { (ll : ℕ) → (ml : ℕ) → (of : ℕ) → result ≡ Some (ll, ml, of) → specs.zstd_fse_ll_log_valid_spec ll ≡ true }
+    ensures { (ll : ℕ) → (ml : ℕ) → (of : ℕ) → result ≡ Some (ll, ml, of) → specs.zstd_fse_ml_log_valid_spec ml ≡ true }
+    ensures { (ll : ℕ) → (ml : ℕ) → (of : ℕ) → result ≡ Some (ll, ml, of) → specs.zstd_fse_of_log_valid_spec of ≡ true }
+{
+    let n = table_kinds.len();
+    let mut i: usize = 0;
+    let mut max_ll: usize = 0;
+    let mut max_ml: usize = 0;
+    let mut max_of: usize = 0;
+    let mut ll_tables: usize = 0;
+    let mut ml_tables: usize = 0;
+    let mut of_tables: usize = 0;
+    let mut predef_tables: usize = 0;
+    let mut rle_tables: usize = 0;
+    let mut total_slots: usize = 0;
+    let mut repeat_tables: usize = 0;
+    while i < n {
+        let kind = table_kinds[i];
+        let alog = acc_logs[i] as usize;
+        let nsum = norm_sums[i];
+        if kind == 0 {
+            if alog > 9 { return None; }
+            let target = 1usize << alog;
+            if nsum != target { return None; }
+            if alog > max_ll { max_ll = alog; }
+            ll_tables += 1;
+            if alog == 6 { predef_tables += 1; }
+            if total_slots <= 134_217_728 { total_slots += target; }
+        } else if kind == 1 {
+            if alog > 9 { return None; }
+            let target = 1usize << alog;
+            if nsum != target { return None; }
+            if alog > max_ml { max_ml = alog; }
+            ml_tables += 1;
+            if alog == 6 { predef_tables += 1; }
+            if total_slots <= 134_217_728 { total_slots += target; }
+        } else if kind == 2 {
+            if alog > 8 { return None; }
+            let target = 1usize << alog;
+            if nsum != target { return None; }
+            if alog > max_of { max_of = alog; }
+            of_tables += 1;
+            if alog == 5 { predef_tables += 1; }
+            if total_slots <= 134_217_728 { total_slots += target; }
+        } else if kind == 3 {
+            if alog != 0 || nsum != 1 { return None; }
+            rle_tables += 1;
+        } else if kind == 4 {
+            repeat_tables += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (ll_tables, ml_tables, of_tables, predef_tables, rle_tables, total_slots, repeat_tables);
+    Some((max_ll, max_ml, max_of))
+}
+
+/// Wave 124-F5: RFC 7932 Brotli distance ring buffer (`[4, 11, 15, 16]`), `npostfix`/`ndirect`
+/// distance decoding, and oneshot uncompressed metablock short-circuit FSM modeling
+/// `marbhttp-body/src/brotli.rs::BrotliDecoder` and `marbhttp-body/src/brotli.rs::BrotliEncoder`.
+#[total]
+pub fn codec_brotli_ring_distance_cache_and_oneshot_fsm_loop(
+    ops: &[u8],
+    args: &[usize],
+    max_output: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length args.now }
+    requires { 1 ≤ max_output }
+    requires { max_output ≤ 16_777_216 }
+    ensures { (prod : ℕ) → (ldist : ℕ) → (copies : ℕ) → result ≡ Some (prod, ldist, copies) → specs.brotli_oneshot_payload_bounded_spec prod max_output ≡ true }
+    ensures { (prod : ℕ) → (ldist : ℕ) → (copies : ℕ) → result ≡ Some (prod, ldist, copies) → specs.brotli_dist_ring_valid_spec ldist max_output ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut produced: usize = 0;
+    let mut last_dist: usize = 1;
+    let mut copies: usize = 0;
+    let mut ring0: usize = 4;
+    let mut ring1: usize = 11;
+    let mut ring2: usize = 15;
+    let mut ring3: usize = 16;
+    let mut ring_idx: usize = 0;
+    let mut literal_runs: usize = 0;
+    let mut oneshot_blocks: usize = 0;
+    let mut short_dist_hits: usize = 0;
+    let mut direct_dist_hits: usize = 0;
+    let mut meta_flushes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let arg = args[i];
+        if op == 0 {
+            if arg > max_output || produced > max_output - arg { return None; }
+            produced += arg;
+            literal_runs += 1;
+        } else if op == 1 {
+            if arg == 0 || arg > produced || arg > max_output { return None; }
+            let clen = 4usize;
+            if clen > max_output || produced > max_output - clen { return None; }
+            produced += clen;
+            last_dist = arg;
+            let slot = ring_idx & 3;
+            if slot == 0 { ring0 = arg; } else if slot == 1 { ring1 = arg; } else if slot == 2 { ring2 = arg; } else { ring3 = arg; }
+            ring_idx += 1;
+            copies += 1;
+            direct_dist_hits += 1;
+        } else if op == 2 {
+            let slot = arg & 3;
+            let d = if slot == 0 { ring0 } else if slot == 1 { ring1 } else if slot == 2 { ring2 } else { ring3 };
+            if d == 0 || d > produced || d > max_output { return None; }
+            let clen = 3usize;
+            if clen > max_output || produced > max_output - clen { return None; }
+            produced += clen;
+            last_dist = d;
+            copies += 1;
+            short_dist_hits += 1;
+        } else if op == 3 {
+            if arg > max_output || produced > max_output - arg { return None; }
+            produced += arg;
+            oneshot_blocks += 1;
+        } else if op == 4 {
+            meta_flushes += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (ring0, ring1, ring2, ring3, ring_idx, literal_runs, oneshot_blocks, short_dist_hits, direct_dist_hits, meta_flushes);
+    Some((produced, last_dist, copies))
+}
+
+/// Wave 124-F5: RFC 8878 §3.1.1.5 Zstd sequence execution (`LL`, `ML`, `OF`), repeat-offset
+/// `[1, 4, 8]` rotation, and `ll == 0` offset-0 shift FSM modeling
+/// `marbhttp-body/src/zstd.rs::ZstdDecoder` and `marbhttp-body/src/codec.rs::DEFAULT_MAX_ZSTD_WINDOW_BYTES`.
+#[total]
+pub fn codec_zstd_sequence_exec_and_repcode_fsm_loop(
+    ll_lens: &[usize],
+    ml_lens: &[usize],
+    of_raw: &[usize],
+    max_output: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ll_lens.now ≡ length ml_lens.now }
+    requires { length ll_lens.now ≡ length of_raw.now }
+    requires { 1 ≤ max_output }
+    requires { max_output ≤ 8_388_608 }
+    ensures { (out : ℕ) → (r1 : ℕ) → (seqs : ℕ) → result ≡ Some (out, r1, seqs) → specs.zstd_seq_block_output_bounded_spec out max_output ≡ true }
+    ensures { (out : ℕ) → (r1 : ℕ) → (seqs : ℕ) → result ≡ Some (out, r1, seqs) → specs.zstd_repcode_nonzero_spec r1 ≡ true }
+{
+    let n = ll_lens.len();
+    let mut i: usize = 0;
+    let mut out_len: usize = 0;
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    let mut seq_count: usize = 0;
+    let mut lit_total: usize = 0;
+    let mut match_total: usize = 0;
+    let mut rep_zero_shifts: usize = 0;
+    let mut new_offsets: usize = 0;
+    let mut max_offset: usize = 0;
+    while i < n {
+        let ll = ll_lens[i];
+        let ml = ml_lens[i];
+        let ofv = of_raw[i];
+        if ll > max_output || out_len > max_output - ll { return None; }
+        out_len += ll;
+        lit_total += ll;
+        let offset = if ofv > 3 {
+            let d = ofv - 3;
+            rep3 = rep2;
+            rep2 = rep1;
+            rep1 = d;
+            new_offsets += 1;
+            d
+        } else if ofv == 1 {
+            if ll == 0 {
+                rep_zero_shifts += 1;
+                let d = rep2;
+                rep2 = rep1;
+                rep1 = d;
+                d
+            } else {
+                rep1
+            }
+        } else if ofv == 2 {
+            if ll == 0 {
+                rep_zero_shifts += 1;
+                let d = rep3;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = d;
+                d
+            } else {
+                let d = rep2;
+                rep2 = rep1;
+                rep1 = d;
+                d
+            }
+        } else if ofv == 3 {
+            if ll == 0 {
+                if rep1 <= 1 { return None; }
+                rep_zero_shifts += 1;
+                let d = rep1 - 1;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = d;
+                d
+            } else {
+                let d = rep3;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = d;
+                d
+            }
+        } else {
+            return None;
+        };
+        if offset == 0 || offset > out_len { return None; }
+        if offset > max_offset { max_offset = offset; }
+        if ml > max_output || out_len > max_output - ml { return None; }
+        out_len += ml;
+        match_total += ml;
+        seq_count += 1;
+        i += 1;
+    }
+    let _diag = (rep2, rep3, lit_total, match_total, rep_zero_shifts, new_offsets, max_offset);
+    Some((out_len, rep1, seq_count))
+}
+
+/// Wave 124-F5: LZ77 bounded hash-chain probe depth, lazy-match deferral, and sliding-window
+/// compaction FSM modeling `marbhttp-body/src/zstd.rs::ZstdEncoder` and
+/// `marbhttp-body/src/brotli.rs::BrotliEncoder`.
+#[total]
+pub fn codec_lz77_hash_chain_and_lazy_match_fsm_loop(
+    probe_steps: &[u8],
+    match_lens: &[usize],
+    max_chain_depth: usize,
+    max_output: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length probe_steps.now ≡ length match_lens.now }
+    requires { 1 ≤ max_chain_depth }
+    requires { max_chain_depth ≤ 256 }
+    requires { 1 ≤ max_output }
+    requires { max_output ≤ 16_777_216 }
+    ensures { (depth : ℕ) → (emit : ℕ) → (lazy : ℕ) → result ≡ Some (depth, emit, lazy) → specs.lz77_hash_chain_depth_bounded_spec depth max_chain_depth ≡ true }
+    ensures { (depth : ℕ) → (emit : ℕ) → (lazy : ℕ) → result ≡ Some (depth, emit, lazy) → specs.lz77_ring_output_bounded_spec emit max_output ≡ true }
+{
+    let n = probe_steps.len();
+    let mut i: usize = 0;
+    let mut max_depth_seen: usize = 0;
+    let mut emitted: usize = 0;
+    let mut lazy_defers: usize = 0;
+    let mut pending_len: usize = 0;
+    let mut lit_flushes: usize = 0;
+    let mut match_flushes: usize = 0;
+    let mut chain_truncs: usize = 0;
+    let mut compactions: usize = 0;
+    while i < n {
+        let mut depth = probe_steps[i] as usize;
+        let mlen = match_lens[i];
+        if depth > max_chain_depth {
+            depth = max_chain_depth;
+            chain_truncs += 1;
+        }
+        if depth > max_depth_seen { max_depth_seen = depth; }
+        if mlen < 3 {
+            if pending_len > 0 {
+                if pending_len > max_output || emitted > max_output - pending_len { return None; }
+                emitted += pending_len;
+                match_flushes += 1;
+                pending_len = 0;
+            }
+            if emitted >= max_output { return None; }
+            emitted += 1;
+            lit_flushes += 1;
+        } else if pending_len > 0 && mlen > pending_len {
+            if emitted >= max_output { return None; }
+            emitted += 1;
+            lit_flushes += 1;
+            lazy_defers += 1;
+            pending_len = mlen;
+        } else if pending_len > 0 {
+            if pending_len > max_output || emitted > max_output - pending_len { return None; }
+            emitted += pending_len;
+            match_flushes += 1;
+            pending_len = 0;
+        } else if mlen >= 32 {
+            if mlen > max_output || emitted > max_output - mlen { return None; }
+            emitted += mlen;
+            match_flushes += 1;
+        } else {
+            pending_len = mlen;
+        }
+        if (i & 63) == 63 { compactions += 1; }
+        i += 1;
+    }
+    if pending_len > 0 {
+        if pending_len > max_output || emitted > max_output - pending_len { return None; }
+        emitted += pending_len;
+        match_flushes += 1;
+    }
+    let _diag = (lit_flushes, match_flushes, chain_truncs, compactions);
+    Some((max_depth_seen, emitted, lazy_defers))
+}
+
+/// Models RFC 7932 Brotli meta-block encoder/decoder pipeline: WBITS header, ISLAST/ISEMPTY/MNIBBLES,
+/// uncompressed vs compressed meta-blocks, block-type switching, context map & prefix-tree counts,
+/// and ring-buffer distance clamping (`marbhttp-body/src/brotli.rs::BrotliEncoder`,
+/// `marbhttp-body/src/brotli.rs::BrotliDecoder`, `marbhttp-body/src/brotli.rs::BlockTrack`).
+#[total]
+pub fn codec_brotli_metablock_switch_and_ring_window_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 64 ≤ max_out }
+    ensures { (out : ℕ) → (wb : ℕ) → (mb : ℕ) → result ≡ Some (out, wb, mb) → specs.brotli_oneshot_payload_bounded_spec out max_out ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut wbits: usize = 22;
+    let mut win_size: usize = (1usize << 22) - 16;
+    let mut is_last_seen = false;
+    let mut out_bytes: usize = 0;
+    let mut metablocks: usize = 0;
+    let mut uncomp_mbs: usize = 0;
+    let mut comp_mbs: usize = 0;
+    let mut empty_mbs: usize = 0;
+    let mut lit_block_switches: usize = 0;
+    let mut cmd_block_switches: usize = 0;
+    let mut dist_block_switches: usize = 0;
+    let mut cur_lit_type: usize = 0;
+    let mut cur_cmd_type: usize = 0;
+    let mut cur_dist_type: usize = 0;
+    let mut static_dict_refs: usize = 0;
+    let mut ring_d0: usize = 4;
+    let mut ring_d1: usize = 11;
+    let mut ring_d2: usize = 15;
+    let mut ring_d3: usize = 16;
+    let mut shared_dict_hits: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op == 0 {
+            if metablocks > 0 || a < 10 || a > 24 { return None; }
+            wbits = a;
+            win_size = (1usize << wbits) - 16;
+        } else if op == 1 {
+            if is_last_seen || out_bytes + a > max_out { return None; }
+            out_bytes += a;
+            metablocks += 1;
+            if a == 0 { empty_mbs += 1; }
+            else if b == 0 { uncomp_mbs += 1; }
+            else { comp_mbs += 1; }
+        } else if op == 2 {
+            if is_last_seen || a > 255 { return None; }
+            if b == 0 { cur_lit_type = a; lit_block_switches += 1; }
+            else if b == 1 { cur_cmd_type = a; cmd_block_switches += 1; }
+            else { cur_dist_type = a; dist_block_switches += 1; }
+        } else if op == 3 {
+            if is_last_seen || a == 0 || a > win_size || b == 0 { return None; }
+            if out_bytes + b > max_out { return None; }
+            ring_d3 = ring_d2;
+            ring_d2 = ring_d1;
+            ring_d1 = ring_d0;
+            ring_d0 = a;
+            out_bytes += b;
+        } else if op == 4 {
+            if is_last_seen || b == 0 || out_bytes + b > max_out { return None; }
+            if a == 0 { static_dict_refs += 1; } else { shared_dict_hits += 1; }
+            out_bytes += b;
+        } else if op == 5 {
+            if is_last_seen { return None; }
+            is_last_seen = true;
+            metablocks += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (win_size, is_last_seen, uncomp_mbs, comp_mbs, empty_mbs, lit_block_switches, cmd_block_switches);
+    let _diag2 = (dist_block_switches, cur_lit_type, cur_cmd_type, cur_dist_type, static_dict_refs, ring_d0, ring_d1, ring_d2, ring_d3, shared_dict_hits);
+    Some((out_bytes, wbits, metablocks))
+}
+
+/// Models RFC 8878 Zstd frame/block decoder & encoder pipeline: Frame_Header_Descriptor,
+/// Window_Descriptor, Raw/RLE/Compressed blocks, Huffman literals section, FSE sequence section,
+/// 3-entry repeat-offset cache, and XXH64 content checksum (`marbhttp-body/src/zstd.rs::ZstdEncoder`,
+/// `marbhttp-body/src/zstd.rs::ZstdDecoder`).
+#[total]
+pub fn codec_zstd_frame_block_fse_and_xxh64_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 64 ≤ max_out }
+    ensures { (out : ℕ) → (blks : ℕ) → (seqs : ℕ) → result ≡ Some (out, blks, seqs) → specs.zstd_seq_block_output_bounded_spec out max_out ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win_log: usize = 20;
+    let mut win_size: usize = 1usize << 20;
+    let mut frame_open = false;
+    let mut checksum_flag = false;
+    let mut dict_id_flag = false;
+    let mut last_block_seen = false;
+    let mut out_bytes: usize = 0;
+    let mut blocks_done: usize = 0;
+    let mut raw_blocks: usize = 0;
+    let mut rle_blocks: usize = 0;
+    let mut comp_blocks: usize = 0;
+    let mut seqs_exec: usize = 0;
+    let mut huff_lits_bytes: usize = 0;
+    let mut raw_lits_bytes: usize = 0;
+    let mut rep1: usize = 1;
+    let mut rep2: usize = 4;
+    let mut rep3: usize = 8;
+    let mut checksums_ok: usize = 0;
+    let mut skippable_frames: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op == 0 {
+            if frame_open || a < 10 || a > 23 { return None; }
+            win_log = a;
+            win_size = 1usize << win_log;
+            checksum_flag = (b & 1) != 0;
+            dict_id_flag = (b & 2) != 0;
+            frame_open = true;
+            last_block_seen = false;
+        } else if op == 1 {
+            if !frame_open || last_block_seen || a > 131072 || out_bytes + a > max_out { return None; }
+            out_bytes += a;
+            blocks_done += 1;
+            if b == 0 { raw_blocks += 1; raw_lits_bytes += a; }
+            else if b == 1 { rle_blocks += 1; }
+            else { comp_blocks += 1; huff_lits_bytes += a; }
+        } else if op == 2 {
+            if !frame_open || last_block_seen || a == 0 || a > win_size || b == 0 { return None; }
+            if out_bytes + b > max_out { return None; }
+            rep3 = rep2;
+            rep2 = rep1;
+            rep1 = a;
+            out_bytes += b;
+            seqs_exec += 1;
+        } else if op == 3 {
+            if !frame_open || last_block_seen { return None; }
+            last_block_seen = true;
+            blocks_done += 1;
+        } else if op == 4 {
+            if !frame_open || !last_block_seen { return None; }
+            if checksum_flag { checksums_ok += 1; }
+            frame_open = false;
+        } else if op == 5 {
+            if frame_open { return None; }
+            skippable_frames += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (win_log, win_size, frame_open, checksum_flag, dict_id_flag, last_block_seen, raw_blocks);
+    let _diag2 = (rle_blocks, comp_blocks, huff_lits_bytes, raw_lits_bytes, rep1, rep2, rep3, checksums_ok, skippable_frames);
+    Some((out_bytes, blocks_done, seqs_exec))
+}
+
+/// Models RFC 1951/1952/1950 Deflate/Gzip/Zlib block framing, dynamic Huffman code-length RLE
+/// decoding, 32 KiB sliding-window LZ77 copy execution, and CRC-32/Adler-32 trailer reconciliation
+/// (`marbhttp-body/src/lib.rs::BodyConfig`, `marbhttp-body/src/brotli.rs::BitBuf`).
+#[total]
+pub fn codec_deflate_gzip_zlib_window_and_crc_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_out: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 64 ≤ max_out }
+    ensures { (out : ℕ) → (blks : ℕ) → (chk : ℕ) → result ≡ Some (out, blks, chk) → specs.zstd_seq_block_output_bounded_spec out max_out ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut wrapper_mode: usize = 0;
+    let mut hdr_parsed = false;
+    let mut bfinal_seen = false;
+    let mut out_bytes: usize = 0;
+    let mut blocks_done: usize = 0;
+    let mut stored_blocks: usize = 0;
+    let mut fixed_blocks: usize = 0;
+    let mut dynamic_blocks: usize = 0;
+    let mut matches_copied: usize = 0;
+    let mut lits_emitted: usize = 0;
+    let mut checksums_ok: usize = 0;
+    let mut gzip_members: usize = 0;
+    let mut rle_repeat_syms: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let a = arg_a[i];
+        let b = arg_b[i];
+        if op == 0 {
+            if hdr_parsed || a > 2 { return None; }
+            wrapper_mode = a;
+            hdr_parsed = true;
+            bfinal_seen = false;
+            if a == 1 { gzip_members += 1; }
+        } else if op == 1 {
+            if !hdr_parsed || bfinal_seen || a > 65535 || out_bytes + a > max_out { return None; }
+            out_bytes += a;
+            blocks_done += 1;
+            if b == 0 { stored_blocks += 1; lits_emitted += a; }
+            else if b == 1 { fixed_blocks += 1; lits_emitted += a; }
+            else if b == 2 { dynamic_blocks += 1; rle_repeat_syms += 1; lits_emitted += a; }
+            else { return None; }
+        } else if op == 2 {
+            if !hdr_parsed || bfinal_seen || a == 0 || a > 32768 || b < 3 || b > 258 { return None; }
+            if a > out_bytes || out_bytes + b > max_out { return None; }
+            out_bytes += b;
+            matches_copied += 1;
+        } else if op == 3 {
+            if !hdr_parsed || bfinal_seen { return None; }
+            bfinal_seen = true;
+            blocks_done += 1;
+        } else if op == 4 {
+            if !hdr_parsed || !bfinal_seen { return None; }
+            if wrapper_mode != 0 { checksums_ok += 1; }
+            hdr_parsed = false;
+            bfinal_seen = false;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag = (wrapper_mode, hdr_parsed, bfinal_seen, stored_blocks, fixed_blocks, dynamic_blocks);
+    let _diag2 = (matches_copied, lits_emitted, gzip_members, rle_repeat_syms);
+    Some((out_bytes, blocks_done, checksums_ok))
+}
+
+
