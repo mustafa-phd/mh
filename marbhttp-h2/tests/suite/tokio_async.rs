@@ -153,3 +153,15 @@ fn tokio_driver_two_phase_graceful_shutdown() {
         assert_eq!(srv.conn().role(), H2Role::Server);
     });
 }
+
+#[test]
+fn tokio_h2_error_display_and_source() {
+    use std::error::Error;
+    let io_err = TokioH2Error::from(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+    assert!(format!("{io_err}").contains("pipe closed"));
+    assert!(io_err.source().is_some_and(|s| s.to_string().contains("pipe closed")));
+
+    let h2_err = TokioH2Error::from(marbhttp_h2::H2Error::ProtocolError);
+    assert!(format!("{h2_err}").contains(&format!("{}", marbhttp_h2::H2Error::ProtocolError)));
+    assert_eq!(h2_err.source().map(ToString::to_string), Some(format!("{}", marbhttp_h2::H2Error::ProtocolError)));
+}

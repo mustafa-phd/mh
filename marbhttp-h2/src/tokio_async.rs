@@ -2,12 +2,23 @@
 //!
 //! Provides ergonomic async framing, stream handles, flow-control window release, keepalive `PING` scheduling,
 //! and graceful `GOAWAY` connection lifecycle management on top of any [`tokio::io::AsyncRead`] + [`tokio::io::AsyncWrite`] stream.
+//!
+//! ```
+//! use marbhttp_h2::{tokio_async::TokioH2Driver, H2Config, H2Role};
+//! tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+//!     let (c_io, s_io) = tokio::io::duplex(4096);
+//!     let (mut c, s) = (TokioH2Driver::new(c_io, H2Config::new().with_role(H2Role::Client)), TokioH2Driver::new(s_io, H2Config::new()));
+//!     c.handshake().await.unwrap();
+//!     assert_eq!(s.conn().role(), H2Role::Server);
+//! });
+//! ```
 
 use crate::{ErrorCode, H2Config, H2Connection, H2Error, H2Event, H2Role, PrioritySpec, CLIENT_PREFACE};
 use alloc::vec::Vec;
 use core::{fmt, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Unified error returned by [`TokioH2Driver`] operations.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum TokioH2Error {
     /// Underlying async I/O transport error.
@@ -25,7 +36,14 @@ impl fmt::Display for TokioH2Error {
     }
 }
 
-impl std::error::Error for TokioH2Error {}
+impl std::error::Error for TokioH2Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::H2(e) => Some(e),
+        }
+    }
+}
 
 impl From<std::io::Error> for TokioH2Error {
     #[inline]
@@ -236,8 +254,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     }
     /// Wraps an existing [`H2Connection`] and async I/O transport.
     pub fn from_conn(io: IO, conn: H2Connection) -> Self {
-        let preface_done = conn.role() != H2Role::Server;
-        Self { io, conn, read_buf: Vec::with_capacity(8192), read_pos: 0, write_buf: Vec::with_capacity(4096), write_pos: 0, preface_done, keepalive_interval: None, next_ping_seq: 1 }
+        Self { preface_done: conn.role() != H2Role::Server, io, conn, read_buf: Vec::with_capacity(8192), read_pos: 0, write_buf: Vec::with_capacity(4096), write_pos: 0, keepalive_interval: None, next_ping_seq: 1 }
     }
     /// Enables periodic keepalive `PING` emission when [`Self::next_event`] is idle for `interval`.
     #[inline]
@@ -276,8 +293,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
             self.write_pos += n;
         }
         if !self.write_buf.is_empty() {
-            self.write_buf.clear();
-            self.write_pos = 0;
+            (self.write_pos, _) = (0, self.write_buf.clear());
             self.io.flush().await?;
         }
         Ok(())
@@ -285,8 +301,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     /// Opens a new client request stream with `headers` and returns its [`TokioH2Stream`] handle.
     pub async fn open_stream(&mut self, headers: &[(&[u8], &[u8])], end_stream: bool) -> Result<TokioH2Stream, TokioH2Error> {
         let sid = self.conn.send_request(headers, end_stream, &mut self.write_buf)?;
-        self.flush().await?;
-        Ok(TokioH2Stream::new(sid))
+        self.flush().await.map(|()| TokioH2Stream::new(sid))
     }
     /// Sends response `headers` on `stream_id` and flushes.
     pub async fn send_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], end_stream: bool) -> Result<(), TokioH2Error> {
@@ -296,8 +311,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     /// Sends up to the available flow-control window of `data` on `stream_id` and flushes, returning payload bytes sent.
     pub async fn send_data(&mut self, stream_id: u32, data: &[u8], end_stream: bool) -> Result<usize, TokioH2Error> {
         let (sent, _) = self.conn.send_data_partial(stream_id, data, end_stream, &mut self.write_buf)?;
-        self.flush().await?;
-        Ok(sent)
+        self.flush().await.map(|()| sent)
     }
     /// Releases `bytes` of receive flow-control capacity for `stream_id` (emitting `WINDOW_UPDATE` frames as needed) and flushes.
     pub async fn release_capacity(&mut self, stream_id: u32, bytes: u32) -> Result<(), TokioH2Error> {
@@ -324,8 +338,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     pub async fn send_keepalive_ping(&mut self) -> Result<[u8; 8], TokioH2Error> {
         let opaque = self.next_ping_opaque();
         self.conn.send_ping(opaque, false, &mut self.write_buf)?;
-        self.flush().await?;
-        Ok(opaque)
+        self.flush().await.map(|()| opaque)
     }
     /// Initiates Phase 1 of RFC 9113 §6.8 2-phase graceful shutdown (`GOAWAY(2^31 - 1, NO_ERROR)` + `PING`) and flushes.
     ///
@@ -333,8 +346,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     pub async fn begin_graceful_shutdown(&mut self) -> Result<[u8; 8], TokioH2Error> {
         let opaque = self.next_ping_opaque();
         self.conn.begin_graceful_shutdown(opaque, &mut self.write_buf)?;
-        self.flush().await?;
-        Ok(opaque)
+        self.flush().await.map(|()| opaque)
     }
     /// Completes Phase 2 of RFC 9113 §6.8 graceful shutdown (`GOAWAY(last_remote_stream_id, NO_ERROR)`) and flushes.
     pub async fn finish_graceful_shutdown(&mut self) -> Result<(), TokioH2Error> {
@@ -344,11 +356,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     /// Initiates graceful shutdown: uses 2-phase `GOAWAY` + `PING` when `error_code == ErrorCode::NoError && debug_data.is_empty()`, otherwise sends an immediate `GOAWAY`.
     pub async fn shutdown_graceful(&mut self, error_code: ErrorCode, debug_data: &[u8]) -> Result<(), TokioH2Error> {
         if error_code == ErrorCode::NoError && debug_data.is_empty() {
-            let _ = self.begin_graceful_shutdown().await?;
-            return Ok(());
+            return self.begin_graceful_shutdown().await.map(|_| ());
         }
-        let last_sid = self.conn.last_remote_stream_id;
-        self.conn.send_goaway(last_sid, error_code, debug_data, &mut self.write_buf)?;
+        self.conn.send_goaway(self.conn.last_remote_stream_id, error_code, debug_data, &mut self.write_buf)?;
         self.flush().await
     }
     /// Reads and processes incoming frames until the next high-level [`TokioH2Event`] is ready, or returns `Ok(None)` on clean EOF.
@@ -363,9 +373,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
             if !self.preface_done {
                 let avail = &self.read_buf[self.read_pos..];
                 if avail.len() >= CLIENT_PREFACE.len() {
-                    let used = self.conn.feed_preface(avail)?;
-                    self.read_pos += used;
-                    self.preface_done = true;
+                    (self.read_pos, self.preface_done) = (self.read_pos + self.conn.feed_preface(avail)?, true);
                     self.compact_read_buf();
                     continue;
                 }
@@ -415,11 +423,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     }
     fn compact_read_buf(&mut self) {
         if self.read_pos >= self.read_buf.len() {
-            self.read_buf.clear();
-            self.read_pos = 0;
+            (self.read_pos, _) = (0, self.read_buf.clear());
         } else if self.read_pos >= 4096 {
-            self.read_buf.drain(..self.read_pos);
-            self.read_pos = 0;
+            (self.read_pos, _) = (0, self.read_buf.drain(..self.read_pos));
         }
     }
     fn convert_event(&self, ev: H2Event<'_>) -> Option<TokioH2Event> {

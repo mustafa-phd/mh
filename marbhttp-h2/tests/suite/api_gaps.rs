@@ -34,6 +34,9 @@ fn unknown_error_code_setting_id_h2framing_and_error_sources() {
 
     let fe: FeedError = super::common::srv().feed_frame_into(&[], &mut Vec::new()).unwrap_err();
     assert_eq!((format!("{fe}"), fe.source().map(ToString::to_string)), (format!("{}", H2Error::Incomplete), Some(format!("{}", H2Error::Incomplete))));
+
+    let bfe: marbhttp_h2::BatchFeedError = super::common::srv().feed_frames_batch_progress(&[0, 0, 0, 4, 0, 0, 0, 0, 1], |_, _| Ok(())).unwrap_err();
+    assert_eq!((format!("{bfe}"), bfe.source().map(ToString::to_string)), (format!("{}", bfe.error), Some(format!("{}", bfe.error))));
 }
 
 #[test]

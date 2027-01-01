@@ -1,7 +1,7 @@
 //! RFC 7541 HPACK encoder with O(1) seeded dynamic-table indexing, prefix/tail block caching, and single-pass Huffman compression.
 
 use super::{
-    check_or_insert_recent, eq_bounded, eq_bounded_diff, eq_bytes_eqlen, find_static, mix_val_hash, next_seed64, pack_exact_fp, static_name_at, static_name_hash,
+    check_or_insert_recent, eq_bounded, eq_bounded_diff, eq_bytes_eqlen, fast_tail_hash, find_static, mix_val_hash, next_seed64, pack_exact_fp, static_name_at, static_name_hash,
     table::{probe_find, DynIndex, DynamicTable},
     TailCacheEntry, CACHE_RECENT_LEN, CACHE_SETS, CACHE_SLOTS, CACHE_WAYS, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_LEN,
 };
@@ -9,9 +9,8 @@ use crate::{error::H2Error, outbound::OutboundHeaders};
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
     _swar::hash_bytes_wy,
-    binary_http::{
-        as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, encode_string_prefixed, encode_string_prefixed_vec, eq_bytes_swar, is_sensitive_header, should_skip_head_entry, IndexingMode, Lru4SectionArena, StageBufN,
-    },
+    binary_http::{as_dyn_sink, copy_lower_ascii_swar, copy_short_inline, encode_string_prefixed, eq_bytes_swar, is_sensitive_header, should_skip_head_entry, IndexingMode, Lru4SectionArena, StageBufN},
+    huffman::huffman_encode_into_slice,
     impl_default, prefixed_int, trim_ows, ByteSink, KnownHeader, SinkOverflow, SliceSink,
 };
 const ENC_SEC_HDR_MAX: usize = 64;
@@ -34,28 +33,43 @@ fn push_slot_wire_fast(ec: &EncCache, sec: &EncSecSlot, len: usize, out: &mut Ve
     out.extend_from_slice(&ec.slot_wire(sec)[..len]);
 }
 const ENC_TAIL_CACHE_SLOTS: usize = 256;
-const ENC_TAIL_VAL_MAX: usize = 60;
-const ENC_TAIL_WIRE_MAX: usize = 64;
+const ENC_TAIL_VAL_MAX: usize = 28;
+const ENC_TAIL_WIRE_MAX: usize = 32;
 type EncTailValEntry = TailCacheEntry<ENC_TAIL_VAL_MAX, ENC_TAIL_WIRE_MAX>;
-#[inline(never)]
-fn encode_str_hpack_vec_cached(tail_vals: &mut Option<Box<[EncTailValEntry]>>, input: &[u8], use_huffman: bool, h64: u64, out: &mut Vec<u8>) {
-    let can_cache = input.len() <= ENC_TAIL_VAL_MAX;
-    let tag = ((2 | u8::from(use_huffman)) as u16) | ((input.len() as u16) << 8);
-    let h = if h64 != 0 { h64 } else { hash_bytes_wy::<false>(input, 1) };
-    let idx0 = ((h >> 32) as usize) & (ENC_TAIL_CACHE_SLOTS - 1);
-    if can_cache
-        && let Some(tbl) = tail_vals.as_deref()
-        && let Some(wire) = EncTailValEntry::lookup::<ENC_TAIL_CACHE_SLOTS>(tbl, idx0, tag, input)
-    {
-        out.extend_from_slice(wire);
-        return;
+#[inline]
+fn encode_str_hpack_fast<S: ByteSink + ?Sized>(input: &[u8], use_huffman: bool, out: &mut S) -> Result<(), SinkOverflow> {
+    let len = input.len();
+    if len > 126 {
+        return encode_string_prefixed(input, 7, 0x80, 0x00, use_huffman, out);
     }
-    let wstart = out.len();
-    encode_string_prefixed_vec(input, 7, 0x80, 0x00, use_huffman, out);
-    let wlen = out.len() - wstart;
-    if can_cache && wlen <= ENC_TAIL_WIRE_MAX {
+    let mut stack = [0u8; 128];
+    if use_huffman
+        && len > 1
+        && let Some(hl) = huffman_encode_into_slice(input, &mut stack[1..len])
+    {
+        stack[0] = 0x80 | (hl as u8);
+        return out.try_extend_from_slice(&stack[..1 + hl]);
+    }
+    (stack[0], _) = (len as u8, stack[1..1 + len].copy_from_slice(input));
+    out.try_extend_from_slice(&stack[..1 + len])
+}
+#[cold]
+#[inline(never)]
+fn encode_str_hpack_vec_miss(tail_vals: &mut Option<Box<[EncTailValEntry]>>, input: &[u8], use_huffman: bool, idx0: usize, tag: u16, out: &mut Vec<u8>) {
+    let (wstart, _) = (out.len(), encode_str_hpack_fast(input, use_huffman, out));
+    if input.len() <= ENC_TAIL_VAL_MAX && out.len() - wstart <= ENC_TAIL_WIRE_MAX {
         EncTailValEntry::insert::<ENC_TAIL_CACHE_SLOTS>(tail_vals, idx0, tag, input, &out[wstart..]);
     }
+}
+#[inline(never)]
+fn encode_str_hpack_vec_cached(tail_vals: &mut Option<Box<[EncTailValEntry]>>, input: &[u8], use_huffman: bool, h64: u64, out: &mut Vec<u8>) {
+    let (tag, idx0) = (((2 | u8::from(use_huffman)) as u16) | ((input.len() as u16) << 8), ((h64 >> 32) as usize) & (ENC_TAIL_CACHE_SLOTS - 1));
+    if input.len() <= ENC_TAIL_VAL_MAX
+        && let Some(wire) = tail_vals.as_deref().and_then(|tbl| EncTailValEntry::lookup::<ENC_TAIL_CACHE_SLOTS>(tbl, idx0, tag, input))
+    {
+        return out.extend_from_slice(wire);
+    }
+    encode_str_hpack_vec_miss(tail_vals, input, use_huffman, idx0, tag, out);
 }
 #[inline(always)]
 const fn tail_val_bloom(he: u64) -> u64 {
@@ -100,11 +114,7 @@ fn first_ascii_upper(s: &[u8]) -> Option<usize> {
 }
 #[inline(always)]
 fn first_custom_upper(name: &[u8], known: Option<KnownHeader>, all_lower: bool) -> Option<usize> {
-    if known.is_none() && !all_lower {
-        first_ascii_upper(name)
-    } else {
-        None
-    }
+    (known.is_none() && !all_lower).then(|| first_ascii_upper(name)).flatten()
 }
 #[inline(always)]
 fn for_each_outbound_header<'a, E>(headers: OutboundHeaders<'a>, mut f: impl FnMut(&'a [u8], &'a [u8], IndexingMode, Option<usize>) -> Result<(), E>) -> Result<(), E> {
@@ -164,10 +174,7 @@ struct EncSecSlot {
     aux_off: u16,
     entry_len: u8,
 }
-const _: () = {
-    assert!(core::mem::offset_of!(EncSecSlot, nl_vl_12) + 24 <= 64);
-    assert!(core::mem::size_of::<EncSecSlot>() <= 128);
-};
+const _: () = assert!(core::mem::offset_of!(EncSecSlot, nl_vl_12) + 24 <= 64 && core::mem::size_of::<EncSecSlot>() <= 128);
 
 impl EncSecSlot {
     const EMPTY: Self = Self {
@@ -323,12 +330,10 @@ impl<'a> TxPendingLog<'a> {
             self.cleared_real = true;
         }
         while self.virt_size > target && self.live_start < self.entries.len() {
-            self.virt_size = self.virt_size.saturating_sub(self.entries[self.live_start].entry_size);
-            self.live_start += 1;
+            (self.virt_size, self.live_start) = (self.virt_size.saturating_sub(self.entries[self.live_start].entry_size), self.live_start + 1);
         }
-        self.name_bloom |= tx_name_bit(self.hash_seed, p.name_bytes(&self.owned_names));
+        (self.name_bloom, self.virt_size) = (self.name_bloom | tx_name_bit(self.hash_seed, p.name_bytes(&self.owned_names)), self.virt_size + p.entry_size);
         self.entries.push(p);
-        self.virt_size += p.entry_size;
     }
 }
 type DynValBloom = [u64; 32];
@@ -422,9 +427,7 @@ impl HpackEncoder {
     #[inline]
     pub fn set_use_huffman(&mut self, use_huffman: bool) {
         if self.use_huffman != use_huffman {
-            self.use_huffman = use_huffman;
-            self.last_enc_sig = 0;
-            self.dyn_gen = self.dyn_gen.wrapping_add(1);
+            (self.use_huffman, self.last_enc_sig, self.dyn_gen) = (use_huffman, 0, self.dyn_gen.wrapping_add(1));
             if let Some(c) = self.enc_cache.as_deref_mut() {
                 c.clear(true);
             }
@@ -577,14 +580,16 @@ impl HpackEncoder {
         }
         let wire_off = (ec.arena.buf.len() - buf_off) as u16;
         ec.arena.buf.extend_from_slice(wire);
-        let buf_len = (ec.arena.buf.len() - buf_off) as u16;
-        let tail_nh = if (tail_hflags & EHF_DYN_NON_INS) == 0 || hash_seed == 0 {
-            0
-        } else if (tail_hflags & EHF_PATH_NON_INS) != 0 {
-            static_name_hash(hash_seed, 4)
-        } else {
-            hash_bytes_wy::<false>(headers[n - 1].0, hash_seed)
-        };
+        let (buf_len, tail_nh) = (
+            (ec.arena.buf.len() - buf_off) as u16,
+            if (tail_hflags & EHF_DYN_NON_INS) == 0 || hash_seed == 0 {
+                0
+            } else if (tail_hflags & EHF_PATH_NON_INS) != 0 {
+                static_name_hash(hash_seed, 4)
+            } else {
+                hash_bytes_wy::<false>(headers[n - 1].0, hash_seed)
+            },
+        );
         let tail_mask = if (flags & 2) != 0 && tail_nh != 0 { self.dyn_val_bloom.as_deref().map_or(0, |b| b[(tail_nh as usize) & 31]) } else { 0 };
         ec.arena.slots[victim] = EncSecSlot {
             dyn_gen,
@@ -753,10 +758,10 @@ impl HpackEncoder {
         };
         prefixed_int::encode_into(name_idx as u64, pb, pm, out)?;
         if name_idx == 0 {
-            encode_string_prefixed(name, 7, 0x80, 0x00, self.use_huffman, out)?;
+            encode_str_hpack_fast(name, self.use_huffman, out)?;
         }
         let val_pos = if hflags != 0 { out.len() } else { 0 };
-        encode_string_prefixed(value, 7, 0x80, 0x00, self.use_huffman, out)?;
+        encode_str_hpack_fast(value, self.use_huffman, out)?;
         Ok((false, ins, miss_fp, val_pos, hflags))
     }
     #[inline]
@@ -919,8 +924,8 @@ impl HpackEncoder {
             }
             return;
         };
-        let vb = tail_val_bloom(h_exact as u64);
         if static_idx == 4 || static_idx == 0 {
+            let vb = tail_val_bloom(fast_tail_hash(value, 0));
             let bucket = if static_idx == 4 {
                 self.has_dyn_path = true;
                 static_name_hash(self.hash_seed, 4) as usize & 31
@@ -999,22 +1004,25 @@ impl HpackEncoder {
             if is_path && (lv == b"/" || eq_bytes_swar(lv, b"/index.html")) {
                 indexed = Some(if lv.len() == 1 { 4 } else { 5 });
             } else {
-                let nh = if nh != 0 {
-                    nh
-                } else if is_path {
-                    static_name_hash(self.hash_seed, 4)
-                } else {
-                    hash_bytes_wy::<false>(lk, self.hash_seed)
-                };
-                let he64 = mix_val_hash(nh, lv);
-                let (fp, b) = (pack_exact_fp(he64, lk.len(), lv.len()), tail_val_bloom(he64));
-                if (val_mask & b) == b
-                    && let Some(didx) = self.find_dyn_entry(&self.exact_slots.slots, he64 as usize, fp, (if is_path { 4 } else { 0 }, lk, Some(lv)))
-                {
-                    indexed = Some(didx);
+                let fh = fast_tail_hash(lv, 0);
+                let b = tail_val_bloom(fh);
+                let (mut fp, mut hit) = (((fh >> 32) as u32) ^ ((lv.len() as u32) << 16), None);
+                if (val_mask & b) == b {
+                    let nh = if nh != 0 {
+                        nh
+                    } else if is_path {
+                        static_name_hash(self.hash_seed, 4)
+                    } else {
+                        hash_bytes_wy::<false>(lk, self.hash_seed)
+                    };
+                    let he64 = mix_val_hash(nh, lv);
+                    fp = pack_exact_fp(he64, lk.len(), lv.len());
+                    hit = self.find_dyn_entry(&self.exact_slots.slots, he64 as usize, fp, (if is_path { 4 } else { 0 }, lk, Some(lv)));
+                }
+                if hit.is_some() {
+                    indexed = hit;
                 } else if fp != self.last_miss_fp[usize::from(is_path)] {
-                    self.last_miss_fp[usize::from(is_path)] = fp;
-                    emit_val_hash = Some(he64);
+                    (self.last_miss_fp[usize::from(is_path)], emit_val_hash) = (fp, Some(fh));
                 }
             }
         }
@@ -1060,21 +1068,18 @@ impl HpackEncoder {
                 match Self::enc_sec_check(ec, sec, headers, want_meta, *dyn_gen) {
                     EncHit::Exact => push_slot_wire_fast(ec, sec, sec.wire_len as usize, out),
                     EncHit::VariedTailVal => {
-                        let (lk, lv) = headers[n - 1];
-                        if flags <= 1 || (sec.tail_hflags & EHF_STATIC_NON_INS) != 0 {
+                        let (_, lv) = headers[n - 1];
+                        let fh = fast_tail_hash(lv, 0);
+                        let fast_ok = flags <= 1
+                            || (sec.tail_hflags & EHF_STATIC_NON_INS) != 0
+                            || ((sec.tail_hflags & (EHF_DYN_NON_INS | EHF_PATH_NON_INS)) == EHF_DYN_NON_INS && {
+                                let (b, fp) = (tail_val_bloom(fh), ((fh >> 32) as u32) ^ ((lv.len() as u32) << 16));
+                                ((sec.tail_dyn_val_mask & b) != b && fp != last_miss_fp[0]).then(|| last_miss_fp[0] = fp).is_some()
+                            });
+                        if fast_ok {
                             push_slot_wire_fast(ec, sec, sec.tail_val_start as usize, out);
-                            encode_str_hpack_vec_cached(tail_vals, lv, *use_huffman, 0, out);
+                            encode_str_hpack_vec_cached(tail_vals, lv, *use_huffman, fh, out);
                             return;
-                        }
-                        if (sec.tail_hflags & (EHF_DYN_NON_INS | EHF_PATH_NON_INS)) == EHF_DYN_NON_INS && sec.tail_name_hash != 0 {
-                            let he64 = mix_val_hash(sec.tail_name_hash, lv);
-                            let (b, fp) = (tail_val_bloom(he64), pack_exact_fp(he64, lk.len(), lv.len()));
-                            if (sec.tail_dyn_val_mask & b) != b && fp != last_miss_fp[0] {
-                                last_miss_fp[0] = fp;
-                                push_slot_wire_fast(ec, sec, sec.tail_val_start as usize, out);
-                                encode_str_hpack_vec_cached(tail_vals, lv, *use_huffman, he64, out);
-                                return;
-                            }
                         }
                         self.encode_into_varied_tail(mru_idx, headers, true, out);
                     }
@@ -1134,9 +1139,7 @@ impl HpackEncoder {
     }
     #[inline(never)]
     fn encode_outbound_into_sink(&mut self, headers: OutboundHeaders<'_>, out: &mut dyn ByteSink) -> Result<(usize, bool), SinkOverflow> {
-        let start = out.len();
-        let mut staged = HpackStageBuf::new(0);
-        let seed = self.seed();
+        let (start, mut staged, seed) = (out.len(), HpackStageBuf::new(0), self.seed());
         let (allow_insert, mut log, mut heap, mut all_indexed) = (self.dynamic.max_size() > 0, TxPendingLog::new(self.dynamic.size(), seed), Vec::new(), true);
         let res = self.peek_pending_size_updates_into(&mut staged).and_then(|()| {
             for_each_outbound_header(headers, |name, value, mode, first_up| -> Result<(), SinkOverflow> {
