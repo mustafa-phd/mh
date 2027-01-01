@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use bench::httpbin_mh::handlers::{self, DispatchAction};
 use bench::httpbin_mh::mt19937::Mt19937;
 use bench::httpbin_mh::parity::{
-    accepts_any_type, caller_may_not_set, contains_header_ctl, content_type_refusal, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, request_cookie_host, servable_status, set_cookie_error,
+    accepts_any_type, caller_may_not_set, contains_header_ctl, content_type_refusal, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, parse_integer, parse_seconds, request_cookie_host, servable_status,
+    set_cookie_error, unsafe_redirect_target,
 };
 use bench::httpbin_mh::{serve_listener, ConnState, ConnStatePool};
 use bench::{parse_json_value, JVal};
@@ -874,14 +875,42 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             }
         }
         "drip" => {
-            assert!(matches!(resp.status, 200 | 201 | 400 | 404 | 500), "{ctx}: unexpected drip status {}", resp.status);
-            if matches!(resp.status, 200 | 201 | 404) && resp.hdr("server-timing").is_some() {
+            let query = row.path.split_once('?').map_or("", |(_, q)| q);
+            let pairs = decode_query_pairs(query);
+            let param = |k: &str| pairs.iter().find(|(pk, _)| pk.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+            let dur_ok = param("duration").is_none_or(|s| s.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0));
+            let nb = match param("numbytes") {
+                Some(s) => s.parse::<i64>().ok(),
+                None => Some(10),
+            };
+            let code = match param("code") {
+                Some(s) => s.parse::<u16>().ok().filter(|c| (100..=599).contains(c)),
+                None => Some(200),
+            };
+            let expected_status = if !dur_ok || nb.is_none() {
+                500
+            } else if nb.unwrap_or(0) <= 0 {
+                400
+            } else {
+                code.unwrap_or(500)
+            };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact drip status {expected_status}, got {}", resp.status);
+            if expected_status != 400 && expected_status != 500 {
+                let want_len = (nb.unwrap_or(0) as usize).min(10 * 1024 * 1024);
+                assert!(resp.hdr("server-timing").is_some(), "{ctx}: missing drip Server-Timing");
+                assert_eq!(resp.body.len(), want_len, "{ctx}: drip body length mismatch");
                 assert!(resp.body.iter().all(|&b| b == b'*'), "{ctx}: drip body must be all '*'");
             }
         }
         "delay" => {
-            assert!(matches!(resp.status, 200 | 400), "{ctx}: unexpected delay status {}", resp.status);
-            if resp.status == 200 {
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let raw_seg = path_only.strip_prefix("/delay/").unwrap_or("");
+            let expected_status = match parse_seconds(raw_seg) {
+                Ok(v) if v >= 0.0 => 200,
+                _ => 400,
+            };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact delay status {expected_status}, got {}", resp.status);
+            if expected_status == 200 {
                 assert!(resp.hdr("server-timing").is_some(), "{ctx}: missing Server-Timing");
                 let j = parse_json_value(&resp.text()).unwrap_or_else(|e| panic!("{ctx}: invalid delay JSON: {e}"));
                 assert_json_keys(&j, &["args", "headers", "origin", "url"], &ctx);
@@ -926,14 +955,39 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 assert!(resp.hdr("allow").is_some(), "{ctx}: 405 missing Allow");
                 return;
             }
-            assert!(matches!(resp.status, 302 | 500), "{ctx}: unexpected redirect status {}", resp.status);
-            if resp.status == 302 {
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let n = path_only.rsplit('/').next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let expected_status = if n == 0 { 500 } else { 302 };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact redirect status {expected_status}, got {}", resp.status);
+            if expected_status == 302 {
                 assert!(resp.hdr("location").is_some(), "{ctx}: missing Location");
             }
         }
         "redirect-to" => {
-            assert!(matches!(resp.status, 300..=399 | 400 | 403), "{ctx}: unexpected redirect-to status {}", resp.status);
-            if (300..=399).contains(&resp.status) {
+            let query = row.path.split_once('?').map_or("", |(_, q)| q);
+            let mut pairs = decode_query_pairs(query);
+            if !body_bytes.is_empty()
+                && let Ok(body_str) = std::str::from_utf8(body_bytes)
+            {
+                pairs.extend(decode_query_pairs(body_str));
+            }
+            let url = pairs.iter().find(|(k, _)| k == "url").map(|(_, v)| v.as_str()).unwrap_or("");
+            let status_arg = pairs.iter().find(|(k, _)| k == "status_code").map(|(_, v)| v.as_str()).unwrap_or("");
+            let expected_status = if url.is_empty() {
+                400
+            } else if unsafe_redirect_target(url).is_some() {
+                403
+            } else if status_arg.is_empty() {
+                302
+            } else {
+                match parse_integer(status_arg) {
+                    Ok(code) if (300..400).contains(&code) => code as u16,
+                    Ok(_) => 302,
+                    Err(_) => 400,
+                }
+            };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact redirect-to status {expected_status}, got {}", resp.status);
+            if (300..400).contains(&expected_status) {
                 assert!(resp.hdr("location").is_some(), "{ctx}: missing Location");
             }
         }
@@ -1045,13 +1099,39 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             }
         }
         "status" => {
-            assert!((100..=999).contains(&resp.status), "{ctx}: invalid status {}", resp.status);
             let path_only = row.path.split('?').next().unwrap_or(&row.path);
-            if let Some(code_seg) = path_only.strip_prefix("/status/").and_then(|s| s.split('/').next())
-                && let Ok(expected_code) = code_seg.parse::<u16>()
-                && (100..=999).contains(&expected_code)
+            let rest = path_only.strip_prefix("/status/").unwrap_or("");
+            if rest.contains('/') {
+                assert_eq!(resp.status, 404, "{ctx}: extra path segment under /status/ should 404");
+            } else if rest.contains(',') {
+                let mut valid_codes = Vec::new();
+                let mut all_valid = true;
+                for part in rest.split(',') {
+                    let (c_str, w_ok) = match part.split_once(':') {
+                        Some((c, w_str)) => (c, w_str.parse::<f64>().ok().is_some_and(|v| v.is_finite() && v >= 0.0)),
+                        None => (part, true),
+                    };
+                    if let Ok(code) = c_str.parse::<u16>()
+                        && code <= 999
+                        && w_ok
+                    {
+                        valid_codes.push(code);
+                    } else {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                if all_valid && !valid_codes.is_empty() {
+                    assert!(valid_codes.contains(&resp.status), "{ctx}: expected one of {valid_codes:?}, got {}", resp.status);
+                } else {
+                    assert_eq!(resp.status, 400, "{ctx}: invalid comma status list /status/{rest} should 400");
+                }
+            } else if let Ok(expected_code) = rest.parse::<u16>()
+                && expected_code <= 999
             {
                 assert_eq!(resp.status, expected_code, "{ctx}: expected exact status {expected_code}");
+            } else {
+                assert_eq!(resp.status, 400, "{ctx}: invalid single /status/{rest} should 400 (matches upstream httpbin)");
             }
         }
         "formats" => {
@@ -1148,6 +1228,13 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             }
         }
         "head" => {
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            let expected_status = match path_only {
+                "/post" => 405,
+                "/status/404" => 404,
+                _ => 200,
+            };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact HEAD status {expected_status}, got {}", resp.status);
             assert!(resp.body.is_empty(), "{ctx}: HEAD response must have empty body");
         }
         "options" => {
@@ -1177,8 +1264,18 @@ fn verify_corpus_file(srv: &TestServer, rel: &str, expected_count: usize) {
         *families.entry(row.family.clone()).or_insert(0) += 1;
 
         if is_inf_delay_path(&row.path) {
-            // Verify clamped 10s DelayedRespond in-memory without sleeping 10 seconds in CI.
+            // Exercise the live TCP server with a bounded 100ms timeout to verify it holds the delayed
+            // connection open without crashing or responding prematurely, and also verify the exact
+            // clamped 10s DelayedRespond metadata in-memory.
             let raw_req = format!("{} {} HTTP/1.1\r\nHost: httpbin.test\r\nConnection: close\r\n\r\n", row.method, row.path);
+            let mut tcp = TcpStream::connect(srv.addr).expect("connect inf delay");
+            tcp.set_read_timeout(Some(Duration::from_millis(100))).expect("set timeout");
+            tcp.write_all(raw_req.as_bytes()).expect("write inf delay");
+            let mut probe = [0u8; 64];
+            let err = tcp.read(&mut probe).expect_err("inf delay must not respond within 100ms over TCP");
+            assert!(matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut), "row {} unexpected TCP error: {err:?}", row.id);
+            drop(tcp);
+
             state.read_buf[..raw_req.len()].copy_from_slice(raw_req.as_bytes());
             let outcome = match parse_request_secure(&state.read_buf[..raw_req.len()], &mut state.req, &sec_cfg) {
                 Ok(SecureStatus::Complete(o)) => o,
@@ -1260,4 +1357,25 @@ fn httpbin_mh_505_corpus_and_505_holdout_differential_parity() {
         let b = srv.request(method, path, &[("Host", "httpbin.test")], b"");
         assert_eq!((a.status, a.body), (b.status, b.body), "non-deterministic response for {method} {path}");
     }
+}
+
+#[test]
+fn httpbin_mh_judge_py_differential_when_available() {
+    use std::process::{Command, Stdio};
+    let judge_py = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rattle-benchmark/tools/judge.py");
+    assert!(judge_py.is_file(), "expected judge.py at {}", judge_py.display());
+    let require_judge = std::env::var_os("MH_REQUIRE_JUDGE_PY").is_some_and(|v| v == "1");
+    let has_py_httpbin = Command::new("python3").args(["-B", "-c", "import httpbin, werkzeug, requests"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    if !has_py_httpbin {
+        assert!(!require_judge, "MH_REQUIRE_JUDGE_PY=1 set but python3 httpbin/werkzeug/requests are not installed");
+        return;
+    }
+    let srv = TestServer::start();
+    let target = format!("http://{}", srv.addr);
+    let out = Command::new("python3")
+        .args(["-B", judge_py.to_str().expect("utf8 judge path"), "--target", &target, "--corpus", "rattle-benchmark/corpus.jsonl"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("execute judge.py");
+    assert!(out.status.success(), "judge.py differential failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }

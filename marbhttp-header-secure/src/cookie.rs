@@ -282,7 +282,7 @@ fn bad_av_no_semi16(c: &[u8; 16]) -> [u8; 16] {
 fn is_valid_av_no_semi(val: &[u8]) -> bool {
     !val.is_empty() && scan_all_16_8_1(val, bad_av_no_semi16, swar_bad_av8, |b| (0x20..=0x7e).contains(&b) && b != b';')
 }
-#[inline(always)]
+#[inline]
 fn parse_max_age(val: &[u8]) -> Result<i64, CookieError> {
     let (neg, digits) = val.strip_prefix(b"-").map_or((false, val), |d| (true, d));
     ensure!(!digits.is_empty(), CookieError::InvalidAttribute);
@@ -348,8 +348,8 @@ impl<'a> SetCookie<'a> {
         ensure!(!self.partitioned || self.secure, CookieError::PartitionedWithoutSecure);
         Ok(())
     }
-    #[inline]
-    fn write_attrs<S: ByteSink + ?Sized>(&self, ma_slice: &[u8], s: &mut S) -> Result<(), SinkOverflow> {
+    #[inline(never)]
+    fn write_attrs(&self, ma_slice: &[u8], s: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
         s.try_extend_from_slice(self.name)?;
         s.try_push(b'=')?;
         s.try_extend_from_slice(self.value)?;

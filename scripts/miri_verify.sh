@@ -202,6 +202,8 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header/simd_parity_quick" --no-default-features -p marbhttp-header --test integration -- \
         simd_parity::simd_tier_parity_uri_and_range_boundaries \
         simd_parity::underscore_headers_strict_rejected_and_lenient_accepted_all_positions
+    run_miri "marbhttp-header/simd_tier_override_quick" --no-default-features --features simd-tier-override -p marbhttp-header --test integration -- \
+        simd_parity::simd_tier_parity_uri_and_range_boundaries
     run_miri "marbhttp-header/std_quick" -p marbhttp-header --test integration -- content_and_preconditions::precondition_caching::http_date_system_time_roundtrips
     run_miri "marbhttp-header-secure/consistency" --no-default-features -p marbhttp-header-secure --test integration -- suite::consistency
     run_miri "marbhttp-header-secure/competitor_parity_quick" --no-default-features -p marbhttp-header-secure --test integration -- \
@@ -413,6 +415,17 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         conformance_and_parity::qpack_two_hit_admission_prevents_rotating_header_thrashing \
         conformance_and_parity::masque_rfc9484_address_request_zero_and_route_overlap_and_dot_segments \
         conformance_and_parity::generic_rfc9297_capsule_vs_webtransport_capsule_separation
+    # Pure-Rust sans-IO quinn-proto adapter tests (no ring/BoringSSL FFI or OS sockets).
+    # Note: `quinn-proto-ring`, `quinn` (rustls-ring + tokio UDP sockets), and `tokio-quiche`
+    # (BoringSSL C/asm FFI) cannot execute under Miri due to foreign crypto/socket syscalls;
+    # they are verified via native cargo test + clippy gates in pre-push and run_security_verify.sh.
+    run_miri "marbhttp-h3/quinn_proto_quick" -p marbhttp-h3 --features quinn-proto --test integration -- \
+        transport::quinn_proto_integration::p1_0f139efa_quinn_proto_set_stream_priority_maps_urgency \
+        transport::quinn_proto_integration::wave99_quinn_proto_gso_and_gro_helpers
+    # Pure in-memory bench/tests/* targets (socket-bound httpbin_mh_smoke/httpbin_mh_parity are excluded under Miri isolation).
+    run_miri "bench/rattle_differential_quick" -p bench --test rattle_differential -- \
+        rattle_models_all_crates_loaded_from_source \
+        diff_anti_smuggling_vs_marbhttp_header
 fi
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
@@ -421,6 +434,9 @@ if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header/no_std" --no-default-features -p marbhttp-header --lib --tests -- \
         --skip fused_simd_large_head_over_256kib_regression \
         --skip simd_length_sweep_byte_pairs_and_tier_parity
+    run_miri "marbhttp-header/simd_tier_override" --no-default-features --features simd-tier-override -p marbhttp-header --test integration -- \
+        simd_parity::simd_tier_parity_uri_and_range_boundaries \
+        simd_parity::underscore_headers_strict_rejected_and_lenient_accepted_all_positions
     run_miri "marbhttp-header/alloc" --no-default-features --features alloc -p marbhttp-header --lib --tests -- \
         --skip fused_simd_large_head_over_256kib_regression \
         --skip simd_length_sweep_byte_pairs_and_tier_parity
@@ -442,6 +458,11 @@ if [ "$MODE" = "full" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-h3" --no-default-features -p marbhttp-h3 --lib --tests
     run_miri "marbhttp-h3/alloc" --no-default-features --features alloc -p marbhttp-h3 --lib --tests
     run_miri "marbhttp-h3/std" -p marbhttp-h3 --lib --tests
+    # Pure-Rust sans-IO quinn-proto adapter tests (`quinn-proto-ring`, `quinn`, `tokio-quiche` excluded due to C/asm FFI & OS sockets).
+    run_miri "marbhttp-h3/quinn_proto" -p marbhttp-h3 --features quinn-proto --test integration -- \
+        transport::quinn_proto_integration::
+    # Pure in-memory bench/tests/* differential target (socket-bound httpbin_mh_* integration tests excluded under Miri).
+    run_miri "bench/rattle_differential" -p bench --test rattle_differential
 fi
 
 if [ "$MODE" = "check-targets" ]; then

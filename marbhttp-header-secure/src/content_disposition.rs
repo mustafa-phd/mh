@@ -485,20 +485,12 @@ impl<'a> ContentDisposition<'a> {
         String::from_utf8(out).map_err(|_| DispositionError::InvalidUtf8)
     }
 }
-static ATTR_CHAR_MASK: crate::Aligned64<[u8; 256]> = crate::Aligned64({
-    let (mut t, mut i) = ([0u8; 256], 0usize);
-    while i < 256 {
-        t[i] = is_attr_char(i as u8) as u8;
-        i += 1;
-    }
-    t
-});
 #[inline(never)]
 fn write_ext_value_inner(charset: &[u8], language: Option<&[u8]>, raw_value: &[u8], out: &mut dyn ByteSink) -> Result<(), DispositionError> {
     let lang = language.unwrap_or(b"");
     validate_ext_header(charset, lang)?;
     crate::sink::write_slices::<64>(out, &[charset, b"'", lang, b"'"])?;
-    crate::sink::write_percent_encoded_from::<true, _, _>(raw_value, 0, out, &ATTR_CHAR_MASK, 1, DispositionError::ControlChar)
+    crate::sink::write_percent_encoded_from::<true, _>(raw_value, 0, out, &crate::uri::ENCODE_SAFE_MASK, crate::uri::ENCODE_SAFE_ATTR_CHAR, DispositionError::ControlChar)
 }
 #[doc = "Transactionally encodes an RFC 8187 extended parameter value (`charset'language'value-chars`) into `out`, rejecting CR/LF/NUL/CTL bytes (`< 0x20` or `0x7F`)."]
 #[inline]

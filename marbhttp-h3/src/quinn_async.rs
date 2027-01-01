@@ -437,6 +437,27 @@ impl QuinnH3Capsule {
     }
 }
 
+async fn wt_write_arc(shared: &QuinnH3Shared, session_id: u64, send: &AsyncMutex<quinn::SendStream>, data: &[u8], wait_fc: bool, on_write_err: impl FnOnce()) -> Result<(), QuinnH3Error> {
+    let mut guard = send.lock().await;
+    let res = if wait_fc { write_wt_stream(shared, session_id, &mut guard, data).await } else { try_write_wt_stream(shared, session_id, &mut guard, data).await };
+    drop(guard);
+    if let Err(err) = res {
+        if matches!(err, QuinnH3Error::Write(_)) {
+            on_write_err();
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+async fn wt_read_arc(shared: &QuinnH3Shared, session_id: u64, buf: &mut CursorBuf, recv: &AsyncMutex<quinn::RecvStream>, dst: &mut [u8], on_done: impl FnOnce()) -> Result<Option<usize>, QuinnH3Error> {
+    let mut guard = recv.lock().await;
+    let res = read_wt_stream(shared, session_id, buf, &mut guard, dst).await;
+    drop(guard);
+    if !matches!(res, Ok(Some(_))) {
+        on_done();
+    }
+    res
+}
 /// Incoming peer-initiated WebTransport unidirectional stream associated with a validated session.
 pub struct QuinnH3WebTransportUniStream {
     shared: Arc<QuinnH3Shared>,
@@ -470,10 +491,10 @@ impl QuinnH3WebTransportUniStream {
     }
     /// Reads payload bytes from this WebTransport unidirectional stream, enforcing session flow control.
     pub async fn read(&mut self, dst: &mut [u8]) -> Result<Option<usize>, QuinnH3Error> {
-        let mut recv = self.recv.lock().await;
-        let res = read_wt_stream(&self.shared, self.session_id, &mut self.buf, &mut recv, dst).await;
-        drop(recv);
-        if !matches!(res, Ok(Some(_))) {
+        let (shared, sid, recv) = (Arc::clone(&self.shared), self.session_id, Arc::clone(&self.recv));
+        let mut done = false;
+        let res = wt_read_arc(&shared, sid, &mut self.buf, &recv, dst, || done = true).await;
+        if done {
             self.release_state();
         }
         res
@@ -514,29 +535,13 @@ impl QuinnH3WebTransportUniSendStream {
     }
     /// Writes payload bytes to this WebTransport unidirectional stream, waiting asynchronously if peer session flow-control credits are temporarily exhausted.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), QuinnH3Error> {
-        let mut send = self.send.lock().await;
-        let res = write_wt_stream(&self.shared, self.session_id, &mut send, data).await;
-        drop(send);
-        if let Err(err) = res {
-            if matches!(err, QuinnH3Error::Write(_)) {
-                self.release_state();
-            }
-            return Err(err);
-        }
-        Ok(())
+        let (shared, sid, send) = (Arc::clone(&self.shared), self.session_id, Arc::clone(&self.send));
+        wt_write_arc(&shared, sid, &send, data, true, || self.release_state()).await
     }
     /// Writes payload bytes to this WebTransport unidirectional stream without waiting, returning `H3Error::BodyTooLarge` immediately if peer session credits are insufficient.
     pub async fn try_write(&mut self, data: &[u8]) -> Result<(), QuinnH3Error> {
-        let mut send = self.send.lock().await;
-        let res = try_write_wt_stream(&self.shared, self.session_id, &mut send, data).await;
-        drop(send);
-        if let Err(err) = res {
-            if matches!(err, QuinnH3Error::Write(_)) {
-                self.release_state();
-            }
-            return Err(err);
-        }
-        Ok(())
+        let (shared, sid, send) = (Arc::clone(&self.shared), self.session_id, Arc::clone(&self.send));
+        wt_write_arc(&shared, sid, &send, data, false, || self.release_state()).await
     }
     quinn_fwd! {
         @mut
@@ -583,29 +588,13 @@ impl QuinnH3WebTransportBidiSendStream {
     }
     /// Writes payload bytes to the send half, waiting asynchronously if peer session flow-control credits are temporarily exhausted.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), QuinnH3Error> {
-        let mut send = self.send.lock().await;
-        let res = write_wt_stream(&self.shared, self.session_id, &mut send, data).await;
-        drop(send);
-        if let Err(err) = res {
-            if matches!(err, QuinnH3Error::Write(_)) {
-                self.release_send();
-            }
-            return Err(err);
-        }
-        Ok(())
+        let (shared, sid, send) = (Arc::clone(&self.shared), self.session_id, Arc::clone(&self.send));
+        wt_write_arc(&shared, sid, &send, data, true, || self.release_send()).await
     }
     /// Writes payload bytes to the send half without waiting, returning `H3Error::BodyTooLarge` immediately if peer session credits are insufficient.
     pub async fn try_write(&mut self, data: &[u8]) -> Result<(), QuinnH3Error> {
-        let mut send = self.send.lock().await;
-        let res = try_write_wt_stream(&self.shared, self.session_id, &mut send, data).await;
-        drop(send);
-        if let Err(err) = res {
-            if matches!(err, QuinnH3Error::Write(_)) {
-                self.release_send();
-            }
-            return Err(err);
-        }
-        Ok(())
+        let (shared, sid, send) = (Arc::clone(&self.shared), self.session_id, Arc::clone(&self.send));
+        wt_write_arc(&shared, sid, &send, data, false, || self.release_send()).await
     }
     quinn_fwd! {
         @mut
@@ -632,10 +621,10 @@ impl QuinnH3WebTransportBidiRecvStream {
     }
     /// Reads payload bytes from the receive half, enforcing local session flow control.
     pub async fn read(&mut self, dst: &mut [u8]) -> Result<Option<usize>, QuinnH3Error> {
-        let mut recv = self.recv.lock().await;
-        let res = read_wt_stream(&self.shared, self.session_id, &mut self.buf, &mut recv, dst).await;
-        drop(recv);
-        if !matches!(res, Ok(Some(_))) {
+        let (shared, sid, recv) = (Arc::clone(&self.shared), self.session_id, Arc::clone(&self.recv));
+        let mut done = false;
+        let res = wt_read_arc(&shared, sid, &mut self.buf, &recv, dst, || done = true).await;
+        if done {
             self.release_recv();
         }
         res
@@ -755,43 +744,26 @@ struct WtChildHandle {
     recv: Option<Weak<AsyncMutex<quinn::RecvStream>>>,
 }
 
+fn try_or_spawn_lock<T: Send + 'static>(arc: &Arc<AsyncMutex<T>>, f: impl FnOnce(&mut T) -> Result<(), quinn::ClosedStream> + Send + 'static) -> Result<(), quinn::ClosedStream> {
+    match arc.try_lock() {
+        Ok(mut guard) => f(&mut guard),
+        Err(_) => {
+            let a = Arc::clone(arc);
+            tokio::spawn(async move {
+                let _ = f(&mut *a.lock().await);
+            });
+            Ok(())
+        }
+    }
+}
 fn finish_send_arc(send: &Arc<AsyncMutex<quinn::SendStream>>) -> Result<(), quinn::ClosedStream> {
-    match send.try_lock() {
-        Ok(mut guard) => guard.finish(),
-        Err(_) => {
-            let s = Arc::clone(send);
-            tokio::spawn(async move {
-                let _ = s.lock().await.finish();
-            });
-            Ok(())
-        }
-    }
+    try_or_spawn_lock(send, quinn::SendStream::finish)
 }
-
 fn reset_send_arc(send: &Arc<AsyncMutex<quinn::SendStream>>, raw: quinn::VarInt) -> Result<(), quinn::ClosedStream> {
-    match send.try_lock() {
-        Ok(mut guard) => guard.reset(raw),
-        Err(_) => {
-            let s = Arc::clone(send);
-            tokio::spawn(async move {
-                let _ = s.lock().await.reset(raw);
-            });
-            Ok(())
-        }
-    }
+    try_or_spawn_lock(send, move |s| s.reset(raw))
 }
-
 fn stop_recv_arc(recv: &Arc<AsyncMutex<quinn::RecvStream>>, raw: quinn::VarInt) -> Result<(), quinn::ClosedStream> {
-    match recv.try_lock() {
-        Ok(mut guard) => guard.stop(raw),
-        Err(_) => {
-            let r = Arc::clone(recv);
-            tokio::spawn(async move {
-                let _ = r.lock().await.stop(raw);
-            });
-            Ok(())
-        }
-    }
+    try_or_spawn_lock(recv, move |r| r.stop(raw))
 }
 
 struct WtSessionDemux {
@@ -884,43 +856,49 @@ impl QuinnH3Shared {
             }
         }
     }
-    fn enqueue_wt_uni(&self, wt_stream: QuinnH3WebTransportUniStream) {
-        let session_id = wt_stream.session_id;
+    fn notify_all_wt(&self) {
+        self.wt_uni_any_notify.notify_waiters();
+        self.wt_bidi_any_notify.notify_waiters();
+        self.wt_peer_fc_notify.notify_waiters();
+        self.wt_max_data_notify.notify_waiters();
+        self.wt_session_notify.notify_waiters();
+    }
+    fn enqueue_wt_stream<T>(&self, session_id: u64, stream: T, map_fn: impl FnOnce(&mut WtSessionDemux) -> &mut HashMap<u64, WtSessionQueue<T>>, notify: &Notify, on_reject: impl FnOnce(T, quinn::VarInt)) {
         let send_res = {
             let mut demux = Self::lock_mutex(&self.wt_demux);
             if demux.closed {
-                Err(mpsc::error::TrySendError::Closed(wt_stream))
+                Err(mpsc::error::TrySendError::Closed(stream))
             } else {
                 let cap = demux.wt_cap;
-                demux.uni.entry(session_id).or_insert_with(|| WtSessionQueue::new(cap)).tx.try_send(wt_stream)
+                map_fn(&mut demux).entry(session_id).or_insert_with(|| WtSessionQueue::new(cap)).tx.try_send(stream)
             }
         };
         match send_res {
-            Ok(()) => self.wt_uni_any_notify.notify_waiters(),
-            Err(mpsc::error::TrySendError::Full(mut rejected) | mpsc::error::TrySendError::Closed(mut rejected)) => {
-                let _ = stop_recv_arc(&rejected.recv, Self::varint(WT_BUFFERED_STREAM_REJECTED));
-                rejected.release_state();
-            }
+            Ok(()) => notify.notify_waiters(),
+            Err(mpsc::error::TrySendError::Full(rejected) | mpsc::error::TrySendError::Closed(rejected)) => on_reject(rejected, Self::varint(WT_BUFFERED_STREAM_REJECTED)),
         }
     }
+    fn reject_wt_uni(mut s: QuinnH3WebTransportUniStream, code: quinn::VarInt) {
+        let _ = stop_recv_arc(&s.recv, code);
+        s.release_state();
+    }
+    fn reject_wt_bidi(mut s: QuinnH3WebTransportBidiStream, code: quinn::VarInt) {
+        let _ = reset_send_arc(&s.send.send, code);
+        let _ = stop_recv_arc(&s.recv.recv, code);
+        s.release_all();
+    }
+    fn enqueue_wt_uni(&self, wt_stream: QuinnH3WebTransportUniStream) {
+        self.enqueue_wt_stream(wt_stream.session_id, wt_stream, |d| &mut d.uni, &self.wt_uni_any_notify, Self::reject_wt_uni);
+    }
     fn enqueue_wt_bidi(&self, wt_stream: QuinnH3WebTransportBidiStream) {
-        let session_id = wt_stream.session_id();
-        let send_res = {
-            let mut demux = Self::lock_mutex(&self.wt_demux);
-            if demux.closed {
-                Err(mpsc::error::TrySendError::Closed(wt_stream))
-            } else {
-                let cap = demux.wt_cap;
-                demux.bidi.entry(session_id).or_insert_with(|| WtSessionQueue::new(cap)).tx.try_send(wt_stream)
-            }
-        };
-        match send_res {
-            Ok(()) => self.wt_bidi_any_notify.notify_waiters(),
-            Err(mpsc::error::TrySendError::Full(mut rejected) | mpsc::error::TrySendError::Closed(mut rejected)) => {
-                let code = Self::varint(WT_BUFFERED_STREAM_REJECTED);
-                let _ = reset_send_arc(&rejected.send.send, code);
-                let _ = stop_recv_arc(&rejected.recv.recv, code);
-                rejected.release_all();
+        self.enqueue_wt_stream(wt_stream.session_id(), wt_stream, |d| &mut d.bidi, &self.wt_bidi_any_notify, Self::reject_wt_bidi);
+    }
+    fn drain_wt_queue<T>(q: Option<WtSessionQueue<T>>, code: quinn::VarInt, reject: fn(T, quinn::VarInt)) {
+        if let Some(q) = q
+            && let Ok(mut rx) = q.rx.try_lock()
+        {
+            while let Ok(s) = rx.try_recv() {
+                reject(s, code);
             }
         }
     }
@@ -931,28 +909,9 @@ impl QuinnH3Shared {
             (demux.uni.remove(&session_id), demux.bidi.remove(&session_id))
         };
         let code = Self::varint(WT_BUFFERED_STREAM_REJECTED);
-        if let Some(q) = uni_q
-            && let Ok(mut rx) = q.rx.try_lock()
-        {
-            while let Ok(mut s) = rx.try_recv() {
-                let _ = stop_recv_arc(&s.recv, code);
-                s.release_state();
-            }
-        }
-        if let Some(q) = bidi_q
-            && let Ok(mut rx) = q.rx.try_lock()
-        {
-            while let Ok(mut s) = rx.try_recv() {
-                let _ = reset_send_arc(&s.send.send, code);
-                let _ = stop_recv_arc(&s.recv.recv, code);
-                s.release_all();
-            }
-        }
-        self.wt_uni_any_notify.notify_waiters();
-        self.wt_bidi_any_notify.notify_waiters();
-        self.wt_peer_fc_notify.notify_waiters();
-        self.wt_max_data_notify.notify_waiters();
-        self.wt_session_notify.notify_waiters();
+        Self::drain_wt_queue(uni_q, code, Self::reject_wt_uni);
+        Self::drain_wt_queue(bidi_q, code, Self::reject_wt_bidi);
+        self.notify_all_wt();
     }
     fn close_all_wt_queues(&self) {
         self.drain_aborted_wt_children();
@@ -962,11 +921,7 @@ impl QuinnH3Shared {
         demux.bidi.clear();
         demux.active_children.clear();
         drop(demux);
-        self.wt_uni_any_notify.notify_waiters();
-        self.wt_bidi_any_notify.notify_waiters();
-        self.wt_peer_fc_notify.notify_waiters();
-        self.wt_max_data_notify.notify_waiters();
-        self.wt_session_notify.notify_waiters();
+        self.notify_all_wt();
     }
     fn propagate_conn_error(&self, err: H3Error) -> QuinnH3Error {
         if err.is_connection_error() {
@@ -1831,18 +1786,18 @@ impl QuinnH3Connection {
             conn_err = self.shared.quic.closed() => Err(QuinnH3Error::Connection(conn_err)),
         }
     }
-    /// Accepts the next incoming peer-initiated WebTransport unidirectional stream belonging to `session_id`,
-    /// isolated from other sessions on the same QUIC connection.
-    pub async fn accept_webtransport_uni_for_session(&self, session_id: u64) -> Result<Option<QuinnH3WebTransportUniStream>, QuinnH3Error> {
+    async fn accept_wt_for_session<T>(&self, session_id: u64, map_fn: impl FnOnce(&mut WtSessionDemux) -> &mut HashMap<u64, WtSessionQueue<T>>) -> Result<Option<T>, quinn::ConnectionError> {
         let rx = {
             let mut demux = QuinnH3Shared::lock_mutex(&self.shared.wt_demux);
-            if let Some(q) = demux.uni.get(&session_id) {
+            let closed = demux.closed;
+            let cap = demux.wt_cap;
+            let map = map_fn(&mut demux);
+            if let Some(q) = map.get(&session_id) {
                 Arc::clone(&q.rx)
-            } else if demux.closed || self.shared.lock_h3().is_webtransport_session_closed(session_id) {
+            } else if closed || self.shared.lock_h3().is_webtransport_session_closed(session_id) {
                 return Ok(None);
             } else {
-                let cap = demux.wt_cap;
-                Arc::clone(&demux.uni.entry(session_id).or_insert_with(|| WtSessionQueue::new(cap)).rx)
+                Arc::clone(&map.entry(session_id).or_insert_with(|| WtSessionQueue::new(cap)).rx)
             }
         };
         let mut guard = rx.lock().await;
@@ -1851,49 +1806,26 @@ impl QuinnH3Connection {
         }
         tokio::select! {
             stream = guard.recv() => Ok(stream),
-            _ = self.shared.quic.closed() => Ok(None),
+            conn_err = self.shared.quic.closed() => Err(conn_err),
         }
     }
-    /// Accepts the next incoming peer-initiated WebTransport bidirectional stream belonging to `session_id`,
-    /// isolated from other sessions on the same QUIC connection.
-    pub async fn accept_webtransport_bidi_for_session(&self, session_id: u64) -> Result<QuinnH3WebTransportBidiStream, QuinnH3Error> {
-        self.ensure_bidi_demuxer();
-        let rx = {
-            let mut demux = QuinnH3Shared::lock_mutex(&self.shared.wt_demux);
-            if let Some(q) = demux.bidi.get(&session_id) {
-                Arc::clone(&q.rx)
-            } else if demux.closed || self.shared.lock_h3().is_webtransport_session_closed(session_id) {
-                return Err(QuinnH3Error::ClosedStream);
-            } else {
-                let cap = demux.wt_cap;
-                Arc::clone(&demux.bidi.entry(session_id).or_insert_with(|| WtSessionQueue::new(cap)).rx)
-            }
-        };
-        let mut guard = rx.lock().await;
-        if let Ok(stream) = guard.try_recv() {
-            return Ok(stream);
-        }
-        tokio::select! {
-            stream = guard.recv() => stream.ok_or(QuinnH3Error::ClosedStream),
-            conn_err = self.shared.quic.closed() => Err(QuinnH3Error::Connection(conn_err)),
-        }
-    }
-    /// Accepts the next incoming peer-initiated WebTransport unidirectional stream across active sessions using round-robin polling.
-    pub async fn accept_webtransport_uni(&self) -> Result<Option<QuinnH3WebTransportUniStream>, QuinnH3Error> {
+    async fn accept_wt_any<T>(&self, notify: &Notify, select_fn: impl Fn(&mut WtSessionDemux) -> (&mut HashMap<u64, WtSessionQueue<T>>, &mut usize)) -> Result<Option<T>, quinn::ConnectionError> {
         loop {
-            let notified = self.shared.wt_uni_any_notify.notified();
+            let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let rxs: Vec<Arc<AsyncMutex<mpsc::Receiver<QuinnH3WebTransportUniStream>>>> = {
+            let rxs: Vec<Arc<AsyncMutex<mpsc::Receiver<T>>>> = {
                 let mut demux = QuinnH3Shared::lock_mutex(&self.shared.wt_demux);
-                if demux.closed && demux.uni.is_empty() {
+                let closed = demux.closed;
+                let (map, rr) = select_fn(&mut demux);
+                if closed && map.is_empty() {
                     return Ok(None);
                 }
-                let mut list: Vec<_> = demux.uni.values().map(|q| Arc::clone(&q.rx)).collect();
+                let mut list: Vec<_> = map.values().map(|q| Arc::clone(&q.rx)).collect();
                 if !list.is_empty() {
-                    let start = demux.uni_rr % list.len();
+                    let start = *rr % list.len();
                     list.rotate_left(start);
-                    demux.uni_rr = demux.uni_rr.wrapping_add(1);
+                    *rr = rr.wrapping_add(1);
                 }
                 list
             };
@@ -1906,42 +1838,29 @@ impl QuinnH3Connection {
             }
             tokio::select! {
                 () = notified => {}
-                _ = self.shared.quic.closed() => return Ok(None),
+                conn_err = self.shared.quic.closed() => return Err(conn_err),
             }
         }
+    }
+    /// Accepts the next incoming peer-initiated WebTransport unidirectional stream belonging to `session_id`,
+    /// isolated from other sessions on the same QUIC connection.
+    pub async fn accept_webtransport_uni_for_session(&self, session_id: u64) -> Result<Option<QuinnH3WebTransportUniStream>, QuinnH3Error> {
+        Ok(self.accept_wt_for_session(session_id, |d| &mut d.uni).await.ok().flatten())
+    }
+    /// Accepts the next incoming peer-initiated WebTransport bidirectional stream belonging to `session_id`,
+    /// isolated from other sessions on the same QUIC connection.
+    pub async fn accept_webtransport_bidi_for_session(&self, session_id: u64) -> Result<QuinnH3WebTransportBidiStream, QuinnH3Error> {
+        self.ensure_bidi_demuxer();
+        self.accept_wt_for_session(session_id, |d| &mut d.bidi).await.map_err(QuinnH3Error::Connection)?.ok_or(QuinnH3Error::ClosedStream)
+    }
+    /// Accepts the next incoming peer-initiated WebTransport unidirectional stream across active sessions using round-robin polling.
+    pub async fn accept_webtransport_uni(&self) -> Result<Option<QuinnH3WebTransportUniStream>, QuinnH3Error> {
+        Ok(self.accept_wt_any(&self.shared.wt_uni_any_notify, |d| (&mut d.uni, &mut d.uni_rr)).await.ok().flatten())
     }
     /// Accepts the next incoming peer-initiated WebTransport bidirectional stream across active sessions using round-robin polling.
     pub async fn accept_webtransport_bidi(&self) -> Result<QuinnH3WebTransportBidiStream, QuinnH3Error> {
         self.ensure_bidi_demuxer();
-        loop {
-            let notified = self.shared.wt_bidi_any_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let rxs: Vec<Arc<AsyncMutex<mpsc::Receiver<QuinnH3WebTransportBidiStream>>>> = {
-                let mut demux = QuinnH3Shared::lock_mutex(&self.shared.wt_demux);
-                if demux.closed && demux.bidi.is_empty() {
-                    return Err(QuinnH3Error::ClosedStream);
-                }
-                let mut list: Vec<_> = demux.bidi.values().map(|q| Arc::clone(&q.rx)).collect();
-                if !list.is_empty() {
-                    let start = demux.bidi_rr % list.len();
-                    list.rotate_left(start);
-                    demux.bidi_rr = demux.bidi_rr.wrapping_add(1);
-                }
-                list
-            };
-            for rx in rxs {
-                if let Ok(mut guard) = rx.try_lock()
-                    && let Ok(stream) = guard.try_recv()
-                {
-                    return Ok(stream);
-                }
-            }
-            tokio::select! {
-                () = notified => {}
-                conn_err = self.shared.quic.closed() => return Err(QuinnH3Error::Connection(conn_err)),
-            }
-        }
+        self.accept_wt_any(&self.shared.wt_bidi_any_notify, |d| (&mut d.bidi, &mut d.bidi_rr)).await.map_err(QuinnH3Error::Connection)?.ok_or(QuinnH3Error::ClosedStream)
     }
     fn precheck_wt_open(&self, session_id: u64, metric: WtFcMetric) -> Result<(), QuinnH3Error> {
         let h3 = self.shared.lock_h3();
@@ -2047,33 +1966,41 @@ impl QuinnH3Connection {
         }
         Ok(stream_id)
     }
+    async fn open_wt_uni_inner(&self, session_id: u64, wait_fc: bool) -> Result<QuinnH3WebTransportUniSendStream, QuinnH3Error> {
+        if wait_fc {
+            self.wait_wt_stream_credit(session_id, WtFcMetric::Uni).await?;
+        } else {
+            self.precheck_wt_open(session_id, WtFcMetric::Uni)?;
+        }
+        let mut send = self.shared.quic.open_uni().await?;
+        let stream_id = self.init_wt_outbound_stream(session_id, true, wait_fc, &mut send, None).await?;
+        Ok(QuinnH3WebTransportUniSendStream::new(Arc::clone(&self.shared), stream_id, session_id, send))
+    }
+    async fn open_wt_bidi_inner(&self, session_id: u64, wait_fc: bool) -> Result<QuinnH3WebTransportBidiStream, QuinnH3Error> {
+        if wait_fc {
+            self.wait_wt_stream_credit(session_id, WtFcMetric::Bidi).await?;
+        } else {
+            self.precheck_wt_open(session_id, WtFcMetric::Bidi)?;
+        }
+        let (mut send, mut recv) = self.shared.quic.open_bi().await?;
+        let stream_id = self.init_wt_outbound_stream(session_id, false, wait_fc, &mut send, Some(&mut recv)).await?;
+        Ok(QuinnH3WebTransportBidiStream::new(Arc::clone(&self.shared), stream_id, session_id, send, recv, CursorBuf::new(), false))
+    }
     /// Opens a new locally initiated WebTransport unidirectional stream bound to active `session_id`, waiting asynchronously if peer stream credits are exhausted.
     pub async fn open_webtransport_uni(&self, session_id: u64) -> Result<QuinnH3WebTransportUniSendStream, QuinnH3Error> {
-        self.wait_wt_stream_credit(session_id, WtFcMetric::Uni).await?;
-        let mut send = self.shared.quic.open_uni().await?;
-        let stream_id = self.init_wt_outbound_stream(session_id, true, true, &mut send, None).await?;
-        Ok(QuinnH3WebTransportUniSendStream::new(Arc::clone(&self.shared), stream_id, session_id, send))
+        self.open_wt_uni_inner(session_id, true).await
     }
     /// Attempts to open a new locally initiated WebTransport unidirectional stream without waiting, returning `H3Error::MaxConcurrentStreamsExceeded` immediately if peer stream credits are exhausted.
     pub async fn try_open_webtransport_uni(&self, session_id: u64) -> Result<QuinnH3WebTransportUniSendStream, QuinnH3Error> {
-        self.precheck_wt_open(session_id, WtFcMetric::Uni)?;
-        let mut send = self.shared.quic.open_uni().await?;
-        let stream_id = self.init_wt_outbound_stream(session_id, true, false, &mut send, None).await?;
-        Ok(QuinnH3WebTransportUniSendStream::new(Arc::clone(&self.shared), stream_id, session_id, send))
+        self.open_wt_uni_inner(session_id, false).await
     }
     /// Opens a new locally initiated WebTransport bidirectional stream bound to active `session_id`, waiting asynchronously if peer stream credits are exhausted.
     pub async fn open_webtransport_bidi(&self, session_id: u64) -> Result<QuinnH3WebTransportBidiStream, QuinnH3Error> {
-        self.wait_wt_stream_credit(session_id, WtFcMetric::Bidi).await?;
-        let (mut send, mut recv) = self.shared.quic.open_bi().await?;
-        let stream_id = self.init_wt_outbound_stream(session_id, false, true, &mut send, Some(&mut recv)).await?;
-        Ok(QuinnH3WebTransportBidiStream::new(Arc::clone(&self.shared), stream_id, session_id, send, recv, CursorBuf::new(), false))
+        self.open_wt_bidi_inner(session_id, true).await
     }
     /// Attempts to open a new locally initiated WebTransport bidirectional stream without waiting, returning `H3Error::MaxConcurrentStreamsExceeded` immediately if peer stream credits are exhausted.
     pub async fn try_open_webtransport_bidi(&self, session_id: u64) -> Result<QuinnH3WebTransportBidiStream, QuinnH3Error> {
-        self.precheck_wt_open(session_id, WtFcMetric::Bidi)?;
-        let (mut send, mut recv) = self.shared.quic.open_bi().await?;
-        let stream_id = self.init_wt_outbound_stream(session_id, false, false, &mut send, Some(&mut recv)).await?;
-        Ok(QuinnH3WebTransportBidiStream::new(Arc::clone(&self.shared), stream_id, session_id, send, recv, CursorBuf::new(), false))
+        self.open_wt_bidi_inner(session_id, false).await
     }
     /// Returns the maximum RFC 9297 HTTP/3 datagram payload size in bytes currently writable for client-initiated bidirectional `stream_id`,
     /// or `None` if datagrams are not negotiated, `stream_id` is invalid, or the peer reports no datagram MTU.

@@ -201,143 +201,19 @@ pub fn _parse_port_tail(v: &[u8], i: usize, allow_tail: bool) -> Option<(Option<
         Some((Some(p as u16), end))
     }
 }
-#[inline(always)]
-const fn swar_bad_ipv6_8(w: u64) -> u64 {
-    (w | (swar_out8(w, b'0', b':') & swar_out8(w | _swar::LOWER, b'a', b'f'))) & 0x8080_8080_8080_8080
-}
-#[inline(always)]
-const fn movemask8(m: u64) -> u64 {
-    (m >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56
-}
-#[inline(always)]
-fn bad_ipv6_char(c: &[u8; 16]) -> [u8; 16] {
-    crate::map_bytes(c, |b| b.wrapping_sub(b'0').saturating_sub(10).min((b | 0x20).wrapping_sub(b'a').saturating_sub(5)))
-}
-#[inline(always)]
-fn _ipv6_masks_valid(n: usize, col: u64, bad: u64) -> bool {
-    if !(2..=39).contains(&n) {
-        return false;
-    }
-    let mask = (1u64 << n) - 1;
-    if (bad & mask) != 0 {
-        return false;
-    }
-    let (c, last) = (col & mask, 1u64 << (n - 1));
-    let dc = c & (c >> 1);
-    let h = (!c) & mask;
-    let h1 = h & (h >> 1);
-    let bad_bits = (dc & (dc >> 1)) | (dc & dc.wrapping_sub(1)) | (c & !(c >> 1) & 1) | (c & !(c << 1) & last) | (h1 & (h1 >> 2) & (h >> 4));
-    if bad_bits != 0 {
-        return false;
-    }
-    let g = (h & !(h << 1)).count_ones();
-    if dc != 0 {
-        g < 8
-    } else {
-        g == 8
-    }
-}
-#[cold]
-#[inline(never)]
-fn scan_ipv6_masks<const FIND_RB: bool>(v: &[u8], s_off: usize, max_len: usize) -> (u64, u64, u64) {
-    let (end, mut off, mut shift, mut rb, mut col, mut bad) = (v.len().min(s_off + max_len), s_off, 0u32, 0u64, 0u64, 0u64);
-    while off + 16 <= end {
-        let ch = chunk16(v, off);
-        let r = if FIND_RB { byte_mask_16(ch, b']') } else { 0 };
-        rb |= (r as u64) << shift;
-        col |= (byte_mask_16(ch, b':') as u64) << shift;
-        bad |= (nonzero_mask_16(bad_ipv6_char(ch)) as u64) << shift;
-        off += 16;
-        shift += 16;
-        if FIND_RB && r != 0 {
-            return (rb, col, bad);
-        }
-    }
-    for (i, &b) in v[off..end].iter().enumerate() {
-        let bit = 1u64 << (shift as usize + i);
-        if FIND_RB && b == b']' {
-            rb |= bit;
-            break;
-        } else if b == b':' {
-            col |= bit;
-        } else if HEX_LUT_STATIC[b as usize] == 0xFF {
-            bad |= bit;
-        }
-    }
-    (rb, col, bad)
-}
-#[inline(never)]
-fn scan_ipv6_short(v: &[u8], s_off: usize) -> Option<usize> {
-    if s_off + 8 <= v.len() {
-        let w = read_le_u64(v, s_off);
-        let bm = swar_bad_ipv6_8(w);
-        if bm != 0 {
-            let n = (bm.trailing_zeros() >> 3) as usize;
-            let col0 = movemask8(_swar::word_has_mask(w, b':'));
-            return (n >= 2 && v[s_off + n] == b']' && _ipv6_masks_valid(n, col0, 0)).then_some(s_off + n);
-        }
-    }
-    let (rb, col, bad) = scan_ipv6_masks::<true>(v, s_off, 48);
-    if rb == 0 {
-        return None;
-    }
-    let n = rb.trailing_zeros() as usize;
-    _ipv6_masks_valid(n, col, bad).then_some(s_off + n)
-}
-#[inline(always)]
-fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
-    if s_off + 16 <= v.len() {
-        let ch = chunk16(v, s_off);
-        let col0 = byte_mask_16(ch, b':') as u64;
-        let bm = nonzero_mask_16(bad_ipv6_char(ch));
-        if bm != 0 {
-            let n = bm.trailing_zeros() as usize;
-            return (n >= 2 && ch[n] == b']' && _ipv6_masks_valid(n, col0, 0)).then_some(s_off + n);
-        }
-        let (rb, col_rest, bad) = scan_ipv6_masks::<true>(v, s_off + 16, 32);
-        if rb == 0 {
-            return None;
-        }
-        let n = 16 + rb.trailing_zeros() as usize;
-        return _ipv6_masks_valid(n, col0 | (col_rest << 16), bad << 16).then_some(s_off + n);
-    }
-    scan_ipv6_short(v, s_off)
-}
-#[cold]
-#[inline(never)]
-fn is_bare_ipv6_slow(s: &[u8]) -> bool {
-    crate::forwarded::parse_ipv6_addr(s).is_some()
-}
 /// Validates an unbracketed RFC 3986 IPv6 address literal (including embedded IPv4).
 #[inline]
 pub(crate) fn is_bare_ipv6(s: &[u8]) -> bool {
-    let len = s.len();
-    if !(2..=45).contains(&len) {
-        return false;
-    }
-    if len <= 39 {
-        let (_, col, bad) = scan_ipv6_masks::<false>(s, 0, len);
-        if bad == 0 {
-            return _ipv6_masks_valid(len, col, 0);
-        } else if !s.contains(&b'.') {
-            return false;
-        }
-    }
-    is_bare_ipv6_slow(s)
+    crate::forwarded::parse_ipv6_addr(s).is_some()
 }
-#[cold]
-#[inline(never)]
-fn parse_ipv6_slow(v: &[u8], start: usize) -> Option<usize> {
+#[inline]
+fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> {
     let (s_off, max_end) = (start + 1, v.len().min(start + 47));
     if s_off + 2 >= max_end {
         return None;
     }
     let rel = v[s_off..max_end].iter().position(|&b| b == b']')?;
     is_bare_ipv6(&v[s_off..s_off + rel]).then_some(s_off + rel)
-}
-#[inline(always)]
-fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> {
-    (start + 3 < v.len()).then(|| scan_ipv6_fast(v, start + 1).or_else(|| parse_ipv6_slow(v, start))).flatten()
 }
 #[cold]
 #[inline(never)]
@@ -946,6 +822,10 @@ fn scan_regname_long_from(rest: &[u8], mut i: usize, mut prev_dot: bool, mut las
     (i > 0 && !prev_dot && i - last_ls <= 63 && !rest[last_ls].is_ascii_digit()).then_some(i)
 }
 #[inline(always)]
+const fn movemask8(m: u64) -> u32 {
+    ((m.wrapping_mul(0x0002_0408_1020_4081) >> 56) & 0xFF) as u32
+}
+#[inline(always)]
 fn check_short_regname(bytes: &[u8], host_len: usize, dot_mask: u16) -> Option<usize> {
     if host_len == 0 {
         return None;
@@ -1006,6 +886,30 @@ pub(crate) fn fast_http_scheme_len(ps: &[u8]) -> Option<usize> {
     } else {
         None
     }
+}
+#[inline]
+pub(crate) fn default_port_for_scheme(scheme: &[u8]) -> Option<u16> {
+    if scheme.eq_ignore_ascii_case(b"https") {
+        Some(443)
+    } else if scheme.eq_ignore_ascii_case(b"http") {
+        Some(80)
+    } else {
+        None
+    }
+}
+#[inline]
+pub(crate) fn parse_origin_tuple(s: &[u8]) -> Option<(&[u8], Authority, &[u8])> {
+    let (scheme, auth) = if let Some(sl) = fast_http_scheme_len(s) {
+        (&s[..sl], &s[sl + 3..])
+    } else {
+        let col = s.iter().position(|&b| b == b':')?;
+        if s.get(col..col + 3) != Some(b"://") || !scheme_valid(&s[..col]) {
+            return None;
+        }
+        (&s[..col], &s[col + 3..])
+    };
+    let parsed = parse_authority_no_empty_port(auth)?;
+    Some((scheme, parsed, auth))
 }
 #[inline(never)]
 fn parse_ipv4_prefix_fast(ps: &[u8], a_start: usize) -> Option<usize> {
@@ -1545,7 +1449,8 @@ const fn is_encode_safe_flags(b: u8, f: u16, set: EncodeSet) -> bool {
         EncodeSet::Userinfo => (f & CF_PCHAR_MASK) == 1 && b != b'?' && b != b'/' && b != b'@',
     }
 }
-static ENCODE_SAFE_MASK: crate::Aligned64<[u8; 256]> = crate::Aligned64({
+pub(crate) const ENCODE_SAFE_ATTR_CHAR: u8 = 1 << 5;
+pub(crate) static ENCODE_SAFE_MASK: crate::Aligned64<[u8; 256]> = crate::Aligned64({
     const SETS: [EncodeSet; 5] = [EncodeSet::Unreserved, EncodeSet::PathSegment, EncodeSet::Path, EncodeSet::Query, EncodeSet::Userinfo];
     let (mut t, mut i) = ([0u8; 256], 0usize);
     while i < 256 {
@@ -1555,6 +1460,9 @@ static ENCODE_SAFE_MASK: crate::Aligned64<[u8; 256]> = crate::Aligned64({
                 m |= SETS[s] as u8;
             }
             s += 1;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') {
+            m |= ENCODE_SAFE_ATTR_CHAR;
         }
         t[i] = m;
         i += 1;
@@ -1660,7 +1568,7 @@ fn encode_percent_slow<const REJECT_CTL: bool, E: From<SinkOverflow>>(input: &[u
     if out.is_unbounded() {
         out.reserve(input.len().saturating_add(16));
     }
-    write_atomic(out, |o| crate::sink::write_percent_encoded_from::<REJECT_CTL, _, _>(input, first, o, &ENCODE_SAFE_MASK, set as u8, ctl_err))
+    write_atomic(out, |o| crate::sink::write_percent_encoded_from::<REJECT_CTL, _>(input, first, o, &ENCODE_SAFE_MASK, set as u8, ctl_err))
 }
 #[doc = "Percent-encodes `input` (RFC 3986 §2.1) using `set`, returning [`Decoded::Borrowed`] zero-copy when all bytes are already safe."]
 #[inline]
@@ -2682,21 +2590,22 @@ pub fn resolve_reference_vec(base: &[u8], reference: &[u8]) -> Result<Vec<u8>, U
     Ok(out)
 }
 #[inline]
-fn write_query_part<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), UriBuildError> {
+fn write_query_part(input: &[u8], out: &mut dyn ByteSink) -> Result<(), UriBuildError> {
     match find_first_encode_unsafe(input, EncodeSet::Unreserved) {
         None => Ok(out.try_extend_from_slice(input)?),
-        Some(first) => crate::sink::write_percent_encoded_from::<true, _, _>(input, first, out, &ENCODE_SAFE_MASK, EncodeSet::Unreserved as u8, UriBuildError::InvalidControlByte),
+        Some(first) => crate::sink::write_percent_encoded_from::<true, _>(input, first, out, &ENCODE_SAFE_MASK, EncodeSet::Unreserved as u8, UriBuildError::InvalidControlByte),
     }
 }
 #[inline]
 fn write_query_entry_to<S: ByteSink + ?Sized>(sep: Option<u8>, key: &[u8], value: Option<&[u8]>, out: &mut S) -> Result<(), UriBuildError> {
+    let mut d = crate::sink::DynSinkRef(out);
     if let Some(s) = sep {
-        out.try_push(s)?;
+        d.try_push(s)?;
     }
-    write_query_part(key, out)?;
+    write_query_part(key, &mut d)?;
     if let Some(v) = value {
-        out.try_push(b'=')?;
-        write_query_part(v, out)?;
+        d.try_push(b'=')?;
+        write_query_part(v, &mut d)?;
     }
     Ok(())
 }

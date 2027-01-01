@@ -197,7 +197,7 @@ impl BodyTimeoutGuard {
         }
         Ok(total_elapsed)
     }
-    #[inline(always)]
+    #[inline]
     fn record_progress_unchecked(&mut self, bytes: usize, now: Duration) -> Result<(), BodyTimeoutError> {
         let (now_s, now_ns) = (now.as_secs(), now.subsec_nanos());
         let total_elapsed = self.check_deadlines(now_s, now_ns)?;
@@ -243,7 +243,7 @@ impl BodyTimeoutGuard {
     ///
     /// Deadlines and idle timeout are checked before resetting the idle timer so late chunks arriving after an idle
     /// expiration are still rejected. Passing `bytes == 0` does not reset the idle timer.
-    #[inline(always)]
+    #[inline]
     pub fn record_progress(&mut self, bytes: usize, now: Duration) -> Result<(), BodyTimeoutError> {
         if let Some(err) = self.latched {
             return Err(err);

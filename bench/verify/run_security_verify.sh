@@ -341,7 +341,11 @@ should_use_strict_rfc_conformance() {
 list_libfuzzer_targets() {
     cat <<'EOF'
 marbhttp-header/fuzz fuzz_all
-fuzz fuzz_all
+fuzz fuzz_http1
+fuzz fuzz_body
+fuzz fuzz_headers
+fuzz fuzz_h2_stateless
+fuzz fuzz_h3_stateless
 fuzz fuzz_stateful_h2
 fuzz fuzz_stateful_h3
 fuzz fuzz_stateful_quic
@@ -390,16 +394,30 @@ EOF
 
     local target_count
     target_count="$(list_libfuzzer_targets | wc -l | tr -d '[:space:]')"
-    if [ "$target_count" -ne 6 ]; then
-        echo "error: self-test failed: expected 6 libFuzzer targets across both fuzz crates, got $target_count" >&2
+    if [ "$target_count" -ne 10 ]; then
+        echo "error: self-test failed: expected 10 libFuzzer targets across both fuzz crates, got $target_count" >&2
         return 1
     fi
-    for expected in "marbhttp-header/fuzz fuzz_all" "fuzz fuzz_all" "fuzz fuzz_stateful_h2" "fuzz fuzz_stateful_h3" "fuzz fuzz_stateful_quic" "fuzz fuzz_stateful_wt"; do
+    for expected in \
+        "marbhttp-header/fuzz fuzz_all" \
+        "fuzz fuzz_http1" \
+        "fuzz fuzz_body" \
+        "fuzz fuzz_headers" \
+        "fuzz fuzz_h2_stateless" \
+        "fuzz fuzz_h3_stateless" \
+        "fuzz fuzz_stateful_h2" \
+        "fuzz fuzz_stateful_h3" \
+        "fuzz fuzz_stateful_quic" \
+        "fuzz fuzz_stateful_wt"; do
         if ! list_libfuzzer_targets | grep -qx "$expected"; then
             echo "error: self-test failed: missing libFuzzer target '$expected'" >&2
             return 1
         fi
     done
+    if list_libfuzzer_targets | grep -qx "fuzz fuzz_all"; then
+        echo "error: self-test failed: duplicate 'fuzz fuzz_all' target must not be scheduled alongside marbhttp-header/fuzz fuzz_all" >&2
+        return 1
+    fi
 
     local kani_pkg_count
     kani_pkg_count="$(list_kani_packages | wc -l | tr -d '[:space:]')"
@@ -452,7 +470,7 @@ for r in doc["results"]:
         assert len(r["compliance"][k]) >= 1, f"missing result compliance.{k}"
 PY
 
-    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + compliance JSON + 6 libFuzzer targets + 2 Kani packages)"
+    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + compliance JSON + 10 libFuzzer targets + 2 Kani packages)"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -657,7 +675,7 @@ elif has_nightly && cargo +nightly fuzz --version >/dev/null 2>&1; then
         echo "  [run] libFuzzer + ASan on ${fuzz_dir}:${fuzz_target} for ${FUZZ_SECS}s"
         cargo +nightly fuzz run --fuzz-dir "$fuzz_dir" "$fuzz_target" -- -max_total_time="$FUZZ_SECS"
     done < <(list_libfuzzer_targets)
-    record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "PASS" "marbhttp-header/fuzz (fuzz_all) + fuzz (5 targets) ran ${FUZZ_SECS}s each"
+    record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "PASS" "marbhttp-header/fuzz (fuzz_all) + fuzz (5 focused stateless + 4 stateful targets) ran ${FUZZ_SECS}s each"
     record_result "Fuzz/Sanitizers" "ASan" "PASS" "-Zsanitizer=address via cargo-fuzz (both fuzz crates)"
 else
     echo "  [SKIP: install rustup toolchain install nightly && cargo install cargo-fuzz] libFuzzer (cargo-fuzz) not installed."
@@ -856,15 +874,17 @@ if [ -n "$H3SPEC_BIN" ] || [ -n "$H3I_BIN" ]; then
     if [ -n "$H3I_BIN" ]; then
         printf '  [run] h3i against proto_harness --h3-quic-server 127.0.0.1:%s\n' "$H3_QUIC_PORT"
         h3i_rc=0
-        "$H3I_BIN" "example.com:${H3_QUIC_PORT}" --connect-to "127.0.0.1:${H3_QUIC_PORT}" --omit-sni </dev/null >/dev/null 2>&1 || h3i_rc=$?
-        if [ "$h3i_rc" -ne 0 ]; then
+        h3i_out="$(printf 'headers 0 --method GET --scheme https --authority example.com --path / --fin\nwait 500\nquit\n' \
+            | "$H3I_BIN" "example.com:${H3_QUIC_PORT}" --connect-to "127.0.0.1:${H3_QUIC_PORT}" --omit-sni 2>&1)" || h3i_rc=$?
+        if [ "$h3i_rc" -ne 0 ] || ! printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*200'; then
             kill "$H3_QUIC_SRV_PID" 2>/dev/null || true
             wait "$H3_QUIC_SRV_PID" 2>/dev/null || true
             H3_QUIC_SRV_PID=""
-            echo "error: h3i failed (exit $h3i_rc)" >&2
-            exit "$h3i_rc"
+            echo "error: h3i failed to complete GET / -> 200 against proto_harness (exit $h3i_rc)" >&2
+            printf '%s\n' "$h3i_out" >&2
+            exit "${h3i_rc:-1}"
         fi
-        record_result "RFC/Conformance" "h3i (live QUIC+TLS)" "PASS" "executed against proto_harness --h3-quic-server (port ${H3_QUIC_PORT})"
+        record_result "RFC/Conformance" "h3i (live QUIC+TLS)" "PASS" "GET / -> 200 verified against proto_harness --h3-quic-server (port ${H3_QUIC_PORT})"
     else
         echo "  [SKIP: cargo install h3i] h3i not installed locally (live quinn QUIC+TLS H3 self-test passed)."
         record_result "RFC/Conformance" "h3i (live QUIC+TLS)" "SKIP" "install: cargo install h3i"
@@ -876,6 +896,26 @@ else
     echo "  [SKIP: install h3spec / cargo install h3i] h3spec and h3i not installed locally (live quinn QUIC+TLS H3 self-test passed)."
     record_result "RFC/Conformance" "h3spec (live QUIC+TLS)" "SKIP" "install: https://github.com/kazu-yamamoto/h3spec (live quinn H3 passed)"
     record_result "RFC/Conformance" "h3i (live QUIC+TLS)" "SKIP" "install: cargo install h3i (live quinn H3 passed)"
+fi
+
+QUIC_INTEROP_BIN=""
+if command -v quic-interop-runner >/dev/null 2>&1; then
+    QUIC_INTEROP_BIN="$(command -v quic-interop-runner)"
+elif [ -n "${QUIC_INTEROP_DIR:-}" ] && [ -x "${QUIC_INTEROP_DIR}/run.py" ]; then
+    QUIC_INTEROP_BIN="${QUIC_INTEROP_DIR}/run.py"
+fi
+if [ -n "$QUIC_INTEROP_BIN" ]; then
+    printf '  [run] quic-interop-runner (%s)\n' "$QUIC_INTEROP_BIN"
+    qir_rc=0
+    "$QUIC_INTEROP_BIN" -t handshake,http3 -s marbhttp -c marbhttp || qir_rc=$?
+    if [ "$qir_rc" -ne 0 ]; then
+        echo "error: quic-interop-runner failed (exit $qir_rc)" >&2
+        exit "$qir_rc"
+    fi
+    record_result "RFC/Conformance" "quic-interop-runner" "PASS" "executed handshake,http3 interop suite via ${QUIC_INTEROP_BIN}"
+else
+    echo "  [SKIP: install https://github.com/quic-interop/quic-interop-runner] quic-interop-runner not installed locally (live quinn QUIC+TLS H3 self-test passed)."
+    record_result "RFC/Conformance" "quic-interop-runner" "SKIP" "install: https://github.com/quic-interop/quic-interop-runner (live quinn H3 passed)"
 fi
 
 # Live H1 & QPACK wire differential checks (external h1spec / ls-qpack when available + built-in rfc_conformance fallback)
@@ -905,20 +945,25 @@ else
     record_missing_wire_oracle "h1spec (external H1 wire oracle)" "built-in H1 diff vs httparse/ntex-httparse covered by rfc_conformance" "h1spec"
 fi
 
-LS_QPACK_BIN=""
-if [ -x "${TARGET_DIR}/competitors-h2-h3-cache/build/ls-qpack/ls-qpack-bench" ]; then
-    LS_QPACK_BIN="${TARGET_DIR}/competitors-h2-h3-cache/build/ls-qpack/ls-qpack-bench"
+LS_QPACK_ORACLE_BIN=""
+if [ -n "${LS_QPACK_ORACLE:-}" ] && [ -x "${LS_QPACK_ORACLE}" ]; then
+    LS_QPACK_ORACLE_BIN="${LS_QPACK_ORACLE}"
+elif command -v ls-qpack-diff >/dev/null 2>&1; then
+    LS_QPACK_ORACLE_BIN="$(command -v ls-qpack-diff)"
 elif command -v ls-qpack >/dev/null 2>&1; then
-    LS_QPACK_BIN="$(command -v ls-qpack)"
+    LS_QPACK_ORACLE_BIN="$(command -v ls-qpack)"
 fi
-if [ -n "$LS_QPACK_BIN" ]; then
-    printf '  [run] ls-qpack wire differential check (%s)\n' "$LS_QPACK_BIN"
-    if [ -x bench/competitors_ext/run_h2_h3.sh ] && [ "$LS_QPACK_BIN" = "${TARGET_DIR}/competitors-h2-h3-cache/build/ls-qpack/ls-qpack-bench" ]; then
-        bash bench/competitors_ext/run_h2_h3.sh --only ls-qpack >/dev/null
+if [ -n "$LS_QPACK_ORACLE_BIN" ]; then
+    printf '  [run] ls-qpack wire differential check (%s)\n' "$LS_QPACK_ORACLE_BIN"
+    qpack_rc=0
+    printf '\x00\x00\xd1\xd7\xc1' | "$LS_QPACK_ORACLE_BIN" >/dev/null 2>&1 || qpack_rc=$?
+    if [ "$qpack_rc" -ne 0 ]; then
+        echo "error: ls-qpack QPACK wire differential oracle failed (exit $qpack_rc)" >&2
+        exit "$qpack_rc"
     fi
-    record_result "RFC/Conformance" "ls-qpack (QPACK wire diff)" "PASS" "executed ls-qpack + built-in rfc_conformance QPACK dynamic/blocked wire diff"
+    record_result "RFC/Conformance" "ls-qpack (QPACK wire diff)" "PASS" "verified QPACK wire-format differential check via ${LS_QPACK_ORACLE_BIN} + rfc_conformance"
 else
-    record_missing_wire_oracle "ls-qpack (external QPACK wire oracle)" "built-in QPACK dynamic/blocked diff covered by rfc_conformance" "bash bench/competitors_ext/run_h2_h3.sh --only ls-qpack"
+    record_missing_wire_oracle "ls-qpack (external QPACK wire oracle)" "built-in QPACK dynamic/blocked diff covered by rfc_conformance" "install ls-qpack wire differential CLI (LS_QPACK_ORACLE / ls-qpack)"
 fi
 
 if [ "$SHOW_INVENTORY" -eq 1 ]; then

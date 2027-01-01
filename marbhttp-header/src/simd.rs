@@ -283,6 +283,9 @@ unsafe fn parse_compat_in_place<'b, const RESTORE_ON_ERR: bool, R>(
     match parse(spans) {
         Ok((ret, count)) => {
             debug_assert!(count <= len);
+            if count > len {
+                return Err(Error::Invalid);
+            }
             // SAFETY: `spans` is no longer used; expanding backwards from `count - 1` down to `0` ensures writes to `crate::Header` never clobber unread `Header` elements.
             unsafe {
                 let (bptr, sp_ptr, out_ptr, mut i) = (buf.as_ptr(), base_ptr.cast::<Header>(), base_ptr.cast::<crate::Header<'b>>(), count);

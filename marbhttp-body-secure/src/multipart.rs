@@ -34,7 +34,7 @@ pub struct SecureMultipartConfig {
 }
 impl SecureMultipartConfig {
     #[doc = "Creates a new hardened configuration with conservative caps and strict CRLF enforcement."]
-    #[inline(always)]
+    #[inline]
     pub const fn new() -> Self {
         Self {
             inner: MultipartConfig::new()

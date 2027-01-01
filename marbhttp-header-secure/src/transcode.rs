@@ -87,29 +87,7 @@ pub fn has_no_transform(cache_control: &[u8]) -> bool {
                 i += 1;
             }
             if i < len && cache_control[i] == b'"' {
-                i += 1;
-                while i < len {
-                    while i + 8 <= len {
-                        let w = crate::read_le_u64(cache_control, i);
-                        let m = crate::_swar::word_has_mask(w, b'"') | crate::_swar::word_has_mask(w, b'\\');
-                        if m != 0 {
-                            i += (m.trailing_zeros() >> 3) as usize;
-                            break;
-                        }
-                        i += 8;
-                    }
-                    if i >= len {
-                        break;
-                    }
-                    if cache_control[i] == b'\\' && i + 1 < len {
-                        i += 2;
-                    } else if cache_control[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
+                i = crate::_swar::scan_quoted_end(cache_control, i + 1).map_or(len, |end| end + 1);
             }
         } else if name.len() == 12 && eq_ascii_ci_fast(name, b"no-transform") {
             return true;
@@ -228,6 +206,9 @@ pub fn strip_range_for_transcode(req_headers: &mut crate::HeaderMap) {
     let _ = req_headers.remove(crate::KnownHeader::IfRange);
 }
 
+#[cfg(feature = "alloc")]
+const INTEGRITY_DIGEST_HEADERS: [&[u8]; 5] = [b"content-md5", b"content-digest", b"repr-digest", b"digest", b"unencoded-digest"];
+
 /// Applies RFC 9110 / RFC 9111 transcode header mutations to `resp_headers` atomically with respect to
 /// `Cache-Control: no-transform` enforcement.
 ///
@@ -269,45 +250,28 @@ pub fn apply_response_transcode(
     if req_cache_control.is_some_and(has_no_transform) || resp_headers.get_all(crate::KnownHeader::CacheControl).any(has_no_transform) {
         return Err(TranscodeError::NoTransformForbidden);
     }
-    enum WeakEtag {
-        None,
-        Inline([u8; 128], usize),
-        Heap(alloc::vec::Vec<u8>),
-    }
     let weakened_etag = match resp_headers.get(crate::KnownHeader::ETag) {
         Some(raw) => {
             let s = trim_ows(raw);
             ensure!(is_valid_etag_trimmed(s), TranscodeError::InvalidETag);
             if s.starts_with(b"W/") {
-                WeakEtag::None
-            } else if s.len() + 2 <= 128 {
-                let mut buf = [0u8; 128];
-                buf[0] = b'W';
-                buf[1] = b'/';
-                buf[2..2 + s.len()].copy_from_slice(s);
-                WeakEtag::Inline(buf, s.len() + 2)
+                None
             } else {
-                let mut v = alloc::vec::Vec::with_capacity(s.len() + 2);
-                v.extend_from_slice(b"W/");
-                v.extend_from_slice(s);
-                WeakEtag::Heap(v)
+                let mut buf = crate::sink::StackSpillBuf::<128>::new();
+                let _ = buf.try_extend_from_slice(b"W/");
+                let _ = buf.try_extend_from_slice(s);
+                Some(buf)
             }
         }
-        None => WeakEtag::None,
+        None => None,
     };
     if let Some(enc) = new_content_encoding {
         resp_headers.insert(crate::KnownHeader::ContentEncoding, enc).map_err(|_| TranscodeError::InvalidHeaderValue)?;
     } else if matches!(mode, TranscodeMode::RepresentationChange) {
         let _ = resp_headers.remove(crate::KnownHeader::ContentEncoding);
     }
-    match &weakened_etag {
-        WeakEtag::Inline(buf, n) => {
-            resp_headers.insert(crate::KnownHeader::ETag, &buf[..*n]).map_err(|_| TranscodeError::InvalidHeaderValue)?;
-        }
-        WeakEtag::Heap(v) => {
-            resp_headers.insert(crate::KnownHeader::ETag, v).map_err(|_| TranscodeError::InvalidHeaderValue)?;
-        }
-        WeakEtag::None => {}
+    if let Some(etag) = &weakened_etag {
+        resp_headers.insert(crate::KnownHeader::ETag, etag.as_slice()).map_err(|_| TranscodeError::InvalidHeaderValue)?;
     }
     if let Some(cl) = new_content_length {
         let mut buf = [0u8; 20];
@@ -318,10 +282,9 @@ pub fn apply_response_transcode(
     }
     let _ = resp_headers.remove(crate::KnownHeader::ContentRange);
     let _ = resp_headers.remove(crate::KnownHeader::AcceptRanges);
-    let _ = resp_headers.remove(b"content-md5".as_slice());
-    let _ = resp_headers.remove(b"content-digest".as_slice());
-    let _ = resp_headers.remove(b"repr-digest".as_slice());
-    let _ = resp_headers.remove(b"digest".as_slice());
+    for &hdr in &INTEGRITY_DIGEST_HEADERS[..4] {
+        let _ = resp_headers.remove(hdr);
+    }
     Ok(())
 }
 
@@ -354,24 +317,16 @@ impl TranscodeEncoding {
     #[inline]
     pub fn parse_token(token: &[u8]) -> Option<Self> {
         let s = trim_ows(token);
-        if s.len() == 2 && eq_ascii_ci_fast(s, b"br") {
-            Some(Self::Brotli)
-        } else if s.len() == 3 && eq_ascii_ci_fast(s, b"dcb") {
-            Some(Self::Dcb)
-        } else if s.len() == 3 && eq_ascii_ci_fast(s, b"dcz") {
-            Some(Self::Dcz)
-        } else if s.len() == 4 && eq_ascii_ci_fast(s, b"gzip") {
-            Some(Self::Gzip)
-        } else if s.len() == 4 && eq_ascii_ci_fast(s, b"zstd") {
-            Some(Self::Zstd)
-        } else if s.len() == 6 && eq_ascii_ci_fast(s, b"x-gzip") {
-            Some(Self::Gzip)
-        } else if s.len() == 7 && eq_ascii_ci_fast(s, b"deflate") {
-            Some(Self::Deflate)
-        } else if s.len() == 8 && eq_ascii_ci_fast(s, b"identity") {
-            Some(Self::Identity)
-        } else {
-            None
+        match s.len() {
+            2 if eq_ascii_ci_fast(s, b"br") => Some(Self::Brotli),
+            3 if eq_ascii_ci_fast(s, b"dcb") => Some(Self::Dcb),
+            3 if eq_ascii_ci_fast(s, b"dcz") => Some(Self::Dcz),
+            4 if eq_ascii_ci_fast(s, b"gzip") => Some(Self::Gzip),
+            4 if eq_ascii_ci_fast(s, b"zstd") => Some(Self::Zstd),
+            6 if eq_ascii_ci_fast(s, b"x-gzip") => Some(Self::Gzip),
+            7 if eq_ascii_ci_fast(s, b"deflate") => Some(Self::Deflate),
+            8 if eq_ascii_ci_fast(s, b"identity") => Some(Self::Identity),
+            _ => None,
         }
     }
 
@@ -467,7 +422,7 @@ crate::impl_default!(TranscodePolicy => Self::new());
 
 impl TranscodePolicy {
     /// Constructs a [`TranscodePolicy`] with safe RFC defaults.
-    #[inline(always)]
+    #[inline]
     pub const fn new() -> Self {
         Self {
             allow_weaken_strong_etag: true,
@@ -528,7 +483,7 @@ pub struct TranscodeRequest<'a> {
 
 impl<'a> TranscodeRequest<'a> {
     /// Constructs an empty [`TranscodeRequest`] with all fields unset.
-    #[inline(always)]
+    #[inline]
     pub const fn new() -> Self {
         Self {
             status_code: None,
@@ -1050,24 +1005,19 @@ pub fn negotiate_transcoding_headers(status_code: Option<u16>, req_headers: Opti
         crate::parse_u64_decimal(s, (), ()).ok()
     });
 
-    let has_integrity_digest = resp_headers.get(b"digest".as_slice()).is_some()
-        || resp_headers.get(b"repr-digest".as_slice()).is_some()
-        || resp_headers.get(b"content-digest".as_slice()).is_some()
-        || resp_headers.get(b"content-md5".as_slice()).is_some()
-        || resp_headers.get(b"unencoded-digest".as_slice()).is_some();
-
-    let mut req = TranscodeRequest::new();
-    req.status_code = status_code;
-    req.req_cache_control = if req_no_transform { Some(b"no-transform") } else { None };
-    req.resp_cache_control = if resp_no_transform { Some(b"no-transform") } else { None };
-    req.accept_encoding = req_headers.and_then(|h| h.get(crate::KnownHeader::AcceptEncoding));
-    req.content_encoding = combined_ce.as_deref().or(first_ce);
-    req.content_type = resp_headers.get(crate::KnownHeader::ContentType);
-    req.content_length = content_length;
-    req.content_range = resp_headers.get(crate::KnownHeader::ContentRange);
-    req.etag = resp_headers.get(crate::KnownHeader::ETag);
-    req.has_integrity_digest = has_integrity_digest;
-    req.available_dictionary = req_headers.and_then(|h| h.get(b"available-dictionary".as_slice()));
+    let req = TranscodeRequest {
+        status_code,
+        req_cache_control: req_no_transform.then_some(b"no-transform".as_slice()),
+        resp_cache_control: resp_no_transform.then_some(b"no-transform".as_slice()),
+        accept_encoding: req_headers.and_then(|h| h.get(crate::KnownHeader::AcceptEncoding)),
+        content_encoding: combined_ce.as_deref().or(first_ce),
+        content_type: resp_headers.get(crate::KnownHeader::ContentType),
+        content_length,
+        content_range: resp_headers.get(crate::KnownHeader::ContentRange),
+        etag: resp_headers.get(crate::KnownHeader::ETag),
+        has_integrity_digest: INTEGRITY_DIGEST_HEADERS.iter().any(|&h| resp_headers.get(h).is_some()),
+        available_dictionary: req_headers.and_then(|h| h.get(b"available-dictionary".as_slice())),
+    };
 
     negotiate_transcoding(&req, policy)
 }

@@ -217,7 +217,7 @@ fn scan_alnum_until16(s: &[u8], i: usize, delim: u8) -> Option<usize> {
     let l = m.trailing_zeros() as usize;
     (l > 0 && !is_nonzero16(bad_alnum_mask16(c, &LEN_MASK[l]))).then_some(i + l)
 }
-#[inline(always)]
+#[inline]
 fn parse_param_val_end(s: &[u8], vs: usize) -> Result<usize, AuthError> {
     if *s.get(vs).ok_or(AuthError::InvalidParam)? == b'"' {
         let (_, nx, _) = scan_quoted_checked(s, vs + 1, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam)?;
@@ -230,7 +230,7 @@ fn parse_param_val_end(s: &[u8], vs: usize) -> Result<usize, AuthError> {
     ensure!(ve > vs, AuthError::InvalidParam);
     Ok(ve)
 }
-#[inline(always)]
+#[inline]
 fn scan_param_name_eq(s: &[u8], i: usize) -> Result<usize, AuthError> {
     if let Some(eq) = scan_alnum_until16(s, i, b'=') {
         return Ok(eq);
@@ -762,7 +762,7 @@ fn encode_basic_sink(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) ->
     }
     res
 }
-#[inline(always)]
+#[inline]
 fn check_basic_user(s: &[u8]) -> Result<(), AuthError> {
     let (mut has_col, mut has_ctl) = (false, false);
     for &b in s {
@@ -907,7 +907,7 @@ pub fn encode_challenge_params<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, par
 }
 impl Credentials<'_> {
     #[doc = "Transactionally serializes these parsed [`Credentials`] into `out`."]
-    #[inline(always)]
+    #[inline]
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
         let (scheme, payload) = match *self {
             Self::Basic(tok) => (AuthScheme::Basic, AuthPayload::Token68(tok)),

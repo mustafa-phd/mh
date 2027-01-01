@@ -303,7 +303,7 @@ mod cache {
     use core::cmp::Ordering;
     use core::hash::{Hash, Hasher};
     #[inline]
-    fn cmp_ascii_lower(a: &[u8], b: &[u8]) -> Ordering {
+    pub(crate) fn cmp_ascii_lower(a: &[u8], b: &[u8]) -> Ordering {
         for (&x, &y) in a.iter().zip(b.iter()) {
             let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
             if ord != Ordering::Equal {
@@ -313,7 +313,7 @@ mod cache {
         a.len().cmp(&b.len())
     }
     #[inline]
-    fn to_ascii_lower_box(bytes: &[u8]) -> Box<[u8]> {
+    pub(crate) fn to_ascii_lower_box(bytes: &[u8]) -> Box<[u8]> {
         bytes.iter().map(u8::to_ascii_lowercase).collect()
     }
     /// Canonicalized HTTP origin key `(scheme, host, port)` with ASCII-lowercased `scheme` and `host`.
@@ -829,13 +829,26 @@ mod cache {
             }
             None
         }
-        fn bump_broken<K: Ord + core::borrow::Borrow<Q>, Q: Ord + ?Sized>(map: &mut BTreeMap<K, BrokenState>, key_ref: &Q, make_key: impl FnOnce() -> K, cfg: AltSvcCacheConfig, now_secs: u64) -> u64 {
+        fn bump_broken<K: Ord + Clone + core::borrow::Borrow<Q>, Q: Ord + ?Sized>(
+            map: &mut BTreeMap<K, BrokenState>, key_ref: &Q, make_key: impl FnOnce() -> K, cfg: AltSvcCacheConfig, max_entries: usize, now_secs: u64,
+        ) -> u64 {
             if let Some(st) = map.get_mut(key_ref) {
                 st.failures = st.failures.saturating_add(1);
                 st.broken_until = now_secs.saturating_add(Self::backoff_secs(cfg, st.failures));
                 return st.broken_until;
             }
             let until = now_secs.saturating_add(Self::backoff_secs(cfg, 1));
+            if max_entries == 0 {
+                return until;
+            }
+            if map.len() >= max_entries {
+                map.retain(|_, st| now_secs < st.broken_until);
+                if map.len() >= max_entries
+                    && let Some(evict_key) = map.iter().min_by_key(|(_, st)| st.broken_until).map(|(k, _)| k.clone())
+                {
+                    map.remove(evict_key.borrow());
+                }
+            }
             map.insert(make_key(), BrokenState { failures: 1, broken_until: until });
             until
         }
@@ -844,11 +857,13 @@ mod cache {
         pub fn mark_broken(&mut self, origin: &OriginKey, protocol_id: &[u8], host: Option<&[u8]>, port: u16, now_secs: u64) -> u64 {
             let eff_host = host.unwrap_or(origin.host());
             let key_ref = BrokenKeyRef { origin: origin.as_ref_key(), protocol_id, host: eff_host, port };
+            let cap = self.config.max_origins.saturating_mul(self.config.max_alternatives_per_origin.max(1));
             Self::bump_broken(
                 &mut self.broken_alts,
                 &key_ref as &dyn BrokenKeyLike,
                 || BrokenKey { origin: origin.clone(), protocol_id: Box::from(protocol_id), host: to_ascii_lower_box(eff_host), port },
                 self.config,
+                cap,
                 now_secs,
             )
         }
@@ -866,7 +881,7 @@ mod cache {
         /// Marks HTTP/3 as broken for `origin` at `now_secs` with exponential backoff cooldown,
         /// causing all `h3` / `h3-*` alternatives for `origin` to be skipped until cooldown expires.
         pub fn mark_h3_broken(&mut self, origin: &OriginKey, now_secs: u64) -> u64 {
-            Self::bump_broken(&mut self.broken_h3_origins, origin, || origin.clone(), self.config, now_secs)
+            Self::bump_broken(&mut self.broken_h3_origins, origin, || origin.clone(), self.config, self.config.max_origins, now_secs)
         }
         /// Clears broken-H3 backoff state for `origin` (e.g. after a successful H3 handshake).
         pub fn mark_h3_healthy(&mut self, origin: &OriginKey) {
@@ -939,5 +954,7 @@ mod cache {
         }
     }
 }
+#[cfg(feature = "alloc")]
+pub(crate) use cache::{cmp_ascii_lower, to_ascii_lower_box};
 #[cfg(feature = "alloc")]
 pub use cache::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};

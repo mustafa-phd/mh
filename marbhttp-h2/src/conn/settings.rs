@@ -29,7 +29,7 @@ fn update_connect_protocol(flag: &mut bool, val: u32) -> Result<(), H2Error> {
     Ok(())
 }
 
-#[inline(always)]
+#[inline]
 fn update_immutable_bool_setting(slot: &mut Option<bool>, val: u32) -> Result<(), H2Error> {
     ensure!(val <= 1, H2Error::ProtocolError);
     let b = val == 1;
@@ -73,7 +73,7 @@ impl RemoteSettingsState {
             hts_shrunk: false,
         }
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn apply_setting(&mut self, s: Setting, eff_enc_hts: usize, check_enable_push_client: bool) -> Result<(), H2Error> {
         match s.id {
             SettingId::HeaderTableSize => {

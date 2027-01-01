@@ -681,6 +681,85 @@ impl<'a> NoVarySearch<'a> {
             NoVarySearchParams::List(_) => self.params_iter().any(|p| p == param_name),
         }
     }
+    #[inline]
+    fn ignores_encoded_param(&self, raw_key: &[u8]) -> bool {
+        match self.params {
+            NoVarySearchParams::None => false,
+            NoVarySearchParams::All => !self.except_iter().any(|p| form_decoded_eq(raw_key, p)),
+            NoVarySearchParams::List(_) => self.params_iter().any(|p| form_decoded_eq(raw_key, p)),
+        }
+    }
+    /// Returns `true` if two query strings (with or without leading `?`) are cache-equivalent
+    /// under this `No-Vary-Search` policy (`draft-ietf-httpbis-no-vary-search` §5) without heap allocation.
+    ///
+    /// Applies `application/x-www-form-urlencoded` decoding (`+` -> space, `%XX` -> byte), ignores
+    /// parameters matched by `params`/`except`, and respects `key-order` while preserving relative
+    /// value order for repeated keys.
+    pub fn queries_equivalent(&self, query_a: &[u8], query_b: &[u8]) -> bool {
+        let qa = query_a.strip_prefix(b"?").unwrap_or(query_a);
+        let qb = query_b.strip_prefix(b"?").unwrap_or(query_b);
+        if qa == qb {
+            return true;
+        }
+        if !self.key_order {
+            let mut ia = QueryParamIter::new(qa).filter(|&(k, _)| !self.ignores_encoded_param(k));
+            let mut ib = QueryParamIter::new(qb).filter(|&(k, _)| !self.ignores_encoded_param(k));
+            loop {
+                match (ia.next(), ib.next()) {
+                    (Some((ka, va)), Some((kb, vb))) => {
+                        if !form_decoded_eq(ka, kb) || !form_decoded_eq(va, vb) {
+                            return false;
+                        }
+                    }
+                    (None, None) => return true,
+                    _ => return false,
+                }
+            }
+        }
+        let count_a = QueryParamIter::new(qa).filter(|&(k, _)| !self.ignores_encoded_param(k)).count();
+        let count_b = QueryParamIter::new(qb).filter(|&(k, _)| !self.ignores_encoded_param(k)).count();
+        if count_a != count_b {
+            return false;
+        }
+        for (idx, (ka, _)) in QueryParamIter::new(qa).filter(|&(k, _)| !self.ignores_encoded_param(k)).enumerate() {
+            if QueryParamIter::new(qa).filter(|&(k, _)| !self.ignores_encoded_param(k)).take(idx).any(|(prev_k, _)| form_decoded_eq(prev_k, ka)) {
+                continue;
+            }
+            let mut vals_a = QueryParamIter::new(qa).filter(|&(k, _)| form_decoded_eq(k, ka)).map(|(_, v)| v);
+            let mut vals_b = QueryParamIter::new(qb).filter(|&(k, _)| form_decoded_eq(k, ka)).map(|(_, v)| v);
+            loop {
+                match (vals_a.next(), vals_b.next()) {
+                    (Some(va), Some(vb)) => {
+                        if !form_decoded_eq(va, vb) {
+                            return false;
+                        }
+                    }
+                    (None, None) => break,
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+    /// Returns `true` if two request targets or URLs are cache-equivalent under this `No-Vary-Search`
+    /// policy (identical path/authority before `?`, ignoring any `#fragment`, and equivalent queries).
+    #[inline]
+    pub fn urls_equivalent(&self, url_a: &[u8], url_b: &[u8]) -> bool {
+        #[inline]
+        fn split_url(u: &[u8]) -> (&[u8], &[u8]) {
+            let no_frag = match crate::_swar::find_byte_swar(u, b'#') {
+                Some(i) => &u[..i],
+                None => u,
+            };
+            match crate::_swar::find_byte_swar(no_frag, b'?') {
+                Some(i) => (&no_frag[..i], &no_frag[i + 1..]),
+                None => (no_frag, b""),
+            }
+        }
+        let (base_a, qa) = split_url(url_a);
+        let (base_b, qb) = split_url(url_b);
+        base_a == base_b && self.queries_equivalent(qa, qb)
+    }
     #[inline(never)]
     fn encode_into(&self, out: &mut dyn ByteSink) -> Result<usize, CdnCacheError> {
         ensure!(self.key_order || !matches!(self.params, NoVarySearchParams::None) || self.except.is_some(), CdnCacheError::Empty);
@@ -725,4 +804,83 @@ crate::typed::impl_typed_headers! {
     CdnCacheControl => (TypedHeaderName::Custom(b"cdn-cache-control"), CdnCacheError, CdnCacheError, Self::parse, Self::encode);
     CacheStatus<'a> => (TypedHeaderName::Custom(b"cache-status"), CdnCacheError, CdnCacheError, Self::parse, Self::encode);
     NoVarySearch<'a> => (TypedHeaderName::Custom(b"no-vary-search"), CdnCacheError, CdnCacheError, Self::parse, Self::encode);
+}
+#[derive(Clone, Copy)]
+struct QueryParamIter<'a> {
+    rest: &'a [u8],
+}
+impl<'a> QueryParamIter<'a> {
+    #[inline]
+    const fn new(query: &'a [u8]) -> Self {
+        Self { rest: query }
+    }
+}
+impl<'a> Iterator for QueryParamIter<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.rest.is_empty() {
+            let (seg, next_rest) = match crate::_swar::find_byte_swar(self.rest, b'&') {
+                Some(i) => (&self.rest[..i], &self.rest[i + 1..]),
+                None => (self.rest, b"".as_slice()),
+            };
+            self.rest = next_rest;
+            if seg.is_empty() {
+                continue;
+            }
+            return Some(match crate::_swar::find_byte_swar(seg, b'=') {
+                Some(eq) => (&seg[..eq], &seg[eq + 1..]),
+                None => (seg, b"".as_slice()),
+            });
+        }
+        None
+    }
+}
+#[inline]
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+struct FormDecodedIter<'a> {
+    s: &'a [u8],
+    pos: usize,
+}
+impl<'a> Iterator for FormDecodedIter<'a> {
+    type Item = u8;
+    #[inline]
+    fn next(&mut self) -> Option<u8> {
+        let &b = self.s.get(self.pos)?;
+        if b == b'+' {
+            self.pos += 1;
+            return Some(b' ');
+        }
+        if b == b'%'
+            && self.pos + 2 < self.s.len()
+            && let (Some(hi), Some(lo)) = (hex_val(self.s[self.pos + 1]), hex_val(self.s[self.pos + 2]))
+        {
+            self.pos += 3;
+            return Some((hi << 4) | lo);
+        }
+        self.pos += 1;
+        Some(b)
+    }
+}
+#[inline]
+fn form_decoded_eq(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut ia = FormDecodedIter { s: a, pos: 0 };
+    let mut ib = FormDecodedIter { s: b, pos: 0 };
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ba), Some(bb)) if ba == bb => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }

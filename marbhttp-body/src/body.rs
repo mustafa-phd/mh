@@ -131,7 +131,7 @@ pub trait Body {
         MapErr::new(self, f)
     }
     #[doc = "Wraps this body in a [`WithTrailers`] combinator appending or merging `trailers` after the inner body finishes."]
-    #[inline(always)]
+    #[inline]
     fn with_trailers<T>(self, trailers: T) -> WithTrailers<Self, T>
     where
         Self: Sized,
@@ -140,7 +140,7 @@ pub trait Body {
         WithTrailers::new(self, trailers)
     }
     #[doc = "Wraps this body in a [`WithDeferredTrailers`] combinator folding streamed data slices into `state` via `on_data` and emitting optional computed trailers at EOF via `finish`."]
-    #[inline(always)]
+    #[inline]
     fn with_deferred_trailers<S, O, F, T>(self, state: S, on_data: O, finish: F) -> WithDeferredTrailers<Self, S, O, F>
     where
         Self: Sized,
@@ -662,7 +662,7 @@ impl<B, T> WithTrailers<B, T> {
     }
     impl_inner_accessors!(B);
 }
-#[inline(always)]
+#[inline]
 fn poll_with_extra_trailers<B: Body, S, T>(
     inner: &mut B, inner_done: &mut bool, extra_state: &mut S, mut on_data: impl FnMut(&mut S, &B::Data), mut take_extra: impl FnMut(&mut S) -> Option<T>, mut on_err: impl FnMut(&mut S),
 ) -> NextFrame<B::Data, <B::Trailers as MergeTrailers<T>>::Output, B::Error>

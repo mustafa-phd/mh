@@ -496,20 +496,6 @@ struct EncSecCache {
     last_slot: u8,
     arena: Lru4SectionArena<EncSecSlot, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>,
 }
-#[inline(always)]
-fn probe_lru4_set<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize>(arena: &Lru4SectionArena<S, A, SETS, SLOTS>, sig: u64, mut matches: impl FnMut(&S) -> bool) -> Option<(usize, usize, usize)> {
-    let (set, tag) = (Lru4SectionArena::<S, A, SETS, SLOTS>::set_of(sig), Lru4SectionArena::<S, A, SETS, SLOTS>::tag_of(sig));
-    if !arena.has_tag_in_set(set, tag) {
-        return None;
-    }
-    for ord in 0..4 {
-        let idx = arena.slot_idx(set, ord);
-        if arena.tags[idx] == tag && matches(&arena.slots[idx]) {
-            return Some((set, ord, idx));
-        }
-    }
-    None
-}
 impl EncSecCache {
     #[inline(never)]
     fn lookup_mru(&self, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool) -> Option<&[u8]> {
@@ -518,7 +504,7 @@ impl EncSecCache {
     }
     #[inline(always)]
     fn probe_set(&self, sig: u64, headers: &[(&[u8], &[u8])], sens_mask: u32, use_huff: bool) -> Option<(usize, usize, usize)> {
-        probe_lru4_set(&self.arena, sig, |sec| {
+        self.arena.probe_set(sig, |_, sec, _, _| {
             sec.valid && sec.sig == sig && sec.extra.sens_mask == sens_mask && (sec.hdr_len as usize) == headers.len() && sec.extra.use_huff == use_huff && self.arena.kv_matches(sec, headers)
         })
     }
@@ -880,7 +866,7 @@ impl DynSecCache {
     }
     #[inline(always)]
     fn probe_set(&self, sig: u64, headers: &[(&[u8], &[u8])], (sens_mask, drain_before, max_abs): (u32, u64, u64)) -> Option<(usize, usize, usize)> {
-        probe_lru4_set(&self.arena, sig, |ds| {
+        self.arena.probe_set(sig, |_, ds, _, _| {
             ds.valid
                 && ds.sig == sig
                 && ds.extra.sens_mask == sens_mask
@@ -897,7 +883,7 @@ impl DynSecCache {
             return;
         };
         let set = Lru4SectionArena::<DynSecEntry, u32, DYN_ENC_SEC_SETS, DYN_ENC_SEC_SLOTS>::set_of(sig);
-        let (victim, existing_ord) = match probe_lru4_set(&self.arena, sig, |e| e.valid && e.sig == sig && e.extra.sens_mask == sens_mask && (e.hdr_len as usize) == headers.len() && self.arena.kv_matches(e, headers)) {
+        let (victim, existing_ord) = match self.arena.probe_set(sig, |_, e, _, _| e.valid && e.sig == sig && e.extra.sens_mask == sens_mask && (e.hdr_len as usize) == headers.len() && self.arena.kv_matches(e, headers)) {
             Some((_, ord, idx)) => (idx, Some(ord)),
             None => (self.arena.victim_idx(set), None),
         };

@@ -524,8 +524,7 @@ impl<C: StreamCodec> StreamCodec for BoundedDecoder<C> {
         self.guard.reset();
     }
 }
-#[repr(C, align(64))]
-pub(crate) struct Aligned64<T>(pub(crate) T);
+pub(crate) use marbhttp_header_secure::Aligned64;
 static CRC32_TABLES: Aligned64<[[u32; 256]; 8]> = {
     let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;

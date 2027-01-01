@@ -112,7 +112,7 @@ impl Traceparent {
         self
     }
     /// Returns a copy of this `traceparent` with the `sampled` flag bit set or cleared.
-    #[inline(always)]
+    #[inline]
     pub const fn with_sampled(mut self, sampled: bool) -> Self {
         if sampled {
             self.trace_flags |= 0x01;

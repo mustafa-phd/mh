@@ -420,7 +420,7 @@ impl<'a> CspDirectiveEntry<'a> {
 pub struct CspSourceIter<'a> {
     rest: &'a [u8],
 }
-#[inline(always)]
+#[inline]
 fn find_csp_ws(s: &[u8]) -> usize {
     let mut i = 0usize;
     while i + 8 <= s.len() {

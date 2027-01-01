@@ -161,7 +161,7 @@ impl BodyTracker {
     #[doc = "Unbounded stream-delimited tracker (`expected: None`, `max_body: u64::MAX`)."]
     pub const UNBOUNDED: Self = Self { remaining: u64::MAX, has_expected: false };
     #[doc = "Creates a new tracker for an optional `expected` `content-length` and `max_body` cap."]
-    #[inline(always)]
+    #[inline]
     pub const fn new(expected: Option<u64>, max_body: u64) -> Result<Self, BodyTrackerError> {
         match expected {
             Some(cl) if cl > max_body => Err(BodyTrackerError::BodyTooLarge),
@@ -187,7 +187,7 @@ impl BodyTracker {
         }
     }
 }
-#[inline(always)]
+#[inline]
 fn check_eol_at(s: &[u8], i: usize, strict_crlf: bool) -> Result<(usize, usize, bool), SecureError> {
     if s[i] == b'\r' {
         if s.get(i + 1) == Some(&b'\n') {
@@ -230,7 +230,7 @@ fn scan_name_colon_tail(s: &[u8], pos: usize, mut i: usize, strict_crlf: bool, t
     }
     Err(if truncated_large { SecureError::TooLarge } else { SecureError::Parse(ParseError::Invalid) })
 }
-#[inline(always)]
+#[inline]
 fn scan_name_colon_simd(s: &[u8], pos: usize, strict_crlf: bool, truncated_large: bool) -> Result<(usize, bool), SecureError> {
     let mut i = pos;
     while i + 8 <= s.len() {
@@ -429,7 +429,7 @@ fn validate_name_slow(name: &[u8], strict_no_underscores: Option<bool>) -> Resul
     }
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn validate_name_inline(name: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     bail_if!(name.is_empty(), BinaryHttpError::InvalidHeaderName);
     bail_if!(name.len() > cfg.max_name, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
@@ -451,7 +451,7 @@ fn validate_value_ctl_slow(value: &[u8]) -> Result<(), BinaryHttpError> {
     bail_if!(value.iter().any(|&b| is_ctl_byte(b)), BinaryHttpError::InvalidHeaderValue);
     Ok(())
 }
-#[inline(always)]
+#[inline]
 fn validate_value_syntax(value: &[u8]) -> Result<(), BinaryHttpError> {
     if let (Some(&f), Some(&l)) = (value.first(), value.last()) {
         bail_if!(matches!(f, b' ' | b'\t') || matches!(l, b' ' | b'\t'), BinaryHttpError::InvalidHeaderValue);
@@ -499,7 +499,7 @@ pub fn is_forbidden_header_name(name: &[u8]) -> bool {
 fn is_forbidden_regular(name: &[u8], value: &[u8]) -> bool {
     (name == b"te" && value != b"trailers") || is_forbidden_header_name(name)
 }
-#[inline(always)]
+#[inline]
 fn validate_regular_val(name: &[u8], value: &[u8], static_val: bool, non_forbidden: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
     if !non_forbidden {
         bail_if!(is_forbidden_regular(name, value), BinaryHttpError::ForbiddenHeader);
@@ -1223,7 +1223,7 @@ impl<'a> OutboundHeaderValidator<'a> {
             self.push_regular_step(name, value, safe_reg, safe_trl, cfg)
         }
     }
-    #[inline(always)]
+    #[inline]
     fn account(&mut self, nlen: usize, vlen: usize, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
         self.header_count += 1;
         bail_if!(self.header_count > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));

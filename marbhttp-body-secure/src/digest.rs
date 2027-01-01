@@ -22,7 +22,7 @@ use marbhttp_body::body::{Body, BodyFrame, NextFrame};
 use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithm, DigestAlgorithms};
 use marbhttp_body::SizeHint;
 use marbhttp_header_secure::base64;
-use marbhttp_header_secure::digest::{ContentDigest, DigestEntry, ReprDigest};
+use marbhttp_header_secure::digest::{ContentDigest, DigestEntry, ReprDigest, UnencodedDigest};
 marbhttp_body::define_body_error!(
     #[doc = "Errors returned when parsing expected RFC 9530 digests or verifying a streamed body."]
     DigestVerifyError {
@@ -36,14 +36,7 @@ marbhttp_body::define_body_error!(
 /// Constant-time byte-slice equality comparison (no early exit on mismatch).
 #[inline(never)]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    core::hint::black_box(diff) == 0
+    marbhttp_header_secure::sig_crypto::ct_eq(a, b)
 }
 fn decode_fixed_digest<const N: usize>(b64: &[u8]) -> Result<[u8; N], DigestVerifyError> {
     if b64.is_empty() {
@@ -87,6 +80,11 @@ impl DigestVerifier {
     /// Builds a verifier from a parsed RFC 9530 `Repr-Digest` header.
     #[inline]
     pub fn from_repr_digest(header: &ReprDigest<'_>) -> Result<Self, DigestVerifyError> {
+        Self::from_entries(header.iter())
+    }
+    /// Builds a verifier from a parsed `Unencoded-Digest` header.
+    #[inline]
+    pub fn from_unencoded_digest(header: &UnencodedDigest<'_>) -> Result<Self, DigestVerifyError> {
         Self::from_entries(header.iter())
     }
     /// Builds a verifier from an iterator of [`DigestEntry`] items.
@@ -172,6 +170,11 @@ macro_rules! impl_verify_digest_common {
             #[inline]
             pub fn from_repr_digest(inner: $t, header: &ReprDigest<'_>) -> Result<Self, DigestVerifyError> {
                 Ok(Self::new(inner, DigestVerifier::from_repr_digest(header)?))
+            }
+            #[doc = concat!("Wraps `inner` and validates ", $bytes, " against a parsed `Unencoded-Digest` header.")]
+            #[inline]
+            pub fn from_unencoded_digest(inner: $t, header: &UnencodedDigest<'_>) -> Result<Self, DigestVerifyError> {
+                Ok(Self::new(inner, DigestVerifier::from_unencoded_digest(header)?))
             }
             #[doc = concat!("Returns a shared reference to the underlying ", $noun, ".")]
             #[inline(always)]

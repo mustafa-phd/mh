@@ -25,6 +25,50 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
+/// Alias for [`ct_eq`]: compares two byte slices in constant time without early exit on mismatch.
+#[inline]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    ct_eq(a, b)
+}
+
+#[inline]
+fn update_blocks<const B: usize>(block: &mut [u8; B], block_len: &mut usize, mut data: &[u8], mut compress: impl FnMut(&[u8; B])) {
+    if *block_len > 0 {
+        let need = B - *block_len;
+        if data.len() < need {
+            block[*block_len..*block_len + data.len()].copy_from_slice(data);
+            *block_len += data.len();
+            return;
+        }
+        block[*block_len..B].copy_from_slice(&data[..need]);
+        compress(block);
+        *block_len = 0;
+        data = &data[need..];
+    }
+    let (chunks, rem) = data.as_chunks::<B>();
+    for chunk in chunks {
+        compress(chunk);
+    }
+    if !rem.is_empty() {
+        block[..rem.len()].copy_from_slice(rem);
+        *block_len = rem.len();
+    }
+}
+
+#[inline]
+fn finalize_blocks<const B: usize, const PAD_LIMIT: usize>(block: &mut [u8; B], block_len: &mut usize, len_be: &[u8], mut compress: impl FnMut(&[u8; B])) {
+    block[*block_len] = 0x80;
+    *block_len += 1;
+    if *block_len > PAD_LIMIT {
+        block[*block_len..B].fill(0);
+        compress(block);
+        *block_len = 0;
+    }
+    block[*block_len..PAD_LIMIT].fill(0);
+    block[PAD_LIMIT..B].copy_from_slice(len_be);
+    compress(block);
+}
+
 // ============================================================================
 // SHA-256 (FIPS 180-4) & HMAC-SHA256 (RFC 2104)
 // ============================================================================
@@ -98,7 +142,8 @@ pub static SHA256_K: crate::Aligned64<[u32; 64]> = crate::Aligned64([
 ]);
 macro_rules! def_sha2_hmac {
     (
-        struct $name:ident, word = $word:ty, word_bytes = $wb:literal,
+        struct $name:ident, doc = $doc:literal, alg = $alg:literal,
+        word = $word:ty, word_bytes = $wb:literal,
         block = $blk:literal, pad_lim = $pad:literal, digest = $dig:literal,
         rounds = $rnd:literal, len_ty = $lty:ty, k = $k:ident,
         iv = [$($iv:expr),+ $(,)?],
@@ -109,94 +154,131 @@ macro_rules! def_sha2_hmac {
         hmac = $hmac_fn:ident, hmac_doc = $hmac_doc:literal,
         verify = $ver_fn:ident, verify_doc = $ver_doc:literal
     ) => {
-        #[derive(Clone)]
-        struct $name {
+        #[doc = $doc]
+        #[derive(Clone, Debug)]
+        pub struct $name {
             state: [$word; 8],
-            buf: [u8; $blk],
-            buf_len: usize,
+            block: [u8; $blk],
+            block_len: usize,
             total_bytes: $lty,
         }
+        crate::impl_default!($name => Self::new());
         impl $name {
-            const fn new() -> Self {
-                Self { state: [$($iv),+], buf: [0u8; $blk], buf_len: 0, total_bytes: 0 }
+            #[doc = concat!("Output digest size in bytes (`", stringify!($dig), "`).")]
+            pub const DIGEST_LEN: usize = $dig;
+            #[doc = concat!("Internal compression block size in bytes (`", stringify!($blk), "`).")]
+            pub const BLOCK_LEN: usize = $blk;
+            const INIT: [$word; 8] = [$($iv),+];
+            #[doc = concat!("Creates a new ", $alg, " streaming hasher.")]
+            #[inline(always)]
+            pub const fn new() -> Self {
+                Self { state: Self::INIT, block: [0u8; $blk], block_len: 0, total_bytes: 0 }
             }
-            fn compress(state: &mut [$word; 8], block: &[u8; $blk]) {
-                let mut w = [0 as $word; $rnd];
-                let mut i = 0usize;
-                while i < 16 {
-                    let mut bytes = [0u8; $wb];
-                    bytes.copy_from_slice(&block[i * $wb..(i + 1) * $wb]);
-                    w[i] = <$word>::from_be_bytes(bytes);
-                    i += 1;
+            /// Resets the hasher state to its initial value for reuse.
+            #[inline(always)]
+            pub fn reset(&mut self) {
+                self.state = Self::INIT;
+                self.block_len = 0;
+                self.total_bytes = 0;
+            }
+            #[inline(always)]
+            fn encode_state(state: &[$word; 8]) -> [u8; $dig] {
+                let mut out = [0u8; $dig];
+                for (dst, &word) in out.as_chunks_mut::<$wb>().0.iter_mut().zip(state) {
+                    *dst = word.to_be_bytes();
                 }
+                out
+            }
+            #[inline]
+            pub(crate) fn compress(state: &mut [$word; 8], block: &[u8; $blk]) {
+                let mut w = [0 as $word; $rnd];
+                for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<$wb>().0) {
+                    *slot = <$word>::from_be_bytes(*chunk);
+                }
+                let sigma1 = |x: $word| x.rotate_right($w1a) ^ x.rotate_right($w1b) ^ (x >> $w1c);
+                let mut i = 16usize;
                 while i < $rnd {
-                    let s0 = w[i - 15].rotate_right($w0a) ^ w[i - 15].rotate_right($w0b) ^ (w[i - 15] >> $w0c);
-                    let s1 = w[i - 2].rotate_right($w1a) ^ w[i - 2].rotate_right($w1b) ^ (w[i - 2] >> $w1c);
-                    w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-                    i += 1;
+                    let mut t = [0 as $word; 4];
+                    for (j, slot) in t.iter_mut().enumerate() {
+                        let x = w[i + j - 15];
+                        let s0 = x.rotate_right($w0a) ^ x.rotate_right($w0b) ^ (x >> $w0c);
+                        *slot = w[i + j - 16].wrapping_add(s0).wrapping_add(w[i + j - 7]);
+                    }
+                    let w0 = t[0].wrapping_add(sigma1(w[i - 2]));
+                    let w1 = t[1].wrapping_add(sigma1(w[i - 1]));
+                    let w2 = t[2].wrapping_add(sigma1(w0));
+                    let w3 = t[3].wrapping_add(sigma1(w1));
+                    w[i..i + 4].copy_from_slice(&[w0, w1, w2, w3]);
+                    i += 4;
+                }
+                let mut wk = [0 as $word; $rnd];
+                for ((dst, &wi), &ki) in wk.iter_mut().zip(&w).zip(&$k.0) {
+                    *dst = wi.wrapping_add(ki);
                 }
                 let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-                i = 0;
+                macro_rules! round {
+                    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $idx:expr) => {{
+                        let s1 = $e.rotate_right($r1a) ^ $e.rotate_right($r1b) ^ $e.rotate_right($r1c);
+                        let ch = ($e & $f) ^ ((!$e) & $g);
+                        let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(wk[$idx]);
+                        let s0 = $a.rotate_right($r0a) ^ $a.rotate_right($r0b) ^ $a.rotate_right($r0c);
+                        let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+                        $d = $d.wrapping_add(t1);
+                        $h = t1.wrapping_add(s0).wrapping_add(maj);
+                    }};
+                }
+                let mut i = 0usize;
                 while i < $rnd {
-                    let s1 = e.rotate_right($r1a) ^ e.rotate_right($r1b) ^ e.rotate_right($r1c);
-                    let ch = (e & f) ^ ((!e) & g);
-                    let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add($k[i]).wrapping_add(w[i]);
-                    let s0 = a.rotate_right($r0a) ^ a.rotate_right($r0b) ^ a.rotate_right($r0c);
-                    let maj = (a & b) ^ (a & c) ^ (b & c);
-                    let t2 = s0.wrapping_add(maj);
-                    (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
-                    i += 1;
+                    round!(a, b, c, d, e, f, g, h, i);
+                    round!(h, a, b, c, d, e, f, g, i + 1);
+                    round!(g, h, a, b, c, d, e, f, i + 2);
+                    round!(f, g, h, a, b, c, d, e, i + 3);
+                    round!(e, f, g, h, a, b, c, d, i + 4);
+                    round!(d, e, f, g, h, a, b, c, i + 5);
+                    round!(c, d, e, f, g, h, a, b, i + 6);
+                    round!(b, c, d, e, f, g, h, a, i + 7);
+                    i += 8;
                 }
                 for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
                     *dst = dst.wrapping_add(add);
                 }
             }
-            fn update(&mut self, mut data: &[u8]) {
+            #[doc = concat!("Feeds `data` into the ", $alg, " hasher.")]
+            pub fn update(&mut self, data: &[u8]) {
+                if data.is_empty() {
+                    return;
+                }
                 self.total_bytes = self.total_bytes.wrapping_add(data.len() as $lty);
-                if self.buf_len > 0 {
-                    let take = ($blk - self.buf_len).min(data.len());
-                    self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-                    self.buf_len += take;
-                    data = &data[take..];
-                    if self.buf_len == $blk {
-                        let block = self.buf;
-                        Self::compress(&mut self.state, &block);
-                        self.buf_len = 0;
-                    }
-                }
-                while let Some((chunk, rest)) = data.split_first_chunk::<$blk>() {
-                    Self::compress(&mut self.state, chunk);
-                    data = rest;
-                }
-                if !data.is_empty() {
-                    self.buf[..data.len()].copy_from_slice(data);
-                    self.buf_len = data.len();
-                }
+                let state = &mut self.state;
+                update_blocks::<$blk>(&mut self.block, &mut self.block_len, data, |blk| Self::compress(state, blk));
             }
-            fn finalize(mut self) -> [u8; $dig] {
-                let bit_len = self.total_bytes.wrapping_mul(8);
-                self.buf[self.buf_len] = 0x80;
-                self.buf_len += 1;
-                if self.buf_len > $pad {
-                    self.buf[self.buf_len..$blk].fill(0);
-                    let block = self.buf;
-                    Self::compress(&mut self.state, &block);
-                    self.buf_len = 0;
-                }
-                self.buf[self.buf_len..$pad].fill(0);
-                self.buf[$pad..$blk].copy_from_slice(&bit_len.to_be_bytes());
-                let block = self.buf;
-                Self::compress(&mut self.state, &block);
-                let mut out = [0u8; $dig];
-                for i in 0..8 {
-                    out[i * $wb..(i + 1) * $wb].copy_from_slice(&self.state[i].to_be_bytes());
-                }
+            #[doc = concat!("Finalizes the ", $alg, " computation and returns the ", stringify!($dig), "-byte digest.")]
+            #[inline]
+            pub fn finalize(mut self) -> [u8; $dig] {
+                self.finalize_reset()
+            }
+            #[doc = concat!("Finalizes the ", $alg, " computation, returns the ", stringify!($dig), "-byte digest, and resets the hasher for reuse.")]
+            pub fn finalize_reset(&mut self) -> [u8; $dig] {
+                let len_be = self.total_bytes.wrapping_mul(8).to_be_bytes();
+                let state = &mut self.state;
+                finalize_blocks::<$blk, $pad>(&mut self.block, &mut self.block_len, &len_be, |blk| Self::compress(state, blk));
+                let out = Self::encode_state(&self.state);
+                self.reset();
                 out
             }
-            fn digest(data: &[u8]) -> [u8; $dig] {
-                let mut h = Self::new();
-                h.update(data);
-                h.finalize()
+            #[doc = concat!("Computes the ", $alg, " digest of `data` in one shot.")]
+            #[inline]
+            pub fn digest(data: &[u8]) -> [u8; $dig] {
+                let mut state = Self::INIT;
+                let (chunks, rem) = data.as_chunks::<$blk>();
+                for chunk in chunks {
+                    Self::compress(&mut state, chunk);
+                }
+                let (mut block, mut block_len) = ([0u8; $blk], rem.len());
+                block[..block_len].copy_from_slice(rem);
+                let len_be = (data.len() as $lty).wrapping_mul(8).to_be_bytes();
+                finalize_blocks::<$blk, $pad>(&mut block, &mut block_len, &len_be, |blk| Self::compress(&mut state, blk));
+                Self::encode_state(&state)
             }
         }
         #[doc = $hmac_doc]
@@ -231,7 +313,8 @@ macro_rules! def_sha2_hmac {
     };
 }
 def_sha2_hmac! {
-    struct Sha256, word = u32, word_bytes = 4,
+    struct Sha256, doc = "Pure-safe, `no_std` FIPS 180-4 SHA-256 streaming hasher.", alg = "SHA-256",
+    word = u32, word_bytes = 4,
     block = 64, pad_lim = 56, digest = 32, rounds = 64, len_ty = u64, k = SHA256_K,
     iv = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19],
     s0_w = (7, 18, 3), s1_w = (17, 19, 10),
@@ -328,13 +411,88 @@ pub static SHA512_K: crate::Aligned64<[u64; 80]> = crate::Aligned64([
     0x6c44_198c_4a47_5817,
 ]);
 def_sha2_hmac! {
-    struct Sha512, word = u64, word_bytes = 8,
+    struct Sha512, doc = "Pure-safe, `no_std` FIPS 180-4 SHA-512 streaming hasher.", alg = "SHA-512",
+    word = u64, word_bytes = 8,
     block = 128, pad_lim = 112, digest = 64, rounds = 80, len_ty = u128, k = SHA512_K,
     iv = [0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1, 0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179],
     s0_w = (1, 8, 7), s1_w = (19, 61, 6),
     s0_r = (28, 34, 39), s1_r = (14, 18, 41),
     hmac = hmac_sha512, hmac_doc = "Computes an RFC 2104 HMAC-SHA512 authentication tag over `msg` using `key`.",
     verify = verify_hmac_sha512, verify_doc = "Verifies an RFC 2104 HMAC-SHA512 tag in constant time."
+}
+
+/// Pure-safe, `no_std` FIPS 180-4 SHA-384 streaming hasher sharing [`Sha512`] compression and `SHA512_K`.
+#[derive(Clone, Debug)]
+pub struct Sha384 {
+    state: [u64; 8],
+    block: [u8; 128],
+    block_len: usize,
+    total_bytes: u128,
+}
+crate::impl_default!(Sha384 => Self::new());
+impl Sha384 {
+    /// Output digest size in bytes (`48`).
+    pub const DIGEST_LEN: usize = 48;
+    /// Internal compression block size in bytes (`128`).
+    pub const BLOCK_LEN: usize = 128;
+    const INIT: [u64; 8] = [0xcbbb_9d5d_c105_9ed8, 0x629a_292a_367c_d507, 0x9159_015a_3070_dd17, 0x152f_ecd8_f70e_5939, 0x6733_2667_ffc0_0b31, 0x8eb4_4a87_6858_1511, 0xdb0c_2e0d_64f9_8fa7, 0x47b5_481d_befa_4fa4];
+    /// Creates a new SHA-384 streaming hasher.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { state: Self::INIT, block: [0u8; 128], block_len: 0, total_bytes: 0 }
+    }
+    /// Resets the hasher state to its initial value for reuse.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.state = Self::INIT;
+        self.block_len = 0;
+        self.total_bytes = 0;
+    }
+    #[inline]
+    fn encode_state(state: &[u64; 8]) -> [u8; 48] {
+        let mut out = [0u8; 48];
+        for (dst, &word) in out.as_chunks_mut::<8>().0.iter_mut().zip(&state[..6]) {
+            *dst = word.to_be_bytes();
+        }
+        out
+    }
+    /// Feeds `data` into the SHA-384 hasher.
+    pub fn update(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u128);
+        let state = &mut self.state;
+        update_blocks::<128>(&mut self.block, &mut self.block_len, data, |blk| Sha512::compress(state, blk));
+    }
+    /// Finalizes the SHA-384 computation and returns the 48-byte digest.
+    #[inline]
+    pub fn finalize(mut self) -> [u8; 48] {
+        self.finalize_reset()
+    }
+    /// Finalizes the SHA-384 computation, returns the 48-byte digest, and resets the hasher for reuse.
+    pub fn finalize_reset(&mut self) -> [u8; 48] {
+        let len_be = self.total_bytes.wrapping_mul(8).to_be_bytes();
+        let state = &mut self.state;
+        finalize_blocks::<128, 112>(&mut self.block, &mut self.block_len, &len_be, |blk| Sha512::compress(state, blk));
+        let out = Self::encode_state(&self.state);
+        self.reset();
+        out
+    }
+    /// Computes the SHA-384 digest of `data` in one shot.
+    #[inline]
+    pub fn digest(data: &[u8]) -> [u8; 48] {
+        let mut state = Self::INIT;
+        let (chunks, rem) = data.as_chunks::<128>();
+        for chunk in chunks {
+            Sha512::compress(&mut state, chunk);
+        }
+        let (mut block, mut block_len) = ([0u8; 128], rem.len());
+        block[..block_len].copy_from_slice(rem);
+        let len_be = (data.len() as u128).wrapping_mul(8).to_be_bytes();
+        finalize_blocks::<128, 112>(&mut block, &mut block_len, &len_be, |blk| Sha512::compress(&mut state, blk));
+        Self::encode_state(&state)
+    }
 }
 
 // ============================================================================
