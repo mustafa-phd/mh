@@ -1540,6 +1540,19 @@ doc_struct_enum!(#[doc = "One step from the explicit-advance pull API (`step()`)
     End => "Body finished; carries raw trailer block slice and total wire bytes consumed." { trailers: &'a [u8] => "Raw validated trailer block slice (empty if none).", consumed: usize => "Number of input bytes to advance past the body terminator.", }
     Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input bytes already consumed before stalling.", }
 });
+#[doc = "Outcome of a zero-copy vectored batch decode call on [`BodyDecoder::decode_batch_slices`] or [`BodyDecoder::decode_batch_io_slices`]."]
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BatchDecodeStep<'a> {
+    #[doc = "Number of non-empty body data slices written into the caller's output slice array."]
+    pub slices: usize,
+    #[doc = "Total wire bytes consumed from the input buffer."]
+    pub consumed: usize,
+    #[doc = "Raw validated trailer block slice when `finished` is `true` (empty otherwise)."]
+    pub trailers: &'a [u8],
+    #[doc = "`true` when the body reached its framing end within the input buffer."]
+    pub finished: bool,
+}
 doc_struct_enum!(#[doc = "Outcome of a bounded [`BodyDecoder::drain`] call."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum DrainStep {
     Done => "Body finished cleanly within the drain budget; advance caller buffer by `consumed`." { consumed: usize => "Total input wire bytes consumed from `buf`.", }
     Incomplete => "More input bytes are needed to finish draining; advance caller buffer by `consumed`." { consumed: usize => "Total input wire bytes consumed from `buf`.", }
@@ -3131,7 +3144,24 @@ impl ChunkedPullCore {
             let (raw, shift) = ((u64::from_le_bytes(*h8) & ((1u64 << (n * 8)) - 1)) | ((CRLF_U16 as u64) << (n * 8)), ((8 - hdr) * 8) as u8);
             (self.remaining, self.trailer_cursor, self.trailer_count, self.hex_digits, self.scan_phase, self.state) = (raw << (shift as u32), (step - 9) as u32, self.total as u32, hdr as u8, shift, PS::SizeCached);
         } else {
-            (self.trailer_cursor, self.remaining) = (0, 0);
+            (self.trailer_cursor, self.remaining, self.hex_digits) = (0, 0, 0);
+        }
+    }
+    #[inline(never)]
+    fn save_partial_hdr_cache(&mut self, buf: &[u8], n: usize, sz: usize) {
+        let (hdr, step) = (n + 2, n + sz + 4);
+        if (3..=6).contains(&hdr)
+            && (4..=0xFFFF).contains(&sz)
+            && step >= 10
+            && self.total <= u32::MAX as u64
+            && let Some(h4) = buf.first_chunk::<4>()
+        {
+            let mask = if n == 4 { u32::MAX } else { (1u32 << (n * 8)) - 1 };
+            let hex_u32 = u32::from_le_bytes(*h4) & mask;
+            let shift = ((8 - hdr) * 8) as u8;
+            (self.trailer_cursor, self.trailer_count, self.hex_digits, self.scan_phase) = ((step - 9) as u32, hex_u32, (hdr as u8) | 0x80, shift);
+        } else {
+            self.hex_digits = 0;
         }
     }
     #[inline(always)]
@@ -3160,12 +3190,12 @@ impl ChunkedPullCore {
     fn flush_cached_read(&mut self) {
         if self.state == PS::SizeCached {
             self.read = self.wire_read();
-            (self.state, self.trailer_cursor, self.trailer_count, self.remaining) = (PS::Size, 0, 0, 0);
+            (self.state, self.trailer_cursor, self.trailer_count, self.remaining, self.hex_digits) = (PS::Size, 0, 0, 0, 0);
         }
     }
     #[inline(always)]
     fn clear_aux(&mut self) {
-        (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining) = (0, 0, 0, 0);
+        (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining, self.hex_digits) = (0, 0, 0, 0, 0);
     }
     #[inline(always)]
     fn finish_done(&mut self, read: u64) {
@@ -3487,10 +3517,14 @@ impl ChunkedPullCore {
                 self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
             }
             (self.total, self.read, self.state) = (new_total, new_read, if hit { PS::Size } else { PS::DataCrlf });
-            if n_hex != 0 && new_total >= (new_read >> 2) {
-                self.set_hdr_cache(s, n_hex, sz);
+            if n_hex != 0 && ext == 0 && new_total >= (new_read >> 2) {
+                if hit {
+                    self.set_hdr_cache(s, n_hex, sz);
+                } else {
+                    self.save_partial_hdr_cache(s, n_hex, sz);
+                }
             } else {
-                (self.trailer_cursor, self.remaining) = (0, 0);
+                (self.trailer_cursor, self.remaining, self.hex_digits) = (0, 0, 0);
             }
             return Some(Step::Data { data, consumed: adv });
         }
@@ -3502,6 +3536,13 @@ impl ChunkedPullCore {
             self.budget_bytes = self.budget_bytes.saturating_add(ext.min(u32::MAX as usize) as u32);
         }
         (self.read, self.state) = (new_read, PS::Data);
+        let full_total = total + sz_u64;
+        let full_read = read + (base + hdr) as u64 + sz_u64 + 2;
+        if n_hex != 0 && ext == 0 && full_total >= (full_read >> 2) {
+            self.save_partial_hdr_cache(s, n_hex, sz_u64 as usize);
+        } else {
+            self.hex_digits = 0;
+        }
         if !after.is_empty() {
             (self.remaining, self.total) = (sz_u64 - after.len() as u64, new_total);
             Some(Step::Data { data: after, consumed: buf.len() })
@@ -3510,8 +3551,53 @@ impl ChunkedPullCore {
             Some(Step::Incomplete { consumed: buf.len() })
         }
     }
+    #[inline(always)]
+    fn is_incomplete_fast_hdr(s: &[u8]) -> bool {
+        if s.is_empty() {
+            return true;
+        }
+        if s.len() > 5 {
+            return false;
+        }
+        let body = if s[s.len() - 1] == b'\r' { &s[..s.len() - 1] } else { s };
+        !body.is_empty() && body.len() <= 4 && body.iter().all(u8::is_ascii_hexdigit)
+    }
     #[inline(never)]
     fn step_slow_size<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
+        if (self.hex_digits & 0x80) != 0
+            && self.state == PS::Size
+            && self.trailer_cursor != 0
+            && self.read - self.total < 102_390
+            && let Some(h8) = buf.first_chunk::<8>()
+        {
+            let hdr = (self.hex_digits & 7) as usize;
+            let n = hdr - 2;
+            let raw = u64::from(self.trailer_count) | ((CRLF_U16 as u64) << (n * 8));
+            let shift = self.scan_phase as u32;
+            if ((u64::from_le_bytes(*h8) << shift) ^ (raw << shift)) == 0 {
+                let step = (self.trailer_cursor as usize) + 9;
+                let sz = step - hdr - 2;
+                let nt_full = self.total + sz as u64;
+                if nt_full <= policy.max_body() {
+                    let after = &buf[hdr..];
+                    if after.len() < sz {
+                        self.total += after.len() as u64;
+                        self.read += buf.len() as u64;
+                        self.remaining = (sz - after.len()) as u64;
+                        self.state = PS::Data;
+                        return Ok(Step::Data { data: after, consumed: buf.len() });
+                    }
+                    let (data, rest) = after.split_at(sz);
+                    let hit = starts_with_crlf(rest);
+                    let adv = hdr + sz + usize::from(hit) * 2;
+                    self.total = nt_full;
+                    self.read += adv as u64;
+                    self.remaining = 0;
+                    self.state = if hit { PS::Size } else { PS::DataCrlf };
+                    return Ok(Step::Data { data, consumed: adv });
+                }
+            }
+        }
         self.flush_cached_read();
         let (total, read) = (self.total, self.read);
         if read - total < 102_390 {
@@ -3523,6 +3609,8 @@ impl ChunkedPullCore {
                 PS::DataCrlf => {
                     if let [b'\r', b'\n', rest @ ..] = buf {
                         (2, rest)
+                    } else if buf == b"\r" {
+                        return Ok(Step::Incomplete { consumed: 0 });
                     } else {
                         return self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer);
                     }
@@ -3536,6 +3624,13 @@ impl ChunkedPullCore {
             let ((mb, me, _), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
             if let Some(st) = self.try_fast_chunk(buf, base, s, mb, me, max_ext_total) {
                 return Ok(st);
+            }
+            if Self::is_incomplete_fast_hdr(s) {
+                if base == 2 {
+                    (self.read, self.state) = (read + 2, PS::Size);
+                    return Ok(Step::Incomplete { consumed: 2 });
+                }
+                return Ok(Step::Incomplete { consumed: 0 });
             }
         }
         self.step_slow_rare::<STREAM, P, F>(buf, policy, on_trailer)
@@ -4392,6 +4487,57 @@ impl<P: BodyPolicy> BodyDecoder<P> {
     #[inline(always)]
     pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], mut on_trailer: F) -> Result<Step<'a>, P::Error> {
         self.step_fast_or(buf, |s, b| s.step_with_trailers_slow(b, &mut on_trailer))
+    }
+    #[doc = "Decodes up to `out.len()` non-empty zero-copy body slices from `buf` in a single call, returning a [`BatchDecodeStep`]."]
+    #[inline]
+    pub fn decode_batch_slices<'a>(&mut self, buf: &'a [u8], out: &mut [&'a [u8]]) -> Result<BatchDecodeStep<'a>, P::Error> {
+        self.decode_batch_with(buf, out.len(), |i, s| out[i] = s)
+    }
+    #[cfg(feature = "std")]
+    #[doc = "Decodes up to `out.len()` non-empty zero-copy [`std::io::IoSlice`] body slices from `buf` in a single call for `write_vectored`, returning a [`BatchDecodeStep`]."]
+    #[inline]
+    pub fn decode_batch_io_slices<'a>(&mut self, buf: &'a [u8], out: &mut [std::io::IoSlice<'a>]) -> Result<BatchDecodeStep<'a>, P::Error> {
+        self.decode_batch_with(buf, out.len(), |i, s| out[i] = std::io::IoSlice::new(s))
+    }
+    #[inline(always)]
+    fn decode_batch_with<'a>(&mut self, buf: &'a [u8], max_slices: usize, mut write_slice: impl FnMut(usize, &'a [u8])) -> Result<BatchDecodeStep<'a>, P::Error> {
+        let (mut pos, mut count) = (0usize, 0usize);
+        let max_body = self.config.max_body();
+        while count < max_slices {
+            if self.core.state == PS::SizeCached {
+                while count < max_slices
+                    && let Some((data, consumed)) = self.core.step_fast_cached(&buf[pos..], max_body)
+                {
+                    pos += consumed;
+                    if !data.is_empty() {
+                        write_slice(count, data);
+                        count += 1;
+                    }
+                }
+                if count == max_slices {
+                    break;
+                }
+            }
+            match self.step(&buf[pos..])? {
+                Step::Data { data, consumed } => {
+                    pos += consumed;
+                    if !data.is_empty() {
+                        write_slice(count, data);
+                        count += 1;
+                    }
+                    if consumed == 0 {
+                        break;
+                    }
+                }
+                Step::End { trailers, consumed } => {
+                    return Ok(BatchDecodeStep { slices: count, consumed: pos + consumed, trailers, finished: true });
+                }
+                Step::Incomplete { consumed } => {
+                    return Ok(BatchDecodeStep { slices: count, consumed: pos + consumed, trailers: &[], finished: false });
+                }
+            }
+        }
+        Ok(BatchDecodeStep { slices: count, consumed: pos, trailers: &[], finished: false })
     }
     #[doc = "Verifies end-of-stream state on connection EOF (or completes a close-delimited body)."]
     #[inline(always)]
