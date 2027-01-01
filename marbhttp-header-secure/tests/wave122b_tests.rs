@@ -1358,3 +1358,218 @@ mod wave122b_pool_alloc {
         assert_eq!(pool.acquire_mux_stream(&k1, 70), Err(PoolError::Draining));
     }
 }
+
+mod polish_regressions_nostd {
+    use marbhttp_header_secure::browser_sec::{BrowserSecError, ClearSiteData};
+    use marbhttp_header_secure::uri::{
+        _fast_canonical_ipv4, encode_query_pairs, encode_query_pairs_checked, normalize_path, parse_authority_bytes, resolve_reference, Decoded, HostKind, QueryBuildError, QueryEncoder, SinkQueryBuilder, UriBuildError,
+    };
+    use marbhttp_header_secure::SliceSink;
+
+    #[test]
+    fn clear_site_data_rfc9651_quoted_commas_and_escapes() {
+        assert_eq!(ClearSiteData::parse(b"\"cache\", \"ext,val\""), Ok(ClearSiteData::CACHE));
+        assert_eq!(ClearSiteData::parse(b"\"ext,first\", \"cookies\", \"a,b,c\""), Ok(ClearSiteData::COOKIES));
+        assert_eq!(ClearSiteData::parse(b"\"ext\\\"a,b\", \"storage\""), Ok(ClearSiteData::STORAGE));
+        assert_eq!(ClearSiteData::parse(b"\"ext\\\\,val\", \"clientHints\""), Ok(ClearSiteData::CLIENT_HINTS));
+        assert_eq!(ClearSiteData::parse(b"\"ext\\\\\\\\\", \"executionContexts\""), Ok(ClearSiteData::EXECUTION_CONTEXTS));
+        assert_eq!(ClearSiteData::parse(b"\"cache\", \"ext\\\"quoted\\\"\", \"cookies\""), Ok(ClearSiteData::CACHE | ClearSiteData::COOKIES));
+
+        for bad in [
+            b"\"a,b\", \"c,d\"".as_slice(),
+            b"\"cache\", \"unterminated,val",
+            b"\"cache\", \"bad\\x,val\"",
+            b"\"cache\", \"\"",
+            b"\"cache\",",
+            b", \"cache\"",
+            b"\"cache\",, \"cookies\"",
+            b"\"cache\" \"cookies\"",
+            b"\"cache\", \"ctl\x01,val\"",
+        ] {
+            assert_eq!(ClearSiteData::parse(bad), Err(BrowserSecError::InvalidValue), "bad={bad:?}");
+        }
+    }
+
+    #[test]
+    fn uri_query_builders_ipv4_and_dot_segment_edge_cases() {
+        // QueryEncoder / SinkQueryBuilder / encode_query_pairs parity and atomic control-byte rollback.
+        let mut b1 = [0u8; 64];
+        let mut s1 = SliceSink::new(&mut b1);
+        let mut qe = QueryEncoder::new(&mut s1);
+        qe.pair(b"a b", b"1&2").unwrap().flag(b"ok").unwrap();
+        assert_eq!(qe.pair(b"bad\r\n", b"x").err(), Some(UriBuildError::InvalidControlByte));
+        let n1 = qe.bytes_written();
+        assert_eq!(&b1[..n1], b"a%20b=1%262&ok");
+
+        let mut b2 = [0u8; 64];
+        let mut s2 = SliceSink::new(&mut b2);
+        let mut sb = SinkQueryBuilder::with_leading_question_mark(&mut s2);
+        sb.append_pair(b"a b", b"1&2").unwrap().append_flag(b"ok").unwrap();
+        assert_eq!(sb.append_pair(b"k", b"v\x00").unwrap_err(), QueryBuildError::ControlChar);
+        let n2 = sb.finish();
+        assert_eq!(&b2[..n2], b"?a%20b=1%262&ok");
+
+        let mut b3 = [0u8; 64];
+        let n3 = encode_query_pairs(&[(b"a b".as_slice(), b"1&2".as_slice())], &mut SliceSink::new(&mut b3)).unwrap();
+        assert_eq!(&b3[..n3], b"a%20b=1%262");
+        assert_eq!(encode_query_pairs_checked(&[(b"k".as_slice(), b"v\x7f".as_slice())], &mut SliceSink::new(&mut b3)), Err(QueryBuildError::ControlChar));
+
+        // IPv4 canonical & authority edge cases.
+        assert!(_fast_canonical_ipv4(b"0.0.0.0"));
+        assert!(_fast_canonical_ipv4(b"255.255.255.255"));
+        assert!(!_fast_canonical_ipv4(b"01.2.3.4"));
+        assert!(!_fast_canonical_ipv4(b"256.0.0.1"));
+        assert!(!_fast_canonical_ipv4(b"1.2.3"));
+        assert!(!_fast_canonical_ipv4(b"1.2.3.4.5"));
+        let auth = parse_authority_bytes(b"192.0.2.1:8443").unwrap();
+        assert_eq!((auth.kind(), auth.host_slice(b"192.0.2.1:8443"), auth.port()), (HostKind::Ipv4, b"192.0.2.1".as_slice(), Some(8443)));
+
+        // Dot-segment edge cases including query/fragment delimiters and dot-prefixed segments like `/.well-known`.
+        let mut out = [0u8; 128];
+        let n = {
+            let mut sink = SliceSink::new(&mut out);
+            resolve_reference(b"https://example.com/a/b/c", b"../d/.?x=1#frag", &mut sink).unwrap()
+        };
+        assert_eq!(&out[..n], b"https://example.com/a/d/?x=1");
+        let n = {
+            let mut sink = SliceSink::new(&mut out);
+            resolve_reference(b"https://example.com/a/b/c", b"../../.well-known/acme", &mut sink).unwrap()
+        };
+        assert_eq!(&out[..n], b"https://example.com/.well-known/acme");
+        let mut sink = SliceSink::new(&mut out);
+        let dec = normalize_path(b"/.well-known/security.txt", &mut sink).unwrap();
+        assert_eq!(dec, Decoded::Borrowed(b"/.well-known/security.txt".as_slice()));
+    }
+}
+
+#[cfg(feature = "proto-h2-h3")]
+mod polish_capsule_bounds {
+    use marbhttp_header_secure::capsule::{decode_raw_capsule, encode_raw_capsule_header, encode_raw_capsule_parts, CapsuleCodecError};
+    use marbhttp_header_secure::varint::MAX_VARINT;
+    use marbhttp_header_secure::{ByteSink, SliceSink};
+
+    #[test]
+    fn capsule_codec_strict_upper_bounds() {
+        let mut hdr = [0u8; 16];
+        assert_eq!(encode_raw_capsule_header(MAX_VARINT + 1, 0, &mut hdr), Err(CapsuleCodecError::VarIntOverflow));
+        assert_eq!(encode_raw_capsule_header(0, MAX_VARINT + 1, &mut hdr), Err(CapsuleCodecError::VarIntOverflow));
+
+        let mut buf = [0u8; 32];
+        let mut sink = SliceSink::new(&mut buf);
+        let n = encode_raw_capsule_parts(0x00, b"", b"0123456789", &mut sink).unwrap();
+        assert_eq!(decode_raw_capsule(&buf[..n], 9), Err(CapsuleCodecError::TooLarge));
+        assert_eq!(decode_raw_capsule(&buf[..n], 10).unwrap().1, b"0123456789");
+
+        // Multi-byte varint length bound check.
+        let mut big = [0u8; 80];
+        let mut big_sink = SliceSink::new(&mut big);
+        let bn = encode_raw_capsule_parts(0x190b_4d3d, b"", &[0xaa; 65], &mut big_sink).unwrap();
+        assert_eq!(decode_raw_capsule(&big[..bn], 64), Err(CapsuleCodecError::TooLarge));
+        assert_eq!(decode_raw_capsule(&big[..bn], 65).unwrap().1.len(), 65);
+
+        // Undersized destination sink rolls back atomically.
+        let mut tiny = [0u8; 4];
+        let mut tiny_sink = SliceSink::new(&mut tiny);
+        assert_eq!(encode_raw_capsule_parts(0x00, b"ab", b"cdef", &mut tiny_sink), Err(CapsuleCodecError::BufferTooSmall));
+        assert!(tiny_sink.is_empty());
+    }
+}
+
+#[cfg(all(feature = "alloc", feature = "extensions"))]
+mod polish_proxy_status_bounds {
+    use marbhttp_header_secure::compression_dict::{DictionaryMatchPolicy, UseAsDictionary};
+    use marbhttp_header_secure::proxy_status::{encode_proxy_status_entry, parse_proxy_status, ProxyStatusEntry, ProxyStatusError, MAX_PROXY_STATUS_PARAM_LEN};
+
+    #[test]
+    fn proxy_status_escaped_string_param_len_bound_and_dict_dot_segments() {
+        // 600 quotes expand to 1200 escaped wire bytes (> MAX_PROXY_STATUS_PARAM_LEN = 1024).
+        let over_escaped = "\"".repeat(600);
+        for entry in [
+            ProxyStatusEntry::with_string(over_escaped.as_str()),
+            ProxyStatusEntry::with_token("p").with_next_hop(over_escaped.as_str()),
+            ProxyStatusEntry::with_token("p").with_details(over_escaped.as_str()),
+            ProxyStatusEntry::with_token("p").with_rcode(over_escaped.as_str()),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(encode_proxy_status_entry(&entry, &mut out), Err(ProxyStatusError::InvalidHeaderValue));
+            assert!(out.is_empty());
+        }
+
+        // 512 quotes expand to exactly 1024 escaped wire bytes (== MAX_PROXY_STATUS_PARAM_LEN) and roundtrip cleanly.
+        let exact_escaped = "\"".repeat(MAX_PROXY_STATUS_PARAM_LEN / 2);
+        let entry = ProxyStatusEntry::with_token("p").with_details(exact_escaped.as_str());
+        let mut wire = Vec::new();
+        encode_proxy_status_entry(&entry, &mut wire).unwrap();
+        let parsed = parse_proxy_status(&wire).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].details.as_deref(), Some(exact_escaped.as_str()));
+
+        // compression_dict dot-segment fast path preserves `/.well-known` while resolving real `/../` dot-segments.
+        let pol = DictionaryMatchPolicy::new();
+        let uad_wk = UseAsDictionary::parse(b"match=\"/.well-known/*\"").unwrap();
+        assert!(pol.matches_request(&uad_wk, b"https://example.com/dict", b"https://example.com/.well-known/asset.js", None));
+        let uad_dot = UseAsDictionary::parse(b"match=\"/a/b/../c/*.js\"").unwrap();
+        assert!(pol.matches_request(&uad_dot, b"https://example.com/dict", b"https://example.com/a/c/app.js", None));
+    }
+}
+
+#[cfg(all(feature = "alloc", feature = "crypto"))]
+mod polish_http_sig_large_dup {
+    use marbhttp_header_secure::http_sig::{encode_signature_base, parse_signature_input, ComponentId, DerivedComponent, HttpSigError, SignatureParams, MAX_COVERED_COMPONENTS};
+    use marbhttp_header_secure::{ByteSink, SliceSink};
+
+    #[test]
+    fn http_sig_large_dup_table_collisions_and_bounds() {
+        // Build a valid Signature-Input with 64 distinct components (max allowed, exercises LargeDupTable).
+        let mut hdr = String::from("sig1=(");
+        for i in 0..MAX_COVERED_COMPONENTS {
+            if i > 0 {
+                hdr.push(' ');
+            }
+            hdr.push_str(&format!("\"x-h-{i}\""));
+        }
+        hdr.push_str(");created=1700000000");
+        let entries: Vec<_> = parse_signature_input(hdr.as_bytes()).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].components().count(), MAX_COVERED_COMPONENTS);
+
+        // Duplicate at index 8 (transition into LargeDupTable), index 9, and index 63.
+        for dup_pos in [8usize, 9, MAX_COVERED_COMPONENTS - 1] {
+            let mut bad = String::from("sig1=(");
+            for i in 0..=dup_pos {
+                if i > 0 {
+                    bad.push(' ');
+                }
+                let idx = if i == dup_pos { 0 } else { i };
+                bad.push_str(&format!("\"x-h-{idx}\""));
+            }
+            bad.push(')');
+            let err = parse_signature_input(bad.as_bytes()).next().unwrap().unwrap_err();
+            assert_eq!(err, HttpSigError::DuplicateComponent, "dup_pos={dup_pos}");
+        }
+
+        // 65 distinct components exceeds MAX_COVERED_COMPONENTS.
+        let mut over = String::from("sig1=(");
+        for i in 0..=MAX_COVERED_COMPONENTS {
+            if i > 0 {
+                over.push(' ');
+            }
+            over.push_str(&format!("\"x-h-{i}\""));
+        }
+        over.push(')');
+        assert_eq!(parse_signature_input(over.as_bytes()).next().unwrap().unwrap_err(), HttpSigError::InvalidComponent);
+
+        // Erased encode_signature_base succeeds on SliceSink and rolls back atomically on overflow.
+        let comps = [ComponentId::derived(DerivedComponent::Method), ComponentId::field(b"host")];
+        let params = SignatureParams::new().with_created(1700000000);
+        let mut buf = [0u8; 128];
+        let mut sink = SliceSink::new(&mut buf);
+        let n = encode_signature_base(&comps, &params, |c| if c.name == b"@method" { Some(b"GET".as_slice()) } else { Some(b"example.com".as_slice()) }, &mut sink).unwrap();
+        assert!(buf[..n].starts_with(b"\"@method\": GET\n\"host\": example.com\n"));
+
+        let mut tiny = [0u8; 12];
+        let mut tiny_sink = SliceSink::new(&mut tiny);
+        assert_eq!(encode_signature_base(&comps, &params, |_| Some(b"v".as_slice()), &mut tiny_sink), Err(HttpSigError::Overflow));
+        assert!(tiny_sink.is_empty());
+    }
+}

@@ -953,14 +953,13 @@ where
     ensure!(saw_any, ForwardedError::Empty);
     Ok(last_untrusted)
 }
-#[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."]
-#[inline]
-pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
+#[inline(never)]
+fn append_x_forwarded_for_dyn(existing: Option<&[u8]>, ip: &[u8], out: &mut dyn ByteSink) -> Result<usize, ForwardedError> {
     let ip = trim_ows(ip);
     ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode);
     append_with_existing(
         existing,
-        &mut crate::sink::DynSinkRef(out),
+        out,
         |r| {
             ensure!(!r.is_empty(), ForwardedError::Empty);
             let (seg, nx) = split_byte_swar(r, b',');
@@ -969,6 +968,11 @@ pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip:
         },
         |s| Ok(s.try_extend_from_slice(ip)?),
     )
+}
+#[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."]
+#[inline]
+pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
+    append_x_forwarded_for_dyn(existing, ip, &mut crate::sink::DynSinkRef(out))
 }
 #[doc = "Parses and validates an `X-Forwarded-Proto` scheme (RFC 3986 scheme syntax)."]
 #[inline]

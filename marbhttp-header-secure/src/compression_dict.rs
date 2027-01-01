@@ -484,12 +484,12 @@ impl DictionaryMatchPolicy {
         let pat_path: &[u8] = if pat_path_raw.is_empty() && pat_query.is_some() {
             // Query-only pattern like "?v=*" inherits the dictionary's path.
             let dict_path = extract_path_and_query_parts(strip_fragment(dict_uri)).0;
-            if has_dot_segment(dict_path) {
+            if crate::uri::slice_has_dot_segment(dict_path) {
                 return self.matches_request_resolve_dot_path(dict_path, pat_query, req_path, req_query);
             }
             dict_path
         } else if pat_path_raw.starts_with(b"/") {
-            if has_dot_segment(pat_path_raw) {
+            if crate::uri::slice_has_dot_segment(pat_path_raw) {
                 return self.matches_request_resolve_dot_path(pat_path_raw, pat_query, req_path, req_query);
             }
             pat_path_raw
@@ -533,7 +533,7 @@ impl DictionaryMatchPolicy {
         }
         let (req_path_raw, req_query) = extract_path_and_query_parts(req_no_frag);
         let (pat_path_raw, pat_query) = split_query(pat_no_frag);
-        if has_dot_segment(req_path_raw) {
+        if crate::uri::slice_has_dot_segment(req_path_raw) {
             return self.matches_request_req_dots(pat_path_raw, pat_query, dict_uri, req_path_raw, req_query);
         }
         self.matches_request_paths(pat_path_raw, pat_query, dict_uri, req_path_raw, req_query)
@@ -645,7 +645,7 @@ fn normalize_full_uri<'a, const N: usize>(scheme: &[u8], rest: &'a [u8], out: &m
     }
     let path_raw = if sl < q { &rest[sl..q] } else { b"/".as_slice() };
     let query = if q < rest.len() { Some(&rest[q + 1..]) } else { None };
-    if has_dot_segment(path_raw) {
+    if crate::uri::slice_has_dot_segment(path_raw) {
         let mut path_buf = crate::sink::StackSpillBuf::<N>::new();
         if !resolve_dot_segments_buf(path_raw, &mut path_buf) {
             return None;
@@ -702,20 +702,8 @@ fn has_custom_regex_group(pattern: &[u8]) -> bool {
     false
 }
 
-#[inline]
-fn has_dot_segment(path: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i + 1 < path.len() {
-        if path[i] == b'/' && path[i + 1] == b'.' {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 fn resolve_relative_path_buf<const N: usize>(base_dir: &[u8], rel: &[u8], out: &mut crate::sink::StackSpillBuf<N>) -> bool {
-    if !has_dot_segment(base_dir) && !rel.starts_with(b".") && !has_dot_segment(rel) {
+    if !crate::uri::slice_has_dot_segment(base_dir) && !crate::uri::slice_has_dot_segment(rel) {
         return out.try_extend_from_slice(base_dir).is_ok() && out.try_extend_from_slice(rel).is_ok();
     }
     let mut tmp = crate::sink::StackSpillBuf::<N>::new();

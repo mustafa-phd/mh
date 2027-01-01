@@ -311,33 +311,46 @@ impl ClearSiteData {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), BrowserSecError::Empty);
         let mut mask = 0u8;
-        for part in s.split(|&b| b == b',') {
-            let tok = trim_ows(part);
-            ensure!(tok.len() >= 3 && tok[0] == b'"' && tok[tok.len() - 1] == b'"', BrowserSecError::InvalidValue);
-            let inner = &tok[1..tok.len() - 1];
-            let bit = match inner.len() {
-                1 if inner == b"*" => Self::ALL.0,
-                5 if inner == b"cache" => Self::CACHE.0,
-                7 if inner == b"cookies" => Self::COOKIES.0,
-                7 if inner == b"storage" => Self::STORAGE.0,
-                11 if inner == b"clientHints" => Self::CLIENT_HINTS.0,
-                17 if inner == b"executionContexts" => Self::EXECUTION_CONTEXTS.0,
-                _ => {
-                    let mut i = 0usize;
-                    while i < inner.len() {
-                        let b = inner[i];
-                        if b == b'\\' {
-                            ensure!(matches!(inner.get(i + 1), Some(b'\\' | b'"')), BrowserSecError::InvalidValue);
-                            i += 2;
-                        } else {
-                            ensure!((0x20..=0x7e).contains(&b) && b != b'"', BrowserSecError::InvalidValue);
-                            i += 1;
-                        }
-                    }
-                    0
+        let mut i = 0usize;
+        loop {
+            ensure!(s.get(i) == Some(&b'"'), BrowserSecError::InvalidValue);
+            i += 1;
+            let inner_start = i;
+            let mut has_escape = false;
+            let inner_end = loop {
+                let &b = s.get(i).ok_or(BrowserSecError::InvalidValue)?;
+                if b == b'"' {
+                    break i;
+                }
+                if b == b'\\' {
+                    ensure!(matches!(s.get(i + 1), Some(b'\\' | b'"')), BrowserSecError::InvalidValue);
+                    has_escape = true;
+                    i += 2;
+                } else {
+                    ensure!((0x20..=0x7e).contains(&b), BrowserSecError::InvalidValue);
+                    i += 1;
                 }
             };
-            mask |= bit;
+            ensure!(inner_end > inner_start, BrowserSecError::InvalidValue);
+            if !has_escape {
+                let inner = &s[inner_start..inner_end];
+                mask |= match inner.len() {
+                    1 if inner == b"*" => Self::ALL.0,
+                    5 if inner == b"cache" => Self::CACHE.0,
+                    7 if inner == b"cookies" => Self::COOKIES.0,
+                    7 if inner == b"storage" => Self::STORAGE.0,
+                    11 if inner == b"clientHints" => Self::CLIENT_HINTS.0,
+                    17 if inner == b"executionContexts" => Self::EXECUTION_CONTEXTS.0,
+                    _ => 0,
+                };
+            }
+            i = crate::skip_ows(s, inner_end + 1);
+            if i == s.len() {
+                break;
+            }
+            ensure!(s[i] == b',', BrowserSecError::InvalidValue);
+            i = crate::skip_ows(s, i + 1);
+            ensure!(i < s.len(), BrowserSecError::InvalidValue);
         }
         ensure!(mask != 0, BrowserSecError::InvalidValue);
         Ok(Self(mask))

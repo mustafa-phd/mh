@@ -440,22 +440,26 @@ impl<'a> CorsMethods<'a> {
             Self::List { raw, .. } => CorsMethodIter { rest: raw },
         }
     }
-    #[doc = "Transactionally encodes this `Access-Control-Allow-Methods` value into `out`."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CorsError> {
         match *self {
             Self::Any => write_atomic(out, |s| Ok(s.try_push(b'*')?)),
             Self::List { raw, .. } => {
                 if out.is_unbounded() {
                     out.reserve(raw.len());
                 }
-                write_comma_list(self.iter(), &mut crate::sink::DynSinkRef(out), |m, s| {
+                write_comma_list(self.iter(), out, |m, s| {
                     bail_if!(matches!(m, CorsMethod::Other(b"*")), CorsError::InvalidMethod);
                     m.encode(s)?;
                     Ok(())
                 })
             }
         }
+    }
+    #[doc = "Transactionally encodes this `Access-Control-Allow-Methods` value into `out`."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 #[doc = "Parses an `Access-Control-Allow-Methods` header value."]
@@ -794,7 +798,7 @@ mod alloc_helpers {
         Some(tab)
     }
 
-    const VARY_MASK_TABLE: [&[u8]; 16] = [
+    static VARY_MASK_TABLE: crate::Aligned64<[&[u8]; 16]> = crate::Aligned64([
         b"",
         b"Origin",
         b"Access-Control-Request-Method",
@@ -811,7 +815,7 @@ mod alloc_helpers {
         b"Origin, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
         b"Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
         b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
-    ];
+    ]);
 
     #[inline]
     fn vary_cors_bit(tok: &[u8]) -> u8 {
