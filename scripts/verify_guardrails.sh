@@ -838,6 +838,42 @@ rust_cite_re = re.compile(r'(marbhttp-[a-z0-9-]+/src/[A-Za-z0-9_./]+\.rs)(?:::([
 rust_file_cache = {}
 citations_checked = 0
 
+macro_decl_re = re.compile(
+    r'\b(pub_consts|pub_getters|const_setters|def_msg_types|doc_struct|doc_struct_enum|doc_enum|doc_err_enum|def_err_enum|define_config_builders|def_methods|def_status_consts|priv_fns)!\s*([({\[] )'.replace(" ", "")
+)
+macro_close_delim = {"(": ")", "{": "}", "[": "]"}
+
+def iter_macro_bodies(text):
+    for m in macro_decl_re.finditer(text):
+        name = m.group(1)
+        open_ch = m.group(2)
+        close_ch = macro_close_delim[open_ch]
+        depth = 1
+        i = m.end()
+        n = len(text)
+        in_str = False
+        while i < n and depth > 0:
+            ch = text[i]
+            if in_str:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+                    nl = text.find("\n", i + 2)
+                    i = n if nl == -1 else nl + 1
+                    continue
+                elif ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+            i += 1
+        yield name, text[m.end():i - 1 if depth == 0 else n]
+
 def rust_file_has_symbol(rs_path, sym_leaf):
     text = rust_file_cache.get(rs_path)
     if text is None:
@@ -848,11 +884,27 @@ def rust_file_has_symbol(rs_path, sym_leaf):
     decl_pat = re.compile(
         r'\b(?:fn|struct|enum|trait|type|const|static|mod|macro_rules!)\s+' + esc + r'\b'
         r'|\bpub\s+use\b[^;]*\b' + esc + r'\b'
-        r'|\bdef_msg_types!\([^;]*\b' + esc + r'\b'
-        r'|\bdoc_struct(?:_enum)?!\([^;]*\b' + esc + r'\b'
-        r'|\bdefine_config_builders!\([^{]*\b' + esc + r'\b'
     )
-    return bool(decl_pat.search(text))
+    if decl_pat.search(text):
+        return True
+    pub_const_pat = re.compile(r'=>\s*' + esc + r'\s*:')
+    getter_pat = re.compile(r'(?:^|[;\n])\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:fn\s+)?' + esc + r'\s*(?:<[^>]*>|\[[^\]]*\])?\s*\(')
+    setter_pat = re.compile(r'(?:^|[,\n])\s*(?:#\[[^\]]*\]\s*)*' + esc + r'\s*\(')
+    ident_pat = re.compile(r'\b' + esc + r'\b')
+    for mname, body in iter_macro_bodies(text):
+        if mname == "pub_consts":
+            if pub_const_pat.search(body):
+                return True
+        elif mname in ("pub_getters", "priv_fns"):
+            if getter_pat.search(body):
+                return True
+        elif mname == "const_setters":
+            if setter_pat.search(body):
+                return True
+        else:
+            if ident_pat.search(body):
+                return True
+    return False
 
 if os.path.isdir("verification"):
     for root, dirs, files in os.walk("verification"):
