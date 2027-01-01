@@ -213,6 +213,33 @@ impl<R: Read, const BUF: usize> BufferedReaderCore<R, BUF> {
         self.buf.refill_state(&mut self.reader, &mut self.eof, cap, on_io, on_exhausted)
     }
 }
+impl<R: Read, const BUF: usize> crate::body::PullByteSource for BufferedReaderCore<R, BUF> {
+    type SourceError = io::Error;
+    #[inline(always)]
+    fn base_and_buffered(&self) -> (usize, &[u8]) {
+        self.base_and_slice()
+    }
+    #[inline(always)]
+    fn buffered(&self) -> &[u8] {
+        BufferedReaderCore::buffered(self)
+    }
+    #[inline(always)]
+    fn slice_range(&self, start: usize, end: usize) -> &[u8] {
+        BufferedReaderCore::slice_range(self, start, end)
+    }
+    #[inline(always)]
+    fn maybe_reset(&mut self) {
+        BufferedReaderCore::maybe_reset(self);
+    }
+    #[inline(always)]
+    fn advance(&mut self, n: usize, compact: bool) {
+        BufferedReaderCore::advance(self, n, compact);
+    }
+    #[inline]
+    fn refill(&mut self, max_buf: usize, _prealloc_hint: usize) -> Result<bool, crate::body::PullRefillError<Self::SourceError>> {
+        BufferedReaderCore::refill(self, max_buf, crate::body::PullRefillError::Body, || crate::body::PullRefillError::BufferFull)
+    }
+}
 #[derive(Debug)]
 pub(crate) struct BufferedWriterCore<W> {
     pub(crate) writer: W,

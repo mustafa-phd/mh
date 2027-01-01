@@ -198,9 +198,8 @@ impl AcceptEncoding {
 }
 /// Returns `true` if `content_type` is a media type that typically benefits from HTTP compression.
 ///
-/// Strips `;parameters` and OWS case-insensitively. Returns `false` for already-compressed formats
-/// (`image/*` except `image/svg+xml`, `video/*`, `audio/*`, `font/woff`, `font/woff2`, `application/gzip`,
-/// `application/zstd`, `application/zip`, `application/pdf`, `application/octet-stream`, etc.).
+/// Delegates to [`marbhttp_header_secure::transcode::is_compressible_content_type`], stripping `;parameters`
+/// and OWS case-insensitively and skipping already-compressed image, audio, video, font, and archive types.
 ///
 /// ```rust
 /// use marbhttp_body::codec::is_compressible_content_type;
@@ -208,40 +207,13 @@ impl AcceptEncoding {
 /// assert!(is_compressible_content_type(b"text/html; charset=utf-8"));
 /// assert!(is_compressible_content_type(b"application/json"));
 /// assert!(is_compressible_content_type(b"image/svg+xml"));
+/// assert!(is_compressible_content_type(b"image/bmp"));
 /// assert!(!is_compressible_content_type(b"image/png"));
-/// assert!(!is_compressible_content_type(b"application/octet-stream"));
+/// assert!(!is_compressible_content_type(b"application/zip"));
 /// ```
+#[inline]
 pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
-    let media = match content_type.iter().position(|&b| b == b';') {
-        Some(idx) => &content_type[..idx],
-        None => content_type,
-    };
-    let media = trim_ows(media);
-    if media.is_empty() {
-        return true;
-    }
-    let Some(slash) = media.iter().position(|&b| b == b'/') else {
-        return true;
-    };
-    let ty = trim_ows(&media[..slash]);
-    let sub = trim_ows(&media[slash + 1..]);
-    if ty.eq_ignore_ascii_case(b"text") {
-        return true;
-    }
-    if ty.eq_ignore_ascii_case(b"image") {
-        return sub.eq_ignore_ascii_case(b"svg+xml");
-    }
-    if ty.eq_ignore_ascii_case(b"video") || ty.eq_ignore_ascii_case(b"audio") {
-        return false;
-    }
-    if ty.eq_ignore_ascii_case(b"font") {
-        return !(sub.eq_ignore_ascii_case(b"woff") || sub.eq_ignore_ascii_case(b"woff2"));
-    }
-    if ty.eq_ignore_ascii_case(b"application") {
-        const INCOMPRESSIBLE_APP: &[&[u8]] = &[b"octet-stream", b"pdf", b"zip", b"gzip", b"x-gzip", b"zstd", b"br", b"x-rar-compressed", b"x-7z-compressed", b"x-bzip2", b"x-xz"];
-        return !INCOMPRESSIBLE_APP.iter().any(|s| sub.eq_ignore_ascii_case(s));
-    }
-    true
+    marbhttp_header_secure::transcode::is_compressible_content_type(content_type)
 }
 
 define_config_builders!(
@@ -308,8 +280,34 @@ impl TranscodePlan {
         matches!(self.action, TranscodeAction::PassThrough(_))
     }
 }
+#[inline(always)]
+const fn to_hs_encoding(enc: ContentEncoding) -> marbhttp_header_secure::transcode::TranscodeEncoding {
+    use marbhttp_header_secure::transcode::TranscodeEncoding as HsEnc;
+    match enc {
+        ContentEncoding::Identity => HsEnc::Identity,
+        ContentEncoding::Gzip => HsEnc::Gzip,
+        ContentEncoding::Deflate => HsEnc::Deflate,
+        ContentEncoding::Br => HsEnc::Brotli,
+        ContentEncoding::Zstd => HsEnc::Zstd,
+    }
+}
+#[inline(always)]
+const fn from_hs_encoding(enc: marbhttp_header_secure::transcode::TranscodeEncoding) -> Option<ContentEncoding> {
+    use marbhttp_header_secure::transcode::TranscodeEncoding as HsEnc;
+    match enc {
+        HsEnc::Identity => Some(ContentEncoding::Identity),
+        HsEnc::Gzip => Some(ContentEncoding::Gzip),
+        HsEnc::Deflate => Some(ContentEncoding::Deflate),
+        HsEnc::Brotli => Some(ContentEncoding::Br),
+        HsEnc::Zstd => Some(ContentEncoding::Zstd),
+        _ => None,
+    }
+}
 /// Negotiates a [`TranscodePlan`] from origin `Content-Encoding`, client `Accept-Encoding`,
 /// optional `Content-Type` and `Content-Length`, and [`TranscodePolicy`].
+///
+/// Delegates `Accept-Encoding` parsing, q-value negotiation, and compressibility checks to
+/// [`marbhttp_header_secure::transcode::negotiate_transcoding`].
 ///
 /// ```rust
 /// use marbhttp_body::codec::{ContentEncoding, TranscodeAction, TranscodePolicy, negotiate_transcoding};
@@ -324,40 +322,70 @@ impl TranscodePlan {
 /// assert!(plan.headers.weaken_etag);
 /// ```
 pub fn negotiate_transcoding(origin: ContentEncoding, accept_encoding: Option<&[u8]>, content_type: Option<&[u8]>, content_length: Option<u64>, policy: &TranscodePolicy) -> Result<TranscodePlan, CE> {
+    use marbhttp_header_secure::transcode::{self as hs, TranscodeAction as HsAction, TranscodeEncoding as HsEnc, TranscodeError as HsErr, TranscodeGuardReason as HsGuard};
     if !policy.allowed_origin.allows(origin) {
         return Err(CE::UnsupportedEncoding);
     }
-    let accept = match accept_encoding {
-        Some(hdr) => AcceptEncoding::parse(hdr)?,
-        None => AcceptEncoding::identity_only(),
-    };
-    let plan = |target: ContentEncoding, action, vary, changed| {
-        Ok(TranscodePlan { origin, target, action, headers: HeaderUpdates { content_encoding: target.header_value(), add_vary_accept_encoding: vary, remove_content_length: changed, weaken_etag: changed } })
-    };
-    if origin == ContentEncoding::Identity {
-        let too_small = content_length.is_some_and(|n| n < policy.min_compress_bytes);
-        let incompressible = policy.skip_incompressible_types && content_type.is_some_and(|ct| !is_compressible_content_type(ct));
-        if too_small || incompressible {
-            if !policy.allowed_client.allows(ContentEncoding::Identity) || !accept.accepts(ContentEncoding::Identity) {
+    let mut pref = [HsEnc::Dcb; 5];
+    let mut i = 0;
+    while i < 5 {
+        let enc = policy.preference[i];
+        if policy.allowed_client.allows(enc) {
+            pref[i] = to_hs_encoding(enc);
+        }
+        i += 1;
+    }
+    let hs_policy = hs::TranscodePolicy::new()
+        .with_prefer_pass_through(policy.prefer_pass_through && policy.allowed_client.allows(origin))
+        .with_min_compress_bytes(policy.min_compress_bytes)
+        .with_skip_incompressible_types(policy.skip_incompressible_types)
+        .with_preference(pref);
+    let mut req = hs::TranscodeRequest::new();
+    if let Some(ae) = accept_encoding {
+        req = req.with_accept_encoding(ae);
+    }
+    if let Some(ce) = origin.header_value() {
+        req = req.with_content_encoding(ce.as_bytes());
+    }
+    if let Some(ct) = content_type {
+        req = req.with_content_type(ct);
+    }
+    if let Some(cl) = content_length {
+        req = req.with_content_length(cl);
+    }
+    let hs_plan = hs::negotiate_transcoding(&req, &hs_policy).map_err(|e| match e {
+        HsErr::InvalidAcceptEncoding => CE::InvalidData,
+        _ => CE::UnsupportedEncoding,
+    })?;
+    let (target, action) = match hs_plan.action {
+        HsAction::PassThrough { guard, .. } => {
+            if matches!(guard, Some(HsGuard::TooSmall | HsGuard::IncompressibleContentType)) && !policy.allowed_client.allows(ContentEncoding::Identity) {
                 return Err(CE::UnsupportedEncoding);
             }
-            return plan(ContentEncoding::Identity, TranscodeAction::PassThrough(ContentEncoding::Identity), false, false);
+            (origin, TranscodeAction::PassThrough(origin))
         }
-        let target = accept.select(&policy.preference, policy.allowed_client).ok_or(CE::UnsupportedEncoding)?;
-        return if target == ContentEncoding::Identity { plan(target, TranscodeAction::PassThrough(ContentEncoding::Identity), true, false) } else { plan(target, TranscodeAction::Encode(target), true, true) };
-    }
-    // Origin is already compressed.
-    if policy.prefer_pass_through && policy.allowed_client.allows(origin) && accept.accepts(origin) {
-        return plan(origin, TranscodeAction::PassThrough(origin), true, false);
-    }
-    let target = accept.select(&policy.preference, policy.allowed_client).ok_or(CE::UnsupportedEncoding)?;
-    if target == origin {
-        plan(target, TranscodeAction::PassThrough(origin), true, false)
-    } else if target == ContentEncoding::Identity {
-        plan(target, TranscodeAction::Decode(origin), true, true)
-    } else {
-        plan(target, TranscodeAction::Transcode { from: origin, to: target }, true, true)
-    }
+        HsAction::Encode(to) => {
+            let to = from_hs_encoding(to).ok_or(CE::UnsupportedEncoding)?;
+            (to, TranscodeAction::Encode(to))
+        }
+        HsAction::Decode(_) => (ContentEncoding::Identity, TranscodeAction::Decode(origin)),
+        HsAction::Transcode { to, .. } => {
+            let to = from_hs_encoding(to).ok_or(CE::UnsupportedEncoding)?;
+            (to, TranscodeAction::Transcode { from: origin, to })
+        }
+        _ => return Err(CE::UnsupportedEncoding),
+    };
+    Ok(TranscodePlan {
+        origin,
+        target,
+        action,
+        headers: HeaderUpdates {
+            content_encoding: hs_plan.headers.content_encoding,
+            add_vary_accept_encoding: hs_plan.headers.add_vary_accept_encoding,
+            remove_content_length: hs_plan.headers.remove_content_length,
+            weaken_etag: hs_plan.headers.remove_content_length,
+        },
+    })
 }
 
 #[cfg(feature = "alloc")]

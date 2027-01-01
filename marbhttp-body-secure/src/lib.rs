@@ -214,22 +214,10 @@ fn is_forbidden_trailer_obf_classified(name: &[u8], known: Option<KnownHeader>, 
 }
 #[inline(always)]
 fn check_trailer_name_with_allowlist(name: &[u8], allow: &TrailerAllowlist<'_>) -> R<()> {
-    if !allow.has_known() {
-        if is_forbidden_trailer_fast(name) {
-            return Err(SE::TrailerFramingHeader);
-        }
-        if !allow.contains_custom(name) {
-            return Err(SE::TrailerNotAllowed);
-        }
-        return Ok(());
-    }
-    let known = classify_known_header(name);
-    if is_forbidden_classified(name, known) {
-        return Err(SE::TrailerFramingHeader);
-    }
-    if !allow.contains_classified(name, known) {
-        return Err(SE::TrailerNotAllowed);
-    }
+    let known = allow.has_known().then(|| classify_known_header(name)).flatten();
+    bail_if!(is_forbidden_classified(name, known), SE::TrailerFramingHeader);
+    let allowed = if allow.has_known() { allow.contains_classified(name, known) } else { allow.contains_custom(name) };
+    bail_if!(!allowed, SE::TrailerNotAllowed);
     Ok(())
 }
 #[cold]
@@ -349,12 +337,14 @@ pub fn validate_trailers_with_allowlist(rem: &[u8], c: &SC, allowlist: &TrailerA
 }
 pub use marbhttp_header_secure::MAX_CUSTOM_ALLOWLIST;
 use marbhttp_header_secure::{TrailerAllowlist as CoreTrailerAllowlist, TrailerAllowlistError as CoreTrailerAllowlistError};
-#[inline(always)]
-const fn map_allowlist_err(err: CoreTrailerAllowlistError) -> SE {
-    match err {
-        CoreTrailerAllowlistError::ForbiddenTrailer => SE::TrailerFramingHeader,
-        CoreTrailerAllowlistError::MalformedName => SE::TrailerMalformedName,
-        _ => SE::MalformedTrailer,
+impl From<CoreTrailerAllowlistError> for SE {
+    #[inline(always)]
+    fn from(err: CoreTrailerAllowlistError) -> Self {
+        match err {
+            CoreTrailerAllowlistError::ForbiddenTrailer => Self::TrailerFramingHeader,
+            CoreTrailerAllowlistError::MalformedName => Self::TrailerMalformedName,
+            _ => Self::MalformedTrailer,
+        }
     }
 }
 #[doc = "Compiled O(1) trailer allowlist using a 128-bit [`KnownHeader`] bitmask plus up to [`MAX_CUSTOM_ALLOWLIST`] (16) custom names indexed by a seeded 24-slot tagged open-addressed hash table."]
@@ -429,17 +419,17 @@ impl<'a> TrailerAllowlist<'a> {
     #[doc = "Parses an RFC 9110 `Trailer` header value (`#field-name`) and merges its declared field names into this allowlist atomically, rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow."]
     #[inline]
     pub fn extend_from_trailer_header(&mut self, value: &'a [u8]) -> R<()> {
-        self.0.extend_from_trailer_header(value).map_err(map_allowlist_err)
+        Ok(self.0.extend_from_trailer_header(value)?)
     }
     #[doc = "Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`, rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow."]
     #[inline]
     pub fn from_trailer_header_with_seed(value: &'a [u8], seed: u64) -> R<Self> {
-        CoreTrailerAllowlist::from_trailer_header_with_seed(value, seed).map(Self).map_err(map_allowlist_err)
+        Ok(Self(CoreTrailerAllowlist::from_trailer_header_with_seed(value, seed)?))
     }
     #[doc = "Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`], rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow."]
     #[inline]
     pub fn from_trailer_header(value: &'a [u8]) -> R<Self> {
-        CoreTrailerAllowlist::from_trailer_header(value).map(Self).map_err(map_allowlist_err)
+        Ok(Self(CoreTrailerAllowlist::from_trailer_header(value)?))
     }
     #[inline(always)]
     fn contains_custom(&self, name: &[u8]) -> bool {
@@ -662,23 +652,23 @@ impl<'a> SecureAllowlistEncodePolicy<'a> {
     pub const fn with_allowlist(config: SC, allowlist: &'a TrailerAllowlist<'a>) -> Self {
         Self { config, allowlist: Some(allowlist) }
     }
+    #[inline(always)]
+    fn check_with_runtime_allowlist(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, allowlist: &TrailerAllowlist<'_>) -> Result<(), EncodeError> {
+        check_outbound_trailer_dual(count, total_bytes, name, value, has_us, OutboundTrailerLimits::from_config(self.config), [Some(allowlist), self.allowlist])
+    }
     #[doc = "Finishes `enc` with trailer lines checked in a single pass against RFC 9110 §6.5.1, `enc`'s policy allowlist, and runtime `allowlist` (intersection semantics)."]
     #[inline]
     pub fn finish_chunked_with_allowed_trailers<'b, S: ByteSink + ?Sized>(
         enc: &mut CompactSecureChunkedEncoder<'a>, trailers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, allowlist: &TrailerAllowlist<'_>, out: &mut S,
     ) -> Result<usize, EncodeError> {
-        enc.finish_with_trailers_with_policy(trailers, out, |policy, n, tb, name, val, has_us| {
-            check_outbound_trailer_dual(n, tb, name, val, has_us, OutboundTrailerLimits::from_config(policy.config), [Some(allowlist), policy.allowlist])
-        })
+        enc.finish_with_trailers_with_policy(trailers, out, |policy, n, tb, name, val, has_us| policy.check_with_runtime_allowlist(n, tb, name, val, has_us, allowlist))
     }
     #[doc = "Finishes `enc` with trailer lines checked in a single pass against RFC 9110 §6.5.1, `enc`'s policy allowlist, and runtime `allowlist` (intersection semantics)."]
     #[inline]
     pub fn finish_body_with_allowed_trailers<'b, S: ByteSink + ?Sized>(
         enc: &mut CompactSecureBodyEncoder<'a>, trailers: impl IntoIterator<Item = (&'b [u8], &'b [u8])>, allowlist: &TrailerAllowlist<'_>, out: &mut S,
     ) -> Result<usize, EncodeError> {
-        enc.finish_with_trailers_with_policy(trailers, out, |policy, n, tb, name, val, has_us| {
-            check_outbound_trailer_dual(n, tb, name, val, has_us, OutboundTrailerLimits::from_config(policy.config), [Some(allowlist), policy.allowlist])
-        })
+        enc.finish_with_trailers_with_policy(trailers, out, |policy, n, tb, name, val, has_us| policy.check_with_runtime_allowlist(n, tb, name, val, has_us, allowlist))
     }
     impl_compact_encoder_ctors!();
 }
@@ -1025,7 +1015,9 @@ macro_rules! impl_secure_encoder {
                     allowlist,
                     |(enc, out)| enc.finish(out),
                     |(enc, out), it, small| {
-                        enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| policy.check_with_slice_allowlist(n, tb, name, val, has_us, small))
+                        enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| {
+                            policy.check_trailer(n, tb, name, val, has_us).and_then(|()| check_small_slice_allowlist(name, small))
+                        })
                     },
                     |(enc, out), it, compiled| {
                         enc.finish_with_trailers_with_policy(it, out, |policy, n, tb, name, val, has_us| policy.check_with_compiled_allowlist(n, tb, name, val, has_us, compiled))
