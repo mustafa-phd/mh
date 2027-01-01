@@ -15,9 +15,12 @@ rust-version = "1.89"
 features = ["std"]
 
 [features]
-default = ["std"]
+default = ["std", "deflate", "brotli", "zstd"]
 alloc = ["marbhttp-body/alloc", "marbhttp-header-secure/alloc"]
-std = ["alloc", "marbhttp-body/std", "marbhttp-header-secure/std"]
+std = ["alloc", "marbhttp-body/std", "marbhttp-header-secure/std", "deflate", "brotli", "zstd"]
+deflate = ["alloc", "marbhttp-body/deflate"]
+brotli = ["alloc", "marbhttp-body/brotli"]
+zstd = ["alloc", "marbhttp-body/zstd"]
 
 [dependencies]
 marbhttp-body = { version = "0.1", path = "../marbhttp-body", default-features = false }

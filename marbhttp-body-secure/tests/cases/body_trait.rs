@@ -198,7 +198,8 @@ fn secure_body_writer_reader_vectored_and_next_frame_edges() {
     // 3. SecureBodyWriter::finish_with_trailers rejects forbidden RFC 9110 trailer atomically.
     let mut w_bad = SecureBodyEncoder::new(SecureFraming::Chunked).into_writer(Vec::new());
     w_bad.write_all(b"ok").unwrap();
-    assert!(w_bad.finish_with_trailers([(b"Host".as_slice(), b"evil.example".as_slice())]).is_err());
+    let bad_err = w_bad.finish_with_trailers([(b"Host".as_slice(), b"evil.example".as_slice())]).unwrap_err();
+    crate::common::io::assert_io_err(&bad_err, ErrorKind::InvalidInput, &marbhttp_body_secure::EncodeError::ForbiddenTrailer);
 
     // 4. SecureBodyReader::next_frame direct-to-Vec path + max_body enforcement + pipelined remaining_wire.
     let payload: Vec<u8> = (0..48u8).collect();

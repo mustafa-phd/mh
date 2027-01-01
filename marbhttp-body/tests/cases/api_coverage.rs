@@ -403,7 +403,7 @@ mod alloc_coverage {
         // CodecBody::set_sync_flush + codec()
         let mut cbody: CodecBody<_, _, 1024> = CodecBody::new(Full::new(b"sync-flush-body".as_slice()), DeflateEncoder::with_level(CompressionLevel::Fast));
         cbody.set_sync_flush(true);
-        let _ = cbody.codec();
+        assert!(!cbody.codec().is_finished());
         let compressed = drain_body_data(cbody).unwrap();
         assert!(!compressed.is_empty());
 
@@ -479,7 +479,7 @@ mod alloc_coverage {
         let mut f1 = mp.next_field().unwrap().unwrap();
         assert_eq!(f1.text_bounded(64).unwrap(), "hello utf8");
         let mut f2 = mp.next_field().unwrap().unwrap();
-        assert!(f2.text_bounded(4).is_err(), "text_bounded must reject payloads exceeding max_bytes");
+        assert_eq!(f2.text_bounded(4), Err(marbhttp_body::multipart::BodyMultipartError::Multipart(marbhttp_body::multipart::MultipartError::PartBodyTooLarge)));
 
         // ContentTranscoder::{from_plan_with_guard, from_guarded_decoder, origin, target} + TranscodeBody::from_plan_with_guard
         let plain = b"transcode-guard-payload-repeated-repeated-repeated-repeated-repeated".repeat(4);
@@ -614,21 +614,21 @@ mod alloc_coverage {
 mod std_coverage {
     use std::io::{Cursor, Read, Write};
 
-    use marbhttp_body::codec::{CodecReader, CodecWriter, CompressionLevel, GzipDecoder, GzipEncoder};
+    use marbhttp_body::codec::{CodecReader, CodecWriter, CompressionLevel, GzipDecoder, GzipEncoder, StreamCodec};
     use marbhttp_body::multipart::{MultipartBodyBuilder, MultipartConfig, MultipartEncoder};
     use marbhttp_body::ndjson::{NdjsonConfig, NdjsonEncoder, NdjsonWriter};
 
     #[test]
     fn std_codec_reader_writer_multipart_random_and_ndjson_writer() {
         let mut w: CodecWriter<_, _, 1024> = CodecWriter::new(Vec::new(), GzipEncoder::with_level(CompressionLevel::Fast));
-        let _ = w.codec();
-        let _ = w.codec_mut();
+        assert!(!w.codec().is_finished());
+        assert!(!w.codec_mut().is_finished());
         w.write_all(b"std-codec-reader-writer-roundtrip").unwrap();
         let compressed = w.finish().unwrap();
 
         let mut r: CodecReader<_, _, 1024> = CodecReader::new(Cursor::new(compressed), GzipDecoder::new());
-        let _ = r.codec();
-        let _ = r.codec_mut();
+        assert!(!r.codec().is_finished());
+        assert!(!r.codec_mut().is_finished());
         let mut out = Vec::new();
         r.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"std-codec-reader-writer-roundtrip");
@@ -648,7 +648,16 @@ mod std_coverage {
         assert_eq!(nw.records_written(), 0);
         nw.write_record(b"{\"id\":1}").unwrap();
         nw.write_record(b"{\"id\":2}").unwrap();
-        assert_eq!(nw.records_written(), 2);
+        assert_eq!(nw.write_records_vectored(&[]).unwrap(), 0);
+        let n_vec = nw.write_records_vectored(&[b"{\"id\":3}".as_slice(), b"{\"id\":4}".as_slice()]).unwrap();
+        assert_eq!(n_vec, b"{\"id\":3}\n{\"id\":4}\n".len());
+        assert_eq!(nw.records_written(), 4);
+        assert_eq!(nw.into_inner(), b"{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\":4}\n");
+
+        let mut jseq = NdjsonWriter::new(Vec::new(), NdjsonEncoder::new(NdjsonConfig::json_seq()));
+        let n_jseq = jseq.write_records_vectored(&[b"{\"a\":1}".as_slice(), b"{\"b\":2}".as_slice()]).unwrap();
+        assert_eq!(n_jseq, b"\x1e{\"a\":1}\n\x1e{\"b\":2}\n".len());
+        assert_eq!(jseq.into_inner(), b"\x1e{\"a\":1}\n\x1e{\"b\":2}\n");
     }
 
     #[test]
@@ -723,4 +732,217 @@ fn body_multipart_error_is_copy() {
     let copied = err;
     assert_eq!(err, copied);
     assert!(copied.source().is_some());
+}
+
+#[test]
+fn accept_encoding_explicit_and_wildcard_quality_and_constants() {
+    use marbhttp_body::codec::{AcceptEncoding, ContentEncoding, DEFAULT_MAX_GZIP_HEADER_BYTES, DEFAULT_MIN_COMPRESS_BYTES};
+
+    assert_eq!(DEFAULT_MAX_GZIP_HEADER_BYTES, 64 * 1024);
+    assert_eq!(DEFAULT_MIN_COMPRESS_BYTES, 1024);
+    #[cfg(feature = "brotli")]
+    assert_eq!(marbhttp_body::codec::DEFAULT_MAX_BROTLI_DICT_BYTES, 16 * 1024 * 1024);
+
+    let ae = AcceptEncoding::parse(b"br;q=0.9, gzip;q=0.5, *;q=0.1").unwrap();
+    assert_eq!(ae.explicit_quality(ContentEncoding::Br), Some(900));
+    assert_eq!(ae.explicit_quality(ContentEncoding::Gzip), Some(500));
+    assert_eq!(ae.explicit_quality(ContentEncoding::Zstd), None);
+    assert_eq!(ae.wildcard_quality(), Some(100));
+    assert_eq!(ae.quality(ContentEncoding::Zstd), 100);
+
+    let id_only = AcceptEncoding::identity_only();
+    assert_eq!(id_only.explicit_quality(ContentEncoding::Identity), Some(1000));
+    assert_eq!(id_only.wildcard_quality(), None);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn alloc_transcode_levels_and_multipart_policy_config_builders() {
+    use marbhttp_body::codec::{CompressionLevel, ContentEncoding, TranscodeLevels};
+    use marbhttp_body::multipart::{MultipartBodyBuilder, MultipartEncodePolicy, MultipartError, MultipartPolicyConfig};
+
+    let dflt = TranscodeLevels::default();
+    assert_eq!(dflt, TranscodeLevels::new());
+    assert_eq!(dflt.level_for(ContentEncoding::Gzip), CompressionLevel::Default);
+    assert_eq!(dflt.level_for(ContentEncoding::Identity), CompressionLevel::None);
+
+    let uni = TranscodeLevels::uniform(CompressionLevel::Fast);
+    assert_eq!(uni.level_for(ContentEncoding::Gzip), CompressionLevel::Fast);
+    assert_eq!(uni.level_for(ContentEncoding::Deflate), CompressionLevel::Fast);
+    assert_eq!(uni.level_for(ContentEncoding::Br), CompressionLevel::Fast);
+    assert_eq!(uni.level_for(ContentEncoding::Zstd), CompressionLevel::Fast);
+
+    let custom = TranscodeLevels::new().with_gzip(CompressionLevel::Level(2)).with_deflate(CompressionLevel::Level(3)).with_br(CompressionLevel::Level(4)).with_zstd(CompressionLevel::Best);
+    assert_eq!(custom.level_for(ContentEncoding::Gzip), CompressionLevel::Level(2));
+    assert_eq!(custom.level_for(ContentEncoding::Deflate), CompressionLevel::Level(3));
+    assert_eq!(custom.level_for(ContentEncoding::Br), CompressionLevel::Level(4));
+    assert_eq!(custom.level_for(ContentEncoding::Zstd), CompressionLevel::Best);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TestMpCfg {
+        max_bnd: usize,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TestMpPolicy(TestMpCfg);
+    impl MultipartEncodePolicy for TestMpPolicy {
+        type PartBudget = ();
+        type BodyBudget = ();
+        fn begin_part(&self, _overhead: u64) -> Result<(), MultipartError> {
+            Ok(())
+        }
+        fn check_header(&self, _part: &mut (), _name: &[u8], _line_len: usize, _has_us: Option<bool>, _synthetic: bool) -> Result<(), MultipartError> {
+            Ok(())
+        }
+        fn check_body(&self, _len: u64) -> Result<(), MultipartError> {
+            Ok(())
+        }
+    }
+    impl MultipartPolicyConfig for TestMpPolicy {
+        type Config = TestMpCfg;
+        fn from_config(config: Self::Config, _track_parts: bool) -> Self {
+            Self(config)
+        }
+        fn max_boundary_len(config: Self::Config) -> usize {
+            config.max_bnd
+        }
+        fn config(&self) -> Self::Config {
+            self.0
+        }
+    }
+
+    let ok_cfg = TestMpCfg { max_bnd: 70 };
+    let b_rand = MultipartBodyBuilder::<core::convert::Infallible, TestMpPolicy>::from_random_bytes_with_config([0x5A; 30], ok_cfg).unwrap();
+    assert_eq!(b_rand.config(), ok_cfg);
+    assert_eq!(b_rand.boundary().len(), 60);
+
+    let b_br = MultipartBodyBuilder::<core::convert::Infallible, TestMpPolicy>::byteranges_with_config(b"cfg-br", ok_cfg).unwrap();
+    assert_eq!((b_br.boundary(), b_br.config()), (b"cfg-br".as_slice(), ok_cfg));
+
+    let tight_cfg = TestMpCfg { max_bnd: 32 };
+    assert_eq!(MultipartBodyBuilder::<core::convert::Infallible, TestMpPolicy>::from_random_bytes_with_config([0x5A; 30], tight_cfg).unwrap_err(), MultipartError::InvalidBoundary);
+    #[cfg(feature = "std")]
+    {
+        let b_std = MultipartBodyBuilder::<core::convert::Infallible, TestMpPolicy>::with_random_boundary_and_config(ok_cfg).unwrap();
+        assert_eq!((b_std.boundary().len(), b_std.config()), (60, ok_cfg));
+        assert_eq!(MultipartBodyBuilder::<core::convert::Infallible, TestMpPolicy>::with_random_boundary_and_config(tight_cfg).unwrap_err(), MultipartError::InvalidBoundary);
+    }
+}
+
+#[cfg(all(feature = "deflate", feature = "zstd"))]
+#[test]
+fn alloc_transcoder_and_body_from_plan_with_levels_and_guard() {
+    use alloc::vec::Vec;
+    use marbhttp_body::body::{Body, BodyFrame, Full};
+    use marbhttp_body::codec::{
+        negotiate_transcoding, CodecError, CompressionLevel, ContentEncoding, ContentTranscoder, DecompressionGuardConfig, GzipEncoder, TranscodeBody, TranscodeLevels, TranscodePolicy, ZstdDecoder,
+    };
+
+    let plain = b"transcode-with-levels-payload-0123456789-".repeat(8);
+    let gz = crate::common::codec::codec_all(GzipEncoder::with_level(CompressionLevel::Fast), &plain).unwrap();
+    let plan = negotiate_transcoding(ContentEncoding::Gzip, Some(b"zstd"), Some(b"text/plain"), Some(plain.len() as u64), &TranscodePolicy::new()).unwrap();
+    let levels = TranscodeLevels::new().with_gzip(CompressionLevel::Fast).with_zstd(CompressionLevel::Fast);
+
+    let mut tc = ContentTranscoder::from_plan_with_levels(&plan, levels).unwrap();
+    let z1 = crate::common::codec::run_codec_chunked(&mut tc, &gz, 19, 31).unwrap();
+    assert_eq!(crate::common::codec::codec_all(ZstdDecoder::new(), &z1).unwrap(), plain);
+
+    let guard = DecompressionGuardConfig::new().with_max_output_bytes(4096);
+    let mut tc_g = ContentTranscoder::from_plan_with_levels_and_guard(&plan, levels, guard).unwrap();
+    let z2 = crate::common::codec::run_codec_chunked(&mut tc_g, &gz, 19, 31).unwrap();
+    assert_eq!(crate::common::codec::codec_all(ZstdDecoder::new(), &z2).unwrap(), plain);
+
+    let mut tb = TranscodeBody::from_plan_with_levels(Full::new(gz.as_slice()), &plan, levels).unwrap();
+    let mut z3 = Vec::new();
+    while let Some(frame) = tb.next_frame().unwrap() {
+        if let BodyFrame::Data(d) = frame {
+            z3.extend_from_slice(&d);
+        }
+    }
+    assert_eq!(crate::common::codec::codec_all(ZstdDecoder::new(), &z3).unwrap(), plain);
+
+    let tight = DecompressionGuardConfig::new().with_max_output_bytes(16);
+    let mut tb_tight = TranscodeBody::from_plan_with_levels_and_guard(Full::new(gz.as_slice()), &plan, levels, tight).unwrap();
+    assert_eq!(tb_tight.next_frame(), Err(CodecError::DecompressedTooLarge));
+}
+
+#[cfg(all(feature = "alloc", not(feature = "deflate")))]
+#[test]
+fn disabled_deflate_codec_guards_return_unsupported_encoding() {
+    use marbhttp_body::codec::{CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, StreamCodec};
+
+    let mut out = [0u8; 32];
+    for (hdr, enc) in [(b"gzip".as_slice(), ContentEncoding::Gzip), (b"deflate".as_slice(), ContentEncoding::Deflate)] {
+        let mut dec = ContentEncodingDecoder::from_header(hdr).unwrap();
+        assert!(!dec.is_finished());
+        assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+        dec.reset();
+        assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+        let mut dec_t = ContentEncodingDecoder::from_encoding(enc);
+        assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+        let mut enc_c = ContentEncodingEncoder::new(enc);
+        assert!(!enc_c.is_finished());
+        assert_eq!(enc_c.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+        enc_c.reset();
+        assert_eq!(enc_c.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+        let mut tc_enc = ContentTranscoder::from_encodings(ContentEncoding::Identity, enc, CompressionLevel::Fast).unwrap();
+        assert_eq!(tc_enc.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+        let mut tc_dec = ContentTranscoder::from_encodings(enc, ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
+        assert_eq!(tc_dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+    }
+}
+
+#[cfg(all(feature = "alloc", not(feature = "brotli")))]
+#[test]
+fn disabled_brotli_codec_guards_return_unsupported_encoding() {
+    use marbhttp_body::codec::{CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, StreamCodec};
+
+    let mut out = [0u8; 32];
+    let mut dec = ContentEncodingDecoder::from_header(b"br").unwrap();
+    assert!(!dec.is_finished());
+    assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+    dec.reset();
+    assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+    let mut dec_t = ContentEncodingDecoder::from_encoding(ContentEncoding::Br);
+    assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+    let mut enc_c = ContentEncodingEncoder::new(ContentEncoding::Br);
+    assert!(!enc_c.is_finished());
+    assert_eq!(enc_c.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+    let mut tc_enc = ContentTranscoder::from_encodings(ContentEncoding::Identity, ContentEncoding::Br, CompressionLevel::Fast).unwrap();
+    assert_eq!(tc_enc.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+    let mut tc_dec = ContentTranscoder::from_encodings(ContentEncoding::Br, ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
+    assert_eq!(tc_dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+}
+
+#[cfg(all(feature = "alloc", not(feature = "zstd")))]
+#[test]
+fn disabled_zstd_codec_guards_return_unsupported_encoding() {
+    use marbhttp_body::codec::{CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, StreamCodec};
+
+    let mut out = [0u8; 32];
+    let mut dec = ContentEncodingDecoder::from_header(b"zstd").unwrap();
+    assert!(!dec.is_finished());
+    assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+    dec.reset();
+    assert_eq!(dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+    let mut dec_t = ContentEncodingDecoder::from_encoding(ContentEncoding::Zstd);
+    assert_eq!(dec_t.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+    let mut enc_c = ContentEncodingEncoder::new(ContentEncoding::Zstd);
+    assert!(!enc_c.is_finished());
+    assert_eq!(enc_c.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+    let mut tc_enc = ContentTranscoder::from_encodings(ContentEncoding::Identity, ContentEncoding::Zstd, CompressionLevel::Fast).unwrap();
+    assert_eq!(tc_enc.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
+
+    let mut tc_dec = ContentTranscoder::from_encodings(ContentEncoding::Zstd, ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
+    assert_eq!(tc_dec.process(b"payload", &mut out, true), Err(CodecError::UnsupportedEncoding));
 }

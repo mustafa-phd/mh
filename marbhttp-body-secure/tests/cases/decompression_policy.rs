@@ -28,7 +28,7 @@ fn allowed_encodings_bitmask_and_defaults_no_std() {
     assert_eq!(custom.max_gzip_header_bytes, 1024);
 }
 
-#[cfg(feature = "std")]
+#[cfg(feature = "deflate")]
 #[test]
 fn secure_decompression_allowlist_and_gzip_header_cap_alloc() {
     extern crate alloc;
