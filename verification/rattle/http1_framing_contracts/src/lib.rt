@@ -421,5 +421,141 @@ pub fn http1_status_allows_body(status: u16) -> bool
     status >= 200 && status != 204 && status != 304
 }
 
+/// Stateful RFC 9112 §3 HTTP/1.x request-line scanner modeling `marbhttp-header/src/lib.rs::Method`.
+/// Parses `METHOD SP request-target SP HTTP/1.x CRLF` validating RFC 9110 tchar method bytes,
+/// non-empty VCHAR target, and `HTTP/1.0` or `HTTP/1.1` version, returning
+/// `Some((method_len, target_len, minor_ver, line_end))`.
+#[total]
+pub fn h1_request_line_scan_slice(buf: &[u8]) -> Option<(usize, usize, u8, usize)>
+    ensures { length buf.now < 14 → result ≡ None }
+    ensures { (ml : ℕ) → (tl : ℕ) → (mv : ℕ) → (end : ℕ) → result ≡ Some (ml, tl, mv, end) → (1 ≤ ml) × (1 ≤ tl) × (mv ≤ 1) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n < 14 {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n && buf[i] != b' ' {
+        let b = buf[i];
+        let tchar = (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+            || b == b'!'
+            || b == b'#'
+            || b == b'$'
+            || b == b'%'
+            || b == b'&'
+            || b == b'\''
+            || b == b'*'
+            || b == b'+'
+            || b == b'^'
+            || b == b'`'
+            || b == b'|'
+            || b == b'~';
+        if !tchar {
+            return None;
+        }
+        i += 1;
+    }
+    let method_len = i;
+    if method_len == 0 || i >= n || buf[i] != b' ' {
+        return None;
+    }
+    i += 1;
+    let target_start = i;
+    while i < n && buf[i] != b' ' {
+        let b = buf[i];
+        if b <= 0x20 || b >= 0x7F {
+            return None;
+        }
+        i += 1;
+    }
+    let target_len = i - target_start;
+    if target_len == 0 || i + 10 > n {
+        return None;
+    }
+    if buf[i] != b' '
+        || buf[i + 1] != b'H'
+        || buf[i + 2] != b'T'
+        || buf[i + 3] != b'T'
+        || buf[i + 4] != b'P'
+        || buf[i + 5] != b'/'
+        || buf[i + 6] != b'1'
+        || buf[i + 7] != b'.'
+    {
+        return None;
+    }
+    let mv_byte = buf[i + 8];
+    if mv_byte != b'0' && mv_byte != b'1' {
+        return None;
+    }
+    if i + 10 >= n || buf[i + 9] != b'\r' || buf[i + 10] != b'\n' {
+        return None;
+    }
+    Some((method_len, target_len, mv_byte - b'0', i + 11))
+}
+
+/// Stateful RFC 9112 §5 HTTP/1.x header-block scanner modeling
+/// `marbhttp-header-secure/src/binary_http.rs::verify_http1_request_head`.
+/// Walks header lines starting at `start` up to the terminating `\r\n`, validating RFC 9110 tchar
+/// field names, zero whitespace before `:`, no bare CR/LF/NUL in values, and `count <= max_headers`,
+/// returning `Some((header_count, head_end))`.
+#[total]
+pub fn h1_header_block_lines_scan_slice(
+    buf: &[u8],
+    start: usize,
+    max_headers: usize,
+) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures { (cnt : ℕ) → (end : ℕ) → result ≡ Some (cnt, end) → (cnt ≤ max_headers) × (start < end) × (end ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = start;
+    let mut count: usize = 0;
+    while pos + 1 < n {
+        if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((count, pos + 2));
+        }
+        if count >= max_headers {
+            return None;
+        }
+        let name_start = pos;
+        while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            let tchar = (b >= b'a' && b <= b'z')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_'
+                || b == b'.';
+            if !tchar {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos == name_start || pos >= n || buf[pos] != b':' {
+            return None;
+        }
+        pos += 1;
+        while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos += 2;
+        count += 1;
+    }
+    None
+}
+
+
 
 
