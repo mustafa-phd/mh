@@ -776,57 +776,40 @@ macro_rules! def_strict_msg {
                 self.finish_slice(o, r)
             }
             #[inline]
-            fn parse_uninit_cfg_buf(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, mut ib: simd::InitBuf<'h, Header<'b>>) -> Result<usize> {
-                ib.clear();
+            fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
+                let mut ib = simd::InitBuf::new(h);
                 let r = self.parse_core::<false>(buf, cfg, &mut ib);
                 self.finish_uninit(ib, r)
             }
-            #[inline]
-            fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                self.parse_uninit_cfg_buf(buf, cfg, simd::InitBuf::new(h))
-            }
-            #[cold]
-            #[inline(never)]
-            fn parse_slow_slice(&mut self, buf: &'b [u8], orig: &'h mut [Header<'b>]) -> Result<usize> {
-                let r = self.parse_core_slow(buf, &span::SpanConfig::new(), &mut simd::InitBuf::from_slice(orig));
-                self.finish_slice(orig, r)
-            }
-            #[cold]
-            #[inline(never)]
-            fn parse_slow_uninit(&mut self, buf: &'b [u8], mut ib: simd::InitBuf<'h, Header<'b>>) -> Result<usize> {
-                ib.clear();
-                let r = self.parse_core_slow(buf, &span::SpanConfig::new(), &mut ib);
-                self.finish_uninit(ib, r)
+            #[inline(always)]
+            fn parse_default_core<const $nr: bool>(&mut self, $nb: &'b [u8], $no: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
+                let $ns = self;
+                match $native {
+                    Some(Ok(ok)) => return Ok(Status::Complete(ok)),
+                    Some(Err(span::Error::Incomplete)) => {
+                        $($ns.$f = None;)*
+                        return Ok(Status::Partial);
+                    }
+                    Some(Err(_)) => return $ns.parse_core_slow($nb, &span::SpanConfig::new(), $no),
+                    None => {}
+                }
+                $no.clear();
+                $ns.parse_core::<$nr>($nb, &span::SpanConfig::new(), $no)
             }
             #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."]
             #[inline]
             pub fn parse(&mut self, $nb: &'b [u8]) -> Result<usize> {
                 let orig = core::mem::take(&mut self.headers);
-                let ($ns, mut ib) = (self, simd::InitBuf::from_slice(&mut *orig));
-                let $no = &mut ib;
-                const $nr: bool = true;
-                match $native {
-                    Some(Ok((pos, c))) => { $ns.headers = &mut orig[..c]; return Ok(Status::Complete(pos)); }
-                    Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* $ns.headers = orig; return Ok(Status::Partial); }
-                    Some(Err(_)) => return $ns.parse_slow_slice($nb, orig),
-                    None => {}
-                }
-                $ns.headers = orig;
-                $ns.parse_cfg($nb, &span::SpanConfig::new())
+                let mut ib = simd::InitBuf::from_slice(&mut *orig);
+                let r = self.parse_default_core::<true>($nb, &mut ib);
+                self.finish_slice(orig, r)
             }
             #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."]
             #[inline]
             pub fn parse_with_uninit_headers(&mut self, $nb: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                let ($ns, mut ib) = (self, simd::InitBuf::new(h));
-                let $no = &mut ib;
-                const $nr: bool = false;
-                match $native {
-                    Some(Ok((pos, _))) => { $ns.headers = ib.into_init_mut(); return Ok(Status::Complete(pos)); }
-                    Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* return Ok(Status::Partial); }
-                    Some(Err(_)) => return $ns.parse_slow_uninit($nb, ib),
-                    None => {}
-                }
-                $ns.parse_uninit_cfg_buf($nb, &span::SpanConfig::new(), ib)
+                let mut ib = simd::InitBuf::new(h);
+                let r = self.parse_default_core::<false>($nb, &mut ib);
+                self.finish_uninit(ib, r)
             }
         }
     };

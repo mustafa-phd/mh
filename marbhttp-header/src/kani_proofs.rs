@@ -19,8 +19,8 @@
 //!   `dec_range_u64`, `dec_range_spec_inline`, and `uninit_headers_from_raw`)
 
 use super::{
-    assume_init_slice, assume_init_slice_mut, avx512_ctl_tail_mask, dec_range_spec_inline, dec_range_u64, extract_value_span, has_folded_line_simd, merge_range_pair, range_pair_shift, range_tail_shift, shift_range_tail,
-    simd_block_window, slice_as_uninit_mut, trim_ows_fast, uninit_headers_from_raw, write_header_at, MAX_TOTAL,
+    assume_init_slice, assume_init_slice_mut, avx512_ctl_tail_mask, blank_search_tier, dec_range_spec_inline, dec_range_u64, extract_value_span, find_eol_tier, has_folded_line_simd, has_folded_line_tier,
+    host_valid_from_masks, merge_range_pair, range_pair_shift, range_tail_shift, shift_range_tail, simd_block_window, slice_as_uninit_mut, trim_ows_fast, uninit_headers_from_raw, write_header_at, SimdBlock, MAX_TOTAL,
 };
 #[cfg(target_arch = "x86_64")]
 use super::{
@@ -788,10 +788,12 @@ fn kani_direct_classify_abs_short_host_bounds() {
     }
 }
 
-/// Directly verifies backward SWAR unaligned read bounds of `dec_range_u64` and `dec_range_spec_inline`.
+/// Directly verifies backward SWAR unaligned read bounds and exact decimal decoding
+/// of `dec_range_u64` and `dec_range_spec_inline` on symbolic ASCII digit buffers.
 #[kani::proof]
+#[kani::unwind(20)]
 fn kani_direct_dec_range_u64_and_spec_bounds() {
-    let mut buf: [u8; 40] = [b'0'; 40];
+    let mut buf: [u8; 40] = kani::any();
     let base: usize = 6;
     let n1: usize = kani::any();
     let n2: usize = kani::any();
@@ -799,16 +801,37 @@ fn kani_direct_dec_range_u64_and_spec_bounds() {
     kani::assume(base + n1 + 1 + n2 <= buf.len());
     let d1 = n1;
     let after = d1 + 1 + n2;
+
+    let mut exp1: u64 = 0;
+    let mut i = 0usize;
+    while i < n1 {
+        let d = buf[base + i];
+        kani::assume(d.is_ascii_digit());
+        exp1 = exp1 * 10 + u64::from(d - b'0');
+        i += 1;
+    }
     buf[base + d1] = b'-';
+    let mut exp2: u64 = 0;
+    let mut j = 0usize;
+    while j < n2 {
+        let d = buf[base + d1 + 1 + j];
+        kani::assume(d.is_ascii_digit());
+        exp2 = exp2 * 10 + u64::from(d - b'0');
+        j += 1;
+    }
 
     // SAFETY: `base == 6` guarantees backward 4B/8B SWAR loads stay at offset `>= 2` inside `buf`.
     let spec = unsafe { dec_range_spec_inline(buf.as_ptr().add(base), d1, after, n1, n2) };
-    assert!(spec.is_some());
+    if n1 > 0 && n2 > 0 {
+        assert_eq!(spec.is_some(), exp1 <= exp2);
+    } else {
+        assert!(spec.is_some());
+    }
 
     if n1 > 0 {
         // SAFETY: `base + d1 >= 6 + n1` guarantees all backward 4B/8B SWAR loads stay inside `buf`.
         let v = unsafe { dec_range_u64(buf.as_ptr().add(base + d1), n1) };
-        assert_eq!(v, 0);
+        assert_eq!(v, exp1);
     }
 }
 
@@ -875,23 +898,44 @@ fn kani_direct_host_valid_simple_masks_bounds() {
     }
 }
 
-/// Directly verifies `write_header_at`, `slice_as_uninit_mut`, `assume_init_slice_mut`, and `assume_init_slice`.
+/// Directly verifies `write_header_at`, `slice_as_uninit_mut`, `assume_init_slice_mut`, and `assume_init_slice`
+/// using symbolic header name/value span offsets.
 #[kani::proof]
+#[kani::unwind(6)]
 fn kani_direct_write_header_and_assume_init_bounds() {
     let mut storage = [core::mem::MaybeUninit::<Header>::uninit(); 4];
     let n: usize = kani::any();
     kani::assume((1..=4).contains(&n));
+    let mut exp_ns = [0usize; 4];
+    let mut exp_ne = [0usize; 4];
+    let mut exp_vs = [0usize; 4];
+    let mut exp_ve = [0usize; 4];
     let mut i = 0usize;
     while i < n {
+        let ns: usize = kani::any();
+        let ne: usize = kani::any();
+        let vs: usize = kani::any();
+        let ve: usize = kani::any();
+        kani::assume(ns <= ne && ne <= vs && vs <= ve && ve <= MAX_TOTAL);
+        exp_ns[i] = ns;
+        exp_ne[i] = ne;
+        exp_vs[i] = vs;
+        exp_ve[i] = ve;
         // SAFETY: `i < n <= storage.len()`, so `storage.as_mut_ptr().add(i)` is valid for writes.
-        unsafe { write_header_at(storage.as_mut_ptr().add(i).cast::<Header>(), i * 4, i * 4 + 2, i * 4 + 3, i * 4 + 4) };
+        unsafe { write_header_at(storage.as_mut_ptr().add(i).cast::<Header>(), ns, ne, vs, ve) };
         i += 1;
     }
     // SAFETY: `storage[..n]` was initialized in the loop above.
     let init_mut = unsafe { assume_init_slice_mut(&mut storage[..n], n) };
     assert_eq!(init_mut.len(), n);
-    assert_eq!(init_mut[0].name.off, 0);
-    assert_eq!(init_mut[0].name.len, 2);
+    let mut j = 0usize;
+    while j < n {
+        assert_eq!(init_mut[j].name.off as usize, exp_ns[j]);
+        assert_eq!(init_mut[j].name.len as usize, exp_ne[j] - exp_ns[j]);
+        assert_eq!(init_mut[j].value.off as usize, exp_vs[j]);
+        assert_eq!(init_mut[j].value.len as usize, exp_ve[j] - exp_vs[j]);
+        j += 1;
+    }
     let as_uninit = slice_as_uninit_mut(init_mut);
     assert_eq!(as_uninit.len(), n);
     // SAFETY: `as_uninit` aliases initialized `init_mut`.
@@ -977,8 +1021,57 @@ fn kani_avx512_ctl_main_end_masked_tail_bounds() {
     }
 }
 
-/// Proves that full-stride `blank_search_tier` (`bp += lanes`) and its overlapping tail (`abp = tot - lanes`,
-/// `sk = bp.max(hs) - abp`) keep all SIMD loads within `0..tot` and `1 <= sk < lanes` on every tail execution.
+/// Portable 8-lane `SimdBlock` implementation for symbolically verifying generic
+/// `blank_search_tier`, `has_folded_line_tier`, and `find_eol_tier` kernels in Kani.
+#[derive(Clone, Copy)]
+struct KaniScalarBlock;
+
+impl SimdBlock for KaniScalarBlock {
+    const LANES: usize = 8;
+    type Vec = [u8; 8];
+
+    unsafe fn load(ptr: *const u8) -> Self::Vec {
+        let mut out = [0u8; 8];
+        let mut i = 0usize;
+        while i < 8 {
+            // SAFETY: caller upholds `ptr` is valid for `LANES == 8` readable bytes.
+            out[i] = unsafe { *ptr.add(i) };
+            i += 1;
+        }
+        out
+    }
+
+    unsafe fn splat(b: u8) -> Self::Vec {
+        [b; 8]
+    }
+
+    unsafe fn eq_mask(v: Self::Vec, t: Self::Vec) -> u64 {
+        let mut m = 0u64;
+        let mut i = 0usize;
+        while i < 8 {
+            if v[i] == t[i] {
+                m |= 1u64 << i;
+            }
+            i += 1;
+        }
+        m
+    }
+
+    unsafe fn folded_eq_mask(v: Self::Vec, f: Self::Vec, t: Self::Vec) -> u64 {
+        let mut m = 0u64;
+        let mut i = 0usize;
+        while i < 8 {
+            if (v[i] | f[i]) == t[i] {
+                m |= 1u64 << i;
+            }
+            i += 1;
+        }
+        m
+    }
+}
+
+/// Proves that full-stride `blank_search_tier` (`bp += lanes`) and `simd_block_window` keep
+/// all SIMD loads within `0..tot` and `1 <= sk < lanes` on every overlapping tail execution.
 #[kani::proof]
 fn kani_blank_search_full_stride_bounds() {
     let tier: u8 = kani::any();
@@ -995,8 +1088,69 @@ fn kani_blank_search_full_stride_bounds() {
     kani::assume(bp >= hs - 1 && bp < tot);
     kani::assume(bp + lanes > tot);
 
-    let abp = tot - lanes;
+    let (abp, sk_win) = simd_block_window(bp, tot, lanes);
     let sk = bp.max(hs) - abp;
-    assert!(abp + lanes == tot);
+    assert_eq!(abp + lanes, tot);
     assert!(sk >= 1 && sk < lanes);
+    assert!(sk_win < lanes);
+}
+
+/// Directly verifies generic `has_folded_line_tier::<KaniScalarBlock>` and
+/// `find_eol_tier::<KaniScalarBlock>` against byte-by-byte reference scans on symbolic buffers.
+#[kani::proof]
+#[kani::unwind(22)]
+fn kani_direct_simd_block_tiers_equivalence() {
+    let buf: [u8; 20] = kani::any();
+    let hs: usize = kani::any();
+    let he: usize = kani::any();
+    kani::assume(hs <= he && he <= buf.len());
+
+    // SAFETY: `KaniScalarBlock` requires no CPU features and `hs <= he <= buf.len()`.
+    let got_fold = unsafe { has_folded_line_tier::<KaniScalarBlock>(&buf, hs, he) };
+    let mut exp_fold = hs < he && (buf[hs] == b' ' || buf[hs] == b'\t');
+    if !exp_fold {
+        let mut i = hs;
+        while i + 1 < he {
+            if buf[i] == b'\n' && (buf[i + 1] == b' ' || buf[i + 1] == b'\t') {
+                exp_fold = true;
+                break;
+            }
+            i += 1;
+        }
+    }
+    assert_eq!(got_fold, exp_fold);
+
+    // SAFETY: `KaniScalarBlock` requires no CPU features and `hs <= he <= buf.len()`.
+    let got_eol = unsafe { find_eol_tier::<KaniScalarBlock>(&buf, hs, he) };
+    let mut exp_eol = hs;
+    while exp_eol < he && buf[exp_eol] != b'\r' && buf[exp_eol] != b'\n' {
+        exp_eol += 1;
+    }
+    assert_eq!(got_eol, exp_eol);
+
+    if hs > 0 && hs <= he && he >= KaniScalarBlock::LANES {
+        // SAFETY: `hs > 0`, `hs <= he <= buf.len()`, and `he >= KaniScalarBlock::LANES`.
+        if let Some(blank) = unsafe { blank_search_tier::<KaniScalarBlock>(&buf, hs, he) } {
+            assert!(blank >= hs && blank < he);
+            assert_eq!(buf[blank], b'\n');
+        }
+    }
+}
+
+/// Directly verifies `host_valid_from_masks` bounds and dot/digit invariants on symbolic inputs.
+#[kani::proof]
+fn kani_direct_host_valid_from_masks_bounds() {
+    let buf: [u8; 32] = kani::any();
+    let off: usize = kani::any();
+    let len: usize = kani::any();
+    let bh: u32 = kani::any();
+    let dm: u32 = kani::any();
+    kani::assume(off <= buf.len());
+    kani::assume(len <= buf.len() - off);
+    if host_valid_from_masks(&buf, off, len, bh, dm) {
+        assert!((1..=32).contains(&len));
+        assert_eq!(bh, 0);
+        assert_eq!(dm & 1, 0);
+        assert_eq!(dm & (dm >> 1), 0);
+    }
 }

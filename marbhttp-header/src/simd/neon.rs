@@ -399,23 +399,8 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_request_resume_fresh_neon_inner(b
             return None;
         };
         let (prev, hstart) = (o.count.min(cap), headers.as_mut_ptr());
-        match parse_headers_neon_ctl_core::<Header, false, false>(b, hs, hstart, hstart.add(cap)) {
-            Ok((end, cnt, _)) => {
-                (o.method, o.path, o.version, o.count) = (ms, ps, ver, cnt);
-                if cnt < prev {
-                    crate::span::clear_headers_tail(&mut headers[cnt..prev]);
-                }
-                Some(Ok(end))
-            }
-            Err((line_start, written, _)) => {
-                (o.method, o.path, o.version, o.count) = (ms, ps, ver, written);
-                if written < prev {
-                    crate::span::clear_headers_tail(&mut headers[written..prev]);
-                }
-                *c = ParseCursor { offset: line_start as u32, count: written as u32, scan: 0, aux: 0, sec_mask: 0, phase: 0, flags: 0 };
-                None
-            }
-        }
+        let res = parse_headers_neon_ctl_core::<Header, false, false>(b, hs, hstart, hstart.add(cap)).map(|(e, n, _)| (e, n)).map_err(|(ls, w, _)| (ls, w));
+        finish_request_resume_fresh(o, headers, (ms, ps, ver), prev, c, res)
     }
 });
 def_neon_fn!(inline pub(crate) unsafe fn parse_headers_resume_ctl_neon_inner(b: &[u8], headers: &mut [Header], c: &mut ParseCursor) -> Option<usize> {
@@ -428,19 +413,8 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_resume_ctl_neon_inner(b: 
     unsafe {
         let hstart = headers.as_mut_ptr().add(cnt);
         let hend = headers.as_mut_ptr().add(headers.len());
-        match parse_headers_neon_ctl_core::<Header, false, false>(b, pos, hstart, hend) {
-            Ok((end, more, _)) => {
-                c.count = (cnt + more) as u32;
-                Some(end)
-            }
-            Err((line_start, more, _)) => {
-                if more > 0 {
-                    c.offset = line_start as u32;
-                    c.count = (cnt + more) as u32;
-                }
-                None
-            }
-        }
+        let res = parse_headers_neon_ctl_core::<Header, false, false>(b, pos, hstart, hend).map(|(e, n, _)| (e, n)).map_err(|(ls, w, _)| (ls, w));
+        finish_headers_resume_ctl(c, cnt, res)
     }
 });
 def_neon_fn!(never pub(crate) unsafe fn parse_lazy_heads_batch_neon(buf: &[u8], out: &mut [crate::lazy::LazyHead], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
@@ -455,70 +429,54 @@ def_neon_fn!(never pub(crate) unsafe fn parse_lazy_heads_batch_neon(buf: &[u8], 
     }
 });
 #[cfg(target_arch = "aarch64")]
-macro_rules! def_neon_batch_fn {
-    ($name:ident, $Msg:ident, $Head:ident, $parse:ident, $reset:ident, |$o:ident, $h:ident| $assign:expr) => {
-        /// # Safety
-        /// CPU must support ARM64 NEON.
-        #[cfg(target_arch = "aarch64")]
-        #[target_feature(enable = "neon")]
-        #[inline(never)]
-        pub(crate) unsafe fn $name<const N: usize>(buf: &[u8], out: &mut [crate::span::$Msg<N>], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
-            // SAFETY: NEON is enabled on this function.
-            unsafe {
-                batch_parse_loop!(buf, out, offsets, |_sl, head, $o| {
-                    let prev = $o.count.min(N);
-                    let mut $h = $Head::default();
-                    let (hs, he) = hdr_ptrs(slice_as_uninit_mut(&mut $o.headers));
-                    match unpack_parse_res($parse(head, &mut $h, hs, he)) {
-                        Ok(n) => {
-                            $assign;
-                            if $h.count < prev {
-                                crate::span::clear_headers_tail(&mut $o.headers[$h.count..prev]);
-                            }
-                            Ok(n)
-                        }
-                        Err(e) => {
-                            crate::span::$reset($o);
-                            Err(e)
-                        }
-                    }
-                })
-            }
-        }
-    };
-}
+def_tier_batch_fn!(
+    #[target_feature(enable = "neon")]
+    parse_requests_batch_neon,
+    RequestN,
+    RequestHead,
+    parse_request_neon,
+    reset_request,
+    |o, h| (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count)
+);
 #[cfg(target_arch = "aarch64")]
-def_neon_batch_fn!(parse_requests_batch_neon, RequestN, RequestHead, parse_request_neon, reset_request, |o, h| (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count));
+def_tier_batch_fn!(
+    #[target_feature(enable = "neon")]
+    parse_responses_batch_neon,
+    ResponseN,
+    ResponseHead,
+    parse_response_neon,
+    reset_response,
+    |o, h| (o.version, o.code, o.reason, o.count) = (h.version, h.code, h.reason, h.count)
+);
 #[cfg(target_arch = "aarch64")]
-def_neon_batch_fn!(parse_responses_batch_neon, ResponseN, ResponseHead, parse_response_neon, reset_response, |o, h| (o.version, o.code, o.reason, o.count) = (h.version, h.code, h.reason, h.count));
+def_tier_secure_batch_fn!(
+    #[target_feature(enable = "neon")]
+    parse_requests_secure_batch_neon,
+    RequestN,
+    SecureOutcome,
+    SecureStatus,
+    parse_req_secure_with_fused,
+    parse_request_neon_fused,
+    crate::span::reset_request_head,
+    |x, hd| {
+        let (m, p, ver, pos, meta) = crate::span::parse_request_line_meta(x, 0)?;
+        (hd.method, hd.path, hd.version) = (m, p, ver);
+        Ok((pos, meta))
+    }
+);
 #[cfg(target_arch = "aarch64")]
-macro_rules! def_neon_secure_batch_fn {
-    ($name:ident, $Msg:ident, $Out:ident, $Status:ident, $parse_with:ident, $parse_fused:ident, $reset:path, |$x:ident, $hd:ident| $parse_line:expr) => {
-        def_neon_fn!(never pub(crate) unsafe fn $name<const N: usize>(
-            buf: &[u8], out: &mut [crate::span::$Msg<N>], outcomes: &mut [Option<crate::span::$Out>], mut offsets: Option<&mut [usize]>, cfg: &crate::span::SecureConfig,
-        ) -> Result<(usize, usize), crate::span::SecureError> {
-            // SAFETY: NEON is enabled on this function; `hdr_ptrs` produces valid header bounds from `hs.buf`.
-            unsafe {
-                batch_secure_loop!($Status, buf, out, outcomes, offsets, |sl, o| {
-                    crate::span::$parse_with(sl, o, cfg, |s, h, hs| {
-                        let (hstart, hend) = hdr_ptrs(hs.buf);
-                        let raw = $parse_fused(s, h, hstart, hend);
-                        finish_fused_dispatch(s, h, hs, raw, |x| &mut x.count, |$x, $hd| $parse_line, $reset)
-                    })
-                })
-            }
-        });
-    };
-}
-#[cfg(target_arch = "aarch64")]
-def_neon_secure_batch_fn!(parse_requests_secure_batch_neon, RequestN, SecureOutcome, SecureStatus, parse_req_secure_with_fused, parse_request_neon_fused, crate::span::reset_request_head, |x, hd| {
-    let (m, p, ver, pos, meta) = crate::span::parse_request_line_meta(x, 0)?;
-    (hd.method, hd.path, hd.version) = (m, p, ver);
-    Ok((pos, meta))
-});
-#[cfg(target_arch = "aarch64")]
-def_neon_secure_batch_fn!(parse_responses_secure_batch_neon, ResponseN, SecureResponseOutcome, SecureResponseStatus, parse_resp_secure_with_fused, parse_response_neon_fused, crate::span::reset_response_head, |x, hd| {
-    let (ver, code, r, pos, meta, _) = crate::span::parse_response_line_meta_scalar(x, 0)?;
-    (hd.version, hd.code, hd.reason) = (ver, code, r);
-    Ok((pos, meta))
-});
+def_tier_secure_batch_fn!(
+    #[target_feature(enable = "neon")]
+    parse_responses_secure_batch_neon,
+    ResponseN,
+    SecureResponseOutcome,
+    SecureResponseStatus,
+    parse_resp_secure_with_fused,
+    parse_response_neon_fused,
+    crate::span::reset_response_head,
+    |x, hd| {
+        let (ver, code, r, pos, meta, _) = crate::span::parse_response_line_meta_scalar(x, 0)?;
+        (hd.version, hd.code, hd.reason) = (ver, code, r);
+        Ok((pos, meta))
+    }
+);
