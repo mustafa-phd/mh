@@ -3,16 +3,28 @@ use bench::items;
 items! {
     use std::hint::black_box;
     use bench::{build_varied_request_ids, encode_kv_headers, export_manifest_payloads, next_varied_idx, pack_varied_payloads, proto_req_headers, run_proto_bin, TableRunner, STRESS_RESET_ITERS, VARIED_N};
-    use marbhttp_h3::{decode_h3_datagram, decode_h3_masque_datagram, decode_varint, decode_webtransport_bidi_header, decode_webtransport_capsule, encode_capsule, encode_h3_datagram, encode_h3_frame, encode_h3_masque_datagram, encode_quic_packet_header, encode_varint, encode_webtransport_bidi_header, parse_h3_frame, parse_proxy_status, parse_quic_packet_header, split_gro_datagrams, validate_h3_request, Capsule, EncryptionLevel, H3Config, H3Connection, H3Event, H3Frame, H3FrameHeader, H3FrameType, H3TransportDriver, QpackDecoder, QpackEncoder, QpackScratch, QuicGsoBatcher, QuicPacketHeader, QuicTransport, TransportEvent, QUIC_VERSION_1};
+    use marbhttp_h3::{
+        decode_h3_datagram, decode_h3_masque_datagram, decode_varint, decode_webtransport_bidi_header, decode_webtransport_capsule, encode_capsule, encode_h3_datagram, encode_h3_frame, encode_h3_masque_datagram,
+        encode_h3_settings, encode_quic_packet_header, encode_varint, encode_webtransport_bidi_header, parse_h3_frame, parse_proxy_status, parse_quic_packet_header, split_gro_datagrams, validate_h3_request, Capsule,
+        EncryptionLevel, H3Config, H3Connection, H3Event, H3Frame, H3FrameHeader, H3FrameType, H3Setting, H3SettingId, H3TransportDriver, QpackDecoder, QpackEncoder, QpackScratch, QuicEcnCodepoint, QuicGsoBatcher,
+        QuicPacketHeader, QuicTransport, TransportEvent, UniStreamType, ZeroRttPolicy, QUIC_VERSION_1,
+    };
     use marbhttp_header_secure::SecureConfig;
     const STATIC_HEADERS: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"accept", b"*/*"), (b"accept-encoding", b"gzip, deflate, br"), (b"cache-control", b"no-cache")];
     const REQ_HEADERS: &[(&[u8], &[u8])] = &proto_req_headers(b"marbhttp-h3-bench/0.1");
     const RESP_HEADERS: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-type", b"application/json"), (b"content-length", b"16")];
+    const ZERO_RTT_GET_HEADERS: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/health")];
     const SECURE_REQ_12: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/orders/2026/summary?limit=50&currency=USD"), (b"accept", b"application/json"), (b"accept-encoding", b"gzip, deflate, br"), (b"accept-language", b"en-US,en;q=0.9"), (b"cache-control", b"no-cache"), (b"user-agent", b"marbhttp-h3-bench/0.1"), (b"origin", b"https://app.example.com"), (b"x-request-id", b"req-0192837465abcdef"), (b"x-forwarded-proto", b"https")];
     const DCID: &[u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08";
     const SCID: &[u8] = b"\xaa\xbb\xcc\xdd\xee\xff\x11\x22";
     const QUIC_VARINTS: &[u64] = &[37, 15_293, 1_000_000, 151_288_809_941_952_652];
-    struct H3Payloads { vi_wire: Vec<u8>, init_hdr: QuicPacketHeader<'static>, init_hdr_len: usize, init_wire: Vec<u8>, short_hdr: QuicPacketHeader<'static>, short_hdr_len: usize, short_wire: Vec<u8>, fh: H3FrameHeader, fh_wire: Vec<u8>, static_block: Vec<u8>, lit_block: Vec<u8>, secure_12_block: Vec<u8>, enc_stream: Vec<u8>, dyn_block: Vec<u8>, req_headers_kv: Vec<u8>, frame_data_large_wire: Vec<u8>, stream_wire: Vec<u8>, varied_rids: Vec<String>, varied_lit_blocks: Vec<Vec<u8>>, varied_dyn_enc_stream: Vec<u8>, varied_dyn_blocks: Vec<Vec<u8>>, varied_hdrs_kv: Vec<Vec<u8>>, varied_dyn_init_kv: Vec<u8>, varied_stream_wires: Vec<Vec<u8>>, gso_pkt: Vec<u8>, gro_buf: Vec<u8>, h3_dgram_payload: [u8; 64], wt_capsule_wire: Vec<u8>, proxy_status_hdr: &'static [u8] }
+    struct H3Payloads {
+        vi_wire: Vec<u8>, init_hdr: QuicPacketHeader<'static>, init_hdr_len: usize, init_wire: Vec<u8>, short_hdr: QuicPacketHeader<'static>, short_hdr_len: usize, short_wire: Vec<u8>,
+        fh: H3FrameHeader, fh_wire: Vec<u8>, static_block: Vec<u8>, lit_block: Vec<u8>, secure_12_block: Vec<u8>, enc_stream: Vec<u8>, dyn_block: Vec<u8>, req_headers_kv: Vec<u8>,
+        frame_data_large_wire: Vec<u8>, stream_wire: Vec<u8>, zero_rtt_get_wire: Vec<u8>, varied_rids: Vec<String>, varied_lit_blocks: Vec<Vec<u8>>, varied_dyn_enc_stream: Vec<u8>,
+        varied_dyn_blocks: Vec<Vec<u8>>, varied_hdrs_kv: Vec<Vec<u8>>, varied_dyn_init_kv: Vec<u8>, varied_stream_wires: Vec<Vec<u8>>, gso_pkt: Vec<u8>, gso_mtu_payload: Vec<u8>,
+        gro_buf: Vec<u8>, h3_dgram_payload: [u8; 64], wt_dgram_wire: Vec<u8>, wt_capsule_wire: Vec<u8>, proxy_status_hdr: &'static [u8],
+    }
     impl H3Payloads {
         fn build() -> Self {
             let (mut vi_wire, mut tmp) = (Vec::with_capacity(16), [0u8; 8]);
@@ -47,11 +59,19 @@ items! {
                 vdyn_enc.encode_field_section(&hdrs, &mut dblk, None);
                 varied_lit_blocks.push(lblk); varied_dyn_blocks.push(dblk); varied_hdrs_kv.push(encode_kv_headers(&hdrs)); varied_stream_wires.push(sw);
             }
-            let (gso_pkt, gro_buf, h3_dgram_payload) = (vec![0x43u8; 1200], vec![0x43u8; 1200 * 8], [0x5Au8; 64]);
+            let (gso_pkt, gso_mtu_payload, gro_buf, h3_dgram_payload) = (vec![0x43u8; 1200], vec![0x43u8; 1200 * 3 + 600], vec![0x43u8; 1200 * 8], [0x5Au8; 64]);
+            let (mut zero_rtt_get_wire, mut wt_dgram_wire) = (Vec::with_capacity(64), Vec::with_capacity(80));
+            encode_h3_frame(&H3Frame::Headers { encoded_field_section: &enc0(ZERO_RTT_GET_HEADERS) }, &mut zero_rtt_get_wire).unwrap();
+            encode_h3_datagram(0, &h3_dgram_payload, &mut wt_dgram_wire).unwrap();
             let mut wt_capsule_wire = Vec::new();
             encode_capsule(&Capsule::CloseWebTransportSession { error_code: 0, message: b"done" }, &mut wt_capsule_wire).unwrap();
             let proxy_status_hdr: &'static [u8] = b"edge-gw; error=dns_error; rcode=\"NXDOMAIN\"; next-protocol=h3, origin-gw; received-status=502; details=\"upstream timeout\"";
-            Self { vi_wire, init_hdr, init_hdr_len, init_wire, short_hdr, short_hdr_len, short_wire, fh, fh_wire, static_block, lit_block, secure_12_block, enc_stream, dyn_block, req_headers_kv: encode_kv_headers(REQ_HEADERS), frame_data_large_wire, stream_wire, varied_rids, varied_lit_blocks, varied_dyn_enc_stream, varied_dyn_blocks, varied_hdrs_kv, varied_dyn_init_kv: encode_kv_headers(&REQ_HEADERS[..8]), varied_stream_wires, gso_pkt, gro_buf, h3_dgram_payload, wt_capsule_wire, proxy_status_hdr }
+            Self {
+                vi_wire, init_hdr, init_hdr_len, init_wire, short_hdr, short_hdr_len, short_wire, fh, fh_wire, static_block, lit_block, secure_12_block, enc_stream, dyn_block,
+                req_headers_kv: encode_kv_headers(REQ_HEADERS), frame_data_large_wire, stream_wire, zero_rtt_get_wire, varied_rids, varied_lit_blocks, varied_dyn_enc_stream, varied_dyn_blocks,
+                varied_hdrs_kv, varied_dyn_init_kv: encode_kv_headers(&REQ_HEADERS[..8]), varied_stream_wires, gso_pkt, gso_mtu_payload, gro_buf, h3_dgram_payload, wt_dgram_wire, wt_capsule_wire,
+                proxy_status_hdr,
+            }
         }
     }
     fn decode_varints(wire: &[u8]) -> (usize, usize) { let (mut pos, mut cnt, mut acc) = (0, 0, 0usize); while pos < wire.len() { let (v, n) = decode_varint(&wire[pos..]).unwrap(); pos += n; cnt += 1; acc = acc.wrapping_add(v as usize).wrapping_add(n); } (cnt, acc) }
@@ -87,7 +107,10 @@ items! {
             acc
         }
     }
-    struct BenchTransport { written: usize }
+    struct BenchTransport { written: usize, path_mtu: Option<usize>, ecn_batches: usize }
+    impl BenchTransport {
+        const fn new(path_mtu: Option<usize>) -> Self { Self { written: 0, path_mtu, ecn_batches: 0 } }
+    }
     impl QuicTransport for BenchTransport {
         type Error = ();
         fn send_uni_stream(&mut self, _stream_id: u64, data: &[u8]) -> Result<usize, ()> { self.written = self.written.wrapping_add(data.len()); Ok(data.len()) }
@@ -95,12 +118,31 @@ items! {
         fn reset_stream(&mut self, _stream_id: u64, _error_code: marbhttp_h3::H3ErrorCode) -> Result<(), ()> { Ok(()) }
         fn stop_sending(&mut self, _stream_id: u64, _error_code: marbhttp_h3::H3ErrorCode) -> Result<(), ()> { Ok(()) }
         fn close_connection(&mut self, _error_code: marbhttp_h3::H3ErrorCode, _reason: &[u8]) -> Result<(), ()> { Ok(()) }
+        fn send_datagram(&mut self, data: &[u8]) -> Result<usize, ()> { self.written = self.written.wrapping_add(data.len()); Ok(data.len()) }
+        fn max_datagram_size(&self) -> Option<usize> { self.path_mtu }
+        fn max_gso_segments(&self) -> usize { 16 }
+        fn path_mtu(&self) -> Option<usize> { self.path_mtu }
         fn send_packet_batch(&mut self, coalesced_packets: &[u8], _segment_size: usize) -> Result<usize, ()> { self.written = self.written.wrapping_add(coalesced_packets.len()); Ok(coalesced_packets.len()) }
+        fn send_packet_batch_with_ecn(&mut self, batch: &[u8], _segment_size: usize, _ecn: QuicEcnCodepoint) -> Result<usize, ()> {
+            self.written = self.written.wrapping_add(batch.len());
+            self.ecn_batches = self.ecn_batches.wrapping_add(1);
+            Ok(batch.len())
+        }
     }
     struct DriverBenchRunner { drv: H3TransportDriver, transport: BenchTransport, next_sid: u64, resp_body: [u8; 16] }
     impl DriverBenchRunner {
         fn new() -> Self {
-            let (mut drv, mut transport) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), BenchTransport { written: 0 });
+            let (mut drv, mut transport) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), BenchTransport::new(Some(1200)));
+            drv.open_local_control_stream(&mut transport, 3).unwrap();
+            Self { drv, transport, next_sid: 0, resp_body: [b'r'; 16] }
+        }
+        fn new_zero_rtt() -> Self {
+            let cfg = H3Config::new().with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent);
+            let (mut drv, mut transport) = (H3TransportDriver::new(H3Connection::new(cfg)), BenchTransport::new(Some(1200)));
+            let zrtt = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: DCID, scid: SCID, payload_len: 1200, pn_len: 2 };
+            for ev in [TransportEvent::ZeroRttPacket { header: zrtt }, TransportEvent::HandshakeAlpn { alpn: b"h3" }, TransportEvent::AddressValidated] {
+                drv.process_event(&mut transport, ev, |_, _| {}).unwrap();
+            }
             drv.open_local_control_stream(&mut transport, 3).unwrap();
             Self { drv, transport, next_sid: 0, resp_body: [b'r'; 16] }
         }
@@ -113,6 +155,45 @@ items! {
                 _ => {}
             }).unwrap();
             let sent = self.drv.send_response(&mut self.transport, sid, black_box(RESP_HEADERS), Some(black_box(&self.resp_body)), true).unwrap();
+            acc + sent
+        }
+        fn step_zero_rtt(&mut self, stream_wire: &[u8]) -> usize {
+            let sid = self.next_sid; self.next_sid += 4;
+            let mut acc = 0usize;
+            self.drv.process_event(&mut self.transport, TransportEvent::BidiStreamData { stream_id: sid, data: black_box(stream_wire), fin: true }, |ev, conn| match ev {
+                H3Event::RequestHeaders { head, level, .. } => {
+                    acc += head.header_count + usize::from(conn.is_early_data_request(level)) + usize::from(conn.should_reject_too_early(level, &head));
+                }
+                H3Event::Data { data, .. } => acc += data.len(),
+                _ => {}
+            }).unwrap();
+            let sent = self.drv.send_response(&mut self.transport, sid, black_box(RESP_HEADERS), Some(black_box(&self.resp_body)), true).unwrap();
+            acc + sent
+        }
+    }
+    struct WtDgramDriverRunner { drv: H3TransportDriver, transport: BenchTransport }
+    impl WtDgramDriverRunner {
+        fn new() -> Self {
+            let cfg = H3Config::new().with_enable_h3_datagram(true).with_enable_webtransport(true).with_enable_connect_protocol(true);
+            let (mut drv, mut transport) = (H3TransportDriver::new(H3Connection::new_established(cfg)), BenchTransport::new(Some(1200)));
+            drv.open_local_control_stream(&mut transport, 3).unwrap();
+            let mut peer_ctrl = Vec::with_capacity(32);
+            UniStreamType::Control.encode(&mut peer_ctrl).unwrap();
+            encode_h3_settings(
+                &[H3Setting { id: H3SettingId::H3Datagram, value: 1 }, H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 }, H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 64 }],
+                &mut peer_ctrl,
+            )
+            .unwrap();
+            drv.process_event(&mut transport, TransportEvent::UniStreamData { stream_id: 2, data: &peer_ctrl, fin: false }, |_, _| {}).unwrap();
+            drv.connection_mut().register_webtransport_session(0).unwrap();
+            Self { drv, transport }
+        }
+        fn step(&mut self, wt_dgram_wire: &[u8], payload: &[u8]) -> usize {
+            let mut acc = 0usize;
+            self.drv.process_event(&mut self.transport, TransportEvent::Datagram { data: black_box(wt_dgram_wire) }, |ev, _| {
+                if let H3Event::Datagram { stream_id, payload } = ev { acc += stream_id as usize + payload.len(); }
+            }).unwrap();
+            let sent = self.drv.send_datagram(&mut self.transport, 0, black_box(payload)).unwrap();
             acc + sent
         }
     }
@@ -129,6 +210,18 @@ items! {
         assert_eq!(H3StressRunner::new(H3Config::new(), STRESS_RESET_ITERS, 8).step(&p.stream_wire), 8 * (p.stream_wire.len() + REQ_HEADERS.len() + 64));
         assert_eq!(H3StressRunner::new_concurrent(H3Config::new(), STRESS_RESET_ITERS, 32).step(&p.stream_wire), 32 * (p.stream_wire.len() + REQ_HEADERS.len() + 64));
         assert!(DriverBenchRunner::new().step(&p.stream_wire) > REQ_HEADERS.len() + 64 + 16);
+        assert!(DriverBenchRunner::new_zero_rtt().step_zero_rtt(&p.zero_rtt_get_wire) > ZERO_RTT_GET_HEADERS.len() + 1 + 16);
+        let (mut ecn_drv, mut ecn_tx) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), BenchTransport::new(Some(1200)));
+        let mut ecn_sent = 0usize;
+        for ecn in [QuicEcnCodepoint::Ect0, QuicEcnCodepoint::Ect0, QuicEcnCodepoint::Ect1, QuicEcnCodepoint::Ect1, QuicEcnCodepoint::Ce] {
+            ecn_sent += ecn_drv.queue_gso_packet_with_ecn(&mut ecn_tx, &p.gso_pkt, EncryptionLevel::OneRtt, false, ecn).unwrap();
+        }
+        ecn_sent += ecn_drv.flush_gso_batch(&mut ecn_tx).unwrap();
+        assert_eq!((ecn_sent, ecn_tx.ecn_batches), (1200 * 5, 3));
+        let (mut mtu_drv, mut mtu_tx) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), BenchTransport::new(Some(1200)));
+        let mtu_flushed = mtu_drv.send_stream_via_gso(&mut mtu_tx, 0, &p.gso_mtu_payload, EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect0).unwrap() + mtu_drv.flush_gso_batch(&mut mtu_tx).unwrap();
+        assert_eq!(mtu_flushed, p.gso_mtu_payload.len());
+        assert_eq!(WtDgramDriverRunner::new().step(&p.wt_dgram_wire, &p.h3_dgram_payload), p.h3_dgram_payload.len() + p.wt_dgram_wire.len());
         let mut gso = QuicGsoBatcher::new(16);
         for _ in 0..8 { gso.try_push(&p.gso_pkt, EncryptionLevel::OneRtt, false, None).unwrap(); }
         assert_eq!(gso.drain_bytes_with(None, |b| Ok(b.data.len())).unwrap(), 1200 * 8);
@@ -194,8 +287,26 @@ items! {
         let mut gso_batcher = QuicGsoBatcher::new(16);
         r.run("quic_gso_batch_drain", "quic GSO batch push + drain (8x1200B)", p.gro_buf.len(), 1, || { for _ in 0..8 { gso_batcher.try_push(black_box(&p.gso_pkt), EncryptionLevel::OneRtt, false, None).unwrap(); } gso_batcher.drain_bytes_with(None, |b| Ok(black_box(b.data).len().min(b.segment_size * 8))).unwrap() });
         r.run("quic_gro_split", "quic GRO datagram split (8x1200B)", p.gro_buf.len(), 1, || split_gro_datagrams(black_box(&p.gro_buf), 1200).map(|d| d[0] as usize + d.len()).sum());
-        let (mut gso_drv, mut gso_tx) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), BenchTransport { written: 0 });
+        let (mut gso_drv, mut gso_tx) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), BenchTransport::new(Some(1200)));
         r.run("h3_driver_gso_gro", "H3TransportDriver GSO queue/flush + GRO (4x1200B)", 1200 * 8, 1, || { let mut n = 0usize; for _ in 0..4 { n += gso_drv.queue_gso_packet(&mut gso_tx, black_box(&p.gso_pkt), EncryptionLevel::OneRtt, false).unwrap(); } n += gso_drv.flush_gso_batch(&mut gso_tx).unwrap(); let mut g = 0usize; gso_drv.process_gro_datagrams(black_box(&p.gro_buf[..1200 * 4]), 1200, |d, _| { g += d.len(); Ok(()) }).unwrap(); n + g });
+        let mut zero_rtt_runner = DriverBenchRunner::new_zero_rtt();
+        r.run("h3_driver_zero_rtt", "H3TransportDriver 0-RTT request+response", p.zero_rtt_get_wire.len() + 16, 1, || zero_rtt_runner.step_zero_rtt(&p.zero_rtt_get_wire));
+        let (mut ecn_drv, mut ecn_tx) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), BenchTransport::new(Some(1200)));
+        r.run("h3_driver_gso_ecn", "H3TransportDriver ECN GSO batching (5x1200B)", 1200 * 5, 1, || {
+            let mut n = 0usize;
+            for ecn in [QuicEcnCodepoint::Ect0, QuicEcnCodepoint::Ect0, QuicEcnCodepoint::Ect1, QuicEcnCodepoint::Ect1, QuicEcnCodepoint::Ce] {
+                n += ecn_drv.queue_gso_packet_with_ecn(&mut ecn_tx, black_box(&p.gso_pkt), EncryptionLevel::OneRtt, false, ecn).unwrap();
+            }
+            n + ecn_drv.flush_gso_batch(&mut ecn_tx).unwrap()
+        });
+        let (mut mtu_drv, mut mtu_tx) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), BenchTransport::new(Some(1200)));
+        r.run("h3_driver_gso_mtu_split", "H3TransportDriver MTU-split GSO (4200B/1200B)", p.gso_mtu_payload.len(), 1, || {
+            mtu_drv.send_stream_via_gso(&mut mtu_tx, 0, black_box(&p.gso_mtu_payload), EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect0).unwrap() + mtu_drv.flush_gso_batch(&mut mtu_tx).unwrap()
+        });
+        let mut wt_dgram_runner = WtDgramDriverRunner::new();
+        r.run("h3_driver_wt_datagram", "H3TransportDriver WT/H3 datagram RX+TX (64B)", p.wt_dgram_wire.len() + p.h3_dgram_payload.len(), 1, || {
+            wt_dgram_runner.step(&p.wt_dgram_wire, &p.h3_dgram_payload)
+        });
         let mut codec_buf = Vec::with_capacity(128);
         r.run("h3_datagram_codec", "RFC 9297 H3 datagram encode + decode (64B)", p.h3_dgram_payload.len(), 1, || { codec_buf.clear(); let n = encode_h3_datagram(4, black_box(&p.h3_dgram_payload), &mut codec_buf).unwrap(); let (sid, pay) = decode_h3_datagram(black_box(&codec_buf[..n])).unwrap(); sid as usize + pay.len() });
         r.run("wt_stream_capsule_codec", "WebTransport bidi hdr + capsule codec", p.wt_capsule_wire.len() + 2, 1, || { codec_buf.clear(); let n = encode_webtransport_bidi_header(4, &mut codec_buf).unwrap(); let (sid, _) = decode_webtransport_bidi_header(black_box(&codec_buf[..n])).unwrap(); let (cap, cn) = decode_webtransport_capsule(black_box(&p.wt_capsule_wire), 1024).unwrap(); sid as usize + cn + usize::from(matches!(cap, Capsule::CloseWebTransportSession { .. })) });
@@ -238,7 +349,17 @@ mod tests {
         #[test] fn h3bench_records_required_keys_tsv_and_baseline_gate() {
             let (p, mut r) = (H3Payloads::build(), TableRunner::new("h3bench", false, 46, Duration::ZERO, Duration::from_micros(100), 1, 1));
             run_all(&mut r, &p);
-            bench::assert_bench_report_contract(&r.report, "h3bench", &["marb-h3-qpack-req-secure", "qpack_req_secure_raw", "marb-h3-frame-data-large", "quic_varint_decode", "quic_varint_encode", "quic_initial_header_decode", "quic_initial_header_encode", "quic_short_header_decode", "quic_short_header_encode", "h3_frame_header_decode", "h3_frame_header_encode", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn", "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate", "e2e_h3_conn", "h3_stress_multistream", "h3_stress_multistream_32", "h3_driver_e2e", "qpack_varied_decode_lit", "qpack_varied_decode_dyn", "qpack_varied_encode_lit", "qpack_varied_encode_dyn", "e2e_h3_conn_varied", "quic_gso_batch_drain", "quic_gro_split", "h3_driver_gso_gro", "h3_datagram_codec", "wt_stream_capsule_codec", "masque_dgram_and_proxy_status"]);
+            bench::assert_bench_report_contract(
+                &r.report,
+                "h3bench",
+                &[
+                    "marb-h3-qpack-req-secure", "qpack_req_secure_raw", "marb-h3-frame-data-large", "quic_varint_decode", "quic_varint_encode", "quic_initial_header_decode", "quic_initial_header_encode",
+                    "quic_short_header_decode", "quic_short_header_encode", "h3_frame_header_decode", "h3_frame_header_encode", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn",
+                    "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate", "e2e_h3_conn", "h3_stress_multistream", "h3_stress_multistream_32", "h3_driver_e2e", "qpack_varied_decode_lit",
+                    "qpack_varied_decode_dyn", "qpack_varied_encode_lit", "qpack_varied_encode_dyn", "e2e_h3_conn_varied", "quic_gso_batch_drain", "quic_gro_split", "h3_driver_gso_gro", "h3_driver_zero_rtt",
+                    "h3_driver_gso_ecn", "h3_driver_gso_mtu_split", "h3_driver_wt_datagram", "h3_datagram_codec", "wt_stream_capsule_codec", "masque_dgram_and_proxy_status",
+                ],
+            );
             for (k, exp) in [("quic_initial_header_decode", 26), ("quic_initial_header_encode", 26), ("quic_short_header_decode", 9), ("quic_short_header_encode", 9)] { assert_eq!(r.report.results.iter().find(|e| e.key == k).unwrap().payload_bytes, exp, "unexpected payload_bytes for {k}"); }
             let tsv = bench::format_tsv_simple(&r.report); let lines: Vec<&str> = tsv.lines().collect();
             assert_eq!((lines[0], lines.len()), ("workload\tns_per_op\tgibs", r.report.results.len() + 1));

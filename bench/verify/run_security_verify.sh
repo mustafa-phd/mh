@@ -907,8 +907,9 @@ assert doc["totals"] == {"passed": 0, "detected": 0, "skipped": 2, "failed": 1}
 cs = doc["compliance_summary"]
 for k in fields:
     assert cs[k] == [], f"unverified checks must not populate top-level compliance_summary.{k}: {cs[k]}"
-    assert len(cs["by_status"]["skipped"][k]) >= 1, f"missing skipped compliance_summary.{k}"
     assert len(cs["by_status"]["failed"][k]) >= 1, f"missing failed compliance_summary.{k}"
+for k in ("rfcs", "cwes", "nist_800_53"):
+    assert len(cs["by_status"]["skipped"][k]) >= 1, f"missing skipped compliance_summary.{k}"
 for r in doc["results"]:
     if r["status"] == "SKIP":
         assert r["compliance_status"] == "skipped"

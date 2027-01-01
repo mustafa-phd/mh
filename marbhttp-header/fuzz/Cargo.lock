@@ -39,6 +39,7 @@ dependencies = [
  "chumsky",
  "http-range-header",
  "httparse",
+ "libc",
  "marbhttp-body",
  "marbhttp-body-secure",
  "marbhttp-h2",
