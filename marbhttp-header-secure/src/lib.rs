@@ -1098,6 +1098,24 @@ pub(crate) fn eq_ascii_ci_fast_ex<const FORBID_DELIM: bool>(a: &[u8], b: &[u8]) 
 pub(crate) fn eq_ascii_ci_fast(a: &[u8], b: &[u8]) -> bool {
     eq_ascii_ci_fast_ex::<false>(a, b)
 }
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn cmp_ascii_lower(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        if ord != core::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn to_ascii_lower_box(bytes: &[u8]) -> alloc::boxed::Box<[u8]> {
+    let mut out = alloc::vec![0u8; bytes.len()];
+    _swar::copy_lower_ascii_swar(&mut out, bytes);
+    out.into_boxed_slice()
+}
 #[inline(always)]
 pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool {
     eq_ascii_4(s, off, b"host")

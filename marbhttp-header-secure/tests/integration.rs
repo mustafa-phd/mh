@@ -50,3 +50,5 @@ mod wave111a_perf_compaction;
 mod wave112d_pool_altsvc_transcode;
 #[path = "cases/wave112i_pool_security_and_simd.rs"]
 mod wave112i_pool_security_and_simd;
+#[path = "cases/wave114e_pool_transcode_uniformity.rs"]
+mod wave114e_pool_transcode_uniformity;

@@ -298,24 +298,11 @@ pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &m
 #[cfg(feature = "alloc")]
 mod cache {
     use super::{AltSvc, AltSvcError};
+    use crate::{cmp_ascii_lower, to_ascii_lower_box};
     use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
     use core::borrow::Borrow;
     use core::cmp::Ordering;
     use core::hash::{Hash, Hasher};
-    #[inline]
-    pub(crate) fn cmp_ascii_lower(a: &[u8], b: &[u8]) -> Ordering {
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        }
-        a.len().cmp(&b.len())
-    }
-    #[inline]
-    pub(crate) fn to_ascii_lower_box(bytes: &[u8]) -> Box<[u8]> {
-        bytes.iter().map(u8::to_ascii_lowercase).collect()
-    }
     /// Canonicalized HTTP origin key `(scheme, host, port)` with ASCII-lowercased `scheme` and `host`.
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct OriginKey {
@@ -419,7 +406,7 @@ mod cache {
             self.port.hash(state);
         }
     }
-    trait OriginKeyLike {
+    pub(crate) trait OriginKeyLike {
         fn origin_parts(&self) -> (&[u8], &[u8], u16);
     }
     impl OriginKeyLike for OriginKey {
@@ -955,6 +942,6 @@ mod cache {
     }
 }
 #[cfg(feature = "alloc")]
-pub(crate) use cache::{cmp_ascii_lower, to_ascii_lower_box};
+pub(crate) use cache::OriginKeyLike;
 #[cfg(feature = "alloc")]
 pub use cache::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};

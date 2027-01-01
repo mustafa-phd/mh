@@ -1302,7 +1302,8 @@ impl<'a> CorsPolicy<'a> {
             self.origin_bloom = build_origin_bloom(l, oseed);
         }
         if !self.allowed_headers.is_empty() {
-            self.apply_header_meta(self.allowed_headers, hseed);
+            let eff_hseed = derive_list_seed(self.allowed_headers, hseed);
+            self.apply_header_meta(self.allowed_headers, eff_hseed);
         }
         self
     }
