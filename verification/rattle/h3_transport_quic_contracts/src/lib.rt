@@ -1179,4 +1179,122 @@ pub fn quic_zero_rtt_admit(policy_enabled: bool, is_safe: bool, is_idempotent: b
     policy_enabled && (is_safe || (is_idempotent && allow_idempotent))
 }
 
+/// Models `marbhttp-h3/src/conn_state.rs::append` bounded per-stream receive buffer check:
+/// admits `data_len` bytes into `cur_len` iff `cur_len + data_len <= max_buf`.
+#[total]
+pub fn h3_stream_buf_append_admit(cur_len: usize, data_len: usize, max_buf: usize) -> Option<usize>
+    requires { cur_len ≤ max_buf }
+    ensures { max_buf - cur_len < data_len → result ≡ None }
+    ensures { data_len ≤ max_buf - cur_len → result ≡ Some (cur_len + data_len) }
+{
+    if data_len > max_buf - cur_len {
+        None
+    } else {
+        Some(cur_len + data_len)
+    }
+}
+
+/// Models `marbhttp-h3/src/qlog.rs::write_json_seq` RFC 7464 JSON-SEQ record framing:
+/// every qlog event record is prefixed by RS (`0x1e`) and terminated by LF (`0x0a`) -> `+2` bytes overhead.
+#[total]
+pub fn h3_qlog_json_seq_record_len(json_len: usize) -> Option<usize>
+    ensures { 1048576 < json_len → result ≡ None }
+    ensures { json_len ≤ 1048576 → result ≡ Some (json_len + 2) }
+{
+    if json_len > 1_048_576 {
+        None
+    } else {
+        Some(json_len + 2)
+    }
+}
+
+/// Models `marbhttp-h3/src/qlog.rs::write_json_escaped`:
+/// identifies bytes that require JSON string escaping (`"`, `\`, or ASCII control `< 0x20`).
+#[total]
+pub fn h3_qlog_needs_json_escape(b: u8) -> bool
+    ensures { b < 32 → result ≡ true }
+    ensures { b ≡ 34 → result ≡ true }
+    ensures { b ≡ 92 → result ≡ true }
+    ensures { 32 ≤ b → b ≢ 34 → b ≢ 92 → result ≡ false }
+{
+    b < 32 || b == 34 || b == 92
+}
+
+/// Models `marbhttp-h3/src/webtransport.rs::validate_wt_origin_header`:
+/// evaluates WebTransport origin policy (`0 = allow_any`, `1 = same_origin`, `2 = allowlist`)
+/// against `(has_origin, same_origin_ok, in_allowlist)`.
+#[total]
+pub fn h3_wt_origin_policy_ok(policy: u8, has_origin: bool, same_origin_ok: bool, in_allowlist: bool) -> bool
+    requires { policy ≤ 2 }
+    ensures { policy ≡ 0 → result ≡ true }
+    ensures { policy ≡ 1 → has_origin ≡ false → result ≡ false }
+    ensures { policy ≡ 1 → has_origin ≡ true → same_origin_ok ≡ true → result ≡ true }
+    ensures { policy ≡ 2 → has_origin ≡ true → in_allowlist ≡ true → result ≡ true }
+{
+    if policy == 0 {
+        true
+    } else if !has_origin {
+        false
+    } else if policy == 1 {
+        same_origin_ok
+    } else {
+        in_allowlist
+    }
+}
+
+/// Models `marbhttp-h3/src/quinn_async.rs::MAX_CONCURRENT_UNI_CLASSIFIERS`:
+/// admits a concurrent unidirectional-stream classifier task iff `active < max_classifiers`.
+#[total]
+pub fn h3_quinn_uni_classifier_admit(active: usize, max_classifiers: usize) -> Option<usize>
+    requires { active ≤ max_classifiers }
+    ensures { active ≡ max_classifiers → result ≡ None }
+    ensures { active < max_classifiers → result ≡ Some (active + 1) }
+{
+    if active >= max_classifiers {
+        None
+    } else {
+        Some(active + 1)
+    }
+}
+
+/// Models `marbhttp-h3/src/quinn_async.rs::cursor_from_vec_offset`:
+/// clamps a slice offset against `vec_len` so `remaining = vec_len - offset` never underflows.
+#[total]
+pub fn h3_quinn_cursor_remaining(vec_len: usize, offset: usize) -> usize
+    ensures { vec_len ≤ offset → result ≡ 0 }
+    ensures { offset < vec_len → result ≡ vec_len - offset }
+    ensures { result ≤ vec_len }
+{
+    if offset >= vec_len {
+        0
+    } else {
+        vec_len - offset
+    }
+}
+
+/// Models `marbhttp-h3/src/quinn_async.rs::UNI_TYPE_READ_BUF_SIZE`:
+/// RFC 9000 varint stream-type prefix is at most `8` bytes; any buffer `>= 8` bytes holds a full stream type.
+#[total]
+pub fn h3_quinn_uni_type_buf_sufficient(buf_len: usize) -> bool
+    ensures { 8 ≤ buf_len → result ≡ true }
+    ensures { buf_len < 8 → result ≡ false }
+{
+    buf_len >= 8
+}
+
+/// Models `marbhttp-h3/src/quinn_async.rs::FRAME_HEADER_OVERHEAD`:
+/// an HTTP/3 frame header (type varint + length varint) consumes at most `16` bytes (`8 + 8`).
+#[total]
+pub fn h3_quinn_frame_header_len_valid(type_len: usize, len_len: usize) -> bool
+    requires { 1 ≤ type_len }
+    requires { 1 ≤ len_len }
+    ensures { type_len ≤ 8 → len_len ≤ 8 → result ≡ true }
+    ensures { 8 < type_len → result ≡ false }
+    ensures { 8 < len_len → result ≡ false }
+{
+    type_len <= 8 && len_len <= 8
+}
+
+
+
 

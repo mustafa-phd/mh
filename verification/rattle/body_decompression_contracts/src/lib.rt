@@ -226,3 +226,47 @@ pub fn encoding_stack_push_checked(current_depth: usize, max_depth: usize, is_id
     }
 }
 
+/// Models `marbhttp-header-secure/src/compression_dict.rs::MAX_DICTIONARY_ID_LEN` (`1024`):
+/// RFC 9842 §2.1.3 / §2.3 `Dictionary-ID` string length must be at most `1024` bytes.
+#[total]
+pub fn compression_dict_id_len_valid(id_len: usize) -> bool
+    ensures { id_len ≤ 1024 → result ≡ true }
+    ensures { 1024 < id_len → result ≡ false }
+{
+    id_len <= 1024
+}
+
+/// Models `marbhttp-header-secure/src/compression_dict.rs::CompressionDictError`:
+/// RFC 9842 `Available-Dictionary` SHA-256 hash decoded length must be exactly `32` bytes.
+#[total]
+pub fn compression_dict_hash_len_valid(hash_len: usize) -> bool
+    ensures { hash_len ≡ 32 → result ≡ true }
+    ensures { hash_len ≢ 32 → result ≡ false }
+{
+    hash_len == 32
+}
+
+/// Models `marbhttp-header-secure/src/compression_dict.rs::AvailableDictionary` SFV byte-sequence
+/// wire length for a 32-byte SHA-256 hash: `:` + 44 base64 chars + `:` = `46` bytes.
+#[total]
+pub fn compression_dict_available_wire_len(hash_bytes: usize) -> Option<usize>
+    ensures { hash_bytes ≡ 32 → result ≡ Some 46 }
+    ensures { hash_bytes ≢ 32 → result ≡ None }
+{
+    if hash_bytes == 32 {
+        Some(46)
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-body/src/io.rs::BodyReader` prefill buffer admission against fixed `BUF` capacity.
+#[total]
+pub fn body_reader_prefill_fits(prefill_len: usize, buf_cap: usize) -> bool
+    ensures { prefill_len ≤ buf_cap → result ≡ true }
+    ensures { buf_cap < prefill_len → result ≡ false }
+{
+    prefill_len <= buf_cap
+}
+
+

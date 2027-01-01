@@ -1097,4 +1097,51 @@ pub fn lz77_backref_distance_valid(distance: usize, produced: usize, max_window:
     distance >= 1 && distance <= produced && distance <= max_window
 }
 
+/// Models `marbhttp-body/src/transcode.rs::DEFAULT_MIN_COMPRESS_BYTES` (`1024`):
+/// decides whether a response body meets the minimum byte threshold for dynamic compression.
+#[total]
+pub fn transcode_meets_min_compress_bytes(body_len: u64, min_bytes: u64) -> bool
+    ensures { body_len < min_bytes → result ≡ false }
+    ensures { min_bytes ≤ body_len → result ≡ true }
+{
+    body_len >= min_bytes
+}
+
+/// Models `marbhttp-body/src/transcode.rs::enc_bit`:
+/// maps encoding index `0..=4` (identity, gzip, deflate, br, zstd) to its unique bitmask `1 << idx`.
+#[total]
+pub fn transcode_encoding_bit(enc_idx: u8) -> u8
+    requires { enc_idx ≤ 4 }
+    ensures { enc_idx ≡ 0 → result ≡ 1 }
+    ensures { enc_idx ≡ 1 → result ≡ 2 }
+    ensures { enc_idx ≡ 2 → result ≡ 4 }
+    ensures { enc_idx ≡ 3 → result ≡ 8 }
+    ensures { enc_idx ≡ 4 → result ≡ 16 }
+{
+    1u8 << (enc_idx as u32)
+}
+
+/// Models `marbhttp-body/src/transcode.rs::TranscodePlan::is_pass_through`:
+/// transcoding is a zero-copy pass-through iff `origin_tag == target_tag`.
+#[total]
+pub fn transcode_plan_is_passthrough(origin_tag: u8, target_tag: u8) -> bool
+    ensures { origin_tag ≡ target_tag → result ≡ true }
+    ensures { origin_tag ≢ target_tag → result ≡ false }
+{
+    origin_tag == target_tag
+}
+
+/// Models `marbhttp-body-secure/src/form.rs::SecureFormConfig`:
+/// enforces default hardened form caps (`256` fields, `256` B name, `65536` B value, `1048576` B total).
+#[total]
+pub fn secure_form_limits_ok(fields: usize, name_len: usize, val_len: usize, total_bytes: u64) -> bool
+    ensures { 256 < fields → result ≡ false }
+    ensures { 256 < name_len → result ≡ false }
+    ensures { 65536 < val_len → result ≡ false }
+    ensures { 1048576 < total_bytes → result ≡ false }
+{
+    fields <= 256 && name_len <= 256 && val_len <= 65_536 && total_bytes <= 1_048_576
+}
+
+
 

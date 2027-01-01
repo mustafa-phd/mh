@@ -2175,5 +2175,181 @@ pub fn is_trace_lower_hex_byte(b: u8) -> bool
     (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
 }
 
+/// Models `marbhttp-header-secure/src/sig_crypto.rs::DIGEST_LEN` and `BLOCK_LEN`:
+/// maps SHA-2 family algorithm tag (`0 = SHA-256`, `1 = SHA-384`, `2 = SHA-512`) to
+/// `(digest_bytes, block_bytes)` = `(32, 64)`, `(48, 128)`, `(64, 128)`.
+#[total]
+pub fn sig_crypto_sha2_sizes(alg_tag: u8) -> (usize, usize)
+    requires { alg_tag ≤ 2 }
+    ensures { alg_tag ≡ 0 → result ≡ (32, 64) }
+    ensures { alg_tag ≡ 1 → result ≡ (48, 128) }
+    ensures { alg_tag ≡ 2 → result ≡ (64, 128) }
+{
+    if alg_tag == 0 {
+        (32, 64)
+    } else if alg_tag == 1 {
+        (48, 128)
+    } else {
+        (64, 128)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/sig_crypto.rs::ed25519_verify`:
+/// RFC 8032 / RFC 9421 Ed25519 public key must be `32` bytes and signature must be `64` bytes.
+#[total]
+pub fn sig_crypto_ed25519_lengths_valid(pk_len: usize, sig_len: usize) -> bool
+    ensures { pk_len ≡ 32 → sig_len ≡ 64 → result ≡ true }
+    ensures { pk_len ≢ 32 → result ≡ false }
+    ensures { sig_len ≢ 64 → result ≡ false }
+{
+    pk_len == 32 && sig_len == 64
+}
+
+/// Models `marbhttp-header-secure/src/sig_crypto.rs::finalize_blocks` Merkle-Damgard padding block count:
+/// returns `1` final compression block if `rem < pad_limit` (`56` for SHA-256, `112` for SHA-512), else `2`.
+#[total]
+pub fn sig_crypto_pad_block_count(rem: usize, pad_limit: usize, block_len: usize) -> usize
+    requires { pad_limit < block_len }
+    requires { rem < block_len }
+    ensures { rem < pad_limit → result ≡ 1 }
+    ensures { pad_limit ≤ rem → result ≡ 2 }
+{
+    if rem < pad_limit {
+        1
+    } else {
+        2
+    }
+}
+
+/// Models `marbhttp-header-secure/src/digest.rs::is_deprecated_algorithm`:
+/// RFC 9530 §5 flags `md5` (`1`), `sha` (`2`), `adler32` (`3`), `crc32c` (`4`), `unixsum` (`5`),
+/// and `unixcksum` (`6`) as deprecated while `sha-256` (`0`) and `sha-512` (`7`) are active.
+#[total]
+pub fn digest_algorithm_is_deprecated(alg_tag: u8) -> bool
+    requires { alg_tag ≤ 7 }
+    ensures { alg_tag ≡ 0 → result ≡ false }
+    ensures { alg_tag ≡ 7 → result ≡ false }
+    ensures { 1 ≤ alg_tag → alg_tag ≤ 6 → result ≡ true }
+{
+    alg_tag >= 1 && alg_tag <= 6
+}
+
+/// Models `marbhttp-header-secure/src/cdn_cache.rs::CdnCacheControl::is_cacheable_status`:
+/// RFC 9110 §15.1 / RFC 9111 §3 heuristically cacheable status codes.
+#[total]
+pub fn cdn_cache_is_cacheable_status(status: u16) -> bool
+    ensures { status ≡ 200 → result ≡ true }
+    ensures { status ≡ 201 → result ≡ false }
+    ensures { status ≡ 404 → result ≡ true }
+    ensures { status ≡ 500 → result ≡ false }
+    ensures { status ≡ 501 → result ≡ true }
+{
+    status == 200
+        || status == 203
+        || status == 204
+        || status == 206
+        || status == 300
+        || status == 301
+        || status == 308
+        || status == 404
+        || status == 405
+        || status == 410
+        || status == 414
+        || status == 501
+}
+
+/// Models `marbhttp-header-secure/src/cdn_cache.rs::CdnCacheControl::allows_storage`:
+/// RFC 9111 §5.2.2.3 (`must-understand`) overrides `no-store` when status is understood.
+#[total]
+pub fn cdn_cache_allows_storage(must_understand: bool, no_store: bool, status_understood: bool) -> bool
+    ensures { must_understand ≡ true → result ≡ status_understood }
+    ensures { must_understand ≡ false → no_store ≡ true → result ≡ false }
+    ensures { must_understand ≡ false → no_store ≡ false → result ≡ true }
+{
+    if must_understand {
+        status_understood
+    } else {
+        !no_store
+    }
+}
+
+/// Models `marbhttp-header-secure/src/cdn_cache.rs::NoVarySearch` and `NoVarySearchParams`:
+/// determines whether a query parameter is ignored for cache-key matching under
+/// `params_mode` (`0 = None`, `1 = All`, `2 = List`), `in_list`, and `in_except`.
+#[total]
+pub fn no_vary_search_ignores_param(params_mode: u8, in_list: bool, in_except: bool) -> bool
+    requires { params_mode ≤ 2 }
+    ensures { params_mode ≡ 0 → result ≡ false }
+    ensures { params_mode ≡ 1 → in_except ≡ true → result ≡ false }
+    ensures { params_mode ≡ 1 → in_except ≡ false → result ≡ true }
+    ensures { params_mode ≡ 2 → result ≡ in_list }
+{
+    if params_mode == 0 {
+        false
+    } else if params_mode == 1 {
+        !in_except
+    } else {
+        in_list
+    }
+}
+
+/// Models `marbhttp-header-secure/src/client_cert.rs::der_byte_seq_len`:
+/// RFC 9440 SFV byte-sequence wire length for a `der_len`-byte DER certificate:
+/// `2 + ceil(der_len / 3) * 4`.
+#[total]
+pub fn client_cert_der_byte_seq_len(der_len: usize) -> usize
+    requires { der_len ≤ 1048576 }
+    ensures { der_len ≡ 0 → result ≡ 2 }
+    ensures { 2 ≤ result }
+{
+    let q = der_len / 3;
+    let r = der_len % 3;
+    let groups = if r == 0 { q } else { q + 1 };
+    groups * 4 + 2
+}
+
+/// Models `marbhttp-header-secure/src/baggage.rs::is_baggage_octet`:
+/// W3C Baggage value octet (`0x21`, `0x23..=0x2b`, `0x2d..=0x3a`, `0x3c..=0x5b`, `0x5d..=0x7e`):
+/// forbids CTL, SP, `"`, `,`, `;`, `\`, and non-ASCII.
+#[total]
+pub fn baggage_is_valid_value_octet(b: u8) -> bool
+    ensures { b ≤ 32 → result ≡ false }
+    ensures { 127 ≤ b → result ≡ false }
+    ensures { b ≡ 34 → result ≡ false }
+    ensures { b ≡ 44 → result ≡ false }
+    ensures { b ≡ 59 → result ≡ false }
+    ensures { b ≡ 92 → result ≡ false }
+{
+    b >= 33 && b <= 126 && b != 34 && b != 44 && b != 59 && b != 92
+}
+
+/// Models `marbhttp-header-secure/src/link.rs::is_valid_target_byte`:
+/// RFC 8288 `<URI-Reference>` target byte excludes CTL (`<= 0x20`), DEL (`>= 0x7f`), `<`, and `>`.
+#[total]
+pub fn link_is_valid_target_byte(b: u8) -> bool
+    ensures { b ≤ 32 → result ≡ false }
+    ensures { 127 ≤ b → result ≡ false }
+    ensures { b ≡ 60 → result ≡ false }
+    ensures { b ≡ 62 → result ≡ false }
+{
+    b >= 33 && b <= 126 && b != 60 && b != 62
+}
+
+/// Models `marbhttp-header-secure/src/server_timing.rs::parse_duration_micros`:
+/// converts integer milliseconds (`ms`) and fractional microseconds (`frac_us < 1000`) to `ms * 1000 + frac_us`.
+#[total]
+pub fn server_timing_ms_to_micros(ms: u64, frac_us: u64) -> Option<u64>
+    requires { frac_us < 1000 }
+    ensures { 18446744073709551 < ms → result ≡ None }
+    ensures { ms ≤ 18446744073709551 → result ≡ Some (ms * 1000 + frac_us) }
+{
+    if ms > 18_446_744_073_709_551 {
+        None
+    } else {
+        Some(ms * 1000 + frac_us)
+    }
+}
+
+
 
 

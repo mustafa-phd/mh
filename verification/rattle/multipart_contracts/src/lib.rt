@@ -1093,4 +1093,46 @@ pub fn multipart_field_rules_inline_fit(rule_count: usize) -> bool
     rule_count <= 8
 }
 
+/// Models `marbhttp-body/src/multipart.rs::MultipartConfig` RFC 2046 §5.1.1 boundary length bounds:
+/// valid multipart boundaries are `1..=70` bytes.
+#[total]
+pub fn multipart_rfc2046_boundary_len_ok(len: usize) -> bool
+    ensures { len ≡ 0 → result ≡ false }
+    ensures { 70 < len → result ≡ false }
+    ensures { 1 ≤ len → len ≤ 70 → result ≡ true }
+{
+    len >= 1 && len <= 70
+}
+
+/// Models `marbhttp-body/src/multipart.rs::MultipartDecoder` cumulative total body budget check:
+/// admits `chunk_len` into `consumed` iff `consumed + chunk_len <= max_total_bytes`.
+#[total]
+pub fn multipart_total_body_budget_step(consumed: u64, chunk_len: u64, max_total_bytes: u64) -> Option<u64>
+    requires { consumed ≤ max_total_bytes }
+    ensures { max_total_bytes - consumed < chunk_len → result ≡ None }
+    ensures { chunk_len ≤ max_total_bytes - consumed → result ≡ Some (consumed + chunk_len) }
+{
+    if chunk_len > max_total_bytes - consumed {
+        None
+    } else {
+        Some(consumed + chunk_len)
+    }
+}
+
+/// Models `marbhttp-body-secure/src/multipart.rs::SecureMultipartConfig` per-part header count admission:
+/// admits a header line in the current part iff `part_headers < max_headers_per_part`.
+#[total]
+pub fn secure_multipart_part_header_admit(part_headers: usize, max_headers_per_part: usize) -> Option<usize>
+    requires { part_headers ≤ max_headers_per_part }
+    ensures { part_headers ≡ max_headers_per_part → result ≡ None }
+    ensures { part_headers < max_headers_per_part → result ≡ Some (part_headers + 1) }
+{
+    if part_headers >= max_headers_per_part {
+        None
+    } else {
+        Some(part_headers + 1)
+    }
+}
+
+
 

@@ -335,4 +335,91 @@ pub fn http1_minor_version_valid(minor: u8) -> bool
     minor <= 1
 }
 
+/// Models `marbhttp-header-secure/src/early_data.rs::TOO_EARLY_STATUS` (`425`) and
+/// `can_retry_after_425`: a client may safely retry a `425 Too Early` response only if the
+/// original request was actually sent in TLS 1.3 early data (RFC 8470 §5.2).
+#[total]
+pub fn early_data_should_retry_status(status: u16, was_early_data: bool) -> bool
+    ensures { status ≢ 425 → result ≡ false }
+    ensures { was_early_data ≡ false → result ≡ false }
+    ensures { status ≡ 425 → was_early_data ≡ true → result ≡ true }
+{
+    status == 425 && was_early_data
+}
+
+/// Models `marbhttp-header-secure/src/early_data.rs::evaluate_method`:
+/// under strict RFC 8470 policy, non-safe methods sent in early data are rejected with `425`;
+/// safe methods (`GET`/`HEAD`/`OPTIONS`/`TRACE`) are allowed (`None` rejection status).
+#[total]
+pub fn early_data_strict_decision(is_safe_method: bool, is_early_data: bool) -> Option<u16>
+    ensures { is_early_data ≡ false → result ≡ None }
+    ensures { is_safe_method ≡ true → result ≡ None }
+    ensures { is_safe_method ≡ false → is_early_data ≡ true → result ≡ Some 425 }
+{
+    if is_early_data && !is_safe_method {
+        Some(425)
+    } else {
+        None
+    }
+}
+
+/// Models `marbhttp-header-secure/src/redirect.rs::rewrite_redirect_method` (RFC 9110 §15.4):
+/// `301`/`302` rewrite `POST` (`method_tag == 1`) to `GET` (`0`), `303` rewrites any non-`GET`/`HEAD`
+/// (`method_tag >= 1` when `method_tag != 2`) to `GET` (`0`), `307`/`308` preserve the method.
+#[total]
+pub fn redirect_rewrite_method_tag(status: u16, method_tag: u8) -> u8
+    requires { method_tag ≤ 4 }
+    ensures { status ≡ 307 → result ≡ method_tag }
+    ensures { status ≡ 308 → result ≡ method_tag }
+    ensures { status ≡ 303 → method_tag ≡ 0 → result ≡ 0 }
+    ensures { status ≡ 303 → method_tag ≡ 2 → result ≡ 2 }
+    ensures { status ≡ 301 → method_tag ≡ 1 → result ≡ 0 }
+    ensures { status ≡ 302 → method_tag ≡ 1 → result ≡ 0 }
+{
+    if status == 303 {
+        if method_tag == 2 { 2 } else { 0 }
+    } else if (status == 301 || status == 302) && method_tag == 1 {
+        0
+    } else {
+        method_tag
+    }
+}
+
+/// Models `marbhttp-header-secure/src/redirect.rs::strips_credentials`:
+/// returns `true` whenever a redirect crosses origins or downgrades scheme (`relation != 0`).
+#[total]
+pub fn redirect_relation_strips_credentials(relation_tag: u8) -> bool
+    requires { relation_tag ≤ 2 }
+    ensures { relation_tag ≡ 0 → result ≡ false }
+    ensures { 1 ≤ relation_tag → result ≡ true }
+{
+    relation_tag != 0
+}
+
+/// Models `marbhttp-header-secure/src/redirect.rs::is_scheme_downgrade`:
+/// detects `https -> http` downgrade (`from_secure == true && to_secure == false`).
+#[total]
+pub fn redirect_is_scheme_downgrade(from_secure: bool, to_secure: bool) -> bool
+    ensures { from_secure ≡ true → to_secure ≡ false → result ≡ true }
+    ensures { from_secure ≡ false → result ≡ false }
+    ensures { to_secure ≡ true → result ≡ false }
+{
+    from_secure && !to_secure
+}
+
+/// Models `marbhttp-header-secure/src/http1_encode.rs::finish_req_checks` response-body framing:
+/// `1xx`, `204`, `304` responses never carry a message body (`false`), all others may (`true`).
+#[total]
+pub fn http1_status_allows_body(status: u16) -> bool
+    requires { 100 ≤ status }
+    requires { status ≤ 599 }
+    ensures { status < 200 → result ≡ false }
+    ensures { status ≡ 204 → result ≡ false }
+    ensures { status ≡ 304 → result ≡ false }
+    ensures { status ≡ 200 → result ≡ true }
+{
+    status >= 200 && status != 204 && status != 304
+}
+
+
 

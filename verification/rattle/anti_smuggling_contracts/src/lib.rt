@@ -145,3 +145,84 @@ pub fn scan_header_value_no_crlf_nul(buf: &[u8]) -> Option<usize>
     }
     None
 }
+
+/// Models `marbhttp-header-secure/src/trailer_allowlist.rs::MAX_CUSTOM_ALLOWLIST` (`16`):
+/// admits a custom trailer header name only while `count < 16`.
+#[total]
+pub fn trailer_allowlist_custom_admit(count: usize) -> Option<usize>
+    requires { count ≤ 16 }
+    ensures { count ≡ 16 → result ≡ None }
+    ensures { count < 16 → result ≡ Some (count + 1) }
+{
+    if count >= 16 {
+        None
+    } else {
+        Some(count + 1)
+    }
+}
+
+/// Models `marbhttp-header-secure/src/trailer_allowlist.rs::ALLOWLIST_INLINE_MAX` (`4`):
+/// determines whether custom trailer lookup stays on the inline linear fast path (`count <= 4`).
+#[total]
+pub fn trailer_allowlist_uses_inline(custom_count: usize) -> bool
+    ensures { custom_count ≤ 4 → result ≡ true }
+    ensures { 4 < custom_count → result ≡ false }
+{
+    custom_count <= 4
+}
+
+/// Models `marbhttp-header-secure/src/trailer_allowlist.rs::next_allowlist_slot` and
+/// `ALLOWLIST_SLOTS` (`24`): modular linear-probe step wraps `23 -> 0` and stays in `0..24`.
+#[total]
+pub fn trailer_allowlist_next_slot(slot: usize) -> usize
+    requires { slot < 24 }
+    ensures { result < 24 }
+    ensures { slot ≡ 23 → result ≡ 0 }
+    ensures { slot < 23 → result ≡ slot + 1 }
+{
+    let next = slot + 1;
+    if next == 24 {
+        0
+    } else {
+        next
+    }
+}
+
+/// Models `marbhttp-header-secure/src/trailer_allowlist.rs::known_has`:
+/// checks membership of a `KnownHeader` index (`0..128`) in a 2x64-bit bitmask.
+#[total]
+pub fn trailer_allowlist_known_has(lo: u64, hi: u64, idx: usize) -> bool
+    requires { idx < 128 }
+    ensures { lo ≡ 0 → hi ≡ 0 → result ≡ false }
+{
+    if idx < 64 {
+        (lo & (1u64 << (idx as u32))) != 0
+    } else {
+        (hi & (1u64 << ((idx - 64) as u32))) != 0
+    }
+}
+
+/// Models `marbhttp-header-secure/src/trailer_allowlist.rs::fold_allowlist_seed`:
+/// XOR-folds a 64-bit hash seed into a 32-bit table seed without truncation bias.
+#[total]
+pub fn trailer_allowlist_fold_seed(seed: u64) -> u32
+    ensures { seed ≡ 0 → result ≡ 0 }
+{
+    (seed ^ (seed >> 32)) as u32
+}
+
+/// Models `marbhttp-header-secure/src/validate.rs::FusedScan` max-header-bytes budget step:
+/// rejects header blocks whose cumulative byte size exceeds `max_bytes`.
+#[total]
+pub fn validate_header_bytes_step(acc: usize, add: usize, max_bytes: usize) -> Option<usize>
+    requires { acc ≤ max_bytes }
+    ensures { max_bytes - acc < add → result ≡ None }
+    ensures { add ≤ max_bytes - acc → result ≡ Some (acc + add) }
+{
+    if add > max_bytes - acc {
+        None
+    } else {
+        Some(acc + add)
+    }
+}
+

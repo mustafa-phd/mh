@@ -584,4 +584,69 @@ pub fn trailer_name_underscore_allowed(b: u8, strict_no_underscores: bool) -> bo
     !(strict_no_underscores && b == 95)
 }
 
+/// Models `marbhttp-body/src/body.rs::Limited` (`LIM_ACTIVE = 0`, `LIM_EOF = 1`, `LIM_EXCEEDED = 2`):
+/// decrements remaining byte budget by `chunk_len` or transitions to `LIM_EXCEEDED` on overflow.
+#[total]
+pub fn body_limited_consume(remaining: u64, chunk_len: u64) -> Option<u64>
+    ensures { remaining < chunk_len → result ≡ None }
+    ensures { chunk_len ≤ remaining → result ≡ Some (remaining - chunk_len) }
+{
+    if chunk_len > remaining {
+        None
+    } else {
+        Some(remaining - chunk_len)
+    }
+}
+
+/// Models `marbhttp-body/src/body.rs::RangeBody` slice projection:
+/// given a chunk of `chunk_len` bytes while `offset_rem` bytes remain to skip and `len_rem` bytes
+/// remain to emit, computes `(skip_now, emit_now)` with `skip_now + emit_now <= chunk_len`.
+#[total]
+pub fn body_range_slice_step(chunk_len: u64, offset_rem: u64, len_rem: u64) -> (u64, u64)
+    ensures { chunk_len ≤ offset_rem → result ≡ (chunk_len, 0) }
+    ensures { result.0 + result.1 ≤ chunk_len }
+    ensures { result.1 ≤ len_rem }
+{
+    if chunk_len <= offset_rem {
+        (chunk_len, 0)
+    } else {
+        let avail = chunk_len - offset_rem;
+        let emit = if avail < len_rem { avail } else { len_rem };
+        (offset_rem, emit)
+    }
+}
+
+/// Models `marbhttp-body/src/body.rs::ReplayBody` bounded replay buffer admission:
+/// admits `chunk_len` into `buffered` iff `buffered + chunk_len <= max_buffer_bytes`.
+#[total]
+pub fn body_replay_buffer_admit(buffered: usize, chunk_len: usize, max_buffer_bytes: usize) -> Option<usize>
+    requires { buffered ≤ max_buffer_bytes }
+    ensures { max_buffer_bytes - buffered < chunk_len → result ≡ None }
+    ensures { chunk_len ≤ max_buffer_bytes - buffered → result ≡ Some (buffered + chunk_len) }
+{
+    if chunk_len > max_buffer_bytes - buffered {
+        None
+    } else {
+        Some(buffered + chunk_len)
+    }
+}
+
+/// Models `marbhttp-body/src/io.rs::RETAINED_CAP` (`4096`) and `MAX_RETAINED_CAP` (`65536`):
+/// clamps a pooled I/O buffer's retained capacity to `[4096, 65536]` on recycle.
+#[total]
+pub fn body_io_clamp_retained_cap(cap: usize) -> usize
+    ensures { cap < 4096 → result ≡ 4096 }
+    ensures { 65536 < cap → result ≡ 65536 }
+    ensures { 4096 ≤ result }
+    ensures { result ≤ 65536 }
+{
+    let lo = if cap < 4096 { 4096 } else { cap };
+    if lo > 65_536 {
+        65_536
+    } else {
+        lo
+    }
+}
+
+
 
