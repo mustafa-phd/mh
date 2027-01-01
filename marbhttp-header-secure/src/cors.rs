@@ -157,14 +157,27 @@ fn write_comma_list<T>(items: impl IntoIterator<Item = T>, out: &mut dyn ByteSin
     })
 }
 impl<'a> Origin<'a> {
-    crate::priv_fns! {
-        #[inline] fn parse_tuple_trimmed(s: &'a [u8]) -> Result<Self, CorsError> =>
-            { let (scheme, parsed, auth) = uri::parse_origin_tuple(s).ok_or(CorsError::InvalidOrigin)?; Ok(Self::Tuple { scheme, host: parsed.host_slice(auth), host_kind: parsed.kind(), port: parsed.port() }) };
-        #[inline] fn parse_trimmed(s: &'a [u8]) -> Result<Self, CorsError> => { ensure!(!s.is_empty(), CorsError::Empty); if s == b"null" { Ok(Self::Null) } else { Self::parse_tuple_trimmed(s) } };
+    #[inline]
+    fn parse_tuple_trimmed(s: &'a [u8]) -> Result<Self, CorsError> {
+        let (scheme, parsed, auth) = uri::parse_origin_tuple(s).ok_or(CorsError::InvalidOrigin)?;
+        Ok(Self::Tuple { scheme, host: parsed.host_slice(auth), host_kind: parsed.kind(), port: parsed.port() })
+    }
+    #[inline]
+    fn parse_trimmed(s: &'a [u8]) -> Result<Self, CorsError> {
+        ensure!(!s.is_empty(), CorsError::Empty);
+        if s == b"null" {
+            Ok(Self::Null)
+        } else {
+            Self::parse_tuple_trimmed(s)
+        }
     }
     crate::pub_getters! {
-        "Parses an RFC 6454 / Fetch `Origin` header value (`null` or `scheme://host[:port]`)." => fn parse(input: &'a [u8]) -> Result<Self, CorsError> = Self::parse_trimmed(trim_ows(input));
-        "Transactionally serializes this [`Origin`] into `out`." => sink encode(&self, out) -> Result<usize, CorsError> = write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.write_into(s));
+    "Parses an RFC 6454 / Fetch `Origin` header value (`null` or `scheme://host[:port]`)." => fn parse(input: &'a [u8]) -> Result<Self, CorsError> = Self::parse_trimmed(trim_ows(input));
+    }
+    #[doc = "Transactionally serializes this [`Origin`] into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
+        write_atomic(&mut crate::sink::DynSinkRef(out), |s| self.write_into(s))
     }
     #[inline]
     fn write_tuple_bytes(scheme: &[u8], host: &[u8], port: Option<u16>, s: &mut dyn ByteSink) -> Result<(), CorsError> {
@@ -195,16 +208,26 @@ impl<'a> Origin<'a> {
     }
 }
 crate::pub_getters! {
-    "Parses an RFC 6454 / Fetch `Origin` header value." => fn parse_origin(input: &[u8]) -> Result<Origin<'_>, CorsError> = Origin::parse(input);
-    "Parses an `Access-Control-Allow-Origin` header value." => fn parse_allow_origin(input: &[u8]) -> Result<AccessControlAllowOrigin<'_>, CorsError> = AccessControlAllowOrigin::parse(input);
-    "Transactionally encodes `Access-Control-Max-Age` seconds into `out`." => sink fn encode_max_age(seconds: u64, out) -> Result<usize, CorsError> = write_atomic(out, |s| Ok(write_u64_sink(seconds, s)?));
-    "Parses an `Access-Control-Request-Method` header value." => fn parse_request_method(input: &[u8]) -> Result<CorsMethod<'_>, CorsError> = CorsMethod::parse(input);
-    "Parses an `Access-Control-Allow-Methods` header value." => fn parse_allow_methods(input: &[u8]) -> Result<CorsMethods<'_>, CorsError> = CorsMethods::parse(input);
-    "Parses an `Access-Control-Request-Headers` header value." => fn parse_request_headers(input: &[u8]) -> Result<CorsRequestHeaders<'_>, CorsError> = CorsRequestHeaders::parse(input);
-    "Parses an `Access-Control-Allow-Headers` header value." => fn parse_allow_headers(input: &[u8]) -> Result<CorsHeaderList<'_>, CorsError> = CorsHeaderList::parse(input);
-    "Parses an `Access-Control-Expose-Headers` header value." => fn parse_expose_headers(input: &[u8]) -> Result<CorsHeaderList<'_>, CorsError> = CorsHeaderList::parse(input);
-    #[inline] fn encode_allow_credentials[S: ByteSink + ?Sized](allow: bool, out: &mut S) -> Result<usize, CorsError> =>
-        { ensure!(allow, CorsError::InvalidCredentials); write_atomic(out, |s| Ok(s.try_extend_from_slice(b"true")?)) }, "Transactionally encodes `Access-Control-Allow-Credentials` (`true` only per Fetch spec).";
+"Parses an RFC 6454 / Fetch `Origin` header value." => fn parse_origin(input: &[u8]) -> Result<Origin<'_>, CorsError> = Origin::parse(input);
+"Parses an `Access-Control-Allow-Origin` header value." => fn parse_allow_origin(input: &[u8]) -> Result<AccessControlAllowOrigin<'_>, CorsError> = AccessControlAllowOrigin::parse(input);
+}
+#[doc = "Transactionally encodes `Access-Control-Max-Age` seconds into `out`."]
+#[inline]
+pub fn encode_max_age<S: crate::ByteSink + ?Sized>(seconds: u64, out: &mut S) -> Result<usize, CorsError> {
+    write_atomic(out, |s| Ok(write_u64_sink(seconds, s)?))
+}
+crate::pub_getters! {
+"Parses an `Access-Control-Request-Method` header value." => fn parse_request_method(input: &[u8]) -> Result<CorsMethod<'_>, CorsError> = CorsMethod::parse(input);
+"Parses an `Access-Control-Allow-Methods` header value." => fn parse_allow_methods(input: &[u8]) -> Result<CorsMethods<'_>, CorsError> = CorsMethods::parse(input);
+"Parses an `Access-Control-Request-Headers` header value." => fn parse_request_headers(input: &[u8]) -> Result<CorsRequestHeaders<'_>, CorsError> = CorsRequestHeaders::parse(input);
+"Parses an `Access-Control-Allow-Headers` header value." => fn parse_allow_headers(input: &[u8]) -> Result<CorsHeaderList<'_>, CorsError> = CorsHeaderList::parse(input);
+"Parses an `Access-Control-Expose-Headers` header value." => fn parse_expose_headers(input: &[u8]) -> Result<CorsHeaderList<'_>, CorsError> = CorsHeaderList::parse(input);
+}
+#[doc = "Transactionally encodes `Access-Control-Allow-Credentials` (`true` only per Fetch spec)."]
+#[inline]
+pub fn encode_allow_credentials<S: ByteSink + ?Sized>(allow: bool, out: &mut S) -> Result<usize, CorsError> {
+    ensure!(allow, CorsError::InvalidCredentials);
+    write_atomic(out, |s| Ok(s.try_extend_from_slice(b"true")?))
 }
 impl<'a> AccessControlAllowOrigin<'a> {
     #[doc = "Parses an `Access-Control-Allow-Origin` header value (`*`, `null`, or exact origin tuple)."]
@@ -319,11 +342,20 @@ impl CorsMethodMask {
         "Empty method mask." => EMPTY: Self = Self(0);
         "Bitmask containing all 9 standard RFC 9110 / RFC 5789 methods." => ALL_STANDARD: Self = Self((1 << 9) - 1);
     }
+    #[doc = "Inserts a standard method into the mask (no-op for [`CorsMethod::Other`])."]
+    #[inline(always)]
+    pub fn insert(&mut self, method: CorsMethod<'_>) {
+        self.0 |= method.bit();
+    }
+    #[doc = "Returns `true` in O(1) if `method` is a standard method present in this mask."]
+    #[inline(always)]
+    pub const fn contains(self, method: CorsMethod<'_>) -> bool {
+        let b = method.bit();
+        b != 0 && (self.0 & b) != 0
+    }
     crate::pub_getters! {
-        #[inline(always)] "Inserts a standard method into the mask (no-op for [`CorsMethod::Other`])." => fn insert(&mut self, method: CorsMethod<'_>) -> () = { self.0 |= method.bit(); };
-        #[inline(always)] const contains(self, method: CorsMethod<'_>) -> bool => { let b = method.bit(); b != 0 && (self.0 & b) != 0 }, "Returns `true` in O(1) if `method` is a standard method present in this mask.";
-        #[inline(always)] const is_empty(self) -> bool => self.0 == 0, "Returns `true` if no standard methods are set.";
-        #[inline(always)] const bits(self) -> u16 => self.0, "Returns the raw `u16` bitmask.";
+    #[inline(always)] const is_empty(self) -> bool => self.0 == 0, "Returns `true` if no standard methods are set.";
+    #[inline(always)] const bits(self) -> u16 => self.0, "Returns the raw `u16` bitmask.";
     }
 }
 impl<'a> Iterator for CorsMethodIter<'a> {
@@ -384,10 +416,14 @@ impl<'a> CorsMethods<'a> {
             }
         }
     }
+    #[doc = "Transactionally encodes this `Access-Control-Allow-Methods` value into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+    }
     crate::pub_getters! {
-        "Transactionally encodes this `Access-Control-Allow-Methods` value into `out`." => sink encode(&self, out) -> Result<usize, CorsError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
-        #[inline] const fn iter(&self) -> CorsMethodIter<'a> =>
-            match *self { Self::Any => CorsMethodIter { rest: b"" }, Self::List { raw, .. } => CorsMethodIter { rest: raw }, }, "Returns a zero-copy iterator over the parsed methods (empty for [`Self::Any`]).";
+    #[inline] const fn iter(&self) -> CorsMethodIter<'a> =>
+                match *self { Self::Any => CorsMethodIter { rest: b"" }, Self::List { raw, .. } => CorsMethodIter { rest: raw }, }, "Returns a zero-copy iterator over the parsed methods (empty for [`Self::Any`]).";
     }
 }
 #[doc = "Transactionally encodes a slice of [`CorsMethod`] values for `Access-Control-Allow-Methods`."]
@@ -405,12 +441,16 @@ pub fn encode_allow_methods<S: ByteSink + ?Sized>(methods: &[CorsMethod<'_>], ou
 impl KnownHeaderMask {
     #[doc = "Empty header bitmask."]
     pub const EMPTY: Self = Self(0);
+    #[doc = "Inserts `header` into the bitmask in O(1) time."]
+    #[inline(always)]
+    pub fn insert(&mut self, header: KnownHeader) {
+        self.0 |= 1u128 << header.index();
+    }
     crate::pub_getters! {
-        #[inline(always)] "Inserts `header` into the bitmask in O(1) time." => fn insert(&mut self, header: KnownHeader) -> () = { self.0 |= 1u128 << header.index(); };
-        #[inline(always)] const contains(self, header: KnownHeader) -> bool => (self.0 & (1u128 << header.index())) != 0, "Returns `true` in O(1) time if `header` is present in the bitmask.";
-        #[inline(always)] const is_empty(self) -> bool => self.0 == 0, "Returns `true` if no known headers are set.";
-        #[inline(always)] const bits(self) -> u128 => self.0, "Returns the full 128-bit mask covering all [`KnownHeader`] variants.";
-        #[inline(always)] const bits_u64(self) -> u64 => self.0 as u64, "Returns the low 64 bits of the mask.";
+    #[inline(always)] const contains(self, header: KnownHeader) -> bool => (self.0 & (1u128 << header.index())) != 0, "Returns `true` in O(1) time if `header` is present in the bitmask.";
+    #[inline(always)] const is_empty(self) -> bool => self.0 == 0, "Returns `true` if no known headers are set.";
+    #[inline(always)] const bits(self) -> u128 => self.0, "Returns the full 128-bit mask covering all [`KnownHeader`] variants.";
+    #[inline(always)] const bits_u64(self) -> u64 => self.0 as u64, "Returns the low 64 bits of the mask.";
     }
 }
 impl<'a> Iterator for CorsHeaderIter<'a> {
@@ -437,12 +477,17 @@ impl<'a> CorsRequestHeaders<'a> {
         Ok(Self { raw: s, known, has_custom })
     }
     crate::pub_getters! {
-        #[inline(always)] const known_mask(&self) -> KnownHeaderMask => self.known, "Returns the O(1) [`KnownHeaderMask`] of all recognized standard headers in the list.";
-        #[inline(always)] const has_custom(&self) -> bool => self.has_custom, "Returns `true` if any custom header outside [`KnownHeader`] appeared in the list.";
-        #[inline(always)] const contains_known(&self, header: KnownHeader) -> bool => self.known.contains(header), "Returns `true` in O(1) if `header` appeared in the list.";
-        "Returns a zero-copy iterator over all validated header name tokens." => const iter(&self) -> CorsHeaderIter<'a> = CorsHeaderIter { rest: self.raw };
-        #[inline] fn parse(input: &'a [u8]) -> Result<Self, CorsError> =>
-            { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); Self::parse_trimmed(s) }, "Parses `Access-Control-Request-Headers` into a zero-copy list and O(1) [`KnownHeaderMask`].";
+    #[inline(always)] const known_mask(&self) -> KnownHeaderMask => self.known, "Returns the O(1) [`KnownHeaderMask`] of all recognized standard headers in the list.";
+    #[inline(always)] const has_custom(&self) -> bool => self.has_custom, "Returns `true` if any custom header outside [`KnownHeader`] appeared in the list.";
+    #[inline(always)] const contains_known(&self, header: KnownHeader) -> bool => self.known.contains(header), "Returns `true` in O(1) if `header` appeared in the list.";
+    "Returns a zero-copy iterator over all validated header name tokens." => const iter(&self) -> CorsHeaderIter<'a> = CorsHeaderIter { rest: self.raw };
+    }
+    #[doc = "Parses `Access-Control-Request-Headers` into a zero-copy list and O(1) [`KnownHeaderMask`]."]
+    #[inline]
+    pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
+        let s = trim_ows(input);
+        ensure!(!s.is_empty(), CorsError::Empty);
+        Self::parse_trimmed(s)
     }
     #[doc = "Returns `true` if `name` (ASCII case-insensitive) appeared in the list (O(1) for known headers)."]
     #[inline]
@@ -474,15 +519,27 @@ impl<'a> CorsHeaderList<'a> {
             Ok(Self::List(CorsRequestHeaders::parse_trimmed(s)?))
         }
     }
+    #[doc = "Returns `true` in O(1) if `header` is allowed/exposed. Per the Fetch standard, wildcard `*` does not cover `Authorization`."]
+    #[inline(always)]
+    pub const fn allows_known(&self, header: KnownHeader) -> bool {
+        match *self {
+            Self::Any => !matches!(header, KnownHeader::Authorization),
+            Self::List(ref l) => l.contains_known(header),
+        }
+    }
     crate::pub_getters! {
-        #[inline(always)] const allows_known(&self, header: KnownHeader) -> bool => match *self { Self::Any => !matches!(header, KnownHeader::Authorization), Self::List(ref l) =>
-            l.contains_known(header) }, "Returns `true` in O(1) if `header` is allowed/exposed. Per the Fetch standard, wildcard `*` does not cover `Authorization`.";
-        "Returns `true` if `name` (ASCII case-insensitive) is allowed/exposed. Per the Fetch standard, wildcard `*` does not cover `Authorization`." =>
-            allows(&self, name: &[u8]) -> bool = match *self { Self::Any => !crate::eq_ascii_ci_fast(name, b"authorization"), Self::List(ref l) => l.contains(name) };
-        "Returns a zero-copy iterator over the listed header names (empty for [`Self::Any`])." => const iter(&self) -> CorsHeaderIter<'a> = match *self { Self::Any =>
-            CorsHeaderIter { rest: b"" }, Self::List(ref l) => l.iter() };
-        "Transactionally serializes this header list into `out`." => sink encode(&self, out) -> Result<usize, CorsError> = match *self { Self::Any =>
-            write_atomic(out, |s| Ok(s.try_push(b'*')?)), Self::List(ref l) => l.encode(out) };
+    "Returns `true` if `name` (ASCII case-insensitive) is allowed/exposed. Per the Fetch standard, wildcard `*` does not cover `Authorization`." =>
+                allows(&self, name: &[u8]) -> bool = match *self { Self::Any => !crate::eq_ascii_ci_fast(name, b"authorization"), Self::List(ref l) => l.contains(name) };
+    "Returns a zero-copy iterator over the listed header names (empty for [`Self::Any`])." => const iter(&self) -> CorsHeaderIter<'a> = match *self { Self::Any =>
+                CorsHeaderIter { rest: b"" }, Self::List(ref l) => l.iter() };
+    }
+    #[doc = "Transactionally serializes this header list into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
+        match *self {
+            Self::Any => write_atomic(out, |s| Ok(s.try_push(b'*')?)),
+            Self::List(ref l) => l.encode(out),
+        }
     }
 }
 #[doc = "Transactionally encodes a slice of header names for `Access-Control-Request-Headers`, `Access-Control-Allow-Headers`, or `Access-Control-Expose-Headers`."]
@@ -525,8 +582,10 @@ const CORS_ORIGIN_MAX: usize = 192;
 const CORS_HEADER_TAB: usize = 128;
 const CORS_HEADER_MASK: usize = CORS_HEADER_TAB - 1;
 const CORS_HEADER_MAX: usize = 96;
-crate::priv_fns! {
-    #[inline(always)] const fn bloom_bits_ci(s: &[u8], seed: u64) -> u64 => { let h = crate::hash_bytes_wy::<true>(s, seed); (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63)) };
+#[inline(always)]
+const fn bloom_bits_ci(s: &[u8], seed: u64) -> u64 {
+    let h = crate::hash_bytes_wy::<true>(s, seed);
+    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
 }
 #[inline(always)]
 const fn eq_ascii_ci_const(a: &[u8], b: &[u8]) -> bool {
@@ -659,10 +718,21 @@ mod alloc_helpers {
             _ => 0,
         }
     }
-    crate::priv_fns! {
-        #[inline(always)] fn insert_vary(headers: &mut crate::HeaderMap, value: &[u8]) -> Result<(), crate::SecureError> => headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, value, true);
-        #[inline] fn append_vary_sep(buf: &mut alloc::vec::Vec<u8>, bytes: &[u8]) => { if !buf.is_empty() { buf.extend_from_slice(b", "); } buf.extend_from_slice(bytes); };
-        #[inline(always)] fn vary_bloom_hash(tok: &[u8], seed: u64) -> (u64, u64) => { let hash = crate::_swar::hash_bytes_wy::<true>(tok, seed); (hash, (1u64 << (hash & 63)) | (1u64 << ((hash >> 6) & 63))) };
+    #[inline(always)]
+    fn insert_vary(headers: &mut crate::HeaderMap, value: &[u8]) -> Result<(), crate::SecureError> {
+        headers.insert_known_prevalidated_no_compact(KnownHeader::Vary, value, true)
+    }
+    #[inline]
+    fn append_vary_sep(buf: &mut alloc::vec::Vec<u8>, bytes: &[u8]) {
+        if !buf.is_empty() {
+            buf.extend_from_slice(b", ");
+        }
+        buf.extend_from_slice(bytes);
+    }
+    #[inline(always)]
+    fn vary_bloom_hash(tok: &[u8], seed: u64) -> (u64, u64) {
+        let hash = crate::_swar::hash_bytes_wy::<true>(tok, seed);
+        (hash, (1u64 << (hash & 63)) | (1u64 << ((hash >> 6) & 63)))
     }
     enum VaryHeapOutcome {
         Star,
@@ -1227,15 +1297,30 @@ impl<'a> CorsPolicy<'a> {
         }
         compiled
     }
-    crate::priv_fns! {
-        #[inline] fn probe_ci_table(tab: &[u8], list: &[&[u8]], key: &[u8], seed: u64) -> bool =>
-            crate::codec::probe_index_slice(tab, crate::hash_bytes_wy::<true>(key, seed) as usize, |idx| crate::eq_ascii_ci_fast(key, list[idx])).is_ok();
-        #[inline] fn bloom_list_contains(list: &[&[u8]], key: &[u8], bloom: u64, seed: u64) -> bool =>
-            { let bits = bloom_bits_ci(key, seed); (bloom & bits) == bits && list.iter().any(|a| crate::eq_ascii_ci_fast(key, a)) };
-        #[inline] fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool => Self::bloom_list_contains(list, trimmed, self.origin_bloom, self.origin_seed);
-        #[inline] fn custom_header_allowed(&self, h: &[u8]) -> bool => Self::bloom_list_contains(self.allowed_headers, h, self.allowed_custom_bloom, self.header_seed);
-        #[inline] const fn apply_header_meta(&mut self, headers: &'a [&'a [u8]], seed: u64) =>
-            { let (known, bloom, has_custom) = build_header_meta(headers, seed); self.allowed_known = known; self.allowed_custom_bloom = bloom; self.allowed_has_custom = has_custom; self.header_seed = seed; };
+    #[inline]
+    fn probe_ci_table(tab: &[u8], list: &[&[u8]], key: &[u8], seed: u64) -> bool {
+        crate::codec::probe_index_slice(tab, crate::hash_bytes_wy::<true>(key, seed) as usize, |idx| crate::eq_ascii_ci_fast(key, list[idx])).is_ok()
+    }
+    #[inline]
+    fn bloom_list_contains(list: &[&[u8]], key: &[u8], bloom: u64, seed: u64) -> bool {
+        let bits = bloom_bits_ci(key, seed);
+        (bloom & bits) == bits && list.iter().any(|a| crate::eq_ascii_ci_fast(key, a))
+    }
+    #[inline]
+    fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool {
+        Self::bloom_list_contains(list, trimmed, self.origin_bloom, self.origin_seed)
+    }
+    #[inline]
+    fn custom_header_allowed(&self, h: &[u8]) -> bool {
+        Self::bloom_list_contains(self.allowed_headers, h, self.allowed_custom_bloom, self.header_seed)
+    }
+    #[inline]
+    const fn apply_header_meta(&mut self, headers: &'a [&'a [u8]], seed: u64) {
+        let (known, bloom, has_custom) = build_header_meta(headers, seed);
+        self.allowed_known = known;
+        self.allowed_custom_bloom = bloom;
+        self.allowed_has_custom = has_custom;
+        self.header_seed = seed;
     }
     #[inline]
     fn resolve_origin_with<'b>(&self, origin: Option<&'b [u8]>, origin_contains: impl FnOnce(&[&[u8]], &[u8]) -> bool) -> Result<(AccessControlAllowOrigin<'b>, bool), CorsRejectReason> {
@@ -1354,9 +1439,13 @@ impl<'a> CompiledCorsPolicy<'a> {
     crate::pub_getters! {
         #[inline(always)] const policy(&self) -> &CorsPolicy<'a> => &self.policy, "Returns a reference to the underlying [`CorsPolicy`].";
     }
-    crate::priv_fns! {
-        #[inline] fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool => self.origin_index.contains(list, trimmed, self.policy.origin_seed, || self.policy.origin_list_contains(list, trimmed));
-        #[inline] fn custom_header_allowed(&self, h: &[u8]) -> bool => self.header_index.contains(self.policy.allowed_headers, h, self.policy.header_seed, || self.policy.custom_header_allowed(h));
+    #[inline]
+    fn origin_list_contains(&self, list: &[&[u8]], trimmed: &[u8]) -> bool {
+        self.origin_index.contains(list, trimmed, self.policy.origin_seed, || self.policy.origin_list_contains(list, trimmed))
+    }
+    #[inline]
+    fn custom_header_allowed(&self, h: &[u8]) -> bool {
+        self.header_index.contains(self.policy.allowed_headers, h, self.policy.header_seed, || self.policy.custom_header_allowed(h))
     }
     impl_cors_eval!(
         self,

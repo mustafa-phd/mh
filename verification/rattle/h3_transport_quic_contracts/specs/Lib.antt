@@ -160,3 +160,65 @@ h3t_cwnd_above_min_spec cwnd min_cwnd = leb min_cwnd cwnd
 
 abbrev pub h3t_ecn_ce_monotone_bounded_spec : ℕ → ℕ → Bool
 h3t_ecn_ce_monotone_bounded_spec ce max_ce = leb ce max_ce
+
+-- Wave 124-F5: H3TransportDriver GSO/GRO, WebTransport drain, push streams & transport adapter specs
+abbrev pub h3t_gso_batch_bytes_bounded_spec : ℕ → ℕ → Bool
+h3t_gso_batch_bytes_bounded_spec bytes max_bytes = leb bytes max_bytes
+
+abbrev pub h3t_gso_seg_count_bounded_spec : ℕ → ℕ → Bool
+h3t_gso_seg_count_bounded_spec segs max_segs = leb segs max_segs
+
+abbrev pub h3t_wt_buffered_bytes_bounded_spec : ℕ → ℕ → Bool
+h3t_wt_buffered_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub h3t_wt_protocol_count_bounded_spec : ℕ → ℕ → Bool
+h3t_wt_protocol_count_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_push_id_within_max_spec : ℕ → ℕ → Bool
+h3t_push_id_within_max_spec pid max_pid = ltb pid max_pid
+
+abbrev pub h3t_push_streams_active_bounded_spec : ℕ → ℕ → Bool
+h3t_push_streams_active_bounded_spec act cap = leb act cap
+
+abbrev pub h3t_quinn_tx_datagrams_bounded_spec : ℕ → ℕ → Bool
+h3t_quinn_tx_datagrams_bounded_spec dgrams max_dgrams = leb dgrams max_dgrams
+
+abbrev pub h3t_quinn_stream_drain_bounded_spec : ℕ → ℕ → Bool
+h3t_quinn_stream_drain_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub h3t_quiche_poll_readable_bounded_spec : ℕ → ℕ → Bool
+h3t_quiche_poll_readable_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub h3t_quiche_writable_flushed_bounded_spec : ℕ → ℕ → Bool
+h3t_quiche_writable_flushed_bounded_spec flushed cap = leb flushed cap
+
+abbrev pub h3t_conn_close_frame_type_valid_spec : ℕ → Bool
+h3t_conn_close_frame_type_valid_spec ftype = eqb ftype 28 || eqb ftype 29
+
+abbrev pub h3t_enc_level_valid_spec : ℕ → Bool
+h3t_enc_level_valid_spec lvl = leb lvl 3
+
+abbrev pub h3t_gro_segment_size_valid_spec : ℕ → Bool
+h3t_gro_segment_size_valid_spec seg_sz = leb 1 seg_sz && leb seg_sz 65535
+
+abbrev pub h3t_path_validated_budget_ok_spec : ℕ → ℕ → Bool
+h3t_path_validated_budget_ok_spec sent cap = leb sent cap
+
+abbrev pub h3t_cc_cwnd_within_cap_spec : ℕ → ℕ → Bool
+h3t_cc_cwnd_within_cap_spec cwnd max_cwnd = leb cwnd max_cwnd
+
+abbrev pub h3t_loss_pto_backoff_bounded_spec : ℕ → ℕ → Bool
+h3t_loss_pto_backoff_bounded_spec pto_cnt max_pto = leb pto_cnt max_pto
+
+abbrev pub h3t_cid_pool_active_bounded_spec : ℕ → ℕ → Bool
+h3t_cid_pool_active_bounded_spec active limit = leb active limit
+
+abbrev pub h3t_coalesced_dgram_bytes_bounded_spec : ℕ → ℕ → Bool
+h3t_coalesced_dgram_bytes_bounded_spec bytes mtu = leb bytes mtu
+
+abbrev pub h3t_qpack_stream_budget_ok_spec : ℕ → ℕ → Bool
+h3t_qpack_stream_budget_ok_spec pending cap = leb pending cap
+
+abbrev pub h3t_pacing_burst_budget_ok_spec : ℕ → ℕ → Bool
+h3t_pacing_burst_budget_ok_spec burst max_burst = leb burst max_burst
+

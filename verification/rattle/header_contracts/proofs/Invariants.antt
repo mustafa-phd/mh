@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_contracts.crate.given use
+    hdr_accept_encoding_qvalue_negotiate_fsm_loop-given,
+    hdr_header_map_known_slot_chain_fsm_loop-given,
+    hdr_span_table_and_status_reason_scan_fsm_loop-given,
+    hdr_lazy_heads_batch_and_simd_path_fold_fsm_loop-given,
+    hdr_tchar_token_and_fused_header_scan_fsm_loop-given,
+    hdr_accept_media_type_specificity_and_params_fsm_loop-given,
+    hdr_comma_list_folding_and_link_rel_fsm_loop-given,
     hdr_hop_by_hop_connection_strip_fsm_loop-given,
     hdr_map_slot_probe_and_eviction_fsm_loop-given,
     hdr_lazy_index_and_multi_value_chain_fsm_loop-given,
@@ -161,3 +168,46 @@ hdr_hop_by_hop_connection_strip_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.header_kinds.now) × (now.i ≤ now.n) × (now.kept ≤ now.max_kept) × (now.kept ≤ now.i);
   loop-i-measure = λ now. length now.header_kinds - now.i;
 }
+
+abbrev pub hdr_accept_encoding_qvalue_negotiate_fsm_loop {𝓁} : hdr_accept_encoding_qvalue_negotiate_fsm_loop-given {𝓁, _}
+hdr_accept_encoding_qvalue_negotiate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.codings.now) × (now.i ≤ now.n) × (now.cnt ≤ now.max_codings) × (now.best_q ≤ 1000);
+  loop-i-measure = λ now. length now.codings - now.i;
+}
+
+abbrev pub hdr_header_map_known_slot_chain_fsm_loop {𝓁} : hdr_header_map_known_slot_chain_fsm_loop-given {𝓁, _}
+hdr_header_map_known_slot_chain_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_slots) × (now.peak_idx ≤ now.max_slots);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_span_table_and_status_reason_scan_fsm_loop {𝓁} : hdr_span_table_and_status_reason_scan_fsm_loop-given {𝓁, _}
+hdr_span_table_and_status_reason_scan_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cnt ≤ now.max_hdrs) × (100 ≤ now.code) × (now.code ≤ 599) × (now.peak_reason ≤ now.max_reason);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_lazy_heads_batch_and_simd_path_fold_fsm_loop {𝓁} : hdr_lazy_heads_batch_and_simd_path_fold_fsm_loop-given {𝓁, _}
+hdr_lazy_heads_batch_and_simd_path_fold_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.heads ≤ now.max_heads) × (now.peak_path ≤ now.max_path) × (now.folded_bytes ≤ now.max_fold);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_tchar_token_and_fused_header_scan_fsm_loop {𝓁} : hdr_tchar_token_and_fused_header_scan_fsm_loop-given {𝓁, _}
+hdr_tchar_token_and_fused_header_scan_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.tokens ≤ now.max_tokens) × (now.scanned ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub hdr_accept_media_type_specificity_and_params_fsm_loop {𝓁} : hdr_accept_media_type_specificity_and_params_fsm_loop-given {𝓁, _}
+hdr_accept_media_type_specificity_and_params_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.types ≤ now.max_types) × (now.peak_q ≤ 1000) × (now.total_params ≤ now.max_params);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub hdr_comma_list_folding_and_link_rel_fsm_loop {𝓁} : hdr_comma_list_folding_and_link_rel_fsm_loop-given {𝓁, _}
+hdr_comma_list_folding_and_link_rel_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.items ≤ now.max_items) × (now.total_bytes ≤ now.max_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+

@@ -2,6 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use
+    decomp_dcb_dcz_shared_dict_magic_and_window_fsm_loop-given,
+    decomp_bounded_decoder_guard_ratio_and_cap_fsm_loop-given,
+    decomp_transcode_accept_encoding_negotiate_fsm_loop-given,
+    decomp_gzip_header_fextra_fname_and_crc_fsm_loop-given,
+    decomp_zstd_dict_id_and_fse_table_decode_fsm_loop-given,
     decomp_bomb_ratio_and_multi_encoding_chain_fsm_loop-given,
     decomp_zstd_brotli_window_and_checksum_fsm_loop-given,
     dec_bomb_expansion_ratio_guard_fsm_loop-given,
@@ -756,4 +761,34 @@ abbrev pub decomp_zstd_brotli_window_and_checksum_fsm_loop {𝓁} : decomp_zstd_
 decomp_zstd_brotli_window_and_checksum_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.active_win ≤ now.max_window);
   loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub decomp_dcb_dcz_shared_dict_magic_and_window_fsm_loop {𝓁} : decomp_dcb_dcz_shared_dict_magic_and_window_fsm_loop-given {𝓁, _}
+decomp_dcb_dcz_shared_dict_magic_and_window_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.kinds.now) × (now.i ≤ now.n) × (now.peak_dict ≤ now.max_dict_bytes);
+  loop-i-measure = λ now. length now.kinds - now.i;
+}
+
+abbrev pub decomp_bounded_decoder_guard_ratio_and_cap_fsm_loop {𝓁} : decomp_bounded_decoder_guard_ratio_and_cap_fsm_loop-given {𝓁, _}
+decomp_bounded_decoder_guard_ratio_and_cap_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.in_lens.now) × (now.i ≤ now.n) × (now.out_total ≤ now.max_output) × (now.depth ≤ now.max_depth);
+  loop-i-measure = λ now. length now.in_lens - now.i;
+}
+
+abbrev pub decomp_transcode_accept_encoding_negotiate_fsm_loop {𝓁} : decomp_transcode_accept_encoding_negotiate_fsm_loop-given {𝓁, _}
+decomp_transcode_accept_encoding_negotiate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.enc_ids.now) × (now.i ≤ now.n) × (now.best_q ≤ 1000);
+  loop-i-measure = λ now. length now.enc_ids - now.i;
+}
+
+abbrev pub decomp_gzip_header_fextra_fname_and_crc_fsm_loop {𝓁} : decomp_gzip_header_fextra_fname_and_crc_fsm_loop-given {𝓁, _}
+decomp_gzip_header_fextra_fname_and_crc_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.seg_kinds.now) × (now.i ≤ now.n) × (now.hdr_bytes ≤ now.max_hdr_bytes);
+  loop-i-measure = λ now. length now.seg_kinds - now.i;
+}
+
+abbrev pub decomp_zstd_dict_id_and_fse_table_decode_fsm_loop {𝓁} : decomp_zstd_dict_id_and_fse_table_decode_fsm_loop-given {𝓁, _}
+decomp_zstd_dict_id_and_fse_table_decode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.dict_sizes.now) × (now.i ≤ now.n) × (now.peak_dict ≤ now.max_dict_bytes) × (now.cur_state < now.table_size);
+  loop-i-measure = λ now. length now.dict_sizes - now.i;
 }

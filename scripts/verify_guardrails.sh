@@ -838,55 +838,41 @@ rust_cite_re = re.compile(r'(marbhttp-[a-z0-9-]+/src/[A-Za-z0-9_./]+\.rs)(?:::([
 rust_file_cache = {}
 citations_checked = 0
 
-rust_macro_cache = {}
-item_macro_name_re = re.compile(
-    r'^(?:pub_consts|priv_fns|pub_fns|def_[A-Za-z0-9_]+|define_[A-Za-z0-9_]+|doc_struct(?:_enum)?|'
-    r'flag_predicates|framing_wrappers|static_tbl|conn_methods|frame_fns|'
-    r'[A-Za-z0-9_]+_(?:aliases|getters|methods|fns|errors|consts|types)|impl_[A-Za-z0-9_]+)$'
+macro_decl_re = re.compile(
+    r'\b(pub_consts|pub_getters|const_setters|def_msg_types|doc_struct|doc_struct_enum|doc_enum|doc_err_enum|def_err_enum|define_config_builders|def_methods|def_status_consts|priv_fns)!\s*([({\[] )'.replace(" ", "")
 )
-macro_invoc_re = re.compile(r'(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)!\s*([({\[])')
+macro_close_delim = {"(": ")", "{": "}", "[": "]"}
 
-def extract_item_macro_bodies(rs_path, text):
-    cached = rust_macro_cache.get(rs_path)
-    if cached is not None:
-        return cached
-    stripped_lines = [line.split("//", 1)[0] for line in text.splitlines()]
-    code = "\n".join(stripped_lines)
-    bodies = []
-    match_close = {"(": ")", "{": "}", "[": "]"}
-    for m in macro_invoc_re.finditer(code):
-        mname, opener = m.group(1), m.group(2)
-        if not item_macro_name_re.match(mname):
-            continue
-        closer = match_close[opener]
-        start = m.end() - 1
-        depth = 0
-        end = start
+def iter_macro_bodies(text):
+    for m in macro_decl_re.finditer(text):
+        name = m.group(1)
+        open_ch = m.group(2)
+        close_ch = macro_close_delim[open_ch]
+        depth = 1
+        i = m.end()
+        n = len(text)
         in_str = False
-        esc_ch = False
-        for idx in range(start, len(code)):
-            ch = code[idx]
+        while i < n and depth > 0:
+            ch = text[i]
             if in_str:
-                if esc_ch:
-                    esc_ch = False
-                elif ch == "\\":
-                    esc_ch = True
-                elif ch == '"':
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
                     in_str = False
-                continue
-            if ch == '"':
-                in_str = True
-            elif ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth == 0:
-                    end = idx
-                    break
-        if end > start:
-            bodies.append(code[start + 1 : end])
-    rust_macro_cache[rs_path] = bodies
-    return bodies
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+                    nl = text.find("\n", i + 2)
+                    i = n if nl == -1 else nl + 1
+                    continue
+                elif ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+            i += 1
+        yield name, text[m.end():i - 1 if depth == 0 else n]
 
 def rust_file_has_symbol(rs_path, sym_leaf):
     text = rust_file_cache.get(rs_path)
@@ -901,15 +887,23 @@ def rust_file_has_symbol(rs_path, sym_leaf):
     )
     if decl_pat.search(text):
         return True
-    macro_sym_pat = re.compile(
-        r'(?:^|[;,{(=>])\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|static|fn|struct|enum|type|trait)\s+)?'
-        + esc
-        + r'\b(?:\s*(?::|=>|=|\(|<|\{|,|;)|$)',
-        re.MULTILINE,
-    )
-    for body in extract_item_macro_bodies(rs_path, text):
-        if macro_sym_pat.search(body):
-            return True
+    pub_const_pat = re.compile(r'=>\s*' + esc + r'\s*:')
+    getter_pat = re.compile(r'(?:^|[;\n])\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:fn\s+)?' + esc + r'\s*(?:<[^>]*>|\[[^\]]*\])?\s*\(')
+    setter_pat = re.compile(r'(?:^|[,\n])\s*(?:#\[[^\]]*\]\s*)*' + esc + r'\s*\(')
+    ident_pat = re.compile(r'\b' + esc + r'\b')
+    for mname, body in iter_macro_bodies(text):
+        if mname == "pub_consts":
+            if pub_const_pat.search(body):
+                return True
+        elif mname in ("pub_getters", "priv_fns"):
+            if getter_pat.search(body):
+                return True
+        elif mname == "const_setters":
+            if setter_pat.search(body):
+                return True
+        else:
+            if ident_pat.search(body):
+                return True
     return False
 
 if os.path.isdir("verification"):

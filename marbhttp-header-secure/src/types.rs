@@ -94,12 +94,21 @@ doc_enum! { /// HTTP/1.x response body framing determined from validated headers
 pub struct ConnectionSignals(pub(crate) u8);
 impl Span {
     crate::pub_getters! {
-        "Returns the byte slice covered by this span in `buf`." => fn as_slice(self, buf: &[u8]) -> &[u8] = &buf[self.as_range()];
-        "Returns the byte slice covered by this span in `buf`, or `None` if out of bounds." =>
-            fn get(self, buf: &[u8]) -> Option<&[u8]> = buf.get(self.off as usize..(self.off as usize).checked_add(self.len as usize)?);
-        "Returns `true` when this span has zero length." => const is_empty(self) -> bool = self.len == 0;
-        #[inline] const fn as_range(self) -> core::ops::Range<usize> =>
-            { let s = self.off as usize; s..s.saturating_add(self.len as usize) }, "Returns the `start..end` byte index range of this span without panicking on overflow.";
+    "Returns the byte slice covered by this span in `buf`." => fn as_slice(self, buf: &[u8]) -> &[u8] = &buf[self.as_range()];
+    "Returns `true` when this span has zero length." => const is_empty(self) -> bool = self.len == 0;
+    }
+    /// Returns the byte slice covered by this span in `buf`, or `None` if out of bounds.
+    #[inline(always)]
+    pub fn get(self, buf: &[u8]) -> Option<&[u8]> {
+        let start = self.off as usize;
+        let end = if usize::BITS > 32 { start + self.len as usize } else { start.checked_add(self.len as usize)? };
+        buf.get(start..end)
+    }
+    #[doc = "Returns the `start..end` byte index range of this span without panicking on overflow."]
+    #[inline]
+    pub const fn as_range(self) -> core::ops::Range<usize> {
+        let s = self.off as usize;
+        s..s.saturating_add(self.len as usize)
     }
 }
 impl ConnectionSignals {
@@ -118,13 +127,21 @@ impl ConnectionSignals {
         !self.has_close() && (version >= 1 || self.has_keep_alive())
     }
 }
-crate::priv_fns! {
-    #[inline(always)] pub(crate) const fn no_body_status(code: u16) -> bool => code < 200 || code == 204 || code == 304;
-    #[inline(always)] pub(crate) const fn is_connect_2xx(status: Option<u16>, method: RequestMethod) -> bool => matches!(method, RequestMethod::Connect) && matches!(status, Some(c) if c >= 200 && c < 300);
-    #[inline(always)] pub(crate) const fn is_no_body_response(status: Option<u16>, method: RequestMethod) -> bool =>
-        matches!(method, RequestMethod::Head) || is_connect_2xx(status, method) || matches!(status, Some(c) if no_body_status(c));
-    #[inline] const fn keep_alive_resp_impl(conn: ConnectionSignals, cl: Option<u64>, chunked: bool, version: u8, status: Option<u16>, method: RequestMethod) -> bool =>
-        !matches!(status, Some(101)) && !is_connect_2xx(status, method) && conn.persists(version) && !matches!(response_framing_impl(cl, chunked, status, method), ResponseFraming::CloseDelimited);
+#[inline(always)]
+pub(crate) const fn no_body_status(code: u16) -> bool {
+    code < 200 || code == 204 || code == 304
+}
+#[inline(always)]
+pub(crate) const fn is_connect_2xx(status: Option<u16>, method: RequestMethod) -> bool {
+    matches!(method, RequestMethod::Connect) && matches!(status, Some(c) if c >= 200 && c < 300)
+}
+#[inline(always)]
+pub(crate) const fn is_no_body_response(status: Option<u16>, method: RequestMethod) -> bool {
+    matches!(method, RequestMethod::Head) || is_connect_2xx(status, method) || matches!(status, Some(c) if no_body_status(c))
+}
+#[inline]
+const fn keep_alive_resp_impl(conn: ConnectionSignals, cl: Option<u64>, chunked: bool, version: u8, status: Option<u16>, method: RequestMethod) -> bool {
+    !matches!(status, Some(101)) && !is_connect_2xx(status, method) && conn.persists(version) && !matches!(response_framing_impl(cl, chunked, status, method), ResponseFraming::CloseDelimited)
 }
 #[inline]
 const fn response_framing_impl(cl: Option<u64>, chunked: bool, status: Option<u16>, method: RequestMethod) -> ResponseFraming {
@@ -153,7 +170,7 @@ macro_rules! impl_req_meta_methods {
 }
 impl SecureMetadata {
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub const fn _new(content_length: Option<u64>, is_chunked: bool, host: Option<Span>, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals) -> Self {
         Self { content_length, is_chunked, host, upgrade, h2c_upgrade, connection, expect_100_continue: false }
     }
@@ -173,7 +190,7 @@ impl SecureMetadata {
 }
 impl SecureOutcome {
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub const fn _from_meta(consumed: usize, method: Span, path: Span, version: u8, header_count: usize, m: SecureMetadata) -> Self {
         Self {
             consumed,
@@ -200,20 +217,25 @@ impl SecureOutcome {
 }
 impl SecureResponseOutcome {
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub const fn _from_meta(consumed: usize, version: u8, code: u16, reason: Span, header_count: usize, m: SecureMetadata) -> Self {
         Self { consumed, version, code, reason, header_count, content_length: m.content_length, is_chunked: m.is_chunked, upgrade: m.upgrade, h2c_upgrade: m.h2c_upgrade, connection: m.connection }
     }
     crate::pub_getters! {
-        "Returns `true` when `Connection` and HTTP version allow persistence for a bodyless response (e.g. `HEAD`)." =>
-            const fn should_keep_alive_without_body(&self) -> bool = self.connection.persists(self.version);
-        "Returns `true` when the response connection should persist given its framing and status code (`false` for `101`)." =>
-            const fn should_keep_alive(&self) -> bool = keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, self.version, Some(self.code), RequestMethod::Other);
-        "Returns `true` when the response connection should persist given the originating [`RequestMethod`] (`false` for `101` and `2xx` `CONNECT`)." =>
-            const fn should_keep_alive_for_method(&self, method: RequestMethod) -> bool = keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, self.version, Some(self.code), method);
-        "Returns `true` when the response is a `101 Switching Protocols` upgrade." => const is_protocol_upgrade(&self) -> bool = self.code == 101 && self.upgrade.is_some() && self.connection.has_upgrade();
-        #[inline] const fn response_framing(&self, method: RequestMethod) -> ResponseFraming =>
-            response_framing_impl(self.content_length, self.is_chunked, Some(self.code), method), "Determines HTTP/1.x response body framing from status code and originating [`RequestMethod`].";
+    "Returns `true` when `Connection` and HTTP version allow persistence for a bodyless response (e.g. `HEAD`)." =>
+                const fn should_keep_alive_without_body(&self) -> bool = self.connection.persists(self.version);
+    }
+    #[doc = "Returns `true` when the response connection should persist given its framing and status code (`false` for `101`)."]
+    #[inline]
+    pub const fn should_keep_alive(&self) -> bool {
+        keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, self.version, Some(self.code), RequestMethod::Other)
+    }
+    crate::pub_getters! {
+    "Returns `true` when the response connection should persist given the originating [`RequestMethod`] (`false` for `101` and `2xx` `CONNECT`)." =>
+                const fn should_keep_alive_for_method(&self, method: RequestMethod) -> bool = keep_alive_resp_impl(self.connection, self.content_length, self.is_chunked, self.version, Some(self.code), method);
+    "Returns `true` when the response is a `101 Switching Protocols` upgrade." => const is_protocol_upgrade(&self) -> bool = self.code == 101 && self.upgrade.is_some() && self.connection.has_upgrade();
+    #[inline] const fn response_framing(&self, method: RequestMethod) -> ResponseFraming =>
+                response_framing_impl(self.content_length, self.is_chunked, Some(self.code), method), "Determines HTTP/1.x response body framing from status code and originating [`RequestMethod`].";
     }
 }
 impl core::fmt::Display for ParseError {

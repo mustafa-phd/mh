@@ -119,9 +119,17 @@ impl SchemeKind {
             _ => Self::Other,
         }
     }
-    crate::priv_fns! {
-        #[inline(always)] const fn default_port(self) -> Option<u16> => match self { Self::Http => Some(80), Self::Https => Some(443), Self::Other => None, };
-        #[inline(always)] const fn is_secure(self) -> bool => matches!(self, Self::Https);
+    #[inline(always)]
+    const fn default_port(self) -> Option<u16> {
+        match self {
+            Self::Http => Some(80),
+            Self::Https => Some(443),
+            Self::Other => None,
+        }
+    }
+    #[inline(always)]
+    const fn is_secure(self) -> bool {
+        matches!(self, Self::Https)
     }
 }
 fn parse_uri_origin_with_kind(raw: &[u8]) -> Result<(UriOrigin<'_>, SchemeKind), RedirectError> {
@@ -168,13 +176,18 @@ fn parse_uri_origin_with_kind(raw: &[u8]) -> Result<(UriOrigin<'_>, SchemeKind),
     Ok((UriOrigin { scheme, host, port }, kind))
 }
 crate::pub_getters! {
-    "Extracts the normalized [`UriOrigin`] (`scheme`, `host`, effective `port`) from an absolute URI byte slice." =>
+"Extracts the normalized [`UriOrigin`] (`scheme`, `host`, effective `port`) from an absolute URI byte slice." =>
         fn parse_uri_origin(raw: &[u8]) -> Result<UriOrigin<'_>, RedirectError> = parse_uri_origin_with_kind(raw).map(|(origin, _)| origin);
-    "Returns `true` if `from_uri` and `to_uri` share the exact same RFC 6454 origin (scheme, host, and effective port)." =>
+"Returns `true` if `from_uri` and `to_uri` share the exact same RFC 6454 origin (scheme, host, and effective port)." =>
         fn same_origin(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, RedirectError> = Ok(classify_redirect(from_uri, to_uri)? == RedirectRelation::SameOrigin);
-    "Formats the RFC 9110 §7.2 `Host` header value for `to_uri` into `out`, omitting default ports (`80` for `http`/`ws`, `443` for `https`/`wss`)." =>
-        fn format_host_for_uri[S: ByteSink + ?Sized](to_uri: &[u8], out: &mut S) -> Result<usize, RedirectError> = format_host_for_uri_dyn(to_uri, &mut crate::sink::DynSinkRef(out));
-    #[inline] fn is_scheme_downgrade(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, RedirectError> => Ok(classify_redirect(from_uri, to_uri)? == RedirectRelation::SchemeDowngrade),
+}
+#[doc = "Formats the RFC 9110 §7.2 `Host` header value for `to_uri` into `out`, omitting default ports (`80` for `http`/`ws`, `443` for `https`/`wss`)."]
+#[inline]
+pub fn format_host_for_uri<S: ByteSink + ?Sized>(to_uri: &[u8], out: &mut S) -> Result<usize, RedirectError> {
+    format_host_for_uri_dyn(to_uri, &mut crate::sink::DynSinkRef(out))
+}
+crate::pub_getters! {
+#[inline] fn is_scheme_downgrade(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, RedirectError> => Ok(classify_redirect(from_uri, to_uri)? == RedirectRelation::SchemeDowngrade),
         "Returns `true` if redirecting from `from_uri` to `to_uri` downgrades from a TLS scheme (`https`/`wss`) to any non-TLS scheme.";
 }
 /// Classifies the security relationship between `from_uri` and `to_uri`.

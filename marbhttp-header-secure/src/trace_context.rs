@@ -40,13 +40,29 @@ doc_err_enum! {
     }
 }
 crate::impl_from_sink_overflow!(TraceContextError => Overflow);
-crate::priv_fns! {
-    #[inline(always)] const fn swar_bad_lhex8(w: u64) -> u64 => (w | (swar_out8(w, b'0', b'9') & swar_out8(w, b'a', b'f'))) & 0x8080_8080_8080_8080;
-    #[inline(always)] const fn write_hex_byte(dst: &mut [u8; 55], off: usize, v: u8) => { dst[off] = HEX_LOWER[(v >> 4) as usize]; dst[off + 1] = HEX_LOWER[(v & 0x0f) as usize]; };
-    #[inline(always)] const fn decode_lhex8_unchecked(w: u64) -> [u8; 4] =>
-        { let n = (w & 0x0f0f_0f0f_0f0f_0f0f) + (((w & 0x4040_4040_4040_4040) >> 6) * 9); let b = n.to_le_bytes(); [(b[0] << 4) | b[1], (b[2] << 4) | b[3], (b[4] << 4) | b[5], (b[6] << 4) | b[7]] };
-    #[cold] #[inline(never)] fn classify_key_scan_err(input: &[u8], i: usize) -> TraceContextError =>
-        { for &b in &input[i..] { crate::ret_if!(b == b',', TraceContextError::InvalidValue); crate::ret_if!(b == b'=', TraceContextError::InvalidKey); } TraceContextError::InvalidValue };
+#[inline(always)]
+const fn swar_bad_lhex8(w: u64) -> u64 {
+    (w | (swar_out8(w, b'0', b'9') & swar_out8(w, b'a', b'f'))) & 0x8080_8080_8080_8080
+}
+#[inline(always)]
+const fn write_hex_byte(dst: &mut [u8; 55], off: usize, v: u8) {
+    dst[off] = HEX_LOWER[(v >> 4) as usize];
+    dst[off + 1] = HEX_LOWER[(v & 0x0f) as usize];
+}
+#[inline(always)]
+const fn decode_lhex8_unchecked(w: u64) -> [u8; 4] {
+    let n = (w & 0x0f0f_0f0f_0f0f_0f0f) + (((w & 0x4040_4040_4040_4040) >> 6) * 9);
+    let b = n.to_le_bytes();
+    [(b[0] << 4) | b[1], (b[2] << 4) | b[3], (b[4] << 4) | b[5], (b[6] << 4) | b[7]]
+}
+#[cold]
+#[inline(never)]
+fn classify_key_scan_err(input: &[u8], i: usize) -> TraceContextError {
+    for &b in &input[i..] {
+        crate::ret_if!(b == b',', TraceContextError::InvalidValue);
+        crate::ret_if!(b == b'=', TraceContextError::InvalidKey);
+    }
+    TraceContextError::InvalidValue
 }
 crate::doc_struct! {
     /// Parsed W3C Trace Context `traceparent` header (`version-trace_id-parent_id-trace_flags`).
@@ -87,10 +103,23 @@ impl Traceparent {
         Ok(Self { version, trace_id, parent_id, trace_flags })
     }
     crate::pub_getters! {
-        #[inline(always)] const is_sampled(&self) -> bool => (self.trace_flags & 0x01) != 0, "Returns `true` when the W3C `sampled` bit (`0x01`) is set in `trace_flags`.";
-        #[inline(always)] "Returns a copy of this `traceparent` with an updated `parent_id`." => const fn with_parent_id(mut self, parent_id: [u8; 8]) -> Self = { self.parent_id = parent_id; self };
-        #[inline] const fn with_sampled(mut self, sampled: bool) -> Self =>
-            { if sampled { self.trace_flags |= 0x01; } else { self.trace_flags &= !0x01; } self }, "Returns a copy of this `traceparent` with the `sampled` flag bit set or cleared.";
+    #[inline(always)] const is_sampled(&self) -> bool => (self.trace_flags & 0x01) != 0, "Returns `true` when the W3C `sampled` bit (`0x01`) is set in `trace_flags`.";
+    }
+    #[doc = "Returns a copy of this `traceparent` with an updated `parent_id`."]
+    #[inline(always)]
+    pub const fn with_parent_id(mut self, parent_id: [u8; 8]) -> Self {
+        self.parent_id = parent_id;
+        self
+    }
+    #[doc = "Returns a copy of this `traceparent` with the `sampled` flag bit set or cleared."]
+    #[inline]
+    pub const fn with_sampled(mut self, sampled: bool) -> Self {
+        if sampled {
+            self.trace_flags |= 0x01;
+        } else {
+            self.trace_flags &= !0x01;
+        }
+        self
     }
     /// Formats this `traceparent` into a caller-supplied 55-byte buffer without allocation.
     #[inline]
@@ -132,15 +161,24 @@ pub struct Tracestate<'a> {
     len: u8,
 }
 impl<'a> Tracestate<'a> {
+    #[doc = "Creates an empty [`Tracestate`]."]
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self { entries: [(b"", b""); MAX_TRACESTATE_MEMBERS], len: 0 }
+    }
     crate::pub_getters! {
-        #[inline(always)] "Creates an empty [`Tracestate`]." => const fn empty() -> Self = Self { entries: [(b"", b""); MAX_TRACESTATE_MEMBERS], len: 0 };
-        #[inline(always)] const len(&self) -> usize => self.len as usize, "Returns the number of vendor list members.";
-        #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` when this `tracestate` has no list members.";
-        #[inline(always)] as_slice(&self) -> &[(&'a [u8], &'a [u8])] => &self.entries[..self.len as usize], "Returns the validated `(key, value)` members as a slice.";
-        #[inline(always)] iter(&self) -> core::slice::Iter<'_, (&'a [u8], &'a [u8])> => self.as_slice().iter(), "Returns an iterator over `(key, value)` members in list order.";
-        "Looks up the value for vendor `key`." => get(&self, key: &[u8]) -> Option<&'a [u8]> = self.as_slice().iter().find(|&&(k, _)| k == key).map(|&(_, v)| v);
-        #[inline] fn parse(input: &'a [u8]) -> Result<Self, TraceContextError> =>
-            { let mut state = Self::empty(); state.append_header(input)?; Ok(state) }, "Parses and validates a W3C `tracestate` header value in a single pass.";
+    #[inline(always)] const len(&self) -> usize => self.len as usize, "Returns the number of vendor list members.";
+    #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` when this `tracestate` has no list members.";
+    #[inline(always)] as_slice(&self) -> &[(&'a [u8], &'a [u8])] => &self.entries[..self.len as usize], "Returns the validated `(key, value)` members as a slice.";
+    #[inline(always)] iter(&self) -> core::slice::Iter<'_, (&'a [u8], &'a [u8])> => self.as_slice().iter(), "Returns an iterator over `(key, value)` members in list order.";
+    "Looks up the value for vendor `key`." => get(&self, key: &[u8]) -> Option<&'a [u8]> = self.as_slice().iter().find(|&&(k, _)| k == key).map(|&(_, v)| v);
+    }
+    #[doc = "Parses and validates a W3C `tracestate` header value in a single pass."]
+    #[inline]
+    pub fn parse(input: &'a [u8]) -> Result<Self, TraceContextError> {
+        let mut state = Self::empty();
+        state.append_header(input)?;
+        Ok(state)
     }
     /// Parses and appends members from an additional `tracestate` header value in header order, enforcing the 32-member cap and rejecting duplicates.
     pub fn append_header(&mut self, input: &'a [u8]) -> Result<(), TraceContextError> {

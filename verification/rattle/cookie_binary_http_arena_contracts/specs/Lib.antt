@@ -146,3 +146,35 @@ cba_arena_bump_offset_valid_spec used cap = leb used cap
 
 abbrev pub bhttp_arena_used_within_cap_spec : ℕ → ℕ → Bool
 bhttp_arena_used_within_cap_spec used cap = leb used cap
+
+-- Wave 124-F5: Cookie 400-day lifetime cap, BinaryHttp strict framing & DynamicArena/IntMap specs
+abbrev pub cba_cookie_max_lifetime_400d_spec : ℕ → Bool
+cba_cookie_max_lifetime_400d_spec secs = leb secs 34560000
+
+abbrev pub cba_cookie_pairs_bounded_spec : ℕ → ℕ → Bool
+cba_cookie_pairs_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub cba_cookie_wire_len_bounded_spec : ℕ → ℕ → Bool
+cba_cookie_wire_len_bounded_spec wlen cap = leb wlen cap
+
+abbrev pub cba_bhttp_body_len_bounded_spec : ℕ → ℕ → Bool
+cba_bhttp_body_len_bounded_spec blen cap = leb blen cap
+
+abbrev pub cba_bhttp_status_code_valid_spec : ℕ → Bool
+cba_bhttp_status_code_valid_spec code = leb 100 code && leb code 599
+
+abbrev pub cba_bhttp_headers_validated_bounded_spec : ℕ → ℕ → Bool
+cba_bhttp_headers_validated_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub cba_arena_slab_alloc_bounded_spec : ℕ → ℕ → Bool
+cba_arena_slab_alloc_bounded_spec used cap = leb used cap
+
+abbrev pub cba_intmap_entries_within_cap_spec : ℕ → ℕ → Bool
+cba_intmap_entries_within_cap_spec cnt cap = leb cnt cap
+
+abbrev pub cba_bounded_id_set_len_spec : ℕ → ℕ → Bool
+cba_bounded_id_set_len_spec cnt cap = leb cnt cap
+
+abbrev pub cba_intrusive_list_len_bounded_spec : ℕ → ℕ → Bool
+cba_intrusive_list_len_bounded_spec cnt cap = leb cnt cap
+

@@ -152,3 +152,35 @@ decomp_output_within_cap_spec out_bytes cap = leb out_bytes cap
 
 abbrev pub decomp_window_within_cap_spec : ℕ → ℕ → Bool
 decomp_window_within_cap_spec win max_win = leb win max_win
+
+-- Wave 124-F5: DCB/DCZ shared-dictionary, BoundedDecoder, transcode, GzipHeader & Zstd dict specs
+abbrev pub decomp_dcb_hdr_len_exact_spec : ℕ → Bool
+decomp_dcb_hdr_len_exact_spec hlen = eqb hlen 36
+
+abbrev pub decomp_dcz_hdr_len_exact_spec : ℕ → Bool
+decomp_dcz_hdr_len_exact_spec hlen = eqb hlen 40
+
+abbrev pub decomp_encoding_depth_bounded_spec : ℕ → ℕ → Bool
+decomp_encoding_depth_bounded_spec depth max_depth = leb depth max_depth
+
+abbrev pub decomp_ratio_guard_ok_spec : ℕ → ℕ → ℕ → Bool
+decomp_ratio_guard_ok_spec out_bytes in_bytes max_ratio = leb out_bytes (in_bytes * max_ratio)
+
+abbrev pub decomp_transcode_min_bytes_spec : ℕ → ℕ → Bool
+decomp_transcode_min_bytes_spec body_len min_bytes = leb min_bytes body_len
+
+abbrev pub decomp_transcode_qval_valid_spec : ℕ → Bool
+decomp_transcode_qval_valid_spec qval = leb qval 1000
+
+abbrev pub decomp_gzip_hdr_bytes_bounded_spec : ℕ → ℕ → Bool
+decomp_gzip_hdr_bytes_bounded_spec hdr_bytes max_hdr = leb hdr_bytes max_hdr
+
+abbrev pub decomp_zstd_dict_bytes_bounded_spec : ℕ → ℕ → Bool
+decomp_zstd_dict_bytes_bounded_spec dict_bytes max_dict = leb dict_bytes max_dict
+
+abbrev pub decomp_brotli_dict_bytes_bounded_spec : ℕ → ℕ → Bool
+decomp_brotli_dict_bytes_bounded_spec dict_bytes max_dict = leb dict_bytes max_dict
+
+abbrev pub decomp_fse_state_bounded_spec : ℕ → ℕ → Bool
+decomp_fse_state_bounded_spec state table_sz = ltb state table_sz
+

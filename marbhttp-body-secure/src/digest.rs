@@ -39,29 +39,21 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     marbhttp_header_secure::sig_crypto::ct_eq(a, b)
 }
 fn decode_fixed_digest<const N: usize>(b64: &[u8]) -> Result<[u8; N], DigestVerifyError> {
-    if b64.is_empty() {
-        return Err(DigestVerifyError::InvalidDigestLength);
-    }
+    marbhttp_header_secure::bail_if!(b64.is_empty(), DigestVerifyError::InvalidDigestLength);
     let Some(pad) = base64::pad_len(b64) else {
         return Err(DigestVerifyError::InvalidBase64);
     };
     let decoded_len = (b64.len() / 4) * 3 - pad;
     if decoded_len != N {
-        if !base64::is_valid_standard(b64, false) {
-            return Err(DigestVerifyError::InvalidBase64);
-        }
+        marbhttp_header_secure::bail_if!(!base64::is_valid_standard(b64, false), DigestVerifyError::InvalidBase64);
         return Err(DigestVerifyError::InvalidDigestLength);
     }
     let mut out = [0u8; N];
     let Some((out_len, bad)) = base64::decode_standard_ct(b64, &mut out) else {
         return Err(DigestVerifyError::InvalidBase64);
     };
-    if bad != 0 {
-        return Err(DigestVerifyError::InvalidBase64);
-    }
-    if out_len != N {
-        return Err(DigestVerifyError::InvalidDigestLength);
-    }
+    marbhttp_header_secure::bail_if!(bad != 0, DigestVerifyError::InvalidBase64);
+    marbhttp_header_secure::bail_if!(out_len != N, DigestVerifyError::InvalidDigestLength);
     Ok(out)
 }
 /// Constant-time, `no_std` streaming RFC 9530 body digest verifier supporting `sha-256` and `sha-512`.
@@ -73,24 +65,20 @@ pub struct DigestVerifier {
 }
 impl DigestVerifier {
     /// Builds a verifier from a parsed RFC 9530 `Content-Digest` header.
-    #[inline]
     pub fn from_content_digest(header: &ContentDigest<'_>) -> Result<Self, DigestVerifyError> {
         Self::from_entries(header.iter())
     }
     /// Builds a verifier from a parsed RFC 9530 `Repr-Digest` header.
-    #[inline]
     pub fn from_repr_digest(header: &ReprDigest<'_>) -> Result<Self, DigestVerifyError> {
         Self::from_entries(header.iter())
     }
     /// Builds a verifier from a parsed `Unencoded-Digest` header.
-    #[inline]
     pub fn from_unencoded_digest(header: &UnencodedDigest<'_>) -> Result<Self, DigestVerifyError> {
         Self::from_entries(header.iter())
     }
     /// Builds a verifier from an iterator of [`DigestEntry`] items.
     ///
-    /// Follows RFC 9651 §3.2 dictionary semantics (the last entry for a repeated key wins).
-    /// Unsupported or legacy algorithms are ignored as long as at least one supported
+    /// Follows RFC 9651 §3.2 dictionary semantics (the last entry for a repeated key wins). Unsupported or legacy algorithms are ignored as long as at least one supported
     /// algorithm (`sha-256` or `sha-512`) is present.
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = DigestEntry<'a>>) -> Result<Self, DigestVerifyError> {
         let mut raw_sha256: Option<&'a [u8]> = None;
@@ -111,23 +99,18 @@ impl DigestVerifier {
             None => None,
         };
         let algs = DigestAlgorithms::none().with_sha256(expected_sha256.is_some()).with_sha512(expected_sha512.is_some());
-        if algs.is_empty() {
-            return Err(DigestVerifyError::NoSupportedAlgorithm);
-        }
+        marbhttp_header_secure::bail_if!(algs.is_empty(), DigestVerifyError::NoSupportedAlgorithm);
         Ok(Self { expected_sha256, expected_sha512, hasher: BodyDigestHasher::new(algs) })
     }
     /// Returns the set of algorithms being verified.
-    #[inline(always)]
     pub const fn algorithms(&self) -> DigestAlgorithms {
         self.hasher.algorithms()
     }
     /// Feeds streamed payload bytes into every active verifier hasher.
-    #[inline]
     pub fn update(&mut self, data: &[u8]) {
         self.hasher.update(data);
     }
     /// Resets the internal streaming hashers while preserving the expected digest values.
-    #[inline]
     pub fn reset(&mut self) {
         self.hasher.reset();
     }
@@ -163,40 +146,33 @@ macro_rules! impl_verify_digest_common {
     ($name:ident<$t:ident>, $noun:literal, $bytes:literal) => {
         impl<$t> $name<$t> {
             #[doc = concat!("Wraps `inner` and validates ", $bytes, " against a parsed RFC 9530 `Content-Digest` header.")]
-            #[inline]
             pub fn from_content_digest(inner: $t, header: &ContentDigest<'_>) -> Result<Self, DigestVerifyError> {
                 Ok(Self::new(inner, DigestVerifier::from_content_digest(header)?))
             }
             #[doc = concat!("Wraps `inner` and validates ", $bytes, " against a parsed RFC 9530 `Repr-Digest` header.")]
-            #[inline]
             pub fn from_repr_digest(inner: $t, header: &ReprDigest<'_>) -> Result<Self, DigestVerifyError> {
                 Ok(Self::new(inner, DigestVerifier::from_repr_digest(header)?))
             }
             #[doc = concat!("Wraps `inner` and validates ", $bytes, " against a parsed `Unencoded-Digest` header.")]
-            #[inline]
             pub fn from_unencoded_digest(inner: $t, header: &UnencodedDigest<'_>) -> Result<Self, DigestVerifyError> {
                 Ok(Self::new(inner, DigestVerifier::from_unencoded_digest(header)?))
             }
             #[doc = concat!("Returns a shared reference to the underlying ", $noun, ".")]
-            #[inline(always)]
             pub const fn inner(&self) -> &$t {
                 &self.inner
             }
             #[doc = concat!("Returns a mutable reference to the underlying ", $noun, ".")]
-            #[inline(always)]
             pub const fn inner_mut(&mut self) -> &mut $t {
                 &mut self.inner
             }
             #[doc = concat!("Consumes this adapter and returns the underlying ", $noun, ".")]
-            #[inline(always)]
             pub fn into_inner(self) -> $t {
                 self.inner
             }
         }
     };
 }
-/// Streaming, `no_std` [`Body`] combinator verifying streamed data chunks in constant time against
-/// an RFC 9530 `Content-Digest` or `Repr-Digest` header at EOF.
+/// Streaming, `no_std` [`Body`] combinator verifying streamed data chunks in constant time against an RFC 9530 `Content-Digest` or `Repr-Digest` header at EOF.
 #[derive(Clone, Debug)]
 pub struct VerifyDigestBody<B> {
     inner: B,
@@ -206,7 +182,6 @@ pub struct VerifyDigestBody<B> {
 }
 impl<B> VerifyDigestBody<B> {
     /// Wraps `inner` with a pre-built [`DigestVerifier`].
-    #[inline(always)]
     pub const fn new(inner: B, verifier: DigestVerifier) -> Self {
         Self { inner, verifier: Some(verifier), done: false, latched_err: None }
     }
@@ -220,7 +195,6 @@ where
     type Data = B::Data;
     type Trailers = B::Trailers;
     type Error = VerifyDigestBodyError<B::Error>;
-    #[inline]
     fn next_frame(&mut self) -> NextFrame<Self::Data, Self::Trailers, Self::Error> {
         if let Some(e) = self.latched_err {
             return Err(VerifyDigestBodyError::Digest(e));
@@ -254,11 +228,9 @@ where
             }
         }
     }
-    #[inline(always)]
     fn is_end_stream(&self) -> bool {
         self.done && self.latched_err.is_none()
     }
-    #[inline(always)]
     fn size_hint(&self) -> SizeHint {
         if self.done {
             SizeHint::with_exact(0)
@@ -267,8 +239,7 @@ where
         }
     }
 }
-/// Streaming `std::io::Read` adapter verifying all read bytes in constant time against an RFC 9530
-/// `Content-Digest` or `Repr-Digest` header upon reaching EOF.
+/// Streaming `std::io::Read` adapter verifying all read bytes in constant time against an RFC 9530 `Content-Digest` or `Repr-Digest` header upon reaching EOF.
 #[cfg(feature = "std")]
 #[derive(Clone, Debug)]
 pub struct VerifyDigestReader<R> {
@@ -279,7 +250,6 @@ pub struct VerifyDigestReader<R> {
 #[cfg(feature = "std")]
 impl<R> VerifyDigestReader<R> {
     /// Wraps `inner` with a pre-built [`DigestVerifier`].
-    #[inline(always)]
     pub const fn new(inner: R, verifier: DigestVerifier) -> Self {
         Self { inner, verifier: Some(verifier), latched_err: None }
     }

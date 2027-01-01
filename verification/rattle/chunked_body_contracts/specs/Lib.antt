@@ -171,3 +171,34 @@ chunked_ext_params_bounded_spec params cap = leb params cap
 
 abbrev pub chunked_verified_chunks_bounded_spec : ℕ → ℕ → Bool
 chunked_verified_chunks_bounded_spec chunks cap = leb chunks cap
+
+abbrev pub ndjson_records_bounded_spec : ℕ → ℕ → Bool
+ndjson_records_bounded_spec recs cap = leb recs cap
+
+abbrev pub ndjson_line_bytes_bounded_spec : ℕ → ℕ → Bool
+ndjson_line_bytes_bounded_spec peak cap = leb peak cap
+
+abbrev pub sse_secure_data_bytes_bounded_spec : ℕ → ℕ → Bool
+sse_secure_data_bytes_bounded_spec peak cap = leb peak cap
+
+abbrev pub sse_secure_fields_bounded_spec : ℕ → ℕ → Bool
+sse_secure_fields_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub timeout_guard_total_ms_bounded_spec : ℕ → ℕ → Bool
+timeout_guard_total_ms_bounded_spec elapsed cap = leb elapsed cap
+
+abbrev pub timeout_guard_idle_ms_bounded_spec : ℕ → ℕ → Bool
+timeout_guard_idle_ms_bounded_spec idle cap = leb idle cap
+
+abbrev pub timeout_guard_min_rate_bytes_ok_spec : ℕ → ℕ → Bool
+timeout_guard_min_rate_bytes_ok_spec bytes cap = leb bytes cap
+
+abbrev pub chunked_wire_encoder_frames_bounded_spec : ℕ → ℕ → Bool
+chunked_wire_encoder_frames_bounded_spec frames cap = leb frames cap
+
+abbrev pub chunked_wire_encoder_bytes_bounded_spec : ℕ → ℕ → Bool
+chunked_wire_encoder_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub sse_reconnection_id_len_bounded_spec : ℕ → ℕ → Bool
+sse_reconnection_id_len_bounded_spec len cap = leb len cap
+

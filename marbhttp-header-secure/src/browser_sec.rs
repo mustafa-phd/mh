@@ -418,10 +418,14 @@ impl<'a> PermissionsPolicy<'a> {
         Ok(Self { raw: s })
     }
     crate::pub_getters! {
-        #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw `Permissions-Policy` header bytes.";
-        "Returns a zero-copy [`crate::sfv::DictIter`] over the validated `(feature, allowlist)` directives." => const iter(&self) -> sfv::DictIter<'a> = sfv::parse_dict(self.raw);
-        #[inline] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> =>
-            { out.try_extend_from_slice(self.raw)?; Ok(self.raw.len()) }, "Transactionally encodes this `Permissions-Policy` header value into `out`.";
+    #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw `Permissions-Policy` header bytes.";
+    "Returns a zero-copy [`crate::sfv::DictIter`] over the validated `(feature, allowlist)` directives." => const iter(&self) -> sfv::DictIter<'a> = sfv::parse_dict(self.raw);
+    }
+    #[doc = "Transactionally encodes this `Permissions-Policy` header value into `out`."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        out.try_extend_from_slice(self.raw)?;
+        Ok(self.raw.len())
     }
 }
 impl core::fmt::Display for PermissionsPolicy<'_> {
@@ -518,19 +522,26 @@ impl<'a, const N: usize> Default for PermissionsPolicyBuilder<'a, N> {
     }
 }
 impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
+    #[doc = "Creates an empty [`PermissionsPolicyBuilder`]."]
+    #[inline]
+    pub const fn new() -> Self {
+        Self { directives: [(b"", PermissionsAllowlist::None); N], len: 0 }
+    }
     crate::pub_getters! {
-        "Creates an empty [`PermissionsPolicyBuilder`]." => const fn new() -> Self = Self { directives: [(b"", PermissionsAllowlist::None); N], len: 0 };
-        #[inline(always)] const len(&self) -> usize => self.len, "Returns the number of configured directives.";
-        #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` if no directives have been added.";
-        "Disallows `feature` for all origins (`feature=()`)." => disallow(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::None);
-        "Allows `feature` only for `self` (`feature=(self)`)." => allow_self(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::SelfOnly);
-        "Allows `feature` for all origins (`feature=*`)." => allow_all(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::All);
-        "Allows `feature` for `self` plus `origins` (`feature=(self \"https://...\")`)." =>
-            fn allow_self_and(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::SelfAndOrigins(origins));
-        "Allows `feature` only for `origins` (`feature=(\"https://...\")`)." =>
-            fn allow_origins(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::Origins(origins));
-        "Validates and transactionally encodes all directives into `out` via [`crate::sfv::encode_dict_members`]." =>
-            fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, BrowserSecError> = encode_permissions_policy_dyn(&self.directives[..self.len], &mut crate::sink::DynSinkRef(out));
+    #[inline(always)] const len(&self) -> usize => self.len, "Returns the number of configured directives.";
+    #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` if no directives have been added.";
+    "Disallows `feature` for all origins (`feature=()`)." => disallow(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::None);
+    "Allows `feature` only for `self` (`feature=(self)`)." => allow_self(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::SelfOnly);
+    "Allows `feature` for all origins (`feature=*`)." => allow_all(self, feature: &'a [u8]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::All);
+    "Allows `feature` for `self` plus `origins` (`feature=(self \"https://...\")`)." =>
+                fn allow_self_and(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::SelfAndOrigins(origins));
+    "Allows `feature` only for `origins` (`feature=(\"https://...\")`)." =>
+                fn allow_origins(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::Origins(origins));
+    }
+    #[doc = "Validates and transactionally encodes all directives into `out` via [`crate::sfv::encode_dict_members`]."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BrowserSecError> {
+        encode_permissions_policy_dyn(&self.directives[..self.len], &mut crate::sink::DynSinkRef(out))
     }
     /// Appends a `(feature, allowlist)` directive, returning [`BrowserSecError::Overflow`] if capacity `N` is exceeded.
     #[inline]
@@ -540,9 +551,13 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
         self.len += 1;
         Ok(self)
     }
-    crate::pub_getters! {
-        #[cfg(feature = "alloc")] #[inline] fn build_vec(&self) -> Result<alloc::vec::Vec<u8>, BrowserSecError> =>
-            { let mut out = alloc::vec::Vec::new(); self.encode(&mut out)?; Ok(out) }, "Validates and encodes all directives into an owned `Vec<u8>`.";
+    #[doc = "Validates and encodes all directives into an owned `Vec<u8>`."]
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub fn build_vec(&self) -> Result<alloc::vec::Vec<u8>, BrowserSecError> {
+        let mut out = alloc::vec::Vec::new();
+        self.encode(&mut out)?;
+        Ok(out)
     }
 }
 crate::doc_struct! {
@@ -654,9 +669,13 @@ impl<'a> HardenedResponseHeaders<'a> {
             self.visit_headers_with_csd(&[], emit)
         }
     }
-    crate::priv_fns! {
-        #[inline] fn write_into_slice(&self, dst: &mut [u8], csd: &[u8]) =>
-            { let mut p = 0usize; let _ = self.visit_headers_with_csd::<core::convert::Infallible>(csd, |name, val| { crate::http1_encode::write_hdr_to(dst, &mut p, name, val); Ok(()) }); };
+    #[inline]
+    fn write_into_slice(&self, dst: &mut [u8], csd: &[u8]) {
+        let mut p = 0usize;
+        let _ = self.visit_headers_with_csd::<core::convert::Infallible>(csd, |name, val| {
+            crate::http1_encode::write_hdr_to(dst, &mut p, name, val);
+            Ok(())
+        });
     }
     #[inline(never)]
     fn write_http1_headers_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
@@ -677,9 +696,10 @@ impl<'a> HardenedResponseHeaders<'a> {
         }
         crate::sink::write_claimed_or_atomic(out, total, |dst| self.write_into_slice(dst, csd), |s| self.visit_headers_with_csd(csd, |name, val| crate::http1_encode::write_hdr_direct(s, name, val)))
     }
-    crate::pub_getters! {
-        "Transactionally writes all configured headers as HTTP/1.x `name: value\\r\\n` lines into `out` without heap allocation." =>
-            fn write_http1_headers[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> = self.write_http1_headers_dyn(&mut crate::sink::DynSinkRef(out));
+    #[doc = "Transactionally writes all configured headers as HTTP/1.x `name: value\\r\\n` lines into `out` without heap allocation."]
+    #[inline]
+    pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.write_http1_headers_dyn(&mut crate::sink::DynSinkRef(out))
     }
     /// Inserts or replaces all configured security headers into `headers` using [`crate::HeaderMap::insert`].
     #[cfg(feature = "alloc")]

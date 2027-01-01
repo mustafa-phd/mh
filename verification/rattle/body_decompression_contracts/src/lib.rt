@@ -3833,3 +3833,283 @@ pub fn decomp_zstd_brotli_window_and_checksum_fsm_loop(
     let _diag = (cur_codec, cur_member_out, total_out, zstd_members, br_members, gzip_members, skippable_frames);
     Some((active_win, members_done, checksums_ok))
 }
+
+/// Wave 124-F5: RFC 9842 `DCB_MAGIC` / `DCZ_MAGIC` shared-dictionary header framing and dictionary
+/// size cap FSM modeling `marbhttp-body/src/codec.rs::DCB_MAGIC`,
+/// `marbhttp-body/src/codec.rs::DCZ_MAGIC`, `marbhttp-body/src/codec.rs::parse_dcb_header`,
+/// `marbhttp-body/src/codec.rs::parse_dcz_header`, and `marbhttp-body/src/brotli.rs::DEFAULT_MAX_BROTLI_DICT_BYTES`.
+#[total]
+pub fn decomp_dcb_dcz_shared_dict_magic_and_window_fsm_loop(
+    kinds: &[u8],
+    hdr_lens: &[usize],
+    dict_lens: &[usize],
+    max_dict_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length kinds.now ≡ length hdr_lens.now }
+    requires { length kinds.now ≡ length dict_lens.now }
+    requires { 1024 ≤ max_dict_bytes }
+    requires { max_dict_bytes ≤ 16_777_216 }
+    ensures { (peak : ℕ) → (dcbs : ℕ) → (dczs : ℕ) → result ≡ Some (peak, dcbs, dczs) → specs.decomp_brotli_dict_bytes_bounded_spec peak max_dict_bytes ≡ true }
+{
+    let n = kinds.len();
+    let mut i: usize = 0;
+    let mut peak_dict: usize = 0;
+    let mut dcb_cnt: usize = 0;
+    let mut dcz_cnt: usize = 0;
+    let mut hash_matches: usize = 0;
+    let mut total_hdr_bytes: usize = 0;
+    let mut active_win: usize = 0;
+    while i < n {
+        let k = kinds[i];
+        let hlen = hdr_lens[i];
+        let dlen = dict_lens[i];
+        if dlen == 0 || dlen > max_dict_bytes { return None; }
+        if k == 0 {
+            if hlen != 36 { return None; }
+            dcb_cnt += 1;
+            hash_matches += 1;
+            if total_hdr_bytes <= 134_217_728 { total_hdr_bytes += 36; }
+        } else if k == 1 {
+            if hlen != 40 { return None; }
+            if dlen > 8_388_608 { return None; }
+            dcz_cnt += 1;
+            hash_matches += 1;
+            if total_hdr_bytes <= 134_217_728 { total_hdr_bytes += 40; }
+        } else {
+            return None;
+        }
+        if dlen > peak_dict { peak_dict = dlen; }
+        active_win = dlen;
+        i += 1;
+    }
+    let _diag = (hash_matches, total_hdr_bytes, active_win);
+    Some((peak_dict, dcb_cnt, dcz_cnt))
+}
+
+/// Wave 124-F5: `DecompressionGuard` & `BoundedDecoder` multi-encoding depth, output cap, and
+/// expansion-ratio guard FSM modeling `marbhttp-body/src/codec.rs::DecompressionGuard`,
+/// `marbhttp-body/src/codec.rs::BoundedDecoder`, and `marbhttp-body/src/codec.rs::DEFAULT_MAX_ENCODING_DEPTH`.
+#[total]
+pub fn decomp_bounded_decoder_guard_ratio_and_cap_fsm_loop(
+    in_lens: &[usize],
+    out_lens: &[usize],
+    layer_ops: &[u8],
+    max_output: usize,
+    max_depth: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length in_lens.now ≡ length out_lens.now }
+    requires { length in_lens.now ≡ length layer_ops.now }
+    requires { 1 ≤ max_output }
+    requires { max_output ≤ 67_108_864 }
+    requires { 1 ≤ max_depth }
+    requires { max_depth ≤ 4 }
+    ensures { (out : ℕ) → (dep : ℕ) → (inp : ℕ) → result ≡ Some (out, dep, inp) → specs.decomp_output_within_cap_spec out max_output ≡ true }
+    ensures { (out : ℕ) → (dep : ℕ) → (inp : ℕ) → result ≡ Some (out, dep, inp) → specs.decomp_encoding_depth_bounded_spec dep max_depth ≡ true }
+{
+    let n = in_lens.len();
+    let mut i: usize = 0;
+    let mut in_total: usize = 0;
+    let mut out_total: usize = 0;
+    let mut depth: usize = 0;
+    let mut peak_depth: usize = 0;
+    let mut chunks_ok: usize = 0;
+    let mut ratio_checks: usize = 0;
+    let mut identity_fast: usize = 0;
+    while i < n {
+        let il = in_lens[i];
+        let ol = out_lens[i];
+        let op = layer_ops[i];
+        if op == 1 {
+            if depth >= max_depth { return None; }
+            depth += 1;
+            if depth > peak_depth { peak_depth = depth; }
+        } else if op == 2 {
+            if depth == 0 { return None; }
+            depth -= 1;
+        } else if op == 0 {
+            if il > 67_108_864 || ol > max_output { return None; }
+            if out_total > max_output - ol { return None; }
+            if in_total <= 67_108_864 { in_total += il; }
+            out_total += ol;
+            if out_total > 65_536 {
+                let effective_in = if in_total == 0 { 1 } else { in_total };
+                if out_total / effective_in > 100 { return None; }
+                ratio_checks += 1;
+            }
+            if il == ol { identity_fast += 1; }
+            chunks_ok += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (peak_depth, chunks_ok, ratio_checks, identity_fast);
+    Some((out_total, depth, in_total))
+}
+
+/// Wave 124-F5: Content-Encoding negotiation, q-value selection, and minimum-compressible-size
+/// FSM modeling `marbhttp-body/src/transcode.rs::negotiate_transcoding`,
+/// `marbhttp-body/src/transcode.rs::is_compressible_content_type`, and
+/// `marbhttp-body/src/transcode.rs::DEFAULT_MIN_COMPRESS_BYTES`.
+#[total]
+pub fn decomp_transcode_accept_encoding_negotiate_fsm_loop(
+    enc_ids: &[u8],
+    qvals: &[usize],
+    body_len: usize,
+    min_compress_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length enc_ids.now ≡ length qvals.now }
+    ensures { (best_q : ℕ) → (chosen : ℕ) → (cands : ℕ) → result ≡ Some (best_q, chosen, cands) → specs.decomp_transcode_qval_valid_spec best_q ≡ true }
+{
+    let n = enc_ids.len();
+    let mut i: usize = 0;
+    let mut best_q: usize = 0;
+    let mut best_enc: usize = 0;
+    let mut accepted: usize = 0;
+    let mut rejected_zero: usize = 0;
+    let mut zstd_seen = false;
+    let mut br_seen = false;
+    let mut gzip_seen = false;
+    let mut deflate_seen = false;
+    let mut wildcard_q: usize = 0;
+    let mut too_small = body_len < min_compress_bytes;
+    while i < n {
+        let eid = enc_ids[i] as usize;
+        let q = qvals[i];
+        if eid > 5 || q > 1000 { return None; }
+        if q == 0 {
+            rejected_zero += 1;
+        } else {
+            accepted += 1;
+            if eid == 1 { zstd_seen = true; }
+            else if eid == 2 { br_seen = true; }
+            else if eid == 3 { gzip_seen = true; }
+            else if eid == 4 { deflate_seen = true; }
+            else if eid == 5 { wildcard_q = q; }
+            if !too_small && q > best_q {
+                best_q = q;
+                best_enc = eid;
+            }
+        }
+        i += 1;
+    }
+    if too_small { best_enc = 0; }
+    let _diag = (rejected_zero, zstd_seen, br_seen, gzip_seen, deflate_seen, wildcard_q, too_small);
+    Some((best_q, best_enc, accepted))
+}
+
+/// Wave 124-F5: RFC 1952 `GzipHeader` bounded `FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC` segment parser
+/// and `crc32_update` trailer FSM modeling `marbhttp-body/src/codec.rs::GzipHeader`,
+/// `marbhttp-body/src/codec.rs::DEFAULT_MAX_GZIP_HEADER_BYTES`, and `marbhttp-body/src/codec.rs::crc32_update`.
+#[total]
+pub fn decomp_gzip_header_fextra_fname_and_crc_fsm_loop(
+    seg_kinds: &[u8],
+    seg_lens: &[usize],
+    max_hdr_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length seg_kinds.now ≡ length seg_lens.now }
+    requires { 10 ≤ max_hdr_bytes }
+    requires { max_hdr_bytes ≤ 65536 }
+    ensures { (hb : ℕ) → (segs : ℕ) → (fl : ℕ) → result ≡ Some (hb, segs, fl) → specs.decomp_gzip_hdr_bytes_bounded_spec hb max_hdr_bytes ≡ true }
+{
+    let n = seg_kinds.len();
+    let mut i: usize = 0;
+    let mut hdr_bytes: usize = 10;
+    let mut segs_parsed: usize = 0;
+    let mut flg_mask: usize = 0;
+    let mut has_fextra = false;
+    let mut has_fname = false;
+    let mut has_fcomment = false;
+    let mut has_fhcrc = false;
+    let mut total_crc_inputs: usize = 0;
+    while i < n {
+        let sk = seg_kinds[i];
+        let sl = seg_lens[i];
+        if sk == 0 {
+            if has_fextra || sl > 65535 { return None; }
+            let add = sl + 2;
+            if add > max_hdr_bytes || hdr_bytes > max_hdr_bytes - add { return None; }
+            hdr_bytes += add;
+            has_fextra = true;
+            flg_mask |= 0x04;
+            segs_parsed += 1;
+        } else if sk == 1 {
+            if has_fname || sl > max_hdr_bytes { return None; }
+            let add = sl + 1;
+            if add > max_hdr_bytes || hdr_bytes > max_hdr_bytes - add { return None; }
+            hdr_bytes += add;
+            has_fname = true;
+            flg_mask |= 0x08;
+            segs_parsed += 1;
+        } else if sk == 2 {
+            if has_fcomment || sl > max_hdr_bytes { return None; }
+            let add = sl + 1;
+            if add > max_hdr_bytes || hdr_bytes > max_hdr_bytes - add { return None; }
+            hdr_bytes += add;
+            has_fcomment = true;
+            flg_mask |= 0x10;
+            segs_parsed += 1;
+        } else if sk == 3 {
+            if has_fhcrc || sl != 2 { return None; }
+            if 2 > max_hdr_bytes || hdr_bytes > max_hdr_bytes - 2 { return None; }
+            hdr_bytes += 2;
+            has_fhcrc = true;
+            flg_mask |= 0x02;
+            total_crc_inputs += 1;
+            segs_parsed += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (has_fextra, has_fname, has_fcomment, has_fhcrc, total_crc_inputs);
+    Some((hdr_bytes, segs_parsed, flg_mask))
+}
+
+/// Wave 124-F5: `ZstdDecoderDictionary` ID matching, `DEFAULT_MAX_ZSTD_DICT_BYTES` cap, and FSE
+/// table state transition bounds FSM modeling `marbhttp-body/src/zstd.rs::ZstdDecoderDictionary`,
+/// `marbhttp-body/src/zstd.rs::DEFAULT_MAX_ZSTD_DICT_BYTES`, and `marbhttp-body/src/zstd.rs::ZstdDecoder`.
+#[total]
+pub fn decomp_zstd_dict_id_and_fse_table_decode_fsm_loop(
+    dict_sizes: &[usize],
+    next_states: &[usize],
+    table_size: usize,
+    max_dict_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length dict_sizes.now ≡ length next_states.now }
+    requires { 1 ≤ table_size }
+    requires { table_size ≤ 512 }
+    requires { 1024 ≤ max_dict_bytes }
+    requires { max_dict_bytes ≤ 8_388_608 }
+    ensures { (peak : ℕ) → (st : ℕ) → (steps : ℕ) → result ≡ Some (peak, st, steps) → specs.decomp_zstd_dict_bytes_bounded_spec peak max_dict_bytes ≡ true }
+    ensures { (peak : ℕ) → (st : ℕ) → (steps : ℕ) → result ≡ Some (peak, st, steps) → specs.decomp_fse_state_bounded_spec st table_size ≡ true }
+{
+    let n = dict_sizes.len();
+    let mut i: usize = 0;
+    let mut peak_dict: usize = 0;
+    let mut cur_state: usize = 0;
+    let mut transitions: usize = 0;
+    let mut raw_dicts: usize = 0;
+    let mut formatted_dicts: usize = 0;
+    let mut dict_resets: usize = 0;
+    while i < n {
+        let ds = dict_sizes[i];
+        let ns = next_states[i];
+        if ds > max_dict_bytes { return None; }
+        if ns >= table_size { return None; }
+        if ds == 0 {
+            dict_resets += 1;
+        } else if ds < 8 {
+            raw_dicts += 1;
+        } else {
+            formatted_dicts += 1;
+        }
+        if ds > peak_dict { peak_dict = ds; }
+        cur_state = ns;
+        transitions += 1;
+        i += 1;
+    }
+    let _diag = (raw_dicts, formatted_dicts, dict_resets);
+    Some((peak_dict, cur_state, transitions))
+}
+

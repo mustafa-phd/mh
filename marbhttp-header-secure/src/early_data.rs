@@ -65,9 +65,12 @@ impl EarlyData {
         Ok(Self)
     }
     crate::pub_getters! {
-        #[inline(always)] const as_bytes(&self) -> &'static [u8] => Self::VALUE, "Returns the canonical wire value bytes (`b\"1\"`).";
-        "Transactionally encodes `1` into `out`, returning the number of bytes written (`1`)." =>
-            fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> = write_atomic(out, |s| s.try_extend_from_slice(Self::VALUE));
+    #[inline(always)] const as_bytes(&self) -> &'static [u8] => Self::VALUE, "Returns the canonical wire value bytes (`b\"1\"`).";
+    }
+    #[doc = "Transactionally encodes `1` into `out`, returning the number of bytes written (`1`)."]
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        write_atomic(out, |s| s.try_extend_from_slice(Self::VALUE))
     }
 }
 crate::typed::impl_typed_headers! {
@@ -89,14 +92,17 @@ pub fn has_early_data_header<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'
     false
 }
 crate::pub_getters! {
-    #[inline(always)] const fn is_safe_method(method: &[u8]) -> bool => matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE" | b"QUERY"),
+#[inline(always)] const fn is_safe_method(method: &[u8]) -> bool => matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE" | b"QUERY"),
         "Returns `true` if `method` is a safe HTTP method per RFC 9110 §9.2.1 (`GET`, `HEAD`, `OPTIONS`, `TRACE`) or `draft-ietf-httpbis-safe-method-w-body` (`QUERY`).";
-    #[inline(always)] const fn is_idempotent_method(method: &[u8]) -> bool => is_safe_method(method) || matches!(method, b"PUT" | b"DELETE"),
+#[inline(always)] const fn is_idempotent_method(method: &[u8]) -> bool => is_safe_method(method) || matches!(method, b"PUT" | b"DELETE"),
         "Returns `true` if `method` is an idempotent HTTP method per RFC 9110 §9.2.2 (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `QUERY`, `PUT`, `DELETE`).";
-    #[inline(always)] const fn can_retry_after_425(was_sent_in_early_data: bool) -> bool => was_sent_in_early_data,
+#[inline(always)] const fn can_retry_after_425(was_sent_in_early_data: bool) -> bool => was_sent_in_early_data,
         "Returns `true` if a client receiving `425 Too Early` may automatically retry the request after the TLS handshake completes (RFC 8470 §5.2: only when the request was sent in early data).";
-    "Transactionally writes a minimal HTTP/1.1 `425 Too Early` response (`content-length: 0`) into `out`." =>
-        fn encode_too_early_http1[S: ByteSink + ?Sized](out: &mut S) -> Result<usize, SinkOverflow> = write_atomic(out, |s| s.try_extend_from_slice(TOO_EARLY_HTTP1_RESPONSE));
+}
+#[doc = "Transactionally writes a minimal HTTP/1.1 `425 Too Early` response (`content-length: 0`) into `out`."]
+#[inline]
+pub fn encode_too_early_http1<S: ByteSink + ?Sized>(out: &mut S) -> Result<usize, SinkOverflow> {
+    write_atomic(out, |s| s.try_extend_from_slice(TOO_EARLY_HTTP1_RESPONSE))
 }
 crate::doc_enum! {
     /// Reason a request carrying 0-RTT early data was rejected with `425 Too Early`.
@@ -173,14 +179,22 @@ crate::doc_struct! {
 crate::impl_default!(EarlyDataPolicy => Self::new());
 impl EarlyDataPolicy {
     crate::pub_getters! {
-        #[inline(always)] const fn new() -> Self => Self { allow_safe_methods: true, allow_idempotent_methods: false, allow_query_string: true, allow_authenticated: true },
-            "Default RFC 8470 policy: allows safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`), rejects unsafe/non-safe methods (including `PUT`, `DELETE`, `POST`, `PATCH`) with `425 Too Early`.";
-        #[inline(always)] const fn strict() -> Self => Self { allow_safe_methods: true, allow_idempotent_methods: false, allow_query_string: false, allow_authenticated: false },
-            "Strict replay-protection policy: allows only unauthenticated safe methods without query strings.";
-        #[inline] fn evaluate_method(&self, method: &[u8], is_early_data: bool) -> EarlyDataDecision =>
-            self.evaluate(&EarlyDataRequest::new(method, b"/").with_has_early_data_header(is_early_data)), "Convenience shorthand evaluating a request method and combined early-data flag.";
-        #[inline(always)] const fn reject_all() -> Self =>
-            Self { allow_safe_methods: false, allow_idempotent_methods: false, allow_query_string: false, allow_authenticated: false }, "Unconditionally rejects all early-data requests with `425 Too Early`.";
+    #[inline(always)] const fn new() -> Self => Self { allow_safe_methods: true, allow_idempotent_methods: false, allow_query_string: true, allow_authenticated: true },
+                "Default RFC 8470 policy: allows safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`), rejects unsafe/non-safe methods (including `PUT`, `DELETE`, `POST`, `PATCH`) with `425 Too Early`.";
+    }
+    #[doc = "Strict replay-protection policy: allows only unauthenticated safe methods without query strings."]
+    #[inline(always)]
+    pub const fn strict() -> Self {
+        Self { allow_safe_methods: true, allow_idempotent_methods: false, allow_query_string: false, allow_authenticated: false }
+    }
+    crate::pub_getters! {
+    #[inline] fn evaluate_method(&self, method: &[u8], is_early_data: bool) -> EarlyDataDecision =>
+                self.evaluate(&EarlyDataRequest::new(method, b"/").with_has_early_data_header(is_early_data)), "Convenience shorthand evaluating a request method and combined early-data flag.";
+    }
+    #[doc = "Unconditionally rejects all early-data requests with `425 Too Early`."]
+    #[inline(always)]
+    pub const fn reject_all() -> Self {
+        Self { allow_safe_methods: false, allow_idempotent_methods: false, allow_query_string: false, allow_authenticated: false }
     }
     crate::const_setters! {
         /// Configures whether RFC 9110 safe methods are permitted in early data.

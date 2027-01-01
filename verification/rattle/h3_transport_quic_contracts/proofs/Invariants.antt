@@ -2,6 +2,15 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    h3t_rfc9002_loss_recovery_cwnd_pto_fsm_loop-given,
+    h3t_cid_rotation_path_migration_coalesce_fsm_loop-given,
+    h3t_qpack_uni_stream_and_pacing_burst_fsm_loop-given,
+    h3t_driver_gso_gro_batch_and_ecn_pacing_fsm_loop-given,
+    h3t_driver_webtransport_buffered_drain_and_origin_fsm_loop-given,
+    h3t_driver_push_promise_and_uni_stream_fsm_loop-given,
+    h3t_quinn_proto_transport_poll_and_gso_tx_fsm_loop-given,
+    h3t_tokio_quiche_transport_readable_writable_fsm_loop-given,
+    h3t_conn_close_app_transport_and_stream_reset_fsm_loop-given,
     h3t_quic_ack_frame_ecn_counts_fsm_loop-given,
     h3t_quic_varint_and_stream_offset_fsm_loop-given,
     h3t_quic_congestion_recovery_cwnd_fsm_loop-given,
@@ -531,3 +540,58 @@ h3t_quic_ack_frame_ecn_counts_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ect0_arr.now) × (now.i ≤ now.n) × (now.prev_ce ≤ now.max_ce_cap);
   loop-i-measure = λ now. length now.ect0_arr - now.i;
 }
+
+abbrev pub h3t_driver_gso_gro_batch_and_ecn_pacing_fsm_loop {𝓁} : h3t_driver_gso_gro_batch_and_ecn_pacing_fsm_loop-given {𝓁, _}
+h3t_driver_gso_gro_batch_and_ecn_pacing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.batch_bytes ≤ now.max_batch_bytes) × (now.batch_segs ≤ now.max_segs);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_driver_webtransport_buffered_drain_and_origin_fsm_loop {𝓁} : h3t_driver_webtransport_buffered_drain_and_origin_fsm_loop-given {𝓁, _}
+h3t_driver_webtransport_buffered_drain_and_origin_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.buffered_bytes ≤ now.max_buf_bytes) × (now.protos_seen ≤ now.max_protos);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_driver_push_promise_and_uni_stream_fsm_loop {𝓁} : h3t_driver_push_promise_and_uni_stream_fsm_loop-given {𝓁, _}
+h3t_driver_push_promise_and_uni_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active_pushes ≤ now.max_active_pushes) × (now.last_pid < now.max_push_id);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_quinn_proto_transport_poll_and_gso_tx_fsm_loop {𝓁} : h3t_quinn_proto_transport_poll_and_gso_tx_fsm_loop-given {𝓁, _}
+h3t_quinn_proto_transport_poll_and_gso_tx_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.tx_dgrams ≤ now.max_dgrams) × (now.drained_bytes ≤ now.max_drain_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_tokio_quiche_transport_readable_writable_fsm_loop {𝓁} : h3t_tokio_quiche_transport_readable_writable_fsm_loop-given {𝓁, _}
+h3t_tokio_quiche_transport_readable_writable_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.read_bytes ≤ now.max_read_bytes) × (now.flushed_pkts ≤ now.max_flush_pkts);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_conn_close_app_transport_and_stream_reset_fsm_loop {𝓁} : h3t_conn_close_app_transport_and_stream_reset_fsm_loop-given {𝓁, _}
+h3t_conn_close_app_transport_and_stream_reset_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.enc_level ≤ 3);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_rfc9002_loss_recovery_cwnd_pto_fsm_loop {𝓁} : h3t_rfc9002_loss_recovery_cwnd_pto_fsm_loop-given {𝓁, _}
+h3t_rfc9002_loss_recovery_cwnd_pto_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.events.now) × (now.i ≤ now.n) × (now.cwnd ≤ now.max_cwnd) × (now.pto_count ≤ now.max_pto);
+  loop-i-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub h3t_cid_rotation_path_migration_coalesce_fsm_loop {𝓁} : h3t_cid_rotation_path_migration_coalesce_fsm_loop-given {𝓁, _}
+h3t_cid_rotation_path_migration_coalesce_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active_cids ≤ now.active_cid_limit) × (now.peak_dgram_bytes ≤ now.max_mtu);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_qpack_uni_stream_and_pacing_burst_fsm_loop {𝓁} : h3t_qpack_uni_stream_and_pacing_burst_fsm_loop-given {𝓁, _}
+h3t_qpack_uni_stream_and_pacing_burst_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.qpack_pending_bytes ≤ now.max_qpack_pending) × (now.peak_burst ≤ now.max_burst);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+

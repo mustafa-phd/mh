@@ -99,12 +99,24 @@ impl<'a> UseAsDictionary<'a> {
     const RAW_MATCH: u8 = 1 << 0;
     const RAW_ID: u8 = 1 << 1;
     crate::pub_getters! {
-        #[inline(always)] const fn new(match_pattern: &'a [u8]) -> Self =>
-            Self { match_pattern, match_dest: None, id: None, dict_type: None, raw_wire_fields: 0 }, "Creates a new [`UseAsDictionary`] with the required `match` URL pattern and all optional fields unset.";
-        "Transactionally encodes this [`UseAsDictionary`] header into `out`." => sink encode(&self, out) -> Result<usize, CompressionDictError> = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
-        #[inline] const fn with_id(mut self, id: &'a [u8]) -> Self => { self.id = Some(id); self.raw_wire_fields &= !Self::RAW_ID; self }, "Sets the optional `id` member.";
-        #[inline(always)] const fn match_dest_iter(&self) -> MatchDestIter<'a> =>
-            MatchDestIter { inner: match self.match_dest { Some(list) => Some(list.iter()), None => None, }, }, "Returns a zero-copy iterator over the `match-dest` destination strings (empty if unset).";
+    #[inline(always)] const fn new(match_pattern: &'a [u8]) -> Self =>
+                Self { match_pattern, match_dest: None, id: None, dict_type: None, raw_wire_fields: 0 }, "Creates a new [`UseAsDictionary`] with the required `match` URL pattern and all optional fields unset.";
+    }
+    #[doc = "Transactionally encodes this [`UseAsDictionary`] header into `out`."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CompressionDictError> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+    }
+    #[doc = "Sets the optional `id` member."]
+    #[inline]
+    pub const fn with_id(mut self, id: &'a [u8]) -> Self {
+        self.id = Some(id);
+        self.raw_wire_fields &= !Self::RAW_ID;
+        self
+    }
+    crate::pub_getters! {
+    #[inline(always)] const fn match_dest_iter(&self) -> MatchDestIter<'a> =>
+                MatchDestIter { inner: match self.match_dest { Some(list) => Some(list.iter()), None => None, }, }, "Returns a zero-copy iterator over the `match-dest` destination strings (empty if unset).";
     }
     crate::const_setters! {
         /// Sets the optional `type` token member (e.g. `b"raw"`).
@@ -446,11 +458,24 @@ impl DictionaryMatchPolicy {
         wildcard_match_linear(pat_base, req_buf.as_slice()) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
     }
 }
-crate::priv_fns! {
-    #[inline] fn write_sfv_string(val: &[u8], raw_wire: bool, s: &mut dyn ByteSink) -> Result<(), CompressionDictError> =>
-        { let bare = if raw_wire { BareItem::RawString(val) } else { BareItem::String(val) }; sfv::write_bare_item(bare, s)?; Ok(()) };
-    #[inline] fn strip_fragment(uri: &[u8]) -> &[u8] => &uri[..crate::find_byte_from(uri, 0, b'#')];
-    #[inline] fn split_query(s: &[u8]) -> (&[u8], Option<&[u8]>) => { let q = crate::find_byte_from(s, 0, b'?'); if q < s.len() { (&s[..q], Some(&s[q + 1..])) } else { (s, None) } };
+#[inline]
+fn write_sfv_string(val: &[u8], raw_wire: bool, s: &mut dyn ByteSink) -> Result<(), CompressionDictError> {
+    let bare = if raw_wire { BareItem::RawString(val) } else { BareItem::String(val) };
+    sfv::write_bare_item(bare, s)?;
+    Ok(())
+}
+#[inline]
+fn strip_fragment(uri: &[u8]) -> &[u8] {
+    &uri[..crate::find_byte_from(uri, 0, b'#')]
+}
+#[inline]
+fn split_query(s: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let q = crate::find_byte_from(s, 0, b'?');
+    if q < s.len() {
+        (&s[..q], Some(&s[q + 1..]))
+    } else {
+        (s, None)
+    }
 }
 #[inline]
 fn split_authority_host_port(authority: &[u8]) -> (&[u8], &[u8], Option<&[u8]>) {

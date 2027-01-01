@@ -145,3 +145,28 @@ h1_via_proxy_chain_bounded_spec hops max_hops = leb hops max_hops
 
 abbrev pub h1_te_trailers_allow_bounded_spec : ℕ → ℕ → Bool
 h1_te_trailers_allow_bounded_spec accepted cap = leb accepted cap
+
+abbrev pub h1_proxy_status_param_wire_len_spec : ℕ → Bool
+h1_proxy_status_param_wire_len_spec wire_len = leb wire_len 1024
+
+abbrev pub h1_proxy_status_entries_bounded_spec : ℕ → ℕ → Bool
+h1_proxy_status_entries_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h1_forwarded_hops_bounded_spec : ℕ → ℕ → Bool
+h1_forwarded_hops_bounded_spec hops cap = leb hops cap
+
+abbrev pub h1_forwarded_exts_bounded_spec : ℕ → Bool
+h1_forwarded_exts_bounded_spec exts = leb exts 8
+
+abbrev pub h1_tracestate_members_bounded_spec : ℕ → Bool
+h1_tracestate_members_bounded_spec cnt = leb cnt 32
+
+abbrev pub h1_baggage_members_bounded_spec : ℕ → ℕ → Bool
+h1_baggage_members_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h1_server_timing_metrics_bounded_spec : ℕ → ℕ → Bool
+h1_server_timing_metrics_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub h1_server_timing_dur_valid_spec : ℕ → ℕ → Bool
+h1_server_timing_dur_valid_spec dur cap = leb dur cap
+

@@ -260,31 +260,12 @@ if ! grep -q '"qpack_req_secure_raw"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
     fail "h3bench.rs must export qpack_req_secure_raw, marb-h3-qpack-req-secure, marb-h3-frame-data-large, and all 5 varied H3 payloads"
 fi
 if ! python3 -B - "${SCRIPT_DIR}/../src/bin/h3bench.rs" <<'PY'
-import sys
+import re, sys
 
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    src = fh.read()
-
-marker = 'r.run("qpack_varied_encode_dyn"'
-pos = src.find(marker)
-if pos < 0:
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r'r\.run\(\s*"qpack_varied_encode_dyn"\s*,([\s\S]*?)(?=\br\.run\(|$)', src)
+if not m or not re.search(r'\bencode_field_section_for_stream\([\s\S]*?Some\(&mut enc_dyn_stream\)', m.group(1)):
     sys.exit(1)
-paren_start = src.find("(", pos)
-if paren_start < 0:
-    sys.exit(1)
-depth = 0
-end = paren_start
-for idx in range(paren_start, len(src)):
-    ch = src[idx]
-    if ch == "(":
-        depth += 1
-    elif ch == ")":
-        depth -= 1
-        if depth == 0:
-            end = idx + 1
-            break
-call_block = src[paren_start:end]
-sys.exit(0 if "Some(&mut enc_dyn_stream)" in call_block else 1)
 PY
 then
     fail "h3bench.rs must pass Some(&mut enc_dyn_stream) in qpack_varied_encode_dyn for dynamic QPACK parity"

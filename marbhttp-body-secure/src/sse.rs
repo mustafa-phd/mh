@@ -25,12 +25,10 @@ pub struct SecureSseConfig {
 }
 impl SecureSseConfig {
     #[doc = "Creates a new hardened configuration with conservative caps (`8` KiB line, `64` fields/event, `64` KiB event, `4` KiB comments, `16` MiB stream)."]
-    #[inline(always)]
     pub const fn new() -> Self {
         Self { inner: SseConfig::new().with_max_line_bytes(8192).with_max_fields_per_event(64).with_max_event_bytes(64 * 1024).with_max_comment_bytes(4096).with_max_stream_bytes(16 * 1024 * 1024) }
     }
     #[doc = "Sets the underlying [`SseConfig`] limits."]
-    #[inline(always)]
     pub const fn with_limits(mut self, limits: SseConfig) -> Self {
         (self.inner = limits, self).1
     }
@@ -44,7 +42,6 @@ impl SecureSseConfig {
 }
 marbhttp_header_secure::impl_default!(SecureSseConfig => Self::new());
 impl marbhttp_body::sse::SsePolicy for SecureSseConfig {
-    #[inline(always)]
     fn config(&self) -> SseConfig {
         self.inner
     }
@@ -65,22 +62,18 @@ pub struct SecureSseEncodePolicy {
 }
 impl SecureSseEncodePolicy {
     #[doc = "Creates a new stateful outbound SSE policy enforcing `config`."]
-    #[inline(always)]
     pub const fn new(config: SecureSseConfig) -> Self {
         Self { config, event_fields: 0, event_bytes: 0, comment_bytes: 0 }
     }
 }
 marbhttp_header_secure::impl_default!(SecureSseEncodePolicy => Self::new(SecureSseConfig::new()));
 impl marbhttp_body::sse::SseEncodePolicy for SecureSseEncodePolicy {
-    #[inline(always)]
     fn limits(&self) -> Option<SseConfig> {
         Some(self.config.inner)
     }
-    #[inline(always)]
     fn counters_mut(&mut self) -> Option<(&mut usize, &mut usize, &mut usize)> {
         Some((&mut self.event_fields, &mut self.event_bytes, &mut self.comment_bytes))
     }
-    #[inline(always)]
     fn reset(&mut self) {
         (self.event_fields, self.event_bytes, self.comment_bytes) = (0, 0, 0);
     }
@@ -91,18 +84,15 @@ impl marbhttp_body::sse::SseEncodePolicy for SecureSseEncodePolicy {
 pub struct SecureSseEncoder(SseEncoder<SecureSseEncodePolicy>);
 impl SecureSseEncoder {
     #[doc = "Creates a new hardened SSE encoder enforcing `config`."]
-    #[inline(always)]
     pub const fn new(config: SecureSseConfig) -> Self {
         Self(SseEncoder::with_policy(SecureSseEncodePolicy::new(config)))
     }
     #[doc = "Consumes this encoder and returns the underlying policy-parameterized [`SseEncoder`]."]
-    #[inline(always)]
     pub const fn into_inner(self) -> SseEncoder<SecureSseEncodePolicy> {
         self.0
     }
     #[cfg(feature = "std")]
     #[doc = "Wraps this encoder around `writer` as a streaming [`SecureSseWriter`]."]
-    #[inline(always)]
     pub const fn into_writer<W>(self, writer: W) -> SecureSseWriter<W> {
         SseWriter::new(writer, self)
     }

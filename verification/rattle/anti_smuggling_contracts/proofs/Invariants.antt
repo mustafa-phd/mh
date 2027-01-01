@@ -2,6 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.anti_smuggling_contracts.crate.given use
+    smug_rfc9112_cl_te_desync_matrix_fsm_loop-given,
+    smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop-given,
+    smug_proxy_hop_by_hop_and_h2_gateway_strip_fsm_loop-given,
+    smug_host_authority_and_abs_uri_reconcile_fsm_loop-given,
+    smug_chunk_ext_smuggling_and_hex_prefix_fsm_loop-given,
     smug_te_list_and_trailer_allowlist_fsm_loop-given,
     smug_allowlist_seed_and_desync_guard_fsm_loop-given,
     asm_h1_h2_gateway_smuggling_full_audit_loop-given,
@@ -151,3 +156,34 @@ smug_allowlist_seed_and_desync_guard_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.name_lens.now) × (now.i ≤ now.n) × (now.accepted ≤ now.max_custom) × (now.inline_cnt ≤ now.accepted);
   loop-i-measure = λ now. length now.name_lens - now.i;
 }
+
+abbrev pub smug_rfc9112_cl_te_desync_matrix_fsm_loop {𝓁} : smug_rfc9112_cl_te_desync_matrix_fsm_loop-given {𝓁, _}
+smug_rfc9112_cl_te_desync_matrix_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_headers) × (now.conflicts ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop {𝓁} : smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop-given {𝓁, _}
+smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.scanned ≤ now.max_bytes) × (now.folds ≡ 0) × (now.bad_eol ≡ 0);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub smug_proxy_hop_by_hop_and_h2_gateway_strip_fsm_loop {𝓁} : smug_proxy_hop_by_hop_and_h2_gateway_strip_fsm_loop-given {𝓁, _}
+smug_proxy_hop_by_hop_and_h2_gateway_strip_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.hdr_kinds.now) × (now.i ≤ now.n) × (now.stripped ≤ now.max_stripped) × (now.h2_bad ≡ 0);
+  loop-i-measure = λ now. length now.hdr_kinds - now.i;
+}
+
+abbrev pub smug_host_authority_and_abs_uri_reconcile_fsm_loop {𝓁} : smug_host_authority_and_abs_uri_reconcile_fsm_loop-given {𝓁, _}
+smug_host_authority_and_abs_uri_reconcile_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.mismatches ≡ 0) × (now.peak_line ≤ now.max_req_line);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_chunk_ext_smuggling_and_hex_prefix_fsm_loop {𝓁} : smug_chunk_ext_smuggling_and_hex_prefix_fsm_loop-given {𝓁, _}
+smug_chunk_ext_smuggling_and_hex_prefix_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.exts ≤ now.max_exts) × (now.bad_eol ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
