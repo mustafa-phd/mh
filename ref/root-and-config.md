@@ -1,6 +1,6 @@
 # Root Configuration, Workspace Manifest, Tooling & Hooks Reference
 
-Complete technical reference for all root-level configuration files, Cargo profiles, formatting rules, versioned Git hooks, lightweight GitHub workflow, and workspace crate dependency wiring in `mustafa-phd/mh` (`marbhttp`) at `origin/main` (`0eca076`, `130,072` library `src/` LOC across `96` files in `6` crates).
+Complete technical reference for all root-level configuration files, Cargo profiles, formatting rules, versioned Git hooks, lightweight GitHub workflow, and workspace crate dependency wiring in `mustafa-phd/mh` (`marbhttp`) at `origin/main` (`fba85d9`, `127,514` library `src/*.rs` LOC across `97` files in `6` crates).
 
 ---
 
@@ -23,18 +23,18 @@ mustafa-phd/mh/
 │   └── pre-push                      (115 lines)   # Comprehensive local CI (tests, conformance, httpbin_mh, bloat, fuzz, doc, no_std, SIMD, Miri, Kani)
 ├── .github/workflows/
 │   └── instant-merge.yml             (108 lines)   # Lightweight same-repo PR auto-merge workflow only (no heavy CI jobs)
-├── marbhttp-header-secure/                         # Core pure-safe, zero-dep HTTP/1.x security, HeaderMap & RFC codecs (44 modules, 39,373 LOC)
-├── marbhttp-header/                                # SIMD-accelerated HTTP/1.x parser + cache/media/range/cond/uri + 9 Kani proofs (8 modules, 16,585 LOC)
+├── marbhttp-header-secure/                         # Core pure-safe, zero-dep HTTP/1.x security, HeaderMap & RFC codecs (45 modules, 41,367 LOC)
+├── marbhttp-header/                                # SIMD-accelerated HTTP/1.x parser + cache/media/range/cond/uri + 19 Kani proofs (8 modules, 16,721 LOC)
 │   └── fuzz/                                       # Standalone cargo-fuzz crate (excluded from root workspace, own Cargo.lock, 5 targets)
-├── marbhttp-body/                                  # Pure-safe HTTP/1.1 body framing, codecs, transcoding, multipart/SSE/form/NDJSON (12 modules, 33,060 LOC)
-├── marbhttp-body-secure/                           # Fail-closed body wrappers, bomb/timeout guards, constant-time digest verify (6 modules, 2,883 LOC)
-├── marbhttp-h2/                                    # Pure-safe HTTP/2 + HPACK + h2c + WebTransport + Early-Data + IoSlice framing (15 files, 13,264 LOC)
-├── marbhttp-h3/                                    # Pure-safe HTTP/3 + QPACK + MASQUE + WebTransport + optional QUIC adapters (11 modules, 24,907 LOC)
-├── bench/                                          # publish = false benchmarks, httpbin_mh, conformance, stateful_fuzz, diff-fuzz & 65 Kani proofs
+├── marbhttp-body/                                  # Pure-safe HTTP/1.1 body framing, codecs, transcoding, multipart/SSE/form/NDJSON (12 modules, 30,554 LOC)
+├── marbhttp-body-secure/                           # Fail-closed body wrappers, bomb/timeout guards, constant-time digest verify (6 modules, 2,738 LOC)
+├── marbhttp-h2/                                    # Pure-safe HTTP/2 + HPACK + h2c + WebTransport + Early-Data + IoSlice framing (15 files, 13,219 LOC)
+├── marbhttp-h3/                                    # Pure-safe HTTP/3 + QPACK + MASQUE + WebTransport + optional QUIC adapters (11 modules, 22,915 LOC)
+├── bench/                                          # publish = false benchmarks, httpbin_mh, conformance, stateful_fuzz, diff-fuzz & 69 Kani harnesses
 ├── fuzz/                                           # Standalone root cargo-fuzz crate (excluded from root workspace, own Cargo.lock, 5 targets)
 ├── ref/                                            # Technical reference documentation suite + ref/standards/ compliance matrices
 ├── scripts/                                        # 7 local verification, compliance, Miri, fast-test, PMU & PGO/BOLT scripts
-└── verification/                                   # Decoupled Stage 1 AnTT (21 modules, 5,611 LOC) & Stage 2 Rattle Bazel (18 crates, 359 kernels)
+└── verification/                                   # Decoupled Stage 1 AnTT (21 modules, 5,723 LOC, 416 pub decls) & Stage 2 Rattle Bazel (18 crates, 711 #[total] kernels, 13,566 .rt LOC)
 ```
 
 ### Workspace Crate Dependency Graph
@@ -86,7 +86,7 @@ All 6 library crates share **`marbhttp-header-secure`** as the single zero-depen
 ### 2. Crate-Level Lints & Safety Attributes
 Each library crate enforces strict compile-time safety and documentation lints at its crate root (`src/lib.rs`) and `Cargo.toml`:
 - **Edition & MSRV**: `edition = "2024"`, `rust-version = "1.89"` (AVX-512 intrinsics in `marbhttp-header/src/simd.rs` stabilized in Rust 1.89).
-- **Memory safety**: `#![forbid(unsafe_code)]` on `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`, `marbhttp-h2`, and `marbhttp-h3`. `marbhttp-header` is the sole crate using `unsafe` (SIMD/uninit fast paths), guarded by `#![deny(unsafe_op_in_unsafe_fn)]`, Miri `-Zmiri-strict-provenance`, and 9 Kani proofs in `marbhttp-header/src/kani_proofs.rs`.
+- **Memory safety**: `#![forbid(unsafe_code)]` on `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`, `marbhttp-h2`, and `marbhttp-h3`. `marbhttp-header` is the sole crate using `unsafe` (SIMD/uninit fast paths, with `InitBuf` isolated into `simd.rs` in PR `#915`), guarded by `#![deny(unsafe_op_in_unsafe_fn)]`, Miri `-Zmiri-strict-provenance`, and `19` Kani proofs in `marbhttp-header/src/kani_proofs.rs`.
 - **Documentation**: `#![deny(missing_docs)]` across all 6 library crates; `RUSTDOCFLAGS="-D warnings"` enforced across 5 feature configurations in `.githooks/pre-push`.
 - **Kani `check-cfg`**: `bench/Cargo.toml` and `marbhttp-header/Cargo.toml` declare `[lints.rust] unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }` so `#[cfg(kani)]` harnesses compile warning-free under standard `cargo`.
 - **Zero forbidden attributes**: `scripts/verify_guardrails.sh` blocks `#[allow(...)]`, `#![allow(...)]`, `#[ignore]`, and `#[rustfmt::skip]` anywhere in `marbhttp-*` and `bench`.
@@ -115,5 +115,6 @@ Enable once per clone via `git config core.hooksPath .githooks`. See [`ref/scrip
 
 ## Part 3: Configuration & Hygiene Audit
 - **Consolidation win (PRs `#804`, `#840`)**: Shared compliance helpers live in `scripts/_compliance_common.sh` (sourced by both `.githooks/pre-commit` and `.githooks/pre-push`), and pre-commit delegates core checks into `scripts/verify_guardrails.sh --pre-commit --strict-provenance`, eliminating hook/script drift.
-- **Strict provenance default (PR `#804`)**: `STRICT_PROVENANCE=1` is the default in both `scripts/verify_guardrails.sh` and `scripts/miri_verify.sh`, capping audited legacy address-only casts at 11 in `#![forbid(unsafe_code)]` crates and 0 in `marbhttp-header/src/`.
+- **Strict provenance zero (PRs `#804`, `#905`–`#915`)**: `scripts/verify_guardrails.sh --strict-provenance-zero` passes with **0** raw pointer-to-integer casts across all `97` library `src/` files (`0` unapproved, `0` audited legacy).
+- **Shared test helper consolidation (PR `#916`)**: `32` shared helper modules under `marbhttp-*/tests/common/` deduplicate test mocks, fault-injecting readers/writers, sinks, clocks, and QUIC loopback fixtures across crates, and wave-numbered test files in `marbhttp-header-secure/tests/cases/` were consolidated into domain-aligned modules (`pool.rs`, `transcode.rs`, `hardening_perf_rfcs.rs`, `shared_primitives.rs`).
 - **Clean separation**: `fuzz/`, `marbhttp-header/fuzz/`, and `verification/` remain cleanly decoupled from the root 7-member Cargo workspace so `cargo metadata --locked` stays minimal and deterministic.

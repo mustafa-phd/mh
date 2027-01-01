@@ -65,9 +65,9 @@ no trailing whitespace before CRLF, no trailer handling).
   client/server roles, `1xx` informational responses, Extended CONNECT
   (RFC 8441), and `h2c` upgrade codec.
 - `marbhttp-h3`: zero external runtime dependencies by default (depends
-  only on `marbhttp-header-secure`; optional `tokio-quiche` feature for
-  `TokioQuicheTransport` and `quinn-proto` feature for
-  `QuinnProtoTransport`), `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`
+  only on `marbhttp-header-secure`; optional `quinn-proto`, `quinn-proto-ring`,
+  `quinn`, and `tokio-quiche` features for `QuinnProtoTransport`, async
+  `QuinnH3Connection`, and `TokioQuicheTransport`), `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`
   HTTP/3 (RFC 9114), QPACK (RFC 9204), Server Push, WebTransport /
   Capsules, client/server roles, `1xx` informational responses, Extended
   CONNECT (RFC 9220), QUIC packet/lifecycle (RFC 9000/9001), and
@@ -204,7 +204,7 @@ tests are consolidated via `tests/integration.rs` across `tests/cases/suite.rs`,
 `tests/cases/content_and_preconditions.rs`, `tests/cases/fused_secure_and_errors_parity.rs`,
 `tests/cases/hot_path_opt_tests.rs`, `tests/cases/parsers_uri_resume.rs`,
 `tests/cases/perf_security_opt.rs`, `tests/cases/simd_cliffs_regression.rs`, and
-`tests/cases/simd_parity.rs` (plus 9 bounded Kani harnesses in `src/kani_proofs.rs`;
+`tests/cases/simd_parity.rs` (plus 19 bounded Kani harnesses in `src/kani_proofs.rs`;
 run `cargo test --release -p marbhttp-header` and `cargo test --doc -p marbhttp-header`). Span API correctness is covered by
 differential tests (tight == scalar on method/path/headers,
 truncations, empty names at <64/=64/>64 bytes, CONNECT/Host/

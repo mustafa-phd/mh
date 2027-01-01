@@ -150,7 +150,10 @@ cargo test --features quinn-proto-ring -p marbhttp-h3
 cargo test --features quinn -p marbhttp-h3
 cargo test --features tokio-quiche -p marbhttp-h3
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-h3
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-h3 --features std,quinn-proto,quinn-proto-ring,quinn
 RUSTFLAGS="-C target-cpu=native" cargo test --release -p marbhttp-h3
+# Live QUIC+TLS 1.3 HTTP/3 loopback & server harness (via bench --features h3-quic):
+cargo run --release -p bench --features h3-quic --bin proto_harness -- --self-test
 ```
 
 ## License

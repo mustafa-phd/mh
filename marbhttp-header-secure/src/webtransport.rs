@@ -1,6 +1,17 @@
 //! Shared `#![no_std]` WebTransport Extended `CONNECT` constants, RFC 9651 subprotocol negotiation
 //! (`WT-Available-Protocols`, `WT-Protocol`), and RFC 6454 `Origin` validation helpers shared by
 //! `marbhttp-h2` and `marbhttp-h3`.
+//!
+//! ```
+//! use marbhttp_header_secure::webtransport::{check_same_origin, encode_wt_available_protocols, negotiate_wt_protocol};
+//! use marbhttp_header_secure::SliceSink;
+//!
+//! let mut buf = [0u8; 64];
+//! let mut sink = SliceSink::new(&mut buf);
+//! let n = encode_wt_available_protocols(&[b"chat.v2", b"chat.v1"], &mut sink).unwrap();
+//! assert_eq!(negotiate_wt_protocol(&buf[..n], &[b"chat.v1"]).unwrap(), Some(b"chat.v1".as_slice()));
+//! assert!(check_same_origin(b"https://wt.example.com", b"https", b"wt.example.com:443"));
+//! ```
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
