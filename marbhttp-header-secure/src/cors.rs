@@ -1125,8 +1125,8 @@ impl CorsDecision<'_> {
             headers.insert_known_prevalidated_no_compact(KnownHeader::AccessControlAllowCredentials, b"true", true)?;
         }
         if !self.allow_methods.is_empty() {
-            static STD: [CorsMethod<'static>; 9] =
-                [CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch];
+            static STD: crate::Aligned64<[CorsMethod<'static>; 9]> =
+                crate::Aligned64([CorsMethod::Get, CorsMethod::Head, CorsMethod::Post, CorsMethod::Put, CorsMethod::Delete, CorsMethod::Connect, CorsMethod::Options, CorsMethod::Trace, CorsMethod::Patch]);
             let mut mstack = [0u8; 64];
             let mut sink = crate::SliceSink::new(&mut mstack);
             for m in STD.iter().copied().filter(|&m| self.allow_methods.contains(m)) {

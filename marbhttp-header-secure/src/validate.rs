@@ -1367,7 +1367,7 @@ const FORBIDDEN_BUF_LEN: usize = {
     }
     len
 };
-#[repr(align(64))]
+#[repr(C, align(64))]
 struct PackedForbiddenTrailers {
     buf: [u8; FORBIDDEN_BUF_LEN],
     offsets: [u16; FORBIDDEN_COUNT + 1],

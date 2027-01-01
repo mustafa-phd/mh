@@ -526,7 +526,7 @@ pub fn eq_bytes_gt32(a: &[u8], b: &[u8]) -> bool {
 }
 #[doc = "SWAR-accelerated byte-slice difference accumulator for equal-length slices (returns `0` iff equal)."]
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn eq_diff_eqlen<const LONG_INLINE: bool>(a: &[u8], b: &[u8]) -> u64 {
     let n = a.len();
     if n >= 8 {
@@ -875,23 +875,6 @@ pub mod capsule {
     #[doc = "Encodes an RFC 9297 §3.2 capsule header plus optional `prefix` and `payload` slices atomically into any [`ByteSink`]."]
     #[inline]
     pub fn encode_raw_capsule_parts<S: ByteSink + ?Sized>(capsule_type: u64, prefix: &[u8], payload: &[u8], out: &mut S) -> Result<usize, CapsuleCodecError> {
-        if capsule_type <= 63 && prefix.is_empty() && payload.len() <= 62 {
-            let total = 2 + payload.len();
-            let fill = |dst: &mut [u8]| {
-                (dst[0], dst[1]) = (capsule_type as u8, payload.len() as u8);
-                dst[2..total].copy_from_slice(payload);
-            };
-            if !out.claim_is_zero_fill()
-                && let Some(dst) = out.try_claim_slice(total)
-            {
-                fill(dst);
-                return Ok(total);
-            }
-            let mut buf = [0u8; 64];
-            fill(&mut buf);
-            out.try_extend_from_slice(&buf[..total])?;
-            return Ok(total);
-        }
         encode_raw_capsule_parts_dyn(capsule_type, prefix, payload, &mut crate::sink::DynSinkRef(out))
     }
     #[doc = "Bounded streaming RFC 9297 §3.2 HTTP Capsule reassembler shared by HTTP/2 and HTTP/3."]

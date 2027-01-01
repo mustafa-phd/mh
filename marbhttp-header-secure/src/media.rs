@@ -197,9 +197,8 @@ fn coding_name(idx: usize) -> &'static [u8] {
     &CODING_TABLE.bytes[CODING_TABLE.offs[idx] as usize..CODING_TABLE.offs[idx + 1] as usize]
 }
 impl AcceptEncoding {
-    #[doc = "Encodes this `Accept-Encoding` header value into `out` without allocation."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+    #[inline(never)]
+    fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
         let mut mask = (self.accepted | self.rejected) & 0x3F;
         if mask == 0 {
             return Ok(0);
@@ -228,6 +227,11 @@ impl AcceptEncoding {
             }
             Ok(())
         })
+    }
+    #[doc = "Encodes this `Accept-Encoding` header value into `out` without allocation."]
+    #[inline]
+    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
+        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 crate::impl_typed_header!(AcceptEncoding, MediaError, AcceptEncoding, |v| Self::parse(v), |self, out| self.encode(out));
@@ -1050,13 +1054,12 @@ const fn is_dominated(sc: (u16, u16), rsp: u16, rq: u16) -> bool {
     sc.0 > rsp || (sc.0 == rsp && (sc.1 == u16::MAX || (rq != 0 && sc.1 >= rq)))
 }
 #[inline(always)]
-fn parse_chunk<'b, const CAP: usize, P: Copy>(chunk: &[&'b [u8]], parse: &mut impl FnMut(&'b [u8]) -> Option<P>, parsed: &mut [P; CAP], orig: &mut [u8; CAP], scores: &mut [(u16, u16); CAP]) -> usize {
+fn parse_chunk<'b, const CAP: usize, P: Copy>(chunk: &[&'b [u8]], parse: &mut impl FnMut(&'b [u8]) -> Option<P>, parsed: &mut [P; CAP], orig: &mut [u8; CAP]) -> usize {
     let mut n = 0usize;
     for (i, &c) in chunk.iter().enumerate() {
         if let Some(p) = parse(c) {
             parsed[n] = p;
             orig[n] = i as u8;
-            scores[n] = (0, 0);
             n += 1;
         }
     }
@@ -1073,6 +1076,15 @@ fn pick_best_from<'b>(scores: &[(u16, u16)], mut raw_at: impl FnMut(usize) -> &'
 }
 trait BucketIndex {
     fn for_each_cand(&self, hash: impl FnOnce(u64) -> usize, scores: &mut [(u16, u16)], f: impl FnMut(usize, &mut (u16, u16)));
+}
+struct LinearBuckets;
+impl BucketIndex for LinearBuckets {
+    #[inline(always)]
+    fn for_each_cand(&self, _hash: impl FnOnce(u64) -> usize, scores: &mut [(u16, u16)], mut f: impl FnMut(usize, &mut (u16, u16))) {
+        for (i, sc) in scores.iter_mut().enumerate() {
+            f(i, sc);
+        }
+    }
 }
 struct CandBuckets<const N: usize = 32> {
     head: [u8; N],
@@ -1119,8 +1131,8 @@ impl<const N: usize> BucketIndex for CandBuckets<N> {
 }
 #[cfg(feature = "alloc")]
 struct LargeCandBuckets {
-    head: alloc::vec::Vec<usize>,
-    next: alloc::vec::Vec<usize>,
+    table: alloc::vec::Vec<u32>,
+    next_off: usize,
     mask: usize,
     seed: u64,
 }
@@ -1130,24 +1142,23 @@ impl LargeCandBuckets {
         let seed = crate::_swar::next_intmap_seed();
         let tab_len = len.next_power_of_two().max(64);
         let mask = tab_len - 1;
-        let mut head = alloc::vec![usize::MAX; tab_len];
-        let mut next = alloc::vec![usize::MAX; len];
-        for (i, next_slot) in next.iter_mut().enumerate() {
+        let mut table = alloc::vec![u32::MAX; tab_len + len];
+        for i in 0..len {
             let slot = hash(i, seed) & mask;
-            *next_slot = head[slot];
-            head[slot] = i;
+            table[tab_len + i] = table[slot];
+            table[slot] = i as u32;
         }
-        Self { head, next, mask, seed }
+        Self { table, next_off: tab_len, mask, seed }
     }
 }
 #[cfg(feature = "alloc")]
 impl BucketIndex for LargeCandBuckets {
     #[inline(always)]
     fn for_each_cand(&self, hash: impl FnOnce(u64) -> usize, scores: &mut [(u16, u16)], mut f: impl FnMut(usize, &mut (u16, u16))) {
-        let mut cur = self.head[hash(self.seed) & self.mask];
-        while cur != usize::MAX {
-            let i = cur;
-            cur = self.next[i];
+        let mut cur = self.table[hash(self.seed) & self.mask];
+        while cur != u32::MAX {
+            let i = cur as usize;
+            cur = self.table[self.next_off + i];
             f(i, &mut scores[i]);
         }
     }
@@ -1293,6 +1304,8 @@ trait NegotiateOps<'b, 'r> {
     fn parse_cand(raw: &'b [u8]) -> Option<Self::Cand>;
     fn hash_cand(cand: &Self::Cand, seed: u64) -> usize;
     fn score_range<B: BucketIndex>(r: &Self::Range, cands: &[Self::Cand], buckets: &B, scores: &mut [(u16, u16)]);
+    #[cfg(feature = "alloc")]
+    fn score_range_pairs<B: BucketIndex>(r: &Self::Range, cands: &[(Self::Cand, u32)], buckets: &B, scores: &mut [(u16, u16)]);
 }
 struct MediaNegOps;
 impl<'b, 'r> NegotiateOps<'b, 'r> for MediaNegOps {
@@ -1310,6 +1323,11 @@ impl<'b, 'r> NegotiateOps<'b, 'r> for MediaNegOps {
     #[inline(always)]
     fn score_range<B: BucketIndex>(r: &Self::Range, cands: &[Self::Cand], buckets: &B, scores: &mut [(u16, u16)]) {
         score_media_range(r, cands, buckets, scores);
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    fn score_range_pairs<B: BucketIndex>(r: &Self::Range, cands: &[(Self::Cand, u32)], buckets: &B, scores: &mut [(u16, u16)]) {
+        score_media_dispatch(r, buckets, scores, |i| (cands[i].0.ty, cands[i].0.subtype, cands[i].0.params));
     }
 }
 struct LangNegOps;
@@ -1329,18 +1347,29 @@ impl<'b, 'r> NegotiateOps<'b, 'r> for LangNegOps {
     fn score_range<B: BucketIndex>(r: &Self::Range, cands: &[Self::Cand], buckets: &B, scores: &mut [(u16, u16)]) {
         score_lang_range(r, cands, buckets, scores);
     }
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    fn score_range_pairs<B: BucketIndex>(r: &Self::Range, cands: &[(Self::Cand, u32)], buckets: &B, scores: &mut [(u16, u16)]) {
+        score_lang_core(r, buckets, scores, |i| cands[i].0);
+    }
 }
 #[inline]
 fn negotiate_chunk_into<'b, 'r, const CAP: usize, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range>>(offered: &[&'b [u8]], ranges_iter: I, best: &mut Option<&'b [u8]>, bsc: &mut (u16, u16)) {
     let (mut parsed, mut orig, mut scores) = ([O::EMPTY_CAND; CAP], [0u8; CAP], [(0u16, 0u16); CAP]);
-    let n = parse_chunk::<CAP, O::Cand>(offered, &mut O::parse_cand, &mut parsed, &mut orig, &mut scores);
+    let n = parse_chunk::<CAP, O::Cand>(offered, &mut O::parse_cand, &mut parsed, &mut orig);
     if n == 0 {
         return;
     }
     let (ps, os, ss) = (&parsed[..n], &orig[..n], &mut scores[..n]);
-    let idx = if ps.len() <= 8 { CandBuckets::<CAP>::empty() } else { CandBuckets::<CAP>::build_n(ps.len(), |i, seed| O::hash_cand(&ps[i], seed)) };
-    for item in ranges_iter {
-        O::score_range(&item, ps, &idx, ss);
+    if CAP <= 8 || ps.len() <= 8 {
+        for item in ranges_iter {
+            O::score_range(&item, ps, &LinearBuckets, ss);
+        }
+    } else {
+        let idx = CandBuckets::<CAP>::build_n(ps.len(), |i, seed| O::hash_cand(&ps[i], seed));
+        for item in ranges_iter {
+            O::score_range(&item, ps, &idx, ss);
+        }
     }
     pick_best_from(ss, |i| offered[os[i] as usize], best, bsc);
 }
@@ -1362,23 +1391,21 @@ fn negotiate_core_large<'b, 'r, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::R
     #[cfg(feature = "alloc")]
     {
         let mut parsed = alloc::vec::Vec::with_capacity(offered.len());
-        let mut orig = alloc::vec::Vec::with_capacity(offered.len());
         for (i, &c) in offered.iter().enumerate() {
             if let Some(p) = O::parse_cand(c) {
-                parsed.push(p);
-                orig.push(i);
+                parsed.push((p, i as u32));
             }
         }
         if parsed.is_empty() {
             return None;
         }
+        let idx = LargeCandBuckets::build_n(parsed.len(), |i, seed| O::hash_cand(&parsed[i].0, seed));
         let mut scores = alloc::vec![(0u16, 0u16); parsed.len()];
-        let idx = LargeCandBuckets::build_n(parsed.len(), |i, seed| O::hash_cand(&parsed[i], seed));
-        for item in ranges_iter {
-            O::score_range(&item, &parsed, &idx, &mut scores);
-        }
         let (mut best, mut bsc) = (None, (0u16, 0u16));
-        pick_best_from(&scores, |i| offered[orig[i]], &mut best, &mut bsc);
+        for item in ranges_iter {
+            O::score_range_pairs(&item, &parsed, &idx, &mut scores);
+        }
+        pick_best_from(&scores, |i| offered[parsed[i].1 as usize], &mut best, &mut bsc);
         best
     }
     #[cfg(not(feature = "alloc"))]
@@ -1394,10 +1421,12 @@ fn negotiate_core_large<'b, 'r, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::R
 fn negotiate_core<'b, 'r, O: NegotiateOps<'b, 'r>, I: Iterator<Item = O::Range> + Clone>(offered: &[&'b [u8]], ranges_iter: I) -> Option<&'b [u8]> {
     if offered.is_empty() {
         None
-    } else if offered.len() > 16 {
-        negotiate_core_large::<O, I>(offered, ranges_iter)
-    } else {
+    } else if offered.len() <= 8 {
+        negotiate_single_chunk::<8, O, I>(offered, ranges_iter)
+    } else if offered.len() <= 16 {
         negotiate_single_chunk::<16, O, I>(offered, ranges_iter)
+    } else {
+        negotiate_core_large::<O, I>(offered, ranges_iter)
     }
 }
 #[derive(Copy, Clone)]
@@ -1406,7 +1435,7 @@ struct MediaScore {
     rq: u16,
     new_q: u16,
 }
-#[inline(always)]
+#[inline]
 fn score_media_core<'a, B: BucketIndex>(mr: &MediaRange<'_>, buckets: &B, scores: &mut [(u16, u16)], ms: MediaScore, get: impl Fn(usize) -> (&'a [u8], &'a [u8], &'a [u8]), mut match_params: impl FnMut(&[u8]) -> bool) {
     match mr.specificity >> 8 {
         0 => {

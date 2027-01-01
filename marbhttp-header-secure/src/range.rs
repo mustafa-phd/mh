@@ -341,7 +341,8 @@ fn parse_prefix(input: &[u8]) -> Result<usize, RangeError> {
     ensure!(i < input.len(), RangeError::Empty);
     Ok(i)
 }
-#[inline]
+#[cold]
+#[inline(never)]
 fn parse_one_at(b: &[u8], mut i: usize) -> Result<(ByteRangeSpec, Option<usize>), RangeError> {
     let len = b.len();
     ensure!(i < len, RangeError::InvalidSyntax);
@@ -524,6 +525,14 @@ pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError>
         if start < input.len() {
             return Ok(ByteRangeIter { rest: &input[start..], done: false });
         }
+    } else if input.first().is_some_and(|&b| matches!(b, b' ' | b'\t')) {
+        let s = &input[crate::_swar::skip_ows(input, 0)..];
+        if _has_bytes_eq_fast(s) {
+            let start = skip_ows_fast(s, 6);
+            if start < s.len() {
+                return Ok(ByteRangeIter { rest: &s[start..], done: false });
+            }
+        }
     }
     Ok(ByteRangeIter { rest: &input[parse_prefix(input)?..], done: false })
 }
@@ -571,6 +580,14 @@ pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result
             Some(n) => Ok(n),
             None => _parse_byte_ranges_slow(input, 0, 0, out),
         };
+    } else if input.first().is_some_and(|&b| matches!(b, b' ' | b'\t')) {
+        let s = &input[crate::_swar::skip_ows(input, 0)..];
+        if _has_bytes_eq_fast(s) {
+            return match parse_byte_ranges_short(s, out) {
+                Some(n) => Ok(n),
+                None => _parse_byte_ranges_slow(input, 0, 0, out),
+            };
+        }
     }
     _parse_byte_ranges_slow(input, 0, 0, out)
 }

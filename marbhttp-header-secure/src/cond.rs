@@ -455,6 +455,14 @@ macro_rules! cc_flag_fns {
     };
 }
 impl CacheControl {
+    #[inline(always)]
+    pub(crate) const fn raw_flags(self) -> u16 {
+        self.flags
+    }
+    #[inline(always)]
+    pub(crate) const fn from_raw(flags: u16, max_age: Option<u32>, s_maxage: Option<u32>, max_stale: Option<u32>, min_fresh: Option<u32>, stale_while_revalidate: Option<u32>, stale_if_error: Option<u32>) -> Self {
+        Self { flags, max_age, s_maxage, max_stale, min_fresh, stale_while_revalidate, stale_if_error }
+    }
     /// Parses an RFC 9111 §5.2 `Cache-Control` header value.
     #[inline]
     pub fn parse(input: &[u8]) -> Result<Self, CondError> {

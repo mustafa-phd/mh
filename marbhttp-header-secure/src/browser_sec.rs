@@ -660,9 +660,8 @@ impl<'a> HardenedResponseHeaders<'a> {
             Ok(())
         });
     }
-    /// Transactionally writes all configured headers as HTTP/1.x `name: value\r\n` lines into `out` without heap allocation.
-    #[inline]
-    pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+    #[inline(never)]
+    fn write_http1_headers_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
         let mut csd_buf = [0u8; 80];
         let csd_len = self.format_csd(&mut csd_buf);
         let csd = &csd_buf[..csd_len];
@@ -687,7 +686,12 @@ impl<'a> HardenedResponseHeaders<'a> {
             return Ok(total);
         }
         out.reserve(total);
-        crate::sink::stage_atomic::<512, SinkOverflow>(&mut crate::sink::DynSinkRef(out), 0, |st| self.visit_headers_with_csd(csd, |name, val| st.push_hdr(name, val, name.len() + val.len() + 4)))
+        crate::sink::stage_atomic::<512, SinkOverflow>(out, 0, |st| self.visit_headers_with_csd(csd, |name, val| st.push_hdr(name, val, name.len() + val.len() + 4)))
+    }
+    /// Transactionally writes all configured headers as HTTP/1.x `name: value\r\n` lines into `out` without heap allocation.
+    #[inline]
+    pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
+        self.write_http1_headers_dyn(&mut crate::sink::DynSinkRef(out))
     }
     /// Inserts or replaces all configured security headers into `headers` using [`crate::HeaderMap::insert`].
     #[cfg(feature = "alloc")]
