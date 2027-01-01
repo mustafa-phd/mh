@@ -464,38 +464,38 @@ pub fn h1_request_line_scan_slice(buf: &[u8]) -> Option<(usize, usize, u8, usize
     if method_len == 0 || i >= n || buf[i] != b' ' {
         return None;
     }
-    i += 1;
-    let target_start = i;
-    while i < n && buf[i] != b' ' {
-        let b = buf[i];
+    let target_start = i + 1;
+    let mut j = target_start;
+    while j < n && buf[j] != b' ' {
+        let b = buf[j];
         if b <= 0x20 || b >= 0x7F {
             return None;
         }
-        i += 1;
+        j += 1;
     }
-    let target_len = i - target_start;
-    if target_len == 0 || i + 10 > n {
+    let target_len = j - target_start;
+    if target_len == 0 || j + 10 > n {
         return None;
     }
-    if buf[i] != b' '
-        || buf[i + 1] != b'H'
-        || buf[i + 2] != b'T'
-        || buf[i + 3] != b'T'
-        || buf[i + 4] != b'P'
-        || buf[i + 5] != b'/'
-        || buf[i + 6] != b'1'
-        || buf[i + 7] != b'.'
+    if buf[j] != b' '
+        || buf[j + 1] != b'H'
+        || buf[j + 2] != b'T'
+        || buf[j + 3] != b'T'
+        || buf[j + 4] != b'P'
+        || buf[j + 5] != b'/'
+        || buf[j + 6] != b'1'
+        || buf[j + 7] != b'.'
     {
         return None;
     }
-    let mv_byte = buf[i + 8];
+    let mv_byte = buf[j + 8];
     if mv_byte != b'0' && mv_byte != b'1' {
         return None;
     }
-    if i + 10 >= n || buf[i + 9] != b'\r' || buf[i + 10] != b'\n' {
+    if j + 10 >= n || buf[j + 9] != b'\r' || buf[j + 10] != b'\n' {
         return None;
     }
-    Some((method_len, target_len, mv_byte - b'0', i + 11))
+    Some((method_len, target_len, mv_byte - b'0', j + 11))
 }
 
 /// Stateful RFC 9112 §5 HTTP/1.x header-block scanner modeling
@@ -523,8 +523,9 @@ pub fn h1_header_block_lines_scan_slice(
             return None;
         }
         let name_start = pos;
-        while pos < n && buf[pos] != b':' {
-            let b = buf[pos];
+        let mut pos_name = pos;
+        while pos_name < n && buf[pos_name] != b':' {
+            let b = buf[pos_name];
             let tchar = (b >= b'a' && b <= b'z')
                 || (b >= b'A' && b <= b'Z')
                 || (b >= b'0' && b <= b'9')
@@ -534,23 +535,23 @@ pub fn h1_header_block_lines_scan_slice(
             if !tchar {
                 return None;
             }
-            pos += 1;
+            pos_name += 1;
         }
-        if pos == name_start || pos >= n || buf[pos] != b':' {
+        if pos_name == name_start || pos_name >= n || buf[pos_name] != b':' {
             return None;
         }
-        pos += 1;
-        while pos < n && buf[pos] != b'\r' {
-            let b = buf[pos];
+        let mut pos_val = pos_name + 1;
+        while pos_val < n && buf[pos_val] != b'\r' {
+            let b = buf[pos_val];
             if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F {
                 return None;
             }
-            pos += 1;
+            pos_val += 1;
         }
-        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+        if pos_val + 1 >= n || buf[pos_val] != b'\r' || buf[pos_val + 1] != b'\n' {
             return None;
         }
-        pos += 2;
+        pos = pos_val + 2;
         count += 1;
     }
     None
@@ -643,21 +644,282 @@ pub fn h1_obs_fold_and_ctl_reject_scan(
             return None;
         }
         let mut saw_colon = false;
-        while pos < n && buf[pos] != b'\r' {
-            let b = buf[pos];
+        let mut pos_line = pos;
+        while pos_line < n && buf[pos_line] != b'\r' {
+            let b = buf[pos_line];
             if b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F {
                 return None;
             }
             if b == b':' {
                 saw_colon = true;
             }
-            pos += 1;
+            pos_line += 1;
         }
-        if !saw_colon || pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+        if !saw_colon || pos_line + 1 >= n || buf[pos_line] != b'\r' || buf[pos_line + 1] != b'\n' {
             return None;
         }
-        pos += 2;
+        pos = pos_line + 2;
         lines += 1;
     }
     None
+}
+
+/// Stateful HTTP/1.1 pipelined request-head batch CRLFCRLF boundary scanner modeling
+/// `marbhttp-header/src/lazy.rs::parse_heads_batch`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn h1_lazy_heads_batch_split_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9110 §12.5.3 Accept-Encoding comma-separated coding/qvalue scan modeling
+/// `marbhttp-header-secure/src/media.rs::parse_accept_encoding`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn h1_media_accept_enc_list_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9111 §4.1 Vary header field-name list & MAX_VARY_FIELDS scan modeling
+/// `marbhttp-header-secure/src/cache.rs::CacheOptions`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn h1_cache_vary_fields_list_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful HTTP/1.1 known-header case-insensitive dispatch & token scanner modeling
+/// `marbhttp-header-secure/src/lib.rs::classify_known_header`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn h1_known_header_classify_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 58u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
 }

@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    List, [], cond, drop, eqb, ℕ, ◌&&◌, ◌∷◌
+    List, [], bit_xor, cond, drop, eqb, leb, ℕ, ◌&&◌, ◌∷◌
 
 abbrev pub find_dash_dash_go : ℕ → List ℕ → ℕ
 find_dash_dash_go idx [] = idx
@@ -10,3 +10,12 @@ find_dash_dash_go idx (a ∷ b ∷ rest) =
 
 abbrev pub find_dash_dash_spec : List ℕ → ℕ → ℕ
 find_dash_dash_spec xs start = find_dash_dash_go start (drop start xs)
+
+abbrev pub zstd_block_type_valid : ℕ → ℕ
+zstd_block_type_valid btype = cond (eqb btype 3) 0 1
+
+abbrev pub deflate_nlen_complement_ok : ℕ → ℕ → ℕ
+deflate_nlen_complement_ok len nlen = cond (eqb (bit_xor len nlen) 65535) 1 0
+
+abbrev pub brotli_transform_id_valid : ℕ → ℕ
+brotli_transform_id_valid tid = cond (leb tid 120) 1 0

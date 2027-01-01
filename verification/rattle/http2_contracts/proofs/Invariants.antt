@@ -10,7 +10,10 @@ from Rattle.http2_contracts.crate.given use
     scan_h2_frames_batch_count-given,
     h2_goaway_and_rst_stream_trace-given,
     h2_priority_and_padding_frame_scan-given,
-    h2_stream_id_monotonic_state_loop-given
+    h2_stream_id_monotonic_state_loop-given,
+    h2_raw_frame_header_batch_walk-given,
+    h2_settings_id_val_12_validate-given,
+    h2_client_preface_verify_scan-given
 from Rattle.http2_contracts.specs use apply_window_updates_spec
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
 
@@ -104,4 +107,49 @@ h2_goaway_and_rst_stream_trace = record {
     × (now.opened + now.rsts ≤ now.i)
     × (now.goaway_last ≤ 2147483647);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_raw_frame_header_batch_walk {𝓁} : h2_raw_frame_header_batch_walk-given {𝓁, _}
+h2_raw_frame_header_batch_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h2_settings_id_val_12_validate {𝓁} : h2_settings_id_val_12_validate-given {𝓁, _}
+h2_settings_id_val_12_validate = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h2_client_preface_verify_scan {𝓁} : h2_client_preface_verify_scan-given {𝓁, _}
+h2_client_preface_verify_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }

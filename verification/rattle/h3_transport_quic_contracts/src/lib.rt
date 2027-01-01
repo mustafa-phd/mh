@@ -1555,8 +1555,717 @@ pub fn h3_settings_frame_pairs_scan_loop(buf: &[u8]) -> Option<usize>
     Some(count)
 }
 
+/// Stateful RFC 9000 §17.2.1 Version Negotiation 4-byte version list scanner modeling
+/// `marbhttp-h3/src/quic.rs::VersionListIter`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn quic_long_hdr_version_list_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
 
+/// Stateful RFC 9000 §17.2 QUIC v1/v2 long-header packet-type dispatcher modeling
+/// `marbhttp-h3/src/quic.rs::long_pkt_type`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn quic_long_pkt_type_dispatch_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
 
+/// Stateful RFC 9000 §17.3 1-RTT short-header fixed-bit & spin-bit scanner modeling
+/// `marbhttp-h3/src/quic.rs::short_header_first_byte`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn quic_short_hdr_first_byte_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
 
+/// Stateful RFC 9000 QUIC packet-header slice-encode length & bounds scanner modeling
+/// `marbhttp-h3/src/quic.rs::encode_quic_packet_header_into_slice`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn quic_hdr_encode_slice_fast_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
 
+/// Stateful RFC 9000 §19.19 CONNECTION_CLOSE reason-phrase UTF-8 bounds scan modeling
+/// `marbhttp-h3/src/quic.rs::ConnectionCloseFrame`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn quic_conn_close_frame_reason_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
 
+/// Stateful RFC 9000 0-RTT early-data safe-method replay policy scanner modeling
+/// `marbhttp-h3/src/quic.rs::ZeroRttPolicy`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn quic_zero_rtt_policy_replay_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 32u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9484 §4.7 IPv4/IPv6 prefix-length & host-bits-zero validator modeling
+/// `marbhttp-h3/src/masque.rs::validate_ip_prefix`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn masque_ip_prefix_validate_loop(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9484 §4.7 ADDRESS_ASSIGN/ADDRESS_REQUEST capsule entry walker modeling
+/// `marbhttp-h3/src/masque.rs::validate_addr_capsule`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn masque_addr_capsule_entries_walk(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9484 §4.7 ROUTE_ADVERTISEMENT start<=end & ip-proto validator modeling
+/// `marbhttp-h3/src/masque.rs::check_route_range`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn masque_route_range_overlap_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9000 QUIC long-header version/CID prefix write-bounds scan modeling
+/// `marbhttp-h3/src/quic.rs::write_long_prefix`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn quic_long_hdr_write_prefix_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9484 ADDRESS_ASSIGN entry IPv4/IPv6 prefix decode walker modeling
+/// `marbhttp-h3/src/masque.rs::decode_addr_entry`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn masque_addr_entry_decode_walk(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 44u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 4096 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}

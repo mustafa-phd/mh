@@ -5,7 +5,7 @@ from Prim.Native.Nat use suc
 from Rattle.chunked_body_contracts.crate.needs use
     parse_chunk_size_slice-returns-clause-exact-goal
 from Rattle.chunked_body_contracts.specs use hex_nibble_spec, parse_chunk_hex_go
-from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some
 from RattleGenerated.Prelude use List, None, Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.Bits use bit_laws, digit_laws
@@ -39,7 +39,7 @@ pub parse_chunk_hex_done :
 parse_chunk_hex_done xs i acc cap hge = grind (lengths, hge)
 
 pub ruleset default_tactic = (
-    auto, with_elements, with_lists, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
+    auto, with_elements, with_lists, with_powers, bit_laws, digit_laws, elements, lengths, at_bound, drop_next, has_some,
     parse_chunk_hex_step_ok, parse_chunk_hex_step_bad, parse_chunk_hex_done
 )
 

@@ -7,7 +7,16 @@ from Rattle.cookie_binary_http_arena_contracts.crate.given use
     cookie_domain_match_loop-given,
     cookie_header_pairs_scan_loop-given,
     cookie_path_match_loop-given,
-    validate_cookie_av_slice-given
+    validate_cookie_av_slice-given,
+    cookie_swar_octet_valid_scan-given,
+    cookie_multi_header_iter_walk-given,
+    cookie_set_cookie_attr_chain-given,
+    cookie_http_date_imf_fixdate-given,
+    cookie_encode_pairs_budget_scan-given,
+    cookie_jar_host_prefix_guard-given,
+    cookie_request_context_match-given,
+    cookie_parse_pair_eq_split_scan-given,
+    cookie_valid_value_quoted_scan-given
 from Rattle.cookie_binary_http_arena_contracts.specs use
     all_cookie_av_bytes,
     all_zero_bytes,
@@ -65,6 +74,20 @@ cookie_header_pairs_scan_loop = record {
     × (now.i ≤ now.n)
     × (now.count ≤ now.max_cookies);
   loop-i-measure = λ now. length now.buf - now.i;
+  loop-i_ws = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_ws ≤ now.n);
+  loop-i_ws-measure = λ now. length now.buf - now.i_ws;
+  loop-i_name = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.name_start ≤ now.i_name)
+    × (now.i_name ≤ now.n);
+  loop-i_name-measure = λ now. length now.buf - now.i_name;
+  loop-i_val = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.val_start ≤ now.i_val)
+    × (now.i_val ≤ now.n);
+  loop-i_val-measure = λ now. length now.buf - now.i_val;
 }
 
 abbrev pub bhttp_known_length_fields_scan_loop {𝓁} : bhttp_known_length_fields_scan_loop-given {𝓁, _}
@@ -88,4 +111,139 @@ bhttp_known_length_fields_scan_loop = record {
     × (now.k1 ≤ now.l1)
     × (now.l1 ≤ 8);
   loop-k1-measure = λ now. now.l1 - now.k1;
+}
+
+abbrev pub cookie_swar_octet_valid_scan {𝓁} : cookie_swar_octet_valid_scan-given {𝓁, _}
+cookie_swar_octet_valid_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub cookie_multi_header_iter_walk {𝓁} : cookie_multi_header_iter_walk-given {𝓁, _}
+cookie_multi_header_iter_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub cookie_set_cookie_attr_chain {𝓁} : cookie_set_cookie_attr_chain-given {𝓁, _}
+cookie_set_cookie_attr_chain = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub cookie_http_date_imf_fixdate {𝓁} : cookie_http_date_imf_fixdate-given {𝓁, _}
+cookie_http_date_imf_fixdate = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub cookie_encode_pairs_budget_scan {𝓁} : cookie_encode_pairs_budget_scan-given {𝓁, _}
+cookie_encode_pairs_budget_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub cookie_jar_host_prefix_guard {𝓁} : cookie_jar_host_prefix_guard-given {𝓁, _}
+cookie_jar_host_prefix_guard = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub cookie_request_context_match {𝓁} : cookie_request_context_match-given {𝓁, _}
+cookie_request_context_match = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub cookie_parse_pair_eq_split_scan {𝓁} : cookie_parse_pair_eq_split_scan-given {𝓁, _}
+cookie_parse_pair_eq_split_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub cookie_valid_value_quoted_scan {𝓁} : cookie_valid_value_quoted_scan-given {𝓁, _}
+cookie_valid_value_quoted_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }

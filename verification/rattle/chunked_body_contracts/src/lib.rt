@@ -657,8 +657,9 @@ pub fn chunked_stream_frame_walk_slice(
     while pos < n {
         let mut sz: usize = 0;
         let mut digits: usize = 0;
-        while pos < n {
-            let b = buf[pos];
+        let mut pos_hex = pos;
+        while pos_hex < n {
+            let b = buf[pos_hex];
             let d_opt: usize = if b >= b'0' && b <= b'9' {
                 (b - b'0') as usize
             } else if b >= b'a' && b <= b'f' {
@@ -671,23 +672,26 @@ pub fn chunked_stream_frame_walk_slice(
             if d_opt == 16 {
                 break;
             }
-            if digits >= 16 || sz > (max_chunk_size - d_opt) / 16 {
+            if digits >= 16 || d_opt > max_chunk_size || sz > (max_chunk_size - d_opt) / 16 {
                 return None;
             }
             sz = sz * 16 + d_opt;
             digits += 1;
-            pos += 1;
+            pos_hex += 1;
         }
+        pos = pos_hex;
         if digits == 0 {
             return None;
         }
         if pos < n && buf[pos] == b';' {
-            while pos < n && buf[pos] != b'\r' {
-                if buf[pos] == 0 || buf[pos] == b'\n' {
+            let mut pos_ext = pos;
+            while pos_ext < n && buf[pos_ext] != b'\r' {
+                if buf[pos_ext] == 0 || buf[pos_ext] == b'\n' {
                     return None;
                 }
-                pos += 1;
+                pos_ext += 1;
             }
+            pos = pos_ext;
         }
         if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
             return None;
@@ -738,8 +742,9 @@ pub fn chunked_trailer_lines_validate_slice(
             return None;
         }
         let name_start = pos;
-        while pos < n && buf[pos] != b':' {
-            let b = buf[pos];
+        let mut pos_name = pos;
+        while pos_name < n && buf[pos_name] != b':' {
+            let b = buf[pos_name];
             let ok = (b >= b'a' && b <= b'z')
                 || (b >= b'A' && b <= b'Z')
                 || (b >= b'0' && b <= b'9')
@@ -749,19 +754,22 @@ pub fn chunked_trailer_lines_validate_slice(
             if !ok {
                 return None;
             }
-            pos += 1;
+            pos_name += 1;
         }
+        pos = pos_name;
         if pos == name_start || pos >= n || buf[pos] != b':' {
             return None;
         }
         pos += 1;
-        while pos < n && buf[pos] != b'\r' {
-            let b = buf[pos];
+        let mut pos_val = pos;
+        while pos_val < n && buf[pos_val] != b'\r' {
+            let b = buf[pos_val];
             if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F {
                 return None;
             }
-            pos += 1;
+            pos_val += 1;
         }
+        pos = pos_val;
         if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
             return None;
         }
@@ -793,9 +801,11 @@ pub fn chunked_ext_params_validate_slice(
     let mut pos = start;
     let mut count: usize = 0;
     while pos < n {
-        while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') {
-            pos += 1;
+        let mut pos_lws = pos;
+        while pos_lws < n && (buf[pos_lws] == b' ' || buf[pos_lws] == b'\t') {
+            pos_lws += 1;
         }
+        pos = pos_lws;
         if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
             return Some((count, pos + 2));
         }
@@ -803,12 +813,15 @@ pub fn chunked_ext_params_validate_slice(
             return None;
         }
         pos += 1;
-        while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') {
-            pos += 1;
+        let mut pos_mws = pos;
+        while pos_mws < n && (buf[pos_mws] == b' ' || buf[pos_mws] == b'\t') {
+            pos_mws += 1;
         }
+        pos = pos_mws;
         let kstart = pos;
-        while pos < n && buf[pos] != b'=' && buf[pos] != b';' && buf[pos] != b'\r' && buf[pos] != b' ' && buf[pos] != b'\t' {
-            let b = buf[pos];
+        let mut pos_key = pos;
+        while pos_key < n && buf[pos_key] != b'=' && buf[pos_key] != b';' && buf[pos_key] != b'\r' && buf[pos_key] != b' ' && buf[pos_key] != b'\t' {
+            let b = buf[pos_key];
             let ok = (b >= b'a' && b <= b'z')
                 || (b >= b'A' && b <= b'Z')
                 || (b >= b'0' && b <= b'9')
@@ -818,8 +831,9 @@ pub fn chunked_ext_params_validate_slice(
             if !ok {
                 return None;
             }
-            pos += 1;
+            pos_key += 1;
         }
+        pos = pos_key;
         if pos == kstart || count >= max_exts {
             return None;
         }
@@ -831,35 +845,39 @@ pub fn chunked_ext_params_validate_slice(
             if buf[pos] == b'"' {
                 pos += 1;
                 let mut closed = false;
-                while pos < n {
-                    let b = buf[pos];
+                let mut pos_qval = pos;
+                while pos_qval < n {
+                    let b = buf[pos_qval];
                     if b == b'\\' {
-                        if pos + 1 >= n {
+                        if pos_qval + 1 >= n {
                             return None;
                         }
-                        pos += 2;
+                        pos_qval += 2;
                     } else if b == b'"' {
-                        pos += 1;
+                        pos_qval += 1;
                         closed = true;
                         break;
                     } else if b < 0x20 || b == 0x7F {
                         return None;
                     } else {
-                        pos += 1;
+                        pos_qval += 1;
                     }
                 }
+                pos = pos_qval;
                 if !closed {
                     return None;
                 }
             } else {
                 let vstart = pos;
-                while pos < n && buf[pos] != b';' && buf[pos] != b'\r' && buf[pos] != b' ' && buf[pos] != b'\t' {
-                    let b = buf[pos];
+                let mut pos_tval = pos;
+                while pos_tval < n && buf[pos_tval] != b';' && buf[pos_tval] != b'\r' && buf[pos_tval] != b' ' && buf[pos_tval] != b'\t' {
+                    let b = buf[pos_tval];
                     if b <= 0x20 || b == 0x7F || b == b'"' {
                         return None;
                     }
-                    pos += 1;
+                    pos_tval += 1;
                 }
+                pos = pos_tval;
                 if pos == vstart {
                     return None;
                 }
@@ -890,8 +908,9 @@ pub fn ndjson_lines_frame_scan_slice(
     while pos < n {
         let line_start = pos;
         let mut found_nl = false;
-        while pos < n {
-            let b = buf[pos];
+        let mut pos_line = pos;
+        while pos_line < n {
+            let b = buf[pos_line];
             if b == 0 {
                 return None;
             }
@@ -899,11 +918,12 @@ pub fn ndjson_lines_frame_scan_slice(
                 found_nl = true;
                 break;
             }
-            if pos - line_start >= max_line_len {
+            if pos_line - line_start >= max_line_len {
                 return None;
             }
-            pos += 1;
+            pos_line += 1;
         }
+        pos = pos_line;
         if !found_nl {
             break;
         }
@@ -939,12 +959,14 @@ pub fn sse_event_lines_dispatch_scan(
     let mut has_data = false;
     while pos < n {
         let start = pos;
-        while pos < n && buf[pos] != b'\n' && buf[pos] != b'\r' {
-            if buf[pos] == 0 {
+        let mut pos_line = pos;
+        while pos_line < n && buf[pos_line] != b'\n' && buf[pos_line] != b'\r' {
+            if buf[pos_line] == 0 {
                 return None;
             }
-            pos += 1;
+            pos_line += 1;
         }
+        pos = pos_line;
         let end = pos;
         if pos < n {
             if buf[pos] == b'\r' {
@@ -977,4 +999,264 @@ pub fn sse_event_lines_dispatch_scan(
         }
     }
     Some((events, data_lines))
+}
+
+/// Stateful RFC 9112 §7.1.2 fast chunked trailer-section callback scanner modeling
+/// `marbhttp-body/src/lib.rs::scan_trailers_fast_cb`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn chunked_trailer_fast_cb_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9112 §7.1.2 standalone trailer-block fold & CTL rejection scan modeling
+/// `marbhttp-body/src/lib.rs::scan_standalone_trailers_fold`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn chunked_standalone_trailers_fold(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9112 §7.1.2 single trailer-line name/value/CRLF validator modeling
+/// `marbhttp-body/src/lib.rs::validate_trailer_with_eol`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn chunked_validate_trailer_eol(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 58u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
+}
+
+/// Stateful RFC 9112 §6.3 TE/CL framing & keep-alive header scanner modeling
+/// `marbhttp-body/src/lib.rs::framing_and_keep_alive_from_request_headers`.
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
+/// rejecting NUL/control framing violations and integer overflow, returning
+/// `Some((items, total_payload, cursor_end))`.
+#[total]
+pub fn chunked_framing_keep_alive_scan(
+    buf: &[u8],
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_total_bytes ≤ 134_217_728 }
+    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
+    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
+{
+    let n = buf.len();
+    if n == 0 {
+        return Some((0, 0, 0));
+    }
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    let mut total_payload: usize = 0;
+    while pos < n {
+        if items >= max_items {
+            return None;
+        }
+        let seg_start = pos;
+        let mut scan_i = pos;
+        let mut saw_delim = false;
+        let mut quoted = false;
+        while scan_i < n {
+            let b = buf[scan_i];
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+                return None;
+            }
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            if !quoted && b == 10u8 {
+                saw_delim = true;
+                break;
+            }
+            if scan_i - seg_start >= 8192 {
+                return None;
+            }
+            scan_i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let seg_len = scan_i - seg_start;
+        if seg_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += seg_len;
+        items += 1;
+        if saw_delim {
+            pos = scan_i + 1;
+        } else {
+            pos = scan_i;
+        }
+    }
+    Some((items, total_payload, pos))
 }

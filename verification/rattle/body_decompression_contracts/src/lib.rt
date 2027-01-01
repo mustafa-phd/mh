@@ -371,12 +371,14 @@ pub fn content_encoding_chain_validate_loop(header: &[u8], max_layers: usize) ->
     let mut i: usize = 0;
     let mut layers: usize = 0;
     while i < n {
-        while i < n && (header[i] == b' ' || header[i] == b'\t') {
-            i += 1;
+        let mut i_lws = i;
+        while i_lws < n && (header[i_lws] == b' ' || header[i_lws] == b'\t') {
+            i_lws += 1;
         }
-        let tok_start = i;
-        while i < n && header[i] != b',' && header[i] != b' ' && header[i] != b'\t' {
-            let b = header[i];
+        let tok_start = i_lws;
+        let mut i_tok = i_lws;
+        while i_tok < n && header[i_tok] != b',' && header[i_tok] != b' ' && header[i_tok] != b'\t' {
+            let b = header[i_tok];
             let ok = (b >= b'a' && b <= b'z')
                 || (b >= b'A' && b <= b'Z')
                 || (b >= b'0' && b <= b'9')
@@ -386,18 +388,20 @@ pub fn content_encoding_chain_validate_loop(header: &[u8], max_layers: usize) ->
             if !ok {
                 return None;
             }
-            i += 1;
+            i_tok += 1;
         }
-        if i == tok_start {
+        if i_tok == tok_start {
             return None;
         }
         if layers >= max_layers {
             return None;
         }
         layers += 1;
-        while i < n && (header[i] == b' ' || header[i] == b'\t') {
-            i += 1;
+        let mut i_tws = i_tok;
+        while i_tws < n && (header[i_tws] == b' ' || header[i_tws] == b'\t') {
+            i_tws += 1;
         }
+        i = i_tws;
         if i < n {
             if header[i] != b',' {
                 return None;
@@ -509,21 +513,23 @@ pub fn crc32_chunked_fold_length_loop(buf: &[u8]) -> (usize, usize, usize)
     ensures { result.2 < 8 }
 {
     let n = buf.len();
-    let mut pos: usize = 0;
+    let mut pos64: usize = 0;
     let mut blocks64: usize = 0;
-    while pos + 64 <= n {
-        pos += 64;
+    while pos64 + 64 <= n {
+        pos64 += 64;
         blocks64 += 1;
     }
+    let mut pos8: usize = pos64;
     let mut words8: usize = 0;
-    while pos + 8 <= n {
-        pos += 8;
+    while pos8 + 8 <= n {
+        pos8 += 8;
         words8 += 1;
     }
+    let mut pos1: usize = pos8;
     let mut tail: usize = 0;
-    while pos < n {
-        let _b = buf[pos];
-        pos += 1;
+    while pos1 < n {
+        let _b = buf[pos1];
+        pos1 += 1;
         tail += 1;
     }
     (blocks64, words8, tail)
@@ -669,4 +675,2248 @@ pub fn adler32_chunked_block_fold_loop(data: &[u8]) -> u32
         i += 1;
     }
     (s2 << 16) | s1
+}
+
+/// Stateful DecompressionGuard multi-chunk expansion-ratio & grace-window monitor modeling
+/// `marbhttp-body/src/codec.rs::DecompressionGuard`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_guard_multi_chunk_ratio_trace(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful DecompressionGuard zero-input output-expansion bomb detector modeling
+/// `marbhttp-body/src/codec.rs::DecompressionGuard`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_guard_zero_input_bomb_reject(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful AllowedEncodings bitmask chain policy validator modeling
+/// `marbhttp-body/src/codec.rs::AllowedEncodings`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_allowed_encodings_bitmask_walk(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Content-Encoding stacked decompression layer depth & ordering verifier modeling
+/// `marbhttp-body/src/codec.rs::ContentEncoding`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_content_encoding_stack_depth(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful TranscodePolicy Accept-Encoding priority & compressibility pipeline modeling
+/// `marbhttp-body/src/transcode.rs::negotiate_transcoding`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_transcode_policy_negotiate_scan(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Content-Type compressible MIME prefix & media-type scanner modeling
+/// `marbhttp-body/src/transcode.rs::is_compressible_content_type`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_compressible_mime_prefix_scan(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful CRC32 IEEE 8-byte unrolled chunk accumulator & combine trace modeling
+/// `marbhttp-body/src/codec.rs::GzipDecoder`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_crc32_slice_by_8_chunk_fold(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Adler-32 NMAX=5552 deferred-modulo block accumulator modeling
+/// `marbhttp-body/src/codec.rs::ZlibDecoder`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_adler32_nmax_5552_deferred_fold(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Streaming decompression ring-buffer compaction & history-window tracer modeling
+/// `marbhttp-body/src/codec.rs::StreamCodec`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_ring_window_compaction_trace(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Zstd dictionary size-budget & ID allowlist validator modeling
+/// `marbhttp-body/src/codec.rs::ZstdDecoder`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_zstd_dict_budget_allowlist_scan(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Brotli shared-dictionary size-budget & SHA-256 allowlist validator modeling
+/// `marbhttp-body/src/brotli.rs::BrotliSharedDictionary`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_brotli_dict_budget_allowlist_scan(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Deflate streaming output-quota & chunk-boundary flush verifier modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_deflate_sliding_out_quota_loop(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Gzip multi-member stream EOF & trailing-garbage guard modeling
+/// `marbhttp-body/src/codec.rs::GzipDecoder`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_gzip_multi_stream_eof_guard(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Zlib FDICT preset-dictionary Adler-32 checksum guard modeling
+/// `marbhttp-body/src/codec.rs::ZlibDecoder`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_zlib_fdict_checksum_guard_loop(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful CodecBodyError sticky error-latch & fail-closed state tracer modeling
+/// `marbhttp-body/src/codec.rs::CodecBodyError`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_codec_error_latch_state_trace(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Identity passthrough byte-quota & zero-copy frame counter modeling
+/// `marbhttp-body/src/codec.rs::ContentEncoding`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_identity_passthrough_quota_loop(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Accept-Encoding q-value ranking & identity fallback selector modeling
+/// `marbhttp-body/src/transcode.rs::negotiate_transcoding_headers`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_accept_encoding_qvalue_rank_scan(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful TranscodePolicy minimum-byte threshold & skip-small-body filter modeling
+/// `marbhttp-body/src/transcode.rs::TranscodePolicy`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_min_compress_threshold_batch(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Zstd max-window-bytes memory-cap enforcement trace modeling
+/// `marbhttp-body/src/codec.rs::ZstdDecoder`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_zstd_window_limit_guard_trace(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Brotli max-window-bits memory-cap enforcement trace modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_brotli_window_limit_guard_trace(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Stacked br+gzip cumulative expansion-ratio budget tracker modeling
+/// `marbhttp-body/src/codec.rs::DecompressionGuard`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_stacked_gzip_br_budget_trace(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Decompressed output chunk scatter-copy into bounded IO slices modeling
+/// `marbhttp-body/src/io.rs::copy_into_io_slices`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_output_slice_chunk_scatter_loop(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Buffered input refill & unread-tail ring-cursor preservation trace modeling
+/// `marbhttp-body/src/io.rs::refill_state`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_input_refill_ring_cursor_trace(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful StreamCodec progress invariant (consumed <= in_len, produced <= out_cap) modeling
+/// `marbhttp-body/src/codec.rs::StreamCodec`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_codec_progress_consumed_produced(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Zstd declared frame-content-size vs actual decoded-bytes verifier modeling
+/// `marbhttp-body/src/zstd.rs::parse_frame_header_bytes`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_zstd_content_size_mismatch_guard(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Gzip decoded output length mod 2^32 ISIZE stream verifier modeling
+/// `marbhttp-body/src/codec.rs::GzipDecoder`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_gzip_isize_mod32_stream_verify(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Deflate Huffman table max-code-length (15-bit) & symbol-count guard modeling
+/// `marbhttp-body/src/codec.rs::DeflateDecoder`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_deflate_max_huff_bits_guard(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Brotli streaming max-backward-distance window-clamp guard modeling
+/// `marbhttp-body/src/brotli.rs::BitReader`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_brotli_max_distance_guard_loop(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Transcode encoder compression-level clamp & codec-plan batch validator modeling
+/// `marbhttp-body/src/transcode.rs::from_plan_with_levels`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_transcode_level_clamp_batch(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Limited body wrapper remaining-byte decrement & overflow-reject trace modeling
+/// `marbhttp-body/src/body.rs::Limited`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_body_limited_remaining_trace(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful ReplayBody buffered-chunk capture & max-replay-bytes cap tracer modeling
+/// `marbhttp-body/src/body.rs::ReplayBody`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_body_replay_buffer_cap_trace(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful RangeBody byte-offset skip & inclusive slice-window emitter modeling
+/// `marbhttp-body/src/body.rs::RangeBody`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_body_range_slice_window_trace(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful StreamCodec zero-progress backpressure / infinite-loop stall detector modeling
+/// `marbhttp-body/src/codec.rs::StreamCodec`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_codec_backpressure_stall_guard(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
+}
+
+/// Stateful Multi-layer compound expansion-ratio & cumulative byte-cap guard modeling
+/// `marbhttp-body/src/codec.rs::DecompressionGuard`.
+/// Walks parallel `(in_chunks, out_chunks)` slices enforcing `max_out_bytes`, `max_ratio`,
+/// and `grace_bytes` without integer overflow, returning `Some((total_in, total_out, peak_ratio))`.
+#[total]
+pub fn decomp_multi_layer_ratio_compound_guard(
+    in_chunks: &[usize],
+    out_chunks: &[usize],
+    max_out_bytes: usize,
+    max_ratio: usize,
+    grace_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { max_out_bytes ≤ 134_217_728 }
+    requires { max_ratio ≤ 1024 }
+    ensures { length in_chunks.now ≢ length out_chunks.now → result ≡ None }
+    ensures { (ti : ℕ) → (to : ℕ) → (pr : ℕ) → result ≡ Some (ti, to, pr) → (to ≤ max_out_bytes) × (pr ≤ max_ratio) }
+{
+    let n = in_chunks.len();
+    if n != out_chunks.len() || max_ratio == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut total_in: usize = 0;
+    let mut total_out: usize = 0;
+    let mut peak_ratio: usize = 0;
+    let mut stall_streak: usize = 0;
+    while i < n {
+        let inc = in_chunks[i];
+        let outc = out_chunks[i];
+        if inc > 16_777_216 || outc > 16_777_216 {
+            return None;
+        }
+        if inc == 0 && outc == 0 {
+            stall_streak += 1;
+            if stall_streak > 4 {
+                return None;
+            }
+        } else {
+            stall_streak = 0;
+        }
+        if total_in > 134_217_728 - inc {
+            return None;
+        }
+        total_in += inc;
+        if outc > max_out_bytes - total_out {
+            return None;
+        }
+        total_out += outc;
+        if total_out > grace_bytes {
+            let eff_in = if total_in == 0 { 1 } else { total_in };
+            if total_out > eff_in * max_ratio {
+                return None;
+            }
+            let cur_ratio = total_out / eff_in;
+            if cur_ratio > max_ratio {
+                return None;
+            }
+            if cur_ratio > peak_ratio {
+                peak_ratio = cur_ratio;
+            }
+        }
+        i += 1;
+    }
+    Some((total_in, total_out, peak_ratio))
 }

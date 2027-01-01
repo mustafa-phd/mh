@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], cond, leb, ℕ, ◌+◌, ◌-◌, ◌∷◌
+    List, None, Option, Some, [], cond, leb, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌∷◌
 
 abbrev pub sum_chunks_go : List ℕ → ℕ → ℕ → Option ℕ
 sum_chunks_go [] total _ = Some total
@@ -8,3 +8,7 @@ sum_chunks_go (c ∷ rest) total cap =
 
 abbrev pub sum_chunks_bounded : List ℕ → ℕ → Option ℕ
 sum_chunks_bounded chunks cap = sum_chunks_go chunks 0 cap
+
+abbrev pub ratio_within_spec : ℕ → ℕ → ℕ → ℕ → ℕ
+ratio_within_spec tin tout max_r grace =
+  cond (leb tout grace) 1 (cond (leb tout (tin * max_r)) 1 0)

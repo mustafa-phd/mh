@@ -6,7 +6,11 @@ from Rattle.http1_framing_contracts.crate.given use
     h1_header_block_lines_scan_slice-given,
     h1_request_line_scan_slice-given,
     h1_obs_fold_and_ctl_reject_scan-given,
-    h1_status_line_scan_slice-given
+    h1_status_line_scan_slice-given,
+    h1_lazy_heads_batch_split_scan-given,
+    h1_media_accept_enc_list_scan-given,
+    h1_cache_vary_fields_list_scan-given,
+    h1_known_header_classify_scan-given
 from Rattle.http1_framing_contracts.specs use all_eq_to, all_equal_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
@@ -29,6 +33,11 @@ h1_request_line_scan_slice = record {
     (now.n ≡ length now.buf.now)
     × (now.i ≤ now.n);
   loop-i-measure = λ now. length now.buf - now.i;
+  loop-j = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.target_start ≤ now.j)
+    × (now.j ≤ now.n);
+  loop-j-measure = λ now. length now.buf - now.j;
 }
 
 abbrev pub h1_header_block_lines_scan_slice {𝓁} : h1_header_block_lines_scan_slice-given {𝓁, _}
@@ -39,6 +48,15 @@ h1_header_block_lines_scan_slice = record {
     × (now.pos ≤ now.n)
     × (now.count ≤ now.max_headers);
   loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-pos_name = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.name_start ≤ now.pos_name)
+    × (now.pos_name ≤ now.n);
+  loop-pos_name-measure = λ now. length now.buf - now.pos_name;
+  loop-pos_val = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos_val ≤ now.n);
+  loop-pos_val-measure = λ now. length now.buf - now.pos_val;
 }
 
 
@@ -59,4 +77,68 @@ h1_obs_fold_and_ctl_reject_scan = record {
     × (now.pos ≤ now.n)
     × (now.lines ≤ now.max_lines);
   loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-pos_line = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos_line ≤ now.n);
+  loop-pos_line-measure = λ now. length now.buf - now.pos_line;
+}
+
+abbrev pub h1_lazy_heads_batch_split_scan {𝓁} : h1_lazy_heads_batch_split_scan-given {𝓁, _}
+h1_lazy_heads_batch_split_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h1_media_accept_enc_list_scan {𝓁} : h1_media_accept_enc_list_scan-given {𝓁, _}
+h1_media_accept_enc_list_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h1_cache_vary_fields_list_scan {𝓁} : h1_cache_vary_fields_list_scan-given {𝓁, _}
+h1_cache_vary_fields_list_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h1_known_header_classify_scan {𝓁} : h1_known_header_classify_scan-given {𝓁, _}
+h1_known_header_classify_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }

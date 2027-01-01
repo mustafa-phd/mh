@@ -37,7 +37,16 @@ from Rattle.header_secure_auth_sig_contracts.crate.given use
     validate_http_sig_field_name_slice-given,
     validate_http_sig_keyid_slice-given,
     validate_http_sig_tag_slice-given,
-    validate_percent_encoding_slice-given
+    validate_percent_encoding_slice-given,
+    http_sig_alg_token_validate-given,
+    http_sig_derived_comp_validate-given,
+    http_sig_field_comp_name_scan-given,
+    http_sig_sfv_str_escape_scan-given,
+    http_sig_no_crlf_sink_guard-given,
+    auth_basic_credentials_b64_scan-given,
+    auth_challenges_list_walk_scan-given,
+    http_sig_component_id_hash_scan-given,
+    http_sig_slice_within_bounds-given
 from Rattle.header_secure_auth_sig_contracts.specs use
     all_distinct_spec,
     all_hex_bytes,
@@ -463,10 +472,180 @@ http_sig_base_encode_len_loop = record {
 
 abbrev pub http_sig_input_components_scan_loop {𝓁} : http_sig_input_components_scan_loop-given {𝓁, _}
 http_sig_input_components_scan_loop = record {
-  loop-i = λ now.
+  loop-i_lbl = λ now.
     (now.n ≡ length now.buf.now)
-    × (now.i ≤ now.n)
+    × (now.i_lbl ≤ now.n);
+  loop-i_lbl-measure = λ now. length now.buf - now.i_lbl;
+  loop-i_comp = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_comp ≤ now.n)
     × (now.comps ≤ now.max_components)
-    × (now.comps + now.params ≤ now.i);
-  loop-i-measure = λ now. length now.buf - now.i;
+    × (now.comps ≤ now.i_comp);
+  loop-i_comp-measure = λ now. length now.buf - now.i_comp;
+  loop-i_sp = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_comp ≤ now.i_sp)
+    × (now.i_sp ≤ now.n);
+  loop-i_sp-measure = λ now. length now.buf - now.i_sp;
+  loop-i_cq = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_comp ≤ now.i_cq)
+    × (now.i_cq ≤ now.n);
+  loop-i_cq-measure = λ now. length now.buf - now.i_cq;
+  loop-i_param = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_param ≤ now.n)
+    × (now.comps ≤ now.max_components)
+    × (now.comps + now.params ≤ now.i_param);
+  loop-i_param-measure = λ now. length now.buf - now.i_param;
+  loop-i_pk = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_param ≤ now.i_pk)
+    × (now.i_pk ≤ now.n);
+  loop-i_pk-measure = λ now. length now.buf - now.i_pk;
+  loop-i_pq = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_param ≤ now.i_pq)
+    × (now.i_pq ≤ now.n);
+  loop-i_pq-measure = λ now. length now.buf - now.i_pq;
+  loop-i_pv = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.i_param ≤ now.i_pv)
+    × (now.i_pv ≤ now.n);
+  loop-i_pv-measure = λ now. length now.buf - now.i_pv;
+}
+
+abbrev pub http_sig_alg_token_validate {𝓁} : http_sig_alg_token_validate-given {𝓁, _}
+http_sig_alg_token_validate = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub http_sig_derived_comp_validate {𝓁} : http_sig_derived_comp_validate-given {𝓁, _}
+http_sig_derived_comp_validate = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub http_sig_field_comp_name_scan {𝓁} : http_sig_field_comp_name_scan-given {𝓁, _}
+http_sig_field_comp_name_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub http_sig_sfv_str_escape_scan {𝓁} : http_sig_sfv_str_escape_scan-given {𝓁, _}
+http_sig_sfv_str_escape_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub http_sig_no_crlf_sink_guard {𝓁} : http_sig_no_crlf_sink_guard-given {𝓁, _}
+http_sig_no_crlf_sink_guard = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub auth_basic_credentials_b64_scan {𝓁} : auth_basic_credentials_b64_scan-given {𝓁, _}
+auth_basic_credentials_b64_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub auth_challenges_list_walk_scan {𝓁} : auth_challenges_list_walk_scan-given {𝓁, _}
+auth_challenges_list_walk_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub http_sig_component_id_hash_scan {𝓁} : http_sig_component_id_hash_scan-given {𝓁, _}
+http_sig_component_id_hash_scan = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub http_sig_slice_within_bounds {𝓁} : http_sig_slice_within_bounds-given {𝓁, _}
+http_sig_slice_within_bounds = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.items ≤ now.max_items)
+    × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_i = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.seg_start ≤ now.scan_i)
+    × (now.scan_i ≤ now.n);
+  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }

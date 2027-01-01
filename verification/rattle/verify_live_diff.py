@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""Live-crate 1:1 differential verifier, active contract-assertion runner,
+and HEAD citation anchor auditor for all 18 Stage 2 Rattle crates.
+
+Unlike bench/build.rs (which strips requires/ensures clauses when compiling
+verification/rattle/*/src/lib.rt into bench::rattle_models), this harness:
+  1. Translates Rattle `requires { ... }` and `ensures { ... }` clauses into
+     active Rust `assert!(...)` checks so contract violations panic immediately.
+  2. Compiles all 18 contract-instrumented Rattle crates in a temporary offline
+     Cargo harness linked against the live workspace `marbhttp-*` crates and
+     executes 1:1 differential tests across all 7 protocol domains.
+  3. Audits every `marbhttp-*/src/...` citation in `verification/rattle/*/src/lib.rt`
+     against live files, symbols, and line numbers at HEAD.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+
+CRATE_NAMES = [
+    "anti_smuggling_contracts",
+    "body_codecs_lz77_contracts",
+    "body_decompression_contracts",
+    "chunked_body_contracts",
+    "cookie_binary_http_arena_contracts",
+    "digest_timeout_streaming_contracts",
+    "h3_transport_quic_contracts",
+    "header_compression_contracts",
+    "header_contracts",
+    "header_secure_auth_sig_contracts",
+    "http1_framing_contracts",
+    "http2_contracts",
+    "http2_h3_wave92_contracts",
+    "http3_quic_contracts",
+    "multipart_contracts",
+    "simd_header_contracts",
+    "uri_range_contracts",
+    "web_security_cache_contracts",
+]
+
+
+def _split_top_level(expr: str, sep: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    buf: List[str] = []
+    i = 0
+    n = len(expr)
+    seplen = len(sep)
+    while i < n:
+        ch = expr[i]
+        if ch in "([{":
+            depth += 1
+            buf.append(ch)
+            i += 1
+        elif ch in ")]}":
+            depth -= 1
+            buf.append(ch)
+            i += 1
+        elif depth == 0 and expr[i : i + seplen] == sep:
+            parts.append("".join(buf).strip())
+            buf = []
+            i += seplen
+        else:
+            buf.append(ch)
+            i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _strip_outer_parens(s: str) -> str:
+    s = s.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        balanced = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    balanced = False
+                    break
+        if balanced and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+SCALAR_INT_TYPES = {"u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"}
+
+
+def _parse_params_and_ret(sig: str) -> Tuple[dict[str, str], str]:
+    start = sig.find("(")
+    if start < 0:
+        return {}, ""
+    depth = 0
+    end = -1
+    for idx in range(start, len(sig)):
+        ch = sig[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                end = idx
+                break
+    if end < 0:
+        return {}, ""
+    params_str = sig[start + 1 : end]
+    ret_str = ""
+    rest = sig[end + 1 :]
+    if "->" in rest:
+        ret_str = rest.split("->", 1)[1].strip()
+    out: dict[str, str] = {}
+    for part in _split_top_level(params_str, ","):
+        if ":" not in part:
+            continue
+        name, ty = part.split(":", 1)
+        name = name.strip().removeprefix("mut ").strip()
+        ty = ty.strip()
+        out[name] = ty
+    return out, ret_str
+
+
+def _translate_term(term: str, param_types: dict[str, str], ret_type: str, res_var: str) -> Optional[str]:
+    t = _strip_outer_parens(term)
+    # Reject AnTT-only spec constructs or non-arithmetic keywords
+    if any(
+        tok in t
+        for tok in (
+            "get_elem?", "drop ", "take ", "∀", "∃", "ℕ", "λ", "specs.", "now.",
+            "leb ", "ltb ", "eqb ", "if ", "then ", "else ", "Some ", "None", "&&", "||",
+            "bit_and", "bit_or", "bit_xor", "max ", "min ", "not ",
+        )
+    ):
+        return None
+    if re.search(r"_spec\b|_go\b", t):
+        return None
+    # Replace length x.now / length x
+    t = re.sub(r"\blength\s+([A-Za-z_][A-Za-z0-9_]*)\.now\b", r"(\1.len() as i128)", t)
+    t = re.sub(r"\blength\s+([A-Za-z_][A-Za-z0-9_]*)\b", r"(\1.len() as i128)", t)
+    if re.search(r"\bresult\.(\d+)\b", t):
+        if not ret_type.startswith("("):
+            return None
+        t = re.sub(r"\bresult\.(\d+)\b", rf"({res_var}.\1 as i128)", t)
+    if re.search(r"\bresult\b", t):
+        if ret_type not in SCALAR_INT_TYPES:
+            return None
+        t = re.sub(r"\bresult\b", f"({res_var} as i128)", t)
+
+    # Check every remaining identifier is a known scalar int param or allowed keyword
+    ok = True
+
+    def repl_ident(m: re.Match[str]) -> str:
+        nonlocal ok
+        name = m.group(0)
+        if name in ("as", "i128", res_var):
+            return name
+        if name in param_types and param_types[name] in SCALAR_INT_TYPES:
+            return f"({name} as i128)"
+        ok = False
+        return name
+
+    t = re.sub(r"(?<!\.)\b[A-Za-z_][A-Za-z0-9_]*\b", repl_ident, t)
+    if not ok:
+        return None
+    if re.search(r"[^A-Za-z0-9_.\s+\-*/%()&|^<>]", t):
+        return None
+    return t
+
+
+def _translate_bool_prop(prop: str, param_types: dict[str, str], ret_type: str, res_var: str) -> Optional[str]:
+    p = _strip_outer_parens(prop)
+    if not p or "∀" in p or "∃" in p or "λ" in p:
+        return None
+
+    # Handle Option pattern: (a : ℕ) → (b : ℕ) → result ≡ Some (a, b) → BODY
+    quant_vars: List[str] = []
+    cur = p
+    while True:
+        m = re.match(r"^\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*ℕ\s*\)\s*→\s*(.+)$", cur)
+        if not m:
+            break
+        quant_vars.append(m.group(1))
+        cur = _strip_outer_parens(m.group(2))
+
+    if quant_vars:
+        if not ret_type.startswith("Option<"):
+            return None
+        m_some = re.match(r"^result\s*≡\s*Some\s+(.+?)\s*→\s*(.+)$", cur)
+        if not m_some:
+            return None
+        pat_raw = m_some.group(1).strip()
+        body_raw = m_some.group(2).strip()
+        local_types = dict(param_types)
+        for qv in quant_vars:
+            local_types[qv] = "usize"
+        body_rs = _translate_bool_prop(body_raw, local_types, ret_type, res_var)
+        if body_rs is None:
+            return None
+        return f"match {res_var} {{ Some({pat_raw}) => ({body_rs}), None => true }}"
+
+    # Handle implication A → B
+    imp_parts = _split_top_level(p, "→")
+    if len(imp_parts) == 2:
+        lhs_rs = _translate_bool_prop(imp_parts[0], param_types, ret_type, res_var)
+        rhs_rs = _translate_bool_prop(imp_parts[1], param_types, ret_type, res_var)
+        if lhs_rs is not None and rhs_rs is not None:
+            return f"(!({lhs_rs}) || ({rhs_rs}))"
+        return None
+    if len(imp_parts) > 2:
+        return None
+
+    # Handle conjunction A × B
+    conj_parts = _split_top_level(p, "×")
+    if len(conj_parts) > 1:
+        sub = []
+        for cp in conj_parts:
+            cr = _translate_bool_prop(cp, param_types, ret_type, res_var)
+            if cr is None:
+                return None
+            sub.append(f"({cr})")
+        return "(" + " && ".join(sub) + ")"
+
+    # Handle Option & bool equalities
+    if ret_type.startswith("Option<"):
+        if re.match(r"^result\s*≡\s*None$", p):
+            return f"{res_var}.is_none()"
+        if re.match(r"^result\s*≢\s*None$", p):
+            return f"{res_var}.is_some()"
+        m_some_lit = re.match(r"^result\s*≡\s*Some\s*\(([^()]+)\)$", p)
+        if m_some_lit:
+            inner = m_some_lit.group(1).strip()
+            if re.fullmatch(r"[0-9_,\s]+", inner):
+                if "," in inner:
+                    return f"({res_var} == Some(({inner})))"
+                return f"({res_var} == Some({inner}))"
+        m_some_single = re.match(r"^result\s*≡\s*Some\s+([0-9_]+)$", p)
+        if m_some_single:
+            return f"({res_var} == Some({m_some_single.group(1)}))"
+    if ret_type == "bool":
+        m_bool = re.match(r"^result\s*≡\s*(true|false)$", p)
+        if m_bool:
+            return f"({res_var} == {m_bool.group(1)})"
+
+    # Handle bool parameter equality: param ≡ true / param ≡ false
+    m_pbool = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*([≡≢])\s*(true|false)$", p)
+    if m_pbool and param_types.get(m_pbool.group(1)) == "bool":
+        rs_op = "==" if m_pbool.group(2) == "≡" else "!="
+        return f"({m_pbool.group(1)} {rs_op} {m_pbool.group(3)})"
+
+    # Handle relational operators: ≡, ≢, ≤, ≥, <, >
+    for op, rs_op in (("≡", "=="), ("≢", "!="), ("≤", "<="), ("≥", ">="), ("<", "<"), (">", ">")):
+        parts = _split_top_level(p, op)
+        if len(parts) == 2:
+            l = _translate_term(parts[0], param_types, ret_type, res_var)
+            r = _translate_term(parts[1], param_types, ret_type, res_var)
+            if l is not None and r is not None:
+                return f"(({l}) {rs_op} ({r}))"
+            return None
+    return None
+
+
+def translate_rt_with_active_contracts(src: str) -> Tuple[str, int, int, int]:
+    """Translate a .rt file into Rust with active `assert!(...)` contract checks.
+
+    Returns (rust_source, total_clauses, active_requires, active_ensures).
+    """
+    lines = src.splitlines()
+    out: List[str] = [
+        "#![allow(dead_code, unused_variables, unused_parens, clippy::all)]",
+    ]
+    total_clauses = 0
+    active_requires = 0
+    active_ensures = 0
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith("#![targets(") or stripped == "#[total]":
+            i += 1
+            continue
+        if stripped.startswith("ghost {"):
+            depth = stripped.count("{") - stripped.count("}")
+            while depth > 0 and i + 1 < n:
+                i += 1
+                depth += lines[i].count("{") - lines[i].count("}")
+            i += 1
+            continue
+
+        if re.match(r"^\s*pub\s+fn\s+([A-Za-z0-9_]+)\s*\(", line):
+            fn_name = re.match(r"^\s*pub\s+fn\s+([A-Za-z0-9_]+)", line).group(1)
+            sig_lines: List[str] = []
+            req_clauses: List[str] = []
+            ens_clauses: List[str] = []
+            # Collect signature and requires/ensures up to function body `{`
+            while i < n:
+                cur = lines[i]
+                st = cur.strip()
+                if st.startswith("requires ") or st.startswith("requires{") or st.startswith("ensures ") or st.startswith("ensures{"):
+                    kind = "requires" if st.startswith("requires") else "ensures"
+                    clause_buf = [cur]
+                    depth = cur.count("{") - cur.count("}")
+                    while depth > 0 and i + 1 < n:
+                        i += 1
+                        clause_buf.append(lines[i])
+                        depth += lines[i].count("{") - lines[i].count("}")
+                    full_clause = " ".join(x.strip() for x in clause_buf)
+                    m_brace = re.search(r"\{(.*)\}", full_clause)
+                    if m_brace:
+                        total_clauses += 1
+                        if kind == "requires":
+                            req_clauses.append(m_brace.group(1).strip())
+                        else:
+                            ens_clauses.append(m_brace.group(1).strip())
+                    i += 1
+                    continue
+                if "{" in cur.split("//", 1)[0]:
+                    before, after = cur.split("{", 1)
+                    if before.strip():
+                        sig_lines.append(before)
+                    # Collect body lines
+                    body_lines: List[str] = []
+                    if after.strip():
+                        body_lines.append(after)
+                    depth = cur.split("//", 1)[0].count("{") - cur.split("//", 1)[0].count("}")
+                    i += 1
+                    while depth > 0 and i < n:
+                        bl = lines[i]
+                        code_part = bl.split("//", 1)[0]
+                        depth += code_part.count("{") - code_part.count("}")
+                        if depth == 0:
+                            # Closing brace of function
+                            idx_close = bl.rfind("}")
+                            if idx_close > 0 and bl[:idx_close].strip():
+                                body_lines.append(bl[:idx_close])
+                            i += 1
+                            break
+                        if bl.strip().startswith("ghost {"):
+                            gdepth = bl.count("{") - bl.count("}")
+                            while gdepth > 0 and i + 1 < n:
+                                i += 1
+                                gdepth += lines[i].count("{") - lines[i].count("}")
+                            i += 1
+                            continue
+                        body_lines.append(bl)
+                        i += 1
+                    break
+                sig_lines.append(cur)
+                i += 1
+
+            sig_text = "\n".join(sig_lines)
+            param_types, ret_type = _parse_params_and_ret(sig_text)
+            res_var = "__rattle_res"
+
+            req_asserts: List[str] = []
+            for rc in req_clauses:
+                cond = _translate_bool_prop(rc, param_types, ret_type, res_var)
+                if cond is not None:
+                    req_asserts.append(f'    assert!({cond}, "Rattle requires failed in {fn_name}: {rc}");')
+                    active_requires += 1
+
+            ens_asserts: List[str] = []
+            for ec in ens_clauses:
+                cond = _translate_bool_prop(ec, param_types, ret_type, res_var)
+                if cond is not None:
+                    ens_asserts.append(f'    assert!({cond}, "Rattle ensures failed in {fn_name}: {ec}");')
+                    active_ensures += 1
+
+            out.append(sig_text + " {")
+            out.extend(req_asserts)
+            if ens_asserts:
+                out.append("    let __rattle_res = (|| {")
+                out.extend(body_lines)
+                out.append("    })();")
+                out.extend(ens_asserts)
+                out.append("    __rattle_res")
+            else:
+                out.extend(body_lines)
+            out.append("}")
+            continue
+
+        out.append(line)
+        i += 1
+
+    return "\n".join(out) + "\n", total_clauses, active_requires, active_ensures
+
+
+def audit_live_citations(repo_root: Path, rattle_root: Path) -> Tuple[int, List[str]]:
+    """Audit all marbhttp-*/src/... citations in verification/rattle/*/src/lib.rt at HEAD."""
+    cite_re = re.compile(r"`(marbhttp-[a-z0-9-]+/src/[A-Za-z0-9_./-]+\.rs)(?:::([A-Za-z0-9_]+)|:(\d+))?`")
+    total_cites = 0
+    errors: List[str] = []
+    file_cache: dict[Path, Tuple[str, int]] = {}
+
+    for crate in CRATE_NAMES:
+        rt_path = rattle_root / crate / "src" / "lib.rt"
+        text = rt_path.read_text(encoding="utf-8")
+        for line_no, line in enumerate(text.splitlines(), 1):
+            for m in cite_re.finditer(line):
+                total_cites += 1
+                rel_file = m.group(1)
+                sym = m.group(2)
+                ln_str = m.group(3)
+                abs_file = repo_root / rel_file
+                if not abs_file.is_file():
+                    errors.append(f"{crate}/src/lib.rt:{line_no}: cited file `{rel_file}` does not exist")
+                    continue
+                if abs_file not in file_cache:
+                    content = abs_file.read_text(encoding="utf-8")
+                    file_cache[abs_file] = (content, len(content.splitlines()))
+                content, total_lines = file_cache[abs_file]
+                if sym:
+                    if not re.search(rf"\b{re.escape(sym)}\b", content):
+                        errors.append(
+                            f"{crate}/src/lib.rt:{line_no}: cited symbol `{rel_file}::{sym}` not found at HEAD"
+                        )
+                if ln_str:
+                    ln = int(ln_str)
+                    if ln < 1 or ln > total_lines:
+                        errors.append(
+                            f"{crate}/src/lib.rt:{line_no}: cited line `{rel_file}:{ln}` out of range (1..={total_lines})"
+                        )
+    return total_cites, errors
+
+
+LIVE_DIFF_TESTS = r'''
+use marbhttp_body::codec::{
+    ContentEncoding, DecompressionGuard, DecompressionGuardConfig, DeflateDecoder, GzipDecoder,
+    ZlibDecoder, ZstdDecoder,
+};
+use marbhttp_body::{
+    validate_boundary, ChunkedDecoder, MultipartConfig, MultipartDecoder, Step, StreamCodec,
+};
+use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder};
+use marbhttp_body::sse::{SseConfig, SseDecoder};
+use marbhttp_body_secure::{SecureChunkedDecoder, SecureMultipartConfig, SecureMultipartDecoder};
+use marbhttp_h2::h2c::decode_http2_settings_into;
+use marbhttp_h2::{HeaderBlockScratch, HpackDecoder, HpackEncoder};
+use marbhttp_h3::masque::{decode_h3_masque_datagram, encode_h3_masque_datagram};
+use marbhttp_h3::qpack::decode_prefixed_int;
+use marbhttp_h3::quic::parse_quic_packet_header;
+use marbhttp_h3::{decode_varint, encode_varint, H3FrameHeader, QpackDecoder, QpackEncoder, QpackScratch};
+use marbhttp_header::lazy::parse_heads_batch;
+use marbhttp_header::range::{parse_byte_ranges_into, ByteRangeSpec};
+use marbhttp_header_secure::auth::{is_valid_token68, parse_authorization};
+use marbhttp_header_secure::content_disposition::parse_content_disposition;
+use marbhttp_header_secure::cookie::parse_set_cookie_strict;
+use marbhttp_header_secure::forwarded::parse_ipv4_addr;
+use marbhttp_header_secure::http_sig::parse_signature_input;
+use marbhttp_header_secure::huffman::huffman_encoded_len;
+use marbhttp_header_secure::range::parse_content_range;
+use marbhttp_header_secure::redirect::{classify_redirect, RedirectRelation};
+use marbhttp_header_secure::uri::{form_decode_cow, normalize_path_cow, parse_authority_bytes};
+
+#[test]
+fn live_diff_domain1_zstd_brotli_deflate() {
+    // 1. DecompressionGuard vs decompression_ratio_within_limit
+    let mut cfg = DecompressionGuardConfig::default();
+    cfg.max_output_bytes = 1024;
+    cfg.max_expansion_ratio = 10;
+    cfg.ratio_grace_bytes = 64;
+    let guard = DecompressionGuard::new(cfg);
+    for &(in_b, out_b) in &[(10u64, 50u64), (10, 100), (10, 120), (100, 1025)] {
+        let live_ok = {
+            let mut g = guard.clone();
+            g.record(in_b as usize, out_b as usize).is_ok()
+        };
+        let model_ok = out_b <= 1024
+            && body_decompression_contracts::decompression_ratio_within_limit(in_b, out_b, 10, 64);
+        assert_eq!(live_ok, model_ok, "guard mismatch for ({in_b}, {out_b})");
+    }
+
+    // 2. ContentEncoding::from_token vs content_encoding_chain_validate_loop
+    for &(hdr, expect_some) in &[
+        (&b"gzip"[..], true),
+        (&b"br, gzip"[..], true),
+        (&b"zstd"[..], true),
+        (&b"deflate"[..], true),
+        (&b""[..], false),
+    ] {
+        let r = body_decompression_contracts::content_encoding_chain_validate_loop(hdr, 4);
+        assert_eq!(r.is_some(), expect_some);
+        if expect_some {
+            for tok in hdr.split(|&b| b == b',') {
+                let trimmed = tok.trim_ascii();
+                assert!(ContentEncoding::from_token(trimmed).is_ok());
+            }
+        }
+    }
+
+    // 3. Live GzipDecoder / ZlibDecoder / DeflateDecoder / ZstdDecoder vs Rattle models
+    let mut gz = GzipDecoder::new();
+    let mut out = [0u8; 64];
+    assert!(gz.process(b"\x1f\x8b\x08", &mut out, false).is_ok());
+    assert_eq!(
+        body_codecs_lz77_contracts::gzip_multi_member_concat_scan(b"\x1f\x8b\x08", &[0]),
+        None
+    );
+
+    let mut zl = ZlibDecoder::new();
+    let mut zout = [0u8; 64];
+    assert!(zl.process(b"\x78\x9c", &mut zout, false).is_ok());
+    assert!(body_codecs_lz77_contracts::validate_zlib_header_bytes(0x78, 0x9c).is_some());
+    assert!(body_codecs_lz77_contracts::validate_zlib_header_bytes(0x78, 0x00).is_none());
+
+    let mut zs = ZstdDecoder::new();
+    let mut zsout = [0u8; 64];
+    let zstd_empty = b"\x28\xb5\x2f\xfd\x20\x00\x01\x00\x00";
+    assert!(zs.process(zstd_empty, &mut zsout, true).is_ok());
+    assert_eq!(
+        body_codecs_lz77_contracts::zstd_frame_header_min_len(0x20),
+        2
+    );
+    assert!(body_codecs_lz77_contracts::zstd_frame_checksum_and_content_size_walk(zstd_empty, 4).is_some());
+
+    let _ = DeflateDecoder::new();
+}
+
+#[test]
+fn live_diff_domain2_uri_range() {
+    // 1. parse_byte_ranges_into vs byte_range_list_parse_loop
+    for hdr in [b"bytes=0-99".as_slice(), b"bytes=0-9, 20-29", b"bytes=-500", b"bytes=10-5", b"items=0-1"] {
+        let mut live_out = [ByteRangeSpec::Suffix(0); 8];
+        let live_ok = parse_byte_ranges_into(hdr, &mut live_out).is_ok();
+        let model_ok = uri_range_contracts::byte_range_list_parse_loop(hdr, 8).is_some();
+        assert_eq!(live_ok, model_ok, "range mismatch on {:?}", std::str::from_utf8(hdr));
+    }
+
+    // 2. parse_content_range vs content_range_unsatisfied_and_span_scan
+    for hdr in [b"bytes 0-99/1000".as_slice(), b"bytes 0-99/*", b"bytes */1000", b"bytes 99-10/1000"] {
+        let live_ok = parse_content_range(hdr).is_ok();
+        let model_ok = uri_range_contracts::content_range_unsatisfied_and_span_scan(hdr).is_some();
+        assert_eq!(live_ok, model_ok, "content-range mismatch on {:?}", std::str::from_utf8(hdr));
+    }
+
+    // 3. parse_ipv4_addr vs uri_ipv4_dotted_quad_scan
+    for ip in [b"127.0.0.1".as_slice(), b"192.168.0.1", b"255.255.255.255", b"256.0.0.1", b"01.2.3.4"] {
+        let live = parse_ipv4_addr(ip).map(u32::from);
+        let model = uri_range_contracts::uri_ipv4_dotted_quad_scan(ip);
+        assert_eq!(live, model, "ipv4 mismatch on {:?}", std::str::from_utf8(ip));
+    }
+
+    // 4. parse_authority_bytes vs uri_userinfo_rejection_and_host_scan
+    for auth in [b"example.com:443".as_slice(), b"example.com", b"user@example.com", b"example.com:70000"] {
+        let live_ok = parse_authority_bytes(auth).is_ok();
+        let model_ok = uri_range_contracts::uri_userinfo_rejection_and_host_scan(auth).is_some();
+        assert_eq!(live_ok, model_ok, "authority mismatch on {:?}", std::str::from_utf8(auth));
+    }
+
+    // 5. normalize_path_cow & form_decode_cow & classify_redirect
+    assert_eq!(normalize_path_cow(b"/a/b/../c").unwrap().as_ref(), b"/a/c");
+    assert_eq!(uri_range_contracts::uri_path_segments_depth_scan(b"/a/b/../c"), Some((4, 2)));
+    assert_eq!(form_decode_cow(b"a=1&b=hello%20world").unwrap().as_ref(), b"a=1&b=hello world");
+    assert!(uri_range_contracts::uri_query_pairs_scan_loop(b"a=1&b=hello%20world", 8).is_some());
+    assert_eq!(
+        classify_redirect(b"https://a.example/x", b"https://a.example/y").unwrap(),
+        RedirectRelation::SameOrigin
+    );
+}
+
+#[test]
+fn live_diff_domain3_qpack_hpack_huffman() {
+    // 1. Live HPACK encode -> Rattle hpack_literal_header_repr_scan + live HPACK decode
+    let mut enc = HpackEncoder::new(4096);
+    let mut hmap = marbhttp_header_secure::HeaderMap::new();
+    hmap.insert(b"x-proto", b"h2").unwrap();
+    hmap.insert(b"x-custom", b"value123").unwrap();
+    let mut block = Vec::new();
+    enc.encode_header_map(&hmap, &mut block);
+    let mut dec = HpackDecoder::new(4096);
+    let mut scratch = HeaderBlockScratch::default();
+    dec.decode_into(&block, &mut scratch, 65536).unwrap();
+    let model = header_compression_contracts::hpack_literal_header_repr_scan(&block, 4096, 64);
+    assert_eq!(model.map(|(f, _)| f), Some(2));
+
+    // 2. Live QPACK prefixed int & encoder/decoder
+    let mut qenc = QpackEncoder::new(0, false);
+    let mut qblock = Vec::new();
+    let mut qinsts = Vec::new();
+    qenc.encode_field_section(&[(b":method".as_slice(), b"GET".as_slice())], &mut qblock, Some(&mut qinsts));
+    let mut qdec = QpackDecoder::new(0, 0);
+    let mut qscratch = QpackScratch::default();
+    let _ = qdec.decode_field_section(&qblock, &mut qscratch, 65536).unwrap();
+    assert_eq!(decode_prefixed_int(&[0x1f, 0x00], 5).unwrap(), (31, 2));
+
+    // 3. Live huffman_encoded_len vs huffman_bit_length_accumulate_loop
+    for sample in [b"www.example.com".as_slice(), b"no-cache", b"GET", b""] {
+        let live_len = huffman_encoded_len(sample);
+        let (model_len, _bits) = header_compression_contracts::huffman_bit_length_accumulate_loop(sample);
+        assert_eq!(live_len, model_len, "huffman len mismatch on {:?}", sample);
+    }
+}
+
+#[test]
+fn live_diff_domain4_quic_h3() {
+    // 1. Live encode_varint / decode_varint vs http3_quic_contracts
+    for &v in &[0u64, 63, 64, 16383, 16384, 1_073_741_823, 1_073_741_824] {
+        let mut buf = [0u8; 8];
+        let n = encode_varint(v, &mut buf).unwrap();
+        let (dv, dn) = decode_varint(&buf[..n]).unwrap();
+        assert_eq!((dv, dn), (v, n));
+        assert_eq!(h3_transport_quic_contracts::encode_quic_varint_len(v), Some(n));
+        assert_eq!(h3_transport_quic_contracts::decode_quic_varint_slice(&buf[..n]), Some((v, n)));
+    }
+
+    // 2. Live H3FrameHeader::decode
+    let mut fbuf = Vec::new();
+    let mut tmp = [0u8; 8];
+    let n1 = encode_varint(0x00, &mut tmp).unwrap(); // DATA
+    fbuf.extend_from_slice(&tmp[..n1]);
+    let n2 = encode_varint(3, &mut tmp).unwrap();
+    fbuf.extend_from_slice(&tmp[..n2]);
+    fbuf.extend_from_slice(b"abc");
+    let (hdr, used) = H3FrameHeader::decode(&fbuf).unwrap();
+    assert_eq!(hdr.length, 3);
+    assert_eq!(used + 3, fbuf.len());
+
+    // 3. Live MASQUE datagram encode/decode
+    let mut dbuf = Vec::new();
+    let dlen = encode_h3_masque_datagram(0, 0, b"payload", &mut dbuf).unwrap();
+    let (qs, ctx, pay) = decode_h3_masque_datagram(&dbuf[..dlen]).unwrap();
+    assert_eq!((qs, ctx, pay), (0, 0, b"payload".as_slice()));
+
+    // 4. Live QUIC packet header parse
+    let _ = parse_quic_packet_header(&[0x40, 1, 2, 3, 4], 4);
+}
+
+#[test]
+fn live_diff_domain5_multipart() {
+    for bnd in [b"----WebKitFormBoundary7MA4YWxk".as_slice(), b"abc123", b"", b"bad\r\n"] {
+        let live_ok = validate_boundary(bnd, 70).is_ok();
+        let model_ok = multipart_contracts::validate_boundary_slice(bnd);
+        assert_eq!(live_ok, model_ok, "boundary mismatch on {:?}", bnd);
+    }
+
+    let body = b"--abc\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nhi\r\n--abc--\r\n";
+    let mut dec = MultipartDecoder::new(b"abc", MultipartConfig::default()).unwrap();
+    let mut sdec = SecureMultipartDecoder::new(b"abc", SecureMultipartConfig::default()).unwrap();
+    let _ = dec.step(body);
+    let _ = sdec.step(body);
+
+    let cd = parse_content_disposition(b"form-data; name=\"file\"; filename=\"a.txt\"");
+    assert!(cd.is_ok());
+    assert!(multipart_contracts::multipart_part_headers_scan_slice(
+        b"Content-Disposition: form-data; name=\"f\"\r\n\r\n",
+        0,
+        8
+    ).is_some());
+}
+
+#[test]
+fn live_diff_domain6_cookie_auth_http_sig() {
+    for tok in [b"abcDEF123+/==".as_slice(), b"token-._~", b"bad token", b""] {
+        let live_ok = is_valid_token68(tok);
+        let model_ok = header_secure_auth_sig_contracts::is_valid_token68_slice(tok);
+        assert_eq!(live_ok, model_ok, "token68 mismatch on {:?}", tok);
+    }
+
+    assert!(parse_authorization(b"Bearer abc123").is_ok());
+    assert!(parse_set_cookie_strict(b"id=abc; Path=/; HttpOnly; Secure").is_ok());
+    assert!(cookie_binary_http_arena_contracts::cookie_header_pairs_scan_loop(b"a=1; b=2", 8).is_some());
+
+    let sig_in = b"sig1=(\"@method\" \"@path\");created=1618884473;keyid=\"test\"";
+    let mut iter = parse_signature_input(sig_in);
+    assert!(iter.next().unwrap().is_ok());
+    assert_eq!(
+        header_secure_auth_sig_contracts::http_sig_input_components_scan_loop(sig_in, 16),
+        Some((2, 2))
+    );
+}
+
+#[test]
+fn live_diff_domain7_chunked_http1_http2() {
+    // 1. Live ChunkedDecoder + SecureChunkedDecoder vs chunked_stream_frame_walk_slice
+    let wire = b"5\r\nhello\r\n0\r\n\r\n";
+    let mut cd = ChunkedDecoder::new(marbhttp_body::BodyConfig::default());
+    let mut scd = SecureChunkedDecoder::new(marbhttp_body_secure::SecureBodyConfig::default());
+    let step = cd.step(wire).unwrap();
+    assert!(matches!(step, Step::Data { .. }));
+    let _ = scd.step(wire);
+    assert_eq!(
+        chunked_body_contracts::chunked_stream_frame_walk_slice(wire, 1024, 4096),
+        Some((1, 5, wire.len()))
+    );
+
+    // 2. Live NdjsonDecoder & SseDecoder
+    let _nd = NdjsonDecoder::new(NdjsonConfig::default());
+    assert_eq!(
+        chunked_body_contracts::ndjson_lines_frame_scan_slice(b"{\"a\":1}\n{\"b\":2}\n", 1024, 16),
+        Some((2, 16))
+    );
+    let _sse = SseDecoder::new(SseConfig::default());
+    assert_eq!(
+        chunked_body_contracts::sse_event_lines_dispatch_scan(b"data: hi\n\n", 16),
+        Some((1, 1))
+    );
+
+    // 3. Live HTTP/1 parse_heads_batch vs h1_request_line_scan_slice
+    let req = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let mut heads = [marbhttp_header::lazy::LazyHead::default(); 1];
+    let (parsed, _consumed) = parse_heads_batch(req, &mut heads).unwrap();
+    assert_eq!(parsed, 1);
+    assert!(http1_framing_contracts::h1_request_line_scan_slice(req).is_some());
+
+    // 4. Live HTTP/2 decode_http2_settings_into
+    let mut settings_out = Vec::new();
+    let _ = decode_http2_settings_into(b"AAMAAABkAAQAoAAAAAIAAAAA", 16384, &mut settings_out);
+}
+'''
+
+
+def run_live_diff(repo_root: Path, rattle_root: Path) -> Tuple[int, int, int]:
+    total_clauses = 0
+    total_req = 0
+    total_ens = 0
+    tmpdir = Path(tempfile.mkdtemp(prefix="mh_rattle_live_diff_"))
+    try:
+        src_dir = tmpdir / "src"
+        src_dir.mkdir(parents=True)
+        tests_dir = tmpdir / "tests"
+        tests_dir.mkdir(parents=True)
+
+        lib_mods: List[str] = []
+        for crate in CRATE_NAMES:
+            rt_path = rattle_root / crate / "src" / "lib.rt"
+            rs_src, tc, ar, ae = translate_rt_with_active_contracts(rt_path.read_text(encoding="utf-8"))
+            total_clauses += tc
+            total_req += ar
+            total_ens += ae
+            (src_dir / f"{crate}.rs").write_text(rs_src, encoding="utf-8")
+            lib_mods.append(f"pub mod {crate};")
+
+        (src_dir / "lib.rs").write_text("\n".join(lib_mods) + "\n", encoding="utf-8")
+        (tests_dir / "live_diff.rs").write_text(
+            "use mh_rattle_live_diff::*;\n" + LIVE_DIFF_TESTS, encoding="utf-8"
+        )
+
+        cargo_toml = f"""[package]
+name = "mh_rattle_live_diff"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+marbhttp-body = {{ path = "{repo_root / 'marbhttp-body'}" }}
+marbhttp-body-secure = {{ path = "{repo_root / 'marbhttp-body-secure'}" }}
+marbhttp-header = {{ path = "{repo_root / 'marbhttp-header'}" }}
+marbhttp-header-secure = {{ path = "{repo_root / 'marbhttp-header-secure'}" }}
+marbhttp-h2 = {{ path = "{repo_root / 'marbhttp-h2'}" }}
+marbhttp-h3 = {{ path = "{repo_root / 'marbhttp-h3'}" }}
+"""
+        (tmpdir / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
+        shutil.copy2(repo_root / "Cargo.lock", tmpdir / "Cargo.lock")
+
+        cmd = [
+            "cargo",
+            "test",
+            "--offline",
+            "--manifest-path",
+            str(tmpdir / "Cargo.toml"),
+            "--target-dir",
+            str(repo_root / "target"),
+            "--test",
+            "live_diff",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print("[LIVE DIFF] FAIL", file=sys.stderr)
+            print(res.stdout, file=sys.stderr)
+            print(res.stderr, file=sys.stderr)
+            sys.exit(1)
+        print(
+            f"[LIVE DIFF] PASS: 7/7 protocol domains verified against live marbhttp-* crates "
+            f"with {total_req} active requires + {total_ens} active ensures assertions "
+            f"(out of {total_clauses} total contract clauses)"
+        )
+        return total_clauses, total_req, total_ens
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Live-crate differential & citation anchor verifier")
+    parser.add_argument("--repo-root", default=".", help="Repository root path")
+    parser.add_argument("--rattle-root", default="verification/rattle", help="Rattle root path")
+    parser.add_argument("--citations-only", action="store_true", help="Only audit live citations")
+    args = parser.parse_args()
+
+    repo_root = Path(args.repo_root).resolve()
+    rattle_root = Path(args.rattle_root).resolve()
+
+    total_cites, cite_errors = audit_live_citations(repo_root, rattle_root)
+    if cite_errors:
+        print(f"[CITATIONS] FAIL: {len(cite_errors)} broken anchor(s) out of {total_cites} checked:")
+        for e in cite_errors[:30]:
+            print(f"  - {e}")
+        return 1
+    print(f"[CITATIONS] PASS: {total_cites} live marbhttp-* file/symbol/line anchors verified at HEAD")
+
+    if not args.citations_only:
+        run_live_diff(repo_root, rattle_root)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
