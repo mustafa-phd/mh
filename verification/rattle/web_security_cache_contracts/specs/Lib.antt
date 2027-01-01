@@ -1,4 +1,5 @@
-from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, leb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, max, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub is_csp_wire_byte : ℕ → Bool
 is_csp_wire_byte b = (leb 32 b && leb b 126) || eqb b 9
@@ -18,4 +19,39 @@ all_csp_name_bytes (b ∷ rest) = cond (is_csp_name_byte_spec b) (all_csp_name_b
 abbrev pub valid_csp_name_spec : List ℕ → Bool
 valid_csp_name_spec [] = false
 valid_csp_name_spec (b ∷ rest) = cond (is_csp_name_byte_spec b) (all_csp_name_bytes rest) false
+
+abbrev pub cors_origin_with_creds_spec : ℕ → Bool → Bool
+cors_origin_with_creds_spec origin_kind allow_creds =
+  cond allow_creds (not (eqb origin_kind 0) && not (eqb origin_kind 1)) true
+
+abbrev pub classify_redirect_relation_spec : Bool → Bool → ℕ
+classify_redirect_relation_spec is_same_origin is_downgrade =
+  cond is_same_origin 0 (cond is_downgrade 2 1)
+
+abbrev pub redirect_keep_header_spec : ℕ → Bool → Bool → Bool
+redirect_keep_header_spec relation is_sensitive is_referer =
+  cond (eqb relation 0) true
+    (cond (eqb relation 2) (not is_sensitive && not is_referer) (not is_sensitive))
+
+abbrev pub rfc9111_corrected_age_spec : ℕ → ℕ → ℕ → ℕ → ℕ
+rfc9111_corrected_age_spec resp_time date_val age_val res_time =
+  let apparent = cond (leb date_val resp_time) (resp_time - date_val) 0 in
+  max apparent age_val + res_time
+
+abbrev pub is_csp_ws_byte_spec : ℕ → Bool
+is_csp_ws_byte_spec b = eqb b 32 || eqb b 9 || eqb b 10 || eqb b 12 || eqb b 13
+
+abbrev pub fetch_metadata_allow_spec : ℕ → ℕ → ℕ → Bool → Bool
+fetch_metadata_allow_spec site mode dest is_safe =
+  eqb site 0 || eqb site 1 || (eqb mode 0 && is_safe && eqb dest 0)
+
+abbrev pub hsts_max_age_step_spec : ℕ → ℕ → Option ℕ
+hsts_max_age_step_spec acc digit =
+  cond (leb 48 digit && leb digit 57 && leb acc 1844674407370955160)
+    (Some (acc * 10 + (digit - 48)))
+    None
+
+abbrev pub cors_origin_tab_slot_ok_spec : ℕ → Bool
+cors_origin_tab_slot_ok_spec count = ltb count 64
+
 

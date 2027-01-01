@@ -1,5 +1,6 @@
+from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], cond, leb, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub sum_chunks_go : List ℕ → ℕ → ℕ → Option ℕ
 sum_chunks_go [] total _ = Some total
@@ -12,3 +13,48 @@ sum_chunks_bounded chunks cap = sum_chunks_go chunks 0 cap
 abbrev pub ratio_within_spec : ℕ → ℕ → ℕ → ℕ → ℕ
 ratio_within_spec tin tout max_r grace =
   cond (leb tout grace) 1 (cond (leb tout (tin * max_r)) 1 0)
+
+abbrev pub ratio_within_bool_spec : ℕ → ℕ → ℕ → ℕ → Bool
+ratio_within_bool_spec tin tout max_r grace =
+  leb tout grace || leb tout (tin * max_r)
+
+abbrev pub decompression_output_admit_spec : ℕ → ℕ → ℕ → Option ℕ
+decompression_output_admit_spec used add max_out =
+  cond (leb add (max_out - used)) (Some (used + add)) None
+
+abbrev pub decompression_guard_step_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+decompression_guard_step_spec tin tout max_out max_r grace =
+  leb tout max_out && ratio_within_bool_spec tin tout max_r grace
+
+abbrev pub encoding_stack_depth_valid_spec : ℕ → ℕ → Bool
+encoding_stack_depth_valid_spec depth max_depth = ltb 0 depth && leb depth max_depth
+
+abbrev pub encoding_layer_budget_go : List ℕ → ℕ → ℕ → Bool
+encoding_layer_budget_go [] _ _ = true
+encoding_layer_budget_go (out_sz ∷ rest) in_sz max_r =
+  cond (leb out_sz (in_sz * max_r)) (encoding_layer_budget_go rest out_sz max_r) false
+
+abbrev pub encoding_pipeline_safe_spec : List ℕ → ℕ → ℕ → ℕ → Bool
+encoding_pipeline_safe_spec layers in_sz max_depth max_r =
+  leb (length layers) max_depth && encoding_layer_budget_go layers in_sz max_r
+
+abbrev pub dict_window_cap_valid_spec : ℕ → ℕ → ℕ → Bool
+dict_window_cap_valid_spec dict_len win_size max_win =
+  leb dict_len win_size && leb win_size max_win
+
+abbrev pub dict_id_match_spec : ℕ → ℕ → Bool
+dict_id_match_spec expected actual = eqb expected actual
+
+abbrev pub is_ce_token_byte_spec : ℕ → Bool
+is_ce_token_byte_spec b =
+  (leb 97 b && leb b 122) || (leb 65 b && leb b 90) || (leb 48 b && leb b 57) || eqb b 45
+
+abbrev pub count_commas_spec : List ℕ → ℕ
+count_commas_spec [] = 0
+count_commas_spec (b ∷ rest) =
+  cond (eqb b 44) (suc (count_commas_spec rest)) (count_commas_spec rest)
+
+abbrev pub content_encoding_layers_bounded_spec : List ℕ → ℕ → Bool
+content_encoding_layers_bounded_spec xs max_layers =
+  ltb 0 (length xs) && leb (suc (count_commas_spec xs)) max_layers
+

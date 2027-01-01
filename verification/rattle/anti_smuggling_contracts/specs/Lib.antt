@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, ℕ, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
 
 abbrev pub is_crlf_or_nul : ℕ → Bool
 is_crlf_or_nul b = eqb b 0 || eqb b 10 || eqb b 13
@@ -12,3 +12,33 @@ scan_crlf_nul_go idx (b ∷ rest) =
 
 abbrev pub scan_crlf_nul_spec : List ℕ → Option ℕ
 scan_crlf_nul_spec xs = scan_crlf_nul_go 0 xs
+
+abbrev pub te_cl_conflict_spec : Bool → Bool → Bool
+te_cl_conflict_spec has_te has_cl = has_te && has_cl
+
+abbrev pub http10_te_forbidden_spec : ℕ → Bool → Bool
+http10_te_forbidden_spec minor_ver has_te = eqb minor_ver 0 && has_te
+
+abbrev pub is_obs_fold_start_spec : ℕ → Bool
+is_obs_fold_start_spec b = eqb b 32 || eqb b 9
+
+abbrev pub is_bare_ctl_spec : ℕ → Bool
+is_bare_ctl_spec b = (ltb b 32 && not (eqb b 9)) || eqb b 127
+
+abbrev pub all_no_bare_ctl_spec : List ℕ → Bool
+all_no_bare_ctl_spec [] = true
+all_no_bare_ctl_spec (b ∷ rest) =
+  cond (is_bare_ctl_spec b) false (all_no_bare_ctl_spec rest)
+
+abbrev pub duplicate_cl_conflict_spec : Bool → ℕ → ℕ → Bool
+duplicate_cl_conflict_spec has_prev prev_cl new_cl =
+  has_prev && not (eqb prev_cl new_cl)
+
+abbrev pub host_header_count_valid_spec : ℕ → ℕ → Bool
+host_header_count_valid_spec minor_ver host_count =
+  cond (eqb minor_ver 1) (eqb host_count 1) (leb host_count 1)
+
+abbrev pub chunked_must_be_final_te_spec : Bool → Bool → Bool
+chunked_must_be_final_te_spec saw_chunked is_last =
+  cond saw_chunked is_last true
+

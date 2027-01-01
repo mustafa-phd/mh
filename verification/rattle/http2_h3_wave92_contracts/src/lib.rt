@@ -18,6 +18,7 @@ ghost { from native.List use get_elem? as item_at };
 pub fn hpack_stream_finish_ok(tail_len: usize) -> bool
     ensures { tail_len ≡ 0 → result ≡ true }
     ensures { 0 < tail_len → result ≡ false }
+    ensures { result ≡ specs.hpack_stream_finish_ok_spec tail_len }
 {
     tail_len == 0
 }
@@ -35,6 +36,7 @@ pub fn hpack_stream_account_entry(
     requires { val_len ≤ 1048576 }
     ensures { name_len + val_len + 32 > max_list_size - decoded_list_size → result ≡ None }
     ensures { name_len + val_len + 32 ≤ max_list_size - decoded_list_size → result ≡ Some (decoded_list_size + name_len + val_len + 32) }
+    ensures { result ≡ specs.hpack_stream_account_entry_spec decoded_list_size name_len val_len max_list_size }
 {
     let entry_sz = name_len + val_len + 32;
     if entry_sz > max_list_size - decoded_list_size {
@@ -66,6 +68,7 @@ pub fn qpack_dyn_index_next_sets(cur_sets: usize) -> Option<usize>
 pub fn stalled_swap_remove_len(idx: usize, len: usize) -> Option<usize>
     ensures { len ≤ idx → result ≡ None }
     ensures { idx < len → result ≡ Some (len - 1) }
+    ensures { result ≡ specs.stalled_swap_remove_len_spec idx len }
 {
     if idx >= len {
         None
@@ -81,6 +84,7 @@ pub fn h3_data_chunk_size(remaining: usize, max_frame_payload: usize) -> usize
     ensures { result ≤ remaining }
     ensures { result ≤ max_frame_payload }
     ensures { 0 < remaining → 1 ≤ result }
+    ensures { result ≡ specs.h3_data_chunk_size_spec remaining max_frame_payload }
 {
     if remaining <= max_frame_payload {
         remaining
@@ -121,6 +125,7 @@ pub fn h2_track_min_table_size(cur_min: usize, val: usize) -> usize
     ensures { result ≤ val }
     ensures { val ≤ cur_min → result ≡ val }
     ensures { cur_min < val → result ≡ cur_min }
+    ensures { result ≡ specs.h2_track_min_table_size_spec cur_min val }
 {
     if val <= cur_min {
         val
@@ -138,6 +143,7 @@ pub fn h2_immutable_bool_setting(has_prev: bool, prev: bool, val: u32) -> Option
     ensures { has_prev ≡ false → val ≡ 1 → result ≡ Some true }
     ensures { has_prev ≡ true → prev ≡ true → val ≡ 0 → result ≡ None }
     ensures { has_prev ≡ true → prev ≡ false → val ≡ 1 → result ≡ None }
+    ensures { result ≡ specs.h2_immutable_bool_setting_spec has_prev prev val }
 {
     if val > 1 {
         return None;
@@ -157,6 +163,7 @@ pub fn h3_clamp_varint_u64(v: u64) -> u64
     ensures { result ≤ 4611686018427387903 }
     ensures { v ≤ 4611686018427387903 → result ≡ v }
     ensures { 4611686018427387903 < v → result ≡ 4611686018427387903 }
+    ensures { result ≡ specs.h3_clamp_varint_spec v }
 {
     if v > 4611686018427387903 {
         4611686018427387903
@@ -173,6 +180,7 @@ pub fn h3_goaway_stream_disposition(has_goaway: bool, goaway_id: u64, stream_id:
     ensures { has_goaway ≡ false → result ≡ 0 }
     ensures { has_goaway ≡ true → stream_id < goaway_id → result ≡ 1 }
     ensures { has_goaway ≡ true → goaway_id ≤ stream_id → result ≡ 2 }
+    ensures { result ≡ specs.h3_goaway_disposition_spec has_goaway goaway_id stream_id }
 {
     if !has_goaway {
         0
@@ -207,6 +215,7 @@ pub fn h2_effective_send_budget(payload: u32, conn_win: u32, stream_win: u32) ->
     ensures { result ≤ payload }
     ensures { result ≤ conn_win }
     ensures { result ≤ stream_win }
+    ensures { result ≡ specs.h2_effective_send_budget_spec payload conn_win stream_win }
 {
     let w = if conn_win <= stream_win {
         conn_win

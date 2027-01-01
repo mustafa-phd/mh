@@ -8019,3 +8019,409 @@ pub fn codec_stream_eof_trailing_guard_scan(
     }
     Some((blocks, out_bytes, crc ^ 0xFFFF_FFFFu32))
 }
+
+/// Zstd FSE normalized probability table build (`marbhttp-body/src/zstd.rs::ZstdSeqTables`).
+/// Verifies accuracy_log in [5, max_log], parses positive/low-prob weights from `weights`,
+/// and checks that total distributed probability equals `1 << accuracy_log`.
+#[total]
+pub fn zstd_fse_table_build_loop(weights: &[u16], accuracy_log: u8, max_log: u8) -> Option<(usize, usize)>
+    requires { accuracy_log ≤ 15 }
+    requires { max_log ≤ 15 }
+    ensures { (specs.zstd_fse_accuracy_log_valid accuracy_log max_log ≡ false) → result ≡ None }
+    ensures { (syms : ℕ) → (total : ℕ) → result ≡ Some (syms, total) → syms ≤ length weights.now }
+{
+    if accuracy_log < 5 || accuracy_log > max_log {
+        return None;
+    }
+    let table_size = 1usize << (accuracy_log as usize);
+    let n = weights.len();
+    let mut i = 0usize;
+    let mut total = 0usize;
+    let mut syms = 0usize;
+    while i < n {
+        let w = weights[i] as usize;
+        if w > 0 {
+            if w > table_size - total {
+                return None;
+            }
+            total += w;
+            syms += 1;
+        }
+        i += 1;
+    }
+    if total != table_size {
+        return None;
+    }
+    Some((syms, total))
+}
+
+/// Zstd sequence execution & repeat-offset state machine (`marbhttp-body/src/zstd.rs::ZstdSeqTables`).
+/// Walks `(lit_len, match_len, off_code)` triples encoded as 3-element strides in `seqs`,
+/// updates the 3-entry repeat-offset history `[r1, r2, r3]`, and enforces `out_len <= max_out`.
+#[total]
+pub fn zstd_sequence_exec_repeat_offsets_loop(seqs: &[u32], max_out: usize) -> Option<(usize, usize)>
+    ensures { (out_len : ℕ) → (r1 : ℕ) → result ≡ Some (out_len, r1) → out_len ≤ max_out }
+{
+    let n = seqs.len();
+    if (n % 3) != 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut out_len = 0usize;
+    let mut r1 = 1usize;
+    let mut r2 = 4usize;
+    let mut r3 = 8usize;
+    while i + 2 < n {
+        let ll = seqs[i] as usize;
+        let ml = seqs[i + 1] as usize;
+        let oc = seqs[i + 2] as usize;
+        if ll > max_out - out_len {
+            return None;
+        }
+        out_len += ll;
+        let eff_off = if oc == 0 {
+            return None;
+        } else if oc == 1 {
+            if ll == 0 {
+                let tmp = r2;
+                r2 = r1;
+                r1 = tmp;
+                tmp
+            } else {
+                r1
+            }
+        } else if oc == 2 {
+            let tmp = if ll == 0 { r3 } else { r2 };
+            if ll == 0 {
+                r3 = r2;
+                r2 = r1;
+                r1 = tmp;
+            } else {
+                r2 = r1;
+                r1 = tmp;
+            }
+            tmp
+        } else if oc == 3 {
+            let tmp = if ll == 0 {
+                if r1 <= 1 {
+                    return None;
+                }
+                r1 - 1
+            } else {
+                r3
+            };
+            r3 = r2;
+            r2 = r1;
+            r1 = tmp;
+            tmp
+        } else {
+            let real_off = oc - 3;
+            r3 = r2;
+            r2 = r1;
+            r1 = real_off;
+            real_off
+        };
+        if ml > 0 {
+            if eff_off == 0 || eff_off > out_len {
+                return None;
+            }
+            if ml > max_out - out_len {
+                return None;
+            }
+            out_len += ml;
+        }
+        i += 3;
+    }
+    Some((out_len, r1))
+}
+
+/// Zstd block header stream walk (`marbhttp-body/src/zstd.rs::parse_frame_header_bytes`).
+/// Walks 3-byte little-endian Zstd block headers starting at `start`, rejecting reserved
+/// block type 3 (`specs.zstd_block_type_valid`) and enforcing `max_block_size` (<= 128 KiB).
+#[total]
+pub fn zstd_block_header_stream_walk(buf: &[u8], start: usize, max_block_size: usize) -> Option<(usize, usize)>
+    requires { start ≤ length buf.now }
+    ensures { (blocks : ℕ) → (end_pos : ℕ) → result ≡ Some (blocks, end_pos) → end_pos ≤ length buf.now }
+{
+    let n = buf.len();
+    let mut pos = start;
+    let mut blocks = 0usize;
+    let mut saw_last = false;
+    while pos + 3 <= n {
+        let hdr24 = (buf[pos] as usize) | ((buf[pos + 1] as usize) << 8) | ((buf[pos + 2] as usize) << 16);
+        let is_last = (hdr24 & 1) != 0;
+        let btype = (hdr24 >> 1) & 3;
+        let bsize = hdr24 >> 3;
+        if btype == 3 || bsize > max_block_size {
+            return None;
+        }
+        pos += 3;
+        let wire_len = if btype == 1 { 1usize } else { bsize };
+        if wire_len > n - pos {
+            return None;
+        }
+        pos += wire_len;
+        blocks += 1;
+        if is_last {
+            saw_last = true;
+            break;
+        }
+    }
+    if !saw_last {
+        return None;
+    }
+    Some((blocks, pos))
+}
+
+/// Brotli prefix-code Huffman code-length Kraft verifier (`marbhttp-body/src/brotli.rs::BrotliTables`).
+/// Checks every code length <= 15 (`specs.brotli_huffman_code_len_valid_spec`) and verifies
+/// Kraft's inequality (`sum 2^(15 - len) <= 32768`) over non-zero symbols.
+#[total]
+pub fn brotli_huffman_code_lengths_loop(code_lens: &[u8]) -> Option<(usize, usize)>
+    ensures { (syms : ℕ) → (kraft : ℕ) → result ≡ Some (syms, kraft) → (syms ≤ length code_lens.now) × (kraft ≤ 32768) }
+{
+    let n = code_lens.len();
+    let mut i = 0usize;
+    let mut syms = 0usize;
+    let mut kraft = 0usize;
+    while i < n {
+        let cl = code_lens[i] as usize;
+        if cl > 15 {
+            return None;
+        }
+        if cl > 0 {
+            let weight = 1usize << (15 - cl);
+            if weight > 32768 - kraft {
+                return None;
+            }
+            kraft += weight;
+            syms += 1;
+        }
+        i += 1;
+    }
+    if syms > 1 && kraft != 32768 {
+        return None;
+    }
+    Some((syms, kraft))
+}
+
+/// Brotli insert-and-copy command code stream verifier (`marbhttp-body/src/brotli.rs::BrotliTables`).
+/// Validates every RFC 7932 command code `< 704` (`specs.brotli_command_code_valid_spec`) and
+/// counts implicit-zero-distance commands (`cmd < 128`).
+#[total]
+pub fn brotli_command_length_decode_loop(cmds: &[u16]) -> Option<(usize, usize)>
+    ensures { (total : ℕ) → (zero_dist : ℕ) → result ≡ Some (total, zero_dist) → (total ≡ length cmds.now) × (zero_dist ≤ total) }
+{
+    let n = cmds.len();
+    let mut i = 0usize;
+    let mut zero_dist = 0usize;
+    while i < n {
+        let c = cmds[i] as usize;
+        if c >= 704 {
+            return None;
+        }
+        if c < 128 {
+            zero_dist += 1;
+        }
+        i += 1;
+    }
+    Some((n, zero_dist))
+}
+
+/// Brotli meta-block header stream scanner (`marbhttp-body/src/brotli.rs::BrotliTables`).
+/// Walks `(mlen_lo, mlen_mid, mlen_hi, flags)` 4-byte meta-block descriptors, enforcing
+/// RFC 7932 `mlen <= 16_777_216` (`specs.brotli_metablock_len_valid_spec`) and total `max_out`.
+#[total]
+pub fn brotli_metablock_header_scan(buf: &[u8], max_out: usize) -> Option<(usize, usize)>
+    ensures { (blocks : ℕ) → (total_out : ℕ) → result ≡ Some (blocks, total_out) → total_out ≤ max_out }
+{
+    let n = buf.len();
+    let mut pos = 0usize;
+    let mut blocks = 0usize;
+    let mut total_out = 0usize;
+    let mut saw_last = false;
+    while pos + 4 <= n {
+        let mlen = (buf[pos] as usize) | ((buf[pos + 1] as usize) << 8) | ((buf[pos + 2] as usize) << 16);
+        let flags = buf[pos + 3];
+        if mlen > 16_777_216 || mlen > max_out - total_out {
+            return None;
+        }
+        total_out += mlen;
+        blocks += 1;
+        pos += 4;
+        if (flags & 0x01) != 0 {
+            saw_last = true;
+            break;
+        }
+    }
+    if !saw_last {
+        return None;
+    }
+    Some((blocks, total_out))
+}
+
+/// Deflate dynamic Huffman HLIT/HDIST/HCLEN tree-length verifier (`marbhttp-body/src/codec.rs::DeflateDecoder`).
+/// Checks RFC 1951 dynamic header counts (`specs.deflate_dynamic_counts_valid_spec`) and
+/// validates every code length in `clens` is `<= 15` with non-zero EOB symbol (index 256).
+#[total]
+pub fn deflate_dynamic_tree_lengths_loop(clens: &[u8], hlit: usize, hdist: usize, hclen: usize) -> Option<usize>
+    ensures { (specs.deflate_dynamic_counts_valid_spec hlit hdist hclen ≡ false) → result ≡ None }
+    ensures { (nz : ℕ) → result ≡ Some nz → nz ≤ length clens.now }
+{
+    if hlit < 257 || hlit > 286 || hdist < 1 || hdist > 32 || hclen < 4 || hclen > 19 {
+        return None;
+    }
+    let need = hlit + hdist;
+    if clens.len() < need {
+        return None;
+    }
+    if clens[256] == 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut nz = 0usize;
+    while i < need {
+        if clens[i] > 15 {
+            return None;
+        }
+        if clens[i] > 0 {
+            nz += 1;
+        }
+        i += 1;
+    }
+    Some(nz)
+}
+
+/// Deflate LZ77 literal/backreference copy-bounds walker (`marbhttp-body/src/codec.rs::DeflateDecoder`).
+/// Walks `(is_match, len_or_lit, dist)` 3-word tokens, enforcing RFC 1951 copy bounds
+/// (`specs.deflate_lz77_copy_valid_spec`) and window distance `<= 32768`.
+#[total]
+pub fn deflate_lz77_copy_bounds_loop(tokens: &[u16], max_out: usize) -> Option<usize>
+    ensures { (out_len : ℕ) → result ≡ Some out_len → out_len ≤ max_out }
+{
+    let n = tokens.len();
+    if (n % 3) != 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut out_len = 0usize;
+    while i + 2 < n {
+        let is_match = tokens[i];
+        let val = tokens[i + 1] as usize;
+        let dist = tokens[i + 2] as usize;
+        if is_match == 0 {
+            if out_len >= max_out {
+                return None;
+            }
+            out_len += 1;
+        } else {
+            if dist == 0 || dist > 32768 || dist > out_len || val < 3 || val > 258 {
+                return None;
+            }
+            if val > max_out - out_len {
+                return None;
+            }
+            out_len += val;
+        }
+        i += 3;
+    }
+    Some(out_len)
+}
+
+/// Zlib RFC 1950 header + optional FDICT + Adler-32 checksum walk (`marbhttp-body/src/codec.rs::ZlibDecoder`).
+/// Validates CMF/FLG (`specs.zlib_cmf_flg_valid_spec`), skips 4-byte DICTID when FDICT is set
+/// (`specs.zlib_has_fdict_spec`), and verifies 4-byte Adler-32 trailer presence.
+#[total]
+pub fn zlib_fdict_adler32_walk(buf: &[u8]) -> Option<(bool, usize, u32)>
+    ensures { (fdict : bool) → (pay_len : ℕ) → (adler : ℕ) → result ≡ Some (fdict, pay_len, adler) → pay_len ≤ length buf.now }
+{
+    let n = buf.len();
+    if n < 6 {
+        return None;
+    }
+    let cmf = buf[0] as usize;
+    let flg = buf[1] as usize;
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 || ((cmf * 256 + flg) % 31) != 0 {
+        return None;
+    }
+    let has_fdict = (flg & 0x20) != 0;
+    let hdr_len = if has_fdict { 6usize } else { 2usize };
+    if n < hdr_len + 4 {
+        return None;
+    }
+    let pay_end = n - 4;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    let mut i = hdr_len;
+    while i < pay_end {
+        s1 = (s1 + (buf[i] as u32)) % 65521;
+        s2 = (s2 + s1) % 65521;
+        i += 1;
+    }
+    let adler = (s2 << 16) | s1;
+    Some((has_fdict, pay_end - hdr_len, adler))
+}
+
+/// Gzip RFC 1952 header + flags + CRC32/ISIZE 8-byte trailer walk (`marbhttp-body/src/codec.rs::GzipDecoder`).
+/// Validates magic/CM (`specs.gzip_magic_cm_valid_spec`), reserved flag bits (`specs.gzip_reserved_flags_zero_spec`),
+/// FEXTRA/FNAME/FCOMMENT/FHCRC optional sections, and extracts 8-byte trailer ISIZE.
+#[total]
+pub fn gzip_crc32_isize_trailer_walk(buf: &[u8]) -> Option<(usize, u32)>
+    ensures { (pay_len : ℕ) → (isize_val : ℕ) → result ≡ Some (pay_len, isize_val) → pay_len ≤ length buf.now }
+{
+    let n = buf.len();
+    if n < 18 {
+        return None;
+    }
+    if buf[0] != 0x1F || buf[1] != 0x8B || buf[2] != 8 {
+        return None;
+    }
+    let flg = buf[3];
+    if (flg & 0xE0) != 0 {
+        return None;
+    }
+    let mut pos = 10usize;
+    let trailer_start = n - 8;
+    if (flg & 0x04) != 0 {
+        if pos + 2 > trailer_start {
+            return None;
+        }
+        let xlen = (buf[pos] as usize) | ((buf[pos + 1] as usize) << 8);
+        pos += 2;
+        if xlen > trailer_start - pos {
+            return None;
+        }
+        pos += xlen;
+    }
+    if (flg & 0x08) != 0 {
+        let mut fname_pos = pos;
+        while fname_pos < trailer_start && buf[fname_pos] != 0 {
+            fname_pos += 1;
+        }
+        if fname_pos >= trailer_start {
+            return None;
+        }
+        pos = fname_pos + 1;
+    }
+    if (flg & 0x10) != 0 {
+        let mut fcomment_pos = pos;
+        while fcomment_pos < trailer_start && buf[fcomment_pos] != 0 {
+            fcomment_pos += 1;
+        }
+        if fcomment_pos >= trailer_start {
+            return None;
+        }
+        pos = fcomment_pos + 1;
+    }
+    if (flg & 0x02) != 0 {
+        if pos + 2 > trailer_start {
+            return None;
+        }
+        pos += 2;
+    }
+    let isize_val = (buf[n - 4] as u32)
+        | ((buf[n - 3] as u32) << 8)
+        | ((buf[n - 2] as u32) << 16)
+        | ((buf[n - 1] as u32) << 24);
+    Some((trailer_start - pos, isize_val))
+}

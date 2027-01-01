@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_compression_contracts.crate.given use
+    hpack_dynamic_table_evict_loop-given,
+    hpack_huffman_eos_padding_scan-given,
+    hpack_ring_buffer_lookup_loop-given,
+    qpack_blocked_streams_accounting_loop-given,
+    qpack_decoder_stream_walk-given,
+    qpack_encoder_stream_walk-given,
     count_prefixed_int_continuations-given,
     decode_prefixed_int_sequence-given,
     decode_prefixed_int_slice-given,
@@ -1071,4 +1077,60 @@ qpack_dyn_sec_refs_apply_scan = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub hpack_dynamic_table_evict_loop {𝓁} : hpack_dynamic_table_evict_loop-given {𝓁, _}
+hpack_dynamic_table_evict_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.entry_sizes.now)
+    × (now.i ≤ now.n)
+    × (now.rem ≤ now.cur_size);
+  loop-i-measure = λ now. length now.entry_sizes - now.i;
+}
+
+abbrev pub hpack_ring_buffer_lookup_loop {𝓁} : hpack_ring_buffer_lookup_loop-given {𝓁, _}
+hpack_ring_buffer_lookup_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.rel_indices.now)
+    × (now.cap ≡ length now.slot_sizes.now)
+    × (now.i ≤ now.n)
+    × (now.total_bytes ≤ now.max_list_size);
+  loop-i-measure = λ now. length now.rel_indices - now.i;
+}
+
+abbrev pub hpack_huffman_eos_padding_scan {𝓁} : hpack_huffman_eos_padding_scan-given {𝓁, _}
+hpack_huffman_eos_padding_scan = record {
+  loop-bit = λ now.
+    (now.bit ≤ now.pad_bits)
+    × (now.pad_bits ≤ 7);
+  loop-bit-measure = λ now. now.pad_bits - now.bit;
+}
+
+abbrev pub qpack_encoder_stream_walk {𝓁} : qpack_encoder_stream_walk-given {𝓁, _}
+qpack_encoder_stream_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.stream.now)
+    × (now.pos ≤ now.n)
+    × (now.ops ≤ now.max_ops);
+  loop-pos-measure = λ now. length now.stream - now.pos;
+}
+
+abbrev pub qpack_decoder_stream_walk {𝓁} : qpack_decoder_stream_walk-given {𝓁, _}
+qpack_decoder_stream_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.stream.now)
+    × (now.pos ≤ now.n)
+    × (now.ops ≤ now.max_ops)
+    × (now.acks + now.cancels ≤ now.ops);
+  loop-pos-measure = λ now. length now.stream - now.pos;
+}
+
+abbrev pub qpack_blocked_streams_accounting_loop {𝓁} : qpack_blocked_streams_accounting_loop-given {𝓁, _}
+qpack_blocked_streams_accounting_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.stream_rics.now)
+    × (now.i ≤ now.n)
+    × (now.unblocked + now.blocked ≡ now.i)
+    × (now.blocked ≤ now.max_blocked_streams);
+  loop-i-measure = λ now. length now.stream_rics - now.i;
 }

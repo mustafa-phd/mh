@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.chunked_body_contracts.crate.given use
+    chunked_trailer_headers_scan_loop-given,
     accumulate_chunk_hex_digits_bounded-given,
     chunked_stream_frame_walk_slice-given,
     chunked_trailer_lines_validate_slice-given,
@@ -248,4 +249,17 @@ chunked_framing_keep_alive_scan = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub chunked_trailer_headers_scan_loop {𝓁} : chunked_trailer_headers_scan_loop-given {𝓁, _}
+chunked_trailer_headers_scan_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.cnt ≤ now.max_trailers);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+  loop-scan_pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.scan_pos ≤ now.n);
+  loop-scan_pos-measure = λ now. length now.buf - now.scan_pos;
 }

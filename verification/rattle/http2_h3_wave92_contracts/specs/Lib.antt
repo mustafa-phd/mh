@@ -1,5 +1,41 @@
-from RattleGenerated.Prelude use List, [], min, ℕ, ◌∷◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, min, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌∷◌
 
 abbrev pub min_list_spec : ℕ → List ℕ → ℕ
 min_list_spec acc [] = acc
 min_list_spec acc (x ∷ rest) = min_list_spec (min acc x) rest
+
+abbrev pub hpack_stream_finish_ok_spec : ℕ → Bool
+hpack_stream_finish_ok_spec tail_len = eqb tail_len 0
+
+abbrev pub hpack_stream_account_entry_spec : ℕ → ℕ → ℕ → ℕ → Option ℕ
+hpack_stream_account_entry_spec decoded name_len val_len max_list =
+  let entry_sz = name_len + val_len + 32 in
+  cond (leb decoded max_list && leb entry_sz (max_list - decoded)) (Some (decoded + entry_sz)) None
+
+abbrev pub h3_data_chunk_size_spec : ℕ → ℕ → ℕ
+h3_data_chunk_size_spec remaining max_frame = min remaining max_frame
+
+abbrev pub h2_track_min_table_size_spec : ℕ → ℕ → ℕ
+h2_track_min_table_size_spec cur_min val = min cur_min val
+
+abbrev pub h3_clamp_varint_spec : ℕ → ℕ
+h3_clamp_varint_spec v = min v 4611686018427387903
+
+abbrev pub h3_goaway_disposition_spec : Bool → ℕ → ℕ → ℕ
+h3_goaway_disposition_spec has_goaway goaway_id stream_id =
+  cond has_goaway (cond (ltb stream_id goaway_id) 1 2) 0
+
+abbrev pub h2_effective_send_budget_spec : ℕ → ℕ → ℕ → ℕ
+h2_effective_send_budget_spec payload conn_win stream_win =
+  min payload (min conn_win stream_win)
+
+abbrev pub h2_immutable_bool_setting_spec : Bool → Bool → ℕ → Option Bool
+h2_immutable_bool_setting_spec has_prev prev val =
+  cond (eqb val 0) (cond has_prev (cond prev None (Some false)) (Some false))
+    (cond (eqb val 1) (cond has_prev (cond prev (Some true) None) (Some true)) None)
+
+abbrev pub stalled_swap_remove_len_spec : ℕ → ℕ → Option ℕ
+stalled_swap_remove_len_spec idx len =
+  cond (ltb idx len) (Some (len - 1)) None
+

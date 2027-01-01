@@ -21,6 +21,7 @@ pub fn cors_origin_allowed_with_creds(origin_kind: u8, allow_credentials: bool) 
     ensures { allow_credentials ≡ true → origin_kind ≡ 2 → result ≡ false }
     ensures { origin_kind ≡ 0 → result ≡ true }
     ensures { allow_credentials ≡ false → result ≡ true }
+    ensures { result ≡ specs.cors_origin_with_creds_spec origin_kind allow_credentials }
 {
     !allow_credentials || origin_kind == 0
 }
@@ -32,6 +33,7 @@ pub fn classify_redirect_relation(is_same_origin: bool, is_scheme_downgrade: boo
     ensures { is_scheme_downgrade ≡ true → result ≡ 2 }
     ensures { is_scheme_downgrade ≡ false → is_same_origin ≡ true → result ≡ 0 }
     ensures { is_scheme_downgrade ≡ false → is_same_origin ≡ false → result ≡ 1 }
+    ensures { result ≡ specs.classify_redirect_relation_spec is_same_origin is_scheme_downgrade }
 {
     if is_scheme_downgrade {
         2
@@ -51,6 +53,7 @@ pub fn redirect_should_keep_header(relation: u8, is_sensitive: bool, is_referer:
     ensures { is_sensitive ≡ true → 1 ≤ relation → result ≡ false }
     ensures { is_referer ≡ true → relation ≡ 2 → result ≡ false }
     ensures { relation ≡ 0 → result ≡ true }
+    ensures { result ≡ specs.redirect_keep_header_spec relation is_sensitive is_referer }
 {
     if relation == 0 {
         true
@@ -77,6 +80,7 @@ pub fn rfc9111_corrected_age(
     ensures { result ≡ max (response_time - date_value) age_value + resident_time }
     ensures { age_value ≤ result }
     ensures { resident_time ≤ result }
+    ensures { result ≡ specs.rfc9111_corrected_age_spec response_time date_value age_value resident_time }
 {
     let apparent = if response_time > date_value {
         response_time - date_value
@@ -131,6 +135,7 @@ pub fn evaluate_fetch_metadata_policy(site: u8, mode: u8, dest: u8, is_safe_meth
     ensures { site ≡ 1 → mode ≡ 0 → result ≡ false }
     ensures { site ≡ 1 → dest ≡ 1 → result ≡ false }
     ensures { site ≡ 1 → is_safe_method ≡ true → mode ≡ 1 → dest ≡ 0 → result ≡ true }
+    ensures { result ≡ specs.fetch_metadata_allow_spec site mode dest is_safe_method }
 {
     if site == 0 {
         true
@@ -145,6 +150,7 @@ pub fn is_csp_ws_byte(b: u8) -> bool
     ensures { b ≡ 32 → result ≡ true }
     ensures { b ≡ 9 → result ≡ true }
     ensures { b ≢ 32 → b ≢ 9 → result ≡ false }
+    ensures { result ≡ specs.is_csp_ws_byte_spec b }
 {
     b == 32 || b == 9
 }
@@ -163,6 +169,7 @@ pub fn is_csp_directive_name_byte(b: u8) -> bool
 pub fn cors_origin_tab_slot_ok(count: usize) -> bool
     ensures { count ≤ 96 → result ≡ true }
     ensures { 96 < count → result ≡ false }
+    ensures { result ≡ specs.cors_origin_tab_slot_ok_spec count }
 {
     count <= 96
 }
@@ -174,6 +181,7 @@ pub fn hsts_max_age_accumulate(acc: u64, digit: u8) -> Option<u64>
     requires { digit ≤ 9 }
     ensures { acc > (18446744073709551615 - digit) / 10 → result ≡ None }
     ensures { acc ≤ (18446744073709551615 - digit) / 10 → result ≡ Some (acc * 10 + digit) }
+    ensures { result ≡ specs.hsts_max_age_step_spec acc digit }
 {
     let d = digit as u64;
     if acc > (18446744073709551615 - d) / 10 {

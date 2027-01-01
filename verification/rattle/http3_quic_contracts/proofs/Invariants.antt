@@ -2,6 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http3_quic_contracts.crate.given use
+    h3_capsule_stream_walk-given,
+    h3_frame_stream_dispatch_walk-given,
+    masque_ip_prefix_route_walk-given,
+    wt_stream_header_walk-given,
     decode_capsule_header_slice-given,
     decode_h3_frame_header_slice-given,
     h3_capsule_dispatch_loop-given,
@@ -361,4 +365,41 @@ masque_ip_octets_write_bounds = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h3_frame_stream_dispatch_walk {𝓁} : h3_frame_stream_dispatch_walk-given {𝓁, _}
+h3_frame_stream_dispatch_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.frames ≤ now.max_frames)
+    × (now.grease ≤ now.frames);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub h3_capsule_stream_walk {𝓁} : h3_capsule_stream_walk-given {𝓁, _}
+h3_capsule_stream_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.caps ≤ now.max_capsules);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub wt_stream_header_walk {𝓁} : wt_stream_header_walk-given {𝓁, _}
+wt_stream_header_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.uni_cnt + now.bidi_cnt ≤ now.max_sessions);
+  loop-pos-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub masque_ip_prefix_route_walk {𝓁} : masque_ip_prefix_route_walk-given {𝓁, _}
+masque_ip_prefix_route_walk = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.entries.now)
+    × (now.pos ≤ now.n)
+    × (now.v4_cnt + now.v6_cnt ≤ now.max_routes);
+  loop-pos-measure = λ now. length now.entries - now.pos;
 }

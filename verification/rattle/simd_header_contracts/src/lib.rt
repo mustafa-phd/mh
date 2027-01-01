@@ -17,6 +17,7 @@ pub fn simd_window_in_bounds(pos: usize, width: usize, len: usize) -> bool
     ensures { result ≡ true → pos + width ≤ len }
     ensures { result ≡ false → len - pos < width }
     ensures { pos + width ≤ len → result ≡ true }
+    ensures { result ≡ specs.simd_window_in_bounds_spec pos width len }
 {
     len - pos >= width
 }
@@ -32,6 +33,7 @@ pub fn avx2_short_tail_shift(rem: usize, total: usize) -> usize
     ensures { result ≡ 32 - rem }
     ensures { result < 32 }
     ensures { (total - 32) + 32 ≤ total }
+    ensures { result ≡ specs.avx2_short_tail_shift_spec rem total }
 {
     32 - rem
 }
@@ -61,6 +63,7 @@ pub fn avx2_long_loop_step(chunk_base: usize, stride: usize, safe_end: usize, to
     requires { (stride ≡ 64) ⊎ (stride ≡ 128) }
     ensures { safe_end - chunk_base < stride → result ≡ None }
     ensures { stride ≤ safe_end - chunk_base → result ≡ Some (chunk_base + stride) }
+    ensures { result ≡ specs.avx2_long_loop_step_spec chunk_base stride safe_end total }
 {
     if safe_end - chunk_base < stride {
         None
@@ -78,6 +81,7 @@ pub fn bitmask_next_pos(base: usize, tz: usize, width: usize, len: usize) -> usi
     ensures { result ≡ base + tz + 1 }
     ensures { base < result }
     ensures { result ≤ len }
+    ensures { result ≡ specs.bitmask_next_pos_spec base tz width len }
 {
     base + tz + 1
 }
@@ -104,6 +108,7 @@ pub fn validate_header_line_bounds(
         line_start ≤ name_end → name_end ≤ colon_pos → colon_pos < val_start
         → val_start ≤ val_end → val_end ≤ line_end → line_end ≤ len → result ≡ true
     }
+    ensures { result ≡ specs.header_line_bounds_valid_spec line_start name_end colon_pos val_start val_end line_end len }
 {
     line_start <= name_end
         && name_end <= colon_pos
@@ -120,6 +125,7 @@ pub fn push_header_prefix(written: usize, max_headers: usize) -> Option<usize>
     requires { written ≤ max_headers }
     ensures { written ≡ max_headers → result ≡ None }
     ensures { written < max_headers → result ≡ Some (written + 1) }
+    ensures { result ≡ specs.push_header_prefix_spec written max_headers }
 {
     if written == max_headers {
         None

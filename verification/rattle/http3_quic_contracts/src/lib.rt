@@ -16,6 +16,7 @@ ghost { from native.List use get_elem? as item_at };
 pub fn accept_critical_uni_stream(already_open: bool) -> bool
     ensures { already_open ≡ true → result ≡ false }
     ensures { already_open ≡ false → result ≡ true }
+    ensures { result ≡ specs.accept_critical_uni_spec already_open }
 {
     !already_open
 }
@@ -26,6 +27,7 @@ pub fn validate_goaway_monotonic(has_prev: bool, prev_id: u64, new_id: u64) -> b
     ensures { has_prev ≡ false → result ≡ true }
     ensures { has_prev ≡ true → new_id > prev_id → result ≡ false }
     ensures { has_prev ≡ true → new_id ≤ prev_id → result ≡ true }
+    ensures { result ≡ specs.goaway_monotonic_spec has_prev prev_id new_id }
 {
     !has_prev || new_id <= prev_id
 }
@@ -36,6 +38,7 @@ pub fn wt_consume_credit(used: u64, add: u64, peer_max: u64) -> Option<u64>
     requires { used ≤ peer_max }
     ensures { add > peer_max - used → result ≡ None }
     ensures { add ≤ peer_max - used → result ≡ Some (used + add) }
+    ensures { result ≡ specs.wt_consume_credit_spec used add peer_max }
 {
     if add > peer_max - used {
         None
@@ -50,6 +53,7 @@ pub fn prefix_reassembly_append(buf_len: usize, data_len: usize, max_buf: usize)
     requires { buf_len ≤ max_buf }
     ensures { data_len > max_buf - buf_len → result ≡ None }
     ensures { data_len ≤ max_buf - buf_len → result ≡ Some (buf_len + data_len) }
+    ensures { result ≡ specs.prefix_reassembly_append_spec buf_len data_len max_buf }
 {
     if data_len > max_buf - buf_len {
         None
@@ -65,6 +69,7 @@ pub fn masque_quarter_stream_id(stream_id: u64) -> Option<u64>
     ensures { stream_id % 4 ≢ 0 → result ≡ None }
     ensures { stream_id > 4611686018427387903 → result ≡ None }
     ensures { stream_id % 4 ≡ 0 → stream_id ≤ 4611686018427387903 → result ≡ Some (stream_id / 4) }
+    ensures { result ≡ specs.masque_quarter_stream_id_spec stream_id }
 {
     if stream_id % 4 != 0 || stream_id > 4611686018427387903 {
         None
@@ -81,6 +86,7 @@ pub fn is_valid_masque_prefix_len(is_ipv6: bool, prefix_len: u8) -> bool
     ensures { is_ipv6 ≡ true → prefix_len > 128 → result ≡ false }
     ensures { is_ipv6 ≡ false → 1 ≤ prefix_len → prefix_len ≤ 32 → result ≡ true }
     ensures { is_ipv6 ≡ true → 1 ≤ prefix_len → prefix_len ≤ 128 → result ≡ true }
+    ensures { result ≡ specs.masque_prefix_len_valid_spec is_ipv6 prefix_len }
 {
     let max_bits = if is_ipv6 { 128 } else { 32 };
     prefix_len >= 1 && prefix_len <= max_bits
@@ -127,6 +133,7 @@ pub fn h3_max_concurrent_streams_admit(active: u64, max_streams: u64) -> Option<
     ensures { max_streams ≡ 0 → result ≡ None }
     ensures { active ≡ max_streams → result ≡ None }
     ensures { active < max_streams → result ≡ Some (active + 1) }
+    ensures { result ≡ specs.h3_stream_cap_admit_spec active max_streams }
 {
     if active == max_streams {
         None
@@ -143,6 +150,7 @@ pub fn wt_session_cap_admit(active_sessions: u64, max_sessions: u64) -> Option<u
     ensures { max_sessions ≡ 0 → result ≡ None }
     ensures { active_sessions ≡ max_sessions → result ≡ None }
     ensures { active_sessions < max_sessions → result ≡ Some (active_sessions + 1) }
+    ensures { result ≡ specs.wt_session_cap_admit_spec active_sessions max_sessions }
 {
     if active_sessions == max_sessions {
         None
@@ -158,6 +166,7 @@ pub fn h3_datagram_payload_fits(quarter_id_len: usize, payload_len: usize, max_d
     ensures { max_dgram < quarter_id_len → result ≡ false }
     ensures { quarter_id_len ≤ max_dgram → payload_len > max_dgram - quarter_id_len → result ≡ false }
     ensures { quarter_id_len ≤ max_dgram → payload_len ≤ max_dgram - quarter_id_len → result ≡ true }
+    ensures { result ≡ specs.h3_datagram_payload_fits_spec quarter_id_len payload_len max_dgram }
 {
     quarter_id_len <= max_dgram && payload_len <= max_dgram - quarter_id_len
 }
@@ -169,6 +178,7 @@ pub fn h3_field_section_size_admit(used: usize, entry_size: usize, max_size: usi
     requires { used ≤ max_size }
     ensures { entry_size > max_size - used → result ≡ None }
     ensures { entry_size ≤ max_size - used → result ≡ Some (used + entry_size) }
+    ensures { result ≡ specs.h3_field_section_admit_spec used entry_size max_size }
 {
     if entry_size > max_size - used {
         None
@@ -1715,4 +1725,163 @@ pub fn masque_ip_octets_write_bounds(
         }
     }
     Some((items, total_payload, pos))
+}
+
+/// HTTP/3 RFC 9114 §7 frame stream dispatcher (`marbhttp-h3/src/quic.rs::parse_quic_packet_header`).
+/// Walks `(varint type, varint len, payload)` frames, rejecting reserved HTTP/2 frame types
+/// (`specs.h3_is_reserved_h2_frame_type_spec`) and counting GREASE frames (`specs.h3_is_grease_frame_type_spec`).
+#[total]
+pub fn h3_frame_stream_dispatch_walk(buf: &[u8], max_frames: usize) -> Option<(usize, usize, usize)>
+    ensures { (frames : ℕ) → (grease : ℕ) → (consumed : ℕ) → result ≡ Some (frames, grease, consumed) → (frames ≤ max_frames) × (grease ≤ frames) × (consumed ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = 0usize;
+    let mut frames = 0usize;
+    let mut grease = 0usize;
+    while pos < n {
+        if frames >= max_frames {
+            return None;
+        }
+        // Decode 1-byte or 2-byte varint frame type
+        let t0 = buf[pos];
+        let t_tag = t0 >> 6;
+        let (ftype, t_len) = if t_tag == 0 {
+            ((t0 & 0x3F) as u64, 1usize)
+        } else if t_tag == 1 {
+            if pos + 2 > n {
+                return None;
+            }
+            ((((t0 & 0x3F) as u64) << 8) | (buf[pos + 1] as u64), 2usize)
+        } else {
+            return None;
+        };
+        pos += t_len;
+        if ftype == 2 || ftype == 6 || ftype == 8 || ftype == 9 {
+            return None;
+        }
+        if pos >= n {
+            return None;
+        }
+        let l0 = buf[pos];
+        if (l0 >> 6) != 0 {
+            return None;
+        }
+        let flen = (l0 & 0x3F) as usize;
+        pos += 1;
+        if flen > n - pos {
+            return None;
+        }
+        pos += flen;
+        if ftype >= 33 && ((ftype - 33) % 31) == 0 {
+            grease += 1;
+        }
+        frames += 1;
+    }
+    Some((frames, grease, pos))
+}
+
+/// RFC 9297 §3.2 HTTP Capsule stream walker (`marbhttp-h3/src/masque.rs::decode_h3_masque_datagram`).
+/// Walks `(capsule_type, capsule_len, payload)` capsules enforcing `capsule_len <= max_capsule_len`
+/// (`specs.h3_capsule_len_valid_spec`).
+#[total]
+pub fn h3_capsule_stream_walk(buf: &[u8], max_capsule_len: usize, max_capsules: usize) -> Option<(usize, usize)>
+    ensures { (caps : ℕ) → (consumed : ℕ) → result ≡ Some (caps, consumed) → (caps ≤ max_capsules) × (consumed ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = 0usize;
+    let mut caps = 0usize;
+    while pos < n {
+        if caps >= max_capsules || pos + 2 > n {
+            return None;
+        }
+        let t0 = buf[pos];
+        if (t0 >> 6) != 0 {
+            return None;
+        }
+        let l0 = buf[pos + 1];
+        if (l0 >> 6) != 0 {
+            return None;
+        }
+        let clen = (l0 & 0x3F) as usize;
+        pos += 2;
+        if clen > max_capsule_len || clen > n - pos {
+            return None;
+        }
+        pos += clen;
+        caps += 1;
+    }
+    Some((caps, pos))
+}
+
+/// WebTransport over HTTP/3 stream header walk (`marbhttp-h3/src/webtransport.rs::parse_webtransport_request`).
+/// Validates a sequence of `(kind_byte, session_id_byte)` WebTransport stream headers against
+/// RFC/draft signal codes (`specs.wt_uni_stream_type_valid_spec`, `specs.wt_bidi_signal_valid_spec`).
+#[total]
+pub fn wt_stream_header_walk(buf: &[u8], max_sessions: usize) -> Option<(usize, usize)>
+    ensures { (uni_cnt : ℕ) → (bidi_cnt : ℕ) → result ≡ Some (uni_cnt, bidi_cnt) → (uni_cnt + bidi_cnt) ≤ max_sessions }
+{
+    let n = buf.len();
+    if (n % 2) != 0 {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut uni_cnt = 0usize;
+    let mut bidi_cnt = 0usize;
+    while pos + 1 < n {
+        if uni_cnt + bidi_cnt >= max_sessions {
+            return None;
+        }
+        let sig = buf[pos];
+        let sid = buf[pos + 1];
+        if (sid >> 6) != 0 {
+            return None;
+        }
+        if sig == 0x54 {
+            uni_cnt += 1;
+        } else if sig == 0x41 {
+            bidi_cnt += 1;
+        } else {
+            return None;
+        }
+        pos += 2;
+    }
+    Some((uni_cnt, bidi_cnt))
+}
+
+/// RFC 9484 CONNECT-IP address/route capsule prefix walk (`marbhttp-h3/src/masque.rs::decode_route_entry`).
+/// Walks `(ip_ver, prefix_len)` pairs and checks IPv4 `<= 32` / IPv6 `<= 128`
+/// (`specs.masque_prefix_len_valid_spec`).
+#[total]
+pub fn masque_ip_prefix_route_walk(entries: &[u8], max_routes: usize) -> Option<(usize, usize)>
+    ensures { (v4_cnt : ℕ) → (v6_cnt : ℕ) → result ≡ Some (v4_cnt, v6_cnt) → (v4_cnt + v6_cnt) ≤ max_routes }
+{
+    let n = entries.len();
+    if (n % 2) != 0 {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut v4_cnt = 0usize;
+    let mut v6_cnt = 0usize;
+    while pos + 1 < n {
+        if v4_cnt + v6_cnt >= max_routes {
+            return None;
+        }
+        let ver = entries[pos];
+        let plen = entries[pos + 1];
+        if ver == 4 {
+            if plen > 32 {
+                return None;
+            }
+            v4_cnt += 1;
+        } else if ver == 6 {
+            if plen > 128 {
+                return None;
+            }
+            v6_cnt += 1;
+        } else {
+            return None;
+        }
+        pos += 2;
+    }
+    Some((v4_cnt, v6_cnt))
 }

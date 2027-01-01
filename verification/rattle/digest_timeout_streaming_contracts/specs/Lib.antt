@@ -1,5 +1,6 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use Bool, List, [], cond, drop, eqb, false, true, ℕ, ◌∷◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub find_lf_go : ℕ → List ℕ → ℕ
 find_lf_go idx [] = idx
@@ -13,4 +14,34 @@ bytes_eq_spec [] [] = true
 bytes_eq_spec [] (_ ∷ _) = false
 bytes_eq_spec (_ ∷ _) [] = false
 bytes_eq_spec (x ∷ xs) (y ∷ ys) = cond (eqb x y) (bytes_eq_spec xs ys) false
+
+abbrev pub digest_sha256_len_valid_spec : ℕ → Bool
+digest_sha256_len_valid_spec len = eqb len 32
+
+abbrev pub digest_sha512_len_valid_spec : ℕ → Bool
+digest_sha512_len_valid_spec len = eqb len 64
+
+abbrev pub digest_len_supported_spec : ℕ → Bool
+digest_len_supported_spec len = eqb len 32 || eqb len 64
+
+abbrev pub timeout_remaining_spec : ℕ → ℕ → ℕ
+timeout_remaining_spec deadline now_ms =
+  cond (leb now_ms deadline) (deadline - now_ms) 0
+
+abbrev pub timeout_expired_spec : ℕ → ℕ → Bool
+timeout_expired_spec deadline now_ms = leb deadline now_ms
+
+abbrev pub fixed_body_advance_spec : ℕ → ℕ → ℕ → Option ℕ
+fixed_body_advance_spec read_so_far chunk expected =
+  cond (leb read_so_far expected && leb chunk (expected - read_so_far))
+    (Some (read_so_far + chunk))
+    None
+
+abbrev pub streaming_rate_ok_spec : ℕ → ℕ → ℕ → Bool
+streaming_rate_ok_spec bytes_read min_bytes elapsed_ok =
+  leb min_bytes bytes_read || eqb elapsed_ok 0
+
+abbrev pub sf_binary_delim_valid_spec : ℕ → ℕ → Bool
+sf_binary_delim_valid_spec first_b last_b = eqb first_b 58 && eqb last_b 58
+
 

@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_contracts.crate.given use
+    h2_frame_stream_walk_loop-given,
     apply_window_updates_batch-given,
     h2_flow_control_window_trace-given,
     h2_frame_stream_parse_loop-given,
@@ -152,4 +153,13 @@ h2_client_preface_verify_scan = record {
     × (now.seg_start ≤ now.scan_i)
     × (now.scan_i ≤ now.n);
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+}
+
+abbrev pub h2_frame_stream_walk_loop {𝓁} : h2_frame_stream_walk_loop-given {𝓁, _}
+h2_frame_stream_walk_loop = record {
+  loop-pos = λ now.
+    (now.n ≡ length now.buf.now)
+    × (now.pos ≤ now.n)
+    × (now.frames ≤ now.max_frames);
+  loop-pos-measure = λ now. length now.buf - now.pos;
 }

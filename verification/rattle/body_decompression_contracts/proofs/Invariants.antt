@@ -3,9 +3,12 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use
     bounded_decoder_progress_stream_loop-given,
+    compression_dict_window_guard_loop-given,
     content_encoding_chain_validate_loop-given,
+    content_encoding_header_layers_scan-given,
     crc32_chunked_fold_length_loop-given,
     decompression_guard_chunk_stream_ok-given,
+    decompression_stacked_pipeline_budget_loop-given,
     deflate_inflate_token_stream_bounds-given,
     lz77_window_copy_overlap_bounds-given,
     validate_decompressed_chunk_stream-given,
@@ -559,4 +562,32 @@ decomp_multi_layer_ratio_compound_guard = record {
     × (now.total_out ≤ now.max_out_bytes)
     × (now.peak_ratio ≤ now.max_ratio);
   loop-i-measure = λ now. length now.in_chunks - now.i;
+}
+
+abbrev pub decompression_stacked_pipeline_budget_loop {𝓁} : decompression_stacked_pipeline_budget_loop-given {𝓁, _}
+decompression_stacked_pipeline_budget_loop = record {
+  loop-i = λ now.
+    (now.n ≡ length now.layer_outs.now)
+    × (now.i ≤ now.n)
+    × (now.n ≤ now.max_depth);
+  loop-i-measure = λ now. length now.layer_outs - now.i;
+}
+
+abbrev pub compression_dict_window_guard_loop {𝓁} : compression_dict_window_guard_loop-given {𝓁, _}
+compression_dict_window_guard_loop = record {
+  loop-i = λ now.
+    (length now.expected_sha.now ≡ 32)
+    × (length now.actual_sha.now ≡ 32)
+    × (now.i ≤ 32);
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub content_encoding_header_layers_scan {𝓁} : content_encoding_header_layers_scan-given {𝓁, _}
+content_encoding_header_layers_scan = record {
+  loop-i = λ now.
+    (now.n ≡ length now.hdr.now)
+    × (now.i ≤ now.n)
+    × (1 ≤ now.layers)
+    × (now.layers ≤ now.max_layers);
+  loop-i-measure = λ now. length now.hdr - now.i;
 }

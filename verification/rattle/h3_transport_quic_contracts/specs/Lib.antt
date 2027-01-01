@@ -1,6 +1,7 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], cond, leb, length, ltb, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, leb, length, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌∷◌
 
 abbrev pub quic_varint_len_from_byte : ℕ → ℕ
 quic_varint_len_from_byte b =
@@ -21,3 +22,42 @@ decode_quic_varint_spec (b0 ∷ rest) =
   cond (leb need (suc (length rest)))
     (Some (decode_varint_bytes_go (need - 1) rest first_val, need))
     None
+
+abbrev pub encode_quic_varint_len_spec : ℕ → Option ℕ
+encode_quic_varint_len_spec v =
+  cond (leb v 63) (Some 1)
+    (cond (leb v 16383) (Some 2)
+      (cond (leb v 1073741823) (Some 4)
+        (cond (leb v 4611686018427387903) (Some 8) None)))
+
+abbrev pub quic_is_long_header_spec : ℕ → Bool
+quic_is_long_header_spec first_byte = not (eqb (bit_and first_byte 128) 0)
+
+abbrev pub quic_fixed_bit_set_spec : ℕ → Bool
+quic_fixed_bit_set_spec first_byte = not (eqb (bit_and first_byte 64) 0)
+
+abbrev pub quic_pn_len_spec : ℕ → ℕ
+quic_pn_len_spec first_byte = suc (bit_and first_byte 3)
+
+abbrev pub quic_stream_is_client_spec : ℕ → Bool
+quic_stream_is_client_spec sid = eqb (sid % 2) 0
+
+abbrev pub quic_stream_is_uni_spec : ℕ → Bool
+quic_stream_is_uni_spec sid = eqb ((sid / 2) % 2) 1
+
+abbrev pub quic_flow_credit_admit_spec : ℕ → ℕ → ℕ → Option ℕ
+quic_flow_credit_admit_spec sent add max_data =
+  cond (leb sent max_data && leb add (max_data - sent)) (Some (sent + add)) None
+
+abbrev pub quic_cid_len_valid_spec : ℕ → Bool
+quic_cid_len_valid_spec cid_len = leb cid_len 20
+
+abbrev pub quic_max_udp_payload_valid_spec : ℕ → Bool
+quic_max_udp_payload_valid_spec sz = leb 1200 sz && leb sz 65527
+
+abbrev pub quic_ack_delay_exponent_valid_spec : ℕ → Bool
+quic_ack_delay_exponent_valid_spec exp = leb exp 20
+
+abbrev pub quic_active_cid_limit_valid_spec : ℕ → Bool
+quic_active_cid_limit_valid_spec lim = leb 2 lim
+

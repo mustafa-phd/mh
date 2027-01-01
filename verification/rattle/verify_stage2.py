@@ -252,7 +252,267 @@ def audit_crate(crate_dir: str) -> list[str]:
         if inv_fn not in fn_names:
             issues.append(f"INV_STALE_FN: {inv_fn} not found in src/lib.rt")
 
+    # 4. Fail-closed proof-shortcut & forbidden-attribute sweep
+    shortcut_re = re.compile(r"--unproved\b|\bunproved\b|\bproved\s*=\s*False\b|\baxiom\b|\bsorry\b|\badmit\b")
+    forbid_attr_re = re.compile(r"#!?\[(?:allow\(|ignore(?:\]| |=|\()|rustfmt::skip\])")
+    build_path = os.path.join(crate_dir, "BUILD.bazel")
+    for check_p in (inv_path, lib_path, spec_path, rt_path, build_path):
+        if os.path.isfile(check_p):
+            txt = open(check_p, "r", encoding="utf-8").read()
+            if shortcut_re.search(txt):
+                issues.append(f"PROOF_SHORTCUT: forbidden proof shortcut in {os.path.relpath(check_p, crate_dir)}")
+            if forbid_attr_re.search(txt):
+                issues.append(f"FORBIDDEN_ATTR: forbidden attribute in {os.path.relpath(check_p, crate_dir)}")
+
     return issues
+
+
+DOMAIN_SPECS: list[tuple[str, list[str], list[str]]] = [
+    (
+        "zstd_brotli_deflate",
+        [
+            "marbhttp-body/src/zstd.rs",
+            "marbhttp-body/src/brotli.rs",
+            "marbhttp-body/src/codec.rs",
+            "marbhttp-body/src/lib.rs",
+            "marbhttp-body/src/transcode.rs",
+            "marbhttp-header-secure/src/compression_dict.rs",
+            "marbhttp-header-secure/src/codec.rs",
+        ],
+        ["body_codecs_lz77_contracts", "body_decompression_contracts"],
+    ),
+    (
+        "uri_range",
+        [
+            "marbhttp-header-secure/src/uri.rs",
+            "marbhttp-header-secure/src/range.rs",
+            "marbhttp-header-secure/src/origin.rs",
+            "marbhttp-header-secure/src/redirect.rs",
+            "marbhttp-header-secure/src/link.rs",
+            "marbhttp-header/src/simd/uri_range.rs",
+        ],
+        ["uri_range_contracts"],
+    ),
+    (
+        "qpack_hpack_huffman",
+        [
+            "marbhttp-h3/src/qpack.rs",
+            "marbhttp-h3/src/qpack_enc.rs",
+            "marbhttp-h2/src/hpack/mod.rs",
+            "marbhttp-h2/src/hpack/decode.rs",
+            "marbhttp-h2/src/hpack/encode.rs",
+            "marbhttp-h2/src/hpack/table.rs",
+            "marbhttp-header-secure/src/huffman.rs",
+        ],
+        ["header_compression_contracts"],
+    ),
+    (
+        "quic_h3",
+        [
+            "marbhttp-h3/src/quic.rs",
+            "marbhttp-h3/src/conn.rs",
+            "marbhttp-h3/src/conn_state.rs",
+            "marbhttp-h3/src/lib.rs",
+            "marbhttp-h3/src/masque.rs",
+            "marbhttp-h3/src/qlog.rs",
+            "marbhttp-h3/src/quinn_async.rs",
+            "marbhttp-h3/src/transport.rs",
+            "marbhttp-h3/src/webtransport.rs",
+            "marbhttp-header-secure/src/altsvc.rs",
+            "marbhttp-header-secure/src/early_data.rs",
+            "marbhttp-header-secure/src/masque_ip.rs",
+            "marbhttp-header-secure/src/ohttp.rs",
+            "marbhttp-header-secure/src/webtransport.rs",
+        ],
+        ["h3_transport_quic_contracts", "http3_quic_contracts"],
+    ),
+    (
+        "multipart",
+        [
+            "marbhttp-body/src/multipart.rs",
+            "marbhttp-body-secure/src/multipart.rs",
+            "marbhttp-body/src/form.rs",
+            "marbhttp-body-secure/src/form.rs",
+            "marbhttp-header-secure/src/content_disposition.rs",
+        ],
+        ["multipart_contracts"],
+    ),
+    (
+        "cookie_auth_http_sig",
+        [
+            "marbhttp-header-secure/src/cookie.rs",
+            "marbhttp-header-secure/src/auth.rs",
+            "marbhttp-header-secure/src/binary_http.rs",
+            "marbhttp-header-secure/src/arena.rs",
+            "marbhttp-header-secure/src/base64.rs",
+            "marbhttp-header-secure/src/browser_sec.rs",
+            "marbhttp-header-secure/src/client_cert.rs",
+            "marbhttp-header-secure/src/cors.rs",
+            "marbhttp-header-secure/src/csp.rs",
+            "marbhttp-header-secure/src/hsts.rs",
+            "marbhttp-header-secure/src/http_sig.rs",
+            "marbhttp-header-secure/src/sig_crypto.rs",
+        ],
+        ["cookie_binary_http_arena_contracts", "header_secure_auth_sig_contracts"],
+    ),
+    (
+        "chunked_http1_http2",
+        [
+            "marbhttp-header/src/lib.rs",
+            "marbhttp-header/src/cache.rs",
+            "marbhttp-header/src/kani_proofs.rs",
+            "marbhttp-header/src/lazy.rs",
+            "marbhttp-header/src/media.rs",
+            "marbhttp-header/src/scalar.rs",
+            "marbhttp-header/src/simd.rs",
+            "marbhttp-header/src/simd/avx2.rs",
+            "marbhttp-header/src/simd/avx512.rs",
+            "marbhttp-header/src/simd/dispatch.rs",
+            "marbhttp-header/src/simd/lazy_scan.rs",
+            "marbhttp-header/src/simd/neon.rs",
+            "marbhttp-header/src/simd/sse.rs",
+            "marbhttp-header/src/span.rs",
+            "marbhttp-header-secure/src/lib.rs",
+            "marbhttp-header-secure/src/baggage.rs",
+            "marbhttp-header-secure/src/cache.rs",
+            "marbhttp-header-secure/src/cdn_cache.rs",
+            "marbhttp-header-secure/src/cond.rs",
+            "marbhttp-header-secure/src/digest.rs",
+            "marbhttp-header-secure/src/extensions.rs",
+            "marbhttp-header-secure/src/forwarded.rs",
+            "marbhttp-header-secure/src/head.rs",
+            "marbhttp-header-secure/src/header_map.rs",
+            "marbhttp-header-secure/src/http1_encode.rs",
+            "marbhttp-header-secure/src/known_header.rs",
+            "marbhttp-header-secure/src/media.rs",
+            "marbhttp-header-secure/src/pool.rs",
+            "marbhttp-header-secure/src/priority.rs",
+            "marbhttp-header-secure/src/proto_shared.rs",
+            "marbhttp-header-secure/src/proxy_status.rs",
+            "marbhttp-header-secure/src/server_timing.rs",
+            "marbhttp-header-secure/src/sink.rs",
+            "marbhttp-header-secure/src/trace_context.rs",
+            "marbhttp-header-secure/src/trailer_allowlist.rs",
+            "marbhttp-header-secure/src/transcode.rs",
+            "marbhttp-header-secure/src/typed.rs",
+            "marbhttp-header-secure/src/types.rs",
+            "marbhttp-header-secure/src/validate.rs",
+            "marbhttp-header-secure/src/websocket.rs",
+            "marbhttp-h2/src/lib.rs",
+            "marbhttp-h2/src/frame.rs",
+            "marbhttp-h2/src/h2c.rs",
+            "marbhttp-h2/src/lifecycle.rs",
+            "marbhttp-h2/src/outbound.rs",
+            "marbhttp-h2/src/sched.rs",
+            "marbhttp-h2/src/tokio_async.rs",
+            "marbhttp-h2/src/webtransport.rs",
+            "marbhttp-h2/src/conn/mod.rs",
+            "marbhttp-h2/src/conn/inbound.rs",
+            "marbhttp-h2/src/conn/outbound.rs",
+            "marbhttp-h2/src/conn/settings.rs",
+            "marbhttp-body/src/body.rs",
+            "marbhttp-body/src/digest.rs",
+            "marbhttp-body/src/io.rs",
+            "marbhttp-body/src/ndjson.rs",
+            "marbhttp-body/src/sse.rs",
+            "marbhttp-body-secure/src/lib.rs",
+            "marbhttp-body-secure/src/digest.rs",
+            "marbhttp-body-secure/src/sse.rs",
+            "marbhttp-body-secure/src/timeout.rs",
+        ],
+        [
+            "anti_smuggling_contracts",
+            "chunked_body_contracts",
+            "digest_timeout_streaming_contracts",
+            "header_contracts",
+            "http1_framing_contracts",
+            "http2_contracts",
+            "http2_h3_wave92_contracts",
+            "simd_header_contracts",
+            "web_security_cache_contracts",
+        ],
+    ),
+]
+
+
+def measure_crate_metrics(crate_dir: str) -> dict[str, int]:
+    spec_text = open(os.path.join(crate_dir, "specs", "Lib.antt"), "r", encoding="utf-8").read()
+    rt_text = open(os.path.join(crate_dir, "src", "lib.rt"), "r", encoding="utf-8").read()
+    spec_decls = len(re.findall(r"^(?:abbrev\s+pub|pub)\s+[A-Za-z0-9_-]+\s*:", spec_text, re.M))
+    spec_refs = len(re.findall(r"\bspecs\.[A-Za-z0-9_-]+", rt_text))
+    fns = parse_rt_functions(rt_text)
+    fn_loc = 0
+    exec_loc = 0
+    sl_cnt = 0
+    for _fname, sline, sig_end, eline, flines in fns:
+        fn_loc += eline - sline + 1
+        sig_text = " ".join(flines[: sig_end - sline + 1])
+        body_lines = [bl.split("//", 1)[0] for bl in flines[sig_end - sline + 1 :]]
+        exec_loc += sum(1 for b in body_lines if b.strip() and b.strip() != "}")
+        if re.search(r"&(?:mut\s+)?\[", sig_text) and re.search(r"\b(?:while|for|loop)\b", " ".join(body_lines)):
+            sl_cnt += 1
+    return {
+        "spec_decls": spec_decls,
+        "spec_refs": spec_refs,
+        "kernels": len(fns),
+        "slice_loop": sl_cnt,
+        "fn_loc": fn_loc,
+        "exec_loc": exec_loc,
+    }
+
+
+def compute_stage2_metrics(rattle_root: str) -> dict[str, object]:
+    repo_root = os.path.abspath(os.path.join(rattle_root, "..", ".."))
+    crate_stats: dict[str, dict[str, int]] = {}
+    for c in sorted(glob.glob(os.path.join(rattle_root, "*_contracts"))):
+        crate_stats[os.path.basename(c)] = measure_crate_metrics(c)
+
+    tot_specs = sum(v["spec_decls"] for v in crate_stats.values())
+    tot_refs = sum(v["spec_refs"] for v in crate_stats.values())
+    tot_kernels = sum(v["kernels"] for v in crate_stats.values())
+    tot_sl = sum(v["slice_loop"] for v in crate_stats.values())
+    tot_fn_loc = sum(v["fn_loc"] for v in crate_stats.values())
+    tot_exec_loc = sum(v["exec_loc"] for v in crate_stats.values())
+    tot_rust_loc = 0
+    domains = []
+    for dname, rs_paths, cnames in DOMAIN_SPECS:
+        d_rust = 0
+        for rp in rs_paths:
+            ap = os.path.join(repo_root, rp)
+            if os.path.isfile(ap):
+                with open(ap, "r", encoding="utf-8") as fh:
+                    d_rust += sum(1 for ln in fh if ln.strip() and not ln.strip().startswith("//"))
+        d_fn = sum(crate_stats.get(cn, {}).get("fn_loc", 0) for cn in cnames)
+        d_ex = sum(crate_stats.get(cn, {}).get("exec_loc", 0) for cn in cnames)
+        d_sl = sum(crate_stats.get(cn, {}).get("slice_loop", 0) for cn in cnames)
+        d_sp = sum(crate_stats.get(cn, {}).get("spec_decls", 0) for cn in cnames)
+        tot_rust_loc += d_rust
+        domains.append(
+            {
+                "name": dname,
+                "rust_loc": d_rust,
+                "fn_loc": d_fn,
+                "exec_loc": d_ex,
+                "slice_loop": d_sl,
+                "specs": d_sp,
+                "fn_pct": (100.0 * d_fn / d_rust) if d_rust else 0.0,
+                "exec_pct": (100.0 * d_ex / d_rust) if d_rust else 0.0,
+                "exec_ratio": (100.0 * d_ex / d_fn) if d_fn else 0.0,
+            }
+        )
+    return {
+        "specs": tot_specs,
+        "spec_refs": tot_refs,
+        "kernels": tot_kernels,
+        "slice_loop": tot_sl,
+        "fn_loc": tot_fn_loc,
+        "exec_loc": tot_exec_loc,
+        "rust_loc": tot_rust_loc,
+        "fn_pct": (100.0 * tot_fn_loc / tot_rust_loc) if tot_rust_loc else 0.0,
+        "exec_pct": (100.0 * tot_exec_loc / tot_rust_loc) if tot_rust_loc else 0.0,
+        "exec_ratio": (100.0 * tot_exec_loc / tot_fn_loc) if tot_fn_loc else 0.0,
+        "domains": domains,
+    }
 
 
 def check_specs_with_antt(rattle_root: str) -> tuple[bool, str]:
@@ -333,6 +593,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Verify all 18 Stage 2 Rattle crates.")
     parser.add_argument("--rattle-root", default="verification/rattle", help="Path to verification/rattle")
     parser.add_argument("--skip-antt", action="store_true", help="Skip standalone antt specs type-check")
+    parser.add_argument(
+        "--require-antt",
+        action="store_true",
+        help="Fail closed if standalone antt binary or stdlib is not installed locally",
+    )
     args = parser.parse_args()
 
     crates = sorted(glob.glob(os.path.join(args.rattle_root, "*_contracts")))
@@ -355,16 +620,43 @@ def main() -> int:
             print(f"[PASS] {name}: 0 issues")
 
     specs_ok = True
+    antt_admitted_str = "skipped"
     if not args.skip_antt:
         specs_ok, specs_out = check_specs_with_antt(args.rattle_root)
-        if specs_ok:
-            summary_line = [ln for ln in specs_out.splitlines() if "checked together" in ln or ln.startswith("SKIP:")]
-            print(f"[ANTT SPECS] PASS: {summary_line[-1] if summary_line else 'all specs admitted'}")
+        if specs_ok and specs_out.startswith("SKIP:"):
+            if args.require_antt:
+                specs_ok = False
+                print(f"[ANTT SPECS] FAIL (--require-antt): {specs_out}", file=sys.stderr)
+            else:
+                print(f"[ANTT SPECS] PASS: {specs_out}")
+                antt_admitted_str = "antt-not-installed"
+        elif specs_ok:
+            summary_line = [ln for ln in specs_out.splitlines() if "checked together" in ln]
+            msg = summary_line[-1] if summary_line else "all specs admitted"
+            print(f"[ANTT SPECS] PASS: {msg}")
+            m_adm = re.search(r"(\d+)\s+declaration\(s\)\s+admitted", msg)
+            antt_admitted_str = f"{m_adm.group(1)} admitted" if m_adm else "admitted"
         else:
             print("[ANTT SPECS] FAIL:", file=sys.stderr)
             print(specs_out, file=sys.stderr)
 
-    print(f"\nStage 2 summary: {len(crates) - failing_crates}/{len(crates)} crates clean, {total_issues} issue(s).")
+    metrics = compute_stage2_metrics(args.rattle_root)
+    print(
+        f"\nStage 2 summary: {len(crates) - failing_crates}/{len(crates)} crates clean, {total_issues} issue(s)."
+    )
+    print(
+        f"Stage 2 metrics: specs={metrics['specs']} ({antt_admitted_str}, {metrics['spec_refs']} .rt bindings), "
+        f"kernels={metrics['kernels']}, slice+loop={metrics['slice_loop']}, "
+        f"fn_loc={metrics['fn_loc']}/{metrics['rust_loc']} ({metrics['fn_pct']:.2f}%), "
+        f"exec_body={metrics['exec_loc']}/{metrics['rust_loc']} ({metrics['exec_pct']:.2f}% of Rust LOC, "
+        f"{metrics['exec_ratio']:.2f}% of fn LOC)."
+    )
+    for d in metrics["domains"]:
+        print(
+            f"  [domain] {d['name']:22s} specs={d['specs']:3d} sl={d['slice_loop']:3d} "
+            f"fn={d['fn_loc']:5d}/{d['rust_loc']:5d} ({d['fn_pct']:5.1f}%) "
+            f"exec={d['exec_loc']:5d} ({d['exec_pct']:5.1f}% Rust / {d['exec_ratio']:5.1f}% fn)"
+        )
     if failing_crates > 0 or not specs_ok:
         return 1
     return 0

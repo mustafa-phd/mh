@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, drop, eqb, ℕ, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, drop, eqb, leb, ltb, min, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub is_colon_or_eol_spec : ℕ → Bool
 is_colon_or_eol_spec b = eqb b 58 || eqb b 13 || eqb b 10
@@ -12,3 +12,40 @@ find_colon_or_eol_go idx (b ∷ rest) =
 
 abbrev pub find_colon_or_eol_spec : List ℕ → ℕ → ℕ
 find_colon_or_eol_spec xs start = find_colon_or_eol_go start (drop start xs)
+
+abbrev pub simd_window_in_bounds_spec : ℕ → ℕ → ℕ → Bool
+simd_window_in_bounds_spec pos width len =
+  leb pos len && leb width (len - pos)
+
+abbrev pub avx2_short_tail_shift_spec : ℕ → ℕ → ℕ
+avx2_short_tail_shift_spec rem total = min rem (min 32 total)
+
+abbrev pub avx2_long_loop_step_spec : ℕ → ℕ → ℕ → ℕ → Option ℕ
+avx2_long_loop_step_spec base stride safe_end total =
+  cond (leb safe_end total && leb base safe_end && ltb 0 stride && leb stride (total - base))
+    (Some (base + stride))
+    None
+
+abbrev pub bitmask_next_pos_spec : ℕ → ℕ → ℕ → ℕ → ℕ
+bitmask_next_pos_spec base tz width len =
+  min (base + min tz width) len
+
+abbrev pub header_line_bounds_valid_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+header_line_bounds_valid_spec lstart nend colon vstart vend lend total =
+  leb lstart nend
+    && leb nend colon
+    && ltb colon vstart
+    && leb vstart vend
+    && leb vend lend
+    && leb lend total
+
+abbrev pub push_header_prefix_spec : ℕ → ℕ → Option ℕ
+push_header_prefix_spec written max_headers =
+  cond (ltb written max_headers) (Some (suc written)) None
+
+abbrev pub simd_mask_shift_safe_spec : ℕ → ℕ
+simd_mask_shift_safe_spec rem = min rem 31
+
+abbrev pub neon_lane_bounds_spec : ℕ → ℕ → Bool
+neon_lane_bounds_spec pos len = leb pos len && leb 16 (len - pos)
+

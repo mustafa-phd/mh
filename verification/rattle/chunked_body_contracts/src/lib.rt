@@ -1260,3 +1260,42 @@ pub fn chunked_framing_keep_alive_scan(
     }
     Some((items, total_payload, pos))
 }
+
+/// RFC 9112 §7.1.2 chunked trailer-section header scanner (`marbhttp-body/src/body.rs::BodyFrame`).
+/// Scans CRLF-terminated trailer header lines up to the terminating empty CRLF, enforcing
+/// `max_trailers` (`specs.chunk_trailer_count_admit_spec`) and forbidding NUL/bare-CR/LF (`specs.is_trailer_forbidden_byte_spec`).
+#[total]
+pub fn chunked_trailer_headers_scan_loop(buf: &[u8], max_trailers: usize) -> Option<(usize, usize)>
+    ensures { (cnt : ℕ) → (consumed : ℕ) → result ≡ Some (cnt, consumed) → (cnt ≤ max_trailers) × (consumed ≤ length buf.now) }
+{
+    let n = buf.len();
+    let mut pos = 0usize;
+    let mut cnt = 0usize;
+    while pos + 1 < n {
+        if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+            return Some((cnt, pos + 2));
+        }
+        if cnt >= max_trailers {
+            return None;
+        }
+        let line_start = pos;
+        let mut scan_pos = pos;
+        let mut saw_colon = false;
+        while scan_pos < n && buf[scan_pos] != b'\r' {
+            let b = buf[scan_pos];
+            if b == 0 || b == b'\n' {
+                return None;
+            }
+            if b == b':' && scan_pos > line_start {
+                saw_colon = true;
+            }
+            scan_pos += 1;
+        }
+        if !saw_colon || scan_pos + 1 >= n || buf[scan_pos] != b'\r' || buf[scan_pos + 1] != b'\n' {
+            return None;
+        }
+        pos = scan_pos + 2;
+        cnt += 1;
+    }
+    None
+}
