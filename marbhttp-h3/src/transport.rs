@@ -2846,7 +2846,7 @@ impl H3TransportDriver {
     pub fn queue_gso_packet<T: QuicTransport>(&mut self, transport: &mut T, packet: &[u8], level: crate::quic::EncryptionLevel, key_phase: bool) -> Result<usize, H3Error> {
         self.queue_gso_packet_with_ecn(transport, packet, level, key_phase, crate::quic::QuicEcnCodepoint::None)
     }
-    #[doc = "Queues an outbound 0-RTT or 1-RTT QUIC packet with explicit ECN codepoint `ecn`, splitting on ECN/epoch boundaries and preserving flushed byte counts across partial writes."]
+    #[doc = "Queues an outbound 0-RTT or 1-RTT QUIC packet with explicit ECN codepoint `ecn`, splitting on ECN/epoch boundaries and returning an error if backpressure or anti-amplification prevents queueing."]
     pub fn queue_gso_packet_with_ecn<T: QuicTransport>(&mut self, transport: &mut T, packet: &[u8], level: crate::quic::EncryptionLevel, key_phase: bool, ecn: crate::quic::QuicEcnCodepoint) -> Result<usize, H3Error> {
         self.conn.lifecycle().ensure_open()?;
         if matches!(level, crate::quic::EncryptionLevel::ZeroRtt) {
@@ -2872,15 +2872,11 @@ impl H3TransportDriver {
                     if self.ext.as_deref().is_none_or(|e| e.gso_batcher.is_empty()) {
                         break;
                     }
-                    ret_if!(n == 0, if flushed > 0 { Ok(flushed) } else { Err(H3Error::BufferTooSmall) });
+                    ret_if!(n == 0, Err(H3Error::BufferTooSmall));
                 }
             }
         }
-        if flushed > 0 {
-            Ok(flushed)
-        } else {
-            Err(H3Error::AntiAmplificationLimit)
-        }
+        Err(H3Error::AntiAmplificationLimit)
     }
     #[doc = "Segments an outbound HTTP/3 stream payload to the transport's path MTU and queues each segment through [`crate::quic::QuicGsoBatcher`], returning total bytes flushed during queueing."]
     pub fn send_stream_via_gso<T: QuicTransport>(
@@ -2900,7 +2896,7 @@ impl H3TransportDriver {
         pub fn flush_gso_batch<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> { let Some(ext) = self.ext.as_deref_mut().filter(|e| !e.gso_batcher.is_empty()) else { return Ok(0); };
         ext.gso_batcher.drain_bytes_with(Some(self.conn.lifecycle_mut()), |seg| transport.send_packet_batch_with_ecn(seg.data, seg.segment_size, seg.ecn).map_err(|_| H3Error::ConnectionClosed)) }
         #[doc = "Marks peer address/path validation complete (lifting the RFC 9000 §8.1 anti-amplification limit) and drains any queued GSO batches through `transport`."]
-        pub fn on_path_validated<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> { self.conn.lifecycle_mut().address_validated(); let mut total = 0usize;
+        pub fn on_path_validated<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> { self.conn.lifecycle_mut().validate_address(); let mut total = 0usize;
         while self.ext.as_deref().is_some_and(|e| !e.gso_batcher.is_empty()) { let n = self.flush_gso_batch(transport)?; if n == 0 { break; } total = total.saturating_add(n); } Ok(total) }
     }
     #[doc = "Splits a UDP GRO coalesced receive buffer into individual datagrams, crediting RFC 9000 §8.1 anti-amplification bytes before invoking `on_datagram` for each datagram."]

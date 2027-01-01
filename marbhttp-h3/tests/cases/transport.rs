@@ -2967,3 +2967,96 @@ fn p1_gso_mtu_cap_ecn_splitting_partial_write_and_path_validation() {
     assert!(drv.connection().lifecycle().address_validated());
     assert_eq!(tr.batches, vec![(800, 400, QuicEcnCodepoint::Ect0), (400, 400, QuicEcnCodepoint::Ce)]);
 }
+
+#[test]
+fn gso_queue_packet_backpressure_and_anti_amplification_preserve_packets() {
+    use marbhttp_h3::quic::{EncryptionLevel, QuicEcnCodepoint};
+
+    #[derive(Default)]
+    struct ScriptedGsoTransport {
+        /// Optional scripted send return sizes; when empty, sends full batch.
+        scripted_sends: alloc::collections::VecDeque<usize>,
+        sent_packets: Vec<(Vec<u8>, usize, QuicEcnCodepoint)>,
+    }
+    impl QuicTransport for ScriptedGsoTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, _: u64, data: &[u8]) -> Result<usize, ()> {
+            Ok(data.len())
+        }
+        fn send_bidi_stream(&mut self, _: u64, data: &[u8], _: bool) -> Result<usize, ()> {
+            Ok(data.len())
+        }
+        fn reset_stream(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn stop_sending(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        fn max_gso_segments(&self) -> usize {
+            8
+        }
+        fn path_mtu(&self) -> Option<usize> {
+            Some(1200)
+        }
+        fn send_packet_batch_with_ecn(&mut self, batch: &[u8], segment_size: usize, ecn: QuicEcnCodepoint) -> Result<usize, ()> {
+            let take = self.scripted_sends.pop_front().unwrap_or(batch.len()).min(batch.len());
+            if take > 0 {
+                self.sent_packets.push((batch[..take].to_vec(), segment_size, ecn));
+            }
+            Ok(take)
+        }
+    }
+
+    // 1. Partial flush followed by transport backpressure (n == 0) must return Err(BufferTooSmall)
+    //    instead of Ok(flushed), keeping the unsent prior packet intact and allowing the caller to retry.
+    let mut drv = H3TransportDriver::new(srv());
+    let mut tr = ScriptedGsoTransport::default();
+    drv.queue_gso_packet_with_ecn(&mut tr, &[0x11u8; 400], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect0).unwrap();
+    drv.queue_gso_packet_with_ecn(&mut tr, &[0x22u8; 400], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect0).unwrap();
+    tr.scripted_sends.push_back(400); // First flush sends only the first 400B packet.
+    tr.scripted_sends.push_back(0); // Second flush hits backpressure (0 bytes).
+    let err = drv.queue_gso_packet_with_ecn(&mut tr, &[0x33u8; 400], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ce).unwrap_err();
+    assert_eq!(err, H3Error::BufferTooSmall);
+    assert_eq!(tr.sent_packets.len(), 1);
+    assert_eq!(tr.sent_packets[0].0, vec![0x11u8; 400]);
+
+    // Backpressure clears: flushing drains the preserved 0x22 packet, and retrying 0x33 succeeds.
+    assert_eq!(drv.flush_gso_batch(&mut tr).unwrap(), 400);
+    assert_eq!(drv.queue_gso_packet_with_ecn(&mut tr, &[0x33u8; 400], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ce).unwrap(), 0);
+    assert_eq!(drv.flush_gso_batch(&mut tr).unwrap(), 400);
+    assert_eq!(tr.sent_packets.len(), 3);
+    assert_eq!(tr.sent_packets[1], (vec![0x22u8; 400], 400, QuicEcnCodepoint::Ect0));
+    assert_eq!(tr.sent_packets[2], (vec![0x33u8; 400], 400, QuicEcnCodepoint::Ce));
+
+    // 2. Anti-amplification exhaustion after flushing a prior batch must return Err(AntiAmplificationLimit)
+    //    instead of Ok(flushed), so the new packet is not silently dropped.
+    let mut unvalidated_conn = H3Connection::with_role(H3Config::new(), H3Role::Server);
+    unvalidated_conn.lifecycle_mut().on_handshake_alpn(b"h3").unwrap();
+    unvalidated_conn.lifecycle_mut().confirm_handshake().unwrap();
+    unvalidated_conn.lifecycle_mut().on_path_challenge().unwrap();
+    unvalidated_conn.lifecycle_mut().record_received_bytes(200); // 3x budget = 600 bytes.
+    let mut drv2 = H3TransportDriver::new(unvalidated_conn);
+    let mut tr2 = ScriptedGsoTransport::default();
+    assert_eq!(drv2.queue_gso_packet_with_ecn(&mut tr2, &[0xAAu8; 400], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect0).unwrap(), 0);
+    // Switching ECN flushes the 400B Ect0 packet (leaving 200B budget), then 400B Ce packet exceeds budget.
+    let aa_err = drv2.queue_gso_packet_with_ecn(&mut tr2, &[0xBBu8; 400], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ce).unwrap_err();
+    assert_eq!(aa_err, H3Error::AntiAmplificationLimit);
+    assert_eq!(tr2.sent_packets, vec![(vec![0xAAu8; 400], 400, QuicEcnCodepoint::Ect0)]);
+
+    // After path validation lifts anti-amplification, retrying the 0xBB packet succeeds.
+    assert_eq!(drv2.on_path_validated(&mut tr2).unwrap(), 0);
+    assert_eq!(drv2.queue_gso_packet_with_ecn(&mut tr2, &[0xBBu8; 400], EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ce).unwrap(), 0);
+    assert_eq!(drv2.flush_gso_batch(&mut tr2).unwrap(), 400);
+    assert_eq!(tr2.sent_packets[1], (vec![0xBBu8; 400], 400, QuicEcnCodepoint::Ce));
+
+    // 3. send_stream_via_gso propagates backpressure errors instead of silently dropping chunks.
+    let mut drv3 = H3TransportDriver::new(srv());
+    let mut tr3 = ScriptedGsoTransport::default();
+    tr3.scripted_sends.push_back(1200); // Partial flush of first batch.
+    tr3.scripted_sends.push_back(0); // Backpressure before next chunk can be queued.
+    let payload = vec![0x55u8; 1200 * 9]; // Exceeds max_gso_segments = 8, forcing flush on 9th chunk.
+    assert_eq!(drv3.send_stream_via_gso(&mut tr3, 0, &payload, EncryptionLevel::OneRtt, false, QuicEcnCodepoint::Ect0), Err(H3Error::BufferTooSmall));
+}

@@ -10,7 +10,8 @@ use crate::{
     },
     masque::{
         connect_ip_request_headers, connect_udp_request_headers, decode_ip_capsule_raw, decode_masque_datagram, encode_address_assign, encode_address_request, encode_h3_masque_datagram, encode_masque_datagram,
-        encode_route_advertisement, masque_max_datagram_payload_size, masque_response_headers, AssignedAddress, ConnectIpSession, IpAddressRange, IpCapsule, RequestedAddress,
+        encode_route_advertisement, masque_max_datagram_payload_size, masque_response_headers, AssignedAddress, ConnectIpSession, IpAddressRange, IpCapsule, RequestedAddress, CAPSULE_TYPE_ADDRESS_ASSIGN,
+        CAPSULE_TYPE_ADDRESS_REQUEST, CAPSULE_TYPE_ROUTE_ADVERTISEMENT,
     },
     qlog::H3ConnectionStats,
     quic::{ConnectionCloseFrame, QuicPacketHeader, QUIC_VERSION_1},
@@ -718,6 +719,7 @@ impl QuinnH3Shared {
     }
     fn queue_wt_fc(&self, session_id: u64, is_blocked: bool, force: bool, metric: WtFcMetric, val: u64) {
         let mut demux = Self::lock_mutex(&self.wt_demux);
+        ret_if!(demux.closed || !self.lock_h3().is_webtransport_session(session_id));
         let idx = wt_fc_idx(metric);
         let entry = demux.wt_fc_pending.entry(session_id).or_default();
         let notify = if is_blocked {
@@ -1857,15 +1859,15 @@ impl_fns! {
     match flags.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) { Ok(prev) => return prev, Err(actual) => cur = actual, } } }
 }
 fn cleanup_request_stream(shared: &QuinnH3Shared, stream_id: u64, only_if_wt_or_datagram: bool) {
-    let was_wt = {
+    let close_wt = {
         let mut h3 = shared.lock_h3();
-        let was_wt = h3.is_webtransport_session(stream_id);
-        if !only_if_wt_or_datagram || was_wt || h3.is_active_datagram_stream(stream_id) {
+        let is_wt = h3.is_webtransport_session(stream_id);
+        if !only_if_wt_or_datagram || is_wt || h3.is_active_datagram_stream(stream_id) {
             h3.reset_request_stream(stream_id);
         }
-        was_wt
+        is_wt || h3.is_webtransport_session_closed(stream_id)
     };
-    if was_wt {
+    if close_wt {
         shared.close_wt_session_queues(stream_id);
     }
     shared.remove_unblock_stream(stream_id);
@@ -1895,10 +1897,23 @@ pub struct QuinnH3SendStream {
 }
 quinn_fwd!(@debug QuinnH3SendStream, s => "stream_id": s.stream_id);
 impl QuinnH3SendStream {
-    impl_fns! {
-        fn release_if_recv_done(&self) { mark_half_done(&self.shared, self.stream_id, &self.flags, STREAM_FLAG_SEND_DONE, STREAM_FLAG_RECV_DONE, false); }
-        fn handle_write_err(&self, err: quinn::WriteError) -> QuinnH3Error { if let quinn::WriteError::Stopped(code) = err {
-        self.shared.lock_h3().on_stream_stop_sending(self.stream_id, H3ErrorCode::from_u64(code.into_inner())); } self.release_if_recv_done(); QuinnH3Error::Write(err) }
+    fn release_if_recv_done(&self) {
+        mark_half_done(&self.shared, self.stream_id, &self.flags, STREAM_FLAG_SEND_DONE, STREAM_FLAG_RECV_DONE, false);
+    }
+    fn handle_write_err(&self, err: quinn::WriteError) -> QuinnH3Error {
+        if let quinn::WriteError::Stopped(code) = err {
+            let was_wt = {
+                let mut h3 = self.shared.lock_h3();
+                let was_wt = h3.is_webtransport_session(self.stream_id);
+                h3.on_stream_stop_sending(self.stream_id, H3ErrorCode::from_u64(code.into_inner()));
+                was_wt
+            };
+            if was_wt {
+                self.shared.close_wt_session_queues(self.stream_id);
+            }
+        }
+        self.release_if_recv_done();
+        QuinnH3Error::Write(err)
     }
     impl_fns! {
         async fn write_all_checked(&mut self, wire: &[u8]) -> Result<(), QuinnH3Error> { let res = self.send.lock().await.write_all(wire).await; res.map_err(|err| self.handle_write_err(err)) }
@@ -2067,11 +2082,33 @@ impl QuinnH3SendStream {
             Err(err) => Err(QuinnH3Error::H3(err)),
         }
     }
-    impl_fns! {
-        #[doc = "Finishes the send stream (`FIN`)."] #[inline] pub fn finish(&mut self) -> Result<(), QuinnH3Error> { let res = finish_send_arc(&self.send); if self.shared.role == H3Role::Server {
-        self.shared.lock_h3().clear_active_datagram_stream(self.stream_id); } self.release_if_recv_done(); res?; Ok(()) }
-        #[doc = "Resets the send stream with an RFC 9114 [`H3ErrorCode`]."] #[inline] pub fn reset(&mut self, code: H3ErrorCode) -> Result<(), QuinnH3Error> {
-        let res = reset_send_arc(&self.send, QuinnH3Shared::varint(code.as_u64())); self.shared.lock_h3().on_stream_stop_sending(self.stream_id, code); self.release_if_recv_done(); res?; Ok(()) }
+    /// Finishes the send stream (`FIN`).
+    #[inline]
+    pub fn finish(&mut self) -> Result<(), QuinnH3Error> {
+        let res = finish_send_arc(&self.send);
+        if self.shared.role == H3Role::Server {
+            self.shared.lock_h3().clear_active_datagram_stream(self.stream_id);
+        }
+        self.release_if_recv_done();
+        res?;
+        Ok(())
+    }
+    /// Resets the send stream with an RFC 9114 [`H3ErrorCode`].
+    #[inline]
+    pub fn reset(&mut self, code: H3ErrorCode) -> Result<(), QuinnH3Error> {
+        let res = reset_send_arc(&self.send, QuinnH3Shared::varint(code.as_u64()));
+        let was_wt = {
+            let mut h3 = self.shared.lock_h3();
+            let was_wt = h3.is_webtransport_session(self.stream_id);
+            h3.on_stream_stop_sending(self.stream_id, code);
+            was_wt
+        };
+        if was_wt {
+            self.shared.close_wt_session_queues(self.stream_id);
+        }
+        self.release_if_recv_done();
+        res?;
+        Ok(())
     }
 }
 compact_items! {
@@ -2135,10 +2172,23 @@ impl QuinnH3RecvStream {
             Err(err) => Err(self.handle_read_err(err).await),
         }
     }
-    impl_fns! {
-        fn deliver_data_chunk(&mut self, data: Vec<u8>, is_last: bool) -> Result<Option<QuinnH3StreamFrame>, QuinnH3Error> {
-        let feed_res = self.shared.lock_h3().feed_request_data_chunk(self.stream_id, &data, is_last).map(|_| ()); if let Err(err) = feed_res { return Err(self.handle_h3_error(err)); }
-        if is_last { self.mark_recv_done(); } Ok(Some(QuinnH3StreamFrame::Data { data, fin: is_last })) }
+    fn deliver_data_chunk(&mut self, data: Vec<u8>, is_last: bool) -> Result<Option<QuinnH3StreamFrame>, QuinnH3Error> {
+        let (feed_res, closed_wt) = {
+            let mut h3 = self.shared.lock_h3();
+            let was_wt = is_last && h3.is_webtransport_session(self.stream_id);
+            let res = h3.feed_request_data_chunk(self.stream_id, &data, is_last).map(|_| ());
+            (res, was_wt && !h3.is_webtransport_session(self.stream_id))
+        };
+        if closed_wt {
+            self.shared.close_wt_session_queues(self.stream_id);
+        }
+        if let Err(err) = feed_res {
+            return Err(self.handle_h3_error(err));
+        }
+        if is_last {
+            self.mark_recv_done();
+        }
+        Ok(Some(QuinnH3StreamFrame::Data { data, fin: is_last }))
     }
     /// Reads and validates the next HTTP/3 frame from this stream, returning `Ok(None)` on clean `FIN`.
     pub async fn recv_frame(&mut self) -> Result<Option<QuinnH3StreamFrame>, QuinnH3Error> {
@@ -2207,17 +2257,19 @@ impl QuinnH3RecvStream {
                                 if self.shared.in_0rtt.load(Ordering::Acquire) {
                                     self.early_data.store(true, Ordering::Release);
                                 }
+                                let was_wt = h3.is_webtransport_session(self.stream_id);
                                 let payload = &self.buf.as_slice()[hdr_len..total];
                                 let res = h3.feed_request_frame_parsed(self.stream_id, hdr.frame_type, payload, is_fin).map(|ev| map_h3_event(ev, &h3));
                                 let recv_prio = matches!(res, Ok(Some(QuinnH3StreamFrame::RequestHeaders(_) | QuinnH3StreamFrame::ResponseHeaders(_)))).then(|| h3.stream_priority(self.stream_id));
-                                let mut need_wt_close = false;
+                                let mut need_wt_close = was_wt && !h3.is_webtransport_session(self.stream_id);
                                 if res.as_ref().is_ok_and(|f| f.as_ref().is_some_and(QuinnH3StreamFrame::is_fin)) {
                                     let prev = update_stream_flags(&self.flags, |cur| cur | STREAM_FLAG_RECV_DONE | if (cur & STREAM_FLAG_SEND_DONE) != 0 { STREAM_FLAG_CLEANED_UP } else { 0 });
                                     if (prev & STREAM_FLAG_SEND_DONE) != 0 && (prev & STREAM_FLAG_CLEANED_UP) == 0 {
-                                        need_wt_close = h3.is_webtransport_session(self.stream_id);
-                                        if need_wt_close || h3.is_active_datagram_stream(self.stream_id) {
+                                        let active_wt = h3.is_webtransport_session(self.stream_id);
+                                        if active_wt || h3.is_active_datagram_stream(self.stream_id) {
                                             h3.reset_request_stream(self.stream_id);
                                         }
+                                        need_wt_close |= active_wt || h3.is_webtransport_session_closed(self.stream_id);
                                     }
                                 }
                                 (res, h3.has_decoder_stream_bytes(), recv_prio, need_wt_close)
@@ -2268,7 +2320,15 @@ impl QuinnH3RecvStream {
                 }
             }
             if self.eof {
-                let res = self.shared.lock_h3().finish_request_stream(self.stream_id);
+                let (res, closed_wt) = {
+                    let mut h3 = self.shared.lock_h3();
+                    let was_wt = h3.is_webtransport_session(self.stream_id);
+                    let res = h3.finish_request_stream(self.stream_id);
+                    (res, was_wt && !h3.is_webtransport_session(self.stream_id))
+                };
+                if closed_wt {
+                    self.shared.close_wt_session_queues(self.stream_id);
+                }
                 res.map_err(|err| self.handle_h3_error(err))?;
                 self.mark_recv_done();
                 return Ok(None);
@@ -2305,7 +2365,8 @@ impl QuinnH3RecvStream {
                     let mut closed_wt = false;
                     let res = {
                         let mut h3 = self.shared.lock_h3();
-                        h3.feed_capsule_data(self.stream_id, &data, fin, |ev, _| {
+                        let was_wt = h3.is_webtransport_session(self.stream_id);
+                        let res = h3.feed_capsule_data(self.stream_id, &data, fin, |ev, _| {
                             if let Some(cap) = map_capsule_event(ev) {
                                 if matches!(cap, QuinnH3Capsule::WtMaxData(_) | QuinnH3Capsule::WtMaxStreamsBidi(_) | QuinnH3Capsule::WtMaxStreamsUni(_)) {
                                     notify_fc = true;
@@ -2314,14 +2375,19 @@ impl QuinnH3RecvStream {
                                 }
                                 out.push(cap);
                             }
-                        })
+                        });
+                        if was_wt && !h3.is_webtransport_session(self.stream_id) {
+                            closed_wt = true;
+                        }
+                        res
                     };
+                    if closed_wt {
+                        self.shared.close_wt_session_queues(self.stream_id);
+                    }
                     if let Err(err) = res {
                         return Err(self.handle_h3_error(err));
                     }
-                    if closed_wt {
-                        self.shared.close_wt_session_queues(self.stream_id);
-                    } else if notify_fc {
+                    if !closed_wt && notify_fc {
                         self.shared.wt_peer_fc_notify.notify_waiters();
                     }
                     ret_if!(!out.is_empty(), Ok(Some(out)));
@@ -2425,8 +2491,9 @@ impl QuinnH3MasqueTunnel {
                 }
                 QuinnH3Capsule::Unknown { capsule_type, value } => {
                     if let Some(session) = self.ip_session.as_mut()
-                        && let Ok(ip_cap) = decode_ip_capsule_raw(capsule_type, &value)
+                        && matches!(capsule_type, CAPSULE_TYPE_ADDRESS_ASSIGN | CAPSULE_TYPE_ADDRESS_REQUEST | CAPSULE_TYPE_ROUTE_ADVERTISEMENT)
                     {
+                        let ip_cap = decode_ip_capsule_raw(capsule_type, &value)?;
                         session.apply_capsule(&ip_cap)?;
                     }
                 }

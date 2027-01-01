@@ -1859,3 +1859,188 @@ async fn p2_quinn_webtransport_session_handle_datagram_demux_and_blocked_flow() 
     s_dgram.abort();
     pair.close_and_join().await;
 }
+
+#[tokio::test]
+async fn wt_peer_closed_session_cleans_up_wt_fc_pending() {
+    use marbhttp_h3::QuinnH3Capsule;
+
+    // Verify wt_fc_pending is cleaned up on peer FIN (no CLOSE capsule), peer CLOSE capsule, and peer RESET_STREAM.
+    for close_mode in [0u8, 1, 2] {
+        let pair = QuinnH3Pair::established(wt_async_cfg(1024, 4, 4), wt_async_cfg(1024, 4, 4), true).await;
+        let srv_task = tokio::spawn({
+            let s = pair.server.clone();
+            async move {
+                let mut stream = s.accept_request_stream().await.unwrap();
+                let req = match stream.recv_frame().await.unwrap().unwrap() {
+                    QuinnH3StreamFrame::RequestHeaders(h) => h,
+                    other => panic!("expected RequestHeaders, got {other:?}"),
+                };
+                assert_eq!(req.protocol.as_deref(), Some(b"webtransport".as_slice()));
+                stream.send_response(&[(b":status", b"200")], false).await.unwrap();
+                let mut session = s.accept_webtransport_session(stream);
+
+                // Consume >50% of initial WT data window (600B of 1024B) + close a WT uni stream so wt_fc_pending is populated.
+                let mut wt_in = tokio::time::timeout(Duration::from_secs(5), session.accept_uni()).await.unwrap().unwrap().unwrap();
+                let mut total = 0usize;
+                let mut tmp = [0u8; 1024];
+                while let Some(n) = wt_in.read(&mut tmp).await.unwrap() {
+                    total += n;
+                }
+                assert_eq!(total, 600);
+                drop(wt_in);
+
+                // Wait for peer to close the WebTransport session (without flushing wt_fc_pending first).
+                match close_mode {
+                    0 => {
+                        // Peer sends FIN directly on the Extended CONNECT stream (no CLOSE_WEBTRANSPORT_SESSION capsule).
+                        assert_eq!(tokio::time::timeout(Duration::from_secs(5), session.stream_mut().recv_frame()).await.unwrap().unwrap(), None);
+                    }
+                    1 => {
+                        // Peer sends CLOSE_WEBTRANSPORT_SESSION capsule with FIN.
+                        let caps = tokio::time::timeout(Duration::from_secs(5), session.recv_capsules()).await.unwrap().unwrap().unwrap();
+                        assert!(matches!(caps.as_slice(), [QuinnH3Capsule::CloseWebTransportSession { error_code: 77, message }] if message == b"bye"));
+                    }
+                    _ => {
+                        // Peer resets the Extended CONNECT stream.
+                        let err = tokio::time::timeout(Duration::from_secs(5), session.stream_mut().recv_frame()).await.unwrap().unwrap_err();
+                        assert!(matches!(err, QuinnH3Error::Read(quinn::ReadError::Reset(_))), "expected Reset, got {err:?}");
+                    }
+                }
+
+                // wt_fc_pending must already be cleaned up: flush_flow_control returns Ok(false) and drive_wt_flow_control exits cleanly.
+                assert!(!session.flush_flow_control().await.unwrap(), "wt_fc_pending leaked for close_mode={close_mode}");
+                let (mut send, _recv) = session.into_stream().split();
+                tokio::time::timeout(Duration::from_secs(5), send.drive_wt_flow_control()).await.unwrap().unwrap();
+            }
+        });
+
+        let mut cli_session = pair.client.open_webtransport_session(b"wt.example", b"/fc-leak").await.unwrap();
+        let resp = match cli_session.stream_mut().recv_frame().await.unwrap().unwrap() {
+            QuinnH3StreamFrame::ResponseHeaders(h) => h,
+            other => panic!("expected ResponseHeaders, got {other:?}"),
+        };
+        assert_eq!(resp.status, 200);
+
+        let mut wt_out = cli_session.open_uni().await.unwrap();
+        wt_out.write(&[0xABu8; 600]).await.unwrap();
+        wt_out.finish().unwrap();
+
+        // Give server a moment to read the child stream and queue wt_fc_pending, then close session via the selected mode.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        match close_mode {
+            0 => cli_session.stream_mut().finish().unwrap(),
+            1 => {
+                let _ = cli_session.close(77, b"bye").await.unwrap();
+            }
+            _ => cli_session.stream_mut().reset(H3ErrorCode::NoError).unwrap(),
+        }
+
+        srv_task.await.unwrap();
+        pair.close_and_join().await;
+    }
+}
+
+#[tokio::test]
+async fn quinn_masque_connect_ip_propagates_malformed_capsule_errors_and_ignores_unknown() {
+    use core::net::{IpAddr, Ipv4Addr};
+    use marbhttp_h3::masque::{AssignedAddress, CAPSULE_TYPE_ADDRESS_ASSIGN, CAPSULE_TYPE_ADDRESS_REQUEST, CAPSULE_TYPE_ROUTE_ADVERTISEMENT};
+    use marbhttp_h3::Capsule;
+
+    let cfg = crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+    let pair = QuinnH3Pair::established(cfg, cfg, true).await;
+
+    // 1. Unknown extension capsule (0x4242) is ignored per RFC 9297 §3.2 while valid ADDRESS_ASSIGN + DATAGRAM succeed.
+    let srv_ok = tokio::spawn({
+        let s = pair.server.clone();
+        async move {
+            let mut st = s.accept_request_stream().await.unwrap();
+            let req = match st.recv_frame().await.unwrap().unwrap() {
+                QuinnH3StreamFrame::RequestHeaders(h) => h,
+                other => panic!("expected RequestHeaders, got {other:?}"),
+            };
+            assert_eq!(req.protocol.as_deref(), Some(b"connect-ip".as_slice()));
+            st.send_masque_response().await.unwrap();
+            let mut tun = s.accept_masque_tunnel(st, true).unwrap();
+            tun.stream_mut().send_capsule(&Capsule::Unknown { capsule_type: 0x4242, value: b"ignored-ext" }, false).await.unwrap();
+            tun.stream_mut().send_masque_address_assign(&[AssignedAddress { request_id: 1, addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), prefix_len: 32 }], false).await.unwrap();
+            // Send a DATAGRAM capsule directly so recv_packet processes all capsules on the stream.
+            let mut dgram_payload = Vec::new();
+            marbhttp_h3::masque::encode_masque_datagram(0, b"ip-payload", &mut dgram_payload).unwrap();
+            tun.stream_mut().send_capsule(&Capsule::Datagram { payload: &dgram_payload }, true).await.unwrap();
+        }
+    });
+
+    let mut cli_tun = pair.client.open_masque_ip_tunnel(b"proxy.example", b"/.well-known/masque/ip/").await.unwrap();
+    let resp = match cli_tun.stream_mut().recv_frame().await.unwrap().unwrap() {
+        QuinnH3StreamFrame::ResponseHeaders(h) => h,
+        other => panic!("expected ResponseHeaders, got {other:?}"),
+    };
+    assert_eq!(resp.status, 200);
+    let pkt = tokio::time::timeout(Duration::from_secs(5), cli_tun.recv_packet()).await.unwrap().unwrap();
+    assert_eq!(pkt, Some((0, b"ip-payload".to_vec())));
+    assert!(cli_tun.ip_session().unwrap().is_assigned(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+    srv_ok.await.unwrap();
+
+    // 2. Malformed RFC 9484 CONNECT-IP capsules (0x01, 0x02, 0x03) must propagate H3Error::CapsuleError.
+    let malformed_cases: &[(u64, &[u8])] = &[
+        // ADDRESS_ASSIGN (0x01): truncated IPv4 address.
+        (CAPSULE_TYPE_ADDRESS_ASSIGN, &[0x01, 0x04, 10, 0]),
+        // ADDRESS_REQUEST (0x02): forbidden request_id == 0 with IPv4 10.0.0.1/32.
+        (CAPSULE_TYPE_ADDRESS_REQUEST, &[0x00, 0x04, 10, 0, 0, 1, 32]),
+        // ROUTE_ADVERTISEMENT (0x03): start (10.0.0.2) > end (10.0.0.1).
+        (CAPSULE_TYPE_ROUTE_ADVERTISEMENT, &[0x04, 10, 0, 0, 2, 10, 0, 0, 1, 0]),
+    ];
+
+    for &(cap_ty, bad_val) in malformed_cases {
+        let srv_bad = tokio::spawn({
+            let s = pair.server.clone();
+            async move {
+                let mut st = s.accept_request_stream().await.unwrap();
+                assert!(matches!(st.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
+                st.send_masque_response().await.unwrap();
+                st.send_capsule(&Capsule::Unknown { capsule_type: cap_ty, value: bad_val }, true).await.unwrap();
+            }
+        });
+
+        let mut bad_tun = pair.client.open_masque_ip_tunnel(b"proxy.example", b"/.well-known/masque/ip/").await.unwrap();
+        assert!(matches!(bad_tun.stream_mut().recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+        let err = tokio::time::timeout(Duration::from_secs(5), bad_tun.recv_packet()).await.unwrap().unwrap_err();
+        assert!(matches!(err, QuinnH3Error::H3(H3Error::CapsuleError)), "expected CapsuleError for type {cap_ty:#x}, got {err:?}");
+        srv_bad.await.unwrap();
+    }
+
+    pair.close_and_join().await;
+}
+
+#[test]
+fn zero_rtt_settings_cache_update_remove_and_early_data_policy_edge_cases() {
+    use marbhttp_h3::{EarlyDataDecision, EarlyDataPolicy, EarlyDataRequest, PeerSettings, ZeroRttSettingsCache};
+
+    let cache = ZeroRttSettingsCache::new(2);
+    assert!(cache.is_empty());
+    let s_old = PeerSettings::new().with_max_field_section_size(Some(4096)).with_h3_datagram(true);
+    let s_new = PeerSettings::new().with_max_field_section_size(Some(16_384)).with_h3_datagram(true).with_enable_connect_protocol(true);
+    cache.insert("edge.example:443", s_old);
+    // Updating an existing origin overwrites in-place without growing len.
+    cache.insert("edge.example:443", s_new);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.get("edge.example:443").and_then(|s| s.max_field_section_size), Some(16_384));
+    assert_eq!(cache.remove("edge.example:443"), Some(s_new));
+    assert!(cache.is_empty());
+
+    // Compatible server SETTINGS (equal or greater limits) after 0-RTT restore succeeds.
+    let mut conn = H3Connection::with_role_established(marbhttp_h3::H3Config::new().with_enable_h3_datagram(true).with_enable_connect_protocol(true), H3Role::Client);
+    conn.restore_zero_rtt_settings(s_new).unwrap();
+    let mut srv_settings = Vec::new();
+    H3Connection::with_role_established(marbhttp_h3::H3Config::new().with_max_field_section_size(32_768).with_enable_h3_datagram(true).with_enable_connect_protocol(true), H3Role::Server)
+        .encode_local_control_stream(&mut srv_settings)
+        .unwrap();
+    assert!(conn.feed_control_frame(&srv_settings[1..]).is_ok());
+
+    // EarlyDataPolicy: safe GET allowed in 0-RTT, unsafe POST rejected with 425 Too Early.
+    let policy = EarlyDataPolicy::new();
+    let get_req = EarlyDataRequest { method: b"GET", target: b"/items", received_in_early_data: true, has_early_data_header: false, has_credentials: false };
+    let post_req = EarlyDataRequest { method: b"POST", target: b"/items", received_in_early_data: true, has_early_data_header: false, has_credentials: false };
+    assert!(matches!(policy.evaluate(&get_req), EarlyDataDecision::Allow | EarlyDataDecision::AllowAndForwardHeader));
+    assert!(matches!(policy.evaluate(&post_req), EarlyDataDecision::RejectTooEarly(_)));
+}
