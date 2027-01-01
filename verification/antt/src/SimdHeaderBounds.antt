@@ -753,3 +753,108 @@ pub compat_header_ptr_step_safe :
       × ((hcur + 1) - hstart ≤ cap)
 compat_header_ptr_step_safe hstart hcur hend cap hcap hlo hlt =
   (omega, omega, omega, omega, omega)
+
+-- ---------------------------------------------------------------------------
+-- 10. ARM64 NEON 16B & x86_64 AVX-512 64B Bounds and Mask Invariants
+--     (`marbhttp-header/src/simd.rs::range_classify_neon`,
+--      `marbhttp-header/src/simd.rs::HeaderIndexNeon`,
+--      `marbhttp-header/src/simd.rs::scan_abs_http_neon`,
+--      `marbhttp-header/src/simd.rs::nibble_lut_bad_512_mask`,
+--      `marbhttp-header/src/simd.rs::path_scan_avx512_64`,
+--      `marbhttp-header/src/simd.rs::scan_uri_pq_avx512`,
+--      `marbhttp-header/src/simd.rs::HeaderIndexAvx512`)
+-- ---------------------------------------------------------------------------
+
+-- Theorem 40 (`marbhttp-header/src/simd.rs::range_classify_neon`):
+-- For ARM64 NEON 16B byte-range loads (`1 <= rem <= 32`, `16 <= base + rem <= len`):
+--   - When `16 < rem`: both 16B `vld1q_u8` loads at `base` and `base + rem - 16` fit in `len`,
+--     and merge shift `rem - 16` satisfies `1 <= rem - 16 <= 16 < 64`.
+--   - When `rem <= 16`: tail 16B `vld1q_u8` load at `base + rem - 16` fits in `len`,
+--     and right-shift `16 - rem` satisfies `16 - rem < 16`.
+pub neon_range_classify_loads_safe :
+    (base rem len : ℕ)
+    → 1 ≤ rem
+    → rem ≤ 32
+    → 16 ≤ base + rem
+    → base + rem ≤ len
+    → (16 < rem
+       → (base + 16 ≤ len)
+         × ((base + rem - 16) + 16 ≤ len)
+         × (1 ≤ rem - 16)
+         × (rem - 16 ≤ 16))
+      × (rem ≤ 16
+         → ((base + rem - 16) + 16 ≤ len)
+           × (16 - rem < 16))
+neon_range_classify_loads_safe base rem len hlo hhi h16 hlen =
+  (λ hgt. (omega, omega, omega, omega), λ hle. (omega, omega))
+
+-- Theorem 41 (`marbhttp-header/src/simd.rs::HeaderIndexNeon`):
+-- Clamping the 16B NEON header-index refill base `bs = min_nat p (he - 16)` when `16 <= he`
+-- and `p <= he` guarantees `bs + 16 <= he`, `bs <= p`, and `p - bs <= 16`.
+pub neon_header_index_refill_safe :
+    (p he : ℕ)
+    → 16 ≤ he
+    → p ≤ he
+    → (min_nat p (he - 16) + 16 ≤ he)
+      × (min_nat p (he - 16) ≤ p)
+      × (p - min_nat p (he - 16) ≤ 16)
+neon_header_index_refill_safe p he h16 hp = (omega, omega, omega)
+
+-- Theorem 42 (`marbhttp-header/src/simd.rs::scan_abs_http_neon`):
+-- For the NEON absolute-form HTTP URI scanner (`16 <= len`, `auth_start < len`, `rem_auth = len - auth_start`):
+--   - `rem_auth < 16`: tail load at `len - 16` fits in `len` and right-shift `16 - rem_auth < 16`.
+--   - `16 <= rem_auth < 32`: head load at `auth_start` and tail load at `len - 16` fit in `len`,
+--     with `1 <= 32 - rem_auth <= 16`.
+--   - `32 <= rem_auth`: both 16B loads at `auth_start` and `auth_start + 16` fit in `len`.
+pub neon_scan_abs_http_loads_safe :
+    (auth_start len : ℕ)
+    → 16 ≤ len
+    → auth_start < len
+    → (len - auth_start < 16
+       → ((len - 16) + 16 ≡ len) × (16 - (len - auth_start) < 16))
+      × (16 ≤ len - auth_start → len - auth_start < 32
+         → (auth_start + 16 ≤ len) × ((len - 16) + 16 ≡ len) × (1 ≤ 32 - (len - auth_start)) × (32 - (len - auth_start) ≤ 16))
+      × (32 ≤ len - auth_start
+         → (auth_start + 16 ≤ len) × ((auth_start + 16) + 16 ≤ len))
+neon_scan_abs_http_loads_safe auth_start len h16 hlt =
+  ( λ h1. (omega, omega)
+  , λ h2a h2b. (omega, omega, omega, omega)
+  , λ h3. (omega, omega)
+  )
+
+-- Theorem 43 (`marbhttp-header/src/simd.rs::nibble_lut_bad_512_mask` & `marbhttp-header/src/simd.rs::path_scan_avx512_64`):
+-- In the AVX-512 64B fused path scanner (`pos + 64 <= total`), any non-zero stop-mask bit index
+-- `o < 64` satisfies `pos + o < total`, `o < 64` (so `1u64 << o` never overflows `u64` when `1 <= o`),
+-- and full-block advance `pos + 64 <= total` strictly increases `pos`.
+pub avx512_path_scan_64_and_mask_safe :
+    (pos o total : ℕ)
+    → pos + 64 ≤ total
+    → o < 64
+    → (pos + o < total) × (pos < pos + 64) × (pos + 64 ≤ total)
+avx512_path_scan_64_and_mask_safe pos o total h64 ho = (omega, omega, h64)
+
+-- Theorem 44 (`marbhttp-header/src/simd.rs::scan_uri_pq_avx512`):
+-- In the AVX-512 64B URI path+query loop (`64 <= len`, `off + 64 <= len`), any `'?'` bit hit
+-- at `tz < 64` produces `q = off + tz < len` with disjoint path `[0, q)` and query `[q + 1, len)`.
+pub avx512_scan_uri_pq_64_bounds :
+    (off tz len : ℕ)
+    → 64 ≤ len
+    → off + 64 ≤ len
+    → tz < 64
+    → (off + tz < len) × (off + tz + 1 ≤ len)
+avx512_scan_uri_pq_64_bounds off tz len h64 hoff htz = (omega, omega)
+
+-- Theorem 45 (`marbhttp-header/src/simd.rs::HeaderIndexAvx512`):
+-- Clamping the 64B AVX-512 header-index refill base `bs = min_nat p (he - 64)` when `64 <= he`
+-- and `p <= he` guarantees `bs + 64 <= he`, `bs <= p`, and `p - bs <= 64`; and in the unrolled
+-- 128B loop (`ep + 128 <= he`), both 64B loads at `ep` and `ep + 64` are strictly in bounds.
+pub avx512_header_index_refill_safe :
+    (p ep he : ℕ)
+    → 64 ≤ he
+    → p ≤ he
+    → (min_nat p (he - 64) + 64 ≤ he)
+      × (min_nat p (he - 64) ≤ p)
+      × (p - min_nat p (he - 64) ≤ 64)
+      × (ep + 128 ≤ he → (ep + 64 ≤ he) × ((ep + 64) + 64 ≤ he))
+avx512_header_index_refill_safe p ep he h64 hp =
+  (omega, omega, omega, λ h128. (omega, omega))

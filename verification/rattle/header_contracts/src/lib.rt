@@ -29,6 +29,8 @@ pub fn clamped_tail_offset(pos: usize, total: usize, width: usize) -> usize
     ensures { result + width ≤ total }
     ensures { result ≤ pos }
     ensures { pos - result ≤ width }
+    ensures { pos ≤ total - width → result ≡ pos }
+    ensures { total - width < pos → result ≡ total - width }
 {
     let max_off = total - width;
     if pos <= max_off {

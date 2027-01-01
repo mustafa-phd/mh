@@ -58,11 +58,6 @@ quic_varint_and_h3_hdr_bounds t1 t2 =
 abbrev pub reset_stream_allowed : Bool → Bool → Bool → Bool → Bool
 reset_stream_allowed sid_in_range is_uni is_local_critical is_locally_owned =
   sid_in_range && (not is_uni || (not is_local_critical && is_locally_owned))
-  where
-    infixl 30 ◌||◌
-    ◌||◌ : Bool → Bool → Bool
-    true || _ = true
-    false || b = b
 
 -- Theorem 2 (`marbhttp-h3/src/transport.rs::reset_stream_dyn`):
 -- Out-of-range stream IDs, critical uni streams, and peer-initiated uni streams are always rejected.
@@ -168,4 +163,21 @@ pub wt_stream_cap_batch_preserved :
     → admitted ≤ max_streams - active
     → active + admitted ≤ max_streams
 wt_stream_cap_batch_preserved active admitted max_streams ha had = omega
+
+-- Theorem 10 (`marbhttp-h3/src/quic.rs::QuicLifecycle::on_short_header_with_pn`):
+-- RFC 9001 §6.1 1-RTT key-phase flip admission: a key-phase flip requires a prior packet
+-- in the current phase (`has_prev_pn == true`) AND strictly greater packet number (`prev_hi < pn`).
+-- Initial key-phase flips (`has_prev_pn == false`) and stale/reordered packets (`pn <= prev_hi`)
+-- are always rejected.
+abbrev pub quic_key_phase_flip_allowed : Bool → Bool → Bool
+quic_key_phase_flip_allowed has_prev_pn pn_strictly_greater =
+  has_prev_pn && pn_strictly_greater
+
+pub quic_key_phase_flip_enforced :
+    (gt : Bool)
+    → (quic_key_phase_flip_allowed false gt ≡ false)
+      × (quic_key_phase_flip_allowed true false ≡ false)
+      × (quic_key_phase_flip_allowed true true ≡ true)
+quic_key_phase_flip_enforced true = (refl, refl, refl)
+quic_key_phase_flip_enforced false = (refl, refl, refl)
 

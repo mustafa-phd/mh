@@ -371,6 +371,7 @@ abbrev pub parse_basic_authorization_bounds {𝓁} : parse_basic_authorization_b
 parse_basic_authorization_bounds = record {
   loop-pe = λ now.
     (now.n ≡ length now.buf.now)
+    × (6 ≤ now.ps)
     × (now.ps ≤ now.pe)
     × (now.pe ≤ now.n);
   loop-pe-measure = λ now. now.pe;
@@ -399,7 +400,7 @@ abbrev pub auth_param_value_quoted_wire_len {𝓁} : auth_param_value_quoted_wir
 auth_param_value_quoted_wire_len = record {
   loop-i = λ now.
     (now.n ≡ length now.buf.now)
-    × (now.n ≤ 1_048_576)
+    × (now.n ≤ 1048576)
     × (now.i ≤ now.n)
     × (now.extra ≤ now.i);
   loop-i-measure = λ now. length now.buf - now.i;

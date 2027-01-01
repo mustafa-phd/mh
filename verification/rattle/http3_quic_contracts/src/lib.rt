@@ -409,6 +409,7 @@ pub fn h3_datagram_batch_admit(
 /// matching `marbhttp-h3/src/conn.rs::H3Connection`.
 #[total]
 pub fn h3_is_forbidden_h2_frame_type(frame_type: u64) -> bool
+    ensures { result ≡ (eqb frame_type 2 || eqb frame_type 6 || eqb frame_type 8 || eqb frame_type 9) }
     ensures { frame_type ≡ 2 → result ≡ true }
     ensures { frame_type ≡ 6 → result ≡ true }
     ensures { frame_type ≡ 8 → result ≡ true }
@@ -563,6 +564,7 @@ pub fn h3_out_err_retry_allowed(is_stream_err: bool, has_remaining: bool, retrie
     ensures { is_stream_err ≡ true → result ≡ false }
     ensures { has_remaining ≡ false → result ≡ false }
     ensures { retries_after ≥ 2 → result ≡ false }
+    ensures { is_stream_err ≡ false → has_remaining ≡ true → retries_after < 2 → result ≡ true }
 {
     !is_stream_err && has_remaining && retries_after < 2
 }
@@ -572,7 +574,9 @@ pub fn h3_out_err_retry_allowed(is_stream_err: bool, has_remaining: bool, retrie
 /// matching `marbhttp-h3/src/conn.rs::H3Connection`.
 #[total]
 pub fn h3_bidi_stream_id_valid(stream_id: u64, is_client: bool) -> bool
-    ensures { stream_id > 4_611_686_018_427_387_903 → result ≡ false }
+    ensures { stream_id > 4611686018427387903 → result ≡ false }
+    ensures { stream_id ≤ 4611686018427387903 → is_client ≡ true → result ≡ eqb (stream_id % 4) 0 }
+    ensures { stream_id ≤ 4611686018427387903 → is_client ≡ false → result ≡ eqb (stream_id % 4) 1 }
 {
     if stream_id > 4_611_686_018_427_387_903 {
         return false;
@@ -590,6 +594,8 @@ pub fn h3_bidi_stream_id_valid(stream_id: u64, is_client: bool) -> bool
 #[total]
 pub fn h3_capsule_protocol_true_trimmed(buf: &[u8]) -> bool
     ensures { length buf.now < 2 → result ≡ false }
+    ensures { length buf.now ≡ 2 → item_at buf.now 0 ≡ Some 63 → item_at buf.now 1 ≡ Some 49 → result ≡ true }
+    ensures { 2 < length buf.now → item_at buf.now 0 ≡ Some 63 → item_at buf.now 1 ≡ Some 49 → item_at buf.now 2 ≡ Some 59 → result ≡ true }
 {
     let n = buf.len();
     if n < 2 || buf[0] != 63 || buf[1] != 49 {

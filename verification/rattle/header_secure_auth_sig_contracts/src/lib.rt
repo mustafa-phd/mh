@@ -652,16 +652,6 @@ pub fn classify_auth_scheme_tag(buf: &[u8]) -> u8
     }
 }
 
-/// Validates an RFC 6750 Bearer `b64token` slice (non-empty `token68`),
-/// matching `marbhttp-header-secure/src/auth.rs::Credentials`.
-#[total]
-pub fn validate_bearer_token_slice(buf: &[u8]) -> bool
-    ensures exact { result ≡ specs.is_valid_token68_spec buf.now }
-    ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
-{
-    is_valid_token68_slice(buf)
-}
-
 /// Constant-time bytewise XOR-OR accumulator over equal-length slices without early exit,
 /// returning `0` iff every byte position matches,
 /// matching `marbhttp-body-secure/src/digest.rs::constant_time_eq`.
@@ -681,21 +671,6 @@ pub fn constant_time_eq_prefix_diff(a: &[u8], b: &[u8]) -> u8
         i += 1;
     }
     diff
-}
-
-/// Constant-time slice equality check verifying equal lengths and zero XOR-OR fold,
-/// matching `marbhttp-body-secure/src/digest.rs::constant_time_eq`.
-#[total]
-pub fn constant_time_eq_slice(a: &[u8], b: &[u8]) -> bool
-    ensures len_mismatch { length a.now ≢ length b.now → result ≡ false }
-    ensures same_len_eq {
-        length a.now ≡ length b.now → result ≡ eqb (specs.xor_or_fold_spec a.now b.now) 0
-    }
-{
-    if a.len() != b.len() {
-        return false;
-    }
-    constant_time_eq_prefix_diff(a, b) == 0
 }
 
 /// Validates RFC 4648 §4 standard Base64 alphabet and trailing `'='` padding positions across
@@ -813,11 +788,9 @@ pub fn count_http_sig_inner_list_components(buf: &[u8]) -> Option<usize>
     let mut i: usize = 1;
     let mut count: usize = 0;
     while i < n {
-        while i < n && buf[i] == 32 {
+        if buf[i] == 32 {
             i += 1;
-        }
-        if i >= n {
-            return None;
+            continue;
         }
         if buf[i] == 41 {
             return Some(count);
@@ -1047,6 +1020,8 @@ pub fn validate_basic_user_no_colon(buf: &[u8]) -> bool
 pub fn basic_encoded_wire_len(user_len: usize, pass_len: usize) -> Option<usize>
     ensures { user_len > 1048576 → result ≡ None }
     ensures { pass_len > 1048576 → result ≡ None }
+    ensures { user_len ≤ 1048576 → pass_len ≤ 1048576 → (user_len + 1 + pass_len) % 3 ≡ 0 → result ≡ Some (6 + ((user_len + 1 + pass_len) / 3) * 4) }
+    ensures { user_len ≤ 1048576 → pass_len ≤ 1048576 → (user_len + 1 + pass_len) % 3 ≢ 0 → result ≡ Some (6 + ((user_len + 1 + pass_len) / 3 + 1) * 4) }
     ensures { (w : ℕ) → result ≡ Some w → (10 ≤ w) × ((w - 6) % 4 ≡ 0) }
 {
     if user_len > 1048576 || pass_len > 1048576 {
@@ -1610,12 +1585,13 @@ pub fn basic_decoded_cred_split(buf: &[u8]) -> Option<(usize, usize)>
     Some((col, n - col - 1))
 }
 
-/// Validates an RFC 7486 HOBA `Authorization: HOBA <token68>` credential payload slice
+/// Validates an RFC 7486 HOBA / RFC 6750 Bearer `token68` credential payload slice
 /// (non-empty RFC 9110 `token68` without control bytes),
 /// matching `marbhttp-header-secure/src/auth.rs::is_valid_token68`.
 #[total]
 pub fn validate_hoba_token_slice(buf: &[u8]) -> bool
-    ensures { length buf.now ≡ 0 → result ≡ false }
+    ensures exact { result ≡ specs.is_valid_token68_spec buf.now }
+    ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
 {
     is_valid_token68_slice(buf)
 }
@@ -1930,7 +1906,7 @@ pub fn validate_http_sig_component_params(kind: u8, flags: u8) -> bool
 /// used for `created` / `expires` timestamps in `marbhttp-header-secure/src/http_sig.rs::SFV_INT_MAX`.
 #[total]
 pub fn validate_http_sig_sfv_int_abs(abs_val: u64) -> bool
-    ensures { result ≡ true ↔ abs_val ≤ 999_999_999_999_999 }
+    ensures { result ≡ true ↔ abs_val ≤ 999999999999999 }
 {
     abs_val <= 999_999_999_999_999
 }
@@ -2042,6 +2018,8 @@ pub fn http_sig_params_nonce_valid_slice(buf: &[u8]) -> bool
 /// matching `marbhttp-header-secure/src/http_sig.rs::encode_signature_base`.
 #[total]
 pub fn http_sig_component_line_overhead(name_len: usize, val_len: usize, max_line: usize) -> Option<usize>
+    ensures { max_line < 5 → result ≡ None }
+    ensures { 5 ≤ max_line → name_len ≤ max_line - 5 → val_len ≤ max_line - 5 - name_len → result ≡ Some (name_len + val_len + 5) }
     ensures { (tot : ℕ) → result ≡ Some tot → (tot ≡ name_len + val_len + 5) × (tot ≤ max_line) }
 {
     if max_line < 5 {
@@ -2059,6 +2037,7 @@ pub fn http_sig_component_line_overhead(name_len: usize, val_len: usize, max_lin
 /// matching `marbhttp-header-secure/src/http_sig.rs::MAX_COVERED_COMPONENTS`.
 #[total]
 pub fn http_sig_covered_count_accept(current: usize) -> Option<usize>
+    ensures { current < 64 → result ≡ Some (current + 1) }
     ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ current + 1) × (nx ≤ 64) }
     ensures { current ≥ 64 → result ≡ None }
 {
@@ -2073,6 +2052,7 @@ pub fn http_sig_covered_count_accept(current: usize) -> Option<usize>
 /// `;req` parameter, matching `marbhttp-header-secure/src/http_sig.rs::DerivedComponent`.
 #[total]
 pub fn http_sig_derived_allows_req(derived_tag: u8) -> bool
+    ensures { result ≡ true ↔ (1 ≤ derived_tag) × (derived_tag ≤ 8) }
     ensures { derived_tag ≡ 9 → result ≡ false }
     ensures { derived_tag ≡ 0 → result ≡ false }
     ensures { derived_tag > 9 → result ≡ false }

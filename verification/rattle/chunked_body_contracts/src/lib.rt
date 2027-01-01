@@ -385,6 +385,9 @@ pub fn accumulate_chunk_hex_digits_bounded(
 #[total]
 pub fn chunked_eol_terminator_len(buf: &[u8], pos: usize, strict_crlf: bool) -> Option<usize>
     requires { pos ≤ length buf.now }
+    ensures { pos ≡ length buf.now → result ≡ None }
+    ensures { pos + 1 < length buf.now → item_at buf.now pos ≡ Some 13 → item_at buf.now (pos + 1) ≡ Some 10 → result ≡ Some 2 }
+    ensures { strict_crlf ≡ false → pos < length buf.now → item_at buf.now pos ≡ Some 10 → result ≡ Some 1 }
     ensures { (c : ℕ) → result ≡ Some c → (1 ≤ c) × (c ≤ 2) × (pos + c ≤ length buf.now) }
     ensures { strict_crlf ≡ true → (c : ℕ) → result ≡ Some c → c ≡ 2 }
 {
@@ -426,6 +429,8 @@ pub fn chunked_data_consume_step(avail: usize, remaining: u64) -> (usize, u64)
 #[total]
 pub fn chunked_total_body_budget_step(total_decoded: u64, take: u64, max_body_bytes: u64) -> Option<u64>
     requires { total_decoded ≤ max_body_bytes }
+    ensures { take > max_body_bytes - total_decoded → result ≡ None }
+    ensures { take ≤ max_body_bytes - total_decoded → result ≡ Some (total_decoded + take) }
     ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ total_decoded + take) × (nx ≤ max_body_bytes) }
 {
     if take > max_body_bytes - total_decoded {
@@ -440,6 +445,8 @@ pub fn chunked_total_body_budget_step(total_decoded: u64, take: u64, max_body_by
 #[total]
 pub fn chunked_overhead_budget_step(overhead: u64, delta: u64, max_overhead: u64) -> Option<u64>
     requires { overhead ≤ max_overhead }
+    ensures { delta > max_overhead - overhead → result ≡ None }
+    ensures { delta ≤ max_overhead - overhead → result ≡ Some (overhead + delta) }
     ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ overhead + delta) × (nx ≤ max_overhead) }
 {
     if delta > max_overhead - overhead {
@@ -455,6 +462,7 @@ pub fn chunked_overhead_budget_step(overhead: u64, delta: u64, max_overhead: u64
 #[total]
 pub fn chunked_trailer_empty_line_end(buf: &[u8], pos: usize) -> Option<usize>
     requires { pos ≤ length buf.now }
+    ensures { pos + 1 < length buf.now → item_at buf.now pos ≡ Some 13 → item_at buf.now (pos + 1) ≡ Some 10 → result ≡ Some (pos + 2) }
     ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ pos + 2) × (nx ≤ length buf.now) }
 {
     let n = buf.len();

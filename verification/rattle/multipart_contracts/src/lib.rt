@@ -810,6 +810,8 @@ pub fn disposition_strict_ctl_byte(b: u8) -> bool
 #[total]
 pub fn multipart_preamble_budget_step(seen: usize, add: usize, max_preamble: usize) -> Option<usize>
     requires { seen ≤ max_preamble }
+    ensures { add > max_preamble - seen → result ≡ None }
+    ensures { add ≤ max_preamble - seen → result ≡ Some (seen + add) }
     ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ seen + add) × (nx ≤ max_preamble) }
 {
     if add > max_preamble - seen {
@@ -824,6 +826,8 @@ pub fn multipart_preamble_budget_step(seen: usize, add: usize, max_preamble: usi
 #[total]
 pub fn multipart_epilogue_budget_step(seen: usize, add: usize, max_epilogue: usize) -> Option<usize>
     requires { seen ≤ max_epilogue }
+    ensures { add > max_epilogue - seen → result ≡ None }
+    ensures { add ≤ max_epilogue - seen → result ≡ Some (seen + add) }
     ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ seen + add) × (nx ≤ max_epilogue) }
 {
     if add > max_epilogue - seen {
@@ -839,6 +843,7 @@ pub fn multipart_epilogue_budget_step(seen: usize, add: usize, max_epilogue: usi
 pub fn multipart_part_count_step(parts_seen: usize, max_parts: usize) -> Option<usize>
     requires { parts_seen ≤ max_parts }
     ensures { parts_seen ≡ max_parts → result ≡ None }
+    ensures { parts_seen < max_parts → result ≡ Some (parts_seen + 1) }
     ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ parts_seen + 1) × (nx ≤ max_parts) }
 {
     if parts_seen >= max_parts {
@@ -900,6 +905,9 @@ pub fn multipart_field_rule_decision(
     config_max_part_body: u64,
 ) -> Option<u64>
     ensures { allowlist_only ≡ true → matched ≡ false → result ≡ None }
+    ensures { allowlist_only ≡ false → matched ≡ false → result ≡ Some config_max_part_body }
+    ensures { matched ≡ true → has_rule_cap ≡ true → rule_cap < config_max_part_body → result ≡ Some rule_cap }
+    ensures { matched ≡ true → has_rule_cap ≡ false → result ≡ Some config_max_part_body }
     ensures { (lim : ℕ) → result ≡ Some lim → lim ≤ config_max_part_body }
 {
     if allowlist_only && !matched {
@@ -935,6 +943,7 @@ pub fn multipart_crlf_boundary_match_at(buf: &[u8], pos: usize, boundary: &[u8])
 pub fn multipart_closing_delim_wire_len(boundary_len: usize) -> Option<usize>
     ensures { boundary_len ≡ 0 → result ≡ None }
     ensures { boundary_len > 70 → result ≡ None }
+    ensures { 1 ≤ boundary_len → boundary_len ≤ 70 → result ≡ Some (boundary_len + 6) }
     ensures { (w : ℕ) → result ≡ Some w → (w ≡ boundary_len + 6) × (7 ≤ w) × (w ≤ 76) }
 {
     if boundary_len == 0 || boundary_len > 70 {
@@ -950,6 +959,8 @@ pub fn multipart_closing_delim_wire_len(boundary_len: usize) -> Option<usize>
 pub fn multipart_effective_max_boundary_len(configured_max: usize) -> usize
     ensures { result ≤ 70 }
     ensures { result ≤ configured_max }
+    ensures { configured_max < 70 → result ≡ configured_max }
+    ensures { 70 ≤ configured_max → result ≡ 70 }
 {
     if configured_max < 70 {
         configured_max

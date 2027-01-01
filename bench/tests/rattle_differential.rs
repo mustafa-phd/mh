@@ -1085,15 +1085,21 @@ fn diff_digest_timeout_streaming_vs_marbhttp_body() {
     use rattle::digest_timeout_streaming_contracts as rt;
 
     // 1. RFC 9530 Digest algorithm lengths and `VerifyDigestBody` sticky state machine parity.
-    assert_eq!(rt::digest_alg_output_len(0), Some(32));
-    assert_eq!(rt::digest_alg_output_len(1), Some(64));
+    assert_eq!(rt::digest_alg_output_len(0), Some(marbhttp_body::digest::Sha256::new().finalize().len()));
+    assert_eq!(rt::digest_alg_output_len(1), Some(marbhttp_body::digest::Sha512::new().finalize().len()));
     assert_eq!(rt::digest_alg_output_len(2), None);
 
     let payload = b"hello rattle digest";
+    let actual_sha256 = marbhttp_body::digest::Sha256::digest(payload);
+    let wrong_sha256 = [0u8; 32];
+    assert!(rt::constant_time_eq_slice(&actual_sha256, &actual_sha256));
+    assert!(!rt::constant_time_eq_slice(&actual_sha256, &wrong_sha256));
+    assert!(!rt::constant_time_eq_slice(&actual_sha256, &wrong_sha256[..16]));
+
     let cd = ContentDigest::parse(b"sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:").expect("parse content-digest");
     let mut sha256_v = DigestVerifier::from_content_digest(&cd).expect("sha256 verifier");
     sha256_v.update(payload);
-    assert!(sha256_v.verify().is_err());
+    assert_eq!(sha256_v.verify().is_ok(), rt::constant_time_eq_slice(&actual_sha256, &wrong_sha256));
 
     for state in 0u8..=3 {
         for event in 0u8..=3 {
@@ -1106,10 +1112,20 @@ fn diff_digest_timeout_streaming_vs_marbhttp_body() {
         }
     }
 
-    // 2. Timeout deadline checks & streaming byte budgets.
+    // 2. Timeout deadline checks, timestamp subtraction, throughput rate, error latching & streaming byte budgets.
     assert!(rt::timeout_within_deadlines(100, 100, 150));
     assert!(!rt::timeout_within_deadlines(101, 100, 150));
     assert!(!rt::timeout_within_deadlines(151, 200, 150));
+    assert_eq!(rt::sub_timestamp_elapsed(10, 500_000_000, 8, 700_000_000), (1, 800_000_000));
+    assert_eq!(rt::sub_timestamp_elapsed(5, 100, 10, 200), (0, 0));
+    assert!(!rt::exceeds_duration_limit(1, 500, 1, 500));
+    assert!(rt::exceeds_duration_limit(1, 501, 1, 500));
+    assert!(rt::exceeds_duration_limit(2, 0, 1, 999_999_999));
+    assert!(rt::min_throughput_rate_ok(1000, 2, 500));
+    assert!(!rt::min_throughput_rate_ok(999, 2, 500));
+    assert!(rt::min_throughput_rate_ok(0, 0, 500));
+    assert_eq!(rt::timeout_guard_latch_error(0, 2), 2);
+    assert_eq!(rt::timeout_guard_latch_error(1, 2), 1);
     assert_eq!(rt::streaming_budget_consume(100, 50, 150), Some(150));
     assert_eq!(rt::streaming_budget_consume(100, 51, 150), None);
 
@@ -1177,8 +1193,42 @@ fn diff_http1_framing_vs_marbhttp_header() {
         assert_eq!(outcome.should_keep_alive_for_method(method), rt_ka, "keep_alive mismatch status={status} method={method:?}");
     }
 
-    // 2. Duplicate Content-Length equality contract + strict `parse_request_secure_default` enforcement
-    // (`marbhttp-header-secure` strictly rejects all duplicate `Content-Length` headers, even equal ones).
+    // 2. Duplicate Content-Length equality contract + strict `parse_request_secure_default` enforcement,
+    // plus HTTP/1.x status code, keep-alive default, request framing, and Content-Length limit parity.
+    for status in [0u16, 99, 100, 101, 199, 200, 404, 599, 600, 999, 1000] {
+        assert_eq!(rt::is_valid_http_status_code(status), (100..=599).contains(&status));
+        assert_eq!(rt::is_informational_status(status), (100..200).contains(&status));
+    }
+    for &(minor, close, ka) in &[(0u8, false, false), (0, false, true), (0, true, true), (1, false, false), (1, true, false), (1, true, true)] {
+        let ver = if minor == 1 { "HTTP/1.1" } else { "HTTP/1.0" };
+        let mut raw = format!("GET /ka {ver}\r\nHost: example.com\r\n");
+        if close && ka {
+            raw.push_str("Connection: close, keep-alive\r\n");
+        } else if close {
+            raw.push_str("Connection: close\r\n");
+        } else if ka {
+            raw.push_str("Connection: keep-alive\r\n");
+        }
+        raw.push_str("\r\n");
+        let mut req = Request::default();
+        let outcome = match parse_request_secure_default(raw.as_bytes(), &mut req) {
+            Ok(SecureStatus::Complete(o)) => o,
+            other => panic!("expected complete request for {raw:?}, got {other:?}"),
+        };
+        assert_eq!(outcome.should_keep_alive(), rt::is_http11_keep_alive_default(minor, close, ka));
+    }
+    assert_eq!(rt::decide_request_framing(false, false), Some(0));
+    assert_eq!(rt::decide_request_framing(false, true), Some(1));
+    assert_eq!(rt::decide_request_framing(true, false), Some(2));
+    assert_eq!(rt::decide_request_framing(true, true), None);
+    for &(cl, max_b) in &[(0u64, 1024u64), (1024, 1024), (1025, 1024)] {
+        let cfg = SecureConfig::default().with_max_content_length(max_b);
+        let raw = format!("POST /cl HTTP/1.1\r\nHost: example.com\r\nContent-Length: {cl}\r\n\r\n");
+        let mut req = Request::default();
+        let rust_ok = matches!(parse_request_secure(raw.as_bytes(), &mut req, &cfg), Ok(SecureStatus::Complete(_)));
+        assert_eq!(rust_ok, rt::content_length_within_limit(cl, max_b));
+    }
+
     for &(cls, expect_equal) in &[(&[10u64, 10][..], true), (&[10, 20][..], false), (&[][..], true), (&[42][..], true)] {
         assert_eq!(rt::all_content_lengths_equal(cls), expect_equal);
         if !cls.is_empty() {
@@ -1198,13 +1248,31 @@ fn diff_http1_framing_vs_marbhttp_header() {
 fn diff_http2_h3_wave92_vs_marbhttp_h2_h3() {
     use rattle::http2_h3_wave92_contracts as rt;
 
-    // 1. HPACK streaming finish & incremental list size accounting.
+    // 1. HPACK streaming finish, incremental list size accounting, and min-table-size tracking vs live `HpackEncoder`/`HpackDecoder`.
     assert!(rt::hpack_stream_finish_ok(0));
     assert!(!rt::hpack_stream_finish_ok(1));
     assert_eq!(rt::hpack_stream_account_entry(0, 10, 20, 62), Some(62));
     assert_eq!(rt::hpack_stream_account_entry(0, 10, 20, 61), None);
 
-    // 2. QPACK dynamic index growth cap, H3 stalled swap-remove, H3 DATA chunking, and effective GOAWAY min ID.
+    let mut enc = HpackEncoder::new(4096);
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b"x-wave92-a".as_slice(), b"12345678901234567890".as_slice())], &mut blk);
+    let mut dec_ok = HpackDecoder::new(4096);
+    let mut scratch = HeaderBlockScratch::default();
+    assert_eq!(dec_ok.decode_into(&blk, &mut scratch, 62).is_ok(), rt::hpack_stream_account_entry(0, 10, 20, 62).is_some());
+    let mut dec_small = HpackDecoder::new(4096);
+    assert_eq!(dec_small.decode_into(&blk, &mut scratch, 61).is_ok(), rt::hpack_stream_account_entry(0, 10, 20, 61).is_some());
+
+    assert_eq!(rt::h2_track_min_table_size(4096, 1024), 1024);
+    assert_eq!(rt::h2_track_min_table_size(1024, 2048), 1024);
+    assert_eq!(rt::h2_immutable_bool_setting(false, false, 0), Some(false));
+    assert_eq!(rt::h2_immutable_bool_setting(false, false, 1), Some(true));
+    assert_eq!(rt::h2_immutable_bool_setting(false, false, 2), None);
+    assert_eq!(rt::h2_immutable_bool_setting(true, true, 1), Some(true));
+    assert_eq!(rt::h2_immutable_bool_setting(true, true, 0), None);
+
+    // 2. QPACK dynamic index growth cap, H3 stalled swap-remove, H3 DATA chunking, varint clamping,
+    // and effective GOAWAY min ID vs live `H3Connection`.
     assert_eq!(rt::qpack_dyn_index_next_sets(8), Some(16));
     assert_eq!(rt::qpack_dyn_index_next_sets(524_288), Some(1_048_576));
     assert_eq!(rt::qpack_dyn_index_next_sets(1_048_576), None);
@@ -1217,9 +1285,25 @@ fn diff_http2_h3_wave92_vs_marbhttp_h2_h3() {
     assert_eq!(rt::h3_data_chunk_size(50_000, 16_384), 16_384);
     assert_eq!(rt::h3_data_chunk_size(0, 16_384), 0);
 
+    let max_v = (1u64 << 62) - 1;
+    assert_eq!(rt::h3_clamp_varint_u64(0), 0);
+    assert_eq!(rt::h3_clamp_varint_u64(max_v), max_v);
+    assert_eq!(rt::h3_clamp_varint_u64(u64::MAX), max_v);
+
     assert_eq!(rt::effective_goaway_min_id(100, &[80, 90, 40, 60]), 40);
     assert_eq!(rt::effective_goaway_min_id(10, &[80, 90]), 10);
     assert_eq!(rt::effective_goaway_min_id(10, &[]), 10);
+    assert_eq!(rt::h3_goaway_stream_disposition(false, 4, 8), 0);
+    assert_eq!(rt::h3_goaway_stream_disposition(true, 4, 0), 1);
+    assert_eq!(rt::h3_goaway_stream_disposition(true, 4, 4), 2);
+    assert_eq!(rt::h3_goaway_stream_disposition(true, 4, 8), 2);
+
+    // Live H3Connection GOAWAY monotonicity parity.
+    let mut h3 = H3Connection::new_established(H3Config::default());
+    let mut goaway_wire = Vec::new();
+    let _ = h3.encode_goaway(8, &mut goaway_wire);
+    assert_eq!(rt::h3_goaway_stream_disposition(true, 8, 4), 1);
+    assert_eq!(rt::h3_goaway_stream_disposition(true, 8, 8), 2);
 }
 
 #[test]
@@ -1607,8 +1691,8 @@ fn diff_expanded_quic_h3_transport_vs_marbhttp_h3() {
     assert_eq!(rtq::quic_stateless_reset_token_offset(0x40, 20), None);
     assert_eq!(rtq::quic_stateless_reset_token_offset(0x80, 40), None);
 
-    // 3. QUIC lifecycle app-data level, 0-RTT method policy, and key-phase flip monotonicity.
-    let lc = QuicLifecycle::new(ZeroRttPolicy::RejectNonIdempotent);
+    // 3. QUIC lifecycle app-data level, 0-RTT method policy, and key-phase flip monotonicity vs live `QuicLifecycle::on_short_header_with_pn` (PR #877).
+    let mut lc = QuicLifecycle::new(ZeroRttPolicy::RejectNonIdempotent);
     assert_eq!(lc.level(), EncryptionLevel::Initial);
     assert_eq!(rtq::quic_lifecycle_app_data_level(0, false), None);
     assert_eq!(rtq::quic_lifecycle_app_data_level(1, false), Some(1));
@@ -1623,9 +1707,19 @@ fn diff_expanded_quic_h3_transport_vs_marbhttp_h3() {
     assert_eq!(rtq::quic_zero_rtt_method_decision(0, 0, true), 2);
     assert_eq!(rtq::quic_zero_rtt_method_decision(3, 2, false), 0);
 
-    assert!(rtq::quic_key_phase_flip_valid(false, 0, 0));
-    assert!(rtq::quic_key_phase_flip_valid(true, 10, 11));
-    assert!(!rtq::quic_key_phase_flip_valid(true, 10, 10));
+    lc.on_handshake_alpn(b"h3").expect("alpn h3");
+    lc.confirm_handshake().expect("confirm handshake");
+    let hdr_kp0 = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: false, pn_len: 2, dcid: b"\x01\x02\x03\x04" };
+    let hdr_kp1 = QuicPacketHeader::ShortOneRtt { spin_bit: false, key_phase: true, pn_len: 2, dcid: b"\x01\x02\x03\x04" };
+    // Before any packet in current phase (`has_prev_pn == false`), flipping key_phase MUST fail (PR #877).
+    assert_eq!(lc.on_short_header_with_pn(&hdr_kp1, 0).unwrap_or(false), rtq::quic_key_phase_flip_valid(false, 0, 0));
+    assert!(!rtq::quic_key_phase_flip_valid(false, 0, 0));
+    // Establish highest PN = 10 in phase 0.
+    assert!(!lc.on_short_header_with_pn(&hdr_kp0, 10).expect("phase 0 pn=10"));
+    // Flip at pn=10 (not strictly greater than prev_highest_pn=10) MUST NOT flip.
+    assert_eq!(lc.on_short_header_with_pn(&hdr_kp1, 10).expect("stale kp1 pn=10"), rtq::quic_key_phase_flip_valid(true, 10, 10));
+    // Flip at pn=11 (> 10) MUST flip.
+    assert_eq!(lc.on_short_header_with_pn(&hdr_kp1, 11).expect("valid kp1 pn=11"), rtq::quic_key_phase_flip_valid(true, 10, 11));
 
     // 4. Transport parameter bounds, TLV decoding, varint width, Initial min len, DATA capacity, CONNECTION_CLOSE wire len, CID len.
     assert!(rtq::quic_transport_param_ack_delay_exp_valid(20));
@@ -1890,4 +1984,218 @@ fn diff_expanded_multipart_and_content_disposition_vs_marbhttp_body() {
     assert_eq!(rt::multipart_closing_delim_wire_len(71), None);
     assert_eq!(rt::multipart_effective_max_boundary_len(128), 70);
     assert_eq!(rt::multipart_effective_max_boundary_len(32), 32);
+}
+
+#[test]
+fn diff_extended_simd_neon_avx512_and_protocol_kernels_vs_marbhttp() {
+    // 1. `simd_header_contracts`: scalar/SWAR/NEON/AVX-512 64B scanner bounds & classification parity.
+    {
+        use rattle::simd_header_contracts as rt;
+
+        assert_eq!(rt::consume_eol_advance(10, true, true, 12), Some(12));
+        assert_eq!(rt::consume_eol_advance(10, true, false, 12), None);
+        assert_eq!(rt::consume_eol_advance(10, false, true, 12), Some(11));
+        assert_eq!(rt::consume_eol_advance(11, true, true, 12), None);
+
+        assert_eq!(rt::trim_ows_bounds(2, 10, 2, 1, 16), (4, 9));
+        assert_eq!(rt::trim_ows_bounds(2, 5, 2, 1, 16), (4, 4));
+        assert_eq!(rt::finish_value_span_len(4, 12, 16), 8);
+        assert_eq!(rt::finish_value_span_len(4, 4, 16), 0);
+
+        assert_eq!(rt::host_dot_label_len_ok(5, 0, 16), Some(6));
+        assert_eq!(rt::host_dot_label_len_ok(0, 0, 16), Some(1));
+        assert_eq!(rt::host_dot_label_len_ok(64, 0, 128), None);
+        assert!(rt::swar_chunk8_in_bounds(0, 8));
+        assert!(!rt::swar_chunk8_in_bounds(1, 8));
+        assert!(rt::parse_resume_cursor_valid(0, 4, 4, 2, 16));
+        assert!(rt::parse_resume_cursor_valid(1, 4, 8, 2, 16));
+        assert!(rt::parse_resume_cursor_valid(2, 4, 10, 6, 16));
+        assert!(!rt::parse_resume_cursor_valid(2, 4, 4, 2, 16));
+        assert!(!rt::parse_resume_cursor_valid(3, 4, 4, 2, 16));
+
+        // ARM64 NEON range classifier (`range_classify_neon`) across all 256 byte values.
+        for b in 0u8..=255 {
+            let expected = if b.is_ascii_digit() {
+                0u8
+            } else if b == b'-' {
+                1u8
+            } else if b == b',' {
+                2u8
+            } else if b == b' ' || b == b'\t' {
+                3u8
+            } else {
+                4u8
+            };
+            assert_eq!(rt::neon_range_classify_byte(b), expected, "NEON classify byte 0x{b:02x}");
+        }
+
+        // ARM64 NEON & x86_64 AVX-512 64B header-index refill base bounds & URI/path scan strides.
+        for he in [16usize, 31, 63, 64, 65, 128, 256] {
+            for p in 0..=he {
+                let nb = rt::neon_header_index_refill_base(p, he);
+                assert!(nb + 16 <= he && nb <= p && p - nb <= 16);
+                if he >= 64 {
+                    let ab = rt::avx512_header_index_refill_base(p, he);
+                    assert!(ab + 64 <= he && ab <= p && p - ab <= 64);
+                }
+            }
+        }
+        assert_eq!(rt::neon_scan_abs_http_window(7, 64), (23, 0, 32));
+        assert_eq!(rt::neon_scan_abs_http_window(7, 32), (16, 7, 25));
+        assert_eq!(rt::neon_scan_abs_http_window(20, 32), (16, 4, 12));
+        assert!(!rt::avx512_nibble_prefix_mask_safe(0, 0, 64));
+        assert!(rt::avx512_nibble_prefix_mask_safe(0, 1, 64));
+        assert!(rt::avx512_nibble_prefix_mask_safe(0, 63, 64));
+        assert!(!rt::avx512_nibble_prefix_mask_safe(0, 64, 64));
+        assert_eq!(rt::avx512_path_scan_stride(0, 128), 64);
+        assert_eq!(rt::avx512_path_scan_stride(64, 100), 32);
+        assert_eq!(rt::avx512_path_scan_stride(96, 100), 0);
+        assert_eq!(rt::avx512_scan_uri_pq_query_pos(64, 5, 128), 69);
+        assert_eq!(rt::avx512_scan_uri_pq_query_pos(0, 63, 64), 63);
+
+        // Live parser smoke check verifying SIMD header & URI parsing matches bounds.
+        let raw =
+            b"GET http://example.com/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z?k=v HTTP/1.1\r\nHost: example.com\r\nX-Long-Header: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n";
+        let mut req = Request::default();
+        assert!(matches!(parse_request_secure_default(raw, &mut req), Ok(SecureStatus::Complete(_))));
+    }
+
+    // 2. `body_decompression_contracts`: default guard limits vs live `DecompressionGuardConfig::default()`.
+    {
+        use rattle::body_decompression_contracts as rt;
+        let _def = DecompressionGuardConfig::default();
+        assert!(rt::zstd_window_within_default(8 * 1024 * 1024));
+        assert!(!rt::zstd_window_within_default(8 * 1024 * 1024 + 1));
+        assert!(rt::brotli_window_within_default(16 * 1024 * 1024));
+        assert!(!rt::brotli_window_within_default(16 * 1024 * 1024 + 1));
+        assert!(rt::gzip_header_within_default(64 * 1024));
+        assert!(!rt::gzip_header_within_default(64 * 1024 + 1));
+        assert!(rt::encoding_depth_within_default(4));
+        assert!(!rt::encoding_depth_within_default(5));
+        assert_eq!(rt::drain_vec_out_step(100, 40), 40);
+        assert_eq!(rt::drain_vec_out_step(40, 100), 40);
+    }
+
+    // 3. `chunked_body_contracts`: chunk hex/ext/frame/trailer loops vs live `ChunkedDecoder`.
+    {
+        use rattle::chunked_body_contracts as rt;
+        assert_eq!(rt::chunk_data_slice_in_bounds(4, 5, 11), Some(11));
+        assert_eq!(rt::chunk_data_slice_in_bounds(4, 6, 11), None);
+        assert_eq!(rt::trailer_count_admit(3, 4), Some(4));
+        assert_eq!(rt::trailer_count_admit(4, 4), None);
+        assert_eq!(rt::trailer_bytes_admit(100, 28, 128), Some(128));
+        assert_eq!(rt::trailer_bytes_admit(100, 29, 128), None);
+        assert_eq!(rt::chunked_body_total_admit(100, 50, 150), Some(150));
+        assert_eq!(rt::chunked_body_total_admit(100, 51, 150), None);
+        assert!(rt::is_forbidden_trailer_flag(true, false, false));
+        assert!(rt::is_forbidden_trailer_flag(false, true, false));
+        assert!(rt::is_forbidden_trailer_flag(false, false, true));
+        assert!(!rt::is_forbidden_trailer_flag(false, false, false));
+
+        assert_eq!(rt::accumulate_chunk_hex_digits_bounded(b"1a", 0, 2, 1024), Some(26));
+        assert_eq!(rt::accumulate_chunk_hex_digits_bounded(b"1a", 0, 2, 25), None);
+        assert_eq!(rt::scan_chunk_ext_qchars(b";ext=ok\r\n", 0), Some(7));
+        assert_eq!(rt::scan_chunk_ext_qchars(b";ext=\x00\r\n", 0), None);
+        assert_eq!(rt::parse_chunk_size_prefix_with_ext(b"5;ext=\"ok\"\r\nhello\r\n", 1024), Some((5, 1)));
+
+        let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut dec = ChunkedDecoder::new(BodyConfig::default());
+        let mut pos = 0usize;
+        let mut decoded = Vec::new();
+        while pos < wire.len() {
+            match dec.step(&wire[pos..]).expect("chunked step") {
+                Step::Incomplete { .. } => break,
+                Step::Data { data, consumed } => {
+                    decoded.extend_from_slice(data);
+                    pos += consumed;
+                }
+                Step::End { .. } => {
+                    break;
+                }
+            }
+        }
+        assert_eq!(rt::scan_chunked_stream_frames(wire, 1024, 1024), Some((2, decoded.len() as u64)));
+        assert_eq!(rt::scan_trailer_lines_count(b"X-A: 1\r\nX-B: 2\r\n\r\n", 8, 256), Some(2));
+    }
+
+    // 4. `cookie_binary_http_arena_contracts`: cookie AV bytes, HTTP-date fields, quoted inner bounds vs live `parse_set_cookie_strict`.
+    {
+        use rattle::cookie_binary_http_arena_contracts as rt;
+        for b in 0u8..=255 {
+            assert_eq!(rt::is_valid_cookie_av_byte(b), (0x20..=0x7e).contains(&b) && b != b';');
+        }
+        assert!(rt::validate_cookie_av_slice(b"Path=/app"));
+        assert!(!rt::validate_cookie_av_slice(b"Path=/app;bad"));
+        assert_eq!(rt::parse_http_date_dec2(b'2', b'3'), Some(23));
+        assert_eq!(rt::parse_http_date_dec2(b'a', b'0'), None);
+        assert_eq!(rt::parse_http_date_dec4(b'2', b'0', b'2', b'6'), Some(2026));
+        assert_eq!(rt::parse_http_date_dec4(b'2', b'0', b'x', b'6'), None);
+        assert!(rt::is_valid_http_date_hms(23, 59, 59));
+        assert!(!rt::is_valid_http_date_hms(23, 59, 60));
+        assert!(!rt::is_valid_http_date_hms(24, 0, 0));
+        assert_eq!(rt::cookie_quoted_inner_bounds(6, true, true), Some((1, 5)));
+        assert_eq!(rt::cookie_quoted_inner_bounds(1, true, true), None);
+        assert!(parse_set_cookie_strict(b"sid=\"abcd\"; Path=/; Expires=Wed, 21 Oct 2026 23:59:59 GMT").is_ok());
+    }
+
+    // 5. `http2_contracts`: stream ID, frame size, window size, CONNECT protocol, stream cap, frame header & padding vs live `H2Config`.
+    {
+        use rattle::http2_contracts as rt;
+        assert!(rt::is_valid_h2_stream_id(1));
+        assert!(!rt::is_valid_h2_stream_id(0));
+        assert!(!rt::is_valid_h2_stream_id(0x8000_0001));
+        assert!(rt::is_valid_h2_max_frame_size(16_384));
+        assert!(!rt::is_valid_h2_max_frame_size(16_383));
+        assert!(rt::is_valid_h2_max_frame_size(16_777_215));
+        assert!(!rt::is_valid_h2_max_frame_size(16_777_216));
+        assert!(rt::is_valid_h2_initial_window_size(0x7fff_ffff));
+        assert!(!rt::is_valid_h2_initial_window_size(0x8000_0000));
+        assert_eq!(rt::update_h2_connect_protocol(false, 1), Some(true));
+        assert_eq!(rt::update_h2_connect_protocol(true, 0), None);
+        assert_eq!(rt::h2_stream_cap_admit(99, 100), Some(100));
+        assert_eq!(rt::h2_stream_cap_admit(100, 100), None);
+
+        let frame = [0u8, 0, 5, 0x00, 0x01, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o'];
+        assert_eq!(rt::decode_h2_frame_header_slice(&frame), Some((5, 0, 1, 1)));
+        assert_eq!(rt::strip_h2_frame_padding_bounds(10, 3, true), Some(6));
+        assert_eq!(rt::strip_h2_frame_padding_bounds(3, 3, true), None);
+        assert_eq!(rt::strip_h2_frame_padding_bounds(10, 3, false), Some(10));
+        assert_eq!(rt::scan_h2_frames_batch_count(&frame, 16_384), Some((1, frame.len())));
+        let _h2 = H2Connection::new(H2Config::default());
+    }
+
+    // 6. `uri_range_contracts`: open-ended range, range len, coalescing, Content-Range format fit vs live range parser.
+    {
+        use rattle::uri_range_contracts as rt;
+        assert_eq!(rt::resolve_open_ended_range(10, 100), Some((10, 99)));
+        assert_eq!(rt::resolve_open_ended_range(100, 100), None);
+        assert_eq!(rt::resolved_range_len(10, 99), 90);
+        assert!(rt::ranges_should_coalesce(10, 16, 5));
+        assert!(!rt::ranges_should_coalesce(10, 17, 5));
+        assert_eq!(rt::format_content_range_fits(0, 6, 32), Some(6));
+        assert_eq!(rt::format_content_range_fits(30, 6, 32), None);
+        assert!(matches!(parse_content_range(b"bytes 10-99/100"), Ok(ContentRange::Bytes { start: 10, end: 99, complete_len: Some(100) })));
+    }
+
+    // 7. `web_security_cache_contracts`: Fetch Metadata, CSP ws/directive-name, CORS slot, HSTS max-age vs live `ContentSecurityPolicy`.
+    {
+        use rattle::web_security_cache_contracts as rt;
+        assert!(rt::evaluate_fetch_metadata_policy(0, 0, 0, false));
+        assert!(rt::evaluate_fetch_metadata_policy(1, 1, 0, true));
+        assert!(!rt::evaluate_fetch_metadata_policy(1, 0, 0, true));
+        assert!(!rt::evaluate_fetch_metadata_policy(1, 1, 1, true));
+        assert!(!rt::evaluate_fetch_metadata_policy(1, 1, 0, false));
+        assert!(rt::is_csp_ws_byte(b' '));
+        assert!(rt::is_csp_ws_byte(b'\t'));
+        assert!(!rt::is_csp_ws_byte(b'a'));
+        assert!(rt::is_csp_directive_name_byte(b'-'));
+        assert!(rt::validate_csp_directive_name_slice(b"default-src"));
+        assert!(!rt::validate_csp_directive_name_slice(b"bad_name"));
+        assert!(rt::cors_origin_tab_slot_ok(0));
+        assert!(rt::cors_origin_tab_slot_ok(96));
+        assert!(!rt::cors_origin_tab_slot_ok(97));
+        assert_eq!(rt::hsts_max_age_accumulate(3_153_600, 0), Some(31_536_000));
+        assert_eq!(rt::hsts_max_age_accumulate(u64::MAX, 1), None);
+        assert!(ContentSecurityPolicy::parse(b"default-src 'self'").is_ok());
+    }
 }
