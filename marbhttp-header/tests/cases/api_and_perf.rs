@@ -1405,4 +1405,53 @@ mod header_simd_and_lazy_tests {
         assert!(!cp.is_fresh());
         assert_eq!(parse_request_resume(&req_with_body, &mut rp, &mut cp), Ok(head_req.len()));
     }
+
+    #[test]
+    fn syntax_diagnostic_all_variants_and_secure_error_variants() {
+        use marbhttp_header::span::diagnostic::{diagnose_headers_with_cap, diagnose_request, diagnose_request_with_cap, diagnose_response, SyntaxErrorKind};
+        use marbhttp_header::span::{Header, SecureConfig, SecureError, Span};
+
+        let cases: &[(&str, Option<marbhttp_header::span::diagnostic::SyntaxDiagnostic>, SyntaxErrorKind)] = &[
+            ("Method", diagnose_request(b"G@T / HTTP/1.1\r\n\r\n"), SyntaxErrorKind::Method),
+            ("Path", diagnose_request(b"GET /bad\x01path HTTP/1.1\r\n\r\n"), SyntaxErrorKind::Path),
+            ("Version", diagnose_request(b"GET / HTTP/2.0\r\n\r\n"), SyntaxErrorKind::Version),
+            ("Status", diagnose_response(b"HTTP/1.1 20X OK\r\n\r\n"), SyntaxErrorKind::Status),
+            ("Reason", diagnose_response(b"HTTP/1.1 200 OK\x00\r\n\r\n"), SyntaxErrorKind::Reason),
+            ("HeaderName", diagnose_request(b"GET / HTTP/1.1\r\nBad Name: 1\r\n\r\n"), SyntaxErrorKind::HeaderName),
+            ("HeaderValue", diagnose_request(b"GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n"), SyntaxErrorKind::HeaderValue),
+            ("NewLine", diagnose_request(b"GET / HTTP/1.1\rX-A: 1\r\n\r\n"), SyntaxErrorKind::NewLine),
+            ("TooManyHeaders", diagnose_request_with_cap(b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n", 1), SyntaxErrorKind::TooManyHeaders),
+            ("TooManyHeaders(headers)", diagnose_headers_with_cap(b"A: 1\r\nB: 2\r\n\r\n", 1), SyntaxErrorKind::TooManyHeaders),
+        ];
+        for &(label, got, expected_kind) in cases {
+            let diag = got.unwrap_or_else(|| panic!("{label}: expected SyntaxDiagnostic"));
+            assert_eq!(diag.kind, expected_kind, "{label}: kind mismatch");
+            assert!(!format!("{diag}").is_empty(), "{label}: empty Display");
+            let err_ref: &dyn core::error::Error = &diag;
+            assert!(err_ref.source().is_none());
+        }
+
+        // HeadTooLarge: >1 MiB incomplete request head
+        let mut huge = b"GET / HTTP/1.1\r\nX-Big: ".to_vec();
+        huge.resize(1_048_577, b'a');
+        let diag = diagnose_request(&huge).expect("expected HeadTooLarge diagnostic");
+        assert_eq!(diag.kind, SyntaxErrorKind::HeadTooLarge);
+        assert_eq!(diag.offset, 1_048_576);
+        assert!(format!("{diag}").contains("too large"));
+
+        // SecureError::MalformedMethod, MalformedHeaderName, MalformedHeaderValue via preparsed validator
+        let cfg = SecureConfig::default();
+        let bad_method = b"G@T / HTTP/1.1\r\nHost: a.com\r\n\r\n";
+        let host_hdr = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 5 } }];
+        assert_eq!(
+            marbhttp_header_secure::validate_request_headers_strict(bad_method, &host_hdr, &cfg.with_allow_any_method(true), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })),
+            Err(SecureError::MalformedMethod)
+        );
+        let bad_name = b"Host: a.com\r\nBad Name: 1\r\n\r\n";
+        let bad_name_hdrs = [Header { name: Span { off: 0, len: 4 }, value: Span { off: 6, len: 5 } }, Header { name: Span { off: 13, len: 8 }, value: Span { off: 23, len: 1 } }];
+        assert_eq!(marbhttp_header_secure::validate_request_headers_strict(bad_name, &bad_name_hdrs, &cfg, None, 1, None), Err(SecureError::MalformedHeaderName));
+        let bad_val = b"Host: a.com\r\nX-A: bad\x01val\r\n\r\n";
+        let bad_val_hdrs = [Header { name: Span { off: 0, len: 4 }, value: Span { off: 6, len: 5 } }, Header { name: Span { off: 13, len: 3 }, value: Span { off: 18, len: 7 } }];
+        assert_eq!(marbhttp_header_secure::validate_request_headers_strict(bad_val, &bad_val_hdrs, &cfg, None, 1, None), Err(SecureError::MalformedHeaderValue));
+    }
 }
