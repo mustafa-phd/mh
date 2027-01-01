@@ -13,7 +13,7 @@
 //! });
 //! ```
 
-use crate::{ErrorCode, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, PrioritySpec, CLIENT_PREFACE};
+use crate::{ErrorCode, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, PrioritySpec, CLIENT_PREFACE, FRAME_HEADER_LEN};
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     fmt,
@@ -41,6 +41,9 @@ const WRITE_BUF_INIT_CAP: usize = 4096;
 const WRITE_FLUSH_THRESHOLD: usize = 16_384;
 const MAX_IDLE_READ_CAP: usize = 65_536;
 const MAX_IDLE_WRITE_CAP: usize = 32_768;
+const MAX_POLL_ITERS: usize = 32;
+const MAX_FRAMES_PER_POLL: usize = 64;
+const MAX_READ_BYTES_PER_POLL: usize = 65_536;
 /// Unified error returned by [`TokioH2Driver`] operations.
 #[non_exhaustive]
 #[derive(Debug)]
@@ -286,12 +289,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     /// Wraps an existing [`H2Connection`] and async I/O transport.
     pub fn from_conn(io: IO, conn: H2Connection) -> Self {
         let now = Instant::now();
+        let preface_done = conn.role() != H2Role::Server;
+        let init_read_cap = if preface_done { READ_BUF_INIT_CAP } else { CLIENT_PREFACE.len() };
         Self {
-            preface_done: conn.role() != H2Role::Server,
+            preface_done,
             handshake_sent: false,
             io,
             conn,
-            read_buf: alloc::vec![0u8; READ_BUF_INIT_CAP],
+            read_buf: alloc::vec![0u8; init_read_cap],
             read_pos: 0,
             read_len: 0,
             write_buf: Vec::with_capacity(WRITE_BUF_INIT_CAP),
@@ -530,12 +535,22 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
             (a, b) => a.or(b),
         }
     }
-    fn prepare_read_space(&mut self) {
+    #[inline]
+    fn max_read_buf_len(&self) -> usize {
+        if !self.preface_done {
+            CLIENT_PREFACE.len()
+        } else {
+            FRAME_HEADER_LEN.saturating_add(self.conn.active_max_frame_size() as usize)
+        }
+    }
+    fn prepare_read_space(&mut self, max_unread: usize) {
         if self.read_pos >= self.read_len {
             (self.read_pos, self.read_len) = (0, 0);
             if self.read_buf.len() > MAX_IDLE_READ_CAP {
                 self.read_buf.resize(READ_BUF_INIT_CAP, 0);
                 self.read_buf.shrink_to(READ_BUF_INIT_CAP);
+            } else if self.preface_done && self.read_buf.len() < READ_BUF_INIT_CAP {
+                self.read_buf.resize(READ_BUF_INIT_CAP.min(max_unread), 0);
             }
             return;
         }
@@ -545,11 +560,19 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                 self.read_buf.copy_within(self.read_pos..self.read_len, 0);
                 (self.read_pos, self.read_len) = (0, rem);
             }
-            if self.read_buf.len() - self.read_len < READ_CHUNK_MIN {
-                let next_cap = (self.read_buf.len() * 2).max(self.read_len + READ_CHUNK_MIN);
+            if self.read_buf.len() < max_unread && self.read_buf.len() - self.read_len < READ_CHUNK_MIN {
+                let target = if self.preface_done { READ_BUF_INIT_CAP } else { CLIENT_PREFACE.len() };
+                let next_cap = (self.read_buf.len() * 2).max(self.read_len + READ_CHUNK_MIN).max(target).min(max_unread);
                 self.read_buf.resize(next_cap, 0);
             }
         }
+    }
+    fn read_window_end(&mut self) -> usize {
+        let max_unread = self.max_read_buf_len();
+        self.prepare_read_space(max_unread);
+        let unread = self.read_len.saturating_sub(self.read_pos);
+        let allowed = max_unread.saturating_sub(unread);
+        self.read_len.saturating_add(allowed).min(self.read_buf.len())
     }
     fn compact_read_buf(&mut self) {
         if self.read_pos >= self.read_len {
@@ -565,13 +588,16 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
         }
     }
     async fn read_more_into_buf(&mut self, timeout: Option<Duration>) -> Result<Option<usize>, TokioH2Error> {
-        self.prepare_read_space();
+        let read_end = self.read_window_end();
+        if read_end <= self.read_len {
+            return Err(TokioH2Error::H2(H2Error::FrameSizeError));
+        }
         let n = match timeout {
-            Some(wait) => match tokio::time::timeout(wait, self.io.read(&mut self.read_buf[self.read_len..])).await {
+            Some(wait) => match tokio::time::timeout(wait, self.io.read(&mut self.read_buf[self.read_len..read_end])).await {
                 Ok(res) => res?,
                 Err(_) => return Ok(Some(0)),
             },
-            None => self.io.read(&mut self.read_buf[self.read_len..]).await?,
+            None => self.io.read(&mut self.read_buf[self.read_len..read_end]).await?,
         };
         if n == 0 {
             if self.read_pos < self.read_len || self.conn.has_continuation() {
@@ -1190,15 +1216,19 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Future for TokioH2Connection<IO> {
             return Poll::Ready(Err(TokioH2Error::H2(e)));
         }
         let mut cached_now: Option<Instant> = None;
+        let mut poll_iters = 0usize;
+        let mut poll_read_bytes = 0usize;
         loop {
             let mut made_progress = false;
             let mut cmd_closed = false;
-            loop {
+            let mut cmd_iters = 0usize;
+            while cmd_iters < MAX_POLL_ITERS {
                 match this.cmd_rx.poll_recv(cx) {
                     Poll::Ready(Some(cmd)) => {
                         let now = *cached_now.get_or_insert_with(Instant::now);
                         this.handle_cmd(cmd, now);
                         made_progress = true;
+                        cmd_iters += 1;
                     }
                     Poll::Ready(None) => {
                         cmd_closed = true;
@@ -1224,30 +1254,39 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Future for TokioH2Connection<IO> {
                 Poll::Pending => {}
             }
             let mut eof = false;
-            loop {
-                this.driver.prepare_read_space();
-                let mut rbuf = ReadBuf::new(&mut this.driver.read_buf[this.driver.read_len..]);
-                match Pin::new(&mut this.driver.io).poll_read(cx, &mut rbuf) {
-                    Poll::Ready(Ok(())) => {
-                        let n = rbuf.filled().len();
-                        if n == 0 {
-                            eof = true;
-                            break;
+            let mut read_budget_hit = false;
+            let read_end = this.driver.read_window_end();
+            if read_end > this.driver.read_len {
+                let remaining_budget = MAX_READ_BYTES_PER_POLL.saturating_sub(poll_read_bytes);
+                if remaining_budget == 0 {
+                    read_budget_hit = true;
+                } else {
+                    let capped_end = read_end.min(this.driver.read_len.saturating_add(remaining_budget));
+                    let mut rbuf = ReadBuf::new(&mut this.driver.read_buf[this.driver.read_len..capped_end]);
+                    match Pin::new(&mut this.driver.io).poll_read(cx, &mut rbuf) {
+                        Poll::Ready(Ok(())) => {
+                            let n = rbuf.filled().len();
+                            if n == 0 {
+                                eof = true;
+                            } else {
+                                this.driver.read_len += n;
+                                poll_read_bytes += n;
+                                let now = *cached_now.get_or_insert_with(Instant::now);
+                                this.driver.last_activity = now;
+                                this.driver.conn.record_activity(this.driver.now_us_at(now));
+                                made_progress = true;
+                            }
                         }
-                        this.driver.read_len += n;
-                        let now = *cached_now.get_or_insert_with(Instant::now);
-                        this.driver.last_activity = now;
-                        this.driver.conn.record_activity(this.driver.now_us_at(now));
-                        made_progress = true;
+                        Poll::Ready(Err(e)) => {
+                            this.shutdown_all_waiters(None);
+                            return Poll::Ready(Err(TokioH2Error::Io(e)));
+                        }
+                        Poll::Pending => {}
                     }
-                    Poll::Ready(Err(e)) => {
-                        this.shutdown_all_waiters(None);
-                        return Poll::Ready(Err(TokioH2Error::Io(e)));
-                    }
-                    Poll::Pending => break,
                 }
             }
-            loop {
+            let mut frame_iters = 0usize;
+            while frame_iters < MAX_FRAMES_PER_POLL {
                 if !this.driver.preface_done {
                     let avail = &this.driver.read_buf[this.driver.read_pos..this.driver.read_len];
                     if avail.is_empty() {
@@ -1279,6 +1318,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Future for TokioH2Connection<IO> {
                             this.dispatch_event(ev);
                         }
                         made_progress = true;
+                        frame_iters += 1;
                     }
                     Err(e) if e.error == H2Error::Incomplete => break,
                     Err(e) => {
@@ -1298,6 +1338,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Future for TokioH2Connection<IO> {
                     Poll::Pending => {}
                 }
             }
+            if frame_iters >= MAX_FRAMES_PER_POLL && this.driver.read_pos < this.driver.read_len {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             if eof {
                 if this.driver.read_pos < this.driver.read_len || this.driver.conn.has_continuation() {
                     let err = TokioH2Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected EOF with incomplete HTTP/2 frame or continuation"));
@@ -1310,6 +1354,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Future for TokioH2Connection<IO> {
             if (cmd_closed || this.closing) && this.streams.is_empty() && this.pending_opens.is_empty() && this.pending_sends.is_empty() && this.driver.write_pos >= this.driver.write_buf.len() {
                 this.shutdown_all_waiters(None);
                 return Poll::Ready(Ok(()));
+            }
+            poll_iters += 1;
+            if read_budget_hit || cmd_iters >= MAX_POLL_ITERS || (made_progress && poll_iters >= MAX_POLL_ITERS) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
             if !made_progress {
                 if this.driver.has_timers_or_keepalive() {
