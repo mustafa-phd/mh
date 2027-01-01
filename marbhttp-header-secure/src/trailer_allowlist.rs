@@ -236,6 +236,16 @@ impl<'a> TrailerAllowlist<'a> {
     fn push_name(&mut self, n: &'a [u8], auto_seed: bool) -> bool {
         self.push_name_classified(n, classify_known_header(n), auto_seed)
     }
+    #[inline]
+    pub(crate) fn from_raw_slice_unchecked(names: &[&'a [u8]]) -> Option<Self> {
+        let mut out = Self::empty();
+        for &n in names {
+            if !out.push_name(n, true) {
+                return None;
+            }
+        }
+        Some(out)
+    }
     #[cold]
     #[inline(never)]
     fn rollback_extend(&mut self, saved_known: [u64; 2], saved_len: u8, saved_len_mask: u16) {

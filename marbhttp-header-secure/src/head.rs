@@ -346,7 +346,7 @@ impl RequestHead {
         let (m, t) = (method.get(raw).ok_or(SecureError::Parse(ParseError::Invalid))?, target.get(raw).ok_or(SecureError::Parse(ParseError::Invalid))?);
         validate_method_slice(m, cfg)?;
         Self::validate_req_target(m, t, cfg)?;
-        Ok(Self { method: SmallBytes::from_slice(m), target: SmallBytes::from_slice(t), version, headers: HeaderMap::from_headers(raw, headers)?, extensions: Extensions::new() })
+        Ok(Self { method: SmallBytes::from_slice(m), target: SmallBytes::from_slice(t), version, headers: HeaderMap::from_prevalidated_headers(raw, headers)?, extensions: Extensions::new() })
     }
     impl_head_map_methods!("request");
     #[doc = "Returns the request method bytes."]
@@ -557,7 +557,7 @@ impl ResponseHead {
     #[inline]
     pub fn from_parsed(raw: &[u8], version: u8, status: u16, headers: &[Header]) -> Result<Self, SecureError> {
         ensure!(version <= 1 && (100..=599).contains(&status), SecureError::Parse(ParseError::Invalid));
-        Ok(Self { status, version, headers: HeaderMap::from_headers(raw, headers)?, extensions: Extensions::new() })
+        Ok(Self { status, version, headers: HeaderMap::from_prevalidated_headers(raw, headers)?, extensions: Extensions::new() })
     }
     impl_head_map_methods!("response");
     #[doc = "Returns the numeric HTTP status code (`100..=599`)."]

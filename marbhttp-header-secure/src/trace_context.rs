@@ -192,20 +192,15 @@ impl<'a> Tracestate<'a> {
         res
     }
     fn append_header_inner(&mut self, input: &'a [u8]) -> Result<(), TraceContextError> {
-        const SEEN_EMPTY: u8 = 0xFF;
         #[inline(always)]
         fn hash_key(k: &[u8], seed: u64) -> usize {
             (crate::hash_bytes_wy::<false>(k, seed) as usize) & 63
         }
         #[inline]
-        fn build_seen_tab(entries: &[(&[u8], &[u8])], extra_key: Option<&[u8]>) -> (u64, [u8; 64]) {
-            let (seed, mut tab) = (crate::_swar::next_intmap_seed(), [SEEN_EMPTY; 64]);
+        fn build_seen_tab(entries: &[(&[u8], &[u8])], extra_key: Option<&[u8]>) -> (u64, crate::codec::StackIndexTable<u8, 64>) {
+            let (seed, mut tab) = (crate::_swar::next_intmap_seed(), crate::codec::StackIndexTable::<u8, 64>::new());
             for (idx, k) in entries.iter().map(|&(k, _)| k).chain(extra_key).enumerate() {
-                let mut slot = hash_key(k, seed);
-                while tab[slot] != SEEN_EMPTY {
-                    slot = (slot + 1) & 63;
-                }
-                tab[slot] = idx as u8;
+                tab.insert_unchecked(hash_key(k, seed), idx);
             }
             (seed, tab)
         }
@@ -276,13 +271,11 @@ impl<'a> Tracestate<'a> {
             ensure!((1..=256).contains(&(val_end - val_start)), TraceContextError::InvalidValue);
             let n = self.len as usize;
             if let Some(seen) = seen_tab.as_mut() {
-                let mut slot = hash_key(key, seed);
-                while seen[slot] != SEEN_EMPTY {
-                    ensure!(self.entries[seen[slot] as usize].0 != key, TraceContextError::DuplicateKey);
-                    slot = (slot + 1) & 63;
-                }
+                let Err(slot) = seen.probe(hash_key(key, seed), |idx| self.entries[idx].0 == key) else {
+                    return Err(TraceContextError::DuplicateKey);
+                };
                 ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);
-                seen[slot] = n as u8;
+                seen.set_slot(slot, n);
             } else {
                 ensure!(self.entries[..n].iter().all(|&(existing_k, _)| existing_k != key), TraceContextError::DuplicateKey);
                 ensure!(n < MAX_TRACESTATE_MEMBERS, TraceContextError::TooManyMembers);

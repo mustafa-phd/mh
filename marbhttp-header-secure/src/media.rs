@@ -268,29 +268,13 @@ fn scan_short_token_end(b: &[u8], mut i: usize) -> usize {
     }
     i
 }
-#[inline(always)]
-fn skip_ows_fast(b: &[u8], mut i: usize) -> usize {
-    let len = b.len();
-    while i < len && (b[i] == b' ' || b[i] == b'\t') {
-        i += 1;
-    }
-    i
-}
-#[inline(always)]
-fn skip_ows_comma_fast(b: &[u8], mut i: usize) -> usize {
-    let len = b.len();
-    while i < len && matches!(b[i], b' ' | b'\t' | b',') {
-        i += 1;
-    }
-    i
-}
 #[inline]
 pub(crate) fn parse_accept_encoding_transcode(input: &[u8]) -> Result<TranscodeAcceptEncoding, MediaError> {
     let (len, mut i, mut explicit, mut wildcard, mut any) = (input.len(), 0usize, [None; 7], None, false);
     while i < len {
         let b0 = input[i];
         if b0 == b' ' || b0 == b'\t' || b0 == b',' {
-            i = skip_ows_comma_fast(input, i + 1);
+            i = crate::skip_ows_comma(input, i + 1);
             if i >= len {
                 break;
             }
@@ -304,13 +288,13 @@ pub(crate) fn parse_accept_encoding_transcode(input: &[u8]) -> Result<TranscodeA
         if i < len {
             let mut b = input[i];
             if b == b' ' || b == b'\t' {
-                i = skip_ows_fast(input, i + 1);
+                i = crate::skip_ows(input, i + 1);
                 b = if i < len { input[i] } else { 0 };
             }
             if b == b';' {
                 (q, i) = parse_weight_param::<true>(input, i + 1)?;
                 if i < len && (input[i] == b' ' || input[i] == b'\t') {
-                    i = skip_ows_fast(input, i + 1);
+                    i = crate::skip_ows(input, i + 1);
                 }
             }
             if i < len {
@@ -404,7 +388,7 @@ pub fn parse_qvalue(input: &[u8]) -> Option<u16> {
 }
 #[inline(always)]
 fn parse_weight_param<const VALIDATE: bool>(b: &[u8], i: usize) -> Result<(u16, usize), MediaError> {
-    let i = if i < b.len() && (b[i] == b' ' || b[i] == b'\t') { skip_ows_fast(b, i + 1) } else { i };
+    let i = crate::skip_ows(b, i);
     if VALIDATE {
         ensure!(i + 2 <= b.len() && (b[i] | 0x20) == b'q' && b[i + 1] == b'=', MediaError::InvalidWeight);
     }
@@ -416,7 +400,7 @@ pub fn parse_accept_encoding(input: &[u8]) -> Result<AcceptEncoding, MediaError>
     while i < len {
         let b0 = input[i];
         if b0 == b' ' || b0 == b'\t' || b0 == b',' {
-            i = skip_ows_comma_fast(input, i + 1);
+            i = crate::skip_ows_comma(input, i + 1);
             if i >= len {
                 break;
             }
@@ -428,13 +412,13 @@ pub fn parse_accept_encoding(input: &[u8]) -> Result<AcceptEncoding, MediaError>
         if i < len {
             let mut b = input[i];
             if b == b' ' || b == b'\t' {
-                i = skip_ows_fast(input, i + 1);
+                i = crate::skip_ows(input, i + 1);
                 b = if i < len { input[i] } else { 0 };
             }
             if b == b';' {
                 (q, i) = parse_weight_param::<true>(input, i + 1)?;
                 if i < len && (input[i] == b' ' || input[i] == b'\t') {
-                    i = skip_ows_fast(input, i + 1);
+                    i = crate::skip_ows(input, i + 1);
                 }
             }
             if i < len {
@@ -908,25 +892,15 @@ fn param_hash_seed(range_len: usize, extra_mix: usize) -> u64 {
 }
 #[inline(always)]
 fn probe_param_slot(entries: &[ParamPair<'_>], tab: &[u8; 128], k: &[u8], seed: u64) -> Result<usize, usize> {
-    let mut s = hash_bytes_ci_seeded(k, seed) & 127;
-    while tab[s] != 0 {
-        let idx = (tab[s] - 1) as usize;
-        if eq_ci(entries[idx].0, k) {
-            return Ok(idx);
-        }
-        s = (s + 1) & 127;
-    }
-    Err(s)
+    crate::codec::probe_index_slice(tab, hash_bytes_ci_seeded(k, seed), |idx| eq_ci(entries[idx].0, k))
 }
 #[inline]
 fn index_unique_entries(entries: &[ParamPair<'_>], tab: &mut [u8; 128], seed: u64) {
+    let mut st = crate::codec::StackIndexTable::<u8, 128>(*tab);
     for (i, &(ek, _)) in entries.iter().enumerate() {
-        let mut s = hash_bytes_ci_seeded(ek, seed) & 127;
-        while tab[s] != 0 {
-            s = (s + 1) & 127;
-        }
-        tab[s] = (i + 1) as u8;
+        st.insert_unchecked(hash_bytes_ci_seeded(ek, seed), i);
     }
+    *tab = st.0;
 }
 #[inline]
 fn match_cand_u64(entries: &[ParamPair<'_>], tab: &[u8; 128], cand_params: &[u8], seed: u64) -> bool {

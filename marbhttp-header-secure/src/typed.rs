@@ -7,11 +7,13 @@ use crate::{
     cors::{AccessControlAllowOrigin, CorsError, CorsHeaderList, CorsMethod, CorsMethods, CorsRequestHeaders, Origin},
     forwarded::{ForwardedElement, ForwardedError, ViaHop},
     hsts::{HstsError, StrictTransportSecurity},
-    link::{Link, LinkError},
     priority::{sfv::SfvError, ExtensiblePriority},
     range::{ContentRange, RangeError},
-    websocket::{SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, WebSocketError},
     ByteSink, KnownHeader, SecureError, SinkOverflow,
+};
+use crate::{
+    link::{Link, LinkError},
+    websocket::{SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, WebSocketError},
 };
 #[doc = "Canonical header name for a [`TypedHeader`] implementation."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,12 +132,12 @@ impl_typed_headers! {
     CorsHeaderList<'a> => (TypedHeaderName::Known(KnownHeader::AccessControlAllowHeaders), CorsError, CorsError, crate::cors::parse_allow_headers, Self::encode);
     ForwardedElement<'a> => (TypedHeaderName::Known(KnownHeader::Forwarded), ForwardedError, ForwardedError, Self::parse, Self::encode);
     ViaHop<'a> => (TypedHeaderName::Known(KnownHeader::Via), ForwardedError, ForwardedError, Self::parse, Self::encode);
+    ContentRange => (TypedHeaderName::Known(KnownHeader::ContentRange), RangeError, SinkOverflow, Self::parse, Self::encode);
     Upgrade<'a> => (TypedHeaderName::Known(KnownHeader::Upgrade), WebSocketError, SinkOverflow, Self::parse, Self::encode);
     SecWebSocketKey => (TypedHeaderName::Known(KnownHeader::SecWebSocketKey), WebSocketError, SinkOverflow, Self::parse, Self::encode);
     SecWebSocketAccept => (TypedHeaderName::Known(KnownHeader::SecWebSocketAccept), WebSocketError, SinkOverflow, Self::parse, Self::encode);
     SecWebSocketVersion => (TypedHeaderName::Known(KnownHeader::SecWebSocketVersion), WebSocketError, SinkOverflow, Self::parse, Self::encode);
     SecWebSocketProtocol<'a> => (TypedHeaderName::Known(KnownHeader::SecWebSocketProtocol), WebSocketError, SinkOverflow, Self::parse, Self::encode);
-    ContentRange => (TypedHeaderName::Known(KnownHeader::ContentRange), RangeError, SinkOverflow, Self::parse, Self::encode);
     Link<'a> => (TypedHeaderName::Known(KnownHeader::Link), LinkError, LinkError, Self::parse, Self::encode);
     SecWebSocketExtensions<'a> => (TypedHeaderName::Known(KnownHeader::SecWebSocketExtensions), WebSocketError, SinkOverflow, Self::parse, Self::encode);
 }

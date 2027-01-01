@@ -93,10 +93,21 @@ impl ContentRange {
             Self::Unsatisfied { .. } => true,
         }
     }
+    #[inline(always)]
+    fn formatted_len(&self) -> usize {
+        match *self {
+            Self::Bytes { start, end, complete_len } => 8 + crate::_swar::u64_dec_len_rt(start) + crate::_swar::u64_dec_len_rt(end) + complete_len.map_or(1, crate::_swar::u64_dec_len_rt),
+            Self::Unsatisfied { complete_len } => 8 + crate::_swar::u64_dec_len_rt(complete_len),
+        }
+    }
     #[inline]
-    fn write_into_buf72(&self, buf: &mut [u8; 72]) -> usize {
+    fn write_into_slice(&self, dst: &mut [u8]) -> Option<usize> {
+        let needed = self.formatted_len();
+        if dst.len() < needed {
+            return None;
+        }
         #[inline(always)]
-        fn put_u64(buf: &mut [u8; 72], pos: &mut usize, v: u64) {
+        fn put_u64(buf: &mut [u8], pos: &mut usize, v: u64) {
             let n = crate::_swar::u64_dec_len_rt(v);
             crate::fmt_u64_back(v, &mut buf[*pos..*pos + n]);
             *pos += n;
@@ -104,27 +115,26 @@ impl ContentRange {
         let mut pos = 0usize;
         match *self {
             Self::Bytes { start, end, complete_len } => {
-                write_lit(buf, &mut pos, b"bytes ");
-                put_u64(buf, &mut pos, start);
-                buf[pos] = b'-';
+                write_lit(dst, &mut pos, b"bytes ");
+                put_u64(dst, &mut pos, start);
+                dst[pos] = b'-';
                 pos += 1;
-                put_u64(buf, &mut pos, end);
-                buf[pos] = b'/';
+                put_u64(dst, &mut pos, end);
+                dst[pos] = b'/';
                 pos += 1;
                 if let Some(len) = complete_len {
-                    put_u64(buf, &mut pos, len);
+                    put_u64(dst, &mut pos, len);
                 } else {
-                    buf[pos] = b'*';
+                    dst[pos] = b'*';
                     pos += 1;
                 }
-                pos
             }
             Self::Unsatisfied { complete_len } => {
-                write_lit(buf, &mut pos, b"bytes */");
-                put_u64(buf, &mut pos, complete_len);
-                pos
+                write_lit(dst, &mut pos, b"bytes */");
+                put_u64(dst, &mut pos, complete_len);
             }
         }
+        Some(pos)
     }
     #[doc = "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows."]
     #[inline]
@@ -132,8 +142,15 @@ impl ContentRange {
         if !self.is_valid() {
             return Err(SinkOverflow);
         }
+        let needed = self.formatted_len();
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(needed)
+        {
+            let _ = self.write_into_slice(dst);
+            return Ok(needed);
+        }
         let mut buf = [0u8; 72];
-        let written = self.write_into_buf72(&mut buf);
+        let written = self.write_into_slice(&mut buf).ok_or(SinkOverflow)?;
         out.try_extend_from_slice(&buf[..written])?;
         Ok(written)
     }
@@ -143,11 +160,8 @@ impl ContentRange {
         if !self.is_valid() {
             return None;
         }
-        let mut tmp = [0u8; 72];
-        let n = self.write_into_buf72(&mut tmp);
-        let dst = buf.get_mut(..n)?;
-        dst.copy_from_slice(&tmp[..n]);
-        core::str::from_utf8(dst).ok()
+        let n = self.write_into_slice(buf)?;
+        core::str::from_utf8(&buf[..n]).ok()
     }
 }
 impl fmt::Display for ContentRange {
@@ -427,14 +441,6 @@ fn scan_digits(b: &[u8], mut p: usize, lim: usize, mut v: u64) -> (u64, usize) {
     }
     (v, p)
 }
-#[inline(always)]
-fn skip_ows_fast(b: &[u8], i: usize) -> usize {
-    if i < b.len() && matches!(b[i], b' ' | b'\t') {
-        crate::_swar::skip_ows(b, i + 1)
-    } else {
-        i
-    }
-}
 #[inline]
 fn parse_one_spec_fast(b: &[u8], mut i: usize) -> Option<(ByteRangeSpec, usize)> {
     let len = b.len();
@@ -465,14 +471,14 @@ fn parse_one_spec_fast(b: &[u8], mut i: usize) -> Option<(ByteRangeSpec, usize)>
 #[inline(always)]
 fn parse_one_fast(b: &[u8]) -> Option<(ByteRangeSpec, Option<usize>)> {
     let (spec, i) = parse_one_spec_fast(b, 0)?;
-    let i = skip_ows_fast(b, i);
+    let i = crate::_swar::skip_ows(b, i);
     if i == b.len() {
         return Some((spec, None));
     }
     if b[i] != b',' {
         return None;
     }
-    Some((spec, Some(skip_ows_fast(b, i + 1))))
+    Some((spec, Some(crate::_swar::skip_ows(b, i + 1))))
 }
 impl Iterator for ByteRangeIter<'_> {
     type Item = Result<ByteRangeSpec, RangeError>;
@@ -512,14 +518,14 @@ pub fn _has_bytes_eq_fast(input: &[u8]) -> bool {
 #[inline(always)]
 pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> {
     if _has_bytes_eq_fast(input) {
-        let start = skip_ows_fast(input, 6);
+        let start = crate::_swar::skip_ows(input, 6);
         if start < input.len() {
             return Ok(ByteRangeIter { rest: &input[start..], done: false });
         }
     } else if input.first().is_some_and(|&b| matches!(b, b' ' | b'\t')) {
         let s = &input[crate::_swar::skip_ows(input, 0)..];
         if _has_bytes_eq_fast(s) {
-            let start = skip_ows_fast(s, 6);
+            let start = crate::_swar::skip_ows(s, 6);
             if start < s.len() {
                 return Ok(ByteRangeIter { rest: &s[start..], done: false });
             }
@@ -545,7 +551,7 @@ pub fn _parse_byte_ranges_slow(input: &[u8], mut i: usize, mut count: usize, out
 }
 #[inline]
 fn parse_byte_ranges_short(b: &[u8], out: &mut [ByteRangeSpec]) -> Option<usize> {
-    let mut i = skip_ows_fast(b, 6);
+    let mut i = crate::_swar::skip_ows(b, 6);
     if i >= b.len() || out.is_empty() {
         return None;
     }

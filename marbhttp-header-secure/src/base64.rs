@@ -20,11 +20,11 @@ use crate::{bad_b64_16, chunk16, is_nonzero16, or16, scan_all_16, CF_SFV_B64, CH
 #[inline(always)]
 pub fn ct_val(b: u8) -> (u8, u8) {
     let (m_up, m_lo, m_dg, m_pl, m_sl) = (
-        0u8.wrapping_sub(u8::from(b.wrapping_sub(b'A') <= 25)),
-        0u8.wrapping_sub(u8::from(b.wrapping_sub(b'a') <= 25)),
-        0u8.wrapping_sub(u8::from(b.wrapping_sub(b'0') <= 9)),
-        0u8.wrapping_sub(u8::from(b == b'+')),
-        0u8.wrapping_sub(u8::from(b == b'/')),
+        core::hint::black_box(0u8.wrapping_sub(u8::from(b.wrapping_sub(b'A') <= 25))),
+        core::hint::black_box(0u8.wrapping_sub(u8::from(b.wrapping_sub(b'a') <= 25))),
+        core::hint::black_box(0u8.wrapping_sub(u8::from(b.wrapping_sub(b'0') <= 9))),
+        core::hint::black_box(0u8.wrapping_sub(u8::from(b == b'+'))),
+        core::hint::black_box(0u8.wrapping_sub(u8::from(b == b'/'))),
     );
     ((m_up & b.wrapping_sub(b'A')) | (m_lo & b.wrapping_sub(b'a' - 26)) | (m_dg & b.wrapping_add(4)) | (m_pl & 62) | (m_sl & 63), !(m_up | m_lo | m_dg | m_pl | m_sl))
 }
@@ -33,10 +33,10 @@ pub fn ct_val(b: u8) -> (u8, u8) {
 pub fn ct_enc(v: u8) -> u8 {
     let x = v & 0x3F;
     x.wrapping_add(65)
-        .wrapping_add(0u8.wrapping_sub(u8::from(x >= 26)) & 6)
-        .wrapping_sub(0u8.wrapping_sub(u8::from(x >= 52)) & 75)
-        .wrapping_sub(0u8.wrapping_sub(u8::from(x >= 62)) & 15)
-        .wrapping_add(0u8.wrapping_sub(u8::from(x == 63)) & 3)
+        .wrapping_add(core::hint::black_box(0u8.wrapping_sub(u8::from(x >= 26))) & 6)
+        .wrapping_sub(core::hint::black_box(0u8.wrapping_sub(u8::from(x >= 52))) & 75)
+        .wrapping_sub(core::hint::black_box(0u8.wrapping_sub(u8::from(x >= 62))) & 15)
+        .wrapping_add(core::hint::black_box(0u8.wrapping_sub(u8::from(x == 63))) & 3)
 }
 /// Returns the valid trailing `'='` padding count (`0`, `1`, or `2`) for a non-empty multiple-of-4 Base64 slice.
 #[inline(always)]
@@ -169,6 +169,55 @@ pub fn decode_standard_ct(encoded: &[u8], out: &mut [u8]) -> Option<(usize, u8)>
         }
     }
     Some((out_len, bad))
+}
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
+#[inline(always)]
+fn fast_b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+/// Fast non-constant-time canonical standard Base64 decoder for public, non-secret tokens (e.g. ALPN identifiers).
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
+#[inline]
+pub(crate) fn decode_standard_fast(encoded: &[u8], out: &mut [u8]) -> Option<usize> {
+    if encoded.is_empty() {
+        return Some(0);
+    }
+    let pad = pad_len(encoded)?;
+    let len = encoded.len();
+    let (out_len, full_quads) = ((len / 4) * 3 - pad, len / 4 - usize::from(pad > 0));
+    if out.len() < out_len {
+        return None;
+    }
+    let mut pos = 0usize;
+    for chunk in encoded[..full_quads * 4].as_chunks::<4>().0 {
+        let (v0, v1, v2, v3) = (fast_b64_val(chunk[0])?, fast_b64_val(chunk[1])?, fast_b64_val(chunk[2])?, fast_b64_val(chunk[3])?);
+        decode_quad([v0, v1, v2, v3], &mut out[pos..pos + 3]);
+        pos += 3;
+    }
+    if pad > 0 {
+        let tail = &encoded[full_quads * 4..];
+        let (v0, v1) = (fast_b64_val(tail[0])?, fast_b64_val(tail[1])?);
+        out[pos] = (v0 << 2) | (v1 >> 4);
+        if pad == 2 {
+            if (v1 & 0x0F) != 0 {
+                return None;
+            }
+        } else {
+            let v2 = fast_b64_val(tail[2])?;
+            if (v2 & 0x03) != 0 {
+                return None;
+            }
+            out[pos + 1] = (v1 << 4) | (v2 >> 2);
+        }
+    }
+    Some(out_len)
 }
 /// Returns `true` when every byte in `body` is in the standard Base64 alphabet (`A-Za-z0-9+/`).
 #[inline]

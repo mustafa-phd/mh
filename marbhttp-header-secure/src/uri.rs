@@ -946,6 +946,7 @@ pub(crate) fn fast_http_scheme_len(ps: &[u8]) -> Option<usize> {
         None
     }
 }
+#[cfg(any(feature = "proto-h2-h3", feature = "extensions"))]
 #[inline]
 pub(crate) fn default_port_for_scheme(scheme: &[u8]) -> Option<u16> {
     if scheme.eq_ignore_ascii_case(b"https") {

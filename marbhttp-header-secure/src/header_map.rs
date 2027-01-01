@@ -777,6 +777,17 @@ impl HeaderMap {
         })?;
         Ok(())
     }
+    #[inline]
+    pub(crate) fn from_prevalidated_headers(buf: &[u8], headers: &[Header]) -> Result<Self, SecureError> {
+        let mut map = Self::new();
+        map.extend_spans_inner::<true, false>(buf, headers, |_, h| {
+            let (n, v) = (h.name.as_slice(buf), h.value.as_slice(buf));
+            let known = classify_known_header(n);
+            let (us, up) = if known.is_none() { (crate::_swar::find_byte_swar(n, b'_').is_some(), has_ascii_upper(n)) } else { (false, false) };
+            Ok((n, v, known, us, up, false))
+        })?;
+        Ok(map)
+    }
     /// Populates this map with all non-pseudo regular headers from decoded HTTP/2 or HTTP/3 [`Header`] spans referencing `buf`,
     /// using `prevalidated_mask` (bit `i` = header `i` has pre-validated name and value) and `is_sensitive(index)`.
     #[doc(hidden)]
