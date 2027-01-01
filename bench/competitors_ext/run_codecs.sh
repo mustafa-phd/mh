@@ -167,7 +167,9 @@ run_codecs_main() {
 
     local c_brotli_tmp=""
     cleanup_c_brotli_tmp() {
-        [[ -n "${c_brotli_tmp:-}" ]] && rm -f "${c_brotli_tmp}"
+        if [[ -n "${c_brotli_tmp:-}" ]]; then
+            rm -rf "${c_brotli_tmp}"
+        fi
     }
     trap cleanup_c_brotli_tmp EXIT INT TERM
     if [[ "${c_brotli}" == "1" ]]; then
@@ -200,7 +202,10 @@ run_codecs_main() {
 
     local rc=0
     (cd "${CODECS_DIR}" && CARGO_TARGET_DIR="${target_dir}" RUSTFLAGS="${rustflags}" cargo "${cargo_args[@]}") || rc=$?
-    [[ -n "${c_brotli_tmp}" ]] && rm -f "${c_brotli_tmp}"
+    if [[ -n "${c_brotli_tmp}" ]]; then
+        rm -rf "${c_brotli_tmp}"
+        c_brotli_tmp=""
+    fi
     return "${rc}"
 }
 

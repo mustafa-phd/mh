@@ -9,7 +9,12 @@ pub use varint::VarInt;
 fn decode_varint_once(buf: &[u8], expected_count: usize) -> usize {
     use coding::Codec;
     let mut cur = Cursor::new(buf);
-    timing::accum_varints(expected_count, || ((cur.position() as usize) < buf.len()).then(|| { let start = cur.position() as usize; VarInt::decode(&mut cur).map(|v| (v.into_inner(), (cur.position() as usize) - start)) }))
+    timing::accum_varints(expected_count, || {
+        ((cur.position() as usize) < buf.len()).then(|| {
+            let start = cur.position() as usize;
+            VarInt::decode(&mut cur).map(|v| (v.into_inner(), (cur.position() as usize) - start))
+        })
+    })
 }
 fn parse_varints(buf: &[u8]) -> Vec<VarInt> {
     use coding::Codec;
@@ -24,7 +29,8 @@ fn encode_varint_once(vals: &[VarInt], out: &mut Vec<u8>) -> usize {
     use coding::Codec;
     let mut acc = 0usize;
     for &v in vals {
-        out.clear(); v.encode(out);
+        out.clear();
+        v.encode(out);
         acc = acc.wrapping_add(out[0] as usize).wrapping_add(out.len());
     }
     acc
@@ -34,7 +40,8 @@ fn decode_quic_header_once(buf: &[u8], dcid_len: usize) -> usize {
     match packet_hdr::Header::decode(&mut cur, &parser, &[1u32], false) {
         Ok(packet_hdr::Header::Initial(h)) => (h.version as usize).wrapping_add(h.dst_cid.len()).wrapping_add(h.src_cid.len()).wrapping_add(h.len as usize).wrapping_add(1),
         Ok(packet_hdr::Header::Short { spin, dst_cid }) => dst_cid.len() + usize::from(spin) + 1,
-        Ok(_) => 1, Err(_) => 0,
+        Ok(_) => 1,
+        Err(_) => 0,
     }
 }
 fn encode_quic_header_once(hdr: &packet_hdr::EncodeHeader, out: &mut Vec<u8>) -> usize {
@@ -56,8 +63,11 @@ fn main() {
                 let (parser, mut cur) = (packet_hdr::FixedLengthConnectionIdParser::new(8), Cursor::new(p.raw.as_slice()));
                 if let Ok(packet_hdr::Header::Initial(h)) = packet_hdr::Header::decode(&mut cur, &parser, &[1u32], false) {
                     let hdr = packet_hdr::EncodeHeader::Initial(packet_hdr::InitialHeader {
-                        dst_cid: h.dst_cid, src_cid: h.src_cid, token: Bytes::copy_from_slice(&p.raw[h.token_pos]),
-                        number: packet_hdr::PacketNumber::U16(1), version: h.version,
+                        dst_cid: h.dst_cid,
+                        src_cid: h.src_cid,
+                        token: Bytes::copy_from_slice(&p.raw[h.token_pos]),
+                        number: packet_hdr::PacketNumber::U16(1),
+                        version: h.version,
                     });
                     let mut out = Vec::with_capacity(64);
                     let hdr_len = hdr.encode(&mut out).header_len;

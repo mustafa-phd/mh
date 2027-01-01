@@ -240,6 +240,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V4.2.1", "V15.2.3", "V15.3.1"],
         "nist_800_53": ["SI-10", "SI-16", "SA-11"],
         "nist_ssdf": ["PW.4", "PW.6", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "stage1_antt": {
         "rfcs": ["RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
@@ -247,6 +248,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V15.2.3"],
         "nist_800_53": ["SA-11", "SI-10"],
         "nist_ssdf": ["PW.4", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "stage2_rattle_bazel": {
         "rfcs": ["RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
@@ -254,6 +256,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V15.2.3"],
         "nist_800_53": ["SA-11", "SI-10"],
         "nist_ssdf": ["PW.4", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "rattle_differential": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
@@ -261,6 +264,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V4.2.1", "V15.3.1"],
         "nist_800_53": ["SA-11", "SI-10"],
         "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "kani_formal": {
         "rfcs": ["RFC 9000 §16", "RFC 9112 §6.3", "RFC 9113 §6.5"],
@@ -268,6 +272,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V15.2.3", "V15.3.1"],
         "nist_800_53": ["SA-11", "SI-16"],
         "nist_ssdf": ["PW.4", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "kani_offline_smoke": {
         "rfcs": ["RFC 9000 §16", "RFC 9112 §6.3"],
@@ -275,6 +280,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V15.3.1"],
         "nist_800_53": ["SA-11"],
         "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "perf_pgo_gate_self_tests": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3"],
@@ -282,6 +288,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V4.2.1", "V15.3.1"],
         "nist_800_53": ["SC-5", "SI-10"],
         "nist_ssdf": ["PW.6", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.2"],
     },
     "rfc_conformance_offline_tests": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9111 §4.2", "RFC 9112 §6.3", "RFC 9113 §8.2", "RFC 9114 §4.2", "RFC 9204 §4.5", "RFC 9651 §3.3"],
@@ -289,6 +296,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V4.2.1", "V14.2.2"],
         "nist_800_53": ["SI-10", "CA-2"],
         "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.2"],
     },
     "rattle_tools_unittest": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3"],
@@ -296,6 +304,15 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1"],
         "nist_800_53": ["SA-11"],
         "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
+    },
+    "offline_self_tests": {
+        "rfcs": ["RFC 9000 §16", "RFC 9110 §5.5", "RFC 9111 §4.2", "RFC 9112 §6.3", "RFC 9113 §8.2", "RFC 9114 §4.2", "RFC 9204 §4.5", "RFC 9651 §3.3"],
+        "cwes": ["CWE-20", "CWE-113", "CWE-190", "CWE-400", "CWE-444", "CWE-755"],
+        "owasp_asvs_5": ["V2.2.1", "V4.2.1", "V14.2.2", "V15.3.1"],
+        "nist_800_53": ["SA-11", "SC-5", "SI-10", "CA-2"],
+        "nist_ssdf": ["PW.6", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "aarch64_cross_compile": {
         "rfcs": ["RFC 9112 §3"],
@@ -303,6 +320,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V15.2.3"],
         "nist_800_53": ["SI-16", "SA-11"],
         "nist_ssdf": ["PW.6", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "aarch64_neon_tests": {
         "rfcs": ["RFC 9112 §3"],
@@ -310,6 +328,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V15.2.3", "V15.3.1"],
         "nist_800_53": ["SI-16", "SA-11"],
         "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "pre_commit_gates": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
@@ -317,6 +336,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V15.2.3", "V15.3.1"],
         "nist_800_53": ["SA-11", "SI-10"],
         "nist_ssdf": ["PW.6", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
     "feature_matrix": {
         "rfcs": ["RFC 9110 §5.5", "RFC 9112 §6.3", "RFC 9113 §4.1", "RFC 9114 §4.1"],
@@ -324,6 +344,7 @@ CHECK_COMPLIANCE = {
         "owasp_asvs_5": ["V15.2.3", "V15.3.1"],
         "nist_800_53": ["SA-11", "SI-16"],
         "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-2", "ISO/IEC/IEEE 29119-4 §5.2"],
     },
 }
 DEFAULT_COMP = {
@@ -332,17 +353,15 @@ DEFAULT_COMP = {
     "owasp_asvs_5": ["V2.2.1"],
     "nist_800_53": ["SI-10"],
     "nist_ssdf": ["PW.8"],
+    "iso_29119": ["ISO/IEC/IEEE 29119-2"],
 }
-COMP_FIELDS = ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf")
+COMP_FIELDS = ("rfcs", "cwes", "owasp_asvs_5", "nist_800_53", "nist_ssdf", "iso_29119")
+STATUS_RANK = {"verified": 1, "skipped": 2, "failed": 3}
 
 def empty_bucket():
     return {k: [] for k in COMP_FIELDS}
 
-by_status = {
-    "verified": empty_bucket(),
-    "skipped": empty_bucket(),
-    "failed": empty_bucket(),
-}
+control_seen = {k: {} for k in COMP_FIELDS}
 check_totals = {"verified": 0, "skipped": 0, "failed": 0}
 for chk in checks:
     st = chk.get("status", "skip")
@@ -353,11 +372,22 @@ for chk in checks:
     check_totals[cstatus] += 1
     for k in COMP_FIELDS:
         for item in comp[k]:
-            if item not in by_status[cstatus][k]:
-                by_status[cstatus][k].append(item)
+            prev = control_seen[k].get(item)
+            if prev is None or STATUS_RANK[cstatus] > STATUS_RANK[prev]:
+                control_seen[k][item] = cstatus
+
+by_status = {
+    "verified": empty_bucket(),
+    "skipped": empty_bucket(),
+    "failed": empty_bucket(),
+}
+for k in COMP_FIELDS:
+    for item, cstatus in control_seen[k].items():
+        by_status[cstatus][k].append(item)
 
 compliance_summary = {k: list(by_status["verified"][k]) for k in COMP_FIELDS}
 compliance_summary["by_status"] = by_status
+compliance_summary["control_status"] = control_seen
 
 report = {
     "schema_version": 1,
@@ -371,6 +401,7 @@ report = {
             "owasp_asvs": "5.0",
             "nist_sp_800_53": "Rev. 5",
             "nist_ssdf": "SP 800-218 v1.1",
+            "iso_29119": "ISO/IEC/IEEE 29119-2 / 29119-4",
         },
         "check_totals": check_totals,
     },
@@ -1402,10 +1433,25 @@ if [ "$REQUIRE_KANI" -eq 1 ] || cargo kani --version >/dev/null 2>&1; then
         exit 1
     fi
     log_msg "[guardrails] Running Kani formal verification (cargo kani -p bench && cargo kani -p marbhttp-header)..."
-    run_cmd_logged cargo kani -p bench
-    run_cmd_logged cargo kani -p marbhttp-header
-    log_msg "[guardrails] OK: Kani verification passed for bench and marbhttp-header."
-    record_check "kani_formal" "pass" "cargo kani -p bench and cargo kani -p marbhttp-header passed"
+    KANI_TOTAL_VERIFIED=0
+    KANI_PKG_SUMMARY=""
+    for kani_pkg in bench marbhttp-header; do
+        KANI_OUT="$(cargo kani -p "$kani_pkg")"
+        log_msg "$KANI_OUT"
+        KANI_VERIFIED="$(printf '%s\n' "$KANI_OUT" | sed -nE 's/^Complete - ([0-9]+) successfully verified harnesses,.*/\1/p' | tail -n 1)"
+        if [ -z "$KANI_VERIFIED" ]; then
+            KANI_VERIFIED="$(printf '%s\n' "$KANI_OUT" | grep -c 'VERIFICATION:- SUCCESSFUL' || true)"
+        fi
+        if [ "${KANI_VERIFIED:-0}" -lt 1 ]; then
+            printf '[guardrails] ERROR: cargo kani -p %s verified 0 proof harnesses; refusing hollow pass.\n' "$kani_pkg" >&2
+            record_check "kani_formal" "fail" "cargo kani -p ${kani_pkg} verified 0 proof harnesses" 0
+            exit 1
+        fi
+        KANI_TOTAL_VERIFIED=$((KANI_TOTAL_VERIFIED + KANI_VERIFIED))
+        KANI_PKG_SUMMARY="${KANI_PKG_SUMMARY:+${KANI_PKG_SUMMARY}, }${KANI_VERIFIED} in ${kani_pkg}"
+    done
+    log_msg "[guardrails] OK: Kani verification passed (${KANI_TOTAL_VERIFIED} harness(es): ${KANI_PKG_SUMMARY})."
+    record_check "kani_formal" "pass" "cargo kani verified ${KANI_TOTAL_VERIFIED} harness(es) (${KANI_PKG_SUMMARY})" "$KANI_TOTAL_VERIFIED"
 else
     record_check "kani_formal" "skip" "cargo-kani not installed (pass --verify-kani or --require-formal to require)"
 fi
@@ -1420,6 +1466,18 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
         printf '[guardrails] ERROR: kani_proof_helpers_smoke_test executed 0 tests; refusing hollow pass.\n' >&2
         record_check "kani_offline_smoke" "fail" "executed 0 tests" 0
         exit 1
+    fi
+    if cargo test -p marbhttp-header --lib -- --list 2>/dev/null | grep -qE 'kani_proof.*: test$'; then
+        log_msg "[guardrails] Running marbhttp-header offline Kani proof helper smoke test..."
+        HDR_KANI_OUT="$(cargo test -p marbhttp-header --lib kani_proof)"
+        log_msg "$HDR_KANI_OUT"
+        HDR_KANI_PASSED="$(printf '%s\n' "$HDR_KANI_OUT" | sed -nE 's/^test result: ok\. ([0-9]+) passed;.*/\1/p' | awk '{s+=$1} END {print s+0}')"
+        if [ "${HDR_KANI_PASSED:-0}" -le 0 ]; then
+            printf '[guardrails] ERROR: marbhttp-header kani_proof smoke test executed 0 tests; refusing hollow pass.\n' >&2
+            record_check "kani_offline_smoke" "fail" "marbhttp-header kani_proof smoke test executed 0 tests" 0
+            exit 1
+        fi
+        KANI_SMOKE_PASSED=$((KANI_SMOKE_PASSED + HDR_KANI_PASSED))
     fi
     log_msg "[guardrails] OK: Offline Kani smoke test passed (${KANI_SMOKE_PASSED} test(s))."
     record_check "kani_offline_smoke" "pass" "kani_proof_helpers_smoke_test passed" "$KANI_SMOKE_PASSED"
@@ -1542,28 +1600,39 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | while IFS= read -r f; do
         [ -f "$f" ] && printf '%s\n' "$f"
     done | run_cmd_logged xargs rustfmt --config-path rustfmt.toml --edition 2024 --check
+    while IFS= read -r comp_rs; do
+        [ -f "$comp_rs" ] || continue
+        if ! rustfmt --config-path rustfmt.toml --edition 2024 < "$comp_rs" | diff -u "$comp_rs" - >&2; then
+            printf '[guardrails] ERROR: rustfmt drift in standalone competitor crate file: %s\n' "$comp_rs" >&2
+            exit 1
+        fi
+    done < <(git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs')
     run_cmd_logged rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
     run_cmd_logged rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
     run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --workspace --all-targets -- -D warnings
-    run_cmd_logged cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
+    run_cmd_logged cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p bench --all-features --all-targets -- -D warnings
+    run_cmd_logged cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/root-fuzz" --all-targets -- -D warnings
     log_msg "[guardrails] OK: pre-commit lockfile, rustfmt, and clippy feature-matrix gates passed."
-    record_check "pre_commit_gates" "pass" "locked metadata, rustfmt, and 8-target clippy feature matrix passed"
+    record_check "pre_commit_gates" "pass" "locked metadata, rustfmt (incl. standalone competitors), and clippy feature matrix passed"
 fi
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
-    log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features, single-codec isolation, simd-tier-override)..."
+    log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features, single-codec isolation, tokio-async, h3-quic, simd-tier-override)..."
     run_cmd_logged bash scripts/test_debug_fast.sh --no-default-features
     run_cmd_logged bash scripts/test_debug_fast.sh --alloc
     run_cmd_logged bash scripts/test_debug_fast.sh --all-features
     for codec_feat in deflate brotli zstd; do
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
+        run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
     done
+    run_cmd_logged cargo test -p marbhttp-h2 --features tokio-async --lib --tests
+    run_cmd_logged cargo clippy --no-deps -p bench --features h3-quic --all-targets -- -D warnings
     run_cmd_logged cargo test --no-default-features --features simd-tier-override -p marbhttp-header --tests
     case "$(uname -m)" in
         x86_64|amd64)
@@ -1574,5 +1643,5 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
             ;;
     esac
     log_msg "[guardrails] OK: full feature matrix passed."
-    record_check "feature_matrix" "pass" "no_std, alloc, all-features, single-codec, simd-tier-override, and x86_64 avx2+bmi checks passed"
+    record_check "feature_matrix" "pass" "no_std, alloc, all-features, single-codec (body+body-secure), tokio-async, h3-quic, simd-tier-override, and x86_64 avx2+bmi checks passed"
 fi

@@ -1388,6 +1388,8 @@ fn serve_h3_quic_udp_loop(srv_sock: UdpSocket, server_threads: usize, udp_offloa
 }
 
 fn run_serve_mode(mode: &str, server_threads: usize, transport: TcpTransport, udp_offload: bool) -> ExitCode {
+    #[cfg(feature = "h3-quic")]
+    let _ = udp_offload;
     match mode {
         "h1" | "h1-proxy" | "h2c" => {
             let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return ExitCode::FAILURE };

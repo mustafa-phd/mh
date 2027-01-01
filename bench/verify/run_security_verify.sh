@@ -756,6 +756,56 @@ resolve_rattle_module_dir() {
     return 1
 }
 
+wait_for_tcp_server() {
+    local srv_pid="$1"
+    local srv_port="$2"
+    local srv_name="$3"
+    local max_iters="${4:-100}"
+    local i=0
+    while [ "$i" -lt "$max_iters" ]; do
+        if ! kill -0 "$srv_pid" 2>/dev/null; then
+            printf 'error: %s exited before listening on 127.0.0.1:%s\n' "$srv_name" "$srv_port" >&2
+            return 1
+        fi
+        if python3 -B -c "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=0.1); s.close()" "$srv_port" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+        i=$((i + 1))
+    done
+    printf 'error: timed out waiting for %s to listen on 127.0.0.1:%s\n' "$srv_name" "$srv_port" >&2
+    return 1
+}
+
+wait_for_udp_server() {
+    local srv_pid="$1"
+    local srv_port="$2"
+    local srv_name="$3"
+    local max_iters="${4:-100}"
+    local i=0
+    while [ "$i" -lt "$max_iters" ]; do
+        if ! kill -0 "$srv_pid" 2>/dev/null; then
+            printf 'error: %s exited before binding UDP 127.0.0.1:%s\n' "$srv_name" "$srv_port" >&2
+            return 1
+        fi
+        if python3 -B -c "import errno, socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.bind(('127.0.0.1', int(sys.argv[1])))
+except OSError as e:
+    sys.exit(0 if e.errno == errno.EADDRINUSE else 1)
+finally:
+    s.close()
+sys.exit(1)" "$srv_port" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+        i=$((i + 1))
+    done
+    printf 'error: timed out waiting for %s to bind UDP 127.0.0.1:%s\n' "$srv_name" "$srv_port" >&2
+    return 1
+}
+
 run_httpbin_test_suite() {
     mh_run_httpbin_test_suite "$1"
 }
@@ -1275,13 +1325,63 @@ assert doc["results"][0]["tool"] == "h2spec", doc["results"][0]
 assert doc["results"][0]["status"] == "FAIL", doc["results"][0]
 PY
 
-    # Verify missing python3 fails closed under default strict httpbin mode (STRICT_HTTPBIN_DIFF=1).
-    if (unset STRICT_HTTPBIN_DIFF; PATH="$st_tmp/empty_bin:/bin"; . scripts/_compliance_common.sh && mh_run_httpbin_python_and_judge_tests self-test) >/dev/null 2>&1; then
+    # Verify missing python3 fails closed under default strict httpbin mode (STRICT_HTTPBIN_DIFF=1)
+    # and skips cleanly when explicitly opted out (STRICT_HTTPBIN_DIFF=0).
+    if (unset STRICT_HTTPBIN_DIFF; PATH="$st_tmp/empty_bin"; . scripts/_compliance_common.sh && mh_run_httpbin_python_and_judge_tests self-test) >/dev/null 2>&1; then
         echo "error: self-test failed: scripts/_compliance_common.sh did not fail closed when python3 is missing under default STRICT_HTTPBIN_DIFF=1" >&2
         return 1
     fi
+    if ! (STRICT_HTTPBIN_DIFF=0; PATH="$st_tmp/empty_bin"; . scripts/_compliance_common.sh && mh_run_httpbin_python_and_judge_tests self-test) >/dev/null 2>&1; then
+        echo "error: self-test failed: scripts/_compliance_common.sh did not skip cleanly when python3 is missing under STRICT_HTTPBIN_DIFF=0" >&2
+        return 1
+    fi
 
-    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + tool-specific early-exit attribution + ISO 29119 + --json stdout purity + h3i/QIR/QPACK oracles + httpbin/judge fail-closed + pre-push run_step + 10 libFuzzer targets + 2 Kani packages)"
+    # Verify bounded TCP/UDP readiness polling fails fast on early process exit and succeeds on live listener.
+    (exit 0) &
+    local dead_pid=$!
+    wait "$dead_pid" 2>/dev/null || true
+    if wait_for_tcp_server "$dead_pid" 1 "dead-tcp-server" 5 2>/dev/null; then
+        echo "error: self-test failed: wait_for_tcp_server must fail fast when server exits early" >&2
+        return 1
+    fi
+    if wait_for_udp_server "$dead_pid" 1 "dead-udp-server" 5 2>/dev/null; then
+        echo "error: self-test failed: wait_for_udp_server must fail fast when server exits early" >&2
+        return 1
+    fi
+    local st_tcp_port st_udp_port st_tcp_pid st_udp_pid
+    st_tcp_port="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+    python3 -B -c "import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', int(sys.argv[1])))
+s.listen(4)
+time.sleep(5)" "$st_tcp_port" >/dev/null 2>&1 &
+    st_tcp_pid=$!
+    if ! wait_for_tcp_server "$st_tcp_pid" "$st_tcp_port" "self-test-tcp" 40; then
+        kill "$st_tcp_pid" 2>/dev/null || true
+        wait "$st_tcp_pid" 2>/dev/null || true
+        echo "error: self-test failed: wait_for_tcp_server failed on live TCP listener" >&2
+        return 1
+    fi
+    kill "$st_tcp_pid" 2>/dev/null || true
+    wait "$st_tcp_pid" 2>/dev/null || true
+
+    st_udp_port="$(python3 -B -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+    python3 -B -c "import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('127.0.0.1', int(sys.argv[1])))
+time.sleep(5)" "$st_udp_port" >/dev/null 2>&1 &
+    st_udp_pid=$!
+    if ! wait_for_udp_server "$st_udp_pid" "$st_udp_port" "self-test-udp" 40; then
+        kill "$st_udp_pid" 2>/dev/null || true
+        wait "$st_udp_pid" 2>/dev/null || true
+        echo "error: self-test failed: wait_for_udp_server failed on live UDP listener" >&2
+        return 1
+    fi
+    kill "$st_udp_pid" 2>/dev/null || true
+    wait "$st_udp_pid" 2>/dev/null || true
+
+    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + tool-specific early-exit attribution + ISO 29119 + --json stdout purity + h3i/QIR/QPACK oracles + httpbin/judge fail-closed + TCP/UDP readiness polling + pre-push run_step + 10 libFuzzer targets + 2 Kani packages)"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -1586,7 +1686,7 @@ cargo build --release -p bench --bin httpbin_mh >/dev/null
 HTTPBIN_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18084)"
 BIND="127.0.0.1:${HTTPBIN_PORT}" "${TARGET_DIR}/release/httpbin_mh" >/dev/null 2>&1 &
 HTTPBIN_SRV_PID=$!
-sleep 0.25
+wait_for_tcp_server "$HTTPBIN_SRV_PID" "$HTTPBIN_PORT" "httpbin_mh"
 printf '  [run] live HTTP/1.1 oracle against httpbin_mh on 127.0.0.1:%s\n' "$HTTPBIN_PORT"
 httpbin_rc=0
 python3 -B - "$HTTPBIN_PORT" <<'PY' || httpbin_rc=$?
@@ -1687,7 +1787,7 @@ if [ -n "$H2SPEC_BIN" ]; then
     H2_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18082)"
     "${TARGET_DIR}/release/proto_harness" --h2-tcp-server "127.0.0.1:${H2_PORT}" >/dev/null 2>&1 &
     H2_SRV_PID=$!
-    sleep 0.3
+    wait_for_tcp_server "$H2_SRV_PID" "$H2_PORT" "proto_harness --h2-tcp-server"
     printf '  [run] h2spec --strict against proto_harness --h2-tcp-server 127.0.0.1:%s\n' "$H2_PORT"
     h2_rc=0
     "$H2SPEC_BIN" --strict -h 127.0.0.1 -p "$H2_PORT" -o 2 || h2_rc=$?
@@ -1730,7 +1830,7 @@ if [ -n "$H3SPEC_BIN" ] || [ -n "$H3I_BIN" ]; then
     H3_QUIC_PORT="$(python3 -B -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18443)"
     "${TARGET_DIR}/release/proto_harness" --h3-quic-server "127.0.0.1:${H3_QUIC_PORT}" >/dev/null 2>&1 &
     H3_QUIC_SRV_PID=$!
-    sleep 0.35
+    wait_for_udp_server "$H3_QUIC_SRV_PID" "$H3_QUIC_PORT" "proto_harness --h3-quic-server"
     if [ -n "$H3SPEC_BIN" ]; then
         printf '  [run] h3spec against proto_harness --h3-quic-server 127.0.0.1:%s\n' "$H3_QUIC_PORT"
         h3spec_rc=0
@@ -1811,7 +1911,7 @@ if [ -n "$H1SPEC_BIN" ]; then
     H1_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18080)"
     "${TARGET_DIR}/release/proto_harness" --tcp-server "127.0.0.1:${H1_PORT}" >/dev/null 2>&1 &
     H1_SRV_PID=$!
-    sleep 0.25
+    wait_for_tcp_server "$H1_SRV_PID" "$H1_PORT" "proto_harness --tcp-server"
     printf '  [run] h1spec against proto_harness --tcp-server 127.0.0.1:%s\n' "$H1_PORT"
     h1_rc=0
     "$H1SPEC_BIN" -h 127.0.0.1 -p "$H1_PORT" || h1_rc=$?

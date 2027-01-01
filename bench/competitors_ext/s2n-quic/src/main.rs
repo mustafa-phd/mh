@@ -5,7 +5,15 @@ mod timing;
 
 fn decode_varint_once(buf: &[u8], expected_count: usize) -> usize {
     let mut dec = DecoderBuffer::new(buf);
-    timing::accum_varints(expected_count, || (!dec.is_empty()).then(|| { let before = dec.len(); VarInt::decode(dec).map(|(val, rem)| { dec = rem; (val.as_u64(), before - dec.len()) }) }))
+    timing::accum_varints(expected_count, || {
+        (!dec.is_empty()).then(|| {
+            let before = dec.len();
+            VarInt::decode(dec).map(|(val, rem)| {
+                dec = rem;
+                (val.as_u64(), before - dec.len())
+            })
+        })
+    })
 }
 fn decode_packet_once(buf: &mut [u8], conn_info: &ConnectionInfo, cid_len: usize) -> usize {
     let Ok((pkt, _)) = ProtectedPacket::decode(DecoderBufferMut::new(buf), conn_info, &cid_len) else { return 0 };
@@ -17,7 +25,10 @@ fn main() {
     for p in &payloads {
         match (p.kind.as_str(), p.name.as_str()) {
             ("quic", "quic_varint_decode") => timing::run_ext_row("h3", &p.name, "s2n-quic", p.wire_bytes, || decode_varint_once(black_box(&p.raw), p.expected_count)),
-            ("quic", "quic_initial_header_decode" | "quic_short_header_decode") => { let mut s = p.raw.clone(); timing::run_ext_row("h3", &p.name, "s2n-quic", p.wire_bytes, || decode_packet_once(black_box(&mut s), &conn_info, 8)); }
+            ("quic", "quic_initial_header_decode" | "quic_short_header_decode") => {
+                let mut s = p.raw.clone();
+                timing::run_ext_row("h3", &p.name, "s2n-quic", p.wire_bytes, || decode_packet_once(black_box(&mut s), &conn_info, 8));
+            }
             _ => {}
         }
     }

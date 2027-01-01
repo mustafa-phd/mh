@@ -1,14 +1,20 @@
 pub use bytes;
-pub use http;
 use bytes::{Bytes, BytesMut};
+pub use http;
 use http::header::HeaderName;
-mod proto { pub mod error; pub mod frame; pub mod hpack; }
+mod proto {
+    pub mod error;
+    pub mod frame;
+    pub mod hpack;
+}
 #[macro_use]
 mod h2_harness;
 mod timing;
 use proto::{frame, hpack};
 
-fn parse_h2_head(b: &[u8]) -> frame::head::Head { frame::head::Head::parse(&b[3..9]) }
+fn parse_h2_head(b: &[u8]) -> frame::head::Head {
+    frame::head::Head::parse(&b[3..9])
+}
 
 define_h2_harness! {
     parser: "xitca-web", bytes: Bytes, bytes_mut: BytesMut, header_name: HeaderName, head_parse: parse_h2_head, decode_mode: cursor,
