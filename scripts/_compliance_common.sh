@@ -88,13 +88,16 @@ mh_run_rfc_conformance() {
 
 mh_run_httpbin_python_and_judge_tests() {
     _tag="${1:-compliance}"
-    _strict="${STRICT_HTTPBIN_DIFF:-0}"
+    _strict="${STRICT_HTTPBIN_DIFF:-1}"
     _httpbin_bin="target/release/httpbin_mh"
     _test_py="bench/rattle-benchmark/test_httpbin.py"
+    _run_tests_py="bench/rattle-benchmark/tools/run_tests.py"
     _judge_py="bench/rattle-benchmark/tools/judge.py"
+    _venv_py="bench/rattle-benchmark/httpbin-py/.venv/bin/python"
+    _venv_gunicorn="bench/rattle-benchmark/httpbin-py/.venv/bin/gunicorn"
 
     if ! command -v python3 >/dev/null 2>&1; then
-        if [ "$_strict" = "1" ]; then
+        if [ "${STRICT_HTTPBIN_DIFF:-0}" = "1" ]; then
             printf '[%s] FAILED: STRICT_HTTPBIN_DIFF=1 requires python3 for test_httpbin.py / judge.py\n' "$_tag" >&2
             return 1
         fi
@@ -110,11 +113,24 @@ mh_run_httpbin_python_and_judge_tests() {
         fi
     }
 
-    # 1. Run test_httpbin.py against a live httpbin_mh server when werkzeug + requests are available.
-    if [ -f "$_test_py" ] && python3 -B -c 'import werkzeug, requests' >/dev/null 2>&1; then
+    # Resolve a Python runner capable of importing requests + werkzeug (env override, local venv,
+    # system python3, or `uv run --with requests --with werkzeug`).
+    _test_runner=""
+    if [ -n "${HTTPBIN_TEST_PYTHON:-}" ] && [ -x "${HTTPBIN_TEST_PYTHON}" ] && "${HTTPBIN_TEST_PYTHON}" -B -c 'import werkzeug, requests' >/dev/null 2>&1; then
+        _test_runner="env"
+    elif [ -x "$_venv_py" ] && "$_venv_py" -B -c 'import werkzeug, requests' >/dev/null 2>&1; then
+        _test_runner="venv"
+    elif python3 -B -c 'import werkzeug, requests' >/dev/null 2>&1; then
+        _test_runner="python3"
+    elif command -v uv >/dev/null 2>&1; then
+        _test_runner="uv"
+    fi
+
+    # 1. Run test_httpbin.py against a live httpbin_mh server (required by default when python3 is available).
+    if [ -f "$_test_py" ] && [ -n "$_test_runner" ]; then
         _ensure_fresh_httpbin
         _port="${HTTPBIN_MH_CI_PORT:-18191}"
-        printf '[%s] test_httpbin.py against live httpbin_mh (127.0.0.1:%s)\n' "$_tag" "$_port"
+        printf '[%s] test_httpbin.py against live httpbin_mh (127.0.0.1:%s, runner=%s)\n' "$_tag" "$_port" "$_test_runner"
         BIND="127.0.0.1:${_port}" "$_httpbin_bin" >/dev/null 2>&1 &
         _mh_pid=$!
         _ready=0
@@ -134,7 +150,36 @@ mh_run_httpbin_python_and_judge_tests() {
             return 1
         fi
         _rc=0
-        HTTPBIN_TEST_TARGET_URL="http://127.0.0.1:${_port}" python3 -B "$_test_py" || _rc=$?
+        case "$_test_runner" in
+            env)
+                if [ -f "$_run_tests_py" ]; then
+                    "${HTTPBIN_TEST_PYTHON}" -B "$_run_tests_py" --target "http://127.0.0.1:${_port}" --label httpbin_mh --no-log --verbose || _rc=$?
+                else
+                    HTTPBIN_TEST_TARGET_URL="http://127.0.0.1:${_port}" "${HTTPBIN_TEST_PYTHON}" -B "$_test_py" || _rc=$?
+                fi
+                ;;
+            venv)
+                if [ -f "$_run_tests_py" ]; then
+                    "$_venv_py" -B "$_run_tests_py" --target "http://127.0.0.1:${_port}" --label httpbin_mh --no-log --verbose || _rc=$?
+                else
+                    HTTPBIN_TEST_TARGET_URL="http://127.0.0.1:${_port}" "$_venv_py" -B "$_test_py" || _rc=$?
+                fi
+                ;;
+            python3)
+                if [ -f "$_run_tests_py" ]; then
+                    python3 -B "$_run_tests_py" --target "http://127.0.0.1:${_port}" --label httpbin_mh --no-log --verbose || _rc=$?
+                else
+                    HTTPBIN_TEST_TARGET_URL="http://127.0.0.1:${_port}" python3 -B "$_test_py" || _rc=$?
+                fi
+                ;;
+            uv)
+                if [ -f "$_run_tests_py" ]; then
+                    uv run --with requests --with werkzeug python3 -B "$_run_tests_py" --target "http://127.0.0.1:${_port}" --label httpbin_mh --no-log --verbose || _rc=$?
+                else
+                    HTTPBIN_TEST_TARGET_URL="http://127.0.0.1:${_port}" uv run --with requests --with werkzeug python3 -B "$_test_py" || _rc=$?
+                fi
+                ;;
+        esac
         kill "$_mh_pid" >/dev/null 2>&1 || true
         wait "$_mh_pid" >/dev/null 2>&1 || true
         if [ "$_rc" -ne 0 ]; then
@@ -143,24 +188,34 @@ mh_run_httpbin_python_and_judge_tests() {
         fi
     else
         if [ "$_strict" = "1" ]; then
-            printf '[%s] FAILED: STRICT_HTTPBIN_DIFF=1 requires Python werkzeug + requests for %s\n' "$_tag" "$_test_py" >&2
+            printf '[%s] FAILED: refusing to skip %s when python3 is available (install requests + werkzeug or uv, or set STRICT_HTTPBIN_DIFF=0 to explicitly opt out)\n' "$_tag" "$_test_py" >&2
             return 1
         fi
-        printf '[%s] SKIP: %s (missing optional Python deps: werkzeug, requests; set STRICT_HTTPBIN_DIFF=1 to require)\n' "$_tag" "$_test_py"
+        printf '[%s] SKIP: %s (explicitly opted out via STRICT_HTTPBIN_DIFF=0; missing Python deps: werkzeug, requests, or uv)\n' "$_tag" "$_test_py"
     fi
 
-    # 2. Run differential judge.py when a reference httpbin server URL (HTTPBIN_REF_URL)
-    #    or local httpbin-py venv is available.
+    # 2. Run differential judge.py against a reference httpbin server (HTTPBIN_REF_URL, local
+    #    httpbin-py venv, or uv-provisioned reference httpbin; required by default when python3 is available).
     _ref_url="${HTTPBIN_REF_URL:-}"
     _ref_pid=""
-    if [ -z "$_ref_url" ] && [ -x "bench/rattle-benchmark/httpbin-py/.venv/bin/gunicorn" ]; then
+    if [ -z "$_ref_url" ] && [ -x "$_venv_gunicorn" ]; then
         _ref_port="${HTTPBIN_REF_CI_PORT:-18192}"
         (cd bench/rattle-benchmark/httpbin-py && .venv/bin/gunicorn -b "127.0.0.1:${_ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1) &
         _ref_pid=$!
+    elif [ -z "$_ref_url" ] && command -v uv >/dev/null 2>&1; then
+        _ref_port="${HTTPBIN_REF_CI_PORT:-18192}"
+        uv run --with httpbin --with gunicorn --with gevent --with packaging --with 'werkzeug<3' --with 'flask<3' \
+            gunicorn -b "127.0.0.1:${_ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1 &
+        _ref_pid=$!
+    fi
+    if [ -n "$_ref_pid" ]; then
         _j=0
-        while [ "$_j" -lt 50 ]; do
+        while [ "$_j" -lt 100 ]; do
             if python3 -B -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${_ref_port}/get', timeout=0.5).read()" >/dev/null 2>&1; then
                 _ref_url="http://127.0.0.1:${_ref_port}"
+                break
+            fi
+            if ! kill -0 "$_ref_pid" >/dev/null 2>&1; then
                 break
             fi
             sleep 0.1
@@ -188,8 +243,10 @@ mh_run_httpbin_python_and_judge_tests() {
         if [ "$_ready" -ne 1 ]; then
             printf '[%s] FAILED: httpbin_mh did not start on 127.0.0.1:%s for judge.py\n' "$_tag" "$_port" >&2
             _jrc=1
+        elif command -v uv >/dev/null 2>&1 && ! python3 -B -c 'import brotli' >/dev/null 2>&1; then
+            uv run --with brotli --with backports.zstd python3 -B "$_judge_py" --a "$_ref_url" --b "http://127.0.0.1:${_port}" --label "ci-httpbin_mh" --no-log || _jrc=$?
         else
-            python3 -B "$_judge_py" --a "$_ref_url" --b "http://127.0.0.1:${_port}" --label "ci-httpbin_mh" || _jrc=$?
+            python3 -B "$_judge_py" --a "$_ref_url" --b "http://127.0.0.1:${_port}" --label "ci-httpbin_mh" --no-log || _jrc=$?
         fi
         kill "$_mh_pid" >/dev/null 2>&1 || true
         wait "$_mh_pid" >/dev/null 2>&1 || true
@@ -207,10 +264,10 @@ mh_run_httpbin_python_and_judge_tests() {
             wait "$_ref_pid" >/dev/null 2>&1 || true
         fi
         if [ "$_strict" = "1" ]; then
-            printf '[%s] FAILED: STRICT_HTTPBIN_DIFF=1 requires HTTPBIN_REF_URL or bench/rattle-benchmark/httpbin-py/.venv for %s\n' "$_tag" "$_judge_py" >&2
+            printf '[%s] FAILED: refusing to skip %s when python3 is available (set HTTPBIN_REF_URL, install bench/rattle-benchmark/httpbin-py/.venv, or install uv; set STRICT_HTTPBIN_DIFF=0 to explicitly opt out)\n' "$_tag" "$_judge_py" >&2
             return 1
         fi
-        printf '[%s] SKIP: %s (no reference httpbin server; set HTTPBIN_REF_URL or install bench/rattle-benchmark/httpbin-py/.venv)\n' "$_tag" "$_judge_py"
+        printf '[%s] SKIP: %s (explicitly opted out via STRICT_HTTPBIN_DIFF=0; no reference httpbin server)\n' "$_tag" "$_judge_py"
     fi
 }
 

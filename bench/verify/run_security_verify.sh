@@ -14,6 +14,7 @@ RUN_FUZZ=1
 SHOW_INVENTORY=0
 STRICT_MODE=0
 REQUIRE_H2SPEC=0
+REQUIRE_HTTPBIN_PYTHON="${STRICT_HTTPBIN_DIFF:-1}"
 SELF_TEST=0
 EMIT_JSON=0
 REPORT_JSON_PATH=""
@@ -30,6 +31,7 @@ H1_SRV_PID=""
 H2_SRV_PID=""
 H3_QUIC_SRV_PID=""
 HTTPBIN_SRV_PID=""
+HTTPBIN_REF_PID=""
 
 cleanup() {
     if [ -n "${H1_SRV_PID:-}" ]; then
@@ -43,6 +45,9 @@ cleanup() {
     fi
     if [ -n "${HTTPBIN_SRV_PID:-}" ]; then
         kill "$HTTPBIN_SRV_PID" 2>/dev/null || true
+    fi
+    if [ -n "${HTTPBIN_REF_PID:-}" ]; then
+        kill "$HTTPBIN_REF_PID" 2>/dev/null || true
     fi
     if [ -n "${ORACLE_TMP_DIR:-}" ] && [ -d "$ORACLE_TMP_DIR" ]; then
         rm -rf "$ORACLE_TMP_DIR"
@@ -74,6 +79,7 @@ Options:
   --skip-fuzz          Skip external fuzzing targets even if installed.
   --strict             Fail non-zero if any executable verification gate (e.g. h2spec, corpora, Miri, Kani, Valgrind, CBMC, tokio-quiche) is skipped.
   --require-h2spec     Fail non-zero if h2spec is not installed locally (instead of skipping).
+  --allow-httpbin-skip Allow skipping test_httpbin.py / judge.py when Python deps or reference httpbin are unavailable (ignored under --strict).
   --inventory          Also probe and report unexecuted external tool inventory.
   --json               Emit machine-readable JSON verification & compliance traceability report to stdout.
   --report-json <path> Write machine-readable JSON verification & compliance traceability report to <path>.
@@ -125,10 +131,17 @@ while [ "$#" -gt 0 ]; do
         --strict)
             STRICT_MODE=1
             REQUIRE_H2SPEC=1
+            REQUIRE_HTTPBIN_PYTHON=1
             shift
             ;;
         --require-h2spec)
             REQUIRE_H2SPEC=1
+            shift
+            ;;
+        --allow-httpbin-skip)
+            if [ "$STRICT_MODE" -eq 0 ]; then
+                REQUIRE_HTTPBIN_PYTHON=0
+            fi
             shift
             ;;
         --inventory)
@@ -502,6 +515,88 @@ if mh_blocks != ext_blocks:
 PY
 }
 
+run_httpbin_test_suite() {
+    local target_url="$1"
+    local run_tests_py="bench/rattle-benchmark/tools/run_tests.py"
+    local venv_py="bench/rattle-benchmark/httpbin-py/.venv/bin/python"
+    [ -f "$run_tests_py" ] || return 2
+
+    if [ -n "${HTTPBIN_TEST_PYTHON:-}" ] && [ -x "${HTTPBIN_TEST_PYTHON}" ] && "${HTTPBIN_TEST_PYTHON}" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+        "${HTTPBIN_TEST_PYTHON}" -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
+        return $?
+    fi
+    if [ -x "$venv_py" ] && "$venv_py" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+        "$venv_py" -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
+        return $?
+    fi
+    if command -v python3 >/dev/null 2>&1 && python3 -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+        python3 -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
+        return $?
+    fi
+    if command -v uv >/dev/null 2>&1; then
+        uv run --with requests --with werkzeug python3 -B "$run_tests_py" --target "$target_url" --label httpbin_mh --no-log --verbose
+        return $?
+    fi
+    return 2
+}
+
+run_httpbin_judge_suite() {
+    local target_url="$1"
+    local judge_py="bench/rattle-benchmark/tools/judge.py"
+    local venv_gunicorn="bench/rattle-benchmark/httpbin-py/.venv/bin/gunicorn"
+    [ -f "$judge_py" ] || return 2
+    command -v python3 >/dev/null 2>&1 || return 2
+
+    local ref_url="${HTTPBIN_REF_URL:-}"
+    local ref_port=""
+    HTTPBIN_REF_PID=""
+    if [ -z "$ref_url" ]; then
+        ref_port="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18085)"
+        if [ -x "$venv_gunicorn" ]; then
+            (cd bench/rattle-benchmark/httpbin-py && .venv/bin/gunicorn -b "127.0.0.1:${ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1) &
+            HTTPBIN_REF_PID=$!
+        elif command -v uv >/dev/null 2>&1; then
+            uv run --with httpbin --with gunicorn --with gevent --with packaging --with 'werkzeug<3' --with 'flask<3' \
+                gunicorn -b "127.0.0.1:${ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1 &
+            HTTPBIN_REF_PID=$!
+        else
+            return 2
+        fi
+        local i=0
+        while [ "$i" -lt 100 ]; do
+            if python3 -B -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${ref_port}/get', timeout=0.5).read()" >/dev/null 2>&1; then
+                ref_url="http://127.0.0.1:${ref_port}"
+                break
+            fi
+            if ! kill -0 "$HTTPBIN_REF_PID" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ -z "$ref_url" ]; then
+            kill "$HTTPBIN_REF_PID" 2>/dev/null || true
+            wait "$HTTPBIN_REF_PID" 2>/dev/null || true
+            HTTPBIN_REF_PID=""
+            return 2
+        fi
+    fi
+
+    local jrc=0
+    if command -v uv >/dev/null 2>&1 && ! python3 -B -c "import brotli" >/dev/null 2>&1; then
+        uv run --with brotli --with backports.zstd python3 -B "$judge_py" --a "$ref_url" --b "$target_url" --label httpbin_mh --no-log || jrc=$?
+    else
+        python3 -B "$judge_py" --a "$ref_url" --b "$target_url" --label httpbin_mh --no-log || jrc=$?
+    fi
+
+    if [ -n "$HTTPBIN_REF_PID" ]; then
+        kill "$HTTPBIN_REF_PID" 2>/dev/null || true
+        wait "$HTTPBIN_REF_PID" 2>/dev/null || true
+        HTTPBIN_REF_PID=""
+    fi
+    return "$jrc"
+}
+
 list_libfuzzer_targets() {
     cat <<'EOF'
 marbhttp-header/fuzz fuzz_all
@@ -747,7 +842,44 @@ EOF
         return 1
     fi
 
-    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + h3i/QIR/QPACK oracles + 10 libFuzzer targets + 2 Kani packages)"
+    # Verify test_httpbin.py and judge.py are NOT silently skipped by default when Python is available.
+    if [ "${REQUIRE_HTTPBIN_PYTHON:-0}" -ne 1 ]; then
+        echo "error: self-test failed: REQUIRE_HTTPBIN_PYTHON must default to 1" >&2
+        return 1
+    fi
+    mkdir -p "$st_tmp/py_only_bin"
+    ln -sf "$(command -v python3)" "$st_tmp/py_only_bin/python3"
+    local st_py_rc=0
+    (
+        HTTPBIN_TEST_PYTHON=""
+        PATH="$st_tmp/py_only_bin"
+        if "$st_tmp/py_only_bin/python3" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+            exit 2
+        fi
+        run_httpbin_test_suite "http://127.0.0.1:1"
+    ) || st_py_rc=$?
+    if [ "$st_py_rc" -ne 2 ]; then
+        echo "error: self-test failed: run_httpbin_test_suite expected rc=2 when deps/uv absent, got $st_py_rc" >&2
+        return 1
+    fi
+    local st_judge_rc=0
+    (
+        HTTPBIN_REF_URL=""
+        PATH="$st_tmp/py_only_bin"
+        run_httpbin_judge_suite "http://127.0.0.1:1"
+    ) || st_judge_rc=$?
+    if [ "$st_judge_rc" -ne 2 ]; then
+        echo "error: self-test failed: run_httpbin_judge_suite expected rc=2 when ref/uv absent, got $st_judge_rc" >&2
+        return 1
+    fi
+    if ! "$st_tmp/py_only_bin/python3" -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+        if (unset STRICT_HTTPBIN_DIFF; HTTPBIN_TEST_PYTHON=""; HTTPBIN_REF_URL=""; PATH="$st_tmp/py_only_bin:/bin:/usr/bin"; . scripts/_compliance_common.sh && mh_run_httpbin_python_and_judge_tests self-test) >/dev/null 2>&1; then
+            echo "error: self-test failed: scripts/_compliance_common.sh silently skipped test_httpbin.py / judge.py by default" >&2
+            return 1
+        fi
+    fi
+
+    echo "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + h3i/QIR/QPACK oracles + httpbin/judge non-skip + 10 libFuzzer targets + 2 Kani packages)"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -1063,11 +1195,30 @@ assert sep and hdr.lower().startswith(b"http/1.1 200 ") and b"content-encoding: 
 r4 = roundtrip(b"POST /anything HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")
 assert r4.startswith(b"HTTP/1.1 400 "), f"CL+TE smuggling probe not rejected with 400: {r4[:120]!r}"
 PY
-httpbin_py_ran=0
-if [ "$httpbin_rc" -eq 0 ] && [ -f bench/rattle-benchmark/tools/run_tests.py ] && python3 -B -c "import requests, werkzeug" >/dev/null 2>&1; then
+httpbin_py_status="SKIP"
+httpbin_judge_status="SKIP"
+httpbin_py_rc=0
+httpbin_judge_rc=0
+if [ "$httpbin_rc" -eq 0 ]; then
     printf '  [run] test_httpbin.py compatibility suite against httpbin_mh on 127.0.0.1:%s\n' "$HTTPBIN_PORT"
-    python3 -B bench/rattle-benchmark/tools/run_tests.py --target "http://127.0.0.1:${HTTPBIN_PORT}" --label httpbin_mh --no-log || httpbin_rc=$?
-    httpbin_py_ran=1
+    run_httpbin_test_suite "http://127.0.0.1:${HTTPBIN_PORT}" || httpbin_py_rc=$?
+    if [ "$httpbin_py_rc" -eq 0 ]; then
+        httpbin_py_status="PASS"
+    elif [ "$httpbin_py_rc" -eq 2 ]; then
+        httpbin_py_status="UNAVAILABLE"
+    else
+        httpbin_py_status="FAIL"
+    fi
+
+    printf '  [run] judge.py differential parity suite against httpbin_mh on 127.0.0.1:%s\n' "$HTTPBIN_PORT"
+    run_httpbin_judge_suite "http://127.0.0.1:${HTTPBIN_PORT}" || httpbin_judge_rc=$?
+    if [ "$httpbin_judge_rc" -eq 0 ]; then
+        httpbin_judge_status="PASS"
+    elif [ "$httpbin_judge_rc" -eq 2 ]; then
+        httpbin_judge_status="UNAVAILABLE"
+    else
+        httpbin_judge_status="FAIL"
+    fi
 fi
 kill "$HTTPBIN_SRV_PID" 2>/dev/null || true
 wait "$HTTPBIN_SRV_PID" 2>/dev/null || true
@@ -1077,11 +1228,33 @@ if [ "$httpbin_rc" -ne 0 ]; then
     exit "$httpbin_rc"
 fi
 record_result "RFC/Conformance" "httpbin_mh (live H1 oracle)" "PASS" "4/4 live HTTP/1.1 probes passed (/get, /status/204, /gzip, CL+TE 400) on port ${HTTPBIN_PORT}"
-if [ "$httpbin_py_ran" -eq 1 ]; then
+if [ "$httpbin_py_status" = "PASS" ]; then
     record_result "RFC/Conformance" "test_httpbin.py" "PASS" "upstream test_httpbin.py suite passed against live httpbin_mh (port ${HTTPBIN_PORT})"
+elif [ "$httpbin_py_status" = "FAIL" ]; then
+    record_result "RFC/Conformance" "test_httpbin.py" "FAIL" "upstream test_httpbin.py suite failed against live httpbin_mh (exit ${httpbin_py_rc})"
+    echo "error: test_httpbin.py failed against live httpbin_mh (exit $httpbin_py_rc)" >&2
+    exit "$httpbin_py_rc"
+elif command -v python3 >/dev/null 2>&1 && [ "$REQUIRE_HTTPBIN_PYTHON" -eq 1 ]; then
+    record_result "RFC/Conformance" "test_httpbin.py" "FAIL" "refusing to skip test_httpbin.py when python3 is available (install requests + werkzeug or uv; pass --allow-httpbin-skip to opt out)"
+    echo "error: refusing to skip test_httpbin.py when python3 is available (install requests + werkzeug or uv, or pass --allow-httpbin-skip)" >&2
+    exit 1
 else
-    echo "  [SKIP: pip install requests werkzeug] test_httpbin.py requires Python requests + werkzeug (4/4 live httpbin_mh probes still passed)."
-    record_result "RFC/Conformance" "test_httpbin.py" "SKIP" "install: pip install requests werkzeug (built-in 4/4 live probes passed)"
+    echo "  [SKIP: pip install requests werkzeug or install uv] test_httpbin.py skipped (explicitly opted out or python3 unavailable)."
+    record_result "RFC/Conformance" "test_httpbin.py" "SKIP" "install: pip install requests werkzeug or uv (built-in 4/4 live probes passed)"
+fi
+if [ "$httpbin_judge_status" = "PASS" ]; then
+    record_result "RFC/Conformance" "judge.py (httpbin diff)" "PASS" "differential judge.py corpus parity passed against live httpbin_mh (port ${HTTPBIN_PORT})"
+elif [ "$httpbin_judge_status" = "FAIL" ]; then
+    record_result "RFC/Conformance" "judge.py (httpbin diff)" "FAIL" "differential judge.py corpus parity failed against live httpbin_mh (exit ${httpbin_judge_rc})"
+    echo "error: judge.py failed against live httpbin_mh (exit $httpbin_judge_rc)" >&2
+    exit "$httpbin_judge_rc"
+elif command -v python3 >/dev/null 2>&1 && [ "$REQUIRE_HTTPBIN_PYTHON" -eq 1 ]; then
+    record_result "RFC/Conformance" "judge.py (httpbin diff)" "FAIL" "refusing to skip judge.py when python3 is available (set HTTPBIN_REF_URL, install httpbin-py/.venv, or install uv; pass --allow-httpbin-skip to opt out)"
+    echo "error: refusing to skip judge.py when python3 is available (set HTTPBIN_REF_URL, install bench/rattle-benchmark/httpbin-py/.venv, or install uv; pass --allow-httpbin-skip to opt out)" >&2
+    exit 1
+else
+    echo "  [SKIP: set HTTPBIN_REF_URL or install uv] judge.py skipped (explicitly opted out or python3 unavailable)."
+    record_result "RFC/Conformance" "judge.py (httpbin diff)" "SKIP" "set HTTPBIN_REF_URL, install bench/rattle-benchmark/httpbin-py/.venv, or install uv"
 fi
 
 H2SPEC_BIN="$(resolve_h2spec_bin || true)"
