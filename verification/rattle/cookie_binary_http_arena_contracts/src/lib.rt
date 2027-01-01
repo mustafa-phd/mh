@@ -25,6 +25,10 @@ pub fn cookie_may_send(
     ensures { same_site_mode ≡ 0 → is_same_site ≡ false → result ≡ false }
     ensures { same_site_mode ≡ 1 → is_same_site ≡ false → is_safe_top_nav ≡ false → result ≡ false }
     ensures { same_site_mode ≡ 2 → is_same_site ≡ false → attr_secure ≡ false → result ≡ false }
+    ensures { is_https ≡ true → is_same_site ≡ true → result ≡ true }
+    ensures { attr_secure ≡ false → is_same_site ≡ true → result ≡ true }
+    ensures { is_https ≡ true → same_site_mode ≡ 1 → is_safe_top_nav ≡ true → result ≡ true }
+    ensures { is_https ≡ true → same_site_mode ≡ 2 → attr_secure ≡ true → result ≡ true }
 {
     if attr_secure && !is_https {
         return false;

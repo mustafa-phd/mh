@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use bench::httpbin_mh::handlers::{self, DispatchAction};
 use bench::httpbin_mh::mt19937::Mt19937;
-use bench::httpbin_mh::parity::{contains_header_ctl, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, set_cookie_error};
+use bench::httpbin_mh::parity::{
+    accepts_any_type, caller_may_not_set, contains_header_ctl, content_type_refusal, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, request_cookie_host, servable_status, set_cookie_error,
+};
 use bench::httpbin_mh::{serve_listener, ConnState, ConnStatePool};
 use bench::{parse_json_value, JVal};
 use marbhttp_body::codec::{BrotliDecoder, GzipDecoder, StreamCodec, ZlibDecoder, ZstdDecoder};
@@ -966,9 +968,80 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             assert!(matches!(resp.status, 200 | 304 | 412), "{ctx}: unexpected etag status {}", resp.status);
         }
         "response-headers" => {
-            assert!(matches!(resp.status, 200..=599), "{ctx}: unexpected status {}", resp.status);
-            if resp.status == 200 && resp.hdr("content-type") == Some("application/json") {
-                assert!(parse_json_value(&resp.text()).is_ok(), "{ctx}: invalid JSON");
+            if !matches!(row.method.as_str(), "GET" | "POST" | "HEAD" | "OPTIONS") {
+                assert_eq!(resp.status, 405, "{ctx}: unsupported method on /response-headers should 405");
+                return;
+            }
+            if row.method == "OPTIONS" {
+                assert_eq!(resp.status, 200, "{ctx}: OPTIONS /response-headers should 200");
+                assert!(resp.hdr("allow").is_some(), "{ctx}: OPTIONS missing Allow");
+                return;
+            }
+            let query = row.path.split_once('?').map_or("", |(_, q)| q);
+            let raw_pairs = decode_query_pairs(query);
+            let status_vals: Vec<&str> = raw_pairs.iter().filter(|(k, _)| k == "status").map(|(_, v)| v.as_str()).collect();
+            let mut expected_status: u16 = 200;
+            let mut rejected = false;
+            let mut custom_status: Option<u16> = None;
+            if !status_vals.is_empty() {
+                if status_vals.len() != 1 || status_vals[0].is_empty() || !status_vals[0].bytes().all(|b| b.is_ascii_digit()) {
+                    expected_status = 400;
+                    rejected = true;
+                } else if let Some(st) = servable_status(status_vals[0]) {
+                    if raw_pairs.iter().any(|(k, _)| k.eq_ignore_ascii_case("location") || k.eq_ignore_ascii_case("refresh")) {
+                        expected_status = 400;
+                        rejected = true;
+                    } else {
+                        expected_status = st;
+                        custom_status = Some(st);
+                    }
+                } else {
+                    expected_status = 400;
+                    rejected = true;
+                }
+            }
+            let pairs: Vec<(String, String)> = raw_pairs.into_iter().filter(|(k, _)| !(custom_status.is_some() && k == "status")).collect();
+            let mut expected_ct: Option<String> = None;
+            if !rejected {
+                let ct_vals: Vec<String> = pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).collect();
+                if content_type_refusal(&ct_vals).is_some() {
+                    expected_status = 400;
+                    rejected = true;
+                }
+            }
+            if !rejected {
+                let host_hdr = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")).map_or("localhost", |(_, v)| v.as_str());
+                let cookie_host = request_cookie_host(host_hdr);
+                for (k, v) in &pairs {
+                    if k.eq_ignore_ascii_case("set-cookie") && set_cookie_error(v, &cookie_host).is_some() {
+                        expected_status = 400;
+                        rejected = true;
+                        break;
+                    }
+                }
+            }
+            if !rejected {
+                for (k, v) in &pairs {
+                    if caller_may_not_set(k) {
+                        continue;
+                    }
+                    if !is_valid_header_name(k) || contains_header_ctl(v) {
+                        expected_status = 400;
+                        rejected = true;
+                        break;
+                    }
+                    if k.eq_ignore_ascii_case("content-type") {
+                        expected_ct = Some(v.clone());
+                    }
+                }
+            }
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact /response-headers status {expected_status}, got {}", resp.status);
+            if !rejected {
+                let want_ct = expected_ct.as_deref().unwrap_or("application/json");
+                assert_eq!(resp.hdr("content-type"), Some(want_ct), "{ctx}: unexpected Content-Type");
+                if want_ct == "application/json" && row.method != "HEAD" {
+                    assert!(parse_json_value(&resp.text()).is_ok(), "{ctx}: invalid JSON body");
+                }
             }
         }
         "status" => {
@@ -981,17 +1054,97 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 assert_eq!(resp.status, expected_code, "{ctx}: expected exact status {expected_code}");
             }
         }
-        "formats" | "docs" => {
-            assert!(matches!(resp.status, 200..=599), "{ctx}: unexpected status {}", resp.status);
-            if resp.status == 200 {
-                assert!(!resp.body.is_empty(), "{ctx}: empty body");
+        "formats" => {
+            let (path_only, query) = row.path.split_once('?').unwrap_or((&row.path, ""));
+            let (uses_fixed_status, expected_ct) = match path_only {
+                "/legacy" | "/forms/post" => (false, "text/html; charset=utf-8"),
+                "/html" | "/encoding/utf8" => (true, "text/html; charset=utf-8"),
+                "/xml" => (true, "application/xml"),
+                "/json" => (true, "application/json"),
+                "/robots.txt" | "/deny" => (true, "text/plain"),
+                "/image/png" => (true, "image/png"),
+                "/image/jpeg" => (true, "image/jpeg"),
+                "/image/webp" => (true, "image/webp"),
+                "/image/svg" => (true, "image/svg+xml"),
+                other => panic!("{ctx}: unexpected formats path {other:?}"),
+            };
+            let (expected_status, want_ct) = if uses_fixed_status {
+                let pairs = decode_query_pairs(query);
+                match pairs.iter().find(|(k, _)| k == "status").map(|(_, v)| v.as_str()) {
+                    Some(val) => match servable_status(val) {
+                        Some(s) => (s, expected_ct),
+                        None => (400, "text/plain; charset=utf-8"),
+                    },
+                    None => (200, expected_ct),
+                }
+            } else {
+                (200, expected_ct)
+            };
+            assert_eq!(resp.status, expected_status, "{ctx}: expected exact formats status {expected_status}, got {}", resp.status);
+            assert_eq!(resp.hdr("content-type"), Some(want_ct), "{ctx}: unexpected formats Content-Type");
+            assert!(!resp.body.is_empty(), "{ctx}: empty formats body");
+            if path_only == "/json" && want_ct == "application/json" {
+                assert!(parse_json_value(&resp.text()).is_ok(), "{ctx}: invalid /json body");
+            }
+        }
+        "docs" => {
+            let path_only = row.path.split('?').next().unwrap_or(&row.path);
+            match path_only {
+                "/" => {
+                    assert_eq!(resp.status, 200, "{ctx}: expected 200 for /");
+                    assert_eq!(resp.hdr("content-type"), Some("text/html; charset=utf-8"), "{ctx}: unexpected / Content-Type");
+                    assert!(!resp.body.is_empty(), "{ctx}: empty / body");
+                }
+                "/spec.json" => {
+                    assert_eq!(resp.status, 200, "{ctx}: expected 200 for /spec.json");
+                    assert_eq!(resp.hdr("content-type"), Some("application/json"), "{ctx}: unexpected /spec.json Content-Type");
+                    assert!(parse_json_value(&resp.text()).is_ok(), "{ctx}: invalid /spec.json body");
+                }
+                p if p.starts_with("/flasgger_static/") => {
+                    assert_eq!(resp.status, 404, "{ctx}: expected 404 for unbundled {p}");
+                }
+                other => panic!("{ctx}: unexpected docs path {other:?}"),
             }
         }
         "image" => {
-            assert!(matches!(resp.status, 200..=599), "{ctx}: unexpected image status {}", resp.status);
-            if resp.status == 200 {
-                assert!(resp.hdr("content-type").is_some_and(|ct| ct.starts_with("image/")), "{ctx}: expected image/* Content-Type");
-                assert!(!resp.body.is_empty(), "{ctx}: empty image body");
+            let query = row.path.split_once('?').map_or("", |(_, q)| q);
+            let pairs = decode_query_pairs(query);
+            let status_override = match pairs.iter().find(|(k, _)| k == "status").map(|(_, v)| v.as_str()) {
+                Some(val) => match servable_status(val) {
+                    Some(s) => Ok(s),
+                    None => Err(400u16),
+                },
+                None => Ok(200u16),
+            };
+            match status_override {
+                Err(400) => {
+                    assert_eq!(resp.status, 400, "{ctx}: invalid /image?status should 400");
+                    assert_eq!(resp.hdr("content-type"), Some("text/plain; charset=utf-8"), "{ctx}: expected text/plain refusal");
+                }
+                Ok(ok_status) => {
+                    let accept = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("accept")).map(|(_, v)| v.to_ascii_lowercase());
+                    let expected_ct = match accept.as_deref() {
+                        None => Some("image/png"),
+                        Some(a) if a.contains("image/webp") => Some("image/webp"),
+                        Some(a) if a.contains("image/svg+xml") => Some("image/svg+xml"),
+                        Some(a) if a.contains("image/jpeg") => Some("image/jpeg"),
+                        Some(a) if a.contains("image/png") || a.contains("image/*") || accepts_any_type(a) => Some("image/png"),
+                        Some(_) => None,
+                    };
+                    match expected_ct {
+                        Some(ct) => {
+                            assert_eq!(resp.status, ok_status, "{ctx}: expected exact /image status {ok_status}, got {}", resp.status);
+                            assert_eq!(resp.hdr("content-type"), Some(ct), "{ctx}: expected Content-Type {ct}");
+                            assert!(!resp.body.is_empty(), "{ctx}: empty image body");
+                        }
+                        None => {
+                            assert_eq!(resp.status, 406, "{ctx}: unaccepted Accept header on /image should 406");
+                            assert_eq!(resp.hdr("content-type"), Some("application/json"), "{ctx}: 406 should be application/json");
+                            assert!(parse_json_value(&resp.text()).is_ok(), "{ctx}: 406 body should be valid JSON");
+                        }
+                    }
+                }
+                Err(other) => panic!("{ctx}: unexpected status override {other}"),
             }
         }
         "head" => {
@@ -1049,6 +1202,50 @@ fn verify_corpus_file(srv: &TestServer, rel: &str, expected_count: usize) {
 
     assert_eq!(families.len(), 46, "{rel} expected all 46 endpoint families, got {}", families.len());
     assert!(decoded_nonempty_bodies > 50, "{rel} expected decoded non-empty corpus bodies, got {decoded_nonempty_bodies}");
+}
+
+fn decode_query_component(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_query_pairs(query: &str) -> Vec<(String, String)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => (decode_query_component(k), decode_query_component(v)),
+            None => (decode_query_component(part), String::new()),
+        })
+        .collect()
 }
 
 #[test]
