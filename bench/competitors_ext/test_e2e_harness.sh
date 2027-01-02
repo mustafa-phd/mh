@@ -103,7 +103,7 @@ bash -n "${REPO_ROOT}/scripts/_bench_gate_common.sh" "${SCRIPT_DIR}/common.sh" "
 grep -q '_bench_gate_common\.sh' "${SCRIPT_DIR}/run_e2e.sh" || fail "run_e2e.sh must source scripts/_bench_gate_common.sh"
 grep -q 'gate_native_rustflags' "${SCRIPT_DIR}/run_e2e.sh" || fail "run_e2e.sh must reuse gate_native_rustflags"
 help_out="$(bash "${SCRIPT_DIR}/run_e2e.sh" --help)"
-for token in e2e_bench --target-rps --rattle-benchmark --uwebsockets --quiche; do
+for token in e2e_bench --target-rps --rattle-benchmark --httpbin-head-to-head --httpbin-variants --httpbin-suites --uwebsockets --quiche; do
     echo "${help_out}" | grep -q -- "${token}" || fail "run_e2e.sh --help missing ${token}"
 done
 (
@@ -245,7 +245,7 @@ python3 -B - "${SCRIPT_DIR}/sources.json" <<'PY' || fail "sources.json missing r
 import json, re, sys
 data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 by_name = {c["name"]: c for c in data.get("competitors", [])}
-for req in ("uWebSockets", "quiche", "zlib-ng", "brotli", "zstd"):
+for req in ("uWebSockets", "quiche", "zlib-ng", "brotli", "zstd", "rattle-benchmark"):
     assert req in by_name, f"missing competitor in sources.json: {req}"
     assert re.fullmatch(r"[0-9a-f]{40}", by_name[req].get("ref", "")), f"invalid sha for {req}"
 PY
@@ -418,6 +418,36 @@ if [[ -f "${TMP_WORK}/hung_uws.pid" ]]; then
     fi
 fi
 pass "run_e2e.sh live uWebSockets/quiche E2E runners, consistent JSON schema, timed-out server cleanup, and offline [SKIP] diagnostics verified"
+
+# 5e. Verify --httpbin-head-to-head offline [SKIP], invalid suite rejection, and merged --json output
+h2h_skip_err="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    COMPETITORS_CACHE_DIR="${TMP_WORK}/empty_cache" \
+    RATTLE_BENCHMARK_COMPETITORS_DIR="" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --self-test --offline --httpbin-head-to-head 2>&1 >/dev/null)"
+echo "${h2h_skip_err}" | grep -q '\[SKIP\] httpbin head-to-head benchmark unavailable' \
+    || fail "missing --httpbin-head-to-head offline [SKIP] diagnostic: ${h2h_skip_err}"
+
+rc=0
+PATH="${TMP_WORK}/bin:${PATH}" bash "${SCRIPT_DIR}/run_e2e.sh" --httpbin-head-to-head --httpbin-suites bogus >/dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "expected exit 2 for invalid --httpbin-suites, got ${rc}"
+
+cat > "${TMP_WORK}/bin/stub_httpbin_h2h" <<'EOF'
+#!/usr/bin/env bash
+echo "{\"schema_version\":1,\"stack\":\"httpbin-head-to-head\",\"args\":\"$*\"}"
+EOF
+chmod +x "${TMP_WORK}/bin/stub_httpbin_h2h"
+h2h_json_out="$(PATH="${TMP_WORK}/bin_json:${PATH}" \
+    HTTPBIN_H2H_RUNNER="${TMP_WORK}/bin/stub_httpbin_h2h" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --self-test --httpbin-head-to-head --httpbin-variants httpbin_mh,rust-axum,go --httpbin-suites bench,tail --json)"
+echo "${h2h_json_out}" | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1 and len(doc["runs"]) == 2, doc
+assert doc["runs"][1]["stack"] == "httpbin-head-to-head", doc
+assert "--variants httpbin_mh,rust-axum,go" in doc["runs"][1]["args"], doc
+assert "--suites bench,tail" in doc["runs"][1]["args"], doc
+' || fail "run_e2e.sh --httpbin-head-to-head --json merge verification failed: ${h2h_json_out}"
+pass "run_e2e.sh --httpbin-head-to-head offline [SKIP], CLI validation, and JSON merging verified"
 
 # 6. Optional online/cached feature compile check (--check-features)
 if [[ "${CHECK_FEATURES}" -eq 1 ]]; then

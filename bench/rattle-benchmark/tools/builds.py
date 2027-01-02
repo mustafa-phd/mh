@@ -26,6 +26,15 @@ def resolve_rattle_dir(cli_dir=None):
     return REPO_ROOT / "verification" / "rattle"
 
 
+def resolve_competitors_dir(cli_dir=None):
+    if cli_dir:
+        return Path(cli_dir)
+    env_dir = os.environ.get("RATTLE_BENCHMARK_COMPETITORS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return ROOT
+
+
 def native_rustflags(existing="", disable_native=False):
     base = (existing or "").strip()
     if disable_native or "target-cpu=" in base or "target-feature=" in base:
@@ -99,6 +108,7 @@ def main():
                     help="variants to measure: httpbin_mh, rattle, rust-axum, go")
     ap.add_argument("--work-dir", default=None, help="explicit scratch directory (defaults to an isolated temporary directory)")
     ap.add_argument("--rattle-dir", default=None, help="path to Rattle checkout (defaults to $MH_RATTLE_DIR or verification/rattle)")
+    ap.add_argument("--competitors-dir", default=None, help="directory containing external competitor ports (defaults to $RATTLE_BENCHMARK_COMPETITORS_DIR or bench/rattle-benchmark)")
     ap.add_argument("--unproved", action="store_true", help="opt in to passing --unproved to rattle build")
     ap.add_argument("--no-native-cpu", action="store_true", help="disable adding -C target-cpu=native to httpbin_mh release builds")
     ap.add_argument("--out", default=str(ROOT / "results" / "builds.json"))
@@ -111,10 +121,11 @@ def main():
         raise SystemExit(f"error: unknown variant(s): {', '.join(unknown)} (known: {', '.join(sorted(known_variants))})")
     if args.rounds <= 0 or args.slow_rounds <= 0:
         raise SystemExit("error: --rounds and --slow-rounds must be >= 1")
+    comp_dir = resolve_competitors_dir(args.competitors_dir)
     required_dirs = {
-        "rattle": [ROOT / "httpbin-rattle", ROOT / "httpbin-rattle-rustc"],
-        "rust-axum": [ROOT / "httpbin-rs-axum"],
-        "go": [ROOT / "httpbin-go"],
+        "rattle": [comp_dir / "httpbin-rattle", comp_dir / "httpbin-rattle-rustc"],
+        "rust-axum": [comp_dir / "httpbin-rs-axum"],
+        "go": [comp_dir / "httpbin-go"],
     }
     for v in args.variants:
         for req_dir in required_dirs.get(v, []):
@@ -156,10 +167,10 @@ def main():
                     assert digest(binary) != before
                     sizes[f"httpbin_mh-{mode}"] = binary.stat().st_size
 
-        if "rattle" in args.variants and (ROOT / "httpbin-rattle").exists() and (ROOT / "httpbin-rattle-rustc").exists():
+        if "rattle" in args.variants and (comp_dir / "httpbin-rattle").exists() and (comp_dir / "httpbin-rattle-rustc").exists():
             for name in ("httpbin-rattle", "httpbin-rattle-rustc"):
                 shutil.rmtree(work / name, ignore_errors=True)
-                shutil.copytree(ROOT / name, work / name, ignore=skip)
+                shutil.copytree(comp_dir / name, work / name, ignore=skip)
             rt, rs = work / "httpbin-rattle/src", work / "httpbin-rattle-rustc/src"
             for n in range(args.rounds):
                 for mode, options in (("dev", []), ("release", ["-O3"])):
@@ -195,10 +206,10 @@ def main():
             for name in ("rattle-dev", "rattle-release", "rustc-dev", "rustc-release", "rustc-release-lto"):
                 sizes[name] = (work / name).stat().st_size
 
-        if "rust-axum" in args.variants and (ROOT / "httpbin-rs-axum").exists():
+        if "rust-axum" in args.variants and (comp_dir / "httpbin-rs-axum").exists():
             axum = work / "httpbin-rs-axum"
             shutil.rmtree(axum, ignore_errors=True)
-            shutil.copytree(ROOT / "httpbin-rs-axum", axum, ignore=skip)
+            shutil.copytree(comp_dir / "httpbin-rs-axum", axum, ignore=skip)
             for n in range(args.slow_rounds):
                 for mode, options in (("dev", []), ("release", ["--release"])):
                     target = work / f"target-{mode}"
@@ -213,10 +224,10 @@ def main():
                     assert digest(binary) != before
             sizes["rust-axum-release"] = (work / "target-release/release/httpbin-rs-axum").stat().st_size
 
-        if "go" in args.variants and (ROOT / "httpbin-go").exists():
+        if "go" in args.variants and (comp_dir / "httpbin-go").exists():
             go = work / "httpbin-go"
             shutil.rmtree(go, ignore_errors=True)
-            shutil.copytree(ROOT / "httpbin-go", go, ignore=skip)
+            shutil.copytree(comp_dir / "httpbin-go", go, ignore=skip)
             for n in range(args.slow_rounds):
                 cache = work / "gocache"
                 subprocess.run(["go", "clean", "-cache"], env={**os.environ, "GOCACHE": str(cache)}, check=False)

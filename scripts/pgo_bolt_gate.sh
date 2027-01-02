@@ -190,7 +190,17 @@ def load_map(path):
         name = e.get("name")
         p50_us = e.get("p50_us")
         if name is not None and p50_us is not None:
-            out[name] = {"key": name, "ns_per_iter": float(p50_us) * 1000.0, "role": "gated"}
+            tail_ns = {}
+            for field, label in (("p95_us", "p95"), ("p99_us", "p99"), ("p999_us", "p999")):
+                val = e.get(field)
+                if val is not None:
+                    tail_ns[label] = float(val) * 1000.0
+            out[name] = {
+                "key": name,
+                "ns_per_iter": float(p50_us) * 1000.0,
+                "tail_ns": tail_ns,
+                "role": "gated",
+            }
     return out
 
 summary = {"schema_version": 1, "tool": "pgo_bolt_gate", "benchmarks": {}}
@@ -228,6 +238,21 @@ for b in bins:
                 deltas.append(d_pct)
                 if d_pct > max_reg_pct and d_ns > min_delta_ns:
                     stage_regs.append({"key": k, "base_ns": b_ns, "opt_ns": c_ns, "delta_pct": round(d_pct, 2)})
+            b_tails = be.get("tail_ns") or {}
+            c_tails = ce.get("tail_ns") or {}
+            for metric, b_tail in b_tails.items():
+                c_tail = c_tails.get(metric)
+                if b_tail > 0 and c_tail is not None and c_tail > 0:
+                    td_ns = c_tail - b_tail
+                    td_pct = (td_ns / b_tail) * 100.0
+                    if td_pct > max_reg_pct and td_ns > min_delta_ns:
+                        stage_regs.append({
+                            "key": f"{k}:{metric}",
+                            "metric": metric,
+                            "base_ns": b_tail,
+                            "opt_ns": c_tail,
+                            "delta_pct": round(td_pct, 2),
+                        })
         geomean = math.exp(sum(math.log(r) for r in ratios) / len(ratios)) if ratios else 1.0
         deltas.sort()
         med = deltas[len(deltas) // 2] if deltas else 0.0
@@ -349,12 +374,12 @@ PY
         _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; return 1; }
         _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --bins httpbin_mh --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --bins httpbin_mh --self-test failed" >&2; return 1; }
     fi
-    # Verify e2e_bench JSON (`benchmarks` array with p50_us) comparison works cleanly.
+    # Verify e2e_bench JSON (`benchmarks` array with p50_us + p95/p99/p999 tail gating) comparison works cleanly.
     cat > "${st_dir}/e2e_bench.base.json" <<'EOF'
-{"schema_version":1,"benchmarks":[{"name":"h1_keepalive_get","p50_us":20.0},{"name":"h2c_get","p50_us":30.0}]}
+{"schema_version":1,"benchmarks":[{"name":"h1_keepalive_get","p50_us":20.0,"p95_us":30.0,"p99_us":40.0,"p999_us":60.0},{"name":"h2c_get","p50_us":30.0,"p95_us":45.0,"p99_us":60.0,"p999_us":90.0}]}
 EOF
     cat > "${st_dir}/e2e_bench.pgo.json" <<'EOF'
-{"schema_version":1,"benchmarks":[{"name":"h1_keepalive_get","p50_us":18.0},{"name":"h2c_get","p50_us":27.0}]}
+{"schema_version":1,"benchmarks":[{"name":"h1_keepalive_get","p50_us":18.0,"p95_us":28.0,"p99_us":38.0,"p999_us":55.0},{"name":"h2c_get","p50_us":27.0,"p95_us":42.0,"p99_us":56.0,"p999_us":85.0}]}
 EOF
     compare_pgo_results "$st_dir" "e2e_bench" "5.0" "1.5" "${st_dir}/e2e_summary.json" >/dev/null
     python3 -B - "${st_dir}/e2e_summary.json" <<'PY'
@@ -364,8 +389,24 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
 s = d["benchmarks"]["e2e_bench"]["pgo"]
 assert s["workloads"] == 2 and s["geomean_speedup"] > 1.09 and len(s["regressions"]) == 0
 PY
-    # Verify non-LBR fallback passes --no-lbr to perf2bolt.
+    # Verify tail-latency regression (p99/p999) fails gate even when p50 is flat.
+    cat > "${st_dir}/e2e_bench.pgo.json" <<'EOF'
+{"schema_version":1,"benchmarks":[{"name":"h1_keepalive_get","p50_us":20.0,"p95_us":30.0,"p99_us":55.0,"p999_us":90.0},{"name":"h2c_get","p50_us":30.0,"p95_us":45.0,"p99_us":60.0,"p999_us":90.0}]}
+EOF
+    if compare_pgo_results "$st_dir" "e2e_bench" "5.0" "1.5" "" >/dev/null 2>&1; then
+        echo "[pgo-bolt] SELF-TEST FAIL: expected e2e_bench tail-latency (p99/p999) regression failure was not triggered" >&2
+        return 1
+    fi
+    # Verify non-LBR fallback passes --no-lbr to perf2bolt and httpbin_mh BOLT stage is wired (not skipped).
     grep -q -- '--no-lbr' "$0" || { echo "[pgo-bolt] SELF-TEST FAIL: missing --no-lbr fallback for perf2bolt" >&2; return 1; }
+    grep -q 'gate_perf_record_httpbin_workload' "$0" || { echo "[pgo-bolt] SELF-TEST FAIL: httpbin_mh BOLT perf-record helper not wired" >&2; return 1; }
+    if grep -q '\[BOLT\] SKIP: httpbin_mh' "$0"; then
+        echo "[pgo-bolt] SELF-TEST FAIL: httpbin_mh BOLT stage must not be skipped" >&2
+        return 1
+    fi
+    for route_tok in "httpbin_mh_post_json" "httpbin_mh_post_json_64k" "httpbin_mh_brotli" "httpbin_mh_zstd" "httpbin_mh_concurrent_get"; do
+        grep -q "$route_tok" "${ROOT_DIR}/scripts/_bench_gate_common.sh" || { echo "[pgo-bolt] SELF-TEST FAIL: _bench_gate_common.sh missing ${route_tok}" >&2; return 1; }
+    done
     # Verify --check --json --strict-bolt emits status=error (not ok) when strict tools are missing.
     if [ "${_PGO_GATE_SELFTEST_CHILD:-0}" != "1" ]; then
         local strict_json strict_rc=0
@@ -617,19 +658,20 @@ if [ "$BOLT_AVAILABLE" -eq 1 ]; then
         PERF_DATA="${BOLT_DIR}/${b}.perf.data"
         BOLT_FDATA="${BOLT_DIR}/${b}.fdata"
         BOLT_BIN="${BOLT_DIR}/${b}.bolt"
-        if [ "$b" = "httpbin_mh" ]; then
-            log_msg "[pgo-bolt] [BOLT] SKIP: httpbin_mh server daemon is PGO-optimized; BOLT perf-record requires single-shot CLI binary."
-            continue
-        fi
         PERF2BOLT_ARGS=()
-        if ! "$PERF_BIN" record -e cycles:u -j any,u -o "$PERF_DATA" -- "$PGO_BIN" --json >/dev/null 2>&1; then
+        if [ "$b" = "httpbin_mh" ]; then
+            gate_perf_record_httpbin_workload "$PGO_BIN" "$HTTPBIN_PGO_ITERS" "$PERF_DATA" "$PERF_BIN"
+            PERF2BOLT_ARGS=("${GATE_PERF2BOLT_ARGS[@]}")
+        elif ! "$PERF_BIN" record -e cycles:u -j any,u -o "$PERF_DATA" -- "$PGO_BIN" --json >/dev/null 2>&1; then
             "$PERF_BIN" record -e cycles:u -o "$PERF_DATA" -- "$PGO_BIN" --json >/dev/null
             PERF2BOLT_ARGS+=(--no-lbr)
         fi
         "$PERF2BOLT_BIN" "${PERF2BOLT_ARGS[@]}" -p "$PERF_DATA" -o "$BOLT_FDATA" "$PGO_BIN" >/dev/null
         "$LLVM_BOLT_BIN" "$PGO_BIN" -o "$BOLT_BIN" -data="$BOLT_FDATA" \
             -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -dyno-stats >/dev/null
-        if [ "$b" = "e2e_bench" ]; then
+        if [ "$b" = "httpbin_mh" ]; then
+            gate_run_httpbin_workload "$BOLT_BIN" "$HTTPBIN_PGO_ITERS" "${RES_DIR}/${b}.bolt.json"
+        elif [ "$b" = "e2e_bench" ]; then
             "$BOLT_BIN" --json > "${RES_DIR}/${b}.bolt.json"
         else
             "$BOLT_BIN" --save-baseline "${RES_DIR}/${b}.bolt.json" >/dev/null

@@ -25,7 +25,7 @@ from pathlib import Path
 
 import psutil
 
-from bench import LINUX, LOAD_CPUS, SERVER_CPUS, PeakMemorySampler, cpu_seconds, footprint_mb, memory, oha_supports_latency_correction, pinned, proof_marker_paths, resolve_mh_bin, resolve_variant_env, tree
+from bench import LINUX, LOAD_CPUS, SERVER_CPUS, PeakMemorySampler, cpu_seconds, footprint_mb, memory, oha_supports_latency_correction, pinned, proof_marker_paths, resolve_competitors_dir, resolve_mh_bin, resolve_variant_env, tree
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = ROOT.parent.parent
@@ -46,19 +46,33 @@ BINS = {
 }
 
 
-def resolve_bin(variant):
+def resolve_bin(variant, competitors_dir=None):
     if variant in ("httpbin_mh", "httpbin_mh-mi"):
         return resolve_mh_bin(), REPO_ROOT
     if variant not in BINS:
         raise SystemExit(f"error: unknown variant '{variant}' (known: {', '.join(sorted(BINS))})")
-    return BINS[variant]
+    cdir = resolve_competitors_dir(competitors_dir)
+    if cdir == ROOT:
+        return BINS[variant]
+    ext_bins = {
+        "rust-cached": (cdir / "httpbin-rs/target-perf/release/httpbin-rs", None),
+        "rust-axum": (cdir / "httpbin-rs-axum/target/release/httpbin-rs-axum", cdir / "httpbin-rs-axum"),
+        "rust-axum-mi": (cdir / "httpbin-rs-axum/target/release/httpbin-rs-axum", cdir / "httpbin-rs-axum"),
+        "go-v2": (cdir / "httpbin-go-v2.bin", cdir / "httpbin-go"),
+        "go": (cdir / "httpbin-go/httpbin-go", cdir / "httpbin-go"),
+        "go-gogc": (cdir / "httpbin-go/httpbin-go", cdir / "httpbin-go"),
+        "rattle": (cdir / "httpbin-rattle/httpbin-rattle", cdir / "httpbin-rattle"),
+        "rattle-src-rustc": (cdir / "httpbin-rattle-rustc/httpbin-rattle-rustc", cdir / "httpbin-rattle-rustc"),
+        "rattle-src-rustc-mi": (cdir / "httpbin-rattle-rustc/httpbin-rattle-rustc", cdir / "httpbin-rattle-rustc"),
+    }
+    return ext_bins[variant]
 
 
-def validate_variants(variants):
+def validate_variants(variants, competitors_dir=None):
     if not variants:
         raise SystemExit("error: --variants must specify at least one variant")
     for v in variants:
-        binary, _ = resolve_bin(v)
+        binary, _ = resolve_bin(v, competitors_dir=competitors_dir)
         if not Path(binary).is_file():
             raise SystemExit(f"error: variant '{v}' binary not found: {binary}")
 
@@ -105,8 +119,8 @@ def oha(path_body, duration, rate):
             "max_ms": round(s.get("slowest", 0) * 1000, 3), "errors": errors}
 
 
-def run(variant, path_body, duration, rate):
-    binary, cwd = resolve_bin(variant)
+def run(variant, path_body, duration, rate, competitors_dir=None):
+    binary, cwd = resolve_bin(variant, competitors_dir=competitors_dir)
     env = dict(os.environ, BIND=f"127.0.0.1:{PORT}", **resolve_variant_env(variant))
     trace = None
     if variant.startswith("go"):
@@ -181,6 +195,11 @@ def main():
     ap.add_argument("--size-kb", type=int, default=64)
     ap.add_argument("--variants", nargs="*", default=["httpbin_mh"])
     ap.add_argument(
+        "--competitors-dir",
+        default=None,
+        help="directory containing external competitor ports (defaults to $RATTLE_BENCHMARK_COMPETITORS_DIR or bench/rattle-benchmark)",
+    )
+    ap.add_argument(
         "--allow-unproved",
         action="store_true",
         default=os.environ.get("ALLOW_UNPROVED", "") == "1",
@@ -188,9 +207,10 @@ def main():
     )
     ap.add_argument("--out", default=str(OUT))
     args = ap.parse_args()
-    validate_variants(args.variants)
+    comp_dir = resolve_competitors_dir(args.competitors_dir)
+    validate_variants(args.variants, competitors_dir=comp_dir)
     if "rattle" in args.variants and not args.allow_unproved:
-        candidates = proof_marker_paths()
+        candidates = proof_marker_paths(competitors_dir=comp_dir)
         if not any(p.is_file() for p in candidates):
             raise SystemExit(
                 "error: refusing to benchmark `rattle` variant without verified proof marker "
@@ -222,7 +242,7 @@ def main():
             while os.getloadavg()[0] > 2.5 and time.time() - t0 < 600:
                 time.sleep(5)
             load = round(os.getloadavg()[0], 2)
-            res = run(v, str(payload), args.duration, args.rate)
+            res = run(v, str(payload), args.duration, args.rate, competitors_dir=comp_dir)
             res["round"] = r
             res["load_at_start"] = load
             runs.append(res)

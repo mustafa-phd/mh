@@ -127,6 +127,9 @@ _gate_run_httpbin_workload_once() {
     local perf_csv_out="${4:-}"
     local perf_events="${5:-cycles,instructions,L1-dcache-load-misses,branch-misses,LLC-load-misses}"
     local prof_file="${6:-}"
+    local perf_record_out="${7:-}"
+    local perf_record_lbr="${8:-0}"
+    local perf_bin="${9:-perf}"
 
     (
         local port srv_pid=""
@@ -148,8 +151,14 @@ _gate_run_httpbin_workload_once() {
         }
         trap '_cleanup_httpbin' EXIT INT TERM
 
-        if [ -n "$perf_csv_out" ]; then
-            BIND="127.0.0.1:${port}" WORKERS=1 perf stat -x , -e "$perf_events" -o "$perf_csv_out" -- "$bin_path" >/dev/null 2>&1 &
+        if [ -n "$perf_record_out" ]; then
+            if [ "$perf_record_lbr" = "1" ]; then
+                BIND="127.0.0.1:${port}" WORKERS=1 "$perf_bin" record -e cycles:u -j any,u -o "$perf_record_out" -- "$bin_path" >/dev/null 2>&1 &
+            else
+                BIND="127.0.0.1:${port}" WORKERS=1 "$perf_bin" record -e cycles:u -o "$perf_record_out" -- "$bin_path" >/dev/null 2>&1 &
+            fi
+        elif [ -n "$perf_csv_out" ]; then
+            BIND="127.0.0.1:${port}" WORKERS=1 "$perf_bin" stat -x , -e "$perf_events" -o "$perf_csv_out" -- "$bin_path" >/dev/null 2>&1 &
         elif [ -n "$prof_file" ]; then
             BIND="127.0.0.1:${port}" WORKERS=1 LLVM_PROFILE_FILE="$prof_file" "$bin_path" >/dev/null 2>&1 &
         else
@@ -176,17 +185,47 @@ _gate_run_httpbin_workload_once() {
         fi
 
         python3 -B - "$port" "$iters" "$json_out" <<'PY'
-import json, socket, sys, time
+import json, socket, sys, threading, time
 
 port = int(sys.argv[1])
 iters = int(sys.argv[2])
 out_path = sys.argv[3]
 
+small_json = json.dumps(
+    {"user": "ana", "items": [1, 2, 3], "note": "hola mundo", "nested": {"k": True}},
+    separators=(",", ":"),
+).encode("utf-8")
+
+items_64k = []
+idx = 0
+while len(json.dumps(items_64k, separators=(",", ":"))) < 64 * 1024:
+    items_64k.append({
+        "id": idx,
+        "name": f"item-{idx}",
+        "tags": ["a", "b", "c"],
+        "price": idx * 1.5,
+        "ok": (idx % 2) == 0,
+    })
+    idx += 1
+large_json = json.dumps({"items": items_64k}, separators=(",", ":")).encode("utf-8")
+
+def post_req(body: bytes) -> bytes:
+    return (
+        f"POST /post HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+        f"Connection: keep-alive\r\n\r\n"
+    ).encode("ascii") + body
+
+large_iters = max(16, iters // 8)
 cases = [
-    ("httpbin_mh_get", b"GET /get?bench=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"),
-    ("httpbin_mh_headers", b"GET /headers HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"),
-    ("httpbin_mh_bytes_4k", b"GET /bytes/4096 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"),
-    ("httpbin_mh_gzip", b"GET /gzip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"),
+    ("httpbin_mh_get", b"GET /get?bench=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", iters),
+    ("httpbin_mh_headers", b"GET /headers HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Custom: valor\r\nAccept-Language: en-US\r\nConnection: keep-alive\r\n\r\n", iters),
+    ("httpbin_mh_bytes_4k", b"GET /bytes/4096?seed=42 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", iters),
+    ("httpbin_mh_gzip", b"GET /gzip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", iters),
+    ("httpbin_mh_brotli", b"GET /brotli HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", iters),
+    ("httpbin_mh_zstd", b"GET /zstd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", iters),
+    ("httpbin_mh_post_json", post_req(small_json), iters),
+    ("httpbin_mh_post_json_64k", post_req(large_json), large_iters),
 ]
 
 def recv_response(sock, buf):
@@ -210,25 +249,60 @@ def recv_response(sock, buf):
     return buf[total:]
 
 results = []
-with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+with socket.create_connection(("127.0.0.1", port), timeout=10.0) as sock:
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     buf = bytearray()
-    for key, req in cases:
-        for _ in range(min(16, iters)):
+    for key, req, n_iters in cases:
+        for _ in range(min(16, n_iters)):
             sock.sendall(req)
             buf = recv_response(sock, buf)
         t0 = time.perf_counter_ns()
-        for _ in range(iters):
+        for _ in range(n_iters):
             sock.sendall(req)
             buf = recv_response(sock, buf)
         dt = max(1, time.perf_counter_ns() - t0)
         results.append({
             "key": key,
             "payload_bytes": len(req),
-            "ns_per_iter": round(dt / iters, 3),
-            "requests": iters,
+            "ns_per_iter": round(dt / n_iters, 3),
+            "requests": n_iters,
             "role": "gated",
         })
+
+# Concurrent multi-connection pass so PGO/BOLT profiles exercise epoll multiplexing.
+conc_workers = 4
+conc_per_worker = max(16, iters // 4)
+conc_req = b"GET /get?bench=concurrent HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+conc_errors = []
+
+def conc_worker():
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=10.0) as s:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            b = bytearray()
+            for _ in range(conc_per_worker):
+                s.sendall(conc_req)
+                b = recv_response(s, b)
+    except Exception as exc:
+        conc_errors.append(exc)
+
+t0 = time.perf_counter_ns()
+threads = [threading.Thread(target=conc_worker) for _ in range(conc_workers)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+if conc_errors:
+    raise conc_errors[0]
+conc_total = conc_workers * conc_per_worker
+conc_dt = max(1, time.perf_counter_ns() - t0)
+results.append({
+    "key": "httpbin_mh_concurrent_get",
+    "payload_bytes": len(conc_req),
+    "ns_per_iter": round(conc_dt / conc_total, 3),
+    "requests": conc_total,
+    "role": "gated",
+})
 
 doc = {"binary": "httpbin_mh", "schema_version": 1, "results": results}
 if out_path == "-":
@@ -240,6 +314,26 @@ else:
 PY
         _cleanup_httpbin
     )
+}
+
+# Records a `perf.data` profile of `httpbin_mh` under the full training workload
+# for BOLT optimization. Tries LBR sampling (`-j any,u`) first and falls back to
+# basic cycles sampling (`--no-lbr`), populating `GATE_PERF2BOLT_ARGS`.
+gate_perf_record_httpbin_workload() {
+    local bin_path="$1"
+    local iters="$2"
+    local perf_data_out="$3"
+    local perf_bin="${4:-perf}"
+
+    GATE_PERF2BOLT_ARGS=()
+    rm -f "$perf_data_out"
+    if _gate_run_httpbin_workload_once "$bin_path" "$iters" "/dev/null" "" "" "" "$perf_data_out" "1" "$perf_bin" 2>/dev/null \
+        && [ -s "$perf_data_out" ]; then
+        return 0
+    fi
+    rm -f "$perf_data_out"
+    GATE_PERF2BOLT_ARGS=(--no-lbr)
+    _gate_run_httpbin_workload_once "$bin_path" "$iters" "/dev/null" "" "" "" "$perf_data_out" "0" "$perf_bin"
 }
 
 # Runs a deterministic fixed-iteration HTTP/1.1 keep-alive workload against a
