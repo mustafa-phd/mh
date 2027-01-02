@@ -685,7 +685,10 @@ impl ConnectIpSession {
     /// Validates a tunneled ICMPv4/ICMPv6 error packet against this session's assigned addresses and peer routes.
     #[inline]
     pub fn validate_icmp_error(&self, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> {
-        validate_tunneled_icmp_error(packet, &self.assigned_addresses, &self.peer_routes)
+        let info = parse_icmp_error_packet(packet)?;
+        bail_if!(info.outer.dst != info.invoking.src, IpPacketError::SpoofedInvokingPacket);
+        bail_if!(!self.is_assigned(info.invoking.src) || !self.is_route_permitted(info.invoking.dst, info.invoking.ip_protocol), IpPacketError::SpoofedInvokingPacket);
+        Ok(info)
     }
 }
 pub(crate) fn encode_masque_wire(mut encode: impl FnMut(&mut dyn marbhttp_header_secure::ByteSink) -> Result<usize, H3Error>) -> Result<marbhttp_header_secure::binary_http::StageBuf, H3Error> {

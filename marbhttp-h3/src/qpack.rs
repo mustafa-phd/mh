@@ -404,18 +404,7 @@ impl FastCacheMeta {
         let n = a.len();
         ret_if!(n != b.len(), false);
         if n >= 64 {
-            let (Some(al), Some(bl)) = (a.last_chunk::<64>(), b.last_chunk::<64>()) else { return false };
-            let (ac, _) = a.as_chunks::<64>();
-            let (bc, _) = b.as_chunks::<64>();
-            if let ([a0], [b0]) = (ac, bc) {
-                return (a0 == b0) & (al == bl);
-            }
-            if n <= 192
-                && let ([a0, a1, ..], [b0, b1, ..]) = (ac, bc)
-            {
-                return (a0 == b0) & (a1 == b1) & (al == bl);
-            }
-            return Self::eq_wire_gt256(a, b);
+            return a == b;
         }
         if let (Some(a32), Some(b32), Some(al), Some(bl)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) {
             return (a32 == b32) & (al == bl);
