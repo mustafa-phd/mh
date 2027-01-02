@@ -54,7 +54,7 @@ from Rattle.header_contracts.crate.given use
     header_field_value_trim_and_validate_loop-given,
     header_token_list_strict_split_loop-given
 from Rattle.header_contracts.specs use scan_path_end_go, scan_path_end_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌+◌, ◌*◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, false, None
 from native.List use get_elem?
 from Rattle.header_contracts.crate.given use
     w12e_hdr_index_overflow_slot_audit_exec-given,

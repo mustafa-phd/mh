@@ -1,5 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, ◌≤◌
 
 abbrev pub apply_window_updates_spec : ℕ → List ℕ → Option ℕ
 apply_window_updates_spec cur [] = Some cur
@@ -660,3 +660,21 @@ w125f_h2_dp_spec written cap = leb 10 written && leb written cap
 
 abbrev pub w125f_h2_pu_spec : ℕ → ℕ → Bool
 w125f_h2_pu_spec written cap = leb 13 written && leb written cap
+-- Wave 126-F authentic HTTP/2 protocol kernel specs
+abbrev pub w126_h2_inbound_batch_spec : ℕ → ℕ → Type 0
+w126_h2_inbound_batch_spec n max_frames = (max_frames ≤ 1024) × (n ≤ 65536)
+
+abbrev pub w126_h2_goaway_gate_spec : ℕ → ℕ → Type 0
+w126_h2_goaway_gate_spec n prev_last = (prev_last ≤ 2147483647) × (n ≤ 65536)
+
+abbrev pub w126_h2_wt_capsule_spec : ℕ → ℕ → Type 0
+w126_h2_wt_capsule_spec n max_caps = (max_caps ≤ 256) × (n ≤ 65536)
+
+abbrev pub w126_h2_recv_win_inc_spec : ℕ → ℕ → Type 0
+w126_h2_recv_win_inc_spec n cur_win = (cur_win ≤ 2147483647) × (n ≤ 65536)
+
+abbrev pub w126_h2_priority_upd_spec : ℕ → ℕ → Type 0
+w126_h2_priority_upd_spec urg out_len = (urg ≤ 7) × (16 ≤ out_len)
+
+abbrev pub w126_h2_sched_batch_spec : ℕ → ℕ → Type 0
+w126_h2_sched_batch_spec n out_len = (n ≤ 65536) × (out_len ≤ 1024)

@@ -139,13 +139,8 @@ pub fn validate_boundary_slice(boundary: &[u8]) -> bool
     ensures exact { result ≡ specs.is_valid_boundary_spec boundary.now }
     ensures empty_rejected { length boundary.now ≡ 0 → result ≡ false }
     ensures long_rejected { length boundary.now > 70 → result ≡ false }
-    ensures no_trailing_space {
-        result ≡ true → item_at boundary.now (length boundary.now - 1) ≢ Some 32
-    }
-    ensures bchars_only {
-        result ≡ true → (j : ℕ) → j < length boundary.now
-        → (b : ℕ) → item_at boundary.now j ≡ Some b → specs.is_bchar_spec b ≡ true
-    }
+    ensures no_trailing_space { result ≡ true → item_at boundary.now (length boundary.now - 1) ≢ Some 32 }
+    ensures bchars_only { result ≡ true → (j : ℕ) → j < length boundary.now → (b : ℕ) → item_at boundary.now j ≡ Some b → specs.is_bchar_spec b ≡ true }
 {
     let n = boundary.len();
     if n == 0 || n > 70 {
@@ -170,10 +165,7 @@ pub fn validate_boundary_slice(boundary: &[u8]) -> bool
 pub fn match_boundary_at(buf: &[u8], pos: usize, boundary: &[u8]) -> bool
     requires { pos ≤ length buf.now }
     ensures { length buf.now - pos < length boundary.now → result ≡ false }
-    ensures match_exact {
-        result ≡ true → (j : ℕ) → j < length boundary.now
-        → item_at buf.now (pos + j) ≡ item_at boundary.now j
-    }
+    ensures match_exact { result ≡ true → (j : ℕ) → j < length boundary.now → item_at buf.now (pos + j) ≡ item_at boundary.now j }
 {
     let blen = boundary.len();
     if buf.len() - pos < blen {
@@ -316,10 +308,7 @@ pub fn find_multipart_part_headers_end(
     max_header_bytes: usize,
 ) -> Option<usize>
     requires { start ≤ length buf.now }
-    ensures {
-        (end : ℕ) → result ≡ Some end
-        → (start + 4 ≤ end) × (end ≤ length buf.now) × (end - start ≤ max_header_bytes)
-    }
+    ensures { (end : ℕ) → result ≡ Some end → (start + 4 ≤ end) × (end ≤ length buf.now) × (end - start ≤ max_header_bytes) }
 {
     let n = buf.len();
     let rem = n - start;
@@ -410,10 +399,7 @@ pub fn multipart_form_part_wire_len(
     requires { boundary_len ≤ 70 }
     ensures { header_len > 65536 → result ≡ None }
     ensures { body_len > 1073741824 → result ≡ None }
-    ensures {
-        (w : ℕ) → result ≡ Some w
-        → w ≡ boundary_len + header_len + body_len + 10
-    }
+    ensures { (w : ℕ) → result ≡ Some w → w ≡ boundary_len + header_len + body_len + 10 }
 {
     if header_len > 65536 || body_len > 1073741824 {
         return None;
@@ -552,10 +538,7 @@ pub fn parse_multipart_header_line_bounds(
     start: usize,
 ) -> Option<(usize, usize, usize)>
     requires { start ≤ length buf.now }
-    ensures {
-        (cp le next : ℕ) → result ≡ Some (cp, le, next)
-        → (start < cp) × (cp < le) × (le + 2 ≡ next) × (next ≤ length buf.now)
-    }
+    ensures { (cp le next : ℕ) → result ≡ Some (cp, le, next) → (start < cp) × (cp < le) × (le + 2 ≡ next) × (next ≤ length buf.now) }
 {
     let n = buf.len();
     let mut i = start;
@@ -701,10 +684,7 @@ pub fn validate_rfc8187_lang_tag_slice(buf: &[u8]) -> bool
 /// matching `marbhttp-header-secure/src/content_disposition.rs::ExtValue`.
 #[total]
 pub fn parse_rfc8187_ext_delimiters(buf: &[u8]) -> Option<(usize, usize)>
-    ensures {
-        (q1 q2 : ℕ) → result ≡ Some (q1, q2)
-        → (1 ≤ q1) × (q1 < q2) × (q2 < length buf.now)
-    }
+    ensures { (q1 q2 : ℕ) → result ≡ Some (q1, q2) → (1 ≤ q1) × (q1 < q2) × (q2 < length buf.now) }
 {
     let n = buf.len();
     let mut i: usize = 0;
@@ -872,11 +852,7 @@ pub fn multipart_header_bytes_budget_step(
 ) -> Option<(usize, usize)>
     requires { part_bytes ≤ max_per_part }
     requires { total_bytes ≤ max_total }
-    ensures {
-        (np nt : ℕ) → result ≡ Some (np, nt)
-        → (np ≡ part_bytes + line_len) × (np ≤ max_per_part)
-        × (nt ≡ total_bytes + line_len) × (nt ≤ max_total)
-    }
+    ensures { (np nt : ℕ) → result ≡ Some (np, nt) → (np ≡ part_bytes + line_len) × (np ≤ max_per_part) × (nt ≡ total_bytes + line_len) × (nt ≤ max_total) }
 {
     if line_len > max_per_part - part_bytes || line_len > max_total - total_bytes {
         None
@@ -1508,41 +1484,31 @@ pub fn multipart_bchar_boundary_strict_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+        let start = pos;
+        let mut last_byte: u8 = 0;
+        'mp_bchar: while pos < n && buf[pos] != b'\n' {
+            let b = buf[pos];
+            let is_alnum = (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z');
+            let is_punct = b == b'\'' || b == b'(' || b == b')' || b == b'+' || b == b'_'
+                || b == b',' || b == b'-' || b == b'.' || b == b'/' || b == b':' || b == b'=' || b == b'?' || b == b' ';
+            if !is_alnum && !is_punct {
                 return None;
             }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 10u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 70 {
-                return None;
-            }
-            scan_i += 1;
+            last_byte = b;
+            pos += 1;
         }
-        if quoted {
+        let blen = pos - start;
+        if blen == 0 || blen > 70 || last_byte == b' ' {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        if pos < n && buf[pos] == b'\n' {
+            pos += 1;
+        }
+        if blen > max_total_bytes - total_payload {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += blen;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -1573,41 +1539,31 @@ pub fn multipart_boundary_needs_quotes_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+        let start = pos;
+        let mut needs_q: usize = 0;
+        'mp_nq: while pos < n && buf[pos] != b';' {
+            let b = buf[pos];
+            if b < 0x20 || b >= 0x7F {
                 return None;
             }
-            if b == b'"' {
-                quoted = !quoted;
+            if b == b' ' || b == b'/' || b == b':' || b == b'=' || b == b'?' || b == b'(' || b == b')' {
+                needs_q = 2;
             }
-            if !quoted && b == 59u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 70 {
-                return None;
-            }
-            scan_i += 1;
+            pos += 1;
         }
-        if quoted {
+        let blen = pos - start;
+        if blen == 0 || blen > 70 {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        let wire_len = blen + needs_q;
+        if pos < n && buf[pos] == b';' {
+            pos += 1;
+        }
+        if wire_len > max_total_bytes - total_payload {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += wire_len;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -1792,7 +1748,7 @@ pub fn content_disposition_params_fsm_loop(
     buf: &[u8],
     max_params: usize,
 ) -> Option<(usize, usize, bool)>
-    ensures { (tlen pcnt has_ext : ℕ × ℕ × Bool) → result ≡ Some (tlen, pcnt, has_ext) → (specs.disp_type_len_valid_spec tlen ≡ true) × (specs.disp_param_count_valid_spec pcnt max_params ≡ true) }
+    ensures { (tlen : ℕ) → (pcnt : ℕ) → (has_ext : Bool) → result ≡ Some (tlen, pcnt, has_ext) → (specs.disp_type_len_valid_spec tlen ≡ true) × (specs.disp_param_count_valid_spec pcnt max_params ≡ true) }
 {
     let n = buf.len();
     let mut ws0: usize = 0;
@@ -1984,8 +1940,8 @@ pub fn rfc8187_ext_value_decode_validate_loop(buf: &[u8]) -> Option<(usize, usiz
 /// guard (`marbhttp-header-secure/src/content_disposition.rs`).
 #[total]
 pub fn content_disposition_filename_sanitize_loop(buf: &[u8], max_len: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 4096 ∧ max_len ≤ 255 }
-    ensures { match result { Some((safe_len, dots)) ⇒ safe_len ≤ max_len ∧ dots ≤ safe_len, None ⇒ true } }
+    requires { (length buf.now ≤ 4096) × (max_len ≤ 255) }
+    ensures { (safe_len : ℕ) → (dots : ℕ) → result ≡ Some (safe_len, dots) → (safe_len ≤ max_len) × (dots ≤ safe_len) }
 {
     let n = buf.len();
     if n == 0 || n > max_len { return None; }
@@ -2013,8 +1969,8 @@ pub fn content_disposition_filename_sanitize_loop(buf: &[u8], max_len: usize) ->
 /// (`marbhttp-body/src/multipart.rs`).
 #[total]
 pub fn multipart_streaming_part_headers_and_body_loop(buf: &[u8], boundary: &[u8], max_parts: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 65536 ∧ 1 ≤ length boundary.now ∧ length boundary.now ≤ 70 ∧ max_parts ≤ 64 }
-    ensures { match result { Some((parts, body_bytes)) ⇒ parts ≤ max_parts ∧ body_bytes ≤ buf.len(), None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (1 ≤ length boundary.now) × (length boundary.now ≤ 70) × (max_parts ≤ 64) }
+    ensures { (parts : ℕ) → (body_bytes : ℕ) → result ≡ Some (parts, body_bytes) → (parts ≤ max_parts) × (body_bytes ≤ length buf.now) }
 {
     let n = buf.len();
     let bl = boundary.len();
@@ -2550,7 +2506,7 @@ pub fn mp_nested_boundary_stack_depth_fsm_loop(
 /// `marbhttp-body/src/multipart.rs::DecState`).
 #[total]
 pub fn mp_rfc7578_streaming_part_header_and_field_rule_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_parts: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_parts && 64 ≤ max_bytes }
+    requires { (length ops.now ≡ length arg_a.now) × (length ops.now ≡ length arg_b.now) × (1 ≤ max_parts) × (64 ≤ max_bytes) }
     ensures { (pt : ℕ) → (tb : ℕ) → (fl : ℕ) → result ≡ Some (pt, tb, fl) → specs.mp_parts_within_limit_spec pt max_parts ≡ true }
     ensures { (pt : ℕ) → (tb : ℕ) → (fl : ℕ) → result ≡ Some (pt, tb, fl) → specs.mp_encoded_bytes_within_cap_spec tb max_bytes ≡ true }
 {
@@ -2635,7 +2591,7 @@ pub fn mp_rfc7578_streaming_part_header_and_field_rule_fsm_loop(ops: &[u8], arg_
 /// `marbhttp-body-secure/src/multipart.rs::SecureMultipartEncodePolicy`).
 #[total]
 pub fn mp_secure_encoder_boundary_escape_and_size_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_parts: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_parts && 64 ≤ max_bytes }
+    requires { (length ops.now ≡ length arg_a.now) × (length ops.now ≡ length arg_b.now) × (1 ≤ max_parts) × (64 ≤ max_bytes) }
     ensures { (pt : ℕ) → (wb : ℕ) → (esc : ℕ) → result ≡ Some (pt, wb, esc) → specs.mp_parts_within_limit_spec pt max_parts ≡ true }
     ensures { (pt : ℕ) → (wb : ℕ) → (esc : ℕ) → result ≡ Some (pt, wb, esc) → specs.mp_encoded_bytes_within_cap_spec wb max_bytes ≡ true }
 {
@@ -2700,7 +2656,7 @@ pub fn mp_secure_encoder_boundary_escape_and_size_fsm_loop(ops: &[u8], arg_a: &[
 /// `marbhttp-body/src/multipart.rs::FieldRule`).
 #[total]
 pub fn mp_form_urlencoded_pair_stream_and_hex_fsm_loop(buf: &[u8], max_pairs: usize, max_decoded: usize) -> Option<(usize, usize, usize)>
-    requires { 1 ≤ max_pairs && 16 ≤ max_decoded }
+    requires { (1 ≤ max_pairs) × (16 ≤ max_decoded) }
     ensures { (pr : ℕ) → (dec : ℕ) → (pct : ℕ) → result ≡ Some (pr, dec, pct) → specs.mp_parts_within_limit_spec pr max_pairs ≡ true }
     ensures { (pr : ℕ) → (dec : ℕ) → (pct : ℕ) → result ≡ Some (pr, dec, pct) → specs.mp_encoded_bytes_within_cap_spec dec max_decoded ≡ true }
 {
@@ -4146,8 +4102,8 @@ pub fn mp_f8_form_iter_bounded_utf8_check_fsm_loop(ops: &[u8], sizes: &[usize], 
 /// (`marbhttp-body/src/multipart.rs::validate_boundary`).
 #[total]
 pub fn mp_rfc2046_boundary_strict_check_kernel(boundary: &[u8]) -> Option<usize>
-    requires { specs.mp_bchk_in_spec (length boundary) ≡ true }
-    ensures { (blen : usize) → result ≡ Some blen → specs.mp_bchk_res_spec blen ≡ true }
+    requires { specs.mp_bchk_in_spec (length boundary.now) ≡ true }
+    ensures { (blen : ℕ) → result ≡ Some blen → specs.mp_bchk_res_spec blen ≡ true }
 {
     let n = boundary.len();
     if n == 0 || n > 70 {
@@ -4178,7 +4134,7 @@ pub fn mp_rfc2046_boundary_strict_check_kernel(boundary: &[u8]) -> Option<usize>
 #[total]
 pub fn mp_preamble_first_delimiter_scan_kernel(buf: &[u8], boundary: &[u8], max_preamble: usize) -> Option<usize>
     requires { specs.mp_pre_cap_spec max_preamble ≡ true }
-    ensures { (pos : usize) → result ≡ Some pos → specs.mp_pre_res_spec pos (length buf) ≡ true }
+    ensures { (pos : ℕ) → result ≡ Some pos → specs.mp_pre_res_spec pos (length buf.now) ≡ true }
 {
     let n = buf.len();
     let blen = boundary.len();
@@ -4214,7 +4170,7 @@ pub fn mp_preamble_first_delimiter_scan_kernel(buf: &[u8], boundary: &[u8], max_
 #[total]
 pub fn mp_closing_delimiter_epilogue_kernel(buf: &[u8], boundary: &[u8], max_epilogue: usize) -> Option<(usize, usize)>
     requires { specs.mp_epi_cap_spec max_epilogue ≡ true }
-    ensures { (end : usize) → (epi : usize) → result ≡ Some (end, epi) → specs.mp_epi_res_spec end (length buf) epi max_epilogue ≡ true }
+    ensures { (end : ℕ) → (epi : ℕ) → result ≡ Some (end, epi) → specs.mp_epi_res_spec end (length buf.now) epi max_epilogue ≡ true }
 {
     let n = buf.len();
     let blen = boundary.len();
@@ -4254,7 +4210,7 @@ pub fn mp_closing_delimiter_epilogue_kernel(buf: &[u8], boundary: &[u8], max_epi
 #[total]
 pub fn mp_part_headers_strict_scan_kernel(buf: &[u8], max_headers: usize, max_name: usize) -> Option<(usize, usize)>
     requires { specs.mp_phdr_cap_spec max_headers ≡ true }
-    ensures { (end : usize) → (cnt : usize) → result ≡ Some (end, cnt) → specs.mp_phdr_res_spec end (length buf) cnt max_headers ≡ true }
+    ensures { (end : ℕ) → (cnt : ℕ) → result ≡ Some (end, cnt) → specs.mp_phdr_res_spec end (length buf.now) cnt max_headers ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -4306,8 +4262,8 @@ pub fn mp_part_headers_strict_scan_kernel(buf: &[u8], max_headers: usize, max_na
 /// (`marbhttp-body-secure/src/multipart.rs::SecureMultipartConfig`).
 #[total]
 pub fn mp_strict_no_underscore_name_kernel(name: &[u8], forbid_underscore: bool) -> Option<usize>
-    requires { specs.mp_nous_in_spec (length name) ≡ true }
-    ensures { (l : usize) → result ≡ Some l → specs.mp_nous_res_spec l (length name) ≡ true }
+    requires { specs.mp_nous_in_spec (length name.now) ≡ true }
+    ensures { (l : ℕ) → result ≡ Some l → specs.mp_nous_res_spec l (length name.now) ≡ true }
 {
     let n = name.len();
     if n == 0 || n > 256 {
@@ -4336,7 +4292,7 @@ pub fn mp_strict_no_underscore_name_kernel(name: &[u8], forbid_underscore: bool)
 #[total]
 pub fn mp_content_disposition_params_kernel(hdr: &[u8], max_params: usize) -> Option<(usize, u8)>
     requires { specs.mp_cd_cap_spec max_params ≡ true }
-    ensures { (cnt : usize) → (flags : u8) → result ≡ Some (cnt, flags) → specs.mp_cd_res_spec cnt max_params ≡ true }
+    ensures { (cnt : ℕ) → (flags : ℕ) → result ≡ Some (cnt, flags) → specs.mp_cd_res_spec cnt max_params ≡ true }
 {
     let n = hdr.len();
     let mut pos: usize = 0;
@@ -4407,8 +4363,8 @@ pub fn mp_content_disposition_params_kernel(hdr: &[u8], max_params: usize) -> Op
 /// (`marbhttp-header-secure/src/content_disposition.rs::ExtValue`).
 #[total]
 pub fn mp_rfc5987_ext_value_validate_kernel(val: &[u8]) -> Option<(usize, usize)>
-    requires { specs.mp_ext_in_spec (length val) ≡ true }
-    ensures { (cs : usize) → (body : usize) → result ≡ Some (cs, body) → specs.mp_ext_res_spec cs body (length val) ≡ true }
+    requires { specs.mp_ext_in_spec (length val.now) ≡ true }
+    ensures { (cs : ℕ) → (body : ℕ) → result ≡ Some (cs, body) → specs.mp_ext_res_spec cs body (length val.now) ≡ true }
 {
     let n = val.len();
     let mut pos: usize = 0;
@@ -4460,8 +4416,8 @@ pub fn mp_field_rule_allowlist_gate_kernel(
     allowed_mask: u64,
     max_per_field: u64,
 ) -> Option<(u64, usize)>
-    requires { specs.mp_frule_in_spec (length field_ids) (length field_sizes) ≡ true }
-    ensures { (tot : u64) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.mp_frule_res_spec cnt (length field_ids) ≡ true }
+    requires { specs.mp_frule_in_spec (length field_ids.now) (length field_sizes.now) ≡ true }
+    ensures { (tot : ℕ) → (cnt : ℕ) → result ≡ Some (tot, cnt) → specs.mp_frule_res_spec cnt (length field_ids.now) ≡ true }
 {
     let n = field_ids.len();
     if n != field_sizes.len() {
@@ -4488,8 +4444,8 @@ pub fn mp_field_rule_allowlist_gate_kernel(
 /// (`marbhttp-body-secure/src/multipart.rs::SecureMultipartDecoder`).
 #[total]
 pub fn mp_filename_traversal_guard_kernel(fname: &[u8]) -> Option<usize>
-    requires { specs.mp_fn_in_spec (length fname) ≡ true }
-    ensures { (l : usize) → result ≡ Some l → specs.mp_fn_res_spec l (length fname) ≡ true }
+    requires { specs.mp_fn_in_spec (length fname.now) ≡ true }
+    ensures { (l : ℕ) → result ≡ Some l → specs.mp_fn_res_spec l (length fname.now) ≡ true }
 {
     let n = fname.len();
     if n == 0 || n > 255 {
@@ -4523,7 +4479,7 @@ pub fn mp_filename_traversal_guard_kernel(fname: &[u8]) -> Option<usize>
 #[total]
 pub fn mp_parts_cumulative_budget_kernel(part_lens: &[u64], max_parts: usize, max_part: u64, max_total: u64) -> Option<(u64, usize)>
     requires { specs.mp_bud_cap_spec max_parts ≡ true }
-    ensures { (tot : u64) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.mp_bud_res_spec tot max_total cnt max_parts ≡ true }
+    ensures { (tot : ℕ) → (cnt : ℕ) → result ≡ Some (tot, cnt) → specs.mp_bud_res_spec tot max_total cnt max_parts ≡ true }
 {
     let n = part_lens.len();
     if n > max_parts {
@@ -4546,8 +4502,8 @@ pub fn mp_parts_cumulative_budget_kernel(part_lens: &[u64], max_parts: usize, ma
 /// (`marbhttp-body/src/multipart.rs::MAX_BOUNDARY_LEN`).
 #[total]
 pub fn mp_content_type_boundary_extract_kernel(ct: &[u8]) -> Option<(usize, usize)>
-    requires { specs.mp_ct_in_spec (length ct) ≡ true }
-    ensures { (s : usize) → (l : usize) → result ≡ Some (s, l) → specs.mp_ct_res_spec s l (length ct) ≡ true }
+    requires { specs.mp_ct_in_spec (length ct.now) ≡ true }
+    ensures { (s : ℕ) → (l : ℕ) → result ≡ Some (s, l) → specs.mp_ct_res_spec s l (length ct.now) ≡ true }
 {
     let n = ct.len();
     let mut pos: usize = 0;
@@ -4601,7 +4557,7 @@ pub fn mp_content_type_boundary_extract_kernel(ct: &[u8]) -> Option<(usize, usiz
 #[total]
 pub fn form_urlencoded_pair_count_kernel(body: &[u8], max_fields: usize, max_key: usize) -> Option<(usize, usize)>
     requires { specs.fm_cnt_cap_spec max_fields ≡ true }
-    ensures { (f : usize) → (p : usize) → result ≡ Some (f, p) → specs.fm_cnt_res_spec f max_fields p (length body) ≡ true }
+    ensures { (f : ℕ) → (p : ℕ) → result ≡ Some (f, p) → specs.fm_cnt_res_spec f max_fields p (length body.now) ≡ true }
 {
     let n = body.len();
     if n == 0 {
@@ -4639,8 +4595,8 @@ pub fn form_urlencoded_pair_count_kernel(body: &[u8], max_fields: usize, max_key
 /// (`marbhttp-body/src/form.rs::FormPolicy`).
 #[total]
 pub fn form_percent_encoding_syntax_kernel(src: &[u8]) -> Option<(usize, usize)>
-    requires { specs.fm_pct_in_spec (length src) ≡ true }
-    ensures { (dec : usize) → (esc : usize) → result ≡ Some (dec, esc) → specs.fm_pct_res_spec dec (length src) ≡ true }
+    requires { specs.fm_pct_in_spec (length src.now) ≡ true }
+    ensures { (dec : ℕ) → (esc : ℕ) → result ≡ Some (dec, esc) → specs.fm_pct_res_spec dec (length src.now) ≡ true }
 {
     let n = src.len();
     let mut pos: usize = 0;
@@ -4676,8 +4632,8 @@ pub fn form_percent_encoding_syntax_kernel(src: &[u8]) -> Option<(usize, usize)>
 /// (`marbhttp-body-secure/src/form.rs::SecureFormConfig`).
 #[total]
 pub fn form_secure_limits_and_dups_kernel(key_hashes: &[u32], val_lens: &[u32], max_total: u64) -> Option<(u64, usize)>
-    requires { specs.fm_sec_in_spec (length key_hashes) (length val_lens) ≡ true }
-    ensures { (tot : u64) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.fm_sec_res_spec tot max_total cnt (length key_hashes) ≡ true }
+    requires { specs.fm_sec_in_spec (length key_hashes.now) (length val_lens.now) ≡ true }
+    ensures { (tot : ℕ) → (cnt : ℕ) → result ≡ Some (tot, cnt) → specs.fm_sec_res_spec tot max_total cnt (length key_hashes.now) ≡ true }
 {
     let n = key_hashes.len();
     if n != val_lens.len() {
@@ -4709,7 +4665,7 @@ pub fn form_secure_limits_and_dups_kernel(key_hashes: &[u32], val_lens: &[u32], 
 #[total]
 pub fn form_encode_len_estimate_kernel(src: &[u8], max_out: usize) -> Option<usize>
     requires { specs.fm_elen_cap_spec max_out ≡ true }
-    ensures { (el : usize) → result ≡ Some el → specs.fm_elen_res_spec el max_out ≡ true }
+    ensures { (el : ℕ) → result ≡ Some el → specs.fm_elen_res_spec el max_out ≡ true }
 {
     let n = src.len();
     let mut i: usize = 0;
@@ -4735,7 +4691,7 @@ pub fn form_encode_len_estimate_kernel(src: &[u8], max_out: usize) -> Option<usi
 #[total]
 pub fn mp_stream_chunk_tail_carry_kernel(chunk_lens: &[usize], boundary_len: usize, max_total: usize) -> Option<(usize, usize)>
     requires { specs.mp_carry_cap_spec max_total ≡ true }
-    ensures { (emitted : usize) → (carry : usize) → result ≡ Some (emitted, carry) → specs.mp_carry_res_spec emitted max_total ≡ true }
+    ensures { (emitted : ℕ) → (carry : ℕ) → result ≡ Some (emitted, carry) → specs.mp_carry_res_spec emitted max_total ≡ true }
 {
     if boundary_len == 0 || boundary_len > 70 {
         return None;
@@ -4766,8 +4722,8 @@ pub fn mp_stream_chunk_tail_carry_kernel(chunk_lens: &[usize], boundary_len: usi
 /// (`marbhttp-body-secure/src/multipart.rs::SecureMultipartDecoder`).
 #[total]
 pub fn mp_content_transfer_encoding_gate_kernel(cte: &[u8]) -> Option<u8>
-    requires { specs.mp_cte_in_spec (length cte) ≡ true }
-    ensures { (k : u8) → result ≡ Some k → specs.mp_cte_res_spec k ≡ true }
+    requires { specs.mp_cte_in_spec (length cte.now) ≡ true }
+    ensures { (k : ℕ) → result ≡ Some k → specs.mp_cte_res_spec k ≡ true }
 {
     let n = cte.len();
     let mut start: usize = 0;
@@ -4795,8 +4751,8 @@ pub fn mp_content_transfer_encoding_gate_kernel(cte: &[u8]) -> Option<u8>
 /// (`marbhttp-body-secure/src/multipart.rs::SecureMultipartEncoder`).
 #[total]
 pub fn mp_random_boundary_entropy_check_kernel(rand_bytes: &[u8]) -> Option<(usize, usize)>
-    requires { specs.mp_ent_in_spec (length rand_bytes) ≡ true }
-    ensures { (len : usize) → (uniq : usize) → result ≡ Some (len, uniq) → specs.mp_ent_res_spec len uniq ≡ true }
+    requires { specs.mp_ent_in_spec (length rand_bytes.now) ≡ true }
+    ensures { (len : ℕ) → (uniq : ℕ) → result ≡ Some (len, uniq) → specs.mp_ent_res_spec len uniq ≡ true }
 {
     let n = rand_bytes.len();
     if n < 16 || n > 64 {
@@ -4823,7 +4779,7 @@ pub fn mp_random_boundary_entropy_check_kernel(rand_bytes: &[u8]) -> Option<(usi
 #[total]
 pub fn mp_nested_boundary_depth_guard_kernel(ops: &[u8], max_depth: usize) -> Option<(usize, usize)>
     requires { specs.mp_dep_cap_spec max_depth ≡ true }
-    ensures { (cur : usize) → (pk : usize) → result ≡ Some (cur, pk) → specs.mp_dep_res_spec cur max_depth pk ≡ true }
+    ensures { (cur : ℕ) → (pk : ℕ) → result ≡ Some (cur, pk) → specs.mp_dep_res_spec cur max_depth pk ≡ true }
 {
     let n = ops.len();
     let mut i: usize = 0;
@@ -4856,8 +4812,8 @@ pub fn mp_nested_boundary_depth_guard_kernel(ops: &[u8], max_depth: usize) -> Op
 /// (`marbhttp-body/src/multipart.rs::FieldRule`).
 #[total]
 pub fn mp_charset_control_field_detect_kernel(names: &[u8]) -> Option<(usize, bool)>
-    requires { specs.mp_csf_in_spec (length names) ≡ true }
-    ensures { (cnt : usize) → (saw : bool) → result ≡ Some (cnt, saw) → specs.mp_csf_res_spec cnt (length names) ≡ true }
+    requires { specs.mp_csf_in_spec (length names.now) ≡ true }
+    ensures { (cnt : ℕ) → (saw : Bool) → result ≡ Some (cnt, saw) → specs.mp_csf_res_spec cnt (length names.now) ≡ true }
 {
     let n = names.len();
     let mut pos: usize = 0;
@@ -4890,7 +4846,7 @@ pub fn mp_charset_control_field_detect_kernel(names: &[u8]) -> Option<(usize, bo
 #[total]
 pub fn form_streaming_pair_boundary_kernel(chunks: &[u8], max_pair_bytes: usize) -> Option<(usize, usize)>
     requires { specs.fm_str_cap_spec max_pair_bytes ≡ true }
-    ensures { (pairs : usize) → (rem : usize) → result ≡ Some (pairs, rem) → specs.fm_str_res_spec rem max_pair_bytes ≡ true }
+    ensures { (pairs : ℕ) → (rem : ℕ) → result ≡ Some (pairs, rem) → specs.fm_str_res_spec rem max_pair_bytes ≡ true }
 {
     let n = chunks.len();
     let mut i: usize = 0;
@@ -4916,7 +4872,7 @@ pub fn form_streaming_pair_boundary_kernel(chunks: &[u8], max_pair_bytes: usize)
 #[total]
 pub fn form_secure_encode_budget_kernel(key_lens: &[u16], val_lens: &[u16], max_body: usize) -> Option<usize>
     requires { specs.fm_ebud_cap_spec max_body ≡ true }
-    ensures { (tot : usize) → result ≡ Some tot → specs.fm_ebud_res_spec tot max_body ≡ true }
+    ensures { (tot : ℕ) → result ≡ Some tot → specs.fm_ebud_res_spec tot max_body ≡ true }
 {
     let n = key_lens.len();
     if n != val_lens.len() {
@@ -4942,8 +4898,8 @@ pub fn form_secure_encode_budget_kernel(key_lens: &[u16], val_lens: &[u16], max_
 /// (`marbhttp-body-secure/src/multipart.rs::SecureMultipartEncoder`).
 #[total]
 pub fn mp_payload_boundary_collision_scan_kernel(payload: &[u8], boundary: &[u8]) -> Option<usize>
-    requires { specs.mp_col_in_spec (length payload) ≡ true }
-    ensures { (checked : usize) → result ≡ Some checked → specs.mp_col_res_spec checked (length payload) ≡ true }
+    requires { specs.mp_col_in_spec (length payload.now) ≡ true }
+    ensures { (checked : ℕ) → result ≡ Some checked → specs.mp_col_res_spec checked (length payload.now) ≡ true }
 {
     let n = payload.len();
     let blen = boundary.len();
@@ -4975,8 +4931,8 @@ pub fn mp_payload_boundary_collision_scan_kernel(payload: &[u8], boundary: &[u8]
 /// (`marbhttp-body/src/multipart.rs::validate_boundary`).
 #[total]
 pub fn mp_part_body_crlf_boundary_find_kernel(buf: &[u8], boundary: &[u8]) -> Option<usize>
-    requires { specs.mp_bcrlf_in_spec (length buf) ≡ true }
-    ensures { (body_end : usize) → result ≡ Some body_end → specs.mp_bcrlf_res_spec body_end (length buf) ≡ true }
+    requires { specs.mp_bcrlf_in_spec (length buf.now) ≡ true }
+    ensures { (body_end : ℕ) → result ≡ Some body_end → specs.mp_bcrlf_res_spec body_end (length buf.now) ≡ true }
 {
     let n = buf.len();
     let blen = boundary.len();
@@ -5008,8 +4964,8 @@ pub fn mp_part_body_crlf_boundary_find_kernel(buf: &[u8], boundary: &[u8]) -> Op
 /// (`marbhttp-header-secure/src/content_disposition.rs::DispositionType`).
 #[total]
 pub fn mp_disposition_type_classify_kernel(val: &[u8]) -> Option<u8>
-    requires { specs.mp_dt_in_spec (length val) ≡ true }
-    ensures { (k : u8) → result ≡ Some k → specs.mp_dt_res_spec k ≡ true }
+    requires { specs.mp_dt_in_spec (length val.now) ≡ true }
+    ensures { (k : ℕ) → result ≡ Some k → specs.mp_dt_res_spec k ≡ true }
 {
     let n = val.len();
     let mut start: usize = 0;
@@ -5037,8 +4993,8 @@ pub fn mp_disposition_type_classify_kernel(val: &[u8]) -> Option<u8>
 /// (`marbhttp-body/src/multipart.rs::MultipartFieldRules`).
 #[total]
 pub fn mp_field_duplicate_name_gate_kernel(hashes: &[u32], allow_multi_mask: u64) -> Option<usize>
-    requires { specs.mp_fdup_in_spec (length hashes) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.mp_fdup_res_spec cnt (length hashes) ≡ true }
+    requires { specs.mp_fdup_in_spec (length hashes.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.mp_fdup_res_spec cnt (length hashes.now) ≡ true }
 {
     let n = hashes.len();
     let mut i: usize = 0;
@@ -5063,8 +5019,8 @@ pub fn mp_field_duplicate_name_gate_kernel(hashes: &[u32], allow_multi_mask: u64
 /// (`marbhttp-body/src/form.rs::FormIter`).
 #[total]
 pub fn form_utf8_field_validate_kernel(buf: &[u8]) -> Option<usize>
-    requires { specs.fm_u8_in_spec (length buf) ≡ true }
-    ensures { (chars : usize) → result ≡ Some chars → specs.fm_u8_res_spec chars (length buf) ≡ true }
+    requires { specs.fm_u8_in_spec (length buf.now) ≡ true }
+    ensures { (chars : ℕ) → result ≡ Some chars → specs.fm_u8_res_spec chars (length buf.now) ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -5104,8 +5060,8 @@ pub fn form_utf8_field_validate_kernel(buf: &[u8]) -> Option<usize>
 /// (`marbhttp-body/src/multipart.rs::validate_boundary`).
 #[total]
 pub fn mp_boundary_line_lws_trim_kernel(line: &[u8]) -> Option<usize>
-    requires { specs.mp_lws_in_spec (length line) ≡ true }
-    ensures { (end : usize) → result ≡ Some end → specs.mp_lws_res_spec end (length line) ≡ true }
+    requires { specs.mp_lws_in_spec (length line.now) ≡ true }
+    ensures { (end : ℕ) → result ≡ Some end → specs.mp_lws_res_spec end (length line.now) ≡ true }
 {
     let n = line.len();
     let mut pos: usize = 0;
@@ -5123,7 +5079,7 @@ pub fn mp_boundary_line_lws_trim_kernel(line: &[u8]) -> Option<usize>
 #[total]
 pub fn mp_header_line_length_cap_kernel(block: &[u8], max_line: usize) -> Option<(usize, usize)>
     requires { specs.mp_hlc_cap_spec max_line ≡ true }
-    ensures { (lines : usize) → (mx : usize) → result ≡ Some (lines, mx) → specs.mp_hlc_res_spec mx max_line ≡ true }
+    ensures { (lines : ℕ) → (mx : ℕ) → result ≡ Some (lines, mx) → specs.mp_hlc_res_spec mx max_line ≡ true }
 {
     let n = block.len();
     let mut pos: usize = 0;
@@ -5153,8 +5109,8 @@ pub fn mp_header_line_length_cap_kernel(block: &[u8], max_line: usize) -> Option
 /// (`marbhttp-body/src/multipart.rs::FieldRule`).
 #[total]
 pub fn mp_required_fields_presence_kernel(seen_ids: &[u8], required_mask: u64) -> Option<u64>
-    requires { specs.mp_reqf_in_spec (length seen_ids) ≡ true }
-    ensures { (m : u64) → result ≡ Some m → specs.mp_reqf_res_spec m ≡ true }
+    requires { specs.mp_reqf_in_spec (length seen_ids.now) ≡ true }
+    ensures { (m : ℕ) → result ≡ Some m → specs.mp_reqf_res_spec m ≡ true }
 {
     let n = seen_ids.len();
     let mut i: usize = 0;
@@ -5177,7 +5133,7 @@ pub fn mp_required_fields_presence_kernel(seen_ids: &[u8], required_mask: u64) -
 #[total]
 pub fn form_policy_key_val_bounds_kernel(body: &[u8], max_key: usize, max_val: usize) -> Option<(usize, usize)>
     requires { specs.fm_kv_cap_spec max_key max_val ≡ true }
-    ensures { (mk : usize) → (mv : usize) → result ≡ Some (mk, mv) → specs.fm_kv_res_spec mk max_key mv max_val ≡ true }
+    ensures { (mk : ℕ) → (mv : ℕ) → result ≡ Some (mk, mv) → specs.fm_kv_res_spec mk max_key mv max_val ≡ true }
 {
     let n = body.len();
     let mut pos: usize = 0;
@@ -5220,8 +5176,8 @@ pub fn form_policy_key_val_bounds_kernel(body: &[u8], max_key: usize, max_val: u
 /// (`marbhttp-body-secure/src/form.rs::SecureFormEncoder`).
 #[total]
 pub fn form_encoder_key_charset_kernel(key: &[u8]) -> Option<usize>
-    requires { specs.fm_kc_in_spec (length key) ≡ true }
-    ensures { (l : usize) → result ≡ Some l → specs.fm_kc_res_spec l (length key) ≡ true }
+    requires { specs.fm_kc_in_spec (length key.now) ≡ true }
+    ensures { (l : ℕ) → result ≡ Some l → specs.fm_kc_res_spec l (length key.now) ≡ true }
 {
     let n = key.len();
     if n == 0 || n > 128 {
@@ -5247,7 +5203,7 @@ pub fn form_encoder_key_charset_kernel(key: &[u8]) -> Option<usize>
 #[total]
 pub fn mp_filename_escape_count_kernel(qstr: &[u8], max_esc: usize) -> Option<usize>
     requires { specs.mp_esc_cap_spec max_esc ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.mp_esc_res_spec cnt max_esc ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.mp_esc_res_spec cnt max_esc ≡ true }
 {
     let n = qstr.len();
     let mut i: usize = 0;
@@ -5270,8 +5226,8 @@ pub fn mp_filename_escape_count_kernel(qstr: &[u8], max_esc: usize) -> Option<us
 /// (`marbhttp-body/src/form.rs::FormDecoder`).
 #[total]
 pub fn form_empty_value_pairs_count_kernel(body: &[u8]) -> Option<(usize, usize)>
-    requires { specs.fm_emp_in_spec (length body) ≡ true }
-    ensures { (tot : usize) → (emp : usize) → result ≡ Some (tot, emp) → specs.fm_emp_res_spec emp tot ≡ true }
+    requires { specs.fm_emp_in_spec (length body.now) ≡ true }
+    ensures { (tot : ℕ) → (emp : ℕ) → result ≡ Some (tot, emp) → specs.fm_emp_res_spec emp tot ≡ true }
 {
     let n = body.len();
     if n == 0 {
@@ -5308,8 +5264,8 @@ pub fn form_empty_value_pairs_count_kernel(body: &[u8]) -> Option<(usize, usize)
 /// (`marbhttp-body-secure/src/multipart.rs::SecureMultipartDecoder`).
 #[total]
 pub fn mp_strict_crlf_line_endings_kernel(buf: &[u8]) -> Option<usize>
-    requires { specs.mp_crlf_in_spec (length buf) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.mp_crlf_res_spec cnt (length buf) ≡ true }
+    requires { specs.mp_crlf_in_spec (length buf.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.mp_crlf_res_spec cnt (length buf.now) ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -5336,7 +5292,7 @@ pub fn mp_strict_crlf_line_endings_kernel(buf: &[u8]) -> Option<usize>
 #[total]
 pub fn mp_part_index_monotonic_kernel(indices: &[u32], max_parts: usize) -> Option<usize>
     requires { specs.mp_idxm_cap_spec max_parts ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.mp_idxm_res_spec cnt max_parts ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.mp_idxm_res_spec cnt max_parts ≡ true }
 {
     let n = indices.len();
     if n > max_parts {
@@ -5357,7 +5313,7 @@ pub fn mp_part_index_monotonic_kernel(indices: &[u32], max_parts: usize) -> Opti
 #[total]
 pub fn mp_total_header_bytes_budget_kernel(hdr_lens: &[u32], max_hdr_total: u64) -> Option<(u64, usize)>
     requires { specs.mp_thb_cap_spec max_hdr_total ≡ true }
-    ensures { (tot : u64) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.mp_thb_res_spec tot max_hdr_total cnt (length hdr_lens) ≡ true }
+    ensures { (tot : ℕ) → (cnt : ℕ) → result ≡ Some (tot, cnt) → specs.mp_thb_res_spec tot max_hdr_total cnt (length hdr_lens.now) ≡ true }
 {
     let n = hdr_lens.len();
     let mut i: usize = 0;
@@ -5378,7 +5334,7 @@ pub fn mp_total_header_bytes_budget_kernel(hdr_lens: &[u32], max_hdr_total: u64)
 #[total]
 pub fn mp_form_data_name_token_check_kernel(name: &[u8], max_len: usize) -> Option<usize>
     requires { specs.mp_fdn_cap_spec max_len ≡ true }
-    ensures { (l : usize) → result ≡ Some l → specs.mp_fdn_res_spec l max_len ≡ true }
+    ensures { (l : ℕ) → result ≡ Some l → specs.mp_fdn_res_spec l max_len ≡ true }
 {
     let n = name.len();
     if n == 0 || n > max_len {
@@ -5400,7 +5356,7 @@ pub fn mp_form_data_name_token_check_kernel(name: &[u8], max_len: usize) -> Opti
 #[total]
 pub fn form_decoder_total_bytes_gate_kernel(chunk_lens: &[u32], max_total: u64) -> Option<u64>
     requires { specs.fm_tbg_cap_spec max_total ≡ true }
-    ensures { (tot : u64) → result ≡ Some tot → specs.fm_tbg_res_spec tot max_total ≡ true }
+    ensures { (tot : ℕ) → result ≡ Some tot → specs.fm_tbg_res_spec tot max_total ≡ true }
 {
     let n = chunk_lens.len();
     let mut i: usize = 0;
@@ -5420,8 +5376,8 @@ pub fn form_decoder_total_bytes_gate_kernel(chunk_lens: &[u32], max_total: u64) 
 /// (`marbhttp-body/src/multipart.rs::MAX_BOUNDARY_LEN`).
 #[total]
 pub fn mp_media_type_prefix_check_kernel(ct: &[u8]) -> Option<usize>
-    requires { specs.mp_mtp_in_spec (length ct) ≡ true }
-    ensures { (p : usize) → result ≡ Some p → specs.mp_mtp_res_spec p (length ct) ≡ true }
+    requires { specs.mp_mtp_in_spec (length ct.now) ≡ true }
+    ensures { (p : ℕ) → result ≡ Some p → specs.mp_mtp_res_spec p (length ct.now) ≡ true }
 {
     let prefix: [u8; 19] = *b"multipart/form-data";
     let n = ct.len();
@@ -5443,8 +5399,8 @@ pub fn mp_media_type_prefix_check_kernel(ct: &[u8]) -> Option<usize>
 /// (`marbhttp-body-secure/src/form.rs::SecureFormDecoder`).
 #[total]
 pub fn form_decoded_ctl_reject_kernel(val: &[u8]) -> Option<usize>
-    requires { specs.fm_ctl_in_spec (length val) ≡ true }
-    ensures { (l : usize) → result ≡ Some l → specs.fm_ctl_res_spec l (length val) ≡ true }
+    requires { specs.fm_ctl_in_spec (length val.now) ≡ true }
+    ensures { (l : ℕ) → result ≡ Some l → specs.fm_ctl_res_spec l (length val.now) ≡ true }
 {
     let n = val.len();
     let mut i: usize = 0;
@@ -6380,7 +6336,7 @@ pub mod mut_decoders {
     /// (`marbhttp-body/src/multipart.rs::MultipartDecoder`).
     #[total]
     pub fn multipart_extract_first_part_into_slice(src: &[u8], boundary: &[u8], out: &mut [u8]) -> Option<(usize, usize)>
-        ensures { (w : ℕ) → (c : ℕ) → result ≡ Some (w, c) → specs.mp_extract_part_out_bound_spec w c (length src.now) (length out.old) ≡ true }
+        ensures { (w : ℕ) → (c : ℕ) → result ≡ Some (w, c) → (specs.mp_extract_part_out_bound_spec w (length out.old) ≡ true) × (c ≤ length src.now) }
     {
         let n = src.len();
         let bl = boundary.len();
@@ -6441,8 +6397,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/content_disposition.rs::DispositionType`).
     #[total]
     pub fn mp_quoted_string_unescape_into_slice(src: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.mp_qstr_in_spec (length src) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.mp_qstr_out_spec w (length out.old) ≡ true }
+        requires { specs.mp_qstr_in_spec (length src.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.mp_qstr_out_spec w (length out.old) ≡ true }
     {
         let n = src.len();
         let cap = out.len();
@@ -6478,8 +6434,8 @@ pub mod mut_decoders {
     /// (`marbhttp-body/src/form.rs::form_decode_into`).
     #[total]
     pub fn form_decode_plus_percent_into_slice(src: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.fm_dec_in_spec (length src) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.fm_dec_out_spec w (length out.old) ≡ true }
+        requires { specs.fm_dec_in_spec (length src.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.fm_dec_out_spec w (length out.old) ≡ true }
     {
         let n = src.len();
         let cap = out.len();
@@ -6534,8 +6490,8 @@ pub mod mut_decoders {
     /// (`marbhttp-body/src/form.rs::FormEncodePolicy`).
     #[total]
     pub fn form_encode_percent_into_slice(src: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.fm_enc_in_spec (length src) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.fm_enc_out_spec w (length out.old) ≡ true }
+        requires { specs.fm_enc_in_spec (length src.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.fm_enc_out_spec w (length out.old) ≡ true }
     {
         let hex: [u8; 16] = *b"0123456789ABCDEF";
         let n = src.len();
@@ -6578,8 +6534,8 @@ pub mod mut_decoders {
     /// (`marbhttp-body-secure/src/multipart.rs::SecureMultipartEncoder`).
     #[total]
     pub fn mp_write_boundary_delimiter_into_slice(boundary: &[u8], is_final: bool, out: &mut [u8]) -> Option<usize>
-        requires { specs.mp_wbnd_in_spec (length boundary) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.mp_wbnd_out_spec w (length out.old) ≡ true }
+        requires { specs.mp_wbnd_in_spec (length boundary.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.mp_wbnd_out_spec w (length out.old) ≡ true }
     {
         let blen = boundary.len();
         let cap = out.len();
@@ -6617,8 +6573,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/content_disposition.rs::ExtValue`).
     #[total]
     pub fn mp_rfc5987_decode_into_slice(encoded: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.mp_5987_in_spec (length encoded) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.mp_5987_out_spec w (length out.old) ≡ true }
+        requires { specs.mp_5987_in_spec (length encoded.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.mp_5987_out_spec w (length out.old) ≡ true }
     {
         let n = encoded.len();
         let cap = out.len();

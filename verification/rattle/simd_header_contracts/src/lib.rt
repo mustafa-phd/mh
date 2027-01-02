@@ -104,10 +104,7 @@ pub fn validate_header_line_bounds(
     ensures { result ≡ true → val_start ≤ val_end }
     ensures { result ≡ true → val_end ≤ line_end }
     ensures { result ≡ true → line_end ≤ len }
-    ensures {
-        line_start ≤ name_end → name_end ≤ colon_pos → colon_pos < val_start
-        → val_start ≤ val_end → val_end ≤ line_end → line_end ≤ len → result ≡ true
-    }
+    ensures { line_start ≤ name_end → name_end ≤ colon_pos → colon_pos < val_start → val_start ≤ val_end → val_end ≤ line_end → line_end ≤ len → result ≡ true }
     ensures { result ≡ specs.header_line_bounds_valid_spec line_start name_end colon_pos val_start val_end line_end len }
 {
     line_start <= name_end
@@ -168,15 +165,8 @@ pub fn find_colon_or_eol(buf: &[u8], start: usize) -> usize
     requires { start ≤ length buf.now }
     ensures exact { result ≡ specs.find_colon_or_eol_spec buf.now start }
     ensures bounds { (start ≤ result) × (result ≤ length buf.now) }
-    ensures stop_or_end {
-        (result ≡ length buf.now)
-        ⊎ ((item_at buf.now result ≡ Some 58)
-            ⊎ ((item_at buf.now result ≡ Some 13) ⊎ (item_at buf.now result ≡ Some 10)))
-    }
-    ensures no_earlier_delim {
-        (j : ℕ) → start ≤ j → j < result
-        → (item_at buf.now j ≢ Some 58) × (item_at buf.now j ≢ Some 13) × (item_at buf.now j ≢ Some 10)
-    }
+    ensures stop_or_end { (result ≡ length buf.now) ⊎ ((item_at buf.now result ≡ Some 58) ⊎ ((item_at buf.now result ≡ Some 13) ⊎ (item_at buf.now result ≡ Some 10))) }
+    ensures no_earlier_delim { (j : ℕ) → start ≤ j → j < result → (item_at buf.now j ≢ Some 58) × (item_at buf.now j ≢ Some 13) × (item_at buf.now j ≢ Some 10) }
 {
     let mut i = start;
     while i < buf.len() {
@@ -218,13 +208,8 @@ pub fn avx2_med_header_loads_in_bounds(
     requires { hs + rem0 ≡ total }
     requires { 68 ≤ rem0 }
     requires { rem0 ≤ 96 }
-    ensures {
-        result ≡ true ↔ (7 ≤ b0) × (b0 < 62) × (b0 + 4 < b1) × (b1 < 62) × (b1 + 18 ≤ rem0)
-    }
-    ensures {
-        7 ≤ b0 → b0 < 62 → b0 + 4 < b1 → b1 < 62 → b1 + 18 ≤ rem0
-        → (result ≡ true) × (hs + b0 + 18 < hs + b1 + 18) × (hs + b1 + 18 ≤ total)
-    }
+    ensures { (result ≡ true ↔ (7 ≤ b0)) × (b0 < 62) × (b0 + 4 < b1) × (b1 < 62) × (b1 + 18 ≤ rem0) }
+    ensures { 7 ≤ b0 → b0 < 62 → b0 + 4 < b1 → b1 < 62 → b1 + 18 ≤ rem0 → (result ≡ true) × (hs + b0 + 18 < hs + b1 + 18) × (hs + b1 + 18 ≤ total) }
 {
     b0 >= 7 && b0 < 62 && b1 > b0 + 4 && b1 < 62 && b1 + 18 <= rem0
 }
@@ -466,7 +451,7 @@ pub fn neon_scan_abs_http_window(auth_start: usize, len: usize) -> (usize, usize
 #[total]
 pub fn avx512_nibble_prefix_mask_safe(pos: usize, o: usize, total: usize) -> bool
     requires { pos + 64 ≤ total }
-    ensures { result ≡ true ↔ (1 ≤ o) × (o < 64) }
+    ensures { (result ≡ true ↔ (1 ≤ o)) × (o < 64) }
     ensures { result ≡ true → pos + o < total }
 {
     o >= 1 && o < 64
@@ -932,41 +917,26 @@ pub fn simd_form_unquoted_run_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 38u8 {
-                saw_delim = true;
+        let start = pos;
+        'simd_uq: while pos < n {
+            let b = buf[pos];
+            if b == b'&' || b == b'=' {
                 break;
             }
-            if scan_i - seg_start >= 8192 {
+            if b == b'%' || b == b'+' || b < 0x20 || b >= 0x7F {
                 return None;
             }
-            scan_i += 1;
+            pos += 1;
         }
-        if quoted {
+        let run_len = pos - start;
+        if pos < n {
+            pos += 1;
+        }
+        if run_len > max_total_bytes - total_payload {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
-            return None;
-        }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += run_len;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -975,8 +945,8 @@ pub fn simd_form_unquoted_run_scan(
 /// `marbhttp-header/src/lazy.rs`).
 #[total]
 pub fn simd_swar8_header_block_index_loop(buf: &[u8], max_headers: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 ∧ max_headers ≤ 256 }
-    ensures { match result { Some((headers, consumed)) ⇒ specs.simd_header_block_cap_spec(headers, max_headers) ∧ consumed ≤ buf.len(), None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (max_headers ≤ 256) }
+    ensures { (headers : ℕ) → (consumed : ℕ) → result ≡ Some (headers, consumed) → (specs.simd_header_block_cap_spec headers max_headers ≡ true) × (consumed ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1024,8 +994,8 @@ pub fn simd_swar8_header_block_index_loop(buf: &[u8], max_headers: usize) -> Opt
 /// (`marbhttp-header/src/simd.rs`, `marbhttp-header/src/scalar.rs`).
 #[total]
 pub fn simd_swar8_tchar_and_lowercase_scan_loop(buf: &[u8]) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 16384 }
-    ensures { match result { Some((len, folded)) ⇒ len ≡ buf.len() ∧ folded ≤ len, None ⇒ true } }
+    requires { length buf.now ≤ 16384 }
+    ensures { (len : ℕ) → (folded : ℕ) → result ≡ Some (len, folded) → (len ≡ length buf.now) × (folded ≤ len) }
 {
     let n = buf.len();
     if n == 0 { return None; }
@@ -1066,8 +1036,8 @@ pub fn simd_swar8_tchar_and_lowercase_scan_loop(buf: &[u8]) -> Option<(usize, us
 /// (`marbhttp-header/src/simd.rs`, `marbhttp-header/src/span.rs`).
 #[total]
 pub fn simd_swar8_field_value_vchar_audit_loop(buf: &[u8]) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 }
-    ensures { match result { Some((start, end)) ⇒ specs.simd_trim_span_valid_spec(start, end, buf.len()), None ⇒ true } }
+    requires { length buf.now ≤ 65536 }
+    ensures { (start : ℕ) → (end : ℕ) → result ≡ Some (start, end) → (specs.simd_trim_span_valid_spec start end (length buf.now) ≡ true) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1105,8 +1075,8 @@ pub fn simd_swar8_field_value_vchar_audit_loop(buf: &[u8]) -> Option<(usize, usi
 /// (`marbhttp-header/src/simd.rs`).
 #[total]
 pub fn simd_swar8_crlf_line_framer_loop(buf: &[u8], max_lines: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 ∧ max_lines ≤ 512 }
-    ensures { match result { Some((lines, consumed)) ⇒ specs.simd_line_count_cap_spec(lines, max_lines) ∧ consumed ≤ buf.len(), None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (max_lines ≤ 512) }
+    ensures { (lines : ℕ) → (consumed : ℕ) → result ≡ Some (lines, consumed) → (specs.simd_line_count_cap_spec lines max_lines ≡ true) × (consumed ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1139,8 +1109,8 @@ pub fn simd_swar8_crlf_line_framer_loop(buf: &[u8], max_lines: usize) -> Option<
 /// (`marbhttp-header/src/simd.rs`, `marbhttp-header-secure/src/uri.rs`).
 #[total]
 pub fn simd_swar8_uri_unreserved_and_escape_loop(buf: &[u8]) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 32768 }
-    ensures { match result { Some((unreserved, need_escape)) ⇒ unreserved + need_escape ≡ buf.len(), None ⇒ true } }
+    requires { length buf.now ≤ 32768 }
+    ensures { (unreserved : ℕ) → (need_escape : ℕ) → result ≡ Some (unreserved, need_escape) → unreserved + need_escape ≡ length buf.now }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1580,7 +1550,7 @@ pub fn simd_swar_header_crlf_colon_index_fsm_loop(
 pub fn simd_avx512_neon_nibble_lut_header_index_fsm_loop(buf: &[u8], max_lines: usize) -> Option<(usize, usize, usize)>
     requires { length buf.now ≥ 1 }
     requires { max_lines ≥ 1 }
-    ensures { (scanned : ℕ) → (bad : ℕ) → (lines : ℕ) → result ≡ Some (scanned, bad, lines) → specs.simd_avx512_lanes_scanned_spec scanned buf.len( ≡ true }
+    ensures { (scanned : ℕ) → (bad : ℕ) → (lines : ℕ) → result ≡ Some (scanned, bad, lines) → specs.simd_avx512_lanes_scanned_spec scanned (length buf.now) ≡ true }
     ensures { (scanned : ℕ) → (bad : ℕ) → (lines : ℕ) → result ≡ Some (scanned, bad, lines) → specs.simd_nibble_lut_bad_zero_spec bad ≡ true }
     ensures { (scanned : ℕ) → (bad : ℕ) → (lines : ℕ) → result ≡ Some (scanned, bad, lines) → specs.simd_header_lines_bounded_spec lines max_lines ≡ true }
 {
@@ -1639,7 +1609,7 @@ pub fn simd_avx2_byte_ranges_parse_and_satisfy_fsm_loop(kinds: &[u8], starts: &[
     requires { entity_len ≥ 1 }
     requires { max_ranges ≥ 1 }
     ensures { (cnt : ℕ) → (total_bytes : ℕ) → (v2 : ℕ) → result ≡ Some (cnt, total_bytes, v2) → specs.simd_byte_ranges_count_bounded_spec cnt max_ranges ≡ true }
-    ensures { (cnt : ℕ) → (total_bytes : ℕ) → (v2 : ℕ) → result ≡ Some (cnt, total_bytes, v2) → specs.simd_avx512_lanes_scanned_spec total_bytes entity_len * max_ranges ≡ true }
+    ensures { (cnt : ℕ) → (total_bytes : ℕ) → (v2 : ℕ) → result ≡ Some (cnt, total_bytes, v2) → specs.simd_avx512_lanes_scanned_spec total_bytes (entity_len * max_ranges) ≡ true }
 {
     let n = kinds.len();
     let mut i: usize = 0;
@@ -1700,7 +1670,7 @@ pub fn simd_avx2_byte_ranges_parse_and_satisfy_fsm_loop(kinds: &[u8], starts: &[
 pub fn simd_swar_trim_ows_and_consume_eol_fsm_loop(buf: &[u8], max_eols: usize) -> Option<(usize, usize, usize)>
     requires { length buf.now ≥ 1 }
     requires { max_eols ≥ 1 }
-    ensures { (trimmed : ℕ) → (eols : ℕ) → (v2 : ℕ) → result ≡ Some (trimmed, eols, v2) → specs.simd_ows_trimmed_bounds_spec trimmed buf.len( ≡ true }
+    ensures { (trimmed : ℕ) → (eols : ℕ) → (v2 : ℕ) → result ≡ Some (trimmed, eols, v2) → specs.simd_ows_trimmed_bounds_spec trimmed (length buf.now) ≡ true }
     ensures { (trimmed : ℕ) → (eols : ℕ) → (v2 : ℕ) → result ≡ Some (trimmed, eols, v2) → specs.simd_eol_crlf_count_bounded_spec eols max_eols ≡ true }
 {
     let n = buf.len();
@@ -1752,7 +1722,7 @@ pub fn simd_known_header_typed_ext_and_token_list_fsm_loop(ops: &[u8], keys: &[u
     requires { length ops.now ≡ length keys.now }
     requires { max_buckets ≥ 8 }
     requires { max_items ≥ 1 }
-    ensures { (hits : ℕ) → (used : ℕ) → (items : ℕ) → result ≡ Some (hits, used, items) → specs.simd_known_header_hits_bounded_spec hits ops.len( ≡ true }
+    ensures { (hits : ℕ) → (used : ℕ) → (items : ℕ) → result ≡ Some (hits, used, items) → specs.simd_known_header_hits_bounded_spec hits (length ops.now) ≡ true }
     ensures { (hits : ℕ) → (used : ℕ) → (items : ℕ) → result ≡ Some (hits, used, items) → specs.simd_typeid_buckets_bounded_spec used max_buckets ≡ true }
     ensures { (hits : ℕ) → (used : ℕ) → (items : ℕ) → result ≡ Some (hits, used, items) → specs.simd_token_list_items_bounded_spec items max_items ≡ true }
 {
@@ -1857,8 +1827,8 @@ pub fn simd_host_pchar_tchar_lut_classify_fsm_loop(buf: &[u8], mode: u8, max_len
 #[total]
 pub fn simd_form_unquoted_run_and_ndjson_delim_fsm_loop(buf: &[u8]) -> Option<(usize, usize, usize)>
     requires { length buf.now ≥ 1 }
-    ensures { (runs : ℕ) → (scanned : ℕ) → (v2 : ℕ) → result ≡ Some (runs, scanned, v2) → specs.simd_form_unquoted_runs_bounded_spec runs buf.len( ≡ true }
-    ensures { (runs : ℕ) → (scanned : ℕ) → (v2 : ℕ) → result ≡ Some (runs, scanned, v2) → specs.simd_avx512_lanes_scanned_spec scanned buf.len( ≡ true }
+    ensures { (runs : ℕ) → (scanned : ℕ) → (v2 : ℕ) → result ≡ Some (runs, scanned, v2) → specs.simd_form_unquoted_runs_bounded_spec runs (length buf.now) ≡ true }
+    ensures { (runs : ℕ) → (scanned : ℕ) → (v2 : ℕ) → result ≡ Some (runs, scanned, v2) → specs.simd_avx512_lanes_scanned_spec scanned (length buf.now) ≡ true }
 {
     let n = buf.len();
     let mut i: usize = 0;

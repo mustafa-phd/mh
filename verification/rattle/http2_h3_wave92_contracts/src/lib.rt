@@ -99,10 +99,7 @@ pub fn h3_data_chunk_size(remaining: usize, max_frame_payload: usize) -> usize
 pub fn effective_goaway_min_id(initial_id: u32, queued_ids: &[u32]) -> u32
     ensures exact { result ≡ specs.min_list_spec initial_id queued_ids.now }
     ensures le_initial { result ≤ initial_id }
-    ensures le_all {
-        (j : ℕ) → j < length queued_ids.now
-        → (v : ℕ) → item_at queued_ids.now j ≡ Some v → result ≤ v
-    }
+    ensures le_all { (j : ℕ) → j < length queued_ids.now → (v : ℕ) → item_at queued_ids.now j ≡ Some v → result ≤ v }
 {
     let n = queued_ids.len();
     let mut best = initial_id;
@@ -495,16 +492,10 @@ pub fn h2_flow_control_window_trace_loop(
     init_conn_win: usize,
     init_stream_win: usize,
 ) -> Option<(usize, usize, usize)>
-    requires { events.len() ≤ 65536 }
+    requires { length events.now ≤ 65536 }
     requires { init_conn_win ≤ 2147483647 }
     requires { init_stream_win ≤ 2147483647 }
-    ensures {
-        match result {
-            Some((conn_win, stream_win, sent_bytes)) ⇒
-                conn_win ≤ 2147483647 ∧ stream_win ≤ 2147483647 ∧ sent_bytes ≤ 2147483647,
-            None ⇒ true,
-        }
-    }
+    ensures { (conn_win : ℕ) → (stream_win : ℕ) → (sent_bytes : ℕ) → result ≡ Some (conn_win, stream_win, sent_bytes) → (conn_win ≤ 2147483647) × (stream_win ≤ 2147483647) × (sent_bytes ≤ 2147483647) }
 {
     let n = events.len();
     let max_win: usize = 2147483647;
@@ -551,15 +542,10 @@ pub fn h2_frame_sequence_header_walk_loop(
     max_frame_size: usize,
     max_frames: usize,
 ) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 }
-    requires { 16384 ≤ max_frame_size ∧ max_frame_size ≤ 16777215 }
+    requires { length buf.now ≤ 65536 }
+    requires { (16384 ≤ max_frame_size) × (max_frame_size ≤ 16777215) }
     requires { max_frames ≤ 512 }
-    ensures {
-        match result {
-            Some((frames, payload_total)) ⇒ frames ≤ max_frames ∧ payload_total ≤ buf.len(),
-            None ⇒ true,
-        }
-    }
+    ensures { (frames : ℕ) → (payload_total : ℕ) → result ≡ Some (frames, payload_total) → (frames ≤ max_frames) × (payload_total ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -618,13 +604,8 @@ pub fn h2_frame_sequence_header_walk_loop(
 pub fn h3_unidirectional_stream_registry_loop(
     stream_types: &[u8],
 ) -> Option<(usize, usize)>
-    requires { stream_types.len() ≤ 4096 }
-    ensures {
-        match result {
-            Some((critical_mask, grease_count)) ⇒ critical_mask ≤ 7 ∧ grease_count ≤ stream_types.len(),
-            None ⇒ true,
-        }
-    }
+    requires { length stream_types.now ≤ 4096 }
+    ensures { (critical_mask : ℕ) → (grease_count : ℕ) → result ≡ Some (critical_mask, grease_count) → (critical_mask ≤ 7) × (grease_count ≤ length stream_types.now) }
 {
     let n = stream_types.len();
     let mut i: usize = 0;

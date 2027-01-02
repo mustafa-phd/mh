@@ -80,7 +80,7 @@ from Rattle.uri_range_contracts.crate.given use
     uri_percent_decode_and_canonicalize_loop-given,
     uri_origin_and_redirect_policy_walk_loop-given
 from Rattle.uri_range_contracts.specs use parse_port_go, parse_port_spec
-from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌<◌, ◌≤◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, false, Some, None, ℕ
 from Rattle.uri_range_contracts.crate.given use
     w12_uri_pct_decode_path_into_slice-given,
     w12_uri_authority_normalize_into_slice-given
@@ -469,107 +469,62 @@ uri_userinfo_rejection_and_host_scan = record {
 
 abbrev pub uri_swar_host_regname_scan_loop {𝓁} : uri_swar_host_regname_scan_loop-given {𝓁, _}
 uri_swar_host_regname_scan_loop = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  uri_reg = λ now. (now.pos ≤ now.n);
+  uri_reg-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub uri_ipv6_struct_hextet_scan {𝓁} : uri_ipv6_struct_hextet_scan-given {𝓁, _}
 uri_ipv6_struct_hextet_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  uri_v6_hx = λ now. (now.pos ≤ now.n) × (now.hextets ≤ 8) × (now.digits ≤ 4);
+  uri_v6_hx-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub uri_hex2_non_ctl_percent_scan {𝓁} : uri_hex2_non_ctl_percent_scan-given {𝓁, _}
 uri_hex2_non_ctl_percent_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub uri_canonical_ipv4_prefix_scan {𝓁} : uri_canonical_ipv4_prefix_scan-given {𝓁, _}
 uri_canonical_ipv4_prefix_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  uri_v4_oct = λ now. (now.octets ≤ 4) × (now.pos ≤ now.n);
+  uri_v4_oct-measure = λ now. 4 - now.octets;
+  uri_v4_dig = λ now. (now.pos ≤ now.n);
+  uri_v4_dig-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub uri_port_tail_decimal_scan {𝓁} : uri_port_tail_decimal_scan-given {𝓁, _}
 uri_port_tail_decimal_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  uri_port_d = λ now. (now.pos ≤ now.n);
+  uri_port_d-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub range_digits_swar_parse_scan {𝓁} : range_digits_swar_parse_scan-given {𝓁, _}
 range_digits_swar_parse_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  rng_lo = λ now. (now.pos ≤ now.n);
+  rng_lo-measure = λ now. now.n - now.pos;
+  rng_hi = λ now. (now.pos ≤ now.n);
+  rng_hi-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub uri_origin_scheme_host_port_eq {𝓁} : uri_origin_scheme_host_port_eq-given {𝓁, _}
 uri_origin_scheme_host_port_eq = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  orig_sch = λ now. (now.pos ≤ now.n);
+  orig_sch-measure = λ now. now.n - now.pos;
+  orig_host = λ now. (now.pos ≤ now.n);
+  orig_host-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub uri_full_rfc3986_parse_and_normalize_loop {𝓁} : uri_full_rfc3986_parse_and_normalize_loop-given {𝓁, _}

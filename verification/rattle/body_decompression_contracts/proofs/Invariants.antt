@@ -92,7 +92,7 @@ from Rattle.body_decompression_contracts.crate.given use
     decompression_bomb_ratio_stream_guard-given,
     streaming_window_slide_history_loop-given
 from Rattle.body_decompression_contracts.specs use sum_chunks_bounded, sum_chunks_go
-from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌<◌, ◌≤◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, false, Some, None, ℕ
 from Rattle.body_decompression_contracts.crate.given use
     w12_zstd_fse_norm_table_validate_kernel-given, w12_zstd_rle_block_expand_into-given,
     w12_brotli_lz77_ring_copy_into-given, w12_gzip_header_parse_kernel-given,
@@ -108,6 +108,24 @@ from Rattle.body_decompression_contracts.crate.given use
     w125f_deflate_stored_blocks_unpack_into-given,
     w125f_dcz_magic_and_dict_id_strip_into-given,
     w125f_transcode_header_rewrite_into-given
+
+from RattleGenerated.Lib use w126_dec_zstd_skippable_frame_walk-given, w126_dec_zstd_skippable_frame_walk-required
+from RattleGenerated.Lib use w126_dec_zstd_block_header_stream_walk-given, w126_dec_zstd_block_header_stream_walk-required
+from RattleGenerated.Lib use w126_dec_zstd_literals_section_hdr_parse-given, w126_dec_zstd_literals_section_hdr_parse-required
+from RattleGenerated.Lib use w126_dec_zstd_sequences_section_hdr_parse-given, w126_dec_zstd_sequences_section_hdr_parse-required
+from RattleGenerated.Lib use w126_dec_brotli_window_bits_hdr_decode-given, w126_dec_brotli_window_bits_hdr_decode-required
+from RattleGenerated.Lib use w126_dec_brotli_metablock_hdr_decode-given, w126_dec_brotli_metablock_hdr_decode-required
+from RattleGenerated.Lib use w126_dec_gzip_header_flags_walk-given, w126_dec_gzip_header_flags_walk-required
+from RattleGenerated.Lib use w126_dec_zlib_header_fcheck_verify-given, w126_dec_zlib_header_fcheck_verify-required
+from RattleGenerated.Lib use w126_dec_deflate_stored_blocks_copy_into-given, w126_dec_deflate_stored_blocks_copy_into-required
+from RattleGenerated.Lib use w126_dec_codec_guard_step_budget_scan-given, w126_dec_codec_guard_step_budget_scan-required
+from RattleGenerated.Lib use w126_dec_transcode_accept_encoding_rank-given, w126_dec_transcode_accept_encoding_rank-required
+from RattleGenerated.Lib use w126_dec_comp_dict_match_url_pattern-given, w126_dec_comp_dict_match_url_pattern-required
+
+from RattleGenerated.Lib use w126_dec_zstd_xxh32_tail_avalanche-given, w126_dec_zstd_xxh32_tail_avalanche-required
+from RattleGenerated.Lib use w126_dec_brotli_arena_region_plan-given, w126_dec_brotli_arena_region_plan-required
+from RattleGenerated.Lib use w126_dec_transcode_policy_select-given, w126_dec_transcode_policy_select-required
+from RattleGenerated.Lib use w126_dec_comp_dict_normalize_uri_into-given, w126_dec_comp_dict_normalize_uri_into-required
 
 abbrev pub validate_decompressed_chunk_stream {𝓁} : validate_decompressed_chunk_stream-given {𝓁, _}
 validate_decompressed_chunk_stream = record {
@@ -237,11 +255,11 @@ streaming_window_slide_history_loop = record {
 abbrev pub adler32_chunked_block_fold_loop {𝓁} : adler32_chunked_block_fold_loop-given {𝓁, _}
 adler32_chunked_block_fold_loop = record {
   loop-i = λ now.
-    (now.n ≡ length now.data.now)
+    (now.n ≡ length now.bytes.now)
     × (now.i ≤ now.n)
     × (now.s1 < 65521)
     × (now.s2 < 65521);
-  loop-i-measure = λ now. length now.data - now.i;
+  loop-i-measure = λ now. length now.bytes - now.i;
 }
 
 abbrev pub decompression_stacked_pipeline_budget_loop {𝓁} : decompression_stacked_pipeline_budget_loop-given {𝓁, _}
@@ -641,8 +659,8 @@ zlib_fdict_checksum_match_kernel = record {
 
 abbrev pub gzip_crc32_ieee_accumulate_kernel {𝓁} : gzip_crc32_ieee_accumulate_kernel-given {𝓁, _}
 gzip_crc32_ieee_accumulate_kernel = record {
-  crc_byte = λ now. now.i ≤ length now.data.now;
-  crc_byte-measure = λ now. length now.data - now.i;
+  crc_byte = λ now. now.i ≤ length now.bytes.now;
+  crc_byte-measure = λ now. length now.bytes - now.i;
   crc_bit = λ now. now.bit ≤ 8;
   crc_bit-measure = λ now. 8 - now.bit;
 }
@@ -1009,4 +1027,108 @@ w125f_transcode_header_rewrite_into = record {
   w125f_tc_old-measure = λ now. length now.existing_ce - now.i;
   w125f_tc_new = λ now. (now.j ≤ length now.new_outer.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
   w125f_tc_new-measure = λ now. length now.new_outer - now.j;
+}
+abbrev pub w126_dec_zstd_skippable_frame_walk {g : w126_dec_zstd_skippable_frame_walk-given} : w126_dec_zstd_skippable_frame_walk-required g
+w126_dec_zstd_skippable_frame_walk = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_dec_zstd_block_header_stream_walk {g : w126_dec_zstd_block_header_stream_walk-given} : w126_dec_zstd_block_header_stream_walk-required g
+w126_dec_zstd_block_header_stream_walk = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_dec_zstd_literals_section_hdr_parse {g : w126_dec_zstd_literals_section_hdr_parse-given} : w126_dec_zstd_literals_section_hdr_parse-required g
+w126_dec_zstd_literals_section_hdr_parse = record {
+  loop-i = λ now → now.i ≤ now.hdr_len;
+  loop-i-measure = λ now → now.hdr_len - now.i;
+}
+
+abbrev pub w126_dec_zstd_sequences_section_hdr_parse {g : w126_dec_zstd_sequences_section_hdr_parse-given} : w126_dec_zstd_sequences_section_hdr_parse-required g
+w126_dec_zstd_sequences_section_hdr_parse = record {
+  loop-i = λ now → now.i ≤ now.pos;
+  loop-i-measure = λ now → now.pos - now.i;
+}
+
+abbrev pub w126_dec_brotli_window_bits_hdr_decode {g : w126_dec_brotli_window_bits_hdr_decode-given} : w126_dec_brotli_window_bits_hdr_decode-required g
+w126_dec_brotli_window_bits_hdr_decode = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_dec_brotli_metablock_hdr_decode {g : w126_dec_brotli_metablock_hdr_decode-given} : w126_dec_brotli_metablock_hdr_decode-required g
+w126_dec_brotli_metablock_hdr_decode = record {
+  loop-i = λ now → now.i ≤ now.nibbles;
+  loop-i-measure = λ now → now.nibbles - now.i;
+}
+
+abbrev pub w126_dec_gzip_header_flags_walk {g : w126_dec_gzip_header_flags_walk-given} : w126_dec_gzip_header_flags_walk-required g
+w126_dec_gzip_header_flags_walk = record {
+  fname = λ now → now.pos ≤ now.n;
+  fname-measure = λ now → now.n - now.pos;
+  fcomm = λ now → now.pos ≤ now.n;
+  fcomm-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_dec_zlib_header_fcheck_verify {g : w126_dec_zlib_header_fcheck_verify-given} : w126_dec_zlib_header_fcheck_verify-required g
+w126_dec_zlib_header_fcheck_verify = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_dec_deflate_stored_blocks_copy_into {g : w126_dec_deflate_stored_blocks_copy_into-given} : w126_dec_deflate_stored_blocks_copy_into-required g
+w126_dec_deflate_stored_blocks_copy_into = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+  cp = λ now → now.i ≤ now.blen;
+  cp-measure = λ now → now.blen - now.i;
+}
+
+abbrev pub w126_dec_codec_guard_step_budget_scan {g : w126_dec_codec_guard_step_budget_scan-given} : w126_dec_codec_guard_step_budget_scan-required g
+w126_dec_codec_guard_step_budget_scan = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_dec_transcode_accept_encoding_rank {g : w126_dec_transcode_accept_encoding_rank-given} : w126_dec_transcode_accept_encoding_rank-required g
+w126_dec_transcode_accept_encoding_rank = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+  tok = λ now → now.pos ≤ now.n;
+  tok-measure = λ now → now.n - now.pos;
+  params = λ now → now.pos ≤ now.n;
+  params-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_dec_comp_dict_match_url_pattern {g : w126_dec_comp_dict_match_url_pattern-given} : w126_dec_comp_dict_match_url_pattern-required g
+w126_dec_comp_dict_match_url_pattern = record {
+  loop-ri = λ now → now.ri ≤ now.rn;
+  loop-ri-measure = λ now → now.rn - now.ri;
+  tail = λ now → now.pi ≤ now.pn;
+  tail-measure = λ now → now.pn - now.pi;
+}
+abbrev pub w126_dec_zstd_xxh32_tail_avalanche {g : w126_dec_zstd_xxh32_tail_avalanche-given} : w126_dec_zstd_xxh32_tail_avalanche-required g
+w126_dec_zstd_xxh32_tail_avalanche = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_dec_brotli_arena_region_plan {g : w126_dec_brotli_arena_region_plan-given} : w126_dec_brotli_arena_region_plan-required g
+w126_dec_brotli_arena_region_plan = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_dec_transcode_policy_select {g : w126_dec_transcode_policy_select-given} : w126_dec_transcode_policy_select-required g
+w126_dec_transcode_policy_select = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_dec_comp_dict_normalize_uri_into {g : w126_dec_comp_dict_normalize_uri_into-given} : w126_dec_comp_dict_normalize_uri_into-required g
+w126_dec_comp_dict_normalize_uri_into = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
 }

@@ -181,10 +181,7 @@ pub fn encode_required_insert_count_kernel(ric: u64, max_table_capacity: usize) 
     requires { max_table_capacity ≤ 1073741824 }
     ensures { ric ≡ 0 → result ≡ 0 }
     ensures { max_table_capacity / 32 ≡ 0 → result ≡ 0 }
-    ensures {
-        0 < ric → 0 < max_table_capacity / 32
-        → (1 ≤ result) × (result ≤ 2 * (max_table_capacity / 32))
-    }
+    ensures { 0 < ric → 0 < max_table_capacity / 32 → (1 ≤ result) × (result ≤ 2 * (max_table_capacity / 32)) }
 {
     let max_entries: u64 = (max_table_capacity / 32) as u64;
     if ric == 0 || max_entries == 0 {
@@ -372,9 +369,7 @@ pub fn huffman_bitstream_step_count(lens: &[u8], avail_bits: usize) -> Option<(u
 pub fn huffman_pad_bits_all_ones_slice(rem_bits: &[u8]) -> bool
     ensures exact { result ≡ specs.huffman_pad_bits_spec rem_bits.now }
     ensures too_long { length rem_bits.now > 7 → result ≡ false }
-    ensures all_ones {
-        result ≡ true → (j : ℕ) → j < length rem_bits.now → item_at rem_bits.now j ≡ Some 1
-    }
+    ensures all_ones { result ≡ true → (j : ℕ) → j < length rem_bits.now → item_at rem_bits.now j ≡ Some 1 }
 {
     let n = rem_bits.len();
     if n > 7 {
@@ -514,10 +509,7 @@ pub fn hpack_header_block_field_budget(entry_sizes: &[usize], max_list_size: usi
 pub fn hpack_lookup_bounds_batch(indices: &[usize], dyn_len: usize) -> bool
     requires { dyn_len ≤ 1048576 }
     ensures exact { result ≡ specs.all_hpack_idx_valid indices.now dyn_len }
-    ensures valid_all {
-        result ≡ true → (j : ℕ) → j < length indices.now
-        → (idx : ℕ) → item_at indices.now j ≡ Some idx → (1 ≤ idx) × (idx ≤ 61 + dyn_len)
-    }
+    ensures valid_all { result ≡ true → (j : ℕ) → j < length indices.now → (idx : ℕ) → item_at indices.now j ≡ Some idx → (1 ≤ idx) × (idx ≤ 61 + dyn_len) }
 {
     let limit = 61 + dyn_len;
     let n = indices.len();
@@ -573,14 +565,9 @@ pub fn qpack_evict_unreferenced_prefix(
 /// matching `marbhttp-h3/src/qpack.rs::encode_required_insert_count`.
 #[total]
 pub fn qpack_compute_ric_from_refs(abs_refs: &[u64]) -> u64
-    requires {
-        (j : ℕ) → j < length abs_refs.now → (v : ℕ) → item_at abs_refs.now j ≡ Some v
-        → v ≤ 4611686018427387902
-    }
+    requires { (j : ℕ) → j < length abs_refs.now → (v : ℕ) → item_at abs_refs.now j ≡ Some v → v ≤ 4611686018427387902 }
     ensures empty_zero { length abs_refs.now ≡ 0 → result ≡ 0 }
-    ensures dominates {
-        (j : ℕ) → j < length abs_refs.now → (v : ℕ) → item_at abs_refs.now j ≡ Some v → v < result
-    }
+    ensures dominates { (j : ℕ) → j < length abs_refs.now → (v : ℕ) → item_at abs_refs.now j ≡ Some v → v < result }
 {
     let n = abs_refs.len();
     let mut i: usize = 0;
@@ -602,10 +589,7 @@ pub fn qpack_compute_ric_from_refs(abs_refs: &[u64]) -> u64
 pub fn qpack_validate_abs_refs_window(abs_refs: &[u64], dropped: u64, insert_count: u64) -> bool
     requires { dropped ≤ insert_count }
     ensures exact { result ≡ specs.all_in_qpack_window abs_refs.now dropped insert_count }
-    ensures valid_all {
-        result ≡ true → (j : ℕ) → j < length abs_refs.now
-        → (idx : ℕ) → item_at abs_refs.now j ≡ Some idx → (dropped ≤ idx) × (idx < insert_count)
-    }
+    ensures valid_all { result ≡ true → (j : ℕ) → j < length abs_refs.now → (idx : ℕ) → item_at abs_refs.now j ≡ Some idx → (dropped ≤ idx) × (idx < insert_count) }
 {
     let n = abs_refs.len();
     let mut i: usize = 0;
@@ -761,10 +745,7 @@ pub fn hpack_table_evict_for_insert(
 ) -> Option<(usize, usize)>
     requires { current_size ≤ max_size }
     ensures { max_size < new_entry_size → result ≡ None }
-    ensures {
-        (ev post : ℕ) → result ≡ Some (ev, post)
-        → (ev ≤ length entry_sizes.now) × (post ≤ max_size)
-    }
+    ensures { (ev post : ℕ) → result ≡ Some (ev, post) → (ev ≤ length entry_sizes.now) × (post ≤ max_size) }
 {
     if new_entry_size > max_size {
         return None;
@@ -870,10 +851,7 @@ pub fn qpack_dynamic_table_capacity_valid(
 #[total]
 pub fn decode_hpack_string_header_slice(buf: &[u8]) -> Option<(bool, usize, usize)>
     ensures { length buf.now ≡ 0 → result ≡ None }
-    ensures {
-        (huff hdr slen : _) → result ≡ Some (huff, hdr, slen)
-        → (1 ≤ hdr) × (hdr + slen ≤ length buf.now)
-    }
+    ensures { (huff hdr slen : _) → result ≡ Some (huff, hdr, slen) → (1 ≤ hdr) × (hdr + slen ≤ length buf.now) }
 {
     let n = buf.len();
     if n == 0 {
@@ -898,10 +876,7 @@ pub fn decode_hpack_string_header_slice(buf: &[u8]) -> Option<(bool, usize, usiz
 pub fn hpack_indexed_field_bounds(buf: &[u8], dyn_len: usize) -> Option<(usize, usize)>
     requires { dyn_len ≤ 1048576 }
     ensures { length buf.now ≡ 0 → result ≡ None }
-    ensures {
-        (idx consumed : ℕ) → result ≡ Some (idx, consumed)
-        → (1 ≤ idx) × (idx ≤ 61 + dyn_len) × (1 ≤ consumed) × (consumed ≤ length buf.now)
-    }
+    ensures { (idx consumed : ℕ) → result ≡ Some (idx, consumed) → (1 ≤ idx) × (idx ≤ 61 + dyn_len) × (1 ≤ consumed) × (consumed ≤ length buf.now) }
 {
     if buf.len() == 0 || (buf[0] & 128) == 0 {
         return None;
@@ -924,10 +899,7 @@ pub fn hpack_indexed_field_bounds(buf: &[u8], dyn_len: usize) -> Option<(usize, 
 #[total]
 pub fn hpack_size_update_decode(buf: &[u8], max_allowed: usize) -> Option<(usize, usize)>
     ensures { length buf.now ≡ 0 → result ≡ None }
-    ensures {
-        (sz consumed : ℕ) → result ≡ Some (sz, consumed)
-        → (sz ≤ max_allowed) × (1 ≤ consumed) × (consumed ≤ length buf.now)
-    }
+    ensures { (sz consumed : ℕ) → result ≡ Some (sz, consumed) → (sz ≤ max_allowed) × (1 ≤ consumed) × (consumed ≤ length buf.now) }
 {
     if buf.len() == 0 || (buf[0] & 224) != 32 {
         return None;
@@ -1030,10 +1002,7 @@ pub fn scan_hpack_field_block_count(buf: &[u8], max_headers: usize) -> Option<us
 pub fn decode_qpack_string_header_slice(buf: &[u8], prefix_bits: u8) -> Option<(bool, usize, usize)>
     ensures { ((prefix_bits ≡ 0) ⊎ (prefix_bits > 7)) → result ≡ None }
     ensures { length buf.now ≡ 0 → result ≡ None }
-    ensures {
-        (huff hdr slen : _) → result ≡ Some (huff, hdr, slen)
-        → (1 ≤ hdr) × (hdr + slen ≤ length buf.now)
-    }
+    ensures { (huff hdr slen : _) → result ≡ Some (huff, hdr, slen) → (1 ≤ hdr) × (hdr + slen ≤ length buf.now) }
 {
     let n = buf.len();
     if prefix_bits == 0 || prefix_bits > 7 || n == 0 {
@@ -1090,10 +1059,7 @@ pub fn decode_qpack_field_section_prefix(
     requires { max_table_cap ≤ 1073741824 }
     requires { total_inserts ≤ 4611686018427387903 }
     ensures { length buf.now < 2 → result ≡ None }
-    ensures {
-        (ric base consumed : ℕ) → result ≡ Some (ric, base, consumed)
-        → (2 ≤ consumed) × (consumed ≤ length buf.now)
-    }
+    ensures { (ric base consumed : ℕ) → result ≡ Some (ric, base, consumed) → (2 ≤ consumed) × (consumed ≤ length buf.now) }
 {
     let n = buf.len();
     if n < 2 {
@@ -1343,10 +1309,7 @@ pub fn qpack_encoded_ric_in_range(enc_ric: u64, max_table_cap: u64) -> bool
 #[total]
 pub fn qpack_base_from_delta_checked(ric: u64, sign: bool, delta_base: u64) -> Option<u64>
     ensures { sign ≡ true → ric ≤ delta_base → result ≡ None }
-    ensures {
-        (b : ℕ) → result ≡ Some b
-        → sign ≡ true → b + delta_base + 1 ≡ ric
-    }
+    ensures { (b : ℕ) → result ≡ Some b → sign ≡ true → b + delta_base + 1 ≡ ric }
 {
     if !sign {
         if delta_base > 4_611_686_018_427_387_903 || ric > 4_611_686_018_427_387_903 - delta_base {
@@ -2859,10 +2822,10 @@ pub fn hpack_static_index_bounds_scan(
 /// Walks raw bytes accumulating exact RFC 7541 Huffman bit-lengths (5..=30 bits per byte) and
 /// returning `((total_bits + 7) / 8, total_bits)` with `out_bytes <= len * 4`.
 #[total]
-pub fn huffman_bit_length_accumulate_loop(data: &[u8]) -> (usize, usize)
-    requires { length data.now ≤ 1_048_576 }
-    ensures { result.0 ≤ length data.now * 4 }
-    ensures { result.1 ≤ length data.now * 30 }
+pub fn huffman_bit_length_accumulate_loop(bytes: &[u8]) -> (usize, usize)
+    requires { length bytes.now ≤ 1_048_576 }
+    ensures { result.0 ≤ length bytes.now * 4 }
+    ensures { result.1 ≤ length bytes.now * 30 }
 {
     let lens: [u8; 256] = [
         13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
@@ -2882,11 +2845,11 @@ pub fn huffman_bit_length_accumulate_loop(data: &[u8]) -> (usize, usize)
         20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
         26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
     ];
-    let n = data.len();
+    let n = bytes.len();
     let mut i: usize = 0;
     let mut total_bits: usize = 0;
     while i < n {
-        let bits = lens[data[i] as usize] as usize;
+        let bits = lens[bytes[i] as usize] as usize;
         total_bits = total_bits.saturating_add(bits);
         i += 1;
     }
@@ -3472,8 +3435,8 @@ pub fn qpack_header_block_ric_and_size_loop(
 /// length bounds (`marbhttp-h2/src/hpack/mod.rs`).
 #[total]
 pub fn hpack_indexed_and_literal_block_decode_loop(buf: &[u8], max_table: usize, max_headers: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 32768 ∧ max_table ≤ 65536 ∧ max_headers ≤ 256 }
-    ensures { match result { Some((headers, cur_cap)) ⇒ headers ≤ max_headers ∧ cur_cap ≤ max_table, None ⇒ true } }
+    requires { (length buf.now ≤ 32768) × (max_table ≤ 65536) × (max_headers ≤ 256) }
+    ensures { (headers : ℕ) → (cur_cap : ℕ) → result ≡ Some (headers, cur_cap) → (headers ≤ max_headers) × (cur_cap ≤ max_table) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -3524,8 +3487,8 @@ pub fn hpack_indexed_and_literal_block_decode_loop(buf: &[u8], max_table: usize,
 /// (`marbhttp-h3/src/qpack.rs`, `marbhttp-h3/src/qpack_enc.rs`).
 #[total]
 pub fn qpack_encoder_instructions_stream_loop(buf: &[u8], max_cap: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 32768 ∧ max_cap ≤ 65536 }
-    ensures { match result { Some((inserts, cap)) ⇒ inserts ≤ 1024 ∧ cap ≤ max_cap, None ⇒ true } }
+    requires { (length buf.now ≤ 32768) × (max_cap ≤ 65536) }
+    ensures { (inserts : ℕ) → (cap : ℕ) → result ≡ Some (inserts, cap) → (inserts ≤ 1024) × (cap ≤ max_cap) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -3579,8 +3542,8 @@ pub fn qpack_encoder_instructions_stream_loop(buf: &[u8], max_cap: usize) -> Opt
 /// (`marbhttp-h3/src/qpack.rs`).
 #[total]
 pub fn qpack_decoder_instructions_stream_loop(buf: &[u8], insert_count: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 16384 ∧ insert_count ≤ 65536 }
-    ensures { match result { Some((acks, known_received)) ⇒ acks ≤ buf.len() ∧ known_received ≤ insert_count, None ⇒ true } }
+    requires { (length buf.now ≤ 16384) × (insert_count ≤ 65536) }
+    ensures { (acks : ℕ) → (known_received : ℕ) → result ≡ Some (acks, known_received) → (acks ≤ length buf.now) × (known_received ≤ insert_count) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -3610,8 +3573,8 @@ pub fn qpack_decoder_instructions_stream_loop(buf: &[u8], insert_count: usize) -
 /// (`marbhttp-header-secure/src/huffman.rs`).
 #[total]
 pub fn hpack_huffman_eos_and_padding_audit_loop(buf: &[u8], sym_bit_lens: &[u8]) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 16384 ∧ length sym_bit_lens.now ≤ 16384 }
-    ensures { match result { Some((syms, pad_bits)) ⇒ syms ≡ sym_bit_lens.len() ∧ pad_bits ≤ 7, None ⇒ true } }
+    requires { (length buf.now ≤ 16384) × (length sym_bit_lens.now ≤ 16384) }
+    ensures { (syms : ℕ) → (pad_bits : ℕ) → result ≡ Some (syms, pad_bits) → (syms ≡ length sym_bit_lens.now) × (pad_bits ≤ 7) }
 {
     let n = buf.len();
     let m = sym_bit_lens.len();
@@ -4118,7 +4081,7 @@ pub fn hc_qpack_encoder_stream_and_ack_sync_fsm_loop(
 /// `marbhttp-h2/src/hpack/decode.rs::DecCache`).
 #[total]
 pub fn hc_hpack_full_wire_decoder_and_table_sync_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_dyn_bytes: usize, max_hdrs: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 64 ≤ max_dyn_bytes && 1 ≤ max_hdrs }
+    requires { (length ops.now ≡ length arg_a.now) × (length ops.now ≡ length arg_b.now) × (64 ≤ max_dyn_bytes) × (1 ≤ max_hdrs) }
     ensures { (db : ℕ) → (hc : ℕ) → (ev : ℕ) → result ≡ Some (db, hc, ev) → specs.hc_qpack_draining_not_evicted_spec db max_dyn_bytes ≡ true }
     ensures { (db : ℕ) → (hc : ℕ) → (ev : ℕ) → result ≡ Some (db, hc, ev) → specs.hc_qpack_ack_sync_bounded_spec hc max_hdrs ≡ true }
 {
@@ -4227,7 +4190,7 @@ pub fn hc_hpack_full_wire_decoder_and_table_sync_fsm_loop(ops: &[u8], arg_a: &[u
 /// (`marbhttp-h2/src/hpack/encode.rs::EncCache`, `marbhttp-h2/src/hpack/decode.rs::HpackDecoder`).
 #[total]
 pub fn hc_qpack_field_section_ric_and_base_decode_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_blocked: usize, max_entries: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_blocked && 1 ≤ max_entries }
+    requires { (length ops.now ≡ length arg_a.now) × (length ops.now ≡ length arg_b.now) × (1 ≤ max_blocked) × (1 ≤ max_entries) }
     ensures { (blk : ℕ) → (ins : ℕ) → (sec : ℕ) → result ≡ Some (blk, ins, sec) → specs.hc_qpack_draining_not_evicted_spec blk max_blocked ≡ true }
     ensures { (blk : ℕ) → (ins : ℕ) → (sec : ℕ) → result ≡ Some (blk, ins, sec) → specs.hc_qpack_ack_sync_bounded_spec ins max_entries ≡ true }
 {
@@ -4897,8 +4860,8 @@ pub fn hc_f6_hpack_dynamic_ring_and_encoder_cache_fsm_loop(
 ) -> Option<(usize, usize, usize)>
     requires { length ops.now ≡ length nlens.now }
     requires { length ops.now ≡ length vlens.now }
-    requires { 64 ≤ max_cap && max_cap ≤ 65536 }
-    requires { 1 ≤ max_entries && max_entries ≤ 2048 }
+    requires { (64 ≤ max_cap) × (max_cap ≤ 65536) }
+    requires { (1 ≤ max_entries) × (max_entries ≤ 2048) }
     ensures { (ub : ℕ) → (en : ℕ) → (ev : ℕ) → result ≡ Some (ub, en, ev) → specs.hc_f6_ring_bytes_bounded_spec ub max_cap ≡ true }
     ensures { (ub : ℕ) → (en : ℕ) → (ev : ℕ) → result ≡ Some (ub, en, ev) → specs.hc_f6_ring_entries_bounded_spec en max_entries ≡ true }
 {
@@ -5009,7 +4972,7 @@ pub fn hc_f6_qpack_encoder_decoder_stream_sync_fsm_loop(
     max_cap: usize,
 ) -> Option<(usize, usize, usize)>
     requires { length ops.now ≡ length args.now }
-    requires { 64 ≤ max_cap && max_cap ≤ 65536 }
+    requires { (64 ≤ max_cap) × (max_cap ≤ 65536) }
     ensures { (kr : ℕ) → (ic : ℕ) → (dr : ℕ) → result ≡ Some (kr, ic, dr) → specs.hc_f6_qpack_krc_bounded_spec kr ic ≡ true }
     ensures { (kr : ℕ) → (ic : ℕ) → (dr : ℕ) → result ≡ Some (kr, ic, dr) → specs.hc_f6_qpack_dropped_le_krc_spec dr kr ≡ true }
 {
@@ -5118,7 +5081,7 @@ pub fn hc_f6_huffman_canonical_tree_and_prefixed_int_fsm_loop(
     max_out: usize,
 ) -> Option<(usize, usize, usize)>
     requires { length ops.now ≡ length bytes.now }
-    requires { 1 ≤ max_out && max_out ≤ 65536 }
+    requires { (1 ≤ max_out) × (max_out ≤ 65536) }
     ensures { (ob : ℕ) → (rb : ℕ) → (iv : ℕ) → result ≡ Some (ob, rb, iv) → specs.hc_f6_huff_tree_out_bounded_spec ob max_out ≡ true }
     ensures { (ob : ℕ) → (rb : ℕ) → (iv : ℕ) → result ≡ Some (ob, rb, iv) → specs.hc_f6_huff_tree_pad_valid_spec rb ≡ true }
 {
@@ -5205,7 +5168,7 @@ pub fn hc_f6_huffman_canonical_tree_and_prefixed_int_fsm_loop(
 /// `marbhttp-h2/src/hpack/decode.rs::HpackDecoder` and `marbhttp-h2/src/hpack/table.rs::HeaderBlockScratch`.
 #[total]
 pub fn hc_f6_hpack_rfc7541_static_dyn_huff_block_fsm_loop(ops: &[u8], idxs: &[usize], lens: &[usize], max_hdrs: usize, max_list_bytes: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length idxs.now && length ops.now ≡ length lens.now && 1 ≤ max_hdrs && max_hdrs ≤ 1024 && 64 ≤ max_list_bytes && max_list_bytes ≤ 1048576 }
+    requires { (length ops.now ≡ length idxs.now) × (length ops.now ≡ length lens.now) × (1 ≤ max_hdrs) × (max_hdrs ≤ 1024) × (64 ≤ max_list_bytes) × (max_list_bytes ≤ 1048576) }
     ensures { (hc : ℕ) → (lb : ℕ) → (ev : ℕ) → result ≡ Some (hc, lb, ev) → specs.hc_f6_block_hdrs_bounded_spec hc max_hdrs ≡ true }
     ensures { (hc : ℕ) → (lb : ℕ) → (ev : ℕ) → result ≡ Some (hc, lb, ev) → specs.hc_f6_block_list_bytes_bounded_spec lb max_list_bytes ≡ true }
 {
@@ -5337,7 +5300,7 @@ pub fn hc_f6_hpack_rfc7541_static_dyn_huff_block_fsm_loop(ops: &[u8], idxs: &[us
 /// `marbhttp-h3/src/qpack.rs::QpackDecoder` and `marbhttp-h3/src/qpack.rs::QpackDecodeStatus`.
 #[total]
 pub fn hc_f6_qpack_ric_delta_base_blocked_queue_fsm_loop(ops: &[u8], rics: &[usize], blens: &[usize], max_blocked: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length rics.now && length ops.now ≡ length blens.now && 1 ≤ max_blocked && max_blocked ≤ 1024 && 64 ≤ max_bytes && max_bytes ≤ 1048576 }
+    requires { (length ops.now ≡ length rics.now) × (length ops.now ≡ length blens.now) × (1 ≤ max_blocked) × (max_blocked ≤ 1024) × (64 ≤ max_bytes) × (max_bytes ≤ 1048576) }
     ensures { (bl : ℕ) → (qb : ℕ) → (un : ℕ) → result ≡ Some (bl, qb, un) → specs.hc_f6_qpack_queue_blocked_bounded_spec bl max_blocked ≡ true }
     ensures { (bl : ℕ) → (qb : ℕ) → (un : ℕ) → result ≡ Some (bl, qb, un) → specs.hc_f6_qpack_queue_bytes_bounded_spec qb max_bytes ≡ true }
 {
@@ -6961,7 +6924,7 @@ pub fn hc_f8_huffman_decode_resume_padding_fsm_loop(ops: &[u8], sizes: &[usize],
 #[total]
 pub fn hpack_prefixed_int_decode_kernel(buf: &[u8], prefix_bits: u8) -> Option<(u64, usize)>
     requires { specs.hp_pint_bits_spec prefix_bits ≡ true }
-    ensures { (v : u64) → (p : usize) → result ≡ Some (v, p) → specs.hp_pint_res_spec p (length buf) ≡ true }
+    ensures { (v : ℕ) → (p : ℕ) → result ≡ Some (v, p) → specs.hp_pint_res_spec p (length buf.now) ≡ true }
 {
     let n = buf.len();
     if n == 0 || prefix_bits == 0 || prefix_bits > 8 {
@@ -6998,8 +6961,8 @@ pub fn hpack_prefixed_int_decode_kernel(buf: &[u8], prefix_bits: u8) -> Option<(
 /// (`marbhttp-h2/src/hpack/decode.rs::HpackDecoder`).
 #[total]
 pub fn hpack_indexed_field_block_scan_kernel(buf: &[u8], dyn_len: usize) -> Option<(usize, usize)>
-    requires { specs.hp_idx_in_spec (length buf) ≡ true }
-    ensures { (st : usize) → (dy : usize) → result ≡ Some (st, dy) → specs.hp_idx_res_spec st dy (length buf) ≡ true }
+    requires { specs.hp_idx_in_spec (length buf.now) ≡ true }
+    ensures { (st : ℕ) → (dy : ℕ) → result ≡ Some (st, dy) → specs.hp_idx_res_spec st dy (length buf.now) ≡ true }
 {
     let n = buf.len();
     let max_idx = 61usize.saturating_add(dyn_len);
@@ -7030,7 +6993,7 @@ pub fn hpack_indexed_field_block_scan_kernel(buf: &[u8], dyn_len: usize) -> Opti
 #[total]
 pub fn hpack_dyn_table_size_updates_kernel(buf: &[u8], max_proto_size: usize) -> Option<(usize, usize)>
     requires { specs.hp_dtsu_cap_spec max_proto_size ≡ true }
-    ensures { (sz : usize) → (cnt : usize) → result ≡ Some (sz, cnt) → specs.hp_dtsu_res_spec sz max_proto_size cnt ≡ true }
+    ensures { (sz : ℕ) → (cnt : ℕ) → result ≡ Some (sz, cnt) → specs.hp_dtsu_res_spec sz max_proto_size cnt ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -7060,7 +7023,7 @@ pub fn hpack_dyn_table_size_updates_kernel(buf: &[u8], max_proto_size: usize) ->
 #[total]
 pub fn hpack_dyn_table_fifo_evict_kernel(entry_sizes: &[u16], new_entry: usize, max_size: usize) -> Option<(usize, usize)>
     requires { specs.hp_evict_cap_spec max_size ≡ true }
-    ensures { (used : usize) → (ev : usize) → result ≡ Some (used, ev) → specs.hp_evict_res_spec used max_size ev (length entry_sizes) ≡ true }
+    ensures { (used : ℕ) → (ev : ℕ) → result ≡ Some (used, ev) → specs.hp_evict_res_spec used max_size ev (length entry_sizes.now) ≡ true }
 {
     let n = entry_sizes.len();
     let mut total: usize = 0;
@@ -7090,8 +7053,8 @@ pub fn hpack_dyn_table_fifo_evict_kernel(entry_sizes: &[u16], new_entry: usize, 
 /// (`marbhttp-h2/src/hpack/decode.rs::HpackDecoder`).
 #[total]
 pub fn hpack_literal_indexing_dispatch_kernel(tags: &[u8]) -> Option<(usize, usize, usize)>
-    requires { specs.hp_lit_in_spec (length tags) ≡ true }
-    ensures { (a : usize) → (b : usize) → (c : usize) → result ≡ Some (a, b, c) → specs.hp_lit_res_spec a b c (length tags) ≡ true }
+    requires { specs.hp_lit_in_spec (length tags.now) ≡ true }
+    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.hp_lit_res_spec a b c (length tags.now) ≡ true }
 {
     let n = tags.len();
     let mut i: usize = 0;
@@ -7119,7 +7082,7 @@ pub fn hpack_literal_indexing_dispatch_kernel(tags: &[u8]) -> Option<(usize, usi
 #[total]
 pub fn hpack_string_literal_walk_kernel(buf: &[u8], max_strings: usize) -> Option<(usize, usize)>
     requires { specs.hp_str_cap_spec max_strings ≡ true }
-    ensures { (cnt : usize) → (huff : usize) → result ≡ Some (cnt, huff) → specs.hp_str_res_spec cnt max_strings huff ≡ true }
+    ensures { (cnt : ℕ) → (huff : ℕ) → result ≡ Some (cnt, huff) → specs.hp_str_res_spec cnt max_strings huff ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -7149,8 +7112,8 @@ pub fn hpack_string_literal_walk_kernel(buf: &[u8], max_strings: usize) -> Optio
 /// (`marbhttp-h2/src/hpack/mod.rs::STATIC_TABLE`).
 #[total]
 pub fn hpack_static_pseudo_index_classify_kernel(indices: &[u8]) -> Option<(usize, usize)>
-    requires { specs.hp_st_in_spec (length indices) ≡ true }
-    ensures { (ps : usize) → (sn : usize) → result ≡ Some (ps, sn) → specs.hp_st_res_spec ps sn (length indices) ≡ true }
+    requires { specs.hp_st_in_spec (length indices.now) ≡ true }
+    ensures { (ps : ℕ) → (sn : ℕ) → result ≡ Some (ps, sn) → specs.hp_st_res_spec ps sn (length indices.now) ≡ true }
 {
     let n = indices.len();
     let mut i: usize = 0;
@@ -7176,7 +7139,7 @@ pub fn hpack_static_pseudo_index_classify_kernel(indices: &[u8]) -> Option<(usiz
 #[total]
 pub fn hpack_header_list_size_guard_kernel(name_lens: &[u16], val_lens: &[u16], max_list: usize) -> Option<usize>
     requires { specs.hp_hls_cap_spec max_list ≡ true }
-    ensures { (tot : usize) → result ≡ Some tot → specs.hp_hls_res_spec tot max_list ≡ true }
+    ensures { (tot : ℕ) → result ≡ Some tot → specs.hp_hls_res_spec tot max_list ≡ true }
 {
     let n = name_lens.len();
     if n != val_lens.len() {
@@ -7202,7 +7165,7 @@ pub fn hpack_header_list_size_guard_kernel(name_lens: &[u16], val_lens: &[u16], 
 #[total]
 pub fn hpack_cookie_split_crumb_scan_kernel(cookie: &[u8], max_crumbs: usize) -> Option<(usize, usize)>
     requires { specs.hp_ck_cap_spec max_crumbs ≡ true }
-    ensures { (c : usize) → (p : usize) → result ≡ Some (c, p) → specs.hp_ck_res_spec c max_crumbs p (length cookie) ≡ true }
+    ensures { (c : ℕ) → (p : ℕ) → result ≡ Some (c, p) → specs.hp_ck_res_spec c max_crumbs p (length cookie.now) ≡ true }
 {
     let n = cookie.len();
     let mut pos: usize = 0;
@@ -7238,7 +7201,7 @@ pub fn hpack_cookie_split_crumb_scan_kernel(cookie: &[u8], max_crumbs: usize) ->
 #[total]
 pub fn hpack_huffman_eos_padding_verify_kernel(bytes: &[u8], pad_bits: u8) -> Option<usize>
     requires { specs.hp_eos_in_spec pad_bits ≡ true }
-    ensures { (ok : usize) → result ≡ Some ok → specs.hp_eos_res_spec ok (length bytes) ≡ true }
+    ensures { (ok : ℕ) → result ≡ Some ok → specs.hp_eos_res_spec ok (length bytes.now) ≡ true }
 {
     let n = bytes.len();
     if pad_bits >= 8 {
@@ -7272,8 +7235,8 @@ pub fn hpack_huffman_eos_padding_verify_kernel(bytes: &[u8], pad_bits: u8) -> Op
 /// (`marbhttp-header-secure/src/huffman.rs::huffman_encode_into`).
 #[total]
 pub fn hpack_huffman_encoded_len_sum_kernel(input: &[u8]) -> (usize, usize)
-    requires { specs.hp_hlen_in_spec (length input) ≡ true }
-    ensures { specs.hp_hlen_res_spec (fst result) (snd result) ≡ true }
+    requires { specs.hp_hlen_in_spec (length input.now) ≡ true }
+    ensures { specs.hp_hlen_res_spec result.0 result.1 ≡ true }
 {
     let n = input.len();
     let mut i: usize = 0;
@@ -7302,8 +7265,8 @@ pub fn hpack_huffman_encoded_len_sum_kernel(input: &[u8]) -> (usize, usize)
 /// (`marbhttp-header-secure/src/codec.rs::IndexingMode`).
 #[total]
 pub fn hpack_never_indexed_policy_kernel(name_tags: &[u8], val_lens: &[u16]) -> Option<(usize, usize)>
-    requires { specs.hp_ni_in_spec (length name_tags) (length val_lens) ≡ true }
-    ensures { (ni : usize) → (inc : usize) → result ≡ Some (ni, inc) → specs.hp_ni_res_spec ni inc (length name_tags) ≡ true }
+    requires { specs.hp_ni_in_spec (length name_tags.now) (length val_lens.now) ≡ true }
+    ensures { (ni : ℕ) → (inc : ℕ) → result ≡ Some (ni, inc) → specs.hp_ni_res_spec ni inc (length name_tags.now) ≡ true }
 {
     let n = name_tags.len();
     if n != val_lens.len() {
@@ -7329,8 +7292,8 @@ pub fn hpack_never_indexed_policy_kernel(name_tags: &[u8], val_lens: &[u16]) -> 
 /// (`marbhttp-h2/src/hpack/table.rs::DynIndex`).
 #[total]
 pub fn hpack_dyn_table_lookup_probe_kernel(hashes: &[u32], target: u32, start_slot: usize) -> Option<usize>
-    requires { specs.hp_probe_in_spec (length hashes) ≡ true }
-    ensures { (slot : usize) → result ≡ Some slot → specs.hp_probe_res_spec slot (length hashes) ≡ true }
+    requires { specs.hp_probe_in_spec (length hashes.now) ≡ true }
+    ensures { (slot : ℕ) → result ≡ Some slot → specs.hp_probe_res_spec slot (length hashes.now) ≡ true }
 {
     let n = hashes.len();
     if n == 0 || start_slot >= n {
@@ -7360,7 +7323,7 @@ pub fn hpack_dyn_table_lookup_probe_kernel(hashes: &[u32], target: u32, start_sl
 #[total]
 pub fn qpack_ric_wire_decode_kernel(encoded_rics: &[u64], max_table_cap: u64, total_inserted: u64) -> Option<(u64, usize)>
     requires { specs.qp_ric_cap_spec max_table_cap ≡ true }
-    ensures { (mx : u64) → (cnt : usize) → result ≡ Some (mx, cnt) → specs.qp_ric_res_spec cnt (length encoded_rics) ≡ true }
+    ensures { (mx : ℕ) → (cnt : ℕ) → result ≡ Some (mx, cnt) → specs.qp_ric_res_spec cnt (length encoded_rics.now) ≡ true }
 {
     let max_entries = max_table_cap / 32;
     let n = encoded_rics.len();
@@ -7406,7 +7369,7 @@ pub fn qpack_ric_wire_decode_kernel(encoded_rics: &[u64], max_table_cap: u64, to
 #[total]
 pub fn qpack_ric_wire_encode_kernel(rics: &[u64], max_table_cap: u64) -> Option<(u64, usize)>
     requires { specs.qp_rice_cap_spec max_table_cap ≡ true }
-    ensures { (last : u64) → (cnt : usize) → result ≡ Some (last, cnt) → specs.qp_rice_res_spec cnt (length rics) ≡ true }
+    ensures { (last : ℕ) → (cnt : ℕ) → result ≡ Some (last, cnt) → specs.qp_rice_res_spec cnt (length rics.now) ≡ true }
 {
     let max_entries = max_table_cap / 32;
     let n = rics.len();
@@ -7432,8 +7395,8 @@ pub fn qpack_ric_wire_encode_kernel(rics: &[u64], max_table_cap: u64) -> Option<
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_delta_base_resolve_kernel(signs: &[u8], deltas: &[u64], ric: u64) -> Option<(u64, usize)>
-    requires { specs.qp_db_in_spec (length signs) (length deltas) ≡ true }
-    ensures { (b : u64) → (cnt : usize) → result ≡ Some (b, cnt) → specs.qp_db_res_spec cnt (length signs) ≡ true }
+    requires { specs.qp_db_in_spec (length signs.now) (length deltas.now) ≡ true }
+    ensures { (b : ℕ) → (cnt : ℕ) → result ≡ Some (b, cnt) → specs.qp_db_res_spec cnt (length signs.now) ≡ true }
 {
     let n = signs.len();
     if n != deltas.len() {
@@ -7466,8 +7429,8 @@ pub fn qpack_delta_base_resolve_kernel(signs: &[u8], deltas: &[u64], ric: u64) -
 /// (`marbhttp-h3/src/qpack.rs::QPACK_STATIC_TABLE`).
 #[total]
 pub fn qpack_indexed_field_line_scan_kernel(buf: &[u8], base: usize) -> Option<(usize, usize)>
-    requires { specs.qp_ifl_in_spec (length buf) ≡ true }
-    ensures { (st : usize) → (dy : usize) → result ≡ Some (st, dy) → specs.qp_ifl_res_spec st dy (length buf) ≡ true }
+    requires { specs.qp_ifl_in_spec (length buf.now) ≡ true }
+    ensures { (st : ℕ) → (dy : ℕ) → result ≡ Some (st, dy) → specs.qp_ifl_res_spec st dy (length buf.now) ≡ true }
 {
     let n = buf.len();
     let mut i: usize = 0;
@@ -7500,8 +7463,8 @@ pub fn qpack_indexed_field_line_scan_kernel(buf: &[u8], base: usize) -> Option<(
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_post_base_indexed_scan_kernel(buf: &[u8], base: usize, ric: usize) -> Option<usize>
-    requires { specs.qp_pbi_in_spec (length buf) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.qp_pbi_res_spec cnt (length buf) ≡ true }
+    requires { specs.qp_pbi_in_spec (length buf.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.qp_pbi_res_spec cnt (length buf.now) ≡ true }
 {
     let n = buf.len();
     if base > ric {
@@ -7527,8 +7490,8 @@ pub fn qpack_post_base_indexed_scan_kernel(buf: &[u8], base: usize, ric: usize) 
 /// (`marbhttp-h3/src/qpack.rs::QPACK_STATIC_TABLE`).
 #[total]
 pub fn qpack_literal_name_ref_scan_kernel(buf: &[u8], base: usize) -> Option<(usize, usize)>
-    requires { specs.qp_lnr_in_spec (length buf) ≡ true }
-    ensures { (cnt : usize) → (ni : usize) → result ≡ Some (cnt, ni) → specs.qp_lnr_res_spec cnt (length buf) ni ≡ true }
+    requires { specs.qp_lnr_in_spec (length buf.now) ≡ true }
+    ensures { (cnt : ℕ) → (ni : ℕ) → result ≡ Some (cnt, ni) → specs.qp_lnr_res_spec cnt (length buf.now) ni ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -7566,8 +7529,8 @@ pub fn qpack_literal_name_ref_scan_kernel(buf: &[u8], base: usize) -> Option<(us
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_post_base_name_ref_scan_kernel(buf: &[u8], base: usize, ric: usize) -> Option<usize>
-    requires { specs.qp_pbnr_in_spec (length buf) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.qp_pbnr_res_spec cnt (length buf) ≡ true }
+    requires { specs.qp_pbnr_in_spec (length buf.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.qp_pbnr_res_spec cnt (length buf.now) ≡ true }
 {
     let n = buf.len();
     if base > ric {
@@ -7603,8 +7566,8 @@ pub fn qpack_post_base_name_ref_scan_kernel(buf: &[u8], base: usize, ric: usize)
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_literal_name_val_scan_kernel(buf: &[u8]) -> Option<(usize, usize)>
-    requires { specs.qp_lnv_in_spec (length buf) ≡ true }
-    ensures { (cnt : usize) → (bytes : usize) → result ≡ Some (cnt, bytes) → specs.qp_lnv_res_spec bytes (length buf) ≡ true }
+    requires { specs.qp_lnv_in_spec (length buf.now) ≡ true }
+    ensures { (cnt : ℕ) → (bytes : ℕ) → result ≡ Some (cnt, bytes) → specs.qp_lnv_res_spec bytes (length buf.now) ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -7639,7 +7602,7 @@ pub fn qpack_literal_name_val_scan_kernel(buf: &[u8]) -> Option<(usize, usize)>
 #[total]
 pub fn qpack_enc_stream_set_capacity_kernel(insts: &[u8], max_cap: usize) -> Option<(usize, usize)>
     requires { specs.qp_scap_max_spec max_cap ≡ true }
-    ensures { (cap : usize) → (cnt : usize) → result ≡ Some (cap, cnt) → specs.qp_scap_res_spec cap max_cap cnt (length insts) ≡ true }
+    ensures { (cap : ℕ) → (cnt : ℕ) → result ≡ Some (cap, cnt) → specs.qp_scap_res_spec cap max_cap cnt (length insts.now) ≡ true }
 {
     let n = insts.len();
     let mut i: usize = 0;
@@ -7663,8 +7626,8 @@ pub fn qpack_enc_stream_set_capacity_kernel(insts: &[u8], max_cap: usize) -> Opt
 /// (`marbhttp-h3/src/qpack_enc.rs::QpackEncoder`).
 #[total]
 pub fn qpack_enc_stream_insert_nameref_kernel(buf: &[u8], live_entries: usize) -> Option<(usize, usize)>
-    requires { specs.qp_inr_in_spec (length buf) ≡ true }
-    ensures { (ins : usize) → (p : usize) → result ≡ Some (ins, p) → specs.qp_inr_res_spec p (length buf) ≡ true }
+    requires { specs.qp_inr_in_spec (length buf.now) ≡ true }
+    ensures { (ins : ℕ) → (p : ℕ) → result ≡ Some (ins, p) → specs.qp_inr_res_spec p (length buf.now) ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -7702,7 +7665,7 @@ pub fn qpack_enc_stream_insert_nameref_kernel(buf: &[u8], live_entries: usize) -
 #[total]
 pub fn qpack_enc_stream_insert_literal_kernel(buf: &[u8], table_cap: usize) -> Option<(usize, usize)>
     requires { specs.qp_ilit_cap_spec table_cap ≡ true }
-    ensures { (used : usize) → (cnt : usize) → result ≡ Some (used, cnt) → specs.qp_ilit_res_spec used table_cap ≡ true }
+    ensures { (used : ℕ) → (cnt : ℕ) → result ≡ Some (used, cnt) → specs.qp_ilit_res_spec used table_cap ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -7746,8 +7709,8 @@ pub fn qpack_enc_stream_insert_literal_kernel(buf: &[u8], table_cap: usize) -> O
 /// (`marbhttp-h3/src/qpack_enc.rs::QpackEncoder`).
 #[total]
 pub fn qpack_enc_stream_duplicate_kernel(insts: &[u8], initial_live: usize) -> Option<usize>
-    requires { specs.qp_dup_in_spec (length insts) ≡ true }
-    ensures { (live : usize) → result ≡ Some live → specs.qp_dup_res_spec live initial_live ≡ true }
+    requires { specs.qp_dup_in_spec (length insts.now) ≡ true }
+    ensures { (live : ℕ) → result ≡ Some live → specs.qp_dup_res_spec live initial_live ≡ true }
 {
     let n = insts.len();
     let mut i: usize = 0;
@@ -7771,8 +7734,8 @@ pub fn qpack_enc_stream_duplicate_kernel(insts: &[u8], initial_live: usize) -> O
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_dec_stream_section_ack_kernel(insts: &[u8], max_stream_id: u8) -> Option<(usize, u8)>
-    requires { specs.qp_ack_in_spec (length insts) ≡ true }
-    ensures { (cnt : usize) → (mx : u8) → result ≡ Some (cnt, mx) → specs.qp_ack_res_spec cnt (length insts) mx max_stream_id ≡ true }
+    requires { specs.qp_ack_in_spec (length insts.now) ≡ true }
+    ensures { (cnt : ℕ) → (mx : ℕ) → result ≡ Some (cnt, mx) → specs.qp_ack_res_spec cnt (length insts.now) mx max_stream_id ≡ true }
 {
     let n = insts.len();
     let mut i: usize = 0;
@@ -7799,7 +7762,7 @@ pub fn qpack_dec_stream_section_ack_kernel(insts: &[u8], max_stream_id: u8) -> O
 #[total]
 pub fn qpack_dec_stream_stream_cancel_kernel(insts: &[u8], active_streams: usize) -> Option<usize>
     requires { specs.qp_can_in_spec active_streams ≡ true }
-    ensures { (rem : usize) → result ≡ Some rem → specs.qp_can_res_spec rem active_streams ≡ true }
+    ensures { (rem : ℕ) → result ≡ Some rem → specs.qp_can_res_spec rem active_streams ≡ true }
 {
     let n = insts.len();
     let mut i: usize = 0;
@@ -7823,7 +7786,7 @@ pub fn qpack_dec_stream_stream_cancel_kernel(insts: &[u8], active_streams: usize
 #[total]
 pub fn qpack_dec_stream_insert_inc_kernel(insts: &[u8], total_inserted: usize) -> Option<usize>
     requires { specs.qp_inc_cap_spec total_inserted ≡ true }
-    ensures { (known : usize) → result ≡ Some known → specs.qp_inc_res_spec known total_inserted ≡ true }
+    ensures { (known : ℕ) → result ≡ Some known → specs.qp_inc_res_spec known total_inserted ≡ true }
 {
     let n = insts.len();
     let mut i: usize = 0;
@@ -7848,7 +7811,7 @@ pub fn qpack_dec_stream_insert_inc_kernel(insts: &[u8], total_inserted: usize) -
 #[total]
 pub fn qpack_blocked_streams_gate_kernel(events: &[u8], max_blocked: usize) -> Option<(usize, usize)>
     requires { specs.qp_blk_cap_spec max_blocked ≡ true }
-    ensures { (cur : usize) → (pk : usize) → result ≡ Some (cur, pk) → specs.qp_blk_res_spec cur max_blocked pk ≡ true }
+    ensures { (cur : ℕ) → (pk : ℕ) → result ≡ Some (cur, pk) → specs.qp_blk_res_spec cur max_blocked pk ≡ true }
 {
     let n = events.len();
     let mut i: usize = 0;
@@ -7881,8 +7844,8 @@ pub fn qpack_blocked_streams_gate_kernel(events: &[u8], max_blocked: usize) -> O
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_eviction_unacked_ref_guard_kernel(ref_counts: &[u16], need_evict: usize) -> Option<usize>
-    requires { specs.qp_unref_in_spec (length ref_counts) ≡ true }
-    ensures { (ev : usize) → result ≡ Some ev → specs.qp_unref_res_spec ev (length ref_counts) ≡ true }
+    requires { specs.qp_unref_in_spec (length ref_counts.now) ≡ true }
+    ensures { (ev : ℕ) → result ≡ Some ev → specs.qp_unref_res_spec ev (length ref_counts.now) ≡ true }
 {
     let n = ref_counts.len();
     let mut i: usize = 0;
@@ -7904,8 +7867,8 @@ pub fn qpack_eviction_unacked_ref_guard_kernel(ref_counts: &[u16], need_evict: u
 /// (`marbhttp-h3/src/qpack.rs::STATIC_SENSITIVE_MASK`).
 #[total]
 pub fn qpack_static_table_classify_kernel(indices: &[u8]) -> Option<(usize, usize)>
-    requires { specs.qp_st_in_spec (length indices) ≡ true }
-    ensures { (ps : usize) → (sn : usize) → result ≡ Some (ps, sn) → specs.qp_st_res_spec ps sn (length indices) ≡ true }
+    requires { specs.qp_st_in_spec (length indices.now) ≡ true }
+    ensures { (ps : ℕ) → (sn : ℕ) → result ≡ Some (ps, sn) → specs.qp_st_res_spec ps sn (length indices.now) ≡ true }
 {
     let n = indices.len();
     let mut i: usize = 0;
@@ -7931,7 +7894,7 @@ pub fn qpack_static_table_classify_kernel(indices: &[u8]) -> Option<(usize, usiz
 #[total]
 pub fn hpack_resize_evict_sequence_kernel(sizes: &[u16], new_caps: &[u16], proto_cap: usize) -> Option<(usize, usize)>
     requires { specs.hp_rseq_cap_spec proto_cap ≡ true }
-    ensures { (cur : usize) → (ev : usize) → result ≡ Some (cur, ev) → specs.hp_rseq_res_spec cur proto_cap ≡ true }
+    ensures { (cur : ℕ) → (ev : ℕ) → result ≡ Some (cur, ev) → specs.hp_rseq_res_spec cur proto_cap ≡ true }
 {
     let n = sizes.len();
     let m = new_caps.len();
@@ -7970,8 +7933,8 @@ pub fn hpack_resize_evict_sequence_kernel(sizes: &[u16], new_caps: &[u16], proto
 /// (`marbhttp-h2/src/lib.rs::validate_h2_request`).
 #[total]
 pub fn hpack_connection_header_ban_kernel(names: &[u8]) -> Option<usize>
-    requires { specs.hp_cban_in_spec (length names) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.hp_cban_res_spec cnt (length names) ≡ true }
+    requires { specs.hp_cban_in_spec (length names.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.hp_cban_res_spec cnt (length names.now) ≡ true }
 {
     let n = names.len();
     let mut pos: usize = 0;
@@ -8004,8 +7967,8 @@ pub fn hpack_connection_header_ban_kernel(names: &[u8]) -> Option<usize>
 /// (`marbhttp-h2/src/lib.rs::validate_h2_request`).
 #[total]
 pub fn hpack_pseudo_uniqueness_mask_kernel(pseudo_ids: &[u8]) -> Option<u8>
-    requires { specs.hp_puniq_in_spec (length pseudo_ids) ≡ true }
-    ensures { (m : u8) → result ≡ Some m → specs.hp_puniq_res_spec m ≡ true }
+    requires { specs.hp_puniq_in_spec (length pseudo_ids.now) ≡ true }
+    ensures { (m : ℕ) → result ≡ Some m → specs.hp_puniq_res_spec m ≡ true }
 {
     let n = pseudo_ids.len();
     let mut i: usize = 0;
@@ -8029,8 +7992,8 @@ pub fn hpack_pseudo_uniqueness_mask_kernel(pseudo_ids: &[u8]) -> Option<u8>
 /// (`marbhttp-h2/src/hpack/mod.rs::STATIC_TABLE`).
 #[total]
 pub fn hpack_static_fast_status_lookup_kernel(statuses: &[u16]) -> Option<(usize, usize)>
-    requires { specs.hp_sfl_in_spec (length statuses) ≡ true }
-    ensures { (hits : usize) → (miss : usize) → result ≡ Some (hits, miss) → specs.hp_sfl_res_spec hits miss (length statuses) ≡ true }
+    requires { specs.hp_sfl_in_spec (length statuses.now) ≡ true }
+    ensures { (hits : ℕ) → (miss : ℕ) → result ≡ Some (hits, miss) → specs.hp_sfl_res_spec hits miss (length statuses.now) ≡ true }
 {
     let n = statuses.len();
     let mut i: usize = 0;
@@ -8056,7 +8019,7 @@ pub fn hpack_static_fast_status_lookup_kernel(statuses: &[u16]) -> Option<(usize
 #[total]
 pub fn hpack_continuation_frag_budget_kernel(frag_lens: &[u32], max_block: u64, max_frags: usize) -> Option<(u64, usize)>
     requires { specs.hp_cfr_cap_spec max_frags ≡ true }
-    ensures { (tot : u64) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.hp_cfr_res_spec tot max_block cnt max_frags ≡ true }
+    ensures { (tot : ℕ) → (cnt : ℕ) → result ≡ Some (tot, cnt) → specs.hp_cfr_res_spec tot max_block cnt max_frags ≡ true }
 {
     let n = frag_lens.len();
     if n == 0 || n > max_frags {
@@ -8079,8 +8042,8 @@ pub fn hpack_continuation_frag_budget_kernel(frag_lens: &[u32], max_block: u64, 
 /// (`marbhttp-header-secure/src/huffman.rs::huffman_decode_with_flags`).
 #[total]
 pub fn hpack_huffman_short_symbol_scan_kernel(codes: &[u8]) -> Option<(usize, usize)>
-    requires { specs.hp_hss_in_spec (length codes) ≡ true }
-    ensures { (sh : usize) → (lg : usize) → result ≡ Some (sh, lg) → specs.hp_hss_res_spec sh lg (length codes) ≡ true }
+    requires { specs.hp_hss_in_spec (length codes.now) ≡ true }
+    ensures { (sh : ℕ) → (lg : ℕ) → result ≡ Some (sh, lg) → specs.hp_hss_res_spec sh lg (length codes.now) ≡ true }
 {
     let n = codes.len();
     let mut i: usize = 0;
@@ -8102,8 +8065,8 @@ pub fn hpack_huffman_short_symbol_scan_kernel(codes: &[u8]) -> Option<(usize, us
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_rel_to_abs_index_batch_kernel(rels: &[u64], base: u64) -> Option<(u64, usize)>
-    requires { specs.qp_r2a_in_spec (length rels) ≡ true }
-    ensures { (mn : u64) → (cnt : usize) → result ≡ Some (mn, cnt) → specs.qp_r2a_res_spec cnt (length rels) ≡ true }
+    requires { specs.qp_r2a_in_spec (length rels.now) ≡ true }
+    ensures { (mn : ℕ) → (cnt : ℕ) → result ≡ Some (mn, cnt) → specs.qp_r2a_res_spec cnt (length rels.now) ≡ true }
 {
     let n = rels.len();
     let mut i: usize = 0;
@@ -8126,8 +8089,8 @@ pub fn qpack_rel_to_abs_index_batch_kernel(rels: &[u64], base: u64) -> Option<(u
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_postbase_to_abs_batch_kernel(pbs: &[u64], base: u64, ric: u64) -> Option<(u64, usize)>
-    requires { specs.qp_p2a_in_spec (length pbs) ≡ true }
-    ensures { (mx : u64) → (cnt : usize) → result ≡ Some (mx, cnt) → specs.qp_p2a_res_spec cnt (length pbs) ≡ true }
+    requires { specs.qp_p2a_in_spec (length pbs.now) ≡ true }
+    ensures { (mx : ℕ) → (cnt : ℕ) → result ≡ Some (mx, cnt) → specs.qp_p2a_res_spec cnt (length pbs.now) ≡ true }
 {
     if base > ric {
         return None;
@@ -8154,7 +8117,7 @@ pub fn qpack_postbase_to_abs_batch_kernel(pbs: &[u64], base: u64, ric: u64) -> O
 #[total]
 pub fn qpack_known_received_monotonic_kernel(acked_rics: &[u64], total_inserted: u64) -> Option<u64>
     requires { specs.qp_krc_cap_spec total_inserted ≡ true }
-    ensures { (krc : u64) → result ≡ Some krc → specs.qp_krc_res_spec krc total_inserted ≡ true }
+    ensures { (krc : ℕ) → result ≡ Some krc → specs.qp_krc_res_spec krc total_inserted ≡ true }
 {
     let n = acked_rics.len();
     let mut i: usize = 0;
@@ -8176,8 +8139,8 @@ pub fn qpack_known_received_monotonic_kernel(acked_rics: &[u64], total_inserted:
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_unblock_streams_on_insert_kernel(wait_rics: &[u64], insert_count: u64) -> Option<(usize, usize)>
-    requires { specs.qp_unb_in_spec (length wait_rics) ≡ true }
-    ensures { (ready : usize) → (still : usize) → result ≡ Some (ready, still) → specs.qp_unb_res_spec ready still (length wait_rics) ≡ true }
+    requires { specs.qp_unb_in_spec (length wait_rics.now) ≡ true }
+    ensures { (ready : ℕ) → (still : ℕ) → result ≡ Some (ready, still) → specs.qp_unb_res_spec ready still (length wait_rics.now) ≡ true }
 {
     let n = wait_rics.len();
     let mut i: usize = 0;
@@ -8199,7 +8162,7 @@ pub fn qpack_unblock_streams_on_insert_kernel(wait_rics: &[u64], insert_count: u
 #[total]
 pub fn qpack_draining_index_advance_kernel(entry_sizes: &[u16], table_cap: usize) -> Option<(usize, usize)>
     requires { specs.qp_drn_cap_spec table_cap ≡ true }
-    ensures { (drn : usize) → (kept : usize) → result ≡ Some (drn, kept) → specs.qp_drn_res_spec drn kept (length entry_sizes) ≡ true }
+    ensures { (drn : ℕ) → (kept : ℕ) → result ≡ Some (drn, kept) → specs.qp_drn_res_spec drn kept (length entry_sizes.now) ≡ true }
 {
     let n = entry_sizes.len();
     let drain_target = table_cap >> 2;
@@ -8219,8 +8182,8 @@ pub fn qpack_draining_index_advance_kernel(entry_sizes: &[u16], table_cap: usize
 /// (`marbhttp-h3/src/qpack.rs::DEFAULT_QPACK_TABLE_CAPACITY`).
 #[total]
 pub fn qpack_capacity_zero_flush_kernel(caps: &[u32], ref_counts: &[u16]) -> Option<(u32, usize)>
-    requires { specs.qp_czf_in_spec (length caps) ≡ true }
-    ensures { (last : u32) → (flushes : usize) → result ≡ Some (last, flushes) → specs.qp_czf_res_spec flushes (length caps) ≡ true }
+    requires { specs.qp_czf_in_spec (length caps.now) ≡ true }
+    ensures { (last : ℕ) → (flushes : ℕ) → result ≡ Some (last, flushes) → specs.qp_czf_res_spec flushes (length caps.now) ≡ true }
 {
     let n = caps.len();
     let rlen = ref_counts.len();
@@ -8249,8 +8212,8 @@ pub fn qpack_capacity_zero_flush_kernel(caps: &[u32], ref_counts: &[u16]) -> Opt
 /// (`marbhttp-h3/src/qpack_enc.rs::EMPTY_STATIC_ENCODER`).
 #[total]
 pub fn qpack_static_only_mode_gate_kernel(is_static_flags: &[u8], table_cap: usize) -> Option<usize>
-    requires { specs.qp_som_in_spec (length is_static_flags) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.qp_som_res_spec cnt (length is_static_flags) ≡ true }
+    requires { specs.qp_som_in_spec (length is_static_flags.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.qp_som_res_spec cnt (length is_static_flags.now) ≡ true }
 {
     let n = is_static_flags.len();
     let mut i: usize = 0;
@@ -8267,8 +8230,8 @@ pub fn qpack_static_only_mode_gate_kernel(is_static_flags: &[u8], table_cap: usi
 /// (`marbhttp-header-secure/src/codec.rs::encoded_len`).
 #[total]
 pub fn qpack_huffman_vs_raw_select_kernel(raw_lens: &[u16], huff_lens: &[u16]) -> Option<(usize, usize)>
-    requires { specs.qp_hvr_in_spec (length raw_lens) (length huff_lens) ≡ true }
-    ensures { (hc : usize) → (rc : usize) → result ≡ Some (hc, rc) → specs.qp_hvr_res_spec hc rc (length raw_lens) ≡ true }
+    requires { specs.qp_hvr_in_spec (length raw_lens.now) (length huff_lens.now) ≡ true }
+    ensures { (hc : ℕ) → (rc : ℕ) → result ≡ Some (hc, rc) → specs.qp_hvr_res_spec hc rc (length raw_lens.now) ≡ true }
 {
     let n = raw_lens.len();
     if n != huff_lens.len() {
@@ -8292,8 +8255,8 @@ pub fn qpack_huffman_vs_raw_select_kernel(raw_lens: &[u16], huff_lens: &[u16]) -
 /// (`marbhttp-header-secure/src/codec.rs::StringCodecError`).
 #[total]
 pub fn string_codec_vchar_value_check_kernel(val: &[u8]) -> Option<usize>
-    requires { specs.sc_vc_in_spec (length val) ≡ true }
-    ensures { (l : usize) → result ≡ Some l → specs.sc_vc_res_spec l (length val) ≡ true }
+    requires { specs.sc_vc_in_spec (length val.now) ≡ true }
+    ensures { (l : ℕ) → result ≡ Some l → specs.sc_vc_res_spec l (length val.now) ≡ true }
 {
     let n = val.len();
     let mut i: usize = 0;
@@ -8312,7 +8275,7 @@ pub fn string_codec_vchar_value_check_kernel(val: &[u8]) -> Option<usize>
 #[total]
 pub fn qpack_ring_slot_resolve_batch_kernel(abs_ids: &[usize], head: usize, ring_cap: usize) -> Option<(usize, usize)>
     requires { specs.qp_rng_cap_spec ring_cap ≡ true }
-    ensures { (last : usize) → (cnt : usize) → result ≡ Some (last, cnt) → specs.qp_rng_res_spec last ring_cap cnt (length abs_ids) ≡ true }
+    ensures { (last : ℕ) → (cnt : ℕ) → result ≡ Some (last, cnt) → specs.qp_rng_res_spec last ring_cap cnt (length abs_ids.now) ≡ true }
 {
     if ring_cap == 0 || head >= ring_cap {
         return None;
@@ -8333,7 +8296,7 @@ pub fn qpack_ring_slot_resolve_batch_kernel(abs_ids: &[usize], head: usize, ring
 #[total]
 pub fn qpack_ack_cancel_reconcile_kernel(ops: &[u8], initial_open: usize) -> Option<(usize, usize)>
     requires { specs.qp_rec_in_spec initial_open ≡ true }
-    ensures { (rem : usize) → (done : usize) → result ≡ Some (rem, done) → specs.qp_rec_res_spec rem initial_open ≡ true }
+    ensures { (rem : ℕ) → (done : ℕ) → result ≡ Some (rem, done) → specs.qp_rec_res_spec rem initial_open ≡ true }
 {
     let n = ops.len();
     let mut i: usize = 0;
@@ -8360,7 +8323,7 @@ pub fn qpack_ack_cancel_reconcile_kernel(ops: &[u8], initial_open: usize) -> Opt
 #[total]
 pub fn qpack_peer_capacity_negotiate_kernel(peer_caps: &[u64], local_max: u64) -> Option<(u64, usize)>
     requires { specs.qp_pcn_cap_spec local_max ≡ true }
-    ensures { (eff : u64) → (cnt : usize) → result ≡ Some (eff, cnt) → specs.qp_pcn_res_spec eff local_max cnt (length peer_caps) ≡ true }
+    ensures { (eff : ℕ) → (cnt : ℕ) → result ≡ Some (eff, cnt) → specs.qp_pcn_res_spec eff local_max cnt (length peer_caps.now) ≡ true }
 {
     let n = peer_caps.len();
     let mut i: usize = 0;
@@ -8378,7 +8341,7 @@ pub fn qpack_peer_capacity_negotiate_kernel(peer_caps: &[u64], local_max: u64) -
 #[total]
 pub fn qpack_dup_refcount_budget_kernel(slot_ids: &[u16], num_slots: usize, max_refs: usize) -> Option<usize>
     requires { specs.qp_drc_cap_spec max_refs ≡ true }
-    ensures { (tot : usize) → result ≡ Some tot → specs.qp_drc_res_spec tot max_refs ≡ true }
+    ensures { (tot : ℕ) → result ≡ Some tot → specs.qp_drc_res_spec tot max_refs ≡ true }
 {
     let n = slot_ids.len();
     if n > max_refs {
@@ -8398,8 +8361,8 @@ pub fn qpack_dup_refcount_budget_kernel(slot_ids: &[u16], num_slots: usize, max_
 /// (`marbhttp-header-secure/src/huffman.rs::huffman_decode_into_slice_checked`).
 #[total]
 pub fn hpack_huffman_padding_only_reject_kernel(blocks: &[u8]) -> Option<usize>
-    requires { specs.hp_por_in_spec (length blocks) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.hp_por_res_spec cnt (length blocks) ≡ true }
+    requires { specs.hp_por_in_spec (length blocks.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.hp_por_res_spec cnt (length blocks.now) ≡ true }
 {
     let n = blocks.len();
     let mut i: usize = 0;
@@ -8420,7 +8383,7 @@ pub fn hpack_huffman_padding_only_reject_kernel(blocks: &[u8]) -> Option<usize>
 #[total]
 pub fn qpack_field_section_prefix_budget_kernel(prefix_lens: &[u8], max_prefix: usize) -> Option<(usize, usize)>
     requires { specs.qp_fpb_cap_spec max_prefix ≡ true }
-    ensures { (mx : usize) → (cnt : usize) → result ≡ Some (mx, cnt) → specs.qp_fpb_res_spec mx max_prefix cnt (length prefix_lens) ≡ true }
+    ensures { (mx : ℕ) → (cnt : ℕ) → result ≡ Some (mx, cnt) → specs.qp_fpb_res_spec mx max_prefix cnt (length prefix_lens.now) ≡ true }
 {
     let n = prefix_lens.len();
     let mut i: usize = 0;
@@ -8443,7 +8406,7 @@ pub fn qpack_field_section_prefix_budget_kernel(prefix_lens: &[u8], max_prefix: 
 #[total]
 pub fn hpack_tx_pending_log_track_kernel(events: &[u8], max_pending: usize) -> Option<(usize, usize)>
     requires { specs.hp_txp_cap_spec max_pending ≡ true }
-    ensures { (cur : usize) → (pk : usize) → result ≡ Some (cur, pk) → specs.hp_txp_res_spec cur max_pending pk ≡ true }
+    ensures { (cur : ℕ) → (pk : ℕ) → result ≡ Some (cur, pk) → specs.hp_txp_res_spec cur max_pending pk ≡ true }
 {
     let n = events.len();
     let mut i: usize = 0;
@@ -8476,8 +8439,8 @@ pub fn hpack_tx_pending_log_track_kernel(events: &[u8], max_pending: usize) -> O
 /// (`marbhttp-h2/src/hpack/decode.rs::HpackDecoder`).
 #[total]
 pub fn hpack_non_indexed_prefix_scan_kernel(buf: &[u8]) -> Option<(usize, usize)>
-    requires { specs.hp_nip_in_spec (length buf) ≡ true }
-    ensures { (wo : usize) → (nv : usize) → result ≡ Some (wo, nv) → specs.hp_nip_res_spec wo nv (length buf) ≡ true }
+    requires { specs.hp_nip_in_spec (length buf.now) ≡ true }
+    ensures { (wo : ℕ) → (nv : ℕ) → result ≡ Some (wo, nv) → specs.hp_nip_res_spec wo nv (length buf.now) ≡ true }
 {
     let n = buf.len();
     let mut i: usize = 0;
@@ -8503,7 +8466,7 @@ pub fn hpack_non_indexed_prefix_scan_kernel(buf: &[u8]) -> Option<(usize, usize)
 #[total]
 pub fn hpack_dyn_table_consistency_kernel(name_lens: &[u16], val_lens: &[u16], cap: usize) -> Option<(usize, usize)>
     requires { specs.hp_dtc_cap_spec cap ≡ true }
-    ensures { (used : usize) → (cnt : usize) → result ≡ Some (used, cnt) → specs.hp_dtc_res_spec used cap cnt (length name_lens) ≡ true }
+    ensures { (used : ℕ) → (cnt : ℕ) → result ≡ Some (used, cnt) → specs.hp_dtc_res_spec used cap cnt (length name_lens.now) ≡ true }
 {
     let n = name_lens.len();
     if n != val_lens.len() {
@@ -8526,8 +8489,8 @@ pub fn hpack_dyn_table_consistency_kernel(name_lens: &[u16], val_lens: &[u16], c
 /// (`marbhttp-header-secure/src/huffman.rs::huffman_decode`).
 #[total]
 pub fn hpack_huffman_eos_symbol_scan_kernel(words: &[u32]) -> Option<usize>
-    requires { specs.hp_esym_in_spec (length words) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.hp_esym_res_spec cnt (length words) ≡ true }
+    requires { specs.hp_esym_in_spec (length words.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.hp_esym_res_spec cnt (length words.now) ≡ true }
 {
     let n = words.len();
     let mut i: usize = 0;
@@ -8544,8 +8507,8 @@ pub fn hpack_huffman_eos_symbol_scan_kernel(words: &[u32]) -> Option<usize>
 /// (`marbhttp-h2/src/hpack/decode.rs::HpackDecoder`).
 #[total]
 pub fn hpack_size_update_prefix_order_kernel(tags: &[u8]) -> Option<(usize, usize)>
-    requires { specs.hp_suo_in_spec (length tags) ≡ true }
-    ensures { (upd : usize) → (fld : usize) → result ≡ Some (upd, fld) → specs.hp_suo_res_spec upd fld (length tags) ≡ true }
+    requires { specs.hp_suo_in_spec (length tags.now) ≡ true }
+    ensures { (upd : ℕ) → (fld : ℕ) → result ≡ Some (upd, fld) → specs.hp_suo_res_spec upd fld (length tags.now) ≡ true }
 {
     let n = tags.len();
     let mut i: usize = 0;
@@ -8572,8 +8535,8 @@ pub fn hpack_size_update_prefix_order_kernel(tags: &[u8]) -> Option<(usize, usiz
 /// (`marbhttp-h3/src/qpack_enc.rs::QpackEncoder`).
 #[total]
 pub fn qpack_encoder_opcode_histogram_kernel(ops: &[u8]) -> Option<(usize, usize, usize)>
-    requires { specs.qp_eoh_in_spec (length ops) ≡ true }
-    ensures { (ins : usize) → (cap : usize) → (dup : usize) → result ≡ Some (ins, cap, dup) → specs.qp_eoh_res_spec ins cap dup (length ops) ≡ true }
+    requires { specs.qp_eoh_in_spec (length ops.now) ≡ true }
+    ensures { (ins : ℕ) → (cap : ℕ) → (dup : ℕ) → result ≡ Some (ins, cap, dup) → specs.qp_eoh_res_spec ins cap dup (length ops.now) ≡ true }
 {
     let n = ops.len();
     let mut i: usize = 0;
@@ -8598,8 +8561,8 @@ pub fn qpack_encoder_opcode_histogram_kernel(ops: &[u8]) -> Option<(usize, usize
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_decoder_opcode_histogram_kernel(ops: &[u8]) -> Option<(usize, usize, usize)>
-    requires { specs.qp_doh_in_spec (length ops) ≡ true }
-    ensures { (ack : usize) → (can : usize) → (inc : usize) → result ≡ Some (ack, can, inc) → specs.qp_doh_res_spec ack can inc (length ops) ≡ true }
+    requires { specs.qp_doh_in_spec (length ops.now) ≡ true }
+    ensures { (ack : ℕ) → (can : ℕ) → (inc : ℕ) → result ≡ Some (ack, can, inc) → specs.qp_doh_res_spec ack can inc (length ops.now) ≡ true }
 {
     let n = ops.len();
     let mut i: usize = 0;
@@ -8624,8 +8587,8 @@ pub fn qpack_decoder_opcode_histogram_kernel(ops: &[u8]) -> Option<(usize, usize
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_abs_index_not_evicted_kernel(abs_ids: &[u64], dropped: u64, inserted: u64) -> Option<usize>
-    requires { specs.qp_ane_in_spec (length abs_ids) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.qp_ane_res_spec cnt (length abs_ids) ≡ true }
+    requires { specs.qp_ane_in_spec (length abs_ids.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.qp_ane_res_spec cnt (length abs_ids.now) ≡ true }
 {
     if dropped > inserted {
         return None;
@@ -8646,8 +8609,8 @@ pub fn qpack_abs_index_not_evicted_kernel(abs_ids: &[u64], dropped: u64, inserte
 /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
 #[total]
 pub fn qpack_zero_ric_delta_base_rule_kernel(rics: &[u64], deltas: &[u64]) -> Option<usize>
-    requires { specs.qp_zrd_in_spec (length rics) (length deltas) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.qp_zrd_res_spec cnt (length rics) ≡ true }
+    requires { specs.qp_zrd_in_spec (length rics.now) (length deltas.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.qp_zrd_res_spec cnt (length rics.now) ≡ true }
 {
     let n = rics.len();
     if n != deltas.len() {
@@ -8672,7 +8635,7 @@ pub fn qpack_zero_ric_delta_base_rule_kernel(rics: &[u64], deltas: &[u64]) -> Op
 #[total]
 pub fn qpack_sec_kv_name_max_gate_kernel(name_lens: &[u16], max_name: u16) -> Option<(u16, usize)>
     requires { specs.qp_skv_cap_spec max_name ≡ true }
-    ensures { (mx : u16) → (cnt : usize) → result ≡ Some (mx, cnt) → specs.qp_skv_res_spec mx max_name cnt (length name_lens) ≡ true }
+    ensures { (mx : ℕ) → (cnt : ℕ) → result ≡ Some (mx, cnt) → specs.qp_skv_res_spec mx max_name cnt (length name_lens.now) ≡ true }
 {
     let n = name_lens.len();
     let mut i: usize = 0;
@@ -8695,7 +8658,7 @@ pub fn qpack_sec_kv_name_max_gate_kernel(name_lens: &[u16], max_name: u16) -> Op
 #[total]
 pub fn hpack_oversized_entry_skip_kernel(entry_sizes: &[u32], max_table: u32) -> Option<(usize, usize)>
     requires { specs.hp_oes_cap_spec max_table ≡ true }
-    ensures { (ins : usize) → (skp : usize) → result ≡ Some (ins, skp) → specs.hp_oes_res_spec ins skp (length entry_sizes) ≡ true }
+    ensures { (ins : ℕ) → (skp : ℕ) → result ≡ Some (ins, skp) → specs.hp_oes_res_spec ins skp (length entry_sizes.now) ≡ true }
 {
     let n = entry_sizes.len();
     let mut i: usize = 0;
@@ -8717,8 +8680,8 @@ pub fn hpack_oversized_entry_skip_kernel(entry_sizes: &[u32], max_table: u32) ->
 /// (`marbhttp-header-secure/src/huffman.rs::huffman_encode`).
 #[total]
 pub fn huffman_compression_savings_kernel(raw_lens: &[u16], enc_lens: &[u16]) -> Option<(usize, usize)>
-    requires { specs.hf_sav_in_spec (length raw_lens) (length enc_lens) ≡ true }
-    ensures { (saved : usize) → (cnt : usize) → result ≡ Some (saved, cnt) → specs.hf_sav_res_spec cnt (length raw_lens) ≡ true }
+    requires { specs.hf_sav_in_spec (length raw_lens.now) (length enc_lens.now) ≡ true }
+    ensures { (saved : ℕ) → (cnt : ℕ) → result ≡ Some (saved, cnt) → specs.hf_sav_res_spec cnt (length raw_lens.now) ≡ true }
 {
     let n = raw_lens.len();
     if n != enc_lens.len() {
@@ -8743,8 +8706,8 @@ pub fn huffman_compression_savings_kernel(raw_lens: &[u16], enc_lens: &[u16]) ->
 /// (`marbhttp-h3/src/qpack.rs::is_capsule_protocol_true`).
 #[total]
 pub fn qpack_capsule_protocol_bool_check_kernel(val: &[u8]) -> Option<bool>
-    requires { specs.qp_cpb_in_spec (length val) ≡ true }
-    ensures { (ok : bool) → result ≡ Some ok → specs.qp_cpb_res_spec (length val) ≡ true }
+    requires { specs.qp_cpb_in_spec (length val.now) ≡ true }
+    ensures { (ok : Bool) → result ≡ Some ok → specs.qp_cpb_res_spec (length val.now) ≡ true }
 {
     let n = val.len();
     let mut start: usize = 0;
@@ -8768,8 +8731,8 @@ pub fn qpack_capsule_protocol_bool_check_kernel(val: &[u8]) -> Option<bool>
 /// (`marbhttp-h2/src/hpack/table.rs::clear`).
 #[total]
 pub fn hpack_table_clear_audit_kernel(slot_sizes: &[u16]) -> Option<(usize, usize)>
-    requires { specs.hp_clr_in_spec (length slot_sizes) ≡ true }
-    ensures { (tot : usize) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.hp_clr_res_spec cnt (length slot_sizes) ≡ true }
+    requires { specs.hp_clr_in_spec (length slot_sizes.now) ≡ true }
+    ensures { (tot : ℕ) → (cnt : ℕ) → result ≡ Some (tot, cnt) → specs.hp_clr_res_spec cnt (length slot_sizes.now) ≡ true }
 {
     let n = slot_sizes.len();
     let mut i: usize = 0;
@@ -8786,7 +8749,7 @@ pub fn hpack_table_clear_audit_kernel(slot_sizes: &[u16]) -> Option<(usize, usiz
 #[total]
 pub fn qpack_encoded_ric_range_batch_kernel(encs: &[u64], max_entries: u64) -> Option<usize>
     requires { specs.qp_err_cap_spec max_entries ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.qp_err_res_spec cnt (length encs) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.qp_err_res_spec cnt (length encs.now) ≡ true }
 {
     let full_range = max_entries.saturating_mul(2);
     let n = encs.len();
@@ -8806,7 +8769,7 @@ pub fn qpack_encoded_ric_range_batch_kernel(encs: &[u64], max_entries: u64) -> O
 #[total]
 pub fn hpack_huffman_max_decoded_bound_kernel(enc_lens: &[usize], max_out: usize) -> Option<(usize, usize)>
     requires { specs.hp_mdb_cap_spec max_out ≡ true }
-    ensures { (tot : usize) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.hp_mdb_res_spec tot max_out cnt (length enc_lens) ≡ true }
+    ensures { (tot : ℕ) → (cnt : ℕ) → result ≡ Some (tot, cnt) → specs.hp_mdb_res_spec tot max_out cnt (length enc_lens.now) ≡ true }
 {
     let n = enc_lens.len();
     let mut i: usize = 0;
@@ -8827,7 +8790,7 @@ pub fn hpack_huffman_max_decoded_bound_kernel(enc_lens: &[usize], max_out: usize
 #[total]
 pub fn qpack_section_wire_size_budget_kernel(sec_lens: &[u32], max_field_section: u64) -> Option<(u64, usize)>
     requires { specs.qp_sws_cap_spec max_field_section ≡ true }
-    ensures { (mx : u64) → (cnt : usize) → result ≡ Some (mx, cnt) → specs.qp_sws_res_spec mx max_field_section cnt (length sec_lens) ≡ true }
+    ensures { (mx : ℕ) → (cnt : ℕ) → result ≡ Some (mx, cnt) → specs.qp_sws_res_spec mx max_field_section cnt (length sec_lens.now) ≡ true }
 {
     let n = sec_lens.len();
     let mut i: usize = 0;
@@ -8850,7 +8813,7 @@ pub fn qpack_section_wire_size_budget_kernel(sec_lens: &[u32], max_field_section
 #[total]
 pub fn qpack_huffman_bit_budget_check_kernel(bit_lens: &[u32], max_bits: u64) -> Option<(u64, usize)>
     requires { specs.qp_hbb_cap_spec max_bits ≡ true }
-    ensures { (tot : u64) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.qp_hbb_res_spec tot max_bits cnt (length bit_lens) ≡ true }
+    ensures { (tot : ℕ) → (cnt : ℕ) → result ≡ Some (tot, cnt) → specs.qp_hbb_res_spec tot max_bits cnt (length bit_lens.now) ≡ true }
 {
     let n = bit_lens.len();
     let mut i: usize = 0;
@@ -8870,8 +8833,8 @@ pub fn qpack_huffman_bit_budget_check_kernel(bit_lens: &[u32], max_bits: u64) ->
 /// (`marbhttp-h2/src/hpack/mod.rs::STATIC_LEN`).
 #[total]
 pub fn hpack_static_index_bounds_check_kernel(indices: &[u8]) -> Option<usize>
-    requires { specs.hp_sib_in_spec (length indices) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.hp_sib_res_spec cnt (length indices) ≡ true }
+    requires { specs.hp_sib_in_spec (length indices.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.hp_sib_res_spec cnt (length indices.now) ≡ true }
 {
     let n = indices.len();
     let mut i: usize = 0;
@@ -9759,7 +9722,7 @@ pub mod mut_decoders {
     #[total]
     pub fn hpack_prefixed_int_encode_into_slice(val: u64, prefix_bits: u8, tag: u8, out: &mut [u8]) -> Option<usize>
         requires { specs.hp_pie_bits_spec prefix_bits ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.hp_pie_out_spec w (length out.old) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.hp_pie_out_spec w (length out.old) ≡ true }
     {
         let cap = out.len();
         if cap == 0 || prefix_bits == 0 || prefix_bits > 8 {
@@ -9794,8 +9757,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/huffman.rs::huffman_encode_into`).
     #[total]
     pub fn hpack_huffman_ascii_encode_into_slice(src: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.hp_henc_in_spec (length src) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.hp_henc_out_spec w (length out.old) ≡ true }
+        requires { specs.hp_henc_in_spec (length src.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.hp_henc_out_spec w (length out.old) ≡ true }
     {
         let n = src.len();
         let cap = out.len();
@@ -9843,8 +9806,8 @@ pub mod mut_decoders {
     /// (`marbhttp-h2/src/hpack/encode.rs::HpackEncoder`).
     #[total]
     pub fn hpack_lowercase_header_name_into_slice(name: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.hp_lcn_in_spec (length name) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.hp_lcn_out_spec w (length out.old) ≡ true }
+        requires { specs.hp_lcn_in_spec (length name.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.hp_lcn_out_spec w (length out.old) ≡ true }
     {
         let n = name.len();
         let cap = out.len();
@@ -9875,7 +9838,7 @@ pub mod mut_decoders {
     #[total]
     pub fn qpack_enc_prefix_write_into_slice(enc_ric: u8, sign: u8, delta_base: u8, out: &mut [u8]) -> Option<usize>
         requires { specs.qp_epw_sign_spec sign ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.qp_epw_out_spec w (length out.old) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.qp_epw_out_spec w (length out.old) ≡ true }
     {
         let cap = out.len();
         if cap < 2 || sign > 1 {
@@ -9916,8 +9879,8 @@ pub mod mut_decoders {
     /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
     #[total]
     pub fn qpack_dec_ack_write_into_slice(stream_ids: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.qp_daw_in_spec (length stream_ids) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.qp_daw_out_spec w (length out.old) ≡ true }
+        requires { specs.qp_daw_in_spec (length stream_ids.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.qp_daw_out_spec w (length out.old) ≡ true }
     {
         let n = stream_ids.len();
         let cap = out.len();
@@ -9943,8 +9906,8 @@ pub mod mut_decoders {
     /// (`marbhttp-h3/src/qpack.rs::QPACK_ENTRY_OVERHEAD`).
     #[total]
     pub fn qpack_dec_inc_write_into_slice(incs: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.qp_diw_in_spec (length incs) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.qp_diw_out_spec w (length out.old) ≡ true }
+        requires { specs.qp_diw_in_spec (length incs.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.qp_diw_out_spec w (length out.old) ≡ true }
     {
         let n = incs.len();
         let cap = out.len();
@@ -9970,8 +9933,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/codec.rs::encode_into`).
     #[total]
     pub fn string_codec_huffman_or_raw_into_slice(src: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.sc_raw_in_spec (length src) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.sc_raw_out_spec w (length out.old) ≡ true }
+        requires { specs.sc_raw_in_spec (length src.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.sc_raw_out_spec w (length out.old) ≡ true }
     {
         let n = src.len();
         let cap = out.len();
@@ -9995,8 +9958,8 @@ pub mod mut_decoders {
     /// (`marbhttp-h2/src/hpack/encode.rs::HpackEncoder`).
     #[total]
     pub fn hpack_literal_indexed_name_write_into_slice(idx: u8, val: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.hp_liw_in_spec (length val) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.hp_liw_out_spec w (length out.old) ≡ true }
+        requires { specs.hp_liw_in_spec (length val.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.hp_liw_out_spec w (length out.old) ≡ true }
     {
         let vlen = val.len();
         let cap = out.len();
@@ -10022,8 +9985,8 @@ pub mod mut_decoders {
     /// (`marbhttp-h2/src/hpack/encode.rs::HpackEncoder`).
     #[total]
     pub fn hpack_literal_new_name_write_into_slice(name: &[u8], val: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.hp_lnw_in_spec (length name) (length val) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.hp_lnw_out_spec w (length out.old) ≡ true }
+        requires { specs.hp_lnw_in_spec (length name.now) (length val.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.hp_lnw_out_spec w (length out.old) ≡ true }
     {
         let nlen = name.len();
         let vlen = val.len();

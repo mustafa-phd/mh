@@ -48,7 +48,7 @@ from Rattle.anti_smuggling_contracts.crate.given use
     h1_content_length_list_reconcile_loop-given,
     h2_pseudo_and_forbidden_headers_audit_loop-given
 from Rattle.anti_smuggling_contracts.specs use scan_crlf_nul_go, scan_crlf_nul_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌+◌, ◌*◌, ◌>◌, ◌≥◌, take, true, false, None
 from native.List use get_elem?
 from Rattle.anti_smuggling_contracts.crate.given use
     w12f_smug_cl_leading_zeros_and_sign_reject_exec-given,

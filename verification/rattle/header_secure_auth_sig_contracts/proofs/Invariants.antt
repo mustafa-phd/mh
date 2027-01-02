@@ -132,7 +132,7 @@ from Rattle.header_secure_auth_sig_contracts.specs use
     valid_http_sig_ids_spec,
     valid_percent_encoding_spec,
     xor_or_fold_spec
-from RattleGenerated.Prelude use Some, bit_or, drop, length, take, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use Some, bit_or, drop, length, take, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌*◌, ◌>◌, ◌≥◌, false, None
 from native.List use get_elem?
 from Rattle.header_secure_auth_sig_contracts.crate.given use
     w12_hsts_header_parse_kernel-given,
@@ -595,62 +595,36 @@ http_sig_input_components_scan_loop = record {
 
 abbrev pub http_sig_alg_token_validate {𝓁} : http_sig_alg_token_validate-given {𝓁, _}
 http_sig_alg_token_validate = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  sig_alg_tok = λ now. (now.pos ≤ now.n);
+  sig_alg_tok-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub http_sig_derived_comp_validate {𝓁} : http_sig_derived_comp_validate-given {𝓁, _}
 http_sig_derived_comp_validate = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  sig_drv_nm = λ now. (now.pos ≤ now.n);
+  sig_drv_nm-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub http_sig_field_comp_name_scan {𝓁} : http_sig_field_comp_name_scan-given {𝓁, _}
 http_sig_field_comp_name_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  sig_fld_nm = λ now. (now.pos ≤ now.n);
+  sig_fld_nm-measure = λ now. now.n - now.pos;
+  sig_fld_sep = λ now. (now.pos ≤ now.n);
+  sig_fld_sep-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub http_sig_sfv_str_escape_scan {𝓁} : http_sig_sfv_str_escape_scan-given {𝓁, _}
 http_sig_sfv_str_escape_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  sig_sfv_str = λ now. (now.pos ≤ now.n) × (now.unescaped ≤ now.max_total_bytes);
+  sig_sfv_str-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub clear_site_data_header_scan_loop {𝓁} : clear_site_data_header_scan_loop-given {𝓁, _}

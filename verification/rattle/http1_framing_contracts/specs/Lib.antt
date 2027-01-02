@@ -1,4 +1,4 @@
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌+◌, ◌&&◌, ◌||◌, ◌∷◌, not
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌+◌, ◌&&◌, ◌||◌, ◌∷◌, not, ◌≤◌
 
 abbrev pub all_eq_to : ℕ → List ℕ → Bool
 all_eq_to _ [] = true
@@ -474,3 +474,15 @@ w125f_ws_mask_spec written cap = leb written cap
 
 abbrev pub w125f_h1_cl_spec : ℕ → ℕ → Bool
 w125f_h1_cl_spec written cap = leb 19 written && leb written cap
+-- Wave 126-F authentic HTTP/1 encode & security validation kernel specs
+abbrev pub w126_h1_req_line_spec : ℕ → ℕ → ℕ → Type 0
+w126_h1_req_line_spec mlen tlen out_len = (1 ≤ mlen) × (1 ≤ tlen) × (out_len ≤ 65536)
+
+abbrev pub w126_h1_resp_line_spec : ℕ → ℕ → Type 0
+w126_h1_resp_line_spec rlen out_len = (15 ≤ out_len) × (rlen ≤ 1024)
+
+abbrev pub w126_h1_hdr_sec_spec : ℕ → ℕ → Type 0
+w126_h1_hdr_sec_spec n max_hdrs = (max_hdrs ≤ 512) × (n ≤ 65536)
+
+abbrev pub w126_h1_iovec_adv_spec : ℕ → Type 0
+w126_h1_iovec_adv_spec n = (n ≤ 65536)

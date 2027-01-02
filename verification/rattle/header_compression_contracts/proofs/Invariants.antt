@@ -158,7 +158,7 @@ from Rattle.header_compression_contracts.specs use
     count_cont_go,
     count_prefixed_int_continuations_spec,
     count_unblocked_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, false, None
 from native.List use get_elem?
 
 from Rattle.header_compression_contracts.crate.given use
@@ -612,10 +612,10 @@ hpack_static_index_bounds_scan = record {
 abbrev pub huffman_bit_length_accumulate_loop {𝓁} : huffman_bit_length_accumulate_loop-given {𝓁, _}
 huffman_bit_length_accumulate_loop = record {
   loop-i = λ now.
-    (now.n ≡ length now.data.now)
+    (now.n ≡ length now.bytes.now)
     × (now.i ≤ now.n)
     × (now.total_bits ≤ now.i * 30);
-  loop-i-measure = λ now. length now.data - now.i;
+  loop-i-measure = λ now. length now.bytes - now.i;
 }
 
 abbrev pub huffman_decode_byte_budget_loop {𝓁} : huffman_decode_byte_budget_loop-given {𝓁, _}

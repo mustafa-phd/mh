@@ -1,5 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use Bool, List, [], bit_and, cond, drop, eqb, leb, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, [], bit_and, cond, drop, eqb, leb, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌≤◌
 
 abbrev pub find_dash_dash_go : ℕ → List ℕ → ℕ
 find_dash_dash_go idx [] = idx
@@ -605,3 +605,75 @@ w125f_gzip_extra_spec written cap = leb 18 written && leb written cap
 
 abbrev pub w125f_zstd_dict_spec : ℕ → ℕ → Bool
 w125f_zstd_dict_spec written cap = leb 20 written && leb written cap
+-- Wave 126-F authentic protocol kernel specs (zstd, brotli, codec, transcode, compression_dict)
+abbrev pub w126_zstd_xxh64_stripe_round_spec : ℕ → ℕ → Type 0
+w126_zstd_xxh64_stripe_round_spec n lim = (n ≤ lim)
+
+abbrev pub w126_zstd_rle128_cache_fill_spec : ℕ → ℕ → Type 0
+w126_zstd_rle128_cache_fill_spec out_len count = (count ≤ out_len)
+
+abbrev pub w126_zstd_fse_threshold_spec : ℕ → ℕ → Type 0
+w126_zstd_fse_threshold_spec n acc_log = (acc_log ≤ 15) × (n ≤ 65536)
+
+abbrev pub w126_zstd_bitstream_reverse_spec : ℕ → ℕ → Type 0
+w126_zstd_bitstream_reverse_spec n max_syms = (1 ≤ n) × (max_syms ≤ 65536)
+
+abbrev pub w126_zstd_huffman_weight_spec : ℕ → ℕ → Type 0
+w126_zstd_huffman_weight_spec n max_bits = (max_bits ≤ 11) × (n ≤ 256)
+
+abbrev pub w126_zstd_frame_header_spec : ℕ → ℕ → Type 0
+w126_zstd_frame_header_spec n max_win_log = (max_win_log ≤ 31) × (n ≤ 65536)
+
+abbrev pub w126_zstd_seq_exec_emit_spec : ℕ → ℕ → ℕ → Type 0
+w126_zstd_seq_exec_emit_spec src_len out_len max_seqs = (max_seqs ≤ src_len) × (out_len ≤ 65536)
+
+abbrev pub w126_zstd_dict_entropy_slot_spec : ℕ → ℕ → Type 0
+w126_zstd_dict_entropy_slot_spec n max_tables = (max_tables ≤ 4) × (n ≤ 65536)
+
+abbrev pub w126_brotli_simple_prefix_spec : ℕ → ℕ → Type 0
+w126_brotli_simple_prefix_spec n out_len = (4 ≤ out_len) × (n ≤ 65536)
+
+abbrev pub w126_brotli_complex_prefix_spec : ℕ → ℕ → Type 0
+w126_brotli_complex_prefix_spec n max_syms = (max_syms ≤ 704) × (n ≤ 65536)
+
+abbrev pub w126_brotli_lit_context_spec : ℕ → ℕ → Type 0
+w126_brotli_lit_context_spec n mode = (mode ≤ 3) × (n ≤ 65536)
+
+abbrev pub w126_brotli_dict_transform_spec : ℕ → ℕ → Type 0
+w126_brotli_dict_transform_spec word_len out_len = (word_len ≤ out_len)
+
+abbrev pub w126_brotli_ferment_utf8_spec : ℕ → ℕ → Type 0
+w126_brotli_ferment_utf8_spec src_len out_len = (src_len ≤ out_len)
+
+abbrev pub w126_brotli_bitreader_align_spec : ℕ → ℕ → Type 0
+w126_brotli_bitreader_align_spec n bit_pos = (bit_pos ≤ 64) × (n ≤ 65536)
+
+abbrev pub w126_brotli_prefix_slot_spec : ℕ → ℕ → Type 0
+w126_brotli_prefix_slot_spec n root_bits = (root_bits ≤ 15) × (n ≤ 65536)
+
+abbrev pub w126_brotli_shared_dict_prefix_spec : ℕ → ℕ → Type 0
+w126_brotli_shared_dict_prefix_spec dict_len out_len = (dict_len ≤ 65536) × (out_len ≤ 65536)
+
+abbrev pub w126_codec_encoding_token_spec : ℕ → ℕ → Type 0
+w126_codec_encoding_token_spec n max_layers = (max_layers ≤ 8) × (n ≤ 65536)
+
+abbrev pub w126_codec_safe_out_cap_spec : ℕ → ℕ → Type 0
+w126_codec_safe_out_cap_spec n max_ratio = (max_ratio ≤ 1024) × (n ≤ 65536)
+
+abbrev pub w126_transcode_outermost_spec : ℕ → ℕ → Type 0
+w126_transcode_outermost_spec src_len out_len = (src_len ≤ out_len)
+
+abbrev pub w126_transcode_mime_spec : ℕ → Type 0
+w126_transcode_mime_spec n = (n ≤ 65536)
+
+abbrev pub w126_comp_dict_sfv_str_spec : ℕ → ℕ → Type 0
+w126_comp_dict_sfv_str_spec src_len out_len = (src_len ≤ out_len)
+
+abbrev pub w126_comp_dict_dot_path_spec : ℕ → ℕ → Type 0
+w126_comp_dict_dot_path_spec src_len out_len = (src_len ≤ out_len)
+
+abbrev pub w126_comp_dict_uri_split_spec : ℕ → Type 0
+w126_comp_dict_uri_split_spec n = (n ≤ 65536)
+
+abbrev pub w126_comp_dict_b64_hash_spec : ℕ → ℕ → Type 0
+w126_comp_dict_b64_hash_spec src_len out_len = (32 ≤ out_len) × (src_len ≤ 65536)

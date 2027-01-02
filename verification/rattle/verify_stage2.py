@@ -255,6 +255,27 @@ def audit_crate(crate_dir: str) -> list[str]:
                         if is_measure and re.search(rf"\bnow\.{ref}\.old\b", expr):
                             issues.append(f"INV_MEASURE_HAS_DOT_OLD: {fname}.{field} uses now.{ref}.old in measure")
 
+        # 3a. AnTT contract clause syntax hygiene checks (no Rust syntax in requires/ensures)
+        for ci_off, cline in enumerate(flines[: sig_end - sline + 1]):
+            cstrip = cline.split("//", 1)[0].strip()
+            if cstrip.startswith(("requires", "ensures")):
+                m_cl = re.search(r"(?:requires|ensures)\s*\{(.*)\}", cstrip)
+                if m_cl:
+                    cl_body = m_cl.group(1)
+                    cl_lno = sline + ci_off
+                    if re.search(r"\bmatch\b", cl_body):
+                        issues.append(f"CONTRACT_RUST_MATCH: {fname} (line {cl_lno}) uses Rust `match` in AnTT clause")
+                    if "⇒" in cl_body:
+                        issues.append(f"CONTRACT_BAD_ARROW: {fname} (line {cl_lno}) uses `⇒` instead of AnTT `→`")
+                    if "∧" in cl_body:
+                        issues.append(f"CONTRACT_BAD_AND: {fname} (line {cl_lno}) uses `∧` instead of AnTT `×`")
+                    if ".len()" in cl_body:
+                        issues.append(f"CONTRACT_RUST_LEN: {fname} (line {cl_lno}) uses `.len()` instead of `length <slice>.now`")
+                    if re.search(r":\s*(?:usize|u8|u16|u32|u64|i32|i64|bool)\b", cl_body):
+                        issues.append(f"CONTRACT_RUST_TYPE: {fname} (line {cl_lno}) uses Rust primitive type in AnTT clause")
+                    if re.search(r"\bspecs\.[A-Za-z0-9_-]+\(", cl_body):
+                        issues.append(f"CONTRACT_RUST_CALL: {fname} (line {cl_lno}) uses Rust call syntax `specs.fn(...)`")
+
         # 3b. Priority #1 static proof-obligation checks
         body_code_lines = [bl.split("//", 1)[0] for bl in body_lines]
         body_joined = "\n".join(body_code_lines)
@@ -501,6 +522,10 @@ _NORM_KWS = {
 
 def _struct_body_hash(body_lines: list[str]) -> str:
     norm = re.sub(r"\s+", " ", " ".join(body_lines)).strip()
+    norm = re.sub(r'b"[^"]*"', "BS", norm)
+    norm = re.sub(r"b'[^']*'", "B", norm)
+    norm = re.sub(r"\b0x[0-9a-fA-F_]+(?:u8|u16|u32|u64|usize|i32|i64)?\b", "N", norm)
+    norm = re.sub(r"\b[0-9][0-9_]*(?:u8|u16|u32|u64|usize|i32|i64)?\b", "N", norm)
     snorm = re.sub(r"\b[a-z_][a-z0-9_]*\b", lambda m: m.group(0) if m.group(0) in _NORM_KWS else "V", norm)
     return hashlib.sha256(snorm.encode("utf-8")).hexdigest()[:16]
 
@@ -613,6 +638,91 @@ def compute_stage2_metrics(rattle_root: str) -> dict[str, object]:
     }
 
 
+def _rust_ty_to_antt(ty: str) -> str:
+    t = re.sub(r"\s+", " ", ty).strip()
+    if t.startswith("&mut [") and t.endswith("]"):
+        return "MutSlice"
+    if t.startswith("&[") and t.endswith("]"):
+        return "RefSlice"
+    if t == "bool":
+        return "Bool"
+    if t in ("u8", "u16", "u32", "u64", "usize"):
+        return "ℕ"
+    if t in ("i8", "i16", "i32", "i64", "isize"):
+        return "ℤ"
+    if t == "()":
+        return "⊤"
+    if t.startswith("Option<") and t.endswith(">"):
+        return f"(Option {_rust_ty_to_antt(t[7:-1])})"
+    if t.startswith("(") and t.endswith(")"):
+        parts: list[str] = []
+        depth = 0
+        cur: list[str] = []
+        for ch in t[1:-1]:
+            if ch in "(<[":
+                depth += 1
+            elif ch in ")>]":
+                depth -= 1
+            if ch == "," and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+        if cur:
+            parts.append("".join(cur).strip())
+        return "(" + " × ".join(_rust_ty_to_antt(p) for p in parts if p) + ")"
+    return "ℕ"
+
+
+def _emit_rt_contract_module(crate_name: str, rt_text: str) -> tuple[str, int]:
+    spec_names = sorted(set(re.findall(r"\bspecs\.([A-Za-z0-9_-]+)", rt_text)))
+    lines = [
+        "from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, "
+        "cond, drop, eqb, false, item_at, leb, length, ltb, max, min, not, refl, take, true, ℕ, ℤ, ⊤, "
+        "◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌≤◌, ◌≥◌, ◌≡◌, ◌≢◌, ◌↔◌, ◌⊎◌, ◌∷◌, "
+        "RefSlice, MutSlice",
+    ]
+    if spec_names:
+        lines.append(f"from Stage2Contracts.{crate_name} use " + ", ".join(spec_names))
+    lines.append("")
+    clause_count = 0
+    for fname, sline, sig_end, _eline, flines in parse_rt_functions(rt_text):
+        sig_lines = flines[: sig_end - sline + 1]
+        sig_joined = "\n".join(l.split("//", 1)[0] for l in sig_lines)
+        m_par = re.search(r"\((.*?)\)", sig_joined, re.DOTALL)
+        binders: list[str] = []
+        if m_par:
+            for p in m_par.group(1).split(","):
+                p = p.strip()
+                if ":" in p:
+                    pn, pt = p.split(":", 1)
+                    pn = pn.strip()
+                    if pn.startswith("mut "):
+                        pn = pn[4:].strip()
+                    binders.append(f"({pn} : {_rust_ty_to_antt(pt)})")
+        m_ret = re.search(r"->\s*([^{]+?)(?=\brequires\b|\bensures\b|\{|$)", sig_joined, re.DOTALL)
+        ret_antt = _rust_ty_to_antt(m_ret.group(1)) if m_ret else "⊤"
+        for cl_line in sig_lines:
+            st = cl_line.split("//", 1)[0].strip()
+            m_cl = re.match(r"^(requires|ensures)\s*\{(.*)\}$", st)
+            if not m_cl:
+                continue
+            kind, body = m_cl.group(1), m_cl.group(2).strip()
+            if not body:
+                continue
+            body = re.sub(r"\bspecs\.", "", body)
+            clause_count += 1
+            b_all = list(binders)
+            if kind == "ensures":
+                b_all.append(f"(result : {ret_antt})")
+            lam_prefix = (" → ".join(b_all) + " → ") if b_all else ""
+            dname = f"cl_{fname}_{kind}_{clause_count}"
+            lines.append(f"abbrev pub {dname} : Type 0")
+            lines.append(f"{dname} = {lam_prefix}({body})")
+            lines.append("")
+    return "\n".join(lines) + "\n", clause_count
+
+
 def check_specs_with_antt(rattle_root: str) -> tuple[bool, str]:
     antt_bin = find_antt_bin()
     stdlib = find_antt_stdlib()
@@ -629,12 +739,20 @@ def check_specs_with_antt(rattle_root: str) -> tuple[bool, str]:
                 "pub from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, "
                 "bit_and, bit_or, bit_xor, max, min\n"
                 "pub from native.Bool use eqb, leb, ltb\n"
-                "pub from native.List use length, take, drop\n"
+                "pub from native.List use length, take, drop, get_elem? as item_at\n"
                 "pub from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌\n"
+                "pub from std.Int use ℤ\n"
                 "pub from std.List use List, [], ◌∷◌, ◌++◌\n"
                 "pub from std.Option use Option, none as None, some as Some\n"
                 "pub from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr\n"
                 "pub from std.Path use refl, ◌≡◌\n\n"
+                "pub data ⊤ : Type 0 where\n"
+                "  tt_top : ⊤\n\n"
+                "pub record RefSlice : Type 0 where\n"
+                "  pub now : List ℕ\n\n"
+                "pub record MutSlice : Type 0 where\n"
+                "  pub old : List ℕ\n"
+                "  pub now : List ℕ\n\n"
                 "infix 4 ◌>◌\n"
                 "abbrev pub ◌>◌ : ℕ → ℕ → Type 0\n"
                 "a > b = b < a\n\n"
@@ -683,7 +801,48 @@ def check_specs_with_antt(rattle_root: str) -> tuple[bool, str]:
         )
         out = (res.stdout + "\n" + res.stderr).strip()
         has_warnings = any(": warning:" in ln for ln in out.splitlines())
-        return res.returncode == 0 and not has_warnings, out
+        if res.returncode != 0 or has_warnings:
+            return False, out
+
+        # Also type-check every `requires`/`ensures` contract clause across all 18 src/lib.rt files
+        os.makedirs(os.path.join(tmp, "clauses", "src"), exist_ok=True)
+        cl_mod_lines = []
+        total_clauses = 0
+        for c in crates:
+            name = os.path.basename(c)
+            shutil.copyfile(os.path.join(c, "specs", "Lib.antt"), os.path.join(tmp, "clauses", "src", f"{name}.antt"))
+            rt_txt = open(os.path.join(c, "src", "lib.rt"), "r", encoding="utf-8").read()
+            cl_src, cl_n = _emit_rt_contract_module(name, rt_txt)
+            total_clauses += cl_n
+            with open(os.path.join(tmp, "clauses", "src", f"{name}_clauses.antt"), "w", encoding="utf-8") as fh:
+                fh.write(cl_src)
+            cl_mod_lines.append(f"pub mod {name}")
+            cl_mod_lines.append(f"pub mod {name}_clauses")
+        with open(os.path.join(tmp, "clauses", "src", "Lib.antt"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(cl_mod_lines) + "\n")
+        with open(os.path.join(tmp, "clauses", "antt-project.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "name": "Stage2Contracts",
+                    "mounts": {
+                        "std": stdlib,
+                        "native": os.path.join(stdlib, "native"),
+                        "RattleGenerated": os.path.join(tmp, "rattle_gen"),
+                    },
+                    "native-extensions": ["nat"],
+                },
+                fh,
+            )
+        res_cl = subprocess.run(
+            [antt_bin, "check", "--no-cache", os.path.join(tmp, "clauses", "src")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        out_cl = (res_cl.stdout + "\n" + res_cl.stderr).strip()
+        if res_cl.returncode != 0:
+            return False, f"CONTRACT CLAUSES ANTT CHECK FAILED ({total_clauses} clauses):\n{out_cl}"
+        return True, out + f"\n[ANTT CONTRACTS] PASS: {total_clauses} requires/ensures clauses admitted across {len(crates)} crates"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -733,6 +892,9 @@ def main() -> int:
             summary_line = [ln for ln in specs_out.splitlines() if "checked together" in ln]
             msg = summary_line[-1] if summary_line else "all specs admitted"
             print(f"[ANTT SPECS] PASS: {msg}")
+            for cl_ln in specs_out.splitlines():
+                if cl_ln.startswith("[ANTT CONTRACTS]"):
+                    print(cl_ln)
             m_adm = re.search(r"(\d+)\s+declaration\(s\)\s+admitted", msg)
             antt_admitted_str = f"{m_adm.group(1)} admitted" if m_adm else "admitted"
         else:

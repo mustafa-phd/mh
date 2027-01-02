@@ -57,7 +57,7 @@ from Rattle.web_security_cache_contracts.specs use
     all_csp_wire_bytes,
     is_csp_name_byte_spec,
     valid_csp_name_spec
-from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌>◌, ◌≥◌, ◌≢◌, take, false, None
 from native.List use get_elem?
 from Rattle.web_security_cache_contracts.crate.given use
     w12e_wsc_cache_understood_status_bitmask_exec-given,

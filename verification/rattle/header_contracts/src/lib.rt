@@ -78,14 +78,8 @@ pub fn scan_path_end_scalar(buf: &[u8], start: usize) -> usize
     requires { start ≤ length buf.now }
     ensures exact { result ≡ specs.scan_path_end_spec buf.now start }
     ensures bounds { (start ≤ result) × (result ≤ length buf.now) }
-    ensures stop_or_end {
-        (result ≡ length buf.now)
-        ⊎ ((b : ℕ) × (item_at buf.now result ≡ Some b) × ((b ≤ 32) ⊎ (127 ≤ b)))
-    }
-    ensures valid_prefix {
-        (j : ℕ) → start ≤ j → j < result
-        → (b : ℕ) → item_at buf.now j ≡ Some b → (33 ≤ b) × (b < 127)
-    }
+    ensures stop_or_end { (result ≡ length buf.now) ⊎ ((b : ℕ) × (item_at buf.now result ≡ Some b) × ((b ≤ 32) ⊎ (127 ≤ b))) }
+    ensures valid_prefix { (j : ℕ) → start ≤ j → j < result → (b : ℕ) → item_at buf.now j ≡ Some b → (33 ≤ b) × (b < 127) }
 {
     let mut i = start;
     while i < buf.len() {
@@ -173,10 +167,7 @@ pub fn decode_http_status_3digits(d0: u8, d1: u8, d2: u8) -> Option<u16>
     ensures { 57 < d1 → result ≡ None }
     ensures { d2 < 48 → result ≡ None }
     ensures { 57 < d2 → result ≡ None }
-    ensures {
-        48 ≤ d0 → d0 ≤ 57 → 48 ≤ d1 → d1 ≤ 57 → 48 ≤ d2 → d2 ≤ 57
-        → result ≡ Some ((d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48))
-    }
+    ensures { 48 ≤ d0 → d0 ≤ 57 → 48 ≤ d1 → d1 ≤ 57 → 48 ≤ d2 → d2 ≤ 57 → result ≡ Some ((d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)) }
 {
     if d0 >= 48 && d0 <= 57 && d1 >= 48 && d1 <= 57 && d2 >= 48 && d2 <= 57 {
         Some(((d0 - 48) as u16) * 100 + ((d1 - 48) as u16) * 10 + ((d2 - 48) as u16))
@@ -251,7 +242,7 @@ pub fn header_span_end_checked(off: usize, len: usize, buf_len: usize) -> Option
 pub fn content_coding_mask_has(mask: u8, bit: u8) -> bool
     requires { bit ≤ 31 }
     ensures { bit ≡ 0 → result ≡ false }
-    ensures { result ≡ true ↔ (bit ≢ 0) × (bit_and mask bit ≢ 0) }
+    ensures { (result ≡ true ↔ (bit ≢ 0)) × (bit_and mask bit ≢ 0) }
 {
     bit != 0 && (mask & bit) != 0
 }
@@ -374,17 +365,9 @@ pub fn h1_request_head_full_parse_loop(
     buf: &[u8],
     max_headers: usize,
 ) -> Option<(usize, usize, usize)>
-    requires { buf.len() ≤ 65536 }
+    requires { length buf.now ≤ 65536 }
     requires { max_headers ≤ 256 }
-    ensures {
-        match result {
-            Some((minor, headers, consumed)) ⇒
-                specs.http_version_minor_valid_spec(minor)
-                ∧ headers ≤ max_headers
-                ∧ consumed ≤ buf.len(),
-            None ⇒ true,
-        }
-    }
+    ensures { (minor : ℕ) → (headers : ℕ) → (consumed : ℕ) → result ≡ Some (minor, headers, consumed) → (specs.http_version_minor_valid_spec minor ≡ true) × (headers ≤ max_headers) × (consumed ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -455,17 +438,9 @@ pub fn h1_response_head_full_parse_loop(
     buf: &[u8],
     max_headers: usize,
 ) -> Option<(usize, usize, usize)>
-    requires { buf.len() ≤ 65536 }
+    requires { length buf.now ≤ 65536 }
     requires { max_headers ≤ 256 }
-    ensures {
-        match result {
-            Some((status, headers, consumed)) ⇒
-                specs.http1_status_code_valid_spec(status)
-                ∧ headers ≤ max_headers
-                ∧ consumed ≤ buf.len(),
-            None ⇒ true,
-        }
-    }
+    ensures { (status : ℕ) → (headers : ℕ) → (consumed : ℕ) → result ≡ Some (status, headers, consumed) → (specs.http1_status_code_valid_spec status ≡ true) × (headers ≤ max_headers) × (consumed ≤ length buf.now) }
 {
     let n = buf.len();
     if n < 15 { return None; }
@@ -528,13 +503,8 @@ pub fn h1_response_head_full_parse_loop(
 pub fn header_field_value_trim_and_validate_loop(
     buf: &[u8],
 ) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 }
-    ensures {
-        match result {
-            Some((start, end)) ⇒ specs.header_value_trim_bounds_spec(start, end, buf.len()),
-            None ⇒ true,
-        }
-    }
+    requires { length buf.now ≤ 65536 }
+    ensures { (start : ℕ) → (end : ℕ) → result ≡ Some (start, end) → (specs.header_value_trim_bounds_spec start end (length buf.now) ≡ true) }
 {
     let n = buf.len();
     let mut i: usize = 0;
@@ -565,14 +535,9 @@ pub fn header_token_list_strict_split_loop(
     buf: &[u8],
     max_tokens: usize,
 ) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 16384 }
+    requires { length buf.now ≤ 16384 }
     requires { max_tokens ≤ 256 }
-    ensures {
-        match result {
-            Some((tokens, total_len)) ⇒ tokens ≤ max_tokens ∧ total_len ≤ buf.len(),
-            None ⇒ true,
-        }
-    }
+    ensures { (tokens : ℕ) → (total_len : ℕ) → result ≡ Some (tokens, total_len) → (tokens ≤ max_tokens) × (total_len ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;

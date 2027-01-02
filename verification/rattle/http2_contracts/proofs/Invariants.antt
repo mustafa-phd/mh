@@ -124,7 +124,7 @@ from Rattle.http2_contracts.crate.given use
     h2_rfc9113_rst_stream_rate_limiter_fsm_loop-given,
     h2_rfc9113_outbound_priority_coalescing_fsm_loop-given
 from Rattle.http2_contracts.specs use apply_window_updates_spec
-from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌, ◌<◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, false, Some, None, ℕ
 from Rattle.http2_contracts.crate.given use
     w12g_h2_stream_state_transition_fsm_exec-given,
     w12g_h2_continuation_stream_lock_audit_exec-given,
@@ -171,6 +171,12 @@ from Rattle.http2_contracts.crate.given use
     w125f_h2_rst_stream_and_ping_encode_into-given,
     w125f_h2_data_padded_frame_encode_into-given,
     w125f_h2_priority_update_frame_encode_into-given
+
+from RattleGenerated.Lib use w126_h2_inbound_frame_batch_dispatch-given, w126_h2_inbound_frame_batch_dispatch-required
+from RattleGenerated.Lib use w126_h2_inbound_goaway_redundancy_gate-given, w126_h2_inbound_goaway_redundancy_gate-required
+from RattleGenerated.Lib use w126_h2_inbound_wt_capsule_varint_decode-given, w126_h2_inbound_wt_capsule_varint_decode-required
+from RattleGenerated.Lib use w126_h2_outbound_recv_window_inc_check-given, w126_h2_outbound_recv_window_inc_check-required
+from RattleGenerated.Lib use w126_h2_sched_urgency_batch_pop_into-given, w126_h2_sched_urgency_batch_pop_into-required
 
 abbrev pub apply_window_updates_batch {𝓁} : apply_window_updates_batch-given {𝓁, _}
 apply_window_updates_batch = record {
@@ -265,17 +271,8 @@ h2_goaway_and_rst_stream_trace = record {
 
 abbrev pub h2_client_preface_verify_scan {𝓁} : h2_client_preface_verify_scan-given {𝓁, _}
 h2_client_preface_verify_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub h2_frame_stream_walk_loop {𝓁} : h2_frame_stream_walk_loop-given {𝓁, _}
@@ -1250,4 +1247,39 @@ abbrev pub w125f_h2_priority_update_frame_encode_into {𝓁} : w125f_h2_priority
 w125f_h2_priority_update_frame_encode_into = record {
   w125f_h2pu_cp = λ now. (now.i ≤ length now.priority_sfv.now) × (now.pos ≤ length now.out.old);
   w125f_h2pu_cp-measure = λ now. length now.priority_sfv - now.i;
+}
+abbrev pub w126_h2_inbound_frame_batch_dispatch {g : w126_h2_inbound_frame_batch_dispatch-given} : w126_h2_inbound_frame_batch_dispatch-required g
+w126_h2_inbound_frame_batch_dispatch = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_h2_inbound_goaway_redundancy_gate {g : w126_h2_inbound_goaway_redundancy_gate-given} : w126_h2_inbound_goaway_redundancy_gate-required g
+w126_h2_inbound_goaway_redundancy_gate = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_h2_inbound_wt_capsule_varint_decode {g : w126_h2_inbound_wt_capsule_varint_decode-given} : w126_h2_inbound_wt_capsule_varint_decode-required g
+w126_h2_inbound_wt_capsule_varint_decode = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+  tvar = λ now → now.ti ≤ now.t_len;
+  tvar-measure = λ now → now.t_len - now.ti;
+  lvar = λ now → now.li ≤ now.l_len;
+  lvar-measure = λ now → now.l_len - now.li;
+}
+
+abbrev pub w126_h2_outbound_recv_window_inc_check {g : w126_h2_outbound_recv_window_inc_check-given} : w126_h2_outbound_recv_window_inc_check-required g
+w126_h2_outbound_recv_window_inc_check = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_h2_sched_urgency_batch_pop_into {g : w126_h2_sched_urgency_batch_pop_into-given} : w126_h2_sched_urgency_batch_pop_into-required g
+w126_h2_sched_urgency_batch_pop_into = record {
+  loop-urg = λ now → now.urg ≤ 8;
+  loop-urg-measure = λ now → 8 - now.urg;
+  scan = λ now → now.pos ≤ now.n;
+  scan-measure = λ now → now.n - now.pos;
 }
