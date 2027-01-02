@@ -114,6 +114,49 @@ from Rattle.http3_quic_contracts.crate.given use
 from Rattle.http3_quic_contracts.specs use is_monotone_noninc_from, is_monotone_noninc_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
+from Rattle.http3_quic_contracts.crate.given use
+    w12_quic_ack_frame_encode_into-given,
+    w12_quic_new_cid_frame_encode_into-given,
+    w12_h3_push_promise_frame_encode_into-given,
+    w12_masque_addr_req_capsule_encode_into-given
+
+from Rattle.http3_quic_contracts.crate.given use
+    w12_h3_request_stream_state_machine_kernel-given,
+    w12_h3_capsule_stream_decode_kernel-given,
+    w12_h3_wt_session_table_quota_fsm_kernel-given,
+    w12_masque_ip_route_lookup_kernel-given,
+    w12_ohttp_key_configs_list_encode_into-given
+
+from Rattle.http3_quic_contracts.crate.given use
+    w12_h3_priority_update_frame_encode_into-given,
+    w12_h3_wt_bidi_fin_state_machine_kernel-given,
+    w12_h3_control_stream_frame_order_fsm_kernel-given
+
+from Rattle.http3_quic_contracts.crate.given use
+    w12_wt_flow_control_window_ledger_kernel-given,
+    w12_wt_available_protocols_sfv_encode_into-given,
+    w12_masque_ip_route_advert_capsule_encode_into-given,
+    w12_ohttp_encap_req_header_encode_into-given,
+    w12_ohttp_encap_resp_encode_into-given,
+    w12_altsvc_authority_port_parse_kernel-given,
+    w12_masque_icmpv6_checksum_fold_kernel-given
+
+from Rattle.http3_quic_contracts.crate.given use
+    w12_h3_frame_header_encode_into-given,
+    w12_h3_settings_frame_encode_into-given,
+    w12_h3_settings_frame_decode_kernel-given,
+    w12_h3_goaway_monotonic_disposition_kernel-given,
+    w12_h3_push_stream_state_machine_kernel-given,
+    w12_h3_wt_session_lifecycle_fsm_kernel-given,
+    w12_h3_wt_close_capsule_encode_into-given,
+    w12_h3_wt_protocol_negotiate_kernel-given,
+    w12_h3_wt_origin_tuple_validate_kernel-given,
+    w12_masque_udp_datagram_encode_into-given,
+    w12_masque_ip_address_assign_capsule_encode_into-given,
+    w12_masque_ipv4_ones_comp_checksum_kernel-given,
+    w12_altsvc_entry_encode_into-given,
+    w12_altsvc_header_scan_kernel-given,
+    w12_ohttp_key_config_encode_into-given
 
 abbrev pub validate_goaway_sequence {𝓁} : validate_goaway_sequence-given {𝓁, _}
 validate_goaway_sequence = record {
@@ -1006,4 +1049,228 @@ abbrev pub h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop {𝓁} : h3_f9_q
 h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_h3_frame_header_encode_into {𝓁} : w12_h3_frame_header_encode_into-given {𝓁, _}
+w12_h3_frame_header_encode_into = record {
+  w12_h3f_cp = λ now. (now.i ≤ length now.payload.now) × (now.pos ≤ length now.out.old);
+  w12_h3f_cp-measure = λ now. length now.payload - now.i;
+}
+
+abbrev pub w12_h3_settings_frame_encode_into {𝓁} : w12_h3_settings_frame_encode_into-given {𝓁, _}
+w12_h3_settings_frame_encode_into = record {
+  w12_h3se_lp = λ now. (now.i ≤ length now.ids.now) × (now.pos ≤ length now.out.old);
+  w12_h3se_lp-measure = λ now. length now.ids - now.i;
+}
+
+abbrev pub w12_h3_settings_frame_decode_kernel {𝓁} : w12_h3_settings_frame_decode_kernel-given {𝓁, _}
+w12_h3_settings_frame_decode_kernel = record {
+  w12_h3sd_lp = λ now. now.pos ≤ length now.payload.now;
+  w12_h3sd_lp-measure = λ now. length now.payload - now.pos;
+}
+
+abbrev pub w12_h3_goaway_monotonic_disposition_kernel {𝓁} : w12_h3_goaway_monotonic_disposition_kernel-given {𝓁, _}
+w12_h3_goaway_monotonic_disposition_kernel = record {
+  w12_h3go_lp = λ now. now.i ≤ length now.goaway_ids.now;
+  w12_h3go_lp-measure = λ now. length now.goaway_ids - now.i;
+}
+
+abbrev pub w12_h3_push_stream_state_machine_kernel {𝓁} : w12_h3_push_stream_state_machine_kernel-given {𝓁, _}
+w12_h3_push_stream_state_machine_kernel = record {
+  w12_h3ps_lp = λ now. now.i ≤ length now.events.now;
+  w12_h3ps_lp-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub w12_h3_wt_session_lifecycle_fsm_kernel {𝓁} : w12_h3_wt_session_lifecycle_fsm_kernel-given {𝓁, _}
+w12_h3_wt_session_lifecycle_fsm_kernel = record {
+  w12_wtlf_lp = λ now. (now.i ≤ length now.ops.now) × (now.state ≤ 5);
+  w12_wtlf_lp-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_h3_wt_close_capsule_encode_into {𝓁} : w12_h3_wt_close_capsule_encode_into-given {𝓁, _}
+w12_h3_wt_close_capsule_encode_into = record {
+  w12_wtcl_cp = λ now. (now.i ≤ length now.msg.now) × (now.pos ≤ length now.out.old);
+  w12_wtcl_cp-measure = λ now. length now.msg - now.i;
+}
+
+abbrev pub w12_h3_wt_protocol_negotiate_kernel {𝓁} : w12_h3_wt_protocol_negotiate_kernel-given {𝓁, _}
+w12_h3_wt_protocol_negotiate_kernel = record {
+  w12_wtn_lp = λ now. now.i ≤ length now.client_protos.now;
+  w12_wtn_lp-measure = λ now. length now.client_protos - now.i;
+  w12_wtn_s = λ now. now.j ≤ length now.server_protos.now;
+  w12_wtn_s-measure = λ now. length now.server_protos - now.j;
+}
+
+abbrev pub w12_h3_wt_origin_tuple_validate_kernel {𝓁} : w12_h3_wt_origin_tuple_validate_kernel-given {𝓁, _}
+w12_h3_wt_origin_tuple_validate_kernel = record {
+  w12_wto_lp = λ now. now.i ≤ length now.origin.now;
+  w12_wto_lp-measure = λ now. length now.origin - now.i;
+}
+
+abbrev pub w12_masque_udp_datagram_encode_into {𝓁} : w12_masque_udp_datagram_encode_into-given {𝓁, _}
+w12_masque_udp_datagram_encode_into = record {
+  w12_mudp_cp = λ now. (now.i ≤ length now.payload.now) × (now.pos ≤ length now.out.old);
+  w12_mudp_cp-measure = λ now. length now.payload - now.i;
+}
+
+abbrev pub w12_masque_ip_address_assign_capsule_encode_into {𝓁} : w12_masque_ip_address_assign_capsule_encode_into-given {𝓁, _}
+w12_masque_ip_address_assign_capsule_encode_into = record {
+  w12_mipa_lp = λ now. (now.i ≤ length now.req_ids.now) × (now.pos ≤ length now.out.old);
+  w12_mipa_lp-measure = λ now. length now.req_ids - now.i;
+}
+
+abbrev pub w12_masque_ipv4_ones_comp_checksum_kernel {𝓁} : w12_masque_ipv4_ones_comp_checksum_kernel-given {𝓁, _}
+w12_masque_ipv4_ones_comp_checksum_kernel = record {
+  w12_ipcs_lp = λ now. now.i ≤ length now.hdr.now;
+  w12_ipcs_lp-measure = λ now. length now.hdr - now.i;
+}
+
+abbrev pub w12_altsvc_entry_encode_into {𝓁} : w12_altsvc_entry_encode_into-given {𝓁, _}
+w12_altsvc_entry_encode_into = record {
+  w12_ase_a = λ now. (now.i ≤ length now.alpn.now) × (now.pos ≤ length now.out.old);
+  w12_ase_a-measure = λ now. length now.alpn - now.i;
+  w12_ase_h = λ now. (now.j ≤ length now.host.now) × (now.pos ≤ length now.out.old);
+  w12_ase_h-measure = λ now. length now.host - now.j;
+}
+
+abbrev pub w12_altsvc_header_scan_kernel {𝓁} : w12_altsvc_header_scan_kernel-given {𝓁, _}
+w12_altsvc_header_scan_kernel = record {
+  w12_ass_lp = λ now. (now.i ≤ length now.hdr.now) × (now.entries ≤ now.max_entries);
+  w12_ass_lp-measure = λ now. length now.hdr - now.i;
+  w12_ass_seg = λ now. now.i ≤ length now.hdr.now;
+  w12_ass_seg-measure = λ now. length now.hdr - now.i;
+}
+
+abbrev pub w12_ohttp_key_config_encode_into {𝓁} : w12_ohttp_key_config_encode_into-given {𝓁, _}
+w12_ohttp_key_config_encode_into = record {
+  w12_okc_pk = λ now. (now.i ≤ length now.pub_key.now) × (now.pos ≤ length now.out.old);
+  w12_okc_pk-measure = λ now. length now.pub_key - now.i;
+  w12_okc_su = λ now. (now.j ≤ length now.kdf_ids.now) × (now.pos ≤ length now.out.old);
+  w12_okc_su-measure = λ now. length now.kdf_ids - now.j;
+}
+
+abbrev pub w12_wt_flow_control_window_ledger_kernel {𝓁} : w12_wt_flow_control_window_ledger_kernel-given {𝓁, _}
+w12_wt_flow_control_window_ledger_kernel = record {
+  w12_wtfc_lp = λ now. (now.i ≤ length now.ops.now) × (now.data_used ≤ now.data_limit);
+  w12_wtfc_lp-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_wt_available_protocols_sfv_encode_into {𝓁} : w12_wt_available_protocols_sfv_encode_into-given {𝓁, _}
+w12_wt_available_protocols_sfv_encode_into = record {
+  w12_wtap_o = λ now. (now.i ≤ length now.offs.now) × (now.pos ≤ length now.out.old);
+  w12_wtap_o-measure = λ now. length now.offs - now.i;
+  w12_wtap_c = λ now. (now.k ≤ now.plen) × (now.pos ≤ length now.out.old);
+  w12_wtap_c-measure = λ now. now.plen - now.k;
+}
+
+abbrev pub w12_masque_ip_route_advert_capsule_encode_into {𝓁} : w12_masque_ip_route_advert_capsule_encode_into-given {𝓁, _}
+w12_masque_ip_route_advert_capsule_encode_into = record {
+  w12_mra_lp = λ now. (now.i ≤ length now.starts.now) × (now.pos ≤ length now.out.old);
+  w12_mra_lp-measure = λ now. length now.starts - now.i;
+}
+
+abbrev pub w12_ohttp_encap_req_header_encode_into {𝓁} : w12_ohttp_encap_req_header_encode_into-given {𝓁, _}
+w12_ohttp_encap_req_header_encode_into = record {
+  w12_oreq_e = λ now. (now.i ≤ length now.enc_key.now) × (now.pos ≤ length now.out.old);
+  w12_oreq_e-measure = λ now. length now.enc_key - now.i;
+  w12_oreq_c = λ now. (now.j ≤ length now.ct.now) × (now.pos ≤ length now.out.old);
+  w12_oreq_c-measure = λ now. length now.ct - now.j;
+}
+
+abbrev pub w12_ohttp_encap_resp_encode_into {𝓁} : w12_ohttp_encap_resp_encode_into-given {𝓁, _}
+w12_ohttp_encap_resp_encode_into = record {
+  w12_oresp_n = λ now. (now.i ≤ length now.resp_nonce.now) × (now.pos ≤ length now.out.old);
+  w12_oresp_n-measure = λ now. length now.resp_nonce - now.i;
+  w12_oresp_c = λ now. (now.j ≤ length now.ct.now) × (now.pos ≤ length now.out.old);
+  w12_oresp_c-measure = λ now. length now.ct - now.j;
+}
+
+abbrev pub w12_altsvc_authority_port_parse_kernel {𝓁} : w12_altsvc_authority_port_parse_kernel-given {𝓁, _}
+w12_altsvc_authority_port_parse_kernel = record {
+  w12_asap_c = λ now. now.i ≤ length now.auth.now;
+  w12_asap_c-measure = λ now. length now.auth - now.i;
+  w12_asap_d = λ now. now.j ≤ length now.auth.now;
+  w12_asap_d-measure = λ now. length now.auth - now.j;
+}
+
+abbrev pub w12_masque_icmpv6_checksum_fold_kernel {𝓁} : w12_masque_icmpv6_checksum_fold_kernel-given {𝓁, _}
+w12_masque_icmpv6_checksum_fold_kernel = record {
+  w12_ic6_lp = λ now. now.i ≤ length now.payload.now;
+  w12_ic6_lp-measure = λ now. length now.payload - now.i;
+}
+
+abbrev pub w12_h3_priority_update_frame_encode_into {𝓁} : w12_h3_priority_update_frame_encode_into-given {𝓁, _}
+w12_h3_priority_update_frame_encode_into = record {
+  w12_h3pu_cp = λ now. (now.i ≤ length now.field_val.now) × (now.pos ≤ length now.out.old);
+  w12_h3pu_cp-measure = λ now. length now.field_val - now.i;
+}
+
+abbrev pub w12_h3_wt_bidi_fin_state_machine_kernel {𝓁} : w12_h3_wt_bidi_fin_state_machine_kernel-given {𝓁, _}
+w12_h3_wt_bidi_fin_state_machine_kernel = record {
+  w12_wtbf_lp = λ now. (now.i ≤ length now.events.now) × (now.mask ≤ 3);
+  w12_wtbf_lp-measure = λ now. length now.events - now.i;
+}
+
+abbrev pub w12_h3_control_stream_frame_order_fsm_kernel {𝓁} : w12_h3_control_stream_frame_order_fsm_kernel-given {𝓁, _}
+w12_h3_control_stream_frame_order_fsm_kernel = record {
+  w12_h3co_lp = λ now. (now.i ≤ length now.frame_types.now) × (now.accepted ≤ length now.frame_types.now);
+  w12_h3co_lp-measure = λ now. length now.frame_types - now.i;
+}
+
+abbrev pub w12_h3_request_stream_state_machine_kernel {𝓁} : w12_h3_request_stream_state_machine_kernel-given {𝓁, _}
+w12_h3_request_stream_state_machine_kernel = record {
+  w12_h3rf_lp = λ now. (now.i ≤ length now.frame_types.now) × (now.state ≤ 5);
+  w12_h3rf_lp-measure = λ now. length now.frame_types - now.i;
+}
+
+abbrev pub w12_h3_capsule_stream_decode_kernel {𝓁} : w12_h3_capsule_stream_decode_kernel-given {𝓁, _}
+w12_h3_capsule_stream_decode_kernel = record {
+  w12_h3cd_lp = λ now. now.pos ≤ length now.wire.now;
+  w12_h3cd_lp-measure = λ now. length now.wire - now.pos;
+}
+
+abbrev pub w12_h3_wt_session_table_quota_fsm_kernel {𝓁} : w12_h3_wt_session_table_quota_fsm_kernel-given {𝓁, _}
+w12_h3_wt_session_table_quota_fsm_kernel = record {
+  w12_wtst_lp = λ now. (now.i ≤ length now.ops.now) × (now.active ≤ now.max_sessions);
+  w12_wtst_lp-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_masque_ip_route_lookup_kernel {𝓁} : w12_masque_ip_route_lookup_kernel-given {𝓁, _}
+w12_masque_ip_route_lookup_kernel = record {
+  w12_mrl_lp = λ now. now.i ≤ length now.starts.now;
+  w12_mrl_lp-measure = λ now. length now.starts - now.i;
+}
+
+abbrev pub w12_ohttp_key_configs_list_encode_into {𝓁} : w12_ohttp_key_configs_list_encode_into-given {𝓁, _}
+w12_ohttp_key_configs_list_encode_into = record {
+  w12_okl_o = λ now. (now.i ≤ length now.offs.now) × (now.pos ≤ length now.out.old);
+  w12_okl_o-measure = λ now. length now.offs - now.i;
+  w12_okl_c = λ now. (now.k ≤ now.clen) × (now.pos ≤ length now.out.old);
+  w12_okl_c-measure = λ now. now.clen - now.k;
+}
+
+abbrev pub w12_quic_ack_frame_encode_into {𝓁} : w12_quic_ack_frame_encode_into-given {𝓁, _}
+w12_quic_ack_frame_encode_into = record {
+  w12_qae_lp = λ now. (now.i ≤ length now.gaps.now) × (now.pos ≤ length now.out.old);
+  w12_qae_lp-measure = λ now. length now.gaps - now.i;
+}
+
+abbrev pub w12_quic_new_cid_frame_encode_into {𝓁} : w12_quic_new_cid_frame_encode_into-given {𝓁, _}
+w12_quic_new_cid_frame_encode_into = record {
+  w12_qnc_c = λ now. (now.i ≤ length now.cid.now) × (now.pos ≤ length now.out.old);
+  w12_qnc_c-measure = λ now. length now.cid - now.i;
+  w12_qnc_t = λ now. (now.j ≤ 16) × (now.pos ≤ length now.out.old);
+  w12_qnc_t-measure = λ now. 16 - now.j;
+}
+
+abbrev pub w12_h3_push_promise_frame_encode_into {𝓁} : w12_h3_push_promise_frame_encode_into-given {𝓁, _}
+w12_h3_push_promise_frame_encode_into = record {
+  w12_h3pp_cp = λ now. (now.i ≤ length now.encoded_hdrs.now) × (now.pos ≤ length now.out.old);
+  w12_h3pp_cp-measure = λ now. length now.encoded_hdrs - now.i;
+}
+
+abbrev pub w12_masque_addr_req_capsule_encode_into {𝓁} : w12_masque_addr_req_capsule_encode_into-given {𝓁, _}
+w12_masque_addr_req_capsule_encode_into = record {
+  w12_mar_lp = λ now. (now.i ≤ length now.req_ids.now) × (now.pos ≤ length now.out.old);
+  w12_mar_lp-measure = λ now. length now.req_ids - now.i;
 }

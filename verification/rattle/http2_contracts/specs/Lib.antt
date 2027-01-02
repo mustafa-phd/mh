@@ -488,3 +488,153 @@ h2_f9_h2set_bytes_spec used cap = leb used cap
 
 abbrev pub h2_f9_h2set_entries_spec : ℕ → ℕ → Bool
 h2_f9_h2set_entries_spec cnt cap = leb cnt cap
+
+abbrev pub w12_h2_fh_enc_spec : ℕ → ℕ → Bool
+w12_h2_fh_enc_spec written cap = leb 9 written && leb written cap
+
+abbrev pub w12_h2_fh_dec_spec : ℕ → ℕ → Bool
+w12_h2_fh_dec_spec plen max_f = leb plen max_f
+
+abbrev pub w12_h2_set_enc_spec : ℕ → ℕ → Bool
+w12_h2_set_enc_spec written cap = leb 9 written && leb written cap
+
+abbrev pub w12_h2_set_dec_spec : ℕ → ℕ → Bool
+w12_h2_set_dec_spec cnt n = leb cnt n
+
+abbrev pub w12_h2_st_fsm_spec : ℕ → Bool
+w12_h2_st_fsm_spec st = leb st 6
+
+abbrev pub w12_h2_fc_win_spec : ℕ → Bool
+w12_h2_fc_win_spec win = leb win 2147483647
+
+abbrev pub w12_h2_goaway_enc_spec : ℕ → ℕ → Bool
+w12_h2_goaway_enc_spec written cap = leb 17 written && leb written cap
+
+abbrev pub w12_h2_winupd_enc_spec : ℕ → ℕ → Bool
+w12_h2_winupd_enc_spec written cap = eqb written 13 && leb 13 cap
+
+abbrev pub w12_h2_rst_enc_spec : ℕ → ℕ → Bool
+w12_h2_rst_enc_spec written cap = eqb written 13 && leb 13 cap
+
+abbrev pub w12_h2_ping_enc_spec : ℕ → ℕ → Bool
+w12_h2_ping_enc_spec written cap = eqb written 17 && leb 17 cap
+
+abbrev pub w12_h2_cont_fsm_spec : ℕ → ℕ → Bool
+w12_h2_cont_fsm_spec blocks n = leb blocks n
+
+abbrev pub w12_h2_bdp_spec : ℕ → ℕ → Bool
+w12_h2_bdp_spec win max_w = leb win max_w
+
+abbrev pub w12_h2_h2c_det_spec : ℕ → Bool
+w12_h2_h2c_det_spec proto = leb proto 3
+
+abbrev pub w12_h2_prio_sched_spec : ℕ → ℕ → Bool
+w12_h2_prio_sched_spec dispatches n = leb dispatches n
+
+abbrev pub w12_h2_pad_strip_spec : ℕ → ℕ → Bool
+w12_h2_pad_strip_spec data_len n = leb data_len n
+
+abbrev pub w12_h2_pref_enc_spec : ℕ → ℕ → Bool
+w12_h2_pref_enc_spec written cap = eqb written 24 && leb 24 cap
+
+abbrev pub w12_h2_settings_frame_payload_decode_exec_spec : ℕ → ℕ → Bool
+w12_h2_settings_frame_payload_decode_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_settings_frame_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_h2_settings_frame_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_window_update_delta_ledger_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_h2_window_update_delta_ledger_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_ping_frame_echo_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_h2_ping_frame_echo_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_rst_stream_rapid_reset_guard_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_h2_rst_stream_rapid_reset_guard_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_data_frame_padding_strip_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_h2_data_frame_padding_strip_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_stream_id_monotonic_parity_audit_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_h2_stream_id_monotonic_parity_audit_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_preface_client_magic_verify_exec_spec : ℕ → ℕ → Bool
+w12_h2_preface_client_magic_verify_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_frame_header_9byte_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_h2_frame_header_9byte_encode_into_slice_spec a0 a1 a2 a3 a4 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_priority_update_frame_parse_exec_spec : ℕ → ℕ → Bool
+w12_h2_priority_update_frame_parse_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_header_list_size_accounting_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_h2_header_list_size_accounting_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h2_flow_control_send_quota_split_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_h2_flow_control_send_quota_split_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+abbrev pub w12g_h2_stream_state_transition_fsm_exec_spec : ℕ → ℕ → Bool
+w12g_h2_stream_state_transition_fsm_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_continuation_stream_lock_audit_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12g_h2_continuation_stream_lock_audit_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_goaway_frame_encode_v2_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12g_h2_goaway_frame_encode_v2_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_rst_stream_frame_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12g_h2_rst_stream_frame_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_window_update_frame_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12g_h2_window_update_frame_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_empty_frame_flood_guard_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12g_h2_empty_frame_flood_guard_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_ping_flood_budget_guard_exec_spec : ℕ → ℕ → ℕ → Bool
+w12g_h2_ping_flood_budget_guard_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_settings_initial_window_delta_adjust_exec_spec : ℕ → ℕ → ℕ → Bool
+w12g_h2_settings_initial_window_delta_adjust_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_push_promise_disable_audit_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12g_h2_push_promise_disable_audit_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_content_length_vs_data_sum_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12g_h2_content_length_vs_data_sum_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_frame_stream_zero_rule_audit_exec_spec : ℕ → ℕ → ℕ → Bool
+w12g_h2_frame_stream_zero_rule_audit_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_h2c_upgrade_settings_b64url_decode_exec_spec : ℕ → ℕ → Bool
+w12g_h2_h2c_upgrade_settings_b64url_decode_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_alt_svc_frame_payload_parse_exec_spec : ℕ → ℕ → Bool
+w12g_h2_alt_svc_frame_payload_parse_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h2_origin_frame_entries_parse_exec_spec : ℕ → ℕ → ℕ → Bool
+w12g_h2_origin_frame_entries_parse_exec_spec a0 a1 out = leb out 18446744073709551615

@@ -59,6 +59,34 @@ from Rattle.web_security_cache_contracts.specs use
     valid_csp_name_spec
 from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
+from Rattle.web_security_cache_contracts.crate.given use
+    w12e_wsc_cache_understood_status_bitmask_exec-given,
+    w12e_wsc_cache_request_directives_gate_exec-given,
+    w12e_wsc_cdn_decoded_eq_percent_compare_exec-given,
+    w12e_wsc_cdn_cache_control_encode_into_slice-given,
+    w12e_wsc_proxy_status_sfv_token_validate_exec-given,
+    w12e_wsc_proxy_status_entry_encode_into_slice-given,
+    w12e_wsc_pool_mux_heap_capacity_scan_exec-given,
+    w12e_wsc_pool_key_sni_alpn_proxy_match_exec-given,
+    w12e_wsc_csp_directive_list_audit_exec-given,
+    w12e_wsc_hsts_directives_parse_exec-given,
+    w12e_wsc_cors_origin_exact_match_exec-given,
+    w12e_wsc_cdn_cache_status_forward_parse_exec-given,
+    w12e_wsc_pool_idle_global_evict_batch_exec-given,
+    w12e_wsc_cache_key_canonical_encode_into_slice-given
+from Rattle.web_security_cache_contracts.crate.given use
+    w12_wsc_cache_heuristic_status_and_age_exec-given,
+    w12_wsc_cache_vary_fields_normalize_into_slice-given,
+    w12_wsc_cdn_cache_control_parse_exec-given,
+    w12_wsc_cdn_no_vary_search_filter_into_slice-given,
+    w12_wsc_cdn_cache_status_encode_into_slice-given,
+    w12_wsc_proxy_status_str_param_encode_into_slice-given,
+    w12_wsc_proxy_status_error_hash_scan_exec-given,
+    w12_wsc_proxy_status_entries_bound_scan_exec-given,
+    w12_wsc_pool_key_origin_hash_eq_exec-given,
+    w12_wsc_pool_proto_preference_and_evict_exec-given,
+    w12_wsc_cache_revalidation_etag_match_exec-given,
+    w12_wsc_cache_expires_parts_epoch_exec-given
 
 abbrev pub validate_csp_wire_slice {𝓁} : validate_csp_wire_slice-given {𝓁, _}
 validate_csp_wire_slice = record {
@@ -553,4 +581,193 @@ abbrev pub wsc_f9_csp_directive_keyword_hash_source_fsm_loop {𝓁} : wsc_f9_csp
 wsc_f9_csp_directive_keyword_hash_source_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_wsc_cache_heuristic_status_and_age_exec {𝓁} : w12_wsc_cache_heuristic_status_and_age_exec-given {𝓁, _}
+w12_wsc_cache_heuristic_status_and_age_exec = record {
+  w12_wsc_age_loop = λ now. (now.i ≤ now.cap) × (now.fresh_cnt ≤ 65535) × (now.stale_cnt ≤ 65535) × (now.heur_cnt ≤ 65535) × (now.total_ttl ≤ 1099511627775);
+  w12_wsc_age_loop-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_wsc_cache_vary_fields_normalize_into_slice {𝓁} : w12_wsc_cache_vary_fields_normalize_into_slice-given {𝓁, _}
+w12_wsc_cache_vary_fields_normalize_into_slice = record {
+  w12_wsc_vary_loop = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen) × (now.fields ≤ now.max_fields);
+  w12_wsc_vary_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_wsc_cdn_cache_control_parse_exec {𝓁} : w12_wsc_cdn_cache_control_parse_exec-given {𝓁, _}
+w12_wsc_cdn_cache_control_parse_exec = record {
+  w12_wsc_cdn_loop = λ now. (now.i ≤ now.n) × (now.directives ≤ 1024);
+  w12_wsc_cdn_loop-measure = λ now. now.n - now.i;
+  w12_wsc_cdn_tok = λ now. (now.i ≤ now.n);
+  w12_wsc_cdn_tok-measure = λ now. now.n - now.i;
+  w12_wsc_cdn_val = λ now. (now.i ≤ now.n);
+  w12_wsc_cdn_val-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_wsc_cdn_no_vary_search_filter_into_slice {𝓁} : w12_wsc_cdn_no_vary_search_filter_into_slice-given {𝓁, _}
+w12_wsc_cdn_no_vary_search_filter_into_slice = record {
+  w12_wsc_nvs_outer = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen) × (now.kept ≤ now.max_params) × (now.dropped ≤ 65535);
+  w12_wsc_nvs_outer-measure = λ now. now.n - now.i;
+  w12_wsc_nvs_seg = λ now. (now.i ≤ now.n);
+  w12_wsc_nvs_seg-measure = λ now. now.n - now.i;
+  w12_wsc_nvs_cp = λ now. (now.j ≤ now.end) × (now.w ≤ now.olen);
+  w12_wsc_nvs_cp-measure = λ now. now.end - now.j;
+}
+
+abbrev pub w12_wsc_cdn_cache_status_encode_into_slice {𝓁} : w12_wsc_cdn_cache_status_encode_into_slice-given {𝓁, _}
+w12_wsc_cdn_cache_status_encode_into_slice = record {
+  w12_wsc_cs_id = λ now. (now.i ≤ now.plen) × (now.w ≤ now.olen);
+  w12_wsc_cs_id-measure = λ now. now.plen - now.i;
+}
+
+abbrev pub w12_wsc_proxy_status_str_param_encode_into_slice {𝓁} : w12_wsc_proxy_status_str_param_encode_into_slice-given {𝓁, _}
+w12_wsc_proxy_status_str_param_encode_into_slice = record {
+  w12_wsc_ps_k = λ now. (now.i ≤ now.klen) × (now.w ≤ now.olen);
+  w12_wsc_ps_k-measure = λ now. now.klen - now.i;
+  w12_wsc_ps_v = λ now. (now.j ≤ now.vlen) × (now.w ≤ now.olen);
+  w12_wsc_ps_v-measure = λ now. now.vlen - now.j;
+}
+
+abbrev pub w12_wsc_proxy_status_error_hash_scan_exec {𝓁} : w12_wsc_proxy_status_error_hash_scan_exec-given {𝓁, _}
+w12_wsc_proxy_status_error_hash_scan_exec = record {
+  w12_wsc_pe_loop = λ now. (now.i ≤ now.n) × (now.under_cnt ≤ 16);
+  w12_wsc_pe_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_wsc_proxy_status_entries_bound_scan_exec {𝓁} : w12_wsc_proxy_status_entries_bound_scan_exec-given {𝓁, _}
+w12_wsc_proxy_status_entries_bound_scan_exec = record {
+  w12_wsc_pse_loop = λ now. (now.i ≤ now.n) × (now.entries ≤ now.max_entries) × (now.params ≤ now.max_params);
+  w12_wsc_pse_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_wsc_pool_key_origin_hash_eq_exec {𝓁} : w12_wsc_pool_key_origin_hash_eq_exec-given {𝓁, _}
+w12_wsc_pool_key_origin_hash_eq_exec = record {
+  w12_wsc_pk_a = λ now. (now.i ≤ now.la);
+  w12_wsc_pk_a-measure = λ now. now.la - now.i;
+  w12_wsc_pk_b = λ now. (now.j ≤ now.lb);
+  w12_wsc_pk_b-measure = λ now. now.lb - now.j;
+  w12_wsc_pk_eq = λ now. (now.k ≤ now.la);
+  w12_wsc_pk_eq-measure = λ now. now.la - now.k;
+}
+
+abbrev pub w12_wsc_pool_proto_preference_and_evict_exec {𝓁} : w12_wsc_pool_proto_preference_and_evict_exec-given {𝓁, _}
+w12_wsc_pool_proto_preference_and_evict_exec = record {
+  w12_wsc_pool_loop = λ now. (now.i ≤ now.cap) × (now.evicted ≤ 65535);
+  w12_wsc_pool_loop-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_wsc_cache_revalidation_etag_match_exec {𝓁} : w12_wsc_cache_revalidation_etag_match_exec-given {𝓁, _}
+w12_wsc_cache_revalidation_etag_match_exec = record {
+  w12_wsc_etag_loop = λ now. (now.k ≤ now.s_rem);
+  w12_wsc_etag_loop-measure = λ now. now.s_rem - now.k;
+}
+
+abbrev pub w12_wsc_cache_expires_parts_epoch_exec {𝓁} : w12_wsc_cache_expires_parts_epoch_exec-given {𝓁, _}
+w12_wsc_cache_expires_parts_epoch_exec = record {
+  w12_wsc_exp_loop = λ now. (now.i ≤ now.cap) × (now.valid ≤ 65535) × (now.invalid ≤ 65535);
+  w12_wsc_exp_loop-measure = λ now. now.cap - now.i;
+}
+
+
+abbrev pub w12e_wsc_cache_understood_status_bitmask_exec {𝓁} : w12e_wsc_cache_understood_status_bitmask_exec-given {𝓁, _}
+w12e_wsc_cache_understood_status_bitmask_exec = record {
+  w12e_wsc_us_lp = λ now. (now.i ≤ now.n) × (now.c2xx ≤ 4095) × (now.c3xx ≤ 4095) × (now.c4xx ≤ 4095) × (now.c5xx ≤ 4095) × (now.unknown ≤ 4095);
+  w12e_wsc_us_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_wsc_cache_request_directives_gate_exec {𝓁} : w12e_wsc_cache_request_directives_gate_exec-given {𝓁, _}
+w12e_wsc_cache_request_directives_gate_exec = record {
+  w12e_wsc_cr_lp = λ now. (now.i ≤ now.cap) × (now.hits ≤ 65535) × (now.reval ≤ 65535) × (now.gate_504 ≤ 65535);
+  w12e_wsc_cr_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12e_wsc_cdn_decoded_eq_percent_compare_exec {𝓁} : w12e_wsc_cdn_decoded_eq_percent_compare_exec-given {𝓁, _}
+w12e_wsc_cdn_decoded_eq_percent_compare_exec = record {
+  w12e_wsc_deq_lp = λ now. (now.ia ≤ now.la) × (now.ib ≤ now.lb) × (now.pct_decoded ≤ 1024);
+  w12e_wsc_deq_lp-measure = λ now. (now.la - now.ia) + (now.lb - now.ib);
+}
+
+abbrev pub w12e_wsc_cdn_cache_control_encode_into_slice {𝓁} : w12e_wsc_cdn_cache_control_encode_into_slice-given {𝓁, _}
+w12e_wsc_cdn_cache_control_encode_into_slice = record {
+  w12e_wsc_cce_ns = λ now. (now.i ≤ 8) × (now.w ≤ now.olen);
+  w12e_wsc_cce_ns-measure = λ now. 8 - now.i;
+  w12e_wsc_cce_ma = λ now. (now.j ≤ 8) × (now.w ≤ now.olen);
+  w12e_wsc_cce_ma-measure = λ now. 8 - now.j;
+  w12e_wsc_cce_div = λ now. now.nd ≤ 10;
+  w12e_wsc_cce_div-measure = λ now. 10 - now.nd;
+  w12e_wsc_cce_cp = λ now. (now.k ≤ now.nd) × (now.w ≤ now.olen);
+  w12e_wsc_cce_cp-measure = λ now. now.nd - now.k;
+}
+
+abbrev pub w12e_wsc_proxy_status_sfv_token_validate_exec {𝓁} : w12e_wsc_proxy_status_sfv_token_validate_exec-given {𝓁, _}
+w12e_wsc_proxy_status_sfv_token_validate_exec = record {
+  w12e_wsc_sfvt_lp = λ now. (now.i ≤ now.n) × (now.slashes ≤ 128) × (now.colons ≤ 128);
+  w12e_wsc_sfvt_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_wsc_proxy_status_entry_encode_into_slice {𝓁} : w12e_wsc_proxy_status_entry_encode_into_slice-given {𝓁, _}
+w12e_wsc_proxy_status_entry_encode_into_slice = record {
+  w12e_wsc_pe_p = λ now. (now.i ≤ now.plen) × (now.w ≤ now.olen);
+  w12e_wsc_pe_p-measure = λ now. now.plen - now.i;
+  w12e_wsc_pe_m = λ now. (now.m ≤ 8) × (now.w ≤ now.olen);
+  w12e_wsc_pe_m-measure = λ now. 8 - now.m;
+  w12e_wsc_pe_e = λ now. (now.j ≤ now.elen) × (now.w ≤ now.olen);
+  w12e_wsc_pe_e-measure = λ now. now.elen - now.j;
+}
+
+abbrev pub w12e_wsc_pool_mux_heap_capacity_scan_exec {𝓁} : w12e_wsc_pool_mux_heap_capacity_scan_exec-given {𝓁, _}
+w12e_wsc_pool_mux_heap_capacity_scan_exec = record {
+  w12e_wsc_mux_lp = λ now. (now.i ≤ now.cap) × (now.eligible ≤ 65535) × (now.full_cnt ≤ 65535);
+  w12e_wsc_mux_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12e_wsc_pool_key_sni_alpn_proxy_match_exec {𝓁} : w12e_wsc_pool_key_sni_alpn_proxy_match_exec-given {𝓁, _}
+w12e_wsc_pool_key_sni_alpn_proxy_match_exec = record {
+  w12e_wsc_pkm_lp = λ now. (now.i ≤ now.cap) × (now.exact_hits ≤ 65535) × (now.sni_mismatch ≤ 65535) × (now.proxy_mismatch ≤ 65535);
+  w12e_wsc_pkm_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12e_wsc_csp_directive_list_audit_exec {𝓁} : w12e_wsc_csp_directive_list_audit_exec-given {𝓁, _}
+w12e_wsc_csp_directive_list_audit_exec = record {
+  w12e_wsc_csp_lp = λ now. (now.i ≤ now.n) × (now.directives ≤ 1024) × (now.unsafe_hits ≤ 1024) × (now.star_hits ≤ 1024);
+  w12e_wsc_csp_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_wsc_hsts_directives_parse_exec {𝓁} : w12e_wsc_hsts_directives_parse_exec-given {𝓁, _}
+w12e_wsc_hsts_directives_parse_exec = record {
+  w12e_wsc_hsts_lp = λ now. now.i ≤ now.n;
+  w12e_wsc_hsts_lp-measure = λ now. now.n - now.i;
+  w12e_wsc_hsts_d = λ now. (now.i ≤ now.n) × (now.digs ≤ 16);
+  w12e_wsc_hsts_d-measure = λ now. now.n - now.i;
+  w12e_wsc_hsts_sk = λ now. now.i ≤ now.n;
+  w12e_wsc_hsts_sk-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_wsc_cors_origin_exact_match_exec {𝓁} : w12e_wsc_cors_origin_exact_match_exec-given {𝓁, _}
+w12e_wsc_cors_origin_exact_match_exec = record {
+  w12e_wsc_cors_lp = λ now. now.i ≤ now.olen;
+  w12e_wsc_cors_lp-measure = λ now. now.olen - now.i;
+}
+
+abbrev pub w12e_wsc_cdn_cache_status_forward_parse_exec {𝓁} : w12e_wsc_cdn_cache_status_forward_parse_exec-given {𝓁, _}
+w12e_wsc_cdn_cache_status_forward_parse_exec = record {
+  w12e_wsc_fwd_lp = λ now. (now.i ≤ now.n) × (now.dashes ≤ 8);
+  w12e_wsc_fwd_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_wsc_pool_idle_global_evict_batch_exec {𝓁} : w12e_wsc_pool_idle_global_evict_batch_exec-given {𝓁, _}
+w12e_wsc_pool_idle_global_evict_batch_exec = record {
+  w12e_wsc_ev_lp = λ now. (now.i ≤ now.n) × (now.kept ≤ now.max_keep) × (now.evicted_age ≤ 65535) × (now.evicted_cap ≤ 65535);
+  w12e_wsc_ev_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12e_wsc_cache_key_canonical_encode_into_slice {𝓁} : w12e_wsc_cache_key_canonical_encode_into_slice-given {𝓁, _}
+w12e_wsc_cache_key_canonical_encode_into_slice = record {
+  w12e_wsc_ck_m = λ now. (now.i ≤ now.mlen) × (now.w ≤ now.olen);
+  w12e_wsc_ck_m-measure = λ now. now.mlen - now.i;
+  w12e_wsc_ck_h = λ now. (now.j ≤ now.hlen) × (now.w ≤ now.olen);
+  w12e_wsc_ck_h-measure = λ now. now.hlen - now.j;
+  w12e_wsc_ck_p = λ now. (now.k ≤ now.plen) × (now.w ≤ now.olen);
+  w12e_wsc_ck_p-measure = λ now. now.plen - now.k;
 }

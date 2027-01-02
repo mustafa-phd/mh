@@ -4286,3 +4286,653 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F12: Production Cookie, Binary HTTP (RFC 9292), and Arena Slab Kernels ===
+
+/// Models RFC 6265 `Cookie` header pair scanner with strict cookie-octet validation
+/// (`marbhttp-header-secure/src/cookie.rs::CookieIter`, `marbhttp-header-secure/src/cookie.rs::is_cookie_octets`).
+#[total]
+pub fn w12_cookie_header_pair_scan_kernel(hdr: &[u8], max_pairs: usize) -> Option<(usize, usize)>
+    requires { max_pairs ≥ 1 }
+    ensures { (p : ℕ) → (v : ℕ) → result ≡ Some (p, v) → specs.w12_cookie_pairs_spec p max_pairs ≡ true }
+{
+    let n = hdr.len();
+    let mut i: usize = 0;
+    let mut pairs: usize = 0;
+    let mut val_bytes: usize = 0;
+    'w12_ck_scan: while i < n {
+        if hdr[i] == b' ' || hdr[i] == b'\t' || hdr[i] == b';' {
+            i += 1;
+            continue;
+        }
+        let name_start = i;
+        'w12_ck_name: while i < n && hdr[i] != b'=' && hdr[i] != b';' {
+            let b = hdr[i];
+            if b <= 0x20 || b >= 0x7F || b == b',' || b == b'"' || b == b'\\' {
+                return None;
+            }
+            i += 1;
+        }
+        if i == name_start || i >= n || hdr[i] != b'=' {
+            return None;
+        }
+        i += 1;
+        let val_start = i;
+        let quoted = i < n && hdr[i] == b'"';
+        if quoted {
+            i += 1;
+        }
+        'w12_ck_val: while i < n && hdr[i] != b';' {
+            let b = hdr[i];
+            if quoted && b == b'"' {
+                i += 1;
+                break;
+            }
+            if b < 0x21 || b == b'"' || b == b',' || b == b'\\' || b >= 0x7F {
+                return None;
+            }
+            i += 1;
+        }
+        if pairs >= max_pairs {
+            return None;
+        }
+        pairs += 1;
+        let vlen = i - val_start;
+        val_bytes = val_bytes.saturating_add(vlen);
+    }
+    Some((pairs, val_bytes))
+}
+
+
+/// Models RFC 6265bis §4.1.3 `__Host-` and `__Secure-` cookie prefix security enforcement
+/// (`marbhttp-header-secure/src/cookie.rs::SetCookie`, `marbhttp-header-secure/src/cookie.rs::Cookie`).
+#[total]
+pub fn w12_cookie_prefix_policy_check_kernel(
+    name: &[u8],
+    secure: bool,
+    has_domain: bool,
+    path_is_root: bool,
+) -> Option<u8>
+    ensures { (k : ℕ) → result ≡ Some k → specs.w12_cookie_prefix_spec k ≡ true }
+{
+    let n = name.len();
+    if n >= 7
+        && name[0] == b'_'
+        && name[1] == b'_'
+        && name[2] == b'H'
+        && name[3] == b'o'
+        && name[4] == b's'
+        && name[5] == b't'
+        && name[6] == b'-'
+    {
+        if !secure || has_domain || !path_is_root {
+            return None;
+        }
+        return Some(2);
+    }
+    if n >= 9
+        && name[0] == b'_'
+        && name[1] == b'_'
+        && name[2] == b'S'
+        && name[3] == b'e'
+        && name[4] == b'c'
+        && name[5] == b'u'
+        && name[6] == b'r'
+        && name[7] == b'e'
+        && name[8] == b'-'
+    {
+        if !secure {
+            return None;
+        }
+        return Some(1);
+    }
+    Some(0)
+}
+
+
+/// Models RFC 9292 §3.5 Binary HTTP response framing indicator & status-code decoder
+/// (`marbhttp-header-secure/src/binary_http.rs::BinaryResponseHead`, `marbhttp-header-secure/src/binary_http.rs::BinaryHttpError`).
+#[total]
+pub fn w12_bhttp_response_control_decode_kernel(wire: &[u8]) -> Option<(u16, usize, bool)>
+    ensures { (st : ℕ) → (p : ℕ) → (ind : Bool) → result ≡ Some (st, p, ind) → specs.w12_bhttp_resp_dec_spec st p ≡ true }
+{
+    let n = wire.len();
+    if n < 2 {
+        return None;
+    }
+    let framing = wire[0];
+    let is_indet = if framing == 1 {
+        false
+    } else if framing == 3 {
+        true
+    } else {
+        return None;
+    };
+    let b0 = wire[1];
+    let tag = b0 >> 6;
+    if tag == 0 {
+        return None;
+    }
+    if tag == 1 {
+        if n < 3 {
+            return None;
+        }
+        let status: u16 = (((b0 & 0x3F) as u16) << 8) | (wire[2] as u16);
+        if status < 100 || status > 599 {
+            return None;
+        }
+        return Some((status, 3, is_indet));
+    }
+    None
+}
+
+
+
+
+
+/// Models RFC 9292 §3.8 Binary HTTP trailing zero-padding verification
+/// (`marbhttp-header-secure/src/binary_http.rs::BinaryHttpError`).
+#[total]
+pub fn w12_bhttp_trailing_zero_padding_verify_kernel(tail: &[u8]) -> Option<usize>
+    ensures { (p : ℕ) → result ≡ Some p → specs.w12_bhttp_pad_spec p (length tail.now) ≡ true }
+{
+    let n = tail.len();
+    let mut i: usize = 0;
+    'w12_bhpad_lp: while i < n {
+        if tail[i] != 0 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(i)
+}
+
+/// Models RFC 9292 §3.6 indeterminate-length Binary HTTP field-section terminator & line decoder
+/// (`marbhttp-header-secure/src/binary_http.rs::BinaryRequestHead`, `marbhttp-header-secure/src/binary_http.rs::Framing`).
+#[total]
+pub fn w12_bhttp_indet_field_lines_decode_kernel(wire: &[u8], max_fields: usize) -> Option<(usize, usize)>
+    requires { max_fields ≥ 1 }
+    ensures { (f : ℕ) → (p : ℕ) → result ≡ Some (f, p) → specs.w12_bhttp_indet_spec f max_fields ≡ true }
+{
+    let n = wire.len();
+    let mut pos: usize = 0;
+    let mut fields: usize = 0;
+    'w12_bhid_lp: while pos < n {
+        let nlen = wire[pos] as usize;
+        pos += 1;
+        if nlen == 0 {
+            return Some((fields, pos));
+        }
+        if nlen > 63 || nlen > n - pos {
+            return None;
+        }
+        pos += nlen;
+        if pos >= n {
+            return None;
+        }
+        let vlen = wire[pos] as usize;
+        pos += 1;
+        if vlen > 63 || vlen > n - pos {
+            return None;
+        }
+        pos += vlen;
+        if fields >= max_fields {
+            return None;
+        }
+        fields += 1;
+    }
+    None
+}
+
+/// Models RFC 6265 §5.1.3 domain-matching with label-boundary dot enforcement
+/// (`marbhttp-header-secure/src/cookie.rs::Cookie`, `marbhttp-header-secure/src/cookie.rs::SetCookie`).
+#[total]
+pub fn w12_cookie_domain_match_kernel(req_host: &[u8], cookie_dom: &[u8]) -> Option<usize>
+    ensures { (m : ℕ) → result ≡ Some m → specs.w12_ck_dom_spec m (length req_host.now) ≡ true }
+{
+    let hlen = req_host.len();
+    let dlen = cookie_dom.len();
+    if dlen == 0 || dlen > hlen {
+        return None;
+    }
+    let off = hlen - dlen;
+    if off > 0 && req_host[off - 1] != b'.' {
+        return None;
+    }
+    let mut i: usize = 0;
+    'w12_cdm_lp: while i < dlen {
+        let hb = req_host[off + i];
+        let db = cookie_dom[i];
+        let hl = if hb >= b'A' && hb <= b'Z' { hb + 32 } else { hb };
+        let dl = if db >= b'A' && db <= b'Z' { db + 32 } else { db };
+        if hl != dl {
+            return None;
+        }
+        i += 1;
+    }
+    Some(dlen)
+}
+
+/// Models RFC 6265 §5.1.4 cookie path-matching with `/` prefix boundary check
+/// (`marbhttp-header-secure/src/cookie.rs::Cookie`).
+#[total]
+pub fn w12_cookie_path_match_kernel(req_path: &[u8], cookie_path: &[u8]) -> Option<usize>
+    ensures { (m : ℕ) → result ≡ Some m → specs.w12_ck_path_spec m (length req_path.now) ≡ true }
+{
+    let rlen = req_path.len();
+    let plen = cookie_path.len();
+    if plen == 0 || plen > rlen || cookie_path[0] != b'/' {
+        return None;
+    }
+    let mut i: usize = 0;
+    'w12_cpm_lp: while i < plen {
+        if req_path[i] != cookie_path[i] {
+            return None;
+        }
+        i += 1;
+    }
+    if plen == rlen {
+        return Some(plen);
+    }
+    if cookie_path[plen - 1] == b'/' || req_path[plen] == b'/' {
+        return Some(plen);
+    }
+    None
+}
+
+/// Models `marbhttp-header-secure/src/arena.rs::FieldBlock` & `marbhttp-header-secure/src/arena.rs::INTMAP_EMPTY`
+/// case-insensitive header-name lookup across arena spans.
+#[total]
+pub fn w12_arena_header_name_index_lookup_kernel(
+    slab: &[u8],
+    offsets: &[usize],
+    lens: &[usize],
+    needle: &[u8],
+) -> Option<usize>
+    requires { length offsets.now ≡ length lens.now }
+    ensures { (idx : ℕ) → result ≡ Some idx → specs.w12_arena_lookup_spec idx (length offsets.now) ≡ true }
+{
+    let n = offsets.len();
+    let slen = slab.len();
+    let nlen = needle.len();
+    let mut i: usize = 0;
+    'w12_ahl_outer: while i < n {
+        let off = offsets[i];
+        let flen = lens[i];
+        if flen == nlen && off <= slen && flen <= slen - off {
+            let mut k: usize = 0;
+            let mut matched = true;
+            'w12_ahl_cmp: while k < nlen {
+                let sb = slab[off + k];
+                let nb = needle[k];
+                let sl = if sb >= b'A' && sb <= b'Z' { sb + 32 } else { sb };
+                let nl = if nb >= b'A' && nb <= b'Z' { nb + 32 } else { nb };
+                if sl != nl {
+                    matched = false;
+                    break;
+                }
+                k += 1;
+            }
+            if matched {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub mod w12_mut_slice_kernels {
+    /// Models RFC 6265bis `Set-Cookie` serialization with Secure, HttpOnly, SameSite, and Path into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/cookie.rs::SetCookie`, `marbhttp-header-secure/src/cookie.rs::MAX_COOKIE_LIFETIME_SECS`).
+    #[total]
+    pub fn w12_set_cookie_serialize_into(
+        name: &[u8],
+        value: &[u8],
+        path: &[u8],
+        secure: bool,
+        http_only: bool,
+        same_site: u8,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_setcookie_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        let nlen = name.len();
+        let vlen = value.len();
+        let plen = path.len();
+        if nlen == 0 || same_site > 3 {
+            return None;
+        }
+        if nlen > cap || 1 > cap - nlen || vlen > cap - nlen - 1 {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_sc_n: while i < nlen {
+            let b = name[i];
+            if b <= 0x20 || b >= 0x7F || b == b'=' || b == b';' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'=';
+        pos += 1;
+        let mut j: usize = 0;
+        'w12_sc_v: while j < vlen {
+            let b = value[j];
+            if b < 0x21 || b == b';' || b == b',' || b == b'\\' || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        if plen > 0 {
+            if cap - pos < 7 || plen > cap - pos - 7 {
+                return None;
+            }
+            let pfx: [u8; 7] = *b"; Path=";
+            out[pos] = pfx[0];
+            out[pos + 1] = pfx[1];
+            out[pos + 2] = pfx[2];
+            out[pos + 3] = pfx[3];
+            out[pos + 4] = pfx[4];
+            out[pos + 5] = pfx[5];
+            out[pos + 6] = pfx[6];
+            pos += 7;
+            let mut k: usize = 0;
+            'w12_sc_p: while k < plen {
+                let b = path[k];
+                if b < 0x20 || b == b';' || b >= 0x7F || pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                k += 1;
+            }
+        }
+        if secure {
+            if cap - pos < 8 {
+                return None;
+            }
+            let s: [u8; 8] = *b"; Secure";
+            out[pos] = s[0];
+            out[pos + 1] = s[1];
+            out[pos + 2] = s[2];
+            out[pos + 3] = s[3];
+            out[pos + 4] = s[4];
+            out[pos + 5] = s[5];
+            out[pos + 6] = s[6];
+            out[pos + 7] = s[7];
+            pos += 8;
+        }
+        if http_only {
+            if cap - pos < 10 {
+                return None;
+            }
+            let h: [u8; 10] = *b"; HttpOnly";
+            out[pos] = h[0];
+            out[pos + 1] = h[1];
+            out[pos + 2] = h[2];
+            out[pos + 3] = h[3];
+            out[pos + 4] = h[4];
+            out[pos + 5] = h[5];
+            out[pos + 6] = h[6];
+            out[pos + 7] = h[7];
+            out[pos + 8] = h[8];
+            out[pos + 9] = h[9];
+            pos += 10;
+        }
+        if same_site == 1 {
+            if cap - pos < 14 {
+                return None;
+            }
+            let l: [u8; 14] = *b"; SameSite=Lax";
+            out[pos] = l[0]; out[pos + 1] = l[1]; out[pos + 2] = l[2]; out[pos + 3] = l[3];
+            out[pos + 4] = l[4]; out[pos + 5] = l[5]; out[pos + 6] = l[6]; out[pos + 7] = l[7];
+            out[pos + 8] = l[8]; out[pos + 9] = l[9]; out[pos + 10] = l[10]; out[pos + 11] = l[11];
+            out[pos + 12] = l[12]; out[pos + 13] = l[13];
+            pos += 14;
+        } else if same_site == 2 {
+            if cap - pos < 17 {
+                return None;
+            }
+            let st: [u8; 17] = *b"; SameSite=Strict";
+            out[pos] = st[0]; out[pos + 1] = st[1]; out[pos + 2] = st[2]; out[pos + 3] = st[3];
+            out[pos + 4] = st[4]; out[pos + 5] = st[5]; out[pos + 6] = st[6]; out[pos + 7] = st[7];
+            out[pos + 8] = st[8]; out[pos + 9] = st[9]; out[pos + 10] = st[10]; out[pos + 11] = st[11];
+            out[pos + 12] = st[12]; out[pos + 13] = st[13]; out[pos + 14] = st[14]; out[pos + 15] = st[15];
+            out[pos + 16] = st[16];
+            pos += 17;
+        } else if same_site == 3 {
+            if !secure || cap - pos < 15 {
+                return None;
+            }
+            let nn: [u8; 15] = *b"; SameSite=None";
+            out[pos] = nn[0]; out[pos + 1] = nn[1]; out[pos + 2] = nn[2]; out[pos + 3] = nn[3];
+            out[pos + 4] = nn[4]; out[pos + 5] = nn[5]; out[pos + 6] = nn[6]; out[pos + 7] = nn[7];
+            out[pos + 8] = nn[8]; out[pos + 9] = nn[9]; out[pos + 10] = nn[10]; out[pos + 11] = nn[11];
+            out[pos + 12] = nn[12]; out[pos + 13] = nn[13]; out[pos + 14] = nn[14];
+            pos += 15;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9292 §3.4 Binary HTTP known-length request control-data encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/binary_http.rs::BinaryRequestHead`, `marbhttp-header-secure/src/binary_http.rs::Framing`).
+    #[total]
+    pub fn w12_bhttp_known_req_head_encode_into(
+        method: &[u8],
+        scheme: &[u8],
+        authority: &[u8],
+        path: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_bhttp_req_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        let ml = method.len();
+        let sl = scheme.len();
+        let al = authority.len();
+        let pl = path.len();
+        if ml == 0 || ml > 63 || sl == 0 || sl > 63 || al > 63 || pl == 0 || pl > 63 {
+            return None;
+        }
+        if cap < 5 || ml > cap - 5 || sl > cap - 5 - ml || al > cap - 5 - ml - sl || pl > cap - 5 - ml - sl - al {
+            return None;
+        }
+        out[0] = 0x00;
+        out[1] = ml as u8;
+        let mut pos: usize = 2;
+        let mut i: usize = 0;
+        'w12_bhr_m: while i < ml {
+            if pos >= cap { return None; }
+            out[pos] = method[i];
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap { return None; }
+        out[pos] = sl as u8;
+        pos += 1;
+        let mut j: usize = 0;
+        'w12_bhr_s: while j < sl {
+            if pos >= cap { return None; }
+            out[pos] = scheme[j];
+            pos += 1;
+            j += 1;
+        }
+        if pos >= cap { return None; }
+        out[pos] = al as u8;
+        pos += 1;
+        let mut k: usize = 0;
+        'w12_bhr_a: while k < al {
+            if pos >= cap { return None; }
+            out[pos] = authority[k];
+            pos += 1;
+            k += 1;
+        }
+        if pos >= cap { return None; }
+        out[pos] = pl as u8;
+        pos += 1;
+        let mut m: usize = 0;
+        'w12_bhr_p: while m < pl {
+            if pos >= cap { return None; }
+            out[pos] = path[m];
+            pos += 1;
+            m += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9292 §3.6 Binary HTTP field-line (name-len + name + val-len + val) encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/binary_http.rs::to_verified_http1_into`).
+    #[total]
+    pub fn w12_bhttp_field_section_encode_into(
+        name: &[u8],
+        val: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_bhttp_hdr_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        let nl = name.len();
+        let vl = val.len();
+        if nl == 0 || nl > 63 || vl > 63 || cap < 2 || nl > cap - 2 || vl > cap - 2 - nl {
+            return None;
+        }
+        out[0] = nl as u8;
+        let mut pos: usize = 1;
+        let mut i: usize = 0;
+        'w12_bhf_n: while i < nl {
+            let b = name[i];
+            if (b >= b'A' && b <= b'Z') || b <= 0x20 || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = vl as u8;
+        pos += 1;
+        let mut j: usize = 0;
+        'w12_bhf_v: while j < vl {
+            let b = val[j];
+            if b == b'\r' || b == b'\n' || b == 0 || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        Some(pos)
+    }
+    /// Models `marbhttp-header-secure/src/arena.rs::InlineSlab` & `marbhttp-header-secure/src/arena.rs::ensure_inline`
+    /// bump-copy into mutable inline slab `&mut [u8]`.
+    #[total]
+    pub fn w12_arena_inline_slab_push_into(
+        used: usize,
+        src: &[u8],
+        slab: &mut [u8],
+    ) -> Option<(usize, usize)>
+        ensures { (off : ℕ) → (end_u : ℕ) → result ≡ Some (off, end_u) → specs.w12_arena_slab_spec end_u (length slab.old) ≡ true }
+    {
+        let cap = slab.len();
+        let slen = src.len();
+        if used > cap || slen > cap - used {
+            return None;
+        }
+        let mut pos: usize = used;
+        let mut i: usize = 0;
+        'w12_aslab_cp: while i < slen {
+            if pos >= cap {
+                return None;
+            }
+            slab[pos] = src[i];
+            pos += 1;
+            i += 1;
+        }
+        Some((used, pos))
+    }
+    /// Models `marbhttp-header-secure/src/arena.rs::FieldBlock` & `marbhttp-header-secure/src/arena.rs::ArenaEntry`
+    /// span compaction into `&mut [u8]`.
+    #[total]
+    pub fn w12_arena_field_block_compact_into(
+        src: &[u8],
+        offsets: &[usize],
+        lens: &[usize],
+        dst: &mut [u8],
+    ) -> Option<usize>
+        requires { length offsets.now ≡ length lens.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_arena_copy_spec w (length dst.old) ≡ true }
+    {
+        let n = offsets.len();
+        let slen_tot = src.len();
+        let cap = dst.len();
+        let mut out_pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_afbc_lp: while i < n {
+            let off = offsets[i];
+            let slen = lens[i];
+            if off > slen_tot || slen > slen_tot - off || slen > cap - out_pos {
+                return None;
+            }
+            let mut k: usize = 0;
+            'w12_afbc_cp: while k < slen {
+                if out_pos >= cap || k >= slen_tot - off {
+                    return None;
+                }
+                dst[out_pos] = src[off + k];
+                out_pos += 1;
+                k += 1;
+            }
+            i += 1;
+        }
+        Some(out_pos)
+    }
+    /// Models RFC 9110 IMF-fixdate 29-byte HTTP-date formatting into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/cookie.rs::HttpDate`).
+    #[total]
+    pub fn w12_http_date_imf_format_into(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        min: u8,
+        sec: u8,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_http_date_enc_spec w (length out.old) ≡ true }
+    {
+        if out.len() < 29 || year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59 {
+            return None;
+        }
+        out[0] = b'T'; out[1] = b'h'; out[2] = b'u'; out[3] = b','; out[4] = b' ';
+        out[5] = b'0' + (day / 10);
+        out[6] = b'0' + (day % 10);
+        out[7] = b' ';
+        out[8] = b'J'; out[9] = b'a'; out[10] = b'n';
+        out[11] = b' ';
+        out[12] = b'0' + ((year / 1000) % 10) as u8;
+        out[13] = b'0' + ((year / 100) % 10) as u8;
+        out[14] = b'0' + ((year / 10) % 10) as u8;
+        out[15] = b'0' + (year % 10) as u8;
+        out[16] = b' ';
+        out[17] = b'0' + (hour / 10);
+        out[18] = b'0' + (hour % 10);
+        out[19] = b':';
+        out[20] = b'0' + (min / 10);
+        out[21] = b'0' + (min % 10);
+        out[22] = b':';
+        out[23] = b'0' + (sec / 10);
+        out[24] = b'0' + (sec % 10);
+        out[25] = b' '; out[26] = b'G'; out[27] = b'M'; out[28] = b'T';
+        Some(29)
+    }
+}

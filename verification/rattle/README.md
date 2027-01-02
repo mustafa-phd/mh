@@ -36,7 +36,9 @@ During interactive proof development on a target `NAME`:
 ## Proof & Contract Rules (Strictly Enforced)
 
 - Every `.rt` function participating in verification must declare complete `requires` and `ensures` contracts.
-- `scripts/verify_guardrails.sh` (invoked by `.githooks/pre-commit`) scans all `.antt`, `.rt`, `BUILD.bazel`, `MODULE.bazel`, `antt-project.json`, and `verification/` scripts and **fails immediately** on any proof shortcut:
+- `scripts/verify_guardrails.sh` (invoked by `.githooks/pre-commit`) scans all `.antt`, `.rt`,
+  `BUILD.bazel`, `MODULE.bazel`, `antt-project.json`, and `verification/` scripts and **fails
+  immediately** on any proof shortcut:
   - `unproved`
   - `proved = False`
   - `--unproved`

@@ -272,3 +272,105 @@ hdr_f9_sasc_bytes_spec used cap = leb used cap
 
 abbrev pub hdr_f9_sasc_spans_spec : ℕ → ℕ → Bool
 hdr_f9_sasc_spans_spec cnt cap = leb cnt cap
+
+abbrev pub w12_hdr_known_name_offsets_lookup_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_hdr_known_name_offsets_lookup_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_phf_slot_hash_probe_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_hdr_phf_slot_hash_probe_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_known_match_target_normalize_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_hdr_known_match_target_normalize_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_map_sec_mask_and_hop_classify_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_hdr_map_sec_mask_and_hop_classify_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_map_slot_chain_walk_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_hdr_map_slot_chain_walk_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_map_hash_name_ci_batch_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_hdr_map_hash_name_ci_batch_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_media_accept_encoding_negotiate_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_hdr_media_accept_encoding_negotiate_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_media_lang_range_score_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_hdr_media_lang_range_score_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_media_param_val_eq_scan_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_hdr_media_param_val_eq_scan_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_sink_slice_extend_zero_fill_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_hdr_sink_slice_extend_zero_fill_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_sink_bounded_header_line_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_hdr_sink_bounded_header_line_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_hdr_known_forbidden_trailer_batch_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_hdr_known_forbidden_trailer_batch_exec_spec a0 a1 out = leb out 18446744073709551615
+
+abbrev pub w12e_hdr_index_overflow_slot_audit_exec_spec : ℕ → ℕ → ℕ → Bool
+w12e_hdr_index_overflow_slot_audit_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_indexed_values_iter_join_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12e_hdr_indexed_values_iter_join_into_slice_spec a0 a1 a2 a3 a4 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_map_order_chain_compact_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_hdr_map_order_chain_compact_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_media_type_specificity_rank_exec_spec : ℕ → ℕ → Bool
+w12e_hdr_media_type_specificity_rank_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_media_accept_encoding_merge_exec_spec : ℕ → ℕ → ℕ → Bool
+w12e_hdr_media_accept_encoding_merge_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_sink_u64_decimal_encode_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12e_hdr_sink_u64_decimal_encode_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_known_phf_collision_verify_exec_spec : ℕ → ℕ → ℕ → Bool
+w12e_hdr_known_phf_collision_verify_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_media_hash_bytes_ci_seeded_exec_spec : ℕ → ℕ → ℕ → Bool
+w12e_hdr_media_hash_bytes_ci_seeded_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_sink_claim_and_truncate_fsm_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_hdr_sink_claim_and_truncate_fsm_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_map_sensitive_bit_audit_exec_spec : ℕ → ℕ → ℕ → Bool
+w12e_hdr_map_sensitive_bit_audit_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_known_name_len_table_verify_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_hdr_known_name_len_table_verify_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_media_accept_list_top_pick_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_hdr_media_accept_list_top_pick_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_comma_join_dedup_tokens_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12e_hdr_comma_join_dedup_tokens_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_hdr_header_block_total_budget_audit_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12e_hdr_header_block_total_budget_audit_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615

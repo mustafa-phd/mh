@@ -6402,3 +6402,968 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+/// Mirrors `marbhttp-body/src/body.rs::BodyFrame` RFC 9112 chunk-size hex
+/// and chunk-ext (`;name=val`) strict parser with CRLF enforcement.
+#[total]
+pub fn w12_chk_chunk_size_and_ext_strict_parse_exec(line: &[u8], max_chunk: u64) -> u64
+    ensures { specs.w12_chk_chunk_size_and_ext_strict_parse_exec_spec (length line.now) max_chunk result ≡ true }
+{
+    let n = line.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut size: u64 = 0;
+    let mut hex_digits: u64 = 0;
+    let mut ext_count: u64 = 0;
+    let mut err: u64 = 0;
+    let mut i: usize = 0;
+    'w12_chk_sz_hex: while i < n {
+        let b = line[i];
+        let nib: u64 = if b >= 48 && b <= 57 {
+            (b - 48) as u64
+        } else if b >= 65 && b <= 70 {
+            (b - 55) as u64
+        } else if b >= 97 && b <= 102 {
+            (b - 87) as u64
+        } else {
+            255
+        };
+        if nib == 255 {
+            break;
+        }
+        if hex_digits >= 16 || size > (max_chunk >> 4) {
+            err = 1; // overflow
+            break;
+        }
+        size = (size << 4) | nib;
+        hex_digits += 1;
+        i += 1;
+    }
+    if err != 0 || hex_digits == 0 || size > max_chunk {
+        return (1u64 << 40) | (err & 255);
+    }
+    'w12_chk_sz_ext: while i < n {
+        let b = line[i];
+        if b == 13 {
+            if n - i >= 2 && line[i + 1] == 10 {
+                return (2u64 << 40) | ((ext_count & 255) << 32) | (size & 4294967295);
+            }
+            return (1u64 << 40) | 2; // bare CR
+        }
+        if b == 10 || b == 0 {
+            return (1u64 << 40) | 3; // bare LF or NUL
+        }
+        if b == 59 && ext_count < 255 {
+            ext_count += 1;
+        }
+        i += 1;
+    }
+    (1u64 << 40) | 4
+}
+
+
+
+/// Mirrors `marbhttp-body/src/body.rs::BodyFrame::is_data` and `size_hint`
+/// scanning a contiguous buffer of chunked frames to locate terminal `0\r\n`.
+#[total]
+pub fn w12_chk_multi_chunk_stream_offsets_scan_exec(buf: &[u8], max_chunks: usize) -> u64
+    ensures { specs.w12_chk_multi_chunk_stream_offsets_scan_exec_spec (length buf.now) max_chunks result ≡ true }
+{
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut chunks: usize = 0;
+    let mut payload_bytes: u64 = 0;
+    let mut saw_eof: u64 = 0;
+    let mut err: u64 = 0;
+    'w12_chk_ms_outer: while pos < n && chunks < max_chunks {
+        let mut sz: usize = 0;
+        let mut digs: u64 = 0;
+        'w12_chk_ms_hex: while pos < n {
+            let b = buf[pos];
+            if b >= 48 && b <= 57 {
+                if sz > 1048576 {
+                    err = 1;
+                    break;
+                }
+                sz = (sz << 4) | ((b - 48) as usize);
+                if digs < 16 {
+                    digs += 1;
+                }
+                pos += 1;
+            } else if b >= 97 && b <= 102 {
+                if sz > 1048576 {
+                    err = 1;
+                    break;
+                }
+                sz = (sz << 4) | ((b - 87) as usize);
+                if digs < 16 {
+                    digs += 1;
+                }
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        if err != 0 || digs == 0 || n - pos < 2 || buf[pos] != 13 || buf[pos + 1] != 10 {
+            err = 2;
+            break;
+        }
+        pos += 2;
+        if sz == 0 {
+            saw_eof = 1;
+            break;
+        }
+        if sz > n - pos || n - pos - sz < 2 {
+            err = 3; // truncated chunk
+            break;
+        }
+        pos += sz;
+        if buf[pos] != 13 || buf[pos + 1] != 10 {
+            err = 4; // missing trailing CRLF
+            break;
+        }
+        if n - pos >= 2 {
+            pos += 2;
+        }
+        if payload_bytes < 1099511627775 && (sz as u64) <= 1099511627775 - payload_bytes {
+            payload_bytes += sz as u64;
+        }
+        if chunks < max_chunks {
+            chunks += 1;
+        }
+    }
+    (err << 44) | (saw_eof << 40) | (((chunks as u64) & 65535) << 24) | (payload_bytes & 16777215)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::BodyFrame::trailers` and `Trailers`
+/// parsing RFC 9112 trailer lines until empty CRLF terminator.
+#[total]
+pub fn w12_chk_trailer_section_parse_and_cap_exec(buf: &[u8], max_trailers: usize, max_bytes: usize) -> u64
+    ensures { specs.w12_chk_trailer_section_parse_and_cap_exec_spec (length buf.now) max_trailers max_bytes result ≡ true }
+{
+    let n = buf.len();
+    let lim = if n < max_bytes { n } else { max_bytes };
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut done: u64 = 0;
+    let mut err: u64 = 0;
+    'w12_chk_tr_outer: while pos < lim {
+        if lim - pos >= 2 && buf[pos] == 13 && buf[pos + 1] == 10 {
+            pos += 2;
+            done = 1;
+            break;
+        }
+        if count >= max_trailers {
+            err = 1; // too many trailers
+            break;
+        }
+        let line_start = pos;
+        let mut saw_colon: u8 = 0;
+        let mut saw_crlf: u8 = 0;
+        'w12_chk_tr_line: while pos < lim {
+            let b = buf[pos];
+            if b == 58 {
+                saw_colon = 1;
+            } else if b == 13 {
+                if lim - pos >= 2 && buf[pos + 1] == 10 {
+                    pos += 2;
+                    saw_crlf = 1;
+                    break;
+                }
+                err = 2; // bare CR
+                break;
+            } else if b == 10 || b == 0 {
+                err = 3; // bare LF or NUL
+                break;
+            }
+            pos += 1;
+        }
+        if err != 0 || saw_crlf == 0 || saw_colon == 0 || pos - line_start <= 2 {
+            if err == 0 {
+                err = 4;
+            }
+            break;
+        }
+        if count < max_trailers {
+            count += 1;
+        }
+    }
+    (err << 40) | (done << 36) | (((count as u64) & 65535) << 16) | ((pos as u64) & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-body/src/body.rs::is_end_stream` and `marbhttp-body/src/body.rs::size_hint` for
+/// fixed Content-Length body countdown and over-delivery detection.
+#[total]
+pub fn w12_chk_fixed_cl_remaining_drain_fsm_exec(chunk_sizes: &[u32], declared_cl: u64) -> u64
+    ensures { specs.w12_chk_fixed_cl_remaining_drain_fsm_exec_spec (length chunk_sizes.now) declared_cl result ≡ true }
+{
+    let n = chunk_sizes.len();
+    let mut rem = declared_cl;
+    let mut delivered: u64 = 0;
+    let mut over_bytes: u64 = 0;
+    let mut chunks_ok: u64 = 0;
+    let mut i: usize = 0;
+    'w12_chk_cl_lp: while i < n {
+        let cs = chunk_sizes[i] as u64;
+        if cs > rem {
+            over_bytes = cs - rem;
+            delivered = declared_cl;
+            rem = 0;
+            break;
+        }
+        rem -= cs;
+        if delivered < declared_cl && cs <= declared_cl - delivered {
+            delivered += cs;
+        }
+        if chunks_ok < 65535 {
+            chunks_ok += 1;
+        }
+        i += 1;
+    }
+    let exact_eof = if rem == 0 && over_bytes == 0 { 1u64 } else { 0u64 };
+    (exact_eof << 44) | ((over_bytes & 15) << 40) | ((chunks_ok & 65535) << 24) | (delivered & 16777215)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::BodyFrame` RFC 9112 quoted-string
+/// chunk-ext-val scanner rejecting unescaped CTLs and unterminated quotes.
+#[total]
+pub fn w12_chk_chunk_ext_quoted_val_scan_exec(ext: &[u8], max_ext_bytes: usize) -> u64
+    ensures { specs.w12_chk_chunk_ext_quoted_val_scan_exec_spec (length ext.now) max_ext_bytes result ≡ true }
+{
+    let n = ext.len();
+    let lim = if n < max_ext_bytes { n } else { max_ext_bytes };
+    let mut in_q: u8 = 0;
+    let mut esc: u8 = 0;
+    let mut pairs: u64 = 0;
+    let mut err: u64 = 0;
+    let mut i: usize = 0;
+    'w12_chk_ext_lp: while i < lim {
+        let b = ext[i];
+        if in_q != 0 {
+            if esc != 0 {
+                if (b < 32 && b != 9) || b == 127 {
+                    err = 1;
+                    break;
+                }
+                esc = 0;
+            } else if b == 92 {
+                esc = 1;
+            } else if b == 34 {
+                in_q = 0;
+            } else if (b < 32 && b != 9) || b == 127 {
+                err = 2;
+                break;
+            }
+        } else if b == 34 {
+            in_q = 1;
+        } else if b == 59 {
+            if pairs < 1024 {
+                pairs += 1;
+            }
+        } else if b == 13 || b == 10 {
+            break;
+        } else if b < 32 && b != 9 {
+            err = 3;
+            break;
+        }
+        i += 1;
+    }
+    if in_q != 0 && err == 0 {
+        err = 4;
+    }
+    (err << 36) | ((pairs & 4095) << 20) | ((i as u64) & 1048575)
+}
+
+
+
+/// Mirrors `marbhttp-body/src/body.rs::limited` and `marbhttp-body/src/body.rs::EmptyMarker` enforcing
+/// strict byte cap and frame count cap across streaming body frames.
+#[total]
+pub fn w12_chk_body_limited_window_budget_exec(frame_lens: &[u32], is_trailer: &[u8], limit_bytes: u64, max_frames: usize) -> u64
+    ensures { specs.w12_chk_body_limited_window_budget_exec_spec (length frame_lens.now) (length is_trailer.now) limit_bytes max_frames result ≡ true }
+{
+    let n0 = frame_lens.len();
+    let n1 = is_trailer.len();
+    let cap0 = if n0 < n1 { n0 } else { n1 };
+    let cap = if cap0 < max_frames { cap0 } else { max_frames };
+    let mut used: u64 = 0;
+    let mut data_cnt: u64 = 0;
+    let mut tr_cnt: u64 = 0;
+    let mut overflow: u64 = 0;
+    let mut i: usize = 0;
+    'w12_chk_lim_lp: while i < cap {
+        let fl = frame_lens[i] as u64;
+        if is_trailer[i] != 0 {
+            if tr_cnt < 65535 {
+                tr_cnt += 1;
+            }
+        } else {
+            if fl > limit_bytes - used {
+                overflow = 1;
+                break;
+            }
+            used += fl;
+            if data_cnt < 65535 {
+                data_cnt += 1;
+            }
+        }
+        i += 1;
+    }
+    (overflow << 44) | ((tr_cnt & 255) << 36) | ((data_cnt & 65535) << 20) | (used & 1048575)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::NextFrame::Data` verifying a terminal
+/// zero-chunk (`0[;ext]\r\n\r\n`) boundary and detecting pipelined tail bytes.
+#[total]
+pub fn w12_chk_chunk_zero_terminator_verify_exec(tail: &[u8]) -> u64
+    ensures { specs.w12_chk_chunk_zero_terminator_verify_exec_spec (length tail.now) result ≡ true }
+{
+    let n = tail.len();
+    if n < 5 {
+        return 0;
+    }
+    let mut i: usize = 0;
+    let mut zeros: u64 = 0;
+    'w12_chk_zt_z: while i < n && tail[i] == 48 {
+        if zeros < 32 {
+            zeros += 1;
+        }
+        i += 1;
+    }
+    if zeros == 0 {
+        return 0;
+    }
+    let mut saw_cr1: u8 = 0;
+    'w12_chk_zt_e: while i < n {
+        if tail[i] == 13 && n - i >= 2 && tail[i + 1] == 10 {
+            i += 2;
+            saw_cr1 = 1;
+            break;
+        }
+        if tail[i] == 10 || tail[i] == 0 {
+            return 0;
+        }
+        i += 1;
+    }
+    if saw_cr1 == 0 || n - i < 2 {
+        return 0;
+    }
+    if tail[i] == 13 && tail[i + 1] == 10 {
+        let consumed = i + 2;
+        let pipelined = n - consumed;
+        return (1u64 << 40) | (((consumed as u64) & 65535) << 20) | ((pipelined as u64) & 1048575);
+    }
+    0
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::BodyFrame` rejecting >16-nibble
+/// hex chunk-size headers and leading-space chunk-size smuggling.
+#[total]
+pub fn w12f_chk_chunk_size_overflow_hex_guard_exec(line: &[u8]) -> u64
+    ensures { specs.w12f_chk_chunk_size_overflow_hex_guard_exec_spec (length line.now) result ≡ true }
+{
+    let n = line.len();
+    if n == 0 {
+        return 0;
+    }
+    let b0 = line[0];
+    let is_hex0 = (b0 >= 48 && b0 <= 57) || (b0 >= 65 && b0 <= 70) || (b0 >= 97 && b0 <= 102);
+    if !is_hex0 {
+        return 1u64 << 40; // leading whitespace or junk
+    }
+    let mut val: u64 = 0;
+    let mut digs: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_chk_ov: while i < n {
+        let b = line[i];
+        let nib: u64 = if b >= 48 && b <= 57 { (b - 48) as u64 }
+            else if b >= 65 && b <= 70 { (b - 55) as u64 }
+            else if b >= 97 && b <= 102 { (b - 87) as u64 }
+            else { 255 };
+        if nib == 255 { break; }
+        if digs >= 15 {
+            return 2u64 << 40; // >60-bit chunk size overflow
+        }
+        val = (val << 4) | nib;
+        digs += 1;
+        i += 1;
+    }
+    (digs << 32) | (val & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::next_frame` planning bounded ring
+/// drains across wrap-around read/write cursors.
+#[total]
+pub fn w12f_chk_body_ring_drain_plan_exec(writes: &[u32], reads: &[u32], ring_cap: u32) -> u64
+    ensures { specs.w12f_chk_body_ring_drain_plan_exec_spec (length writes.now) (length reads.now) ring_cap result ≡ true }
+{
+    let n0 = writes.len();
+    let n1 = reads.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let rc = if ring_cap == 0 { 1 } else { ring_cap as u64 };
+    let mut occ: u64 = 0;
+    let mut peak: u64 = 0;
+    let mut stalls: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_chk_rg: while i < cap {
+        let w = writes[i] as u64;
+        let r = reads[i] as u64;
+        if w > rc - occ {
+            if stalls < 65535 { stalls += 1; }
+        } else {
+            occ += w;
+            if occ > peak { peak = occ; }
+        }
+        if r >= occ {
+            occ = 0;
+        } else {
+            occ -= r;
+        }
+        i += 1;
+    }
+    ((stalls & 65535) << 36) | ((peak & 1048575) << 16) | (occ & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-body/src/body.rs::Trailers` checking received trailer
+/// name hashes against those pre-declared in the `Trailer:` request header.
+#[total]
+pub fn w12f_chk_trailer_header_declared_match_exec(declared: &[u32], received: &[u32]) -> u64
+    ensures { specs.w12f_chk_trailer_header_declared_match_exec_spec (length declared.now) (length received.now) result ≡ true }
+{
+    let dlen = declared.len();
+    let rlen = received.len();
+    let mut matched: u64 = 0;
+    let mut undeclared: u64 = 0;
+    let mut ri: usize = 0;
+    'w12f_chk_td_o: while ri < rlen {
+        let rh = received[ri];
+        let mut found: u8 = 0;
+        let mut di: usize = 0;
+        'w12f_chk_td_i: while di < dlen {
+            if declared[di] == rh {
+                found = 1;
+                break;
+            }
+            di += 1;
+        }
+        if found != 0 {
+            if matched < 65535 { matched += 1; }
+        } else if undeclared < 65535 {
+            undeclared += 1;
+        }
+        ri += 1;
+    }
+    ((undeclared & 65535) << 16) | (matched & 65535)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::NextFrame` applying high/low buffer
+/// watermarks to pause and resume upstream body socket reads.
+#[total]
+pub fn w12f_chk_body_backpressure_watermark_fsm_exec(in_bytes: &[u32], out_bytes: &[u32], high_wm: u64, low_wm: u64) -> u64
+    ensures { specs.w12f_chk_body_backpressure_watermark_fsm_exec_spec (length in_bytes.now) (length out_bytes.now) high_wm low_wm result ≡ true }
+{
+    let n0 = in_bytes.len();
+    let n1 = out_bytes.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut buffered: u64 = 0;
+    let mut paused: u8 = 0;
+    let mut pause_cnt: u64 = 0;
+    let mut resume_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_chk_bp: while i < cap {
+        let ib = in_bytes[i] as u64;
+        let ob = out_bytes[i] as u64;
+        if paused == 0 && buffered < 1099511627775 && ib <= 1099511627775 - buffered {
+            buffered += ib;
+        }
+        if buffered >= high_wm && paused == 0 {
+            paused = 1;
+            if pause_cnt < 65535 { pause_cnt += 1; }
+        }
+        if ob >= buffered { buffered = 0; } else { buffered -= ob; }
+        if buffered <= low_wm && paused != 0 {
+            paused = 0;
+            if resume_cnt < 65535 { resume_cnt += 1; }
+        }
+        i += 1;
+    }
+    ((pause_cnt & 65535) << 32) | ((resume_cnt & 65535) << 16) | (buffered & 65535)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::BodyFrame::data` partitioning a large
+/// outbound payload into MTU-sized HTTP/1.1 chunks with hex header overhead.
+#[total]
+pub fn w12f_chk_chunk_split_mtu_plan_exec(total_bytes: u64, chunk_mtu: u64) -> u64
+    ensures { specs.w12f_chk_chunk_split_mtu_plan_exec_spec total_bytes chunk_mtu result ≡ true }
+{
+    if chunk_mtu == 0 {
+        return 0;
+    }
+    let eff_mtu = if chunk_mtu > 65536 { 65536 } else { chunk_mtu };
+    let mut rem = total_bytes;
+    let mut chunks: u64 = 0;
+    let mut wire_overhead: u64 = 5; // terminal 0
+
+
+    'w12f_chk_mtu: while rem > 0 && chunks < 4096 {
+        let take = if rem > eff_mtu { eff_mtu } else { rem };
+        rem -= take;
+        chunks += 1;
+        let hdr_ov: u64 = if take >= 4096 { 8 } else if take >= 256 { 7 } else if take >= 16 { 6 } else { 5 };
+        if wire_overhead < 1099511627775 && hdr_ov <= 1099511627775 - wire_overhead {
+            wire_overhead += hdr_ov;
+        }
+    }
+    ((chunks & 65535) << 32) | (wire_overhead & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::NextFrame` tracking split `\r` / `\n`
+/// bytes across consecutive TCP socket read buffers.
+#[total]
+pub fn w12f_chk_partial_crlf_state_carry_exec(chunks_end_cr: &[u8], chunks_start_lf: &[u8]) -> u64
+    ensures { specs.w12f_chk_partial_crlf_state_carry_exec_spec (length chunks_end_cr.now) (length chunks_start_lf.now) result ≡ true }
+{
+    let n0 = chunks_end_cr.len();
+    let n1 = chunks_start_lf.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut carry_cr: u8 = 0;
+    let mut stitched: u64 = 0;
+    let mut bare_cr_err: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_chk_cr: while i < cap {
+        if carry_cr != 0 {
+            if chunks_start_lf[i] != 0 {
+                if stitched < 65535 { stitched += 1; }
+            } else if bare_cr_err < 65535 {
+                bare_cr_err += 1;
+            }
+        }
+        carry_cr = if chunks_end_cr[i] != 0 { 1 } else { 0 };
+        i += 1;
+    }
+    ((bare_cr_err & 65535) << 32) | ((stitched & 65535) << 16) | (carry_cr as u64)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::BodyFrame::data_ref` computing a
+/// rolling 64-bit byte integrity accumulator over a decoded body slice.
+#[total]
+pub fn w12f_chk_body_xor_checksum_slice_exec(data: &[u8], init_acc: u64) -> u64
+    ensures { specs.w12f_chk_body_xor_checksum_slice_exec_spec (length data.now) init_acc result ≡ true }
+{
+    let n = data.len();
+    let mut acc = init_acc;
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_chk_ck: while i < n {
+        let b = data[i] as u64;
+        acc = (acc.wrapping_mul(131) ^ b).wrapping_add(17);
+        sum = sum.wrapping_add(b);
+        i += 1;
+    }
+    ((acc & 4294967295) << 16) | (sum & 65535)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::EmptyMarker` filtering zero-length
+/// DATA frames from a streaming body queue while preserving trailer order.
+#[total]
+pub fn w12f_chk_body_empty_frame_skip_exec(lens: &[u32], kinds: &[u8]) -> u64
+    ensures { specs.w12f_chk_body_empty_frame_skip_exec_spec (length lens.now) (length kinds.now) result ≡ true }
+{
+    let n0 = lens.len();
+    let n1 = kinds.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut skipped_empty: u64 = 0;
+    let mut emitted_data: u64 = 0;
+    let mut emitted_tr: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_chk_em: while i < cap {
+        let k = kinds[i];
+        let l = lens[i];
+        if k == 1 && l == 0 {
+            if skipped_empty < 65535 { skipped_empty += 1; }
+        } else if k == 1 {
+            if emitted_data < 65535 { emitted_data += 1; }
+        } else if k == 2 && emitted_tr < 65535 {
+            emitted_tr += 1;
+        }
+        i += 1;
+    }
+    ((skipped_empty & 65535) << 32) | ((emitted_data & 65535) << 16) | (emitted_tr & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-body/src/body.rs::is_end_stream` accumulating HTTP/1.0
+/// close-delimited body reads up to a strict safety cap.
+#[total]
+pub fn w12f_chk_eof_close_delimited_drain_exec(reads: &[u32], eof_at: usize, limit_bytes: u64) -> u64
+    ensures { specs.w12f_chk_eof_close_delimited_drain_exec_spec (length reads.now) eof_at limit_bytes result ≡ true }
+{
+    let n = reads.len();
+    let cap = if eof_at < n { eof_at } else { n };
+    let mut total: u64 = 0;
+    let mut exceeded: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_chk_cd: while i < cap {
+        let r = reads[i] as u64;
+        if r > limit_bytes - total {
+            exceeded = 1;
+            break;
+        }
+        total += r;
+        i += 1;
+    }
+    (exceeded << 40) | (((i as u64) & 65535) << 24) | (total & 16777215)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::NextFrame::Error` verifying that once
+/// a stream error latches, no subsequent DATA or TRAILERS frames are emitted.
+#[total]
+pub fn w12f_chk_body_error_latch_sticky_fsm_exec(events: &[u8]) -> u64
+    ensures { specs.w12f_chk_body_error_latch_sticky_fsm_exec_spec (length events.now) result ≡ true }
+{
+    let n = events.len();
+    let mut latched_err: u64 = 0;
+    let mut emitted_before: u64 = 0;
+    let mut dropped_after: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_chk_el: while i < n {
+        let ev = events[i];
+        if latched_err != 0 {
+            if dropped_after < 65535 { dropped_after += 1; }
+        } else if ev >= 10 {
+            latched_err = ev as u64;
+        } else if emitted_before < 65535 {
+            emitted_before += 1;
+        }
+        i += 1;
+    }
+    ((latched_err & 255) << 32) | ((emitted_before & 65535) << 16) | (dropped_after & 65535)
+}
+
+
+/// Mirrors `marbhttp-body/src/body.rs::BodyFrame::data` planning writev
+/// scatter-gather iovec counts (prefix + payload + CRLF) per chunk.
+#[total]
+pub fn w12f_chk_chunk_scatter_iovec_plan_exec(chunk_lens: &[u32], max_iovs: usize) -> u64
+    ensures { specs.w12f_chk_chunk_scatter_iovec_plan_exec_spec (length chunk_lens.now) max_iovs result ≡ true }
+{
+    let n = chunk_lens.len();
+    let mut iovs: usize = 0;
+    let mut batched: u64 = 0;
+    let mut bytes_planned: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_chk_io: while i < n {
+        let cl = chunk_lens[i] as u64;
+        if cl == 0 {
+            i += 1;
+            continue;
+        }
+        if max_iovs - iovs < 3 {
+            break;
+        }
+        iovs += 3;
+        if batched < 65535 { batched += 1; }
+        if bytes_planned < 1099511627775 && cl <= 1099511627775 - bytes_planned {
+            bytes_planned += cl;
+        }
+        i += 1;
+    }
+    (((iovs as u64) & 65535) << 36) | ((batched & 65535) << 20) | (bytes_planned & 1048575)
+}
+
+
+pub mod w12_mut_slice_kernels {
+    pub fn w12_chk_chunk_header_hex_encode_into_slice(chunk_len: u64, out: &mut [u8]) -> u64
+        ensures { specs.w12_chk_chunk_header_hex_encode_into_slice_spec chunk_len (length out.old) result ≡ true }
+    {
+        let olen = out.len();
+        if olen < 18 {
+            return 0;
+        }
+        let mut digits: [u8; 16] = [0; 16];
+        let mut nd: usize = 0;
+        let mut v = chunk_len;
+        if v == 0 {
+            digits[0] = 48;
+            nd = 1;
+        } else {
+            'w12_chk_hex_div: while v > 0 && nd < 16 {
+                let nib = (v & 15) as u8;
+                digits[nd] = if nib < 10 { 48 + nib } else { 87 + nib };
+                nd += 1;
+                v >>= 4;
+            }
+        }
+        let mut w: usize = 0;
+        let mut k: usize = 0;
+        'w12_chk_hex_rev: while k < nd {
+            if w < olen {
+                out[w] = digits[nd - 1 - k];
+                w += 1;
+            }
+            k += 1;
+        }
+        if olen - w >= 2 {
+            out[w] = 13;
+            out[w + 1] = 10;
+            w += 2;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12_chk_chunked_wire_copy_deframe_into_slice(wire: &[u8], data_off: usize, data_len: usize, out: &mut [u8]) -> u64
+        ensures { specs.w12_chk_chunked_wire_copy_deframe_into_slice_spec (length wire.now) data_off data_len (length out.old) result ≡ true }
+    {
+        let wlen = wire.len();
+        let olen = out.len();
+        if data_off > wlen || data_len > wlen - data_off || data_len > olen {
+            return 0;
+        }
+        let after_data = data_off + data_len;
+        if wlen - after_data < 2 {
+            return 0;
+        }
+        if wire[after_data] != 13 || wire[after_data + 1] != 10 {
+            return 0;
+        }
+        let mut csum: u64 = 0;
+        let mut i: usize = 0;
+        'w12_chk_def_cp: while i < data_len {
+            let b = wire[data_off + i];
+            out[i] = b;
+            csum = csum.wrapping_add(b as u64);
+            i += 1;
+        }
+        (1u64 << 40) | (((data_len as u64) & 65535) << 20) | (csum & 1048575)
+    }
+    pub fn w12_chk_trailer_encode_into_slice(name: &[u8], val: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_chk_trailer_encode_into_slice_spec (length name.now) (length val.now) (length out.old) result ≡ true }
+    {
+        let nlen = name.len();
+        let vlen = val.len();
+        let olen = out.len();
+        if nlen == 0 || olen < 6 || nlen > olen - 6 || vlen > olen - 6 - nlen {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12_chk_tre_n: while i < nlen {
+            let b = name[i];
+            if b <= 32 || b == 58 || b >= 127 {
+                return 0;
+            }
+            if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            i += 1;
+        }
+        if olen - w < 2 {
+            return 0;
+        }
+        out[w] = 58;
+        out[w + 1] = 32;
+        w += 2;
+        let mut j: usize = 0;
+        'w12_chk_tre_v: while j < vlen {
+            let b = val[j];
+            if (b < 32 && b != 9) || b == 127 {
+                return 0;
+            }
+            if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            j += 1;
+        }
+        if olen - w >= 4 {
+            out[w] = 13;
+            out[w + 1] = 10;
+            out[w + 2] = 13;
+            out[w + 3] = 10;
+            w += 4;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12_chk_body_coalesce_small_chunks_into_slice(src: &[u8], offs: &[u16], lens: &[u16], out: &mut [u8]) -> u64
+        ensures { specs.w12_chk_body_coalesce_small_chunks_into_slice_spec (length src.now) (length offs.now) (length lens.now) (length out.old) result ≡ true }
+    {
+        let slen = src.len();
+        let olen = out.len();
+        let n0 = offs.len();
+        let n1 = lens.len();
+        let cap = if n0 < n1 { n0 } else { n1 };
+        let mut w: usize = 0;
+        let mut merged: u64 = 0;
+        let mut clipped: u64 = 0;
+        let mut idx: usize = 0;
+        'w12_chk_coa_o: while idx < cap {
+            let off = offs[idx] as usize;
+            let ln = lens[idx] as usize;
+            if off <= slen && ln <= slen - off {
+                if ln <= olen - w {
+                    let mut j: usize = 0;
+                    'w12_chk_coa_i: while j < ln {
+                        if w < olen {
+                            out[w] = src[off + j];
+                            w += 1;
+                        }
+                        j += 1;
+                    }
+                    if merged < 65535 {
+                        merged += 1;
+                    }
+                } else if clipped < 65535 {
+                    clipped += 1;
+                }
+            }
+            idx += 1;
+        }
+        ((merged & 65535) << 32) | ((clipped & 65535) << 16) | ((w as u64) & 65535)
+    }
+    pub fn w12_chk_chunk_frame_complete_encode_into_slice(payload: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_chk_chunk_frame_complete_encode_into_slice_spec (length payload.now) (length out.old) result ≡ true }
+    {
+        let plen = payload.len();
+        let olen = out.len();
+        if plen == 0 || olen < 12 || plen > olen - 12 {
+            return 0;
+        }
+        let mut digits: [u8; 8] = [0; 8];
+        let mut nd: usize = 0;
+        let mut v = plen as u64;
+        'w12_chk_fe_hex: while v > 0 && nd < 8 {
+            let nib = (v & 15) as u8;
+            digits[nd] = if nib < 10 { 48 + nib } else { 87 + nib };
+            nd += 1;
+            v >>= 4;
+        }
+        let mut w: usize = 0;
+        let mut k: usize = 0;
+        'w12_chk_fe_rev: while k < nd {
+            if w < olen {
+                out[w] = digits[nd - 1 - k];
+                w += 1;
+            }
+            k += 1;
+        }
+        if olen - w < 2 {
+            return 0;
+        }
+        out[w] = 13;
+        out[w + 1] = 10;
+        w += 2;
+        let mut i: usize = 0;
+        'w12_chk_fe_cp: while i < plen {
+            if w < olen {
+                out[w] = payload[i];
+                w += 1;
+            }
+            i += 1;
+        }
+        if olen - w >= 2 {
+            out[w] = 13;
+            out[w + 1] = 10;
+            w += 2;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12f_chk_final_zero_chunk_encode_into_slice(trailer_raw: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12f_chk_final_zero_chunk_encode_into_slice_spec (length trailer_raw.now) (length out.old) result ≡ true }
+    {
+        let tlen = trailer_raw.len();
+        let olen = out.len();
+        if olen < 5 || tlen > olen - 5 {
+            return 0;
+        }
+        out[0] = 48;
+        out[1] = 13;
+        out[2] = 10;
+        let mut w: usize = 3;
+        let mut i: usize = 0;
+        'w12f_chk_fzc: while i < tlen {
+            let b = trailer_raw[i];
+            if b == 0 {
+                return 0;
+            }
+            if w < olen { out[w] = b; w += 1; }
+            i += 1;
+        }
+        if olen - w >= 2 {
+            out[w] = 13;
+            out[w + 1] = 10;
+            w += 2;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12f_chk_chunk_ext_name_val_strip_into_slice(hdr_line: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12f_chk_chunk_ext_name_val_strip_into_slice_spec (length hdr_line.now) (length out.old) result ≡ true }
+    {
+        let n = hdr_line.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut saw_semi: u64 = 0;
+        let mut i: usize = 0;
+        'w12f_chk_es: while i < n {
+            let b = hdr_line[i];
+            if b == 59 {
+                saw_semi = 1;
+                break;
+            }
+            if b == 13 || b == 10 {
+                break;
+            }
+            let is_hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102);
+            if !is_hex {
+                return 0;
+            }
+            let lo = if b >= 65 && b <= 70 { b + 32 } else { b };
+            if w < olen { out[w] = lo; w += 1; }
+            i += 1;
+        }
+        (saw_semi << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12f_chk_trailer_fold_lowercase_into_slice(name: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12f_chk_trailer_fold_lowercase_into_slice_spec (length name.now) (length out.old) result ≡ true }
+    {
+        let n = name.len();
+        let olen = out.len();
+        if n == 0 || n > olen {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut ups: u64 = 0;
+        let mut i: usize = 0;
+        'w12f_chk_tl: while i < n {
+            let b = name[i];
+            if b <= 32 || b >= 127 || b == 58 {
+                return 0;
+            }
+            if b >= 65 && b <= 90 {
+                out[w] = b + 32;
+                if ups < 65535 { ups += 1; }
+            } else {
+                out[w] = b;
+            }
+            if w < olen { w += 1; }
+            i += 1;
+        }
+        (1u64 << 32) | ((ups & 65535) << 16) | ((w as u64) & 65535)
+    }
+}

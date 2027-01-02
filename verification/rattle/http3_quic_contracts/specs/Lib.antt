@@ -604,3 +604,147 @@ h3_f9_qenc_bytes_spec used cap = leb used cap
 
 abbrev pub h3_f9_qenc_pkts_spec : ℕ → ℕ → Bool
 h3_f9_qenc_pkts_spec cnt cap = leb cnt cap
+
+abbrev pub w12_h3fh_enc_spec : ℕ → ℕ → Bool
+w12_h3fh_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_h3fh_dec_spec : ℕ → ℕ → Bool
+w12_h3fh_dec_spec consumed n = leb 2 consumed && leb consumed n
+
+abbrev pub w12_h3set_enc_spec : ℕ → ℕ → Bool
+w12_h3set_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_h3set_dec_spec : ℕ → ℕ → Bool
+w12_h3set_dec_spec cnt n = leb cnt n
+
+abbrev pub w12_h3go_spec : ℕ → ℕ → Bool
+w12_h3go_spec accepted n = leb accepted n
+
+abbrev pub w12_h3push_spec : ℕ → Bool
+w12_h3push_spec st = leb st 255
+
+abbrev pub w12_wt_fsm_spec : ℕ → Bool
+w12_wt_fsm_spec st = leb st 5
+
+abbrev pub w12_wt_cls_enc_spec : ℕ → ℕ → Bool
+w12_wt_cls_enc_spec written cap = leb 6 written && leb written cap
+
+abbrev pub w12_wt_neg_spec : ℕ → ℕ → Bool
+w12_wt_neg_spec matched n = leb matched n
+
+abbrev pub w12_wt_orig_spec : ℕ → Bool
+w12_wt_orig_spec ok = leb ok 1
+
+abbrev pub w12_msq_dg_enc_spec : ℕ → ℕ → Bool
+w12_msq_dg_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_msq_ip_enc_spec : ℕ → ℕ → Bool
+w12_msq_ip_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_ipv4_csum_spec : ℕ → Bool
+w12_ipv4_csum_spec csum = leb csum 65535
+
+abbrev pub w12_ip_pkt_spec : ℕ → Bool
+w12_ip_pkt_spec ver = leb 4 ver && leb ver 6
+
+abbrev pub w12_altsvc_enc_spec : ℕ → ℕ → Bool
+w12_altsvc_enc_spec written cap = leb written cap
+
+abbrev pub w12_altsvc_scan_spec : ℕ → ℕ → Bool
+w12_altsvc_scan_spec cnt max_e = leb cnt max_e
+
+abbrev pub w12_ed_pol_spec : ℕ → Bool
+w12_ed_pol_spec dec = leb dec 2
+
+abbrev pub w12_ohttp_kc_enc_spec : ℕ → ℕ → Bool
+w12_ohttp_kc_enc_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w12_h3_cp_enc_spec : ℕ → ℕ → Bool
+w12_h3_cp_enc_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w12_h3_mp_enc_spec : ℕ → ℕ → Bool
+w12_h3_mp_enc_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w12_wt_fc_spec : ℕ → ℕ → Bool
+w12_wt_fc_spec used lim = leb used lim
+
+abbrev pub w12_wt_avp_enc_spec : ℕ → ℕ → Bool
+w12_wt_avp_enc_spec written cap = leb written cap
+
+abbrev pub w12_msq_rt_enc_spec : ℕ → ℕ → Bool
+w12_msq_rt_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_msq_dg_dec_spec : ℕ → ℕ → Bool
+w12_msq_dg_dec_spec off n = leb 2 off && leb off n
+
+abbrev pub w12_ohttp_req_enc_spec : ℕ → ℕ → Bool
+w12_ohttp_req_enc_spec written cap = leb 7 written && leb written cap
+
+abbrev pub w12_ohttp_resp_enc_spec : ℕ → ℕ → Bool
+w12_ohttp_resp_enc_spec written cap = leb written cap
+
+abbrev pub w12_ed_425_enc_spec : ℕ → ℕ → Bool
+w12_ed_425_enc_spec written cap = leb 27 written && leb written cap
+
+abbrev pub w12_altsvc_auth_spec : ℕ → Bool
+w12_altsvc_auth_spec port = leb 1 port && leb port 65535
+
+abbrev pub w12_wt_rst_enc_spec : ℕ → ℕ → Bool
+w12_wt_rst_enc_spec written cap = leb 4 written && leb written cap
+
+abbrev pub w12_icmp6_csum_spec : ℕ → Bool
+w12_icmp6_csum_spec csum = leb csum 65535
+
+abbrev pub w12_h3_grease_spec : ℕ → Bool
+w12_h3_grease_spec ok = leb ok 1
+
+abbrev pub w12_h3_prio_upd_enc_spec : ℕ → ℕ → Bool
+w12_h3_prio_upd_enc_spec written cap = leb 4 written && leb written cap
+
+abbrev pub w12_wt_bidi_fin_spec : ℕ → Bool
+w12_wt_bidi_fin_spec mask = leb mask 3
+
+abbrev pub w12_wt_stop_enc_spec : ℕ → ℕ → Bool
+w12_wt_stop_enc_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w12_msq_cidr_spec : ℕ → Bool
+w12_msq_cidr_spec pfx = leb pfx 128
+
+abbrev pub w12_ohttp_suite_spec : ℕ → Bool
+w12_ohttp_suite_spec ok = leb ok 1
+
+abbrev pub w12_altsvc_clear_enc_spec : ℕ → ℕ → Bool
+w12_altsvc_clear_enc_spec written cap = eqb written 5 && leb 5 cap
+
+abbrev pub w12_h3_ctrl_once_spec : ℕ → ℕ → Bool
+w12_h3_ctrl_once_spec frames n = leb frames n
+
+abbrev pub w12_h3_req_fsm_spec : ℕ → Bool
+w12_h3_req_fsm_spec st = leb st 5
+
+abbrev pub w12_h3_cap_dec_spec : ℕ → ℕ → Bool
+w12_h3_cap_dec_spec cnt n = leb cnt n
+
+abbrev pub w12_wt_sess_tbl_spec : ℕ → ℕ → Bool
+w12_wt_sess_tbl_spec active max_s = leb active max_s
+
+abbrev pub w12_msq_route_match_spec : ℕ → ℕ → Bool
+w12_msq_route_match_spec idx n = leb idx n
+
+abbrev pub w12_ohttp_bhttp_enc_spec : ℕ → ℕ → Bool
+w12_ohttp_bhttp_enc_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w12_q_ack_enc_spec : ℕ → ℕ → Bool
+w12_q_ack_enc_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w12_q_new_cid_enc_spec : ℕ → ℕ → Bool
+w12_q_new_cid_enc_spec written cap = leb 20 written && leb written cap
+
+abbrev pub w12_h3_push_prom_enc_spec : ℕ → ℕ → Bool
+w12_h3_push_prom_enc_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w12_wt_max_data_cap_spec : ℕ → ℕ → Bool
+w12_wt_max_data_cap_spec written cap = leb 4 written && leb written cap
+
+abbrev pub w12_msq_addr_req_spec : ℕ → ℕ → Bool
+w12_msq_addr_req_spec written cap = leb 2 written && leb written cap

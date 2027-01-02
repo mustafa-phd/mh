@@ -530,3 +530,165 @@ h3t_f9_trfg_bytes_spec used cap = leb used cap
 
 abbrev pub h3t_f9_trfg_strms_spec : ℕ → ℕ → Bool
 h3t_f9_trfg_strms_spec cnt cap = leb cnt cap
+
+abbrev pub w12_qvi_enc_spec : ℕ → ℕ → Bool
+w12_qvi_enc_spec written cap = leb 1 written && leb written 8 && leb written cap
+
+abbrev pub w12_qvi_dec_spec : ℕ → ℕ → Bool
+w12_qvi_dec_spec consumed n = leb 1 consumed && leb consumed 8 && leb consumed n
+
+abbrev pub w12_qlh_enc_spec : ℕ → ℕ → Bool
+w12_qlh_enc_spec written cap = leb 7 written && leb written cap
+
+abbrev pub w12_qlh_dec_spec : ℕ → ℕ → Bool
+w12_qlh_dec_spec hdr_len n = leb 7 hdr_len && leb hdr_len n
+
+abbrev pub w12_qcc_enc_spec : ℕ → ℕ → Bool
+w12_qcc_enc_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w12_qamp_spec : ℕ → ℕ → Bool
+w12_qamp_spec sent budget = leb sent budget
+
+abbrev pub w12_qsr_spec : ℕ → Bool
+w12_qsr_spec ok = leb ok 1
+
+abbrev pub w12_qtp_enc_spec : ℕ → ℕ → Bool
+w12_qtp_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_qack_spec : ℕ → ℕ → Bool
+w12_qack_spec cnt n = leb cnt n
+
+abbrev pub w12_qrtt_spec : ℕ → Bool
+w12_qrtt_spec pto = leb 1 pto
+
+abbrev pub w12_qcwnd_spec : ℕ → ℕ → Bool
+w12_qcwnd_spec cwnd max_c = leb cwnd max_c
+
+abbrev pub w12_h3prio_spec : ℕ → ℕ → Bool
+w12_h3prio_spec sent budget = leb sent budget
+
+abbrev pub w12_qdbuf_spec : ℕ → ℕ → Bool
+w12_qdbuf_spec end_u cap = leb end_u cap
+
+abbrev pub w12_uni_enc_spec : ℕ → ℕ → Bool
+w12_uni_enc_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w12_qjson_enc_spec : ℕ → ℕ → Bool
+w12_qjson_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_qjseq_enc_spec : ℕ → ℕ → Bool
+w12_qjseq_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_qstats_spec : ℕ → ℕ → Bool
+w12_qstats_spec tot n = leb tot n
+
+abbrev pub w12_h3err_spec : ℕ → Bool
+w12_h3err_spec scope = leb scope 4
+
+abbrev pub w12_qsh_enc_spec : ℕ → ℕ → Bool
+w12_qsh_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_qvn_enc_spec : ℕ → ℕ → Bool
+w12_qvn_enc_spec written cap = leb 7 written && leb written cap
+
+abbrev pub w12_qret_dec_spec : ℕ → ℕ → Bool
+w12_qret_dec_spec tok_len n = leb tok_len n
+
+abbrev pub w12_qfc_spec : ℕ → ℕ → Bool
+w12_qfc_spec used max_d = leb used max_d
+
+abbrev pub w12_qsid_spec : ℕ → ℕ → Bool
+w12_qsid_spec cnt max_s = leb cnt max_s
+
+abbrev pub w12_qpn_dec_spec : ℕ → Bool
+w12_qpn_dec_spec pn = leb 0 pn
+
+abbrev pub w12_qcid_ret_spec : ℕ → ℕ → Bool
+w12_qcid_ret_spec active max_c = leb active max_c
+
+abbrev pub w12_qpmtu_spec : ℕ → ℕ → Bool
+w12_qpmtu_spec mtu max_m = leb 1200 mtu && leb mtu max_m
+
+abbrev pub w12_qkey_ph_spec : ℕ → ℕ → Bool
+w12_qkey_ph_spec updates n = leb updates n
+
+abbrev pub w12_qframe_scan_spec : ℕ → ℕ → Bool
+w12_qframe_scan_spec frames n = leb frames n
+
+abbrev pub w12_qtx_retry_spec : ℕ → ℕ → Bool
+w12_qtx_retry_spec retries max_r = leb retries max_r
+
+abbrev pub w12_qlog_hdr_spec : ℕ → ℕ → Bool
+w12_qlog_hdr_spec written cap = leb 10 written && leb written cap
+
+abbrev pub w12_qalpn_spec : ℕ → ℕ → Bool
+w12_qalpn_spec matched n = leb matched n
+
+abbrev pub w12_q0rtt_spec : ℕ → Bool
+w12_q0rtt_spec dec = leb dec 3
+
+abbrev pub w12_qpath_chal_spec : ℕ → ℕ → Bool
+w12_qpath_chal_spec written cap = leb 9 written && leb written cap
+
+abbrev pub w12_qstream_hdr_spec : ℕ → ℕ → Bool
+w12_qstream_hdr_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w12_qloss_det_spec : ℕ → ℕ → Bool
+w12_qloss_det_spec lost n = leb lost n
+
+abbrev pub w12_qpace_spec : ℕ → ℕ → Bool
+w12_qpace_spec sent max_b = leb sent max_b
+
+abbrev pub w12_qcrypto_reasm_spec : ℕ → ℕ → Bool
+w12_qcrypto_reasm_spec contig max_off = leb contig max_off
+
+abbrev pub w12_qstop_send_spec : ℕ → ℕ → Bool
+w12_qstop_send_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w12_qmax_data_spec : ℕ → ℕ → Bool
+w12_qmax_data_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_qecn_spec : ℕ → ℕ → Bool
+w12_qecn_spec ce_cnt n = leb ce_cnt n
+
+abbrev pub w12_q_tp_dec_spec : ℕ → ℕ → Bool
+w12_q_tp_dec_spec cnt n = leb cnt n
+
+abbrev pub w12_q_cubic_spec : ℕ → ℕ → Bool
+w12_q_cubic_spec cwnd max_c = leb cwnd max_c
+
+abbrev pub w12_q_pn_space_spec : ℕ → ℕ → Bool
+w12_q_pn_space_spec acked n = leb acked n
+
+abbrev pub w12_q_coalesce_spec : ℕ → ℕ → Bool
+w12_q_coalesce_spec pkts n = leb pkts n
+
+abbrev pub w12_q_tx_sched_spec : ℕ → ℕ → Bool
+w12_q_tx_sched_spec written cap = leb written cap
+
+abbrev pub w12_q_migr_spec : ℕ → ℕ → Bool
+w12_q_migr_spec migrations n = leb migrations n
+
+abbrev pub w12_q_bbr_spec : ℕ → ℕ → Bool
+w12_q_bbr_spec cwnd max_c = leb cwnd max_c
+
+abbrev pub w12p_ps_scan_spec : ℕ → ℕ → Bool
+w12p_ps_scan_spec pos n = leb pos n
+
+abbrev pub w12p_cidr_merge_spec : ℕ → ℕ → Bool
+w12p_cidr_merge_spec merged n = leb merged n
+
+abbrev pub w12p_route_match_spec : ℕ → ℕ → Bool
+w12p_route_match_spec groups n = leb groups n
+
+abbrev pub w12p_cap_proto_spec : ℕ → ℕ → Bool
+w12p_cap_proto_spec consumed n = leb consumed n
+
+abbrev pub w12p_ctrl_goaway_spec : ℕ → ℕ → Bool
+w12p_ctrl_goaway_spec admitted n = leb admitted n
+
+abbrev pub w12p_cap_demux_spec : ℕ → ℕ → Bool
+w12p_cap_demux_spec dgrams n = leb dgrams n
+
+abbrev pub w12p_mut_out_spec : ℕ → ℕ → Bool
+w12p_mut_out_spec written cap = leb written cap

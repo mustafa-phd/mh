@@ -5626,3 +5626,94 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+pub mod w12_mut_slice_kernels {
+    pub fn w12_uri_pct_decode_path_into_slice(src: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_uri_pct_decode_path_into_slice_spec (length src.now) (length out.old) result ≡ true }
+    {
+        let n = src.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut decoded_cnt: u64 = 0;
+        let mut err: u64 = 0;
+        let mut i: usize = 0;
+        'w12_uri_pd: while i < n {
+            let b = src[i];
+            if b == 37 {
+                if n - i < 3 {
+                    err = 1;
+                    break;
+                }
+                let h1 = src[i + 1];
+                let h2 = src[i + 2];
+                let n1: u8 = if h1 >= 48 && h1 <= 57 { h1 - 48 }
+                    else if h1 >= 65 && h1 <= 70 { h1 - 55 }
+                    else if h1 >= 97 && h1 <= 102 { h1 - 87 }
+                    else { 255 };
+                let n2: u8 = if h2 >= 48 && h2 <= 57 { h2 - 48 }
+                    else if h2 >= 65 && h2 <= 70 { h2 - 55 }
+                    else if h2 >= 97 && h2 <= 102 { h2 - 87 }
+                    else { 255 };
+                if n1 == 255 || n2 == 255 {
+                    err = 2;
+                    break;
+                }
+                let val = (n1 << 4) | n2;
+                if val == 0 {
+                    err = 3;
+                    break;
+                }
+                if w < olen { out[w] = val; w += 1; }
+                if decoded_cnt < 65535 { decoded_cnt += 1; }
+                if n - i >= 3 { i += 3; }
+            } else {
+                if b == 0 {
+                    err = 3;
+                    break;
+                }
+                if w < olen { out[w] = b; w += 1; }
+                i += 1;
+            }
+        }
+        (err << 40) | ((decoded_cnt & 65535) << 20) | ((w as u64) & 1048575)
+    }
+    pub fn w12_uri_authority_normalize_into_slice(host: &[u8], port: u16, default_port: u16, out: &mut [u8]) -> u64
+        ensures { specs.w12_uri_authority_normalize_into_slice_spec (length host.now) port default_port (length out.old) result ≡ true }
+    {
+        let hlen = host.len();
+        let olen = out.len();
+        if hlen == 0 || hlen > 255 || olen < 8 || hlen > olen - 8 {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12_uri_ah: while i < hlen {
+            let b = host[i];
+            if b <= 32 || b >= 127 || b == 47 || b == 63 || b == 35 {
+                return 0;
+            }
+            let lo = if b >= 65 && b <= 90 { b + 32 } else { b };
+            if w < olen { out[w] = lo; w += 1; }
+            i += 1;
+        }
+        let mut wrote_port: u64 = 0;
+        if port != 0 && port != default_port {
+            if w < olen { out[w] = 58; w += 1; }
+            let mut tmp: [u8; 5] = [0; 5];
+            let mut nd: usize = 0;
+            let mut v = port as u64;
+            'w12_uri_pdg: while v > 0 && nd < 5 {
+                tmp[nd] = 48 + ((v % 10) as u8);
+                nd += 1;
+                v /= 10;
+            }
+            let mut k: usize = 0;
+            'w12_uri_pcp: while k < nd {
+                if w < olen { out[w] = tmp[nd - 1 - k]; w += 1; }
+                k += 1;
+            }
+            wrote_port = 1;
+        }
+        (1u64 << 36) | (wrote_port << 32) | ((w as u64) & 4294967295)
+    }
+}
