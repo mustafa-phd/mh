@@ -764,6 +764,8 @@ pub const DEFAULT_MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_MESSAGE_PAYLOAD: u64 = 64 * 1024 * 1024;
 /// Default maximum number of zero-byte continuation frames permitted per fragmented message (DoS guard).
 pub const DEFAULT_MAX_EMPTY_CONTINUATIONS: u32 = 64;
+/// Default minimum payload size in bytes before [`WsMessageCompressor::compress_message_or_bypass`] compresses a message.
+pub const DEFAULT_MIN_COMPRESS_SIZE: usize = 64;
 /// Default maximum decompressed-to-compressed expansion ratio enforced by [`WsMessageDecompressor`] (`0` disables ratio enforcement).
 pub const DEFAULT_MAX_COMPRESSION_RATIO: u64 = 100;
 /// Default minimum decompressed byte floor before [`WsMessageDecompressor`] enforces compression-ratio limits (64 KiB).
@@ -789,6 +791,7 @@ doc_err_enum! {
         InvalidClosePayload => "Close frame payload had length 1 or an invalid RFC 6455 §7.4.1 status code.", "invalid WebSocket close payload";
         CompressionFailed => "RFC 7692 `permessage-deflate` compression failed or did not end with sync-flush trailer.", "WebSocket permessage-deflate compression failed";
         DecompressionFailed => "RFC 7692 `permessage-deflate` decompression failed.", "WebSocket permessage-deflate decompression failed";
+        ConnectionClosed => "WebSocket connection is closing or closed (RFC 6455 §5.5.1 / §7.1).", "WebSocket connection is closing or closed";
         BufferTooSmall => "Destination [`ByteSink`] lacked capacity for encoded frame header.", "output buffer too small";
     }
 }
@@ -845,6 +848,8 @@ crate::doc_struct! {
     pub struct WsFrameConfig {
         role: WsRole => "Local endpoint role (determines required MASK bit on incoming frames).";
         allow_rsv1: bool => "Whether RFC 7692 `permessage-deflate` (RSV1 on initial data frames) was negotiated.";
+        permessage_deflate: Option<PerMessageDeflateConfig> => "Negotiated RFC 7692 `permessage-deflate` configuration (preserving client/server `window_bits` and context-takeover flags).";
+        enforce_close_handshake: bool => "Whether [`WsFrameDecoder`] strictly enforces RFC 6455 §5.5.1 / §7.1 post-Close frame rejection.";
         max_frame_payload: u64 => "Maximum allowed payload size of a single frame in bytes.";
         max_message_payload: u64 => "Maximum allowed cumulative payload size of a fragmented message in bytes.";
         max_empty_continuations: u32 => "Maximum allowed zero-byte continuation frames per fragmented message (default `64`).";
@@ -854,15 +859,32 @@ impl WsFrameConfig {
     crate::pub_getters! {
         "Creates a strict configuration for `role` with RFC 7692 RSV1 disabled and default limits." =>
             const fn new(role: WsRole) -> Self = Self {
-                role, allow_rsv1: false, max_frame_payload: DEFAULT_MAX_FRAME_PAYLOAD,
+                role, allow_rsv1: false, permessage_deflate: None, enforce_close_handshake: false, max_frame_payload: DEFAULT_MAX_FRAME_PAYLOAD,
                 max_message_payload: DEFAULT_MAX_MESSAGE_PAYLOAD, max_empty_continuations: DEFAULT_MAX_EMPTY_CONTINUATIONS,
             };
+        #[inline(always)] const permessage_deflate(&self) -> Option<PerMessageDeflateConfig> => self.permessage_deflate,
+            "Returns the negotiated [`PerMessageDeflateConfig`], if configured via [`Self::with_permessage_deflate`].";
+        #[inline(always)] const effective_server_window_bits(&self) -> u8 => match self.permessage_deflate {
+            Some(cfg) => cfg.effective_server_window_bits(),
+            None => MAX_WINDOW_BITS,
+        }, "Returns the effective server LZ77 window bits (`8..=15`, defaulting to `15`).";
+        #[inline(always)] const effective_client_window_bits(&self) -> u8 => match self.permessage_deflate {
+            Some(cfg) => cfg.effective_client_window_bits(),
+            None => MAX_WINDOW_BITS,
+        }, "Returns the effective client LZ77 window bits (`8..=15`, defaulting to `15`).";
+    }
+    /// Enables RFC 7692 `permessage-deflate` RSV1 handling and preserves the negotiated [`PerMessageDeflateConfig`] (including client and server `window_bits`).
+    #[inline(always)]
+    pub const fn with_permessage_deflate(mut self, config: PerMessageDeflateConfig) -> Self {
+        self.allow_rsv1 = true;
+        self.permessage_deflate = Some(config);
+        self
     }
     crate::const_setters! {
         /// Enables or disables RFC 7692 `permessage-deflate` RSV1 bit negotiation on initial data frames.
         with_allow_rsv1(allow: bool) => allow_rsv1 = allow,
-        /// Enables RFC 7692 `permessage-deflate` RSV1 handling from a negotiated [`PerMessageDeflateConfig`].
-        with_permessage_deflate(_config: PerMessageDeflateConfig) => allow_rsv1 = true,
+        /// Enables or disables strict RFC 6455 §5.5.1 / §7.1 Close-handshake enforcement in [`WsFrameDecoder`].
+        with_enforce_close_handshake(enforce: bool) => enforce_close_handshake = enforce,
         /// Sets the maximum single-frame payload size in bytes.
         with_max_frame_payload(limit: u64) => max_frame_payload = limit,
         /// Sets the maximum cumulative message payload size in bytes.
@@ -1116,11 +1138,176 @@ impl CloseState {
         self.utf8.push(chunk)
     }
     #[inline]
-    fn finish(&mut self) -> Result<(), WsFrameError> {
+    fn finish(&mut self) -> Result<Option<u16>, WsFrameError> {
         ensure!(self.seen != 1, WsFrameError::InvalidClosePayload);
         self.utf8.finish()?;
+        let code = (self.seen == 2).then(|| u16::from_be_bytes(self.code_bytes));
         self.reset();
-        Ok(())
+        Ok(code)
+    }
+}
+crate::doc_enum! {
+    /// Connection-level RFC 6455 §5.5.1 / §7.1 WebSocket Close-handshake lifecycle state.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum WsCloseState {
+        "Connection is open; neither endpoint has initiated a Close handshake." => #[default] Open;
+        "Local endpoint sent a Close frame and is awaiting the peer's Echo-Close." => CloseSent;
+        "Peer sent a Close frame; local endpoint must echo a Close frame to complete the handshake." => CloseReceived;
+        "Both endpoints have exchanged Close frames; no further frames may be sent or accepted." => Closed;
+    }
+}
+crate::doc_struct! {
+    /// Validated outcome produced by [`WsCloseHandshake::on_recv_close`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct WsCloseEvent<'a> {
+        code: Option<u16> => "Optional validated RFC 6455 §7.4.1 Close status code sent by the peer.";
+        reason: &'a str => "Validated UTF-8 Close reason string (empty when omitted).";
+        state: WsCloseState => "Resulting connection [`WsCloseState`] after processing the peer's Close frame.";
+        should_echo: bool => "`true` when the local endpoint must reply with an Echo-Close frame (`state == WsCloseState::CloseReceived`).";
+    }
+}
+/// Zero-allocation, `Copy` RFC 6455 §5.5.1 / §7.1 WebSocket Close-handshake state machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WsCloseHandshake {
+    state: WsCloseState,
+    local_code: Option<u16>,
+    peer_code: Option<u16>,
+}
+impl WsCloseHandshake {
+    crate::pub_getters! {
+        #[inline(always)] "Creates a new [`WsCloseHandshake`] in [`WsCloseState::Open`]." => const fn new() -> Self = Self { state: WsCloseState::Open, local_code: None, peer_code: None };
+        #[inline(always)] const state(&self) -> WsCloseState => self.state, "Returns the current [`WsCloseState`].";
+        #[inline(always)] const local_close_code(&self) -> Option<u16> => self.local_code, "Returns the Close status code sent by the local endpoint, if any.";
+        #[inline(always)] const peer_close_code(&self) -> Option<u16> => self.peer_code, "Returns the Close status code received from the peer, if any.";
+        #[inline(always)] const is_open(&self) -> bool => matches!(self.state, WsCloseState::Open), "Returns `true` if the connection is in [`WsCloseState::Open`].";
+        #[inline(always)] const is_closed(&self) -> bool => matches!(self.state, WsCloseState::Closed), "Returns `true` if both endpoints have completed the Close handshake.";
+        #[inline(always)] const has_sent_close(&self) -> bool => matches!(self.state, WsCloseState::CloseSent | WsCloseState::Closed), "Returns `true` if the local endpoint has already sent a Close frame.";
+        #[inline(always)] const has_received_close(&self) -> bool => matches!(self.state, WsCloseState::CloseReceived | WsCloseState::Closed), "Returns `true` if a valid peer Close frame has been received.";
+        #[inline(always)] const needs_echo_close(&self) -> bool => matches!(self.state, WsCloseState::CloseReceived), "Returns `true` when the local endpoint still owes an Echo-Close reply.";
+    }
+    /// Resets this Close-handshake state machine back to [`WsCloseState::Open`].
+    #[inline(always)]
+    pub const fn reset(&mut self) {
+        (self.state, self.local_code, self.peer_code) = (WsCloseState::Open, None, None);
+    }
+    #[inline]
+    fn validate_outbound_close(code: Option<u16>, reason: &str) -> Result<usize, WsFrameError> {
+        match code {
+            None => {
+                ensure!(reason.is_empty(), WsFrameError::InvalidClosePayload);
+                Ok(0)
+            }
+            Some(c) => {
+                ensure!(is_valid_close_code(c), WsFrameError::InvalidClosePayload);
+                let total = 2usize.checked_add(reason.len()).ok_or(WsFrameError::ControlFrameTooLarge)?;
+                ensure!(total <= MAX_CONTROL_PAYLOAD, WsFrameError::ControlFrameTooLarge);
+                Ok(total)
+            }
+        }
+    }
+    /// Validates and records an outbound Close frame (`Open -> CloseSent`, `CloseReceived -> Closed`).
+    #[inline]
+    pub fn on_send_close(&mut self, code: Option<u16>, reason: &str) -> Result<WsCloseState, WsFrameError> {
+        ensure!(!self.has_sent_close(), WsFrameError::ConnectionClosed);
+        let _ = Self::validate_outbound_close(code, reason)?;
+        self.local_code = code;
+        self.state = match self.state {
+            WsCloseState::Open => WsCloseState::CloseSent,
+            WsCloseState::CloseReceived => WsCloseState::Closed,
+            WsCloseState::CloseSent | WsCloseState::Closed => return Err(WsFrameError::ConnectionClosed),
+        };
+        Ok(self.state)
+    }
+    #[inline]
+    fn record_peer_close_code(&mut self, code: Option<u16>, strict: bool) -> Result<WsCloseState, WsFrameError> {
+        if self.has_received_close() {
+            return if strict { Err(WsFrameError::ConnectionClosed) } else { Ok(self.state) };
+        }
+        self.peer_code = code;
+        self.state = match self.state {
+            WsCloseState::Open => WsCloseState::CloseReceived,
+            WsCloseState::CloseSent => WsCloseState::Closed,
+            WsCloseState::CloseReceived | WsCloseState::Closed => self.state,
+        };
+        Ok(self.state)
+    }
+    /// Validates a received RFC 6455 Close frame payload and transitions the state machine (`Open -> CloseReceived`, `CloseSent -> Closed`).
+    #[inline]
+    pub fn on_recv_close<'a>(&mut self, payload: &'a [u8]) -> Result<WsCloseEvent<'a>, WsFrameError> {
+        ensure!(!self.has_received_close(), WsFrameError::ConnectionClosed);
+        let parsed = parse_close_payload(payload)?;
+        let (code, reason) = match parsed {
+            Some((c, r)) => (Some(c), r),
+            None => (None, ""),
+        };
+        let state = self.record_peer_close_code(code, true)?;
+        Ok(WsCloseEvent { code, reason, state, should_echo: matches!(state, WsCloseState::CloseReceived) })
+    }
+    /// Checks whether an incoming frame with `opcode` is permitted in the current Close-handshake state (rejects post-Close data frames and duplicate Close frames).
+    #[inline]
+    pub const fn check_recv_frame(&self, opcode: Opcode) -> Result<(), WsFrameError> {
+        match self.state {
+            WsCloseState::Open | WsCloseState::CloseSent => Ok(()),
+            WsCloseState::CloseReceived => {
+                if opcode.is_data() || matches!(opcode, Opcode::Close) {
+                    Err(WsFrameError::ConnectionClosed)
+                } else {
+                    Ok(())
+                }
+            }
+            WsCloseState::Closed => Err(WsFrameError::ConnectionClosed),
+        }
+    }
+    /// Checks whether an outbound frame with `opcode` is permitted in the current Close-handshake state (RFC 6455 §5.5.1 forbids sending data frames after Close).
+    #[inline]
+    pub const fn check_send_frame(&self, opcode: Opcode) -> Result<(), WsFrameError> {
+        match self.state {
+            WsCloseState::Open => Ok(()),
+            WsCloseState::CloseReceived => {
+                if matches!(opcode, Opcode::Close) {
+                    Ok(())
+                } else {
+                    Err(WsFrameError::ConnectionClosed)
+                }
+            }
+            WsCloseState::CloseSent | WsCloseState::Closed => Err(WsFrameError::ConnectionClosed),
+        }
+    }
+    /// Validates role masking, status code, and reason, atomically encodes a complete Close wire frame into `out`, and advances state (`Open -> CloseSent`, `CloseReceived -> Closed`).
+    pub fn encode_close_frame<S: ByteSink + ?Sized>(&mut self, role: WsRole, mask: Option<[u8; 4]>, code: Option<u16>, reason: &str, out: &mut S) -> Result<usize, WsFrameError> {
+        ensure!(!self.has_sent_close(), WsFrameError::ConnectionClosed);
+        match role {
+            WsRole::Client => ensure!(mask.is_some(), WsFrameError::UnmaskedClientFrame),
+            WsRole::Server => ensure!(mask.is_none(), WsFrameError::MaskedServerFrame),
+        }
+        let payload_len = Self::validate_outbound_close(code, reason)?;
+        let hdr = FrameHeader::new(true, Opcode::Close, payload_len as u64).with_mask(mask);
+        let (hdr_buf, hdr_len) = hdr.encode_to_buf()?;
+        let mut payload_buf = [0u8; MAX_CONTROL_PAYLOAD];
+        if let Some(c) = code {
+            payload_buf[..2].copy_from_slice(&c.to_be_bytes());
+            payload_buf[2..payload_len].copy_from_slice(reason.as_bytes());
+        }
+        if let Some(m) = mask {
+            apply_mask(m, &mut payload_buf[..payload_len]);
+        }
+        let written = write_atomic(out, |s| {
+            s.try_extend_from_slice(&hdr_buf[..hdr_len])?;
+            s.try_extend_from_slice(&payload_buf[..payload_len])
+        })?;
+        self.local_code = code;
+        self.state = match self.state {
+            WsCloseState::Open => WsCloseState::CloseSent,
+            WsCloseState::CloseReceived => WsCloseState::Closed,
+            WsCloseState::CloseSent | WsCloseState::Closed => WsCloseState::Closed,
+        };
+        Ok(written)
+    }
+    /// Encodes a clean RFC 6455 §5.5.1 Echo-Close frame (echoing `peer_close_code()` if present) and transitions `CloseReceived -> Closed`.
+    #[inline]
+    pub fn encode_echo_close<S: ByteSink + ?Sized>(&mut self, role: WsRole, mask: Option<[u8; 4]>, out: &mut S) -> Result<usize, WsFrameError> {
+        ensure!(matches!(self.state, WsCloseState::CloseReceived), WsFrameError::ConnectionClosed);
+        self.encode_close_frame(role, mask, self.peer_code, "", out)
     }
 }
 /// Zero-copy, O(1)-memory RFC 6455 streaming WebSocket frame & fragmentation decoder.
@@ -1132,6 +1319,8 @@ pub struct WsFrameDecoder {
     empty_continuations: u32,
     text_utf8: Utf8Validator,
     close_state: CloseState,
+    close_handshake: WsCloseHandshake,
+    close_frame_pending: bool,
 }
 impl WsFrameDecoder {
     crate::pub_getters! {
@@ -1139,8 +1328,12 @@ impl WsFrameDecoder {
             const fn new(config: WsFrameConfig) -> Self = Self {
                 config, active: ActiveMessage::None, message_bytes: 0, empty_continuations: 0, text_utf8: Utf8Validator::new(),
                 close_state: CloseState { code_bytes: [0; 2], seen: 0, utf8: Utf8Validator::new() },
+                close_handshake: WsCloseHandshake::new(),
+                close_frame_pending: false,
             };
         #[inline(always)] const config(&self) -> &WsFrameConfig => &self.config, "Returns the active [`WsFrameConfig`].";
+        #[inline(always)] const close_state(&self) -> WsCloseState => self.close_handshake.state(), "Returns the current RFC 6455 connection [`WsCloseState`].";
+        #[inline(always)] const close_handshake(&self) -> &WsCloseHandshake => &self.close_handshake, "Returns a shared reference to the connection [`WsCloseHandshake`] state machine.";
         #[inline(always)] const is_fragmented(&self) -> bool => !matches!(self.active, ActiveMessage::None), "Returns `true` if a fragmented data message is currently in progress.";
         #[inline(always)] const is_message_compressed(&self) -> bool => matches!(self.active, ActiveMessage::Text { compressed: true } | ActiveMessage::Binary { compressed: true }),
             "Returns `true` if the active fragmented message has RFC 7692 `RSV1` (`permessage-deflate`) set.";
@@ -1151,24 +1344,39 @@ impl WsFrameDecoder {
         }, "Returns the opcode of the active fragmented data message, if any.";
         #[inline(always)] const message_bytes(&self) -> u64 => self.message_bytes, "Returns the cumulative payload bytes accepted for the current data message.";
     }
+    /// Records an outbound Close frame in the decoder's connection Close-handshake state machine (`Open -> CloseSent`, `CloseReceived -> Closed`).
+    #[inline]
+    pub fn mark_close_sent(&mut self, code: Option<u16>, reason: &str) -> Result<WsCloseState, WsFrameError> {
+        self.close_handshake.on_send_close(code, reason)
+    }
+    /// Encodes a clean Echo-Close wire frame for this decoder's [`WsRole`] and transitions `CloseReceived -> Closed`.
+    #[inline]
+    pub fn encode_echo_close<S: ByteSink + ?Sized>(&mut self, mask: Option<[u8; 4]>, out: &mut S) -> Result<usize, WsFrameError> {
+        self.close_handshake.encode_echo_close(self.config.role, mask, out)
+    }
     #[inline(always)]
     fn clear_message(&mut self) {
         (self.active, self.message_bytes, self.empty_continuations) = (ActiveMessage::None, 0, 0);
         self.text_utf8.reset();
     }
-    /// Resets fragmentation and UTF-8 validation state while preserving configuration.
+    /// Resets fragmentation, UTF-8 validation, and Close-handshake state while preserving configuration.
     #[inline]
     pub fn reset(&mut self) {
         self.clear_message();
         self.close_state.reset();
+        self.close_handshake.reset();
+        self.close_frame_pending = false;
     }
-    /// Incrementally decodes and validates the next wire frame header, updating fragmentation state.
+    /// Incrementally decodes and validates the next wire frame header, updating fragmentation and Close-handshake state.
     #[inline]
     pub fn decode_header(&mut self, input: &[u8]) -> Result<FrameHeaderStatus, WsFrameError> {
         let (hdr, consumed) = match FrameHeader::decode(input, self.config.allow_rsv1)? {
             FrameHeaderStatus::Partial(need) => return Ok(FrameHeaderStatus::Partial(need)),
             FrameHeaderStatus::Complete(hdr, consumed) => (hdr, consumed),
         };
+        if self.config.enforce_close_handshake {
+            self.close_handshake.check_recv_frame(hdr.opcode)?;
+        }
         match self.config.role {
             WsRole::Server => ensure!(hdr.mask.is_some(), WsFrameError::UnmaskedClientFrame),
             WsRole::Client => ensure!(hdr.mask.is_none(), WsFrameError::MaskedServerFrame),
@@ -1178,6 +1386,12 @@ impl WsFrameDecoder {
             if hdr.opcode == Opcode::Close {
                 ensure!(hdr.payload_len != 1, WsFrameError::InvalidClosePayload);
                 self.close_state.reset();
+                if hdr.payload_len == 0 {
+                    self.close_frame_pending = false;
+                    let _ = self.close_handshake.record_peer_close_code(None, self.config.enforce_close_handshake)?;
+                } else {
+                    self.close_frame_pending = true;
+                }
             }
             return Ok(FrameHeaderStatus::Complete(hdr, consumed));
         }
@@ -1218,7 +1432,14 @@ impl WsFrameDecoder {
     pub fn validate_payload_chunk(&mut self, header: &FrameHeader, chunk: &[u8], is_final_chunk: bool) -> Result<(), WsFrameError> {
         if header.opcode == Opcode::Close {
             self.close_state.push(chunk)?;
-            return if is_final_chunk { self.close_state.finish() } else { Ok(()) };
+            if is_final_chunk {
+                let code = self.close_state.finish()?;
+                if self.close_frame_pending {
+                    self.close_frame_pending = false;
+                    let _ = self.close_handshake.record_peer_close_code(code, self.config.enforce_close_handshake)?;
+                }
+            }
+            return Ok(());
         }
         crate::ret_if!(header.opcode.is_control(), Ok(()));
         if matches!(self.active, ActiveMessage::Text { compressed: false }) {
@@ -1486,6 +1707,16 @@ impl PerMessageDeflateConfig {
             "Returns the effective server LZ77 window bits (`8..=15`, defaulting to `15`).";
         #[inline(always)] const effective_client_window_bits(&self) -> u8 => match self.client_max_window_bits { Some(b) => b, None => MAX_WINDOW_BITS },
             "Returns the effective client LZ77 window bits (`8..=15`, defaulting to `15`).";
+        "Returns the effective LZ77 window bits (`8..=15`) for outbound compression by `role`." =>
+            const fn effective_sender_window_bits(&self, role: WsRole) -> u8 = match role {
+                WsRole::Server => self.effective_server_window_bits(),
+                WsRole::Client => self.effective_client_window_bits(),
+            };
+        "Returns the effective LZ77 window bits (`8..=15`) for inbound decompression by `role`." =>
+            const fn effective_receiver_window_bits(&self, role: WsRole) -> u8 = match role {
+                WsRole::Server => self.effective_client_window_bits(),
+                WsRole::Client => self.effective_server_window_bits(),
+            };
         "Returns `true` if the local endpoint with `role` must reset its compressor context after each message." =>
             const fn no_context_takeover_for_sender(&self, role: WsRole) -> bool = match role {
                 WsRole::Server => self.server_no_context_takeover,
@@ -1726,29 +1957,61 @@ impl<S: ByteSink + ?Sized> ByteSink for TailStripSink<'_, S> {
         }
     }
 }
+crate::doc_struct! {
+    /// Outcome of [`WsMessageCompressor::compress_message_or_bypass`], indicating payload byte length and wire `RSV1` flag.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct CompressedMessage {
+        len: usize => "Number of wire payload bytes written to the destination [`ByteSink`].";
+        compressed: bool => "`true` when the payload was compressed (`RSV1 = 1`), or `false` when bypassed uncompressed (`RSV1 = 0`).";
+    }
+}
 /// Streaming and oneshot RFC 7692 §7.2.1 `permessage-deflate` message compressor wrapper.
 #[derive(Clone, Debug)]
 pub struct WsMessageCompressor<C> {
     compressor: C,
     no_context_takeover: bool,
+    window_bits: u8,
+    min_compress_size: usize,
+    bypass_incompressible: bool,
     tail: [u8; 4],
     tail_len: u8,
     written: usize,
     active: bool,
 }
 impl<C: WsDeflateCompressor> WsMessageCompressor<C> {
-    /// Creates a new message compressor with explicit `no_context_takeover` behavior.
+    /// Creates a new message compressor with explicit `no_context_takeover` behavior and default compression thresholds.
     #[inline]
     pub const fn new(compressor: C, no_context_takeover: bool) -> Self {
-        Self { compressor, no_context_takeover, tail: [0; 4], tail_len: 0, written: 0, active: false }
+        Self { compressor, no_context_takeover, window_bits: MAX_WINDOW_BITS, min_compress_size: DEFAULT_MIN_COMPRESS_SIZE, bypass_incompressible: true, tail: [0; 4], tail_len: 0, written: 0, active: false }
     }
-    /// Creates a new message compressor configured from a negotiated [`PerMessageDeflateConfig`] and [`WsRole`].
+    /// Creates a new message compressor configured from a negotiated [`PerMessageDeflateConfig`] and [`WsRole`] (preserving negotiated `window_bits`).
     #[inline]
     pub const fn for_role(compressor: C, config: &PerMessageDeflateConfig, role: WsRole) -> Self {
-        Self::new(compressor, config.no_context_takeover_for_sender(role))
+        Self::new(compressor, config.no_context_takeover_for_sender(role)).with_window_bits(config.effective_sender_window_bits(role))
+    }
+    /// Sets the negotiated LZ77 sliding-window bits (`8..=15`, clamped).
+    #[inline(always)]
+    pub const fn with_window_bits(mut self, bits: u8) -> Self {
+        self.window_bits = if bits < MIN_WINDOW_BITS {
+            MIN_WINDOW_BITS
+        } else if bits > MAX_WINDOW_BITS {
+            MAX_WINDOW_BITS
+        } else {
+            bits
+        };
+        self
+    }
+    crate::const_setters! {
+        /// Sets the minimum payload size in bytes before [`Self::compress_message_or_bypass`] compresses a message (`0` disables size bypass).
+        with_min_compress_size(size: usize) => min_compress_size = size,
+        /// Configures whether [`Self::compress_message_or_bypass`] falls back to uncompressed (`RSV1 = 0`) when compressed output is not smaller than input.
+        with_bypass_incompressible(bypass: bool) => bypass_incompressible = bypass,
     }
     crate::pub_getters! {
         #[inline(always)] const no_context_takeover(&self) -> bool => self.no_context_takeover, "Returns `true` if the compressor resets its LZ77 context after each message.";
+        #[inline(always)] const window_bits(&self) -> u8 => self.window_bits, "Returns the configured LZ77 sliding-window bits (`8..=15`).";
+        #[inline(always)] const min_compress_size(&self) -> usize => self.min_compress_size, "Returns the minimum payload size threshold for [`Self::compress_message_or_bypass`].";
+        #[inline(always)] const bypass_incompressible(&self) -> bool => self.bypass_incompressible, "Returns `true` if [`Self::compress_message_or_bypass`] bypasses incompressible payloads.";
         #[inline(always)] const inner(&self) -> &C => &self.compressor, "Returns a shared reference to the underlying [`WsDeflateCompressor`].";
     }
     /// Returns a mutable reference to the underlying [`WsDeflateCompressor`].
@@ -1816,6 +2079,44 @@ impl<C: WsDeflateCompressor> WsMessageCompressor<C> {
         }
         res
     }
+    /// Compresses a complete data message in one shot or bypasses compression (`RSV1 = 0`) when `payload.len() < min_compress_size` or when `bypass_incompressible` is enabled and compressed output is not smaller than `payload`.
+    pub fn compress_message_or_bypass<S: ByteSink + ?Sized>(&mut self, opcode: Opcode, payload: &[u8], out: &mut S) -> Result<CompressedMessage, WsFrameError> {
+        ensure!(matches!(opcode, Opcode::Text | Opcode::Binary), WsFrameError::InvalidOpcode);
+        ensure!(!self.active, WsFrameError::ExpectedContinuation);
+        if payload.len() < self.min_compress_size {
+            let len = write_atomic(out, |s| s.try_extend_from_slice(payload))?;
+            return Ok(CompressedMessage { len, compressed: false });
+        }
+        let start = out.len();
+        let mut sink = TailStripSink::new(out);
+        let res = self.compressor.compress_chunk(payload, &mut sink).and_then(|()| self.compressor.finish_message(&mut sink)).and_then(|()| sink.finish_strip());
+        if self.no_context_takeover {
+            self.compressor.reset();
+        }
+        match res {
+            Ok(written) if !self.bypass_incompressible || written < payload.len() => Ok(CompressedMessage { len: written, compressed: true }),
+            Ok(_) => {
+                out.truncate(start);
+                if !self.no_context_takeover {
+                    self.compressor.reset();
+                }
+                let len = write_atomic(out, |s| s.try_extend_from_slice(payload))?;
+                Ok(CompressedMessage { len, compressed: false })
+            }
+            Err(WsFrameError::BufferTooSmall) if self.bypass_incompressible => {
+                out.truncate(start);
+                if !self.no_context_takeover {
+                    self.compressor.reset();
+                }
+                let len = write_atomic(out, |s| s.try_extend_from_slice(payload))?;
+                Ok(CompressedMessage { len, compressed: false })
+            }
+            Err(e) => {
+                out.truncate(start);
+                Err(e)
+            }
+        }
+    }
 }
 struct BoundedUtf8Sink<'a, S: ByteSink + ?Sized> {
     inner: &'a mut S,
@@ -1861,6 +2162,7 @@ impl<S: ByteSink + ?Sized> ByteSink for BoundedUtf8Sink<'_, S> {
 pub struct WsMessageDecompressor<D> {
     decompressor: D,
     no_context_takeover: bool,
+    window_bits: u8,
     max_message_payload: u64,
     max_compression_ratio: u64,
     compression_ratio_floor: u64,
@@ -1876,6 +2178,7 @@ impl<D: WsDeflateDecompressor> WsMessageDecompressor<D> {
         Self {
             decompressor,
             no_context_takeover,
+            window_bits: MAX_WINDOW_BITS,
             max_message_payload,
             max_compression_ratio: DEFAULT_MAX_COMPRESSION_RATIO,
             compression_ratio_floor: DEFAULT_COMPRESSION_RATIO_FLOOR,
@@ -1885,10 +2188,22 @@ impl<D: WsDeflateDecompressor> WsMessageDecompressor<D> {
             utf8: Utf8Validator::new(),
         }
     }
-    /// Creates a new message decompressor configured from a negotiated [`PerMessageDeflateConfig`], [`WsRole`], and payload limit.
+    /// Creates a new message decompressor configured from a negotiated [`PerMessageDeflateConfig`], [`WsRole`], and payload limit (preserving negotiated `window_bits`).
     #[inline]
     pub const fn for_role(decompressor: D, config: &PerMessageDeflateConfig, role: WsRole, max_message_payload: u64) -> Self {
-        Self::new(decompressor, config.no_context_takeover_for_receiver(role), max_message_payload)
+        Self::new(decompressor, config.no_context_takeover_for_receiver(role), max_message_payload).with_window_bits(config.effective_receiver_window_bits(role))
+    }
+    /// Sets the negotiated LZ77 sliding-window bits (`8..=15`, clamped).
+    #[inline(always)]
+    pub const fn with_window_bits(mut self, bits: u8) -> Self {
+        self.window_bits = if bits < MIN_WINDOW_BITS {
+            MIN_WINDOW_BITS
+        } else if bits > MAX_WINDOW_BITS {
+            MAX_WINDOW_BITS
+        } else {
+            bits
+        };
+        self
     }
     crate::const_setters! {
         /// Sets the maximum decompressed-to-compressed expansion ratio (`0` disables ratio enforcement).
@@ -1898,6 +2213,7 @@ impl<D: WsDeflateDecompressor> WsMessageDecompressor<D> {
     }
     crate::pub_getters! {
         #[inline(always)] const no_context_takeover(&self) -> bool => self.no_context_takeover, "Returns `true` if the decompressor resets its LZ77 context after each message.";
+        #[inline(always)] const window_bits(&self) -> u8 => self.window_bits, "Returns the configured LZ77 sliding-window bits (`8..=15`).";
         #[inline(always)] const max_message_payload(&self) -> u64 => self.max_message_payload, "Returns the configured maximum decompressed payload size in bytes.";
         #[inline(always)] const max_compression_ratio(&self) -> u64 => self.max_compression_ratio, "Returns the configured maximum decompressed-to-compressed expansion ratio (`0` if disabled).";
         #[inline(always)] const compression_ratio_floor(&self) -> u64 => self.compression_ratio_floor, "Returns the minimum decompressed byte floor before expansion-ratio limits are enforced.";

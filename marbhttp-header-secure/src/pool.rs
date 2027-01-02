@@ -485,13 +485,15 @@ impl<T> OriginBucket<T> {
         self.active == 0 && self.pending_mux_dials == 0 && !self.dial_in_flight && self.in_flight_dial_waiters == 0 && self.dial_wakers.is_empty() && self.idle_len == 0 && self.mux_heap.is_empty()
     }
 }
-/// Parses an RFC 8336 / RFC 9412 ASCII `https` origin serialization (`https://host[:port]`) into a borrowed [`OriginKeyRef`].
+/// Parses an RFC 8336 / RFC 9412 ASCII `https` origin serialization (`https://host[:port]`) into a borrowed [`OriginKeyRef`], rejecting zero-port origins (`port == 0`).
 #[inline]
 fn parse_ascii_origin_ref(raw: &[u8]) -> Option<OriginKeyRef<'_>> {
     let (scheme, auth, rest) = parse_origin_tuple(raw)?;
     crate::ret_if!(!scheme.eq_ignore_ascii_case(b"https"), None);
+    let port = auth.port().unwrap_or(443);
+    crate::ret_if!(port == 0, None);
     let host = auth.host_slice(rest);
-    Some(OriginKeyRef::new(scheme, host, auth.port().unwrap_or(443)))
+    Some(OriginKeyRef::new(scheme, host, port))
 }
 /// Protocol-agnostic, sans-IO connection pool and lease manager supporting both exclusive HTTP/1.1 and multiplexed HTTP/2 / HTTP/3 connections, zero-allocation hot-path lookups, in-flight dial
 #[derive(Debug)]
@@ -1431,7 +1433,7 @@ impl<T> ConnectionPool<T> {
                 let Some(origin_ref) = parse_ascii_origin_ref(raw) else {
                     continue;
                 };
-                if !tls_san_matches(origin_ref.host(), origin_ref.port()) {
+                if origin_ref.port() == 0 || !tls_san_matches(origin_ref.host(), origin_ref.port()) {
                     continue;
                 }
                 if let Some(inserted) = entry.coalesced_origins.insert_ref(origin_ref) {

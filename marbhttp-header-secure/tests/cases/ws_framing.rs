@@ -634,3 +634,124 @@ fn wave126b_empty_continuations_ratio_bomb_window_bits_and_fragment_recovery() {
     let mut wbuf = [0u8; 64];
     assert_eq!(comp.compress_message(Opcode::Text, b"hi", &mut SliceSink::new(&mut wbuf)), Err(WsFrameError::ExpectedContinuation));
 }
+
+#[test]
+fn permessage_deflate_window_bits_preservation_and_bypass_thresholds() {
+    use marbhttp_header_secure::websocket::{CompressedMessage, DEFAULT_MIN_COMPRESS_SIZE};
+
+    let cfg = PerMessageDeflateConfig::new().with_server_max_window_bits(Some(10)).with_client_max_window_bits(Some(9)).with_server_no_context_takeover(true);
+    let fcfg = WsFrameConfig::new(WsRole::Server).with_permessage_deflate(cfg);
+    assert!(fcfg.allow_rsv1);
+    assert_eq!(fcfg.permessage_deflate(), Some(cfg));
+    assert_eq!((fcfg.effective_server_window_bits(), fcfg.effective_client_window_bits()), (10, 9));
+    assert_eq!((cfg.effective_sender_window_bits(WsRole::Server), cfg.effective_receiver_window_bits(WsRole::Server)), (10, 9));
+    assert_eq!((cfg.effective_sender_window_bits(WsRole::Client), cfg.effective_receiver_window_bits(WsRole::Client)), (9, 10));
+
+    let mut comp = WsMessageCompressor::for_role(StoredDeflateCompressor::new(true), &cfg, WsRole::Server);
+    let decomp = WsMessageDecompressor::for_role(StoredDeflateDecompressor::new(), &cfg, WsRole::Server, 4096);
+    assert_eq!(comp.window_bits(), 10);
+    assert_eq!(decomp.window_bits(), 9);
+    assert_eq!(comp.min_compress_size(), DEFAULT_MIN_COMPRESS_SIZE);
+    assert!(comp.bypass_incompressible());
+
+    // Below min_compress_size -> bypassed uncompressed without touching compressor
+    let mut out = [0u8; 256];
+    let mut sink = SliceSink::new(&mut out);
+    let res = comp.compress_message_or_bypass(Opcode::Text, b"tiny", &mut sink).unwrap();
+    assert_eq!(res, CompressedMessage { len: 4, compressed: false });
+    assert_eq!(sink.into_written(), b"tiny");
+    assert_eq!(comp.inner().messages, 0);
+
+    // StoredDeflateCompressor always expands payload (adds stored-block headers) -> incompressible bypass triggers
+    let payload = [b'Z'; 80];
+    let mut sink = SliceSink::new(&mut out);
+    let res = comp.compress_message_or_bypass(Opcode::Binary, &payload, &mut sink).unwrap();
+    assert_eq!(res, CompressedMessage { len: 80, compressed: false });
+    assert_eq!(sink.into_written(), &payload);
+    assert_eq!(comp.inner().messages, 1);
+
+    // With bypass_incompressible = false, compressed output is kept even when larger
+    let mut comp_force = comp.with_bypass_incompressible(false);
+    let mut sink = SliceSink::new(&mut out);
+    let res = comp_force.compress_message_or_bypass(Opcode::Binary, &payload, &mut sink).unwrap();
+    assert!(res.compressed);
+    assert!(res.len > payload.len());
+}
+
+#[test]
+fn rfc6455_close_handshake_state_machine_and_decoder_enforcement() {
+    use marbhttp_header_secure::websocket::{WsCloseHandshake, WsCloseState};
+
+    // 1. Peer-initiated Close -> CloseReceived -> Echo-Close -> Closed
+    let mut hs = WsCloseHandshake::new();
+    assert_eq!(hs.state(), WsCloseState::Open);
+    assert!(hs.is_open() && !hs.is_closed() && !hs.needs_echo_close());
+
+    // Invalid Close payloads fail without mutating state
+    assert_eq!(hs.on_recv_close(&[0x03]), Err(WsFrameError::InvalidClosePayload));
+    assert_eq!(hs.on_recv_close(&1005u16.to_be_bytes()), Err(WsFrameError::InvalidClosePayload));
+    assert_eq!(hs.on_recv_close(&[0x03, 0xE8, 0xFF]), Err(WsFrameError::InvalidUtf8));
+    assert_eq!(hs.state(), WsCloseState::Open);
+
+    let ev = hs.on_recv_close(&[0x03, 0xE8, b'b', b'y', b'e']).unwrap();
+    assert_eq!((ev.code, ev.reason, ev.state, ev.should_echo), (Some(1000), "bye", WsCloseState::CloseReceived, true));
+    assert!(hs.needs_echo_close());
+    assert_eq!(hs.check_recv_frame(Opcode::Text), Err(WsFrameError::ConnectionClosed));
+    assert_eq!(hs.check_recv_frame(Opcode::Binary), Err(WsFrameError::ConnectionClosed));
+    assert_eq!(hs.check_recv_frame(Opcode::Close), Err(WsFrameError::ConnectionClosed));
+    assert_eq!(hs.check_send_frame(Opcode::Text), Err(WsFrameError::ConnectionClosed));
+    assert_eq!(hs.check_send_frame(Opcode::Close), Ok(()));
+
+    // Echo-Close encodes server unmasked Close frame with peer status code and transitions to Closed
+    let mut wire = [0u8; 32];
+    let mut sink = SliceSink::new(&mut wire);
+    let n = hs.encode_echo_close(WsRole::Server, None, &mut sink).unwrap();
+    assert_eq!(hs.state(), WsCloseState::Closed);
+    assert!(hs.is_closed() && !hs.needs_echo_close());
+    let FrameHeaderStatus::Complete(hdr, hlen) = FrameHeader::decode(&wire[..n], false).unwrap() else { panic!("expected complete") };
+    assert_eq!((hdr.opcode, hdr.fin, hdr.mask, hdr.payload_len), (Opcode::Close, true, None, 2));
+    assert_eq!(parse_close_payload(&wire[hlen..n]), Ok(Some((1000, ""))));
+
+    // Sending or receiving anything after Closed fails
+    assert_eq!(hs.on_send_close(Some(1000), ""), Err(WsFrameError::ConnectionClosed));
+    assert_eq!(hs.on_recv_close(b""), Err(WsFrameError::ConnectionClosed));
+    assert_eq!(hs.check_recv_frame(Opcode::Ping), Err(WsFrameError::ConnectionClosed));
+
+    // 2. Local-initiated Close -> CloseSent -> Peer Echo-Close -> Closed
+    let mut client_hs = WsCloseHandshake::new();
+    let mask = [0x12, 0x34, 0x56, 0x78];
+    let mut sink = SliceSink::new(&mut wire);
+    let n = client_hs.encode_close_frame(WsRole::Client, Some(mask), Some(1001), "going away", &mut sink).unwrap();
+    assert_eq!(client_hs.state(), WsCloseState::CloseSent);
+    assert_eq!(client_hs.local_close_code(), Some(1001));
+    assert_eq!(client_hs.check_send_frame(Opcode::Text), Err(WsFrameError::ConnectionClosed));
+    // Verify wire frame is masked and decodes back to (1001, "going away")
+    let FrameHeaderStatus::Complete(chdr, chlen) = FrameHeader::decode(&wire[..n], false).unwrap() else { panic!("expected complete") };
+    assert_eq!(chdr.mask, Some(mask));
+    let mut unmasked = wire[chlen..n].to_vec();
+    apply_mask(mask, &mut unmasked);
+    assert_eq!(parse_close_payload(&unmasked), Ok(Some((1001, "going away"))));
+    let close_echo_bytes = 1001u16.to_be_bytes();
+    let ev2 = client_hs.on_recv_close(&close_echo_bytes).unwrap();
+    assert_eq!((ev2.code, ev2.state, ev2.should_echo), (Some(1001), WsCloseState::Closed, false));
+
+    // 3. WsFrameDecoder with enforce_close_handshake(true) rejects post-Close data frames & supports encode_echo_close
+    let mut dec = WsFrameDecoder::new(WsFrameConfig::new(WsRole::Server).with_enforce_close_handshake(true));
+    let mut raw = [0u8; 32];
+    let c_hdr = FrameHeader::new(true, Opcode::Close, 2).with_mask(Some(mask));
+    let cn = c_hdr.encode(&mut SliceSink::new(&mut raw)).unwrap();
+    let FrameHeaderStatus::Complete(h_close, _) = dec.decode_header(&raw[..cn]).unwrap() else { panic!("expected close") };
+    dec.validate_payload_chunk(&h_close, &1000u16.to_be_bytes(), true).unwrap();
+    assert_eq!(dec.close_state(), WsCloseState::CloseReceived);
+
+    // Post-Close data frame is rejected with ConnectionClosed
+    let d_hdr = FrameHeader::new(true, Opcode::Text, 2).with_mask(Some(mask));
+    let dn = d_hdr.encode(&mut SliceSink::new(&mut raw)).unwrap();
+    assert_eq!(dec.decode_header(&raw[..dn]), Err(WsFrameError::ConnectionClosed));
+
+    // Echo-Close transitions decoder to Closed
+    let mut echo_buf = [0u8; 16];
+    let en = dec.encode_echo_close(None, &mut SliceSink::new(&mut echo_buf)).unwrap();
+    assert_eq!(en, 4);
+    assert_eq!(dec.close_state(), WsCloseState::Closed);
+}

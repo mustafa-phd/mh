@@ -1013,3 +1013,44 @@ fn wave126b_sni_isolation_in_find_coalesced_mux_and_select_target() {
     let q_denied = PoolKey::new(b"https", b"denied.example", 443).with_alpn(b"h2").with_sni(b"sni-a.example");
     assert_eq!(core.select_target(&q_denied, &[], 23), Ok(AltSvcPoolDecision::OriginNeedNew { target_key: q_denied }));
 }
+
+#[test]
+fn rfc8336_coalesced_origin_frame_rejects_zero_port_centrally() {
+    use marbhttp_header_secure::pool::MuxClientPoolCore;
+
+    let mut frame = Vec::new();
+    for o in [b"https://bad.example:0".as_slice(), b"https://[::1]:0".as_slice(), b"https://good.example:8443".as_slice()] {
+        frame.extend_from_slice(&(o.len() as u16).to_be_bytes());
+        frame.extend_from_slice(o);
+    }
+
+    // 1. Direct ConnectionPool::register_coalesced_origin_frame must reject port 0.
+    let mut pool: ConnectionPool<&'static str> = ConnectionPool::new(PoolConfig::new());
+    let base_key = PoolKey::new(b"https", b"origin.example", 443).with_alpn(b"h2");
+    let conn_id = pool.register_mux_conn(&base_key, "h2-conn", 100, 0, 10).unwrap();
+    assert_eq!(pool.register_coalesced_origin_frame(conn_id, &frame), Ok(1));
+    assert_eq!(pool.find_coalesced_mux(&PoolKey::new(b"https", b"bad.example", 0).with_alpn(b"h2")), None);
+    assert_eq!(pool.find_coalesced_mux(&PoolKey::new(b"https", b"[::1]", 0).with_alpn(b"h2")), None);
+    assert_eq!(pool.find_coalesced_mux(&PoolKey::new(b"https", b"good.example", 8443).with_alpn(b"h2")), Some(conn_id));
+
+    // 2. MuxClientPoolCore::register_coalesced_origin_frame must reject port 0 BEFORE invoking tls_san_matches even when predicate returns true.
+    let mut core: MuxClientPoolCore<&'static str> = MuxClientPoolCore::new(PoolConfig::new(), AltSvcCacheConfig::new());
+    let (res, _, _) = core.finish_dial_taking_wakers(&base_key, "mux-conn", 100, 20);
+    let (cid, _) = res.unwrap();
+    let mut saw_zero_port = false;
+    let mut seen_hosts: Vec<(Vec<u8>, u16)> = Vec::new();
+    let added = core
+        .register_coalesced_origin_frame(cid, &frame, |host, port| {
+            if port == 0 {
+                saw_zero_port = true;
+            }
+            seen_hosts.push((host.to_vec(), port));
+            true
+        })
+        .unwrap();
+    assert_eq!(added, 1);
+    assert!(!saw_zero_port, "tls_san_matches must not be invoked for port == 0");
+    assert_eq!(seen_hosts, vec![(b"good.example".to_vec(), 8443)]);
+    assert_eq!(core.find_coalesced_mux(&PoolKey::new(b"https", b"bad.example", 0).with_alpn(b"h2")), None);
+    assert_eq!(core.find_coalesced_mux(&PoolKey::new(b"https", b"good.example", 8443).with_alpn(b"h2")), Some(cid));
+}
