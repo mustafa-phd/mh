@@ -3317,7 +3317,7 @@ pub trait MultipartStreamEncoder {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_multipart_stream_encoder {
-    (impl $(<$($g:ident $(: $b:path)?),*>)? for $ty:ty => |$s:ident| $target:expr) => {
+    (impl $(<$($g:ident $(: $b:path)?),*>)? for $ty:ty => |$s:ident| $target:expr $(; vectored = $vb:ident, $vp:ident)?) => {
         impl $(<$($g $(: $b)?),*>)? $crate::multipart::MultipartStreamEncoder for $ty {
             fn boundary(&self) -> &[u8] { let $s = self; $target.boundary() }
             fn wire_written(&self) -> u64 { let $s = self; $target.wire_written() }
@@ -3349,16 +3349,31 @@ macro_rules! impl_multipart_stream_encoder {
             }
             fn write_body<S: $crate::ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.write_body(data, out) }
             fn finish<S: $crate::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, $crate::multipart::MultipartError> { let $s = self; $target.finish(out) }
-            #[cfg(feature = "std")]
-            fn write_body_vectored<W: std::io::Write>(&mut self, bufs: &[std::io::IoSlice<'_>], writer: &mut W) -> Result<usize, $crate::multipart::MultipartWriteError> {
-                let $s = self;
-                $crate::multipart::MultipartStreamEncoder::write_body_vectored(&mut $target, bufs, writer)
-            }
-            #[cfg(feature = "std")]
-            fn write_body_with_prefix_vectored<W: std::io::Write>(&mut self, prefix: &[u8], value: &[u8], writer: &mut W) -> Result<usize, $crate::multipart::MultipartWriteError> {
-                let $s = self;
-                $crate::multipart::MultipartStreamEncoder::write_body_with_prefix_vectored(&mut $target, prefix, value, writer)
-            }
+            $crate::impl_multipart_stream_encoder!(@vectored |$s| $target $(; $vb, $vp)?);
+        }
+    };
+    (@vectored |$s:ident| $target:expr) => {
+        #[cfg(feature = "std")]
+        fn write_body_vectored<W: std::io::Write>(&mut self, bufs: &[std::io::IoSlice<'_>], writer: &mut W) -> Result<usize, $crate::multipart::MultipartWriteError> {
+            let $s = self;
+            $crate::multipart::MultipartStreamEncoder::write_body_vectored(&mut $target, bufs, writer)
+        }
+        #[cfg(feature = "std")]
+        fn write_body_with_prefix_vectored<W: std::io::Write>(&mut self, prefix: &[u8], value: &[u8], writer: &mut W) -> Result<usize, $crate::multipart::MultipartWriteError> {
+            let $s = self;
+            $crate::multipart::MultipartStreamEncoder::write_body_with_prefix_vectored(&mut $target, prefix, value, writer)
+        }
+    };
+    (@vectored |$s:ident| $target:expr; $vb:ident, $vp:ident) => {
+        #[cfg(feature = "std")]
+        fn write_body_vectored<W: std::io::Write>(&mut self, bufs: &[std::io::IoSlice<'_>], writer: &mut W) -> Result<usize, $crate::multipart::MultipartWriteError> {
+            let $s = self;
+            $target.$vb(bufs, writer)
+        }
+        #[cfg(feature = "std")]
+        fn write_body_with_prefix_vectored<W: std::io::Write>(&mut self, prefix: &[u8], value: &[u8], writer: &mut W) -> Result<usize, $crate::multipart::MultipartWriteError> {
+            let $s = self;
+            $target.$vp(prefix, value, writer)
         }
     };
 }
@@ -3386,52 +3401,7 @@ impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
         Ok(value.len())
     }
 }
-impl<P: MultipartEncodePolicy> MultipartStreamEncoder for MultipartEncoder<P> {
-    fn boundary(&self) -> &[u8] {
-        MultipartEncoder::boundary(self)
-    }
-    fn wire_written(&self) -> u64 {
-        MultipartEncoder::wire_written(self)
-    }
-    fn is_finished(&self) -> bool {
-        MultipartEncoder::is_finished(self)
-    }
-    fn content_type_len(&self) -> usize {
-        MultipartEncoder::content_type_len(self)
-    }
-    fn write_content_type<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ME> {
-        MultipartEncoder::write_content_type(self, out)
-    }
-    fn start_part<'a, S: ByteSink + ?Sized>(&mut self, h: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, ME> {
-        MultipartEncoder::start_part(self, h, out)
-    }
-    fn start_form_part<'a, S: ByteSink + ?Sized>(&mut self, n: &[u8], f: Option<&[u8]>, ct: Option<&[u8]>, eh: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, ME> {
-        MultipartEncoder::start_form_part(self, n, f, ct, eh, out)
-    }
-    fn start_form_part_escaped<'a, S: ByteSink + ?Sized>(&mut self, n: &[u8], f: Option<&[u8]>, ct: Option<&[u8]>, eh: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, ME> {
-        MultipartEncoder::start_form_part_escaped(self, n, f, ct, eh, out)
-    }
-    fn start_form_part_utf8<'a, S: ByteSink + ?Sized>(&mut self, n: &[u8], f: Option<&str>, ct: Option<&[u8]>, eh: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, ME> {
-        MultipartEncoder::start_form_part_utf8(self, n, f, ct, eh, out)
-    }
-    fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, ct: &[u8], s: u64, e: u64, t: u64, out: &mut S) -> Result<usize, ME> {
-        MultipartEncoder::start_byterange_part(self, ct, s, e, t, out)
-    }
-    fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, ME> {
-        MultipartEncoder::write_body(self, data, out)
-    }
-    fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, ME> {
-        MultipartEncoder::finish(self, out)
-    }
-    #[cfg(feature = "std")]
-    fn write_body_vectored<W: std::io::Write>(&mut self, bufs: &[std::io::IoSlice<'_>], writer: &mut W) -> Result<usize, MultipartWriteError> {
-        self.write_body_vectored_inner(bufs, writer)
-    }
-    #[cfg(feature = "std")]
-    fn write_body_with_prefix_vectored<W: std::io::Write>(&mut self, prefix: &[u8], value: &[u8], writer: &mut W) -> Result<usize, MultipartWriteError> {
-        self.write_body_with_prefix_vectored_inner(prefix, value, writer)
-    }
-}
+impl_multipart_stream_encoder!(impl<P: MultipartEncodePolicy> for MultipartEncoder<P> => |s| s; vectored = write_body_vectored_inner, write_body_with_prefix_vectored_inner);
 #[cfg(feature = "std")]
 impl<P> MultipartEncoder<P> {
     #[doc = "Wraps `writer` and this encoder into a streaming [`MultipartWriter`]."]
@@ -3896,11 +3866,9 @@ mod body_builder {
             add_hint(&mut self.lower, &mut self.upper, SizeHint::with_exact((hdr_len + data_len) as u64));
             Ok(())
         }
-        fn push_stream<B>(&mut self, body: B, min_body_bytes: u64, expected_exact: Option<u64>, write_hdr: impl FnOnce(&mut MultipartEncoder<P>, &mut Vec<u8>) -> Result<usize, ME>) -> Result<(), ME>
-        where
-            B: Body<Error = E> + Send + 'static,
-            B::Data: Into<Vec<u8>>,
-        {
+        fn push_stream<B: Body<Error = E, Data: Into<Vec<u8>>> + Send + 'static>(
+            &mut self, body: B, min_body_bytes: u64, expected_exact: Option<u64>, write_hdr: impl FnOnce(&mut MultipartEncoder<P>, &mut Vec<u8>) -> Result<usize, ME>,
+        ) -> Result<(), ME> {
             let hdr_len = with_tail_buf(&mut self.items, |buf| write_hdr(&mut self.encoder, buf))?;
             let body_budget = self.encoder.policy.check_body(min_body_bytes)?;
             self.encoder.policy.commit_body(body_budget);
@@ -3922,11 +3890,7 @@ mod body_builder {
             self.push_in_memory(data.into(), |enc, buf| Self::write_part_header(enc, spec, headers, buf))?;
             Ok(self)
         }
-        fn with_part_stream<'a, B>(mut self, spec: PartHeaderSpec<'_>, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
-        where
-            B: Body<Error = E> + Send + 'static,
-            B::Data: Into<Vec<u8>>,
-        {
+        fn with_part_stream<'a, B: Body<Error = E, Data: Into<Vec<u8>>> + Send + 'static>(mut self, spec: PartHeaderSpec<'_>, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME> {
             marbhttp_header_secure::bail_if!(!matches!(spec, PartHeaderSpec::Raw) && self.kind != MultipartKind::FormData, ME::InvalidField);
             let min_bytes = body.size_hint().lower();
             self.push_stream(body, min_bytes, None, |enc, buf| Self::write_part_header(enc, spec, headers, buf))?;
@@ -3959,35 +3923,23 @@ mod body_builder {
             self.with_part_bytes(PartHeaderSpec::FormUtf8 { name, filename_utf8: Some(filename_utf8), content_type }, extra_headers, data)
         }
         /// Adds a pull-based streaming `multipart/form-data` part backed by any `Send` [`Body`].
-        pub fn stream_part<B>(self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, body: B) -> Result<Self, ME>
-        where
-            B: Body<Error = E> + Send + 'static,
-            B::Data: Into<Vec<u8>>,
-        {
+        pub fn stream_part<B: Body<Error = E, Data: Into<Vec<u8>>> + Send + 'static>(self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, body: B) -> Result<Self, ME> {
             self.stream_part_with_headers(name, filename, content_type, core::iter::empty(), body)
         }
         /// Adds a pull-based streaming `multipart/form-data` part with additional per-part headers backed by any `Send` [`Body`].
-        pub fn stream_part_with_headers<'a, B>(self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
-        where
-            B: Body<Error = E> + Send + 'static,
-            B::Data: Into<Vec<u8>>,
-        {
+        pub fn stream_part_with_headers<'a, B: Body<Error = E, Data: Into<Vec<u8>>> + Send + 'static>(
+            self, name: &[u8], filename: Option<&[u8]>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B,
+        ) -> Result<Self, ME> {
             self.with_part_stream(PartHeaderSpec::Form { name, filename, content_type }, extra_headers, body)
         }
         /// Adds a pull-based streaming `multipart/form-data` part with RFC 8187 UTF-8 `filename*` backed by any `Send` [`Body`].
-        pub fn stream_part_utf8<B>(self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, body: B) -> Result<Self, ME>
-        where
-            B: Body<Error = E> + Send + 'static,
-            B::Data: Into<Vec<u8>>,
-        {
+        pub fn stream_part_utf8<B: Body<Error = E, Data: Into<Vec<u8>>> + Send + 'static>(self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, body: B) -> Result<Self, ME> {
             self.stream_part_utf8_with_headers(name, filename_utf8, content_type, core::iter::empty(), body)
         }
         /// Adds a pull-based streaming `multipart/form-data` part with RFC 8187 UTF-8 `filename*` and additional per-part headers backed by any `Send` [`Body`].
-        pub fn stream_part_utf8_with_headers<'a, B>(self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
-        where
-            B: Body<Error = E> + Send + 'static,
-            B::Data: Into<Vec<u8>>,
-        {
+        pub fn stream_part_utf8_with_headers<'a, B: Body<Error = E, Data: Into<Vec<u8>>> + Send + 'static>(
+            self, name: &[u8], filename_utf8: Option<&str>, content_type: Option<&[u8]>, extra_headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B,
+        ) -> Result<Self, ME> {
             self.with_part_stream(PartHeaderSpec::FormUtf8 { name, filename_utf8, content_type }, extra_headers, body)
         }
         /// Adds a generic in-memory multipart part with caller-specified `headers` and payload `data`.
@@ -3995,11 +3947,7 @@ mod body_builder {
             self.with_part_bytes(PartHeaderSpec::Raw, headers, data)
         }
         /// Adds a generic pull-based streaming multipart part with caller-specified `headers` backed by any `Send` [`Body`].
-        pub fn stream_with_headers<'a, B>(self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME>
-        where
-            B: Body<Error = E> + Send + 'static,
-            B::Data: Into<Vec<u8>>,
-        {
+        pub fn stream_with_headers<'a, B: Body<Error = E, Data: Into<Vec<u8>>> + Send + 'static>(self, headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, body: B) -> Result<Self, ME> {
             self.with_part_stream(PartHeaderSpec::Raw, headers, body)
         }
         /// Adds an in-memory `multipart/byteranges` part with `Content-Type` and `Content-Range: bytes start-end/total`.
@@ -4011,11 +3959,7 @@ mod body_builder {
             Ok(self)
         }
         /// Adds a pull-based streaming `multipart/byteranges` part backed by any `Send` [`Body`].
-        pub fn byterange_stream<B>(mut self, content_type: &[u8], start: u64, end: u64, total: u64, body: B) -> Result<Self, ME>
-        where
-            B: Body<Error = E> + Send + 'static,
-            B::Data: Into<Vec<u8>>,
-        {
+        pub fn byterange_stream<B: Body<Error = E, Data: Into<Vec<u8>>> + Send + 'static>(mut self, content_type: &[u8], start: u64, end: u64, total: u64, body: B) -> Result<Self, ME> {
             let expected = self.check_byterange(start, end, total)?;
             let hint = body.size_hint();
             bail_if!(hint.lower() > expected || hint.upper().is_some_and(|u| u < expected), ME::InvalidRange);
