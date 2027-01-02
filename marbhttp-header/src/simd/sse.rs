@@ -68,21 +68,27 @@ pub(crate) fn trim_ows_ptr_slow<const RELAXED: bool>(buf: &[u8], mut vs: usize, 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) unsafe fn trim_ows_fast<const RELAXED: bool>(ptr: *const u8, colon_pos: usize, eol_pos: usize) -> (usize, usize) {
-    // SAFETY: caller guarantees `colon_pos + 1 <= eol_pos <= buf.len()`.
-    unsafe {
-        if colon_pos + 1 >= eol_pos {
-            return (eol_pos, eol_pos);
-        }
-        let (mut vs, mut ve) = (colon_pos + 1 + usize::from(*ptr.add(colon_pos + 1) == b' '), eol_pos);
-        if vs >= ve {
-            return (ve, ve);
-        }
-        let needs_slow = if RELAXED { is_ows_trim::<true>(*ptr.add(vs)) || is_ows_trim::<true>(*ptr.add(ve - 1)) } else { (*ptr.add(vs) <= b' ') | (*ptr.add(ve - 1) <= b' ') };
-        if needs_slow {
-            (vs, ve) = trim_ows_ptr_slow::<RELAXED>(core::slice::from_raw_parts(ptr, eol_pos), vs, ve);
-        }
-        (vs, ve)
+    if colon_pos + 1 >= eol_pos {
+        return (eol_pos, eol_pos);
     }
+    // SAFETY: Caller guarantees `colon_pos + 1 < eol_pos <= buf.len()` and `ptr` is valid for reads up to `eol_pos`.
+    let (mut vs, mut ve) = (colon_pos + 1 + usize::from(unsafe { *ptr.add(colon_pos + 1) } == b' '), eol_pos);
+    if vs >= ve {
+        return (ve, ve);
+    }
+    // SAFETY: `vs < ve <= eol_pos`, so reads at `vs` and `ve - 1` and slice `0..eol_pos` are in bounds.
+    let needs_slow = unsafe {
+        if RELAXED {
+            is_ows_trim::<true>(*ptr.add(vs)) || is_ows_trim::<true>(*ptr.add(ve - 1))
+        } else {
+            (*ptr.add(vs) <= b' ') | (*ptr.add(ve - 1) <= b' ')
+        }
+    };
+    if needs_slow {
+        // SAFETY: `ptr` is valid for `eol_pos` bytes.
+        (vs, ve) = trim_ows_ptr_slow::<RELAXED>(unsafe { core::slice::from_raw_parts(ptr, eol_pos) }, vs, ve);
+    }
+    (vs, ve)
 }
 /// # Safety
 /// Caller must ensure SSE4.2 is enabled on the current CPU and `buf.len() >= 16`.

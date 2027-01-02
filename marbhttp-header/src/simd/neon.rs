@@ -102,9 +102,11 @@ def_neon_fn!(inline pub(crate) unsafe fn neon_scan_value_with_consts(buf: &[u8],
     }
     crate::scalar::swar_value_scan_inner::<false>(buf, sp)
 });
-def_neon_fn!(inline unsafe fn neon_alnum_dash_len(ptr: *const u8, off: usize, lo_tbl: uint8x16_t, hi_tbl: uint8x16_t, m0f: uint8x16_t, zero: uint8x16_t) -> usize {
-    // SAFETY: NEON is enabled and `ptr.add(off)` is valid for 16 bytes.
-    unsafe { (neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(off)))).trailing_zeros() >> 2) as usize }
+def_neon_fn!(inline unsafe fn neon_alnum_dash_len_tail(ptr: *const u8, tot: usize, off: usize, lo_tbl: uint8x16_t, hi_tbl: uint8x16_t, m0f: uint8x16_t, zero: uint8x16_t) -> usize {
+    let (load_off, shift) = if off + 16 <= tot { (off, 0usize) } else { (tot - 16, (off - (tot - 16)) << 2) };
+    // SAFETY: NEON is enabled, `tot >= 16`, and `load_off + 16 <= tot`.
+    let mask = unsafe { neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(load_off)))) };
+    ((mask >> shift).trailing_zeros() >> 2) as usize
 });
 def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: HeaderOut<'b>, const FUSED: bool, const IS_RESP: bool>(
     buf: &'b [u8], hs: usize, hstart: *mut H, hend: *mut H,
@@ -113,11 +115,12 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: Head
     if tot < 16 || hs >= tot {
         return Err((hs, 0, 0));
     }
+    let (crlf, colon_sp) = (u16::from_le_bytes(*b"\r\n"), u16::from_le_bytes(*b": ") as u32);
+    let (mut line_start, mut chunk_base, mut hcur, mut sec_mask, mut skip_bit0) = (hs, hs, hstart, 0u64, 0u64);
     // SAFETY: NEON is enabled; `tot >= 16`, `hs < tot`, and `hstart..hend` is valid for writes.
     unsafe {
-        let (v1, v33, crlf, colon_sp) = (vdupq_n_u8(1), vdupq_n_u8(33), u16::from_le_bytes(*b"\r\n"), u16::from_le_bytes(*b": ") as u32);
+        let (v1, v33) = (vdupq_n_u8(1), vdupq_n_u8(33));
         let (lo_tbl, hi_tbl, m0f, zero) = (vld1q_u8(ALNUM_DASH_LO.as_ptr()), vld1q_u8(ALNUM_DASH_HI.as_ptr()), vdupq_n_u8(0x0f), vdupq_n_u8(0));
-        let (mut line_start, mut chunk_base, mut hcur, mut sec_mask, mut skip_bit0) = (hs, hs, hstart, 0u64, 0u64);
         'main: {
             while chunk_base < tot {
                 let (off, shift, is_last) = if chunk_base + 16 <= tot { (chunk_base, 0usize, false) } else { (tot - 16, chunk_base - (tot - 16), true) };
@@ -144,19 +147,14 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: Head
                             let n0 = ((non_alnum >> ((line_start - chunk_base) << 2)).trailing_zeros() >> 2) as usize;
                             if n0 < rem_d {
                                 n0
-                            } else if line_start + 16 <= tot {
-                                neon_alnum_dash_len(ptr, line_start, lo_tbl, hi_tbl, m0f, zero)
                             } else {
-                                break 'main;
+                                neon_alnum_dash_len_tail(ptr, tot, line_start, lo_tbl, hi_tbl, m0f, zero)
                             }
-                        } else if line_start + 16 <= tot {
-                            neon_alnum_dash_len(ptr, line_start, lo_tbl, hi_tbl, m0f, zero)
                         } else {
-                            let (toff, tsh) = (tot - 16, line_start - (tot - 16));
-                            ((neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(toff)))) >> (tsh << 2)).trailing_zeros() >> 2) as usize
+                            neon_alnum_dash_len_tail(ptr, tot, line_start, lo_tbl, hi_tbl, m0f, zero)
                         };
-                        if nlen == 16 && line_start + 32 <= tot {
-                            nlen += neon_alnum_dash_len(ptr, line_start + 16, lo_tbl, hi_tbl, m0f, zero);
+                        if nlen == 16 && line_start + 16 < tot {
+                            nlen += neon_alnum_dash_len_tail(ptr, tot, line_start + 16, lo_tbl, hi_tbl, m0f, zero);
                         }
                         let cp = line_start + nlen;
                         if nlen.wrapping_sub(1) >= 31 || cp + 2 >= at {

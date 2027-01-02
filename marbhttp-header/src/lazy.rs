@@ -45,6 +45,7 @@ pub fn parse_heads_batch_with_offsets(buf: &[u8], out: &mut [LazyHead], offsets:
     crate::simd::parse_lazy_heads_batch_simd(buf, out, Some(offsets))
 }
 #[doc = "Returns `true` if the raw header block contains an obsolete folded (`obs-fold`) line or invalid bounds."]
+#[inline]
 pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool {
     crate::simd::has_folded_line_simd(buf, head.headers_start as usize, head.headers_end as usize)
 }
@@ -58,6 +59,7 @@ pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
     crate::simd::first_line_match_fast(buf, hs, he, name).map(|(sp, _)| sp).or_else(|| crate::simd::get_header_fast(buf, hs, he, name))
 }
 #[doc = "Validates every header in the block with SIMD/SWAR syntax checks and returns the first match for `name`."]
+#[inline]
 pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Option<Span>, Error> {
     let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
     ensure!(hs <= he && he <= buf.len(), Error::Invalid);
@@ -141,6 +143,7 @@ fn index_headers_into_cleared<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Hea
     crate::simd::parse_header_block_into(buf, hs, he, out, index).map(|cnt| &out[..cnt]).inspect_err(|_| *index = HeaderIndex::empty())
 }
 #[doc = "Scans and RFC 9110/9112-validates a [`LazyHead`] header block into `out` and populates `index` in place, returning the active header slice."]
+#[inline]
 pub fn index_headers_into<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header], index: &mut HeaderIndex) -> Result<&'h [Header], Error> {
     *index = HeaderIndex::empty();
     index_headers_into_cleared(buf, head, out, index)

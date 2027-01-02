@@ -42,3 +42,5 @@ mod single_pass_bailout;
 mod soundness_and_batch_uninit;
 #[path = "cases/suite.rs"]
 mod suite;
+#[path = "cases/unaligned_simd_parity.rs"]
+mod unaligned_simd_parity;
