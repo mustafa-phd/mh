@@ -2757,3 +2757,76 @@ fn hpack_reused_scratch_multi_seed_stress_never_panics() {
         }
     }
 }
+
+#[test]
+fn hpack_encoder_rehash_preserves_newest_duplicate_entries_and_frame_limits() {
+    // 1. Insert two entries with the same name ("x-dup-key": "old-val" and "x-dup-key": "new-val") separated by filler
+    //    entries so the encoder index grows and triggers rehash_index. After shrinking the table to evict "old-val"
+    //    while keeping "new-val", encoding ("x-dup-key", "third-val") must still hit the surviving dynamic name index
+    //    (byte 0x41..=0x7f) instead of falling back to a literal name (0x40).
+    let (mut enc, mut dec, mut sc) = enc_dec_sc(4096);
+    let mut w = Vec::new();
+    enc.encode_headers_with_modes(&[(b"x-dup-key", b"old-val", IndexingMode::Indexed)], &mut w);
+    dec.decode_into(&w, &mut sc, 65_536).unwrap();
+    for i in 0..20u32 {
+        w.clear();
+        let k = format!("x-fill-{i:02}");
+        let v = format!("val-{i:02}-padding");
+        enc.encode_headers_with_modes(&[(k.as_bytes(), v.as_bytes(), IndexingMode::Indexed)], &mut w);
+        dec.decode_into(&w, &mut sc, 65_536).unwrap();
+    }
+    for _ in 0..2 {
+        w.clear();
+        enc.encode_headers_with_modes(&[(b"x-dup-key", b"new-val", IndexingMode::Indexed)], &mut w);
+        dec.decode_into(&w, &mut sc, 65_536).unwrap();
+    }
+    // Insert enough distinct headers to trigger encoder index growth & rehash while both entries are live.
+    for i in 20..50u32 {
+        w.clear();
+        let k = format!("x-fill-{i:02}");
+        let v = format!("val-{i:02}-padding");
+        enc.encode_headers_with_modes(&[(k.as_bytes(), v.as_bytes(), IndexingMode::Indexed)], &mut w);
+        dec.decode_into(&w, &mut sc, 65_536).unwrap();
+    }
+    // Shrink table to 2000 bytes: "old-val" (at tail) is evicted, "new-val" (~31 entries from head, ~1700 bytes) survives.
+    enc.set_max_table_size(2000);
+    dec.set_protocol_max_table_size(2000);
+    w.clear();
+    enc.encode_headers_with_modes(&[(b"x-dup-key", b"third-val", IndexingMode::WithoutIndexing)], &mut w);
+    // Skip dynamic table size update prefix (0x20..=0x3f with 5-bit HPACK integer).
+    let mut pos = 0usize;
+    while pos < w.len() && (w[pos] & 0xe0) == 0x20 {
+        let prefix = w[pos] & 0x1f;
+        pos += 1;
+        if prefix == 0x1f {
+            while pos < w.len() {
+                let b = w[pos];
+                pos += 1;
+                if (b & 0x80) == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    // WithoutIndexing with indexed name has first byte in 0x01..=0x0f (0x00 means literal new name).
+    assert!(pos < w.len() && (w[pos] & 0x0f) != 0, "rehash must retain newest duplicate name entry, got {:02x?}", &w[pos..]);
+    dec.decode_into(&w, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.get(0), Some((b"x-dup-key".as_slice(), b"third-val".as_slice())));
+
+    // 2. FrameHeader::encode_into direct-claim fast path + SliceSink parity, and parse_frame max_frame_size enforcement.
+    let hdr = marbhttp_h2::FrameHeader { length: 4, frame_type: marbhttp_h2::FrameType::WindowUpdate, flags: 0, stream_id: 7 };
+    let mut vec_out = Vec::new();
+    let mut slice_buf = [0u8; 9];
+    hdr.encode_into(&mut vec_out).unwrap();
+    let mut slice_sink = SliceSink::new(&mut slice_buf);
+    hdr.encode_into(&mut slice_sink).unwrap();
+    assert_eq!((vec_out.len(), slice_sink.len()), (9, 9));
+    assert_eq!(vec_out.as_slice(), &slice_buf);
+    // Valid WINDOW_UPDATE frame parses cleanly.
+    let mut wu_wire = Vec::new();
+    marbhttp_h2::encode_frame(&marbhttp_h2::Frame::WindowUpdate { stream_id: 7, increment: 1024 }, &mut wu_wire).unwrap();
+    let (parsed, consumed) = marbhttp_h2::parse_frame(&wu_wire, 16_384).unwrap();
+    assert_eq!((parsed, consumed), (marbhttp_h2::Frame::WindowUpdate { stream_id: 7, increment: 1024 }, 13));
+    // Oversized control frame (> max_frame_size) must return FrameSizeError even for control frame types.
+    assert_eq!(marbhttp_h2::parse_frame(&wu_wire, 3), Err(H2Error::FrameSizeError));
+}

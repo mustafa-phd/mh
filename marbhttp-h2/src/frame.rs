@@ -283,9 +283,19 @@ impl FrameHeader {
         Ok(())
     }
     /// Appends the encoded 9-byte frame header to any [`ByteSink`].
+    #[inline]
     pub fn encode_into(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+        if ((self.length & !MAX_MAX_FRAME_SIZE) | (self.stream_id & !STREAM_ID_MASK)) != 0 {
+            return Err(if self.length > MAX_MAX_FRAME_SIZE { H2Error::FrameSizeError } else { H2Error::InvalidStreamId });
+        }
+        if !out.claim_is_zero_fill()
+            && let Some(dst) = out.try_claim_slice(FRAME_HEADER_LEN)
+        {
+            write_raw_header(dst, self.length, self.frame_type.as_u8(), self.flags, self.stream_id);
+            return Ok(());
+        }
         let mut buf = [0u8; FRAME_HEADER_LEN];
-        self.encode(&mut buf)?;
+        write_raw_header_9(&mut buf, self.length, self.frame_type.as_u8(), self.flags, self.stream_id);
         out.try_extend_from_slice(&buf)?;
         Ok(())
     }
@@ -451,7 +461,9 @@ fn parse_frame_slow(buf: &[u8], max_frame_size: u32, validate_settings: bool) ->
 }
 #[inline(always)]
 pub(crate) fn parse_frame_for_conn_raw(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
-    if let Some(res) = try_parse_fast_control::<false>(raw, rest) {
+    if raw.length() <= max_frame_size
+        && let Some(res) = try_parse_fast_control::<false>(raw, rest)
+    {
         return Ok(res);
     }
     parse_frame_slow_raw(raw, rest, max_frame_size, false)
@@ -521,11 +533,10 @@ fn parse_frame_slow_raw<'a>(raw: RawHeader, rest: &'a [u8], max_frame_size: u32,
             Frame::GoAway { last_stream_id: be_u32(payload) & STREAM_ID_MASK, error_code: ErrorCode::from_u32(be_u32(&payload[4..8])), debug_data: &payload[8..] }
         }
         0x8 => {
-            return Err(match (payload.len() != 4, sid == 0) {
-                (true, _) => H2Error::FrameSizeError,
-                (false, true) => H2Error::ProtocolError,
-                (false, false) => H2Error::StreamProtocolError,
-            });
+            ensure!(payload.len() == 4, H2Error::FrameSizeError);
+            let increment = be_u32(payload) & STREAM_ID_MASK;
+            ensure!(increment != 0, if sid == 0 { H2Error::ProtocolError } else { H2Error::StreamProtocolError });
+            Frame::WindowUpdate { stream_id: sid, increment }
         }
         0x9 => Frame::Continuation { stream_id: sid, end_headers: (flags & FrameFlags::END_HEADERS) != 0, header_block: payload },
         0x0a => {

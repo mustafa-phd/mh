@@ -566,4 +566,233 @@ mod tokio_parity {
             assert!(!srv_task.await.unwrap(), "no spurious RST_STREAM should be sent");
         });
     }
+
+    #[test]
+    fn tokio_split_saturated_stream_never_deadlocks_ping_or_healthy_streams() {
+        block_on(async {
+            let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+            let client = TokioH2Driver::new(c_io, H2Config::new().with_role(H2Role::Client));
+            let mut server = TokioH2Driver::new(s_io, H2Config::new().with_role(H2Role::Server).with_enable_connect_protocol(true));
+
+            let srv_task = tokio::spawn(async move {
+                server.handshake().await.unwrap();
+                while let Some(ev) = server.next_event().await.unwrap() {
+                    if let TokioH2Event::RequestHeaders { stream_id, headers, .. } = ev {
+                        let is_flood = headers.iter().any(|(k, v)| k == b":path" && v == b"/flood");
+                        let is_cap_flood = headers.iter().any(|(k, v)| k == b":path" && v == b"/cap-flood");
+                        if is_flood {
+                            server.send_response(stream_id, &[(b":status", b"200")], false).await.unwrap();
+                            // Send > 300 small DATA frames (exceeding MAX_STREAM_PENDING_EVENTS = 256) on slow stream.
+                            for _ in 0..320 {
+                                server.queue_data(stream_id, b"abcd", false).await.unwrap();
+                            }
+                            server.send_data(stream_id, b"end", true).await.unwrap();
+                        } else if is_cap_flood {
+                            server.send_response(stream_id, &[(b":status", b"200")], false).await.unwrap();
+                            // Pack 280 distinct capsules (> MAX_STREAM_PENDING_EVENTS = 256) to trigger per-stream isolation.
+                            let mut payload = Vec::new();
+                            for i in 0u16..280 {
+                                encode_capsule(&Capsule::Unknown { capsule_type: 0x10 + u64::from(i % 16), value: &[i as u8; 2] }, &mut payload).unwrap();
+                            }
+                            let _ = server.send_data(stream_id, &payload, false).await;
+                        } else {
+                            server.send_response(stream_id, &[(b":status", b"200")], false).await.unwrap();
+                            server.send_data(stream_id, b"healthy-ok", true).await.unwrap();
+                        }
+                    }
+                }
+            });
+
+            let (handle, conn) = client.with_split_capacities(32, 2, 8).split();
+            let drv = tokio::spawn(conn.drive());
+            handle.ping().await.unwrap();
+
+            // 1. Open slow stream that receives 320 small DATA frames without being read yet.
+            let (_s1, mut r1) = handle.open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mux.test"), (b":path", b"/flood")], true).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+            // Control frames (PING) and unrelated healthy streams MUST NOT deadlock!
+            tokio::time::timeout(std::time::Duration::from_secs(2), handle.ping()).await.expect("PING deadlocked by saturated stream").unwrap();
+            let (_s3, mut r3) = handle.open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mux.test"), (b":path", b"/healthy")], true).await.unwrap();
+            let mut body3 = Vec::new();
+            while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(2), r3.recv_event()).await.expect("healthy stream deadlocked") {
+                if let TokioH2Event::Data { data, .. } = ev.unwrap() {
+                    body3.extend_from_slice(&data);
+                }
+            }
+            assert_eq!(body3, b"healthy-ok");
+
+            // Drain coalesced DATA on stream 1 and confirm all 320*4 + 3 bytes arrived intact.
+            let mut body1_len = 0usize;
+            while let Some(ev) = r1.recv_event().await {
+                if let TokioH2Event::Data { data, .. } = ev.unwrap() {
+                    body1_len += data.len();
+                }
+            }
+            assert_eq!(body1_len, 320 * 4 + 3);
+
+            // 2. Non-coalesceable capsule flood isolates ONLY that stream while connection stays alive.
+            let (mut s5, mut r5) = handle.open_extended_connect(b"connect-udp", b"https", b"mux.test", b"/cap-flood", &[]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            tokio::time::timeout(std::time::Duration::from_secs(2), handle.ping()).await.expect("PING deadlocked by capsule flood").unwrap();
+            let mut saw_err = false;
+            while let Some(item) = r5.recv_event().await {
+                if item.is_err() {
+                    saw_err = true;
+                    break;
+                }
+            }
+            assert!(saw_err, "overflowed unread stream must be isolated with stream error");
+            let _ = s5.reset(ErrorCode::Cancel).await;
+
+            drop((_s1, r1, _s3, r3, s5, r5, handle));
+            drv.await.unwrap().unwrap();
+            srv_task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tokio_split_capsule_and_stream_errors_never_leak_conn_window() {
+        block_on(async {
+            let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+            let c_cfg = H2Config::new().with_role(H2Role::Client).with_initial_connection_window_size(65_535).with_window_update_threshold(0);
+            let s_cfg = H2Config::new().with_role(H2Role::Server).with_enable_connect_protocol(true).with_initial_connection_window_size(65_535).with_window_update_threshold(0);
+            let client = TokioH2Driver::new(c_io, c_cfg);
+            let mut server = TokioH2Driver::new(s_io, s_cfg);
+
+            let srv_task = tokio::spawn(async move {
+                server.handshake().await.unwrap();
+                while let Some(ev) = server.next_event().await.unwrap() {
+                    if let TokioH2Event::RequestHeaders { stream_id, headers, .. } = ev {
+                        let path = headers.iter().find(|(k, _)| k == b":path").map(|(_, v)| v.as_slice()).unwrap_or(b"");
+                        server.send_response(stream_id, &[(b":status", b"200")], false).await.unwrap();
+                        if path == b"/good-cap" {
+                            // Send > 2 * 65535 bytes of valid capsules (20 * 8000 = 160_000 bytes).
+                            let chunk = vec![0x42u8; 8000];
+                            for _ in 0..20 {
+                                while server.conn().conn_send_window() < 8016 || server.conn().stream_send_window(stream_id).unwrap_or(0) < 8016 {
+                                    if server.next_event().await.unwrap().is_none() {
+                                        return;
+                                    }
+                                }
+                                server.send_capsule(stream_id, 0x33, &chunk, false).await.unwrap();
+                            }
+                            server.send_data(stream_id, &[], true).await.unwrap();
+                        } else if path == b"/bad-cap" {
+                            // Truncated capsule: declares length 100000 but sends only 12000 bytes + END_STREAM.
+                            let mut bad = Vec::with_capacity(12_008);
+                            let mut hdr = [0u8; 16];
+                            let hlen = marbhttp_header_secure::capsule::encode_raw_capsule_header(0x44, 100_000, &mut hdr).unwrap();
+                            bad.extend_from_slice(&hdr[..hlen]);
+                            bad.resize(12_000, 0x55);
+                            let mut off = 0usize;
+                            while off < bad.len() {
+                                while server.conn().conn_send_window() <= 0 {
+                                    if server.next_event().await.unwrap().is_none() {
+                                        return;
+                                    }
+                                }
+                                let n = server.send_data(stream_id, &bad[off..], true).await.unwrap();
+                                off += n;
+                            }
+                        } else {
+                            // Stream error: send DATA after END_STREAM via raw frame on a closed stream.
+                            server.send_data(stream_id, b"ok", true).await.unwrap();
+                        }
+                    }
+                }
+            });
+
+            let (handle, conn) = client.split();
+            let drv = tokio::spawn(conn.drive());
+            handle.ping().await.unwrap();
+
+            // 1. Valid long-lived capsule stream exceeding 2x connection window without manual release_capacity.
+            let (mut s_good, mut r_good) = handle.open_extended_connect(b"connect-udp", b"https", b"win.test", b"/good-cap", &[]).await.unwrap();
+            let mut got_caps = 0usize;
+            while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(3), r_good.recv_event()).await.expect("valid capsule stream stalled on conn window") {
+                if let TokioH2Event::Capsule { payload, .. } = ev.unwrap() {
+                    assert_eq!(payload.len(), 8000);
+                    got_caps += 1;
+                }
+            }
+            assert_eq!(got_caps, 20);
+            s_good.send_data(&[], true).await.unwrap();
+
+            // 2. Repeated malformed capsules totaling > 2x connection window (12 * 12_000 = 144_000 bytes).
+            for _ in 0..12 {
+                let (mut s_bad, mut r_bad) = handle.open_extended_connect(b"connect-udp", b"https", b"win.test", b"/bad-cap", &[]).await.unwrap();
+                let mut saw_err = false;
+                while let Some(item) = tokio::time::timeout(std::time::Duration::from_secs(3), r_bad.recv_event()).await.expect("malformed capsule leaked conn window") {
+                    if item.is_err() {
+                        saw_err = true;
+                        break;
+                    }
+                }
+                assert!(saw_err, "malformed capsule must isolate stream error");
+                let _ = s_bad.reset(ErrorCode::Cancel).await;
+            }
+
+            // Connection must still be healthy after all malformed capsules.
+            handle.ping().await.unwrap();
+            drop((s_good, r_good, handle));
+            drv.await.unwrap().unwrap();
+            srv_task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tokio_h2c_head_upgrade_and_split_stream_one_delivery() {
+        block_on(async {
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let srv_task = tokio::spawn(async move {
+                let (mut server, upgraded_req) = TokioH2Driver::accept_h2c(s_io, H2Config::new()).await.unwrap();
+                let req = upgraded_req.expect("expected HTTP/1.1 h2c upgrade request");
+                assert_eq!(req.method(server.conn().header_scratch()), b"HEAD");
+                // HEAD response with Content-Length: 1234 and empty body (END_STREAM) on stream 1.
+                server.send_response(1, &[(b":status", b"200"), (b"content-length", b"1234")], true).await.unwrap();
+                while let Some(ev) = server.next_event().await.unwrap() {
+                    if let TokioH2Event::RequestHeaders { stream_id, .. } = ev {
+                        server.send_response(stream_id, &[(b":status", b"200")], false).await.unwrap();
+                        server.send_data(stream_id, b"stream3-ok", true).await.unwrap();
+                    }
+                }
+            });
+
+            let client = TokioH2Driver::connect_h2c_upgrade(c_io, H2Config::new().with_role(H2Role::Client), b"HEAD", b"head.example", b"/meta", &[]).await.unwrap();
+            let (handle, conn) = client.split();
+            let mut upgraded_rx = handle.take_upgraded_stream().expect("upgraded client stream 1 must be registered on split()");
+            assert!(handle.take_upgraded_stream().is_none(), "second take_upgraded_stream must return None");
+            let drv = tokio::spawn(conn.drive());
+
+            // Stream 1 must receive 200 OK with Content-Length: 1234 and END_STREAM without ProtocolError!
+            let mut saw_200 = false;
+            while let Some(ev) = upgraded_rx.recv_event().await {
+                match ev.unwrap() {
+                    TokioH2Event::ResponseHeaders { stream_id, headers, end_stream } => {
+                        assert_eq!((stream_id, end_stream), (1, true));
+                        assert!(headers.iter().any(|(k, v)| k == b":status" && v == b"200"));
+                        assert!(headers.iter().any(|(k, v)| k == b"content-length" && v == b"1234"));
+                        saw_200 = true;
+                    }
+                    other => panic!("unexpected upgraded stream 1 event: {other:?}"),
+                }
+            }
+            assert!(saw_200, "stream 1 HEAD response must be delivered after split()");
+
+            // Subsequent multiplexed stream 3 must also succeed on the same connection.
+            let (_s3, mut r3) = handle.open_stream(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"head.example"), (b":path", b"/next")], true).await.unwrap();
+            let mut body3 = Vec::new();
+            while let Some(ev) = r3.recv_event().await {
+                if let TokioH2Event::Data { data, .. } = ev.unwrap() {
+                    body3.extend_from_slice(&data);
+                }
+            }
+            assert_eq!(body3, b"stream3-ok");
+
+            drop((upgraded_rx, _s3, r3, handle));
+            drv.await.unwrap().unwrap();
+            srv_task.await.unwrap();
+        });
+    }
 }

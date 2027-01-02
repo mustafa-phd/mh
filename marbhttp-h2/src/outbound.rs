@@ -72,40 +72,18 @@ pub(crate) fn is_varied_tail_safe_name(name: &[u8]) -> bool {
     if name.is_empty() || name[0] == b':' {
         return false;
     }
-    !matches!(
-        (name.len(), name[0]),
-        (2, b't') if name == b"te"
-    ) && !matches!(
-        (name.len(), name[0]),
-        (4, b'h') if name == b"host"
-    ) && !matches!(
-        (name.len(), name[0]),
-        (6, b'c') if name == b"cookie"
-    ) && !matches!(
-        (name.len(), name[0]),
-        (7, b'u') if name == b"upgrade"
-    ) && !matches!(
-        (name.len(), name[0]),
-        (8, b'p') if name == b"priority"
-    ) && !matches!(
-        (name.len(), name[0]),
-        (10, b'c') if name == b"connection"
-    ) && !matches!(
-        (name.len(), name[0]),
-        (10, b'k') if name == b"keep-alive"
-    ) && !matches!(
-        (name.len(), name[0]),
-        (14, b'c') if name == b"content-length"
-    ) && !matches!(
-        (name.len(), name[0]),
-        (16, b'c') if name == b"capsule-protocol"
-    ) && !matches!(
-        (name.len(), name[0]),
-        (16, b'p') if name == b"proxy-connection"
-    ) && !matches!(
-        (name.len(), name[0]),
-        (17, b't') if name == b"transfer-encoding"
-    )
+    match name.len() {
+        2 => name != b"te",
+        4 => name != b"host",
+        6 => name != b"cookie",
+        7 => name != b"upgrade",
+        8 => name != b"priority",
+        10 => name != b"connection" && name != b"keep-alive",
+        14 => name != b"content-length",
+        16 => name != b"capsule-protocol" && name != b"proxy-connection",
+        17 => name != b"transfer-encoding",
+        _ => true,
+    }
 }
 #[derive(Clone, Debug)]
 pub(crate) struct OutboundEncoder {
@@ -236,7 +214,7 @@ pub(crate) fn write_header_block_frames(
 ) -> Result<usize, H2Error> {
     let max_f = max_frame_size as usize;
     ensure!(max_f > 0, H2Error::FrameSizeError);
-    let first_max = max_f.saturating_sub(fixed_prefix + if pad_len > 0 { 1 + pad_len as usize } else { 0 });
+    let first_max = max_f.checked_sub(fixed_prefix + if pad_len > 0 { 1 + pad_len as usize } else { 0 }).ok_or(H2Error::FrameSizeError)?;
     write_atomic(out, |out| {
         let (first, mut rem) = block.split_at(block.len().min(first_max));
         encode_frame_inner(&first_frame(first, rem.is_empty()), out)?;

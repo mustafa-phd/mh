@@ -518,10 +518,8 @@ impl HpackEncoder {
     pub(crate) fn encode_varied_tail_val_stack(&mut self, lv: &[u8], fh_opt: Option<u64>, vbuf: &mut [u8; 128]) -> Option<usize> {
         if lv.len().wrapping_sub(1) < VAL_WIRE_MAX {
             let fh = fh_opt.unwrap_or_else(|| fast_tail_hash(lv, self.hash_seed));
-            let mut vtmp = [0u8; VAL_WIRE_ENC_MAX];
             let mut vpos = 0;
-            if ValWireTable::push_val_hashed(&mut self.val_cache, fh.rotate_right(32), &mut vtmp, &mut vpos, lv, self.use_huffman) && vpos <= vbuf.len() {
-                vbuf[..vpos].copy_from_slice(&vtmp[..vpos]);
+            if ValWireTable::push_val_hashed(&mut self.val_cache, fh.rotate_right(32), vbuf, &mut vpos, lv, self.use_huffman) {
                 return Some(vpos);
             }
         }
@@ -675,13 +673,20 @@ impl HpackEncoder {
             *dst = src.unwrap_or(*dst);
         }
     }
-    #[inline]
-    fn encode_field_deferred<'a, S: ByteSink + ?Sized, E: From<SinkOverflow>>(
-        &self, (name, value): (&'a [u8], &'a [u8]), (mode, needs_lower, allow_insert): (IndexingMode, bool, bool), log: &mut TxPendingLog<'a>, heap: &mut Vec<u8>, out: &mut S,
-        mut on_name: impl FnMut(&[u8]) -> Result<(), E>,
+    #[cold]
+    #[inline(never)]
+    fn encode_field_deferred_lower<'a, S: ByteSink + ?Sized, E: From<SinkOverflow>>(
+        &self, (name, value): (&'a [u8], &'a [u8]), (mode, allow_insert): (IndexingMode, bool), log: &mut TxPendingLog<'a>, heap: &mut Vec<u8>, out: &mut S, mut on_name: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(bool, usize, u8), E> {
         let mut stack = [0u8; 256];
-        let owned_n = lower_name(name, needs_lower, &mut stack, heap);
+        let owned_n = lower_name(name, true, &mut stack, heap);
+        self.encode_field_deferred_inner((name, owned_n, value), (mode, true, allow_insert), log, out, &mut on_name)
+    }
+    #[inline(always)]
+    fn encode_field_deferred_inner<'a, S: ByteSink + ?Sized, E: From<SinkOverflow>>(
+        &self, (orig_name, owned_n, value): (&'a [u8], &[u8], &'a [u8]), (mode, needs_lower, allow_insert): (IndexingMode, bool, bool), log: &mut TxPendingLog<'a>, out: &mut S,
+        on_name: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(bool, usize, u8), E> {
         on_name(owned_n)?;
         let (idx, ins, miss_fp, val_pos, hflags) = self.encode_header_core(owned_n, value, mode, allow_insert, Some(log), out)?;
         if let Some((hn_opt, he_opt, static_idx)) = ins {
@@ -689,7 +694,7 @@ impl HpackEncoder {
                 log.pending_miss_fp[usize::from(static_idx == 4)] = Some(0);
             }
             let (name, owned) = if !needs_lower {
-                (name, (u32::MAX, 0))
+                (orig_name, (u32::MAX, 0))
             } else if static_idx != 0 {
                 (static_name_at(static_idx as usize), (u32::MAX, 0))
             } else {
@@ -702,6 +707,16 @@ impl HpackEncoder {
             log.pending_miss_fp[usize::from(is_path)] = Some(fp);
         }
         Ok((idx, val_pos, hflags))
+    }
+    #[inline]
+    fn encode_field_deferred<'a, S: ByteSink + ?Sized, E: From<SinkOverflow>>(
+        &self, (name, value): (&'a [u8], &'a [u8]), (mode, needs_lower, allow_insert): (IndexingMode, bool, bool), log: &mut TxPendingLog<'a>, heap: &mut Vec<u8>, out: &mut S,
+        mut on_name: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(bool, usize, u8), E> {
+        if needs_lower {
+            return self.encode_field_deferred_lower((name, value), (mode, allow_insert), log, heap, out, on_name);
+        }
+        self.encode_field_deferred_inner((name, name, value), (mode, false, allow_insert), log, out, &mut on_name)
     }
     #[inline]
     fn encode_one_immediate<S: ByteSink + ?Sized>(&mut self, n: &[u8], v: &[u8], mode: IndexingMode, allow_insert: bool, out: &mut S) -> Result<(bool, usize, u8), SinkOverflow> {
@@ -763,7 +778,7 @@ impl HpackEncoder {
         let slots = if exact { &mut self.exact_slots } else { &mut self.name_slots };
         slots.reset(count);
         for idx in 0..count {
-            let rel = if !exact { count - 1 - idx } else { idx };
+            let rel = count - 1 - idx;
             let tag = (inserted - rel as u64) as u32;
             let (Some((name, val)), Some(e)) = (self.dynamic.get(rel), self.dynamic.arena.get_newest_meta(rel)) else { continue };
             if tag != 0 && exact && (name.len() | val.len()) <= u16::MAX as usize {
