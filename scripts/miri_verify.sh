@@ -205,7 +205,7 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header/simd_tier_override_quick" --no-default-features --features simd-tier-override -p marbhttp-header --test integration -- \
         simd_parity::simd_tier_parity_uri_and_range_boundaries
     run_miri "marbhttp-header/std_quick" -p marbhttp-header --test integration -- content_and_preconditions::precondition_caching::http_date_system_time_roundtrips
-    run_miri "marbhttp-header-secure/consistency" --no-default-features -p marbhttp-header-secure --test integration -- suite::consistency
+    run_miri "marbhttp-header-secure/consistency" --no-default-features --features proto-h2-h3 -p marbhttp-header-secure --test integration -- suite::consistency
     run_miri "marbhttp-header-secure/competitor_parity_quick" --no-default-features -p marbhttp-header-secure --test integration -- \
         competitor_parity::multi_cookie_iter_and_find_no_std \
         competitor_parity::http_date_parsing_and_formatting
@@ -220,7 +220,7 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header-secure/foundations_q01_quick" --no-default-features -p marbhttp-header-secure --test integration -- \
         foundations_q01::core_size_and_count_invariants \
         foundations_q01::rodata_dedup_const_and_runtime_parity
-    run_miri "marbhttp-header-secure/alloc_header_map" --no-default-features --features alloc,proto-h2-h3,crypto,extensions -p marbhttp-header-secure --test integration -- header_map_and_sfv::header_map
+    run_miri "marbhttp-header-secure/alloc_header_map" --no-default-features --features alloc,proto-h2-h3,crypto,extensions,pool -p marbhttp-header-secure --test integration -- header_map_and_sfv::header_map
     run_miri "marbhttp-header-secure/header_map_retain_quick" --no-default-features --features alloc -p marbhttp-header-secure --test integration -- \
         header_map_retain::retain_single_survivor_known_and_custom_without_compaction \
         header_map_retain::retain_clears_security_header_masks_and_known_bits
@@ -236,7 +236,7 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         shared_primitives::static_luts_match_const_definitions \
         shared_primitives::word_has_mask_is_borrow_free_for_all_adjacent_xor1_pairs \
         shared_primitives::swar_bad_alnum_and_token_name_reject_comma_after_hyphen
-    run_miri "marbhttp-header-secure/link_cookie_cors_quick" --no-default-features --features alloc,proto-h2-h3,crypto,extensions -p marbhttp-header-secure --test integration -- \
+    run_miri "marbhttp-header-secure/link_cookie_cors_quick" --no-default-features --features alloc,proto-h2-h3,crypto,extensions,pool -p marbhttp-header-secure --test integration -- \
         header_map_and_sfv::link_cookie_cors_nostd::rfc8288_link_nostd_parse_encode_roundtrip_and_non_ascii_reject \
         header_map_and_sfv::link_header_map_parity::rfc8288_link_typed_header_integration \
         header_map_and_sfv::link_cookie_cors_nostd::cookie_nostd_builders_and_get_lookup \
@@ -246,7 +246,7 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
     run_miri "marbhttp-header-secure/cors_forwarded_auth" --no-default-features --features extensions -p marbhttp-header-secure --test integration -- \
         cors_forwarded_auth::cors_origin_and_all_access_control_headers \
         cors_forwarded_auth::forwarded_cidr_primitives_and_multi_header_resolution
-    run_miri "marbhttp-header-secure/cors_pna_vary_alloc" --no-default-features --features alloc,extensions -p marbhttp-header-secure --test integration -- \
+    run_miri "marbhttp-header-secure/cors_pna_vary_alloc" --no-default-features --features alloc,proto-h2-h3,extensions -p marbhttp-header-secure --test integration -- \
         cors_forwarded_auth::cors_private_network_access_preflight_policy_and_compiled \
         cors_forwarded_auth::cors_pna_header_emission_and_canonical_vary_merging \
         cors_forwarded_auth::forwarded_multi_header_resolution_from_header_map_get_all
@@ -269,7 +269,7 @@ if [ "$MODE" = "quick" ] || [ "$MODE" = "check-targets" ]; then
         hardening_perf_rfcs::early_data_header_parse_encode_and_typed_header \
         hardening_perf_rfcs::early_data_policy_rfc8470_semantics_and_425_helpers \
         transcode::transcode_csp_redirect_compression_client_cert_base64
-    run_miri "marbhttp-header-secure/uri_cookie_sink" --no-default-features --features alloc,extensions -p marbhttp-header-secure --test integration -- uri_cookie_sink::uri_percent_decode_fast_and_slow_paths
+    run_miri "marbhttp-header-secure/uri_cookie_sink" --no-default-features --features alloc,proto-h2-h3,extensions -p marbhttp-header-secure --test integration -- uri_cookie_sink::uri_percent_decode_fast_and_slow_paths
     run_miri "marbhttp-body/body_trait" --no-default-features -p marbhttp-body --test integration -- body_trait::
     run_miri "marbhttp-body/chunked_quick" --no-default-features -p marbhttp-body --test integration -- chunked::chunked_long_hex_overhead_and_short_trailer_guards::chunked_long_hex_varied_sizes_and_split_reads
     run_miri "marbhttp-body/competitor_parity_quick" --no-default-features --features alloc,deflate,brotli,zstd -p marbhttp-body --test integration -- \

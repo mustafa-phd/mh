@@ -20,6 +20,8 @@ const FRAME_WINDOW_UPDATE: u8 = 0x08;
 const FLAG_END_STREAM: u8 = 0x01;
 const FLAG_ACK: u8 = 0x01;
 const FLAG_END_HEADERS: u8 = 0x04;
+const FLAG_PADDED: u8 = 0x08;
+const FLAG_PRIORITY: u8 = 0x20;
 
 // Static HPACK block: :method=GET (0x82), :scheme=http (0x86),
 // :path=/health (literal without indexing, name idx 4),
@@ -45,16 +47,109 @@ fn write_window_update(buf: &mut Vec<u8>, stream_id: u32, inc: u32) {
     write_frame(buf, FRAME_WINDOW_UPDATE, 0, stream_id, &payload);
 }
 
-fn is_2xx_hpack_status(block: &[u8]) -> bool {
-    if block.is_empty() {
+fn decode_hpack_int(buf: &[u8], prefix_bits: u8) -> Option<(usize, usize)> {
+    let first = *buf.first()?;
+    let mask = ((1u16 << prefix_bits) - 1) as u8;
+    let val = (first & mask) as usize;
+    if val < mask as usize {
+        return Some((val, 1));
+    }
+    let mut acc = val;
+    let mut shift = 0u32;
+    for (i, &b) in buf[1..].iter().enumerate() {
+        if shift >= 28 {
+            return None;
+        }
+        acc = acc.checked_add(((b & 0x7f) as usize) << shift)?;
+        if (b & 0x80) == 0 {
+            return Some((acc, i + 2));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn decode_hpack_str(buf: &[u8]) -> Option<(bool, &[u8], usize)> {
+    let first = *buf.first()?;
+    let huffman = (first & 0x80) != 0;
+    let (len, used) = decode_hpack_int(buf, 7)?;
+    let end = used.checked_add(len)?;
+    let val = buf.get(used..end)?;
+    Some((huffman, val, end))
+}
+
+fn is_2xx_status_value(huffman: bool, val: &[u8]) -> bool {
+    if !huffman {
+        return val.len() == 3 && val[0] == b'2' && val[1].is_ascii_digit() && val[2].is_ascii_digit();
+    }
+    // RFC 7541 Appendix B Huffman: '2' is 5-bit prefix 0b00010, and any 3 ASCII digits occupy 15..=18 bits (2..=3 bytes).
+    (2..=3).contains(&val.len()) && (val[0] >> 3) == 0b00010
+}
+
+fn is_2xx_hpack_status(mut block: &[u8]) -> bool {
+    // Skip any leading HPACK Dynamic Table Size Update instructions (001xxxxx).
+    while let Some(&b) = block.first() {
+        if (b & 0xe0) == 0x20 {
+            let Some((_, used)) = decode_hpack_int(block, 5) else {
+                return false;
+            };
+            block = &block[used..];
+        } else {
+            break;
+        }
+    }
+    let Some(&first) = block.first() else {
         return false;
+    };
+    if (first & 0x80) != 0 {
+        // Indexed Header Field Representation: static table 8=:status 200, 9=204, 10=206.
+        return decode_hpack_int(block, 7).is_some_and(|(idx, _)| matches!(idx, 8..=10));
     }
-    // Indexed static table entries: 0x88 = :status 200, 0x89 = 204, 0x8a = 206.
-    if matches!(block[0], 0x88 | 0x89 | 0x8a) {
-        return true;
+    let prefix_bits = if (first & 0xc0) == 0x40 {
+        6
+    } else if (first & 0xf0) == 0x00 || (first & 0xf0) == 0x10 {
+        4
+    } else {
+        return false;
+    };
+    let Some((name_idx, used)) = decode_hpack_int(block, prefix_bits) else {
+        return false;
+    };
+    let rest = &block[used..];
+    let after_name = if name_idx == 8 {
+        rest
+    } else if name_idx == 0 {
+        let Some((name_huff, name_bytes, name_used)) = decode_hpack_str(rest) else {
+            return false;
+        };
+        if name_huff || name_bytes != b":status" {
+            return false;
+        }
+        &rest[name_used..]
+    } else {
+        return false;
+    };
+    decode_hpack_str(after_name).is_some_and(|(huff, val, _)| is_2xx_status_value(huff, val))
+}
+
+fn headers_block_slice(payload: &[u8], flags: u8) -> Option<&[u8]> {
+    let mut start = 0usize;
+    let mut end = payload.len();
+    if (flags & FLAG_PADDED) != 0 {
+        let pad_len = *payload.first()? as usize;
+        start += 1;
+        end = end.checked_sub(pad_len)?;
+        if start > end {
+            return None;
+        }
     }
-    // Literal header with or without indexing for :status (name index 8) -> "2xx"
-    block.windows(4).any(|w| w[0] == b'2' && w[1].is_ascii_digit() && w[2].is_ascii_digit())
+    if (flags & FLAG_PRIORITY) != 0 {
+        start = start.checked_add(5)?;
+        if start > end {
+            return None;
+        }
+    }
+    payload.get(start..end)
 }
 
 fn process_client_frames(
@@ -90,7 +185,7 @@ fn process_client_frames(
             FRAME_RST_STREAM => return Err(format!("h2c server sent RST_STREAM on stream {sid}")),
             FRAME_HEADERS => {
                 if let Some(entry) = in_flight.get_mut(&sid) {
-                    let ok_status = is_2xx_hpack_status(payload);
+                    let ok_status = headers_block_slice(payload, flags).is_some_and(is_2xx_hpack_status);
                     if ok_status {
                         entry.1 = true;
                     }

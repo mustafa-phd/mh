@@ -90,6 +90,14 @@ gate_run_httpbin_workload() {
         _cleanup_httpbin() {
             if [ -n "$srv_pid" ]; then
                 kill -TERM "$srv_pid" 2>/dev/null || true
+                local w=0
+                while kill -0 "$srv_pid" 2>/dev/null && [ "$w" -lt 100 ]; do
+                    sleep 0.05
+                    w=$((w + 1))
+                done
+                if kill -0 "$srv_pid" 2>/dev/null; then
+                    kill -KILL "$srv_pid" 2>/dev/null || true
+                fi
                 wait "$srv_pid" 2>/dev/null || true
                 srv_pid=""
             fi
@@ -186,6 +194,7 @@ else:
         json.dump(doc, fh)
         fh.write("\n")
 PY
+        _cleanup_httpbin
     )
 }
 

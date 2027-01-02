@@ -197,10 +197,12 @@ run_uwebsockets_e2e() {
         [[ -n "${json_flag}" ]] && client_args+=("${json_flag}")
 
         local rc=0
+        local cargo_offline_args=()
+        [[ "${offline}" -eq 1 ]] && cargo_offline_args=(--offline)
         if [[ -n "${E2E_SERVERS_BIN:-}" && -x "${E2E_SERVERS_BIN}" ]]; then
             "${E2E_SERVERS_BIN}" "${client_args[@]}" || rc=$?
         else
-            (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release -- "${client_args[@]}") || rc=$?
+            (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run "${cargo_offline_args[@]}" --release -- "${client_args[@]}") || rc=$?
         fi
         exit "${rc}"
     )
@@ -380,11 +382,16 @@ run_e2e_main() {
         mh_args+=(--concurrency "${concurrency}")
     fi
     [[ -n "${h2_in_flight}" ]] && mh_args+=(--h2-in-flight "${h2_in_flight}")
+    [[ -n "${h3_in_flight}" ]] && mh_args+=(--h3-in-flight "${h3_in_flight}")
+    [[ -n "${workload}" ]] && mh_args+=(--workload "${workload}")
     [[ -n "${server_threads}" ]] && mh_args+=(--server-threads "${server_threads}")
     [[ -n "${target_rps}" ]] && mh_args+=(--target-rps "${target_rps}")
     [[ -n "${json_flag}" ]] && mh_args+=("${json_flag}")
     [[ -n "${self_test_flag}" ]] && mh_args+=("${self_test_flag}")
     [[ -n "${rattle_flag}" ]] && mh_args+=("${rattle_flag}")
+
+    local cargo_offline_args=()
+    [[ "${offline}" -eq 1 ]] && cargo_offline_args=(--offline)
 
     local rustflags
     rustflags="$(gate_native_rustflags "${RUSTFLAGS:-}")"
@@ -399,7 +406,7 @@ run_e2e_main() {
     fi
 
     if [[ -z "${json_flag}" ]]; then
-        (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --features h3-quic --bin e2e_bench -- "${mh_args[@]}")
+        (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run "${cargo_offline_args[@]}" --release -p bench --features h3-quic --bin e2e_bench -- "${mh_args[@]}")
 
         if [[ -n "${features}" ]]; then
             local ext_args=(--iters "${ext_iters}" --concurrency "${ext_concurrency}")
@@ -408,7 +415,7 @@ run_e2e_main() {
             [[ -n "${server_threads}" ]] && ext_args+=(--server-threads "${server_threads}")
             [[ -n "${protocol}" ]] && ext_args+=(--protocol "${protocol}")
             [[ -n "${target_rps}" ]] && ext_args+=(--target-rps "${target_rps}")
-            (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}")
+            (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run "${cargo_offline_args[@]}" --release --features "${features}" -- "${ext_args[@]}")
         fi
 
         if [[ "${run_uws}" -eq 1 ]]; then
@@ -429,7 +436,7 @@ run_e2e_main() {
         local rc=0
 
         local mh_out="${json_tmp_dir}/01_e2e_bench.json"
-        (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run --release -p bench --features h3-quic --bin e2e_bench -- "${mh_args[@]}") > "${mh_out}" || rc=$?
+        (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run "${cargo_offline_args[@]}" --release -p bench --features h3-quic --bin e2e_bench -- "${mh_args[@]}") > "${mh_out}" || rc=$?
         if [[ "${rc}" -ne 0 ]]; then
             exit "${rc}"
         fi
@@ -444,7 +451,7 @@ run_e2e_main() {
             [[ -n "${target_rps}" ]] && ext_args+=(--target-rps "${target_rps}")
             ext_args+=("${json_flag}")
             local ext_out="${json_tmp_dir}/02_e2e_servers.json"
-            (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run --release --features "${features}" -- "${ext_args[@]}") > "${ext_out}" || rc=$?
+            (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run "${cargo_offline_args[@]}" --release --features "${features}" -- "${ext_args[@]}") > "${ext_out}" || rc=$?
             if [[ "${rc}" -ne 0 ]]; then
                 exit "${rc}"
             fi

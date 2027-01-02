@@ -316,6 +316,7 @@ class TestRattleBenchmarkTools(unittest.TestCase):
             ("Ran 0 tests in 0.000s\n\nOK\n", 0),
             ("Ran 3 tests in 0.001s\n\nOK (skipped=3)\n", 0),
             ("Ran 2 tests in 0.001s\n\nFAILED (failures=1)\n", 1),
+            ("test_zstd (test_httpbin.HttpbinTestCase.test_zstd) ... skipped 'no zstd support in this Python'\nRan 2 tests in 0.001s\n\nOK (skipped=1)\n", 0),
         ):
             fake = subprocess.CompletedProcess(args=["python"], returncode=rc, stdout="", stderr=stderr_txt)
             with mock.patch.object(sys, "argv", ["run_tests.py", "--target", "http://127.0.0.1:1", "--no-log"]), \

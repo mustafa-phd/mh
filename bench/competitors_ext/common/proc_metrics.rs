@@ -52,11 +52,7 @@ pub fn read_proc_pss_kib(pid: Option<u32>) -> u64 {
         if sum > 0 {
             return sum;
         }
-        if pid.is_none() {
-            read_proc_rss_kib(None)
-        } else {
-            0
-        }
+        read_proc_rss_kib(pid)
     }
     #[cfg(not(target_os = "linux"))]
     {

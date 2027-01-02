@@ -25,11 +25,12 @@ def main():
     ap.add_argument("--python", default=sys.executable, help="Python interpreter with requests and werkzeug installed")
     ap.add_argument("--no-log", action="store_true", help="Do not append summary to results/test-runs.jsonl")
     ap.add_argument("--verbose", action="store_true", help="Print full unittest output on failure")
+    ap.add_argument("--allow-zstd-skip", action="store_true", help="Allow test_zstd to skip when Python zstd is unavailable")
     args = ap.parse_args()
 
     env = dict(os.environ, HTTPBIN_TEST_TARGET_URL=args.target)
     p = subprocess.run(
-        [args.python, "-m", "unittest", "test_httpbin"],
+        [args.python, "-m", "unittest", "-v", "test_httpbin"],
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -48,13 +49,19 @@ def main():
     run = ran - skipped
     passed = run - failures - errors
     failed_names = re.findall(r"^(?:FAIL|ERROR): (\w+)", out, re.M)
+    unexpected_skips = []
+    for m_skip in re.finditer(r"^(\w+)\s+\([^)]+\)\s+\.\.\.\s+skipped\s+'([^']*)'", out, re.M):
+        tname, reason = m_skip.group(1), m_skip.group(2)
+        if not args.allow_zstd_skip and (tname == "test_zstd" or "no zstd support" in reason.lower()):
+            unexpected_skips.append(f"{tname}: {reason}")
     summary = {
         "label": args.label,
         "time": datetime.datetime.now().isoformat(timespec="seconds"),
         "tests_run": run,
         "passed": passed,
         "pass_rate": round(passed / run, 4) if run else 0,
-        "skipped_local_only": skipped,
+        "skipped_local_only": skipped - len(unexpected_skips),
+        "unexpected_skips": unexpected_skips,
         "failed": failed_names,
     }
     if not args.no_log:
@@ -62,10 +69,13 @@ def main():
         with RUNS.open("a") as f:
             f.write(json.dumps(summary) + "\n")
     print(json.dumps({k: v for k, v in summary.items() if k != "failed"}), "| failed:", len(failed_names))
-    if args.verbose and (failed_names or run == 0 or p.returncode != 0):
+    if args.verbose and (failed_names or unexpected_skips or run == 0 or p.returncode != 0):
         sys.stderr.write(out)
     if run == 0:
         sys.stderr.write(f"error: zero tests ran (discovered={ran}, skipped={skipped})\n")
+        sys.exit(1)
+    if unexpected_skips:
+        sys.stderr.write(f"error: unexpected skipped test(s) (install backports.zstd or Python 3.14+): {unexpected_skips}\n")
         sys.exit(1)
     ok = p.returncode == 0 and failures == 0 and errors == 0 and not failed_names
     sys.exit(0 if ok else (p.returncode or 1))

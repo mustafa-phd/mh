@@ -564,7 +564,31 @@ for b in "${BINS[@]}"; do
     fi
 done
 
-log_msg "[pgo-bolt] [4/5] Merging profiles via ${LLVM_PROFDATA_BIN}..."
+verify_profraw_dir() {
+    local prof_dir="$1"
+    shift
+    local b matched non_empty f
+    for b in "$@"; do
+        matched=0
+        non_empty=0
+        for f in "${prof_dir}/${b}"-*.profraw; do
+            if [ -f "$f" ]; then
+                matched=1
+                if [ -s "$f" ]; then
+                    non_empty=1
+                fi
+            fi
+        done
+        if [ "$matched" -eq 0 ] || [ "$non_empty" -eq 0 ]; then
+            printf '[pgo-bolt] ERROR: no non-empty .profraw profile flushed for %s in %s (check graceful SIGTERM shutdown).\n' "$b" "$prof_dir" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+log_msg "[pgo-bolt] [4/5] Verifying and merging profiles via ${LLVM_PROFDATA_BIN}..."
+verify_profraw_dir "$PROF_DIR" "${BINS[@]}"
 "$LLVM_PROFDATA_BIN" merge -o "$MERGED_PROF" "$PROF_DIR"/*.profraw
 
 PGO_RUSTFLAGS="${BASE_RUSTFLAGS} -Cprofile-use=${MERGED_PROF} -Cllvm-args=-pgo-warn-missing-function"
