@@ -926,7 +926,7 @@ fn kani_direct_write_header_and_assume_init_bounds() {
         i += 1;
     }
     // SAFETY: `storage[..n]` was initialized in the loop above.
-    let init_mut = unsafe { assume_init_slice_mut(&mut storage[..n], n) };
+    let init_mut = unsafe { assume_init_slice_mut(&mut storage[..n]) };
     assert_eq!(init_mut.len(), n);
     let mut j = 0usize;
     while j < n {
@@ -939,7 +939,7 @@ fn kani_direct_write_header_and_assume_init_bounds() {
     let as_uninit = slice_as_uninit_mut(init_mut);
     assert_eq!(as_uninit.len(), n);
     // SAFETY: `as_uninit` aliases initialized `init_mut`.
-    let init_ref = unsafe { assume_init_slice(as_uninit, as_uninit.len()) };
+    let init_ref = unsafe { assume_init_slice(as_uninit) };
     assert_eq!(init_ref.len(), n);
 }
 
@@ -1152,5 +1152,97 @@ fn kani_direct_host_valid_from_masks_bounds() {
         assert_eq!(bh, 0);
         assert_eq!(dm & 1, 0);
         assert_eq!(dm & (dm >> 1), 0);
+    }
+}
+
+/// Directly verifies `BatchSlot::commit_head` initializes every field and zeroes the `headers[count..N]` tail
+/// on `MaybeUninit<RequestN<4>>` and `MaybeUninit<ResponseN<4>>` without reading uninitialized memory.
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_batch_slot_uninit_initializes_all_fields_and_tail() {
+    let req_cnt: usize = kani::any();
+    kani::assume(req_cnt <= 4);
+    let mut req_slots = [const { MaybeUninit::<crate::span::RequestN<4>>::uninit() }; 1];
+    {
+        let hdrs = req_slots[0].headers_uninit_mut();
+        let mut i = 0usize;
+        while i < req_cnt {
+            hdrs[i].write(Header { name: Span { off: i as u32, len: 1 }, value: Span { off: (i + 1) as u32, len: 2 } });
+            i += 1;
+        }
+        let head = RequestHead { method: Span { off: 0, len: 3 }, path: Span { off: 4, len: 1 }, version: 1, count: req_cnt };
+        // SAFETY: `hdrs[..req_cnt]` were initialized above with `req_cnt <= 4`.
+        unsafe { req_slots[0].commit_head(head, 0) };
+    }
+    // SAFETY: `commit_head` initialized all head fields and zeroed `headers[req_cnt..4]`.
+    let init_reqs = unsafe { assume_init_slice_mut(&mut req_slots) };
+    assert_eq!(init_reqs[0].count, req_cnt);
+    assert_eq!(init_reqs[0].version, 1);
+    let mut j = 0usize;
+    while j < 4 {
+        if j < req_cnt {
+            assert_eq!(init_reqs[0].headers[j].name.off, j as u32);
+        } else {
+            assert_eq!(init_reqs[0].headers[j], Header::default());
+        }
+        j += 1;
+    }
+
+    let resp_cnt: usize = kani::any();
+    kani::assume(resp_cnt <= 4);
+    let mut resp_slots = [const { MaybeUninit::<crate::span::ResponseN<4>>::uninit() }; 1];
+    {
+        let hdrs = resp_slots[0].headers_uninit_mut();
+        let mut i = 0usize;
+        while i < resp_cnt {
+            hdrs[i].write(Header { name: Span { off: i as u32, len: 2 }, value: Span { off: (i + 2) as u32, len: 3 } });
+            i += 1;
+        }
+        let head = ResponseHead { version: 1, code: 200, reason: Span { off: 13, len: 2 }, count: resp_cnt };
+        // SAFETY: `hdrs[..resp_cnt]` were initialized above with `resp_cnt <= 4`.
+        unsafe { resp_slots[0].commit_head(head, 0) };
+    }
+    // SAFETY: `commit_head` initialized all head fields and zeroed `headers[resp_cnt..4]`.
+    let init_resps = unsafe { assume_init_slice_mut(&mut resp_slots) };
+    assert_eq!(init_resps[0].count, resp_cnt);
+    assert_eq!(init_resps[0].code, 200);
+    let mut k = 0usize;
+    while k < 4 {
+        if k < resp_cnt {
+            assert_eq!(init_resps[0].headers[k].name.off, k as u32);
+        } else {
+            assert_eq!(init_resps[0].headers[k], Header::default());
+        }
+        k += 1;
+    }
+}
+
+/// Directly verifies `parse_compat_in_place`'s `CompatRestoreGuard` restores overwritten `crate::Header` slots
+/// to `EMPTY_HEADER` when the inner parser returns `Err` after scribbling `span::Header` values.
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_parse_compat_in_place_unwind_guard_restores() {
+    let buf = b"Host: a\r\n\r\n";
+    let mut dst = [crate::Header { name: "X", value: b"Y" }; 4];
+    let dirty: usize = kani::any();
+    kani::assume(dirty <= dst.len());
+    let raw = slice_as_uninit_mut(&mut dst);
+    // SAFETY: Closure only writes `span::Header` values into `sp[..dirty]` and returns `Err(Error::Invalid)`.
+    let res: Result<((), usize), Error> = unsafe {
+        parse_compat_in_place::<true, ()>(buf, raw, |sp| {
+            let mut i = 0usize;
+            while i < dirty {
+                sp[i].write(Header { name: Span { off: 0xDEAD, len: 0xBEEF }, value: Span { off: 0xCAFE, len: 0xBABE } });
+                i += 1;
+            }
+            Err(Error::Invalid)
+        })
+    };
+    assert!(res.is_err());
+    let restored = (dst.len() * core::mem::size_of::<Header>()).div_ceil(core::mem::size_of::<crate::Header<'static>>()).min(dst.len());
+    let mut i = 0usize;
+    while i < restored {
+        assert_eq!(dst[i], crate::EMPTY_HEADER);
+        i += 1;
     }
 }

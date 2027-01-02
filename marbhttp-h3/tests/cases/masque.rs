@@ -982,3 +982,27 @@ fn connect_ip_empty_policies_always_fail_closed() {
     assert!(sess.validate_outbound_packet(&outbound).is_ok());
     assert!(sess.validate_icmp_error(&icmp_v4).is_ok());
 }
+
+#[test]
+fn masque_large_varint_datagram_and_spill_capsule_roundtrip() {
+    use marbhttp_h3::SliceSink;
+    let payload = [0xABu8; 96];
+    let mut vec_out = Vec::new();
+    let n1 = encode_masque_datagram(16_384, &payload, &mut vec_out).unwrap();
+    assert_eq!(decode_masque_datagram(&vec_out[..n1]).unwrap(), (16_384, payload.as_slice()));
+
+    let mut slice_buf = [0u8; 128];
+    let mut sink = SliceSink::new(&mut slice_buf);
+    let n2 = encode_h3_masque_datagram(1024, 16_384, &payload, &mut sink).unwrap();
+    assert_eq!(decode_h3_masque_datagram(&slice_buf[..n2]).unwrap(), (1024, 16_384, payload.as_slice()));
+
+    // >256B ADDRESS_ASSIGN capsule exercises StageBuf heap spill cleanly without retry re-encoding.
+    let entries: Vec<AssignedAddress> = (1..=48u64).map(|i| AssignedAddress { request_id: i, addr: IpAddr::V4(Ipv4Addr::new(10, 0, i as u8, 0)), prefix_len: 24 }).collect();
+    let mut wire = Vec::new();
+    let n = encode_address_assign(&entries, &mut wire).unwrap();
+    assert!(n > 256);
+    let (cap, consumed) = decode_capsule(&wire, 4096).unwrap();
+    assert_eq!(consumed, n);
+    let IpCapsule::AddressAssign(iter) = decode_ip_capsule(cap).unwrap() else { unreachable!() };
+    assert_eq!(iter.collect::<Vec<_>>(), entries);
+}

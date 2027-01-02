@@ -2,23 +2,40 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
+    lz_f10_brotli_dict_max_size_sha256_const_fsm_loop-given,
+    lz_f10_codec_gzip_deflate_from_token_fsm_loop-given,
+    lz_f10_codec_identity_zstd_br_bitmask_fsm_loop-given,
+    lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop-given,
+    lz_f10_transcode_encoding_pref_header_updates_fsm_loop-given,
     lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop-given,
     lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop-given,
-    lz_f10_brotli_dict_max_size_sha256_const_fsm_loop-given,
-    lz_f10_codec_identity_zstd_br_bitmask_fsm_loop-given,
-    lz_f10_transcode_encoding_pref_header_updates_fsm_loop-given,
-    lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop-given,
     lz_f10_zstd_skippable_magic_seq_tables_fsm_loop-given,
-    lz_f10_codec_gzip_deflate_from_token_fsm_loop-given,
-    lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop-given,
-    lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop-given,
-    lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop-given,
+    lz_f9_brotli_shared_dict_transform_enc_fsm_loop-given,
     lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop-given,
+    lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop-given,
     lz_f9_transcode_parse_outermost_encoding_into_fsm_loop-given,
     lz_f9_transcode_streaming_policy_decision_fsm_loop-given,
-    lz_f9_brotli_shared_dict_transform_enc_fsm_loop-given,
-    lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop-given,
-    lz_f8_zstd_fse_normalize_runtime_enc_fsm_loop-given,
+    lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop-given,
+    lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop-given,
+    lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop-given,
+    zstd_fcs_field_decode_kernel-given, deflate_dyn_header_counts_kernel-given,
+    zstd_window_exponent_scan_kernel-given, brotli_distance_extra_bits_kernel-given,
+    deflate_huffman_max_depth_kernel-given, gzip_fextra_subfields_walk_kernel-given,
+    zlib_adler32_chunk_combine_kernel-given,
+    zstd_frame_header_parse_kernel-given, zstd_skippable_frames_scan_kernel-given,
+    zstd_block_sequence_walk_kernel-given, zstd_fse_norm_table_decode_kernel-given,
+    zstd_huffman_weights_decode_kernel-given, zstd_xxhash64_mix_kernel-given,
+    zstd_sequences_section_parse_kernel-given, brotli_metablock_header_scan_kernel-given,
+    brotli_distance_ring_lru_kernel-given, brotli_context_lut_classify_kernel-given,
+    deflate_kraft_canonical_verify_kernel-given, zlib_adler32_header_verify_kernel-given,
+    gzip_member_header_parse_kernel-given, rfc9842_dcb_dcz_magic_parse_kernel-given,
+    zstd_rle_block_expand_into_slice-given, brotli_static_dict_transform_into_slice-given,
+    deflate_stored_blocks_decode_into_slice-given, deflate_code_length_rle_unpack_into_slice-given,
+    zstd_repeat_offset_resolve_kernel-given, zstd_literals_section_header_parse_kernel-given,
+    brotli_huffman_simple_prefix_decode_kernel-given,
+    brotli_insert_copy_length_decode_kernel-given, deflate_fixed_huffman_len_dist_kernel-given,
+    deflate_bitstream_lsb_read_kernel-given, zstd_bitstream_reverse_scan_kernel-given,
+    lz77_window_copy_into_slice-given, lz_f8_zstd_fse_normalize_runtime_enc_fsm_loop-given,
     lz_f8_zstd_repeat_offset_push_seq_fsm_loop-given,
     lz_f8_zstd_huff_literals_prev_reuse_fsm_loop-given,
     lz_f8_zstd_dict_enc_tables_parse_fsm_loop-given,
@@ -136,7 +153,6 @@ from Rattle.body_codecs_lz77_contracts.crate.given use
     brotli_bitbuf_refill_and_pull_trace-given,
     brotli_prefix_code_simple_validate-given,
     brotli_prefix_code_complex_rle_scan-given,
-    brotli_lit_context_mode_classify_loop-given,
     brotli_context_map_rle_mtf_decode-given,
     brotli_insert_copy_cmd_decode_loop-given,
     brotli_distance_ring_history_resolve-given,
@@ -147,8 +163,6 @@ from Rattle.body_codecs_lz77_contracts.crate.given use
     brotli_shared_dict_sha256_id_verify-given,
     brotli_block_type_switch_trace-given,
     brotli_uncompressed_meta_padding_scan-given,
-    brotli_metadata_block_skip_walk-given,
-    brotli_postfix_direct_dist_batch_scan-given,
     brotli_stream_save_restore_checkpoint-given,
     deflate_stored_blocks_len_nlen_walk-given,
     deflate_fixed_huff_litlen_dist_scan-given,
@@ -424,8 +438,6 @@ gzip_member_header_and_crc_bounds = record {
   loop-fc_i-measure = λ now. now.body_end - now.fc_i;
 }
 
-
-
 abbrev pub zstd_skippable_frame_chain_scan {𝓁} : zstd_skippable_frame_chain_scan-given {𝓁, _}
 zstd_skippable_frame_chain_scan = record {
   loop-pos = λ now.
@@ -571,7 +583,6 @@ zlib_preset_dict_and_window_scan = record {
   loop-idx-measure = λ now. length now.frame_lens - now.idx;
 }
 
-
 abbrev pub zstd_dict_header_and_tables_scan {𝓁} : zstd_dict_header_and_tables_scan-given {𝓁, _}
 zstd_dict_header_and_tables_scan = record {
   loop-i = λ now.
@@ -652,7 +663,6 @@ gzip_fextra_subfields_walk_slice = record {
     × (now.count ≤ now.max_subfields);
   loop-pos-measure = λ now. length now.extra - now.pos;
 }
-
 
 abbrev pub zstd_compressed_block_lit_and_seq_split_scan {𝓁} : zstd_compressed_block_lit_and_seq_split_scan-given {𝓁, _}
 zstd_compressed_block_lit_and_seq_split_scan = record {
@@ -1060,22 +1070,6 @@ brotli_prefix_code_complex_rle_scan = record {
   loop-lit_i-measure = λ now. now.lit_end - now.lit_i;
 }
 
-abbrev pub brotli_lit_context_mode_classify_loop {𝓁} : brotli_lit_context_mode_classify_loop-given {𝓁, _}
-brotli_lit_context_mode_classify_loop = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.cmds ≤ now.max_cmds)
-    × (now.out_bytes ≤ now.max_out_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-lit_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.lit_i)
-    × (now.lit_i ≤ now.lit_end)
-    × (now.lit_end ≤ now.n);
-  loop-lit_i-measure = λ now. now.lit_end - now.lit_i;
-}
-
 abbrev pub brotli_context_map_rle_mtf_decode {𝓁} : brotli_context_map_rle_mtf_decode-given {𝓁, _}
 brotli_context_map_rle_mtf_decode = record {
   loop-pos = λ now.
@@ -1222,38 +1216,6 @@ brotli_block_type_switch_trace = record {
 
 abbrev pub brotli_uncompressed_meta_padding_scan {𝓁} : brotli_uncompressed_meta_padding_scan-given {𝓁, _}
 brotli_uncompressed_meta_padding_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.cmds ≤ now.max_cmds)
-    × (now.out_bytes ≤ now.max_out_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-lit_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.lit_i)
-    × (now.lit_i ≤ now.lit_end)
-    × (now.lit_end ≤ now.n);
-  loop-lit_i-measure = λ now. now.lit_end - now.lit_i;
-}
-
-abbrev pub brotli_metadata_block_skip_walk {𝓁} : brotli_metadata_block_skip_walk-given {𝓁, _}
-brotli_metadata_block_skip_walk = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.cmds ≤ now.max_cmds)
-    × (now.out_bytes ≤ now.max_out_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-lit_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.lit_i)
-    × (now.lit_i ≤ now.lit_end)
-    × (now.lit_end ≤ now.n);
-  loop-lit_i-measure = λ now. now.lit_end - now.lit_i;
-}
-
-abbrev pub brotli_postfix_direct_dist_batch_scan {𝓁} : brotli_postfix_direct_dist_batch_scan-given {𝓁, _}
-brotli_postfix_direct_dist_batch_scan = record {
   loop-pos = λ now.
     (now.n ≡ length now.buf.now)
     × (now.pos ≤ now.n)
@@ -1999,7 +1961,7 @@ lz_f8_zstd_repeat_offset_push_seq_fsm_loop = record {
 
 abbrev pub lz_f8_zstd_huff_literals_prev_reuse_fsm_loop {𝓁} : lz_f8_zstd_huff_literals_prev_reuse_fsm_loop-given {𝓁, _}
 lz_f8_zstd_huff_literals_prev_reuse_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
@@ -2017,55 +1979,251 @@ lz_f8_brotli_complex_prefix_code_enc_fsm_loop = record {
 
 abbrev pub lz_f8_codec_allowed_encodings_intersect_fsm_loop {𝓁} : lz_f8_codec_allowed_encodings_intersect_fsm_loop-given {𝓁, _}
 lz_f8_codec_allowed_encodings_intersect_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop {𝓁} : lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop-given {𝓁, _}
-lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop = record {
+abbrev pub lz77_window_copy_into_slice {𝓁} : lz77_window_copy_into_slice-given {𝓁, _}
+lz77_window_copy_into_slice = record {
+  lz_copy = λ now. (now.i ≤ now.copy_len) × (now.cur ≤ length now.out.old) × (now.dist ≥ 1) × (now.dist ≤ now.cur);
+  lz_copy-measure = λ now. now.copy_len - now.i;
+}
+
+abbrev pub zstd_frame_header_parse_kernel {𝓁} : zstd_frame_header_parse_kernel-given {𝓁, _}
+zstd_frame_header_parse_kernel = record {
+  zfh_dict = λ now. (now.d_i ≤ now.dict_len) × (now.pos ≤ length now.buf.now);
+  zfh_dict-measure = λ now. now.dict_len - now.d_i;
+  zfh_fcs = λ now. (now.f_i ≤ now.fcs_len) × (now.pos ≤ length now.buf.now);
+  zfh_fcs-measure = λ now. now.fcs_len - now.f_i;
+}
+
+abbrev pub zstd_skippable_frames_scan_kernel {𝓁} : zstd_skippable_frames_scan_kernel-given {𝓁, _}
+zstd_skippable_frames_scan_kernel = record {
+  zskip_loop = λ now. (now.pos ≤ length now.buf.now) × (now.count ≤ now.max_frames);
+  zskip_loop-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub zstd_block_sequence_walk_kernel {𝓁} : zstd_block_sequence_walk_kernel-given {𝓁, _}
+zstd_block_sequence_walk_kernel = record {
+  zblk_walk = λ now. (now.pos ≤ length now.buf.now) × (now.blocks ≤ now.max_blocks);
+  zblk_walk-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub zstd_fse_norm_table_decode_kernel {𝓁} : zstd_fse_norm_table_decode_kernel-given {𝓁, _}
+zstd_fse_norm_table_decode_kernel = record {
+  zfse_loop = λ now. (now.i ≤ length now.counts.now) × (now.symbols ≤ now.i);
+  zfse_loop-measure = λ now. length now.counts - now.i;
+}
+
+abbrev pub zstd_huffman_weights_decode_kernel {𝓁} : zstd_huffman_weights_decode_kernel-given {𝓁, _}
+zstd_huffman_weights_decode_kernel = record {
+  zhuff_w = λ now. (now.i ≤ now.num_weights) × (now.kraft ≤ 2048);
+  zhuff_w-measure = λ now. now.num_weights - now.i;
+}
+
+abbrev pub zstd_xxhash64_mix_kernel {𝓁} : zstd_xxhash64_mix_kernel-given {𝓁, _}
+zstd_xxhash64_mix_kernel = record {
+  zxxh_stripe = λ now. now.pos ≤ length now.data.now;
+  zxxh_stripe-measure = λ now. length now.data - now.pos;
+  zxxh_tail = λ now. now.pos ≤ length now.data.now;
+  zxxh_tail-measure = λ now. length now.data - now.pos;
+}
+
+abbrev pub zstd_sequences_section_parse_kernel {𝓁} : zstd_sequences_section_parse_kernel-given {𝓁, _}
+zstd_sequences_section_parse_kernel = record {
+  zseq_scan = λ now. now.scan ≤ length now.buf.now;
+  zseq_scan-measure = λ now. length now.buf - now.scan;
+}
+
+abbrev pub brotli_metablock_header_scan_kernel {𝓁} : brotli_metablock_header_scan_kernel-given {𝓁, _}
+brotli_metablock_header_scan_kernel = record {
+  brmb_loop = λ now. (now.pos ≤ length now.buf.now) × (now.blocks ≤ now.max_blocks);
+  brmb_loop-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub brotli_distance_ring_lru_kernel {𝓁} : brotli_distance_ring_lru_kernel-given {𝓁, _}
+brotli_distance_ring_lru_kernel = record {
+  brdist_loop = λ now. (now.i ≤ length now.codes.now) × (now.resolved ≤ now.i);
+  brdist_loop-measure = λ now. length now.codes - now.i;
+}
+
+abbrev pub brotli_context_lut_classify_kernel {𝓁} : brotli_context_lut_classify_kernel-given {𝓁, _}
+brotli_context_lut_classify_kernel = record {
+  brctx_loop = λ now. (now.i ≤ length now.buf.now) × (now.transitions ≤ now.i);
+  brctx_loop-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub deflate_kraft_canonical_verify_kernel {𝓁} : deflate_kraft_canonical_verify_kernel-given {𝓁, _}
+deflate_kraft_canonical_verify_kernel = record {
+  dkraft_loop = λ now. (now.i ≤ length now.lengths.now) × (now.kraft ≤ 32768);
+  dkraft_loop-measure = λ now. length now.lengths - now.i;
+}
+
+abbrev pub zlib_adler32_header_verify_kernel {𝓁} : zlib_adler32_header_verify_kernel-given {𝓁, _}
+zlib_adler32_header_verify_kernel = record {
+  zlib_adler = λ now. now.i ≤ now.payload_end;
+  zlib_adler-measure = λ now. now.payload_end - now.i;
+}
+
+abbrev pub gzip_member_header_parse_kernel {𝓁} : gzip_member_header_parse_kernel-given {𝓁, _}
+gzip_member_header_parse_kernel = record {
+  gzip_fname = λ now. now.pos ≤ length now.buf.now;
+  gzip_fname-measure = λ now. length now.buf - now.pos;
+  gzip_fcomment = λ now. now.pos ≤ length now.buf.now;
+  gzip_fcomment-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub rfc9842_dcb_dcz_magic_parse_kernel {𝓁} : rfc9842_dcb_dcz_magic_parse_kernel-given {𝓁, _}
+rfc9842_dcb_dcz_magic_parse_kernel = record {
+  dcb_cmp = λ now. now.i ≤ 32;
+  dcb_cmp-measure = λ now. 32 - now.i;
+}
+
+abbrev pub zstd_rle_block_expand_into_slice {𝓁} : zstd_rle_block_expand_into_slice-given {𝓁, _}
+zstd_rle_block_expand_into_slice = record {
+  zrle_outer = λ now. (now.i ≤ length now.ops.now) × (now.pos ≤ length now.out.old);
+  zrle_outer-measure = λ now. length now.ops - now.i;
+  zrle_fill = λ now. (now.k ≤ now.run) × (now.pos ≤ length now.out.old);
+  zrle_fill-measure = λ now. now.run - now.k;
+}
+
+abbrev pub brotli_static_dict_transform_into_slice {𝓁} : brotli_static_dict_transform_into_slice-given {𝓁, _}
+brotli_static_dict_transform_into_slice = record {
+  brtx_copy = λ now. (now.i ≤ now.copy_len) × (now.pos ≤ length now.out.old);
+  brtx_copy-measure = λ now. now.copy_len - now.i;
+}
+
+abbrev pub deflate_stored_blocks_decode_into_slice {𝓁} : deflate_stored_blocks_decode_into_slice-given {𝓁, _}
+deflate_stored_blocks_decode_into_slice = record {
+  def_st_blk = λ now. (now.pos ≤ length now.src.now) × (now.out_pos ≤ length now.out.old);
+  def_st_blk-measure = λ now. length now.src - now.pos;
+  def_st_cp = λ now. (now.k ≤ now.blen) × (now.out_pos ≤ length now.out.old);
+  def_st_cp-measure = λ now. now.blen - now.k;
+}
+
+abbrev pub deflate_code_length_rle_unpack_into_slice {𝓁} : deflate_code_length_rle_unpack_into_slice-given {𝓁, _}
+deflate_code_length_rle_unpack_into_slice = record {
+  drle_main = λ now. (now.i ≤ length now.syms.now) × (now.pos ≤ length now.out.old);
+  drle_main-measure = λ now. length now.syms - now.i;
+  drle_rep = λ now. (now.r ≤ now.rep) × (now.pos ≤ length now.out.old);
+  drle_rep-measure = λ now. now.rep - now.r;
+}
+
+abbrev pub zstd_repeat_offset_resolve_kernel {𝓁} : zstd_repeat_offset_resolve_kernel-given {𝓁, _}
+zstd_repeat_offset_resolve_kernel = record {
+  zrep_loop = λ now. (now.i ≤ length now.cmds.now) × (now.last_off ≤ now.max_window);
+  zrep_loop-measure = λ now. length now.cmds - now.i;
+}
+
+abbrev pub zstd_literals_section_header_parse_kernel {𝓁} : zstd_literals_section_header_parse_kernel-given {𝓁, _}
+zstd_literals_section_header_parse_kernel = record {
+  zlit_scan = λ now. now.scan ≤ length now.buf.now;
+  zlit_scan-measure = λ now. length now.buf - now.scan;
+}
+
+abbrev pub brotli_huffman_simple_prefix_decode_kernel {𝓁} : brotli_huffman_simple_prefix_decode_kernel-given {𝓁, _}
+brotli_huffman_simple_prefix_decode_kernel = record {
+  brsp_loop = λ now. (now.i ≤ now.nsym) × (now.highest ≤ now.max_sym);
+  brsp_loop-measure = λ now. now.nsym - now.i;
+}
+
+abbrev pub brotli_insert_copy_length_decode_kernel {𝓁} : brotli_insert_copy_length_decode_kernel-given {𝓁, _}
+brotli_insert_copy_length_decode_kernel = record {
+  bric_loop = λ now. (now.i ≤ length now.cmds.now) × (now.total_ins ≤ now.max_total) × (now.total_cp ≤ now.max_total);
+  bric_loop-measure = λ now. length now.cmds - now.i;
+}
+
+abbrev pub deflate_fixed_huffman_len_dist_kernel {𝓁} : deflate_fixed_huffman_len_dist_kernel-given {𝓁, _}
+deflate_fixed_huffman_len_dist_kernel = record {
+  dfh_loop = λ now. (now.i ≤ length now.syms.now) × (now.out_bytes ≤ now.max_out);
+  dfh_loop-measure = λ now. length now.syms - now.i;
+}
+
+abbrev pub deflate_bitstream_lsb_read_kernel {𝓁} : deflate_bitstream_lsb_read_kernel-given {𝓁, _}
+deflate_bitstream_lsb_read_kernel = record {
+  dbs_loop = λ now. (now.i ≤ length now.widths.now) × (now.byte_pos ≤ length now.bytes.now);
+  dbs_loop-measure = λ now. length now.widths - now.i;
+  dbs_refill = λ now. now.byte_pos ≤ length now.bytes.now;
+  dbs_refill-measure = λ now. length now.bytes - now.byte_pos;
+}
+
+abbrev pub zstd_bitstream_reverse_scan_kernel {𝓁} : zstd_bitstream_reverse_scan_kernel-given {𝓁, _}
+zstd_bitstream_reverse_scan_kernel = record {
+  zrev_bit = λ now. now.top_bit ≤ 7;
+  zrev_bit-measure = λ now. now.top_bit;
+  zrev_bytes = λ now. now.idx ≤ length now.buf.now;
+  zrev_bytes-measure = λ now. now.idx;
+}
+
+abbrev pub zstd_window_exponent_scan_kernel {𝓁} : zstd_window_exponent_scan_kernel-given {𝓁, _}
+zstd_window_exponent_scan_kernel = record {
+  zwexp_loop = λ now. (now.i ≤ length now.descs.now) × (now.max_exp ≤ 21);
+  zwexp_loop-measure = λ now. length now.descs - now.i;
+}
+
+abbrev pub brotli_distance_extra_bits_kernel {𝓁} : brotli_distance_extra_bits_kernel-given {𝓁, _}
+brotli_distance_extra_bits_kernel = record {
+  brdeb_loop = λ now. now.i ≤ length now.dcodes.now;
+  brdeb_loop-measure = λ now. length now.dcodes - now.i;
+}
+
+abbrev pub deflate_huffman_max_depth_kernel {𝓁} : deflate_huffman_max_depth_kernel-given {𝓁, _}
+deflate_huffman_max_depth_kernel = record {
+  defmd_loop = λ now. (now.i ≤ length now.lengths.now) × (now.max_d ≤ 15);
+  defmd_loop-measure = λ now. length now.lengths - now.i;
+}
+
+abbrev pub gzip_fextra_subfields_walk_kernel {𝓁} : gzip_fextra_subfields_walk_kernel-given {𝓁, _}
+gzip_fextra_subfields_walk_kernel = record {
+  gzfx_loop = λ now. (now.pos ≤ length now.fextra.now) × (now.count ≤ now.max_sub);
+  gzfx_loop-measure = λ now. length now.fextra - now.pos;
+}
+
+abbrev pub zlib_adler32_chunk_combine_kernel {𝓁} : zlib_adler32_chunk_combine_kernel-given {𝓁, _}
+zlib_adler32_chunk_combine_kernel = record {
+  zlcomb_loop = λ now. now.i ≤ length now.adlers.now;
+  zlcomb_loop-measure = λ now. length now.adlers - now.i;
+}
+
+abbrev pub zstd_fcs_field_decode_kernel {𝓁} : zstd_fcs_field_decode_kernel-given {𝓁, _}
+zstd_fcs_field_decode_kernel = record {
+  zfcs_loop = λ now. now.i ≤ now.flen;
+  zfcs_loop-measure = λ now. now.flen - now.i;
+}
+
+abbrev pub deflate_dyn_header_counts_kernel {𝓁} : deflate_dyn_header_counts_kernel-given {𝓁, _}
+deflate_dyn_header_counts_kernel = record {
+  ddhc_loop = λ now. now.pos ≤ length now.triples.now;
+  ddhc_loop-measure = λ now. length now.triples - now.pos;
+}
+
+abbrev pub lz_f10_brotli_dict_max_size_sha256_const_fsm_loop {𝓁} : lz_f10_brotli_dict_max_size_sha256_const_fsm_loop-given {𝓁, _}
+lz_f10_brotli_dict_max_size_sha256_const_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_codec_gzip_deflate_from_token_fsm_loop {𝓁} : lz_f10_codec_gzip_deflate_from_token_fsm_loop-given {𝓁, _}
+lz_f10_codec_gzip_deflate_from_token_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop {𝓁} : lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop-given {𝓁, _}
-lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop {𝓁} : lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop-given {𝓁, _}
-lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop {𝓁} : lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop-given {𝓁, _}
-lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop = record {
+abbrev pub lz_f10_codec_identity_zstd_br_bitmask_fsm_loop {𝓁} : lz_f10_codec_identity_zstd_br_bitmask_fsm_loop-given {𝓁, _}
+lz_f10_codec_identity_zstd_br_bitmask_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub lz_f9_transcode_parse_outermost_encoding_into_fsm_loop {𝓁} : lz_f9_transcode_parse_outermost_encoding_into_fsm_loop-given {𝓁, _}
-lz_f9_transcode_parse_outermost_encoding_into_fsm_loop = record {
+abbrev pub lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop {𝓁} : lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop-given {𝓁, _}
+lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub lz_f9_transcode_streaming_policy_decision_fsm_loop {𝓁} : lz_f9_transcode_streaming_policy_decision_fsm_loop-given {𝓁, _}
-lz_f9_transcode_streaming_policy_decision_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub lz_f9_brotli_shared_dict_transform_enc_fsm_loop {𝓁} : lz_f9_brotli_shared_dict_transform_enc_fsm_loop-given {𝓁, _}
-lz_f9_brotli_shared_dict_transform_enc_fsm_loop = record {
+abbrev pub lz_f10_transcode_encoding_pref_header_updates_fsm_loop {𝓁} : lz_f10_transcode_encoding_pref_header_updates_fsm_loop-given {𝓁, _}
+lz_f10_transcode_encoding_pref_header_updates_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop {𝓁} : lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop-given {𝓁, _}
-lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
@@ -2081,38 +2239,56 @@ lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub lz_f10_brotli_dict_max_size_sha256_const_fsm_loop {𝓁} : lz_f10_brotli_dict_max_size_sha256_const_fsm_loop-given {𝓁, _}
-lz_f10_brotli_dict_max_size_sha256_const_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+abbrev pub lz_f10_zstd_skippable_magic_seq_tables_fsm_loop {𝓁} : lz_f10_zstd_skippable_magic_seq_tables_fsm_loop-given {𝓁, _}
+lz_f10_zstd_skippable_magic_seq_tables_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub lz_f10_codec_identity_zstd_br_bitmask_fsm_loop {𝓁} : lz_f10_codec_identity_zstd_br_bitmask_fsm_loop-given {𝓁, _}
-lz_f10_codec_identity_zstd_br_bitmask_fsm_loop = record {
+abbrev pub lz_f9_brotli_shared_dict_transform_enc_fsm_loop {𝓁} : lz_f9_brotli_shared_dict_transform_enc_fsm_loop-given {𝓁, _}
+lz_f9_brotli_shared_dict_transform_enc_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub lz_f10_transcode_encoding_pref_header_updates_fsm_loop {𝓁} : lz_f10_transcode_encoding_pref_header_updates_fsm_loop-given {𝓁, _}
-lz_f10_transcode_encoding_pref_header_updates_fsm_loop = record {
+abbrev pub lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop {𝓁} : lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop-given {𝓁, _}
+lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop {𝓁} : lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop-given {𝓁, _}
-lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop = record {
+abbrev pub lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop {𝓁} : lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop-given {𝓁, _}
+lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub lz_f10_zstd_skippable_magic_seq_tables_fsm_loop {𝓁} : lz_f10_zstd_skippable_magic_seq_tables_fsm_loop-given {𝓁, _}
-lz_f10_zstd_skippable_magic_seq_tables_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+abbrev pub lz_f9_transcode_parse_outermost_encoding_into_fsm_loop {𝓁} : lz_f9_transcode_parse_outermost_encoding_into_fsm_loop-given {𝓁, _}
+lz_f9_transcode_parse_outermost_encoding_into_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub lz_f10_codec_gzip_deflate_from_token_fsm_loop {𝓁} : lz_f10_codec_gzip_deflate_from_token_fsm_loop-given {𝓁, _}
-lz_f10_codec_gzip_deflate_from_token_fsm_loop = record {
+abbrev pub lz_f9_transcode_streaming_policy_decision_fsm_loop {𝓁} : lz_f9_transcode_streaming_policy_decision_fsm_loop-given {𝓁, _}
+lz_f9_transcode_streaming_policy_decision_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop {𝓁} : lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop-given {𝓁, _}
+lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop {𝓁} : lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop-given {𝓁, _}
+lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop {𝓁} : lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop-given {𝓁, _}
+lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

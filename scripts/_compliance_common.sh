@@ -211,6 +211,10 @@ mh_run_httpbin_judge_suite() {
                 exit 2
             fi
         fi
+        if [ "${_ref_url%/}" = "${_target_url%/}" ]; then
+            printf '[httpbin-judge] ERROR: HTTPBIN_REF_URL (%s) matches target (%s); refusing self-diff\n' "$_ref_url" "$_target_url" >&2
+            exit 1
+        fi
 
         _run_judge_once() {
             _corpus_arg="$1"
@@ -391,7 +395,16 @@ mh_resolve_bazel_bin() {
 }
 
 mh_list_kani_packages() {
-    printf '%s\n' bench marbhttp-header
+    _found=""
+    for _pkg in bench marbhttp-header marbhttp-header-secure marbhttp-body marbhttp-body-secure marbhttp-h2 marbhttp-h3; do
+        if [ "$_pkg" = "bench" ] || [ "$_pkg" = "marbhttp-header" ] \
+            || grep -rq 'kani::proof' "${_pkg}/src" 2>/dev/null; then
+            _found="${_found:+${_found} }${_pkg}"
+        fi
+    done
+    for _pkg in $_found; do
+        printf '%s\n' "$_pkg"
+    done
 }
 
 mh_kani_count_verified() {
