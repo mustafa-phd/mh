@@ -291,10 +291,13 @@ mod wave122b_core_nostd {
         evaluate_fetch_metadata, BrowserSecError, ClearSiteData, CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, CrossOriginResourcePolicy, FetchMetadataDecision, PermissionsAllowlist, PermissionsPolicy,
         PermissionsPolicyBuilder, ReferrerPolicy, SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser, XContentTypeOptions, XFrameOptions,
     };
+    #[cfg(feature = "proto-h2-h3")]
     use marbhttp_header_secure::capsule::{decode_capsule, decode_raw_capsule, encode_capsule, encode_raw_capsule_parts, Capsule, CapsuleCodecError, CAPSULE_TYPE_DATAGRAM};
+    #[cfg(feature = "proto-h2-h3")]
     use marbhttp_header_secure::varint::{decode_varint, decode_varint_minimal, encode_varint, encode_varint_into, varint_len, VarIntError, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B};
     use marbhttp_header_secure::{SinkOverflow, SliceSink};
 
+    #[cfg(feature = "proto-h2-h3")]
     #[test]
     fn quic_varint_and_capsule_all_errors_and_boundaries() {
         let cases: &[(u64, usize)] = &[(0, 1), (MAX_VARINT_1B, 1), (MAX_VARINT_1B + 1, 2), (MAX_VARINT_2B, 2), (MAX_VARINT_2B + 1, 4), (MAX_VARINT_4B, 4), (MAX_VARINT_4B + 1, 8), (MAX_VARINT, 8)];
@@ -979,7 +982,7 @@ mod wave122b_extensions_nostd {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
 mod wave122b_proto_shared_alloc {
     use marbhttp_header_secure::proto_shared::{
         check_or_insert_recent, eq_bounded, fast_tail_hash, fast_val_hash, for_each_header_map_entry, has_tpl_mask, normalize_stream_seed, push_short_prefixed, set_tpl_mask, slot_mul_from_seed, swar_match_u16x4,
@@ -1596,7 +1599,7 @@ mod polish_capsule_bounds {
     }
 }
 
-#[cfg(all(feature = "alloc", feature = "extensions"))]
+#[cfg(all(feature = "alloc", feature = "extensions", feature = "proto-h2-h3"))]
 mod polish_proxy_status_bounds {
     use marbhttp_header_secure::compression_dict::{DictionaryMatchPolicy, UseAsDictionary};
     use marbhttp_header_secure::proxy_status::{encode_proxy_status_entry, parse_proxy_status, ProxyStatusEntry, ProxyStatusError, MAX_PROXY_STATUS_PARAM_LEN};

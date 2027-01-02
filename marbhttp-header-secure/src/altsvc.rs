@@ -801,7 +801,7 @@ mod cache {
         }
     }
 }
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "pool"))]
 pub(crate) use cache::hash_origin_ref;
 #[cfg(feature = "alloc")]
 pub use cache::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};

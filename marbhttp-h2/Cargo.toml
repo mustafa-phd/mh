@@ -18,10 +18,10 @@ features = ["std", "tokio-async"]
 default = ["std"]
 alloc = ["marbhttp-header-secure/alloc"]
 std = ["alloc", "marbhttp-header-secure/std"]
-tokio-async = ["std", "dep:tokio"]
+tokio-async = ["std", "dep:tokio", "marbhttp-header-secure/pool"]
 
 [dependencies]
-marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false, features = ["alloc"] }
+marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false, features = ["alloc", "proto-h2-h3"] }
 tokio = { version = "1", optional = true, default-features = false, features = ["io-util", "rt", "sync", "time"] }
 
 [lib]

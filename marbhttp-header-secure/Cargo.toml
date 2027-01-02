@@ -16,7 +16,7 @@ all-features = true
 
 [features]
 default = ["std", "proto-h2-h3", "crypto", "extensions", "pool"]
-alloc = ["proto-h2-h3", "pool"]
+alloc = []
 std = ["alloc"]
 proto-h2-h3 = []
 crypto = []

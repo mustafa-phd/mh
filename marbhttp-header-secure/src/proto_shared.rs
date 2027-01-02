@@ -422,27 +422,12 @@ impl CursorBuf {
         }
     }
 }
-/// Allocates `f()` on the heap in a cold out-of-line function to keep hot callers' stack frames small.
-#[doc(hidden)]
-#[cold]
-#[inline(never)]
-pub fn alloc_boxed_cold<T>(f: impl FnOnce() -> T) -> Box<T> {
-    Box::new(f())
-}
+pub use crate::arena::{alloc_boxed_cold, alloc_boxed_slice_cold, get_or_alloc_boxed};
 crate::pub_getters! {
-    #[inline(always)] #[doc(hidden)] "Returns a mutable reference to `*slot`, allocating `init()` on the heap in a cold helper if `None`." =>
-        fn get_or_alloc_boxed[T](slot: &mut Option<Box<T>>, init: impl FnOnce() -> T) -> &mut T = match slot { Some(v) => v, None => slot.insert(alloc_boxed_cold(init)) };
     #[inline(always)] #[doc(hidden)] "Normalizes a stream-table hash seed so it is always non-zero." =>
         const fn normalize_stream_seed(seed: u64) -> u64 = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
     #[inline(always)] #[doc(hidden)] "Derives an odd multiplicative hash factor from a stream-table seed." =>
         const fn slot_mul_from_seed(seed: u64) -> u64 = (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xbf58_476d_1ce4_e5b9) | 1;
-}
-/// Allocates a boxed slice of `len` clones of `elem` in a cold out-of-line helper.
-#[doc(hidden)]
-#[cold]
-#[inline(never)]
-pub fn alloc_boxed_slice_cold<T: Clone>(elem: T, len: usize) -> Box<[T]> {
-    alloc::vec![elem; len].into_boxed_slice()
 }
 crate::doc_struct! {
     /// Shared direct-mapped directory + collision `IntMap<u32>` for seeded H2/H3 stream tables.

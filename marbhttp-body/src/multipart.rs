@@ -19,7 +19,7 @@ use marbhttp_header_secure::{
     bail_if,
     binary_http::write_atomic,
     content_disposition::_parse_disposition_raw_strict,
-    doc_struct_enum, trim_ows, value_control_free, ByteSink, SinkOverflow, SliceSink, TE_TOKEN_CHARS_STATIC,
+    doc_struct_enum, is_tchar_byte, trim_ows, value_control_free, ByteSink, SinkOverflow, SliceSink,
 };
 
 use crate::{find_byte_simd, find_simd_32_16, find_two_bytes_simd, is_common_hdr_byte, scan_trailer_line_fast, scan_val_ctl_or_eol, validate_token_name};
@@ -31,7 +31,7 @@ const fn is_bchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?' | b' ')
 }
 fn is_attr_char(b: u8) -> bool {
-    TE_TOKEN_CHARS_STATIC[b as usize] && b != b'%' && b != b'\'' && b != b'*'
+    is_tchar_byte(b) && b != b'%' && b != b'\'' && b != b'*'
 }
 const fn is_safe_q(b: u8) -> bool {
     b >= 0x20 && b < 0x7F && b != b'"' && b != b'\\'
@@ -42,7 +42,7 @@ const fn is_strict_ctl(b: u8) -> bool {
 fn boundary_needs_quotes(bnd: &[u8]) -> bool {
     let mut i = 0;
     while i < bnd.len() {
-        if !TE_TOKEN_CHARS_STATIC[bnd[i] as usize] {
+        if !is_tchar_byte(bnd[i]) {
             return true;
         }
         i += 1;
@@ -1413,7 +1413,7 @@ impl<P: MultipartPolicy> MultipartDecoder<P> {
                         (self.hdr_colon, self.phase_bytes) = (u32::try_from(i).map_err(|_| ME::HeaderLineTooLong)?, u32::try_from(i + 1).map_err(|_| ME::HeaderLineTooLong)?);
                         break;
                     }
-                    bail_if!(!TE_TOKEN_CHARS_STATIC[b as usize], ME::MalformedHeader);
+                    bail_if!(!is_tchar_byte(b), ME::MalformedHeader);
                     if b == b'_' {
                         self.flags |= MP_FLG_US;
                     }

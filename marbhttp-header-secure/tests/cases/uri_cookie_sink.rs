@@ -1333,6 +1333,7 @@ mod uri_rfc_guards {
         assert_eq!(resolve_reference_slice(base, b"plain/segment/path?k=v", &mut out).unwrap(), b"http://a/b/c/plain/segment/path?k=v");
     }
 
+    #[cfg(feature = "proto-h2-h3")]
     #[test]
     fn buffer_too_small_variants_huffman_padded_and_imf_fixdate() {
         use marbhttp_header_secure::{
