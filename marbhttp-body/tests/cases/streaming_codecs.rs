@@ -34,10 +34,10 @@ fn drive_mp(wire: &[u8], mut step_fn: impl FnMut(&[u8]) -> Result<MultipartStep<
     Ok((parts, body_bytes))
 }
 
+#[cfg(any(feature = "deflate", all(feature = "std", any(feature = "brotli", feature = "zstd"))))]
+use crate::common::codec::codec_all;
 #[cfg(feature = "deflate")]
-use crate::common::codec::{codec_all, run_codec_chunked};
-#[cfg(feature = "deflate")]
-use crate::common::codec::{BOMB, G1};
+use crate::common::codec::{run_codec_chunked, BOMB, G1};
 
 #[test]
 fn crc32_adler32_identity_codec_and_decompression_guard_no_std() {
@@ -1678,7 +1678,9 @@ fn codec_writer_write_vectored_coalesces_slices_and_reuses_staging_buf() {
 #[cfg(feature = "std")]
 #[test]
 fn codec_writer_wouldblock_retains_pending_bytes_and_small_4k_streaming_roundtrips() {
-    use marbhttp_body::codec::{CodecWriter, CompressionLevel, IdentityCodec, StreamCodec};
+    #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
+    use marbhttp_body::codec::CompressionLevel;
+    use marbhttp_body::codec::{CodecWriter, IdentityCodec, StreamCodec};
     use std::io::{ErrorKind, Write};
 
     use std::cell::Cell;

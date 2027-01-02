@@ -57,29 +57,19 @@ done
 
 mh_enable_fast_linker
 
-run_cargo() {
-    if [ "$CHECK_ONLY" -eq 1 ]; then
-        cargo check "$@"
-    else
-        cargo test "$@"
-    fi
-}
+CARGO_SUBCMD="test"
+if [ "$CHECK_ONLY" -eq 1 ]; then
+    CARGO_SUBCMD="check"
+fi
 
 printf '[no_std] 1/4 pure --no-default-features (HTTP/1.x split from H2/H3)\n'
-# shellcheck disable=SC2086
-run_cargo --no-default-features --lib --tests $MH_H1_PKGS
-# shellcheck disable=SC2086
-run_cargo --no-default-features --lib --tests $MH_H23_PKGS
+mh_run_no_std_split_matrix "$CARGO_SUBCMD"
 
 printf '[no_std] 2/4 --no-default-features --features alloc (all 6 library crates)\n'
-# shellcheck disable=SC2086
-run_cargo --no-default-features --features alloc --lib --tests $MH_ALL_LIB_PKGS
+mh_run_alloc_matrix "$CARGO_SUBCMD"
 
 printf '[no_std] 3/4 isolated/pairwise codecs (body + body-secure), header-secure features, and H3 feature slices\n'
-for codec_feat in $MH_BODY_CODEC_FEATURES; do
-    run_cargo --no-default-features --features "$codec_feat" --lib --tests -p marbhttp-body
-    run_cargo --no-default-features --features "$codec_feat" --lib --tests -p marbhttp-body-secure
-done
+mh_run_body_codec_matrix "$CARGO_SUBCMD" 0
 mh_check_header_secure_feature_matrix
 mh_check_h3_slice_features
 

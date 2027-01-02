@@ -498,8 +498,31 @@ PY
         # Verify --json, --bins e2e_bench, and --bins httpbin_mh flags are accepted on CLI.
         _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --json --self-test failed" >&2; return 1; }
         _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; return 1; }
-        _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --bins httpbin_mh --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --bins httpbin_mh --self-test failed" >&2; return 1; }
+        _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --bins httpbin_mh --repeat 3 --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --bins httpbin_mh --repeat 3 --self-test failed" >&2; return 1; }
     fi
+    # Verify multi-repeat perf CSV averaging (used by httpbin_mh --repeat N).
+    cat > "${st_dir}/rep1.csv" <<'EOF'
+1000000,,cycles,1000000,100.00
+2000000,,instructions,1000000,100.00
+<not supported>,,LLC-load-misses,0,100.00
+EOF
+    cat > "${st_dir}/rep2.csv" <<'EOF'
+2000000,,cycles,1000000,100.00
+4000000,,instructions,1000000,100.00
+<not supported>,,LLC-load-misses,0,100.00
+EOF
+    gate_average_perf_csvs "${st_dir}/httpbin_mh.csv" "${st_dir}/rep1.csv" "${st_dir}/rep2.csv"
+    cp "${st_dir}/allbench.json" "${st_dir}/httpbin_mh.json"
+    local avg_json
+    avg_json="$(analyze_perf_results "$st_dir" "httpbin_mh" "1000" "" "" "5.0" "10.0" "5.0" "1" 2>/dev/null)"
+    python3 -B - "$avg_json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+h = d["benchmarks"]["httpbin_mh"]
+assert abs(h["cycles"] - 1500000.0) < 1e-6, f"averaged cycles mismatch: {h}"
+assert abs(h["instructions"] - 3000000.0) < 1e-6, f"averaged instructions mismatch: {h}"
+assert h["LLC-load-misses"] is None, f"unsupported counter should remain None: {h}"
+PY
     # Verify e2e_bench JSON (`benchmarks` array) workload & concurrent request count extraction works cleanly.
     cat > "${st_dir}/e2e_bench.json" <<'EOF'
 {"schema_version":1,"iters":1000,"concurrency":4,"benchmarks":[{"name":"h1_keepalive_get","requests":4000,"p50_us":12.5},{"name":"h2c_get","requests":4000,"p50_us":18.0}]}
@@ -622,7 +645,7 @@ for b in "${BINS[@]}"; do
     JSON_OUT="${TMP_DIR}/${b}.json"
     log_msg "[perf-stat] Measuring ${b} (iters=${ITERS}, repeat=${REPEAT}, events=${EVENTS})..."
     if [ "$b" = "httpbin_mh" ]; then
-        gate_run_httpbin_workload "$BIN_PATH" "$ITERS" "$JSON_OUT" "$CSV_OUT" "$EVENTS"
+        gate_run_httpbin_workload "$BIN_PATH" "$ITERS" "$JSON_OUT" "$CSV_OUT" "$EVENTS" "" "$REPEAT"
     else
         perf stat -r "$REPEAT" -x , -e "$EVENTS" -o "$CSV_OUT" -- "$BIN_PATH" --json --iters "$ITERS" > "$JSON_OUT"
     fi

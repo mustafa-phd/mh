@@ -307,6 +307,33 @@ q = doc["runs"][0]
 assert "--h3-in-flight 12" in q["args"] and "--workload wt" in q["args"], q
 ' || fail "run_e2e.sh --h3-in-flight override verification failed: ${quiche_override_out}"
 
+# Verify mixed H3 + WebSocket --workload strips WS items before invoking quiche_e2e_bench,
+# and WebSocket-only --workload skips quiche cleanly with a [SKIP] diagnostic.
+quiche_mixed_out="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    QUICHE_E2E_BIN="${TMP_WORK}/bin/stub_quiche_e2e" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --iters 4 --concurrency 2 --workload h3-1rtt,ws,wt,ws-deflate --quiche --json)"
+echo "${quiche_mixed_out}" | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert len(doc["runs"]) == 1, doc
+q = doc["runs"][0]
+assert q["stack"] == "quiche-h3-e2e", q
+assert "--workload h3-1rtt,wt" in q["args"], f"expected WS items filtered out for quiche: {q}"
+assert "ws" not in q["args"], f"WebSocket workload leaked to quiche_e2e_bench: {q}"
+' || fail "run_e2e.sh quiche mixed workload filtering failed: ${quiche_mixed_out}"
+
+quiche_ws_only_err="${TMP_WORK}/quiche_ws_only.err"
+quiche_ws_only_out="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    QUICHE_E2E_BIN="${TMP_WORK}/bin/stub_quiche_e2e" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --iters 4 --concurrency 2 --workload ws,ws-deflate --quiche --json 2>"${quiche_ws_only_err}")"
+grep -q '\[SKIP\] quiche live HTTP/3 E2E skipped' "${quiche_ws_only_err}" \
+    || fail "missing [SKIP] diagnostic for quiche with WebSocket-only workload: $(cat "${quiche_ws_only_err}")"
+echo "${quiche_ws_only_out}" | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema_version"] == 1 and doc["runs"] == [], f"expected empty runs for skipped quiche WS-only workload: {doc}"
+' || fail "run_e2e.sh quiche WebSocket-only skip JSON failed: ${quiche_ws_only_out}"
+
 # Verify --h3-in-flight, --workload, and baseline flags are forwarded to e2e_bench too
 h3_wl_log="${TMP_WORK}/h3_wl_cargo.log"
 : > "${h3_wl_log}"

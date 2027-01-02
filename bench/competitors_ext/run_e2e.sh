@@ -246,6 +246,25 @@ run_uwebsockets_e2e() {
 
 run_quiche_e2e() {
     local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6" rustflags="${7:-}" h3_in_flight="${8:-}" workload="${9:-}"
+    local quiche_workload=""
+    if [[ -n "${workload}" ]]; then
+        local _q_items=()
+        local _q_kept=()
+        local _q_item=""
+        IFS=',' read -r -a _q_items <<< "${workload}"
+        for _q_item in "${_q_items[@]}"; do
+            case "${_q_item}" in
+                ws|websocket|ws-deflate|permessage-deflate) ;;
+                *) _q_kept+=("${_q_item}") ;;
+            esac
+        done
+        if [[ "${#_q_kept[@]}" -eq 0 ]]; then
+            echo "[SKIP] quiche live HTTP/3 E2E skipped (requested --workload '${workload}' contains only WebSocket workloads unsupported by quiche_e2e_bench)" >&2
+            return 0
+        fi
+        quiche_workload="$(IFS=','; printf '%s' "${_q_kept[*]}")"
+    fi
+
     local quiche_bin="${QUICHE_E2E_BIN:-}"
     if [[ -z "${quiche_bin}" ]]; then
         for cand in \
@@ -298,7 +317,7 @@ run_quiche_e2e() {
     local q_args=(--iters "${iters}" --concurrency "${concurrency}")
     [[ -n "${warmup}" ]] && q_args+=(--warmup "${warmup}")
     [[ -n "${h3_in_flight}" ]] && q_args+=(--h3-in-flight "${h3_in_flight}")
-    [[ -n "${workload}" ]] && q_args+=(--workload "${workload}")
+    [[ -n "${quiche_workload}" ]] && q_args+=(--workload "${quiche_workload}")
     [[ -n "${target_rps}" ]] && q_args+=(--target-rps "${target_rps}")
     [[ -n "${json_flag}" ]] && q_args+=("${json_flag}")
     "${quiche_bin}" "${q_args[@]}"

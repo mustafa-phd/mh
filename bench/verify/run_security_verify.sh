@@ -413,6 +413,7 @@ TOOL_COMPLIANCE = {
         "owasp_asvs_5": ["V2.2.1", "V4.2.1"],
         "nist_800_53": ["SI-10"],
         "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
     },
     "h1spec (H1 wire diff)": {
         "rfcs": ["RFC 9112 §6.3"],
@@ -1297,11 +1298,12 @@ PY
         record_result "Fuzz/Sanitizers" "fuzz crate metadata" "PASS" "lockfile metadata valid"
         record_result "Fuzz/Sanitizers" "ASan" "SKIP" "nightly not installed"
         record_result "RFC/Conformance" "httpbin_mh (live H1 oracle)" "PASS" "H1 probes passed"
+        record_result "RFC/Conformance" "h1-wire-conformance (live TCP)" "PASS" "live TCP oracle passed"
         record_result "RFC/Conformance" "h2spec" "SKIP" "h2spec not installed"
         emit_json_report "$st_narrow_json" 0
     ) || return 1
-    python3 -B - "$st_narrow_json" <<'PY' || return 1
-import json, sys
+    python3 -B - "$st_narrow_json" "bench/verify/run_security_verify.sh" <<'PY' || return 1
+import ast, json, re, sys
 
 doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 cs = doc["compliance_summary"]
@@ -1312,6 +1314,25 @@ assert "SI-16" not in cs["nist_800_53"], "skipped ASan SI-16 must not be marked 
 assert cs["control_status"]["rfcs"].get("RFC 9113 §8.2") == "skipped", cs["control_status"]["rfcs"]
 assert "RFC 9113 §8.2" not in cs["rfcs"], "skipped h2spec RFC 9113 must not be marked verified by httpbin_mh"
 assert cs["control_status"]["rfcs"].get("RFC 9110 §5.5") == "verified", cs["control_status"]["rfcs"]
+assert cs["control_status"]["rfcs"].get("RFC 9112 §2.3") == "verified", cs["control_status"]["rfcs"]
+
+# Validate EVERY compliance map entry in CATEGORY_COMPLIANCE and TOOL_COMPLIANCE against required FIELDS.
+src = open(sys.argv[2], "r", encoding="utf-8").read()
+m = re.search(r"CATEGORY_COMPLIANCE\s*=\s*\{.*?\nFIELDS\s*=\s*\([^\n]+\)", src, re.S)
+assert m, "failed to extract compliance maps from run_security_verify.sh"
+ns = {}
+exec(compile(ast.parse(m.group(0)), sys.argv[2], "exec"), ns)
+req_fields = ns["FIELDS"]
+assert len(req_fields) == 6, f"unexpected FIELDS: {req_fields}"
+for map_name in ("CATEGORY_COMPLIANCE", "TOOL_COMPLIANCE"):
+    cmap = ns[map_name]
+    assert cmap, f"{map_name} is empty"
+    for entry_name, entry in cmap.items():
+        assert isinstance(entry, dict), f"{map_name}[{entry_name!r}] is not a dict"
+        for fk in req_fields:
+            assert fk in entry, f"{map_name}[{entry_name!r}] missing required compliance field {fk!r}"
+            assert isinstance(entry[fk], list), f"{map_name}[{entry_name!r}][{fk!r}] must be a list"
+            assert all(isinstance(v, str) for v in entry[fk]), f"{map_name}[{entry_name!r}][{fk!r}] must contain strings"
 PY
 
     # Verify EXIT/ERR trap writes a valid failure JSON summary on early non-zero exit.
@@ -1949,15 +1970,11 @@ bash bench/verify/check_bytesink_bloat.sh
 record_result "Core" "check_bytesink_bloat.sh" "PASS" "ByteSink .text bloat ratio within threshold"
 
 printf '  [run] pure no_std tests (HTTP/1.x split from marbhttp-h2/marbhttp-h3 so alloc does not unify)\n'
-# shellcheck disable=SC2086
-cargo test --no-default-features --lib --tests $MH_H1_PKGS
-# shellcheck disable=SC2086
-cargo test --no-default-features --lib --tests $MH_H23_PKGS
+mh_run_no_std_split_matrix test
 record_result "Core" "pure no_std tests" "PASS" "split --no-default-features HTTP/1.x and H2/H3 tests passed"
 
 printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure, marbhttp-h2, marbhttp-h3)\n'
-# shellcheck disable=SC2086
-cargo test --no-default-features --features alloc --lib --tests $MH_ALL_LIB_PKGS
+mh_run_alloc_matrix test
 record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed (HTTP/1.x + H2 + H3)"
 
 printf '  [run] all-features tests (HTTP/1.x + H2 --all-features, H3 --features %s clippy + tests)\n' "$MH_H3_QUINN_FEATURES"
@@ -2011,17 +2028,11 @@ record_result "Core" "simd-tier-override & single-codec" "PASS" \
 
 case "$(uname -m)" in
     x86_64|amd64)
-        printf '  [run] x86_64 SIMD tier tests (scalar, x86-64-v2, x86-64-v3, avx2-nobmi, avx512)\n'
-        RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-scalar"
-        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-v2"
-        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-v3"
-        RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-avx2-nobmi"
-        RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir "${TARGET_DIR}/simd-avx512"
+        mh_run_header_simd_matrix sec-verify "$TARGET_DIR" --no-override
         record_result "Core" "x86_64 SIMD tiers" "PASS" "scalar, x86-64-v2, x86-64-v3, avx2-nobmi tests + avx512 check passed"
         ;;
     aarch64|arm64)
-        printf '  [run] native aarch64 NEON tests (marbhttp-header)\n'
-        RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-neon"
+        mh_run_header_simd_matrix sec-verify "$TARGET_DIR" --no-override
         record_result "Core" "aarch64 NEON (native)" "PASS" "native aarch64 NEON cargo test --release -p marbhttp-header --tests passed"
         ;;
 esac
@@ -2035,8 +2046,7 @@ case "$(uname -m)" in
         fi
         if [ "$HAS_AARCH64_TARGET" -eq 1 ]; then
             printf '  [run] aarch64-unknown-linux-gnu NEON cross-compile check (marbhttp-header)\n'
-            RUSTFLAGS="-D warnings" cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header \
-                --target-dir "${TARGET_DIR}/simd-aarch64"
+            mh_run_aarch64_cross_check "${TARGET_DIR}/simd-aarch64"
             record_result "Core" "aarch64 NEON cross-check" "PASS" "cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header passed"
         else
             echo "  [SKIP: rustup target add aarch64-unknown-linux-gnu] aarch64 NEON cross-check skipped."
@@ -2049,28 +2059,17 @@ case "$(uname -m)" in
         fi
         if [ "$HAS_AARCH64_TARGET" -eq 1 ] && [ "$HAS_AARCH64_LINKER" -eq 1 ] && [ -n "$QEMU_AARCH64_BIN" ]; then
             printf '  [run] aarch64 NEON tests via %s (marbhttp-header)\n' "$QEMU_AARCH64_BIN"
-            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc" \
-            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$QEMU_AARCH64_BIN" \
-            RUSTFLAGS="-D warnings" \
-                cargo test --release -p marbhttp-header --tests --target aarch64-unknown-linux-gnu --target-dir "${TARGET_DIR}/simd-aarch64"
+            mh_run_aarch64_qemu_tests "${TARGET_DIR}/simd-aarch64" "$QEMU_AARCH64_BIN"
             record_result "Core" "aarch64 NEON tests (QEMU)" "PASS" "aarch64 NEON tests passed via ${QEMU_AARCH64_BIN}"
         else
-            missing_arm=""
-            [ "$HAS_AARCH64_TARGET" -eq 1 ] || missing_arm="${missing_arm:+${missing_arm}, }aarch64-unknown-linux-gnu"
-            [ "$HAS_AARCH64_LINKER" -eq 1 ] || missing_arm="${missing_arm:+${missing_arm}, }aarch64-linux-gnu-gcc"
-            [ -n "$QEMU_AARCH64_BIN" ] || missing_arm="${missing_arm:+${missing_arm}, }qemu-aarch64"
+            missing_arm="$(mh_missing_aarch64_qemu_prereqs)"
             printf '  [SKIP: missing %s] aarch64 NEON QEMU tests skipped.\n' "$missing_arm"
             record_result "Core" "aarch64 NEON tests (QEMU)" "SKIP" "missing: ${missing_arm}"
         fi
         ;;
 esac
 
-missing_quiche_tools=""
-for tool in cmake clang perl go; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        missing_quiche_tools="${missing_quiche_tools:+${missing_quiche_tools}, }${tool}"
-    fi
-done
+missing_quiche_tools="$(mh_missing_quiche_build_tools)"
 if [ -z "$missing_quiche_tools" ]; then
     printf '  [run] marbhttp-h3 --features tokio-quiche (clippy + tests)\n'
     cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
@@ -2101,20 +2100,20 @@ fi
 
 if [ -n "$CORPORA_DIR" ] && [ -d "$CORPORA_DIR" ]; then
     if should_use_strict_rfc_conformance; then
-        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 27 official corpora)\n' "$CORPORA_DIR"
+        printf '  [run] rfc_conformance --corpora-dir %s --strict (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 35 official corpora)\n' "$CORPORA_DIR"
         cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR" --strict
-        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC/h1spec suite + 27 official corpora (${CORPORA_DIR})"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "strict built-in RFC/h1spec suite + 35 official corpora (${CORPORA_DIR})"
     else
-        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 27 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
+        printf '  [run] rfc_conformance --corpora-dir %s (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 + 35 official corpora; non-strict without h2spec)\n' "$CORPORA_DIR"
         cargo run --release -p bench --bin rfc_conformance -- --corpora-dir "$CORPORA_DIR"
-        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC/h1spec suite + 27 official corpora (${CORPORA_DIR}; h2spec optional)"
+        record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC/h1spec suite + 35 official corpora (${CORPORA_DIR}; h2spec optional)"
     fi
 else
     printf '  [run] rfc_conformance (RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986)\n'
     cargo run --release -p bench --bin rfc_conformance
     record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC 9110/9111/9112 (h1spec)/9113/9114/9651/3986 suite"
-    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 27 upstream corpora not cached."
-    record_result "RFC/Conformance" "official corpora (27 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
+    echo "  [SKIP: pass --fetch-corpora or --corpora-dir <dir>] Official 35 upstream corpora not cached."
+    record_result "RFC/Conformance" "official corpora (35 suites)" "SKIP" "pass --fetch-corpora or --corpora-dir <dir>"
 fi
 
 printf '  [run] sec_diff (HTTP smuggling & desync differential corpus)\n'
@@ -2583,23 +2582,13 @@ else
 fi
 
 if cargo kani --version >/dev/null 2>&1; then
-    kani_total=0
-    kani_summary=""
-    for kani_pkg in $(list_kani_packages); do
-        [ -n "$kani_pkg" ] || continue
-        echo "  [kani] running cargo kani -p ${kani_pkg}"
-        kani_out="$(cargo kani -p "$kani_pkg")"
-        printf '%s\n' "$kani_out"
-        kani_verified="$(mh_kani_count_verified "$kani_out")"
-        if [ "${kani_verified:-0}" -lt 1 ]; then
-            record_result "Rust/Formal" "Kani (cargo kani)" "FAIL" "Kani verified 0 proof harnesses in ${kani_pkg}"
-            echo "error: Kani verified 0 proof harnesses in ${kani_pkg}; refusing hollow PASS" >&2
-            exit 1
-        fi
-        kani_total=$((kani_total + kani_verified))
-        kani_summary="${kani_summary:+${kani_summary}, }${kani_verified} in ${kani_pkg}"
-    done
-    record_result "Rust/Formal" "Kani (cargo kani)" "PASS" "${kani_total} proof harness(es) verified (${kani_summary})"
+    kani_run_rc=0
+    mh_run_kani_packages sec-verify 0 || kani_run_rc=$?
+    if [ "$kani_run_rc" -ne 0 ]; then
+        record_result "Rust/Formal" "Kani (cargo kani)" "FAIL" "Kani failed or verified 0 proof harnesses in ${MH_KANI_FAILED_PKG:-unknown}"
+        exit 1
+    fi
+    record_result "Rust/Formal" "Kani (cargo kani)" "PASS" "${MH_KANI_TOTAL_VERIFIED} proof harness(es) verified (${MH_KANI_PKG_SUMMARY})"
 else
     echo "  [SKIP: install cargo install --locked kani-verifier && cargo kani setup] Kani not installed."
     record_result "Rust/Formal" "Kani (cargo kani)" "SKIP" "install: cargo install --locked kani-verifier && cargo kani setup"
