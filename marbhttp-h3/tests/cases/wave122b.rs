@@ -2,6 +2,7 @@ use marbhttp_h3::quic::{
     decode_version_information, encode_version_information, encode_version_negotiation_packet, is_compatible_quic_version, is_grease_quic_version, parse_quic_packet_header, select_compatible_version,
     validate_server_version_information, QuicPacketHeader, VersionInformation, QUIC_VERSION_1, QUIC_VERSION_2, TP_VERSION_INFORMATION,
 };
+use marbhttp_h3::H3Error;
 
 #[test]
 fn rfc9368_version_information_codec_and_helpers() {
@@ -29,9 +30,9 @@ fn rfc9368_version_information_codec_and_helpers() {
     assert_eq!(collected, other);
 
     // Invalid encodings
-    assert!(decode_version_information(&[0, 0, 0]).is_err());
-    assert!(decode_version_information(&[0, 0, 0, 0]).is_err());
-    assert!(decode_version_information(&[0, 0, 0, 1, 0, 0]).is_err());
+    assert_eq!(decode_version_information(&[0, 0, 0]), Err(H3Error::InvalidQuicPacket));
+    assert_eq!(decode_version_information(&[0, 0, 0, 0]), Err(H3Error::InvalidQuicPacket));
+    assert_eq!(decode_version_information(&[0, 0, 0, 1, 0, 0]), Err(H3Error::InvalidQuicPacket));
 }
 
 #[test]
@@ -49,7 +50,7 @@ fn rfc9368_compatible_selection_and_downgrade_detection() {
     assert_eq!(chosen_v1, QUIC_VERSION_1);
 
     // Server supports no compatible version -> error
-    assert!(select_compatible_version(QUIC_VERSION_1, &client_info, &[0x1234_5678]).is_err());
+    assert_eq!(select_compatible_version(QUIC_VERSION_1, &client_info, &[0x1234_5678]), Err(H3Error::InvalidQuicPacket));
 
     // Client validates server version_information (no downgrade)
     let mut srv_wire = Vec::new();
@@ -61,10 +62,10 @@ fn rfc9368_compatible_selection_and_downgrade_detection() {
     let mut dg_wire = Vec::new();
     encode_version_information(QUIC_VERSION_1, &[QUIC_VERSION_2, QUIC_VERSION_1], &mut dg_wire).unwrap();
     let dg_info: VersionInformation<'_> = decode_version_information(&dg_wire).unwrap();
-    assert!(validate_server_version_information(QUIC_VERSION_1, &[QUIC_VERSION_2, QUIC_VERSION_1], &dg_info).is_err());
+    assert_eq!(validate_server_version_information(QUIC_VERSION_1, &[QUIC_VERSION_2, QUIC_VERSION_1], &dg_info), Err(H3Error::InvalidQuicPacket));
 
     // Mismatched chosen_version
-    assert!(validate_server_version_information(QUIC_VERSION_2, &[QUIC_VERSION_2, QUIC_VERSION_1], &dg_info).is_err());
+    assert_eq!(validate_server_version_information(QUIC_VERSION_2, &[QUIC_VERSION_2, QUIC_VERSION_1], &dg_info), Err(H3Error::InvalidQuicPacket));
 }
 
 #[test]

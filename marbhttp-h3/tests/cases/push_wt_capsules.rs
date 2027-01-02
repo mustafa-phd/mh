@@ -2053,7 +2053,7 @@ mod security_dos_and_uni_isolation {
         assert!(!srv_no_wt.is_webtransport_session(0));
         let mut cap = Vec::new();
         encode_capsule(&Capsule::Datagram { payload: b"hi" }, &mut cap).unwrap();
-        assert!(srv_no_wt.feed_capsule_data(0, &cap, false, |_, _| {}).is_err());
+        assert_eq!(srv_no_wt.feed_capsule_data(0, &cap, false, |_, _| {}), Err(H3Error::FrameUnexpected));
 
         // 3. 0-RTT is rejected on datagrams and WT uni/bidi streams under Disabled and RejectNonIdempotent.
         for policy in [ZeroRttPolicy::Disabled, ZeroRttPolicy::RejectNonIdempotent] {

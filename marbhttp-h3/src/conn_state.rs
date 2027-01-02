@@ -777,10 +777,13 @@ impl StreamRegistry {
                 (self.single_id, self.single_state, self.active_count) = (id, state, 1);
                 return Some(Ok(()));
             }
-            if let Some(fast) = self.fast.as_deref_mut() {
+            if self.fast.is_some() {
                 let base = Self::slot_idx(id, self.hash_seed);
                 let bit = 1u64 << base;
-                if (self.active_mask & bit) == 0 && (self.slow_flags & SLOW_DISPLACED) == 0 {
+                if (self.active_mask & bit) == 0
+                    && ((self.slow_flags & SLOW_DISPLACED) == 0 || self.find_slot(id).is_none())
+                    && let Some(fast) = self.fast.as_deref_mut()
+                {
                     fast.0[base] = (id, state);
                     (self.active_mask, self.active_count) = (self.active_mask | bit, self.active_count + 1);
                     return Some(Ok(()));
@@ -907,6 +910,21 @@ impl StreamRegistry {
                 return Some(Self::check_fin_body(st, data_len));
             }
             return self.finish_fast_data_server_slow(id, data_len);
+        }
+        if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) == 0
+            && let Some(fast) = self.fast.as_deref()
+        {
+            let base = Self::slot_idx(id, self.hash_seed);
+            let bit = 1u64 << base;
+            if (self.active_mask & bit) != 0 && fast.0[base].0 == id {
+                let st = fast.0[base].1;
+                if (st.flags & !ST_HAS_CL) == 0 && st.informational_count == 0 {
+                    self.active_mask &= !bit;
+                    self.active_count -= 1;
+                    return Some(Self::check_fin_body(st, data_len));
+                }
+                return None;
+            }
         }
         self.finish_fast_data_server_multi(id, data_len)
     }

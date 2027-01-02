@@ -3953,7 +3953,7 @@ mod api_parity {
         assert!(c.is_webtransport_session(0));
         let mut bad_cap = Vec::new();
         encode_capsule(&Capsule::WtMaxStreamsBidi { max_streams: (1u64 << 60) + 1 }, &mut bad_cap).unwrap();
-        assert!(c.feed_capsule_data(0, &bad_cap, false, |_, _| {}).is_err());
+        assert_eq!(c.feed_capsule_data(0, &bad_cap, false, |_, _| {}), Err(H3Error::CapsuleError));
         assert!(!c.is_webtransport_session(0));
     }
 
@@ -3961,9 +3961,9 @@ mod api_parity {
     fn p1_h3_masque_path_validation_enforced() {
         let (_c, mut s) = exchange_ctrl(crate::common::h3_cfg().with_enable_connect_protocol(true).with_enable_h3_datagram(true));
         let bad_udp = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", b"connect-udp"), (b":scheme", b"https"), (b":authority", b"proxy.example"), (b":path", b"no-leading-slash")]);
-        assert!(s.feed_request_frame(0, &bad_udp, false).is_err());
+        assert_eq!(s.feed_request_frame(0, &bad_udp, false), Err(H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::MalformedRequestTarget)));
         let bad_scheme = mk_hdrs(&[(b":method", b"CONNECT"), (b":protocol", b"connect-ip"), (b":scheme", b"ftp"), (b":authority", b"proxy.example"), (b":path", b"/.well-known/masque/ip/*/*/")]);
-        assert!(s.feed_request_frame(4, &bad_scheme, false).is_err());
+        assert_eq!(s.feed_request_frame(4, &bad_scheme, false), Err(H3Error::InvalidPseudoHeader));
     }
 
     #[test]

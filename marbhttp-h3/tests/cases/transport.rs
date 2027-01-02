@@ -2772,7 +2772,7 @@ fn p1_gso_lifecycle_and_coalesced_hardening() {
     let mut bad_pn = Vec::new();
     encode_quic_packet_header(&QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: b"\x01\x02\x03\x04", scid: b"\x05", token: b"", payload_len: 1, pn_len: 4 }, &mut bad_pn).unwrap();
     bad_pn.push(0xaa);
-    assert!(iter_coalesced_quic_packets(&bad_pn, 4).next().unwrap().is_err());
+    assert_eq!(iter_coalesced_quic_packets(&bad_pn, 4).next().unwrap(), Err(H3Error::InvalidQuicPacket));
 
     let mut bad_dcid = Vec::new();
     encode_quic_packet_header(&QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: b"\x01\x02\x03\x04", scid: b"\x05", token: b"", payload_len: 2, pn_len: 1 }, &mut bad_dcid).unwrap();
@@ -2781,7 +2781,7 @@ fn p1_gso_lifecycle_and_coalesced_hardening() {
     bad_dcid.extend_from_slice(b"NO");
     let mut it = iter_coalesced_quic_packets(&bad_dcid, 4);
     assert!(it.next().unwrap().is_ok());
-    assert!(it.next().unwrap().is_err());
+    assert_eq!(it.next().unwrap(), Err(H3Error::InvalidQuicPacket));
 }
 
 #[test]

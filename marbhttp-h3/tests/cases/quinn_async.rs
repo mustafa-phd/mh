@@ -2579,3 +2579,321 @@ async fn zero_rtt_confirmation_preserves_settings_and_completes_request() {
     srv_h3.close(H3ErrorCode::NoError, b"done");
     join_driver(c_uni).await;
 }
+
+#[tokio::test]
+async fn wave126_split_recv_drop_before_eof_preserves_send_half_and_active_count() {
+    let pair = QuinnH3Pair::established(crate::common::h3_cfg(), crate::common::h3_cfg(), false).await;
+
+    let srv = tokio::spawn({
+        let s = pair.server.clone();
+        async move {
+            let mut st = s.accept_request_stream().await.unwrap();
+            assert!(matches!(st.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
+            let mut body = Vec::new();
+            while let Some(frame) = st.recv_frame().await.unwrap() {
+                if let QuinnH3StreamFrame::Data { data, .. } = frame {
+                    body.extend_from_slice(&data);
+                }
+            }
+            assert_eq!(body, b"chunk1-chunk2");
+            // Client already dropped recv_half (which sends STOP_SENDING), so sending a response may return Write(Stopped).
+            let _ = st.send_response(&[(b":status", b"200")], true).await;
+        }
+    });
+
+    let req = pair.client.open_request_stream().await.unwrap();
+    assert_eq!(pair.client.active_request_streams(), 1);
+    let (mut send_half, recv_half) = req.split();
+
+    send_half.send_headers(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/upload")], false).await.unwrap();
+    send_half.send_data(b"chunk1-", false).await.unwrap();
+
+    // Drop recv half BEFORE server sends response / EOF.
+    drop(recv_half);
+    // Active request stream count must stay 1 while send_half is still active.
+    assert_eq!(pair.client.active_request_streams(), 1);
+
+    // Send half must continue uploading and finish cleanly without the stream being reset.
+    send_half.send_data(b"chunk2", true).await.unwrap();
+    srv.await.unwrap();
+    drop(send_half);
+    assert_eq!(pair.client.active_request_streams(), 0);
+
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wave126_real_0rtt_accepted_rejected_and_alpn_validation() {
+    use crate::quinn_loopback::make_quinn_0rtt_endpoints;
+    use marbhttp_h3::{H3Config, PeerSettings};
+
+    // 1. Real 0-RTT accepted handshake using TLS session ticket resumption.
+    let (client_ep, server_ep, server_addr) = make_quinn_0rtt_endpoints(b"h3", true).await;
+
+    // Warm up a 1-RTT connection so the client receives a TLS 1.3 resumption ticket.
+    let (warm_c, warm_s) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(async { client_ep.connect(server_addr, "example.com").unwrap().await.unwrap() }, async { server_ep.accept().await.unwrap().await.unwrap() },) })
+            .await
+            .unwrap();
+    // Exchange one tiny stream so NewSessionTicket is delivered before closing warmup.
+    let (mut ws, mut wr) = warm_c.open_bi().await.unwrap();
+    ws.write_all(b"hi").await.unwrap();
+    ws.finish().unwrap();
+    let (mut ss, mut sr) = warm_s.accept_bi().await.unwrap();
+    let _ = sr.read_to_end(16).await.unwrap();
+    ss.write_all(b"ok").await.unwrap();
+    ss.finish().unwrap();
+    let _ = wr.read_to_end(16).await.unwrap();
+    warm_c.close(0u32.into(), b"warm");
+
+    // Second connection uses real Quinn into_0rtt().
+    let srv_accept = tokio::spawn({
+        let ep = server_ep.clone();
+        async move {
+            let incoming = ep.accept().await.unwrap();
+            let (s_raw, s_0rtt) = incoming.accept().unwrap().into_0rtt().expect("server into_0rtt");
+            let srv = QuinnH3Connection::from_0rtt(s_raw, H3Config::new(), H3Role::Server, 1).unwrap();
+            srv.open_control_streams().await.unwrap();
+            let mut st = srv.accept_request_stream().await.unwrap();
+            assert!(matches!(st.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
+            let _ = s_0rtt.await;
+            srv.complete_0rtt(true).await.unwrap();
+            st.send_response(&[(b":status", b"200")], true).await.unwrap();
+            srv
+        }
+    });
+
+    let (c_raw, c_0rtt) = client_ep.connect(server_addr, "example.com").unwrap().into_0rtt().expect("client into_0rtt after ticket");
+    let remembered = PeerSettings::new().with_max_field_section_size(Some(65_536));
+    let cli = QuinnH3Connection::from_0rtt_with_settings(c_raw, H3Config::new(), H3Role::Client, 1, Some(remembered)).unwrap();
+    assert!(cli.is_in_early_data());
+    cli.open_control_streams().await.unwrap();
+    let mut req = cli.open_request_stream().await.unwrap();
+    req.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/early")], true).await.unwrap();
+
+    let accepted = tokio::time::timeout(Duration::from_secs(5), c_0rtt).await.unwrap();
+    assert!(accepted, "real 0-RTT handshake should be accepted with ticket");
+    cli.complete_0rtt(accepted).await.unwrap();
+    assert!(!cli.is_in_early_data());
+
+    let resp = tokio::time::timeout(Duration::from_secs(5), req.recv_frame()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(resp, QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    let srv = srv_accept.await.unwrap();
+    cli.close(H3ErrorCode::NoError, b"done");
+    srv.close(H3ErrorCode::NoError, b"done");
+
+    // 2. from_0rtt rejects non-h3 ALPN immediately when handshake data is already available.
+    let (_cep2, _sep2, c_bad_alpn, _s_bad_alpn) = make_quinn_pair(b"hq-29", false).await;
+    let bad_res = QuinnH3Connection::from_0rtt(c_bad_alpn, H3Config::new(), H3Role::Client, 1);
+    assert!(matches!(bad_res, Err(QuinnH3Error::H3(H3Error::InvalidAlpn))));
+
+    // 3. Real 0-RTT rejected handshake (client has ticket, server rejects early data with max_early_data_size = 0)
+    //    must reset partial critical streams, clear is_in_early_data(), preserve local H3_DATAGRAM, and complete 1-RTT.
+    let (_cep3, server_ep_rej, server_addr_rej) = make_quinn_0rtt_endpoints(b"h3", false).await;
+    let dg_cfg = H3Config::new().with_enable_h3_datagram(true);
+    let srv_rej = tokio::spawn({
+        let ep = server_ep_rej.clone();
+        async move {
+            let s_raw = ep.accept().await.unwrap().await.unwrap();
+            let srv = QuinnH3Connection::new_server(s_raw, dg_cfg).unwrap();
+            srv.open_control_streams().await.unwrap();
+            let mut st = srv.accept_request_stream().await.unwrap();
+            assert!(matches!(st.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
+            st.send_response(&[(b":status", b"200")], true).await.unwrap();
+            srv
+        }
+    });
+    // Reuse client_ep (which already holds a TLS resumption ticket for "example.com") against server_ep_rej (different key/no 0-RTT).
+    let (c_raw_rej, c_0rtt_rej) = client_ep.connect(server_addr_rej, "example.com").unwrap().into_0rtt().expect("client into_0rtt attempt");
+    let cli_rej = QuinnH3Connection::from_0rtt_with_settings(c_raw_rej, dg_cfg, H3Role::Client, 2, Some(remembered)).unwrap();
+    assert!(cli_rej.is_in_early_data());
+    cli_rej.open_control_streams().await.unwrap();
+    let accepted_rej = tokio::time::timeout(Duration::from_secs(5), c_0rtt_rej).await.unwrap();
+    assert!(!accepted_rej, "server with max_early_data_size=0 must reject 0-RTT");
+    cli_rej.complete_0rtt(false).await.unwrap();
+    assert!(!cli_rej.is_in_early_data());
+    tokio::time::timeout(Duration::from_secs(5), cli_rej.wait_peer_settings()).await.unwrap().unwrap();
+    assert!(cli_rej.peer_settings().h3_datagram, "peer H3_DATAGRAM setting should be received");
+    assert!(matches!(cli_rej.send_datagram(400, b"x"), Err(QuinnH3Error::H3(H3Error::RequestRejected))), "0-RTT rejection must preserve local H3_DATAGRAM (so inactive stream returns RequestRejected, not SettingsError)");
+    let mut req_rej = cli_rej.open_request_stream().await.unwrap();
+    req_rej.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/1rtt-fallback")], true).await.unwrap();
+    let resp_rej = tokio::time::timeout(Duration::from_secs(5), req_rej.recv_frame()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(resp_rej, QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    let srv_rej_conn = srv_rej.await.unwrap();
+    cli_rej.close(H3ErrorCode::NoError, b"done");
+    srv_rej_conn.close(H3ErrorCode::NoError, b"done");
+}
+
+#[tokio::test]
+async fn wave126_open_control_streams_cancel_safety_preserves_pending_qpack_decoder_bytes() {
+    use marbhttp_h3::H3Config;
+    use std::future::Future;
+
+    let qpack_cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+    let client = QuinnH3Connection::new_client(c_raw, qpack_cfg).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, qpack_cfg).unwrap();
+
+    // Poll open_control_streams once and drop it mid-flight, then call it again to completion.
+    {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = Box::pin(client.open_control_streams());
+        let _ = fut.as_mut().poll(&mut cx);
+    }
+    client.open_control_streams().await.unwrap();
+    server.open_control_streams().await.unwrap();
+
+    // Exchange dynamic-table headers to confirm QPACK encoder & decoder streams are healthy after retry.
+    let srv = tokio::spawn({
+        let s = server.clone();
+        async move {
+            let mut st = s.accept_request_stream().await.unwrap();
+            let req = match st.recv_frame().await.unwrap().unwrap() {
+                QuinnH3StreamFrame::RequestHeaders(r) => r,
+                other => panic!("expected RequestHeaders, got {other:?}"),
+            };
+            assert!(req.headers.iter().any(|(k, v)| k == b"x-dyn" && v == b"cancel-safe-value"));
+            st.send_response(&[(b":status", b"200")], true).await.unwrap();
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), client.wait_peer_settings()).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server.wait_peer_settings()).await.unwrap().unwrap();
+    let mut req = client.open_request_stream().await.unwrap();
+    req.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/cs"), (b"x-dyn", b"cancel-safe-value")], true).await.unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(3), req.recv_frame()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(resp, QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    srv.await.unwrap();
+    client.close(H3ErrorCode::NoError, b"done");
+    server.close(H3ErrorCode::NoError, b"done");
+}
+
+#[tokio::test]
+async fn wave126_client_pool_sni_isolation_liveness_eviction_and_h2_parity_helpers() {
+    use marbhttp_h3::quinn_async::QuinnH3ClientPool;
+    use marbhttp_header_secure::altsvc::AltSvcCacheConfig;
+    use marbhttp_header_secure::pool::{AltSvcPoolDecision, PoolConfig, PoolKey};
+
+    let mut pcfg = PoolConfig::default();
+    pcfg.max_total_mux = 2;
+    pcfg.idle_timeout_secs = 42;
+    let pool = QuinnH3ClientPool::new(pcfg, AltSvcCacheConfig::default());
+    assert_eq!(pool.idle_timeout_secs(), 42);
+    assert!(!pool.is_drained());
+
+    let pair1 = QuinnH3Pair::established(crate::common::h3_cfg(), crate::common::h3_cfg(), false).await;
+    let key_a = PoolKey::new(b"https", b"a.example", 443).with_sni(b"sni-a.example");
+    let key_b_same_sni = PoolKey::new(b"https", b"b.example", 443).with_sni(b"sni-a.example");
+    let key_b_diff_sni = PoolKey::new(b"https", b"b.example", 443).with_sni(b"sni-b.example");
+
+    let (id1, _) = pool.acquire_or_dial(&key_a, 4, || async { Ok::<_, QuinnH3Error>(pair1.client.clone()) }).await.unwrap();
+    pool.release_stream(id1);
+    assert!(!pool.is_drained());
+
+    let mut origin_wire = Vec::new();
+    for origin in [b"https://a.example:443".as_slice(), b"https://b.example:443".as_slice()] {
+        origin_wire.extend_from_slice(&(origin.len() as u16).to_be_bytes());
+        origin_wire.extend_from_slice(origin);
+    }
+    let added = pool.register_coalesced_origin_frame(id1, &origin_wire, |host, _| host.ends_with(b".example")).unwrap();
+    assert_eq!(added, 2);
+
+    // Mismatched explicit SNI must NOT coalesce in find_coalesced_mux or select_target, and must NOT leak stream slots!
+    assert!(pool.find_coalesced_mux(&key_b_diff_sni).is_none());
+    let dec_diff = pool.select_target(&key_b_diff_sni, &[b"h3"]).unwrap();
+    assert!(matches!(dec_diff, AltSvcPoolDecision::OriginNeedNew { .. }), "mismatched SNI must dial origin, got {dec_diff:?}");
+
+    // Matching SNI coalesces cleanly; if previous call had leaked a slot, max_streams=1 would block this!
+    pool.update_mux_max_streams(id1, 1);
+    assert_eq!(pool.find_coalesced_mux(&key_b_same_sni), Some(id1));
+    let dec_same = pool.select_target(&key_b_same_sni, &[b"h3"]).unwrap();
+    assert!(matches!(dec_same, AltSvcPoolDecision::Coalesced { id, .. } if id == id1));
+    pool.release_stream(id1);
+
+    // Dead QUIC liveness filtering in select_target prunes closed connection and dials fresh origin.
+    pair1.client.close(H3ErrorCode::NoError, b"dead");
+    let dec_dead = pool.select_target(&key_a, &[b"h3"]).unwrap();
+    assert!(matches!(dec_dead, AltSvcPoolDecision::OriginNeedNew { .. }), "closed QUIC conn must not be reused, got {dec_dead:?}");
+    assert!(pool.remove_mux_conn(id1).is_none(), "dead conn should already be pruned");
+    pool.start_drain();
+    assert!(pool.is_drained());
+    pair1.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wave126_wt_async_read_write_and_auto_driven_uni_control_streams() {
+    use core::future::poll_fn;
+    use core::pin::Pin;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    async fn async_write_all_and_shutdown<W: AsyncWrite + Unpin>(w: &mut W, mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = poll_fn(|cx| Pin::new(&mut *w).poll_write(cx, data)).await.unwrap();
+            assert!(n > 0);
+            data = &data[n..];
+        }
+        poll_fn(|cx| Pin::new(&mut *w).poll_shutdown(cx)).await.unwrap();
+    }
+
+    async fn async_read_to_end<R: AsyncRead + Unpin>(r: &mut R) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 64];
+        loop {
+            let n = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut tmp);
+                match Pin::new(&mut *r).poll_read(cx, &mut rb) {
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                    std::task::Poll::Ready(res) => std::task::Poll::Ready(res.map(|()| rb.filled().len())),
+                }
+            })
+            .await
+            .unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&tmp[..n]);
+        }
+        out
+    }
+
+    // Do NOT manually call spawn_uni(): open_control_streams + wait_peer_settings + request/WT must auto-drive uni streams!
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", true).await;
+    let client = QuinnH3Connection::new_client(c_raw, wt_async_cfg(65_536, 8, 8)).unwrap();
+    let server = QuinnH3Connection::new_server(s_raw, wt_async_cfg(65_536, 8, 8)).unwrap();
+    client.open_control_streams().await.unwrap();
+    server.open_control_streams().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), client.wait_peer_settings()).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server.wait_peer_settings()).await.unwrap().unwrap();
+
+    let srv = tokio::spawn({
+        let s = server.clone();
+        async move {
+            let mut st = s.accept_request_stream().await.unwrap();
+            let req = match st.recv_frame().await.unwrap().unwrap() {
+                QuinnH3StreamFrame::RequestHeaders(r) => r,
+                other => panic!("expected RequestHeaders, got {other:?}"),
+            };
+            let wt = s.negotiate_webtransport_session(st, &req, None, &[]).await.unwrap();
+            let mut bidi = tokio::time::timeout(Duration::from_secs(3), wt.accept_bidi()).await.unwrap().unwrap();
+            assert_eq!(async_read_to_end(&mut bidi).await, b"async-io-bidi-ping");
+            async_write_all_and_shutdown(&mut bidi, b"async-io-bidi-pong").await;
+
+            let mut uni = tokio::time::timeout(Duration::from_secs(3), wt.accept_uni()).await.unwrap().unwrap().unwrap();
+            assert_eq!(async_read_to_end(&mut uni).await, b"async-io-uni-msg");
+        }
+    });
+
+    let wt_cli = tokio::time::timeout(Duration::from_secs(3), client.open_webtransport_session(b"wt.example", b"/io")).await.unwrap().unwrap();
+    let mut bidi = wt_cli.open_bidi().await.unwrap();
+    async_write_all_and_shutdown(&mut bidi, b"async-io-bidi-ping").await;
+    assert_eq!(async_read_to_end(&mut bidi).await, b"async-io-bidi-pong");
+
+    let mut uni = wt_cli.open_uni().await.unwrap();
+    async_write_all_and_shutdown(&mut uni, b"async-io-uni-msg").await;
+
+    srv.await.unwrap();
+    client.close(H3ErrorCode::NoError, b"done");
+    server.close(H3ErrorCode::NoError, b"done");
+}

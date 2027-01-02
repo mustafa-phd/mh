@@ -3455,6 +3455,55 @@ impl QuicTransport for QuinnProtoTransport<'_> {
         self.conn.datagrams().send(buf.freeze(), true).map(|()| total).map_err(QuinnProtoError::SendDatagram)
     }
 }
+#[cfg(feature = "quinn")]
+#[doc = "Shared control-stream frame feeding loop used by async (`QuinnH3Connection`) drivers."]
+pub(crate) fn drain_control_frames<F: FnMut(H3Event<'_>, &H3Connection)>(conn: &mut H3Connection, slice: &[u8], mut on_event: F) -> (usize, Option<H3Error>) {
+    let mut pos = 0;
+    while pos < slice.len() {
+        match conn.feed_control_frame(&slice[pos..]) {
+            Ok((ev, n)) => {
+                on_event(ev, conn);
+                pos += n;
+            }
+            Err(H3Error::Incomplete) => return (pos, None),
+            Err(e) => return (pos, Some(e)),
+        }
+    }
+    (pos, None)
+}
+#[cfg(feature = "quinn")]
+#[doc = "Shared QPACK encoder stream feeding + unblocked stream polling loop for async drivers."]
+pub(crate) fn feed_qpack_encoder_unblocked<F: FnMut(u64, Result<H3Event<'_>, H3Error>, &H3Connection) -> bool>(conn: &mut H3Connection, data: &[u8], mut on_unblocked: F) -> Result<usize, H3Error> {
+    let consumed = conn.feed_qpack_encoder_stream(data)?;
+    while let Some((bsid, ev_res)) = conn.poll_unblocked_with_stream() {
+        if !on_unblocked(bsid, ev_res, conn) {
+            break;
+        }
+    }
+    conn.emit_qpack_insert_count_increment();
+    Ok(consumed)
+}
+#[cfg(feature = "quinn")]
+/// Classifies the leading varint(s) of a peer-initiated bidi stream into WebTransport
+/// (`Some(Ok(Some((session_id, used))))`), regular HTTP/3 (`Some(Ok(None))`), error, or incomplete (`None`).
+pub(crate) fn classify_wt_bidi_prefix(buf: &[u8], eof: bool, wt_ty_len: &mut Option<usize>) -> Option<Result<Option<(u64, usize)>, H3Error>> {
+    if buf.is_empty() {
+        return None;
+    }
+    if wt_ty_len.is_none() {
+        match decode_varint(buf) {
+            Ok((crate::frame::BIDI_STREAM_WEBTRANSPORT, n)) => *wt_ty_len = Some(n),
+            Err(H3Error::Incomplete) if !eof && buf.len() < 8 => return None,
+            _ => return Some(Ok(None)),
+        }
+    }
+    let ty_len = (*wt_ty_len)?;
+    match decode_varint(&buf[ty_len..]) {
+        Ok((sid, n)) => Some(Ok(Some((sid, ty_len + n)))),
+        Err(H3Error::Incomplete) if !eof && buf.len() < ty_len + 8 => None,
+        Err(err) => Some(Err(err)),
+    }
+}
 #[doc = "Maps RFC 9218 urgency (`0..=7`) to `quinn` stream priority (`7` highest .. `0` lowest)."]
 #[cfg(any(feature = "quinn-proto", feature = "quinn"))]
 pub(crate) const fn h3_priority_to_quinn(priority: H3Priority) -> i32 {

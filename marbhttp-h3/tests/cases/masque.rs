@@ -903,8 +903,8 @@ fn connect_ip_fail_closed_and_non_zero_host_bits_rejected() {
     let pkt = mk_v4([10, 0, 0, 2], [192, 0, 2, 10], 6);
 
     // 1. Fresh session with empty assigned_addresses and peer_routes MUST fail CLOSED.
-    assert!(sess.validate_outbound_packet(&pkt).is_err());
-    assert!(sess.validate_inbound_packet(&pkt).is_err());
+    assert_eq!(sess.validate_outbound_packet(&pkt), Err(IpPacketError::AddressNotAssigned));
+    assert_eq!(sess.validate_inbound_packet(&pkt), Err(IpPacketError::AddressNotAssigned));
 
     // 2. Non-zero host bits in assign_address MUST be rejected.
     assert_eq!(sess.assign_address(AssignedAddress { request_id: 1, addr: V4(10, 0, 0, 5), prefix_len: 24 }), Err(H3Error::CapsuleError));
@@ -912,7 +912,7 @@ fn connect_ip_fail_closed_and_non_zero_host_bits_rejected() {
 
     // 3. Assign valid host address: inbound to assigned dest now allowed, outbound still denied until peer_routes populated.
     sess.assign_address(AssignedAddress { request_id: 1, addr: V4(10, 0, 0, 2), prefix_len: 32 }).unwrap();
-    assert!(sess.validate_outbound_packet(&pkt).is_err(), "outbound must remain fail-closed when peer_routes is empty");
+    assert_eq!(sess.validate_outbound_packet(&pkt), Err(IpPacketError::RouteNotPermitted), "outbound must remain fail-closed when peer_routes is empty");
     let in_pkt = mk_v4([192, 0, 2, 10], [10, 0, 0, 2], 6);
     assert!(sess.validate_inbound_packet(&in_pkt).is_ok());
 

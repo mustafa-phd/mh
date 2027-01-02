@@ -896,7 +896,11 @@ impl H3Connection {
             }
             if !s.remote_settings_received() {
                 s.peer_settings = PeerSettings::new();
-                s.fast_flags &= !FAST_H3_DATAGRAM;
+                if s.config.enable_h3_datagram {
+                    s.fast_flags |= FAST_H3_DATAGRAM;
+                } else {
+                    s.fast_flags &= !FAST_H3_DATAGRAM;
+                }
             }
         };
         "Internal helper." => pub(crate) release_wt_bidi_stream(s, stream_id: u64) -> () = if let Some(ext) = s.ext.as_deref_mut()
@@ -1372,9 +1376,19 @@ impl H3Connection {
     #[inline(never)]
     fn check_client_ext_connect(&self, stream_id: u64, proto: Option<&[u8]>, has_capsule_hdr: bool) -> Result<(bool, bool), H3Error> {
         let Some(proto) = proto else { return Ok((false, false)) };
-        let wt_enabled = self.local_enable_webtransport();
+        let wt_enabled = self.peer_enable_webtransport();
         if wt_enabled && Self::is_wt_protocol(proto) {
-            let cap = usize::try_from(self.effective_wt_max_sessions()).unwrap_or(usize::MAX).min(self.metadata_cap());
+            let peer_max = self.peer_settings.webtransport_max_sessions.max(self.peer_settings.wt_max_sessions);
+            let peer_cap = if peer_max > 0 {
+                usize::try_from(peer_max).unwrap_or(usize::MAX)
+            } else if self.peer_settings.enable_webtransport || self.peer_settings.wt_enabled {
+                self.metadata_cap()
+            } else {
+                0
+            };
+            let local_max = self.config.webtransport_max_sessions.max(self.config.wt_max_sessions);
+            let local_cap = if local_max > 0 { usize::try_from(local_max).unwrap_or(usize::MAX) } else { self.metadata_cap() };
+            let cap = peer_cap.min(local_cap).min(self.metadata_cap());
             let (used, already) = self.ext.as_deref().map_or((0, false), |e| (e.wt_active_count().saturating_add(e.wt_pending_client_count()), e.wt_has_state(stream_id, WT_ST_ACTIVE | WT_ST_PENDING_CLIENT)));
             bail_if!(cap == 0 || (!already && used >= cap), H3Error::MaxConcurrentStreamsExceeded);
             return Ok((true, true));
@@ -2465,7 +2479,7 @@ impl H3Connection {
             return false;
         };
         if (stream_id & 0xc000_0000_0000_0003) == 0
-            && (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_EXT | FAST_HAS_STREAK)) == FAST_CFG_SERVER
+            && (self.fast_flags & (FAST_CFG_SERVER | FAST_HAS_GOAWAY | FAST_HAS_EXT | FAST_HAS_STREAK | FAST_H3_DATAGRAM)) == FAST_CFG_SERVER
             && self.streams.is_idle()
             && self.config.max_concurrent_streams > 0
             && let Some(&c1) = data.first_chunk::<3>()
