@@ -1562,17 +1562,17 @@ if os.path.isdir(rattle_root):
         if os.path.isfile(specs_file):
             with open(specs_file, "r", encoding="utf-8") as sfh:
                 rattle_antt_specs += sum(1 for ln in sfh if antt_spec_re.match(ln))
-    if rattle_antt_specs < 2400:
+    if rattle_antt_specs < 2850:
         errors.append(
-            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < PR #1053 baseline 2400"
+            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < PR #1065 baseline 2850"
         )
-    if rattle_total_kernels < 2200:
+    if rattle_total_kernels < 2680:
         errors.append(
-            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < PR #1053 baseline 2200"
+            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < PR #1065 baseline 2680"
         )
-    if citations_checked < 3700:
+    if citations_checked < 4350:
         errors.append(
-            f"rattle-citations-regression: citations_checked={citations_checked} < PR #1053 baseline 3700"
+            f"rattle-citations-regression: citations_checked={citations_checked} < PR #1065 baseline 4350"
         )
     stage2_script = os.path.join(rattle_root, "verify_stage2.py")
     if os.path.isfile(stage2_script):
@@ -1600,17 +1600,17 @@ if os.path.isdir(rattle_root):
             rattle_unique_kernels = int(stage2_match.group(1))
             rattle_mut_slice_kernels = int(stage2_match.group(2))
             rattle_dedup_exec_loc = int(stage2_match.group(3))
-            if rattle_unique_kernels < 1740:
+            if rattle_unique_kernels < 2150:
                 errors.append(
-                    f"rattle-unique-kernels-regression: unique_kernels={rattle_unique_kernels} < PR #1053 baseline 1740"
+                    f"rattle-unique-kernels-regression: unique_kernels={rattle_unique_kernels} < PR #1065 baseline 2150"
                 )
-            if rattle_mut_slice_kernels < 50:
+            if rattle_mut_slice_kernels < 200:
                 errors.append(
-                    f"rattle-mut-slice-regression: mut_slice={rattle_mut_slice_kernels} < PR #1053 baseline 50"
+                    f"rattle-mut-slice-regression: mut_slice={rattle_mut_slice_kernels} < PR #1065 baseline 200"
                 )
-            if rattle_dedup_exec_loc < 50500:
+            if rattle_dedup_exec_loc < 61000:
                 errors.append(
-                    f"rattle-dedup-exec-regression: dedup_exec={rattle_dedup_exec_loc} < PR #1053 baseline 50500"
+                    f"rattle-dedup-exec-regression: dedup_exec={rattle_dedup_exec_loc} < PR #1065 baseline 61000"
                 )
 
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
