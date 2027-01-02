@@ -481,9 +481,12 @@ fn body_reader_and_writer_hot_paths_and_direct_read_sync() {
     assert_eq!((r_rst.decoder().remaining(), r_rst.decoder().total_decoded(), r_rst.decoder().wire_read()), (Some(6), 4, 4));
 
     let mut r_eof = mk_scr(vec![Ok(b"wxyz".to_vec())]);
-    assert!(
-        matches!(r_eof.collect_bounded(64).unwrap_err(), LimitedError::Inner(ref e) if e.kind() == ErrorKind::InvalidData && e.get_ref().and_then(|s| s.downcast_ref::<marbhttp_body::BodyError>()) == Some(&marbhttp_body::BodyError::Incomplete))
-    );
+    assert!(matches!(
+        r_eof.collect_bounded(64).unwrap_err(),
+        LimitedError::Inner(ref e)
+            if e.kind() == ErrorKind::InvalidData
+                && e.get_ref().and_then(|s| s.downcast_ref::<marbhttp_body::BodyError>()) == Some(&marbhttp_body::BodyError::Incomplete)
+    ));
     assert_eq!((r_eof.decoder().remaining(), r_eof.decoder().total_decoded(), r_eof.decoder().wire_read(), r_eof.decoder().is_errored()), (Some(0), 4, 4, true));
 }
 
