@@ -2,6 +2,22 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use
+    dec_f10_body_io_refill_error_mapping_fsm_loop-given,
+    dec_f10_body_lib_decompression_budget_limits_fsm_loop-given,
+    dec_f10_brotli_dict_data_max_size_bytes_fsm_loop-given,
+    dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop-given,
+    dec_f10_compression_dict_match_dest_raw_id_fsm_loop-given,
+    dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop-given,
+    dec_f10_transcode_action_updates_pref_fsm_loop-given,
+    dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop-given,
+    dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop-given,
+    dec_f9_codec_flush_impl_history_reset_fsm_loop-given,
+    dec_f9_codec_from_header_outer_guarded_fsm_loop-given,
+    dec_f9_compression_dict_use_as_dict_match_fsm_loop-given,
+    dec_f9_transcode_accept_encoding_select_fsm_loop-given,
+    dec_f9_zstd_frame_header_window_parse_fsm_loop-given,
+    dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop-given,
+    dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop-given,
     rfc9842_dictionary_id_sfv_check_kernel-given, decomp_identity_layers_strip_kernel-given,
     transcode_preference_tiebreak_kernel-given, brotli_dict_window_clamp_kernel-given,
     zstd_block_type_histogram_kernel-given,
@@ -764,4 +780,100 @@ abbrev pub zstd_block_type_histogram_kernel {𝓁} : zstd_block_type_histogram_k
 zstd_block_type_histogram_kernel = record {
   zbth_loop = λ now. now.i ≤ length now.hdrs.now;
   zbth_loop-measure = λ now. length now.hdrs - now.i;
+}
+
+abbrev pub dec_f10_body_io_refill_error_mapping_fsm_loop {𝓁} : dec_f10_body_io_refill_error_mapping_fsm_loop-given {𝓁, _}
+dec_f10_body_io_refill_error_mapping_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_body_lib_decompression_budget_limits_fsm_loop {𝓁} : dec_f10_body_lib_decompression_budget_limits_fsm_loop-given {𝓁, _}
+dec_f10_body_lib_decompression_budget_limits_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_brotli_dict_data_max_size_bytes_fsm_loop {𝓁} : dec_f10_brotli_dict_data_max_size_bytes_fsm_loop-given {𝓁, _}
+dec_f10_brotli_dict_data_max_size_bytes_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop {𝓁} : dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop-given {𝓁, _}
+dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_compression_dict_match_dest_raw_id_fsm_loop {𝓁} : dec_f10_compression_dict_match_dest_raw_id_fsm_loop-given {𝓁, _}
+dec_f10_compression_dict_match_dest_raw_id_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop {𝓁} : dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop-given {𝓁, _}
+dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_transcode_action_updates_pref_fsm_loop {𝓁} : dec_f10_transcode_action_updates_pref_fsm_loop-given {𝓁, _}
+dec_f10_transcode_action_updates_pref_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop {𝓁} : dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop-given {𝓁, _}
+dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop {𝓁} : dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop-given {𝓁, _}
+dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_codec_flush_impl_history_reset_fsm_loop {𝓁} : dec_f9_codec_flush_impl_history_reset_fsm_loop-given {𝓁, _}
+dec_f9_codec_flush_impl_history_reset_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_codec_from_header_outer_guarded_fsm_loop {𝓁} : dec_f9_codec_from_header_outer_guarded_fsm_loop-given {𝓁, _}
+dec_f9_codec_from_header_outer_guarded_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_compression_dict_use_as_dict_match_fsm_loop {𝓁} : dec_f9_compression_dict_use_as_dict_match_fsm_loop-given {𝓁, _}
+dec_f9_compression_dict_use_as_dict_match_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_transcode_accept_encoding_select_fsm_loop {𝓁} : dec_f9_transcode_accept_encoding_select_fsm_loop-given {𝓁, _}
+dec_f9_transcode_accept_encoding_select_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_zstd_frame_header_window_parse_fsm_loop {𝓁} : dec_f9_zstd_frame_header_window_parse_fsm_loop-given {𝓁, _}
+dec_f9_zstd_frame_header_window_parse_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop {𝓁} : dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop-given {𝓁, _}
+dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop {𝓁} : dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop-given {𝓁, _}
+dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
