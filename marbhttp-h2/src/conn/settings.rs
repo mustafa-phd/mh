@@ -26,15 +26,8 @@ fn update_connect_protocol(flag: &mut bool, val: u32) -> Result<(), H2Error> {
     *flag |= val == 1;
     Ok(())
 }
-#[inline]
 fn update_immutable_bool_setting(slot: &mut Option<bool>, val: u32) -> Result<(), H2Error> {
-    ensure!(val <= 1, H2Error::ProtocolError);
-    let b = val == 1;
-    if let Some(prev) = *slot {
-        ensure!(prev == b, H2Error::ProtocolError);
-    } else {
-        *slot = Some(b);
-    }
+    ensure!(val <= 1 && *slot.get_or_insert(val == 1) == (val == 1), H2Error::ProtocolError);
     Ok(())
 }
 
@@ -54,7 +47,6 @@ pub(crate) struct RemoteSettingsState {
 }
 
 impl RemoteSettingsState {
-    #[inline]
     pub(crate) const fn default_initial() -> Self {
         Self {
             mcs: None,
@@ -70,7 +62,6 @@ impl RemoteSettingsState {
             hts_shrunk: false,
         }
     }
-    #[inline]
     pub(crate) fn apply_setting(&mut self, s: Setting, eff_enc_hts: usize, check_enable_push_client: bool) -> Result<(), H2Error> {
         match s.id {
             SettingId::HeaderTableSize => {
@@ -94,13 +85,9 @@ impl RemoteSettingsState {
         Ok(())
     }
 }
-#[inline]
 pub(crate) fn collect_local_settings(config: &super::H2Config, out: &mut [Setting; MAX_LOCAL_SETTINGS_COUNT]) -> usize {
     let mut n = 0usize;
-    let mut push = |id, value| {
-        out[n] = Setting { id, value };
-        n += 1;
-    };
+    let mut push = |id, value| (out[n], n) = (Setting { id, value }, n + 1);
     push(SettingId::HeaderTableSize, config.header_table_size.min(u32::MAX as usize) as u32);
     if config.role == H2Role::Client {
         push(SettingId::EnablePush, u32::from(config.enable_push));
@@ -113,13 +100,14 @@ pub(crate) fn collect_local_settings(config: &super::H2Config, out: &mut [Settin
     ] {
         push(id, v);
     }
-    for (cond, id) in [(config.enable_connect_protocol, SettingId::EnableConnectProtocol), (config.no_rfc7540_priorities, SettingId::NoRfc7540Priorities)] {
+    for (cond, id, v) in [
+        (config.enable_connect_protocol, SettingId::EnableConnectProtocol, 1),
+        (config.no_rfc7540_priorities, SettingId::NoRfc7540Priorities, 1),
+        (config.wt_max_sessions > 0, SettingId::WtMaxSessions, config.wt_max_sessions),
+    ] {
         if cond {
-            push(id, 1);
+            push(id, v);
         }
-    }
-    if config.wt_max_sessions > 0 {
-        push(SettingId::WtMaxSessions, config.wt_max_sessions);
     }
     n
 }
@@ -162,25 +150,17 @@ impl H2Connection {
         })?;
         (self.config.enable_connect_protocol, self.config.header_security.allow_extended_connect) = (enable_connect, enable_connect);
         self.set_opt_bool_flag(F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL, no_prio);
-        if let Some(v) = no_prio {
-            self.config.no_rfc7540_priorities = v;
-        }
-        if let Some(sz) = pending.header_table_size
-            && sz > self.hpack.protocol_max_table_size()
-        {
+        self.config.no_rfc7540_priorities = no_prio.unwrap_or(self.config.no_rfc7540_priorities);
+        if let Some(sz) = pending.header_table_size.filter(|&sz| sz > self.hpack.protocol_max_table_size()) {
             self.hpack.set_protocol_max_table_size(sz);
         }
         let (cur_mfs, cur_mcs, cur_mhls) = (self.active_max_frame_size(), self.active_max_concurrent_streams(), self.active_max_header_list_size());
         let c = self.cold_mut();
-        if let Some(v) = pending.max_frame_size {
-            c.active_max_frame_size = Some(cur_mfs.max(v));
-        }
-        if let Some(v) = pending.max_concurrent_streams {
-            c.active_max_concurrent_streams = Some(cur_mcs.max(v));
-        }
-        if let Some(v) = pending.max_header_list_size {
-            c.active_max_header_list_size = Some(cur_mhls.max(v.min(u32::MAX as usize) as u32));
-        }
+        (c.active_max_frame_size, c.active_max_concurrent_streams, c.active_max_header_list_size) = (
+            pending.max_frame_size.map(|v| cur_mfs.max(v)).or(c.active_max_frame_size),
+            pending.max_concurrent_streams.map(|v| cur_mcs.max(v)).or(c.active_max_concurrent_streams),
+            pending.max_header_list_size.map(|v| cur_mhls.max(v.min(u32::MAX as usize) as u32)).or(c.active_max_header_list_size),
+        );
         self.push_pending_local_settings(pending);
         Ok(written)
     }
@@ -212,8 +192,7 @@ impl H2Connection {
                 (SettingId::WtInitialMaxStreamsBidi, loc.initial_max_streams_bidi),
             ] {
                 if let Some(v) = val {
-                    local[n] = Setting { id, value: v };
-                    n += 1;
+                    (local[n], n) = (Setting { id, value: v }, n + 1);
                 }
             }
         }
@@ -235,13 +214,10 @@ impl H2Connection {
         if self.hpack.protocol_max_table_size() < DEFAULT_HEADER_TABLE_SIZE {
             self.hpack.raise_initial_max_table_size(DEFAULT_HEADER_TABLE_SIZE);
         }
-        let old_iws = self.active_initial_window_size();
+        let (old_iws, new_mcs, new_mhls) = (self.active_initial_window_size(), self.active_max_concurrent_streams().max(DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS), self.active_max_header_list_size().max(65_536));
         let new_iws = old_iws.max(DEFAULT_INITIAL_WINDOW_SIZE);
-        let (new_mcs, new_mhls) = (self.active_max_concurrent_streams().max(DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS), self.active_max_header_list_size().max(65_536));
-        {
-            let c = self.cold_mut();
-            (c.active_initial_window_size, c.active_max_concurrent_streams, c.active_max_header_list_size) = (Some(new_iws), Some(new_mcs), Some(new_mhls));
-        }
+        let c = self.cold_mut();
+        (c.active_initial_window_size, c.active_max_concurrent_streams, c.active_max_header_list_size) = (Some(new_iws), Some(new_mcs), Some(new_mhls));
         if new_iws > old_iws && !self.streams.is_empty() {
             self.apply_recv_window_delta((new_iws - old_iws) as i64);
         }
@@ -258,7 +234,6 @@ impl H2Connection {
         Ok(written)
     }
     /// Encodes this connection's local [`H2Config`](super::H2Config) parameters as `SETTINGS` (plus connection `WINDOW_UPDATE` if `initial_connection_window_size > 65_535`).
-    #[inline]
     pub fn send_local_settings(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_local_settings_with_extensions(&[], out)
     }
@@ -290,7 +265,6 @@ impl H2Connection {
         }
         Ok(())
     }
-    #[inline]
     pub(super) fn commit_remote_settings(&mut self, st: RemoteSettingsState) {
         (self.remote_initial_window_size, self.remote_max_frame_size) = (st.iws, st.mfs);
         self.set_flag(F_HAS_REM_MAX_CONCURRENT, st.mcs.is_some());

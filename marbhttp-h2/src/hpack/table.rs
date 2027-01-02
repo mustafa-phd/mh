@@ -85,6 +85,7 @@ impl DynamicTable {
         #[inline] const max_size(&self) -> usize => self.arena.capacity(), "Current maximum byte capacity.";
         #[inline] const len(&self) -> usize => self.arena.len(), "Number of entries currently stored.";
         #[inline] const is_empty(&self) -> bool => self.arena.is_empty(), "Returns `true` if the dynamic table contains no entries.";
+        get(&self, dyn_index: usize) -> Option<(&[u8], &[u8])> => self.arena.get_newest(dyn_index), "Looks up a 0-based dynamic entry (`0` is most recently inserted).";
     }
     /// Creates an empty dynamic table with `max_size` bytes.
     pub const fn new(max_size: usize) -> Self {
@@ -97,10 +98,6 @@ impl DynamicTable {
     /// Inserts `(name, value)` at the front of the dynamic table per RFC 7541 §4.4.
     pub fn insert(&mut self, name: &[u8], value: &[u8]) {
         self.arena.insert(name, value, 0, true);
-    }
-    /// Looks up a 0-based dynamic entry (`0` is most recently inserted).
-    pub fn get(&self, dyn_index: usize) -> Option<(&[u8], &[u8])> {
-        self.arena.get_newest(dyn_index)
     }
     #[inline(always)]
     pub(super) fn get_entry_padded(&self, dyn_index: usize) -> Option<(&[u8], usize, usize, usize, u8)> {
@@ -119,6 +116,7 @@ pub struct HeaderBlockScratch {
     pub(super) priority_val: Span,
     pub(super) priority_multi: bool,
     pub(super) fast_req_valid: bool,
+    pub(super) fast_hdr_len: u8,
     pub(super) slow_dirty: bool,
 }
 
@@ -134,7 +132,9 @@ impl HeaderBlockScratch {
     }
     /// Creates an empty scratch buffer backed purely by inline storage.
     pub const fn new() -> Self {
-        Self { block: FieldBlock::new(), block_stamp: 0, static_key: 0, fast_req: EMPTY_FAST_REQ, never_indexed_mask: 0, priority_val: SPAN_NONE, priority_multi: false, fast_req_valid: false, slow_dirty: false }
+        let block = FieldBlock::new();
+        let (block_stamp, static_key, never_indexed_mask, priority_multi, fast_req_valid, fast_hdr_len, slow_dirty) = (0, 0, 0, false, false, 0, false);
+        Self { block, block_stamp, static_key, fast_req: EMPTY_FAST_REQ, never_indexed_mask, priority_val: SPAN_NONE, priority_multi, fast_req_valid, fast_hdr_len, slow_dirty }
     }
     #[inline(always)]
     pub(super) fn record_priority_span(&mut self, sp: Span) {
@@ -196,15 +196,16 @@ impl HeaderBlockScratch {
         let prov = self.validation_provenance();
         map._populate_from_decoded_spans(self.buffer(), self.headers(), prov.valid_name & prov.valid_value, |idx| self.is_never_indexed(idx)).map_err(H2Error::from)
     }
+    fn build_header_map(&self, mut m: marbhttp_header_secure::HeaderMap) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
+        self.populate_header_map(&mut m).map(|()| m)
+    }
     /// Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`].
     pub fn to_header_map(&self) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
-        let mut m = marbhttp_header_secure::HeaderMap::new();
-        self.populate_header_map(&mut m).map(|()| m)
+        self.build_header_map(marbhttp_header_secure::HeaderMap::new())
     }
     /// Converts all non-pseudo regular headers in this scratch buffer into a new [`marbhttp_header_secure::HeaderMap`] seeded with `seed`.
     pub fn to_header_map_with_seed(&self, seed: u64) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
-        let mut m = marbhttp_header_secure::HeaderMap::with_seed(seed);
-        self.populate_header_map(&mut m).map(|()| m)
+        self.build_header_map(marbhttp_header_secure::HeaderMap::with_seed(seed))
     }
     /// Writes all RFC 9113 §8.2.3 `cookie` header values in this scratch buffer joined by `"; "` into `out`, returning `Ok(None)` if no `cookie` header is present.
     pub fn write_recombined_cookie(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<usize>, H2Error> {
@@ -227,11 +228,8 @@ impl HeaderBlockScratch {
         for (i, (_, value)) in self.iter().enumerate().filter(|(_, (n, _))| *n == b"cookie") {
             (count, cookie_ni) = (count + 1, cookie_ni | self.is_never_indexed(i));
             if count >= 2 {
-                if count == 2 {
-                    ensure!(max_headers.is_none_or(|m| self.len() <= m), H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
-                    ensure!(validator.is_none_or(|check| check(&combined)), H2Error::InvalidHeaderValue);
-                }
-                ensure!(validator.is_none_or(|check| check(value)), H2Error::InvalidHeaderValue);
+                ensure!(count > 2 || max_headers.is_none_or(|m| self.len() <= m), H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
+                ensure!(validator.is_none_or(|check| (count > 2 || check(&combined)) && check(value)), H2Error::InvalidHeaderValue);
                 combined.extend_from_slice(b"; ");
             }
             combined.extend_from_slice(value);
@@ -242,23 +240,19 @@ impl HeaderBlockScratch {
         if self.static_key != 0 {
             self.materialize_static();
         }
-        let (mut new_block, mut new_ni_mask, mut new_prio, mut new_prio_multi, mut out_idx, mut emitted) = (FieldBlock::new(), 0u64, SPAN_NONE, false, 0usize, false);
+        let (mut new_block, mut new_ni_mask, mut new_prio, mut new_prio_multi, mut emitted) = (FieldBlock::new(), 0u64, SPAN_NONE, false, false);
         for (i, (name, val)) in self.iter().enumerate() {
-            let (val, ni) = if name == b"cookie" {
-                if core::mem::replace(&mut emitted, true) {
-                    continue;
-                }
-                (combined.as_slice(), cookie_ni)
-            } else {
-                (val, self.is_never_indexed(i))
-            };
+            let is_cookie = name == b"cookie";
+            if is_cookie && core::mem::replace(&mut emitted, true) {
+                continue;
+            }
+            let ((val, ni), out_idx) = (if is_cookie { (combined.as_slice(), cookie_ni) } else { (val, self.is_never_indexed(i)) }, new_block.len());
             let (ns, vs) = (new_block.append_bytes(name), new_block.append_bytes(val));
             new_block.push_span_header(SpanHeader { name: ns, value: vs }, false, false, ni);
             new_ni_mask |= u64::from(ni && out_idx < BLOCK_HDR_MAX) << (out_idx & 63);
             if name == b"priority" {
                 (new_prio, new_prio_multi) = if new_prio.off == u32::MAX { (vs, new_prio_multi) } else { (new_prio, true) };
             }
-            out_idx += 1;
         }
         (self.block, self.block_stamp, self.static_key, self.never_indexed_mask, self.priority_val, self.priority_multi, self.fast_req_valid, self.slow_dirty) =
             (new_block, 0, 0, new_ni_mask, new_prio, new_prio_multi, false, true);
@@ -276,7 +270,7 @@ impl HeaderBlockScratch {
         if !self.fast_req_valid {
             return None;
         }
-        let (hdr_len, r) = (self.block.len(), &self.fast_req);
+        let (hdr_len, r) = (self.fast_hdr_len as usize, &self.fast_req);
         if (hdr_len > cfg.max_headers) | ((r.max_name_len as usize) > cfg.max_name) | ((r.max_val_bound as usize) > cfg.max_value) | ((r.path.len as usize) > cfg.max_target) | (r.cl_val > cfg.max_content_length) {
             return None;
         }
@@ -284,19 +278,9 @@ impl HeaderBlockScratch {
     }
     #[inline(always)]
     pub(crate) fn build_fast_request_head(&self, hdr_len: usize) -> BinaryRequestHead {
-        let r = self.fast_req;
-        BinaryRequestHead {
-            method: r.method,
-            scheme: Some(r.scheme),
-            authority: Some(r.authority),
-            path: Some(r.path),
-            protocol: None,
-            host: None,
-            priority: (self.priority_val.off != u32::MAX).then_some(self.priority_val),
-            content_length: r.has_cl.then_some(r.cl_val),
-            regular_start: r.regular_start as usize,
-            header_count: hdr_len,
-        }
+        let (r, priority, content_length) = (self.fast_req, (self.priority_val.off != u32::MAX).then_some(self.priority_val), self.fast_req.has_cl.then_some(self.fast_req.cl_val));
+        let (scheme, authority, path, regular_start) = (Some(r.scheme), Some(r.authority), Some(r.path), r.regular_start as usize);
+        BinaryRequestHead { method: r.method, scheme, authority, path, protocol: None, host: None, priority, content_length, regular_start, header_count: hdr_len }
     }
     #[inline]
     pub(crate) fn try_fast_request(&self, cfg: &SecureConfig) -> Option<BinaryRequestHead> {
@@ -306,16 +290,13 @@ impl HeaderBlockScratch {
     pub(crate) const fn has_priority(&self) -> bool {
         self.priority_val.off != u32::MAX || self.priority_multi
     }
-    #[inline]
     pub(crate) fn resolve_priority(&self) -> Option<crate::StreamPriority> {
         self.has_priority().then(|| {
             if !self.priority_multi {
                 return crate::StreamPriority::parse_or_default(self.priority_val.as_slice(self.buffer()));
             }
             let mut out = crate::outbound::OutboundPriority::EMPTY;
-            for (_, value) in self.iter().filter(|(n, _)| *n == b"priority") {
-                out.merge_field(value);
-            }
+            self.iter().filter(|(n, _)| *n == b"priority").for_each(|(_, v)| out.merge_field(v));
             out.apply(crate::StreamPriority::DEFAULT)
         })
     }
