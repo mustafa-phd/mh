@@ -408,6 +408,8 @@ fn tokio_h2_client_pool_altsvc_eviction_origin_edge_cases_and_dial_error() {
         }
         let n = pool.register_coalesced_origin_frame(id, &payload, |_, _| true).unwrap();
         assert_eq!(n, 3);
+        // Port 0 origins must never be registered for coalescing.
+        assert_eq!(pool.find_coalesced_mux(&PoolKey::new(b"https", b"bad.example", 0).with_sni(b"custom-sni.example")), None);
         // Candidate has explicit custom SNI != candidate host; request without matching SNI must not coalesce.
         assert_eq!(pool.find_coalesced_mux(&PoolKey::new(b"https", b"b.example", 8443)), None);
         assert_eq!(pool.find_coalesced_mux(&PoolKey::new(b"https", b"b.example", 8443).with_sni(b"custom-sni.example")), Some(id));
