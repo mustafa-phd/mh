@@ -41,13 +41,7 @@ pub(crate) const fn pack_fused_err(e: Error) -> u64 {
 }
 #[inline(always)]
 pub(crate) const fn unpack_fused_err(v: u64) -> Error {
-    if (v & 3) == 0 {
-        Error::Incomplete
-    } else if (v & 3) == 1 {
-        Error::Invalid
-    } else {
-        Error::TooManyHeaders
-    }
+    [Error::Incomplete, Error::Invalid, Error::TooManyHeaders, Error::TooManyHeaders][(v & 3) as usize]
 }
 #[inline(always)]
 pub(crate) const fn unpack_fused(v: u64) -> (usize, usize, bool, HeadMeta) {
@@ -133,13 +127,21 @@ pub(crate) fn trim_ows(b: &[u8], s: usize, e: usize) -> (usize, usize) {
 #[inline(always)]
 pub(crate) fn consume_eol(b: &[u8], eol: usize, cr: bool) -> Result<usize, Error> {
     if !cr {
-        Ok(eol + 1)
-    } else if b.get(eol + 1) == Some(&b'\n') {
-        Ok(eol + 2)
-    } else if eol + 1 >= b.len() {
-        Err(Error::Incomplete)
-    } else {
-        Err(Error::Invalid)
+        return Ok(eol + 1);
+    }
+    match b.get(eol + 1) {
+        Some(&b'\n') => Ok(eol + 2),
+        None => Err(Error::Incomplete),
+        Some(_) => Err(Error::Invalid),
+    }
+}
+#[inline(always)]
+pub(crate) fn check_header_block_end(buf: &[u8], pos: usize) -> Option<Result<(usize, bool), Error>> {
+    match buf[pos] {
+        b'\r' => Some(consume_eol(buf, pos, true).map(|n| (n, true))),
+        b'\n' => Some(Ok((pos + 1, false))),
+        b if b <= 32 => Some(Err(Error::Invalid)),
+        _ => None,
     }
 }
 
@@ -162,12 +164,10 @@ pub(crate) fn swar_name_scan(buf: &[u8], pos: usize) -> SwarNameScan {
 #[inline(always)]
 pub(crate) fn swar_name_scan_track_us(buf: &[u8], pos: usize) -> (SwarNameScan, bool) {
     let scan = swar_name_scan(buf, pos);
-    let end = if let SwarNameScan::Colon(c) = scan {
-        c
-    } else if matches!(scan, SwarNameScan::Eof) {
-        buf.len()
-    } else {
-        return (scan, false);
+    let end = match scan {
+        SwarNameScan::Colon(c) => c,
+        SwarNameScan::Eof => buf.len(),
+        SwarNameScan::Invalid => return (scan, false),
     };
     (scan, buf[pos..end].contains(&b'_'))
 }
@@ -176,44 +176,30 @@ pub(crate) fn parse_headers_with<const RESUME: bool, const TRACK_US: bool>(
     buf: &[u8], mut pos: usize, headers: &mut [MaybeUninit<Header>], cur: &mut ParseCursor, mut cnt: usize, sec_len_mask: u64,
 ) -> Result<(usize, usize, bool, usize), Error> {
     let (tot, hcap, mut all_crlf, mut flags, mut sec_mask, mut hp, mut hs, mut ha) = (buf.len(), headers.len(), true, 0u8, 0u64, 0u8, 0usize, 0usize);
-    let mut us_idx = usize::MAX;
-    let fused = sec_len_mask != 0;
+    let (mut us_idx, fused) = (usize::MAX, sec_len_mask != 0);
     if RESUME {
         ensure!(cnt <= hcap && pos <= tot && !(pos == 0 && cnt > 0) && cur.phase <= 2 && cur.flags <= 31, Error::Invalid);
         (flags, sec_mask) = (cur.flags, cur.sec_mask);
         if cur.offset as usize == pos {
             (hp, hs, ha) = (cur.phase, cur.scan as usize, cur.aux as usize);
-            ensure!(matches!(hp, 0) || (hp == 1 && hs >= pos && hs <= tot) || (hp == 2 && ha > pos && ha < tot && buf[ha] == b':' && hs > ha && hs <= tot), Error::Invalid);
+            ensure!(hp == 0 || (hp == 1 && hs >= pos && hs <= tot) || (hp == 2 && ha > pos && ha < tot && buf[ha] == b':' && hs > ha && hs <= tot), Error::Invalid);
         }
     }
-    macro_rules! inc {
-        ($o:expr, $p:expr, $s:expr, $a:expr) => {{
-            if RESUME {
-                *cur = ParseCursor { offset: $o as u32, count: cnt as u32, phase: $p, scan: $s as u32, aux: $a as u32, sec_mask, flags };
-            }
-            return Err(Error::Incomplete);
-        }};
-    }
+    let save_inc = |cur: &mut ParseCursor, o: usize, cnt: usize, p: u8, s: usize, a: usize, sm: u64, fl: u8| -> Error {
+        if RESUME {
+            *cur = ParseCursor { offset: o as u32, count: cnt as u32, phase: p, scan: s as u32, aux: a as u32, sec_mask: sm, flags: fl };
+        }
+        Error::Incomplete
+    };
     loop {
         if pos >= tot {
-            inc!(pos, hp, if hp != 0 { hs } else { 0 }, if hp != 0 { ha } else { 0 });
+            return Err(save_inc(cur, pos, cnt, hp, if hp != 0 { hs } else { 0 }, if hp != 0 { ha } else { 0 }, sec_mask, flags));
         }
-        match buf[pos] {
-            b'\r' => match consume_eol(buf, pos, true) {
-                Ok(n) => {
-                    pos = n;
-                    break;
-                }
-                Err(Error::Incomplete) => inc!(pos, 0, 0, 0),
-                Err(e) => return Err(e),
-            },
-            b'\n' => {
-                (all_crlf, pos) = (false, pos + 1);
-                flags |= u8::from(RESUME && fused) * crate::span::CUR_NON_CRLF;
-                break;
-            }
-            b if b <= 32 => return Err(Error::Invalid),
-            _ => {}
+        if let Some(end_res) = check_header_block_end(buf, pos) {
+            let (n, crlf) = end_res.map_err(|e| if e == Error::Incomplete { save_inc(cur, pos, cnt, 0, 0, 0, sec_mask, flags) } else { e })?;
+            (pos, all_crlf) = (n, all_crlf & crlf);
+            flags |= u8::from(RESUME && fused && !crlf) * crate::span::CUR_NON_CRLF;
+            break;
         }
         ensure!(cnt < hcap, Error::TooManyHeaders);
         let ns = pos;
@@ -233,25 +219,21 @@ pub(crate) fn parse_headers_with<const RESUME: bool, const TRACK_US: bool>(
                     }
                     (c, 0)
                 }
-                SwarNameScan::Eof => inc!(ns, 1, tot, 0),
+                SwarNameScan::Eof => return Err(save_inc(cur, ns, cnt, 1, tot, 0, sec_mask, flags)),
                 _ => return Err(Error::Invalid),
             }
         };
         hp = 0;
         let vsc = if RESUME { vf.max(cp + 1) } else { cp + 1 };
         if vsc >= tot {
-            inc!(ns, 2, tot, cp);
+            return Err(save_inc(cur, ns, cnt, 2, tot, cp, sec_mask, flags));
         }
         let (eol, cr) = match swar_value_scan_inner::<false>(buf, vsc) {
             SwarValueScan::Eol(e, c) => (e, c),
             SwarValueScan::Invalid => return Err(Error::Invalid),
-            SwarValueScan::Eof => inc!(ns, 2, tot, cp),
+            SwarValueScan::Eof => return Err(save_inc(cur, ns, cnt, 2, tot, cp, sec_mask, flags)),
         };
-        pos = match consume_eol(buf, eol, cr) {
-            Ok(n) => n,
-            Err(Error::Incomplete) => inc!(ns, 2, eol, cp),
-            Err(e) => return Err(e),
-        };
+        pos = consume_eol(buf, eol, cr).map_err(|e| if e == Error::Incomplete { save_inc(cur, ns, cnt, 2, eol, cp, sec_mask, flags) } else { e })?;
         all_crlf &= cr;
         if RESUME && fused {
             flags |= u8::from(!cr) * crate::span::CUR_NON_CRLF;
@@ -267,8 +249,7 @@ pub(crate) fn parse_headers_with<const RESUME: bool, const TRACK_US: bool>(
         cnt += 1;
     }
     if RESUME {
-        cur.flags = flags;
-        cur.sec_mask = sec_mask;
+        (cur.flags, cur.sec_mask) = (flags, sec_mask);
     }
     Ok((pos, cnt, all_crlf, us_idx.min(cnt)))
 }
@@ -356,11 +337,8 @@ pub(crate) fn swar_parse_headers_partial<const RELAXED: bool>(buf: &[u8], mut po
     let (tot, hcap) = (buf.len(), headers.len());
     let map_err = |e, p, c| if matches!(e, Error::Incomplete) { PartialHeaders::Incomplete(p, c) } else { PartialHeaders::Stop(p, c) };
     while pos < tot {
-        match buf[pos] {
-            b'\r' => return consume_eol(buf, pos, true).map_or_else(|e| map_err(e, pos, cnt), |n| PartialHeaders::Done(n, cnt)),
-            b'\n' => return PartialHeaders::Done(pos + 1, cnt),
-            b if b <= 32 => return PartialHeaders::Stop(pos, cnt),
-            _ => {}
+        if let Some(end_res) = check_header_block_end(buf, pos) {
+            return end_res.map_or_else(|e| map_err(e, pos, cnt), |(n, _)| PartialHeaders::Done(n, cnt));
         }
         if cnt >= hcap {
             return PartialHeaders::TooManyHeaders(pos, cnt);
