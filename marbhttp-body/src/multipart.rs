@@ -3285,15 +3285,9 @@ pub trait MultipartStreamEncoder {
         let mut total = 0usize;
         for slice in bufs {
             let s = slice.as_ref();
-            if s.is_empty() {
-                continue;
+            if !s.is_empty() {
+                total += write_body_direct(self, s, writer)?;
             }
-            let mut sink = crate::io::DirectWriteSink::new(writer);
-            let res = self.write_body(s, &mut sink);
-            if let Some(e) = sink.take_io_err() {
-                return Err(MultipartWriteError::Io(e));
-            }
-            total += res.map_err(MultipartWriteError::Multipart)?;
         }
         Ok(total)
     }
@@ -3306,13 +3300,17 @@ pub trait MultipartStreamEncoder {
         if value.is_empty() {
             return Ok(0);
         }
-        let mut sink = crate::io::DirectWriteSink::new(writer);
-        let res = self.write_body(value, &mut sink);
-        if let Some(e) = sink.take_io_err() {
-            return Err(MultipartWriteError::Io(e));
-        }
-        res.map_err(MultipartWriteError::Multipart)
+        write_body_direct(self, value, writer)
     }
+}
+#[cfg(feature = "std")]
+fn write_body_direct<E: MultipartStreamEncoder + ?Sized, W: std::io::Write>(enc: &mut E, data: &[u8], writer: &mut W) -> Result<usize, MultipartWriteError> {
+    let mut sink = crate::io::DirectWriteSink::new(writer);
+    let res = enc.write_body(data, &mut sink);
+    if let Some(e) = sink.take_io_err() {
+        return Err(MultipartWriteError::Io(e));
+    }
+    res.map_err(MultipartWriteError::Multipart)
 }
 #[doc(hidden)]
 #[macro_export]
@@ -3379,26 +3377,21 @@ macro_rules! impl_multipart_stream_encoder {
 }
 #[cfg(feature = "std")]
 impl<P: MultipartEncodePolicy> MultipartEncoder<P> {
-    fn write_body_vectored_inner<W: std::io::Write>(&mut self, bufs: &[std::io::IoSlice<'_>], writer: &mut W) -> Result<usize, MultipartWriteError> {
+    fn write_part_body_checked<W: std::io::Write>(&mut self, body_len: u64, writer: &mut W, write_fn: impl FnOnce(&mut W) -> std::io::Result<()>) -> Result<usize, MultipartWriteError> {
         self.check_can_start_part()?;
         bail_if!(self.parts_started == 0, MultipartWriteError::Multipart(ME::MalformedDelimiter));
-        let total: u64 = bufs.iter().fold(0u64, |acc, s| acc.saturating_add(s.len() as u64));
-        let body_budget = self.policy.check_body(total)?;
-        if total > 0 {
-            crate::io::write_all_io_slices(writer, bufs)?;
-            self.wire_written += total;
-        }
+        let body_budget = self.policy.check_body(body_len)?;
+        write_fn(writer)?;
+        self.wire_written += body_len;
         self.policy.commit_body(body_budget);
-        Ok(total as usize)
+        Ok(body_len as usize)
+    }
+    fn write_body_vectored_inner<W: std::io::Write>(&mut self, bufs: &[std::io::IoSlice<'_>], writer: &mut W) -> Result<usize, MultipartWriteError> {
+        let total: u64 = bufs.iter().fold(0u64, |acc, s| acc.saturating_add(s.len() as u64));
+        self.write_part_body_checked(total, writer, |w| if total > 0 { crate::io::write_all_io_slices(w, bufs) } else { Ok(()) })
     }
     fn write_body_with_prefix_vectored_inner<W: std::io::Write>(&mut self, prefix: &[u8], value: &[u8], writer: &mut W) -> Result<usize, MultipartWriteError> {
-        self.check_can_start_part()?;
-        bail_if!(self.parts_started == 0, MultipartWriteError::Multipart(ME::MalformedDelimiter));
-        let body_budget = self.policy.check_body(value.len() as u64)?;
-        crate::io::write_all_io_slices(writer, &[std::io::IoSlice::new(prefix), std::io::IoSlice::new(value)])?;
-        self.wire_written += value.len() as u64;
-        self.policy.commit_body(body_budget);
-        Ok(value.len())
+        self.write_part_body_checked(value.len() as u64, writer, |w| crate::io::write_all_io_slices(w, &[std::io::IoSlice::new(prefix), std::io::IoSlice::new(value)]))
     }
 }
 impl_multipart_stream_encoder!(impl<P: MultipartEncodePolicy> for MultipartEncoder<P> => |s| s; vectored = write_body_vectored_inner, write_body_with_prefix_vectored_inner);

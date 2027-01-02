@@ -495,16 +495,19 @@ impl<P: NdjsonEncodePolicy> NdjsonEncoder<P> {
     fn validate_outbound_checked(&self, record: &[u8], cfg: &NdjsonConfig) -> Result<(bool, usize), NE> {
         Self::validate_outbound_checked_at(record, cfg, self.records_written, self.wire_written)
     }
-    #[doc = "Atomically writes one framed record into `out`, enforcing any configured policy limits and rejecting embedded CR, LF, or (for JSON-seq) RS (`0x1E`) bytes."]
-    pub fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE> {
+    fn validate_outbound(&self, record: &[u8]) -> Result<(bool, usize), NE> {
         match self.policy.limits() {
-            Some(cfg) => self.write_record_checked(record, &cfg, out),
+            Some(cfg) => self.validate_outbound_checked(record, &cfg),
             None => {
                 let is_seq = matches!(self.policy.format(), NdjsonFormat::JsonSeq);
-                let total = Self::validate_outbound_unchecked(record, is_seq)?;
-                self.write_record_raw(record, is_seq, total, out)
+                Ok((is_seq, Self::validate_outbound_unchecked(record, is_seq)?))
             }
         }
+    }
+    #[doc = "Atomically writes one framed record into `out`, enforcing any configured policy limits and rejecting embedded CR, LF, or (for JSON-seq) RS (`0x1E`) bytes."]
+    pub fn write_record<S: ByteSink + ?Sized>(&mut self, record: &[u8], out: &mut S) -> Result<usize, NE> {
+        let (is_seq, total) = self.validate_outbound(record)?;
+        self.write_record_raw(record, is_seq, total, out)
     }
     #[doc = "Atomically writes one framed record into `out` while enforcing `cfg`'s DoS limits (`max_record_bytes`, `max_records`, `max_stream_bytes`) and optional UTF-8 validation in a single pass."]
     pub fn write_record_checked<S: ByteSink + ?Sized>(&mut self, record: &[u8], cfg: &NdjsonConfig, out: &mut S) -> Result<usize, NE> {
@@ -527,13 +530,7 @@ impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
     }
     #[cfg(feature = "std")]
     fn write_record_vectored<W: std::io::Write>(&mut self, record: &[u8], writer: &mut W, _scratch: &mut std::vec::Vec<u8>) -> Result<usize, NdjsonWriteError> {
-        let (is_seq, total) = match self.policy.limits() {
-            Some(cfg) => self.validate_outbound_checked(record, &cfg)?,
-            None => {
-                let is_seq = matches!(self.policy.format(), NdjsonFormat::JsonSeq);
-                (is_seq, Self::validate_outbound_unchecked(record, is_seq)?)
-            }
-        };
+        let (is_seq, total) = self.validate_outbound(record)?;
         if is_seq {
             let rs = [RS];
             let iov = [std::io::IoSlice::new(&rs), std::io::IoSlice::new(record), std::io::IoSlice::new(b"\n")];
@@ -553,9 +550,9 @@ impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
         let slices_per_rec = if is_seq { 3usize } else { 2usize };
         let (mut total_written, mut idx) = (0usize, 0usize);
         while idx < records.len() {
-            let mut iov = [std::io::IoSlice::new(&[]); 32];
-            let (mut cnt, mut batch_recs, mut batch_bytes, mut batch_err) = (0usize, 0usize, 0usize, None);
-            while idx < records.len() && cnt + slices_per_rec <= iov.len() {
+            let mut batch = crate::sse::IoSliceBatch::<32>::new();
+            let (mut batch_recs, mut batch_bytes, mut batch_err) = (0usize, 0usize, None);
+            while idx < records.len() && batch.cnt + slices_per_rec <= 32 {
                 let rec = records[idx];
                 let res = match limits {
                     Some(cfg) => Self::validate_outbound_checked_at(rec, &cfg, self.records_written + batch_recs, self.wire_written.saturating_add(batch_bytes as u64)).map(|(_, n)| n),
@@ -564,14 +561,9 @@ impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
                 match res {
                     Ok(n) => {
                         if is_seq {
-                            iov[cnt] = std::io::IoSlice::new(&RS_BYTE);
-                            iov[cnt + 1] = std::io::IoSlice::new(rec);
-                            iov[cnt + 2] = std::io::IoSlice::new(b"\n");
-                            cnt += 3;
+                            batch.push_unchecked_triple(&RS_BYTE, rec, b"\n");
                         } else {
-                            iov[cnt] = std::io::IoSlice::new(rec);
-                            iov[cnt + 1] = std::io::IoSlice::new(b"\n");
-                            cnt += 2;
+                            batch.push_unchecked_pair(rec, b"\n");
                         }
                         batch_recs += 1;
                         batch_bytes += n;
@@ -583,8 +575,8 @@ impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
                     }
                 }
             }
-            if cnt > 0 {
-                crate::io::write_all_io_slices(writer, &iov[..cnt])?;
+            if batch.cnt > 0 {
+                batch.flush(writer)?;
                 self.records_written += batch_recs;
                 self.wire_written = self.wire_written.saturating_add(batch_bytes as u64);
                 total_written += batch_bytes;

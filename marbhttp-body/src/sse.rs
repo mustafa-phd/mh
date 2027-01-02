@@ -612,12 +612,15 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         }
         Ok(n)
     }
-    fn write_checked_field<S: ByteSink + ?Sized>(&mut self, prefix: &'static [u8], value: &[u8], out: &mut S) -> Result<usize, SE> {
+    fn with_checked_field<E: From<SE>>(&mut self, prefix: &'static [u8], value: &[u8], write_fn: impl FnOnce(&mut Self) -> Result<usize, E>) -> Result<usize, E> {
         let line_len = prefix.len().saturating_add(value.len());
         self.check_field_budget(line_len)?;
-        let n = self.write_single(prefix, value, out)?;
+        let n = write_fn(self)?;
         self.commit_field_budget(line_len);
         Ok(n)
+    }
+    fn write_checked_field<S: ByteSink + ?Sized>(&mut self, prefix: &'static [u8], value: &[u8], out: &mut S) -> Result<usize, SE> {
+        self.with_checked_field(prefix, value, |s| s.write_single(prefix, value, out))
     }
     #[doc = "Writes an `event: <type>\\n` line, rejecting CR, LF, and NUL injection."]
     pub fn event<S: ByteSink + ?Sized>(&mut self, event_type: &[u8], out: &mut S) -> Result<usize, SE> {
@@ -627,13 +630,17 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
     pub fn id<S: ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, SE> {
         self.write_checked_field(b"id: ", id, out)
     }
+    #[inline(always)]
+    fn format_retry_line(millis: u64, digits: usize, dst: &mut [u8]) {
+        dst[..7].copy_from_slice(b"retry: ");
+        let _ = marbhttp_header_secure::_swar::write_u64_slice(millis, &mut dst[7..7 + digits]);
+        dst[7 + digits] = b'\n';
+    }
     fn retry_with_len<S: ByteSink + ?Sized>(&mut self, millis: u64, n: usize, out: &mut S) -> Result<usize, SE> {
         if !out.claim_is_zero_fill()
             && let Some(dst) = out.try_claim_slice(8 + n)
         {
-            dst[..7].copy_from_slice(b"retry: ");
-            let _ = marbhttp_header_secure::_swar::write_u64_slice(millis, &mut dst[7..7 + n]);
-            dst[7 + n] = b'\n';
+            Self::format_retry_line(millis, n, dst);
             return Ok(self.record(8 + n));
         }
         write_retry_line(millis, n, out)?;
@@ -662,6 +669,19 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             *cb = nc;
         }
     }
+    fn check_keep_alive(&self) -> Result<(), SE> {
+        if let Some(c) = self.policy.limits() {
+            bail_if!(1 > c.max_line_bytes, SE::LineTooLong);
+            self.check_stream_limit(2)?;
+        }
+        Ok(())
+    }
+    fn commit_end_event(&mut self) -> usize {
+        if let Some((ef, eb, cb)) = self.policy.counters_mut() {
+            (*ef, *eb, *cb) = (0, 0, 0);
+        }
+        self.record(1)
+    }
     #[doc = "Writes a `: <text>\\n` comment line, rejecting CR, LF, and NUL injection."]
     pub fn comment<S: ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, SE> {
         if text.is_empty() {
@@ -674,10 +694,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
     }
     #[doc = "Writes a keep-alive ping comment (`:\\n`)."]
     pub fn keep_alive<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> {
-        if let Some(c) = self.policy.limits() {
-            bail_if!(1 > c.max_line_bytes, SE::LineTooLong);
-            self.check_stream_limit(2)?;
-        }
+        self.check_keep_alive()?;
         out.try_extend_from_slice(b":\n")?;
         Ok(self.record(2))
     }
@@ -685,10 +702,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
     pub fn end_event<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, SE> {
         self.check_stream_limit(1)?;
         out.try_push(b'\n')?;
-        if let Some((ef, eb, cb)) = self.policy.counters_mut() {
-            (*ef, *eb, *cb) = (0, 0, 0);
-        }
-        Ok(self.record(1))
+        Ok(self.commit_end_event())
     }
     #[doc = "Atomically encodes a complete structured [`SseEvent`] (optional comment, event, id, retry, multi-line data, and terminating blank line) into `out`."]
     pub fn encode_event<S: ByteSink + ?Sized>(&mut self, ev: &SseEvent<'_>, out: &mut S) -> Result<usize, SE> {
@@ -769,30 +783,24 @@ pub trait SseStreamEncoder {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_sse_stream_encoder {
+    (@core |$s:ident| $target:expr) => {
+        fn data<S: $crate::ByteSink + ?Sized>(&mut self, payload: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.data(payload, out) }
+        fn event<S: $crate::ByteSink + ?Sized>(&mut self, name: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.event(name, out) }
+        fn id<S: $crate::ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.id(id, out) }
+        fn retry<S: $crate::ByteSink + ?Sized>(&mut self, ms: u64, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.retry(ms, out) }
+        fn comment<S: $crate::ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.comment(text, out) }
+        fn keep_alive<S: $crate::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.keep_alive(out) }
+        fn end_event<S: $crate::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.end_event(out) }
+        fn encode_event<S: $crate::ByteSink + ?Sized>(&mut self, event: &$crate::sse::SseEvent<'_>, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.encode_event(event, out) }
+        fn wire_written(&self) -> u64 { let $s = self; $target.wire_written() }
+        fn reset(&mut self) { let $s = self; $target.reset() }
+    };
     (inherent $ty:ident) => {
-        fn data<S: $crate::ByteSink + ?Sized>(&mut self, payload: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { $ty::data(self, payload, out) }
-        fn event<S: $crate::ByteSink + ?Sized>(&mut self, name: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { $ty::event(self, name, out) }
-        fn id<S: $crate::ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { $ty::id(self, id, out) }
-        fn retry<S: $crate::ByteSink + ?Sized>(&mut self, ms: u64, out: &mut S) -> Result<usize, $crate::sse::SseError> { $ty::retry(self, ms, out) }
-        fn comment<S: $crate::ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { $ty::comment(self, text, out) }
-        fn keep_alive<S: $crate::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, $crate::sse::SseError> { $ty::keep_alive(self, out) }
-        fn end_event<S: $crate::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, $crate::sse::SseError> { $ty::end_event(self, out) }
-        fn encode_event<S: $crate::ByteSink + ?Sized>(&mut self, event: &$crate::sse::SseEvent<'_>, out: &mut S) -> Result<usize, $crate::sse::SseError> { $ty::encode_event(self, event, out) }
-        fn wire_written(&self) -> u64 { $ty::wire_written(self) }
-        fn reset(&mut self) { $ty::reset(self) }
+        $crate::impl_sse_stream_encoder!(@core |s| s);
     };
     (impl $(<$($g:ident $(: $b:path)?),*>)? for $ty:ty => |$s:ident| $target:expr) => {
         impl $(<$($g $(: $b)?),*>)? $crate::sse::SseStreamEncoder for $ty {
-            fn data<S: $crate::ByteSink + ?Sized>(&mut self, payload: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.data(payload, out) }
-            fn event<S: $crate::ByteSink + ?Sized>(&mut self, name: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.event(name, out) }
-            fn id<S: $crate::ByteSink + ?Sized>(&mut self, id: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.id(id, out) }
-            fn retry<S: $crate::ByteSink + ?Sized>(&mut self, ms: u64, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.retry(ms, out) }
-            fn comment<S: $crate::ByteSink + ?Sized>(&mut self, text: &[u8], out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.comment(text, out) }
-            fn keep_alive<S: $crate::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.keep_alive(out) }
-            fn end_event<S: $crate::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.end_event(out) }
-            fn encode_event<S: $crate::ByteSink + ?Sized>(&mut self, event: &$crate::sse::SseEvent<'_>, out: &mut S) -> Result<usize, $crate::sse::SseError> { let $s = self; $target.encode_event(event, out) }
-            fn wire_written(&self) -> u64 { let $s = self; $target.wire_written() }
-            fn reset(&mut self) { let $s = self; $target.reset() }
+            $crate::impl_sse_stream_encoder!(@core |$s| $target);
             #[cfg(feature = "std")]
             fn write_data_vectored<W: std::io::Write>(&mut self, data: &[u8], writer: &mut W, scratch: &mut std::vec::Vec<u8>) -> Result<usize, $crate::sse::SseWriteError> {
                 let $s = self;
@@ -837,23 +845,23 @@ macro_rules! impl_sse_stream_encoder {
     };
 }
 #[cfg(feature = "std")]
-struct IoSliceBatch<'a, const N: usize> {
+pub(crate) struct IoSliceBatch<'a, const N: usize> {
     iov: [std::io::IoSlice<'a>; N],
-    cnt: usize,
+    pub(crate) cnt: usize,
 }
 #[cfg(feature = "std")]
 impl<'a, const N: usize> IoSliceBatch<'a, N> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { iov: [std::io::IoSlice::new(&[]); N], cnt: 0 }
     }
-    fn flush<W: std::io::Write>(&mut self, writer: &mut W) -> Result<(), SseWriteError> {
+    pub(crate) fn flush<W: std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
         if self.cnt > 0 {
             crate::io::write_all_io_slices(writer, &self.iov[..self.cnt])?;
             self.cnt = 0;
         }
         Ok(())
     }
-    fn push_one<W: std::io::Write>(&mut self, s: &'a [u8], writer: &mut W) -> Result<(), SseWriteError> {
+    pub(crate) fn push_one<W: std::io::Write>(&mut self, s: &'a [u8], writer: &mut W) -> std::io::Result<()> {
         if self.cnt == N {
             self.flush(writer)?;
         }
@@ -861,7 +869,7 @@ impl<'a, const N: usize> IoSliceBatch<'a, N> {
         self.cnt += 1;
         Ok(())
     }
-    fn push_pair<W: std::io::Write>(&mut self, a: &'a [u8], b: &'a [u8], writer: &mut W) -> Result<(), SseWriteError> {
+    pub(crate) fn push_pair<W: std::io::Write>(&mut self, a: &'a [u8], b: &'a [u8], writer: &mut W) -> std::io::Result<()> {
         if self.cnt + 2 > N {
             self.flush(writer)?;
         }
@@ -869,13 +877,21 @@ impl<'a, const N: usize> IoSliceBatch<'a, N> {
         self.cnt += 2;
         Ok(())
     }
-    fn push_triple<W: std::io::Write>(&mut self, a: &'a [u8], b: &'a [u8], c: &'a [u8], writer: &mut W) -> Result<(), SseWriteError> {
+    pub(crate) fn push_triple<W: std::io::Write>(&mut self, a: &'a [u8], b: &'a [u8], c: &'a [u8], writer: &mut W) -> std::io::Result<()> {
         if self.cnt + 3 > N {
             self.flush(writer)?;
         }
         (self.iov[self.cnt], self.iov[self.cnt + 1], self.iov[self.cnt + 2]) = (std::io::IoSlice::new(a), std::io::IoSlice::new(b), std::io::IoSlice::new(c));
         self.cnt += 3;
         Ok(())
+    }
+    pub(crate) fn push_unchecked_pair(&mut self, a: &'a [u8], b: &'a [u8]) {
+        (self.iov[self.cnt], self.iov[self.cnt + 1]) = (std::io::IoSlice::new(a), std::io::IoSlice::new(b));
+        self.cnt += 2;
+    }
+    pub(crate) fn push_unchecked_triple(&mut self, a: &'a [u8], b: &'a [u8], c: &'a [u8]) {
+        (self.iov[self.cnt], self.iov[self.cnt + 1], self.iov[self.cnt + 2]) = (std::io::IoSlice::new(a), std::io::IoSlice::new(b), std::io::IoSlice::new(c));
+        self.cnt += 3;
     }
 }
 #[cfg(feature = "std")]
@@ -887,39 +903,27 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         Ok(self.record(total))
     }
     fn write_checked_field_vectored<W: std::io::Write>(&mut self, prefix: &'static [u8], value: &[u8], writer: &mut W) -> Result<usize, SseWriteError> {
-        let line_len = prefix.len().saturating_add(value.len());
-        self.check_field_budget(line_len)?;
-        let n = self.write_single_vectored(prefix, value, writer)?;
-        self.commit_field_budget(line_len);
-        Ok(n)
+        self.with_checked_field(prefix, value, |s| s.write_single_vectored(prefix, value, writer))
     }
     fn write_retry_vectored_impl<W: std::io::Write>(&mut self, millis: u64, writer: &mut W) -> Result<usize, SseWriteError> {
         let digits = u64_dec_len(millis) as usize;
         let line_len = 7 + digits;
         self.check_field_budget(line_len)?;
         let mut buf = [0u8; 32];
-        buf[..7].copy_from_slice(b"retry: ");
-        let _ = marbhttp_header_secure::_swar::write_u64_slice(millis, &mut buf[7..7 + digits]);
-        buf[7 + digits] = b'\n';
+        Self::format_retry_line(millis, digits, &mut buf);
         writer.write_all(&buf[..8 + digits])?;
         self.commit_field_budget(line_len);
         Ok(self.record(8 + digits))
     }
     fn write_keep_alive_vectored_impl<W: std::io::Write>(&mut self, writer: &mut W) -> Result<usize, SseWriteError> {
-        if let Some(c) = self.policy.limits() {
-            bail_if!(1 > c.max_line_bytes, SseWriteError::Sse(SE::LineTooLong));
-            self.check_stream_limit(2)?;
-        }
+        self.check_keep_alive()?;
         writer.write_all(b":\n")?;
         Ok(self.record(2))
     }
     fn write_end_event_vectored_impl<W: std::io::Write>(&mut self, writer: &mut W) -> Result<usize, SseWriteError> {
         self.check_stream_limit(1)?;
         writer.write_all(b"\n")?;
-        if let Some((ef, eb, cb)) = self.policy.counters_mut() {
-            (*ef, *eb, *cb) = (0, 0, 0);
-        }
-        Ok(self.record(1))
+        Ok(self.commit_end_event())
     }
     fn push_event_headers_coalesced<'a, W: std::io::Write, const N: usize>(batch: &mut IoSliceBatch<'a, N>, ev: &SseEvent<'a>, retry_slice: &'a [u8], writer: &mut W) -> Result<bool, SseWriteError> {
         let mut need_nl = false;
