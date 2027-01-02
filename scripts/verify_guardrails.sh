@@ -918,12 +918,13 @@ def rust_file_has_symbol(rs_path, sym_leaf):
                 return True
     return False
 
-# Temporary symbol-rename aliases for symbols compacted in PR #1039 pending
-# Wave 124-F11 citation cleanup in verification/rattle/header_contracts/src/lib.rt.
+# Temporary symbol-rename aliases for symbols compacted in PR #1039 / PR #1045 pending
+# citation cleanup in verification/rattle/.
 # Both old and new names resolve cleanly against the real replacement symbol.
 migrated_symbol_aliases = {
     ("marbhttp-header-secure/src/known_header.rs", "KNOWN_PACKED_LEN"): "KNOWN_NAME_OFFSETS",
     ("marbhttp-header-secure/src/known_header.rs", "KNOWN_NAME_SPANS"): "KNOWN_NAME_OFFSETS",
+    ("marbhttp-body/src/zstd.rs", "parse_fse_table_with_raw"): "parse_fse_table_into",
 }
 
 if os.path.isdir("verification"):

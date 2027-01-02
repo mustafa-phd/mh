@@ -25,7 +25,7 @@ from pathlib import Path
 
 import psutil
 
-from bench import LINUX, LOAD_CPUS, SERVER_CPUS, cpu_seconds, footprint_mb, oha_supports_latency_correction, pinned, proof_marker_paths, resolve_mh_bin, resolve_variant_env, tree
+from bench import LINUX, LOAD_CPUS, SERVER_CPUS, PeakMemorySampler, cpu_seconds, footprint_mb, memory, oha_supports_latency_correction, pinned, proof_marker_paths, resolve_mh_bin, resolve_variant_env, tree
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = ROOT.parent.parent
@@ -131,21 +131,16 @@ def run(variant, path_body, duration, rate):
             trace.flush()
             mark = os.path.getsize(trace.name)
         c0 = cpu_seconds(proc)
-        res = oha(path_body, duration, rate)
+        with PeakMemorySampler(proc) as sampler:
+            res = oha(path_body, duration, rate)
         res["cpu_s_per_1k"] = round((cpu_seconds(proc) - c0) / max(res["requests"], 1) * 1000, 4)
-        procs = tree(proc)
-        rss_bytes = 0
-        pss_vals = []
-        for child in procs:
-            try:
-                rss_bytes += child.memory_info().rss
-            except psutil.NoSuchProcess:
-                pass
-            fp = footprint_mb(child.pid)
-            if fp is not None:
-                pss_vals.append(fp)
-        res["rss_mb_after"] = round(rss_bytes / 2**20, 2)
-        res["pss_mb_after"] = round(sum(pss_vals), 2) if (LINUX and pss_vals) else None
+        peak_mem = sampler.peak()
+        res["peak_rss_mb"] = peak_mem["rss_mb"]
+        res["peak_pss_mb"] = peak_mem["pss_mb"]
+        res["peak_footprint_mb"] = peak_mem["footprint_mb"]
+        after_mem = memory(proc)
+        res["rss_mb_after"] = after_mem["rss_mb"]
+        res["pss_mb_after"] = after_mem["pss_mb"]
         if trace:
             trace.flush()
             with open(trace.name) as f:

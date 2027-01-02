@@ -427,11 +427,39 @@ where
     (results, failed)
 }
 
-fn exit_code_for_failures(failed: &[&'static str]) -> ExitCode {
+fn external_run_plan(stack_name: &str, protocol: BenchProtocol) -> Vec<(String, bool)> {
+    match protocol {
+        BenchProtocol::H1 => vec![(stack_name.to_string(), false)],
+        BenchProtocol::H2c => vec![(stack_name.to_string(), true)],
+        BenchProtocol::All => vec![(stack_name.to_string(), false), (format!("{stack_name}-h2c"), true)],
+    }
+}
+
+fn collect_external_runs<F>(stack_name: &str, protocol: BenchProtocol, mut run_proto: F) -> (Vec<BenchResult>, Vec<String>)
+where
+    F: FnMut(String, bool) -> Result<BenchResult, String>,
+{
+    let plan = external_run_plan(stack_name, protocol);
+    let mut results = Vec::with_capacity(plan.len());
+    let mut failed = Vec::new();
+    for (label, use_h2c) in plan {
+        match run_proto(label.clone(), use_h2c) {
+            Ok(r) => results.push(r),
+            Err(e) => {
+                eprintln!("external server benchmark ({label}) failed: {e}");
+                failed.push(label);
+            }
+        }
+    }
+    (results, failed)
+}
+
+fn exit_code_for_failures<S: AsRef<str>>(failed: &[S]) -> ExitCode {
     if failed.is_empty() {
         ExitCode::SUCCESS
     } else {
-        eprintln!("e2e_servers failed stacks: {}", failed.join(", "));
+        let joined: Vec<&str> = failed.iter().map(AsRef::as_ref).collect();
+        eprintln!("e2e_servers failed stacks: {}", joined.join(", "));
         ExitCode::FAILURE
     }
 }
@@ -606,16 +634,12 @@ fn main() -> ExitCode {
     };
 
     let (results, failed) = if let Some(addr) = cli.bench_addr {
-        match bench_external_addr(cli.stack_name, addr, cli.server_pid, "external", base_opts) {
-            Ok(r) => (vec![r], Vec::new()),
-            Err(e) => {
-                eprintln!("external server benchmark failed: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
+        collect_external_runs(&cli.stack_name, cli.protocol, |label, use_h2c| {
+            bench_external_addr(label, addr, cli.server_pid, "external", DriveOpts { use_h2c, ..base_opts })
+        })
     } else {
         let stacks = enabled_stacks();
-        match cli.protocol {
+        let (res, f) = match cli.protocol {
             BenchProtocol::H1 => collect_stack_runs(stacks, |stack| bench_isolated_stack(stack, DriveOpts { use_h2c: false, ..base_opts })),
             BenchProtocol::H2c => collect_stack_runs(stacks, |stack| bench_isolated_stack(stack, DriveOpts { use_h2c: true, ..base_opts })),
             BenchProtocol::All => {
@@ -625,7 +649,8 @@ fn main() -> ExitCode {
                 f1.extend(f2);
                 (r1, f1)
             }
-        }
+        };
+        (res, f.into_iter().map(str::to_string).collect())
     };
 
     if !results.is_empty() {
@@ -740,6 +765,43 @@ mod tests {
         assert_eq!(ok_names, vec!["std-tcp-baseline", "xitca-web", "pingora-proxy"]);
         assert_eq!(failed, vec!["axum", "pingora"]);
         assert_eq!(exit_code_for_failures(&failed), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn external_protocol_selection_preserves_h2c_in_all_mode() {
+        assert_eq!(external_run_plan("ext", BenchProtocol::H1), vec![("ext".to_string(), false)]);
+        assert_eq!(external_run_plan("ext", BenchProtocol::H2c), vec![("ext".to_string(), true)]);
+        assert_eq!(
+            external_run_plan("ext", BenchProtocol::All),
+            vec![("ext".to_string(), false), ("ext-h2c".to_string(), true)]
+        );
+
+        let mut seen = Vec::new();
+        let (results, failed) = collect_external_runs("uwebsockets", BenchProtocol::All, |label, use_h2c| {
+            seen.push((label.clone(), use_h2c));
+            let mut r = sample_result("external");
+            r.stack = label;
+            r.protocol = if use_h2c { "http/2" } else { "http/1.1" };
+            Ok(r)
+        });
+        assert_eq!(seen, vec![("uwebsockets".to_string(), false), ("uwebsockets-h2c".to_string(), true)]);
+        assert!(failed.is_empty());
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].protocol, "http/1.1");
+        assert_eq!(results[1].protocol, "http/2");
+
+        let (partial, part_failed) = collect_external_runs("ext", BenchProtocol::All, |label, use_h2c| {
+            if use_h2c {
+                Err("h2c unsupported".to_string())
+            } else {
+                let mut r = sample_result("external");
+                r.stack = label;
+                Ok(r)
+            }
+        });
+        assert_eq!(partial.len(), 1);
+        assert_eq!(part_failed, vec!["ext-h2c".to_string()]);
+        assert_eq!(exit_code_for_failures(&part_failed), ExitCode::FAILURE);
     }
 
     #[test]
