@@ -1593,24 +1593,11 @@ impl BrotliDecInner {
             dst.fill(sym as u8);
             return (dst.len(), None);
         }
-        if let Some((fast, fast_mask)) = trees_l.fast_slice_if_no_sub(0) {
-            let mut n = Self::decode_fast_literals::<false, false>(br, fast, fast_mask, dst).unwrap_or(0);
-            while n < dst.len() {
-                match trees_l.decode(0, br) {
-                    Ok(sym) => {
-                        dst[n] = sym as u8;
-                        n += 1;
-                    }
-                    Err(e) => return (n, Some(e)),
-                }
-            }
-            return (n, None);
-        }
-        let (l_fast, l_fast_mask) = trees_l.fast_slice(0);
-        let l_has_fast = !l_fast.is_empty();
-        let mut n = 0usize;
+        let no_sub = trees_l.fast_slice_if_no_sub(0);
+        let (l_fast, l_fast_mask) = no_sub.unwrap_or_else(|| trees_l.fast_slice(0));
+        let mut n = if no_sub.is_some() { Self::decode_fast_literals::<false, false>(br, l_fast, l_fast_mask, dst).unwrap_or(0) } else { 0 };
         while n < dst.len() {
-            if l_has_fast && dst.len() - n >= 4 {
+            if no_sub.is_none() && !l_fast.is_empty() && dst.len() - n >= 4 {
                 n += Self::decode_fast_literals::<true, false>(br, l_fast, l_fast_mask, &mut dst[n..]).unwrap_or(0);
                 if n >= dst.len() {
                     break;

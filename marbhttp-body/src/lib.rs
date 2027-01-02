@@ -1885,28 +1885,12 @@ pub(crate) fn find_simd_32_16(s: &[u8], f: impl Fn(u8) -> bool + Copy) -> usize 
 }
 #[inline(always)]
 pub(crate) fn find_simd_swar(s: &[u8], f: impl Fn(u8) -> bool + Copy, mut swar: impl FnMut(u64) -> u64) -> usize {
-    let (mut base, (c32, r32)) = (0usize, s.as_chunks::<32>());
-    for c in c32 {
-        let m = mask32(c, f);
-        if m != 0 {
-            return base + m.trailing_zeros() as usize;
-        }
-        base += 32;
-    }
-    let (c16, r16) = r32.as_chunks::<16>();
-    if let Some(c) = c16.first() {
-        let m = mask16(c, f);
-        if m != 0 {
-            return base + m.trailing_zeros() as usize;
-        }
-        base += 16;
-    }
-    if let Some(c) = r16.as_chunks::<8>().0.first() {
+    let base = find_simd_32_16(s, f);
+    if base == (s.len() & !15)
+        && let Some(c) = s[base..].as_chunks::<8>().0.first()
+    {
         let m = swar(u64::from_le_bytes(*c));
-        if m != 0 {
-            return base + (m.trailing_zeros() >> 3) as usize;
-        }
-        base += 8;
+        return base + if m != 0 { (m.trailing_zeros() >> 3) as usize } else { 8 };
     }
     base
 }
