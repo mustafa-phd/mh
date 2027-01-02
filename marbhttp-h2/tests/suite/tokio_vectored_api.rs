@@ -2,18 +2,14 @@
 //! (`reserve_capacity` / `poll_capacity` / `capacity`), `FlowControl` handle parity,
 //! async Extended CONNECT / Capsules / WebTransport-over-H2 / 103 Early Hints / 425 / PRIORITY_UPDATE,
 //! and async cleartext `h2c` upgrade + prior-knowledge entry points.
-#![cfg(feature = "tokio-async")]
 
+use super::common::block_on;
 use core::task::Poll;
 use marbhttp_h2::{
     tokio_async::{FlowControl, TokioH2Driver, TokioH2Error, TokioH2Event},
     webtransport::WtCapsule,
     H2Config, H2Error, H2Role,
 };
-
-fn block_on<F: core::future::Future>(f: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
-}
 
 #[test]
 fn send_stream_capacity_poll_capacity_and_flow_control_backpressure() {

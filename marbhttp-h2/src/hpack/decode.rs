@@ -1,7 +1,7 @@
 //! RFC 7541 HPACK decoder with HPACK-bomb defense, prefix/tail block caching, and inline-first scratch decoding.
 
 use super::{
-    decode_int, decode_int_fast, eq_bounded, fast_tail_hash, split_hpack_str_at, static_entry_meta, static_span_header,
+    decode_int, decode_int_fast, ensure_seed, eq_bounded, fast_tail_hash, split_hpack_str_at, static_entry_meta, static_span_header,
     table::{DynamicTable, HeaderBlockScratch, EMPTY_FAST_REQ},
     TailCacheEntry, BLOCK_HDR_MAX, CACHE_RECENT_LEN, CACHE_SETS, CACHE_SLOTS, DEFAULT_HEADER_TABLE_SIZE, DYN_META_IS_PRIORITY, HPACK_ENTRY_OVERHEAD, NO_REQ_TABLE_SIZE_UPDATE, RK_AUTH, RK_CL, RK_OTHER, RK_PATH, RK_REG,
     SPAN_NONE, STATIC_FAST_CAP, STATIC_LEN, STATIC_META_U32, STATIC_PACKED_BUF,
@@ -12,8 +12,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use marbhttp_header_secure::{
     _swar::hash_bytes_wy,
     binary_http::{
-        copy_padded_32, copy_short_inline, copy_short_padded, eq_bytes_swar, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, next_intmap_seed, pack_prov,
-        FastReqAcc, FastReqCache, Lru4SectionArena, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
+        copy_padded_32, copy_short_inline, copy_short_padded, eq_bytes_swar, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, pack_prov, FastReqAcc,
+        FastReqCache, Lru4SectionArena, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
     },
     host_valid,
     huffman::{huffman_decode, huffman_decode_into_slice_checked, HuffmanError, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE},
@@ -155,6 +155,7 @@ impl MruHdr {
     const EMPTY: Self = Self { stamp: 0, dyn_gen: 0, dyn_gen_mask: 0, list_size: 0, inline_wire_len: u16::MAX, slot_idx: 0, has_ins: 0 };
 }
 type TailValEntry = TailCacheEntry<TAIL_RAW_MAX, TAIL_DEC_MAX>;
+type ResolvedIndexedName<'a> = (&'a [u8], usize, usize, u8, u8, bool, bool);
 #[inline(always)]
 fn eq_wire_128(a: &[u8], b: &[u8]) -> bool {
     if a.len() <= 16 {
@@ -177,6 +178,16 @@ fn eq_wire_128(a: &[u8], b: &[u8]) -> bool {
         return (u128::from_ne_bytes(lo) | u128::from_ne_bytes(hi)) == 0;
     }
     eq_bounded::<32, 64>(a, b)
+}
+#[inline(always)]
+fn resolve_indexed_name(dynamic: &DynamicTable, index: usize) -> Result<ResolvedIndexedName<'_>, H2Error> {
+    if index <= STATIC_LEN {
+        let (o, nl, _, pf, raw_rk) = static_entry_meta(index);
+        Ok((&STATIC_PACKED_BUF[..], o, nl, pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), if raw_rk.wrapping_sub(1) < 2 { RK_OTHER } else { raw_rk }, false, false))
+    } else {
+        let (padded, off, _, nl, meta) = dynamic.get_entry_padded(index - STATIC_LEN - 1).ok_or(H2Error::InvalidTableIndex)?;
+        Ok((padded, off, nl, meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), (meta >> 4) & 7, (meta & DYN_META_IS_PRIORITY) != 0, true))
+    }
 }
 type DecArena = Lru4SectionArena<BlockSlot, DecAuxEntry, CACHE_SETS, CACHE_SLOTS>;
 #[repr(C)]
@@ -378,14 +389,7 @@ impl HpackDecoder {
     #[inline]
     fn decode_lit_inline(dynamic: &DynamicTable, block: &[u8], pos: usize, ibuf: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], bpos: usize) -> Result<Option<LitMiss>, H2Error> {
         let Some((index, mut vpos, mode)) = decode_lit_prefix(block, pos)? else { return Ok(None) };
-        let (nlen, name_prov, rk, is_prio, r_dyn) = if index.wrapping_sub(1) < STATIC_LEN {
-            let (o, nl, _, pf, raw_rk) = static_entry_meta(index);
-            if bpos + nl > FIELD_BLOCK_INLINE_BUF {
-                return Ok(None);
-            }
-            ibuf[bpos..bpos + 32].copy_from_slice(&STATIC_PACKED_BUF[o..o + 32]);
-            (nl, pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), if raw_rk.wrapping_sub(1) < 2 { RK_OTHER } else { raw_rk }, false, false)
-        } else if index == 0 {
+        let (nlen, name_prov, rk, is_prio, r_dyn) = if index == 0 {
             let (raw_n, np, n_huff) = split_hpack_str_at(block, vpos)?;
             vpos = np;
             let Some((nl, nf)) = Self::decode_str_inline(raw_n, n_huff, 0, ibuf, bpos)? else { return Ok(None) };
@@ -393,12 +397,16 @@ impl HpackDecoder {
             let (np, rk, is_p) = classify_lit_name(nb, (nf & HUFF_FLAG_CLEAN_NAME) != 0 || (!n_huff && is_valid_strict_header_name(nb)));
             (nl, np, rk, is_p, false)
         } else {
-            let (padded, off, _, nl, meta) = dynamic.get_entry_padded(index - STATIC_LEN - 1).ok_or(H2Error::InvalidTableIndex)?;
+            let (padded, off, nl, np, rk, is_p, r_dyn) = resolve_indexed_name(dynamic, index)?;
             if bpos + nl > FIELD_BLOCK_INLINE_BUF {
                 return Ok(None);
             }
-            copy_short_padded(ibuf, bpos, padded, off, nl);
-            (nl, meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), (meta >> 4) & 7, (meta & DYN_META_IS_PRIORITY) != 0, true)
+            if !r_dyn {
+                ibuf[bpos..bpos + 32].copy_from_slice(&padded[off..off + 32]);
+            } else {
+                copy_short_padded(ibuf, bpos, padded, off, nl);
+            }
+            (nl, np, rk, is_p, r_dyn)
         };
         let (raw_v, next_pos, v_huff) = split_hpack_str_at(block, vpos)?;
         let vstart = bpos + nlen;
@@ -506,13 +514,7 @@ impl HpackDecoder {
             let (np, rk, is_p) = classify_lit_name(nb, if (nf & HUFF_FLAG_CLEAN_NAME) != 0 { span.len != 0 } else { !used_huff && is_valid_strict_header_name(nb) });
             (span, np, rk, is_p)
         } else {
-            let (padded, off, nlen, name_prov, rk, is_prio) = if index <= STATIC_LEN {
-                let (o, nl, _, pf, raw_rk) = static_entry_meta(index);
-                (&STATIC_PACKED_BUF[..], o, nl, pf & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), if raw_rk.wrapping_sub(1) < 2 { RK_OTHER } else { raw_rk }, false)
-            } else {
-                let (padded, off, _, nlen, meta) = self.dynamic.get_entry_padded(index - STATIC_LEN - 1).ok_or(H2Error::InvalidTableIndex)?;
-                (padded, off, nlen, meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), (meta >> 4) & 7, (meta & DYN_META_IS_PRIORITY) != 0)
-            };
+            let (padded, off, nlen, name_prov, rk, is_prio, _) = resolve_indexed_name(&self.dynamic, index)?;
             ensure!(nlen <= rem_budget, H2Error::HeaderListTooLarge);
             (scratch.block.append_bytes_padded(padded, off, nlen), name_prov, rk, is_prio)
         };
@@ -817,10 +819,7 @@ impl HpackDecoder {
         (cache, hash_seed): (&mut Option<Box<DecCache>>, &mut u64), pre_wsig: Option<u64>, (block, ibuf, ihdrs, hdr_meta): (&[u8], &[u8], &[SpanHeader], &[u8]),
         (dyn_gen, prov, prio_val, prio_multi, fast_req): (u64, u64, Span, bool, FastReqCache), (reads_dyn, req_valid, ni_mask, ins_mask, prev_pos, last_vpos): (bool, bool, u64, u64, usize, u16),
     ) -> u64 {
-        if *hash_seed == 0 {
-            *hash_seed = next_intmap_seed() | 1;
-        }
-        let (hpos, bpos, seed) = (ihdrs.len(), ibuf.len(), *hash_seed);
+        let (hpos, bpos, seed) = (ihdrs.len(), ibuf.len(), ensure_seed(hash_seed));
         let wsig = pre_wsig.unwrap_or_else(|| wire_sig(block, 0, seed));
         let set = DecArena::set_of(wsig);
         let dc = crate::get_or_alloc_boxed(cache, || DecCache::new(seed));

@@ -1,4 +1,4 @@
-use core::future::Future;
+use super::common::block_on;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use marbhttp_h2::tokio_async::{TokioH2Driver, TokioH2Error, TokioH2Event};
@@ -7,10 +7,6 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const MAX_STREAM_ID: u32 = 0x7FFF_FFFF;
-
-fn block_on<F: Future>(f: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
-}
 
 struct TrickleWriter<IO> {
     inner: IO,

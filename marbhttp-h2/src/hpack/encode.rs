@@ -1,7 +1,7 @@
 //! RFC 7541 HPACK encoder with O(1) seeded dynamic-table indexing, prefix/tail block caching, and single-pass Huffman compression.
 
 use super::{
-    check_or_insert_recent, eq_bounded, fast_tail_hash, find_static, pack_exact_fp, static_name_at, static_name_hash,
+    check_or_insert_recent, ensure_seed, eq_bounded, eq_bounded_diff, fast_tail_hash, find_static, pack_exact_fp, static_name_at, static_name_hash,
     table::{DynIndex, DynamicTable},
     CACHE_RECENT_LEN, CACHE_SETS, CACHE_SLOTS, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_LEN,
 };
@@ -9,7 +9,7 @@ use crate::{error::H2Error, outbound::OutboundHeaders};
 use alloc::{boxed::Box, vec::Vec};
 use marbhttp_header_secure::{
     _swar::{has_ascii_upper, hash_bytes_wy},
-    binary_http::{as_dyn_sink, copy_lower_ascii_swar, encode_string_prefixed, eq_bytes_swar, is_sensitive_header, next_intmap_seed, should_skip_head_entry, IndexingMode, Lru4SectionArena},
+    binary_http::{as_dyn_sink, copy_lower_ascii_swar, encode_string_prefixed, eq_bytes_swar, is_sensitive_header, should_skip_head_entry, IndexingMode, Lru4SectionArena},
     huffman::huffman_encode_into_slice,
     impl_default, prefixed_int,
     proto_shared::{pooled_kv_matches, validate_enc_sec_kv, EncSecArenaExt, EncSecSlot, EncSlotExtra, ValWireTable, ENC_SEC_HDR_MAX, VAL_WIRE_ENC_MAX, VAL_WIRE_MAX},
@@ -260,10 +260,7 @@ impl HpackEncoder {
     }
     #[inline(always)]
     fn seed(&mut self) -> u64 {
-        if self.hash_seed == 0 {
-            self.hash_seed = next_intmap_seed() | 1;
-        }
-        self.hash_seed
+        ensure_seed(&mut self.hash_seed)
     }
     /// Enables or disables automatic Huffman encoding of string literals.
     pub fn set_use_huffman(&mut self, use_huffman: bool) {
@@ -314,47 +311,13 @@ impl HpackEncoder {
         [EncHit::Miss, EncHit::Exact][usize::from(ec.arena.kv_matches(sec, headers))]
     }
     #[inline(always)]
-    fn eq_le64_diff<const MIN4: bool>(a: &[u8], b: &[u8]) -> u64 {
-        let len = a.len();
-        if len != b.len() {
-            return 1;
-        }
-        if len >= 8 {
-            if !MIN4 && len > 16 {
-                let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else {
-                    return 1;
-                };
-                let mut d = (u128::from_ne_bytes(*fa) ^ u128::from_ne_bytes(*fb)) | (u128::from_ne_bytes(*la) ^ u128::from_ne_bytes(*lb));
-                if len > 32
-                    && let (Some(ma), Some(mb), Some(na), Some(nb)) = (a[16..].first_chunk::<16>(), b[16..].first_chunk::<16>(), a[..len - 16].last_chunk::<16>(), b[..len - 16].last_chunk::<16>())
-                {
-                    d |= (u128::from_ne_bytes(*ma) ^ u128::from_ne_bytes(*mb)) | (u128::from_ne_bytes(*na) ^ u128::from_ne_bytes(*nb));
-                }
-                return (d as u64) | ((d >> 64) as u64);
-            }
-            let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) else {
-                return 1;
-            };
-            (u64::from_ne_bytes(*fa) ^ u64::from_ne_bytes(*fb)) | (u64::from_ne_bytes(*la) ^ u64::from_ne_bytes(*lb))
-        } else if len >= 4 {
-            let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<4>(), b.first_chunk::<4>(), a.last_chunk::<4>(), b.last_chunk::<4>()) else {
-                return 1;
-            };
-            ((u32::from_ne_bytes(*fa) ^ u32::from_ne_bytes(*fb)) | (u32::from_ne_bytes(*la) ^ u32::from_ne_bytes(*lb))) as u64
-        } else if !MIN4 && len > 0 {
-            ((a[0] ^ b[0]) | (a[len >> 1] ^ b[len >> 1]) | (a[len - 1] ^ b[len - 1])) as u64
-        } else {
-            u64::from(MIN4)
-        }
-    }
-    #[inline(always)]
     fn step_kv<'a>(rest: &'a [u8], (k, v): (&[u8], &[u8]), lnv: u16, diff: &mut u64) -> Option<&'a [u8]> {
         let (nl, vl) = (k.len(), v.len());
         if ((nl ^ ((lnv & 0xFF) as usize)) | (vl ^ ((lnv >> 8) as usize))) != 0 {
             return None;
         }
         let (kv, tail) = rest.split_at_checked(nl + vl)?;
-        *diff |= Self::eq_le64_diff::<true>(&kv[..nl], k) | Self::eq_le64_diff::<false>(&kv[nl..], v);
+        *diff |= eq_bounded_diff::<4, 16>(&kv[..nl], k) | eq_bounded_diff::<0, 64>(&kv[nl..], v);
         Some(tail)
     }
     #[inline(never)]

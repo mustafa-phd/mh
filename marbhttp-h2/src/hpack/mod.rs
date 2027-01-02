@@ -100,7 +100,14 @@ pub(super) const RK_OTHER: u8 = 6;
 pub(super) fn static_name_hash(seed: u64, static_idx: usize) -> u64 {
     splitmix64_mix(seed ^ (static_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
-pub(super) use marbhttp_header_secure::proto_shared::{check_or_insert_recent, eq_bounded, fast_tail_hash, TailCacheEntry};
+pub(super) use marbhttp_header_secure::proto_shared::{check_or_insert_recent, eq_bounded, eq_bounded_diff, fast_tail_hash, TailCacheEntry};
+#[inline(always)]
+pub(super) fn ensure_seed(hash_seed: &mut u64) -> u64 {
+    if *hash_seed == 0 {
+        *hash_seed = marbhttp_header_secure::binary_http::next_intmap_seed() | 1;
+    }
+    *hash_seed
+}
 #[inline(always)]
 pub(super) const fn pack_exact_fp(h: u64, nl: usize, vl: usize) -> u32 {
     ((h as u32) ^ ((nl as u32) << 16) ^ (vl as u32)) | 1
@@ -146,7 +153,7 @@ fn find_static_pseudo(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
         b":method" => (if value == b"POST" { 3 } else { 2 }, value == b"GET" || value == b"POST"),
         b":scheme" => (if value == b"https" { 7 } else { 6 }, value == b"http" || value == b"https"),
         b":status" => {
-            const CODES: [&[u8]; 7] = [b"200", b"204", b"206", b"304", b"400", b"404", b"500"];
+            static CODES: [&[u8]; 7] = [b"200", b"204", b"206", b"304", b"400", b"404", b"500"];
             CODES.iter().position(|&c| c == value).map_or((8, false), |i| (8 + i, true))
         }
         b":authority" => (1, value.is_empty()),

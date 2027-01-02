@@ -248,15 +248,19 @@ pub(crate) fn encode_wt_capsule_parts<'a>(capsule: &WtCapsule<'a>, prefix_buf: &
     prefix_buf[hdr_len..hdr_len + plen].copy_from_slice(&pre[..plen]);
     Ok((hdr_len + plen, body))
 }
-/// Transactionally encodes a typed [`WtCapsule`] directly into any [`ByteSink`] with zero intermediate heap allocations.
-pub fn encode_wt_capsule<S: ByteSink + ?Sized>(capsule: &WtCapsule<'_>, out: &mut S) -> Result<usize, H2Error> {
+#[inline(never)]
+fn encode_wt_capsule_dyn(capsule: &WtCapsule<'_>, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let mut pre = [0u8; 32];
     let (plen, body) = encode_wt_capsule_parts(capsule, &mut pre)?;
-    write_atomic(&mut as_dyn_sink(out), |sink| -> Result<(), H2Error> {
+    write_atomic(out, |sink| -> Result<(), H2Error> {
         sink.try_extend_from_slice(&pre[..plen])?;
         (!body.is_empty()).then(|| sink.try_extend_from_slice(body)).transpose()?;
         Ok(())
     })
+}
+/// Transactionally encodes a typed [`WtCapsule`] directly into any [`ByteSink`] with zero intermediate heap allocations.
+pub fn encode_wt_capsule<S: ByteSink + ?Sized>(capsule: &WtCapsule<'_>, out: &mut S) -> Result<usize, H2Error> {
+    encode_wt_capsule_dyn(capsule, &mut as_dyn_sink(out))
 }
 
 macro_rules! define_wt_config {
@@ -579,7 +583,7 @@ impl WebTransportSession {
             }
             WtCapsule::StreamsBlocked { max_streams, .. } => ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError),
             WtCapsule::CloseSession { error_code, message } => {
-                ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError);
+                validate_close_message(message)?;
                 self.close_session_state(error_code);
             }
             WtCapsule::DrainSession {} if self.state == WebTransportSessionState::Active => self.state = WebTransportSessionState::Draining,
@@ -610,15 +614,15 @@ impl WebTransportSession {
         ensure!(!(closing && entry.recv_closed()) || self.can_mark_peer_stream_closed(stream_id), H2Error::MaxConcurrentStreamsExceeded);
         Ok(entry)
     }
-    /// Transactionally validates flow-control windows and `max_capsule_len`, encodes a `WT_STREAM` capsule into `out`, and commits send counters.
-    pub fn send_stream_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, data: &[u8], fin: bool, out: &mut S) -> Result<usize, H2Error> {
+    #[inline(never)]
+    fn send_stream_capsule_dyn(&mut self, stream_id: u64, data: &[u8], fin: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let data_len = data.len() as u64;
         let entry = self.prepare_send_stream(stream_id, true, fin, false)?;
         let sid_len = varint_len(stream_id).ok_or(H2Error::InvalidStreamId)?;
         ensure!(sid_len.checked_add(data.len()).is_some_and(|n| n <= self.config.max_capsule_len), H2Error::CapsuleError);
         self.fc.check(false, WtFcMetric::Data, data_len, H2Error::FlowControlError)?;
         let next_stream_send = advance_flow_counter(entry.send_bytes, data_len, entry.send_max_data, H2Error::StreamFlowControlError)?;
-        let w = encode_wt_capsule(&WtCapsule::Stream { stream_id, data, fin }, out)?;
+        let w = encode_wt_capsule_dyn(&WtCapsule::Stream { stream_id, data, fin }, out)?;
         if let Some(e) = self.streams.get_mut(stream_id) {
             (e.send_bytes, e.send_fin) = (next_stream_send, e.send_fin | fin);
         }
@@ -628,60 +632,96 @@ impl WebTransportSession {
         }
         Ok(w)
     }
-    /// Transactionally encodes a `WT_RESET_STREAM` capsule into `out` and marks the local send side closed.
-    pub fn send_reset_stream_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, error_code: u64, out: &mut S) -> Result<usize, H2Error> {
+    /// Transactionally validates flow-control windows and `max_capsule_len`, encodes a `WT_STREAM` capsule into `out`, and commits send counters.
+    pub fn send_stream_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, data: &[u8], fin: bool, out: &mut S) -> Result<usize, H2Error> {
+        self.send_stream_capsule_dyn(stream_id, data, fin, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_reset_stream_capsule_dyn(&mut self, stream_id: u64, error_code: u64, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let _ = self.prepare_send_stream(stream_id, false, true, true)?;
-        let w = encode_wt_capsule(&WtCapsule::ResetStream { stream_id, error_code }, out)?;
+        let w = encode_wt_capsule_dyn(&WtCapsule::ResetStream { stream_id, error_code }, out)?;
         if let Some(e) = self.streams.get_mut(stream_id) {
             e.send_fin = true;
             self.reclaim_if_closed(stream_id)?;
         }
         Ok(w)
     }
-    /// Transactionally encodes a `WT_STOP_SENDING` capsule into `out` without closing the local receive side early.
-    pub fn send_stop_sending_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, error_code: u64, out: &mut S) -> Result<usize, H2Error> {
+    /// Transactionally encodes a `WT_RESET_STREAM` capsule into `out` and marks the local send side closed.
+    pub fn send_reset_stream_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, error_code: u64, out: &mut S) -> Result<usize, H2Error> {
+        self.send_reset_stream_capsule_dyn(stream_id, error_code, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_stop_sending_capsule_dyn(&mut self, stream_id: u64, error_code: u64, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         self.ensure_open()?;
         self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
         self.check_stream_id_bounds(stream_id)?;
         ensure!(self.streams.get(stream_id).map_or(!self.is_local_stream(stream_id) && !self.is_peer_stream_closed(stream_id), |e| !e.recv_closed()), H2Error::StreamClosed);
-        encode_wt_capsule(&WtCapsule::StopSending { stream_id, error_code }, out)
+        encode_wt_capsule_dyn(&WtCapsule::StopSending { stream_id, error_code }, out)
+    }
+    /// Transactionally encodes a `WT_STOP_SENDING` capsule into `out` without closing the local receive side early.
+    pub fn send_stop_sending_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, error_code: u64, out: &mut S) -> Result<usize, H2Error> {
+        self.send_stop_sending_capsule_dyn(stream_id, error_code, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn grant_max_data_dyn(&mut self, new_max_data: u64, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        ensure!(self.state != WebTransportSessionState::Closed && new_max_data <= MAX_VARINT && new_max_data >= self.fc.local_max_data, H2Error::FlowControlError);
+        encode_wt_capsule_dyn(&WtCapsule::MaxData { max_data: new_max_data }, out).inspect(|_| self.fc.update_limit(true, WtFcMetric::Data, new_max_data))
     }
     /// Advances the local session-level receive data limit and encodes a `WT_MAX_DATA` capsule into `out`.
     pub fn grant_max_data<S: ByteSink + ?Sized>(&mut self, new_max_data: u64, out: &mut S) -> Result<usize, H2Error> {
-        ensure!(self.state != WebTransportSessionState::Closed && new_max_data <= MAX_VARINT && new_max_data >= self.fc.local_max_data, H2Error::FlowControlError);
-        encode_wt_capsule(&WtCapsule::MaxData { max_data: new_max_data }, out).inspect(|_| self.fc.update_limit(true, WtFcMetric::Data, new_max_data))
+        self.grant_max_data_dyn(new_max_data, &mut as_dyn_sink(out))
     }
-    /// Advances the local per-stream receive data limit for `stream_id` and encodes a `WT_MAX_STREAM_DATA` capsule into `out`.
-    pub fn grant_max_stream_data<S: ByteSink + ?Sized>(&mut self, stream_id: u64, new_max_stream_data: u64, out: &mut S) -> Result<usize, H2Error> {
+    #[inline(never)]
+    fn grant_max_stream_data_dyn(&mut self, stream_id: u64, new_max_stream_data: u64, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         ensure!(self.state != WebTransportSessionState::Closed && new_max_stream_data <= MAX_VARINT && self.can_receive_on(stream_id), H2Error::StreamFlowControlError);
         let entry = self.get_tracked_or_err(stream_id)?;
         ensure!(!entry.recv_closed(), H2Error::StreamClosed);
         ensure!(new_max_stream_data >= entry.recv_max_data, H2Error::StreamFlowControlError);
-        encode_wt_capsule(&WtCapsule::MaxStreamData { stream_id, max_stream_data: new_max_stream_data }, out).inspect(|_| _ = self.streams.get_mut(stream_id).map(|e| e.recv_max_data = new_max_stream_data))
+        encode_wt_capsule_dyn(&WtCapsule::MaxStreamData { stream_id, max_stream_data: new_max_stream_data }, out).inspect(|_| _ = self.streams.get_mut(stream_id).map(|e| e.recv_max_data = new_max_stream_data))
     }
-    /// Advances the local cumulative peer stream limit for `dir` and encodes a `WT_MAX_STREAMS` capsule into `out`.
-    pub fn grant_max_streams<S: ByteSink + ?Sized>(&mut self, dir: WebTransportStreamDir, new_max_streams: u64, out: &mut S) -> Result<usize, H2Error> {
+    /// Advances the local per-stream receive data limit for `stream_id` and encodes a `WT_MAX_STREAM_DATA` capsule into `out`.
+    pub fn grant_max_stream_data<S: ByteSink + ?Sized>(&mut self, stream_id: u64, new_max_stream_data: u64, out: &mut S) -> Result<usize, H2Error> {
+        self.grant_max_stream_data_dyn(stream_id, new_max_stream_data, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn grant_max_streams_dyn(&mut self, dir: WebTransportStreamDir, new_max_streams: u64, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         let (bidi, metric, cur) = match dir {
             WebTransportStreamDir::Bidi => (true, WtFcMetric::Bidi, self.fc.local_max_streams_bidi),
             WebTransportStreamDir::Uni => (false, WtFcMetric::Uni, self.fc.local_max_streams_uni),
         };
         ensure!(self.state != WebTransportSessionState::Closed && new_max_streams <= WT_MAX_STREAMS_LIMIT && new_max_streams >= cur, H2Error::FlowControlError);
-        encode_wt_capsule(&WtCapsule::MaxStreams { bidi, max_streams: new_max_streams }, out).inspect(|_| self.fc.update_limit(true, metric, new_max_streams))
+        encode_wt_capsule_dyn(&WtCapsule::MaxStreams { bidi, max_streams: new_max_streams }, out).inspect(|_| self.fc.update_limit(true, metric, new_max_streams))
+    }
+    /// Advances the local cumulative peer stream limit for `dir` and encodes a `WT_MAX_STREAMS` capsule into `out`.
+    pub fn grant_max_streams<S: ByteSink + ?Sized>(&mut self, dir: WebTransportStreamDir, new_max_streams: u64, out: &mut S) -> Result<usize, H2Error> {
+        self.grant_max_streams_dyn(dir, new_max_streams, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_datagram_capsule_dyn(&self, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
+        self.ensure_open()?;
+        ensure!(payload.len() <= self.config.max_datagram_len, H2Error::CapsuleError);
+        encode_wt_capsule_dyn(&WtCapsule::Datagram { payload }, out)
     }
     /// Encodes a `DATAGRAM` capsule into `out`, enforcing `max_datagram_len` and session open state.
     pub fn send_datagram_capsule<S: ByteSink + ?Sized>(&self, payload: &[u8], out: &mut S) -> Result<usize, H2Error> {
+        self.send_datagram_capsule_dyn(payload, &mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_drain_session_dyn(&mut self, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         self.ensure_open()?;
-        ensure!(payload.len() <= self.config.max_datagram_len, H2Error::CapsuleError);
-        encode_wt_capsule(&WtCapsule::Datagram { payload }, out)
+        encode_wt_capsule_dyn(&WtCapsule::DrainSession {}, out).inspect(|_| self.state = WebTransportSessionState::Draining)
     }
     /// Encodes a `WT_DRAIN_SESSION` capsule into `out` and transitions the session to [`WebTransportSessionState::Draining`].
     pub fn send_drain_session<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, H2Error> {
+        self.send_drain_session_dyn(&mut as_dyn_sink(out))
+    }
+    #[inline(never)]
+    fn send_close_session_dyn(&mut self, error_code: u32, message: &[u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         self.ensure_open()?;
-        encode_wt_capsule(&WtCapsule::DrainSession {}, out).inspect(|_| self.state = WebTransportSessionState::Draining)
+        encode_wt_capsule_dyn(&WtCapsule::CloseSession { error_code, message }, out).inspect(|_| self.close_session_state(error_code))
     }
     /// Encodes a `WT_CLOSE_SESSION` capsule into `out` and transitions the session to [`WebTransportSessionState::Closed`].
     pub fn send_close_session<S: ByteSink + ?Sized>(&mut self, error_code: u32, message: &[u8], out: &mut S) -> Result<usize, H2Error> {
-        self.ensure_open()?;
-        encode_wt_capsule(&WtCapsule::CloseSession { error_code, message }, out).inspect(|_| self.close_session_state(error_code))
+        self.send_close_session_dyn(error_code, message, &mut as_dyn_sink(out))
     }
 }

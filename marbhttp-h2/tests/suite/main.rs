@@ -12,6 +12,16 @@ mod sched;
 mod server_push;
 #[cfg(feature = "tokio-async")]
 mod tokio_async;
+#[cfg(feature = "tokio-async")]
+mod tokio_async_coverage;
+#[cfg(feature = "tokio-async")]
+mod tokio_driver_pool;
+#[cfg(feature = "tokio-async")]
+mod tokio_read_bounds;
+#[cfg(feature = "tokio-async")]
+mod tokio_split_server;
+#[cfg(feature = "tokio-async")]
+mod tokio_vectored_api;
 mod webtransport;
 
 use common::{

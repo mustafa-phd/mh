@@ -1,5 +1,4 @@
-#![cfg(feature = "tokio-async")]
-
+use super::common::block_on;
 use core::time::Duration;
 use marbhttp_h2::{
     encode_frame,
@@ -15,10 +14,6 @@ use std::sync::{
     Arc,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-fn block_on<F: core::future::Future>(f: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
-}
 
 #[test]
 fn tokio_h2_error_and_pool_error_display_and_source() {
