@@ -25,8 +25,16 @@ macro_rules! def_helpers {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $body:expr;)*) => { $(fn $name($($arg: $ty),*) -> $ret { $body })* };
 }
 def_helpers! {
-    hex(s: &str) -> Vec<u8> => { let b: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect(); assert_eq!(b.len() % 2, 0); b.as_chunks::<2>().0.iter().map(|c| (((c[0] as char).to_digit(16).unwrap() as u8) << 4) | ((c[1] as char).to_digit(16).unwrap() as u8)).collect() };
-    decode_vec(dec: &mut HpackDecoder, block: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> => { let mut sc = HeaderBlockScratch::new(); dec.decode_into(block, &mut sc, 65_536).unwrap(); sc.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect() };
+    hex(s: &str) -> Vec<u8> => {
+        let b: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        assert_eq!(b.len() % 2, 0);
+        b.as_chunks::<2>().0.iter().map(|c| (((c[0] as char).to_digit(16).unwrap() as u8) << 4) | ((c[1] as char).to_digit(16).unwrap() as u8)).collect()
+    };
+    decode_vec(dec: &mut HpackDecoder, block: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> => {
+        let mut sc = HeaderBlockScratch::new();
+        dec.decode_into(block, &mut sc, 65_536).unwrap();
+        sc.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect()
+    };
     encode_req(enc: &mut HpackEncoder, headers: &[(&[u8], &[u8])]) -> Vec<u8> => { let mut out = Vec::new(); enc.encode_into(headers, &mut out); out };
     std_req(method: &[u8], path: &[u8]) -> Vec<u8> => enc_headers(&[(b":method", method), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", path)], 0);
     scratch_of(pairs: &[(&[u8], &[u8])]) -> HeaderBlockScratch => { let mut sc = HeaderBlockScratch::new(); for &(n, v) in pairs { sc.push_raw(n, v).unwrap(); } sc };
@@ -41,7 +49,11 @@ fn rfc7541_c1_to_c6_vectors_and_huffman_limits() {
         encode_int(val, prefix, 0x00, &mut out);
         assert_eq!((out.as_slice(), decode_int(&out, prefix)), (exp, Ok((val, exp.len()))));
     }
-    check_table! { |b| decode_int(b, 5); &[0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01] => Err(H2Error::IntegerOverflow); &[0x1f, 0x80] => Err(H2Error::CompressionError); &[] => Err(H2Error::CompressionError); }
+    check_table! { |b| decode_int(b, 5);
+        &[0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01] => Err(H2Error::IntegerOverflow);
+        &[0x1f, 0x80] => Err(H2Error::CompressionError);
+        &[] => Err(H2Error::CompressionError);
+    }
     let mut dec = HpackDecoder::default();
     check_table! { |(h, reset): (&str, bool)| { if reset { dec = HpackDecoder::default(); } (decode_vec(&mut dec, &hex(h)), dec.dynamic_table().size()) };
         ("400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572", true) => (vec![(b"custom-key".to_vec(), b"custom-header".to_vec())], 55);
@@ -58,10 +70,31 @@ fn rfc7541_c1_to_c6_vectors_and_huffman_limits() {
         assert_eq!((r.as_slice(), r.last().unwrap(), d1.dynamic_table().size(), h1.dynamic_table().size()), (hr.as_slice(), &(last.0.to_vec(), last.1.to_vec()), sz, sz));
     }
     for (raw, huf, sz, st) in [
-        ("4803 3330 3258 0770 7269 7661 7465 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3120 474d 546e 1768 7474 7073 3a2f 2f77 7777 2e65 7861 6d70 6c65 2e63 6f6d", "4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3", 222, b"302".as_slice()),
+        (
+            concat!("4803 3330 3258 0770 7269 7661 7465 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 ", "2032 303a 3133 3a32 3120 474d 546e 1768 7474 7073 3a2f 2f77 7777 2e65 7861 6d70 6c65 2e63 6f6d",),
+            concat!("4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 ", "2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3",),
+            222,
+            b"302".as_slice(),
+        ),
         ("4803 3330 37c1 c0bf", "4883 640e ffc1 c0bf", 222, b"307"),
-        ("88c1 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3220 474d 54c0 5a04 677a 6970 7738 666f 6f3d 4153 444a 4b48 514b 425a 584f 5157 454f 5049 5541 5851 5745 4f49 553b 206d 6178 2d61 6765 3d33 3630 303b 2076 6572 7369 6f6e 3d31", "88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07", 215, b"200"),
-    ] { let (r, hr) = (decode_vec(&mut d2, &hex(raw)), decode_vec(&mut h2, &hex(huf))); assert_eq!((r.as_slice(), &r[0], d2.dynamic_table().size(), h2.dynamic_table().size()), (hr.as_slice(), &(b":status".to_vec(), st.to_vec()), sz, sz)); }
+        (
+            concat!(
+                "88c1 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3220 474d ",
+                "54c0 5a04 677a 6970 7738 666f 6f3d 4153 444a 4b48 514b 425a 584f 5157 454f 5049 ",
+                "5541 5851 5745 4f49 553b 206d 6178 2d61 6765 3d33 3630 303b 2076 6572 7369 6f6e 3d31",
+            ),
+            concat!(
+                "88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab ",
+                "77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f ",
+                "9587 3160 65c0 03ed 4ee5 b106 3d50 07",
+            ),
+            215,
+            b"200",
+        ),
+    ] {
+        let (r, hr) = (decode_vec(&mut d2, &hex(raw)), decode_vec(&mut h2, &hex(huf)));
+        assert_eq!((r.as_slice(), &r[0], d2.dynamic_table().size(), h2.dynamic_table().size()), (hr.as_slice(), &(b":status".to_vec(), st.to_vec()), sz, sz));
+    }
     let (all, mixed): (Vec<u8>, Vec<u8>) = ((0u8..=255).collect(), b"api.example.com/v1/users?q=a+b!~|\\\x00\x0a\x0d\x7f\x80\xff".repeat(4));
     for input in [&all, &mixed] {
         let (mut enc, mut out) = (Vec::new(), Vec::new());
@@ -75,7 +108,13 @@ fn rfc7541_c1_to_c6_vectors_and_huffman_limits() {
     assert_eq!((huffman_decode(&em, &mut tight, lim), tight.as_slice()), (Err(H2Error::HeaderListTooLarge), b"prefix:".as_slice()));
     huffman_decode(&[0x07], &mut out, 8).unwrap();
     assert_eq!(out, b"0");
-    check_table! { |b| { out.clear(); huffman_decode(b, &mut out, 64) }; &[0x00] => Err(H2Error::InvalidHuffman); &[0xFF] => Err(H2Error::InvalidHuffman); &[0xFF, 0xFF, 0xFF, 0xFF] => Err(H2Error::InvalidHuffman); &[0xFF, 0xC0] => Err(H2Error::InvalidHuffman); &[0x07, 0xFF, 0xFF, 0xFF, 0xFF] => Err(H2Error::InvalidHuffman); }
+    check_table! { |b| { out.clear(); huffman_decode(b, &mut out, 64) };
+        &[0x00] => Err(H2Error::InvalidHuffman);
+        &[0xFF] => Err(H2Error::InvalidHuffman);
+        &[0xFF, 0xFF, 0xFF, 0xFF] => Err(H2Error::InvalidHuffman);
+        &[0xFF, 0xC0] => Err(H2Error::InvalidHuffman);
+        &[0x07, 0xFF, 0xFF, 0xFF, 0xFF] => Err(H2Error::InvalidHuffman);
+    }
 }
 #[test]
 fn hpack_size_update_bomb_compaction_and_frames() {
@@ -107,7 +146,8 @@ fn hpack_size_update_bomb_compaction_and_frames() {
     check_table! { verify_preface; CLIENT_PREFACE => Ok(24); &CLIENT_PREFACE[..10] => Err(H2Error::Incomplete); b"GET / HTTP/1.1\r\n\r\n" => Err(H2Error::InvalidPreface); }
     let prio = PrioritySpec { exclusive: true, dependency: 3, weight: 15 };
     check_frames! {
-        Frame::Data { stream_id: 1, end_stream: true, data: b"payload", pad_len: 3 }; Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: Some(prio), header_block: b"\x82\x86\x84", pad_len: 2 };
+        Frame::Data { stream_id: 1, end_stream: true, data: b"payload", pad_len: 3 };
+        Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: Some(prio), header_block: b"\x82\x86\x84", pad_len: 2 };
         Frame::Priority { stream_id: 5, priority: prio }; Frame::RstStream { stream_id: 5, error_code: ErrorCode::Cancel };
         Frame::Settings { ack: true, payload: &[] }; Frame::PushPromise { stream_id: 1, end_headers: true, promised_stream_id: 2, header_block: b"\x82", pad_len: 1 };
         Frame::Ping { ack: false, opaque_data: *b"12345678" }; Frame::GoAway { last_stream_id: 7, error_code: ErrorCode::NoError, debug_data: b"bye" };
@@ -181,7 +221,13 @@ fn conn_continuation_rapid_reset_and_body_limits() {
 }
 #[test]
 fn request_and_response_header_validation_tables() {
-    check_table! { |s: String| !s.is_empty(); format!("{}", H2Error::ContentLengthMismatch) => true; format!("{}", H2Error::BodyTooLarge) => true; format!("{}", ErrorCode::EnhanceYourCalm) => true; format!("{}", H2Error::H2cUpgradeDisabled) => true; format!("{}", H2Error::InvalidH2cUpgrade) => true; }
+    check_table! { |s: String| !s.is_empty();
+        format!("{}", H2Error::ContentLengthMismatch) => true;
+        format!("{}", H2Error::BodyTooLarge) => true;
+        format!("{}", ErrorCode::EnhanceYourCalm) => true;
+        format!("{}", H2Error::H2cUpgradeDisabled) => true;
+        format!("{}", H2Error::InvalidH2cUpgrade) => true;
+    }
     let (cfg, sc) = (SecureConfig::new(), scratch_of(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/orders"), (b"content-length", b"12"), (b"te", b"trailers")]));
     let (head, mut http1) = (validate_h2_request(&sc, &cfg).unwrap(), Vec::new());
     assert_eq!((head.framing(), head.to_verified_http1(&sc, &cfg, &mut http1).unwrap().content_length), (Framing::ContentLength(12), Some(12)));
@@ -228,8 +274,16 @@ fn h2c_cleartext_detection_and_settings_decoding() {
     with_tail.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
     check_table! { detect_cleartext_protocol;
         CLIENT_PREFACE.as_slice() => CleartextProtocol::H2cPriorKnowledge; &with_tail => CleartextProtocol::H2cPriorKnowledge; b"" => CleartextProtocol::Incomplete;
-        b"GET / HTTP/1.1\r\nHost: ex.com\r\n\r\n" => CleartextProtocol::Http1; b"POST /api HTTP/1.1\r\n" => CleartextProtocol::Http1; b"PROPFIND /dav HTTP/1.1\r\n" => CleartextProtocol::Http1; b"GET" => CleartextProtocol::Http1;
-        b"PRI * HTTP/1.1\r\nHost: ex.com\r\n\r\n" => CleartextProtocol::Invalid; b"PRI / HTTP/1.1\r\n" => CleartextProtocol::Invalid; b"PRI * HTTP/2.0\r\n\r\nXX\r\n\r\n" => CleartextProtocol::Invalid; b"PRI\x00" => CleartextProtocol::Invalid; b"\x16\x03\x01\x00\xa5" => CleartextProtocol::Invalid; b" GET / HTTP/1.1\r\n" => CleartextProtocol::Invalid;
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\n\r\n" => CleartextProtocol::Http1;
+        b"POST /api HTTP/1.1\r\n" => CleartextProtocol::Http1;
+        b"PROPFIND /dav HTTP/1.1\r\n" => CleartextProtocol::Http1;
+        b"GET" => CleartextProtocol::Http1;
+        b"PRI * HTTP/1.1\r\nHost: ex.com\r\n\r\n" => CleartextProtocol::Invalid;
+        b"PRI / HTTP/1.1\r\n" => CleartextProtocol::Invalid;
+        b"PRI * HTTP/2.0\r\n\r\nXX\r\n\r\n" => CleartextProtocol::Invalid;
+        b"PRI\x00" => CleartextProtocol::Invalid;
+        b"\x16\x03\x01\x00\xa5" => CleartextProtocol::Invalid;
+        b" GET / HTTP/1.1\r\n" => CleartextProtocol::Invalid;
     }
     assert!((1..CLIENT_PREFACE.len()).all(|len| detect_cleartext_protocol(&CLIENT_PREFACE[..len]) == CleartextProtocol::Incomplete));
     let (mut out, raw_s) = (Vec::new(), [0u8, 3, 0, 0, 0, 0x64, 0, 4, 0, 2, 0xFB, 0xFF]);
@@ -240,7 +294,11 @@ fn h2c_cleartext_detection_and_settings_decoding() {
     assert!((enc_s.contains(&b'-') || enc_s.contains(&b'_')) && out == raw_s);
     assert!([&b"AAMAAA=="[..], b"AA+A", b"AA/A", b"AA A", b"A", b"AB", b"AAB"].iter().all(|b| decode_base64url_no_pad(b, &mut out) == Err(H2Error::InvalidH2cUpgrade)));
     assert_eq!((decode_http2_settings(b"AAMAAA==", MIN_MAX_FRAME_SIZE, &mut out), decode_http2_settings(b"AAAA", MIN_MAX_FRAME_SIZE, &mut out)), (Err(H2Error::InvalidH2cUpgrade), Err(H2Error::FrameSizeError)));
-    check_table! { |raw: [u8; 6]| decode_http2_settings(&b64url_encode_no_pad(&raw), MIN_MAX_FRAME_SIZE, &mut out); [0, 2, 0, 0, 0, 2] => Err(H2Error::ProtocolError); [0, 4, 0x80, 0, 0, 0] => Err(H2Error::FlowControlError); [0, 5, 0, 0, 0x10, 0] => Err(H2Error::ProtocolError); }
+    check_table! { |raw: [u8; 6]| decode_http2_settings(&b64url_encode_no_pad(&raw), MIN_MAX_FRAME_SIZE, &mut out);
+        [0, 2, 0, 0, 0, 2] => Err(H2Error::ProtocolError);
+        [0, 4, 0x80, 0, 0, 0] => Err(H2Error::FlowControlError);
+        [0, 5, 0, 0, 0x10, 0] => Err(H2Error::ProtocolError);
+    }
 }
 #[test]
 fn h2c_upgrade_lifecycle_and_invalid_request_rejection() {
@@ -283,10 +341,16 @@ fn h2c_upgrade_lifecycle_and_invalid_request_rejection() {
     );
     let req = |start: &str, extra: &str| format!("{start}\r\nHost: ex.com\r\n{extra}\r\n\r\n").into_bytes();
     check_table! { |r: Vec<u8>| upg_err(common::h2_cfg(), &r);
-        req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade; req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2, h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade;
-        req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade; req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c") => H2Error::InvalidH2cUpgrade;
-        req("GET / HTTP/1.1", "Connection: Upgrade\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade; req("GET / HTTP/1.1", "Connection: HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade;
-        req("POST / HTTP/1.1", "Content-Length: 4\r\nTransfer-Encoding: chunked\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::HeaderSecurity(SecureError::ContentLengthAndTransferEncoding);
+        req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade;
+        req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2, h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade;
+        req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade;
+        req("GET / HTTP/1.1", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c") => H2Error::InvalidH2cUpgrade;
+        req("GET / HTTP/1.1", "Connection: Upgrade\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade;
+        req("GET / HTTP/1.1", "Connection: HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade;
+        req(
+            "POST / HTTP/1.1",
+            "Content-Length: 4\r\nTransfer-Encoding: chunked\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk",
+        ) => H2Error::HeaderSecurity(SecureError::ContentLengthAndTransferEncoding);
         b"CONNECT ex.com:443 HTTP/1.1\r\nHost: ex.com:443\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n".to_vec() => H2Error::InvalidH2cUpgrade;
         req("GET / HTTP/1.0", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk") => H2Error::InvalidH2cUpgrade; upg[..20].to_vec() => H2Error::Incomplete;
     }
@@ -335,7 +399,12 @@ fn flow_control_replenishment_stream_leaks_and_flood_guards() {
     assert_eq!((conn.conn_recv_window(), conn.stream_recv_window(1), conn.stream_send_window(1)), (65_535, Some(65_535), Some(65_535)));
     conn.feed_frame(&[0, 0, 5, 0, FrameFlags::PADDED, 0, 0, 0, 1, 0, b'a', b'b', b'c', b'd']).unwrap();
     assert_eq!((conn.conn_recv_window(), conn.stream_recv_window(1), conn.feed_frame(&wu_f(2, 10))), (65_530, Some(65_530), Err(H2Error::ProtocolError)));
-    check_table! { |(sid, inc)| conn.replenish_recv_window(sid, inc); (0, 0) => Err(H2Error::WindowOverflow); (0, MAX_WINDOW_SIZE) => Err(H2Error::WindowOverflow); (2, 100) => Err(H2Error::ProtocolError); (3, 100) => Err(H2Error::ProtocolError); }
+    check_table! { |(sid, inc)| conn.replenish_recv_window(sid, inc);
+        (0, 0) => Err(H2Error::WindowOverflow);
+        (0, MAX_WINDOW_SIZE) => Err(H2Error::WindowOverflow);
+        (2, 100) => Err(H2Error::ProtocolError);
+        (3, 100) => Err(H2Error::ProtocolError);
+    }
     let (mut c1, bad_blk) = (common::srv_cfg(common::h2_cfg().with_max_concurrent_streams(1).with_max_continuation_frames(1)), encode_req(&mut HpackEncoder::new(0), &[(b":method", b"GET"), (b":path", b"/")]));
     for sid in [1u32, 3, 5] {
         assert_eq!(
@@ -596,9 +665,15 @@ fn rfc8441_extended_connect_setting_and_validation() {
         (Some(b"websocket".as_slice()), Some(b"https".as_slice()), Some(b"/chat".as_slice()), Some(b"ws.example.com".as_slice()))
     );
     check_table! { |(p, cfg): (&[Hdr<'_>], &SecureConfig)| validate_h2_request(&scratch_of(p), cfg).map(|_| ());
-        (ws_hdrs, &cfg_off) => Err(H2Error::InvalidPseudoHeader); (&[(b":method", b"GET"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")], &cfg_on) => Err(H2Error::InvalidPseudoHeader);
-        (&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":authority", b"ex.com"), (b":path", b"/chat")], &cfg_on) => Err(H2Error::InvalidPseudoHeader); (&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex.com")], &cfg_on) => Err(H2Error::InvalidPseudoHeader);
-        (&[(b":method", b"CONNECT"), (b":protocol", b""), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")], &cfg_on) => Err(H2Error::InvalidPseudoHeader); (&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/"), (b"content-length", b"4")], &cfg_on) => Err(H2Error::HeaderSecurity(SecureError::UnexpectedBody));
+        (ws_hdrs, &cfg_off) => Err(H2Error::InvalidPseudoHeader);
+        (&[(b":method", b"GET"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")], &cfg_on) => Err(H2Error::InvalidPseudoHeader);
+        (&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":authority", b"ex.com"), (b":path", b"/chat")], &cfg_on) => Err(H2Error::InvalidPseudoHeader);
+        (&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex.com")], &cfg_on) => Err(H2Error::InvalidPseudoHeader);
+        (&[(b":method", b"CONNECT"), (b":protocol", b""), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")], &cfg_on) => Err(H2Error::InvalidPseudoHeader);
+        (
+            &[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/"), (b"content-length", b"4")],
+            &cfg_on,
+        ) => Err(H2Error::HeaderSecurity(SecureError::UnexpectedBody));
     }
 }
 #[test]
@@ -932,7 +1007,10 @@ fn frame_decode_fast_and_slow_path_edge_cases() {
         &[0, 0x40, 0x01, 0x0, 0, 0, 0, 0, 1] => Err(H2Error::FrameSizeError); &[0, 0, 4, 0x0, 0, 0, 0, 0, 1, 1, 2] => Err(H2Error::Incomplete);
         &[0, 0, 2, 0x0, 0x01, 0x80, 0, 0, 5, b'o', b'k'] => Ok((Frame::Data { stream_id: 5, end_stream: true, data: b"ok", pad_len: 0 }, 11));
         &[0, 0, 3, 0x0, FrameFlags::PADDED, 0, 0, 0, 5, 0, b'o', b'k'] => Ok((Frame::Data { stream_id: 5, end_stream: false, data: b"ok", pad_len: 0 }, 12));
-        &[0, 0, 2, 0x1, FrameFlags::PADDED | FrameFlags::END_HEADERS, 0, 0, 0, 5, 0, 0x82] => Ok((Frame::Headers { stream_id: 5, end_stream: false, end_headers: true, priority: None, header_block: &[0x82], pad_len: 0 }, 11));
+        &[0, 0, 2, 0x1, FrameFlags::PADDED | FrameFlags::END_HEADERS, 0, 0, 0, 5, 0, 0x82] => Ok((
+            Frame::Headers { stream_id: 5, end_stream: false, end_headers: true, priority: None, header_block: &[0x82], pad_len: 0 },
+            11,
+        ));
     }
 }
 #[test]
@@ -1081,7 +1159,14 @@ fn rfc9218_priority_scheduler_header_parsing_and_encoding() {
 #[test]
 fn h2c_hop_by_hop_stripping_error_scopes_and_preface_enforcement() {
     let settings_b64 = String::from_utf8(b64url_encode_no_pad(&[0, 3, 0, 0, 0, 100])).unwrap();
-    let req_hop = format!("GET /items HTTP/1.1\r\nHost: secure.example:443\r\nConnection: Upgrade, HTTP2-Settings, X-Hop-A, x-hop-b\r\nUpgrade: h2c\r\nHTTP2-Settings: {settings_b64}\r\nX-Hop-A: secret\r\nX-Hop-B: drop-me\r\nX-Keep: yes\r\n\r\n");
+    let req_hop = format!(
+        concat!(
+            "GET /items HTTP/1.1\r\nHost: secure.example:443\r\n",
+            "Connection: Upgrade, HTTP2-Settings, X-Hop-A, x-hop-b\r\nUpgrade: h2c\r\n",
+            "HTTP2-Settings: {}\r\nX-Hop-A: secret\r\nX-Hop-B: drop-me\r\nX-Keep: yes\r\n\r\n",
+        ),
+        settings_b64,
+    );
     let (conn_hop, head_hop, _) = upg_ok(common::h2_cfg(), req_hop.as_bytes());
     assert!(
         head_hop.scheme(conn_hop.header_scratch()) == Some(b"http".as_slice())
@@ -1269,7 +1354,11 @@ fn pre_ack_settings_grace_scheduler_cleanup_and_decoder_max_table_size() {
     bad_upd.push(0x82);
     encode_int(256, 5, 0x20, &mut ok_upd);
     ok_upd.push(0x82);
-    check_table! { |b: &[u8]| dec.decode_into(b, &mut scratch, 65_536); &[0x82] => Err(H2Error::InvalidDynamicTableSizeUpdate); &[] => Err(H2Error::InvalidDynamicTableSizeUpdate); &bad_upd => Err(H2Error::InvalidDynamicTableSizeUpdate); }
+    check_table! { |b: &[u8]| dec.decode_into(b, &mut scratch, 65_536);
+        &[0x82] => Err(H2Error::InvalidDynamicTableSizeUpdate);
+        &[] => Err(H2Error::InvalidDynamicTableSizeUpdate);
+        &bad_upd => Err(H2Error::InvalidDynamicTableSizeUpdate);
+    }
     for b in [&ok_upd[..], &[0x82][..]] {
         dec.decode_into(b, &mut scratch, 65_536).unwrap();
         assert_eq!(scratch.get(0), Some((b":method".as_slice(), b"GET".as_slice())));
@@ -1415,7 +1504,12 @@ fn o1_cold_queues_h2c_extra_hops_fairness_antithrash_and_bdp() {
         s.send_rst_stream(1, ErrorCode::Cancel, &mut out).unwrap();
     }
     assert!(matches!(s.feed_frame(&data_f(3, false, b"late")), Ok((H2Event::Ignored { frame_type: FrameType::Data, stream_id: 3 }, _))));
-    let upg = b"GET /v1/test HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade, HTTP2-Settings, X-Hop-One, X-Hop-Two\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAgAA\r\nX-Hop-One: drop\r\nX-Keep: yes\r\nX-Hop-Two: drop2\r\n\r\n";
+    let upg = concat!(
+        "GET /v1/test HTTP/1.1\r\nHost: api.example.com\r\n",
+        "Connection: Upgrade, HTTP2-Settings, X-Hop-One, X-Hop-Two\r\nUpgrade: h2c\r\n",
+        "HTTP2-Settings: AAMAAABkAAQAAgAA\r\nX-Hop-One: drop\r\nX-Keep: yes\r\nX-Hop-Two: drop2\r\n\r\n",
+    )
+    .as_bytes();
     let (h2c_conn, head, consumed) = upg_ok(common::h2_cfg(), upg);
     assert_eq!(
         (consumed, head.regular_headers(h2c_conn.header_scratch()).iter().map(|h| (h.name.as_slice(h2c_conn.header_scratch().buffer()), h.value.as_slice(h2c_conn.header_scratch().buffer()))).collect::<Vec<_>>()),
@@ -2016,9 +2110,12 @@ fn flood_guards_flow_control_and_forbidden_trailers() {
     assert!(sf.release_capacity(1, 32_768, &mut wire).unwrap() > 0 && pf(&wire).0 == Frame::WindowUpdate { stream_id: 1, increment: 32_768 });
     let (mut c_tr, mut w_tr, mut dec, mut scratch, cfg) = (cli(), Vec::new(), HpackDecoder::default(), HeaderBlockScratch::new(), SecureConfig::new());
     let sid = c_tr.send_request(&post4(b"tr.example", b"/t"), false, &mut w_tr).unwrap();
-    for name in b"authorization cache-control content-encoding content-type content-length host max-forwards range if-match if-none-match expires location trailer te upgrade cookie set-cookie www-authenticate proxy-authorization"
-        .split(|&b| b == b' ')
-    {
+    let forbidden_trailers = concat!(
+        "authorization cache-control content-encoding content-type content-length host max-forwards ",
+        "range if-match if-none-match expires location trailer te upgrade cookie set-cookie ",
+        "www-authenticate proxy-authorization",
+    );
+    for name in forbidden_trailers.as_bytes().split(|&b| b == b' ') {
         assert_eq!(c_tr.send_trailers(sid, &[(name, b"v")], &mut w_tr), Err(H2Error::ForbiddenHeader));
         dec.decode_into(&enc_headers(&[(name, b"v")], 4096), &mut scratch, 65_536).unwrap();
         assert_eq!(validate_h2_trailers(&scratch, &cfg), Err(H2Error::ForbiddenHeader));
@@ -2452,7 +2549,13 @@ fn h2c_bounded_detection_connection_exclusions_and_single_pass_spill_promotion()
     warm.feed_frame(&req_f(1, b"GET", b"/warm-slab", true)).unwrap();
     let extra: String = (0..26).map(|i| format!("X-Hdr-{i:02}: val-{i:02}-0123456789abcdef\r\n")).collect();
     let spill_raw = format!(
-        "POST /promote HTTP/1.1\r\nHost: promote.example\r\nConnection: Upgrade, HTTP2-Settings, X-Strip\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nContent-Length: 0\r\nX-Strip: gone\r\nPriority: u=1, i\r\n{extra}\r\n"
+        concat!(
+            "POST /promote HTTP/1.1\r\nHost: promote.example\r\n",
+            "Connection: Upgrade, HTTP2-Settings, X-Strip\r\nUpgrade: h2c\r\n",
+            "HTTP2-Settings: AAMAAABk\r\nContent-Length: 0\r\nX-Strip: gone\r\n",
+            "Priority: u=1, i\r\n{}\r\n",
+        ),
+        extra,
     );
     let (h_warm, n_warm) = warm.from_h2c_upgrade_into(common::h2_cfg(), spill_raw.as_bytes()).unwrap();
     assert_eq!(

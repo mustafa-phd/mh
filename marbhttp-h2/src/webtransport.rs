@@ -30,22 +30,20 @@ use crate::{
     validate::H2RequestHead,
 };
 use alloc::vec::Vec;
-use marbhttp_header_secure::{
-    binary_http::{as_dyn_sink, write_atomic, IntMap},
-    capsule::{decode_raw_capsule, encode_raw_capsule_header},
-    uri::parse_authority_bytes,
-    varint::{decode_varint, encode_varint, varint_len, VarIntError, MAX_VARINT},
-    webtransport::{self as wt, WtProtocolError},
-    ByteSink,
-};
-
-use marbhttp_header_secure::webtransport::advance_flow_counter;
 pub use marbhttp_header_secure::webtransport::{
     check_same_origin, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, wt_stream_dir, wt_stream_is_bidi,
     wt_stream_is_client, OriginPolicy, WebTransportRequest, WebTransportSessionState, WebTransportStreamDir, CAPSULE_TYPE_WT_CLOSE_SESSION, CAPSULE_TYPE_WT_DATA_BLOCKED, CAPSULE_TYPE_WT_DRAIN_SESSION,
     CAPSULE_TYPE_WT_MAX_DATA, CAPSULE_TYPE_WT_MAX_STREAMS_BIDI, CAPSULE_TYPE_WT_MAX_STREAMS_UNI, CAPSULE_TYPE_WT_MAX_STREAM_DATA, CAPSULE_TYPE_WT_RESET_STREAM, CAPSULE_TYPE_WT_STOP_SENDING, CAPSULE_TYPE_WT_STREAM,
     CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI, CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI, CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED, CAPSULE_TYPE_WT_STREAM_FIN, ORIGIN_HEADER, PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER,
     WT_CLOSE_MESSAGE_MAX_LEN, WT_MAX_STREAMS_LIMIT, WT_PROTOCOL_HEADER,
+};
+use marbhttp_header_secure::{
+    binary_http::{as_dyn_sink, write_atomic, IntMap},
+    capsule::{decode_raw_capsule, encode_raw_capsule_header},
+    uri::parse_authority_bytes,
+    varint::{decode_varint, encode_varint, varint_len, VarIntError, MAX_VARINT},
+    webtransport::{self as wt, advance_flow_counter, WtProtocolError},
+    ByteSink,
 };
 const fn map_wt_err(err: WtProtocolError) -> H2Error {
     match err {
@@ -160,18 +158,7 @@ fn decode_single_varint_exact(buf: &[u8]) -> Result<u64, H2Error> {
 }
 fn decode_pair_varint_exact(buf: &[u8]) -> Result<(u64, u64), H2Error> {
     let (v0, n0) = decode_varint(buf).map_err(map_varint_err)?;
-    let (v1, n1) = decode_varint(&buf[n0..]).map_err(map_varint_err)?;
-    ensure!(n0 + n1 == buf.len(), H2Error::CapsuleError);
-    Ok((v0, v1))
-}
-fn decode_stream_limit_exact(buf: &[u8]) -> Result<u64, H2Error> {
-    let max_streams = decode_single_varint_exact(buf)?;
-    ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
-    Ok(max_streams)
-}
-fn validate_close_message(message: &[u8]) -> Result<(), H2Error> {
-    ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError);
-    Ok(())
+    Ok((v0, decode_single_varint_exact(&buf[n0..])?))
 }
 /// Decodes a typed [`WtCapsule`] from a generic RFC 9297 [`Capsule`].
 pub fn decode_wt_capsule<'a>(capsule: &Capsule<'a>) -> Result<WtCapsule<'a>, H2Error> {
@@ -188,17 +175,20 @@ fn decode_wt_capsule_parts<'a>(capsule_type: u64, value: &'a [u8]) -> Result<WtC
         CAPSULE_TYPE_WT_STOP_SENDING => decode_pair_varint_exact(value).map(|(stream_id, error_code)| WtCapsule::StopSending { stream_id, error_code }),
         CAPSULE_TYPE_WT_MAX_DATA => decode_single_varint_exact(value).map(|max_data| WtCapsule::MaxData { max_data }),
         CAPSULE_TYPE_WT_MAX_STREAM_DATA => decode_pair_varint_exact(value).map(|(stream_id, max_stream_data)| WtCapsule::MaxStreamData { stream_id, max_stream_data }),
-        CAPSULE_TYPE_WT_MAX_STREAMS_BIDI | CAPSULE_TYPE_WT_MAX_STREAMS_UNI => {
-            decode_stream_limit_exact(value).map(|max_streams| WtCapsule::MaxStreams { bidi: capsule_type == CAPSULE_TYPE_WT_MAX_STREAMS_BIDI, max_streams })
+        CAPSULE_TYPE_WT_MAX_STREAMS_BIDI | CAPSULE_TYPE_WT_MAX_STREAMS_UNI | CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI | CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI => {
+            let max_streams = decode_single_varint_exact(value)?;
+            ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
+            Ok(if matches!(capsule_type, CAPSULE_TYPE_WT_MAX_STREAMS_BIDI | CAPSULE_TYPE_WT_MAX_STREAMS_UNI) {
+                WtCapsule::MaxStreams { bidi: capsule_type == CAPSULE_TYPE_WT_MAX_STREAMS_BIDI, max_streams }
+            } else {
+                WtCapsule::StreamsBlocked { bidi: capsule_type == CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI, max_streams }
+            })
         }
         CAPSULE_TYPE_WT_DATA_BLOCKED => decode_single_varint_exact(value).map(|max_data| WtCapsule::DataBlocked { max_data }),
         CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED => decode_pair_varint_exact(value).map(|(stream_id, max_stream_data)| WtCapsule::StreamDataBlocked { stream_id, max_stream_data }),
-        CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI | CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI => {
-            decode_stream_limit_exact(value).map(|max_streams| WtCapsule::StreamsBlocked { bidi: capsule_type == CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI, max_streams })
-        }
         CAPSULE_TYPE_WT_CLOSE_SESSION => {
             let (code_bytes, message) = value.split_first_chunk::<4>().ok_or(H2Error::CapsuleError)?;
-            validate_close_message(message)?;
+            ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError);
             Ok(WtCapsule::CloseSession { error_code: u32::from_be_bytes(*code_bytes), message })
         }
         CAPSULE_TYPE_WT_DRAIN_SESSION => {
@@ -233,7 +223,7 @@ pub(crate) fn encode_wt_capsule_parts<'a>(capsule: &WtCapsule<'a>, prefix_buf: &
             plen = encode_varint(max_streams, &mut pre).map_err(map_varint_err)?;
         }
         WtCapsule::CloseSession { error_code, message } => {
-            validate_close_message(message)?;
+            ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError);
             pre[..4].copy_from_slice(&error_code.to_be_bytes());
             (plen, body) = (4, message);
         }
@@ -290,8 +280,8 @@ define_wt_config! {
     peer_initial_max_stream_data_uni: u64 = 262_144, with_peer_initial_max_stream_data_uni(v) = if v > MAX_VARINT { MAX_VARINT } else { v }, "Peer initial per-stream receive limit for uni streams.";
     peer_initial_max_streams_bidi: u64 = 64, with_peer_initial_max_streams_bidi(v) = if v > WT_MAX_STREAMS_LIMIT { WT_MAX_STREAMS_LIMIT } else { v }, "Peer initial max cumulative local bidi streams.";
     peer_initial_max_streams_uni: u64 = 64, with_peer_initial_max_streams_uni(v) = if v > WT_MAX_STREAMS_LIMIT { WT_MAX_STREAMS_LIMIT } else { v }, "Peer initial max cumulative local uni streams.";
-    max_capsule_len: usize = 65_536, with_max_capsule_len(v) = v, "Anti-DoS cap on a single decoded WebTransport capsule payload in bytes (default 64 KiB).";
-    max_datagram_len: usize = 65_535, with_max_datagram_len(v) = v, "Anti-DoS cap on a single WebTransport `DATAGRAM` capsule payload in bytes (default 65_535).";
+    max_capsule_len: usize = 65_536, with_max_capsule_len(v) = if (v as u64) > MAX_VARINT { MAX_VARINT as usize } else { v }, "Anti-DoS cap on a single decoded WebTransport capsule payload in bytes (default 64 KiB).";
+    max_datagram_len: usize = 65_535, with_max_datagram_len(v) = if (v as u64) > MAX_VARINT { MAX_VARINT as usize } else { v }, "Anti-DoS cap on a WebTransport `DATAGRAM` capsule payload in bytes (default 65_535).";
     max_tracked_streams: usize = 256, with_max_tracked_streams(v) = v, "Anti-DoS upper bound on concurrently tracked WebTransport stream entries in memory (default `256`).";
 }
 
@@ -316,14 +306,6 @@ impl WtStreamEntry {
     const fn is_closed(self) -> bool {
         self.recv_closed() && self.send_fin
     }
-}
-#[inline(always)]
-const fn dir_idx(dir: WebTransportStreamDir) -> usize {
-    matches!(dir, WebTransportStreamDir::Uni) as usize
-}
-#[inline(always)]
-const fn sid_dir_idx(stream_id: u64) -> usize {
-    ((stream_id >> 1) & 1) as usize
 }
 #[derive(Clone, Debug, Default)]
 struct WtFlowState {
@@ -361,6 +343,7 @@ impl WebTransportSession {
             .into_iter()
             .for_each(|v| *v = (*v).min(MAX_VARINT));
         [&mut c.initial_max_streams_bidi, &mut c.initial_max_streams_uni, &mut c.peer_initial_max_streams_bidi, &mut c.peer_initial_max_streams_uni].into_iter().for_each(|v| *v = (*v).min(WT_MAX_STREAMS_LIMIT));
+        (c.max_capsule_len, c.max_datagram_len) = (c.max_capsule_len.min(MAX_VARINT as usize), c.max_datagram_len.min(MAX_VARINT as usize));
         let (local_max_data, peer_max_data) = (config.initial_max_data, config.peer_initial_max_data);
         let (local_max_streams, peer_max_streams) = ([config.initial_max_streams_bidi, config.initial_max_streams_uni], [config.peer_initial_max_streams_bidi, config.peer_initial_max_streams_uni]);
         let streams = if seed != 0 { IntMap::with_seed(seed) } else { IntMap::new() };
@@ -376,8 +359,10 @@ impl WebTransportSession {
         #[inline] const session_send_bytes(&self) -> u64 => self.flow.session_send_bytes, "Returns cumulative sent stream payload bytes across the session.";
         #[inline] const local_max_data(&self) -> u64 => self.local_max_data, "Returns the local session-level receive data limit (`WT_MAX_DATA`).";
         #[inline] const peer_max_data(&self) -> u64 => self.peer_max_data, "Returns the peer's advertised session-level receive data limit.";
-        #[inline] const local_max_streams(&self, dir: WebTransportStreamDir) -> u64 => self.local_max_streams[dir_idx(dir)], "Returns the local cumulative peer-initiated stream limit for `dir`.";
-        #[inline] const peer_max_streams(&self, dir: WebTransportStreamDir) -> u64 => self.peer_max_streams[dir_idx(dir)], "Returns the peer's advertised cumulative stream limit for locally-initiated `dir` streams.";
+        #[inline] const local_max_streams(&self, dir: WebTransportStreamDir) -> u64 => self.local_max_streams[matches!(dir, WebTransportStreamDir::Uni) as usize],
+            "Returns the local cumulative peer-initiated stream limit for `dir`.";
+        #[inline] const peer_max_streams(&self, dir: WebTransportStreamDir) -> u64 => self.peer_max_streams[matches!(dir, WebTransportStreamDir::Uni) as usize],
+            "Returns the peer's advertised cumulative stream limit for locally-initiated `dir` streams.";
         #[inline] stream_recv_window(&self, stream_id: u64) -> Option<(u64, u64)> => self.streams.get(stream_id).map(|e| (e.recv_bytes, e.recv_max_data)), "Returns `(recv_bytes, recv_max_data)` if tracked.";
         #[inline] stream_send_window(&self, stream_id: u64) -> Option<(u64, u64)> => self.streams.get(stream_id).map(|e| (e.send_bytes, e.send_max_data)), "Returns `(send_bytes, send_max_data)` if tracked.";
     }
@@ -409,7 +394,7 @@ impl WebTransportSession {
     }
     fn check_stream_id_bounds(&self, stream_id: u64) -> Result<(), H2Error> {
         ensure!(stream_id <= MAX_VARINT, H2Error::InvalidStreamId);
-        let (seq, di) = (stream_id >> 2, sid_dir_idx(stream_id));
+        let (seq, di) = (stream_id >> 2, ((stream_id >> 1) & 1) as usize);
         if self.is_local_stream(stream_id) {
             ensure!(seq < self.flow.next_local_seq[di], H2Error::InvalidStreamId);
         } else {
@@ -417,37 +402,29 @@ impl WebTransportSession {
         }
         Ok(())
     }
-    fn max_ooo_intervals(&self) -> usize {
-        self.config.max_tracked_streams.saturating_mul(2).max(64)
+    fn peer_closed_pos(&self, stream_id: u64) -> Option<(u64, usize, usize)> {
+        (!self.is_local_stream(stream_id)).then(|| {
+            let (seq, di) = (stream_id >> 2, ((stream_id >> 1) & 1) as usize);
+            (seq, di, self.flow.closed_peer[di].partition_point(|&(s, _)| s <= seq))
+        })
     }
     fn is_peer_stream_closed(&self, stream_id: u64) -> bool {
-        if self.is_local_stream(stream_id) {
-            return false;
-        }
-        let (seq, di) = (stream_id >> 2, sid_dir_idx(stream_id));
-        let ivs = &self.flow.closed_peer[di];
-        let idx = ivs.partition_point(|&(s, _)| s <= seq);
-        seq < self.flow.closed_peer_watermark[di] || (idx > 0 && seq < ivs[idx - 1].1)
+        let Some((seq, di, idx)) = self.peer_closed_pos(stream_id) else { return false };
+        seq < self.flow.closed_peer_watermark[di] || (idx > 0 && seq < self.flow.closed_peer[di][idx - 1].1)
     }
     fn can_mark_peer_stream_closed(&self, stream_id: u64) -> bool {
-        if self.is_local_stream(stream_id) {
-            return true;
-        }
-        let (seq, di) = (stream_id >> 2, sid_dir_idx(stream_id));
+        let Some((seq, di, idx)) = self.peer_closed_pos(stream_id) else { return true };
         let ivs = &self.flow.closed_peer[di];
-        if seq <= self.flow.closed_peer_watermark[di] || ivs.len() < self.max_ooo_intervals() {
-            return true;
-        }
-        let idx = ivs.partition_point(|&(s, _)| s <= seq);
-        (idx > 0 && seq <= ivs[idx - 1].1) || (idx < ivs.len() && seq.saturating_add(1) == ivs[idx].0)
+        seq <= self.flow.closed_peer_watermark[di]
+            || ivs.len() < self.config.max_tracked_streams.saturating_mul(2).max(64)
+            || (idx > 0 && seq <= ivs[idx - 1].1)
+            || (idx < ivs.len() && seq.saturating_add(1) == ivs[idx].0)
     }
     fn mark_peer_stream_closed(&mut self, stream_id: u64) -> Result<(), H2Error> {
-        if self.is_local_stream(stream_id) {
-            return Ok(());
-        }
-        let (seq, di, max_ooo) = (stream_id >> 2, sid_dir_idx(stream_id), self.max_ooo_intervals());
+        let Some((seq, di, idx)) = self.peer_closed_pos(stream_id) else { return Ok(()) };
+        let max_ooo = self.config.max_tracked_streams.saturating_mul(2).max(64);
         let (wm, ivs) = (&mut self.flow.closed_peer_watermark[di], &mut self.flow.closed_peer[di]);
-        if seq < *wm {
+        if seq < *wm || (idx > 0 && seq < ivs[idx - 1].1) {
             return Ok(());
         }
         if seq == *wm {
@@ -455,10 +432,6 @@ impl WebTransportSession {
             if ivs.first().is_some_and(|&(s, _)| s == *wm) {
                 *wm = ivs.remove(0).1;
             }
-            return Ok(());
-        }
-        let idx = ivs.partition_point(|&(s, _)| s <= seq);
-        if idx > 0 && seq < ivs[idx - 1].1 {
             return Ok(());
         }
         match (idx > 0 && ivs[idx - 1].1 == seq, idx < ivs.len() && ivs[idx].0 == seq.saturating_add(1)) {
@@ -496,23 +469,11 @@ impl WebTransportSession {
         }
         Ok(())
     }
-    fn ensure_recv_stream(&self, stream_id: u64) -> Result<(), H2Error> {
-        self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
-        self.check_stream_id_bounds(stream_id)
-    }
-    fn track_new_peer_stream(&mut self, stream_id: u64, entry: WtStreamEntry) -> Result<(), H2Error> {
-        if entry.is_closed() {
-            return self.mark_peer_stream_closed(stream_id);
-        }
-        ensure!(self.streams.len() < self.config.max_tracked_streams, H2Error::MaxConcurrentStreamsExceeded);
-        self.streams.insert(stream_id, entry);
-        Ok(())
-    }
     /// Allocates and tracks a new locally-initiated WebTransport stream ID with the appropriate role parity.
     pub fn open_stream(&mut self, dir: WebTransportStreamDir) -> Result<u64, H2Error> {
         ensure!(self.state == WebTransportSessionState::Active, H2Error::RefusedStream);
         ensure!(self.streams.len() < self.config.max_tracked_streams, H2Error::MaxConcurrentStreamsExceeded);
-        let di = dir_idx(dir);
+        let di = matches!(dir, WebTransportStreamDir::Uni) as usize;
         let seq = self.flow.next_local_seq[di];
         let next_seq = seq.checked_add(1).ok_or(H2Error::MaxConcurrentStreamsExceeded)?;
         ensure!(next_seq <= self.peer_max_streams[di] && next_seq <= WT_MAX_STREAMS_LIMIT, H2Error::MaxConcurrentStreamsExceeded);
@@ -524,7 +485,8 @@ impl WebTransportSession {
         Ok(stream_id)
     }
     fn apply_recv_capsule(&mut self, stream_id: u64, allow_closed: bool, fin: bool, update: impl FnOnce(&mut WtStreamEntry) -> Result<(), H2Error>) -> Result<(), H2Error> {
-        self.ensure_recv_stream(stream_id)?;
+        self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
+        self.check_stream_id_bounds(stream_id)?;
         if let Some(&entry) = self.streams.get(stream_id) {
             if entry.recv_closed() {
                 return if allow_closed { Ok(()) } else { Err(H2Error::StreamClosed) };
@@ -543,7 +505,12 @@ impl WebTransportSession {
         } else {
             let mut entry = self.default_entry(stream_id);
             update(&mut entry)?;
-            self.track_new_peer_stream(stream_id, entry)?;
+            if entry.is_closed() {
+                self.mark_peer_stream_closed(stream_id)?;
+            } else {
+                ensure!(self.streams.len() < self.config.max_tracked_streams, H2Error::MaxConcurrentStreamsExceeded);
+                self.streams.insert(stream_id, entry);
+            }
         }
         Ok(())
     }
@@ -553,17 +520,25 @@ impl WebTransportSession {
         match *capsule {
             WtCapsule::Datagram { payload } => ensure!(payload.len() <= self.config.max_datagram_len, H2Error::CapsuleError),
             WtCapsule::Stream { stream_id, data, fin } => {
-                let data_len = data.len() as u64;
-                let next_session_recv = advance_flow_counter(self.flow.session_recv_bytes, data_len, self.local_max_data, H2Error::FlowControlError)?;
+                let (data_len, sess_recv, sess_max) = (data.len() as u64, self.flow.session_recv_bytes, self.local_max_data);
+                let mut next_session_recv = sess_recv;
                 self.apply_recv_capsule(stream_id, false, fin, |e| {
+                    next_session_recv = advance_flow_counter(sess_recv, data_len, sess_max, H2Error::FlowControlError)?;
                     e.recv_bytes = advance_flow_counter(e.recv_bytes, data_len, e.recv_max_data, H2Error::StreamFlowControlError)?;
                     e.recv_fin |= fin;
                     Ok(())
                 })?;
                 self.flow.session_recv_bytes = next_session_recv;
             }
-            WtCapsule::ResetStream { stream_id, error_code } => self.apply_recv_capsule(stream_id, true, true, |e| Ok((e.recv_reset, e.recv_fin) = (Some(error_code), true)))?,
+            WtCapsule::ResetStream { stream_id, error_code } => {
+                ensure!(error_code <= MAX_VARINT, H2Error::CapsuleError);
+                self.apply_recv_capsule(stream_id, true, true, |e| {
+                    (e.recv_reset, e.recv_fin) = (Some(error_code), true);
+                    Ok(())
+                })?;
+            }
             WtCapsule::StopSending { stream_id, error_code } => {
+                ensure!(error_code <= MAX_VARINT, H2Error::CapsuleError);
                 self.ensure_stream_dir(stream_id, self.can_send_on(stream_id))?;
                 self.update_tracked_stream(stream_id, |e| _ = e.send_stopped.get_or_insert(error_code))?;
             }
@@ -586,7 +561,10 @@ impl WebTransportSession {
                 self.check_stream_id_bounds(stream_id)?;
             }
             WtCapsule::StreamsBlocked { max_streams, .. } => ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError),
-            WtCapsule::CloseSession { error_code, message } => (validate_close_message(message)?, self.close_session_state(error_code)).1,
+            WtCapsule::CloseSession { error_code, message } => {
+                ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError);
+                self.close_session_state(error_code);
+            }
             WtCapsule::DrainSession {} if self.state == WebTransportSessionState::Active => self.state = WebTransportSessionState::Draining,
             WtCapsule::DrainSession {} | WtCapsule::Unknown { .. } => {}
         }
@@ -600,7 +578,7 @@ impl WebTransportSession {
         Ok(wt)
     }
     fn get_tracked_or_err(&self, stream_id: u64) -> Result<WtStreamEntry, H2Error> {
-        let closed = (self.is_local_stream(stream_id) && (stream_id >> 2) < self.flow.next_local_seq[sid_dir_idx(stream_id)]) || self.is_peer_stream_closed(stream_id);
+        let closed = (self.is_local_stream(stream_id) && (stream_id >> 2) < self.flow.next_local_seq[((stream_id >> 1) & 1) as usize]) || self.is_peer_stream_closed(stream_id);
         self.streams.get(stream_id).copied().ok_or(if closed { H2Error::StreamClosed } else { H2Error::InvalidStreamId })
     }
     fn prepare_send_stream(&self, stream_id: u64, check_stopped: bool, closing: bool, check_bounds: bool) -> Result<WtStreamEntry, H2Error> {
@@ -643,7 +621,8 @@ impl WebTransportSession {
     /// Transactionally encodes a `WT_STOP_SENDING` capsule into `out` without closing the local receive side early.
     pub fn send_stop_sending_capsule<S: ByteSink + ?Sized>(&mut self, stream_id: u64, error_code: u64, out: &mut S) -> Result<usize, H2Error> {
         self.ensure_open()?;
-        self.ensure_recv_stream(stream_id)?;
+        self.ensure_stream_dir(stream_id, self.can_receive_on(stream_id))?;
+        self.check_stream_id_bounds(stream_id)?;
         ensure!(self.streams.get(stream_id).map_or(!self.is_local_stream(stream_id) && !self.is_peer_stream_closed(stream_id), |e| !e.recv_closed()), H2Error::StreamClosed);
         encode_wt_capsule(&WtCapsule::StopSending { stream_id, error_code }, out)
     }
@@ -662,7 +641,7 @@ impl WebTransportSession {
     }
     /// Advances the local cumulative peer stream limit for `dir` and encodes a `WT_MAX_STREAMS` capsule into `out`.
     pub fn grant_max_streams<S: ByteSink + ?Sized>(&mut self, dir: WebTransportStreamDir, new_max_streams: u64, out: &mut S) -> Result<usize, H2Error> {
-        let di = dir_idx(dir);
+        let di = matches!(dir, WebTransportStreamDir::Uni) as usize;
         ensure!(self.state != WebTransportSessionState::Closed && new_max_streams <= WT_MAX_STREAMS_LIMIT && new_max_streams >= self.local_max_streams[di], H2Error::FlowControlError);
         encode_wt_capsule(&WtCapsule::MaxStreams { bidi: di == 0, max_streams: new_max_streams }, out).inspect(|_| self.local_max_streams[di] = new_max_streams)
     }
