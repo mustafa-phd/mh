@@ -292,13 +292,11 @@ pub(crate) fn set_simd_tier_cap(mask: u8) -> u8 {
 }
 #[cfg(target_arch = "aarch64")]
 pub(super) const FEAT_NEON: u8 = 1;
-#[cfg(all(target_arch = "aarch64", feature = "std", not(miri)))]
-pub(super) const FEAT_SVE2: u8 = 2;
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(super) fn aarch64_feature_bits() -> u8 {
     #[cfg(all(not(miri), feature = "std"))]
-    let raw = u8::from(std::arch::is_aarch64_feature_detected!("neon")) | (u8::from(std::arch::is_aarch64_feature_detected!("sve2")) * FEAT_SVE2);
+    let raw = u8::from(std::arch::is_aarch64_feature_detected!("neon"));
     #[cfg(all(not(miri), not(feature = "std")))]
     let raw = FEAT_NEON;
     #[cfg(miri)]
@@ -312,11 +310,6 @@ pub(super) fn aarch64_feature_bits() -> u8 {
 #[inline(always)]
 pub(super) fn allow_neon_fast() -> bool {
     (aarch64_feature_bits() & FEAT_NEON) != 0
-}
-#[cfg(all(target_arch = "aarch64", feature = "std", not(miri)))]
-#[inline(always)]
-pub(super) fn allow_sve2_fast() -> bool {
-    (aarch64_feature_bits() & FEAT_SVE2) != 0
 }
 macro_rules! cfg_x86_runtime {
     ($($i:item)+) => {
@@ -395,7 +388,7 @@ cfg_x86_runtime! {
 macro_rules! define_dispatch {
     (
         fn $name:ident $(<$($lt:lifetime,)? $($g:ident : $gb:path),*>)? (buf: &$($blt:lifetime)? [u8] $(, $arg:ident : $ty:ty)*) -> $ret:ty
-        { $a512:expr, $a2:expr, $s42:expr, $sve2:expr, $neon:expr, $sc:expr $(,)? }
+        { $a512:expr, $a2:expr, $s42:expr, $neon:expr, $sc:expr $(,)? }
     ) => {
         /// # Safety
         /// Caller must ensure any raw pointer arguments (`hstart..hend`) denote a valid, uniquely borrowed mutable `Header` range.
@@ -409,11 +402,7 @@ macro_rules! define_dispatch {
             }
             dispatch_tier_expr!(
                 c!($a512), c!($a2), c!($s42),
-                {
-                    #[cfg(all(feature = "std", not(miri)))]
-                    if allow_sve2_fast() { return c!($sve2); }
-                    if allow_neon_fast() { c!($neon) } else { c!($sc) }
-                },
+                if allow_neon_fast() { c!($neon) } else { c!($sc) },
                 c!($a2), c!($sc)
             )
         }
@@ -434,7 +423,7 @@ pub(super) fn hdr_ptrs(headers: &mut [MaybeUninit<Header>]) -> (*mut Header, *mu
 }
 define_dispatch! {
     fn dispatch_parse_simd_raw(buf: &[u8], out: &mut RequestHead, hstart: *mut Header, hend: *mut Header) -> u64 {
-        parse_request_tight, parse_request_avx2, parse_request_sse42, parse_request_sve2, parse_request_neon, scalar_parse_request
+        parse_request_tight, parse_request_avx2, parse_request_sse42, parse_request_neon, scalar_parse_request
     }
 }
 #[cfg(target_arch = "x86_64")]
@@ -479,10 +468,18 @@ def_try_native!(
 pub type CompatReqNative<'b> = Result<(&'b str, &'b str, u8, usize, usize), Error>;
 pub type CompatRespNative<'b> = Result<(u8, u16, &'b str, usize, usize), Error>;
 macro_rules! def_try_compat_native {
-    ($fn:ident, $Ret:ident, $a512:ident, $a2:ident) => {
+    ($fn:ident, $Ret:ident, $a512:ident, $a2:ident, $neon:ident) => {
         #[inline]
         pub(crate) fn $fn<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], headers: &mut InitBuf<'_, crate::Header<'b>>) -> Option<$Ret<'b>> {
             let _ = (&buf, &headers);
+            #[cfg(target_arch = "aarch64")]
+            let res = if allow_neon_fast() {
+                // SAFETY: NEON verified by `allow_neon_fast()`.
+                unsafe { $neon::<RESTORE_ON_ERR>(buf, headers.buf) }
+            } else {
+                None
+            };
+            #[cfg(not(target_arch = "aarch64"))]
             let res = try_x86_64_simd!($a512::<RESTORE_ON_ERR>(buf, headers.buf), $a2::<RESTORE_ON_ERR>(buf, headers.buf));
             if let Some(Ok((_, _, _, _, c))) = res {
                 // SAFETY: `parse_*_compat_native_*_inner` initialized `headers.buf[..c]` with `c <= headers.buf.len()`.
@@ -492,8 +489,8 @@ macro_rules! def_try_compat_native {
         }
     };
 }
-def_try_compat_native!(try_parse_request_compat_native, CompatReqNative, parse_request_compat_native_avx512_inner, parse_request_compat_native_avx2_inner);
-def_try_compat_native!(try_parse_response_compat_native, CompatRespNative, parse_response_compat_native_avx512_inner, parse_response_compat_native_avx2_inner);
+def_try_compat_native!(try_parse_request_compat_native, CompatReqNative, parse_request_compat_native_avx512_inner, parse_request_compat_native_avx2_inner, parse_request_compat_native_neon_inner);
+def_try_compat_native!(try_parse_response_compat_native, CompatRespNative, parse_response_compat_native_avx512_inner, parse_response_compat_native_avx2_inner, parse_response_compat_native_neon_inner);
 macro_rules! def_try_x64_or_neon {
     ($fn:ident ($($arg:ident : $ty:ty),*) -> $ret:ty; neon: $ne:expr; x64: $a5:expr, $a2:expr) => {
         #[inline]
@@ -866,7 +863,7 @@ def_dispatch_compat!(dispatch_parse_compat, RequestHead, (usize, (&'b str, &'b s
 });
 define_dispatch! {
     fn dispatch_parse_response_simd_raw(buf: &[u8], out: &mut ResponseHead, hstart: *mut Header, hend: *mut Header) -> u64 {
-        parse_response_tight, parse_response_avx2, parse_response_sse42, parse_response_sve2, parse_response_neon, scalar_parse_response
+        parse_response_tight, parse_response_avx2, parse_response_sse42, parse_response_neon, scalar_parse_response
     }
 }
 #[inline(always)]
@@ -886,12 +883,12 @@ pub(crate) fn dispatch_parse_response(buf: &[u8], out: &mut ResponseHead, header
 }
 define_dispatch! {
     fn dispatch_parse_fused_raw(buf: &[u8], out: &mut RequestHead, hstart: *mut Header, hend: *mut Header) -> (u64, u64) {
-        parse_request_tight_fused, parse_request_avx2_fused, parse_request_sse42_fused, parse_request_sve2_fused, parse_request_neon_fused, scalar_parse_request_fused
+        parse_request_tight_fused, parse_request_avx2_fused, parse_request_sse42_fused, parse_request_neon_fused, scalar_parse_request_fused
     }
 }
 define_dispatch! {
     fn dispatch_parse_response_fused_raw(buf: &[u8], out: &mut ResponseHead, hstart: *mut Header, hend: *mut Header) -> (u64, u64) {
-        parse_response_tight_fused, parse_response_avx2_fused, parse_response_sse42_fused, parse_response_sve2_fused, parse_response_neon_fused, scalar_parse_response_fused
+        parse_response_tight_fused, parse_response_avx2_fused, parse_response_sse42_fused, parse_response_neon_fused, scalar_parse_response_fused
     }
 }
 #[inline]
@@ -969,7 +966,7 @@ pub(crate) fn dispatch_parse_headers_compat<'b>(buf: &'b [u8], dst: &mut [crate:
     #[cfg(target_arch = "aarch64")]
     if buf.len() >= 16 && allow_neon_fast() {
         // SAFETY: NEON verified by `allow_neon_fast()`.
-        return unsafe { parse_headers_compat_native_neon(buf, 0, headers) };
+        return unsafe { parse_headers_compat_native_neon::<true>(buf, 0, headers) };
     }
     // SAFETY: `dispatch_parse_headers_from_raw` initializes `sp[..cnt]` with in-bounds ASCII header names.
     unsafe { parse_compat_in_place::<true, _>(buf, headers, |sp| dispatch_parse_headers_from_raw(buf, 0, sp)) }
@@ -1005,4 +1002,7 @@ define_tier_pair! {
     }
 }
 #[cfg(any())]
-pub use {crate::span::clear_headers_tail as zero_headers_tail, dispatch_parse_compat, dispatch_parse_response_compat, try_parse_headers_resume_ctl, BatchSlots as BatchSlot};
+pub use {
+    crate::span::clear_headers_tail as zero_headers_tail, allow_neon_fast as allow_sve2_fast, dispatch_parse_compat, dispatch_parse_response_compat, try_parse_headers_resume_ctl, BatchSlots as BatchSlot,
+    FEAT_NEON as FEAT_SVE2,
+};

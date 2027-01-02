@@ -482,7 +482,14 @@ def_neon_fn!(inline pub(crate) unsafe fn path_scan_neon_16<const FUSED: bool>(bu
 #[inline]
 pub(crate) fn path_scan_resume<const FUSED: bool>(buf: &[u8], pos: usize, path_ok: &mut bool) -> PathScan {
     let rem = buf.len().saturating_sub(pos);
-    dispatch_simd!(rem, avx512_min: 16, avx512: return path_scan_avx512_64::<FUSED>(buf, pos, path_ok), avx2: return path_scan_avx2_32::<FUSED>(buf, pos, path_ok), sse42: {}, neon: return path_scan_neon_16::<FUSED>(buf, pos, path_ok));
+    dispatch_simd!(
+        rem,
+        avx512_min: 16,
+        avx512: return path_scan_avx512_64::<FUSED>(buf, pos, path_ok),
+        avx2: return path_scan_avx2_32::<FUSED>(buf, pos, path_ok),
+        sse42: {},
+        neon: return path_scan_neon_16::<FUSED>(buf, pos, path_ok)
+    );
     path_scan_inner::<FUSED>(buf, pos, path_ok)
 }
 

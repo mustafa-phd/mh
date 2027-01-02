@@ -232,7 +232,9 @@ def_tier_wrappers!(
     blank_search_sse2,
     get_header_sse42,
     build_header_index_sse2,
-    has_folded_line_sse2
+    has_folded_line_sse2,
+    find_eol_sse2,
+    next_header_matches_batch_sse42
 );
 def_tier_wrappers!(
     neon,
@@ -597,9 +599,9 @@ pub(crate) fn extract_value_span_slow(buf: &[u8], v0: usize, he: usize) -> (Span
             he.saturating_sub(vs),
             avx512: break 'eol find_eol_avx512(buf, vs, he),
             avx2: break 'eol find_eol_avx2(buf, vs, he),
-            sse42: break 'eol find_eol_tier::<Sse2Block>(buf, vs, he),
+            sse42: break 'eol find_eol_sse2(buf, vs, he),
             neon: break 'eol find_eol_neon(buf, vs, he),
-            sse2: break 'eol find_eol_tier::<Sse2Block>(buf, vs, he)
+            sse2: break 'eol find_eol_sse2(buf, vs, he)
         );
         find_eol_swar(buf, vs, he)
     };
@@ -771,7 +773,7 @@ pub(crate) fn next_header_match(buf: &[u8], pos: usize, end: usize, name: &[u8],
 }
 /// # Safety
 /// Caller must verify CPU features required by `B` and `buf.len() >= B::LANES`, `he <= buf.len()`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 pub(crate) unsafe fn next_header_matches_batch_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8), out: &mut [Span]) -> (usize, usize) {
     let (nlen, cap, mut cnt) = (name.len(), out.len(), 0usize);
@@ -833,8 +835,9 @@ pub fn next_header_matches_batch(buf: &[u8], mut pos: usize, end: usize, name: &
             buf.len(),
             avx512: { let (a, np) = next_header_matches_batch_avx512(buf, pos, end, name, pre, &mut out[cnt..]); return (cnt + a, np); },
             avx2: { let (a, np) = next_header_matches_batch_avx2(buf, pos, end, name, pre, &mut out[cnt..]); return (cnt + a, np); },
-            sse42: {},
-            neon: { let (a, np) = next_header_matches_batch_neon(buf, pos, end, name, pre, &mut out[cnt..]); return (cnt + a, np); }
+            sse42: { let (a, np) = next_header_matches_batch_sse42(buf, pos, end, name, pre, &mut out[cnt..]); return (cnt + a, np); },
+            neon: { let (a, np) = next_header_matches_batch_neon(buf, pos, end, name, pre, &mut out[cnt..]); return (cnt + a, np); },
+            sse2: { let (a, np) = next_header_matches_batch_sse42(buf, pos, end, name, pre, &mut out[cnt..]); return (cnt + a, np); }
         );
     }
     while cnt < 8 && pos < end {
