@@ -18,9 +18,10 @@ use super::assets;
 use super::json::{write_entry_sep, write_json_latin1_bytes, write_json_latin1_inner, write_json_str, write_json_str_inner, write_kv_map, write_nl_indent, write_pretty_json, write_str_map};
 use super::mt19937::{append_fast_random_bytes, append_seeded_py_bytes, append_seeded_py_bytes_slice, generate_hex32, generate_uuid_v4, next_entropy_u64};
 use super::parity::{
-    accepts_any_type, caller_may_not_set, contains_header_ctl, content_type_refusal, cookie_attribute_name, cookie_domain_error, cookie_input_error, encode_location_uri, escape_html, format_py_g, format_set_cookie,
-    is_env_cookie, is_env_header_bytes, is_inert_media_type, is_true_param, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, parse_cookie_attributes, parse_integer, parse_seconds, prefers_json,
-    redirect_allowed, request_cookie_host, servable_status, set_cookie_error, status_phrase, unsafe_redirect_target, uri_to_iri_part_cow, whole_milliseconds, CookieAttrs, STATUS_REFUSAL,
+    accepts_any_type, caller_may_not_set, contains_cookie_attr_forbidden, contains_header_ctl, content_type_refusal, cookie_attribute_name, cookie_domain_error, cookie_input_error, encode_location_uri, escape_html,
+    format_py_g, format_set_cookie, is_env_cookie, is_env_header_bytes, is_inert_media_type, is_true_param, is_valid_cookie_name, is_valid_header_name, is_valid_uri_scheme, parse_cookie_attributes, parse_integer,
+    parse_seconds, prefers_json, quote_cookie_value, redirect_allowed, request_cookie_host, servable_status, set_cookie_error, status_phrase, unsafe_redirect_target, uri_to_iri_part_cow, whole_milliseconds, CookieAttrs,
+    STATUS_REFUSAL,
 };
 use super::{cached_http_date, compress_brotli, compress_gzip, compress_zlib, compress_zstd, return_large_buf, take_large_buf, ConnState, RespBody, MAX_IDLE_BUF_CAP};
 
@@ -1557,6 +1558,9 @@ fn handle_digest_auth(state: &mut ConnState, ctx: &ReqCtx<'_>, rest_range: (usiz
         return send_not_found(state, ctx);
     };
     let stale_after = stale_heap.as_deref().unwrap_or(stale_stack.as_str());
+    if contains_cookie_attr_forbidden(stale_after) {
+        return send_error_json(state, ctx, 400, "invalid digest stale_after");
+    }
 
     let require_cookie = query_param_first(ctx.query(&state.read_buf), "require-cookie").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "t" | "true"));
     let secure = is_secure_request(state);
@@ -1565,6 +1569,9 @@ fn handle_digest_auth(state: &mut ConnState, ctx: &ReqCtx<'_>, rest_range: (usiz
 
     let auth_hdr = state.req.get_header(&state.read_buf, b"Authorization").map(<[u8]>::to_vec);
     let parsed_creds = auth_hdr.as_deref().and_then(parse_digest_credentials);
+    if parsed_creds.as_ref().is_some_and(|c| contains_cookie_attr_forbidden(&c.nonce)) {
+        return send_error_json(state, ctx, 400, "invalid digest nonce");
+    }
 
     if parsed_creds.is_none() || (require_cookie && !has_cookie_hdr) {
         return send_digest_challenge(state, ctx, &DigestChallengeOpts { qop_mode, algorithm, stale: false, stale_after, last_nonce: None, secure });
@@ -1693,10 +1700,11 @@ fn parse_digest_credentials(auth_val: &[u8]) -> Option<DigestCreds> {
 }
 
 fn format_digest_cookie(k: &str, v: &str, secure: bool) -> String {
+    let safe_v = quote_cookie_value(v);
     if secure {
-        format!("{k}={v}; Secure; Path=/")
+        format!("{k}={safe_v}; Secure; Path=/")
     } else {
-        format!("{k}={v}; Path=/")
+        format!("{k}={safe_v}; Path=/")
     }
 }
 
