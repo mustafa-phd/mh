@@ -664,7 +664,7 @@ fn main() -> ExitCode {
 #[cfg(feature = "h3-quic")]
 mod h3_quic {
     use super::H3_GET_BODY;
-    use bench::loopback::quic_tls::{build_interop_client_config, build_pinned_client_config, build_server_config};
+    use bench::loopback::quic_tls::{build_interop_client_config, build_pinned_client_config, build_server_config, connect_h3_client};
     use marbhttp_h3::{H3Config, QuinnH3BidiStream, QuinnH3Connection, QuinnH3StreamFrame};
     use quinn::{ClientConfig, Endpoint};
     use std::fs;
@@ -816,21 +816,7 @@ mod h3_quic {
     }
 
     async fn fetch_h3_quic_get(addr: SocketAddr, sni: &str, path: &str, client_cfg: ClientConfig) -> Result<Vec<u8>, String> {
-        let bind_addr: SocketAddr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().map_err(|e| format!("bind addr: {e}"))?;
-        let mut client_ep = Endpoint::client(bind_addr).map_err(|e| format!("quic client bind: {e}"))?;
-        client_ep.set_default_client_config(client_cfg);
-        let raw_conn = tokio::time::timeout(Duration::from_secs(10), client_ep.connect(addr, sni).map_err(|e| format!("quic connect: {e}"))?)
-            .await
-            .map_err(|_| "quic connect timed out".to_string())?
-            .map_err(|e| format!("quic handshake: {e}"))?;
-        let client = QuinnH3Connection::new_client(raw_conn, H3Config::new()).map_err(|e| format!("h3 client: {e:?}"))?;
-        client.open_control_streams().await.map_err(|e| format!("client control streams: {e:?}"))?;
-        let cli_uni = {
-            let c = client.clone();
-            tokio::spawn(async move {
-                let _ = c.drive_uni_streams().await;
-            })
-        };
+        let (_client_ep, client, cli_uni) = connect_h3_client(addr, sni, client_cfg, H3Config::new(), Duration::from_secs(10), "quic").await?;
         let mut stream = client.open_request_stream().await.map_err(|e| format!("open GET stream: {e:?}"))?;
         stream.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", sni.as_bytes()), (b":path", path.as_bytes())], true).await.map_err(|e| format!("send GET: {e:?}"))?;
         let (mut got_200, mut body) = (false, Vec::new());

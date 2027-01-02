@@ -539,8 +539,42 @@ pub mod _swar {
         (w0 | 0x0020_2020_2020_2020) == CL.0 && (w1 | 0x2020_2020_2020_0020) == CL.1
     }
     crate::pub_getters! {
-    #[inline(always)] fn validate_token_name(name: &[u8]) -> Option<bool> =>
-                if name.is_empty() { None } else { super::tchar_name_valid_no_us(name).ok() }, "Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`.";
+        #[inline(always)] fn validate_token_name(name: &[u8]) -> Option<bool> =>
+            if name.is_empty() { None } else { super::tchar_name_valid_no_us(name).ok() }, "Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`.";
+        #[inline(always)] fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) =>
+            match find_byte_swar(s, delim) { Some(p) => (&s[..p], Some(&s[p + 1..])), None => (s, None), }, "Splits `s` on the first `delim` byte using SWAR 8-byte scanning.";
+        #[inline(always)] const fn is_val_byte(b: u8, relaxed: bool) -> bool =>
+            if relaxed { b != 0 && b != b'\r' && b != b'\n' } else { !is_ctl_byte(b) }, "Returns `true` when `b` is a valid HTTP/1.x field-value byte (strict RFC 9110 or relaxed non-NUL/CR/LF).";
+        #[inline] fn finish_short_secure_headers(buf: &[u8], hdrs: &[super::Header], host: Option<super::Span>, code: Option<u16>, g: &super::SecureConfig) -> Option<super::SecureMetadata> =>
+            super::validate::finish_short_secure_headers(buf, hdrs, host, code, g), "Validates short HTTP/1.x fast-path security headers (`Connection`, `Content-Length`) via the canonical framing validator.";
+        #[inline(always)] const fn no_body_status(code: u16) -> bool => super::types::no_body_status(code), "Returns `true` if HTTP status `code` never carries a message body (`1xx`, `204`, `304`).";
+        #[inline(always)] const fn splitmix64(x: u64) -> u64 => splitmix64_mix(x.wrapping_add(0x9e37_79b9_7f4a_7c15)), "Applies one SplitMix64 step (golden-ratio increment followed by [`splitmix64_mix`]).";
+        #[inline(always)] fn find_byte_from_swar(s: &[u8], start: usize, needle: u8) -> Option<usize> =>
+            find_byte_swar(s.get(start..)?, needle).map(|p| start + p), "Finds the first occurrence of `needle` in `s` at or after `start` using 8-byte SWAR scanning.";
+        #[inline(always)] fn find_colon_swar(s: &[u8], start: usize) -> Option<usize> => find_byte_from_swar(s, start, b':'), "Finds the first `':'` byte in `s` at or after `start` using 8-byte SWAR scanning.";
+        #[inline(always)] const fn is_host_w4(w4_lower: u32) -> bool => w4_lower == u32::from_le_bytes(*b"host"), "Returns `true` when lowercase 4-byte little-endian `w4_lower` equals `\"host\"`.";
+        #[inline(always)] const fn swar_bad_alnum8(w: u64) -> u64 =>
+            (w | (swar_out8(w | LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & !word_has_mask(w, b'-'))) & H8, "Returns a SWAR bitmask with bit 7 set in each byte of `w` that is not ASCII `[A-Za-z0-9-]`.";
+        #[inline(always)] fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool =>
+            (super::read_le_u32(s, off) | 0x2020_2020) == u32::from_le_bytes(*lower4), "Returns `true` if the 4 bytes at `s[off..off + 4]` ASCII case-insensitively equal `lower4`.";
+        #[inline(always)] fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool =>
+            (read_le_u64(s, off) | LOWER) == pack8(lower8, 0), "Returns `true` if the 8 bytes at `s[off..off + 8]` ASCII case-insensitively equal `lower8`.";
+        #[inline(always)] fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> =>
+            scan_quoted_checked(s, i, is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1), "Scans an RFC 9110 quoted-string body starting at `i`, returning the index of the closing `\"`.";
+        #[inline(always)] "Formats `v` as ASCII decimal into `out`." =>
+            fn write_u64_sink[S: super::ByteSink + ?Sized](v: u64, out: &mut S) -> Result<(), super::SinkOverflow> = super::write_dec_sink(v, false, out);
+        #[inline(always)] const fn is_ctl_byte(b: u8) -> bool => (b < 0x20 && b != b'\t') || b == 0x7f, "Returns `true` when `b` is a forbidden RFC 9110 control byte (`< 0x20` except `\\t`, or `0x7F`).";
+        #[inline(always)] fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool => super::eq_ascii_ci_fast(a, b), "ASCII case-insensitive byte-slice equality using 8-byte SWAR.";
+        #[inline(always)] fn eq_ascii_ci_no_delim(a: &[u8], b: &[u8]) -> bool =>
+            super::eq_ascii_ci_fast_ex::<true>(a, b), "ASCII case-insensitive byte-slice equality using 8-byte SWAR, additionally rejecting `':'`, `'\\r'`, or `'\\n'` in the matched bytes.";
+        #[inline(always)] "Returns `true` when `b[off..off + 10]` is ASCII case-insensitively `\"connection\"`." =>
+            fn is_connection_10(b: &[u8], off: usize) -> bool = off + 10 <= b.len()
+                && (read_le_u64(b, off) | LOWER) == u64::from_le_bytes(*b"connecti")
+                && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"on");
+        #[inline(always)] "Returns `true` when `b[off..off + 10]` is ASCII case-insensitively `\"keep-alive\"`." =>
+            fn is_keep_alive_10(b: &[u8], off: usize) -> bool = off + 10 <= b.len()
+                && (read_le_u64(b, off) | 0x2020_2000_2020_2020) == u64::from_le_bytes(*b"keep-ali")
+                && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"ve");
     }
     #[doc = "Returns the decimal digit count of `n` in O(1) time."]
     #[inline(always)]
@@ -564,27 +598,12 @@ pub mod _swar {
         }
         i
     }
-    crate::pub_getters! {
-    #[inline(always)] fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) =>
-                match find_byte_swar(s, delim) { Some(p) => (&s[..p], Some(&s[p + 1..])), None => (s, None), }, "Splits `s` on the first `delim` byte using SWAR 8-byte scanning.";
-    }
     #[doc = "Formats `v` as ASCII decimal into `dst`, returning the number of bytes written or `None` if `dst` is too small."]
     #[inline(always)]
     pub fn write_u64_slice(v: u64, dst: &mut [u8]) -> Option<usize> {
         let n = u64_dec_len_rt(v);
         super::fmt_u64_back(v, dst.get_mut(..n)?);
         Some(n)
-    }
-    crate::pub_getters! {
-    #[inline(always)] const fn is_val_byte(b: u8, relaxed: bool) -> bool =>
-                if relaxed { b != 0 && b != b'\r' && b != b'\n' } else { !is_ctl_byte(b) }, "Returns `true` when `b` is a valid HTTP/1.x field-value byte (strict RFC 9110 or relaxed non-NUL/CR/LF).";
-    #[inline] fn finish_short_secure_headers(buf: &[u8], hdrs: &[super::Header], host: Option<super::Span>, code: Option<u16>, g: &super::SecureConfig) -> Option<super::SecureMetadata> =>
-                super::validate::finish_short_secure_headers(buf, hdrs, host, code, g), "Validates short HTTP/1.x fast-path security headers (`Connection`, `Content-Length`) via the canonical framing validator.";
-    #[inline(always)] const fn no_body_status(code: u16) -> bool => super::types::no_body_status(code), "Returns `true` if HTTP status `code` never carries a message body (`1xx`, `204`, `304`).";
-    #[inline(always)] const fn splitmix64(x: u64) -> u64 => splitmix64_mix(x.wrapping_add(0x9e37_79b9_7f4a_7c15)), "Applies one SplitMix64 step (golden-ratio increment followed by [`splitmix64_mix`]).";
-    #[inline(always)] fn find_byte_from_swar(s: &[u8], start: usize, needle: u8) -> Option<usize> =>
-                find_byte_swar(s.get(start..)?, needle).map(|p| start + p), "Finds the first occurrence of `needle` in `s` at or after `start` using 8-byte SWAR scanning.";
-    #[inline(always)] fn find_colon_swar(s: &[u8], start: usize) -> Option<usize> => find_byte_from_swar(s, start, b':'), "Finds the first `':'` byte in `s` at or after `start` using 8-byte SWAR scanning.";
     }
     /// Returns `true` when `n` is ASCII case-insensitively `"transfer-encoding"`.
     #[inline(always)]
@@ -595,28 +614,6 @@ pub mod _swar {
         let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
         let w1 = u64::from_le_bytes([b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]]);
         b[8] == b'-' && (w0 | LOWER) == TE.0 && (w1 | LOWER) == TE.1
-    }
-    crate::pub_getters! {
-    #[inline(always)] const fn is_host_w4(w4_lower: u32) -> bool => w4_lower == u32::from_le_bytes(*b"host"), "Returns `true` when lowercase 4-byte little-endian `w4_lower` equals `\"host\"`.";
-    #[inline(always)] const fn swar_bad_alnum8(w: u64) -> u64 =>
-                (w | (swar_out8(w | LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & !word_has_mask(w, b'-'))) & H8, "Returns a SWAR bitmask with bit 7 set in each byte of `w` that is not ASCII `[A-Za-z0-9-]`.";
-    #[inline(always)] fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool =>
-                (super::read_le_u32(s, off) | 0x2020_2020) == u32::from_le_bytes(*lower4), "Returns `true` if the 4 bytes at `s[off..off + 4]` ASCII case-insensitively equal `lower4`.";
-    #[inline(always)] fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool =>
-                (read_le_u64(s, off) | LOWER) == pack8(lower8, 0), "Returns `true` if the 8 bytes at `s[off..off + 8]` ASCII case-insensitively equal `lower8`.";
-    #[inline(always)] fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> =>
-                scan_quoted_checked(s, i, is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1), "Scans an RFC 9110 quoted-string body starting at `i`, returning the index of the closing `\"`.";
-    }
-    #[doc = "Formats `v` as ASCII decimal into `out`."]
-    #[inline(always)]
-    pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> {
-        super::write_dec_sink(v, false, out)
-    }
-    crate::pub_getters! {
-    #[inline(always)] const fn is_ctl_byte(b: u8) -> bool => (b < 0x20 && b != b'\t') || b == 0x7f, "Returns `true` when `b` is a forbidden RFC 9110 control byte (`< 0x20` except `\\t`, or `0x7F`).";
-    #[inline(always)] fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool => super::eq_ascii_ci_fast(a, b), "ASCII case-insensitive byte-slice equality using 8-byte SWAR.";
-    #[inline(always)] fn eq_ascii_ci_no_delim(a: &[u8], b: &[u8]) -> bool =>
-                super::eq_ascii_ci_fast_ex::<true>(a, b), "ASCII case-insensitive byte-slice equality using 8-byte SWAR, additionally rejecting `':'`, `'\\r'`, or `'\\n'` in the matched bytes.";
     }
     #[inline(always)]
     const fn read_le_u32_const(s: &[u8], off: usize) -> u32 {
@@ -818,16 +815,6 @@ pub mod _swar {
             crate::ret_if!(b == b'\r' || b == b'\n', Some(base + ti));
         }
         None
-    }
-    #[doc = "Returns `true` when `b[off..off + 10]` is ASCII case-insensitively `\"connection\"`."]
-    #[inline(always)]
-    pub fn is_connection_10(b: &[u8], off: usize) -> bool {
-        off + 10 <= b.len() && (read_le_u64(b, off) | LOWER) == u64::from_le_bytes(*b"connecti") && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"on")
-    }
-    #[doc = "Returns `true` when `b[off..off + 10]` is ASCII case-insensitively `\"keep-alive\"`."]
-    #[inline(always)]
-    pub fn is_keep_alive_10(b: &[u8], off: usize) -> bool {
-        off + 10 <= b.len() && (read_le_u64(b, off) | 0x2020_2000_2020_2020) == u64::from_le_bytes(*b"keep-ali") && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"ve")
     }
     #[doc = "Canonical bitmask of request security header name lengths (6, 7, 10, 14, 15, 17)."]
     pub const SEC_LEN_MASK_REQ: u64 = super::validate::SEC_LEN_MASK_REQ as u64;
@@ -1534,43 +1521,29 @@ pub(crate) const CHAR_FLAGS_CONST: [u16; 256] = {
         };
         let (ows, tchar) = (matches!(b, b' ' | b'\t'), TE_TOKEN_CHARS[i]);
         let mut f = pchar;
-        if tchar {
-            f |= CF_AUTH_TCHAR;
-        }
-        if !tchar || b.is_ascii_uppercase() {
-            f |= CF_CC_NOT_LOWER_TCHAR;
-        }
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            f |= CF_URI_UNRES | CF_AUTH_T68;
+        f |= if tchar { CF_AUTH_TCHAR } else { 0 };
+        f |= if !tchar || b.is_ascii_uppercase() { CF_CC_NOT_LOWER_TCHAR } else { 0 };
+        f |= if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            CF_URI_UNRES | CF_AUTH_T68
         } else if matches!(b, b'+' | b'/') {
-            f |= CF_AUTH_T68;
-        }
-        if ows {
-            f |= CF_AUTH_OWS_COMMA | CF_CC_OWS;
+            CF_AUTH_T68
+        } else {
+            0
+        };
+        f |= if ows {
+            CF_AUTH_OWS_COMMA | CF_CC_OWS
         } else if b == b',' {
-            f |= CF_AUTH_OWS_COMMA;
-        }
-        if matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E) {
-            f |= CF_COOKIE;
-        }
-        if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'*' | b'/') {
-            f |= CF_TRACESTATE_KEY_TAIL;
-        }
-        if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*') {
-            f |= CF_SFV_KEY;
-        }
-        if tchar || matches!(b, b':' | b'/') {
-            f |= CF_SFV_TOKEN;
-        }
-        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/') {
-            f |= CF_SFV_B64;
-        }
-        if b == b'_' {
-            f |= CF_CC_UNDERSCORE;
-        }
-        if pchar != 1 {
-            f |= CF_CC_NOT_PCHAR;
-        }
+            CF_AUTH_OWS_COMMA
+        } else {
+            0
+        };
+        f |= if matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E) { CF_COOKIE } else { 0 };
+        f |= if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'*' | b'/') { CF_TRACESTATE_KEY_TAIL } else { 0 };
+        f |= if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*') { CF_SFV_KEY } else { 0 };
+        f |= if tchar || matches!(b, b':' | b'/') { CF_SFV_TOKEN } else { 0 };
+        f |= if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/') { CF_SFV_B64 } else { 0 };
+        f |= if b == b'_' { CF_CC_UNDERSCORE } else { 0 };
+        f |= if pchar != 1 { CF_CC_NOT_PCHAR } else { 0 };
         (t[i], i) = (f, i + 1);
     }
     t
@@ -2231,15 +2204,10 @@ pub mod _token_list {
         }
         true
     }
-    #[doc = "Formats a validated raw token list into `dst`."]
-    #[inline]
-    pub fn format_raw_token_list(raw: &[u8], dst: &mut [u8]) -> Option<usize> {
-        encode_raw_token_list(raw, &mut SliceSink::new(dst)).ok()
-    }
-    #[doc = "Encodes a slice of items as a comma-separated token list into `out`."]
-    #[inline]
-    pub fn encode_mapped_tokens<T, S: ByteSink + ?Sized>(items: &[T], as_bytes: fn(&T) -> &[u8], out: &mut S) -> result::Result<usize, SinkOverflow> {
-        encode_comma_list(items.iter().map(as_bytes), out)
+    crate::pub_getters! {
+        "Formats a validated raw token list into `dst`." => fn format_raw_token_list(raw: &[u8], dst: &mut [u8]) -> Option<usize> = encode_raw_token_list(raw, &mut SliceSink::new(dst)).ok();
+        "Encodes a slice of items as a comma-separated token list into `out`." =>
+            fn encode_mapped_tokens[T, S: ByteSink + ?Sized](items: &[T], as_bytes: fn(&T) -> &[u8], out: &mut S) -> result::Result<usize, SinkOverflow> = encode_comma_list(items.iter().map(as_bytes), out);
     }
     #[inline]
     fn encode_comma_list<'a, I: Iterator<Item = &'a [u8]>, S: ByteSink + ?Sized>(items: I, out: &mut S) -> result::Result<usize, SinkOverflow> {

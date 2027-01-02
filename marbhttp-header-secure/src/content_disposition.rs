@@ -64,15 +64,9 @@ pub enum DispositionType<'a> {
     "Custom RFC 9110 token disposition type." => Other(&'a [u8]);
 } }
 impl<'a> DispositionType<'a> {
-    #[doc = "Returns the canonical or original disposition type bytes."]
-    #[inline]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        match *self {
-            Self::Inline => b"inline",
-            Self::Attachment => b"attachment",
-            Self::FormData => b"form-data",
-            Self::Other(s) => s,
-        }
+    crate::pub_getters! {
+        "Returns the canonical or original disposition type bytes." =>
+            const fn as_bytes(&self) -> &'a [u8] = match *self { Self::Inline => b"inline", Self::Attachment => b"attachment", Self::FormData => b"form-data", Self::Other(s) => s };
     }
 }
 crate::doc_struct! {
@@ -89,12 +83,12 @@ const fn is_attr_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
 }
 #[inline(always)]
-const fn is_lang_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-'
+const fn is_encode_ctl(b: u8) -> bool {
+    crate::media::is_encode_ctl(b)
 }
 #[inline(always)]
-const fn is_encode_ctl(b: u8) -> bool {
-    b < 0x20 || b == 0x7f
+const fn is_lang_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
 }
 fn validate_ext_parts(charset: &[u8], lang: &[u8], val: &[u8]) -> Result<(), DispositionError> {
     validate_ext_header(charset, lang)?;
@@ -532,34 +526,16 @@ pub struct ContentDispositionBuilder<'a> {
     filename_utf8: Option<&'a str>,
     language: Option<&'a str>,
 }
-macro_rules! def_cd_ctors {
-    ($($doc:literal, $fn:ident => $var:ident),* $(,)?) => {
-        $(
-            #[doc = $doc]
-            #[inline(always)]
-            pub const fn $fn() -> Self {
-                Self::new(DispositionType::$var)
-            }
-        )*
-    };
-}
 impl<'a> ContentDispositionBuilder<'a> {
-    def_cd_ctors!(
-        "Starts a builder with `inline` disposition.", inline => Inline,
-        "Starts a builder with `attachment` disposition.", attachment => Attachment,
-        "Starts a builder with `form-data` disposition (RFC 7578).", form_data => FormData,
-    );
     crate::pub_getters! {
-    #[inline(always)] const fn custom(kind: &'a [u8]) -> Self => Self::new(DispositionType::Other(kind)), "Starts a builder with a custom RFC 9110 disposition type token.";
-    }
-    #[doc = "Formats this `Content-Disposition` header value into `dst` without allocation."]
-    #[inline]
-    pub fn format_into(&self, dst: &mut [u8]) -> Result<usize, DispositionError> {
-        self.encode(&mut crate::SliceSink::new(dst))
-    }
-    crate::pub_getters! {
-    #[inline(always)] const fn new(kind: DispositionType<'a>) -> Self =>
-                Self { cd: ContentDisposition::new(kind), filename_utf8: None, language: None }, "Starts a builder with an explicit [`DispositionType`].";
+        #[inline(always)] const fn inline() -> Self => Self::new(DispositionType::Inline), "Starts a builder with `inline` disposition.";
+        #[inline(always)] const fn attachment() -> Self => Self::new(DispositionType::Attachment), "Starts a builder with `attachment` disposition.";
+        #[inline(always)] const fn form_data() -> Self => Self::new(DispositionType::FormData), "Starts a builder with `form-data` disposition (RFC 7578).";
+        #[inline(always)] const fn custom(kind: &'a [u8]) -> Self => Self::new(DispositionType::Other(kind)), "Starts a builder with a custom RFC 9110 disposition type token.";
+        #[inline(always)] const fn new(kind: DispositionType<'a>) -> Self =>
+            Self { cd: ContentDisposition::new(kind), filename_utf8: None, language: None }, "Starts a builder with an explicit [`DispositionType`].";
+        "Formats this `Content-Disposition` header value into `dst` without allocation." =>
+            format_into(&self, dst: &mut [u8]) -> Result<usize, DispositionError> = self.encode(&mut crate::SliceSink::new(dst));
     }
     #[doc = "Sets the quoted `name` parameter (commonly used with `form-data`)."]
     #[inline(always)]

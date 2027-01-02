@@ -58,10 +58,6 @@ const BLOCKED_HOST_NAMES: &[&str] = &["metadata", "instance-data"];
 
 pub const STATUS_REFUSAL: &str = "invalid status: use a code from 200 to 599 that allows a body (not 204, 205 or 3xx)\n";
 
-pub fn is_env_header(name_lower: &str) -> bool {
-    ENV_HEADERS.contains(&name_lower)
-}
-
 #[inline]
 pub fn is_env_header_bytes(name: &[u8]) -> bool {
     ENV_HEADERS.iter().any(|h| h.as_bytes().eq_ignore_ascii_case(name))
@@ -1055,9 +1051,4 @@ pub fn uri_to_iri_part_cow<'a>(input: &'a str, is_query: bool) -> Cow<'a, str> {
         }
     }
     Cow::Owned(out)
-}
-
-/// Decodes `%XX` sequences in a URL path or query matching Werkzeug's `uri_to_iri`.
-pub fn uri_to_iri_part(input: &str, is_query: bool) -> String {
-    uri_to_iri_part_cow(input, is_query).into_owned()
 }

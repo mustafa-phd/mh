@@ -259,15 +259,9 @@ define_tier_pair! {
 
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
 def_tier_batch_quad!(
-    #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
-    parse_requests_batch_sse42,
-    parse_responses_batch_sse42,
-    parse_requests_secure_batch_sse42,
-    parse_responses_secure_batch_sse42,
-    parse_request_sse42,
-    parse_response_sse42,
-    parse_request_sse42_fused,
-    parse_response_sse42_fused
+    #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))] ;
+    parse_requests_batch_sse42, parse_responses_batch_sse42, parse_requests_secure_batch_sse42, parse_responses_secure_batch_sse42,
+    parse_request_sse42, parse_response_sse42, parse_request_sse42_fused, parse_response_sse42_fused
 );
 /// # Safety
 /// CPU must support SSE4.2.

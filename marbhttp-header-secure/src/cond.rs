@@ -89,16 +89,13 @@ crate::pub_getters! {
         fn if_unmodified_since(header: &[u8], last_modified: HttpDate) -> Result<bool, CondError> = Ok(last_modified <= parse_http_date(header)?);
 "Parses an RFC 9111 §5.1 `Age` delta-seconds header value, clamping overflow to `u32::MAX`." =>
         fn parse_age(input: &[u8]) -> Result<u32, CondError> = parse_delta_seconds(trim_ows(input)).ok_or(CondError::InvalidAge);
+"Formats an RFC 9111 §5.1 `Age` delta-seconds value into `dst` without allocation." =>
+        fn format_age_into(age: u32, dst: &mut [u8]) -> Option<usize> = crate::range::write_u64_dec(age as u64, dst);
 }
 #[doc = "Encodes an RFC 9111 §5.1 `Age` delta-seconds value into `out` without allocation."]
 #[inline]
 pub fn encode_age<S: crate::ByteSink + ?Sized>(age: u32, out: &mut S) -> Result<usize, crate::SinkOverflow> {
     crate::range::write_u64_dec_sink(age as u64, out)
-}
-#[doc = "Formats an RFC 9111 §5.1 `Age` delta-seconds value into `dst` without allocation."]
-#[inline]
-pub fn format_age_into(age: u32, dst: &mut [u8]) -> Option<usize> {
-    crate::range::write_u64_dec(age as u64, dst)
 }
 #[doc = "Parses a single RFC 9110 §8.8.3 `ETag` header value."]
 #[inline]
@@ -108,29 +105,26 @@ pub fn parse_etag(input: &[u8]) -> Result<EntityTag<'_>, CondError> {
     ensure!(end == b.len(), CondError::InvalidETag);
     Ok(et)
 }
-#[doc = "Parsed RFC 9110 §8.8.3 HTTP `ETag` (`\"opaque-tag\"` or `W/\"opaque-tag\"`)."]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct EntityTag<'a> {
-    #[doc = "`true` if prefixed with `W/` (weak validator)."]
-    pub weak: bool,
-    #[doc = "Unquoted opaque-tag bytes (guaranteed valid `etagc` bytes)."]
-    pub tag: &'a [u8],
+crate::doc_struct! {
+    #[doc = "Parsed RFC 9110 §8.8.3 HTTP `ETag` (`\"opaque-tag\"` or `W/\"opaque-tag\"`)."]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct EntityTag<'a> {
+        weak: bool => "`true` if prefixed with `W/` (weak validator).";
+        tag: &'a [u8] => "Unquoted opaque-tag bytes (guaranteed valid `etagc` bytes).";
+    }
 }
 impl<'a> EntityTag<'a> {
     crate::pub_getters! {
-    "Parses a single `ETag` value (trimmed of OWS)." => fn parse(input: &'a [u8]) -> Result<Self, CondError> = parse_etag(input);
-    #[inline(always)] strong_eq(&self, other: &Self) -> bool => !self.weak && !other.weak && self.tag == other.tag, "RFC 9110 §8.8.3.2 strong comparison: both tags must be strong and byte-equal.";
-    #[inline(always)] weak_eq(&self, other: &Self) -> bool => self.tag == other.tag, "RFC 9110 §8.8.3.2 weak comparison: opaque-tags are byte-equal regardless of weakness.";
+        "Parses a single `ETag` value (trimmed of OWS)." => fn parse(input: &'a [u8]) -> Result<Self, CondError> = parse_etag(input);
+        #[inline(always)] strong_eq(&self, other: &Self) -> bool => !self.weak && !other.weak && self.tag == other.tag, "RFC 9110 §8.8.3.2 strong comparison: both tags must be strong and byte-equal.";
+        #[inline(always)] weak_eq(&self, other: &Self) -> bool => self.tag == other.tag, "RFC 9110 §8.8.3.2 weak comparison: opaque-tags are byte-equal regardless of weakness.";
+        "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes." =>
+            format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
     }
     #[doc = "Encodes this `ETag` into `out` without allocation."]
     #[inline]
     pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
         self.encode_dyn(&mut crate::sink::DynSinkRef(out))
-    }
-    #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes."]
-    #[inline]
-    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        self.encode(&mut crate::SliceSink::new(dst)).ok()
     }
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
@@ -272,30 +266,25 @@ pub fn evaluate_preconditions(method: impl AsRef<[u8]>, headers: &Preconditions<
     crate::ret_if!(is_get && headers.has_range && headers.if_range.is_none_or(|ir| matches!(if_range(ir, etag, last_modified), Ok(true))), Ok(PreconditionResult::ProcessRange));
     Ok(PreconditionResult::Proceed)
 }
-#[doc = "Parsed zero-allocation RFC 9110 §12.5.5 `Vary` header value."]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Vary<'a> {
-    #[doc = "Wildcard `*`: response varies on unenumerated factors."]
-    Any,
-    #[doc = "Validated comma-separated list of HTTP header field-names."]
-    Fields(&'a [u8]),
+crate::doc_enum! {
+    #[doc = "Parsed zero-allocation RFC 9110 §12.5.5 `Vary` header value."]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Vary<'a> {
+        "Wildcard `*`: response varies on unenumerated factors." => Any;
+        "Validated comma-separated list of HTTP header field-names." => Fields(&'a [u8]);
+    }
 }
 crate::def_token_list_iter!("Zero-allocation iterator over header field-names in a [`Vary`] header value.", VaryIter);
 impl<'a> Vary<'a> {
     crate::pub_getters! {
-    "Parses an RFC 9110 §12.5.5 `Vary` header value." => fn parse(input: &'a [u8]) -> Result<Self, CondError> = parse_vary(input);
-    #[inline(always)] const is_any(&self) -> bool => matches!(*self, Self::Any), "Returns `true` if `Vary` contains `*`.";
-    "Returns `true` if `self` is [`Vary::Any`] or lists `header_name` (ASCII case-insensitive)." =>
-                fn contains(&self, header_name: &[u8]) -> bool = self.is_any() || self.iter().any(|f| eq_ascii_ci(f, header_name));
-    }
-    #[doc = "Formats this `Vary` header value into `dst` without allocation, returning `None` if `dst` is too small."]
-    #[inline]
-    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        self.encode(&mut crate::SliceSink::new(dst)).ok()
-    }
-    crate::pub_getters! {
-    #[inline(always)] const fn iter(&self) -> VaryIter<'a> =>
-                VaryIter(crate::TokenListIter::new(match *self { Self::Any => b"", Self::Fields(b) => b, })), "Returns a zero-allocation iterator over listed field-names (empty for [`Vary::Any`]).";
+        "Parses an RFC 9110 §12.5.5 `Vary` header value." => fn parse(input: &'a [u8]) -> Result<Self, CondError> = parse_vary(input);
+        #[inline(always)] const is_any(&self) -> bool => matches!(*self, Self::Any), "Returns `true` if `Vary` contains `*`.";
+        "Returns `true` if `self` is [`Vary::Any`] or lists `header_name` (ASCII case-insensitive)." =>
+            fn contains(&self, header_name: &[u8]) -> bool = self.is_any() || self.iter().any(|f| eq_ascii_ci(f, header_name));
+        "Formats this `Vary` header value into `dst` without allocation, returning `None` if `dst` is too small." =>
+            format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
+        #[inline(always)] const fn iter(&self) -> VaryIter<'a> =>
+            VaryIter(crate::TokenListIter::new(match *self { Self::Any => b"", Self::Fields(b) => b })), "Returns a zero-allocation iterator over listed field-names (empty for [`Vary::Any`]).";
     }
     #[doc = "Encodes this `Vary` header value into `out` without allocation."]
     #[inline]
@@ -396,21 +385,16 @@ impl CacheControl {
         Self { flags, max_age, s_maxage, max_stale, min_fresh, stale_while_revalidate, stale_if_error }
     }
     crate::pub_getters! {
-    "Parses an RFC 9111 §5.2 `Cache-Control` header value." => fn parse(input: &[u8]) -> Result<Self, CondError> = parse_cache_control(input);
+        "Parses an RFC 9111 §5.2 `Cache-Control` header value." => fn parse(input: &[u8]) -> Result<Self, CondError> = parse_cache_control(input);
+        "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small." =>
+            format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
+        #[inline] fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> =>
+            self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64)), "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`).";
     }
     #[doc = "Encodes these `Cache-Control` directives into `out` without allocation."]
     #[inline]
     pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
         self.encode_dyn(&mut crate::sink::DynSinkRef(out))
-    }
-    #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."]
-    #[inline]
-    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        self.encode(&mut crate::SliceSink::new(dst)).ok()
-    }
-    crate::pub_getters! {
-    #[inline] fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> =>
-                self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64)), "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`).";
     }
     /// Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present).
     #[inline]

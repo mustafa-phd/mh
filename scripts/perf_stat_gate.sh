@@ -513,7 +513,9 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
 b = d["benchmarks"]["e2e_bench"]
 assert b["workloads"] == 2 and b["total_ops"] == 8000, f"unexpected concurrent e2e_bench totals: {b}"
 PY
-    log_msg "[perf-stat] SELF-TEST PASS: native RUSTFLAGS, hybrid CPU summing, --json purity, CLI numeric validation, concatenated JSON parsing, per-op normalization (schema v2), zero-overlap gate, and regression detection verified."
+    log_msg \
+        "[perf-stat] SELF-TEST PASS: native RUSTFLAGS, hybrid CPU summing, --json purity, CLI numeric validation," \
+        "concatenated JSON parsing, per-op normalization (schema v2), zero-overlap gate, and regression detection verified."
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

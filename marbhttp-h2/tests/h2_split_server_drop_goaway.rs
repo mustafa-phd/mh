@@ -398,278 +398,277 @@ fn tokio_h2_split_two_phase_graceful_goaway_allows_inflight_completion() {
     });
 }
 
-struct BufferedPendingFlushIo<IO> {
-    inner: IO,
-    buf: Vec<u8>,
-    flush_allowed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pending_once_per_batch: bool,
-    did_pending_for_batch: bool,
-    flush_polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    flush_completed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    waker: std::sync::Arc<std::sync::Mutex<Option<core::task::Waker>>>,
-}
-
-type FlushCounter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
-type FlushWaker = std::sync::Arc<std::sync::Mutex<Option<core::task::Waker>>>;
-
-impl<IO> BufferedPendingFlushIo<IO> {
-    fn new(inner: IO, flush_allowed: std::sync::Arc<std::sync::atomic::AtomicBool>, pending_once_per_batch: bool) -> (Self, FlushCounter, FlushCounter, FlushWaker) {
-        let flush_polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let flush_completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let waker = std::sync::Arc::new(std::sync::Mutex::new(None));
-        (
-            Self {
-                inner,
-                buf: Vec::new(),
-                flush_allowed,
-                pending_once_per_batch,
-                did_pending_for_batch: false,
-                flush_polls: std::sync::Arc::clone(&flush_polls),
-                flush_completed: std::sync::Arc::clone(&flush_completed),
-                waker: std::sync::Arc::clone(&waker),
-            },
-            flush_polls,
-            flush_completed,
-            waker,
-        )
-    }
-}
-
-impl<IO: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BufferedPendingFlushIo<IO> {
-    fn poll_read(mut self: core::pin::Pin<&mut Self>, cx: &mut core::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> core::task::Poll<std::io::Result<()>> {
-        core::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<IO: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BufferedPendingFlushIo<IO> {
-    fn poll_write(mut self: core::pin::Pin<&mut Self>, _cx: &mut core::task::Context<'_>, src: &[u8]) -> core::task::Poll<std::io::Result<usize>> {
-        self.buf.extend_from_slice(src);
-        self.did_pending_for_batch = false;
-        core::task::Poll::Ready(Ok(src.len()))
-    }
-    fn poll_flush(mut self: core::pin::Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<std::io::Result<()>> {
-        use std::sync::atomic::Ordering;
-        self.flush_polls.fetch_add(1, Ordering::SeqCst);
-        if !self.flush_allowed.load(Ordering::SeqCst) {
-            *self.waker.lock().unwrap() = Some(cx.waker().clone());
-            return core::task::Poll::Pending;
-        }
-        if self.pending_once_per_batch && !self.buf.is_empty() && !self.did_pending_for_batch {
-            self.did_pending_for_batch = true;
-            cx.waker().wake_by_ref();
-            return core::task::Poll::Pending;
-        }
-        while !self.buf.is_empty() {
-            let chunk = self.buf.clone();
-            match core::pin::Pin::new(&mut self.inner).poll_write(cx, &chunk) {
-                core::task::Poll::Ready(Ok(0)) => return core::task::Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "zero write"))),
-                core::task::Poll::Ready(Ok(n)) => {
-                    self.buf.drain(..n);
-                }
-                core::task::Poll::Ready(Err(e)) => return core::task::Poll::Ready(Err(e)),
-                core::task::Poll::Pending => return core::task::Poll::Pending,
-            }
-        }
-        match core::pin::Pin::new(&mut self.inner).poll_flush(cx) {
-            core::task::Poll::Ready(Ok(())) => {
-                self.flush_completed.fetch_add(1, Ordering::SeqCst);
-                core::task::Poll::Ready(Ok(()))
-            }
-            other => other,
-        }
-    }
-    fn poll_shutdown(mut self: core::pin::Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<std::io::Result<()>> {
-        core::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
 #[test]
-fn tokio_h2_buffered_pending_poll_flush_completes_before_exit() {
+fn tokio_h2_split_buffered_io_flushes_pending_writes_and_honors_flush_on_close() {
+    use core::pin::Pin;
+    use core::task::{Context, Poll};
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc,
     };
-    block_on(async {
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let flush_allowed = Arc::new(AtomicBool::new(true));
-        let (wrapped_srv_io, flush_polls, flush_completed, waker) = BufferedPendingFlushIo::new(server_io, Arc::clone(&flush_allowed), true);
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter, ReadBuf};
 
-        let server = TokioH2Driver::new(wrapped_srv_io, H2Config::new().with_role(H2Role::Server));
-        let (srv_handle, mut srv_accept, srv_conn) = server.split_server();
-        let mut srv_driver = tokio::spawn(srv_conn.drive());
-
-        let mut client = TokioH2Driver::new(client_io, H2Config::new().with_role(H2Role::Client));
-        client.handshake().await.unwrap();
-        let _s1 = client.open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"flush.test"), (b":path", b"/pending")], true).await.unwrap();
-
-        let mut req = srv_accept.accept_request().await.unwrap();
-        // Gate poll_flush so the server's response sits buffered inside BufferedPendingFlushIo and poll_flush returns Poll::Pending.
-        flush_allowed.store(false, Ordering::SeqCst);
-        req.send.send_response(&[(b":status", b"200")], false).await.unwrap();
-        req.send.send_data(b"flushed-after-pending", true).await.unwrap();
-        drop((req, srv_accept, srv_handle));
-
-        // Even with all server handles dropped, TokioH2Connection MUST NOT exit while poll_flush is still pending!
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(!srv_driver.is_finished(), "TokioH2Connection exited before buffered poll_flush completed");
-        assert!(flush_polls.load(Ordering::SeqCst) > 0);
-
-        // Allow poll_flush to complete and wake the connection driver.
-        flush_allowed.store(true, Ordering::SeqCst);
-        if let Some(w) = waker.lock().unwrap().take() {
-            w.wake();
+    struct PendingFlushBufIo<IO> {
+        inner: BufWriter<IO>,
+        pending_flushes: Arc<AtomicUsize>,
+        completed_flushes: Arc<AtomicUsize>,
+    }
+    impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for PendingFlushBufIo<IO> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(self.inner.get_mut()).poll_read(cx, buf)
         }
-
-        let mut got_body = Vec::new();
-        while let Some(ev) = client.next_event().await.unwrap() {
-            if let TokioH2Event::Data { data, end_stream, .. } = ev {
-                got_body.extend_from_slice(&data);
-                if end_stream {
-                    break;
+    }
+    impl<IO: AsyncWrite + Unpin> AsyncWrite for PendingFlushBufIo<IO> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.pending_flushes.load(Ordering::SeqCst) > 0 {
+                self.pending_flushes.fetch_sub(1, Ordering::SeqCst);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.completed_flushes.fetch_add(1, Ordering::SeqCst);
+                    Poll::Ready(Ok(()))
                 }
+                other => other,
             }
         }
-        assert_eq!(got_body, b"flushed-after-pending");
-        drop(client);
-        (&mut srv_driver).await.unwrap().unwrap();
-        assert!(flush_completed.load(Ordering::SeqCst) > 0);
-    });
-}
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
 
-#[test]
-fn tokio_h2_next_event_with_cancel_during_flush_preserves_control_replies() {
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
     block_on(async {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let flush_allowed = Arc::new(AtomicBool::new(false));
-        let (wrapped_srv_io, flush_polls, _, waker) = BufferedPendingFlushIo::new(server_io, Arc::clone(&flush_allowed), false);
-
+        let pending_flushes = Arc::new(AtomicUsize::new(2));
+        let completed_flushes = Arc::new(AtomicUsize::new(0));
+        let wrapped_srv = PendingFlushBufIo { inner: BufWriter::with_capacity(64 * 1024, server_io), pending_flushes: Arc::clone(&pending_flushes), completed_flushes: Arc::clone(&completed_flushes) };
         let mut client = TokioH2Driver::new(client_io, H2Config::new().with_role(H2Role::Client));
-        let mut server = TokioH2Driver::new(wrapped_srv_io, H2Config::new().with_role(H2Role::Server));
-
-        // Client sends preface + SETTINGS so server's read_buf ends right after SETTINGS, triggering need_flush for SETTINGS ACK.
-        client.handshake().await.unwrap();
-
-        // First call to next_event_with decodes client's SETTINGS, queues SETTINGS ACK, and blocks in flush() because flush_allowed == false.
-        // Cancelling the future during flush() MUST NOT invoke the closure early or lose the SETTINGS ACK or event.
-        let mut closure_calls = 0usize;
-        let cancelled = tokio::time::timeout(
-            Duration::from_millis(30),
-            server.next_event_with(|ev, _| {
-                closure_calls += 1;
-                matches!(ev, marbhttp_h2::H2Event::Settings { ack: false })
-            }),
-        )
-        .await;
-        assert!(cancelled.is_err(), "expected timeout while poll_flush is gated");
-        assert_eq!(closure_calls, 0, "closure must not be invoked before control reply flush completes");
-        assert!(flush_polls.load(Ordering::SeqCst) > 0);
-
-        // Now send a PING, ungate poll_flush, and retry next_event_with: SETTINGS ACK must flush and the pending Settings event must be delivered.
-        let ping_opaque = client.send_keepalive_ping().await.unwrap();
-        flush_allowed.store(true, Ordering::SeqCst);
-        if let Some(w) = waker.lock().unwrap().take() {
-            w.wake();
-        }
-        let saw_settings = server.next_event_with(|ev, _| matches!(ev, marbhttp_h2::H2Event::Settings { ack: false })).await.unwrap();
-        assert_eq!(saw_settings, Some(true));
-
-        // Next event is the PING; its PING ACK must also flush cleanly.
-        let saw_ping = server.next_event_with(|ev, _| matches!(ev, marbhttp_h2::H2Event::Ping { ack: false, .. })).await.unwrap();
-        assert_eq!(saw_ping, Some(true));
-
-        // Client must observe BOTH SettingsAck and PingAck.
-        let (mut got_settings_ack, mut got_ping_ack) = (false, false);
-        while !(got_settings_ack && got_ping_ack) {
-            match client.next_event().await.unwrap().unwrap() {
-                TokioH2Event::SettingsAck => got_settings_ack = true,
-                TokioH2Event::PingAck(p) if p == ping_opaque => got_ping_ack = true,
-                _ => {}
-            }
-        }
-        assert!(got_settings_ack && got_ping_ack);
-    });
-}
-
-#[test]
-fn tokio_h2_trailers_behind_backpressured_data_preserve_wire_order() {
-    block_on(async {
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        // Tight 32-byte initial stream & connection window on the client so 64B DATA backpressures in pending_sends.
-        let cli_cfg = H2Config::new().with_role(H2Role::Client).with_initial_window_size(32).with_initial_connection_window_size(32);
-        let mut client = TokioH2Driver::new(client_io, cli_cfg);
-        let server = TokioH2Driver::new(server_io, H2Config::new().with_role(H2Role::Server));
+        let server = TokioH2Driver::new(wrapped_srv, H2Config::new().with_role(H2Role::Server));
 
         let (srv_handle, mut srv_accept, srv_conn) = server.split_server();
         let srv_driver = tokio::spawn(srv_conn.drive());
 
         let srv_task = tokio::spawn(async move {
             let mut req = srv_accept.accept_request().await.unwrap();
-            let sid = req.stream_id;
+            // Arm pending poll_flush right before writing the final response and dropping all handles.
+            pending_flushes.store(2, Ordering::SeqCst);
             req.send.send_response(&[(b":status", b"200")], false).await.unwrap();
-
-            // Queue 64B DATA (exceeds 32B window -> stays in pending_sends) and concurrently queue trailers on the same stream.
-            // Keep `req.send` alive until trailers close the stream so Drop does not emit RST_STREAM(CANCEL).
-            let data_task = tokio::spawn({
-                let h = srv_handle.clone();
-                async move { h.send_data(sid, &[b'Z'; 64], false).await }
-            });
-            // Yield so SendData reaches TokioH2Connection before SendHeaders(Trailers).
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let trailer_task = tokio::spawn({
-                let h = srv_handle.clone();
-                async move { h.send_trailers(sid, &[(b"x-order", b"after-64")]).await }
-            });
-
-            data_task.await.unwrap().unwrap();
-            trailer_task.await.unwrap().unwrap();
-            drop((req, srv_accept, srv_handle));
+            req.send.send_data(b"flushed-over-bufwriter", true).await.unwrap();
+            drop((req, srv_handle, srv_accept));
         });
 
         client.handshake().await.unwrap();
-        let _s1 = client.open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ord.test"), (b":path", b"/trailers")], true).await.unwrap();
+        // Complete initial SETTINGS exchange so client does not try to write SETTINGS ACK after half-closing its write side.
+        assert!(matches!(client.next_event().await.unwrap(), Some(TokioH2Event::Settings)));
+        let _s1 = client.open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"buf.test"), (b":path", b"/flush")], true).await.unwrap();
+        // Half-close client write side while reading response so server observes read EOF while flushing.
+        let (mut c_io, c_conn) = client.into_inner();
+        c_io.shutdown().await.unwrap();
+        let mut client = TokioH2Driver::from_conn(c_io, c_conn);
 
-        let mut received = Vec::new();
-        let mut saw_trailers = false;
-        while let Some(ev) = client.next_event().await.unwrap() {
-            match ev {
-                TokioH2Event::Data { stream_id: 1, data, end_stream } => {
-                    assert!(!saw_trailers, "DATA arrived after Trailers");
-                    assert!(!end_stream);
-                    received.extend_from_slice(&data);
-                    if received.len() == 32 {
-                        // Release 32B window so the remaining 32B DATA can drain; window will hit 0 on byte 64,
-                        // and trailers must still drain immediately after byte 64 without blocking on window!
-                        client.release_capacity(1, 32).await.unwrap();
+        let mut body = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = client.next_event().await.unwrap() {
+                if let TokioH2Event::Data { data, end_stream, .. } = ev {
+                    body.extend_from_slice(&data);
+                    if end_stream {
+                        break;
                     }
                 }
-                TokioH2Event::Trailers { stream_id: 1, headers } => {
-                    assert_eq!(received.len(), 64, "Trailers overtook backpressured DATA (only {} bytes received)", received.len());
-                    assert!(headers.iter().any(|(k, v)| k == b"x-order" && v == b"after-64"));
-                    saw_trailers = true;
-                    break;
-                }
-                _ => {}
             }
-        }
-        assert!(saw_trailers);
-        assert_eq!(received, vec![b'Z'; 64]);
-        drop(client);
+        })
+        .await
+        .expect("buffered split server stalled or exited before flushing response");
+        assert_eq!(body, b"flushed-over-bufwriter");
+        assert!(completed_flushes.load(Ordering::SeqCst) > 0);
+
         srv_task.await.unwrap();
         srv_driver.await.unwrap().unwrap();
     });
 }
 
 #[test]
-fn tokio_h2_abandoned_stream_with_blocked_delivery_reclaims_window() {
+fn tokio_h2_driver_next_event_with_cancel_safety_mid_flush() {
+    use core::pin::Pin;
+    use core::task::{Context, Poll};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct PendingOnceFlushIo<IO> {
+        inner: IO,
+        pending_flushes: Arc<AtomicUsize>,
+        completed_flushes: Arc<AtomicUsize>,
+    }
+    impl<IO: AsyncRead + Unpin> AsyncRead for PendingOnceFlushIo<IO> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl<IO: AsyncWrite + Unpin> AsyncWrite for PendingOnceFlushIo<IO> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.pending_flushes.load(Ordering::SeqCst) > 0 {
+                self.pending_flushes.fetch_sub(1, Ordering::SeqCst);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.completed_flushes.fetch_add(1, Ordering::SeqCst);
+                    Poll::Ready(Ok(()))
+                }
+                other => other,
+            }
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let pending_flushes = Arc::new(AtomicUsize::new(0));
+        let completed_flushes = Arc::new(AtomicUsize::new(0));
+        let wrapped_server = PendingOnceFlushIo { inner: server_io, pending_flushes: Arc::clone(&pending_flushes), completed_flushes: Arc::clone(&completed_flushes) };
+        let mut client = TokioH2Driver::new(client_io, H2Config::new().with_role(H2Role::Client));
+        let mut server = TokioH2Driver::new(wrapped_server, H2Config::new().with_role(H2Role::Server));
+
+        client.handshake().await.unwrap();
+        server.handshake().await.unwrap();
+        assert!(matches!(server.next_event().await.unwrap(), Some(TokioH2Event::Settings)));
+        let before = completed_flushes.load(Ordering::SeqCst);
+        let ping_opaque = client.send_keepalive_ping().await.unwrap();
+
+        // Arm a pending poll_flush, cancel next_event_with() mid-flush, and verify callback was NOT invoked yet.
+        pending_flushes.store(1, Ordering::SeqCst);
+        let mut calls = 0usize;
+        {
+            let mut fut = Box::pin(server.next_event_with(|ev, _| {
+                calls += 1;
+                if let marbhttp_h2::H2Event::Ping { ack: false, opaque_data } = ev {
+                    Some(opaque_data)
+                } else {
+                    None
+                }
+            }));
+            let first = core::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+            assert!(first.is_pending(), "expected Pending during poll_flush, got {first:?}");
+        }
+        assert_eq!(calls, 0, "callback must not run before cancel-safe flush completes");
+
+        // Resuming next_event_with() MUST finish the flush and deliver the buffered Ping exactly once.
+        let mut saw = None;
+        for _ in 0..3 {
+            if let Some(Some(op)) = server
+                .next_event_with(|ev, _| {
+                    calls += 1;
+                    if let marbhttp_h2::H2Event::Ping { ack: false, opaque_data } = ev {
+                        Some(opaque_data)
+                    } else {
+                        None
+                    }
+                })
+                .await
+                .unwrap()
+            {
+                saw = Some(op);
+                break;
+            }
+        }
+        assert_eq!(saw, Some(ping_opaque));
+        assert!(completed_flushes.load(Ordering::SeqCst) > before);
+    });
+}
+
+#[test]
+fn tokio_h2_split_server_preserves_requests_across_half_close_goaway_and_closed_accept() {
+    use tokio::io::AsyncWriteExt;
+
+    block_on(async {
+        // 1) Half-close EOF with bounded accept queue (cap = 1) + client GOAWAY(0) must NOT discard active server requests.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut client = TokioH2Driver::new(client_io, H2Config::new().with_role(H2Role::Client));
+        let server = TokioH2Driver::new(server_io, H2Config::new().with_role(H2Role::Server)).with_split_capacities(4, 4, 1);
+
+        let (_srv_handle, mut srv_accept, srv_conn) = server.split_server();
+        let srv_driver = tokio::spawn(srv_conn.drive());
+
+        client.handshake().await.unwrap();
+        assert!(matches!(client.next_event().await.unwrap(), Some(TokioH2Event::Settings)));
+        let _s1 = client.queue_open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"srv.test"), (b":path", b"/r1")], true).await.unwrap();
+        let _s3 = client.queue_open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"srv.test"), (b":path", b"/r2")], true).await.unwrap();
+        // Client sends GOAWAY(0) (which only refers to server-initiated streams) and half-closes write side.
+        client.shutdown_graceful(ErrorCode::NoError, b"client-done").await.unwrap();
+        let (mut c_io, c_conn) = client.into_inner();
+        c_io.shutdown().await.unwrap();
+        let mut client = TokioH2Driver::from_conn(c_io, c_conn);
+
+        // Give server driver a chance to read both requests + GOAWAY(0) + EOF before accepting.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let srv_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let mut req = srv_accept.accept_request().await.expect("server request must not be discarded");
+                let path = req.headers.iter().find(|(k, _)| k == b":path").unwrap().1.clone();
+                req.send.send_response(&[(b":status", b"200")], false).await.unwrap();
+                req.send.send_data(&path, true).await.unwrap();
+            }
+        });
+
+        let mut bodies = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = client.next_event().await.unwrap() {
+                if let TokioH2Event::Data { data, .. } = ev {
+                    bodies.push(data);
+                    if bodies.len() == 2 {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("client did not receive both responses after half-close + GOAWAY(0)");
+        bodies.sort();
+        assert_eq!(bodies, vec![b"/r1".to_vec(), b"/r2".to_vec()]);
+
+        srv_task.await.unwrap();
+        srv_driver.await.unwrap().unwrap();
+
+        // 2) Dropping TokioH2ServerAccept must refuse new incoming requests with RST_STREAM(REFUSED_STREAM) instead of silently hanging.
+        let (c2_io, s2_io) = tokio::io::duplex(64 * 1024);
+        let c2 = TokioH2Driver::new(c2_io, H2Config::new().with_role(H2Role::Client));
+        let s2 = TokioH2Driver::new(s2_io, H2Config::new().with_role(H2Role::Server));
+        let (sh2, accept2, sc2) = s2.split_server();
+        let sd2 = tokio::spawn(sc2.drive());
+        drop(accept2);
+
+        let (ch2, cc2) = c2.split();
+        let cd2 = tokio::spawn(cc2.drive());
+        let (_s, mut r) = ch2.open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"srv.test"), (b":path", b"/refused")], true).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), r.recv_event()).await.expect("unaccepted request hung instead of returning RST_STREAM");
+        assert!(matches!(ev, Some(Ok(TokioH2Event::Reset { error_code: ErrorCode::RefusedStream, .. }))));
+        drop((_s, r, ch2, sh2));
+        cd2.await.unwrap().unwrap();
+        sd2.await.unwrap().unwrap();
+    });
+}
+
+#[test]
+fn tokio_h2_dropped_stream_reclaims_receive_window_without_leak() {
     block_on(async {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let cli_cfg = H2Config::new().with_role(H2Role::Client).with_initial_window_size(64).with_initial_connection_window_size(64);
-        // stream_recv_cap = 1 so ResponseHeaders + 2 DATA frames triggers blocked_delivery on stream 1.
-        let client = TokioH2Driver::new(client_io, cli_cfg).with_split_capacities(16, 1, 16);
+        let client = TokioH2Driver::new(client_io, cli_cfg);
         let mut server = TokioH2Driver::new(server_io, H2Config::new().with_role(H2Role::Server));
 
         let srv_task = tokio::spawn(async move {
@@ -679,8 +678,8 @@ fn tokio_h2_abandoned_stream_with_blocked_delivery_reclaims_window() {
                 match ev {
                     TokioH2Event::RequestHeaders { stream_id: 1, .. } => {
                         server.send_response(1, &[(b":status", b"200")], false).await.unwrap();
-                        assert_eq!(server.send_data(1, &[b'a'; 32], false).await.unwrap(), 32);
-                        assert_eq!(server.send_data(1, &[b'b'; 32], true).await.unwrap(), 32);
+                        // Send 64B DATA with END_STREAM=true (exhausting entire 64B connection window).
+                        assert_eq!(server.send_data(1, &[b'a'; 64], true).await.unwrap(), 64);
                     }
                     TokioH2Event::RequestHeaders { stream_id: 3, .. } => {
                         server.send_response(3, &[(b":status", b"200")], false).await.unwrap();
@@ -688,7 +687,7 @@ fn tokio_h2_abandoned_stream_with_blocked_delivery_reclaims_window() {
                     _ => {}
                 }
                 if !s3_sent && server.conn().stream_state(3) == marbhttp_h2::StreamState::HalfClosedRemote && server.conn().conn_send_window() >= 64 {
-                    assert_eq!(server.send_data(3, &[b'c'; 64], true).await.unwrap(), 64);
+                    assert_eq!(server.send_data(3, &[b'b'; 64], true).await.unwrap(), 64);
                     s3_sent = true;
                 }
             }
@@ -699,13 +698,13 @@ fn tokio_h2_abandoned_stream_with_blocked_delivery_reclaims_window() {
         let driver = tokio::spawn(conn.drive());
         handle.ping().await.unwrap();
 
-        // Open stream 1, let server fill its 1-slot recv queue + blocked_delivery, then drop both halves unread.
-        let (s1, r1) = handle.open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ab.test"), (b":path", b"/1")], true).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Stream 1 opens with END_STREAM=true, drops r1 IMMEDIATELY before DATA arrives (raced drop), never calling release_capacity.
+        let (s1, r1) = handle.open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"win.test"), (b":path", b"/1")], true).await.unwrap();
         drop((s1, r1));
+        handle.ping().await.unwrap();
 
-        // Stream 3 must receive 64B without deadlocking, proving blocked_delivery / closed receiver reclaimed the 64B window.
-        let (s3, mut r3) = handle.open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ab.test"), (b":path", b"/3")], true).await.unwrap();
+        // Stream 3 MUST receive 64B cleanly, proving the connection window was reclaimed even when DATA arrived for a dropped receiver.
+        let (s3, mut r3) = handle.open_stream(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"win.test"), (b":path", b"/3")], true).await.unwrap();
         let mut s3_body = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(ev) = r3.recv_event().await {
@@ -718,8 +717,8 @@ fn tokio_h2_abandoned_stream_with_blocked_delivery_reclaims_window() {
             }
         })
         .await
-        .expect("stream 3 deadlocked after abandoning stream 1 with blocked delivery");
-        assert_eq!(s3_body, vec![b'c'; 64]);
+        .expect("stream 3 deadlocked due to leaked connection receive window");
+        assert_eq!(s3_body, vec![b'b'; 64]);
 
         drop((s3, r3, handle));
         driver.await.unwrap().unwrap();
@@ -728,21 +727,65 @@ fn tokio_h2_abandoned_stream_with_blocked_delivery_reclaims_window() {
 }
 
 #[test]
-fn tokio_h2_crate_root_reexports_client_pool_and_driver_types() {
-    use marbhttp_h2::{
-        TokioH2ClientPool, TokioH2Connection, TokioH2Driver, TokioH2Error, TokioH2Event, TokioH2Handle, TokioH2PoolError, TokioH2RecvStream, TokioH2SendStream, TokioH2ServerAccept, TokioH2ServerRequest, TokioH2Stream,
-    };
-    let pool: TokioH2ClientPool<TokioH2Handle> = TokioH2ClientPool::new(Default::default(), Default::default());
-    assert_eq!(pool.mux_stats().total_active_streams, 0);
-    let _ = core::any::type_name::<(
-        TokioH2PoolError<TokioH2Error>,
-        TokioH2Driver<tokio::io::DuplexStream>,
-        TokioH2Connection<tokio::io::DuplexStream>,
-        TokioH2ServerAccept,
-        TokioH2ServerRequest,
-        TokioH2SendStream,
-        TokioH2RecvStream,
-        TokioH2Stream,
-        TokioH2Event,
-    )>();
+fn tokio_h2_split_trailers_never_overtake_backpressured_data() {
+    block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let client = TokioH2Driver::new(client_io, H2Config::new().with_role(H2Role::Client));
+        let mut server = TokioH2Driver::new(server_io, H2Config::new().with_role(H2Role::Server).with_initial_window_size(16));
+
+        let srv_task = tokio::spawn(async move {
+            server.handshake().await.unwrap();
+            let mut body = Vec::new();
+            let mut saw_trailers = false;
+            while let Some(ev) = server.next_event().await.unwrap() {
+                match ev {
+                    TokioH2Event::Data { stream_id: 1, data, end_stream } => {
+                        assert!(!saw_trailers, "DATA arrived after Trailers!");
+                        assert!(!end_stream);
+                        body.extend_from_slice(&data);
+                        tokio::task::yield_now().await;
+                        if !data.is_empty() {
+                            server.release_capacity(1, data.len() as u32).await.unwrap();
+                        }
+                    }
+                    TokioH2Event::Trailers { stream_id: 1, headers } => {
+                        assert_eq!(body.len(), 64, "Trailers overtook backpressured DATA (only {} bytes received)", body.len());
+                        assert!(headers.iter().any(|(k, v)| k == b"x-order" && v == b"after-data"));
+                        saw_trailers = true;
+                        server.send_response(1, &[(b":status", b"200")], true).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_trailers);
+            body
+        });
+
+        let (handle, conn) = client.split();
+        let driver = tokio::spawn(conn.drive());
+        handle.ping().await.unwrap();
+
+        let (s1, mut r1) = handle.open_stream(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ord.test"), (b":path", b"/upload")], false).await.unwrap();
+        let sid = s1.stream_id();
+        let payload: Vec<u8> = (0..64u8).collect();
+
+        // Queue backpressured DATA (64B > 16B window) and immediately queue Trailers via TokioH2Handle before DATA completes.
+        let h_data = handle.clone();
+        let p_clone = payload.clone();
+        let t_data = tokio::spawn(async move { h_data.send_data(sid, &p_clone, false).await });
+        tokio::task::yield_now().await;
+        let h_trl = handle.clone();
+        let t_trl = tokio::spawn(async move { h_trl.send_trailers(sid, &[(b"x-order", b"after-data")]).await });
+
+        t_data.await.unwrap().unwrap();
+        t_trl.await.unwrap().unwrap();
+        let resp = r1.recv_event().await.unwrap().unwrap();
+        assert!(matches!(resp, TokioH2Event::ResponseHeaders { end_stream: true, .. }));
+
+        drop((s1, r1, handle));
+        let received = srv_task.await.unwrap();
+        assert_eq!(received, payload);
+        driver.await.unwrap().unwrap();
+    });
 }

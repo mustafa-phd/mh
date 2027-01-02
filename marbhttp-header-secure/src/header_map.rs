@@ -349,15 +349,14 @@ impl HeaderMap {
         }
     }
     crate::pub_getters! {
-    "Creates an empty [`HeaderMap`] without allocating on the heap." => const fn new() -> Self = Self::from_table(KeyValTable::new());
-    "Creates an empty [`HeaderMap`] pre-allocated for at least `capacity` header entries." => fn with_capacity(capacity: usize) -> Self = Self::new().with_cap_inner(capacity);
-    "Creates an empty [`HeaderMap`] pre-allocated for at least `capacity` header entries and seeded explicitly with `seed` for custom-header hashing." =>
-                fn with_capacity_and_seed(capacity: usize, seed: u64) -> Self = Self::with_seed(seed).with_cap_inner(capacity);
-    }
-    #[doc = "Validates and appends parsed [`Header`] spans referencing `buf` atomically (no mutation on error)."]
-    #[inline]
-    pub fn extend_from_headers(&mut self, buf: &[u8], headers: &[Header]) -> Result<(), SecureError> {
-        self.extend_from_headers_with_flags(buf, headers, |_| false)
+        "Creates an empty [`HeaderMap`] without allocating on the heap." => const fn new() -> Self = Self::from_table(KeyValTable::new());
+        "Creates an empty [`HeaderMap`] pre-allocated for at least `capacity` header entries." => fn with_capacity(capacity: usize) -> Self = Self::new().with_cap_inner(capacity);
+        "Creates an empty [`HeaderMap`] pre-allocated for at least `capacity` header entries and seeded explicitly with `seed` for custom-header hashing." =>
+            fn with_capacity_and_seed(capacity: usize, seed: u64) -> Self = Self::with_seed(seed).with_cap_inner(capacity);
+        "Creates an empty [`HeaderMap`] without allocating, seeded with `seed` for custom-header hashing (pass a CSPRNG seed in `no_std` untrusted contexts)." =>
+            const fn with_seed(seed: u64) -> Self = Self::from_table(KeyValTable::with_seed(seed));
+        "Validates and appends parsed [`Header`] spans referencing `buf` atomically (no mutation on error)." =>
+            fn extend_from_headers(&mut self, buf: &[u8], headers: &[Header]) -> Result<(), SecureError> = self.extend_from_headers_with_flags(buf, headers, |_| false);
     }
     #[doc = "Ingests parsed [`Header`] spans referencing `buf`, validating every name and value."]
     #[inline]
@@ -365,13 +364,6 @@ impl HeaderMap {
         let mut map = Self::new();
         map.extend_from_headers(buf, headers)?;
         Ok(map)
-    }
-    /// Creates an empty [`HeaderMap`] without allocating on the heap, seeded explicitly with `seed` for custom-header hashing.
-    ///
-    /// In `no_std` deployments without ASLR handling untrusted input, pass a CSPRNG-derived `seed` to prevent hash-flooding DoS on custom header names.
-    #[inline]
-    pub const fn with_seed(seed: u64) -> Self {
-        Self::from_table(KeyValTable::with_seed(seed))
     }
     #[inline]
     fn with_cap_inner(mut self, capacity: usize) -> Self {
@@ -568,8 +560,6 @@ impl HeaderMap {
         let snap = self.capture_snap();
         RollbackGuard { map: self, snap, armed: true }
     }
-}
-impl HeaderMap {
     #[inline]
     fn extend_spans_inner<'a, const CHECK_BOUNDS_UPFRONT: bool, const ABORT_ON_PSEUDO: bool>(
         &mut self, buf: &'a [u8], headers: &[Header], mut resolve: impl FnMut(usize, &Header) -> Result<(&'a [u8], &'a [u8], Option<KnownHeader>, bool, bool, bool), SecureError>,
@@ -803,50 +793,62 @@ impl HeaderMap {
 }
 impl HeaderMap {
     crate::pub_getters! {
-    #[inline(always)] const len(&self) -> usize => self.len, "Returns the total number of header entries (including multi-value occurrences).";
-    #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` if this map contains no header entries.";
-    #[inline(always)] capacity(&self) -> usize => self.entries.capacity(), "Returns the number of header entries this map can hold without reallocating its slot table.";
-    "Returns an iterator over all `(name, value)` pairs in insertion order, preserving original name casing." => iter(&self) -> HeaderMapIter<'_> = HeaderMapIter { inner: OrderIterInner::new(self) };
-    "Returns an iterator over all `(name, value, sensitive)` tuples in insertion order." => iter_with_flags(&self) -> HeaderMapFlagsIter<'_> = HeaderMapFlagsIter { inner: OrderIterInner::new(self) };
-    "Returns an iterator over distinct header names in first-insertion order." => keys(&self) -> HeaderMapKeys<'_> = HeaderMapKeys { map: self, cur: self.order.head().unwrap_or(ORDER_NONE) };
-    "Returns an iterator over all header values in insertion order." => values(&self) -> HeaderMapAllValues<'_> = HeaderMapAllValues { inner: OrderIterInner::new(self) };
-    "Returns `true` if any entry for `key` is marked sensitive (ASCII case-insensitive)." => fn is_sensitive[K: HeaderKey](&self, key: K) -> bool = self.chain_is_sensitive(self.head_for(key));
-    "Returns the first value associated with `key` decoded as UTF-8, or `None` if `key` is absent." =>
-                fn get_str[K: HeaderKey](&self, key: K) -> Option<Result<&str, core::str::Utf8Error>> = self.get(key).map(core::str::from_utf8);
-    "Returns an iterator over all values associated with `key` in insertion order." => fn get_all[K: HeaderKey](&self, key: K) -> HeaderMapValues<'_> = HeaderMapValues { map: self, cur: self.head_for(key) };
-    "Returns an iterator over all values associated with `key` decoded as UTF-8 in insertion order." =>
-                fn get_all_str[K: HeaderKey](&self, key: K) -> HeaderMapStrValues<'_> = HeaderMapStrValues(self.get_all(key));
-    "Returns an iterator over all `(name, value, IndexingMode)` tuples in insertion order, mapping sensitive entries to [`crate::IndexingMode::NeverIndexed`]." =>
-                fn iter_with_indexing_modes(&self) -> HeaderMapIndexingIter<'_> = HeaderMapIndexingIter { inner: OrderIterInner::new(self) };
-    }
-    #[doc = "Appends `(name, value)` without removing existing entries for `name`.\n\nReturns `Err` without mutating the map on invalid input."]
-    #[inline]
-    pub fn append<K: HeaderKey>(&mut self, name: K, value: impl AsRef<[u8]>) -> Result<(), SecureError> {
-        self.mutate(name, value.as_ref(), false, false).map(|_| ())
-    }
-    #[doc = "Inserts `(name, value)` marked sensitive (redacted in `Debug` and mapped to `IndexingMode::NeverIndexed`), replacing any existing entries for `name`."]
-    #[inline]
-    pub fn insert_sensitive<K: HeaderKey>(&mut self, name: K, value: impl AsRef<[u8]>) -> Result<bool, SecureError> {
-        Ok(self.mutate(name, value.as_ref(), true, true)?.0)
-    }
-    #[doc = "Appends `(name, value)` marked sensitive without removing existing entries for `name`."]
-    #[inline]
-    pub fn append_sensitive<K: HeaderKey>(&mut self, name: K, value: impl AsRef<[u8]>) -> Result<(), SecureError> {
-        self.mutate(name, value.as_ref(), false, true).map(|_| ())
-    }
-    #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers from this map in place."]
-    #[inline]
-    pub fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) {
-        crate::head::sanitize_hop_by_hop(self, keep_te_trailers)
-    }
-    crate::pub_getters! {
-    #[inline(always)] #[doc(hidden)] "Returns the tracked upper bound on stored header name lengths for outbound fast paths." => const fn _max_name_len(&self) -> usize = self.max_name_len as usize;
-    #[inline(always)] #[doc(hidden)] "Returns the tracked upper bound on stored header value lengths for outbound fast paths." => const fn _max_value_len(&self) -> usize = self.max_val_len as usize;
-    #[inline(always)] #[doc(hidden)] "Returns `true` if any custom header name in this map may contain an underscore (`_`)." => const fn _may_have_underscore(&self) -> bool = self.may_have_underscore;
-    #[inline(always)] #[doc(hidden)] "Returns `true` if all custom (non-[`KnownHeader`]) header names in this map are guaranteed lowercase ASCII." =>
-                const fn _all_custom_names_lowercase(&self) -> bool = !self.may_have_custom_uppercase;
-    #[doc(hidden)] "Returns an insertion-order iterator yielding `(name, value, Option<KnownHeader>, sensitive)` where known header names are pre-lowercased." =>
-                _iter_outbound(&self) -> HeaderMapOutboundIter<'_> = HeaderMapOutboundIter { inner: OrderIterInner::new(self) };
+        #[inline(always)] const len(&self) -> usize => self.len, "Returns the total number of header entries (including multi-value occurrences).";
+        #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` if this map contains no header entries.";
+        #[inline(always)] capacity(&self) -> usize => self.entries.capacity(), "Returns the number of header entries this map can hold without reallocating its slot table.";
+        #[inline(always)] const fn keys_len(&self) -> usize => (self.known_mask[0].count_ones() + self.known_mask[1].count_ones()) as usize + self.custom.len(),
+            "Returns the number of distinct header names (ASCII case-insensitively) currently stored in this map in O(1) time.";
+        #[inline] fn contains_key[K: HeaderKey](&self, key: K) -> bool => if let Some(kh) = key.known() { self.known_has(kh.index()) } else { self.find_custom_slot(key.as_bytes()).is_some() },
+            "Returns `true` if at least one entry exists for `key` (ASCII case-insensitive).";
+        "Returns the first value associated with `key` in insertion order, if present." =>
+            fn get[K: HeaderKey](&self, key: K) -> Option<&[u8]> = { let h = self.head_for(key); (h != SLOT_NONE).then(|| self.entries[h as usize].value.as_slice(&self.buf)) };
+        "Returns an iterator over all `(name, value)` pairs in insertion order, preserving original name casing." => iter(&self) -> HeaderMapIter<'_> = HeaderMapIter { inner: OrderIterInner::new(self) };
+        "Returns an iterator over all `(name, value, sensitive)` tuples in insertion order." => iter_with_flags(&self) -> HeaderMapFlagsIter<'_> = HeaderMapFlagsIter { inner: OrderIterInner::new(self) };
+        "Returns an iterator over distinct header names in first-insertion order." => keys(&self) -> HeaderMapKeys<'_> = HeaderMapKeys { map: self, cur: self.order.head().unwrap_or(ORDER_NONE) };
+        "Returns an iterator over all header values in insertion order." => values(&self) -> HeaderMapAllValues<'_> = HeaderMapAllValues { inner: OrderIterInner::new(self) };
+        "Returns `true` if any entry for `key` is marked sensitive (ASCII case-insensitive)." => fn is_sensitive[K: HeaderKey](&self, key: K) -> bool = self.chain_is_sensitive(self.head_for(key));
+        "Returns the first value associated with `key` decoded as UTF-8, or `None` if `key` is absent." =>
+            fn get_str[K: HeaderKey](&self, key: K) -> Option<Result<&str, core::str::Utf8Error>> = self.get(key).map(core::str::from_utf8);
+        "Returns an iterator over all values associated with `key` in insertion order." => fn get_all[K: HeaderKey](&self, key: K) -> HeaderMapValues<'_> = HeaderMapValues { map: self, cur: self.head_for(key) };
+        "Returns an iterator over all values associated with `key` decoded as UTF-8 in insertion order." =>
+            fn get_all_str[K: HeaderKey](&self, key: K) -> HeaderMapStrValues<'_> = HeaderMapStrValues(self.get_all(key));
+        "Returns an iterator over all `(name, value, IndexingMode)` tuples in insertion order, mapping sensitive entries to [`crate::IndexingMode::NeverIndexed`]." =>
+            fn iter_with_indexing_modes(&self) -> HeaderMapIndexingIter<'_> = HeaderMapIndexingIter { inner: OrderIterInner::new(self) };
+        "Inserts `(name, value)`, replacing any existing entries for `name`.\n\nReturns `Ok(true)` if previous entries were replaced, `Ok(false)` if newly inserted, or `Err` without mutating on invalid input." =>
+            fn insert[K: HeaderKey](&mut self, name: K, value: impl AsRef<[u8]>) -> Result<bool, SecureError> = Ok(self.mutate(name, value.as_ref(), true, false)?.0);
+        "Appends `(name, value)` without removing existing entries for `name`.\n\nReturns `Err` without mutating the map on invalid input." =>
+            fn append[K: HeaderKey](&mut self, name: K, value: impl AsRef<[u8]>) -> Result<(), SecureError> = self.mutate(name, value.as_ref(), false, false).map(|_| ());
+        "Inserts `(name, value)` marked sensitive (redacted in `Debug` and mapped to `IndexingMode::NeverIndexed`), replacing any existing entries for `name`." =>
+            fn insert_sensitive[K: HeaderKey](&mut self, name: K, value: impl AsRef<[u8]>) -> Result<bool, SecureError> = Ok(self.mutate(name, value.as_ref(), true, true)?.0);
+        "Appends `(name, value)` marked sensitive without removing existing entries for `name`." =>
+            fn append_sensitive[K: HeaderKey](&mut self, name: K, value: impl AsRef<[u8]>) -> Result<(), SecureError> = self.mutate(name, value.as_ref(), false, true).map(|_| ());
+        "Strips RFC 9110 §7.6.1 hop-by-hop headers from this map in place." => fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) -> () = crate::head::sanitize_hop_by_hop(self, keep_te_trailers);
+        "Removes all entries matching `key` (ASCII case-insensitive), returning `true` if any were removed." =>
+            fn remove[K: HeaderKey](&mut self, key: K) -> bool = self.find_loc(key).is_some_and(|loc| self.remove_loc(loc));
+        "Removes all entries matching `key` (ASCII case-insensitive), returning the first removed value if present." =>
+            fn remove_value[K: HeaderKey](&mut self, key: K) -> Option<Vec<u8>> = self.find_loc(key).and_then(|loc| self.remove_value_loc(loc));
+        "Removes all entries matching `key` (ASCII case-insensitive), returning all removed values in insertion order." =>
+            fn remove_all[K: HeaderKey](&mut self, key: K) -> Vec<Vec<u8>> = self.find_loc(key).map_or_else(Vec::new, |loc| self.remove_all_loc(loc));
+        #[inline(always)] #[doc(hidden)] "Returns the tracked upper bound on stored header name lengths for outbound fast paths." => const fn _max_name_len(&self) -> usize = self.max_name_len as usize;
+        #[inline(always)] #[doc(hidden)] "Returns the tracked upper bound on stored header value lengths for outbound fast paths." => const fn _max_value_len(&self) -> usize = self.max_val_len as usize;
+        #[inline(always)] #[doc(hidden)] "Returns `true` if any custom header name in this map may contain an underscore (`_`)." => const fn _may_have_underscore(&self) -> bool = self.may_have_underscore;
+        #[inline(always)] #[doc(hidden)] "Returns `true` if all custom (non-[`KnownHeader`]) header names in this map are guaranteed lowercase ASCII." =>
+            const fn _all_custom_names_lowercase(&self) -> bool = !self.may_have_custom_uppercase;
+        #[doc(hidden)] "Returns an insertion-order iterator yielding `(name, value, Option<KnownHeader>, sensitive)` where known header names are pre-lowercased." =>
+            _iter_outbound(&self) -> HeaderMapOutboundIter<'_> = HeaderMapOutboundIter { inner: OrderIterInner::new(self) };
+        "Looks up and decodes the first [`crate::TypedHeader`] value stored in this map." => fn typed_get['a, H: crate::TypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = self.get(H::NAME).map(H::decode);
+        "Looks up and decodes the first [`crate::TypedHeader`] value, returning `Ok(None)` if absent." =>
+            fn typed_try_get['a, H: crate::TypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.typed_get().transpose();
+        "Returns an iterator decoding all values for [`crate::TypedHeader`] `H` in insertion order." =>
+            fn typed_get_all['a, H: crate::TypedHeader<'a> + 'a](&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a = self.get_all(H::NAME).map(H::decode);
+        "Decodes and combines all values for [`crate::CombinableTypedHeader`] `H` in insertion order." =>
+            fn typed_get_combined['a, H: crate::CombinableTypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = crate::decode_combined(self.get_all(H::NAME));
+        "Decodes and combines all values for [`crate::CombinableTypedHeader`] `H`, returning `Ok(None)` if absent." =>
+            fn typed_try_get_combined['a, H: crate::CombinableTypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.typed_get_combined().transpose();
+        "Encodes `value` and inserts it under `H::NAME`, replacing any existing values." =>
+            fn typed_insert['a, H: crate::TypedHeader<'a>](&mut self, value: &H) -> Result<bool, crate::TypedInsertError<H::EncodeError>> = self.mutate_typed(value, true);
+        "Encodes `value` and appends it under `H::NAME` without removing existing values." =>
+            fn typed_append['a, H: crate::TypedHeader<'a>](&mut self, value: &H) -> Result<(), crate::TypedInsertError<H::EncodeError>> = self.mutate_typed(value, false).map(|_| ());
     }
     #[doc = "Removes all header entries while retaining allocated buffer capacity."]
     #[inline]
@@ -854,20 +856,6 @@ impl HeaderMap {
         if self.len != 0 {
             self.reset_empty(true);
         }
-    }
-    crate::pub_getters! {
-    #[inline] fn contains_key[K: HeaderKey](&self, key: K) -> bool => if let Some(kh) = key.known() { self.known_has(kh.index()) } else { self.find_custom_slot(key.as_bytes()).is_some() },
-                "Returns `true` if at least one entry exists for `key` (ASCII case-insensitive).";
-    }
-    #[doc = "Returns the first value associated with `key` in insertion order, if present."]
-    #[inline]
-    pub fn get<K: HeaderKey>(&self, key: K) -> Option<&[u8]> {
-        let head = self.head_for(key);
-        (head != SLOT_NONE).then(|| self.entries[head as usize].value.as_slice(&self.buf))
-    }
-    crate::pub_getters! {
-    #[inline(always)] const fn keys_len(&self) -> usize => (self.known_mask[0].count_ones() + self.known_mask[1].count_ones()) as usize + self.custom.len(),
-                "Returns the number of distinct header names (ASCII case-insensitively) currently stored in this map in O(1) time.";
     }
     #[doc = "Retains only entries for which `f(name, value)` returns `true`, preserving insertion order."]
     #[inline]
@@ -880,59 +868,12 @@ impl HeaderMap {
         let (cur, rem) = (self.order.head().unwrap_or(ORDER_NONE), self.len);
         HeaderMapDrain { map: self, cur, rem }
     }
-    #[doc = "Removes all entries matching `key` (ASCII case-insensitive), returning `true` if any were removed."]
-    #[inline]
-    pub fn remove<K: HeaderKey>(&mut self, key: K) -> bool {
-        let Some(loc) = self.find_loc(key) else { return false };
-        self.remove_loc(loc)
-    }
-    #[doc = "Removes all entries matching `key` (ASCII case-insensitive), returning the first removed value if present."]
-    #[inline]
-    pub fn remove_value<K: HeaderKey>(&mut self, key: K) -> Option<Vec<u8>> {
-        let loc = self.find_loc(key)?;
-        self.remove_value_loc(loc)
-    }
-    #[doc = "Removes all entries matching `key` (ASCII case-insensitive), returning all removed values in insertion order."]
-    #[inline]
-    pub fn remove_all<K: HeaderKey>(&mut self, key: K) -> Vec<Vec<u8>> {
-        match self.find_loc(key) {
-            Some(loc) => self.remove_all_loc(loc),
-            None => Vec::new(),
-        }
-    }
     #[doc = "Constructs a [`HeaderMap`] from an iterator of `(name, value)` pairs, validating every entry."]
     #[inline]
     pub fn try_from_iter<K: HeaderKey, V: AsRef<[u8]>>(iter: impl IntoIterator<Item = (K, V)>) -> Result<Self, SecureError> {
         let mut map = Self::new();
         map.try_extend(iter)?;
         Ok(map)
-    }
-    #[doc = "Inserts `(name, value)`, replacing any existing entries for `name`.\n\nReturns `Ok(true)` if one or more previous entries were replaced, `Ok(false)` if newly inserted,
-            or `Err` without mutating the map on invalid input."]
-    #[inline]
-    pub fn insert<K: HeaderKey>(&mut self, name: K, value: impl AsRef<[u8]>) -> Result<bool, SecureError> {
-        Ok(self.mutate(name, value.as_ref(), true, false)?.0)
-    }
-    crate::pub_getters! {
-    "Looks up and decodes the first [`crate::TypedHeader`] value stored in this map." => fn typed_get['a, H: crate::TypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = self.get(H::NAME).map(H::decode);
-    "Looks up and decodes the first [`crate::TypedHeader`] value, returning `Ok(None)` if absent." =>
-                fn typed_try_get['a, H: crate::TypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.typed_get().transpose();
-    "Returns an iterator decoding all values for [`crate::TypedHeader`] `H` in insertion order." =>
-                fn typed_get_all['a, H: crate::TypedHeader<'a> + 'a](&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a = self.get_all(H::NAME).map(H::decode);
-    "Decodes and combines all values for [`crate::CombinableTypedHeader`] `H` in insertion order." =>
-                fn typed_get_combined['a, H: crate::CombinableTypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = crate::decode_combined(self.get_all(H::NAME));
-    "Decodes and combines all values for [`crate::CombinableTypedHeader`] `H`, returning `Ok(None)` if absent." =>
-                fn typed_try_get_combined['a, H: crate::CombinableTypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.typed_get_combined().transpose();
-    }
-    #[doc = "Encodes `value` and inserts it under `H::NAME`, replacing any existing values."]
-    #[inline]
-    pub fn typed_insert<'a, H: crate::TypedHeader<'a>>(&mut self, value: &H) -> Result<bool, crate::TypedInsertError<H::EncodeError>> {
-        self.mutate_typed(value, true)
-    }
-    #[doc = "Encodes `value` and appends it under `H::NAME` without removing existing values."]
-    #[inline]
-    pub fn typed_append<'a, H: crate::TypedHeader<'a>>(&mut self, value: &H) -> Result<(), crate::TypedInsertError<H::EncodeError>> {
-        self.mutate_typed(value, false).map(|_| ())
     }
     #[doc = "Reserves capacity for at least `additional` more header entries."]
     #[inline]
@@ -1720,29 +1661,17 @@ impl<'a> OccupiedEntry<'a> {
         self.map.entries[h as usize].value.as_slice(&self.map.buf)
     }
     crate::pub_getters! {
-    "Returns the original header name bytes stored for this entry." => key(&self) -> &[u8] = self.map.entries[self.chain().0 as usize].name.as_slice(&self.map.buf);
-    "Returns the first value associated with this entry." => get(&self) -> &[u8] = self.map.entries[self.chain().0 as usize].value.as_slice(&self.map.buf);
-    "Returns an iterator over all values associated with this entry." => get_all(&self) -> HeaderMapValues<'_> = HeaderMapValues { map: self.map, cur: self.chain().0 };
-    "Returns `true` if any value in this entry is marked sensitive." => is_sensitive(&self) -> bool = self.map.chain_is_sensitive(self.chain().0);
-    "Removes all values associated with this entry from the map." => remove(self) -> bool = self.map.remove_loc(self.loc);
-    "Removes all values associated with this entry from the map, returning the first value." => remove_value(self) -> Vec<u8> = self.map.remove_value_loc(self.loc).unwrap_or_default();
-    "Removes all values associated with this entry from the map, returning all of them in insertion order." => remove_all(self) -> Vec<Vec<u8>> = self.map.remove_all_loc(self.loc);
-    }
-    #[doc = "Appends `value` to this entry's values."]
-    #[inline]
-    pub fn append(&mut self, value: impl AsRef<[u8]>) -> Result<(), SecureError> {
-        self.mutate_val(value.as_ref(), false, false)
-    }
-    #[doc = "Replaces all values for this entry with `value`, preserving the original header name."]
-    #[inline]
-    pub fn insert(&mut self, value: impl AsRef<[u8]>) -> Result<(), SecureError> {
-        self.mutate_val(value.as_ref(), true, false)
-    }
-    #[doc = "Marks all values in this entry as sensitive (`true`) or non-sensitive (`false`)."]
-    #[inline]
-    pub fn set_sensitive(&mut self, sensitive: bool) {
-        let head = self.chain().0;
-        self.map.chain_set_sensitive(head, sensitive);
+        "Returns the original header name bytes stored for this entry." => key(&self) -> &[u8] = self.map.entries[self.chain().0 as usize].name.as_slice(&self.map.buf);
+        "Returns the first value associated with this entry." => get(&self) -> &[u8] = self.map.entries[self.chain().0 as usize].value.as_slice(&self.map.buf);
+        "Returns an iterator over all values associated with this entry." => get_all(&self) -> HeaderMapValues<'_> = HeaderMapValues { map: self.map, cur: self.chain().0 };
+        "Returns `true` if any value in this entry is marked sensitive." => is_sensitive(&self) -> bool = self.map.chain_is_sensitive(self.chain().0);
+        "Removes all values associated with this entry from the map." => remove(self) -> bool = self.map.remove_loc(self.loc);
+        "Removes all values associated with this entry from the map, returning the first value." => remove_value(self) -> Vec<u8> = self.map.remove_value_loc(self.loc).unwrap_or_default();
+        "Removes all values associated with this entry from the map, returning all of them in insertion order." => remove_all(self) -> Vec<Vec<u8>> = self.map.remove_all_loc(self.loc);
+        "Appends `value` to this entry's values." => fn append(&mut self, value: impl AsRef<[u8]>) -> Result<(), SecureError> = self.mutate_val(value.as_ref(), false, false);
+        "Replaces all values for this entry with `value`, preserving the original header name." => fn insert(&mut self, value: impl AsRef<[u8]>) -> Result<(), SecureError> = self.mutate_val(value.as_ref(), true, false);
+        "Marks all values in this entry as sensitive (`true`) or non-sensitive (`false`)." =>
+            fn set_sensitive(&mut self, sensitive: bool) -> () = { let head = self.chain().0; self.map.chain_set_sensitive(head, sensitive); };
     }
     #[cold]
     #[inline(never)]
@@ -1782,15 +1711,11 @@ impl<'a> OccupiedEntry<'a> {
 }
 impl<'a, K: HeaderKey> VacantEntry<'a, K> {
     crate::pub_getters! {
-    "Returns a reference to the key that would be inserted." => const key(&self) -> &K = &self.key;
-    "Inserts `(key, value)` marked sensitive into the map, validating both name and value." =>
-                fn insert_sensitive(self, value: impl AsRef<[u8]>) -> Result<(), SecureError> = self.insert_inner(value.as_ref(), true).map(|_| ());
-    }
-    #[doc = "Inserts `(key, value)` into the map, validating both name and value."]
-    #[inline]
-    pub fn insert(self, value: impl AsRef<[u8]>) -> Result<(), SecureError> {
-        self.insert_inner(value.as_ref(), false)?;
-        Ok(())
+        "Returns a reference to the key that would be inserted." => const key(&self) -> &K = &self.key;
+        "Inserts `(key, value)` into the map, validating both name and value." =>
+            fn insert(self, value: impl AsRef<[u8]>) -> Result<(), SecureError> = self.insert_inner(value.as_ref(), false).map(|_| ());
+        "Inserts `(key, value)` marked sensitive into the map, validating both name and value." =>
+            fn insert_sensitive(self, value: impl AsRef<[u8]>) -> Result<(), SecureError> = self.insert_inner(value.as_ref(), true).map(|_| ());
     }
     #[inline]
     fn insert_inner(self, value: &[u8], sensitive: bool) -> Result<(&'a HeaderMap, u32), SecureError> {
@@ -1839,9 +1764,7 @@ macro_rules! impl_borrowed_order_iter {
                         Some($proj)
                     }
                     OrderIterInner::Linked { map, cur, rem } => {
-                        if *cur == ORDER_NONE {
-                            return None;
-                        }
+                        crate::ret_if!(*cur == ORDER_NONE, None);
                         let ($e, $buf) = (map.entries[*cur as usize], &map.buf);
                         (*cur, *rem) = ($e.order.next, *rem - 1);
                         Some($proj)
@@ -1893,9 +1816,7 @@ macro_rules! impl_order_iter {
             type Item = $item;
             #[inline]
             fn next(&mut self) -> Option<Self::Item> {
-                if self.cur == ORDER_NONE {
-                    return None;
-                }
+                crate::ret_if!(self.cur == ORDER_NONE, None);
                 let ($e, $buf) = (self.map.entries[self.cur as usize], &self.map.buf);
                 (self.cur, self.rem) = ($e.order.next, self.rem - 1);
                 Some($proj)
@@ -2027,9 +1948,7 @@ impl PartialEq for HeaderMap {
                     while m != 0 {
                         let ki = (word_idx << 6) + m.trailing_zeros() as usize;
                         m &= m - 1;
-                        if !(HeaderMapValues { map: self, cur: sk[ki].0 }).eq(HeaderMapValues { map: other, cur: ok[ki].0 }) {
-                            return false;
-                        }
+                        crate::ret_if!(!(HeaderMapValues { map: self, cur: sk[ki].0 }).eq(HeaderMapValues { map: other, cur: ok[ki].0 }), false);
                     }
                 }
             } else {
@@ -2052,9 +1971,7 @@ impl PartialEq for HeaderMap {
                 while cur != ORDER_NONE {
                     let e = self.entries[cur as usize];
                     let kid = e.known_id() as usize;
-                    if kid < KnownHeader::COUNT && e.is_head() && !(HeaderMapValues { map: self, cur }).eq(HeaderMapValues { map: other, cur: other_heads[kid] }) {
-                        return false;
-                    }
+                    crate::ret_if!(kid < KnownHeader::COUNT && e.is_head() && !(HeaderMapValues { map: self, cur }).eq(HeaderMapValues { map: other, cur: other_heads[kid] }), false);
                     cur = e.order.next;
                 }
             }
@@ -2068,9 +1985,7 @@ impl PartialEq for HeaderMap {
                 let Some(oslot) = (if same_seed { other.custom.find_by(k, |c| eq_ascii_ci_fast(other.entries[c.0 as usize].name.as_slice(&other.buf), name)) } else { other.find_custom_slot(name) }) else {
                     return false;
                 };
-                if !(HeaderMapValues { map: self, cur: ch.0 }).eq(HeaderMapValues { map: other, cur: other.custom.vals[oslot].0 }) {
-                    return false;
-                }
+                crate::ret_if!(!(HeaderMapValues { map: self, cur: ch.0 }).eq(HeaderMapValues { map: other, cur: other.custom.vals[oslot].0 }), false);
                 remaining -= 1;
                 crate::brk_if!(remaining == 0);
             }

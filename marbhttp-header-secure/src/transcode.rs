@@ -47,14 +47,15 @@ crate::doc_enum! {
     }
 }
 crate::pub_getters! {
-"Returns `true` if `cache_control` contains the RFC 9111 `no-transform` directive (ASCII case-insensitive), properly skipping quoted-string parameter values." =>
+    "Returns `true` if `cache_control` contains the RFC 9111 `no-transform` directive (ASCII case-insensitive), properly skipping quoted-string parameter values." =>
         fn has_no_transform(cache_control: &[u8]) -> bool = crate::cond::parse_cache_control(cache_control).is_ok_and(|cc| cc.no_transform());
-"Returns `true` if `etag` (trimmed of OWS) has the case-sensitive RFC 9110 §8.8.3 weak prefix `W/`." => fn is_weak_etag(etag: &[u8]) -> bool = trim_ows(etag).starts_with(b"W/");
-}
-#[doc = "Transactionally weakens a strong RFC 9110 §8.8.3 `ETag` (`\"abc\"` -> `W/\"abc\"`), preserving already-weak tags (`W/\"abc\"`) unchanged."]
-#[inline]
-pub fn weaken_etag<S: ByteSink + ?Sized>(etag: &[u8], out: &mut S) -> Result<usize, TranscodeError> {
-    weaken_etag_dyn(etag, &mut crate::sink::DynSinkRef(out))
+    "Returns `true` if `etag` (trimmed of OWS) has the case-sensitive RFC 9110 §8.8.3 weak prefix `W/`." => fn is_weak_etag(etag: &[u8]) -> bool = trim_ows(etag).starts_with(b"W/");
+    "Transactionally weakens a strong RFC 9110 §8.8.3 `ETag` (`\"abc\"` -> `W/\"abc\"`), preserving already-weak tags (`W/\"abc\"`) unchanged." =>
+        fn weaken_etag[S: ByteSink + ?Sized](etag: &[u8], out: &mut S) -> Result<usize, TranscodeError> = weaken_etag_dyn(etag, &mut crate::sink::DynSinkRef(out));
+    "Returns `true` if neither `req_cache_control` nor `resp_cache_control` contains `no-transform` (RFC 9111 §5.2.1.6 and §5.2.2.6)." =>
+        fn allows_transcode(req_cache_control: Option<&[u8]>, resp_cache_control: Option<&[u8]>) -> bool = !req_cache_control.is_some_and(has_no_transform) && !resp_cache_control.is_some_and(has_no_transform);
+    "Validates an RFC 9110 §8.8.3 `entity-tag` (`[ \"W/\" ] DQUOTE *etagc DQUOTE`). `etagc = %x21 / %x23-7E / obs-text` (excludes CTLs, SP, DQUOTE, and DEL)." =>
+        fn is_valid_etag(etag: &[u8]) -> bool = crate::cond::parse_etag(etag).is_ok();
 }
 #[doc = "Weakens a strong `ETag` into a newly allocated `Vec<u8>`."]
 #[cfg(feature = "alloc")]
@@ -62,18 +63,6 @@ pub fn weaken_etag_header(etag: &[u8]) -> Result<alloc::vec::Vec<u8>, TranscodeE
     let mut out = alloc::vec::Vec::with_capacity(etag.len().saturating_add(2));
     weaken_etag(etag, &mut out)?;
     Ok(out)
-}
-/// Returns `true` if neither `req_cache_control` nor `resp_cache_control` contains `no-transform` (RFC 9111 §5.2.1.6 and §5.2.2.6).
-#[inline]
-pub fn allows_transcode(req_cache_control: Option<&[u8]>, resp_cache_control: Option<&[u8]>) -> bool {
-    !req_cache_control.is_some_and(has_no_transform) && !resp_cache_control.is_some_and(has_no_transform)
-}
-/// Validates an RFC 9110 §8.8.3 `entity-tag` (`[ "W/" ] DQUOTE *etagc DQUOTE`).
-///
-/// `etagc = %x21 / %x23-7E / obs-text` (excludes CTLs, SP, DQUOTE, and DEL).
-#[inline]
-pub fn is_valid_etag(etag: &[u8]) -> bool {
-    crate::cond::parse_etag(etag).is_ok()
 }
 #[inline(never)]
 fn weaken_etag_dyn(etag: &[u8], out: &mut dyn ByteSink) -> Result<usize, TranscodeError> {
@@ -246,61 +235,45 @@ impl TranscodeEncoding {
     }
     #[inline(always)]
     const fn index(self) -> usize {
-        match self {
-            Self::Identity => 0,
-            Self::Gzip => 1,
-            Self::Deflate => 2,
-            Self::Brotli => 3,
-            Self::Zstd => 4,
-            Self::Dcb => 5,
-            Self::Dcz => 6,
-        }
+        self as usize
     }
 }
-/// Default minimum body length in bytes before compressing an `identity` response (`1024`).
-pub const DEFAULT_MIN_COMPRESS_BYTES: u64 = 1024;
-/// Default server encoding preference order (`[Zstd, Brotli, Gzip, Deflate, Identity]`).
-pub const DEFAULT_TRANSCODE_PREFERENCE: [TranscodeEncoding; 5] = [TranscodeEncoding::Zstd, TranscodeEncoding::Brotli, TranscodeEncoding::Gzip, TranscodeEncoding::Deflate, TranscodeEncoding::Identity];
-/// Reason why [`negotiate_transcoding`] refused representation mutation and selected pass-through.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TranscodeGuardReason {
-    /// Request or response `Cache-Control` contained `no-transform` (RFC 9111 §5.2.1.6 / §5.2.2.6).
-    NoTransform,
-    /// Response is `206 Partial Content` or carries a `Content-Range` header (RFC 9110 §14.4 / §15.3.7).
-    PartialContent,
-    /// Response carries a strong `ETag` and policy forbids weakening it (`allow_weaken_strong_etag == false`).
-    StrongETagPreserved,
-    /// Response carries an integrity digest (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, or `Unencoded-Digest`) and policy forbids stripping it (`allow_strip_integrity_digests == false`).
-    IntegrityDigestProtected,
-    /// Response has a stacked multi-layer `Content-Encoding` list (e.g. `gzip, br`) that cannot be safely re-encoded as a single layer.
-    StackedContentEncoding,
-    /// Response or request uses RFC 9842 Compression Dictionary Transport (`dcb`, `dcz`, or `Available-Dictionary`) and dictionary transcoding is disabled.
-    CompressionDictionaryTransport,
-    /// Known `Content-Length` is below [`TranscodePolicy::min_compress_bytes`].
-    TooSmall,
-    /// `Content-Type` is already compressed or incompressible.
-    IncompressibleContentType,
+crate::pub_consts! {
+    "Default minimum body length in bytes before compressing an `identity` response (`1024`)." => DEFAULT_MIN_COMPRESS_BYTES: u64 = 1024;
+    "Default server encoding preference order (`[Zstd, Brotli, Gzip, Deflate, Identity]`)." =>
+        DEFAULT_TRANSCODE_PREFERENCE: [TranscodeEncoding; 5] = [TranscodeEncoding::Zstd, TranscodeEncoding::Brotli, TranscodeEncoding::Gzip, TranscodeEncoding::Deflate, TranscodeEncoding::Identity];
 }
-/// Policy controlling [`negotiate_transcoding`] safety guards and encoding selection.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TranscodePolicy {
-    /// When `true` (default), strong `ETag` values may be weakened (`"v1"` -> `W/"v1"`) on representation change; when `false`, responses with a strong `ETag` are passed through untouched.
-    pub allow_weaken_strong_etag: bool,
-    /// When `false` (default, safe-by-default), responses with integrity digests (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, `Unencoded-Digest`) are passed through untouched; when `true`,
-    /// transcoding is allowed and [`TranscodeHeaderUpdates::strip_integrity_digests`] is set.
-    pub allow_strip_integrity_digests: bool,
-    /// When `false` (default), RFC 9842 Compression Dictionary Transport (`dcb`, `dcz`, or requests carrying `Available-Dictionary`) are passed through untouched.
-    pub allow_dictionary_transcode: bool,
-    /// When `true` (default), pass through an already-compressed origin body unchanged if the client accepts it.
-    pub prefer_pass_through: bool,
-    /// Minimum known body size in bytes before compressing an `identity` origin body (default `1024`).
-    pub min_compress_bytes: u64,
-    /// When `true` (default), skip compressing `identity` bodies whose `Content-Type` is incompressible.
-    pub skip_incompressible_types: bool,
-    /// Server preference order used to break `Accept-Encoding` q-value ties.
-    pub preference: [TranscodeEncoding; 5],
+crate::doc_enum! {
+    /// Reason why [`negotiate_transcoding`] refused representation mutation and selected pass-through.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum TranscodeGuardReason {
+        NoTransform => "Request or response `Cache-Control` contained `no-transform` (RFC 9111 §5.2.1.6 / §5.2.2.6).";
+        PartialContent => "Response is `206 Partial Content` or carries a `Content-Range` header (RFC 9110 §14.4 / §15.3.7).";
+        StrongETagPreserved => "Response carries a strong `ETag` and policy forbids weakening it (`allow_weaken_strong_etag == false`).";
+        IntegrityDigestProtected =>
+            "Response carries an integrity digest (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, or `Unencoded-Digest`) and policy forbids stripping it (`allow_strip_integrity_digests == false`).";
+        StackedContentEncoding => "Response has a stacked multi-layer `Content-Encoding` list (e.g. `gzip, br`) that cannot be safely re-encoded as a single layer.";
+        CompressionDictionaryTransport => "Response or request uses RFC 9842 Compression Dictionary Transport (`dcb`, `dcz`, or `Available-Dictionary`) and dictionary transcoding is disabled.";
+        TooSmall => "Known `Content-Length` is below [`TranscodePolicy::min_compress_bytes`].";
+        IncompressibleContentType => "`Content-Type` is already compressed or incompressible.";
+    }
+}
+crate::doc_struct! {
+    /// Policy controlling [`negotiate_transcoding`] safety guards and encoding selection.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct TranscodePolicy {
+        allow_weaken_strong_etag: bool =>
+            "When `true` (default), strong `ETag` values may be weakened (`\"v1\"` -> `W/\"v1\"`) on representation change; when `false`, responses with a strong `ETag` are passed through untouched.";
+        allow_strip_integrity_digests: bool =>
+            "When `false` (default, safe-by-default), responses with integrity digests are passed through untouched; when `true`, transcoding is allowed and [`TranscodeHeaderUpdates::strip_integrity_digests`] is set.";
+        allow_dictionary_transcode: bool => "When `false` (default), RFC 9842 Compression Dictionary Transport (`dcb`, `dcz`, or requests carrying `Available-Dictionary`) are passed through untouched.";
+        prefer_pass_through: bool => "When `true` (default), pass through an already-compressed origin body unchanged if the client accepts it.";
+        min_compress_bytes: u64 => "Minimum known body size in bytes before compressing an `identity` origin body (default `1024`).";
+        skip_incompressible_types: bool => "When `true` (default), skip compressing `identity` bodies whose `Content-Type` is incompressible.";
+        preference: [TranscodeEncoding; 5] => "Server preference order used to break `Accept-Encoding` q-value ties.";
+    }
 }
 crate::impl_default!(TranscodePolicy => Self::new());
 impl TranscodePolicy {
@@ -394,28 +367,22 @@ impl<'a> TranscodeRequest<'a> {
         with_available_dictionary(v: &'a [u8]) => available_dictionary = Some(v),
     }
 }
-/// Action selected by [`negotiate_transcoding`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TranscodeAction {
-    /// Forward origin bytes untouched (zero-copy pass-through).
-    PassThrough {
-        /// Recognized single origin encoding (`None` for stacked/unrecognized lists).
-        encoding: Option<TranscodeEncoding>,
-        /// Policy guard reason if transcoding was blocked, or `None` if pass-through was negotiated normally.
-        guard: Option<TranscodeGuardReason>,
-    },
-    /// Compress an `identity` origin body into the target encoding.
-    Encode(TranscodeEncoding),
-    /// Decompress an encoded origin body into `identity`.
-    Decode(TranscodeEncoding),
-    /// Decompress `from` and re-compress into `to`.
-    Transcode {
-        /// Origin content encoding to decode.
-        from: TranscodeEncoding,
-        /// Target content encoding to encode.
-        to: TranscodeEncoding,
-    },
+crate::doc_enum! {
+    /// Action selected by [`negotiate_transcoding`].
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum TranscodeAction {
+        "Forward origin bytes untouched (zero-copy pass-through)." => PassThrough {
+            "Recognized single origin encoding (`None` for stacked/unrecognized lists)." => encoding: Option<TranscodeEncoding>,
+            "Policy guard reason if transcoding was blocked, or `None` if pass-through was negotiated normally." => guard: Option<TranscodeGuardReason>,
+        };
+        "Compress an `identity` origin body into the target encoding." => Encode(TranscodeEncoding);
+        "Decompress an encoded origin body into `identity`." => Decode(TranscodeEncoding);
+        "Decompress `from` and re-compress into `to`." => Transcode {
+            "Origin content encoding to decode." => from: TranscodeEncoding,
+            "Target content encoding to encode." => to: TranscodeEncoding,
+        };
+    }
 }
 crate::doc_struct! {
     /// Required HTTP response header updates accompanying a [`TranscodePlan`].
@@ -430,13 +397,13 @@ crate::doc_struct! {
         remove_accept_ranges: bool => "Whether `Accept-Ranges` must be removed because representation byte offsets changed.";
     }
 }
-/// Complete policy decision produced by [`negotiate_transcoding`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TranscodePlan {
-    /// Selected streaming/pass-through action.
-    pub action: TranscodeAction,
-    /// Required HTTP response header updates.
-    pub headers: TranscodeHeaderUpdates,
+crate::doc_struct! {
+    /// Complete policy decision produced by [`negotiate_transcoding`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct TranscodePlan {
+        action: TranscodeAction => "Selected streaming/pass-through action.";
+        headers: TranscodeHeaderUpdates => "Required HTTP response header updates.";
+    }
 }
 impl TranscodePlan {
     crate::pub_getters! {
@@ -537,16 +504,9 @@ impl AcceptEncoding {
     /// so explicitly requested codings (e.g. `gzip;q=0.8`) are preferred over implicit `identity`.
     #[inline(always)]
     pub const fn quality(self, enc: TranscodeEncoding) -> u16 {
-        if let Some(q) = self.explicit[enc.index()] {
-            return q;
-        }
-        if let Some(w) = self.wildcard {
-            return w;
-        }
-        if matches!(enc, TranscodeEncoding::Identity) {
-            1
-        } else {
-            0
+        match (self.explicit[enc.index()], self.wildcard) {
+            (Some(q), _) | (None, Some(q)) => q,
+            (None, None) => matches!(enc, TranscodeEncoding::Identity) as u16,
         }
     }
     /// Selects the highest-quality acceptable encoding matching `allow`, breaking ties by `preference` order.

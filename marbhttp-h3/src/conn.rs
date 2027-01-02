@@ -730,7 +730,17 @@ impl H3Connection {
                 });
         "Internal helper." => pub(crate) validate_outbound_capsule(s, stream_id: u64, capsule: &Capsule<'_>, require_ext_connect: bool) -> Result<(), H3Error> = {
             bail_if!(!if require_ext_connect { s.is_extended_connect_stream(stream_id) } else { s.is_connect_stream(stream_id) }, H3Error::FrameUnexpected);
-            bail_if!(matches!(*capsule, Capsule::WtMaxStreamsBidi { max_streams } | Capsule::WtMaxStreamsUni { max_streams } if max_streams > MAX_WT_STREAMS), H3Error::CapsuleError);
+            bail_if!(
+                matches!(
+                    *capsule,
+                    Capsule::WtMaxStreamsBidi { max_streams: v }
+                        | Capsule::WtMaxStreamsUni { max_streams: v }
+                        | Capsule::WtStreamsBlockedBidi { limit: v }
+                        | Capsule::WtStreamsBlockedUni { limit: v }
+                        if v > MAX_WT_STREAMS
+                ),
+                H3Error::CapsuleError
+            );
             bail_if!(
                 s.is_webtransport_session(stream_id) && matches!(*capsule, Capsule::Unknown { capsule_type: crate::frame::CAPSULE_TYPE_WT_MAX_STREAM_DATA_H2 | crate::frame::CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED_H2, .. }),
                 H3Error::CapsuleError
@@ -940,7 +950,7 @@ impl H3Connection {
             bail_if!(stream_type <= 0x03 || stream_type == crate::frame::UNI_STREAM_WEBTRANSPORT || UniStreamType::is_grease(stream_type), H3Error::StreamCreationError);
             Ok(())
         };
-        is_wt_protocol(proto: &[u8]) -> bool = proto == crate::webtransport::PROTOCOL_WEBTRANSPORT || proto == b"webtransport-h3";
+        is_wt_protocol(proto: &[u8]) -> bool = crate::webtransport::is_webtransport_protocol(proto);
     }
     #[cold]
     #[inline(never)]
@@ -1461,11 +1471,11 @@ impl H3Connection {
         let max_cap = self.config.max_frame_payload_size.min(rem_budget);
         let mut reader = reader.unwrap_or_else(|| CapsuleReader::new(max_cap));
         reader.set_max_capsule_len(max_cap);
-        let (mut closed_wt, mut post_close, mut capsule_flood, mut stream_limit_overflow) = (false, false, false, false);
+        let (mut closed_wt, mut post_close, mut capsule_flood) = (false, false, false);
         if !data.is_empty() {
             let max_ctrl = self.config.max_control_frames;
             let mut dispatch = |cap: Capsule<'_>| {
-                if closed_wt || capsule_flood || stream_limit_overflow {
+                if closed_wt || capsule_flood {
                     post_close |= closed_wt;
                     return;
                 }
@@ -1497,11 +1507,6 @@ impl H3Connection {
                         on_event(H3Event::WebTransportMaxData { session_id: stream_id, max_data }, self);
                     }
                     Capsule::WtMaxStreamsBidi { max_streams } | Capsule::WtMaxStreamsUni { max_streams } if is_wt => {
-                        if max_streams > MAX_WT_STREAMS {
-                            stream_limit_overflow = true;
-                            self.close_webtransport_session(stream_id);
-                            return;
-                        }
                         let is_bidi = matches!(cap, Capsule::WtMaxStreamsBidi { .. });
                         self.update_wt_max(stream_id, false, if is_bidi { WtFcMetric::Bidi } else { WtFcMetric::Uni }, max_streams);
                         on_event(if is_bidi { H3Event::WebTransportMaxStreamsBidi { session_id: stream_id, max_streams } } else { H3Event::WebTransportMaxStreamsUni { session_id: stream_id, max_streams } }, self);
@@ -1512,12 +1517,14 @@ impl H3Connection {
                     capsule => on_event(H3Event::Capsule { stream_id, capsule }, self),
                 }
             };
-            (if is_wt { reader.feed_webtransport(data, &mut dispatch) } else { reader.feed(data, &mut dispatch) }).map_err(|e| if e == H3Error::FrameTooLarge { H3Error::FrameTooLarge } else { H3Error::CapsuleError })?;
-        }
-        if stream_limit_overflow {
-            self.streams.update(stream_id, |e| e.flags |= ST_WT_CLOSED);
-            self.clear_active_datagram_stream(stream_id);
-            return Err(H3Error::CapsuleError);
+            if let Err(e) = if is_wt { reader.feed_webtransport(data, &mut dispatch) } else { reader.feed(data, &mut dispatch) } {
+                if is_wt {
+                    self.close_webtransport_session(stream_id);
+                    self.streams.update(stream_id, |e| e.flags |= ST_WT_CLOSED);
+                    self.clear_active_datagram_stream(stream_id);
+                }
+                return Err(if e == H3Error::FrameTooLarge { H3Error::FrameTooLarge } else { H3Error::CapsuleError });
+            }
         }
         bail_if!(capsule_flood, H3Error::ControlFrameLimitExceeded);
         if closed_wt && !fin {
@@ -1528,6 +1535,11 @@ impl H3Connection {
         bail_if!(post_close || (closed_wt && !reader.is_empty()), H3Error::CapsuleError);
         if fin {
             reader.finish().map_err(|_| H3Error::CapsuleError)?;
+            if is_wt && !closed_wt {
+                self.close_webtransport_session(stream_id);
+            }
+            self.clear_active_datagram_stream(stream_id);
+            self.remove_stream(stream_id);
         } else if !closed_wt && self.is_extended_connect_stream(stream_id) && !reader.is_empty() {
             bail_if!(reader.buffered_len() > rem_budget, H3Error::FrameTooLarge);
             self.ext_mut().insert_capsule_reader(stream_id, reader);
@@ -1969,7 +1981,8 @@ impl H3Connection {
             Ok(OutboundChecked { method: summary.method, expected_body: summary.content_length, is_get_or_head: matches!(method_raw, Some(b"GET" | b"HEAD")), protocol, has_capsule_hdr, ..OutboundChecked::default() })
         } else {
             let (status, req_m) = (summary.status.unwrap_or(0), self.streams.request_method(stream_id));
-            bail_if!(req_m == RequestMethod::Connect && (200..300).contains(&status) && summary.content_length.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
+            let is_connect_req = req_m == RequestMethod::Connect || self.streams.get(stream_id).is_some_and(|st| st.is_connect_tunnel());
+            bail_if!(is_connect_req && (200..300).contains(&status) && summary.content_length.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
             Ok(OutboundChecked {
                 expected_body: expected_response_body_len(status, summary.content_length, req_m),
                 is_info: (100..200).contains(&status),
@@ -1991,7 +2004,10 @@ impl H3Connection {
     }
     #[inline(always)]
     fn apply_outbound_post_state(&mut self, stream_id: u64, checked: OutboundChecked<'_>, is_trailers: bool, fin: bool) {
-        let was_connect_server = !is_trailers && !checked.is_info && self.config.role == H3Role::Server && self.streams.request_method(stream_id) == RequestMethod::Connect;
+        let was_connect_server = !is_trailers
+            && !checked.is_info
+            && self.config.role == H3Role::Server
+            && (self.streams.request_method(stream_id) == RequestMethod::Connect || self.streams.get(stream_id).is_some_and(|st| st.is_connect_tunnel()));
         if (self.fast_flags & FAST_H3_DATAGRAM) != 0 {
             if !is_trailers && self.config.role == H3Role::Client {
                 self.note_active_datagram_stream_cold(stream_id);
@@ -2045,7 +2061,7 @@ impl H3Connection {
         ret_if!(self.config.role != H3Role::Server || (self.fast_flags & (FAST_H3_DATAGRAM | FAST_HAS_EXT)) != 0 || self.streams.request_method(stream_id) != RequestMethod::Other, None);
         let enc = self.encoder.as_deref()?;
         ret_if!(!enc.is_static_only_mode(), None);
-        if let Err(e) = self.ensure_open() {
+        if let Err(e) = self.ensure_app_data() {
             return Some(Err(e));
         }
         ret_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, Some(Err(H3Error::IdError)));

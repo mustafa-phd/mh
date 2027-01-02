@@ -104,7 +104,8 @@ Options:
   --verify-antt            Require `antt` and fail non-zero if unavailable or if any proof fails.
   --verify-rattle          Require Bazel + pre-built Rattle (`MH_RATTLE_DIR`) and fail non-zero if
                            unavailable or if `bazel build //...` fails.
-  --require-formal         Implies both `--verify-antt` and `--verify-rattle`.
+  --require-formal         Implies `--verify-antt`, `--verify-rattle`, and `--verify-kani`
+                           (`REQUIRE_KANI=1`).
   --require-aarch64        Fail non-zero if `aarch64-unknown-linux-gnu` cross-compile or NEON
                            test execution (`qemu-aarch64` + `aarch64-linux-gnu-gcc`) is unavailable
                            (or set STRICT_AARCH64=1).
@@ -472,6 +473,7 @@ STRICT_PROVENANCE="$STRICT_PROVENANCE" STATIC_JSON="$STATIC_JSON" EMIT_JSON="$EM
 import json
 import os
 import re
+import subprocess
 import sys
 
 forbidden_attr_re = re.compile(r'#!?\[(allow\(|ignore(\]| |=|\()|rustfmt::skip\])')
@@ -851,7 +853,7 @@ citations_checked = 0
 # `delegate_*!`, `declare_*!`, and `framing_wrappers!` are all recognized without
 # requiring manual allowlist updates for future macro-generated parser definitions.
 macro_decl_re = re.compile(
-    r'\b((?:def|define|doc|pub|priv|const|impl|delegate|declare)_[A-Za-z0-9_]*|framing_wrappers)!\s*([({\[] )'.replace(" ", "")
+    r'\b((?:def|define|doc|pub|priv|const|impl|delegate|declare)_[A-Za-z0-9_]*|framing_wrappers|conn_methods)!\s*([({\[] )'.replace(" ", "")
 )
 macro_close_delim = {"(": ")", "{": "}", "[": "]"}
 
@@ -918,13 +920,15 @@ def rust_file_has_symbol(rs_path, sym_leaf):
                 return True
     return False
 
-# Temporary symbol-rename aliases for symbols compacted in PR #1039 / PR #1045 pending
+# Temporary symbol-rename aliases for symbols compacted in PR #1039 / PR #1045 / PR #1058 pending
 # citation cleanup in verification/rattle/.
 # Both old and new names resolve cleanly against the real replacement symbol.
 migrated_symbol_aliases = {
     ("marbhttp-header-secure/src/known_header.rs", "KNOWN_PACKED_LEN"): "KNOWN_NAME_OFFSETS",
     ("marbhttp-header-secure/src/known_header.rs", "KNOWN_NAME_SPANS"): "KNOWN_NAME_OFFSETS",
     ("marbhttp-body/src/zstd.rs", "parse_fse_table_with_raw"): "parse_fse_table_into",
+    ("marbhttp-h3/src/conn_state.rs", "WT_FC_DATA"): "wt_fc_err",
+    ("marbhttp-h3/src/quinn_async.rs", "ingest_capsules"): "ingest_masque_capsules",
 }
 
 if os.path.isdir("verification"):
@@ -1548,6 +1552,9 @@ if os.path.isdir(rattle_root):
                     )
 
 rattle_antt_specs = 0
+rattle_unique_kernels = 0
+rattle_mut_slice_kernels = 0
+rattle_dedup_exec_loc = 0
 if os.path.isdir(rattle_root):
     antt_spec_re = re.compile(r'^\s*abbrev\s+pub\s+')
     for entry in sorted(os.listdir(rattle_root)):
@@ -1555,18 +1562,56 @@ if os.path.isdir(rattle_root):
         if os.path.isfile(specs_file):
             with open(specs_file, "r", encoding="utf-8") as sfh:
                 rattle_antt_specs += sum(1 for ln in sfh if antt_spec_re.match(ln))
-    if rattle_antt_specs < 2150:
+    if rattle_antt_specs < 2400:
         errors.append(
-            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < Wave 124-F10 baseline 2150"
+            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < PR #1053 baseline 2400"
         )
-    if rattle_total_kernels < 2100:
+    if rattle_total_kernels < 2200:
         errors.append(
-            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < Wave 124-F10 baseline 2100"
+            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < PR #1053 baseline 2200"
         )
-    if citations_checked < 3500:
+    if citations_checked < 3700:
         errors.append(
-            f"rattle-citations-regression: citations_checked={citations_checked} < Wave 124-F10 baseline 3500"
+            f"rattle-citations-regression: citations_checked={citations_checked} < PR #1053 baseline 3700"
         )
+    stage2_script = os.path.join(rattle_root, "verify_stage2.py")
+    if os.path.isfile(stage2_script):
+        stage2_proc = subprocess.run(
+            [sys.executable, "-B", stage2_script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if stage2_proc.returncode != 0:
+            err_tail = (stage2_proc.stderr or stage2_proc.stdout).strip().splitlines()
+            err_msg = err_tail[-1] if err_tail else f"exit code {stage2_proc.returncode}"
+            errors.append(
+                f"rattle-stage2-verify-failed: verify_stage2.py exited {stage2_proc.returncode}: {err_msg}"
+            )
+        stage2_metrics_re = re.compile(
+            r"Stage 2 metrics:.*?\bunique=(\d+)\b.*?\bmut_slice=(\d+)\b.*?\bdedup_exec=(\d+)/(\d+)\b"
+        )
+        stage2_match = stage2_metrics_re.search(stage2_proc.stdout)
+        if not stage2_match:
+            errors.append(
+                "rattle-stage2-metrics-parse-error: unable to parse unique/mut_slice/dedup_exec from verify_stage2.py"
+            )
+        else:
+            rattle_unique_kernels = int(stage2_match.group(1))
+            rattle_mut_slice_kernels = int(stage2_match.group(2))
+            rattle_dedup_exec_loc = int(stage2_match.group(3))
+            if rattle_unique_kernels < 1740:
+                errors.append(
+                    f"rattle-unique-kernels-regression: unique_kernels={rattle_unique_kernels} < PR #1053 baseline 1740"
+                )
+            if rattle_mut_slice_kernels < 50:
+                errors.append(
+                    f"rattle-mut-slice-regression: mut_slice={rattle_mut_slice_kernels} < PR #1053 baseline 50"
+                )
+            if rattle_dedup_exec_loc < 50500:
+                errors.append(
+                    f"rattle-dedup-exec-regression: dedup_exec={rattle_dedup_exec_loc} < PR #1053 baseline 50500"
+                )
 
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
@@ -1579,6 +1624,9 @@ static_payload = {
         "rattle_crates_checked": rattle_crates_checked,
         "rattle_antt_specs": rattle_antt_specs,
         "rattle_total_kernels": rattle_total_kernels,
+        "rattle_unique_kernels": rattle_unique_kernels,
+        "rattle_mut_slice_kernels": rattle_mut_slice_kernels,
+        "rattle_dedup_exec_loc": rattle_dedup_exec_loc,
         "rattle_slice_and_loop_kernels": rattle_total_slice_loop,
         "rattle_domain_fn_loc": rattle_total_fn_loc,
         "rattle_domain_rust_loc": rattle_total_rust_loc,
