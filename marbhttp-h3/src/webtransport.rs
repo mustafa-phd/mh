@@ -15,6 +15,13 @@ pub use marbhttp_header_secure::webtransport::{
     check_same_origin, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, OriginPolicy, WebTransportRequest,
     ORIGIN_HEADER, PROTOCOL_WEBTRANSPORT, WT_AVAILABLE_PROTOCOLS_HEADER, WT_PROTOCOL_HEADER,
 };
+#[doc = "Legacy draft-ietf-webtransport-http3 `:protocol` pseudo-header token (`\"webtransport-h3\"`)."]
+pub const PROTOCOL_WEBTRANSPORT_H3: &[u8] = b"webtransport-h3";
+#[doc = "Returns `true` if `protocol` is a recognized WebTransport over HTTP/3 `:protocol` token (`\"webtransport\"` or `\"webtransport-h3\"`)."]
+#[inline]
+pub fn is_webtransport_protocol(protocol: &[u8]) -> bool {
+    protocol == PROTOCOL_WEBTRANSPORT || protocol == PROTOCOL_WEBTRANSPORT_H3
+}
 use marbhttp_header_secure::{
     uri::parse_authority_bytes,
     webtransport::{self as wt, WtProtocolError},
@@ -99,7 +106,7 @@ pub(crate) fn validate_wt_origin_header(head: &H3RequestHead, scratch: &QpackScr
 /// non-empty `:path`, enforces `origin_policy` against the `Origin` header (rejecting duplicate `Origin` headers with
 /// [`H3Error::InvalidHeaderValue`] and disallowed origins with [`H3Error::RequestRejected`]), and negotiates an optional subprotocol from `WT-Available-Protocols` via [`negotiate_wt_protocol`].
 pub fn parse_webtransport_request<'a, 'b>(head: &H3RequestHead, scratch: &'a QpackScratch, origin_policy: OriginPolicy<'_>, supported_protocols: &[&'b [u8]]) -> Result<WebTransportRequest<'a, 'b>, H3Error> {
-    bail_if!(head.method(scratch) != b"CONNECT" || head.protocol(scratch) != Some(PROTOCOL_WEBTRANSPORT), H3Error::InvalidPseudoHeader);
+    bail_if!(head.method(scratch) != b"CONNECT" || !head.protocol(scratch).is_some_and(is_webtransport_protocol), H3Error::InvalidPseudoHeader);
     let ([scheme, authority, host], port) = extract_wt_origin_parts(head, scratch)?;
     let path = head.path(scratch).filter(|p| !p.is_empty()).ok_or(H3Error::InvalidPseudoHeader)?;
     let (buf, mut origin, mut negotiated_protocol) = (scratch.buffer(), None, None);

@@ -72,7 +72,18 @@ pub fn __set_simd_tier_cap(mask: u8) -> u8 {
 #[cfg(feature = "simd-tier-override")]
 #[doc(hidden)]
 pub fn __test_parse_compat_in_place_restore<'b>(buf: &'b [u8], dst: &mut [Header<'b>], write_n: usize, trigger: impl FnOnce()) -> result::Result<(), span::Error> {
-    simd::test_parse_compat_in_place_restore(buf, dst, write_n, trigger)
+    let sentinel = span::Header { name: span::Span { off: 0xDEAD, len: 0xBEEF }, value: span::Span { off: 0xCAFE, len: 0xBABE } };
+    simd::test_parse_compat_in_place_unwind(buf, dst, |sp| {
+        let n = write_n.min(sp.len());
+        sp[..n].fill(MaybeUninit::new(sentinel));
+        trigger();
+    })
+}
+#[cfg(feature = "simd-tier-override")]
+#[doc(hidden)]
+#[inline]
+pub fn __test_parse_compat_in_place_unwind<'b>(buf: &'b [u8], dst: &mut [Header<'b>], f: impl FnOnce(&mut [MaybeUninit<span::Header>])) {
+    let _ = simd::test_parse_compat_in_place_unwind(buf, dst, f);
 }
 pub(crate) use marbhttp_header_secure::ensure;
 
@@ -247,10 +258,18 @@ impl fmt::Display for Method {
         f.write_str(self.as_str())
     }
 }
-macro_rules! impl_as_ref {
-    ($ty:ty, $($t:ty => $m:ident),+) => { $(impl AsRef<$t> for $ty { #[inline] fn as_ref(&self) -> &$t { self.$m() } })+ };
+impl AsRef<str> for Method {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
 }
-impl_as_ref!(Method, str => as_str, [u8] => as_bytes);
+impl AsRef<[u8]> for Method {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
 macro_rules! impl_str_from_try {
     ($ty:ty, $err:expr, $from_bytes:ident) => {
         impl TryFrom<&[u8]> for $ty {
@@ -479,10 +498,18 @@ impl TryFrom<u16> for StatusCode {
     }
 }
 impl_str_from_try!(StatusCode, Error::Status, from_bytes);
-macro_rules! impl_status_eq {
-    ($($a:ty, $b:ty => |$x:ident, $y:ident| $e:expr);+) => { $(impl PartialEq<$b> for $a { #[inline] fn eq(&self, $y: &$b) -> bool { let $x = self; $e } })+ };
+impl PartialEq<u16> for StatusCode {
+    #[inline]
+    fn eq(&self, o: &u16) -> bool {
+        self.0 == *o
+    }
 }
-impl_status_eq!(StatusCode, u16 => |s, o| s.0 == *o; u16, StatusCode => |s, o| *s == o.0);
+impl PartialEq<StatusCode> for u16 {
+    #[inline]
+    fn eq(&self, o: &StatusCode) -> bool {
+        *self == o.0
+    }
+}
 #[doc = "Error returned by [`parse_chunk_size`] when a chunk-size line is malformed."]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InvalidChunkSize;

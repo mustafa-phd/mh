@@ -47,7 +47,12 @@ static SIMD_LUTS: SimdLuts = SimdLuts {
     alnum_dash_hi: [0, 0, 1, 2, 4, 8, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0],
 };
 macro_rules! def_lut_consts {
-    ($c:meta; $($name:ident => $field:ident),+ $(,)?) => { $( #[cfg($c)] const $name: &[u8; 16] = &SIMD_LUTS.$field; )+ };
+    ($c:meta; $($name:ident => $field:ident),+ $(,)?) => {
+        $(
+            #[cfg($c)]
+            const $name: &[u8; 16] = &SIMD_LUTS.$field;
+        )+
+    };
 }
 def_lut_consts!(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"); TCHAR_A => tchar_a, TCHAR_A_NO_US => tchar_a_no_us, TCHAR_B => tchar_b, PCHAR_LO_T => pchar_lo_t);
 def_lut_consts!(any(target_arch = "x86_64", target_arch = "aarch64"); HOST_LO_T => host_lo_t, HEX_COL_LO_T => hex_col_lo_t, ALNUM_DASH_LO => alnum_dash_lo, ALNUM_DASH_HI => alnum_dash_hi);
@@ -227,9 +232,7 @@ unsafe fn parse_compat_in_place<'b, const RESTORE_ON_ERR: bool, R>(
         fn drop(&mut self) {
             if RESTORE_ON_ERR && self.dirty > 0 {
                 // SAFETY: `self.ptr` points to `self.dirty` uniquely borrowed `MaybeUninit<crate::Header<'b>>` slots.
-                for slot in unsafe { core::slice::from_raw_parts_mut(self.ptr, self.dirty) } {
-                    slot.write(crate::EMPTY_HEADER);
-                }
+                unsafe { core::slice::from_raw_parts_mut(self.ptr, self.dirty) }.fill(MaybeUninit::new(crate::EMPTY_HEADER));
             }
         }
     }
@@ -258,14 +261,12 @@ unsafe fn parse_compat_in_place<'b, const RESTORE_ON_ERR: bool, R>(
     Ok((ret, count))
 }
 #[cfg(feature = "simd-tier-override")]
-pub(crate) fn test_parse_compat_in_place_restore<'b>(buf: &'b [u8], dst: &mut [crate::Header<'b>], write_n: usize, trigger: impl FnOnce()) -> Result<(), Error> {
-    let sentinel = Header { name: Span { off: 0xDEAD, len: 0xBEEF }, value: Span { off: 0xCAFE, len: 0xBABE } };
-    // SAFETY: closure never returns `Ok`; `RestoreGuard` restores every clobbered slot on `Err` or unwind.
+#[inline]
+pub(crate) fn test_parse_compat_in_place_unwind<'b>(buf: &'b [u8], dst: &mut [crate::Header<'b>], f: impl FnOnce(&mut [MaybeUninit<Header>])) -> Result<(), Error> {
+    // SAFETY: `f` only writes `Header` spans into `sp` and returns `Err(Error::Invalid)` or unwinds; `RESTORE_ON_ERR = true` restores `dst` via `RestoreGuard`.
     unsafe {
         parse_compat_in_place::<true, ()>(buf, slice_as_uninit_mut(dst), |sp| {
-            let n = write_n.min(sp.len());
-            sp[..n].fill(MaybeUninit::new(sentinel));
-            trigger();
+            f(sp);
             Err(Error::Invalid)
         })
     }
@@ -405,15 +406,15 @@ cfg_tier!(avx2 macro_rules! avx2_blank_hit32 {
 
 #[forbid(unsafe_code)]
 mod safe_plan {
-    #[cfg(target_arch = "x86_64")]
-    use super::parse_headers_post_ctl_tail;
     use super::InitBuf;
     use super::{
-        dispatch_parse, dispatch_parse_response, find_blank_line, for_each_checked_header_swar, name_eq_ci_unchecked, pack_fused, pack_fused_err, read_le_u16, read_le_u64, slice_as_uninit_mut,
-        swar_parse_headers_into_const, swar_parse_headers_into_track_us, FUSED_CRLF_SHIFT, FUSED_FALLBACK_ERR, FUSED_SEC_MASK_BIT, FUSED_US_SHIFT, MAX_TOTAL,
+        dispatch_parse, dispatch_parse_response, find_blank_line, for_each_checked_header_swar, name_eq_ci_unchecked, pack_fused, pack_fused_err, read_le_u16, read_le_u64, swar_parse_headers_into_const,
+        swar_parse_headers_into_track_us, FUSED_CRLF_SHIFT, FUSED_FALLBACK_ERR, FUSED_SEC_MASK_BIT, FUSED_US_SHIFT, MAX_TOTAL,
     };
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     use super::{fast_ipv4_inline, ipv6_struct_valid, port_valid_fast};
+    #[cfg(target_arch = "x86_64")]
+    use super::{parse_headers_post_ctl_tail, slice_as_uninit_mut};
     use crate::span::{Error, Header, ParseCursor, RequestHead, ResponseHead, Span};
     use core::mem::MaybeUninit;
     use marbhttp_header_secure::HeadMeta;
@@ -878,13 +879,10 @@ mod safe_plan {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub(crate) fn finish_reason_mask(buf: &[u8], rs: usize, mask: u64) -> Option<(Span, usize, bool)> {
-        if mask != 0 {
-            let at = rs + mask.trailing_zeros() as usize;
-            if at + 1 < buf.len() && read_le_u16(buf, at) == u16::from_le_bytes(*b"\r\n") {
-                return Some((Span { off: rs as u32, len: (at - rs) as u32 }, at + 2, true));
-            }
-        }
-        None
+        (mask != 0)
+            .then(|| rs + mask.trailing_zeros() as usize)
+            .filter(|&at| at + 1 < buf.len() && read_le_u16(buf, at) == u16::from_le_bytes(*b"\r\n"))
+            .map(|at| (Span { off: rs as u32, len: (at - rs) as u32 }, at + 2, true))
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     mod x64_neon_plan {

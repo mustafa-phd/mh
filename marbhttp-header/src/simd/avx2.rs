@@ -274,8 +274,7 @@ macro_rules! parse_resp_native_body {
             && (total <= 76 || ($batch && $try_short && total > 76))
             && let Some((end, ver, code, reason, _)) = try_parse_resp_1hdr_avx2_core::<false, $batch>($b.as_ptr(), total, $headers.as_mut_ptr().cast::<Header>())
         {
-            let prev = $o.count.min(cap);
-            finish_native_resp($o, $headers, ver, code, reason, prev, 1);
+            finish_native_resp($o, $headers, ver, code, reason, $o.count.min(cap), 1);
             return Ok(end);
         }
         $long
@@ -368,7 +367,7 @@ macro_rules! def_x86_batch_tier_fns {
                             let (pre, mh) = crate::span::secure_native_prefix(sl, cfg);
                             let pk = $one(pre, hdrs, &mut h.count, try_short);
                             // SAFETY: `$one` initialized `hdrs[..cnt]` when `pk.0 != 0`.
-                            (pk.0 != 0).then(|| crate::span::$fin(sl, pre, mh, h, assume_init_slice_ref(&hdrs[..((pk.0 >> 17) & 0xff) as usize]), pk, cfg)).flatten()
+                            (pk.0 != 0).then(|| crate::span::$fin(sl, pre, mh, h, assume_init_slice(&hdrs[..((pk.0 >> 17) & 0xff) as usize]), pk, cfg)).flatten()
                         } else {
                             None
                         }
@@ -1407,7 +1406,7 @@ def_avx2_fn!(inline fn avx2_ctl_or_sse42_headers[const FUSED: bool, const IS_RES
 def_avx512_uri_fn!(full #[inline] ; pub(crate) unsafe fn avx512_ctl_or_sse42_headers<const FUSED: bool, const IS_RESP: bool>(
     b: &[u8], pos: usize, hstart: *mut Header, hend: *mut Header,
 ) -> Result<(usize, usize, bool, usize, u64, bool), Error> {
-    // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 enabled on this function, `32 <= b.len() <= MAX_TOTAL`, and `hstart..hend` is valid for writes.
+    // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 enabled on this function, `16 <= b.len() <= MAX_TOTAL`, and `hstart..hend` is valid for writes.
     unsafe { ctl_or_sse42_headers_body!(parse_headers_avx512_ctl_core, b, pos, hstart, hend) }
 });
 def_avx2_fn!(noinline fn parse_headers_avx2_at(b: &[u8], pos: usize, hstart: *mut Header, hend: *mut Header) -> Result<(usize, usize, bool, usize, u64, bool), Error> {
@@ -1435,3 +1434,5 @@ define_tier_pair! {
         unsafe { if t < 32 { swar_parse_headers_into_const(b, p, uninit_headers_from_raw(hs, he)) } else { avx2_ctl_or_sse42_headers::<FUSED, IS_RESP>(b, p, hs, he) } }
     }
 }
+#[cfg(any())]
+pub use avx2_only::parse_request_native_avx2 as parse_request_native_long;

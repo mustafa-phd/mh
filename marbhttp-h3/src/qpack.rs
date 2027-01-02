@@ -400,25 +400,6 @@ struct FastCacheMeta {
 const INVALID_WIRE_LEN: u16 = u16::MAX;
 impl FastCacheMeta {
     #[inline(always)]
-    fn diff64(a: &[u8; 64], b: &[u8; 64]) -> u64 {
-        let (ac, _) = a.as_chunks::<8>();
-        let (bc, _) = b.as_chunks::<8>();
-        let mut acc = 0u64;
-        for i in 0..8 {
-            acc |= u64::from_ne_bytes(ac[i]) ^ u64::from_ne_bytes(bc[i]);
-        }
-        acc
-    }
-    #[inline(always)]
-    fn diff32(a: &[u8; 32], b: &[u8; 32]) -> u64 {
-        let (ac, _) = a.as_chunks::<8>();
-        let (bc, _) = b.as_chunks::<8>();
-        (u64::from_ne_bytes(ac[0]) ^ u64::from_ne_bytes(bc[0]))
-            | (u64::from_ne_bytes(ac[1]) ^ u64::from_ne_bytes(bc[1]))
-            | (u64::from_ne_bytes(ac[2]) ^ u64::from_ne_bytes(bc[2]))
-            | (u64::from_ne_bytes(ac[3]) ^ u64::from_ne_bytes(bc[3]))
-    }
-    #[inline(always)]
     fn eq_wire_inline(a: &[u8], b: &[u8]) -> bool {
         let n = a.len();
         ret_if!(n != b.len(), false);
@@ -427,17 +408,17 @@ impl FastCacheMeta {
             let (ac, _) = a.as_chunks::<64>();
             let (bc, _) = b.as_chunks::<64>();
             if let ([a0], [b0]) = (ac, bc) {
-                return (Self::diff64(a0, b0) | Self::diff64(al, bl)) == 0;
+                return (a0 == b0) & (al == bl);
             }
             if n <= 192
                 && let ([a0, a1, ..], [b0, b1, ..]) = (ac, bc)
             {
-                return (Self::diff64(a0, b0) | Self::diff64(a1, b1) | Self::diff64(al, bl)) == 0;
+                return (a0 == b0) & (a1 == b1) & (al == bl);
             }
             return Self::eq_wire_gt256(a, b);
         }
         if let (Some(a32), Some(b32), Some(al), Some(bl)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) {
-            return (Self::diff32(a32, b32) | Self::diff32(al, bl)) == 0;
+            return (a32 == b32) & (al == bl);
         }
         if let (Some(a16), Some(b16), Some(al), Some(bl)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) {
             return (a16 == b16) & (al == bl);
@@ -1885,15 +1866,15 @@ impl QpackDecoder {
     #[inline(always)]
     fn try_decode_field_section_fast_hit(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Option<u64> {
         let len = block.len();
-        if len >= 2 {
-            if scratch.fast_static_wire_len as usize == len {
-                if let Some(fast) = scratch.fast.as_deref()
-                    && max_field_section_size >= fast.last_section_size
-                    && fast.last_wire_eq(block)
-                {
-                    return Some(0);
-                }
-            } else if scratch.fast_dyn_wire_len as usize == len {
+        if len != 0 && scratch.fast_static_wire_len as usize == len {
+            if let Some(fast) = scratch.fast.as_deref()
+                && max_field_section_size >= fast.last_section_size
+                && fast.last_wire_eq(block)
+            {
+                return Some(0);
+            }
+        } else if len >= 2 {
+            if scratch.fast_dyn_wire_len as usize == len {
                 if let Some(fast) = scratch.fast.as_deref()
                     && max_field_section_size >= fast.last_section_size
                     && fast.last_dyn_sig == self.dynamic.sig()

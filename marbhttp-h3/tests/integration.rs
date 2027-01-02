@@ -26,6 +26,8 @@ mod conn;
 mod ext_uni_qlog_stats;
 #[path = "cases/masque.rs"]
 mod masque;
+#[path = "cases/p1_p2_insights.rs"]
+mod p1_p2_insights;
 #[path = "cases/perf_and_compaction.rs"]
 mod perf_and_compaction;
 #[path = "cases/push_wt_capsules.rs"]

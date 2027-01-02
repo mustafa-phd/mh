@@ -119,23 +119,6 @@ pub fn bind_reuseport_listener(addr: SocketAddr) -> io::Result<TcpListener> {
     Ok(unsafe { TcpListener::from_raw_fd(fd) })
 }
 
-/// Binds `count` non-blocking `SO_REUSEPORT` TCP listeners sharing the same local address
-/// (supporting ephemeral port `0`).
-pub fn bind_reuseport_listeners(addr: SocketAddr, count: usize) -> io::Result<(SocketAddr, Vec<TcpListener>)> {
-    let n = count.max(1);
-    let first = bind_reuseport_listener(addr)?;
-    first.set_nonblocking(true)?;
-    let bound = first.local_addr()?;
-    let mut listeners = Vec::with_capacity(n);
-    listeners.push(first);
-    for _ in 1..n {
-        let l = bind_reuseport_listener(bound)?;
-        l.set_nonblocking(true)?;
-        listeners.push(l);
-    }
-    Ok((bound, listeners))
-}
-
 /// Owned Linux `epoll` file descriptor wrapper.
 pub struct Epoll {
     fd: RawFd,

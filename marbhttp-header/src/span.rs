@@ -144,19 +144,6 @@ macro_rules! def_msg_types {
                 let h = self.headers.get(..self.count)?.get(i)?;
                 Some((h.name.get(buf)?, h.value.get(buf)?))
             }
-            #[inline(always)]
-            fn head(&self) -> $H {
-                $H { count: self.count, $($f: self.$f,)* }
-            }
-            #[inline(always)]
-            fn apply_head_clear(&mut self, h: $H) {
-                let old = self.count.min(N);
-                self.count = h.count;
-                $(self.$f = h.$f;)*
-                if h.count < old {
-                    clear_headers_tail(&mut self.headers[h.count..old]);
-                }
-            }
             $(
                 #[doc = "Returns the corresponding byte slice from `b`."]
                 #[inline]
@@ -170,14 +157,19 @@ macro_rules! def_msg_types {
             *out = $H::default();
         }
         pub(crate) fn $reset<const N: usize>(out: &mut $C<N>) {
-            out.apply_head_clear($H::default());
+            InlineMsg::apply_head_clear(out, $H::default());
         }
         impl<const N: usize> InlineMsg<N> for $C<N> {
             type Head = $H;
             #[inline(always)]
-            fn head(&self) -> $H { self.head() }
+            fn head(&self) -> $H { $H { count: self.count, $($f: self.$f,)* } }
             #[inline(always)]
-            fn apply_head_clear(&mut self, h: $H) { self.apply_head_clear(h); }
+            fn apply_head_clear(&mut self, h: $H) {
+                let old = self.count.min(N);
+                self.count = h.count;
+                $(self.$f = h.$f;)*
+                if h.count < old { clear_headers_tail(&mut self.headers[h.count..old]); }
+            }
             #[inline(always)]
             fn reset(&mut self) { $reset(self); }
             #[inline(always)]
@@ -1540,10 +1532,7 @@ fn fast_connection_signal(pre_n: &[u8], init: &[Header], ci: usize) -> Option<Co
     if ci == usize::MAX {
         return Some(ConnectionSignals::default());
     }
-    let hc = init.get(ci)?;
-    if hc.name.len != 10 {
-        return None;
-    }
+    let hc = init.get(ci).filter(|h| h.name.len == 10)?;
     let cn = hc.name.get(pre_n)?;
     if !marbhttp_header_secure::_swar::eq_ascii_8(cn, 0, b"connecti") || (crate::simd::read_le_u16(cn, 8) | 0x2020) != u16::from_le_bytes(*b"on") {
         return None;
@@ -1585,27 +1574,13 @@ fn finish_secure_req_scan_meta(b: &[u8], pre: &[u8], pre_n: &[u8], init: &[Heade
 }
 #[inline]
 fn fast_parse_content_length(pre_n: &[u8], init: &[Header], cli: usize, max_cl: u64) -> Option<u64> {
-    let hk = init.get(cli)?;
-    if hk.name.len != 14 {
-        return None;
-    }
+    let hk = init.get(cli).filter(|h| h.name.len == 14)?;
     let kn = hk.name.get(pre_n)?;
     if !marbhttp_header_secure::_swar::eq_ascii_8(kn, 0, b"content-") || !marbhttp_header_secure::_swar::eq_ascii_4(kn, 8, b"leng") || (crate::simd::read_le_u16(kn, 12) | 0x2020) != u16::from_le_bytes(*b"th") {
         return None;
     }
-    let kv = hk.value.get(pre_n)?;
-    if kv.is_empty() || kv.len() > 10 {
-        return None;
-    }
-    let mut cl = 0u64;
-    for &c in kv {
-        let d = c.wrapping_sub(b'0');
-        if d > 9 {
-            return None;
-        }
-        cl = cl * 10 + d as u64;
-    }
-    (cl <= max_cl).then_some(cl)
+    let kv = hk.value.get(pre_n).filter(|v| !v.is_empty() && v.len() <= 10)?;
+    kv.iter().try_fold(0u64, |cl, &c| (c.wrapping_sub(b'0') <= 9).then(|| cl * 10 + (c - b'0') as u64)).filter(|&cl| cl <= max_cl)
 }
 #[inline(always)]
 fn finish_host_meta(pre: &[u8], host: Span, host_prevalidated: bool, cl: Option<u64>, chunked: bool, conn: ConnectionSignals) -> Option<Result<SecureMetadata, SecureError>> {

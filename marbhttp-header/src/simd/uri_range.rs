@@ -383,8 +383,8 @@ pub fn path_scan_inner<const FUSED: bool>(buf: &[u8], pos: usize, path_ok: &mut 
     #[cfg(target_arch = "x86_64")]
     if allow_sse2_fast() && buf.len().saturating_sub(pos) >= 16 {
         // SAFETY: SSE2 is baseline on x86_64; `path_scan_chunks!` guards `p + 16 <= buf.len()`.
-        let (v_off, v_lim) = unsafe { (_mm_set1_epi8(0x5f), _mm_set1_epi8(-35i8)) };
         match unsafe {
+            let (v_off, v_lim) = (_mm_set1_epi8(0x5f), _mm_set1_epi8(-35i8));
             path_scan_chunks!(
                 16,
                 FUSED,
@@ -468,9 +468,9 @@ pub(crate) fn scan_reason_fast_baseline(buf: &[u8], rs: usize) -> Option<(Span, 
 /// CPU must support AVX2+BMI1+BMI2 and all buffer offsets must stay in bounds.
 #[inline(always)]
 pub(crate) unsafe fn scan_reason_fast_tier<const ASSUME_AVX2: bool>(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
-    // SAFETY: caller guarantees AVX2+BMI1+BMI2 when `ASSUME_AVX2` is true and `rs + 32 <= buf.len()`.
     #[cfg(target_arch = "x86_64")]
     if ASSUME_AVX2 && rs + 32 <= buf.len() {
+        // SAFETY: caller guarantees AVX2+BMI1+BMI2 when `ASSUME_AVX2` is true and `rs + 32 <= buf.len()`.
         return unsafe { scan_reason_fast_avx2(buf, rs) };
     }
     scan_reason_fast_baseline(buf, rs)
