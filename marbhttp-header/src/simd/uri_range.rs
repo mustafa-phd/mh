@@ -847,7 +847,7 @@ cfg_not_static_avx512! {
     });
 }
 macro_rules! dispatch_uri_16 {
-    ($s:expr, $a5:expr, $a2:expr, $s4:expr, $ne:expr, $fb:expr) => {{
+    ($s:expr; $a5:expr, $a2:expr, $s4:expr, $ne:expr, $fb:expr) => {{
         #[cfg(target_arch = "x86_64")]
         if $s.len() >= 16 {
             return try_x86_64_simd!($a5, $a2, dispatch_sse42!($s4, $fb));
@@ -862,11 +862,11 @@ macro_rules! dispatch_uri_16 {
 }
 #[inline(always)]
 pub fn scan_uri_pq_fast(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::PathAndQuery> {
-    dispatch_uri_16!(s, scan_uri_pq_avx512(s, base_off), scan_uri_pq_avx2(s, base_off), scan_uri_pq_sse42(s, base_off), scan_uri_pq_neon(s, base_off), marbhttp_header_secure::uri::_scan_pq_fast(s, base_off))
+    dispatch_uri_16!(s; scan_uri_pq_avx512(s, base_off), scan_uri_pq_avx2(s, base_off), scan_uri_pq_sse42(s, base_off), scan_uri_pq_neon(s, base_off), marbhttp_header_secure::uri::_scan_pq_fast(s, base_off))
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! finish_abs_http_target {
-    ($short_max:expr, $ps:expr, $base_off:expr, ($scheme_len:expr, $auth_start:expr, $host_len:expr), $kind:expr, |$a_end:ident, $pq_len:ident| $scan_short:expr, |$tail:ident, $off:ident| $scan_long:expr) => {{
+    ($short_max:expr; $ps:expr, $base_off:expr, ($scheme_len:expr, $auth_start:expr, $host_len:expr), $kind:expr, |$a_end:ident, $pq_len:ident| $scan_short:expr, |$tail:ident, $off:ident| $scan_long:expr) => {{
         let len = $ps.len();
         (|| {
             let (port, $a_end) = parse_abs_port_after_host($ps, $auth_start + $host_len)?;
@@ -1032,7 +1032,7 @@ cfg_not_static_avx512! {
                 };
                 (h, k, t)
             };
-            finish_abs_http_target!(32, ps, base_off, (scheme_len, auth_start, host_len), kind, |a_end, pq_len| {
+            finish_abs_http_target!(32; ps, base_off, (scheme_len, auth_start, host_len), kind, |a_end, pq_len| {
                 let (d1, shift) = (tail32.unwrap_or_else(|| _mm256_loadu_si256(ptr.add(len - 32).cast())), 32 - pq_len);
                 let pchar_lo_t = _mm256_broadcastsi128_si256(_mm_load_si128(PCHAR_LO_T.as_ptr().cast()));
                 let bad_m = (_mm256_movemask_epi8(nibble_lut_bad_256(pchar_lo_t, hi_t, m0f, z, d1)) as u32) >> shift;
@@ -1060,7 +1060,6 @@ macro_rules! scan_abs_http_16_body {
         vdot: $vdot:expr, vpct: $vpct:expr, vq: $vq:expr,
         host_lo: $host_lo:expr, pchar_lo: $pchar_lo:expr,
         ipv6: |$iptr:ident, $iauth:ident, $ilen:ident| $scan_ipv6:expr,
-        long_host: |$lptr:ident, $lauth:ident, $llen:ident| $scan_long_host:expr,
         pq_long: |$ptail:ident, $poff:ident| $scan_pq_long:expr
     ) => {{
         use marbhttp_header_secure::uri::HostKind;
@@ -1087,30 +1086,26 @@ macro_rules! scan_abs_http_16_body {
                 }
             };
             if nh == 0 && avail != rem_auth {
-                let ($lptr, $lauth, $llen) = (ptr, auth_start, len);
-                $scan_long_host
+                (|| {
+                    scan_abs_long_host_loop!(16, ptr, auth_start, len, 0usize, 0usize, false, |off, rem| {
+                        let (d, av, sh) = if rem >= 16 { (load16(ptr.add(auth_start + off)), 16usize, 0usize) } else { (load16(ptr.add(len - 16)), rem, 16 - rem) };
+                        (bad16(d, host_lo_t) >> sh, eq16(d, vdot) >> sh, av)
+                    })
+                })()?
             } else {
                 classify_abs_short_host::<true>(ptr, auth_start, nh, dm, avail)?
             }
         };
-        finish_abs_http_target!(
-            16,
-            $ps,
-            $base_off,
-            (scheme_len, auth_start, host_len),
-            kind,
-            |a_end, pq_len| {
-                let (d1, shift) = (load16(ptr.add(len - 16)), 16 - pq_len);
-                let bad_m = bad16(d1, $pchar_lo) >> shift;
-                if bad_m != 0 && ((bad_m & !(eq16(d1, $vpct) >> shift)) != 0 || !check_pct_mask_ptr(ptr, len, a_end, u64::from(bad_m))) {
-                    None
-                } else {
-                    let qm = eq16(d1, $vq) >> shift;
-                    Some((qm != 0).then(|| qm.trailing_zeros() as usize))
-                }
-            },
-            |$ptail, $poff| $scan_pq_long
-        )
+        finish_abs_http_target!(16; $ps, $base_off, (scheme_len, auth_start, host_len), kind, |a_end, pq_len| {
+            let (d1, shift) = (load16(ptr.add(len - 16)), 16 - pq_len);
+            let bad_m = bad16(d1, $pchar_lo) >> shift;
+            if bad_m != 0 && ((bad_m & !(eq16(d1, $vpct) >> shift)) != 0 || !check_pct_mask_ptr(ptr, len, a_end, u64::from(bad_m))) {
+                None
+            } else {
+                let qm = eq16(d1, $vq) >> shift;
+                Some((qm != 0).then(|| qm.trailing_zeros() as usize))
+            }
+        }, |$ptail, $poff| $scan_pq_long)
     }};
 }
 cfg_not_static_avx512! {
@@ -1136,12 +1131,6 @@ cfg_not_static_avx512! {
                     let col = (_mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_set1_epi8(b':' as i8))) as u32) >> sh;
                     finish_abs_ipv6_u64(u64::from(rb), u64::from(bad), u64::from(col))?
                 },
-                long_host: |ptr, auth_start, len| (|| {
-                    scan_abs_long_host_loop!(16, ptr, auth_start, len, 0usize, 0usize, false, |off, rem| {
-                        let (d, av, sh) = if rem >= 16 { (_mm_loadu_si128(ptr.add(auth_start + off).cast()), 16usize, 0usize) } else { (_mm_loadu_si128(ptr.add(len - 16).cast()), rem, 16 - rem) };
-                        ((_mm_movemask_epi8(nibble_lut_bad_128(host_lo_t, hi_t, m0f, z, d)) as u32) >> sh, (_mm_movemask_epi8(_mm_cmpeq_epi8(d, vdot)) as u32) >> sh, av)
-                    })
-                })()?,
                 pq_long: |tail, off| scan_uri_pq_sse42(tail, off)
             )
         }
@@ -1187,7 +1176,7 @@ def_avx512_uri_fn!(base #[inline] ; pub(crate) unsafe fn scan_abs_http_avx512(ps
                 (h, HostKind::RegName)
             }
         };
-        finish_abs_http_target!(63, ps, base_off, (scheme_len, auth_start, host_len), kind, |a_end, pq_len| {
+        finish_abs_http_target!(63; ps, base_off, (scheme_len, auth_start, host_len), kind, |a_end, pq_len| {
             let pchar_lo_t = _mm512_broadcast_i32x4(_mm_loadu_si128(PCHAR_LO_T.as_ptr().cast()));
             scan_pq_masked_avx512(ptr, len, a_end, pq_len, (pchar_lo_t, hi_t, m0f, z, vpct, vq))
         }, |tail, off| scan_uri_pq_avx512(tail, off))
@@ -1226,12 +1215,6 @@ def_neon_fn!(inline pub unsafe fn scan_abs_http_neon(ps: &[u8], base_off: u32) -
             vdot: vdot, vpct: vpct, vq: vq,
             host_lo: host_lo_t, pchar_lo: vld1q_u8(PCHAR_LO_T.as_ptr()),
             ipv6: |ptr, auth_start, len| scan_abs_ipv6_neon(ptr, auth_start, len)?,
-            long_host: |ptr, auth_start, len| (|| {
-                scan_abs_long_host_loop!(16, ptr, auth_start, len, 0usize, 0usize, false, |off, rem| {
-                    let (d, avail, sh) = if rem >= 16 { (vld1q_u8(ptr.add(auth_start + off)), 16usize, 0usize) } else { (vld1q_u8(ptr.add(len - 16)), rem, 16 - rem) };
-                    ((neon_mask_nonzero(nibble_lut_bad_neon(host_lo_t, hi_t, m0f, zero, d)) as u32) >> sh, (neon_mask_nonzero(vceqq_u8(d, vdot)) as u32) >> sh, avail)
-                })
-            })()?,
             pq_long: |tail, off| scan_uri_pq_neon(tail, off)
         )
     }
@@ -1242,11 +1225,7 @@ pub fn scan_abs_http_uri_fast(ps: &[u8], base_off: u32) -> Option<marbhttp_heade
         return None;
     }
     dispatch_uri_16!(
-        ps,
-        scan_abs_http_avx512(ps, base_off),
-        if ps.len() >= 32 { scan_abs_http_avx2(ps, base_off) } else { scan_abs_http_sse42(ps, base_off) },
-        scan_abs_http_sse42(ps, base_off),
-        scan_abs_http_neon(ps, base_off),
-        marbhttp_header_secure::uri::_parse_abs_http_fast(ps, base_off)
+        ps; scan_abs_http_avx512(ps, base_off), if ps.len() >= 32 { scan_abs_http_avx2(ps, base_off) } else { scan_abs_http_sse42(ps, base_off) },
+        scan_abs_http_sse42(ps, base_off), scan_abs_http_neon(ps, base_off), marbhttp_header_secure::uri::_parse_abs_http_fast(ps, base_off)
     )
 }

@@ -69,6 +69,11 @@ pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwardi
 pub fn __set_simd_tier_cap(mask: u8) -> u8 {
     simd::set_simd_tier_cap(mask)
 }
+#[cfg(feature = "simd-tier-override")]
+#[doc(hidden)]
+pub fn __test_parse_compat_in_place_restore<'b>(buf: &'b [u8], dst: &mut [Header<'b>], write_n: usize, trigger: impl FnOnce()) -> result::Result<(), span::Error> {
+    simd::test_parse_compat_in_place_restore(buf, dst, write_n, trigger)
+}
 pub(crate) use marbhttp_header_secure::ensure;
 
 macro_rules! def_err_enum {

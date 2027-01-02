@@ -217,39 +217,59 @@ unsafe fn parse_compat_in_place<'b, const RESTORE_ON_ERR: bool, R>(
         assert!(core::mem::size_of::<crate::Header<'static>>() >= core::mem::size_of::<Header>() && core::mem::align_of::<crate::Header<'static>>() >= core::mem::align_of::<Header>());
     }
     let (len, base_ptr) = (dst.len(), dst.as_mut_ptr());
-    // SAFETY: `crate::Header` has size >= and alignment >= `Header`; `base_ptr` is uniquely borrowed for `len` `crate::Header` elements.
-    let spans = unsafe { core::slice::from_raw_parts_mut(base_ptr.cast::<MaybeUninit<Header>>(), len) };
-    match parse(spans) {
-        Ok((ret, count)) => {
-            debug_assert!(count <= len);
-            if count > len {
-                return Err(Error::Invalid);
-            }
-            // SAFETY: `spans` is no longer used; expanding backwards from `count - 1` down to `0` ensures writes to `crate::Header` never clobber unread `Header` elements.
-            unsafe {
-                let (bptr, sp_ptr, out_ptr, mut i) = (buf.as_ptr(), base_ptr.cast::<Header>(), base_ptr.cast::<crate::Header<'b>>(), count);
-                while i > 0 {
-                    i -= 1;
-                    let h = sp_ptr.add(i).read();
-                    out_ptr.add(i).write(crate::Header {
-                        name: core::str::from_utf8_unchecked(core::slice::from_raw_parts(bptr.add(h.name.off as usize), h.name.len as usize)),
-                        value: core::slice::from_raw_parts(bptr.add(h.value.off as usize), h.value.len as usize),
-                    });
-                }
-            }
-            Ok((ret, count))
-        }
-        Err(e) => {
-            if RESTORE_ON_ERR {
-                let max_spans = len.min(buf.len() / 3);
-                let dirty = (max_spans * core::mem::size_of::<Header>()).div_ceil(core::mem::size_of::<crate::Header<'static>>()).min(len);
-                for slot in &mut dst[..dirty] {
+    struct RestoreGuard<'a, 'b, const RESTORE_ON_ERR: bool> {
+        ptr: *mut MaybeUninit<crate::Header<'b>>,
+        dirty: usize,
+        _marker: core::marker::PhantomData<&'a mut [MaybeUninit<crate::Header<'b>>]>,
+    }
+    impl<const RESTORE_ON_ERR: bool> Drop for RestoreGuard<'_, '_, RESTORE_ON_ERR> {
+        #[inline]
+        fn drop(&mut self) {
+            if RESTORE_ON_ERR && self.dirty > 0 {
+                // SAFETY: `self.ptr` points to `self.dirty` uniquely borrowed `MaybeUninit<crate::Header<'b>>` slots.
+                for slot in unsafe { core::slice::from_raw_parts_mut(self.ptr, self.dirty) } {
                     slot.write(crate::EMPTY_HEADER);
                 }
             }
-            Err(e)
         }
     }
+    let dirty = if RESTORE_ON_ERR { (len * core::mem::size_of::<Header>()).div_ceil(core::mem::size_of::<crate::Header<'static>>()).min(len) } else { 0 };
+    let mut guard = RestoreGuard::<'_, 'b, RESTORE_ON_ERR> { ptr: base_ptr, dirty, _marker: core::marker::PhantomData };
+    // SAFETY: `crate::Header` has size >= and alignment >= `Header`; `guard.ptr` is uniquely borrowed for `len` `crate::Header` elements.
+    let spans = unsafe { core::slice::from_raw_parts_mut(guard.ptr.cast::<MaybeUninit<Header>>(), len) };
+    let (ret, count) = parse(spans)?;
+    debug_assert!(count <= len);
+    if count > len {
+        return Err(Error::Invalid);
+    }
+    // SAFETY: `spans` is no longer used; expanding backwards from `count - 1` down to `0` ensures writes to `crate::Header` never clobber unread `Header` elements.
+    unsafe {
+        let (bptr, sp_ptr, out_ptr, mut i) = (buf.as_ptr(), guard.ptr.cast::<Header>(), guard.ptr.cast::<crate::Header<'b>>(), count);
+        while i > 0 {
+            i -= 1;
+            let h = sp_ptr.add(i).read();
+            out_ptr.add(i).write(crate::Header {
+                name: core::str::from_utf8_unchecked(core::slice::from_raw_parts(bptr.add(h.name.off as usize), h.name.len as usize)),
+                value: core::slice::from_raw_parts(bptr.add(h.value.off as usize), h.value.len as usize),
+            });
+        }
+    }
+    guard.dirty = 0;
+    Ok((ret, count))
+}
+#[cfg(feature = "simd-tier-override")]
+pub(crate) fn test_parse_compat_in_place_restore<'b>(buf: &'b [u8], dst: &mut [crate::Header<'b>], write_n: usize, trigger: impl FnOnce()) -> Result<(), Error> {
+    let sentinel = Header { name: Span { off: 0xDEAD, len: 0xBEEF }, value: Span { off: 0xCAFE, len: 0xBABE } };
+    // SAFETY: closure never returns `Ok`; `RestoreGuard` restores every clobbered slot on `Err` or unwind.
+    unsafe {
+        parse_compat_in_place::<true, ()>(buf, slice_as_uninit_mut(dst), |sp| {
+            let n = write_n.min(sp.len());
+            sp[..n].fill(MaybeUninit::new(sentinel));
+            trigger();
+            Err(Error::Invalid)
+        })
+    }
+    .map(|_| ())
 }
 /// Resumes compat header parsing from `(pos, written)` via SWAR without re-running SIMD CTL tiers.
 ///
@@ -519,9 +539,10 @@ mod safe_plan {
         (bs, p - bs)
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    static SEC_FIRST_32: [u8; 32] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub(super) fn sec_first_hit<const IS_RESP: bool>(nlen: usize, first: u8) -> bool {
-        const SEC_FIRST_32: [u8; 32] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let (f, exp) = (first | 0x20, SEC_FIRST_32[nlen & 31]);
         if IS_RESP {
             (nlen.wrapping_sub(7) < 25) & (f == exp)
@@ -585,11 +606,11 @@ mod safe_plan {
         use super::*;
         #[inline]
         pub(crate) fn parse_native_fallback<H: Default>(
-            b: &[u8], o: &mut H, prev: usize, headers: &mut [Header], dispatch: impl FnOnce(&[u8], &mut H, &mut InitBuf<'_, Header>) -> Result<usize, Error>, reset: fn(&mut H), count_of: fn(&H) -> usize,
+            b: &[u8], o: &mut H, prev: usize, headers: &mut [MaybeUninit<Header>], dispatch: impl FnOnce(&[u8], &mut H, &mut InitBuf<'_, Header>) -> Result<usize, Error>, reset: fn(&mut H), count_of: fn(&H) -> usize,
         ) -> Result<usize, Error> {
             let mut h = H::default();
             let cap = if b.len() > MAX_TOTAL { &b[..MAX_TOTAL] } else { b };
-            let r = dispatch(cap, &mut h, &mut InitBuf::from_slice(headers)).map_err(|e| {
+            let r = dispatch(cap, &mut h, &mut InitBuf::new(headers)).map_err(|e| {
                 reset(&mut h);
                 if e == Error::Incomplete && b.len() > MAX_TOTAL {
                     Error::Invalid
@@ -600,45 +621,46 @@ mod safe_plan {
             let cnt = count_of(&h);
             *o = h;
             if cnt < prev {
-                crate::span::clear_headers_tail(&mut headers[cnt..prev]);
+                crate::span::clear_headers_tail_uninit(&mut headers[cnt..prev]);
             }
             r
         }
-        #[inline(always)]
-        pub(crate) fn with_req_head<const N: usize, R>(o: &mut crate::span::RequestN<N>, f: impl FnOnce(&mut RequestHead, &mut [Header]) -> R) -> R {
-            let mut h = RequestHead { count: o.count.min(N), ..RequestHead::default() };
-            let r = f(&mut h, &mut o.headers);
-            (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count);
-            r
+        macro_rules! def_with_head {
+            ($fn:ident, $Msg:ident, $Head:ident, ($($f:ident),+)) => {
+                #[inline(always)]
+                pub(crate) fn $fn<const N: usize>(o: &mut crate::span::$Msg<N>, f: impl FnOnce(&mut $Head, &mut [MaybeUninit<Header>]) -> Result<usize, Error>) -> Result<usize, Error> {
+                    let mut h = $Head { count: o.count.min(N), ..$Head::default() };
+                    let r = f(&mut h, slice_as_uninit_mut(&mut o.headers));
+                    ($(o.$f,)+) = ($(h.$f,)+);
+                    r
+                }
+            };
         }
+        def_with_head!(with_req_head, RequestN, RequestHead, (method, path, version, count));
+        def_with_head!(with_resp_head, ResponseN, ResponseHead, (version, code, reason, count));
         #[inline(always)]
-        pub(crate) fn finish_native_req_n<const N: usize>(o: &mut crate::span::RequestN<N>, mlen: usize, pe: usize, ver: u8, prev: usize, cnt: usize) {
+        pub(crate) fn finish_native_req(o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], mlen: usize, pe: usize, ver: u8, prev: usize, cnt: usize) {
             let ps = mlen + 1;
             (o.method, o.path, o.version, o.count) = (Span { off: 0, len: mlen as u32 }, Span { off: ps as u32, len: (pe - ps) as u32 }, ver, cnt);
             if cnt < prev {
-                crate::span::clear_headers_tail(&mut o.headers[cnt..prev]);
+                crate::span::clear_headers_tail_uninit(&mut headers[cnt..prev]);
             }
         }
         #[cold]
         #[inline(never)]
-        pub(crate) fn parse_request_native_fallback(b: &[u8], o: &mut RequestHead, headers: &mut [Header]) -> Result<usize, Error> {
+        pub(crate) fn parse_request_native_fallback(b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>]) -> Result<usize, Error> {
             parse_native_fallback(b, o, o.count.min(headers.len()), headers, dispatch_parse, crate::span::reset_request_head, |x| x.count)
         }
-        #[cold]
-        #[inline(never)]
-        pub(crate) fn parse_request_native_fallback_n<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>) -> Result<usize, Error> {
-            with_req_head(o, |h, hdrs| parse_request_native_fallback(b, h, hdrs))
-        }
         #[inline(always)]
-        pub(crate) fn finish_native_resp(o: &mut ResponseHead, headers: &mut [Header], ver: u8, code: u16, reason: Span, prev: usize, cnt: usize) {
+        pub(crate) fn finish_native_resp(o: &mut ResponseHead, headers: &mut [MaybeUninit<Header>], ver: u8, code: u16, reason: Span, prev: usize, cnt: usize) {
             (o.version, o.code, o.reason, o.count) = (ver, code, reason, cnt);
             if cnt < prev {
-                crate::span::clear_headers_tail(&mut headers[cnt..prev]);
+                crate::span::clear_headers_tail_uninit(&mut headers[cnt..prev]);
             }
         }
         #[cold]
         #[inline(never)]
-        pub(crate) fn parse_response_native_fallback(b: &[u8], o: &mut ResponseHead, headers: &mut [Header]) -> Result<usize, Error> {
+        pub(crate) fn parse_response_native_fallback(b: &[u8], o: &mut ResponseHead, headers: &mut [MaybeUninit<Header>]) -> Result<usize, Error> {
             parse_native_fallback(b, o, o.count.min(headers.len()), headers, dispatch_parse_response, crate::span::reset_response_head, |h| h.count)
         }
         #[inline(always)]
@@ -653,79 +675,37 @@ mod safe_plan {
         }
         #[cold]
         #[inline(never)]
-        pub(crate) fn parse_secure_native_bail<const IS_RESP: bool>(pre: &[u8], headers: &mut [Header], count: &mut usize, (line_start, written, mut sec_mask): (usize, usize, u64)) -> Option<(usize, usize, u64)> {
-            let cap = headers.len();
-            if written <= cap
-                && line_start < pre.len()
-                && let Ok((end, more, strict_crlf, us_idx)) = swar_parse_headers_into_track_us(pre, line_start, slice_as_uninit_mut(&mut headers[written..]))
-            {
-                let cnt = written + more;
-                if strict_crlf && us_idx == more && cnt <= 64 && end <= MAX_SECURE_NATIVE_TOTAL && headers[written..cnt].iter().all(|h| h.name.len <= 63) {
-                    for (i, h) in headers.iter().enumerate().take(cnt).skip(written) {
-                        let name = h.name.as_slice(pre);
-                        if !name.is_empty() && sec_first_hit::<IS_RESP>(name.len(), name[0]) {
-                            sec_mask |= 1u64 << i;
-                        }
-                    }
-                    return Some((end, cnt, sec_mask));
-                }
-                *count = (*count).min(cap).max(cnt);
-                return None;
-            }
-            *count = if written <= cap && line_start < pre.len() { cap } else { (*count).min(cap).max(written) };
-            None
-        }
-        #[cold]
-        #[inline(never)]
         pub(crate) fn parse_native_long_bail<H>(
-            b: &[u8], o: &mut H, headers: &mut [Header], prev: usize, (line_start, written): (usize, usize), on_ok: impl FnOnce(&mut H, &mut [Header], usize), reset: fn(&mut H),
+            b: &[u8], o: &mut H, headers: &mut [MaybeUninit<Header>], prev: usize, (line_start, written): (usize, usize), on_ok: impl FnOnce(&mut H, &mut [MaybeUninit<Header>], usize), reset: fn(&mut H),
         ) -> Result<usize, Error> {
-            match parse_headers_post_ctl_tail(b, line_start, slice_as_uninit_mut(&mut headers[written..])) {
+            match parse_headers_post_ctl_tail(b, line_start, &mut headers[written..]) {
                 Ok((end, more)) => {
                     on_ok(o, headers, written + more);
                     Ok(end)
                 }
                 Err(e) => {
                     let clear = written.max(prev).min(headers.len());
-                    crate::span::clear_headers_tail(&mut headers[..clear]);
+                    crate::span::clear_headers_tail_uninit(&mut headers[..clear]);
                     reset(o);
                     Err(e)
                 }
             }
         }
-        #[cold]
-        #[inline(never)]
-        fn parse_native_req_long_bail_n<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>, (mlen, pe, ver, prev): (usize, usize, u8, usize), bail: (usize, usize)) -> Result<usize, Error> {
-            let on_ok = |x: &mut RequestHead, hs: &mut [Header], cnt: usize| {
-                (x.method, x.path, x.version, x.count) = (Span { off: 0, len: mlen as u32 }, Span { off: (mlen + 1) as u32, len: (pe - mlen - 1) as u32 }, ver, cnt);
-                if cnt < prev {
-                    crate::span::clear_headers_tail(&mut hs[cnt..prev]);
-                }
-            };
-            with_req_head(o, |h, hdrs| parse_native_long_bail(b, h, hdrs, prev, bail, on_ok, crate::span::reset_request_head))
-        }
         #[inline(always)]
-        pub(crate) fn finish_native_req_ctl_n<const N: usize>(
-            b: &[u8], o: &mut crate::span::RequestN<N>, (mlen, pe, ver, prev): (usize, usize, u8, usize), res: Result<(usize, usize), (usize, usize)>,
+        pub(crate) fn finish_native_req_ctl(
+            b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], (mlen, pe, ver, prev): (usize, usize, u8, usize), res: Result<(usize, usize), (usize, usize)>,
         ) -> Result<usize, Error> {
             match res {
                 Ok((end, cnt)) => {
-                    finish_native_req_n(o, mlen, pe, ver, prev, cnt);
+                    finish_native_req(o, headers, mlen, pe, ver, prev, cnt);
                     Ok(end)
                 }
-                Err(bail) => parse_native_req_long_bail_n(b, o, (mlen, pe, ver, prev), bail),
+                Err(bail) => parse_native_long_bail(b, o, headers, prev, bail, |x, hs, cnt| finish_native_req(x, hs, mlen, pe, ver, prev, cnt), crate::span::reset_request_head),
             }
         }
         #[inline(always)]
-        pub(crate) fn with_resp_head<const N: usize>(o: &mut crate::span::ResponseN<N>, f: impl FnOnce(&mut ResponseHead, &mut [Header]) -> Result<usize, Error>) -> Result<usize, Error> {
-            let mut h = ResponseHead { count: o.count.min(N), ..ResponseHead::default() };
-            let res = f(&mut h, &mut o.headers);
-            (o.version, o.code, o.reason, o.count) = (h.version, h.code, h.reason, h.count);
-            res
-        }
-        #[inline(always)]
         pub(crate) fn finish_secure_native_req_ctl(
-            pre: &[u8], headers: &mut [Header], count: &mut usize, (mlen, pe, ver, host0_valid): (usize, usize, u8, bool), res: Result<(usize, usize, u64), (usize, usize, u64)>,
+            pre: &[u8], headers: &mut [MaybeUninit<Header>], count: &mut usize, (mlen, pe, ver, host0_valid): (usize, usize, u8, bool), res: Result<(usize, usize, u64), (usize, usize, u64)>,
         ) -> (u64, u64) {
             match res {
                 Ok((end, cnt, sec_mask)) if cnt <= 64 => (pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid), sec_mask),
@@ -733,7 +713,7 @@ mod safe_plan {
                     *count = (*count).min(headers.len()).max(written);
                     (0, 0)
                 }
-                Err(bail) => parse_secure_native_bail::<false>(pre, headers, count, bail).map_or((0, 0), |(end, cnt, sec_mask)| (pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid), sec_mask)),
+                Err(bail) => super::super::parse_secure_native_bail::<false>(pre, headers, count, bail).map_or((0, 0), |(end, cnt, sec_mask)| (pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid), sec_mask)),
             }
         }
         #[inline(always)]
@@ -800,26 +780,6 @@ mod safe_plan {
         let end = if hs < tot && (head[hs] == b'\n' || (hs + 1 < tot && head[hs] == b'\r' && head[hs + 1] == b'\n')) { Some(hs) } else { find_blank_line(head, hs) };
         let e = end.ok_or(Error::Incomplete)?;
         Ok((crate::lazy::LazyHead { method: m, path: p, version: v, headers_start: hs as u32, headers_end: e as u32 }, e + 1 + usize::from(e + 1 < tot && head[e] == b'\r')))
-    }
-    #[cfg(any(feature = "simd-tier-override", not(all(any(target_arch = "x86", target_arch = "x86_64"), any(target_feature = "sse4.2", all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))))]
-    #[inline]
-    pub(crate) fn parse_batch_scalar<T>(buf: &[u8], out: &mut [T], mut offsets: Option<&mut [usize]>, mut parse_one: impl FnMut(&[u8], &mut T) -> Result<usize, Error>) -> Result<(usize, usize), Error> {
-        let cap = offsets.as_ref().map_or(out.len(), |o| out.len().min(o.len()));
-        let (mut off, mut count) = (0usize, 0usize);
-        while count < cap && off < buf.len() {
-            match parse_one(&buf[off..], &mut out[count]) {
-                Ok(n) => {
-                    if let Some(ref mut offs) = offsets {
-                        offs[count] = off;
-                    }
-                    off += n;
-                    count += 1;
-                }
-                Err(Error::Incomplete) => break,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok((count, off))
     }
     #[cold]
     #[inline(never)]
