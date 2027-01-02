@@ -5274,3 +5274,284 @@ pub mod w12_mut_slice_kernels {
         (1u64 << 32) | ((w as u64) & 4294967295)
     }
 }
+
+/// Wave 125-F: RFC 9111 Cache-Control/Vary/Revalidation, RFC 9209 Proxy-Status, and
+/// RFC 9218 Priority SFV `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9111 §5.2 `Cache-Control` directive serializer (`public`/`private`,
+    /// `no-store`, `max-age=<n>`) into `&mut [u8]` (`marbhttp-header-secure/src/cache.rs::CacheOptions`).
+    #[total]
+    pub fn w125f_cache_control_encode_into(
+        is_public: bool,
+        no_store: bool,
+        max_age: u32,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_cc_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if cap < 8 {
+            return None;
+        }
+        let mut pos: usize = 0;
+        if no_store {
+            let ns = b"no-store";
+            let mut i: usize = 0;
+            'w125f_cc_ns: while i < 8 {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = ns[i];
+                pos += 1;
+                i += 1;
+            }
+            return Some(pos);
+        }
+        let vis: &[u8] = if is_public { b"public, max-age=" } else { b"private, max-age=" };
+        let vlen = vis.len();
+        if vlen > cap {
+            return None;
+        }
+        let mut vi: usize = 0;
+        'w125f_cc_vis: while vi < vlen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = vis[vi];
+            pos += 1;
+            vi += 1;
+        }
+        let mut digs = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut v = max_age;
+        let mut dn: usize = 0;
+        if v == 0 {
+            digs[0] = b'0';
+            dn = 1;
+        } else {
+            'w125f_cc_dig: while v > 0 && dn < 10 {
+                digs[dn] = b'0' + ((v % 10) as u8);
+                v /= 10;
+                dn += 1;
+            }
+        }
+        if cap - pos < dn {
+            return None;
+        }
+        let mut k: usize = dn;
+        'w125f_cc_wr: while k > 0 {
+            k -= 1;
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = digs[k];
+            pos += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9209 `Proxy-Status: <proxy>; error=<type>` serializer into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/proxy_status.rs::PROXY_STATUS_HEADER`,
+    /// `marbhttp-header-secure/src/proxy_status.rs::is_sfv_token_str`).
+    #[total]
+    pub fn w125f_proxy_status_encode_into(
+        proxy_name: &[u8],
+        error_type: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_ps_enc_spec w (length out.old) ≡ true }
+    {
+        let plen = proxy_name.len();
+        let elen = error_type.len();
+        let cap = out.len();
+        if plen == 0 || plen > cap {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut pi: usize = 0;
+        'w125f_ps_nm: while pi < plen {
+            let b = proxy_name[pi];
+            if b <= 0x20 || b >= 0x7F || b == b';' || b == b',' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            pi += 1;
+        }
+        if elen > 0 {
+            if cap - pos < 8 || elen > cap - pos - 8 {
+                return None;
+            }
+            let epfx = b"; error=";
+            let mut epi: usize = 0;
+            'w125f_ps_ep: while epi < 8 {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = epfx[epi];
+                pos += 1;
+                epi += 1;
+            }
+            let mut ei: usize = 0;
+            'w125f_ps_et: while ei < elen {
+                let b = error_type[ei];
+                let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_';
+                if !ok || pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                ei += 1;
+            }
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9218 `Priority: u=<0..7>, i` structured-field serializer into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/priority.rs::SfvError`, `marbhttp-header-secure/src/priority.rs::BareItem`).
+    #[total]
+    pub fn w125f_priority_sfv_encode_into(
+        urgency: u8,
+        incremental: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_prio_sfv_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if urgency > 7 || cap < 3 {
+            return None;
+        }
+        out[0] = b'u';
+        out[1] = b'=';
+        out[2] = b'0' + urgency;
+        let mut pos: usize = 3;
+        if incremental {
+            if cap - pos < 3 {
+                return None;
+            }
+            out[pos] = b',';
+            out[pos + 1] = b' ';
+            out[pos + 2] = b'i';
+            pos += 3;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9111 §4.1 `Vary` field-name lowercaser, trimmer, and `*` short-circuit
+    /// serializer into `&mut [u8]` (`marbhttp-header-secure/src/cache.rs::MAX_VARY_FIELDS`).
+    #[total]
+    pub fn w125f_vary_header_normalize_into(raw_vary: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_vary_norm_spec w (length out.old) ≡ true }
+    {
+        let n = raw_vary.len();
+        let cap = out.len();
+        if n == 0 || cap == 0 {
+            return None;
+        }
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        let mut fields: usize = 0;
+        'w125f_vry_lp: while i < n {
+            'w125f_vry_ws: while i < n && (raw_vary[i] == b' ' || raw_vary[i] == b'\t' || raw_vary[i] == b',') {
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+            let start = i;
+            'w125f_vry_tok: while i < n && raw_vary[i] != b',' && raw_vary[i] != b' ' && raw_vary[i] != b'\t' {
+                i += 1;
+            }
+            let tlen = i - start;
+            if tlen == 1 && raw_vary[start] == b'*' {
+                out[0] = b'*';
+                return Some(1);
+            }
+            if fields >= 32 {
+                return None;
+            }
+            if fields > 0 {
+                if cap - pos < 2 {
+                    return None;
+                }
+                out[pos] = b',';
+                out[pos + 1] = b' ';
+                pos += 2;
+            }
+            let mut k: usize = start;
+            'w125f_vry_cp: while k < start + tlen {
+                let b = raw_vary[k];
+                if b <= 0x20 || b >= 0x7F || pos >= cap {
+                    return None;
+                }
+                out[pos] = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+                pos += 1;
+                k += 1;
+            }
+            if fields < 32 {
+                fields += 1;
+            }
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9111 §4.3 conditional revalidation header (`If-None-Match: <etag>\r\n`)
+    /// encoder into `&mut [u8]` (`marbhttp-header-secure/src/cache.rs::RevalidationHeaders`).
+    #[total]
+    pub fn w125f_revalidation_headers_encode_into(
+        etag: &[u8],
+        weak: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_reval_spec w (length out.old) ≡ true }
+    {
+        let elen = etag.len();
+        let cap = out.len();
+        // "If-None-Match: " (15B) + optional "W/" (2B) + "\"" + etag + "\"\r\n" (4B)
+        let extra: usize = if weak { 21 } else { 19 };
+        if elen == 0 || cap < extra || elen > cap - extra {
+            return None;
+        }
+        let pfx = b"If-None-Match: ";
+        let mut pos: usize = 0;
+        let mut pi: usize = 0;
+        'w125f_rv_pfx: while pi < 15 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = pfx[pi];
+            pos += 1;
+            pi += 1;
+        }
+        if weak {
+            if cap - pos < 2 {
+                return None;
+            }
+            out[pos] = b'W';
+            out[pos + 1] = b'/';
+            pos += 2;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'"';
+        pos += 1;
+        let mut ei: usize = 0;
+        'w125f_rv_et: while ei < elen {
+            let b = etag[ei];
+            if b < 0x21 || b >= 0x7F || b == b'"' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            ei += 1;
+        }
+        if cap - pos < 3 {
+            return None;
+        }
+        out[pos] = b'"';
+        out[pos + 1] = b'\r';
+        out[pos + 2] = b'\n';
+        pos += 3;
+        Some(pos)
+    }
+}

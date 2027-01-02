@@ -351,3 +351,19 @@ w12f_smug_cookie_ctl_and_semicolon_audit_exec_spec a0 a1 out = leb out 184467440
 
 abbrev pub w12f_smug_allowlist_known_bitmask_merge_exec_spec : ℕ → ℕ → ℕ → Bool
 w12f_smug_allowlist_known_bitmask_merge_exec_spec a0 a1 out = leb out 18446744073709551615
+
+-- Wave 125-F: Anti-smuggling CL/TE, obs-fold, bare CR/LF, OWS trim, and TE token-list specs
+abbrev pub w125f_cl_te_spec : ℕ → ℕ → Bool
+w125f_cl_te_spec written cap = leb 9 written && leb written cap
+
+abbrev pub w125f_obs_fold_spec : ℕ → ℕ → Bool
+w125f_obs_fold_spec written cap = leb written cap
+
+abbrev pub w125f_bare_crlf_spec : ℕ → ℕ → Bool
+w125f_bare_crlf_spec written cap = leb written cap
+
+abbrev pub w125f_ows_trim_spec : ℕ → ℕ → Bool
+w125f_ows_trim_spec written cap = leb written cap
+
+abbrev pub w125f_te_list_spec : ℕ → ℕ → Bool
+w125f_te_list_spec written cap = leb 1 written && leb written cap

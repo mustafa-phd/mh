@@ -153,6 +153,13 @@ from Rattle.header_secure_auth_sig_contracts.crate.given use
     w12_csp_policy_directives_scan_kernel-given, w12_cors_allow_methods_mask_parse_kernel-given,
     w12_client_cert_sfv_byte_seq_encode_into-given
 
+from Rattle.header_secure_auth_sig_contracts.crate.given use
+    w125f_http_sig_base_line_encode_into-given,
+    w125f_http_sig_params_line_encode_into-given,
+    w125f_auth_bearer_challenge_encode_into-given,
+    w125f_base64_encode_into-given,
+    w125f_base64_decode_strict_into-given
+
 abbrev pub validate_percent_encoding_slice {𝓁} : validate_percent_encoding_slice-given {𝓁, _}
 validate_percent_encoding_slice = record {
   loop-i = λ now.
@@ -1430,4 +1437,50 @@ abbrev pub w12_base64url_nopad_decode_into {𝓁} : w12_base64url_nopad_decode_i
 w12_base64url_nopad_decode_into = record {
   w12_b64ud_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
   w12_b64ud_lp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w125f_http_sig_base_line_encode_into {𝓁} : w125f_http_sig_base_line_encode_into-given {𝓁, _}
+w125f_http_sig_base_line_encode_into = record {
+  w125f_hsb_c = λ now. (now.ci ≤ length now.component.now) × (now.pos ≤ length now.out.old);
+  w125f_hsb_c-measure = λ now. length now.component - now.ci;
+  w125f_hsb_v = λ now. (now.vi ≤ length now.value.now) × (now.pos ≤ length now.out.old);
+  w125f_hsb_v-measure = λ now. length now.value - now.vi;
+}
+
+abbrev pub w125f_http_sig_params_line_encode_into {𝓁} : w125f_http_sig_params_line_encode_into-given {𝓁, _}
+w125f_http_sig_params_line_encode_into = record {
+  w125f_hsp_pfx = λ now. (now.pi ≤ 32) × (now.pos ≤ length now.out.old);
+  w125f_hsp_pfx-measure = λ now. 32 - now.pi;
+  w125f_hsp_ts = λ now. now.dn ≤ 20;
+  w125f_hsp_ts-measure = λ now. 20 - now.dn;
+  w125f_hsp_tsw = λ now. (now.k ≤ 20) × (now.pos ≤ length now.out.old);
+  w125f_hsp_tsw-measure = λ now. now.k;
+  w125f_hsp_alg = λ now. (now.ai ≤ length now.alg.now) × (now.pos ≤ length now.out.old);
+  w125f_hsp_alg-measure = λ now. length now.alg - now.ai;
+}
+
+abbrev pub w125f_auth_bearer_challenge_encode_into {𝓁} : w125f_auth_bearer_challenge_encode_into-given {𝓁, _}
+w125f_auth_bearer_challenge_encode_into = record {
+  w125f_bch_pfx = λ now. (now.pi ≤ 14) × (now.pos ≤ length now.out.old);
+  w125f_bch_pfx-measure = λ now. 14 - now.pi;
+  w125f_bch_rlm = λ now. (now.ri ≤ length now.realm.now) × (now.pos ≤ length now.out.old);
+  w125f_bch_rlm-measure = λ now. length now.realm - now.ri;
+  w125f_bch_ep = λ now. (now.epi ≤ 9) × (now.pos ≤ length now.out.old);
+  w125f_bch_ep-measure = λ now. 9 - now.epi;
+  w125f_bch_err = λ now. (now.ei ≤ length now.error_code.now) × (now.pos ≤ length now.out.old);
+  w125f_bch_err-measure = λ now. length now.error_code - now.ei;
+}
+
+abbrev pub w125f_base64_encode_into {𝓁} : w125f_base64_encode_into-given {𝓁, _}
+w125f_base64_encode_into = record {
+  w125f_b64e_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w125f_b64e_lp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w125f_base64_decode_strict_into {𝓁} : w125f_base64_decode_strict_into-given {𝓁, _}
+w125f_base64_decode_strict_into = record {
+  w125f_b64d_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w125f_b64d_lp-measure = λ now. length now.src - now.i;
+  w125f_b64d_q = λ now. now.q ≤ 4;
+  w125f_b64d_q-measure = λ now. 4 - now.q;
 }

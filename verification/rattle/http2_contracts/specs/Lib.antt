@@ -638,3 +638,25 @@ w12g_h2_alt_svc_frame_payload_parse_exec_spec a0 out = leb out 18446744073709551
 
 abbrev pub w12g_h2_origin_frame_entries_parse_exec_spec : ℕ → ℕ → ℕ → Bool
 w12g_h2_origin_frame_entries_parse_exec_spec a0 a1 out = leb out 18446744073709551615
+
+-- Wave 125-F: HTTP/2 frame header, SETTINGS, WINDOW_UPDATE, GOAWAY, RST/PING, DATA, PRIORITY_UPDATE specs
+abbrev pub w125f_h2_fhdr_spec : ℕ → ℕ → Bool
+w125f_h2_fhdr_spec written cap = leb 9 written && leb written cap
+
+abbrev pub w125f_h2_set_spec : ℕ → ℕ → Bool
+w125f_h2_set_spec written cap = leb 9 written && leb written cap
+
+abbrev pub w125f_h2_wu_spec : ℕ → ℕ → Bool
+w125f_h2_wu_spec written cap = leb 13 written && leb written cap
+
+abbrev pub w125f_h2_ga_spec : ℕ → ℕ → Bool
+w125f_h2_ga_spec written cap = leb 17 written && leb written cap
+
+abbrev pub w125f_h2_rp_spec : ℕ → ℕ → Bool
+w125f_h2_rp_spec written cap = leb 13 written && leb written cap
+
+abbrev pub w125f_h2_dp_spec : ℕ → ℕ → Bool
+w125f_h2_dp_spec written cap = leb 10 written && leb written cap
+
+abbrev pub w125f_h2_pu_spec : ℕ → ℕ → Bool
+w125f_h2_pu_spec written cap = leb 13 written && leb written cap

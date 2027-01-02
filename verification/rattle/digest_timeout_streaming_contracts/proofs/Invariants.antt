@@ -81,6 +81,13 @@ from Rattle.digest_timeout_streaming_contracts.crate.given use
     w12_dts_timeout_min_throughput_guard_exec-given,
     w12_dts_body_frame_stream_limit_drain_exec-given
 
+from Rattle.digest_timeout_streaming_contracts.crate.given use
+    w125f_sse_event_encode_into-given,
+    w125f_ndjson_record_frame_encode_into-given,
+    w125f_content_digest_sfv_encode_into-given,
+    w125f_digest_ct_eq_and_copy_into-given,
+    w125f_timeout_budget_trace_encode_into-given
+
 abbrev pub find_line_feed_slice {𝓁} : find_line_feed_slice-given {𝓁, _}
 find_line_feed_slice = record {
   loop-i = λ now.
@@ -647,4 +654,46 @@ abbrev pub w12e_dts_timeout_reset_and_disabled_gate_exec {𝓁} : w12e_dts_timeo
 w12e_dts_timeout_reset_and_disabled_gate_exec = record {
   w12e_dts_rst_lp = λ now. (now.i ≤ now.cap) × (now.tripped ≤ 65535) × (now.completed ≤ 65535) × (now.total_bytes ≤ 1099511627775);
   w12e_dts_rst_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w125f_sse_event_encode_into {𝓁} : w125f_sse_event_encode_into-given {𝓁, _}
+w125f_sse_event_encode_into = record {
+  w125f_sse_ep = λ now. (now.ei ≤ 7) × (now.pos ≤ length now.out.old);
+  w125f_sse_ep-measure = λ now. 7 - now.ei;
+  w125f_sse_ty = λ now. (now.ti ≤ length now.event_type.now) × (now.pos ≤ length now.out.old);
+  w125f_sse_ty-measure = λ now. length now.event_type - now.ti;
+  w125f_sse_dp = λ now. (now.dpi ≤ 6) × (now.pos ≤ length now.out.old);
+  w125f_sse_dp-measure = λ now. 6 - now.dpi;
+  w125f_sse_dt = λ now. (now.di ≤ length now.data.now) × (now.pos ≤ length now.out.old);
+  w125f_sse_dt-measure = λ now. length now.data - now.di;
+}
+
+abbrev pub w125f_ndjson_record_frame_encode_into {𝓁} : w125f_ndjson_record_frame_encode_into-given {𝓁, _}
+w125f_ndjson_record_frame_encode_into = record {
+  w125f_ndj_cp = λ now. (now.i ≤ length now.record.now) × (now.pos ≤ length now.out.old);
+  w125f_ndj_cp-measure = λ now. length now.record - now.i;
+}
+
+abbrev pub w125f_content_digest_sfv_encode_into {𝓁} : w125f_content_digest_sfv_encode_into-given {𝓁, _}
+w125f_content_digest_sfv_encode_into = record {
+  w125f_cdg_key = λ now. (now.ki ≤ 9) × (now.pos ≤ length now.out.old);
+  w125f_cdg_key-measure = λ now. 9 - now.ki;
+  w125f_cdg_val = λ now. (now.di ≤ length now.b64_digest.now) × (now.pos ≤ length now.out.old);
+  w125f_cdg_val-measure = λ now. length now.b64_digest - now.di;
+}
+
+abbrev pub w125f_digest_ct_eq_and_copy_into {𝓁} : w125f_digest_ct_eq_and_copy_into-given {𝓁, _}
+w125f_digest_ct_eq_and_copy_into = record {
+  w125f_dct_cmp = λ now. now.i ≤ length now.expected.now;
+  w125f_dct_cmp-measure = λ now. length now.expected - now.i;
+  w125f_dct_cp = λ now. (now.j ≤ length now.payload.now) × (now.pos ≤ length now.out.old);
+  w125f_dct_cp-measure = λ now. length now.payload - now.j;
+}
+
+abbrev pub w125f_timeout_budget_trace_encode_into {𝓁} : w125f_timeout_budget_trace_encode_into-given {𝓁, _}
+w125f_timeout_budget_trace_encode_into = record {
+  w125f_tot_lp = λ now. (now.i ≤ length now.sample_ns.now) × (now.pos ≤ length now.out.old);
+  w125f_tot_lp-measure = λ now. length now.sample_ns - now.i;
+  w125f_tot_wr = λ now. (now.b ≤ 8) × (now.pos ≤ length now.out.old);
+  w125f_tot_wr-measure = λ now. 8 - now.b;
 }

@@ -96,6 +96,15 @@ from Rattle.multipart_contracts.specs use all_bchars, is_bchar_spec, is_valid_bo
 from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 
+from Rattle.multipart_contracts.crate.given use
+    w125f_multipart_boundary_delim_encode_into-given,
+    w125f_multipart_part_frame_encode_into-given,
+    w125f_form_urlencoded_encode_into-given,
+    w125f_form_urlencoded_decode_into-given,
+    w125f_content_disposition_quoted_escape_into-given,
+    w125f_multipart_secure_header_norm_into-given,
+    w125f_multipart_preamble_epilogue_scan_into-given
+
 abbrev pub validate_boundary_slice {𝓁} : validate_boundary_slice-given {𝓁, _}
 validate_boundary_slice = record {
   loop-i = λ now.
@@ -1088,4 +1097,54 @@ abbrev pub mp_f9_secure_multipart_encode_policy_part_fsm_loop {𝓁} : mp_f9_sec
 mp_f9_secure_multipart_encode_policy_part_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w125f_multipart_boundary_delim_encode_into {𝓁} : w125f_multipart_boundary_delim_encode_into-given {𝓁, _}
+w125f_multipart_boundary_delim_encode_into = record {
+  w125f_mpd_cp = λ now. (now.i ≤ length now.boundary.now) × (now.pos ≤ length now.out.old);
+  w125f_mpd_cp-measure = λ now. length now.boundary - now.i;
+}
+
+abbrev pub w125f_multipart_part_frame_encode_into {𝓁} : w125f_multipart_part_frame_encode_into-given {𝓁, _}
+w125f_multipart_part_frame_encode_into = record {
+  w125f_mpp_pfx = λ now. (now.pi ≤ 38) × (now.pos ≤ length now.out.old);
+  w125f_mpp_pfx-measure = λ now. 38 - now.pi;
+  w125f_mpp_nm = λ now. (now.ni ≤ length now.field_name.now) × (now.pos ≤ length now.out.old);
+  w125f_mpp_nm-measure = λ now. length now.field_name - now.ni;
+  w125f_mpp_bd = λ now. (now.bi ≤ length now.body.now) × (now.pos ≤ length now.out.old);
+  w125f_mpp_bd-measure = λ now. length now.body - now.bi;
+}
+
+abbrev pub w125f_form_urlencoded_encode_into {𝓁} : w125f_form_urlencoded_encode_into-given {𝓁, _}
+w125f_form_urlencoded_encode_into = record {
+  w125f_fenc_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w125f_fenc_lp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w125f_form_urlencoded_decode_into {𝓁} : w125f_form_urlencoded_decode_into-given {𝓁, _}
+w125f_form_urlencoded_decode_into = record {
+  w125f_fdec_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w125f_fdec_lp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w125f_content_disposition_quoted_escape_into {𝓁} : w125f_content_disposition_quoted_escape_into-given {𝓁, _}
+w125f_content_disposition_quoted_escape_into = record {
+  w125f_cdq_lp = λ now. (now.i ≤ length now.raw.now) × (now.pos ≤ length now.out.old);
+  w125f_cdq_lp-measure = λ now. length now.raw - now.i;
+}
+
+abbrev pub w125f_multipart_secure_header_norm_into {𝓁} : w125f_multipart_secure_header_norm_into-given {𝓁, _}
+w125f_multipart_secure_header_norm_into = record {
+  w125f_mpsh_lp = λ now. (now.i ≤ length now.name.now) × (now.pos ≤ length now.out.old);
+  w125f_mpsh_lp-measure = λ now. length now.name - now.i;
+}
+
+abbrev pub w125f_multipart_preamble_epilogue_scan_into {𝓁} : w125f_multipart_preamble_epilogue_scan_into-given {𝓁, _}
+w125f_multipart_preamble_epilogue_scan_into = record {
+  w125f_mppre_find = λ now. (now.i ≤ length now.wire.now) × (now.cap ≤ now.limit_bytes);
+  w125f_mppre_find-measure = λ now. length now.wire - now.i;
+  w125f_mppre_cmp = λ now. now.m ≤ length now.boundary.now;
+  w125f_mppre_cmp-measure = λ now. length now.boundary - now.m;
+  w125f_mppre_cp = λ now. (now.cur ≤ length now.wire.now) × (now.pos ≤ now.limit_bytes) × (now.pos ≤ length now.out.old);
+  w125f_mppre_cp-measure = λ now. length now.wire - now.cur;
 }

@@ -579,3 +579,28 @@ w12_uad_enc_spec written cap = leb written cap
 
 abbrev pub w12_avd_enc_spec : ℕ → ℕ → Bool
 w12_avd_enc_spec written cap = leb written cap
+
+-- Wave 125-F: Decompression budget, Content-Encoding stack, and stored-block unpack specs
+abbrev pub w125f_ae_neg_spec : ℕ → ℕ → Bool
+w125f_ae_neg_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_ce_plan_spec : ℕ → ℕ → Bool
+w125f_ce_plan_spec written cap = leb written cap
+
+abbrev pub w125f_bomb_copy_spec : ℕ → ℕ → Bool
+w125f_bomb_copy_spec written cap = leb written cap
+
+abbrev pub w125f_zskip_strip_spec : ℕ → ℕ → Bool
+w125f_zskip_strip_spec written cap = leb written cap
+
+abbrev pub w125f_br_ring_cp_spec : ℕ → ℕ → Bool
+w125f_br_ring_cp_spec written cap = leb written cap
+
+abbrev pub w125f_def_unpack_spec : ℕ → ℕ → Bool
+w125f_def_unpack_spec written cap = leb written cap
+
+abbrev pub w125f_dcz_strip_spec : ℕ → ℕ → Bool
+w125f_dcz_strip_spec written cap = leb written cap
+
+abbrev pub w125f_tc_hdr_spec : ℕ → ℕ → Bool
+w125f_tc_hdr_spec written cap = leb 1 written && leb written cap

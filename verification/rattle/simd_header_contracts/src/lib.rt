@@ -5582,3 +5582,177 @@ pub mod w12_mut_slice_kernels {
         (stopped_early << 32) | ((w as u64) & 4294967295)
     }
 }
+
+/// Wave 125-F: SWAR/SIMD-stride CRLF scanning, 8-byte unrolled lowercase, tchar bitmask
+/// classification, and VCHAR/OWS filtering `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models 8-byte chunked CRLF/CTL scanner writing matching byte positions (4B LE) into
+    /// `&mut [u8]` (`marbhttp-header/src/scalar.rs::FUSED_CRLF_SHIFT`).
+    #[total]
+    pub fn w125f_swar_crlf_mask_scan_into(buf: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_swar_crlf_spec w (length out.old) ≡ true }
+    {
+        let n = buf.len();
+        let cap = out.len();
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_scrlf_blk: while n - i >= 8 {
+            let mut lane: usize = 0;
+            'w125f_scrlf_ln: while lane < 8 {
+                let b = buf[i + lane];
+                if b == b'\r' || b == b'\n' {
+                    let idx32 = (i + lane) as u32;
+                    if cap - pos < 4 {
+                        return None;
+                    }
+                    out[pos] = (idx32 & 0xFF) as u8;
+                    out[pos + 1] = ((idx32 >> 8) & 0xFF) as u8;
+                    out[pos + 2] = ((idx32 >> 16) & 0xFF) as u8;
+                    out[pos + 3] = ((idx32 >> 24) & 0xFF) as u8;
+                    if cap - pos < 4 {
+                        return None;
+                    }
+                    pos += 4;
+                }
+                lane += 1;
+            }
+            if n - i < 8 {
+                return None;
+            }
+            i += 8;
+        }
+        'w125f_scrlf_tl: while i < n {
+            let b = buf[i];
+            if b == b'\r' || b == b'\n' {
+                let idx32 = i as u32;
+                if cap - pos < 4 {
+                    return None;
+                }
+                out[pos] = (idx32 & 0xFF) as u8;
+                out[pos + 1] = ((idx32 >> 8) & 0xFF) as u8;
+                out[pos + 2] = ((idx32 >> 16) & 0xFF) as u8;
+                out[pos + 3] = ((idx32 >> 24) & 0xFF) as u8;
+                if cap - pos < 4 {
+                    return None;
+                }
+                pos += 4;
+            }
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models 8-byte unrolled ASCII lowercase transform into `&mut [u8]`
+    /// (`marbhttp-header/src/scalar.rs::FUSED_ERR_BIT`).
+    #[total]
+    pub fn w125f_swar_ascii_lower_blocks_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_swar_lwr_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        if n > cap {
+            return None;
+        }
+        let mut i: usize = 0;
+        'w125f_slwr_blk: while n - i >= 8 {
+            let mut k: usize = 0;
+            'w125f_slwr_ln: while k < 8 {
+                let b = src[i + k];
+                out[i + k] = if b >= b'A' && b <= b'Z' { b | 0x20 } else { b };
+                k += 1;
+            }
+            if n - i < 8 {
+                return None;
+            }
+            i += 8;
+        }
+        'w125f_slwr_tl: while i < n {
+            let b = src[i];
+            out[i] = if b >= b'A' && b <= b'Z' { b | 0x20 } else { b };
+            i += 1;
+        }
+        Some(n)
+    }
+
+    /// Models 8-byte-per-bit tchar validity bitmask classifier into `&mut [u8]`
+    /// (`marbhttp-header/src/scalar.rs::FUSED_END_MASK`).
+    #[total]
+    pub fn w125f_swar_tchar_classify_mask_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_swar_tchr_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_stch_lp: while i < n {
+            let mut mask: u8 = 0;
+            let mut bit: usize = 0;
+            'w125f_stch_b: while bit < 8 && i < n {
+                let b = src[i];
+                let ok = (b >= b'A' && b <= b'Z')
+                    || (b >= b'a' && b <= b'z')
+                    || (b >= b'0' && b <= b'9')
+                    || b == b'-'
+                    || b == b'_'
+                    || b == b'.';
+                if ok {
+                    mask |= 1u8 << (bit as u32);
+                }
+                bit += 1;
+                if i < n {
+                    i += 1;
+                }
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = mask;
+            pos += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models 4-byte-stride VCHAR/OWS copier rejecting CTL bytes into `&mut [u8]`
+    /// (`marbhttp-header/src/scalar.rs::FUSED_SEC_MASK_BIT`).
+    #[total]
+    pub fn w125f_swar_vchar_ows_filter_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_swar_vchr_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        if n > cap {
+            return None;
+        }
+        let mut i: usize = 0;
+        'w125f_svch_blk: while n - i >= 4 {
+            let b0 = src[i];
+            let b1 = src[i + 1];
+            let b2 = src[i + 2];
+            let b3 = src[i + 3];
+            let ok0 = (b0 >= 0x20 && b0 <= 0x7E) || b0 == b'\t';
+            let ok1 = (b1 >= 0x20 && b1 <= 0x7E) || b1 == b'\t';
+            let ok2 = (b2 >= 0x20 && b2 <= 0x7E) || b2 == b'\t';
+            let ok3 = (b3 >= 0x20 && b3 <= 0x7E) || b3 == b'\t';
+            if !ok0 || !ok1 || !ok2 || !ok3 || n - i < 4 {
+                return None;
+            }
+            out[i] = b0;
+            out[i + 1] = b1;
+            out[i + 2] = b2;
+            out[i + 3] = b3;
+            if n - i < 4 {
+                return None;
+            }
+            i += 4;
+        }
+        'w125f_svch_tl: while i < n {
+            let b = src[i];
+            if !((b >= 0x20 && b <= 0x7E) || b == b'\t') {
+                return None;
+            }
+            out[i] = b;
+            i += 1;
+        }
+        Some(n)
+    }
+}

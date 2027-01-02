@@ -386,3 +386,16 @@ w12f_w92_wt_varint_encode_minimal_into_slice_spec a0 a1 out = leb out 1844674407
 
 abbrev pub w12f_w92_h2_h3_read_buf_credit_reclaim_exec_spec : ℕ → ℕ → ℕ → Bool
 w12f_w92_h2_h3_read_buf_credit_reclaim_exec_spec a0 a1 out = leb out 18446744073709551615
+
+-- Wave 125-F: H2 preface, 16-bucket priority scheduler, ALPN wire list, and flow-control splitter specs
+abbrev pub w125f_h2_pref_spec : ℕ → ℕ → Bool
+w125f_h2_pref_spec written cap = leb 45 written && leb written cap
+
+abbrev pub w125f_prio_sched_spec : ℕ → ℕ → Bool
+w125f_prio_sched_spec written cap = leb written cap
+
+abbrev pub w125f_alpn_enc_spec : ℕ → ℕ → Bool
+w125f_alpn_enc_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w125f_h2_fsplit_spec : ℕ → ℕ → Bool
+w125f_h2_fsplit_spec written cap = leb written cap

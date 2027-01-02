@@ -4557,3 +4557,199 @@ pub mod w12_mut_slice_kernels {
         (bad << 40) | (((hops as u64) & 65535) << 20) | ((w as u64) & 1048575)
     }
 }
+
+/// Wave 125-F: RFC 9112 anti-smuggling filters (CL/TE conflict, obs-fold, bare CR/LF, OWS trim,
+/// and Transfer-Encoding token list) `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9112 §6.3 CL/TE anti-smuggling policy filter rejecting TE+CL conflict and
+    /// duplicate mismatched CLs while emitting canonical framing flags into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/http1_encode.rs::validate_one_header`).
+    #[total]
+    pub fn w125f_cl_te_canonical_filter_into(
+        header_kinds: &[u8],
+        cl_values: &[u64],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_cl_te_spec w (length out.old) ≡ true }
+    {
+        let n = header_kinds.len();
+        let cap = out.len();
+        if n != cl_values.len() || cap < 9 {
+            return None;
+        }
+        let mut saw_te = false;
+        let mut saw_cl = false;
+        let mut first_cl: u64 = 0;
+        let mut i: usize = 0;
+        'w125f_clte_lp: while i < n {
+            let kind = header_kinds[i];
+            if kind == 1 {
+                saw_te = true;
+            } else if kind == 2 {
+                let v = cl_values[i];
+                if saw_cl && v != first_cl {
+                    return None;
+                }
+                first_cl = v;
+                saw_cl = true;
+            }
+            if saw_te && saw_cl {
+                return None;
+            }
+            i += 1;
+        }
+        out[0] = if saw_te { 1 } else if saw_cl { 2 } else { 0 };
+        out[1] = (first_cl & 0xFF) as u8;
+        out[2] = ((first_cl >> 8) & 0xFF) as u8;
+        out[3] = ((first_cl >> 16) & 0xFF) as u8;
+        out[4] = ((first_cl >> 24) & 0xFF) as u8;
+        out[5] = ((first_cl >> 32) & 0xFF) as u8;
+        out[6] = ((first_cl >> 40) & 0xFF) as u8;
+        out[7] = ((first_cl >> 48) & 0xFF) as u8;
+        out[8] = ((first_cl >> 56) & 0xFF) as u8;
+        Some(9)
+    }
+
+    /// Models RFC 9112 §5.2 obs-fold (`\r\n ` / `\r\n\t`) detector and clean field-value copier
+    /// into `&mut [u8]` (`marbhttp-header/src/lazy.rs::has_folded_line`).
+    #[total]
+    pub fn w125f_obs_fold_reject_copy_into(field_block: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_obs_fold_spec w (length out.old) ≡ true }
+    {
+        let n = field_block.len();
+        let cap = out.len();
+        if n > cap {
+            return None;
+        }
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_obsf_lp: while i < n {
+            let b = field_block[i];
+            if b == b'\r' && n - i >= 3 && field_block[i + 1] == b'\n' {
+                let next = field_block[i + 2];
+                if next == b' ' || next == b'\t' {
+                    return None;
+                }
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models strict CRLF line scanner rejecting bare `\r` or bare `\n` while copying verified
+    /// header block bytes into `&mut [u8]` (`marbhttp-header/src/scalar.rs::MAX_TOTAL`).
+    #[total]
+    pub fn w125f_bare_lf_cr_reject_scan_into(
+        raw: &[u8],
+        limit_bytes: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_bare_crlf_spec w (length out.old) ≡ true }
+    {
+        let n = raw.len();
+        let cap = if out.len() < limit_bytes { out.len() } else { limit_bytes };
+        if n > cap {
+            return None;
+        }
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_bcrlf_lp: while i < n {
+            let b = raw[i];
+            if b == b'\n' {
+                return None;
+            }
+            if b == b'\r' {
+                if n - i < 2 || raw[i + 1] != b'\n' || cap - pos < 2 {
+                    return None;
+                }
+                out[pos] = b'\r';
+                out[pos + 1] = b'\n';
+                pos += 2;
+                i += 2;
+            } else {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                i += 1;
+            }
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9110 §5.5 leading/trailing OWS (`SP`/`HTAB`) trimmer rejecting CTL bytes
+    /// into `&mut [u8]` (`marbhttp-header/src/lazy.rs::get_header_checked`).
+    #[total]
+    pub fn w125f_header_ows_trim_copy_into(raw_val: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_ows_trim_spec w (length out.old) ≡ true }
+    {
+        let n = raw_val.len();
+        let cap = out.len();
+        let mut start: usize = 0;
+        'w125f_ows_l: while start < n && (raw_val[start] == b' ' || raw_val[start] == b'\t') {
+            start += 1;
+        }
+        let mut end: usize = n;
+        'w125f_ows_r: while end > start && (raw_val[end - 1] == b' ' || raw_val[end - 1] == b'\t') {
+            end -= 1;
+        }
+        let trimmed = end - start;
+        if trimmed > cap {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = start;
+        'w125f_ows_cp: while i < end {
+            let b = raw_val[i];
+            if (b < 0x20 && b != b'\t') || b == 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9112 §6.1 `Transfer-Encoding` token list validator enforcing `chunked` appears
+    /// at most once and only last, emitting normalized token codes into `&mut [u8]`
+    /// (`marbhttp-body/src/codec.rs::IDENTITY_BIT`).
+    #[total]
+    pub fn w125f_te_token_list_validate_into(
+        tokens: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_te_list_spec w (length out.old) ≡ true }
+    {
+        let n = tokens.len();
+        let cap = out.len();
+        if n == 0 || n > 8 || n > cap {
+            return None;
+        }
+        let mut saw_chunked = false;
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w125f_te_lp: while i < n {
+            let code = tokens[i];
+            if saw_chunked || code == 0 || code > 4 {
+                return None;
+            }
+            if code == 1 {
+                saw_chunked = true;
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = code;
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+}

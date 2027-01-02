@@ -5294,3 +5294,217 @@ pub mod w12_mut_slice_kernels {
         ((w as u64) << 36) | (check & 4294967295)
     }
 }
+
+/// Wave 125-F: H2 client preface, RFC 9218 16-bucket priority scheduler, RFC 7301 ALPN wire
+/// list, and H2 outbound flow-control splitter `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9113 §3.5 24-byte client connection preface + initial SETTINGS frame
+    /// encoder into `&mut [u8]` (`marbhttp-h2/src/conn/outbound.rs::write_client_preface`).
+    #[total]
+    pub fn w125f_h2_client_preface_and_settings_into(
+        max_conc_streams: u32,
+        init_window: u32,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h2_pref_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if init_window > 0x7FFF_FFFF || cap < 45 {
+            return None;
+        }
+        let pref = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w125f_h2pf_cp: while i < 24 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = pref[i];
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < 21 {
+            return None;
+        }
+        // 9B SETTINGS header (payload len = 12) + MAX_CONCURRENT_STREAMS (0x03) + INITIAL_WINDOW_SIZE (0x04)
+        out[pos] = 0;
+        out[pos + 1] = 0;
+        out[pos + 2] = 12;
+        out[pos + 3] = 0x04;
+        out[pos + 4] = 0x00;
+        out[pos + 5] = 0;
+        out[pos + 6] = 0;
+        out[pos + 7] = 0;
+        out[pos + 8] = 0;
+        out[pos + 9] = 0;
+        out[pos + 10] = 0x03;
+        out[pos + 11] = ((max_conc_streams >> 24) & 0xFF) as u8;
+        out[pos + 12] = ((max_conc_streams >> 16) & 0xFF) as u8;
+        out[pos + 13] = ((max_conc_streams >> 8) & 0xFF) as u8;
+        out[pos + 14] = (max_conc_streams & 0xFF) as u8;
+        out[pos + 15] = 0;
+        out[pos + 16] = 0x04;
+        out[pos + 17] = ((init_window >> 24) & 0xFF) as u8;
+        out[pos + 18] = ((init_window >> 16) & 0xFF) as u8;
+        out[pos + 19] = ((init_window >> 8) & 0xFF) as u8;
+        out[pos + 20] = (init_window & 0xFF) as u8;
+        pos += 21;
+        Some(pos)
+    }
+
+    /// Models RFC 9218 16-bucket priority scheduler emitting ordered 4-byte BE stream IDs
+    /// into `&mut [u8]` (`marbhttp-h2/src/sched.rs::PrioBuckets16`,
+    /// `marbhttp-h2/src/sched.rs::DEFAULT_PRIO_BUCKET`).
+    #[total]
+    pub fn w125f_h2_prio_bucket_schedule_into(
+        stream_ids: &[u32],
+        buckets: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_prio_sched_spec w (length out.old) ≡ true }
+    {
+        let n = stream_ids.len();
+        let cap = out.len();
+        if n != buckets.len() {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut bkt: u8 = 0;
+        'w125f_psch_b: while bkt < 16 {
+            let mut i: usize = 0;
+            'w125f_psch_i: while i < n {
+                if buckets[i] == bkt {
+                    let sid = stream_ids[i];
+                    if cap - pos < 4 {
+                        return None;
+                    }
+                    out[pos] = ((sid >> 24) & 0x7F) as u8;
+                    out[pos + 1] = ((sid >> 16) & 0xFF) as u8;
+                    out[pos + 2] = ((sid >> 8) & 0xFF) as u8;
+                    out[pos + 3] = (sid & 0xFF) as u8;
+                    if cap - pos < 4 {
+                        return None;
+                    }
+                    pos += 4;
+                }
+                i += 1;
+            }
+            bkt += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 7301 ALPN length-prefixed protocol list (`h3`, `h2`, `http/1.1`) encoder
+    /// into `&mut [u8]` (`marbhttp-h3/src/quic.rs::ALPN_H3`).
+    #[total]
+    pub fn w125f_h2_h3_alpn_wire_encode_into(
+        enable_h3: bool,
+        enable_h2: bool,
+        enable_h1: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_alpn_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if !enable_h3 && !enable_h2 && !enable_h1 {
+            return None;
+        }
+        if cap < 3 {
+            return None;
+        }
+        let mut pos: usize = 0;
+        if enable_h3 {
+            if cap - pos < 3 {
+                return None;
+            }
+            out[pos] = 2;
+            out[pos + 1] = b'h';
+            out[pos + 2] = b'3';
+            pos += 3;
+        }
+        if enable_h2 {
+            if cap - pos < 3 {
+                return None;
+            }
+            out[pos] = 2;
+            out[pos + 1] = b'h';
+            out[pos + 2] = b'2';
+            pos += 3;
+        }
+        if enable_h1 {
+            let h1 = b"http/1.1";
+            if cap - pos < 9 {
+                return None;
+            }
+            out[pos] = 8;
+            pos += 1;
+            let mut k: usize = 0;
+            'w125f_alpn_h1: while k < 8 {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = h1[k];
+                pos += 1;
+                k += 1;
+            }
+        }
+        Some(pos)
+    }
+
+    /// Models H2 outbound flow-control splitter slicing payload across `conn_win`, `stream_win`,
+    /// and `max_frame_size` into framed DATA chunks in `&mut [u8]`
+    /// (`marbhttp-h2/src/conn/outbound.rs::OutboundPrecond`).
+    #[total]
+    pub fn w125f_h2_outbound_flow_split_into(
+        stream_id: u32,
+        payload: &[u8],
+        conn_win: usize,
+        stream_win: usize,
+        max_frame_size: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h2_fsplit_spec w (length out.old) ≡ true }
+    {
+        let n = payload.len();
+        let cap = out.len();
+        if stream_id == 0 || (stream_id & 0x8000_0000) != 0 || max_frame_size < 16_384 {
+            return None;
+        }
+        let budget = if conn_win < stream_win { conn_win } else { stream_win };
+        let limit = if n < budget { n } else { budget };
+        let mut ip: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_h2fs_lp: while ip < limit {
+            let rem = limit - ip;
+            let flen = if rem > max_frame_size { max_frame_size } else { rem };
+            if cap - pos < 9 || flen > cap - pos - 9 {
+                return None;
+            }
+            let is_end = ip + flen == n;
+            out[pos] = ((flen >> 16) & 0xFF) as u8;
+            out[pos + 1] = ((flen >> 8) & 0xFF) as u8;
+            out[pos + 2] = (flen & 0xFF) as u8;
+            out[pos + 3] = 0x00;
+            out[pos + 4] = if is_end { 0x01 } else { 0x00 };
+            out[pos + 5] = ((stream_id >> 24) & 0x7F) as u8;
+            out[pos + 6] = ((stream_id >> 16) & 0xFF) as u8;
+            out[pos + 7] = ((stream_id >> 8) & 0xFF) as u8;
+            out[pos + 8] = (stream_id & 0xFF) as u8;
+            if cap - pos < 9 {
+                return None;
+            }
+            pos += 9;
+            let mut k: usize = 0;
+            'w125f_h2fs_cp: while k < flen {
+                if pos >= cap || ip >= limit {
+                    return None;
+                }
+                out[pos] = payload[ip];
+                pos += 1;
+                ip += 1;
+                k += 1;
+            }
+        }
+        Some(pos)
+    }
+}

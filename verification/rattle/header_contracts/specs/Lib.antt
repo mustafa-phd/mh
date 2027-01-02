@@ -374,3 +374,16 @@ w12e_hdr_comma_join_dedup_tokens_into_slice_spec a0 a1 out = leb out 18446744073
 
 abbrev pub w12e_hdr_header_block_total_budget_audit_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
 w12e_hdr_header_block_total_budget_audit_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+-- Wave 125-F: Header name normalization, LazyHead span pack, comma fold, batch offset index specs
+abbrev pub w125f_hdr_lwr_spec : ℕ → ℕ → Bool
+w125f_hdr_lwr_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w125f_span_pack_spec : ℕ → ℕ → Bool
+w125f_span_pack_spec written cap = leb written cap
+
+abbrev pub w125f_val_fold_spec : ℕ → ℕ → Bool
+w125f_val_fold_spec written cap = leb written cap
+
+abbrev pub w125f_batch_off_spec : ℕ → ℕ → Bool
+w125f_batch_off_spec written cap = leb written cap

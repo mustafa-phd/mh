@@ -5149,3 +5149,178 @@ pub mod w12_mut_slice_kernels {
         ((tokens & 65535) << 32) | ((w as u64) & 4294967295)
     }
 }
+
+/// Wave 125-F: RFC 9110 header-name normalization, LazyHead span packing, value folding,
+/// and batch head boundary indexing `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9110 §5.1 tchar validator + ASCII lowercase normalizer into `&mut [u8]`
+    /// (`marbhttp-header/src/scalar.rs::pack_fused`).
+    #[total]
+    pub fn w125f_header_name_lower_copy_into(name: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_hdr_lwr_spec w (length out.old) ≡ true }
+    {
+        let n = name.len();
+        let cap = out.len();
+        if n == 0 || n > cap {
+            return None;
+        }
+        let mut i: usize = 0;
+        'w125f_hnl_lp: while i < n {
+            let b = name[i];
+            let ok = (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'!'
+                || b == b'#'
+                || b == b'$'
+                || b == b'%'
+                || b == b'&'
+                || b == b'\''
+                || b == b'*'
+                || b == b'+'
+                || b == b'-'
+                || b == b'.'
+                || b == b'^'
+                || b == b'_'
+                || b == b'`'
+                || b == b'|'
+                || b == b'~';
+            if !ok {
+                return None;
+            }
+            out[i] = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+            i += 1;
+        }
+        Some(n)
+    }
+
+    /// Models `LazyHead` 8-byte `(name_off, name_len, val_off, val_len)` span table packer
+    /// into `&mut [u8]` (`marbhttp-header/src/lazy.rs::LazyHead`).
+    #[total]
+    pub fn w125f_lazy_head_span_table_pack_into(
+        name_offs: &[u16],
+        name_lens: &[u16],
+        val_offs: &[u16],
+        val_lens: &[u16],
+        buf_len: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_span_pack_spec w (length out.old) ≡ true }
+    {
+        let n = name_offs.len();
+        let cap = out.len();
+        if n != name_lens.len() || n != val_offs.len() || n != val_lens.len() {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w125f_spt_lp: while i < n {
+            let no = name_offs[i] as usize;
+            let nl = name_lens[i] as usize;
+            let vo = val_offs[i] as usize;
+            let vl = val_lens[i] as usize;
+            if nl == 0 || no > buf_len || nl > buf_len - no || vo > buf_len || vl > buf_len - vo {
+                return None;
+            }
+            if cap - pos < 8 {
+                return None;
+            }
+            out[pos] = (no & 0xFF) as u8;
+            out[pos + 1] = ((no >> 8) & 0xFF) as u8;
+            out[pos + 2] = (nl & 0xFF) as u8;
+            out[pos + 3] = ((nl >> 8) & 0xFF) as u8;
+            out[pos + 4] = (vo & 0xFF) as u8;
+            out[pos + 5] = ((vo >> 8) & 0xFF) as u8;
+            out[pos + 6] = (vl & 0xFF) as u8;
+            out[pos + 7] = ((vl >> 8) & 0xFF) as u8;
+            if cap - pos < 8 {
+                return None;
+            }
+            pos += 8;
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9110 §5.3 multi-value `, ` comma-folder into `&mut [u8]`
+    /// (`marbhttp-header/src/lazy.rs::fold`).
+    #[total]
+    pub fn w125f_header_value_fold_comma_into(
+        vals_concat: &[u8],
+        val_lens: &[u16],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_val_fold_spec w (length out.old) ≡ true }
+    {
+        let total = vals_concat.len();
+        let cnt = val_lens.len();
+        let cap = out.len();
+        let mut src_pos: usize = 0;
+        let mut pos: usize = 0;
+        let mut idx: usize = 0;
+        'w125f_vf_lp: while idx < cnt {
+            let vlen = val_lens[idx] as usize;
+            if vlen > total - src_pos {
+                return None;
+            }
+            if idx > 0 {
+                if cap - pos < 2 {
+                    return None;
+                }
+                out[pos] = b',';
+                out[pos + 1] = b' ';
+                pos += 2;
+            }
+            let mut k: usize = 0;
+            'w125f_vf_cp: while k < vlen {
+                if pos >= cap || src_pos >= total {
+                    return None;
+                }
+                out[pos] = vals_concat[src_pos];
+                pos += 1;
+                src_pos += 1;
+                k += 1;
+            }
+            idx += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models batch HTTP head `\r\n\r\n` boundary scanner writing 4-byte LE end offsets into
+    /// `&mut [u8]` (`marbhttp-header/src/lazy.rs::parse_heads_batch_with_offsets`).
+    #[total]
+    pub fn w125f_header_batch_offset_index_into(
+        wire: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_batch_off_spec w (length out.old) ≡ true }
+    {
+        let n = wire.len();
+        let cap = out.len();
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_bof_lp: while n - i >= 4 {
+            if wire[i] == b'\r' && wire[i + 1] == b'\n' && wire[i + 2] == b'\r' && wire[i + 3] == b'\n' {
+                let end_off = (i + 4) as u32;
+                if cap - pos < 4 || n - i < 4 {
+                    return None;
+                }
+                out[pos] = (end_off & 0xFF) as u8;
+                out[pos + 1] = ((end_off >> 8) & 0xFF) as u8;
+                out[pos + 2] = ((end_off >> 16) & 0xFF) as u8;
+                out[pos + 3] = ((end_off >> 24) & 0xFF) as u8;
+                if cap - pos < 4 || n - i < 4 {
+                    return None;
+                }
+                pos += 4;
+                i += 4;
+            } else {
+                if i >= n {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        Some(pos)
+    }
+}

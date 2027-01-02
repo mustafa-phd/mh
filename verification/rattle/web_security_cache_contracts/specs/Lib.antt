@@ -442,3 +442,19 @@ w12e_wsc_pool_idle_global_evict_batch_exec_spec a0 a1 a2 out = leb out 184467440
 
 abbrev pub w12e_wsc_cache_key_canonical_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
 w12e_wsc_cache_key_canonical_encode_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+-- Wave 125-F: Cache-Control, Proxy-Status, Priority SFV, Vary, and Revalidation specs
+abbrev pub w125f_cc_enc_spec : ℕ → ℕ → Bool
+w125f_cc_enc_spec written cap = leb 8 written && leb written cap
+
+abbrev pub w125f_ps_enc_spec : ℕ → ℕ → Bool
+w125f_ps_enc_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w125f_prio_sfv_spec : ℕ → ℕ → Bool
+w125f_prio_sfv_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w125f_vary_norm_spec : ℕ → ℕ → Bool
+w125f_vary_norm_spec written cap = leb written cap
+
+abbrev pub w125f_reval_spec : ℕ → ℕ → Bool
+w125f_reval_spec written cap = leb 19 written && leb written cap

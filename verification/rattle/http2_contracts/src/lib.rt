@@ -10889,3 +10889,351 @@ pub mod w12_mut_slice_kernels {
         (1u64 << 32) | (13u64 << 16) | (csum & 65535)
     }
 }
+
+/// Wave 125-F: RFC 9113 HTTP/2 frame encoders (header, SETTINGS, WINDOW_UPDATE, GOAWAY,
+/// RST_STREAM/PING, padded DATA) and RFC 9218 PRIORITY_UPDATE `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9113 §4.1 9-byte HTTP/2 frame header encoder into `&mut [u8]`
+    /// (`marbhttp-h2/src/frame.rs::FrameHeader`, `marbhttp-h2/src/frame.rs::STREAM_ID_MASK`).
+    #[total]
+    pub fn w125f_h2_frame_header_encode_into(
+        payload_len: u32,
+        frame_type: u8,
+        flags: u8,
+        stream_id: u32,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h2_fhdr_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if payload_len > 16_777_215 || (stream_id & 0x8000_0000) != 0 || cap < 9 {
+            return None;
+        }
+        out[0] = ((payload_len >> 16) & 0xFF) as u8;
+        out[1] = ((payload_len >> 8) & 0xFF) as u8;
+        out[2] = (payload_len & 0xFF) as u8;
+        out[3] = frame_type;
+        out[4] = flags;
+        out[5] = ((stream_id >> 24) & 0x7F) as u8;
+        out[6] = ((stream_id >> 16) & 0xFF) as u8;
+        out[7] = ((stream_id >> 8) & 0xFF) as u8;
+        out[8] = (stream_id & 0xFF) as u8;
+        Some(9)
+    }
+
+    /// Models RFC 9113 §6.5 HTTP/2 SETTINGS frame encoder validating `MAX_FRAME_SIZE` (16384..=16777215)
+    /// and `INITIAL_WINDOW_SIZE` (<= 0x7FFF_FFFF) into `&mut [u8]`
+    /// (`marbhttp-h2/src/conn/settings.rs::apply_setting`).
+    #[total]
+    pub fn w125f_h2_settings_frame_encode_into(
+        ids: &[u16],
+        vals: &[u32],
+        is_ack: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h2_set_spec w (length out.old) ≡ true }
+    {
+        let n = ids.len();
+        let cap = out.len();
+        if n != vals.len() || cap < 9 {
+            return None;
+        }
+        if is_ack {
+            if n != 0 {
+                return None;
+            }
+            out[0] = 0;
+            out[1] = 0;
+            out[2] = 0;
+            out[3] = 0x04;
+            out[4] = 0x01;
+            out[5] = 0;
+            out[6] = 0;
+            out[7] = 0;
+            out[8] = 0;
+            return Some(9);
+        }
+        if n > 256 || n * 6 > cap - 9 {
+            return None;
+        }
+        let plen = (n * 6) as u32;
+        out[0] = ((plen >> 16) & 0xFF) as u8;
+        out[1] = ((plen >> 8) & 0xFF) as u8;
+        out[2] = (plen & 0xFF) as u8;
+        out[3] = 0x04;
+        out[4] = 0x00;
+        out[5] = 0;
+        out[6] = 0;
+        out[7] = 0;
+        out[8] = 0;
+        let mut pos: usize = 9;
+        let mut i: usize = 0;
+        'w125f_h2s_lp: while i < n {
+            let id = ids[i];
+            let val = vals[i];
+            if id == 0x02 && val > 1 {
+                return None;
+            }
+            if id == 0x04 && val > 0x7FFF_FFFF {
+                return None;
+            }
+            if id == 0x05 && (val < 16_384 || val > 16_777_215) {
+                return None;
+            }
+            if cap - pos < 6 {
+                return None;
+            }
+            out[pos] = ((id >> 8) & 0xFF) as u8;
+            out[pos + 1] = (id & 0xFF) as u8;
+            out[pos + 2] = ((val >> 24) & 0xFF) as u8;
+            out[pos + 3] = ((val >> 16) & 0xFF) as u8;
+            out[pos + 4] = ((val >> 8) & 0xFF) as u8;
+            out[pos + 5] = (val & 0xFF) as u8;
+            if cap - pos < 6 {
+                return None;
+            }
+            pos += 6;
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9113 §6.9 HTTP/2 WINDOW_UPDATE 13-byte frame encoder rejecting
+    /// `increment == 0` or `increment > 0x7FFF_FFFF` into `&mut [u8]`
+    /// (`marbhttp-h2/src/frame.rs::FrameType`).
+    #[total]
+    pub fn w125f_h2_window_update_encode_into(
+        stream_id: u32,
+        increment: u32,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h2_wu_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if increment == 0 || (increment & 0x8000_0000) != 0 || (stream_id & 0x8000_0000) != 0 || cap < 13 {
+            return None;
+        }
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 4;
+        out[3] = 0x08;
+        out[4] = 0;
+        out[5] = ((stream_id >> 24) & 0x7F) as u8;
+        out[6] = ((stream_id >> 16) & 0xFF) as u8;
+        out[7] = ((stream_id >> 8) & 0xFF) as u8;
+        out[8] = (stream_id & 0xFF) as u8;
+        out[9] = ((increment >> 24) & 0x7F) as u8;
+        out[10] = ((increment >> 16) & 0xFF) as u8;
+        out[11] = ((increment >> 8) & 0xFF) as u8;
+        out[12] = (increment & 0xFF) as u8;
+        Some(13)
+    }
+
+    /// Models RFC 9113 §6.8 HTTP/2 GOAWAY frame encoder (stream 0, 31-bit last_stream_id,
+    /// 32-bit error_code, optional debug data) into `&mut [u8]`
+    /// (`marbhttp-h2/src/frame.rs::FrameFlags`).
+    #[total]
+    pub fn w125f_h2_goaway_frame_encode_into(
+        last_stream_id: u32,
+        error_code: u32,
+        debug_data: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h2_ga_spec w (length out.old) ≡ true }
+    {
+        let dlen = debug_data.len();
+        let cap = out.len();
+        if (last_stream_id & 0x8000_0000) != 0 || dlen > 16_376 || cap < 17 || dlen > cap - 17 {
+            return None;
+        }
+        let plen = (8 + dlen) as u32;
+        out[0] = ((plen >> 16) & 0xFF) as u8;
+        out[1] = ((plen >> 8) & 0xFF) as u8;
+        out[2] = (plen & 0xFF) as u8;
+        out[3] = 0x07;
+        out[4] = 0x00;
+        out[5] = 0;
+        out[6] = 0;
+        out[7] = 0;
+        out[8] = 0;
+        out[9] = ((last_stream_id >> 24) & 0x7F) as u8;
+        out[10] = ((last_stream_id >> 16) & 0xFF) as u8;
+        out[11] = ((last_stream_id >> 8) & 0xFF) as u8;
+        out[12] = (last_stream_id & 0xFF) as u8;
+        out[13] = ((error_code >> 24) & 0xFF) as u8;
+        out[14] = ((error_code >> 16) & 0xFF) as u8;
+        out[15] = ((error_code >> 8) & 0xFF) as u8;
+        out[16] = (error_code & 0xFF) as u8;
+        let mut pos: usize = 17;
+        let mut i: usize = 0;
+        'w125f_h2ga_cp: while i < dlen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = debug_data[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9113 §6.4 RST_STREAM (13B) & §6.7 PING (17B) frame encoder into `&mut [u8]`
+    /// (`marbhttp-h2/src/conn/inbound.rs::feed_frame`).
+    #[total]
+    pub fn w125f_h2_rst_stream_and_ping_encode_into(
+        is_ping: bool,
+        ping_ack: bool,
+        stream_id: u32,
+        code_or_opaque: u64,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h2_rp_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if is_ping {
+            if stream_id != 0 || cap < 17 {
+                return None;
+            }
+            out[0] = 0;
+            out[1] = 0;
+            out[2] = 8;
+            out[3] = 0x06;
+            out[4] = if ping_ack { 0x01 } else { 0x00 };
+            out[5] = 0;
+            out[6] = 0;
+            out[7] = 0;
+            out[8] = 0;
+            let mut pos: usize = 9;
+            let mut b: usize = 0;
+            'w125f_h2p_op: while b < 8 {
+                if pos >= cap {
+                    return None;
+                }
+                let sh = (7 - b) * 8;
+                out[pos] = ((code_or_opaque >> sh) & 0xFF) as u8;
+                pos += 1;
+                b += 1;
+            }
+            Some(pos)
+        } else {
+            if stream_id == 0 || (stream_id & 0x8000_0000) != 0 || cap < 13 {
+                return None;
+            }
+            let ec = (code_or_opaque & 0xFFFF_FFFF) as u32;
+            out[0] = 0;
+            out[1] = 0;
+            out[2] = 4;
+            out[3] = 0x03;
+            out[4] = 0x00;
+            out[5] = ((stream_id >> 24) & 0x7F) as u8;
+            out[6] = ((stream_id >> 16) & 0xFF) as u8;
+            out[7] = ((stream_id >> 8) & 0xFF) as u8;
+            out[8] = (stream_id & 0xFF) as u8;
+            out[9] = ((ec >> 24) & 0xFF) as u8;
+            out[10] = ((ec >> 16) & 0xFF) as u8;
+            out[11] = ((ec >> 8) & 0xFF) as u8;
+            out[12] = (ec & 0xFF) as u8;
+            Some(13)
+        }
+    }
+
+    /// Models RFC 9113 §6.1 HTTP/2 padded DATA frame encoder (pad_len + payload + zero pad)
+    /// into `&mut [u8]` (`marbhttp-h2/src/conn/outbound.rs::send_request`).
+    #[total]
+    pub fn w125f_h2_data_padded_frame_encode_into(
+        stream_id: u32,
+        end_stream: bool,
+        pad_len: u8,
+        payload: &[u8],
+        max_frame_size: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h2_dp_spec w (length out.old) ≡ true }
+    {
+        let plen = payload.len();
+        let pad = pad_len as usize;
+        let cap = out.len();
+        if stream_id == 0 || (stream_id & 0x8000_0000) != 0 || max_frame_size < 16_384 || max_frame_size > 16_777_215 {
+            return None;
+        }
+        let body_len = 1 + plen + pad;
+        if body_len > max_frame_size || cap < 9 || body_len > cap - 9 {
+            return None;
+        }
+        let flags: u8 = 0x08 | (if end_stream { 0x01 } else { 0x00 });
+        out[0] = ((body_len >> 16) & 0xFF) as u8;
+        out[1] = ((body_len >> 8) & 0xFF) as u8;
+        out[2] = (body_len & 0xFF) as u8;
+        out[3] = 0x00;
+        out[4] = flags;
+        out[5] = ((stream_id >> 24) & 0x7F) as u8;
+        out[6] = ((stream_id >> 16) & 0xFF) as u8;
+        out[7] = ((stream_id >> 8) & 0xFF) as u8;
+        out[8] = (stream_id & 0xFF) as u8;
+        out[9] = pad_len;
+        let mut pos: usize = 10;
+        let mut i: usize = 0;
+        'w125f_h2dp_cp: while i < plen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = payload[i];
+            pos += 1;
+            i += 1;
+        }
+        let mut p: usize = 0;
+        'w125f_h2dp_pd: while p < pad {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = 0x00;
+            pos += 1;
+            p += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9218 §7.1 HTTP/2 PRIORITY_UPDATE frame (`0x10`, stream 0, 31-bit prioritized
+    /// element ID + SFV Priority field value) into `&mut [u8]`
+    /// (`marbhttp-h2/src/sched.rs::prio_bucket_of`).
+    #[total]
+    pub fn w125f_h2_priority_update_frame_encode_into(
+        prioritized_stream_id: u32,
+        priority_sfv: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_h2_pu_spec w (length out.old) ≡ true }
+    {
+        let slen = priority_sfv.len();
+        let cap = out.len();
+        if prioritized_stream_id == 0 || (prioritized_stream_id & 0x8000_0000) != 0 || slen > 16_380 || cap < 13 || slen > cap - 13 {
+            return None;
+        }
+        let plen = 4 + slen;
+        out[0] = ((plen >> 16) & 0xFF) as u8;
+        out[1] = ((plen >> 8) & 0xFF) as u8;
+        out[2] = (plen & 0xFF) as u8;
+        out[3] = 0x10;
+        out[4] = 0x00;
+        out[5] = 0;
+        out[6] = 0;
+        out[7] = 0;
+        out[8] = 0;
+        out[9] = ((prioritized_stream_id >> 24) & 0x7F) as u8;
+        out[10] = ((prioritized_stream_id >> 16) & 0xFF) as u8;
+        out[11] = ((prioritized_stream_id >> 8) & 0xFF) as u8;
+        out[12] = (prioritized_stream_id & 0xFF) as u8;
+        let mut pos: usize = 13;
+        let mut i: usize = 0;
+        'w125f_h2pu_cp: while i < slen {
+            let b = priority_sfv[i];
+            if b < 0x20 || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+}

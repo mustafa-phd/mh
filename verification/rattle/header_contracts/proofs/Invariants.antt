@@ -85,6 +85,12 @@ from Rattle.header_contracts.crate.given use
     w12_hdr_sink_bounded_header_line_encode_into_slice-given,
     w12_hdr_known_forbidden_trailer_batch_exec-given
 
+from Rattle.header_contracts.crate.given use
+    w125f_header_name_lower_copy_into-given,
+    w125f_lazy_head_span_table_pack_into-given,
+    w125f_header_value_fold_comma_into-given,
+    w125f_header_batch_offset_index_into-given
+
 abbrev pub scan_path_end_scalar {𝓁} : scan_path_end_scalar-given {𝓁, _}
 scan_path_end_scalar = record {
   loop-i = λ now.
@@ -641,4 +647,30 @@ abbrev pub w12e_hdr_header_block_total_budget_audit_exec {𝓁} : w12e_hdr_heade
 w12e_hdr_header_block_total_budget_audit_exec = record {
   w12e_hdr_bgt_lp = λ now. (now.i ≤ now.cap) × (now.used ≤ now.max_bytes) × (now.count ≤ now.max_hdrs);
   w12e_hdr_bgt_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w125f_header_name_lower_copy_into {𝓁} : w125f_header_name_lower_copy_into-given {𝓁, _}
+w125f_header_name_lower_copy_into = record {
+  w125f_hnl_lp = λ now. now.i ≤ length now.name.now;
+  w125f_hnl_lp-measure = λ now. length now.name - now.i;
+}
+
+abbrev pub w125f_lazy_head_span_table_pack_into {𝓁} : w125f_lazy_head_span_table_pack_into-given {𝓁, _}
+w125f_lazy_head_span_table_pack_into = record {
+  w125f_spt_lp = λ now. (now.i ≤ length now.name_offs.now) × (now.pos ≤ length now.out.old);
+  w125f_spt_lp-measure = λ now. length now.name_offs - now.i;
+}
+
+abbrev pub w125f_header_value_fold_comma_into {𝓁} : w125f_header_value_fold_comma_into-given {𝓁, _}
+w125f_header_value_fold_comma_into = record {
+  w125f_vf_lp = λ now. (now.idx ≤ length now.val_lens.now) × (now.pos ≤ length now.out.old);
+  w125f_vf_lp-measure = λ now. length now.val_lens - now.idx;
+  w125f_vf_cp = λ now. (now.k ≤ now.vlen) × (now.pos ≤ length now.out.old);
+  w125f_vf_cp-measure = λ now. now.vlen - now.k;
+}
+
+abbrev pub w125f_header_batch_offset_index_into {𝓁} : w125f_header_batch_offset_index_into-given {𝓁, _}
+w125f_header_batch_offset_index_into = record {
+  w125f_bof_lp = λ now. (now.i ≤ length now.wire.now) × (now.pos ≤ length now.out.old);
+  w125f_bof_lp-measure = λ now. length now.wire - now.i;
 }

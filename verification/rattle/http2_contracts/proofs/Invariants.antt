@@ -165,6 +165,13 @@ from Rattle.http2_contracts.crate.given use
     w12_h2_bdp_autotune_window_fsm_kernel-given,
     w12_h2_rfc9218_urgency_bucket_scheduler_kernel-given
 
+from Rattle.http2_contracts.crate.given use
+    w125f_h2_settings_frame_encode_into-given,
+    w125f_h2_goaway_frame_encode_into-given,
+    w125f_h2_rst_stream_and_ping_encode_into-given,
+    w125f_h2_data_padded_frame_encode_into-given,
+    w125f_h2_priority_update_frame_encode_into-given
+
 abbrev pub apply_window_updates_batch {𝓁} : apply_window_updates_batch-given {𝓁, _}
 apply_window_updates_batch = record {
   loop-i = λ now.
@@ -1211,4 +1218,36 @@ abbrev pub w12g_h2_origin_frame_entries_parse_exec {𝓁} : w12g_h2_origin_frame
 w12g_h2_origin_frame_entries_parse_exec = record {
   w12g_h2_or = λ now. (now.pos ≤ now.n) × (now.origins ≤ now.max_origins);
   w12g_h2_or-measure = λ now. (now.n - now.pos) + (now.max_origins - now.origins);
+}
+
+abbrev pub w125f_h2_settings_frame_encode_into {𝓁} : w125f_h2_settings_frame_encode_into-given {𝓁, _}
+w125f_h2_settings_frame_encode_into = record {
+  w125f_h2s_lp = λ now. (now.i ≤ length now.ids.now) × (now.pos ≤ length now.out.old);
+  w125f_h2s_lp-measure = λ now. length now.ids - now.i;
+}
+
+abbrev pub w125f_h2_goaway_frame_encode_into {𝓁} : w125f_h2_goaway_frame_encode_into-given {𝓁, _}
+w125f_h2_goaway_frame_encode_into = record {
+  w125f_h2ga_cp = λ now. (now.i ≤ length now.debug_data.now) × (now.pos ≤ length now.out.old);
+  w125f_h2ga_cp-measure = λ now. length now.debug_data - now.i;
+}
+
+abbrev pub w125f_h2_rst_stream_and_ping_encode_into {𝓁} : w125f_h2_rst_stream_and_ping_encode_into-given {𝓁, _}
+w125f_h2_rst_stream_and_ping_encode_into = record {
+  w125f_h2p_op = λ now. (now.b ≤ 8) × (now.pos ≤ length now.out.old);
+  w125f_h2p_op-measure = λ now. 8 - now.b;
+}
+
+abbrev pub w125f_h2_data_padded_frame_encode_into {𝓁} : w125f_h2_data_padded_frame_encode_into-given {𝓁, _}
+w125f_h2_data_padded_frame_encode_into = record {
+  w125f_h2dp_cp = λ now. (now.i ≤ length now.payload.now) × (now.pos ≤ length now.out.old);
+  w125f_h2dp_cp-measure = λ now. length now.payload - now.i;
+  w125f_h2dp_pd = λ now. (now.p ≤ now.pad) × (now.pos ≤ length now.out.old);
+  w125f_h2dp_pd-measure = λ now. now.pad - now.p;
+}
+
+abbrev pub w125f_h2_priority_update_frame_encode_into {𝓁} : w125f_h2_priority_update_frame_encode_into-given {𝓁, _}
+w125f_h2_priority_update_frame_encode_into = record {
+  w125f_h2pu_cp = λ now. (now.i ≤ length now.priority_sfv.now) × (now.pos ≤ length now.out.old);
+  w125f_h2pu_cp-measure = λ now. length now.priority_sfv - now.i;
 }

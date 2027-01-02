@@ -10097,3 +10097,316 @@ pub mod w12_mut_slice_kernels {
         Some(wpos)
     }
 }
+
+/// Wave 125-F: RFC 9000 QUIC varint/header/close, RFC 9298/9484 MASQUE, and WebTransport
+/// `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9000 §16 QUIC 1/2/4/8-byte variable-length integer encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/conn.rs::clamp_varint_u64`).
+    #[total]
+    pub fn w125f_quic_varint_encode_into(val: u64, out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_qvi_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if val <= 63 {
+            if cap < 1 {
+                return None;
+            }
+            out[0] = val as u8;
+            Some(1)
+        } else if val <= 16_383 {
+            if cap < 2 {
+                return None;
+            }
+            out[0] = 0x40 | (((val >> 8) & 0x3F) as u8);
+            out[1] = (val & 0xFF) as u8;
+            Some(2)
+        } else if val <= 1_073_741_823 {
+            if cap < 4 {
+                return None;
+            }
+            out[0] = 0x80 | (((val >> 24) & 0x3F) as u8);
+            out[1] = ((val >> 16) & 0xFF) as u8;
+            out[2] = ((val >> 8) & 0xFF) as u8;
+            out[3] = (val & 0xFF) as u8;
+            Some(4)
+        } else if val <= 4_611_686_018_427_387_903 {
+            if cap < 8 {
+                return None;
+            }
+            out[0] = 0xC0 | (((val >> 56) & 0x3F) as u8);
+            out[1] = ((val >> 48) & 0xFF) as u8;
+            out[2] = ((val >> 40) & 0xFF) as u8;
+            out[3] = ((val >> 32) & 0xFF) as u8;
+            out[4] = ((val >> 24) & 0xFF) as u8;
+            out[5] = ((val >> 16) & 0xFF) as u8;
+            out[6] = ((val >> 8) & 0xFF) as u8;
+            out[7] = (val & 0xFF) as u8;
+            Some(8)
+        } else {
+            None
+        }
+    }
+
+    /// Models RFC 9000 §17.2 / RFC 9369 QUIC v1/v2 Long Header encoder (first byte + 4B version +
+    /// DCID + SCID) into `&mut [u8]` (`marbhttp-h3/src/quic.rs::QUIC_VERSION_1`,
+    /// `marbhttp-h3/src/quic.rs::QUIC_VERSION_2`, `marbhttp-h3/src/quic.rs::MAX_CID_LEN`).
+    #[total]
+    pub fn w125f_quic_long_header_encode_into(
+        pkt_type: u8,
+        version: u32,
+        dcid: &[u8],
+        scid: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_qlh_enc_spec w (length out.old) ≡ true }
+    {
+        let dlen = dcid.len();
+        let slen = scid.len();
+        let cap = out.len();
+        if pkt_type > 3 || dlen > 20 || slen > 20 {
+            return None;
+        }
+        if version != 0x0000_0001 && version != 0x6B33_43CF {
+            return None;
+        }
+        if cap < 7 || dlen > cap - 7 || slen > cap - 7 - dlen {
+            return None;
+        }
+        out[0] = 0xC0 | ((pkt_type & 0x03) << 4);
+        out[1] = ((version >> 24) & 0xFF) as u8;
+        out[2] = ((version >> 16) & 0xFF) as u8;
+        out[3] = ((version >> 8) & 0xFF) as u8;
+        out[4] = (version & 0xFF) as u8;
+        out[5] = dlen as u8;
+        let mut pos: usize = 6;
+        let mut di: usize = 0;
+        'w125f_qlh_dc: while di < dlen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = dcid[di];
+            pos += 1;
+            di += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = slen as u8;
+        pos += 1;
+        let mut si: usize = 0;
+        'w125f_qlh_sc: while si < slen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = scid[si];
+            pos += 1;
+            si += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9000 §19.19 CONNECTION_CLOSE (transport `0x1C` / app `0x1D`) frame encoder
+    /// into `&mut [u8]` (`marbhttp-h3/src/quic.rs::FRAME_CONNECTION_CLOSE_TRANSPORT`).
+    #[total]
+    pub fn w125f_quic_conn_close_frame_encode_into(
+        is_app: bool,
+        error_code: u16,
+        frame_type: u8,
+        reason: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_qcc_enc_spec w (length out.old) ≡ true }
+    {
+        let rlen = reason.len();
+        let cap = out.len();
+        if rlen > 63 || error_code > 16_383 || frame_type > 63 {
+            return None;
+        }
+        let base_hdr: usize = if is_app { 4 } else { 5 };
+        if cap < base_hdr || rlen > cap - base_hdr {
+            return None;
+        }
+        out[0] = if is_app { 0x1D } else { 0x1C };
+        out[1] = 0x40 | (((error_code >> 8) & 0x3F) as u8);
+        out[2] = (error_code & 0xFF) as u8;
+        let mut pos: usize = 3;
+        if !is_app {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = frame_type;
+            pos += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = rlen as u8;
+        pos += 1;
+        let mut ri: usize = 0;
+        'w125f_qcc_rsn: while ri < rlen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = reason[ri];
+            pos += 1;
+            ri += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9298 MASQUE HTTP/3 UDP datagram (Quarter Stream ID + Context ID 0 + payload)
+    /// encoder into `&mut [u8]` (`marbhttp-h3/src/masque.rs::MASQUE_CONTEXT_ID_ZERO`,
+    /// `marbhttp-h3/src/masque.rs::decode_masque_datagram`).
+    #[total]
+    pub fn w125f_masque_udp_datagram_encode_into(
+        stream_id: u64,
+        udp_payload: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_mq_udp_spec w (length out.old) ≡ true }
+    {
+        let plen = udp_payload.len();
+        let cap = out.len();
+        if (stream_id & 0x03) != 0 {
+            return None;
+        }
+        let qsid: u64 = stream_id >> 2;
+        if qsid > 16_383 {
+            return None;
+        }
+        let hdr_len: usize = if qsid <= 63 { 2 } else { 3 };
+        if cap < hdr_len || plen > cap - hdr_len {
+            return None;
+        }
+        let mut pos: usize = 0;
+        if qsid <= 63 {
+            out[0] = qsid as u8;
+            out[1] = 0x00;
+            pos = 2;
+        } else {
+            out[0] = 0x40 | (((qsid >> 8) & 0x3F) as u8);
+            out[1] = (qsid & 0xFF) as u8;
+            out[2] = 0x00;
+            pos = 3;
+        }
+        let mut i: usize = 0;
+        'w125f_mq_cp: while i < plen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = udp_payload[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9484 CONNECT-IP ADDRESS_ASSIGN / ROUTE_ADVERTISEMENT capsule TLV encoder
+    /// into `&mut [u8]` (`marbhttp-h3/src/masque.rs::CAPSULE_TYPE_ADDRESS_ASSIGN`,
+    /// `marbhttp-h3/src/masque.rs::CAPSULE_TYPE_ROUTE_ADVERTISEMENT`).
+    #[total]
+    pub fn w125f_masque_ip_capsule_encode_into(
+        capsule_type: u8,
+        ip_version: u8,
+        addr_bytes: &[u8],
+        prefix_len: u8,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_mq_cap_spec w (length out.old) ≡ true }
+    {
+        let alen = addr_bytes.len();
+        let cap = out.len();
+        if capsule_type != 1 && capsule_type != 2 && capsule_type != 3 {
+            return None;
+        }
+        if ip_version == 4 {
+            if alen != 4 || prefix_len > 32 {
+                return None;
+            }
+        } else if ip_version == 6 {
+            if alen != 16 || prefix_len > 128 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        let body_len = 2 + alen;
+        if cap < 2 || body_len > cap - 2 {
+            return None;
+        }
+        out[0] = capsule_type;
+        out[1] = body_len as u8;
+        out[2] = ip_version;
+        out[3] = prefix_len;
+        let mut pos: usize = 4;
+        let mut i: usize = 0;
+        'w125f_mqc_ip: while i < alen {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = addr_bytes[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models draft-ietf-webtrans-http3 `WT-Available-Protocols` structured-field list encoder
+    /// into `&mut [u8]` (`marbhttp-h3/src/webtransport.rs::encode_wt_available_protocols`).
+    #[total]
+    pub fn w125f_wt_available_protocols_encode_into(
+        protos_concat: &[u8],
+        proto_lens: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_wt_proto_spec w (length out.old) ≡ true }
+    {
+        let total = protos_concat.len();
+        let cnt = proto_lens.len();
+        let cap = out.len();
+        if cnt == 0 {
+            return None;
+        }
+        let mut src_pos: usize = 0;
+        let mut pos: usize = 0;
+        let mut idx: usize = 0;
+        'w125f_wtp_lp: while idx < cnt {
+            let plen = proto_lens[idx] as usize;
+            if plen == 0 || plen > total - src_pos {
+                return None;
+            }
+            if idx > 0 {
+                if cap - pos < 2 {
+                    return None;
+                }
+                out[pos] = b',';
+                out[pos + 1] = b' ';
+                pos += 2;
+            }
+            if cap - pos < 2 || plen > cap - pos - 2 {
+                return None;
+            }
+            out[pos] = b'"';
+            pos += 1;
+            let mut k: usize = 0;
+            'w125f_wtp_cp: while k < plen {
+                let b = protos_concat[src_pos];
+                if b < 0x20 || b >= 0x7F || b == b'"' || b == b'\\' || pos >= cap || src_pos >= total {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                src_pos += 1;
+                k += 1;
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = b'"';
+            pos += 1;
+            idx += 1;
+        }
+        Some(pos)
+    }
+}

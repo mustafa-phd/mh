@@ -85,6 +85,13 @@ from Rattle.uri_range_contracts.crate.given use
     w12_uri_pct_decode_path_into_slice-given,
     w12_uri_authority_normalize_into_slice-given
 
+from Rattle.uri_range_contracts.crate.given use
+    w125f_uri_percent_normalize_into-given,
+    w125f_uri_dot_segment_remove_into-given,
+    w125f_content_range_encode_into-given,
+    w125f_link_header_encode_into-given,
+    w125f_origin_set_payload_encode_into-given
+
 abbrev pub parse_port_slice {𝓁} : parse_port_slice-given {𝓁, _}
 parse_port_slice = record {
   loop-i = λ now.
@@ -995,4 +1002,54 @@ w12_uri_authority_normalize_into_slice = record {
   w12_uri_pdg-measure = λ now. 5 - now.nd;
   w12_uri_pcp = λ now. (now.k ≤ now.nd) × (now.w ≤ now.olen);
   w12_uri_pcp-measure = λ now. now.nd - now.k;
+}
+
+abbrev pub w125f_uri_percent_normalize_into {𝓁} : w125f_uri_percent_normalize_into-given {𝓁, _}
+w125f_uri_percent_normalize_into = record {
+  w125f_upct_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w125f_upct_lp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w125f_uri_dot_segment_remove_into {𝓁} : w125f_uri_dot_segment_remove_into-given {𝓁, _}
+w125f_uri_dot_segment_remove_into = record {
+  w125f_udot_lp = λ now. (now.i ≤ length now.path.now) × (now.pos ≤ length now.out.old);
+  w125f_udot_lp-measure = λ now. length now.path - now.i;
+  w125f_udot_seg = λ now. now.seg_end ≤ length now.path.now;
+  w125f_udot_seg-measure = λ now. length now.path - now.seg_end;
+  w125f_udot_pop = λ now. now.pos ≤ length now.out.old;
+  w125f_udot_pop-measure = λ now. now.pos;
+  w125f_udot_cp = λ now. (now.k ≤ now.seg_end) × (now.pos ≤ length now.out.old);
+  w125f_udot_cp-measure = λ now. now.seg_end - now.k;
+}
+
+abbrev pub w125f_content_range_encode_into {𝓁} : w125f_content_range_encode_into-given {𝓁, _}
+w125f_content_range_encode_into = record {
+  w125f_cr_s = λ now. now.d ≤ 20;
+  w125f_cr_s-measure = λ now. 20 - now.d;
+  w125f_cr_sw = λ now. (now.k ≤ 20) × (now.pos ≤ length now.out.old);
+  w125f_cr_sw-measure = λ now. now.k;
+  w125f_cr_e = λ now. now.de ≤ 20;
+  w125f_cr_e-measure = λ now. 20 - now.de;
+  w125f_cr_ew = λ now. (now.ke ≤ 20) × (now.pos ≤ length now.out.old);
+  w125f_cr_ew-measure = λ now. now.ke;
+  w125f_cr_c = λ now. now.dc ≤ 20;
+  w125f_cr_c-measure = λ now. 20 - now.dc;
+  w125f_cr_cw = λ now. (now.kc ≤ 20) × (now.pos ≤ length now.out.old);
+  w125f_cr_cw-measure = λ now. now.kc;
+}
+
+abbrev pub w125f_link_header_encode_into {𝓁} : w125f_link_header_encode_into-given {𝓁, _}
+w125f_link_header_encode_into = record {
+  w125f_lnk_t = λ now. (now.i ≤ length now.target.now) × (now.pos ≤ length now.out.old);
+  w125f_lnk_t-measure = λ now. length now.target - now.i;
+  w125f_lnk_r = λ now. (now.j ≤ length now.rel.now) × (now.pos ≤ length now.out.old);
+  w125f_lnk_r-measure = λ now. length now.rel - now.j;
+}
+
+abbrev pub w125f_origin_set_payload_encode_into {𝓁} : w125f_origin_set_payload_encode_into-given {𝓁, _}
+w125f_origin_set_payload_encode_into = record {
+  w125f_org_lp = λ now. (now.idx ≤ length now.origin_lens.now) × (now.pos ≤ length now.out.old);
+  w125f_org_lp-measure = λ now. length now.origin_lens - now.idx;
+  w125f_org_cp = λ now. (now.k ≤ now.olen) × (now.pos ≤ length now.out.old);
+  w125f_org_cp-measure = λ now. now.olen - now.k;
 }

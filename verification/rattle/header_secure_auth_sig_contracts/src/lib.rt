@@ -8884,3 +8884,346 @@ pub mod w12_mut_slice_kernels {
         Some(pos)
     }
 }
+
+/// Wave 125-F: RFC 9421 HTTP Message Signatures, RFC 6750 Bearer Challenge, and RFC 4648
+/// Base64 `&mut [u8]` wire-codec kernels.
+pub mod w125f_wire_kernels {
+    /// Models RFC 9421 §2.5 Signature Base line (`"<component>": <value>\n`) canonical encoder
+    /// into `&mut [u8]` (`marbhttp-header-secure/src/http_sig.rs::DerivedComponent`,
+    /// `marbhttp-header-secure/src/http_sig.rs::MAX_COVERED_COMPONENTS`).
+    #[total]
+    pub fn w125f_http_sig_base_line_encode_into(
+        component: &[u8],
+        value: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_hsig_base_spec w (length out.old) ≡ true }
+    {
+        let clen = component.len();
+        let vlen = value.len();
+        let cap = out.len();
+        if clen == 0 || cap < 5 || clen > cap - 5 || vlen > cap - 5 - clen {
+            return None;
+        }
+        out[0] = b'"';
+        let mut pos: usize = 1;
+        let mut ci: usize = 0;
+        'w125f_hsb_c: while ci < clen {
+            let b = component[ci];
+            if (b >= b'A' && b <= b'Z') || b < 0x21 || b >= 0x7F || b == b'"' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            ci += 1;
+        }
+        if cap - pos < 3 {
+            return None;
+        }
+        out[pos] = b'"';
+        out[pos + 1] = b':';
+        out[pos + 2] = b' ';
+        pos += 3;
+        let mut vi: usize = 0;
+        'w125f_hsb_v: while vi < vlen {
+            let b = value[vi];
+            if b == b'\r' || b == b'\n' || b == 0 || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            vi += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'\n';
+        pos += 1;
+        Some(pos)
+    }
+
+    /// Models RFC 9421 §2.3 `"@signature-params": (...);created=<ts>;alg="<alg>"` encoder
+    /// into `&mut [u8]` (`marbhttp-header-secure/src/http_sig.rs::SignatureAlgorithm`).
+    #[total]
+    pub fn w125f_http_sig_params_line_encode_into(
+        alg: &[u8],
+        created_ts: u64,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_hsig_par_spec w (length out.old) ≡ true }
+    {
+        let alen = alg.len();
+        let cap = out.len();
+        // "\"@signature-params\": ();created=" (32B) + ";alg=\"" (6B) + "\"" (1B) = 39B
+        if alen == 0 || cap < 40 || alen > cap - 40 {
+            return None;
+        }
+        let pfx = b"\"@signature-params\": ();created=";
+        let mut pos: usize = 0;
+        let mut pi: usize = 0;
+        'w125f_hsp_pfx: while pi < 32 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = pfx[pi];
+            pos += 1;
+            pi += 1;
+        }
+        let mut digs = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut v = created_ts;
+        let mut dn: usize = 0;
+        if v == 0 {
+            digs[0] = b'0';
+            dn = 1;
+        } else {
+            'w125f_hsp_ts: while v > 0 && dn < 20 {
+                digs[dn] = b'0' + ((v % 10) as u8);
+                v /= 10;
+                dn += 1;
+            }
+        }
+        if cap - pos < dn {
+            return None;
+        }
+        let mut k: usize = dn;
+        'w125f_hsp_tsw: while k > 0 {
+            k -= 1;
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = digs[k];
+            pos += 1;
+        }
+        if cap - pos < 6 || alen > cap - pos - 6 {
+            return None;
+        }
+        out[pos] = b';';
+        out[pos + 1] = b'a';
+        out[pos + 2] = b'l';
+        out[pos + 3] = b'g';
+        out[pos + 4] = b'=';
+        out[pos + 5] = b'"';
+        pos += 6;
+        let mut ai: usize = 0;
+        'w125f_hsp_alg: while ai < alen {
+            let b = alg[ai];
+            if b <= 0x20 || b >= 0x7F || b == b'"' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            ai += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'"';
+        pos += 1;
+        Some(pos)
+    }
+
+    /// Models RFC 6750 / RFC 9110 §11.6 `Bearer realm="<realm>", error="<err>"` challenge
+    /// encoder into `&mut [u8]` (`marbhttp-header-secure/src/auth.rs::Challenge`,
+    /// `marbhttp-header-secure/src/auth.rs::AuthScheme`).
+    #[total]
+    pub fn w125f_auth_bearer_challenge_encode_into(
+        realm: &[u8],
+        error_code: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_bearer_ch_spec w (length out.old) ≡ true }
+    {
+        let rlen = realm.len();
+        let elen = error_code.len();
+        let cap = out.len();
+        // "Bearer realm=\"" (14B) + "\"" (1B) = 15B
+        if rlen == 0 || cap < 15 || rlen > cap - 15 {
+            return None;
+        }
+        let pfx = b"Bearer realm=\"";
+        let mut pos: usize = 0;
+        let mut pi: usize = 0;
+        'w125f_bch_pfx: while pi < 14 {
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = pfx[pi];
+            pos += 1;
+            pi += 1;
+        }
+        let mut ri: usize = 0;
+        'w125f_bch_rlm: while ri < rlen {
+            let b = realm[ri];
+            if b < 0x20 || b >= 0x7F || b == b'"' || b == b'\\' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            ri += 1;
+        }
+        if pos >= cap {
+            return None;
+        }
+        out[pos] = b'"';
+        pos += 1;
+        if elen > 0 {
+            if cap - pos < 10 || elen > cap - pos - 10 {
+                return None;
+            }
+            let epfx = b", error=\"";
+            let mut epi: usize = 0;
+            'w125f_bch_ep: while epi < 9 {
+                if pos >= cap {
+                    return None;
+                }
+                out[pos] = epfx[epi];
+                pos += 1;
+                epi += 1;
+            }
+            let mut ei: usize = 0;
+            'w125f_bch_err: while ei < elen {
+                let b = error_code[ei];
+                if b <= 0x20 || b >= 0x7F || b == b'"' || pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                ei += 1;
+            }
+            if pos >= cap {
+                return None;
+            }
+            out[pos] = b'"';
+            pos += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 4648 standard Base64 encoder (3-byte quantum + `=` padding) into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/auth.rs::BasicCredentials`).
+    #[total]
+    pub fn w125f_base64_encode_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_b64_enc_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_b64e_lp: while n - i >= 3 {
+            let b0 = src[i] as usize;
+            let b1 = src[i + 1] as usize;
+            let b2 = src[i + 2] as usize;
+            if cap - pos < 4 || n - i < 3 {
+                return None;
+            }
+            out[pos] = table[(b0 >> 2) & 0x3F];
+            out[pos + 1] = table[((b0 & 0x03) << 4) | (b1 >> 4)];
+            out[pos + 2] = table[((b1 & 0x0F) << 2) | (b2 >> 6)];
+            out[pos + 3] = table[b2 & 0x3F];
+            if cap - pos < 4 || n - i < 3 {
+                return None;
+            }
+            pos += 4;
+            i += 3;
+        }
+        let rem = n - i;
+        if rem == 1 {
+            if cap - pos < 4 {
+                return None;
+            }
+            let b0 = src[i] as usize;
+            out[pos] = table[(b0 >> 2) & 0x3F];
+            out[pos + 1] = table[(b0 & 0x03) << 4];
+            out[pos + 2] = b'=';
+            out[pos + 3] = b'=';
+            pos += 4;
+        } else if rem == 2 {
+            if cap - pos < 4 {
+                return None;
+            }
+            let b0 = src[i] as usize;
+            let b1 = src[i + 1] as usize;
+            out[pos] = table[(b0 >> 2) & 0x3F];
+            out[pos + 1] = table[((b0 & 0x03) << 4) | (b1 >> 4)];
+            out[pos + 2] = table[(b1 & 0x0F) << 2];
+            out[pos + 3] = b'=';
+            pos += 4;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 4648 strict canonical Base64 decoder rejecting non-zero padding bits
+    /// into `&mut [u8]` (`marbhttp-header-secure/src/auth.rs::Credentials`).
+    #[total]
+    pub fn w125f_base64_decode_strict_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w125f_b64_dec_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        if (n & 3) != 0 {
+            return None;
+        }
+        let mut i: usize = 0;
+        let mut pos: usize = 0;
+        'w125f_b64d_lp: while i < n {
+            let mut vals = [0u8, 0, 0, 0];
+            let mut pad: usize = 0;
+            let mut q: usize = 0;
+            'w125f_b64d_q: while q < 4 {
+                let b = src[i + q];
+                if b == b'=' {
+                    if q < 2 || n - i > 4 {
+                        return None;
+                    }
+                    vals[q] = 0;
+                    if pad < 4 {
+                        pad += 1;
+                    }
+                } else {
+                    if pad > 0 {
+                        return None;
+                    }
+                    let v: u8 = if b >= b'A' && b <= b'Z' {
+                        b - b'A'
+                    } else if b >= b'a' && b <= b'z' {
+                        b - b'a' + 26
+                    } else if b >= b'0' && b <= b'9' {
+                        b - b'0' + 52
+                    } else if b == b'+' {
+                        62
+                    } else if b == b'/' {
+                        63
+                    } else {
+                        return None;
+                    };
+                    vals[q] = v;
+                }
+                q += 1;
+            }
+            if pad == 2 && (vals[1] & 0x0F) != 0 {
+                return None;
+            }
+            if pad == 1 && (vals[2] & 0x03) != 0 {
+                return None;
+            }
+            let emit = 3 - pad;
+            if cap - pos < emit {
+                return None;
+            }
+            out[pos] = (vals[0] << 2) | (vals[1] >> 4);
+            if emit >= 2 {
+                out[pos + 1] = ((vals[1] & 0x0F) << 4) | (vals[2] >> 2);
+            }
+            if emit == 3 {
+                out[pos + 2] = ((vals[2] & 0x03) << 6) | vals[3];
+            }
+            if cap - pos < emit || n - i < 4 {
+                return None;
+            }
+            pos += emit;
+            i += 4;
+        }
+        Some(pos)
+    }
+}

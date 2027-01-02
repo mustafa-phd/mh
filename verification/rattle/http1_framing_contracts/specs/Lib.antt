@@ -455,3 +455,22 @@ w12g_h1_location_redirect_relative_classify_exec_spec a0 out = leb out 184467440
 
 abbrev pub w12g_h1_link_preload_rel_extract_exec_spec : ℕ → ℕ → Bool
 w12g_h1_link_preload_rel_extract_exec_spec a0 out = leb out 18446744073709551615
+
+-- Wave 125-F: HTTP/1.1 request/status/header and WebSocket framing &mut [u8] specs
+abbrev pub w125f_h1_req_line_spec : ℕ → ℕ → Bool
+w125f_h1_req_line_spec written cap = leb 14 written && leb written cap
+
+abbrev pub w125f_h1_stat_line_spec : ℕ → ℕ → Bool
+w125f_h1_stat_line_spec written cap = leb 15 written && leb written cap
+
+abbrev pub w125f_h1_hdr_line_spec : ℕ → ℕ → Bool
+w125f_h1_hdr_line_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w125f_ws_hdr_spec : ℕ → ℕ → Bool
+w125f_ws_hdr_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w125f_ws_mask_spec : ℕ → ℕ → Bool
+w125f_ws_mask_spec written cap = leb written cap
+
+abbrev pub w125f_h1_cl_spec : ℕ → ℕ → Bool
+w125f_h1_cl_spec written cap = leb 19 written && leb written cap
