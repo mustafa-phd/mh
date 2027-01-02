@@ -129,7 +129,7 @@ pub(crate) unsafe fn blank_search_tier<B: SimdBlock>(buf: &[u8], hs: usize, tot:
         None
     }
 }
-#[inline(always)]
+#[inline]
 fn tier_tail_window<B: SimdBlock>(bp: usize, hs: usize, he: usize, tot: usize) -> Option<(usize, u64)> {
     if bp + B::LANES <= tot {
         return Some((bp, (1u64 << (he - bp)) - 1));
@@ -139,7 +139,7 @@ fn tier_tail_window<B: SimdBlock>(bp: usize, hs: usize, he: usize, tot: usize) -
 }
 /// # Safety
 /// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
-#[inline(always)]
+#[inline]
 unsafe fn header_cand_mask<B: SimdBlock>(buf: &[u8], ptr: *const u8, at: usize, hs: usize, (lf, fv, tv): (B::Vec, B::Vec, B::Vec), vm: u64) -> u64 {
     // SAFETY: caller guarantees `at + B::LANES <= buf.len()` and CPU feature support for `B`.
     unsafe {
@@ -255,28 +255,29 @@ cfg_tier!(avx2 macro_rules! avx2_scan_blank_mask {
         }
     }};
 });
-cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
-    ($buf:expr, $hs:expr, $tot:expr) => {{
-        let (lf, v14, v23, ptr, mut found) = (_mm256_set1_epi8(10), _mm256_set1_epi8(14), _mm256_set1_epi8(23), $buf.as_ptr(), None);
+def_avx2_fn!(inline fn blank_search_avx2_from(buf: &[u8], hs: usize, tot: usize) -> Option<(usize, usize)> {
+    // SAFETY: caller verified AVX2+BMI1+BMI2 and `tot >= 32`, `1 <= hs < tot <= buf.len()`.
+    unsafe {
+        let (lf, v14, v23, ptr, mut found) = (_mm256_set1_epi8(10), _mm256_set1_epi8(14), _mm256_set1_epi8(23), buf.as_ptr(), None);
         macro_rules! pair_score { ($o:expr) => {{ let a = _mm256_loadu_si256(ptr.add($o - 1).cast()); _mm256_adds_epu8(a, _mm256_avg_epu8(a, _mm256_loadu_si256(ptr.add($o).cast()))) }}; }
         macro_rules! min4 { ($o:expr) => { _mm256_min_epu8(_mm256_min_epu8(pair_score!($o), pair_score!($o + 32)), _mm256_min_epu8(pair_score!($o + 64), pair_score!($o + 96))) }; }
         macro_rules! no_hit { ($v:expr) => {{ let h = _mm256_subs_epu8(v23, $v); _mm256_testz_si256(h, h) != 0 }}; }
-        let mut bp = $hs;
-        if bp + 2560 <= $tot && no_hit!(pair_score!(bp)) {
+        let mut bp = hs;
+        if bp + 2560 <= tot && no_hit!(pair_score!(bp)) {
             bp += avx2_align32_advance(ptr.addr(), bp);
         }
-        while bp + 256 <= $tot && no_hit!(_mm256_min_epu8(min4!(bp), min4!(bp + 128))) {
+        while bp + 256 <= tot && no_hit!(_mm256_min_epu8(min4!(bp), min4!(bp + 128))) {
             bp += 256;
         }
-        if bp + 128 < $tot && no_hit!(min4!(bp)) {
+        if bp + 128 < tot && no_hit!(min4!(bp)) {
             bp += 128;
         }
-        if bp + 64 < $tot && no_hit!(_mm256_min_epu8(pair_score!(bp), pair_score!(bp + 32))) {
+        if bp + 64 < tot && no_hit!(_mm256_min_epu8(pair_score!(bp), pair_score!(bp + 32))) {
             bp += 64;
         }
         'bs: {
-            macro_rules! scan_m { ($base:expr, $mask:expr) => { avx2_scan_blank_mask!(ptr, $tot, $base, $mask, |e, c| { found = Some((e, c)); break 'bs; }) }; }
-            while bp + 64 <= $tot {
+            macro_rules! scan_m { ($base:expr, $mask:expr) => { avx2_scan_blank_mask!(ptr, tot, $base, $mask, |e, c| { found = Some((e, c)); break 'bs; }) }; }
+            while bp + 64 <= tot {
                 let (h0, h1) = (avx2_blank_hit32!(ptr, lf, v14, bp), avx2_blank_hit32!(ptr, lf, v14, bp + 32));
                 let any = _mm256_or_si256(h0, h1);
                 if _mm256_testz_si256(any, any) == 0 {
@@ -284,8 +285,8 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
                 }
                 bp += 64;
             }
-            if bp < $tot {
-                if $tot >= 33 {
+            if bp < tot {
+                if tot >= 33 {
                     macro_rules! scan32 {
                         ($at:expr, $keep:expr) => {{
                             let h = avx2_blank_hit32!(ptr, lf, v14, $at);
@@ -294,16 +295,16 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
                             }
                         }};
                     }
-                    if bp + 32 < $tot {
+                    if bp + 32 < tot {
                         scan32!(bp, u32::MAX);
                         bp += 32;
                     }
-                    let (at0, skip) = ($tot - 32, bp.saturating_sub($tot - 32));
+                    let (at0, skip) = (tot - 32, bp.saturating_sub(tot - 32));
                     scan32!(at0, !((1u32 << (skip & 31)) - 1));
                 } else {
-                    while bp < $tot {
+                    while bp < tot {
                         if *ptr.add(bp - 1) == b'\n' {
-                            avx2_blank_check!(ptr, $tot, bp, |e, c| { found = Some((e, c)); break 'bs; });
+                            avx2_blank_check!(ptr, tot, bp, |e, c| { found = Some((e, c)); break 'bs; });
                         }
                         bp += 1;
                     }
@@ -311,7 +312,7 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
             }
         }
         found
-    }};
+    }
 });
 def_avx2_fn!(
     fn blank_search_avx2(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {
@@ -319,7 +320,7 @@ def_avx2_fn!(
             return None;
         }
         // SAFETY: caller verified AVX2+BMI1+BMI2 and we verified `tot >= 32`, `1 <= hs < tot <= buf.len()`.
-        unsafe { blank_search_avx2_body!(buf, hs, tot) }.map(|(at, _)| at)
+        unsafe { blank_search_avx2_from(buf, hs, tot) }.map(|(at, _)| at)
     }
 );
 #[inline]
@@ -331,7 +332,7 @@ pub(crate) fn blank_search_swar(buf: &[u8], hs: usize) -> Option<usize> {
     }
     blank_search_scalar_tail(buf, hs)
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn find_blank_line(head: &[u8], hs: usize) -> Option<usize> {
     let tot = head.len();
     dispatch_simd!(
@@ -390,14 +391,14 @@ cfg_not_static_avx512! {
             scan_blank_mask!(tot - 32, _mm256_movemask_epi8(avx2_blank_hit32!(ptr, lf, v14, tot - 32)) as u32 as u64);
             return Err(Error::Incomplete);
         }
-        let Some((e, c)) = blank_search_avx2_body!(head, hs + 64, tot) else {
+        let Some((e, c)) = blank_search_avx2_from(head, hs + 64, tot) else {
             return Err(Error::Incomplete);
         };
         Ok((crate::lazy::LazyHead { method: ms, path: ps, version: ver, headers_start: hs as u32, headers_end: e as u32 }, c))
         }
     });
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn parse_lazy_head(head: &[u8]) -> Result<(crate::lazy::LazyHead, usize), Error> {
     #[cfg(target_arch = "x86_64")]
     if head.len() >= 36 {
@@ -524,7 +525,7 @@ pub(crate) fn parse_header_block_into(buf: &[u8], hs: usize, he: usize, out: &mu
 ///
 /// # Safety
 /// Caller must verify CPU features required by `B` and `hs < he <= buf.len()`.
-#[inline(always)]
+#[inline]
 pub(crate) unsafe fn has_folded_line_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: usize) -> bool {
     if he < B::LANES + 1 {
         return false;
@@ -571,7 +572,7 @@ pub(crate) fn has_folded_line_simd(buf: &[u8], pos: usize, he: usize) -> bool {
 ///
 /// # Safety
 /// Caller must verify CPU features required by `B` and `p <= he <= buf.len()`.
-#[inline(always)]
+#[inline]
 pub(crate) unsafe fn find_eol_tier<B: SimdBlock>(buf: &[u8], mut p: usize, he: usize) -> usize {
     // SAFETY: Caller verified CPU features for `B` and `he <= buf.len()`; loop checks `p + B::LANES <= he`.
     unsafe {
@@ -604,7 +605,7 @@ pub(crate) fn extract_value_span_slow(buf: &[u8], v0: usize, he: usize) -> (Span
     };
     (finish_value_span(buf, vs, le), le)
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn finish_extract_value_mask(buf: &[u8], v0: usize, he: usize, mask: u64) -> Option<(Span, usize)> {
     if mask == 0 || v0 >= he || he > buf.len() {
         return None;
@@ -615,7 +616,7 @@ pub(crate) fn finish_extract_value_mask(buf: &[u8], v0: usize, he: usize, mask: 
 }
 /// # Safety
 /// Caller must verify CPU features required by `B` and `he <= buf.len()`.
-#[inline(always)]
+#[inline]
 unsafe fn extract_value_span_tier<B: SimdBlock>(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
     let tot = buf.len();
     if tot >= B::LANES && he <= tot && v0 < he {
@@ -643,7 +644,7 @@ unsafe fn extract_value_span_tier<B: SimdBlock>(buf: &[u8], v0: usize, he: usize
     }
     extract_value_span_slow(buf, v0, he)
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usize) {
     #[cfg(target_arch = "x86_64")]
     if allow_sse2_fast() {

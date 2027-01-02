@@ -448,41 +448,39 @@ macro_rules! def_try_native {
             x86_avx2: $fb, x86_sse42: $fb, x86_none: $fb, aarch64: $fb, other: $fb,
         }
     };
-    (sec $($fn:ident, $Msg:ident, $a512:ident, $a2:ident);+ $(;)?) => {$(
-        #[inline(always)]
-        pub(crate) fn $fn<const N: usize>(pre: &[u8], o: &mut crate::span::$Msg<N>) -> (u64, u64) {
-            let hdrs = slice_as_uninit_mut(&mut o.headers);
-            def_try_native!(@disp pre.len(), $a512(pre, hdrs, &mut o.count), dispatch_avx512!(@u $a512(pre, hdrs, &mut o.count)), $a2(pre, hdrs, &mut o.count), (0, 0))
+    (sec $($fn:ident, $a512:ident, $a2:ident);+ $(;)?) => {$(
+        #[inline]
+        pub(crate) fn $fn(pre: &[u8], headers: &mut [Header], count: &mut usize) -> (u64, u64) {
+            let hdrs = slice_as_uninit_mut(headers);
+            def_try_native!(@disp pre.len(), $a512(pre, hdrs, count), dispatch_avx512!(@u $a512(pre, hdrs, count)), $a2(pre, hdrs, count), (0, 0))
         }
     )+};
-    (plain $($fn:ident, $Msg:ident, $Head:ident, ($($f:ident),+), $a512:ident, $a2:ident, $fb:ident);+ $(;)?) => {$(
+    (plain $($fn:ident, $Head:ident, $a512:ident, $a2:ident, $fb:ident);+ $(;)?) => {$(
         #[inline(always)]
-        pub(crate) fn $fn<const N: usize>(b: &[u8], o: &mut crate::span::$Msg<N>) -> Result<usize, Error> {
-            let (mut h, hdrs) = ($Head { count: o.count.min(N), ..$Head::default() }, slice_as_uninit_mut(&mut o.headers));
-            let r = def_try_native!(
-                @disp b.len(), $a512(b, &mut h, hdrs), call_head(&mut h, |x| dispatch_avx512!(@u $a512(b, x, hdrs))),
-                $a2(b, &mut h, hdrs), $fb(b, &mut h, hdrs)
-            );
-            ($(o.$f,)+) = ($(h.$f,)+);
-            r
+        pub(crate) fn $fn(b: &[u8], h: &mut $Head, headers: &mut [Header]) -> Result<usize, Error> {
+            let hdrs = slice_as_uninit_mut(headers);
+            def_try_native!(
+                @disp b.len(), $a512(b, h, hdrs), call_head(h, |x| dispatch_avx512!(@u $a512(b, x, hdrs))),
+                $a2(b, h, hdrs), $fb(b, h, hdrs)
+            )
         }
     )+};
 }
 #[cfg(target_arch = "x86_64")]
 def_try_native!(
-    sec try_parse_request_secure_native, RequestN, parse_request_secure_native_avx512, parse_request_secure_native_avx2;
-    try_parse_response_secure_native, ResponseN, parse_response_secure_native_avx512, parse_response_secure_native_avx2;
+    sec try_parse_request_secure_native, parse_request_secure_native_avx512, parse_request_secure_native_avx2;
+    try_parse_response_secure_native, parse_response_secure_native_avx512, parse_response_secure_native_avx2;
 );
 #[cfg(target_arch = "x86_64")]
 def_try_native!(
-    plain try_parse_request_native_or, RequestN, RequestHead, (method, path, version, count), parse_request_native_avx512, parse_request_native_avx2, parse_request_native_fallback;
-    try_parse_response_native_or, ResponseN, ResponseHead, (version, code, reason, count), parse_response_native_avx512, parse_response_native_avx2, parse_response_native_fallback;
+    plain try_parse_request_native_or, RequestHead, parse_request_native_avx512, parse_request_native_avx2, parse_request_native_fallback;
+    try_parse_response_native_or, ResponseHead, parse_response_native_avx512, parse_response_native_avx2, parse_response_native_fallback;
 );
 pub type CompatReqNative<'b> = Result<(&'b str, &'b str, u8, usize, usize), Error>;
 pub type CompatRespNative<'b> = Result<(u8, u16, &'b str, usize, usize), Error>;
 macro_rules! def_try_compat_native {
     ($fn:ident, $Ret:ident, $a512:ident, $a2:ident) => {
-        #[inline(always)]
+        #[inline]
         pub(crate) fn $fn<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], headers: &mut InitBuf<'_, crate::Header<'b>>) -> Option<$Ret<'b>> {
             let _ = (&buf, &headers);
             let res = try_x86_64_simd!($a512::<RESTORE_ON_ERR>(buf, headers.buf), $a2::<RESTORE_ON_ERR>(buf, headers.buf));
@@ -497,9 +495,9 @@ macro_rules! def_try_compat_native {
 def_try_compat_native!(try_parse_request_compat_native, CompatReqNative, parse_request_compat_native_avx512_inner, parse_request_compat_native_avx2_inner);
 def_try_compat_native!(try_parse_response_compat_native, CompatRespNative, parse_response_compat_native_avx512_inner, parse_response_compat_native_avx2_inner);
 macro_rules! def_try_x64_or_neon {
-    ($fn:ident $(<const $N:ident : usize>)? ($($arg:ident : $ty:ty),*) -> $ret:ty; neon: $ne:expr; x64: $a5:expr, $a2:expr) => {
-        #[inline(always)]
-        pub(crate) fn $fn$(<const $N: usize>)?($($arg: $ty),*) -> $ret {
+    ($fn:ident ($($arg:ident : $ty:ty),*) -> $ret:ty; neon: $ne:expr; x64: $a5:expr, $a2:expr) => {
+        #[inline]
+        pub(crate) fn $fn($($arg: $ty),*) -> $ret {
             let _ = ($(&$arg,)*);
             #[cfg(target_arch = "aarch64")]
             if allow_neon_fast() {
@@ -510,10 +508,9 @@ macro_rules! def_try_x64_or_neon {
         }
     };
 }
-def_try_x64_or_neon!(try_parse_request_resume_fresh<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>, c: &mut ParseCursor) -> Option<Result<usize, Error>>;
-    neon: with_req_head_resume(o, c, |h, hdrs, cur| parse_request_resume_fresh_neon_inner(b, h, hdrs, cur));
-    x64: with_req_head_resume(o, c, |h, hdrs, cur| parse_request_resume_fresh_avx512_inner(b, h, hdrs, cur)),
-         with_req_head_resume(o, c, |h, hdrs, cur| parse_request_resume_fresh_avx2_inner(b, h, hdrs, cur)));
+def_try_x64_or_neon!(try_parse_request_resume_fresh(b: &[u8], h: &mut RequestHead, headers: &mut [Header], c: &mut ParseCursor) -> Option<Result<usize, Error>>;
+    neon: parse_request_resume_fresh_neon_inner(b, h, headers, c);
+    x64: parse_request_resume_fresh_avx512_inner(b, h, headers, c), parse_request_resume_fresh_avx2_inner(b, h, headers, c));
 def_try_x64_or_neon!(try_parse_headers_resume_ctl(b: &[u8], headers: &mut [Header], c: &mut ParseCursor) -> Option<usize>;
     neon: parse_headers_resume_ctl_neon_inner(b, headers, c);
     x64: parse_headers_resume_ctl_avx512_inner(b, headers, c), parse_headers_resume_ctl_avx2_inner(b, headers, c));
@@ -647,7 +644,7 @@ impl<'a> BatchSlots<'a> {
         // SAFETY: Caller guarantees `i < self.len`; `self.base` covers `self.len * self.stride` bytes.
         unsafe { self.base.add(i * self.stride) }
     }
-    #[inline(always)]
+    #[inline]
     fn commit<H: SlotHead>(&mut self, i: usize, h: H, prev: usize) {
         let (p, cnt) = (self.slot_ptr(i), h.count());
         // SAFETY: `BatchSlots` constructors verified `RequestN<N>`/`ResponseN<N>` field offsets match `<0>`.
@@ -662,7 +659,7 @@ impl<'a> BatchSlots<'a> {
     pub(crate) fn run_plain<H: SlotHead, E>(&mut self, i: usize, f: impl FnOnce(&mut H, &mut [MaybeUninit<Header>]) -> Result<usize, E>) -> Result<usize, E> {
         self.run_sec(i, |_| true, f)
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn run_sec<H: SlotHead, S, E>(&mut self, i: usize, is_complete: fn(&S) -> bool, f: impl FnOnce(&mut H, &mut [MaybeUninit<Header>]) -> Result<S, E>) -> Result<S, E> {
         let p = self.slot_ptr(i);
         // SAFETY: `!self.uninit` guarantees slot `i` is initialized and `count` is at offset 0.
@@ -678,7 +675,7 @@ impl<'a> BatchSlots<'a> {
         res
     }
 }
-#[inline(always)]
+#[inline]
 pub(super) fn parse_batch_idx<E>(buf: &[u8], len: usize, mut offsets: Option<&mut [usize]>, mut parse_one: impl FnMut(&[u8], usize) -> Result<Option<usize>, E>) -> Result<(usize, usize), E> {
     let (cap, mut off, mut count) = (offsets.as_ref().map_or(len, |o| len.min(o.len())), 0usize, 0usize);
     while count < cap && off < buf.len() {
@@ -690,7 +687,7 @@ pub(super) fn parse_batch_idx<E>(buf: &[u8], len: usize, mut offsets: Option<&mu
     }
     Ok((count, off))
 }
-#[inline(always)]
+#[inline]
 pub(super) fn batch_parse_with(buf: &[u8], len: usize, offsets: Option<&mut [usize]>, mut parse_one: impl FnMut(&[u8], usize) -> Result<usize, Error>) -> Result<(usize, usize), Error> {
     parse_batch_idx(buf, len, offsets, |sl, idx| match parse_one(crate::span::capped_head(sl), idx) {
         Ok(n) => Ok(Some(n)),
@@ -699,7 +696,7 @@ pub(super) fn batch_parse_with(buf: &[u8], len: usize, offsets: Option<&mut [usi
         Err(e) => Err(e),
     })
 }
-#[inline(always)]
+#[inline]
 pub(super) fn batch_secure_with<O, S>(
     buf: &[u8], len: usize, outcomes: &mut [Option<O>], offsets: Option<&mut [usize]>, mut parse_one: impl FnMut(&[u8], usize) -> Result<S, crate::span::SecureError>, unpack: fn(S) -> Option<(O, usize)>,
 ) -> Result<(usize, usize), crate::span::SecureError> {
