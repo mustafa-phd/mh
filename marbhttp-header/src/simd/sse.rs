@@ -34,13 +34,12 @@ pub(crate) unsafe fn check_val_eol(ptr: *const u8, total: usize, at: usize) -> V
     unsafe {
         if at + 1 < total {
             let w = core::ptr::read_unaligned(ptr.add(at) as *const u16).to_le();
-            if w == u16::from_le_bytes(*b"\r\n") {
-                return ValEol::Done(at, true, at + 2);
-            }
-            if (w as u8) == b'\n' {
-                return ValEol::Done(at, false, at + 1);
-            }
-            return if (w as u8) == b'\t' || (w as u8) >= 0x80 { ValEol::Cont } else { ValEol::Inv };
+            return match w as u8 {
+                b'\r' if w == u16::from_le_bytes(*b"\r\n") => ValEol::Done(at, true, at + 2),
+                b'\n' => ValEol::Done(at, false, at + 1),
+                b'\t' | 0x80..=0xff => ValEol::Cont,
+                _ => ValEol::Inv,
+            };
         }
         match *ptr.add(at) {
             b'\n' => ValEol::Done(at, false, at + 1),
@@ -116,16 +115,10 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool, const IS_RESP: 
                 return Err(if hcur >= hend { Error::TooManyHeaders } else { Error::Incomplete }));
             let b = *ptr.add(colon_pos);
             if colon_pos == pos && matches!(b, b'\r' | b'\n') {
-                if b == b'\r' {
-                    ensure!(pos + 1 < total, Error::Incomplete);
-                    ensure!(*ptr.add(pos + 1) == b'\n', Error::Invalid);
-                    pos += 2;
-                } else {
-                    if FUSED {
-                        mask_state &= !4;
-                    }
-                    pos += 1;
+                if FUSED && b == b'\n' {
+                    mask_state &= !4;
                 }
+                pos = consume_eol(buf, pos, b == b'\r')?;
                 break;
             }
             if FUSED && b == b'_' {
