@@ -916,11 +916,19 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             let seg = eol.map_or(rem, |i| &rem[..i]);
             let needed = 1 + usize::from(!seg.is_empty());
             if batch.cnt + needed > N {
-                if let Some((cfg, fields, ev_bytes, wire)) = policy_state.take() {
-                    Self::validate_data_lines_budget(base_wire, rem, eol, cfg, fields, ev_bytes, wire)?;
-                    if trailing_nl {
-                        *wire = wire.saturating_add(1);
-                        bail_if!(base_wire.saturating_add(*wire as u64) > cfg.max_stream_bytes, SseWriteError::Sse(SE::StreamTooLarge));
+                if let Some((cfg, fields, ev_bytes, wire)) = policy_state.as_ref() {
+                    let max_lines = rem.len().saturating_add(1);
+                    let max_bytes = rem.len().saturating_mul(7).saturating_add(7 + usize::from(trailing_nl));
+                    let fits_bound = rem.len().saturating_add(6) <= cfg.max_line_bytes
+                        && fields.saturating_add(max_lines) <= cfg.max_fields_per_event
+                        && ev_bytes.saturating_add(max_bytes) <= cfg.max_event_bytes
+                        && base_wire.saturating_add(wire.saturating_add(max_bytes) as u64) <= cfg.max_stream_bytes;
+                    if !fits_bound && let Some((cfg, fields, ev_bytes, wire)) = policy_state.take() {
+                        Self::validate_data_lines_budget(base_wire, rem, eol, cfg, fields, ev_bytes, wire)?;
+                        if trailing_nl {
+                            *wire = wire.saturating_add(1);
+                            bail_if!(base_wire.saturating_add(*wire as u64) > cfg.max_stream_bytes, SseWriteError::Sse(SE::StreamTooLarge));
+                        }
                     }
                 }
                 batch.flush(writer)?;

@@ -2965,19 +2965,19 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
 }
 #[inline(never)]
 fn decode_chunked_driver_checked<'a, Out, E: From<BE>>(
-    buf: &'a [u8], cfg: (u64, usize, usize, bool), on_data: impl FnMut(&'a [u8]), on_empty: impl FnMut(usize) -> Out, on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, E>,
+    buf: &'a [u8], cfg: (u64, usize, usize, bool), on_data: impl FnMut(&'a [u8]), on_empty: &mut dyn FnMut(usize) -> Out, on_trl: &mut dyn FnMut(&'a [u8], usize, u64) -> Result<Out, E>,
 ) -> Result<Out, E> {
     decode_chunked_driver::<true, Out, E>(buf, cfg, on_data, on_empty, on_trl)
 }
 #[inline(always)]
 fn dispatch_chunked<'a, Out, P: BodyPolicy>(
-    buf: &'a [u8], policy: &P, on_data: impl FnMut(&'a [u8]), on_empty: impl FnMut(usize) -> Out, on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, P::Error>,
+    buf: &'a [u8], policy: &P, on_data: impl FnMut(&'a [u8]), mut on_empty: impl FnMut(usize) -> Out, mut on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, P::Error>,
 ) -> Result<Out, P::Error> {
     let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
     if buf.len() < 102_400 {
         decode_chunked_driver::<false, Out, P::Error>(buf, (mb, me, max_ext_total, st), on_data, on_empty, on_trl)
     } else {
-        decode_chunked_driver_checked(buf, (mb, me, max_ext_total, st), on_data, on_empty, on_trl)
+        decode_chunked_driver_checked(buf, (mb, me, max_ext_total, st), on_data, &mut on_empty, &mut on_trl)
     }
 }
 #[derive(Clone, Debug)]

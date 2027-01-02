@@ -283,3 +283,92 @@ fn secure_transcode_disabled_codec_negotiation_and_std_without_codecs() {
         }
     }
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn rfc9842_dcb_dcz_transcoding_guards_and_identity_header_fast_path() {
+    use marbhttp_body_secure::codec::{CodecError, CompressionLevel, ContentEncoding};
+    use marbhttp_body_secure::{ContentTranscoder, HeaderUpdates, SecureContentTranscoder, SecureTranscodeConfig, TranscodeAction, TranscodePlan, TranscodePolicy};
+
+    let tcfg = SecureTranscodeConfig::new().with_policy(TranscodePolicy::new().with_allow_dictionary_transcode(true));
+
+    // 1. Identity header -> identity target uses PassThrough (no pipeline buffer) and single-pass header parse.
+    let id_pt = tcfg.transcoder_for_header(b"identity", ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
+    assert!(id_pt.is_pass_through());
+    assert_eq!(id_pt.origin(), ContentEncoding::Identity);
+    assert_eq!(id_pt.target(), ContentEncoding::Identity);
+
+    // 2. Non-pass-through plans advertising dcb/dcz MUST be rejected without a dictionary.
+    for (ce, target) in [("dcb", ContentEncoding::Br), ("dcz", ContentEncoding::Zstd)] {
+        let plan = TranscodePlan {
+            origin: ContentEncoding::Identity,
+            target,
+            action: TranscodeAction::Encode(target),
+            headers: HeaderUpdates { content_encoding: Some(ce), add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
+        };
+        assert_eq!(ContentTranscoder::from_plan(&plan, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+        assert_eq!(SecureContentTranscoder::from_plan(&plan, CompressionLevel::Fast, tcfg).unwrap_err(), CodecError::UnsupportedEncoding);
+    }
+
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    fn run_all(codec: &mut impl marbhttp_body_secure::codec::StreamCodec, input: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let (mut in_pos, mut out, mut tmp) = (0usize, Vec::new(), [0u8; 512]);
+        loop {
+            let p = codec.process(&input[in_pos..], &mut tmp, true)?;
+            in_pos += p.consumed;
+            out.extend_from_slice(&tmp[..p.produced]);
+            if p.finished {
+                return Ok(out);
+            }
+        }
+    }
+
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    let dict_bytes = b"shared-dictionary-prefix-for-rfc9842-transcode-tests-0123456789";
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    let payload = b"shared-dictionary-prefix-for-rfc9842-transcode-tests-payload-body-repeated-shared-dictionary-prefix";
+
+    #[cfg(feature = "brotli")]
+    {
+        use marbhttp_body_secure::codec::{BrotliSharedDictionary, DCB_MAGIC};
+        let dict = BrotliSharedDictionary::new(dict_bytes).unwrap();
+        let plan_dcb = TranscodePlan {
+            origin: ContentEncoding::Identity,
+            target: ContentEncoding::Br,
+            action: TranscodeAction::Encode(ContentEncoding::Br),
+            headers: HeaderUpdates { content_encoding: Some("dcb"), add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
+        };
+        let mut enc = tcfg.transcoder_for_plan_with_dcb(&plan_dcb, dict.clone(), CompressionLevel::Fast).unwrap();
+        let dcb_wire = run_all(&mut enc, payload).unwrap();
+        assert_eq!(&dcb_wire[..4], &DCB_MAGIC);
+
+        let mut dec = tcfg.transcoder_for_dcb(dict, ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
+        assert_eq!(run_all(&mut dec, &dcb_wire).unwrap(), payload);
+
+        // Wrong dictionary hash must fail cleanly on decode.
+        let wrong_dict = BrotliSharedDictionary::new(b"different-dictionary-bytes-for-negative-test").unwrap();
+        let mut bad_dec = tcfg.transcoder_for_dcb(wrong_dict, ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
+        assert!(run_all(&mut bad_dec, &dcb_wire).is_err());
+    }
+
+    #[cfg(feature = "zstd")]
+    {
+        use marbhttp_body_secure::codec::DCZ_MAGIC;
+        let plan_dcz = TranscodePlan {
+            origin: ContentEncoding::Identity,
+            target: ContentEncoding::Zstd,
+            action: TranscodeAction::Encode(ContentEncoding::Zstd),
+            headers: HeaderUpdates { content_encoding: Some("dcz"), add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
+        };
+        let mut enc = tcfg.transcoder_for_plan_with_dcz(&plan_dcz, dict_bytes, CompressionLevel::Fast).unwrap();
+        let dcz_wire = run_all(&mut enc, payload).unwrap();
+        assert_eq!(&dcz_wire[..8], &DCZ_MAGIC);
+
+        let mut dec = tcfg.transcoder_for_dcz(dict_bytes, ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
+        assert_eq!(run_all(&mut dec, &dcz_wire).unwrap(), payload);
+
+        // Wrong dictionary hash must fail cleanly on decode.
+        let mut bad_dec = tcfg.transcoder_for_dcz(b"different-dictionary-bytes-for-negative-test", ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
+        assert!(run_all(&mut bad_dec, &dcz_wire).is_err());
+    }
+}

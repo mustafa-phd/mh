@@ -650,6 +650,29 @@ where
             }
         }
     }
+    fn coalesce_chunked_into<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, remaining: &mut u64, max_bytes: u64) -> Result<(), LimitedError<io::Error>> {
+        while !self.decoder.is_done() && !self.buf.buffered().is_empty() {
+            let slice = self.buf.buffered();
+            match self.decoder.step_chunked_with_trailers(slice, |tr| self.trailers.push((tr.name.to_vec(), tr.value.to_vec()))).map_err(|e| LimitedError::Inner(to_io_err(ErrorKind::InvalidData, e)))? {
+                Step::Data { data: more, consumed } => {
+                    let n = more.len();
+                    if CHECK && (n as u64) > *remaining {
+                        return Err(LimitedError::LimitExceeded(LengthLimitError { limit: max_bytes }));
+                    }
+                    dst.extend_from_slice(more);
+                    if CHECK {
+                        *remaining -= n as u64;
+                    }
+                    self.advance(consumed);
+                }
+                Step::End { consumed, .. } | Step::Incomplete { consumed } => {
+                    self.advance(consumed);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
     fn read_into_bounded<const CHECK: bool>(&mut self, dst: &mut std::vec::Vec<u8>, max_bytes: u64) -> Result<(), LimitedError<io::Error>> {
         let mut remaining = max_bytes;
         if let Some(exact) = self.size_hint().exact() {
@@ -688,6 +711,9 @@ where
                 n
             };
             self.consume(n);
+            if self.decoder.is_chunked_kind() && !self.decoder.is_done() && !self.buf.buffered().is_empty() {
+                self.coalesce_chunked_into::<CHECK>(dst, &mut remaining, max_bytes)?;
+            }
         }
         Ok(())
     }
@@ -1005,8 +1031,31 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
             return Ok(total_len);
         }
         let (hdr, hdr_start, _wire_len) = self.encoder.begin_vectored_chunk(total_len).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
+        let hdr_slice = &hdr[usize::from(hdr_start)..];
+        if total_len <= 500 {
+            fn write_coalesced_vectored<W: Write, const N: usize>(inner: &mut W, hdr_slice: &[u8], bufs: &[IoSlice<'_>]) -> io::Result<()> {
+                let mut tmp = [0u8; N];
+                let mut pos = hdr_slice.len();
+                tmp[..pos].copy_from_slice(hdr_slice);
+                for b in bufs {
+                    let s: &[u8] = b;
+                    if !s.is_empty() {
+                        tmp[pos..pos + s.len()].copy_from_slice(s);
+                        pos += s.len();
+                    }
+                }
+                tmp[pos..pos + 2].copy_from_slice(b"\r\n");
+                inner.write_all(&tmp[..pos + 2])
+            }
+            if total_len <= 116 {
+                write_coalesced_vectored::<W, 128>(&mut self.inner, hdr_slice, bufs)?;
+            } else {
+                write_coalesced_vectored::<W, 512>(&mut self.inner, hdr_slice, bufs)?;
+            }
+            return Ok(total_len);
+        }
         let mut batch = IoSliceBatch::<32>::new();
-        batch.push_one(&hdr[usize::from(hdr_start)..], &mut self.inner)?;
+        batch.push_one(hdr_slice, &mut self.inner)?;
         for s in bufs.iter().map(|b| &**b).filter(|s| !s.is_empty()).chain(core::iter::once(b"\r\n".as_slice())) {
             batch.push_one(s, &mut self.inner)?;
         }
