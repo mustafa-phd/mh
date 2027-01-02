@@ -2,6 +2,30 @@
 # Shared POSIX-sh compliance helpers for `.githooks/pre-commit`, `.githooks/pre-push`,
 # and local verification scripts. Must remain POSIX `sh` compatible (`sh -n` and `bash -n`).
 
+# Single source of truth for workspace crate & feature verification matrices.
+MH_H1_PKGS="-p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure"
+MH_H23_PKGS="-p marbhttp-h2 -p marbhttp-h3"
+MH_ALL_LIB_PKGS="${MH_H1_PKGS} ${MH_H23_PKGS}"
+MH_ALL_FEATURES_PKGS="${MH_H1_PKGS} -p marbhttp-h2"
+MH_H3_QUINN_FEATURES="std,quinn-proto,quinn-proto-ring,quinn"
+MH_HEADER_SECURE_ISOLATED_FEATURES="proto-h2-h3 crypto extensions pool std"
+MH_HEADER_SECURE_PAIRWISE_FEATURES="proto-h2-h3,crypto proto-h2-h3,extensions crypto,extensions extensions,pool"
+MH_BODY_CODEC_FEATURES="std deflate brotli zstd deflate,brotli deflate,zstd brotli,zstd"
+MH_H3_SLICE_FEATURES="quinn-proto quinn-proto-ring quinn"
+
+mh_check_lockfiles() {
+    _offline_flag=""
+    if [ "${1:-}" = "--offline" ] || [ "${CARGO_NET_OFFLINE:-}" = "true" ] || [ "${CARGO_NET_OFFLINE:-}" = "1" ]; then
+        _offline_flag="--no-deps"
+    fi
+    # shellcheck disable=SC2086
+    cargo metadata $_offline_flag --locked --format-version 1 >/dev/null || return $?
+    # shellcheck disable=SC2086
+    cargo metadata $_offline_flag --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null || return $?
+    # shellcheck disable=SC2086
+    cargo metadata $_offline_flag --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+}
+
 mh_check_standards_docs() {
     _tag="${1:-compliance}"
     for _doc in \

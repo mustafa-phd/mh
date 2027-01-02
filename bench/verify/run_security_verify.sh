@@ -96,6 +96,15 @@ cleanup() {
     if [ -n "${CRATE_FEATURES_META_CACHE:-}" ] && [ -f "$CRATE_FEATURES_META_CACHE" ]; then
         rm -f "$CRATE_FEATURES_META_CACHE"
     fi
+    if [ -n "${H3I_QLOG_TMP:-}" ] && [ -f "$H3I_QLOG_TMP" ]; then
+        rm -f "$H3I_QLOG_TMP"
+    fi
+    if [ -n "${QIR_ADAPTER_DIR:-}" ] && [ -d "$QIR_ADAPTER_DIR" ]; then
+        rm -rf "$QIR_ADAPTER_DIR"
+    fi
+    if [ -n "${QPACK_WORK_DIR:-}" ] && [ -d "$QPACK_WORK_DIR" ]; then
+        rm -rf "$QPACK_WORK_DIR"
+    fi
     exit "$rc"
 }
 trap 'on_err "${LINENO:-}" "${BASH_COMMAND:-}"' ERR
@@ -1017,8 +1026,8 @@ EOF
         fi
     done
 
-    cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    cargo metadata --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    cargo metadata --no-deps --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 
     # Strict mode must never record PASS from built-in fallbacks when external wire oracles are absent,
     # and compliance_summary must never report SKIP/FAIL checks as verified.
@@ -1605,19 +1614,23 @@ bash bench/verify/check_bytesink_bloat.sh
 record_result "Core" "check_bytesink_bloat.sh" "PASS" "ByteSink .text bloat ratio within threshold"
 
 printf '  [run] pure no_std tests (HTTP/1.x split from marbhttp-h2/marbhttp-h3 so alloc does not unify)\n'
-cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
-cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
+# shellcheck disable=SC2086
+cargo test --no-default-features --lib --tests $MH_H1_PKGS
+# shellcheck disable=SC2086
+cargo test --no-default-features --lib --tests $MH_H23_PKGS
 record_result "Core" "pure no_std tests" "PASS" "split --no-default-features HTTP/1.x and H2/H3 tests passed"
 
 printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure, marbhttp-h2, marbhttp-h3)\n'
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3
+# shellcheck disable=SC2086
+cargo test --no-default-features --features alloc --lib --tests $MH_ALL_LIB_PKGS
 record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed (HTTP/1.x + H2 + H3)"
 
-printf '  [run] all-features tests (HTTP/1.x + H2 --all-features, H3 --features std,quinn-proto,quinn-proto-ring,quinn clippy + tests)\n'
-cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2
-cargo clippy --no-deps -p marbhttp-h3 --features std,quinn-proto,quinn-proto-ring,quinn --all-targets -- -D warnings
-cargo test --features std,quinn-proto,quinn-proto-ring,quinn --lib --tests -p marbhttp-h3
-record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and H3 --features std,quinn-proto,quinn-proto-ring,quinn clippy + tests passed"
+printf '  [run] all-features tests (HTTP/1.x + H2 --all-features, H3 --features %s clippy + tests)\n' "$MH_H3_QUINN_FEATURES"
+# shellcheck disable=SC2086
+cargo test --all-features --lib --tests $MH_ALL_FEATURES_PKGS
+cargo clippy --no-deps -p marbhttp-h3 --features "$MH_H3_QUINN_FEATURES" --all-targets -- -D warnings
+cargo test --features "$MH_H3_QUINN_FEATURES" --lib --tests -p marbhttp-h3
+record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and H3 --features ${MH_H3_QUINN_FEATURES} clippy + tests passed"
 
 printf '  [run] simd-tier-override, tokio-async clippy, isolated/pairwise header-secure, body/body-secure codecs & H3 quinn slices\n'
 if crate_has_features marbhttp-header "simd-tier-override"; then
@@ -1629,14 +1642,14 @@ fi
 if crate_has_features marbhttp-h2 "tokio-async"; then
     cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
 fi
-for hs_feat in proto-h2-h3 crypto extensions pool std proto-h2-h3,crypto proto-h2-h3,extensions crypto,extensions extensions,pool; do
+for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES $MH_HEADER_SECURE_PAIRWISE_FEATURES; do
     if crate_has_features marbhttp-header-secure "$hs_feat"; then
         cargo check --no-default-features --features "$hs_feat" -p marbhttp-header-secure --lib --tests
     else
         printf '  [skip-feature] marbhttp-header-secure lacks feature(s): %s\n' "$hs_feat"
     fi
 done
-for codec_feat in std deflate brotli zstd deflate,brotli deflate,zstd brotli,zstd; do
+for codec_feat in $MH_BODY_CODEC_FEATURES; do
     if crate_has_features marbhttp-body "$codec_feat"; then
         cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
     else
@@ -1649,7 +1662,7 @@ for codec_feat in std deflate brotli zstd deflate,brotli deflate,zstd brotli,zst
         printf '  [skip-feature] marbhttp-body-secure lacks feature(s): %s\n' "$codec_feat"
     fi
 done
-for h3_feat in quinn-proto quinn-proto-ring quinn; do
+for h3_feat in $MH_H3_SLICE_FEATURES; do
     if crate_has_features marbhttp-h3 "$h3_feat"; then
         cargo check --no-default-features --features "$h3_feat" -p marbhttp-h3 --lib --tests
     else
@@ -2035,10 +2048,11 @@ if [ -n "$H3SPEC_BIN" ] || [ -n "$H3I_BIN" ]; then
     fi
     if [ -n "$H3I_BIN" ]; then
         printf '  [run] h3i against proto_harness --h3-quic-server 127.0.0.1:%s\n' "$H3_QUIC_PORT"
-        h3i_qlog_tmp="$(mktemp "${TMPDIR:-/tmp}/mh_h3i_replay.XXXXXX.sqlog")"
+        H3I_QLOG_TMP="$(mktemp "${TMPDIR:-/tmp}/mh_h3i_replay.XXXXXX.sqlog")"
         h3i_rc=0
-        run_h3i_against_server "$H3I_BIN" "${TARGET_DIR}/release/proto_harness" "$H3_QUIC_PORT" "$h3i_qlog_tmp" || h3i_rc=$?
-        rm -f "$h3i_qlog_tmp"
+        run_h3i_against_server "$H3I_BIN" "${TARGET_DIR}/release/proto_harness" "$H3_QUIC_PORT" "$H3I_QLOG_TMP" || h3i_rc=$?
+        rm -f "$H3I_QLOG_TMP"
+        H3I_QLOG_TMP=""
         if [ "$h3i_rc" -ne 0 ]; then
             kill "$H3_QUIC_SRV_PID" 2>/dev/null || true
             wait "$H3_QUIC_SRV_PID" 2>/dev/null || true
@@ -2068,12 +2082,13 @@ elif [ -n "${QUIC_INTEROP_DIR:-}" ] && [ -x "${QUIC_INTEROP_DIR}/run.py" ]; then
     QUIC_INTEROP_BIN="${QUIC_INTEROP_DIR}/run.py"
 fi
 if [ -n "$QUIC_INTEROP_BIN" ]; then
-    qir_adapter_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_quic_interop.XXXXXX")"
-    qir_impls_json="$(prepare_quic_interop_adapter "$qir_adapter_dir" "${TARGET_DIR_ABS}/release/proto_harness")"
+    QIR_ADAPTER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mh_quic_interop.XXXXXX")"
+    qir_impls_json="$(prepare_quic_interop_adapter "$QIR_ADAPTER_DIR" "${TARGET_DIR_ABS}/release/proto_harness")"
     printf '  [run] quic-interop-runner (%s) with adapter %s\n' "$QUIC_INTEROP_BIN" "$qir_impls_json"
     qir_rc=0
-    run_quic_interop_runner "$QUIC_INTEROP_BIN" "$qir_adapter_dir" "$qir_impls_json" "handshake,http3" || qir_rc=$?
-    rm -rf "$qir_adapter_dir"
+    run_quic_interop_runner "$QUIC_INTEROP_BIN" "$QIR_ADAPTER_DIR" "$qir_impls_json" "handshake,http3" || qir_rc=$?
+    rm -rf "$QIR_ADAPTER_DIR"
+    QIR_ADAPTER_DIR=""
     if [ "$qir_rc" -ne 0 ]; then
         record_result "RFC/Conformance" "quic-interop-runner" "FAIL" "quic-interop-runner failed (exit ${qir_rc})"
         echo "error: quic-interop-runner failed (exit $qir_rc)" >&2
@@ -2116,10 +2131,11 @@ fi
 LS_QPACK_ORACLE_BIN="$(resolve_qpack_oracle_bin || true)"
 if [ -n "$LS_QPACK_ORACLE_BIN" ]; then
     printf '  [run] QPACK wire differential check (%s vs proto_harness --qpack-decode-qifs)\n' "$LS_QPACK_ORACLE_BIN"
-    qpack_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_qpack_diff.XXXXXX")"
+    QPACK_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mh_qpack_diff.XXXXXX")"
     qpack_rc=0
-    run_qpack_diff_oracle "$LS_QPACK_ORACLE_BIN" "${TARGET_DIR}/release/proto_harness" "$qpack_work_dir" || qpack_rc=$?
-    rm -rf "$qpack_work_dir"
+    run_qpack_diff_oracle "$LS_QPACK_ORACLE_BIN" "${TARGET_DIR}/release/proto_harness" "$QPACK_WORK_DIR" || qpack_rc=$?
+    rm -rf "$QPACK_WORK_DIR"
+    QPACK_WORK_DIR=""
     if [ "$qpack_rc" -ne 0 ]; then
         record_result "RFC/Conformance" "ls-qpack (QPACK wire diff)" "FAIL" "QPACK wire differential oracle failed (exit ${qpack_rc})"
         echo "error: QPACK wire differential oracle failed (exit $qpack_rc)" >&2

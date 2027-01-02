@@ -9,9 +9,9 @@ cd "$ROOT_DIR"
 
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 TARGET_DIR="${TARGET_DIR%/}"
-H1_PKG_FLAGS="-p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure"
-H23_PKG_FLAGS="-p marbhttp-h2 -p marbhttp-h3"
-H3_QUINN_FEATURES="std,quinn-proto,quinn-proto-ring,quinn"
+H1_PKG_FLAGS="$MH_H1_PKGS"
+H23_PKG_FLAGS="$MH_H23_PKGS"
+H3_QUINN_FEATURES="$MH_H3_QUINN_FEATURES"
 
 run_step() {
     printf '[pre-push] %s\n' "$*"
@@ -29,9 +29,7 @@ run_step() {
 }
 
 check_lockfile() {
-    cargo metadata --locked --format-version 1 >/dev/null || return $?
-    cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null || return $?
-    cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    mh_check_lockfiles
 }
 
 check_standards_compliance() {
@@ -45,18 +43,20 @@ check_rustfmt_fuzz() {
 }
 
 check_rustfmt_competitors() {
-    _comp_rc=0
-    _comp_list="$(mktemp)"
-    git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs' > "$_comp_list"
-    while IFS= read -r _comp_rs; do
-        [ -f "$_comp_rs" ] || continue
-        if ! rustfmt --config-path rustfmt.toml --edition 2024 < "$_comp_rs" | diff -u "$_comp_rs" - >&2; then
-            printf '[pre-push] FAILED: rustfmt drift in %s\n' "$_comp_rs" >&2
-            _comp_rc=1
-        fi
-    done < "$_comp_list"
-    rm -f "$_comp_list"
-    return "$_comp_rc"
+    (
+        _comp_rc=0
+        _comp_list="$(mktemp "${TMPDIR:-/tmp}/mh_comp_rs.XXXXXX")"
+        trap 'rm -f "$_comp_list"' EXIT INT TERM
+        git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs' > "$_comp_list"
+        while IFS= read -r _comp_rs; do
+            [ -f "$_comp_rs" ] || continue
+            if ! rustfmt --config-path rustfmt.toml --edition 2024 < "$_comp_rs" | diff -u "$_comp_rs" - >&2; then
+                printf '[pre-push] FAILED: rustfmt drift in %s\n' "$_comp_rs" >&2
+                _comp_rc=1
+            fi
+        done < "$_comp_list"
+        exit "$_comp_rc"
+    )
 }
 
 check_build_fuzz() {

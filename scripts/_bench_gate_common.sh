@@ -2,8 +2,8 @@
 # Shared CLI/target validation helpers for benchmark gate scripts
 # (`scripts/perf_stat_gate.sh` and `scripts/pgo_bolt_gate.sh`).
 
-DEFAULT_BINS="allbench,bodybench,h2bench,h3bench,framingbench"
-SUPPORTED_BINS="allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench"
+DEFAULT_BINS="allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench"
+SUPPORTED_BINS="allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench,httpbin_mh"
 
 gate_require_val() {
     local tag="$1"
@@ -48,7 +48,7 @@ gate_parse_bins() {
     local b
     for b in "${BINS[@]}"; do
         case "$b" in
-            allbench|bodybench|h2bench|h3bench|framingbench|e2e_bench) ;;
+            allbench|bodybench|h2bench|h3bench|framingbench|e2e_bench|httpbin_mh) ;;
             *)
                 printf '[%s] ERROR: unsupported benchmark binary: %s (expected one of %s)\n' \
                     "$tag" "$b" "$SUPPORTED_BINS" >&2
@@ -56,6 +56,137 @@ gate_parse_bins() {
                 ;;
         esac
     done
+}
+
+# Populates `GATE_FEATURE_ARGS` array with `--features h3-quic` whenever any
+# H3/QUIC-capable target (`h3bench` or `e2e_bench`) is in the provided bin list.
+gate_bench_feature_args() {
+    GATE_FEATURE_ARGS=()
+    local b
+    for b in "$@"; do
+        case "$b" in
+            h3bench|e2e_bench)
+                GATE_FEATURE_ARGS=(--features h3-quic)
+                return 0
+                ;;
+        esac
+    done
+}
+
+# Runs a deterministic fixed-iteration HTTP/1.1 keep-alive workload against a
+# local `httpbin_mh` binary, writing schema_version=1 benchmark JSON to `json_out`.
+# When `perf_csv_out` is non-empty, wraps the `httpbin_mh` server under `perf stat`.
+gate_run_httpbin_workload() {
+    local bin_path="$1"
+    local iters="$2"
+    local json_out="$3"
+    local perf_csv_out="${4:-}"
+    local perf_events="${5:-cycles,instructions,L1-dcache-load-misses,branch-misses,LLC-load-misses}"
+    local prof_file="${6:-}"
+
+    (
+        local port srv_pid=""
+        port="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+        _cleanup_httpbin() {
+            if [ -n "$srv_pid" ]; then
+                kill -TERM "$srv_pid" 2>/dev/null || true
+                wait "$srv_pid" 2>/dev/null || true
+                srv_pid=""
+            fi
+        }
+        trap '_cleanup_httpbin' EXIT INT TERM
+
+        if [ -n "$perf_csv_out" ]; then
+            BIND="127.0.0.1:${port}" WORKERS=1 perf stat -x , -e "$perf_events" -o "$perf_csv_out" -- "$bin_path" >/dev/null 2>&1 &
+        elif [ -n "$prof_file" ]; then
+            BIND="127.0.0.1:${port}" WORKERS=1 LLVM_PROFILE_FILE="$prof_file" "$bin_path" >/dev/null 2>&1 &
+        else
+            BIND="127.0.0.1:${port}" WORKERS=1 "$bin_path" >/dev/null 2>&1 &
+        fi
+        srv_pid=$!
+
+        local i=0 ready=0
+        while [ "$i" -lt 100 ]; do
+            if ! kill -0 "$srv_pid" 2>/dev/null; then
+                echo "[bench-gate] ERROR: httpbin_mh exited before listening on 127.0.0.1:${port}" >&2
+                exit 1
+            fi
+            if python3 -B -c "import socket, sys; s=socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=0.1); s.close()" "$port" 2>/dev/null; then
+                ready=1
+                break
+            fi
+            sleep 0.05
+            i=$((i + 1))
+        done
+        if [ "$ready" -ne 1 ]; then
+            echo "[bench-gate] ERROR: timed out waiting for httpbin_mh on 127.0.0.1:${port}" >&2
+            exit 1
+        fi
+
+        python3 -B - "$port" "$iters" "$json_out" <<'PY'
+import json, socket, sys, time
+
+port = int(sys.argv[1])
+iters = int(sys.argv[2])
+out_path = sys.argv[3]
+
+cases = [
+    ("httpbin_mh_get", b"GET /get?bench=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"),
+    ("httpbin_mh_headers", b"GET /headers HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"),
+    ("httpbin_mh_bytes_4k", b"GET /bytes/4096 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"),
+    ("httpbin_mh_gzip", b"GET /gzip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"),
+]
+
+def recv_response(sock, buf):
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise RuntimeError("unexpected EOF reading headers")
+        buf += chunk
+    head_end = buf.index(b"\r\n\r\n") + 4
+    cl = 0
+    for line in buf[:head_end - 4].split(b"\r\n")[1:]:
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":", 1)[1].strip())
+            break
+    total = head_end + cl
+    while len(buf) < total:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise RuntimeError("unexpected EOF reading body")
+        buf += chunk
+    return buf[total:]
+
+results = []
+with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    buf = bytearray()
+    for key, req in cases:
+        for _ in range(min(16, iters)):
+            sock.sendall(req)
+            buf = recv_response(sock, buf)
+        t0 = time.perf_counter_ns()
+        for _ in range(iters):
+            sock.sendall(req)
+            buf = recv_response(sock, buf)
+        dt = max(1, time.perf_counter_ns() - t0)
+        results.append({
+            "key": key,
+            "payload_bytes": len(req),
+            "ns_per_iter": round(dt / iters, 3),
+            "requests": iters,
+            "role": "gated",
+        })
+
+doc = {"binary": "httpbin_mh", "schema_version": 1, "results": results}
+if out_path == "-":
+    sys.stdout.write(json.dumps(doc) + "\n")
+else:
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+        fh.write("\n")
+PY
+    )
 }
 
 # Ensures `-C target-cpu=native` is enabled for hardware/PGO benchmark builds
