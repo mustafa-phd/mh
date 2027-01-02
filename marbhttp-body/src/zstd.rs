@@ -978,7 +978,7 @@ struct ZstdDecoderDictInner {
     tables: Option<DictEntropyTables>,
     content: Vec<u8>,
 }
-fn parse_fse_table_with_raw(raw: &mut [FseEntry; 512], data: &[u8], max_symbol: usize, max_log: u8) -> Result<(u8, usize, usize), CE> {
+fn parse_fse_raw(data: &[u8], max_symbol: usize, max_log: u8, raw: &mut [FseEntry; 512]) -> Result<(u8, usize, usize), CE> {
     let mut probs = [0i16; 64];
     let (accuracy_log, sym_count, bytes_read) = read_fse_header(data, max_symbol, max_log, &mut probs)?;
     let table_size = 1usize << accuracy_log;
@@ -996,9 +996,14 @@ fn bake_fse_into(dst_buf: &mut Vec<SeqFseEntry>, raw: &[FseEntry], kind: SeqKind
 }
 fn parse_fse_table_into(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind) -> Result<(u8, usize, usize), CE> {
     let mut raw = [EMPTY_FSE_ENTRY; 512];
-    let (accuracy_log, table_size, bytes_read) = parse_fse_table_with_raw(&mut raw, data, max_symbol, max_log)?;
+    let (accuracy_log, table_size, bytes_read) = parse_fse_raw(data, max_symbol, max_log, &mut raw)?;
     bake_fse_into(dst_buf, &raw[..table_size], kind);
     Ok((accuracy_log, table_size, bytes_read))
+}
+fn bake_fse_vec(raw: &[FseEntry], kind: SeqKind) -> Vec<SeqFseEntry> {
+    let mut dst = Vec::with_capacity(raw.len());
+    bake_fse_into(&mut dst, raw, kind);
+    dst
 }
 type ParsedDictCore<'a, T> = (u32, T, [usize; 3], &'a [u8]);
 fn parse_formatted_dict_core<'a, O, M, L, T>(
@@ -1011,15 +1016,15 @@ fn parse_formatted_dict_core<'a, O, M, L, T>(
     let mut huff = HuffTable::new();
     pos += huff.build_from_tree_description(&bytes[pos..])?;
     let mut raw = [EMPTY_FSE_ENTRY; 512];
-    let (of_log, of_sz, of_n) = parse_fse_table_with_raw(&mut raw, &bytes[pos..], 31, MAX_OF_LOG)?;
-    let of_tbl = build_of(of_log, &raw[..of_sz]);
+    let (of_log, of_sz, of_n) = parse_fse_raw(&bytes[pos..], 31, MAX_OF_LOG, &mut raw)?;
     pos += of_n;
-    let (ml_log, ml_sz, ml_n) = parse_fse_table_with_raw(&mut raw, &bytes[pos..], ZSTD_SEQ_TABLES.ml_base.len() - 1, MAX_ML_LOG)?;
-    let ml_tbl = build_ml(ml_log, &raw[..ml_sz]);
+    let of = build_of(of_log, &raw[..of_sz]);
+    let (ml_log, ml_sz, ml_n) = parse_fse_raw(&bytes[pos..], ZSTD_SEQ_TABLES.ml_base.len() - 1, MAX_ML_LOG, &mut raw)?;
     pos += ml_n;
-    let (ll_log, ll_sz, ll_n) = parse_fse_table_with_raw(&mut raw, &bytes[pos..], ZSTD_SEQ_TABLES.ll_base.len() - 1, MAX_LL_LOG)?;
-    let ll_tbl = build_ll(ll_log, &raw[..ll_sz]);
+    let ml = build_ml(ml_log, &raw[..ml_sz]);
+    let (ll_log, ll_sz, ll_n) = parse_fse_raw(&bytes[pos..], ZSTD_SEQ_TABLES.ll_base.len() - 1, MAX_LL_LOG, &mut raw)?;
     pos += ll_n;
+    let ll = build_ll(ll_log, &raw[..ll_sz]);
     bail_if!(pos + 12 > bytes.len(), CE::InvalidData);
     let r0 = le_u32(bytes, pos) as usize;
     let r1 = le_u32(bytes, pos + 4) as usize;
@@ -1028,7 +1033,7 @@ fn parse_formatted_dict_core<'a, O, M, L, T>(
     let content = &bytes[pos..];
     bail_if!(content.is_empty(), CE::InvalidData);
     bail_if!(r0 == 0 || r1 == 0 || r2 == 0 || r0 > content.len() || r1 > content.len() || r2 > content.len(), CE::InvalidData);
-    Ok((dict_id, finish(huff, of_tbl, ml_tbl, ll_tbl), [r0, r1, r2], content))
+    Ok((dict_id, finish(huff, of, ml, ll), [r0, r1, r2], content))
 }
 fn parse_formatted_dict_for_encoder(bytes: &[u8]) -> Result<ParsedDictCore<'_, ZstdEncEntropyState>, CE> {
     parse_formatted_dict_core(bytes, FseEncTable::<29, 256>::from_dec, FseEncTable::<53, 512>::from_dec, FseEncTable::<36, 512>::from_dec, |huff, of, ml, ll| ZstdEncEntropyState {
@@ -1038,17 +1043,12 @@ fn parse_formatted_dict_for_encoder(bytes: &[u8]) -> Result<ParsedDictCore<'_, Z
         ll,
     })
 }
-fn bake_dict_seq_table(log: u8, raw: &[FseEntry], kind: SeqKind) -> (u8, Vec<SeqFseEntry>) {
-    let mut seq = Vec::with_capacity(raw.len());
-    bake_fse_into(&mut seq, raw, kind);
-    (log, seq)
-}
 fn parse_formatted_dict_parts(bytes: &[u8]) -> Result<ParsedDictCore<'_, DictEntropyTables>, CE> {
     parse_formatted_dict_core(
         bytes,
-        |log, raw| bake_dict_seq_table(log, raw, SeqKind::Of),
-        |log, raw| bake_dict_seq_table(log, raw, SeqKind::Ml),
-        |log, raw| bake_dict_seq_table(log, raw, SeqKind::Ll),
+        |log, raw| (log, bake_fse_vec(raw, SeqKind::Of)),
+        |log, raw| (log, bake_fse_vec(raw, SeqKind::Ml)),
+        |log, raw| (log, bake_fse_vec(raw, SeqKind::Ll)),
         |huff, (of_log, of_entries), (ml_log, ml_entries), (ll_log, ll_entries)| DictEntropyTables { huff, of_entries, of_log, ml_entries, ml_log, ll_entries, ll_log },
     )
 }

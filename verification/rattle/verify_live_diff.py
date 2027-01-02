@@ -148,8 +148,8 @@ def _translate_term(term: str, param_types: dict[str, str], ret_type: str, res_v
         return None
     if re.search(r"_spec\b|_go\b", t):
         return None
-    # Replace length x.now / length x
-    t = re.sub(r"\blength\s+([A-Za-z_][A-Za-z0-9_]*)\.now\b", r"(\1.len() as i128)", t)
+    # Replace length x.now / length x.old / length x.new / length x
+    t = re.sub(r"\blength\s+([A-Za-z_][A-Za-z0-9_]*)\.(?:now|old|new)\b", r"(\1.len() as i128)", t)
     t = re.sub(r"\blength\s+([A-Za-z_][A-Za-z0-9_]*)\b", r"(\1.len() as i128)", t)
     if re.search(r"\bresult\.(\d+)\b", t):
         if not ret_type.startswith("("):
@@ -2246,294 +2246,135 @@ fn wave124_f8_live_differential_contracts() {
 }
 
 #[test]
-fn wave124_f9_live_differential_contracts() {
-    // Domain 1: zstd_brotli_deflate (Wave 124-B5 lazy boxed ZstdEncEntropyState, PrevEntropyRef, CodecWriter, ContentTranscoder, Brotli/Zstd web-8K)
-    assert!(
-        body_codecs_lz77_contracts::lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop(&[0, 1, 3, 5], &[0, 128, 0, 64], &[0, 4, 0, 2], 4096, 64).is_some()
-    );
-    assert_eq!(
-        body_codecs_lz77_contracts::lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop(&[0, 1], &[0, 8192], &[0, 1], 4096, 64),
-        None
-    );
-    assert!(
-        body_codecs_lz77_contracts::lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop(&[0, 1, 5], &[256, 128, 128], &[4, 2, 2], 4096, 64).is_some()
-    );
-    assert!(
-        body_codecs_lz77_contracts::lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop(&[0, 1, 2, 3], &[0, 512, 128, 0], &[0, 4, 1, 0], 8192, 64).is_some()
-    );
-    assert!(
-        body_codecs_lz77_contracts::lz_f9_transcode_parse_outermost_encoding_into_fsm_loop(&[0, 1, 5], &[128, 64, 64], &[2, 1, 1], 4096, 32).is_some()
-    );
-    assert!(
-        body_decompression_contracts::dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop(&[0, 1, 3], &[0, 1024, 0], &[0, 8, 0], 8192, 128).is_some()
-    );
-    assert_eq!(
-        body_decompression_contracts::dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop(&[0, 1], &[0, 16384], &[0, 1], 8192, 128),
-        None
-    );
-    assert!(
-        body_decompression_contracts::dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop(&[0, 1, 5], &[1024, 512, 512], &[8, 4, 4], 8192, 128).is_some()
-    );
-    assert!(
-        body_decompression_contracts::dec_f9_codec_from_header_outer_guarded_fsm_loop(&[0, 1, 5], &[256, 128, 128], &[1, 1, 1], 4096, 32).is_some()
-    );
+fn stage2_mutable_output_slice_live_differential_contracts() {
+    // Domain 1: zstd_brotli_deflate (&mut [u8] LZ77 overlapping window copy + RFC 1951 stored DEFLATE)
+    let mut lz_buf = [0u8; 16];
+    lz_buf[0] = b'A';
+    lz_buf[1] = b'B';
+    assert_eq!(body_codecs_lz77_contracts::lz77_window_copy_into_slice(&mut lz_buf, 2, 2, 6), Some(8));
+    assert_eq!(&lz_buf[..8], b"ABABABAB");
+    assert_eq!(body_codecs_lz77_contracts::lz77_window_copy_into_slice(&mut lz_buf, 2, 0, 2), None);
+    assert_eq!(body_codecs_lz77_contracts::lz77_window_copy_into_slice(&mut lz_buf, 2, 3, 2), None);
 
-    // Domain 2: chunked_http1_http2 (Wave 124-B5 SseWriter/SecureSseWriter EOL & vectored batching, H1/H2/SIMD/anti-smuggling/cache)
-    assert!(
-        digest_timeout_streaming_contracts::dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop(&[0, 1, 3], &[0, 256, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        digest_timeout_streaming_contracts::dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop(&[0, 1], &[0, 8192], &[0, 1], 4096, 64),
-        None
-    );
-    assert!(
-        digest_timeout_streaming_contracts::dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop(&[0, 1, 5], &[128, 64, 64], &[2, 1, 1], 4096, 64).is_some()
-    );
-    assert!(
-        digest_timeout_streaming_contracts::dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop(&[0, 1, 5], &[128, 64, 64], &[1, 1, 1], 4096, 64).is_some()
-    );
-    assert!(
-        digest_timeout_streaming_contracts::dts_f9_secure_sse_writer_policy_counters_fsm_loop(&[0, 1, 5], &[128, 64, 64], &[2, 1, 1], 4096, 64).is_some()
-    );
-    assert!(
-        anti_smuggling_contracts::smug_f9_validate_fused_scan_framing_state_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert!(
-        chunked_body_contracts::chk_f9_body_frame_data_trailer_transitions_fsm_loop(&[0, 1, 3], &[0, 256, 0], &[0, 2, 0], 8192, 64).is_some()
-    );
-    assert!(
-        header_contracts::hdr_f9_lazy_head_batch_with_offsets_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert!(
-        http1_framing_contracts::h1_f9_http1_encode_validate_one_header_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert!(
-        http2_contracts::h2_f9_h2_frame_header_raw_write_9_fsm_loop(&[0, 1, 3], &[0, 512, 0], &[0, 4, 0], 16384, 128).is_some()
-    );
-    assert_eq!(
-        http2_contracts::h2_f9_h2_frame_header_raw_write_9_fsm_loop(&[1], &[64], &[1], 16384, 128),
-        None
-    );
-    assert!(
-        http2_h3_wave92_contracts::w92_f9_h3_conn_goaway_stream_disposition_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert!(
-        simd_header_contracts::simd_f9_avx2_ctl_core_fast_alnum_dash_fsm_loop(&[0, 1, 3], &[0, 96, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
-    assert!(
-        web_security_cache_contracts::wsc_f9_cors_origin_method_mask_headers_fsm_loop(&[0, 1, 3], &[0, 96, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
+    let stored_deflate = b"\x01\x05\x00\xfa\xffhello";
+    let mut def_live = DeflateDecoder::new();
+    let mut def_live_out = [0u8; 16];
+    let live_step = def_live.process(stored_deflate, &mut def_live_out, true).unwrap();
+    let mut def_mod_out = [0u8; 16];
+    let mod_w = body_decompression_contracts::deflate_stored_blocks_decode_into_slice(stored_deflate, &mut def_mod_out).unwrap();
+    assert_eq!(mod_w, live_step.produced);
+    assert_eq!(&def_mod_out[..mod_w], &def_live_out[..live_step.produced]);
+    assert_eq!(body_decompression_contracts::deflate_stored_blocks_decode_into_slice(b"\x01\x03\x00\x00\x00abc", &mut def_mod_out), None);
 
-    // Domain 3: cookie_auth_http_sig
-    assert!(
-        cookie_binary_http_arena_contracts::cba_f9_cookie_multi_iter_bad_octet16_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        cookie_binary_http_arena_contracts::cba_f9_cookie_multi_iter_bad_octet16_fsm_loop(&[0, 1], &[0, 8192], &[0, 1], 4096, 64),
-        None
-    );
-    assert!(
-        header_secure_auth_sig_contracts::auth_f9_auth_scheme_param_iter_credentials_fsm_loop(&[0, 1, 3], &[0, 96, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
-    assert!(
-        header_secure_auth_sig_contracts::auth_f9_ohttp_hpke_kem_kdf_aead_key_config_fsm_loop(&[0, 1, 5], &[64, 32, 32], &[2, 1, 1], 2048, 32).is_some()
-    );
+    // Domain 2: uri_range (&mut [u8] percent-decoding 1:1 with live form_decode_cow)
+    let mut uri_out = [0u8; 64];
+    for raw in [b"hello+world%21".as_slice(), b"a%2Fb%3Dc", b"plain_text"] {
+        let live = form_decode_cow(raw).unwrap();
+        let w = uri_range_contracts::uri_percent_decode_into_slice(raw, true, &mut uri_out).unwrap();
+        assert_eq!(&uri_out[..w], live.as_ref());
+    }
+    assert_eq!(uri_range_contracts::uri_percent_decode_into_slice(b"bad%2", true, &mut uri_out), None);
 
-    // Domain 4: quic_h3
-    assert!(
-        http3_quic_contracts::h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop(&[0, 1, 3], &[0, 256, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        http3_quic_contracts::h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop(&[6], &[0], &[0], 4096, 64),
-        None
-    );
-    assert!(
-        h3_transport_quic_contracts::h3t_f9_transport_restore_guard_flush_bidi_fsm_loop(&[0, 1, 3], &[0, 1200, 0], &[0, 2, 0], 65535, 64).is_some()
-    );
+    // Domain 3: qpack_hpack_huffman (&mut [u8] HPACK prefixed integer encoder 1:1 with live decode_prefixed_int)
+    let mut hp_out = [0u8; 16];
+    for &(val, pbits) in &[(0u64, 5u8), (30, 5), (31, 5), (1337, 5), (65535, 7)] {
+        let w = header_compression_contracts::hpack_encode_prefixed_int_into_slice(val, pbits, 0x00, &mut hp_out).unwrap();
+        let (dec_v, dec_n) = decode_prefixed_int(&hp_out[..w], pbits).unwrap();
+        assert_eq!(dec_v, val);
+        assert_eq!(dec_n, w);
+    }
 
-    // Domain 5: uri_range
-    assert!(
-        uri_range_contracts::uri_f9_uri_swar_pchar_bad_host_port_fsm_loop(&[0, 1, 3], &[0, 64, 0], &[0, 2, 0], 2048, 32).is_some()
-    );
-    assert_eq!(
-        uri_range_contracts::uri_f9_uri_swar_pchar_bad_host_port_fsm_loop(&[0, 1], &[0, 4096], &[0, 1], 2048, 32),
-        None
-    );
+    // Domain 4: quic_h3 (&mut [u8] QUIC varint & MASQUE datagram 1:1 with live marbhttp_h3)
+    let mut vi_live = [0u8; 8];
+    let mut vi_mod = [0u8; 8];
+    for &v in &[0u64, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824, 0x3FFF_FFFF_FFFF_FFFF] {
+        let ln = encode_varint(v, &mut vi_live).unwrap();
+        let mn = http3_quic_contracts::quic_encode_varint_into_slice(v, &mut vi_mod).unwrap();
+        assert_eq!(mn, ln);
+        assert_eq!(&vi_mod[..mn], &vi_live[..ln]);
+    }
+    let mut m_live = Vec::new();
+    let mut m_mod = [0u8; 32];
+    let m_ln = encode_h3_masque_datagram(12, 0, b"quic-dgram", &mut m_live).unwrap();
+    let m_mn = h3_transport_quic_contracts::h3_masque_encode_datagram_into_slice(3, 0, b"quic-dgram", &mut m_mod).unwrap();
+    assert_eq!(m_mn, m_ln);
+    assert_eq!(&m_mod[..m_mn], &m_live[..m_ln]);
 
-    // Domain 6: multipart
-    assert!(
-        multipart_contracts::mp_f9_multipart_field_rule_hash_slot_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        multipart_contracts::mp_f9_multipart_field_rule_hash_slot_fsm_loop(&[0, 1], &[0, 8192], &[0, 1], 4096, 64),
-        None
-    );
+    // Domain 5: multipart (&mut [u8] RFC 7578 first-part extractor)
+    let mp_raw = b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue123\r\n--bnd--\r\n";
+    let mut mp_out = [0u8; 32];
+    let (mp_w, _mp_c) = multipart_contracts::multipart_extract_first_part_into_slice(mp_raw, b"bnd", &mut mp_out).unwrap();
+    assert_eq!(&mp_out[..mp_w], b"value123");
+    assert_eq!(multipart_contracts::multipart_extract_first_part_into_slice(b"bad", b"bnd", &mut mp_out), None);
 
-    // Domain 7: qpack_hpack_huffman
-    assert!(
-        header_compression_contracts::hc_f9_hpack_decode_lit_prefix_classify_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        header_compression_contracts::hc_f9_hpack_decode_lit_prefix_classify_fsm_loop(&[0, 1], &[0, 8192], &[0, 1], 4096, 64),
-        None
-    );
-}
+    // Domain 6: cookie_auth_http_sig (&mut [u8] cookie DQUOTE strip + standard Base64 decode)
+    let mut ck_out = [0u8; 32];
+    let ck_w = cookie_binary_http_arena_contracts::cookie_strip_dquote_value_into_slice(b"\"abc123\"", &mut ck_out).unwrap();
+    assert_eq!(&ck_out[..ck_w], b"abc123");
+    assert_eq!(cookie_binary_http_arena_contracts::cookie_strip_dquote_value_into_slice(b"bad;val", &mut ck_out), None);
+    let mut b64_out = [0u8; 32];
+    let b64_w = header_secure_auth_sig_contracts::base64_std_decode_into_slice(b"SGVsbG8h", &mut b64_out).unwrap();
+    assert_eq!(&b64_out[..b64_w], b"Hello!");
+    let b64_p = header_secure_auth_sig_contracts::base64_std_decode_into_slice(b"Zm9v", &mut b64_out).unwrap();
+    assert_eq!(&b64_out[..b64_p], b"foo");
+    assert_eq!(header_secure_auth_sig_contracts::base64_std_decode_into_slice(b"abc", &mut b64_out), None);
 
-#[test]
-fn wave124_f10_live_differential_contracts() {
-    // Domain 1: zstd_brotli_deflate
-    assert!(
-        body_codecs_lz77_contracts::lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop(&[0, 1, 3, 5], &[0, 128, 0, 64], &[0, 4, 0, 2], 4096, 64).is_some()
-    );
-    assert_eq!(
-        body_codecs_lz77_contracts::lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop(&[0, 1], &[0, 8192], &[0, 1], 4096, 64),
-        None
-    );
-    assert!(
-        body_codecs_lz77_contracts::lz_f10_brotli_dict_max_size_sha256_const_fsm_loop(&[0, 1, 2, 5], &[256, 128, 1024, 64], &[4, 2, 1, 1], 4096, 64).is_some()
-    );
-    assert!(
-        body_decompression_contracts::dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop(&[0, 1, 3], &[0, 512, 0], &[0, 4, 0], 8192, 128).is_some()
-    );
-    assert_eq!(
-        body_decompression_contracts::dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop(&[0, 1], &[0, 16384], &[0, 1], 8192, 128),
-        None
-    );
-    assert!(
-        body_decompression_contracts::dec_f10_compression_dict_match_dest_raw_id_fsm_loop(&[0, 1, 5], &[256, 128, 64], &[4, 2, 1], 4096, 64).is_some()
-    );
+    // Domain 7: chunked_http1_http2 (&mut [u8] chunked, H1 header line, H2/H3 frame headers, SSE, SIMD token, header lower, obs-fold, cache-control)
+    let chk_raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let mut chk_dec = ChunkedDecoder::new(marbhttp_body::BodyConfig::default());
+    let mut chk_live_out = Vec::new();
+    let mut chk_in_pos = 0usize;
+    while chk_in_pos < chk_raw.len() {
+        match chk_dec.step(&chk_raw[chk_in_pos..]).unwrap() {
+            Step::Data { data, consumed } => {
+                chk_live_out.extend_from_slice(data);
+                chk_in_pos += consumed;
+            }
+            Step::End { consumed, .. } => {
+                chk_in_pos += consumed;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let mut chk_mod_out = [0u8; 32];
+    let (chk_w, chk_c) = chunked_body_contracts::chunked_body_decode_into_slice(chk_raw, &mut chk_mod_out).unwrap();
+    assert_eq!(chk_c, chk_raw.len());
+    assert_eq!(&chk_mod_out[..chk_w], chk_live_out.as_slice());
 
-    // Domain 2: chunked_http1_http2 (PR #1033 TokioH2Driver read_buf & poll budgets, PR #1036 proxy_status/pool/compression_dict, H1/H2/SIMD/anti-smuggling)
-    assert!(
-        http2_contracts::h2_f10_tokio_driver_bounded_read_buf_fsm_loop(&[0, 1, 3, 5], &[0, 4096, 0, 1024], &[0, 8, 0, 2], 65536, 128).is_some()
-    );
-    assert_eq!(
-        http2_contracts::h2_f10_tokio_driver_bounded_read_buf_fsm_loop(&[0, 1], &[0, 131072], &[0, 1], 65536, 128),
-        None
-    );
-    assert!(
-        http2_contracts::h2_f10_tokio_driver_cooperative_poll_budgets_fsm_loop(&[0, 1, 2, 3, 5], &[16384, 8192, 2048, 4096, 1024], &[16, 8, 0, 0, 2], 65536, 64).is_some()
-    );
-    assert_eq!(
-        http2_contracts::h2_f10_tokio_driver_cooperative_poll_budgets_fsm_loop(&[0], &[70000], &[1], 65536, 64),
-        None
-    );
-    assert!(
-        http2_contracts::h2_f10_conn_inbound_fast_raw_capsule_dispatch_fsm_loop(&[0, 1, 5], &[512, 256, 128], &[4, 2, 1], 16384, 64).is_some()
-    );
-    assert!(
-        web_security_cache_contracts::wsc_f10_proxy_status_sfv_list_entry_param_bounds_fsm_loop(&[0, 1, 3], &[0, 256, 0], &[0, 4, 0], 8192, 64).is_some()
-    );
-    assert_eq!(
-        web_security_cache_contracts::wsc_f10_proxy_status_sfv_list_entry_param_bounds_fsm_loop(&[0, 1], &[0, 16384], &[0, 1], 8192, 64),
-        None
-    );
-    assert!(
-        web_security_cache_contracts::wsc_f10_pool_single_probe_origin_key_hash_fsm_loop(&[0, 1, 2, 5], &[128, 64, 2048, 32], &[2, 1, 0, 1], 4096, 64).is_some()
-    );
-    assert!(
-        web_security_cache_contracts::wsc_f10_compression_dict_match_dest_dot_seg_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
-    assert!(
-        anti_smuggling_contracts::smug_f10_validate_cl_te_conn_flag_mask_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        anti_smuggling_contracts::smug_f10_validate_cl_te_conn_flag_mask_fsm_loop(&[6], &[0], &[0], 4096, 64),
-        None
-    );
-    assert!(
-        chunked_body_contracts::chk_f10_body_next_frame_data_trailers_fsm_loop(&[0, 1, 3], &[0, 512, 0], &[0, 2, 0], 8192, 64).is_some()
-    );
-    assert!(
-        digest_timeout_streaming_contracts::dts_f10_body_digest_sfv_negotiate_weights_fsm_loop(&[0, 1, 3], &[0, 256, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert!(
-        header_contracts::hdr_f10_lazy_build_index_headers_cleared_fsm_loop(&[0, 1, 3], &[0, 256, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert!(
-        http1_framing_contracts::h1_f10_http1_encode_prevalidated_stream_fsm_loop(&[0, 1, 3], &[0, 256, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert!(
-        http2_h3_wave92_contracts::w92_f10_h2_webtransport_protocol_negotiate_req_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
-    assert!(
-        simd_header_contracts::simd_f10_simd_luts_table_load16_ptr_fsm_loop(&[0, 1, 3], &[0, 64, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
+    let mut hdr_out = [0u8; 32];
+    let lw = header_contracts::header_name_ascii_lower_into_slice(b"Content-Type", &mut hdr_out).unwrap();
+    assert_eq!(&hdr_out[..lw], b"content-type");
+    let obs_w = anti_smuggling_contracts::header_obs_fold_reject_and_trim_into_slice(b"  ok-val \t", &mut hdr_out).unwrap();
+    assert_eq!(&hdr_out[..obs_w], b"ok-val");
+    assert_eq!(anti_smuggling_contracts::header_obs_fold_reject_and_trim_into_slice(b"bad\r\nval", &mut hdr_out), None);
 
-    // Domain 3: cookie_auth_http_sig (PR #1036 base64::encode_standard_into_sink & B64URL_DEC 128-byte guard)
-    assert!(
-        header_secure_auth_sig_contracts::auth_f10_base64_encode_standard_into_sink_direct_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        header_secure_auth_sig_contracts::auth_f10_base64_encode_standard_into_sink_direct_fsm_loop(&[0, 1], &[0, 8192], &[0, 1], 4096, 64),
-        None
-    );
-    assert!(
-        header_secure_auth_sig_contracts::auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop(&[0, 1, 5], &[128, 64, 32], &[4, 2, 1], 4096, 64).is_some()
-    );
-    assert_eq!(
-        header_secure_auth_sig_contracts::auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop(&[0], &[8192], &[1], 4096, 64),
-        None
-    );
-    assert!(
-        cookie_binary_http_arena_contracts::cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        cookie_binary_http_arena_contracts::cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop(&[1], &[64], &[1], 4096, 64),
-        None
-    );
+    let h1_w = http1_framing_contracts::http1_encode_header_line_into_slice(b"Host", b"example.com", &mut hdr_out).unwrap();
+    assert_eq!(&hdr_out[..h1_w], b"Host: example.com\r\n");
 
-    // Domain 4: quic_h3
-    assert!(
-        http3_quic_contracts::h3_f10_h3_conn_wt_bidi_fast_cfg_goaway_fsm_loop(&[0, 1, 3], &[0, 256, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        http3_quic_contracts::h3_f10_h3_conn_wt_bidi_fast_cfg_goaway_fsm_loop(&[6], &[0], &[0], 4096, 64),
-        None
-    );
-    assert!(
-        h3_transport_quic_contracts::h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop(&[0, 1, 3], &[0, 1200, 0], &[0, 2, 0], 65535, 64).is_some()
-    );
-    assert_eq!(
-        h3_transport_quic_contracts::h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop(&[0, 1], &[0, 70000], &[0, 1], 65535, 64),
-        None
-    );
+    let mut h2_hdr = [0u8; 9];
+    assert_eq!(http2_contracts::h2_encode_frame_header_into_slice(16, 0x01, 0x04, 1, &mut h2_hdr), Some(9));
+    assert_eq!(h2_hdr, [0, 0, 16, 1, 4, 0, 0, 0, 1]);
 
-    // Domain 5: uri_range (PR #1036 ContentRange::encode_dyn try_claim_slice, uri::origin_target_fast & remove_dot_segments_pair)
-    assert!(
-        uri_range_contracts::uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop(&[0, 1, 3], &[0, 64, 0], &[0, 2, 0], 2048, 32).is_some()
-    );
-    assert_eq!(
-        uri_range_contracts::uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop(&[0, 1], &[0, 4096], &[0, 1], 2048, 32),
-        None
-    );
-    assert!(
-        uri_range_contracts::uri_f10_uri_origin_target_fast_norm_depth_fsm_loop(&[0, 1, 5], &[128, 64, 32], &[2, 1, 1], 2048, 32).is_some()
-    );
-    assert!(
-        uri_range_contracts::uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop(&[0, 1, 2, 5], &[128, 64, 1024, 32], &[2, 1, 0, 1], 2048, 32).is_some()
-    );
+    let mut h3_hdr = [0u8; 16];
+    let h3_w = http2_h3_wave92_contracts::h3_encode_frame_header_into_slice(0x01, 128, &mut h3_hdr).unwrap();
+    let (live_h3, live_h3_n) = H3FrameHeader::decode(&h3_hdr[..h3_w]).unwrap();
+    assert_eq!(live_h3_n, h3_w);
+    assert_eq!(live_h3.frame_type, marbhttp_h3::H3FrameType::Headers);
+    assert_eq!(live_h3.length, 128);
 
-    // Domain 6: multipart
-    assert!(
-        multipart_contracts::mp_f10_multipart_inline_rule_slots_matcher_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 2, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        multipart_contracts::mp_f10_multipart_inline_rule_slots_matcher_fsm_loop(&[0, 1], &[0, 8192], &[0, 1], 4096, 64),
-        None
-    );
+    let mut sse_out = [0u8; 32];
+    let (sse_w, sse_c) = digest_timeout_streaming_contracts::sse_extract_data_line_into_slice(b"data: ping\r\n", &mut sse_out).unwrap();
+    assert_eq!((sse_w, sse_c), (4, 12));
+    assert_eq!(&sse_out[..sse_w], b"ping");
 
-    // Domain 7: qpack_hpack_huffman (PR #1033 HpackDecoder::decode_into 6-byte static_key fast path & decode_into_slow)
-    assert!(
-        header_compression_contracts::hc_f10_hpack_decode_into_static_key_fast_slow_fsm_loop(&[0, 1, 3], &[0, 128, 0], &[0, 4, 0], 4096, 64).is_some()
-    );
-    assert_eq!(
-        header_compression_contracts::hc_f10_hpack_decode_into_static_key_fast_slow_fsm_loop(&[0, 1], &[0, 8192], &[0, 1], 4096, 64),
-        None
-    );
-    assert!(
-        header_compression_contracts::hc_f10_hpack_scratch_inline_heap_cookie_recombine_fsm_loop(&[0, 1, 5], &[256, 128, 64], &[4, 2, 1], 4096, 64).is_some()
-    );
+    let mut tok_out = [0u8; 32];
+    let tok_w = simd_header_contracts::simd_copy_valid_token_prefix_into_slice(b"GET /index", &mut tok_out).unwrap();
+    assert_eq!(&tok_out[..tok_w], b"GET");
+
+    let mut cc_out = [0u8; 32];
+    let cc_w = web_security_cache_contracts::cache_control_normalize_directives_into_slice(b"No-Store, Max-Age=60", &mut cc_out).unwrap();
+    assert_eq!(&cc_out[..cc_w], b"no-store,max-age=60");
 }
 
 '''

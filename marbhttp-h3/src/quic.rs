@@ -10,7 +10,7 @@
 //! ```
 use crate::{
     error::H3Error,
-    varint::{decode_varint, encode_varint, encode_varint_vec, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B},
+    varint::{decode_varint, encode_varint, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B},
 };
 use marbhttp_header_secure::{binary_http::as_dyn_sink, ByteSink};
 #[doc = "QUIC version 1 (RFC 9000)."]
@@ -35,17 +35,15 @@ pub const ALPN_H3: &[u8] = b"h3";
 pub const FRAME_CONNECTION_CLOSE_TRANSPORT: u64 = 0x1c;
 #[doc = "RFC 9000 §19.19 `CONNECTION_CLOSE` application frame type (`0x1d`)."]
 pub const FRAME_CONNECTION_CLOSE_APP: u64 = 0x1d;
-/// RFC 9001 §4.1.3 QUIC encryption levels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EncryptionLevel {
-    /// Initial keys derived from client DCID.
-    Initial,
-    /// 0-RTT early-data keys (subject to replay protection).
-    ZeroRtt,
-    /// TLS 1.3 Handshake keys.
-    Handshake,
-    /// 1-RTT application data keys (post-handshake confirmation).
-    OneRtt,
+define_doc_enum! {
+    /// RFC 9001 §4.1.3 QUIC encryption levels.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum EncryptionLevel {
+        "Initial keys derived from client DCID." => Initial;
+        "0-RTT early-data keys (subject to replay protection)." => ZeroRtt;
+        "TLS 1.3 Handshake keys." => Handshake;
+        "1-RTT application data keys (post-handshake confirmation)." => OneRtt;
+    }
 }
 /// Replay-safety policy for HTTP/3 requests received at [`EncryptionLevel::ZeroRtt`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -109,9 +107,10 @@ impl<'a> QuicPacketHeader<'a> {
     #[doc = "Returns an iterator over supported `u32` versions for a `VersionNegotiation` header."]
     #[inline]
     pub fn version_list(&self) -> Option<VersionListIter<'a>> {
-        match self {
-            Self::VersionNegotiation { versions, .. } => Some(VersionListIter { data: versions }),
-            _ => None,
+        if let Self::VersionNegotiation { versions, .. } = self {
+            Some(VersionListIter { data: versions })
+        } else {
+            None
         }
     }
 }
@@ -255,21 +254,9 @@ fn encode_quic_packet_header_slow(header: &QuicPacketHeader<'_>, out: &mut dyn B
             let mut hdr = [0u8; 64];
             let mut pos = write_long_prefix(0xc0 | (long_pkt_type(version, 0, true) << 4) | (pn_len - 1), version, dcid, scid, &mut hdr);
             pos += encode_varint(token.len() as u64, &mut hdr[pos..])?;
-            if pos + token.len() + 8 <= hdr.len() {
-                hdr[pos..pos + token.len()].copy_from_slice(token);
-                pos += token.len();
-                pos += encode_varint(payload_len, &mut hdr[pos..])?;
-                out.try_extend_from_slice(&hdr[..pos])?;
-                Ok(pos)
-            } else {
-                crate::write_atomic(out, |out| {
-                    out.reserve(pos + token.len() + 8);
-                    out.try_extend_from_slice(&hdr[..pos])?;
-                    out.try_extend_from_slice(token)?;
-                    encode_varint_vec(payload_len, out)?;
-                    Ok(())
-                })
-            }
+            let mut plen = [0u8; 8];
+            let pn = encode_varint(payload_len, &mut plen)?;
+            write_slices_atomic(out, pos + token.len() + pn, &[&hdr[..pos], token, &plen[..pn]])
         }
         QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len } | QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len } => {
             check_long_hdr(version, dcid, scid, pn_len)?;
@@ -395,17 +382,7 @@ fn encode_connection_close_dyn(frame: &ConnectionCloseFrame<'_>, out: &mut dyn B
         pos += encode_varint(ft, &mut hdr[pos..])?;
     }
     pos += encode_varint(reason.len() as u64, &mut hdr[pos..])?;
-    if reason.is_empty() {
-        out.try_extend_from_slice(&hdr[..pos])?;
-        Ok(pos)
-    } else {
-        crate::write_atomic(out, |out| {
-            out.reserve(pos + reason.len());
-            out.try_extend_from_slice(&hdr[..pos])?;
-            out.try_extend_from_slice(reason)?;
-            Ok(())
-        })
-    }
+    write_slices_atomic(out, pos + reason.len(), &[&hdr[..pos], reason])
 }
 #[doc = "Encodes an RFC 9000 §19.19 `CONNECTION_CLOSE` frame into any [`ByteSink`]."]
 #[inline(always)]
@@ -532,14 +509,12 @@ impl QuicLifecycle {
         "Returns the error code from the received `CONNECTION_CLOSE` frame, if any." close_error_code() -> Option<u64> = |s| if s.close_kind == 0 { None } else { Some(s.close_code) };
         "Returns `Some(true)` for an application `CONNECTION_CLOSE`, `Some(false)` for a transport `CONNECTION_CLOSE`, or `None` if no close frame was recorded." close_is_application() -> Option<bool>
             = |s| match s.close_kind { 1 => Some(false), 2 => Some(true), _ => None };
-        "Returns the effective [`EncryptionLevel`] for incoming application stream data." app_data_level() -> Option<EncryptionLevel>
-            = |s| if matches!(s.level, EncryptionLevel::OneRtt) {
-                Some(EncryptionLevel::OneRtt)
-            } else if matches!(s.level, EncryptionLevel::ZeroRtt) || (matches!(s.level, EncryptionLevel::Handshake) && s.zero_rtt_accepted) {
-                Some(EncryptionLevel::ZeroRtt)
-            } else {
-                None
-            };
+        "Returns the effective [`EncryptionLevel`] for incoming application stream data." app_data_level() -> Option<EncryptionLevel> = |s| match s.level {
+            EncryptionLevel::OneRtt => Some(EncryptionLevel::OneRtt),
+            EncryptionLevel::ZeroRtt => Some(EncryptionLevel::ZeroRtt),
+            EncryptionLevel::Handshake if s.zero_rtt_accepted => Some(EncryptionLevel::ZeroRtt),
+            _ => None,
+        };
         "Checks whether `len` bytes can be sent under the RFC 9000 §8.1 3x anti-amplification rule." can_send_bytes(len: usize) -> bool = |s| (len as u64) <= s.remaining_amplification_budget();
     );
     #[doc = "Returns remaining bytes transmittable before address validation (`u64::MAX` once validated)."]
@@ -603,6 +578,51 @@ impl QuicLifecycle {
             let cur_hi = s.highest_pn_by_phase[usize::from(s.key_phase)];
             s.on_short_header_with_pn(header, if cur_hi == u64::MAX { 0 } else { cur_hi.saturating_add(1) })
         };
+        "Records a `PATH_CHALLENGE` sent during RFC 9000 §9 connection migration, resetting per-path anti-amplification state." on_path_challenge() -> Result<(), H3Error> = |s| {
+            s.ensure_open()?;
+            bail_if!(s.level != EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
+            (s.address_validated, s.bytes_received_before_validation, s.bytes_sent_before_validation) = (false, 0, 0);
+            s.path_challenges_pending = s.path_challenges_pending.saturating_add(1);
+            Ok(())
+        };
+        "Marks the connection closed after receiving a `CONNECTION_CLOSE` frame." on_connection_close(frame: &ConnectionCloseFrame<'_>) = |s| {
+            let (kind, code) = match *frame {
+                ConnectionCloseFrame::Transport { error_code, .. } => (1u8, error_code),
+                ConnectionCloseFrame::Application { error_code, .. } => (2u8, error_code),
+            };
+            if !s.closed || s.close_kind == 0 {
+                (s.close_kind, s.close_code) = (kind, code);
+            }
+            (s.closed, s.one_rtt_open) = (true, false);
+        };
+        "Accepts an incoming `0-RTT` early-data packet during `Initial`, `ZeroRtt`, or pre-confirmation `Handshake` per RFC 9001 §4.6." on_zero_rtt_packet(header: &QuicPacketHeader<'_>) -> Result<(), H3Error> = |s| {
+            s.ensure_open()?;
+            let QuicPacketHeader::ZeroRtt { version, dcid, scid, pn_len, .. } = *header else { return Err(H3Error::InvalidEncryptionState) };
+            bail_if!(version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket);
+            bail_if!(s.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
+            bail_if!(s.zero_rtt_policy == ZeroRttPolicy::Disabled, H3Error::ZeroRttReplayRejected);
+            s.zero_rtt_accepted = true;
+            if s.level == EncryptionLevel::Initial {
+                s.level = EncryptionLevel::ZeroRtt;
+            }
+            Ok(())
+        };
+        "Advances the lifecycle into [`EncryptionLevel::Handshake`] upon TLS 1.3 ALPN negotiation (`b\"h3\"`)." on_handshake_alpn(alpn: &[u8]) -> Result<(), H3Error> = |s| {
+            s.ensure_open()?;
+            bail_if!(alpn != ALPN_H3, H3Error::InvalidAlpn);
+            bail_if!(s.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
+            (s.alpn_h3_negotiated, s.level) = (true, EncryptionLevel::Handshake);
+            Ok(())
+        };
+        "Completes a pending `PATH_RESPONSE` and increments the connection migration counter." on_path_response_migrated() -> Result<(), H3Error> = |s| {
+            s.ensure_open()?;
+            bail_if!(s.level != EncryptionLevel::OneRtt || s.path_challenges_pending == 0, H3Error::InvalidEncryptionState);
+            (s.path_challenges_pending, s.migrations_completed) = (s.path_challenges_pending - 1, s.migrations_completed.saturating_add(1));
+            if s.path_challenges_pending == 0 {
+                s.address_validated = true;
+            }
+            Ok(())
+        };
     );
     #[inline(always)]
     pub(crate) const fn is_one_rtt_open(&self) -> bool {
@@ -623,61 +643,6 @@ impl QuicLifecycle {
             ZeroRttPolicy::Disabled => false,
             ZeroRttPolicy::RejectNonIdempotent => is_safe_zero_rtt_method(method),
         }
-    }
-    #[doc = "Records a `PATH_CHALLENGE` sent during RFC 9000 §9 connection migration, resetting per-path anti-amplification state."]
-    #[inline]
-    pub fn on_path_challenge(&mut self) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        bail_if!(self.level != EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
-        (self.address_validated, self.bytes_received_before_validation, self.bytes_sent_before_validation) = (false, 0, 0);
-        self.path_challenges_pending = self.path_challenges_pending.saturating_add(1);
-        Ok(())
-    }
-    #[doc = "Marks the connection closed after receiving a `CONNECTION_CLOSE` frame."]
-    #[inline]
-    pub fn on_connection_close(&mut self, frame: &ConnectionCloseFrame<'_>) {
-        let (kind, code) = match *frame {
-            ConnectionCloseFrame::Transport { error_code, .. } => (1u8, error_code),
-            ConnectionCloseFrame::Application { error_code, .. } => (2u8, error_code),
-        };
-        if !self.closed || self.close_kind == 0 {
-            (self.close_kind, self.close_code) = (kind, code);
-        }
-        (self.closed, self.one_rtt_open) = (true, false);
-    }
-    #[doc = "Accepts an incoming `0-RTT` early-data packet during `Initial`, `ZeroRtt`, or pre-confirmation `Handshake` per RFC 9001 §4.6."]
-    #[inline]
-    pub fn on_zero_rtt_packet(&mut self, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        let QuicPacketHeader::ZeroRtt { version, dcid, scid, pn_len, .. } = *header else { return Err(H3Error::InvalidEncryptionState) };
-        bail_if!(version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket);
-        bail_if!(self.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
-        bail_if!(self.zero_rtt_policy == ZeroRttPolicy::Disabled, H3Error::ZeroRttReplayRejected);
-        self.zero_rtt_accepted = true;
-        if self.level == EncryptionLevel::Initial {
-            self.level = EncryptionLevel::ZeroRtt;
-        }
-        Ok(())
-    }
-    #[doc = "Advances the lifecycle into [`EncryptionLevel::Handshake`] upon TLS 1.3 ALPN negotiation (`b\"h3\"`)."]
-    #[inline]
-    pub fn on_handshake_alpn(&mut self, alpn: &[u8]) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        bail_if!(alpn != ALPN_H3, H3Error::InvalidAlpn);
-        bail_if!(self.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
-        (self.alpn_h3_negotiated, self.level) = (true, EncryptionLevel::Handshake);
-        Ok(())
-    }
-    #[doc = "Completes a pending `PATH_RESPONSE` and increments the connection migration counter."]
-    #[inline]
-    pub fn on_path_response_migrated(&mut self) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        bail_if!(self.level != EncryptionLevel::OneRtt || self.path_challenges_pending == 0, H3Error::InvalidEncryptionState);
-        (self.path_challenges_pending, self.migrations_completed) = (self.path_challenges_pending - 1, self.migrations_completed.saturating_add(1));
-        if self.path_challenges_pending == 0 {
-            self.address_validated = true;
-        }
-        Ok(())
     }
     #[doc = "Processes an incoming client `Initial` packet datagram with an explicit token verification result."]
     pub fn on_client_initial_with_verified_token(&mut self, datagram_len: usize, header: &QuicPacketHeader<'_>, token_verified: bool) -> Result<(), H3Error> {
@@ -757,13 +722,13 @@ pub struct QuicGsoSegment<'a> {
     #[doc = "ECN codepoint shared by all packets in this batch."]
     pub ecn: QuicEcnCodepoint,
 }
-/// Result of attempting to append a QUIC packet to a [`QuicGsoBatcher`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum QuicGsoPushOutcome {
-    /// The packet was appended to the active GSO batch.
-    Queued,
-    /// The active GSO batch must be flushed before queueing this packet (segment limit, size mismatch, short tail, encryption/key-phase/ECN boundary, or anti-amplification budget).
-    FlushRequired,
+define_doc_enum! {
+    /// Result of attempting to append a QUIC packet to a [`QuicGsoBatcher`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum QuicGsoPushOutcome {
+        "The packet was appended to the active GSO batch." => Queued;
+        "The active GSO batch must be flushed before queueing this packet (segment limit, size mismatch, short tail, encryption/key-phase/ECN boundary, or anti-amplification budget)." => FlushRequired;
+    }
 }
 /// Pure-safe sans-IO UDP GSO batcher for QUIC 0-RTT and 1-RTT packets.
 ///
@@ -860,10 +825,8 @@ impl QuicGsoBatcher {
     pub fn peek(&self) -> Option<QuicGsoSegment<'_>> {
         ret_if!(self.packet_count == 0, None);
         let active = &self.buf[self.head..];
-        if self.leading_partial > 0 {
-            return Some(QuicGsoSegment { data: &active[..self.leading_partial], segment_size: self.leading_partial, packet_count: 1, level: self.level, key_phase: self.key_phase, ecn: self.ecn });
-        }
-        Some(QuicGsoSegment { data: active, segment_size: self.segment_size, packet_count: self.packet_count, level: self.level, key_phase: self.key_phase, ecn: self.ecn })
+        let (data, segment_size, packet_count) = if self.leading_partial > 0 { (&active[..self.leading_partial], self.leading_partial, 1) } else { (active, self.segment_size, self.packet_count) };
+        Some(QuicGsoSegment { data, segment_size, packet_count, level: self.level, key_phase: self.key_phase, ecn: self.ecn })
     }
     #[doc = "Attempts to append `packet` at `(level, key_phase, ecn)` to the active GSO batch, enforcing path MTU, GSO payload caps, ECN/epoch batch splitting, and optional `lifecycle` anti-amplification bounds."]
     pub fn try_push_with_ecn(&mut self, packet: &[u8], level: EncryptionLevel, key_phase: bool, ecn: QuicEcnCodepoint, lifecycle: Option<&QuicLifecycle>) -> Result<QuicGsoPushOutcome, H3Error> {
@@ -908,13 +871,8 @@ impl QuicGsoBatcher {
     /// If `send_batch` returns `0 < sent < seg.data.len()` where `sent` is not a multiple of `segment_size`, the
     /// unsent remainder of that partially transmitted packet is isolated as a standalone leading segment on the next
     /// [`Self::peek`] / drain call before resuming the remaining intact packets at their original `segment_size`.
-    pub fn drain_bytes_with<F>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<usize, H3Error>
-    where
-        F: FnOnce(QuicGsoSegment<'_>) -> Result<usize, H3Error>,
-    {
-        let Some(seg) = self.peek() else {
-            return Ok(0);
-        };
+    pub fn drain_bytes_with<F: FnOnce(QuicGsoSegment<'_>) -> Result<usize, H3Error>>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<usize, H3Error> {
+        let Some(seg) = self.peek() else { return Ok(0) };
         let bytes = seg.data.len();
         if let Some(lc) = lifecycle.as_deref() {
             lc.ensure_open()?;
@@ -936,30 +894,23 @@ impl QuicGsoBatcher {
         } else {
             let offset_in_seg = sent % self.segment_size;
             self.head += sent;
-            if offset_in_seg == 0 {
+            let rem = self.buffered_bytes();
+            let lead = if offset_in_seg == 0 { rem } else { (self.segment_size - offset_in_seg).min(rem) };
+            if lead == rem {
+                self.leading_partial = 0;
                 self.recompute_aligned_tail();
             } else {
-                let rem = self.buffered_bytes();
-                let lead = (self.segment_size - offset_in_seg).min(rem);
-                if lead == rem {
-                    self.leading_partial = 0;
-                    self.recompute_aligned_tail();
-                } else {
-                    self.leading_partial = lead;
-                    let tail = rem - lead;
-                    self.packet_count = 1 + tail.div_ceil(self.segment_size);
-                    self.has_short_tail = !tail.is_multiple_of(self.segment_size);
-                }
+                self.leading_partial = lead;
+                let tail = rem - lead;
+                self.packet_count = 1 + tail.div_ceil(self.segment_size);
+                self.has_short_tail = !tail.is_multiple_of(self.segment_size);
             }
         }
         Ok(sent)
     }
     /// Flushes the queued GSO batch through `send_batch`, enforcing RFC 9000 §8.1 anti-amplification limits on optional `lifecycle` before invoking `send_batch` and advancing past the transmitted segment(s) on
     /// success.
-    pub fn drain_with<R, F>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<Option<R>, H3Error>
-    where
-        F: FnOnce(QuicGsoSegment<'_>) -> Result<R, H3Error>,
-    {
+    pub fn drain_with<R, F: FnOnce(QuicGsoSegment<'_>) -> Result<R, H3Error>>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<Option<R>, H3Error> {
         let mut out = None;
         self.drain_bytes_with(lifecycle, |seg| {
             let n = seg.data.len();
@@ -992,12 +943,10 @@ impl<'a> Iterator for QuicGroIter<'a> {
 }
 impl ExactSizeIterator for QuicGroIter<'_> {
     fn len(&self) -> usize {
-        if self.rem.is_empty() {
-            0
-        } else if self.segment_size == 0 {
-            1
-        } else {
-            self.rem.len().div_ceil(self.segment_size)
+        match (self.rem.len(), self.segment_size) {
+            (0, _) => 0,
+            (_, 0) => 1,
+            (n, s) => n.div_ceil(s),
         }
     }
 }
@@ -1040,9 +989,7 @@ impl<'a> CoalescedQuicPacketIter<'a> {
                 (rem.len(), dcid)
             }
         };
-        if let Some(exp) = expected_dcid {
-            bail_if!(dcid != exp, H3Error::InvalidQuicPacket);
-        }
+        bail_if!(expected_dcid.is_some_and(|exp| dcid != exp), H3Error::InvalidQuicPacket);
         let (raw, tail) = rem.split_at(pkt_len);
         Ok((CoalescedQuicPacket { header, raw }, tail, dcid))
     }
@@ -1051,17 +998,14 @@ impl<'a> Iterator for CoalescedQuicPacketIter<'a> {
     type Item = Result<CoalescedQuicPacket<'a>, H3Error>;
     fn next(&mut self) -> Option<Self::Item> {
         ret_if!(self.rem.is_empty(), None);
-        match Self::parse_next_packet(self.rem, self.short_dcid_len, self.expected_dcid) {
-            Ok((packet, tail, dcid)) => {
-                self.rem = tail;
-                self.expected_dcid = Some(dcid);
-                Some(Ok(packet))
-            }
-            Err(err) => {
-                self.rem = &[];
-                Some(Err(err))
-            }
-        }
+        Some(
+            Self::parse_next_packet(self.rem, self.short_dcid_len, self.expected_dcid)
+                .map(|(packet, tail, dcid)| {
+                    (self.rem, self.expected_dcid) = (tail, Some(dcid));
+                    packet
+                })
+                .inspect_err(|_| self.rem = &[]),
+        )
     }
 }
 impl core::iter::FusedIterator for CoalescedQuicPacketIter<'_> {}
@@ -1109,15 +1053,10 @@ impl<'a> VersionInformation<'a> {
 /// Rejects payloads shorter than 4 bytes, trailing bytes not a multiple of 4, more than [`MAX_VERSION_INFO_ENTRIES`] entries,
 /// a zero or GREASE `chosen_version`, or any zero entry in `other_versions`.
 pub fn decode_version_information(buf: &[u8]) -> Result<VersionInformation<'_>, H3Error> {
-    let Some((&chosen_be, other_versions)) = buf.split_first_chunk::<4>() else {
-        return Err(H3Error::InvalidQuicPacket);
-    };
+    let (&chosen_be, other_versions) = buf.split_first_chunk::<4>().ok_or(H3Error::InvalidQuicPacket)?;
     bail_if!(other_versions.len() % 4 != 0 || other_versions.len() / 4 > MAX_VERSION_INFO_ENTRIES, H3Error::InvalidQuicPacket);
     let chosen_version = u32::from_be_bytes(chosen_be);
-    bail_if!(chosen_version == 0 || is_grease_quic_version(chosen_version), H3Error::InvalidQuicPacket);
-    for &c in other_versions.as_chunks::<4>().0 {
-        bail_if!(u32::from_be_bytes(c) == 0, H3Error::InvalidQuicPacket);
-    }
+    bail_if!(chosen_version == 0 || is_grease_quic_version(chosen_version) || other_versions.as_chunks::<4>().0.iter().any(|&c| u32::from_be_bytes(c) == 0), H3Error::InvalidQuicPacket);
     Ok(VersionInformation { chosen_version, other_versions })
 }
 /// Transactionally encodes an RFC 9368 §3 `version_information` transport parameter into `out`.
@@ -1140,10 +1079,7 @@ pub fn select_compatible_version(client_initial_version: u32, client_info: &Vers
         client_initial_version == 0 || is_grease_quic_version(client_initial_version) || client_info.chosen_version != client_initial_version || client_info.other_version_count() > MAX_VERSION_INFO_ENTRIES,
         H3Error::InvalidQuicPacket
     );
-    for offered in client_info.other_versions_iter() {
-        ret_if!(is_compatible_quic_version(client_initial_version, offered) && server_supported.contains(&offered), Ok(offered));
-    }
-    Err(H3Error::InvalidQuicPacket)
+    client_info.other_versions_iter().find(|&o| is_compatible_quic_version(client_initial_version, o) && server_supported.contains(&o)).ok_or(H3Error::InvalidQuicPacket)
 }
 /// Client-side RFC 9368 §6.2 downgrade-protection verification of the server's `version_information` transport parameter.
 ///

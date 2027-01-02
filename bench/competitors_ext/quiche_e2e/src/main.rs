@@ -1196,8 +1196,8 @@ fn run_single_workload(cfg: &Config, workload: Workload, server_addr: SocketAddr
         handles.push(thread::spawn(move || run_client_worker(args)));
     }
 
-    let measured_gate_start = gate.arrive();
     let mem_sampler = PeakProcMemSampler::start(Some(server_pid));
+    let measured_gate_start = gate.arrive();
     let mut all_lat_ns = Vec::with_capacity(cfg.iters * cfg.concurrency);
     let mut measured_start = measured_gate_start;
     let mut first_err: Option<String> = None;
@@ -1219,12 +1219,11 @@ fn run_single_workload(cfg: &Config, workload: Workload, server_addr: SocketAddr
             }
         }
     }
+    let elapsed = measured_start.map_or(Duration::ZERO, |t0| t0.elapsed());
     let peak_mem: PeakMemSample = mem_sampler.finish_all();
     if let Some(e) = first_err {
         return Err(e);
     }
-
-    let elapsed = measured_start.map_or(Duration::ZERO, |t0| t0.elapsed());
     let server_mem = ProcessMem { rss_kib: peak_mem.server_rss_kib, pss_kib: peak_mem.server_pss_kib };
     let client_mem = ProcessMem { rss_kib: peak_mem.client_rss_kib, pss_kib: peak_mem.client_pss_kib };
     all_lat_ns.sort_unstable();

@@ -72,7 +72,7 @@ impl BrotliSharedDictionary {
         self.inner.sha256
     }
 }
-/// RFC 7932 Appendix A static dictionary (122,784 bytes) stored in 64-byte-aligned `.rodata`.
+/// RFC 7932 Appendix A static dictionary (122,784 bytes) stored in `.rodata`.
 const DICT_DATA_CONST: &[u8; 122_784] = include_bytes!("brotli_dict.bin");
 static DICT_DATA: [u8; 122_784] = *DICT_DATA_CONST;
 const DICT_MIN_LEN: usize = 4;
@@ -648,57 +648,15 @@ impl PrefixTreeGroup {
         Ok(())
     }
 }
-#[inline]
-fn build_cl_fast_table(cl_lens: &[u8; 18]) -> ([u16; 32], usize) {
-    let (mut bl_count, mut max_cl, mut next_code, mut code) = ([0u16; 6], 0usize, [0u16; 6], 0u16);
-    for &l in cl_lens {
-        if l != 0 {
-            (bl_count[usize::from(l)], max_cl) = (bl_count[usize::from(l)] + 1, max_cl.max(usize::from(l)));
-        }
-    }
-    for b in 1..=max_cl {
-        code = (code + bl_count[b - 1]) << 1;
-        next_code[b] = code;
-    }
-    let (mut cl_fast, cl_size) = ([0u16; 32], 1usize << max_cl);
-    for (sym, &len) in cl_lens.iter().enumerate() {
-        if len != 0 {
-            let l = usize::from(len);
-            let mut p = usize::from(bit_rev_u16(next_code[l], len));
-            next_code[l] += 1;
-            let entry = (u16::from(len) << 11) | (sym as u16);
-            while p < cl_size {
-                cl_fast[p] = entry;
-                p += 1usize << l;
-            }
-        }
-    }
-    (cl_fast, cl_size - 1)
-}
-#[inline(always)]
-fn decode_cl_fast_entry(cl_fast: &[u16; 32], cl_mask: usize, br: &mut BitReader<'_>) -> Result<u16, BrReadErr> {
-    if br.nbits < 8 {
-        br.refill();
-    }
-    let entry = cl_fast[(br.bits as usize) & cl_mask];
-    let bl = (entry >> 11) as u8;
-    bail_if!(bl == 0, BrReadErr::Codec(CE::InvalidData));
-    bail_if!(br.nbits < bl, BrReadErr::NeedMore);
-    br.bits >>= bl;
-    br.nbits -= bl;
-    Ok(entry & 0x7FF)
-}
 #[derive(Clone, Debug)]
 struct PrefixScratch {
     lens: Vec<u8>,
-    cl_fast: [u16; 32],
-    cl_mask: usize,
-    cl_single: Option<u8>,
+    cl: ClFastTable,
     nz: [u16; 704],
 }
 impl PrefixScratch {
     const fn new() -> Self {
-        Self { lens: Vec::new(), cl_fast: [0; 32], cl_mask: 0, cl_single: None, nz: [0; 704] }
+        Self { lens: Vec::new(), cl: ClFastTable::empty(), nz: [0; 704] }
     }
 }
 trait PrefixTreeSink {
@@ -785,6 +743,78 @@ fn advance_cl_repeat(cur_sym: usize, alphabet: usize, repeat_prev: Option<u8>, c
     }
     Ok(delta)
 }
+#[inline(always)]
+fn canonical_next_codes<const N: usize>(bl_count: &[u16; N], max_bits: usize) -> [u16; N] {
+    let (mut next_code, mut code) = ([0u16; N], 0u16);
+    for b in 1..=max_bits {
+        code = code.wrapping_add(bl_count[b - 1]) << 1;
+        next_code[b] = code;
+    }
+    next_code
+}
+/// Compact stack-allocated fast LUT for RFC 7932 code-length prefix codes (max 5 bits, 32 entries).
+#[derive(Clone, Debug)]
+struct ClFastTable {
+    fast: [u16; 32],
+    mask: usize,
+    single: Option<u8>,
+}
+impl ClFastTable {
+    const fn empty() -> Self {
+        Self { fast: [0u16; 32], mask: 0, single: None }
+    }
+    fn build(&mut self, cl_lens: &[u8; 18], num_cl_syms: usize, single_cl: u8) {
+        if num_cl_syms == 1 {
+            self.single = Some(single_cl);
+            self.mask = 0;
+            return;
+        }
+        self.single = None;
+        let (mut bl_count, mut max_cl) = ([0u16; 6], 0usize);
+        for &l in cl_lens {
+            if l != 0 {
+                (bl_count[usize::from(l)], max_cl) = (bl_count[usize::from(l)] + 1, max_cl.max(usize::from(l)));
+            }
+        }
+        let mut next_code = canonical_next_codes(&bl_count, max_cl);
+        let cl_size = 1usize << max_cl;
+        self.mask = cl_size - 1;
+        for (sym, &len) in cl_lens.iter().enumerate() {
+            if len != 0 {
+                let l = usize::from(len);
+                let rev = bit_rev_u16(next_code[l], len);
+                next_code[l] += 1;
+                fill_fast_entries(&mut self.fast[..cl_size], (u16::from(len) << 11) | (sym as u16), l, rev);
+            }
+        }
+    }
+    #[inline(always)]
+    fn decode_regs(&self, br: &mut BitReader<'_>, bits: &mut u64, nbits: &mut u8) -> Result<u16, BrReadErr> {
+        if let Some(s) = self.single {
+            return Ok(u16::from(s));
+        }
+        if *nbits < 8 {
+            (br.bits, br.nbits) = (*bits, *nbits);
+            br.refill();
+            (*bits, *nbits) = (br.bits, br.nbits);
+        }
+        let entry = self.fast[(*bits as usize) & self.mask];
+        let bl = (entry >> 11) as u8;
+        if bl == 0 || *nbits < bl {
+            (br.bits, br.nbits) = (*bits, *nbits);
+            return Err(if bl == 0 { BrReadErr::Codec(CE::InvalidData) } else { BrReadErr::NeedMore });
+        }
+        (*bits, *nbits) = (*bits >> bl, *nbits - bl);
+        Ok(entry & 0x7FF)
+    }
+    #[inline(always)]
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, BrReadErr> {
+        let (mut bits, mut nbits) = (br.bits, br.nbits);
+        let sym = self.decode_regs(br, &mut bits, &mut nbits)?;
+        (br.bits, br.nbits) = (bits, nbits);
+        Ok(sym)
+    }
+}
 impl PrefixCodeParser {
     const fn new(alphabet_size: usize) -> Self {
         Self::HSkip { alphabet_size }
@@ -830,12 +860,7 @@ impl PrefixCodeParser {
                 }
                 Self::ComplexClLens { alphabet_size, idx, cl_lens, space, num_cl_syms, single_cl } => {
                     read_cl_lens_loop(br, idx, cl_lens, space, num_cl_syms, single_cl)?;
-                    if *num_cl_syms == 1 {
-                        scratch.cl_single = Some(*single_cl);
-                    } else {
-                        scratch.cl_single = None;
-                        (scratch.cl_fast, scratch.cl_mask) = build_cl_fast_table(cl_lens);
-                    }
+                    scratch.cl.build(cl_lens, *num_cl_syms, *single_cl);
                     let al = *alphabet_size;
                     if scratch.lens.len() < al {
                         scratch.lens.resize(al, 0);
@@ -848,10 +873,7 @@ impl PrefixCodeParser {
                     while *sym < al && *sym_space > 0 {
                         let code = match pending_code.take() {
                             Some(c) => c,
-                            None => match scratch.cl_single {
-                                Some(s) => u16::from(s),
-                                None => decode_cl_fast_entry(&scratch.cl_fast, scratch.cl_mask, br)?,
-                            },
+                            None => scratch.cl.decode(br)?,
                         };
                         if code < 16 {
                             let l = code as u8;
@@ -2010,11 +2032,12 @@ impl BrotliDecInner {
         // Single-pass complex prefix code decode directly into stack `nz_packed` + `bl_count`.
         let (mut cl_lens, mut space, mut num_cl_syms, mut single_cl, mut idx) = ([0u8; 18], 32i32, 0usize, 0u8, hskip);
         read_cl_lens_loop(br, &mut idx, &mut cl_lens, &mut space, &mut num_cl_syms, &mut single_cl)?;
-        let (cl_fast, cl_mask) = if num_cl_syms > 1 { build_cl_fast_table(&cl_lens) } else { ([0u16; 32], 0usize) };
+        let mut cl_tbl = ClFastTable::empty();
+        cl_tbl.build(&cl_lens, num_cl_syms, single_cl);
         let (mut bl_count, mut non_zero, mut max_bits) = ([0u16; 16], 0usize, 0u8);
         let (mut cur_sym, mut cur_prev, mut cur_rep, mut cur_rcl, mut cur_space) = (0usize, 8u8, 0usize, 0u8, 32768i32);
         while cur_sym < alphabet && cur_space > 0 {
-            let code = if num_cl_syms == 1 { u16::from(single_cl) } else { decode_cl_fast_entry(&cl_fast, cl_mask, br)? };
+            let code = cl_tbl.decode(br)?;
             if code < 16 {
                 let l = code as u8;
                 if l != 0 {
@@ -2038,11 +2061,7 @@ impl BrotliDecInner {
             }
         }
         bail_if!(cur_space != 0, BrReadErr::Codec(CE::InvalidData));
-        let (mut next_code, mut code) = ([0u16; 16], 0u16);
-        for b in 1..=usize::from(max_bits) {
-            code = code.wrapping_add(bl_count[b - 1]) << 1;
-            next_code[b] = code;
-        }
+        let next_code = canonical_next_codes(&bl_count, usize::from(max_bits));
         trees.build_from_packed_into(0, max_bits, &nz_packed[..non_zero], next_code).map_err(BrReadErr::Codec)
     }
     #[inline(always)]

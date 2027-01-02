@@ -21,6 +21,8 @@ mod coverage_and_contracts;
 mod csp_and_codecs;
 #[path = "cases/foundations_q01.rs"]
 mod foundations_q01;
+#[path = "cases/h1_conn.rs"]
+mod h1_conn;
 #[cfg(all(feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 #[path = "cases/hardening_perf_rfcs.rs"]
 mod hardening_perf_rfcs;
@@ -56,3 +58,5 @@ mod transcode;
 #[cfg(feature = "extensions")]
 #[path = "cases/uri_cookie_sink.rs"]
 mod uri_cookie_sink;
+#[path = "cases/ws_framing.rs"]
+mod ws_framing;
