@@ -2323,15 +2323,15 @@ impl<C> TokioH2ClientPool<C> {
     pub fn report_alt_svc_failure(&self, origin: &OriginKey, failed_key: &PoolKey) -> u64 {
         self.with_now(|c, now| c.report_alt_svc_failure(origin, failed_key, now))
     }
-    /// Parses an RFC 8336 `ORIGIN` frame payload and registers only those `https` origins verified by
-    /// `tls_san_matches(host, port)` against the peer's TLS certificate SANs.
+    /// Parses an RFC 8336 `ORIGIN` frame payload and registers only those `https` origins with a non-zero
+    /// port verified by `tls_san_matches(host, port)` against the peer's TLS certificate SANs.
     ///
-    /// Unverified or non-`https` origins are excluded so an `ORIGIN` frame can never break TLS origin isolation.
-    pub fn register_coalesced_origin_frame<F>(&self, id: MuxConnId, origin_frame_payload: &[u8], tls_san_matches: F) -> Result<usize, OriginPayloadError>
+    /// Unverified, non-`https`, or zero-port origins are excluded so an `ORIGIN` frame can never break TLS origin isolation.
+    pub fn register_coalesced_origin_frame<F>(&self, id: MuxConnId, origin_frame_payload: &[u8], mut tls_san_matches: F) -> Result<usize, OriginPayloadError>
     where
         F: FnMut(&[u8], u16) -> bool,
     {
-        self.lock_inner().core.register_coalesced_origin_frame(id, origin_frame_payload, tls_san_matches)
+        self.lock_inner().core.register_coalesced_origin_frame(id, origin_frame_payload, |host, port| port != 0 && tls_san_matches(host, port))
     }
     /// Finds a non-draining HTTPS multiplexed connection coalesced for `key` via RFC 8336 `ORIGIN`,
     /// enforcing SNI/origin compatibility so coalescing never crosses mismatched TLS SNI contexts.
