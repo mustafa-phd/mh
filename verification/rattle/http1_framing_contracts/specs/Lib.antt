@@ -314,3 +314,45 @@ h1_f9_h1eol_bytes_spec used cap = leb used cap
 
 abbrev pub h1_f9_h1eol_spans_spec : ℕ → ℕ → Bool
 h1_f9_h1eol_spans_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_h1enc_bytes_spec : ℕ → ℕ → Bool
+h1_f10_h1enc_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_h1enc_hdrs_spec : ℕ → ℕ → Bool
+h1_f10_h1enc_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_psurg_bytes_spec : ℕ → ℕ → Bool
+h1_f10_psurg_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_psurg_buckets_spec : ℕ → ℕ → Bool
+h1_f10_psurg_buckets_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_prios_bytes_spec : ℕ → ℕ → Bool
+h1_f10_prios_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_prios_items_spec : ℕ → ℕ → Bool
+h1_f10_prios_items_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_extcl_bytes_spec : ℕ → ℕ → Bool
+h1_f10_extcl_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_extcl_entries_spec : ℕ → ℕ → Bool
+h1_f10_extcl_entries_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_typhi_bytes_spec : ℕ → ℕ → Bool
+h1_f10_typhi_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_typhi_hdrs_spec : ℕ → ℕ → Bool
+h1_f10_typhi_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_htype_bytes_spec : ℕ → ℕ → Bool
+h1_f10_htype_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_htype_hdrs_spec : ℕ → ℕ → Bool
+h1_f10_htype_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_fwdnd_bytes_spec : ℕ → ℕ → Bool
+h1_f10_fwdnd_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_fwdnd_hops_spec : ℕ → ℕ → Bool
+h1_f10_fwdnd_hops_spec cnt cap = leb cnt cap

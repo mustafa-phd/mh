@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.uri_range_contracts.crate.given use
+    uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop-given,
+    uri_f10_uri_origin_target_fast_norm_depth_fsm_loop-given,
+    uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop-given,
+    uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop-given,
+    uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop-given,
+    uri_f10_redirect_origin_payload_encode_fsm_loop-given,
     uri_f9_uri_swar_pchar_bad_host_port_fsm_loop-given,
     uri_f9_uri_scheme_valid_find_port_colon_fsm_loop-given,
     uri_f9_range_resolved_byte_content_format_fsm_loop-given,
@@ -960,6 +966,42 @@ uri_f9_simd_range_chunk_core_dec_u64_fsm_loop = record {
 
 abbrev pub uri_f9_range_bytes_unit_write_u64_sink_fsm_loop {𝓁} : uri_f9_range_bytes_unit_write_u64_sink_fsm_loop-given {𝓁, _}
 uri_f9_range_bytes_unit_write_u64_sink_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop {𝓁} : uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop-given {𝓁, _}
+uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f10_uri_origin_target_fast_norm_depth_fsm_loop {𝓁} : uri_f10_uri_origin_target_fast_norm_depth_fsm_loop-given {𝓁, _}
+uri_f10_uri_origin_target_fast_norm_depth_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop {𝓁} : uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop-given {𝓁, _}
+uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop {𝓁} : uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop-given {𝓁, _}
+uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop {𝓁} : uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop-given {𝓁, _}
+uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f10_redirect_origin_payload_encode_fsm_loop {𝓁} : uri_f10_redirect_origin_payload_encode_fsm_loop-given {𝓁, _}
+uri_f10_redirect_origin_payload_encode_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

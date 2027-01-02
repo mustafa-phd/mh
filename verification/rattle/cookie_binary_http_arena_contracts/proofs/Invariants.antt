@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop-given,
+    cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop-given,
+    cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop-given,
+    cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop-given,
+    cba_f10_browser_sec_match_tok_parse_params_fsm_loop-given,
+    cba_f10_cors_method_comma_list_tuple_trim_fsm_loop-given,
+    cba_f10_cookie_samesite_error_av_guard_fsm_loop-given,
     cba_f9_cookie_multi_iter_bad_octet16_fsm_loop-given,
     cba_f9_cookie_set_cookie_http_date_fsm_loop-given,
     cba_f9_arena_inline_slab_field_block_fsm_loop-given,
@@ -540,5 +547,47 @@ cba_f9_bhttp_framing_verified_h1_encode_fsm_loop = record {
 abbrev pub cba_f9_cookie_cookies_iter_strict_pair_fsm_loop {𝓁} : cba_f9_cookie_cookies_iter_strict_pair_fsm_loop-given {𝓁, _}
 cba_f9_cookie_cookies_iter_strict_pair_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop {𝓁} : cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop-given {𝓁, _}
+cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop {𝓁} : cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop-given {𝓁, _}
+cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop {𝓁} : cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop-given {𝓁, _}
+cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop {𝓁} : cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop-given {𝓁, _}
+cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_browser_sec_match_tok_parse_params_fsm_loop {𝓁} : cba_f10_browser_sec_match_tok_parse_params_fsm_loop-given {𝓁, _}
+cba_f10_browser_sec_match_tok_parse_params_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_cors_method_comma_list_tuple_trim_fsm_loop {𝓁} : cba_f10_cors_method_comma_list_tuple_trim_fsm_loop-given {𝓁, _}
+cba_f10_cors_method_comma_list_tuple_trim_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_cookie_samesite_error_av_guard_fsm_loop {𝓁} : cba_f10_cookie_samesite_error_av_guard_fsm_loop-given {𝓁, _}
+cba_f10_cookie_samesite_error_av_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

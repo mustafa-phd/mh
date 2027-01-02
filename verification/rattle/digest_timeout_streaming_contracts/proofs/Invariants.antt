@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.digest_timeout_streaming_contracts.crate.given use
+    dts_f10_body_digest_sfv_negotiate_weights_fsm_loop-given,
+    dts_f10_body_secure_digest_entries_verify_fsm_loop-given,
+    dts_f10_header_secure_digest_dict_member_iter_fsm_loop-given,
+    dts_f10_body_sse_step_state_policy_fsm_loop-given,
+    dts_f10_body_secure_sse_decoder_event_reader_fsm_loop-given,
+    dts_f10_body_secure_timeout_init_fail_clock_fsm_loop-given,
+    dts_f10_server_timing_duration_metric_params_fsm_loop-given,
+    dts_f10_cond_retry_after_http_date_etag_list_fsm_loop-given,
     dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop-given,
     dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop-given,
     dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop-given,
@@ -376,5 +384,53 @@ dts_f9_body_timeout_guard_throughput_u128_fsm_loop = record {
 abbrev pub dts_f9_ndjson_fused_delim_scan_stream_fsm_loop {𝓁} : dts_f9_ndjson_fused_delim_scan_stream_fsm_loop-given {𝓁, _}
 dts_f9_ndjson_fused_delim_scan_stream_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_body_digest_sfv_negotiate_weights_fsm_loop {𝓁} : dts_f10_body_digest_sfv_negotiate_weights_fsm_loop-given {𝓁, _}
+dts_f10_body_digest_sfv_negotiate_weights_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_body_secure_digest_entries_verify_fsm_loop {𝓁} : dts_f10_body_secure_digest_entries_verify_fsm_loop-given {𝓁, _}
+dts_f10_body_secure_digest_entries_verify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_header_secure_digest_dict_member_iter_fsm_loop {𝓁} : dts_f10_header_secure_digest_dict_member_iter_fsm_loop-given {𝓁, _}
+dts_f10_header_secure_digest_dict_member_iter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_body_sse_step_state_policy_fsm_loop {𝓁} : dts_f10_body_sse_step_state_policy_fsm_loop-given {𝓁, _}
+dts_f10_body_sse_step_state_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_body_secure_sse_decoder_event_reader_fsm_loop {𝓁} : dts_f10_body_secure_sse_decoder_event_reader_fsm_loop-given {𝓁, _}
+dts_f10_body_secure_sse_decoder_event_reader_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_body_secure_timeout_init_fail_clock_fsm_loop {𝓁} : dts_f10_body_secure_timeout_init_fail_clock_fsm_loop-given {𝓁, _}
+dts_f10_body_secure_timeout_init_fail_clock_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_server_timing_duration_metric_params_fsm_loop {𝓁} : dts_f10_server_timing_duration_metric_params_fsm_loop-given {𝓁, _}
+dts_f10_server_timing_duration_metric_params_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_cond_retry_after_http_date_etag_list_fsm_loop {𝓁} : dts_f10_cond_retry_after_http_date_etag_list_fsm_loop-given {𝓁, _}
+dts_f10_cond_retry_after_http_date_etag_list_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    auth_f10_base64_encode_standard_into_sink_direct_fsm_loop-given,
+    auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop-given,
+    auth_f10_base64_url_nopad_sink_csp_token_fsm_loop-given,
+    auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop-given,
+    auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop-given,
+    auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop-given,
+    auth_f10_auth_quoted_token68_params_scan_fsm_loop-given,
+    auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop-given,
     auth_f9_auth_scheme_param_iter_credentials_fsm_loop-given,
     auth_f9_auth_basic_challenge_payload_fsm_loop-given,
     auth_f9_http_sig_derived_component_valid_fsm_loop-given,
@@ -1202,6 +1210,54 @@ auth_f9_ohttp_error_kdf_suite_bounds_fsm_loop = record {
 
 abbrev pub auth_f9_auth_error_param_token_bounds_fsm_loop {𝓁} : auth_f9_auth_error_param_token_bounds_fsm_loop-given {𝓁, _}
 auth_f9_auth_error_param_token_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_base64_encode_standard_into_sink_direct_fsm_loop {𝓁} : auth_f10_base64_encode_standard_into_sink_direct_fsm_loop-given {𝓁, _}
+auth_f10_base64_encode_standard_into_sink_direct_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop {𝓁} : auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop-given {𝓁, _}
+auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_base64_url_nopad_sink_csp_token_fsm_loop {𝓁} : auth_f10_base64_url_nopad_sink_csp_token_fsm_loop-given {𝓁, _}
+auth_f10_base64_url_nopad_sink_csp_token_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop {𝓁} : auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop-given {𝓁, _}
+auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop {𝓁} : auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop-given {𝓁, _}
+auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop {𝓁} : auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop-given {𝓁, _}
+auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_auth_quoted_token68_params_scan_fsm_loop {𝓁} : auth_f10_auth_quoted_token68_params_scan_fsm_loop-given {𝓁, _}
+auth_f10_auth_quoted_token68_params_scan_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop {𝓁} : auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop-given {𝓁, _}
+auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

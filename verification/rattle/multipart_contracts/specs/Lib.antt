@@ -290,3 +290,39 @@ mp_f9_sfrm_bytes_spec used cap = leb used cap
 
 abbrev pub mp_f9_sfrm_fields_spec : ℕ → ℕ → Bool
 mp_f9_sfrm_fields_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f10_mprul_bytes_spec : ℕ → ℕ → Bool
+mp_f10_mprul_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f10_mprul_rules_spec : ℕ → ℕ → Bool
+mp_f10_mprul_rules_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f10_mpstp_bytes_spec : ℕ → ℕ → Bool
+mp_f10_mpstp_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f10_mpstp_parts_spec : ℕ → ℕ → Bool
+mp_f10_mpstp_parts_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f10_mpbdg_bytes_spec : ℕ → ℕ → Bool
+mp_f10_mpbdg_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f10_mpbdg_hdrs_spec : ℕ → ℕ → Bool
+mp_f10_mpbdg_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f10_mpfrm_bytes_spec : ℕ → ℕ → Bool
+mp_f10_mpfrm_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f10_mpfrm_fields_spec : ℕ → ℕ → Bool
+mp_f10_mpfrm_fields_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f10_mpsfm_bytes_spec : ℕ → ℕ → Bool
+mp_f10_mpsfm_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f10_mpsfm_fields_spec : ℕ → ℕ → Bool
+mp_f10_mpsfm_fields_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f10_mpcdis_bytes_spec : ℕ → ℕ → Bool
+mp_f10_mpcdis_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f10_mpcdis_params_spec : ℕ → ℕ → Bool
+mp_f10_mpcdis_params_spec cnt cap = leb cnt cap

@@ -395,3 +395,39 @@ hc_f9_hufp_bytes_spec used cap = leb used cap
 
 abbrev pub hc_f9_hufp_bits_spec : ℕ → ℕ → Bool
 hc_f9_hufp_bits_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_hpkdec_bytes_spec : ℕ → ℕ → Bool
+hc_f10_hpkdec_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_hpkdec_fields_spec : ℕ → ℕ → Bool
+hc_f10_hpkdec_fields_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_hpkscr_bytes_spec : ℕ → ℕ → Bool
+hc_f10_hpkscr_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_hpkscr_fields_spec : ℕ → ℕ → Bool
+hc_f10_hpkscr_fields_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_hpktbl_bytes_spec : ℕ → ℕ → Bool
+hc_f10_hpktbl_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_hpktbl_entries_spec : ℕ → ℕ → Bool
+hc_f10_hpktbl_entries_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_hpkenc_bytes_spec : ℕ → ℕ → Bool
+hc_f10_hpkenc_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_hpkenc_entries_spec : ℕ → ℕ → Bool
+hc_f10_hpkenc_entries_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_qpkbit_bytes_spec : ℕ → ℕ → Bool
+hc_f10_qpkbit_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_qpkbit_entries_spec : ℕ → ℕ → Bool
+hc_f10_qpkbit_entries_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_qpkenc_bytes_spec : ℕ → ℕ → Bool
+hc_f10_qpkenc_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_qpkenc_sections_spec : ℕ → ℕ → Bool
+hc_f10_qpkenc_sections_spec cnt cap = leb cnt cap

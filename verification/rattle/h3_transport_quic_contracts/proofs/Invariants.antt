@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop-given,
+    h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop-given,
+    h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop-given,
+    h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop-given,
+    h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop-given,
+    h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop-given,
+    h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop-given,
     h3t_f9_transport_restore_guard_flush_bidi_fsm_loop-given,
     h3t_f9_transport_max_data_payload_accum_fsm_loop-given,
     h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop-given,
@@ -824,5 +831,47 @@ h3t_f9_quic_encryption_level_accessor_fsm_loop = record {
 abbrev pub h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop {𝓁} : h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop-given {𝓁, _}
 h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop {𝓁} : h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop-given {𝓁, _}
+h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop {𝓁} : h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop-given {𝓁, _}
+h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop {𝓁} : h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop-given {𝓁, _}
+h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop {𝓁} : h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop-given {𝓁, _}
+h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop {𝓁} : h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop-given {𝓁, _}
+h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop {𝓁} : h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop-given {𝓁, _}
+h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop {𝓁} : h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop-given {𝓁, _}
+h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

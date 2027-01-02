@@ -366,3 +366,51 @@ dec_f9_cdict_bytes_spec used cap = leb used cap
 
 abbrev pub dec_f9_cdict_entries_spec : ℕ → ℕ → Bool
 dec_f9_cdict_entries_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dzseq_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dzseq_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dzseq_seqs_spec : ℕ → ℕ → Bool
+dec_f10_dzseq_seqs_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dbdic_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dbdic_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dbdic_blocks_spec : ℕ → ℕ → Bool
+dec_f10_dbdic_blocks_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dcall_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dcall_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dcall_layers_spec : ℕ → ℕ → Bool
+dec_f10_dcall_layers_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dtrup_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dtrup_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dtrup_hdrs_spec : ℕ → ℕ → Bool
+dec_f10_dtrup_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dpxin_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dpxin_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dpxin_ints_spec : ℕ → ℕ → Bool
+dec_f10_dpxin_ints_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dbudg_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dbudg_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dbudg_chunks_spec : ℕ → ℕ → Bool
+dec_f10_dbudg_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_diore_bytes_spec : ℕ → ℕ → Bool
+dec_f10_diore_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_diore_reads_spec : ℕ → ℕ → Bool
+dec_f10_diore_reads_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dcdic_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dcdic_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dcdic_rules_spec : ℕ → ℕ → Bool
+dec_f10_dcdic_rules_spec cnt cap = leb cnt cap
