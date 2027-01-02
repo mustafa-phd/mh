@@ -262,3 +262,45 @@ simd_f8_batch_off_total_spec used cap = leb used cap
 
 abbrev pub simd_f8_batch_off_msgs_spec : ℕ → ℕ → Bool
 simd_f8_batch_off_msgs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_avx2_ctl_bytes_spec : ℕ → ℕ → Bool
+simd_f9_avx2_ctl_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_avx2_ctl_hdrs_spec : ℕ → ℕ → Bool
+simd_f9_avx2_ctl_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_avx2_ver_bytes_spec : ℕ → ℕ → Bool
+simd_f9_avx2_ver_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_avx2_ver_lines_spec : ℕ → ℕ → Bool
+simd_f9_avx2_ver_lines_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_lsc_blk_bytes_spec : ℕ → ℕ → Bool
+simd_f9_lsc_blk_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_lsc_blk_tiers_spec : ℕ → ℕ → Bool
+simd_f9_lsc_blk_tiers_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_lsc_get_bytes_spec : ℕ → ℕ → Bool
+simd_f9_lsc_get_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_lsc_get_hdrs_spec : ℕ → ℕ → Bool
+simd_f9_lsc_get_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_avx2_mth_bytes_spec : ℕ → ℕ → Bool
+simd_f9_avx2_mth_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_avx2_mth_toks_spec : ℕ → ℕ → Bool
+simd_f9_avx2_mth_toks_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_kavx_bytes_spec : ℕ → ℕ → Bool
+simd_f9_kavx_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_kavx_lanes_spec : ℕ → ℕ → Bool
+simd_f9_kavx_lanes_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_kna5_bytes_spec : ℕ → ℕ → Bool
+simd_f9_kna5_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_kna5_lanes_spec : ℕ → ℕ → Bool
+simd_f9_kna5_lanes_spec cnt cap = leb cnt cap

@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.digest_timeout_streaming_contracts.crate.given use
+    dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop-given,
+    dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop-given,
+    dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop-given,
+    dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop-given,
+    dts_f9_secure_sse_writer_policy_counters_fsm_loop-given,
+    dts_f9_secure_digest_verifier_constant_time_fsm_loop-given,
+    dts_f9_body_timeout_guard_throughput_u128_fsm_loop-given,
+    dts_f9_ndjson_fused_delim_scan_stream_fsm_loop-given,
     dts_f8_sse_decoder_field_line_budget_fsm_loop-given,
     dts_f8_secure_sse_encoder_limits_fsm_loop-given,
     dts_f8_ndjson_swar_delim_fused_scan_fsm_loop-given,
@@ -320,5 +328,53 @@ dts_f8_digest_verifier_multi_alg_stream_fsm_loop = record {
 abbrev pub dts_f8_body_frame_data_trailer_drain_fsm_loop {𝓁} : dts_f8_body_frame_data_trailer_drain_fsm_loop-given {𝓁, _}
 dts_f8_body_frame_data_trailer_drain_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop {𝓁} : dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop-given {𝓁, _}
+dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop {𝓁} : dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop-given {𝓁, _}
+dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop {𝓁} : dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop-given {𝓁, _}
+dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop {𝓁} : dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop-given {𝓁, _}
+dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_secure_sse_writer_policy_counters_fsm_loop {𝓁} : dts_f9_secure_sse_writer_policy_counters_fsm_loop-given {𝓁, _}
+dts_f9_secure_sse_writer_policy_counters_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_secure_digest_verifier_constant_time_fsm_loop {𝓁} : dts_f9_secure_digest_verifier_constant_time_fsm_loop-given {𝓁, _}
+dts_f9_secure_digest_verifier_constant_time_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_body_timeout_guard_throughput_u128_fsm_loop {𝓁} : dts_f9_body_timeout_guard_throughput_u128_fsm_loop-given {𝓁, _}
+dts_f9_body_timeout_guard_throughput_u128_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_ndjson_fused_delim_scan_stream_fsm_loop {𝓁} : dts_f9_ndjson_fused_delim_scan_stream_fsm_loop-given {𝓁, _}
+dts_f9_ndjson_fused_delim_scan_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

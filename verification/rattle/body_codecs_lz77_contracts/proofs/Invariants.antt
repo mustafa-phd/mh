@@ -2,6 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
+    lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop-given,
+    lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop-given,
+    lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop-given,
+    lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop-given,
+    lz_f9_transcode_parse_outermost_encoding_into_fsm_loop-given,
+    lz_f9_transcode_streaming_policy_decision_fsm_loop-given,
+    lz_f9_brotli_shared_dict_transform_enc_fsm_loop-given,
+    lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop-given,
     lz_f8_zstd_fse_normalize_runtime_enc_fsm_loop-given,
     lz_f8_zstd_repeat_offset_push_seq_fsm_loop-given,
     lz_f8_zstd_huff_literals_prev_reuse_fsm_loop-given,
@@ -2002,5 +2010,53 @@ lz_f8_brotli_complex_prefix_code_enc_fsm_loop = record {
 abbrev pub lz_f8_codec_allowed_encodings_intersect_fsm_loop {𝓁} : lz_f8_codec_allowed_encodings_intersect_fsm_loop-given {𝓁, _}
 lz_f8_codec_allowed_encodings_intersect_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop {𝓁} : lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop-given {𝓁, _}
+lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop {𝓁} : lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop-given {𝓁, _}
+lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop {𝓁} : lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop-given {𝓁, _}
+lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop {𝓁} : lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop-given {𝓁, _}
+lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_transcode_parse_outermost_encoding_into_fsm_loop {𝓁} : lz_f9_transcode_parse_outermost_encoding_into_fsm_loop-given {𝓁, _}
+lz_f9_transcode_parse_outermost_encoding_into_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_transcode_streaming_policy_decision_fsm_loop {𝓁} : lz_f9_transcode_streaming_policy_decision_fsm_loop-given {𝓁, _}
+lz_f9_transcode_streaming_policy_decision_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_brotli_shared_dict_transform_enc_fsm_loop {𝓁} : lz_f9_brotli_shared_dict_transform_enc_fsm_loop-given {𝓁, _}
+lz_f9_brotli_shared_dict_transform_enc_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop {𝓁} : lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop-given {𝓁, _}
+lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

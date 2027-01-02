@@ -435,3 +435,45 @@ h3_f8_h3_varint_bytes_spec used cap = leb used cap
 
 abbrev pub h3_f8_h3_varint_frames_spec : ℕ → ℕ → Bool
 h3_f8_h3_varint_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_qenc_bytes_spec : ℕ → ℕ → Bool
+h3_f9_qenc_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_qenc_pkts_spec : ℕ → ℕ → Bool
+h3_f9_qenc_pkts_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_qcls_bytes_spec : ℕ → ℕ → Bool
+h3_f9_qcls_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_qcls_vers_spec : ℕ → ℕ → Bool
+h3_f9_qcls_vers_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_h3cl_bytes_spec : ℕ → ℕ → Bool
+h3_f9_h3cl_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_h3cl_vals_spec : ℕ → ℕ → Bool
+h3_f9_h3cl_vals_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_h3wt_bytes_spec : ℕ → ℕ → Bool
+h3_f9_h3wt_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_h3wt_sets_spec : ℕ → ℕ → Bool
+h3_f9_h3wt_sets_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_wtpr_bytes_spec : ℕ → ℕ → Bool
+h3_f9_wtpr_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_wtpr_protos_spec : ℕ → ℕ → Bool
+h3_f9_wtpr_protos_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_wtor_bytes_spec : ℕ → ℕ → Bool
+h3_f9_wtor_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_wtor_parts_spec : ℕ → ℕ → Bool
+h3_f9_wtor_parts_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_h3ob_bytes_spec : ℕ → ℕ → Bool
+h3_f9_h3ob_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_h3ob_strms_spec : ℕ → ℕ → Bool
+h3_f9_h3ob_strms_spec cnt cap = leb cnt cap

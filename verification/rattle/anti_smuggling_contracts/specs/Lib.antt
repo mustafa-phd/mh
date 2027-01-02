@@ -252,3 +252,39 @@ smug_f8_smug_dig_bytes_spec used cap = leb used cap
 
 abbrev pub smug_f8_smug_dig_hdrs_spec : ℕ → ℕ → Bool
 smug_f8_smug_dig_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_fscan_bytes_spec : ℕ → ℕ → Bool
+smug_f9_fscan_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_fscan_hdrs_spec : ℕ → ℕ → Bool
+smug_f9_fscan_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_conn_bytes_spec : ℕ → ℕ → Bool
+smug_f9_conn_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_conn_toks_spec : ℕ → ℕ → Bool
+smug_f9_conn_toks_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_obf_bytes_spec : ℕ → ℕ → Bool
+smug_f9_obf_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_obf_fields_spec : ℕ → ℕ → Bool
+smug_f9_obf_fields_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_ka_bytes_spec : ℕ → ℕ → Bool
+smug_f9_ka_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_ka_pairs_spec : ℕ → ℕ → Bool
+smug_f9_ka_pairs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_teol_bytes_spec : ℕ → ℕ → Bool
+smug_f9_teol_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_teol_lines_spec : ℕ → ℕ → Bool
+smug_f9_teol_lines_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_nkind_bytes_spec : ℕ → ℕ → Bool
+smug_f9_nkind_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_nkind_spans_spec : ℕ → ℕ → Bool
+smug_f9_nkind_spans_spec cnt cap = leb cnt cap

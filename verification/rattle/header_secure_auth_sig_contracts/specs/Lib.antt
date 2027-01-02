@@ -469,3 +469,45 @@ auth_f8_atomic_sink_bytes_spec used cap = leb used cap
 
 abbrev pub auth_f8_atomic_sink_writes_spec : ℕ → ℕ → Bool
 auth_f8_atomic_sink_writes_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_asch_bytes_spec : ℕ → ℕ → Bool
+auth_f9_asch_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_asch_params_spec : ℕ → ℕ → Bool
+auth_f9_asch_params_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_abas_bytes_spec : ℕ → ℕ → Bool
+auth_f9_abas_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_abas_chals_spec : ℕ → ℕ → Bool
+auth_f9_abas_chals_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_hsig_bytes_spec : ℕ → ℕ → Bool
+auth_f9_hsig_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_hsig_comps_spec : ℕ → ℕ → Bool
+auth_f9_hsig_comps_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_hspv_bytes_spec : ℕ → ℕ → Bool
+auth_f9_hspv_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_hspv_sigs_spec : ℕ → ℕ → Bool
+auth_f9_hspv_sigs_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_ohpk_bytes_spec : ℕ → ℕ → Bool
+auth_f9_ohpk_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_ohpk_suites_spec : ℕ → ℕ → Bool
+auth_f9_ohpk_suites_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_oerr_bytes_spec : ℕ → ℕ → Bool
+auth_f9_oerr_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_oerr_suites_spec : ℕ → ℕ → Bool
+auth_f9_oerr_suites_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_aerr_bytes_spec : ℕ → ℕ → Bool
+auth_f9_aerr_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_aerr_params_spec : ℕ → ℕ → Bool
+auth_f9_aerr_params_spec cnt cap = leb cnt cap

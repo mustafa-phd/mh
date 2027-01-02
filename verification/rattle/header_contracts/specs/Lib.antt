@@ -264,3 +264,45 @@ hdr_f8_hmap_bytes_spec used cap = leb used cap
 
 abbrev pub hdr_f8_hmap_entries_spec : ℕ → ℕ → Bool
 hdr_f8_hmap_entries_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_lbatch_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_lbatch_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_lbatch_heads_spec : ℕ → ℕ → Bool
+hdr_f9_lbatch_heads_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_lget_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_lget_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_lget_vals_spec : ℕ → ℕ → Bool
+hdr_f9_lget_vals_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_sfused_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_sfused_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_sfused_errs_spec : ℕ → ℕ → Bool
+hdr_f9_sfused_errs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_hmap_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_hmap_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_hmap_nodes_spec : ℕ → ℕ → Bool
+hdr_f9_hmap_nodes_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_hsens_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_hsens_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_hsens_ids_spec : ℕ → ℕ → Bool
+hdr_f9_hsens_ids_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_sasc_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_sasc_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_sasc_spans_spec : ℕ → ℕ → Bool
+hdr_f9_sasc_spans_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_lscan_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_lscan_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_lscan_hits_spec : ℕ → ℕ → Bool
+hdr_f9_lscan_hits_spec cnt cap = leb cnt cap
