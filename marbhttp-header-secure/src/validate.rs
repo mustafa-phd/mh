@@ -157,6 +157,19 @@ fn match_conn_fast(v: &[u8]) -> Option<u32> {
     crate::ret_if!(known != 0, Some(known));
     match_conn_other(v)
 }
+#[inline]
+pub(crate) fn validate_expect_value(vb: &[u8]) -> Result<bool, SecureError> {
+    if vb.eq_ignore_ascii_case(b"100-continue") {
+        return Ok(true);
+    }
+    let mut saw_any = false;
+    for tok in vb.split(|&b| b == b',').map(crate::trim_ows).filter(|t| !t.is_empty()) {
+        saw_any = true;
+        ensure!(tok.eq_ignore_ascii_case(b"100-continue"), SecureError::ExpectationFailed);
+    }
+    ensure!(saw_any, SecureError::ExpectationFailed);
+    Ok(true)
+}
 impl FramingState {
     crate::pub_getters! {
     "Creates a request framing validator from `cfg`." => fn new(cfg: &SecureConfig) -> Self = Self::init(false, cfg);
@@ -195,10 +208,14 @@ impl FramingState {
             }
             Host => (self.flags & FS_RESP) != 0,
             Expect => {
-                if (self.flags & FS_RESP) == 0 && vb.eq_ignore_ascii_case(b"100-continue") {
-                    self.flags |= FS_EXPECT_100;
+                if (self.flags & FS_RESP) != 0 {
+                    return true;
                 }
-                true
+                if vb.eq_ignore_ascii_case(b"100-continue") {
+                    self.flags |= FS_EXPECT_100;
+                    return true;
+                }
+                false
             }
             Connection => match match_conn_fast(vb) {
                 Some(b) => {
@@ -496,9 +513,8 @@ impl FramingState {
                         return false;
                     };
                     if eq_ascii_7(vs, b"chun", b"nked") {
+                        crate::ret_if!(allow_te && scan.rem != 0, false);
                         scan.flags |= FusedScan::FL_TE_CHUNKED;
-                    } else if allow_te {
-                        scan.rem |= 1u64 << idx;
                     } else {
                         return false;
                     }
@@ -625,7 +641,7 @@ impl FramingState {
                 self.host_span = vs;
             }
             Expect if (self.flags & FS_RESP) == 0 => {
-                if vb.eq_ignore_ascii_case(b"100-continue") {
+                if validate_expect_value(vb)? {
                     self.flags |= FS_EXPECT_100;
                 }
             }
@@ -708,7 +724,7 @@ impl FramingState {
             upgrade: has(FS_UPG).then_some(self.upgrade_span),
             h2c_upgrade: (f & (FS_H2 | FS_H2C)) == (FS_H2 | FS_H2C),
             connection: ConnectionSignals(((f >> 13) & 0x7) as u8),
-            expect_100_continue: has(FS_EXPECT_100),
+            expect_100_continue: ver >= 1 && has(FS_EXPECT_100),
         })
     }
 }

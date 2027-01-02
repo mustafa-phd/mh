@@ -304,11 +304,6 @@ impl<const N: usize> StackSpillBuf<N> {
     pub(crate) fn new() -> Self {
         Self::Inline { buf: [0u8; N], len: 0 }
     }
-    #[cfg(feature = "extensions")]
-    #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
     #[cfg(feature = "alloc")]
     #[inline(always)]
     pub(crate) fn is_inline(&self) -> bool {
