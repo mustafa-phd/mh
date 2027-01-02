@@ -1336,6 +1336,289 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
             ("rfc9368_vn_packet_and_truncated_reject", cvn_pkt_ok, "RFC 9368 §4 VN packet encode & truncated reject"),
         ],
     );
+
+    // 10. Wave 124-G6 Holdouts: RFC 9458 OHTTP, RFC 9368 QUIC CVN, RFC 9297/9484 MASQUE, RFC 9209 Proxy-Status, RFC 9651 SFV & Browser Security Headers
+    // 10a. RFC 9458 OHTTP holdouts (multi-key configs, encapsulated response roundtrip, invalid KEM/truncated reject).
+    let ohttp_resp_rt = {
+        let er = ohttp::OhttpEncapsulatedResponse { response_nonce: &[0x7au8; 16], ciphertext: &[0x9bu8; 24] };
+        let mut rbuf = [0u8; 64];
+        let mut rsink = SliceSink::new(&mut rbuf);
+        ohttp::encode_encapsulated_response(&er, ohttp::HpkeAeadId::Aes128Gcm, &mut rsink).is_ok()
+            && ohttp::parse_encapsulated_response(rsink.as_slice(), ohttp::HpkeAeadId::Aes128Gcm).is_ok_and(|p| p.response_nonce == er.response_nonce && p.ciphertext == er.ciphertext)
+    };
+    let ohttp_multi_kc = {
+        let pk1 = [0x11u8; 32];
+        let pk2 = [0x22u8; 32];
+        let suites = [0x00u8, 0x01, 0x00, 0x01];
+        let cfgs = [
+            ohttp::OhttpKeyConfig { key_id: 1, kem_id: ohttp::HpkeKemId::DhkemX25519HkdfSha256 as u16, public_key: &pk1, symmetric_algorithms: &suites },
+            ohttp::OhttpKeyConfig { key_id: 2, kem_id: ohttp::HpkeKemId::DhkemX25519HkdfSha256 as u16, public_key: &pk2, symmetric_algorithms: &suites },
+        ];
+        let mut mbuf = [0u8; 256];
+        let mut msink = SliceSink::new(&mut mbuf);
+        ohttp::encode_key_configs(&cfgs, &mut msink).is_ok() && ohttp::parse_key_configs(msink.as_slice()).filter_map(Result::ok).count() == 2
+    };
+    let ohttp_resp_trunc_reject = ohttp::parse_encapsulated_response(&[0x01u8; 8], ohttp::HpkeAeadId::Aes128Gcm).is_err();
+    let ohttp_bad_kem_reject = ohttp::parse_key_config(&[0x01, 0x99, 0x99, 0x00, 0x04, 0x00, 0x01, 0x00, 0x01]).is_err();
+    let ohttp_empty_suites_reject = {
+        let mut bad = Vec::from([0x01u8, 0x00, 0x20]);
+        bad.extend_from_slice(&[0x33u8; 32]);
+        bad.extend_from_slice(&[0x00, 0x00]); // zero symmetric algorithms length
+        ohttp::parse_key_config(&bad).is_err()
+    };
+    r.check_all(
+        "rfc9458_ohttp",
+        &[
+            ("rfc9458_encapsulated_response_rt", ohttp_resp_rt, "RFC 9458 encapsulated response parse/encode roundtrip"),
+            ("rfc9458_multi_key_configs_rt", ohttp_multi_kc, "RFC 9458 multi-entry key configs roundtrip"),
+            ("rfc9458_reject_truncated_response", ohttp_resp_trunc_reject, "RFC 9458 truncated encapsulated response rejected"),
+            ("rfc9458_reject_unknown_kem", ohttp_bad_kem_reject, "RFC 9458 unknown KEM ID rejected"),
+            ("rfc9458_reject_empty_suites", ohttp_empty_suites_reject, "RFC 9458 empty symmetric algorithms rejected"),
+        ],
+    );
+
+    // 10b. RFC 9368 QUIC CVN holdouts (GREASE version skip, zero version reject, >64 versions cap, incompatible version reject).
+    let cvn_grease_skip = {
+        let mut gbuf = [0u8; 64];
+        let mut gsink = SliceSink::new(&mut gbuf);
+        quic::encode_version_information(quic::QUIC_VERSION_1, &[0x1a2a_3a4a, quic::QUIC_VERSION_2, quic::QUIC_VERSION_1], &mut gsink).is_ok()
+            && quic::decode_version_information(gsink.as_slice()).is_ok_and(|vi| quic::select_compatible_version(quic::QUIC_VERSION_1, &vi, &[quic::QUIC_VERSION_2, quic::QUIC_VERSION_1]) == Ok(quic::QUIC_VERSION_2))
+    };
+    let cvn_zero_chosen_reject = quic::decode_version_information(&[0, 0, 0, 0, 0, 0, 0, 1]).is_err();
+    let cvn_zero_other_reject = quic::decode_version_information(&[0, 0, 0, 1, 0, 0, 0, 0]).is_err();
+    let cvn_non_mult4_reject = quic::decode_version_information(&[0, 0, 0, 1, 0, 0]).is_err();
+    let cvn_incompat_reject = !quic::is_compatible_quic_version(quic::QUIC_VERSION_1, 0x0000_0000);
+    r.check_all(
+        "rfc9368_quic_cvn",
+        &[
+            ("rfc9368_grease_version_filtering", cvn_grease_skip, "RFC 9368 GREASE version skipped during selection"),
+            ("rfc9368_reject_zero_chosen_version", cvn_zero_chosen_reject, "RFC 9368 chosen_version=0 rejected"),
+            ("rfc9368_reject_zero_other_version", cvn_zero_other_reject, "RFC 9368 other_version=0 rejected"),
+            ("rfc9368_reject_non_multiple_of_4", cvn_non_mult4_reject, "RFC 9368 non-4B-aligned version_information rejected"),
+            ("rfc9368_incompatible_zero_version", cvn_incompat_reject, "RFC 9368 version 0 is never compatible"),
+        ],
+    );
+
+    // 10c. RFC 9297/9484 MASQUE & RFC 9209 Proxy-Status holdouts.
+    let masque_ctx0_vs_nonzero = {
+        let mut b0 = [0u8; 32];
+        let mut s0 = SliceSink::new(&mut b0);
+        let mut b1 = [0u8; 32];
+        let mut s1 = SliceSink::new(&mut b1);
+        masque::encode_masque_datagram(0, b"udp-ok", &mut s0).is_ok()
+            && masque::decode_masque_context_zero(s0.as_slice()) == Ok(Some(b"udp-ok".as_slice()))
+            && masque::encode_masque_datagram(7, b"drop-me", &mut s1).is_ok()
+            && masque::decode_masque_context_zero(s1.as_slice()) == Ok(None)
+    };
+    let masque_route_adv_rt = {
+        let routes = [masque::IpAddressRange { start: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0)), end: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 255, 255, 255)), ip_protocol: 0 }];
+        let mut rbuf = [0u8; 128];
+        let mut rsink = SliceSink::new(&mut rbuf);
+        masque::encode_route_advertisement(&routes, &mut rsink).is_ok() && decode_capsule(rsink.as_slice(), 4096).is_ok_and(|(cap, _)| masque::decode_ip_capsule(cap).is_ok())
+    };
+    let masque_addr_req_rt = {
+        let reqs = [masque::RequestedAddress { request_id: 2, addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 5)), prefix_len: 32 }];
+        let mut abuf = [0u8; 128];
+        let mut asink = SliceSink::new(&mut abuf);
+        masque::encode_address_request(&reqs, &mut asink).is_ok() && decode_capsule(asink.as_slice(), 4096).is_ok_and(|(cap, _)| masque::decode_ip_capsule(cap).is_ok())
+    };
+    let masque_ipv4_ttl_ok = {
+        let mut pkt = [0u8; 20];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&20u16.to_be_bytes());
+        pkt[8] = 2;
+        pkt[9] = 17;
+        let csum = marbhttp_header_secure::masque_ip::ipv4_checksum(&pkt);
+        pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+        marbhttp_header_secure::masque_ip::decrement_ip_ttl(&mut pkt).map(|i| i.ttl) == Ok(1) && marbhttp_header_secure::masque_ip::decrement_ip_ttl(&mut pkt).is_err()
+    };
+    let masque_ipv6_ttl_ok = {
+        let mut pkt = [0u8; 40];
+        pkt[0] = 0x60;
+        pkt[6] = 17;
+        pkt[7] = 2;
+        marbhttp_header_secure::masque_ip::decrement_ip_ttl(&mut pkt).map(|i| i.ttl) == Ok(1) && marbhttp_header_secure::masque_ip::decrement_ip_ttl(&mut pkt).is_err()
+    };
+    let ps_multi_rt = {
+        let raw = b"revproxy1.example.net; next-hop=\"192.0.2.1\", ExampleCDN; error=connection_refused; received-status=502; details=\"upstream down\"";
+        let mut pbuf = [0u8; 256];
+        let mut psink = SliceSink::new(&mut pbuf);
+        marbhttp_header_secure::proxy_status::parse_proxy_status(raw).is_ok_and(|entries| {
+            entries.len() == 2
+                && entries[1].received_status == Some(502)
+                && marbhttp_header_secure::proxy_status::encode_proxy_status(&entries, &mut psink).is_ok()
+                && marbhttp_header_secure::proxy_status::parse_proxy_status(psink.as_slice()).is_ok_and(|rt| rt.len() == 2)
+        })
+    };
+    let ps_reject_bad_status = marbhttp_header_secure::proxy_status::parse_proxy_status(b"ExampleCDN; received-status=9999").is_err();
+    let ps_reject_empty = marbhttp_header_secure::proxy_status::parse_proxy_status(b"").is_err();
+    r.check_all(
+        "rfc9484_masque_connect_ip",
+        &[
+            ("rfc9298_masque_context_zero_vs_nonzero", masque_ctx0_vs_nonzero, "MASQUE context_id=0 decoded, non-zero dropped"),
+            ("rfc9484_route_advertisement_capsule_rt", masque_route_adv_rt, "RFC 9484 ROUTE_ADVERTISEMENT capsule roundtrip"),
+            ("rfc9484_address_request_capsule_rt", masque_addr_req_rt, "RFC 9484 ADDRESS_REQUEST capsule roundtrip"),
+            ("rfc9484_ipv4_ttl_decrement_and_expire", masque_ipv4_ttl_ok, "RFC 9484 IPv4 TTL decrement & TTL=1 expiration"),
+            ("rfc9484_ipv6_hop_limit_decrement_and_expire", masque_ipv6_ttl_ok, "RFC 9484 IPv6 hop-limit decrement & expiration"),
+            ("rfc9209_proxy_status_multi_proxy_rt", ps_multi_rt, "RFC 9209 multi-proxy Proxy-Status roundtrip"),
+            ("rfc9209_proxy_status_reject_bad_status", ps_reject_bad_status, "RFC 9209 out-of-range received-status rejected"),
+            ("rfc9209_proxy_status_reject_empty", ps_reject_empty, "RFC 9209 empty Proxy-Status rejected"),
+        ],
+    );
+
+    // 10d. RFC 9651 SFV & Browser Security Headers + >64B mixed-case header holdouts.
+    let sfv_display_ok = sfv::parse_item(b"%\"f%c3%bc%c3%bc\"").is_ok() && sfv::parse_item(b"%\"f%C3%BC\"").is_err();
+    let sfv_date_ok = sfv::parse_item(b"@1659578233").is_ok() && sfv::parse_item(b"@notadate").is_err();
+    let sfv_inner_list_ok = sfv::parse_list(b"(\"a\" \"b\");p=1, 42;q=?1").filter_map(Result::ok).count() == 2;
+    let sfv_binary_ok = sfv::parse_item(b":AQID:").is_ok() && sfv::parse_item(b":not_base64!:").is_err();
+    let browser_coep_ok =
+        marbhttp_header_secure::browser_sec::CrossOriginEmbedderPolicy::parse(b"require-corp").is_ok() && marbhttp_header_secure::browser_sec::CrossOriginEmbedderPolicy::parse(b"credentialless").is_ok();
+    let browser_corp_ok = marbhttp_header_secure::browser_sec::CrossOriginResourcePolicy::parse(b"same-origin").is_ok() && marbhttp_header_secure::browser_sec::CrossOriginResourcePolicy::parse(b"cross-origin").is_ok();
+    let browser_perm_ok = marbhttp_header_secure::browser_sec::PermissionsPolicy::parse(b"camera=(), microphone=(self \"https://app.example\")").is_ok();
+    let browser_oac_ok = marbhttp_header_secure::browser_sec::OriginAgentCluster::parse(b"?1").is_ok() && marbhttp_header_secure::browser_sec::OriginAgentCluster::parse(b"?0").is_ok();
+    let browser_csd_ok = marbhttp_header_secure::browser_sec::ClearSiteData::parse(b"\"cache\", \"cookies\", \"storage\"").is_ok() && marbhttp_header_secure::browser_sec::ClearSiteData::parse(b"\"*\"").is_ok();
+    let long_hdr_ok = {
+        let mut hm = marbhttp_header_secure::HeaderMap::new();
+        let nm = b"X-Wave124-Conformance-Long-Mixed-Case-Header-Name-Over-Sixty-Four-Bytes";
+        let nl = b"x-wave124-conformance-long-mixed-case-header-name-over-sixty-four-bytes";
+        hm.insert(nm, b"ok").is_ok() && hm.get(nl) == Some(b"ok".as_slice())
+    };
+    r.check_all(
+        "w3c_observability_browser_sec",
+        &[
+            ("rfc9651_sfv_display_string_case_strict", sfv_display_ok, "RFC 9651 SFV display-string lowercase pct-hex"),
+            ("rfc9651_sfv_date_parse_and_reject", sfv_date_ok, "RFC 9651 SFV @date parse & invalid reject"),
+            ("rfc9651_sfv_inner_list_with_params", sfv_inner_list_ok, "RFC 9651 SFV inner-list with parameters"),
+            ("rfc9651_sfv_binary_byte_seq", sfv_binary_ok, "RFC 9651 SFV binary byte-sequence validation"),
+            ("w3c_coep_require_corp_credentialless", browser_coep_ok, "Cross-Origin-Embedder-Policy parse"),
+            ("w3c_corp_same_and_cross_origin", browser_corp_ok, "Cross-Origin-Resource-Policy parse"),
+            ("w3c_permissions_policy_allowlist", browser_perm_ok, "Permissions-Policy origin allowlist parse"),
+            ("w3c_origin_agent_cluster_sfv_bool", browser_oac_ok, "Origin-Agent-Cluster ?1/?0 parse"),
+            ("w3c_clear_site_data_tokens_and_wildcard", browser_csd_ok, "Clear-Site-Data tokens & wildcard parse"),
+            ("rfc9110_header_map_over_64b_mixed_case", long_hdr_ok, ">64B mixed-case header name case-insensitive lookup"),
+        ],
+    );
+
+    // 10e. Wave 124-G6 Deepened WPT/RFC negative & value checks.
+    let wpt_csd_neg_val = {
+        use marbhttp_header_secure::browser_sec::ClearSiteData;
+        let mut buf = [0u8; 32];
+        let mut sink = SliceSink::new(&mut buf);
+        ClearSiteData::parse(b"\"unknown,x\", \"cache\"") == Ok(ClearSiteData::CACHE)
+            && ClearSiteData::parse(b"\"*\", \"cache\"").is_ok_and(|c| c.contains(ClearSiteData::ALL) && c.encode(&mut sink).is_ok() && sink.as_slice() == b"\"*\"")
+            && ClearSiteData::parse(b"cache").is_err()
+            && ClearSiteData::parse(b"\"cache\",").is_err()
+            && ClearSiteData::parse(b"\"unterminated").is_err()
+    };
+    let wpt_fetch_meta_neg_val = {
+        use marbhttp_header_secure::browser_sec::{evaluate_fetch_metadata, FetchMetadataDecision, SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser};
+        SecFetchSite::parse(b"cross-site") == Ok(SecFetchSite::CrossSite)
+            && SecFetchSite::parse(b"invalid-site").is_err()
+            && SecFetchMode::parse(b"navigate") == Ok(SecFetchMode::Navigate)
+            && SecFetchMode::parse(b"bogus-mode").is_err()
+            && SecFetchDest::parse(b"document") == Ok(SecFetchDest::Document)
+            && SecFetchDest::parse(b"not a token").is_err()
+            && SecFetchUser::parse(b"?1").is_ok()
+            && SecFetchUser::parse(b"?0").is_err()
+            && evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), true) == FetchMetadataDecision::Allow
+            && evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Navigate), Some(SecFetchDest::Document), false) == FetchMetadataDecision::Reject
+            && evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), true) == FetchMetadataDecision::Reject
+    };
+    let wpt_browser_sec_neg = {
+        use marbhttp_header_secure::browser_sec::{CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, CrossOriginResourcePolicy, OriginAgentCluster, PermissionsPolicy};
+        CrossOriginOpenerPolicy::parse(b"unsafe-invalid").is_err()
+            && CrossOriginEmbedderPolicy::parse(b"unsafe-none; BAD=1").is_err()
+            && CrossOriginResourcePolicy::parse(b"same-domain").is_err()
+            && OriginAgentCluster::parse(b"?2").is_err()
+            && OriginAgentCluster::parse(b"true").is_err()
+            && PermissionsPolicy::parse(b"camera=(").is_err()
+    };
+    let w3c_trace_neg_val = {
+        use marbhttp_header_secure::trace_context::{Traceparent, Tracestate};
+        let valid_tp = b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let mut tbuf = [0u8; 64];
+        let mut tsink = SliceSink::new(&mut tbuf);
+        Traceparent::parse(valid_tp).is_ok_and(|tp| tp.version == 0 && tp.is_sampled() && tp.encode(&mut tsink).is_ok() && tsink.as_slice() == valid_tp)
+            && Traceparent::parse(b"00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_err()
+            && Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_err()
+            && Traceparent::parse(b"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_err()
+            && Traceparent::parse(b"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01").is_err()
+            && Tracestate::parse(b"rojo=00f067aa0ba902b7,congo=t61rcWkgMzE").is_ok()
+            && Tracestate::parse(b"=badval").is_err()
+    };
+    let w3c_server_timing_neg_val = {
+        use marbhttp_header_secure::server_timing::{parse_duration_micros, ServerTiming};
+        ServerTiming::parse(b"db;dur=53.2;desc=\"SQL\", cache;desc=\"Hit\"")
+            .is_ok_and(|st| st.get(b"db").is_some_and(|m| m.dur == Some(b"53.2".as_slice()) && m.desc == Some(b"SQL".as_slice())) && st.get(b"cache").is_some_and(|m| m.dur.is_none() && m.desc == Some(b"Hit".as_slice())))
+            && parse_duration_micros(b"53.2") == Some(53_200)
+            && parse_duration_micros(b"abc").is_none()
+            && ServerTiming::parse(b"").is_err()
+            && ServerTiming::parse(b"db;dur=not_a_num").is_err()
+    };
+    let wpt_csp_neg_val = {
+        use marbhttp_header_secure::csp::{ContentSecurityPolicy, CspDirective};
+        ContentSecurityPolicy::parse(b"default-src 'self'; script-src 'self' https://cdn.example.com; object-src 'none'")
+            .is_ok_and(|csp| csp.get(CspDirective::DefaultSrc).is_some() && csp.get(CspDirective::ScriptSrc).is_some() && csp.get(CspDirective::ObjectSrc).is_some())
+            && ContentSecurityPolicy::parse(b"default-src 'self'\r\nX-Injected: 1").is_err()
+            && ContentSecurityPolicy::parse(b"").is_err()
+    };
+    let rfc9842_dict_neg_val = {
+        use marbhttp_header_secure::compression_dict::{AvailableDictionary, DictionaryMatchPolicy, UseAsDictionary};
+        let mut hbuf = [0u8; 64];
+        let mut hsink = SliceSink::new(&mut hbuf);
+        let hash = [0x42u8; 32];
+        let uad_ok = UseAsDictionary::parse(b"match=\"/app/*.js\", match-dest=(\"script\"), id=\"v1\", type=raw").is_ok_and(|uad| {
+            let pol = DictionaryMatchPolicy::new();
+            pol.matches_request(&uad, b"https://example.com/dict", b"https://example.com/app/main.js", Some(b"script"))
+                && !pol.matches_request(&uad, b"https://example.com/dict", b"https://other.example/app/main.js", Some(b"script"))
+                && !pol.matches_request(&uad, b"https://example.com/dict", b"https://example.com/app/main.js", Some(b"style"))
+        });
+        let avail_ok = AvailableDictionary::encode_hash(&hash, &mut hsink).is_ok() && AvailableDictionary::parse(hsink.as_slice()).is_ok_and(|ad| ad.decode_hash() == Ok(hash));
+        uad_ok && avail_ok && UseAsDictionary::parse(b"id=\"missing-match\"").is_err() && AvailableDictionary::parse(b":AQID:").is_err()
+    };
+    let rfc9440_cert_chain_neg_val = {
+        use marbhttp_header_secure::client_cert::{encode_client_cert_chain, ClientCertChain};
+        let mut cbuf = [0u8; 128];
+        let mut csink = SliceSink::new(&mut cbuf);
+        let ders: [&[u8]; 2] = [b"\x30\x03\x01\x01\xff", b"\x30\x03\x02\x01\x00"];
+        encode_client_cert_chain(&ders, &mut csink).is_ok()
+            && ClientCertChain::parse(csink.as_slice()).is_ok_and(|ch| ch.iter().filter_map(Result::ok).count() == 2)
+            && ClientCertChain::parse(b"").is_err()
+            && ClientCertChain::parse(b"not-a-byte-seq").is_err()
+            && ClientCertChain::parse(b":invalid*b64:").is_err()
+    };
+    let rfc9421_sig_neg_val = {
+        use marbhttp_header_secure::http_sig::{parse_signature, SignatureInput};
+        SignatureInput::parse(b"sig1=(\"@method\" \"@path\");created=1700000000;alg=\"ed25519\"").is_ok()
+            && SignatureInput::parse(b"sig1=()").is_ok()
+            && SignatureInput::parse(b"BAD_UPPER=(\"@method\")").is_err()
+            && parse_signature(b"sig1=:AQIDBA==:").collect::<Result<Vec<_>, _>>().is_ok_and(|v| v.len() == 1)
+            && parse_signature(b"sig1=\"not-byteseq\"").collect::<Result<Vec<_>, _>>().is_err()
+    };
+    let wpt_cors_neg_val = {
+        use marbhttp_header_secure::cors::{parse_allow_credentials, parse_allow_origin, parse_origin, AccessControlAllowOrigin};
+        parse_origin(b"https://app.example.com:8443").is_ok()
+            && parse_origin(b"https://app.example.com/path").is_err()
+            && parse_origin(b"https://app.example.com?q=1").is_err()
+            && parse_allow_credentials(b"true") == Ok(true)
+            && parse_allow_credentials(b"false").is_err()
+            && parse_allow_origin(b"*") == Ok(AccessControlAllowOrigin::Any)
+    };
+    r.check_all(
+        "w3c_observability_browser_sec",
+        &[
+            ("wpt_clear_site_data_negative_and_value", wpt_csd_neg_val, "WPT Clear-Site-Data quoted-comma, wildcard & negative checks"),
+            ("wpt_fetch_metadata_negative_and_value", wpt_fetch_meta_neg_val, "WPT Fetch-Metadata invalid token, ?0 reject & policy checks"),
+            ("wpt_browser_sec_headers_negative", wpt_browser_sec_neg, "WPT COOP/COEP/CORP/OAC/Permissions-Policy negative checks"),
+            ("w3c_trace_context_negative_and_value", w3c_trace_neg_val, "W3C Trace-Context all-zero/0xff/uppercase reject & roundtrip"),
+            ("w3c_server_timing_negative_and_value", w3c_server_timing_neg_val, "W3C Server-Timing dur/desc value & invalid reject"),
+            ("wpt_csp_negative_and_value", wpt_csp_neg_val, "WPT CSP directive lookup & CRLF/empty reject"),
+            ("rfc9842_compression_dict_negative_and_value", rfc9842_dict_neg_val, "RFC 9842 Use-As-Dictionary/Available-Dictionary policy & negative checks"),
+            ("rfc9440_client_cert_chain_negative_and_value", rfc9440_cert_chain_neg_val, "RFC 9440 Client-Cert-Chain DER roundtrip & malformed reject"),
+            ("rfc9421_http_sig_negative_and_value", rfc9421_sig_neg_val, "RFC 9421 Signature-Input/Signature value & malformed reject"),
+            ("wpt_cors_negative_and_value", wpt_cors_neg_val, "WPT CORS Origin/ACAC/ACAO value & negative checks"),
+        ],
+    );
 }
 
 fn run_loopback_tcp_conformance(r: &mut ConformanceReport) {

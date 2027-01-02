@@ -411,6 +411,64 @@ impl<const N: usize> StackSpillBuf<N> {
     #[cfg(feature = "alloc")]
     #[cold]
     #[inline(never)]
+    fn claim_slice_heap(&mut self, extra: usize) -> Option<&mut [u8]> {
+        match self {
+            Self::Heap(v) => {
+                let start = v.len();
+                let end = start.checked_add(extra)?;
+                v.resize(end, 0);
+                Some(&mut v[start..end])
+            }
+            Self::Inline { buf, len } => {
+                let cur = *len as usize;
+                let end = cur.checked_add(extra)?;
+                let mut v = alloc::vec::Vec::with_capacity(end.max(N.saturating_mul(2)));
+                v.extend_from_slice(&buf[..cur]);
+                v.resize(end, 0);
+                *self = Self::Heap(v);
+                match self {
+                    Self::Heap(v) => Some(&mut v[cur..end]),
+                    Self::Inline { .. } => None,
+                }
+            }
+        }
+    }
+    #[cfg(feature = "alloc")]
+    #[cold]
+    #[inline(never)]
+    fn set_ascii_lower_heap(&mut self, src: &[u8]) -> &[u8] {
+        match self {
+            Self::Heap(v) => {
+                v.resize(src.len(), 0);
+                crate::_swar::copy_lower_ascii_swar(v, src);
+                v.as_slice()
+            }
+            Self::Inline { .. } => {
+                let mut v = alloc::vec![0u8; src.len()];
+                crate::_swar::copy_lower_ascii_swar(&mut v, src);
+                *self = Self::Heap(v);
+                self.as_slice()
+            }
+        }
+    }
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn set_ascii_lower(&mut self, src: &[u8]) -> &[u8] {
+        if src.len() > N || !self.is_inline() {
+            return self.set_ascii_lower_heap(src);
+        }
+        match self {
+            Self::Inline { buf, len } => {
+                crate::_swar::copy_lower_ascii_swar(&mut buf[..src.len()], src);
+                *len = src.len() as u16;
+                &buf[..src.len()]
+            }
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+    #[cfg(feature = "alloc")]
+    #[cold]
+    #[inline(never)]
     fn spill_with(&mut self, extra: usize, s: &[u8]) {
         match self {
             Self::Heap(v) => {
@@ -487,13 +545,20 @@ impl<const N: usize> ByteSink for StackSpillBuf<N> {
     }
     #[inline(always)]
     fn try_claim_slice(&mut self, extra: usize) -> Option<&mut [u8]> {
+        if !matches!(self, Self::Inline { len, .. } if (*len as usize).saturating_add(extra) <= N) {
+            #[cfg(feature = "alloc")]
+            return self.claim_slice_heap(extra);
+            #[cfg(not(feature = "alloc"))]
+            return None;
+        }
         match self {
-            Self::Inline { buf, len } if (*len as usize).saturating_add(extra) <= N => {
+            Self::Inline { buf, len } => {
                 let start = *len as usize;
                 *len = (start + extra) as u16;
                 Some(&mut buf[start..start + extra])
             }
-            _ => None,
+            #[cfg(feature = "alloc")]
+            Self::Heap(_) => None,
         }
     }
     #[inline(always)]

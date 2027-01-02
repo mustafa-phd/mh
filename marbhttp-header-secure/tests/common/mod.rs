@@ -1,12 +1,12 @@
 #[cfg(all(feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 mod counting_sink;
 mod no_claim;
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 mod vectored_writer;
 #[cfg(all(feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 pub use counting_sink::CountingSink;
 pub use no_claim::NoClaimSink;
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "proto-h2-h3", feature = "crypto", feature = "extensions"))]
 pub use vectored_writer::ScriptedVectoredWriter;
 
 use marbhttp_header_secure::{Header, SliceSink, Span};

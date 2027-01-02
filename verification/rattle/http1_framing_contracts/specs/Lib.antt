@@ -170,3 +170,69 @@ h1_server_timing_metrics_bounded_spec cnt cap = leb cnt cap
 abbrev pub h1_server_timing_dur_valid_spec : ℕ → ℕ → Bool
 h1_server_timing_dur_valid_spec dur cap = leb dur cap
 
+abbrev pub h1_resume_cursor_bounded_spec : ℕ → ℕ → Bool
+h1_resume_cursor_bounded_spec pos total = leb pos total
+
+abbrev pub h1_resume_headers_bounded_spec : ℕ → ℕ → Bool
+h1_resume_headers_bounded_spec hdrs cap = leb hdrs cap
+
+abbrev pub h1_encode_wire_bytes_bounded_spec : ℕ → ℕ → Bool
+h1_encode_wire_bytes_bounded_spec written cap = leb written cap
+
+abbrev pub h1_encode_crlf_safe_spec : ℕ → Bool
+h1_encode_crlf_safe_spec bad = eqb bad 0
+
+abbrev pub h1_bodyless_status_count_spec : ℕ → ℕ → Bool
+h1_bodyless_status_count_spec cnt total = leb cnt total
+
+abbrev pub h1_bodyless_body_bytes_zero_spec : ℕ → Bool
+h1_bodyless_body_bytes_zero_spec body_bytes = eqb body_bytes 0
+
+abbrev pub h1_single_hdr_tail_consumed_spec : ℕ → ℕ → Bool
+h1_single_hdr_tail_consumed_spec consumed total = leb consumed total
+
+abbrev pub h1_pipeline_heads_bounded_spec : ℕ → ℕ → Bool
+h1_pipeline_heads_bounded_spec heads cap = leb heads cap
+
+abbrev pub h1_encode_map_headers_spec : ℕ → ℕ → Bool
+h1_encode_map_headers_spec hdrs cap = leb hdrs cap
+
+abbrev pub h1_resume_partial_reads_spec : ℕ → ℕ → Bool
+h1_resume_partial_reads_spec reads total = leb reads total
+
+
+abbrev pub h1_f7_conn_keepalive_msgs_spec : ℕ → ℕ → Bool
+h1_f7_conn_keepalive_msgs_spec msgs total = leb msgs total
+
+abbrev pub h1_f7_conn_keepalive_flag_spec : ℕ → Bool
+h1_f7_conn_keepalive_flag_spec ka = leb ka 1
+
+abbrev pub h1_f7_interim_1xx_count_spec : ℕ → ℕ → Bool
+h1_f7_interim_1xx_count_spec interims cap = leb interims cap
+
+abbrev pub h1_f7_interim_final_status_spec : ℕ → Bool
+h1_f7_interim_final_status_spec st = leb 100 st && leb st 599
+
+abbrev pub h1_f7_zero_body_enforced_spec : ℕ → ℕ → Bool
+h1_f7_zero_body_enforced_spec checked total = leb checked total
+
+abbrev pub h1_f7_zero_body_leaks_zero_spec : ℕ → Bool
+h1_f7_zero_body_leaks_zero_spec leaks = eqb leaks 0
+
+abbrev pub h1_f7_expect_continue_pending_spec : ℕ → ℕ → Bool
+h1_f7_expect_continue_pending_spec pend cap = leb pend cap
+
+abbrev pub h1_f7_expect_continue_sent_spec : ℕ → ℕ → Bool
+h1_f7_expect_continue_sent_spec sent total = leb sent total
+
+abbrev pub h1_f7_ws_handshake_exts_spec : ℕ → ℕ → Bool
+h1_f7_ws_handshake_exts_spec exts cap = leb exts cap
+
+abbrev pub h1_f7_ws_handshake_key_len_spec : ℕ → Bool
+h1_f7_ws_handshake_key_len_spec klen = leb klen 24
+
+abbrev pub h1_f7_pipeline_inflight_spec : ℕ → ℕ → Bool
+h1_f7_pipeline_inflight_spec inflight cap = leb inflight cap
+
+abbrev pub h1_f7_pipeline_drained_spec : ℕ → ℕ → Bool
+h1_f7_pipeline_drained_spec drained total = leb drained total

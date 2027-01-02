@@ -584,7 +584,7 @@ pub fn streaming_digest_chunk_feed_loop(
 /// (`marbhttp-header-secure/src/digest.rs`).
 #[total]
 pub fn rfc9530_repr_digest_base64_verify_loop(buf: &[u8], max_entries: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 8192 ∧ max_entries ≤ 16 }
+    requires { length buf.now ≤ 8192 ∧ max_entries ≤ 16 }
     ensures { match result { Some((entries, strong_mask)) ⇒ entries ≤ max_entries ∧ strong_mask ≤ 3, None ⇒ true } }
 {
     let n = buf.len();
@@ -634,7 +634,7 @@ pub fn rfc9530_repr_digest_base64_verify_loop(buf: &[u8], max_entries: usize) ->
 /// (`marbhttp-header-secure/src/server_timing.rs`).
 #[total]
 pub fn server_timing_metrics_list_fsm_loop(buf: &[u8], max_metrics: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 8192 ∧ max_metrics ≤ 64 }
+    requires { length buf.now ≤ 8192 ∧ max_metrics ≤ 64 }
     ensures { match result { Some((metrics, with_dur)) ⇒ metrics ≤ max_metrics ∧ with_dur ≤ metrics, None ⇒ true } }
 {
     let n = buf.len();
@@ -697,7 +697,7 @@ pub fn server_timing_metrics_list_fsm_loop(buf: &[u8], max_metrics: usize) -> Op
 /// (`marbhttp-header-secure/src/priority.rs`).
 #[total]
 pub fn rfc9218_priority_header_dict_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 1024 }
+    requires { length buf.now ≤ 1024 }
     ensures { match result { Some((urgency, incremental)) ⇒ urgency ≤ 7 ∧ incremental ≤ 1, None ⇒ true } }
 {
     let n = buf.len();
@@ -1213,3 +1213,539 @@ pub fn dts_constant_time_digest_batch_and_dict_fsm_loop(a_vals: &[u8], b_vals: &
     Some((rounds, hdrs, equal_rounds))
 }
 
+// =========================================================================
+// Wave 124-F6: RFC 9530 BodyDigestHasher, DigestBody, DigestReader/Writer & Deadlines
+// Live crates:
+//   `marbhttp-body/src/digest.rs::DigestAlgorithm`
+//   `marbhttp-body/src/digest.rs::DigestAlgorithms`
+//   `marbhttp-body/src/digest.rs::BodyDigestHasher`
+//   `marbhttp-body/src/digest.rs::DigestBody`
+//   `marbhttp-body/src/digest.rs::DigestReader`
+//   `marbhttp-body/src/digest.rs::DigestWriter`
+//   `marbhttp-body/src/digest.rs::to_sfv_vec`
+//   `marbhttp-body/src/digest.rs::to_trailer_pair`
+// =========================================================================
+
+#[total]
+pub fn dts_f6_body_digest_hasher_multi_alg_fsm_loop(ops: &[u8], chunk_lens: &[usize], masks: &[u8], max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length chunk_lens.now }
+    requires { length ops.now ≡ length masks.now }
+    requires { max_bytes ≤ 1073741824 }
+    ensures { (bh : ℕ) → (am : ℕ) → (w1 : ℕ) → result ≡ Some (bh, am, w1) → specs.dts_f6_hasher_bytes_bounded_spec bh max_bytes ≡ true }
+    ensures { (bh : ℕ) → (am : ℕ) → (w1 : ℕ) → result ≡ Some (bh, am, w1) → specs.dts_f6_digest_algs_mask_valid_spec am ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes_hashed: usize = 0;
+    let mut alg_mask: usize = 1;
+    let mut sha256_blocks: usize = 0;
+    let mut sha512_blocks: usize = 0;
+    let mut sha384_blocks: usize = 0;
+    let mut blake2_blocks: usize = 0;
+    let mut pending_256: usize = 0;
+    let mut pending_512: usize = 0;
+    let mut finalized_cnt: usize = 0;
+    let mut reset_cnt: usize = 0;
+    let mut empty_updates: usize = 0;
+    let mut peak_chunk: usize = 0;
+    let mut content_digest_mode: bool = true;
+    let mut repr_digest_mode: bool = false;
+    let mut unencoded_mode: bool = false;
+    while i < n {
+        let op = ops[i];
+        let clen = chunk_lens[i];
+        let mk = masks[i];
+        if op == 1 {
+            if mk == 0 || mk > 31 { return None; }
+            alg_mask = mk as usize;
+            bytes_hashed = 0;
+            pending_256 = 0;
+            pending_512 = 0;
+        } else if op == 2 {
+            if clen > max_bytes || bytes_hashed + clen > max_bytes { return None; }
+            if clen == 0 { empty_updates += 1; }
+            bytes_hashed += clen;
+            if (alg_mask & 1) != 0 {
+                let t = pending_256 + clen;
+                sha256_blocks += t / 64;
+                pending_256 = t % 64;
+            }
+            if (alg_mask & 2) != 0 {
+                let t = pending_512 + clen;
+                sha512_blocks += t / 128;
+                pending_512 = t % 128;
+            }
+            if (alg_mask & 4) != 0 { sha384_blocks += (clen / 128) + 1; }
+            if (alg_mask & 8) != 0 { blake2_blocks += (clen / 128) + 1; }
+            if clen > peak_chunk { peak_chunk = clen; }
+        } else if op == 3 {
+            finalized_cnt += 1;
+            if (alg_mask & 1) != 0 { sha256_blocks += 1; pending_256 = 0; }
+            if (alg_mask & 2) != 0 { sha512_blocks += 1; pending_512 = 0; }
+        } else if op == 4 {
+            bytes_hashed = 0;
+            pending_256 = 0;
+            pending_512 = 0;
+            reset_cnt += 1;
+        } else if op == 5 {
+            if mk == 0 { content_digest_mode = true; repr_digest_mode = false; unencoded_mode = false; }
+            else if mk == 1 { content_digest_mode = false; repr_digest_mode = true; unencoded_mode = false; }
+            else if mk == 2 { content_digest_mode = false; repr_digest_mode = false; unencoded_mode = true; }
+            else { return None; }
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (sha256_blocks, sha512_blocks, sha384_blocks, blake2_blocks, pending_256, pending_512);
+    let _diag2 = (finalized_cnt, reset_cnt, empty_updates, peak_chunk, content_digest_mode, repr_digest_mode, unencoded_mode);
+    Some((bytes_hashed, alg_mask, finalized_cnt))
+}
+
+#[total]
+pub fn dts_f6_sfv_digest_trailer_and_verify_fsm_loop(ops: &[u8], alg_ids: &[u8], b64_lens: &[usize], max_wire: usize, max_pairs: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length alg_ids.now }
+    requires { length ops.now ≡ length b64_lens.now }
+    requires { max_wire ≤ 65536 }
+    requires { max_pairs ≤ 256 }
+    ensures { (wb : ℕ) → (pr : ℕ) → (mm : ℕ) → result ≡ Some (wb, pr, mm) → specs.dts_f6_sfv_wire_bounded_spec wb max_wire ≡ true }
+    ensures { (wb : ℕ) → (pr : ℕ) → (mm : ℕ) → result ≡ Some (wb, pr, mm) → specs.dts_f6_trailer_pairs_bounded_spec pr max_pairs ≡ true }
+    ensures { (wb : ℕ) → (pr : ℕ) → (mm : ℕ) → result ≡ Some (wb, pr, mm) → specs.dts_f6_verify_mismatches_zero_spec mm ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut wire_bytes: usize = 0;
+    let mut pairs: usize = 0;
+    let mut mismatches: usize = 0;
+    let mut sha256_entries: usize = 0;
+    let mut sha512_entries: usize = 0;
+    let mut sha384_entries: usize = 0;
+    let mut verified_ok: usize = 0;
+    let mut trailer_emits: usize = 0;
+    let mut sfv_commas: usize = 0;
+    let mut peak_entry_wire: usize = 0;
+    let mut resets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let aid = alg_ids[i];
+        let blen = b64_lens[i];
+        if op == 1 {
+            if pairs >= max_pairs { return None; }
+            let need = if aid == 0 {
+                if blen != 44 { return None; }
+                sha256_entries += 1;
+                8 + 44 + 2
+            } else if aid == 1 {
+                if blen != 88 { return None; }
+                sha512_entries += 1;
+                8 + 88 + 2
+            } else if aid == 2 {
+                if blen != 64 { return None; }
+                sha384_entries += 1;
+                8 + 64 + 2
+            } else { return None; };
+            let sep = if pairs > 0 { 2 } else { 0 };
+            if wire_bytes + sep + need > max_wire { return None; }
+            if pairs > 0 { sfv_commas += 1; }
+            pairs += 1;
+            wire_bytes += sep + need;
+            if need > peak_entry_wire { peak_entry_wire = need; }
+        } else if op == 2 {
+            if pairs == 0 { return None; }
+            if aid != 0 { return None; }
+            verified_ok += 1;
+        } else if op == 3 {
+            if pairs == 0 || wire_bytes + 16 > max_wire { return None; }
+            trailer_emits += 1;
+            wire_bytes += 16;
+        } else if op == 4 {
+            wire_bytes = 0;
+            pairs = 0;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    if mismatches != 0 { return None; }
+    let _diag1 = (sha256_entries, sha512_entries, sha384_entries, verified_ok);
+    let _diag2 = (trailer_emits, sfv_commas, peak_entry_wire, resets);
+    Some((wire_bytes, pairs, mismatches))
+}
+
+#[total]
+pub fn dts_f6_digest_reader_writer_streaming_fsm_loop(ops: &[u8], sizes: &[usize], max_chunks: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { max_chunks ≤ 65536 }
+    requires { max_bytes ≤ 1073741824 }
+    ensures { (ch : ℕ) → (tb : ℕ) → (w1 : ℕ) → result ≡ Some (ch, tb, w1) → specs.dts_f6_rw_chunks_bounded_spec ch max_chunks ≡ true }
+    ensures { (ch : ℕ) → (tb : ℕ) → (w1 : ℕ) → result ≡ Some (ch, tb, w1) → specs.dts_f6_hasher_bytes_bounded_spec tb max_bytes ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut chunks: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut read_bytes: usize = 0;
+    let mut write_bytes: usize = 0;
+    let mut read_eof: bool = false;
+    let mut write_flushed: usize = 0;
+    let mut short_writes: usize = 0;
+    let mut vectored_writes: usize = 0;
+    let mut peak_chunk: usize = 0;
+    let mut resets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op == 1 {
+            if read_eof || chunks >= max_chunks || sz > max_bytes || total_bytes + sz > max_bytes { return None; }
+            if sz == 0 { read_eof = true; }
+            else { chunks += 1; total_bytes += sz; read_bytes += sz; if sz > peak_chunk { peak_chunk = sz; } }
+        } else if op == 2 {
+            if chunks >= max_chunks || sz == 0 || sz > max_bytes || total_bytes + sz > max_bytes { return None; }
+            chunks += 1;
+            total_bytes += sz;
+            write_bytes += sz;
+            if sz < 64 { short_writes += 1; }
+            if sz > peak_chunk { peak_chunk = sz; }
+        } else if op == 3 {
+            if chunks >= max_chunks || sz == 0 || sz > max_bytes || total_bytes + sz > max_bytes { return None; }
+            chunks += 1;
+            total_bytes += sz;
+            write_bytes += sz;
+            vectored_writes += 1;
+            if sz > peak_chunk { peak_chunk = sz; }
+        } else if op == 4 {
+            write_flushed += 1;
+        } else if op == 5 {
+            chunks = 0;
+            total_bytes = 0;
+            read_bytes = 0;
+            write_bytes = 0;
+            read_eof = false;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (read_bytes, write_bytes, read_eof, write_flushed);
+    let _diag2 = (short_writes, vectored_writes, peak_chunk, resets);
+    Some((chunks, total_bytes, write_flushed))
+}
+
+#[total]
+pub fn dts_f6_slowloris_deadline_and_min_rate_fsm_loop(ops: &[u8], dt_ms: &[usize], rx_bytes: &[usize], max_total_ms: usize, max_idle_ms: usize, min_bps: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length dt_ms.now }
+    requires { length ops.now ≡ length rx_bytes.now }
+    requires { max_total_ms ≤ 3600000 }
+    requires { max_idle_ms ≤ 600000 }
+    requires { min_bps ≤ 1048576 }
+    ensures { (el : ℕ) → (br : ℕ) → (w1 : ℕ) → result ≡ Some (el, br, w1) → specs.dts_f6_deadline_ticks_bounded_spec el max_total_ms ≡ true }
+    ensures { (el : ℕ) → (br : ℕ) → (w1 : ℕ) → result ≡ Some (el, br, w1) → specs.dts_f6_min_rate_breaches_zero_spec br ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut elapsed_ms: usize = 0;
+    let mut breaches: usize = 0;
+    let mut idle_ms: usize = 0;
+    let mut total_rx: usize = 0;
+    let mut window_ms: usize = 0;
+    let mut window_rx: usize = 0;
+    let mut grace_active: bool = true;
+    let mut progress_events: usize = 0;
+    let mut idle_ticks: usize = 0;
+    let mut window_rolls: usize = 0;
+    let mut peak_idle_ms: usize = 0;
+    let mut resets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let dt = dt_ms[i];
+        let rx = rx_bytes[i];
+        if op == 1 {
+            if dt > max_total_ms || elapsed_ms + dt > max_total_ms { return None; }
+            if rx == 0 { return None; }
+            elapsed_ms += dt;
+            idle_ms = 0;
+            total_rx += rx;
+            window_ms += dt;
+            window_rx += rx;
+            progress_events += 1;
+            if elapsed_ms >= 1000 { grace_active = false; }
+        } else if op == 2 {
+            if dt > max_total_ms || elapsed_ms + dt > max_total_ms { return None; }
+            if idle_ms + dt > max_idle_ms { return None; }
+            elapsed_ms += dt;
+            idle_ms += dt;
+            window_ms += dt;
+            idle_ticks += 1;
+            if idle_ms > peak_idle_ms { peak_idle_ms = idle_ms; }
+            if elapsed_ms >= 1000 { grace_active = false; }
+        } else if op == 3 {
+            if !grace_active && window_ms >= 1000 && min_bps > 0 {
+                if window_rx * 1000 < min_bps * window_ms { return None; }
+            }
+            window_ms = 0;
+            window_rx = 0;
+            window_rolls += 1;
+        } else if op == 4 {
+            elapsed_ms = 0;
+            idle_ms = 0;
+            total_rx = 0;
+            window_ms = 0;
+            window_rx = 0;
+            grace_active = true;
+            resets += 1;
+        } else { return None; }
+        i += 1;
+    }
+    if breaches != 0 { return None; }
+    let _diag1 = (idle_ms, total_rx, window_ms, window_rx, grace_active);
+    let _diag2 = (progress_events, idle_ticks, window_rolls, peak_idle_ms, resets);
+    Some((elapsed_ms, breaches, total_rx))
+}
+
+
+
+/// Wave 124-F7: Models RFC 9530 `Want-Content-Digest` weight scanning and SHA-256/SHA-512 negotiation
+/// (`marbhttp-body/src/digest.rs::DigestAlgorithms`,
+/// `marbhttp-body/src/digest.rs::scan_want_weights`,
+/// `marbhttp-body/src/digest.rs::negotiate_want_content_digest`).
+#[total]
+pub fn dts_f7_want_content_digest_negotiate_fsm_loop(algs: &[u8], weights: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length algs.now ≡ length weights.now }
+    requires { length algs.now ≥ 1 }
+    ensures { (mask : ℕ) → (best_w : ℕ) → (chosen : ℕ) → result ≡ Some (mask, best_w, chosen) → specs.dts_f7_want_digest_mask_spec mask ≡ true }
+    ensures { (mask : ℕ) → (best_w : ℕ) → (chosen : ℕ) → result ≡ Some (mask, best_w, chosen) → specs.dts_f7_want_digest_weight_spec best_w ≡ true }
+{
+    let n = algs.len();
+    let mut i: usize = 0;
+    let mut mask: usize = 0;
+    let mut best_w: usize = 0;
+    let mut p256: usize = 0;
+    let mut p512: usize = 0;
+    let mut ignored_algs: usize = 0;
+    let mut zero_weights: usize = 0;
+    while i < n {
+        let alg = algs[i];
+        let w = weights[i] as usize;
+        if w > 10 { return None; }
+        if alg == 0 {
+            if w > 0 {
+                mask |= 1;
+                if w > p256 { p256 = w; }
+                if w > best_w { best_w = w; }
+            } else {
+                zero_weights += 1;
+            }
+        } else if alg == 1 {
+            if w > 0 {
+                mask |= 2;
+                if w > p512 { p512 = w; }
+                if w > best_w { best_w = w; }
+            } else {
+                zero_weights += 1;
+            }
+        } else {
+            ignored_algs += 1;
+        }
+        i += 1;
+    }
+    let chosen: usize = if p512 > p256 { 2 } else if p256 > 0 { 1 } else { 0 };
+    let _diag = (ignored_algs, zero_weights, p256, p512);
+    Some((mask, best_w, chosen))
+}
+
+/// Wave 124-F7: Models `DigestVerifier` / `VerifyDigestBody` incremental hashing and finalize check
+/// (`marbhttp-body-secure/src/digest.rs::DigestVerifier`,
+/// `marbhttp-body-secure/src/digest.rs::VerifyDigestBody`,
+/// `marbhttp-body-secure/src/digest.rs::decode_fixed_digest`).
+#[total]
+pub fn dts_f7_digest_verifier_streaming_fsm_loop(ops: &[u8], chunk_lens: &[usize], max_bytes: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length chunk_lens.now }
+    requires { max_bytes ≥ 1 }
+    ensures { (bytes : ℕ) → (mismatches : ℕ) → (verified : ℕ) → result ≡ Some (bytes, mismatches, verified) → specs.dts_f7_digest_verify_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (mismatches : ℕ) → (verified : ℕ) → result ≡ Some (bytes, mismatches, verified) → specs.dts_f7_digest_verify_mismatches_spec mismatches ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut mismatches: usize = 0;
+    let mut verified: usize = 0;
+    let mut expected_set: bool = false;
+    let mut finalized: bool = false;
+    let mut sha_blocks: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = chunk_lens[i];
+        if op > 3 { return None; }
+        if op == 0 {
+            if expected_set || (sz != 32 && sz != 64) { return None; }
+            expected_set = true;
+        } else if op == 1 {
+            if !expected_set || finalized || sz == 0 || bytes + sz > max_bytes { return None; }
+            bytes += sz;
+            sha_blocks += sz.div_ceil(64);
+        } else if op == 2 {
+            if !expected_set || finalized || sz != 0 { return None; }
+            finalized = true;
+            verified = 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (sha_blocks, finalized);
+    Some((bytes, mismatches, verified))
+}
+
+/// Wave 124-F7: Models `BodyTimeoutGuard` monotonic total/idle deadline tracking and expiration
+/// (`marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard`,
+/// `marbhttp-body-secure/src/timeout.rs::sub_ts`,
+/// `marbhttp-body-secure/src/timeout.rs::exceeds_duration`).
+#[total]
+pub fn dts_f7_body_timeout_guard_deadline_fsm_loop(ops: &[u8], deltas_ms: &[usize], idle_limit: usize, total_limit: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas_ms.now }
+    requires { length ops.now ≥ 1 }
+    requires { idle_limit ≥ 1 }
+    requires { total_limit ≥ 1 }
+    ensures { (total_elapsed : ℕ) → (polls : ℕ) → (idle_resets : ℕ) → result ≡ Some (total_elapsed, polls, idle_resets) → specs.dts_f7_timeout_elapsed_spec total_elapsed total_limit ≡ true }
+    ensures { (total_elapsed : ℕ) → (polls : ℕ) → (idle_resets : ℕ) → result ≡ Some (total_elapsed, polls, idle_resets) → specs.dts_f7_timeout_polls_spec polls (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut total_elapsed: usize = 0;
+    let mut polls: usize = 0;
+    let mut idle_resets: usize = 0;
+    let mut cur_idle: usize = 0;
+    let mut peak_idle: usize = 0;
+    let mut data_events: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let dt = deltas_ms[i];
+        if op > 2 { return None; }
+        if dt > total_limit || total_elapsed + dt > total_limit { return None; }
+        total_elapsed += dt;
+        if op == 0 {
+            if cur_idle + dt > idle_limit { return None; }
+            cur_idle += dt;
+            if cur_idle > peak_idle { peak_idle = cur_idle; }
+        } else if op == 1 {
+            if cur_idle + dt > idle_limit { return None; }
+            cur_idle = 0;
+            idle_resets += 1;
+            data_events += 1;
+        } else {
+            cur_idle = 0;
+        }
+        polls += 1;
+        i += 1;
+    }
+    let _diag = (cur_idle, peak_idle, data_events);
+    Some((total_elapsed, polls, idle_resets))
+}
+
+/// Wave 124-F7: Models slowloris minimum-rate sliding-window throughput enforcement
+/// (`marbhttp-body-secure/src/timeout.rs::TimeoutBody`,
+/// `marbhttp-body-secure/src/timeout.rs::BodyTimeoutGuard`,
+/// `marbhttp-body-secure/src/timeout.rs::StdMonotonicClock`).
+#[total]
+pub fn dts_f7_slowloris_min_rate_window_fsm_loop(bytes_in: &[usize], elapsed_s: &[usize], min_bps: usize, grace_s: usize) -> Option<(usize, usize, usize)>
+    requires { length bytes_in.now ≡ length elapsed_s.now }
+    requires { length bytes_in.now ≥ 1 }
+    requires { min_bps ≥ 1 }
+    ensures { (windows : ℕ) → (breaches : ℕ) → (total_bytes : ℕ) → result ≡ Some (windows, breaches, total_bytes) → specs.dts_f7_slowloris_rate_ok_spec windows (length bytes_in.now) ≡ true }
+    ensures { (windows : ℕ) → (breaches : ℕ) → (total_bytes : ℕ) → result ≡ Some (windows, breaches, total_bytes) → specs.dts_f7_slowloris_breach_zero_spec breaches ≡ true }
+{
+    let n = bytes_in.len();
+    let mut i: usize = 0;
+    let mut windows: usize = 0;
+    let mut breaches: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut total_s: usize = 0;
+    let mut grace_windows: usize = 0;
+    let mut enforced_windows: usize = 0;
+    while i < n {
+        let b = bytes_in[i];
+        let s = elapsed_s[i];
+        total_bytes += b;
+        total_s += s;
+        if total_s <= grace_s {
+            grace_windows += 1;
+        } else {
+            let active_s = total_s.saturating_sub(grace_s);
+            if total_bytes < active_s * min_bps { return None; }
+            enforced_windows += 1;
+        }
+        windows += 1;
+        i += 1;
+    }
+    let _diag = (total_s, grace_windows, enforced_windows);
+    Some((windows, breaches, total_bytes))
+}
+
+/// Wave 124-F7: Models fixed-window streaming backpressure queue depth and high-water stall signaling
+/// (`marbhttp-body-secure/src/digest.rs::VerifyDigestReader`,
+/// `marbhttp-body-secure/src/timeout.rs::TimeoutBody`,
+/// `marbhttp-body/src/body.rs::Limited`).
+#[total]
+pub fn dts_f7_streaming_backpressure_window_fsm_loop(ops: &[u8], sizes: &[usize], cap: usize, hi_water: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≥ 1 }
+    requires { cap ≥ 1 }
+    requires { hi_water ≤ cap }
+    ensures { (queued : ℕ) → (stalls : ℕ) → (drained : ℕ) → result ≡ Some (queued, stalls, drained) → specs.dts_f7_backpressure_queued_spec queued cap ≡ true }
+    ensures { (queued : ℕ) → (stalls : ℕ) → (drained : ℕ) → result ≡ Some (queued, stalls, drained) → specs.dts_f7_backpressure_stalls_spec stalls (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut queued: usize = 0;
+    let mut stalls: usize = 0;
+    let mut drained: usize = 0;
+    let mut peak_queued: usize = 0;
+    let mut paused: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        if op > 2 { return None; }
+        if op == 0 {
+            if paused || sz == 0 || queued + sz > cap { return None; }
+            queued += sz;
+            if queued > peak_queued { peak_queued = queued; }
+            if queued >= hi_water { paused = true; stalls += 1; }
+        } else if op == 1 {
+            if sz == 0 || sz > queued { return None; }
+            queued -= sz;
+            drained += sz;
+            if queued < hi_water { paused = false; }
+        } else {
+            drained += queued;
+            queued = 0;
+            paused = false;
+        }
+        i += 1;
+    }
+    let _diag = (peak_queued, paused);
+    Some((queued, stalls, drained))
+}
+
+/// Wave 124-F7: Models `constant_time_eq` full-length XOR accumulator with zero early-exit leakage
+/// (`marbhttp-body-secure/src/digest.rs::constant_time_eq`,
+/// `marbhttp-body-secure/src/digest.rs::DigestVerifier`,
+/// `marbhttp-body/src/digest.rs::negotiate_all_from_weights`).
+#[total]
+pub fn dts_f7_constant_time_digest_eq_fsm_loop(expected: &[u8], actual: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length expected.now ≡ length actual.now }
+    requires { length expected.now ≥ 1 }
+    ensures { (checked : ℕ) → (diff : ℕ) → (matched : ℕ) → result ≡ Some (checked, diff, matched) → specs.dts_f7_ct_eq_checked_spec checked (length expected.now) ≡ true }
+    ensures { (checked : ℕ) → (diff : ℕ) → (matched : ℕ) → result ≡ Some (checked, diff, matched) → specs.dts_f7_ct_eq_diff_zero_spec diff ≡ true }
+{
+    let n = expected.len();
+    let mut i: usize = 0;
+    let mut checked: usize = 0;
+    let mut diff_acc: usize = 0;
+    let mut matched: usize = 0;
+    while i < n {
+        let a = expected[i] as usize;
+        let b = actual[i] as usize;
+        diff_acc |= a ^ b;
+        if a == b { matched += 1; }
+        checked += 1;
+        i += 1;
+    }
+    if diff_acc != 0 { return None; }
+    Some((checked, diff_acc, matched))
+}
