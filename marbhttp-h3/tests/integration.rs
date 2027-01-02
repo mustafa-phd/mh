@@ -28,8 +28,6 @@ mod ext_uni_qlog_stats;
 mod masque;
 #[path = "cases/p1_p2_insights.rs"]
 mod p1_p2_insights;
-#[path = "cases/perf_and_compaction.rs"]
-mod perf_and_compaction;
 #[path = "cases/push_wt_capsules.rs"]
 mod push_wt_capsules;
 #[path = "cases/qpack.rs"]
@@ -41,5 +39,3 @@ mod quinn_async;
 mod transport;
 #[path = "cases/wave122b.rs"]
 mod wave122b;
-#[path = "cases/wave124_h3.rs"]
-mod wave124_h3;

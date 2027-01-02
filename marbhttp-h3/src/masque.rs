@@ -247,9 +247,10 @@ fn write_ip_octets(addr: IpAddr, out: &mut dyn ByteSink) -> Result<(), H3Error> 
     Ok(())
 }
 fn write_ip_capsule_frame(capsule_type: u64, payload_len: u64, out: &mut dyn ByteSink, body: impl FnOnce(&mut dyn ByteSink) -> Result<(), H3Error>) -> Result<usize, H3Error> {
+    let mut hdr = [0u8; 16];
+    let hdr_len = marbhttp_header_secure::capsule::encode_raw_capsule_header(capsule_type, payload_len, &mut hdr).map_err(|_| H3Error::VarIntOverflow)?;
     write_atomic(out, |out| {
-        encode_varint_into(capsule_type, out)?;
-        encode_varint_into(payload_len, out)?;
+        out.try_extend_from_slice(&hdr[..hdr_len])?;
         body(out)
     })
 }

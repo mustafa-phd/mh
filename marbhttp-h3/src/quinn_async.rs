@@ -3108,6 +3108,20 @@ impl QuinnH3PoolInner {
             self.conns.retain(|_, (_, c)| !evicted.iter().any(|e| Arc::ptr_eq(&c.shared, &e.shared)));
         }
     }
+    fn release_and_prune(&mut self, id: MuxConnId, now: u64) -> Option<QuinnH3Connection> {
+        let drained = self.core.release_stream(id, now);
+        if drained.is_some() {
+            self.conns.remove(&id);
+        }
+        drained
+    }
+    fn mark_goaway_and_prune(&mut self, id: MuxConnId) -> Option<QuinnH3Connection> {
+        let drained = self.core.mark_goaway(id);
+        if drained.is_some() {
+            self.conns.remove(&id);
+        }
+        drained
+    }
 }
 struct H3DialGuard<'a> {
     inner: &'a Mutex<QuinnH3PoolInner>,
@@ -3168,18 +3182,9 @@ impl QuinnH3ClientPool {
                 (matches!(QuinnH3PoolInner::conn_liveness(conn), MuxLiveness::Alive) && coalesced_sni_compatible(key, cand_key)).then_some(id)
             };
         "Releases one active stream slot on multiplexed connection `id`, dropping any drained connection outside the pool lock."
-            => release_stream(s, id: MuxConnId) -> () = drop(s.with_pool_now(|g, now| {
-                let drained = g.core.release_stream(id, now);
-                if drained.is_some() { g.conns.remove(&id); }
-                drained
-            }));
+            => release_stream(s, id: MuxConnId) -> () = drop(s.with_pool_now(|g, now| g.release_and_prune(id, now)));
         "Marks connection `id` as draining upon receiving `GOAWAY`, returning it if no streams remain active."
-            => mark_goaway(s, id: MuxConnId) -> Option<QuinnH3Connection> = {
-                let mut g = lock_mutex(&s.inner);
-                let res = g.core.mark_goaway(id);
-                if res.is_some() { g.conns.remove(&id); }
-                res
-            };
+            => mark_goaway(s, id: MuxConnId) -> Option<QuinnH3Connection> = lock_mutex(&s.inner).mark_goaway_and_prune(id);
         "Removes multiplexed connection `id` from the pool and returns it if present."
             => remove_mux_conn(s, id: MuxConnId) -> Option<QuinnH3Connection> = {
                 let mut g = lock_mutex(&s.inner);
@@ -3225,26 +3230,17 @@ impl QuinnH3ClientPool {
                         match check {
                             Some((MuxLiveness::Alive, true)) | None => return Ok(decision),
                             Some((MuxLiveness::Alive, false)) => {
-                                if let Some(d) = g.core.release_stream(conn_id, now) {
-                                    g.conns.remove(&conn_id);
-                                    dropped.push(d);
-                                }
+                                dropped.extend(g.release_and_prune(conn_id, now));
                                 return Ok(AltSvcPoolDecision::OriginNeedNew { target_key: base_key.clone() });
                             }
                             Some((MuxLiveness::Dead, _)) => {
-                                if let Some(d) = g.core.release_stream(conn_id, now) { dropped.push(d); }
-                                if let Some(d) = g.core.remove_mux_conn(conn_id) { dropped.push(d); }
+                                dropped.extend(g.core.release_stream(conn_id, now));
+                                dropped.extend(g.core.remove_mux_conn(conn_id));
                                 g.conns.remove(&conn_id);
                             }
                             Some((MuxLiveness::Draining, _)) => {
-                                if let Some(d) = g.core.release_stream(conn_id, now) {
-                                    g.conns.remove(&conn_id);
-                                    dropped.push(d);
-                                }
-                                if let Some(d) = g.core.mark_goaway(conn_id) {
-                                    g.conns.remove(&conn_id);
-                                    dropped.push(d);
-                                }
+                                dropped.extend(g.release_and_prune(conn_id, now));
+                                dropped.extend(g.mark_goaway_and_prune(conn_id));
                             }
                         }
                     }
