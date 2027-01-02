@@ -784,11 +784,7 @@ pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Re
 }
 #[inline(always)]
 fn parse_chunk_size_inner(buf: &[u8], max_ext: Option<usize>) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
-    match marbhttp_header_secure::_chunk::parse_chunk_size(buf, max_ext) {
-        Ok(Some(v)) => Ok(Status::Complete(v)),
-        Ok(None) => Ok(Status::Partial),
-        Err(_) => Err(InvalidChunkSize),
-    }
+    marbhttp_header_secure::_chunk::parse_chunk_size(buf, max_ext).map(|o| o.map_or(Status::Partial, Status::Complete)).map_err(|_| InvalidChunkSize)
 }
 #[doc = "Parses a chunked transfer-coding size line (`hex[;ext]\\r\\n`), returning `(consumed, size)`. Prefer [`parse_chunk_size_with_max_ext`] for untrusted input to bound extension scanning."]
 pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {

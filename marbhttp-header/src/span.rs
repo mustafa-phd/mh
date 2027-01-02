@@ -59,6 +59,22 @@ fn run_inline<const FRESH: bool, const N: usize, M: InlineMsg<N>, T, E>(o: &mut 
     r
 }
 macro_rules! def_msg_types {
+    (@shared ($($sl:ident : $sf:ident),*) $(, status_code: $sc:tt)?) => {
+        $(
+            #[doc = "Returns the corresponding byte slice from `b`."]
+            #[inline]
+            pub fn $sl<'a>(&self, b: &'a [u8]) -> &'a [u8] {
+                self.$sf.as_slice(b)
+            }
+        )*
+        $(
+            #[doc = "Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`."]
+            #[inline]
+            pub const fn $sc(&self) -> Option<crate::StatusCode> {
+                crate::StatusCode::from_u16(self.code)
+            }
+        )?
+    };
     ($H:ident, $C:ident, $Alias:ident, $reset:ident, $reset_h:ident, ($($fdoc:literal, $f:ident : $ty:ty = $def:expr),*), ($($sl:ident : $sf:ident),*) $(, status_code: $sc:tt)?) => {
         #[doc = "Parsed HTTP/1.x start-line metadata and header count without inline header storage."]
         #[repr(C)]
@@ -69,20 +85,7 @@ macro_rules! def_msg_types {
             $(#[doc = $fdoc] pub $f: $ty,)*
         }
         impl $H {
-            $(
-                #[doc = "Returns the corresponding byte slice from `b`."]
-                #[inline]
-                pub fn $sl<'a>(&self, b: &'a [u8]) -> &'a [u8] {
-                    self.$sf.as_slice(b)
-                }
-            )*
-            $(
-                #[doc = "Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`."]
-                #[inline]
-                pub const fn $sc(&self) -> Option<crate::StatusCode> {
-                    crate::StatusCode::from_u16(self.code)
-                }
-            )?
+            def_msg_types!(@shared ($($sl : $sf),*) $(, status_code: $sc)?);
         }
         #[doc = "Parsed HTTP/1.x message head with inline storage for up to `N` header spans."]
         #[repr(C)]
@@ -151,20 +154,7 @@ macro_rules! def_msg_types {
                 let h = self.headers.get(..self.count)?.get(i)?;
                 Some((h.name.get(buf)?, h.value.get(buf)?))
             }
-            $(
-                #[doc = "Returns the corresponding byte slice from `b`."]
-                #[inline]
-                pub fn $sl<'a>(&self, b: &'a [u8]) -> &'a [u8] {
-                    self.$sf.as_slice(b)
-                }
-            )*
-            $(
-                #[doc = "Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`."]
-                #[inline]
-                pub const fn $sc(&self) -> Option<crate::StatusCode> {
-                    crate::StatusCode::from_u16(self.code)
-                }
-            )?
+            def_msg_types!(@shared ($($sl : $sf),*) $(, status_code: $sc)?);
         }
         #[inline(always)]
         pub(crate) fn $reset_h(out: &mut $H) {

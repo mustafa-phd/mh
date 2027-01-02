@@ -823,7 +823,7 @@ pub(crate) unsafe fn assume_init_slice_mut<T>(slice: &mut [MaybeUninit<T>]) -> &
 #[cfg(target_arch = "x86_64")]
 #[cold]
 #[inline(never)]
-pub(crate) fn parse_secure_native_bail<const IS_RESP: bool>(pre: &[u8], headers: &mut [MaybeUninit<Header>], count: &mut usize, (line_start, written, mut sec_mask): (usize, usize, u64)) -> Option<(usize, usize, u64)> {
+pub(crate) fn parse_secure_native_bail<const IS_RESP: bool>(pre: &[u8], headers: &mut [MaybeUninit<Header>], count: &mut usize, (line_start, written, sec_mask): (usize, usize, u64)) -> Option<(usize, usize, u64)> {
     let cap = headers.len();
     if written <= cap
         && line_start < pre.len()
@@ -833,13 +833,11 @@ pub(crate) fn parse_secure_native_bail<const IS_RESP: bool>(pre: &[u8], headers:
         // SAFETY: `swar_parse_headers_into_track_us` initialized `headers[written..cnt]`.
         let tail = unsafe { assume_init_slice(&headers[written..cnt]) };
         if strict_crlf && us_idx == more && cnt <= 64 && end <= MAX_SECURE_NATIVE_TOTAL && tail.iter().all(|h| h.name.len <= 63) {
-            for (j, h) in tail.iter().enumerate() {
+            let extra = tail.iter().enumerate().fold(0u64, |m, (j, h)| {
                 let name = h.name.as_slice(pre);
-                if !name.is_empty() && sec_first_hit::<IS_RESP>(name.len(), name[0]) {
-                    sec_mask |= 1u64 << (written + j);
-                }
-            }
-            return Some((end, cnt, sec_mask));
+                m | (u64::from(!name.is_empty() && sec_first_hit::<IS_RESP>(name.len(), name[0])) << (written + j))
+            });
+            return Some((end, cnt, sec_mask | extra));
         }
         *count = (*count).min(cap).max(cnt);
         return None;
