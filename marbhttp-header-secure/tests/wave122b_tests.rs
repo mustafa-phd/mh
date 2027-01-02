@@ -1554,7 +1554,7 @@ mod polish_regressions_nostd {
             let mut sink = SliceSink::new(&mut out);
             resolve_reference(b"https://example.com/a/b/c", b"../d/.?x=1#frag", &mut sink).unwrap()
         };
-        assert_eq!(&out[..n], b"https://example.com/a/d/?x=1");
+        assert_eq!(&out[..n], b"https://example.com/a/d/?x=1#frag");
         let n = {
             let mut sink = SliceSink::new(&mut out);
             resolve_reference(b"https://example.com/a/b/c", b"../../.well-known/acme", &mut sink).unwrap()

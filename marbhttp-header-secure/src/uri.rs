@@ -1101,7 +1101,7 @@ crate::pub_getters! {
     #[inline] fn resolve_reference_into[S: ByteSink + ?Sized](base: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> =>
         resolve_reference(base, reference, out), "Alias for [`resolve_reference`] writing the resolved URI into `out`.";
     #[inline] fn resolve_parsed_reference[S: ByteSink + ?Sized](base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> =>
-        resolve_parsed_reference_dyn(base, base_buf, reference, &mut crate::sink::DynSinkRef(out)),
+        resolve_parsed_reference_dyn::<true>(base, base_buf, reference, &mut crate::sink::DynSinkRef(out)),
         "Resolves an RFC 3986 §5.2 URI reference against a pre-parsed absolute [`ParsedTarget`] in a single transactional pass.";
     #[inline] fn encode_query_pairs[S: ByteSink + ?Sized](pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> =>
         encode_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out)),
@@ -2161,7 +2161,15 @@ impl<'a> UriBuilder<'a> {
         Ok(&dst[..v.total_len])
     }
 }
-type ScannedRefPq<'a> = (&'a [u8], Option<&'a [u8]>, bool);
+type ScannedRefPq<'a> = (&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>, bool);
+#[inline(always)]
+fn write_opt_frag(frag: Option<&[u8]>, s: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
+    if let Some(f) = frag {
+        s.try_push(b'#')?;
+        s.try_extend_from_slice(f)?;
+    }
+    Ok(())
+}
 #[inline(always)]
 fn scan_pq_masks(s: &[u8], i: usize, qm: u64, mut dm: u64, shift: u32, query_pos: &mut Option<usize>, path_has_dot_seg: &mut bool) {
     if qm != 0 {
@@ -2182,7 +2190,7 @@ fn scan_pq_masks(s: &[u8], i: usize, qm: u64, mut dm: u64, shift: u32, query_pos
 }
 #[inline]
 fn scan_ref_pq_single_pass(s: &[u8], mut i: usize) -> Result<ScannedRefPq<'_>, UriResolveError> {
-    let (len, mut query_pos, mut path_has_dot_seg, mut end) = (s.len(), None, false, s.len());
+    let (len, mut query_pos, mut frag, mut path_has_dot_seg, mut end) = (s.len(), None, None, false, s.len());
     while i < len {
         while i + 16 <= len {
             let c = chunk16(s, i);
@@ -2203,7 +2211,9 @@ fn scan_ref_pq_single_pass(s: &[u8], mut i: usize) -> Result<ScannedRefPq<'_>, U
         crate::brk_if!(i == len);
         let b = s[i];
         if b == b'#' {
-            check_ref_bytes(&s[i + 1..])?;
+            let f = &s[i + 1..];
+            check_ref_bytes(f)?;
+            frag = Some(f);
             end = i;
             break;
         }
@@ -2225,12 +2235,12 @@ fn scan_ref_pq_single_pass(s: &[u8], mut i: usize) -> Result<ScannedRefPq<'_>, U
         i += 1;
     }
     Ok(match query_pos {
-        Some(q) => (&s[..q], Some(&s[q + 1..end]), path_has_dot_seg),
-        None => (&s[..end], None, path_has_dot_seg),
+        Some(q) => (&s[..q], Some(&s[q + 1..end]), frag, path_has_dot_seg),
+        None => (&s[..end], None, frag, path_has_dot_seg),
     })
 }
 #[inline]
-fn split_ref_head_no_frag(s: &[u8]) -> Result<&[u8], UriResolveError> {
+fn split_ref_head_and_frag(s: &[u8]) -> Result<(&[u8], Option<&[u8]>), UriResolveError> {
     let mut i = 0usize;
     while i + 8 <= s.len() {
         let w = read_le_u64(s, i);
@@ -2244,25 +2254,26 @@ fn split_ref_head_no_frag(s: &[u8]) -> Result<&[u8], UriResolveError> {
     while i < s.len() {
         let b = s[i];
         if b == b'#' {
-            check_ref_bytes(&s[i + 1..])?;
-            return Ok(&s[..i]);
+            let f = &s[i + 1..];
+            check_ref_bytes(f)?;
+            return Ok((&s[..i], Some(f)));
         }
         bail_if!(b == 0, UriResolveError::EmbeddedNul);
         bail_if!(b < 0x20 || b == 0x7F, UriResolveError::InvalidReference);
         i += 1;
     }
-    Ok(s)
+    Ok((s, None))
 }
 enum ParsedRef<'a> {
-    Scheme(&'a [u8], &'a [u8]),
-    Network(&'a [u8]),
-    Relative(&'a [u8], Option<&'a [u8]>, bool),
+    Scheme(&'a [u8], &'a [u8], Option<&'a [u8]>),
+    Network(&'a [u8], Option<&'a [u8]>),
+    Relative(&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>, bool),
 }
 #[inline]
 fn parse_ref_single_pass(reference: &[u8]) -> Result<ParsedRef<'_>, UriResolveError> {
     if reference.starts_with(b"//") {
-        let no_frag = split_ref_head_no_frag(reference)?;
-        return Ok(ParsedRef::Network(&no_frag[2..]));
+        let (no_frag, frag) = split_ref_head_and_frag(reference)?;
+        return Ok(ParsedRef::Network(&no_frag[2..], frag));
     }
     let mut resume = 0usize;
     if reference.first().is_some_and(u8::is_ascii_alphabetic) {
@@ -2270,16 +2281,16 @@ fn parse_ref_single_pass(reference: &[u8]) -> Result<ParsedRef<'_>, UriResolveEr
         while i < reference.len() {
             let b = reference[i];
             if b == b':' {
-                let no_frag = split_ref_head_no_frag(&reference[i + 1..])?;
-                return Ok(ParsedRef::Scheme(&reference[..i], no_frag));
+                let (no_frag, frag) = split_ref_head_and_frag(&reference[i + 1..])?;
+                return Ok(ParsedRef::Scheme(&reference[..i], no_frag, frag));
             }
             crate::brk_if!(!(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')));
             i += 1;
         }
         resume = i;
     }
-    let (r_path, r_query, has_dot_seg) = scan_ref_pq_single_pass(reference, resume)?;
-    Ok(ParsedRef::Relative(r_path, r_query, has_dot_seg))
+    let (r_path, r_query, r_frag, has_dot_seg) = scan_ref_pq_single_pass(reference, resume)?;
+    Ok(ParsedRef::Relative(r_path, r_query, r_frag, has_dot_seg))
 }
 #[inline(always)]
 fn write_pair_range(a: &[u8], b: &[u8], start: usize, end: usize, out: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
@@ -2381,7 +2392,7 @@ pub(crate) fn remove_dot_segments_pair(a: &[u8], b: &[u8], b_has_dot_seg: bool, 
 }
 #[inline]
 fn write_resolved_pq(pq: &[u8], s: &mut dyn ByteSink) -> Result<(), UriResolveError> {
-    let (r_path, r_query, has_dot_seg) = scan_ref_pq_single_pass(pq, 0)?;
+    let (r_path, r_query, _, has_dot_seg) = scan_ref_pq_single_pass(pq, 0)?;
     remove_dot_segments_pair(b"", r_path, has_dot_seg, s)?;
     if let Some(q) = r_query {
         s.try_push(b'?')?;
@@ -2445,35 +2456,52 @@ fn write_merged_relative_pq(base_path: &[u8], base_query: Option<&[u8]>, r_path:
 pub(crate) fn resolve_origin_redirect_into(cur_origin: &[u8], reference: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriResolveError> {
     let parsed_ref = parse_ref_single_pass(reference)?;
     write_atomic(out, |s| match parsed_ref {
-        ParsedRef::Scheme(r_scheme, after_colon) => write_scheme_ref(r_scheme, after_colon, s),
-        ParsedRef::Network(_) => Err(UriResolveError::InvalidReference),
-        ParsedRef::Relative(r_path, r_query, r_has_dot_seg) => {
+        ParsedRef::Scheme(r_scheme, after_colon, _) => write_scheme_ref(r_scheme, after_colon, s),
+        ParsedRef::Network(_, _) => Err(UriResolveError::InvalidReference),
+        ParsedRef::Relative(r_path, r_query, _, r_has_dot_seg) => {
             let (base_path, base_query) = crate::split_byte_swar(cur_origin, b'?');
             write_merged_relative_pq(base_path, base_query, r_path, r_query, r_has_dot_seg, true, s)
         }
     })
 }
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn resolve_redirect_reference_into<S: ByteSink + ?Sized>(base: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> {
+    let parsed = parse_target_bytes(base).map_err(|_| if base.contains(&0) { UriResolveError::EmbeddedNul } else { UriResolveError::InvalidBaseUri })?;
+    resolve_parsed_reference_dyn::<false>(parsed, base, reference, &mut crate::sink::DynSinkRef(out))
+}
 #[inline(never)]
-fn resolve_parsed_reference_dyn(base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriResolveError> {
+fn resolve_parsed_reference_dyn<const INCLUDE_FRAG: bool>(base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut dyn ByteSink) -> Result<usize, UriResolveError> {
     ensure!(matches!(base.form, TargetForm::Absolute), UriResolveError::InvalidBaseUri);
     let base_scheme = base.scheme_slice(base_buf).ok_or(UriResolveError::InvalidBaseUri)?;
     let base_auth = base.authority.ok_or(UriResolveError::InvalidBaseUri)?;
     let (base_host, base_path, base_query) = (base_auth.host_slice(base_buf), base.path_slice(base_buf).unwrap_or(b""), base.query_slice(base_buf));
     let parsed_ref = parse_ref_single_pass(reference)?;
-    write_atomic(out, |s| match parsed_ref {
-        ParsedRef::Scheme(r_scheme, after_colon) => write_scheme_ref(r_scheme, after_colon, s),
-        ParsedRef::Network(rest) => {
-            s.try_extend_from_slice(base_scheme)?;
-            s.try_extend_from_slice(b"://")?;
-            write_resolved_auth_pq(rest, s)
+    write_atomic(out, |s| {
+        let r_frag = match parsed_ref {
+            ParsedRef::Scheme(r_scheme, after_colon, f) => {
+                write_scheme_ref(r_scheme, after_colon, s)?;
+                f
+            }
+            ParsedRef::Network(rest, f) => {
+                s.try_extend_from_slice(base_scheme)?;
+                s.try_extend_from_slice(b"://")?;
+                write_resolved_auth_pq(rest, s)?;
+                f
+            }
+            ParsedRef::Relative(r_path, r_query, f, r_has_dot_seg) => {
+                s.try_extend_from_slice(base_scheme)?;
+                s.try_extend_from_slice(b"://")?;
+                s.try_extend_from_slice(base_host)?;
+                write_opt_port(base_auth.port, s)?;
+                write_merged_relative_pq(base_path, base_query, r_path, r_query, r_has_dot_seg, false, s)?;
+                f
+            }
+        };
+        if INCLUDE_FRAG {
+            write_opt_frag(r_frag, s)?;
         }
-        ParsedRef::Relative(r_path, r_query, r_has_dot_seg) => {
-            s.try_extend_from_slice(base_scheme)?;
-            s.try_extend_from_slice(b"://")?;
-            s.try_extend_from_slice(base_host)?;
-            write_opt_port(base_auth.port, s)?;
-            write_merged_relative_pq(base_path, base_query, r_path, r_query, r_has_dot_seg, false, s)
-        }
+        Ok(())
     })
 }
 #[doc = "Resolves an RFC 3986 §5.2 URI `reference` against an absolute `base` URI into `out` in a single pass."]

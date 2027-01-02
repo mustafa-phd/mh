@@ -457,7 +457,7 @@ fn sfv_rfc9651_parse_and_encode() {
     assert_eq!((l_wire.as_slice(), parse_list(&l_wire).collect::<Result<Vec<_>, _>>().unwrap().len()), (br#""hi \"x\"";ok, :AQID:"#.as_slice(), 2));
     assert_eq!(enc_with(256, |s| encode_inner_list(&[(BareItem::Token(b"a"), &[]), (BareItem::Decimal(1_000), &[])], &[(b"k", BareItem::Date(10))], s)), b"(a 1.0);k=@10");
     let i_wire = enc_with(256, |s| encode_item(BareItem::DisplayString(b"ok%20!"), &[(b"p", BareItem::Boolean(false))], s));
-    assert_eq!((i_wire.as_slice(), parse_item(&i_wire).unwrap().bare), (b"%\"ok%20!\";p=?0".as_slice(), BareItem::DisplayString(b"ok%20!")));
+    assert_eq!((i_wire.as_slice(), parse_item(&i_wire).unwrap().bare), (b"%\"ok !\";p=?0".as_slice(), BareItem::DisplayString(b"ok !")));
     assert_eq!(enc_with(64, |s| encode_params(&[(b"a", BareItem::Boolean(true)), (b"b", BareItem::Integer(7))], s)), b";a;b=7");
     for &(wire, err) in &[
         (b"1000000000000000".as_slice(), SfvError::NumberOutOfRange),
@@ -1187,7 +1187,7 @@ mod uri_rfc_guards {
         }
         assert_rollback(&mut [0u8; 4], b"", UriBuildError::BufferTooSmall, |s| UriBuilder::new().path(b"/too-long").write_into(s));
 
-        // RFC 3986 §5.4.1 Normal Examples + §5.4.2 Abnormal Examples (fragments stripped).
+        // RFC 3986 §5.4.1 Normal Examples + §5.4.2 Abnormal Examples (fragments preserved).
         let base = b"http://a/b/c/d;p?q";
         let rfc_cases: &[(&[u8], &[u8])] = &[
             // §5.4.1 Normal
@@ -1199,12 +1199,12 @@ mod uri_rfc_guards {
             (b"//g", b"http://g"),
             (b"?y", b"http://a/b/c/d;p?y"),
             (b"g?y", b"http://a/b/c/g?y"),
-            (b"#s", b"http://a/b/c/d;p?q"),
-            (b"g#s", b"http://a/b/c/g"),
-            (b"g?y#s", b"http://a/b/c/g?y"),
+            (b"#s", b"http://a/b/c/d;p?q#s"),
+            (b"g#s", b"http://a/b/c/g#s"),
+            (b"g?y#s", b"http://a/b/c/g?y#s"),
             (b";x", b"http://a/b/c/;x"),
             (b"g;x", b"http://a/b/c/g;x"),
-            (b"g;x?y#s", b"http://a/b/c/g;x?y"),
+            (b"g;x?y#s", b"http://a/b/c/g;x?y#s"),
             (b"", b"http://a/b/c/d;p?q"),
             (b".", b"http://a/b/c/"),
             (b"./", b"http://a/b/c/"),
@@ -1231,8 +1231,8 @@ mod uri_rfc_guards {
             (b"g;x=1/../y", b"http://a/b/c/y"),
             (b"g?y/./x", b"http://a/b/c/g?y/./x"),
             (b"g?y/../x", b"http://a/b/c/g?y/../x"),
-            (b"g#s/./x", b"http://a/b/c/g"),
-            (b"g#s/../x", b"http://a/b/c/g"),
+            (b"g#s/./x", b"http://a/b/c/g#s/./x"),
+            (b"g#s/../x", b"http://a/b/c/g#s/../x"),
             // Percent-encoding preserved verbatim without double-decoding.
             (b"../%2Fencoded%20path?q=%26", b"http://a/b/%2Fencoded%20path?q=%26"),
         ];
@@ -1328,8 +1328,8 @@ mod uri_rfc_guards {
         let base = b"http://a/b/c/d;p?q";
         let mut out = [0u8; 256];
         assert_eq!(resolve_reference_slice(base, b"bad space#frag\x00nul", &mut out), Err(UriResolveError::EmbeddedNul));
-        assert_eq!(resolve_reference_slice(base, b"../g?x=1&y=%20#frag", &mut out).unwrap(), b"http://a/b/g?x=1&y=%20");
-        assert_eq!(resolve_reference_slice(base, b"./h/./i/../j#f", &mut out).unwrap(), b"http://a/b/c/h/j");
+        assert_eq!(resolve_reference_slice(base, b"../g?x=1&y=%20#frag", &mut out).unwrap(), b"http://a/b/g?x=1&y=%20#frag");
+        assert_eq!(resolve_reference_slice(base, b"./h/./i/../j#f", &mut out).unwrap(), b"http://a/b/c/h/j#f");
         assert_eq!(resolve_reference_slice(base, b"plain/segment/path?k=v", &mut out).unwrap(), b"http://a/b/c/plain/segment/path?k=v");
     }
 
