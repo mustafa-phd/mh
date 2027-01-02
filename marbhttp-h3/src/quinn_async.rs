@@ -352,8 +352,7 @@ async fn wt_write_arc(shared: &QuinnH3Shared, session_id: u64, send: &AsyncMutex
                 shared
                     .wait_wt_peer_fc(session_id, WtFcMetric::Data, |h3| {
                         let avail = h3.wt_peer_available_fc(session_id, WtFcMetric::Data);
-                        ret_if!(avail == Some(0), None);
-                        Some(Ok(avail.map_or(data.len(), |a| data.len().min(usize::try_from(a).unwrap_or(usize::MAX)))))
+                        (avail != Some(0)).then(|| Ok(avail.map_or(data.len(), |a| data.len().min(usize::try_from(a).unwrap_or(usize::MAX)))))
                     })
                     .await?
             };
@@ -688,11 +687,7 @@ impl WtSessionDemux {
                 let h3 = lock_mutex(h3);
                 map.iter().filter(|&(&sid, q)| q.tx.is_closed() || (h3.is_webtransport_session_closed(sid) && q.tx.capacity() >= q.tx.max_capacity())).map(|(&sid, _)| sid).collect()
             };
-            for sid in dead {
-                if let Some(q) = map.remove(&sid) {
-                    evicted.push(q);
-                }
-            }
+            evicted.extend(dead.into_iter().filter_map(|sid| map.remove(&sid)));
             ret_if!(map.len() >= max_sessions, None);
         }
         Some(map.entry(session_id).or_insert_with(|| WtSessionQueue::new(cap)))
@@ -1607,14 +1602,11 @@ impl QuinnH3Connection {
                                     QuinnH3UniStream::ExtensionOrUnknown { stream_id, mut recv, .. } => return conn.drive_uni_stop_and_release(stream_id, &mut recv, H3ErrorCode::NoError, false),
                                     QuinnH3UniStream::Push { stream_id, mut recv, .. } => return conn.drive_uni_stop_and_release(stream_id, &mut recv, H3ErrorCode::RequestRejected, false),
                                     QuinnH3UniStream::WebTransport { stream_id, mut recv, mut buffered } => {
-                                        let bound = match Self::read_varint_with_timeout(&mut recv, &mut buffered).await {
-                                            Ok((sid, used)) => conn.shared.bind_wt_stream_with_wait(stream_id, sid, true).await.map(|()| (sid, used)),
-                                            Err(err) => Err(err),
-                                        };
-                                        return match bound {
-                                            Ok((session_id, used)) => conn.shared.enqueue_wt_uni(QuinnH3WebTransportUniStream::new(
-                                                Arc::clone(&conn.shared), stream_id, session_id, recv, cursor_from_vec_offset(buffered, used),
-                                            )),
+                                        return match Self::read_varint_with_timeout(&mut recv, &mut buffered).await {
+                                            Ok((sid, used)) => match conn.shared.bind_wt_stream_with_wait(stream_id, sid, true).await {
+                                                Ok(()) => conn.shared.enqueue_wt_uni(QuinnH3WebTransportUniStream::new(Arc::clone(&conn.shared), stream_id, sid, recv, cursor_from_vec_offset(buffered, used))),
+                                                Err(err) => conn.drive_uni_stop_and_release(stream_id, &mut recv, err.h3_error_code(), true),
+                                            },
                                             Err(err) => conn.drive_uni_stop_and_release(stream_id, &mut recv, if err == H3Error::Incomplete { H3ErrorCode::RequestRejected } else { err.h3_error_code() }, true),
                                         };
                                     }
@@ -1919,8 +1911,7 @@ impl QuinnH3Connection {
         let mut hdrs: [(&[u8], &[u8]); 7] = [(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", authority), (b":path", path), (b"", b""), (b"", b"")];
         for (name, val) in [(crate::webtransport::ORIGIN_HEADER, origin), (crate::webtransport::WT_AVAILABLE_PROTOCOLS_HEADER, available_protocols)] {
             if let Some(v) = val {
-                hdrs[n] = (name, v);
-                n += 1;
+                (hdrs[n], n) = ((name, v), n + 1);
             }
         }
         let _ = stream.send_request(&hdrs[..n], false).await?;
@@ -1931,15 +1922,13 @@ impl QuinnH3Connection {
     pub async fn negotiate_webtransport_session(
         &self, mut stream: QuinnH3BidiStream, req: &QuinnH3RequestHeaders, allowed_origins: Option<&[&[u8]]>, supported_protocols: &[&[u8]],
     ) -> Result<WebTransportSession, QuinnH3Error> {
-        let reject = if !req.protocol().is_some_and(|p| p == crate::webtransport::PROTOCOL_WEBTRANSPORT || p == b"webtransport-h3") {
-            Some(b"400".as_slice())
-        } else if allowed_origins.is_some_and(|allowed| {
-            marbhttp_header_secure::webtransport::validate_origin_allowlist(req.headers.iter().find(|(k, _)| *k == crate::webtransport::ORIGIN_HEADER).map(|(_, v)| v), allowed.iter().copied()).is_err()
-        }) {
-            Some(b"403".as_slice())
-        } else {
-            None
-        };
+        let reject = (!req.protocol().is_some_and(|p| p == crate::webtransport::PROTOCOL_WEBTRANSPORT || p == b"webtransport-h3")).then_some(b"400".as_slice()).or_else(|| {
+            allowed_origins
+                .is_some_and(|allowed| {
+                    marbhttp_header_secure::webtransport::validate_origin_allowlist(req.headers.iter().find(|(k, _)| *k == crate::webtransport::ORIGIN_HEADER).map(|(_, v)| v), allowed.iter().copied()).is_err()
+                })
+                .then_some(b"403".as_slice())
+        });
         if let Some(status) = reject {
             let _ = stream.send_response(&[(b":status", status)], true).await;
             return Err(QuinnH3Error::H3(H3Error::RequestRejected));
@@ -2235,30 +2224,16 @@ impl QuinnH3SendStream {
             };
         "Encodes and writes an HTTP/3 `DATA` frame without copying small payloads into an intermediate heap buffer, auto-chunking to `max_frame_payload_size` and optionally finishing the stream."
             => send_data(s, payload: &[u8], fin: bool) -> Result<usize, QuinnH3Error> = {
-                let max = s.prepare_data_send()?;
-                if payload.is_empty() {
-                    let (hdr, mut st) = (H3FrameHeaderBuf::encode_data_header(0)?, s.send.lock().await);
-                    let _ = s.drain_locked(&mut st).await?;
-                    queue_pending_parts(&mut st, &[hdr.as_bytes()], None);
-                    let _ = s.drain_locked(&mut st).await?;
-                    if fin { s.finish_locked(st)?; }
-                    return Ok(hdr.len());
-                }
-                bail_if!(max == 0, QuinnH3Error::H3(H3Error::FrameTooLarge));
-                let (mut st, mut total) = (s.send.lock().await, 0usize);
+                let (max, mut st, mut total) = (s.prepare_data_send()?, s.send.lock().await, 0usize);
                 let _ = s.drain_locked(&mut st).await?;
-                for chunk in payload.chunks(max) {
-                    let hdr = H3FrameHeaderBuf::encode_data_header(chunk.len() as u64)?;
-                    let frame_len = hdr.len().saturating_add(chunk.len());
-                    if chunk.len() <= 256 {
-                        let mut tmp = [0u8; 272];
-                        tmp[..hdr.len()].copy_from_slice(hdr.as_bytes());
-                        tmp[hdr.len()..frame_len].copy_from_slice(chunk);
-                        let n = st.stream.write(&tmp[..frame_len]).await.map_err(|e| s.handle_write_err(e))?;
-                        bail_if!(n == 0, QuinnH3Error::ClosedStream);
-                        if n < frame_len { queue_pending_parts(&mut st, &[&tmp[n..frame_len]], None); let _ = s.drain_locked(&mut st).await?; }
-                    } else { queue_pending_parts(&mut st, &[hdr.as_bytes(), chunk], None); let _ = s.drain_locked(&mut st).await?; }
-                    total = total.saturating_add(frame_len);
+                if payload.is_empty() {
+                    let hdr = H3FrameHeaderBuf::encode_data_header(0)?;
+                    total = s.write_data_chunk_locked(&mut st, hdr, &[]).await?;
+                } else {
+                    bail_if!(max == 0, QuinnH3Error::H3(H3Error::FrameTooLarge));
+                    for chunk in payload.chunks(max) {
+                        total = total.saturating_add(s.write_data_chunk_locked(&mut st, H3FrameHeaderBuf::encode_data_header(chunk.len() as u64)?, chunk).await?);
+                    }
                 }
                 if fin { s.finish_locked(st)?; }
                 Ok(total)
@@ -2323,6 +2298,24 @@ impl QuinnH3SendStream {
                 let _ = flush_wt_fc_for_stream(&s.shared, s.stream_id, &s.send).await?;
                 let mut st = s.send.lock().await; let _ = s.drain_locked(&mut st).await?; s.finish_locked(st)
             };
+    }
+    async fn write_data_chunk_locked(&self, st: &mut RequestSendState, hdr: H3FrameHeaderBuf, chunk: &[u8]) -> Result<usize, QuinnH3Error> {
+        let frame_len = hdr.len().saturating_add(chunk.len());
+        if chunk.len() <= 256 {
+            let mut tmp = [0u8; 272];
+            tmp[..hdr.len()].copy_from_slice(hdr.as_bytes());
+            tmp[hdr.len()..frame_len].copy_from_slice(chunk);
+            let n = st.stream.write(&tmp[..frame_len]).await.map_err(|e| self.handle_write_err(e))?;
+            bail_if!(n == 0, QuinnH3Error::ClosedStream);
+            if n < frame_len {
+                queue_pending_parts(st, &[&tmp[n..frame_len]], None);
+                let _ = self.drain_locked(st).await?;
+            }
+        } else {
+            queue_pending_parts(st, &[hdr.as_bytes(), chunk], None);
+            let _ = self.drain_locked(st).await?;
+        }
+        Ok(frame_len)
     }
     async fn send_masque_capsule_wire(&mut self, fin: bool, encode: impl FnMut(&mut dyn ByteSink) -> Result<usize, H3Error>) -> Result<usize, QuinnH3Error> {
         bail_if!(!self.shared.lock_h3().is_extended_connect_stream(self.stream_id), QuinnH3Error::H3(H3Error::FrameUnexpected));
@@ -2417,11 +2410,7 @@ impl RecvStreamInner {
             (res, closed, close_info)
         };
         if closed_wt {
-            if let Some(info) = close_info {
-                self.shared.close_wt_session_queues_with_info(self.stream_id, info);
-            } else {
-                self.shared.close_wt_session_queues(self.stream_id);
-            }
+            self.shared.close_wt_session_queues_with_info(self.stream_id, close_info.unwrap_or_else(WtSessionCloseInfo::remote_default));
         }
         let val = res.map_err(|err| self.handle_h3_error(err))?;
         if mark_done {
@@ -2938,6 +2927,11 @@ impl QuinnH3ClientPool {
             => with_zero_rtt_cache(pool_config: PoolConfig, alt_svc_config: AltSvcCacheConfig, zero_rtt_cache: ZeroRttSettingsCache) -> Self
             = Self { inner: Mutex::new(QuinnH3PoolInner { core: MuxClientPoolCore::new(pool_config, alt_svc_config), zero_rtt_cache, epoch: Instant::now() }) };
     }
+    fn with_pool_now<R>(&self, f: impl FnOnce(&mut QuinnH3PoolInner, u64) -> R) -> R {
+        let mut g = lock_mutex(&self.inner);
+        let now = g.now_secs();
+        f(&mut g, now)
+    }
     quinn_fwd! {
         @ref
         "Returns a cheap `Arc`-cloned handle to this pool's [`ZeroRttSettingsCache`]."
@@ -2947,13 +2941,11 @@ impl QuinnH3ClientPool {
         "Stores or updates remembered 0-RTT [`PeerSettings`] for `origin` in this pool's cache."
             => remember_zero_rtt_settings(s, origin: &str, settings: PeerSettings) -> () = s.zero_rtt_cache().insert(origin, settings);
         "Ingests an RFC 7838 `Alt-Svc` header value for `origin`."
-            => record_alt_svc(s, origin: &OriginKey, raw_header: &[u8]) -> Result<(), AltSvcError>
-            = { let mut g = lock_mutex(&s.inner); let now = g.now_secs(); g.core.record_alt_svc(origin, raw_header, now) };
+            => record_alt_svc(s, origin: &OriginKey, raw_header: &[u8]) -> Result<(), AltSvcError> = s.with_pool_now(|g, now| g.core.record_alt_svc(origin, raw_header, now));
         "Records a QUIC/H3 dial failure for an `Alt-Svc` target, applying exponential backoff and returning the cooldown timestamp."
-            => report_alt_svc_failure(s, origin: &OriginKey, failed_key: &PoolKey) -> u64
-            = { let mut g = lock_mutex(&s.inner); let now = g.now_secs(); g.core.report_alt_svc_failure(origin, failed_key, now) };
+            => report_alt_svc_failure(s, origin: &OriginKey, failed_key: &PoolKey) -> u64 = s.with_pool_now(|g, now| g.core.report_alt_svc_failure(origin, failed_key, now));
         "Releases one active stream slot on multiplexed connection `id`, dropping any drained connection outside the pool lock."
-            => release_stream(s, id: MuxConnId) -> () = drop({ let mut g = lock_mutex(&s.inner); let now = g.now_secs(); g.core.release_stream(id, now) });
+            => release_stream(s, id: MuxConnId) -> () = drop(s.with_pool_now(|g, now| g.core.release_stream(id, now)));
         "Marks connection `id` as draining upon receiving `GOAWAY`, returning it if no streams remain active."
             => mark_goaway(s, id: MuxConnId) -> Option<QuinnH3Connection> = lock_mutex(&s.inner).core.mark_goaway(id);
         "Transitions the pool into graceful draining mode, returning all immediately idle connections."
@@ -2963,12 +2955,12 @@ impl QuinnH3ClientPool {
                 drained
             };
         "Evicts expired idle connections and returns them for clean closure."
-            => evict_expired(s) -> Vec<QuinnH3Connection> = { let mut g = lock_mutex(&s.inner); let now = g.now_secs(); g.core.evict_expired(now) };
+            => evict_expired(s) -> Vec<QuinnH3Connection> = s.with_pool_now(|g, now| g.core.evict_expired(now));
         "Returns a snapshot of multiplexed connection pool statistics."
             => mux_stats(s) -> MuxPoolStats = lock_mutex(&s.inner).core.mux_stats();
         "Selects or acquires a multiplexed connection for `base_key`, consulting `Alt-Svc` upgrades and `ORIGIN` coalescing."
             => select_target(s, base_key: &PoolKey, preferred_protocols: &[&[u8]]) -> Result<AltSvcPoolDecision, PoolError>
-            = { let mut g = lock_mutex(&s.inner); let now = g.now_secs(); g.core.select_target(base_key, preferred_protocols, now) };
+            = s.with_pool_now(|g, now| g.core.select_target(base_key, preferred_protocols, now));
     }
     /// Acquires a stream slot on an alive, non-GOAWAY pooled [`QuinnH3Connection`] for `key`, or coalesces concurrent
     /// callers behind a singleflight async dial with O(1) wakeup and cancellation cleanup.
@@ -2978,9 +2970,7 @@ impl QuinnH3ClientPool {
         let mut joined = false;
         let reused = core::future::poll_fn(|cx| {
             let mut evicted = Vec::new();
-            let poll = {
-                let mut g = lock_mutex(&self.inner);
-                let now = g.now_secs();
+            let poll = self.with_pool_now(|g, now| {
                 match g.core.poll_acquire_step(
                     key,
                     now,
@@ -3002,7 +2992,7 @@ impl QuinnH3ClientPool {
                     Ok(MuxPollStep::Pending) => core::task::Poll::Pending,
                     Err(e) => core::task::Poll::Ready(Err(e)),
                 }
-            };
+            });
             drop(evicted);
             poll
         })
@@ -3014,11 +3004,7 @@ impl QuinnH3ClientPool {
         let mut guard = H3DialGuard { inner: &self.inner, key, armed: true };
         let conn = dial().await.map_err(QuinnH3PoolError::Dial)?;
         guard.armed = false;
-        let (res, wakers, evicted) = {
-            let mut g = lock_mutex(&self.inner);
-            let now = g.now_secs();
-            g.core.finish_dial_taking_wakers(key, conn, max_streams, now)
-        };
+        let (res, wakers, evicted) = self.with_pool_now(|g, now| g.core.finish_dial_taking_wakers(key, conn, max_streams, now));
         wakers.into_iter().for_each(core::task::Waker::wake);
         drop(evicted);
         res.map_err(QuinnH3PoolError::Pool)

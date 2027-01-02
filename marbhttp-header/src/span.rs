@@ -479,11 +479,7 @@ impl SpanConfig {
     }
     #[inline(always)]
     const fn has_non_relaxed_header_leniency(&self, r: bool) -> bool {
-        if r {
-            self.has_resp_hdr_flags()
-        } else {
-            self.ignore_invalid_headers_in_requests
-        }
+        (r && self.has_resp_hdr_flags()) || (!r && self.ignore_invalid_headers_in_requests)
     }
     #[inline(always)]
     const fn has_header_body_leniency(&self, r: bool) -> bool {
@@ -500,11 +496,7 @@ impl SpanConfig {
     }
     #[inline(always)]
     const fn ignores_invalid_headers(&self, r: bool) -> bool {
-        if r {
-            self.ignore_invalid_headers_in_responses
-        } else {
-            self.ignore_invalid_headers_in_requests
-        }
+        (r && self.ignore_invalid_headers_in_responses) || (!r && self.ignore_invalid_headers_in_requests)
     }
     #[inline(always)]
     const fn from_secure_response(c: &SecureConfig) -> Self {
@@ -1169,19 +1161,14 @@ fn match_known_method(buf: &[u8], pos: usize) -> Option<(usize, usize, u8)> {
     if rem < 4 {
         return None;
     }
-    if rem >= 8 {
-        return match_known_method_u64(crate::simd::read_le_u64(buf, pos));
-    }
-    match &crate::simd::read_le_u32(buf, pos).to_le_bytes() {
-        b"GET " => Some((3, 4, HeadMeta::METHOD_GET)),
-        b"PUT " => Some((3, 4, HeadMeta::METHOD_PUT)),
-        b"POST" if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_POST)),
-        b"HEAD" if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_HEAD)),
-        b"PATC" if rem >= 6 && buf[pos + 4..pos + 6] == *b"H " => Some((5, 6, HeadMeta::METHOD_PATCH)),
-        b"TRAC" if rem >= 6 && buf[pos + 4..pos + 6] == *b"E " => Some((5, 6, HeadMeta::METHOD_TRACE)),
-        b"DELE" if rem >= 7 && buf[pos + 4..pos + 7] == *b"TE " => Some((6, 7, HeadMeta::METHOD_DELETE)),
-        _ => None,
-    }
+    let w8 = if rem >= 8 {
+        crate::simd::read_le_u64(buf, pos)
+    } else {
+        let mut tmp = [0u8; 8];
+        tmp[..rem].copy_from_slice(&buf[pos..]);
+        u64::from_le_bytes(tmp)
+    };
+    match_known_method_u64(w8)
 }
 #[cold]
 #[inline(never)]
@@ -2083,16 +2070,15 @@ pub use marbhttp_header_secure::{validate_preparsed_response_headers, validate_r
 /// [`SecureError::Parse`] (`ParseError::Invalid`).
 #[inline]
 pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<SecureOutcome, SecureError> {
-    #[cfg(feature = "alloc")]
-    let status = if cfg.max_headers <= 64 {
-        parse_request_secure(raw, &mut RequestN::<64>::default(), cfg)?
-    } else if cfg.max_headers <= 128 {
-        parse_request_secure(raw, &mut RequestN::<128>::default(), cfg)?
-    } else {
-        parse_request_secure_with_headers(raw, &mut RequestHead::default(), &mut alloc::vec![Header::default(); cfg.max_headers.min(raw.len() / 4 + 1)], cfg)?
+    let status = match cfg.max_headers {
+        ..=64 => parse_request_secure(raw, &mut RequestN::<64>::default(), cfg)?,
+        #[cfg(not(feature = "alloc"))]
+        _ => parse_request_secure(raw, &mut RequestN::<128>::default(), cfg)?,
+        #[cfg(feature = "alloc")]
+        ..=128 => parse_request_secure(raw, &mut RequestN::<128>::default(), cfg)?,
+        #[cfg(feature = "alloc")]
+        _ => parse_request_secure_with_headers(raw, &mut RequestHead::default(), &mut alloc::vec![Header::default(); cfg.max_headers.min(raw.len() / 4 + 1)], cfg)?,
     };
-    #[cfg(not(feature = "alloc"))]
-    let status = if cfg.max_headers <= 64 { parse_request_secure(raw, &mut RequestN::<64>::default(), cfg)? } else { parse_request_secure(raw, &mut RequestN::<128>::default(), cfg)? };
     match status {
         SecureStatus::Complete(outcome) => Ok(outcome),
         SecureStatus::Partial => Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)),

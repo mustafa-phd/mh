@@ -4,6 +4,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+use crate::common::enc_stack;
 use marbhttp_header_secure::{
     cache::{calculate_age, calculate_freshness_lifetime, CacheOptions, CachePolicyMeta, CacheRequest, CacheResponse, ExpiresHeader},
     cdn_cache::{encode_cache_status, parse_cache_status, CacheIdentifier, CacheStatusEntry, CdnCacheError},
@@ -17,13 +18,6 @@ use marbhttp_header_secure::{
     sig_crypto::{ed25519_public_key, ed25519_sign, ed25519_verify, hmac_sha256, hmac_sha512, verify_hmac_sha256, verify_hmac_sha512, Sha256, Sha384, Sha512},
     Incremental, SliceSink, TypedHeader, UploadComplete, UploadLength, UploadLimit, UploadOffset,
 };
-
-fn enc_stack<const N: usize, E: core::fmt::Debug>(f: impl FnOnce(&mut SliceSink<'_>) -> Result<usize, E>) -> ([u8; N], usize) {
-    let mut buf = [0u8; N];
-    let mut sink = SliceSink::new(&mut buf);
-    let n = f(&mut sink).unwrap();
-    (buf, n)
-}
 
 #[test]
 fn cache_status_entry_wire_provenance_no_double_escape_and_programmatic_escaping() {

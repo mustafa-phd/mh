@@ -44,21 +44,18 @@ pub(crate) mod simd_range {
         use crate::range::ByteRangeSpec;
         // SAFETY: caller guarantees `ptr` points at `base >= 6` inside `input`, `d1 >= n1`, and `after >= n2`.
         unsafe {
-            if ((n1.wrapping_sub(1)) | (n2.wrapping_sub(1))) < 4 {
-                let s = dec_range_u32_tail(ptr.add(d1), n1);
-                let e = dec_range_u32_tail(ptr.add(after), n2);
-                return (s <= e).then_some(ByteRangeSpec::FromTo(s, e));
-            }
-            if (n1 | n2) == 0 || n1 > 18 || n2 > 18 {
-                return None;
-            }
-            if n1 == 0 {
-                Some(ByteRangeSpec::Suffix(dec_range_u64(ptr.add(after), n2)))
-            } else if n2 == 0 {
-                Some(ByteRangeSpec::From(dec_range_u64(ptr.add(d1), n1)))
-            } else {
-                let (s, e) = (dec_range_u64(ptr.add(d1), n1), dec_range_u64(ptr.add(after), n2));
-                (s <= e).then_some(ByteRangeSpec::FromTo(s, e))
+            match (n1, n2) {
+                (1..=4, 1..=4) => {
+                    let (s, e) = (dec_range_u32_tail(ptr.add(d1), n1), dec_range_u32_tail(ptr.add(after), n2));
+                    (s <= e).then_some(ByteRangeSpec::FromTo(s, e))
+                }
+                (0, 0) | (19.., _) | (_, 19..) => None,
+                (0, _) => Some(ByteRangeSpec::Suffix(dec_range_u64(ptr.add(after), n2))),
+                (_, 0) => Some(ByteRangeSpec::From(dec_range_u64(ptr.add(d1), n1))),
+                _ => {
+                    let (s, e) = (dec_range_u64(ptr.add(d1), n1), dec_range_u64(ptr.add(after), n2));
+                    (s <= e).then_some(ByteRangeSpec::FromTo(s, e))
+                }
             }
         }
     }
@@ -416,10 +413,6 @@ pub fn path_scan_inner<const FUSED: bool>(buf: &[u8], pos: usize, path_ok: &mut 
     }
     path_scan_swar_tail::<FUSED>(buf, pos, path_ok)
 }
-#[inline(always)]
-pub(crate) fn path_scan_fused(buf: &[u8], pos: usize, path_ok: &mut bool) -> PathScan {
-    path_scan_inner::<true>(buf, pos, path_ok)
-}
 def_avx2_fn!(x64 fn scan_reason_fast_avx2(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     // SAFETY: caller verified AVX2 and `rs + 32 <= buf.len()`.
     let mask = unsafe { _mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_set1_epi8(33), _mm256_add_epi8(_mm256_loadu_si256(buf.as_ptr().add(rs).cast()), _mm256_set1_epi8(1)))) as u32 };
@@ -504,8 +497,7 @@ def_avx2_fn!(fn path_scan_avx2_32[const FUSED: bool](buf: &[u8], pos: usize, pat
     };
     match r {
         Ok(scan) => scan,
-        Err(np) if FUSED => path_scan_fused(buf, np, path_ok),
-        Err(np) => path_scan(buf, np),
+        Err(np) => path_scan_inner::<FUSED>(buf, np, path_ok),
     }
 });
 def_avx512_uri_fn!(full #[inline] ; pub unsafe fn path_scan_avx512_64<const FUSED: bool>(buf: &[u8], mut pos: usize, path_ok: &mut bool) -> PathScan {
@@ -897,6 +889,16 @@ macro_rules! finish_abs_http_target {
     }};
 }
 cfg_not_static_avx512! {
+    def_sse42_fn!(x64 fn scan_ipv6_chunk_128(
+        ptr: *const u8, start: usize, len: usize, rem: usize, (hex_lo, hi_t, m0f, z): (__m128i, __m128i, __m128i, __m128i), (vrb, vcol): (__m128i, __m128i),
+    ) -> (u32, u32, u32) {
+        // SAFETY: Caller verified SSE4.2/SSSE3 and `len >= 16`, `start + rem <= len`.
+        unsafe {
+            let (d, sh) = if rem >= 16 { (_mm_loadu_si128(ptr.add(start).cast()), 0usize) } else { (_mm_loadu_si128(ptr.add(len - 16).cast()), 16 - rem) };
+            let m = |v| (_mm_movemask_epi8(v) as u32) >> sh;
+            (m(_mm_cmpeq_epi8(d, vrb)), m(nibble_lut_bad_128(hex_lo, hi_t, m0f, z, d)), m(_mm_cmpeq_epi8(d, vcol)))
+        }
+    });
     def_avx2_fn!(x64 fn scan_abs_ipv6_avx2(ptr: *const u8, auth_start: usize, len: usize, (hi_t, m0f, z): (__m256i, __m256i, __m256i)) -> Option<(usize, Option<__m256i>)> {
         let (start, rem) = (auth_start + 1, len.saturating_sub(auth_start + 1));
         if rem < 3 {
@@ -914,13 +916,10 @@ cfg_not_static_avx512! {
             if rem <= 32 || bad0 != 0 {
                 return None;
             }
-            let rem1 = rem - 32;
-            let (d1, sh1) = if rem1 >= 16 { (_mm_loadu_si128(ptr.add(start + 32).cast()), 0usize) } else { (_mm_loadu_si128(ptr.add(len - 16).cast()), 16 - rem1) };
-            let m1 = |v| (_mm_movemask_epi8(v) as u32) >> sh1;
-            let (rb1, bad1, col1) = (
-                m1(_mm_cmpeq_epi8(d1, _mm256_castsi256_si128(vrb))),
-                m1(nibble_lut_bad_128(_mm256_castsi256_si128(hex_lo_t), _mm256_castsi256_si128(hi_t), _mm256_castsi256_si128(m0f), _mm256_castsi256_si128(z), d1)),
-                m1(_mm_cmpeq_epi8(d1, _mm256_castsi256_si128(vcol))),
+            let (rb1, bad1, col1) = scan_ipv6_chunk_128(
+                ptr, start + 32, len, rem - 32,
+                (_mm256_castsi256_si128(hex_lo_t), _mm256_castsi256_si128(hi_t), _mm256_castsi256_si128(m0f), _mm256_castsi256_si128(z)),
+                (_mm256_castsi256_si128(vrb), _mm256_castsi256_si128(vcol)),
             );
             finish_abs_ipv6_u64(u64::from(rb1) << 32, u64::from(bad1) << 32, u64::from(col0) | (u64::from(col1) << 32)).map(|h| (h, None))
         }
@@ -1132,11 +1131,8 @@ cfg_not_static_avx512! {
                     if rem < 3 {
                         return None;
                     }
-                    let (d, sh) = if rem >= 16 { (_mm_loadu_si128(ptr.add(start).cast()), 0usize) } else { (_mm_loadu_si128(ptr.add(len - 16).cast()), 16 - rem) };
-                    let m = |v| (_mm_movemask_epi8(v) as u32) >> sh;
-                    let rb = m(_mm_cmpeq_epi8(d, _mm_set1_epi8(b']' as i8)));
-                    let bad = m(nibble_lut_bad_128(_mm_loadu_si128(HEX_COL_LO_T.as_ptr().cast()), hi_t, m0f, z, d));
-                    finish_abs_ipv6_u64(u64::from(rb), u64::from(bad), u64::from(m(_mm_cmpeq_epi8(d, _mm_set1_epi8(b':' as i8)))))?
+                    let (rb, bad, col) = scan_ipv6_chunk_128(ptr, start, len, rem, (_mm_loadu_si128(HEX_COL_LO_T.as_ptr().cast()), hi_t, m0f, z), (_mm_set1_epi8(b']' as i8), _mm_set1_epi8(b':' as i8)));
+                    finish_abs_ipv6_u64(u64::from(rb), u64::from(bad), u64::from(col))?
                 },
                 pq_long: |tail, off| scan_uri_pq_sse42(tail, off)
             )
