@@ -7,8 +7,9 @@ macro_rules! define_secure_config { ($($field:ident: $ty:ty = $def:expr, $with:i
     impl SecureConfig {
         #[doc = "Creates a fail-closed configuration with default security limits."] pub const fn new() -> Self { Self { $($field: $def,)* } }
         #[doc = "Returns `true` if any response leniency option is enabled."]
+        #[inline(always)]
         pub const fn has_response_leniency(&self) -> bool {
-            self.allow_spaces_after_header_name_in_responses || self.allow_multiple_spaces_in_response_status_delimiters || self.allow_relaxed_header_values
+            ((self.allow_spaces_after_header_name_in_responses as u8) | (self.allow_multiple_spaces_in_response_status_delimiters as u8) | (self.allow_relaxed_header_values as u8)) != 0
         }
         #[doc = "Returns the effective maximum number of leading empty lines permitted before the start line."]
         pub const fn effective_max_leading_empty_lines(&self) -> usize {
