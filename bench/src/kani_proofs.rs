@@ -1363,6 +1363,56 @@ pub fn run_smoke_checks() {
     for (cl1, cl2, te, ver) in [(&b"5"[..], &b"5"[..], &b"chunked"[..], 1u8), (b"5", b"6", b"", 1), (b"", b"", b"chunked", 0), (b"", b"", b"chunked, gzip", 1)] {
         check_cwe444_smuggling_framing_invariants(cl1, cl2, te, ver);
     }
+    for (raw, mask, off) in [
+        (&b"\x81\x05hello"[..], [0x37, 0xfa, 0x21, 0x3d], 1usize),
+        (b"\x82\x85\x11\x22\x33\x44world", [0xaa, 0xbb, 0xcc, 0xdd], 3),
+        (b"\x88\x02\x03\xe8", [0x01, 0x02, 0x03, 0x04], 0),
+        (b"\x81\x7e\x00\x7d", [0xff, 0x00, 0x55, 0xaa], 2),
+    ] {
+        check_ws_frame_header_and_mask_roundtrip(raw, mask, off, true);
+        check_ws_frame_header_and_mask_roundtrip(raw, mask, off, false);
+    }
+    for (payload, code, mask) in [(&b"\x03\xe8bye"[..], 1000u16, [1, 2, 3, 4]), (b"", 1001, [5, 6, 7, 8]), (b"\x03\xedbad", 1005, [9, 10, 11, 12]), (b"\x03\xe8\xff\xfe", 1002, [0, 0, 0, 0])] {
+        check_ws_close_handshake_and_decoder_fsm(payload, code, mask, true);
+        check_ws_close_handshake_and_decoder_fsm(payload, code, mask, false);
+    }
+    for (ext, data, limit) in [
+        (&b"permessage-deflate; client_no_context_takeover; server_max_window_bits=10"[..], &b"hello websocket deflate"[..], 64usize),
+        (b"permessage-deflate; client_max_window_bits", b"aaaaaaaaaaaaaaaaaaaa", 16),
+        (b"permessage-deflate; server_max_window_bits=7", b"\x00\xff\xfe\xfd", 8),
+    ] {
+        check_ws_deflate_bounded_roundtrip_and_decode_bounds(ext, data, limit, true);
+        check_ws_deflate_bounded_roundtrip_and_decode_bounds(ext, data, limit, false);
+    }
+    for (ver, cl, chunked, expect, close) in [(1u8, 5u64, false, false, false), (1, 0, true, true, false), (0, 4, false, false, true), (1, 12, true, false, true)] {
+        check_h1_conn_framing_expect_keepalive_trailers_fsm(ver, cl, chunked, expect, close, 200);
+        check_h1_conn_framing_expect_keepalive_trailers_fsm(ver, cl, chunked, expect, close, 204);
+    }
+    for (key, msg, sig_hdr) in [(&b"secret-key"[..], &b"\"@method\": GET\n"[..], &b"sig1=(\"@method\" \"@path\");created=1618884473;alg=\"hmac-sha256\""[..]), (b"", b"empty-key", b"sig1=:YWJjZA==:")] {
+        check_rfc9421_http_sig_and_sig_crypto_bounds(key, msg, sig_hdr);
+    }
+    for raw in [&b""[..], b"f", b"fo", b"foo", b"foobar", b"dGhlIHNhbXBsZSBub25jZQ==", b"!!!not-b64!!!"] {
+        check_base64_standard_and_url_roundtrip_bounds(raw);
+    }
+    for (max_per_host, max_total, now) in [(2usize, 4usize, 10u64), (1, 2, 100), (0, 0, 500)] {
+        check_connection_pool_and_mux_pool_bounds(max_per_host, max_total, now);
+    }
+    for (raw, sid, sval) in [(&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..], 3u16, 100u32), (b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n", 4, 65535), (b"GET / HTTP/1.1\r\n", 2, 1)] {
+        check_h2c_upgrade_and_settings_codec_bounds(raw, sid, sval);
+    }
+    for (raw, sid, code) in [(&b"\x00\x04test"[..], 0u64, 0u32), (b"\x78\xae\x00", 4, 42), (b"\"h3\", \"wt-v1\"", 8, 1)] {
+        check_h2_webtransport_session_and_capsule_bounds(raw, sid, code);
+    }
+    for (sid, ftype, len, ts) in [(0u64, 0u64, 16u64, 100u64), (4, 1, 256, 200), (8, 4, 0, 0)] {
+        check_h3_qlog_json_seq_and_collector_bounds(sid, ftype, len, ts);
+    }
+    for (tr, val, status) in [(&b"Content-Digest, X-Checksum"[..], &b"ok-value"[..], 200u16), (b"Host, Content-Length", b"bad\r\nInject: 1", 204), (b"X-Custom-Trailer", b"hello", 404)] {
+        check_trailer_allowlist_and_http1_encode_bounds(tr, val, status, 1);
+        check_trailer_allowlist_and_http1_encode_bounds(tr, val, status, 0);
+    }
+    for s in [&b"db;dur=53, app;desc=\"main\";dur=12.5"[..], b"https://example.com, *", b"</style.css>; rel=preload; as=style", b"bad\r\nval"] {
+        check_server_timing_and_link_header_bounds(s);
+    }
 }
 
 fn check_anti_smuggling_framing_state(cl: &[u8], te: &[u8], host: &[u8], ver: u8, status: u16, is_resp: bool) {
@@ -3062,6 +3112,403 @@ fn check_cwe444_smuggling_framing_invariants(cl1: &[u8], cl2: &[u8], te: &[u8], 
     }
 }
 
+fn check_ws_frame_header_and_mask_roundtrip(raw: &[u8], mask: [u8; 4], offset: usize, allow_rsv1: bool) {
+    use websocket::{apply_mask, apply_mask_offset, FrameHeader, FrameHeaderStatus, Opcode};
+
+    if let Ok(FrameHeaderStatus::Complete(hdr, consumed)) = FrameHeader::decode(raw, allow_rsv1) {
+        assert!((2..=14).contains(&consumed) && consumed <= raw.len());
+        assert_eq!(hdr.encoded_len(), consumed);
+        assert!(!hdr.rsv2 && !hdr.rsv3 && (hdr.payload_len >> 63) == 0);
+        if hdr.opcode.is_control() {
+            assert!(hdr.fin && !hdr.rsv1 && hdr.payload_len <= 125);
+        }
+        if hdr.opcode == Opcode::Continuation {
+            assert!(!hdr.rsv1);
+        }
+        if !allow_rsv1 {
+            assert!(!hdr.rsv1);
+        }
+        with_sink::<14, _>(|sink| {
+            let written = hdr.encode(sink).expect("decoded WS FrameHeader must re-encode");
+            assert_eq!(written, consumed);
+            assert_eq!(FrameHeader::decode(sink.as_slice(), allow_rsv1), Ok(FrameHeaderStatus::Complete(hdr, written)));
+        });
+    }
+    let n = raw.len().min(32);
+    let mut work = [0u8; 32];
+    work[..n].copy_from_slice(&raw[..n]);
+    apply_mask(mask, &mut work[..n]);
+    apply_mask(mask, &mut work[..n]);
+    assert_eq!(&work[..n], &raw[..n]);
+    let split = offset.min(n);
+    let mut full = [0u8; 32];
+    full[..n].copy_from_slice(&raw[..n]);
+    apply_mask(mask, &mut full[..n]);
+    let mut chunked = [0u8; 32];
+    chunked[..n].copy_from_slice(&raw[..n]);
+    apply_mask(mask, &mut chunked[..split]);
+    apply_mask_offset(mask, split, &mut chunked[split..n]);
+    assert_eq!(&chunked[..n], &full[..n]);
+}
+
+fn check_ws_close_handshake_and_decoder_fsm(payload: &[u8], code: u16, mask: [u8; 4], is_client: bool) {
+    use websocket::{encode_close_payload, is_valid_close_code, parse_close_payload, Opcode, Utf8Validator, WsCloseHandshake, WsCloseState, WsFrameConfig, WsFrameDecoder, WsRole};
+
+    if let Ok(Some((c, reason))) = parse_close_payload(payload) {
+        assert!(is_valid_close_code(c) && 2 + reason.len() <= 125);
+        with_sink::<125, _>(|sink| {
+            let w = encode_close_payload(c, reason, sink).expect("parsed close payload must re-encode");
+            assert_eq!(w, 2 + reason.len());
+            assert_eq!(parse_close_payload(sink.as_slice()), Ok(Some((c, reason))));
+        });
+    }
+    let mut hs = WsCloseHandshake::new();
+    assert!(hs.is_open() && !hs.is_closed() && hs.check_send_frame(Opcode::Text).is_ok());
+    let role = if is_client { WsRole::Client } else { WsRole::Server };
+    let wrong_mask = if is_client { None } else { Some(mask) };
+    with_sink::<140, _>(|sink| {
+        assert!(hs.encode_close_frame(role, wrong_mask, Some(1000), "", sink).is_err());
+        assert!(hs.is_open());
+    });
+    if let Ok(ev) = hs.on_recv_close(payload) {
+        assert_eq!(ev.state, WsCloseState::CloseReceived);
+        assert!(ev.should_echo && hs.needs_echo_close() && hs.check_recv_frame(Opcode::Text).is_err());
+        assert!(hs.on_recv_close(payload).is_err());
+        let ok_mask = is_client.then_some(mask);
+        with_sink::<140, _>(|sink| {
+            let n = hs.encode_echo_close(role, ok_mask, sink).expect("valid echo-close must encode");
+            assert!(n >= 2 && hs.is_closed() && hs.check_send_frame(Opcode::Close).is_err());
+        });
+    } else if is_valid_close_code(code) {
+        assert_eq!(hs.on_send_close(Some(code), "ok"), Ok(WsCloseState::CloseSent));
+        assert!(hs.on_send_close(Some(1000), "").is_err());
+        let ev = hs.on_recv_close(b"\x03\xe8").expect("peer close completes handshake");
+        assert_eq!(ev.state, WsCloseState::Closed);
+        assert!(!ev.should_echo && hs.is_closed());
+    }
+    let mut v1 = Utf8Validator::new();
+    let mut v2 = Utf8Validator::new();
+    let mid = payload.len() / 2;
+    let r1 = v1.push(payload).and_then(|()| v1.finish());
+    let r2 = v2.push(&payload[..mid]).and_then(|()| v2.push(&payload[mid..])).and_then(|()| v2.finish());
+    assert_eq!(r1.is_ok(), r2.is_ok());
+    let mut dec = WsFrameDecoder::new(WsFrameConfig::new(role));
+    let _ = dec.decode_header(payload);
+}
+
+fn check_ws_deflate_bounded_roundtrip_and_decode_bounds(ext_hdr: &[u8], payload: &[u8], max_out: usize, is_server: bool) {
+    use marbhttp_body::ws_deflate::{ws_message_compressor, ws_message_decompressor};
+    use websocket::{strip_deflate_trailer, Opcode, PerMessageDeflateConfig, PerMessageDeflatePolicy, SecWebSocketExtensions, WsRole};
+
+    if let Ok(exts) = SecWebSocketExtensions::parse(ext_hdr)
+        && let Some(cfg) = PerMessageDeflateConfig::negotiate_from_extensions(&exts, &PerMessageDeflatePolicy::new())
+    {
+        assert!((8..=15).contains(&cfg.effective_server_window_bits()));
+        assert!((8..=15).contains(&cfg.effective_client_window_bits()));
+        with_sink::<128, _>(|sink| {
+            let _ = cfg.encode(sink);
+        });
+    }
+    if let Some(stripped) = strip_deflate_trailer(payload) {
+        assert_eq!(stripped.len() + 4, payload.len());
+    }
+    let cfg = PerMessageDeflateConfig::new().with_client_no_context_takeover(true).with_server_no_context_takeover(true);
+    let (s_role, r_role) = if is_server { (WsRole::Server, WsRole::Client) } else { (WsRole::Client, WsRole::Server) };
+    let mut comp = ws_message_compressor(&cfg, s_role);
+    let mut decomp = ws_message_decompressor(&cfg, r_role, 128);
+    let mut compressed = Vec::new();
+    let msg = &payload[..payload.len().min(32)];
+    if comp.compress_message(Opcode::Binary, msg, &mut compressed).is_ok() {
+        let mut roundtrip = Vec::new();
+        let n = decomp.decompress_message(Opcode::Binary, &compressed, &mut roundtrip).expect("compressed ws_deflate message must decompress");
+        assert_eq!(n, msg.len());
+        assert_eq!(roundtrip.as_slice(), msg);
+    }
+    let bounded_lim = (max_out & 31) as u64;
+    let mut adv_decomp = ws_message_decompressor(&cfg, r_role, bounded_lim);
+    let mut adv_out = Vec::new();
+    if let Ok(n) = adv_decomp.decompress_message(Opcode::Binary, msg, &mut adv_out) {
+        assert!((n as u64) <= bounded_lim && adv_out.len() == n);
+    }
+}
+
+fn check_h1_conn_framing_expect_keepalive_trailers_fsm(ver: u8, cl: u64, is_chunked: bool, expect_100: bool, close_sig: bool, status_in: u16) {
+    use marbhttp_header_secure::{
+        h1_conn::{H1Conn, H1RequestSpec, H1ResponseSpec, H1State},
+        ConnectionSignals, RequestMethod,
+    };
+
+    let v = ver & 1;
+    let body_len = cl & 63;
+    let conn_sig = if close_sig { ConnectionSignals::_from_bits(1) } else { ConnectionSignals::_from_bits(0) };
+    let status = match status_in & 3 {
+        0 => 200,
+        1 => 204,
+        2 => 304,
+        _ => 404,
+    };
+
+    // Client-side framing invariants: HTTP/1.0 chunked and CL+TE are always rejected.
+    let mut client_bad = H1Conn::client();
+    let bad_spec = H1RequestSpec::new(RequestMethod::Other).with_version(1).with_content_length(body_len).with_chunked(true);
+    assert!(client_bad.on_send_request_head(bad_spec).is_err());
+    let mut client_h10 = H1Conn::client();
+    assert!(client_h10.on_send_request_head(H1RequestSpec::new(RequestMethod::Other).with_version(0).with_chunked(true)).is_err());
+
+    // Valid client exchange lifecycle: CL or chunked+trailers + optional Expect: 100-continue.
+    let mut client = H1Conn::client();
+    let mut req_spec = H1RequestSpec::new(RequestMethod::Other).with_version(v).with_connection(conn_sig);
+    if is_chunked && v == 1 {
+        req_spec = req_spec.with_chunked(true).with_expect_100_continue(expect_100);
+    } else {
+        req_spec = req_spec.with_content_length(body_len).with_expect_100_continue(expect_100 && v == 1);
+    }
+    if client.on_send_request_head(req_spec).is_ok() {
+        assert_eq!(client.in_flight(), 1);
+        if is_chunked && v == 1 {
+            assert!(client.on_request_body_bytes(4).is_ok());
+            assert!(client.on_request_chunk_end().is_ok());
+            assert!(client.is_reading_request_trailers());
+            assert!(client.on_request_trailers_complete().is_ok());
+        } else if body_len > 0 {
+            assert!(client.on_request_body_bytes(body_len + 1).is_err());
+        }
+    }
+
+    // Server-side response framing & EOF invariants.
+    let mut srv = H1Conn::server();
+    assert!(srv.on_send_response_head(H1ResponseSpec::new(status)).is_err());
+    assert!(srv.on_eof().is_ok());
+    assert_eq!(srv.state(), H1State::Closed);
+}
+
+fn check_rfc9421_http_sig_and_sig_crypto_bounds(key: &[u8], msg: &[u8], sig_hdr: &[u8]) {
+    use marbhttp_header_secure::{
+        http_sig::{Signature, SignatureInput},
+        sig_crypto::{ct_eq, hmac_sha256, hmac_sha512, verify_hmac_sha256, verify_hmac_sha512},
+    };
+
+    assert!(ct_eq(msg, msg));
+    if !msg.is_empty() {
+        let mut alt = msg.to_vec();
+        alt[0] ^= 0x80;
+        assert!(!ct_eq(msg, &alt));
+    }
+    let mac256 = hmac_sha256(key, msg);
+    assert!(verify_hmac_sha256(key, msg, &mac256));
+    let mut bad256 = mac256;
+    bad256[0] ^= 1;
+    assert!(!verify_hmac_sha256(key, msg, &bad256));
+
+    let mac512 = hmac_sha512(key, msg);
+    assert!(verify_hmac_sha512(key, msg, &mac512));
+    let mut bad512 = mac512;
+    bad512[0] ^= 1;
+    assert!(!verify_hmac_sha512(key, msg, &bad512));
+
+    if let Ok(si) = SignatureInput::parse(sig_hdr) {
+        for entry in si.iter().take(4).flatten() {
+            with_sink::<128, _>(|sink| {
+                let _ = entry.encode_signature_base(|_| Some(b"val"), sink);
+            });
+        }
+    }
+    if let Ok(sig) = Signature::parse(sig_hdr) {
+        let mut dec = [0u8; 64];
+        for entry in sig.iter().take(4).flatten() {
+            if let Ok(n) = entry.decode_bytes_into(&mut dec) {
+                assert!(n <= dec.len());
+            }
+        }
+    }
+}
+
+fn check_base64_standard_and_url_roundtrip_bounds(raw: &[u8]) {
+    use marbhttp_header_secure::base64::{decode_standard_ct, decode_url_nopad_into, encode_standard, encode_url_nopad_into, is_valid_standard, pad_len, trailing_bits_ok};
+
+    let n = raw.len().min(18);
+    let inp = &raw[..n];
+    let mut std_enc = [0u8; 24];
+    let enc_len = encode_standard(inp, &mut std_enc);
+    assert_eq!(enc_len, n.div_ceil(3) * 4);
+    assert!(is_valid_standard(&std_enc[..enc_len], true));
+    let mut std_dec = [0u8; 24];
+    if n > 0 {
+        let (dec_len, err_mask) = decode_standard_ct(&std_enc[..enc_len], &mut std_dec).expect("non-empty encoded standard base64 must decode");
+        assert_eq!((dec_len, err_mask), (n, 0));
+        assert_eq!(&std_dec[..dec_len], inp);
+    } else {
+        assert_eq!(decode_standard_ct(&std_enc[..enc_len], &mut std_dec), None);
+    }
+
+    let mut url_enc = [0u8; 24];
+    let url_len = encode_url_nopad_into(inp, &mut url_enc).expect("bounded input fits in 24B url base64");
+    let mut url_dec = [0u8; 24];
+    let url_dec_len = decode_url_nopad_into(&url_enc[..url_len], &mut url_dec).expect("encoded url base64 must decode");
+    assert_eq!(url_dec_len, n);
+    assert_eq!(&url_dec[..url_dec_len], inp);
+
+    if let Some(pad) = pad_len(raw) {
+        assert!(pad <= 2 && raw.len().is_multiple_of(4));
+        let _ = trailing_bits_ok(raw, pad);
+    }
+    let mut arb_dec = [0u8; 32];
+    if let Some((dl, _)) = decode_standard_ct(inp, &mut arb_dec) {
+        assert!(dl <= arb_dec.len());
+    }
+}
+
+fn check_connection_pool_and_mux_pool_bounds(max_per_host: usize, max_total: usize, now_secs: u64) {
+    use marbhttp_header_secure::altsvc::OriginKey;
+    use marbhttp_header_secure::pool::{AcquireOutcome, ConnectionPool, PoolConfig};
+
+    let mph = (max_per_host & 3).max(1);
+    let mt = (max_total & 7).max(mph);
+    let cfg = PoolConfig::new().with_max_idle_per_origin(mph).with_max_total_idle(mt).with_max_lifetime_secs(30);
+    let mut pool: ConnectionPool<u32> = ConnectionPool::new(cfg);
+    let origin = OriginKey::new(b"https", b"example.com", 443);
+    let key = marbhttp_header_secure::pool::PoolKey::from_origin(origin);
+    let acq = pool.acquire_key_if(&key, now_secs, |_| true);
+    assert!(matches!(acq, Ok(AcquireOutcome::NeedNew)));
+    assert!(pool.release_key_ref(key.as_ref_key(), 42u32, now_secs).is_none());
+    let acq2 = pool.acquire_key_if(&key, now_secs, |_| true);
+    assert!(matches!(acq2, Ok(AcquireOutcome::Reused(42))));
+    assert!(pool.release_key_ref(key.as_ref_key(), 99u32, now_secs).is_none());
+    let evicted = pool.evict_expired(now_secs.saturating_add(31));
+    assert!(evicted.len() <= mt);
+}
+
+fn check_h2c_upgrade_and_settings_codec_bounds(raw: &[u8], setting_id: u16, setting_val: u32) {
+    use marbhttp_h2::h2c::{decode_base64url_no_pad_into, decode_http2_settings_into, detect_cleartext_protocol, encode_base64url_no_pad_into, encode_http2_settings, validate_h2c_upgrade_response, CleartextProtocol};
+    use marbhttp_h2::{Setting, MIN_MAX_FRAME_SIZE};
+
+    let proto = detect_cleartext_protocol(raw);
+    if raw.starts_with(marbhttp_h2::CLIENT_PREFACE) {
+        assert_eq!(proto, CleartextProtocol::H2cPriorKnowledge);
+    }
+    let _ = validate_h2c_upgrade_response(raw, &SecureConfig::default());
+    let setting = Setting { id: marbhttp_h2::SettingId::Unknown(setting_id), value: setting_val };
+    with_sink::<32, _>(|enc_sink| {
+        if let Ok(n) = encode_http2_settings(&[setting], enc_sink) {
+            assert_eq!(n, enc_sink.as_slice().len());
+            with_sink::<32, _>(|dec_sink| {
+                let _ = decode_http2_settings_into(enc_sink.as_slice(), MIN_MAX_FRAME_SIZE, dec_sink);
+            });
+        }
+    });
+    let small = &raw[..raw.len().min(12)];
+    with_sink::<24, _>(|b64_sink| {
+        let w = encode_base64url_no_pad_into(small, b64_sink).expect("bounded slice fits b64url");
+        with_sink::<24, _>(|out_sink| {
+            let d = decode_base64url_no_pad_into(&b64_sink.as_slice()[..w], out_sink).expect("encoded b64url decodes");
+            assert_eq!((d, out_sink.as_slice()), (small.len(), small));
+        });
+    });
+}
+
+fn check_h2_webtransport_session_and_capsule_bounds(raw: &[u8], stream_id: u64, error_code: u32) {
+    use marbhttp_h2::{decode_wt_capsule_wire, decode_wt_protocol, encode_wt_capsule, parse_wt_available_protocols, H2Role, WebTransportConfig, WebTransportSession, WebTransportStreamDir, WtCapsule};
+
+    let _ = parse_wt_available_protocols(raw);
+    let _ = decode_wt_protocol(raw);
+    if let Ok((cap, consumed)) = decode_wt_capsule_wire(raw, 64) {
+        assert!(consumed <= raw.len());
+        with_sink::<96, _>(|sink| {
+            if let Ok(w) = encode_wt_capsule(&cap, sink) {
+                assert_eq!(w, sink.as_slice().len());
+                assert!(decode_wt_capsule_wire(sink.as_slice(), 64).is_ok());
+            }
+        });
+    }
+    let mut sess = WebTransportSession::new(H2Role::Client, WebTransportConfig::default());
+    let dir = if (stream_id & 1) == 0 { WebTransportStreamDir::Bidi } else { WebTransportStreamDir::Uni };
+    if let Ok(sid) = sess.open_stream(dir) {
+        with_sink::<96, _>(|sink| {
+            let _ = sess.send_stream_capsule(sid, &raw[..raw.len().min(16)], true, sink);
+        });
+    }
+    let _ = sess.on_capsule(&WtCapsule::DrainSession {});
+    with_sink::<64, _>(|sink| {
+        let _ = sess.send_close_session(error_code, b"bye", sink);
+    });
+}
+
+fn check_h3_qlog_json_seq_and_collector_bounds(stream_id: u64, frame_type: u64, length: u64, time_ms: u64) {
+    use marbhttp_h3::qlog::{qlog_json_seq_header, H3QlogEvent, H3QlogJsonSeqCollector, H3QlogObserver, H3QlogOwner};
+
+    let hdr = qlog_json_seq_header("kani-test", "server");
+    assert!(hdr.starts_with('\x1e') && hdr.ends_with('\n'));
+    let ev = H3QlogEvent::FrameParsed { stream_id, frame_type, length };
+    let line = ev.to_json_seq(time_ms);
+    assert!(line.starts_with('\x1e') && line.ends_with('\n'));
+    let ev2 = H3QlogEvent::StreamTypeSet { owner: H3QlogOwner::Local, stream_id, stream_type: frame_type };
+    let collector = H3QlogJsonSeqCollector::new("kani-test", "client");
+    collector.on_event(ev);
+    collector.on_event(ev2);
+    assert_eq!(collector.event_count(), 2);
+    let snap = collector.snapshot();
+    assert!(snap.starts_with('\x1e') && snap.len() > hdr.len());
+}
+
+fn check_trailer_allowlist_and_http1_encode_bounds(trailer_hdr: &[u8], val: &[u8], status: u16, ver: u8) {
+    use marbhttp_header_secure::{encode_http1_request_head_version, encode_http1_response_head_version, TrailerAllowlist};
+
+    if let Ok(al) = TrailerAllowlist::from_trailer_header(trailer_hdr) {
+        assert!(!al.contains(b"Host") && !al.contains(b"Content-Length") && !al.contains(b"Transfer-Encoding") && !al.contains(b"Authorization"));
+    }
+    let cfg = SecureConfig::default();
+    let v = ver & 1;
+    let has_crlf_or_nul = val.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0);
+    with_sink::<160, _>(|sink| {
+        let res = encode_http1_request_head_version(b"GET", b"/", v, &[(b"X-Hdr", val)], &cfg, sink);
+        if has_crlf_or_nul {
+            assert!(res.is_err());
+        } else if let Ok(n) = res {
+            assert_eq!(n, sink.as_slice().len());
+            assert!(sink.as_slice().ends_with(b"\r\n\r\n"));
+        }
+    });
+    with_sink::<160, _>(|sink| {
+        let res = encode_http1_response_head_version(v, status, &[(b"X-Hdr", val)], &cfg, sink);
+        if !(100..600).contains(&status) || has_crlf_or_nul {
+            assert!(res.is_err());
+        } else if let Ok(n) = res {
+            assert_eq!(n, sink.as_slice().len());
+            assert!(sink.as_slice().ends_with(b"\r\n\r\n"));
+        }
+    });
+}
+
+fn check_server_timing_and_link_header_bounds(raw: &[u8]) {
+    use marbhttp_header_secure::{
+        link::{encode_link_value, Link},
+        server_timing::{is_valid_duration, parse_duration_micros, ServerTiming, TimingAllowOrigin},
+    };
+
+    if parse_duration_micros(raw).is_some() {
+        assert!(is_valid_duration(raw));
+    }
+    if let Ok(st) = ServerTiming::parse(raw) {
+        for m in st.iter().take(4).flatten() {
+            with_sink::<96, _>(|sink| {
+                let _ = m.encode(sink);
+            });
+        }
+    }
+    if let Ok(tao) = TimingAllowOrigin::parse(raw) {
+        with_sink::<96, _>(|sink| {
+            let _ = tao.encode(sink);
+        });
+    }
+    if let Ok(lk) = Link::parse(raw) {
+        for item in lk.iter().take(4) {
+            with_sink::<96, _>(|sink| {
+                let _ = encode_link_value(item.target, &[], sink);
+            });
+        }
+    }
+}
+
 #[cfg(not(kani))]
 mod kani {
     pub(super) trait Arbitrary {
@@ -3317,6 +3764,47 @@ pub mod kani_harnesses {
         let ((c1, l1), (c2, l2)) = (any_buf::<16>(), any_buf::<16>());
         let (tb, tl) = any_buf::<16>();
         check_cwe444_smuggling_framing_invariants(&c1[..l1], &c2[..l2], &tb[..tl], kani::any());
+    });
+    kani_harness!(kani_ws_frame_header_and_mask_roundtrip, unwind = 36, buf = 24, |s| {
+        check_ws_frame_header_and_mask_roundtrip(s, kani::any(), kani::any(), kani::any::<u8>() & 1 != 0);
+    });
+    kani_harness!(kani_ws_close_handshake_and_decoder_fsm, unwind = 40, buf = 24, |s| {
+        check_ws_close_handshake_and_decoder_fsm(s, kani::any(), kani::any(), kani::any::<u8>() & 1 != 0);
+    });
+    kani_harness!(kani_ws_deflate_bounded_roundtrip_and_decode_bounds, unwind = 48, {
+        let ((eb, el), (pb, pl)) = (any_buf::<32>(), any_buf::<16>());
+        check_ws_deflate_bounded_roundtrip_and_decode_bounds(&eb[..el], &pb[..pl], kani::any(), kani::any::<u8>() & 1 != 0);
+    });
+    kani_harness!(kani_h1_conn_framing_expect_keepalive_trailers_fsm, unwind = 24, {
+        let flags: u8 = kani::any();
+        check_h1_conn_framing_expect_keepalive_trailers_fsm(flags, kani::any(), (flags & 2) != 0, (flags & 4) != 0, (flags & 8) != 0, kani::any());
+    });
+    kani_harness!(kani_rfc9421_http_sig_and_sig_crypto_bounds, unwind = 68, {
+        let ((kb, kl), (mb, ml)) = (any_buf::<16>(), any_buf::<16>());
+        let (sb, sl) = any_buf::<32>();
+        check_rfc9421_http_sig_and_sig_crypto_bounds(&kb[..kl], &mb[..ml], &sb[..sl]);
+    });
+    kani_harness!(kani_base64_standard_and_url_roundtrip_bounds, unwind = 32, buf = 24, |s| {
+        check_base64_standard_and_url_roundtrip_bounds(s);
+    });
+    kani_harness!(kani_connection_pool_and_mux_pool_bounds, unwind = 24, {
+        check_connection_pool_and_mux_pool_bounds(kani::any(), kani::any(), kani::any());
+    });
+    kani_harness!(kani_h2c_upgrade_and_settings_codec_bounds, unwind = 40, buf = 32, |s| {
+        check_h2c_upgrade_and_settings_codec_bounds(s, kani::any(), kani::any());
+    });
+    kani_harness!(kani_h2_webtransport_session_and_capsule_bounds, unwind = 44, buf = 24, |s| {
+        check_h2_webtransport_session_and_capsule_bounds(s, kani::any(), kani::any());
+    });
+    kani_harness!(kani_h3_qlog_json_seq_and_collector_bounds, unwind = 32, {
+        check_h3_qlog_json_seq_and_collector_bounds(kani::any(), kani::any(), kani::any(), kani::any());
+    });
+    kani_harness!(kani_trailer_allowlist_and_http1_encode_bounds, unwind = 44, {
+        let ((tb, tl), (vb, vl)) = (any_buf::<24>(), any_buf::<24>());
+        check_trailer_allowlist_and_http1_encode_bounds(&tb[..tl], &vb[..vl], kani::any(), kani::any());
+    });
+    kani_harness!(kani_server_timing_and_link_header_bounds, unwind = 40, buf = 32, |s| {
+        check_server_timing_and_link_header_bounds(s);
     });
 }
 
