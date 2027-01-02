@@ -169,7 +169,10 @@ macro_rules! def_avx2_fn {
     };
 }
 macro_rules! dispatch_avx2 {
-    (@u $call:expr) => { unsafe { $call } }; // SAFETY: AVX2+BMI1+BMI2 verified at compile time or via `feature_bits()`.
+    (@u $call:expr) => {{
+        // SAFETY: AVX2+BMI1+BMI2 verified at compile time or via `feature_bits()`.
+        unsafe { $call }
+    }};
     (@rt $call:expr) => { if feature_bits() & FEAT_AVX2 != 0 { dispatch_avx2!(@u $call) } };
     ($call:expr) => {
         simd_cfg_dispatch! {
@@ -180,7 +183,10 @@ macro_rules! dispatch_avx2 {
 }
 #[cfg(target_arch = "x86_64")]
 macro_rules! dispatch_avx512 {
-    (@u $call:expr) => { unsafe { $call } }; // SAFETY: AVX-512F/BW/VL (+ AVX2+BMI1+BMI2) verified at compile time or via `feature_bits()`.
+    (@u $call:expr) => {{
+        // SAFETY: AVX-512F/BW/VL (+ AVX2+BMI1+BMI2) verified at compile time or via `feature_bits()`.
+        unsafe { $call }
+    }};
     (@rt $call:expr) => { if feature_bits() & FEAT_AVX512 != 0 { dispatch_avx512!(@u $call) } };
     ($call:expr) => {
         simd_cfg_dispatch! {
@@ -217,9 +223,10 @@ cfg_not_static_avx512! {
 }
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
 macro_rules! dispatch_sse42 {
-    (@u $call:expr) => {
+    (@u $call:expr) => {{
+        // SAFETY: SSE4.2 (implying SSSE3) verified at compile time or via `feature_bits()`.
         unsafe { $call }
-    }; // SAFETY: SSE4.2 (implying SSSE3) verified at compile time or via `feature_bits()`.
+    }};
     ($call:expr) => {
         dispatch_sse42!($call, ())
     };
@@ -255,7 +262,6 @@ macro_rules! try_x86_64_simd {
         $miss
     };
 }
-
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(any(target_feature = "sse4.2", all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))))]
 pub(super) const FEAT_SSE42: u8 = 1;
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
@@ -409,7 +415,6 @@ macro_rules! define_dispatch {
         }
     };
 }
-
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(super) fn allow_sse2_fast() -> bool {
@@ -428,7 +433,6 @@ define_dispatch! {
         parse_request_tight, parse_request_avx2, parse_request_sse42, parse_request_sve2, parse_request_neon, scalar_parse_request
     }
 }
-
 #[cfg(target_arch = "x86_64")]
 pub(crate) const SEC_NATIVE_HOST0_VALID_BIT: u64 = 1u64 << 45;
 #[cfg(target_arch = "x86_64")]
@@ -815,7 +819,6 @@ pub(super) fn dispatch_parse_raw(buf: &[u8], out: &mut RequestHead, headers: &mu
 pub(crate) fn dispatch_parse(buf: &[u8], out: &mut RequestHead, headers: &mut InitBuf<'_, Header>) -> Result<usize, Error> {
     with_init(headers, |raw| dispatch_parse_raw(buf, out, raw).map(|p| (p, out.count)))
 }
-
 #[inline]
 pub(super) fn dispatch_compat_core<'b, H, R, const RESTORE_ON_ERR: bool>(
     buf: &'b [u8], out: &mut H, headers: &mut InitBuf<'_, crate::Header<'b>>, count_of: fn(&H) -> usize, avx2_try: impl FnOnce(&'b [u8], &mut H, &mut [MaybeUninit<crate::Header<'b>>]) -> Option<Result<R, Error>>,
@@ -962,7 +965,6 @@ pub(crate) fn dispatch_parse_headers_compat<'b>(buf: &'b [u8], dst: &mut [crate:
     // SAFETY: `dispatch_parse_headers_from_raw` initializes `sp[..cnt]` with in-bounds ASCII header names.
     unsafe { parse_compat_in_place::<true, _>(buf, headers, |sp| dispatch_parse_headers_from_raw(buf, 0, sp)) }
 }
-
 #[inline]
 pub(crate) fn dispatch_parse_headers_partial(buf: &[u8], pos: usize, headers: &mut InitBuf<'_, Header>, cnt: usize, relaxed: bool) -> PartialHeaders {
     let raw = &mut *headers.buf;
@@ -978,7 +980,6 @@ pub(crate) fn dispatch_parse_headers_partial(buf: &[u8], pos: usize, headers: &m
 pub(crate) fn dispatch_parse_headers_resume<const FUSED: bool>(buf: &[u8], pos: usize, headers: &mut [Header], cur: &mut ParseCursor, cnt: usize, sec_len_mask: u64) -> Result<(usize, usize), Error> {
     swar_parse_headers_resume(buf, pos, slice_as_uninit_mut(headers), cur, cnt, if FUSED { sec_len_mask } else { 0 })
 }
-
 define_tier_pair! {
     cfg: cfg(any(
         feature = "simd-tier-override",

@@ -922,6 +922,210 @@ mod std_tests {
             assert!(nr.next_record_into(&mut vec_out).unwrap() && vec_out == b"{\"tail\":\"abcdef\"}" && nr.decoder().record_count() == 3 && !nr.next_record_into_sink(&mut ss).unwrap());
         }
     }
+
+    #[test]
+    fn codec_reader_read_vectored_preserves_partial_bytes_on_error() {
+        use std::cell::Cell;
+        use std::io::{self, IoSliceMut};
+        use std::rc::Rc;
+
+        use marbhttp_body::codec::{CodecProgress, StreamCodec};
+
+        // 1. Later-slice codec error preserves decoded bytes from earlier slices and latches error for next read.
+        struct FailOnSecondCall {
+            calls: usize,
+            err: Option<CodecError>,
+        }
+        impl StreamCodec for FailOnSecondCall {
+            fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CodecError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    let n = output.len().min(4);
+                    output[..n].copy_from_slice(&b"ABCD"[..n]);
+                    // Consume only 1 byte so buffered input remains non-empty for the next IoSliceMut.
+                    return Ok(CodecProgress { consumed: input.len().min(1), produced: n, finished: false });
+                }
+                if let Some(e) = self.err {
+                    return Err(e);
+                }
+                if is_eof {
+                    return Ok(CodecProgress { consumed: 0, produced: 0, finished: false });
+                }
+                Ok(CodecProgress { consumed: 0, produced: 0, finished: false })
+            }
+            fn is_finished(&self) -> bool {
+                false
+            }
+            fn reset(&mut self) {
+                self.calls = 0;
+            }
+        }
+
+        {
+            let mut cr = CodecReader::<_, _, 64>::new(Cursor::new(b"xx".as_slice()), FailOnSecondCall { calls: 0, err: Some(CodecError::InvalidData) });
+            let (mut a, mut b) = ([0u8; 4], [0u8; 4]);
+            let n = cr.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).unwrap();
+            assert_eq!((n, &a), (4, b"ABCD"));
+            assert_io_err(&cr.read(&mut b).unwrap_err(), ErrorKind::InvalidData, &CodecError::InvalidData);
+            assert_io_err(&cr.read_vectored(&mut [IoSliceMut::new(&mut b)]).unwrap_err(), ErrorKind::InvalidData, &CodecError::InvalidData);
+        }
+
+        // 2. Later-slice EOF error (UnexpectedEof) preserves decoded bytes and latches UnexpectedEof for next read.
+        {
+            let mut cr = CodecReader::<_, _, 64>::new(Cursor::new(b"xx".as_slice()), FailOnSecondCall { calls: 0, err: None });
+            let (mut a, mut b) = ([0u8; 4], [0u8; 4]);
+            let n = cr.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).unwrap();
+            assert_eq!((n, &a), (4, b"ABCD"));
+            assert_io_err(&cr.read(&mut b).unwrap_err(), ErrorKind::UnexpectedEof, &CodecError::UnexpectedEof);
+            assert_io_err(&cr.read_vectored(&mut [IoSliceMut::new(&mut b)]).unwrap_err(), ErrorKind::UnexpectedEof, &CodecError::UnexpectedEof);
+        }
+
+        // 3. Later-slice underlying io::Error preserves decoded bytes and defers the exact io::Error to the next read.
+        struct OneChunkThenIoErr {
+            reads: Rc<Cell<usize>>,
+        }
+        impl Read for OneChunkThenIoErr {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n_call = self.reads.get() + 1;
+                self.reads.set(n_call);
+                match n_call {
+                    1 => {
+                        let data = b"xy";
+                        let n = buf.len().min(data.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    2 => Err(io::Error::new(ErrorKind::ConnectionReset, "peer reset")),
+                    _ => Ok(0),
+                }
+            }
+        }
+        {
+            let reads = Rc::new(Cell::new(0));
+            let mut cr = CodecReader::<_, _, 64>::new(OneChunkThenIoErr { reads: Rc::clone(&reads) }, FailOnSecondCall { calls: 0, err: None });
+            let (mut a, mut b) = ([0u8; 4], [0u8; 4]);
+            let n = cr.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).unwrap();
+            assert_eq!((n, &a, reads.get()), (4, b"ABCD", 2));
+            let err = cr.read(&mut b).unwrap_err();
+            assert_eq!((err.kind(), err.to_string().as_str(), reads.get()), (ErrorKind::ConnectionReset, "peer reset", 2));
+        }
+
+        // 4. Real GzipDecoder cases: guard error (DecompressedTooLarge), corrupt CRC (InvalidData), and truncated stream (UnexpectedEof).
+        #[cfg(feature = "deflate")]
+        {
+            let payload = b"vectored partial progress payload!";
+            let gz = codec_all(GzipEncoder::new(), payload).unwrap();
+
+            // 4a. BoundedDecoder limit exceeded on second slice.
+            let cfg = DecompressionGuardConfig::new().with_max_output_bytes(8).with_max_expansion_ratio(0);
+            let mut cr_lim = CodecReader::<_, _, 64>::new(Cursor::new(gz.as_slice()), BoundedDecoder::new(GzipDecoder::new(), cfg));
+            let (mut a, mut b) = ([0u8; 8], [0u8; 16]);
+            let n = cr_lim.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).unwrap();
+            assert_eq!((n, &a[..]), (8, &payload[..8]));
+            assert_io_err(&cr_lim.read(&mut b).unwrap_err(), ErrorKind::InvalidData, &CodecError::DecompressedTooLarge);
+
+            // 4b. Corrupt gzip CRC detected on second slice after first slice decoded plaintext.
+            let mut gz_bad_crc = gz.clone();
+            let crc_idx = gz_bad_crc.len() - 8;
+            gz_bad_crc[crc_idx] ^= 0xFF;
+            let mut cr_crc = CodecReader::<_, _, 64>::new(Cursor::new(gz_bad_crc.as_slice()), GzipDecoder::new());
+            let (mut a, mut b) = ([0u8; 16], [0u8; 64]);
+            let n = cr_crc.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).unwrap();
+            assert!(n >= 16 && a[..] == payload[..16]);
+            let mut rest = Vec::new();
+            let err = cr_crc.read_to_end(&mut rest).unwrap_err();
+            assert_io_err(&err, ErrorKind::InvalidData, &CodecError::ChecksumMismatch);
+
+            // 4c. Truncated gzip stream hits UnexpectedEof on second slice after first slice decoded plaintext.
+            let gz_trunc = &gz[..gz.len() - 4];
+            let mut cr_eof = CodecReader::<_, _, 64>::new(Cursor::new(gz_trunc), GzipDecoder::new());
+            let (mut a, mut b) = ([0u8; 16], [0u8; 64]);
+            let n = cr_eof.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).unwrap();
+            assert!(n >= 16 && a[..] == payload[..16]);
+            let mut rest = Vec::new();
+            let err = cr_eof.read_to_end(&mut rest).unwrap_err();
+            assert_io_err(&err, ErrorKind::UnexpectedEof, &CodecError::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn codec_reader_read_vectored_empty_buffers_skip_trailing_eof_probe() {
+        use std::cell::Cell;
+        use std::io::{self, IoSliceMut};
+        use std::rc::Rc;
+
+        use marbhttp_body::codec::{CodecProgress, StreamCodec};
+
+        struct CountingTrailingReader {
+            data: &'static [u8],
+            pos: usize,
+            reads: Rc<Cell<usize>>,
+        }
+        impl Read for CountingTrailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads.set(self.reads.get() + 1);
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = buf.len().min(self.data.len() - self.pos);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+        struct SingleByteDoneCodec {
+            done: bool,
+        }
+        impl StreamCodec for SingleByteDoneCodec {
+            fn process(&mut self, input: &[u8], output: &mut [u8], _is_eof: bool) -> Result<CodecProgress, CodecError> {
+                if self.done {
+                    return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
+                }
+                if input.is_empty() || output.is_empty() {
+                    return Ok(CodecProgress { consumed: 0, produced: 0, finished: false });
+                }
+                output[0] = input[0];
+                self.done = true;
+                Ok(CodecProgress { consumed: 1, produced: 1, finished: true })
+            }
+            fn is_finished(&self) -> bool {
+                self.done
+            }
+            fn reset(&mut self) {
+                self.done = false;
+            }
+        }
+
+        // 1. Finished stream with trailing byte buffered: empty read_vectored must not probe or latch trailing error.
+        let reads = Rc::new(Cell::new(0));
+        let mut cr = CodecReader::<_, _, 64>::new(CountingTrailingReader { data: b"A!", pos: 0, reads: Rc::clone(&reads) }, SingleByteDoneCodec { done: false });
+        let mut one = [0u8; 1];
+        assert_eq!(cr.read(&mut one).unwrap(), 1);
+        assert_eq!((&one, reads.get()), (b"A", 1));
+
+        assert_eq!(cr.read_vectored(&mut []).unwrap(), 0);
+        assert_eq!(cr.read_vectored(&mut [IoSliceMut::new(&mut []), IoSliceMut::new(&mut [])]).unwrap(), 0);
+        assert_eq!(cr.read(&mut []).unwrap(), 0);
+        assert_eq!(reads.get(), 1);
+
+        // Non-empty vectored read probes trailing EOF and latches InvalidData.
+        assert_io_err(&cr.read_vectored(&mut [IoSliceMut::new(&mut one)]).unwrap_err(), ErrorKind::InvalidData, &CodecError::InvalidData);
+        // Once latched, empty vectored reads match read(&mut []) by returning the latched error.
+        assert_io_err(&cr.read_vectored(&mut []).unwrap_err(), ErrorKind::InvalidData, &CodecError::InvalidData);
+        assert_io_err(&cr.read_vectored(&mut [IoSliceMut::new(&mut [])]).unwrap_err(), ErrorKind::InvalidData, &CodecError::InvalidData);
+        assert_io_err(&cr.read(&mut []).unwrap_err(), ErrorKind::InvalidData, &CodecError::InvalidData);
+
+        // 2. Finished stream with clean underlying reader not yet at EOF: empty read_vectored must not issue a probe read.
+        let clean_reads = Rc::new(Cell::new(0));
+        let mut cr_clean = CodecReader::<_, _, 64>::new(CountingTrailingReader { data: b"Z", pos: 0, reads: Rc::clone(&clean_reads) }, SingleByteDoneCodec { done: false });
+        assert_eq!(cr_clean.read(&mut one).unwrap(), 1);
+        assert_eq!((&one, clean_reads.get()), (b"Z", 1));
+        assert_eq!(cr_clean.read_vectored(&mut []).unwrap(), 0);
+        assert_eq!(cr_clean.read_vectored(&mut [IoSliceMut::new(&mut []), IoSliceMut::new(&mut [])]).unwrap(), 0);
+        assert_eq!(clean_reads.get(), 1);
+        assert_eq!(cr_clean.read_vectored(&mut [IoSliceMut::new(&mut one)]).unwrap(), 0);
+        assert_eq!(clean_reads.get(), 2);
+    }
 }
 
 #[cfg(feature = "deflate")]

@@ -473,6 +473,7 @@ STRICT_PROVENANCE="$STRICT_PROVENANCE" STATIC_JSON="$STATIC_JSON" EMIT_JSON="$EM
 import json
 import os
 import re
+import subprocess
 import sys
 
 forbidden_attr_re = re.compile(r'#!?\[(allow\(|ignore(\]| |=|\()|rustfmt::skip\])')
@@ -1550,6 +1551,9 @@ if os.path.isdir(rattle_root):
                     )
 
 rattle_antt_specs = 0
+rattle_unique_kernels = 0
+rattle_mut_slice_kernels = 0
+rattle_dedup_exec_loc = 0
 if os.path.isdir(rattle_root):
     antt_spec_re = re.compile(r'^\s*abbrev\s+pub\s+')
     for entry in sorted(os.listdir(rattle_root)):
@@ -1557,18 +1561,56 @@ if os.path.isdir(rattle_root):
         if os.path.isfile(specs_file):
             with open(specs_file, "r", encoding="utf-8") as sfh:
                 rattle_antt_specs += sum(1 for ln in sfh if antt_spec_re.match(ln))
-    if rattle_antt_specs < 2400:
+    if rattle_antt_specs < 1940:
         errors.append(
-            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < Wave 124-G13 baseline 2400"
+            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < PR #1049 post-pruning baseline 1940"
         )
-    if rattle_total_kernels < 2200:
+    if rattle_total_kernels < 2000:
         errors.append(
-            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < Wave 124-G13 baseline 2200"
+            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < PR #1049 post-pruning baseline 2000"
         )
-    if citations_checked < 3700:
+    if citations_checked < 2950:
         errors.append(
-            f"rattle-citations-regression: citations_checked={citations_checked} < Wave 124-G13 baseline 3700"
+            f"rattle-citations-regression: citations_checked={citations_checked} < PR #1049 post-pruning baseline 2950"
         )
+    stage2_script = os.path.join(rattle_root, "verify_stage2.py")
+    if os.path.isfile(stage2_script):
+        stage2_proc = subprocess.run(
+            [sys.executable, "-B", stage2_script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if stage2_proc.returncode != 0:
+            err_tail = (stage2_proc.stderr or stage2_proc.stdout).strip().splitlines()
+            err_msg = err_tail[-1] if err_tail else f"exit code {stage2_proc.returncode}"
+            errors.append(
+                f"rattle-stage2-verify-failed: verify_stage2.py exited {stage2_proc.returncode}: {err_msg}"
+            )
+        stage2_metrics_re = re.compile(
+            r"Stage 2 metrics:.*?\bunique=(\d+)\b.*?\bmut_slice=(\d+)\b.*?\bdedup_exec=(\d+)/(\d+)\b"
+        )
+        stage2_match = stage2_metrics_re.search(stage2_proc.stdout)
+        if not stage2_match:
+            errors.append(
+                "rattle-stage2-metrics-parse-error: unable to parse unique/mut_slice/dedup_exec from verify_stage2.py"
+            )
+        else:
+            rattle_unique_kernels = int(stage2_match.group(1))
+            rattle_mut_slice_kernels = int(stage2_match.group(2))
+            rattle_dedup_exec_loc = int(stage2_match.group(3))
+            if rattle_unique_kernels < 1700:
+                errors.append(
+                    f"rattle-unique-kernels-regression: unique_kernels={rattle_unique_kernels} < PR #1049 baseline 1700"
+                )
+            if rattle_mut_slice_kernels < 50:
+                errors.append(
+                    f"rattle-mut-slice-regression: mut_slice={rattle_mut_slice_kernels} < PR #1049 baseline 50"
+                )
+            if rattle_dedup_exec_loc < 50000:
+                errors.append(
+                    f"rattle-dedup-exec-regression: dedup_exec={rattle_dedup_exec_loc} < PR #1049 baseline 50000"
+                )
 
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
@@ -1581,6 +1623,9 @@ static_payload = {
         "rattle_crates_checked": rattle_crates_checked,
         "rattle_antt_specs": rattle_antt_specs,
         "rattle_total_kernels": rattle_total_kernels,
+        "rattle_unique_kernels": rattle_unique_kernels,
+        "rattle_mut_slice_kernels": rattle_mut_slice_kernels,
+        "rattle_dedup_exec_loc": rattle_dedup_exec_loc,
         "rattle_slice_and_loop_kernels": rattle_total_slice_loop,
         "rattle_domain_fn_loc": rattle_total_fn_loc,
         "rattle_domain_rust_loc": rattle_total_rust_loc,

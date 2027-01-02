@@ -5898,11 +5898,12 @@ mod std_io {
         codec: C,
         trailing_checked: bool,
         latched_err: Option<CodecError>,
+        pending_io_err: Option<io::Error>,
     }
     impl<R, C, const BUF: usize> CodecReader<R, C, BUF> {
         /// Wraps `reader` and `codec` into a streaming [`std::io::Read`] adapter (lazily allocates its read buffer on first read).
         pub const fn new(reader: R, codec: C) -> Self {
-            Self { io: crate::io::BufferedReaderCore::new(reader), codec, trailing_checked: false, latched_err: None }
+            Self { io: crate::io::BufferedReaderCore::new(reader), codec, trailing_checked: false, latched_err: None, pending_io_err: None }
         }
         impl_codec_accessors!();
         /// Consumes this reader and returns the underlying `R`.
@@ -5986,6 +5987,9 @@ mod std_io {
         }
         fn prepare_read(&mut self) -> io::Result<bool> {
             self.check_latched()?;
+            if let Some(err) = self.pending_io_err.take() {
+                return Err(err);
+            }
             if self.codec.is_finished() {
                 self.check_trailing_eof()?;
                 return Ok(true);
@@ -6009,6 +6013,10 @@ mod std_io {
             Ok(produced)
         }
         fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
+            if bufs.iter().all(|b| b.is_empty()) {
+                self.check_latched()?;
+                return Ok(0);
+            }
             if self.prepare_read()? {
                 return Ok(0);
             }
@@ -6021,7 +6029,18 @@ mod std_io {
                 if total > 0 && self.io.is_empty() {
                     break;
                 }
-                let (produced, finished) = self.step_read(dst)?;
+                let (produced, finished) = match self.step_read(dst) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        if total > 0 {
+                            if self.latched_err.is_none() {
+                                self.pending_io_err = Some(e);
+                            }
+                            return Ok(total);
+                        }
+                        return Err(e);
+                    }
+                };
                 total += produced;
                 if finished {
                     if total == 0 {
