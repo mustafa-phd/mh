@@ -391,12 +391,7 @@ pub(crate) fn find_blank_line(head: &[u8], hs: usize) -> Option<usize> {
 #[inline(never)]
 pub(crate) unsafe fn parse_lazy_req_line_slow(head: &[u8]) -> Result<(Span, Span, u8, usize), Error> {
     // SAFETY: Caller verified AVX2+BMI1+BMI2 and `head.len() >= 36`.
-    unsafe {
-        match parse_request_line_avx2_body!('rline, false, head) {
-            Ok((m, p, v, h, _, _)) => Ok((m, p, v, h)),
-            Err(e) => Err(e),
-        }
-    }
+    unsafe { parse_request_line_avx2_body!('rline, false, head) }.map(|(m, p, v, h, _, _)| (m, p, v, h))
 }
 cfg_not_static_avx512! {
     /// # Safety
@@ -832,24 +827,13 @@ pub(crate) fn get_header_swar(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> 
 #[inline(always)]
 pub(crate) fn first_line_match_fast(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<(Span, usize)> {
     let nlen = name.len();
-    if he > buf.len() || hs + nlen >= he {
+    let line = buf.get(hs..he)?;
+    if line.get(nlen) != Some(&b':') {
         return None;
     }
-    let ptr = buf.as_ptr();
-    // SAFETY: `hs + nlen < he <= buf.len()`.
-    unsafe {
-        if *ptr.add(hs + nlen) != b':' {
-            return None;
-        }
-        let matched = if nlen == 4 && name.iter().all(u8::is_ascii_alphabetic) {
-            let a = core::ptr::read_unaligned(ptr.add(hs) as *const u32);
-            let b = core::ptr::read_unaligned(name.as_ptr() as *const u32);
-            ((a ^ b) & !0x2020_2020) == 0
-        } else {
-            name_eq_ci_unchecked(core::slice::from_raw_parts(ptr.add(hs), nlen), name) && !has_header_name_delim(name)
-        };
-        matched.then(|| extract_value_span(buf, hs + nlen + 1, he))
-    }
+    let matched =
+        if nlen == 4 && name.iter().all(u8::is_ascii_alphabetic) { ((read_le_u32(line, 0) ^ read_le_u32(name, 0)) & !0x2020_2020) == 0 } else { name_eq_ci_unchecked(&line[..nlen], name) && !has_header_name_delim(name) };
+    matched.then(|| extract_value_span(buf, hs + nlen + 1, he))
 }
 #[inline]
 pub(crate) fn dispatch_get_header_tier(buf: &[u8], pos: usize, end: usize, name: &[u8], pre: (u8, u8, u8, u8)) -> Option<(Span, usize)> {

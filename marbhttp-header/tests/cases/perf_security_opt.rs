@@ -128,9 +128,10 @@ fn incremental_resume_commits_progress_without_byte0_restart() {
     let (mut sr_head, mut sr_hdrs, mut sr_cur, sr_split) = (ResponseHead::default(), [Header::default(); 16], ParseCursor::default(), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n".len());
     assert!(matches!(span::parse_response_secure_resume_with_headers(&long_resp[..sr_split], &mut sr_head, &mut sr_hdrs, &mut sr_cur, &cfg).unwrap(), SecureResponseStatus::Partial));
     assert!(sr_cur.offset() >= sr_split && sr_cur.header_count() == 1);
-    assert!(
-        matches!(span::parse_response_secure_resume_with_headers(long_resp, &mut sr_head, &mut sr_hdrs, &mut sr_cur, &cfg).unwrap(), SecureResponseStatus::Complete(o) if o.consumed == long_resp.len() && sr_head.count == 4)
-    );
+    assert!(matches!(
+        span::parse_response_secure_resume_with_headers(long_resp, &mut sr_head, &mut sr_hdrs, &mut sr_cur, &cfg).unwrap(),
+        SecureResponseStatus::Complete(o) if o.consumed == long_resp.len() && sr_head.count == 4
+    ));
 }
 
 #[test]
@@ -139,7 +140,12 @@ fn lazy_index_headers_single_pass_parity_and_errors() {
         b"GET / HTTP/1.1\r\n\r\n".as_slice(),
         b"GET / HTTP/1.1\r\nHost: a.co\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n",
-        b"POST /submit HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Length: 42\r\nAccept: text/html\r\nAccept: application/json\r\nUser-Agent: marbhttp-test/1.0\r\nX-Custom-1: foo\r\nX-Custom-2: bar\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n",
+        concat!(
+            "POST /submit HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Length: 42\r\n",
+            "Accept: text/html\r\nAccept: application/json\r\nUser-Agent: marbhttp-test/1.0\r\n",
+            "X-Custom-1: foo\r\nX-Custom-2: bar\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n"
+        )
+        .as_bytes(),
     ] {
         let (lazy_head, consumed) = parse_head(raw).unwrap();
         let mut span_req = Request::default();

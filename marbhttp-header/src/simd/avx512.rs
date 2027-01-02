@@ -106,7 +106,7 @@ pub(crate) mod avx512_only {
                 while chunk_base < total {
                     let rem = total - chunk_base;
                     let k = avx512_ctl_tail_mask(rem);
-                    let v = if rem >= 64 { _mm512_loadu_si512(ptr.add(chunk_base).cast()) } else { _mm512_maskz_loadu_epi8(k, ptr.add(chunk_base).cast()) };
+                    let v = load_512_masked(ptr.add(chunk_base), rem, k);
                     let mut vm = _mm512_mask_cmpgt_epi8_mask(k, v33, _mm512_add_epi8(v, v1)) & !skip_bit0;
                     let non_alnum = alnum_dash_mask_512_tbl!(v, lo_tbl, hi_tbl, m0f, zero) | !k;
                     ctl_emit_loop!('main, true, ptr, total, chunk_base, vm, crlf, line_start, hstart, hcur, hend, sec_mask, STOP_ON_EMPTY, |at| {
@@ -158,7 +158,7 @@ pub(crate) mod avx512_only {
                     |_hw| {
                         let rem_h = (total - hs).min(64);
                         let kh = avx512_ctl_tail_mask(rem_h);
-                        let v0 = if rem_h >= 64 { _mm512_loadu_si512(ptr.add(hs).cast()) } else { _mm512_maskz_loadu_epi8(kh, ptr.add(hs).cast()) };
+                        let v0 = load_512_masked(ptr.add(hs), rem_h, kh);
                         (_mm512_mask_cmpgt_epi8_mask(kh, _mm512_set1_epi8(33), _mm512_add_epi8(v0, _mm512_set1_epi8(1))).trailing_zeros() as usize, (v0, kh))
                     },
                     |st, host_len| {
@@ -187,11 +187,7 @@ pub(crate) mod avx512_only {
             while off < tot {
                 let rem = tot - off;
                 let k = avx512_ctl_tail_mask(rem);
-                let (prev, curr) = if rem >= 64 {
-                    (_mm512_loadu_si512(ptr.add(off - 1).cast()), _mm512_loadu_si512(ptr.add(off).cast()))
-                } else {
-                    (_mm512_maskz_loadu_epi8(k, ptr.add(off - 1).cast()), _mm512_maskz_loadu_epi8(k, ptr.add(off).cast()))
-                };
+                let (prev, curr) = (load_512_masked(ptr.add(off - 1), rem, k), load_512_masked(ptr.add(off), rem, k));
                 let mut hit = _mm512_mask_cmpeq_epi8_mask(k, prev, lf) & (_mm512_cmpeq_epi8_mask(curr, cr) | _mm512_cmpeq_epi8_mask(curr, lf));
                 while hit != 0 {
                     let p = off + hit.trailing_zeros() as usize;

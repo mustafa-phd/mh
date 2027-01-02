@@ -232,19 +232,24 @@ pub(crate) unsafe fn parse_byte_ranges_loop<const MAX_CHUNK: usize>(
 }
 cfg_not_static_avx512! {
     def_avx2_fn!(noinline_x64 fn parse_byte_ranges_avx2(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> {
-        // SAFETY: caller verified AVX2+BMI1+BMI2; macro enforces `len >= 16` and bounds on all loads/writes.
-        unsafe { parse_byte_ranges_x86_body!(loop true, input, out) }
+        // SAFETY: caller verified AVX2+BMI1+BMI2; `parse_byte_ranges_loop` enforces `len >= 16` and `1 <= rem <= 63`.
+        unsafe { parse_byte_ranges_x86_body!(63, load_range_masks_avx2, input, out) }
     });
     def_avx2_fn!(x64 fn parse_byte_ranges_avx2_single(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> {
-        // SAFETY: caller verified AVX2+BMI1+BMI2; macro enforces `16 <= len <= 38` and bounds on all loads/writes.
-        unsafe { parse_byte_ranges_x86_body!(single true, input, out) }
+        let len = input.len();
+        if !(16..=38).contains(&len) {
+            return Err((6, 0));
+        }
+        let (rem, bptr) = (len - 6, input.as_ptr());
+        // SAFETY: caller verified AVX2+BMI1+BMI2 and `16 <= len <= 38`, so `10 <= rem <= 32` and all loads/writes stay in bounds.
+        unsafe { validate_and_decode_range_chunk(bptr, 6, rem, true, load_range_masks_avx2(bptr, 6, rem), out, 0).map(|(_, count)| count) }
     });
 }
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
 #[inline(never)]
 pub fn parse_byte_ranges_sse2(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> {
-    // SAFETY: SSE2 is baseline on x86_64; length/bounds checks in macro body keep all loads in bounds.
-    unsafe { parse_byte_ranges_x86_body!(loop false, input, out) }
+    // SAFETY: SSE2 is baseline on x86_64; `parse_byte_ranges_loop` enforces `len >= 16` and `1 <= rem <= 32`.
+    unsafe { parse_byte_ranges_x86_body!(32, load_range_masks_sse2, input, out) }
 }
 macro_rules! def_avx512_uri_fn {
     (@emit $(#[$a:meta])* ; $($f:literal),+ ; $($item:tt)*) => {
@@ -258,11 +263,15 @@ macro_rules! def_avx512_uri_fn {
     (full $(#[$a:meta])* ; $($item:tt)*) => { def_avx512_uri_fn!(@emit $(#[$a])* ; "avx512f", "avx512bw", "avx512vl", "avx2", "bmi1", "bmi2" ; $($item)*); };
     (base $(#[$a:meta])* ; $($item:tt)*) => { def_avx512_uri_fn!(@emit $(#[$a])* ; "avx512f", "avx512bw", "avx512vl" ; $($item)*); };
 }
+def_avx512_uri_fn!(base #[inline] ; pub(crate) unsafe fn load_512_masked(ptr: *const u8, rem: usize, k: u64) -> __m512i {
+    // SAFETY: Caller verified AVX-512F/BW/VL and `ptr` is valid for `rem.min(64)` bytes covered by `k`.
+    unsafe { if rem >= 64 { _mm512_loadu_si512(ptr.cast()) } else { _mm512_maskz_loadu_epi8(k, ptr.cast()) } }
+});
 def_avx512_uri_fn!(full #[inline] ; pub(crate) unsafe fn load_range_masks_avx512(bptr: *const u8, base: usize, rem: usize) -> (u64, u64, u64, u64) {
     // SAFETY: Caller verified AVX-512F/BW/VL and `1 <= rem <= 64`, `base + rem <= input.len()`.
     unsafe {
         let k = avx512_ctl_tail_mask(rem);
-        let v = if rem >= 64 { _mm512_loadu_si512(bptr.add(base).cast()) } else { _mm512_maskz_loadu_epi8(k, bptr.add(base).cast()) };
+        let v = load_512_masked(bptr.add(base), rem, k);
         let (md, mc) = (_mm512_mask_cmpeq_epi8_mask(k, v, _mm512_set1_epi8(b'-' as i8)), _mm512_mask_cmpeq_epi8_mask(k, v, _mm512_set1_epi8(b',' as i8)));
         let mo = _mm512_mask_cmpeq_epi8_mask(k, v, _mm512_set1_epi8(b' ' as i8)) | _mm512_mask_cmpeq_epi8_mask(k, v, _mm512_set1_epi8(b'\t' as i8));
         let mg = _mm512_mask_cmple_epu8_mask(k, _mm512_sub_epi8(v, _mm512_set1_epi8(b'0' as i8)), _mm512_set1_epi8(9));
@@ -302,8 +311,8 @@ def_neon_fn!(never pub(crate) unsafe fn parse_byte_ranges_neon(input: &[u8], out
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub(crate) fn parse_byte_ranges_fast_neon(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> {
-    // SAFETY: NEON verified by `allow_neon_fast()` and `input.len() >= 16`.
     if allow_neon_fast() && input.len() >= 16 {
+        // SAFETY: NEON verified by `allow_neon_fast()` and `input.len() >= 16`.
         unsafe { parse_byte_ranges_neon(input, out) }
     } else {
         Err((6, 0))
@@ -383,8 +392,8 @@ pub fn path_scan_inner<const FUSED: bool>(buf: &[u8], pos: usize, path_ok: &mut 
     #[cfg(target_arch = "x86_64")]
     if allow_sse2_fast() && buf.len().saturating_sub(pos) >= 16 {
         // SAFETY: SSE2 is baseline on x86_64; `path_scan_chunks!` guards `p + 16 <= buf.len()`.
-        let (v_off, v_lim) = unsafe { (_mm_set1_epi8(0x5f), _mm_set1_epi8(-35i8)) };
         match unsafe {
+            let (v_off, v_lim) = (_mm_set1_epi8(0x5f), _mm_set1_epi8(-35i8));
             path_scan_chunks!(
                 16,
                 FUSED,
@@ -424,7 +433,7 @@ def_avx512_uri_fn!(base #[inline] ; pub(crate) unsafe fn scan_reason_fast_avx512
     // SAFETY: caller verified AVX-512F/BW/VL; masked load keeps `< 64` tail loads strictly in bounds.
     let mask = unsafe {
         let k = avx512_ctl_tail_mask(rem.min(64));
-        let v = if rem >= 64 { _mm512_loadu_si512(buf.as_ptr().add(rs).cast()) } else { _mm512_maskz_loadu_epi8(k, buf.as_ptr().add(rs).cast()) };
+        let v = load_512_masked(buf.as_ptr().add(rs), rem, k);
         _mm512_mask_cmplt_epi8_mask(k, _mm512_add_epi8(v, _mm512_set1_epi8(1)), _mm512_set1_epi8(33))
     };
     finish_reason_mask(buf, rs, mask)
@@ -447,10 +456,7 @@ def_neon_fn!(inline pub(crate) unsafe fn scan_reason_fast_neon(buf: &[u8], rs: u
         let d = vld1q_u8(buf.as_ptr().add(rs));
         neon_nibble_mask(vorrq_u8(vcltq_u8(d, vdupq_n_u8(32)), vcgeq_u8(d, vdupq_n_u8(127))))
     };
-    if nm == 0 {
-        return None;
-    }
-    finish_reason_mask(buf, rs, 1u64 << (nm.trailing_zeros() >> 2))
+    finish_reason_mask(buf, rs, if nm == 0 { 0 } else { 1u64 << (nm.trailing_zeros() >> 2) })
 });
 #[inline(always)]
 pub(crate) fn scan_reason_fast_baseline(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
@@ -468,9 +474,9 @@ pub(crate) fn scan_reason_fast_baseline(buf: &[u8], rs: usize) -> Option<(Span, 
 /// CPU must support AVX2+BMI1+BMI2 and all buffer offsets must stay in bounds.
 #[inline(always)]
 pub(crate) unsafe fn scan_reason_fast_tier<const ASSUME_AVX2: bool>(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
-    // SAFETY: caller guarantees AVX2+BMI1+BMI2 when `ASSUME_AVX2` is true and `rs + 32 <= buf.len()`.
     #[cfg(target_arch = "x86_64")]
     if ASSUME_AVX2 && rs + 32 <= buf.len() {
+        // SAFETY: caller guarantees AVX2+BMI1+BMI2 when `ASSUME_AVX2` is true and `rs + 32 <= buf.len()`.
         return unsafe { scan_reason_fast_avx2(buf, rs) };
     }
     scan_reason_fast_baseline(buf, rs)
@@ -479,10 +485,7 @@ pub(crate) unsafe fn scan_reason_fast_tier<const ASSUME_AVX2: bool>(buf: &[u8], 
 pub(crate) fn scan_reason_fast(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     #[cfg(target_arch = "x86_64")]
     if rs < buf.len() {
-        dispatch_avx512!(return scan_reason_fast_avx512(buf, rs));
-        if rs + 32 <= buf.len() {
-            dispatch_avx2!(return scan_reason_fast_avx2(buf, rs));
-        }
+        return try_x86_64_simd!(scan_reason_fast_avx512(buf, rs), if rs + 32 <= buf.len() { scan_reason_fast_avx2(buf, rs) } else { scan_reason_fast_baseline(buf, rs) }, scan_reason_fast_baseline(buf, rs));
     }
     scan_reason_fast_baseline(buf, rs)
 }
@@ -512,7 +515,7 @@ def_avx512_uri_fn!(full #[inline] ; pub unsafe fn path_scan_avx512_64<const FUSE
         while pos < total {
             let rem = total - pos;
             let k = avx512_ctl_tail_mask(rem.min(64));
-            let d = if rem >= 64 { _mm512_loadu_si512(ptr.add(pos).cast()) } else { _mm512_maskz_loadu_epi8(k, ptr.add(pos).cast()) };
+            let d = load_512_masked(ptr.add(pos), rem, k);
             let stop = _mm512_mask_cmplt_epu8_mask(k, d, v33) | _mm512_mask_cmpge_epu8_mask(k, d, v127);
             if stop != 0 {
                 let j = stop.trailing_zeros() as usize;
@@ -685,10 +688,12 @@ pub(crate) fn host_valid_fast(buf: &[u8], hs: Span) -> bool {
     ) {
         return true;
     }
-    // SAFETY: NEON verified by `allow_neon_fast()`.
     #[cfg(target_arch = "aarch64")]
-    if allow_neon_fast() && unsafe { host_valid_fast_neon(buf, hs) } {
-        return true;
+    if allow_neon_fast() {
+        // SAFETY: NEON verified by `allow_neon_fast()`.
+        if unsafe { host_valid_fast_neon(buf, hs) } {
+            return true;
+        }
     }
     host_valid_cold(buf, hs)
 }
@@ -696,8 +701,10 @@ cfg_not_static_avx512! {
     #[cfg(target_arch = "x86_64")]
     #[inline]
     pub(crate) fn host_valid_fast_sse2(buf: &[u8], hs: Span) -> bool {
-        // SAFETY: SSE2 is baseline on x86_64; `host_valid_checked!` + `host_masks_16!` guarantee `at + 16 <= buf.len()`.
-        host_valid_checked!(buf, hs, 16, |off, len| host_masks_16!(off, len, |at| unsafe { host_char_masks_128(load16_ptr(buf.as_ptr(), at)) }))
+        host_valid_checked!(buf, hs, 16, |off, len| host_masks_16!(off, len, |at| {
+            // SAFETY: SSE2 is baseline on x86_64; `host_valid_checked!` + `host_masks_16!` guarantee `at + 16 <= buf.len()`.
+            unsafe { host_char_masks_128(load16_ptr(buf.as_ptr(), at)) }
+        }))
     }
 }
 
@@ -899,9 +906,8 @@ cfg_not_static_avx512! {
         unsafe {
             let (hex_lo_t, vrb, vcol) = (_mm256_broadcastsi128_si256(_mm_load_si128(HEX_COL_LO_T.as_ptr().cast())), _mm256_set1_epi8(b']' as i8), _mm256_set1_epi8(b':' as i8));
             let (d0, sh0, tail32) = if rem >= 32 { (_mm256_loadu_si256(ptr.add(start).cast()), 0usize, None) } else { let d = _mm256_loadu_si256(ptr.add(len - 32).cast()); (d, 32 - rem, Some(d)) };
-            let rb0 = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(d0, vrb)) as u32) >> sh0;
-            let bad0 = (_mm256_movemask_epi8(nibble_lut_bad_256(hex_lo_t, hi_t, m0f, z, d0)) as u32) >> sh0;
-            let col0 = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(d0, vcol)) as u32) >> sh0;
+            let m0 = |v| (_mm256_movemask_epi8(v) as u32) >> sh0;
+            let (rb0, bad0, col0) = (m0(_mm256_cmpeq_epi8(d0, vrb)), m0(nibble_lut_bad_256(hex_lo_t, hi_t, m0f, z, d0)), m0(_mm256_cmpeq_epi8(d0, vcol)));
             if rb0 != 0 {
                 return finish_abs_ipv6_u64(u64::from(rb0), u64::from(bad0), u64::from(col0)).map(|h| (h, tail32));
             }
@@ -910,10 +916,11 @@ cfg_not_static_avx512! {
             }
             let rem1 = rem - 32;
             let (d1, sh1) = if rem1 >= 16 { (_mm_loadu_si128(ptr.add(start + 32).cast()), 0usize) } else { (_mm_loadu_si128(ptr.add(len - 16).cast()), 16 - rem1) };
+            let m1 = |v| (_mm_movemask_epi8(v) as u32) >> sh1;
             let (rb1, bad1, col1) = (
-                (_mm_movemask_epi8(_mm_cmpeq_epi8(d1, _mm256_castsi256_si128(vrb))) as u32) >> sh1,
-                (_mm_movemask_epi8(nibble_lut_bad_128(_mm256_castsi256_si128(hex_lo_t), _mm256_castsi256_si128(hi_t), _mm256_castsi256_si128(m0f), _mm256_castsi256_si128(z), d1)) as u32) >> sh1,
-                (_mm_movemask_epi8(_mm_cmpeq_epi8(d1, _mm256_castsi256_si128(vcol))) as u32) >> sh1,
+                m1(_mm_cmpeq_epi8(d1, _mm256_castsi256_si128(vrb))),
+                m1(nibble_lut_bad_128(_mm256_castsi256_si128(hex_lo_t), _mm256_castsi256_si128(hi_t), _mm256_castsi256_si128(m0f), _mm256_castsi256_si128(z), d1)),
+                m1(_mm_cmpeq_epi8(d1, _mm256_castsi256_si128(vcol))),
             );
             finish_abs_ipv6_u64(u64::from(rb1) << 32, u64::from(bad1) << 32, u64::from(col0) | (u64::from(col1) << 32)).map(|h| (h, None))
         }
@@ -1012,12 +1019,12 @@ cfg_not_static_avx512! {
         unsafe {
             let scheme_len = parse_http_scheme_len(core::ptr::read_unaligned(ptr.cast::<u64>()).to_le())?;
             let auth_start = scheme_len + 3;
-            let (hi_t, m0f, z) = (_mm256_broadcastsi128_si256(_mm_load_si128(TCHAR_B.as_ptr().cast())), _mm256_set1_epi8(0x0f), _mm256_setzero_si256());
+            let (host_lo_t, hi_t, m0f, z) = nibble_lut_init!(256 HOST_LO_T);
             let (host_len, kind, tail32) = if *ptr.add(auth_start) == b'[' {
                 let (h, t) = scan_abs_ipv6_avx2(ptr, auth_start, len, (hi_t, m0f, z))?;
                 (h, HostKind::Ipv6, t)
             } else {
-                let (host_lo_t, vdot, rem_auth) = (_mm256_broadcastsi128_si256(_mm_load_si128(HOST_LO_T.as_ptr().cast())), _mm256_set1_epi8(b'.' as i8), len - auth_start);
+                let (vdot, rem_auth) = (_mm256_set1_epi8(b'.' as i8), len - auth_start);
                 let (d0, avail0, shift0, t) = if rem_auth >= 32 {
                     (_mm256_loadu_si256(ptr.add(auth_start).cast()), 32usize, 0usize, None)
                 } else {
@@ -1134,10 +1141,10 @@ cfg_not_static_avx512! {
                         return None;
                     }
                     let (d, sh) = if rem >= 16 { (_mm_loadu_si128(ptr.add(start).cast()), 0usize) } else { (_mm_loadu_si128(ptr.add(len - 16).cast()), 16 - rem) };
-                    let rb = (_mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_set1_epi8(b']' as i8))) as u32) >> sh;
-                    let bad = (_mm_movemask_epi8(nibble_lut_bad_128(_mm_loadu_si128(HEX_COL_LO_T.as_ptr().cast()), hi_t, m0f, z, d)) as u32) >> sh;
-                    let col = (_mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_set1_epi8(b':' as i8))) as u32) >> sh;
-                    finish_abs_ipv6_u64(u64::from(rb), u64::from(bad), u64::from(col))?
+                    let m = |v| (_mm_movemask_epi8(v) as u32) >> sh;
+                    let rb = m(_mm_cmpeq_epi8(d, _mm_set1_epi8(b']' as i8)));
+                    let bad = m(nibble_lut_bad_128(_mm_loadu_si128(HEX_COL_LO_T.as_ptr().cast()), hi_t, m0f, z, d));
+                    finish_abs_ipv6_u64(u64::from(rb), u64::from(bad), u64::from(m(_mm_cmpeq_epi8(d, _mm_set1_epi8(b':' as i8)))))?
                 },
                 pq_long: |tail, off| scan_uri_pq_sse42(tail, off)
             )
@@ -1158,7 +1165,7 @@ def_avx512_uri_fn!(base #[inline] ; pub(crate) unsafe fn scan_abs_http_avx512(ps
                 return None;
             }
             let k = avx512_ctl_tail_mask(rem.min(64));
-            let d = if rem >= 64 { _mm512_loadu_si512(ptr.add(start).cast()) } else { _mm512_maskz_loadu_epi8(k, ptr.add(start).cast()) };
+            let d = load_512_masked(ptr.add(start), rem, k);
             let rb = _mm512_mask_cmpeq_epi8_mask(k, d, _mm512_set1_epi8(b']' as i8));
             let bad = nibble_lut_bad_512_mask(_mm512_broadcast_i32x4(_mm_loadu_si128(HEX_COL_LO_T.as_ptr().cast())), hi_t, m0f, z, d);
             let col = _mm512_mask_cmpeq_epi8_mask(k, d, _mm512_set1_epi8(b':' as i8));
@@ -1167,7 +1174,7 @@ def_avx512_uri_fn!(base #[inline] ; pub(crate) unsafe fn scan_abs_http_avx512(ps
             let (vdot, rem_auth) = (_mm512_set1_epi8(b'.' as i8), len - auth_start);
             let avail0 = rem_auth.min(64);
             let k = avx512_ctl_tail_mask(avail0);
-            let d0 = if rem_auth >= 64 { _mm512_loadu_si512(ptr.add(auth_start).cast()) } else { _mm512_maskz_loadu_epi8(k, ptr.add(auth_start).cast()) };
+            let d0 = load_512_masked(ptr.add(auth_start), rem_auth, k);
             let nh0 = nibble_lut_bad_512_mask(host_lo_t, hi_t, m0f, z, d0) & k;
             let dm0 = _mm512_mask_cmpeq_epi8_mask(k, d0, vdot);
             let h = if nh0 != 0 { nh0.trailing_zeros() as usize } else { avail0 };

@@ -168,8 +168,16 @@ macro_rules! def_avx2_fn {
         cfg_tier!(avx2 def_avx2_fn!(@emit #[cfg_attr(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline(always))] fn $name $([$($g)*])? ($($args)*) -> $ret { $($body)* }););
     };
 }
+#[cfg(any(
+    not(target_arch = "x86_64"),
+    feature = "simd-tier-override",
+    not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))
+))]
 macro_rules! dispatch_avx2 {
-    (@u $call:expr) => { unsafe { $call } }; // SAFETY: AVX2+BMI1+BMI2 verified at compile time or via `feature_bits()`.
+    (@u $call:expr) => {{
+        // SAFETY: AVX2+BMI1+BMI2 verified at compile time or via `feature_bits()`.
+        unsafe { $call }
+    }};
     (@rt $call:expr) => { if feature_bits() & FEAT_AVX2 != 0 { dispatch_avx2!(@u $call) } };
     ($call:expr) => {
         simd_cfg_dispatch! {
@@ -180,7 +188,10 @@ macro_rules! dispatch_avx2 {
 }
 #[cfg(target_arch = "x86_64")]
 macro_rules! dispatch_avx512 {
-    (@u $call:expr) => { unsafe { $call } }; // SAFETY: AVX-512F/BW/VL (+ AVX2+BMI1+BMI2) verified at compile time or via `feature_bits()`.
+    (@u $call:expr) => {{
+        // SAFETY: AVX-512F/BW/VL (+ AVX2+BMI1+BMI2) verified at compile time or via `feature_bits()`.
+        unsafe { $call }
+    }};
     (@rt $call:expr) => { if feature_bits() & FEAT_AVX512 != 0 { dispatch_avx512!(@u $call) } };
     ($call:expr) => {
         simd_cfg_dispatch! {
@@ -217,9 +228,10 @@ cfg_not_static_avx512! {
 }
 #[cfg(all(target_arch = "x86_64", any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
 macro_rules! dispatch_sse42 {
-    (@u $call:expr) => {
+    (@u $call:expr) => {{
+        // SAFETY: SSE4.2 (implying SSSE3) verified at compile time or via `feature_bits()`.
         unsafe { $call }
-    }; // SAFETY: SSE4.2 (implying SSSE3) verified at compile time or via `feature_bits()`.
+    }};
     ($call:expr) => {
         dispatch_sse42!($call, ())
     };
@@ -609,8 +621,12 @@ macro_rules! dispatch_batch_simd {
             },
             x86_avx2: $scalar, x86_sse42: dispatch_sse42!(@u $s42),
             x86_none: if feature_bits() & FEAT_SSE42 != 0 { dispatch_sse42!(@u $s42) } else { $scalar },
-            // SAFETY: NEON is baseline on aarch64 and verified by `allow_neon_fast()`.
-            aarch64: if allow_neon_fast() { unsafe { $neon } } else { $scalar },
+            aarch64: if allow_neon_fast() {
+                // SAFETY: NEON is baseline on aarch64 and verified by `allow_neon_fast()`.
+                unsafe { $neon }
+            } else {
+                $scalar
+            },
             other: $scalar,
         }
     };
@@ -700,6 +716,15 @@ pub(crate) fn finish_native_req_ctl_slot<const N: usize, S: BatchSlot<crate::spa
     }
 }
 macro_rules! def_batch_dispatch_pair {
+    (@uninit $fn_name:ident, $u_name:ident, $Msg:ident, $Err:ty, ($($pre:ident : $pty:ty),*), ($($post:ident : $q:ty),*)) => {
+        pub(crate) fn $u_name<'a, const N: usize>(
+            buf: &[u8], out: &'a mut [MaybeUninit<crate::span::$Msg<N>>], $($pre: $pty,)* offsets: Option<&mut [usize]>, $($post: $q),*
+        ) -> Result<(&'a mut [crate::span::$Msg<N>], usize), $Err> {
+            let (cnt, off) = $fn_name(buf, out, $($pre,)* offsets, $($post),*)?;
+            // SAFETY: Every slot in `out[..cnt]` was committed via `BatchSlot::commit_head`, initializing all fields and all `N` header slots.
+            Ok((unsafe { assume_init_slice_mut(&mut out[..cnt]) }, off))
+        }
+    };
     ($fn_name:ident, $u_name:ident, $Msg:ident, $Head:ident, $a512:ident, $a2:ident, $s42:ident, $neon:ident, $scalar_uninit:ident) => {
         pub(crate) fn $fn_name<const N: usize, S: BatchSlot<crate::span::$Msg<N>, Head = $Head>>(buf: &[u8], out: &mut [S], offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
             dispatch_batch_simd!(
@@ -709,11 +734,7 @@ macro_rules! def_batch_dispatch_pair {
                 parse_batch_scalar(buf, out, offsets, |sl, slot| unsafe { parse_slot_with::<N, _, _, _>(slot, |h, hdrs| crate::span::$scalar_uninit(sl, h, hdrs).map(|(n, _)| n), Result::is_ok) })
             )
         }
-        pub(crate) fn $u_name<'a, const N: usize>(buf: &[u8], out: &'a mut [MaybeUninit<crate::span::$Msg<N>>], offsets: Option<&mut [usize]>) -> Result<(&'a mut [crate::span::$Msg<N>], usize), Error> {
-            let (cnt, off) = $fn_name(buf, out, offsets)?;
-            // SAFETY: Every slot in `out[..cnt]` was committed via `BatchSlot::commit_head`, initializing all fields and all `N` header slots.
-            Ok((unsafe { assume_init_slice_mut(&mut out[..cnt]) }, off))
-        }
+        def_batch_dispatch_pair!(@uninit $fn_name, $u_name, $Msg, Error, (), ());
     };
     (sec $fn_name:ident, $u_name:ident, $Msg:ident, $Head:ident, $Out:ident, $st:ident, $a512:ident, $a2:ident, $s42:ident, $neon:ident, $scalar_uninit:ident) => {
         pub(crate) fn $fn_name<const N: usize, S: BatchSlot<crate::span::$Msg<N>, Head = $Head>>(
@@ -731,13 +752,7 @@ macro_rules! def_batch_dispatch_pair {
                 })
             )
         }
-        pub(crate) fn $u_name<'a, const N: usize>(
-            buf: &[u8], out: &'a mut [MaybeUninit<crate::span::$Msg<N>>], outcomes: &mut [Option<crate::span::$Out>], offsets: Option<&mut [usize]>, cfg: &crate::span::SecureConfig,
-        ) -> Result<(&'a mut [crate::span::$Msg<N>], usize), crate::span::SecureError> {
-            let (cnt, off) = $fn_name(buf, out, outcomes, offsets, cfg)?;
-            // SAFETY: Every slot in `out[..cnt]` was committed via `BatchSlot::commit_head`, initializing all fields and all `N` header slots.
-            Ok((unsafe { assume_init_slice_mut(&mut out[..cnt]) }, off))
-        }
+        def_batch_dispatch_pair!(@uninit $fn_name, $u_name, $Msg, crate::span::SecureError, (outcomes: &mut [Option<crate::span::$Out>]), (cfg: &crate::span::SecureConfig));
     };
 }
 def_batch_dispatch_pair!(
@@ -772,7 +787,6 @@ def_batch_dispatch_pair!(
 );
 /// # Safety
 /// Every element in `slice` must be initialized.
-#[cfg(any(target_arch = "x86_64", kani))]
 #[inline(always)]
 pub(crate) unsafe fn assume_init_slice<T>(slice: &[MaybeUninit<T>]) -> &[T] {
     // SAFETY: Caller guarantees all elements of `slice` are initialized; `MaybeUninit<T>` has the same layout as `T`.
@@ -946,9 +960,8 @@ pub(crate) fn dispatch_parse_headers_compat<'b>(buf: &'b [u8], dst: &mut [crate:
     if buf.len() >= 16 {
         let r = headers.as_mut_ptr_range();
         let (hs, he) = (r.start.cast::<crate::Header<'b>>(), r.end.cast::<crate::Header<'b>>());
-        let res = try_x86_64_simd!(Some(parse_headers_avx512_compat(buf, 0, hs, he)), (buf.len() >= 32).then(|| parse_headers_avx2_compat(buf, 0, hs, he)), None);
-        if let Some(r) = res {
-            return r.map_err(|(e, written)| {
+        if let Some(res) = try_x86_64_simd!(Some(parse_headers_avx512_compat(buf, 0, hs, he)), (buf.len() >= 32).then(|| parse_headers_avx2_compat(buf, 0, hs, he)), None) {
+            return res.map_err(|(e, written)| {
                 restore_compat_written(headers, (written as u64) << 16);
                 e
             });

@@ -164,18 +164,10 @@ pub(crate) use impl_typed_header;
 pub(crate) fn skip_ows(b: &[u8], i: usize) -> usize {
     marbhttp_header_secure::_swar::skip_ows(b, i)
 }
-def_err_enum!(
-    #[doc = "Syntax error returned by the compatibility HTTP/1.x parser APIs."]
-    pub enum Error {
-        HeaderName => "invalid header name",
-        HeaderValue => "invalid header value",
-        NewLine => "invalid new line",
-        Status => "invalid response status",
-        Token => "invalid token",
-        TooManyHeaders => "too many headers",
-        Version => "invalid HTTP version",
-    }
-);
+def_err_enum!(#[doc = "Syntax error returned by the compatibility HTTP/1.x parser APIs."] pub enum Error {
+    HeaderName => "invalid header name", HeaderValue => "invalid header value", NewLine => "invalid new line",
+    Status => "invalid response status", Token => "invalid token", TooManyHeaders => "too many headers", Version => "invalid HTTP version",
+});
 macro_rules! def_methods {
     ($($v:ident => ($s:literal, $b:literal)),* $(,)?) => {
         #[doc = "Standard RFC 9110 / RFC 5789 HTTP request method."]
@@ -240,7 +232,7 @@ impl Method {
     /// Returns `true` if the method is idempotent per RFC 9110 §9.2.2 (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`).
     #[inline]
     pub const fn is_idempotent(self) -> bool {
-        matches!(self, Self::Get | Self::Head | Self::Put | Self::Delete | Self::Options | Self::Trace)
+        self.is_safe() || matches!(self, Self::Put | Self::Delete)
     }
 }
 impl fmt::Display for Method {
@@ -404,15 +396,9 @@ impl StatusCode {
     /// Parses a 3-digit ASCII HTTP status code (`100..=599`).
     #[inline]
     pub const fn from_bytes(b: &[u8]) -> Option<Self> {
-        if b.len() != 3 {
-            return None;
-        }
-        let (d0, d1, d2) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0'), b[2].wrapping_sub(b'0'));
-        if d0 <= 9 && d1 <= 9 && d2 <= 9 {
-            Self::from_u16((d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16))
-        } else {
-            None
-        }
+        let &[b0, b1, b2] = b else { return None };
+        let Some(c) = span::parse_status_code_3(b0, b1, b2) else { return None };
+        Self::from_u16(c)
     }
     /// Returns the numeric status code (`100..=599`).
     #[inline]

@@ -22,7 +22,13 @@ fn push_padded(out: &mut Vec<Vec<u8>>, pre: &[u8], fill: u8, pads: &[usize], suf
 fn build_request_corpus() -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = [
         b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".as_slice(),
-        b"POST /api/v1/items?a=1&b=2 HTTP/1.1\r\nHost: api.example.com:8443\r\nUser-Agent: marb-tier-test/1.0\r\nAccept: text/html, application/json;q=0.9, */*;q=0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 123\r\nX-Trace-Id: 0123456789abcdef0123456789abcdef\r\nConnection: keep-alive\r\n\r\n",
+        concat!(
+            "POST /api/v1/items?a=1&b=2 HTTP/1.1\r\nHost: api.example.com:8443\r\n",
+            "User-Agent: marb-tier-test/1.0\r\nAccept: text/html, application/json;q=0.9, */*;q=0.1\r\n",
+            "Content-Type: application/json; charset=utf-8\r\nContent-Length: 123\r\n",
+            "X-Trace-Id: 0123456789abcdef0123456789abcdef\r\nConnection: keep-alive\r\n\r\n"
+        )
+        .as_bytes(),
         b"GET /bad\x01path HTTP/1.1\r\nHost: ex.com\r\n\r\n",
         b"GET /ok HTTP/1.1\r\nHost: ex.com\r\nX_Under: 1\r\n\r\n",
         b"GET /ok HTTP/1.1\r\nHost: ex.com\nAccept: */*\r\n\r\n",
@@ -48,7 +54,12 @@ fn build_request_corpus() -> Vec<Vec<u8>> {
 fn build_response_corpus() -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = [
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
-        b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\nETag: \"abc123\"\r\nServer: marbhttp/1.0\r\nX-Extra: 0123456789abcdefghijklmnopqrstuvwxyz\r\n\r\n",
+        concat!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n",
+            "Content-Range: bytes 0-99/1000\r\nContent-Length: 100\r\nETag: \"abc123\"\r\n",
+            "Server: marbhttp/1.0\r\nX-Extra: 0123456789abcdefghijklmnopqrstuvwxyz\r\n\r\n"
+        )
+        .as_bytes(),
         b"HTTP/1.1 999 Bad\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nX_Under: 1\r\nContent-Length: 0\r\n\r\n",
         b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n",
@@ -178,7 +189,11 @@ fn simd_tier_parity_uri_and_range_boundaries() {
         }
     }
 
-    let ranges = "bytes=0-499|bytes=0-12345678901|bytes=0-123456789012|bytes=0-12345678901234567|bytes=0-12345678901234567890123|bytes=0-123456789012345678901234|bytes=0-9, 10-19, 20-29, 30-39, 40-49|bytes=-500|bytes=100-|bytes=99999999999999999999-100";
+    let ranges = concat!(
+        "bytes=0-499|bytes=0-12345678901|bytes=0-123456789012|bytes=0-12345678901234567|",
+        "bytes=0-12345678901234567890123|bytes=0-123456789012345678901234|",
+        "bytes=0-9, 10-19, 20-29, 30-39, 40-49|bytes=-500|bytes=100-|bytes=99999999999999999999-100"
+    );
     with_all_tiers_vs_scalar(
         "uri/range",
         || {
@@ -832,7 +847,13 @@ fn relaxed_header_values_accepted_with_config_and_rejected_strict() {
 
 #[test]
 fn span_config_non_relaxed_leniencies_interleaved_and_resumed() {
-    let resp_raw = b"HTTP/1.1  200   OK\r\nDate: Tue, 29 Dec 2026 12:00:00 GMT\r\nX-Pad-Before: 0123456789abcdef0123456789abcdef\r\nServer : upstream/1.0\r\nX-Fold: part1\r\n part2\r\nX-Pad-After: fedcba9876543210fedcba9876543210\r\nContent-Length: 0\r\n\r\n";
+    let resp_raw = concat!(
+        "HTTP/1.1  200   OK\r\nDate: Tue, 29 Dec 2026 12:00:00 GMT\r\n",
+        "X-Pad-Before: 0123456789abcdef0123456789abcdef\r\nServer : upstream/1.0\r\n",
+        "X-Fold: part1\r\n part2\r\nX-Pad-After: fedcba9876543210fedcba9876543210\r\n",
+        "Content-Length: 0\r\n\r\n"
+    )
+    .as_bytes();
     let resp_cfg = span::SpanConfig::new().with_allow_multiple_spaces_in_response_status_delimiters(true).with_allow_spaces_after_header_name_in_responses(true).with_allow_obsolete_multiline_headers_in_responses(true);
     assert_eq!(span::diagnostic::diagnose_response_with_config(resp_raw, 64, &resp_cfg), None);
     let _ = assert_resp_simd_vs_scalar::<64>("span_cfg_resp_strict_scalar", resp_raw);
@@ -869,9 +890,11 @@ fn span_config_non_relaxed_leniencies_interleaved_and_resumed() {
 
     let resp_us_lf = b"HTTP/1.1 200 OK\r\nContent-Length: 0\nX_Custom_Resp: 123\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n";
     let mut resp_n = ResponseN::<16>::default();
-    assert!(
-        matches!(span::parse_response_secure(resp_us_lf, &mut resp_n, &SecureConfig::new().with_strict_crlf(false).with_strict_no_underscores(false)), Ok(SecureResponseStatus::Complete(o)) if o.consumed == resp_us_lf.len())
-    );
+    let lenient_cfg = SecureConfig::new().with_strict_crlf(false).with_strict_no_underscores(false);
+    assert!(matches!(
+        span::parse_response_secure(resp_us_lf, &mut resp_n, &lenient_cfg),
+        Ok(SecureResponseStatus::Complete(o)) if o.consumed == resp_us_lf.len()
+    ));
     assert!(matches!(span::parse_response_secure_default(resp_us_lf, &mut resp_n), Err(span::SecureError::BareLineEnding | span::SecureError::UnderscoreInHeaderName)));
 }
 
@@ -1096,4 +1119,85 @@ fn secure_batch_verify_head_and_error_display_parity_all_tiers() {
         assert!(!format!("{}", uri::PathNormError::PathTraversal).is_empty());
         (cnt, cons, rcnt, rcons)
     });
+}
+
+#[test]
+fn scan_uri_pq_avx2_16_to_31_byte_query_positions_regression() {
+    // Exhaustively exercise `scan_uri_pq_avx2`'s 16..=31B overlapping low/high-16 lane remapping:
+    // for every length 16..=31 and every `?` index in `0..len` (especially `16..len`), verify exact
+    // path/query splits and full parity against the scalar reference across all SIMD tiers.
+    let prefix = b"http://example.com";
+    for len in 16usize..=31 {
+        // 1. Origin-form without `?`
+        let mut base = vec![b'a'; len];
+        base[0] = b'/';
+        let parsed = assert_uri_simd_vs_scalar(&format!("pq_16_31_noq_{len}"), &base, span::Span { off: 0, len: len as u32 }, false).expect("valid origin without query");
+        let pq = parsed.path_and_query.expect("origin path_and_query");
+        assert_eq!((pq.path, pq.query), (span::Span { off: 0, len: len as u32 }, None));
+
+        // 2. Origin-form and absolute-form with `?` at every index `0..len`
+        for q_idx in 0..len {
+            let mut origin = vec![b'a'; len];
+            origin[0] = b'/';
+            origin[q_idx] = b'?';
+            let res = assert_uri_simd_vs_scalar(&format!("pq_16_31_origin_len{len}_q{q_idx}"), &origin, span::Span { off: 0, len: len as u32 }, false);
+            if q_idx == 0 {
+                // Starts with `?` (not `/`), so not valid origin-form
+                assert!(res.is_err(), "len={len} q_idx=0 should fail");
+            } else {
+                let pq = res.expect("valid origin with query").path_and_query.expect("origin path_and_query");
+                assert_eq!(pq.path, span::Span { off: 0, len: q_idx as u32 }, "origin path mismatch len={len} q={q_idx}");
+                assert_eq!(pq.query, Some(span::Span { off: (q_idx + 1) as u32, len: (len - q_idx - 1) as u32 }), "origin query mismatch len={len} q={q_idx}");
+            }
+
+            if q_idx > 0 {
+                // Absolute-form with non-zero base_off so `(base_off + idx)` is also exercised
+                let mut abs = Vec::with_capacity(prefix.len() + len);
+                abs.extend_from_slice(prefix);
+                abs.extend_from_slice(&origin);
+                let abs_res = assert_uri_simd_vs_scalar(&format!("pq_16_31_abs_len{len}_q{q_idx}"), &abs, span::Span { off: 0, len: abs.len() as u32 }, false).expect("valid absolute URI with query");
+                let apq = abs_res.path_and_query.expect("absolute path_and_query");
+                let base_off = prefix.len() as u32;
+                assert_eq!(apq.path, span::Span { off: base_off, len: q_idx as u32 }, "abs path mismatch len={len} q={q_idx}");
+                assert_eq!(apq.query, Some(span::Span { off: base_off + (q_idx + 1) as u32, len: (len - q_idx - 1) as u32 }), "abs query mismatch len={len} q={q_idx}");
+            }
+        }
+
+        // 3. Multiple `?` characters: earliest `?` must always win (both low+high and high+high)
+        for &(q1, q2) in &[(1usize, len - 1), (15, 16.min(len - 1)), (16.min(len - 1), len - 1)] {
+            if q1 < q2 {
+                let mut multi = vec![b'a'; len];
+                multi[0] = b'/';
+                multi[q1] = b'?';
+                multi[q2] = b'?';
+                let pq = assert_uri_simd_vs_scalar(&format!("pq_16_31_multiq_{len}_{q1}_{q2}"), &multi, span::Span { off: 0, len: len as u32 }, false)
+                    .expect("valid multi-? origin")
+                    .path_and_query
+                    .expect("origin path_and_query");
+                assert_eq!(pq.path, span::Span { off: 0, len: q1 as u32 });
+                assert_eq!(pq.query, Some(span::Span { off: (q1 + 1) as u32, len: (len - q1 - 1) as u32 }));
+            }
+        }
+
+        // 4. Valid and invalid percent-encoding + invalid byte across the 16-byte split
+        if len >= 21 {
+            let mut pct_ok = vec![b'a'; len];
+            pct_ok[0] = b'/';
+            pct_ok[14..17].copy_from_slice(b"%2F");
+            pct_ok[17] = b'?';
+            pct_ok[len - 3..len].copy_from_slice(b"%20");
+            let pq = assert_uri_simd_vs_scalar(&format!("pq_16_31_pct_ok_{len}"), &pct_ok, span::Span { off: 0, len: len as u32 }, false).expect("valid pct origin").path_and_query.expect("origin path_and_query");
+            assert_eq!(pq.path, span::Span { off: 0, len: 17 });
+            assert_eq!(pq.query, Some(span::Span { off: 18, len: (len - 18) as u32 }));
+
+            let mut pct_bad = pct_ok.clone();
+            pct_bad[len - 2] = b'Z';
+            assert!(assert_uri_simd_vs_scalar(&format!("pq_16_31_pct_bad_{len}"), &pct_bad, span::Span { off: 0, len: len as u32 }, false).is_err());
+
+            let mut bad_hi = vec![b'a'; len];
+            bad_hi[0] = b'/';
+            bad_hi[len - 1] = b' ';
+            assert!(assert_uri_simd_vs_scalar(&format!("pq_16_31_bad_hi_{len}"), &bad_hi, span::Span { off: 0, len: len as u32 }, false).is_err());
+        }
+    }
 }
