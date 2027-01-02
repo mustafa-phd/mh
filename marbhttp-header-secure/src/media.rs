@@ -1783,7 +1783,7 @@ crate::def_err_enum!(#[doc = "Error returned when building a structured RFC 9110
 });
 crate::impl_from_sink_overflow!(MediaTypeBuildError => BufferTooSmall);
 #[inline]
-fn write_media_head_to(ty: &[u8], subtype: &[u8], o: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
+fn write_media_head_to<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], o: &mut S) -> Result<(), MediaTypeBuildError> {
     validate_token_field(ty, MediaTypeBuildError::InvalidType)?;
     validate_token_field(subtype, MediaTypeBuildError::InvalidSubtype)?;
     o.try_extend_from_slice(ty)?;
@@ -1792,7 +1792,7 @@ fn write_media_head_to(ty: &[u8], subtype: &[u8], o: &mut dyn crate::ByteSink) -
     Ok(())
 }
 #[inline]
-fn write_media_param_to(name: &[u8], value: &[u8], o: &mut dyn crate::ByteSink) -> Result<(), MediaTypeBuildError> {
+fn write_media_param_to<S: crate::ByteSink + ?Sized>(name: &[u8], value: &[u8], o: &mut S) -> Result<(), MediaTypeBuildError> {
     validate_token_field(name, MediaTypeBuildError::InvalidParamName)?;
     o.try_extend_from_slice(b"; ")?;
     o.try_extend_from_slice(name)?;

@@ -481,9 +481,8 @@ fn ps_scan_tok_cold(b: &[u8]) -> usize {
     ps_scan_tok(b)
 }
 #[cfg(feature = "alloc")]
-#[doc(hidden)]
 #[inline(always)]
-pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'_>>> {
+fn parse_proxy_status_fast_into<'a>(header_value: &'a [u8], mut push: impl FnMut(ProxyStatusEntry<'a>) -> bool) -> Option<usize> {
     crate::ret_if!(header_value.len() > MAX_PROXY_STATUS_PARAM_LEN, None);
     let s = core::str::from_utf8(header_value).ok()?;
     let b = s.as_bytes();
@@ -493,9 +492,9 @@ pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEnt
         i += 1;
     }
     crate::ret_if!(i >= len, None);
-    let mut out = Vec::with_capacity(if len <= 64 { 1 } else { 2 });
+    let mut count = 0usize;
     loop {
-        crate::ret_if!(out.len() >= MAX_PROXY_STATUS_ENTRIES, None);
+        crate::ret_if!(count >= MAX_PROXY_STATUS_ENTRIES, None);
         let proxy = if b[i] == b'"' {
             let k = ps_scan_qstr_cold(&b[i + 1..])?;
             let val = &s[i + 1..i + 1 + k];
@@ -508,8 +507,7 @@ pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEnt
             i += n;
             ProxyId::Token(Cow::Borrowed(val))
         };
-        out.push(ProxyStatusEntry::from_id(proxy));
-        let entry = out.last_mut()?;
+        let mut entry = ProxyStatusEntry::from_id(proxy);
         let mut params = 0usize;
         while i < len && b[i] == b';' {
             i += 1;
@@ -543,10 +541,25 @@ pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEnt
                     None
                 }
                 b'n' if let Some(val) = rest.strip_prefix(b"next-protocol=") => {
-                    let n = ps_scan_tok(val);
-                    crate::ret_if!(n == 0, None);
-                    entry.next_protocol = Some(Cow::Borrowed(&val[..n]));
-                    i += 14 + n;
+                    if val.first() == Some(&b':') {
+                        let inner = &val[1..];
+                        let end = crate::_swar::find_byte_swar(inner, b':')?;
+                        let raw_b64 = &inner[..end];
+                        let decoded = match raw_b64 {
+                            b"aDI=" => Cow::Borrowed(b"h2".as_slice()),
+                            b"aDM=" => Cow::Borrowed(b"h3".as_slice()),
+                            b"aHR0cC8xLjE=" => Cow::Borrowed(b"http/1.1".as_slice()),
+                            b"aHR0cC8xLjA=" => Cow::Borrowed(b"http/1.0".as_slice()),
+                            _ => decode_next_proto_b64(raw_b64).ok()?,
+                        };
+                        entry.next_protocol = Some(decoded);
+                        i += 14 + end + 2;
+                    } else {
+                        let n = ps_scan_tok(val);
+                        crate::ret_if!(n == 0, None);
+                        entry.next_protocol = Some(Cow::Borrowed(&val[..n]));
+                        i += 14 + n;
+                    }
                     None
                 }
                 b'n' if let Some(val) = rest.strip_prefix(b"next-hop=") => {
@@ -572,12 +585,14 @@ pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEnt
                 i += k + 2;
             }
         }
-        crate::ret_if!(i >= len, Some(out));
+        crate::ret_if!(!push(entry), None);
+        count += 1;
+        crate::ret_if!(i >= len, Some(count));
         if b[i] != b',' {
             while i < len && (b[i] == b' ' || b[i] == b'\t') {
                 i += 1;
             }
-            crate::ret_if!(i >= len, Some(out));
+            crate::ret_if!(i >= len, Some(count));
             crate::ret_if!(b[i] != b',', None);
         }
         i += 1;
@@ -588,9 +603,37 @@ pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEnt
     }
 }
 #[cfg(feature = "alloc")]
+#[doc(hidden)]
+#[inline(always)]
+pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'_>>> {
+    let mut out = Vec::with_capacity(if header_value.len() <= 64 { 1 } else { 2 });
+    parse_proxy_status_fast_into(header_value, |entry| {
+        out.push(entry);
+        true
+    })?;
+    Some(out)
+}
+#[cfg(feature = "alloc")]
 /// Streaming single-pass RFC 9209 `Proxy-Status` parser that invokes `on_entry` for each hop without allocating a `Vec`.
 #[inline]
 pub fn parse_proxy_status_with<'a>(header_value: &'a [u8], mut on_entry: impl FnMut(ProxyStatusEntry<'a>)) -> Result<usize, ProxyStatusError> {
+    let mut staged: [Option<ProxyStatusEntry<'a>>; 4] = [None, None, None, None];
+    let mut n = 0usize;
+    if let Some(count) = parse_proxy_status_fast_into(header_value, |entry| {
+        if n >= staged.len() {
+            return false;
+        }
+        staged[n] = Some(entry);
+        n += 1;
+        true
+    }) {
+        for slot in &mut staged[..count] {
+            if let Some(entry) = slot.take() {
+                on_entry(entry);
+            }
+        }
+        return Ok(count);
+    }
     parse_proxy_status_long(header_value, &mut on_entry)
 }
 #[cfg(feature = "alloc")]
