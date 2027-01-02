@@ -45,8 +45,8 @@ use marbhttp_header_secure::{
     early_data::{encode_too_early_http1, has_early_data_header, EarlyData, EarlyDataDecision, EarlyDataPolicy, EarlyDataRequest},
     forwarded::{resolve_forwarded_client_cidrs, ForwardedElement, IpCidr},
     http_sig::{
-        ed25519_public_key, ed25519_sign, ed25519_verify, encode_signature, encode_signature_base, encode_signature_input, hmac_sha256, hmac_sha512, parse_signature, parse_signature_input, verify_hmac_sha256,
-        verify_hmac_sha512, ComponentId, DerivedComponent, HttpSigError, SignatureAlgorithm, SignatureInput, SignatureParams,
+        ed25519_public_key, ed25519_sign, ed25519_verify, encode_accept_signature, encode_signature, encode_signature_base, encode_signature_input, hmac_sha256, hmac_sha512, negotiate_accept_signature, parse_signature,
+        parse_signature_input, verify_hmac_sha256, verify_hmac_sha512, AcceptSignature, ComponentId, DerivedComponent, HttpSigError, SignatureAlgorithm, SignatureInput, SignatureParams,
     },
     link::{encode_link_value, parse_link},
     media::MediaType,
@@ -254,7 +254,7 @@ fn suite_meta(name: &str) -> SuiteMeta {
         "corpora_rfc9209_proxy_status" => meta(&["RFC 9209", "Proxy-Status"], &["RFC 9209 §2", "RFC 9209 §3"], &["CWE-20", "CWE-113"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
         "rfc9421_http_sig" => meta(
             &["RFC 9421", "RFC 8032", "RFC 4231"],
-            &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1", "RFC 8032 §7.1", "RFC 4231 §4"],
+            &["RFC 9421 §2.1", "RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1", "RFC 9421 §5.1", "RFC 8032 §7.1", "RFC 4231 §4"],
             &["CWE-345", "CWE-347", "CWE-208"],
             &["V4.2.2", "V11.5.1"],
             &["SC-13", "SI-7", "SI-10"],
@@ -262,7 +262,7 @@ fn suite_meta(name: &str) -> SuiteMeta {
         ),
         "rfc9530_digest" => meta(&["RFC 9530"], &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"], &["CWE-354", "CWE-208", "CWE-20"], &["V4.2.2", "V11.4.1"], &["SI-7", "SC-13", "SI-10"], &["PW.4", "PW.8"]),
         "rfc9440_client_cert" => meta(&["RFC 9440"], &["RFC 9440 §2.2", "RFC 9440 §2.3"], &["CWE-295", "CWE-20"], &["V2.2.1", "V12.2.1"], &["IA-3", "SI-10"], SSDF_PW6_PW8),
-        "rfc9842_compression_dict" => meta(&["RFC 9842"], &["RFC 9842 §2.1", "RFC 9842 §2.2", "RFC 9842 §2.3"], &["CWE-20", "CWE-400"], &["V2.2.1", "V4.2.2"], NIST_SI10_SC5, SSDF_PW6_PW8),
+        "rfc9842_compression_dict" => meta(&["RFC 9842"], &["RFC 9842 §2.1-2.3", "RFC 9842 §4", "RFC 9842 §5"], &["CWE-20", "CWE-400"], &["V2.2.1", "V4.2.2"], NIST_SI10_SC5, SSDF_PW6_PW8),
         "rfc8470_early_data" => meta(&["RFC 8470"], &["RFC 8470 §5.1", "RFC 8470 §5.2"], &["CWE-294", "CWE-20"], &["V2.2.1", "V4.2.1"], &["SI-10", "SC-8"], SSDF_PW6_PW8),
         "rfc7838_altsvc_rfc8336_origin" => meta(&["RFC 7838", "RFC 8336"], &["RFC 7838 §3", "RFC 8336 §2"], &["CWE-20", "CWE-113"], &["V2.2.1", "V4.2.1"], NIST_SI10, SSDF_PW6_PW8),
         "rfc8288_link_rfc7239_forwarded" => meta(&["RFC 8288", "RFC 7239"], &["RFC 8288 §3", "RFC 7239 §4"], &["CWE-20", "CWE-113", "CWE-290"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
@@ -1177,6 +1177,137 @@ fn run_rfc9421_http_sig_conformance(r: &mut ConformanceReport) {
             && SignatureInput::parse_strict(b"sig1=(\"@method\");alg=\"ed25519\";created=1618884473").is_ok_and(|si| si.get(b"sig1").is_some_and(|e| e.validate_alg() == Ok(Some(SignatureAlgorithm::Ed25519))))
             && SignatureInput::parse_strict(b"sig1=(\"@method\");alg=\"md5\"").is_err()
     };
+    // Official RFC 9421 Appendix B.1.5 + B.2.5 HMAC-SHA256 signing & verification vector (`test-shared-secret`).
+    let b25_crypto_ok = {
+        let mut shared_key = [0u8; 64];
+        let mut exp_sig = [0u8; 32];
+        let key_ok = base64::decode_standard_ct(b"uzvJfB4u3N0Jy4T7NZ75MDVcr8zSTInedJtkgcu46YW4XByzNJjxBdtjUkdJPBtbmHhIDi6pcl8jsasjlTMtDQ==", &mut shared_key) == Some((64, 0));
+        let sig_dec_ok = base64::decode_standard_ct(b"pxcQw6G3AjtMBQjwo8XzkZf/bws5LelbaMk5rGIGtE8=", &mut exp_sig) == Some((32, 0));
+        let b25_comps = [ComponentId::field(b"date"), ComponentId::derived(DerivedComponent::Authority), ComponentId::field(b"content-type")];
+        let b25_params = SignatureParams::new().with_created(1_618_884_473).with_keyid(b"test-shared-secret");
+        let mut b25_inp_buf = [0u8; 256];
+        let mut b25_inp_sink = SliceSink::new(&mut b25_inp_buf);
+        let b25_inp_ok = encode_signature_input(b"sig-b25", &b25_comps, &b25_params, &mut b25_inp_sink).is_ok()
+            && b25_inp_sink.as_slice() == b"sig-b25=(\"date\" \"@authority\" \"content-type\");created=1618884473;keyid=\"test-shared-secret\"";
+        let mut b25_base_buf = [0u8; 512];
+        let mut b25_base_sink = SliceSink::new(&mut b25_base_buf);
+        let b25_base_ok = SignatureInput::parse(b25_inp_sink.as_slice()).ok().and_then(|si| si.get(b"sig-b25")).is_some_and(|entry| {
+            entry
+                .encode_signature_base(
+                    |c| match c.name {
+                        b"date" => Some(b"Tue, 20 Apr 2021 02:07:55 GMT".as_slice()),
+                        b"@authority" => Some(b"example.com".as_slice()),
+                        b"content-type" => Some(b"application/json".as_slice()),
+                        _ => None,
+                    },
+                    &mut b25_base_sink,
+                )
+                .is_ok()
+        }) && b25_base_sink.as_slice()
+            == concat!(
+                "\"date\": Tue, 20 Apr 2021 02:07:55 GMT\n",
+                "\"@authority\": example.com\n",
+                "\"content-type\": application/json\n",
+                "\"@signature-params\": (\"date\" \"@authority\" \"content-type\");created=1618884473;keyid=\"test-shared-secret\""
+            )
+            .as_bytes();
+        let computed = hmac_sha256(&shared_key, b25_base_sink.as_slice());
+        let mut b25_sig_hdr = [0u8; 128];
+        let mut b25_sig_sink = SliceSink::new(&mut b25_sig_hdr);
+        let b25_hdr_ok = encode_signature(b"sig-b25", &computed, &mut b25_sig_sink).is_ok() && b25_sig_sink.as_slice() == b"sig-b25=:pxcQw6G3AjtMBQjwo8XzkZf/bws5LelbaMk5rGIGtE8=:";
+        let mut tampered = computed;
+        tampered[0] ^= 0x80;
+        key_ok
+            && sig_dec_ok
+            && b25_inp_ok
+            && b25_base_ok
+            && computed == exp_sig
+            && b25_hdr_ok
+            && verify_hmac_sha256(&shared_key, b25_base_sink.as_slice(), &computed)
+            && !verify_hmac_sha256(&shared_key, b25_base_sink.as_slice(), &tampered)
+            && !verify_hmac_sha256(&shared_key, b"tampered-base", &computed)
+    };
+    // RFC 9421 §2.1/§2.2 component parameters (;sf, ;key, ;bs, ;req, ;tr, @query-param;name) + negative validation.
+    let comp_params_ok = {
+        let param_comps = [
+            ComponentId::field(b"example-dict").with_sf(true),
+            ComponentId::field(b"example-dict").with_key(b"a"),
+            ComponentId::field(b"example-header").with_bs(true),
+            ComponentId::derived(DerivedComponent::Method).with_req(true),
+            ComponentId::field(b"x-req-hdr").with_req(true),
+            ComponentId::field(b"x-trailer").with_tr(true),
+            ComponentId::query_param(b"pet"),
+        ];
+        let p_meta = SignatureParams::new().with_created(1_618_884_473);
+        let mut p_inp_buf = [0u8; 512];
+        let mut p_inp_sink = SliceSink::new(&mut p_inp_buf);
+        let enc_ok = encode_signature_input(b"sig-p", &param_comps, &p_meta, &mut p_inp_sink).is_ok()
+            && p_inp_sink.as_slice() == b"sig-p=(\"example-dict\";sf \"example-dict\";key=\"a\" \"example-header\";bs \"@method\";req \"x-req-hdr\";req \"x-trailer\";tr \"@query-param\";name=\"pet\");created=1618884473";
+        let parse_rt_ok = SignatureInput::parse(p_inp_sink.as_slice()).ok().and_then(|si| si.get(b"sig-p")).is_some_and(|entry| {
+            let parsed: Vec<_> = entry.components().filter_map(Result::ok).collect();
+            let mut base_b = [0u8; 512];
+            let mut base_s = SliceSink::new(&mut base_b);
+            let base_res = entry.encode_signature_base(
+                |c| match (c.name, c.sf, c.key, c.bs, c.req, c.tr, c.query_param_name) {
+                    (b"example-dict", true, None, false, false, false, None) => Some(b"a=1, b=2".as_slice()),
+                    (b"example-dict", false, Some(b"a"), false, false, false, None) => Some(b"1".as_slice()),
+                    (b"example-header", false, None, true, false, false, None) => Some(b":dmFs:".as_slice()),
+                    (b"@method", false, None, false, true, false, None) => Some(b"POST".as_slice()),
+                    (b"x-req-hdr", false, None, false, true, false, None) => Some(b"rval".as_slice()),
+                    (b"x-trailer", false, None, false, false, true, None) => Some(b"tval".as_slice()),
+                    (b"@query-param", false, None, false, false, false, Some(b"pet")) => Some(b"dog".as_slice()),
+                    _ => None,
+                },
+                &mut base_s,
+            );
+            parsed.as_slice() == param_comps.as_slice()
+                && base_res.is_ok()
+                && base_s.as_slice()
+                    == concat!(
+                        "\"example-dict\";sf: a=1, b=2\n",
+                        "\"example-dict\";key=\"a\": 1\n",
+                        "\"example-header\";bs: :dmFs:\n",
+                        "\"@method\";req: POST\n",
+                        "\"x-req-hdr\";req: rval\n",
+                        "\"x-trailer\";tr: tval\n",
+                        "\"@query-param\";name=\"pet\": dog\n",
+                        "\"@signature-params\": (\"example-dict\";sf \"example-dict\";key=\"a\" \"example-header\";bs \"@method\";req \"x-req-hdr\";req \"x-trailer\";tr \"@query-param\";name=\"pet\");created=1618884473"
+                    )
+                    .as_bytes()
+        });
+        let neg_ok = ComponentId::derived(DerivedComponent::Method).with_sf(true).validate() == Err(HttpSigError::InvalidComponent)
+            && ComponentId::derived(DerivedComponent::Method).with_key(b"k").validate() == Err(HttpSigError::InvalidComponent)
+            && ComponentId::derived(DerivedComponent::Method).with_bs(true).validate() == Err(HttpSigError::InvalidComponent)
+            && ComponentId::derived(DerivedComponent::Method).with_tr(true).validate() == Err(HttpSigError::InvalidComponent)
+            && ComponentId::derived(DerivedComponent::Status).with_req(true).validate() == Err(HttpSigError::InvalidComponent)
+            && ComponentId::field(b"x-a").with_bs(true).with_sf(true).validate() == Err(HttpSigError::InvalidComponent)
+            && ComponentId::field(b"x-a").with_bs(true).with_key(b"k").validate() == Err(HttpSigError::InvalidComponent)
+            && ComponentId::derived(DerivedComponent::QueryParam).validate() == Err(HttpSigError::InvalidComponent)
+            && SignatureInput::parse(b"s=(\"@path\";name=\"x\")").is_err();
+        enc_ok && parse_rt_ok && neg_ok
+    };
+    // RFC 9421 §5.1 Accept-Signature encode/parse/strict + algorithm negotiation.
+    let accept_sig_ok = {
+        let acc_comps = [ComponentId::derived(DerivedComponent::Method), ComponentId::derived(DerivedComponent::Authority), ComponentId::field(b"content-digest")];
+        let acc_params = SignatureParams::new().with_alg(b"ed25519").with_keyid(b"k-ed");
+        let mut acc_buf = [0u8; 256];
+        let mut acc_sink = SliceSink::new(&mut acc_buf);
+        let enc_rt = encode_accept_signature(b"sig-req", &acc_comps, &acc_params, &mut acc_sink).is_ok()
+            && AcceptSignature::parse_strict(acc_sink.as_slice()).is_ok_and(|acc| {
+                negotiate_accept_signature(&acc, &[SignatureAlgorithm::HmacSha256, SignatureAlgorithm::Ed25519])
+                    .is_some_and(|e| e.label == b"sig-req" && e.params.alg == Some(b"ed25519".as_slice()) && e.params.keyid == Some(b"k-ed".as_slice()))
+                    && negotiate_accept_signature(&acc, &[SignatureAlgorithm::RsaPssSha512]).is_none()
+            });
+        let multi_neg = AcceptSignature::parse_strict(b"s1=(\"@method\");alg=\"rsa-pss-sha512\", s2=(\"@method\" \"@path\");alg=\"hmac-sha256\", s3=(\"@method\");alg=\"ed25519\"").is_ok_and(|acc| {
+            negotiate_accept_signature(&acc, &[SignatureAlgorithm::Ed25519, SignatureAlgorithm::HmacSha256]).is_some_and(|e| e.label == b"s2")
+                && negotiate_accept_signature(&acc, &[SignatureAlgorithm::Ed25519]).is_some_and(|e| e.label == b"s3")
+                && negotiate_accept_signature(&acc, &[SignatureAlgorithm::EcdsaP256Sha256]).is_none()
+        });
+        let omitted_alg = AcceptSignature::parse_strict(b"s0=(\"@method\");created").is_err()
+            && AcceptSignature::parse_strict(b"s0=(\"@method\")").is_ok_and(|acc| negotiate_accept_signature(&acc, &[SignatureAlgorithm::Ed25519]).is_some_and(|e| e.label == b"s0"))
+            && AcceptSignature::parse_strict(b"s0=(\"@method\");alg=\"md5\"") == Err(HttpSigError::InvalidParam);
+        enc_rt && multi_neg && omitted_alg
+    };
     r.check_all(
         s,
         &[
@@ -1186,7 +1317,10 @@ fn run_rfc9421_http_sig_conformance(r: &mut ConformanceReport) {
             ("rfc9421_signature_base_appendix_b21", b21_ok, "RFC 9421 Appendix B.2.1 minimal signature base"),
             ("rfc9421_multi_signature_input_params", multi_ok, "RFC 9421 multi-signature + expires/nonce/tag params"),
             ("rfc9421_signature_byte_seq_roundtrip", sig_rt_ok, "Signature byte-seq roundtrip"),
+            ("rfc9421_appendix_b25_hmac_sha256_crypto", b25_crypto_ok, "RFC 9421 Appendix B.1.5/B.2.5 HMAC-SHA256 sign+verify"),
             ("rfc9421_appendix_b26_ed25519_crypto", b26_crypto_ok, "RFC 9421 Appendix B.1.4/B.2.6 Ed25519 key+sign+verify"),
+            ("rfc9421_component_params_and_validation", comp_params_ok, "RFC 9421 ;sf/;key/;bs/;req/;tr/@query-param;name & negative checks"),
+            ("rfc9421_accept_signature_negotiation", accept_sig_ok, "RFC 9421 §5.1 Accept-Signature encode/parse/negotiate"),
             ("rfc8032_wycheproof_ed25519_vectors", rfc8032_wycheproof_ok, "RFC 8032 §7.1 TV1-3 + Wycheproof non-canonical/small-order rejections"),
             ("rfc4231_hmac_sha256_sha512_vectors", rfc4231_hmac_ok, "RFC 4231 TC1/TC2/TC6 HMAC-SHA256/512 + strict alg"),
             ("rfc9421_duplicate_component_rejected", dup_rej, "duplicate component rejected"),
@@ -1227,6 +1361,92 @@ fn run_rfc9530_digest_conformance(r: &mut ConformanceReport) {
             && Sha256::digest(b"") == exp_empty_256
             && Sha512::digest(b"") == exp_empty_512
     };
+    // Streaming body hashing (BodyDigestHasher, DigestReader, DigestWriter) + constant-time DigestVerifier/VerifyDigestBody.
+    let streaming_hash_ok = {
+        use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithms, DigestReader, DigestWriter, Sha256, Sha512};
+        use marbhttp_body::{Body as _, BodyFrame, Full};
+        use marbhttp_body_secure::digest::{DigestVerifier, DigestVerifyError, VerifyDigestBody, VerifyDigestBodyError};
+        use std::io::{Cursor, Read as _, Write as _};
+        let hello = br#"{"hello": "world"}"#;
+        let mut h = BodyDigestHasher::new(DigestAlgorithms::both());
+        for chunk in hello.chunks(5) {
+            h.update(chunk);
+        }
+        let comp = h.finalize();
+        let mut sfv_buf = [0u8; 256];
+        let sfv_ok = comp.format_sfv(&mut sfv_buf).is_ok_and(|n| {
+            ContentDigest::parse(&sfv_buf[..n]).is_ok_and(|cd| {
+                cd.get(b"sha-256") == Some(b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=".as_slice())
+                    && cd.get(b"sha-512") == Some(b"WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==".as_slice())
+            })
+        });
+        let mut dr = DigestReader::new(Cursor::new(hello), DigestAlgorithms::both());
+        let mut read_out = Vec::new();
+        let mut tmp = [0u8; 4];
+        while let Ok(n) = dr.read(&mut tmp) {
+            if n == 0 {
+                break;
+            }
+            read_out.extend_from_slice(&tmp[..n]);
+        }
+        let (_, dr_dig) = dr.finalize();
+        let mut dw = DigestWriter::new(Vec::new(), DigestAlgorithms::both());
+        let write_ok = hello.chunks(3).all(|c| dw.write_all(c).is_ok()) && dw.flush().is_ok();
+        let (written, dw_dig) = dw.finalize();
+        let verify_ok = ContentDigest::parse(cd_raw).is_ok_and(|cd| {
+            let mut v = DigestVerifier::from_content_digest(&cd).unwrap();
+            v.update(&hello[..7]);
+            v.update(&hello[7..]);
+            let v_ok = v.verify().is_ok();
+            let mut vb = VerifyDigestBody::from_content_digest(Full::new(hello.as_slice()), &cd).unwrap();
+            let vb_ok = matches!(vb.next_frame(), Ok(Some(BodyFrame::Data(d))) if d == hello) && matches!(vb.next_frame(), Ok(None));
+            let mut vb_bad = VerifyDigestBody::from_content_digest(Full::new(b"tampered".as_slice()), &cd).unwrap();
+            let _ = vb_bad.next_frame();
+            let vb_rej = matches!(vb_bad.next_frame(), Err(VerifyDigestBodyError::Digest(DigestVerifyError::DigestMismatch)));
+            v_ok && vb_ok && vb_rej
+        });
+        comp.sha256() == Some(&Sha256::digest(hello)) && comp.sha512() == Some(&Sha512::digest(hello)) && sfv_ok && read_out == hello && dr_dig == comp && write_ok && written == hello && dw_dig == comp && verify_ok
+    };
+    // Streaming trailer emission (Content-Digest & Repr-Digest via DigestBody + to_trailer_pair).
+    let trailer_emit_ok = {
+        use marbhttp_body::digest::{BodyDigestHasher, DigestAlgorithms, DigestBody, DigestHeaderKind};
+        use marbhttp_body::{Body as _, BodyFrame, Full};
+        use marbhttp_body_secure::digest::DigestVerifier;
+        let hello = br#"{"hello": "world"}"#;
+        let mut cd_body = DigestBody::content_digest(Full::new(hello.as_slice()), DigestAlgorithms::both());
+        let cd_data_ok = matches!(cd_body.next_frame(), Ok(Some(BodyFrame::Data(d))) if d == hello);
+        let cd_trl_ok = matches!(cd_body.next_frame(), Ok(Some(BodyFrame::Trailers(tr))) if tr.len() == 1 && tr[0].0 == b"Content-Digest" && ContentDigest::parse(&tr[0].1).is_ok_and(|cd| {
+            let mut v = DigestVerifier::from_content_digest(&cd).unwrap();
+            v.update(hello);
+            cd.get(b"sha-256").is_some() && cd.get(b"sha-512").is_some() && v.verify().is_ok()
+        })) && matches!(cd_body.next_frame(), Ok(None));
+        let mut rd_body = DigestBody::sha256_repr_digest(Full::new(hello.as_slice()));
+        let rd_data_ok = matches!(rd_body.next_frame(), Ok(Some(BodyFrame::Data(d))) if d == hello);
+        let rd_trl_ok = matches!(rd_body.next_frame(), Ok(Some(BodyFrame::Trailers(tr))) if tr.len() == 1 && tr[0].0 == b"Repr-Digest" && ReprDigest::parse(&tr[0].1).is_ok_and(|rd| {
+            let mut v = DigestVerifier::from_repr_digest(&rd).unwrap();
+            v.update(hello);
+            rd.get(b"sha-256") == Some(b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=".as_slice()) && v.verify().is_ok()
+        })) && matches!(rd_body.next_frame(), Ok(None));
+        let mut h = BodyDigestHasher::sha512();
+        h.update(hello);
+        let pair_ok = h.finalize().to_trailer_pair(DigestHeaderKind::ReprDigest).is_ok_and(|(k, v)| k == b"Repr-Digest" && ReprDigest::parse(&v).is_ok_and(|rd| rd.get(b"sha-512").is_some()));
+        cd_data_ok && cd_trl_ok && rd_data_ok && rd_trl_ok && pair_ok
+    };
+    // Want-Content-Digest / Want-Repr-Digest negotiation + strict deprecated-algorithm rejection.
+    let want_neg_ok = {
+        use marbhttp_body::digest::{negotiate_want_content_digest, negotiate_want_content_digests, negotiate_want_repr_digest, negotiate_want_repr_digests, DigestAlgorithm, DigestAlgorithms};
+        use marbhttp_header_secure::digest::DigestError;
+        let wc_hi = WantContentDigest::parse(b"sha-256=3, sha-512=10").is_ok_and(|w| negotiate_want_content_digest(&w) == Some(DigestAlgorithm::Sha512) && negotiate_want_content_digests(&w) == DigestAlgorithms::both());
+        let wc_tie = WantContentDigest::parse(b"sha-512=7, sha-256=7").is_ok_and(|w| negotiate_want_content_digest(&w) == Some(DigestAlgorithm::Sha256));
+        let wc_zero =
+            WantContentDigest::parse(b"sha-256=0, sha-512=5").is_ok_and(|w| negotiate_want_content_digest(&w) == Some(DigestAlgorithm::Sha512) && negotiate_want_content_digests(&w) == DigestAlgorithms::sha512());
+        let wc_none = WantContentDigest::parse(b"sha-256=0, md5=10").is_ok_and(|w| negotiate_want_content_digest(&w).is_none() && negotiate_want_content_digests(&w).is_empty());
+        let wr_ok = WantReprDigest::parse(b"sha-512=9, sha-256=4").is_ok_and(|w| negotiate_want_repr_digest(&w) == Some(DigestAlgorithm::Sha512) && negotiate_want_repr_digests(&w) == DigestAlgorithms::both());
+        let strict_ok = WantContentDigest::parse_strict(b"sha-256=10, md5=0").is_ok()
+            && WantContentDigest::parse_strict(b"sha-256=10, md5=1") == Err(DigestError::DeprecatedAlgorithm)
+            && WantReprDigest::parse_strict(b"sha=5") == Err(DigestError::DeprecatedAlgorithm);
+        wc_hi && wc_tie && wc_zero && wc_none && wr_ok && strict_ok
+    };
     r.check_all(
         s,
         &[
@@ -1236,6 +1456,9 @@ fn run_rfc9530_digest_conformance(r: &mut ConformanceReport) {
             ("rfc9530_want_repr_digest", want_repr_ok, "Want-Repr-Digest"),
             ("rfc9530_encode_helpers", enc_ok, "Digest encode helpers"),
             ("rfc9530_sha256_sha512_official_vectors", hash_vectors_ok, "RFC 9530 SHA-256/SHA-512 hash computation for official example payloads"),
+            ("rfc9530_streaming_body_hashing_and_verify", streaming_hash_ok, "RFC 9530 streaming BodyDigestHasher/DigestReader/DigestWriter & DigestVerifier"),
+            ("rfc9530_digest_body_trailer_emission", trailer_emit_ok, "RFC 9530 DigestBody Content-Digest/Repr-Digest trailer emission"),
+            ("rfc9530_want_digest_negotiation", want_neg_ok, "RFC 9530 Want-Content-Digest/Want-Repr-Digest negotiation & strict deprecated reject"),
             ("rfc9530_reject_weight_gt_10", WantContentDigest::parse(b"sha-256=11").is_err(), "weight > 10 rejected"),
             ("rfc9530_reject_non_bytes_digest", ContentDigest::parse(b"sha-256=\"not-bytes\"").is_err(), "non-bytes digest rejected"),
             ("rfc9530_reject_empty_digest", ContentDigest::parse(b"").is_err(), "empty Content-Digest rejected"),
@@ -1262,7 +1485,7 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
         ],
     );
 
-    // 2. RFC 9842 Compression Dictionary Transport
+    // 2. RFC 9842 Compression Dictionary Transport (headers + dcb/dcz wire framing + transcoding rules)
     let dict_hash = [0x5au8; 32];
     let mut ad_buf = [0u8; 128];
     let mut ad_sink = SliceSink::new(&mut ad_buf);
@@ -1274,6 +1497,143 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
             && !pol.matches_request(&u, b"https://example.com/dict", b"https://example.com/app/main.css", Some(b"style"))
     });
     let did_ok = DictionaryId::parse(b"\"dict-v1\"").is_ok();
+    let (dcb_rt_ok, dcz_rt_ok, dict_neg_framing_ok, dict_transcode_ok) = {
+        use marbhttp_body::codec::{
+            parse_dcb_header, parse_dcz_header, BoundedDecoder, BrotliSharedDictionary, CodecError, DcbDecoder, DcbEncoder, DczDecoder, DczEncoder, DecompressionGuardConfig, DCB_MAGIC, DCZ_MAGIC,
+        };
+        use marbhttp_body::{negotiate_transcoding_request, ContentTranscoder, TranscodeGuardReason, TranscodePolicy, TranscodeRequest};
+        use marbhttp_body_secure::SecureTranscodeConfig;
+        use marbhttp_header_secure::sig_crypto::Sha256;
+
+        fn drive_stream_codec<C: marbhttp_body::codec::StreamCodec>(mut codec: C, input: &[u8], in_step: usize, out_step: usize) -> Result<Vec<u8>, CodecError> {
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            let mut chunk_buf = vec![0u8; out_step.max(1)];
+            loop {
+                let end = pos.saturating_add(in_step.max(1)).min(input.len());
+                let is_eof = end == input.len();
+                let p = codec.process(&input[pos..end], &mut chunk_buf, is_eof)?;
+                pos += p.consumed;
+                out.extend_from_slice(&chunk_buf[..p.produced]);
+                if p.finished {
+                    return Ok(out);
+                }
+                if p.consumed == 0 && p.produced == 0 {
+                    return Err(CodecError::UnexpectedEof);
+                }
+            }
+        }
+
+        let dict_bytes = b"shared HTTP API response prefix: {\"status\":\"ok\",\"service\":\"marbhttp\",\"items\":[{\"id\":1,\"name\":\"alpha\"}]}";
+        let dict_sha = Sha256::digest(dict_bytes);
+        let payload = b"shared HTTP API response prefix: {\"status\":\"ok\",\"service\":\"marbhttp\",\"items\":[{\"id\":2,\"name\":\"beta\"},{\"id\":3,\"name\":\"gamma\"}]}";
+        let br_dict = BrotliSharedDictionary::new(dict_bytes).expect("valid brotli shared dictionary");
+
+        let dcb_wire = drive_stream_codec(DcbEncoder::new(br_dict.clone()), payload, 19, 17).unwrap_or_default();
+        let dcb_rt = dcb_wire.len() > 36
+            && dcb_wire[..4] == DCB_MAGIC
+            && dcb_wire[4..36] == dict_sha
+            && parse_dcb_header(&dcb_wire) == Some(dict_sha)
+            && drive_stream_codec(DcbDecoder::new(br_dict.clone()), &dcb_wire, dcb_wire.len(), 512).as_deref() == Ok(payload.as_slice())
+            && drive_stream_codec(DcbDecoder::new(br_dict.clone()), &dcb_wire, 7, 13).as_deref() == Ok(payload.as_slice());
+
+        let dcz_wire = DczEncoder::new(dict_bytes).and_then(|enc| drive_stream_codec(enc, payload, 19, 17)).unwrap_or_default();
+        let dcz_rt = dcz_wire.len() > 40
+            && dcz_wire[..8] == DCZ_MAGIC
+            && dcz_wire[8..40] == dict_sha
+            && parse_dcz_header(&dcz_wire) == Some(dict_sha)
+            && DczDecoder::new(dict_bytes).and_then(|dec| drive_stream_codec(dec, &dcz_wire, dcz_wire.len(), 512)).as_deref() == Ok(payload.as_slice())
+            && DczDecoder::new(dict_bytes).and_then(|dec| drive_stream_codec(dec, &dcz_wire, 7, 13)).as_deref() == Ok(payload.as_slice());
+
+        // Negative framing checks: wrong magic, wrong SHA-256 hash, truncated header/payload, oversized expansion.
+        let mut dcb_bad_magic = dcb_wire.clone();
+        if !dcb_bad_magic.is_empty() {
+            dcb_bad_magic[0] ^= 0x01;
+        }
+        let mut dcb_bad_hash = dcb_wire.clone();
+        if dcb_bad_hash.len() > 10 {
+            dcb_bad_hash[10] ^= 0x80;
+        }
+        let mut dcz_bad_magic = dcz_wire.clone();
+        if !dcz_bad_magic.is_empty() {
+            dcz_bad_magic[0] ^= 0x01;
+        }
+        let mut dcz_bad_hash = dcz_wire.clone();
+        if dcz_bad_hash.len() > 16 {
+            dcz_bad_hash[16] ^= 0x80;
+        }
+        let tight_guard = DecompressionGuardConfig::new().with_max_output_bytes(32).with_max_expansion_ratio(2).with_ratio_grace_bytes(0);
+        let neg_ok = parse_dcb_header(&dcb_bad_magic).is_none()
+            && parse_dcz_header(&dcz_bad_magic).is_none()
+            && parse_dcb_header(&dcb_wire[..20.min(dcb_wire.len())]).is_none()
+            && parse_dcz_header(&dcz_wire[..24.min(dcz_wire.len())]).is_none()
+            && drive_stream_codec(DcbDecoder::new(br_dict.clone()), &dcb_bad_magic, 64, 128) == Err(CodecError::InvalidData)
+            && drive_stream_codec(DcbDecoder::new(br_dict.clone()), &dcb_bad_hash, 64, 128) == Err(CodecError::InvalidData)
+            && drive_stream_codec(DcbDecoder::new(br_dict.clone()), &dcb_wire[..20.min(dcb_wire.len())], 64, 128) == Err(CodecError::UnexpectedEof)
+            && drive_stream_codec(DcbDecoder::new(br_dict.clone()), &dcb_wire[..dcb_wire.len().saturating_sub(2)], 64, 128).is_err()
+            && drive_stream_codec(BoundedDecoder::new(DcbDecoder::new(br_dict.clone()), tight_guard), &dcb_wire, 64, 128) == Err(CodecError::DecompressedTooLarge)
+            && DczDecoder::new(dict_bytes).and_then(|d| drive_stream_codec(d, &dcz_bad_magic, 64, 128)) == Err(CodecError::InvalidData)
+            && DczDecoder::new(dict_bytes).and_then(|d| drive_stream_codec(d, &dcz_bad_hash, 64, 128)) == Err(CodecError::InvalidData)
+            && DczDecoder::new(dict_bytes).and_then(|d| drive_stream_codec(d, &dcz_wire[..24.min(dcz_wire.len())], 64, 128)) == Err(CodecError::UnexpectedEof)
+            && DczDecoder::new(dict_bytes).and_then(|d| drive_stream_codec(d, &dcz_wire[..dcz_wire.len().saturating_sub(2)], 64, 128)).is_err()
+            && DczDecoder::new(dict_bytes).and_then(|d| drive_stream_codec(BoundedDecoder::new(d, tight_guard), &dcz_wire, 64, 128)) == Err(CodecError::DecompressedTooLarge);
+
+        // Dictionary transcoding rules: default pass-through guard vs opt-in dcb/dcz decode/encode planning & SecureTranscodeConfig.
+        use marbhttp_body::{codec::ContentEncoding, HeaderUpdates, TranscodeAction, TranscodePlan};
+        let mut avail_buf = [0u8; 64];
+        let mut avail_sink = SliceSink::new(&mut avail_buf);
+        let avail_enc_ok = AvailableDictionary::encode_hash(&dict_sha, &mut avail_sink).is_ok();
+        let default_pol = TranscodePolicy::new().with_min_compress_bytes(0);
+        let optin_pol = default_pol.with_allow_dictionary_transcode(true);
+        let req_dcb_in = TranscodeRequest::new().with_content_encoding(b"dcb").with_accept_encoding(b"identity").with_content_type(b"application/json").with_available_dictionary(avail_sink.as_slice());
+        let req_dcz_in = TranscodeRequest::new().with_content_encoding(b"dcz").with_accept_encoding(b"identity").with_content_type(b"application/json").with_available_dictionary(avail_sink.as_slice());
+        let default_guarded = negotiate_transcoding_request(&req_dcb_in, &default_pol).is_ok_and(|d| d.plan.is_pass_through() && d.guard_reason == Some(TranscodeGuardReason::CompressionDictionaryTransport))
+            && negotiate_transcoding_request(&req_dcz_in, &default_pol).is_ok_and(|d| d.plan.is_pass_through() && d.guard_reason == Some(TranscodeGuardReason::CompressionDictionaryTransport));
+        let sec_cfg = SecureTranscodeConfig::new().with_policy(optin_pol);
+        let optin_dcb_ok = negotiate_transcoding_request(&req_dcb_in, &optin_pol).is_ok_and(|dec| {
+            let plan = &dec.plan;
+            let dec_ok = dec.add_vary_available_dictionary
+                && plan.action == TranscodeAction::Decode(ContentEncoding::Br)
+                && matches!(SecureTranscodeConfig::new().transcoder_for_plan_with_dcb(plan, br_dict.clone(), CompressionLevel::Default), Err(CodecError::UnsupportedEncoding))
+                && sec_cfg.transcoder_for_plan_with_dcb(plan, br_dict.clone(), CompressionLevel::Default).and_then(|tc| drive_stream_codec(tc, &dcb_wire, 64, 256)).as_deref() == Ok(payload.as_slice());
+            let enc_plan = TranscodePlan {
+                origin: ContentEncoding::Identity,
+                target: ContentEncoding::Br,
+                action: TranscodeAction::Encode(ContentEncoding::Br),
+                headers: HeaderUpdates { content_encoding: Some("dcb"), add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
+            };
+            let raw_rej = ContentTranscoder::from_plan_with_guard(&enc_plan, CompressionLevel::Default, DecompressionGuardConfig::new()).is_err();
+            let enc_ok = sec_cfg
+                .transcoder_for_plan_with_dcb(&enc_plan, br_dict.clone(), CompressionLevel::Default)
+                .and_then(|tc| drive_stream_codec(tc, payload, 64, 256))
+                .and_then(|w| drive_stream_codec(DcbDecoder::new(br_dict.clone()), &w, 64, 256))
+                .as_deref()
+                == Ok(payload.as_slice());
+            dec_ok && raw_rej && enc_ok
+        });
+        let optin_dcz_ok = negotiate_transcoding_request(&req_dcz_in, &optin_pol).is_ok_and(|dec| {
+            let plan = &dec.plan;
+            let dec_ok = dec.add_vary_available_dictionary
+                && plan.action == TranscodeAction::Decode(ContentEncoding::Zstd)
+                && matches!(SecureTranscodeConfig::new().transcoder_for_plan_with_dcz(plan, dict_bytes, CompressionLevel::Default), Err(CodecError::UnsupportedEncoding))
+                && sec_cfg.transcoder_for_plan_with_dcz(plan, dict_bytes, CompressionLevel::Default).and_then(|tc| drive_stream_codec(tc, &dcz_wire, 64, 256)).as_deref() == Ok(payload.as_slice());
+            let enc_plan = TranscodePlan {
+                origin: ContentEncoding::Identity,
+                target: ContentEncoding::Zstd,
+                action: TranscodeAction::Encode(ContentEncoding::Zstd),
+                headers: HeaderUpdates { content_encoding: Some("dcz"), add_vary_accept_encoding: true, remove_content_length: true, weaken_etag: true },
+            };
+            let raw_rej = ContentTranscoder::from_plan_with_guard(&enc_plan, CompressionLevel::Default, DecompressionGuardConfig::new()).is_err();
+            let enc_ok = sec_cfg
+                .transcoder_for_plan_with_dcz(&enc_plan, dict_bytes, CompressionLevel::Default)
+                .and_then(|tc| drive_stream_codec(tc, payload, 64, 256))
+                .and_then(|w| DczDecoder::new(dict_bytes).and_then(|d| drive_stream_codec(d, &w, 64, 256)))
+                .as_deref()
+                == Ok(payload.as_slice());
+            dec_ok && raw_rej && enc_ok
+        });
+        (dcb_rt, dcz_rt, neg_ok, avail_enc_ok && default_guarded && optin_dcb_ok && optin_dcz_ok)
+    };
     r.check_all(
         "rfc9842_compression_dict",
         &[
@@ -1281,6 +1641,10 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
             ("rfc9842_use_as_dictionary_match_policy", uad_ok, "Use-As-Dictionary match & dest policy"),
             ("rfc9842_dictionary_id_parse", did_ok, "Dictionary-ID parse"),
             ("rfc9842_reject_short_hash", AvailableDictionary::parse(b":AAAA:").and_then(|a| a.decode_hash()).is_err(), "short Available-Dictionary rejected"),
+            ("rfc9842_dcb_wire_roundtrip", dcb_rt_ok, "RFC 9842 §4 dcb magic+SHA-256+Brotli one-shot & streaming roundtrip"),
+            ("rfc9842_dcz_wire_roundtrip", dcz_rt_ok, "RFC 9842 §5 dcz magic+SHA-256+Zstd one-shot & streaming roundtrip"),
+            ("rfc9842_dcb_dcz_negative_framing", dict_neg_framing_ok, "RFC 9842 dcb/dcz wrong magic, wrong hash, truncated frame & expansion guard"),
+            ("rfc9842_dictionary_transcoding_rules", dict_transcode_ok, "RFC 9842 dictionary transcoding pass-through guard, Vary & SecureTranscodeConfig"),
         ],
     );
 

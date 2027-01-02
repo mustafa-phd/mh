@@ -115,11 +115,6 @@ fn smoke_mutate_oracle(subdir: &str, modes: &[usize], mutator: MutatorFn, rounds
         assert!(n <= 512);
         for &idx in modes {
             if let Err(e) = (ORACLE_MODES[idx].verify)(&buf[..n]) {
-                // Pre-existing bench/src/diff_oracle.rs quirk: SetCookie::decode accepts malformed
-                // __Host-/__Secure- cookies that SetCookie::encode rejects with InsecurePrefix.
-                if ORACLE_MODES[idx].name == "header_map" && e.contains("typed sc fuzz: Encode(InsecurePrefix)") {
-                    continue;
-                }
                 panic!("mutated {subdir} round {r} failed mode {}: {e}", ORACLE_MODES[idx].name);
             }
         }
@@ -133,6 +128,11 @@ fn mutated_smoke_across_all_oracle_and_wire_stateful_targets() {
     smoke_mutate_oracle("fuzz_headers", &[2, 5, 6, 7], mutate_headers, 40);
     smoke_mutate_oracle("fuzz_h2_stateless", &[8], mutate_h2, 40);
     smoke_mutate_oracle("fuzz_h3_stateless", &[9], mutate_h3_wt, 40);
+
+    // Explicitly verify SetCookie::decode vs SetCookie::encode security prefix invariants on mutated inputs.
+    for bad_cookie in [b"__Host-sid=1; Path=/".as_slice(), b"__Host-sid=1; Secure; Domain=example.com; Path=/", b"__Secure-tok=abc", b"__Http-tok=abc; Secure", b"sid=1; SameSite=None", b"sid=1; Partitioned"] {
+        (ORACLE_MODES[2].verify)(bad_cookie).unwrap_or_else(|e| panic!("header_map oracle failed on {:?}: {e}", String::from_utf8_lossy(bad_cookie)));
+    }
 
     let h2_seeds = corpus_files("fuzz_h2_wire_stateful");
     let wt_seeds = corpus_files("fuzz_wt_h3_wire_stateful");
