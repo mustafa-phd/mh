@@ -1164,16 +1164,15 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
                             i = b1_end;
                             continue;
                         }
-                        // `if <lhs> > 0 { let <v> = <num> / <lhs>; <rest> }` -> `if let Some(<v>) = <num>.checked_div(<lhs>) { <rest> }`
-                        if !has_else
-                            && let Some(after_let) = body1.strip_prefix("let ")
+                        // `if <lhs> > 0 { let <v> = <num> / <lhs>; <rest> } [else ...]` -> `if let Some(<v>) = <num>.checked_div(<lhs>) { <rest> } [else ...]`
+                        if let Some(after_let) = body1.strip_prefix("let ")
                             && let Some((v, r_v)) = parse_ident(after_let)
                             && let Some(r_eq) = r_v.trim_start().strip_prefix('=')
                             && !r_eq.starts_with('=')
                             && let Some(semi_pos) = r_eq.find(';')
                             && let Some(num_expr) = r_eq[..semi_pos].trim().strip_suffix(&format!("/ {lhs}"))
                         {
-                            let num_t = num_expr.trim();
+                            let num_t = wrap_method_receiver(num_expr.trim());
                             let rest_body = &r_eq[semi_pos + 1..];
                             out.push_str(&format!("if let Some({v}) = {num_t}.checked_div({lhs}) {{{rest_body}\n                }}"));
                             i = b1_end;
@@ -1631,7 +1630,157 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
     }
     cur = normalize_if_chains(&out);
     cur = clean_mut_and_dead_assigns(&cur);
+    cur = bundle_too_many_arguments(&cur);
     cur
+}
+
+fn snake_to_pascal(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for part in name.split('_') {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let slice = s[start..idx].trim();
+                if !slice.is_empty() {
+                    parts.push(slice);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn parse_typed_fn_params(params_str: &str) -> Option<Vec<(bool, String, String)>> {
+    let mut params = Vec::new();
+    for part in split_top_level_commas(params_str) {
+        let colon = part.find(':')?;
+        let lhs = part[..colon].trim();
+        let ty = part[colon + 1..].trim();
+        let (is_mut, ident) = if let Some(rest) = lhs.strip_prefix("mut ") { (true, rest.trim()) } else { (false, lhs) };
+        if ident.is_empty() || !ident.bytes().all(is_ident_char) || ty.is_empty() {
+            return None;
+        }
+        params.push((is_mut, ident.to_string(), ty.to_string()));
+    }
+    Some(params)
+}
+
+/// Structurally bundles non-reference parameters of any function with > 7
+/// arguments into a typed `<FnName>Args` parameter struct so
+/// `clippy::too_many_arguments` stays clean without `#[allow(...)]`.
+fn bundle_too_many_arguments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 256);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if starts_with_kw(bytes, i, b"fn")
+            && let Some((fn_name, after_name)) = parse_ident(&src[i + 2..])
+            && after_name.trim_start().starts_with('(')
+        {
+            let p_start = src.len() - after_name.trim_start().len();
+            let p_end = skip_balanced_parens(bytes, p_start);
+            if p_end > p_start + 2
+                && let Some(params) = parse_typed_fn_params(&src[p_start + 1..p_end - 1])
+                && params.len() > 7
+            {
+                let mut value_params = Vec::new();
+                let mut ref_params = Vec::new();
+                for p in &params {
+                    if p.2.contains('&') {
+                        ref_params.push(p);
+                    } else {
+                        value_params.push(p);
+                    }
+                }
+                if value_params.len() >= 2
+                    && ref_params.len() < 7
+                    && let Some(brace_rel) = src[p_end..].find('{')
+                    && !src[p_end..p_end + brace_rel].contains(';')
+                {
+                    let brace_pos = p_end + brace_rel;
+                    let ret_sig = &src[p_end..brace_pos];
+                    let struct_name = format!("{}Args", snake_to_pascal(fn_name));
+
+                    // Determine visibility and indentation from what was already emitted in `out`.
+                    let line_start = out.rfind('\n').map_or(0, |p| p + 1);
+                    let line_prefix = &out[line_start..];
+                    let indent_len = line_prefix.len() - line_prefix.trim_start_matches([' ', '\t']).len();
+                    let indent = line_prefix[..indent_len].to_string();
+                    let vis_prefix = line_prefix[indent_len..].trim();
+                    let struct_vis = if vis_prefix.starts_with("pub") { format!("{vis_prefix} ") } else { String::new() };
+
+                    // Insert the parameter struct before any immediately preceding `///` doc-comment lines.
+                    let mut insert_pos = line_start;
+                    while insert_pos > 0 {
+                        let prev_nl = out[..insert_pos - 1].rfind('\n').map_or(0, |p| p + 1);
+                        if out[prev_nl..insert_pos].trim_start().starts_with("///") {
+                            insert_pos = prev_nl;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let mut struct_def = String::new();
+                    struct_def.push_str(&format!("{indent}{struct_vis}struct {struct_name} {{\n"));
+                    for (_, pname, pty) in &value_params {
+                        struct_def.push_str(&format!("{indent}    pub {pname}: {pty},\n"));
+                    }
+                    struct_def.push_str(&format!("{indent}}}\n"));
+                    out.insert_str(insert_pos, &struct_def);
+
+                    // Emit rewritten function signature and body destructuring.
+                    out.push_str(&format!("fn {fn_name}(\n{indent}    args: {struct_name},\n"));
+                    for (is_mut, pname, pty) in &ref_params {
+                        let mut_kw = if *is_mut { "mut " } else { "" };
+                        out.push_str(&format!("{indent}    {mut_kw}{pname}: {pty},\n"));
+                    }
+                    out.push_str(&format!("{indent}){ret_sig}{{\n{indent}    let {struct_name} {{\n"));
+                    for (is_mut, pname, _) in &value_params {
+                        let mut_kw = if *is_mut { "mut " } else { "" };
+                        out.push_str(&format!("{indent}        {mut_kw}{pname},\n"));
+                    }
+                    out.push_str(&format!("{indent}    }} = args;"));
+                    i = brace_pos + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().expect("valid UTF-8 char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn collect_rattle_crates(rattle_root: &Path) -> Vec<(String, PathBuf)> {
