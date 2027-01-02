@@ -412,7 +412,7 @@ mod linux_transport {
     use std::collections::HashMap;
     #[cfg(not(feature = "h3-quic"))]
     use std::io;
-    use std::io::{ErrorKind, Read, Write};
+    use std::io::{ErrorKind, IoSlice, Read, Write};
     #[cfg(not(feature = "h3-quic"))]
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
     use std::net::{TcpListener, TcpStream};
@@ -620,7 +620,7 @@ mod linux_transport {
         }
     }
 
-    use bench::epoll_util::{bind_reuseport_listener, ConnSlab, Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
+    use bench::epoll_util::{bind_reuseport_listener, check_socket_error, connect_nonblocking, ConnSlab, Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
     use marbhttp_header::span::{parse_response_secure_default, Response as SpanResp, SecureResponseStatus};
     use std::collections::VecDeque;
 
@@ -680,6 +680,149 @@ mod linux_transport {
         true
     }
 
+    pub(crate) fn flush_vectored_or_queue(stream: &mut TcpStream, head: &[u8], body: &[u8], wbuf: &mut Vec<u8>, woff: &mut usize) -> bool {
+        let pending_len = wbuf.len().saturating_sub(*woff);
+        let total = pending_len + head.len() + body.len();
+        if total == 0 {
+            return true;
+        }
+        let mut written = 0usize;
+        while written < total {
+            let pending = &wbuf[*woff..];
+            let segs = [pending, head, body];
+            let mut iov = [IoSlice::new(&[]); 3];
+            let mut iov_len = 0usize;
+            let mut skip = written;
+            for seg in segs {
+                if seg.is_empty() {
+                    continue;
+                }
+                if skip >= seg.len() {
+                    skip -= seg.len();
+                } else {
+                    iov[iov_len] = IoSlice::new(&seg[skip..]);
+                    iov_len += 1;
+                    skip = 0;
+                }
+            }
+            if iov_len == 0 {
+                break;
+            }
+            match stream.write_vectored(&iov[..iov_len]) {
+                Ok(0) => return false,
+                Ok(n) => written += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        if written >= total {
+            wbuf.clear();
+            *woff = 0;
+            return true;
+        }
+        if written >= pending_len {
+            let rem_off = written - pending_len;
+            wbuf.clear();
+            *woff = 0;
+            if rem_off < head.len() {
+                wbuf.extend_from_slice(&head[rem_off..]);
+                wbuf.extend_from_slice(body);
+            } else {
+                wbuf.extend_from_slice(&body[rem_off - head.len()..]);
+            }
+        } else {
+            *woff += written;
+            wbuf.extend_from_slice(head);
+            wbuf.extend_from_slice(body);
+        }
+        true
+    }
+
+    fn flush_vectored_repeated(stream: &mut TcpStream, resp: &[u8], mut count: usize, wbuf: &mut Vec<u8>, woff: &mut usize) -> bool {
+        const MAX_BATCH: usize = 16;
+        while count > 0 {
+            let batch = count.min(MAX_BATCH);
+            let pending_len = wbuf.len().saturating_sub(*woff);
+            let total = pending_len + batch * resp.len();
+            let mut written = 0usize;
+            while written < total {
+                let pending = &wbuf[*woff..];
+                let mut iov = [IoSlice::new(&[]); MAX_BATCH + 1];
+                let mut iov_len = 0usize;
+                let mut skip = written;
+                if !pending.is_empty() {
+                    if skip >= pending.len() {
+                        skip -= pending.len();
+                    } else {
+                        iov[iov_len] = IoSlice::new(&pending[skip..]);
+                        iov_len += 1;
+                        skip = 0;
+                    }
+                }
+                for _ in 0..batch {
+                    if skip >= resp.len() {
+                        skip -= resp.len();
+                    } else {
+                        iov[iov_len] = IoSlice::new(&resp[skip..]);
+                        iov_len += 1;
+                        skip = 0;
+                    }
+                }
+                if iov_len == 0 {
+                    break;
+                }
+                match stream.write_vectored(&iov[..iov_len]) {
+                    Ok(0) => return false,
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            if written >= total {
+                wbuf.clear();
+                *woff = 0;
+                count -= batch;
+            } else {
+                if written >= pending_len {
+                    let rem_off = written - pending_len;
+                    wbuf.clear();
+                    *woff = 0;
+                    let full_written = rem_off / resp.len();
+                    let partial_off = rem_off % resp.len();
+                    if partial_off > 0 {
+                        wbuf.extend_from_slice(&resp[partial_off..]);
+                        for _ in (full_written + 1)..count {
+                            wbuf.extend_from_slice(resp);
+                        }
+                    } else {
+                        for _ in full_written..count {
+                            wbuf.extend_from_slice(resp);
+                        }
+                    }
+                } else {
+                    *woff += written;
+                    for _ in 0..count {
+                        wbuf.extend_from_slice(resp);
+                    }
+                }
+                return true;
+            }
+        }
+        if *woff < wbuf.len() {
+            return flush_nonblocking(stream, wbuf, woff);
+        }
+        true
+    }
+
+    #[inline]
+    fn format_h1_proxy_resp_head(buf: &mut [u8; 160], body_len: usize) -> usize {
+        let mut cur = std::io::Cursor::new(&mut buf[..]);
+        let _ = write!(cur, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: keep-alive\r\n\r\n");
+        cur.position() as usize
+    }
+
     struct H1EpollConn {
         stream: TcpStream,
         rbuf: Vec<u8>,
@@ -711,18 +854,19 @@ mod linux_transport {
                 return false;
             }
             let mut pos = 0usize;
+            let mut ready_resps = 0usize;
             while pos < self.filled {
                 match parse_request_secure_default(&self.rbuf[pos..self.filled], &mut self.req) {
                     Ok(SecureStatus::Complete(out)) => {
                         pos += out.consumed;
-                        self.wbuf.extend_from_slice(self.resp);
+                        ready_resps += 1;
                     }
                     Ok(SecureStatus::Partial) => break,
                     Err(_) => return false,
                 }
             }
             consume_buf(&mut self.rbuf, &mut self.filled, pos);
-            if !flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff) {
+            if !flush_vectored_repeated(&mut self.stream, self.resp, ready_resps, &mut self.wbuf, &mut self.woff) {
                 return false;
             }
             !peer_closed || self.wants_write()
@@ -1059,6 +1203,7 @@ mod linux_transport {
         filled: usize,
         resp: SpanResp,
         want_w: bool,
+        connecting: bool,
     }
 
     fn parse_complete_upstream_body(buf: &[u8], resp: &mut SpanResp) -> Result<Option<(usize, usize, usize)>, ()> {
@@ -1134,25 +1279,25 @@ mod linux_transport {
                 ep.del(fd);
                 upstreams.remove(up_tok);
             }
-            // Slow path: dial a fresh upstream socket and register it once in epoll.
-            let Ok(mut stream) = TcpStream::connect(up_addr) else {
+            // Slow path: dial a fresh non-blocking upstream socket and register it once in epoll.
+            let Ok((mut stream, connected)) = connect_nonblocking(up_addr) else {
                 return false;
             };
-            let _ = stream.set_nodelay(true);
-            if stream.set_nonblocking(true).is_err() {
-                return false;
-            }
             let mut woff = 0usize;
-            if !flush_nonblocking(&mut stream, &mut fwd_req, &mut woff) {
-                return false;
-            }
-            let want_w = woff < fwd_req.len();
+            let (connecting, want_w) = if connected {
+                if !flush_nonblocking(&mut stream, &mut fwd_req, &mut woff) {
+                    return false;
+                }
+                (false, woff < fwd_req.len())
+            } else {
+                (true, true)
+            };
             let fd = stream.as_raw_fd();
             let mut mask = EPOLLIN | EPOLLRDHUP;
             if want_w {
                 mask |= EPOLLOUT;
             }
-            let up_tok = upstreams.insert(ProxyUpstream { stream, client_tok: Some(cli_tok), wbuf: fwd_req, woff, rbuf: vec![0u8; 2048], filled: 0, resp: SpanResp::default(), want_w });
+            let up_tok = upstreams.insert(ProxyUpstream { stream, client_tok: Some(cli_tok), wbuf: fwd_req, woff, rbuf: vec![0u8; 2048], filled: 0, resp: SpanResp::default(), want_w, connecting });
             if ep.add(fd, mask, up_tok | UPSTREAM_TOKEN_BIT).is_err() {
                 upstreams.remove(up_tok);
                 return false;
@@ -1280,13 +1425,28 @@ mod linux_transport {
                         if let Some(cli_tok) = up.client_tok {
                             let mut up_alive = true;
                             let mut body_span: Option<(usize, usize, usize)> = None;
-                            if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
-                                up_alive = false;
+                            if up.connecting {
+                                if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 {
+                                    up_alive = false;
+                                } else if (ev_bits & EPOLLOUT) != 0 {
+                                    if check_socket_error(up.stream.as_raw_fd()).is_err() {
+                                        up_alive = false;
+                                    } else {
+                                        up.connecting = false;
+                                        if !flush_nonblocking(&mut up.stream, &mut up.wbuf, &mut up.woff) {
+                                            up_alive = false;
+                                        }
+                                    }
+                                }
+                            } else {
+                                if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
+                                    up_alive = false;
+                                }
+                                if up_alive && (ev_bits & EPOLLOUT) != 0 && !flush_nonblocking(&mut up.stream, &mut up.wbuf, &mut up.woff) {
+                                    up_alive = false;
+                                }
                             }
-                            if up_alive && (ev_bits & EPOLLOUT) != 0 && !flush_nonblocking(&mut up.stream, &mut up.wbuf, &mut up.woff) {
-                                up_alive = false;
-                            }
-                            if up_alive && (ev_bits & (EPOLLIN | EPOLLRDHUP)) != 0 {
+                            if up_alive && !up.connecting && (ev_bits & (EPOLLIN | EPOLLRDHUP)) != 0 {
                                 let (ok, closed) = read_into_buf(&mut up.stream, &mut up.rbuf, &mut up.filled);
                                 if !ok {
                                     up_alive = false;
@@ -1306,10 +1466,12 @@ mod linux_transport {
                                 }
                             }
                             if let Some((body_start, body_end, consumed)) = body_span {
+                                let mut cli_write_ok = true;
                                 if let Some(cli) = clients.get_mut(cli_tok) {
                                     let body = &up.rbuf[body_start..body_end];
-                                    let _ = write!(cli.wbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len());
-                                    cli.wbuf.extend_from_slice(body);
+                                    let mut hdr_buf = [0u8; 160];
+                                    let hdr_len = format_h1_proxy_resp_head(&mut hdr_buf, body.len());
+                                    cli_write_ok = flush_vectored_or_queue(&mut cli.stream, &hdr_buf[..hdr_len], body, &mut cli.wbuf, &mut cli.woff);
                                 }
                                 consume_buf(&mut up.rbuf, &mut up.filled, consumed);
                                 up.client_tok = None;
@@ -1327,13 +1489,13 @@ mod linux_transport {
                                 if remove_up {
                                     ep.del(up.stream.as_raw_fd());
                                 }
-                                done_cli = Some((cli_tok, true));
+                                done_cli = Some((cli_tok, cli_write_ok));
                             } else if !up_alive {
                                 ep.del(up.stream.as_raw_fd());
                                 remove_up = true;
                                 done_cli = Some((cli_tok, false));
                             } else {
-                                let want_w = up.woff < up.wbuf.len();
+                                let want_w = up.connecting || up.woff < up.wbuf.len();
                                 if want_w != up.want_w {
                                     up.want_w = want_w;
                                     let mut mask = EPOLLIN | EPOLLRDHUP;
@@ -3370,6 +3532,41 @@ mod tests {
         let blocking_cfg = RunCfg { transport: TcpTransport::Blocking, ..cfg };
         let h1_blk = run_h1_keepalive_bench(blocking_cfg).expect("blocking h1 bench");
         assert_eq!(h1_blk.requests, 32);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_epoll_nonblocking_connect_and_vectored_write() {
+        use bench::epoll_util::{check_socket_error, connect_nonblocking, Epoll, EpollEvent, EPOLLOUT};
+        use std::os::fd::AsRawFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let (mut cli, immediate) = connect_nonblocking(addr).expect("nonblocking connect");
+        if !immediate {
+            let ep = Epoll::new().expect("epoll");
+            ep.add(cli.as_raw_fd(), EPOLLOUT, 1).expect("epoll add");
+            let mut evs = [EpollEvent { events: 0, data: 0 }; 4];
+            let n = ep.wait(&mut evs, 1000).expect("epoll wait");
+            assert!(n >= 1);
+            check_socket_error(cli.as_raw_fd()).expect("SO_ERROR ok");
+        }
+        let (mut srv, _) = listener.accept().expect("accept");
+        srv.set_read_timeout(Some(Duration::from_secs(2))).expect("read timeout");
+
+        let mut wbuf = b"PRE:".to_vec();
+        let mut woff = 0usize;
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        let body = b"hello";
+        assert!(linux_transport::flush_vectored_or_queue(&mut cli, head, body, &mut wbuf, &mut woff));
+        assert!(wbuf.is_empty() && woff == 0);
+
+        let mut got = vec![0u8; 4 + head.len() + body.len()];
+        srv.read_exact(&mut got).expect("read vectored payload");
+        let mut expected = Vec::from(b"PRE:".as_slice());
+        expected.extend_from_slice(head);
+        expected.extend_from_slice(body);
+        assert_eq!(got, expected);
     }
 
     #[cfg(all(target_os = "linux", not(feature = "h3-quic")))]

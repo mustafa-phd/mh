@@ -1557,17 +1557,17 @@ if os.path.isdir(rattle_root):
         if os.path.isfile(specs_file):
             with open(specs_file, "r", encoding="utf-8") as sfh:
                 rattle_antt_specs += sum(1 for ln in sfh if antt_spec_re.match(ln))
-    if rattle_antt_specs < 2150:
+    if rattle_antt_specs < 2400:
         errors.append(
-            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < Wave 124-F10 baseline 2150"
+            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < Wave 124-G13 baseline 2400"
         )
-    if rattle_total_kernels < 2100:
+    if rattle_total_kernels < 2200:
         errors.append(
-            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < Wave 124-F10 baseline 2100"
+            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < Wave 124-G13 baseline 2200"
         )
-    if citations_checked < 3500:
+    if citations_checked < 3700:
         errors.append(
-            f"rattle-citations-regression: citations_checked={citations_checked} < Wave 124-F10 baseline 3500"
+            f"rattle-citations-regression: citations_checked={citations_checked} < Wave 124-G13 baseline 3700"
         )
 
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
