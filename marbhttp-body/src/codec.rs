@@ -4623,7 +4623,7 @@ mod deflate_enc {
     const TOK_CAP: usize = 16384;
     const MAX_STORED_BLOCK: usize = 65535;
     type DeflateHashChain = HashChain<HASH_BITS, WIN_SIZE, WIN_SIZE, MAX_MATCH, u16>;
-    static FIXED_LITLEN: super::Aligned64<([u16; 286], [u8; 286])> = {
+    static FIXED_LITLEN: ([u16; 286], [u8; 286]) = {
         let mut codes = [0u16; 286];
         let mut lens = [0u8; 286];
         let mut sym = 0usize;
@@ -4641,22 +4641,22 @@ mod deflate_enc {
             lens[sym] = len;
             sym += 1;
         }
-        super::Aligned64((codes, lens))
+        (codes, lens)
     };
-    static LEN_CODE_TABLE: super::Aligned64<[u8; 259]> = {
-        let mut t = [0u8; 259];
+    static LEN_CODE_TABLE: [u8; 256] = {
+        let mut t = [0u8; 256];
         let mut idx = 0usize;
         while idx < 29 {
             let base = DEFLATE_TABLES.len_base[idx] as usize;
             let end = if idx == 28 { 259 } else { DEFLATE_TABLES.len_base[idx + 1] as usize };
             let mut l = base;
             while l < end {
-                t[l] = idx as u8;
+                t[l - MIN_MATCH] = idx as u8;
                 l += 1;
             }
             idx += 1;
         }
-        super::Aligned64(t)
+        t
     };
     #[inline(always)]
     fn dist_code_index(dist: usize) -> usize {
@@ -4774,7 +4774,7 @@ mod deflate_enc {
         }
         #[inline(always)]
         fn record_match(&mut self, len: usize, dist: usize) {
-            let lidx = usize::from(LEN_CODE_TABLE.0[len]);
+            let lidx = usize::from(LEN_CODE_TABLE[len - MIN_MATCH]);
             self.lit[257 + lidx] += 1;
             self.extra_bits += u64::from(DEFLATE_TABLES.len_extra[lidx]);
             let didx = dist_code_index(dist);
@@ -5026,7 +5026,7 @@ mod deflate_enc {
                     let len = usize::from(t - 256) + MIN_MATCH;
                     let dist = usize::from(tokens[i + 1]) + 1;
                     i += 2;
-                    let lidx = usize::from(LEN_CODE_TABLE.0[len]);
+                    let lidx = usize::from(LEN_CODE_TABLE[len - MIN_MATCH]);
                     let lsym = 257 + lidx;
                     let llen = lit_lens[lsym];
                     let lextra = DEFLATE_TABLES.len_extra[lidx];
@@ -5149,7 +5149,7 @@ mod deflate_enc {
         fn write_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], raw: &[u8], freqs: &BlockFreqsBuf, is_final: bool) {
             let (lit_freq, extra_bits, match_count) = (&freqs.lit, freqs.extra_bits, freqs.match_count);
             let raw_len = raw.len();
-            let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.0 .1) + (match_count as u64) * 5;
+            let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.1) + (match_count as u64) * 5;
             let stored_bits = if raw_len <= MAX_STORED_BLOCK {
                 let pad = (8 - ((usize::from(*bit_len) + 3) & 7)) & 7;
                 3u64 + pad as u64 + 32 + (raw_len as u64) * 8
@@ -5168,7 +5168,7 @@ mod deflate_enc {
             } else {
                 let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
                 bw.put_bits_fast(u32::from(is_final) | 0b010, 3);
-                Self::emit_tokens::<false, _>(&mut bw, tokens, (&FIXED_LITLEN.0 .0, &FIXED_LITLEN.0 .1), (&[0u16; 30], &[5u8; 30]));
+                Self::emit_tokens::<false, _>(&mut bw, tokens, (&FIXED_LITLEN.0, &FIXED_LITLEN.1), (&[0u16; 30], &[5u8; 30]));
                 (*bit_buf, *bit_len) = bw.into_parts();
             }
         }
@@ -5355,9 +5355,9 @@ mod deflate_enc {
                 put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
                 for &b in input {
                     let s = usize::from(b);
-                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0 .0[s]), FIXED_LITLEN.0 .1[s]);
+                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0[s]), FIXED_LITLEN.1[s]);
                 }
-                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0 .0[256]), FIXED_LITLEN.0 .1[256]);
+                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0[256]), FIXED_LITLEN.1[256]);
                 self.flush_bits();
                 self.finished_encoding = true;
                 return Ok(self.finish_drain(output, out_pos, input.len()));
