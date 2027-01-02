@@ -440,18 +440,30 @@ define_dispatch! {
 pub(crate) const SEC_NATIVE_HOST0_VALID_BIT: u64 = 1u64 << 45;
 #[cfg(target_arch = "x86_64")]
 macro_rules! def_try_native {
+    (@disp $len:expr, $a5:expr, $a5_avx2:expr, $a2:expr, $fb:expr) => {
+        simd_cfg_dispatch! {
+            x86_64_avx512: dispatch_avx512!(@u $a5), x86_64_avx2: if $len >= 80 && (feature_bits() & FEAT_AVX512) != 0 { $a5_avx2 } else { dispatch_avx2!(@u $a2) },
+            x86_64_sse42: try_x86_64_simd!($a5, $a2, $fb), x86_64_none: try_x86_64_simd!($a5, $a2, $fb),
+            x86_avx2: $fb, x86_sse42: $fb, x86_none: $fb, aarch64: $fb, other: $fb,
+        }
+    };
     (sec $($fn:ident, $Msg:ident, $a512:ident, $a2:ident);+ $(;)?) => {$(
         #[inline(always)]
         pub(crate) fn $fn<const N: usize>(pre: &[u8], o: &mut crate::span::$Msg<N>) -> (u64, u64) {
-            let _ = (&pre, &o);
             let hdrs = slice_as_uninit_mut(&mut o.headers);
-            try_x86_64_simd!($a512(pre, hdrs, &mut o.count), $a2(pre, hdrs, &mut o.count), (0, 0))
+            def_try_native!(@disp pre.len(), $a512(pre, hdrs, &mut o.count), dispatch_avx512!(@u $a512(pre, hdrs, &mut o.count)), $a2(pre, hdrs, &mut o.count), (0, 0))
         }
     )+};
-    (plain $($fn:ident, $Msg:ident, $with:ident, $a512:ident, $a2:ident, $fb:ident);+ $(;)?) => {$(
+    (plain $($fn:ident, $Msg:ident, $Head:ident, ($($f:ident),+), $a512:ident, $a2:ident, $fb:ident);+ $(;)?) => {$(
         #[inline(always)]
         pub(crate) fn $fn<const N: usize>(b: &[u8], o: &mut crate::span::$Msg<N>) -> Result<usize, Error> {
-            $with(o, |h, hdrs| try_x86_64_simd!($a512(b, h, hdrs), $a2(b, h, hdrs), $fb(b, h, hdrs)))
+            let (mut h, hdrs) = ($Head { count: o.count.min(N), ..$Head::default() }, slice_as_uninit_mut(&mut o.headers));
+            let r = def_try_native!(
+                @disp b.len(), $a512(b, &mut h, hdrs), call_head(&mut h, |x| dispatch_avx512!(@u $a512(b, x, hdrs))),
+                $a2(b, &mut h, hdrs), $fb(b, &mut h, hdrs)
+            );
+            ($(o.$f,)+) = ($(h.$f,)+);
+            r
         }
     )+};
 }
@@ -462,8 +474,8 @@ def_try_native!(
 );
 #[cfg(target_arch = "x86_64")]
 def_try_native!(
-    plain try_parse_request_native_or, RequestN, with_req_head, parse_request_native_avx512, parse_request_native_avx2, parse_request_native_fallback;
-    try_parse_response_native_or, ResponseN, with_resp_head, parse_response_native_avx512, parse_response_native_avx2, parse_response_native_fallback;
+    plain try_parse_request_native_or, RequestN, RequestHead, (method, path, version, count), parse_request_native_avx512, parse_request_native_avx2, parse_request_native_fallback;
+    try_parse_response_native_or, ResponseN, ResponseHead, (version, code, reason, count), parse_response_native_avx512, parse_response_native_avx2, parse_response_native_fallback;
 );
 pub type CompatReqNative<'b> = Result<(&'b str, &'b str, u8, usize, usize), Error>;
 pub type CompatRespNative<'b> = Result<(u8, u16, &'b str, usize, usize), Error>;

@@ -365,6 +365,8 @@ cfg_tier!(avx2 macro_rules! avx2_blank_hit32 {
 
 #[forbid(unsafe_code)]
 mod safe_plan {
+    #[cfg(target_arch = "x86_64")]
+    use super::parse_headers_post_ctl_tail;
     use super::InitBuf;
     use super::{
         dispatch_parse, dispatch_parse_response, find_blank_line, for_each_checked_header_swar, name_eq_ci_unchecked, pack_fused, pack_fused_err, read_le_u16, swar_parse_headers_into_const,
@@ -372,8 +374,6 @@ mod safe_plan {
     };
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     use super::{ipv6_struct_valid, port_valid_fast};
-    #[cfg(target_arch = "x86_64")]
-    use super::{parse_headers_post_ctl_tail, slice_as_uninit_mut};
     use crate::span::{Error, Header, ParseCursor, RequestHead, ResponseHead, Span};
     use core::mem::MaybeUninit;
     use marbhttp_header_secure::HeadMeta;
@@ -569,19 +569,6 @@ mod safe_plan {
             clear_tail_uninit_if(headers, cnt, prev);
             r
         }
-        macro_rules! def_with_head {
-            ($fn:ident, $Msg:ident, $Head:ident, ($($f:ident),+)) => {
-                #[inline(always)]
-                pub(crate) fn $fn<const N: usize>(o: &mut crate::span::$Msg<N>, f: impl FnOnce(&mut $Head, &mut [MaybeUninit<Header>]) -> Result<usize, Error>) -> Result<usize, Error> {
-                    let mut h = $Head { count: o.count.min(N), ..$Head::default() };
-                    let r = f(&mut h, slice_as_uninit_mut(&mut o.headers));
-                    ($(o.$f,)+) = ($(h.$f,)+);
-                    r
-                }
-            };
-        }
-        def_with_head!(with_req_head, RequestN, RequestHead, (method, path, version, count));
-        def_with_head!(with_resp_head, ResponseN, ResponseHead, (version, code, reason, count));
         #[inline(always)]
         pub(crate) fn finish_native_req(o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], mlen: usize, pe: usize, ver: u8, prev: usize, cnt: usize) {
             let ps = mlen + 1;
@@ -631,6 +618,13 @@ mod safe_plan {
             }
         }
         #[inline(always)]
+        pub(crate) fn call_head<H: Copy>(o: &mut H, f: impl FnOnce(&mut H) -> Result<usize, Error>) -> Result<usize, Error> {
+            let mut tmp = *o;
+            let r = f(&mut tmp);
+            *o = tmp;
+            r
+        }
+        #[inline(always)]
         pub(crate) fn finish_native_req_ctl(
             b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], (mlen, pe, ver, prev): (usize, usize, u8, usize), res: Result<(usize, usize), (usize, usize)>,
         ) -> Result<usize, Error> {
@@ -639,7 +633,7 @@ mod safe_plan {
                     finish_native_req(o, headers, mlen, pe, ver, prev, cnt);
                     Ok(end)
                 }
-                Err(bail) => parse_native_long_bail(b, o, headers, prev, bail, |x, hs, cnt| finish_native_req(x, hs, mlen, pe, ver, prev, cnt), crate::span::reset_request_head),
+                Err(bail) => call_head(o, |h| parse_native_long_bail(b, h, headers, prev, bail, |x, hs, cnt| finish_native_req(x, hs, mlen, pe, ver, prev, cnt), crate::span::reset_request_head)),
             }
         }
         #[inline(always)]
