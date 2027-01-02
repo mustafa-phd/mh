@@ -176,35 +176,66 @@ mod alloc_tests {
 
     #[test]
     fn brotli_decoder_reference_vectors_from_libbrotlienc_1byte_streaming() {
-        let prose = b"The quick brown fox jumps over the lazy dog. HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"message\":\"Hello from the static dictionary and transforms!\",\"status\":\"ok\",\"items\":[\"alpha\",\"beta\",\"gamma\",\"delta\"]}";
+        let prose = concat!(
+            "The quick brown fox jumps over the lazy dog. HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json; charset=utf-8\r\n\r\n",
+            "{\"message\":\"Hello from the static dictionary and transforms!\",\"status\":\"ok\",\"items\":[\"alpha\",\"beta\",\"gamma\",\"delta\"]}"
+        )
+        .as_bytes();
         let mixed = b"<html><body><h1>Welcome to the HTTP server</h1><p>This is a test of the Brotli decompression engine with static dictionary words, transforms, and context modeling.</p></body></html>\n".repeat(4);
 
         let vectors: [(&str, &[u8], &str); 6] = [
             ("empty", b"".as_slice(), "06"),
             (
                 "prose-q0",
-                prose.as_slice(),
-                "8b718054686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e20485454502f312e3120323030204f4b0d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e3b20636861727365743d7574662d380d0a0d0a7b226d657373616765223a2248656c6c6f2066726f6d20746865207374617469632064696374696f6e61727920616e64207472616e73666f726d7321222c22737461747573223a226f6b222c226974656d73223a5b22616c706861222c2262657461222c2267616d6d61222c2264656c7461225d7d03",
+                prose,
+                concat!(
+                    "8b718054686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e20",
+                    "485454502f312e3120323030204f4b0d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e3b",
+                    "20636861727365743d7574662d380d0a0d0a7b226d657373616765223a2248656c6c6f2066726f6d2074686520737461",
+                    "7469632064696374696f6e61727920616e64207472616e73666f726d7321222c22737461747573223a226f6b222c2269",
+                    "74656d73223a5b22616c706861222c2262657461222c2267616d6d61222c2264656c7461225d7d03"
+                ),
             ),
             (
                 "prose-q1",
-                prose.as_slice(),
-                "8b71000080aaaaaaeaff6e0076b88bcbd97c8b938339c4c92f0ee0878883dd1cfc20ae2666a6eeaa2aea2a6211611110e084dbc12d0c10c3f078313c6c8c39b644d40fddc4f09abd7bc2bdc87782417ee031c7ac205f5cc0268640bf0bf4326ee0dc759fdbfd660f6fbb1d7c5ceaea24c938d9ba5b32b7403907efc8bca4ed43251dc14d5494ed7db6617da8abbafac3c8aa3432b678e610048622f16a821a9977d07b37c292ca02947ab0424907295157d8608fe3acd8a23cb1416f1c15db2b52c81361837736a58e142361833d0723bcfd0f",
+                prose,
+                concat!(
+                    "8b71000080aaaaaaeaff6e0076b88bcbd97c8b938339c4c92f0ee0878883dd1cfc20ae2666a6eeaa2aea2a6211611110",
+                    "e084dbc12d0c10c3f078313c6c8c39b644d40fddc4f09abd7bc2bdc87782417ee031c7ac205f5cc0268640bf0bf4326e",
+                    "e0dc759fdbfd660f6fbb1d7c5ceaea24c938d9ba5b32b7403907efc8bca4ed43251dc14d5494ed7db6617da8abbafac3",
+                    "c8aa3432b678e610048622f16a821a9977d07b37c292ca02947ab0424907295157d8608fe3acd8a23cb1416f1c15db2b",
+                    "52c81361837736a58e142361833d0723bcfd0f"
+                ),
             ),
             (
                 "prose-q6",
-                prose.as_slice(),
-                "1be30000c48079f521f4dbe5b1b98b6d0fd29607ec7d94444958d65d12d0703ad4c95c07b5cdc16117debeb3a620b35dcda1f91793cbf179c0e2f8c2e6be3f5d717ccc2f33305e76e3cf1bb3e35207c76158ba457da34864a13ed1967bb8d02062cdc3553082fb6da1d9fcd897ea4197e139a1b0945dd860f13ab421fa05ef72eaaa5065dee37ea5cbe3962a3f5f9a743b6ebf5325d8932a97e3fd3ed0a0cefe1f",
+                prose,
+                concat!(
+                    "1be30000c48079f521f4dbe5b1b98b6d0fd29607ec7d94444958d65d12d0703ad4c95c07b5cdc16117debeb3a620b35d",
+                    "cda1f91793cbf179c0e2f8c2e6be3f5d717ccc2f33305e76e3cf1bb3e35207c76158ba457da34864a13ed1967bb8d020",
+                    "62cdc3553082fb6da1d9fcd897ea4197e139a1b0945dd860f13ab421fa05ef72eaaa5065dee37ea5cbe3962a3f5f9a74",
+                    "3b6ebf5325d8932a97e3fd3ed0a0cefe1f"
+                ),
             ),
             (
                 "prose-q11",
-                prose.as_slice(),
-                "1be300002c07ec26fc9bb8141d556b6a8e51b0261a9c7b3c82d44b4f5468324661ef6d5b57dd19bfde0bd191d2d051a508ce56eab87425485d1f6cc0014d3c7210a76e4bf521d5ff8783511141dbc4a01892c95055b7797978097e732a1525a5fe7148d745681778940494d3f90f24ebcf58b8ec7a43567c81e93e038674ec7f9a45589572fd9387de88eb344fa99d82ae114b67b81335514fe26cd35475b2f2b3d665b930228444aff8",
+                prose,
+                concat!(
+                    "1be300002c07ec26fc9bb8141d556b6a8e51b0261a9c7b3c82d44b4f5468324661ef6d5b57dd19bfde0bd191d2d051a5",
+                    "08ce56eab87425485d1f6cc0014d3c7210a76e4bf521d5ff8783511141dbc4a01892c95055b7797978097e732a1525a5",
+                    "fe7148d745681778940494d3f90f24ebcf58b8ec7a43567c81e93e038674ec7f9a45589572fd9387de88eb344fa99d82",
+                    "ae114b67b81335514fe26cd35475b2f2b3d665b930228444aff8"
+                ),
             ),
             (
                 "mixed-q11",
                 mixed.as_slice(),
-                "1bd702602c0eec58e981cb35adbe0e2383a3533c3e09e24657656f0d7296c6462707ecf52f280adb226f212502e90daf435623c7049c4303e608e1a813c86fac19cc2ad55a55320949c53c87fefe51a2c6f3648070544fdaa76800187084e580a9720186453afddc6e03",
+                concat!(
+                    "1bd702602c0eec58e981cb35adbe0e2383a3533c3e09e24657656f0d7296c6462707ecf52f280adb226f212502e90daf",
+                    "435623c7049c4303e608e1a813c86fac19cc2ad55a55320949c53c87fefe51a2c6f3648070544fdaa76800187084e580",
+                    "a9720186453afddc6e03"
+                ),
             ),
         ];
 
@@ -238,7 +269,12 @@ mod alloc_tests {
         }
 
         // Window size limit enforcement (WBITS=22 => 4 MiB window > 64 KiB cap).
-        let prose_q11 = decode_hex("1be300002c07ec26fc9bb8141d556b6a8e51b0261a9c7b3c82d44b4f5468324661ef6d5b57dd19bfde0bd191d2d051a508ce56eab87425485d1f6cc0014d3c7210a76e4bf521d5ff8783511141dbc4a01892c95055b7797978097e732a1525a5fe7148d745681778940494d3f90f24ebcf58b8ec7a43567c81e93e038674ec7f9a45589572fd9387de88eb344fa99d82ae114b67b81335514fe26cd35475b2f2b3d665b930228444aff8");
+        let prose_q11 = decode_hex(concat!(
+            "1be300002c07ec26fc9bb8141d556b6a8e51b0261a9c7b3c82d44b4f5468324661ef6d5b57dd19bfde0bd191d2d051a5",
+            "08ce56eab87425485d1f6cc0014d3c7210a76e4bf521d5ff8783511141dbc4a01892c95055b7797978097e732a1525a5",
+            "fe7148d745681778940494d3f90f24ebcf58b8ec7a43567c81e93e038674ec7f9a45589572fd9387de88eb344fa99d82",
+            "ae114b67b81335514fe26cd35475b2f2b3d665b930228444aff8"
+        ));
         assert_eq!(crate::common::codec::codec_all(BrotliDecoder::with_max_window_bytes(64 * 1024), &prose_q11), Err(CodecError::DecompressedTooLarge));
 
         // Trailing garbage rejected.
