@@ -55,6 +55,8 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+mh_enable_fast_linker
+
 run_cargo() {
     if [ "$CHECK_ONLY" -eq 1 ]; then
         cargo check "$@"
@@ -73,13 +75,16 @@ printf '[no_std] 2/4 --no-default-features --features alloc (all 6 library crate
 # shellcheck disable=SC2086
 run_cargo --no-default-features --features alloc --lib --tests $MH_ALL_LIB_PKGS
 
-printf '[no_std] 3/4 isolated single-codec (body + body-secure) and header-secure features\n'
-for codec_feat in deflate brotli zstd; do
+printf '[no_std] 3/4 isolated/pairwise codecs (body + body-secure), header-secure features, and H3 feature slices\n'
+for codec_feat in $MH_BODY_CODEC_FEATURES; do
     run_cargo --no-default-features --features "$codec_feat" --lib --tests -p marbhttp-body
     run_cargo --no-default-features --features "$codec_feat" --lib --tests -p marbhttp-body-secure
 done
-for hs_feat in proto-h2-h3 crypto extensions pool; do
+for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES $MH_HEADER_SECURE_PAIRWISE_FEATURES; do
     cargo check --no-default-features --features "$hs_feat" --lib --tests -p marbhttp-header-secure
+done
+for h3_feat in $MH_H3_SLICE_FEATURES; do
+    cargo check --no-default-features --features "$h3_feat" --lib --tests -p marbhttp-h3
 done
 
 if [ "$CHECK_ONLY" -eq 0 ] && [ "$SKIP_DOC" -eq 0 ]; then

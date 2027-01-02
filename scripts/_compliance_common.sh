@@ -11,7 +11,21 @@ MH_H3_QUINN_FEATURES="std,quinn-proto,quinn-proto-ring,quinn"
 MH_HEADER_SECURE_ISOLATED_FEATURES="proto-h2-h3 crypto extensions pool std"
 MH_HEADER_SECURE_PAIRWISE_FEATURES="proto-h2-h3,crypto proto-h2-h3,extensions crypto,extensions extensions,pool"
 MH_BODY_CODEC_FEATURES="std deflate brotli zstd deflate,brotli deflate,zstd brotli,zstd"
-MH_H3_SLICE_FEATURES="quinn-proto quinn-proto-ring quinn"
+MH_H3_SLICE_FEATURES="std quinn-proto quinn-proto-ring quinn"
+
+mh_enable_fast_linker() {
+    [ "$(uname -s 2>/dev/null || true)" = "Linux" ] || return 0
+    case "${RUSTFLAGS:-}" in
+        *"-fuse-ld="*|*"linker="*) return 0 ;;
+    esac
+    if command -v mold >/dev/null 2>&1; then
+        RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=mold"
+        export RUSTFLAGS
+    elif command -v ld.lld >/dev/null 2>&1; then
+        RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld"
+        export RUSTFLAGS
+    fi
+}
 
 mh_check_lockfiles() {
     _offline_flag=""
