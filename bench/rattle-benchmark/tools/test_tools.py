@@ -518,6 +518,35 @@ class TestRattleBenchmarkTools(unittest.TestCase):
         self.assertEqual(tail_res["rss_mb_after"], 10.0)
         self.assertEqual(tail_res["pss_mb_after"], 6.0)
 
+    def test_competitors_dir_resolution_across_bench_tail_and_builds(self):
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "ext_rattle_bench"
+            axum_bin = cdir / "httpbin-rs-axum" / "target" / "release" / "httpbin-rs-axum"
+            go_bin = cdir / "httpbin-go" / "httpbin-go"
+            rattle_bin = cdir / "httpbin-rattle" / "httpbin-rattle"
+            for p in (axum_bin, go_bin, rattle_bin):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"")
+
+            with mock.patch.dict(os.environ, {"RATTLE_BENCHMARK_COMPETITORS_DIR": str(cdir)}, clear=False):
+                self.assertEqual(bench.resolve_competitors_dir(), cdir)
+                self.assertEqual(builds.resolve_competitors_dir(), cdir)
+                self.assertEqual(bench.variant_cmd("rust-axum"), [str(axum_bin)])
+                self.assertEqual(bench.variant_cmd("go"), [str(go_bin)])
+                self.assertEqual(bench.variant_cmd("rattle"), [str(rattle_bin)])
+                self.assertEqual(tail.resolve_bin("rust-axum")[0], axum_bin)
+                self.assertEqual(tail.resolve_bin("go")[0], go_bin)
+                self.assertEqual(tail.resolve_bin("rattle")[0], rattle_bin)
+                bench.validate_variants(["rust-axum", "go", "rattle"])
+                tail.validate_variants(["rust-axum", "go", "rattle"])
+                markers = bench.proof_marker_paths()
+                self.assertEqual(markers[0], cdir / "httpbin-rattle" / ".verified-proofs")
+
+            # Explicit CLI arg overrides env var
+            other = Path(td) / "cli_override"
+            self.assertEqual(bench.resolve_competitors_dir(str(other)), other)
+            self.assertEqual(builds.resolve_competitors_dir(str(other)), other)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,10 @@ Options:
   --target-rps <N>     Enable open-loop pacing at positive target RPS (forwarded to e2e_bench & e2e_servers)
   --features <LIST>    Comma-separated Cargo features for e2e_servers (e.g. axum,xitca-web,pingora)
   --rattle-benchmark   Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh
+  --httpbin-head-to-head  Run head-to-head httpbin_mh vs external rattle-benchmark ports (rust-axum, go, rattle)
+  --httpbin-variants <LIST>  Comma-separated variants for --httpbin-head-to-head (default: httpbin_mh,rust-axum,go)
+  --httpbin-suites <LIST>    Comma-separated suites for --httpbin-head-to-head: bench,tail,builds (default: bench,tail)
+  --httpbin-competitors-dir <DIR>  Pre-fetched rattle-benchmark competitors dir (overrides $RATTLE_BENCHMARK_COMPETITORS_DIR)
   --uwebsockets        Run live pinned C++ uWebSockets HTTP/1.1 + WebSocket/permessage-deflate E2E benchmark (skips if unavailable)
   --quiche             Run live Cloudflare quiche QUIC + TLS 1.3 HTTP/3 E2E server benchmark (skips if unavailable)
   --save-baseline <P>  Save e2e_bench results to JSON baseline file
@@ -323,6 +327,204 @@ run_quiche_e2e() {
     "${quiche_bin}" "${q_args[@]}"
 }
 
+run_httpbin_head_to_head() {
+    local variants_csv="$1" suites_csv="$2" comp_dir_arg="$3" json_flag="$4" offline="$5" rustflags="$6" self_test_flag="$7"
+
+    if [[ -n "${HTTPBIN_H2H_RUNNER:-}" && -x "${HTTPBIN_H2H_RUNNER}" ]]; then
+        local stub_args=(--variants "${variants_csv}" --suites "${suites_csv}")
+        [[ -n "${comp_dir_arg}" ]] && stub_args+=(--competitors-dir "${comp_dir_arg}")
+        [[ -n "${json_flag}" ]] && stub_args+=("${json_flag}")
+        [[ -n "${self_test_flag}" ]] && stub_args+=("${self_test_flag}")
+        "${HTTPBIN_H2H_RUNNER}" "${stub_args[@]}"
+        return $?
+    fi
+
+    local rb_spec="" rb_url="" rb_sha=""
+    if rb_spec="$(load_git_source_spec "rattle-benchmark" "${SCRIPT_DIR}/sources.json" 2>/dev/null)"; then
+        IFS=$'\t' read -r rb_url rb_sha <<< "${rb_spec}"
+    fi
+
+    local comp_root="${comp_dir_arg:-${RATTLE_BENCHMARK_COMPETITORS_DIR:-}}"
+    if [[ -z "${comp_root}" ]]; then
+        local cached_rb="${CACHE_DIR}/src/rattle-benchmark"
+        if [[ -d "${cached_rb}" && -n "${rb_sha}" && -f "${cached_rb}/.pinned_ref" && "$(cat "${cached_rb}/.pinned_ref")" == "${rb_sha}" ]]; then
+            comp_root="${cached_rb}"
+        elif [[ "${offline}" -eq 1 ]]; then
+            echo "[SKIP] httpbin head-to-head benchmark unavailable (offline mode; set RATTLE_BENCHMARK_COMPETITORS_DIR or pre-populate ${cached_rb})" >&2
+            return 0
+        elif [[ -n "${rb_url}" && "${rb_sha}" =~ ^[0-9a-f]{40}$ ]] && command -v git >/dev/null 2>&1; then
+            rm -rf "${cached_rb}"
+            mkdir -p "${cached_rb}"
+            if git -C "${cached_rb}" init -q \
+                && git -C "${cached_rb}" remote add origin "${rb_url}" \
+                && git -C "${cached_rb}" fetch --depth 1 -q origin "${rb_sha}" \
+                && git -C "${cached_rb}" checkout -q FETCH_HEAD; then
+                echo "${rb_sha}" > "${cached_rb}/.pinned_ref"
+                comp_root="${cached_rb}"
+            else
+                rm -rf "${cached_rb}"
+            fi
+        fi
+    fi
+
+    if [[ -z "${comp_root}" || ! -d "${comp_root}" ]]; then
+        echo "[SKIP] httpbin head-to-head benchmark unavailable (missing pinned rattle-benchmark@${rb_sha:0:12} checkout under ${CACHE_DIR}/src/rattle-benchmark)" >&2
+        return 0
+    fi
+
+    # Resolve nested subdirectory if upstream repository places httpbin ports under a subfolder.
+    if [[ ! -d "${comp_root}/httpbin-go" && ! -d "${comp_root}/httpbin-rs-axum" ]]; then
+        for sub in "${comp_root}/rattle-benchmark" "${comp_root}/httpbin"; do
+            if [[ -d "${sub}/httpbin-go" || -d "${sub}/httpbin-rs-axum" ]]; then
+                comp_root="${sub}"
+                break
+            fi
+        done
+    fi
+
+    local tools_dir="${REPO_ROOT}/bench/rattle-benchmark/tools"
+    local cargo_offline_args=()
+    [[ "${offline}" -eq 1 ]] && cargo_offline_args=(--offline)
+
+    # Ensure httpbin_mh release binary exists when requested.
+    local mh_bin="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/release/httpbin_mh"
+    if [[ ",${variants_csv}," == *,httpbin_mh,* && ! -x "${mh_bin}" ]]; then
+        if [[ "${offline}" -eq 1 ]]; then
+            echo "[SKIP] httpbin head-to-head benchmark unavailable (offline mode and ${mh_bin} not built)" >&2
+            return 0
+        fi
+        (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo build "${cargo_offline_args[@]}" --release -p bench --bin httpbin_mh >&2) || {
+            echo "[SKIP] httpbin head-to-head benchmark unavailable (failed to build httpbin_mh)" >&2
+            return 0
+        }
+    fi
+
+    local IFS_SAVE="${IFS}"
+    local req_variants=()
+    IFS=',' read -r -a req_variants <<< "${variants_csv}"
+    local ready_variants=()
+    local v=""
+    for v in "${req_variants[@]}"; do
+        [[ -n "${v}" ]] || continue
+        case "${v}" in
+            httpbin_mh|httpbin_mh-mi)
+                [[ -x "${mh_bin}" ]] && ready_variants+=("${v}")
+                ;;
+            rust-axum|rust-axum-mi)
+                local axum_bin="${comp_root}/httpbin-rs-axum/target/release/httpbin-rs-axum"
+                if [[ ! -x "${axum_bin}" && "${offline}" -eq 0 && -f "${comp_root}/httpbin-rs-axum/Cargo.toml" ]]; then
+                    (cd "${comp_root}/httpbin-rs-axum" && RUSTFLAGS="${rustflags}" cargo build --release >&2) || true
+                fi
+                if [[ -x "${axum_bin}" ]]; then
+                    ready_variants+=("${v}")
+                else
+                    echo "[SKIP] httpbin head-to-head variant '${v}' unavailable (${axum_bin} missing)" >&2
+                fi
+                ;;
+            go|go-gogc)
+                local go_bin="${comp_root}/httpbin-go/httpbin-go"
+                if [[ ! -x "${go_bin}" && "${offline}" -eq 0 && -d "${comp_root}/httpbin-go" ]] && command -v go >/dev/null 2>&1; then
+                    (cd "${comp_root}/httpbin-go" && go build -o "${go_bin}" . >&2) || true
+                fi
+                if [[ -x "${go_bin}" ]]; then
+                    ready_variants+=("${v}")
+                else
+                    echo "[SKIP] httpbin head-to-head variant '${v}' unavailable (${go_bin} missing)" >&2
+                fi
+                ;;
+            rattle)
+                local rattle_bin="${comp_root}/httpbin-rattle/httpbin-rattle"
+                if [[ -x "${rattle_bin}" ]]; then
+                    ready_variants+=("${v}")
+                else
+                    echo "[SKIP] httpbin head-to-head variant 'rattle' unavailable (${rattle_bin} missing)" >&2
+                fi
+                ;;
+            *)
+                ready_variants+=("${v}")
+                ;;
+        esac
+    done
+    IFS="${IFS_SAVE}"
+
+    if [[ "${#ready_variants[@]}" -eq 0 ]]; then
+        echo "[SKIP] httpbin head-to-head benchmark unavailable (no requested variants built)" >&2
+        return 0
+    fi
+
+    local h2h_tmp
+    h2h_tmp="$(mktemp -d "${TMPDIR:-/tmp}/httpbin_h2h.XXXXXX")"
+    trap 'rm -rf "${h2h_tmp:-}"' RETURN
+
+    local suites_arr=()
+    IFS=',' read -r -a suites_arr <<< "${suites_csv}"
+    local h2h_outputs=()
+    local suite=""
+    local rounds=3 duration=10 rate=1000
+    if [[ -n "${self_test_flag}" ]]; then
+        rounds=1; duration=2; rate=100
+    fi
+
+    for suite in "${suites_arr[@]}"; do
+        case "${suite}" in
+            bench|tail)
+                if ! command -v oha >/dev/null 2>&1; then
+                    echo "[SKIP] httpbin head-to-head suite '${suite}' unavailable (missing 'oha' load generator)" >&2
+                    continue
+                fi
+                local out_file="${h2h_tmp}/${suite}.json"
+                if [[ "${suite}" == "bench" ]]; then
+                    python3 -B "${tools_dir}/bench.py" \
+                        --competitors-dir "${comp_root}" \
+                        --variants "${ready_variants[@]}" \
+                        --rounds "${rounds}" --duration "${duration}" --rate "${rate}" \
+                        --out "${out_file}" >&2 || return $?
+                else
+                    python3 -B "${tools_dir}/tail.py" \
+                        --competitors-dir "${comp_root}" \
+                        --variants "${ready_variants[@]}" \
+                        --rounds "${rounds}" --duration "${duration}" --rate "${rate}" \
+                        --out "${out_file}" >&2 || return $?
+                fi
+                [[ -s "${out_file}" ]] && h2h_outputs+=("${suite}:${out_file}")
+                ;;
+            builds)
+                local out_file="${h2h_tmp}/builds.json"
+                python3 -B "${tools_dir}/builds.py" \
+                    --competitors-dir "${comp_root}" \
+                    --variants "${ready_variants[@]}" \
+                    --rounds "${rounds}" --slow-rounds "${rounds}" \
+                    --out "${out_file}" >&2 || return $?
+                [[ -s "${out_file}" ]] && h2h_outputs+=("builds:${out_file}")
+                ;;
+        esac
+    done
+
+    if [[ "${#h2h_outputs[@]}" -eq 0 ]]; then
+        return 0
+    fi
+
+    if [[ -n "${json_flag}" ]]; then
+        python3 -B - "${comp_root}" "${h2h_outputs[@]}" <<'PY'
+import json, sys
+comp_root = sys.argv[1]
+suites = {}
+for item in sys.argv[2:]:
+    name, path = item.split(":", 1)
+    with open(path, "r", encoding="utf-8") as fh:
+        suites[name] = json.load(fh)
+print(json.dumps({
+    "schema_version": 1,
+    "stack": "httpbin-head-to-head",
+    "competitors_dir": comp_root,
+    "suites": suites,
+}))
+PY
+    else
+        echo "[httpbin-head-to-head] Completed suites (${suites_csv}) for variants: ${ready_variants[*]}"
+    fi
+}
+
 run_e2e_main() {
     local iters="200"
     local iters_set="0"
@@ -340,6 +542,10 @@ run_e2e_main() {
     local json_flag=""
     local self_test_flag=""
     local rattle_flag=""
+    local run_httpbin_h2h=0
+    local httpbin_variants="httpbin_mh,rust-axum,go"
+    local httpbin_suites="bench,tail"
+    local httpbin_competitors_dir=""
     local run_uws=0
     local run_quiche=0
     local offline=0
@@ -382,6 +588,13 @@ run_e2e_main() {
             --features) features="${2:?missing value for --features}"; shift 2 ;;
             --features=*) features="${1#--features=}"; shift ;;
             --rattle-benchmark) rattle_flag="--rattle-corpus"; shift ;;
+            --httpbin-head-to-head) run_httpbin_h2h=1; shift ;;
+            --httpbin-variants) httpbin_variants="${2:?missing value for --httpbin-variants}"; shift 2 ;;
+            --httpbin-variants=*) httpbin_variants="${1#--httpbin-variants=}"; shift ;;
+            --httpbin-suites) httpbin_suites="${2:?missing value for --httpbin-suites}"; shift 2 ;;
+            --httpbin-suites=*) httpbin_suites="${1#--httpbin-suites=}"; shift ;;
+            --httpbin-competitors-dir) httpbin_competitors_dir="${2:?missing value for --httpbin-competitors-dir}"; shift 2 ;;
+            --httpbin-competitors-dir=*) httpbin_competitors_dir="${1#--httpbin-competitors-dir=}"; shift ;;
             --uwebsockets) run_uws=1; shift ;;
             --quiche) run_quiche=1; shift ;;
             --save-baseline) save_baseline="${2:?missing value for --save-baseline}"; shift 2 ;;
@@ -439,6 +652,19 @@ run_e2e_main() {
     if [[ -n "${protocol}" && "${protocol}" != "h1" && "${protocol}" != "h2c" && "${protocol}" != "all" ]]; then
         echo "error: --protocol must be one of h1, h2c, all; got '${protocol}'" >&2
         return 2
+    fi
+    if [[ "${run_httpbin_h2h}" -eq 1 ]]; then
+        local _hb_suite=""
+        IFS=',' read -r -a _hb_suites <<< "${httpbin_suites}"
+        for _hb_suite in "${_hb_suites[@]}"; do
+            case "${_hb_suite}" in
+                bench|tail|builds) ;;
+                *)
+                    echo "error: --httpbin-suites contains unknown suite '${_hb_suite}' (expected bench|tail|builds)" >&2
+                    return 2
+                    ;;
+            esac
+        done
     fi
 
     local mh_args=()
@@ -500,6 +726,10 @@ run_e2e_main() {
         if [[ "${run_quiche}" -eq 1 ]]; then
             run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}" "${rustflags}" "${quiche_in_flight}" "${workload}"
         fi
+
+        if [[ "${run_httpbin_h2h}" -eq 1 ]]; then
+            run_httpbin_head_to_head "${httpbin_variants}" "${httpbin_suites}" "${httpbin_competitors_dir}" "" "${offline}" "${rustflags}" "${self_test_flag}"
+        fi
         return 0
     fi
 
@@ -549,6 +779,15 @@ run_e2e_main() {
                 exit "${rc}"
             fi
             json_parts+=("${quiche_out}")
+        fi
+
+        if [[ "${run_httpbin_h2h}" -eq 1 ]]; then
+            local h2h_out="${json_tmp_dir}/05_httpbin_h2h.json"
+            run_httpbin_head_to_head "${httpbin_variants}" "${httpbin_suites}" "${httpbin_competitors_dir}" "${json_flag}" "${offline}" "${rustflags}" "${self_test_flag}" > "${h2h_out}" || rc=$?
+            if [[ "${rc}" -ne 0 ]]; then
+                exit "${rc}"
+            fi
+            json_parts+=("${h2h_out}")
         fi
 
         python3 -B - "${json_parts[@]}" <<'PY' || rc=$?

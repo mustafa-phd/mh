@@ -22,6 +22,34 @@ const COMMA_NL_SPACES: &[u8; 34] = b",\n                                ";
 /// Precomputed `\n` followed by 32 ASCII spaces (covers indent depths 0..=16 in one slice copy).
 const NL_SPACES: &[u8; 33] = b"\n                                ";
 
+#[inline]
+fn swar_escape_mask(chunk: [u8; 8]) -> u64 {
+    let w = u64::from_ne_bytes(chunk);
+    // High-bit set => non-ASCII (>= 0x80)
+    let non_ascii = w & 0x8080_8080_8080_8080;
+    // For bytes < 0x80, (b - 0x20) has high bit set iff b < 0x20
+    let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & 0x8080_8080_8080_8080;
+    // Byte == '"' (0x22)
+    let q = w ^ 0x2222_2222_2222_2222;
+    let has_quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & 0x8080_8080_8080_8080;
+    // Byte == '\\' (0x5c)
+    let bs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+    let has_bs = bs.wrapping_sub(0x0101_0101_0101_0101) & !bs & 0x8080_8080_8080_8080;
+    non_ascii | ctrl | has_quote | has_bs
+}
+
+#[inline]
+fn first_mask_lane(mask: u64) -> usize {
+    #[cfg(target_endian = "little")]
+    {
+        mask.trailing_zeros() as usize >> 3
+    }
+    #[cfg(target_endian = "big")]
+    {
+        mask.leading_zeros() as usize >> 3
+    }
+}
+
 /// Returns the byte offset of the first byte in `bytes` that needs JSON escaping,
 /// or `bytes.len()` if all bytes are safe printable ASCII.
 /// Uses an 8-byte SWAR scan for bulk payloads with zero `unsafe`.
@@ -30,31 +58,12 @@ fn find_next_escape(bytes: &[u8]) -> usize {
     let mut i = 0usize;
     let len = bytes.len();
     while i + 8 <= len {
-        let chunk: [u8; 8] = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]];
-        let w = u64::from_ne_bytes(chunk);
-        // High-bit set => non-ASCII (>= 0x80)
-        let non_ascii = w & 0x8080_8080_8080_8080;
-        // For bytes < 0x80, (b - 0x20) has high bit set iff b < 0x20
-        let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & 0x8080_8080_8080_8080;
-        // Byte == '"' (0x22)
-        let q = w ^ 0x2222_2222_2222_2222;
-        let has_quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & 0x8080_8080_8080_8080;
-        // Byte == '\\' (0x5c)
-        let bs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
-        let has_bs = bs.wrapping_sub(0x0101_0101_0101_0101) & !bs & 0x8080_8080_8080_8080;
-        let mask = non_ascii | ctrl | has_quote | has_bs;
+        let mask = swar_escape_mask([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
         if mask == 0 {
             i += 8;
             continue;
         }
-        #[cfg(target_endian = "little")]
-        {
-            return i + (mask.trailing_zeros() as usize >> 3);
-        }
-        #[cfg(target_endian = "big")]
-        {
-            return i + (mask.leading_zeros() as usize >> 3);
-        }
+        return i + first_mask_lane(mask);
     }
     while i < len {
         if NEEDS_ESCAPE[bytes[i] as usize] != 0 {
@@ -66,58 +75,141 @@ fn find_next_escape(bytes: &[u8]) -> usize {
 }
 
 #[inline]
-fn write_json_escaped_loop(out: &mut Vec<u8>, bytes: &[u8], mut on_non_ascii: impl FnMut(&mut Vec<u8>, usize) -> usize) {
-    out.reserve(bytes.len());
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        i += find_next_escape(&bytes[i..]);
-        if i >= bytes.len() {
-            break;
+fn stage_ascii_escape(stage: &mut [u8; 512], slen: &mut usize, b: u8) {
+    match b {
+        b'"' => {
+            stage[*slen] = b'\\';
+            stage[*slen + 1] = b'"';
+            *slen += 2;
         }
-        if i > start {
-            out.extend_from_slice(&bytes[start..i]);
+        b'\\' => {
+            stage[*slen] = b'\\';
+            stage[*slen + 1] = b'\\';
+            *slen += 2;
+        }
+        0x08 => {
+            stage[*slen] = b'\\';
+            stage[*slen + 1] = b'b';
+            *slen += 2;
+        }
+        0x0c => {
+            stage[*slen] = b'\\';
+            stage[*slen + 1] = b'f';
+            *slen += 2;
+        }
+        b'\n' => {
+            stage[*slen] = b'\\';
+            stage[*slen + 1] = b'n';
+            *slen += 2;
+        }
+        b'\r' => {
+            stage[*slen] = b'\\';
+            stage[*slen + 1] = b'r';
+            *slen += 2;
+        }
+        b'\t' => {
+            stage[*slen] = b'\\';
+            stage[*slen + 1] = b't';
+            *slen += 2;
+        }
+        _ => {
+            let [h0, h1] = crate::hex_pair_lower(0);
+            let [h2, h3] = crate::hex_pair_lower(b);
+            stage[*slen..*slen + 6].copy_from_slice(&[b'\\', b'u', h0, h1, h2, h3]);
+            *slen += 6;
+        }
+    }
+}
+
+#[inline]
+fn write_json_escaped_loop(out: &mut Vec<u8>, bytes: &[u8], mut on_non_ascii: impl FnMut(&mut Vec<u8>, usize) -> usize) {
+    let len = bytes.len();
+    out.reserve(len);
+    // Fast path for mostly-clean or short strings: scan until the first escape.
+    let first = find_next_escape(bytes);
+    if first == len {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    if first > 0 {
+        out.extend_from_slice(&bytes[..first]);
+    }
+    // Stage dense escape sequences (e.g. JSON-inside-JSON `"data"` fields) into a stack buffer
+    // to collapse thousands of tiny `Vec::extend_from_slice` calls into bulk copies.
+    let mut stage = [0u8; 512];
+    let mut slen = 0usize;
+    let mut i = first;
+    while i < len {
+        // Consume safe 8-byte SWAR chunks directly when `stage` is small or flush on large runs.
+        if i + 8 <= len {
+            let chunk = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]];
+            let mask = swar_escape_mask(chunk);
+            if mask == 0 {
+                if slen + 8 <= stage.len() {
+                    stage[slen..slen + 8].copy_from_slice(&chunk);
+                    slen += 8;
+                    i += 8;
+                    continue;
+                }
+                if slen > 0 {
+                    out.extend_from_slice(&stage[..slen]);
+                    slen = 0;
+                }
+                let run_start = i;
+                i += 8;
+                i += find_next_escape(&bytes[i..]);
+                out.extend_from_slice(&bytes[run_start..i]);
+                continue;
+            }
+            let lane = first_mask_lane(mask);
+            if slen + lane + 6 > stage.len() {
+                out.extend_from_slice(&stage[..slen]);
+                slen = 0;
+            }
+            if lane > 0 {
+                stage[slen..slen + lane].copy_from_slice(&chunk[..lane]);
+                slen += lane;
+                i += lane;
+            }
+            let b = bytes[i];
+            if b < 0x80 {
+                stage_ascii_escape(&mut stage, &mut slen, b);
+                i += 1;
+            } else {
+                if slen > 0 {
+                    out.extend_from_slice(&stage[..slen]);
+                    slen = 0;
+                }
+                i += on_non_ascii(out, i);
+            }
+            continue;
         }
         let b = bytes[i];
-        match b {
-            b'"' => {
-                out.extend_from_slice(b"\\\"");
-                i += 1;
+        if NEEDS_ESCAPE[b as usize] == 0 {
+            if slen == stage.len() {
+                out.extend_from_slice(&stage[..slen]);
+                slen = 0;
             }
-            b'\\' => {
-                out.extend_from_slice(b"\\\\");
-                i += 1;
+            stage[slen] = b;
+            slen += 1;
+            i += 1;
+        } else if b < 0x80 {
+            if slen + 6 > stage.len() {
+                out.extend_from_slice(&stage[..slen]);
+                slen = 0;
             }
-            0x08 => {
-                out.extend_from_slice(b"\\b");
-                i += 1;
+            stage_ascii_escape(&mut stage, &mut slen, b);
+            i += 1;
+        } else {
+            if slen > 0 {
+                out.extend_from_slice(&stage[..slen]);
+                slen = 0;
             }
-            0x0c => {
-                out.extend_from_slice(b"\\f");
-                i += 1;
-            }
-            b'\n' => {
-                out.extend_from_slice(b"\\n");
-                i += 1;
-            }
-            b'\r' => {
-                out.extend_from_slice(b"\\r");
-                i += 1;
-            }
-            b'\t' => {
-                out.extend_from_slice(b"\\t");
-                i += 1;
-            }
-            0x00..=0x1f => {
-                write_u4_escape(out, u16::from(b));
-                i += 1;
-            }
-            _ => i += on_non_ascii(out, i),
+            i += on_non_ascii(out, i);
         }
-        start = i;
     }
-    if start < bytes.len() {
-        out.extend_from_slice(&bytes[start..]);
+    if slen > 0 {
+        out.extend_from_slice(&stage[..slen]);
     }
 }
 
@@ -432,7 +524,7 @@ fn return_arena(mut arena: JsonArena) {
 /// Returns `true` on valid JSON, or `false` (leaving `out` untouched) on any syntax error.
 pub fn write_pretty_json(out: &mut Vec<u8>, input: &str, depth: usize) -> bool {
     let mut arena = take_arena();
-    let mut p = ArenaParser { bytes: input.as_bytes(), s: input, pos: 0, arena: &mut arena };
+    let mut p = ArenaParser { bytes: input.as_bytes(), s: input, pos: 0, arena: &mut arena, cached_keys: [StrRef { off: 0, tag_len: 0 }; 16], cached_perm: [0u8; 16], cached_len: 0 };
     p.skip_ws();
     let ok = if let Some(root) = p.parse_val(0) {
         p.skip_ws();
@@ -454,6 +546,9 @@ struct ArenaParser<'a> {
     s: &'a str,
     pos: usize,
     arena: &'a mut JsonArena,
+    cached_keys: [StrRef; 16],
+    cached_perm: [u8; 16],
+    cached_len: u8,
 }
 
 impl<'a> ArenaParser<'a> {
@@ -665,18 +760,87 @@ impl<'a> ArenaParser<'a> {
                     let input = self.s;
                     let unescaped = self.arena.unescaped.as_str();
                     let slice = &mut self.arena.scratch_obj[base..];
+                    let start = u32::try_from(self.arena.obj_entries.len()).ok()?;
+                    let n = slice.len();
+                    if n <= 16 && n == self.cached_len as usize {
+                        let mut matched = true;
+                        for (i, item) in slice.iter().enumerate() {
+                            if item.0.as_str(input, unescaped) != self.cached_keys[i].as_str(input, unescaped) {
+                                matched = false;
+                                break;
+                            }
+                        }
+                        if matched {
+                            self.arena.obj_entries.reserve(n);
+                            for &idx in &self.cached_perm[..n] {
+                                self.arena.obj_entries.push(self.arena.scratch_obj[base + idx as usize]);
+                            }
+                            self.arena.scratch_obj.truncate(base);
+                            return Some(ArenaVal::Obj(start, n as u32));
+                        }
+                    }
                     let mut needs_sort = false;
-                    for i in 1..slice.len() {
+                    for i in 1..n {
                         if slice[i - 1].0.as_str(input, unescaped) >= slice[i].0.as_str(input, unescaped) {
                             needs_sort = true;
                             break;
                         }
                     }
-                    let start = u32::try_from(self.arena.obj_entries.len()).ok()?;
                     if !needs_sort {
-                        let count = u32::try_from(slice.len()).ok()?;
+                        let count = u32::try_from(n).ok()?;
                         self.arena.obj_entries.extend_from_slice(&self.arena.scratch_obj[base..]);
                         self.arena.scratch_obj.truncate(base);
+                        return Some(ArenaVal::Obj(start, count));
+                    }
+                    if n <= 16 {
+                        let mut perm = [0u8; 16];
+                        for (i, p) in perm[..n].iter_mut().enumerate() {
+                            *p = i as u8;
+                        }
+                        for i in 1..n {
+                            let cur = perm[i];
+                            let cur_key = slice[cur as usize].0.as_str(input, unescaped);
+                            let mut j = i;
+                            while j > 0 && slice[perm[j - 1] as usize].0.as_str(input, unescaped) > cur_key {
+                                perm[j] = perm[j - 1];
+                                j -= 1;
+                            }
+                            perm[j] = cur;
+                        }
+                        let mut has_dup = false;
+                        for i in 1..n {
+                            if slice[perm[i - 1] as usize].0.as_str(input, unescaped) == slice[perm[i] as usize].0.as_str(input, unescaped) {
+                                has_dup = true;
+                                break;
+                            }
+                        }
+                        if !has_dup {
+                            for (i, item) in slice.iter().enumerate() {
+                                self.cached_keys[i] = item.0;
+                            }
+                            self.cached_perm[..n].copy_from_slice(&perm[..n]);
+                            self.cached_len = n as u8;
+                            self.arena.obj_entries.reserve(n);
+                            for &idx in &perm[..n] {
+                                self.arena.obj_entries.push(self.arena.scratch_obj[base + idx as usize]);
+                            }
+                            self.arena.scratch_obj.truncate(base);
+                            return Some(ArenaVal::Obj(start, n as u32));
+                        }
+                        let out_base = self.arena.obj_entries.len();
+                        for &idx in &perm[..n] {
+                            let (k, v) = self.arena.scratch_obj[base + idx as usize];
+                            if self.arena.obj_entries.len() > out_base
+                                && let Some(last) = self.arena.obj_entries.last_mut()
+                                && last.0.as_str(input, unescaped) == k.as_str(input, unescaped)
+                            {
+                                last.1 = v;
+                                continue;
+                            }
+                            self.arena.obj_entries.push((k, v));
+                        }
+                        self.arena.scratch_obj.truncate(base);
+                        let count = u32::try_from(self.arena.obj_entries.len() - out_base).ok()?;
                         return Some(ArenaVal::Obj(start, count));
                     }
                     slice.sort_by(|a, b| a.0.as_str(input, unescaped).cmp(b.0.as_str(input, unescaped)));

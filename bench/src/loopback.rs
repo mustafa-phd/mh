@@ -1116,14 +1116,61 @@ pub mod quic_tls {
             .map_err(|e| format!("tls cert/key: {e}"))?;
         tls_server.alpn_protocols = vec![b"h3".to_vec()];
         tls_server.max_early_data_size = u32::MAX;
-        tls_server.ticketer = quinn::rustls::crypto::ring::Ticketer::new().map_err(|e| format!("tls ticketer: {e}"))?;
+        // RFC 8446 §8.1: rustls only enables 0-RTT early_data with stateful resumption (`!ticketer.enabled()`).
+        tls_server.session_storage = quinn::rustls::server::ServerSessionMemoryCache::new(8192);
+        tls_server.send_tls13_tickets = 4;
         let quic_srv = QuicServerConfig::try_from(tls_server).map_err(|e| format!("quic server config: {e}"))?;
         let mut srv_cfg = ServerConfig::with_crypto(Arc::new(quic_srv));
         srv_cfg.transport_config(build_transport_config());
         Ok((srv_cfg, cert_der))
     }
 
-    fn build_client_config_inner(expected: Option<Vec<u8>>) -> Result<ClientConfig, String> {
+    #[derive(Debug)]
+    struct CountingClientSessionStore {
+        inner: quinn::rustls::client::ClientSessionMemoryCache,
+        tls13_tickets: std::sync::Mutex<std::collections::VecDeque<quinn::rustls::client::Tls13ClientSessionValue>>,
+        tickets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl quinn::rustls::client::ClientSessionStore for CountingClientSessionStore {
+        fn set_kx_hint(&self, server_name: ServerName<'static>, group: quinn::rustls::NamedGroup) {
+            self.inner.set_kx_hint(server_name, group);
+        }
+
+        fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<quinn::rustls::NamedGroup> {
+            self.inner.kx_hint(server_name)
+        }
+
+        fn set_tls12_session(&self, server_name: ServerName<'static>, value: quinn::rustls::client::Tls12ClientSessionValue) {
+            self.inner.set_tls12_session(server_name, value);
+        }
+
+        fn tls12_session(&self, server_name: &ServerName<'_>) -> Option<quinn::rustls::client::Tls12ClientSessionValue> {
+            self.inner.tls12_session(server_name)
+        }
+
+        fn remove_tls12_session(&self, server_name: &ServerName<'static>) {
+            self.inner.remove_tls12_session(server_name);
+        }
+
+        fn insert_tls13_ticket(&self, _server_name: ServerName<'static>, value: quinn::rustls::client::Tls13ClientSessionValue) {
+            let mut q = self.tls13_tickets.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= 64 {
+                q.pop_front();
+            }
+            q.push_back(value);
+            self.tickets.store(q.len(), Ordering::Release);
+        }
+
+        fn take_tls13_ticket(&self, _server_name: &ServerName<'static>) -> Option<quinn::rustls::client::Tls13ClientSessionValue> {
+            let mut q = self.tls13_tickets.lock().unwrap_or_else(|e| e.into_inner());
+            let ticket = q.pop_front();
+            self.tickets.store(q.len(), Ordering::Release);
+            ticket
+        }
+    }
+
+    fn build_client_config_inner(expected: Option<Vec<u8>>, ticket_counter: Option<Arc<std::sync::atomic::AtomicUsize>>) -> Result<ClientConfig, String> {
         let mut tls_client = quinn::rustls::ClientConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(&[&quinn::rustls::version::TLS13])
             .map_err(|e| format!("tls13 client config: {e}"))?
@@ -1132,17 +1179,30 @@ pub mod quic_tls {
             .with_no_client_auth();
         tls_client.alpn_protocols = vec![b"h3".to_vec()];
         tls_client.enable_early_data = true;
+        if let Some(tickets) = ticket_counter {
+            tls_client.resumption = quinn::rustls::client::Resumption::store(Arc::new(CountingClientSessionStore {
+                inner: quinn::rustls::client::ClientSessionMemoryCache::new(256),
+                tls13_tickets: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)),
+                tickets,
+            }));
+        }
         let mut cli_cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_client).map_err(|e| format!("quic client config: {e}"))?));
         cli_cfg.transport_config(build_transport_config());
         Ok(cli_cfg)
     }
 
     pub fn build_pinned_client_config(cert_der: Vec<u8>) -> Result<ClientConfig, String> {
-        build_client_config_inner(Some(cert_der))
+        build_client_config_inner(Some(cert_der), None)
+    }
+
+    pub fn build_pinned_client_config_with_ticket_counter(cert_der: Vec<u8>) -> Result<(ClientConfig, Arc<std::sync::atomic::AtomicUsize>), String> {
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cfg = build_client_config_inner(Some(cert_der), Some(Arc::clone(&counter)))?;
+        Ok((cfg, counter))
     }
 
     pub fn build_interop_client_config() -> Result<ClientConfig, String> {
-        build_client_config_inner(None)
+        build_client_config_inner(None, None)
     }
 
     pub async fn connect_h3_client(

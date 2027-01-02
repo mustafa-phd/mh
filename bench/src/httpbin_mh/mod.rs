@@ -37,8 +37,9 @@ const MAX_CHUNK_META_BYTES: usize = 256 * 1024;
 const INITIAL_RESP_CAP: usize = 2 * 1024;
 const INITIAL_JSON_CAP: usize = 2 * 1024;
 pub(crate) const MAX_IDLE_BUF_CAP: usize = 16 * 1024;
-const MAX_POOL_BUFS: usize = 8;
+const MAX_POOL_BUFS: usize = 128;
 const MAX_POOLED_BUF_CAP: usize = 1024 * 1024;
+const MAX_POOL_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_POOL_SIZE: usize = 128;
 const MAX_CONNS_PER_WORKER: usize = 1024;
 const MAX_CONCURRENT_DRIPS: usize = 64;
@@ -46,8 +47,19 @@ const MAX_DRIP_COALESCE_BYTES: usize = 4096;
 const CONTINUE_100_BYTES: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 const SERVICE_UNAVAILABLE_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nService Unavailable";
 
+struct LargeBufPool {
+    bufs: Vec<Vec<u8>>,
+    total_bytes: usize,
+}
+
+impl LargeBufPool {
+    const fn new() -> Self {
+        Self { bufs: Vec::new(), total_bytes: 0 }
+    }
+}
+
 thread_local! {
-    static LARGE_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static LARGE_BUF_POOL: RefCell<LargeBufPool> = const { RefCell::new(LargeBufPool::new()) };
     static WORKER_ENCODERS: RefCell<WorkerEncoders> = const { RefCell::new(WorkerEncoders::new()) };
     static CACHED_DATE: Cell<CachedDate> = const { Cell::new(CachedDate::EPOCH) };
 }
@@ -193,7 +205,7 @@ pub(crate) fn take_large_buf(min_cap: usize) -> Vec<u8> {
         if let Ok(mut pool) = pool.try_borrow_mut() {
             let mut best_idx: Option<usize> = None;
             let mut best_cap = usize::MAX;
-            for (i, b) in pool.iter().enumerate() {
+            for (i, b) in pool.bufs.iter().enumerate() {
                 let cap = b.capacity();
                 if cap >= min_cap && cap < best_cap {
                     best_cap = cap;
@@ -201,11 +213,13 @@ pub(crate) fn take_large_buf(min_cap: usize) -> Vec<u8> {
                 }
             }
             if let Some(idx) = best_idx {
-                let mut buf = pool.swap_remove(idx);
+                let mut buf = pool.bufs.swap_remove(idx);
+                pool.total_bytes = pool.total_bytes.saturating_sub(buf.capacity());
                 buf.clear();
                 return buf;
             }
-            if let Some(mut buf) = pool.pop() {
+            if let Some(mut buf) = pool.bufs.pop() {
+                pool.total_bytes = pool.total_bytes.saturating_sub(buf.capacity());
                 buf.clear();
                 buf.reserve(min_cap);
                 return buf;
@@ -224,9 +238,11 @@ pub(crate) fn return_large_buf(mut buf: Vec<u8>) {
     }
     let dropped = LARGE_BUF_POOL.with(|pool| {
         if let Ok(mut pool) = pool.try_borrow_mut()
-            && pool.len() < MAX_POOL_BUFS
+            && pool.bufs.len() < MAX_POOL_BUFS
+            && pool.total_bytes.saturating_add(cap) <= MAX_POOL_TOTAL_BYTES
         {
-            pool.push(buf);
+            pool.total_bytes += cap;
+            pool.bufs.push(buf);
             None
         } else {
             Some(buf)
@@ -309,7 +325,6 @@ impl ConnState {
 
     /// Resets transient buffers and caps oversized allocations before returning to [`ConnStatePool`].
     pub fn reset_for_pool(&mut self) {
-        const MAX_POOL_RESP_CAP: usize = 64 * 1024;
         self.resp_buf.clear();
         self.body_buf.clear();
         self.json_buf.clear();
@@ -317,10 +332,6 @@ impl ConnState {
         self.inline_body = None;
         self.resp_body = RespBody::Inline;
         self.shrink_for_idle(0);
-        if self.resp_buf.capacity() > MAX_POOL_RESP_CAP {
-            let old = std::mem::replace(&mut self.resp_buf, Vec::with_capacity(INITIAL_RESP_CAP));
-            return_large_buf(old);
-        }
         self.req.count = 0;
     }
 
@@ -334,11 +345,11 @@ impl ConnState {
             return_large_buf(old);
         }
         if self.json_buf.capacity() > MAX_IDLE_BUF_CAP {
-            let old = std::mem::replace(&mut self.json_buf, Vec::with_capacity(INITIAL_JSON_CAP));
+            let old = std::mem::take(&mut self.json_buf);
             return_large_buf(old);
         }
         if self.resp_buf.capacity() > MAX_IDLE_BUF_CAP {
-            let old = std::mem::replace(&mut self.resp_buf, Vec::with_capacity(INITIAL_RESP_CAP));
+            let old = std::mem::take(&mut self.resp_buf);
             return_large_buf(old);
         }
         if self.comp_buf.capacity() > MAX_IDLE_BUF_CAP {
@@ -2075,5 +2086,56 @@ mod tests {
     #[test]
     fn conn_state_is_compact_without_embedded_encoders() {
         assert!(std::mem::size_of::<ConnState>() < 2048, "ConnState should not embed compression encoders (size={})", std::mem::size_of::<ConnState>());
+    }
+
+    #[test]
+    fn large_buf_pool_scales_with_byte_budget() {
+        // Drain any existing pooled buffers on this thread.
+        let mut drained = Vec::new();
+        for _ in 0..MAX_POOL_BUFS {
+            let b = take_large_buf(MAX_IDLE_BUF_CAP + 1);
+            if b.capacity() <= MAX_IDLE_BUF_CAP {
+                break;
+            }
+            drained.push(b);
+        }
+        drop(drained);
+
+        // Return 64 buffers of 64 KiB each (4 MiB total << 32 MiB cap) and verify all 64 are retained.
+        let mut ptrs = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let b = Vec::with_capacity(64 * 1024);
+            ptrs.insert(b.as_ptr() as usize);
+            return_large_buf(b);
+        }
+        let mut reused = 0usize;
+        let mut taken = Vec::new();
+        for _ in 0..64 {
+            let b = take_large_buf(64 * 1024);
+            if ptrs.contains(&(b.as_ptr() as usize)) {
+                reused += 1;
+            }
+            taken.push(b);
+        }
+        assert_eq!(reused, 64, "expected all 64 pooled 64 KiB buffers to be reused without eviction");
+        drop(taken);
+    }
+
+    #[test]
+    fn json_schema_cache_and_dense_escape_parity() {
+        let input = r#"{"items":[{"z":"a\"b\\c\n","id":1,"name":"first"},{"z":"d\"e\tf","id":2,"name":"second"},{"b":1,"a":2,"b":3}]}"#;
+        let mut pretty = Vec::new();
+        assert!(json::write_pretty_json(&mut pretty, input, 0));
+        let pretty_str = std::str::from_utf8(&pretty).expect("valid utf8");
+        assert!(pretty_str.contains("\"id\": 1,\n      \"name\": \"first\",\n      \"z\": \"a\\\"b\\\\c\\n\""), "unexpected pretty output: {pretty_str}");
+        assert!(pretty_str.contains("\"id\": 2,\n      \"name\": \"second\",\n      \"z\": \"d\\\"e\\tf\""), "unexpected pretty output: {pretty_str}");
+        assert!(pretty_str.contains("\"a\": 2,\n      \"b\": 3"), "duplicate key must retain last value: {pretty_str}");
+
+        let mut escaped = Vec::new();
+        json::write_json_str(&mut escaped, input);
+        let escaped_str = std::str::from_utf8(&escaped).expect("valid utf8");
+        assert!(escaped_str.starts_with('"') && escaped_str.ends_with('"'));
+        assert!(escaped_str.contains(r#"\"items\""#));
+        assert!(escaped_str.contains(r#"\\\"b\\\\c\\n"#));
     }
 }

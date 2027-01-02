@@ -283,6 +283,17 @@
       "language": "c",
       "capabilities": ["zstd"],
       "notes": "Meta reference C Zstandard encoder/decoder baseline (wired via codecs/ zstd-ext feature)."
+    },
+    {
+      "name": "rattle-benchmark",
+      "protocol": "httpbin",
+      "repo": "JacksonDuvan/engineerexe-demos",
+      "url": "https://github.com/JacksonDuvan/engineerexe-demos.git",
+      "ref": "b9a608833ec09360d914dcd840d5f6ed88cdb44f",
+      "fetch_mode": "git",
+      "language": "multi",
+      "capabilities": ["httpbin-rattle", "httpbin-rust-axum", "httpbin-go"],
+      "notes": "Upstream rattle-benchmark httpbin comparison ports (httpbin-rattle, httpbin-rs-axum, httpbin-go) for head-to-head httpbin_mh benchmarks."
     }
   ],
   "deferred_competitors": [

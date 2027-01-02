@@ -156,12 +156,15 @@ def resolve_variant_env(variant, lib_path=None):
     return env
 
 
-def proof_marker_paths():
+def proof_marker_paths(competitors_dir=None):
     override = os.environ.get("PROOF_MARKER", "").strip()
     paths = []
     if override:
         paths.append(Path(override))
-    paths.append(RATTLE.parent / ".verified-proofs")
+    cdir = resolve_competitors_dir(competitors_dir)
+    paths.append(cdir / "httpbin-rattle" / ".verified-proofs")
+    if cdir != ROOT:
+        paths.append(RATTLE.parent / ".verified-proofs")
     paths.append(REPO_ROOT / "target" / "rattle-verified-proofs")
     return paths
 
@@ -248,37 +251,74 @@ def resolve_mh_bin():
     return base / "release" / "httpbin_mh"
 
 
-def variant_cmd(variant):
+def resolve_competitors_dir(cli_dir=None):
+    if cli_dir:
+        return Path(cli_dir)
+    env_dir = os.environ.get("RATTLE_BENCHMARK_COMPETITORS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return ROOT
+
+
+def variant_cmd(variant, competitors_dir=None):
     if variant in ("httpbin_mh", "httpbin_mh-mi"):
         return [str(resolve_mh_bin())]
     if variant not in VARIANTS:
         raise SystemExit(f"error: unknown variant '{variant}' (known: {', '.join(sorted(VARIANTS))})")
-    return list(VARIANTS[variant])
+    cdir = resolve_competitors_dir(competitors_dir)
+    if cdir == ROOT:
+        return list(VARIANTS[variant])
+    py = cdir / "httpbin-py"
+    rs = cdir / "httpbin-rs" / "target" / "release" / "httpbin-rs"
+    rs_perf = cdir / "httpbin-rs" / "target-perf" / "release" / "httpbin-rs"
+    rs_axum = cdir / "httpbin-rs-axum" / "target" / "release" / "httpbin-rs-axum"
+    go = cdir / "httpbin-go" / "httpbin-go"
+    go_v2 = cdir / "httpbin-go-v2.bin"
+    rattle_bin = cdir / "httpbin-rattle" / "httpbin-rattle"
+    rattle_rustc = cdir / "httpbin-rattle-rustc" / "httpbin-rattle-rustc"
+    ext_variants = {
+        "py-original": [str(py / ".venv/bin/gunicorn"), "-b", f"127.0.0.1:{PORT}", "--no-control-socket",
+                        "httpbin:app", "-k", "gevent"],
+        "py-tuned": [str(py / ".venv/bin/gunicorn"), "-b", f"127.0.0.1:{PORT}", "--no-control-socket",
+                     "httpbin:app", "-k", "gevent", "-w", str(CORES)],
+        "rust": [str(rs)],
+        "rust-cached": [str(rs_perf)],
+        "rust-axum": [str(rs_axum)],
+        "go-v2": [str(go_v2)],
+        "go": [str(go)],
+        "go-gogc": [str(go)],
+        "rust-axum-mi": [str(rs_axum)],
+        "rattle": [str(rattle_bin)],
+        "rattle-src-rustc": [str(rattle_rustc)],
+        "rattle-src-rustc-mi": [str(rattle_rustc)],
+    }
+    return list(ext_variants[variant])
 
 
-def validate_variants(variants):
+def validate_variants(variants, competitors_dir=None):
     if not variants:
         raise SystemExit("error: --variants must specify at least one variant")
     for v in variants:
-        cmd = variant_cmd(v)
+        cmd = variant_cmd(v, competitors_dir=competitors_dir)
         exe = Path(cmd[0])
         if not exe.is_file():
             raise SystemExit(f"error: variant '{v}' binary not found: {exe}")
 
 
-def start(variant):
+def start(variant, competitors_dir=None):
     # gunicorn reads these from the environment: drop them so only the flags above set the workers
     env = {k: v for k, v in os.environ.items() if k not in ("WEB_CONCURRENCY", "GUNICORN_CMD_ARGS")}
     env["BIND"] = f"127.0.0.1:{PORT}"
     env.update(resolve_variant_env(variant))
+    cdir = resolve_competitors_dir(competitors_dir)
     cwd = (
         REPO_ROOT if variant.startswith("httpbin_mh") else
-        PY if variant.startswith("py") else
-        RS_AXUM.parents[2] if variant.startswith("rust-axum") else
-        GO.parent if variant.startswith("go") else
-        RATTLE.parent if variant.startswith("rattle") else None
+        (cdir / "httpbin-py") if variant.startswith("py") else
+        (cdir / "httpbin-rs-axum") if variant.startswith("rust-axum") else
+        (cdir / "httpbin-go") if variant.startswith("go") else
+        (cdir / "httpbin-rattle") if variant.startswith("rattle") else None
     )
-    p = subprocess.Popen(pinned(SERVER_CPUS, variant_cmd(variant)), cwd=cwd, env=env,
+    p = subprocess.Popen(pinned(SERVER_CPUS, variant_cmd(variant, competitors_dir=cdir)), cwd=cwd, env=env,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         proc = psutil.Process(p.pid)
@@ -484,8 +524,8 @@ class PeakMemorySampler:
         return False
 
 
-def measure(variant, duration, rate, concurrency):
-    p, proc = start(variant)
+def measure(variant, duration, rate, concurrency, competitors_dir=None):
+    p, proc = start(variant, competitors_dir=competitors_dir)
     try:
         for name, method, path, extra in WORKLOADS:  # warm-up
             oha(method, path, extra, 1, concurrency=8)
@@ -521,6 +561,11 @@ def main():
     ap.add_argument("--rate", type=int, default=400, help="open-loop requests per second")
     ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--variants", nargs="*", default=["httpbin_mh"])
+    ap.add_argument(
+        "--competitors-dir",
+        default=None,
+        help="directory containing external competitor ports (defaults to $RATTLE_BENCHMARK_COMPETITORS_DIR or bench/rattle-benchmark)",
+    )
     ap.add_argument("--max-load", type=float, default=2.5, help="wait for the load average to drop below this")
     ap.add_argument("--dry", action="store_true")
     ap.add_argument(
@@ -533,10 +578,11 @@ def main():
     args = ap.parse_args()
     if args.dry:
         args.rounds, args.duration, args.rate = 1, 2, 100
-    validate_variants(args.variants)
+    comp_dir = resolve_competitors_dir(args.competitors_dir)
+    validate_variants(args.variants, competitors_dir=comp_dir)
 
     if "rattle" in args.variants and not args.allow_unproved:
-        candidates = proof_marker_paths()
+        candidates = proof_marker_paths(competitors_dir=comp_dir)
         if not any(p.is_file() for p in candidates):
             raise SystemExit(
                 "error: refusing to benchmark `rattle` variant without verified proof marker "
@@ -581,7 +627,7 @@ def main():
         "load_before": [round(x, 2) for x in load],
         "rounds": args.rounds, "duration_s": args.duration, "open_rate_rps": args.rate,
         "closed_concurrency": args.concurrency,
-        "variants": {k: " ".join(variant_cmd(k)).replace(str(REPO_ROOT) + "/", "") for k in args.variants},
+        "variants": {k: " ".join(variant_cmd(k, competitors_dir=comp_dir)).replace(str(REPO_ROOT) + "/", "") for k in args.variants},
         "workloads": [w[0] + " " + w[1] + " " + w[2] for w in WORKLOADS],
         "load_generator": version(["oha", "--version"]),
     }
@@ -592,7 +638,7 @@ def main():
         order = args.variants[r % len(args.variants):] + args.variants[:r % len(args.variants)]
         for v in order:
             load = wait_for_quiet(args.max_load)
-            res = measure(v, args.duration, args.rate, args.concurrency)
+            res = measure(v, args.duration, args.rate, args.concurrency, competitors_dir=comp_dir)
             res["round"] = r
             res["load_at_start"] = load
             runs.append(res)

@@ -768,6 +768,10 @@ mod linux_transport {
         }
     }
 
+    use super::{
+        apply_mask, BodyWsDeflateCompressor, BodyWsDeflateDecompressor, CompressionLevel, FrameHeader, FrameHeaderStatus, Opcode, PerMessageDeflateConfig, PerMessageDeflatePolicy, SecWebSocketAccept,
+        SecWebSocketExtensions, SecWebSocketKey, SliceSink, WsFrameConfig, WsFrameDecoder, WsMessageCompressor, WsMessageDecompressor, WsRole,
+    };
     use bench::epoll_util::{bind_reuseport_listener, check_socket_error, connect_nonblocking, ConnSlab, Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
     use marbhttp_header::span::{parse_response_secure_default, Response as SpanResp, SecureResponseStatus};
     use std::collections::VecDeque;
@@ -787,12 +791,18 @@ mod linux_transport {
                 let new_len = rbuf.len().saturating_mul(2).max(4096);
                 rbuf.resize(new_len, 0);
             }
+            let avail = rbuf.len() - *filled;
             match stream.read(&mut rbuf[*filled..]) {
                 Ok(0) => {
                     peer_closed = true;
                     break;
                 }
-                Ok(n) => *filled += n,
+                Ok(n) => {
+                    *filled += n;
+                    if n < avail {
+                        break;
+                    }
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => return (false, false),
@@ -1874,8 +1884,10 @@ mod linux_transport {
             true
         };
 
+        let mut dirty_clients: Vec<u64> = Vec::with_capacity(64);
         while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
             let Ok(n) = ep.wait(&mut events, 25) else { break };
+            dirty_clients.clear();
             for ev in &events[..n] {
                 let tok = ev.data;
                 if tok == 0 {
@@ -1971,14 +1983,14 @@ mod linux_transport {
                                                 cli.flush_pending_tx();
                                             }
                                             Ok((H2Event::RequestHeaders { stream_id, head, end_stream }, _)) => {
-                                                let path = head.path(cli.conn.header_scratch()).and_then(|p| std::str::from_utf8(p).ok()).unwrap_or("/health").to_string();
+                                                let path = head.path(cli.conn.header_scratch()).and_then(|p| std::str::from_utf8(p).ok()).unwrap_or("/health");
                                                 if end_stream {
                                                     let mut fwd = free_req_bufs.pop().unwrap_or_else(|| Vec::with_capacity(128 + path.len()));
                                                     fwd.clear();
                                                     let _ = write!(fwd, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
                                                     cli.pending_reqs.push_back((stream_id, fwd));
                                                 } else {
-                                                    cli.stream_paths.insert(stream_id, path);
+                                                    cli.stream_paths.insert(stream_id, path.to_string());
                                                 }
                                             }
                                             Ok((H2Event::Data { stream_id, end_stream: true, .. }, _)) | Ok((H2Event::Trailers { stream_id }, _)) => {
@@ -2094,7 +2106,6 @@ mod linux_transport {
                                 }
                             }
                             if let Some((body_start, body_end, consumed)) = body_span {
-                                let mut cli_ok = true;
                                 if let Some(cli) = clients.get_mut(cli_tok) {
                                     let body = &up.rbuf[body_start..body_end];
                                     if cli.conn.send_response(sid, &[(b":status", b"200"), (b"content-type", b"application/json")], false, &mut cli.wbuf).is_ok()
@@ -2103,7 +2114,9 @@ mod linux_transport {
                                     {
                                         cli.pending_tx.insert(sid, (body.to_vec(), sent));
                                     }
-                                    cli_ok = flush_nonblocking(&mut cli.stream, &mut cli.wbuf, &mut cli.woff);
+                                    if !dirty_clients.contains(&cli_tok) {
+                                        dirty_clients.push(cli_tok);
+                                    }
                                 }
                                 consume_buf(&mut up.rbuf, &mut up.filled, consumed);
                                 up.owner = None;
@@ -2121,7 +2134,7 @@ mod linux_transport {
                                 if remove_up {
                                     ep.del(up.stream.as_raw_fd());
                                 }
-                                done_owner = Some((cli_tok, sid, cli_ok));
+                                done_owner = Some((cli_tok, sid, true));
                             } else if !up_alive {
                                 ep.del(up.stream.as_raw_fd());
                                 remove_up = true;
@@ -2164,17 +2177,19 @@ mod linux_transport {
                             }
                             if cli_alive {
                                 let _ = dispatch_pending(cli_tok, cli, &mut upstreams, &mut idle_upstreams, &mut free_req_bufs);
-                                let want_w = cli.woff < cli.wbuf.len();
-                                if (cli.peer_closed || cli.close_conn) && !want_w && cli.in_flight_ups.is_empty() && cli.pending_reqs.is_empty() && cli.pending_tx.is_empty() {
-                                    cli_alive = false;
-                                } else if want_w != cli.want_w {
-                                    cli.want_w = want_w;
-                                    let mut mask = EPOLLIN | EPOLLRDHUP;
-                                    if want_w {
-                                        mask |= EPOLLOUT;
-                                    }
-                                    if ep.modify(cli.stream.as_raw_fd(), mask, cli_tok).is_err() {
+                                if !dirty_clients.contains(&cli_tok) {
+                                    let want_w = cli.woff < cli.wbuf.len();
+                                    if (cli.peer_closed || cli.close_conn) && !want_w && cli.in_flight_ups.is_empty() && cli.pending_reqs.is_empty() && cli.pending_tx.is_empty() {
                                         cli_alive = false;
+                                    } else if want_w != cli.want_w {
+                                        cli.want_w = want_w;
+                                        let mut mask = EPOLLIN | EPOLLRDHUP;
+                                        if want_w {
+                                            mask |= EPOLLOUT;
+                                        }
+                                        if ep.modify(cli.stream.as_raw_fd(), mask, cli_tok).is_err() {
+                                            cli_alive = false;
+                                        }
                                     }
                                 }
                             }
@@ -2195,7 +2210,224 @@ mod linux_transport {
                     }
                 }
             }
+            for &cli_tok in &dirty_clients {
+                let mut cli_alive = true;
+                if let Some(cli) = clients.get_mut(cli_tok) {
+                    if !cli.wbuf.is_empty() && !flush_nonblocking(&mut cli.stream, &mut cli.wbuf, &mut cli.woff) {
+                        cli_alive = false;
+                    }
+                    if cli_alive {
+                        let want_w = cli.woff < cli.wbuf.len();
+                        if (cli.peer_closed || cli.close_conn) && !want_w && cli.in_flight_ups.is_empty() && cli.pending_reqs.is_empty() && cli.pending_tx.is_empty() {
+                            cli_alive = false;
+                        } else if want_w != cli.want_w {
+                            cli.want_w = want_w;
+                            let mut mask = EPOLLIN | EPOLLRDHUP;
+                            if want_w {
+                                mask |= EPOLLOUT;
+                            }
+                            if ep.modify(cli.stream.as_raw_fd(), mask, cli_tok).is_err() {
+                                cli_alive = false;
+                            }
+                        }
+                    }
+                }
+                if !cli_alive && let Some(mut cli) = clients.remove(cli_tok) {
+                    ep.del(cli.stream.as_raw_fd());
+                    while let Some((_, buf)) = cli.pending_reqs.pop_front() {
+                        if free_req_bufs.len() < 128 {
+                            free_req_bufs.push(buf);
+                        }
+                    }
+                    for (u2, _) in cli.in_flight_ups.drain() {
+                        if let Some(up2) = upstreams.remove(u2) {
+                            ep.del(up2.stream.as_raw_fd());
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    struct WsEpollConn {
+        stream: TcpStream,
+        rbuf: Vec<u8>,
+        filled: usize,
+        wbuf: Vec<u8>,
+        woff: usize,
+        upgraded: bool,
+        dec: Option<WsFrameDecoder>,
+        comp: Option<WsMessageCompressor<BodyWsDeflateCompressor>>,
+        decomp: Option<WsMessageDecompressor<BodyWsDeflateDecompressor>>,
+        plain: Vec<u8>,
+        wire: Vec<u8>,
+    }
+
+    impl WsEpollConn {
+        fn new(stream: TcpStream) -> Self {
+            Self { stream, rbuf: vec![0u8; 4096], filled: 0, wbuf: Vec::with_capacity(1024), woff: 0, upgraded: false, dec: None, comp: None, decomp: None, plain: Vec::new(), wire: Vec::new() }
+        }
+    }
+
+    impl EpollConn for WsEpollConn {
+        fn raw_fd(&self) -> RawFd {
+            self.stream.as_raw_fd()
+        }
+
+        fn wants_write(&self) -> bool {
+            self.woff < self.wbuf.len()
+        }
+
+        fn on_readable(&mut self) -> bool {
+            let (ok, peer_closed) = read_into_buf(&mut self.stream, &mut self.rbuf, &mut self.filled);
+            if !ok {
+                return false;
+            }
+            if !self.upgraded {
+                let Some(pos) = self.rbuf[..self.filled].windows(4).position(|w| w == b"\r\n\r\n") else {
+                    return !peer_closed && self.filled <= 16_384;
+                };
+                let head_end = pos + 4;
+                let mut req = SpanReq::default();
+                let Ok(SecureStatus::Complete(_)) = parse_request_secure_default(&self.rbuf[..head_end], &mut req) else {
+                    return false;
+                };
+                let head = &self.rbuf[..head_end];
+                let path = req.path_slice(head);
+                let ws_key = req.headers_all(head, b"sec-websocket-key").next().and_then(|val| SecWebSocketKey::parse(val).ok());
+                let ws_ext_raw = req.headers_all(head, b"sec-websocket-extensions").next().map(|val| val.to_vec());
+                let Some(key) = ws_key else { return false };
+                let accept = SecWebSocketAccept::from_key(key);
+                let mut accept_buf = [0u8; 64];
+                let mut accept_sink = SliceSink::new(&mut accept_buf);
+                if accept.encode(&mut accept_sink).is_err() {
+                    return false;
+                }
+                let deflate_cfg = if path == b"/ws-deflate" {
+                    ws_ext_raw.as_deref().and_then(|raw| SecWebSocketExtensions::parse(raw).ok()).and_then(|exts| {
+                        let policy = PerMessageDeflatePolicy::new().with_server_no_context_takeover(true).with_client_no_context_takeover(true);
+                        PerMessageDeflateConfig::negotiate_from_extensions(&exts, &policy)
+                    })
+                } else {
+                    None
+                };
+                let mut resp = [0u8; 384];
+                let mut rlen = 0usize;
+                let mut push_slice = |s: &[u8]| -> bool {
+                    if rlen + s.len() > resp.len() {
+                        return false;
+                    }
+                    resp[rlen..rlen + s.len()].copy_from_slice(s);
+                    rlen += s.len();
+                    true
+                };
+                if !push_slice(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ") || !push_slice(accept_sink.as_slice()) || !push_slice(b"\r\n") {
+                    return false;
+                }
+                if let Some(cfg) = deflate_cfg {
+                    let mut ext_buf = [0u8; 128];
+                    let mut ext_sink = SliceSink::new(&mut ext_buf);
+                    if cfg.encode(&mut ext_sink).is_ok() && (!push_slice(b"Sec-WebSocket-Extensions: ") || !push_slice(ext_sink.as_slice()) || !push_slice(b"\r\n")) {
+                        return false;
+                    }
+                }
+                if !push_slice(b"\r\n") {
+                    return false;
+                }
+                if !flush_vectored_or_queue(&mut self.stream, &resp[..rlen], &[], &mut self.wbuf, &mut self.woff) {
+                    return false;
+                }
+                consume_buf(&mut self.rbuf, &mut self.filled, head_end);
+                self.dec = Some(WsFrameDecoder::new(WsFrameConfig::new(WsRole::Server).with_allow_rsv1(deflate_cfg.is_some()).with_max_frame_payload(1 << 20).with_max_message_payload(1 << 20)));
+                self.comp = deflate_cfg.map(|c| WsMessageCompressor::for_role(BodyWsDeflateCompressor::new(CompressionLevel::Fast, c.no_context_takeover_for_sender(WsRole::Server)), &c, WsRole::Server));
+                self.decomp = deflate_cfg.map(|c| WsMessageDecompressor::for_role(BodyWsDeflateDecompressor::new(), &c, WsRole::Server, 1 << 20));
+                self.upgraded = true;
+            }
+
+            let mut pos = 0usize;
+            while pos < self.filled {
+                let Some(dec) = self.dec.as_mut() else { return false };
+                let (hdr, hdr_len) = match dec.decode_header(&self.rbuf[pos..self.filled]) {
+                    Ok(FrameHeaderStatus::Complete(h, n)) => (h, n),
+                    Ok(FrameHeaderStatus::Partial(_)) => break,
+                    Err(_) => return false,
+                };
+                let Ok(plen) = usize::try_from(hdr.payload_len) else { return false };
+                let total = hdr_len + plen;
+                if self.filled - pos < total {
+                    break;
+                }
+                let pstart = pos + hdr_len;
+                let pend = pos + total;
+                if let Some(mask) = hdr.mask {
+                    apply_mask(mask, &mut self.rbuf[pstart..pend]);
+                }
+                if dec.validate_payload_chunk(&hdr, &self.rbuf[pstart..pend], true).is_err() {
+                    return false;
+                }
+                match hdr.opcode {
+                    Opcode::Close => {
+                        let close_hdr = FrameHeader::new(true, Opcode::Close, plen as u64);
+                        let mut hbuf = [0u8; 16];
+                        let mut hsink = SliceSink::new(&mut hbuf);
+                        if let Ok(hlen) = close_hdr.encode(&mut hsink) {
+                            let _ = flush_vectored_or_queue(&mut self.stream, &hbuf[..hlen], &self.rbuf[pstart..pend], &mut self.wbuf, &mut self.woff);
+                        }
+                        return false;
+                    }
+                    Opcode::Ping => {
+                        let ping_hdr = FrameHeader::new(true, Opcode::Pong, plen as u64);
+                        let mut hbuf = [0u8; 16];
+                        let mut hsink = SliceSink::new(&mut hbuf);
+                        let Ok(hlen) = ping_hdr.encode(&mut hsink) else { return false };
+                        if !flush_vectored_or_queue(&mut self.stream, &hbuf[..hlen], &self.rbuf[pstart..pend], &mut self.wbuf, &mut self.woff) {
+                            return false;
+                        }
+                    }
+                    Opcode::Text | Opcode::Binary => {
+                        if hdr.rsv1
+                            && let (Some(d), Some(c)) = (self.decomp.as_mut(), self.comp.as_mut())
+                        {
+                            self.plain.clear();
+                            if d.decompress_message(hdr.opcode, &self.rbuf[pstart..pend], &mut self.plain).is_err() {
+                                return false;
+                            }
+                            self.wire.clear();
+                            if c.compress_message(hdr.opcode, &self.plain, &mut self.wire).is_err() {
+                                return false;
+                            }
+                            let wire_hdr = FrameHeader::new(true, hdr.opcode, self.wire.len() as u64).with_rsv1(true);
+                            let mut hbuf = [0u8; 16];
+                            let mut hsink = SliceSink::new(&mut hbuf);
+                            let Ok(hlen) = wire_hdr.encode(&mut hsink) else { return false };
+                            if !flush_vectored_or_queue(&mut self.stream, &hbuf[..hlen], &self.wire, &mut self.wbuf, &mut self.woff) {
+                                return false;
+                            }
+                        } else {
+                            let echo_hdr = FrameHeader::new(true, hdr.opcode, plen as u64);
+                            let mut hbuf = [0u8; 16];
+                            let mut hsink = SliceSink::new(&mut hbuf);
+                            let Ok(hlen) = echo_hdr.encode(&mut hsink) else { return false };
+                            if !flush_vectored_or_queue(&mut self.stream, &hbuf[..hlen], &self.rbuf[pstart..pend], &mut self.wbuf, &mut self.woff) {
+                                return false;
+                            }
+                        }
+                    }
+                    Opcode::Pong | Opcode::Continuation => {}
+                }
+                pos = pend;
+            }
+            consume_buf(&mut self.rbuf, &mut self.filled, pos);
+            !peer_closed || self.wants_write()
+        }
+
+        fn on_writable(&mut self) -> bool {
+            flush_nonblocking(&mut self.stream, &mut self.wbuf, &mut self.woff)
+        }
+    }
+
+    pub fn serve_ws_epoll_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>) {
+        serve_epoll_multithreaded(listener, server_threads, stop, WsEpollConn::new);
     }
 
     pub fn serve_h2c_proxy_epoll_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, up_addr: std::net::SocketAddr) {
@@ -2700,52 +2932,87 @@ const WS_BENCH_PAYLOAD: &[u8] = concat!(
 )
 .as_bytes();
 
-fn read_ws_frame(stream: &mut TcpStream, rbuf: &mut Vec<u8>, dec: &mut WsFrameDecoder, payload_out: &mut Vec<u8>) -> Result<FrameHeader, String> {
-    let mut tmp = [0u8; 4096];
+fn read_ws_frame_inplace(stream: &mut TcpStream, rbuf: &mut Vec<u8>, dec: &mut WsFrameDecoder) -> Result<(FrameHeader, usize, usize), String> {
     let (hdr, hdr_len) = loop {
         match dec.decode_header(rbuf).map_err(|e| format!("ws header decode: {e:?}"))? {
             FrameHeaderStatus::Complete(h, n) => break (h, n),
             FrameHeaderStatus::Partial(_) => {
-                let n = stream.read(&mut tmp).map_err(|e| format!("ws read header: {e}"))?;
+                let old_len = rbuf.len();
+                rbuf.resize(old_len + 4096, 0);
+                let n = stream.read(&mut rbuf[old_len..]).map_err(|e| format!("ws read header: {e}"))?;
+                rbuf.truncate(old_len + n);
                 if n == 0 {
                     return Err("ws unexpected EOF reading header".into());
                 }
-                rbuf.extend_from_slice(&tmp[..n]);
             }
         }
     };
     let plen = usize::try_from(hdr.payload_len).map_err(|_| "ws payload_len overflow".to_string())?;
     let total = hdr_len + plen;
     while rbuf.len() < total {
-        let n = stream.read(&mut tmp).map_err(|e| format!("ws read payload: {e}"))?;
+        let old_len = rbuf.len();
+        let want = (total - old_len).max(4096);
+        rbuf.resize(old_len + want, 0);
+        let n = stream.read(&mut rbuf[old_len..]).map_err(|e| format!("ws read payload: {e}"))?;
+        rbuf.truncate(old_len + n);
         if n == 0 {
             return Err("ws unexpected EOF reading payload".into());
         }
-        rbuf.extend_from_slice(&tmp[..n]);
     }
+    if let Some(mask) = hdr.mask {
+        apply_mask(mask, &mut rbuf[hdr_len..total]);
+    }
+    dec.validate_payload_chunk(&hdr, &rbuf[hdr_len..total], true).map_err(|e| format!("ws payload validate: {e:?}"))?;
+    Ok((hdr, hdr_len, total))
+}
+
+fn read_ws_frame(stream: &mut TcpStream, rbuf: &mut Vec<u8>, dec: &mut WsFrameDecoder, payload_out: &mut Vec<u8>) -> Result<FrameHeader, String> {
+    let (hdr, hdr_len, total) = read_ws_frame_inplace(stream, rbuf, dec)?;
     payload_out.clear();
     payload_out.extend_from_slice(&rbuf[hdr_len..total]);
-    rbuf.drain(..total);
-    if let Some(mask) = hdr.mask {
-        apply_mask(mask, payload_out);
+    if total == rbuf.len() {
+        rbuf.clear();
+    } else {
+        rbuf.drain(..total);
     }
-    dec.validate_payload_chunk(&hdr, payload_out, true).map_err(|e| format!("ws payload validate: {e:?}"))?;
     Ok(hdr)
 }
 
+fn write_all_two_slices(stream: &mut TcpStream, a: &[u8], b: &[u8]) -> std::io::Result<()> {
+    let mut off = 0usize;
+    let total = a.len() + b.len();
+    while off < total {
+        let written = if off < a.len() {
+            let iov = [std::io::IoSlice::new(&a[off..]), std::io::IoSlice::new(b)];
+            stream.write_vectored(&iov)
+        } else {
+            stream.write(&b[off - a.len()..])
+        };
+        match written {
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "write_vectored returned 0")),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn write_ws_frame(stream: &mut TcpStream, fin: bool, rsv1: bool, opcode: Opcode, mask: Option<[u8; 4]>, payload: &[u8], wbuf: &mut Vec<u8>) -> Result<(), String> {
-    wbuf.clear();
     let hdr = FrameHeader::new(fin, opcode, payload.len() as u64).with_rsv1(rsv1).with_mask(mask);
     let mut hbuf = [0u8; 16];
     let mut hsink = SliceSink::new(&mut hbuf);
     let hlen = hdr.encode(&mut hsink).map_err(|e| format!("ws hdr encode: {e:?}"))?;
-    wbuf.extend_from_slice(&hbuf[..hlen]);
-    let body_off = wbuf.len();
-    wbuf.extend_from_slice(payload);
     if let Some(m) = mask {
+        wbuf.clear();
+        wbuf.extend_from_slice(&hbuf[..hlen]);
+        let body_off = wbuf.len();
+        wbuf.extend_from_slice(payload);
         apply_mask(m, &mut wbuf[body_off..]);
+        stream.write_all(wbuf).map_err(|e| format!("ws write frame: {e}"))
+    } else {
+        write_all_two_slices(stream, &hbuf[..hlen], payload).map_err(|e| format!("ws write frame: {e}"))
     }
-    stream.write_all(wbuf).map_err(|e| format!("ws write frame: {e}"))
 }
 
 fn serve_ws_conn(mut stream: TcpStream) {
@@ -2811,47 +3078,58 @@ fn serve_ws_conn(mut stream: TcpStream) {
     let mut dec = WsFrameDecoder::new(WsFrameConfig::new(WsRole::Server).with_allow_rsv1(deflate_cfg.is_some()).with_max_frame_payload(1 << 20).with_max_message_payload(1 << 20));
     let mut comp = deflate_cfg.map(|c| WsMessageCompressor::for_role(BodyWsDeflateCompressor::new(CompressionLevel::Fast, c.no_context_takeover_for_sender(WsRole::Server)), &c, WsRole::Server));
     let mut decomp = deflate_cfg.map(|c| WsMessageDecompressor::for_role(BodyWsDeflateDecompressor::new(), &c, WsRole::Server, 1 << 20));
-    let mut payload = Vec::with_capacity(1024);
     let mut plain = Vec::with_capacity(1024);
     let mut wire = Vec::with_capacity(1024);
     let mut wbuf = Vec::with_capacity(1024);
 
-    while let Ok(hdr) = read_ws_frame(&mut stream, &mut rbuf, &mut dec, &mut payload) {
-        match hdr.opcode {
+    while let Ok((hdr, hdr_len, total)) = read_ws_frame_inplace(&mut stream, &mut rbuf, &mut dec) {
+        let payload = &rbuf[hdr_len..total];
+        let keep_going = match hdr.opcode {
             Opcode::Close => {
-                let _ = write_ws_frame(&mut stream, true, false, Opcode::Close, None, &payload, &mut wbuf);
-                break;
+                let _ = write_ws_frame(&mut stream, true, false, Opcode::Close, None, payload, &mut wbuf);
+                false
             }
-            Opcode::Ping => {
-                if write_ws_frame(&mut stream, true, false, Opcode::Pong, None, &payload, &mut wbuf).is_err() {
-                    break;
-                }
-            }
+            Opcode::Ping => write_ws_frame(&mut stream, true, false, Opcode::Pong, None, payload, &mut wbuf).is_ok(),
             Opcode::Text | Opcode::Binary => {
                 if hdr.rsv1
                     && let (Some(d), Some(c)) = (decomp.as_mut(), comp.as_mut())
                 {
                     plain.clear();
-                    if d.decompress_message(hdr.opcode, &payload, &mut plain).is_err() {
-                        break;
+                    if d.decompress_message(hdr.opcode, payload, &mut plain).is_err() {
+                        false
+                    } else {
+                        wire.clear();
+                        if c.compress_message(hdr.opcode, &plain, &mut wire).is_err() {
+                            false
+                        } else {
+                            write_ws_frame(&mut stream, true, true, hdr.opcode, None, &wire, &mut wbuf).is_ok()
+                        }
                     }
-                    wire.clear();
-                    if c.compress_message(hdr.opcode, &plain, &mut wire).is_err() {
-                        break;
-                    }
-                    if write_ws_frame(&mut stream, true, true, hdr.opcode, None, &wire, &mut wbuf).is_err() {
-                        break;
-                    }
-                } else if write_ws_frame(&mut stream, true, false, hdr.opcode, None, &payload, &mut wbuf).is_err() {
-                    break;
+                } else {
+                    write_ws_frame(&mut stream, true, false, hdr.opcode, None, payload, &mut wbuf).is_ok()
                 }
             }
-            Opcode::Pong | Opcode::Continuation => {}
+            Opcode::Pong | Opcode::Continuation => true,
+        };
+        if total == rbuf.len() {
+            rbuf.clear();
+        } else {
+            rbuf.drain(..total);
+        }
+        if !keep_going {
+            break;
         }
     }
 }
 
-fn serve_ws_loop(listener: TcpListener, server_threads: usize, _transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
+fn serve_ws_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
+    #[cfg(target_os = "linux")]
+    if matches!(transport, TcpTransport::Epoll) {
+        linux_transport::serve_ws_epoll_loop(listener, server_threads, stop);
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = transport;
     serve_tcp_multithreaded(listener, server_threads, stop, serve_ws_conn);
 }
 
@@ -3485,22 +3763,81 @@ fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
 #[cfg(feature = "h3-quic")]
 mod h3_quic_tls {
     use super::{announce_ready, paced_start, run_concurrent_workers, scheduled_instant, spawn_isolated_server, BenchMetric, MetricContext, RunCfg, ServerGuardKind, ServerHandle};
-    use bench::loopback::quic_tls::{build_pinned_client_config, build_server_config, connect_h3_client, test_cert_der};
-    use marbhttp_h3::{H3Config, H3Error, H3ErrorCode, QuinnH3BidiStream, QuinnH3Connection, QuinnH3Error, QuinnH3StreamFrame, ZeroRttSettingsCache};
+    use bench::loopback::quic_tls::{build_pinned_client_config, build_pinned_client_config_with_ticket_counter, build_server_config, connect_h3_client, test_cert_der};
+    use marbhttp_h3::quinn_async::QuinnH3ClientPool;
+    use marbhttp_h3::{H3Config, H3Error, H3ErrorCode, QuinnH3BidiStream, QuinnH3Connection, QuinnH3Error, QuinnH3StreamFrame, WebTransportSession, ZeroRttSettingsCache};
+    use marbhttp_header_secure::altsvc::{AltSvcCacheConfig, OriginKey};
+    use marbhttp_header_secure::pool::{PoolConfig, PoolKey};
     use quinn::Endpoint;
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
     const DGRAM_PAYLOAD: &[u8] = b"mh-h3-dgram-echo-payload";
+    const WT_ORIGIN: &[u8] = b"https://example.com";
+    const WT_PROTOCOL_OFFER: &[u8] = b"\"wt-bench-v1\"";
+    const WT_PROTOCOL_TOKEN: &[u8] = b"wt-bench-v1";
+    const WT_STREAM_PAYLOAD: &[u8] = b"mh-webtransport-stream-echo-payload-v1";
 
     fn h3_bench_config() -> H3Config {
         H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_zero_rtt_policy(marbhttp_h3::ZeroRttPolicy::AllowAll)
     }
 
-    async fn handle_request_stream(mut stream: QuinnH3BidiStream) {
+    async fn serve_wt_session_streams(session: WebTransportSession) {
+        session.start_background_driver();
+        let dgram_session = session.clone();
+        let dgram_task = tokio::spawn(async move {
+            while let Ok(Some(payload)) = dgram_session.recv_datagram().await {
+                let _ = dgram_session.send_datagram(&payload);
+            }
+        });
+        let bidi_session = session.clone();
+        let bidi_task = tokio::spawn(async move {
+            while let Ok(mut bidi) = bidi_session.accept_bidi().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    while let Ok(Some(n)) = bidi.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if bidi.write(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = bidi.finish();
+                });
+            }
+        });
+        let uni_session = session.clone();
+        let uni_task = tokio::spawn(async move {
+            while let Ok(Some(mut rx)) = uni_session.accept_uni().await {
+                let s = uni_session.clone();
+                tokio::spawn(async move {
+                    let mut payload = Vec::with_capacity(64);
+                    let mut buf = [0u8; 2048];
+                    while let Ok(Some(n)) = rx.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        payload.extend_from_slice(&buf[..n]);
+                    }
+                    if let Ok(mut tx) = s.open_uni().await
+                        && tx.write(&payload).await.is_ok()
+                    {
+                        let _ = tx.finish();
+                    }
+                });
+            }
+        });
+        let _ = session.closed().await;
+        dgram_task.abort();
+        bidi_task.abort();
+        uni_task.abort();
+    }
+
+    async fn handle_request_stream(h3: QuinnH3Connection, mut stream: QuinnH3BidiStream) {
         let Ok(Some(first)) = stream.recv_frame().await else {
             return;
         };
@@ -3509,9 +3846,38 @@ mod h3_quic_tls {
         };
         let is_wt = req.protocol().is_some_and(|p| p == b"webtransport" || p == b"webtransport-h3");
         let is_dgram_anchor = req.path() == b"/dgram";
-        if is_wt || is_dgram_anchor {
+        if is_wt {
+            if let Ok(session) = h3.negotiate_webtransport_session(stream, &req, Some(&[WT_ORIGIN]), &[WT_PROTOCOL_TOKEN]).await {
+                serve_wt_session_streams(session).await;
+            }
+            return;
+        }
+        if is_dgram_anchor {
             if stream.send_response(&[(b":status", b"200")], false).await.is_ok() {
+                let dgram_h3 = h3.clone();
+                let dgram_task = tokio::spawn(async move {
+                    loop {
+                        match dgram_h3.recv_datagram().await {
+                            Ok((sid, payload)) => {
+                                for _ in 0..50 {
+                                    match dgram_h3.send_datagram(sid, &payload) {
+                                        Ok(()) => break,
+                                        Err(QuinnH3Error::H3(H3Error::SettingsError)) => {
+                                            tokio::time::sleep(Duration::from_millis(1)).await;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            Err(QuinnH3Error::H3(H3Error::SettingsError)) => {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
                 while let Ok(Some(_)) = stream.recv_frame().await {}
+                dgram_task.abort();
             }
             return;
         }
@@ -3543,32 +3909,9 @@ mod h3_quic_tls {
         let uni_task = tokio::spawn(async move {
             let _ = uni_h3.drive_uni_streams().await;
         });
-        let dgram_h3 = h3.clone();
-        let dgram_task = tokio::spawn(async move {
-            loop {
-                match dgram_h3.recv_datagram().await {
-                    Ok((sid, payload)) => {
-                        for _ in 0..50 {
-                            match dgram_h3.send_datagram(sid, &payload) {
-                                Ok(()) => break,
-                                Err(QuinnH3Error::H3(H3Error::SettingsError)) => {
-                                    tokio::time::sleep(Duration::from_millis(1)).await;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    Err(QuinnH3Error::H3(H3Error::SettingsError)) => {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
         while let Ok(stream) = h3.accept_request_stream().await {
-            tokio::spawn(handle_request_stream(stream));
+            tokio::spawn(handle_request_stream(h3.clone(), stream));
         }
-        dgram_task.abort();
         uni_task.abort();
     }
 
@@ -3640,23 +3983,18 @@ mod h3_quic_tls {
         Ok(ServerHandle { addr, isolation: "in-process", kind: ServerGuardKind::InProc { stop, srv: Some(srv), wake_tcp: None } })
     }
 
-    async fn run_one_h3_stream(client: QuinnH3Connection, t0: Instant) -> Result<u64, String> {
+    async fn run_one_h3_stream(client: &QuinnH3Connection, t0: Instant) -> Result<u64, String> {
         let mut s = client.open_request_stream().await.map_err(|e| format!("h3 open stream: {e:?}"))?;
         s.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/")], true).await.map_err(|e| format!("h3 send req: {e:?}"))?;
-        let (got_2xx, got_body) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut got_2xx = false;
-            let mut got_body = false;
-            while let Some(frame) = s.recv_frame().await.map_err(|e| format!("h3 recv: {e:?}"))? {
-                match frame {
-                    QuinnH3StreamFrame::ResponseHeaders(resp) => got_2xx = (200..300).contains(&resp.status),
-                    QuinnH3StreamFrame::Data { data, .. } if !data.is_empty() => got_body = true,
-                    _ => {}
-                }
+        let mut got_2xx = false;
+        let mut got_body = false;
+        while let Some(frame) = s.recv_frame().await.map_err(|e| format!("h3 recv: {e:?}"))? {
+            match frame {
+                QuinnH3StreamFrame::ResponseHeaders(resp) => got_2xx = (200..300).contains(&resp.status),
+                QuinnH3StreamFrame::Data { data, .. } if !data.is_empty() => got_body = true,
+                _ => {}
             }
-            Ok::<(bool, bool), String>((got_2xx, got_body))
-        })
-        .await
-        .map_err(|_| "h3 recv timeout".to_string())??;
+        }
         if !got_2xx || !got_body {
             return Err(format!("h3 invalid response: status_2xx={got_2xx} body={got_body}"));
         }
@@ -3665,67 +4003,107 @@ mod h3_quic_tls {
 
     pub(super) async fn run_h3_phase(client: &QuinnH3Connection, worker_idx: usize, cfg: RunCfg, iters: usize, record_samples: bool) -> Result<(Vec<u64>, usize), String> {
         let max_in_flight = cfg.h3_in_flight.clamp(1, 32);
+        let target_rps = if record_samples { cfg.target_rps } else { 0 };
+        // Closed-loop fast path: spawn `max_in_flight` reusable tasks instead of one task + timer per request.
+        if target_rps == 0 {
+            let task_count = max_in_flight.min(iters.max(1));
+            let next_idx = Arc::new(AtomicUsize::new(0));
+            let mut join_set: tokio::task::JoinSet<Result<Vec<u64>, String>> = tokio::task::JoinSet::new();
+            let per_task_cap = if record_samples { iters / task_count + 4 } else { 0 };
+            for _ in 0..task_count {
+                let cli = client.clone();
+                let counter = Arc::clone(&next_idx);
+                join_set.spawn(async move {
+                    let mut local = Vec::with_capacity(per_task_cap);
+                    loop {
+                        let idx = counter.fetch_add(1, Ordering::Relaxed);
+                        if idx >= iters {
+                            break;
+                        }
+                        let ns = run_one_h3_stream(&cli, Instant::now()).await?;
+                        if record_samples {
+                            local.push(ns);
+                        }
+                    }
+                    Ok(local)
+                });
+            }
+            let mut samples = if record_samples { Vec::with_capacity(iters) } else { Vec::new() };
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while let Some(res) = join_set.join_next().await {
+                    let local = res.map_err(|e| format!("h3 worker task join: {e}"))??;
+                    if record_samples {
+                        samples.extend_from_slice(&local);
+                    }
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|_| "h3 phase timeout".to_string())??;
+            return Ok((samples, if iters == 0 { 0 } else { task_count }));
+        }
+
         let mut join_set: tokio::task::JoinSet<Result<u64, String>> = tokio::task::JoinSet::new();
         let mut samples = if record_samples { Vec::with_capacity(iters) } else { Vec::new() };
         let worker_start = Instant::now();
-        let target_rps = if record_samples { cfg.target_rps } else { 0 };
         let mut sent = 0usize;
         let mut peak_in_flight = 0usize;
 
-        while sent < iters || !join_set.is_empty() {
-            while let Some(res) = join_set.try_join_next() {
-                let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
-                if record_samples {
-                    samples.push(ns);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while sent < iters || !join_set.is_empty() {
+                while let Some(res) = join_set.try_join_next() {
+                    let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
+                    if record_samples {
+                        samples.push(ns);
+                    }
                 }
-            }
-            while sent < iters && join_set.len() < max_in_flight {
-                let t0 = if target_rps > 0 {
+                while sent < iters && join_set.len() < max_in_flight {
                     let due = scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, target_rps);
                     if due > Instant::now() {
                         break;
                     }
-                    due
-                } else {
-                    Instant::now()
-                };
-                join_set.spawn(run_one_h3_stream(client.clone(), t0));
-                peak_in_flight = peak_in_flight.max(join_set.len());
-                sent += 1;
-            }
-            if sent >= iters && join_set.is_empty() {
-                break;
-            }
-            let next_due = (target_rps > 0 && sent < iters && join_set.len() < max_in_flight).then(|| scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, target_rps));
-            match (join_set.is_empty(), next_due) {
-                (true, Some(dl)) => {
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                    let cli = client.clone();
+                    join_set.spawn(async move { run_one_h3_stream(&cli, due).await });
+                    peak_in_flight = peak_in_flight.max(join_set.len());
+                    sent += 1;
                 }
-                (false, Some(dl)) => {
-                    tokio::select! {
-                        biased;
-                        res = join_set.join_next() => {
-                            if let Some(res) = res {
-                                let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
-                                if record_samples {
-                                    samples.push(ns);
+                if sent >= iters && join_set.is_empty() {
+                    break;
+                }
+                let next_due = (sent < iters && join_set.len() < max_in_flight).then(|| scheduled_instant(worker_start, worker_idx, sent, cfg.concurrency, target_rps));
+                match (join_set.is_empty(), next_due) {
+                    (true, Some(dl)) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                    }
+                    (false, Some(dl)) => {
+                        tokio::select! {
+                            biased;
+                            res = join_set.join_next() => {
+                                if let Some(res) = res {
+                                    let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
+                                    if record_samples {
+                                        samples.push(ns);
+                                    }
                                 }
                             }
-                        }
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(dl)) => {}
-                    }
-                }
-                (false, None) => {
-                    if let Some(res) = join_set.join_next().await {
-                        let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
-                        if record_samples {
-                            samples.push(ns);
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(dl)) => {}
                         }
                     }
+                    (false, None) => {
+                        if let Some(res) = join_set.join_next().await {
+                            let ns = res.map_err(|e| format!("h3 stream task join: {e}"))??;
+                            if record_samples {
+                                samples.push(ns);
+                            }
+                        }
+                    }
+                    (true, None) => break,
                 }
-                (true, None) => break,
             }
-        }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|_| "h3 open-loop phase timeout".to_string())??;
         Ok((samples, peak_in_flight))
     }
 
@@ -3740,14 +4118,19 @@ mod h3_quic_tls {
         Err("timed out waiting for peer H3 SETTINGS_H3_DATAGRAM".into())
     }
 
-    async fn run_one_h3_0rtt_request(ep: &Endpoint, addr: SocketAddr, cache: &ZeroRttSettingsCache, t0: Instant) -> Result<u64, String> {
+    async fn run_one_h3_0rtt_request(ep: &Endpoint, addr: SocketAddr, cache: &ZeroRttSettingsCache, tickets: &AtomicUsize, t0: Instant, require_0rtt: bool) -> Result<u64, String> {
         let connecting = ep.connect(addr, "example.com").map_err(|e| format!("h3 0rtt connect: {e}"))?;
         let (client, zero_rtt) = QuinnH3Connection::connect_0rtt_with_cache(connecting, h3_bench_config(), "example.com", cache).await.map_err(|e| format!("h3 0rtt init: {e:?}"))?;
+        if require_0rtt && zero_rtt.is_none() {
+            client.close(H3ErrorCode::NoError, b"no-0rtt");
+            return Err("h3 0rtt failed: connection fell back to 1-RTT (missing TLS ticket or cached SETTINGS)".into());
+        }
         let confirm_task = zero_rtt.map(|z| {
             let c = client.clone();
             tokio::spawn(async move {
                 let accepted = z.await;
                 let _ = c.complete_0rtt(accepted).await;
+                accepted
             })
         });
         client.open_control_streams().await.map_err(|e| format!("h3 0rtt control: {e:?}"))?;
@@ -3755,9 +4138,27 @@ mod h3_quic_tls {
         let uni_task = tokio::spawn(async move {
             let _ = uni_cli.drive_uni_streams().await;
         });
-        let ns = run_one_h3_stream(client.clone(), t0).await?;
+        let ns = tokio::time::timeout(Duration::from_secs(5), run_one_h3_stream(&client, t0)).await.map_err(|_| "h3 0rtt stream timeout".to_string())??;
         if let Some(t) = confirm_task {
-            let _ = tokio::time::timeout(Duration::from_millis(50), t).await;
+            let accepted = tokio::time::timeout(Duration::from_secs(2), t).await.map_err(|_| "h3 0rtt handshake confirm timeout".to_string())?.map_err(|e| format!("h3 0rtt confirm join: {e}"))?;
+            if require_0rtt && !accepted {
+                client.close(H3ErrorCode::NoError, b"0rtt-rejected");
+                uni_task.abort();
+                return Err("h3 0rtt rejected by server (early data not accepted)".into());
+            }
+            // Only wait for a fresh server NewSessionTicket when our single-use ticket pool is running low.
+            if tickets.load(Ordering::Acquire) == 0 {
+                let deadline = Instant::now() + Duration::from_millis(50);
+                while tickets.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+            }
+        } else if !require_0rtt {
+            // Priming 1-RTT connection: wait for both peer SETTINGS and at least one TLS 1.3 NewSessionTicket.
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while (cache.get("example.com").is_none() || tickets.load(Ordering::Acquire) == 0) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
         }
         client.close(H3ErrorCode::NoError, b"done");
         uni_task.abort();
@@ -3772,19 +4173,39 @@ mod h3_quic_tls {
             let client_cfg = build_pinned_client_config(cert_der.clone())?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("h3 client rt: {e}"))?;
             rt.block_on(async move {
-                let (ep, client, uni_task) = connect_h3_client(addr, "example.com", client_cfg, h3_bench_config(), Duration::from_secs(5), "h3").await?;
+                let pool = QuinnH3ClientPool::new(PoolConfig::new(), AltSvcCacheConfig::default());
+                let key = PoolKey::from_origin(OriginKey::new(b"https", b"example.com", addr.port()));
+                let mut ep_slot = None;
+                let mut uni_slot = None;
+                let (conn_id, client) = pool
+                    .acquire_or_dial(&key, cfg.h3_in_flight.clamp(1, 32), || async {
+                        let (ep, client, uni_task) = connect_h3_client(addr, "example.com", client_cfg, h3_bench_config(), Duration::from_secs(5), "h3").await?;
+                        ep_slot = Some(ep);
+                        uni_slot = Some(uni_task);
+                        Ok::<QuinnH3Connection, String>(client)
+                    })
+                    .await
+                    .map_err(|e| format!("h3 pool acquire: {e}"))?;
 
                 if cfg.warmup > 0 {
                     let _ = run_h3_phase(&client, worker_idx, cfg, cfg.warmup, false).await?;
                 }
                 if !gate.arrive() {
-                    uni_task.abort();
+                    if let Some(u) = uni_slot {
+                        u.abort();
+                    }
+                    pool.release_stream(conn_id);
                     return Err("h3 warmup aborted by sibling worker".into());
                 }
                 let (samples, _) = run_h3_phase(&client, worker_idx, cfg, cfg.iters, true).await?;
                 client.close(H3ErrorCode::NoError, b"done");
-                uni_task.abort();
-                ep.wait_idle().await;
+                pool.release_stream(conn_id);
+                if let Some(u) = uni_slot {
+                    u.abort();
+                }
+                if let Some(ep) = ep_slot {
+                    ep.wait_idle().await;
+                }
                 Ok(samples)
             })
         })
@@ -3795,19 +4216,22 @@ mod h3_quic_tls {
         let cert_der = cert_der.to_vec();
         let ctx = MetricContext { name: "h3_quic_0rtt_get", protocol: "http/3-0rtt", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: srv.isolation, server_pid: srv.server_pid() };
         run_concurrent_workers(cfg.concurrency, cfg.iters, "h3-0rtt", ctx, move |worker_idx, gate| {
-            let client_cfg = build_pinned_client_config(cert_der.clone())?;
+            let (client_cfg, tickets) = build_pinned_client_config_with_ticket_counter(cert_der.clone())?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("h3 0rtt rt: {e}"))?;
             rt.block_on(async move {
                 let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| format!("addr: {e}"))?;
                 let mut ep = Endpoint::client(bind_addr).map_err(|e| format!("h3 0rtt bind: {e}"))?;
                 ep.set_default_client_config(client_cfg);
-                let cache = ZeroRttSettingsCache::new(16);
+                let pool = QuinnH3ClientPool::with_zero_rtt_cache(PoolConfig::new(), AltSvcCacheConfig::default(), ZeroRttSettingsCache::new(16));
+                let cache = pool.zero_rtt_cache();
                 // Prime TLS 1.3 NewSessionTicket and 0-RTT PeerSettings cache with one 1-RTT request.
-                let _ = run_one_h3_0rtt_request(&ep, addr, &cache, Instant::now()).await?;
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = run_one_h3_0rtt_request(&ep, addr, &cache, &tickets, Instant::now(), false).await?;
+                if pool.cached_zero_rtt_settings("example.com").is_none() {
+                    return Err("h3 0rtt prime did not populate PeerSettings cache".into());
+                }
 
-                for _ in 0..cfg.warmup {
-                    let _ = run_one_h3_0rtt_request(&ep, addr, &cache, Instant::now()).await?;
+                for w in 0..cfg.warmup {
+                    let _ = run_one_h3_0rtt_request(&ep, addr, &cache, &tickets, Instant::now(), true).await.map_err(|e| format!("warmup[{w}]: {e}"))?;
                 }
                 if !gate.arrive() {
                     return Err("h3 0rtt warmup aborted by sibling worker".into());
@@ -3816,7 +4240,7 @@ mod h3_quic_tls {
                 let worker_start = Instant::now();
                 for i in 0..cfg.iters {
                     let t0 = paced_start(worker_start, worker_idx, i, cfg.concurrency, cfg.target_rps);
-                    let ns = run_one_h3_0rtt_request(&ep, addr, &cache, t0).await?;
+                    let ns = run_one_h3_0rtt_request(&ep, addr, &cache, &tickets, t0, true).await.map_err(|e| format!("iter[{i}]: {e}"))?;
                     samples.push(ns);
                 }
                 ep.wait_idle().await;
@@ -3825,28 +4249,37 @@ mod h3_quic_tls {
         })
     }
 
-    async fn run_dgram_echo_roundtrip(client: &QuinnH3Connection, wt_session: Option<&marbhttp_h3::WebTransportSession>, stream_id: u64, seq: u64) -> Result<(), String> {
-        let mut msg = Vec::with_capacity(8 + DGRAM_PAYLOAD.len());
-        msg.extend_from_slice(&seq.to_be_bytes());
-        msg.extend_from_slice(DGRAM_PAYLOAD);
+    async fn run_dgram_echo_roundtrip(client: &QuinnH3Connection, wt_session: Option<&WebTransportSession>, stream_id: u64, seq: u64) -> Result<(), String> {
+        let mut msg = [0u8; 8 + DGRAM_PAYLOAD.len()];
+        msg[..8].copy_from_slice(&seq.to_be_bytes());
+        msg[8..].copy_from_slice(DGRAM_PAYLOAD);
         if let Some(session) = wt_session {
             session.send_datagram(&msg).map_err(|e| format!("wt dgram send: {e:?}"))?;
-            let rx_payload = tokio::time::timeout(Duration::from_secs(5), session.recv_datagram())
-                .await
-                .map_err(|_| "wt dgram recv timeout".to_string())?
-                .map_err(|e| format!("wt dgram recv: {e:?}"))?
-                .ok_or_else(|| "wt session closed before dgram echo".to_string())?;
-            if rx_payload != msg {
+            let rx_payload = session.recv_datagram().await.map_err(|e| format!("wt dgram recv: {e:?}"))?.ok_or_else(|| "wt session closed before dgram echo".to_string())?;
+            if rx_payload.as_slice() != &msg[..] {
                 return Err(format!("wt dgram echo mismatch: len={}", rx_payload.len()));
             }
             return Ok(());
         }
         client.send_datagram(stream_id, &msg).map_err(|e| format!("h3 dgram send: {e:?}"))?;
-        let (rx_sid, rx_payload) = tokio::time::timeout(Duration::from_secs(5), client.recv_datagram()).await.map_err(|_| "h3 dgram recv timeout".to_string())?.map_err(|e| format!("h3 dgram recv: {e:?}"))?;
-        if rx_sid != stream_id || rx_payload != msg {
+        let (rx_sid, rx_payload) = client.recv_datagram().await.map_err(|e| format!("h3 dgram recv: {e:?}"))?;
+        if rx_sid != stream_id || rx_payload.as_slice() != &msg[..] {
             return Err(format!("h3 dgram echo mismatch: sid={rx_sid} expected={stream_id} len={}", rx_payload.len()));
         }
         Ok(())
+    }
+
+    async fn open_verified_wt_session(client: &QuinnH3Connection) -> Result<WebTransportSession, String> {
+        wait_for_peer_datagram_ready(client, 0).await?;
+        let session = tokio::time::timeout(Duration::from_secs(5), client.open_webtransport_session_with_options(b"example.com", b"/wt", Some(WT_ORIGIN), Some(WT_PROTOCOL_OFFER)))
+            .await
+            .map_err(|_| "wt session open timed out".to_string())?
+            .map_err(|e| format!("wt session open: {e:?}"))?;
+        if session.negotiated_protocol() != Some(WT_PROTOCOL_OFFER) {
+            return Err(format!("wt-protocol negotiation mismatch: got {:?}", session.negotiated_protocol()));
+        }
+        session.start_background_driver();
+        Ok(session)
     }
 
     fn run_h3_quic_dgram_on(srv: &ServerHandle, cfg: RunCfg, cert_der: &[u8], is_wt: bool) -> Result<BenchMetric, String> {
@@ -3863,11 +4296,7 @@ mod h3_quic_tls {
                 let wt_session;
                 let _anchor_stream;
                 let target_sid = if is_wt {
-                    wait_for_peer_datagram_ready(&client, 0).await?;
-                    let session = tokio::time::timeout(Duration::from_secs(5), client.open_webtransport_session(b"example.com", b"/wt"))
-                        .await
-                        .map_err(|_| "wt session open timed out".to_string())?
-                        .map_err(|e| format!("wt session open: {e:?}"))?;
+                    let session = open_verified_wt_session(&client).await?;
                     let sid = session.session_id();
                     wt_session = Some(session);
                     _anchor_stream = None;
@@ -3886,20 +4315,125 @@ mod h3_quic_tls {
                     sid
                 };
 
-                for w in 0..cfg.warmup {
-                    run_dgram_echo_roundtrip(&client, wt_session.as_ref(), target_sid, w as u64).await?;
-                }
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    for w in 0..cfg.warmup {
+                        run_dgram_echo_roundtrip(&client, wt_session.as_ref(), target_sid, w as u64).await?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|_| format!("{label} warmup timeout"))??;
                 if !gate.arrive() {
                     uni_task.abort();
                     return Err(format!("{label} warmup aborted by sibling worker"));
                 }
                 let mut samples = Vec::with_capacity(cfg.iters);
                 let worker_start = Instant::now();
-                for i in 0..cfg.iters {
-                    let t0 = paced_start(worker_start, worker_idx, i, cfg.concurrency, cfg.target_rps);
-                    run_dgram_echo_roundtrip(&client, wt_session.as_ref(), target_sid, (cfg.warmup + i) as u64).await?;
-                    samples.push(t0.elapsed().as_nanos() as u64);
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    for i in 0..cfg.iters {
+                        let t0 = paced_start(worker_start, worker_idx, i, cfg.concurrency, cfg.target_rps);
+                        run_dgram_echo_roundtrip(&client, wt_session.as_ref(), target_sid, (cfg.warmup + i) as u64).await?;
+                        samples.push(t0.elapsed().as_nanos() as u64);
+                    }
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|_| format!("{label} measurement timeout"))??;
+                client.close(H3ErrorCode::NoError, b"done");
+                uni_task.abort();
+                ep.wait_idle().await;
+                Ok(samples)
+            })
+        })
+    }
+
+    async fn run_wt_bidi_roundtrip(session: &WebTransportSession, seq: u64) -> Result<(), String> {
+        let mut msg = [0u8; 8 + WT_STREAM_PAYLOAD.len()];
+        msg[..8].copy_from_slice(&seq.to_be_bytes());
+        msg[8..].copy_from_slice(WT_STREAM_PAYLOAD);
+        let mut bidi = session.open_bidi().await.map_err(|e| format!("wt open_bidi: {e:?}"))?;
+        bidi.write(&msg).await.map_err(|e| format!("wt bidi write: {e:?}"))?;
+        bidi.finish().map_err(|e| format!("wt bidi finish: {e:?}"))?;
+        let mut rx = [0u8; 8 + WT_STREAM_PAYLOAD.len()];
+        let mut got = 0usize;
+        while got < rx.len() {
+            match bidi.read(&mut rx[got..]).await.map_err(|e| format!("wt bidi read: {e:?}"))? {
+                Some(0) | None => break,
+                Some(n) => got += n,
+            }
+        }
+        if got != rx.len() || rx != msg {
+            return Err(format!("wt bidi echo mismatch: got={got} expected={}", rx.len()));
+        }
+        Ok(())
+    }
+
+    async fn run_wt_uni_roundtrip(session: &WebTransportSession, seq: u64) -> Result<(), String> {
+        let mut msg = [0u8; 8 + WT_STREAM_PAYLOAD.len()];
+        msg[..8].copy_from_slice(&seq.to_be_bytes());
+        msg[8..].copy_from_slice(WT_STREAM_PAYLOAD);
+        let mut tx = session.open_uni().await.map_err(|e| format!("wt open_uni: {e:?}"))?;
+        tx.write(&msg).await.map_err(|e| format!("wt uni write: {e:?}"))?;
+        tx.finish().map_err(|e| format!("wt uni finish: {e:?}"))?;
+        let mut rx_stream = session.accept_uni().await.map_err(|e| format!("wt accept_uni: {e:?}"))?.ok_or_else(|| "wt session closed before uni echo".to_string())?;
+        let mut rx = [0u8; 8 + WT_STREAM_PAYLOAD.len()];
+        let mut got = 0usize;
+        while got < rx.len() {
+            match rx_stream.read(&mut rx[got..]).await.map_err(|e| format!("wt uni read: {e:?}"))? {
+                Some(0) | None => break,
+                Some(n) => got += n,
+            }
+        }
+        if got != rx.len() || rx != msg {
+            return Err(format!("wt uni echo mismatch: got={got} expected={}", rx.len()));
+        }
+        Ok(())
+    }
+
+    fn run_h3_quic_wt_stream_on(srv: &ServerHandle, cfg: RunCfg, cert_der: &[u8], is_bidi: bool) -> Result<BenchMetric, String> {
+        let addr = srv.addr;
+        let cert_der = cert_der.to_vec();
+        let (name, label) = if is_bidi { ("h3_quic_wt_bidi_echo", "h3-wt-bidi") } else { ("h3_quic_wt_uni_echo", "h3-wt-uni") };
+        let ctx = MetricContext { name, protocol: "webtransport-h3", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: srv.isolation, server_pid: srv.server_pid() };
+        run_concurrent_workers(cfg.concurrency, cfg.iters, label, ctx, move |worker_idx, gate| {
+            let client_cfg = build_pinned_client_config(cert_der.clone())?;
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("{label} rt: {e}"))?;
+            rt.block_on(async move {
+                let (ep, client, uni_task) = connect_h3_client(addr, "example.com", client_cfg, h3_bench_config(), Duration::from_secs(5), label).await?;
+                let session = open_verified_wt_session(&client).await?;
+
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    for w in 0..cfg.warmup {
+                        if is_bidi {
+                            run_wt_bidi_roundtrip(&session, w as u64).await?;
+                        } else {
+                            run_wt_uni_roundtrip(&session, w as u64).await?;
+                        }
+                    }
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|_| format!("{label} warmup timeout"))??;
+                if !gate.arrive() {
+                    uni_task.abort();
+                    return Err(format!("{label} warmup aborted by sibling worker"));
                 }
+                let mut samples = Vec::with_capacity(cfg.iters);
+                let worker_start = Instant::now();
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    for i in 0..cfg.iters {
+                        let t0 = paced_start(worker_start, worker_idx, i, cfg.concurrency, cfg.target_rps);
+                        if is_bidi {
+                            run_wt_bidi_roundtrip(&session, (cfg.warmup + i) as u64).await?;
+                        } else {
+                            run_wt_uni_roundtrip(&session, (cfg.warmup + i) as u64).await?;
+                        }
+                        samples.push(t0.elapsed().as_nanos() as u64);
+                    }
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|_| format!("{label} measurement timeout"))??;
                 client.close(H3ErrorCode::NoError, b"done");
                 uni_task.abort();
                 ep.wait_idle().await;
@@ -3921,7 +4455,7 @@ mod h3_quic_tls {
         }
         let srv = start_h3_quic_server(cfg)?;
         let cert_der = test_cert_der()?;
-        let mut out = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(6);
         if cfg.workload.h3_1rtt {
             out.push(run_h3_quic_1rtt_on(&srv, cfg, &cert_der)?);
         }
@@ -3933,6 +4467,8 @@ mod h3_quic_tls {
         }
         if cfg.workload.wt {
             out.push(run_h3_quic_dgram_on(&srv, cfg, &cert_der, true)?);
+            out.push(run_h3_quic_wt_stream_on(&srv, cfg, &cert_der, true)?);
+            out.push(run_h3_quic_wt_stream_on(&srv, cfg, &cert_der, false)?);
         }
         Ok(out)
     }
@@ -4487,7 +5023,7 @@ mod tests {
         };
         let metrics = run_all(cfg, cli.rattle_corpus).expect("e2e self-test should pass");
         #[cfg(feature = "h3-quic")]
-        let expected_len = 17;
+        let expected_len = 19;
         #[cfg(not(feature = "h3-quic"))]
         let expected_len = 14;
         assert_eq!(metrics.len(), expected_len);
@@ -4496,6 +5032,11 @@ mod tests {
         assert!(metrics.iter().any(|m| m.name == "ws_echo" && m.protocol == "websocket"));
         assert!(metrics.iter().any(|m| m.name == "ws_deflate_echo" && m.protocol == "websocket-deflate"));
         assert!(metrics.iter().any(|m| m.name == "httpbin_mh_get_2params" && m.protocol == "httpbin_mh"));
+        #[cfg(feature = "h3-quic")]
+        {
+            assert!(metrics.iter().any(|m| m.name == "h3_quic_wt_bidi_echo" && m.protocol == "webtransport-h3"));
+            assert!(metrics.iter().any(|m| m.name == "h3_quic_wt_uni_echo" && m.protocol == "webtransport-h3"));
+        }
         assert!(metrics.iter().any(|m| m.name == "httpbin_mh_post_64k" && m.protocol == "httpbin_mh"));
         #[cfg(feature = "h3-quic")]
         {
