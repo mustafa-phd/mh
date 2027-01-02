@@ -182,6 +182,11 @@ macro_rules! def_msg_types {
 pub(crate) fn clear_headers_tail(s: &mut [Header]) {
     s.fill(Header::default());
 }
+#[cold]
+#[inline(never)]
+pub(crate) fn clear_headers_tail_uninit(s: &mut [MaybeUninit<Header>]) {
+    s.fill(MaybeUninit::new(Header::default()));
+}
 def_msg_types!(
     RequestHead, RequestN, Request, reset_request, reset_request_head,
     ("Span of the HTTP request method.", method: Span = Span::default(), "Span of the HTTP request target/path.", path: Span = Span::default(), "HTTP/1.x minor version (`0` or `1`).", version: u8 = 0),
@@ -1228,13 +1233,8 @@ fn skip_crlf_loop_meta(b: &[u8], mut p: usize, mut c: Option<&mut ParseCursor>) 
         }
         match b[p] {
             b'\r' if b[p + 1] != b'\n' => return Err(Error::Invalid),
-            b'\r' => {
-                p += 2;
-            }
-            b'\n' => {
-                all_crlf = false;
-                p += 1;
-            }
+            b'\r' => p += 2,
+            b'\n' => (all_crlf, p) = (false, p + 1),
             _ => return Ok((p, all_crlf)),
         }
     }
@@ -1707,8 +1707,7 @@ fn finish_secure_req(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], (pa
     {
         return res.map(|m| SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m)));
     }
-    let (f, n, meta, path_ok) = finish_secure_slow_core::<false>(pre, init, (packed, sec_mask), h.version, g);
-    secure_complete(b, h, n, g, mh, &f, (meta, path_ok))
+    secure_complete(b, pre, h, init, (packed, sec_mask), mh, g)
 }
 #[inline(always)]
 fn resp_missing_reason_sp(b: &[u8], reason: Span) -> bool {
@@ -1725,61 +1724,68 @@ fn finish_secure_resp(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header], (
     {
         return res.map(|m| SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m)));
     }
-    let (f, n, meta, path_ok) = finish_secure_slow_core::<true>(pre, init, (packed, sec_mask), h.version, g);
-    secure_complete_response(b, h, n, g, mh, &f, (meta, path_ok))
+    secure_complete_response(b, pre, h, init, (packed, sec_mask), mh, g)
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn secure_native_bounds_ok(end: usize, cnt: usize, headers: &[Header], mh: usize, g: &SecureConfig) -> bool {
-    end <= mh && (end <= g.max_value || headers[..cnt].iter().all(|hdr| (hdr.value.len as usize) <= g.max_value)) && g.max_name >= 63 && cnt <= g.max_headers
+fn secure_native_bounds_ok(end: usize, cnt: usize, init: &[Header], mh: usize, g: &SecureConfig) -> bool {
+    end <= mh && (end <= g.max_value || init.iter().all(|hdr| (hdr.value.len as usize) <= g.max_value)) && g.max_name >= 63 && cnt <= g.max_headers
 }
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn finish_secure_req_native_packed_head(
-    b: &[u8], pre: &[u8], mh: usize, headers: &[Header], cap: usize, (packed, sec_mask): (u64, u64), g: &SecureConfig,
-) -> Option<Result<(RequestHead, SecureStatus), SecureError>> {
+#[inline]
+pub(crate) fn finish_secure_req_native_packed(b: &[u8], pre: &[u8], mh: usize, h: &mut RequestHead, init: &[Header], (packed, sec_mask): (u64, u64), g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
+    if packed == 0 {
+        return None;
+    }
     let (end, cnt, mlen, pe, ver) = ((packed & 0x1_ffff) as usize, ((packed >> 17) & 0xff) as usize, ((packed >> 25) & 7) as usize, ((packed >> 28) & 0xffff) as usize, ((packed >> 44) & 1) as u8);
-    if packed == 0 || cnt > cap || headers.len() < cnt || !secure_native_bounds_ok(end, cnt, headers, mh, g) {
-        return None;
-    }
     let (host0_valid, ps, plen) = ((packed & crate::simd::SEC_NATIVE_HOST0_VALID_BIT) != 0, mlen + 1, pe - (mlen + 1));
-    if plen > g.max_target {
-        return None;
-    }
-    let mk = |m| {
-        let (method, path) = (Span { off: 0, len: mlen as u32 }, Span { off: ps as u32, len: plen as u32 });
-        (RequestHead { count: cnt, method, path, version: ver }, SecureStatus::Complete(SecureOutcome::_from_meta(end, method, path, ver, cnt, m)))
-    };
-    let (pre_n, init) = (&pre[..end], &headers[..cnt]);
-    if host0_valid {
-        let rest = sec_mask & !1;
-        let conn = match rest {
-            0 => Some(ConnectionSignals::default()),
-            r if r.is_power_of_two() => fast_connection_signal(pre_n, init, r.trailing_zeros() as usize),
-            _ => None,
-        };
-        if let Some(c) = conn {
-            return Some(Ok(mk(SecureMetadata::_new(None, false, Some(init[0].value), None, false, c))));
+    let (method, path) = (Span { off: 0, len: mlen as u32 }, Span { off: ps as u32, len: plen as u32 });
+    *h = RequestHead { count: cnt, method, path, version: ver };
+    let init = &init[..cnt];
+    if secure_native_bounds_ok(end, cnt, init, mh, g) && plen <= g.max_target {
+        let pre_n = &pre[..end];
+        if host0_valid {
+            let rest = sec_mask & !1;
+            let conn = match rest {
+                0 => Some(ConnectionSignals::default()),
+                r if r.is_power_of_two() => fast_connection_signal(pre_n, init, r.trailing_zeros() as usize),
+                _ => None,
+            };
+            if let Some(c) = conn {
+                return Some(Ok(SecureStatus::Complete(SecureOutcome::_from_meta(end, method, path, ver, cnt, SecureMetadata::_new(None, false, Some(init[0].value), None, false, c)))));
+            }
+        }
+        if let Some(r) = finish_secure_req_fast_meta(b, pre, pre_n, init, sec_mask, (ver, true, host0_valid), g) {
+            return Some(r.map(|m| SecureStatus::Complete(SecureOutcome::_from_meta(end, method, path, ver, cnt, m))));
         }
     }
-    finish_secure_req_fast_meta(b, pre, pre_n, init, sec_mask, (ver, true, host0_valid), g).map(|r| r.map(mk))
+    let p = crate::simd::pack_fused(end, cnt, true, HeadMeta::new(HeadMeta::METHOD_GET, true, 0)) | crate::simd::FUSED_SEC_MASK_BIT;
+    Some(secure_complete(b, pre, h, init, (p, sec_mask), mh, g))
 }
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn finish_secure_resp_native_packed_head(
-    b: &[u8], pre: &[u8], mh: usize, headers: &[Header], cap: usize, (packed, sec_mask): (u64, u64), g: &SecureConfig,
-) -> Option<Result<(ResponseHead, SecureResponseStatus), SecureError>> {
-    let (end, cnt, code, ver, reason) =
-        ((packed & 0x1_ffff) as usize, ((packed >> 17) & 0xff) as usize, ((packed >> 25) & 0x3ff) as u16, ((packed >> 35) & 1) as u8, Span { off: ((packed >> 36) & 0x1f) as u32, len: ((packed >> 41) & 0xffff) as u32 });
-    if packed == 0 || cnt > cap || headers.len() < cnt || !secure_native_bounds_ok(end, cnt, headers, mh, g) {
+#[inline]
+pub(crate) fn finish_secure_resp_native_packed(
+    b: &[u8], pre: &[u8], mh: usize, h: &mut ResponseHead, init: &[Header], (packed, sec_mask): (u64, u64), g: &SecureConfig,
+) -> Option<Result<SecureResponseStatus, SecureError>> {
+    if packed == 0 {
         return None;
     }
-    finish_secure_resp_fast_meta(b, pre, &pre[..end], &headers[..cnt], sec_mask, (ver, code, true), g)
-        .map(|r| r.map(|m| (ResponseHead { count: cnt, reason, code, version: ver }, SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(end, ver, code, reason, cnt, m)))))
+    let (end, cnt, code, ver, reason) =
+        ((packed & 0x1_ffff) as usize, ((packed >> 17) & 0xff) as usize, ((packed >> 25) & 0x3ff) as u16, ((packed >> 35) & 1) as u8, Span { off: ((packed >> 36) & 0x1f) as u32, len: ((packed >> 41) & 0xffff) as u32 });
+    *h = ResponseHead { count: cnt, reason, code, version: ver };
+    let init = &init[..cnt];
+    if secure_native_bounds_ok(end, cnt, init, mh, g)
+        && let Some(r) = finish_secure_resp_fast_meta(b, pre, &pre[..end], init, sec_mask, (ver, code, true), g)
+    {
+        return Some(r.map(|m| SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(end, ver, code, reason, cnt, m))));
+    }
+    let p = crate::simd::pack_fused(end, cnt, false, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0)) | crate::simd::FUSED_SEC_MASK_BIT;
+    Some(secure_complete_response(b, pre, h, init, (p, sec_mask), mh, g))
 }
 #[cold]
 #[inline(never)]
-fn secure_complete(b: &[u8], h: &RequestHead, n: usize, cfg: &SecureConfig, mh: usize, f: &FramingState, (meta, path_ok): (HeadMeta, bool)) -> Result<SecureStatus, SecureError> {
+fn secure_complete(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], raw: (u64, u64), mh: usize, cfg: &SecureConfig) -> Result<SecureStatus, SecureError> {
+    let (f, n, meta, path_ok) = finish_secure_slow_core::<false>(pre, init, raw, h.version, cfg);
     ensure!(n <= mh, SecureError::TooLarge);
     ensure!(!cfg.strict_crlf || f.crlf_ok(), SecureError::BareLineEnding);
     if !meta.is_known_method() {
@@ -1792,7 +1798,8 @@ fn secure_complete(b: &[u8], h: &RequestHead, n: usize, cfg: &SecureConfig, mh: 
 }
 #[cold]
 #[inline(never)]
-fn secure_complete_response(b: &[u8], h: &ResponseHead, n: usize, cfg: &SecureConfig, mh: usize, f: &FramingState, _: (HeadMeta, bool)) -> Result<SecureResponseStatus, SecureError> {
+fn secure_complete_response(b: &[u8], pre: &[u8], h: &ResponseHead, init: &[Header], raw: (u64, u64), mh: usize, cfg: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+    let (f, n, _, _) = finish_secure_slow_core::<true>(pre, init, raw, h.version, cfg);
     ensure!(n <= mh && h.count <= cfg.max_headers, SecureError::TooLarge);
     ensure!((100..=599).contains(&h.code), SecureError::Parse(ParseError::Invalid));
     ensure!(!cfg.strict_crlf || f.crlf_ok(), SecureError::BareLineEnding);
@@ -1812,7 +1819,7 @@ fn clear_tail_if(h: &mut [Header], from: usize, to: usize) {
     }
 }
 macro_rules! def_batch_fns {
-    ($kind:literal, $msg:ident, $err:ty, ($($pre_arg:ident : $pre_ty:ty),*), ($($post_arg:ident : $post_ty:ty),*), $fn:ident, $off_fn:ident, $u_fn:ident, $u_off_fn:ident, $simd:ident, $u_simd:ident) => {
+    ($kind:literal; $msg:ident, $err:ty, ($($pre_arg:ident : $pre_ty:ty),*), ($($post_arg:ident : $post_ty:ty),*), $fn:ident, $off_fn:ident, $u_fn:ident, $u_off_fn:ident, $simd:ident, $u_simd:ident) => {
         #[doc = concat!("Parses pipelined HTTP/1.x ", $kind, " heads into `out`, returning `(parsed_count, bytes_consumed)` and stopping cleanly on an incomplete trailing head.")]
         #[inline]
         pub fn $fn<const N: usize>(buf: &[u8], out: &mut [$msg<N>], $($pre_arg: $pre_ty,)* $($post_arg: $post_ty),*) -> Result<(usize, usize), $err> {
@@ -1836,53 +1843,22 @@ macro_rules! def_batch_fns {
     };
 }
 def_batch_fns!(
-    "request",
-    RequestN,
-    Error,
-    (),
-    (),
-    parse_requests_batch,
-    parse_requests_batch_with_offsets,
-    parse_requests_batch_uninit,
-    parse_requests_batch_uninit_with_offsets,
-    parse_requests_batch_simd,
-    parse_requests_batch_uninit_simd
+    "request"; RequestN, Error, (), (),
+    parse_requests_batch, parse_requests_batch_with_offsets, parse_requests_batch_uninit, parse_requests_batch_uninit_with_offsets,
+    parse_requests_batch_simd, parse_requests_batch_uninit_simd
 );
 def_batch_fns!(
-    "response",
-    ResponseN,
-    Error,
-    (),
-    (),
-    parse_responses_batch,
-    parse_responses_batch_with_offsets,
-    parse_responses_batch_uninit,
-    parse_responses_batch_uninit_with_offsets,
-    parse_responses_batch_simd,
-    parse_responses_batch_uninit_simd
+    "response"; ResponseN, Error, (), (),
+    parse_responses_batch, parse_responses_batch_with_offsets, parse_responses_batch_uninit, parse_responses_batch_uninit_with_offsets,
+    parse_responses_batch_simd, parse_responses_batch_uninit_simd
 );
-#[cfg(any(feature = "simd-tier-override", not(all(any(target_arch = "x86", target_arch = "x86_64"), any(target_feature = "sse4.2", all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))))]
-#[inline]
-pub(crate) fn parse_secure_batch_core<T, O>(
-    buf: &[u8], out: &mut [T], outcomes: &mut [Option<O>], mut offsets: Option<&mut [usize]>, mut parse_one: impl FnMut(&[u8], &mut T) -> Result<Option<(O, usize)>, SecureError>,
-) -> Result<(usize, usize), SecureError> {
-    let (cap, mut off, mut count) = (offsets.as_ref().map_or(out.len().min(outcomes.len()), |o| out.len().min(outcomes.len()).min(o.len())), 0usize, 0usize);
-    while count < cap && off < buf.len() {
-        let Some((outcome, consumed)) = parse_one(&buf[off..], &mut out[count])? else { break };
-        if let Some(offs) = offsets.as_deref_mut() {
-            offs[count] = off;
-        }
-        (off, outcomes[count], count) = (off + consumed, Some(outcome), count + 1);
-    }
-    Ok((count, off))
-}
 def_batch_fns!(
-    "request", RequestN, SecureError, (outcomes: &mut [Option<SecureOutcome>]), (cfg: &SecureConfig),
+    "request"; RequestN, SecureError, (outcomes: &mut [Option<SecureOutcome>]), (cfg: &SecureConfig),
     parse_requests_secure_batch, parse_requests_secure_batch_with_offsets, parse_requests_secure_batch_uninit, parse_requests_secure_batch_uninit_with_offsets,
     parse_requests_secure_batch_simd, parse_requests_secure_batch_uninit_simd
 );
 def_batch_fns!(
-    "response", ResponseN, SecureError, (outcomes: &mut [Option<SecureResponseOutcome>]), (cfg: &SecureConfig),
+    "response"; ResponseN, SecureError, (outcomes: &mut [Option<SecureResponseOutcome>]), (cfg: &SecureConfig),
     parse_responses_secure_batch, parse_responses_secure_batch_with_offsets, parse_responses_secure_batch_uninit, parse_responses_secure_batch_uninit_with_offsets,
     parse_responses_secure_batch_simd, parse_responses_secure_batch_uninit_simd
 );
@@ -1912,15 +1888,18 @@ macro_rules! define_msg_pipeline {
         #[doc = "Parses an HTTP/1.x message head into inline storage `o`."]
         #[inline(always)]
         pub fn $parse<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> {
-            #[cold]
-            #[inline(never)]
-            fn slow<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> {
-                run_inline::<true, _, _, _, _>(o, Result::is_err, |h, hdrs| parse_capped(b, h, |x, ho| $d(x, ho, &mut crate::simd::InitBuf::from_slice(hdrs)), $rh))
-            }
             #[cfg(target_arch = "x86_64")]
-            return $try_nat(b, o, slow);
+            return $try_nat(b, o);
             #[cfg(not(target_arch = "x86_64"))]
-            slow(b, o)
+            {
+                let mut h = <$H>::default();
+                let r = $d(capped_head(b), &mut h, &mut crate::simd::InitBuf::from_slice(&mut o.headers)).map_err(|e| {
+                    $rh(&mut h);
+                    cap_inc(e, b.len() > crate::simd::MAX_TOTAL)
+                });
+                o.apply_head_clear(h);
+                r
+            }
         }
         #[doc = "Parses an HTTP/1.x message head into `h` and caller-provided header slice `hs`."]
         #[inline]
@@ -2009,12 +1988,13 @@ macro_rules! define_msg_pipeline {
         ))]
         #[inline(always)]
         pub(crate) fn $sraw_fused(
-            b: &[u8], h: &mut $H, hdrs: &mut [MaybeUninit<Header>], g: &SecureConfig, fused: impl FnOnce(&[u8], &mut $H, &mut crate::simd::InitBuf<'_, Header>) -> (u64, u64),
+            b: &[u8], h: &mut $H, hs: &mut crate::simd::InitBuf<'_, Header>, g: &SecureConfig,
+            fused: impl FnOnce(&[u8], &mut $H, &mut crate::simd::InitBuf<'_, Header>) -> (u64, u64),
         ) -> Result<$St, SecureError> {
-            $sraw_impl(b, h, &mut crate::simd::InitBuf::new(hdrs), g, fused)
+            $sraw_impl(b, h, hs, g, fused)
         }
         #[inline(never)]
-        fn $sraw(b: &[u8], h: &mut $H, hs: &mut crate::simd::InitBuf<'_, Header>, g: &SecureConfig) -> Result<$St, SecureError> {
+        pub(crate) fn $sraw(b: &[u8], h: &mut $H, hs: &mut crate::simd::InitBuf<'_, Header>, g: &SecureConfig) -> Result<$St, SecureError> {
             $sraw_impl(b, h, hs, g, $df)
         }
         #[doc = "Parses and security-validates an HTTP/1.x message head into inline storage `o`."]
@@ -2024,12 +2004,15 @@ macro_rules! define_msg_pipeline {
             if b.len() >= 32 $(&& { let _ = $len; !g.has_response_leniency() })? {
                 let ((pre, mh), prev) = (secure_native_prefix(b, g), o.count.min(N));
                 let raw = $sec_nat(pre, o);
-                if raw.0 != 0 {
-                    let cnt = ((raw.0 >> 17) & 0xff) as usize;
-                    if let Some(res) = (cnt <= N).then(|| $fin_nat(b, pre, mh, &o.headers[..cnt], N, raw, g)).flatten() {
-                        return res.map(|(h, st)| { o.count = prev; InlineMsg::apply_head_clear(o, h); st }).inspect_err(|_| { o.count = prev.max(cnt); $rc(o); });
+                let mut h = <$H>::default();
+                if let Some(r) = $fin_nat(b, pre, mh, &mut h, &o.headers, raw, g) {
+                    if r.is_ok() {
+                        o.apply_head_clear(h);
+                    } else {
+                        o.count = prev.max(h.count);
+                        $rc(o);
                     }
-                    o.count = prev.max(cnt);
+                    return r;
                 }
             }
             run_inline::<true, _, _, _, _>(o, Result::is_err, |h, hdrs| $sraw(b, h, &mut crate::simd::InitBuf::from_slice(hdrs), g))
@@ -2097,7 +2080,7 @@ macro_rules! define_msg_pipeline {
 }
 define_msg_pipeline! {
     RequestHead, RequestN, SecureStatus, reset_request_head, reset_request, dispatch_parse, crate::simd::dispatch_parse_fused,
-    crate::simd::try_parse_request_native_or, (crate::simd::try_parse_request_secure_native, finish_secure_req_native_packed_head), finish_secure_req, crate::simd::try_parse_request_resume_fresh,
+    crate::simd::try_parse_request_native_or, (crate::simd::try_parse_request_secure_native, finish_secure_req_native_packed), finish_secure_req, crate::simd::try_parse_request_resume_fresh,
     scalar_parse_request_resume, parse_req_cfg_inner, |h, d| { h.method.off += d; h.path.off += d; }, parse_request, parse_request_with_headers, parse_request_with_uninit_headers,
     parse_request_resume, parse_request_resume_with_headers, parse_request_with_config, parse_request_with_headers_config,
     parse_request_with_uninit_headers_config, parse_request_resume_with_config, parse_request_resume_with_headers_config,
@@ -2107,7 +2090,7 @@ define_msg_pipeline! {
 }
 define_msg_pipeline! {
     ResponseHead, ResponseN, SecureResponseStatus, reset_response_head, reset_response, dispatch_parse_response,
-    crate::simd::dispatch_parse_response_fused, crate::simd::try_parse_response_native_or, (crate::simd::try_parse_response_secure_native, finish_secure_resp_native_packed_head), finish_secure_resp, |_, _, _| None,
+    crate::simd::dispatch_parse_response_fused, crate::simd::try_parse_response_native_or, (crate::simd::try_parse_response_secure_native, finish_secure_resp_native_packed), finish_secure_resp, |_, _, _| None,
     scalar_parse_response_resume, parse_resp_cfg_inner, |h, d| { h.reason.off += d; }, parse_response,
     parse_response_with_headers, parse_response_with_uninit_headers, parse_response_resume, parse_response_resume_with_headers,
     parse_response_with_config, parse_response_with_headers_config, parse_response_with_uninit_headers_config,
@@ -2140,4 +2123,4 @@ pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<Secur
     }
 }
 #[cfg(any())]
-pub use {finish_secure_req_native_packed_head as finish_secure_req_native_packed, finish_secure_resp_native_packed_head as finish_secure_resp_native_packed, is_200_ok_17, try_secure_req_native, ShiftHeadSpans};
+pub use {is_200_ok_17, parse_requests_secure_batch as parse_secure_batch_core, try_secure_req_native, ShiftHeadSpans};
