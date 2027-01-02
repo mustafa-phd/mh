@@ -18,6 +18,8 @@ mod cache_policy_alloc;
 mod content_and_preconditions;
 #[path = "cases/fused_secure_and_errors_parity.rs"]
 mod fused_secure_and_errors_parity;
+#[path = "cases/guard_page_simd.rs"]
+mod guard_page_simd;
 #[path = "cases/hot_path_opt_tests.rs"]
 mod hot_path_opt_tests;
 #[path = "cases/parsers_uri_resume.rs"]

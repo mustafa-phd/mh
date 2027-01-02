@@ -117,73 +117,85 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: Head
     }
     let (crlf, colon_sp) = (u16::from_le_bytes(*b"\r\n"), u16::from_le_bytes(*b": ") as u32);
     let (mut line_start, mut chunk_base, mut hcur, mut sec_mask, mut skip_bit0) = (hs, hs, hstart, 0u64, 0u64);
-    // SAFETY: NEON is enabled; `tot >= 16`, `hs < tot`, and `hstart..hend` is valid for writes.
-    unsafe {
-        let (v1, v33) = (vdupq_n_u8(1), vdupq_n_u8(33));
-        let (lo_tbl, hi_tbl, m0f, zero) = (vld1q_u8(ALNUM_DASH_LO.as_ptr()), vld1q_u8(ALNUM_DASH_HI.as_ptr()), vdupq_n_u8(0x0f), vdupq_n_u8(0));
-        'main: {
-            while chunk_base < tot {
-                let (off, shift, is_last) = if chunk_base + 16 <= tot { (chunk_base, 0usize, false) } else { (tot - 16, chunk_base - (tot - 16), true) };
-                let d = vld1q_u8(ptr.add(off));
-                let mut vm = (neon_nibble_mask(vcltq_u8(vaddq_u8(d, v1), v33)) >> (shift << 2)) & !skip_bit0;
-                if vm != 0 {
-                    let next_skip = if !is_last && *ptr.add(chunk_base + 15) == b'\r' { 0xFu64 } else { 0u64 };
-                    let non_alnum = neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, d)) >> (shift << 2);
-                    while vm != 0 {
-                        let lane = (vm.trailing_zeros() >> 2) as usize;
-                        let at = chunk_base + lane;
-                        if at + 1 >= tot || read_unaligned_ptr::<u16>(ptr, at).to_le() != crlf {
-                            break 'main;
-                        }
-                        vm &= !(0xFFu64 << (lane << 2));
-                        if at == line_start {
-                            return Ok((at + 2, hcur.offset_from(hstart) as usize, sec_mask));
-                        }
-                        if hcur == hend {
-                            break 'main;
-                        }
-                        let mut nlen = if line_start >= chunk_base {
-                            let rem_d = (tot - chunk_base).min(16) - (line_start - chunk_base);
-                            let n0 = ((non_alnum >> ((line_start - chunk_base) << 2)).trailing_zeros() >> 2) as usize;
-                            if n0 < rem_d {
-                                n0
-                            } else {
-                                neon_alnum_dash_len_tail(ptr, tot, line_start, lo_tbl, hi_tbl, m0f, zero)
-                            }
-                        } else {
-                            neon_alnum_dash_len_tail(ptr, tot, line_start, lo_tbl, hi_tbl, m0f, zero)
-                        };
-                        if nlen == 16 && line_start + 16 < tot {
-                            nlen += neon_alnum_dash_len_tail(ptr, tot, line_start + 16, lo_tbl, hi_tbl, m0f, zero);
-                        }
-                        let cp = line_start + nlen;
-                        if nlen.wrapping_sub(1) >= 31 || cp + 2 >= at {
-                            break 'main;
-                        }
-                        let w = read_unaligned_ptr::<u32>(ptr, cp).to_le();
-                        if (w & 0xFFFF) != colon_sp || ((w >> 16) as u8) <= b' ' || *ptr.add(at - 1) <= b' ' {
-                            break 'main;
-                        }
-                        H::write_at(hcur, ptr, line_start, cp, cp + 2, at);
-                        if FUSED {
-                            let idx = hcur.offset_from(hstart) as usize;
-                            sec_mask |= u64::from(idx < 64 && sec_first_hit::<IS_RESP>(nlen, *ptr.add(line_start))) << (idx & 63);
-                        }
-                        hcur = hcur.add(1);
-                        line_start = at + 2;
+    // SAFETY: NEON is enabled and static LUTs are 16 bytes.
+    let ((v1, v33), (lo_tbl, hi_tbl, m0f, zero)) = unsafe { ((vdupq_n_u8(1), vdupq_n_u8(33)), (vld1q_u8(ALNUM_DASH_LO.as_ptr()), vld1q_u8(ALNUM_DASH_HI.as_ptr()), vdupq_n_u8(0x0f), vdupq_n_u8(0))) };
+    'main: {
+        while chunk_base < tot {
+            let (off, shift, is_last) = if chunk_base + 16 <= tot { (chunk_base, 0usize, false) } else { (tot - 16, chunk_base - (tot - 16), true) };
+            // SAFETY: NEON is enabled and `off + 16 <= tot`.
+            let (d, mut vm) = unsafe {
+                let d0 = vld1q_u8(ptr.add(off));
+                (d0, (neon_nibble_mask(vcltq_u8(vaddq_u8(d0, v1), v33)) >> (shift << 2)) & !skip_bit0)
+            };
+            if vm != 0 {
+                let next_skip = if !is_last && buf[chunk_base + 15] == b'\r' { 0xFu64 } else { 0u64 };
+                // SAFETY: NEON is enabled.
+                let non_alnum = unsafe { neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, d)) } >> (shift << 2);
+                while vm != 0 {
+                    let lane = (vm.trailing_zeros() >> 2) as usize;
+                    let at = chunk_base + lane;
+                    // SAFETY: `at + 1 < tot` guarantees a 2-byte unaligned read at `at` is in bounds.
+                    if at + 1 >= tot || unsafe { read_unaligned_ptr::<u16>(ptr, at) }.to_le() != crlf {
+                        break 'main;
                     }
-                    skip_bit0 = next_skip;
-                } else {
-                    skip_bit0 = 0;
+                    vm &= !(0xFFu64 << (lane << 2));
+                    if at == line_start {
+                        // SAFETY: `hstart <= hcur <= hend`.
+                        return Ok((at + 2, unsafe { hcur.offset_from(hstart) as usize }, sec_mask));
+                    }
+                    if hcur == hend {
+                        break 'main;
+                    }
+                    let mut nlen = if line_start >= chunk_base {
+                        let rem_d = (tot - chunk_base).min(16) - (line_start - chunk_base);
+                        let n0 = ((non_alnum >> ((line_start - chunk_base) << 2)).trailing_zeros() >> 2) as usize;
+                        if n0 < rem_d {
+                            n0
+                        } else {
+                            // SAFETY: NEON is enabled, `tot >= 16`, and `line_start < tot`.
+                            unsafe { neon_alnum_dash_len_tail(ptr, tot, line_start, lo_tbl, hi_tbl, m0f, zero) }
+                        }
+                    } else {
+                        // SAFETY: NEON is enabled, `tot >= 16`, and `line_start < tot`.
+                        unsafe { neon_alnum_dash_len_tail(ptr, tot, line_start, lo_tbl, hi_tbl, m0f, zero) }
+                    };
+                    if nlen == 16 && line_start + 16 < tot {
+                        // SAFETY: NEON is enabled, `tot >= 16`, and `line_start + 16 < tot`.
+                        nlen += unsafe { neon_alnum_dash_len_tail(ptr, tot, line_start + 16, lo_tbl, hi_tbl, m0f, zero) };
+                    }
+                    let cp = line_start + nlen;
+                    if nlen.wrapping_sub(1) >= 31 || cp + 2 >= at {
+                        break 'main;
+                    }
+                    // SAFETY: `cp + 2 < at` and `at + 1 < tot`, so `cp + 4 <= tot`.
+                    let w = unsafe { read_unaligned_ptr::<u32>(ptr, cp) }.to_le();
+                    if (w & 0xFFFF) != colon_sp || ((w >> 16) as u8) <= b' ' || buf[at - 1] <= b' ' {
+                        break 'main;
+                    }
+                    // SAFETY: `hstart <= hcur < hend` and `[line_start..cp]`, `[cp + 2..at]` are valid in-bounds spans.
+                    let idx = unsafe {
+                        H::write_at(hcur, ptr, line_start, cp, cp + 2, at);
+                        let idx = hcur.offset_from(hstart) as usize;
+                        hcur = hcur.add(1);
+                        idx
+                    };
+                    if FUSED {
+                        sec_mask |= u64::from(idx < 64 && sec_first_hit::<IS_RESP>(nlen, buf[line_start])) << (idx & 63);
+                    }
+                    line_start = at + 2;
                 }
-                if is_last {
-                    break;
-                }
-                chunk_base += 16;
+                skip_bit0 = next_skip;
+            } else {
+                skip_bit0 = 0;
             }
+            if is_last {
+                break;
+            }
+            chunk_base += 16;
         }
-        Err((line_start, hcur.offset_from(hstart) as usize, sec_mask))
     }
+    // SAFETY: `hstart <= hcur <= hend`.
+    Err((line_start, unsafe { hcur.offset_from(hstart) as usize }, sec_mask))
 });
 def_neon_fn!(plain pub(crate) unsafe fn neon_parse_headers_into<const FUSED: bool, const IS_RESP: bool>(
     buf: &[u8], mut pos: usize, headers: &mut [MaybeUninit<Header>],
@@ -264,39 +276,49 @@ def_neon_fn!(inline pub(crate) unsafe fn neon_mask_nonzero(m: uint8x16_t) -> u64
 def_neon_fn!(inline pub(crate) unsafe fn parse_lazy_head_neon_core(head: &[u8]) -> Result<(crate::lazy::LazyHead, usize), Error> {
     let (tot, ptr) = (head.len(), head.as_ptr());
     // SAFETY: NEON is enabled on this function and `head.len() >= 18`.
-    unsafe {
-        let (ms, ps, ver, hs, _, _) = parse_request_line_neon::<false>(head)?;
-        if hs >= tot {
-            return Err(Error::Incomplete);
-        }
-        let (lf, cr) = (vdupq_n_u8(10), vdupq_n_u8(13));
-        macro_rules! check_nm {
-            ($base:expr, $nm_expr:expr) => {{
-                let mut nm = $nm_expr;
-                while nm != 0 {
-                    let idx = (nm.trailing_zeros() >> 2) as usize;
-                    let (b0, at) = (*ptr.add($base + idx), $base + idx);
-                    let adv = if b0 == b'\r' && at + 1 < tot && *ptr.add(at + 1) == b'\n' { 2 } else if b0 == b'\n' { 1 } else { 0 };
-                    if adv != 0 {
-                        return Ok((crate::lazy::LazyHead { method: ms, path: ps, version: ver, headers_start: hs as u32, headers_end: at as u32 }, at + adv));
-                    }
-                    nm &= !(0xFu64 << (idx << 2));
-                }
-            }};
-        }
-        let blank_nm = |prev, curr| neon_nibble_mask(vandq_u8(vceqq_u8(prev, lf), vorrq_u8(vceqq_u8(curr, cr), vceqq_u8(curr, lf))));
-        let (mut p, mut prev_vec) = (hs, vdupq_n_u8(*ptr.add(hs - 1)));
-        while p + 16 <= tot {
-            let curr = vld1q_u8(ptr.add(p));
-            check_nm!(p, blank_nm(vextq_u8::<15>(prev_vec, curr), curr));
-            (prev_vec, p) = (curr, p + 16);
-        }
-        if p < tot {
-            let at0 = tot - 16;
-            check_nm!(p, blank_nm(vld1q_u8(ptr.add(at0 - 1)), vld1q_u8(ptr.add(at0))) >> ((p - at0) << 2));
-        }
-        Err(Error::Incomplete)
+    let (ms, ps, ver, hs, _, _) = unsafe { parse_request_line_neon::<false>(head) }?;
+    if hs >= tot {
+        return Err(Error::Incomplete);
     }
+    // SAFETY: NEON is enabled on this function.
+    let (lf, cr) = unsafe { (vdupq_n_u8(10), vdupq_n_u8(13)) };
+    macro_rules! check_nm {
+        ($base:expr, $nm_expr:expr) => {{
+            let mut nm = $nm_expr;
+            while nm != 0 {
+                let idx = (nm.trailing_zeros() >> 2) as usize;
+                let at = $base + idx;
+                let b0 = head[at];
+                let adv = if b0 == b'\r' && at + 1 < tot && head[at + 1] == b'\n' { 2 } else if b0 == b'\n' { 1 } else { 0 };
+                if adv != 0 {
+                    return Ok((crate::lazy::LazyHead { method: ms, path: ps, version: ver, headers_start: hs as u32, headers_end: at as u32 }, at + adv));
+                }
+                nm &= !(0xFu64 << (idx << 2));
+            }
+        }};
+    }
+    // SAFETY: NEON is enabled and `hs >= 1`.
+    let (mut p, mut prev_vec) = (hs, unsafe { vdupq_n_u8(head[hs - 1]) });
+    while p + 16 <= tot {
+        // SAFETY: NEON is enabled and `p + 16 <= tot`.
+        let (curr, nm) = unsafe {
+            let c = vld1q_u8(ptr.add(p));
+            let prev = vextq_u8::<15>(prev_vec, c);
+            (c, neon_nibble_mask(vandq_u8(vceqq_u8(prev, lf), vorrq_u8(vceqq_u8(c, cr), vceqq_u8(c, lf)))))
+        };
+        check_nm!(p, nm);
+        (prev_vec, p) = (curr, p + 16);
+    }
+    if p < tot {
+        let at0 = tot - 16;
+        // SAFETY: NEON is enabled and `tot >= 18`, so `at0 >= 2` and `at0 + 16 == tot`.
+        let nm = unsafe {
+            let (prev, curr) = (vld1q_u8(ptr.add(at0 - 1)), vld1q_u8(ptr.add(at0)));
+            neon_nibble_mask(vandq_u8(vceqq_u8(prev, lf), vorrq_u8(vceqq_u8(curr, cr), vceqq_u8(curr, lf))))
+        };
+        check_nm!(p, nm >> ((p - at0) << 2));
+    }
+    Err(Error::Incomplete)
 });
 def_neon_fn!(inline pub(crate) unsafe fn for_each_checked_header_neon(sl: &[u8], hs: usize, mut on_hdr: impl FnMut(usize, usize, usize) -> Result<(), Error>) -> Result<(), Error> {
     // SAFETY: NEON is enabled on this function.
@@ -398,6 +420,59 @@ def_neon_fn!(never pub(crate) unsafe fn parse_response_compat_native_neon_inner<
     let r = unsafe { core::str::from_utf8_unchecked(reason.as_slice(buf)) };
     // SAFETY: NEON is enabled and `hs < total`.
     Some(unsafe { parse_headers_compat_native_neon::<RESTORE_ON_ERR>(buf, hs, headers) }.map(|(end, cnt)| (ver, code, r, end, cnt)))
+});
+def_neon_fn!(never pub(crate) unsafe fn parse_request_neon_compat<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], out: &mut RequestHead, headers: &mut [MaybeUninit<crate::Header<'b>>]) -> Result<usize, Error> {
+    parse_compat_with_line::<_, (), RESTORE_ON_ERR>(
+        buf,
+        out,
+        headers,
+        |b, o| {
+            // SAFETY: NEON is enabled on this function.
+            let (m, p, ver, pos, _, _) = unsafe { parse_request_line_neon::<false>(b) }?;
+            (o.method, o.path, o.version) = (m, p, ver);
+            Ok((pos, ()))
+        },
+        |b, pos, hs| {
+            let hstart = hs.as_mut_ptr().cast::<crate::Header<'b>>();
+            // SAFETY: NEON is enabled and `hstart..hstart.add(hs.len())` is valid for writes.
+            unsafe {
+                let hend = hstart.add(hs.len());
+                parse_headers_neon_ctl_core::<crate::Header<'b>, false, false>(b, pos, hstart, hend).map(|(e, c, _)| (e, c)).or_else(|(ls, w, _)| parse_headers_compat_swar_tail(b, ls, w, hstart, hend))
+            }
+        },
+        |o, c| o.count = c,
+        crate::span::reset_request_head,
+    )
+    .map(|(end, ())| end)
+});
+def_neon_fn!(never pub(crate) unsafe fn parse_response_neon_compat<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], out: &mut ResponseHead, headers: &mut [MaybeUninit<crate::Header<'b>>]) -> Result<(usize, bool), Error> {
+    parse_compat_with_line::<_, bool, RESTORE_ON_ERR>(
+        buf,
+        out,
+        headers,
+        |b, o| {
+            let (ver, code, r, pos, _, rasc) = crate::span::parse_response_line_meta_with(b, 0, |s, rs| {
+                if rs + 16 <= s.len() {
+                    // SAFETY: NEON is enabled and `rs + 16 <= s.len()`.
+                    unsafe { scan_reason_fast_neon(s, rs) }
+                } else {
+                    None
+                }
+            })?;
+            (o.version, o.code, o.reason) = (ver, code, r);
+            Ok((pos, rasc))
+        },
+        |b, pos, hs| {
+            let hstart = hs.as_mut_ptr().cast::<crate::Header<'b>>();
+            // SAFETY: NEON is enabled and `hstart..hstart.add(hs.len())` is valid for writes.
+            unsafe {
+                let hend = hstart.add(hs.len());
+                parse_headers_neon_ctl_core::<crate::Header<'b>, false, false>(b, pos, hstart, hend).map(|(e, c, _)| (e, c)).or_else(|(ls, w, _)| parse_headers_compat_swar_tail(b, ls, w, hstart, hend))
+            }
+        },
+        |o, c| o.count = c,
+        crate::span::reset_response_head,
+    )
 });
 def_resume_pair!(
     def_neon_fn,

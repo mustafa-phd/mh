@@ -885,42 +885,55 @@ fn finish_abs_wide_host<const W: usize>(
 cfg_not_static_avx512! {
     #[cfg(target_arch = "x86_64")]
     def_avx2_fn!(x64 fn scan_abs_http_avx2(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
-        // SAFETY: caller verified AVX2+BMI1+BMI2 and `ps.len() >= 32`; all pointer loads below stay within `0..len`.
-        unsafe {
-            let (hi_t, m0f, z) = (_mm256_broadcastsi128_si256(_mm_load_si128(TCHAR_B.as_ptr().cast())), _mm256_set1_epi8(0x0f), _mm256_setzero_si256());
-            scan_abs_http_with::<32, _>(
-                ps,
-                base_off,
-                |ptr, auth_start, len, is_ipv6| {
-                    if is_ipv6 {
-                        let (h, t) = scan_abs_ipv6_avx2(ptr, auth_start, len, (hi_t, m0f, z))?;
-                        return Some((h, marbhttp_header_secure::uri::HostKind::Ipv6, t));
-                    }
-                    let (host_lo_t, vdot, rem_auth) = (_mm256_broadcastsi128_si256(_mm_load_si128(HOST_LO_T.as_ptr().cast())), _mm256_set1_epi8(b'.' as i8), len - auth_start);
-                    let host_m = |d, sh| ((_mm256_movemask_epi8(nibble_lut_bad_256(host_lo_t, hi_t, m0f, z, d)) as u32) >> sh, (_mm256_movemask_epi8(_mm256_cmpeq_epi8(d, vdot)) as u32) >> sh);
-                    let load32 = |at: usize, rem: usize| if rem >= 32 { (_mm256_loadu_si256(ptr.add(at).cast()), 32usize, 0usize) } else { (_mm256_loadu_si256(ptr.add(len - 32).cast()), rem, 32 - rem) };
-                    let (d0, avail0, shift0) = load32(auth_start, rem_auth);
-                    let (nh0, dm0) = host_m(d0, shift0);
-                    let (h, k) = finish_abs_wide_host::<32>(ps, auth_start, rem_auth, (u64::from(nh0), u64::from(dm0), avail0), |off, rem| {
-                        let (d, av, sh) = load32(auth_start + off, rem);
-                        let (nh, dm) = host_m(d, sh);
-                        (u64::from(nh), u64::from(dm), av)
-                    })?;
-                    Some((h, k, (rem_auth < 32).then_some(d0)))
-                },
-                |a_end, pq_len, off, tail32| {
-                    let Some(d1) = tail32 else {
-                        return marbhttp_header_secure::uri::_scan_pq_fast(&ps[a_end..], off);
-                    };
-                    let shift = 32 - pq_len;
+        // SAFETY: caller verified AVX2+BMI1+BMI2; static LUT is 16-byte aligned.
+        let (hi_t, m0f, z) = unsafe { (_mm256_broadcastsi128_si256(_mm_load_si128(TCHAR_B.as_ptr().cast())), _mm256_set1_epi8(0x0f), _mm256_setzero_si256()) };
+        scan_abs_http_with::<32, _>(
+            ps,
+            base_off,
+            |ptr, auth_start, len, is_ipv6| {
+                if is_ipv6 {
+                    // SAFETY: AVX2+BMI1+BMI2 verified by caller and `len >= 32`.
+                    let (h, t) = unsafe { scan_abs_ipv6_avx2(ptr, auth_start, len, (hi_t, m0f, z)) }?;
+                    return Some((h, marbhttp_header_secure::uri::HostKind::Ipv6, t));
+                }
+                let rem_auth = len - auth_start;
+                // SAFETY: AVX2+BMI1+BMI2 verified by caller; `HOST_LO_T` is a 16-byte static LUT.
+                let (host_lo_t, vdot) = unsafe { (_mm256_broadcastsi128_si256(_mm_load_si128(HOST_LO_T.as_ptr().cast())), _mm256_set1_epi8(b'.' as i8)) };
+                let host_m = |d, sh| {
+                    // SAFETY: AVX2+BMI1+BMI2 verified by caller.
+                    unsafe { ((_mm256_movemask_epi8(nibble_lut_bad_256(host_lo_t, hi_t, m0f, z, d)) as u32) >> sh, (_mm256_movemask_epi8(_mm256_cmpeq_epi8(d, vdot)) as u32) >> sh) }
+                };
+                let load32 = |at: usize, rem: usize| {
+                    let off = if rem >= 32 { at } else { len - 32 };
+                    // SAFETY: `len >= 32` and `off + 32 <= len`.
+                    (unsafe { _mm256_loadu_si256(ptr.add(off).cast()) }, rem.min(32), 32usize.saturating_sub(rem))
+                };
+                let (d0, avail0, shift0) = load32(auth_start, rem_auth);
+                let (nh0, dm0) = host_m(d0, shift0);
+                let (h, k) = finish_abs_wide_host::<32>(ps, auth_start, rem_auth, (u64::from(nh0), u64::from(dm0), avail0), |off, rem| {
+                    let (d, av, sh) = load32(auth_start + off, rem);
+                    let (nh, dm) = host_m(d, sh);
+                    (u64::from(nh), u64::from(dm), av)
+                })?;
+                Some((h, k, (rem_auth < 32).then_some(d0)))
+            },
+            |a_end, pq_len, off, tail32| {
+                let Some(d1) = tail32 else {
+                    return marbhttp_header_secure::uri::_scan_pq_fast(&ps[a_end..], off);
+                };
+                let shift = 32 - pq_len;
+                // SAFETY: AVX2+BMI1+BMI2 verified by caller; `PCHAR_LO_T` is a 16-byte static LUT.
+                let (bad_m, pct_m, q_m) = unsafe {
                     let pchar_lo_t = _mm256_broadcastsi128_si256(_mm_load_si128(PCHAR_LO_T.as_ptr().cast()));
-                    let bad_m = u64::from((_mm256_movemask_epi8(nibble_lut_bad_256(pchar_lo_t, hi_t, m0f, z, d1)) as u32) >> shift);
-                    let pct_m = if bad_m != 0 { u64::from((_mm256_movemask_epi8(_mm256_cmpeq_epi8(d1, _mm256_set1_epi8(b'%' as i8))) as u32) >> shift) } else { 0 };
-                    Some(make_uri_pq(off, pq_len, finish_short_pq(ps, a_end, bad_m, pct_m, u64::from((_mm256_movemask_epi8(_mm256_cmpeq_epi8(d1, _mm256_set1_epi8(b'?' as i8))) as u32) >> shift))?))
-                },
-                |tail, off| scan_uri_pq_avx2(tail, off),
-            )
-        }
+                    let bm = u64::from((_mm256_movemask_epi8(nibble_lut_bad_256(pchar_lo_t, hi_t, m0f, z, d1)) as u32) >> shift);
+                    let pm = if bm != 0 { u64::from((_mm256_movemask_epi8(_mm256_cmpeq_epi8(d1, _mm256_set1_epi8(b'%' as i8))) as u32) >> shift) } else { 0 };
+                    (bm, pm, u64::from((_mm256_movemask_epi8(_mm256_cmpeq_epi8(d1, _mm256_set1_epi8(b'?' as i8))) as u32) >> shift))
+                };
+                Some(make_uri_pq(off, pq_len, finish_short_pq(ps, a_end, bad_m, pct_m, q_m)?))
+            },
+            // SAFETY: AVX2+BMI1+BMI2 verified by caller.
+            |tail, off| unsafe { scan_uri_pq_avx2(tail, off) },
+        )
     });
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
@@ -996,39 +1009,52 @@ cfg_not_static_avx512! {
     });
 }
 def_avx512_uri_fn!(base #[inline] ; pub(crate) unsafe fn scan_abs_http_avx512(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
-    // SAFETY: caller verified AVX-512F/BW/VL and `ps.len() >= 16`; all masked/unmasked loads stay within `0..len`.
-    unsafe {
-        let ((hi_t, m0f, z), vpct, vq) = ((_mm512_broadcast_i32x4(_mm_loadu_si128(TCHAR_B.as_ptr().cast())), _mm512_set1_epi8(0x0f), _mm512_setzero_si512()), _mm512_set1_epi8(b'%' as i8), _mm512_set1_epi8(b'?' as i8));
-        scan_abs_http_with::<63, ()>(
-            ps,
-            base_off,
-            |ptr, auth_start, len, is_ipv6| {
-                if is_ipv6 {
-                    let (start, rem) = (auth_start + 1, len - (auth_start + 1));
-                    let k = avx512_ctl_tail_mask(rem.min(64));
+    // SAFETY: caller verified AVX-512F/BW/VL; static LUT is 16 bytes.
+    let (hi_t, m0f, z) = unsafe { (_mm512_broadcast_i32x4(_mm_loadu_si128(TCHAR_B.as_ptr().cast())), _mm512_set1_epi8(0x0f), _mm512_setzero_si512()) };
+    let (vpct, vq) = avx512_op!((_mm512_set1_epi8(b'%' as i8), _mm512_set1_epi8(b'?' as i8)));
+    scan_abs_http_with::<63, ()>(
+        ps,
+        base_off,
+        |ptr, auth_start, len, is_ipv6| {
+            if is_ipv6 {
+                let (start, rem) = (auth_start + 1, len - (auth_start + 1));
+                let k = avx512_ctl_tail_mask(rem.min(64));
+                // SAFETY: AVX-512F/BW/VL verified by caller; `k` masks `rem.min(64)` valid bytes starting at `start`.
+                let (rb, bad, col) = unsafe {
                     let d = load_512_masked(ptr.add(start), rem, k);
-                    let rb = _mm512_mask_cmpeq_epi8_mask(k, d, _mm512_set1_epi8(b']' as i8));
-                    let bad = nibble_lut_bad_512_mask(_mm512_broadcast_i32x4(_mm_loadu_si128(HEX_COL_LO_T.as_ptr().cast())), hi_t, m0f, z, d);
-                    let col = _mm512_mask_cmpeq_epi8_mask(k, d, _mm512_set1_epi8(b':' as i8));
-                    return Some((finish_abs_ipv6_u64(rb, bad, col)?, marbhttp_header_secure::uri::HostKind::Ipv6, ()));
-                }
-                let (host_lo_t, vdot, rem_auth) = (_mm512_broadcast_i32x4(_mm_loadu_si128(HOST_LO_T.as_ptr().cast())), _mm512_set1_epi8(b'.' as i8), len - auth_start);
-                let avail0 = rem_auth.min(64);
-                let k = avx512_ctl_tail_mask(avail0);
-                let d0 = load_512_masked(ptr.add(auth_start), rem_auth, k);
-                let (nh0, dm0) = (nibble_lut_bad_512_mask(host_lo_t, hi_t, m0f, z, d0) & k, _mm512_mask_cmpeq_epi8_mask(k, d0, vdot));
-                let (hl, kind) = finish_abs_wide_host::<64>(ps, auth_start, rem_auth, (nh0, dm0, avail0), |off, rem| {
-                    let av = rem.min(64);
-                    let kc = avx512_ctl_tail_mask(av);
-                    let dc = load_512_masked(ptr.add(auth_start + off), rem, kc);
-                    (nibble_lut_bad_512_mask(host_lo_t, hi_t, m0f, z, dc) & kc, _mm512_mask_cmpeq_epi8_mask(kc, dc, vdot), av)
-                })?;
-                Some((hl, kind, ()))
-            },
-            |a_end, pq_len, off, ()| Some(make_uri_pq(off, pq_len, scan_pq_masked_avx512(ps, a_end, pq_len, (_mm512_broadcast_i32x4(_mm_loadu_si128(PCHAR_LO_T.as_ptr().cast())), hi_t, m0f, z, vpct, vq))?)),
-            |tail, off| scan_uri_pq_avx512(tail, off),
-        )
-    }
+                    (
+                        _mm512_mask_cmpeq_epi8_mask(k, d, _mm512_set1_epi8(b']' as i8)),
+                        nibble_lut_bad_512_mask(_mm512_broadcast_i32x4(_mm_loadu_si128(HEX_COL_LO_T.as_ptr().cast())), hi_t, m0f, z, d),
+                        _mm512_mask_cmpeq_epi8_mask(k, d, _mm512_set1_epi8(b':' as i8)),
+                    )
+                };
+                return Some((finish_abs_ipv6_u64(rb, bad, col)?, marbhttp_header_secure::uri::HostKind::Ipv6, ()));
+            }
+            let rem_auth = len - auth_start;
+            // SAFETY: AVX-512F/BW/VL verified by caller; `HOST_LO_T` is a 16-byte static LUT.
+            let (host_lo_t, vdot) = unsafe { (_mm512_broadcast_i32x4(_mm_loadu_si128(HOST_LO_T.as_ptr().cast())), _mm512_set1_epi8(b'.' as i8)) };
+            let scan_chunk = |at: usize, rem: usize| {
+                let av = rem.min(64);
+                let kc = avx512_ctl_tail_mask(av);
+                // SAFETY: AVX-512F/BW/VL verified by caller; `kc` masks `av` valid bytes at `at`.
+                let (nh, dm) = unsafe {
+                    let dc = load_512_masked(ptr.add(at), rem, kc);
+                    (nibble_lut_bad_512_mask(host_lo_t, hi_t, m0f, z, dc) & kc, _mm512_mask_cmpeq_epi8_mask(kc, dc, vdot))
+                };
+                (nh, dm, av)
+            };
+            let (nh0, dm0, avail0) = scan_chunk(auth_start, rem_auth);
+            let (hl, kind) = finish_abs_wide_host::<64>(ps, auth_start, rem_auth, (nh0, dm0, avail0), |off, rem| scan_chunk(auth_start + off, rem))?;
+            Some((hl, kind, ()))
+        },
+        |a_end, pq_len, off, ()| {
+            // SAFETY: AVX-512F/BW/VL verified by caller; `a_end + pq_len <= ps.len()`.
+            let pq = unsafe { scan_pq_masked_avx512(ps, a_end, pq_len, (_mm512_broadcast_i32x4(_mm_loadu_si128(PCHAR_LO_T.as_ptr().cast())), hi_t, m0f, z, vpct, vq)) }?;
+            Some(make_uri_pq(off, pq_len, pq))
+        },
+        // SAFETY: AVX-512F/BW/VL verified by caller.
+        |tail, off| unsafe { scan_uri_pq_avx512(tail, off) },
+    )
 });
 def_neon_fn!(inline pub unsafe fn scan_abs_http_neon(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
     // SAFETY: caller verified NEON and `ps.len() >= 16`; all pointer loads stay within `0..len`.

@@ -895,13 +895,13 @@ mod perf_cliffs {
         let verified = verify_http1_request_head(b"GET /api/v1/items HTTP/1.1\r\nHost: api.example.com\r\nConnection: keep-alive\r\nContent-Length: 42\r\nX-Custom-1: alpha\r\nX-Custom-2: beta\r\n\r\n", &cfg).unwrap();
         assert_eq!((verified.header_count, verified.content_length, verified.should_keep_alive()), (5, Some(42), true));
         assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Obs: caf\xc3\xa9\r\n\r\n", &cfg).is_ok());
-        assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bad: a\x01b\r\n\r\n", &cfg).is_err());
+        assert!(matches!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bad: a\x01b\r\n\r\n", &cfg), Err(SecureError::Parse(marbhttp_header::span::ParseError::Invalid))));
         assert_eq!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bare: a\n\r\n", &cfg), Err(SecureError::BareLineEnding));
-        assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nNoColon\r\n\r\n", &cfg).is_err());
+        assert!(matches!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nNoColon\r\n\r\n", &cfg), Err(SecureError::Parse(marbhttp_header::span::ParseError::Invalid))));
 
         // Strict no-underscores
         let strict_cfg = SecureConfig::new().with_strict_no_underscores(true);
-        assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: example.com\r\nX_Bad: 1\r\n\r\n", &strict_cfg).is_err());
+        assert!(matches!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: example.com\r\nX_Bad: 1\r\n\r\n", &strict_cfg), Err(SecureError::UnderscoreInHeaderName)));
 
         // Head size cap vs body bytes and bare LF handling
         let (small_cfg, lax_cfg, head, too_big) =

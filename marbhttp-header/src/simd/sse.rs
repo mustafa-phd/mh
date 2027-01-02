@@ -133,43 +133,42 @@ impl<V: Copy, const W: usize> X86BlockScanner<V, W> {
     /// Caller guarantees `ptr` is valid for `total >= W` bytes and `sp < total`.
     #[inline(always)]
     pub(crate) unsafe fn scan_value(&mut self, ptr: *const u8, total: usize, mut sp: usize, eof_err: Error, mut load: impl FnMut(*const u8) -> V, mut vmask: impl FnMut(V) -> u64) -> Result<(usize, bool, usize), Error> {
-        // SAFETY: `total >= W` guarantees `bp + W <= total` and `at < total`.
-        unsafe {
-            loop {
-                if sp >= self.block_end {
-                    loop {
-                        let full = total - sp >= W;
-                        let bp = if full { sp } else { total - W };
-                        self.dat = load(ptr.add(bp));
-                        let m = vmask(self.dat);
-                        if full && m == 0 {
-                            sp += W;
-                            if sp >= total {
-                                return Err(eof_err);
-                            }
-                            continue;
+        loop {
+            if sp >= self.block_end {
+                loop {
+                    let full = total - sp >= W;
+                    let bp = if full { sp } else { total - W };
+                    // SAFETY: `total >= W` guarantees `bp + W <= total`.
+                    self.dat = load(unsafe { ptr.add(bp) });
+                    let m = vmask(self.dat);
+                    if full && m == 0 {
+                        sp += W;
+                        if sp >= total {
+                            return Err(eof_err);
                         }
-                        (self.block_end, self.bad_val, self.mask_state) = (bp + W, m, (self.mask_state & 4) | 2);
-                        break;
+                        continue;
                     }
-                } else if (self.mask_state & 2) == 0 {
-                    (self.bad_val, self.mask_state) = (vmask(self.dat), self.mask_state | 2);
+                    (self.block_end, self.bad_val, self.mask_state) = (bp + W, m, (self.mask_state & 4) | 2);
+                    break;
                 }
-                let comb = self.bad_val >> (W - (self.block_end - sp));
-                if comb == 0 {
-                    if self.block_end >= total {
-                        return Err(eof_err);
-                    }
-                    sp = self.block_end;
-                    continue;
+            } else if (self.mask_state & 2) == 0 {
+                (self.bad_val, self.mask_state) = (vmask(self.dat), self.mask_state | 2);
+            }
+            let comb = self.bad_val >> (W - (self.block_end - sp));
+            if comb == 0 {
+                if self.block_end >= total {
+                    return Err(eof_err);
                 }
-                let at = sp + comb.trailing_zeros() as usize;
-                match check_val_eol(ptr, total, at) {
-                    ValEol::Done(a, cr, nx) => return Ok((a, cr, nx)),
-                    ValEol::Cont => sp = at + 1,
-                    ValEol::Eof | ValEol::CrEof => return Err(eof_err),
-                    ValEol::Inv => return Err(Error::Invalid),
-                }
+                sp = self.block_end;
+                continue;
+            }
+            let at = sp + comb.trailing_zeros() as usize;
+            // SAFETY: `at < self.block_end <= total` and `ptr` is valid for `total` bytes.
+            match unsafe { check_val_eol(ptr, total, at) } {
+                ValEol::Done(a, cr, nx) => return Ok((a, cr, nx)),
+                ValEol::Cont => sp = at + 1,
+                ValEol::Eof | ValEol::CrEof => return Err(eof_err),
+                ValEol::Inv => return Err(Error::Invalid),
             }
         }
     }
@@ -230,51 +229,60 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool, const IS_RESP: 
         return swar_parse_headers_into_const(buf, pos, headers);
     }
     let (ptr, tchar_a_ptr) = (buf.as_ptr(), if FUSED { TCHAR_A_NO_US.as_ptr() } else { TCHAR_A.as_ptr() });
-    // SAFETY: SSE4.2 is enabled on this function; `total >= 16`; static tables are 16 bytes; `headers` is valid.
-    unsafe {
-        let ((v1, v33, m0f, z), (mut ta, tb)) = ((_mm_set1_epi8(1), _mm_set1_epi8(33), _mm_set1_epi8(15), _mm_setzero_si128()), (_mm_loadu_si128(tchar_a_ptr.cast()), _mm_loadu_si128(TCHAR_B.as_ptr().cast())));
-        let mut sc = X86BlockScanner::<__m128i, 16>::new(z, 4);
-        let hstart = headers.as_mut_ptr().cast::<Header>();
-        let (mut hcur, hend) = (hstart, hstart.add(headers.len()));
-        let slm = if IS_RESP { marbhttp_header_secure::_swar::SEC_LEN_MASK_RESP } else { marbhttp_header_secure::_swar::SEC_LEN_MASK_REQ };
-        let (mut sec_mask, mut sec_ok, mut us_idx) = (0u64, FUSED, usize::MAX);
-        loop {
-            ensure!(pos < total, Error::Incomplete);
-            let colon_pos = sc.scan_name(ptr, total, pos, |p| _mm_loadu_si128(p.cast()), |d| _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(ta, tb, m0f, d), z)) as u16 as u64).ok_or(if hcur >= hend {
-                Error::TooManyHeaders
-            } else {
-                Error::Incomplete
-            })?;
-            let b = *ptr.add(colon_pos);
-            if colon_pos == pos && matches!(b, b'\r' | b'\n') {
-                sc.mask_state &= !(u8::from(FUSED && b == b'\n') << 2);
-                pos = consume_eol(buf, pos, b == b'\r')?;
-                break;
-            }
-            if FUSED && b == b'_' {
-                ensure!(hcur < hend, Error::TooManyHeaders);
-                (us_idx, sec_ok, ta, sc.block_end) = (hcur.offset_from(hstart) as usize, false, _mm_loadu_si128(TCHAR_A.as_ptr().cast()), 0);
-                continue;
-            }
-            ensure!(colon_pos != pos, Error::Invalid);
+    // SAFETY: SSE4.2 is enabled on this function and static LUTs are 16 bytes.
+    let ((v1, v33, m0f, z), (mut ta, tb)) = unsafe { ((_mm_set1_epi8(1), _mm_set1_epi8(33), _mm_set1_epi8(15), _mm_setzero_si128()), (_mm_loadu_si128(tchar_a_ptr.cast()), _mm_loadu_si128(TCHAR_B.as_ptr().cast()))) };
+    let mut sc = X86BlockScanner::<__m128i, 16>::new(z, 4);
+    let hstart = headers.as_mut_ptr().cast::<Header>();
+    // SAFETY: `headers.len()` is the exact slice capacity starting at `hstart`.
+    let (mut hcur, hend) = (hstart, unsafe { hstart.add(headers.len()) });
+    let slm = if IS_RESP { marbhttp_header_secure::_swar::SEC_LEN_MASK_RESP } else { marbhttp_header_secure::_swar::SEC_LEN_MASK_REQ };
+    let (mut sec_mask, mut sec_ok, mut us_idx) = (0u64, FUSED, usize::MAX);
+    loop {
+        ensure!(pos < total, Error::Incomplete);
+        // SAFETY: SSE4.2 is enabled on this function and `total >= 16`.
+        let colon_pos = unsafe { sc.scan_name(ptr, total, pos, |p| _mm_loadu_si128(p.cast()), |d| _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(ta, tb, m0f, d), z)) as u16 as u64) }.ok_or(if hcur >= hend {
+            Error::TooManyHeaders
+        } else {
+            Error::Incomplete
+        })?;
+        let b = buf[colon_pos];
+        if colon_pos == pos && matches!(b, b'\r' | b'\n') {
+            sc.mask_state &= !(u8::from(FUSED && b == b'\n') << 2);
+            pos = consume_eol(buf, pos, b == b'\r')?;
+            break;
+        }
+        if FUSED && b == b'_' {
             ensure!(hcur < hend, Error::TooManyHeaders);
-            ensure!(b == b':', Error::Invalid);
-            ensure!(colon_pos + 1 < total, Error::Incomplete);
-            let (eol_pos, is_cr, next_pos) = sc.scan_value(ptr, total, colon_pos + 1, Error::Incomplete, |p| _mm_loadu_si128(p.cast()), |d| _mm_movemask_epi8(_mm_cmpgt_epi8(v33, _mm_add_epi8(d, v1))) as u16 as u64)?;
-            sc.mask_state &= !(u8::from(FUSED && !is_cr) << 2);
+            // SAFETY: `hstart <= hcur < hend` and `TCHAR_A` is a 16-byte static LUT.
+            (us_idx, sec_ok, ta, sc.block_end) = unsafe { (hcur.offset_from(hstart) as usize, false, _mm_loadu_si128(TCHAR_A.as_ptr().cast()), 0) };
+            continue;
+        }
+        ensure!(colon_pos != pos, Error::Invalid);
+        ensure!(hcur < hend, Error::TooManyHeaders);
+        ensure!(b == b':', Error::Invalid);
+        ensure!(colon_pos + 1 < total, Error::Incomplete);
+        // SAFETY: SSE4.2 is enabled on this function and `colon_pos + 1 < total`.
+        let (eol_pos, is_cr, next_pos) =
+            unsafe { sc.scan_value(ptr, total, colon_pos + 1, Error::Incomplete, |p| _mm_loadu_si128(p.cast()), |d| _mm_movemask_epi8(_mm_cmpgt_epi8(v33, _mm_add_epi8(d, v1))) as u16 as u64) }?;
+        sc.mask_state &= !(u8::from(FUSED && !is_cr) << 2);
+        // SAFETY: `colon_pos + 1 <= eol_pos <= total` and `hstart <= hcur < hend`.
+        let i = unsafe {
             let (vs, ve) = trim_ows_fast::<false>(ptr, colon_pos, eol_pos);
             write_header_at(hcur, pos, colon_pos, vs, ve);
-            if FUSED {
-                let (i, n) = (hcur.offset_from(hstart) as usize, colon_pos - pos);
-                sec_ok &= (i | n) < 64;
-                sec_mask |= ((slm >> (n & 63)) & 1) << (i & 63);
-            }
+            let idx = hcur.offset_from(hstart) as usize;
             hcur = hcur.add(1);
-            pos = next_pos;
+            idx
+        };
+        if FUSED {
+            let n = colon_pos - pos;
+            sec_ok &= (i | n) < 64;
+            sec_mask |= ((slm >> (n & 63)) & 1) << (i & 63);
         }
-        let cnt = hcur.offset_from(hstart) as usize;
-        Ok((pos, cnt, !FUSED || (sc.mask_state & 4) != 0, us_idx.min(cnt), sec_mask, sec_ok))
+        pos = next_pos;
     }
+    // SAFETY: `hstart <= hcur <= hend`.
+    let cnt = unsafe { hcur.offset_from(hstart) as usize };
+    Ok((pos, cnt, !FUSED || (sc.mask_state & 4) != 0, us_idx.min(cnt), sec_mask, sec_ok))
 }
 
 /// # Safety

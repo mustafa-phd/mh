@@ -575,26 +575,6 @@ mod safe_plan {
                 Err(bail) => super::super::parse_secure_native_bail::<false>(pre, headers, count, bail).map_or((0, 0), |(end, cnt, sec_mask)| (pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid), sec_mask)),
             }
         }
-        #[inline]
-        pub(crate) fn parse_compat_with_line<'b, H, Extra, const RESTORE_ON_ERR: bool>(
-            buf: &'b [u8], out: &mut H, headers: &mut [MaybeUninit<crate::Header<'b>>], parse_line: impl FnOnce(&'b [u8], &mut H) -> Result<(usize, Extra), Error>,
-            parse_hdrs: impl FnOnce(&'b [u8], usize, &mut [MaybeUninit<crate::Header<'b>>]) -> Result<(usize, usize), (Error, usize)>, set_count: fn(&mut H, usize), reset: fn(&mut H),
-        ) -> Result<(usize, Extra), Error> {
-            let (pos, extra) = parse_line(buf, out).inspect_err(|_| reset(out))?;
-            match parse_hdrs(buf, pos, headers) {
-                Ok((end, count)) => {
-                    set_count(out, count);
-                    Ok((end, extra))
-                }
-                Err((e, written)) => {
-                    if RESTORE_ON_ERR && written > 0 {
-                        restore_compat_count(headers, written);
-                    }
-                    reset(out);
-                    Err(e)
-                }
-            }
-        }
     }
     #[cfg(target_arch = "x86_64")]
     pub(crate) use x64_native::*;
@@ -782,6 +762,26 @@ mod safe_plan {
                         (c.offset, c.count) = (line_start as u32, (cnt + more) as u32);
                     }
                     None
+                }
+            }
+        }
+        #[inline]
+        pub(crate) fn parse_compat_with_line<'b, H, Extra, const RESTORE_ON_ERR: bool>(
+            buf: &'b [u8], out: &mut H, headers: &mut [MaybeUninit<crate::Header<'b>>], parse_line: impl FnOnce(&'b [u8], &mut H) -> Result<(usize, Extra), Error>,
+            parse_hdrs: impl FnOnce(&'b [u8], usize, &mut [MaybeUninit<crate::Header<'b>>]) -> Result<(usize, usize), (Error, usize)>, set_count: fn(&mut H, usize), reset: fn(&mut H),
+        ) -> Result<(usize, Extra), Error> {
+            let (pos, extra) = parse_line(buf, out).inspect_err(|_| reset(out))?;
+            match parse_hdrs(buf, pos, headers) {
+                Ok((end, count)) => {
+                    set_count(out, count);
+                    Ok((end, extra))
+                }
+                Err((e, written)) => {
+                    if RESTORE_ON_ERR && written > 0 {
+                        restore_compat_count(headers, written);
+                    }
+                    reset(out);
+                    Err(e)
                 }
             }
         }

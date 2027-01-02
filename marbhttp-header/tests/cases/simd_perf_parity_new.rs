@@ -144,11 +144,11 @@ fn secure_bailouts_short_responses_pct_targets_long_reasons_and_sec_mask_continu
 
         let pct_bad = b"GET /api/v1/items/hello%2Gworld/details?q=1234567890 HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let mut req_bad = RequestN::<8>::default();
-        assert!(parse_request_secure(pct_bad, &mut req_bad, &cfg).is_err());
+        assert!(matches!(parse_request_secure(pct_bad, &mut req_bad, &cfg), Err(marbhttp_header::span::SecureError::MalformedRequestTarget)));
 
         let pct_trunc = b"GET /api/v1/items/hello_world_1234567890%2 HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let mut req_trunc = RequestN::<8>::default();
-        assert!(parse_request_secure(pct_trunc, &mut req_trunc, &cfg).is_err());
+        assert!(matches!(parse_request_secure(pct_trunc, &mut req_trunc, &cfg), Err(marbhttp_header::span::SecureError::MalformedRequestTarget)));
 
         // 4. Empty header values, no space after colon, and extra OWS
         let edge_hdrs = b"GET /test HTTP/1.1\r\nHost:example.com\r\nX-Empty:\r\nX-Space: \r\nX-Pad:   val   \r\n\r\n";
@@ -166,7 +166,7 @@ fn secure_bailouts_short_responses_pct_targets_long_reasons_and_sec_mask_continu
         // Header 0 is Host, Header 1 triggers CTL bailout (name len > 31), Header 2 & 3 have conflicting Content-Length!
         let smuggle = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nX-Very-Long-Header-Name-Over-32-Bytes: ok\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n";
         let mut req_smug = RequestN::<8>::default();
-        assert!(parse_request_secure(smuggle, &mut req_smug, &cfg).is_err());
+        assert!(matches!(parse_request_secure(smuggle, &mut req_smug, &cfg), Err(marbhttp_header::span::SecureError::DuplicateContentLength)));
         true
     });
 }
