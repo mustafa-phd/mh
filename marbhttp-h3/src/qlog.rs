@@ -143,29 +143,25 @@ fn write_json_escaped(s: &str, out: &mut impl fmt::Write) -> fmt::Result {
     let mut start = 0usize;
     for (idx, ch) in s.char_indices() {
         let esc = match ch {
-            '"' => Some("\\\""),
-            '\\' => Some("\\\\"),
-            '\u{08}' => Some("\\b"),
-            '\u{0c}' => Some("\\f"),
-            '\n' => Some("\\n"),
-            '\r' => Some("\\r"),
-            '\t' => Some("\\t"),
-            c if (c as u32) < 0x20 => None,
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\u{08}' => "\\b",
+            '\u{0c}' => "\\f",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            c if (c as u32) < 0x20 => "",
             _ => continue,
         };
-        if start < idx {
-            out.write_str(&s[start..idx])?;
-        }
-        if let Some(e) = esc {
-            out.write_str(e)?;
-        } else {
+        out.write_str(&s[start..idx])?;
+        if esc.is_empty() {
             write!(out, "\\u{:04x}", ch as u32)?;
+        } else {
+            out.write_str(esc)?;
         }
         start = idx + ch.len_utf8();
     }
-    if start < s.len() {
-        out.write_str(&s[start..])?;
-    }
+    out.write_str(&s[start..])?;
     out.write_char('"')
 }
 impl H3QlogEvent {
@@ -195,12 +191,8 @@ impl H3QlogEvent {
                     "\"qpack_max_table_capacity\":{qpack_max_table_capacity},\"qpack_blocked_streams\":{qpack_blocked_streams},\"enable_connect_protocol\":{enable_connect_protocol},\"h3_datagram\":{h3_datagram}"
                 )?;
             }
-            Self::StreamTypeSet { owner, stream_id, stream_type } => {
-                write!(out, "\"owner\":\"{}\",\"stream_id\":{stream_id},\"stream_type\":{stream_type}", owner.as_str())?;
-            }
-            Self::FrameCreated { stream_id, frame_type, length } | Self::FrameParsed { stream_id, frame_type, length } => {
-                write!(out, "\"stream_id\":{stream_id},\"frame_type\":{frame_type},\"length\":{length}")?;
-            }
+            Self::StreamTypeSet { owner, stream_id, stream_type } => write!(out, "\"owner\":\"{}\",\"stream_id\":{stream_id},\"stream_type\":{stream_type}", owner.as_str())?,
+            Self::FrameCreated { stream_id, frame_type, length } | Self::FrameParsed { stream_id, frame_type, length } => write!(out, "\"stream_id\":{stream_id},\"frame_type\":{frame_type},\"length\":{length}")?,
             Self::QpackStreamStateUpdated { owner, is_encoder, bytes, insert_count, known_received_count } => {
                 write!(out, "\"owner\":\"{}\",\"is_encoder\":{is_encoder},\"bytes\":{bytes},\"insert_count\":{insert_count},\"known_received_count\":{known_received_count}", owner.as_str())?;
             }

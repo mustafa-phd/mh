@@ -800,9 +800,7 @@ pub mod frame {
         let (hdr, payload) = H3FrameHeaderBuf::for_frame(frame)?;
         crate::write_atomic(out, |out| {
             out.try_extend_from_slice(hdr.as_bytes())?;
-            if !payload.is_empty() {
-                out.try_extend_from_slice(payload)?;
-            }
+            out.try_extend_from_slice(payload)?;
             Ok(())
         })
     }
@@ -902,26 +900,21 @@ pub mod frame {
     #[cfg(feature = "std")]
     fn write_all_io_slices<W: std::io::Write + ?Sized>(mut bufs: &mut [std::io::IoSlice<'_>], writer: &mut W) -> std::io::Result<usize> {
         let mut total = 0usize;
-        while !bufs.is_empty() {
-            while let Some(first) = bufs.first()
-                && first.is_empty()
-            {
+        loop {
+            while bufs.first().is_some_and(|b| b.is_empty()) {
                 bufs = &mut bufs[1..];
             }
-            if bufs.is_empty() {
-                break;
-            }
+            ret_if!(bufs.is_empty(), Ok(total));
             match writer.write_vectored(bufs) {
                 Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole HTTP/3 frame")),
                 Ok(n) => {
                     total = total.saturating_add(n);
                     std::io::IoSlice::advance_slices(&mut bufs, n);
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(err) => return Err(err),
             }
         }
-        Ok(total)
     }
     /// Writes a typed [`H3Frame`] to `writer` using vectored [`std::io::IoSlice`] I/O without copying the frame payload into an intermediate buffer, returning total wire bytes written.
     ///

@@ -94,9 +94,7 @@ fn encode_masque_datagram_inner<S: ByteSink + ?Sized>(stream_id: Option<u64>, co
     }
     write_atomic(out, |out| {
         out.try_extend_from_slice(&hdr[..hlen])?;
-        if !payload.is_empty() {
-            out.try_extend_from_slice(payload)?;
-        }
+        out.try_extend_from_slice(payload)?;
         Ok(())
     })
 }
@@ -167,14 +165,8 @@ const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: boo
 }
 fn decode_ip_addr(ver: u8, buf: &[u8]) -> Option<(IpAddr, &[u8])> {
     match ver {
-        4 => {
-            let (&o, r) = buf.split_first_chunk::<4>()?;
-            Some((IpAddr::V4(Ipv4Addr::from(o)), r))
-        }
-        6 => {
-            let (&o, r) = buf.split_first_chunk::<16>()?;
-            Some((IpAddr::V6(Ipv6Addr::from(o)), r))
-        }
+        4 => buf.split_first_chunk::<4>().map(|(&o, r)| (IpAddr::V4(Ipv4Addr::from(o)), r)),
+        6 => buf.split_first_chunk::<16>().map(|(&o, r)| (IpAddr::V6(Ipv6Addr::from(o)), r)),
         _ => None,
     }
 }
@@ -222,13 +214,10 @@ fn validate_addr_capsule(buf: &[u8], is_request: bool) -> Result<(), H3Error> {
 #[doc = "Validates and decodes an RFC 9484 IP-proxying capsule from raw `(capsule_type, value)` in a single zero-allocation pass."]
 pub fn decode_ip_capsule_raw(capsule_type: u64, value: &[u8]) -> Result<IpCapsule<'_>, H3Error> {
     match capsule_type {
-        CAPSULE_TYPE_ADDRESS_ASSIGN => {
-            validate_addr_capsule(value, false)?;
-            Ok(IpCapsule::AddressAssign(AssignedAddressIter { buf: value }))
-        }
-        CAPSULE_TYPE_ADDRESS_REQUEST => {
-            validate_addr_capsule(value, true)?;
-            Ok(IpCapsule::AddressRequest(RequestedAddressIter { buf: value }))
+        CAPSULE_TYPE_ADDRESS_ASSIGN | CAPSULE_TYPE_ADDRESS_REQUEST => {
+            let is_req = capsule_type == CAPSULE_TYPE_ADDRESS_REQUEST;
+            validate_addr_capsule(value, is_req)?;
+            Ok(if is_req { IpCapsule::AddressRequest(RequestedAddressIter { buf: value }) } else { IpCapsule::AddressAssign(AssignedAddressIter { buf: value }) })
         }
         CAPSULE_TYPE_ROUTE_ADVERTISEMENT => {
             validate_entries(value, |b| {
@@ -244,10 +233,8 @@ pub fn decode_ip_capsule_raw(capsule_type: u64, value: &[u8]) -> Result<IpCapsul
 /// Validates and decodes an RFC 9484 IP-proxying [`IpCapsule`] from a decoded HTTP [`Capsule`].
 #[inline]
 pub fn decode_ip_capsule<'a>(capsule: Capsule<'a>) -> Result<IpCapsule<'a>, H3Error> {
-    match capsule {
-        Capsule::Unknown { capsule_type, value } => decode_ip_capsule_raw(capsule_type, value),
-        _ => Err(H3Error::CapsuleError),
-    }
+    let Capsule::Unknown { capsule_type, value } = capsule else { return Err(H3Error::CapsuleError) };
+    decode_ip_capsule_raw(capsule_type, value)
 }
 fn write_ip_octets(addr: IpAddr, out: &mut dyn ByteSink) -> Result<(), H3Error> {
     match addr {
@@ -255,6 +242,13 @@ fn write_ip_octets(addr: IpAddr, out: &mut dyn ByteSink) -> Result<(), H3Error> 
         IpAddr::V6(v6) => out.try_extend_from_slice(&v6.octets())?,
     }
     Ok(())
+}
+fn write_ip_capsule_frame(capsule_type: u64, payload_len: u64, out: &mut dyn ByteSink, body: impl FnOnce(&mut dyn ByteSink) -> Result<(), H3Error>) -> Result<usize, H3Error> {
+    write_atomic(out, |out| {
+        encode_varint_into(capsule_type, out)?;
+        encode_varint_into(payload_len, out)?;
+        body(out)
+    })
 }
 #[inline(never)]
 fn encode_addr_capsule_iter<I: ExactSizeIterator<Item = (u64, IpAddr, u8)> + Clone>(capsule_type: u64, is_request: bool, entries: I, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
@@ -266,9 +260,7 @@ fn encode_addr_capsule_iter<I: ExactSizeIterator<Item = (u64, IpAddr, u8)> + Clo
         let id_len = varint_len(req_id).ok_or(H3Error::VarIntOverflow)? as u64;
         payload_len = payload_len.checked_add(id_len + 2 + if addr.is_ipv4() { 4 } else { 16 }).ok_or(H3Error::FrameTooLarge)?;
     }
-    write_atomic(out, |out| {
-        encode_varint_into(capsule_type, out)?;
-        encode_varint_into(payload_len, out)?;
+    write_ip_capsule_frame(capsule_type, payload_len, out, |out| {
         for (req_id, addr, prefix_len) in entries {
             encode_varint_into(req_id, out)?;
             out.try_push(if addr.is_ipv4() { 4 } else { 6 })?;
@@ -286,9 +278,7 @@ fn encode_route_advertisement_dyn(ranges: &[IpAddressRange], out: &mut dyn ByteS
         check_route_range(r)?;
         payload_len = payload_len.checked_add(if r.start.is_ipv4() { 10 } else { 34 }).ok_or(H3Error::FrameTooLarge)?;
     }
-    write_atomic(out, |out| {
-        encode_varint_into(CAPSULE_TYPE_ROUTE_ADVERTISEMENT, out)?;
-        encode_varint_into(payload_len, out)?;
+    write_ip_capsule_frame(CAPSULE_TYPE_ROUTE_ADVERTISEMENT, payload_len, out, |out| {
         for &r in ranges {
             out.try_push(if r.start.is_ipv4() { 4 } else { 6 })?;
             write_ip_octets(r.start, out)?;
@@ -306,7 +296,6 @@ fn validate_connect_path<'a>(head: &H3RequestHead, scratch: &'a QpackScratch, pr
     let path = head.path(scratch).ok_or(H3Error::InvalidPseudoHeader)?;
     core::str::from_utf8(path).map_err(|_| H3Error::InvalidPseudoHeader)
 }
-
 macro_rules! masque_wrap {
     ($($doc:literal => $fn:ident $(<$g:ident: ByteSink + ?Sized>)? ($($a:ident: $ty:ty),*) -> $ret:ty = $body:expr;)*) => {$(
         #[doc = $doc] #[inline] pub fn $fn $(<$g: ByteSink + ?Sized>)? ($($a: $ty),*) -> $ret { $body }
@@ -384,9 +373,10 @@ pub fn parse_connect_ip_request(template: &str, head: &H3RequestHead, scratch: &
 }
 pub use marbhttp_header_secure::proxy_status::{ProxyErrorType, ProxyId, ProxyStatusEntry, MAX_PROXY_STATUS_ENTRIES, MAX_PROXY_STATUS_HEADER_LEN, MAX_PROXY_STATUS_PARAMS, MAX_PROXY_STATUS_PARAM_LEN};
 const fn map_proxy_status_err(err: marbhttp_header_secure::proxy_status::ProxyStatusError) -> H3Error {
-    match err {
-        marbhttp_header_secure::proxy_status::ProxyStatusError::BufferTooSmall => H3Error::BufferTooSmall,
-        marbhttp_header_secure::proxy_status::ProxyStatusError::InvalidHeaderValue | _ => H3Error::InvalidHeaderValue,
+    if matches!(err, marbhttp_header_secure::proxy_status::ProxyStatusError::BufferTooSmall) {
+        H3Error::BufferTooSmall
+    } else {
+        H3Error::InvalidHeaderValue
     }
 }
 const PS_TOK: u8 = 1;
@@ -623,12 +613,10 @@ impl ConnectIpSession {
     #[doc = "Creates an empty RFC 9484 `connect-ip` session with a custom per-list entry cap (clamped to `1..=MAX_MASQUE_IP_ENTRIES`)."]
     #[inline]
     pub const fn with_max_entries(max_entries: usize) -> Self {
-        let cap = if max_entries == 0 {
-            1
-        } else if max_entries > MAX_MASQUE_IP_ENTRIES {
-            MAX_MASQUE_IP_ENTRIES
-        } else {
-            max_entries
+        let cap = match max_entries {
+            0 => 1,
+            n if n > MAX_MASQUE_IP_ENTRIES => MAX_MASQUE_IP_ENTRIES,
+            n => n,
         };
         Self { assigned_addresses: Vec::new(), peer_routes: Vec::new(), local_routes: Vec::new(), pending_requests: Vec::new(), max_entries: cap }
     }
@@ -673,31 +661,16 @@ impl ConnectIpSession {
         }
         Ok(())
     }
-    /// Validates an outbound IP packet against RFC 9484 header rules, assigned source addresses, and peer routes (failing closed when either list is empty).
-    pub fn validate_outbound_packet(&self, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
-        let info = validate_ip_packet(packet)?;
-        bail_if!(!self.is_assigned(info.src), IpPacketError::AddressNotAssigned);
-        bail_if!(!self.is_route_permitted(info.dst, info.ip_protocol), IpPacketError::RouteNotPermitted);
-        Ok(info)
-    }
-    #[doc = "Validates an inbound IP packet against RFC 9484 header rules and assigned destination addresses (failing closed when no address is assigned)."]
-    pub fn validate_inbound_packet(&self, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
-        let info = validate_ip_packet(packet)?;
-        bail_if!(!self.is_assigned(info.dst), IpPacketError::AddressNotAssigned);
-        Ok(info)
+    #[doc = "Decodes and applies a raw RFC 9484 capsule payload (`capsule_type`, `value`)."]
+    #[inline]
+    pub fn apply_raw_capsule(&mut self, capsule_type: u64, value: &[u8]) -> Result<(), H3Error> {
+        self.apply_capsule(&decode_ip_capsule_raw(capsule_type, value)?)
     }
 }
 macro_rules! connect_ip_fwd {
     ($($doc:literal => $fn:ident($s:ident $(, $a:ident: $ty:ty)*) -> $ret:ty = $body:expr;)*) => {
         impl ConnectIpSession { $(#[doc = $doc] #[inline] pub fn $fn(&self $(, $a: $ty)*) -> $ret { let $s = self; $body })* }
     };
-}
-impl ConnectIpSession {
-    #[doc = "Decodes and applies a raw RFC 9484 capsule payload (`capsule_type`, `value`)."]
-    #[inline]
-    pub fn apply_raw_capsule(&mut self, capsule_type: u64, value: &[u8]) -> Result<(), H3Error> {
-        self.apply_capsule(&decode_ip_capsule_raw(capsule_type, value)?)
-    }
 }
 pub(crate) fn encode_masque_wire(mut encode: impl FnMut(&mut dyn marbhttp_header_secure::ByteSink) -> Result<usize, H3Error>) -> Result<marbhttp_header_secure::binary_http::StageBuf, H3Error> {
     let mut wire = marbhttp_header_secure::binary_http::StageBuf::new(0);
@@ -711,6 +684,19 @@ connect_ip_fwd! {
     "Returns any currently pending [`RequestedAddress`] entries." => pending_requests(s) -> &[RequestedAddress] = &s.pending_requests;
     "Returns `true` if `ip` falls within any currently assigned IP prefix." => is_assigned(s, ip: IpAddr) -> bool = s.assigned_addresses.iter().any(|a| a.contains(ip));
     "Returns `true` if `(dst, ip_protocol)` is permitted by the peer's advertised routes." => is_route_permitted(s, dst: IpAddr, ip_protocol: u8) -> bool = s.peer_routes.iter().any(|r| r.matches(dst, ip_protocol));
+    "Validates an outbound IP packet against RFC 9484 header rules, assigned source addresses, and peer routes (failing closed when either list is empty)."
+        => validate_outbound_packet(s, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> = {
+            let info = validate_ip_packet(packet)?;
+            bail_if!(!s.is_assigned(info.src), IpPacketError::AddressNotAssigned);
+            bail_if!(!s.is_route_permitted(info.dst, info.ip_protocol), IpPacketError::RouteNotPermitted);
+            Ok(info)
+        };
+    "Validates an inbound IP packet against RFC 9484 header rules and assigned destination addresses (failing closed when no address is assigned)."
+        => validate_inbound_packet(s, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> = {
+            let info = validate_ip_packet(packet)?;
+            bail_if!(!s.is_assigned(info.dst), IpPacketError::AddressNotAssigned);
+            Ok(info)
+        };
     "Validates a tunneled ICMPv4/ICMPv6 error packet against this session's assigned addresses and peer routes."
         => validate_icmp_error(s, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> = validate_tunneled_icmp_error(packet, &s.assigned_addresses, &s.peer_routes);
 }
