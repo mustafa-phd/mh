@@ -517,7 +517,7 @@ impl QuicLifecycle {
         };
         "Checks whether `len` bytes can be sent under the RFC 9000 §8.1 3x anti-amplification rule." can_send_bytes(len: usize) -> bool = |s| (len as u64) <= s.remaining_amplification_budget();
     );
-    #[doc = "Returns remaining bytes transmittable before address validation (`u64::MAX` once validated)."]
+    /// Returns remaining bytes transmittable before address validation (`u64::MAX` once validated).
     #[inline]
     pub const fn remaining_amplification_budget(&self) -> u64 {
         if self.address_validated {
@@ -526,7 +526,7 @@ impl QuicLifecycle {
             self.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR).saturating_sub(self.bytes_sent_before_validation)
         }
     }
-    #[doc = "Caps a requested UDP GSO batch size in bytes to the remaining RFC 9000 §8.1 anti-amplification budget (`requested_bytes` once address validated)."]
+    /// Caps a requested UDP GSO batch size in bytes to the remaining RFC 9000 §8.1 anti-amplification budget (`requested_bytes` once address validated).
     #[inline]
     pub const fn cap_gso_batch_bytes(&self, requested_bytes: usize) -> usize {
         let rem = self.remaining_amplification_budget();
@@ -536,7 +536,7 @@ impl QuicLifecycle {
             rem as usize
         }
     }
-    #[doc = "Returns `true` if a packet with `(pkt_level, pkt_key_phase)` may share a UDP GSO batch with packets at `(batch_level, batch_key_phase)` without crossing an encryption-level or 1-RTT key-phase boundary."]
+    /// Returns `true` if a packet with `(pkt_level, pkt_key_phase)` may share a UDP GSO batch with packets at `(batch_level, batch_key_phase)` without crossing an encryption-level or 1-RTT key-phase boundary.
     #[inline]
     pub const fn can_coalesce_in_gso_batch(&self, batch_level: EncryptionLevel, batch_key_phase: bool, pkt_level: EncryptionLevel, pkt_key_phase: bool) -> bool {
         same_gso_epoch(batch_level, batch_key_phase, pkt_level, pkt_key_phase)
@@ -590,9 +590,7 @@ impl QuicLifecycle {
                 ConnectionCloseFrame::Transport { error_code, .. } => (1u8, error_code),
                 ConnectionCloseFrame::Application { error_code, .. } => (2u8, error_code),
             };
-            if !s.closed || s.close_kind == 0 {
-                (s.close_kind, s.close_code) = (kind, code);
-            }
+            if !s.closed || s.close_kind == 0 { (s.close_kind, s.close_code) = (kind, code); }
             (s.closed, s.one_rtt_open) = (true, false);
         };
         "Accepts an incoming `0-RTT` early-data packet during `Initial`, `ZeroRtt`, or pre-confirmation `Handshake` per RFC 9001 §4.6." on_zero_rtt_packet(header: &QuicPacketHeader<'_>) -> Result<(), H3Error> = |s| {
@@ -602,9 +600,7 @@ impl QuicLifecycle {
             bail_if!(s.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
             bail_if!(s.zero_rtt_policy == ZeroRttPolicy::Disabled, H3Error::ZeroRttReplayRejected);
             s.zero_rtt_accepted = true;
-            if s.level == EncryptionLevel::Initial {
-                s.level = EncryptionLevel::ZeroRtt;
-            }
+            if s.level == EncryptionLevel::Initial { s.level = EncryptionLevel::ZeroRtt; }
             Ok(())
         };
         "Advances the lifecycle into [`EncryptionLevel::Handshake`] upon TLS 1.3 ALPN negotiation (`b\"h3\"`)." on_handshake_alpn(alpn: &[u8]) -> Result<(), H3Error> = |s| {
@@ -618,8 +614,27 @@ impl QuicLifecycle {
             s.ensure_open()?;
             bail_if!(s.level != EncryptionLevel::OneRtt || s.path_challenges_pending == 0, H3Error::InvalidEncryptionState);
             (s.path_challenges_pending, s.migrations_completed) = (s.path_challenges_pending - 1, s.migrations_completed.saturating_add(1));
-            if s.path_challenges_pending == 0 {
-                s.address_validated = true;
+            if s.path_challenges_pending == 0 { s.address_validated = true; }
+            Ok(())
+        };
+        "Processes an incoming client `Initial` packet datagram with an explicit token verification result."
+            on_client_initial_with_verified_token(datagram_len: usize, header: &QuicPacketHeader<'_>, token_verified: bool) -> Result<(), H3Error> = |s| {
+            s.ensure_open()?;
+            bail_if!(s.level == EncryptionLevel::OneRtt || s.handshake_confirmed || s.path_challenges_pending > 0, H3Error::InvalidEncryptionState);
+            let QuicPacketHeader::Initial { token, .. } = header else { return Err(H3Error::InvalidEncryptionState) };
+            bail_if!(datagram_len < MIN_INITIAL_DATAGRAM_LEN, H3Error::InitialDatagramTooSmall);
+            if !s.address_validated {
+                s.bytes_received_before_validation = s.bytes_received_before_validation.saturating_add(datagram_len as u64);
+                if token_verified && !token.is_empty() { s.address_validated = true; }
+            }
+            Ok(())
+        };
+        "Accounts for `len` bytes sent to the peer, rejecting sends beyond the 3x budget before address validation." record_sent_bytes(len: usize) -> Result<(), H3Error> = |s| {
+            s.ensure_open()?;
+            if !s.address_validated {
+                let next = s.bytes_sent_before_validation.saturating_add(len as u64);
+                bail_if!(next > s.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR), H3Error::AntiAmplificationLimit);
+                s.bytes_sent_before_validation = next;
             }
             Ok(())
         };
@@ -643,30 +658,6 @@ impl QuicLifecycle {
             ZeroRttPolicy::Disabled => false,
             ZeroRttPolicy::RejectNonIdempotent => is_safe_zero_rtt_method(method),
         }
-    }
-    #[doc = "Processes an incoming client `Initial` packet datagram with an explicit token verification result."]
-    pub fn on_client_initial_with_verified_token(&mut self, datagram_len: usize, header: &QuicPacketHeader<'_>, token_verified: bool) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        bail_if!(self.level == EncryptionLevel::OneRtt || self.handshake_confirmed || self.path_challenges_pending > 0, H3Error::InvalidEncryptionState);
-        let QuicPacketHeader::Initial { token, .. } = header else { return Err(H3Error::InvalidEncryptionState) };
-        bail_if!(datagram_len < MIN_INITIAL_DATAGRAM_LEN, H3Error::InitialDatagramTooSmall);
-        if !self.address_validated {
-            self.bytes_received_before_validation = self.bytes_received_before_validation.saturating_add(datagram_len as u64);
-            if token_verified && !token.is_empty() {
-                self.address_validated = true;
-            }
-        }
-        Ok(())
-    }
-    #[doc = "Accounts for `len` bytes sent to the peer, rejecting sends beyond the 3x budget before address validation."]
-    pub fn record_sent_bytes(&mut self, len: usize) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        if !self.address_validated {
-            let next = self.bytes_sent_before_validation.saturating_add(len as u64);
-            bail_if!(next > self.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR), H3Error::AntiAmplificationLimit);
-            self.bytes_sent_before_validation = next;
-        }
-        Ok(())
     }
     #[doc = "Processes a `1-RTT` Short Header packet with its decoded packet number per RFC 9001 §6.1, returning `Ok(true)` if the key phase flipped."]
     pub fn on_short_header_with_pn(&mut self, header: &QuicPacketHeader<'_>, packet_number: u64) -> Result<bool, H3Error> {
