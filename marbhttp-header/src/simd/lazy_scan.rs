@@ -6,10 +6,10 @@ def_avx2_fn!(noinline_x64 fn checked_lookup_avx2(sl: &[u8], hs: usize, name: &[u
     // SAFETY: Caller verified AVX2+BMI1+BMI2 and `sl.len() >= 32`; `TCHAR_A`/`TCHAR_B` are 16-byte static LUTs and `bp + 32 <= he`.
     unsafe {
         let ((v1, v33), (lo_t, hi_t, m0f, z)) = ((_mm256_set1_epi8(1), _mm256_set1_epi8(33)), nibble_lut_init!(256 TCHAR_A));
-        for_each_header_block_x86!(
-            @lookup 32, u32, sl, hs, name, z, |p| _mm256_loadu_si256(p.cast()),
-            |d| _mm256_movemask_epi8(nibble_lut_bad_256(lo_t, hi_t, m0f, z, d)) as u32,
-            |d| _mm256_movemask_epi8(_mm256_cmpgt_epi8(v33, _mm256_add_epi8(d, v1))) as u32
+        checked_lookup_x86::<__m256i, 32>(
+            sl, hs, name, z, |p| _mm256_loadu_si256(p.cast()),
+            |d| _mm256_movemask_epi8(nibble_lut_bad_256(lo_t, hi_t, m0f, z, d)) as u32 as u64,
+            |d| _mm256_movemask_epi8(_mm256_cmpgt_epi8(v33, _mm256_add_epi8(d, v1))) as u32 as u64,
         )
     }
 });
@@ -17,9 +17,9 @@ def_avx512_uri_fn!(base #[inline(never)] ; pub(crate) unsafe fn checked_lookup_a
     // SAFETY: Caller verified AVX-512F/BW/VL and `sl.len() >= 64`; `TCHAR_A`/`TCHAR_B` are 16-byte static LUTs and `bp + 64 <= he`.
     unsafe {
         let ((v1, v33), (lo_t, hi_t, m0f, z)) = ((_mm512_set1_epi8(1), _mm512_set1_epi8(33)), nibble_lut_init!(512 TCHAR_A));
-        for_each_header_block_x86!(
-            @lookup 64, u64, sl, hs, name, z, |p| _mm512_loadu_si512(p.cast()),
-            |d| nibble_lut_bad_512_mask(lo_t, hi_t, m0f, z, d), |d| _mm512_cmpgt_epi8_mask(v33, _mm512_add_epi8(d, v1))
+        checked_lookup_x86::<__m512i, 64>(
+            sl, hs, name, z, |p| _mm512_loadu_si512(p.cast()),
+            |d| nibble_lut_bad_512_mask(lo_t, hi_t, m0f, z, d), |d| _mm512_cmpgt_epi8_mask(v33, _mm512_add_epi8(d, v1)),
         )
     }
 });
@@ -359,7 +359,7 @@ cfg_not_static_avx512! {
     // SAFETY: Caller verified AVX2+BMI1+BMI2 and `head.len() >= 36`.
     unsafe {
         #[cfg(target_arch = "x86_64")]
-        let (ms, ps, ver, hs) = parse_lazy_req_line_x86!(head, ptr, tot);
+        let (ms, ps, ver, hs) = parse_lazy_req_line_x86(head, ptr, tot)?;
         #[cfg(target_arch = "x86")]
         let (ms, ps, ver, hs) = {
             let (m, p, v, h) = parse_lazy_req_line_slow(head)?;

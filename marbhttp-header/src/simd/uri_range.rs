@@ -289,9 +289,7 @@ macro_rules! def_nibble_lut_bad {
         $vis unsafe fn $name($lo: $ty, $hi: $ty, $m0f: $ty, $z: $ty, $d: $ty) -> $ret { $body }
     };
 }
-cfg_not_static_avx512! {
-    def_nibble_lut_bad!(#[cfg(target_arch = "x86_64")] #[target_feature(enable = "ssse3")] pub(crate) fn nibble_lut_bad_128(__m128i) -> __m128i { |lo, hi, m, z, d| _mm_cmpeq_epi8(nibble_and_128!(lo, hi, m, d), z) });
-}
+def_nibble_lut_bad!(#[cfg(target_arch = "x86_64")] #[target_feature(enable = "ssse3")] pub(crate) fn nibble_lut_bad_128(__m128i) -> __m128i { |lo, hi, m, z, d| _mm_cmpeq_epi8(nibble_and_128!(lo, hi, m, d), z) });
 def_nibble_lut_bad!(#[cfg(any(target_arch = "x86", target_arch = "x86_64"))] #[target_feature(enable = "avx2")] pub(crate) fn nibble_lut_bad_256(__m256i) -> __m256i {
     |lo, hi, m, z, d| _mm256_cmpeq_epi8(nibble_and_256!(lo, hi, m, d), z)
 });

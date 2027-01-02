@@ -2,6 +2,21 @@
 
 use super::*;
 
+#[inline(always)]
+pub(crate) fn parse_tier_msg_core<H, L, R>(
+    buf: &[u8], out: &mut H, (hstart, hend): (*mut Header, *mut Header), (parse_line, assign): (impl FnOnce(&[u8]) -> Result<(L, usize, HeadMeta, bool), Error>, impl FnOnce(&mut H, L)),
+    parse_hdrs: impl FnOnce(&[u8], usize, usize, *mut Header, *mut Header) -> Result<(usize, usize, bool, usize, u64, bool), Error>,
+    (on_err, on_fin): (impl FnOnce(Error, &mut H) -> R, impl FnOnce(&mut H, HeadMeta, bool, Result<(usize, usize, bool, usize, u64, bool), Error>) -> R),
+) -> R {
+    let tot = buf.len();
+    debug_assert!(tot <= MAX_TOTAL);
+    let (line, pos, meta, pok) = match parse_line(buf) {
+        Ok(v) => v,
+        Err(e) => return on_err(e, out),
+    };
+    assign(out, line);
+    on_fin(out, meta, pok, parse_hdrs(buf, tot, pos, hstart, hend))
+}
 macro_rules! define_tier_pair {
     (
         cfg: $cfg:meta, tf: $tf:meta, assume_avx2: $a2:expr,
@@ -11,62 +26,55 @@ macro_rules! define_tier_pair {
     ) => {
         define_tier_pair!(
             @one $cfg, $tf, false, RequestHead, reset_request_head, $req_e, $req_f,
-            (m, p, ver, pos, meta, pok), |o| { (o.method, o.path, o.version) = (m, p, ver); }, pos, meta, pok,
-            |$rbuf, $rfused| $rline,
+            |o, (m, p, ver)| { (o.method, o.path, o.version) = (m, p, ver); },
+            |$rbuf, $rfused| ($rline).map(|(m, p, ver, pos, meta, pok)| ((m, p, ver), pos, meta, pok)),
             |$hbuf, $htot, $hpos, $hstart, $hend, $hfused| $hexpr
         );
         define_tier_pair!(
             @one $cfg, $tf, true, ResponseHead, reset_response_head, $resp_e, $resp_f,
-            (ver, code, r, pos, meta, rasc), |o| { (o.version, o.code, o.reason) = (ver, code, r); }, pos, meta, rasc,
+            |o, (ver, code, r)| { (o.version, o.code, o.reason) = (ver, code, r); },
             |buf, _F| {
-                crate::span::parse_response_line_meta_with(buf, 0, |b, rs| {
-                    // SAFETY: `$a2` is `true` only on AVX2/AVX-512 tiers where AVX2+BMI1+BMI2 are enabled.
-                    unsafe { scan_reason_fast_tier::<$a2>(b, rs) }
-                })
+                // SAFETY: `$a2` is `true` only on AVX2/AVX-512 tiers where AVX2+BMI1+BMI2 are enabled.
+                crate::span::parse_response_line_meta_with(buf, 0, |b, rs| unsafe { scan_reason_fast_tier::<$a2>(b, rs) })
+                    .map(|(ver, code, r, pos, meta, rasc)| ((ver, code, r), pos, meta, rasc))
             },
             |$hbuf, $htot, $hpos, $hstart, $hend, $hfused| $hexpr
         );
     };
     (
-        @fn $ret:ty, $fused_val:expr, $cfg:meta, $tf:meta, $is_resp:expr, $Head:ty, $reset:ident, $name:ident,
-        $lpat:pat, |$ob:ident| $assign:block, $pid:ident, $mid:ident, $pok:ident,
+        @one $cfg:meta, $tf:meta, $is_resp:expr, $Head:ty, $reset:ident, $entry:ident, $fused:ident,
+        |$ob:ident, $lpat:pat_param| $assign:block,
         |$lbuf:ident, $lfused:ident| $lexpr:expr,
-        |$hbuf:ident, $htot:ident, $hpos:ident, $hstart:ident, $hend:ident, $hfused:ident| $hexpr:expr,
-        |$e_err:ident, $o_err:ident| $on_err:expr, |$o_fin:ident, $res_fin:ident| $on_fin:expr
+        |$hbuf:ident, $htot:ident, $hpos:ident, $hstart:ident, $hend:ident, $hfused:ident| $hexpr:expr
     ) => {
         /// # Safety
         /// Caller must ensure the required target features are enabled and `hstart..hend` is a valid mutable `Header` range.
         #[$cfg]
         #[$tf]
         #[inline(never)]
-        pub unsafe fn $name(buf: &[u8], out: &mut $Head, hstart: *mut Header, hend: *mut Header) -> $ret {
+        pub unsafe fn $entry(buf: &[u8], out: &mut $Head, hstart: *mut Header, hend: *mut Header) -> u64 {
             const IS_RESP: bool = $is_resp;
-            let tot = buf.len();
-            debug_assert!(tot <= MAX_TOTAL);
-            let $lpat = match { const $lfused: bool = $fused_val; let _ = $lfused; let $lbuf = buf; $lexpr } {
-                Ok(v) => v,
-                Err($e_err) => { let $o_err = &mut *out; return $on_err; }
-            };
-            { let $ob = &mut *out; $assign }
-            let $res_fin = { const $hfused: bool = $fused_val; let _ = $hfused; let ($hbuf, $htot, $hpos, $hstart, $hend) = (buf, tot, $pid, hstart, hend); $hexpr };
-            let ($o_fin, _) = (&mut *out, &$mid);
-            $on_fin
+            parse_tier_msg_core(
+                buf, out, (hstart, hend),
+                (|$lbuf| { const $lfused: bool = false; let _ = $lfused; $lexpr }, |$ob, $lpat| $assign),
+                |$hbuf, $htot, $hpos, $hstart, $hend| { const $hfused: bool = false; let _ = $hfused; $hexpr },
+                (|e, o| { crate::span::$reset(o); pack_fused_err(e) }, |o, _, pok, res| finish_tier_eager::<IS_RESP, $Head>(o, crate::span::$reset, |x, c| x.count = c, pok, res)),
+            )
         }
-    };
-    (
-        @one $cfg:meta, $tf:meta, $is_resp:expr, $Head:ty, $reset:ident, $entry:ident, $fused:ident,
-        $lpat:pat, |$ob:ident| $assign:block, $pid:ident, $mid:ident, $pok:ident,
-        |$lbuf:ident, $lfused:ident| $lexpr:expr,
-        |$hbuf:ident, $htot:ident, $hpos:ident, $hstart:ident, $hend:ident, $hfused:ident| $hexpr:expr
-    ) => {
-        define_tier_pair!(
-            @fn u64, false, $cfg, $tf, $is_resp, $Head, $reset, $entry, $lpat, |$ob| $assign, $pid, $mid, $pok, |$lbuf, $lfused| $lexpr, |$hbuf, $htot, $hpos, $hstart, $hend, $hfused| $hexpr,
-            |e, o| { crate::span::$reset(o); pack_fused_err(e) }, |o, res| finish_tier_eager::<IS_RESP, $Head>(o, crate::span::$reset, |x, c| x.count = c, $pok, res)
-        );
-        define_tier_pair!(
-            @fn (u64, u64), true, $cfg, $tf, $is_resp, $Head, $reset, $fused, $lpat, |$ob| $assign, $pid, $mid, $pok, |$lbuf, $lfused| $lexpr, |$hbuf, $htot, $hpos, $hstart, $hend, $hfused| $hexpr,
-            |e, _o| (pack_fused_err(e), 0), |_o, res| finish_tier_fused::<IS_RESP>($pok, $mid, res)
-        );
+        /// # Safety
+        /// Caller must ensure the required target features are enabled and `hstart..hend` is a valid mutable `Header` range.
+        #[$cfg]
+        #[$tf]
+        #[inline(never)]
+        pub unsafe fn $fused(buf: &[u8], out: &mut $Head, hstart: *mut Header, hend: *mut Header) -> (u64, u64) {
+            const IS_RESP: bool = $is_resp;
+            parse_tier_msg_core(
+                buf, out, (hstart, hend),
+                (|$lbuf| { const $lfused: bool = true; let _ = $lfused; $lexpr }, |$ob, $lpat| $assign),
+                |$hbuf, $htot, $hpos, $hstart, $hend| { const $hfused: bool = true; let _ = $hfused; $hexpr },
+                (|e, _| (pack_fused_err(e), 0), |_, meta, pok, res| finish_tier_fused::<IS_RESP>(pok, meta, res)),
+            )
+        }
     };
 }
 macro_rules! simd_cfg_dispatch {

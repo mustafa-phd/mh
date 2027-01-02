@@ -592,12 +592,99 @@ macro_rules! def_cfg_parse {
     };
 }
 def_cfg_parse!("request", Request, parse_request, parse_request_with_uninit_headers; "response", Response, parse_response, parse_response_with_uninit_headers);
+#[forbid(unsafe_code)]
+trait CompatMsg<'h, 'b: 'h>: Sized {
+    type Head: Default;
+    type FastAux;
+    const IS_RESP: bool;
+    fn clear_fields(&mut self);
+    fn headers_mut(&mut self) -> &mut &'h mut [Header<'b>];
+    fn head_count(h: &Self::Head) -> usize;
+    fn dispatch_compat<const RESTORE: bool>(b: &'b [u8], h: &mut Self::Head, out: &mut simd::InitBuf<'_, Header<'b>>) -> result::Result<(usize, Self::FastAux), span::Error>;
+    fn apply_fast(&mut self, cfg: &span::SpanConfig, h: &Self::Head, aux: Self::FastAux);
+    fn parse_slow_line(&mut self, b: &'b [u8], cfg: &span::SpanConfig) -> result::Result<usize, DiagOutcome>;
+    fn try_native<const RESTORE: bool>(&mut self, b: &'b [u8], out: &mut simd::InitBuf<'_, Header<'b>>) -> Option<result::Result<(usize, usize), span::Error>>;
+
+    #[cold]
+    #[inline(never)]
+    fn parse_core_slow(&mut self, b: &'b [u8], c: &span::SpanConfig, dst: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
+        self.clear_fields();
+        dst.clear();
+        let mut sink = CompatSliceSink(dst);
+        DiagOutcome::into_compat(self.parse_slow_line(b, c).and_then(|pos| scalar_headers(b, pos, &mut sink, c, Self::IS_RESP)))
+    }
+    #[inline]
+    fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, fb: &'b [u8], fc: &span::SpanConfig, out: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
+        if fb.len() <= simd::MAX_TOTAL {
+            let mut fh = Self::Head::default();
+            match Self::dispatch_compat::<RESTORE_ON_ERR>(fb, &mut fh, out) {
+                Ok((pos, aux)) => {
+                    self.apply_fast(fc, &fh, aux);
+                    return Ok(Status::Complete((pos, Self::head_count(&fh))));
+                }
+                Err(span::Error::Incomplete) => {
+                    self.clear_fields();
+                    return Ok(Status::Partial);
+                }
+                Err(_) => {}
+            }
+        }
+        self.parse_core_slow(fb, fc, out)
+    }
+    #[inline(always)]
+    fn with_slice(&mut self, f: impl FnOnce(&mut Self, &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)>) -> Result<usize> {
+        let orig = core::mem::take(self.headers_mut());
+        match f(self, &mut simd::InitBuf::from_slice(orig)) {
+            Ok(Status::Complete((pos, c))) => {
+                *self.headers_mut() = &mut orig[..c];
+                Ok(Status::Complete(pos))
+            }
+            r => {
+                *self.headers_mut() = orig;
+                r.map(|_| Status::Partial)
+            }
+        }
+    }
+    #[inline(always)]
+    fn with_uninit(&mut self, h: &'h mut [MaybeUninit<Header<'b>>], f: impl FnOnce(&mut Self, &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)>) -> Result<usize> {
+        let mut ib = simd::InitBuf::new(h);
+        match f(self, &mut ib)? {
+            Status::Complete((pos, _)) => {
+                *self.headers_mut() = ib.into_init_mut();
+                Ok(Status::Complete(pos))
+            }
+            Status::Partial => Ok(Status::Partial),
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn parse_default_fallback<const RESTORE: bool>(&mut self, buf: &'b [u8], ib: &mut simd::InitBuf<'_, Header<'b>>, slow_only: bool) -> Result<(usize, usize)> {
+        let cfg = span::SpanConfig::new();
+        if slow_only {
+            self.parse_core_slow(buf, &cfg, ib)
+        } else {
+            ib.clear();
+            self.parse_core::<RESTORE>(buf, &cfg, ib)
+        }
+    }
+    #[inline(always)]
+    fn parse_default_core<const NR: bool>(&mut self, nb: &'b [u8], no: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
+        match self.try_native::<NR>(nb, no) {
+            Some(Ok(ok)) => Ok(Status::Complete(ok)),
+            Some(Err(span::Error::Incomplete)) => {
+                self.clear_fields();
+                Ok(Status::Partial)
+            }
+            other => self.parse_default_fallback::<NR>(nb, no, other.is_some()),
+        }
+    }
+}
 macro_rules! def_strict_msg {
     (
-        $doc:literal, $ty:ident, $Head:ty, $($disp:ident)::+, $is_resp:expr,
+        $doc:literal, $ty:ident, $Head:ty, $Aux:ty, $($disp:ident)::+, $is_resp:expr,
         ($($fdoc:literal, $f:ident : $ft:ty),*),
         |$ns:ident, $nb:ident, $no:ident, $nr:ident| $native:expr,
-        |$fs:ident, $fb:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr,
+        |$fs:ident, $fc:ident, $fh:ident, $fa:ident| $fast:expr,
         |$s:ident, $b:ident, $c:ident| $line:expr
     ) => {
         #[doc = $doc]
@@ -608,81 +695,46 @@ macro_rules! def_strict_msg {
             pub headers: &'headers mut [Header<'buf>],
         }
         #[forbid(unsafe_code)]
+        impl<'h, 'b> CompatMsg<'h, 'b> for $ty<'h, 'b> {
+            type Head = $Head;
+            type FastAux = $Aux;
+            const IS_RESP: bool = $is_resp;
+            #[inline(always)] fn clear_fields(&mut self) { $(self.$f = None;)* }
+            #[inline(always)] fn headers_mut(&mut self) -> &mut &'h mut [Header<'b>] { &mut self.headers }
+            #[inline(always)] fn head_count(h: &Self::Head) -> usize { h.count }
+            #[inline(always)]
+            fn dispatch_compat<const RESTORE: bool>(b: &'b [u8], h: &mut Self::Head, out: &mut simd::InitBuf<'_, Header<'b>>) -> result::Result<(usize, Self::FastAux), span::Error> {
+                $($disp)::+::<RESTORE>(b, h, out)
+            }
+            #[inline(always)] fn apply_fast(&mut self, $fc: &span::SpanConfig, $fh: &Self::Head, $fa: Self::FastAux) { let $fs = self; $fast }
+            #[inline(always)] fn parse_slow_line(&mut self, $b: &'b [u8], $c: &span::SpanConfig) -> result::Result<usize, DiagOutcome> { let $s = self; $line }
+            #[inline(always)] fn try_native<const $nr: bool>(&mut self, $nb: &'b [u8], $no: &mut simd::InitBuf<'_, Header<'b>>) -> Option<result::Result<(usize, usize), span::Error>> { let $ns = self; $native }
+        }
+        #[forbid(unsafe_code)]
         impl<'h, 'b> $ty<'h, 'b> {
             #[doc = "Creates a new message backed by `headers`."]
             #[inline]
             pub fn new(headers: &'h mut [Header<'b>]) -> Self {
                 Self { $($f: None,)* headers }
             }
-            #[cold]
-            #[inline(never)]
-            fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
-                $(self.$f = None;)*
-                dst.clear();
-                let ($s, mut sink) = (self, CompatSliceSink(dst));
-                DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, pos, &mut sink, $c, $is_resp)))
-            }
-            #[inline]
-            fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
-                if $fb.len() <= simd::MAX_TOTAL {
-                    let mut $fh = <$Head>::default();
-                    match $($disp)::+::<RESTORE_ON_ERR>($fb, &mut $fh, out) {
-                        Ok((pos, $fa)) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
-                        Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); }
-                        Err(_) => {}
-                    }
-                }
-                self.parse_core_slow($fb, $fc, out)
-            }
-            #[inline(always)]
-            fn with_slice(&mut self, f: impl FnOnce(&mut Self, &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)>) -> Result<usize> {
-                let orig = core::mem::take(&mut self.headers);
-                match f(self, &mut simd::InitBuf::from_slice(orig)) {
-                    Ok(Status::Complete((pos, c))) => { self.headers = &mut orig[..c]; Ok(Status::Complete(pos)) }
-                    r => { self.headers = orig; r.map(|_| Status::Partial) }
-                }
-            }
-            #[inline(always)]
-            fn with_uninit(&mut self, h: &'h mut [MaybeUninit<Header<'b>>], f: impl FnOnce(&mut Self, &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)>) -> Result<usize> {
-                let mut ib = simd::InitBuf::new(h);
-                match f(self, &mut ib)? {
-                    Status::Complete((pos, _)) => { self.headers = ib.into_init_mut(); Ok(Status::Complete(pos)) }
-                    Status::Partial => Ok(Status::Partial),
-                }
-            }
-            #[cold]
-            #[inline(never)]
-            fn parse_default_fallback<const RESTORE: bool>(&mut self, buf: &'b [u8], ib: &mut simd::InitBuf<'_, Header<'b>>, slow_only: bool) -> Result<(usize, usize)> {
-                let cfg = span::SpanConfig::new();
-                if slow_only { self.parse_core_slow(buf, &cfg, ib) } else { ib.clear(); self.parse_core::<RESTORE>(buf, &cfg, ib) }
-            }
-            #[inline(always)]
-            fn parse_default_core<const $nr: bool>(&mut self, $nb: &'b [u8], $no: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
-                let $ns = self;
-                match $native {
-                    Some(Ok(ok)) => Ok(Status::Complete(ok)),
-                    Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* Ok(Status::Partial) }
-                    other => $ns.parse_default_fallback::<$nr>($nb, $no, other.is_some()),
-                }
-            }
             #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."]
             #[inline]
-            pub fn parse(&mut self, $nb: &'b [u8]) -> Result<usize> {
-                self.with_slice(|s, ib| s.parse_default_core::<true>($nb, ib))
+            pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> {
+                self.with_slice(|s, ib| s.parse_default_core::<true>(buf, ib))
             }
             #[doc = "Parses an HTTP/1.x message into uninitialized header storage using default strict rules."]
             #[inline]
-            pub fn parse_with_uninit_headers(&mut self, $nb: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                self.with_uninit(h, |s, ib| s.parse_default_core::<false>($nb, ib))
+            pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
+                self.with_uninit(h, |s, ib| s.parse_default_core::<false>(buf, ib))
             }
         }
     };
 }
 def_strict_msg!(
-    "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, simd::dispatch_parse_compat, false,
+    "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, (&'b str, &'b str), simd::dispatch_parse_compat, false,
     ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8),
     |r, b, o, R| simd::try_parse_request_compat_native::<R>(b, o).map(|res| res.map(|(m, p, v, pos, c)| { (r.method, r.path, r.version) = (Some(m), Some(p), Some(v)); (pos, c) })),
-    |r, _b, _c, h, mp| { (r.method, r.path, r.version) = (Some(mp.0), Some(mp.1), Some(h.version)); },
+    |r, _c, h, mp| { (r.method, r.path, r.version) = (Some(mp.0), Some(mp.1), Some(h.version)); },
     |r, b, c| {
         scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| {
             (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v));
@@ -691,10 +743,10 @@ def_strict_msg!(
     }
 );
 def_strict_msg!(
-    "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, simd::dispatch_parse_response_compat, true,
+    "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, &'b str, simd::dispatch_parse_response_compat, true,
     ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str),
     |r, b, o, R| simd::try_parse_response_compat_native::<R>(b, o).map(|res| res.map(|(v, code, rs, pos, c)| { (r.version, r.code, r.reason) = (Some(v), Some(code), Some(rs)); (pos, c) })),
-    |r, _b, c, h, reason| {
+    |r, c, h, reason| {
         let reason = if c.allow_multiple_spaces_in_response_status_delimiters { reason.trim_start_matches(' ') } else { reason };
         (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason));
     },
