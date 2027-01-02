@@ -162,3 +162,69 @@ hdr_path_scan_len_bounded_spec len cap = leb len cap
 abbrev pub hdr_tchar_valid_count_bounded_spec : ℕ → ℕ → Bool
 hdr_tchar_valid_count_bounded_spec cnt cap = leb cnt cap
 
+abbrev pub hdr_native_dispatch_count_spec : ℕ → ℕ → Bool
+hdr_native_dispatch_count_spec cnt total = leb cnt total
+
+abbrev pub hdr_native_resp_status_valid_spec : ℕ → Bool
+hdr_native_resp_status_valid_spec status = leb 100 status && leb status 599
+
+abbrev pub hdr_compat_restore_count_spec : ℕ → ℕ → Bool
+hdr_compat_restore_count_spec restored cap = leb restored cap
+
+abbrev pub hdr_compat_written_bounded_spec : ℕ → ℕ → Bool
+hdr_compat_written_bounded_spec written cap = leb written cap
+
+abbrev pub hdr_checked_slot_count_spec : ℕ → ℕ → Bool
+hdr_checked_slot_count_spec slots cap = leb slots cap
+
+abbrev pub hdr_checked_bytes_bounded_spec : ℕ → ℕ → Bool
+hdr_checked_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub hdr_host_v0_valid_count_spec : ℕ → ℕ → Bool
+hdr_host_v0_valid_count_spec valid total = leb valid total
+
+abbrev pub hdr_fast_1_2_hdr_hits_spec : ℕ → ℕ → Bool
+hdr_fast_1_2_hdr_hits_spec hits total = leb hits total
+
+abbrev pub hdr_span_config_limits_spec : ℕ → ℕ → Bool
+hdr_span_config_limits_spec used cap = leb used cap
+
+abbrev pub hdr_ctl_tail_chunks_spec : ℕ → ℕ → Bool
+hdr_ctl_tail_chunks_spec chunks total = leb chunks total
+
+
+abbrev pub hdr_f7_span_line_meta_pos_spec : ℕ → ℕ → Bool
+hdr_f7_span_line_meta_pos_spec pos total = leb pos total
+
+abbrev pub hdr_f7_span_line_status_spec : ℕ → Bool
+hdr_f7_span_line_status_spec code = leb 100 code && leb code 599
+
+abbrev pub hdr_f7_compat_restore_slots_spec : ℕ → ℕ → Bool
+hdr_f7_compat_restore_slots_spec init cap = leb init cap
+
+abbrev pub hdr_f7_compat_restore_rollbacks_spec : ℕ → ℕ → Bool
+hdr_f7_compat_restore_rollbacks_spec rb total = leb rb total
+
+abbrev pub hdr_f7_cursor_resume_offset_spec : ℕ → ℕ → Bool
+hdr_f7_cursor_resume_offset_spec off total = leb off total
+
+abbrev pub hdr_f7_cursor_resume_hdrs_spec : ℕ → ℕ → Bool
+hdr_f7_cursor_resume_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f7_method_token_count_spec : ℕ → ℕ → Bool
+hdr_f7_method_token_count_spec cnt total = leb cnt total
+
+abbrev pub hdr_f7_method_version_valid_spec : ℕ → Bool
+hdr_f7_method_version_valid_spec ver = leb ver 1
+
+abbrev pub hdr_f7_secure_packed_hdrs_spec : ℕ → ℕ → Bool
+hdr_f7_secure_packed_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f7_secure_packed_end_spec : ℕ → ℕ → Bool
+hdr_f7_secure_packed_end_spec end_off total = leb end_off total
+
+abbrev pub hdr_f7_batch_core_completed_spec : ℕ → ℕ → Bool
+hdr_f7_batch_core_completed_spec done cap = leb done cap
+
+abbrev pub hdr_f7_batch_core_bytes_spec : ℕ → ℕ → Bool
+hdr_f7_batch_core_bytes_spec consumed total = leb consumed total

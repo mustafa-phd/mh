@@ -149,3 +149,70 @@ smug_chunk_ext_count_bounded_spec cnt cap = leb cnt cap
 abbrev pub smug_fused_scan_bytes_bounded_spec : ℕ → ℕ → Bool
 smug_fused_scan_bytes_bounded_spec bytes cap = leb bytes cap
 
+-- Wave 124-F6: Prevalidated CL/TE desync, Proxy-Status/Forwarded hops, h2c Upgrade & Host/Authority
+abbrev pub smug_f6_cl_te_conflicts_zero_spec : ℕ → Bool
+smug_f6_cl_te_conflicts_zero_spec bad = eqb bad 0
+
+abbrev pub smug_f6_preval_headers_bounded_spec : ℕ → ℕ → Bool
+smug_f6_preval_headers_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f6_forwarded_hops_bounded_spec : ℕ → ℕ → Bool
+smug_f6_forwarded_hops_bounded_spec hops cap = leb hops cap
+
+abbrev pub smug_f6_proxy_param_bounded_spec : ℕ → Bool
+smug_f6_proxy_param_bounded_spec len = leb len 1024
+
+abbrev pub smug_f6_hop_by_hop_leaks_zero_spec : ℕ → Bool
+smug_f6_hop_by_hop_leaks_zero_spec leaks = eqb leaks 0
+
+abbrev pub smug_f6_upgrade_smug_rejected_spec : ℕ → Bool
+smug_f6_upgrade_smug_rejected_spec bad = eqb bad 0
+
+abbrev pub smug_f6_host_authority_mismatches_zero_spec : ℕ → Bool
+smug_f6_host_authority_mismatches_zero_spec bad = eqb bad 0
+
+abbrev pub smug_f6_reqs_audited_bounded_spec : ℕ → ℕ → Bool
+smug_f6_reqs_audited_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f6_te_trailers_valid_spec : ℕ → Bool
+smug_f6_te_trailers_valid_spec bad = eqb bad 0
+
+abbrev pub smug_f6_abs_uri_port_valid_spec : ℕ → Bool
+smug_f6_abs_uri_port_valid_spec port = leb port 65535
+
+
+abbrev pub smug_f7_crlf_leading_empty_spec : ℕ → ℕ → Bool
+smug_f7_crlf_leading_empty_spec empty cap = leb empty cap
+
+abbrev pub smug_f7_crlf_bare_lf_zero_spec : ℕ → Bool
+smug_f7_crlf_bare_lf_zero_spec bare = eqb bare 0
+
+abbrev pub smug_f7_method_name_checked_spec : ℕ → ℕ → Bool
+smug_f7_method_name_checked_spec checked total = leb checked total
+
+abbrev pub smug_f7_method_name_us_zero_spec : ℕ → Bool
+smug_f7_method_name_us_zero_spec us = eqb us 0
+
+abbrev pub smug_f7_finish_framing_cl_spec : ℕ → ℕ → Bool
+smug_f7_finish_framing_cl_spec cl max_cl = leb cl max_cl
+
+abbrev pub smug_f7_finish_framing_conflict_zero_spec : ℕ → Bool
+smug_f7_finish_framing_conflict_zero_spec conflicts = eqb conflicts 0
+
+abbrev pub smug_f7_trailing_crlf_pos_spec : ℕ → ℕ → Bool
+smug_f7_trailing_crlf_pos_spec pos total = leb pos total
+
+abbrev pub smug_f7_trailing_crlf_bad_zero_spec : ℕ → Bool
+smug_f7_trailing_crlf_bad_zero_spec bad = eqb bad 0
+
+abbrev pub smug_f7_hdr_bounds_cnt_spec : ℕ → ℕ → Bool
+smug_f7_hdr_bounds_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f7_hdr_bounds_off_spec : ℕ → ℕ → Bool
+smug_f7_hdr_bounds_off_spec off total = leb off total
+
+abbrev pub smug_f7_trusted_scan_hdrs_spec : ℕ → ℕ → Bool
+smug_f7_trusted_scan_hdrs_spec hdrs cap = leb hdrs cap
+
+abbrev pub smug_f7_trusted_scan_err_zero_spec : ℕ → Bool
+smug_f7_trusted_scan_err_zero_spec errs = eqb errs 0

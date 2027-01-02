@@ -1,0 +1,1 @@
+ExampleCDN; error=dns_timeout; next-hop="192.0.2.1"; received-status=504

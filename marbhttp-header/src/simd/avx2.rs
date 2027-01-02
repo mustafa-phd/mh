@@ -43,22 +43,6 @@ macro_rules! ctl_mask_256 {
     };
 }
 #[cfg(target_arch = "x86_64")]
-macro_rules! ctl_run_hook {
-    ($hook:expr, $ptr:expr, $hstart:expr, $sec_mask:ident, $idx:ident, $ls:expr, $nlen:expr, $slot_ptr:expr) => {
-        if $hook == CTL_HOOK_SEC_REQ || $hook == CTL_HOOK_SEC_RESP {
-            let first = *$ptr.add($ls);
-            let hit = if $hook == CTL_HOOK_SEC_RESP { sec_first_hit::<true>($nlen, first) } else { sec_first_hit::<false>($nlen, first) };
-            let slot = $slot_ptr.offset_from($hstart) as u32;
-            $sec_mask |= u64::from(hit).wrapping_shl(slot);
-        } else if $hook == CTL_HOOK_INDEX
-            && let Some(ref mut hi) = $idx
-        {
-            let slot = $slot_ptr.offset_from($hstart) as usize;
-            record_known_header_slot(hi, core::slice::from_raw_parts($ptr.add($ls), $nlen), slot);
-        }
-    };
-}
-#[cfg(target_arch = "x86_64")]
 macro_rules! parse_req_native_body {
     ($b:expr, $o:expr, $n:ident, $batch:expr, | $ptr:ident, $total:ident, $mlen:ident, $pe:ident, $ver:ident, $hs:ident, $prev:ident, $hstart:ident | $med_body:expr, $tail_body:expr) => {{
         let $total = $b.len();
@@ -158,14 +142,14 @@ macro_rules! parse_req_secure_native_body {
 }
 #[cfg(target_arch = "x86_64")]
 macro_rules! parse_resp_secure_native_body {
-    ($pre:expr, $headers:expr, $count:expr, $batch:expr, $ctl_call:expr) => {{
+    ($pre:expr, $headers:expr, $count:expr, $batch:expr, $try_short:expr, $ctl_call:expr) => {{
         let (total, cap) = ($pre.len(), $headers.len());
         if !(17..=MAX_SECURE_NATIVE_TOTAL).contains(&total) {
             return (0, 0);
         }
         let ptr = $pre.as_ptr();
         if cap >= 1
-            && ((32..=76).contains(&total) || ($batch && total > 76))
+            && ((32..=76).contains(&total) || ($batch && $try_short && total > 76))
             && let Some((end, ver, code, reason, sec_mask)) = try_parse_resp_1hdr_avx2_core::<true, $batch>(ptr, total, $headers.as_mut_ptr())
         {
             return (pack_secure_resp_native(end, 1, code, ver, reason), sec_mask);
@@ -234,11 +218,18 @@ macro_rules! ctl_write_checked_hdr {
             break $lbl;
         }
         let w = read_unaligned_ptr::<u32>($ptr, cp).to_le();
-        if ((w & 0xffff) != $colon_sp) | (((w >> 16) as u8) == b' ') | (*$ptr.add($at - 1) == b' ') {
+        if ((w as u16) != ($colon_sp as u16)) | (((w >> 16) as u8) == b' ') | (*$ptr.add($at - 1) == b' ') {
             break $lbl;
         }
         <$H>::write_at($hcur, $ptr, $line_start, cp, cp + 2, $at);
-        ctl_run_hook!($hook, $ptr, $hstart, $sec_mask, $idx, $line_start, $nlen, $hcur);
+        if $hook == CTL_HOOK_SEC_REQ || $hook == CTL_HOOK_SEC_RESP {
+            let hit = if $hook == CTL_HOOK_SEC_RESP { sec_first_hit::<true>($nlen, *$ptr.add($line_start)) } else { sec_first_hit::<false>($nlen, *$ptr.add($line_start)) };
+            $sec_mask |= u64::from(hit).wrapping_shl($hcur.offset_from($hstart) as u32);
+        } else if $hook == CTL_HOOK_INDEX
+            && let Some(ref mut hi) = $idx
+        {
+            record_known_header_slot(hi, core::slice::from_raw_parts($ptr.add($line_start), $nlen), $hcur.offset_from($hstart) as usize);
+        }
     }};
 }
 #[cfg(target_arch = "x86_64")]
@@ -278,13 +269,13 @@ macro_rules! parse_resp_compat_native_body {
 }
 #[cfg(target_arch = "x86_64")]
 macro_rules! parse_resp_native_body {
-    ($b:expr, $o:expr, $headers:expr, $batch:expr, $long:expr) => {{
+    ($b:expr, $o:expr, $headers:expr, $batch:expr, $try_short:expr, $long:expr) => {{
         let (total, cap) = ($b.len(), $headers.len());
         if !(32..=MAX_TOTAL).contains(&total) {
             return parse_response_native_fallback($b, $o, $headers);
         }
         if cap >= 1
-            && (total <= 76 || ($batch && total > 76))
+            && (total <= 76 || ($batch && $try_short && total > 76))
             && let Some((end, ver, code, reason, _)) = try_parse_resp_1hdr_avx2_core::<false, $batch>($b.as_ptr(), total, $headers.as_mut_ptr())
         {
             let prev = $o.count.min(cap);
@@ -306,42 +297,82 @@ macro_rules! def_native_mode_pair {
             unsafe { $mode::<N>(b, o, try_short) }
         });
     };
+    (resp $wrap:ident, $m_one:ident, $m_batch:ident, $one:ident, $batch:ident, $long:expr) => {
+        $wrap!($m_one pub(crate) unsafe fn $one(b: &[u8], o: &mut ResponseHead, headers: &mut [Header]) -> Result<usize, Error> {
+            // SAFETY: Required SIMD features verified by caller; `parse_resp_native_body!` checks `32 <= total <= MAX_TOTAL`.
+            unsafe { parse_resp_native_body!(b, o, headers, false, true, $long(b, o, headers)) }
+        });
+        $wrap!($m_batch pub(crate) unsafe fn $batch(b: &[u8], o: &mut ResponseHead, headers: &mut [Header], try_short: bool) -> Result<usize, Error> {
+            // SAFETY: Required SIMD features verified by caller; `parse_resp_native_body!` checks `32 <= total <= MAX_TOTAL`.
+            unsafe { parse_resp_native_body!(b, o, headers, true, try_short, $long(b, o, headers)) }
+        });
+    };
     (resp_sec $wrap:ident, $m_one:ident, $m_batch:ident, $one:ident, $batch:ident, $core:ident) => {
         $wrap!($m_one pub(crate) unsafe fn $one(pre: &[u8], headers: &mut [Header], count: &mut usize) -> (u64, u64) {
             // SAFETY: Required SIMD features verified by caller; macro checks `32 <= total <= MAX_SECURE_NATIVE_TOTAL`.
-            unsafe { parse_resp_secure_native_body!(pre, headers, count, false, |hs, hstart, hend| $core::<Header, true, CTL_HOOK_SEC_RESP>(pre, hs, hstart, hstart, hend, 0, None)) }
+            unsafe { parse_resp_secure_native_body!(pre, headers, count, false, true, |hs, hstart, hend| $core::<Header, true, CTL_HOOK_SEC_RESP>(pre, hs, hstart, hstart, hend, 0, None)) }
         });
-        $wrap!($m_batch pub(crate) unsafe fn $batch(pre: &[u8], headers: &mut [Header], count: &mut usize) -> (u64, u64) {
+        $wrap!($m_batch pub(crate) unsafe fn $batch(pre: &[u8], headers: &mut [Header], count: &mut usize, try_short: bool) -> (u64, u64) {
             // SAFETY: Required SIMD features verified by caller; macro checks `32 <= total <= MAX_SECURE_NATIVE_TOTAL`.
-            unsafe { parse_resp_secure_native_body!(pre, headers, count, true, |hs, hstart, hend| $core::<Header, true, CTL_HOOK_SEC_RESP>(pre, hs, hstart, hstart, hend, 0, None)) }
+            unsafe { parse_resp_secure_native_body!(pre, headers, count, true, try_short, |hs, hstart, hend| $core::<Header, true, CTL_HOOK_SEC_RESP>(pre, hs, hstart, hstart, hend, 0, None)) }
         });
     };
 }
 #[cfg(target_arch = "x86_64")]
+macro_rules! sec_native_host0_prefix {
+    ($pre:expr, $ptr:expr, $total:expr, $hs:expr, $hstart:expr, $cap:expr, $min_rem:expr, $max_b0:expr, |$hw:ident| $scan_b0:expr, |$st:ident, $host_len:ident| $masks:expr) => {{
+        let (mut scan_hs, mut hcur, mut init_sec, mut host0_valid) = ($hs, $hstart, 0u64, false);
+        if $cap >= 1 && $hs + $min_rem <= $total {
+            let $hw = read_unaligned_ptr::<u64>($ptr, $hs).to_le();
+            if is_host_colon_sp($hw) {
+                let (b0, $st) = $scan_b0;
+                if (7..=$max_b0).contains(&b0) && $hs + b0 + 2 <= $total && read_unaligned_ptr::<u16>($ptr, $hs + b0).to_le() == u16::from_le_bytes(*b"\r\n") {
+                    let $host_len = b0 - 6;
+                    let (simple_valid, bad_mask, dot_mask): (bool, u32, u32) = $masks;
+                    if simple_valid || ((($hw >> 48) as u8) != b' ' && *$ptr.add($hs + b0 - 1) != b' ') {
+                        write_header_len($hstart, $hs, 4, $hs + 6, $host_len);
+                        host0_valid = simple_valid || host_valid_from_masks($pre, $hs + 6, $host_len, bad_mask, dot_mask);
+                        (scan_hs, hcur, init_sec) = ($hs + b0 + 2, $hstart.add(1), 1u64);
+                    }
+                }
+            }
+        }
+        (scan_hs, hcur, init_sec, host0_valid)
+    }};
+}
+#[cfg(target_arch = "x86_64")]
 macro_rules! def_x86_batch_tier_fns {
-    ($req_fn:ident, $resp_fn:ident, $sreq_fn:ident, $sresp_fn:ident, $lazy_fn:ident, $req_one:ident, $resp_one:ident, $sreq_one:ident, $sresp_one:ident, $lazy_one:ident, $wrap:ident) => {
-        $wrap!(never pub(crate) unsafe fn $req_fn<const N: usize>(buf: &[u8], out: &mut [crate::span::RequestN<N>], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
+    (no_lazy $req_fn:ident, $resp_fn:ident, $sreq_fn:ident, $sresp_fn:ident, $req_one:ident, $resp_one:ident, $sreq_one:ident, $sresp_one:ident, $wrap:ident) => {
+        $wrap!(never pub(crate) unsafe fn $req_fn<const N: usize, S: BatchSlot<crate::span::RequestN<N>>>(buf: &[u8], out: &mut [S], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
             let mut try_short = true;
             // SAFETY: Caller verified target SIMD features for this tier.
             unsafe {
-                batch_parse_loop!(buf, out, offsets, |_sl, head, o| {
-                    let r = $req_one(head, o, try_short);
+                batch_parse_loop!(buf, out, offsets, |_sl, head, slot| {
+                    let r = $req_one(head, slot.as_slot_mut(), try_short);
                     if let Ok(n) = r { try_short = n <= 96; }
                     r
                 })
             }
         });
-        $wrap!(never pub(crate) unsafe fn $resp_fn<const N: usize>(buf: &[u8], out: &mut [crate::span::ResponseN<N>], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
+        $wrap!(never pub(crate) unsafe fn $resp_fn<const N: usize, S: BatchSlot<crate::span::ResponseN<N>>>(buf: &[u8], out: &mut [S], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
+            let mut try_short = true;
             // SAFETY: Caller verified target SIMD features for this tier.
-            unsafe { batch_parse_loop!(buf, out, offsets, |_sl, head, o| with_resp_head(o, |h, hdrs| $resp_one(head, h, hdrs))) }
+            unsafe {
+                batch_parse_loop!(buf, out, offsets, |_sl, head, slot| {
+                    let r = with_resp_head(slot.as_slot_mut(), |h, hdrs| $resp_one(head, h, hdrs, try_short));
+                    if let Ok(n) = r { try_short = n <= 76; }
+                    r
+                })
+            }
         });
-        $wrap!(never pub(crate) unsafe fn $sreq_fn<const N: usize>(
-            buf: &[u8], out: &mut [crate::span::RequestN<N>], outcomes: &mut [Option<crate::span::SecureOutcome>], mut offsets: Option<&mut [usize]>, cfg: &crate::span::SecureConfig,
+        $wrap!(never pub(crate) unsafe fn $sreq_fn<const N: usize, S: BatchSlot<crate::span::RequestN<N>>>(
+            buf: &[u8], out: &mut [S], outcomes: &mut [Option<crate::span::SecureOutcome>], mut offsets: Option<&mut [usize]>, cfg: &crate::span::SecureConfig,
         ) -> Result<(usize, usize), crate::span::SecureError> {
             let mut try_short = true;
             // SAFETY: Caller verified target SIMD features for this tier.
             unsafe {
-                batch_secure_loop!(SecureStatus, buf, out, outcomes, offsets, |sl, o| {
+                batch_secure_loop!(SecureStatus, buf, out, outcomes, offsets, |sl, slot| {
+                    let o = slot.as_slot_mut();
                     let ((pre, mh), prev) = (crate::span::secure_native_prefix(sl, cfg), o.count.min(N));
                     let pk = $sreq_one(pre, o, try_short);
                     let res = crate::span::finish_secure_req_native_packed(sl, pre, mh, o, prev, pk, cfg).unwrap_or_else(|| crate::span::parse_request_secure(sl, o, cfg));
@@ -350,23 +381,29 @@ macro_rules! def_x86_batch_tier_fns {
                 })
             }
         });
-        $wrap!(never pub(crate) unsafe fn $sresp_fn<const N: usize>(
-            buf: &[u8], out: &mut [crate::span::ResponseN<N>], outcomes: &mut [Option<crate::span::SecureResponseOutcome>], mut offsets: Option<&mut [usize]>, cfg: &crate::span::SecureConfig,
+        $wrap!(never pub(crate) unsafe fn $sresp_fn<const N: usize, S: BatchSlot<crate::span::ResponseN<N>>>(
+            buf: &[u8], out: &mut [S], outcomes: &mut [Option<crate::span::SecureResponseOutcome>], mut offsets: Option<&mut [usize]>, cfg: &crate::span::SecureConfig,
         ) -> Result<(usize, usize), crate::span::SecureError> {
-            let no_len = !cfg.has_response_leniency();
+            let (no_len, mut try_short) = (!cfg.has_response_leniency(), true);
             // SAFETY: Caller verified target SIMD features for this tier.
             unsafe {
-                batch_secure_loop!(SecureResponseStatus, buf, out, outcomes, offsets, |sl, o| {
-                    if no_len {
+                batch_secure_loop!(SecureResponseStatus, buf, out, outcomes, offsets, |sl, slot| {
+                    let o = slot.as_slot_mut();
+                    let res = if no_len {
                         let ((pre, mh), prev) = (crate::span::secure_native_prefix(sl, cfg), o.count.min(N));
-                        let pk = $sresp_one(pre, &mut o.headers, &mut o.count);
+                        let pk = $sresp_one(pre, &mut o.headers, &mut o.count, try_short);
                         crate::span::finish_secure_resp_native_packed(sl, pre, mh, o, prev, pk, cfg).unwrap_or_else(|| crate::span::parse_response_secure(sl, o, cfg))
                     } else {
                         crate::span::parse_response_secure(sl, o, cfg)
-                    }
+                    };
+                    if let Ok(crate::span::SecureResponseStatus::Complete(ref outc)) = res { try_short = outc.consumed <= 76; }
+                    res
                 })
             }
         });
+    };
+    ($req_fn:ident, $resp_fn:ident, $sreq_fn:ident, $sresp_fn:ident, $lazy_fn:ident, $req_one:ident, $resp_one:ident, $sreq_one:ident, $sresp_one:ident, $lazy_one:ident, $wrap:ident) => {
+        def_x86_batch_tier_fns!(no_lazy $req_fn, $resp_fn, $sreq_fn, $sresp_fn, $req_one, $resp_one, $sreq_one, $sresp_one, $wrap);
         $wrap!(never pub(crate) unsafe fn $lazy_fn(buf: &[u8], out: &mut [crate::lazy::LazyHead], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
             // SAFETY: Caller verified target SIMD features for this tier.
             unsafe {
@@ -379,6 +416,13 @@ macro_rules! def_x86_batch_tier_fns {
 }
 #[cfg(target_arch = "x86_64")]
 macro_rules! def_x86_compat_pair {
+    (@hdrs $hdrs:ident) => {
+        |b, pos, hdrs: &mut [MaybeUninit<crate::Header<'b>>]| {
+            let hstart = hdrs.as_mut_ptr().cast::<crate::Header<'b>>();
+            // SAFETY: Required x86_64 SIMD features enabled; `hstart..hstart.add(hdrs.len())` is valid for writes.
+            unsafe { $hdrs(b, pos, hstart, hstart.add(hdrs.len())) }
+        }
+    };
     ($wrap:ident, $req:ident, $resp:ident, $hdrs:ident) => {
         $wrap!(never pub(crate) unsafe fn $req<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], out: &mut RequestHead, headers: &mut [MaybeUninit<crate::Header<'b>>]) -> Result<usize, Error> {
             parse_compat_with_line::<_, _, RESTORE_ON_ERR>(
@@ -387,33 +431,18 @@ macro_rules! def_x86_compat_pair {
                     // SAFETY: Required x86_64 SIMD features enabled on this function and `32 <= b.len() <= MAX_TOTAL`.
                     unsafe { parse_request_line_avx2_body!('rline, false, b) }.map(|(m, p, ver, pos, _, _)| { (o.method, o.path, o.version) = (m, p, ver); (pos, ()) })
                 },
-                |b, pos, hdrs| {
-                    let hstart = hdrs.as_mut_ptr().cast::<crate::Header<'b>>();
-                    // SAFETY: Required x86_64 SIMD features enabled; `hstart..hstart.add(hdrs.len())` is valid for writes.
-                    unsafe { $hdrs(b, pos, hstart, hstart.add(hdrs.len())) }
-                },
-                |o, c| o.count = c,
-                crate::span::reset_request_head,
-            )
-            .map(|(end, ())| end)
+                def_x86_compat_pair!(@hdrs $hdrs), |o, c| o.count = c, crate::span::reset_request_head,
+            ).map(|(end, ())| end)
         });
         $wrap!(never pub(crate) unsafe fn $resp<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], out: &mut ResponseHead, headers: &mut [MaybeUninit<crate::Header<'b>>]) -> Result<(usize, bool), Error> {
             parse_compat_with_line::<_, _, RESTORE_ON_ERR>(
                 buf, out, headers,
                 |b, o| {
-                    crate::span::parse_response_line_meta_with(b, 0, |s, rs| {
-                        // SAFETY: Required x86_64 SIMD features enabled on this function.
-                        unsafe { scan_reason_fast_tier::<true>(s, rs) }
-                    })
-                    .map(|(ver, code, r, pos, _, rasc)| { (o.version, o.code, o.reason) = (ver, code, r); (pos, rasc) })
+                    // SAFETY: Required x86_64 SIMD features enabled on this function.
+                    crate::span::parse_response_line_meta_with(b, 0, |s, rs| unsafe { scan_reason_fast_tier::<true>(s, rs) })
+                        .map(|(ver, code, r, pos, _, rasc)| { (o.version, o.code, o.reason) = (ver, code, r); (pos, rasc) })
                 },
-                |b, pos, hdrs| {
-                    let hstart = hdrs.as_mut_ptr().cast::<crate::Header<'b>>();
-                    // SAFETY: Required x86_64 SIMD features enabled; `hstart..hstart.add(hdrs.len())` is valid for writes.
-                    unsafe { $hdrs(b, pos, hstart, hstart.add(hdrs.len())) }
-                },
-                |o, c| o.count = c,
-                crate::span::reset_response_head,
+                def_x86_compat_pair!(@hdrs $hdrs), |o, c| o.count = c, crate::span::reset_response_head,
             )
         });
     };
@@ -491,7 +520,7 @@ pub(crate) mod x86_64_ctl {
         // so the unaligned 4-byte read at `cp`, 2-byte read at `at`, and byte read at `at - 1` are all in bounds.
         unsafe {
             let w = read_unaligned_ptr::<u32>(ptr, cp).to_le();
-            if ((w & 0xffff) != u16::from_le_bytes(*b": ") as u32) | (((w >> 16) as u8) == b' ') | (*ptr.add(at - 1) == b' ') || (CHECK_EOL && read_unaligned_ptr::<u16>(ptr, at).to_le() != u16::from_le_bytes(*b"\r\n")) {
+            if (w as u16) != u16::from_le_bytes(*b": ") || ((w >> 16) as u8) == b' ' || *ptr.add(at - 1) == b' ' || (CHECK_EOL && read_unaligned_ptr::<u16>(ptr, at).to_le() != u16::from_le_bytes(*b"\r\n")) {
                 return false;
             }
             write_header_len(dst, ls, nlen, vs, at - vs);
@@ -519,35 +548,7 @@ pub(crate) mod x86_64_ctl {
             alnum_dash_mask_256_tbl!(d, lo_tbl, hi_tbl, m0f, _mm256_setzero_si256())
         }
     }
-    /// # Safety
-    /// CPU must support AVX2; all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
-    #[cfg(any())]
-    #[cfg_attr(not(target_feature = "avx2"), target_feature(enable = "avx2"))]
-    #[inline]
-    pub unsafe fn parse_hdr_tail<'b, H: HeaderOut<'b>>(ptr: *const u8, (total, line_start, at): (usize, usize, usize), dst: *mut H) -> usize {
-        // SAFETY: Caller guarantees AVX2, `total >= 32`, `line_start < at < total`, and `dst` is valid for writing an `H`.
-        // `hdr_tail_window_32(total, line_start)` yields `(off, shift)` with `off + 32 <= total` and `shift < 32`.
-        // The guard `vs < at` ensures `cp + 2 < at < total`, so `read_unaligned_ptr::<u16>(ptr, cp)`, `*ptr.add(vs)`, and `*ptr.add(at - 1)` are in bounds.
-        unsafe {
-            let (off, shift) = hdr_tail_window_32(total, line_start);
-            let nlen = (alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off).cast())) >> shift).trailing_zeros() as usize;
-            if nlen.wrapping_sub(1) >= 31 {
-                return 0;
-            }
-            let (cp, vs) = (line_start + nlen, line_start + nlen + 2);
-            if vs >= at || read_unaligned_ptr::<u16>(ptr, cp).to_le() != u16::from_le_bytes(*b": ") || ((*ptr.add(vs) == b' ') | (*ptr.add(at - 1) == b' ')) {
-                return 0;
-            }
-            H::write_at(dst, ptr, line_start, cp, vs, at);
-            nlen
-        }
-    }
-    /// Single-mask CTL-first AVX2 header loop with dependency-free `skip_bit0` and inline 32B header-name validation.
-    /// Scans 64B chunks (with 128B `vpminsb` fast-skip on zero-CTL stretches), validates up to 31-byte header names
-    /// inline via `alnum_dash_mask_256` (zero `vzeroupper` / calls), and resumes cleanly on bailout.
-    /// When `STOP_ON_EMPTY` is true, returns `Ok((end, count, sec_mask))` on empty CRLF line;
-    /// when false (pre-framed header block), returns `Ok((total, count, sec_mask))` when `line_start == total`.
-    /// On bailout, returns `Err((line_start, written))` so callers can resume from `line_start` without re-parsing.
+    /// Single-mask CTL-first AVX2 header loop with inline 32B header-name validation.
     /// # Safety
     /// CPU must support AVX2+BMI1+BMI2.
     #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
@@ -556,10 +557,6 @@ pub(crate) mod x86_64_ctl {
         buf: &'b [u8], hs: usize, hstart: *mut H, mut hcur: *mut H, hend: *mut H, mut sec_mask: u64, mut idx: Option<&mut marbhttp_header_secure::HeaderIndex>,
     ) -> Result<(usize, usize, u64), (usize, usize, u64)> {
         // SAFETY: Caller guarantees AVX2+BMI1+BMI2, `32 <= buf.len() <= MAX_TOTAL`, `hs < buf.len()`, and `hstart <= hcur <= hend` is valid for writes.
-        // Main loop enforces `chunk_base + 64 <= total.saturating_sub(31)`, so `lo + 32 <= total`, `hi + 32 <= total`, every `at = chunk_base + bit`
-        // satisfies `at + 32 <= total`, and `line_start <= at` guarantees `line_start + 32 <= total` for the branchless 32B name load.
-        // Guarding `cp + 2 < at` ensures `cp + 4 <= at + 1 < at + 2 <= total` before reading `u32` at `cp`.
-        // Tail uses `avx2_ctl_tail_plan` + `hdr_tail_window_32` with hoisted LUT registers.
         unsafe {
             let (total, ptr) = (buf.len(), buf.as_ptr());
             if total < 32 || hs >= total {
@@ -643,16 +640,28 @@ pub(crate) mod x86_64_ctl {
         }
     }
     cfg_not_static_avx512! {
-        /// Single-mask CTL-first AVX2 header loop. Returns `Ok((end, count))` on fast-path completion
-        /// (strict CRLF, standard `: ` separator without extra leading/trailing spaces),
-        /// or `Err((line_start, written))` so callers can resume from `line_start` without re-parsing.
+        /// Single-mask CTL-first AVX2 header loop returning packed `(end_or_ls_with_ok_bit, count)` in two registers (`rax:rdx`, zero SRET/stack args).
         /// # Safety
-        /// CPU must support AVX2+BMI1+BMI2; all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
+        /// CPU must support AVX2+BMI1+BMI2; `buf.len() <= MAX_TOTAL` and `hstart..hend` is valid for writes.
+        #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
+        #[inline(never)]
+        unsafe fn parse_headers_avx2_ctl_plain_packed<'b, H: HeaderOut<'b>>(ptr: *const u8, total: usize, hs: usize, hstart: *mut H, hend: *mut H) -> (usize, usize) {
+            // SAFETY: Caller upholds all preconditions of `parse_headers_avx2_ctl_core`.
+            unsafe {
+                match parse_headers_avx2_ctl_core::<H, true, CTL_HOOK_NONE>(core::slice::from_raw_parts(ptr, total), hs, hstart, hstart, hend, 0, None) {
+                    Ok((end, cnt, _)) => (end | (1usize << 63), cnt),
+                    Err((ls, w, _)) => (ls, w),
+                }
+            }
+        }
+        /// # Safety
+        /// CPU must support AVX2+BMI1+BMI2; `buf.len() <= MAX_TOTAL` and `hstart..hend` is valid for writes.
         #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"), inline)]
         #[cfg_attr(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline(always))]
         pub(crate) unsafe fn parse_headers_avx2_ctl_fast<'b, H: HeaderOut<'b>>(buf: &'b [u8], hs: usize, hstart: *mut H, hend: *mut H) -> Result<(usize, usize), (usize, usize)> {
-            // SAFETY: Caller upholds all preconditions of `parse_headers_avx2_ctl_core`.
-            unsafe { parse_headers_avx2_ctl_core::<H, true, CTL_HOOK_NONE>(buf, hs, hstart, hstart, hend, 0, None).map(|(end, cnt, _)| (end, cnt)).map_err(|(ls, w, _)| (ls, w)) }
+            // SAFETY: Caller upholds all preconditions of `parse_headers_avx2_ctl_plain_packed`.
+            let (tag_pos, cnt) = unsafe { parse_headers_avx2_ctl_plain_packed::<H>(buf.as_ptr(), buf.len(), hs, hstart, hend) };
+            if (tag_pos as isize) < 0 { Ok((tag_pos & !(1usize << 63), cnt)) } else { Err((tag_pos, cnt)) }
         }
     }
 }
@@ -683,26 +692,10 @@ macro_rules! parse_request_line_avx2_body {
 /// all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
 #[cold]
 #[inline(never)]
-pub(crate) unsafe fn parse_req_method_slow(ptr: *const u8, w0: u32) -> Option<usize> {
+pub(crate) unsafe fn parse_req_method_slow(ptr: *const u8, _w0: u32) -> Option<usize> {
     // SAFETY: Caller guarantees `total >= 32`.
-    unsafe {
-        if w0 == u32::from_le_bytes(*b"PUT ") {
-            Some(3)
-        } else if (w0 == u32::from_le_bytes(*b"POST") || w0 == u32::from_le_bytes(*b"HEAD")) && *ptr.add(4) == b' ' {
-            Some(4)
-        } else {
-            let w8 = core::ptr::read_unaligned(ptr as *const u64).to_le();
-            if (w8 & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"PATCH \0\0") {
-                Some(5)
-            } else if (w8 & 0x00FF_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"DELETE \0") {
-                Some(6)
-            } else if w8 == u64::from_le_bytes(*b"OPTIONS ") {
-                Some(7)
-            } else {
-                None
-            }
-        }
-    }
+    let w8 = unsafe { core::ptr::read_unaligned(ptr as *const u64) }.to_le();
+    crate::span::match_known_method_u64(w8).and_then(|(m, _, tag)| (!matches!(tag, HeadMeta::METHOD_TRACE | HeadMeta::METHOD_CONNECT)).then_some(m))
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 /// # Safety
@@ -907,26 +900,11 @@ pub(crate) mod avx2_only {
             // SAFETY: AVX2+BMI1+BMI2 verified by caller; `32 <= pre.len() <= MAX_TOTAL`; `pe + 11 < pre.len()`.
             unsafe {
                 let (hs, hstart, total, ptr) = (pe + 11, o.headers.as_mut_ptr(), pre.len(), pre.as_ptr());
-                let (mut scan_hs, mut hcur, mut init_sec, mut host0_valid) = (hs, hstart, 0u64, false);
-                if N >= 1 && hs + 32 <= total {
-                    let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
-                    if is_host_colon_sp(hw) {
-                        let (v1, v33) = (_mm256_set1_epi8(1), _mm256_set1_epi8(33));
-                        let v0 = _mm256_loadu_si256(ptr.add(hs).cast());
-                        let b0 = ctl_mask_256!(v0, v1, v33).trailing_zeros() as usize;
-                        if (7..=29).contains(&b0) && read_unaligned_ptr::<u16>(ptr, hs + b0).to_le() == u16::from_le_bytes(*b"\r\n") {
-                            let host_len = b0 - 6;
-                            let (simple_valid, bad_mask, dot_mask) = host_masks_from_v0(ptr, hs, host_len, v0);
-                            if simple_valid || (((hw >> 48) as u8) != b' ' && *ptr.add(hs + b0 - 1) != b' ') {
-                                write_header_len(hstart, hs, 4, hs + 6, host_len);
-                                host0_valid = simple_valid || host_valid_from_masks(pre, hs + 6, host_len, bad_mask, dot_mask);
-                                scan_hs = hs + b0 + 2;
-                                hcur = hstart.add(1);
-                                init_sec = 1u64;
-                            }
-                        }
-                    }
-                }
+                let (scan_hs, hcur, init_sec, host0_valid) = sec_native_host0_prefix!(
+                    pre, ptr, total, hs, hstart, N, 32, 29,
+                    |_hw| { let v0 = _mm256_loadu_si256(ptr.add(hs).cast()); (ctl_mask_256!(v0, _mm256_set1_epi8(1), _mm256_set1_epi8(33)).trailing_zeros() as usize, v0) },
+                    |v0, host_len| host_masks_from_v0(ptr, hs, host_len, v0)
+                );
                 let res = parse_headers_avx2_ctl_core::<Header, true, CTL_HOOK_SEC_REQ>(pre, scan_hs, hstart, hcur, hstart.add(N), init_sec, None);
                 finish_secure_native_req_ctl(pre, o, mlen, pe, ver, host0_valid, res)
             }
@@ -963,6 +941,13 @@ pub(crate) mod avx2_only {
                 return false;
             }
             let tail8 = read_unaligned_ptr::<u64>(ptr, total - 8).to_le();
+            if !is_host_colon_sp(hw)
+                || ((hw >> 48) as u8) == b' '
+                || ((tail8 >> 32) as u32) != u32::from_le_bytes(*b"\r\n\r\n")
+                || ((tail8 >> 24) as u8) == b' '
+            {
+                return false;
+            }
             let ctl_bad = match plan {
                 Avx2NativeReqPlan::OneHdrSmall { load_off, rshift } => {
                     let d = _mm_loadu_si128(ptr.add(load_off).cast());
@@ -975,12 +960,7 @@ pub(crate) mod avx2_only {
                 }
                 _ => return false,
             };
-            let ok_host = host_colon_sp_diff(hw)
-                | u64::from(((hw >> 48) as u8) == b' ')
-                | u64::from(((tail8 >> 24) as u8) == b' ')
-                | u64::from(((tail8 >> 32) as u32) ^ u32::from_le_bytes(*b"\r\n\r\n"))
-                | ctl_bad;
-            if ok_host == 0 {
+            if ctl_bad == 0 {
                 H::write_at(hstart, ptr, hs, hs + 4, hs + 6, total - 4);
                 return true;
             }
@@ -993,12 +973,9 @@ pub(crate) mod avx2_only {
             let (off, sh) = hdr_tail_window_32(total, ls);
             let n = (alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off).cast())) >> sh).trailing_zeros() as usize;
             let cp = ls + n;
-            if n.wrapping_sub(1) < 31 && cp + 2 < eol {
-                let w = read_unaligned_ptr::<u32>(ptr, cp).to_le();
-                if (w as u16) == u16::from_le_bytes(*b": ") && ((w >> 16) as u8) != b' ' {
-                    H::write_at(dst, ptr, ls, cp, cp + 2, eol);
-                    return Some(n);
-                }
+            if n.wrapping_sub(1) < 31 && cp + 2 < eol && read_unaligned_ptr::<u16>(ptr, cp).to_le() == u16::from_le_bytes(*b": ") && *ptr.add(cp + 2) != b' ' {
+                H::write_at(dst, ptr, ls, cp, cp + 2, eol);
+                return Some(n);
             }
             None
         }
@@ -1031,9 +1008,7 @@ pub(crate) mod avx2_only {
             let b0 = m0.trailing_zeros() as usize;
             if ctl == ((3u64 << b0) | (0xFu64 << tail_shift)) && m0 != 0 && b0.wrapping_sub(7) <= rem - 13 {
                 let (eol0, eol1) = (hs + b0, total - 4);
-                let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
-                let tail8 = read_unaligned_ptr::<u64>(ptr, total - 8).to_le();
-                let e0w = read_unaligned_ptr::<u32>(ptr, eol0 - 1).to_le();
+                let (hw, e0w, tail8) = (read_unaligned_ptr::<u64>(ptr, hs).to_le(), read_unaligned_ptr::<u32>(ptr, eol0 - 1).to_le(), read_unaligned_ptr::<u64>(ptr, total - 8).to_le());
                 if is_host_colon_sp(hw)
                     && ((hw >> 48) as u8) != b' '
                     && (e0w as u8) != b' '
@@ -1072,9 +1047,27 @@ pub(crate) mod avx2_only {
                     && read_unaligned_ptr::<u32>(ptr, eol2).to_le() == u32::from_le_bytes(*b"\r\n\r\n")
                 {
                     let (ls1, ls2) = (eol0 + 2, eol1 + 2);
-                    let ((off1, sh1), (off2, sh2)) = (hdr_tail_window_32(total, ls1), hdr_tail_window_32(total, ls2));
-                    let n1 = (alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off1).cast())) >> sh1).trailing_zeros() as usize;
-                    let n2 = (alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off2).cast())) >> sh2).trailing_zeros() as usize;
+                    let (n1, n2) = if ls2 + 16 <= total {
+                        let (m0f, zero) = (_mm_set1_epi8(0x0f), _mm_setzero_si128());
+                        let (lo_tbl, hi_tbl) = (_mm_load_si128(ALNUM_DASH_LO.as_ptr().cast()), _mm_load_si128(ALNUM_DASH_HI.as_ptr().cast()));
+                        let d1 = _mm_loadu_si128(ptr.add(ls1).cast());
+                        let m1 = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(lo_tbl, d1), _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(d1, 4), m0f))), zero)) as u32;
+                        let d2 = _mm_loadu_si128(ptr.add(ls2).cast());
+                        let m2 = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(lo_tbl, d2), _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(d2, 4), m0f))), zero)) as u32;
+                        if m1 != 0 && m2 != 0 {
+                            (m1.trailing_zeros() as usize, m2.trailing_zeros() as usize)
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        let ((off1, sh1), (off2, sh2)) = (hdr_tail_window_32(total, ls1), hdr_tail_window_32(total, ls2));
+                        let (m0f, zero) = (_mm256_set1_epi8(0x0f), _mm256_setzero_si256());
+                        let (lo_tbl, hi_tbl) = (_mm256_broadcastsi128_si256(_mm_load_si128(ALNUM_DASH_LO.as_ptr().cast())), _mm256_broadcastsi128_si256(_mm_load_si128(ALNUM_DASH_HI.as_ptr().cast())));
+                        (
+                            (alnum_dash_mask_256_tbl!(_mm256_loadu_si256(ptr.add(off1).cast()), lo_tbl, hi_tbl, m0f, zero) >> sh1).trailing_zeros() as usize,
+                            (alnum_dash_mask_256_tbl!(_mm256_loadu_si256(ptr.add(off2).cast()), lo_tbl, hi_tbl, m0f, zero) >> sh2).trailing_zeros() as usize,
+                        )
+                    };
                     if n1.wrapping_sub(1) < 31 && n2.wrapping_sub(1) < 31 {
                         if finish_hdr_fast::<true>(ptr, ls1, eol1, n1, hstart.add(1)) && finish_hdr_fast::<false>(ptr, ls2, eol2, n2, hstart.add(2)) {
                             let host_len = b0 - 6;
@@ -1134,10 +1127,10 @@ pub(crate) mod avx2_only {
                     (ctl_mask_256!(_mm256_loadu_si256(ptr.add(total - 32).cast()), c1, c33) >> (44 - total)) as u64
                 };
                 let b0 = ctl_all.trailing_zeros() as usize;
-                if !(b0 >= 1 && b0 + 7 <= rem12 && ctl_all == ((3u64 << b0) | (0xFu64 << (rem12 - 4)))) {
-                    return None;
-                }
-                if read_unaligned_ptr::<u16>(ptr, 12 + b0).to_le() != u16::from_le_bytes(*b"\r\n") || read_unaligned_ptr::<u32>(ptr, total - 4).to_le() != u32::from_le_bytes(*b"\r\n\r\n") {
+                if !(b0 >= 1 && b0 + 7 <= rem12 && ctl_all == ((3u64 << b0) | (0xFu64 << (rem12 - 4))))
+                    || read_unaligned_ptr::<u16>(ptr, 12 + b0).to_le() != u16::from_le_bytes(*b"\r\n")
+                    || read_unaligned_ptr::<u32>(ptr, total - 4).to_le() != u32::from_le_bytes(*b"\r\n\r\n")
+                {
                     return None;
                 }
                 (b0, total - 4)
@@ -1161,14 +1154,8 @@ pub(crate) mod avx2_only {
             unsafe {
                 let prev = o.count.min(N);
                 match try_parse_req_3hdr_med_avx2::<false>(b.as_ptr(), b.len(), pe + 11, o.headers.as_mut_ptr()) {
-                    Some(Ok(_)) => {
-                        finish_native_req_n(o, mlen, pe, ver, prev, 3);
-                        Ok(b.len())
-                    }
-                    Some(Err(())) => {
-                        o.count = prev.max(3);
-                        parse_request_native_fallback_n(b, o)
-                    }
+                    Some(Ok(_)) => { finish_native_req_n(o, mlen, pe, ver, prev, 3); Ok(b.len()) }
+                    Some(Err(())) => { o.count = prev.max(3); parse_request_native_fallback_n(b, o) }
                     None => parse_request_native_long(b, o, mlen, pe, ver),
                 }
             }
@@ -1191,28 +1178,16 @@ pub(crate) mod avx2_only {
             let v1_d = _mm256_loadu_si256(ptr.add(hs + 32).cast());
             let ctl = (ctl_mask_256!(v0, v1, v33) as u64) | ((ctl_mask_256!(v1_d, v1, v33) as u64) << 32);
             let b0 = ctl.trailing_zeros() as usize;
-            if !(7..=60).contains(&b0) {
-                return None;
-            }
             let eol0 = hs + b0;
-            if *ptr.add(eol0 - 1) == b' ' {
+            if !(7..=60).contains(&b0) || *ptr.add(eol0 - 1) == b' ' {
                 return None;
             }
             if ((ctl >> b0) & 0xF) == 0xF && read_unaligned_ptr::<u32>(ptr, eol0).to_le() == u32::from_le_bytes(*b"\r\n\r\n") {
-                let host_len = b0 - 6;
-                let host_valid = if SECURE {
-                    if b0 > 32 {
-                        return None;
-                    }
-                    if !host_valid_from_v0(ptr, total, hs, host_len, v0) {
-                        return None;
-                    }
-                    true
-                } else {
-                    false
-                };
+                if SECURE && (b0 > 32 || !host_valid_from_v0(ptr, total, hs, b0 - 6, v0)) {
+                    return None;
+                }
                 H::write_at(hstart, ptr, hs, hs + 4, hs + 6, eol0);
-                return Some((eol0 + 4, 1, 1u64, host_valid));
+                return Some((eol0 + 4, 1, 1u64, SECURE));
             }
             if cap >= 2 && b0 <= 32 && read_unaligned_ptr::<u16>(ptr, eol0).to_le() == u16::from_le_bytes(*b"\r\n") {
                 let rest = ctl & !(3u64 << b0);
@@ -1244,7 +1219,7 @@ pub(crate) mod avx2_only {
         }
     });
     cfg_not_static_avx512! {
-        def_avx2_ctl_fn!(inline pub(crate) unsafe fn parse_request_native_long<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>, mlen: usize, pe: usize, ver: u8) -> Result<usize, Error> {
+        def_avx2_ctl_fn!(always_only pub(crate) unsafe fn parse_request_native_long<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>, mlen: usize, pe: usize, ver: u8) -> Result<usize, Error> {
             // SAFETY: AVX2+BMI1+BMI2 verified by caller; `32 <= total <= MAX_TOTAL`; `pe + 11 < total`.
             unsafe {
                 let (hs, prev, hstart) = (pe + 11, o.count.min(N), o.headers.as_mut_ptr());
@@ -1263,14 +1238,7 @@ pub(crate) mod avx2_only {
             // SAFETY: AVX2+BMI1+BMI2 verified by caller; `32 <= total <= MAX_TOTAL`.
             unsafe { parse_resp_native_long_body!(b, o, headers, |hs, hstart, hend| parse_headers_avx2_ctl_fast::<Header>(b, hs, hstart, hend)) }
         });
-        def_avx2_ctl_fn!(always_only pub(crate) unsafe fn parse_response_native_avx2(b: &[u8], o: &mut ResponseHead, headers: &mut [Header]) -> Result<usize, Error> {
-            // SAFETY: AVX2+BMI1+BMI2 verified by caller; `parse_resp_native_body!` checks `32 <= total <= MAX_TOTAL`.
-            unsafe { parse_resp_native_body!(b, o, headers, false, parse_response_native_long(b, o, headers)) }
-        });
-        def_avx2_ctl_fn!(inline pub(crate) unsafe fn parse_response_native_avx2_batch(b: &[u8], o: &mut ResponseHead, headers: &mut [Header]) -> Result<usize, Error> {
-            // SAFETY: AVX2+BMI1+BMI2 verified by caller; `parse_resp_native_body!` checks `32 <= total <= MAX_TOTAL`.
-            unsafe { parse_resp_native_body!(b, o, headers, true, parse_response_native_long(b, o, headers)) }
-        });
+        def_native_mode_pair!(resp def_avx2_ctl_fn, always_only, inline, parse_response_native_avx2, parse_response_native_avx2_batch, parse_response_native_long);
     }
     def_avx2_ctl_fn!(
         inline
@@ -1307,9 +1275,67 @@ pub(crate) mod avx2_only {
             unsafe { parse_resp_compat_native_body!(buf, headers, RESTORE_ON_ERR, |_hstart, _hs, _ver, _code, _r| {}) }
         });
         def_x86_resume_pair!(def_avx2_ctl_fn, 32, parse_request_resume_fresh_avx2_inner, parse_headers_resume_ctl_avx2_inner, |b, p, hs, he| parse_headers_avx2_ctl_fast::<Header>(b, p, hs, he));
+        def_avx2_ctl_fn!(inline unsafe fn parse_lazy_head_avx2_batch_one(
+            buf: &[u8], off: usize, head: &[u8], lf: __m256i, v14: __m256i, scan_base: &mut usize, scan_mask: &mut u64,
+        ) -> Result<(crate::lazy::LazyHead, usize), Error> {
+            let (bptr, blen, tot) = (buf.as_ptr(), buf.len(), head.len());
+            // SAFETY: Caller verified AVX2+BMI1+BMI2, `off + tot <= blen`, and `tot >= 36`.
+            unsafe {
+                let (ms, ps, ver, hs) = parse_lazy_req_line_x86!(head, bptr.add(off), tot);
+                let (abs_hs, abs_lim) = (off + hs, off + tot);
+                macro_rules! scan_m {
+                    ($base:expr, $mask:expr, $save:expr) => {{
+                        let mut m: u64 = $mask;
+                        while m != 0 {
+                            let at = $base + m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if at < abs_lim {
+                                avx2_blank_check!(bptr, abs_lim, at, |e, c| {
+                                    (*scan_base, *scan_mask) = if $save && c < $base + 64 { ($base, m & !((1u64 << (c - $base)) - 1)) } else { (0, 0) };
+                                    return Ok((crate::lazy::LazyHead { method: ms, path: ps, version: ver, headers_start: hs as u32, headers_end: (e - off) as u32 }, c - off));
+                                });
+                            }
+                        }
+                    }};
+                }
+                let mut bp = abs_hs;
+                if *scan_mask != 0 && abs_hs >= *scan_base && abs_hs < *scan_base + 64 {
+                    scan_m!(*scan_base, *scan_mask & !((1u64 << (abs_hs - *scan_base)) - 1), true);
+                    bp = *scan_base + 64;
+                }
+                while bp + 64 <= blen && bp < abs_lim {
+                    let (h0, h1) = (avx2_blank_hit32!(bptr, lf, v14, bp), avx2_blank_hit32!(bptr, lf, v14, bp + 32));
+                    let any = _mm256_or_si256(h0, h1);
+                    if _mm256_testz_si256(any, any) == 0 {
+                        scan_m!(bp, (_mm256_movemask_epi8(h0) as u32 as u64) | ((_mm256_movemask_epi8(h1) as u32 as u64) << 32), true);
+                    }
+                    bp += 64;
+                }
+                while bp < abs_lim {
+                    let (at0, skip) = if bp + 32 <= abs_lim { (bp, 0) } else { (abs_lim - 32, bp - (abs_lim - 32)) };
+                    let h = avx2_blank_hit32!(bptr, lf, v14, at0);
+                    if _mm256_testz_si256(h, h) == 0 {
+                        scan_m!(at0, ((_mm256_movemask_epi8(h) as u32) & !((1u32 << (skip & 31)) - 1)) as u64, false);
+                    }
+                    bp = at0 + 32;
+                }
+                *scan_mask = 0;
+                Err(Error::Incomplete)
+            }
+        });
+        def_avx2_ctl_fn!(never pub(crate) unsafe fn parse_lazy_heads_batch_avx2(buf: &[u8], out: &mut [crate::lazy::LazyHead], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
+            // SAFETY: Caller verified AVX2+BMI1+BMI2.
+            unsafe {
+                let (lf, v14, mut scan_base, mut scan_mask) = (_mm256_set1_epi8(10), _mm256_set1_epi8(14), 0usize, 0u64);
+                batch_parse_loop!(buf, out, offsets, |_sl, head, slot| {
+                    let off = head.as_ptr().offset_from(buf.as_ptr()) as usize;
+                    (if head.len() >= 36 { parse_lazy_head_avx2_batch_one(buf, off, head, lf, v14, &mut scan_base, &mut scan_mask) } else { parse_lazy_head_fallback_direct(head) }).map(|(h, n)| { *slot = h; n })
+                })
+            }
+        });
         def_x86_batch_tier_fns!(
-            parse_requests_batch_avx2, parse_responses_batch_avx2, parse_requests_secure_batch_avx2, parse_responses_secure_batch_avx2, parse_lazy_heads_batch_avx2,
-            parse_request_native_avx2_batch, parse_response_native_avx2_batch, parse_request_secure_native_avx2_batch, parse_response_secure_native_avx2_batch, parse_lazy_head_avx2_core,
+            no_lazy parse_requests_batch_avx2, parse_responses_batch_avx2, parse_requests_secure_batch_avx2, parse_responses_secure_batch_avx2,
+            parse_request_native_avx2_batch, parse_response_native_avx2_batch, parse_request_secure_native_avx2_batch, parse_response_secure_native_avx2_batch,
             def_avx2_ctl_fn
         );
         def_x86_compat_pair!(def_avx2_ctl_fn, parse_request_avx2_compat, parse_response_avx2_compat, parse_headers_avx2_compat);
@@ -1322,15 +1348,11 @@ pub(crate) mod avx2_only {
                 Ok((end, count, _)) => return Ok((end, count)),
                 Err((ls, w, _)) => (ls, w),
             }
-        } else {
-            (pos, 0)
-        };
+        } else { (pos, 0) };
         // SAFETY: `hstart.add(written)..hend` is a valid uniquely-borrowed slice of uninitialized `crate::Header<'b>` slots.
         let rem = unsafe { core::slice::from_raw_parts_mut(hstart.add(written).cast::<MaybeUninit<crate::Header<'b>>>(), hend.offset_from(hstart) as usize - written) };
         // SAFETY: `swar_parse_headers_into_const` initializes `sp[..more]` with in-bounds ASCII header names.
-        unsafe { parse_compat_in_place::<true, _>(buf, rem, |sp| swar_parse_headers_into_const(buf, cur_pos, sp).map(|(end, more, _, _, _, _)| (end, more))) }
-            .map(|(end, more)| (end, written + more))
-            .map_err(|e| (e, written))
+        unsafe { parse_compat_in_place::<true, _>(buf, rem, |sp| swar_parse_headers_into_const(buf, cur_pos, sp).map(|(end, more, _, _, _, _)| (end, more))) }.map(|(e, m)| (e, written + m)).map_err(|e| (e, written))
     });
 }
 #[cfg(target_arch = "x86_64")]
@@ -1358,10 +1380,8 @@ macro_rules! ctl_or_sse42_headers_body {
                         if !FUSED {
                             return (end, cnt, true, cnt, 0, false);
                         }
-                        let us_idx = if us_more == more { cnt } else { written + us_more };
-                        let ok = tail_ok && cnt <= 64;
-                        let sm = if ok { sec_mask | if written < 64 { tail_sec << written } else { 0 } } else { 0 };
-                        (end, cnt, tail_crlf, us_idx, sm, ok)
+                        let (us_idx, ok) = (if us_more == more { cnt } else { written + us_more }, tail_ok && cnt <= 64);
+                        (end, cnt, tail_crlf, us_idx, if ok { sec_mask | if written < 64 { tail_sec << written } else { 0 } } else { 0 }, ok)
                     });
                 }
                 Err(_) => {}
@@ -1370,9 +1390,7 @@ macro_rules! ctl_or_sse42_headers_body {
         sse42_parse_headers_into::<FUSED, IS_RESP>($b, $pos, uninit_headers_from_raw($hstart, $hend))
     }};
 }
-def_avx2_fn!(inline fn avx2_ctl_or_sse42_headers[const FUSED: bool, const IS_RESP: bool](
-    b: &[u8], pos: usize, hstart: *mut Header, hend: *mut Header,
-) -> Result<(usize, usize, bool, usize, u64, bool), Error> {
+def_avx2_fn!(inline fn avx2_ctl_or_sse42_headers[const FUSED: bool, const IS_RESP: bool](b: &[u8], pos: usize, hstart: *mut Header, hend: *mut Header) -> Result<(usize, usize, bool, usize, u64, bool), Error> {
     // SAFETY: AVX2+BMI1+BMI2 (implying SSE4.2) enabled on this function, `32 <= b.len() <= MAX_TOTAL`, and `hstart..hend` is valid for writes.
     unsafe {
         #[cfg(target_arch = "x86_64")]
@@ -1409,12 +1427,6 @@ define_tier_pair! {
     resp: (parse_response_avx2, parse_response_avx2_fused),
     headers: |b, t, p, hs, he, FUSED| {
         // SAFETY: AVX2+BMI1+BMI2 enabled on this function and `hs..he` is a valid mutable slice of `Header`.
-        unsafe {
-            if t < 32 {
-                swar_parse_headers_into_const(b, p, uninit_headers_from_raw(hs, he))
-            } else {
-                avx2_ctl_or_sse42_headers::<FUSED, IS_RESP>(b, p, hs, he)
-            }
-        }
+        unsafe { if t < 32 { swar_parse_headers_into_const(b, p, uninit_headers_from_raw(hs, he)) } else { avx2_ctl_or_sse42_headers::<FUSED, IS_RESP>(b, p, hs, he) } }
     }
 }

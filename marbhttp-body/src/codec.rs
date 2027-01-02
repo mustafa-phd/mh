@@ -682,1474 +682,1439 @@ pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 #[cfg(feature = "deflate")]
-#[repr(C, align(64))]
-struct DeflateTables {
-    len_base: [u16; 29],
-    dist_base: [u16; 30],
-    len_extra: [u8; 29],
-    dist_extra: [u8; 30],
-    cl_order: [u8; 19],
-}
-#[cfg(feature = "deflate")]
-static DEFLATE_TABLES: DeflateTables = DeflateTables {
-    len_base: [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258],
-    dist_base: [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577],
-    len_extra: [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0],
-    dist_extra: [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13],
-    cl_order: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15],
-};
-#[cfg(feature = "deflate")]
-#[derive(Clone, Debug)]
-struct ZlibDict {
-    id: u32,
-    bytes: alloc::vec::Vec<u8>,
-}
-#[cfg(feature = "deflate")]
-impl ZlibDict {
-    fn from_slice(dict: &[u8]) -> alloc::boxed::Box<Self> {
-        let id = adler32_update(1, dict);
-        let tail = &dict[dict.len().saturating_sub(32768)..];
-        alloc::boxed::Box::new(Self { id, bytes: tail.to_vec() })
+mod deflate_common {
+    use super::adler32_update;
+    #[repr(C, align(64))]
+    pub(super) struct DeflateTables {
+        pub(super) len_base: [u16; 29],
+        pub(super) dist_base: [u16; 30],
+        pub(super) len_extra: [u8; 29],
+        pub(super) dist_extra: [u8; 30],
+        pub(super) cl_order: [u8; 19],
     }
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-#[inline(always)]
-const fn bit_rev_u16(v: u16, bits: u8) -> u16 {
-    if bits == 0 {
-        0
-    } else {
-        v.reverse_bits() >> (16 - bits)
-    }
-}
-/// RFC 1952 gzip header metadata fields (`MTIME`, `XFL`, `OS`, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`).
-#[cfg(feature = "alloc")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GzipHeader {
-    /// Modification time in Unix seconds since 1970-01-01 00:00:00 UTC (`0` if unavailable).
-    pub mtime: u32,
-    /// Operating system identifier (`255` = unknown per RFC 1952 §2.3.1).
-    pub os: u8,
-    /// Optional `FEXTRA` payload bytes (maximum `u16::MAX` bytes per RFC 1952).
-    pub extra: Option<alloc::vec::Vec<u8>>,
-    /// Optional original filename (`FNAME`, excluding the terminating NUL byte; must not contain NUL).
-    pub filename: Option<alloc::vec::Vec<u8>>,
-    /// Optional file comment (`FCOMMENT`, excluding the terminating NUL byte; must not contain NUL).
-    pub comment: Option<alloc::vec::Vec<u8>>,
-    /// Extra compression flags (`XFL`: `0` = default, `2` = maximum compression, `4` = fastest).
-    pub xfl: u8,
-    /// Whether the RFC 1952 `FHCRC` 16-bit header CRC checksum is present / should be emitted.
-    pub fhcrc: bool,
-}
-#[cfg(feature = "alloc")]
-marbhttp_header_secure::impl_default!(GzipHeader => Self::new());
-#[cfg(feature = "alloc")]
-macro_rules! impl_gzip_header_setters {
-    (
-        $($prefix:ident.)? ;
-        mtime: $m_fn:ident, os: $o_fn:ident, extra: $e_fn:ident ($e_ty:ty, $e_map:expr),
-        filename: $f_fn:ident ($f_ty:ty, $f_map:expr), comment: $c_fn:ident ($c_ty:ty, $c_map:expr),
-        xfl: $x_fn:ident, fhcrc: $h_fn:ident
-    ) => {
-        /// Sets the `MTIME` Unix timestamp field.
-        pub const fn $m_fn(mut self, mtime: u32) -> Self {
-            self.$($prefix.)?mtime = mtime;
-            self
-        }
-        /// Sets the `OS` identifier byte.
-        pub const fn $o_fn(mut self, os: u8) -> Self {
-            self.$($prefix.)?os = os;
-            self
-        }
-        /// Sets the optional `FEXTRA` payload bytes.
-        pub fn $e_fn(mut self, extra: $e_ty) -> Self {
-            self.$($prefix.)?extra = Some(($e_map)(extra));
-            self
-        }
-        /// Sets the optional `FNAME` filename bytes (without trailing NUL).
-        pub fn $f_fn(mut self, filename: $f_ty) -> Self {
-            self.$($prefix.)?filename = Some(($f_map)(filename));
-            self
-        }
-        /// Sets the optional `FCOMMENT` comment bytes (without trailing NUL).
-        pub fn $c_fn(mut self, comment: $c_ty) -> Self {
-            self.$($prefix.)?comment = Some(($c_map)(comment));
-            self
-        }
-        /// Sets the `XFL` extra flags byte.
-        pub const fn $x_fn(mut self, xfl: u8) -> Self {
-            self.$($prefix.)?xfl = xfl;
-            self
-        }
-        /// Configures whether the 16-bit `FHCRC` header checksum is emitted.
-        pub const fn $h_fn(mut self, fhcrc: bool) -> Self {
-            self.$($prefix.)?fhcrc = fhcrc;
-            self
-        }
+    pub(super) static DEFLATE_TABLES: DeflateTables = DeflateTables {
+        len_base: [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258],
+        dist_base: [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577],
+        len_extra: [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0],
+        dist_extra: [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13],
+        cl_order: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15],
     };
+    #[derive(Clone, Debug)]
+    pub(super) struct ZlibDict {
+        pub(super) id: u32,
+        pub(super) bytes: alloc::vec::Vec<u8>,
+    }
+    impl ZlibDict {
+        pub(super) fn from_slice(dict: &[u8]) -> alloc::boxed::Box<Self> {
+            let id = adler32_update(1, dict);
+            let tail = &dict[dict.len().saturating_sub(32768)..];
+            alloc::boxed::Box::new(Self { id, bytes: tail.to_vec() })
+        }
+    }
 }
+#[cfg(feature = "deflate")]
+use deflate_common::{ZlibDict, DEFLATE_TABLES};
 #[cfg(feature = "alloc")]
-impl GzipHeader {
-    /// Creates a default RFC 1952 gzip header (`mtime = 0`, `os = 255`, `xfl = 0`, no optional fields).
-    pub const fn new() -> Self {
-        Self { mtime: 0, os: 255, extra: None, filename: None, comment: None, xfl: 0, fhcrc: false }
-    }
-    /// Creates a new [`GzipHeaderBuilder`] initialized with default RFC 1952 values.
-    pub const fn builder() -> GzipHeaderBuilder {
-        GzipHeaderBuilder::new()
-    }
-    impl_gzip_header_setters!(
-        ;
-        mtime: with_mtime, os: with_os, extra: with_extra (alloc::vec::Vec<u8>, |v| v),
-        filename: with_filename (alloc::vec::Vec<u8>, |v| v), comment: with_comment (alloc::vec::Vec<u8>, |v| v),
-        xfl: with_xfl, fhcrc: with_fhcrc
-    );
+mod gzip_header {
     #[cfg(feature = "deflate")]
-    fn encode_bytes(&self) -> Result<alloc::vec::Vec<u8>, CE> {
-        let (mut flg, mut cap) = (0u8, 10usize);
-        if let Some(ref extra) = self.extra {
-            bail_if!(extra.len() > usize::from(u16::MAX), CE::InvalidData);
-            flg |= 0x04;
-            cap = cap.saturating_add(2 + extra.len());
-        }
-        for (opt, bit) in [(&self.filename, 0x08u8), (&self.comment, 0x10)] {
-            if let Some(s) = opt {
-                bail_if!(s.contains(&0), CE::InvalidData);
-                flg |= bit;
-                cap = cap.saturating_add(s.len() + 1);
-            }
-        }
-        if self.fhcrc {
-            flg |= 0x02;
-            cap = cap.saturating_add(2);
-        }
-        let mut out = alloc::vec::Vec::with_capacity(cap);
-        let mt = self.mtime.to_le_bytes();
-        out.extend_from_slice(&[0x1F, 0x8B, 8, flg, mt[0], mt[1], mt[2], mt[3], self.xfl, self.os]);
-        if let Some(ref extra) = self.extra {
-            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
-            out.extend_from_slice(extra);
-        }
-        for s in [&self.filename, &self.comment].into_iter().flatten() {
-            out.extend_from_slice(s);
-            out.push(0);
-        }
-        if self.fhcrc {
-            let crc16 = (crc32_update(0, &out) & 0xFFFF) as u16;
-            out.extend_from_slice(&crc16.to_le_bytes());
-        }
-        Ok(out)
-    }
-}
-/// Builder for constructing RFC 1952 [`GzipHeader`] metadata.
-///
-/// ```rust
-/// # #[cfg(feature = "deflate")]
-/// # {
-/// use marbhttp_body::codec::{CompressionLevel, GzipDecoder, GzipEncoder, GzipHeaderBuilder, StreamCodec};
-///
-/// let hdr = GzipHeaderBuilder::new().mtime(1_700_000_000).filename(b"report.txt").fhcrc(true).build();
-/// let mut enc = GzipEncoder::try_with_header(CompressionLevel::Fast, &hdr).unwrap();
-/// let mut wire = [0u8; 128];
-/// let e = enc.process(b"hello gzip", &mut wire, true).unwrap();
-///
-/// let mut dec = GzipDecoder::new();
-/// let mut out = [0u8; 64];
-/// let d = dec.process(&wire[..e.produced], &mut out, true).unwrap();
-/// assert_eq!(&out[..d.produced], b"hello gzip");
-/// assert_eq!(dec.header().and_then(|h| h.filename.as_deref()), Some(b"report.txt".as_slice()));
-/// # }
-/// ```
-#[cfg(feature = "alloc")]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GzipHeaderBuilder {
-    header: GzipHeader,
-}
-#[cfg(feature = "alloc")]
-impl GzipHeaderBuilder {
-    /// Creates a new builder with default RFC 1952 values.
-    pub const fn new() -> Self {
-        Self { header: GzipHeader::new() }
-    }
-    impl_gzip_header_setters!(
-        header. ;
-        mtime: mtime, os: os, extra: extra (impl Into<alloc::vec::Vec<u8>>, Into::into),
-        filename: filename (impl Into<alloc::vec::Vec<u8>>, Into::into), comment: comment (impl Into<alloc::vec::Vec<u8>>, Into::into),
-        xfl: xfl, fhcrc: fhcrc
-    );
-    /// Finalizes and returns the constructed [`GzipHeader`].
-    pub fn build(self) -> GzipHeader {
-        self.header
-    }
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-const fn le_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-#[cfg(feature = "zstd")]
-#[inline(always)]
-const fn le_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7]])
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-#[inline(always)]
-fn hash4(buf: &[u8], pos: usize, shift: u32) -> usize {
-    (le_u32(buf, pos).wrapping_mul(0x9E37_79B1) >> shift) as usize
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-#[inline(always)]
-fn match_len_slices(a: &[u8], a_off: usize, b: &[u8], b_off: usize, initial: usize, max_len: usize) -> usize {
-    let (mut mlen, sa, sb) = (initial, &a[a_off..a_off + max_len], &b[b_off..b_off + max_len]);
-    if let (Some(ca), Some(cb)) = (sa[mlen..].first_chunk::<8>(), sb[mlen..].first_chunk::<8>()) {
-        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
-        if diff != 0 {
-            return mlen + (diff.trailing_zeros() >> 3) as usize;
-        }
-        mlen += 8;
-        for (ca32, cb32) in sa[mlen..].as_chunks::<32>().0.iter().zip(sb[mlen..].as_chunks::<32>().0) {
-            let d0 = u64::from_le_bytes([ca32[0], ca32[1], ca32[2], ca32[3], ca32[4], ca32[5], ca32[6], ca32[7]]) ^ u64::from_le_bytes([cb32[0], cb32[1], cb32[2], cb32[3], cb32[4], cb32[5], cb32[6], cb32[7]]);
-            let d1 =
-                u64::from_le_bytes([ca32[8], ca32[9], ca32[10], ca32[11], ca32[12], ca32[13], ca32[14], ca32[15]]) ^ u64::from_le_bytes([cb32[8], cb32[9], cb32[10], cb32[11], cb32[12], cb32[13], cb32[14], cb32[15]]);
-            let d2 =
-                u64::from_le_bytes([ca32[16], ca32[17], ca32[18], ca32[19], ca32[20], ca32[21], ca32[22], ca32[23]]) ^ u64::from_le_bytes([cb32[16], cb32[17], cb32[18], cb32[19], cb32[20], cb32[21], cb32[22], cb32[23]]);
-            let d3 =
-                u64::from_le_bytes([ca32[24], ca32[25], ca32[26], ca32[27], ca32[28], ca32[29], ca32[30], ca32[31]]) ^ u64::from_le_bytes([cb32[24], cb32[25], cb32[26], cb32[27], cb32[28], cb32[29], cb32[30], cb32[31]]);
-            if (d0 | d1 | d2 | d3) != 0 {
-                break;
-            }
-            mlen += 32;
-        }
-        for (ca8, cb8) in sa[mlen..].as_chunks::<8>().0.iter().zip(sb[mlen..].as_chunks::<8>().0) {
-            let diff8 = u64::from_le_bytes(*ca8) ^ u64::from_le_bytes(*cb8);
-            if diff8 != 0 {
-                return mlen + (diff8.trailing_zeros() >> 3) as usize;
-            }
-            mlen += 8;
-        }
-    }
-    while mlen < max_len && sa[mlen] == sb[mlen] {
-        mlen += 1;
-    }
-    mlen
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-#[inline(always)]
-fn match_len_u64(buf: &[u8], a: usize, b: usize, initial: usize, max_len: usize) -> usize {
-    match_len_slices(buf, a, buf, b, initial, max_len)
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-const ONESHOT_LZ77_MAX_U16_LEN: usize = (u16::MAX as usize) - 1;
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-struct OneshotLz77State {
-    pos: usize,
-    anchor: usize,
-    r0: usize,
-    matched_bytes: usize,
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-fn oneshot_lz77_scan_window<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool, const ZERO_BASE: bool>(
-    input: &[u8], base: usize, scan_end: usize, gen_base: u16, st: &mut OneshotLz77State, htab: &mut [u16; 1024], on_match: &mut impl FnMut(usize, usize, usize, usize) -> usize,
-) {
-    let end = input.len();
-    let (mut pos, mut anchor, mut r0, mut matched_bytes, mut misses) = (st.pos, st.anchor, st.r0, st.matched_bytes, 0usize);
-    if ZERO_BASE && r0 == 0 {
-        while pos + 4 <= end {
-            let v = le_u32(input, pos);
-            let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
-            let prev_slot = htab[h];
-            htab[h] = gen_base + pos as u16;
-            let cp = usize::from(prev_slot.wrapping_sub(gen_base));
-            if cp < pos && le_u32(input, cp) == v {
-                let ml = match_len_u64(input, cp, pos, 4, end - pos);
-                (misses, matched_bytes, r0) = (0, matched_bytes + ml, on_match(anchor, pos, ml, pos - cp));
-                if pos + ml + 4 <= end {
-                    htab[(le_u32(input, pos + 1).wrapping_mul(0x1e35_a7bd) >> 22) as usize] = gen_base + pos as u16 + 1;
-                }
-                pos += ml;
-                anchor = pos;
-                break;
-            }
-            misses += 1;
-            pos = pos + 1 + (misses >> 5).min(MAX_MISS_SHIFT);
-        }
-    }
-    while (ZERO_BASE || pos < scan_end) && pos + 4 <= end {
-        let v = le_u32(input, pos);
-        let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
-        let prev_slot = htab[h];
-        let rel = if ZERO_BASE { pos as u16 } else { (pos - base) as u16 };
-        htab[h] = gen_base + rel;
-        let mut best = (0usize, 0usize);
-        if CHECK_REP0 && r0 > 0 && pos >= r0 {
-            let rp = pos - r0;
-            if ((le_u32(input, rp) ^ v) & 0x00FF_FFFF) == 0 {
-                best = (match_len_u64(input, rp, pos, 3, end - pos), r0);
-            }
-        }
-        if best.0 < 32 {
-            let cp = if ZERO_BASE { usize::from(prev_slot.wrapping_sub(gen_base)) } else { base.wrapping_add(usize::from(prev_slot.wrapping_sub(gen_base))) };
-            if cp < pos && le_u32(input, cp) == v {
-                let ml = match_len_u64(input, cp, pos, 4, end - pos);
-                if ml > best.0 {
-                    best = (ml, pos - cp);
-                }
-            }
-        }
-        let (best_len, best_dist) = best;
-        if best_len >= 4 || (CHECK_REP0 && best_len >= 3 && best_dist == r0) {
-            (misses, matched_bytes, r0) = (0, matched_bytes + best_len, on_match(anchor, pos, best_len, best_dist));
-            if pos + best_len + 4 <= end {
-                htab[(le_u32(input, pos + 1).wrapping_mul(0x1e35_a7bd) >> 22) as usize] = gen_base + rel + 1;
-            }
-            pos += best_len;
-            anchor = pos;
-        } else {
-            misses += 1;
-            pos = pos + 1 + (misses >> 5).min(MAX_MISS_SHIFT);
-        }
-    }
-    (st.pos, st.anchor, st.r0, st.matched_bytes) = (pos, anchor, r0, matched_bytes);
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-#[cold]
-#[inline(never)]
-fn oneshot_lz77_scan_chunked<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(
-    input: &[u8], initial_rep0: usize, htab: &mut [u16; 1024], mut on_match: impl FnMut(usize, usize, usize, usize) -> usize,
-) -> (usize, usize) {
-    let (mut st, end) = (OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 }, input.len());
-    while st.pos + 4 <= end {
-        let base = st.pos;
-        htab.fill(0);
-        oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0, false>(input, base, base.saturating_add(ONESHOT_LZ77_MAX_U16_LEN).min(end), 1, &mut st, htab, &mut on_match);
-    }
-    (st.anchor, st.matched_bytes)
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-#[inline(always)]
-pub(crate) fn oneshot_lz77_scan<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
-    let mut htab = [0u16; 1024];
-    if input.len() > ONESHOT_LZ77_MAX_U16_LEN {
-        return oneshot_lz77_scan_chunked::<MAX_MISS_SHIFT, CHECK_REP0>(input, initial_rep0, &mut htab, on_match);
-    }
-    let mut st = OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 };
-    oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0, true>(input, 0, input.len(), 1, &mut st, &mut htab, &mut on_match);
-    (st.anchor, st.matched_bytes)
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-#[derive(Clone, Debug)]
-pub(crate) struct OneshotHtab {
-    slots: [u16; 1024],
-    base: u16,
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-impl OneshotHtab {
-    pub(crate) const fn new() -> Self {
-        Self { slots: [0u16; 1024], base: 1 }
-    }
-    #[inline(always)]
-    pub(crate) fn alloc_gen(&mut self, len: usize) -> u16 {
-        let advance = (len as u16).saturating_add(1);
-        match self.base.checked_add(advance) {
-            Some(next) if next < u16::MAX => core::mem::replace(&mut self.base, next),
-            _ => {
-                self.slots.fill(0);
-                self.base = 1u16.saturating_add(advance);
-                1
-            }
-        }
-    }
-    #[cfg(feature = "brotli")]
-    #[inline(always)]
-    pub(crate) fn probe_insert(&mut self, input: &[u8], pos: usize, gen_base: u16) -> Option<usize> {
-        let h = (le_u32(input, pos).wrapping_mul(0x1E35_A7BD) >> 22) as usize;
-        let prev = self.slots[h];
-        self.slots[h] = gen_base.wrapping_add(pos as u16);
-        (prev >= gen_base).then(|| usize::from(prev - gen_base))
-    }
-    #[inline(always)]
-    pub(crate) fn scan<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(&mut self, input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
-        let end = input.len();
-        if end < 4 {
-            return (0, 0);
-        }
-        if end > ONESHOT_LZ77_MAX_U16_LEN {
-            let res = oneshot_lz77_scan::<MAX_MISS_SHIFT, CHECK_REP0>(input, initial_rep0, on_match);
-            self.base = u16::MAX;
-            return res;
-        }
-        let gen_base = self.alloc_gen(end);
-        let mut st = OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 };
-        oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0, true>(input, 0, end, gen_base, &mut st, &mut self.slots, &mut on_match);
-        (st.anchor, st.matched_bytes)
-    }
-}
-#[cfg(any(feature = "deflate", feature = "zstd"))]
-#[inline(always)]
-fn fill_fixed(buf: &mut [u8], buf_len: &mut u8, target: usize, input: &[u8], in_pos: &mut usize) -> bool {
-    let len = *buf_len as usize;
-    if len >= target {
-        return true;
-    }
-    let take = (target - len).min(input.len() - *in_pos);
-    buf[len..len + take].copy_from_slice(&input[*in_pos..*in_pos + take]);
-    (*buf_len, *in_pos) = ((len + take) as u8, *in_pos + take);
-    (*buf_len as usize) >= target
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-fn drain_vec_out(out_buf: &mut alloc::vec::Vec<u8>, out_pos: &mut usize, output: &mut [u8], dst_pos: &mut usize) {
-    let avail = out_buf.len() - *out_pos;
-    if avail == 0 || *dst_pos >= output.len() {
-        return;
-    }
-    let take = avail.min(output.len() - *dst_pos);
-    output[*dst_pos..*dst_pos + take].copy_from_slice(&out_buf[*out_pos..*out_pos + take]);
-    *dst_pos += take;
-    *out_pos += take;
-    if *out_pos == out_buf.len() {
-        out_buf.clear();
-        *out_pos = 0;
-    }
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-#[inline(always)]
-fn ensure_boxed<T>(slot: &mut Option<alloc::boxed::Box<T>>, init: impl FnOnce() -> T) -> &mut T {
-    marbhttp_header_secure::binary_http::get_or_alloc_boxed(slot, init)
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-trait PrevDelta: Copy + Default {
-    fn from_u32(v: u32) -> Self;
-    fn to_u32(self) -> u32;
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-impl PrevDelta for u16 {
-    #[inline(always)]
-    fn from_u32(v: u32) -> Self {
-        v as u16
-    }
-    #[inline(always)]
-    fn to_u32(self) -> u32 {
-        u32::from(self)
-    }
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-impl PrevDelta for u32 {
-    #[inline(always)]
-    fn from_u32(v: u32) -> Self {
-        v
-    }
-    #[inline(always)]
-    fn to_u32(self) -> u32 {
-        self
-    }
-}
-#[cfg(feature = "deflate")]
-#[derive(Clone, Copy)]
-struct Lz77ProbeParams {
-    hash_shift: u32,
-    hash_mask: usize,
-    prev_mask: usize,
-    max_chain: usize,
-    nice_match: usize,
-    max_insert: usize,
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-#[derive(Clone, Debug)]
-struct HashChain<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev = u32> {
-    head: alloc::vec::Vec<u32>,
-    prev: alloc::vec::Vec<Prev>,
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev> Default for HashChain<HASH_BITS, PREV_SIZE, MAX_DIST, MAX_MATCH, Prev> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev> HashChain<HASH_BITS, PREV_SIZE, MAX_DIST, MAX_MATCH, Prev> {
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    const HASH_SIZE: usize = 1 << HASH_BITS;
-    const NO_POS: u32 = 0;
-    const fn new() -> Self {
-        Self { head: alloc::vec::Vec::new(), prev: alloc::vec::Vec::new() }
-    }
+    use super::{crc32_update, CE};
     #[cfg(feature = "deflate")]
-    fn is_empty(&self) -> bool {
-        self.head.is_empty()
+    use marbhttp_header_secure::bail_if;
+    /// RFC 1952 gzip header metadata fields (`MTIME`, `XFL`, `OS`, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct GzipHeader {
+        /// Modification time in Unix seconds since 1970-01-01 00:00:00 UTC (`0` if unavailable).
+        pub mtime: u32,
+        /// Operating system identifier (`255` = unknown per RFC 1952 §2.3.1).
+        pub os: u8,
+        /// Optional `FEXTRA` payload bytes (maximum `u16::MAX` bytes per RFC 1952).
+        pub extra: Option<alloc::vec::Vec<u8>>,
+        /// Optional original filename (`FNAME`, excluding the terminating NUL byte; must not contain NUL).
+        pub filename: Option<alloc::vec::Vec<u8>>,
+        /// Optional file comment (`FCOMMENT`, excluding the terminating NUL byte; must not contain NUL).
+        pub comment: Option<alloc::vec::Vec<u8>>,
+        /// Extra compression flags (`XFL`: `0` = default, `2` = maximum compression, `4` = fastest).
+        pub xfl: u8,
+        /// Whether the RFC 1952 `FHCRC` 16-bit header CRC checksum is present / should be emitted.
+        pub fhcrc: bool,
     }
-    fn reset(&mut self) {
-        if !self.head.is_empty() {
-            self.head.fill(Self::NO_POS);
-        }
-    }
-    #[inline(always)]
-    fn advance_base(&mut self, win_base: &mut u32, delta: u32, headroom: u32) {
-        match win_base.checked_add(delta) {
-            Some(nb) if nb < u32::MAX - headroom => *win_base = nb,
-            _ => {
-                *win_base = 1;
-                self.reset();
+    marbhttp_header_secure::impl_default!(GzipHeader => Self::new());
+    macro_rules! impl_gzip_header_setters {
+        (
+            $($prefix:ident.)? ;
+            mtime: $m_fn:ident, os: $o_fn:ident, extra: $e_fn:ident ($e_ty:ty, $e_map:expr),
+            filename: $f_fn:ident ($f_ty:ty, $f_map:expr), comment: $c_fn:ident ($c_ty:ty, $c_map:expr),
+            xfl: $x_fn:ident, fhcrc: $h_fn:ident
+        ) => {
+            /// Sets the `MTIME` Unix timestamp field.
+            pub const fn $m_fn(mut self, mtime: u32) -> Self {
+                self.$($prefix.)?mtime = mtime;
+                self
             }
-        }
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    #[inline(always)]
-    fn reset_advance(&mut self, win_base: &mut u32, used_len: usize) {
-        if self.head.is_empty() {
-            *win_base = 1;
-            return;
-        }
-        self.advance_base(win_base, (used_len as u32).max(1), PREV_SIZE as u32 * 4);
-    }
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-#[derive(Clone, Copy)]
-pub(crate) struct ProbeLimits {
-    pub(crate) max_chain: usize,
-    pub(crate) max_dist: usize,
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev: PrevDelta> HashChain<HASH_BITS, PREV_SIZE, MAX_DIST, MAX_MATCH, Prev> {
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    const HASH_SHIFT: u32 = 32 - (HASH_BITS as u32);
-    fn ensure_sized(&mut self, hash_size: usize, prev_len: usize) {
-        if self.head.len() < hash_size {
-            self.head.resize(hash_size, Self::NO_POS);
-        }
-        if prev_len > 0 && self.prev.len() < prev_len {
-            self.prev.resize(prev_len, Prev::default());
-        }
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    #[inline(always)]
-    fn step_prev(&self, c: usize, cand: u32, probes: &mut usize, max_chain: usize, use_prev: bool) -> Option<u32> {
-        *probes += 1;
-        if !use_prev || *probes >= max_chain {
-            return None;
-        }
-        let d = self.prev[c & (self.prev.len() - 1)].to_u32();
-        (d != 0).then(|| cand.saturating_sub(d))
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    fn probe_dict(&self, dict: &[u8], win: &[u8], pos: usize, dict_dist_base: usize, mut best: (usize, usize), limits: ProbeLimits) -> (usize, usize) {
-        let (max_chain, max_dist) = (limits.max_chain, limits.max_dist);
-        if self.head.is_empty() || dict.len() < 4 || pos + 4 > win.len() {
-            return best;
-        }
-        let mut cand = self.head[hash4(win, pos, Self::HASH_SHIFT)];
-        let (use_prev, max_m, target, mut probes) = (max_chain > 1 && !self.prev.is_empty(), (win.len() - pos).min(MAX_MATCH), le_u32(win, pos), 0usize);
-        while cand >= 1 && probes < max_chain {
-            let c = (cand - 1) as usize;
-            let dist = dict_dist_base.wrapping_sub(c);
-            if c + 4 > dict.len() || dist > max_dist {
-                break;
+            /// Sets the `OS` identifier byte.
+            pub const fn $o_fn(mut self, os: u8) -> Self {
+                self.$($prefix.)?os = os;
+                self
             }
-            if le_u32(dict, c) == target {
-                let dlim = (dict.len() - c).min(max_m);
-                let mlen = match_len_slices(dict, c, win, pos, 4, dlim);
-                if mlen > best.0 {
-                    best = (mlen, dist);
-                    if best.0 >= 64 {
-                        break;
-                    }
-                }
+            /// Sets the optional `FEXTRA` payload bytes.
+            pub fn $e_fn(mut self, extra: $e_ty) -> Self {
+                self.$($prefix.)?extra = Some(($e_map)(extra));
+                self
             }
-            let Some(next) = self.step_prev(c, cand, &mut probes, max_chain, use_prev) else { break };
-            cand = next;
-        }
-        best
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    fn ensure_tables_for(&mut self, use_prev: bool, max_dist: usize) {
-        let prev_len = if use_prev { max_dist.next_power_of_two().clamp(1024, 1 << 20) } else { 0 };
-        self.ensure_sized(Self::HASH_SIZE, prev_len);
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    #[inline(always)]
-    fn insert(&mut self, win: &[u8], pos: usize, win_base: u32, use_prev: bool, max_dist: usize) -> u32 {
-        let gpos = win_base + (pos as u32);
-        let h = hash4(win, pos, Self::HASH_SHIFT);
-        let cand = self.head[h];
-        self.head[h] = gpos;
-        if use_prev {
-            let mask = self.prev.len() - 1;
-            self.prev[pos & mask] = Prev::from_u32(if cand >= win_base && cand < gpos && (gpos - cand) <= max_dist as u32 { gpos - cand } else { 0 });
-        }
-        cand
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    #[inline(always)]
-    fn probe(&self, win: &[u8], pos: usize, win_base: u32, mut cand: u32, mut best: (usize, usize), limits: ProbeLimits) -> (usize, usize) {
-        let (max_chain, max_dist) = (limits.max_chain, limits.max_dist);
-        let gpos = win_base + (pos as u32);
-        let (use_prev, min_cand, max_m, mut probes) = (max_chain > 1, gpos.saturating_sub(max_dist as u32).max(win_base), (win.len() - pos).min(MAX_MATCH), 0usize);
-        while cand >= min_cand && cand < gpos && probes < max_chain {
-            let c = (cand - win_base) as usize;
-            if le_u32(win, c) == le_u32(win, pos) {
-                let mlen = match_len_u64(win, c, pos, 4, max_m);
-                if mlen > best.0 {
-                    best = (mlen, pos - c);
-                    if best.0 >= 64 {
-                        break;
-                    }
-                }
+            /// Sets the optional `FNAME` filename bytes (without trailing NUL).
+            pub fn $f_fn(mut self, filename: $f_ty) -> Self {
+                self.$($prefix.)?filename = Some(($f_map)(filename));
+                self
             }
-            let Some(next) = self.step_prev(c, cand, &mut probes, max_chain, use_prev) else { break };
-            cand = next;
-        }
-        best
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    #[inline(always)]
-    fn probe_with_dict(&self, win: &[u8], (pos, win_base, cand): (usize, u32, u32), mut best: (usize, usize), dict: Option<(&Self, &[u8], usize)>, require_gain3: bool, limits: ProbeLimits) -> (usize, usize) {
-        if best.0 < 32 {
-            let hc_best = self.probe(win, pos, win_base, cand, best, limits);
-            if !require_gain3 || best.0 == 0 || hc_best.0 >= best.0 + 3 {
-                best = hc_best;
+            /// Sets the optional `FCOMMENT` comment bytes (without trailing NUL).
+            pub fn $c_fn(mut self, comment: $c_ty) -> Self {
+                self.$($prefix.)?comment = Some(($c_map)(comment));
+                self
             }
-            if best.0 < 32
-                && let Some((dhc, dprefix, dict_slid)) = dict
-                && pos + dict_slid < limits.max_dist
-            {
-                best = dhc.probe_dict(dprefix, win, pos, dprefix.len() + pos + dict_slid, best, limits);
+            /// Sets the `XFL` extra flags byte.
+            pub const fn $x_fn(mut self, xfl: u8) -> Self {
+                self.$($prefix.)?xfl = xfl;
+                self
             }
-        }
-        best
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    #[inline(always)]
-    fn try_lazy_match(&mut self, win: &[u8], span: (usize, usize, u32), use_prev: bool, max_chain: usize, lens: (usize, usize), max_dist: usize) -> Option<(usize, usize)> {
-        let ((pos, end, win_base), (best_len, probe_floor)) = (span, lens);
-        if best_len < 32 && pos + 5 <= end {
-            let next_cand = self.insert(win, pos + 1, win_base, use_prev, max_dist);
-            let next_best = self.probe(win, pos + 1, win_base, next_cand, (probe_floor, 0), ProbeLimits { max_chain: max_chain >> 1, max_dist });
-            if next_best.0 >= best_len + 2 {
-                return Some(next_best);
-            }
-        }
-        None
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    #[inline(always)]
-    fn insert_intermediate(&mut self, win: &[u8], pos: usize, best_len: usize, win_base: u32, use_prev: bool, max_dist: usize) {
-        let insert_end = (pos + best_len).min(win.len().saturating_sub(3)).min(pos + 4);
-        for ip in (pos + 1)..insert_end {
-            let _ = self.insert(win, ip, win_base, use_prev, max_dist);
-        }
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    fn slide_window_tracked(&mut self, window: &mut alloc::vec::Vec<u8>, block_start: &mut usize, win_base: &mut u32, dict_slid: &mut usize, max_dist: usize) {
-        let prev_len = window.len();
-        self.slide_window(window, block_start, win_base, max_dist);
-        *dict_slid = dict_slid.saturating_add(prev_len - window.len());
-    }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    fn slide_window(&mut self, window: &mut alloc::vec::Vec<u8>, block_start: &mut usize, win_base: &mut u32, max_dist: usize) {
-        let len = window.len();
-        if len > max_dist {
-            let drop_len = len - max_dist;
-            window.copy_within(drop_len..len, 0);
-            window.truncate(max_dist);
-            *block_start = window.len();
-            self.advance_base(win_base, drop_len as u32, (max_dist as u32).saturating_mul(2));
-        } else {
-            *block_start = len;
-        }
-    }
-    #[cfg(feature = "deflate")]
-    #[inline(always)]
-    fn slices_mut(&mut self, head_len: usize, prev_len: usize) -> (&mut [u32], &mut [Prev]) {
-        (&mut self.head[..head_len], &mut self.prev[..prev_len])
-    }
-    #[cfg(feature = "deflate")]
-    #[inline(always)]
-    fn hash_at<const HASH4: bool>(buf: &[u8], idx: usize, shift: u32, mask: usize) -> usize {
-        if HASH4 {
-            hash4(buf, idx, shift) & mask
-        } else {
-            let v = if idx + 4 <= buf.len() { le_u32(buf, idx) & 0x00FF_FFFF } else { u32::from(buf[idx]) | (u32::from(buf[idx + 1]) << 8) | (u32::from(buf[idx + 2]) << 16) };
-            (v.wrapping_mul(0x1E35_A7BD) >> shift) as usize & mask
-        }
-    }
-    #[cfg(feature = "deflate")]
-    #[inline(always)]
-    fn insert_at_slices<const HASH4: bool, const DIRECT: bool>(head: &mut [u32], prev: &mut [Prev], buf: &[u8], pos: usize, win_base: u32, p: Lz77ProbeParams) -> u32 {
-        let h = Self::hash_at::<HASH4>(buf, pos, p.hash_shift, p.hash_mask);
-        let gpos = win_base + (pos as u32);
-        let cand = head[h];
-        if !DIRECT {
-            let min_cand = gpos.saturating_sub(MAX_DIST as u32).max(win_base);
-            let delta = if cand >= min_cand && cand < gpos { gpos - cand } else { 0 };
-            prev[(gpos as usize) & p.prev_mask] = Prev::from_u32(delta);
-        }
-        head[h] = gpos;
-        cand
-    }
-    #[cfg(feature = "deflate")]
-    #[inline(always)]
-    fn find_best_match_slices<const HASH4: bool, const DIRECT: bool>(head: &mut [u32], prev: &mut [Prev], buf: &[u8], pos: usize, avail: usize, win_base: u32, p: Lz77ProbeParams) -> (usize, usize) {
-        let min_need = if HASH4 { 4 } else { 3 };
-        if avail < min_need {
-            return (0, 0);
-        }
-        let gpos = win_base + (pos as u32);
-        let min_cand = gpos.saturating_sub(MAX_DIST as u32).max(win_base);
-        let mut cand = Self::insert_at_slices::<HASH4, DIRECT>(head, prev, buf, pos, win_base, p);
-        if cand < min_cand || cand >= gpos {
-            return (0, 0);
-        }
-        let max_len = avail.min(MAX_MATCH);
-        let cur_s = &buf[pos..pos + max_len];
-        let mut steps = p.max_chain;
-        let cur_u32 = if max_len >= 4 { le_u32(cur_s, 0) } else { 0 };
-        let cur_u24 = cur_u32 & 0x00FF_FFFF;
-        let (b0, b1, b2) = (cur_s[0], cur_s[1], cur_s[2]);
-        let (mut best_len, mut best_dist) = (0usize, 0usize);
-        while steps > 0 && cand >= min_cand && cand < gpos {
-            let cpos = (cand - win_base) as usize;
-            let cand_s = &buf[cpos..cpos + max_len];
-            let prefix_ok = if HASH4 {
-                (best_len < 4 || cand_s[best_len] == cur_s[best_len]) && le_u32(cand_s, 0) == cur_u32
-            } else if max_len >= 4 {
-                (best_len < 3 || cand_s[best_len] == cur_s[best_len]) && (le_u32(cand_s, 0) & 0x00FF_FFFF) == cur_u24
-            } else {
-                (best_len < 3 || cand_s[best_len] == cur_s[best_len]) && cand_s[0] == b0 && cand_s[1] == b1 && cand_s[2] == b2
-            };
-            if prefix_ok {
-                let mlen = match_len_u64(buf, cpos, pos, min_need, max_len);
-                if mlen > best_len {
-                    (best_len, best_dist) = (mlen, pos - cpos);
-                    if best_len >= p.nice_match || best_len == max_len {
-                        break;
-                    }
-                }
-            }
-            if DIRECT {
-                break;
-            }
-            steps -= 1;
-            if steps == 0 {
-                break;
-            }
-            let delta = prev[(cand as usize) & p.prev_mask].to_u32();
-            if delta == 0 || cand < delta {
-                break;
-            }
-            cand -= delta;
-        }
-        (best_len, best_dist)
-    }
-    #[cfg(feature = "deflate")]
-    #[inline(always)]
-    fn insert_range_slices<const HASH4: bool, const DIRECT: bool>(head: &mut [u32], prev: &mut [Prev], buf: &[u8], (pos, best_len, start_off): (usize, usize, usize), end: usize, win_base: u32, p: Lz77ProbeParams) {
-        let tail_guard = if HASH4 { 3 } else { 2 };
-        let cap = (pos + 1 + p.max_insert).min((pos + best_len).min(end.saturating_sub(tail_guard)));
-        for cur in (pos + start_off)..cap {
-            let _ = Self::insert_at_slices::<HASH4, DIRECT>(head, prev, buf, cur, win_base, p);
-        }
-    }
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-trait BitOut {
-    fn push_byte(&mut self, b: u8);
-    fn push_slice(&mut self, s: &[u8]);
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
-    fn reserve_extra(&mut self, extra: usize);
-    #[cfg(feature = "brotli")]
-    fn cur_len(&self) -> usize {
-        0
-    }
-    #[cfg(feature = "brotli")]
-    fn truncate_to(&mut self, _len: usize) {}
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-impl BitOut for alloc::vec::Vec<u8> {
-    #[inline(always)]
-    fn push_byte(&mut self, b: u8) {
-        self.push(b);
-    }
-    #[inline(always)]
-    fn push_slice(&mut self, s: &[u8]) {
-        self.extend_from_slice(s);
-    }
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
-    #[inline(always)]
-    fn reserve_extra(&mut self, extra: usize) {
-        self.reserve(extra);
-    }
-    #[cfg(feature = "brotli")]
-    #[inline(always)]
-    fn cur_len(&self) -> usize {
-        self.len()
-    }
-    #[cfg(feature = "brotli")]
-    #[inline(always)]
-    fn truncate_to(&mut self, len: usize) {
-        self.truncate(len);
-    }
-}
-#[cfg(feature = "deflate")]
-struct SliceOrVecOut<'a> {
-    dst: &'a mut [u8],
-    pos: usize,
-    overflow: &'a mut alloc::vec::Vec<u8>,
-}
-#[cfg(feature = "deflate")]
-impl<'a> SliceOrVecOut<'a> {
-    fn new(dst: &'a mut [u8], overflow: &'a mut alloc::vec::Vec<u8>) -> Self {
-        Self { dst, pos: 0, overflow }
-    }
-    #[cold]
-    #[inline(never)]
-    fn push_byte_overflow(&mut self, b: u8) {
-        self.overflow.push(b);
-    }
-    #[cold]
-    #[inline(never)]
-    fn push_slice_overflow(&mut self, s: &[u8]) {
-        if self.overflow.is_empty() {
-            let avail = self.dst.len() - self.pos;
-            if avail > 0 {
-                self.dst[self.pos..self.pos + avail].copy_from_slice(&s[..avail]);
-                self.pos += avail;
-                self.overflow.extend_from_slice(&s[avail..]);
-                return;
-            }
-        }
-        self.overflow.extend_from_slice(s);
-    }
-    #[cold]
-    #[inline(never)]
-    fn reserve_extra_overflow(&mut self, extra: usize) {
-        self.overflow.reserve(extra.saturating_sub(self.dst.len() - self.pos));
-    }
-}
-#[cfg(feature = "deflate")]
-impl BitOut for SliceOrVecOut<'_> {
-    #[inline(always)]
-    fn push_byte(&mut self, b: u8) {
-        if self.overflow.is_empty() && self.pos < self.dst.len() {
-            self.dst[self.pos] = b;
-            self.pos += 1;
-        } else {
-            self.push_byte_overflow(b);
-        }
-    }
-    #[inline(always)]
-    fn push_slice(&mut self, s: &[u8]) {
-        if self.overflow.is_empty() && s.len() <= self.dst.len() - self.pos {
-            self.dst[self.pos..self.pos + s.len()].copy_from_slice(s);
-            self.pos += s.len();
-        } else {
-            self.push_slice_overflow(s);
-        }
-    }
-    #[inline(always)]
-    fn reserve_extra(&mut self, extra: usize) {
-        if !self.overflow.is_empty() || extra > self.dst.len() - self.pos {
-            self.reserve_extra_overflow(extra);
-        }
-    }
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-struct SliceOut<'a, const CHECKED: bool = false> {
-    dst: &'a mut [u8],
-    pos: usize,
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-impl<'a, const CHECKED: bool> SliceOut<'a, CHECKED> {
-    fn new(dst: &'a mut [u8]) -> Self {
-        Self { dst, pos: 0 }
-    }
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-impl<const CHECKED: bool> BitOut for SliceOut<'_, CHECKED> {
-    #[inline(always)]
-    fn push_byte(&mut self, b: u8) {
-        if CHECKED {
-            if let Some(slot) = self.dst.get_mut(self.pos) {
-                *slot = b;
-                self.pos += 1;
-            } else {
-                self.pos = usize::MAX;
-            }
-        } else {
-            self.dst[self.pos] = b;
-            self.pos += 1;
-        }
-    }
-    #[inline(always)]
-    fn push_slice(&mut self, s: &[u8]) {
-        if CHECKED {
-            let next = self.pos.saturating_add(s.len());
-            if next <= self.dst.len() {
-                self.dst[self.pos..next].copy_from_slice(s);
-                self.pos = next;
-            } else {
-                self.pos = usize::MAX;
-            }
-        } else {
-            self.dst[self.pos..self.pos + s.len()].copy_from_slice(s);
-            self.pos += s.len();
-        }
-    }
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
-    #[inline(always)]
-    fn reserve_extra(&mut self, _extra: usize) {}
-    #[cfg(feature = "brotli")]
-    #[inline(always)]
-    fn cur_len(&self) -> usize {
-        self.pos
-    }
-    #[cfg(feature = "brotli")]
-    #[inline(always)]
-    fn truncate_to(&mut self, len: usize) {
-        self.pos = len;
-    }
-}
-/// Shared non-zero code-length scanner used by DEFLATE and Brotli canonical Huffman builders.
-#[cfg(any(feature = "deflate", feature = "brotli"))]
-#[inline(always)]
-fn for_each_nonzero_len(lengths: &[u8], mut f: impl FnMut(usize, u8) -> Result<(), CodecError>) -> Result<(), CodecError> {
-    let (chunks, rem) = lengths.as_chunks::<8>();
-    for (ci, ch) in chunks.iter().enumerate() {
-        let mut w = u64::from_le_bytes(*ch);
-        if w == 0 {
-            continue;
-        }
-        let base = ci << 3;
-        while w != 0 {
-            let tz = (w.trailing_zeros() >> 3) as usize;
-            f(base + tz, ch[tz])?;
-            w &= !(0xFFu64 << (tz << 3));
-        }
-    }
-    let rem_base = chunks.len() << 3;
-    for (j, &l) in rem.iter().enumerate() {
-        if l > 0 {
-            f(rem_base + j, l)?;
-        }
-    }
-    Ok(())
-}
-/// Shared canonical Huffman length validation and `next_code` preparation for DEFLATE and Brotli.
-#[cfg(any(feature = "deflate", feature = "brotli"))]
-fn prepare_canonical_huff(lengths: &[u8], nz_out: &mut [u16], allow_single_sym: bool, allow_incomplete_single: bool) -> Result<(u8, usize, u16, [u16; 16], bool), CodecError> {
-    let (mut counts, mut max_bits, mut non_zero, mut last_sym) = ([0u16; 16], 0u8, 0usize, 0u16);
-    for_each_nonzero_len(lengths, |sym, l| {
-        bail_if!(l > 15, CodecError::InvalidData);
-        counts[usize::from(l)] += 1;
-        max_bits = max_bits.max(l);
-        if non_zero < nz_out.len() {
-            nz_out[non_zero] = ((sym as u16) << 4) | u16::from(l);
-        }
-        non_zero += 1;
-        last_sym = sym as u16;
-        Ok(())
-    })?;
-    if max_bits == 0 || (allow_single_sym && non_zero == 1) {
-        return Ok((max_bits, non_zero, last_sym, [0u16; 16], false));
-    }
-    let mut left = 1i32;
-    for &c in &counts[1..=usize::from(max_bits)] {
-        left = (left << 1) - i32::from(c);
-        bail_if!(left < 0, CodecError::InvalidData);
-    }
-    bail_if!(left > 0 && !(allow_incomplete_single && max_bits == 1 && counts[1] == 1), CodecError::InvalidData);
-    let (mut next_code, mut code) = ([0u16; 16], 0u16);
-    for b in 1..=usize::from(max_bits) {
-        next_code[b] = code;
-        code = code.wrapping_add(counts[b]) << 1;
-    }
-    Ok((max_bits, non_zero, last_sym, next_code, left > 0))
-}
-/// Shared LSB-first bit-writer used by DEFLATE, Zstandard, and Brotli encoders.
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-struct LsbBitWriter<'a, W: BitOut = alloc::vec::Vec<u8>> {
-    out: &'a mut W,
-    bit_buf: u64,
-    bit_len: u8,
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-impl<'a, W: BitOut> LsbBitWriter<'a, W> {
-    #[cfg(feature = "zstd")]
-    fn new(out: &'a mut W) -> Self {
-        Self { out, bit_buf: 0, bit_len: 0 }
-    }
-    #[inline(always)]
-    fn from_parts(out: &'a mut W, bit_buf: u64, bit_len: u8) -> Self {
-        Self { out, bit_buf, bit_len }
-    }
-    /// Appends pre-masked `nbits` bits and flushes 32 bits at a time (DEFLATE hot path).
-    #[inline(always)]
-    fn put_bits_fast(&mut self, bits: u32, nbits: u8) {
-        self.bit_buf |= u64::from(bits) << self.bit_len;
-        self.bit_len += nbits;
-        if self.bit_len >= 32 {
-            self.out.push_slice(&(self.bit_buf as u32).to_le_bytes());
-            self.bit_buf >>= 32;
-            self.bit_len -= 32;
-        }
-    }
-    /// Appends `nbits` low bits of `val` (masking any higher bits) and flushes 32 bits at a time.
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
-    #[inline(always)]
-    fn put_bits(&mut self, val: u32, nbits: u8) {
-        if nbits > 0 {
-            let mask = if nbits >= 32 { u32::MAX } else { (1u32 << nbits) - 1 };
-            self.put_bits_fast(val & mask, nbits);
-        }
-    }
-    /// Flushes all complete bytes currently buffered in `bit_buf`, leaving `bit_len < 8`.
-    #[inline(always)]
-    fn flush_bytes(&mut self) {
-        while self.bit_len >= 8 {
-            self.out.push_byte((self.bit_buf & 0xFF) as u8);
-            self.bit_buf >>= 8;
-            self.bit_len -= 8;
-        }
-    }
-    /// Pads any remaining partial byte with zero bits and flushes it.
-    #[inline(always)]
-    fn align_zero(&mut self) {
-        self.flush_bytes();
-        if self.bit_len > 0 {
-            self.out.push_byte((self.bit_buf & 0xFF) as u8);
-            self.bit_buf = 0;
-            self.bit_len = 0;
-        }
-    }
-    /// Writes a single `1` sentinel bit and flushes the final partial byte (RFC 8878 reverse streams).
-    #[cfg(feature = "zstd")]
-    #[inline(always)]
-    fn finish_with_sentinel(mut self) {
-        self.put_bits_fast(1, 1);
-        self.flush_bytes();
-        if self.bit_len > 0 {
-            self.out.push_byte((self.bit_buf & 0xFF) as u8);
-        }
-    }
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
-    fn into_parts(self) -> (u64, u8) {
-        (self.bit_buf, self.bit_len)
-    }
-    #[cfg(feature = "brotli")]
-    #[inline(always)]
-    fn into_parts_flushed(mut self) -> (u64, u8) {
-        self.flush_bytes();
-        (self.bit_buf, self.bit_len)
-    }
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-fn copy_match_overlap(output: &mut [u8], start: usize, dist: usize, take: usize) {
-    let src = start - dist;
-    let (prev, cur) = output.split_at_mut(start);
-    let dst = &mut cur[..take];
-    if dist < 8 {
-        let mut pat = [0u8; 16];
-        pat[..dist].copy_from_slice(&prev[src..start]);
-        let mut plen = dist;
-        while plen <= 8 {
-            pat.copy_within(0..plen, plen);
-            plen <<= 1;
-        }
-        let mut pos = 0usize;
-        while pos + plen <= take {
-            dst[pos..pos + plen].copy_from_slice(&pat[..plen]);
-            pos += plen;
-        }
-        if pos < take {
-            dst[pos..take].copy_from_slice(&pat[..take - pos]);
-        }
-        return;
-    }
-    dst[..dist].copy_from_slice(&prev[src..start]);
-    let mut copied = dist;
-    while copied < take {
-        let step = copied.min(take - copied);
-        let (done, rest) = dst.split_at_mut(copied);
-        rest[..step].copy_from_slice(&done[..step]);
-        copied += step;
-    }
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-#[inline(always)]
-fn copy_match_in_output(output: &mut [u8], start: usize, dist: usize, take: usize) {
-    if dist >= take {
-        let src = start - dist;
-        let (prev, cur) = output.split_at_mut(start);
-        let s = &prev[src..src + take];
-        let d = &mut cur[..take];
-        if take <= 32 {
-            if take >= 16 {
-                d[..16].copy_from_slice(&s[..16]);
-                d[take - 16..].copy_from_slice(&s[take - 16..]);
-            } else if take >= 8 {
-                d[..8].copy_from_slice(&s[..8]);
-                d[take - 8..].copy_from_slice(&s[take - 8..]);
-            } else if take >= 4 {
-                d[..4].copy_from_slice(&s[..4]);
-                d[take - 4..].copy_from_slice(&s[take - 4..]);
-            } else if take > 0 {
-                d[0] = s[0];
-                if take >= 2 {
-                    d[1] = s[1];
-                    if take == 3 {
-                        d[2] = s[2];
-                    }
-                }
-            }
-        } else {
-            d.copy_from_slice(s);
-        }
-    } else if dist == 1 {
-        let b = output[start - 1];
-        output[start..start + take].fill(b);
-    } else {
-        copy_match_overlap(output, start, dist, take);
-    }
-}
-/// Bounded circular history window shared by Zstandard and Brotli decoders.
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-#[derive(Clone, Debug)]
-struct RingWindow {
-    buf: alloc::vec::Vec<u8>,
-    cap: usize,
-    head: usize,
-    total_written: u64,
-}
-#[cfg(any(feature = "brotli", feature = "zstd"))]
-impl RingWindow {
-    const fn new() -> Self {
-        Self { buf: alloc::vec::Vec::new(), cap: 0, head: 0, total_written: 0 }
-    }
-    fn reset(&mut self, cap: usize) {
-        self.buf.clear();
-        (self.cap, self.head, self.total_written) = (cap, 0, 0);
-    }
-    fn push_slice(&mut self, data: &[u8]) {
-        let (len, cap) = (data.len(), self.cap);
-        if len == 0 {
-            return;
-        }
-        self.total_written = self.total_written.saturating_add(len as u64);
-        if cap == 0 {
-            return;
-        }
-        if len >= cap {
-            let src = &data[len - cap..];
-            if self.buf.len() < cap {
-                self.buf.clear();
-                self.buf.extend_from_slice(src);
-            } else {
-                self.buf[..cap].copy_from_slice(src);
-            }
-            self.head = 0;
-            return;
-        }
-        if self.buf.len() < cap {
-            let room = cap - self.buf.len();
-            if len <= room {
-                self.buf.extend_from_slice(data);
-                self.head = if self.buf.len() == cap { 0 } else { self.buf.len() };
-                return;
-            }
-            self.buf.extend_from_slice(&data[..room]);
-            self.buf[..len - room].copy_from_slice(&data[room..]);
-            self.head = len - room;
-            return;
-        }
-        let first = (cap - self.head).min(len);
-        self.buf[self.head..self.head + first].copy_from_slice(&data[..first]);
-        let rem = len - first;
-        if rem > 0 {
-            self.buf[..rem].copy_from_slice(&data[first..]);
-            self.head = rem;
-        } else {
-            self.head = if self.head + first == cap { 0 } else { self.head + first };
-        }
-    }
-    /// Copies `dst.len()` bytes starting `offset` bytes back in the history window into `dst` without mutating the ring (`dst.len() <= offset` required).
-    fn copy_from_history(&self, offset: usize, dst: &mut [u8]) {
-        let len = dst.len();
-        let buf_len = self.buf.len();
-        if len == 0 || offset == 0 || offset > buf_len {
-            return;
-        }
-        let src_idx = if self.head >= offset { self.head - offset } else { buf_len + self.head - offset };
-        let first = (buf_len - src_idx).min(len);
-        dst[..first].copy_from_slice(&self.buf[src_idx..src_idx + first]);
-        if first < len {
-            dst[first..].copy_from_slice(&self.buf[..len - first]);
-        }
-    }
-    /// Copies a `take`-byte LZ match at `offset` bytes back into `output[op..op + take]`, reading from `output[start_out..op]` when possible and falling back to ring history.
-    fn copy_match_direct(&self, start_out: usize, op: usize, offset: usize, take: usize, output: &mut [u8]) {
-        let op_rel = op - start_out;
-        if offset <= op_rel {
-            copy_match_in_output(output, op, offset, take);
-        } else {
-            let from_ring = offset - op_rel;
-            let ring_take = take.min(from_ring);
-            self.copy_from_history(from_ring, &mut output[op..op + ring_take]);
-            let mut copied = ring_take;
-            while copied < take {
-                let src_pos = start_out + (copied - from_ring);
-                let step = offset.min(take - copied);
-                output.copy_within(src_pos..src_pos + step, op + copied);
-                copied += step;
-            }
-        }
-    }
-}
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-#[inline(never)]
-fn build_huff_core(n: usize, max_bits: u8, lens: &mut [u8], a: &mut [u32], sym_ids: &mut [u16]) -> [u16; 16] {
-    if n <= 48 {
-        for i in 1..n {
-            let key = a[i];
-            let mut j = i;
-            while j > 0 && a[j - 1] > key {
-                a[j] = a[j - 1];
-                j -= 1;
-            }
-            a[j] = key;
-        }
-    } else {
-        a[..n].sort_unstable();
-    }
-    for i in 0..n {
-        sym_ids[i] = (a[i] & 0x3FF) as u16;
-        a[i] >>= 10;
-    }
-    // Phase 1: build internal nodes and parent pointers in a[0..n-1].
-    let (mut leaf, mut root) = (0usize, 0usize);
-    for next in 0..(n - 1) {
-        let mut pop = || {
-            if leaf >= n || (root < next && a[root] < a[leaf]) {
-                let v = a[root];
-                a[root] = next as u32;
-                root += 1;
-                v
-            } else {
-                let v = a[leaf];
-                leaf += 1;
-                v
+            /// Configures whether the 16-bit `FHCRC` header checksum is emitted.
+            pub const fn $h_fn(mut self, fhcrc: bool) -> Self {
+                self.$($prefix.)?fhcrc = fhcrc;
+                self
             }
         };
-        a[next] = pop().saturating_add(pop());
     }
-    // Phase 2: convert internal-node parent pointers into node depths.
-    a[n - 2] = 0;
-    for i in (0..(n - 2)).rev() {
-        a[i] = a[a[i] as usize] + 1;
-    }
-    // Phase 3: tally leaf depths directly into bl_count and clamp to max_bits.
-    let mut bl_count = [0u16; 16];
-    let mb = usize::from(max_bits);
-    let mut kraft = 0u32;
-    let target = 1u32 << mb;
-    let (mut avail, mut depth, mut cur_root, mut leaves_left) = (1usize, 0usize, (n - 2) as isize, n);
-    while leaves_left > 0 {
-        let mut used = 0usize;
-        while cur_root >= 0 && a[cur_root as usize] as usize == depth {
-            used += 1;
-            cur_root -= 1;
+    impl GzipHeader {
+        /// Creates a default RFC 1952 gzip header (`mtime = 0`, `os = 255`, `xfl = 0`, no optional fields).
+        pub const fn new() -> Self {
+            Self { mtime: 0, os: 255, extra: None, filename: None, comment: None, xfl: 0, fhcrc: false }
         }
-        let leaf_cnt = avail - used;
-        if leaf_cnt > 0 {
-            let cd = depth.min(mb);
-            bl_count[cd] += leaf_cnt as u16;
-            kraft += (leaf_cnt as u32) << (mb - cd);
-            leaves_left -= leaf_cnt;
+        /// Creates a new [`GzipHeaderBuilder`] initialized with default RFC 1952 values.
+        pub const fn builder() -> GzipHeaderBuilder {
+            GzipHeaderBuilder::new()
         }
-        avail = used * 2;
-        depth += 1;
-    }
-    while kraft > target {
-        let mut d = mb - 1;
-        while d > 0 && bl_count[d] == 0 {
-            d -= 1;
-        }
-        if d == 0 {
-            break;
-        }
-        bl_count[d] -= 1;
-        bl_count[d + 1] += 1;
-        kraft -= 1u32 << (mb - d - 1);
-    }
-    while kraft < target {
-        let mut moved = false;
-        let mut d = 2usize;
-        while d <= mb {
-            let gain = 1u32 << (mb - d);
-            if bl_count[d] > 0 && kraft + gain <= target {
-                bl_count[d] -= 1;
-                bl_count[d - 1] += 1;
-                kraft += gain;
-                moved = true;
-                break;
+        impl_gzip_header_setters!(
+            ;
+            mtime: with_mtime, os: with_os, extra: with_extra (alloc::vec::Vec<u8>, |v| v),
+            filename: with_filename (alloc::vec::Vec<u8>, |v| v), comment: with_comment (alloc::vec::Vec<u8>, |v| v),
+            xfl: with_xfl, fhcrc: with_fhcrc
+        );
+        #[cfg(feature = "deflate")]
+        pub(super) fn encode_bytes(&self) -> Result<alloc::vec::Vec<u8>, CE> {
+            let (mut flg, mut cap) = (0u8, 10usize);
+            if let Some(ref extra) = self.extra {
+                bail_if!(extra.len() > usize::from(u16::MAX), CE::InvalidData);
+                flg |= 0x04;
+                cap = cap.saturating_add(2 + extra.len());
             }
-            d += 1;
-        }
-        if !moved {
-            break;
-        }
-    }
-    let mut sym_idx = n;
-    for (d, &cnt) in bl_count.iter().enumerate().take(mb + 1).skip(1) {
-        for _ in 0..cnt {
-            if sym_idx == 0 {
-                break;
+            for (opt, bit) in [(&self.filename, 0x08u8), (&self.comment, 0x10)] {
+                if let Some(s) = opt {
+                    bail_if!(s.contains(&0), CE::InvalidData);
+                    flg |= bit;
+                    cap = cap.saturating_add(s.len() + 1);
+                }
             }
-            sym_idx -= 1;
-            lens[sym_ids[sym_idx] as usize] = d as u8;
+            if self.fhcrc {
+                flg |= 0x02;
+                cap = cap.saturating_add(2);
+            }
+            let mut out = alloc::vec::Vec::with_capacity(cap);
+            let mt = self.mtime.to_le_bytes();
+            out.extend_from_slice(&[0x1F, 0x8B, 8, flg, mt[0], mt[1], mt[2], mt[3], self.xfl, self.os]);
+            if let Some(ref extra) = self.extra {
+                out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+                out.extend_from_slice(extra);
+            }
+            for s in [&self.filename, &self.comment].into_iter().flatten() {
+                out.extend_from_slice(s);
+                out.push(0);
+            }
+            if self.fhcrc {
+                let crc16 = (crc32_update(0, &out) & 0xFFFF) as u16;
+                out.extend_from_slice(&crc16.to_le_bytes());
+            }
+            Ok(out)
         }
     }
-    bl_count
+    /// Builder for constructing RFC 1952 [`GzipHeader`] metadata.
+    ///
+    /// ```rust
+    /// # #[cfg(feature = "deflate")]
+    /// # {
+    /// use marbhttp_body::codec::{CompressionLevel, GzipDecoder, GzipEncoder, GzipHeaderBuilder, StreamCodec};
+    ///
+    /// let hdr = GzipHeaderBuilder::new().mtime(1_700_000_000).filename(b"report.txt").fhcrc(true).build();
+    /// let mut enc = GzipEncoder::try_with_header(CompressionLevel::Fast, &hdr).unwrap();
+    /// let mut wire = [0u8; 128];
+    /// let e = enc.process(b"hello gzip", &mut wire, true).unwrap();
+    ///
+    /// let mut dec = GzipDecoder::new();
+    /// let mut out = [0u8; 64];
+    /// let d = dec.process(&wire[..e.produced], &mut out, true).unwrap();
+    /// assert_eq!(&out[..d.produced], b"hello gzip");
+    /// assert_eq!(dec.header().and_then(|h| h.filename.as_deref()), Some(b"report.txt".as_slice()));
+    /// # }
+    /// ```
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct GzipHeaderBuilder {
+        header: GzipHeader,
+    }
+    impl GzipHeaderBuilder {
+        /// Creates a new builder with default RFC 1952 values.
+        pub const fn new() -> Self {
+            Self { header: GzipHeader::new() }
+        }
+        impl_gzip_header_setters!(
+            header. ;
+            mtime: mtime, os: os, extra: extra (impl Into<alloc::vec::Vec<u8>>, Into::into),
+            filename: filename (impl Into<alloc::vec::Vec<u8>>, Into::into), comment: comment (impl Into<alloc::vec::Vec<u8>>, Into::into),
+            xfl: xfl, fhcrc: fhcrc
+        );
+        /// Finalizes and returns the constructed [`GzipHeader`].
+        pub fn build(self) -> GzipHeader {
+            self.header
+        }
+    }
 }
-/// Scratch-backed Moffat-Katajainen length-limited Huffman code-length (and optional canonical code) builder (`N <= 1024`, `max_bits <= 15`).
+#[cfg(feature = "alloc")]
+pub use gzip_header::{GzipHeader, GzipHeaderBuilder};
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-#[inline(never)]
-fn build_huff_lengths_opt_codes(freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: Option<&mut [u16]>, a: &mut [u32], sym_ids: &mut [u16]) {
-    let mut limit = freqs.len().min(lens.len()).min(a.len()).min(sym_ids.len());
-    if let Some(ref c) = codes {
-        limit = limit.min(c.len());
-    }
-    lens[..limit].fill(0);
-    let mut n = 0usize;
-    for (s, &f) in freqs[..limit].iter().enumerate() {
-        if f > 0 {
-            a[n] = (f.min((1 << 22) - 1) << 10) | (s as u32);
-            n += 1;
+mod lz_common {
+    use super::CodecError;
+    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    use marbhttp_header_secure::bail_if;
+    #[inline(always)]
+    pub(super) const fn bit_rev_u16(v: u16, bits: u8) -> u16 {
+        if bits == 0 {
+            0
+        } else {
+            v.reverse_bits() >> (16 - bits)
         }
     }
-    if n == 0 {
-        return;
+    pub(super) const fn le_u32(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
     }
-    if n == 1 {
-        let s = (a[0] & 0x3FF) as usize;
-        lens[s] = 1;
-        if let Some(c) = codes {
-            c[s] = 0;
+    #[cfg(feature = "zstd")]
+    #[inline(always)]
+    pub(super) const fn le_u64(b: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7]])
+    }
+    #[inline(always)]
+    pub(super) fn hash4(buf: &[u8], pos: usize, shift: u32) -> usize {
+        (le_u32(buf, pos).wrapping_mul(0x9E37_79B1) >> shift) as usize
+    }
+    #[inline(always)]
+    pub(super) fn match_len_slices(a: &[u8], a_off: usize, b: &[u8], b_off: usize, initial: usize, max_len: usize) -> usize {
+        let (mut mlen, sa, sb) = (initial, &a[a_off..a_off + max_len], &b[b_off..b_off + max_len]);
+        if let (Some(ca), Some(cb)) = (sa[mlen..].first_chunk::<8>(), sb[mlen..].first_chunk::<8>()) {
+            let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
+            if diff != 0 {
+                return mlen + (diff.trailing_zeros() >> 3) as usize;
+            }
+            mlen += 8;
+            for (ca32, cb32) in sa[mlen..].as_chunks::<32>().0.iter().zip(sb[mlen..].as_chunks::<32>().0) {
+                let d0 = u64::from_le_bytes([ca32[0], ca32[1], ca32[2], ca32[3], ca32[4], ca32[5], ca32[6], ca32[7]]) ^ u64::from_le_bytes([cb32[0], cb32[1], cb32[2], cb32[3], cb32[4], cb32[5], cb32[6], cb32[7]]);
+                let d1 =
+                    u64::from_le_bytes([ca32[8], ca32[9], ca32[10], ca32[11], ca32[12], ca32[13], ca32[14], ca32[15]]) ^ u64::from_le_bytes([cb32[8], cb32[9], cb32[10], cb32[11], cb32[12], cb32[13], cb32[14], cb32[15]]);
+                let d2 = u64::from_le_bytes([ca32[16], ca32[17], ca32[18], ca32[19], ca32[20], ca32[21], ca32[22], ca32[23]])
+                    ^ u64::from_le_bytes([cb32[16], cb32[17], cb32[18], cb32[19], cb32[20], cb32[21], cb32[22], cb32[23]]);
+                let d3 = u64::from_le_bytes([ca32[24], ca32[25], ca32[26], ca32[27], ca32[28], ca32[29], ca32[30], ca32[31]])
+                    ^ u64::from_le_bytes([cb32[24], cb32[25], cb32[26], cb32[27], cb32[28], cb32[29], cb32[30], cb32[31]]);
+                if (d0 | d1 | d2 | d3) != 0 {
+                    break;
+                }
+                mlen += 32;
+            }
+            for (ca8, cb8) in sa[mlen..].as_chunks::<8>().0.iter().zip(sb[mlen..].as_chunks::<8>().0) {
+                let diff8 = u64::from_le_bytes(*ca8) ^ u64::from_le_bytes(*cb8);
+                if diff8 != 0 {
+                    return mlen + (diff8.trailing_zeros() >> 3) as usize;
+                }
+                mlen += 8;
+            }
         }
-        return;
+        while mlen < max_len && sa[mlen] == sb[mlen] {
+            mlen += 1;
+        }
+        mlen
     }
-    let bl_count = build_huff_core(n, max_bits, lens, a, sym_ids);
-    if let Some(codes) = codes {
+    #[inline(always)]
+    pub(super) fn match_len_u64(buf: &[u8], a: usize, b: usize, initial: usize, max_len: usize) -> usize {
+        match_len_slices(buf, a, buf, b, initial, max_len)
+    }
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    mod bz_oneshot {
+        use super::{le_u32, match_len_u64};
+        pub(crate) const ONESHOT_LZ77_MAX_U16_LEN: usize = (u16::MAX as usize) - 1;
+        struct OneshotLz77State {
+            pos: usize,
+            anchor: usize,
+            r0: usize,
+            matched_bytes: usize,
+        }
+        fn oneshot_lz77_scan_window<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool, const ZERO_BASE: bool>(
+            input: &[u8], base: usize, scan_end: usize, gen_base: u16, st: &mut OneshotLz77State, htab: &mut [u16; 1024], on_match: &mut impl FnMut(usize, usize, usize, usize) -> usize,
+        ) {
+            let end = input.len();
+            let (mut pos, mut anchor, mut r0, mut matched_bytes, mut misses) = (st.pos, st.anchor, st.r0, st.matched_bytes, 0usize);
+            if ZERO_BASE && r0 == 0 {
+                while pos + 4 <= end {
+                    let v = le_u32(input, pos);
+                    let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
+                    let prev_slot = htab[h];
+                    htab[h] = gen_base + pos as u16;
+                    let cp = usize::from(prev_slot.wrapping_sub(gen_base));
+                    if cp < pos && le_u32(input, cp) == v {
+                        let ml = match_len_u64(input, cp, pos, 4, end - pos);
+                        (misses, matched_bytes, r0) = (0, matched_bytes + ml, on_match(anchor, pos, ml, pos - cp));
+                        if pos + ml + 4 <= end {
+                            htab[(le_u32(input, pos + 1).wrapping_mul(0x1e35_a7bd) >> 22) as usize] = gen_base + pos as u16 + 1;
+                        }
+                        pos += ml;
+                        anchor = pos;
+                        break;
+                    }
+                    misses += 1;
+                    pos = pos + 1 + (misses >> 5).min(MAX_MISS_SHIFT);
+                }
+            }
+            while (ZERO_BASE || pos < scan_end) && pos + 4 <= end {
+                let v = le_u32(input, pos);
+                let h = (v.wrapping_mul(0x1e35_a7bd) >> 22) as usize;
+                let prev_slot = htab[h];
+                let rel = if ZERO_BASE { pos as u16 } else { (pos - base) as u16 };
+                htab[h] = gen_base + rel;
+                let mut best = (0usize, 0usize);
+                if CHECK_REP0 && r0 > 0 && pos >= r0 {
+                    let rp = pos - r0;
+                    if ((le_u32(input, rp) ^ v) & 0x00FF_FFFF) == 0 {
+                        best = (match_len_u64(input, rp, pos, 3, end - pos), r0);
+                    }
+                }
+                if best.0 < 32 {
+                    let cp = if ZERO_BASE { usize::from(prev_slot.wrapping_sub(gen_base)) } else { base.wrapping_add(usize::from(prev_slot.wrapping_sub(gen_base))) };
+                    if cp < pos && le_u32(input, cp) == v {
+                        let ml = match_len_u64(input, cp, pos, 4, end - pos);
+                        if ml > best.0 {
+                            best = (ml, pos - cp);
+                        }
+                    }
+                }
+                let (best_len, best_dist) = best;
+                if best_len >= 4 || (CHECK_REP0 && best_len >= 3 && best_dist == r0) {
+                    (misses, matched_bytes, r0) = (0, matched_bytes + best_len, on_match(anchor, pos, best_len, best_dist));
+                    if pos + best_len + 4 <= end {
+                        htab[(le_u32(input, pos + 1).wrapping_mul(0x1e35_a7bd) >> 22) as usize] = gen_base + rel + 1;
+                    }
+                    pos += best_len;
+                    anchor = pos;
+                } else {
+                    misses += 1;
+                    pos = pos + 1 + (misses >> 5).min(MAX_MISS_SHIFT);
+                }
+            }
+            (st.pos, st.anchor, st.r0, st.matched_bytes) = (pos, anchor, r0, matched_bytes);
+        }
+        #[cold]
+        #[inline(never)]
+        fn oneshot_lz77_scan_chunked<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(
+            input: &[u8], initial_rep0: usize, htab: &mut [u16; 1024], mut on_match: impl FnMut(usize, usize, usize, usize) -> usize,
+        ) -> (usize, usize) {
+            let (mut st, end) = (OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 }, input.len());
+            while st.pos + 4 <= end {
+                let base = st.pos;
+                htab.fill(0);
+                oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0, false>(input, base, base.saturating_add(ONESHOT_LZ77_MAX_U16_LEN).min(end), 1, &mut st, htab, &mut on_match);
+            }
+            (st.anchor, st.matched_bytes)
+        }
+        #[inline(always)]
+        pub(crate) fn oneshot_lz77_scan<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
+            let mut htab = [0u16; 1024];
+            if input.len() > ONESHOT_LZ77_MAX_U16_LEN {
+                return oneshot_lz77_scan_chunked::<MAX_MISS_SHIFT, CHECK_REP0>(input, initial_rep0, &mut htab, on_match);
+            }
+            let mut st = OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 };
+            oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0, true>(input, 0, input.len(), 1, &mut st, &mut htab, &mut on_match);
+            (st.anchor, st.matched_bytes)
+        }
+        #[derive(Clone, Debug)]
+        pub(crate) struct OneshotHtab {
+            slots: [u16; 1024],
+            base: u16,
+        }
+        impl OneshotHtab {
+            pub(crate) const fn new() -> Self {
+                Self { slots: [0u16; 1024], base: 1 }
+            }
+            #[inline(always)]
+            pub(crate) fn alloc_gen(&mut self, len: usize) -> u16 {
+                let advance = (len as u16).saturating_add(1);
+                match self.base.checked_add(advance) {
+                    Some(next) if next < u16::MAX => core::mem::replace(&mut self.base, next),
+                    _ => {
+                        self.slots.fill(0);
+                        self.base = 1u16.saturating_add(advance);
+                        1
+                    }
+                }
+            }
+            #[cfg(feature = "brotli")]
+            #[inline(always)]
+            pub(crate) fn probe_insert(&mut self, input: &[u8], pos: usize, gen_base: u16) -> Option<usize> {
+                let h = (le_u32(input, pos).wrapping_mul(0x1E35_A7BD) >> 22) as usize;
+                let prev = self.slots[h];
+                self.slots[h] = gen_base.wrapping_add(pos as u16);
+                (prev >= gen_base).then(|| usize::from(prev - gen_base))
+            }
+            #[inline(always)]
+            pub(crate) fn scan<const MAX_MISS_SHIFT: usize, const CHECK_REP0: bool>(&mut self, input: &[u8], initial_rep0: usize, mut on_match: impl FnMut(usize, usize, usize, usize) -> usize) -> (usize, usize) {
+                let end = input.len();
+                if end < 4 {
+                    return (0, 0);
+                }
+                if end > ONESHOT_LZ77_MAX_U16_LEN {
+                    let res = oneshot_lz77_scan::<MAX_MISS_SHIFT, CHECK_REP0>(input, initial_rep0, on_match);
+                    self.base = u16::MAX;
+                    return res;
+                }
+                let gen_base = self.alloc_gen(end);
+                let mut st = OneshotLz77State { pos: 0, anchor: 0, r0: initial_rep0, matched_bytes: 0 };
+                oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0, true>(input, 0, end, gen_base, &mut st, &mut self.slots, &mut on_match);
+                (st.anchor, st.matched_bytes)
+            }
+        }
+    }
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    pub(crate) use bz_oneshot::{OneshotHtab, ONESHOT_LZ77_MAX_U16_LEN};
+    #[cfg(any(feature = "deflate", feature = "zstd"))]
+    #[inline(always)]
+    pub(super) fn fill_fixed(buf: &mut [u8], buf_len: &mut u8, target: usize, input: &[u8], in_pos: &mut usize) -> bool {
+        let len = *buf_len as usize;
+        if len >= target {
+            return true;
+        }
+        let take = (target - len).min(input.len() - *in_pos);
+        buf[len..len + take].copy_from_slice(&input[*in_pos..*in_pos + take]);
+        (*buf_len, *in_pos) = ((len + take) as u8, *in_pos + take);
+        (*buf_len as usize) >= target
+    }
+    pub(super) fn drain_vec_out(out_buf: &mut alloc::vec::Vec<u8>, out_pos: &mut usize, output: &mut [u8], dst_pos: &mut usize) {
+        let avail = out_buf.len() - *out_pos;
+        if avail == 0 || *dst_pos >= output.len() {
+            return;
+        }
+        let take = avail.min(output.len() - *dst_pos);
+        output[*dst_pos..*dst_pos + take].copy_from_slice(&out_buf[*out_pos..*out_pos + take]);
+        *dst_pos += take;
+        *out_pos += take;
+        if *out_pos == out_buf.len() {
+            out_buf.clear();
+            *out_pos = 0;
+        }
+    }
+    #[inline(always)]
+    pub(super) fn ensure_boxed<T>(slot: &mut Option<alloc::boxed::Box<T>>, init: impl FnOnce() -> T) -> &mut T {
+        marbhttp_header_secure::binary_http::get_or_alloc_boxed(slot, init)
+    }
+    pub(super) trait PrevDelta: Copy + Default {
+        fn from_u32(v: u32) -> Self;
+        fn to_u32(self) -> u32;
+    }
+    impl PrevDelta for u16 {
+        #[inline(always)]
+        fn from_u32(v: u32) -> Self {
+            v as u16
+        }
+        #[inline(always)]
+        fn to_u32(self) -> u32 {
+            u32::from(self)
+        }
+    }
+    impl PrevDelta for u32 {
+        #[inline(always)]
+        fn from_u32(v: u32) -> Self {
+            v
+        }
+        #[inline(always)]
+        fn to_u32(self) -> u32 {
+            self
+        }
+    }
+    #[cfg(feature = "deflate")]
+    #[derive(Clone, Copy)]
+    pub(super) struct Lz77ProbeParams {
+        pub(super) hash_shift: u32,
+        pub(super) hash_mask: usize,
+        pub(super) prev_mask: usize,
+        pub(super) max_chain: usize,
+        pub(super) nice_match: usize,
+        pub(super) max_insert: usize,
+    }
+    #[derive(Clone, Debug)]
+    pub(super) struct HashChain<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev = u32> {
+        head: alloc::vec::Vec<u32>,
+        prev: alloc::vec::Vec<Prev>,
+    }
+    impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev> Default for HashChain<HASH_BITS, PREV_SIZE, MAX_DIST, MAX_MATCH, Prev> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+    impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev> HashChain<HASH_BITS, PREV_SIZE, MAX_DIST, MAX_MATCH, Prev> {
+        const NO_POS: u32 = 0;
+        pub(super) const fn new() -> Self {
+            Self { head: alloc::vec::Vec::new(), prev: alloc::vec::Vec::new() }
+        }
+        pub(super) fn reset(&mut self) {
+            if !self.head.is_empty() {
+                self.head.fill(Self::NO_POS);
+            }
+        }
+        #[inline(always)]
+        pub(super) fn advance_base(&mut self, win_base: &mut u32, delta: u32, headroom: u32) {
+            match win_base.checked_add(delta) {
+                Some(nb) if nb < u32::MAX - headroom => *win_base = nb,
+                _ => {
+                    *win_base = 1;
+                    self.reset();
+                }
+            }
+        }
+    }
+    impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev: PrevDelta> HashChain<HASH_BITS, PREV_SIZE, MAX_DIST, MAX_MATCH, Prev> {
+        pub(super) fn ensure_sized(&mut self, hash_size: usize, prev_len: usize) {
+            if self.head.len() < hash_size {
+                self.head.resize(hash_size, Self::NO_POS);
+            }
+            if prev_len > 0 && self.prev.len() < prev_len {
+                self.prev.resize(prev_len, Prev::default());
+            }
+        }
+    }
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    #[derive(Clone, Copy)]
+    pub(crate) struct ProbeLimits {
+        pub(crate) max_chain: usize,
+        pub(crate) max_dist: usize,
+    }
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev: PrevDelta> HashChain<HASH_BITS, PREV_SIZE, MAX_DIST, MAX_MATCH, Prev> {
+        const HASH_SIZE: usize = 1 << HASH_BITS;
+        const HASH_SHIFT: u32 = 32 - (HASH_BITS as u32);
+        #[inline(always)]
+        pub(super) fn reset_advance(&mut self, win_base: &mut u32, used_len: usize) {
+            if self.head.is_empty() {
+                *win_base = 1;
+                return;
+            }
+            self.advance_base(win_base, (used_len as u32).max(1), PREV_SIZE as u32 * 4);
+        }
+        #[inline(always)]
+        fn step_prev(&self, c: usize, cand: u32, probes: &mut usize, max_chain: usize, use_prev: bool) -> Option<u32> {
+            *probes += 1;
+            if !use_prev || *probes >= max_chain {
+                return None;
+            }
+            let d = self.prev[c & (self.prev.len() - 1)].to_u32();
+            (d != 0).then(|| cand.saturating_sub(d))
+        }
+        pub(super) fn probe_dict(&self, dict: &[u8], win: &[u8], pos: usize, dict_dist_base: usize, mut best: (usize, usize), limits: ProbeLimits) -> (usize, usize) {
+            let (max_chain, max_dist) = (limits.max_chain, limits.max_dist);
+            if self.head.is_empty() || dict.len() < 4 || pos + 4 > win.len() {
+                return best;
+            }
+            let mut cand = self.head[hash4(win, pos, Self::HASH_SHIFT)];
+            let (use_prev, max_m, target, mut probes) = (max_chain > 1 && !self.prev.is_empty(), (win.len() - pos).min(MAX_MATCH), le_u32(win, pos), 0usize);
+            while cand >= 1 && probes < max_chain {
+                let c = (cand - 1) as usize;
+                let dist = dict_dist_base.wrapping_sub(c);
+                if c + 4 > dict.len() || dist > max_dist {
+                    break;
+                }
+                if le_u32(dict, c) == target {
+                    let dlim = (dict.len() - c).min(max_m);
+                    let mlen = match_len_slices(dict, c, win, pos, 4, dlim);
+                    if mlen > best.0 {
+                        best = (mlen, dist);
+                        if best.0 >= 64 {
+                            break;
+                        }
+                    }
+                }
+                let Some(next) = self.step_prev(c, cand, &mut probes, max_chain, use_prev) else { break };
+                cand = next;
+            }
+            best
+        }
+        pub(super) fn ensure_tables_for(&mut self, use_prev: bool, max_dist: usize) {
+            let prev_len = if use_prev { max_dist.next_power_of_two().clamp(1024, 1 << 20) } else { 0 };
+            self.ensure_sized(Self::HASH_SIZE, prev_len);
+        }
+        #[inline(always)]
+        pub(super) fn insert(&mut self, win: &[u8], pos: usize, win_base: u32, use_prev: bool, max_dist: usize) -> u32 {
+            let gpos = win_base + (pos as u32);
+            let h = hash4(win, pos, Self::HASH_SHIFT);
+            let cand = self.head[h];
+            self.head[h] = gpos;
+            if use_prev {
+                let mask = self.prev.len() - 1;
+                self.prev[pos & mask] = Prev::from_u32(if cand >= win_base && cand < gpos && (gpos - cand) <= max_dist as u32 { gpos - cand } else { 0 });
+            }
+            cand
+        }
+        #[inline(always)]
+        pub(super) fn probe(&self, win: &[u8], pos: usize, win_base: u32, mut cand: u32, mut best: (usize, usize), limits: ProbeLimits) -> (usize, usize) {
+            let (max_chain, max_dist) = (limits.max_chain, limits.max_dist);
+            let gpos = win_base + (pos as u32);
+            let (use_prev, min_cand, max_m, mut probes) = (max_chain > 1, gpos.saturating_sub(max_dist as u32).max(win_base), (win.len() - pos).min(MAX_MATCH), 0usize);
+            while cand >= min_cand && cand < gpos && probes < max_chain {
+                let c = (cand - win_base) as usize;
+                if le_u32(win, c) == le_u32(win, pos) {
+                    let mlen = match_len_u64(win, c, pos, 4, max_m);
+                    if mlen > best.0 {
+                        best = (mlen, pos - c);
+                        if best.0 >= 64 {
+                            break;
+                        }
+                    }
+                }
+                let Some(next) = self.step_prev(c, cand, &mut probes, max_chain, use_prev) else { break };
+                cand = next;
+            }
+            best
+        }
+        #[inline(always)]
+        pub(super) fn probe_with_dict(
+            &self, win: &[u8], (pos, win_base, cand): (usize, u32, u32), mut best: (usize, usize), dict: Option<(&Self, &[u8], usize)>, require_gain3: bool, limits: ProbeLimits,
+        ) -> (usize, usize) {
+            if best.0 < 32 {
+                let hc_best = self.probe(win, pos, win_base, cand, best, limits);
+                if !require_gain3 || best.0 == 0 || hc_best.0 >= best.0 + 3 {
+                    best = hc_best;
+                }
+                if best.0 < 32
+                    && let Some((dhc, dprefix, dict_slid)) = dict
+                    && pos + dict_slid < limits.max_dist
+                {
+                    best = dhc.probe_dict(dprefix, win, pos, dprefix.len() + pos + dict_slid, best, limits);
+                }
+            }
+            best
+        }
+        #[inline(always)]
+        pub(super) fn try_lazy_match(&mut self, win: &[u8], span: (usize, usize, u32), use_prev: bool, max_chain: usize, lens: (usize, usize), max_dist: usize) -> Option<(usize, usize)> {
+            let ((pos, end, win_base), (best_len, probe_floor)) = (span, lens);
+            if best_len < 32 && pos + 5 <= end {
+                let next_cand = self.insert(win, pos + 1, win_base, use_prev, max_dist);
+                let next_best = self.probe(win, pos + 1, win_base, next_cand, (probe_floor, 0), ProbeLimits { max_chain: max_chain >> 1, max_dist });
+                if next_best.0 >= best_len + 2 {
+                    return Some(next_best);
+                }
+            }
+            None
+        }
+        #[inline(always)]
+        pub(super) fn insert_intermediate(&mut self, win: &[u8], pos: usize, best_len: usize, win_base: u32, use_prev: bool, max_dist: usize) {
+            let insert_end = (pos + best_len).min(win.len().saturating_sub(3)).min(pos + 4);
+            for ip in (pos + 1)..insert_end {
+                let _ = self.insert(win, ip, win_base, use_prev, max_dist);
+            }
+        }
+        pub(super) fn slide_window_tracked(&mut self, window: &mut alloc::vec::Vec<u8>, block_start: &mut usize, win_base: &mut u32, dict_slid: &mut usize, max_dist: usize) {
+            let prev_len = window.len();
+            self.slide_window(window, block_start, win_base, max_dist);
+            *dict_slid = dict_slid.saturating_add(prev_len - window.len());
+        }
+        pub(super) fn slide_window(&mut self, window: &mut alloc::vec::Vec<u8>, block_start: &mut usize, win_base: &mut u32, max_dist: usize) {
+            let len = window.len();
+            if len > max_dist {
+                let drop_len = len - max_dist;
+                window.copy_within(drop_len..len, 0);
+                window.truncate(max_dist);
+                *block_start = window.len();
+                self.advance_base(win_base, drop_len as u32, (max_dist as u32).saturating_mul(2));
+            } else {
+                *block_start = len;
+            }
+        }
+    }
+    #[cfg(feature = "deflate")]
+    impl<const HASH_BITS: usize, const PREV_SIZE: usize, const MAX_DIST: usize, const MAX_MATCH: usize, Prev: PrevDelta> HashChain<HASH_BITS, PREV_SIZE, MAX_DIST, MAX_MATCH, Prev> {
+        pub(super) fn is_empty(&self) -> bool {
+            self.head.is_empty()
+        }
+        #[inline(always)]
+        pub(super) fn slices_mut(&mut self, head_len: usize, prev_len: usize) -> (&mut [u32], &mut [Prev]) {
+            (&mut self.head[..head_len], &mut self.prev[..prev_len])
+        }
+        #[inline(always)]
+        fn hash_at<const HASH4: bool>(buf: &[u8], idx: usize, shift: u32, mask: usize) -> usize {
+            if HASH4 {
+                hash4(buf, idx, shift) & mask
+            } else {
+                let v = if idx + 4 <= buf.len() { le_u32(buf, idx) & 0x00FF_FFFF } else { u32::from(buf[idx]) | (u32::from(buf[idx + 1]) << 8) | (u32::from(buf[idx + 2]) << 16) };
+                (v.wrapping_mul(0x1E35_A7BD) >> shift) as usize & mask
+            }
+        }
+        #[inline(always)]
+        fn insert_at_slices<const HASH4: bool, const DIRECT: bool>(head: &mut [u32], prev: &mut [Prev], buf: &[u8], pos: usize, win_base: u32, p: Lz77ProbeParams) -> u32 {
+            let h = Self::hash_at::<HASH4>(buf, pos, p.hash_shift, p.hash_mask);
+            let gpos = win_base + (pos as u32);
+            let cand = head[h];
+            if !DIRECT {
+                let min_cand = gpos.saturating_sub(MAX_DIST as u32).max(win_base);
+                let delta = if cand >= min_cand && cand < gpos { gpos - cand } else { 0 };
+                prev[(gpos as usize) & p.prev_mask] = Prev::from_u32(delta);
+            }
+            head[h] = gpos;
+            cand
+        }
+        #[inline(always)]
+        pub(super) fn find_best_match_slices<const HASH4: bool, const DIRECT: bool>(head: &mut [u32], prev: &mut [Prev], buf: &[u8], pos: usize, avail: usize, win_base: u32, p: Lz77ProbeParams) -> (usize, usize) {
+            let min_need = if HASH4 { 4 } else { 3 };
+            if avail < min_need {
+                return (0, 0);
+            }
+            let gpos = win_base + (pos as u32);
+            let min_cand = gpos.saturating_sub(MAX_DIST as u32).max(win_base);
+            let mut cand = Self::insert_at_slices::<HASH4, DIRECT>(head, prev, buf, pos, win_base, p);
+            if cand < min_cand || cand >= gpos {
+                return (0, 0);
+            }
+            let max_len = avail.min(MAX_MATCH);
+            let cur_s = &buf[pos..pos + max_len];
+            let mut steps = p.max_chain;
+            let cur_u32 = if max_len >= 4 { le_u32(cur_s, 0) } else { 0 };
+            let cur_u24 = cur_u32 & 0x00FF_FFFF;
+            let (b0, b1, b2) = (cur_s[0], cur_s[1], cur_s[2]);
+            let (mut best_len, mut best_dist) = (0usize, 0usize);
+            while steps > 0 && cand >= min_cand && cand < gpos {
+                let cpos = (cand - win_base) as usize;
+                let cand_s = &buf[cpos..cpos + max_len];
+                let prefix_ok = if HASH4 {
+                    (best_len < 4 || cand_s[best_len] == cur_s[best_len]) && le_u32(cand_s, 0) == cur_u32
+                } else if max_len >= 4 {
+                    (best_len < 3 || cand_s[best_len] == cur_s[best_len]) && (le_u32(cand_s, 0) & 0x00FF_FFFF) == cur_u24
+                } else {
+                    (best_len < 3 || cand_s[best_len] == cur_s[best_len]) && cand_s[0] == b0 && cand_s[1] == b1 && cand_s[2] == b2
+                };
+                if prefix_ok {
+                    let mlen = match_len_u64(buf, cpos, pos, min_need, max_len);
+                    if mlen > best_len {
+                        (best_len, best_dist) = (mlen, pos - cpos);
+                        if best_len >= p.nice_match || best_len == max_len {
+                            break;
+                        }
+                    }
+                }
+                if DIRECT {
+                    break;
+                }
+                steps -= 1;
+                if steps == 0 {
+                    break;
+                }
+                let delta = prev[(cand as usize) & p.prev_mask].to_u32();
+                if delta == 0 || cand < delta {
+                    break;
+                }
+                cand -= delta;
+            }
+            (best_len, best_dist)
+        }
+        #[inline(always)]
+        pub(super) fn insert_range_slices<const HASH4: bool, const DIRECT: bool>(
+            head: &mut [u32], prev: &mut [Prev], buf: &[u8], (pos, best_len, start_off): (usize, usize, usize), end: usize, win_base: u32, p: Lz77ProbeParams,
+        ) {
+            let tail_guard = if HASH4 { 3 } else { 2 };
+            let cap = (pos + 1 + p.max_insert).min((pos + best_len).min(end.saturating_sub(tail_guard)));
+            for cur in (pos + start_off)..cap {
+                let _ = Self::insert_at_slices::<HASH4, DIRECT>(head, prev, buf, cur, win_base, p);
+            }
+        }
+    }
+    pub(super) trait BitOut {
+        fn push_byte(&mut self, b: u8);
+        fn push_slice(&mut self, s: &[u8]);
+        #[cfg(any(feature = "deflate", feature = "brotli"))]
+        fn reserve_extra(&mut self, extra: usize);
+        #[cfg(feature = "brotli")]
+        fn cur_len(&self) -> usize {
+            0
+        }
+        #[cfg(feature = "brotli")]
+        fn truncate_to(&mut self, _len: usize) {}
+    }
+    impl BitOut for alloc::vec::Vec<u8> {
+        #[inline(always)]
+        fn push_byte(&mut self, b: u8) {
+            self.push(b);
+        }
+        #[inline(always)]
+        fn push_slice(&mut self, s: &[u8]) {
+            self.extend_from_slice(s);
+        }
+        #[cfg(any(feature = "deflate", feature = "brotli"))]
+        #[inline(always)]
+        fn reserve_extra(&mut self, extra: usize) {
+            self.reserve(extra);
+        }
+        #[cfg(feature = "brotli")]
+        #[inline(always)]
+        fn cur_len(&self) -> usize {
+            self.len()
+        }
+        #[cfg(feature = "brotli")]
+        #[inline(always)]
+        fn truncate_to(&mut self, len: usize) {
+            self.truncate(len);
+        }
+    }
+    #[cfg(feature = "deflate")]
+    pub(super) struct SliceOrVecOut<'a> {
+        dst: &'a mut [u8],
+        pub(super) pos: usize,
+        overflow: &'a mut alloc::vec::Vec<u8>,
+    }
+    #[cfg(feature = "deflate")]
+    impl<'a> SliceOrVecOut<'a> {
+        pub(super) fn new(dst: &'a mut [u8], overflow: &'a mut alloc::vec::Vec<u8>) -> Self {
+            Self { dst, pos: 0, overflow }
+        }
+        #[cold]
+        #[inline(never)]
+        fn push_byte_overflow(&mut self, b: u8) {
+            self.overflow.push(b);
+        }
+        #[cold]
+        #[inline(never)]
+        fn push_slice_overflow(&mut self, s: &[u8]) {
+            if self.overflow.is_empty() {
+                let avail = self.dst.len() - self.pos;
+                if avail > 0 {
+                    self.dst[self.pos..self.pos + avail].copy_from_slice(&s[..avail]);
+                    self.pos += avail;
+                    self.overflow.extend_from_slice(&s[avail..]);
+                    return;
+                }
+            }
+            self.overflow.extend_from_slice(s);
+        }
+        #[cold]
+        #[inline(never)]
+        fn reserve_extra_overflow(&mut self, extra: usize) {
+            self.overflow.reserve(extra.saturating_sub(self.dst.len() - self.pos));
+        }
+    }
+    #[cfg(feature = "deflate")]
+    impl BitOut for SliceOrVecOut<'_> {
+        #[inline(always)]
+        fn push_byte(&mut self, b: u8) {
+            if self.overflow.is_empty() && self.pos < self.dst.len() {
+                self.dst[self.pos] = b;
+                self.pos += 1;
+            } else {
+                self.push_byte_overflow(b);
+            }
+        }
+        #[inline(always)]
+        fn push_slice(&mut self, s: &[u8]) {
+            if self.overflow.is_empty() && s.len() <= self.dst.len() - self.pos {
+                self.dst[self.pos..self.pos + s.len()].copy_from_slice(s);
+                self.pos += s.len();
+            } else {
+                self.push_slice_overflow(s);
+            }
+        }
+        #[inline(always)]
+        fn reserve_extra(&mut self, extra: usize) {
+            if !self.overflow.is_empty() || extra > self.dst.len() - self.pos {
+                self.reserve_extra_overflow(extra);
+            }
+        }
+    }
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    pub(super) struct SliceOut<'a, const CHECKED: bool = false> {
+        dst: &'a mut [u8],
+        pub(super) pos: usize,
+    }
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    impl<'a, const CHECKED: bool> SliceOut<'a, CHECKED> {
+        pub(super) fn new(dst: &'a mut [u8]) -> Self {
+            Self { dst, pos: 0 }
+        }
+    }
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    impl<const CHECKED: bool> BitOut for SliceOut<'_, CHECKED> {
+        #[inline(always)]
+        fn push_byte(&mut self, b: u8) {
+            if CHECKED {
+                if let Some(slot) = self.dst.get_mut(self.pos) {
+                    *slot = b;
+                    self.pos += 1;
+                } else {
+                    self.pos = usize::MAX;
+                }
+            } else {
+                self.dst[self.pos] = b;
+                self.pos += 1;
+            }
+        }
+        #[inline(always)]
+        fn push_slice(&mut self, s: &[u8]) {
+            if CHECKED {
+                let next = self.pos.saturating_add(s.len());
+                if next <= self.dst.len() {
+                    self.dst[self.pos..next].copy_from_slice(s);
+                    self.pos = next;
+                } else {
+                    self.pos = usize::MAX;
+                }
+            } else {
+                self.dst[self.pos..self.pos + s.len()].copy_from_slice(s);
+                self.pos += s.len();
+            }
+        }
+        #[cfg(any(feature = "deflate", feature = "brotli"))]
+        #[inline(always)]
+        fn reserve_extra(&mut self, _extra: usize) {}
+        #[cfg(feature = "brotli")]
+        #[inline(always)]
+        fn cur_len(&self) -> usize {
+            self.pos
+        }
+        #[cfg(feature = "brotli")]
+        #[inline(always)]
+        fn truncate_to(&mut self, len: usize) {
+            self.pos = len;
+        }
+    }
+    /// Shared non-zero code-length scanner used by DEFLATE and Brotli canonical Huffman builders.
+    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[inline(always)]
+    pub(super) fn for_each_nonzero_len(lengths: &[u8], mut f: impl FnMut(usize, u8) -> Result<(), CodecError>) -> Result<(), CodecError> {
+        let (chunks, rem) = lengths.as_chunks::<8>();
+        for (ci, ch) in chunks.iter().enumerate() {
+            let mut w = u64::from_le_bytes(*ch);
+            if w == 0 {
+                continue;
+            }
+            let base = ci << 3;
+            while w != 0 {
+                let tz = (w.trailing_zeros() >> 3) as usize;
+                f(base + tz, ch[tz])?;
+                w &= !(0xFFu64 << (tz << 3));
+            }
+        }
+        let rem_base = chunks.len() << 3;
+        for (j, &l) in rem.iter().enumerate() {
+            if l > 0 {
+                f(rem_base + j, l)?;
+            }
+        }
+        Ok(())
+    }
+    /// Shared canonical Huffman length validation and `next_code` preparation for DEFLATE and Brotli.
+    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    pub(super) fn prepare_canonical_huff(lengths: &[u8], nz_out: &mut [u16], allow_single_sym: bool, allow_incomplete_single: bool) -> Result<(u8, usize, u16, [u16; 16], bool), CodecError> {
+        let (mut counts, mut max_bits, mut non_zero, mut last_sym) = ([0u16; 16], 0u8, 0usize, 0u16);
+        for_each_nonzero_len(lengths, |sym, l| {
+            bail_if!(l > 15, CodecError::InvalidData);
+            counts[usize::from(l)] += 1;
+            max_bits = max_bits.max(l);
+            if non_zero < nz_out.len() {
+                nz_out[non_zero] = ((sym as u16) << 4) | u16::from(l);
+            }
+            non_zero += 1;
+            last_sym = sym as u16;
+            Ok(())
+        })?;
+        if max_bits == 0 || (allow_single_sym && non_zero == 1) {
+            return Ok((max_bits, non_zero, last_sym, [0u16; 16], false));
+        }
+        let mut left = 1i32;
+        for &c in &counts[1..=usize::from(max_bits)] {
+            left = (left << 1) - i32::from(c);
+            bail_if!(left < 0, CodecError::InvalidData);
+        }
+        bail_if!(left > 0 && !(allow_incomplete_single && max_bits == 1 && counts[1] == 1), CodecError::InvalidData);
+        let (mut next_code, mut code) = ([0u16; 16], 0u16);
+        for b in 1..=usize::from(max_bits) {
+            next_code[b] = code;
+            code = code.wrapping_add(counts[b]) << 1;
+        }
+        Ok((max_bits, non_zero, last_sym, next_code, left > 0))
+    }
+    /// Shared LSB-first bit-writer used by DEFLATE, Zstandard, and Brotli encoders.
+    pub(super) struct LsbBitWriter<'a, W: BitOut = alloc::vec::Vec<u8>> {
+        pub(super) out: &'a mut W,
+        bit_buf: u64,
+        bit_len: u8,
+    }
+    impl<'a, W: BitOut> LsbBitWriter<'a, W> {
+        #[cfg(feature = "zstd")]
+        pub(super) fn new(out: &'a mut W) -> Self {
+            Self { out, bit_buf: 0, bit_len: 0 }
+        }
+        #[inline(always)]
+        pub(super) fn from_parts(out: &'a mut W, bit_buf: u64, bit_len: u8) -> Self {
+            Self { out, bit_buf, bit_len }
+        }
+        /// Appends pre-masked `nbits` bits and flushes 32 bits at a time (DEFLATE hot path).
+        #[inline(always)]
+        pub(super) fn put_bits_fast(&mut self, bits: u32, nbits: u8) {
+            self.bit_buf |= u64::from(bits) << self.bit_len;
+            self.bit_len += nbits;
+            if self.bit_len >= 32 {
+                self.out.push_slice(&(self.bit_buf as u32).to_le_bytes());
+                self.bit_buf >>= 32;
+                self.bit_len -= 32;
+            }
+        }
+        /// Appends `nbits` low bits of `val` (masking any higher bits) and flushes 32 bits at a time.
+        #[cfg(any(feature = "brotli", feature = "zstd"))]
+        #[inline(always)]
+        pub(super) fn put_bits(&mut self, val: u32, nbits: u8) {
+            if nbits > 0 {
+                let mask = if nbits >= 32 { u32::MAX } else { (1u32 << nbits) - 1 };
+                self.put_bits_fast(val & mask, nbits);
+            }
+        }
+        /// Flushes all complete bytes currently buffered in `bit_buf`, leaving `bit_len < 8`.
+        #[inline(always)]
+        pub(super) fn flush_bytes(&mut self) {
+            while self.bit_len >= 8 {
+                self.out.push_byte((self.bit_buf & 0xFF) as u8);
+                self.bit_buf >>= 8;
+                self.bit_len -= 8;
+            }
+        }
+        /// Pads any remaining partial byte with zero bits and flushes it.
+        #[inline(always)]
+        pub(super) fn align_zero(&mut self) {
+            self.flush_bytes();
+            if self.bit_len > 0 {
+                self.out.push_byte((self.bit_buf & 0xFF) as u8);
+                self.bit_buf = 0;
+                self.bit_len = 0;
+            }
+        }
+        /// Writes a single `1` sentinel bit and flushes the final partial byte (RFC 8878 reverse streams).
+        #[cfg(feature = "zstd")]
+        #[inline(always)]
+        pub(super) fn finish_with_sentinel(mut self) {
+            self.put_bits_fast(1, 1);
+            self.flush_bytes();
+            if self.bit_len > 0 {
+                self.out.push_byte((self.bit_buf & 0xFF) as u8);
+            }
+        }
+        #[cfg(any(feature = "deflate", feature = "brotli"))]
+        pub(super) fn into_parts(self) -> (u64, u8) {
+            (self.bit_buf, self.bit_len)
+        }
+        #[cfg(feature = "brotli")]
+        #[inline(always)]
+        pub(super) fn into_parts_flushed(mut self) -> (u64, u8) {
+            self.flush_bytes();
+            (self.bit_buf, self.bit_len)
+        }
+    }
+    fn copy_match_overlap(output: &mut [u8], start: usize, dist: usize, take: usize) {
+        let src = start - dist;
+        let (prev, cur) = output.split_at_mut(start);
+        let dst = &mut cur[..take];
+        if dist < 8 {
+            let mut pat = [0u8; 16];
+            pat[..dist].copy_from_slice(&prev[src..start]);
+            let mut plen = dist;
+            while plen <= 8 {
+                pat.copy_within(0..plen, plen);
+                plen <<= 1;
+            }
+            let mut pos = 0usize;
+            while pos + plen <= take {
+                dst[pos..pos + plen].copy_from_slice(&pat[..plen]);
+                pos += plen;
+            }
+            if pos < take {
+                dst[pos..take].copy_from_slice(&pat[..take - pos]);
+            }
+            return;
+        }
+        dst[..dist].copy_from_slice(&prev[src..start]);
+        let mut copied = dist;
+        while copied < take {
+            let step = copied.min(take - copied);
+            let (done, rest) = dst.split_at_mut(copied);
+            rest[..step].copy_from_slice(&done[..step]);
+            copied += step;
+        }
+    }
+    #[inline(always)]
+    pub(super) fn copy_match_in_output(output: &mut [u8], start: usize, dist: usize, take: usize) {
+        if dist >= take {
+            let src = start - dist;
+            let (prev, cur) = output.split_at_mut(start);
+            let s = &prev[src..src + take];
+            let d = &mut cur[..take];
+            if take <= 32 {
+                if take >= 16 {
+                    d[..16].copy_from_slice(&s[..16]);
+                    d[take - 16..].copy_from_slice(&s[take - 16..]);
+                } else if take >= 8 {
+                    d[..8].copy_from_slice(&s[..8]);
+                    d[take - 8..].copy_from_slice(&s[take - 8..]);
+                } else if take >= 4 {
+                    d[..4].copy_from_slice(&s[..4]);
+                    d[take - 4..].copy_from_slice(&s[take - 4..]);
+                } else if take > 0 {
+                    d[0] = s[0];
+                    if take >= 2 {
+                        d[1] = s[1];
+                        if take == 3 {
+                            d[2] = s[2];
+                        }
+                    }
+                }
+            } else {
+                d.copy_from_slice(s);
+            }
+        } else if dist == 1 {
+            let b = output[start - 1];
+            output[start..start + take].fill(b);
+        } else {
+            copy_match_overlap(output, start, dist, take);
+        }
+    }
+    /// Bounded circular history window shared by Zstandard and Brotli decoders.
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    #[derive(Clone, Debug)]
+    pub(super) struct RingWindow {
+        buf: alloc::vec::Vec<u8>,
+        pub(super) cap: usize,
+        head: usize,
+        pub(super) total_written: u64,
+    }
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    impl RingWindow {
+        pub(super) const fn new() -> Self {
+            Self { buf: alloc::vec::Vec::new(), cap: 0, head: 0, total_written: 0 }
+        }
+        pub(super) fn reset(&mut self, cap: usize) {
+            self.buf.clear();
+            (self.cap, self.head, self.total_written) = (cap, 0, 0);
+        }
+        pub(super) fn push_slice(&mut self, data: &[u8]) {
+            let (len, cap) = (data.len(), self.cap);
+            if len == 0 {
+                return;
+            }
+            self.total_written = self.total_written.saturating_add(len as u64);
+            if cap == 0 {
+                return;
+            }
+            if len >= cap {
+                let src = &data[len - cap..];
+                if self.buf.len() < cap {
+                    self.buf.clear();
+                    self.buf.extend_from_slice(src);
+                } else {
+                    self.buf[..cap].copy_from_slice(src);
+                }
+                self.head = 0;
+                return;
+            }
+            if self.buf.len() < cap {
+                let room = cap - self.buf.len();
+                if len <= room {
+                    self.buf.extend_from_slice(data);
+                    self.head = if self.buf.len() == cap { 0 } else { self.buf.len() };
+                    return;
+                }
+                self.buf.extend_from_slice(&data[..room]);
+                self.buf[..len - room].copy_from_slice(&data[room..]);
+                self.head = len - room;
+                return;
+            }
+            let first = (cap - self.head).min(len);
+            self.buf[self.head..self.head + first].copy_from_slice(&data[..first]);
+            let rem = len - first;
+            if rem > 0 {
+                self.buf[..rem].copy_from_slice(&data[first..]);
+                self.head = rem;
+            } else {
+                self.head = if self.head + first == cap { 0 } else { self.head + first };
+            }
+        }
+        /// Copies `dst.len()` bytes starting `offset` bytes back in the history window into `dst` without mutating the ring (`dst.len() <= offset` required).
+        pub(super) fn copy_from_history(&self, offset: usize, dst: &mut [u8]) {
+            let len = dst.len();
+            let buf_len = self.buf.len();
+            if len == 0 || offset == 0 || offset > buf_len {
+                return;
+            }
+            let src_idx = if self.head >= offset { self.head - offset } else { buf_len + self.head - offset };
+            let first = (buf_len - src_idx).min(len);
+            dst[..first].copy_from_slice(&self.buf[src_idx..src_idx + first]);
+            if first < len {
+                dst[first..].copy_from_slice(&self.buf[..len - first]);
+            }
+        }
+        /// Copies a `take`-byte LZ match at `offset` bytes back into `output[op..op + take]`, reading from `output[start_out..op]` when possible and falling back to ring history.
+        pub(super) fn copy_match_direct(&self, start_out: usize, op: usize, offset: usize, take: usize, output: &mut [u8]) {
+            let op_rel = op - start_out;
+            if offset <= op_rel {
+                copy_match_in_output(output, op, offset, take);
+            } else {
+                let from_ring = offset - op_rel;
+                let ring_take = take.min(from_ring);
+                self.copy_from_history(from_ring, &mut output[op..op + ring_take]);
+                let mut copied = ring_take;
+                while copied < take {
+                    let src_pos = start_out + (copied - from_ring);
+                    let step = offset.min(take - copied);
+                    output.copy_within(src_pos..src_pos + step, op + copied);
+                    copied += step;
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    fn sort_small<T: Ord + Copy, const THRESH: usize>(s: &mut [T]) {
+        if s.len() <= THRESH {
+            for i in 1..s.len() {
+                let key = s[i];
+                let mut j = i;
+                while j > 0 && s[j - 1] > key {
+                    s[j] = s[j - 1];
+                    j -= 1;
+                }
+                s[j] = key;
+            }
+        } else {
+            s.sort_unstable();
+        }
+    }
+    #[inline(never)]
+    fn build_huff_core(n: usize, max_bits: u8, lens: &mut [u8], a: &mut [u32], sym_ids: &mut [u16]) -> [u16; 16] {
+        sort_small::<u32, 48>(&mut a[..n]);
+        for i in 0..n {
+            sym_ids[i] = (a[i] & 0x3FF) as u16;
+            a[i] >>= 10;
+        }
+        // Phase 1: build internal nodes and parent pointers in a[0..n-1].
+        let (mut leaf, mut root) = (0usize, 0usize);
+        for next in 0..(n - 1) {
+            let mut pop = || {
+                if leaf >= n || (root < next && a[root] < a[leaf]) {
+                    let v = a[root];
+                    a[root] = next as u32;
+                    root += 1;
+                    v
+                } else {
+                    let v = a[leaf];
+                    leaf += 1;
+                    v
+                }
+            };
+            a[next] = pop().saturating_add(pop());
+        }
+        // Phase 2: convert internal-node parent pointers into node depths.
+        a[n - 2] = 0;
+        for i in (0..(n - 2)).rev() {
+            a[i] = a[a[i] as usize] + 1;
+        }
+        // Phase 3: tally leaf depths directly into bl_count and clamp to max_bits.
+        let mut bl_count = [0u16; 16];
         let mb = usize::from(max_bits);
+        let mut kraft = 0u32;
+        let target = 1u32 << mb;
+        let (mut avail, mut depth, mut cur_root, mut leaves_left) = (1usize, 0usize, (n - 2) as isize, n);
+        while leaves_left > 0 {
+            let mut used = 0usize;
+            while cur_root >= 0 && a[cur_root as usize] as usize == depth {
+                used += 1;
+                cur_root -= 1;
+            }
+            let leaf_cnt = avail - used;
+            if leaf_cnt > 0 {
+                let cd = depth.min(mb);
+                bl_count[cd] += leaf_cnt as u16;
+                kraft += (leaf_cnt as u32) << (mb - cd);
+                leaves_left -= leaf_cnt;
+            }
+            avail = used * 2;
+            depth += 1;
+        }
+        while kraft > target {
+            let mut d = mb - 1;
+            while d > 0 && bl_count[d] == 0 {
+                d -= 1;
+            }
+            if d == 0 {
+                break;
+            }
+            bl_count[d] -= 1;
+            bl_count[d + 1] += 1;
+            kraft -= 1u32 << (mb - d - 1);
+        }
+        while kraft < target {
+            let mut moved = false;
+            let mut d = 2usize;
+            while d <= mb {
+                let gain = 1u32 << (mb - d);
+                if bl_count[d] > 0 && kraft + gain <= target {
+                    bl_count[d] -= 1;
+                    bl_count[d - 1] += 1;
+                    kraft += gain;
+                    moved = true;
+                    break;
+                }
+                d += 1;
+            }
+            if !moved {
+                break;
+            }
+        }
+        let mut sym_idx = n;
+        for (d, &cnt) in bl_count.iter().enumerate().take(mb + 1).skip(1) {
+            for _ in 0..cnt {
+                if sym_idx == 0 {
+                    break;
+                }
+                sym_idx -= 1;
+                lens[sym_ids[sym_idx] as usize] = d as u8;
+            }
+        }
+        bl_count
+    }
+    #[inline(always)]
+    fn init_next_codes(bl_count: &[u16; 16], max_bits: u8) -> [u16; 16] {
         let mut next_code = [0u16; 16];
         let mut code = 0u16;
-        for b in 1..=mb {
+        for b in 1..=usize::from(max_bits) {
             code = code.wrapping_add(bl_count[b - 1]) << 1;
             next_code[b] = code;
         }
-        for (s, &l) in lens[..limit].iter().enumerate() {
-            if l > 0 {
-                let c = next_code[usize::from(l)];
-                next_code[usize::from(l)] = c + 1;
-                codes[s] = bit_rev_u16(c, l);
+        next_code
+    }
+    /// Scratch-backed Moffat-Katajainen length-limited Huffman code-length (and optional canonical code) builder (`N <= 1024`, `max_bits <= 15`).
+    #[inline(never)]
+    pub(super) fn build_huff_lengths_opt_codes(freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: Option<&mut [u16]>, a: &mut [u32], sym_ids: &mut [u16]) {
+        let mut limit = freqs.len().min(lens.len()).min(a.len()).min(sym_ids.len());
+        if let Some(ref c) = codes {
+            limit = limit.min(c.len());
+        }
+        lens[..limit].fill(0);
+        let mut n = 0usize;
+        for (s, &f) in freqs[..limit].iter().enumerate() {
+            if f > 0 {
+                a[n] = (f.min((1 << 22) - 1) << 10) | (s as u32);
+                n += 1;
             }
         }
-    }
-}
-/// Sparse Moffat-Katajainen Huffman code-length + canonical code builder operating only on pre-collected `active` symbol indices (caller guarantees `lens` is pre-zeroed).
-#[cfg(feature = "brotli")]
-#[inline(never)]
-fn build_huff_lengths_from_active(active: &mut [u16], freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: &mut [u16], a: &mut [u32], sym_ids: &mut [u16]) {
-    let n = active.len();
-    if n <= 1 {
+        if n == 0 {
+            return;
+        }
         if n == 1 {
-            let s = usize::from(active[0]);
+            let s = (a[0] & 0x3FF) as usize;
             lens[s] = 1;
-            codes[s] = 0;
-        }
-        return;
-    }
-    if n <= 32 {
-        for i in 1..n {
-            let key = active[i];
-            let mut j = i;
-            while j > 0 && active[j - 1] > key {
-                active[j] = active[j - 1];
-                j -= 1;
+            if let Some(c) = codes {
+                c[s] = 0;
             }
-            active[j] = key;
+            return;
         }
-    } else {
-        active.sort_unstable();
+        let bl_count = build_huff_core(n, max_bits, lens, a, sym_ids);
+        if let Some(codes) = codes {
+            let mut next_code = init_next_codes(&bl_count, max_bits);
+            for (s, &l) in lens[..limit].iter().enumerate() {
+                if l > 0 {
+                    let c = next_code[usize::from(l)];
+                    next_code[usize::from(l)] = c + 1;
+                    codes[s] = bit_rev_u16(c, l);
+                }
+            }
+        }
     }
-    for (i, &sym) in active.iter().enumerate() {
-        let s = usize::from(sym);
-        a[i] = (freqs[s].min((1 << 22) - 1) << 10) | u32::from(sym);
+    /// Sparse Moffat-Katajainen Huffman code-length + canonical code builder operating only on pre-collected `active` symbol indices (caller guarantees `lens` is pre-zeroed).
+    #[cfg(feature = "brotli")]
+    #[inline(never)]
+    pub(super) fn build_huff_lengths_from_active(active: &mut [u16], freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: &mut [u16], a: &mut [u32], sym_ids: &mut [u16]) {
+        let n = active.len();
+        if n <= 1 {
+            if n == 1 {
+                let s = usize::from(active[0]);
+                lens[s] = 1;
+                codes[s] = 0;
+            }
+            return;
+        }
+        sort_small::<u16, 32>(active);
+        for (i, &sym) in active.iter().enumerate() {
+            let s = usize::from(sym);
+            a[i] = (freqs[s].min((1 << 22) - 1) << 10) | u32::from(sym);
+        }
+        let bl_count = build_huff_core(n, max_bits, lens, a, sym_ids);
+        let mut next_code = init_next_codes(&bl_count, max_bits);
+        for &sym in active.iter() {
+            let s = usize::from(sym);
+            let l = lens[s];
+            let c = next_code[usize::from(l)];
+            next_code[usize::from(l)] = c + 1;
+            codes[s] = bit_rev_u16(c, l);
+        }
     }
-    let bl_count = build_huff_core(n, max_bits, lens, a, sym_ids);
-    let mb = usize::from(max_bits);
-    let mut next_code = [0u16; 16];
-    let mut code = 0u16;
-    for b in 1..=mb {
-        code = code.wrapping_add(bl_count[b - 1]) << 1;
-        next_code[b] = code;
+    /// Scratch-backed Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
+    pub(super) fn build_huff_lengths_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8], a: &mut [u32], sym_ids: &mut [u16]) {
+        build_huff_lengths_opt_codes(freqs, max_bits, lens, None, a, sym_ids);
     }
-    for &sym in active.iter() {
-        let s = usize::from(sym);
-        let l = lens[s];
-        let c = next_code[usize::from(l)];
-        next_code[usize::from(l)] = c + 1;
-        codes[s] = bit_rev_u16(c, l);
+    /// Fused Moffat-Katajainen length-limited Huffman code-length + LSB-first canonical code builder (single pass).
+    #[cfg(feature = "brotli")]
+    pub(super) fn build_huff_lengths_and_codes_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: &mut [u16], a: &mut [u32], sym_ids: &mut [u16]) {
+        build_huff_lengths_opt_codes(freqs, max_bits, lens, Some(codes), a, sym_ids);
+    }
+    /// Stack-allocated Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
+    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[inline(never)]
+    pub(super) fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u8]) {
+        let mut a = [0u32; N];
+        let mut sym_ids = [0u16; N];
+        build_huff_lengths_with_scratch(freqs, max_bits, lens, &mut a, &mut sym_ids);
+    }
+    /// Builds LSB-first bit-reversed canonical Huffman codes from symbol bit-lengths (`lens <= 15`).
+    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    pub(super) fn build_canonical_codes(lens: &[u8], codes: &mut [u16]) {
+        let mut bl_count = [0u16; 16];
+        let mut nz = [0u16; 64];
+        let mut nz_cnt = 0usize;
+        let _ = for_each_nonzero_len(lens, |sym, l| {
+            bl_count[usize::from(l)] += 1;
+            if nz_cnt < 64 {
+                nz[nz_cnt] = ((sym as u16) << 4) | u16::from(l);
+            }
+            nz_cnt += 1;
+            Ok(())
+        });
+        let mut next_code = init_next_codes(&bl_count, 15);
+        let mut next_rev = |l: u8| {
+            let c = next_code[usize::from(l)];
+            next_code[usize::from(l)] = c + 1;
+            bit_rev_u16(c, l)
+        };
+        if nz_cnt <= 64 {
+            for &p in &nz[..nz_cnt] {
+                codes[(p >> 4) as usize] = next_rev((p & 0x0F) as u8);
+            }
+        } else {
+            for (i, &l) in lens.iter().enumerate() {
+                codes[i] = if l > 0 { next_rev(l) } else { 0 };
+            }
+        }
     }
 }
-/// Scratch-backed Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
-fn build_huff_lengths_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8], a: &mut [u32], sym_ids: &mut [u16]) {
-    build_huff_lengths_opt_codes(freqs, max_bits, lens, None, a, sym_ids);
-}
-/// Fused Moffat-Katajainen length-limited Huffman code-length + LSB-first canonical code builder (single pass).
-#[cfg(feature = "brotli")]
-fn build_huff_lengths_and_codes_with_scratch(freqs: &[u32], max_bits: u8, lens: &mut [u8], codes: &mut [u16], a: &mut [u32], sym_ids: &mut [u16]) {
-    build_huff_lengths_opt_codes(freqs, max_bits, lens, Some(codes), a, sym_ids);
-}
-/// Stack-allocated Moffat-Katajainen length-limited Huffman code-length builder (`N <= 1024`, `max_bits <= 15`).
-#[cfg(any(feature = "deflate", feature = "brotli"))]
-#[inline(never)]
-fn build_huff_lengths<const N: usize>(freqs: &[u32], max_bits: u8, lens: &mut [u8]) {
-    let mut a = [0u32; N];
-    let mut sym_ids = [0u16; N];
-    build_huff_lengths_with_scratch(freqs, max_bits, lens, &mut a, &mut sym_ids);
-}
-/// Builds LSB-first bit-reversed canonical Huffman codes from symbol bit-lengths (`lens <= 15`).
-#[cfg(any(feature = "deflate", feature = "brotli"))]
-fn build_canonical_codes(lens: &[u8], codes: &mut [u16]) {
-    let mut bl_count = [0u16; 16];
-    let mut nz = [0u16; 64];
-    let mut nz_cnt = 0usize;
-    let _ = for_each_nonzero_len(lens, |sym, l| {
-        bl_count[usize::from(l)] += 1;
-        if nz_cnt < 64 {
-            nz[nz_cnt] = ((sym as u16) << 4) | u16::from(l);
-        }
-        nz_cnt += 1;
-        Ok(())
-    });
-    let mut next_code = [0u16; 16];
-    let mut code = 0u16;
-    for b in 1..=15 {
-        code = code.wrapping_add(bl_count[b - 1]) << 1;
-        next_code[b] = code;
-    }
-    let mut next_rev = |l: u8| {
-        let c = next_code[usize::from(l)];
-        next_code[usize::from(l)] = c + 1;
-        bit_rev_u16(c, l)
-    };
-    if nz_cnt <= 64 {
-        for &p in &nz[..nz_cnt] {
-            codes[(p >> 4) as usize] = next_rev((p & 0x0F) as u8);
-        }
-    } else {
-        for (i, &l) in lens.iter().enumerate() {
-            codes[i] = if l > 0 { next_rev(l) } else { 0 };
-        }
-    }
-}
+use lz_common::*;
 #[cfg(feature = "deflate")]
 mod inflate_deflate {
     use super::inflate::finish_step;
@@ -3783,11 +3748,7 @@ mod inflate {
     #[cfg(feature = "std")]
     pub(super) use impl_ce_decoder_ctors;
     impl_ce_decoder_ctors!(CodecBody<B: Body>, CE);
-    impl<B, C, const OUT: usize> CodecBody<B, C, OUT>
-    where
-        B: Body,
-        B::Data: AsRef<[u8]>,
-    {
+    impl<B: Body<Data: AsRef<[u8]>>, C, const OUT: usize> CodecBody<B, C, OUT> {
         fn compact_pending(&mut self) {
             if self.in_pos >= self.pending_in.len() {
                 self.pending_in.clear();
@@ -4012,13 +3973,7 @@ mod inflate {
             self.next_frame_into_fallible(out).map_err(Self::map_body_err)
         }
     }
-    impl<B, C, const OUT: usize> Body for CodecBody<B, C, OUT>
-    where
-        B: Body,
-        B::Data: AsRef<[u8]>,
-        B::Error: super::CodecBodyErrorMap,
-        C: StreamCodec,
-    {
+    impl<B: Body<Data: AsRef<[u8]>, Error: super::CodecBodyErrorMap>, C: StreamCodec, const OUT: usize> Body for CodecBody<B, C, OUT> {
         type Data = Vec<u8>;
         type Trailers = B::Trailers;
         type Error = <B::Error as super::CodecBodyErrorMap>::Error;
@@ -4029,11 +3984,7 @@ mod inflate {
             self.done
         }
         fn size_hint(&self) -> SizeHint {
-            if self.done {
-                SizeHint::with_exact(0)
-            } else {
-                SizeHint::default()
-            }
+            crate::body::size_hint_done(self.done)
         }
     }
     impl<B: Body, C, const OUT: usize> CodecBody<B, C, OUT> {
@@ -4077,12 +4028,7 @@ mod inflate {
                     self.0
                 }
             }
-            impl<B, C, const OUT: usize> Body for $wrapper<B, C, OUT>
-            where
-                B: Body,
-                B::Data: AsRef<[u8]>,
-                C: StreamCodec,
-            {
+            impl<B: Body<Data: AsRef<[u8]>>, C: StreamCodec, const OUT: usize> Body for $wrapper<B, C, OUT> {
                 type Data = $data;
                 type Trailers = B::Trailers;
                 type Error = crate::codec::CodecBodyError<B::Error>;
@@ -4236,15 +4182,6 @@ mod inflate {
         pub(crate) const fn new() -> Self {
             Self { buf: Vec::new(), pos: 0, filled: 0 }
         }
-        #[cfg(feature = "std")]
-        pub(crate) fn with_prefill(prefill: &[u8]) -> Self {
-            if prefill.is_empty() {
-                return Self::new();
-            }
-            let mut buf = Vec::with_capacity(prefill.len());
-            buf.extend_from_slice(prefill);
-            Self { buf, pos: 0, filled: prefill.len() }
-        }
         pub(crate) fn is_empty(&self) -> bool {
             self.pos == self.filled
         }
@@ -4267,42 +4204,6 @@ mod inflate {
         }
         pub(crate) fn buffered(&self) -> &[u8] {
             &self.buf[self.pos..self.filled]
-        }
-        #[cfg(feature = "std")]
-        pub(crate) fn base_and_slice(&self) -> (usize, &[u8]) {
-            (self.buf.as_ptr().addr(), &self.buf[self.pos..self.filled])
-        }
-        #[cfg(feature = "std")]
-        pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] {
-            &self.buf[start..end]
-        }
-        #[cfg(feature = "std")]
-        pub(crate) fn maybe_reset(&mut self) {
-            if self.pos == self.filled {
-                (self.pos, self.filled) = (0, 0);
-                let steady = BUF.max(64);
-                if self.buf.len() > steady {
-                    self.buf.truncate(steady);
-                    if self.buf.capacity() > steady.saturating_mul(4) {
-                        self.buf.shrink_to(steady);
-                    }
-                }
-            }
-        }
-        #[cfg(feature = "std")]
-        pub(crate) fn advance(&mut self, consumed: usize, allow_reset: bool) {
-            self.pos += consumed;
-            if allow_reset {
-                self.maybe_reset();
-            }
-        }
-        #[cfg(feature = "std")]
-        pub(crate) fn into_remaining_vec(mut self) -> Vec<u8> {
-            self.buf.truncate(self.filled);
-            if self.pos > 0 {
-                self.buf.drain(..self.pos);
-            }
-            self.buf
         }
         pub(crate) fn readable(&self) -> &[u8] {
             self.buffered()
@@ -4328,6 +4229,48 @@ mod inflate {
         }
         pub(crate) fn reset(&mut self) {
             (self.pos, self.filled) = (0, 0);
+        }
+    }
+    #[cfg(feature = "std")]
+    impl<const BUF: usize> SpillBuf<BUF> {
+        pub(crate) fn with_prefill(prefill: &[u8]) -> Self {
+            if prefill.is_empty() {
+                return Self::new();
+            }
+            let mut buf = Vec::with_capacity(prefill.len());
+            buf.extend_from_slice(prefill);
+            Self { buf, pos: 0, filled: prefill.len() }
+        }
+        pub(crate) fn base_and_slice(&self) -> (usize, &[u8]) {
+            (self.buf.as_ptr().addr(), &self.buf[self.pos..self.filled])
+        }
+        pub(crate) fn slice_range(&self, start: usize, end: usize) -> &[u8] {
+            &self.buf[start..end]
+        }
+        pub(crate) fn maybe_reset(&mut self) {
+            if self.pos == self.filled {
+                (self.pos, self.filled) = (0, 0);
+                let steady = BUF.max(64);
+                if self.buf.len() > steady {
+                    self.buf.truncate(steady);
+                    if self.buf.capacity() > steady.saturating_mul(4) {
+                        self.buf.shrink_to(steady);
+                    }
+                }
+            }
+        }
+        pub(crate) fn advance(&mut self, consumed: usize, allow_reset: bool) {
+            self.pos += consumed;
+            if allow_reset {
+                self.maybe_reset();
+            }
+        }
+        pub(crate) fn into_remaining_vec(mut self) -> Vec<u8> {
+            self.buf.truncate(self.filled);
+            if self.pos > 0 {
+                self.buf.drain(..self.pos);
+            }
+            self.buf
         }
     }
     type InterBuf = SpillBuf<INTER_BUF_CAP>;
@@ -4667,35 +4610,36 @@ mod deflate_level {
         pub(super) const fn max_chain(self) -> usize {
             [0, 1, 2, 3, 4, 4, 8, 12, 16, 24, 32, 48][self.as_level() as usize]
         }
-        #[cfg(feature = "deflate")]
+    }
+    #[cfg(feature = "deflate")]
+    impl CompressionLevel {
         pub(super) const fn nice_match(self) -> usize {
             [0, 32, 32, 32, 32, 32, 64, 64, 128, 128, 258, 258][self.as_level() as usize]
         }
-        #[cfg(feature = "deflate")]
         pub(super) const fn max_insert(self) -> usize {
             [0, 1, 2, 2, 3, 3, 6, 6, 12, 12, 24, 24][self.as_level() as usize]
         }
-        #[cfg(feature = "deflate")]
         pub(super) const fn zlib_flg(self) -> u8 {
             [0x01, 0x5E, 0x5E, 0x5E, 0x9C, 0x9C, 0x9C, 0xDA, 0xDA, 0xDA, 0xDA, 0xDA][self.as_level() as usize]
         }
-        #[cfg(feature = "deflate")]
         pub(super) const fn gzip_xfl(self) -> u8 {
             [0, 4, 4, 4, 0, 0, 0, 2, 2, 2, 2, 2][self.as_level() as usize]
         }
-        #[cfg(feature = "zstd")]
+    }
+    #[cfg(feature = "zstd")]
+    impl CompressionLevel {
         pub(super) const fn zstd_huff_min_literals(self) -> usize {
             [usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256, 256, 256, 32, 32, 32, 32, 32][self.as_level() as usize]
         }
-        #[cfg(feature = "zstd")]
         pub(super) const fn zstd_use_adaptive_fse(self) -> bool {
             self.as_level() >= 7
         }
-        #[cfg(feature = "brotli")]
+    }
+    #[cfg(feature = "brotli")]
+    impl CompressionLevel {
         pub(super) const fn brotli_use_static_dict(self) -> bool {
             self.as_level() >= 4
         }
-        #[cfg(feature = "brotli")]
         pub(super) const fn brotli_use_context_model(self) -> bool {
             self.as_level() >= 7
         }
@@ -6385,102 +6329,102 @@ mod rfc9842 {
         h.copy_from_slice(&hdr[off..off + 32]);
         h
     }
-    /// Streaming RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) encoder emitting the 36-byte `\xffDCB` + SHA-256 dictionary hash header followed by a shared-dictionary Brotli stream.
     #[cfg(feature = "brotli")]
-    #[derive(Clone, Debug)]
-    pub struct DcbEncoder {
-        inner: PrefixedEncoder<BrotliEncoder, 36>,
+    mod dcb {
+        use super::{build_prefixed_hdr, extract_sha256, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, CompressionLevel, PrefixedDecoder, PrefixedEncoder, DCB_MAGIC};
+        /// Streaming RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) encoder emitting the 36-byte `\xffDCB` + SHA-256 dictionary hash header followed by a shared-dictionary Brotli stream.
+        #[derive(Clone, Debug)]
+        pub struct DcbEncoder {
+            inner: PrefixedEncoder<BrotliEncoder, 36>,
+        }
+        impl DcbEncoder {
+            /// Creates a new RFC 9842 `dcb` encoder using `dict` and [`CompressionLevel::Default`].
+            pub fn new(dict: BrotliSharedDictionary) -> Self {
+                Self::with_level(dict, CompressionLevel::Default)
+            }
+            /// Creates a new RFC 9842 `dcb` encoder using `dict` and `level`.
+            pub fn with_level(dict: BrotliSharedDictionary, level: CompressionLevel) -> Self {
+                let hdr = build_prefixed_hdr::<4, 36>(&DCB_MAGIC, dict.sha256());
+                Self { inner: PrefixedEncoder::new(hdr, BrotliEncoder::with_level(level).with_dictionary(dict)) }
+            }
+            /// Returns the expected 32-byte SHA-256 hash of the attached dictionary.
+            pub fn dict_sha256(&self) -> [u8; 32] {
+                extract_sha256(&self.inner.hdr, 4)
+            }
+        }
+        impl_delegate_stream_codec!(DcbEncoder, sync_flush);
+        /// Streaming RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) decoder validating the 36-byte `\xffDCB` + SHA-256 dictionary hash header before decoding the shared-dictionary Brotli stream.
+        #[derive(Clone, Debug)]
+        pub struct DcbDecoder {
+            inner: PrefixedDecoder<BrotliDecoder, 36>,
+        }
+        impl DcbDecoder {
+            /// Creates a new RFC 9842 `dcb` decoder bound to `dict`.
+            pub fn new(dict: BrotliSharedDictionary) -> Self {
+                Self::with_decoder(dict, BrotliDecoder::new())
+            }
+            /// Creates a new RFC 9842 `dcb` decoder bound to `dict` with a custom [`BrotliDecoder`].
+            pub fn with_decoder(dict: BrotliSharedDictionary, decoder: BrotliDecoder) -> Self {
+                let expected_hdr = build_prefixed_hdr::<4, 36>(&DCB_MAGIC, dict.sha256());
+                Self { inner: PrefixedDecoder::new(expected_hdr, decoder.with_dictionary(dict)) }
+            }
+        }
+        impl_delegate_stream_codec!(DcbDecoder);
     }
     #[cfg(feature = "brotli")]
-    impl DcbEncoder {
-        /// Creates a new RFC 9842 `dcb` encoder using `dict` and [`CompressionLevel::Default`].
-        pub fn new(dict: BrotliSharedDictionary) -> Self {
-            Self::with_level(dict, CompressionLevel::Default)
-        }
-        /// Creates a new RFC 9842 `dcb` encoder using `dict` and `level`.
-        pub fn with_level(dict: BrotliSharedDictionary, level: CompressionLevel) -> Self {
-            let hdr = build_prefixed_hdr::<4, 36>(&DCB_MAGIC, dict.sha256());
-            Self { inner: PrefixedEncoder::new(hdr, BrotliEncoder::with_level(level).with_dictionary(dict)) }
-        }
-        /// Returns the expected 32-byte SHA-256 hash of the attached dictionary.
-        pub fn dict_sha256(&self) -> [u8; 32] {
-            extract_sha256(&self.inner.hdr, 4)
-        }
-    }
-    #[cfg(feature = "brotli")]
-    impl_delegate_stream_codec!(DcbEncoder, sync_flush);
-    /// Streaming RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`) decoder validating the 36-byte `\xffDCB` + SHA-256 dictionary hash header before decoding the shared-dictionary Brotli stream.
-    #[cfg(feature = "brotli")]
-    #[derive(Clone, Debug)]
-    pub struct DcbDecoder {
-        inner: PrefixedDecoder<BrotliDecoder, 36>,
-    }
-    #[cfg(feature = "brotli")]
-    impl DcbDecoder {
-        /// Creates a new RFC 9842 `dcb` decoder bound to `dict`.
-        pub fn new(dict: BrotliSharedDictionary) -> Self {
-            Self::with_decoder(dict, BrotliDecoder::new())
-        }
-        /// Creates a new RFC 9842 `dcb` decoder bound to `dict` with a custom [`BrotliDecoder`].
-        pub fn with_decoder(dict: BrotliSharedDictionary, decoder: BrotliDecoder) -> Self {
-            let expected_hdr = build_prefixed_hdr::<4, 36>(&DCB_MAGIC, dict.sha256());
-            Self { inner: PrefixedDecoder::new(expected_hdr, decoder.with_dictionary(dict)) }
-        }
-    }
-    #[cfg(feature = "brotli")]
-    impl_delegate_stream_codec!(DcbDecoder);
-    /// Streaming RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`) encoder emitting the 40-byte skippable-frame magic + SHA-256 dictionary hash header followed by a dictionary-compressed Zstd frame.
+    pub use dcb::{DcbDecoder, DcbEncoder};
     #[cfg(feature = "zstd")]
-    #[derive(Clone, Debug)]
-    pub struct DczEncoder {
-        inner: PrefixedEncoder<ZstdEncoder, 40>,
-    }
-    #[cfg(feature = "zstd")]
-    impl DczEncoder {
-        /// Creates a new RFC 9842 `dcz` encoder from raw or formatted `dict_bytes` and [`CompressionLevel::Default`].
-        pub fn new(dict_bytes: &[u8]) -> Result<Self, CE> {
-            Self::with_level(dict_bytes, CompressionLevel::Default)
+    mod dcz {
+        use super::{build_prefixed_hdr, extract_sha256, CompressionLevel, PrefixedDecoder, PrefixedEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, CE, DCZ_MAGIC};
+        /// Streaming RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`) encoder emitting the 40-byte skippable-frame magic + SHA-256 dictionary hash header followed by a dictionary-compressed Zstd frame.
+        #[derive(Clone, Debug)]
+        pub struct DczEncoder {
+            inner: PrefixedEncoder<ZstdEncoder, 40>,
         }
-        /// Creates a new RFC 9842 `dcz` encoder from `dict_bytes` and `level`.
-        pub fn with_level(dict_bytes: &[u8], level: CompressionLevel) -> Result<Self, CE> {
-            let dict = ZstdEncoderDictionary::new(dict_bytes)?;
-            let sha = crate::digest::Sha256::digest(dict_bytes);
-            Ok(Self::from_dictionary_and_sha256(dict, sha, level))
+        impl DczEncoder {
+            /// Creates a new RFC 9842 `dcz` encoder from raw or formatted `dict_bytes` and [`CompressionLevel::Default`].
+            pub fn new(dict_bytes: &[u8]) -> Result<Self, CE> {
+                Self::with_level(dict_bytes, CompressionLevel::Default)
+            }
+            /// Creates a new RFC 9842 `dcz` encoder from `dict_bytes` and `level`.
+            pub fn with_level(dict_bytes: &[u8], level: CompressionLevel) -> Result<Self, CE> {
+                let dict = ZstdEncoderDictionary::new(dict_bytes)?;
+                let sha = crate::digest::Sha256::digest(dict_bytes);
+                Ok(Self::from_dictionary_and_sha256(dict, sha, level))
+            }
+            /// Creates a new RFC 9842 `dcz` encoder from a prebuilt [`ZstdEncoderDictionary`] and its SHA-256 hash.
+            pub fn from_dictionary_and_sha256(dict: ZstdEncoderDictionary, dict_sha256: [u8; 32], level: CompressionLevel) -> Self {
+                let hdr = build_prefixed_hdr::<8, 40>(&DCZ_MAGIC, dict_sha256);
+                Self { inner: PrefixedEncoder::new(hdr, ZstdEncoder::with_level(level).with_dictionary(dict)) }
+            }
+            /// Returns the 32-byte SHA-256 hash emitted in the RFC 9842 `dcz` header.
+            pub fn dict_sha256(&self) -> [u8; 32] {
+                extract_sha256(&self.inner.hdr, 8)
+            }
         }
-        /// Creates a new RFC 9842 `dcz` encoder from a prebuilt [`ZstdEncoderDictionary`] and its SHA-256 hash.
-        pub fn from_dictionary_and_sha256(dict: ZstdEncoderDictionary, dict_sha256: [u8; 32], level: CompressionLevel) -> Self {
-            let hdr = build_prefixed_hdr::<8, 40>(&DCZ_MAGIC, dict_sha256);
-            Self { inner: PrefixedEncoder::new(hdr, ZstdEncoder::with_level(level).with_dictionary(dict)) }
+        impl_delegate_stream_codec!(DczEncoder, sync_flush);
+        /// Streaming RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`) decoder validating the 40-byte skippable-frame magic + SHA-256 dictionary hash header before decoding the Zstd frame.
+        #[derive(Clone, Debug)]
+        pub struct DczDecoder {
+            inner: PrefixedDecoder<ZstdDecoder, 40>,
         }
-        /// Returns the 32-byte SHA-256 hash emitted in the RFC 9842 `dcz` header.
-        pub fn dict_sha256(&self) -> [u8; 32] {
-            extract_sha256(&self.inner.hdr, 8)
+        impl DczDecoder {
+            /// Creates a new RFC 9842 `dcz` decoder from raw or formatted `dict_bytes`.
+            pub fn new(dict_bytes: &[u8]) -> Result<Self, CE> {
+                let dict = ZstdDecoderDictionary::new(dict_bytes)?;
+                let sha = crate::digest::Sha256::digest(dict_bytes);
+                Ok(Self::from_dictionary_and_sha256(dict, sha, super::super::DEFAULT_MAX_ZSTD_WINDOW_BYTES))
+            }
+            /// Creates a new RFC 9842 `dcz` decoder from a prebuilt [`ZstdDecoderDictionary`], its SHA-256 hash, and a maximum window size in bytes.
+            pub fn from_dictionary_and_sha256(dict: ZstdDecoderDictionary, dict_sha256: [u8; 32], max_window_bytes: usize) -> Self {
+                let expected_hdr = build_prefixed_hdr::<8, 40>(&DCZ_MAGIC, dict_sha256);
+                Self { inner: PrefixedDecoder::new(expected_hdr, ZstdDecoder::with_dictionary_and_max_window(dict, max_window_bytes)) }
+            }
         }
+        impl_delegate_stream_codec!(DczDecoder);
     }
     #[cfg(feature = "zstd")]
-    impl_delegate_stream_codec!(DczEncoder, sync_flush);
-    /// Streaming RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`) decoder validating the 40-byte skippable-frame magic + SHA-256 dictionary hash header before decoding the Zstd frame.
-    #[cfg(feature = "zstd")]
-    #[derive(Clone, Debug)]
-    pub struct DczDecoder {
-        inner: PrefixedDecoder<ZstdDecoder, 40>,
-    }
-    #[cfg(feature = "zstd")]
-    impl DczDecoder {
-        /// Creates a new RFC 9842 `dcz` decoder from raw or formatted `dict_bytes`.
-        pub fn new(dict_bytes: &[u8]) -> Result<Self, CE> {
-            let dict = ZstdDecoderDictionary::new(dict_bytes)?;
-            let sha = crate::digest::Sha256::digest(dict_bytes);
-            Ok(Self::from_dictionary_and_sha256(dict, sha, super::DEFAULT_MAX_ZSTD_WINDOW_BYTES))
-        }
-        /// Creates a new RFC 9842 `dcz` decoder from a prebuilt [`ZstdDecoderDictionary`], its SHA-256 hash, and a maximum window size in bytes.
-        pub fn from_dictionary_and_sha256(dict: ZstdDecoderDictionary, dict_sha256: [u8; 32], max_window_bytes: usize) -> Self {
-            let expected_hdr = build_prefixed_hdr::<8, 40>(&DCZ_MAGIC, dict_sha256);
-            Self { inner: PrefixedDecoder::new(expected_hdr, ZstdDecoder::with_dictionary_and_max_window(dict, max_window_bytes)) }
-        }
-    }
-    #[cfg(feature = "zstd")]
-    impl_delegate_stream_codec!(DczDecoder);
+    pub use dcz::{DczDecoder, DczEncoder};
 }
 #[cfg(feature = "brotli")]
 pub use rfc9842::{DcbDecoder, DcbEncoder};

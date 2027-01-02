@@ -56,10 +56,7 @@ pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
     if hs >= he || he > buf.len() {
         return None;
     }
-    if let Some((sp, _)) = crate::simd::first_line_match_fast(buf, hs, he, name) {
-        return Some(sp);
-    }
-    crate::simd::get_header_fast(buf, hs, he, name)
+    crate::simd::first_line_match_fast(buf, hs, he, name).map(|(sp, _)| sp).or_else(|| crate::simd::get_header_fast(buf, hs, he, name))
 }
 #[doc = "Validates every header in the block with SIMD/SWAR syntax checks and returns the first match for `name`."]
 pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Option<Span>, Error> {
@@ -142,14 +139,7 @@ fn index_headers_into_cleared<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Hea
     if hs == he {
         return Ok(&[]);
     }
-    let cnt = match crate::simd::parse_header_block_into(buf, hs, he, out, index) {
-        Ok(cnt) => cnt,
-        Err(e) => {
-            *index = HeaderIndex::empty();
-            return Err(e);
-        }
-    };
-    Ok(&out[..cnt])
+    crate::simd::parse_header_block_into(buf, hs, he, out, index).map(|cnt| &out[..cnt]).inspect_err(|_| *index = HeaderIndex::empty())
 }
 #[doc = "Scans and RFC 9110/9112-validates a [`LazyHead`] header block into `out` and populates `index` in place, returning the active header slice."]
 pub fn index_headers_into<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header], index: &mut HeaderIndex) -> Result<&'h [Header], Error> {

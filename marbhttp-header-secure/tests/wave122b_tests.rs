@@ -45,7 +45,7 @@ fn ohttp_request_and_response_roundtrip_and_bounds() {
 
     // Reject invalid enc_len / short ciphertext / truncated input
     let bad_enc = OhttpEncapsulatedRequest { enc: &[], ..req };
-    assert_eq!(encode_encapsulated_request(&bad_enc, &mut Vec::new()), Err(OhttpError::InvalidKeyConfig));
+    assert_eq!(encode_encapsulated_request(&bad_enc, &mut Vec::new()), Err(OhttpError::InvalidLength));
     let short_ct = OhttpEncapsulatedRequest { ciphertext: &[1, 2, 3], ..req };
     assert_eq!(encode_encapsulated_request(&short_ct, &mut Vec::new()), Err(OhttpError::CiphertextTooShort));
     assert_eq!(parse_encapsulated_request(&wire[..6]), Err(OhttpError::Truncated));
@@ -832,7 +832,7 @@ mod wave122b_crypto_nostd {
         trailing_list[2 + n] = 0xaa;
         assert_eq!(parse_key_configs(&trailing_list[..3 + n]).next(), Some(Err(OhttpError::TrailingBytes)));
 
-        // Encapsulated request & response: UnsupportedKem, UnsupportedKdf, UnsupportedAead, InvalidKeyConfig, CiphertextTooShort, Truncated, BufferTooSmall
+        // Encapsulated request & response: UnsupportedKem, UnsupportedKdf, UnsupportedAead, InvalidLength, CiphertextTooShort, Truncated, BufferTooSmall
         let req =
             OhttpEncapsulatedRequest { key_id: 3, kem_id: HpkeKemId::DhkemX25519HkdfSha256 as u16, kdf_id: HpkeKdfId::HkdfSha256 as u16, aead_id: HpkeAeadId::Aes256Gcm as u16, enc: &[0x11; 32], ciphertext: &[0x22; 20] };
         let mut rbuf = [0u8; 128];
@@ -841,6 +841,7 @@ mod wave122b_crypto_nostd {
         assert_eq!(encode_encapsulated_request(&OhttpEncapsulatedRequest { kem_id: 0x0099, ..req }, &mut SliceSink::new(&mut rbuf)), Err(OhttpError::UnsupportedKem));
         assert_eq!(encode_encapsulated_request(&OhttpEncapsulatedRequest { kdf_id: 0x0099, ..req }, &mut SliceSink::new(&mut rbuf)), Err(OhttpError::UnsupportedKdf));
         assert_eq!(encode_encapsulated_request(&OhttpEncapsulatedRequest { aead_id: 0x0099, ..req }, &mut SliceSink::new(&mut rbuf)), Err(OhttpError::UnsupportedAead));
+        assert_eq!(encode_encapsulated_request(&OhttpEncapsulatedRequest { enc: &[0x11; 16], ..req }, &mut SliceSink::new(&mut rbuf)), Err(OhttpError::InvalidLength));
         assert_eq!(parse_encapsulated_request(&rbuf[..20]), Err(OhttpError::Truncated));
 
         let mut bad_kdf = rbuf;
@@ -856,11 +857,12 @@ mod wave122b_crypto_nostd {
         let res = OhttpEncapsulatedResponse { response_nonce: &[0x33; 32], ciphertext: &[0x44; 16] };
         let res_n = encode_encapsulated_response(&res, HpkeAeadId::ChaCha20Poly1305, &mut SliceSink::new(&mut rbuf)).unwrap();
         assert_eq!(parse_encapsulated_response(&rbuf[..res_n], HpkeAeadId::ChaCha20Poly1305), Ok(res));
-        assert_eq!(encode_encapsulated_response(&OhttpEncapsulatedResponse { response_nonce: &[0x33; 16], ..res }, HpkeAeadId::ChaCha20Poly1305, &mut SliceSink::new(&mut rbuf)), Err(OhttpError::InvalidKeyConfig));
+        assert_eq!(encode_encapsulated_response(&OhttpEncapsulatedResponse { response_nonce: &[0x33; 16], ..res }, HpkeAeadId::ChaCha20Poly1305, &mut SliceSink::new(&mut rbuf)), Err(OhttpError::InvalidLength));
         assert_eq!(encode_encapsulated_response(&OhttpEncapsulatedResponse { ciphertext: &[0x44; 15], ..res }, HpkeAeadId::ChaCha20Poly1305, &mut SliceSink::new(&mut rbuf)), Err(OhttpError::CiphertextTooShort));
         assert_eq!(encode_encapsulated_response(&res, HpkeAeadId::ChaCha20Poly1305, &mut SliceSink::new(&mut [0u8; 8])), Err(OhttpError::BufferTooSmall));
         assert_eq!(parse_encapsulated_response(&rbuf[..10], HpkeAeadId::ChaCha20Poly1305), Err(OhttpError::Truncated));
         assert!(!OhttpError::LengthOverflow.to_string().is_empty());
+        assert!(!OhttpError::InvalidLength.to_string().is_empty());
     }
 
     #[test]
@@ -1194,6 +1196,125 @@ mod wave122b_proto_shared_alloc {
         }
         assert!(with_header_map_stack(&[], &big_hm, (false, false), |_, _| ()).is_none());
     }
+
+    #[test]
+    fn for_each_header_map_entry_spills_long_mixed_case_names_without_dropping() {
+        let mut hm = HeaderMap::new();
+        let lengths = [64usize, 65, 128, 512];
+        let mut expected_names = Vec::new();
+        for (i, &len) in lengths.iter().enumerate() {
+            let mut raw = Vec::with_capacity(len);
+            raw.extend_from_slice(b"X-Custom-");
+            while raw.len() < len {
+                let ch = if (raw.len() + i) % 2 == 0 { b'A' + ((raw.len() % 26) as u8) } else { b'a' + ((raw.len() % 26) as u8) };
+                raw.push(ch);
+            }
+            let val = format!("val-{len}");
+            if i == 2 {
+                hm.insert_sensitive(raw.as_slice(), val.as_bytes()).unwrap();
+            } else {
+                hm.insert(raw.as_slice(), val.as_bytes()).unwrap();
+            }
+            expected_names.push((raw.to_ascii_lowercase(), val.into_bytes(), if i == 2 { IndexingMode::NeverIndexed } else { IndexingMode::Indexed }));
+        }
+        // Also follow a 512-byte name with a short 12-byte mixed-case name to verify buffer reuse after heap spill.
+        hm.insert(b"X-Short-Tail", b"tail").unwrap();
+        expected_names.push((b"x-short-tail".to_vec(), b"tail".to_vec(), IndexingMode::Indexed));
+
+        let mut emitted = Vec::new();
+        let mut field_section_bytes = 0usize;
+        for_each_header_map_entry(&[(b":method", b"POST")], &hm, (false, false), |k, v, mode| {
+            // Verify every emitted custom header name is strictly lowercase ASCII.
+            assert!(!k.iter().any(|b| b.is_ascii_uppercase()), "emitted non-lowercase header name of len {}", k.len());
+            field_section_bytes += k.len() + v.len() + 32;
+            emitted.push((k.to_vec(), v.to_vec(), mode));
+        });
+
+        assert_eq!(emitted.len(), 1 + expected_names.len(), "no long mixed-case header may be silently dropped");
+        assert_eq!(emitted[0], (b":method".to_vec(), b"POST".to_vec(), IndexingMode::Indexed));
+        for (idx, exp) in expected_names.iter().enumerate() {
+            assert_eq!(&emitted[idx + 1], exp, "mismatch at custom header index {idx}");
+        }
+        // Field section size accounting must include all 64/65/128/512-byte names (cannot bypass size limits).
+        let min_expected_bytes: usize = lengths.iter().sum();
+        assert!(field_section_bytes > min_expected_bytes);
+    }
+}
+
+#[test]
+fn transcode_integrity_digest_helpers_nostd_and_alloc() {
+    use marbhttp_header_secure::transcode::{is_integrity_digest_header, INTEGRITY_DIGEST_HEADERS};
+    assert_eq!(INTEGRITY_DIGEST_HEADERS.len(), 5);
+    for &h in &INTEGRITY_DIGEST_HEADERS {
+        assert!(is_integrity_digest_header(h));
+    }
+    for mixed in [b"Digest".as_slice(), b"Repr-Digest", b"Content-Digest", b"Content-MD5", b"Unencoded-Digest", b"CONTENT-DIGEST"] {
+        assert!(is_integrity_digest_header(mixed));
+    }
+    for non_digest in [b"".as_slice(), b"content-type", b"etag", b"content-length", b"digest-extra", b"x-digest"] {
+        assert!(!is_integrity_digest_header(non_digest));
+    }
+    #[cfg(feature = "alloc")]
+    {
+        use marbhttp_header_secure::{transcode::has_integrity_digest_header, HeaderMap};
+        let mut hm = HeaderMap::new();
+        hm.insert(b"content-type", b"text/plain").unwrap();
+        assert!(!has_integrity_digest_header(&hm));
+        hm.insert(b"Repr-Digest", b"sha-256=:AAAA:").unwrap();
+        assert!(has_integrity_digest_header(&hm));
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn http1_vectored_single_pass_spill_across_1024_boundary() {
+    use marbhttp_header_secure::{
+        write_http1_request_map_vectored, write_http1_request_vectored, write_http1_response_map_vectored, write_http1_response_vectored, HeaderMap, Http1EncodeError, Http1WriteError, SecureConfig, SecureError,
+    };
+    use std::io::IoSlice;
+
+    let cfg = SecureConfig::new();
+    let body_bytes = b"payload-body";
+    let body = [IoSlice::new(body_bytes)];
+
+    for val_len in [32usize, 960, 1024, 2048, 4096] {
+        let val = vec![b'x'; val_len];
+        let hdrs: [(&[u8], &[u8]); 2] = [(b"Host", b"example.com"), (b"X-Pad", val.as_slice())];
+        let mut out_slice = Vec::new();
+        let n_slice = write_http1_request_vectored(&mut out_slice, b"POST", b"/upload", &hdrs, &body, &cfg).unwrap();
+        assert_eq!(n_slice, out_slice.len());
+        assert!(out_slice.starts_with(b"POST /upload HTTP/1.1\r\nHost: example.com\r\nX-Pad: "));
+        assert!(out_slice.ends_with(b"\r\n\r\npayload-body"));
+
+        let mut hm = HeaderMap::new();
+        hm.insert(b"host", b"example.com").unwrap();
+        hm.insert(b"x-pad", val.as_slice()).unwrap();
+        let mut out_map = Vec::new();
+        let n_map = write_http1_request_map_vectored(&mut out_map, b"POST", b"/upload", &hm, &body, &cfg).unwrap();
+        assert_eq!(n_map, out_map.len());
+        assert!(out_map.ends_with(b"\r\n\r\npayload-body"));
+
+        let mut out_resp = Vec::new();
+        let n_resp = write_http1_response_vectored(&mut out_resp, 200, &[(b"X-Pad", val.as_slice())], &body, &cfg).unwrap();
+        assert_eq!(n_resp, out_resp.len());
+        assert!(out_resp.starts_with(b"HTTP/1.1 200 OK\r\nX-Pad: "));
+        assert!(out_resp.ends_with(b"\r\n\r\npayload-body"));
+
+        let mut rhm = HeaderMap::new();
+        rhm.insert(b"x-pad", val.as_slice()).unwrap();
+        let mut out_rmap = Vec::new();
+        let n_rmap = write_http1_response_map_vectored(&mut out_rmap, 200, &rhm, &body, &cfg).unwrap();
+        assert_eq!(n_rmap, out_rmap.len());
+        assert!(out_rmap.ends_with(b"\r\n\r\npayload-body"));
+    }
+
+    // Oversized head exceeding max_head must fail without writing any bytes to the writer.
+    let small_cfg = SecureConfig::new().with_max_head(128);
+    let big_val = vec![b'z'; 200];
+    let mut untouched = Vec::new();
+    let err = write_http1_request_vectored(&mut untouched, b"GET", b"/", &[(b"Host", b"example.com"), (b"X-Big", big_val.as_slice())], &body, &small_cfg).unwrap_err();
+    assert!(matches!(err, Http1WriteError::Encode(Http1EncodeError::Security(SecureError::TooLarge))));
+    assert!(untouched.is_empty());
 }
 
 #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]

@@ -98,8 +98,27 @@ pub fn strip_range_for_transcode(req_headers: &mut crate::HeaderMap) {
     let _ = req_headers.remove(crate::KnownHeader::Range);
     let _ = req_headers.remove(crate::KnownHeader::IfRange);
 }
+/// Canonical lowercase names of HTTP integrity digest headers checked during transcoding
+/// (`Content-MD5`, `Content-Digest`, `Repr-Digest`, `Digest`, `Unencoded-Digest`).
+pub const INTEGRITY_DIGEST_HEADERS: [&[u8]; 5] = [b"content-md5", b"content-digest", b"repr-digest", b"digest", b"unencoded-digest"];
+/// Returns `true` if `name` matches any HTTP integrity digest header name (ASCII case-insensitive):
+/// `Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, or `Unencoded-Digest`.
+#[inline]
+pub fn is_integrity_digest_header(name: &[u8]) -> bool {
+    match name.len() {
+        6 => eq_ascii_ci_fast(name, b"digest"),
+        11 => eq_ascii_ci_fast(name, b"repr-digest") || eq_ascii_ci_fast(name, b"content-md5"),
+        14 => eq_ascii_ci_fast(name, b"content-digest"),
+        16 => eq_ascii_ci_fast(name, b"unencoded-digest"),
+        _ => false,
+    }
+}
+/// Returns `true` if `headers` contains any HTTP integrity digest header (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, or `Unencoded-Digest`).
 #[cfg(feature = "alloc")]
-const INTEGRITY_DIGEST_HEADERS: [&[u8]; 5] = [b"content-md5", b"content-digest", b"repr-digest", b"digest", b"unencoded-digest"];
+#[inline]
+pub fn has_integrity_digest_header(headers: &crate::HeaderMap) -> bool {
+    INTEGRITY_DIGEST_HEADERS.iter().any(|&h| headers.get(h).is_some())
+}
 #[cfg(feature = "alloc")]
 const REPRESENTATION_DIGEST_HEADERS: [&[u8]; 4] = [b"content-md5", b"content-digest", b"repr-digest", b"digest"];
 /// Applies RFC 9110 / RFC 9111 / RFC 9530 transcode header mutations to `resp_headers` atomically with respect to `Cache-Control: no-transform` enforcement.
@@ -744,7 +763,7 @@ pub fn negotiate_transcoding_headers(status_code: Option<u16>, req_headers: Opti
         content_length,
         content_range: resp_headers.get(crate::KnownHeader::ContentRange),
         etag: resp_headers.get(crate::KnownHeader::ETag),
-        has_integrity_digest: INTEGRITY_DIGEST_HEADERS.iter().any(|&h| resp_headers.get(h).is_some()),
+        has_integrity_digest: has_integrity_digest_header(resp_headers),
         available_dictionary: req_headers.and_then(|h| h.get(b"available-dictionary".as_slice())),
     };
     negotiate_transcoding(&req, policy)

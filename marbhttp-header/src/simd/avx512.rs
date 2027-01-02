@@ -126,65 +126,46 @@ pub(crate) mod avx512_only {
             Err((line_start, hcur.offset_from(hstart) as usize, sec_mask))
         }
     });
+    def_avx512_ctl_fn!(inline pub(crate) unsafe fn parse_headers_avx512_ctl_plain(b: &[u8], hs: usize, hstart: *mut Header, hend: *mut Header) -> Result<(usize, usize), (usize, usize)> {
+        // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `hstart..hend` is valid for writes.
+        unsafe { parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_NONE>(b, hs, hstart, hstart, hend, 0, None).map(|(e, c, _)| (e, c)).map_err(|(ls, w, _)| (ls, w)) }
+    });
     def_avx512_ctl_fn!(inline_dyn pub(crate) unsafe fn parse_request_native_avx512_mode<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>, try_short: bool) -> Result<usize, Error> {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `parse_req_native_body!` checks `32 <= total <= MAX_TOTAL`.
         unsafe {
             parse_req_native_body!(
                 b, o, N, try_short,
                 |ptr, total, mlen, pe, ver, hs, prev, hstart| { let _ = (ptr, total, mlen, pe, ver, hs, prev, hstart); },
-                finish_native_req_ctl(
-                    b, o, (mlen, pe, ver, prev),
-                    parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_NONE>(b, hs, hstart, hstart, hstart.add(N), 0, None).map(|(e, c, _)| (e, c)).map_err(|(ls, w, _)| (ls, w)),
-                )
+                finish_native_req_ctl(b, o, (mlen, pe, ver, prev), parse_headers_avx512_ctl_plain(b, hs, hstart, hstart.add(N)))
             )
         }
     });
     def_native_mode_pair!(req def_avx512_ctl_fn, inline_dyn, inline_dyn, pub(crate) parse_request_native_avx512, parse_request_native_avx512_batch, parse_request_native_avx512_mode, Result<usize, Error>);
-    def_avx512_ctl_fn!(inline_dyn pub(crate) unsafe fn parse_response_native_avx512_mode<const BATCH: bool>(b: &[u8], o: &mut ResponseHead, headers: &mut [Header]) -> Result<usize, Error> {
-        // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `parse_resp_native_body!` checks `32 <= total <= MAX_TOTAL`.
-        unsafe {
-            parse_resp_native_body!(b, o, headers, BATCH, parse_resp_native_long_body!(b, o, headers, |hs, hstart, hend| {
-                parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_NONE>(b, hs, hstart, hstart, hend, 0, None).map(|(e, c, _)| (e, c)).map_err(|(ls, w, _)| (ls, w))
-            }))
-        }
+    def_avx512_ctl_fn!(inline unsafe fn parse_response_native_avx512_long(b: &[u8], o: &mut ResponseHead, headers: &mut [Header]) -> Result<usize, Error> {
+        // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `32 <= total <= MAX_TOTAL`.
+        unsafe { parse_resp_native_long_body!(b, o, headers, |hs, hstart, hend| parse_headers_avx512_ctl_plain(b, hs, hstart, hend)) }
     });
-    def_avx512_ctl_fn!(inline_dyn pub(crate) unsafe fn parse_response_native_avx512(b: &[u8], o: &mut ResponseHead, headers: &mut [Header]) -> Result<usize, Error> {
-        // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller.
-        unsafe { parse_response_native_avx512_mode::<false>(b, o, headers) }
-    });
-    def_avx512_ctl_fn!(inline_dyn pub(crate) unsafe fn parse_response_native_avx512_batch(b: &[u8], o: &mut ResponseHead, headers: &mut [Header]) -> Result<usize, Error> {
-        // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller.
-        unsafe { parse_response_native_avx512_mode::<true>(b, o, headers) }
-    });
+    def_native_mode_pair!(resp def_avx512_ctl_fn, inline_dyn, inline_dyn, parse_response_native_avx512, parse_response_native_avx512_batch, parse_response_native_avx512_long);
     def_avx512_ctl_fn!(inline_dyn pub(crate) unsafe fn parse_request_secure_native_avx512_mode<const N: usize>(pre: &[u8], o: &mut crate::span::RequestN<N>, try_short: bool) -> (u64, u64) {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `parse_req_secure_native_body!` checks `32 <= total <= MAX_SECURE_NATIVE_TOTAL`.
         unsafe {
             parse_req_secure_native_body!(pre, o, N, try_short, |mlen, pe, ver, hs, hstart| {
                 let (total, ptr) = (pre.len(), pre.as_ptr());
-                let (mut scan_hs, mut hcur, mut init_sec, mut host0_valid) = (hs, hstart, 0u64, false);
-                if N >= 1 && hs + 10 <= total {
-                    let hw = read_unaligned_ptr::<u64>(ptr, hs).to_le();
-                    if is_host_colon_sp(hw) {
+                let (scan_hs, hcur, init_sec, host0_valid) = sec_native_host0_prefix!(
+                    pre, ptr, total, hs, hstart, N, 10, 38,
+                    |_hw| {
                         let rem_h = (total - hs).min(64);
                         let kh = avx512_ctl_tail_mask(rem_h);
                         let v0 = if rem_h >= 64 { _mm512_loadu_si512(ptr.add(hs).cast()) } else { _mm512_maskz_loadu_epi8(kh, ptr.add(hs).cast()) };
-                        let b0 = _mm512_mask_cmpgt_epi8_mask(kh, _mm512_set1_epi8(33), _mm512_add_epi8(v0, _mm512_set1_epi8(1))).trailing_zeros() as usize;
-                        if (7..=38).contains(&b0) && hs + b0 + 2 <= total && read_unaligned_ptr::<u16>(ptr, hs + b0).to_le() == u16::from_le_bytes(*b"\r\n") {
-                            let host_len = b0 - 6;
-                            let (raw_bad, is_dot) = host_char_masks_512(v0, kh);
-                            let len_mask = if host_len == 32 { u32::MAX } else { (1u32 << host_len) - 1 };
-                            let (bad_mask, dot_mask) = (((raw_bad >> 6) as u32) & len_mask, ((is_dot >> 6) as u32) & len_mask);
-                            let simple_valid = host_valid_simple_masks(ptr, hs + 6, host_len, bad_mask, dot_mask);
-                            if simple_valid || (((hw >> 48) as u8) != b' ' && *ptr.add(hs + b0 - 1) != b' ') {
-                                write_header_len(hstart, hs, 4, hs + 6, host_len);
-                                host0_valid = simple_valid || host_valid_from_masks(pre, hs + 6, host_len, bad_mask, dot_mask);
-                                scan_hs = hs + b0 + 2;
-                                hcur = hstart.add(1);
-                                init_sec = 1u64;
-                            }
-                        }
+                        (_mm512_mask_cmpgt_epi8_mask(kh, _mm512_set1_epi8(33), _mm512_add_epi8(v0, _mm512_set1_epi8(1))).trailing_zeros() as usize, (v0, kh))
+                    },
+                    |st, host_len| {
+                        let (raw_bad, is_dot) = host_char_masks_512(st.0, st.1);
+                        let len_mask = if host_len == 32 { u32::MAX } else { (1u32 << host_len) - 1 };
+                        let (bad_mask, dot_mask) = (((raw_bad >> 6) as u32) & len_mask, ((is_dot >> 6) as u32) & len_mask);
+                        (host_valid_simple_masks(ptr, hs + 6, host_len, bad_mask, dot_mask), bad_mask, dot_mask)
                     }
-                }
+                );
                 let res = parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_SEC_REQ>(pre, scan_hs, hstart, hcur, hstart.add(N), init_sec, None);
                 finish_secure_native_req_ctl(pre, o, mlen, pe, ver, host0_valid, res)
             })
@@ -283,9 +264,7 @@ pub(crate) mod avx512_only {
         }
     });
     def_x86_compat_pair!(def_avx512_ctl_fn, parse_request_avx512_compat, parse_response_avx512_compat, parse_headers_avx512_compat);
-    def_x86_resume_pair!(def_avx512_ctl_fn, 16, parse_request_resume_fresh_avx512_inner, parse_headers_resume_ctl_avx512_inner, |b, p, hs, he| {
-        parse_headers_avx512_ctl_core::<Header, true, CTL_HOOK_NONE>(b, p, hs, hs, he, 0, None).map(|(e, n, _)| (e, n)).map_err(|(ls, w, _)| (ls, w))
-    });
+    def_x86_resume_pair!(def_avx512_ctl_fn, 16, parse_request_resume_fresh_avx512_inner, parse_headers_resume_ctl_avx512_inner, |b, p, hs, he| parse_headers_avx512_ctl_plain(b, p, hs, he));
     def_x86_batch_tier_fns!(
         parse_requests_batch_avx512,
         parse_responses_batch_avx512,

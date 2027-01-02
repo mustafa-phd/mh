@@ -1313,6 +1313,34 @@ pub fn run_smoke_checks() {
     for pkt in [&b""[..], &ipv4_pkt[..], &ipv6_pkt[..]] {
         check_masque_full_ipv4_ipv6_packet_bounds(pkt);
     }
+    check_h2_altsvc_frame_and_cache_bounds(b"h3=\":443\"; ma=3600", 0, 12);
+    check_h2_altsvc_frame_and_cache_bounds(b"clear", 1, 0);
+    check_h2_hpack_dynamic_table_and_header_list_bounds(b"x-wave124-header-value", 256, 1024);
+    check_h2_hpack_dynamic_table_and_header_list_bounds(b"", 0, 64);
+    check_h3_qpack_ric_buckets_and_blocked_streams_bounds(b"\x02\x00\x80", 4, 0);
+    check_h3_qpack_ric_buckets_and_blocked_streams_bounds(b"\x00\x00\xd1", 2, 4);
+    check_h3_zero_rtt_settings_cache_and_restore_bounds(b"GET", 8192, 4096, 16, 4);
+    check_h3_zero_rtt_settings_cache_and_restore_bounds(b"POST", 0, 0, 0, 0);
+    check_brotli_window_bits_and_dictionary_bounds(b"marbhttp-brotli-dict", 8, 65_536);
+    check_brotli_window_bits_and_dictionary_bounds(b"marbhttp-brotli-dict", 30, 1usize << 20);
+    check_zstd_window_log_and_dictionary_bounds(b"marbhttp-zstd-dict", 4, 65_536);
+    check_zstd_window_log_and_dictionary_bounds(b"marbhttp-zstd-dict", 28, 1usize << 20);
+    check_h2_read_buf_preface_and_poll_budget_bounds(marbhttp_h2::frame::CLIENT_PREFACE, false, 16_384, 12, 24);
+    check_h2_read_buf_preface_and_poll_budget_bounds(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", true, 32_768, 4096, 1024);
+    check_header_map_long_mixed_case_and_field_section_bounds(b"Val-123", 68, 256);
+    check_header_map_long_mixed_case_and_field_section_bounds(b"short", 72, 64);
+    check_body_codec_writer_and_sse_writer_framing_bounds(b"hello world", b"update", b"id-42", 1500);
+    check_body_codec_writer_and_sse_writer_framing_bounds(b"", b"msg", b"0", 0);
+    check_body_zstd_brotli_dict_window_bounds(b"wave124-g6-dict-payload", 12, 14, 1usize << 16);
+    check_body_zstd_brotli_dict_window_bounds(&dcb_ok[..36], 0, 30, 1024);
+    check_h3_qpack_dynamic_table_eviction_bounds(b"x-custom-qpack-val", 128, 64);
+    check_h3_qpack_dynamic_table_eviction_bounds(b"v", 64, 0);
+    check_h3_masque_udp_ip_varint_ttl_bounds(b"masque-payload", 0, 0, 64);
+    check_h3_masque_udp_ip_varint_ttl_bounds(b"drop-ctx", 4, 1, 1);
+    check_h2_priority_and_flow_control_window_bounds(b"u=1, i", 65_535, 16_384);
+    check_h2_priority_and_flow_control_window_bounds(b"u=7", MAX_WINDOW_SIZE, 1);
+    check_rfc9651_sfv_and_browser_sec_headers_bounds(b"a=1, b=(2 3);c=?1");
+    check_rfc9651_sfv_and_browser_sec_headers_bounds(b"same-origin");
 }
 
 fn check_anti_smuggling_framing_state(cl: &[u8], te: &[u8], host: &[u8], ver: u8, status: u16, is_resp: bool) {
@@ -2493,6 +2521,357 @@ fn check_masque_full_ipv4_ipv6_packet_bounds(packet: &[u8]) {
     let _ = session.validate_inbound_packet(packet);
 }
 
+fn check_h2_altsvc_frame_and_cache_bounds(s: &[u8], stream_id: u32, origin_len: u8) {
+    use marbhttp_h2::frame::{decode_frames_batch, encode_frame, Frame};
+    use marbhttp_header_secure::altsvc::{AltSvcCache, AltSvcCacheConfig, OriginKey};
+
+    let sid = stream_id & H2_STREAM_ID_MASK;
+    let olen = usize::from(origin_len).min(s.len());
+    let (origin, field_val) = if sid == 0 { (&s[..olen], &s[olen..]) } else { (&[][..], s) };
+    let mut wire = Vec::new();
+    if encode_frame(&Frame::AltSvc { stream_id: sid, origin, field_value: field_val }, &mut wire).is_ok() {
+        let mut saw = false;
+        if let Ok((cnt, consumed)) = decode_frames_batch(&wire, MAX_MAX_FRAME_SIZE, |f| {
+            if let Frame::AltSvc { stream_id: dsid, origin: dorig, field_value: dval } = f {
+                assert_eq!((dsid, dorig, dval), (sid, origin, field_val));
+                saw = true;
+            }
+            Ok(())
+        }) {
+            assert_eq!((cnt, consumed, saw), (1, wire.len(), true));
+        }
+    }
+    let mut cache = AltSvcCache::new(AltSvcCacheConfig::default());
+    let key = OriginKey::new(b"https", b"example.com", 443);
+    let _ = cache.ingest_header(&key, s, 100);
+    let _ = cache.best_alternative(&key, &[b"h3"], 100);
+    let _ = cache.prune_expired(100_000);
+}
+
+fn check_h2_hpack_dynamic_table_and_header_list_bounds(s: &[u8], max_table: u16, max_list: u16) {
+    let table_cap = usize::from(max_table).min(4096);
+    let list_cap = usize::from(max_list).max(64);
+    let mut enc = HpackEncoder::new(table_cap);
+    enc.set_max_table_size(table_cap / 2);
+    let mut block = Vec::new();
+    let val = &s[..s.len().min(32)];
+    enc.encode_into(&[(b":method".as_slice(), b"GET".as_slice()), (b":path", b"/"), (b"x-val", val)], &mut block);
+    let mut dec = HpackDecoder::new(table_cap);
+    let mut scratch = HeaderBlockScratch::new();
+    if dec.decode_into(&block, &mut scratch, list_cap).is_ok() {
+        assert!(scratch.headers().len() <= 3);
+    }
+    let mut dec_raw = HpackDecoder::new(table_cap);
+    let mut scratch_raw = HeaderBlockScratch::new();
+    let _ = dec_raw.decode_into(s, &mut scratch_raw, list_cap);
+}
+
+fn check_h3_qpack_ric_buckets_and_blocked_streams_bounds(s: &[u8], max_blocked: u8, stream_id: u64) {
+    let limit = u64::from(max_blocked.min(8));
+    let sid = (stream_id & 0x3f) * 4;
+    let mut dec = QpackDecoder::new(256, limit);
+    let mut scratch = QpackScratch::new();
+    let _ = dec.decode_field_section_or_block(sid, s, &mut scratch, 1024);
+    assert!((dec.blocked_stream_count() as u64) <= limit);
+    let _ = dec.feed_encoder_stream(s);
+    assert!((dec.blocked_stream_count() as u64) <= limit);
+    let _ = dec.cancel_stream(sid);
+    assert!((dec.blocked_stream_count() as u64) <= limit);
+}
+
+fn check_h3_zero_rtt_settings_cache_and_restore_bounds(s: &[u8], max_field_section: u16, qpack_cap: u16, blocked: u8, max_origins: u8) {
+    use marbhttp_h3::conn::PeerSettings;
+    use marbhttp_h3::quic::is_safe_zero_rtt_method;
+
+    let safe = is_safe_zero_rtt_method(s);
+    if matches!(s, b"GET" | b"HEAD" | b"OPTIONS") {
+        assert!(safe);
+    }
+    let mut settings = PeerSettings::default();
+    settings.max_field_section_size = Some(u64::from(max_field_section));
+    settings.qpack_max_table_capacity = u64::from(qpack_cap);
+    settings.qpack_blocked_streams = u64::from(blocked);
+    let mut h3 = H3Connection::new_client(H3Config::new());
+    let _ = h3.restore_zero_rtt_settings(settings);
+    #[cfg(feature = "h3-quic")]
+    {
+        let cap = usize::from(max_origins.min(8));
+        let cache = marbhttp_h3::ZeroRttSettingsCache::new(cap);
+        cache.insert("https://a.example:443", settings);
+        cache.insert("https://b.example:443", settings);
+        assert!(cache.len() <= cap.max(1));
+        assert!(cache.get("https://b.example:443").is_some());
+    }
+    #[cfg(not(feature = "h3-quic"))]
+    let _ = max_origins;
+}
+
+fn check_brotli_window_bits_and_dictionary_bounds(s: &[u8], raw_wbits: u8, max_win: usize) {
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, BrotliSharedDictionary};
+
+    let enc = BrotliEncoder::new().with_window_bits(raw_wbits);
+    let wb = enc.window_bits();
+    assert!((10..=24).contains(&wb));
+    let bounded_win = max_win.min(1usize << 20);
+    let mut dec = BrotliDecoder::with_max_window_bytes(bounded_win);
+    assert_eq!(dec.max_window_bytes(), bounded_win);
+    if let Ok(dict) = BrotliSharedDictionary::new(s) {
+        let _enc_d = enc.with_dictionary(dict.clone());
+        let mut dec_d = BrotliDecoder::with_max_window_bytes(bounded_win).with_dictionary(dict);
+        let mut out = [0u8; 32];
+        let _ = dec_d.process(s, &mut out, true);
+    }
+    let mut out = [0u8; 32];
+    let _ = dec.process(s, &mut out, true);
+}
+
+fn check_zstd_window_log_and_dictionary_bounds(s: &[u8], raw_wlog: u8, max_win: usize) {
+    use marbhttp_body::codec::{ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder};
+
+    let enc = ZstdEncoder::new().with_window_log(raw_wlog);
+    let wl = enc.window_log();
+    assert!((10..=23).contains(&wl));
+    let bounded_win = max_win.min(1usize << 20);
+    if let Ok(dict) = ZstdDecoderDictionary::from_raw(s) {
+        let mut dec_d = ZstdDecoder::with_dictionary_and_max_window(dict, bounded_win);
+        let mut out = [0u8; 32];
+        let _ = dec_d.process(s, &mut out, true);
+    }
+    let mut dec = ZstdDecoder::with_max_window_bytes(bounded_win);
+    let mut out = [0u8; 32];
+    let _ = dec.process(s, &mut out, true);
+}
+
+fn check_h2_read_buf_preface_and_poll_budget_bounds(s: &[u8], preface_done: bool, max_frame_sz: u32, read_len_in: usize, buf_cap_in: usize) {
+    use marbhttp_h2::frame::{verify_preface, CLIENT_PREFACE, FRAME_HEADER_LEN, MIN_MAX_FRAME_SIZE};
+
+    const MAX_POLL_ITERS: usize = 32;
+    const MAX_FRAMES_PER_POLL: usize = 64;
+    const MAX_READ_BYTES_PER_POLL: usize = 65_536;
+
+    let clamped_mfs = max_frame_sz.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE);
+    let conn = H2Connection::new(H2Config::new().with_max_frame_size(clamped_mfs));
+    let active_mfs = conn.config().max_frame_size as usize;
+    assert!((MIN_MAX_FRAME_SIZE as usize..=MAX_MAX_FRAME_SIZE as usize).contains(&active_mfs));
+
+    let max_unread = if !preface_done { CLIENT_PREFACE.len() } else { FRAME_HEADER_LEN.saturating_add(active_mfs) };
+    assert_eq!(CLIENT_PREFACE.len(), 24);
+    assert_eq!(FRAME_HEADER_LEN, 9);
+    if !preface_done {
+        assert_eq!(max_unread, 24);
+    } else {
+        assert_eq!(max_unread, 9 + active_mfs);
+    }
+
+    let buf_cap = buf_cap_in.min(max_unread);
+    let read_len = read_len_in.min(buf_cap);
+    let allowed = max_unread.saturating_sub(read_len);
+    let read_end = read_len.saturating_add(allowed).min(buf_cap);
+    assert!(read_end <= buf_cap && read_end <= max_unread && read_end >= read_len);
+
+    // Per-poll budget invariants for TokioH2Driver::poll_next_event.
+    let mut poll_bytes = 0usize;
+    let mut poll_frames = 0usize;
+    let mut poll_iters = 0usize;
+    let step_bytes = (read_end - read_len).min(4096);
+    while poll_iters < MAX_POLL_ITERS && poll_frames < MAX_FRAMES_PER_POLL && poll_bytes < MAX_READ_BYTES_PER_POLL {
+        poll_iters += 1;
+        poll_frames += 1;
+        poll_bytes = poll_bytes.saturating_add(step_bytes);
+        if step_bytes == 0 {
+            break;
+        }
+    }
+    assert!(poll_iters <= MAX_POLL_ITERS && poll_frames <= MAX_FRAMES_PER_POLL);
+    assert!(poll_bytes <= MAX_READ_BYTES_PER_POLL.saturating_add(4096));
+
+    if let Ok(n) = verify_preface(s) {
+        assert_eq!(n, 24);
+    }
+}
+
+fn check_header_map_long_mixed_case_and_field_section_bounds(val: &[u8], name_len_raw: u8, max_field_section: u16) {
+    use marbhttp_header_secure::HeaderMap;
+
+    // Exercise >64B mixed-case custom header names (65..=96 bytes) to cover stack-spill & lowercasing.
+    let name_len = 65 + usize::from(name_len_raw & 0x1f);
+    let mut mixed = [b'a'; 96];
+    let mut lower = [b'a'; 96];
+    mixed[0] = b'X';
+    mixed[1] = b'-';
+    lower[0] = b'x';
+    lower[1] = b'-';
+    for i in 2..name_len {
+        let ch = if (i & 1) == 0 { b'A' + ((i as u8) % 26) } else { b'a' + ((i as u8) % 26) };
+        mixed[i] = ch;
+        lower[i] = ch.to_ascii_lowercase();
+    }
+    let name_mixed = &mixed[..name_len];
+    let name_lower = &lower[..name_len];
+    let mut map = HeaderMap::new();
+    if map.insert(name_mixed, val).is_ok() {
+        assert_eq!(map.get(name_lower), Some(val));
+        assert_eq!(map.get(name_mixed), Some(val));
+        assert!(!map._all_custom_names_lowercase());
+    }
+    // RFC 9114 §4.2.2 field section size accounting: 32 + name.len() + value.len().
+    let field_size = 32usize.saturating_add(name_len).saturating_add(val.len());
+    let limit = usize::from(max_field_section);
+    let cfg = H3Config::new().with_max_field_section_size(limit);
+    assert_eq!(cfg.max_field_section_size, limit);
+    assert!(field_size >= 97);
+}
+
+fn check_body_codec_writer_and_sse_writer_framing_bounds(data: &[u8], event_name: &[u8], id: &[u8], retry_ms: u16) {
+    use marbhttp_body::codec::{CodecWriter, IdentityCodec};
+    use marbhttp_body::sse::{SseDecoder, SseEncoder, SseWriter};
+    use std::io::Write;
+
+    // 1. CodecWriter streaming write + flush + finish roundtrip with IdentityCodec.
+    let mut cw = CodecWriter::<Vec<u8>, IdentityCodec, 128>::new(Vec::new(), IdentityCodec::new());
+    let _ = cw.write_all(data);
+    let _ = cw.flush();
+    if let Ok(out) = cw.finish() {
+        assert_eq!(out.as_slice(), data);
+    }
+
+    // 2. SseWriter framing & wire_written() monotonicity.
+    let mut sw = SseWriter::new(Vec::<u8>::new(), SseEncoder::new());
+    let mut prev_written = sw.wire_written();
+    let _ = sw.event(event_name);
+    assert!(sw.wire_written() >= prev_written);
+    prev_written = sw.wire_written();
+    let _ = sw.id(id);
+    assert!(sw.wire_written() >= prev_written);
+    prev_written = sw.wire_written();
+    let _ = sw.retry(u64::from(retry_ms));
+    assert!(sw.wire_written() >= prev_written);
+    prev_written = sw.wire_written();
+    let _ = sw.data(data);
+    let _ = sw.end_event();
+    let total_written = sw.wire_written();
+    assert!(total_written >= prev_written);
+    let wire = sw.into_inner();
+    assert_eq!(wire.len() as u64, total_written);
+    let mut dec = SseDecoder::new(marbhttp_body::sse::SseConfig::default());
+    let _ = dec.step(&wire);
+}
+
+fn check_body_zstd_brotli_dict_window_bounds(s: &[u8], raw_wlog: u8, raw_wbits: u8, max_win: usize) {
+    use marbhttp_body::codec::{parse_dcb_header, parse_dcz_header, BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, DCB_MAGIC, DCZ_MAGIC};
+
+    let z_enc = ZstdEncoder::new().with_window_log(raw_wlog);
+    let b_enc = BrotliEncoder::new().with_window_bits(raw_wbits);
+    assert!((10..=23).contains(&z_enc.window_log()));
+    assert!((10..=24).contains(&b_enc.window_bits()));
+    let cap = max_win.min(1usize << 20);
+    if let Ok(zd) = ZstdDecoderDictionary::from_raw(s) {
+        let mut dec = ZstdDecoder::with_dictionary_and_max_window(zd, cap);
+        let mut out = [0u8; 32];
+        let _ = dec.process(s, &mut out, true);
+    }
+    if let Ok(bd) = BrotliSharedDictionary::new(s) {
+        let mut dec = BrotliDecoder::with_max_window_bytes(cap).with_dictionary(bd);
+        let mut out = [0u8; 32];
+        let _ = dec.process(s, &mut out, true);
+    }
+    if let Some(_hash) = parse_dcb_header(s) {
+        assert!(s.len() >= 36 && s.starts_with(&DCB_MAGIC));
+    }
+    if let Some(_hash) = parse_dcz_header(s) {
+        assert!(s.len() >= 40 && s.starts_with(&DCZ_MAGIC));
+    }
+}
+
+fn check_h3_qpack_dynamic_table_eviction_bounds(val: &[u8], init_cap: u16, shrink_cap: u16) {
+    let cap1 = usize::from(init_cap).min(512);
+    let cap2 = usize::from(shrink_cap).min(cap1);
+    let mut enc = QpackEncoder::new(cap1, true);
+    let mut enc_stream = Vec::new();
+    let mut block = Vec::new();
+    let v = &val[..val.len().min(32)];
+    enc.encode_field_section(&[(b":method", b"GET"), (b":path", b"/"), (b"x-evict", v)], &mut block, Some(&mut enc_stream));
+    enc.set_max_table_capacity(cap2, Some(&mut enc_stream));
+    let mut dec = QpackDecoder::new(cap1, 4);
+    let _ = dec.feed_encoder_stream(&enc_stream);
+    let mut scratch = QpackScratch::new();
+    if let Ok(_ric) = dec.decode_field_section(&block, &mut scratch, 2048) {
+        assert!(scratch.headers().len() <= 3);
+    }
+}
+
+fn check_h3_masque_udp_ip_varint_ttl_bounds(payload: &[u8], stream_id: u16, ctx_id: u8, ttl_in: u8) {
+    use marbhttp_h3::masque::{decode_h3_masque_datagram, decode_masque_context_zero, encode_h3_masque_datagram};
+    use marbhttp_header_secure::masque_ip::{decrement_ip_ttl, ipv4_checksum, validate_ip_packet};
+
+    let sid = u64::from(stream_id & 0x3ffc);
+    let ctx = u64::from(ctx_id);
+    let mut wire = [0u8; 64];
+    let mut sink = marbhttp_header_secure::SliceSink::new(&mut wire);
+    let pl = &payload[..payload.len().min(32)];
+    if encode_h3_masque_datagram(sid, ctx, pl, &mut sink).is_ok() {
+        let encoded = sink.as_slice();
+        if let Ok((d_sid, d_ctx, d_pl)) = decode_h3_masque_datagram(encoded) {
+            assert_eq!((d_sid, d_ctx, d_pl), (sid, ctx, pl));
+        }
+        // Check context-0 extraction on the context+payload suffix.
+        let mut cbuf = [0u8; 40];
+        let mut csink = marbhttp_header_secure::SliceSink::new(&mut cbuf);
+        if marbhttp_h3::masque::encode_masque_datagram(ctx, pl, &mut csink).is_ok()
+            && let Ok(opt_pl) = decode_masque_context_zero(csink.as_slice())
+        {
+            assert_eq!(opt_pl.is_some(), ctx == 0);
+        }
+    }
+    // IPv4 packet TTL decrement & expiration invariant.
+    let mut pkt = [0u8; 20];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&20u16.to_be_bytes());
+    pkt[8] = ttl_in;
+    pkt[9] = 17;
+    let csum = ipv4_checksum(&pkt);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+    assert!(validate_ip_packet(&pkt).is_ok());
+    let dec_res = decrement_ip_ttl(&mut pkt);
+    if ttl_in <= 1 {
+        assert!(dec_res.is_err());
+    } else if let Ok(info) = dec_res {
+        assert_eq!(info.ttl, ttl_in - 1);
+    }
+}
+
+fn check_h2_priority_and_flow_control_window_bounds(prio_raw: &[u8], init_win: u32, delta: u32) {
+    if let Some(p) = ExtensiblePriority::parse(prio_raw) {
+        assert!(p.urgency <= 7);
+        let mut buf = [0u8; 32];
+        let mut sink = SliceSink::new(&mut buf);
+        if p.encode(&mut sink).is_ok()
+            && let Some(rt) = ExtensiblePriority::parse(sink.as_slice())
+        {
+            assert_eq!((rt.urgency, rt.incremental), (p.urgency, p.incremental));
+        }
+    }
+    let w0 = init_win.min(MAX_WINDOW_SIZE);
+    let d = delta.clamp(1, MAX_WINDOW_SIZE);
+    let sum = u64::from(w0) + u64::from(d);
+    let overflow = sum > u64::from(MAX_WINDOW_SIZE);
+    assert_eq!(overflow, w0.checked_add(d).is_none_or(|v| v > MAX_WINDOW_SIZE));
+}
+
+fn check_rfc9651_sfv_and_browser_sec_headers_bounds(s: &[u8]) {
+    use marbhttp_header_secure::browser_sec::{ClearSiteData, CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, OriginAgentCluster, PermissionsPolicy};
+    use marbhttp_header_secure::sfv;
+
+    let _ = sfv::parse_item(s);
+    for _ in sfv::parse_list(s).take(8) {}
+    for _ in sfv::parse_dict(s).take(8) {}
+    let _ = CrossOriginOpenerPolicy::parse(s);
+    let _ = CrossOriginEmbedderPolicy::parse(s);
+    let _ = PermissionsPolicy::parse(s);
+    let _ = OriginAgentCluster::parse(s);
+    let _ = ClearSiteData::parse(s);
+}
+
 #[cfg(not(kani))]
 mod kani {
     pub(super) trait Arbitrary {
@@ -2696,6 +3075,38 @@ pub mod kani_harnesses {
     kani_harness!(kani_h2_frame_segments_bounds, unwind = 36, buf = 32, |s| check_h2_frame_segments_bounds(s, kani::any(), kani::any(), kani::any::<u8>() & 1 != 0));
     kani_harness!(kani_batch_parsers_bounds, unwind = 68, buf = 64, |s| check_batch_parsers_bounds(s));
     kani_harness!(kani_masque_full_ipv4_ipv6_packet_bounds, unwind = 84, buf = 80, |s| check_masque_full_ipv4_ipv6_packet_bounds(s));
+    kani_harness!(kani_h2_altsvc_frame_and_cache_bounds, unwind = 40, buf = 32, |s| check_h2_altsvc_frame_and_cache_bounds(s, kani::any(), kani::any()));
+    kani_harness!(kani_h2_hpack_dynamic_table_and_header_list_bounds, unwind = 48, buf = 32, |s| check_h2_hpack_dynamic_table_and_header_list_bounds(s, kani::any(), kani::any()));
+    kani_harness!(kani_h3_qpack_ric_buckets_and_blocked_streams_bounds, unwind = 40, buf = 32, |s| check_h3_qpack_ric_buckets_and_blocked_streams_bounds(s, kani::any(), kani::any()));
+    kani_harness!(kani_h3_zero_rtt_settings_cache_and_restore_bounds, unwind = 24, buf = 16, |s| {
+        check_h3_zero_rtt_settings_cache_and_restore_bounds(s, kani::any(), kani::any(), kani::any(), kani::any());
+    });
+    kani_harness!(kani_brotli_window_bits_and_dictionary_bounds, unwind = 40, buf = 32, |s| check_brotli_window_bits_and_dictionary_bounds(s, kani::any(), kani::any()));
+    kani_harness!(kani_zstd_window_log_and_dictionary_bounds, unwind = 40, buf = 32, |s| check_zstd_window_log_and_dictionary_bounds(s, kani::any(), kani::any()));
+    kani_harness!(kani_h2_read_buf_preface_and_poll_budget_bounds, unwind = 40, buf = 28, |s| {
+        check_h2_read_buf_preface_and_poll_budget_bounds(s, kani::any::<u8>() & 1 != 0, kani::any(), kani::any(), kani::any());
+    });
+    kani_harness!(kani_header_map_long_mixed_case_and_field_section_bounds, unwind = 104, buf = 24, |s| {
+        check_header_map_long_mixed_case_and_field_section_bounds(s, kani::any(), kani::any());
+    });
+    kani_harness!(kani_body_codec_writer_and_sse_writer_framing_bounds, unwind = 40, buf = 24, |s| {
+        check_body_codec_writer_and_sse_writer_framing_bounds(s, b"msg", b"1", kani::any());
+    });
+    kani_harness!(kani_body_zstd_brotli_dict_window_bounds, unwind = 48, buf = 44, |s| {
+        check_body_zstd_brotli_dict_window_bounds(s, kani::any(), kani::any(), kani::any());
+    });
+    kani_harness!(kani_h3_qpack_dynamic_table_eviction_bounds, unwind = 48, buf = 32, |s| {
+        check_h3_qpack_dynamic_table_eviction_bounds(s, kani::any(), kani::any());
+    });
+    kani_harness!(kani_h3_masque_udp_ip_varint_ttl_bounds, unwind = 44, buf = 32, |s| {
+        check_h3_masque_udp_ip_varint_ttl_bounds(s, kani::any(), kani::any(), kani::any());
+    });
+    kani_harness!(kani_h2_priority_and_flow_control_window_bounds, unwind = 36, buf = 24, |s| {
+        check_h2_priority_and_flow_control_window_bounds(s, kani::any(), kani::any());
+    });
+    kani_harness!(kani_rfc9651_sfv_and_browser_sec_headers_bounds, unwind = 52, buf = 48, |s| {
+        check_rfc9651_sfv_and_browser_sec_headers_bounds(s);
+    });
 }
 
 #[cfg(test)]

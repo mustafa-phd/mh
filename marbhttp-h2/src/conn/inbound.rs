@@ -802,7 +802,9 @@ impl H2Connection {
         let prio = if cold_none && !self.scratch.has_priority() { StreamPriority::DEFAULT } else { self.on_request_headers_cold(stream_id) };
         let active_iws = if cold_none { self.config.initial_window_size } else { self.active_initial_window_size() };
         let seed = self.stream_hash_seed();
-        if let Some(bt) = self.queues.insert_request_stream(&mut self.streams, stream_id, (active_iws, self.remote_initial_window_size), (max_body, cl), (end_stream, method, prio), seed) {
+        if max_body <= u32::MAX as u64 {
+            self.queues.insert_request_stream_inline(&mut self.streams, stream_id, (active_iws, self.remote_initial_window_size), (max_body as u32, cl.map(|v| v as u32)), (end_stream, method, prio), seed);
+        } else if let Some(bt) = self.queues.insert_request_stream(&mut self.streams, stream_id, (active_iws, self.remote_initial_window_size), (max_body, cl), (end_stream, method, prio), seed) {
             self.insert_large_in_body_cold(stream_id, bt);
         }
         self.remote_open_streams += 1;

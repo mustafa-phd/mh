@@ -2,6 +2,16 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.web_security_cache_contracts.crate.given use
+    wsc_f7_cache_status_expires_freshness_fsm_loop-given,
+    wsc_f7_cors_method_header_mask_fsm_loop-given,
+    wsc_f7_redirect_origin_downgrade_guard_fsm_loop-given,
+    wsc_f7_pool_mux_idle_eviction_fsm_loop-given,
+    wsc_f7_vary_etag_conditional_reval_fsm_loop-given,
+    wsc_f7_hsts_csp_coop_policy_fsm_loop-given,
+    wsc_f6_proxy_status_param_len_1024_fsm_loop-given,
+    wsc_f6_redirect_sanitize_and_cred_strip_fsm_loop-given,
+    wsc_f6_cache_freshness_vary_reval_fsm_loop-given,
+    wsc_f6_altsvc_cors_csp_policy_merge_fsm_loop-given,
     wsc_altsvc_cache_ttl_evict_and_proto_fsm_loop-given,
     wsc_connection_pool_checkout_idle_evict_fsm_loop-given,
     wsc_cors_preflight_and_csp_source_policy_fsm_loop-given,
@@ -332,3 +342,63 @@ wsc_websocket_handshake_and_rfc9218_priority_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
+abbrev pub wsc_f6_proxy_status_param_len_1024_fsm_loop {𝓁} : wsc_f6_proxy_status_param_len_1024_fsm_loop-given {𝓁, _}
+wsc_f6_proxy_status_param_len_1024_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.entries ≤ now.max_entries) × (now.peak_param_len ≤ 1024);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f6_redirect_sanitize_and_cred_strip_fsm_loop {𝓁} : wsc_f6_redirect_sanitize_and_cred_strip_fsm_loop-given {𝓁, _}
+wsc_f6_redirect_sanitize_and_cred_strip_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hops ≤ now.max_hops) × (now.cred_leaks ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f6_cache_freshness_vary_reval_fsm_loop {𝓁} : wsc_f6_cache_freshness_vary_reval_fsm_loop-given {𝓁, _}
+wsc_f6_cache_freshness_vary_reval_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.entries ≤ now.max_entries) × (now.max_age_seen ≤ now.max_age_cap);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f6_altsvc_cors_csp_policy_merge_fsm_loop {𝓁} : wsc_f6_altsvc_cors_csp_policy_merge_fsm_loop-given {𝓁, _}
+wsc_f6_altsvc_cors_csp_policy_merge_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.altsvc_cnt ≤ now.max_altsvc) × (now.max_ma ≤ now.max_ma_cap) × (now.cors_origins ≤ now.max_origins) × (now.csp_dirs ≤ now.max_dirs);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+
+abbrev pub wsc_f7_cache_status_expires_freshness_fsm_loop {𝓁} : wsc_f7_cache_status_expires_freshness_fsm_loop-given {𝓁, _}
+wsc_f7_cache_status_expires_freshness_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (100 ≤ now.last_st) × (now.last_st ≤ 599) × (now.stored ≤ now.max_entries);
+  loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub wsc_f7_cors_method_header_mask_fsm_loop {𝓁} : wsc_f7_cors_method_header_mask_fsm_loop-given {𝓁, _}
+wsc_f7_cors_method_header_mask_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.method_mask ≤ 511) × (now.hdr_cnt ≤ now.max_hdrs);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f7_redirect_origin_downgrade_guard_fsm_loop {𝓁} : wsc_f7_redirect_origin_downgrade_guard_fsm_loop-given {𝓁, _}
+wsc_f7_redirect_origin_downgrade_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.statuses.now) × (now.i ≤ now.n) × (now.hops ≤ now.max_hops) × (now.downgrades ≡ 0);
+  loop-i-measure = λ now. length now.statuses - now.i;
+}
+
+abbrev pub wsc_f7_pool_mux_idle_eviction_fsm_loop {𝓁} : wsc_f7_pool_mux_idle_eviction_fsm_loop-given {𝓁, _}
+wsc_f7_pool_mux_idle_eviction_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active ≤ now.max_active) × (now.idle ≤ now.max_idle);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f7_vary_etag_conditional_reval_fsm_loop {𝓁} : wsc_f7_vary_etag_conditional_reval_fsm_loop-given {𝓁, _}
+wsc_f7_vary_etag_conditional_reval_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.checks ≤ now.n) × (now.hits ≤ now.checks);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f7_hsts_csp_coop_policy_fsm_loop {𝓁} : wsc_f7_hsts_csp_coop_policy_fsm_loop-given {𝓁, _}
+wsc_f7_hsts_csp_coop_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.rules ≤ now.max_rules) × (now.hsts_age ≤ now.max_age);
+  loop-i-measure = λ now. length now.ops - now.i;
+}

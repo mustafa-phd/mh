@@ -2,6 +2,17 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.simd_header_contracts.crate.given use
+    simd_f7_avx512_masked_tail_compat_fsm_loop-given,
+    simd_f7_avx2_ctl_resume_batch_fsm_loop-given,
+    simd_f7_sse_tier_cap_fallback_fsm_loop-given,
+    simd_f7_neon_sve2_capability_gate_fsm_loop-given,
+    simd_f7_lazy_head_scan_index_fsm_loop-given,
+    simd_f7_fused_req_resp_dispatch_fsm_loop-given,
+    simd_five_tier_bailout_resumption_fsm_loop-given,
+    simd_three_hdr_med_65_96_bounds_fsm_loop-given,
+    simd_span_block_window_equiv_fsm_loop-given,
+    simd_avx2_sse2_range_mask_tail_fsm_loop-given,
+    simd_neon_lazy_batch_checked_lookup_fsm_loop-given,
     simd_avx512_neon_nibble_lut_header_index_fsm_loop-given,
     simd_avx2_byte_ranges_parse_and_satisfy_fsm_loop-given,
     simd_swar_trim_ows_and_consume_eol_fsm_loop-given,
@@ -282,3 +293,69 @@ simd_form_unquoted_run_and_ndjson_delim_fsm_loop = record {
   loop-i-measure = λ now. length now.buf - now.i;
 }
 
+abbrev pub simd_five_tier_bailout_resumption_fsm_loop {𝓁} : simd_five_tier_bailout_resumption_fsm_loop-given {𝓁, _}
+simd_five_tier_bailout_resumption_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.tiers.now) × (now.i ≤ now.n) × (now.cursor ≤ now.total_bytes) × (now.hdrs ≤ now.max_headers);
+  loop-i-measure = λ now. length now.tiers - now.i;
+}
+
+abbrev pub simd_three_hdr_med_65_96_bounds_fsm_loop {𝓁} : simd_three_hdr_med_65_96_bounds_fsm_loop-given {𝓁, _}
+simd_three_hdr_med_65_96_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.totals.now) × (now.i ≤ now.n) × (now.med_hits ≤ now.n);
+  loop-i-measure = λ now. length now.totals - now.i;
+}
+
+abbrev pub simd_span_block_window_equiv_fsm_loop {𝓁} : simd_span_block_window_equiv_fsm_loop-given {𝓁, _}
+simd_span_block_window_equiv_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.matched ≤ now.n) × (now.mismatches ≡ 0);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub simd_avx2_sse2_range_mask_tail_fsm_loop {𝓁} : simd_avx2_sse2_range_mask_tail_fsm_loop-given {𝓁, _}
+simd_avx2_sse2_range_mask_tail_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.buf.now) × (now.i ≤ now.n) × (now.lanes ≤ now.n) × (now.clean_spans ≤ now.max_spans);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub simd_neon_lazy_batch_checked_lookup_fsm_loop {𝓁} : simd_neon_lazy_batch_checked_lookup_fsm_loop-given {𝓁, _}
+simd_neon_lazy_batch_checked_lookup_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.heads ≤ now.max_heads) × (now.probes ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+
+abbrev pub simd_f7_avx512_masked_tail_compat_fsm_loop {𝓁} : simd_f7_avx512_masked_tail_compat_fsm_loop-given {𝓁, _}
+simd_f7_avx512_masked_tail_compat_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.parsed ≤ now.total_bytes) × (now.hdrs ≤ now.max_hdrs);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f7_avx2_ctl_resume_batch_fsm_loop {𝓁} : simd_f7_avx2_ctl_resume_batch_fsm_loop-given {𝓁, _}
+simd_f7_avx2_ctl_resume_batch_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cursor ≤ now.total_bytes) × (now.heads ≤ now.max_heads);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f7_sse_tier_cap_fallback_fsm_loop {𝓁} : simd_f7_sse_tier_cap_fallback_fsm_loop-given {𝓁, _}
+simd_f7_sse_tier_cap_fallback_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.active_mask ≤ 31) × (now.fallbacks ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f7_neon_sve2_capability_gate_fsm_loop {𝓁} : simd_f7_neon_sve2_capability_gate_fsm_loop-given {𝓁, _}
+simd_f7_neon_sve2_capability_gate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.lanes ≤ now.n) × (now.cap_bits ≤ 3);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f7_lazy_head_scan_index_fsm_loop {𝓁} : simd_f7_lazy_head_scan_index_fsm_loop-given {𝓁, _}
+simd_f7_lazy_head_scan_index_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.spans ≤ now.max_spans) × (now.bytes ≤ now.total_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f7_fused_req_resp_dispatch_fsm_loop {𝓁} : simd_f7_fused_req_resp_dispatch_fsm_loop-given {𝓁, _}
+simd_f7_fused_req_resp_dispatch_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_hdrs) × (now.errs ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}

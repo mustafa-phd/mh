@@ -360,3 +360,70 @@ auth_csd_escape_byte_valid_spec b = eqb b 34 || eqb b 92
 abbrev pub auth_csd_vchar_sp_valid_spec : ℕ → Bool
 auth_csd_vchar_sp_valid_spec b = leb 32 b && leb b 126
 
+-- Wave 124-F6: HardenedResponseHeaders, ClearSiteData, Ed25519/HMAC constant-time sig_crypto
+abbrev pub auth_f6_hardened_headers_bounded_spec : ℕ → ℕ → Bool
+auth_f6_hardened_headers_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f6_hardened_conflicts_zero_spec : ℕ → Bool
+auth_f6_hardened_conflicts_zero_spec bad = eqb bad 0
+
+abbrev pub auth_f6_csd_tokens_bounded_spec : ℕ → ℕ → Bool
+auth_f6_csd_tokens_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f6_csd_escapes_valid_spec : ℕ → Bool
+auth_f6_csd_escapes_valid_spec bad = eqb bad 0
+
+abbrev pub auth_f6_ed25519_sigs_bounded_spec : ℕ → ℕ → Bool
+auth_f6_ed25519_sigs_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f6_ct_eq_mismatches_bounded_spec : ℕ → ℕ → Bool
+auth_f6_ct_eq_mismatches_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f6_hmac_blocks_bounded_spec : ℕ → ℕ → Bool
+auth_f6_hmac_blocks_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f6_hmac_digest_len_valid_spec : ℕ → Bool
+auth_f6_hmac_digest_len_valid_spec len = eqb len 32 || eqb len 48 || eqb len 64
+
+abbrev pub auth_f6_fetch_meta_decision_valid_spec : ℕ → Bool
+auth_f6_fetch_meta_decision_valid_spec d = leb d 2
+
+abbrev pub auth_f6_seed_zeroize_clean_spec : ℕ → Bool
+auth_f6_seed_zeroize_clean_spec live = eqb live 0
+
+
+abbrev pub auth_f7_fused_masked_rem_spec : ℕ → ℕ → Bool
+auth_f7_fused_masked_rem_spec rem total = leb rem total
+
+abbrev pub auth_f7_fused_masked_flags_spec : ℕ → Bool
+auth_f7_fused_masked_flags_spec flags = leb flags 63
+
+abbrev pub auth_f7_framing_fast_cold_hdrs_spec : ℕ → ℕ → Bool
+auth_f7_framing_fast_cold_hdrs_spec hdrs cap = leb hdrs cap
+
+abbrev pub auth_f7_framing_cl_bound_spec : ℕ → ℕ → Bool
+auth_f7_framing_cl_bound_spec cl max_cl = leb cl max_cl
+
+abbrev pub auth_f7_ohttp_encap_bytes_spec : ℕ → ℕ → Bool
+auth_f7_ohttp_encap_bytes_spec bytes max_bytes = leb bytes max_bytes
+
+abbrev pub auth_f7_ohttp_suites_count_spec : ℕ → ℕ → Bool
+auth_f7_ohttp_suites_count_spec suites cap = leb suites cap
+
+abbrev pub auth_f7_proxy_status_entries_spec : ℕ → ℕ → Bool
+auth_f7_proxy_status_entries_spec entries cap = leb entries cap
+
+abbrev pub auth_f7_proxy_status_param_len_spec : ℕ → Bool
+auth_f7_proxy_status_param_len_spec plen = leb plen 1024
+
+abbrev pub auth_f7_http_auth_params_spec : ℕ → ℕ → Bool
+auth_f7_http_auth_params_spec params cap = leb params cap
+
+abbrev pub auth_f7_http_auth_token68_spec : ℕ → ℕ → Bool
+auth_f7_http_auth_token68_spec tlen max_len = leb tlen max_len
+
+abbrev pub auth_f7_sig_crypto_blocks_spec : ℕ → ℕ → Bool
+auth_f7_sig_crypto_blocks_spec blocks total = leb blocks total
+
+abbrev pub auth_f7_sig_crypto_zeroized_spec : ℕ → Bool
+auth_f7_sig_crypto_zeroized_spec live = eqb live 0

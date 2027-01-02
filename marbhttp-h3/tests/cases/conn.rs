@@ -3555,6 +3555,45 @@ mod api_parity {
     }
 
     #[test]
+    fn encode_header_map_slow_enforces_validation_and_field_section_size_for_over64b_mixed_case() {
+        // 1. Outbound header validation (max_name) must reject >64B mixed-case custom header on slow path.
+        let sec = SecureConfig::new().with_max_name(80);
+        let (_c, mut s) = exchange_ctrl(crate::common::h3_cfg().with_header_security(sec));
+        let mut resp = ResponseHead::new(200).unwrap();
+        let over_limit_name = format!("X-Over-Limit-{}", "A".repeat(80)); // 93 bytes > 64 and > max_name(80)
+        resp.headers_mut().append(over_limit_name.as_bytes(), b"v").unwrap();
+        for i in 0..34usize {
+            resp.headers_mut().append(format!("X-Pad-{i:02}").as_bytes(), b"1").unwrap();
+        }
+        let mut wire = Vec::new();
+        assert_eq!(s.encode_response_head(0, &resp, &mut wire, None), Err(H3Error::HeaderSecurity(SecureError::TooLarge)));
+        assert!(wire.is_empty());
+
+        // 2. Peer SETTINGS_MAX_FIELD_SECTION_SIZE must include >64B mixed-case custom header on slow path.
+        let (mut cli, mut srv) = exchange_ctrl(crate::common::h3_cfg().with_max_field_section_size(2048));
+        // Build a request with 33 small headers (~1,500B RFC 9114 size) plus one >64B mixed-case header whose
+        // value pushes total uncompressed field section size strictly over 2048 bytes.
+        let mut req = RequestHead::new(b"GET", b"/p2-0441b059").unwrap();
+        for i in 0..33usize {
+            req.headers_mut().append(format!("x-small-{i:02}").as_bytes(), b"v").unwrap();
+        }
+        let long_mixed = format!("X-Mixed-Long-Header-{}", "B".repeat(70)); // 90 bytes > 64
+        req.headers_mut().append(long_mixed.as_bytes(), [b'z'; 600]).unwrap();
+        let mut req_wire = Vec::new();
+        assert_eq!(cli.encode_request_head(0, &req, b"https", Some(b"example.test"), &mut req_wire, None), Err(H3Error::FieldSectionTooLarge));
+        assert!(req_wire.is_empty());
+
+        // Same check on server response slow path.
+        let mut resp2 = ResponseHead::new(200).unwrap();
+        for i in 0..33usize {
+            resp2.headers_mut().append(format!("x-small-{i:02}").as_bytes(), b"v").unwrap();
+        }
+        resp2.headers_mut().append(long_mixed.as_bytes(), [b'z'; 700]).unwrap();
+        assert_eq!(srv.encode_response_head(0, &resp2, &mut req_wire, None), Err(H3Error::FieldSectionTooLarge));
+        assert!(req_wire.is_empty());
+    }
+
+    #[test]
     fn response_priority_header_parsed_on_client_and_push_responses_without_fin_leak() {
         let mut sc = QpackScratch::new();
         for (val, exp) in [(b"u=1, i".as_slice(), Some(H3Priority { urgency: 1, incremental: true })), (b"u=99, ???invalid", None)] {
