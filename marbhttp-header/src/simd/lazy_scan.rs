@@ -315,7 +315,10 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
 });
 def_avx2_fn!(
     fn blank_search_avx2(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {
-        // SAFETY: caller verified AVX2+BMI1+BMI2 and `tot >= 32`, `hs < tot <= buf.len()`.
+        if tot < 32 || hs == 0 || hs >= tot || tot > buf.len() {
+            return None;
+        }
+        // SAFETY: caller verified AVX2+BMI1+BMI2 and we verified `tot >= 32`, `1 <= hs < tot <= buf.len()`.
         unsafe { blank_search_avx2_body!(buf, hs, tot) }.map(|(at, _)| at)
     }
 );

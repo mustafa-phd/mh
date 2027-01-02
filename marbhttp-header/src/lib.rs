@@ -837,6 +837,12 @@ pub mod uri {
                 }
             }
             _ => {
+                #[cfg(not(feature = "simd-tier-override"))]
+                if ps.len() < 64
+                    && let Some(parsed) = marbhttp_header_secure::uri::_parse_abs_http_fast(ps, span.off)
+                {
+                    return Ok(parsed);
+                }
                 if let Some(parsed) = crate::simd::scan_abs_http_uri_fast(ps, span.off) {
                     return Ok(parsed);
                 }

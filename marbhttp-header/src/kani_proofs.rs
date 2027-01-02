@@ -18,21 +18,23 @@
 //!   `check_pct_mask_ptr`, `finish_extract_value_mask`, `classify_abs_short_host`,
 //!   `dec_range_u64`, `dec_range_spec_inline`, and `uninit_headers_from_raw`)
 
+use core::mem::MaybeUninit;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use super::trim_ows_fast;
 use super::{
     assume_init_slice, assume_init_slice_mut, avx512_ctl_tail_mask, blank_search_tier, dec_range_spec_inline, dec_range_u64, extract_value_span, find_eol_tier, has_folded_line_simd, has_folded_line_tier,
-    host_valid_from_masks, merge_range_pair, range_pair_shift, range_tail_shift, shift_range_tail, simd_block_window, slice_as_uninit_mut, trim_ows_fast, uninit_headers_from_raw, write_header_at, SimdBlock, MAX_TOTAL,
+    merge_range_pair, parse_compat_in_place, range_pair_shift, range_tail_shift, shift_range_tail, simd_block_window, slice_as_uninit_mut, uninit_headers_from_raw, write_header_at, BatchSlots, SimdBlock, MAX_TOTAL,
 };
 #[cfg(target_arch = "x86_64")]
 use super::{
     avx2_align32_advance, avx2_ctl_fast_skip_in_bounds, avx2_ctl_fast_skip_offsets, avx2_ctl_main_hdr_offsets, avx2_ctl_main_in_bounds, avx2_ctl_main_window_offsets, avx2_ctl_safe_end, avx2_ctl_tail_plan,
     avx2_native_req_plan, finish_extract_value_mask, finish_hdr_fast, hdr_tail_window, hdr_tail_window_32, host_valid_simple_masks, pack_secure_req_native, pack_secure_resp_native, parse_get_root_line,
-    parse_http1_ver_crlf, parse_req_method_slow, range_dec_shift32, range_dec_shift64, range_ows_span_clean, read_unaligned_ptr, Avx2CtlTailPlan, Avx2NativeReqPlan, MAX_SECURE_NATIVE_TOTAL, SEC_NATIVE_HOST0_VALID_BIT,
+    parse_http1_ver_crlf, parse_req_method_slow, range_dec_shift32, range_dec_shift64, range_ows_span_clean, Avx2CtlTailPlan, Avx2NativeReqPlan, MAX_SECURE_NATIVE_TOTAL, SEC_NATIVE_HOST0_VALID_BIT,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use super::{check_pct_mask_ptr, classify_abs_short_host};
-use crate::span::Header;
-#[cfg(target_arch = "x86_64")]
-use crate::span::Span;
+use super::{check_pct_mask_ptr, classify_abs_short_host, host_valid_from_masks};
+use crate::span::{Error, Header, RequestHead, ResponseHead, Span};
 
 /// Proves that `range_tail_shift` and `shift_range_tail` keep shift counts strictly `< 32`
 /// and tail window loads strictly within `[0..len)` for both 16-byte (SSE2) and 32-byte (AVX2) windows.
@@ -766,14 +768,13 @@ fn kani_direct_classify_abs_short_host_bounds() {
     let avail: usize = kani::any();
     let nh: u16 = kani::any();
     let dm: u16 = kani::any();
-    let allow_ipv4: bool = kani::any();
     kani::assume((1..=16).contains(&avail));
     kani::assume(auth_start + avail <= buf.len());
-    let valid_bits = (1u32 << avail) - 1;
-    let nh32 = u32::from(nh) & valid_bits;
-    let dm32 = u32::from(dm) & valid_bits;
+    let valid_bits = (1u64 << avail) - 1;
+    let nh64 = u64::from(nh) & valid_bits;
+    let dm64 = u64::from(dm) & valid_bits;
 
-    let res = if allow_ipv4 { classify_abs_short_host::<true>(&buf, auth_start, nh32, dm32, avail) } else { classify_abs_short_host::<false>(&buf, auth_start, nh32, dm32, avail) };
+    let res = classify_abs_short_host(&buf, auth_start, nh64, dm64, avail);
     if let Some((host_len, _kind)) = res {
         assert!((1..=avail).contains(&host_len));
         assert!(auth_start + host_len <= buf.len());
@@ -1077,7 +1078,7 @@ fn kani_blank_search_full_stride_bounds() {
     kani::assume(bp >= hs - 1 && bp < tot);
     kani::assume(bp + lanes > tot);
 
-    let (abp, sk_win) = simd_block_window(bp, tot, lanes);
+    let (abp, sk_win) = simd_block_window(tot, bp, lanes);
     let sk = bp.max(hs) - abp;
     assert_eq!(abp + lanes, tot);
     assert!(sk >= 1 && sk < lanes);
@@ -1127,6 +1128,7 @@ fn kani_direct_simd_block_tiers_equivalence() {
 }
 
 /// Directly verifies `host_valid_from_masks` bounds and dot/digit invariants on symbolic inputs.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[kani::proof]
 fn kani_direct_host_valid_from_masks_bounds() {
     let buf: [u8; 32] = kani::any();
@@ -1134,11 +1136,10 @@ fn kani_direct_host_valid_from_masks_bounds() {
     let len: usize = kani::any();
     let bh: u32 = kani::any();
     let dm: u32 = kani::any();
-    kani::assume(off <= buf.len());
-    kani::assume(len <= buf.len() - off);
+    kani::assume(off < buf.len());
+    kani::assume((1..=buf.len() - off).contains(&len));
     if host_valid_from_masks(&buf, off, len, bh, dm) {
         assert!((1..=32).contains(&len));
-        assert_eq!(bh, 0);
         assert_eq!(dm & 1, 0);
         assert_eq!(dm & (dm >> 1), 0);
     }

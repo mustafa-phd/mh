@@ -119,12 +119,13 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: Head
         let (lo_tbl, hi_tbl, m0f, zero) = (vld1q_u8(ALNUM_DASH_LO.as_ptr()), vld1q_u8(ALNUM_DASH_HI.as_ptr()), vdupq_n_u8(0x0f), vdupq_n_u8(0));
         let (mut line_start, mut chunk_base, mut hcur, mut sec_mask, mut skip_bit0) = (hs, hs, hstart, 0u64, 0u64);
         'main: {
-            while chunk_base + 16 <= tot {
-                let d = vld1q_u8(ptr.add(chunk_base));
-                let mut vm = neon_nibble_mask(vcltq_u8(vaddq_u8(d, v1), v33)) & !skip_bit0;
+            while chunk_base < tot {
+                let (off, shift, is_last) = if chunk_base + 16 <= tot { (chunk_base, 0usize, false) } else { (tot - 16, chunk_base - (tot - 16), true) };
+                let d = vld1q_u8(ptr.add(off));
+                let mut vm = (neon_nibble_mask(vcltq_u8(vaddq_u8(d, v1), v33)) >> (shift << 2)) & !skip_bit0;
                 if vm != 0 {
-                    let next_skip = if *ptr.add(chunk_base + 15) == b'\r' { 0xFu64 } else { 0u64 };
-                    let non_alnum = neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, d));
+                    let next_skip = if !is_last && *ptr.add(chunk_base + 15) == b'\r' { 0xFu64 } else { 0u64 };
+                    let non_alnum = neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, d)) >> (shift << 2);
                     while vm != 0 {
                         let lane = (vm.trailing_zeros() >> 2) as usize;
                         let at = chunk_base + lane;
@@ -138,15 +139,27 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: Head
                         if hcur == hend {
                             break 'main;
                         }
-                        let nlen = if line_start >= chunk_base {
-                            ((non_alnum >> ((line_start - chunk_base) << 2)).trailing_zeros() >> 2) as usize
+                        let mut nlen = if line_start >= chunk_base {
+                            let rem_d = (tot - chunk_base).min(16) - (line_start - chunk_base);
+                            let n0 = ((non_alnum >> ((line_start - chunk_base) << 2)).trailing_zeros() >> 2) as usize;
+                            if n0 < rem_d {
+                                n0
+                            } else if line_start + 16 <= tot {
+                                (neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(line_start)))).trailing_zeros() >> 2) as usize
+                            } else {
+                                break 'main;
+                            }
                         } else if line_start + 16 <= tot {
                             (neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(line_start)))).trailing_zeros() >> 2) as usize
                         } else {
-                            break 'main;
+                            let (toff, tsh) = (tot - 16, line_start - (tot - 16));
+                            ((neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(toff)))) >> (tsh << 2)).trailing_zeros() >> 2) as usize
                         };
+                        if nlen == 16 && line_start + 32 <= tot {
+                            nlen += (neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(line_start + 16)))).trailing_zeros() >> 2) as usize;
+                        }
                         let cp = line_start + nlen;
-                        if nlen == 0 || nlen >= 16 || cp + 2 >= at {
+                        if nlen.wrapping_sub(1) >= 31 || cp + 2 >= at {
                             break 'main;
                         }
                         let w = read_unaligned_ptr::<u32>(ptr, cp).to_le();
@@ -164,6 +177,9 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: Head
                     skip_bit0 = next_skip;
                 } else {
                     skip_bit0 = 0;
+                }
+                if is_last {
+                    break;
                 }
                 chunk_base += 16;
             }
