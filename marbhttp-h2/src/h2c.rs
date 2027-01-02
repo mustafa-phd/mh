@@ -170,6 +170,7 @@ fn decode_b64url_setting8_raw(c: &[u8; 8]) -> Result<(u16, u32), H2Error> {
     let lo = ((b0 as u32) << 18) | ((b1 as u32) << 12) | ((b2 as u32) << 6) | (b3 as u32);
     Ok(((hi >> 8) as u16, ((hi & 0xFF) << 24) | lo))
 }
+#[inline]
 pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, max_settings_entries: usize, eff_enc_hts: usize, mut on_ext: impl FnMut(u16, u32)) -> Result<RemoteSettingsState, H2Error> {
     let mut st = RemoteSettingsState::default_initial();
     for_each_b64url_setting(input, max_frame_size, Some(max_settings_entries), |s| match s.id {
@@ -387,7 +388,7 @@ pub(crate) struct H2cParsedMeta<'a> {
     pub(crate) is_head: bool,
     pub(crate) consumed: usize,
 }
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn precheck_h2c_upgrade(config: &H2Config, raw: &[u8]) -> Result<H2cPreLine, H2Error> {
     ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
     ensure!(config.role == H2Role::Server, H2Error::ProtocolError);
@@ -574,11 +575,14 @@ fn validate_and_lower_h2c_name_slow(dst: &mut [u8], src: &[u8]) -> Option<bool> 
 #[inline(always)]
 fn validate_and_lower_h2c_name(dst: &mut [u8], src: &[u8]) -> Option<bool> {
     const H8: u64 = 0x8080_8080_8080_8080;
+    const L7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
     (!src.is_empty()).then_some(())?;
     let ((dst_chunks, dst_rem), (src_chunks, src_rem)) = (dst[..src.len()].as_chunks_mut::<8>(), src.as_chunks::<8>());
     for (dc, &sc) in dst_chunks.iter_mut().zip(src_chunks) {
         let w = u64::from_le_bytes(sc);
-        if _swar::swar_bad_alnum8(w) != 0 {
+        let d = w ^ 0x2d2d_2d2d_2d2d_2d2d;
+        let is_dash = !(((d & L7).wrapping_add(L7) | d) & H8) & H8;
+        if (_swar::swar_bad_alnum8(w) & !is_dash) != 0 {
             return validate_and_lower_h2c_name_slow(dst, src);
         }
         let upper = w.wrapping_add(0x3f3f_3f3f_3f3f_3f3f) & !w.wrapping_add(0x2525_2525_2525_2525) & H8;
@@ -637,7 +641,7 @@ pub(crate) fn parse_h2c_upgrade_into_scratch<'a>(raw: &'a [u8], config: &H2Confi
             (false, false)
         };
         let (ns, val_sp, next_pos) = finish_h2c_scanned_line(buf, pos, cur, truncated, cfg)?;
-        let (name, value, mut keep, mut is_te_trailers) = (ns.as_slice(raw), val_sp.as_slice(raw), true, false);
+        let (name, value, mut keep, mut is_te_trailers) = (raw_name, &buf[val_sp.off as usize..val_sp.off as usize + val_sp.len as usize], true, false);
         if has_us {
             handle_h2c_underscore_hdr(&mut framing, cfg, raw, host_pair, version, name, (ns, val_sp))?;
         } else {

@@ -1000,11 +1000,15 @@ impl StreamTable {
     }
     #[inline(always)]
     pub(crate) fn reset_for_upgrade(&mut self, retain_cap: u32) {
-        let mut mask = self.inline_mask;
-        while mask != 0 {
-            let s = mask.trailing_zeros() as usize;
-            self.inline[s].sid = 0;
-            mask &= mask - 1;
+        if self.inline_mask == 1 {
+            self.inline[0].sid = 0;
+        } else {
+            let mut mask = self.inline_mask;
+            while mask != 0 {
+                let s = mask.trailing_zeros() as usize;
+                self.inline[s].sid = 0;
+                mask &= mask - 1;
+            }
         }
         self.inline_mask = 0;
         self.count = 0;
