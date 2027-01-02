@@ -306,8 +306,124 @@ impl<W: Write> BufferedWriterCore<W> {
     pub(crate) fn run_sink<E: From<io::Error> + From<CE>, CE, T>(&mut self, f: impl FnOnce(&mut VecFlushSink<'_, W>) -> Result<T, CE>) -> Result<T, E> {
         run_vec_flush_sink(&mut self.writer, &mut self.scratch, f)
     }
+    pub(crate) fn run_staged<E: From<io::Error> + From<CE>, CE, T>(&mut self, f: impl FnOnce(&mut StageSink<'_, 512>) -> Result<T, CE>) -> Result<T, E> {
+        let mut sink = StageSink::<512>::new(&mut self.scratch);
+        match f(&mut sink) {
+            Ok(v) => {
+                sink.finish(&mut self.writer)?;
+                Ok(v)
+            }
+            Err(e) => {
+                sink.discard();
+                Err(E::from(e))
+            }
+        }
+    }
     pub(crate) fn flush<E: From<io::Error>>(&mut self) -> Result<(), E> {
         self.writer.flush().map_err(E::from)
+    }
+}
+pub(crate) struct StageSink<'a, const N: usize = 512> {
+    stack: [u8; N],
+    stack_len: usize,
+    spill: &'a mut std::vec::Vec<u8>,
+    spilled: bool,
+}
+impl<'a, const N: usize> StageSink<'a, N> {
+    pub(crate) fn new(spill: &'a mut std::vec::Vec<u8>) -> Self {
+        Self { stack: [0u8; N], stack_len: 0, spill, spilled: false }
+    }
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if self.spilled {
+            self.spill.as_slice()
+        } else {
+            &self.stack[..self.stack_len]
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn spill_to_vec(&mut self, extra: usize) {
+        self.spill.clear();
+        let _ = self.spill.try_reserve(self.stack_len.saturating_add(extra));
+        self.spill.extend_from_slice(&self.stack[..self.stack_len]);
+        self.spilled = true;
+    }
+    pub(crate) fn discard(self) {
+        if self.spilled {
+            VecFlushSink::<std::io::Sink>::reset_buf(self.spill);
+        }
+    }
+    pub(crate) fn finish<W: Write>(self, writer: &mut W) -> io::Result<()> {
+        let bytes = self.as_slice();
+        let res = if bytes.is_empty() { Ok(()) } else { writer.write_all(bytes) };
+        if self.spilled {
+            VecFlushSink::<W>::reset_buf(self.spill);
+        }
+        res
+    }
+}
+impl<const N: usize> ByteSink for StageSink<'_, N> {
+    fn len(&self) -> usize {
+        if self.spilled {
+            self.spill.len()
+        } else {
+            self.stack_len
+        }
+    }
+    fn truncate(&mut self, len: usize) {
+        if self.spilled {
+            self.spill.truncate(len);
+        } else {
+            self.stack_len = self.stack_len.min(len);
+        }
+    }
+    fn reserve(&mut self, additional: usize) {
+        if self.spilled {
+            let _ = self.spill.try_reserve(additional.min(VecFlushSink::<std::io::Sink>::MAX_RETAINED_CAP));
+        }
+    }
+    fn is_unbounded(&self) -> bool {
+        true
+    }
+    fn claim_is_zero_fill(&self) -> bool {
+        self.spilled
+    }
+    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
+        if !self.spilled && self.stack_len.saturating_add(len) <= N {
+            let start = self.stack_len;
+            self.stack_len += len;
+            return Some(&mut self.stack[start..self.stack_len]);
+        }
+        if !self.spilled {
+            self.spill_to_vec(len);
+        }
+        let start = self.spill.len();
+        self.spill.resize(start.checked_add(len)?, 0);
+        Some(&mut self.spill[start..])
+    }
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        if !self.spilled && self.stack_len < N {
+            self.stack[self.stack_len] = byte;
+            self.stack_len += 1;
+            return Ok(());
+        }
+        if !self.spilled {
+            self.spill_to_vec(1);
+        }
+        self.spill.push(byte);
+        Ok(())
+    }
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        if !self.spilled && self.stack_len.saturating_add(bytes.len()) <= N {
+            self.stack[self.stack_len..self.stack_len + bytes.len()].copy_from_slice(bytes);
+            self.stack_len += bytes.len();
+            return Ok(());
+        }
+        if !self.spilled {
+            self.spill_to_vec(bytes.len());
+        }
+        self.spill.extend_from_slice(bytes);
+        Ok(())
     }
 }
 macro_rules! impl_stream_writer_accessors {

@@ -1698,3 +1698,32 @@ fn multipart_rule_session_and_cd_parity() {
     dec.reset();
     assert_eq!(collect_multipart_bounded_with_rules(&mut dec, b"--b\r\nContent-Disposition: form-data; name=\"field_19\"\r\n\r\n12345\r\n--b--\r\n", 1024, &rules), Err(MultipartError::PartBodyTooLarge));
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn std_multipart_writer_stack_staging_small_and_spill_headers() {
+    use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartWriter};
+    use std::io::Write as _;
+
+    let mut mw = MultipartWriter::new(Vec::new(), b"stage-bnd").unwrap();
+    // Small headers (< 512B): stays entirely on the stack via StageSink<512>.
+    mw.write_form_field(b"small", b"value-1").unwrap();
+    {
+        let mut p = mw.start_form_part(b"file_small", Some(b"a.txt"), Some(b"text/plain"), [(b"x-tag".as_slice(), b"ok".as_slice())]).unwrap();
+        p.write_all(b"small-body").unwrap();
+    }
+    // Oversized header (> 512B): spills cleanly from StageSink<512> to heap buffer.
+    let long_val = vec![b'h'; 700];
+    {
+        let mut p = mw.start_form_part(b"file_spill", Some(b"big.bin"), Some(b"application/octet-stream"), [(b"x-large".as_slice(), long_val.as_slice())]).unwrap();
+        p.write_all(b"spill-body").unwrap();
+    }
+    let wire = mw.finish().unwrap();
+    let cfg = MultipartConfig::new().with_max_part_header_line(1024).with_max_header_bytes_per_part(2048);
+    let mut dec = MultipartDecoder::new(b"stage-bnd", cfg).unwrap();
+    let parts = dec.collect_bounded(&wire, 4096).unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!((parts[0].name.as_deref(), parts[0].body.as_slice()), (Some(b"small".as_slice()), b"value-1".as_slice()));
+    assert_eq!((parts[1].name.as_deref(), parts[1].body.as_slice()), (Some(b"file_small".as_slice()), b"small-body".as_slice()));
+    assert_eq!((parts[2].name.as_deref(), parts[2].body.as_slice()), (Some(b"file_spill".as_slice()), b"spill-body".as_slice()));
+}

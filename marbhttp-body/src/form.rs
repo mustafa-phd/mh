@@ -799,6 +799,76 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         self.field_inner(name, value, self.policy.limits().as_ref(), out)
     }
     #[cfg(feature = "std")]
+    fn stream_escaped_staged<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], (nf, vf): (usize, usize), need_amp: bool, writer: &mut W) -> Result<usize, FormWriteError> {
+        struct StackWriteSink<'a, W> {
+            writer: &'a mut W,
+            buf: [u8; 2048],
+            pos: usize,
+            total: usize,
+            err: Option<std::io::Error>,
+        }
+        impl<W: std::io::Write> StackWriteSink<'_, W> {
+            fn flush_buf(&mut self) -> Result<(), crate::SinkOverflow> {
+                if self.pos > 0 {
+                    if let Err(e) = self.writer.write_all(&self.buf[..self.pos]) {
+                        self.err = Some(e);
+                        return Err(crate::SinkOverflow);
+                    }
+                    self.pos = 0;
+                }
+                Ok(())
+            }
+        }
+        impl<W: std::io::Write> ByteSink for StackWriteSink<'_, W> {
+            fn len(&self) -> usize {
+                self.total
+            }
+            fn truncate(&mut self, _len: usize) {}
+            fn try_push(&mut self, byte: u8) -> Result<(), crate::SinkOverflow> {
+                if self.pos == self.buf.len() {
+                    self.flush_buf()?;
+                }
+                self.buf[self.pos] = byte;
+                self.pos += 1;
+                self.total += 1;
+                Ok(())
+            }
+            fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), crate::SinkOverflow> {
+                if self.pos + bytes.len() <= self.buf.len() {
+                    self.buf[self.pos..self.pos + bytes.len()].copy_from_slice(bytes);
+                    self.pos += bytes.len();
+                    self.total += bytes.len();
+                    return Ok(());
+                }
+                self.flush_buf()?;
+                if bytes.len() < self.buf.len() {
+                    self.buf[..bytes.len()].copy_from_slice(bytes);
+                    self.pos = bytes.len();
+                } else if let Err(e) = self.writer.write_all(bytes) {
+                    self.err = Some(e);
+                    return Err(crate::SinkOverflow);
+                }
+                self.total += bytes.len();
+                Ok(())
+            }
+        }
+        let mut sink = StackWriteSink { writer, buf: [0u8; 2048], pos: 0, total: 0, err: None };
+        let res = (|| -> Result<(), FE> {
+            if need_amp {
+                sink.try_push(b'&')?;
+            }
+            encode_component_inner::<false, _>(name, nf, false, false, b"", &mut sink)?;
+            sink.try_push(b'=')?;
+            encode_component_inner::<false, _>(value, vf, false, false, b"", &mut sink)?;
+            sink.flush_buf().map_err(FE::from)
+        })();
+        if let Some(io_e) = sink.err {
+            return Err(FormWriteError::Io(io_e));
+        }
+        res.map_err(FormWriteError::Form)?;
+        Ok(self.commit_field(sink.total))
+    }
+    #[cfg(feature = "std")]
     #[doc = "Encodes and writes one `(name, value)` pair directly to `writer` using stack staging or zero-copy vectored [`std::io::IoSlice`] I/O."]
     pub fn write_field_vectored<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], writer: &mut W) -> Result<usize, FormWriteError> {
         let cfg = self.policy.limits();
@@ -818,7 +888,40 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
             }
             return Ok(self.commit_field(total));
         }
-        crate::io::write_staged(writer, |e| *e == FE::SinkOverflow, |out| self.field_inner(name, value, cfg.as_ref(), out))
+        if let Some(ref c) = cfg {
+            let worst = (base as u64)
+                .saturating_add(name.len() as u64)
+                .saturating_add(((name.len() - nf) as u64).saturating_mul(2))
+                .saturating_add(value.len() as u64)
+                .saturating_add(((value.len() - vf) as u64).saturating_mul(2));
+            if worst <= 512 {
+                let mut stack = [0u8; 512];
+                let mut sink = crate::SliceSink::new(&mut stack);
+                if need_amp {
+                    sink.try_push(b'&').map_err(FE::from)?;
+                }
+                encode_component_inner::<true, _>(name, nf, c.reject_nul, c.require_utf8, value, &mut sink)?;
+                sink.try_push(b'=').map_err(FE::from)?;
+                encode_component_inner::<true, _>(value, vf, c.reject_nul, c.require_utf8, b"", &mut sink)?;
+                let n = sink.len();
+                bail_if!((n as u64) > rem_budget, FormWriteError::Form(FE::TotalBytesTooLarge));
+                writer.write_all(&stack[..n])?;
+                return Ok(self.commit_field(n));
+            }
+            if c.reject_nul || c.require_utf8 || worst > rem_budget {
+                let (nlen, nnul, nhi) = Self::scan_overflow_part(&name[nf..]);
+                let (vlen, vnul, vhi) = Self::scan_overflow_part(&value[vf..]);
+                let total = (base as u64).saturating_add(nf as u64).saturating_add(nlen).saturating_add(vf as u64).saturating_add(vlen);
+                if c.reject_nul && (nnul || vnul) {
+                    return Err(FormWriteError::Form(FE::NullByte));
+                }
+                if c.require_utf8 && ((nhi && core::str::from_utf8(&name[nf..]).is_err()) || (vhi && core::str::from_utf8(&value[vf..]).is_err())) {
+                    return Err(FormWriteError::Form(FE::InvalidUtf8));
+                }
+                bail_if!(total > rem_budget, FormWriteError::Form(FE::TotalBytesTooLarge));
+            }
+        }
+        self.stream_escaped_staged(name, value, (nf, vf), need_amp, writer)
     }
 }
 #[doc = "Streaming `application/x-www-form-urlencoded` encoder interface shared by [`FormEncoder`] and hardened wrappers (such as `SecureFormEncoder`)."]

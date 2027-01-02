@@ -2243,9 +2243,85 @@ fn write_zstd_frame_header<W: super::BitOut>(out: &mut W, checksum: bool, dict_i
         Some(sz) => out.push_slice(&sz.to_le_bytes()),
     }
 }
+#[inline(always)]
+fn write_zstd_frame_header_slice(dst: &mut [u8], checksum: bool, content_size: Option<u64>, window_log: u8) -> usize {
+    let mut out = super::SliceOut::<false>::new(dst);
+    write_zstd_frame_header(&mut out, checksum, None, false, content_size, window_log);
+    out.pos
+}
+#[inline(always)]
+const fn zstd_frame_header_len(fcs_val: Option<u64>) -> usize {
+    match fcs_val {
+        None => 6,
+        Some(v) if v <= 255 => 6,
+        Some(v) if v <= 65_791 => 7,
+        Some(v) if v <= u32::MAX as u64 => 10,
+        Some(_) => 14,
+    }
+}
+#[inline(always)]
+fn zstd_is_rle_or_raw(src: &[u8], level: super::CompressionLevel) -> (bool, bool) {
+    let is_rle = !src.is_empty() && (src.len() == 1 || (src[0] == src[1] && src.iter().all(|&b| b == src[0])));
+    let is_raw = src.is_empty() || level.is_none() || src.len() < 16;
+    (is_rle, is_raw)
+}
 const ENC_MIN_WINDOW_LOG: u8 = 10;
 const ENC_DEFAULT_WINDOW_LOG: u8 = 18;
 const ENC_MAX_WINDOW_LOG: u8 = 23; // 8 MiB, matches DEFAULT_MAX_ZSTD_WINDOW_BYTES
+const ENC_LARGE_MAX_WINDOW_LOG: u8 = 27; // 128 MiB RFC 8878 interoperability window cap
+const LDM_HASH_BITS: usize = 16;
+const LDM_MIN_MATCH: usize = 64;
+#[derive(Clone, Debug)]
+struct ZstdLdmTable {
+    table: Vec<u32>,
+}
+impl ZstdLdmTable {
+    fn new() -> Self {
+        Self { table: alloc::vec![0u32; 1usize << LDM_HASH_BITS] }
+    }
+    #[inline(always)]
+    fn hash64(src: &[u8]) -> usize {
+        let a = u64::from_le_bytes([src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7]]);
+        let b = u64::from_le_bytes([src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23]]);
+        let c = u64::from_le_bytes([src[32], src[33], src[34], src[35], src[36], src[37], src[38], src[39]]);
+        let d = u64::from_le_bytes([src[48], src[49], src[50], src[51], src[52], src[53], src[54], src[55]]);
+        let h = (a ^ b.rotate_left(17) ^ c.rotate_left(31) ^ d.rotate_left(47)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h >> (64 - LDM_HASH_BITS)) as usize
+    }
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.table.fill(0);
+    }
+    #[inline(always)]
+    fn probe_and_insert(&mut self, win: &[u8], pos: usize, end: usize, win_base: u32, win_size: usize) -> Option<(usize, usize)> {
+        if pos + LDM_MIN_MATCH > end {
+            return None;
+        }
+        let idx = Self::hash64(&win[pos..pos + LDM_MIN_MATCH]);
+        let cur = win_base.wrapping_add(pos as u32);
+        let prev = self.table[idx];
+        self.table[idx] = cur;
+        if prev >= win_base && prev < cur {
+            let cand = (prev - win_base) as usize;
+            let dist = pos - cand;
+            if dist > 0 && dist <= win_size && win[cand..cand + LDM_MIN_MATCH] == win[pos..pos + LDM_MIN_MATCH] {
+                let max_m = (end - pos).min(131_074);
+                return Some((match_len_u64(win, cand, pos, LDM_MIN_MATCH, max_m), dist));
+            }
+        }
+        None
+    }
+    #[inline(always)]
+    fn insert_range(&mut self, win: &[u8], start: usize, len: usize, end: usize, win_base: u32) {
+        let mut p = start + 16;
+        let lim = (start + len).min(end.saturating_sub(LDM_MIN_MATCH));
+        while p < lim {
+            let idx = Self::hash64(&win[p..p + LDM_MIN_MATCH]);
+            self.table[idx] = win_base.wrapping_add(p as u32);
+            p += 16;
+        }
+    }
+}
 const ENC_WINDOW_SIZE: usize = 256 * 1024;
 const ENC_HASH_BITS: usize = 15;
 type ZstdHashChain = HashChain<ENC_HASH_BITS, ENC_WINDOW_SIZE, ENC_WINDOW_SIZE, 131_074>;
@@ -3096,6 +3172,7 @@ struct ZstdEncInner {
     oneshot_htab: super::OneshotHtab,
     entropy: Option<Box<ZstdEncEntropyState>>,
     entropy_staging: Option<Box<ZstdEncEntropyState>>,
+    ldm_table: Option<Box<ZstdLdmTable>>,
     dict_entropy_mask: u8,
 }
 const _: () = assert!(core::mem::size_of::<ZstdEncInner>() <= 2800);
@@ -3120,6 +3197,7 @@ impl ZstdEncInner {
             oneshot_htab: super::OneshotHtab::new(),
             entropy: None,
             entropy_staging: None,
+            ldm_table: None,
             dict_entropy_mask: 0,
         }
     }
@@ -3142,7 +3220,13 @@ impl ZstdEncInner {
             e.clear();
         }
         self.dict_entropy_mask = 0;
+        let old_base = self.win_base;
         self.hc.reset_advance(&mut self.win_base, used);
+        if self.win_base < old_base
+            && let Some(ref mut ldm) = self.ldm_table
+        {
+            ldm.clear();
+        }
         self.hasher.reset();
         self.seed_from_dict();
     }
@@ -3174,7 +3258,7 @@ impl ZstdEncInner {
             out.push_byte((len >> 12) as u8);
         }
     }
-    fn try_compress_block(&mut self, level: super::CompressionLevel, window_log: u8, last: bool) -> bool {
+    fn try_compress_block(&mut self, level: super::CompressionLevel, window_log: u8, ldm_enabled: bool, last: bool) -> bool {
         let max_chain = level.max_chain();
         let win_size = 1usize << window_log;
         let start = self.block_start;
@@ -3186,6 +3270,9 @@ impl ZstdEncInner {
         let use_prev = max_chain > 1;
         let hc_win = if last && start == 0 { raw_len.min(win_size) } else { win_size };
         self.hc.ensure_tables_for(use_prev, hc_win);
+        if ldm_enabled && self.ldm_table.is_none() {
+            self.ldm_table = Some(Box::new(ZstdLdmTable::new()));
+        }
         self.literals.clear();
         self.seqs.clear();
         let saved_rep = self.rep_offsets;
@@ -3198,6 +3285,7 @@ impl ZstdEncInner {
         let mut matched_bytes = 0usize;
         let dict_inner = self.dict.as_ref().map(|d| &*d.inner);
         let dict_slid = self.dict_slid;
+        let mut ldm_ref = if ldm_enabled { self.ldm_table.as_deref_mut() } else { None };
         while pos + 4 <= end {
             let cand = self.hc.insert(win, pos, win_base, use_prev, win_size);
             let mut best = (0usize, 0usize);
@@ -3221,15 +3309,27 @@ impl ZstdEncInner {
                     }
                 }
             }
+            if let Some(ldm) = ldm_ref.as_deref_mut()
+                && let Some((llen, ldist)) = ldm.probe_and_insert(win, pos, end, win_base, win_size)
+                && llen > best.0
+            {
+                best = (llen, ldist);
+            }
             let (mut best_len, mut best_dist) =
                 self.hc.probe_with_dict(win, (pos, win_base, cand), best, dict_inner.map(|d| (&d.hc, d.prefix.as_slice(), dict_slid)), false, super::ProbeLimits { max_chain, max_dist: win_size });
-            // 1-byte lazy matching at High/Best levels for stronger compression ratio.
+            // Lazy matching at High (1-byte) and Best (2-byte) levels for stronger compression ratio.
             if level.as_level() >= 7
                 && best_len >= 4
                 && let Some(next_best) = self.hc.try_lazy_match(win, (pos, end, win_base), use_prev, max_chain, (best_len, best_len), win_size)
             {
                 pos += 1;
                 (best_len, best_dist) = next_best;
+                if level.as_level() >= 9
+                    && let Some(next2) = self.hc.try_lazy_match(win, (pos, end, win_base), use_prev, max_chain, (best_len, best_len), win_size)
+                {
+                    pos += 1;
+                    (best_len, best_dist) = next2;
+                }
             }
             if best_len >= 4 || (best_len >= 3 && best_dist == r0) {
                 misses = 0;
@@ -3237,6 +3337,9 @@ impl ZstdEncInner {
                 push_zstd_seq(win, (anchor, pos), (best_len, best_dist), &mut rep, &mut self.literals, &mut self.seqs);
                 // Insert a few intermediate positions into hash table for better chaining
                 self.hc.insert_intermediate(win, pos, best_len, win_base, use_prev, win_size);
+                if let Some(ldm) = ldm_ref.as_deref_mut() {
+                    ldm.insert_range(win, pos, best_len, end, win_base);
+                }
                 pos += best_len;
                 anchor = pos;
             } else {
@@ -3465,7 +3568,7 @@ impl ZstdEncInner {
         upd.of = of_mode.seq_action();
         upd.ml = ml_mode.seq_action();
     }
-    fn flush_block(&mut self, level: super::CompressionLevel, window_log: u8, last: bool) {
+    fn flush_block(&mut self, level: super::CompressionLevel, window_log: u8, ldm_enabled: bool, last: bool) {
         let raw_len = self.window.len() - self.block_start;
         if raw_len == 0 {
             Self::push_block_header(&mut self.out_buf, last, 0, 0);
@@ -3478,13 +3581,19 @@ impl ZstdEncInner {
         {
             Self::push_block_header(&mut self.out_buf, last, 1, raw_len);
             self.out_buf.push(b);
-        } else if max_chain > 0 && self.try_compress_block(level, window_log, last) {
+        } else if max_chain > 0 && self.try_compress_block(level, window_log, ldm_enabled, last) {
             // Compressed block and its 3-byte header were written directly into `self.out_buf`.
         } else {
             Self::push_block_header(&mut self.out_buf, last, 0, raw_len);
             self.out_buf.extend_from_slice(&self.window[self.block_start..]);
         }
+        let old_base = self.win_base;
         self.hc.slide_window_tracked(&mut self.window, &mut self.block_start, &mut self.win_base, &mut self.dict_slid, 1usize << window_log);
+        if self.win_base < old_base
+            && let Some(ref mut ldm) = self.ldm_table
+        {
+            ldm.clear();
+        }
     }
     #[inline(always)]
     fn finish_oneshot_frame(src: &[u8], mut pos: usize, checksum: bool, dst: &mut [u8]) -> usize {
@@ -3501,10 +3610,7 @@ impl ZstdEncInner {
         p + 3 + src.len()
     }
     fn write_oneshot_raw_or_rle_direct(src: &[u8], fcs_val: Option<u64>, window_log: u8, checksum: bool, is_rle: bool, dst: &mut [u8]) -> usize {
-        let p = match fcs_val {
-            Some(v) => ZstdEncoder::write_oneshot_frame_header(dst, v, checksum),
-            None => ZstdEncoder::write_streaming_frame_header_no_fcs(dst, window_log, checksum),
-        };
+        let p = write_zstd_frame_header_slice(dst, checksum, fcs_val, window_log);
         let end_pos = if is_rle {
             dst[p..p + 3].copy_from_slice(&encode_block_header(true, 1, src.len()));
             dst[p + 3] = src[0];
@@ -3520,10 +3626,7 @@ impl ZstdEncInner {
         (literals, seqs, huff_tmp): (&mut Vec<u8>, &[ZstdSeq], &mut Vec<u8>), dst: &mut [u8],
     ) -> usize {
         let checksum_len = usize::from(checksum) * 4;
-        let p = match fcs_val {
-            Some(v) => ZstdEncoder::write_oneshot_frame_header(dst, v, checksum),
-            None => ZstdEncoder::write_streaming_frame_header_no_fcs(dst, window_log, checksum),
-        };
+        let p = write_zstd_frame_header_slice(dst, checksum, fcs_val, window_log);
         let mut end_pos = 0usize;
         if !seqs.is_empty() && matched_bytes > seqs.len() * 2 + 8 {
             if anchor < src.len() {
@@ -3555,21 +3658,15 @@ impl ZstdEncInner {
         }
         Self::finish_oneshot_frame(src, end_pos, checksum, dst)
     }
-    fn try_encode_buffered_oneshot(&mut self, level: super::CompressionLevel, window_log: u8, checksum: bool, content_size: Option<u64>, output: &mut [u8], out_pos: &mut usize) -> Option<bool> {
+    fn try_encode_buffered_oneshot(&mut self, (level, window_log, checksum, ldm_enabled): (super::CompressionLevel, u8, bool, bool), content_size: Option<u64>, output: &mut [u8], out_pos: &mut usize) -> Option<bool> {
         let src_len = self.window.len();
         if src_len > MAX_BLOCK_SIZE {
             return None;
         }
         let fcs_val = content_size.or_else(|| (src_len <= 4096).then_some(src_len as u64));
         let checksum_len = usize::from(checksum) * 4;
-        let hdr_len = match fcs_val {
-            None => 6,
-            Some(v) if v <= 255 => 6,
-            Some(v) if v <= 65_791 => 7,
-            Some(_) => 9,
-        };
-        let is_rle = !self.window.is_empty() && (src_len == 1 || (self.window[0] == self.window[1] && self.window.iter().all(|&b| b == self.window[0])));
-        let is_raw = self.window.is_empty() || level.is_none() || src_len < 16;
+        let hdr_len = zstd_frame_header_len(fcs_val);
+        let (is_rle, is_raw) = zstd_is_rle_or_raw(&self.window, level);
         if is_rle || is_raw {
             let needed = hdr_len + 3 + if is_rle { 1 } else { src_len } + checksum_len;
             if *out_pos == 0 && output.len() >= needed {
@@ -3581,7 +3678,7 @@ impl ZstdEncInner {
             self.out_buf.truncate(p);
             return Some(false);
         }
-        if level.as_level() >= 7 || (level.as_level() >= 4 && src_len > super::ONESHOT_LZ77_MAX_U16_LEN) {
+        if ldm_enabled || level.as_level() >= 7 || (level.as_level() >= 4 && src_len > super::ONESHOT_LZ77_MAX_U16_LEN) {
             return None;
         }
         let needed = hdr_len + 3 + src_len + checksum_len;
@@ -3627,6 +3724,7 @@ pub struct ZstdEncoder {
     level: super::CompressionLevel,
     checksum: bool,
     window_log: u8,
+    ldm: bool,
     content_size: Option<u64>,
     inner: Option<Box<ZstdEncInner>>,
 }
@@ -3664,7 +3762,7 @@ impl ZstdEncoder {
     /// Creates a new streaming RFC 8878 Zstandard encoder with the given [`super::CompressionLevel`] and XXH64 content checksum enabled.
     pub fn with_level(level: super::CompressionLevel) -> Self {
         let window_log = if level.as_level() >= 6 { 22 } else { ENC_DEFAULT_WINDOW_LOG };
-        Self { state: ZstdEncState::Header, level, checksum: true, window_log, content_size: None, inner: None }
+        Self { state: ZstdEncState::Header, level, checksum: true, window_log, ldm: false, content_size: None, inner: None }
     }
     /// Configures the RFC 8878 LZ77 sliding window size as a power of two (`10..=23`, i.e., 1 KiB to 8 MiB, clamped to `10..=23` to stay within [`DEFAULT_MAX_ZSTD_WINDOW_BYTES`]).
     pub const fn with_window_log(mut self, window_log: u8) -> Self {
@@ -3677,7 +3775,29 @@ impl ZstdEncoder {
         };
         self
     }
-    /// Returns the configured RFC 8878 window log (`10..=23`).
+    /// Configures an extended RFC 8878 LZ77 sliding window size as a power of two (`10..=27`, i.e., 1 KiB to 128 MiB, clamped to `10..=27`).
+    ///
+    /// Decoders consuming frames with `window_log > 23` must raise their window limit via [`ZstdDecoder::with_max_window_bytes`].
+    pub const fn with_large_window_log(mut self, window_log: u8) -> Self {
+        self.window_log = if window_log < ENC_MIN_WINDOW_LOG {
+            ENC_MIN_WINDOW_LOG
+        } else if window_log > ENC_LARGE_MAX_WINDOW_LOG {
+            ENC_LARGE_MAX_WINDOW_LOG
+        } else {
+            window_log
+        };
+        self
+    }
+    /// Enables or disables Long Distance Matching (LDM) for finding >= 64-byte matches across large sliding windows (default: `false`).
+    pub const fn with_long_distance_matching(mut self, enabled: bool) -> Self {
+        self.ldm = enabled;
+        self
+    }
+    /// Returns whether Long Distance Matching (LDM) is enabled.
+    pub const fn long_distance_matching(&self) -> bool {
+        self.ldm
+    }
+    /// Returns the configured RFC 8878 window log (`10..=27`).
     pub const fn window_log(&self) -> u8 {
         self.window_log
     }
@@ -3712,31 +3832,6 @@ impl ZstdEncoder {
     pub const fn checksum(&self) -> bool {
         self.checksum
     }
-    #[inline(always)]
-    fn write_streaming_frame_header_no_fcs(dst: &mut [u8], window_log: u8, checksum: bool) -> usize {
-        dst[0..4].copy_from_slice(&ZSTD_MAGIC.to_le_bytes());
-        dst[4] = u8::from(checksum) << 2;
-        dst[5] = window_log.saturating_sub(10) << 3;
-        6
-    }
-    #[inline(always)]
-    fn write_oneshot_frame_header(dst: &mut [u8], fcs_val: u64, checksum: bool) -> usize {
-        dst[0..4].copy_from_slice(&ZSTD_MAGIC.to_le_bytes());
-        let cflag = u8::from(checksum) << 2;
-        if fcs_val <= 255 {
-            dst[4] = 0x20 | cflag;
-            dst[5] = fcs_val as u8;
-            6
-        } else if fcs_val <= 65_791 {
-            dst[4] = 0x60 | cflag;
-            dst[5..7].copy_from_slice(&((fcs_val - 256) as u16).to_le_bytes());
-            7
-        } else {
-            dst[4] = 0xA0 | cflag;
-            dst[5..9].copy_from_slice(&(fcs_val as u32).to_le_bytes());
-            9
-        }
-    }
     #[inline]
     fn try_encode_oneshot(&mut self, input: &[u8], output: &mut [u8]) -> Option<Result<CodecProgress, CE>> {
         if let Some(expected) = self.content_size
@@ -3748,17 +3843,10 @@ impl ZstdEncoder {
             return None;
         }
         let (fcs_val, single_seg, checksum_len) = (self.content_size.unwrap_or(input.len() as u64), input.len() <= MAX_BLOCK_SIZE, usize::from(self.checksum) * 4);
-        let hdr_len = if fcs_val <= 255 {
-            6
-        } else if fcs_val <= 65_791 {
-            7
-        } else {
-            10
-        };
+        let hdr_len = zstd_frame_header_len(Some(fcs_val));
         // Ultra-fast single-block Raw/RLE path without allocating ZstdEncInner.
         if single_seg {
-            let is_rle = !input.is_empty() && (input.len() == 1 || (input[0] == input[1] && input.iter().all(|&b| b == input[0])));
-            let is_raw = input.is_empty() || self.level.is_none() || input.len() < 16;
+            let (is_rle, is_raw) = zstd_is_rle_or_raw(input, self.level);
             if is_rle || is_raw {
                 let payload_len = if is_rle { 1 } else { input.len() };
                 if output.len() < hdr_len + 3 + payload_len + checksum_len {
@@ -3769,8 +3857,8 @@ impl ZstdEncoder {
                 return Some(Ok(CodecProgress { consumed: input.len(), produced: p, finished: true }));
             }
         }
-        // High/best levels, default payloads > 64 KiB, or multi-block payloads use continuous ZstdHashChain in the streaming path.
-        if !single_seg || self.level.as_level() >= 7 || (self.level.as_level() >= 4 && input.len() > super::ONESHOT_LZ77_MAX_U16_LEN) {
+        // High/best levels, LDM, default payloads > 64 KiB, or multi-block payloads use continuous ZstdHashChain in the streaming path.
+        if !single_seg || self.ldm || self.level.as_level() >= 7 || (self.level.as_level() >= 4 && input.len() > super::ONESHOT_LZ77_MAX_U16_LEN) {
             return None;
         }
         // Lean direct single-block compressed oneshot path directly into `output` when room is guaranteed.
@@ -3810,7 +3898,7 @@ impl StreamCodec for ZstdEncoder {
             }
             return res;
         }
-        let (level, checksum, window_log, content_size, mut state) = (self.level, self.checksum, self.window_log, self.content_size, self.state);
+        let (level, checksum, window_log, ldm, content_size, mut state) = (self.level, self.checksum, self.window_log, self.ldm, self.content_size, self.state);
         let block_max = MAX_BLOCK_SIZE.min(1usize << window_log);
         let inner = ensure_boxed(&mut self.inner, ZstdEncInner::new);
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
@@ -3837,7 +3925,7 @@ impl StreamCodec for ZstdEncoder {
                                 inner.emit_frame_header(checksum, content_size, window_log);
                                 state = ZstdEncState::Streaming;
                             }
-                            inner.flush_block(level, window_log, false);
+                            inner.flush_block(level, window_log, ldm, false);
                         }
                         continue;
                     }
@@ -3851,7 +3939,7 @@ impl StreamCodec for ZstdEncoder {
                             && inner.dict.is_none()
                             && inner.block_start == 0
                             && inner.out_buf.is_empty()
-                            && let Some(done_direct) = inner.try_encode_buffered_oneshot(level, window_log, checksum, content_size, output, &mut out_pos)
+                            && let Some(done_direct) = inner.try_encode_buffered_oneshot((level, window_log, checksum, ldm), content_size, output, &mut out_pos)
                         {
                             if done_direct {
                                 state = ZstdEncState::Done;
@@ -3863,7 +3951,7 @@ impl StreamCodec for ZstdEncoder {
                         if matches!(state, ZstdEncState::Header) {
                             inner.emit_frame_header(checksum, content_size, window_log);
                         }
-                        inner.flush_block(level, window_log, true);
+                        inner.flush_block(level, window_log, ldm, true);
                         if checksum {
                             inner.out_buf.extend_from_slice(&inner.hasher.digest_u32().to_le_bytes());
                         }
@@ -3898,7 +3986,7 @@ impl StreamCodec for ZstdEncoder {
         if matches!(self.state, ZstdEncState::Done) {
             return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
         }
-        let (level, checksum, window_log, content_size, mut state) = (self.level, self.checksum, self.window_log, self.content_size, self.state);
+        let (level, checksum, window_log, ldm, content_size, mut state) = (self.level, self.checksum, self.window_log, self.ldm, self.content_size, self.state);
         let inner = ensure_boxed(&mut self.inner, ZstdEncInner::new);
         let mut out_pos = 0usize;
         if matches!(state, ZstdEncState::Header) {
@@ -3906,7 +3994,7 @@ impl StreamCodec for ZstdEncoder {
             state = ZstdEncState::Streaming;
         }
         if matches!(state, ZstdEncState::Streaming) && inner.window.len() > inner.block_start {
-            inner.flush_block(level, window_log, false);
+            inner.flush_block(level, window_log, ldm, false);
         }
         inner.drain_out(output, &mut out_pos);
         let finished = inner.out_pos == inner.out_buf.len();
