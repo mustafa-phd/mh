@@ -5049,10 +5049,9 @@ pub fn h3t_f7_masque_udp_ip_dgram_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &
     Some((primary, secondary, total_events))
 }
 
-/// Wave 124-F7: Models MASQUE Proxy-Status SWAR quoted-string and token fast/slow parser (PR #1018)
-/// (`marbhttp-h3/src/masque.rs::parse_proxy_status_fast`,
-/// `marbhttp-h3/src/masque.rs::swar_bad_qstr`,
-/// `marbhttp-h3/src/masque.rs::ps_scan_qstr_end`).
+/// Wave 124-F7: Models MASQUE Proxy-Status SWAR quoted-string and token parser (PR #1018)
+/// (`marbhttp-header-secure/src/proxy_status.rs::parse_proxy_status`,
+/// `marbhttp-h3/src/masque.rs::swar_bad_qstr`).
 #[total]
 pub fn h3t_f7_masque_proxy_status_swar_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], cap_a: usize, cap_b: usize) -> Option<(usize, usize, usize)>
     requires { length ops.now ≡ length arg_a.now }
@@ -8903,7 +8902,7 @@ pub fn w12_quic_bbr_pacing_gain_fsm_kernel(
 }
 
 /// Models RFC 9209 `Proxy-Status` SFV token and quoted-string scanner with escape validation
-/// (`marbhttp-h3/src/masque.rs::ps_scan_tok`, `marbhttp-h3/src/masque.rs::ps_scan_qstr_cold`,
+/// (`marbhttp-h3/src/masque.rs::ps_scan_tok`, `marbhttp-header-secure/src/proxy_status.rs::parse_proxy_status`,
 /// `marbhttp-h3/src/masque.rs::PS_TOK_START`, `marbhttp-h3/src/masque.rs::PS_QSTR`).
 #[total]
 pub fn w12p_masque_proxy_status_token_qstr_scan_kernel(buf: &[u8]) -> Option<(usize, usize, usize)>

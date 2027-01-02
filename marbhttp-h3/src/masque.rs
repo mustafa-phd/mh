@@ -20,7 +20,7 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[doc(hidden)]
-pub use marbhttp_header_secure::proxy_status::{parse_proxy_status_fast, ps_scan_qstr_cold, ps_scan_qstr_end, ps_scan_tok, swar_bad_qstr, PS_QSTR, PS_TOK_START};
+pub use marbhttp_header_secure::proxy_status::{ps_scan_tok, swar_bad_qstr, PS_QSTR, PS_TOK_START};
 use marbhttp_header_secure::{
     binary_http::{as_dyn_sink, IntSet},
     sfv::{self, BareItem},
