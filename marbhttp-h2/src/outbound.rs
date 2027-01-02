@@ -101,9 +101,7 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
         if name.first() == Some(&b':') {
             match self.kind {
                 H2OutboundKind::Request { allow_connect_proto: false } if name == b":protocol" => return Err(H2Error::ProtocolError),
-                H2OutboundKind::Request { allow_connect_proto: true } if name == b":protocol" => {
-                    self.is_wt_session = value.eq_ignore_ascii_case(crate::webtransport::PROTOCOL_WEBTRANSPORT);
-                }
+                H2OutboundKind::Request { allow_connect_proto: true } if name == b":protocol" => self.is_wt_session = value.eq_ignore_ascii_case(crate::webtransport::PROTOCOL_WEBTRANSPORT),
                 H2OutboundKind::PushPromise if name == b":method" => ensure!(value == b"GET" || value == b"HEAD", H2Error::ProtocolError),
                 _ => {}
             }
