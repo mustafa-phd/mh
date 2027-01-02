@@ -2,61 +2,66 @@
 
 `marbhttp-h2` is a pure-safe (`#![forbid(unsafe_code)]`), `no_std + alloc` HTTP/2 (RFC 9113), HPACK (RFC 7541), `h2c` upgrade, Extended CONNECT (RFC 8441), RFC 8470 Early-Data, Extensible Priorities (RFC 9218), Capsule Protocol (RFC 9297), and WebTransport over HTTP/2 (`draft-ietf-webtrans-http2`) sans-IO codec and connection state machine with zero default external runtime dependencies beyond `marbhttp-header-secure` (plus an opt-in `tokio-async` driver & client pool).
 
-- **Crate root**: `marbhttp-h2/src/lib.rs` (audited at `HEAD` `72b1327a`)
+- **Crate root**: `marbhttp-h2/src/lib.rs` (audited at `HEAD` `640119ef`)
 - **Safety & Attributes**: `#![cfg_attr(not(feature = "std"), no_std)]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
-- **Dependencies**: `marbhttp-header-secure` (`default-features = false, features = ["alloc"]`); optional `tokio` (`#[cfg(feature = "tokio-async")]`).
-- **Features**: `default = ["std"]`, `alloc`, `std`, `tokio-async` (`["std", "dep:tokio"]`).
+- **Dependencies**: `marbhttp-header-secure` (`default-features = false, features = ["alloc", "proto-h2-h3"]`); optional `tokio` (`#[cfg(feature = "tokio-async")]`, also enabling `marbhttp-header-secure/pool`).
+- **Features**: `default = ["std"]`, `alloc = []`, `std = ["alloc", "marbhttp-header-secure/std"]`, `tokio-async = ["std", "dep:tokio", "marbhttp-header-secure/pool"]`.
 
 ---
 
 ## Part 1: Structure, Module Hierarchy & Cross-Crate Communication
 
-### Directory & File Tree (16 source files, 13,410 LOC at `HEAD` `72b1327a`)
+### Directory & File Tree (`16` source files, `12,928` LOC at `HEAD` `640119ef`)
 
 ```text
 marbhttp-h2/
 ├── Cargo.toml
-├── examples/h2_roundtrip.rs
+├── README.md
+├── examples/h2_roundtrip.rs          (64 lines)
 ├── src/
-│   ├── lib.rs            (322 lines) # ErrorCode, ErrorScope, StreamErrorContext, huffman, validate, RFC 8470 early_data, proxy_status re-exports
-│   ├── frame.rs        (1,073 lines) # RFC 9113 9-byte frame codec, FrameSegments (IoSlice), batch encode/decode, capsules
-│   ├── hpack/
-│   │   ├── mod.rs        (280 lines) # 61-entry RFC 7541 STATIC_TABLE, STATIC_NAME_HASH, prefixed int & proto_shared re-exports
-│   │   ├── table.rs      (413 lines) # DynamicTable, HeaderBlockScratch, zero-alloc Cookie crumbling/recombination
-│   │   ├── decode.rs   (1,098 lines) # HpackDecoder, HpackStreamState, incremental CONTINUATION
-│   │   └── encode.rs   (1,201 lines) # HpackEncoder, transactional tx log, batch encode
-│   ├── conn/
-│   │   ├── mod.rs      (1,795 lines) # H2Connection, H2Config (new/strict/secure), H2Role, StreamState, H2Event, ColdQueues
-│   │   ├── inbound.rs  (1,249 lines) # feed_preface, feed_frame, feed_frame_into, feed_capsule_data, CONTINUATION
-│   │   ├── outbound.rs   (931 lines) # send_request/response/trailers/data/vectored/ping/goaway/rst/too_early/capsule
-│   │   └── settings.rs   (441 lines) # RemoteSettingsState, local settings collection, SETTINGS ACK tracking
-│   ├── sched.rs        (1,406 lines) # PriorityScheduler delegating to proto_shared::SlabPriorityScheduler<u32>, 4-slot inline StreamTable
-│   ├── lifecycle.rs      (701 lines) # Graceful GOAWAY, BDP ping/window auto-tuning, timers, rapid-reset token bucket
-│   ├── outbound.rs       (171 lines) # OutboundPriority, H2OutboundValidator, HEADERS/CONTINUATION frame writer
-│   ├── h2c.rs            (822 lines) # CleartextProtocol detection, HTTP2-Settings base64url, h2c upgrade parser
-│   ├── webtransport.rs   (774 lines) # WebTransport over HTTP/2 sessions, WtCapsule, delegates handshake/flow-control/origin to header-secure::webtransport
-│   └── tokio_async.rs    (733 lines) # #[cfg(feature = "tokio-async")] TokioH2Driver<IO>, TokioH2Stream, TokioH2ClientPool<C>
+│   ├── lib.rs             (316 lines) # ErrorCode, ErrorScope, StreamErrorContext, huffman, validate, RFC 8470 early_data, H2* aliases, tokio_async re-exports
+│   ├── frame.rs           (915 lines) # RFC 9113 9-byte frame codec, FrameSegments (IoSlice), batch encode/decode, capsules
+│   ├── hpack/             (2,339 LOC)
+│   │   ├── mod.rs         (200 lines) # 61-entry RFC 7541 STATIC_TABLE, STATIC_NAME_HASH, prefixed int & proto_shared re-exports
+│   │   ├── table.rs       (342 lines) # DynamicTable, HeaderBlockScratch, zero-alloc Cookie crumbling/recombination
+│   │   ├── decode.rs      (930 lines) # HpackDecoder, HpackStreamState, incremental CONTINUATION
+│   │   └── encode.rs      (867 lines) # HpackEncoder, transactional tx log, batch encode, single-pass StageBuf sinks
+│   ├── conn/              (3,929 LOC)
+│   │   ├── mod.rs       (1,516 lines) # H2Connection, H2Config (new/strict/secure), H2Role, StreamState, H2Event, ColdQueues
+│   │   ├── inbound.rs   (1,205 lines) # feed_preface, feed_frame, feed_frame_into, feed_capsule_data, CONTINUATION
+│   │   ├── outbound.rs    (829 lines) # send_request/response/trailers/data/vectored/ping/goaway/rst/too_early/capsule/webtransport
+│   │   └── settings.rs    (379 lines) # RemoteSettingsState, local settings collection, SETTINGS ACK tracking
+│   ├── sched.rs         (1,291 lines) # PriorityScheduler delegating to proto_shared::SlabPriorityScheduler<u32>, 4-slot inline StreamTable
+│   ├── lifecycle.rs       (640 lines) # Graceful GOAWAY, BDP ping/window auto-tuning, timers, rapid-reset token bucket
+│   ├── outbound.rs        (161 lines) # OutboundPriority, H2OutboundValidator, HEADERS/CONTINUATION frame writer
+│   ├── h2c.rs             (790 lines) # CleartextProtocol detection, HTTP2-Settings base64url, h2c upgrade parser
+│   ├── webtransport.rs    (678 lines) # WebTransport over HTTP/2 sessions, WtCapsule, delegates handshake/origin/constants to header-secure::webtransport
+│   └── tokio_async.rs   (1,869 lines) # #[cfg(feature = "tokio-async")] TokioH2Driver<IO>, split TokioH2Handle/TokioH2Connection/ServerAccept, TokioH2ClientPool<C>
 └── tests/
-    ├── suite/ (15 files: main.rs, common.rs + 13 modules incl. tokio_async.rs)
-    └── wave122b_async.rs             # TokioH2ClientPool & Wave 122-B async integration tests
+    ├── suite/ (15 files)              # main.rs, common.rs + 13 modules (api_gaps, capsule, conn, extensions, h2c,
+    │                                  # hardening_and_rfc, hpack, lifecycle, parity, sched, server_push, tokio_async, webtransport)
+    ├── h2_split_server_drop_goaway.rs # Split server drop & graceful GOAWAY integration tests
+    ├── security_read_buffer_bounds.rs # Read-buffer bound & framing security tests
+    ├── wave122b_async.rs              # TokioH2ClientPool & Wave 122-B async integration tests
+    └── wave124e2_async_coverage.rs    # Wave 124-E2 async driver/pool coverage tests
 ```
 
 ### Cross-Crate Reuse with `marbhttp-header-secure`
 
 ```text
 marbhttp-header-secure
-  ├── binary_http::validate_{request,response,trailers,OutboundHeaderValidator} ──► marbhttp-h2::validate & outbound
+  ├── binary_http::{validate_*, OutboundHeaderValidator, StageBuf, IntMap}     ──► marbhttp-h2::validate, outbound, hpack & webtransport
   ├── huffman::{huffman_encode*, huffman_decode*}                              ──► marbhttp-h2::huffman & hpack
-  ├── codec::{prefixed_int, capsule, IndexingMode}                             ──► marbhttp-h2::hpack, frame & webtransport
-  ├── origin::{encode_payload_into} & priority::ExtensiblePriority             ──► marbhttp-h2::conn & sched
+  ├── codec::{prefixed_int, capsule, varint, IndexingMode}                     ──► marbhttp-h2::hpack, frame & webtransport
+  ├── origin::encode_payload_into & priority::ExtensiblePriority               ──► marbhttp-h2::conn & sched
   ├── proto_shared::{SlabPriorityScheduler, SchedState, UrgencyBuckets,        ──► marbhttp-h2::sched, hpack & conn
   │                  CursorBuf, SeededDirectDir, Lru4SectionArena, ValWireTable,
   │                  for_each_header_map_entry, with_header_map_stack}
   ├── arena::{FieldBlock, KeyValTable}                                         ──► marbhttp-h2::hpack::table & conn
   ├── webtransport::{encode_wt_*, negotiate_wt_protocol, OriginPolicy,         ──► marbhttp-h2::webtransport
-  │                  WtFlowControlState, WebTransportSessionState, ...}
-  ├── proxy_status::{ProxyStatusEntry, ProxyErrorType, encode/parse_proxy_status} ─► RFC 9209 proxy error signaling
-  ├── pool::{ConnectionPool, MuxConnId, PoolKey, PoolConfig}                   ──► marbhttp-h2::tokio_async::TokioH2ClientPool
+  │                  advance_flow_counter, WebTransportSessionState, constants}
+  ├── early_data::{EarlyData*, TooEarlyReason, TOO_EARLY_H2_H3_HEADERS}        ──► marbhttp-h2::lib & conn::outbound
+  ├── pool::{MuxClientPoolCore, MuxLiveness, MuxPollStep, MuxConnId, PoolKey}  ──► marbhttp-h2::tokio_async::TokioH2ClientPool
   └── base64::{encode_url_nopad*, decode_url_nopad*}, HeaderMap (_is_h2_h3_connection_clean), ByteSink ──► marbhttp-h2::h2c & conn
 ```
 
@@ -64,76 +69,74 @@ marbhttp-header-secure
 
 ## Part 2: Module-by-Module Deep Reference
 
-### 1. `src/lib.rs` (322 lines) — Errors, Huffman, Validation Bridge & RFC 8470 Early-Data
-- **`pub mod error`**: `ErrorCode` (RFC 9113 §7 `NO_ERROR`..`HTTP_1_1_REQUIRED`), `ErrorScope` (`Connection` vs `Stream`), `StreamErrorContext`.
-- **`pub mod huffman`**: Thin wrapper over `marbhttp_header_secure::huffman` (`huffman_decode<S: ByteSink + ?Sized>`).
-- **`pub mod validate`**: Delegates HTTP/2 semantic validation (`validate_h2_request`, `validate_h2_trailers_allowlist`, `validate_h2_trailers_with_allowlist`) to `marbhttp_header_secure::binary_http`.
-- **RFC 8470 Early-Data**: Re-exports `marbhttp_header_secure::early_data::{EarlyData, EarlyDataDecision, EarlyDataError, EarlyDataPolicy, EARLY_DATA_HEADER_NAME, TOO_EARLY_STATUS}` and provides `evaluate_h2_early_data` for fail-closed 0-RTT request evaluation.
-- **RFC 9209 `Proxy-Status`**: Compatible with `marbhttp_header_secure::proxy_status` (`ProxyStatusEntry`, `encode_proxy_status`, `parse_proxy_status`) for proxy error signaling over HTTP/2 response headers.
+### 1. `src/lib.rs` (`marbhttp-h2/src/lib.rs:1-316`) — Errors, Huffman, Validation Bridge, RFC 8470 Early-Data & Crate-Root Exports
+- **`pub mod error` (`lib.rs:54-155`)**: `ErrorScope` (`lib.rs:60`), `StreamErrorContext` (`lib.rs:69`), `ErrorCode` (`lib.rs:73`, RFC 9113 §7 `NO_ERROR`..`HTTP_1_1_REQUIRED`), and `H2Error` (`lib.rs:86`) with `error_code`/`h2_error_code`/`scope`/`is_connection_error`/`is_stream_error`/`is_local_error`.
+- **`pub mod huffman` (`lib.rs:173-204`)**: Thin wrapper over `marbhttp_header_secure::huffman` (`huffman_encode*`, `huffman_decode<S: ByteSink + ?Sized>` at `lib.rs:186`).
+- **`pub mod validate` (`lib.rs:205-267`)**: Delegates HTTP/2 semantic validation (`validate_h2_request` at `lib.rs:231`, `validate_h2_response`/`validate_h2_trailers` at `lib.rs:228`, `validate_h2_trailers_allowlist` at `lib.rs:238`, `validate_h2_trailers_with_allowlist` at `lib.rs:243`) to `marbhttp_header_secure::binary_http`, and exposes `evaluate_h2_early_data` (`lib.rs:250`) for fail-closed RFC 8470 0-RTT request evaluation.
+- **Crate-Root Re-Exports (`lib.rs:268-316`)**:
+  - Re-exports core types from `conn` (`lib.rs:268`), `error` (`lib.rs:269`), `frame` (`lib.rs:270-274`), `h2c` (`lib.rs:275-278`), `hpack` (`lib.rs:279`), `huffman` (`lib.rs:280`), `marbhttp_header_secure::early_data` (`lib.rs:281-284`, including `TOO_EARLY_H2_H3_HEADERS` and `TOO_EARLY_STATUS`), `marbhttp_header_secure` core types (`lib.rs:285-288`), `validate` (`lib.rs:289-291`), and `webtransport` (`lib.rs:300-304`).
+  - Under `#[cfg(feature = "tokio-async")]` (`lib.rs:293-298`), exports `pub mod tokio_async` and all 12 async types: `TokioH2ClientPool`, `TokioH2Connection`, `TokioH2Driver`, `TokioH2Error`, `TokioH2Event`, `TokioH2Handle`, `TokioH2PoolError`, `TokioH2RecvStream`, `TokioH2SendStream`, `TokioH2ServerAccept`, `TokioH2ServerRequest`, and `TokioH2Stream`.
+  - Cross-crate disambiguation aliases (`lib.rs:306-316`): `H2ErrorCode`, `H2ErrorScope`, `H2Framing`, `H2Frame<'a>`, `H2FrameHeader`, `H2FrameType`, `H2Priority`, `H2PriorityScheduler`, `H2Setting`, `H2SettingId`, `H2SettingsIter<'a>`, `H2OriginIter<'a>`, `H2Capsule<'a>`, and `H2CapsuleReader`.
 
-### 2. `src/frame.rs` (1,073 lines) — RFC 9113 Frame Codec, Vectored `IoSlice` & Batching
-- **Types**: `FrameType`, `FrameFlags`, `FrameHeader`, `PrioritySpec` / `StreamPriority`, `SettingId`, `Setting`, `Frame<'a>`, `SettingsIter<'a>`, `OriginIter<'a>`.
-- **Constants**: `STREAM_ID_MASK` (`0x7FFF_FFFF`), `STREAM_FRAME_MASK`, `CONN_FRAME_MASK`.
-- **Single-Frame & Capsule Functions**: `verify_preface`, `write_client_preface`, `parse_frame`, `encode_frame`, `encode_settings`, `decode_capsule` (via `define_capsule_reader!`). Enforces stream-0 vs non-zero-stream framing rules and `SETTINGS_MAX_FRAME_SIZE` bounds.
+### 2. `src/frame.rs` (`marbhttp-h2/src/frame.rs:1-915`) — RFC 9113 Frame Codec, Vectored `IoSlice` & Batching
+- **Types & Constants**: `FrameType`, `FrameFlags`, `FrameHeader`, `PrioritySpec` / `StreamPriority`, `SettingId`, `Setting`, `Frame<'a>`, `SettingsIter<'a>`, `OriginIter<'a>`, `CLIENT_PREFACE`, `FRAME_HEADER_LEN`, `MIN_MAX_FRAME_SIZE`, `MAX_MAX_FRAME_SIZE`, `MAX_WINDOW_SIZE`, `DEFAULT_INITIAL_WINDOW_SIZE`, `CAPSULE_TYPE_DATAGRAM`.
+- **Single-Frame & Capsule Functions**: `verify_preface`, `write_client_preface`, `parse_frame`, `encode_frame`, `encode_settings`, `encode_capsule`, `decode_capsule` (via `CapsuleReader`). Enforces stream-0 vs non-zero-stream framing rules and `SETTINGS_MAX_FRAME_SIZE` bounds.
 - **Zero-Copy Vectored & Batch APIs**:
   - `FrameSegments<'a>`: Stack-allocated 9-byte header + borrowed payload segments with `encode_data_segments`, `encode_headers_segments`, `as_io_slices` (`std::io::IoSlice`), and `write_vectored_all` avoiding payload copies into a staging buffer.
   - `encode_frames_batch` & `decode_frames_batch`: High-throughput multi-frame encode/decode loops reducing per-frame overhead.
 
-### 3. `src/hpack/` (4 files, 2,992 lines) — RFC 7541 HPACK Codec
-- **`hpack/mod.rs` (280 lines)**: 61-entry `STATIC_TABLE` (`STATIC_RAW`), compile-time `STATIC_NAME_HASH` table, `decode_int`/`encode_int`/`encode_int_into` delegating to `marbhttp_header_secure::codec::prefixed_int`, and shared header-cache/hash primitives delegated to `marbhttp_header_secure::proto_shared`.
-- **`hpack/table.rs` (413 lines)**:
-  - `DynamicTable` (`new`, `set_max_size`, `insert`, `get`) enforcing RFC 7541 §4.1 32-byte per-entry overhead and FIFO eviction.
-  - `HeaderBlockScratch`: Reusable arena-backed decode scratch buffer (`populate_header_map`, `to_header_map`, zero-alloc cookie crumbling & recombination per RFC 9113 §8.2.3, `is_never_indexed`, `validation_provenance`).
-- **`hpack/decode.rs` (1,098 lines)**:
+### 3. `src/hpack/` (`4` files, `2,339` LOC) — RFC 7541 HPACK Codec
+- **`hpack/mod.rs` (`marbhttp-h2/src/hpack/mod.rs:1-200`)**: 61-entry `STATIC_TABLE`, compile-time `STATIC_NAME_HASH` table, `decode_int`/`encode_int`/`encode_int_into` delegating to `marbhttp_header_secure::codec::prefixed_int`, and shared header-cache/hash primitives delegated to `marbhttp_header_secure::proto_shared`.
+- **`hpack/table.rs` (`marbhttp-h2/src/hpack/table.rs:1-342`)**:
+  - `DynamicTable` (`new`, `set_max_size`, `insert`, `get`) enforcing RFC 7541 §4.1 32-byte per-entry overhead (`HPACK_ENTRY_OVERHEAD = 32`) and FIFO eviction.
+  - `HeaderBlockScratch`: Reusable arena-backed decode scratch buffer (`populate_header_map`, `to_header_map`, zero-alloc Cookie crumbling & recombination per RFC 9113 §8.2.3, `is_never_indexed`, `validation_provenance`).
+- **`hpack/decode.rs` (`marbhttp-h2/src/hpack/decode.rs:1-930`)**:
   - `HpackDecoder` (`new`, `with_seed`, `set_protocol_max_table_size`, `decode_into`, `decode_for_conn`, `decode_stream_fragment`, `finish_stream`).
-  - Enforces RFC 7541 §4.2 dynamic table size updates only at the start of a header block, rejects integer overflow, invalid indices, and oversized decoded header lists (`BLOCK_WIRE_MAX`, `BLOCK_DEC_MAX`). Total HPACK codec LOC (`decode.rs` + `encode.rs` = `2,299`L) stays well below `ls-hpack`.
-- **`hpack/encode.rs` (1,201 lines)**:
+  - Enforces RFC 7541 §4.2 dynamic table size updates only at the start of a header block, rejects integer overflow, invalid indices, and oversized decoded header lists.
+- **`hpack/encode.rs` (`marbhttp-h2/src/hpack/encode.rs:1-867`)**:
   - `HpackEncoder` (`new`, `with_seed`, `set_use_huffman`, `set_max_table_size`, `encode_into`, `encode_into_sink`, `encode_header_with_mode*`, `encode_never_indexed*`, `encode_header_map*`).
-  - Uses zero-copy `HeaderMap` integration (`HeaderMap::_is_h2_h3_connection_clean` at `marbhttp-header-secure/src/header_map.rs:931` and `proto_shared::{for_each_header_map_entry, with_header_map_stack}`), automatically never-indexes sensitive headers (`SENSITIVE_STATIC_MASK`), avoids polluting the dynamic table with high-entropy headers (`VOLATILE_STATIC_MASK`), and uses transactional `TxPendingLog` so failed sink writes never corrupt encoder dynamic table state.
+  - Uses zero-copy `HeaderMap` integration (`HeaderMap::_is_h2_h3_connection_clean` at `marbhttp-header-secure/src/header_map.rs:1021` and `proto_shared::{for_each_header_map_entry, with_header_map_stack}`), automatically never-indexes sensitive headers, avoids polluting the dynamic table with volatile headers, and uses transactional pending logs so failed sink writes never corrupt encoder dynamic table state. Total HPACK `decode.rs` + `encode.rs` = `1,797` LOC (`2,339` LOC across all 4 `hpack/` files).
 
-### 4. `src/conn/` (4 files, 4,416 lines) — `H2Connection` State Machine
-- **`conn/mod.rs` (1,795 lines)**:
-  - `H2Role` (`Server` / `Client`), `H2PaddingPolicy`, `H2Config` (`new`, `strict`, `secure` — fail-closed hardened preset), `StreamState` (`Idle`, `ReservedLocal`, `ReservedRemote`, `Open`, `HalfClosedLocal`, `HalfClosedRemote`, `Closed`), `H2Event<'a>`, `FeedOutcome<'a>`, `FeedError`, `H2ConnectionStats`, `ActiveStreams<'a>`, `RemoteExtensionSettings<'a>`.
+### 4. `src/conn/` (`4` files, `3,929` LOC) — `H2Connection` State Machine
+- **`conn/mod.rs` (`marbhttp-h2/src/conn/mod.rs:1-1516`)**:
+  - `H2Role` (`Server` / `Client`), `H2PaddingPolicy`, `H2Config` (`new`, `strict`, `secure` — fail-closed hardened preset), `StreamState` (`Idle`, `ReservedLocal`, `ReservedRemote`, `Open`, `HalfClosedLocal`, `HalfClosedRemote`, `Closed`), `H2Event<'a>`, `FeedOutcome<'a>`, `FeedError`, `BatchFeedError`, `H2ConnectionStats`, `ActiveStreams<'a>`, `RemoteExtensionSettings<'a>`.
   - `H2Connection`: Sans-IO connection state machine (`new`, `with_seed`, `new_client`, `with_role`, `effective_max_send_frame_size`, `ColdQueues`).
-- **`conn/inbound.rs` (1,249 lines)**:
+- **`conn/inbound.rs` (`marbhttp-h2/src/conn/inbound.rs:1-1205`)**:
   - `feed_preface`, `feed_frame`, `feed_frame_with_consumed`, `feed_frame_into`, `feed_capsule_data`, `drain_pending_into`.
-  - Enforces strict `CONTINUATION` interleaving ban (no other frame types or stream IDs while a header block is in flight), stream state transitions, `CONTENT-LENGTH` body-byte accounting, and `PRIORITY_UPDATE` length caps (`MAX_PRIORITY_FIELD_VALUE_LEN`).
-- **`conn/outbound.rs` (931 lines)**:
-  - `write_client_preface`, `send_request`, `send_request_head`, `send_extended_connect_head`, `send_push_promise`, `send_informational_response`, `send_response`, `send_response_head`, `send_too_early` (`conn/outbound.rs:112`, RFC 8470 `425 Too Early`), `send_trailers`, `send_trailers_map`, `send_data`, `send_data_partial`, `send_data_vectored`, `send_data_vectored_partial`, `send_ping`, `send_window_update`, `send_rst_stream`, `send_goaway`, `send_priority_update`, `send_push_priority_update`, `send_altsvc`, `send_origin`, `send_extension_frame`, `send_capsule`.
-- **`conn/settings.rs` (441 lines)**:
-  - `RemoteSettingsState`, `send_settings`, `send_settings_ack`, `send_local_settings`, `send_local_settings_with_extensions`. Enforces `MAX_PENDING_LOCAL_SETTINGS` and `MAX_SETTINGS_ENTRIES_LIMIT` to bound unacked SETTINGS flood memory.
+  - Enforces strict `CONTINUATION` interleaving ban (no other frame types or stream IDs while a header block is in flight), stream state transitions, `CONTENT-LENGTH` body-byte accounting, and `PRIORITY_UPDATE` length caps.
+- **`conn/outbound.rs` (`marbhttp-h2/src/conn/outbound.rs:1-829`)**:
+  - `write_client_preface` (`L35`), `send_request` (`L41`), `send_request_head` (`L45`), `send_extended_connect_head` (`L50`), `send_push_promise` (`L61`), `send_informational_response` (`L91`), `send_response` (`L95`), `send_too_early` (`L99`, RFC 8470 `425 Too Early`), `send_response_head` (`L103`), `send_trailers` (`L118`), `send_trailers_map` (`L146`), `send_ping` (`L150`), `send_window_update` (`L197`), `send_rst_stream` (`L202`), `send_goaway` (`L207`), `send_priority_update` (`L238`), `send_push_priority_update` (`L242`), `send_altsvc` (`L252`), `send_origin` (`L263`), `send_extension_frame` (`L279`), `send_data` (`L546`), `send_data_partial` (`L567`), `send_data_vectored` (`L644`), `send_data_batch` (`L652`), `send_data_vectored_partial` (`L666`), `send_data_segments*` (`L711-783`), `send_capsule` (`L774`), `send_webtransport_request` (`L811`), `accept_webtransport_request` (`L818`), and `send_wt_capsule` (`L823`).
+- **`conn/settings.rs` (`marbhttp-h2/src/conn/settings.rs:1-379`)**:
+  - `RemoteSettingsState`, `send_settings`, `send_settings_ack`, `send_local_settings`, `send_local_settings_with_extensions`. Enforces unacked SETTINGS queue and entry-count caps.
 
-### 5. `src/sched.rs` (1,406 lines) — `StreamTable` & RFC 9218 `PriorityScheduler`
-- **`StreamTable`**: Hybrid 4-slot inline (`INLINE_SLOTS = 4`, `FULL_INLINE_MASK`) + overflow keyed hash table storing compact `StreamEntry` records (flags `FLAG_HEADERS_RECV`, `FLAG_LOCAL_HDRS_SENT`, `FLAG_WRITABLE_LINKED`, `FLAG_DATA_READY`, `FLAG_EXT_CONNECT`, `FLAG_PUSHED`, send/recv windows, `BodyTracker`) without heap allocation for low-concurrency connections.
-- **`PriorityScheduler` (`sched.rs:111`)**: Delegates its O(1) RFC 9218 urgency (`0..=7`) + incremental round-robin queues directly to `marbhttp_header_secure::proto_shared::SlabPriorityScheduler<u32>` (`marbhttp-header-secure/src/proto_shared.rs:146`, using `SchedState::{Free, Active, Blocked}` at `proto_shared.rs:124–140` and `UrgencyBuckets` at `proto_shared.rs:25`), eliminating duplicated slab scheduling code.
+### 5. `src/sched.rs` (`marbhttp-h2/src/sched.rs:1-1291`) — `StreamTable` & RFC 9218 `PriorityScheduler`
+- **`StreamTable` (`sched.rs:571`)**: Hybrid 4-slot inline (`INLINE_SLOTS = 4` at `sched.rs:15`, `FULL_INLINE_MASK` at `sched.rs:16`) + overflow keyed/sorted table storing compact `StreamEntry` records (send/recv windows, `BodyTracker`, stream flags) without heap allocation for low-concurrency connections.
+- **`PriorityScheduler` (`sched.rs:104`)**: Delegates its O(1) RFC 9218 urgency (`0..=7`) + incremental round-robin queues directly to `marbhttp_header_secure::proto_shared::SlabPriorityScheduler<u32>` (`marbhttp-header-secure/src/proto_shared.rs:102`, using `SchedState::{Free, Active, Blocked}` at `proto_shared.rs:85` and `UrgencyBuckets` at `proto_shared.rs:13`), eliminating duplicated slab scheduling code. Exposes `on_stream_blocked` (`L142`), `on_window_update` (`L146`), `next_stream` (`L186`), and `next_streams_batch` (`L224`).
 
-### 6. `src/lifecycle.rs` (701 lines) — Flow Control, Timers & DoS Mitigations
-- **Rapid-Reset (CVE-2023-44487) & Flood Mitigations**:
-  - Token-bucket RST rate limiter (`refill_rst_bucket`, `record_rst_event`, `RST_DECAY_CLEAN_STREAMS`).
-  - Tiny-DATA-frame overhead budget (`DATA_FRAME_OVERHEAD_THRESHOLD`, `DEFAULT_MIN_DATA_FRAME_BUDGET`, `effective_data_frame_budget`, `replenish_data_frame_overhead`) mitigating empty/1-byte DATA frame floods.
-  - Bounds on unacked SETTINGS, PING/CONTROL frames, and pending EOF capsules (`MAX_PENDING_EOF_CAPSULES`).
-- **Graceful Shutdown & Timers**: `begin_graceful_shutdown` (2-phase GOAWAY with `2^31-1` then last-processed stream ID), `finish_graceful_shutdown`, `next_timeout_us`, `record_activity`, `poll_timers`.
-- **Flow Control & BDP Auto-Tuning**: `BdpState` (`send_bdp_ping`, `on_bdp_ping_ack`), `set_stream_recv_window_target`, `set_conn_recv_window_target`, `replenish_recv_window`, `release_capacity`, `flush_window_updates`.
+### 6. `src/lifecycle.rs` (`marbhttp-h2/src/lifecycle.rs:1-640`) — Flow Control, Timers & DoS Mitigations
+- **Rapid-Reset (CVE-2023-44487) & Flood Mitigations**: Token-bucket RST rate limiter, tiny-DATA-frame overhead budget mitigating empty/1-byte DATA frame floods, and bounds on unacked SETTINGS, PING/CONTROL frames, and pending EOF capsules.
+- **Graceful Shutdown & Timers**: `begin_graceful_shutdown` (`L143`, 2-phase GOAWAY with `2^31-1` then last-processed stream ID), `finish_graceful_shutdown` (`L161`), `next_timeout_us` (`L182`), `record_activity` (`L190`), `poll_timers` (`L209`).
+- **Flow Control & BDP Auto-Tuning**: `set_stream_recv_window_target` (`L401`), `set_stream_recv_window_size` (`L415`), `set_conn_recv_window_target` (`L471`), `send_bdp_ping` (`L495`), `on_bdp_ping_ack` (`L544`), `replenish_recv_window` (`L548`), `release_capacity` (`L555`), `flush_window_updates` (`L560`).
 
-### 7. `src/outbound.rs` (171 lines) — Outbound Header Validation & Fragmentation
+### 7. `src/outbound.rs` (`marbhttp-h2/src/outbound.rs:1-161`) — Outbound Header Validation & Fragmentation
 - `OutboundPriority`, `H2OutboundValidator` (wraps `marbhttp_header_secure::binary_http::OutboundHeaderValidator`), `write_header_frames`, `write_push_promise_frames` (auto-splits oversized header blocks into `HEADERS` + `CONTINUATION` frames respecting peer `MAX_FRAME_SIZE`).
 
-### 8. `src/h2c.rs` (822 lines) — Cleartext HTTP/2 Upgrade (`h2c`)
-- `CleartextProtocol` & `detect_cleartext_protocol`: Distinguishes HTTP/2 prior-knowledge preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`) from HTTP/1.x requests.
-- `HTTP2-Settings` base64url no-pad codec (`encode_http2_settings`, `encode_config_http2_settings`, `decode_http2_settings`, `decode_http2_settings_into`).
-- `H2C_UPGRADE_RESPONSE`, `precheck_h2c_upgrade`, `parse_h2c_upgrade_into_scratch`, `validate_h2c_upgrade_response`.
+### 8. `src/h2c.rs` (`marbhttp-h2/src/h2c.rs:1-790`) — Cleartext HTTP/2 Upgrade (`h2c`)
+- `H2C_UPGRADE_RESPONSE` (`L36`), `CleartextProtocol` (`L41`), and `detect_cleartext_protocol` (`L74`): Distinguishes HTTP/2 prior-knowledge preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`) from HTTP/1.x requests.
+- `HTTP2-Settings` base64url no-pad codec: `decode_base64url_no_pad_into` (`L88`), `decode_base64url_no_pad` (`L93`), `encode_base64url_no_pad_into` (`L98`), `encode_base64url_no_pad` (`L102`), `encode_http2_settings` (`L107`), `encode_config_http2_settings` (`L126`), `decode_http2_settings_into` (`L136`), `decode_http2_settings` (`L160`), and `validate_h2c_upgrade_response` (`L757`).
 
-### 9. `src/webtransport.rs` (774 lines) — WebTransport over HTTP/2 (`draft-ietf-webtrans-http2`)
-- **Delegation to `marbhttp-header-secure::webtransport`**: Re-uses canonical WebTransport capsule type constants, Extended CONNECT header builders, subprotocol negotiation (`negotiate_wt_protocol`), `OriginPolicy` validation, `WebTransportSessionState`, and `WtFlowControlState` directly from `marbhttp-header-secure/src/webtransport.rs` (`591`L).
-- **Capsule Codec & Session**: `WtCapsule`, `encode_wt_capsule`, `decode_wt_capsule`, `WebTransportConfig`, `parse_webtransport_request`, `WebTransportSession` (`send_stream_capsule`, `send_drain_session`, `send_close_session`) managing bidirectional/unidirectional sub-streams, sub-stream state reclamation on close/reset, `wt_max_sessions` gating, per-stream and session-level credit flow control, and graceful session drain/close over HTTP/2 Extended CONNECT streams.
+### 9. `src/webtransport.rs` (`marbhttp-h2/src/webtransport.rs:1-678`) — WebTransport over HTTP/2 (`draft-ietf-webtrans-http2`)
+- **Delegation to `marbhttp-header-secure::webtransport` (`webtransport.rs:33-47`)**: Re-exports canonical WebTransport capsule type constants (`CAPSULE_TYPE_WT_*`), Extended CONNECT header builders (`webtransport_request_headers*`, `webtransport_response_headers*`), stream-ID helpers (`wt_stream_dir`, `wt_stream_is_bidi`, `wt_stream_is_client`), `OriginPolicy`, `check_same_origin`, `WebTransportRequest`, `WebTransportSessionState`, and `WebTransportStreamDir`, and uses `advance_flow_counter` (`webtransport.rs:45`) for monotonic credit advancement while implementing H2-specific session & per-stream flow control directly in `WebTransportSession` (`webtransport.rs:330`).
+- **Capsule Codec & Session**: `encode_wt_available_protocols` (`L62`), `encode_wt_protocol` (`L66`), `parse_wt_available_protocols` (`L70`), `decode_wt_protocol` (`L74`), `negotiate_wt_protocol` (`L78`), `parse_webtransport_request` (`L87`), `WtCapsule<'a>` (`L114`), `decode_wt_capsule` (`L173`), `decode_wt_capsule_wire` (`L210`), `encode_wt_capsule` (`L252`), `WebTransportConfig` (`L267`), and `WebTransportSession` (`L330`: `open_stream` `L487`, `on_capsule` `L532`, `feed_h2_capsule` `L588`, `send_stream_capsule` `L610`, `send_reset_stream_capsule` `L626`, `send_stop_sending_capsule` `L636`, `grant_max_data` `L644`, `grant_max_stream_data` `L649`, `grant_max_streams` `L657`, `send_datagram_capsule` `L663`, `send_drain_session` `L669`, `send_close_session` `L674`).
 
-### 10. `src/tokio_async.rs` (733 lines, `#[cfg(feature = "tokio-async")]`) — Async Tokio Driver & Client Pool
-- **`TokioH2Driver<IO>` (`tokio_async.rs:244`)**: Async Tokio `AsyncRead + AsyncWrite` driver wrapping `H2Connection` with automatic preface/SETTINGS handshake, timer polling (`next_timeout_us` / `poll_timers`), vectored flush, and event delivery (`TokioH2Event` at `tokio_async.rs:69`, `TokioH2Stream` at `tokio_async.rs:211`, `TokioH2Error` at `tokio_async.rs:29`).
-- **`TokioH2ClientPool<C>` (`tokio_async.rs:617`)**: Multiplexed async HTTP/2 client connection pool (`TokioH2PoolError<E>` at `tokio_async.rs:568`) integrating `marbhttp-header-secure::pool` for per-origin connection reuse, bounded RFC 8336 `ORIGIN` coalescing, and concurrent stream acquisition (verified by `tests/wave122b_async.rs`).
+### 10. `src/tokio_async.rs` (`marbhttp-h2/src/tokio_async.rs:1-1869`, `#[cfg(feature = "tokio-async")]`) — Async Tokio Driver, Split Handles & Client Pool
+- **`TokioH2Driver<IO>` (`tokio_async.rs:346`)**: Async Tokio `AsyncRead + AsyncWrite` driver wrapping `H2Connection` (`TokioH2Error` at `L60`, `TokioH2Event` at `L97`, `TokioH2Stream` at `L239`) with preface/SETTINGS handshake, timer polling, keepalive (`with_keepalive` at `L415`), bounded split capacities (`with_split_capacities` at `L377`), and split driver/handle modes: `split` (`L402`) -> `(TokioH2Handle, TokioH2Connection<IO>)` and `split_server` (`L408`) -> `(TokioH2Handle, TokioH2ServerAccept, TokioH2Connection<IO>)`.
+- **Split Async Handles (`tokio_async.rs:942-1124`)**: `TokioH2ServerRequest` (`L942`), `TokioH2ServerAccept` (`L956`), `TokioH2Handle` (`L968`, `is_alive` at `L976`), `TokioH2SendStream` (`L1027`), `TokioH2RecvStream` (`L1082`), and `TokioH2Connection<IO>` (`L1124`).
+- **`TokioH2ClientPool<C>` (`tokio_async.rs:1747`)**: Multiplexed async HTTP/2 client connection pool (`TokioH2PoolError<E>` at `L1699`) delegating connection lifecycle, `MuxLiveness` draining/eviction, RFC 7838 `Alt-Svc` discovery, and bounded RFC 8336 `ORIGIN` coalescing directly to `marbhttp_header_secure::pool::MuxClientPoolCore<C>` (`tokio_async.rs:30, 1722, 1763`).
 
 ---
 
 ## Bloat & Duplication Audit
-- **Shared primitives (Wave 122-B)**: Huffman coding, prefixed integers, capsules, RFC 9218 `SlabPriorityScheduler<u32>`, shared header-section/value-wire caches (`proto_shared.rs`), WebTransport handshake/flow-control/origin helpers (`webtransport.rs`), ORIGIN encoding, RFC 8470 Early-Data policy, RFC 9209 `Proxy-Status`, and HTTP semantic validation all delegate directly to `marbhttp-header-secure`.
-- **Compaction**: Total `marbhttp-h2` LOC sits at `13,410` across `16` files (including the opt-in `tokio_async.rs` driver & client pool; HPACK `decode.rs` + `encode.rs` = `2,299`L, well below `ls-hpack`).
-- **Test organization**: Integration tests live under `tests/suite/` (`15` files including `tokio_async.rs`) plus `tests/wave122b_async.rs`, with zero default external runtime dependencies.
+- **Shared primitives**: Huffman coding, prefixed integers, capsules, RFC 9218 `SlabPriorityScheduler<u32>`, shared header-section/value-wire caches (`proto_shared.rs`), WebTransport handshake/origin/constant helpers (`webtransport.rs`), ORIGIN encoding, RFC 8470 Early-Data policy, HTTP semantic validation, and `MuxClientPoolCore` multiplexed pooling all delegate directly to `marbhttp-header-secure`.
+- **Compaction (`HEAD` `640119ef`)**: Total `marbhttp-h2/src` LOC compacted to **`12,928`** across `16` files (including the expanded `1,869`-line split-handle `tokio_async.rs`; HPACK `hpack/` = **`2,339`** LOC total, `decode.rs` + `encode.rs` = `1,797` LOC).
+- **Test organization**: `20` test/example files (`tests/suite/` `15` files + `h2_split_server_drop_goaway.rs`, `security_read_buffer_bounds.rs`, `wave122b_async.rs`, `wave124e2_async_coverage.rs`, and `examples/h2_roundtrip.rs`), with zero default external runtime dependencies.
