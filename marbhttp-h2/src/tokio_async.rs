@@ -13,7 +13,7 @@
 //! });
 //! ```
 
-use crate::{ErrorCode, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, PriorityScheduler, PrioritySpec, StreamState, CLIENT_PREFACE, FRAME_HEADER_LEN};
+use crate::{Capsule, ErrorCode, H2Config, H2Connection, H2Error, H2Event, H2RequestHead, H2ResponseHead, H2Role, HeaderBlockScratch, PriorityScheduler, PrioritySpec, StreamState, CLIENT_PREFACE, FRAME_HEADER_LEN};
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     fmt,
@@ -35,7 +35,7 @@ use std::{
     },
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     sync::{mpsc, oneshot},
     time::{Instant, Sleep},
 };
@@ -273,6 +273,76 @@ struct DriverKeepalive {
     last_activity: Instant,
     pending_ping: Option<([u8; 8], Instant)>,
 }
+enum PendingHead {
+    Req(H2RequestHead),
+    Resp(H2ResponseHead),
+    GoAwayDebug(Vec<u8>),
+}
+struct PendingDriverEvent(TokioH2Event, Option<PendingHead>);
+impl PendingDriverEvent {
+    fn from_h2_event(ev: H2Event<'_>, scratch: &HeaderBlockScratch) -> Option<Self> {
+        let head = match ev {
+            H2Event::RequestHeaders { head, .. } | H2Event::PushPromise { head, .. } => Some(PendingHead::Req(head)),
+            H2Event::InformationalResponse { head, .. } | H2Event::Response { head, .. } => Some(PendingHead::Resp(head)),
+            H2Event::GoAway { debug_data, .. } if !debug_data.is_empty() => Some(PendingHead::GoAwayDebug(debug_data.to_vec())),
+            _ => None,
+        };
+        convert_event(ev, scratch).map(|owned| Self(owned, head))
+    }
+    fn as_h2_event(&self) -> Option<H2Event<'_>> {
+        Some(match (&self.0, &self.1) {
+            (TokioH2Event::RequestHeaders { stream_id, end_stream, .. }, Some(PendingHead::Req(head))) => H2Event::RequestHeaders { stream_id: *stream_id, head: *head, end_stream: *end_stream },
+            (TokioH2Event::InformationalResponse { stream_id, .. }, Some(PendingHead::Resp(head))) => H2Event::InformationalResponse { stream_id: *stream_id, head: *head },
+            (TokioH2Event::ResponseHeaders { stream_id, end_stream, .. }, Some(PendingHead::Resp(head))) => H2Event::Response { stream_id: *stream_id, head: *head, end_stream: *end_stream },
+            (TokioH2Event::PushPromise { stream_id, promised_stream_id, .. }, Some(PendingHead::Req(head))) => H2Event::PushPromise { stream_id: *stream_id, promised_stream_id: *promised_stream_id, head: *head },
+            (TokioH2Event::Trailers { stream_id, .. }, _) => H2Event::Trailers { stream_id: *stream_id },
+            (TokioH2Event::Data { stream_id, data, end_stream }, _) => H2Event::Data { stream_id: *stream_id, data, end_stream: *end_stream },
+            (TokioH2Event::PushPromiseCancelled { stream_id, promised_stream_id }, _) => H2Event::PushPromiseCancelled { stream_id: *stream_id, promised_stream_id: *promised_stream_id },
+            (TokioH2Event::Capsule { stream_id, capsule_type, payload }, _) => H2Event::Capsule { stream_id: *stream_id, capsule: Capsule::from_raw(*capsule_type, payload) },
+            (TokioH2Event::Reset { stream_id, error_code }, _) => H2Event::RstStream { stream_id: *stream_id, error_code: *error_code },
+            (TokioH2Event::GoAway { last_stream_id, error_code }, h) => {
+                H2Event::GoAway { last_stream_id: *last_stream_id, error_code: *error_code, debug_data: if let Some(PendingHead::GoAwayDebug(d)) = h { d } else { &[] } }
+            }
+            (TokioH2Event::PingAck(opaque_data), _) => H2Event::Ping { opaque_data: *opaque_data, ack: true },
+            (TokioH2Event::Ping(opaque_data), _) => H2Event::Ping { opaque_data: *opaque_data, ack: false },
+            (TokioH2Event::SettingsAck, _) => H2Event::Settings { ack: true },
+            (TokioH2Event::Settings, _) => H2Event::Settings { ack: false },
+            (TokioH2Event::WindowUpdate { stream_id, increment }, _) => H2Event::WindowUpdate { stream_id: *stream_id, increment: *increment },
+            (TokioH2Event::Priority { stream_id, priority }, _) => H2Event::Priority { stream_id: *stream_id, priority: *priority },
+            (TokioH2Event::PriorityUpdate { push, prioritized_element_id, priority_field_value }, _) => H2Event::PriorityUpdate { push: *push, prioritized_element_id: *prioritized_element_id, priority_field_value },
+            (TokioH2Event::AltSvc { stream_id, origin, field_value }, _) => H2Event::AltSvc { stream_id: *stream_id, origin, field_value },
+            (TokioH2Event::Origin { payload }, _) => H2Event::Origin { payload },
+            (TokioH2Event::ExtensionFrame { frame_type, flags, stream_id, payload }, _) => H2Event::ExtensionFrame { frame_type: *frame_type, flags: *flags, stream_id: *stream_id, payload },
+            _ => return None,
+        })
+    }
+}
+fn convert_event(ev: H2Event<'_>, scratch: &HeaderBlockScratch) -> Option<TokioH2Event> {
+    let headers = || scratch.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+    match ev {
+        H2Event::RequestHeaders { stream_id, end_stream, .. } => Some(TokioH2Event::RequestHeaders { stream_id, headers: headers(), end_stream }),
+        H2Event::InformationalResponse { stream_id, head } => Some(TokioH2Event::InformationalResponse { stream_id, status: head.status, headers: headers() }),
+        H2Event::Response { stream_id, end_stream, .. } => Some(TokioH2Event::ResponseHeaders { stream_id, headers: headers(), end_stream }),
+        H2Event::Trailers { stream_id } => Some(TokioH2Event::Trailers { stream_id, headers: headers() }),
+        H2Event::Data { stream_id, data, end_stream } => Some(TokioH2Event::Data { stream_id, data: data.to_vec(), end_stream }),
+        H2Event::PushPromise { stream_id, promised_stream_id, .. } => Some(TokioH2Event::PushPromise { stream_id, promised_stream_id, headers: headers() }),
+        H2Event::PushPromiseCancelled { stream_id, promised_stream_id } => Some(TokioH2Event::PushPromiseCancelled { stream_id, promised_stream_id }),
+        H2Event::Capsule { stream_id, capsule } => Some(TokioH2Event::Capsule { stream_id, capsule_type: capsule.capsule_type(), payload: capsule.payload().to_vec() }),
+        H2Event::RstStream { stream_id, error_code } => Some(TokioH2Event::Reset { stream_id, error_code }),
+        H2Event::GoAway { last_stream_id, error_code, .. } => Some(TokioH2Event::GoAway { last_stream_id, error_code }),
+        H2Event::Ping { opaque_data, ack: true } => Some(TokioH2Event::PingAck(opaque_data)),
+        H2Event::Ping { opaque_data, ack: false } => Some(TokioH2Event::Ping(opaque_data)),
+        H2Event::Settings { ack: true } => Some(TokioH2Event::SettingsAck),
+        H2Event::Settings { ack: false } => Some(TokioH2Event::Settings),
+        H2Event::WindowUpdate { stream_id, increment } => Some(TokioH2Event::WindowUpdate { stream_id, increment }),
+        H2Event::Priority { stream_id, priority } => Some(TokioH2Event::Priority { stream_id, priority }),
+        H2Event::PriorityUpdate { push, prioritized_element_id, priority_field_value } => Some(TokioH2Event::PriorityUpdate { push, prioritized_element_id, priority_field_value: priority_field_value.to_vec() }),
+        H2Event::AltSvc { stream_id, origin, field_value } => Some(TokioH2Event::AltSvc { stream_id, origin: origin.to_vec(), field_value: field_value.to_vec() }),
+        H2Event::Origin { payload } => Some(TokioH2Event::Origin { payload: payload.to_vec() }),
+        H2Event::ExtensionFrame { frame_type, flags, stream_id, payload } => Some(TokioH2Event::ExtensionFrame { frame_type, flags, stream_id, payload: payload.to_vec() }),
+        H2Event::ContinuationPending { .. } | H2Event::Ignored { .. } => None,
+    }
+}
 /// Async Tokio transport driver wrapping [`H2Connection`] over any [`AsyncRead`] + [`AsyncWrite`] I/O stream.
 pub struct TokioH2Driver<IO> {
     io: IO,
@@ -286,7 +356,7 @@ pub struct TokioH2Driver<IO> {
     preface_done: bool,
     handshake_sent: bool,
     ka: DriverKeepalive,
-    pending_event: Option<TokioH2Event>,
+    pending_event: Option<PendingDriverEvent>,
     split_caps: [usize; 3],
 }
 
@@ -326,16 +396,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
         let (streams, pending_opens, pending_sends, priority_sched, pending_pings, ctrl) = (HashMap::new(), VecDeque::new(), HashMap::new(), PriorityScheduler::new(), HashMap::new(), ConnControl::default());
         (handle, server_accept, TokioH2Connection { driver: self, cmd_tx, cmd_rx, drop_tx, drop_rx, alive, stream_recv_cap, accept_tx, streams, pending_opens, pending_sends, priority_sched, pending_pings, ctrl })
     }
-    /// Splits this driver into a cloneable [`TokioH2Handle`] (`Clone + Send + Sync`) for concurrent
-    /// stream multiplexing and pooling, plus a background [`TokioH2Connection`] I/O driver future.
-    ///
-    /// For server connections (`H2Role::Server`), incoming requests are surfaced via [`TokioH2Handle::accept_request`].
+    /// Splits this driver into a cloneable [`TokioH2Handle`] (surfacing server requests via [`TokioH2Handle::accept_request`]) and a background [`TokioH2Connection`] I/O driver future.
     pub fn split(self) -> (TokioH2Handle, TokioH2Connection<IO>) {
         let (handle, _, conn) = self.split_inner(false);
         (handle, conn)
     }
-    /// Splits a server driver into a cloneable [`TokioH2Handle`], a dedicated bounded [`TokioH2ServerAccept`]
-    /// request channel, and a background [`TokioH2Connection`] I/O driver future.
+    /// Splits a server driver into a cloneable [`TokioH2Handle`], a dedicated bounded [`TokioH2ServerAccept`] request channel, and a background [`TokioH2Connection`] I/O driver future.
     pub fn split_server(self) -> (TokioH2Handle, TokioH2ServerAccept, TokioH2Connection<IO>) {
         let (handle, accept, conn) = self.split_inner(true);
         let accept = accept.unwrap_or_else(|| TokioH2ServerAccept { rx: mpsc::channel(1).1, _cmd_tx: handle.cmd_tx.clone() });
@@ -365,10 +431,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
         now.saturating_duration_since(self.ka.start).as_micros().min(u64::MAX as u128) as u64
     }
     #[inline]
-    fn now_us(&self) -> u64 {
-        self.now_us_at(Instant::now())
-    }
-    #[inline]
     fn has_timers_or_keepalive(&self) -> bool {
         self.conn.next_timeout_us().is_some() || self.ka.pending_ping.is_some() || self.ka.interval.is_some()
     }
@@ -379,7 +441,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
                 self.write_buf.extend_from_slice(CLIENT_PREFACE);
             }
             self.conn.send_local_settings(&mut self.write_buf)?;
-            self.conn.poll_timers(self.now_us(), &mut self.write_buf)?;
+            self.conn.poll_timers(self.now_us_at(Instant::now()), &mut self.write_buf)?;
             self.handshake_sent = true;
         }
         Ok(())
@@ -393,45 +455,39 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     fn has_pending_write(&self) -> bool {
         self.write_pos < self.write_buf.len() || self.needs_io_flush
     }
+    fn finish_write_buf(&mut self) {
+        if !self.write_buf.is_empty() {
+            (self.write_pos, self.needs_io_flush) = (0, true);
+            self.write_buf.clear();
+            if self.write_buf.capacity() > MAX_IDLE_WRITE_CAP {
+                self.write_buf.shrink_to(WRITE_BUF_INIT_CAP);
+            }
+        }
+    }
+    fn poll_flush_io(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TokioH2Error>> {
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.io).poll_write(cx, &self.write_buf[self.write_pos..]) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io_err(std::io::ErrorKind::WriteZero, "write zero bytes to H2 transport"))),
+                Poll::Ready(Ok(n)) => (self.write_pos, self.needs_io_flush) = (self.write_pos + n, true),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(TokioH2Error::Io(e))),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.finish_write_buf();
+        if self.needs_io_flush {
+            Pin::new(&mut self.io).poll_flush(cx).map(|r| r.map(|()| self.needs_io_flush = false).map_err(TokioH2Error::Io))
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
     /// Flushes all queued outbound HTTP/2 wire bytes to the underlying transport in a cancellation-safe manner.
     pub async fn flush(&mut self) -> Result<(), TokioH2Error> {
-        while self.write_pos < self.write_buf.len() {
-            let n = self.io.write(&self.write_buf[self.write_pos..]).await?;
-            if n == 0 {
-                return Err(io_err(std::io::ErrorKind::WriteZero, "write zero bytes to H2 transport"));
-            }
-            (self.write_pos, self.needs_io_flush) = (self.write_pos + n, true);
-        }
-        self.needs_io_flush |= self.finish_write_buf();
-        if self.needs_io_flush {
-            self.io.flush().await?;
-            self.needs_io_flush = false;
-        }
-        Ok(())
-    }
-    fn finish_write_buf(&mut self) -> bool {
-        if self.write_buf.is_empty() {
-            return false;
-        }
-        (self.write_pos, _) = (0, self.write_buf.clear());
-        if self.write_buf.capacity() > MAX_IDLE_WRITE_CAP {
-            self.write_buf.shrink_to(WRITE_BUF_INIT_CAP);
-        }
-        true
-    }
-    #[inline]
-    async fn maybe_flush_threshold(&mut self) -> Result<(), TokioH2Error> {
-        if self.write_buf.len().saturating_sub(self.write_pos) >= WRITE_FLUSH_THRESHOLD {
-            self.flush().await?;
-        }
-        Ok(())
+        core::future::poll_fn(|cx| self.poll_flush_io(cx)).await
     }
     #[inline]
     async fn finish_write<T>(&mut self, flush_now: bool, val: T) -> Result<T, TokioH2Error> {
-        if flush_now {
-            self.flush().await?
-        } else {
-            self.maybe_flush_threshold().await?
+        if flush_now || self.write_buf.len().saturating_sub(self.write_pos) >= WRITE_FLUSH_THRESHOLD {
+            self.flush().await?;
         }
         Ok(val)
     }
@@ -520,12 +576,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
         let opaque = self.queue_keepalive_ping(Instant::now())?;
         self.flush().await.map(|()| opaque)
     }
-    /// Initiates Phase 1 of RFC 9113 §6.8 2-phase graceful shutdown (`GOAWAY(2^31 - 1, NO_ERROR)` + `PING`) and flushes.
-    ///
-    /// Phase 2 (`GOAWAY(last_remote_stream_id, NO_ERROR)`) is automatically emitted when the matching `PING ACK` arrives.
+    /// Initiates Phase 1 of RFC 9113 §6.8 2-phase graceful shutdown (`GOAWAY(2^31 - 1, NO_ERROR)` + `PING`) and flushes; Phase 2 is emitted automatically on the matching `PING ACK`.
     pub async fn begin_graceful_shutdown(&mut self) -> Result<[u8; 8], TokioH2Error> {
         let opaque = self.next_ping_opaque();
-        self.conn.record_activity(self.now_us());
+        self.conn.record_activity(self.now_us_at(Instant::now()));
         self.conn.begin_graceful_shutdown(opaque, &mut self.write_buf)?;
         self.flush().await.map(|()| opaque)
     }
@@ -559,14 +613,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
         let idle_ka = || (self.conn.config().keep_alive_interval_us == 0).then(|| self.ka.interval.map(|i| i.saturating_sub(now.saturating_duration_since(self.ka.last_activity)))).flatten();
         conn_dur.into_iter().chain(self.ka.pending_ping.map(|(_, dl)| dl.saturating_duration_since(now)).or_else(idle_ka)).min()
     }
-    #[inline]
-    fn max_read_buf_len(&self) -> usize {
-        if self.preface_done {
-            FRAME_HEADER_LEN.saturating_add(self.conn.active_max_frame_size() as usize)
-        } else {
-            CLIENT_PREFACE.len()
-        }
-    }
     fn reset_empty_read_buf(&mut self) {
         (self.read_pos, self.read_len) = (0, 0);
         if self.read_buf.len() > MAX_IDLE_READ_CAP {
@@ -579,15 +625,20 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
         self.read_buf.copy_within(self.read_pos..self.read_len, 0);
         (self.read_pos, self.read_len) = (0, rem);
     }
+    fn max_read_buf_len(&self) -> usize {
+        if self.preface_done {
+            FRAME_HEADER_LEN.saturating_add(self.conn.active_max_frame_size() as usize)
+        } else {
+            CLIENT_PREFACE.len()
+        }
+    }
     fn prepare_read_space(&mut self, max_unread: usize) {
         if self.read_pos >= self.read_len {
             self.reset_empty_read_buf();
             if self.preface_done && self.read_buf.len() < READ_BUF_INIT_CAP {
                 self.read_buf.resize(READ_BUF_INIT_CAP.min(max_unread), 0);
             }
-            return;
-        }
-        if self.read_buf.len() - self.read_len < READ_CHUNK_MIN {
+        } else if self.read_buf.len() - self.read_len < READ_CHUNK_MIN {
             if self.read_pos > 0 {
                 self.shift_unread_to_front();
             }
@@ -600,19 +651,15 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     fn read_window_end(&mut self) -> usize {
         let max_unread = self.max_read_buf_len();
         self.prepare_read_space(max_unread);
-        let allowed = max_unread.saturating_sub(self.read_len.saturating_sub(self.read_pos));
-        self.read_len.saturating_add(allowed).min(self.read_buf.len())
+        self.read_len.saturating_add(max_unread.saturating_sub(self.read_len.saturating_sub(self.read_pos))).min(self.read_buf.len())
     }
-    fn compact_read_buf(&mut self) {
+    fn consume_read(&mut self, n: usize) {
+        self.read_pos += n;
         if self.read_pos >= self.read_len {
             self.reset_empty_read_buf();
         } else if self.read_pos >= READ_BUF_INIT_CAP && self.read_pos * 2 >= self.read_len {
             self.shift_unread_to_front();
         }
-    }
-    fn consume_read(&mut self, n: usize) {
-        self.read_pos += n;
-        self.compact_read_buf();
     }
     fn record_read(&mut self, n: usize, now: Instant) {
         (self.read_len, self.ka.last_activity) = (self.read_len + n, now);
@@ -620,43 +667,39 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
     }
     fn try_feed_preface(&mut self) -> Result<bool, H2Error> {
         let avail = &self.read_buf[self.read_pos..self.read_len];
-        if avail.is_empty() {
-            return Ok(false);
-        }
-        match self.conn.feed_preface(avail) {
-            Ok(n) => Ok((self.preface_done = true, self.consume_read(n), true).2),
-            Err(H2Error::Incomplete) => Ok(false),
-            Err(e) => Err(e),
+        match (!avail.is_empty()).then(|| self.conn.feed_preface(avail)) {
+            Some(Ok(n)) => Ok((self.preface_done = true, self.consume_read(n), true).2),
+            None | Some(Err(H2Error::Incomplete)) => Ok(false),
+            Some(Err(e)) => Err(e),
         }
     }
     async fn read_more_into_buf(&mut self, timeout: Option<Duration>) -> Result<Option<usize>, TokioH2Error> {
         let read_end = self.read_window_end();
-        if read_end <= self.read_len {
-            return Err(TokioH2Error::H2(H2Error::FrameSizeError));
-        }
+        ensure!(read_end > self.read_len, TokioH2Error::H2(H2Error::FrameSizeError));
+        let fut = self.io.read(&mut self.read_buf[self.read_len..read_end]);
         let n = match timeout {
-            Some(wait) => match tokio::time::timeout(wait, self.io.read(&mut self.read_buf[self.read_len..read_end])).await {
+            Some(wait) => match tokio::time::timeout(wait, fut).await {
                 Ok(res) => res?,
                 Err(_) => return Ok(Some(0)),
             },
-            None => self.io.read(&mut self.read_buf[self.read_len..read_end]).await?,
+            None => fut.await?,
         };
         if n == 0 {
             return if self.read_pos < self.read_len || self.conn.has_continuation() { Err(unexpected_eof_err()) } else { Ok(None) };
         }
-        self.record_read(n, Instant::now());
-        Ok(Some(n))
+        Ok((self.record_read(n, Instant::now()), Some(n)).1)
     }
-    async fn next_event_core<R>(&mut self, mut map: impl FnMut(H2Event<'_>, &HeaderBlockScratch) -> Option<R>) -> Result<Option<(R, bool)>, TokioH2Error> {
+    async fn next_event_mapped<R>(&mut self, mut map: impl FnMut(Result<H2Event<'_>, PendingDriverEvent>, &HeaderBlockScratch) -> Option<R>) -> Result<Option<R>, TokioH2Error> {
+        if self.pending_event.is_some() {
+            self.flush().await?;
+            return Ok(self.pending_event.take().and_then(|pe| map(Err(pe), self.conn.header_scratch())));
+        }
         loop {
             let mut cached_now = None;
             if self.has_timers_or_keepalive() {
-                let now = Instant::now();
-                cached_now = Some(now);
+                let now = *cached_now.insert(Instant::now());
                 if let Err(err) = self.poll_timers_sync(now) {
-                    if self.has_pending_write() {
-                        let _ = self.flush().await;
-                    }
+                    let _ = self.flush().await;
                     return Err(TokioH2Error::H2(err));
                 }
             }
@@ -667,96 +710,46 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Driver<IO> {
             } else if self.read_pos < self.read_len {
                 match self.conn.feed_frame_into(&self.read_buf[self.read_pos..self.read_len], &mut self.write_buf) {
                     Ok(outcome) => {
-                        if let H2Event::Ping { opaque_data, ack: true } = outcome.event
-                            && self.ka.pending_ping.is_some_and(|(p, _)| p == opaque_data)
-                        {
-                            self.ka.pending_ping = None;
+                        if let H2Event::Ping { opaque_data, ack: true } = outcome.event {
+                            self.ka.pending_ping.take_if(|(p, _)| *p == opaque_data);
                         }
-                        let mapped = map(outcome.event, self.conn.header_scratch());
-                        self.consume_read(outcome.consumed);
-                        if let Some(val) = mapped {
-                            let need_flush = self.has_pending_write() && (self.read_pos >= self.read_len || self.write_buf.len().saturating_sub(self.write_pos) >= WRITE_FLUSH_THRESHOLD);
-                            return Ok(Some((val, need_flush)));
+                        let consumed = outcome.consumed;
+                        if !matches!(outcome.event, H2Event::ContinuationPending { .. } | H2Event::Ignored { .. }) {
+                            let need_flush = self.has_pending_write() && (self.read_pos + consumed >= self.read_len || self.write_buf.len().saturating_sub(self.write_pos) >= WRITE_FLUSH_THRESHOLD);
+                            if need_flush {
+                                self.pending_event = PendingDriverEvent::from_h2_event(outcome.event, self.conn.header_scratch());
+                                self.consume_read(consumed);
+                                self.flush().await?;
+                                return Ok(self.pending_event.take().and_then(|pe| map(Err(pe), self.conn.header_scratch())));
+                            }
+                            let val = map(Ok(outcome.event), self.conn.header_scratch());
+                            self.consume_read(consumed);
+                            return Ok(val);
                         }
-                        self.maybe_flush_threshold().await?;
+                        self.consume_read(consumed);
+                        self.finish_write(false, ()).await?;
                         continue;
                     }
                     Err(e) if e.error == H2Error::Incomplete => {}
                     Err(e) => {
-                        if e.consumed > 0 {
-                            self.consume_read(e.consumed);
-                        }
-                        if self.has_pending_write() {
-                            let _ = self.flush().await;
-                        }
+                        self.consume_read(e.consumed);
+                        let _ = self.flush().await;
                         return Err(TokioH2Error::H2(e.error));
                     }
                 }
             }
-            if self.has_pending_write() {
-                self.flush().await?;
-            }
+            self.flush().await?;
             let timeout = self.has_timers_or_keepalive().then(|| self.next_read_timeout_at(cached_now.unwrap_or_else(Instant::now))).flatten();
-            if self.read_more_into_buf(timeout).await?.is_none() {
-                return Ok(None);
-            }
+            let Some(_) = self.read_more_into_buf(timeout).await? else { return Ok(None) };
         }
     }
-    /// Reads and processes incoming frames until the next high-level event is ready, invoking `f` with a zero-copy
-    /// borrowed [`H2Event`] and [`HeaderBlockScratch`] before advancing the read buffer, or returns `Ok(None)` on clean EOF.
-    ///
-    /// Unlike [`Self::next_event`], this method avoids per-event owned `Vec` allocations for header pairs and `DATA` payloads.
+    /// Reads and processes incoming frames until the next high-level event is ready, flushing queued control replies and any prior pending event before invoking `f`, or returns `Ok(None)` on clean EOF.
     pub async fn next_event_with<R>(&mut self, mut f: impl FnMut(H2Event<'_>, &HeaderBlockScratch) -> R) -> Result<Option<R>, TokioH2Error> {
-        let Some((val, need_flush)) = self.next_event_core(|ev, sc| (!matches!(ev, H2Event::ContinuationPending { .. } | H2Event::Ignored { .. })).then(|| f(ev, sc))).await? else { return Ok(None) };
-        if need_flush {
-            self.flush().await?;
-        }
-        Ok(Some(val))
+        self.next_event_mapped(|ev, sc| ev.as_ref().ok().copied().or_else(|| ev.as_ref().err().and_then(PendingDriverEvent::as_h2_event)).map(|e| f(e, sc))).await
     }
-    /// Reads and processes incoming frames until the next high-level [`TokioH2Event`] is ready, or returns `Ok(None)` on clean EOF.
-    ///
-    /// Automatically polls protocol timers, batches and flushes queued control replies (`SETTINGS ACK`, `PING ACK`, Phase-2 `GOAWAY`, `WINDOW_UPDATE`)
-    /// before blocking on I/O or returning decoded events in a cancellation-safe manner, and enforces keepalive `PING` ACK timeouts.
+    /// Reads and processes frames until the next [`TokioH2Event`] is ready (polling timers, flushing control replies cancel-safely, and checking keepalive timeouts), or `Ok(None)` on EOF.
     pub async fn next_event(&mut self) -> Result<Option<TokioH2Event>, TokioH2Error> {
-        if self.pending_event.is_some() {
-            if self.has_pending_write() {
-                self.flush().await?;
-            }
-            return Ok(self.pending_event.take());
-        }
-        let Some((mapped, need_flush)) = self.next_event_core(Self::convert_event).await? else { return Ok(None) };
-        if need_flush {
-            self.pending_event = Some(mapped);
-            self.flush().await?;
-            return Ok(self.pending_event.take());
-        }
-        Ok(Some(mapped))
-    }
-    fn convert_event(ev: H2Event<'_>, scratch: &HeaderBlockScratch) -> Option<TokioH2Event> {
-        let headers = || scratch.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
-        match ev {
-            H2Event::RequestHeaders { stream_id, end_stream, .. } => Some(TokioH2Event::RequestHeaders { stream_id, headers: headers(), end_stream }),
-            H2Event::InformationalResponse { stream_id, head } => Some(TokioH2Event::InformationalResponse { stream_id, status: head.status, headers: headers() }),
-            H2Event::Response { stream_id, end_stream, .. } => Some(TokioH2Event::ResponseHeaders { stream_id, headers: headers(), end_stream }),
-            H2Event::Trailers { stream_id } => Some(TokioH2Event::Trailers { stream_id, headers: headers() }),
-            H2Event::Data { stream_id, data, end_stream } => Some(TokioH2Event::Data { stream_id, data: data.to_vec(), end_stream }),
-            H2Event::PushPromise { stream_id, promised_stream_id, .. } => Some(TokioH2Event::PushPromise { stream_id, promised_stream_id, headers: headers() }),
-            H2Event::PushPromiseCancelled { stream_id, promised_stream_id } => Some(TokioH2Event::PushPromiseCancelled { stream_id, promised_stream_id }),
-            H2Event::Capsule { stream_id, capsule } => Some(TokioH2Event::Capsule { stream_id, capsule_type: capsule.capsule_type(), payload: capsule.payload().to_vec() }),
-            H2Event::RstStream { stream_id, error_code } => Some(TokioH2Event::Reset { stream_id, error_code }),
-            H2Event::GoAway { last_stream_id, error_code, .. } => Some(TokioH2Event::GoAway { last_stream_id, error_code }),
-            H2Event::Ping { opaque_data, ack: true } => Some(TokioH2Event::PingAck(opaque_data)),
-            H2Event::Ping { opaque_data, ack: false } => Some(TokioH2Event::Ping(opaque_data)),
-            H2Event::Settings { ack: true } => Some(TokioH2Event::SettingsAck),
-            H2Event::Settings { ack: false } => Some(TokioH2Event::Settings),
-            H2Event::WindowUpdate { stream_id, increment } => Some(TokioH2Event::WindowUpdate { stream_id, increment }),
-            H2Event::Priority { stream_id, priority } => Some(TokioH2Event::Priority { stream_id, priority }),
-            H2Event::PriorityUpdate { push, prioritized_element_id, priority_field_value } => Some(TokioH2Event::PriorityUpdate { push, prioritized_element_id, priority_field_value: priority_field_value.to_vec() }),
-            H2Event::AltSvc { stream_id, origin, field_value } => Some(TokioH2Event::AltSvc { stream_id, origin: origin.to_vec(), field_value: field_value.to_vec() }),
-            H2Event::Origin { payload } => Some(TokioH2Event::Origin { payload: payload.to_vec() }),
-            H2Event::ExtensionFrame { frame_type, flags, stream_id, payload } => Some(TokioH2Event::ExtensionFrame { frame_type, flags, stream_id, payload: payload.to_vec() }),
-            H2Event::ContinuationPending { .. } | H2Event::Ignored { .. } => None,
-        }
+        self.next_event_mapped(|ev, sc| ev.map_or_else(|pe| Some(pe.0), |e| convert_event(e, sc))).await
     }
 }
 type StreamDropNotice = (u32, bool, bool);
@@ -790,13 +783,10 @@ impl PackedHeaders {
         };
         if n <= INLINE {
             let mut stack = [(&b""[..], &b""[..]); INLINE];
-            for (dst, l) in stack[..n].iter_mut().zip(&self.lens) {
-                *dst = next(l);
-            }
+            stack[..n].iter_mut().zip(&self.lens).for_each(|(dst, l)| *dst = next(l));
             return f(&stack[..n]);
         }
-        let pairs: Vec<_> = self.lens.iter().map(next).collect();
-        f(&pairs)
+        f(&self.lens.iter().map(next).collect::<Vec<_>>())
     }
 }
 type UnitReply = oneshot::Sender<Result<(), TokioH2Error>>;
@@ -811,7 +801,16 @@ enum DriverCmd {
     GoAway { error_code: ErrorCode, debug_data: Vec<u8>, reply: UnitReply },
 }
 type PendingOpen = (PackedHeaders, bool, oneshot::Sender<Result<(TokioH2SendStream, TokioH2RecvStream), TokioH2Error>>);
-type PendingSend = (Vec<u8>, usize, bool, UnitReply);
+enum PendingStreamItem {
+    Data(Vec<u8>, usize, bool, UnitReply),
+    Trailers(PackedHeaders, UnitReply),
+}
+impl PendingStreamItem {
+    fn fail(self, err: TokioH2Error) {
+        let (Self::Data(_, _, _, r) | Self::Trailers(_, r)) = self;
+        let _ = r.send(Err(err));
+    }
+}
 type StreamTrack = (Option<mpsc::Sender<Result<TokioH2Event, TokioH2Error>>>, u32);
 type ReserveFut<T> = Pin<Box<dyn Future<Output = Result<mpsc::OwnedPermit<T>, mpsc::error::SendError<()>>> + Send>>;
 struct BlockedSend<T>(Option<T>, ReserveFut<T>);
@@ -1036,6 +1035,7 @@ struct ConnControl {
     graceful_ping: Option<[u8; 8]>,
     timer_sleep: Option<Pin<Box<Sleep>>>,
     closing: bool,
+    read_eof: bool,
 }
 /// Background I/O driver future for a split HTTP/2 connection ([`TokioH2Driver::split`] or [`TokioH2Driver::split_server`]); spawn via `tokio::spawn(conn.drive())` while sharing [`TokioH2Handle`]s.
 pub struct TokioH2Connection<IO> {
@@ -1049,7 +1049,7 @@ pub struct TokioH2Connection<IO> {
     accept_tx: Option<mpsc::Sender<TokioH2ServerRequest>>,
     streams: HashMap<u32, StreamTrack>,
     pending_opens: VecDeque<PendingOpen>,
-    pending_sends: HashMap<u32, VecDeque<PendingSend>>,
+    pending_sends: HashMap<u32, VecDeque<PendingStreamItem>>,
     priority_sched: PriorityScheduler,
     pending_pings: HashMap<[u8; 8], oneshot::Sender<Result<[u8; 8], TokioH2Error>>>,
     ctrl: ConnControl,
@@ -1069,35 +1069,65 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Connection<IO> {
         let sid = headers.with_pairs(|pairs| self.driver.conn.send_request(pairs, end_stream, &mut self.driver.write_buf))?;
         self.make_stream_pair(sid, end_stream, false).ok_or(H2Error::StreamClosed)
     }
-    fn try_progress_send(driver: &mut TokioH2Driver<IO>, sid: u32, p: &mut PendingSend, max_frame: usize, inc: bool) -> Result<bool, H2Error> {
+    fn try_progress_send(driver: &mut TokioH2Driver<IO>, sid: u32, data: &[u8], off: &mut usize, end_stream: bool, max_frame: usize, inc: bool) -> Result<bool, H2Error> {
         loop {
-            let end = if inc { (p.1 + max_frame).min(p.0.len()) } else { p.0.len() };
-            let (n, _) = driver.conn.send_data_partial(sid, &p.0[p.1..end], p.2 && end >= p.0.len(), &mut driver.write_buf)?;
-            p.1 += n;
-            if p.1 >= p.0.len() {
-                return Ok(true);
-            }
-            if inc || n == 0 {
-                return Ok(false);
+            let end = if inc { (*off + max_frame).min(data.len()) } else { data.len() };
+            let (n, _) = driver.conn.send_data_partial(sid, &data[*off..end], end_stream && end >= data.len(), &mut driver.write_buf)?;
+            *off += n;
+            if *off >= data.len() || inc || n == 0 {
+                return Ok(*off >= data.len());
             }
         }
     }
+    fn prune_closed_stream(&mut self, sid: u32) {
+        if matches!(self.driver.conn.stream_state(sid), StreamState::Idle | StreamState::Closed) && self.streams.get(&sid).is_some_and(|st| st.0.is_none() && st.1 == 0) {
+            self.streams.remove(&sid);
+        }
+    }
     fn resume_pending_sends(&mut self) {
-        let max_frame = self.driver.conn.active_max_frame_size() as usize;
+        let (max_frame, mut closed_any) = (self.driver.conn.active_max_frame_size() as usize, false);
         while let Some(sid) = self.priority_sched.next_stream(&self.driver.conn, true) {
             let std::collections::hash_map::Entry::Occupied(mut occ) = self.pending_sends.entry(sid) else {
                 self.priority_sched.remove(sid);
                 continue;
             };
-            let Some(front) = occ.get_mut().front_mut() else {
-                occ.remove();
-                self.priority_sched.remove(sid);
-                continue;
+            let inc = self.driver.conn.stream_priority(sid).incremental;
+            let done = match occ.get_mut().front_mut() {
+                Some(PendingStreamItem::Data(data, off, end_stream, _)) => {
+                    let before = *off;
+                    match Self::try_progress_send(&mut self.driver, sid, data, off, *end_stream, max_frame, inc) {
+                        Ok(false) if *off == before => {
+                            self.priority_sched.on_stream_blocked(sid);
+                            if self.driver.conn.conn_send_window() <= 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        res => res,
+                    }
+                }
+                Some(PendingStreamItem::Trailers(_, _)) => Ok(true),
+                None => {
+                    occ.remove();
+                    self.priority_sched.remove(sid);
+                    continue;
+                }
             };
-            let (inc, before) = (self.driver.conn.stream_priority(sid).incremental, front.1);
-            match Self::try_progress_send(&mut self.driver, sid, front, max_frame, inc) {
+            match done {
                 Ok(true) => {
-                    let _ = occ.get_mut().pop_front().map(|p| p.3.send(Ok(())));
+                    while let Some(item) = occ.get_mut().pop_front() {
+                        match item {
+                            PendingStreamItem::Data(_, _, _, reply) => _ = reply.send(Ok(())),
+                            PendingStreamItem::Trailers(h, r) => Self::reply_unit(r, h.with_pairs(|p| self.driver.conn.send_trailers(sid, p, &mut self.driver.write_buf))),
+                        }
+                        if !matches!(occ.get().front(), Some(PendingStreamItem::Trailers(..))) {
+                            break;
+                        }
+                    }
+                    if matches!(self.driver.conn.stream_state(sid), StreamState::Closed) {
+                        closed_any = true;
+                        self.streams.remove_entry(&sid).filter(|(_, st)| !(st.0.is_none() && st.1 == 0)).map(|(k, v)| self.streams.insert(k, v));
+                    }
                     if occ.get().is_empty() {
                         occ.remove();
                         self.priority_sched.remove(sid);
@@ -1105,19 +1135,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Connection<IO> {
                         self.priority_sched.push(sid, self.driver.conn.stream_priority(sid));
                     }
                 }
-                Ok(false) if front.1 == before => {
-                    self.priority_sched.on_stream_blocked(sid);
-                    if self.driver.conn.conn_send_window() <= 0 {
-                        break;
-                    }
-                }
                 Ok(false) => self.priority_sched.push(sid, self.driver.conn.stream_priority(sid)),
-                Err(e) => {
-                    let mut q = occ.remove();
-                    self.priority_sched.remove(sid);
-                    q.drain(..).for_each(|p| _ = p.3.send(Err(TokioH2Error::H2(e))));
-                }
+                Err(e) => (self.priority_sched.remove(sid), occ.remove().into_iter().for_each(|p| p.fail(TokioH2Error::H2(e)))).0,
             }
+        }
+        if closed_any {
+            self.resume_pending_opens();
         }
     }
     fn resume_pending_opens(&mut self) {
@@ -1155,19 +1178,16 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Connection<IO> {
         self.streams.remove(&sid).map_or(0, |s| s.1)
     }
     fn handle_stream_drop(&mut self, (sid, cancel, is_recv): StreamDropNotice) {
-        let reclaim = if cancel {
-            let r = self.remove_stream_track(sid);
-            if !matches!(self.driver.conn.stream_state(sid), StreamState::Idle | StreamState::Closed) {
-                let _ = self.driver.conn.send_rst_stream(sid, ErrorCode::Cancel, &mut self.driver.write_buf);
+        let closed = matches!(self.driver.conn.stream_state(sid), StreamState::Idle | StreamState::Closed);
+        let reclaim = match (cancel, closed, is_recv) {
+            (true, _, _) => {
+                let r = self.remove_stream_track(sid);
+                let _ = (!closed).then(|| self.driver.conn.send_rst_stream(sid, ErrorCode::Cancel, &mut self.driver.write_buf));
+                (self.resume_pending_opens(), r).1
             }
-            self.resume_pending_opens();
-            r
-        } else if matches!(self.driver.conn.stream_state(sid), StreamState::Idle | StreamState::Closed) {
-            self.streams.remove(&sid).filter(|_| is_recv).map_or(0, |s| s.1)
-        } else if is_recv {
-            self.streams.get_mut(&sid).map_or(0, |st| (st.0 = None, core::mem::take(&mut st.1)).1)
-        } else {
-            0
+            (false, true, true) => self.streams.remove(&sid).map_or(0, |s| s.1),
+            (false, false, true) => self.streams.get_mut(&sid).map_or(0, |st| (st.0 = None, core::mem::take(&mut st.1)).1),
+            _ => 0,
         };
         self.reclaim_conn_window(reclaim);
     }
@@ -1175,6 +1195,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Connection<IO> {
         match cmd {
             DriverCmd::OpenStream { reply, .. } if self.ctrl.closing => _ = reply.send(Err(TokioH2Error::H2(H2Error::RefusedStream))),
             DriverCmd::OpenStream { headers, end_stream, reply } => (self.pending_opens.push_back((headers, end_stream, reply)), self.resume_pending_opens()).0,
+            DriverCmd::SendHeaders { stream_id, kind: HeaderCmdKind::Trailers, headers, reply } if self.pending_sends.get(&stream_id).is_some_and(|q| !q.is_empty()) => {
+                self.pending_sends.entry(stream_id).or_default().push_back(PendingStreamItem::Trailers(headers, reply));
+            }
             DriverCmd::SendHeaders { stream_id, kind, headers, reply } => {
                 let res = headers.with_pairs(|pairs| match kind {
                     HeaderCmdKind::Info => self.driver.conn.send_informational_response(stream_id, pairs, &mut self.driver.write_buf),
@@ -1183,14 +1206,18 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Connection<IO> {
                 });
                 Self::reply_unit(reply, res);
                 if matches!(kind, HeaderCmdKind::Response(true) | HeaderCmdKind::Trailers) && matches!(self.driver.conn.stream_state(stream_id), StreamState::Closed) {
+                    self.prune_closed_stream(stream_id);
                     self.resume_pending_opens();
                 }
             }
             DriverCmd::SendData { stream_id, data, end_stream, reply } => {
                 if data.is_empty() && !self.pending_sends.contains_key(&stream_id) {
                     Self::reply_unit(reply, self.driver.conn.send_data_partial(stream_id, &[], end_stream, &mut self.driver.write_buf).map(|(n, _)| n));
+                    if end_stream {
+                        self.prune_closed_stream(stream_id);
+                    }
                 } else {
-                    self.pending_sends.entry(stream_id).or_default().push_back((data, 0, end_stream, reply));
+                    self.pending_sends.entry(stream_id).or_default().push_back(PendingStreamItem::Data(data, 0, end_stream, reply));
                     self.priority_sched.push(stream_id, self.driver.conn.stream_priority(stream_id));
                 }
             }
@@ -1218,38 +1245,30 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Connection<IO> {
     }
     fn fail_stream_sends(&mut self, stream_id: u32, err: H2Error) {
         self.priority_sched.remove(stream_id);
-        if let Some(mut q) = self.pending_sends.remove(&stream_id) {
-            q.drain(..).for_each(|p| _ = p.3.send(Err(TokioH2Error::H2(err))));
-        }
+        self.pending_sends.remove(&stream_id).into_iter().flatten().for_each(|p| p.fail(TokioH2Error::H2(err)));
     }
     fn deliver_stream_event(&mut self, sid: u32, ev: Option<TokioH2Event>, data_len: u32, close: bool, fail_sends: bool) {
+        let mut reclaim = 0u32;
         if let Some(st) = self.streams.get_mut(&sid) {
-            if data_len > 0 {
-                st.1 = st.1.saturating_add(data_len);
-            }
-            if let Some(ev) = ev
-                && let Some(tx) = st.0.as_ref()
-            {
-                match tx.try_send(Ok(ev)) {
+            st.1 = st.1.saturating_add(data_len);
+            match (ev, st.0.as_ref()) {
+                (Some(ev), Some(tx)) => match tx.try_send(Ok(ev)) {
                     Ok(()) if close => st.0 = None,
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(item)) => {
-                        if let Some(tx) = if close { st.0.take() } else { st.0.clone() } {
-                            self.ctrl.blocked_delivery = Some((sid, close, BlockedSend::new(tx, item)));
-                        }
+                        let _ = (if close { st.0.take() } else { st.0.clone() }).map(|tx| self.ctrl.blocked_delivery = Some((sid, close, BlockedSend::new(tx, item))));
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => st.0 = None,
-                }
-            } else if close {
-                st.0 = None;
+                    Err(mpsc::error::TrySendError::Closed(_)) => (st.0 = None, reclaim = core::mem::take(&mut st.1)).0,
+                },
+                (_, None) => reclaim = core::mem::take(&mut st.1),
+                (None, Some(_)) if close => st.0 = None,
+                (None, Some(_)) => {}
             }
         }
-        if fail_sends {
-            self.fail_stream_sends(sid, H2Error::StreamClosed);
-        }
-        if close {
-            self.resume_pending_opens();
-        }
+        self.reclaim_conn_window(reclaim);
+        self.prune_closed_stream(sid);
+        let _ = fail_sends.then(|| self.fail_stream_sends(sid, H2Error::StreamClosed));
+        let _ = close.then(|| self.resume_pending_opens());
     }
     fn extract_conn_action(ev: H2Event<'_>, scratch: &HeaderBlockScratch, streams: &HashMap<u32, StreamTrack>, has_accept: bool) -> ConnAction {
         let copy_hdrs = || scratch.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
@@ -1313,9 +1332,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Connection<IO> {
                     sid <= last_stream_id || {
                         let _ = st.0.take().map(|tx| tx.try_send(Err(TokioH2Error::H2(H2Error::RefusedStream))));
                         priority_sched.remove(sid);
-                        if let Some(mut q) = pending_sends.remove(&sid) {
-                            q.drain(..).for_each(|p| _ = p.3.send(Err(TokioH2Error::H2(H2Error::RefusedStream))));
-                        }
+                        pending_sends.remove(&sid).into_iter().flatten().for_each(|p| p.fail(TokioH2Error::H2(H2Error::RefusedStream)));
                         false
                     }
                 });
@@ -1326,23 +1343,32 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Connection<IO> {
     fn poll_blocked_channels(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progress = false;
         if let Some((sid, close, mut b)) = self.ctrl.blocked_delivery.take() {
-            if let Poll::Ready(sent) = b.poll_deliver(cx) {
-                if !sent || close {
-                    let _ = self.streams.get_mut(&sid).map(|st| st.0 = None);
+            match b.poll_deliver(cx) {
+                Poll::Ready(false) => {
+                    let reclaim = self.streams.get_mut(&sid).map_or(0, |st| (st.0 = None, core::mem::take(&mut st.1)).1);
+                    self.reclaim_conn_window(reclaim);
+                    self.prune_closed_stream(sid);
+                    progress = true;
                 }
-                progress = true;
-            } else {
-                self.ctrl.blocked_delivery = Some((sid, close, b));
+                Poll::Ready(true) => {
+                    let _ = close.then(|| self.streams.get_mut(&sid).map(|st| st.0 = None));
+                    progress = true;
+                }
+                Poll::Pending => self.ctrl.blocked_delivery = Some((sid, close, b)),
             }
         }
         if let Some(mut b) = self.ctrl.blocked_accept.take() {
-            if let Poll::Ready(sent) = b.poll_deliver(cx) {
-                if !sent {
-                    self.accept_tx = None;
+            match b.poll_deliver(cx) {
+                Poll::Ready(sent) => {
+                    (
+                        if !sent {
+                            self.accept_tx = None;
+                        },
+                        progress = true,
+                    )
+                        .0
                 }
-                progress = true;
-            } else {
-                self.ctrl.blocked_accept = Some(b);
+                Poll::Pending => self.ctrl.blocked_accept = Some(b),
             }
         }
         progress
@@ -1352,32 +1378,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TokioH2Connection<IO> {
         (self.accept_tx, self.ctrl.blocked_accept, self.ctrl.blocked_delivery) = (None, None, None);
         let mk_err = || err_code.map_or_else(conn_closed_err, TokioH2Error::H2);
         self.pending_opens.drain(..).for_each(|p| _ = p.2.send(Err(mk_err())));
-        self.pending_sends.drain().for_each(|(_, mut q)| q.drain(..).for_each(|p| _ = p.3.send(Err(mk_err()))));
+        self.pending_sends.drain().for_each(|(_, mut q)| q.drain(..).for_each(|p| p.fail(mk_err())));
         self.pending_pings.drain().for_each(|(_, tx)| _ = tx.send(Err(mk_err())));
-        if let Some(e) = err_code {
-            self.streams.drain().filter_map(|(_, st)| st.0).for_each(|tx| _ = tx.try_send(Err(TokioH2Error::H2(e))));
-        } else {
-            self.streams.clear();
-        }
-    }
-    fn poll_flush_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TokioH2Error>> {
-        while self.driver.write_pos < self.driver.write_buf.len() {
-            match Pin::new(&mut self.driver.io).poll_write(cx, &self.driver.write_buf[self.driver.write_pos..]) {
-                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io_err(std::io::ErrorKind::WriteZero, "write zero bytes to H2 transport"))),
-                Poll::Ready(Ok(n)) => (self.driver.write_pos, self.driver.needs_io_flush) = (self.driver.write_pos + n, true),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(TokioH2Error::Io(e))),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        self.driver.needs_io_flush |= self.driver.finish_write_buf();
-        if self.driver.needs_io_flush {
-            match Pin::new(&mut self.driver.io).poll_flush(cx) {
-                Poll::Ready(Ok(())) => self.driver.needs_io_flush = false,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(TokioH2Error::Io(e))),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        Poll::Ready(Ok(()))
+        self.streams.drain().filter_map(|(_, st)| st.0.zip(err_code)).for_each(|(tx, e)| _ = tx.try_send(Err(TokioH2Error::H2(e))));
     }
     fn finish_poll(&mut self, h2_err: Option<H2Error>, res: Result<(), TokioH2Error>) -> Poll<Result<(), TokioH2Error>> {
         self.shutdown_all_waiters(h2_err);
@@ -1408,36 +1411,32 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Future for TokioH2Connection<IO> {
                     Poll::Pending => break,
                 }
             }
-            if !this.pending_sends.is_empty() {
-                this.resume_pending_sends();
-            }
+            this.resume_pending_sends();
             if this.driver.has_timers_or_keepalive() {
                 if let Err(e) = this.driver.poll_timers_sync(*cached_now.get_or_insert_with(Instant::now)) {
-                    let _ = this.poll_flush_write_buf(cx);
+                    let _ = this.driver.poll_flush_io(cx);
                     return this.finish_poll(Some(e), Err(TokioH2Error::H2(e)));
                 }
                 this.ctrl.graceful_ping.take_if(|_| this.driver.conn.is_drained());
             }
-            if let Poll::Ready(Err(e)) = this.poll_flush_write_buf(cx) {
+            if let Poll::Ready(Err(e)) = this.driver.poll_flush_io(cx) {
                 return this.finish_poll(None, Err(e));
             }
-            let (mut eof, mut read_budget_hit) = (false, false);
-            if this.ctrl.blocked_delivery.is_none() && this.ctrl.blocked_accept.is_none() {
+            let mut read_budget_hit = false;
+            if !this.ctrl.read_eof && this.ctrl.blocked_delivery.is_none() && this.ctrl.blocked_accept.is_none() {
                 let read_end = this.driver.read_window_end();
-                if read_end > this.driver.read_len {
-                    let rem = MAX_READ_BYTES_PER_POLL.saturating_sub(poll_read_bytes);
-                    if rem == 0 {
-                        read_budget_hit = true;
-                    } else {
-                        let mut rbuf = ReadBuf::new(&mut this.driver.read_buf[this.driver.read_len..read_end.min(this.driver.read_len.saturating_add(rem))]);
-                        match Pin::new(&mut this.driver.io).poll_read(cx, &mut rbuf) {
-                            Poll::Ready(Ok(())) => match rbuf.filled().len() {
-                                0 => eof = true,
-                                n => (poll_read_bytes += n, made_progress = true, this.driver.record_read(n, *cached_now.get_or_insert_with(Instant::now))).0,
-                            },
-                            Poll::Ready(Err(e)) => return this.finish_poll(None, Err(TokioH2Error::Io(e))),
-                            Poll::Pending => {}
-                        }
+                let rem = MAX_READ_BYTES_PER_POLL.saturating_sub(poll_read_bytes);
+                if read_end > this.driver.read_len && rem == 0 {
+                    read_budget_hit = true;
+                } else if read_end > this.driver.read_len {
+                    let mut rbuf = ReadBuf::new(&mut this.driver.read_buf[this.driver.read_len..read_end.min(this.driver.read_len.saturating_add(rem))]);
+                    match Pin::new(&mut this.driver.io).poll_read(cx, &mut rbuf) {
+                        Poll::Ready(Ok(())) => match rbuf.filled().len() {
+                            0 => this.ctrl.read_eof = true,
+                            n => (poll_read_bytes += n, made_progress = true, this.driver.record_read(n, *cached_now.get_or_insert_with(Instant::now))).0,
+                        },
+                        Poll::Ready(Err(e)) => return this.finish_poll(None, Err(TokioH2Error::Io(e))),
+                        Poll::Pending => {}
                     }
                 }
             }
@@ -1465,23 +1464,30 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Future for TokioH2Connection<IO> {
                     }
                     Err(e) if e.error == H2Error::Incomplete => break,
                     Err(e) => {
-                        let _ = this.poll_flush_write_buf(cx);
+                        let _ = this.driver.poll_flush_io(cx);
                         return this.finish_poll(Some(e.error), Err(TokioH2Error::H2(e.error)));
                     }
                 }
             }
             if this.driver.has_pending_write() {
-                match this.poll_flush_write_buf(cx) {
+                match this.driver.poll_flush_io(cx) {
                     Poll::Ready(Ok(())) => made_progress = true,
                     Poll::Ready(Err(e)) => return this.finish_poll(None, Err(e)),
                     Poll::Pending => {}
                 }
             }
-            if eof {
-                return this.finish_poll(None, if this.driver.read_pos < this.driver.read_len || this.driver.conn.has_continuation() { Err(unexpected_eof_err()) } else { Ok(()) });
+            if this.ctrl.read_eof && (this.driver.read_pos < this.driver.read_len || this.driver.conn.has_continuation()) {
+                return this.finish_poll(None, Err(unexpected_eof_err()));
             }
-            let drained = (cmd_closed || this.ctrl.closing) && this.ctrl.graceful_ping.is_none() && this.driver.conn.active_stream_count() == 0;
-            if drained && this.pending_opens.is_empty() && this.pending_sends.is_empty() && this.ctrl.blocked_delivery.is_none() && this.ctrl.blocked_accept.is_none() && !this.driver.has_pending_write() {
+            let drained = this.ctrl.read_eof
+                || ((cmd_closed || this.ctrl.closing)
+                    && this.ctrl.graceful_ping.is_none()
+                    && this.driver.conn.active_stream_count() == 0
+                    && this.pending_opens.is_empty()
+                    && this.pending_sends.is_empty()
+                    && this.ctrl.blocked_delivery.is_none()
+                    && this.ctrl.blocked_accept.is_none());
+            if drained && !this.driver.has_pending_write() {
                 return this.finish_poll(None, Ok(()));
             }
             poll_iters += 1;
@@ -1533,10 +1539,8 @@ impl<E: core::error::Error + 'static> core::error::Error for TokioH2PoolError<E>
         }
     }
 }
-fn parse_port_nonzero(port_bytes: &[u8]) -> Option<u16> {
-    core::str::from_utf8(port_bytes).ok()?.parse::<u16>().ok().filter(|&p| p != 0)
-}
 fn parse_https_origin_host_port(raw: &[u8]) -> Option<(&[u8], u16)> {
+    let parse_port = |b: &[u8]| core::str::from_utf8(b).ok()?.parse::<u16>().ok().filter(|&p| p != 0);
     let rest = raw.strip_prefix(b"https://")?;
     if rest.is_empty() || rest.iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'@') || b.is_ascii_whitespace()) {
         return None;
@@ -1544,11 +1548,11 @@ fn parse_https_origin_host_port(raw: &[u8]) -> Option<(&[u8], u16)> {
     if let Some(after_open) = rest.strip_prefix(b"[") {
         let close = after_open.iter().position(|&b| b == b']')?;
         let (host, rem) = (&rest[..=close + 1], &after_open[close + 1..]);
-        return Some((host, if rem.is_empty() { 443 } else { parse_port_nonzero(rem.strip_prefix(b":")?)? }));
+        return Some((host, if rem.is_empty() { 443 } else { parse_port(rem.strip_prefix(b":")?)? }));
     }
     if let Some(colon) = rest.iter().rposition(|&b| b == b':') {
         let (host, port_bytes) = (&rest[..colon], &rest[colon + 1..]);
-        return (!host.is_empty()).then(|| parse_port_nonzero(port_bytes).map(|p| (host, p))).flatten();
+        return (!host.is_empty()).then(|| parse_port(port_bytes).map(|p| (host, p))).flatten();
     }
     Some((rest, 443))
 }
@@ -1572,16 +1576,10 @@ impl<C> TokioH2PoolInner<C> {
         self.mux_keys.retain(|id, _| pool.mux_conn(*id).is_some());
     }
 }
-struct H2DialGuard<'a, C> {
-    inner: &'a Mutex<TokioH2PoolInner<C>>,
-    key: &'a PoolKey,
-    armed: bool,
-}
+struct H2DialGuard<'a, C>(&'a Mutex<TokioH2PoolInner<C>>, &'a PoolKey, bool);
 impl<C> Drop for H2DialGuard<'_, C> {
     fn drop(&mut self) {
-        if self.armed {
-            self.inner.lock().unwrap_or_else(|e| e.into_inner()).pool.cancel_dial(self.key);
-        }
+        let _ = self.2.then(|| self.0.lock().unwrap_or_else(|e| e.into_inner()).pool.cancel_dial(self.1));
     }
 }
 /// Async HTTP/2 client connection pool integrating [`ConnectionPool`]
@@ -1627,10 +1625,7 @@ impl<C> TokioH2ClientPool<C> {
     /// `tls_san_matches(host, port)` against the peer's TLS certificate SANs.
     ///
     /// Unverified or non-`https` origins are excluded so an `ORIGIN` frame can never break TLS origin isolation.
-    pub fn register_coalesced_origin_frame<F>(&self, id: MuxConnId, origin_frame_payload: &[u8], mut tls_san_matches: F) -> Result<usize, OriginPayloadError>
-    where
-        F: FnMut(&[u8], u16) -> bool,
-    {
+    pub fn register_coalesced_origin_frame<F: FnMut(&[u8], u16) -> bool>(&self, id: MuxConnId, origin_frame_payload: &[u8], mut tls_san_matches: F) -> Result<usize, OriginPayloadError> {
         let mut verified = Vec::with_capacity(origin_frame_payload.len());
         for item in OriginPayloadIter::new(origin_frame_payload) {
             let raw = item?;
@@ -1689,9 +1684,7 @@ impl<C> TokioH2ClientPool<C> {
     pub fn evict_expired(&self) -> Vec<C> {
         self.with_now(|g, now| {
             let evicted = g.pool.evict_expired(now);
-            if !evicted.is_empty() {
-                g.prune_mux_keys();
-            }
+            let _ = (!evicted.is_empty()).then(|| g.prune_mux_keys());
             evicted
         })
     }
@@ -1703,11 +1696,9 @@ impl<C> TokioH2ClientPool<C> {
 impl<C: Clone> TokioH2ClientPool<C> {
     /// Acquires a stream slot on an alive pooled H2 connection for `key`, or coalesces concurrent callers
     /// behind a singleflight async dial using [`ConnectionPool::begin_dial_with_waker`].
-    pub async fn acquire_or_dial<E, F, Fut>(&self, key: &PoolKey, max_streams: usize, mut is_alive: impl FnMut(&mut C) -> bool, dial: F) -> Result<(MuxConnId, C), TokioH2PoolError<E>>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<C, E>>,
-    {
+    pub async fn acquire_or_dial<E, F: FnOnce() -> Fut, Fut: Future<Output = Result<C, E>>>(
+        &self, key: &PoolKey, max_streams: usize, mut is_alive: impl FnMut(&mut C) -> bool, dial: F,
+    ) -> Result<(MuxConnId, C), TokioH2PoolError<E>> {
         let mut joined = false;
         let reused = core::future::poll_fn(|cx| {
             let mut evicted = None;
@@ -1738,32 +1729,28 @@ impl<C: Clone> TokioH2ClientPool<C> {
                     Err(e) => Poll::Ready(Err(e)),
                 }
             };
-            drop(evicted);
-            poll
+            (drop(evicted), poll).1
         })
         .await
         .map_err(TokioH2PoolError::Pool)?;
         if let Some(pair) = reused {
             return Ok(pair);
         }
-        let mut guard = H2DialGuard { inner: &self.inner, key, armed: true };
+        let mut guard = H2DialGuard(&self.inner, key, true);
         let conn = dial().await.map_err(TokioH2PoolError::Dial)?;
-        guard.armed = false;
+        guard.2 = false;
         let (res, evicted) = {
             let mut g = self.lock_inner();
             let (now, conn_clone) = (g.now_secs(), conn.clone());
             match g.pool.finish_dial(key, conn, max_streams.max(1), 1, now) {
                 Ok(out) => {
                     g.mux_keys.insert(out.id, key.clone());
-                    if out.evicted_idle.is_some() {
-                        g.prune_mux_keys();
-                    }
+                    let _ = out.evicted_idle.is_some().then(|| g.prune_mux_keys());
                     (Ok((out.id, conn_clone)), out.evicted_idle)
                 }
                 Err(returned) => (Err(TokioH2PoolError::Pool(PoolError::OriginLimitReached)), Some(returned)),
             }
         };
-        drop(evicted);
-        res
+        (drop(evicted), res).1
     }
 }

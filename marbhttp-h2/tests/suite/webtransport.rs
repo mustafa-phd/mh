@@ -1020,3 +1020,80 @@ fn wt_server_rejects_when_wt_max_sessions_zero_and_validates_capsule_stream() {
     encode_wt_capsule(&WtCapsule::Datagram { payload: b"hi" }, &mut cap).unwrap();
     assert_eq!(srv.feed_wt_capsule_data(1, &mut sess, &cap, false, |_| {}), Err(H2Error::CapsuleError));
 }
+
+#[test]
+fn wt_public_config_fields_clamped_on_construction() {
+    use marbhttp_h2::webtransport::WT_MAX_STREAMS_LIMIT;
+    use marbhttp_header_secure::varint::MAX_VARINT;
+
+    let mut cfg = WebTransportConfig::new();
+    cfg.initial_max_data = u64::MAX;
+    cfg.initial_max_stream_data_bidi = u64::MAX;
+    cfg.initial_max_stream_data_uni = u64::MAX;
+    cfg.initial_max_streams_bidi = u64::MAX;
+    cfg.initial_max_streams_uni = u64::MAX;
+    cfg.peer_initial_max_data = u64::MAX;
+    cfg.peer_initial_max_stream_data_bidi = u64::MAX;
+    cfg.peer_initial_max_stream_data_uni = u64::MAX;
+    cfg.peer_initial_max_streams_bidi = u64::MAX;
+    cfg.peer_initial_max_streams_uni = u64::MAX;
+    cfg.max_capsule_len = usize::MAX;
+    cfg.max_datagram_len = usize::MAX;
+
+    let sess = WebTransportSession::new(H2Role::Server, cfg);
+    assert_eq!(sess.local_max_data(), MAX_VARINT);
+    assert_eq!(sess.peer_max_data(), MAX_VARINT);
+    assert_eq!(sess.local_max_streams(WebTransportStreamDir::Bidi), WT_MAX_STREAMS_LIMIT);
+    assert_eq!(sess.local_max_streams(WebTransportStreamDir::Uni), WT_MAX_STREAMS_LIMIT);
+    assert_eq!(sess.peer_max_streams(WebTransportStreamDir::Bidi), WT_MAX_STREAMS_LIMIT);
+    assert_eq!(sess.peer_max_streams(WebTransportStreamDir::Uni), WT_MAX_STREAMS_LIMIT);
+    assert_eq!(sess.config().initial_max_stream_data_bidi, MAX_VARINT);
+    assert_eq!(sess.config().initial_max_stream_data_uni, MAX_VARINT);
+    assert_eq!(sess.config().peer_initial_max_stream_data_bidi, MAX_VARINT);
+    assert_eq!(sess.config().peer_initial_max_stream_data_uni, MAX_VARINT);
+    assert_eq!(sess.config().max_capsule_len, MAX_VARINT as usize);
+    assert_eq!(sess.config().max_datagram_len, MAX_VARINT as usize);
+}
+
+#[test]
+fn wt_recv_closed_stream_credit_and_late_reset_edge_cases() {
+    use marbhttp_header_secure::varint::MAX_VARINT;
+
+    let cfg = WebTransportConfig::new().with_initial_max_data(4).with_initial_max_stream_data_bidi(16).with_initial_max_streams_bidi(8);
+    let mut srv = WebTransportSession::new(H2Role::Server, cfg);
+
+    // 1. Peer opens bidi stream 0 and exhausts the 4-byte session receive credit with FIN.
+    srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"abcd", fin: true }).unwrap();
+    assert_eq!(srv.session_recv_bytes(), 4);
+    assert_eq!(srv.tracked_stream_count(), 1);
+
+    // 2. Late Stream data on the receive-closed stream when session credit == 0 MUST return StreamClosed (not FlowControlError) and not mutate counters.
+    assert_eq!(srv.on_capsule(&WtCapsule::Stream { stream_id: 0, data: b"late", fin: false }), Err(H2Error::StreamClosed));
+    assert_eq!(srv.session_recv_bytes(), 4);
+    assert_eq!(srv.stream_recv_window(0), Some((4, 16)));
+
+    // 3. grant_max_stream_data on a receive-closed half-open bidi stream MUST return StreamClosed without writing output.
+    let mut out = Vec::new();
+    assert_eq!(srv.grant_max_stream_data(0, 32, &mut out), Err(H2Error::StreamClosed));
+    assert!(out.is_empty());
+
+    // 4. Late ResetStream after FIN on still-tracked bidi stream is idempotent Ok(()), and ResetStream/StopSending with error_code > MAX_VARINT are rejected.
+    assert_eq!(srv.on_capsule(&WtCapsule::ResetStream { stream_id: 0, error_code: MAX_VARINT + 1 }), Err(H2Error::CapsuleError));
+    assert_eq!(srv.on_capsule(&WtCapsule::StopSending { stream_id: 0, error_code: MAX_VARINT + 1 }), Err(H2Error::CapsuleError));
+    srv.on_capsule(&WtCapsule::ResetStream { stream_id: 0, error_code: 42 }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 1);
+
+    // 5. Close send side -> stream 0 is reclaimed; subsequent late ResetStream is idempotent Ok(()) and does NOT resurrect or leak slots.
+    srv.send_stream_capsule(0, b"ok", true, &mut out).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 0);
+    srv.on_capsule(&WtCapsule::ResetStream { stream_id: 0, error_code: 99 }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 0);
+
+    // 6. Local bidi stream fully closed and reclaimed: late ResetStream is idempotent Ok(()) without leaking.
+    let local_bidi = srv.open_stream(WebTransportStreamDir::Bidi).unwrap();
+    srv.on_capsule(&WtCapsule::ResetStream { stream_id: local_bidi, error_code: 7 }).unwrap();
+    srv.send_reset_stream_capsule(local_bidi, 8, &mut out).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 0);
+    srv.on_capsule(&WtCapsule::ResetStream { stream_id: local_bidi, error_code: 9 }).unwrap();
+    assert_eq!(srv.tracked_stream_count(), 0);
+}
