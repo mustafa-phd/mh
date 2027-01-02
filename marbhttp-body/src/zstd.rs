@@ -795,7 +795,11 @@ impl HuffTable {
     fn decode_stream_into(&self, stream: &[u8], out: &mut [u8]) -> Result<(), CE> {
         let mut reader = RevBitReader::init(stream)?;
         let max_bits = self.max_bits;
-        let entries = &self.entries[..1usize << max_bits];
+        bail_if!(max_bits == 0 || max_bits > MAX_HUFF_BITS, CE::InvalidData);
+        let shift = (64 - max_bits).max(64 - MAX_HUFF_BITS);
+        let Some(entries) = self.entries.first_chunk::<{ 1 << MAX_HUFF_BITS }>() else {
+            return Err(CE::InvalidData);
+        };
         let mut i = 0usize;
         let len = out.len();
         while i + 4 <= len {
@@ -805,20 +809,22 @@ impl HuffTable {
                     break;
                 }
             }
-            let e0 = entries[reader.peek_padded(max_bits)];
+            let e0 = entries[(reader.bits >> shift) as usize];
             reader.consume_fast(e0.num_bits);
-            let e1 = entries[reader.peek_padded(max_bits)];
+            let e1 = entries[(reader.bits >> shift) as usize];
             reader.consume_fast(e1.num_bits);
-            let e2 = entries[reader.peek_padded(max_bits)];
+            let e2 = entries[(reader.bits >> shift) as usize];
             reader.consume_fast(e2.num_bits);
-            let e3 = entries[reader.peek_padded(max_bits)];
+            let e3 = entries[(reader.bits >> shift) as usize];
             reader.consume_fast(e3.num_bits);
             out[i..i + 4].copy_from_slice(&[e0.symbol, e1.symbol, e2.symbol, e3.symbol]);
             i += 4;
         }
         while i < len {
-            reader.refill(stream);
-            let entry = entries[reader.peek_padded(max_bits)];
+            if reader.bits_in_buf < max_bits {
+                reader.refill(stream);
+            }
+            let entry = entries[(reader.bits >> shift) as usize];
             reader.consume(entry.num_bits)?;
             out[i] = entry.symbol;
             i += 1;
@@ -873,10 +879,10 @@ impl HuffTable {
             let (mut n0, mut n1, mut n2, mut n3) = (c0 & 7, c1 & 7, c2 & 7, c3 & 7);
             macro_rules! step {
                 ($idx:expr) => {{
-                    let e0 = table[((b0 >> shift) as usize) & table_mask];
-                    let e1 = table[((b1 >> shift) as usize) & table_mask];
-                    let e2 = table[((b2 >> shift) as usize) & table_mask];
-                    let e3 = table[((b3 >> shift) as usize) & table_mask];
+                    let e0 = table[(b0 >> shift) as usize];
+                    let e1 = table[(b1 >> shift) as usize];
+                    let e2 = table[(b2 >> shift) as usize];
+                    let e3 = table[(b3 >> shift) as usize];
                     (d0[$idx], d1[$idx], d2[$idx], d3[$idx]) = (e0.symbol, e1.symbol, e2.symbol, e3.symbol);
                     n0 = n0.wrapping_add(e0.num_bits);
                     n1 = n1.wrapping_add(e1.num_bits);
@@ -1660,9 +1666,14 @@ impl ZstdInner {
                         if ml > 0 {
                             if direct_intra_only {
                                 if ml <= 8 && actual_offset >= 8 && op + 8 <= out_len {
-                                    output.copy_within(op - actual_offset..op - actual_offset + 8, op);
+                                    let (prev, cur) = output.split_at_mut(op);
+                                    cur[..8].copy_from_slice(&prev[op - actual_offset..op - actual_offset + 8]);
                                 } else if ml <= 16 && actual_offset >= 16 && op + 16 <= out_len {
-                                    output.copy_within(op - actual_offset..op - actual_offset + 16, op);
+                                    let (prev, cur) = output.split_at_mut(op);
+                                    cur[..16].copy_from_slice(&prev[op - actual_offset..op - actual_offset + 16]);
+                                } else if ml <= 32 && actual_offset >= 32 && op + 32 <= out_len {
+                                    let (prev, cur) = output.split_at_mut(op);
+                                    cur[..32].copy_from_slice(&prev[op - actual_offset..op - actual_offset + 32]);
                                 } else {
                                     super::copy_match_in_output(output, op, actual_offset, ml);
                                 }

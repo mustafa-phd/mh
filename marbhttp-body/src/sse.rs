@@ -999,6 +999,15 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
         batch.flush(writer)?;
         Ok(total)
     }
+    fn write_single_data_vectored<W: std::io::Write>(data: &[u8], trailing_nl: bool, writer: &mut W) -> Result<(), SseWriteError> {
+        if data.is_empty() {
+            writer.write_all(if trailing_nl { b"data:\n\n" } else { b"data:\n" })?;
+        } else {
+            let suf: &[u8] = if trailing_nl { b"\n\n" } else { b"\n" };
+            crate::io::write_all_io_slices(writer, &[std::io::IoSlice::new(b"data: "), std::io::IoSlice::new(data), std::io::IoSlice::new(suf)])?;
+        }
+        Ok(())
+    }
     fn write_data_vectored_impl<W: std::io::Write>(&mut self, data: &[u8], writer: &mut W) -> Result<usize, SseWriteError> {
         let first_eol = find_eol_simd(data);
         let cfg = self.policy.limits();
@@ -1009,11 +1018,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
                 Self::check_field_budget_raw(c, ll, 1, self.wire_written, &mut f, &mut b, &mut w)?;
             }
             let total = ll.checked_add(1).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
-            if data.is_empty() {
-                writer.write_all(b"data:\n")?;
-            } else {
-                crate::io::write_all_io_slices(writer, &[std::io::IoSlice::new(b"data: "), std::io::IoSlice::new(data), std::io::IoSlice::new(b"\n")])?;
-            }
+            Self::write_single_data_vectored(data, false, writer)?;
             total
         } else {
             let mut batch = IoSliceBatch::<32>::new();
@@ -1051,11 +1056,7 @@ impl<P: SseEncodePolicy> SseEncoder<P> {
             }
             let d = dline.checked_add(2).ok_or(SseWriteError::Sse(SE::SinkOverflow))?;
             if !has_pre_retry && retry_len == 0 {
-                if ev.data.is_empty() {
-                    writer.write_all(b"data:\n\n")?;
-                } else {
-                    crate::io::write_all_io_slices(writer, &[std::io::IoSlice::new(b"data: "), std::io::IoSlice::new(ev.data), std::io::IoSlice::new(b"\n\n")])?;
-                }
+                Self::write_single_data_vectored(ev.data, true, writer)?;
             } else {
                 let mut batch = IoSliceBatch::<16>::new();
                 let need_nl = Self::push_event_headers_coalesced(&mut batch, ev, &retry_buf[..retry_len], writer)?;

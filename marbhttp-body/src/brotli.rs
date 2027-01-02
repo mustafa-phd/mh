@@ -1383,7 +1383,15 @@ impl BrotliDecInner {
             let adj = dcode - 16 - ndirect;
             let ndistbits = 1 + (adj >> (usize::from(npostfix) + 1));
             bail_if!(ndistbits > 24, BrReadErr::Codec(CE::InvalidData));
-            let extra = br.read_bits(ndistbits as u8)? as usize;
+            let nb = ndistbits as u8;
+            let extra = if br.nbits >= nb {
+                let v = (br.bits & ((1u64 << nb) - 1)) as usize;
+                br.bits >>= nb;
+                br.nbits -= nb;
+                v
+            } else {
+                br.read_bits(nb)? as usize
+            };
             let hcode = adj >> usize::from(npostfix);
             let lcode = adj & ((1usize << npostfix) - 1);
             let offset = ((2 + (hcode & 1)) << ndistbits) - 4;
@@ -1396,8 +1404,19 @@ impl BrotliDecInner {
         bail_if!(group >= 11, BrReadErr::Codec(CE::InvalidData));
         let ins_code = usize::from(BR_TABLES.insert_range_lut[group]) + ((iac >> 3) & 7);
         let copy_code = usize::from(BR_TABLES.copy_range_lut[group]) + (iac & 7);
-        let ins_len = (u32::from(BR_TABLES.insert_base[ins_code]) + br.read_bits(BR_TABLES.insert_extra[ins_code])?) as usize;
-        let copy_len = (u32::from(BR_TABLES.copy_base[copy_code]) + br.read_bits(BR_TABLES.copy_extra[copy_code])?) as usize;
+        let (ie, ce) = (BR_TABLES.insert_extra[ins_code], BR_TABLES.copy_extra[copy_code]);
+        let (ins_extra, copy_extra) = if br.nbits >= ie + ce {
+            let iv = (br.bits & ((1u64 << ie) - 1)) as u32;
+            br.bits >>= ie;
+            let cv = (br.bits & ((1u64 << ce) - 1)) as u32;
+            br.bits >>= ce;
+            br.nbits -= ie + ce;
+            (iv, cv)
+        } else {
+            (br.read_bits(ie)?, br.read_bits(ce)?)
+        };
+        let ins_len = (u32::from(BR_TABLES.insert_base[ins_code]) + ins_extra) as usize;
+        let copy_len = (u32::from(BR_TABLES.copy_base[copy_code]) + copy_extra) as usize;
         Ok((ins_len, copy_len, group < 2))
     }
     #[inline(always)]
@@ -1742,9 +1761,16 @@ impl BrotliDecInner {
         if HANDLE_TAIL {
             while p < dst.len() {
                 if nbits < 9 {
-                    while nbits <= 56 && byte_pos < src.len() {
-                        bits |= u64::from(src[byte_pos]) << nbits;
-                        (nbits, byte_pos) = (nbits + 8, byte_pos + 1);
+                    if let Some(w) = src.get(byte_pos..).and_then(|s| s.first_chunk::<8>()) {
+                        let take = (64 - nbits) >> 3;
+                        let new_nbits = nbits + (take << 3);
+                        bits = (bits | (u64::from_le_bytes(*w) << nbits)) & (!0u64 >> (64 - new_nbits));
+                        (nbits, byte_pos) = (new_nbits, byte_pos + usize::from(take));
+                    } else {
+                        while nbits <= 56 && byte_pos < src.len() {
+                            bits |= u64::from(src[byte_pos]) << nbits;
+                            (nbits, byte_pos) = (nbits + 8, byte_pos + 1);
+                        }
                     }
                 }
                 let e = fast[(bits as usize) & fast_mask];
