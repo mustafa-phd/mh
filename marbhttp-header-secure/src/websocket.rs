@@ -776,7 +776,6 @@ pub const MAX_FRAME_HEADER_LEN: usize = 14;
 pub const DEFAULT_MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
 /// Default per-message payload limit for [`WsFrameConfig`] (64 MiB).
 pub const DEFAULT_MAX_MESSAGE_PAYLOAD: u64 = 64 * 1024 * 1024;
-
 doc_err_enum! {
     /// Error returned by RFC 6455 WebSocket wire framing, masking, or fragmentation validation.
     #[non_exhaustive]
@@ -799,7 +798,6 @@ doc_err_enum! {
     }
 }
 crate::impl_from_sink_overflow!(WsFrameError => BufferTooSmall);
-
 /// RFC 6455 §5.2 WebSocket frame opcode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -837,34 +835,29 @@ impl Opcode {
         #[inline(always)] const is_data(self) -> bool => (self as u8 & 0x08) == 0, "Returns `true` if this opcode is a data frame (`Continuation`, `Text`, or `Binary`).";
     }
 }
-
-/// Endpoint role governing RFC 6455 §5.1 frame masking enforcement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WsRole {
-    /// Server endpoint: incoming frames from clients MUST be masked.
-    Server,
-    /// Client endpoint: incoming frames from servers MUST NOT be masked.
-    Client,
+crate::doc_enum! {
+    /// Endpoint role governing RFC 6455 §5.1 frame masking enforcement.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum WsRole {
+        Server => "Server endpoint: incoming frames from clients MUST be masked.";
+        Client => "Client endpoint: incoming frames from servers MUST NOT be masked.";
+    }
 }
-
-/// Configuration for [`WsFrameDecoder`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WsFrameConfig {
-    /// Local endpoint role (determines required MASK bit on incoming frames).
-    pub role: WsRole,
-    /// Whether RFC 7692 `permessage-deflate` (RSV1 on initial data frames) was negotiated.
-    pub allow_rsv1: bool,
-    /// Maximum allowed payload size of a single frame in bytes.
-    pub max_frame_payload: u64,
-    /// Maximum allowed cumulative payload size of a fragmented message in bytes.
-    pub max_message_payload: u64,
+crate::doc_struct! {
+    /// Configuration for [`WsFrameDecoder`].
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct WsFrameConfig {
+        role: WsRole => "Local endpoint role (determines required MASK bit on incoming frames).";
+        allow_rsv1: bool => "Whether RFC 7692 `permessage-deflate` (RSV1 on initial data frames) was negotiated.";
+        max_frame_payload: u64 => "Maximum allowed payload size of a single frame in bytes.";
+        max_message_payload: u64 => "Maximum allowed cumulative payload size of a fragmented message in bytes.";
+    }
 }
 impl WsFrameConfig {
-    /// Creates a strict configuration for `role` with RFC 7692 RSV1 disabled and default limits.
-    #[inline]
-    pub const fn new(role: WsRole) -> Self {
-        Self { role, allow_rsv1: false, max_frame_payload: DEFAULT_MAX_FRAME_PAYLOAD, max_message_payload: DEFAULT_MAX_MESSAGE_PAYLOAD }
+    crate::pub_getters! {
+        "Creates a strict configuration for `role` with RFC 7692 RSV1 disabled and default limits." =>
+            const fn new(role: WsRole) -> Self = Self { role, allow_rsv1: false, max_frame_payload: DEFAULT_MAX_FRAME_PAYLOAD, max_message_payload: DEFAULT_MAX_MESSAGE_PAYLOAD };
     }
     crate::const_setters! {
         /// Enables or disables RFC 7692 `permessage-deflate` RSV1 bit negotiation on initial data frames.
@@ -875,58 +868,40 @@ impl WsFrameConfig {
         with_max_message_payload(limit: u64) => max_message_payload = limit,
     }
 }
-
-/// Decoded RFC 6455 §5.2 WebSocket wire frame header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FrameHeader {
-    /// Final fragment flag (`FIN`).
-    pub fin: bool,
-    /// Reserved bit 1 (`RSV1`; set on initial data frame when `permessage-deflate` is active).
-    pub rsv1: bool,
-    /// Reserved bit 2 (`RSV2`; must be `false`).
-    pub rsv2: bool,
-    /// Reserved bit 3 (`RSV3`; must be `false`).
-    pub rsv3: bool,
-    /// Frame opcode.
-    pub opcode: Opcode,
-    /// Optional 4-byte masking key (`Some` iff wire `MASK` bit is `1`).
-    pub mask: Option<[u8; 4]>,
-    /// Decoded payload length in bytes (`<= 2^63 - 1`).
-    pub payload_len: u64,
+crate::doc_struct! {
+    /// Decoded RFC 6455 §5.2 WebSocket wire frame header.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct FrameHeader {
+        fin: bool => "Final fragment flag (`FIN`).";
+        rsv1: bool => "Reserved bit 1 (`RSV1`; set on initial data frame when `permessage-deflate` is active).";
+        rsv2: bool => "Reserved bit 2 (`RSV2`; must be `false`).";
+        rsv3: bool => "Reserved bit 3 (`RSV3`; must be `false`).";
+        opcode: Opcode => "Frame opcode.";
+        mask: Option<[u8; 4]> => "Optional 4-byte masking key (`Some` iff wire `MASK` bit is `1`).";
+        payload_len: u64 => "Decoded payload length in bytes (`<= 2^63 - 1`).";
+    }
 }
-
-/// Incremental result of [`FrameHeader::decode`] or [`WsFrameDecoder::decode_header`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameHeaderStatus {
-    /// Complete validated frame header and total header bytes consumed (`2..=14`).
-    Complete(FrameHeader, usize),
-    /// More bytes are needed; value is the minimum additional bytes required beyond `input.len()`.
-    Partial(usize),
+crate::doc_enum! {
+    /// Incremental result of [`FrameHeader::decode`] or [`WsFrameDecoder::decode_header`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FrameHeaderStatus {
+        "Complete validated frame header and total header bytes consumed (`2..=14`)." => Complete(FrameHeader, usize);
+        "More bytes are needed; value is the minimum additional bytes required beyond `input.len()`." => Partial(usize);
+    }
 }
-
 impl FrameHeader {
-    /// Constructs a new unmasked, uncompressed final frame header with `RSV1..3 = false`.
-    #[inline]
-    pub const fn new(fin: bool, opcode: Opcode, payload_len: u64) -> Self {
-        Self { fin, rsv1: false, rsv2: false, rsv3: false, opcode, mask: None, payload_len }
+    crate::pub_getters! {
+        "Constructs a new unmasked, uncompressed final frame header with `RSV1..3 = false`." =>
+            const fn new(fin: bool, opcode: Opcode, payload_len: u64) -> Self = Self { fin, rsv1: false, rsv2: false, rsv3: false, opcode, mask: None, payload_len };
+        #[inline] const encoded_len(&self) -> usize =>
+            2 + if self.payload_len <= 125 { 0 } else if self.payload_len <= u16::MAX as u64 { 2 } else { 8 } + if self.mask.is_some() { 4 } else { 0 },
+            "Returns the exact encoded wire length of this header (`2..=14` bytes).";
     }
     crate::const_setters! {
         /// Sets the `RSV1` bit (for RFC 7692 `permessage-deflate` initial data frames).
         with_rsv1(rsv1: bool) => rsv1 = rsv1,
         /// Sets or clears the 4-byte masking key.
         with_mask(mask: Option<[u8; 4]>) => mask = mask,
-    }
-    /// Returns the exact encoded wire length of this header (`2..=14` bytes).
-    #[inline]
-    pub const fn encoded_len(&self) -> usize {
-        let ext = if self.payload_len <= 125 {
-            0
-        } else if self.payload_len <= u16::MAX as u64 {
-            2
-        } else {
-            8
-        };
-        2 + ext + if self.mask.is_some() { 4 } else { 0 }
     }
     /// Validates RFC 6455 header invariants and encodes this header minimally into `out`.
     #[inline]
@@ -943,18 +918,18 @@ impl FrameHeader {
         let mut buf = [0u8; MAX_FRAME_HEADER_LEN];
         buf[0] = (u8::from(self.fin) << 7) | (u8::from(self.rsv1) << 6) | self.opcode.as_u8();
         let mask_bit = u8::from(self.mask.is_some()) << 7;
-        let mut pos = 2usize;
-        if self.payload_len <= 125 {
+        let mut pos = if self.payload_len <= 125 {
             buf[1] = mask_bit | (self.payload_len as u8);
+            2
         } else if self.payload_len <= u16::MAX as u64 {
             buf[1] = mask_bit | 126;
             buf[2..4].copy_from_slice(&(self.payload_len as u16).to_be_bytes());
-            pos = 4;
+            4
         } else {
             buf[1] = mask_bit | 127;
             buf[2..10].copy_from_slice(&self.payload_len.to_be_bytes());
-            pos = 10;
-        }
+            10
+        };
         if let Some(m) = self.mask {
             buf[pos..pos + 4].copy_from_slice(&m);
             pos += 4;
@@ -962,27 +937,17 @@ impl FrameHeader {
         out.try_extend_from_slice(&buf[..pos])?;
         Ok(pos)
     }
-    /// Incrementally decodes and validates an RFC 6455 frame header from `input`.
-    ///
-    /// When `allow_rsv1` is `true`, `RSV1` is permitted on initial `Text`/`Binary` frames
-    /// (RFC 7692 `permessage-deflate`) and remains forbidden on control and continuation frames.
+    /// Incrementally decodes and validates an RFC 6455 frame header from `input` (`allow_rsv1` permits RFC 7692 `RSV1` on initial data frames).
     #[inline]
     pub fn decode(input: &[u8], allow_rsv1: bool) -> Result<FrameHeaderStatus, WsFrameError> {
         if input.len() < 2 {
             return Ok(FrameHeaderStatus::Partial(2 - input.len()));
         }
         let (b0, b1) = (input[0], input[1]);
-        let fin = (b0 & 0x80) != 0;
-        let rsv1 = (b0 & 0x40) != 0;
-        let rsv2 = (b0 & 0x20) != 0;
-        let rsv3 = (b0 & 0x10) != 0;
+        let (fin, rsv1, rsv2, rsv3) = ((b0 & 0x80) != 0, (b0 & 0x40) != 0, (b0 & 0x20) != 0, (b0 & 0x10) != 0);
         let opcode = Opcode::from_u8(b0)?;
-        ensure!(!rsv2 && !rsv3, WsFrameError::InvalidRsvBits);
-        if rsv1 {
-            ensure!(allow_rsv1 && !opcode.is_control() && opcode != Opcode::Continuation, WsFrameError::InvalidRsvBits);
-        }
-        let masked = (b1 & 0x80) != 0;
-        let len7 = b1 & 0x7F;
+        ensure!(!rsv2 && !rsv3 && (!rsv1 || (allow_rsv1 && !opcode.is_control() && opcode != Opcode::Continuation)), WsFrameError::InvalidRsvBits);
+        let (masked, len7) = ((b1 & 0x80) != 0, b1 & 0x7F);
         if opcode.is_control() {
             ensure!(fin, WsFrameError::FragmentedControlFrame);
             ensure!(len7 <= MAX_CONTROL_PAYLOAD as u8, WsFrameError::ControlFrameTooLarge);
@@ -992,8 +957,7 @@ impl FrameHeader {
             127 => 8,
             _ => 0,
         };
-        let mask_len: usize = if masked { 4 } else { 0 };
-        let hdr_len = 2 + ext_len + mask_len;
+        let hdr_len = 2 + ext_len + if masked { 4 } else { 0 };
         if input.len() < hdr_len {
             return Ok(FrameHeaderStatus::Partial(hdr_len - input.len()));
         }
@@ -1011,86 +975,59 @@ impl FrameHeader {
             }
             _ => u64::from(len7),
         };
-        let mask = masked.then(|| {
-            let off = 2 + ext_len;
-            [input[off], input[off + 1], input[off + 2], input[off + 3]]
-        });
+        let mask = masked.then(|| [input[2 + ext_len], input[3 + ext_len], input[4 + ext_len], input[5 + ext_len]]);
         Ok(FrameHeaderStatus::Complete(Self { fin, rsv1, rsv2, rsv3, opcode, mask, payload_len }, hdr_len))
     }
 }
-
 /// Applies RFC 6455 §5.3 XOR masking in place using an O(n/8) 64-bit SWAR loop (`#![forbid(unsafe_code)]`).
-///
-/// Handles arbitrary slice lengths and unaligned prefix/suffix bytes identically to byte-wise XOR.
 #[inline]
 pub fn apply_mask(mask: [u8; 4], payload: &mut [u8]) {
     let mask64 = u64::from_ne_bytes([mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3]]);
     let (chunks, tail) = payload.as_chunks_mut::<8>();
     for chunk in chunks {
-        let word = u64::from_ne_bytes(*chunk) ^ mask64;
-        *chunk = word.to_ne_bytes();
+        *chunk = (u64::from_ne_bytes(*chunk) ^ mask64).to_ne_bytes();
     }
     for (i, byte) in tail.iter_mut().enumerate() {
         *byte ^= mask[i & 3];
     }
 }
-
 /// Applies RFC 6455 §5.3 XOR masking in place starting at byte `offset` within the frame payload.
-///
-/// Useful for streaming/chunked payload unmasking without coalescing fragments.
 #[inline]
 pub fn apply_mask_offset(mask: [u8; 4], offset: usize, payload: &mut [u8]) {
     let rot = offset & 3;
-    let rotated = [mask[rot], mask[(rot + 1) & 3], mask[(rot + 2) & 3], mask[(rot + 3) & 3]];
-    apply_mask(rotated, payload);
+    apply_mask([mask[rot], mask[(rot + 1) & 3], mask[(rot + 2) & 3], mask[(rot + 3) & 3]], payload);
 }
-
-/// Returns `true` if `code` is a valid RFC 6455 §7.4.1 / IANA WebSocket close status code on the wire.
-#[inline]
-pub const fn is_valid_close_code(code: u16) -> bool {
-    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+crate::pub_getters! {
+    "Returns `true` if `code` is a valid RFC 6455 §7.4.1 / IANA WebSocket close status code on the wire." =>
+        const fn is_valid_close_code(code: u16) -> bool = matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999);
 }
-
-/// Parses and validates an RFC 6455 §5.5.1 `Close` frame payload (`0` bytes or `2..=125` bytes).
-///
-/// Returns `Ok(None)` for an empty close payload, or `Ok(Some((status_code, reason_utf8)))`.
+/// Parses and validates an RFC 6455 §5.5.1 `Close` frame payload (`0` bytes or `2..=125` bytes), returning `Ok(None)` or `Ok(Some((code, reason)))`.
 #[inline]
 pub fn parse_close_payload(payload: &[u8]) -> Result<Option<(u16, &str)>, WsFrameError> {
-    if payload.is_empty() {
-        return Ok(None);
-    }
+    crate::ret_if!(payload.is_empty(), Ok(None));
     ensure!(payload.len() <= MAX_CONTROL_PAYLOAD, WsFrameError::ControlFrameTooLarge);
     ensure!(payload.len() >= 2, WsFrameError::InvalidClosePayload);
     let code = u16::from_be_bytes([payload[0], payload[1]]);
     ensure!(is_valid_close_code(code), WsFrameError::InvalidClosePayload);
-    let reason = core::str::from_utf8(&payload[2..]).map_err(|_| WsFrameError::InvalidUtf8)?;
-    Ok(Some((code, reason)))
+    Ok(Some((code, core::str::from_utf8(&payload[2..]).map_err(|_| WsFrameError::InvalidUtf8)?)))
 }
-
 /// O(1)-state incremental RFC 3629 UTF-8 validator (`no_std`, `#![forbid(unsafe_code)]`).
-///
-/// Uses `core::str::from_utf8` on whole chunks with a 4-byte carry buffer for multi-byte sequences
-/// split across frame or buffer boundaries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Utf8Validator {
     pending: [u8; 4],
     pending_len: u8,
 }
 impl Utf8Validator {
-    /// Creates a fresh incremental UTF-8 validator.
-    #[inline(always)]
-    pub const fn new() -> Self {
-        Self { pending: [0; 4], pending_len: 0 }
+    crate::pub_getters! {
+        #[inline(always)] "Creates a fresh incremental UTF-8 validator." => const fn new() -> Self = Self { pending: [0; 4], pending_len: 0 };
+        #[inline(always)] const is_complete(&self) -> bool => self.pending_len == 0, "Returns `true` if no incomplete multi-byte UTF-8 sequence is buffered.";
+        #[inline(always)] const finish(&self) -> Result<(), WsFrameError> => if self.pending_len == 0 { Ok(()) } else { Err(WsFrameError::InvalidUtf8) },
+            "Finalizes UTF-8 validation at the end of a message, rejecting trailing truncated code points.";
     }
     /// Resets the validator state for reuse.
     #[inline(always)]
     pub const fn reset(&mut self) {
         self.pending_len = 0;
-    }
-    /// Returns `true` if no incomplete multi-byte UTF-8 sequence is buffered.
-    #[inline(always)]
-    pub const fn is_complete(&self) -> bool {
-        self.pending_len == 0
     }
     /// Validates the next chunk of bytes incrementally, rejecting invalid UTF-8 fail-fast.
     #[inline]
@@ -1109,8 +1046,7 @@ impl Utf8Validator {
             let new_len = pl + take;
             match core::str::from_utf8(&self.pending[..new_len]) {
                 Ok(_) => {
-                    self.pending_len = 0;
-                    chunk = &chunk[take..];
+                    (self.pending_len, chunk) = (0, &chunk[take..]);
                     crate::ret_if!(chunk.is_empty(), Ok(()));
                 }
                 Err(e) if e.error_len().is_some() => return Err(WsFrameError::InvalidUtf8),
@@ -1123,9 +1059,7 @@ impl Utf8Validator {
         match core::str::from_utf8(chunk) {
             Ok(_) => Ok(()),
             Err(e) => {
-                if e.error_len().is_some() {
-                    return Err(WsFrameError::InvalidUtf8);
-                }
+                ensure!(e.error_len().is_none(), WsFrameError::InvalidUtf8);
                 let rem = &chunk[e.valid_up_to()..];
                 ensure!(rem.len() <= 3, WsFrameError::InvalidUtf8);
                 self.pending[..rem.len()].copy_from_slice(rem);
@@ -1134,24 +1068,13 @@ impl Utf8Validator {
             }
         }
     }
-    /// Finalizes UTF-8 validation at the end of a message, rejecting trailing truncated code points.
-    #[inline(always)]
-    pub const fn finish(&self) -> Result<(), WsFrameError> {
-        if self.pending_len == 0 {
-            Ok(())
-        } else {
-            Err(WsFrameError::InvalidUtf8)
-        }
-    }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActiveMessage {
     None,
     Text { compressed: bool },
     Binary { compressed: bool },
 }
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CloseState {
     code_bytes: [u8; 2],
@@ -1167,15 +1090,11 @@ impl CloseState {
     #[inline]
     fn push(&mut self, mut chunk: &[u8]) -> Result<(), WsFrameError> {
         if self.seen < 2 && !chunk.is_empty() {
-            let need = (2 - self.seen) as usize;
-            let take = need.min(chunk.len());
-            let s = self.seen as usize;
+            let (s, take) = (self.seen as usize, ((2 - self.seen) as usize).min(chunk.len()));
             self.code_bytes[s..s + take].copy_from_slice(&chunk[..take]);
-            self.seen += take as u8;
-            chunk = &chunk[take..];
+            (self.seen, chunk) = (self.seen + take as u8, &chunk[take..]);
             if self.seen == 2 {
-                let code = u16::from_be_bytes(self.code_bytes);
-                ensure!(is_valid_close_code(code), WsFrameError::InvalidClosePayload);
+                ensure!(is_valid_close_code(u16::from_be_bytes(self.code_bytes)), WsFrameError::InvalidClosePayload);
             }
         }
         self.utf8.push(chunk)
@@ -1188,12 +1107,7 @@ impl CloseState {
         Ok(())
     }
 }
-
 /// Zero-copy, O(1)-memory RFC 6455 streaming WebSocket frame & fragmentation decoder.
-///
-/// Tracks fragmented `Text`/`Binary` messages, permits interleaved control frames (`Ping`, `Pong`, `Close`),
-/// enforces client/server masking rules and RFC 7692 `RSV1` negotiation, and validates UTF-8 incrementally
-/// for uncompressed `Text` messages and `Close` reason phrases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WsFrameDecoder {
     config: WsFrameConfig,
@@ -1203,32 +1117,34 @@ pub struct WsFrameDecoder {
     close_state: CloseState,
 }
 impl WsFrameDecoder {
-    /// Creates a new [`WsFrameDecoder`] from `config`.
-    #[inline]
-    pub const fn new(config: WsFrameConfig) -> Self {
-        Self { config, active: ActiveMessage::None, message_bytes: 0, text_utf8: Utf8Validator::new(), close_state: CloseState { code_bytes: [0; 2], seen: 0, utf8: Utf8Validator::new() } }
-    }
     crate::pub_getters! {
+        "Creates a new [`WsFrameDecoder`] from `config`." =>
+            const fn new(config: WsFrameConfig) -> Self = Self {
+                config, active: ActiveMessage::None, message_bytes: 0, text_utf8: Utf8Validator::new(),
+                close_state: CloseState { code_bytes: [0; 2], seen: 0, utf8: Utf8Validator::new() },
+            };
         #[inline(always)] const config(&self) -> &WsFrameConfig => &self.config, "Returns the active [`WsFrameConfig`].";
         #[inline(always)] const is_fragmented(&self) -> bool => !matches!(self.active, ActiveMessage::None), "Returns `true` if a fragmented data message is currently in progress.";
         #[inline(always)] const is_message_compressed(&self) -> bool => matches!(self.active, ActiveMessage::Text { compressed: true } | ActiveMessage::Binary { compressed: true }),
             "Returns `true` if the active fragmented message has RFC 7692 `RSV1` (`permessage-deflate`) set.";
         #[inline(always)] const message_bytes(&self) -> u64 => self.message_bytes, "Returns the cumulative payload bytes accepted for the current data message.";
     }
+    #[inline(always)]
+    fn clear_message(&mut self) {
+        (self.active, self.message_bytes) = (ActiveMessage::None, 0);
+        self.text_utf8.reset();
+    }
     /// Resets fragmentation and UTF-8 validation state while preserving configuration.
     #[inline]
     pub fn reset(&mut self) {
-        self.active = ActiveMessage::None;
-        self.message_bytes = 0;
-        self.text_utf8.reset();
+        self.clear_message();
         self.close_state.reset();
     }
     /// Incrementally decodes and validates the next wire frame header, updating fragmentation state.
     #[inline]
     pub fn decode_header(&mut self, input: &[u8]) -> Result<FrameHeaderStatus, WsFrameError> {
-        let (hdr, consumed) = match FrameHeader::decode(input, self.config.allow_rsv1)? {
-            FrameHeaderStatus::Complete(h, n) => (h, n),
-            FrameHeaderStatus::Partial(need) => return Ok(FrameHeaderStatus::Partial(need)),
+        let FrameHeaderStatus::Complete(hdr, consumed) = FrameHeader::decode(input, self.config.allow_rsv1)? else {
+            return FrameHeader::decode(input, self.config.allow_rsv1);
         };
         match self.config.role {
             WsRole::Server => ensure!(hdr.mask.is_some(), WsFrameError::UnmaskedClientFrame),
@@ -1244,16 +1160,15 @@ impl WsFrameDecoder {
         match (self.active, hdr.opcode) {
             (ActiveMessage::None, Opcode::Continuation) => return Err(WsFrameError::UnexpectedContinuation),
             (ActiveMessage::Text { .. } | ActiveMessage::Binary { .. }, Opcode::Text | Opcode::Binary) => return Err(WsFrameError::ExpectedContinuation),
-            (ActiveMessage::None, Opcode::Text) => {
+            (ActiveMessage::None, Opcode::Text | Opcode::Binary) => {
                 ensure!(hdr.payload_len <= self.config.max_message_payload, WsFrameError::PayloadTooLarge);
                 self.message_bytes = hdr.payload_len;
-                self.text_utf8.reset();
-                self.active = ActiveMessage::Text { compressed: hdr.rsv1 };
-            }
-            (ActiveMessage::None, Opcode::Binary) => {
-                ensure!(hdr.payload_len <= self.config.max_message_payload, WsFrameError::PayloadTooLarge);
-                self.message_bytes = hdr.payload_len;
-                self.active = ActiveMessage::Binary { compressed: hdr.rsv1 };
+                self.active = if hdr.opcode == Opcode::Text {
+                    self.text_utf8.reset();
+                    ActiveMessage::Text { compressed: hdr.rsv1 }
+                } else {
+                    ActiveMessage::Binary { compressed: hdr.rsv1 }
+                };
             }
             (ActiveMessage::Text { .. } | ActiveMessage::Binary { .. }, Opcode::Continuation) => {
                 let next_total = self.message_bytes.checked_add(hdr.payload_len).ok_or(WsFrameError::PayloadTooLarge)?;
@@ -1266,29 +1181,18 @@ impl WsFrameDecoder {
             if matches!(self.active, ActiveMessage::Text { compressed: false }) {
                 self.text_utf8.finish()?;
             }
-            self.active = ActiveMessage::None;
-            self.message_bytes = 0;
-            self.text_utf8.reset();
+            self.clear_message();
         }
         Ok(FrameHeaderStatus::Complete(hdr, consumed))
     }
-    /// Incrementally validates an unmasked payload slice for `header`.
-    ///
-    /// Pass `is_final_chunk = true` on the last slice of this frame (or with `chunk = b""` for empty frames).
-    /// Uncompressed `Text` messages are validated incrementally across fragments; `Close` frames are
-    /// validated independently so interleaved `Close` frames do not disturb active `Text` state.
+    /// Incrementally validates an unmasked payload slice for `header` (`is_final_chunk = true` on the last slice of this frame).
     #[inline]
     pub fn validate_payload_chunk(&mut self, header: &FrameHeader, chunk: &[u8], is_final_chunk: bool) -> Result<(), WsFrameError> {
         if header.opcode == Opcode::Close {
             self.close_state.push(chunk)?;
-            if is_final_chunk {
-                self.close_state.finish()?;
-            }
-            return Ok(());
+            return if is_final_chunk { self.close_state.finish() } else { Ok(()) };
         }
-        if header.opcode.is_control() {
-            return Ok(());
-        }
+        crate::ret_if!(header.opcode.is_control(), Ok(()));
         if matches!(self.active, ActiveMessage::Text { compressed: false }) {
             self.text_utf8.push(chunk)?;
             if header.fin && is_final_chunk {
@@ -1296,9 +1200,7 @@ impl WsFrameDecoder {
             }
         }
         if header.fin && is_final_chunk {
-            self.active = ActiveMessage::None;
-            self.message_bytes = 0;
-            self.text_utf8.reset();
+            self.clear_message();
         }
         Ok(())
     }

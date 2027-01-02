@@ -334,7 +334,7 @@ masque_wrap! {
         = marbhttp_header_secure::proxy_status::encode_proxy_status(entries, out).map_err(map_proxy_status_err);
     "Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass."
         => parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error>
-        = parse_proxy_status_fast(header_value).map_or_else(|| parse_proxy_status_slow(header_value), Ok);
+        = match parse_proxy_status_fast(header_value) { Some(v) => Ok(v), None => parse_proxy_status_slow(header_value) };
     "Transactionally encodes `entry` into `out` as an RFC 9209 `Proxy-Status` header value and returns `(recommended_status_bytes, bytes_written)` for constructing a MASQUE error response."
         => encode_masque_error_response<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<(&'static [u8], usize), H3Error>
         = Ok((entry.recommended_status_bytes(), encode_proxy_status_entry(entry, out)?));
@@ -380,22 +380,22 @@ const fn map_proxy_status_err(err: marbhttp_header_secure::proxy_status::ProxySt
     }
 }
 const PS_TOK: u8 = 1;
-const PS_QSTR: u8 = 2;
-const PS_TOK_START: u8 = 4;
+const PS_TOK_START: u8 = 2;
+const PS_QSTR: u8 = 4;
 const PS_LUT: [u8; 256] = {
     let mut t = [0u8; 256];
     let mut i = 0usize;
-    while i < 128 {
+    while i < 256 {
         let b = i as u8;
         let mut f = 0u8;
-        if b >= 0x20 && b <= 0x7e && b != b'"' && b != b'\\' {
-            f |= PS_QSTR;
-        }
         if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/') {
             f |= PS_TOK;
         }
         if b.is_ascii_alphabetic() || b == b'*' {
             f |= PS_TOK_START;
+        }
+        if b >= 0x20 && b <= 0x7e && b != b'"' && b != b'\\' {
+            f |= PS_QSTR;
         }
         t[i] = f;
         i += 1;
@@ -403,14 +403,7 @@ const PS_LUT: [u8; 256] = {
     t
 };
 #[inline(always)]
-fn ps_skip_ows(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-        i += 1;
-    }
-    i
-}
-#[inline(always)]
-fn ps_scan_tok_len(b: &[u8]) -> usize {
+fn ps_scan_tok(b: &[u8]) -> usize {
     let Some((&first, tail)) = b.split_first() else { return 0 };
     ret_if!((PS_LUT[first as usize] & PS_TOK_START) == 0, 0);
     let mut n = 1;
@@ -454,23 +447,13 @@ fn ps_scan_qstr_end(b: &[u8]) -> Option<usize> {
 }
 #[cold]
 #[inline(never)]
-fn ps_scan_qstr_end_cold(b: &[u8]) -> Option<usize> {
+fn ps_scan_qstr_cold(b: &[u8]) -> Option<usize> {
     ps_scan_qstr_end(b)
 }
 #[cold]
 #[inline(never)]
-fn ps_scan_tok_len_cold(b: &[u8]) -> usize {
-    ps_scan_tok_len(b)
-}
-#[cold]
-#[inline(never)]
-fn ps_parse_error_tok_cold(tok: &[u8]) -> Option<ProxyErrorType> {
-    ProxyErrorType::from_token(tok)
-}
-#[inline(always)]
-fn ps_parse_error_tok(tok: &[u8]) -> Option<ProxyErrorType> {
-    ret_if!(tok == b"dns_error", Some(ProxyErrorType::DnsError));
-    ps_parse_error_tok_cold(tok)
+fn ps_scan_tok_cold(b: &[u8]) -> usize {
+    ps_scan_tok(b)
 }
 #[inline(always)]
 fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'_>>> {
@@ -478,22 +461,25 @@ fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'
     let s = core::str::from_utf8(header_value).ok()?;
     let b = s.as_bytes();
     let len = b.len();
-    let mut i = ps_skip_ows(b, 0);
+    let mut i = 0usize;
+    while i < len && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
     ret_if!(i >= len, None);
     let mut out = Vec::with_capacity(if len <= 64 { 1 } else { 2 });
     loop {
         ret_if!(out.len() >= MAX_PROXY_STATUS_ENTRIES, None);
         let proxy = if b[i] == b'"' {
-            let start = i + 1;
-            let k = ps_scan_qstr_end_cold(&b[start..])?;
-            i = start + k + 1;
-            ProxyId::String(Cow::Borrowed(&s[start..start + k]))
+            let k = ps_scan_qstr_cold(&b[i + 1..])?;
+            let val = &s[i + 1..i + 1 + k];
+            i += k + 2;
+            ProxyId::String(Cow::Borrowed(val))
         } else {
-            let n = ps_scan_tok_len(&b[i..]);
+            let n = ps_scan_tok(&b[i..]);
             ret_if!(n == 0, None);
-            let start = i;
+            let val = &s[i..i + n];
             i += n;
-            ProxyId::Token(Cow::Borrowed(&s[start..i]))
+            ProxyId::Token(Cow::Borrowed(val))
         };
         out.push(ProxyStatusEntry { proxy, error: None, next_hop: None, next_protocol: None, received_status: None, details: None, rcode: None });
         let entry = out.last_mut()?;
@@ -508,9 +494,9 @@ fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'
             let rest = &b[i..];
             let qslot: Option<&mut Option<Cow<'_, str>>> = match rest[0] {
                 b'e' if let Some(val) = rest.strip_prefix(b"error=") => {
-                    let n = ps_scan_tok_len(val);
+                    let n = ps_scan_tok(val);
                     ret_if!(n == 0, None);
-                    entry.error = ps_parse_error_tok(&val[..n]);
+                    entry.error = ProxyErrorType::from_token(&val[..n]);
                     i += 6 + n;
                     None
                 }
@@ -530,7 +516,7 @@ fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'
                     None
                 }
                 b'n' if let Some(val) = rest.strip_prefix(b"next-protocol=") => {
-                    let n = ps_scan_tok_len(val);
+                    let n = ps_scan_tok(val);
                     ret_if!(n == 0, None);
                     entry.next_protocol = Some(Cow::Borrowed(&val[..n]));
                     i += 14 + n;
@@ -539,16 +525,14 @@ fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'
                 b'n' if let Some(val) = rest.strip_prefix(b"next-hop=") => {
                     i += 9;
                     if val.first() == Some(&b'"') {
-                        let start = i + 1;
-                        let k = ps_scan_qstr_end_cold(&val[1..])?;
-                        i = start + k + 1;
-                        entry.next_hop = Some(Cow::Borrowed(&s[start..start + k]));
+                        let k = ps_scan_qstr_cold(&val[1..])?;
+                        entry.next_hop = Some(Cow::Borrowed(&s[i + 1..i + 1 + k]));
+                        i += k + 2;
                     } else {
-                        let n = ps_scan_tok_len_cold(val);
+                        let n = ps_scan_tok_cold(val);
                         ret_if!(n == 0, None);
-                        let start = i;
+                        entry.next_hop = Some(Cow::Borrowed(&s[i..i + n]));
                         i += n;
-                        entry.next_hop = Some(Cow::Borrowed(&s[start..i]));
                     }
                     None
                 }
@@ -556,19 +540,23 @@ fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'
             };
             if let Some(slot) = qslot {
                 ret_if!(b.get(i) != Some(&b'"'), None);
-                let start = i + 1;
-                let k = ps_scan_qstr_end(&b[start..])?;
-                i = start + k + 1;
-                *slot = Some(Cow::Borrowed(&s[start..start + k]));
+                let k = ps_scan_qstr_end(&b[i + 1..])?;
+                *slot = Some(Cow::Borrowed(&s[i + 1..i + 1 + k]));
+                i += k + 2;
             }
         }
         ret_if!(i >= len, Some(out));
         if b[i] != b',' {
-            i = ps_skip_ows(b, i);
+            while i < len && (b[i] == b' ' || b[i] == b'\t') {
+                i += 1;
+            }
             ret_if!(i >= len, Some(out));
             ret_if!(b[i] != b',', None);
         }
-        i = ps_skip_ows(b, i + 1);
+        i += 1;
+        while i < len && (b[i] == b' ' || b[i] == b'\t') {
+            i += 1;
+        }
         ret_if!(i >= len, None);
     }
 }
@@ -590,11 +578,197 @@ fn collect_bounded<T>(iter: impl Iterator<Item = T>, max: usize) -> Result<Vec<T
     }
     Ok(out)
 }
+fn merge_u32_intervals(v: &mut Vec<(u32, u32)>) {
+    ret_if!(v.len() < 2);
+    v.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..v.len() {
+        let (s, e) = v[r];
+        if s <= v[w].1.saturating_add(1) {
+            v[w].1 = v[w].1.max(e);
+        } else {
+            w += 1;
+            v[w] = (s, e);
+        }
+    }
+    v.truncate(w + 1);
+}
+fn merge_u128_intervals(v: &mut Vec<(u128, u128)>) {
+    ret_if!(v.len() < 2);
+    v.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..v.len() {
+        let (s, e) = v[r];
+        if s <= v[w].1.saturating_add(1) {
+            v[w].1 = v[w].1.max(e);
+        } else {
+            w += 1;
+            v[w] = (s, e);
+        }
+    }
+    v.truncate(w + 1);
+}
+fn merge_proto_u32_intervals(v: &mut Vec<(u8, u32, u32)>) {
+    ret_if!(v.len() < 2);
+    v.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..v.len() {
+        let (p, s, e) = v[r];
+        if p == v[w].0 && s <= v[w].2.saturating_add(1) {
+            v[w].2 = v[w].2.max(e);
+        } else {
+            w += 1;
+            v[w] = (p, s, e);
+        }
+    }
+    v.truncate(w + 1);
+}
+fn merge_proto_u128_intervals(v: &mut Vec<(u8, u128, u128)>) {
+    ret_if!(v.len() < 2);
+    v.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..v.len() {
+        let (p, s, e) = v[r];
+        if p == v[w].0 && s <= v[w].2.saturating_add(1) {
+            v[w].2 = v[w].2.max(e);
+        } else {
+            w += 1;
+            v[w] = (p, s, e);
+        }
+    }
+    v.truncate(w + 1);
+}
+#[inline]
+fn contains_u32(v: &[(u32, u32)], val: u32) -> bool {
+    let idx = v.partition_point(|&(s, _)| s <= val);
+    idx > 0 && val <= v[idx - 1].1
+}
+#[inline]
+fn contains_u128(v: &[(u128, u128)], val: u128) -> bool {
+    let idx = v.partition_point(|&(s, _)| s <= val);
+    idx > 0 && val <= v[idx - 1].1
+}
+#[inline]
+fn contains_proto_u32(v: &[(u8, u32, u32)], proto: u8, val: u32) -> bool {
+    let idx = v.partition_point(|&(p, s, _)| (p, s) <= (proto, val));
+    idx > 0 && v[idx - 1].0 == proto && val <= v[idx - 1].2
+}
+#[inline]
+fn contains_proto_u128(v: &[(u8, u128, u128)], proto: u8, val: u128) -> bool {
+    let idx = v.partition_point(|&(p, s, _)| (p, s) <= (proto, val));
+    idx > 0 && v[idx - 1].0 == proto && val <= v[idx - 1].2
+}
+#[inline]
+const fn assigned_v4_range(addr: Ipv4Addr, prefix_len: u8) -> (u32, u32) {
+    let base = u32::from_be_bytes(addr.octets());
+    let mask = if prefix_len == 0 { 0 } else { u32::MAX << (32 - prefix_len) };
+    let start = base & mask;
+    (start, start | !mask)
+}
+#[inline]
+const fn assigned_v6_range(addr: Ipv6Addr, prefix_len: u8) -> (u128, u128) {
+    let base = u128::from_be_bytes(addr.octets());
+    let mask = if prefix_len == 0 { 0 } else { u128::MAX << (128 - prefix_len) };
+    let start = base & mask;
+    (start, start | !mask)
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AssignedIpIndex {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+impl AssignedIpIndex {
+    const fn new() -> Self {
+        Self { v4: Vec::new(), v6: Vec::new() }
+    }
+    fn rebuild(&mut self, addrs: &[AssignedAddress]) {
+        self.v4.clear();
+        self.v6.clear();
+        for a in addrs {
+            match a.addr {
+                IpAddr::V4(v4) if a.prefix_len <= 32 => self.v4.push(assigned_v4_range(v4, a.prefix_len)),
+                IpAddr::V6(v6) if a.prefix_len <= 128 => self.v6.push(assigned_v6_range(v6, a.prefix_len)),
+                _ => {}
+            }
+        }
+        merge_u32_intervals(&mut self.v4);
+        merge_u128_intervals(&mut self.v6);
+    }
+    #[inline]
+    fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => contains_u32(&self.v4, u32::from_be_bytes(v4.octets())),
+            IpAddr::V6(v6) => contains_u128(&self.v6, u128::from_be_bytes(v6.octets())),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RouteIpIndex {
+    v4_any: Vec<(u32, u32)>,
+    v6_any: Vec<(u128, u128)>,
+    v4_proto: Vec<(u8, u32, u32)>,
+    v6_proto: Vec<(u8, u128, u128)>,
+}
+impl RouteIpIndex {
+    const fn new() -> Self {
+        Self { v4_any: Vec::new(), v6_any: Vec::new(), v4_proto: Vec::new(), v6_proto: Vec::new() }
+    }
+    fn rebuild(&mut self, routes: &[IpAddressRange]) {
+        self.v4_any.clear();
+        self.v6_any.clear();
+        self.v4_proto.clear();
+        self.v6_proto.clear();
+        for r in routes {
+            match (r.start, r.end) {
+                (IpAddr::V4(s), IpAddr::V4(e)) => {
+                    let (sv, ev) = (u32::from_be_bytes(s.octets()), u32::from_be_bytes(e.octets()));
+                    if sv <= ev {
+                        if r.ip_protocol == 0 {
+                            self.v4_any.push((sv, ev));
+                        } else {
+                            self.v4_proto.push((r.ip_protocol, sv, ev));
+                        }
+                    }
+                }
+                (IpAddr::V6(s), IpAddr::V6(e)) => {
+                    let (sv, ev) = (u128::from_be_bytes(s.octets()), u128::from_be_bytes(e.octets()));
+                    if sv <= ev {
+                        if r.ip_protocol == 0 {
+                            self.v6_any.push((sv, ev));
+                        } else {
+                            self.v6_proto.push((r.ip_protocol, sv, ev));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        merge_u32_intervals(&mut self.v4_any);
+        merge_u128_intervals(&mut self.v6_any);
+        merge_proto_u32_intervals(&mut self.v4_proto);
+        merge_proto_u128_intervals(&mut self.v6_proto);
+    }
+    #[inline]
+    fn matches(&self, dst: IpAddr, ip_protocol: u8) -> bool {
+        match dst {
+            IpAddr::V4(v4) => {
+                let v = u32::from_be_bytes(v4.octets());
+                contains_u32(&self.v4_any, v) || (!self.v4_proto.is_empty() && contains_proto_u32(&self.v4_proto, ip_protocol, v))
+            }
+            IpAddr::V6(v6) => {
+                let v = u128::from_be_bytes(v6.octets());
+                contains_u128(&self.v6_any, v) || (!self.v6_proto.is_empty() && contains_proto_u128(&self.v6_proto, ip_protocol, v))
+            }
+        }
+    }
+}
 /// Stateful RFC 9484 `connect-ip` session driver tracking assigned IP addresses, advertised routes, and pending address requests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectIpSession {
     assigned_addresses: Vec<AssignedAddress>,
+    assigned_index: AssignedIpIndex,
     peer_routes: Vec<IpAddressRange>,
+    peer_route_index: RouteIpIndex,
     local_routes: Vec<IpAddressRange>,
     pending_requests: Vec<RequestedAddress>,
     max_entries: usize,
@@ -618,7 +792,15 @@ impl ConnectIpSession {
             n if n > MAX_MASQUE_IP_ENTRIES => MAX_MASQUE_IP_ENTRIES,
             n => n,
         };
-        Self { assigned_addresses: Vec::new(), peer_routes: Vec::new(), local_routes: Vec::new(), pending_requests: Vec::new(), max_entries: cap }
+        Self {
+            assigned_addresses: Vec::new(),
+            assigned_index: AssignedIpIndex::new(),
+            peer_routes: Vec::new(),
+            peer_route_index: RouteIpIndex::new(),
+            local_routes: Vec::new(),
+            pending_requests: Vec::new(),
+            max_entries: cap,
+        }
     }
     #[doc = "Sets locally advertised routes, enforcing the session entry cap and IP range invariants."]
     pub fn set_local_routes(&mut self, routes: &[IpAddressRange]) -> Result<(), H3Error> {
@@ -636,6 +818,7 @@ impl ConnectIpSession {
         bail_if!(self.assigned_addresses.len() >= self.max_entries, H3Error::CapsuleError);
         self.pending_requests.retain(|r| r.request_id != entry.request_id);
         self.assigned_addresses.push(entry);
+        self.assigned_index.rebuild(&self.assigned_addresses);
         Ok(())
     }
     /// Applies a decoded RFC 9484 [`IpCapsule`] (`ADDRESS_ASSIGN`, `ADDRESS_REQUEST`, or `ROUTE_ADVERTISEMENT`) to session state.
@@ -655,9 +838,13 @@ impl ConnectIpSession {
                     }
                 }
                 self.assigned_addresses = next;
+                self.assigned_index.rebuild(&self.assigned_addresses);
             }
             IpCapsule::AddressRequest(iter) => self.pending_requests = collect_bounded(*iter, self.max_entries)?,
-            IpCapsule::RouteAdvertisement(iter) => self.peer_routes = collect_bounded(*iter, self.max_entries)?,
+            IpCapsule::RouteAdvertisement(iter) => {
+                self.peer_routes = collect_bounded(*iter, self.max_entries)?;
+                self.peer_route_index.rebuild(&self.peer_routes);
+            }
         }
         Ok(())
     }
@@ -666,37 +853,59 @@ impl ConnectIpSession {
     pub fn apply_raw_capsule(&mut self, capsule_type: u64, value: &[u8]) -> Result<(), H3Error> {
         self.apply_capsule(&decode_ip_capsule_raw(capsule_type, value)?)
     }
-}
-macro_rules! connect_ip_fwd {
-    ($($doc:literal => $fn:ident($s:ident $(, $a:ident: $ty:ty)*) -> $ret:ty = $body:expr;)*) => {
-        impl ConnectIpSession { $(#[doc = $doc] #[inline] pub fn $fn(&self $(, $a: $ty)*) -> $ret { let $s = self; $body })* }
-    };
+    /// Returns the currently assigned IP prefixes for this tunnel.
+    #[inline]
+    pub fn assigned_addresses(&self) -> &[AssignedAddress] {
+        &self.assigned_addresses
+    }
+    /// Returns the peer's advertised [`IpAddressRange`] routes.
+    #[inline]
+    pub fn peer_routes(&self) -> &[IpAddressRange] {
+        &self.peer_routes
+    }
+    /// Returns the locally advertised [`IpAddressRange`] routes.
+    #[inline]
+    pub fn local_routes(&self) -> &[IpAddressRange] {
+        &self.local_routes
+    }
+    /// Returns any currently pending [`RequestedAddress`] entries.
+    #[inline]
+    pub fn pending_requests(&self) -> &[RequestedAddress] {
+        &self.pending_requests
+    }
+    /// Returns `true` if `ip` falls within any currently assigned IP prefix.
+    #[inline]
+    pub fn is_assigned(&self, ip: IpAddr) -> bool {
+        self.assigned_index.contains(ip)
+    }
+    /// Returns `true` if `(dst, ip_protocol)` is permitted by the peer's advertised routes.
+    #[inline]
+    pub fn is_route_permitted(&self, dst: IpAddr, ip_protocol: u8) -> bool {
+        self.peer_route_index.matches(dst, ip_protocol)
+    }
+    /// Validates an outbound IP packet against RFC 9484 header rules, assigned source addresses, and peer routes (failing closed when either list is empty).
+    #[inline]
+    pub fn validate_outbound_packet(&self, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
+        let info = validate_ip_packet(packet)?;
+        bail_if!(!self.is_assigned(info.src), IpPacketError::AddressNotAssigned);
+        bail_if!(!self.is_route_permitted(info.dst, info.ip_protocol), IpPacketError::RouteNotPermitted);
+        Ok(info)
+    }
+    /// Validates an inbound IP packet against RFC 9484 header rules and assigned destination addresses (failing closed when no address is assigned).
+    #[inline]
+    pub fn validate_inbound_packet(&self, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
+        let info = validate_ip_packet(packet)?;
+        bail_if!(!self.is_assigned(info.dst), IpPacketError::AddressNotAssigned);
+        Ok(info)
+    }
+    /// Validates a tunneled ICMPv4/ICMPv6 error packet against this session's assigned addresses and peer routes.
+    #[inline]
+    pub fn validate_icmp_error(&self, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> {
+        validate_tunneled_icmp_error(packet, &self.assigned_addresses, &self.peer_routes)
+    }
 }
 pub(crate) fn encode_masque_wire(mut encode: impl FnMut(&mut dyn marbhttp_header_secure::ByteSink) -> Result<usize, H3Error>) -> Result<marbhttp_header_secure::binary_http::StageBuf, H3Error> {
     let mut wire = marbhttp_header_secure::binary_http::StageBuf::new(0);
     encode(&mut wire)?;
     Ok(wire)
-}
-connect_ip_fwd! {
-    "Returns the currently assigned IP prefixes for this tunnel." => assigned_addresses(s) -> &[AssignedAddress] = &s.assigned_addresses;
-    "Returns the peer's advertised [`IpAddressRange`] routes." => peer_routes(s) -> &[IpAddressRange] = &s.peer_routes;
-    "Returns the locally advertised [`IpAddressRange`] routes." => local_routes(s) -> &[IpAddressRange] = &s.local_routes;
-    "Returns any currently pending [`RequestedAddress`] entries." => pending_requests(s) -> &[RequestedAddress] = &s.pending_requests;
-    "Returns `true` if `ip` falls within any currently assigned IP prefix." => is_assigned(s, ip: IpAddr) -> bool = s.assigned_addresses.iter().any(|a| a.contains(ip));
-    "Returns `true` if `(dst, ip_protocol)` is permitted by the peer's advertised routes." => is_route_permitted(s, dst: IpAddr, ip_protocol: u8) -> bool = s.peer_routes.iter().any(|r| r.matches(dst, ip_protocol));
-    "Validates an outbound IP packet against RFC 9484 header rules, assigned source addresses, and peer routes (failing closed when either list is empty)."
-        => validate_outbound_packet(s, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> = {
-            let info = validate_ip_packet(packet)?;
-            bail_if!(!s.is_assigned(info.src), IpPacketError::AddressNotAssigned);
-            bail_if!(!s.is_route_permitted(info.dst, info.ip_protocol), IpPacketError::RouteNotPermitted);
-            Ok(info)
-        };
-    "Validates an inbound IP packet against RFC 9484 header rules and assigned destination addresses (failing closed when no address is assigned)."
-        => validate_inbound_packet(s, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> = {
-            let info = validate_ip_packet(packet)?;
-            bail_if!(!s.is_assigned(info.dst), IpPacketError::AddressNotAssigned);
-            Ok(info)
-        };
-    "Validates a tunneled ICMPv4/ICMPv6 error packet against this session's assigned addresses and peer routes."
-        => validate_icmp_error(s, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> = validate_tunneled_icmp_error(packet, &s.assigned_addresses, &s.peer_routes);
 }

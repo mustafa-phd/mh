@@ -386,15 +386,9 @@ def_neon_fn!(never pub(crate) unsafe fn parse_lazy_heads_batch_neon(buf: &[u8], 
 });
 #[cfg(target_arch = "aarch64")]
 def_tier_batch_quad!(
-    #[target_feature(enable = "neon")]
-    parse_requests_batch_neon,
-    parse_responses_batch_neon,
-    parse_requests_secure_batch_neon,
-    parse_responses_secure_batch_neon,
-    parse_request_neon,
-    parse_response_neon,
-    parse_request_neon_fused,
-    parse_response_neon_fused
+    #[target_feature(enable = "neon")] ;
+    parse_requests_batch_neon, parse_responses_batch_neon, parse_requests_secure_batch_neon, parse_responses_secure_batch_neon,
+    parse_request_neon, parse_response_neon, parse_request_neon_fused, parse_response_neon_fused
 );
 #[cfg(any())]
 pub use {parse_headers_resume_ctl_neon_inner, parse_request_resume_fresh_neon_inner};

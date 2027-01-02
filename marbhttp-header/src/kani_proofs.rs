@@ -1155,7 +1155,7 @@ fn kani_direct_host_valid_from_masks_bounds() {
     }
 }
 
-/// Directly verifies `BatchSlot::commit_head` initializes every field and zeroes the `headers[count..N]` tail
+/// Directly verifies `BatchSlots::run_plain` initializes every field and zeroes the `headers[count..N]` tail
 /// on `MaybeUninit<RequestN<4>>` and `MaybeUninit<ResponseN<4>>` without reading uninitialized memory.
 #[kani::proof]
 #[kani::unwind(6)]
@@ -1164,17 +1164,19 @@ fn kani_batch_slot_uninit_initializes_all_fields_and_tail() {
     kani::assume(req_cnt <= 4);
     let mut req_slots = [const { MaybeUninit::<crate::span::RequestN<4>>::uninit() }; 1];
     {
-        let hdrs = req_slots[0].headers_uninit_mut();
-        let mut i = 0usize;
-        while i < req_cnt {
-            hdrs[i].write(Header { name: Span { off: i as u32, len: 1 }, value: Span { off: (i + 1) as u32, len: 2 } });
-            i += 1;
-        }
-        let head = RequestHead { method: Span { off: 0, len: 3 }, path: Span { off: 4, len: 1 }, version: 1, count: req_cnt };
-        // SAFETY: `hdrs[..req_cnt]` were initialized above with `req_cnt <= 4`.
-        unsafe { req_slots[0].commit_head(head, 0) };
+        let mut slots = BatchSlots::from_req_raw::<4>(req_slots.as_mut_ptr().cast(), 1, true);
+        let res: Result<usize, Error> = slots.run_plain::<RequestHead, Error>(0, |h, hdrs| {
+            let mut i = 0usize;
+            while i < req_cnt {
+                hdrs[i].write(Header { name: Span { off: i as u32, len: 1 }, value: Span { off: (i + 1) as u32, len: 2 } });
+                i += 1;
+            }
+            *h = RequestHead { method: Span { off: 0, len: 3 }, path: Span { off: 4, len: 1 }, version: 1, count: req_cnt };
+            Ok(1)
+        });
+        assert!(res.is_ok());
     }
-    // SAFETY: `commit_head` initialized all head fields and zeroed `headers[req_cnt..4]`.
+    // SAFETY: `BatchSlots::run_plain` initialized all head fields and zeroed `headers[req_cnt..4]`.
     let init_reqs = unsafe { assume_init_slice_mut(&mut req_slots) };
     assert_eq!(init_reqs[0].count, req_cnt);
     assert_eq!(init_reqs[0].version, 1);
@@ -1192,17 +1194,19 @@ fn kani_batch_slot_uninit_initializes_all_fields_and_tail() {
     kani::assume(resp_cnt <= 4);
     let mut resp_slots = [const { MaybeUninit::<crate::span::ResponseN<4>>::uninit() }; 1];
     {
-        let hdrs = resp_slots[0].headers_uninit_mut();
-        let mut i = 0usize;
-        while i < resp_cnt {
-            hdrs[i].write(Header { name: Span { off: i as u32, len: 2 }, value: Span { off: (i + 2) as u32, len: 3 } });
-            i += 1;
-        }
-        let head = ResponseHead { version: 1, code: 200, reason: Span { off: 13, len: 2 }, count: resp_cnt };
-        // SAFETY: `hdrs[..resp_cnt]` were initialized above with `resp_cnt <= 4`.
-        unsafe { resp_slots[0].commit_head(head, 0) };
+        let mut slots = BatchSlots::from_resp_raw::<4>(resp_slots.as_mut_ptr().cast(), 1, true);
+        let res: Result<usize, Error> = slots.run_plain::<ResponseHead, Error>(0, |h, hdrs| {
+            let mut i = 0usize;
+            while i < resp_cnt {
+                hdrs[i].write(Header { name: Span { off: i as u32, len: 2 }, value: Span { off: (i + 2) as u32, len: 3 } });
+                i += 1;
+            }
+            *h = ResponseHead { version: 1, code: 200, reason: Span { off: 13, len: 2 }, count: resp_cnt };
+            Ok(1)
+        });
+        assert!(res.is_ok());
     }
-    // SAFETY: `commit_head` initialized all head fields and zeroed `headers[resp_cnt..4]`.
+    // SAFETY: `BatchSlots::run_plain` initialized all head fields and zeroed `headers[resp_cnt..4]`.
     let init_resps = unsafe { assume_init_slice_mut(&mut resp_slots) };
     assert_eq!(init_resps[0].count, resp_cnt);
     assert_eq!(init_resps[0].code, 200);

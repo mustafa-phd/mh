@@ -71,9 +71,19 @@ pub fn __set_simd_tier_cap(mask: u8) -> u8 {
 }
 #[cfg(feature = "simd-tier-override")]
 #[doc(hidden)]
+pub fn __test_parse_compat_in_place_restore<'b>(buf: &'b [u8], dst: &mut [Header<'b>], write_n: usize, trigger: impl FnOnce()) -> result::Result<(), span::Error> {
+    let sentinel = span::Header { name: span::Span { off: 0xDEAD, len: 0xBEEF }, value: span::Span { off: 0xCAFE, len: 0xBABE } };
+    simd::test_parse_compat_in_place_unwind(buf, dst, |sp| {
+        let n = write_n.min(sp.len());
+        sp[..n].fill(MaybeUninit::new(sentinel));
+        trigger();
+    })
+}
+#[cfg(feature = "simd-tier-override")]
+#[doc(hidden)]
 #[inline]
 pub fn __test_parse_compat_in_place_unwind<'b>(buf: &'b [u8], dst: &mut [Header<'b>], f: impl FnOnce(&mut [MaybeUninit<span::Header>])) {
-    simd::test_parse_compat_in_place_unwind(buf, dst, f);
+    let _ = simd::test_parse_compat_in_place_unwind(buf, dst, f);
 }
 pub(crate) use marbhttp_header_secure::ensure;
 

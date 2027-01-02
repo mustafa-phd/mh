@@ -3460,3 +3460,1100 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FusedScan`, `marbhttp-header-secure/src/validate.rs::FL_CL`,
+/// `marbhttp-header-secure/src/validate.rs::FL_TE_CHUNKED`, `marbhttp-header-secure/src/validate.rs::FL_CL_TE_MASK`, and `marbhttp-header-secure/src/validate.rs::FL_HOST` request framing audit.
+#[total]
+pub fn w12_smug_fused_scan_cl_te_conflict_matrix_exec(hdr_kinds: &[u8], cl_vals: &[u64], is_response: u8, status_code: u16) -> u64
+    ensures { specs.w12_smug_fused_scan_cl_te_conflict_matrix_exec_spec (length hdr_kinds.now) (length cl_vals.now) is_response status_code result ≡ true }
+{
+    let n0 = hdr_kinds.len();
+    let n1 = cl_vals.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut flags: u64 = 0;
+    let mut cl_first: u64 = 0;
+    let mut cl_seen: u64 = 0;
+    let mut host_seen: u64 = 0;
+    let mut te_chunked_seen: u64 = 0;
+    let mut te_other_seen: u64 = 0;
+    let mut err_code: u64 = 0;
+    let mut i: usize = 0;
+    'w12_smug_clte_lp: while i < cap {
+        let k = hdr_kinds[i];
+        let v = cl_vals[i];
+        if k == 1 {
+            // Content-Length
+            flags |= 1;
+            if cl_seen == 0 {
+                cl_first = v;
+                cl_seen = 1;
+            } else if v != cl_first {
+                err_code = 1; // conflicting duplicate Content-Length
+                break;
+            } else if cl_seen < 65535 {
+                cl_seen += 1;
+            }
+        } else if k == 2 {
+            // Transfer-Encoding: chunked
+            flags |= 2;
+            if te_chunked_seen > 0 {
+                err_code = 2; // duplicate chunked
+                break;
+            }
+            te_chunked_seen = 1;
+        } else if k == 3 {
+            // Transfer-Encoding: non-chunked coding
+            flags |= 4;
+            if te_chunked_seen > 0 {
+                err_code = 3; // chunked must be final transfer-coding
+                break;
+            }
+            if te_other_seen < 65535 {
+                te_other_seen += 1;
+            }
+        } else if k == 4 {
+            // Host header
+            flags |= 8;
+            if host_seen > 0 {
+                err_code = 4; // duplicate Host
+                break;
+            }
+            host_seen = 1;
+        } else if k == 5 {
+            flags |= 16; // Connection: close
+        } else if k == 6 {
+            flags |= 32; // Connection: keep-alive
+        }
+        i += 1;
+    }
+    if err_code == 0 {
+        if cl_seen > 0 && (te_chunked_seen > 0 || te_other_seen > 0) {
+            err_code = 5; // RFC 9112 CL+TE smuggling conflict
+        } else if is_response == 0 && host_seen == 0 {
+            err_code = 6; // missing Host on HTTP/1.1 request
+        } else if is_response == 0 && te_other_seen > 0 && te_chunked_seen == 0 {
+            err_code = 7; // request TE without final chunked
+        } else if is_response != 0 && (status_code == 204 || (status_code >= 100 && status_code < 200)) && (cl_seen > 0 || te_chunked_seen > 0) {
+            err_code = 8; // body framing on 1xx/204 response
+        }
+    }
+    (err_code << 40) | ((flags & 255) << 32) | ((cl_seen & 255) << 24) | (cl_first & 16777215)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::content_length` and
+/// `marbhttp-header-secure/src/validate.rs::FramingState` comma-separated duplicate Content-Length consensus validator.
+#[total]
+pub fn w12_smug_duplicate_cl_comma_consensus_exec(val: &[u8], max_body: u64) -> u64
+    ensures { specs.w12_smug_duplicate_cl_comma_consensus_exec_spec (length val.now) max_body result ≡ true }
+{
+    let n = val.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut have_first: u8 = 0;
+    let mut first_cl: u64 = 0;
+    let mut count: u64 = 0;
+    let mut err: u64 = 0;
+    let mut i: usize = 0;
+    'w12_smug_dcl_outer: while i < n {
+        'w12_smug_dcl_ws1: while i < n && (val[i] == 32 || val[i] == 9) {
+            i += 1;
+        }
+        if i >= n {
+            err = 1; // trailing comma
+            break;
+        }
+        let mut cur: u64 = 0;
+        let mut digits: u64 = 0;
+        'w12_smug_dcl_dig: while i < n && val[i] >= 48 && val[i] <= 57 {
+            let d = (val[i] - 48) as u64;
+            if cur > 1000000000000 {
+                err = 2; // overflow
+                break;
+            }
+            cur = cur * 10 + d;
+            if digits < 64 {
+                digits += 1;
+            }
+            i += 1;
+        }
+        if err != 0 || digits == 0 || cur > max_body {
+            if err == 0 {
+                err = 3;
+            }
+            break;
+        }
+        if have_first == 0 {
+            have_first = 1;
+            first_cl = cur;
+        } else if cur != first_cl {
+            err = 4; // mismatched comma-separated CL
+            break;
+        }
+        if count < 255 {
+            count += 1;
+        }
+        'w12_smug_dcl_ws2: while i < n && (val[i] == 32 || val[i] == 9) {
+            i += 1;
+        }
+        if i < n {
+            if val[i] == 44 {
+                i += 1;
+            } else {
+                err = 5; // garbage after CL digits
+                break;
+            }
+        }
+    }
+    if err != 0 || have_first == 0 {
+        return (err << 40) | 0;
+    }
+    (1u64 << 48) | ((count & 255) << 40) | (first_cl & 1099511627775)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FS_CRLF`, `marbhttp-header-secure/src/validate.rs::FS_BR`, and
+/// `marbhttp-header-secure/src/validate.rs::FS_NO_US` strict CRLF / bare-CR / bare-LF / obs-fold header block scanner.
+#[total]
+pub fn w12_smug_bare_cr_lf_obs_fold_reject_exec(raw: &[u8], forbid_underscore: u8) -> u64
+    ensures { specs.w12_smug_bare_cr_lf_obs_fold_reject_exec_spec (length raw.now) forbid_underscore result ≡ true }
+{
+    let n = raw.len();
+    let mut lines: u64 = 0;
+    let mut bare_cr: u64 = 0;
+    let mut bare_lf: u64 = 0;
+    let mut obs_fold: u64 = 0;
+    let mut nul_seen: u64 = 0;
+    let mut us_seen: u64 = 0;
+    let mut in_name: u8 = 1;
+    let mut line_start: u8 = 1;
+    let mut i: usize = 0;
+    'w12_smug_crlf_lp: while i < n {
+        let b = raw[i];
+        if b == 0 {
+            if nul_seen < 1024 {
+                nul_seen += 1;
+            }
+        } else if b == 13 {
+            if n - i > 1 && raw[i + 1] == 10 {
+                if lines < 65535 {
+                    lines += 1;
+                }
+                in_name = 1;
+                line_start = 1;
+                if i < n && n - i >= 2 {
+                    i += 2;
+                } else {
+                    i = n;
+                }
+                continue;
+            } else if bare_cr < 1024 {
+                bare_cr += 1;
+            }
+        } else if b == 10 {
+            if bare_lf < 1024 {
+                bare_lf += 1;
+            }
+        } else {
+            if line_start != 0 && (b == 32 || b == 9) {
+                if obs_fold < 1024 {
+                    obs_fold += 1;
+                }
+            }
+            line_start = 0;
+            if in_name != 0 {
+                if b == 58 {
+                    in_name = 0;
+                } else if b == 95 && forbid_underscore != 0 && us_seen < 1024 {
+                    us_seen += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    let reject = if bare_cr > 0 || bare_lf > 0 || obs_fold > 0 || nul_seen > 0 || us_seen > 0 { 1u64 } else { 0u64 };
+    (reject << 48) | ((lines & 65535) << 32) | ((obs_fold & 255) << 24) | ((bare_cr & 255) << 16) | ((bare_lf & 255) << 8) | (nul_seen & 255)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/trailer_allowlist.rs::ALLOWLIST_SLOTS`,
+/// `marbhttp-header-secure/src/trailer_allowlist.rs::hash_header_ci`, `marbhttp-header-secure/src/trailer_allowlist.rs::allowlist_slot_and_tag`, and `next_allowlist_slot`.
+#[total]
+pub fn w12_smug_trailer_allowlist_probe_exec(name: &[u8], table_tags: &[u16], seed: u64) -> u64
+    ensures { specs.w12_smug_trailer_allowlist_probe_exec_spec (length name.now) (length table_tags.now) seed result ≡ true }
+{
+    let n = name.len();
+    let tlen = table_tags.len();
+    if n == 0 || tlen == 0 || tlen > 1024 {
+        return 0;
+    }
+    let mut h: u64 = seed ^ 14695981039346656037;
+    let mut has_ctl: u64 = 0;
+    let mut i: usize = 0;
+    'w12_smug_ta_hash: while i < n {
+        let b = name[i];
+        if b <= 32 || b >= 127 || b == 58 {
+            has_ctl = 1;
+            break;
+        }
+        let lo = if b >= 65 && b <= 90 { b + 32 } else { b };
+        h = (h ^ (lo as u64)).wrapping_mul(1099511628211);
+        i += 1;
+    }
+    if has_ctl != 0 {
+        return 0;
+    }
+    let tag = ((h >> 16) as u16) | 1;
+    let mut slot = (h as usize) % tlen;
+    let mut probes: usize = 0;
+    let mut found: u64 = 0;
+    'w12_smug_ta_probe: while probes < tlen {
+        let cur = table_tags[slot];
+        if cur == 0 {
+            break;
+        }
+        if cur == tag {
+            found = 1;
+            break;
+        }
+        slot = if tlen - slot > 1 { slot + 1 } else { 0 };
+        probes += 1;
+    }
+    (found << 32) | (((probes as u64) & 65535) << 16) | (tag as u64)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/trailer_allowlist.rs::is_forbidden_trailer_obf`
+/// rejecting obfuscated whitespace/CTL/prefix-smuggled forbidden trailer names.
+#[total]
+pub fn w12_smug_trailer_forbidden_obf_scan_exec(names: &[u8], ends: &[u16]) -> u64
+    ensures { specs.w12_smug_trailer_forbidden_obf_scan_exec_spec (length names.now) (length ends.now) result ≡ true }
+{
+    let flen = names.len();
+    let n_hdrs = ends.len();
+    let mut start: usize = 0;
+    let mut forbidden: u64 = 0;
+    let mut obf_err: u64 = 0;
+    let mut ok_cnt: u64 = 0;
+    let mut idx: usize = 0;
+    'w12_smug_fob_outer: while idx < n_hdrs {
+        let end = ends[idx] as usize;
+        if start <= end && end <= flen {
+            let slen = end - start;
+            if slen == 0 {
+                if obf_err < 65535 {
+                    obf_err += 1;
+                }
+            } else {
+                let mut bad_ch: u8 = 0;
+                let mut j = start;
+                'w12_smug_fob_in: while j < end {
+                    let b = names[j];
+                    if b <= 32 || b >= 127 || b == 58 {
+                        bad_ch = 1;
+                    }
+                    j += 1;
+                }
+                if bad_ch != 0 {
+                    if obf_err < 65535 {
+                        obf_err += 1;
+                    }
+                } else {
+                    let c0 = names[start];
+                    let l0 = if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 };
+                    let is_forb = (slen == 4 && l0 == 104) // host
+                        || (slen == 14 && l0 == 99) // content-length
+                        || (slen == 17 && l0 == 116) // transfer-encoding
+                        || (slen == 13 && l0 == 97) // authorization
+                        || (slen == 6 && l0 == 99); // cookie
+                    if is_forb {
+                        if forbidden < 65535 {
+                            forbidden += 1;
+                        }
+                    } else if ok_cnt < 65535 {
+                        ok_cnt += 1;
+                    }
+                }
+            }
+            start = end;
+        }
+        idx += 1;
+    }
+    ((obf_err & 65535) << 32) | ((forbidden & 65535) << 16) | (ok_cnt & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::host_span` and `marbhttp-header-secure/src/validate.rs::FL_HOST`
+/// rejecting userinfo `@`, whitespace, path `/`, and invalid port in Host.
+#[total]
+pub fn w12_smug_host_authority_and_port_validate_exec(host: &[u8]) -> u64
+    ensures { specs.w12_smug_host_authority_and_port_validate_exec_spec (length host.now) result ≡ true }
+{
+    let n = host.len();
+    if n == 0 || n > 255 {
+        return 0;
+    }
+    let mut in_bracket: u8 = 0;
+    let mut colon_pos: usize = n;
+    let mut saw_at: u64 = 0;
+    let mut saw_bad: u64 = 0;
+    let mut i: usize = 0;
+    'w12_smug_host_lp: while i < n {
+        let b = host[i];
+        if b == 64 {
+            saw_at = 1;
+            break;
+        }
+        if b <= 32 || b == 47 || b == 63 || b == 35 || b == 92 || b >= 127 {
+            saw_bad = 1;
+            break;
+        }
+        if b == 91 {
+            in_bracket = 1;
+        } else if b == 93 {
+            in_bracket = 0;
+        } else if b == 58 && in_bracket == 0 {
+            if colon_pos == n {
+                colon_pos = i;
+            } else {
+                saw_bad = 1;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if saw_at != 0 || saw_bad != 0 || in_bracket != 0 {
+        return 0;
+    }
+    let mut port: u64 = 0;
+    if colon_pos < n {
+        let mut j = colon_pos + 1;
+        if j >= n {
+            return 0;
+        }
+        'w12_smug_host_pt: while j < n {
+            let d = host[j];
+            if d < 48 || d > 57 {
+                return 0;
+            }
+            port = port * 10 + ((d - 48) as u64);
+            if port > 65535 {
+                return 0;
+            }
+            j += 1;
+        }
+    }
+    (1u64 << 32) | ((port & 65535) << 16) | ((colon_pos as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FS_TE_LIST` and
+/// `marbhttp-header-secure/src/validate.rs::FL_TE_CHUNKED` enforcing RFC 9112 transfer-coding order and uniqueness.
+#[total]
+pub fn w12_smug_te_coding_list_strict_validate_exec(te_hdr: &[u8]) -> u64
+    ensures { specs.w12_smug_te_coding_list_strict_validate_exec_spec (length te_hdr.now) result ≡ true }
+{
+    let n = te_hdr.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut codings: u64 = 0;
+    let mut chunked_pos: u64 = 0;
+    let mut bad_syntax: u64 = 0;
+    let mut i: usize = 0;
+    'w12_smug_te_outer: while i < n {
+        let b = te_hdr[i];
+        if b == 32 || b == 9 || b == 44 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        'w12_smug_te_tok: while i < n && te_hdr[i] != 44 && te_hdr[i] != 32 && te_hdr[i] != 9 {
+            let c = te_hdr[i];
+            if c <= 32 || c >= 127 || c == 59 {
+                bad_syntax = 1;
+            }
+            i += 1;
+        }
+        let tlen = i - start;
+        if tlen > 0 {
+            if codings < 64 {
+                codings += 1;
+            }
+            let c0 = te_hdr[start];
+            let l0 = if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 };
+            if tlen == 7 && l0 == 99 {
+                if chunked_pos != 0 {
+                    bad_syntax = 2; // duplicate chunked
+                    break;
+                }
+                chunked_pos = codings;
+            }
+        }
+    }
+    let chunked_is_final = if chunked_pos > 0 && chunked_pos == codings && bad_syntax == 0 { 1u64 } else { 0u64 };
+    (chunked_is_final << 32) | ((bad_syntax & 15) << 24) | ((chunked_pos & 255) << 8) | (codings & 255)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FramingState` auditing
+/// request-target for NUL, CTL, fragment `#`, and `..` path traversal escapes.
+#[total]
+pub fn w12_smug_request_target_origin_form_audit_exec(target: &[u8], method_is_connect: u8) -> u64
+    ensures { specs.w12_smug_request_target_origin_form_audit_exec_spec (length target.now) method_is_connect result ≡ true }
+{
+    let n = target.len();
+    if n == 0 || n > 8192 {
+        return 0;
+    }
+    let mut depth: u64 = 0;
+    let mut query_pos: u64 = 0;
+    let mut err: u64 = 0;
+    let mut pct_cnt: u64 = 0;
+    if method_is_connect == 0 && target[0] != 47 && target[0] != 42 {
+        err = 1;
+    }
+    let mut i: usize = 0;
+    'w12_smug_rt_lp: while i < n {
+        let b = target[i];
+        if b <= 32 || b >= 127 || b == 35 || b == 92 {
+            err = 2;
+            break;
+        }
+        if b == 63 && query_pos == 0 {
+            query_pos = (i as u64) + 1;
+        }
+        if b == 37 {
+            if n - i < 3 {
+                err = 3;
+                break;
+            }
+            if pct_cnt < 65535 {
+                pct_cnt += 1;
+            }
+        }
+        if query_pos == 0 && b == 47 {
+            if n - i >= 3 && target[i + 1] == 46 && target[i + 2] == 46 {
+                if depth == 0 {
+                    err = 4; // path traversal above root
+                    break;
+                }
+                depth -= 1;
+            } else if depth < 256 {
+                depth += 1;
+            }
+        }
+        i += 1;
+    }
+    (err << 40) | ((depth & 511) << 24) | ((pct_cnt & 4095) << 12) | (query_pos & 4095)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/trailer_allowlist.rs::fold_allowlist_seed`,
+/// `marbhttp-header-secure/src/trailer_allowlist.rs::next_allowlist_seed`, and `marbhttp-header-secure/src/trailer_allowlist.rs::DEFAULT_ALLOWLIST_SEED` collision resistance.
+#[total]
+pub fn w12_smug_trailer_allowlist_seed_fold_exec(keys: &[u64], base_seed: u64, rounds: usize) -> u64
+    ensures { specs.w12_smug_trailer_allowlist_seed_fold_exec_spec (length keys.now) base_seed rounds result ≡ true }
+{
+    let n = keys.len();
+    let cap_r = if rounds > 16 { 16 } else { rounds };
+    let mut seed = base_seed ^ 11400714819323198485;
+    let mut collisions: u64 = 0;
+    let mut r: usize = 0;
+    'w12_smug_seed_o: while r < cap_r {
+        let mut mask: u64 = 0;
+        let mut round_col: u64 = 0;
+        let mut i: usize = 0;
+        'w12_smug_seed_i: while i < n {
+            let h = (keys[i] ^ seed).wrapping_mul(1099511628211);
+            let bit = 1u64 << ((h >> 58) & 63);
+            if (mask & bit) != 0 && round_col < 65535 {
+                round_col += 1;
+            }
+            mask |= bit;
+            i += 1;
+        }
+        if round_col == 0 {
+            collisions = 0;
+            break;
+        }
+        collisions = round_col;
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        r += 1;
+    }
+    (((r as u64) & 31) << 36) | ((collisions & 65535) << 20) | (seed & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FS_RESP` HTTP/2 & HTTP/3
+/// pseudo-header ordering, uniqueness, and regular-header separation audit.
+#[total]
+pub fn w12_smug_pseudo_header_order_and_dup_exec(ids: &[u8], is_response: u8, is_connect: u8) -> u64
+    ensures { specs.w12_smug_pseudo_header_order_and_dup_exec_spec (length ids.now) is_response is_connect result ≡ true }
+{
+    let n = ids.len();
+    let mut seen_mask: u64 = 0;
+    let mut saw_regular: u8 = 0;
+    let mut err: u64 = 0;
+    let mut pseudo_cnt: u64 = 0;
+    let mut reg_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12_smug_ps_lp: while i < n {
+        let id = ids[i];
+        if id >= 1 && id <= 6 {
+            if saw_regular != 0 {
+                err = 1; // pseudo-header after regular header
+                break;
+            }
+            let bit = 1u64 << (id as u64);
+            if (seen_mask & bit) != 0 {
+                err = 2; // duplicate pseudo-header
+                break;
+            }
+            seen_mask |= bit;
+            if pseudo_cnt < 16 {
+                pseudo_cnt += 1;
+            }
+        } else {
+            saw_regular = 1;
+            if reg_cnt < 65535 {
+                reg_cnt += 1;
+            }
+        }
+        i += 1;
+    }
+    if err == 0 {
+        if is_response != 0 {
+            if (seen_mask & 32) == 0 || (seen_mask & 30) != 0 {
+                err = 3; // response requires :status only
+            }
+        } else if is_connect != 0 {
+            if (seen_mask & 2) == 0 || (seen_mask & 16) == 0 {
+                err = 4; // CONNECT requires :method and :authority
+            }
+        } else if (seen_mask & 14) != 14 {
+            err = 5; // request requires :method, :scheme, :path
+        }
+    }
+    (err << 40) | ((seen_mask & 255) << 32) | ((pseudo_cnt & 255) << 24) | (reg_cnt & 16777215)
+}
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::content_length` rejecting
+/// signed (`+`/`-`), hex, or whitespace-padded Content-Length smuggling.
+#[total]
+pub fn w12f_smug_cl_leading_zeros_and_sign_reject_exec(val: &[u8]) -> u64
+    ensures { specs.w12f_smug_cl_leading_zeros_and_sign_reject_exec_spec (length val.now) result ≡ true }
+{
+    let n = val.len();
+    if n == 0 || n > 20 {
+        return 0;
+    }
+    let mut acc: u64 = 0;
+    let mut lead_zeros: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_clz: while i < n {
+        let b = val[i];
+        if b < 48 || b > 57 {
+            return 0;
+        }
+        if b == 48 && acc == 0 && i < n - 1 && lead_zeros < 32 {
+            lead_zeros += 1;
+        }
+        if acc > 1000000000000 {
+            return 0;
+        }
+        acc = acc * 10 + ((b - 48) as u64);
+        i += 1;
+    }
+    (1u64 << 44) | ((lead_zeros & 15) << 40) | (acc & 1099511627775)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FS_CRLF` scanning outbound
+/// header values for CR, LF, NUL, or DEL response-splitting injection bytes.
+#[total]
+pub fn w12f_smug_header_value_crlf_injection_scan_exec(val: &[u8]) -> u64
+    ensures { specs.w12f_smug_header_value_crlf_injection_scan_exec_spec (length val.now) result ≡ true }
+{
+    let n = val.len();
+    let mut bad_idx: usize = n;
+    let mut bad_kind: u64 = 0;
+    let mut vchar_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_inj: while i < n {
+        let b = val[i];
+        if b == 0 {
+            bad_idx = i; bad_kind = 1; break;
+        } else if b == 13 {
+            bad_idx = i; bad_kind = 2; break;
+        } else if b == 10 {
+            bad_idx = i; bad_kind = 3; break;
+        } else if (b < 32 && b != 9) || b == 127 {
+            bad_idx = i; bad_kind = 4; break;
+        } else if b >= 33 && b <= 126 && vchar_cnt < 65535 {
+            vchar_cnt += 1;
+        }
+        i += 1;
+    }
+    (bad_kind << 40) | ((vchar_cnt & 65535) << 20) | ((bad_idx as u64) & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FL_CONN_MASK` auditing
+/// HTTP/1.1 -> HTTP/2 translation for forbidden hop-by-hop headers.
+#[total]
+pub fn w12f_smug_h1_to_h2_forbidden_headers_strip_exec(known_ids: &[u16]) -> u64
+    ensures { specs.w12f_smug_h1_to_h2_forbidden_headers_strip_exec_spec (length known_ids.now) result ≡ true }
+{
+    let n = known_ids.len();
+    let mut stripped: u64 = 0;
+    let mut kept: u64 = 0;
+    let mut te_non_trailers: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_h2s: while i < n {
+        let k = known_ids[i];
+        if k == 4 || k == 5 || k == 6 || k == 7 || k == 8 {
+            if stripped < 65535 { stripped += 1; }
+        } else if k == 9 {
+            if te_non_trailers < 65535 { te_non_trailers += 1; }
+        } else if kept < 65535 {
+            kept += 1;
+        }
+        i += 1;
+    }
+    ((te_non_trailers & 65535) << 32) | ((stripped & 65535) << 16) | (kept & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::host_span` enforcing
+/// RFC 9113 §8.3.1 exact case-insensitive match between `:authority` and `Host`.
+#[total]
+pub fn w12f_smug_host_vs_authority_mismatch_exec(authority: &[u8], host: &[u8]) -> u64
+    ensures { specs.w12f_smug_host_vs_authority_mismatch_exec_spec (length authority.now) (length host.now) result ≡ true }
+{
+    let alen = authority.len();
+    let hlen = host.len();
+    if alen == 0 || hlen == 0 || alen != hlen {
+        return 0;
+    }
+    let mut i: usize = 0;
+    let mut folded: u64 = 0;
+    'w12f_sm_ha: while i < alen {
+        let ab = authority[i];
+        let hb = host[i];
+        let al = if ab >= 65 && ab <= 90 { ab + 32 } else { ab };
+        let hl = if hb >= 65 && hb <= 90 { hb + 32 } else { hb };
+        if al != hl {
+            return 0;
+        }
+        if ab != hb && folded < 65535 { folded += 1; }
+        i += 1;
+    }
+    (1u64 << 32) | ((folded & 65535) << 16) | ((alen as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FramingState` rejecting
+/// non-idempotent methods on TLS 1.3 0-RTT Early-Data with 425 Too Early.
+#[total]
+pub fn w12f_smug_early_data_method_replay_gate_exec(method_codes: &[u8], is_0rtt: &[u8]) -> u64
+    ensures { specs.w12f_smug_early_data_method_replay_gate_exec_spec (length method_codes.now) (length is_0rtt.now) result ≡ true }
+{
+    let n0 = method_codes.len();
+    let n1 = is_0rtt.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut allowed: u64 = 0;
+    let mut too_early_425: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_ed: while i < cap {
+        let m = method_codes[i];
+        let safe = m == 1 || m == 2 || m == 3 || m == 4; // GET, HEAD, OPTIONS, TRACE
+        if is_0rtt[i] != 0 && !safe {
+            if too_early_425 < 65535 { too_early_425 += 1; }
+        } else if allowed < 65535 {
+            allowed += 1;
+        }
+        i += 1;
+    }
+    ((too_early_425 & 65535) << 16) | (allowed & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FusedScan` detecting
+/// `%25` double-encoding and `%2f`/`%5c` slash smuggling in request paths.
+#[total]
+pub fn w12f_smug_double_encoded_path_probe_exec(path: &[u8]) -> u64
+    ensures { specs.w12f_smug_double_encoded_path_probe_exec_spec (length path.now) result ≡ true }
+{
+    let n = path.len();
+    let mut pct25: u64 = 0;
+    let mut pct_slash: u64 = 0;
+    let mut pct_nul: u64 = 0;
+    let mut bad_pct: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_dp: while i < n {
+        if path[i] == 37 {
+            if n - i < 3 {
+                if bad_pct < 65535 { bad_pct += 1; }
+                break;
+            }
+            let h1 = path[i + 1];
+            let h2 = path[i + 2];
+            if h1 == 50 && h2 == 53 && pct25 < 65535 {
+                pct25 += 1;
+            } else if h1 == 50 && (h2 == 102 || h2 == 70) && pct_slash < 65535 {
+                pct_slash += 1;
+            } else if h1 == 53 && (h2 == 99 || h2 == 67) && pct_slash < 65535 {
+                pct_slash += 1;
+            } else if h1 == 48 && h2 == 48 && pct_nul < 65535 {
+                pct_nul += 1;
+            }
+        }
+        i += 1;
+    }
+    ((bad_pct & 255) << 40) | ((pct_nul & 255) << 32) | ((pct_slash & 65535) << 16) | (pct25 & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/trailer_allowlist.rs::MAX_CUSTOM_ALLOWLIST`,
+/// `marbhttp-header-secure/src/trailer_allowlist.rs::ALLOWLIST_INLINE_MAX`, and `marbhttp-header-secure/src/trailer_allowlist.rs::known_set` bounding custom trailer allowlist size.
+#[total]
+pub fn w12f_smug_trailer_allowlist_custom_insert_exec(name_hashes: &[u64], max_custom: usize) -> u64
+    ensures { specs.w12f_smug_trailer_allowlist_custom_insert_exec_spec (length name_hashes.now) max_custom result ≡ true }
+{
+    let n = name_hashes.len();
+    let mut inserted: usize = 0;
+    let mut dups: u64 = 0;
+    let mut overflow: u64 = 0;
+    let mut seen_xor: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_ins: while i < n {
+        let h = name_hashes[i];
+        let mut is_dup: u8 = 0;
+        let mut j: usize = 0;
+        'w12f_sm_dup: while j < i {
+            if name_hashes[j] == h {
+                is_dup = 1;
+                break;
+            }
+            j += 1;
+        }
+        if is_dup != 0 {
+            if dups < 65535 { dups += 1; }
+        } else if inserted >= max_custom {
+            if overflow < 65535 { overflow += 1; }
+        } else {
+            inserted += 1;
+            seen_xor ^= h & 65535;
+        }
+        i += 1;
+    }
+    ((overflow & 65535) << 36) | ((dups & 65535) << 20) | (((inserted as u64) & 1023) << 10) | (seen_xor & 1023)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FS_BR` strictly rejecting
+/// RFC 9112 §5.1 whitespace between header field-name and colon (`Name : val`).
+#[total]
+pub fn w12f_smug_whitespace_before_colon_reject_exec(line: &[u8]) -> u64
+    ensures { specs.w12f_smug_whitespace_before_colon_reject_exec_spec (length line.now) result ≡ true }
+{
+    let n = line.len();
+    if n < 2 {
+        return 0;
+    }
+    let mut colon_pos: usize = n;
+    let mut ws_before: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_wbc: while i < n {
+        let b = line[i];
+        if b == 58 {
+            colon_pos = i;
+            break;
+        }
+        if b == 32 || b == 9 {
+            ws_before = 1;
+            break;
+        }
+        i += 1;
+    }
+    if ws_before != 0 || colon_pos == 0 || colon_pos == n {
+        return (1u64 << 32) | (ws_before << 16);
+    }
+    (2u64 << 32) | ((colon_pos as u64) & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FS_RESP` tracking request
+/// vs response counts on pipelined HTTP/1.1 connections to detect desync.
+#[total]
+pub fn w12f_smug_pipeline_response_boundary_sync_exec(events: &[u8], max_in_flight: usize) -> u64
+    ensures { specs.w12f_smug_pipeline_response_boundary_sync_exec_spec (length events.now) max_in_flight result ≡ true }
+{
+    let n = events.len();
+    let mut in_flight: usize = 0;
+    let mut desync_err: u64 = 0;
+    let mut completed: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_pipe: while i < n {
+        let ev = events[i];
+        if ev == 1 {
+            if in_flight >= max_in_flight {
+                desync_err = 1; // pipeline overflow
+                break;
+            }
+            in_flight += 1;
+        } else if ev == 2 {
+            if in_flight == 0 {
+                desync_err = 2; // unsolicited response (smuggling desync)
+                break;
+            }
+            in_flight -= 1;
+            if completed < 65535 { completed += 1; }
+        }
+        i += 1;
+    }
+    (desync_err << 40) | ((completed & 65535) << 20) | ((in_flight as u64) & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::NameKind` validating HTTP
+/// request method tokens for strict RFC 9110 tchar + uppercase convention.
+#[total]
+pub fn w12f_smug_method_token_strict_alpha_exec(method: &[u8]) -> u64
+    ensures { specs.w12f_smug_method_token_strict_alpha_exec_spec (length method.now) result ≡ true }
+{
+    let n = method.len();
+    if n == 0 || n > 24 {
+        return 0;
+    }
+    let mut upper_cnt: u64 = 0;
+    let mut h: u64 = 5381;
+    let mut i: usize = 0;
+    'w12f_sm_meth: while i < n {
+        let b = method[i];
+        if b >= 65 && b <= 90 {
+            if upper_cnt < 32 { upper_cnt += 1; }
+        } else if b != 45 && b != 95 {
+            return 0;
+        }
+        h = h.wrapping_mul(33).wrapping_add(b as u64);
+        i += 1;
+    }
+    (1u64 << 40) | ((upper_cnt & 31) << 32) | (h & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FramingState` preventing
+/// HTTPS -> HTTP credential-bearing redirect downgrades across hops.
+#[total]
+pub fn w12f_smug_scheme_downgrade_redirect_guard_exec(schemes: &[u8], has_auth: u8) -> u64
+    ensures { specs.w12f_smug_scheme_downgrade_redirect_guard_exec_spec (length schemes.now) has_auth result ≡ true }
+{
+    let n = schemes.len();
+    let mut saw_https: u8 = 0;
+    let mut downgrades: u64 = 0;
+    let mut strip_auth: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_sd: while i < n {
+        let sc = schemes[i];
+        if sc == 2 {
+            saw_https = 1;
+        } else if sc == 1 && saw_https != 0 {
+            if downgrades < 65535 { downgrades += 1; }
+            if has_auth != 0 { strip_auth = 1; }
+        }
+        i += 1;
+    }
+    (strip_auth << 32) | ((downgrades & 65535) << 16) | ((saw_https as u64) & 1)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FusedScan` auditing
+/// Cookie header pairs for CTLs, empty names, and excessive cookie counts.
+#[total]
+pub fn w12f_smug_cookie_ctl_and_semicolon_audit_exec(hdr: &[u8], max_cookies: usize) -> u64
+    ensures { specs.w12f_smug_cookie_ctl_and_semicolon_audit_exec_spec (length hdr.now) max_cookies result ≡ true }
+{
+    let n = hdr.len();
+    let mut pairs: usize = 0;
+    let mut empty_names: u64 = 0;
+    let mut ctl_err: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_ck_o: while i < n {
+        if hdr[i] == 32 || hdr[i] == 59 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut eq_pos: usize = n;
+        'w12f_sm_ck_p: while i < n && hdr[i] != 59 {
+            let b = hdr[i];
+            if b < 32 || b == 127 {
+                ctl_err = 1;
+                break;
+            }
+            if b == 61 && eq_pos == n {
+                eq_pos = i;
+            }
+            i += 1;
+        }
+        if ctl_err != 0 { break; }
+        if eq_pos == start || eq_pos == n {
+            if empty_names < 65535 { empty_names += 1; }
+        }
+        if pairs < max_cookies {
+            pairs += 1;
+        } else {
+            ctl_err = 2;
+            break;
+        }
+    }
+    (ctl_err << 40) | ((empty_names & 65535) << 20) | ((pairs as u64) & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/trailer_allowlist.rs::known_has` and
+/// `marbhttp-header-secure/src/trailer_allowlist.rs::known_set` merging per-route trailer allowlist bitmasks safely.
+#[total]
+pub fn w12f_smug_allowlist_known_bitmask_merge_exec(route_masks: &[u64], forbidden_mask: u64) -> u64
+    ensures { specs.w12f_smug_allowlist_known_bitmask_merge_exec_spec (length route_masks.now) forbidden_mask result ≡ true }
+{
+    let n = route_masks.len();
+    let mut combined: u64 = 0;
+    let mut blocked_bits: u64 = 0;
+    let mut i: usize = 0;
+    'w12f_sm_km: while i < n {
+        let m = route_masks[i];
+        let bad = m & forbidden_mask;
+        if bad != 0 && blocked_bits < 65535 {
+            blocked_bits += 1;
+        }
+        combined |= m & (!forbidden_mask);
+        i += 1;
+    }
+    ((blocked_bits & 65535) << 32) | (combined & 4294967295)
+}
+
+pub mod w12_mut_slice_kernels {
+    pub fn w12_smug_connection_hop_strip_into_slice(conn_hdr: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_smug_connection_hop_strip_into_slice_spec (length conn_hdr.now) (length out.old) result ≡ true }
+    {
+        let n = conn_hdr.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut saw_close: u64 = 0;
+        let mut saw_ka: u64 = 0;
+        let mut saw_upgrade: u64 = 0;
+        let mut custom_toks: u64 = 0;
+        let mut i: usize = 0;
+        'w12_smug_conn_outer: while i < n {
+            let b = conn_hdr[i];
+            if b == 32 || b == 9 || b == 44 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            'w12_smug_conn_tok: while i < n && conn_hdr[i] != 44 && conn_hdr[i] != 32 && conn_hdr[i] != 9 {
+                i += 1;
+            }
+            let end = i;
+            let tlen = end - start;
+            if tlen == 5 && (conn_hdr[start] == 99 || conn_hdr[start] == 67) && (conn_hdr[start + 1] == 108 || conn_hdr[start + 1] == 76) {
+                saw_close = 1;
+            } else if tlen == 10 && (conn_hdr[start] == 107 || conn_hdr[start] == 75) && conn_hdr[start + 4] == 45 {
+                saw_ka = 1;
+            } else if tlen == 7 && (conn_hdr[start] == 117 || conn_hdr[start] == 85) && (conn_hdr[start + 1] == 112 || conn_hdr[start + 1] == 80) {
+                saw_upgrade = 1;
+            } else if tlen > 0 {
+                if custom_toks > 0 && w < olen {
+                    out[w] = 44;
+                    w += 1;
+                }
+                let mut j = start;
+                'w12_smug_conn_cp: while j < end {
+                    let c = conn_hdr[j];
+                    let lo = if c >= 65 && c <= 90 { c + 32 } else { c };
+                    if w < olen {
+                        out[w] = lo;
+                        w += 1;
+                    }
+                    j += 1;
+                }
+                if custom_toks < 65535 {
+                    custom_toks += 1;
+                }
+            }
+        }
+        ((saw_close & 1) << 42) | ((saw_ka & 1) << 41) | ((saw_upgrade & 1) << 40) | ((custom_toks & 65535) << 20) | ((w as u64) & 1048575)
+    }
+    pub fn w12_smug_header_name_scrub_into_slice(name: &[u8], forbid_us: u8, out: &mut [u8]) -> u64
+        ensures { specs.w12_smug_header_name_scrub_into_slice_spec (length name.now) forbid_us (length out.old) result ≡ true }
+    {
+        let n = name.len();
+        let olen = out.len();
+        if n == 0 || n > olen {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut folded: u64 = 0;
+        let mut i: usize = 0;
+        'w12_smug_nm_lp: while i < n {
+            let b = name[i];
+            if b == 95 && forbid_us != 0 {
+                return 0;
+            }
+            let is_up = b >= 65 && b <= 90;
+            let ok = is_up || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                || b == 45 || b == 95 || b == 46 || b == 33 || b == 35
+                || b == 36 || b == 37 || b == 38 || b == 39 || b == 42
+                || b == 43 || b == 94 || b == 96 || b == 124 || b == 126;
+            if !ok {
+                return 0;
+            }
+            let lo = if is_up { b + 32 } else { b };
+            if is_up && folded < 65535 {
+                folded += 1;
+            }
+            if w < olen {
+                out[w] = lo;
+                w += 1;
+            }
+            i += 1;
+        }
+        (1u64 << 32) | (((w as u64) & 65535) << 16) | (folded & 65535)
+    }
+    pub fn w12f_smug_x_forwarded_for_chain_sanitize_into_slice(xff: &[u8], out: &mut [u8], max_hops: usize) -> u64
+        ensures { specs.w12f_smug_x_forwarded_for_chain_sanitize_into_slice_spec (length xff.now) (length out.old) max_hops result ≡ true }
+    {
+        let n = xff.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut hops: usize = 1;
+        let mut bad: u64 = 0;
+        let mut i: usize = 0;
+        'w12f_sm_xff: while i < n {
+            let b = xff[i];
+            if b == 44 {
+                if hops >= max_hops {
+                    break;
+                }
+                hops += 1;
+                if w < olen { out[w] = 44; w += 1; }
+            } else if (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+                || b == 46 || b == 58 || b == 91 || b == 93
+            {
+                if w < olen { out[w] = b; w += 1; }
+            } else if b != 32 && b != 9 {
+                bad = 1;
+                break;
+            }
+            i += 1;
+        }
+        (bad << 40) | (((hops as u64) & 65535) << 20) | ((w as u64) & 1048575)
+    }
+}

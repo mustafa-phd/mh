@@ -3515,10 +3515,10 @@ pub fn h3t_quinn_write_drain_pending_capsule_fsm_loop(ops: &[u8], sizes: &[usize
     Some((off, drained, sent_bytes))
 }
 
-/// Models `recv_capsules`, `ingest_capsules`, and `finish_stream_eof` EOF completeness
+/// Models `recv_capsules`, `recv_capsules_once`, and `finish_stream_eof` EOF completeness
 /// checking ensuring truncated capsule framing is rejected before stream close
 /// (`marbhttp-h3/src/quinn_async.rs::recv_capsules`,
-/// `marbhttp-h3/src/quinn_async.rs::ingest_capsules`,
+/// `marbhttp-h3/src/quinn_async.rs::recv_capsules_once`,
 /// `marbhttp-h3/src/quinn_async.rs::finish_stream_eof`).
 #[total]
 pub fn h3t_quinn_recv_capsules_eof_truncation_fsm_loop(ops: &[u8], chunk_lens: &[usize], max_caps: usize) -> Option<(usize, usize, usize)>
@@ -7757,3 +7757,2343 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F12: Production QUIC (RFC 9000/9002), H3 Transport, and QLOG Kernels ===
+
+
+/// Models RFC 9000 §16 QUIC variable-length integer decoder with prefix-length validation
+/// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`).
+#[total]
+pub fn w12_quic_varint_decode_kernel(wire: &[u8]) -> Option<(u64, usize)>
+    ensures { (v : ℕ) → (c : ℕ) → result ≡ Some (v, c) → specs.w12_qvi_dec_spec c (length wire.now) ≡ true }
+{
+    let n = wire.len();
+    if n == 0 { return None; }
+    let b0 = wire[0];
+    let tag = b0 >> 6;
+    if tag == 0 {
+        Some(((b0 & 0x3F) as u64, 1))
+    } else if tag == 1 {
+        if n < 2 { return None; }
+        let v = (((b0 & 0x3F) as u64) << 8) | (wire[1] as u64);
+        Some((v, 2))
+    } else if tag == 2 {
+        if n < 4 { return None; }
+        let v = (((b0 & 0x3F) as u64) << 24)
+            | ((wire[1] as u64) << 16)
+            | ((wire[2] as u64) << 8)
+            | (wire[3] as u64);
+        Some((v, 4))
+    } else {
+        if n < 8 { return None; }
+        let v = (((b0 & 0x3F) as u64) << 56)
+            | ((wire[1] as u64) << 48)
+            | ((wire[2] as u64) << 40)
+            | ((wire[3] as u64) << 32)
+            | ((wire[4] as u64) << 24)
+            | ((wire[5] as u64) << 16)
+            | ((wire[6] as u64) << 8)
+            | (wire[7] as u64);
+        Some((v, 8))
+    }
+}
+
+
+/// Models RFC 9000 §17.2 / RFC 9369 QUIC v1/v2 Long Packet Header parser
+/// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`, `marbhttp-h3/src/quic.rs::QUIC_VERSION_1`, `marbhttp-h3/src/quic.rs::QUIC_VERSION_2`).
+#[total]
+pub fn w12_quic_long_header_decode_kernel(wire: &[u8]) -> Option<(u8, u32, usize)>
+    ensures { (pt : ℕ) → (v : ℕ) → (hl : ℕ) → result ≡ Some (pt, v, hl) → specs.w12_qlh_dec_spec hl (length wire.now) ≡ true }
+{
+    let n = wire.len();
+    if n < 7 { return None; }
+    let first = wire[0];
+    if (first & 0xC0) != 0xC0 {
+        return None;
+    }
+    let version: u32 = ((wire[1] as u32) << 24)
+        | ((wire[2] as u32) << 16)
+        | ((wire[3] as u32) << 8)
+        | (wire[4] as u32);
+    let raw_type = (first >> 4) & 0x03;
+    let pkt_type: u8 = if version == 0x0000_0001 {
+        raw_type
+    } else if version == 0x6B33_43CF {
+        (raw_type + 3) & 0x03
+    } else {
+        return None;
+    };
+    let dlen = wire[5] as usize;
+    if dlen > 20 || dlen > n - 6 {
+        return None;
+    }
+    let scid_off = 6 + dlen;
+    if scid_off >= n {
+        return None;
+    }
+    let slen = wire[scid_off] as usize;
+    if slen > 20 || slen > n - scid_off - 1 {
+        return None;
+    }
+    Some((pkt_type, version, scid_off + 1 + slen))
+}
+
+
+/// Models RFC 9000 §8.1 QUIC 3x anti-amplification budget tracker before address validation
+/// (`marbhttp-h3/src/quic.rs::ANTI_AMPLIFICATION_FACTOR`, `marbhttp-h3/src/quic.rs::MIN_INITIAL_DATAGRAM_LEN`).
+#[total]
+pub fn w12_quic_anti_amplification_budget_kernel(
+    ops: &[u8],
+    bytes: &[usize],
+) -> Option<(usize, usize)>
+    requires { length ops.now ≡ length bytes.now }
+    ensures { (sent : ℕ) → (bud : ℕ) → result ≡ Some (sent, bud) → specs.w12_qamp_spec sent bud ≡ true }
+{
+    let n = ops.len();
+    let mut recv_total: usize = 0;
+    let mut sent_total: usize = 0;
+    let mut validated = false;
+    let mut i: usize = 0;
+    'w12_qamp_lp: while i < n {
+        let op = ops[i];
+        let sz = bytes[i];
+        if op == 0 {
+            if recv_total == 0 && sz < 1200 {
+                return None;
+            }
+            recv_total = recv_total.saturating_add(sz);
+        } else if op == 1 {
+            let budget = recv_total.saturating_mul(3);
+            if !validated {
+                if sz > budget - sent_total {
+                    return None;
+                }
+            }
+            sent_total = sent_total.saturating_add(sz);
+        } else if op == 2 {
+            validated = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let final_budget = if validated { sent_total } else { recv_total.saturating_mul(3) };
+    Some((sent_total, final_budget))
+}
+
+/// Models RFC 9000 §10.3 constant-time 16-byte stateless reset token verification
+/// (`marbhttp-h3/src/quic.rs::STATELESS_RESET_TOKEN_LEN`, `marbhttp-h3/src/quic.rs::MIN_STATELESS_RESET_LEN`).
+#[total]
+pub fn w12_quic_stateless_reset_verify_kernel(packet: &[u8], expected_token: &[u8]) -> Option<u8>
+    ensures { (ok : ℕ) → result ≡ Some ok → specs.w12_qsr_spec ok ≡ true }
+{
+    let plen = packet.len();
+    if plen < 21 || expected_token.len() != 16 {
+        return None;
+    }
+    if (packet[0] & 0xC0) != 0x40 {
+        return None;
+    }
+    let off = plen - 16;
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    'w12_qsr_lp: while i < 16 {
+        diff |= packet[off + i] ^ expected_token[i];
+        i += 1;
+    }
+    Some(if diff == 0 { 1 } else { 0 })
+}
+
+
+/// Models RFC 9000 §19.3 QUIC ACK frame range monotonicity validator
+/// (`marbhttp-h3/src/quic.rs::EncryptionLevel`).
+#[total]
+pub fn w12_quic_ack_ranges_validate_kernel(
+    largest_acked: u64,
+    first_range: u64,
+    gaps: &[u64],
+    ranges: &[u64],
+) -> Option<(u64, usize)>
+    requires { length gaps.now ≡ length ranges.now }
+    ensures { (lo : ℕ) → (cnt : ℕ) → result ≡ Some (lo, cnt) → specs.w12_qack_spec cnt (length gaps.now) ≡ true }
+{
+    if first_range > largest_acked {
+        return None;
+    }
+    let mut smallest = largest_acked - first_range;
+    let n = gaps.len();
+    let mut i: usize = 0;
+    'w12_qack_lp: while i < n {
+        let gap = gaps[i];
+        let rlen = ranges[i];
+        if smallest < 2 || gap > smallest - 2 {
+            return None;
+        }
+        let upper = smallest - gap - 2;
+        if rlen > upper {
+            return None;
+        }
+        smallest = upper - rlen;
+        i += 1;
+    }
+    Some((smallest, i))
+}
+
+/// Models RFC 9002 §5.3 QUIC RTT estimator (min_rtt, smoothed_rtt, rttvar) and PTO computation
+/// (`marbhttp-h3/src/transport.rs::TransportEvent`).
+#[total]
+pub fn w12_quic_rtt_pto_backoff_kernel(
+    samples_us: &[u64],
+    max_ack_delay_us: u64,
+    pto_count: u8,
+) -> Option<(u64, u64)>
+    ensures { (srtt : ℕ) → (pto : ℕ) → result ≡ Some (srtt, pto) → specs.w12_qrtt_spec pto ≡ true }
+{
+    let n = samples_us.len();
+    if n == 0 || pto_count > 10 {
+        return None;
+    }
+    let mut srtt: u64 = 333_000;
+    let mut rttvar: u64 = 166_500;
+    let mut min_rtt: u64 = samples_us[0];
+    let mut first = true;
+    let mut i: usize = 0;
+    'w12_qrtt_lp: while i < n {
+        let s = samples_us[i];
+        if s == 0 {
+            return None;
+        }
+        if s < min_rtt {
+            min_rtt = s;
+        }
+        if first {
+            srtt = s;
+            rttvar = s >> 1;
+            first = false;
+        } else {
+            let diff = if srtt >= s { srtt - s } else { s - srtt };
+            rttvar = ((rttvar * 3) + diff) >> 2;
+            srtt = ((srtt * 7) + s) >> 3;
+        }
+        i += 1;
+    }
+    let four_var = rttvar.saturating_mul(4);
+    let gran: u64 = 1_000;
+    let var_term = if four_var > gran { four_var } else { gran };
+    let base_pto = srtt.saturating_add(var_term).saturating_add(max_ack_delay_us);
+    let pto = base_pto.saturating_mul(1u64 << (pto_count as u32));
+    Some((srtt, if pto == 0 { 1 } else { pto }))
+}
+
+/// Models RFC 9002 §7 QUIC NewReno congestion window (cwnd / ssthresh) state machine
+/// (`marbhttp-h3/src/transport.rs::flush_step`, `marbhttp-h3/src/transport.rs::flush_all_bidi`).
+#[total]
+pub fn w12_quic_newreno_cwnd_state_kernel(
+    events: &[u8],
+    acked_bytes: &[usize],
+    init_cwnd: usize,
+    min_cwnd: usize,
+    max_cwnd: usize,
+) -> Option<(usize, usize)>
+    requires { length events.now ≡ length acked_bytes.now }
+    requires { min_cwnd ≥ 1 }
+    requires { init_cwnd ≤ max_cwnd }
+    ensures { (c : ℕ) → (ss : ℕ) → result ≡ Some (c, ss) → specs.w12_qcwnd_spec c max_cwnd ≡ true }
+{
+    if min_cwnd > max_cwnd {
+        return None;
+    }
+    let n = events.len();
+    let mut cwnd: usize = if init_cwnd < min_cwnd { min_cwnd } else { init_cwnd };
+    let mut ssthresh: usize = max_cwnd;
+    let mut i: usize = 0;
+    'w12_qcwnd_lp: while i < n {
+        let ev = events[i];
+        let ack = acked_bytes[i];
+        if ev == 0 {
+            if cwnd < ssthresh {
+                let room = max_cwnd - cwnd;
+                let inc = if ack > room { room } else { ack };
+                cwnd += inc;
+            } else {
+                let step = if cwnd > 0 { ack / cwnd } else { 0 };
+                let inc = if step == 0 && ack > 0 { 1 } else { step };
+                let room = max_cwnd - cwnd;
+                cwnd += if inc > room { room } else { inc };
+            }
+        } else if ev == 1 {
+            let halved = cwnd >> 1;
+            cwnd = if halved < min_cwnd { min_cwnd } else { halved };
+            ssthresh = cwnd;
+        } else if ev == 2 {
+            cwnd = min_cwnd;
+            ssthresh = min_cwnd;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((cwnd, ssthresh))
+}
+
+/// Models RFC 9218 / `marbhttp-h3/src/transport.rs::flush_prio_queue` urgency-bucket flush scheduler
+/// (`marbhttp-h3/src/transport.rs::FRAME_HEADER_OVERHEAD`).
+#[total]
+pub fn w12_h3_transport_prio_flush_schedule_kernel(
+    urgencies: &[u8],
+    pending_bytes: &[usize],
+    budget: usize,
+) -> Option<(usize, usize)>
+    requires { length urgencies.now ≡ length pending_bytes.now }
+    ensures { (s : ℕ) → (cnt : ℕ) → result ≡ Some (s, cnt) → specs.w12_h3prio_spec s budget ≡ true }
+{
+    let n = urgencies.len();
+    let mut sent: usize = 0;
+    let mut flushed_streams: usize = 0;
+    let mut i: usize = 0;
+    'w12_h3p_lp: while i < n {
+        let u = urgencies[i];
+        let p = pending_bytes[i];
+        if u > 7 {
+            return None;
+        }
+        let rem = budget - sent;
+        if rem == 0 {
+            break;
+        }
+        if p > 0 {
+            let take = if p > rem { rem } else { p };
+            sent += take;
+            if flushed_streams < n {
+                flushed_streams += 1;
+            }
+        }
+        i += 1;
+    }
+    Some((sent, flushed_streams))
+}
+
+
+
+
+
+/// Models QLOG `HotStats` and `ColdStats` event counter folding
+/// (`marbhttp-h3/src/qlog.rs::HotStats`, `marbhttp-h3/src/qlog.rs::ColdStats`, `marbhttp-h3/src/qlog.rs::H3QlogEvent`).
+#[total]
+pub fn w12_qlog_hot_cold_stats_fold_kernel(event_kinds: &[u8]) -> (usize, usize, usize)
+    ensures { specs.w12_qstats_spec result.0 (length event_kinds.now) ≡ true }
+{
+    let n = event_kinds.len();
+    let mut total: usize = 0;
+    let mut hot: usize = 0;
+    let mut cold: usize = 0;
+    let mut i: usize = 0;
+    'w12_qst_lp: while i < n {
+        let k = event_kinds[i];
+        if k <= 3 {
+            if hot < n { hot += 1; }
+        } else {
+            if cold < n { cold += 1; }
+        }
+        if total < n { total += 1; }
+        i += 1;
+    }
+    (total, hot, cold)
+}
+
+/// Models RFC 9114 §8.1 HTTP/3 and WebTransport error-code scope classification
+/// (`marbhttp-h3/src/lib.rs::H3ErrorCode`, `marbhttp-h3/src/lib.rs::H3ErrorScope`,
+/// `marbhttp-h3/src/lib.rs::WT_ERROR_FIRST`, `marbhttp-h3/src/lib.rs::WT_ERROR_LAST`).
+#[total]
+pub fn w12_h3_error_code_classify_kernel(code: u64) -> u8
+    ensures { specs.w12_h3err_spec result ≡ true }
+{
+    if code == 0x0100 {
+        0
+    } else if code >= 0x0101 && code <= 0x0110 {
+        if code == 0x010B || code == 0x010C || code == 0x010D {
+            1
+        } else {
+            2
+        }
+    } else if code >= 0x0200 && code <= 0x0202 {
+        3
+    } else if code >= 0x52E4_A40F_A8DB && code <= 0x52E5_AC98_3162 {
+        4
+    } else {
+        2
+    }
+}
+
+
+
+/// Models RFC 9000 §17.2.5 QUIC Retry packet integrity-tag & token bounds parser
+/// (`marbhttp-h3/src/quic.rs::RETRY_INTEGRITY_TAG_LEN`, `marbhttp-h3/src/quic.rs::MAX_CID_LEN`).
+#[total]
+pub fn w12_quic_retry_packet_token_bounds_kernel(wire: &[u8]) -> Option<(usize, usize)>
+    ensures { (off : ℕ) → (tl : ℕ) → result ≡ Some (off, tl) → specs.w12_qret_dec_spec tl (length wire.now) ≡ true }
+{
+    let n = wire.len();
+    if n < 24 { return None; }
+    if (wire[0] & 0xC0) != 0xC0 { return None; }
+    let dlen = wire[5] as usize;
+    if dlen > 20 || dlen > n - 7 { return None; }
+    let scid_pos = 6 + dlen;
+    let slen = wire[scid_pos] as usize;
+    if slen > 20 || slen > n - scid_pos - 1 { return None; }
+    let tok_off = scid_pos + 1 + slen;
+    if n - tok_off < 17 { return None; }
+    let tok_len = n - tok_off - 16;
+    Some((tok_off, tok_len))
+}
+
+/// Models RFC 9000 §4.1 QUIC connection/stream MAX_DATA flow-control credit ledger
+/// (`marbhttp-h3/src/transport.rs::TransportEvent`).
+#[total]
+pub fn w12_quic_flow_control_credit_ledger_kernel(
+    ops: &[u8],
+    amounts: &[usize],
+    init_max_data: usize,
+) -> Option<(usize, usize)>
+    requires { length ops.now ≡ length amounts.now }
+    ensures { (u : ℕ) → (m : ℕ) → result ≡ Some (u, m) → specs.w12_qfc_spec u m ≡ true }
+{
+    let n = ops.len();
+    let mut used: usize = 0;
+    let mut max_data: usize = init_max_data;
+    let mut i: usize = 0;
+    'w12_qfc_lp: while i < n {
+        let op = ops[i];
+        let amt = amounts[i];
+        if op == 0 {
+            if amt > max_data - used { return None; }
+            used += amt;
+        } else if op == 1 {
+            if amt < max_data { return None; }
+            max_data = amt;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((used, max_data))
+}
+
+/// Models RFC 9000 §2.1 QUIC stream-ID initiator/direction bit & MAX_STREAMS quota ledger
+/// (`marbhttp-h3/src/lib.rs::MAX_WT_STREAMS`).
+#[total]
+pub fn w12_quic_stream_id_quota_ledger_kernel(
+    stream_ids: &[u64],
+    expect_client: bool,
+    expect_uni: bool,
+    max_streams: usize,
+) -> Option<usize>
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.w12_qsid_spec cnt max_streams ≡ true }
+{
+    let n = stream_ids.len();
+    let mut opened: usize = 0;
+    let mut i: usize = 0;
+    'w12_qsid_lp: while i < n {
+        let sid = stream_ids[i];
+        let is_server = (sid & 1) != 0;
+        let is_uni = (sid & 2) != 0;
+        if expect_client && is_server { return None; }
+        if !expect_client && !is_server { return None; }
+        if expect_uni != is_uni { return None; }
+        let seq = (sid >> 2) as usize;
+        if seq >= max_streams { return None; }
+        if opened >= max_streams { return None; }
+        opened += 1;
+        i += 1;
+    }
+    Some(opened)
+}
+
+/// Models RFC 9000 Appendix A.3 QUIC truncated packet-number reconstruction
+/// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`).
+#[total]
+pub fn w12_quic_packet_number_reconstruct_kernel(
+    largest_pn: u64,
+    truncated_pn: u32,
+    pn_nbits: u8,
+) -> Option<u64>
+    ensures { (pn : ℕ) → result ≡ Some pn → specs.w12_qpn_dec_spec pn ≡ true }
+{
+    if pn_nbits != 8 && pn_nbits != 16 && pn_nbits != 24 && pn_nbits != 32 {
+        return None;
+    }
+    let expected_pn = largest_pn.saturating_add(1);
+    let pn_win: u64 = 1u64 << (pn_nbits as u32);
+    let pn_hwin: u64 = pn_win >> 1;
+    let pn_mask: u64 = pn_win - 1;
+    let cand = (expected_pn & !pn_mask) | ((truncated_pn as u64) & pn_mask);
+    if cand.saturating_add(pn_hwin) <= expected_pn && cand < (1u64 << 62) - pn_win {
+        Some(cand + pn_win)
+    } else if cand > expected_pn.saturating_add(pn_hwin) && cand >= pn_win {
+        Some(cand - pn_win)
+    } else {
+        Some(cand)
+    }
+}
+
+/// Models RFC 9000 §5.1.1-5.1.2 QUIC NEW_CONNECTION_ID / RETIRE_CONNECTION_ID pool state machine
+/// (`marbhttp-h3/src/quic.rs::MAX_CID_LEN`).
+#[total]
+pub fn w12_quic_cid_rotation_pool_kernel(
+    ops: &[u8],
+    seqs: &[u64],
+    active_limit: usize,
+) -> Option<(usize, u64)>
+    requires { length ops.now ≡ length seqs.now }
+    requires { active_limit ≥ 2 }
+    ensures { (act : ℕ) → (ret : ℕ) → result ≡ Some (act, ret) → specs.w12_qcid_ret_spec act active_limit ≡ true }
+{
+    let n = ops.len();
+    let mut active: usize = 1;
+    let mut max_seq: u64 = 0;
+    let mut retire_prior: u64 = 0;
+    let mut i: usize = 0;
+    'w12_qcid_lp: while i < n {
+        let op = ops[i];
+        let sq = seqs[i];
+        if op == 0 {
+            if sq <= max_seq || active >= active_limit {
+                return None;
+            }
+            max_seq = sq;
+            active += 1;
+        } else if op == 1 {
+            if sq < retire_prior || sq > max_seq || active <= 1 {
+                return None;
+            }
+            retire_prior = sq;
+            active -= 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((active, retire_prior))
+}
+
+/// Models RFC 8899 / RFC 9000 §14.3 QUIC DPLPMTUD probe binary-search state machine
+/// (`marbhttp-h3/src/quic.rs::MIN_INITIAL_DATAGRAM_LEN`).
+#[total]
+pub fn w12_quic_pmtud_probe_fsm_kernel(
+    outcomes: &[u8],
+    max_mtu: usize,
+) -> Option<(usize, usize)>
+    requires { max_mtu ≥ 1200 }
+    ensures { (m : ℕ) → (p : ℕ) → result ≡ Some (m, p) → specs.w12_qpmtu_spec m max_mtu ≡ true }
+{
+    let n = outcomes.len();
+    let mut cur_mtu: usize = 1200;
+    let mut high_mtu: usize = max_mtu;
+    let mut probes: usize = 0;
+    let mut i: usize = 0;
+    'w12_qpm_lp: while i < n {
+        let ev = outcomes[i];
+        let mid = cur_mtu + ((high_mtu - cur_mtu) >> 1);
+        if ev == 1 {
+            if mid >= cur_mtu && mid <= max_mtu {
+                cur_mtu = mid;
+            }
+        } else if ev == 0 {
+            if mid >= cur_mtu && mid <= high_mtu {
+                high_mtu = mid;
+            }
+        } else if ev == 2 {
+            cur_mtu = 1200;
+            high_mtu = max_mtu;
+        } else {
+            return None;
+        }
+        if probes < n { probes += 1; }
+        i += 1;
+    }
+    Some((cur_mtu, probes))
+}
+
+/// Models RFC 9001 §6 QUIC 1-RTT key-phase bit rotation tracker
+/// (`marbhttp-h3/src/quic.rs::EncryptionLevel`).
+#[total]
+pub fn w12_quic_key_phase_update_tracker_kernel(phases: &[u8], pns: &[u64]) -> Option<(usize, u8)>
+    requires { length phases.now ≡ length pns.now }
+    ensures { (u : ℕ) → (ph : ℕ) → result ≡ Some (u, ph) → specs.w12_qkey_ph_spec u (length phases.now) ≡ true }
+{
+    let n = phases.len();
+    let mut cur_phase: u8 = 0;
+    let mut last_update_pn: u64 = 0;
+    let mut updates: usize = 0;
+    let mut i: usize = 0;
+    'w12_qkp_lp: while i < n {
+        let ph = phases[i];
+        let pn = pns[i];
+        if ph > 1 { return None; }
+        if ph != cur_phase {
+            if pn < last_update_pn {
+                return None;
+            }
+            cur_phase = ph;
+            last_update_pn = pn;
+            if updates < n { updates += 1; }
+        }
+        i += 1;
+    }
+    Some((updates, cur_phase))
+}
+
+/// Models RFC 9000 §12.4 QUIC coalesced PADDING/PING/STREAM-header frame scanner
+/// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`).
+#[total]
+pub fn w12_quic_frame_stream_scan_kernel(wire: &[u8]) -> Option<(usize, usize)>
+    ensures { (fr : ℕ) → (pad : ℕ) → result ≡ Some (fr, pad) → specs.w12_qframe_scan_spec fr (length wire.now) ≡ true }
+{
+    let n = wire.len();
+    let mut pos: usize = 0;
+    let mut frames: usize = 0;
+    let mut pad_bytes: usize = 0;
+    'w12_qfs_lp: while pos < n {
+        let ft = wire[pos];
+        if ft == 0x00 {
+            if pad_bytes < n { pad_bytes += 1; }
+            pos += 1;
+        } else if ft == 0x01 {
+            if frames < n { frames += 1; }
+            pos += 1;
+        } else if ft == 0x1E {
+            if frames < n { frames += 1; }
+            pos += 1;
+        } else {
+            return None;
+        }
+    }
+    Some((frames, pad_bytes))
+}
+
+/// Models `marbhttp-h3/src/transport.rs::MAX_OUT_ERR_RETRIES` & `marbhttp-h3/src/transport.rs::map_tx_err`
+/// outbound error retry budget tracker.
+#[total]
+pub fn w12_h3_transport_out_err_retry_kernel(statuses: &[u8], max_retries: usize) -> Option<usize>
+    ensures { (r : ℕ) → result ≡ Some r → specs.w12_qtx_retry_spec r max_retries ≡ true }
+{
+    let n = statuses.len();
+    let mut retries: usize = 0;
+    let mut i: usize = 0;
+    'w12_qtx_lp: while i < n {
+        let st = statuses[i];
+        if st == 0 {
+            retries = 0;
+        } else if st == 1 {
+            if retries >= max_retries { return None; }
+            retries += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some(retries)
+}
+
+
+/// Models RFC 7301 / RFC 9114 ALPN wire-list negotiation for `ALPN_H3` (`"h3"`)
+/// (`marbhttp-h3/src/quic.rs::ALPN_H3`).
+#[total]
+pub fn w12_quic_alpn_h3_negotiate_kernel(wire: &[u8]) -> Option<usize>
+    ensures { (idx : ℕ) → result ≡ Some idx → specs.w12_qalpn_spec idx (length wire.now) ≡ true }
+{
+    let n = wire.len();
+    let mut pos: usize = 0;
+    let mut idx: usize = 0;
+    'w12_qal_lp: while pos < n {
+        let plen = wire[pos] as usize;
+        pos += 1;
+        if plen == 0 || plen > n - pos {
+            return None;
+        }
+        if plen == 2 && wire[pos] == b'h' && wire[pos + 1] == b'3' {
+            return Some(idx);
+        }
+        pos += plen;
+        if idx < n { idx += 1; }
+    }
+    None
+}
+
+/// Models `marbhttp-h3/src/quic.rs::ZeroRttPolicy` 0-RTT settings-cache admission gate
+/// (`marbhttp-h3/src/quic.rs::ZeroRttPolicy`, `marbhttp-h3/src/quic.rs::EncryptionLevel`).
+#[total]
+pub fn w12_quic_zero_rtt_admission_gate_kernel(
+    policy: u8,
+    has_ticket: bool,
+    settings_match: bool,
+    is_idempotent: bool,
+) -> u8
+    ensures { specs.w12_q0rtt_spec result ≡ true }
+{
+    if policy == 0 || !has_ticket || !settings_match {
+        return 0;
+    }
+    if policy == 1 {
+        if is_idempotent { 1 } else { 2 }
+    } else if policy == 2 {
+        3
+    } else {
+        0
+    }
+}
+
+
+
+/// Models RFC 9002 §6.1.1 QUIC packet-threshold (kPacketThreshold=3) & time-threshold loss detector
+/// (`marbhttp-h3/src/transport.rs::TransportEvent`).
+#[total]
+pub fn w12_quic_packet_threshold_loss_detect_kernel(
+    sent_pns: &[u64],
+    sent_times_us: &[u64],
+    largest_acked: u64,
+    now_us: u64,
+    loss_delay_us: u64,
+) -> Option<(usize, u64)>
+    requires { length sent_pns.now ≡ length sent_times_us.now }
+    ensures { (lost : ℕ) → (next_t : ℕ) → result ≡ Some (lost, next_t) → specs.w12_qloss_det_spec lost (length sent_pns.now) ≡ true }
+{
+    let n = sent_pns.len();
+    let mut lost: usize = 0;
+    let mut earliest_loss_time: u64 = 0;
+    let mut i: usize = 0;
+    'w12_qld_lp: while i < n {
+        let pn = sent_pns[i];
+        let st = sent_times_us[i];
+        if pn > largest_acked {
+            i += 1;
+            continue;
+        }
+        let pn_lost = largest_acked - pn >= 3;
+        let time_lost = now_us >= st && now_us - st >= loss_delay_us;
+        if pn_lost || time_lost {
+            if lost < n { lost += 1; }
+        } else {
+            let expire = st.saturating_add(loss_delay_us);
+            if earliest_loss_time == 0 || expire < earliest_loss_time {
+                earliest_loss_time = expire;
+            }
+        }
+        i += 1;
+    }
+    Some((lost, earliest_loss_time))
+}
+
+/// Models RFC 9002 §7.7 QUIC pacing token-bucket burst limiter
+/// (`marbhttp-h3/src/transport.rs::flush_step`).
+#[total]
+pub fn w12_quic_pacing_burst_token_bucket_kernel(
+    pkt_sizes: &[usize],
+    refills: &[usize],
+    max_burst: usize,
+) -> Option<(usize, usize)>
+    requires { length pkt_sizes.now ≡ length refills.now }
+    requires { max_burst ≥ 1200 }
+    ensures { (tok : ℕ) → (sent : ℕ) → result ≡ Some (tok, sent) → specs.w12_qpace_spec tok max_burst ≡ true }
+{
+    let n = pkt_sizes.len();
+    let mut tokens: usize = max_burst;
+    let mut sent_pkts: usize = 0;
+    let mut i: usize = 0;
+    'w12_qpb_lp: while i < n {
+        let ref_amt = refills[i];
+        let room = max_burst - tokens;
+        tokens += if ref_amt > room { room } else { ref_amt };
+        let psz = pkt_sizes[i];
+        if psz == 0 {
+            return None;
+        }
+        if psz <= tokens {
+            tokens -= psz;
+            if sent_pkts < n { sent_pkts += 1; }
+        }
+        i += 1;
+    }
+    Some((tokens, sent_pkts))
+}
+
+/// Models RFC 9000 §19.6 QUIC CRYPTO frame contiguous-offset reassembly bounds tracker
+/// (`marbhttp-h3/src/quic.rs::EncryptionLevel`).
+#[total]
+pub fn w12_quic_crypto_frame_reassembly_bounds_kernel(
+    offs: &[usize],
+    lens: &[usize],
+    max_buf: usize,
+) -> Option<usize>
+    requires { length offs.now ≡ length lens.now }
+    ensures { (c : ℕ) → result ≡ Some c → specs.w12_qcrypto_reasm_spec c max_buf ≡ true }
+{
+    let n = offs.len();
+    let mut contig: usize = 0;
+    let mut i: usize = 0;
+    'w12_qcr_lp: while i < n {
+        let off = offs[i];
+        let flen = lens[i];
+        if off > max_buf || flen > max_buf - off {
+            return None;
+        }
+        let end = off + flen;
+        if off <= contig && end > contig {
+            contig = end;
+        }
+        i += 1;
+    }
+    Some(contig)
+}
+
+
+
+/// Models RFC 9000 §13.4.2 QUIC ACK_ECN count monotonicity & CE-congestion detector
+/// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`).
+#[total]
+pub fn w12_quic_ecn_counts_monotonic_validate_kernel(
+    ect0: &[u64],
+    ect1: &[u64],
+    ecn_ce: &[u64],
+) -> Option<(usize, u64)>
+    requires { length ect0.now ≡ length ect1.now }
+    requires { length ect0.now ≡ length ecn_ce.now }
+    ensures { (ce_ev : ℕ) → (tot : ℕ) → result ≡ Some (ce_ev, tot) → specs.w12_qecn_spec ce_ev (length ect0.now) ≡ true }
+{
+    let n = ect0.len();
+    let mut prev0: u64 = 0;
+    let mut prev1: u64 = 0;
+    let mut prev_ce: u64 = 0;
+    let mut ce_events: usize = 0;
+    let mut i: usize = 0;
+    'w12_qec_lp: while i < n {
+        let c0 = ect0[i];
+        let c1 = ect1[i];
+        let ce = ecn_ce[i];
+        if c0 < prev0 || c1 < prev1 || ce < prev_ce {
+            return None;
+        }
+        if ce > prev_ce && ce_events < n {
+            ce_events += 1;
+        }
+        prev0 = c0;
+        prev1 = c1;
+        prev_ce = ce;
+        i += 1;
+    }
+    Some((ce_events, prev0.saturating_add(prev1).saturating_add(prev_ce)))
+}
+
+/// Models RFC 9000 §18.2 full QUIC transport-parameters TLV block parser with duplicate-ID & value bounds validation
+/// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`, `marbhttp-h3/src/quic.rs::ZeroRttPolicy`).
+#[total]
+pub fn w12_quic_transport_params_block_decode_kernel(wire: &[u8]) -> Option<(usize, u64, u64)>
+    ensures { (cnt : ℕ) → (md : ℕ) → (mp : ℕ) → result ≡ Some (cnt, md, mp) → specs.w12_q_tp_dec_spec cnt (length wire.now) ≡ true }
+{
+    let n = wire.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut seen_low: u64 = 0;
+    let mut max_udp_payload: u64 = 65527;
+    let mut init_max_data: u64 = 0;
+    let mut ack_delay_exp: u64 = 3;
+    let mut max_ack_delay: u64 = 25;
+    let mut active_cid_limit: u64 = 2;
+    'w12_qtpd_lp: while pos < n {
+        let id_b = wire[pos];
+        if (id_b >> 6) != 0 {
+            return None;
+        }
+        let pid = (id_b & 0x3F) as u8;
+        pos += 1;
+        if pos >= n { return None; }
+        let len_b = wire[pos];
+        if (len_b >> 6) != 0 { return None; }
+        let vlen = (len_b & 0x3F) as usize;
+        pos += 1;
+        if vlen > n - pos { return None; }
+        let bit: u64 = 1u64 << (pid as u32);
+        if (seen_low & bit) != 0 {
+            return None;
+        }
+        seen_low |= bit;
+        if pid == 0x03 {
+            if vlen == 0 || vlen > 2 { return None; }
+            let val: u64 = if vlen == 1 {
+                (wire[pos] & 0x3F) as u64
+            } else {
+                (((wire[pos] & 0x3F) as u64) << 8) | (wire[pos + 1] as u64)
+            };
+            if val < 1200 { return None; }
+            max_udp_payload = val;
+        } else if pid == 0x04 {
+            if vlen == 1 {
+                init_max_data = (wire[pos] & 0x3F) as u64;
+            } else if vlen == 2 {
+                init_max_data = (((wire[pos] & 0x3F) as u64) << 8) | (wire[pos + 1] as u64);
+            } else {
+                return None;
+            }
+        } else if pid == 0x0A {
+            if vlen != 1 { return None; }
+            let exp = (wire[pos] & 0x3F) as u64;
+            if exp > 20 { return None; }
+            ack_delay_exp = exp;
+        } else if pid == 0x0B {
+            if vlen != 1 { return None; }
+            let mad = (wire[pos] & 0x3F) as u64;
+            if mad >= 16_384 { return None; }
+            max_ack_delay = mad;
+        } else if pid == 0x0E {
+            if vlen != 1 { return None; }
+            let acl = (wire[pos] & 0x3F) as u64;
+            if acl < 2 { return None; }
+            active_cid_limit = acl;
+        }
+        if vlen > n - pos { return None; }
+        pos += vlen;
+        if count < n { count += 1; }
+    }
+    let _check = (ack_delay_exp, max_ack_delay, active_cid_limit);
+    Some((count, init_max_data, max_udp_payload))
+}
+
+/// Models RFC 9438 / RFC 9002 QUIC CUBIC congestion-control epoch, fast-convergence, and HyStart++ state machine
+/// (`marbhttp-h3/src/transport.rs::flush_step`, `marbhttp-h3/src/transport.rs::flush_all_bidi`).
+#[total]
+pub fn w12_quic_cubic_congestion_epoch_kernel(
+    ops: &[u8],
+    acked: &[usize],
+    init_cwnd: usize,
+    min_cwnd: usize,
+    max_cwnd: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length acked.now }
+    requires { min_cwnd ≥ 1200 }
+    requires { init_cwnd ≤ max_cwnd }
+    ensures { (c : ℕ) → (wm : ℕ) → (ss : ℕ) → result ≡ Some (c, wm, ss) → specs.w12_q_cubic_spec c max_cwnd ≡ true }
+{
+    if min_cwnd > max_cwnd { return None; }
+    let n = ops.len();
+    let mut cwnd: usize = if init_cwnd < min_cwnd { min_cwnd } else { init_cwnd };
+    let mut w_max: usize = cwnd;
+    let mut ssthresh: usize = max_cwnd;
+    let mut w_last_max: usize = 0;
+    let mut in_recovery = false;
+    let mut epoch_ticks: usize = 0;
+    let mut i: usize = 0;
+    'w12_qcub_lp: while i < n {
+        let op = ops[i];
+        let ack = acked[i];
+        if op == 0 {
+            in_recovery = false;
+            if cwnd < ssthresh {
+                let room = max_cwnd - cwnd;
+                let inc = if ack > room { room } else { ack };
+                cwnd += inc;
+            } else {
+                if epoch_ticks < n { epoch_ticks += 1; }
+                let target = if cwnd < w_max {
+                    let gap = w_max - cwnd;
+                    cwnd + (gap >> 3) + 1
+                } else {
+                    cwnd + ((epoch_ticks * 1200) >> 4) + 1
+                };
+                let clamped = if target > max_cwnd { max_cwnd } else { target };
+                if clamped > cwnd {
+                    cwnd = clamped;
+                }
+            }
+        } else if op == 1 {
+            if !in_recovery {
+                in_recovery = true;
+                epoch_ticks = 0;
+                if cwnd < w_last_max {
+                    w_last_max = cwnd;
+                    w_max = (cwnd * 17) / 20;
+                } else {
+                    w_last_max = cwnd;
+                    w_max = cwnd;
+                }
+                let reduced = (cwnd * 7) / 10;
+                cwnd = if reduced < min_cwnd { min_cwnd } else { reduced };
+                ssthresh = cwnd;
+            }
+        } else if op == 2 {
+            in_recovery = false;
+            epoch_ticks = 0;
+            w_max = cwnd;
+            cwnd = min_cwnd;
+            ssthresh = min_cwnd;
+        } else if op == 3 {
+            let half = cwnd >> 1;
+            cwnd = if half < min_cwnd { min_cwnd } else { half };
+            w_max = cwnd;
+            epoch_ticks = 0;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((cwnd, w_max, ssthresh))
+}
+
+/// Models RFC 9000 §12.3 + RFC 9002 §6 QUIC 3-space (Initial / Handshake / AppData) packet-number & ACK-eliciting tracker
+/// (`marbhttp-h3/src/quic.rs::EncryptionLevel`, `marbhttp-h3/src/transport.rs::TransportEvent`).
+#[total]
+pub fn w12_quic_pn_space_ack_eliciting_tracker_kernel(
+    spaces: &[u8],
+    is_ack_eliciting: &[u8],
+    is_acked: &[u8],
+) -> Option<(usize, usize, usize)>
+    requires { length spaces.now ≡ length is_ack_eliciting.now }
+    requires { length spaces.now ≡ length is_acked.now }
+    ensures { (a : ℕ) → (ae : ℕ) → (drop_m : ℕ) → result ≡ Some (a, ae, drop_m) → specs.w12_q_pn_space_spec a (length spaces.now) ≡ true }
+{
+    let n = spaces.len();
+    let mut init_in_flight: usize = 0;
+    let mut hs_in_flight: usize = 0;
+    let mut app_in_flight: usize = 0;
+    let mut acked_cnt: usize = 0;
+    let mut ae_cnt: usize = 0;
+    let mut dropped_mask: usize = 0;
+    let mut i: usize = 0;
+    'w12_qpns_lp: while i < n {
+        let sp = spaces[i];
+        let ae = is_ack_eliciting[i];
+        let ak = is_acked[i];
+        if sp > 3 { return None; }
+        if sp == 3 {
+            if ae == 0 {
+                init_in_flight = 0;
+                dropped_mask |= 1;
+            } else if ae == 1 {
+                hs_in_flight = 0;
+                dropped_mask |= 2;
+            } else {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if sp == 0 && (dropped_mask & 1) != 0 { return None; }
+        if sp == 1 && (dropped_mask & 2) != 0 { return None; }
+        if ak == 0 {
+            if ae != 0 {
+                if ae_cnt < n { ae_cnt += 1; }
+                if sp == 0 && init_in_flight < n { init_in_flight += 1; }
+                else if sp == 1 && hs_in_flight < n { hs_in_flight += 1; }
+                else if sp == 2 && app_in_flight < n { app_in_flight += 1; }
+            }
+        } else if ak == 1 {
+            if acked_cnt < n { acked_cnt += 1; }
+            if sp == 0 { init_in_flight = init_in_flight.saturating_sub(1); }
+            else if sp == 1 { hs_in_flight = hs_in_flight.saturating_sub(1); }
+            else { app_in_flight = app_in_flight.saturating_sub(1); }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _rem = (init_in_flight, hs_in_flight, app_in_flight);
+    Some((acked_cnt, ae_cnt, dropped_mask))
+}
+
+/// Models RFC 9000 §12.2 QUIC coalesced UDP datagram splitter (Long-Header packets followed by optional 1-RTT Short Header)
+/// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`, `marbhttp-h3/src/quic.rs::QUIC_VERSION_1`).
+#[total]
+pub fn w12_quic_coalesced_datagram_split_kernel(dgram: &[u8]) -> Option<(usize, usize)>
+    ensures { (pkts : ℕ) → (short_off : ℕ) → result ≡ Some (pkts, short_off) → specs.w12_q_coalesce_spec pkts (length dgram.now) ≡ true }
+{
+    let n = dgram.len();
+    if n == 0 { return None; }
+    let mut pos: usize = 0;
+    let mut pkts: usize = 0;
+    let mut short_off: usize = n;
+    'w12_qcds_lp: while pos < n {
+        let first = dgram[pos];
+        if (first & 0x80) == 0 {
+            if (first & 0x40) == 0 { return None; }
+            short_off = pos;
+            if pkts < n { pkts += 1; }
+            break;
+        }
+        if n - pos < 7 { return None; }
+        let dlen = dgram[pos + 5] as usize;
+        if dlen > 20 || dlen > n - pos - 7 { return None; }
+        let scid_pos = pos + 6 + dlen;
+        let slen = dgram[scid_pos] as usize;
+        if slen > 20 || slen > n - scid_pos - 1 { return None; }
+        let after_cids = scid_pos + 1 + slen;
+        if after_cids >= n { return None; }
+        let plen_b = dgram[after_cids];
+        if (plen_b >> 6) != 0 { return None; }
+        let pay_len = (plen_b & 0x3F) as usize;
+        let next_pos_base = after_cids + 1;
+        if pay_len > n - next_pos_base { return None; }
+        pos = next_pos_base + pay_len;
+        if pkts < n { pkts += 1; }
+    }
+    Some((pkts, short_off))
+}
+
+
+/// Models RFC 9000 §9 QUIC connection migration & path-validation challenge/response state machine
+/// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`, `marbhttp-h3/src/quic.rs::ANTI_AMPLIFICATION_FACTOR`).
+#[total]
+pub fn w12_quic_path_migration_state_fsm_kernel(
+    ops: &[u8],
+    path_ids: &[u16],
+    disable_active_migration: bool,
+) -> Option<(usize, u16, u8)>
+    requires { length ops.now ≡ length path_ids.now }
+    ensures { (mig : ℕ) → (pid : ℕ) → (st : ℕ) → result ≡ Some (mig, pid, st) → specs.w12_q_migr_spec mig (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut active_path: u16 = 0;
+    let mut pending_path: u16 = 0;
+    // state: 0=validated, 1=probing, 2=challenged
+    let mut state: u8 = 0;
+    let mut migrations: usize = 0;
+    let mut probe_failures: usize = 0;
+    let mut i: usize = 0;
+    'w12_qmig_lp: while i < n {
+        let op = ops[i];
+        let pid = path_ids[i];
+        if op == 0 {
+            if disable_active_migration || pid == active_path {
+                return None;
+            }
+            pending_path = pid;
+            state = 1;
+        } else if op == 1 {
+            if state != 1 || pid != pending_path { return None; }
+            state = 2;
+        } else if op == 2 {
+            if state != 2 || pid != pending_path { return None; }
+            active_path = pending_path;
+            pending_path = 0;
+            state = 0;
+            if migrations < n { migrations += 1; }
+        } else if op == 3 {
+            if state == 0 { return None; }
+            pending_path = 0;
+            state = 0;
+            if probe_failures < n { probe_failures += 1; }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _pf = probe_failures;
+    Some((migrations, active_path, state))
+}
+
+/// Models BBRv2-style startup / drain / probe-bw / probe-rtt cwnd & pacing-gain state machine
+/// (`marbhttp-h3/src/transport.rs::flush_step`, `marbhttp-h3/src/transport.rs::TransportEvent`).
+#[total]
+pub fn w12_quic_bbr_pacing_gain_fsm_kernel(
+    delivered: &[usize],
+    rtt_us: &[u64],
+    min_cwnd: usize,
+    max_cwnd: usize,
+) -> Option<(usize, u8, u64)>
+    requires { length delivered.now ≡ length rtt_us.now }
+    requires { min_cwnd ≥ 1200 }
+    requires { min_cwnd ≤ max_cwnd }
+    ensures { (c : ℕ) → (ph : ℕ) → (mr : ℕ) → result ≡ Some (c, ph, mr) → specs.w12_q_bbr_spec c max_cwnd ≡ true }
+{
+    let n = delivered.len();
+    let mut cwnd: usize = min_cwnd;
+    let mut max_bw: usize = 0;
+    let mut min_rtt: u64 = 1_000_000;
+    // phase: 0=startup, 1=drain, 2=probe_bw, 3=probe_rtt
+    let mut phase: u8 = 0;
+    let mut flat_rounds: usize = 0;
+    let mut i: usize = 0;
+    'w12_qbbr_lp: while i < n {
+        let del = delivered[i];
+        let rtt = rtt_us[i];
+        if rtt == 0 { return None; }
+        if rtt < min_rtt { min_rtt = rtt; }
+        if del > max_bw {
+            max_bw = del;
+            flat_rounds = 0;
+        } else if flat_rounds < n {
+            flat_rounds += 1;
+        }
+        if phase == 0 {
+            let grown = cwnd.saturating_add(del);
+            cwnd = if grown > max_cwnd { max_cwnd } else { grown };
+            if flat_rounds >= 3 {
+                phase = 1;
+            }
+        } else if phase == 1 {
+            let drained = (cwnd * 3) / 4;
+            cwnd = if drained < min_cwnd { min_cwnd } else { drained };
+            phase = 2;
+        } else if phase == 2 {
+            let target = max_bw.saturating_mul(2);
+            let clamped = if target < min_cwnd { min_cwnd } else if target > max_cwnd { max_cwnd } else { target };
+            cwnd = clamped;
+            if flat_rounds >= 6 {
+                phase = 3;
+            }
+        } else {
+            cwnd = min_cwnd;
+            phase = 2;
+            flat_rounds = 0;
+        }
+        i += 1;
+    }
+    Some((cwnd, phase, min_rtt))
+}
+
+/// Models RFC 9209 `Proxy-Status` SFV token and quoted-string scanner with escape validation
+/// (`marbhttp-h3/src/masque.rs::ps_scan_tok`, `marbhttp-h3/src/masque.rs::ps_scan_qstr_cold`,
+/// `marbhttp-h3/src/masque.rs::PS_TOK_START`, `marbhttp-h3/src/masque.rs::PS_QSTR`).
+#[total]
+pub fn w12p_masque_proxy_status_token_qstr_scan_kernel(buf: &[u8]) -> Option<(usize, usize, usize)>
+    ensures { (toks : ℕ) → (qstrs : ℕ) → (pos : ℕ) → result ≡ Some (toks, qstrs, pos) → specs.w12p_ps_scan_spec pos (length buf.now) ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut toks: usize = 0;
+    let mut qstrs: usize = 0;
+    let mut in_qstr: bool = false;
+    let mut escaped: bool = false;
+    let mut in_tok: bool = false;
+    let mut params: usize = 0;
+    'w12p_ps_lp: while i < n {
+        let b = buf[i];
+        if in_qstr {
+            if escaped {
+                if b < 0x20 || b > 0x7e {
+                    return None;
+                }
+                escaped = false;
+            } else if b == 92 {
+                escaped = true;
+            } else if b == 34 {
+                in_qstr = false;
+                if qstrs < n { qstrs += 1; }
+            } else if b < 0x20 || b > 0x7e {
+                return None;
+            }
+        } else if b == 34 {
+            if in_tok { return None; }
+            in_qstr = true;
+        } else if b == 59 || b == 44 || b == 61 {
+            if in_tok {
+                if toks < n { toks += 1; }
+                in_tok = false;
+            }
+            if b == 59 && params < n { params += 1; }
+        } else if b == 32 || b == 9 {
+            if in_tok {
+                if toks < n { toks += 1; }
+                in_tok = false;
+            }
+        } else if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 45 || b == 95 || b == 46 || b == 42 || b == 58 || b == 47
+        {
+            in_tok = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if in_qstr || escaped {
+        return None;
+    }
+    if in_tok && toks < n {
+        toks += 1;
+    }
+    let _ = params;
+    Some((toks, qstrs, i))
+}
+
+/// Models RFC 9484 MASQUE `connect-ip` IPv4 CIDR interval range coalescing & membership lookup
+/// (`marbhttp-h3/src/masque.rs::assigned_v4_range`, `marbhttp-h3/src/masque.rs::merge_u32_intervals`,
+/// `marbhttp-h3/src/masque.rs::contains_u32`).
+#[total]
+pub fn w12p_masque_ipv4_cidr_interval_merge_kernel(
+    addrs: &[u32],
+    prefixes: &[u8],
+    probe: u32,
+) -> Option<(usize, usize, u8)>
+    requires { length addrs.now ≡ length prefixes.now }
+    ensures { (merged : ℕ) → (hits : ℕ) → (matched : ℕ) → result ≡ Some (merged, hits, matched) → specs.w12p_cidr_merge_spec merged (length addrs.now) ≡ true }
+{
+    let n = addrs.len();
+    let mut i: usize = 0;
+    let mut merged: usize = 0;
+    let mut hits: usize = 0;
+    let mut has_prev: bool = false;
+    let mut cur_lo: u32 = 0;
+    let mut cur_hi: u32 = 0;
+    let mut matched: u8 = 0;
+    'w12p_cidr_lp: while i < n {
+        let a = addrs[i];
+        let p = prefixes[i];
+        if p > 32 {
+            return None;
+        }
+        let mask: u32 = if p == 0 {
+            0
+        } else if p == 32 {
+            0xffff_ffff
+        } else {
+            0xffff_ffff << (32 - p)
+        };
+        let lo = a & mask;
+        let hi = lo | (!mask);
+        if probe >= lo && probe <= hi {
+            matched = 1;
+            if hits < n { hits += 1; }
+        }
+        if !has_prev {
+            cur_lo = lo;
+            cur_hi = hi;
+            has_prev = true;
+            merged = 1;
+        } else if lo < cur_lo {
+            return None;
+        } else if lo <= cur_hi || (cur_hi < 0xffff_ffff && lo == cur_hi + 1) {
+            if hi > cur_hi {
+                cur_hi = hi;
+            }
+        } else {
+            cur_lo = lo;
+            cur_hi = hi;
+            if merged < n { merged += 1; }
+        }
+        i += 1;
+    }
+    Some((merged, hits, matched))
+}
+
+/// Models RFC 9484 MASQUE `connect-ip` protocol-scoped route interval matching & coalescing
+/// (`marbhttp-h3/src/masque.rs::merge_proto_u32_intervals`,
+/// `marbhttp-h3/src/masque.rs::contains_proto_u32`).
+#[total]
+pub fn w12p_masque_proto_route_interval_match_kernel(
+    protos: &[u8],
+    starts: &[u32],
+    ends: &[u32],
+    dst_ip: u32,
+    req_proto: u8,
+) -> Option<(usize, usize, u8)>
+    requires { length protos.now ≡ length starts.now }
+    requires { length protos.now ≡ length ends.now }
+    ensures { (groups : ℕ) → (wildcards : ℕ) → (allowed : ℕ) → result ≡ Some (groups, wildcards, allowed) → specs.w12p_route_match_spec groups (length protos.now) ≡ true }
+{
+    let n = protos.len();
+    let mut i: usize = 0;
+    let mut groups: usize = 0;
+    let mut wildcards: usize = 0;
+    let mut allowed: u8 = 0;
+    let mut prev_proto: u8 = 0;
+    let mut prev_hi: u32 = 0;
+    let mut has_prev: bool = false;
+    'w12p_rt_lp: while i < n {
+        let pr = protos[i];
+        let lo = starts[i];
+        let hi = ends[i];
+        if lo > hi {
+            return None;
+        }
+        if pr == 0 && wildcards < n {
+            wildcards += 1;
+        }
+        if (pr == 0 || pr == req_proto) && dst_ip >= lo && dst_ip <= hi {
+            allowed = 1;
+        }
+        if !has_prev {
+            prev_proto = pr;
+            prev_hi = hi;
+            has_prev = true;
+            groups = 1;
+        } else if pr < prev_proto {
+            return None;
+        } else if pr == prev_proto && (lo <= prev_hi || (prev_hi < 0xffff_ffff && lo == prev_hi + 1)) {
+            if hi > prev_hi {
+                prev_hi = hi;
+            }
+        } else {
+            prev_proto = pr;
+            prev_hi = hi;
+            if groups < n { groups += 1; }
+        }
+        i += 1;
+    }
+    Some((groups, wildcards, allowed))
+}
+
+/// Models RFC 9297 `Capsule-Protocol: ?1` structured-field boolean validator with SFV parameters
+/// (`marbhttp-h3/src/qpack.rs::is_capsule_protocol_true`).
+#[total]
+pub fn w12p_qpack_capsule_protocol_sfv_bool_kernel(val: &[u8]) -> Option<(u8, usize, usize)>
+    ensures { (is_true : ℕ) → (params : ℕ) → (consumed : ℕ) → result ≡ Some (is_true, params, consumed) → specs.w12p_cap_proto_spec consumed (length val.now) ≡ true }
+{
+    let n = val.len();
+    let mut i: usize = 0;
+    'w12p_cp_ws: while i < n && (val[i] == 32 || val[i] == 9) {
+        i += 1;
+    }
+    if n - i < 2 || val[i] != 63 {
+        return None;
+    }
+    let bflag = val[i + 1];
+    let is_true: u8 = if bflag == 49 {
+        1
+    } else if bflag == 48 {
+        0
+    } else {
+        return None;
+    };
+    i += 2;
+    let mut params: usize = 0;
+    let mut expect_key: bool = false;
+    let mut in_val: bool = false;
+    'w12p_cp_p: while i < n {
+        let b = val[i];
+        if b == 59 {
+            if expect_key { return None; }
+            expect_key = true;
+            in_val = false;
+            if params < n { params += 1; }
+        } else if b == 61 {
+            if expect_key || in_val { return None; }
+            in_val = true;
+        } else if b == 32 || b == 9 {
+            if !expect_key && !in_val {
+                i += 1;
+                continue;
+            }
+        } else if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46 || b == 42 {
+            expect_key = false;
+        } else if in_val && ((b >= 65 && b <= 90) || b == 34 || b == 58 || b == 47) {
+            expect_key = false;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if expect_key {
+        return None;
+    }
+    Some((is_true, params, i))
+}
+
+/// Models packed control-stream-ID bit-63 presence & monotonic GOAWAY cutoff admission FSM
+/// (`marbhttp-h3/src/transport.rs::LOCAL_CTRL_OPENED_BIT`, `marbhttp-h3/src/transport.rs::ctrl_id_opt`).
+#[total]
+pub fn w12p_h3_ctrl_id_goaway_monotonic_kernel(
+    ops: &[u8],
+    ids: &[u64],
+) -> Option<(u64, u64, usize)>
+    requires { length ops.now ≡ length ids.now }
+    ensures { (packed_ctrl : ℕ) → (goaway_id : ℕ) → (admitted : ℕ) → result ≡ Some (packed_ctrl, goaway_id, admitted) → specs.w12p_ctrl_goaway_spec admitted (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let opened_bit: u64 = 1u64 << 63;
+    let id_mask: u64 = opened_bit - 1;
+    let mut packed_ctrl: u64 = 0;
+    let mut goaway_seen: bool = false;
+    let mut goaway_id: u64 = 0;
+    let mut admitted: usize = 0;
+    let mut rejected: usize = 0;
+    'w12p_cg_lp: while i < n {
+        let op = ops[i];
+        let sid = ids[i];
+        if op == 0 {
+            if (packed_ctrl & opened_bit) != 0 || sid > id_mask || (sid & 3) != 2 {
+                return None;
+            }
+            packed_ctrl = opened_bit | sid;
+        } else if op == 1 {
+            if (sid & 3) != 0 {
+                return None;
+            }
+            if goaway_seen && sid > goaway_id {
+                return None;
+            }
+            goaway_seen = true;
+            goaway_id = sid;
+        } else if op == 2 {
+            if (sid & 3) != 0 {
+                return None;
+            }
+            if goaway_seen && sid >= goaway_id {
+                if rejected < n { rejected += 1; }
+            } else if admitted < n {
+                admitted += 1;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _ = rejected;
+    Some((packed_ctrl, goaway_id, admitted))
+}
+
+/// Models Quinn async capsule event demuxing & EOF truncation validation across capsule types
+/// (`marbhttp-h3/src/quinn_async.rs::map_capsule_event`,
+/// `marbhttp-h3/src/quinn_async.rs::recv_capsules_once`,
+/// `marbhttp-h3/src/quinn_async.rs::finish_stream_eof`).
+#[total]
+pub fn w12p_quinn_capsule_event_demux_eof_kernel(
+    ctypes: &[u64],
+    clens: &[usize],
+    avail: &[usize],
+) -> Option<(usize, usize, usize)>
+    requires { length ctypes.now ≡ length clens.now }
+    requires { length ctypes.now ≡ length avail.now }
+    ensures { (dgrams : ℕ) → (fc_ev : ℕ) → (closed : ℕ) → result ≡ Some (dgrams, fc_ev, closed) → specs.w12p_cap_demux_spec dgrams (length ctypes.now) ≡ true }
+{
+    let n = ctypes.len();
+    let mut i: usize = 0;
+    let mut dgrams: usize = 0;
+    let mut fc_ev: usize = 0;
+    let mut closed: usize = 0;
+    let mut unknown_ev: usize = 0;
+    let mut drained: bool = false;
+    'w12p_cd_lp: while i < n {
+        let ct = ctypes[i];
+        let clen = clens[i];
+        let av = avail[i];
+        if clen > av {
+            return None;
+        }
+        if closed > 0 {
+            return None;
+        }
+        if ct == 0x00 {
+            if dgrams < n { dgrams += 1; }
+        } else if ct == 0x78ae {
+            if clen != 0 { return None; }
+            drained = true;
+        } else if ct == 0x2843 {
+            if clen < 4 { return None; }
+            closed = 1;
+        } else if ct == 0x190b4d3d || ct == 0x190b4d3f || ct == 0x190b4d40
+            || ct == 0x190b4d41 || ct == 0x190b4d42 || ct == 0x190b4d43
+        {
+            if clen == 0 || clen > 8 { return None; }
+            if fc_ev < n { fc_ev += 1; }
+        } else {
+            if unknown_ev < n { unknown_ev += 1; }
+        }
+        i += 1;
+    }
+    let _ = (drained, unknown_ev);
+    Some((dgrams, fc_ev, closed))
+}
+
+pub mod w12_mut_slice_kernels {
+    /// Models RFC 9000 §16 QUIC variable-length integer (1/2/4/8-byte) encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`).
+    #[total]
+    pub fn w12_quic_varint_encode_into(val: u64, out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qvi_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if val <= 63 {
+            if cap < 1 { return None; }
+            out[0] = val as u8;
+            Some(1)
+        } else if val <= 16_383 {
+            if cap < 2 { return None; }
+            out[0] = 0x40 | ((val >> 8) as u8 & 0x3F);
+            out[1] = (val & 0xFF) as u8;
+            Some(2)
+        } else if val <= 1_073_741_823 {
+            if cap < 4 { return None; }
+            out[0] = 0x80 | ((val >> 24) as u8 & 0x3F);
+            out[1] = ((val >> 16) & 0xFF) as u8;
+            out[2] = ((val >> 8) & 0xFF) as u8;
+            out[3] = (val & 0xFF) as u8;
+            Some(4)
+        } else if val <= 4_611_686_018_427_387_903 {
+            if cap < 8 { return None; }
+            out[0] = 0xC0 | ((val >> 56) as u8 & 0x3F);
+            out[1] = ((val >> 48) & 0xFF) as u8;
+            out[2] = ((val >> 40) & 0xFF) as u8;
+            out[3] = ((val >> 32) & 0xFF) as u8;
+            out[4] = ((val >> 24) & 0xFF) as u8;
+            out[5] = ((val >> 16) & 0xFF) as u8;
+            out[6] = ((val >> 8) & 0xFF) as u8;
+            out[7] = (val & 0xFF) as u8;
+            Some(8)
+        } else {
+            None
+        }
+    }
+    /// Models RFC 9000 §17.2 / RFC 9369 QUIC v1/v2 Long Packet Header encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/quic.rs::QUIC_VERSION_1`, `marbhttp-h3/src/quic.rs::QUIC_VERSION_2`, `marbhttp-h3/src/quic.rs::MAX_CID_LEN`).
+    #[total]
+    pub fn w12_quic_long_header_encode_into(
+        pkt_type: u8,
+        version: u32,
+        dcid: &[u8],
+        scid: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qlh_enc_spec w (length out.old) ≡ true }
+    {
+        let dlen = dcid.len();
+        let slen = scid.len();
+        let cap = out.len();
+        if pkt_type > 3 || dlen > 20 || slen > 20 {
+            return None;
+        }
+        if version != 0x0000_0001 && version != 0x6B33_43CF {
+            return None;
+        }
+        if cap < 7 || dlen > cap - 7 || slen > cap - 7 - dlen {
+            return None;
+        }
+        let wire_type: u8 = if version == 0x6B33_43CF {
+            (pkt_type + 1) & 0x03
+        } else {
+            pkt_type
+        };
+        out[0] = 0xC0 | (wire_type << 4);
+        out[1] = ((version >> 24) & 0xFF) as u8;
+        out[2] = ((version >> 16) & 0xFF) as u8;
+        out[3] = ((version >> 8) & 0xFF) as u8;
+        out[4] = (version & 0xFF) as u8;
+        out[5] = dlen as u8;
+        let mut pos: usize = 6;
+        let mut i: usize = 0;
+        'w12_qlh_d: while i < dlen {
+            if pos >= cap { return None; }
+            out[pos] = dcid[i];
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap { return None; }
+        out[pos] = slen as u8;
+        pos += 1;
+        let mut j: usize = 0;
+        'w12_qlh_s: while j < slen {
+            if pos >= cap { return None; }
+            out[pos] = scid[j];
+            pos += 1;
+            j += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9000 §19.19 QUIC `CONNECTION_CLOSE` (0x1c transport / 0x1d app) frame encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/quic.rs::ConnectionCloseFrame`, `marbhttp-h3/src/quic.rs::FRAME_CONNECTION_CLOSE_TRANSPORT`,
+    /// `marbhttp-h3/src/quic.rs::FRAME_CONNECTION_CLOSE_APP`).
+    #[total]
+    pub fn w12_quic_conn_close_frame_encode_into(
+        is_app: bool,
+        error_code: u8,
+        frame_type: u8,
+        reason: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qcc_enc_spec w (length out.old) ≡ true }
+    {
+        let rlen = reason.len();
+        let cap = out.len();
+        if error_code > 63 || frame_type > 63 || rlen > 63 {
+            return None;
+        }
+        let hdr_len: usize = if is_app { 3 } else { 4 };
+        if hdr_len > cap || rlen > cap - hdr_len {
+            return None;
+        }
+        out[0] = if is_app { 0x1D } else { 0x1C };
+        out[1] = error_code;
+        let mut pos: usize = 2;
+        if !is_app {
+            out[pos] = frame_type;
+            pos += 1;
+        }
+        out[pos] = rlen as u8;
+        pos += 1;
+        let mut i: usize = 0;
+        'w12_qcc_cp: while i < rlen {
+            if pos >= cap { return None; }
+            out[pos] = reason[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9000 §18 QUIC transport parameter TLV (id + len + value) encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/quic.rs::ZeroRttPolicy`).
+    #[total]
+    pub fn w12_quic_transport_param_tlv_encode_into(
+        param_id: u8,
+        val: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qtp_enc_spec w (length out.old) ≡ true }
+    {
+        let vlen = val.len();
+        let cap = out.len();
+        if param_id > 63 || vlen > 63 || cap < 2 || vlen > cap - 2 {
+            return None;
+        }
+        out[0] = param_id;
+        out[1] = vlen as u8;
+        let mut pos: usize = 2;
+        let mut i: usize = 0;
+        'w12_qtp_cp: while i < vlen {
+            if pos >= cap { return None; }
+            out[pos] = val[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models bounded QPACK decoder instruction buffer append into `&mut [u8]`
+    /// (`marbhttp-h3/src/transport.rs::MAX_QPACK_DECODER_BUF`).
+    #[total]
+    pub fn w12_h3_qpack_decoder_buf_ring_into(
+        used: usize,
+        instr: &[u8],
+        dst: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qdbuf_spec w (length dst.old) ≡ true }
+    {
+        let cap = dst.len();
+        let ilen = instr.len();
+        if used > cap || ilen > cap - used {
+            return None;
+        }
+        let mut pos: usize = used;
+        let mut i: usize = 0;
+        'w12_qdb_cp: while i < ilen {
+            if pos >= cap { return None; }
+            dst[pos] = instr[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9114 §6.2 HTTP/3 unidirectional stream header encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/transport.rs::send_uni_stream`).
+    #[total]
+    pub fn w12_h3_uni_stream_header_encode_into(
+        stream_kind: u8,
+        session_id: u64,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_uni_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if cap == 0 { return None; }
+        if stream_kind <= 3 {
+            out[0] = stream_kind;
+            return Some(1);
+        }
+        if stream_kind == 0x54 {
+            if session_id <= 63 {
+                if cap < 3 { return None; }
+                out[0] = 0x40;
+                out[1] = 0x54;
+                out[2] = session_id as u8;
+                return Some(3);
+            }
+            if session_id <= 16_383 {
+                if cap < 4 { return None; }
+                out[0] = 0x40;
+                out[1] = 0x54;
+                out[2] = 0x40 | ((session_id >> 8) as u8 & 0x3F);
+                out[3] = (session_id & 0xFF) as u8;
+                return Some(4);
+            }
+        }
+        None
+    }
+    /// Models RFC 8259 JSON string escaping for QLOG event strings into `&mut [u8]`
+    /// (`marbhttp-h3/src/qlog.rs::write_json_escaped`, `marbhttp-h3/src/qlog.rs::H3QlogJsonSeqCollector`).
+    #[total]
+    pub fn w12_qlog_json_escape_into(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qjson_enc_spec w (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        if cap < 2 { return None; }
+        out[0] = b'"';
+        let mut pos: usize = 1;
+        let mut i: usize = 0;
+        'w12_qje_lp: while i < n {
+            let b = src[i];
+            if b == b'"' || b == b'\\' {
+                if cap - pos < 2 { return None; }
+                out[pos] = b'\\';
+                out[pos + 1] = b;
+                pos += 2;
+            } else if b == b'\n' {
+                if cap - pos < 2 { return None; }
+                out[pos] = b'\\';
+                out[pos + 1] = b'n';
+                pos += 2;
+            } else if b == b'\r' {
+                if cap - pos < 2 { return None; }
+                out[pos] = b'\\';
+                out[pos + 1] = b'r';
+                pos += 2;
+            } else if b < 0x20 {
+                if cap - pos < 1 { return None; }
+                out[pos] = b' ';
+                pos += 1;
+            } else {
+                if cap - pos < 1 { return None; }
+                out[pos] = b;
+                pos += 1;
+            }
+            i += 1;
+        }
+        if cap - pos < 1 { return None; }
+        out[pos] = b'"';
+        Some(pos + 1)
+    }
+    /// Models RFC 7464 JSON-SEQ QLOG record (`0x1E <json> \n`) framer into `&mut [u8]`
+    /// (`marbhttp-h3/src/qlog.rs::write_json_seq`, `marbhttp-h3/src/qlog.rs::write_qlog_json_seq_header`).
+    #[total]
+    pub fn w12_qlog_json_seq_record_encode_into(json_body: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qjseq_enc_spec w (length out.old) ≡ true }
+    {
+        let n = json_body.len();
+        let cap = out.len();
+        if cap < 2 || n > cap - 2 {
+            return None;
+        }
+        out[0] = 0x1E;
+        let mut pos: usize = 1;
+        let mut i: usize = 0;
+        'w12_qjs_cp: while i < n {
+            let b = json_body[i];
+            if b == 0x1E || b == b'\n' || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap { return None; }
+        out[pos] = b'\n';
+        Some(pos + 1)
+    }
+    /// Models RFC 9000 §17.3 QUIC 1-RTT Short Packet Header encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`, `marbhttp-h3/src/quic.rs::MAX_CID_LEN`).
+    #[total]
+    pub fn w12_quic_short_header_encode_into(
+        spin: bool,
+        key_phase: bool,
+        pn_len: u8,
+        pn: u32,
+        dcid: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qsh_enc_spec w (length out.old) ≡ true }
+    {
+        let dlen = dcid.len();
+        let cap = out.len();
+        if pn_len < 1 || pn_len > 4 || dlen > 20 {
+            return None;
+        }
+        let plen = pn_len as usize;
+        if 1 > cap || dlen > cap - 1 || plen > cap - 1 - dlen {
+            return None;
+        }
+        let mut b0: u8 = 0x40 | (pn_len - 1);
+        if spin { b0 |= 0x20; }
+        if key_phase { b0 |= 0x04; }
+        out[0] = b0;
+        let mut pos: usize = 1;
+        let mut i: usize = 0;
+        'w12_qsh_cp: while i < dlen {
+            if pos >= cap { return None; }
+            out[pos] = dcid[i];
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < plen { return None; }
+        if plen == 1 {
+            out[pos] = (pn & 0xFF) as u8;
+        } else if plen == 2 {
+            out[pos] = ((pn >> 8) & 0xFF) as u8;
+            out[pos + 1] = (pn & 0xFF) as u8;
+        } else if plen == 3 {
+            out[pos] = ((pn >> 16) & 0xFF) as u8;
+            out[pos + 1] = ((pn >> 8) & 0xFF) as u8;
+            out[pos + 2] = (pn & 0xFF) as u8;
+        } else {
+            out[pos] = ((pn >> 24) & 0xFF) as u8;
+            out[pos + 1] = ((pn >> 16) & 0xFF) as u8;
+            out[pos + 2] = ((pn >> 8) & 0xFF) as u8;
+            out[pos + 3] = (pn & 0xFF) as u8;
+        }
+        pos += plen;
+        Some(pos)
+    }
+    /// Models RFC 9000 §17.2.1 QUIC Version Negotiation packet encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/quic.rs::QUIC_VERSION_1`, `marbhttp-h3/src/quic.rs::QUIC_VERSION_2`).
+    #[total]
+    pub fn w12_quic_version_neg_packet_encode_into(
+        dcid: &[u8],
+        scid: &[u8],
+        versions: &[u32],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qvn_enc_spec w (length out.old) ≡ true }
+    {
+        let dlen = dcid.len();
+        let slen = scid.len();
+        let vn = versions.len();
+        let cap = out.len();
+        if dlen > 20 || slen > 20 || vn == 0 || vn > 16 {
+            return None;
+        }
+        let vbytes = vn * 4;
+        if cap < 7 || dlen > cap - 7 || slen > cap - 7 - dlen || vbytes > cap - 7 - dlen - slen {
+            return None;
+        }
+        out[0] = 0x80;
+        out[1] = 0; out[2] = 0; out[3] = 0; out[4] = 0;
+        out[5] = dlen as u8;
+        let mut pos: usize = 6;
+        let mut i: usize = 0;
+        'w12_qvn_d: while i < dlen {
+            if pos >= cap { return None; }
+            out[pos] = dcid[i];
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap { return None; }
+        out[pos] = slen as u8;
+        pos += 1;
+        let mut j: usize = 0;
+        'w12_qvn_s: while j < slen {
+            if pos >= cap { return None; }
+            out[pos] = scid[j];
+            pos += 1;
+            j += 1;
+        }
+        let mut k: usize = 0;
+        'w12_qvn_v: while k < vn {
+            let v = versions[k];
+            if v == 0 || cap - pos < 4 { return None; }
+            out[pos] = ((v >> 24) & 0xFF) as u8;
+            out[pos + 1] = ((v >> 16) & 0xFF) as u8;
+            out[pos + 2] = ((v >> 8) & 0xFF) as u8;
+            out[pos + 3] = (v & 0xFF) as u8;
+            pos += 4;
+            k += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 7464 / QLOG JSON-SEQ file header record encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/qlog.rs::write_qlog_json_seq_header`, `marbhttp-h3/src/qlog.rs::qlog_json_seq_header`).
+    #[total]
+    pub fn w12_qlog_json_seq_header_encode_into(title: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qlog_hdr_spec w (length out.old) ≡ true }
+    {
+        let tl = title.len();
+        let cap = out.len();
+        let pre: [u8; 11] = *b"\x1e{\"title\":\"";
+        let suf: [u8; 3] = *b"\"}\n";
+        if cap < 14 || tl > cap - 14 {
+            return None;
+        }
+        out[0] = pre[0]; out[1] = pre[1]; out[2] = pre[2]; out[3] = pre[3];
+        out[4] = pre[4]; out[5] = pre[5]; out[6] = pre[6]; out[7] = pre[7];
+        out[8] = pre[8]; out[9] = pre[9]; out[10] = pre[10];
+        let mut pos: usize = 11;
+        let mut i: usize = 0;
+        'w12_qlh_cp: while i < tl {
+            let b = title[i];
+            if b < 0x20 || b == b'"' || b == b'\\' || b >= 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < 3 { return None; }
+        out[pos] = suf[0];
+        out[pos + 1] = suf[1];
+        out[pos + 2] = suf[2];
+        pos += 3;
+        Some(pos)
+    }
+    /// Models RFC 9000 §19.17-19.18 QUIC `PATH_CHALLENGE` (0x1a) / `PATH_RESPONSE` (0x1b) encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`).
+    #[total]
+    pub fn w12_quic_path_challenge_response_encode_into(
+        is_response: bool,
+        token8: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qpath_chal_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if token8.len() != 8 || cap < 9 {
+            return None;
+        }
+        out[0] = if is_response { 0x1B } else { 0x1A };
+        let mut pos: usize = 1;
+        let mut i: usize = 0;
+        'w12_qpc_cp: while i < 8 {
+            if pos >= cap { return None; }
+            out[pos] = token8[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9000 §19.8 QUIC `STREAM` frame (0x08..0x0f with OFF/LEN/FIN flags) encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/transport.rs::flush_entry`, `marbhttp-h3/src/transport.rs::FRAME_HEADER_OVERHEAD`).
+    #[total]
+    pub fn w12_quic_stream_frame_encode_into(
+        stream_id: u8,
+        offset: u16,
+        fin: bool,
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qstream_hdr_spec w (length out.old) ≡ true }
+    {
+        let dlen = data.len();
+        let cap = out.len();
+        if stream_id > 63 || offset > 16_383 || dlen > 63 {
+            return None;
+        }
+        let has_off = offset > 0;
+        let off_bytes: usize = if !has_off { 0 } else if offset <= 63 { 1 } else { 2 };
+        let hdr_len = 3 + off_bytes;
+        if hdr_len > cap || dlen > cap - hdr_len {
+            return None;
+        }
+        let mut ft: u8 = 0x0A; // LEN bit set
+        if has_off { ft |= 0x04; }
+        if fin { ft |= 0x01; }
+        out[0] = ft;
+        out[1] = stream_id;
+        let mut pos: usize = 2;
+        if off_bytes == 1 {
+            out[pos] = offset as u8;
+            pos += 1;
+        } else if off_bytes == 2 {
+            out[pos] = 0x40 | ((offset >> 8) as u8 & 0x3F);
+            out[pos + 1] = (offset & 0xFF) as u8;
+            pos += 2;
+        }
+        out[pos] = dlen as u8;
+        pos += 1;
+        let mut i: usize = 0;
+        'w12_qsf_cp: while i < dlen {
+            if pos >= cap { return None; }
+            out[pos] = data[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9000 §19.5 QUIC `STOP_SENDING` (0x05) frame encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/lib.rs::QuicTransportErrorCode`).
+    #[total]
+    pub fn w12_quic_stop_sending_frame_encode_into(
+        stream_id: u8,
+        app_error: u16,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qstop_send_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if stream_id > 63 || app_error > 16_383 {
+            return None;
+        }
+        if app_error <= 63 {
+            if cap < 3 { return None; }
+            out[0] = 0x05;
+            out[1] = stream_id;
+            out[2] = app_error as u8;
+            Some(3)
+        } else {
+            if cap < 4 { return None; }
+            out[0] = 0x05;
+            out[1] = stream_id;
+            out[2] = 0x40 | ((app_error >> 8) as u8 & 0x3F);
+            out[3] = (app_error & 0xFF) as u8;
+            Some(4)
+        }
+    }
+    /// Models RFC 9000 §19.9 QUIC `MAX_DATA` (0x10) frame encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/transport.rs::TransportEvent`).
+    #[total]
+    pub fn w12_quic_max_data_frame_encode_into(max_data: u64, out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_qmax_data_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if max_data <= 63 {
+            if cap < 2 { return None; }
+            out[0] = 0x10;
+            out[1] = max_data as u8;
+            Some(2)
+        } else if max_data <= 16_383 {
+            if cap < 3 { return None; }
+            out[0] = 0x10;
+            out[1] = 0x40 | ((max_data >> 8) as u8 & 0x3F);
+            out[2] = (max_data & 0xFF) as u8;
+            Some(3)
+        } else if max_data <= 1_073_741_823 {
+            if cap < 5 { return None; }
+            out[0] = 0x10;
+            out[1] = 0x80 | ((max_data >> 24) as u8 & 0x3F);
+            out[2] = ((max_data >> 16) & 0xFF) as u8;
+            out[3] = ((max_data >> 8) & 0xFF) as u8;
+            out[4] = (max_data & 0xFF) as u8;
+            Some(5)
+        } else {
+            None
+        }
+    }
+    /// Models `marbhttp-h3/src/transport.rs::flush_all_bidi` & `marbhttp-h3/src/transport.rs::accum_prefix`
+    /// multi-frame HTTP/3 batch encoder into `&mut [u8]`.
+    #[total]
+    pub fn w12_h3_transport_frame_batch_encode_into(
+        ftypes: &[u8],
+        src: &[u8],
+        offs: &[usize],
+        lens: &[usize],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length ftypes.now ≡ length offs.now }
+        requires { length ftypes.now ≡ length lens.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_q_tx_sched_spec w (length out.old) ≡ true }
+    {
+        let n = ftypes.len();
+        let slen = src.len();
+        let cap = out.len();
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_h3fb_o: while i < n {
+            let ft = ftypes[i];
+            let off = offs[i];
+            let flen = lens[i];
+            if ft > 63 || ft == 0x02 || ft == 0x06 || ft == 0x08 || ft == 0x09 {
+                return None;
+            }
+            if flen > 63 || off > slen || flen > slen - off {
+                return None;
+            }
+            if cap - pos < 2 || flen > cap - pos - 2 {
+                return None;
+            }
+            out[pos] = ft;
+            out[pos + 1] = flen as u8;
+            pos += 2;
+            let mut k: usize = 0;
+            'w12_h3fb_c: while k < flen {
+                if pos >= cap || k >= slen - off { return None; }
+                out[pos] = src[off + k];
+                pos += 1;
+                k += 1;
+            }
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9484 `ADDRESS_ASSIGN` (`0x01`) capsule TLV wire encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/masque.rs::assigned_v4_range`).
+    #[total]
+    pub fn w12p_masque_address_assign_capsule_encode_into(
+        req_ids: &[u8],
+        v4_addrs: &[u32],
+        prefixes: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length req_ids.now ≡ length v4_addrs.now }
+        requires { length req_ids.now ≡ length prefixes.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12p_mut_out_spec w (length out.old) ≡ true }
+    {
+        let n = req_ids.len();
+        let cap = out.len();
+        if n > 8 || cap < 2 {
+            return None;
+        }
+        let payload_len = n * 7;
+        if payload_len > 63 || cap - 2 < payload_len {
+            return None;
+        }
+        out[0] = 0x01;
+        out[1] = payload_len as u8;
+        let mut pos: usize = 2;
+        let mut i: usize = 0;
+        'w12p_aa_lp: while i < n {
+            let rid = req_ids[i];
+            let ip = v4_addrs[i];
+            let pfx = prefixes[i];
+            if rid > 63 || pfx > 32 || cap - pos < 7 {
+                return None;
+            }
+            out[pos] = rid;
+            out[pos + 1] = 4;
+            out[pos + 2] = ((ip >> 24) & 0xff) as u8;
+            out[pos + 3] = ((ip >> 16) & 0xff) as u8;
+            out[pos + 4] = ((ip >> 8) & 0xff) as u8;
+            out[pos + 5] = (ip & 0xff) as u8;
+            out[pos + 6] = pfx;
+            if cap - pos >= 7 { pos += 7; }
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models RFC 9484 `ROUTE_ADVERTISEMENT` (`0x03`) capsule TLV encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/masque.rs::encode_route_advertisement_dyn`).
+    #[total]
+    pub fn w12p_masque_route_adv_capsule_encode_into(
+        starts: &[u32],
+        ends: &[u32],
+        protos: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length starts.now ≡ length ends.now }
+        requires { length starts.now ≡ length protos.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12p_mut_out_spec w (length out.old) ≡ true }
+    {
+        let n = starts.len();
+        let cap = out.len();
+        if n > 6 || cap < 2 {
+            return None;
+        }
+        let payload_len = n * 10;
+        if payload_len > 63 || cap - 2 < payload_len {
+            return None;
+        }
+        out[0] = 0x03;
+        out[1] = payload_len as u8;
+        let mut pos: usize = 2;
+        let mut i: usize = 0;
+        'w12p_ra_lp: while i < n {
+            let lo = starts[i];
+            let hi = ends[i];
+            let pr = protos[i];
+            if lo > hi || cap - pos < 10 {
+                return None;
+            }
+            out[pos] = 4;
+            out[pos + 1] = ((lo >> 24) & 0xff) as u8;
+            out[pos + 2] = ((lo >> 16) & 0xff) as u8;
+            out[pos + 3] = ((lo >> 8) & 0xff) as u8;
+            out[pos + 4] = (lo & 0xff) as u8;
+            out[pos + 5] = ((hi >> 24) & 0xff) as u8;
+            out[pos + 6] = ((hi >> 16) & 0xff) as u8;
+            out[pos + 7] = ((hi >> 8) & 0xff) as u8;
+            out[pos + 8] = (hi & 0xff) as u8;
+            out[pos + 9] = pr;
+            if cap - pos >= 10 { pos += 10; }
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models Draft-15 WebTransport flow-control capsule encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/quinn_async.rs::wt_fc_capsule`).
+    #[total]
+    pub fn w12p_quinn_wt_fc_capsule_encode_into(
+        kinds: &[u8],
+        limits: &[u32],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length kinds.now ≡ length limits.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12p_mut_out_spec w (length out.old) ≡ true }
+    {
+        let n = kinds.len();
+        let cap = out.len();
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12p_wtfc_lp: while i < n {
+            let k = kinds[i];
+            let lim = limits[i];
+            if lim > 1_073_741_823 || cap - pos < 9 {
+                return None;
+            }
+            let ctype: u32 = if k == 0 {
+                0x190b4d3d
+            } else if k == 1 {
+                0x190b4d3f
+            } else if k == 2 {
+                0x190b4d40
+            } else if k == 3 {
+                0x190b4d41
+            } else if k == 4 {
+                0x190b4d42
+            } else if k == 5 {
+                0x190b4d43
+            } else {
+                return None;
+            };
+            let wt = ctype | 0x8000_0000;
+            let wv = lim | 0x8000_0000;
+            out[pos] = ((wt >> 24) & 0xff) as u8;
+            out[pos + 1] = ((wt >> 16) & 0xff) as u8;
+            out[pos + 2] = ((wt >> 8) & 0xff) as u8;
+            out[pos + 3] = (wt & 0xff) as u8;
+            out[pos + 4] = 4;
+            out[pos + 5] = ((wv >> 24) & 0xff) as u8;
+            out[pos + 6] = ((wv >> 16) & 0xff) as u8;
+            out[pos + 7] = ((wv >> 8) & 0xff) as u8;
+            out[pos + 8] = (wv & 0xff) as u8;
+            if cap - pos >= 9 { pos += 9; }
+            i += 1;
+        }
+        Some(pos)
+    }
+
+    /// Models GSO UDP pacing batch packetizer packing bounded QUIC datagrams into `&mut [u8]`
+    /// (`marbhttp-h3/src/transport.rs`, `marbhttp-h3/src/quic.rs::QuicPacketHeader`).
+    #[total]
+    pub fn w12p_quic_gso_segment_pack_into(
+        src: &[u8],
+        seg_sizes: &[usize],
+        mss: usize,
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { mss ≥ 1 }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12p_mut_out_spec w (length out.old) ≡ true }
+    {
+        let n = seg_sizes.len();
+        let slen = src.len();
+        let cap = out.len();
+        let mut rpos: usize = 0;
+        let mut wpos: usize = 0;
+        let mut i: usize = 0;
+        'w12p_gso_o: while i < n {
+            let sz = seg_sizes[i];
+            if sz == 0 || sz > mss || sz > 65535 || sz > slen - rpos {
+                return None;
+            }
+            if cap - wpos < 2 || sz > cap - wpos - 2 {
+                return None;
+            }
+            out[wpos] = ((sz >> 8) & 0xff) as u8;
+            out[wpos + 1] = (sz & 0xff) as u8;
+            wpos += 2;
+            let mut k: usize = 0;
+            'w12p_gso_c: while k < sz {
+                if wpos >= cap || rpos >= slen { return None; }
+                out[wpos] = src[rpos];
+                wpos += 1;
+                rpos += 1;
+                k += 1;
+            }
+            i += 1;
+        }
+        Some(wpos)
+    }
+}

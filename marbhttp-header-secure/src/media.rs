@@ -14,12 +14,8 @@
 //! ```
 
 use crate::{
-    _swar::{eq_ascii_4, eq_ascii_8, find_byte_from_swar, find_byte_swar},
-    trim_ows,
-};
-use crate::{
-    _swar::{skip_ows, skip_ows_sep},
-    def_err_enum, ensure, validate_token_list, ByteSink,
+    _swar::{eq_ascii_4, eq_ascii_8, find_byte_from_swar, find_byte_swar, skip_ows, skip_ows_sep},
+    def_err_enum, ensure, trim_ows, validate_token_list, ByteSink,
 };
 use core::fmt;
 
@@ -98,17 +94,8 @@ impl AcceptEncoding {
             self.weights[coding as usize], "Returns the explicit quality weight (`0..=1000`) for `coding` (`0` if rejected or not explicitly listed).";
         #[inline(always)] const fn accepts(self, mask: u8) -> bool => mask != 0 && (self.rejected & mask) == 0 && ((self.accepted & mask) == mask || self.wildcard()),
             "Returns `true` if the coding(s) in `mask` are acceptable (explicitly accepted or covered by `*`, and not rejected with `q=0`).";
-    }
-    /// Returns `true` if `identity` (unencoded) is acceptable per RFC 9110 §12.5.3.
-    #[inline(always)]
-    pub const fn accepts_identity(self) -> bool {
-        if (self.rejected & Self::IDENTITY) != 0 {
-            false
-        } else if (self.accepted & Self::IDENTITY) != 0 {
-            true
-        } else {
-            (self.rejected & Self::WILDCARD) == 0
-        }
+        #[inline(always)] const accepts_identity(self) -> bool => (self.rejected & Self::IDENTITY) == 0 && ((self.accepted & Self::IDENTITY) != 0 || (self.rejected & Self::WILDCARD) == 0),
+            "Returns `true` if `identity` (unencoded) is acceptable per RFC 9110 §12.5.3.";
     }
     /// Selects the highest-ranked coding from `offered` per RFC 9110 §12.5.3 (honoring `q=0`, `*`, and implicit `identity` fallback, breaking ties by `offered` order).
     #[inline]
@@ -140,16 +127,8 @@ impl AcceptEncoding {
     pub fn merge(&mut self, other: Self) {
         self.rejected |= other.rejected;
         self.accepted = (self.accepted | other.accepted) & !self.rejected;
-        let mut i = 0;
-        while i < 6 {
-            self.weights[i] = if (self.rejected & (1u8 << i)) != 0 {
-                0
-            } else if other.weights[i] > self.weights[i] {
-                other.weights[i]
-            } else {
-                self.weights[i]
-            };
-            i += 1;
+        for (i, w) in self.weights.iter_mut().enumerate() {
+            *w = if (self.rejected & (1u8 << i)) != 0 { 0 } else { (*w).max(other.weights[i]) };
         }
     }
 }
@@ -214,7 +193,7 @@ fn coding_bytes(c: &ContentCoding) -> &[u8] {
     c.as_str().as_bytes()
 }
 #[inline(always)]
-const fn is_encode_ctl(b: u8) -> bool {
+pub(crate) const fn is_encode_ctl(b: u8) -> bool {
     crate::_swar::is_ctl_byte(b) || b == b'\t'
 }
 #[inline(always)]
@@ -553,26 +532,20 @@ def_media_consts!(
         MULTIPART_FORM_DATA => ("multipart", "form-data"), APPLICATION_JAVASCRIPT => ("application", "javascript"), IMAGE_PNG => ("image", "png"), IMAGE_SVG => ("image", "svg+xml"), );
 impl<'a> MediaType<'a> {
     crate::pub_getters! {
-    #[inline(always)] const fn new(ty: &'a [u8], subtype: &'a [u8]) -> Self =>
-                Self { ty, subtype, params: b"", charset_sp: (u32::MAX, 0), boundary_sp: (u32::MAX, 0) }, "Constructs a parameter-free [`MediaType`] from `ty` and `subtype` token slices.";
-    #[inline(always)] const fn params(&self) -> MediaParamsIter<'a> =>
-                MediaParamsIter { rest: self.params }, "Returns a zero-copy iterator over all `(name, value)` parameters in this media-type (surrounding `\"` stripped; raw `quoted-pair` escapes preserved).";
-    }
-    #[doc = "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small."]
-    #[inline]
-    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        self.encode(&mut crate::SliceSink::new(dst)).ok()
-    }
-    crate::pub_getters! {
-    "Parses an RFC 9110 §8.3.1 `Content-Type` header value." => fn parse(input: &'a [u8]) -> Result<Self, MediaError> = parse_media_type(input);
-    #[inline(always)] charset(&self) -> Option<&'a [u8]> => self.cached_param(self.charset_sp), "Returns the raw `charset` parameter value, if present.";
-    #[inline(always)] boundary(&self) -> Option<&'a [u8]> => self.cached_param(self.boundary_sp), "Returns the raw `boundary` parameter value, if present.";
-    "Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive)." => is_type(&self, ty: &[u8], subtype: &[u8]) -> bool = eq_ci(self.ty, ty) && eq_ci(self.subtype, subtype);
-    }
-    #[doc = "Looks up the first parameter matching `name` (ASCII case-insensitive), returning the raw slice with surrounding `\"` stripped (use [`Self::param_unescaped`] to unescape RFC 9110 `\\\"` / `\\\\` pairs)."]
-    #[inline]
-    pub fn param(&self, name: &[u8]) -> Option<&'a [u8]> {
-        self.params().find(|&(k, _)| eq_ci(k, name)).map(|(_, v)| v)
+        #[inline(always)] const fn new(ty: &'a [u8], subtype: &'a [u8]) -> Self =>
+            Self { ty, subtype, params: b"", charset_sp: (u32::MAX, 0), boundary_sp: (u32::MAX, 0) },
+            "Constructs a parameter-free [`MediaType`] from `ty` and `subtype` token slices.";
+        #[inline(always)] const fn params(&self) -> MediaParamsIter<'a> => MediaParamsIter { rest: self.params },
+            "Returns a zero-copy iterator over all `(name, value)` parameters in this media-type (surrounding `\"` stripped; raw `quoted-pair` escapes preserved).";
+        "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small." =>
+            format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
+        "Parses an RFC 9110 §8.3.1 `Content-Type` header value." => fn parse(input: &'a [u8]) -> Result<Self, MediaError> = parse_media_type(input);
+        #[inline(always)] charset(&self) -> Option<&'a [u8]> => self.cached_param(self.charset_sp), "Returns the raw `charset` parameter value, if present.";
+        #[inline(always)] boundary(&self) -> Option<&'a [u8]> => self.cached_param(self.boundary_sp), "Returns the raw `boundary` parameter value, if present.";
+        "Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive)." =>
+            is_type(&self, ty: &[u8], subtype: &[u8]) -> bool = eq_ci(self.ty, ty) && eq_ci(self.subtype, subtype);
+        "Looks up the first parameter matching `name` (ASCII case-insensitive), returning the raw slice with surrounding `\"` stripped (use [`Self::param_unescaped`] to unescape RFC 9110 `\\\"` / `\\\\` pairs)." =>
+            param(&self, name: &[u8]) -> Option<&'a [u8]> = self.params().find(|&(k, _)| eq_ci(k, name)).map(|(_, v)| v);
     }
     #[doc = "Looks up the first parameter matching `name` (ASCII case-insensitive) and unescapes RFC 9110 §5.6.4 `quoted-pair` (`\\\"`, `\\\\`) escapes into `out` (zero-copy if no backslash is present)."]
     #[inline]
@@ -1192,16 +1165,8 @@ macro_rules! impl_offered_common {
         impl $ty<'_> {
             crate::pub_getters! {
                 #[doc(hidden)] "Internal bucket hash seed for testing randomized seeding." => const fn _bucket_seed(&self) -> u64 = self.buckets.seed;
-            }
-            #[doc = $len_doc]
-            #[inline]
-            pub const fn len(&self) -> usize {
-                self.len as usize
-            }
-            #[doc = $empty_doc]
-            #[inline]
-            pub const fn is_empty(&self) -> bool {
-                self.len == 0
+                $len_doc => const fn len(&self) -> usize = self.len as usize;
+                $empty_doc => const fn is_empty(&self) -> bool = self.len == 0;
             }
         }
     };
@@ -1602,9 +1567,7 @@ macro_rules! def_negotiated_header {
                     self.idx += 1;
                     return Some(sp.resolve(self.hdr.raw));
                 }
-                if self.tail_off >= self.hdr.raw.len() {
-                    return None;
-                }
+                crate::ret_if!(self.tail_off >= self.hdr.raw.len(), None);
                 let b = &self.hdr.raw[self.tail_off..];
                 let i = skip_ows_sep(b, 0, b',');
                 if i >= b.len() {
@@ -1642,15 +1605,9 @@ macro_rules! def_negotiated_header {
         }
         impl Eq for $ty<'_> {}
         impl<'a> $ty<'a> {
-            #[doc = $pdoc]
-            #[inline]
-            pub fn parse(input: &'a [u8]) -> Result<Self, MediaError> {
-                $parse_fn(input)
-            }
-            #[doc = $itdoc]
-            #[inline(always)]
-            pub const fn iter(&self) -> $iter<'_> {
-                $iter { hdr: self, idx: 0, tail_off: self.tail_off as usize }
+            crate::pub_getters! {
+                $pdoc => fn parse(input: &'a [u8]) -> Result<Self, MediaError> = $parse_fn(input);
+                #[inline(always)] const iter(&self) -> $iter<'_> => $iter { hdr: self, idx: 0, tail_off: self.tail_off as usize }, $itdoc;
             }
             #[doc = $qdoc]
             #[inline]
@@ -1699,9 +1656,7 @@ macro_rules! def_negotiated_header {
             let (len, mut i, base, mut spans, mut cached_len, mut tail_off) = (input.len(), 0usize, input.as_ptr().addr(), [$span::EMPTY; $inline_cap], 0u8, input.len());
             while i < len {
                 i = skip_ows_sep(input, i, b',');
-                if i >= len {
-                    break;
-                }
+                crate::brk_if!(i >= len);
                 let start = i;
                 let (item, ni) = $scan::<true>(input, i)?;
                 if tail_off == len {
@@ -1782,13 +1737,13 @@ fn scan_lang_range<const VALIDATE: bool>(b: &[u8], i: usize) -> Result<(Language
     }
     Ok((LanguageRange { tag, q }, pos))
 }
-#[doc = "Single zero-copy language-range item from an RFC 9110 §12.5.4 `Accept-Language` header."]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct LanguageRange<'a> {
-    #[doc = "BCP 47 language-range tag or `b\"*\"`."]
-    pub tag: &'a [u8],
-    #[doc = "Fixed-point quality weight in `0..=1000`."]
-    pub q: u16,
+crate::doc_struct! {
+    #[doc = "Single zero-copy language-range item from an RFC 9110 §12.5.4 `Accept-Language` header."]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct LanguageRange<'a> {
+        tag: &'a [u8] => "BCP 47 language-range tag or `b\"*\"`.";
+        q: u16 => "Fixed-point quality weight in `0..=1000`.";
+    }
 }
 def_negotiated_header!(
     AcceptLanguage,
@@ -1929,20 +1884,12 @@ impl<'a, S: crate::ByteSink + ?Sized> MediaTypeBuilder<'a, S> {
         write_media_param(name, value, &mut crate::sink::DynSinkRef(self.out))?;
         Ok(self)
     }
-    #[doc = "Appends a `charset=<value>` parameter."]
-    #[inline(always)]
-    pub fn charset(&mut self, charset: &[u8]) -> Result<&mut Self, MediaTypeBuildError> {
-        self.param(b"charset", charset)
-    }
-    #[doc = "Appends a `boundary=<value>` parameter."]
-    #[inline(always)]
-    pub fn boundary(&mut self, boundary: &[u8]) -> Result<&mut Self, MediaTypeBuildError> {
-        self.param(b"boundary", boundary)
-    }
     crate::pub_getters! {
-    #[inline(always)] len(&self) -> usize => self.out.len() - self.start, "Returns the number of bytes written by this builder so far.";
-    #[inline(always)] is_empty(&self) -> bool => self.len() == 0, "Returns `true` if no bytes have been written (always `false` after construction).";
-    #[inline(always)] finish(self) -> usize => self.out.len() - self.start, "Finishes building and returns the total number of bytes written to the sink.";
+        #[inline(always)] charset(&mut self, charset: &[u8]) -> Result<&mut Self, MediaTypeBuildError> => self.param(b"charset", charset), "Appends a `charset=<value>` parameter.";
+        #[inline(always)] boundary(&mut self, boundary: &[u8]) -> Result<&mut Self, MediaTypeBuildError> => self.param(b"boundary", boundary), "Appends a `boundary=<value>` parameter.";
+        #[inline(always)] len(&self) -> usize => self.out.len() - self.start, "Returns the number of bytes written by this builder so far.";
+        #[inline(always)] is_empty(&self) -> bool => self.len() == 0, "Returns `true` if no bytes have been written (always `false` after construction).";
+        #[inline(always)] finish(self) -> usize => self.out.len() - self.start, "Finishes building and returns the total number of bytes written to the sink.";
     }
 }
 #[inline(never)]

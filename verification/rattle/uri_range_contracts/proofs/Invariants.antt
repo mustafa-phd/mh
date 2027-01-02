@@ -81,6 +81,9 @@ from Rattle.uri_range_contracts.crate.given use
     uri_origin_and_redirect_policy_walk_loop-given
 from Rattle.uri_range_contracts.specs use parse_port_go, parse_port_spec
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌<◌, ◌≤◌
+from Rattle.uri_range_contracts.crate.given use
+    w12_uri_pct_decode_path_into_slice-given,
+    w12_uri_authority_normalize_into_slice-given
 
 abbrev pub parse_port_slice {𝓁} : parse_port_slice-given {𝓁, _}
 parse_port_slice = record {
@@ -976,4 +979,20 @@ abbrev pub uri_f9_uri_swar_pchar_bad_host_port_fsm_loop {𝓁} : uri_f9_uri_swar
 uri_f9_uri_swar_pchar_bad_host_port_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_uri_pct_decode_path_into_slice {𝓁} : w12_uri_pct_decode_path_into_slice-given {𝓁, _}
+w12_uri_pct_decode_path_into_slice = record {
+  w12_uri_pd = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen) × (now.decoded_cnt ≤ 65535);
+  w12_uri_pd-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_uri_authority_normalize_into_slice {𝓁} : w12_uri_authority_normalize_into_slice-given {𝓁, _}
+w12_uri_authority_normalize_into_slice = record {
+  w12_uri_ah = λ now. (now.i ≤ now.hlen) × (now.w ≤ now.olen);
+  w12_uri_ah-measure = λ now. now.hlen - now.i;
+  w12_uri_pdg = λ now. now.nd ≤ 5;
+  w12_uri_pdg-measure = λ now. 5 - now.nd;
+  w12_uri_pcp = λ now. (now.k ≤ now.nd) × (now.w ≤ now.olen);
+  w12_uri_pcp-measure = λ now. now.nd - now.k;
 }

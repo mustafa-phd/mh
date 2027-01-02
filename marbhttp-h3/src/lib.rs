@@ -607,16 +607,12 @@ pub mod frame {
             Self::encode_slow(self.frame_type, self.length, &mut as_dyn_sink(out))
         }
     }
-    macro_rules! frame_fns {
-        (@sink $($(#[$m:meta])* $vis:vis fn $fn:ident($($sig:tt)*) -> $ret:ty = $body:expr;)*) => {
-            $($(#[$m])* $vis fn $fn<S: ByteSink + ?Sized>($($sig)*) -> $ret { $body })*
-        };
-        ($($(#[$m:meta])* $vis:vis $(const $(@$c:tt)?)? fn $fn:ident($($sig:tt)*) -> $ret:ty = $body:expr;)*) => {
-            $($(#[$m])* $vis $(const $($c)?)? fn $fn($($sig)*) -> $ret { $body })*
-        };
-    }
     impl<'a> H3SettingsIter<'a> {
-        frame_fns! { #[doc = "Creates a new [`H3SettingsIter`] over `payload`."] #[inline] pub const fn new(payload: &'a [u8]) -> Self = Self { buf: payload }; }
+        /// Creates a new [`H3SettingsIter`] over `payload`.
+        #[inline]
+        pub const fn new(payload: &'a [u8]) -> Self {
+            Self { buf: payload }
+        }
     }
     impl Iterator for H3SettingsIter<'_> {
         type Item = Result<H3Setting, H3Error>;
@@ -635,7 +631,11 @@ pub mod frame {
         }
     }
     impl<'a> H3OriginIter<'a> {
-        frame_fns! { #[doc = "Creates a new [`H3OriginIter`] over `payload`."] #[inline] pub const fn new(payload: &'a [u8]) -> Self = Self { inner: OriginPayloadIter::new(payload) }; }
+        /// Creates a new [`H3OriginIter`] over `payload`.
+        #[inline]
+        pub const fn new(payload: &'a [u8]) -> Self {
+            Self { inner: OriginPayloadIter::new(payload) }
+        }
     }
     impl<'a> Iterator for H3OriginIter<'a> {
         type Item = Result<&'a [u8], H3Error>;
@@ -647,8 +647,8 @@ pub mod frame {
     const fn map_origin_err(e: marbhttp_header_secure::origin::OriginEncodeError) -> H3Error {
         match e {
             marbhttp_header_secure::origin::OriginEncodeError::SinkOverflow => H3Error::BufferTooSmall,
-            marbhttp_header_secure::origin::OriginEncodeError::OriginTooLong => H3Error::FrameError,
             marbhttp_header_secure::origin::OriginEncodeError::PayloadOverflow => H3Error::FrameTooLarge,
+            _ => H3Error::FrameError,
         }
     }
     #[inline(never)]
@@ -669,9 +669,10 @@ pub mod frame {
             Ok(())
         })
     }
-    frame_fns! { @sink
-        #[doc = "Encodes a slice of origin byte slices into a complete RFC 9412 `ORIGIN` (`0x0c`) HTTP/3 frame in `out` with zero temporary allocations."] #[inline(always)]
-        pub fn encode_h3_origin(origins: &[&[u8]], out: &mut S) -> Result<usize, H3Error> = encode_h3_origin_dyn(origins, &mut as_dyn_sink(out));
+    /// Encodes a slice of origin byte slices into a complete RFC 9412 `ORIGIN` (`0x0c`) HTTP/3 frame in `out` with zero temporary allocations.
+    #[inline(always)]
+    pub fn encode_h3_origin<S: ByteSink + ?Sized>(origins: &[&[u8]], out: &mut S) -> Result<usize, H3Error> {
+        encode_h3_origin_dyn(origins, &mut as_dyn_sink(out))
     }
     #[inline(never)]
     fn encode_h3_settings_dyn(settings: &[H3Setting], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
@@ -697,11 +698,14 @@ pub mod frame {
             Ok(())
         })
     }
-    frame_fns! { @sink
-        #[doc = "Encodes a slice of [`H3Setting`] entries into a complete `SETTINGS` HTTP/3 frame in `out` with zero temporary allocations."] #[inline(always)]
-        pub fn encode_h3_settings(settings: &[H3Setting], out: &mut S) -> Result<usize, H3Error> = encode_h3_settings_dyn(settings, &mut as_dyn_sink(out));
+    /// Encodes a slice of [`H3Setting`] entries into a complete `SETTINGS` HTTP/3 frame in `out` with zero temporary allocations.
+    #[inline(always)]
+    pub fn encode_h3_settings<S: ByteSink + ?Sized>(settings: &[H3Setting], out: &mut S) -> Result<usize, H3Error> {
+        encode_h3_settings_dyn(settings, &mut as_dyn_sink(out))
     }
-    frame_fns! { fn decode_single_varint(payload: &[u8]) -> Result<u64, H3Error> = decode_varint(payload).ok().filter(|&(_, n)| n == payload.len()).map(|(v, _)| v).ok_or(H3Error::FrameError); }
+    fn decode_single_varint(payload: &[u8]) -> Result<u64, H3Error> {
+        decode_varint(payload).ok().filter(|&(_, n)| n == payload.len()).map(|(v, _)| v).ok_or(H3Error::FrameError)
+    }
     #[inline(always)]
     fn slice_frame_payload(buf: &[u8], hdr_len: usize, length: u64, max_payload_len: usize) -> Result<(&[u8], usize), H3Error> {
         let payload_len = usize::try_from(length).map_err(|_| H3Error::FrameTooLarge)?;
@@ -804,9 +808,10 @@ pub mod frame {
             Ok(())
         })
     }
-    frame_fns! { @sink
-        #[doc = "Encodes a typed [`H3Frame`] into `out`, returning the number of bytes written."] #[inline(always)]
-        pub fn encode_h3_frame(frame: &H3Frame<'_>, out: &mut S) -> Result<usize, H3Error> = encode_h3_frame_dyn(frame, &mut as_dyn_sink(out));
+    /// Encodes a typed [`H3Frame`] into `out`, returning the number of bytes written.
+    #[inline(always)]
+    pub fn encode_h3_frame<S: ByteSink + ?Sized>(frame: &H3Frame<'_>, out: &mut S) -> Result<usize, H3Error> {
+        encode_h3_frame_dyn(frame, &mut as_dyn_sink(out))
     }
     /// Stack-allocated HTTP/3 frame header prefix buffer (`<= 24` bytes) for zero-copy vectored output.
     ///
@@ -832,13 +837,22 @@ pub mod frame {
     impl H3FrameHeaderBuf {
         /// Maximum encoded prefix length in bytes (`Type` + `Length` + optional leading varint ID = `3 * 8`).
         pub const MAX_LEN: usize = 24;
-        frame_fns! {
-            #[doc = "Encodes an [`H3FrameHeader`] (`Type` + `Length`) into a stack-allocated [`H3FrameHeaderBuf`]."] #[inline]
-            pub fn encode_header(header: H3FrameHeader) -> Result<Self, H3Error> = { let mut buf = [0u8; Self::MAX_LEN]; let len = header.encode_into_slice(&mut buf)?; Ok(Self { buf, len: len as u8 }) };
-            #[doc = "Encodes an HTTP/3 `DATA` (`0x00`) frame header for `payload_len` bytes onto the stack."] #[inline]
-            pub fn encode_data_header(payload_len: u64) -> Result<Self, H3Error> = Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Data, length: payload_len });
-            #[doc = "Encodes an HTTP/3 `HEADERS` (`0x01`) frame header for `encoded_len` bytes onto the stack."] #[inline]
-            pub fn encode_headers_header(encoded_len: u64) -> Result<Self, H3Error> = Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Headers, length: encoded_len });
+        /// Encodes an [`H3FrameHeader`] (`Type` + `Length`) into a stack-allocated [`H3FrameHeaderBuf`].
+        #[inline]
+        pub fn encode_header(header: H3FrameHeader) -> Result<Self, H3Error> {
+            let mut buf = [0u8; Self::MAX_LEN];
+            let len = header.encode_into_slice(&mut buf)?;
+            Ok(Self { buf, len: len as u8 })
+        }
+        /// Encodes an HTTP/3 `DATA` (`0x00`) frame header for `payload_len` bytes onto the stack.
+        #[inline]
+        pub fn encode_data_header(payload_len: u64) -> Result<Self, H3Error> {
+            Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Data, length: payload_len })
+        }
+        /// Encodes an HTTP/3 `HEADERS` (`0x01`) frame header for `encoded_len` bytes onto the stack.
+        #[inline]
+        pub fn encode_headers_header(encoded_len: u64) -> Result<Self, H3Error> {
+            Self::encode_header(H3FrameHeader { frame_type: H3FrameType::Headers, length: encoded_len })
         }
         fn encode_varint_prefixed(frame_type: H3FrameType, id: u64, tail_len: usize) -> Result<Self, H3Error> {
             let id_len = varint_len(id).ok_or(H3Error::VarIntOverflow)?;
@@ -874,10 +888,20 @@ pub mod frame {
             };
             Ok((hdr, payload))
         }
-        frame_fns! {
-            #[doc = "Returns the encoded frame header prefix bytes."] #[inline(always)] pub const fn as_bytes(&self) -> &[u8] = self.buf.split_at(self.len as usize).0;
-            #[doc = "Returns the encoded frame header prefix length in bytes."] #[inline(always)] pub const fn len(&self) -> usize = self.len as usize;
-            #[doc = "Returns `true` if the encoded prefix length is zero."] #[inline(always)] pub const fn is_empty(&self) -> bool = self.len == 0;
+        /// Returns the encoded frame header prefix bytes.
+        #[inline(always)]
+        pub const fn as_bytes(&self) -> &[u8] {
+            self.buf.split_at(self.len as usize).0
+        }
+        /// Returns the encoded frame header prefix length in bytes.
+        #[inline(always)]
+        pub const fn len(&self) -> usize {
+            self.len as usize
+        }
+        /// Returns `true` if the encoded prefix length is zero.
+        #[inline(always)]
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
         }
         /// Returns the `[header_bytes, payload]` slice pair for `no_std` vectored writers.
         #[inline(always)]
@@ -957,25 +981,39 @@ pub mod frame {
         write_all_io_slices(&mut vec, writer)
     }
     impl UniStreamType {
-        frame_fns! {
-            #[doc = "Returns `true` if this stream type is critical (`Control`, `QpackEncoder`, `QpackDecoder`)."] #[inline]
-            pub const fn is_critical(self) -> bool = matches!(self, Self::Control | Self::QpackEncoder | Self::QpackDecoder);
-            #[doc = "Returns `true` if `raw` matches the RFC 9114 §6.2.3 GREASE unidirectional stream formula `0x1f * N + 0x21`."] #[inline]
-            pub const fn is_grease(raw: u64) -> bool = H3FrameType::is_grease(raw);
-            #[doc = "Decodes a unidirectional stream type VarInt from `buf`."] #[inline] pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> = decode_varint(buf).map(|(raw, n)| (Self::from_u64(raw), n));
+        /// Returns `true` if this stream type is critical (`Control`, `QpackEncoder`, `QpackDecoder`).
+        #[inline]
+        pub const fn is_critical(self) -> bool {
+            matches!(self, Self::Control | Self::QpackEncoder | Self::QpackDecoder)
         }
-        frame_fns! { @sink #[doc = "Encodes this unidirectional stream type VarInt into `out`."] #[inline] pub fn encode(self, out: &mut S) -> Result<usize, H3Error> = encode_varint_vec(self.as_u64(), out); }
+        /// Returns `true` if `raw` matches the RFC 9114 §6.2.3 GREASE unidirectional stream formula `0x1f * N + 0x21`.
+        #[inline]
+        pub const fn is_grease(raw: u64) -> bool {
+            H3FrameType::is_grease(raw)
+        }
+        /// Decodes a unidirectional stream type VarInt from `buf`.
+        #[inline]
+        pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> {
+            decode_varint(buf).map(|(raw, n)| (Self::from_u64(raw), n))
+        }
+        /// Encodes this unidirectional stream type VarInt into `out`.
+        #[inline]
+        pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, H3Error> {
+            encode_varint_vec(self.as_u64(), out)
+        }
     }
-    frame_fns! {
-        #[doc = "Decodes an RFC 9297 §2.1 HTTP/3 Datagram (`Quarter Stream ID` VarInt + payload), returning `(client_bidi_stream_id, payload)`."] #[inline]
-        pub fn decode_h3_datagram(buf: &[u8]) -> Result<(u64, &[u8]), H3Error>
-            = { let (q, n) = decode_varint(buf).map_err(|_| H3Error::FrameError)?; Ok((q.checked_mul(4).filter(|&s| s <= MAX_VARINT).ok_or(H3Error::IdError)?, &buf[n..])) };
-        #[doc = "Computes the maximum HTTP/3 datagram payload size in bytes for a given QUIC `DATAGRAM` frame limit and client-initiated bidirectional `stream_id`, accounting for the Quarter Stream ID VarInt header."]
-        #[inline] pub const fn h3_max_datagram_payload_size(max_quic_datagram: usize, stream_id: u64) -> Option<usize> = {
-            ret_if!((stream_id & 0x03) != 0 || stream_id > MAX_VARINT, None);
-            let Some(q_len) = varint_len(stream_id >> 2) else { return None };
-            max_quic_datagram.checked_sub(q_len)
-        };
+    /// Decodes an RFC 9297 §2.1 HTTP/3 Datagram (`Quarter Stream ID` VarInt + payload), returning `(client_bidi_stream_id, payload)`.
+    #[inline]
+    pub fn decode_h3_datagram(buf: &[u8]) -> Result<(u64, &[u8]), H3Error> {
+        let (q, n) = decode_varint(buf).map_err(|_| H3Error::FrameError)?;
+        Ok((q.checked_mul(4).filter(|&s| s <= MAX_VARINT).ok_or(H3Error::IdError)?, &buf[n..]))
+    }
+    /// Computes the maximum HTTP/3 datagram payload size in bytes for a given QUIC `DATAGRAM` frame limit and client-initiated bidirectional `stream_id`, accounting for the Quarter Stream ID VarInt header.
+    #[inline]
+    pub const fn h3_max_datagram_payload_size(max_quic_datagram: usize, stream_id: u64) -> Option<usize> {
+        ret_if!((stream_id & 0x03) != 0 || stream_id > MAX_VARINT, None);
+        let Some(q_len) = varint_len(stream_id >> 2) else { return None };
+        max_quic_datagram.checked_sub(q_len)
     }
     #[inline(never)]
     fn encode_h3_datagram_dyn(stream_id: u64, payload: &[u8], out: &mut dyn ByteSink) -> Result<usize, H3Error> {
@@ -986,9 +1024,10 @@ pub mod frame {
             Ok(())
         })
     }
-    frame_fns! { @sink
-        #[doc = "Encodes an RFC 9297 §2.1 HTTP/3 Datagram (`Quarter Stream ID` VarInt + `payload`) for a client-initiated bidirectional `stream_id`."] #[inline(always)]
-        pub fn encode_h3_datagram(stream_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> = encode_h3_datagram_dyn(stream_id, payload, &mut as_dyn_sink(out));
+    /// Encodes an RFC 9297 §2.1 HTTP/3 Datagram (`Quarter Stream ID` VarInt + `payload`) for a client-initiated bidirectional `stream_id`.
+    #[inline(always)]
+    pub fn encode_h3_datagram<S: ByteSink + ?Sized>(stream_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
+        encode_h3_datagram_dyn(stream_id, payload, &mut as_dyn_sink(out))
     }
     #[inline(never)]
     fn encode_wt_stream_hdr_slow(prefix: u64, session_id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
@@ -1022,29 +1061,42 @@ pub mod frame {
         bail_if!((session_id & 0x03) != 0, H3Error::IdError);
         Ok((session_id, n1 + n2))
     }
-    frame_fns! {
-        #[doc = "Decodes a WebTransport unidirectional stream header (`0x54` + `session_id` VarInt), returning `(session_id, bytes_consumed)`."] #[inline]
-        pub fn decode_webtransport_uni_header(buf: &[u8]) -> Result<(u64, usize), H3Error> = decode_wt_stream_hdr(buf, UNI_STREAM_WEBTRANSPORT, H3Error::StreamCreationError);
-        #[doc = "Decodes a WebTransport bidirectional stream signal header (`0x41` + `session_id` VarInt), returning `(session_id, bytes_consumed)`."] #[inline]
-        pub fn decode_webtransport_bidi_header(buf: &[u8]) -> Result<(u64, usize), H3Error> = decode_wt_stream_hdr(buf, BIDI_STREAM_WEBTRANSPORT, H3Error::FrameUnexpected);
+    /// Decodes a WebTransport unidirectional stream header (`0x54` + `session_id` VarInt), returning `(session_id, bytes_consumed)`.
+    #[inline]
+    pub fn decode_webtransport_uni_header(buf: &[u8]) -> Result<(u64, usize), H3Error> {
+        decode_wt_stream_hdr(buf, UNI_STREAM_WEBTRANSPORT, H3Error::StreamCreationError)
     }
-    frame_fns! { @sink
-        #[doc = "Encodes a WebTransport unidirectional stream header (`0x54` + `session_id` VarInt) into `out`."] #[inline(always)]
-        pub fn encode_webtransport_uni_header(session_id: u64, out: &mut S) -> Result<usize, H3Error> = encode_wt_stream_hdr(UNI_STREAM_WEBTRANSPORT, session_id, out);
-        #[doc = "Encodes a WebTransport bidirectional stream signal header (`0x41` + `session_id` VarInt) into `out`."] #[inline(always)]
-        pub fn encode_webtransport_bidi_header(session_id: u64, out: &mut S) -> Result<usize, H3Error> = encode_wt_stream_hdr(BIDI_STREAM_WEBTRANSPORT, session_id, out);
-        #[doc = "Encodes a WebTransport `CLOSE_WEBTRANSPORT_SESSION` (`0x2843`) capsule into `out`."] #[inline]
-        pub fn encode_close_webtransport_session(error_code: u32, message: &[u8], out: &mut S) -> Result<usize, H3Error> = encode_capsule(&Capsule::CloseWebTransportSession { error_code, message }, out);
-        #[doc = "Encodes a WebTransport `DRAIN_WEBTRANSPORT_SESSION` (`0x78ae`) capsule into `out`."] #[inline]
-        pub fn encode_drain_webtransport_session(out: &mut S) -> Result<usize, H3Error> = encode_capsule(&Capsule::DrainWebTransportSession, out);
+    /// Decodes a WebTransport bidirectional stream signal header (`0x41` + `session_id` VarInt), returning `(session_id, bytes_consumed)`.
+    #[inline]
+    pub fn decode_webtransport_bidi_header(buf: &[u8]) -> Result<(u64, usize), H3Error> {
+        decode_wt_stream_hdr(buf, BIDI_STREAM_WEBTRANSPORT, H3Error::FrameUnexpected)
     }
-    frame_fns! {
-        #[doc = "Decodes a `CLOSE_WEBTRANSPORT_SESSION` capsule value (`u32` error code + UTF-8 message)."] #[inline]
-        pub fn decode_close_webtransport_session(payload: &[u8]) -> Result<(u32, &[u8]), H3Error> = {
-            let (code, msg) = payload.split_first_chunk::<4>().ok_or(H3Error::FrameError)?;
-            bail_if!(msg.len() > MAX_WEBTRANSPORT_CLOSE_MSG_LEN || (!msg.is_ascii() && core::str::from_utf8(msg).is_err()), H3Error::FrameError);
-            Ok((u32::from_be_bytes(*code), msg))
-        };
+    /// Encodes a WebTransport unidirectional stream header (`0x54` + `session_id` VarInt) into `out`.
+    #[inline(always)]
+    pub fn encode_webtransport_uni_header<S: ByteSink + ?Sized>(session_id: u64, out: &mut S) -> Result<usize, H3Error> {
+        encode_wt_stream_hdr(UNI_STREAM_WEBTRANSPORT, session_id, out)
+    }
+    /// Encodes a WebTransport bidirectional stream signal header (`0x41` + `session_id` VarInt) into `out`.
+    #[inline(always)]
+    pub fn encode_webtransport_bidi_header<S: ByteSink + ?Sized>(session_id: u64, out: &mut S) -> Result<usize, H3Error> {
+        encode_wt_stream_hdr(BIDI_STREAM_WEBTRANSPORT, session_id, out)
+    }
+    /// Encodes a WebTransport `CLOSE_WEBTRANSPORT_SESSION` (`0x2843`) capsule into `out`.
+    #[inline]
+    pub fn encode_close_webtransport_session<S: ByteSink + ?Sized>(error_code: u32, message: &[u8], out: &mut S) -> Result<usize, H3Error> {
+        encode_capsule(&Capsule::CloseWebTransportSession { error_code, message }, out)
+    }
+    /// Encodes a WebTransport `DRAIN_WEBTRANSPORT_SESSION` (`0x78ae`) capsule into `out`.
+    #[inline]
+    pub fn encode_drain_webtransport_session<S: ByteSink + ?Sized>(out: &mut S) -> Result<usize, H3Error> {
+        encode_capsule(&Capsule::DrainWebTransportSession, out)
+    }
+    /// Decodes a `CLOSE_WEBTRANSPORT_SESSION` capsule value (`u32` error code + UTF-8 message).
+    #[inline]
+    pub fn decode_close_webtransport_session(payload: &[u8]) -> Result<(u32, &[u8]), H3Error> {
+        let (code, msg) = payload.split_first_chunk::<4>().ok_or(H3Error::FrameError)?;
+        bail_if!(msg.len() > MAX_WEBTRANSPORT_CLOSE_MSG_LEN || (!msg.is_ascii() && core::str::from_utf8(msg).is_err()), H3Error::FrameError);
+        Ok((u32::from_be_bytes(*code), msg))
     }
     impl<'a> Capsule<'a> {
         #[doc = "Returns the wire VarInt capsule type identifier."]
@@ -1079,11 +1131,23 @@ pub mod frame {
                 Self::Unknown { value, .. } => value,
             }
         }
-        frame_fns! { #[doc = "Returns `true` if this capsule has an unrecognized type."] #[inline] pub const fn is_unknown(&self) -> bool = matches!(self, Self::Unknown { .. }); }
+        /// Returns `true` if this capsule has an unrecognized type.
+        #[inline]
+        pub const fn is_unknown(&self) -> bool {
+            matches!(self, Self::Unknown { .. })
+        }
     }
-    frame_fns! {
-        #[inline] fn decode_capsule_varint(value: &[u8]) -> Result<u64, H3Error> = decode_varint(value).ok().filter(|&(_, n)| n == value.len()).map(|(v, _)| v).ok_or(H3Error::CapsuleError);
-        #[inline] fn make_capsule(capsule_type: u64, value: &[u8]) -> Capsule<'_> = if capsule_type == CAPSULE_TYPE_DATAGRAM { Capsule::Datagram { payload: value } } else { Capsule::Unknown { capsule_type, value } };
+    #[inline]
+    fn decode_capsule_varint(value: &[u8]) -> Result<u64, H3Error> {
+        decode_varint(value).ok().filter(|&(_, n)| n == value.len()).map(|(v, _)| v).ok_or(H3Error::CapsuleError)
+    }
+    #[inline]
+    fn make_capsule(capsule_type: u64, value: &[u8]) -> Capsule<'_> {
+        if capsule_type == CAPSULE_TYPE_DATAGRAM {
+            Capsule::Datagram { payload: value }
+        } else {
+            Capsule::Unknown { capsule_type, value }
+        }
     }
     #[inline]
     fn make_wt_capsule(capsule_type: u64, value: &[u8]) -> Result<Capsule<'_>, H3Error> {
@@ -1095,8 +1159,11 @@ pub mod frame {
                 Ok(Capsule::DrainWebTransportSession)
             }
             CAPSULE_TYPE_WT_MAX_DATA => Ok(Capsule::WtMaxData { max_data: decode_capsule_varint(value)? }),
-            CAPSULE_TYPE_WT_MAX_STREAMS_BIDI => Ok(Capsule::WtMaxStreamsBidi { max_streams: decode_capsule_varint(value)? }),
-            CAPSULE_TYPE_WT_MAX_STREAMS_UNI => Ok(Capsule::WtMaxStreamsUni { max_streams: decode_capsule_varint(value)? }),
+            CAPSULE_TYPE_WT_MAX_STREAMS_BIDI | CAPSULE_TYPE_WT_MAX_STREAMS_UNI => {
+                let max_streams = decode_capsule_varint(value)?;
+                bail_if!(max_streams > crate::MAX_WT_STREAMS, H3Error::CapsuleError);
+                Ok(if capsule_type == CAPSULE_TYPE_WT_MAX_STREAMS_BIDI { Capsule::WtMaxStreamsBidi { max_streams } } else { Capsule::WtMaxStreamsUni { max_streams } })
+            }
             CAPSULE_TYPE_WT_DATA_BLOCKED => Ok(Capsule::WtDataBlocked { limit: decode_capsule_varint(value)? }),
             CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI | CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI => {
                 let limit = decode_capsule_varint(value)?;
@@ -1117,21 +1184,22 @@ pub mod frame {
             _ => H3Error::FrameError,
         }
     }
-    frame_fns! {
-        #[doc = "Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`, leaving non-`DATAGRAM` protocol extensions as [`Capsule::Unknown`]."] #[inline]
-        pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> = {
-            let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?;
-            Ok((make_capsule(ty, value), total))
-        };
-        #[doc = "Decodes a single HTTP Capsule on a WebTransport session stream, parsing WebTransport session and flow-control capsules and rejecting HTTP/2-only WebTransport capsule IDs."] #[inline]
-        pub fn decode_webtransport_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> = {
-            let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?;
-            Ok((make_wt_capsule(ty, value)?, total))
-        };
+    /// Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`, leaving non-`DATAGRAM` protocol extensions as [`Capsule::Unknown`].
+    #[inline]
+    pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> {
+        let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?;
+        Ok((make_capsule(ty, value), total))
     }
-    frame_fns! { @sink
-        #[doc = "Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations."] #[inline(always)]
-        pub fn encode_capsule(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> = encode_capsule_dyn(capsule, &mut as_dyn_sink(out));
+    /// Decodes a single HTTP Capsule on a WebTransport session stream, parsing WebTransport session and flow-control capsules and rejecting HTTP/2-only WebTransport capsule IDs.
+    #[inline]
+    pub fn decode_webtransport_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> {
+        let (ty, value, total) = marbhttp_header_secure::capsule::decode_raw_capsule(buf, max_capsule_len).map_err(map_capsule_err)?;
+        Ok((make_wt_capsule(ty, value)?, total))
+    }
+    /// Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations.
+    #[inline(always)]
+    pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> {
+        encode_capsule_dyn(capsule, &mut as_dyn_sink(out))
     }
     #[inline]
     pub(crate) fn capsule_wire_parts<'a>(capsule: &Capsule<'a>, varint_buf: &mut [u8; 8]) -> Result<(u64, usize, &'a [u8]), H3Error> {
@@ -1173,12 +1241,11 @@ pub mod frame {
         }
         Ok((sink.as_slice().len(), cap_wire_len, payload))
     }
-    frame_fns! {
-        #[inline(never)] fn encode_capsule_dyn(capsule: &Capsule<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> = {
-            let mut varint_buf = [0u8; 8];
-            let (ty, prefix_len, payload) = capsule_wire_parts(capsule, &mut varint_buf)?;
-            marbhttp_header_secure::capsule::encode_raw_capsule_parts(ty, &varint_buf[..prefix_len], payload, out).map_err(map_capsule_err)
-        };
+    #[inline(never)]
+    fn encode_capsule_dyn(capsule: &Capsule<'_>, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+        let mut varint_buf = [0u8; 8];
+        let (ty, prefix_len, payload) = capsule_wire_parts(capsule, &mut varint_buf)?;
+        marbhttp_header_secure::capsule::encode_raw_capsule_parts(ty, &varint_buf[..prefix_len], payload, out).map_err(map_capsule_err)
     }
     marbhttp_header_secure::define_capsule_reader!(
         "Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental `H3Event::Data` slices.",
@@ -1302,9 +1369,9 @@ pub use qpack::*;
 pub use quic::*;
 #[cfg(feature = "quinn")]
 pub use quinn_async::{
-    QuinnH3BidiStream, QuinnH3Capsule, QuinnH3Connection, QuinnH3Error, QuinnH3Headers, QuinnH3MasqueTunnel, QuinnH3RecvStream, QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame,
-    QuinnH3UniStream, QuinnH3WebTransportBidiRecvStream, QuinnH3WebTransportBidiSendStream, QuinnH3WebTransportBidiStream, QuinnH3WebTransportSession, QuinnH3WebTransportUniSendStream, QuinnH3WebTransportUniStream,
-    WebTransportSession, ZeroRttSettingsCache,
+    QuinnH3BidiStream, QuinnH3Capsule, QuinnH3Connection, QuinnH3ControlEvent, QuinnH3Error, QuinnH3Headers, QuinnH3MasqueTunnel, QuinnH3MasqueTunnelRecv, QuinnH3MasqueTunnelSend, QuinnH3RecvStream,
+    QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame, QuinnH3UniStream, QuinnH3WebTransportBidiRecvStream, QuinnH3WebTransportBidiSendStream, QuinnH3WebTransportBidiStream,
+    QuinnH3WebTransportSession, QuinnH3WebTransportUniSendStream, QuinnH3WebTransportUniStream, WebTransportSession, ZeroRttSettingsCache,
 };
 #[cfg(feature = "tokio-quiche")]
 pub use transport::TokioQuicheTransport;

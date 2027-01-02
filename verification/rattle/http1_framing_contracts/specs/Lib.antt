@@ -317,3 +317,141 @@ h1_f9_h1enc_bytes_spec used cap = leb used cap
 
 abbrev pub h1_f9_h1enc_hdrs_spec : ℕ → ℕ → Bool
 h1_f9_h1enc_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub w12_h1_reqline_enc_spec : ℕ → ℕ → Bool
+w12_h1_reqline_enc_spec written cap = leb 12 written && leb written cap
+
+abbrev pub w12_h1_stline_enc_spec : ℕ → ℕ → Bool
+w12_h1_stline_enc_spec written cap = leb 15 written && leb written cap
+
+abbrev pub w12_h1_hdr_enc_spec : ℕ → ℕ → Bool
+w12_h1_hdr_enc_spec written cap = leb 4 written && leb written cap
+
+abbrev pub w12_h1_prio_enc_spec : ℕ → ℕ → Bool
+w12_h1_prio_enc_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w12_h1_fwd_scan_spec : ℕ → ℕ → Bool
+w12_h1_fwd_scan_spec hops max_h = leb hops max_h
+
+abbrev pub w12_h1_etag_spec : ℕ → Bool
+w12_h1_etag_spec matched = leb matched 1
+
+abbrev pub w12_h1_st_enc_spec : ℕ → ℕ → Bool
+w12_h1_st_enc_spec written cap = leb written cap
+
+abbrev pub w12_h1_tp_dec_spec : ℕ → Bool
+w12_h1_tp_dec_spec ver = eqb ver 0
+
+abbrev pub w12_h1_bag_scan_spec : ℕ → ℕ → Bool
+w12_h1_bag_scan_spec cnt max_m = leb cnt max_m
+
+abbrev pub w12_h1_ws_hdr_enc_spec : ℕ → ℕ → Bool
+w12_h1_ws_hdr_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_h1_ws_mask_spec : ℕ → ℕ → Bool
+w12_h1_ws_mask_spec processed n = eqb processed n
+
+abbrev pub w12_h1_ws_hdr_dec_spec : ℕ → ℕ → Bool
+w12_h1_ws_hdr_dec_spec hdr_len n = leb 2 hdr_len && leb hdr_len n
+
+abbrev pub w12_h1_keepalive_timeout_max_parse_exec_spec : ℕ → ℕ → Bool
+w12_h1_keepalive_timeout_max_parse_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_expect_100_continue_classify_exec_spec : ℕ → ℕ → Bool
+w12_h1_expect_100_continue_classify_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_upgrade_protocol_token_scan_exec_spec : ℕ → ℕ → Bool
+w12_h1_upgrade_protocol_token_scan_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_request_line_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_h1_request_line_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_response_status_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_h1_response_status_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_allow_methods_bitmask_scan_exec_spec : ℕ → ℕ → Bool
+w12_h1_allow_methods_bitmask_scan_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_via_pseudonym_chain_depth_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_h1_via_pseudonym_chain_depth_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_content_disposition_filename_extract_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12_h1_content_disposition_filename_extract_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_retry_after_delta_parse_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_h1_retry_after_delta_parse_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_accept_charset_utf8_pref_exec_spec : ℕ → ℕ → Bool
+w12_h1_accept_charset_utf8_pref_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_alt_svc_entry_parse_exec_spec : ℕ → ℕ → Bool
+w12_h1_alt_svc_entry_parse_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_h1_te_trailers_header_validate_exec_spec : ℕ → ℕ → Bool
+w12_h1_te_trailers_header_validate_exec_spec a0 out = leb out 18446744073709551615
+
+abbrev pub w12g_h1_date_rfc7231_imf_fixdate_validate_exec_spec : ℕ → ℕ → Bool
+w12g_h1_date_rfc7231_imf_fixdate_validate_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_server_timing_metrics_scan_exec_spec : ℕ → ℕ → Bool
+w12g_h1_server_timing_metrics_scan_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_traceparent_w3c_validate_exec_spec : ℕ → ℕ → Bool
+w12g_h1_traceparent_w3c_validate_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_forwarded_rfc7239_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12g_h1_forwarded_rfc7239_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_if_none_match_list_scan_exec_spec : ℕ → ℕ → ℕ → Bool
+w12g_h1_if_none_match_list_scan_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_websocket_key_24b64_validate_exec_spec : ℕ → ℕ → Bool
+w12g_h1_websocket_key_24b64_validate_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_baggage_list_member_cap_exec_spec : ℕ → ℕ → ℕ → Bool
+w12g_h1_baggage_list_member_cap_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_prefer_header_directives_scan_exec_spec : ℕ → ℕ → Bool
+w12g_h1_prefer_header_directives_scan_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_content_encoding_stack_depth_exec_spec : ℕ → ℕ → ℕ → Bool
+w12g_h1_content_encoding_stack_depth_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_max_forwards_decrement_encode_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12g_h1_max_forwards_decrement_encode_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_upgrade_insecure_requests_check_exec_spec : ℕ → ℕ → ℕ → Bool
+w12g_h1_upgrade_insecure_requests_check_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_accept_ranges_unit_classify_exec_spec : ℕ → ℕ → Bool
+w12g_h1_accept_ranges_unit_classify_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_location_redirect_relative_classify_exec_spec : ℕ → ℕ → Bool
+w12g_h1_location_redirect_relative_classify_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12g_h1_link_preload_rel_extract_exec_spec : ℕ → ℕ → Bool
+w12g_h1_link_preload_rel_extract_exec_spec a0 out = leb out 18446744073709551615

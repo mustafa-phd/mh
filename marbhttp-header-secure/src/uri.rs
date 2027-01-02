@@ -469,16 +469,20 @@ fn parse_bracketed_ipv6_long(v: &[u8], start: usize) -> Option<usize> {
     None
 }
 #[inline(always)]
+fn bad_hex_col(c: &[u8; 16]) -> [u8; 16] {
+    crate::map_bytes(c, |b| b.wrapping_sub(b'0').saturating_sub(9).min((b | 0x20).wrapping_sub(b'a').saturating_sub(5)).min(b ^ b':'))
+}
+#[inline(always)]
 fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> {
     let s_off = start + 1;
     if v.len() - s_off >= 16 {
-        let (w0, w1) = (read_le_u64(v, s_off), read_le_u64(v, s_off + 8));
-        let (b0, b1) = (swar_bad_hex_col8(w0), swar_bad_hex_col8(w1));
-        if (b0 | b1) != 0 {
-            let n = if b0 != 0 { (b0.trailing_zeros() >> 3) as usize } else { 8 + (b1.trailing_zeros() >> 3) as usize };
+        let c = chunk16(v, s_off);
+        let bm = nonzero_mask_16(bad_hex_col(c));
+        if bm != 0 {
+            let n = bm.trailing_zeros() as usize;
             return match v[s_off + n] {
                 b']' if n >= 2 => {
-                    let col = (movemask8(_swar::word_has_mask(w0, b':')) | (movemask8(_swar::word_has_mask(w1, b':')) << 8)) & ((1u32 << n) - 1);
+                    let col = u32::from(byte_mask_16(c, b':')) & ((1u32 << n) - 1);
                     ipv6_struct_valid(u64::from(col), n).then_some(s_off + n)
                 }
                 b'.' => parse_bracketed_ipv6_slow(v, start),
@@ -980,15 +984,12 @@ fn _scan_regname_prefix_swar(ps: &[u8], a_start: usize) -> Option<usize> {
 }
 #[inline(always)]
 pub(crate) fn fast_http_scheme_len(ps: &[u8]) -> Option<usize> {
-    if ps.len() >= 8 {
-        let w = read_le_u64(ps, 0);
-        if (w | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"https://") {
-            Some(5)
-        } else if ((w & 0x00FF_FFFF_FFFF_FFFF) | 0x0000_0000_2020_2020) == u64::from_le_bytes(*b"http://\0") {
-            Some(4)
-        } else {
-            None
-        }
+    crate::ret_if!(ps.len() < 8, None);
+    let w = read_le_u64(ps, 0);
+    if (w | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"https://") {
+        Some(5)
+    } else if ((w & 0x00FF_FFFF_FFFF_FFFF) | 0x0000_0000_2020_2020) == u64::from_le_bytes(*b"http://\0") {
+        Some(4)
     } else {
         None
     }
@@ -1063,13 +1064,9 @@ fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedT
     }
     parse_target_other(ps, base_off, br)
 }
-/// Fast-path target parser shared with `marbhttp-header` for short/medium URLs.
-#[doc(hidden)]
-#[inline(always)]
-pub fn _parse_target_fast_direct(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> {
-    parse_target_fast_entry(ps, Span { off: base_off, len: ps.len() as u32 }, ps, br)
-}
 crate::pub_getters! {
+    #[inline(always)] #[doc(hidden)] fn _parse_target_fast_direct(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> =>
+        parse_target_fast_entry(ps, Span { off: base_off, len: ps.len() as u32 }, ps, br), "Fast-path target parser shared with `marbhttp-header` for short/medium URLs.";
     #[inline(always)] #[doc(hidden)] "Fast-path path-and-query scanner shared with `marbhttp-header`." => fn _scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> = scan_pq_fast(s, base_off);
     #[inline] fn parse_authority_bytes(bytes: &[u8]) -> Result<Authority, SecureError> => parse_authority(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedHost)? }),
         "Convenience wrapper around [`parse_authority`] for a standalone byte slice (`off = 0`).";
@@ -1091,16 +1088,19 @@ crate::pub_getters! {
         decoded_to_cow(path, normalize_path), "Normalizes an RFC 3986 URI path, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when rewritten.";
     "Percent-decodes `input` into `out` with a zero-copy fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`." =>
         fn percent_decode_norm['a](input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> = map_decoded(percent_decode(input, &mut SliceSink::new(out)), out);
-}
-#[doc = "Encodes a slice of `(key, value)` query pairs atomically into `out` without allocation, returning [`QueryBuildError`]."]
-#[inline]
-pub fn encode_query_pairs_checked<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, QueryBuildError> {
-    Ok(encode_query_pairs(pairs, out)?)
-}
-#[doc = "Alias for [`resolve_reference`] writing the resolved URI into `out`."]
-#[inline]
-pub fn resolve_reference_into<S: ByteSink + ?Sized>(base: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> {
-    resolve_reference(base, reference, out)
+    #[inline] fn encode_query_pairs_checked[S: ByteSink + ?Sized](pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, QueryBuildError> =>
+        Ok(encode_query_pairs(pairs, out)?), "Encodes a slice of `(key, value)` query pairs atomically into `out` without allocation, returning [`QueryBuildError`].";
+    #[inline] fn resolve_reference_into[S: ByteSink + ?Sized](base: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> =>
+        resolve_reference(base, reference, out), "Alias for [`resolve_reference`] writing the resolved URI into `out`.";
+    #[inline] fn resolve_parsed_reference[S: ByteSink + ?Sized](base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> =>
+        resolve_parsed_reference_dyn(base, base_buf, reference, &mut crate::sink::DynSinkRef(out)),
+        "Resolves an RFC 3986 §5.2 URI reference against a pre-parsed absolute [`ParsedTarget`] in a single transactional pass.";
+    #[inline] fn encode_query_pairs[S: ByteSink + ?Sized](pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> =>
+        encode_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out)),
+        "Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.";
+    #[cfg(feature = "alloc")] #[inline] fn percent_encode_cow(input: &[u8], set: EncodeSet) -> Cow<'_, [u8]> =>
+        decoded_to_cow(input, |i, o| percent_encode(i, set, o)).unwrap_or(Cow::Borrowed(input)),
+        "Percent-encodes `input`, returning [`Cow::Borrowed`] zero-copy when all bytes are safe or [`Cow::Owned`] when encoded.";
 }
 /// Fast-path absolute HTTP(S) target parser shared with `marbhttp-header` for short/medium URLs.
 #[doc(hidden)]
@@ -1286,13 +1286,13 @@ doc_enum! {
         BufferTooSmall => "The destination [`ByteSink`] or output slice lacked sufficient capacity.";
     }
 }
-/// Zero-copy result of [`percent_decode`] and [`normalize_path`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Decoded<'a> {
-    #[doc = "Fast path: input required no decoding or normalization; the destination sink was untouched."]
-    Borrowed(&'a [u8]),
-    #[doc = "Slow path: the decoded or normalized bytes (`usize` bytes) were appended to the destination sink."]
-    Written(usize),
+doc_enum! {
+    /// Zero-copy result of [`percent_decode`] and [`normalize_path`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Decoded<'a> {
+        "Fast path: input required no decoding or normalization; the destination sink was untouched." => Borrowed(&'a [u8]);
+        "Slow path: the decoded or normalized bytes (`usize` bytes) were appended to the destination sink." => Written(usize);
+    }
 }
 impl Authority {
     crate::pub_getters!( #[inline] host_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] => self.host.as_slice(buf), "Returns the host byte slice from `buf` (includes brackets for IPv6 literals).";
@@ -1388,16 +1388,12 @@ pub fn parse_authority(buf: &[u8], span: Span) -> Result<Authority, SecureError>
     let (host_len, port, kind) = parse_host_parts(span_bytes(buf, span)?).ok_or(SecureError::MalformedHost)?;
     Ok(Authority { host: Span { off: span.off, len: host_len as u32 }, port, kind })
 }
-#[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."]
-#[inline]
-pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
-    let ps = span_bytes(buf, span)?;
-    parse_target_fast_entry(buf, span, ps, allow_browser_target)
-}
-#[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."]
-#[inline]
-pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
-    parse_target_fast_entry(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }, bytes, false)
+crate::pub_getters! {
+    "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency." =>
+        fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> = parse_target_fast_entry(buf, span, span_bytes(buf, span)?, allow_browser_target);
+    "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)." =>
+        fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> =
+        parse_target_fast_entry(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }, bytes, false);
 }
 #[doc = "Validates and splits a path-and-query span in `buf` into [`PathAndQuery`]."]
 #[inline]
@@ -1694,12 +1690,6 @@ pub fn percent_encode<'a, S: ByteSink + ?Sized>(input: &'a [u8], set: EncodeSet,
         None => Ok(Decoded::Borrowed(input)),
         Some(i) => Ok(Decoded::Written(encode_percent_slow::<false, _>(input, set, i, SinkOverflow, &mut crate::sink::DynSinkRef(out))?)),
     }
-}
-#[doc = "Percent-encodes `input`, returning [`Cow::Borrowed`] zero-copy when all bytes are safe or [`Cow::Owned`] when encoded."]
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn percent_encode_cow(input: &[u8], set: EncodeSet) -> Cow<'_, [u8]> {
-    decoded_to_cow(input, |i, o| percent_encode(i, set, o)).unwrap_or(Cow::Borrowed(input))
 }
 #[doc = "Decodes a WHATWG `application/x-www-form-urlencoded` component (`+` -> space, `%XX` -> byte, rejecting NUL), returning [`Decoded::Borrowed`] zero-copy when clean."]
 #[inline]
@@ -2494,13 +2484,6 @@ fn resolve_parsed_reference_dyn(base: ParsedTarget, base_buf: &[u8], reference: 
         }
     })
 }
-/// Resolves an RFC 3986 §5.2 URI reference against a pre-parsed absolute [`ParsedTarget`] in a single transactional pass.
-///
-/// Strips any `#fragment` component per RFC 9112 request-target rules, preserves valid `%XX` escapes without double-decoding, and enforces `MAX_NORMALIZE_DEPTH` (`256`).
-#[inline]
-pub fn resolve_parsed_reference<S: ByteSink + ?Sized>(base: ParsedTarget, base_buf: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> {
-    resolve_parsed_reference_dyn(base, base_buf, reference, &mut crate::sink::DynSinkRef(out))
-}
 #[doc = "Resolves an RFC 3986 §5.2 URI `reference` against an absolute `base` URI into `out` in a single pass."]
 #[inline]
 pub fn resolve_reference<S: ByteSink + ?Sized>(base: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> {
@@ -2622,13 +2605,6 @@ fn encode_query_pairs_dyn(pairs: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> R
         Ok(())
     })
 }
-/// Transactionally encodes `(key, value)` pairs as an `&`-delimited RFC 3986 query string (`k1=v1&k2=v2`) into `out`.
-///
-/// Rejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) in any key or value with [`UriBuildError::InvalidControlByte`].
-#[inline]
-pub fn encode_query_pairs<S: ByteSink + ?Sized>(pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, UriBuildError> {
-    encode_query_pairs_dyn(pairs, &mut crate::sink::DynSinkRef(out))
-}
 /// Canonical zero-allocation streaming RFC 3986 query string encoder writing directly into any [`ByteSink`].
 ///
 /// Rejects CR, LF, NUL, and all ASCII control bytes (`< 0x20` or `0x7F`) atomically on every appended parameter. Prefer this type for streaming sink encoding; see `QueryStringBuilder` (requires `alloc`)
@@ -2641,33 +2617,17 @@ pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {
 }
 impl<'a, S: ByteSink + ?Sized> QueryEncoder<'a, S> {
     crate::pub_getters! {
-    "Creates a new [`QueryEncoder`] writing into `out`." => fn new(out: &'a mut S) -> Self = Self { out, count: 0, first_sep: 0, written: 0 };
-    #[inline(always)] const bytes_written(&self) -> usize => self.written, "Returns the total number of bytes written by this encoder so far.";
-    }
-    #[doc = "Transactionally appends a percent-encoded `key=value` parameter (preceded by `&` if not the first parameter)."]
-    #[inline]
-    pub fn pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, UriBuildError> {
-        self.push_entry(key, Some(value))
-    }
-    #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key` (preceded by `&` if not the first parameter)."]
-    #[inline]
-    pub fn flag(&mut self, key: &[u8]) -> Result<&mut Self, UriBuildError> {
-        self.push_entry(key, None)
-    }
-    #[doc(hidden)]
-    #[inline]
-    pub fn _with_leading_question_mark(out: &'a mut S) -> Self {
-        Self { out, count: 0, first_sep: b'?', written: 0 }
+        "Creates a new [`QueryEncoder`] writing into `out`." => fn new(out: &'a mut S) -> Self = Self { out, count: 0, first_sep: 0, written: 0 };
+        #[inline(always)] const bytes_written(&self) -> usize => self.written, "Returns the total number of bytes written by this encoder so far.";
+        "Transactionally appends a percent-encoded `key=value` parameter (preceded by `&` if not the first parameter)." =>
+            pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, UriBuildError> = self.push_entry(key, Some(value));
+        "Transactionally appends a percent-encoded value-less flag parameter `key` (preceded by `&` if not the first parameter)." =>
+            flag(&mut self, key: &[u8]) -> Result<&mut Self, UriBuildError> = self.push_entry(key, None);
+        #[doc(hidden)] "" => fn _with_leading_question_mark(out: &'a mut S) -> Self = Self { out, count: 0, first_sep: b'?', written: 0 };
     }
     #[inline]
     fn push_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, UriBuildError> {
-        let sep = if self.count > 0 {
-            Some(b'&')
-        } else if self.first_sep != 0 {
-            Some(self.first_sep)
-        } else {
-            None
-        };
+        let sep = if self.count > 0 { Some(b'&') } else { (self.first_sep != 0).then_some(self.first_sep) };
         let n = write_query_entry(sep, key, value, &mut crate::sink::DynSinkRef(self.out))?;
         self.count += 1;
         self.written += n;
@@ -2719,20 +2679,18 @@ pub struct QueryBuilder {
 #[cfg(feature = "alloc")]
 impl QueryBuilder {
     crate::pub_getters! {
-    "Creates an empty [`QueryBuilder`] without allocating." => const fn new() -> Self = Self { buf: String::new(), has_pair: false };
-    "Creates an empty [`QueryBuilder`] pre-allocated for at least `capacity` bytes." => fn with_capacity(capacity: usize) -> Self = Self { buf: String::with_capacity(capacity), has_pair: false };
-    #[inline(always)] into_string(self) -> String => self.buf, "Consumes this builder and returns the encoded `String` (without leading `?`).";
-    #[inline(always)] into_bytes(self) -> Vec<u8> => self.buf.into_bytes(), "Consumes this builder and returns the encoded `Vec<u8>` (without leading `?`).";
-    }
-    #[doc = "Transactionally appends a percent-encoded value-less flag parameter `key`."]
-    #[inline]
-    pub fn flag(&mut self, key: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> {
-        self.push_entry(key.as_ref(), None)
-    }
-    #[doc = "Transactionally appends a percent-encoded `key=value` parameter."]
-    #[inline]
-    pub fn pair(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> {
-        self.push_entry(key.as_ref(), Some(value.as_ref()))
+        "Creates an empty [`QueryBuilder`] without allocating." => const fn new() -> Self = Self { buf: String::new(), has_pair: false };
+        "Creates an empty [`QueryBuilder`] pre-allocated for at least `capacity` bytes." => fn with_capacity(capacity: usize) -> Self = Self { buf: String::with_capacity(capacity), has_pair: false };
+        #[inline(always)] into_string(self) -> String => self.buf, "Consumes this builder and returns the encoded `String` (without leading `?`).";
+        #[inline(always)] into_bytes(self) -> Vec<u8> => self.buf.into_bytes(), "Consumes this builder and returns the encoded `Vec<u8>` (without leading `?`).";
+        "Transactionally appends a percent-encoded value-less flag parameter `key`." => flag(&mut self, key: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> = self.push_entry(key.as_ref(), None);
+        "Transactionally appends a percent-encoded `key=value` parameter." =>
+            pair(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> = self.push_entry(key.as_ref(), Some(value.as_ref()));
+        "Clears all appended parameters while retaining allocated capacity." => clear(&mut self) -> () = { self.buf.clear(); self.has_pair = false; };
+        #[inline(always)] as_bytes(&self) -> &[u8] => self.buf.as_bytes(), "Returns the encoded query bytes (without leading `?`).";
+        #[inline(always)] as_str(&self) -> &str => self.buf.as_str(), "Returns the encoded query string (without leading `?`).";
+        #[inline(always)] len(&self) -> usize => self.buf.len(), "Returns the encoded byte length.";
+        #[inline(always)] is_empty(&self) -> bool => self.buf.is_empty(), "Returns `true` if no parameters have been appended.";
     }
     #[doc = "Fluent builder variant of [`Self::pair`]."]
     #[inline]
@@ -2745,12 +2703,6 @@ impl QueryBuilder {
     pub fn append_flag(mut self, key: impl AsRef<[u8]>) -> Result<Self, UriBuildError> {
         self.flag(key)?;
         Ok(self)
-    }
-    #[doc = "Clears all appended parameters while retaining allocated capacity."]
-    #[inline]
-    pub fn clear(&mut self) {
-        self.buf.clear();
-        self.has_pair = false;
     }
     #[doc = "Writes the encoded query bytes into `out`."]
     #[inline]
@@ -2765,12 +2717,6 @@ impl QueryBuilder {
         self.has_pair = true;
         Ok(self)
     }
-    crate::pub_getters!(
-        #[inline(always)] as_bytes(&self) -> &[u8] => self.buf.as_bytes(), "Returns the encoded query bytes (without leading `?`).";
-        #[inline(always)] as_str(&self) -> &str => self.buf.as_str(), "Returns the encoded query string (without leading `?`).";
-        #[inline(always)] len(&self) -> usize => self.buf.len(), "Returns the encoded byte length.";
-        #[inline(always)] is_empty(&self) -> bool => self.buf.is_empty(), "Returns `true` if no parameters have been appended.";
-    );
 }
 #[cfg(feature = "alloc")]
 impl core::fmt::Display for QueryBuilder {
@@ -2802,13 +2748,13 @@ impl From<UriNormalizeError> for PathNormError {
         }
     }
 }
-#[doc = "Result of zero-copy URI path normalization or percent-decoding."]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum NormalizedPath<'a> {
-    #[doc = "Input was already clean/normalized and is borrowed zero-copy."]
-    Borrowed(&'a [u8]),
-    #[doc = "Input was decoded and/or normalized into the caller-supplied output buffer."]
-    Normalized(&'a [u8]),
+doc_enum! {
+    /// Result of zero-copy URI path normalization or percent-decoding.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum NormalizedPath<'a> {
+        "Input was already clean/normalized and is borrowed zero-copy." => Borrowed(&'a [u8]);
+        "Input was decoded and/or normalized into the caller-supplied output buffer." => Normalized(&'a [u8]);
+    }
 }
 impl<'a> NormalizedPath<'a> {
     crate::pub_getters!(
@@ -2859,27 +2805,13 @@ impl<'a, S: ByteSink + ?Sized> SinkQueryBuilder<'a, S> {
         #[inline(always)] fn with_leading_question_mark(out: &'a mut S) -> Self =>
             Self(QueryEncoder::_with_leading_question_mark(out)), "Creates a new [`SinkQueryBuilder`] that prefixes the first emitted entry with `?`.";
         #[inline(always)] finish(self) -> usize => self.0.bytes_written(), "Finishes building and returns the total number of bytes written to the sink.";
-    }
-    /// Appends a percent-encoded `key=value` pair, rejecting CR/LF/NUL/CTL bytes.
-    ///
-    /// On error, `out` is rolled back atomically to its length prior to this call.
-    #[inline(always)]
-    pub fn append_pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, QueryBuildError> {
-        self.0.pair(key, value)?;
-        Ok(self)
-    }
-    /// Appends a percent-encoded bare `key` flag (without `=value`), rejecting CR/LF/NUL/CTL bytes.
-    ///
-    /// On error, `out` is rolled back atomically to its length prior to this call.
-    #[inline(always)]
-    pub fn append_flag(&mut self, key: &[u8]) -> Result<&mut Self, QueryBuildError> {
-        self.0.flag(key)?;
-        Ok(self)
-    }
-    crate::pub_getters!(
+        #[inline(always)] append_pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, QueryBuildError> =>
+            { self.0.pair(key, value)?; Ok(self) }, "Appends a percent-encoded `key=value` pair, rejecting CR/LF/NUL/CTL bytes.";
+        #[inline(always)] append_flag(&mut self, key: &[u8]) -> Result<&mut Self, QueryBuildError> =>
+            { self.0.flag(key)?; Ok(self) }, "Appends a percent-encoded bare `key` flag (without `=value`), rejecting CR/LF/NUL/CTL bytes.";
         #[inline(always)] len(&self) -> usize => self.0.bytes_written(), "Returns the number of bytes written by this builder so far.";
         #[inline(always)] const is_empty(&self) -> bool => self.0.count == 0, "Returns `true` if no query entries have been appended yet.";
-    );
+    }
 }
 /// Encodes a slice of `(key, value)` query pairs into `dst` and returns the ASCII `&str`.
 #[inline]

@@ -284,3 +284,105 @@ w92_f9_h3cap_bytes_spec used cap = leb used cap
 
 abbrev pub w92_f9_h3cap_items_spec : ℕ → ℕ → Bool
 w92_f9_h3cap_items_spec cnt cap = leb cnt cap
+
+abbrev pub w12_w92_wt_capsule_wire_decode_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_w92_wt_capsule_wire_decode_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_wt_capsule_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_w92_wt_capsule_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_wt_available_protocols_negotiate_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_w92_wt_available_protocols_negotiate_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_outbound_priority_merge_field_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_w92_outbound_priority_merge_field_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_outbound_header_block_frame_split_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_w92_outbound_header_block_frame_split_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_sched_prio_buckets16_select_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_w92_sched_prio_buckets16_select_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_sched_rotate_and_unlink_chain_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_w92_sched_rotate_and_unlink_chain_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_h2_outbound_headers_wire_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_w92_h2_outbound_headers_wire_encode_into_slice_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_wt_close_message_utf8_bound_exec_spec : ℕ → ℕ → Bool
+w12_w92_wt_close_message_utf8_bound_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_wt_varint_stream_limit_decode_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_w92_wt_varint_stream_limit_decode_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_sched_smallbuf_inline_spill_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_w92_sched_smallbuf_inline_spill_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_w92_h2_h3_ext_connect_parity_audit_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_w92_h2_h3_ext_connect_parity_audit_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+abbrev pub w12f_w92_wt_available_protocols_encode_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12f_w92_wt_available_protocols_encode_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_wt_single_varint_exact_decode_exec_spec : ℕ → ℕ → Bool
+w12f_w92_wt_single_varint_exact_decode_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_wt_capsule_type_classify_batch_exec_spec : ℕ → ℕ → Bool
+w12f_w92_wt_capsule_type_classify_batch_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_sched_next_seed32_prng_spread_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_w92_sched_next_seed32_prng_spread_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_outbound_priority_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12f_w92_outbound_priority_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_h2_h3_goaway_drain_stream_cutoff_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_w92_h2_h3_goaway_drain_stream_cutoff_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_sched_urgent_starvation_fairness_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12f_w92_sched_urgent_starvation_fairness_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_wt_datagram_quarter_stream_id_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_w92_wt_datagram_quarter_stream_id_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_h2_outbound_validator_pseudo_first_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_w92_h2_outbound_validator_pseudo_first_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_wt_protocol_decode_quoted_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12f_w92_wt_protocol_decode_quoted_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_h2_h3_dynamic_table_evict_parity_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_w92_h2_h3_dynamic_table_evict_parity_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_sched_for_each_active_drain_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_w92_sched_for_each_active_drain_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_wt_varint_encode_minimal_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12f_w92_wt_varint_encode_minimal_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_w92_h2_h3_read_buf_credit_reclaim_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_w92_h2_h3_read_buf_credit_reclaim_exec_spec a0 a1 out = leb out 18446744073709551615

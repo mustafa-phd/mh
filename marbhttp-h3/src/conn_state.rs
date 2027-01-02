@@ -907,7 +907,7 @@ impl StreamRegistry {
         ret_if!((self.slow_flags & (SLOW_METHODS | SLOW_PRIOS)) == 0);
         let Some(s) = self.slow.as_deref_mut() else { return };
         if (self.slow_flags & SLOW_METHODS) != 0 {
-            if remove_method || s.request_methods.get_or(id, RequestMethod::Other) == RequestMethod::Connect {
+            if remove_method {
                 s.request_methods.remove(id);
                 if s.request_methods.is_empty() {
                     self.slow_flags &= !SLOW_METHODS;

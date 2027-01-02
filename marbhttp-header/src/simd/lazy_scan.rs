@@ -472,10 +472,14 @@ pub(crate) fn parse_lazy_heads_batch_simd(buf: &[u8], out: &mut [crate::lazy::La
         parse_lazy_heads_batch_avx2(buf, out, offsets),
         parse_lazy_heads_batch_sse42(buf, out, offsets),
         parse_lazy_heads_batch_neon(buf, out, offsets),
-        parse_batch_scalar(buf, out, offsets, |sl, slot| crate::lazy::parse_head(sl).map(|(h, n)| {
-            *slot = h;
-            n
-        }))
+        parse_batch_scalar_idx(buf, out.len(), offsets, |sl, idx| match crate::lazy::parse_head(sl) {
+            Ok((h, n)) => {
+                out[idx] = h;
+                Ok(Some(n))
+            }
+            Err(Error::Incomplete) => Ok(None),
+            Err(e) => Err(e),
+        })
     )
 }
 /// # Safety

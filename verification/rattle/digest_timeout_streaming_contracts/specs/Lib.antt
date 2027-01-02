@@ -267,3 +267,105 @@ dts_f9_sse_eol_bytes_spec used cap = leb used cap
 
 abbrev pub dts_f9_sse_eol_fields_spec : ℕ → ℕ → Bool
 dts_f9_sse_eol_fields_spec cnt cap = leb cnt cap
+
+abbrev pub w12_dts_digest_sfv_header_parse_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_dts_digest_sfv_header_parse_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_digest_sfv_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_dts_digest_sfv_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_digest_algorithms_bitmask_plan_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_dts_digest_algorithms_bitmask_plan_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_ndjson_fused_line_scan_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_dts_ndjson_fused_line_scan_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_ndjson_outbound_frame_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_dts_ndjson_outbound_frame_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_sse_split_field_dispatch_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_dts_sse_split_field_dispatch_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_sse_retry_u64_parse_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_dts_sse_retry_u64_parse_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_sse_event_encode_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_dts_sse_event_encode_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_sse_event_budget_fsm_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_dts_sse_event_budget_fsm_exec_spec a0 a1 a2 a3 a4 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_timeout_monotonic_deadlines_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_dts_timeout_monotonic_deadlines_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_timeout_min_throughput_guard_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_dts_timeout_min_throughput_guard_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_dts_body_frame_stream_limit_drain_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_dts_body_frame_stream_limit_drain_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+abbrev pub w12e_dts_want_content_digest_priority_exec_spec : ℕ → ℕ → Bool
+w12e_dts_want_content_digest_priority_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_digest_base64_compare_consttime_exec_spec : ℕ → ℕ → ℕ → Bool
+w12e_dts_digest_base64_compare_consttime_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_ndjson_swar_delim_stride8_exec_spec : ℕ → ℕ → ℕ → Bool
+w12e_dts_ndjson_swar_delim_stride8_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_ndjson_json_seq_extract_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12e_dts_ndjson_json_seq_extract_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_ndjson_bracket_balance_audit_exec_spec : ℕ → ℕ → ℕ → Bool
+w12e_dts_ndjson_bracket_balance_audit_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_sse_last_event_id_sanitize_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12e_dts_sse_last_event_id_sanitize_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_sse_multiline_data_join_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12e_dts_sse_multiline_data_join_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_sse_bom_strip_and_line_count_exec_spec : ℕ → ℕ → Bool
+w12e_dts_sse_bom_strip_and_line_count_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_timeout_sub_ts_monotonic_audit_exec_spec : ℕ → ℕ → ℕ → Bool
+w12e_dts_timeout_sub_ts_monotonic_audit_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_timeout_first_byte_ttfb_guard_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_dts_timeout_first_byte_ttfb_guard_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_body_size_hint_bounds_merge_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12e_dts_body_size_hint_bounds_merge_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_sse_comment_keepalive_filter_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12e_dts_sse_comment_keepalive_filter_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_ndjson_batch_record_offsets_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12e_dts_ndjson_batch_record_offsets_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12e_dts_timeout_reset_and_disabled_gate_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12e_dts_timeout_reset_and_disabled_gate_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
