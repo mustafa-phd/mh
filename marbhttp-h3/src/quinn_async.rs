@@ -694,8 +694,8 @@ impl WtSessionDemux {
     }
 }
 struct ZeroRttCacheInner {
-    map: HashMap<String, (PeerSettings, u64, Instant)>,
-    queue: VecDeque<(String, u64)>,
+    map: HashMap<Arc<str>, (PeerSettings, u64, Instant)>,
+    queue: VecDeque<(Arc<str>, u64)>,
     cap: usize,
     counter: u64,
     ttl: Option<Duration>,
@@ -743,7 +743,7 @@ impl ZeroRttSettingsCache {
         "Updates or clears the entry TTL expiration duration." => set_ttl(s, ttl: Option<Duration>) -> () = { lock_mutex(&s.inner).ttl = ttl; };
         "Returns the configured entry TTL expiration duration, if any." => ttl(s) -> Option<Duration> = lock_mutex(&s.inner).ttl;
         "Returns a snapshot of all currently non-expired `(origin, PeerSettings)` entries for persistence across restarts."
-            => snapshot(s) -> Vec<(String, PeerSettings)> = { let g = lock_mutex(&s.inner); g.map.iter().filter(|(_, v)| g.ttl.is_none_or(|t| v.2.elapsed() < t)).map(|(k, v)| (k.clone(), v.0)).collect() };
+            => snapshot(s) -> Vec<(String, PeerSettings)> = { let g = lock_mutex(&s.inner); g.map.iter().filter(|(_, v)| g.ttl.is_none_or(|t| v.2.elapsed() < t)).map(|(k, v)| (String::from(k.as_ref()), v.0)).collect() };
         "Returns the number of cached origins." => len(s) -> usize = lock_mutex(&s.inner).map.len();
         "Returns `true` if no origins are cached." => is_empty(s) -> bool = s.len() == 0;
         "Clears all cached origins." => clear(s) -> () = { let mut g = lock_mutex(&s.inner); g.map.clear(); g.queue.clear(); };
@@ -759,12 +759,17 @@ impl ZeroRttSettingsCache {
             };
         "Evicts all TTL-expired entries and returns the number of removed origins."
             => prune_expired(s) -> usize = {
-                let (dead, hook) = {
+                let (removed, dead, hook) = {
                     let mut g = lock_mutex(&s.inner); let Some(ttl) = g.ttl else { return 0 };
-                    let dead: Vec<String> = g.map.iter().filter(|(_, v)| v.2.elapsed() >= ttl).map(|(k, _)| k.clone()).collect();
-                    dead.iter().for_each(|k| { let _ = g.map.remove(k); }); (dead, g.hook.clone())
+                    let hook = g.hook.clone();
+                    if hook.is_some() {
+                        let dead: Vec<Arc<str>> = g.map.extract_if(|_, v| v.2.elapsed() >= ttl).map(|(k, _)| k).collect();
+                        (dead.len(), dead, hook)
+                    } else {
+                        let before = g.map.len(); g.map.retain(|_, v| v.2.elapsed() < ttl); (before - g.map.len(), Vec::new(), None)
+                    }
                 };
-                if let Some(h) = hook { dead.iter().for_each(|k| h(k, None)); } dead.len()
+                if let Some(h) = hook { dead.iter().for_each(|k| h(k, None)); } removed
             };
         "Removes and returns remembered [`PeerSettings`] for `origin`, if present."
             => remove(s, origin: &str) -> Option<PeerSettings> = {
@@ -777,14 +782,15 @@ impl ZeroRttSettingsCache {
         insert_inner(s, key: String, settings: PeerSettings, notify_hook: bool) = {
             let (hook, evicted) = {
                 let (mut g, now, mut evicted) = (lock_mutex(&s.inner), Instant::now(), Vec::new()); let cap = g.cap;
-                if let Some(slot) = g.map.get_mut(&key) { (slot.0, slot.2) = (settings, now); } else {
+                if let Some(slot) = g.map.get_mut(key.as_str()) { (slot.0, slot.2) = (settings, now); } else {
                     while g.map.len() >= cap {
                         let Some((ev, seq)) = g.queue.pop_front() else { g.map.clear(); break };
                         if g.map.get(&ev).is_some_and(|v| v.1 == seq) { g.map.remove(&ev); evicted.push(ev); }
                     }
                     if g.queue.len() > cap.saturating_mul(2) { let ZeroRttCacheInner { map, queue, .. } = &mut *g; queue.retain(|(k, seq)| map.get(k).is_some_and(|v| v.1 == *seq)); }
                     g.counter = g.counter.wrapping_add(1); let seq = g.counter;
-                    g.queue.push_back((key.clone(), seq)); g.map.insert(key.clone(), (settings, seq, now));
+                    let arc_key: Arc<str> = Arc::from(key.as_str());
+                    g.queue.push_back((Arc::clone(&arc_key), seq)); g.map.insert(arc_key, (settings, seq, now));
                 }
                 (notify_hook.then(|| g.hook.clone()).flatten(), evicted)
             };

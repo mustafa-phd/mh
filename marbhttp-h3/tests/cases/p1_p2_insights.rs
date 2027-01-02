@@ -177,9 +177,29 @@ fn obj6_proxy_status_and_connect_ip_indexed_matching() {
     assert_eq!(entries[0].error, Some(ProxyErrorType::ConnectionRefused));
     assert_eq!(entries[0].next_protocol.as_deref(), Some(b"h3".as_slice()));
 
-    for bad in [b"edge; error".as_slice(), b"edge; next-hop", b"edge; received-status", b"edge; details"] {
-        assert_eq!(parse_proxy_status(bad), Err(H3Error::InvalidHeaderValue));
+    for bad in [
+        b"edge; error".as_slice(),
+        b"edge; error=?1",
+        b"edge; error=?0",
+        b"edge; next-hop",
+        b"edge; next-hop=?1",
+        b"edge; next-hop=?0",
+        b"edge; next-protocol",
+        b"edge; next-protocol=?1",
+        b"edge; next-protocol=?0",
+        b"edge; received-status",
+        b"edge; received-status=?1",
+        b"edge; received-status=?0",
+        b"edge; details",
+        b"edge; details=?1",
+        b"edge; details=?0",
+        b"edge; rcode",
+        b"edge; rcode=?1",
+        b"edge; rcode=?0",
+    ] {
+        assert_eq!(parse_proxy_status(bad), Err(H3Error::InvalidHeaderValue), "expected boolean param rejection for {bad:?}");
     }
+    assert_eq!(parse_proxy_status(b"edge; custom-flag; custom-false=?0").unwrap().len(), 1);
 
     // 2. ConnectIpSession O(log N) indexed IPv4 & IPv6 prefix and merged route matching.
     let mut sess = ConnectIpSession::new();
