@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
+    lz_f8_zstd_fse_normalize_runtime_enc_fsm_loop-given,
+    lz_f8_zstd_repeat_offset_push_seq_fsm_loop-given,
+    lz_f8_zstd_huff_literals_prev_reuse_fsm_loop-given,
+    lz_f8_zstd_dict_enc_tables_parse_fsm_loop-given,
+    lz_f8_brotli_complex_prefix_code_enc_fsm_loop-given,
+    lz_f8_codec_allowed_encodings_intersect_fsm_loop-given,
     lz_f7_zstd_fse_normalize_table_fsm_loop-given,
     lz_f7_zstd_repeat_offset_seq_fsm_loop-given,
     lz_f7_zstd_huff_4stream_weights_fsm_loop-given,
@@ -1960,5 +1966,41 @@ lz_f7_brotli_wbits_dict_xform_fsm_loop = record {
 abbrev pub lz_f7_deflate_lz77_crc_adler_fsm_loop {𝓁} : lz_f7_deflate_lz77_crc_adler_fsm_loop-given {𝓁, _}
 lz_f7_deflate_lz77_crc_adler_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.peak_dist ≤ 32768) × (now.out_bytes ≤ now.max_out);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f8_zstd_fse_normalize_runtime_enc_fsm_loop {𝓁} : lz_f8_zstd_fse_normalize_runtime_enc_fsm_loop-given {𝓁, _}
+lz_f8_zstd_fse_normalize_runtime_enc_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f8_zstd_repeat_offset_push_seq_fsm_loop {𝓁} : lz_f8_zstd_repeat_offset_push_seq_fsm_loop-given {𝓁, _}
+lz_f8_zstd_repeat_offset_push_seq_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f8_zstd_huff_literals_prev_reuse_fsm_loop {𝓁} : lz_f8_zstd_huff_literals_prev_reuse_fsm_loop-given {𝓁, _}
+lz_f8_zstd_huff_literals_prev_reuse_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f8_zstd_dict_enc_tables_parse_fsm_loop {𝓁} : lz_f8_zstd_dict_enc_tables_parse_fsm_loop-given {𝓁, _}
+lz_f8_zstd_dict_enc_tables_parse_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f8_brotli_complex_prefix_code_enc_fsm_loop {𝓁} : lz_f8_brotli_complex_prefix_code_enc_fsm_loop-given {𝓁, _}
+lz_f8_brotli_complex_prefix_code_enc_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f8_codec_allowed_encodings_intersect_fsm_loop {𝓁} : lz_f8_codec_allowed_encodings_intersect_fsm_loop-given {𝓁, _}
+lz_f8_codec_allowed_encodings_intersect_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

@@ -269,3 +269,39 @@ chk_f7_limited_body_consumed_spec consumed limit = leb consumed limit
 
 abbrev pub chk_f7_limited_body_frames_spec : ℕ → ℕ → Bool
 chk_f7_limited_body_frames_spec frames total = leb frames total
+
+abbrev pub chk_f8_chk_hex_bytes_spec : ℕ → ℕ → Bool
+chk_f8_chk_hex_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f8_chk_hex_chunks_spec : ℕ → ℕ → Bool
+chk_f8_chk_hex_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f8_chk_trl_bytes_spec : ℕ → ℕ → Bool
+chk_f8_chk_trl_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f8_chk_trl_cnt_spec : ℕ → ℕ → Bool
+chk_f8_chk_trl_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f8_chk_tmo_bytes_spec : ℕ → ℕ → Bool
+chk_f8_chk_tmo_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f8_chk_tmo_chunks_spec : ℕ → ℕ → Bool
+chk_f8_chk_tmo_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f8_chk_dig_bytes_spec : ℕ → ℕ → Bool
+chk_f8_chk_dig_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f8_chk_dig_chunks_spec : ℕ → ℕ → Bool
+chk_f8_chk_dig_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f8_chk_cod_bytes_spec : ℕ → ℕ → Bool
+chk_f8_chk_cod_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f8_chk_cod_chunks_spec : ℕ → ℕ → Bool
+chk_f8_chk_cod_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f8_chk_br_bytes_spec : ℕ → ℕ → Bool
+chk_f8_chk_br_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f8_chk_br_recs_spec : ℕ → ℕ → Bool
+chk_f8_chk_br_recs_spec cnt cap = leb cnt cap

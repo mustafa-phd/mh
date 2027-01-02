@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
+    auth_f8_stack_spill_buf_try_claim_slice_fsm_loop-given,
+    auth_f8_stack_spill_set_ascii_lower_gt64b_fsm_loop-given,
+    auth_f8_for_each_header_map_entry_spill_fsm_loop-given,
+    auth_f8_ohttp_invalid_length_kem_aead_fsm_loop-given,
+    auth_f8_integrity_digest_header_transcode_fsm_loop-given,
+    auth_f8_fused_scan_validate_framing_fsm_loop-given,
+    auth_f8_write_claimed_or_atomic_sink_fsm_loop-given,
     auth_f7_branchless_scan_fused_masked_fsm_loop-given,
     auth_f7_framing_try_fast_apply_cold_fsm_loop-given,
     auth_f7_ohttp_key_config_encap_fsm_loop-given,
@@ -1105,5 +1112,47 @@ auth_f7_http_auth_challenge_token68_fsm_loop = record {
 abbrev pub auth_f7_sig_crypto_block_zeroize_fsm_loop {𝓁} : auth_f7_sig_crypto_block_zeroize_fsm_loop-given {𝓁, _}
 auth_f7_sig_crypto_block_zeroize_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.blocks ≤ now.n);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f8_stack_spill_buf_try_claim_slice_fsm_loop {𝓁} : auth_f8_stack_spill_buf_try_claim_slice_fsm_loop-given {𝓁, _}
+auth_f8_stack_spill_buf_try_claim_slice_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f8_stack_spill_set_ascii_lower_gt64b_fsm_loop {𝓁} : auth_f8_stack_spill_set_ascii_lower_gt64b_fsm_loop-given {𝓁, _}
+auth_f8_stack_spill_set_ascii_lower_gt64b_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f8_for_each_header_map_entry_spill_fsm_loop {𝓁} : auth_f8_for_each_header_map_entry_spill_fsm_loop-given {𝓁, _}
+auth_f8_for_each_header_map_entry_spill_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f8_ohttp_invalid_length_kem_aead_fsm_loop {𝓁} : auth_f8_ohttp_invalid_length_kem_aead_fsm_loop-given {𝓁, _}
+auth_f8_ohttp_invalid_length_kem_aead_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f8_integrity_digest_header_transcode_fsm_loop {𝓁} : auth_f8_integrity_digest_header_transcode_fsm_loop-given {𝓁, _}
+auth_f8_integrity_digest_header_transcode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f8_fused_scan_validate_framing_fsm_loop {𝓁} : auth_f8_fused_scan_validate_framing_fsm_loop-given {𝓁, _}
+auth_f8_fused_scan_validate_framing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f8_write_claimed_or_atomic_sink_fsm_loop {𝓁} : auth_f8_write_claimed_or_atomic_sink_fsm_loop-given {𝓁, _}
+auth_f8_write_claimed_or_atomic_sink_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

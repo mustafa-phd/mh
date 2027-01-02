@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.anti_smuggling_contracts.crate.given use
+    smug_f8_fused_scan_cl_te_conflict_fsm_loop-given,
+    smug_f8_trailer_allowlist_obf_reject_fsm_loop-given,
+    smug_f8_long_mixed_case_host_dup_guard_fsm_loop-given,
+    smug_f8_early_data_non_idempotent_gate_fsm_loop-given,
+    smug_f8_header_ctl_nul_cr_lf_zero_leak_fsm_loop-given,
+    smug_f8_digest_integrity_smuggle_guard_fsm_loop-given,
     smug_f7_head_crlf_leading_empty_fsm_loop-given,
     smug_f7_method_long_name_underscore_fsm_loop-given,
     smug_f7_finish_framing_cl_te_matrix_fsm_loop-given,
@@ -255,5 +261,41 @@ smug_f7_check_hdr_bounds_overflow_fsm_loop = record {
 abbrev pub smug_f7_scan_trusted_headers_parity_fsm_loop {𝓁} : smug_f7_scan_trusted_headers_parity_fsm_loop-given {𝓁, _}
 smug_f7_scan_trusted_headers_parity_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_hdrs) × (now.errs ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f8_fused_scan_cl_te_conflict_fsm_loop {𝓁} : smug_f8_fused_scan_cl_te_conflict_fsm_loop-given {𝓁, _}
+smug_f8_fused_scan_cl_te_conflict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f8_trailer_allowlist_obf_reject_fsm_loop {𝓁} : smug_f8_trailer_allowlist_obf_reject_fsm_loop-given {𝓁, _}
+smug_f8_trailer_allowlist_obf_reject_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f8_long_mixed_case_host_dup_guard_fsm_loop {𝓁} : smug_f8_long_mixed_case_host_dup_guard_fsm_loop-given {𝓁, _}
+smug_f8_long_mixed_case_host_dup_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f8_early_data_non_idempotent_gate_fsm_loop {𝓁} : smug_f8_early_data_non_idempotent_gate_fsm_loop-given {𝓁, _}
+smug_f8_early_data_non_idempotent_gate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f8_header_ctl_nul_cr_lf_zero_leak_fsm_loop {𝓁} : smug_f8_header_ctl_nul_cr_lf_zero_leak_fsm_loop-given {𝓁, _}
+smug_f8_header_ctl_nul_cr_lf_zero_leak_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f8_digest_integrity_smuggle_guard_fsm_loop {𝓁} : smug_f8_digest_integrity_smuggle_guard_fsm_loop-given {𝓁, _}
+smug_f8_digest_integrity_smuggle_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

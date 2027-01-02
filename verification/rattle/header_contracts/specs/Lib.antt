@@ -228,3 +228,39 @@ hdr_f7_batch_core_completed_spec done cap = leb done cap
 
 abbrev pub hdr_f7_batch_core_bytes_spec : ℕ → ℕ → Bool
 hdr_f7_batch_core_bytes_spec consumed total = leb consumed total
+
+abbrev pub hdr_f8_batch_slot_written_spec : ℕ → ℕ → Bool
+hdr_f8_batch_slot_written_spec used cap = leb used cap
+
+abbrev pub hdr_f8_batch_slot_msgs_spec : ℕ → ℕ → Bool
+hdr_f8_batch_slot_msgs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f8_fallback_bytes_spec : ℕ → ℕ → Bool
+hdr_f8_fallback_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f8_fallback_hdrs_spec : ℕ → ℕ → Bool
+hdr_f8_fallback_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f8_span_cursor_pos_spec : ℕ → ℕ → Bool
+hdr_f8_span_cursor_pos_spec used cap = leb used cap
+
+abbrev pub hdr_f8_span_cursor_hdrs_spec : ℕ → ℕ → Bool
+hdr_f8_span_cursor_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f8_span_disjoint_off_spec : ℕ → ℕ → Bool
+hdr_f8_span_disjoint_off_spec used cap = leb used cap
+
+abbrev pub hdr_f8_span_disjoint_cnt_spec : ℕ → ℕ → Bool
+hdr_f8_span_disjoint_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f8_lazy_drain_bytes_spec : ℕ → ℕ → Bool
+hdr_f8_lazy_drain_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f8_lazy_drain_msgs_spec : ℕ → ℕ → Bool
+hdr_f8_lazy_drain_msgs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f8_hmap_bytes_spec : ℕ → ℕ → Bool
+hdr_f8_hmap_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f8_hmap_entries_spec : ℕ → ℕ → Bool
+hdr_f8_hmap_entries_spec cnt cap = leb cnt cap

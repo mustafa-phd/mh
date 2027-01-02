@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
+    h3t_f8_masque_udp_datagram_ctx_zero_fsm_loop-given,
+    h3t_f8_masque_ip_capsule_prefix_valid_fsm_loop-given,
+    h3t_f8_transport_flush_bidi_prio_guard_fsm_loop-given,
+    h3t_f8_transport_accum_prefix_cap_fsm_loop-given,
+    h3t_f8_webtransport_proto_origin_neg_fsm_loop-given,
+    h3t_f8_qlog_event_json_escape_budget_fsm_loop-given,
     h3t_f7_gso_gro_mtu_batching_fsm_loop-given,
     h3t_f7_flush_bidi_prio_queue_fsm_loop-given,
     h3t_f7_masque_ip_capsule_addr_fsm_loop-given,
@@ -733,5 +739,41 @@ h3t_f7_accum_prefix_collect_bound_fsm_loop = record {
 abbrev pub h3t_f7_connect_ip_session_ttl_fsm_loop {𝓁} : h3t_f7_connect_ip_session_ttl_fsm_loop-given {𝓁, _}
 h3t_f7_connect_ip_session_ttl_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f8_masque_udp_datagram_ctx_zero_fsm_loop {𝓁} : h3t_f8_masque_udp_datagram_ctx_zero_fsm_loop-given {𝓁, _}
+h3t_f8_masque_udp_datagram_ctx_zero_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f8_masque_ip_capsule_prefix_valid_fsm_loop {𝓁} : h3t_f8_masque_ip_capsule_prefix_valid_fsm_loop-given {𝓁, _}
+h3t_f8_masque_ip_capsule_prefix_valid_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f8_transport_flush_bidi_prio_guard_fsm_loop {𝓁} : h3t_f8_transport_flush_bidi_prio_guard_fsm_loop-given {𝓁, _}
+h3t_f8_transport_flush_bidi_prio_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f8_transport_accum_prefix_cap_fsm_loop {𝓁} : h3t_f8_transport_accum_prefix_cap_fsm_loop-given {𝓁, _}
+h3t_f8_transport_accum_prefix_cap_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f8_webtransport_proto_origin_neg_fsm_loop {𝓁} : h3t_f8_webtransport_proto_origin_neg_fsm_loop-given {𝓁, _}
+h3t_f8_webtransport_proto_origin_neg_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f8_qlog_event_json_escape_budget_fsm_loop {𝓁} : h3t_f8_qlog_event_json_escape_budget_fsm_loop-given {𝓁, _}
+h3t_f8_qlog_event_json_escape_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

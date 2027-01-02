@@ -399,3 +399,39 @@ h3_f7_cursor_bytes_spec v cap = leb v cap
 
 abbrev pub h3_f7_cursor_chunks_spec : ℕ → ℕ → Bool
 h3_f7_cursor_chunks_spec v cap = leb v cap
+
+abbrev pub h3_f8_h3_0rtt_bytes_spec : ℕ → ℕ → Bool
+h3_f8_h3_0rtt_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_h3_0rtt_reqs_spec : ℕ → ℕ → Bool
+h3_f8_h3_0rtt_reqs_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f8_quic_hdr_bytes_spec : ℕ → ℕ → Bool
+h3_f8_quic_hdr_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_quic_hdr_pkts_spec : ℕ → ℕ → Bool
+h3_f8_quic_hdr_pkts_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f8_h3_push_bytes_spec : ℕ → ℕ → Bool
+h3_f8_h3_push_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_h3_push_streams_spec : ℕ → ℕ → Bool
+h3_f8_h3_push_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f8_h3_ext_bytes_spec : ℕ → ℕ → Bool
+h3_f8_h3_ext_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_h3_ext_sessions_spec : ℕ → ℕ → Bool
+h3_f8_h3_ext_sessions_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f8_h3_ohttp_bytes_spec : ℕ → ℕ → Bool
+h3_f8_h3_ohttp_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_h3_ohttp_msgs_spec : ℕ → ℕ → Bool
+h3_f8_h3_ohttp_msgs_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f8_h3_varint_bytes_spec : ℕ → ℕ → Bool
+h3_f8_h3_varint_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_h3_varint_frames_spec : ℕ → ℕ → Bool
+h3_f8_h3_varint_frames_spec cnt cap = leb cnt cap

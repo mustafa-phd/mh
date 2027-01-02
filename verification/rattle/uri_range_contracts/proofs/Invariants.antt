@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.uri_range_contracts.crate.given use
+    uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop-given,
+    uri_f8_load_range_masks_avx2_16_31b_fsm_loop-given,
+    uri_f8_classify_abs_short_host_ipv4_fsm_loop-given,
+    uri_f8_abs_http_uri_fast_authority_pq_fsm_loop-given,
+    uri_f8_range_coalesce_16_31b_overlap_fsm_loop-given,
+    uri_f8_redirect_origin_uri_port_norm_fsm_loop-given,
     uri_f7_host_port_swar_parse_fsm_loop-given,
     uri_f7_simd_byte_ranges_parity_fsm_loop-given,
     uri_f7_content_range_coalesce_fsm_loop-given,
@@ -884,5 +890,41 @@ uri_f7_origin_authority_form_fsm_loop = record {
 abbrev pub uri_f7_ipv6_literal_zone_fsm_loop {𝓁} : uri_f7_ipv6_literal_zone_fsm_loop-given {𝓁, _}
 uri_f7_ipv6_literal_zone_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.groups ≤ 8) × (now.zlen ≤ now.max_zone);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop {𝓁} : uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop-given {𝓁, _}
+uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f8_load_range_masks_avx2_16_31b_fsm_loop {𝓁} : uri_f8_load_range_masks_avx2_16_31b_fsm_loop-given {𝓁, _}
+uri_f8_load_range_masks_avx2_16_31b_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f8_classify_abs_short_host_ipv4_fsm_loop {𝓁} : uri_f8_classify_abs_short_host_ipv4_fsm_loop-given {𝓁, _}
+uri_f8_classify_abs_short_host_ipv4_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f8_abs_http_uri_fast_authority_pq_fsm_loop {𝓁} : uri_f8_abs_http_uri_fast_authority_pq_fsm_loop-given {𝓁, _}
+uri_f8_abs_http_uri_fast_authority_pq_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f8_range_coalesce_16_31b_overlap_fsm_loop {𝓁} : uri_f8_range_coalesce_16_31b_overlap_fsm_loop-given {𝓁, _}
+uri_f8_range_coalesce_16_31b_overlap_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f8_redirect_origin_uri_port_norm_fsm_loop {𝓁} : uri_f8_redirect_origin_uri_port_norm_fsm_loop-given {𝓁, _}
+uri_f8_redirect_origin_uri_port_norm_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }
