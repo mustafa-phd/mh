@@ -2615,8 +2615,16 @@ fn trailers_slice_inner<'a, const HAS_CB: bool, P: BodyPolicy>(policy: &P, buf: 
     }
 }
 #[inline(always)]
+fn incomplete_err_rt<E: From<BE>>(chk: bool, r: u64, d: u64) -> E {
+    E::from(if chk && overhead_exceeded(r, d) { BE::OverheadTooLarge } else { BE::Incomplete })
+}
+#[inline(always)]
 fn incomplete_err<const CHK: bool, E: From<BE>>(r: u64, d: u64) -> E {
-    E::from(if CHK && overhead_exceeded(r, d) { BE::OverheadTooLarge } else { BE::Incomplete })
+    incomplete_err_rt(CHK, r, d)
+}
+#[inline(always)]
+fn is_zero_chunk_hdr(rem: &[u8]) -> bool {
+    rem.len() >= 3 && rem[0] == b'0' && starts_with_crlf(&rem[1..])
 }
 #[inline(always)]
 fn finish_zero_chunk<'a, const CHK: bool, Out, E: From<BE>>(
@@ -2629,7 +2637,7 @@ fn finish_zero_chunk<'a, const CHK: bool, Out, E: From<BE>>(
         let end = buf.len() - rem.len() + 5;
         return Some(if CHK && overhead_exceeded(end as u64, dec) { Err(E::from(BE::OverheadTooLarge)) } else { Ok(on_empty(end)) });
     }
-    (rem.len() >= 3 && starts_with_crlf(&rem[1..])).then(|| on_trl(buf, buf.len() - rem.len() + 3, dec))
+    is_zero_chunk_hdr(rem).then(|| on_trl(buf, buf.len() - rem.len() + 3, dec))
 }
 enum SlowChunkEnd {
     Empty(usize),
@@ -2639,10 +2647,22 @@ enum SlowChunkEnd {
 #[inline(always)]
 fn noop_trailer(_: Trailer<'_>) {}
 
+#[inline(always)]
+fn parse_chunk_hdr_fast_or_long(rem: &[u8], eff_me: usize) -> Option<(u64, usize, usize, usize)> {
+    if let Some((sz, hdr, n_hex, ext)) = parse_chunk_hdr_fast(rem, eff_me) {
+        Some((sz as u64, hdr, n_hex, ext))
+    } else if maybe_long_chunk_hdr(rem)
+        && let Some((sz, hdr, ext)) = parse_chunk_hdr_long(rem, eff_me)
+    {
+        Some((sz, hdr, 0, ext))
+    } else {
+        None
+    }
+}
 #[cold]
 #[inline(never)]
 fn parse_chunk_size_fallback(rem: &[u8], eff_me: usize, st: bool) -> R<(u64, &[u8], usize)> {
-    if rem.len() >= 3 && rem[0] == b'0' && starts_with_crlf(&rem[1..]) {
+    if is_zero_chunk_hdr(rem) {
         return Ok((0, &rem[3..], 0));
     }
     if maybe_long_chunk_hdr(rem)
@@ -2653,21 +2673,32 @@ fn parse_chunk_size_fallback(rem: &[u8], eff_me: usize, st: bool) -> R<(u64, &[u
     parse_chunk_size_slow_ext(rem, eff_me, st)
 }
 #[inline(always)]
-fn consume_chunk_crlf<const CHK: bool, E: From<BE>>(rem: &[u8], st: bool, total_len: u64, decoded: u64) -> Result<&[u8], E> {
+fn parse_chunk_size_any(rem: &[u8], eff_me: usize, st: bool) -> R<(u64, &[u8], usize)> {
+    if let Some((sz, hdr, _, ext)) = parse_chunk_hdr_fast(rem, eff_me) {
+        Ok((sz as u64, &rem[hdr..], ext))
+    } else {
+        parse_chunk_size_fallback(rem, eff_me, st)
+    }
+}
+#[inline(always)]
+fn consume_chunk_crlf_rt<E: From<BE>>(chk: bool, rem: &[u8], st: bool, total_len: u64, decoded: u64) -> Result<&[u8], E> {
     if starts_with_crlf(rem) {
         return Ok(&rem[2..]);
     }
     match consume_crlf_slow(rem, st) {
         Ok(next) => Ok(next),
-        Err(true) => Err(incomplete_err::<CHK, E>(total_len, decoded)),
+        Err(true) => Err(incomplete_err_rt(chk, total_len, decoded)),
         Err(false) => Err(E::from(BE::MissingChunkTerminator)),
     }
+}
+#[inline(always)]
+fn consume_chunk_crlf<const CHK: bool, E: From<BE>>(rem: &[u8], st: bool, total_len: u64, decoded: u64) -> Result<&[u8], E> {
+    consume_chunk_crlf_rt(CHK, rem, st, total_len, decoded)
 }
 #[inline(never)]
 fn decode_chunked_slow_core<'a>(
     chk: bool, buf: &'a [u8], mut rem: &'a [u8], (mb, me, mut rem_max, mut rem_ext_total, st, no_limit): (u64, usize, u64, usize, bool, bool), on_data: &mut dyn FnMut(&'a [u8]),
 ) -> Result<SlowChunkEnd, BE> {
-    let inc_err = |read: u64, dec: u64| if chk && overhead_exceeded(read, dec) { BE::OverheadTooLarge } else { BE::Incomplete };
     loop {
         let dec = mb - rem_max;
         bail_if!(chk && overhead_exceeded((buf.len() - rem.len()) as u64, dec), BE::OverheadTooLarge);
@@ -2687,7 +2718,7 @@ fn decode_chunked_slow_core<'a>(
         }
         let (sz, after, ext_used) = match parse_chunk_size_fallback(rem, me.min(rem_ext_total), st) {
             Ok(v) => v,
-            Err(BE::Incomplete) => return Err(inc_err(buf.len() as u64, dec)),
+            Err(BE::Incomplete) => return Err(incomplete_err_rt(chk, buf.len() as u64, dec)),
             Err(e) => return Err(e),
         };
         rem_ext_total = rem_ext_total.saturating_sub(ext_used);
@@ -2704,11 +2735,11 @@ fn decode_chunked_slow_core<'a>(
         rem_max -= sz;
         if sz > rem.len() as u64 {
             bail_if!(usize::try_from(sz).is_err(), BE::ChunkSizeOverflow);
-            return Err(inc_err((buf.len() - rem.len()) as u64, mb - rem_max - sz));
+            return Err(incomplete_err_rt(chk, (buf.len() - rem.len()) as u64, mb - rem_max - sz));
         }
         let (data, after_data) = rem.split_at(sz as usize);
         on_data(data);
-        rem = if chk { consume_chunk_crlf::<true, BE>(after_data, st, buf.len() as u64, mb - rem_max)? } else { consume_chunk_crlf::<false, BE>(after_data, st, buf.len() as u64, mb - rem_max)? };
+        rem = consume_chunk_crlf_rt::<BE>(chk, after_data, st, buf.len() as u64, mb - rem_max)?;
     }
 }
 #[inline(always)]
@@ -3201,19 +3232,26 @@ impl ChunkedPullCore {
         }
     }
     #[inline(always)]
+    fn eff_ext_limit(&self, me: usize, max_ext_total: usize) -> usize {
+        me.min(max_ext_total.saturating_sub(self.budget_bytes as usize))
+    }
+    #[inline(always)]
     fn parse_streaming_size<'a>(&mut self, rem: &'a [u8], me: usize, max_ext_total: usize, st: bool) -> R<(u64, &'a [u8])> {
         bail_if!(rem.is_empty(), BE::Incomplete);
-        let eff_me = me.min(max_ext_total.saturating_sub(self.budget_bytes as usize));
-        let (sz, rest, ext) = if let Some((sz, hdr, _, ext)) = parse_chunk_hdr_fast(rem, eff_me) { (sz as u64, &rem[hdr..], ext) } else { parse_chunk_size_fallback(rem, eff_me, st)? };
+        let (sz, rest, ext) = parse_chunk_size_any(rem, self.eff_ext_limit(me, max_ext_total), st)?;
         self.add_ext_budget(ext);
         Ok((sz, rest))
     }
     #[inline(always)]
-    fn commit_advance(&mut self, adv: usize) -> R<usize> {
-        self.read += adv as u64;
+    fn maybe_invalidate_hdr_cache(&mut self) {
         if self.state == PS::Size && self.total < (self.read >> 2) {
             self.trailer_cursor = 0;
         }
+    }
+    #[inline(always)]
+    fn commit_advance(&mut self, adv: usize) -> R<usize> {
+        self.read += adv as u64;
+        self.maybe_invalidate_hdr_cache();
         (!overhead_exceeded(self.read, self.total)).then_some(adv).ok_or(BE::OverheadTooLarge)
     }
     #[inline(always)]
@@ -3224,14 +3262,13 @@ impl ChunkedPullCore {
     }
     #[inline(always)]
     fn crlf_step<'a>(&mut self, s: &'a [u8], st: bool) -> R<Option<&'a [u8]>> {
-        match consume_crlf(s, st) {
+        match consume_chunk_crlf_rt::<BE>(true, s, st, self.read.saturating_add(s.len() as u64), self.total) {
             Ok(rest) => {
                 self.state = PS::Size;
                 Ok(Some(rest))
             }
-            Err(true) if overhead_exceeded(self.read.saturating_add(s.len() as u64), self.total) => Err(BE::OverheadTooLarge),
-            Err(true) => Ok(None),
-            Err(false) => Err(BE::MissingChunkTerminator),
+            Err(BE::Incomplete) => Ok(None),
+            Err(e) => Err(e),
         }
     }
     #[cold]
@@ -3363,16 +3400,7 @@ impl ChunkedPullCore {
     #[inline]
     fn try_fast_chunk<'a>(&mut self, buf: &'a [u8], base: usize, s: &'a [u8], mb: u64, me: usize, max_ext_total: usize) -> Option<Step<'a>> {
         let (total, read) = (self.total, self.read);
-        let eff_me = me.min(max_ext_total.saturating_sub(self.budget_bytes as usize));
-        let (sz_u64, hdr, n_hex, ext) = if let Some((sz, hdr, n_hex, ext)) = parse_chunk_hdr_fast(s, eff_me) {
-            (sz as u64, hdr, n_hex, ext)
-        } else if maybe_long_chunk_hdr(s)
-            && let Some((sz, hdr, ext)) = parse_chunk_hdr_long(s, eff_me)
-        {
-            (sz, hdr, 0, ext)
-        } else {
-            return None;
-        };
+        let (sz_u64, hdr, n_hex, ext) = parse_chunk_hdr_fast_or_long(s, self.eff_ext_limit(me, max_ext_total))?;
         if sz_u64 > mb.saturating_sub(total) {
             return None;
         }
@@ -3503,7 +3531,7 @@ impl ChunkedPullCore {
     #[inline]
     fn step_slow_tx_core<'a>(&mut self, buf: &'a [u8], mb: u64, me: usize, max_ext_total: usize, st: bool) -> Result<Step<'a>, SlowErr> {
         let (total, read) = (self.total, self.read);
-        if read - total < 102_390 && self.state == PS::Size && buf.len() >= 3 && buf[0] == b'0' && starts_with_crlf(&buf[1..]) {
+        if read - total < 102_390 && self.state == PS::Size && is_zero_chunk_hdr(buf) {
             self.clear_aux();
             self.state = PS::Trailers;
             return Err(SlowErr::Trailers(3));
@@ -3537,9 +3565,7 @@ impl ChunkedPullCore {
             Err(BE::Incomplete) => {
                 let pos = buf.len() - rem.len();
                 self.read += pos as u64;
-                if self.state == PS::Size && self.total < (self.read >> 2) {
-                    self.trailer_cursor = 0;
-                }
+                self.maybe_invalidate_hdr_cache();
                 bail_if!(overhead_exceeded(self.read.saturating_add(rem.len() as u64), self.total), SlowErr::Body(BE::OverheadTooLarge));
                 return Ok(Step::Incomplete { consumed: pos });
             }
