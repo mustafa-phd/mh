@@ -1976,11 +1976,13 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
 fi
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
-    log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features, single-codec isolation, tokio-async, h3-quic, simd-tier-override)..."
+    mh_enable_fast_linker
+    log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features, isolated/pairwise codecs & header-secure, tokio-async, H3 quinn/quiche, simd-tier-override)..."
     run_cmd_logged bash scripts/test_debug_fast.sh --no-default-features
     run_cmd_logged bash scripts/test_debug_fast.sh --alloc
     run_cmd_logged bash scripts/test_debug_fast.sh --all-features
-    for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES; do
+    run_cmd_logged cargo check --no-default-features -p marbhttp-header-secure --lib --tests
+    for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES $MH_HEADER_SECURE_PAIRWISE_FEATURES; do
         run_cmd_logged cargo check --no-default-features --features "$hs_feat" -p marbhttp-header-secure --lib --tests
     done
     for codec_feat in $MH_BODY_CODEC_FEATURES; do
@@ -1991,6 +1993,13 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     for h3_feat in $MH_H3_SLICE_FEATURES; do
         run_cmd_logged cargo check --no-default-features --features "$h3_feat" -p marbhttp-h3 --lib --tests
     done
+    run_cmd_logged cargo test --no-default-features --features quinn -p marbhttp-h3 --lib --tests
+    if command -v cmake >/dev/null 2>&1 && command -v clang >/dev/null 2>&1 && command -v perl >/dev/null 2>&1 && command -v go >/dev/null 2>&1; then
+        run_cmd_logged cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
+        run_cmd_logged cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests
+    else
+        log_msg "[guardrails] SKIP: marbhttp-h3 --features tokio-quiche (requires cmake, clang, perl, go)"
+    fi
     run_cmd_logged cargo test -p marbhttp-h2 --features tokio-async --lib --tests
     run_cmd_logged cargo clippy --no-deps -p bench --features h3-quic --all-targets -- -D warnings
     run_cmd_logged cargo test --no-default-features --features simd-tier-override -p marbhttp-header --tests
@@ -2004,5 +2013,5 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
             ;;
     esac
     log_msg "[guardrails] OK: full feature matrix passed."
-    record_check "feature_matrix" "pass" "no_std, alloc, all-features, single-codec (body+body-secure), tokio-async, h3-quic, simd-tier-override, and x86_64 avx2+bmi checks passed"
+    record_check "feature_matrix" "pass" "no_std, alloc, all-features, isolated/pairwise header-secure & body codecs, tokio-async, H3 quinn/quiche, simd-tier-override, and x86_64 avx2+bmi checks passed"
 fi
