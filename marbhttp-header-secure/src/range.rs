@@ -17,13 +17,13 @@ doc_err_enum! { /// Errors returned when parsing or resolving an HTTP `Range`, `
     InvalidUnit => "invalid range unit"; InvalidSyntax => "invalid byte range syntax"; Overflow => "byte range integer overflow";
     InvalidBounds => "byte range start exceeds end"; Empty => "empty range set"; TooManyRanges => "too many byte ranges"; TooManyOverlaps => "too many overlapping byte ranges";
 } }
-#[doc = "Inclusive `[start, end]` byte range resolved against an entity length."]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ResolvedByteRange {
-    #[doc = "Inclusive start byte offset."]
-    pub start: u64,
-    #[doc = "Inclusive end byte offset."]
-    pub end: u64,
+crate::doc_struct! {
+    #[doc = "Inclusive `[start, end]` byte range resolved against an entity length."]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct ResolvedByteRange {
+        start: u64 => "Inclusive start byte offset.";
+        end: u64 => "Inclusive end byte offset.";
+    }
 }
 impl ResolvedByteRange {
     crate::pub_getters! {
@@ -74,10 +74,9 @@ impl ContentRange {
     "Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`)." => const fn unsatisfied(complete_len: u64) -> Self = Self::Unsatisfied { complete_len };
     "Parses an RFC 9110 §14.4 `Content-Range` header value." => fn parse(input: &[u8]) -> Result<Self, RangeError> = parse_content_range(input);
     }
-    #[doc = "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+    crate::pub_getters! {
+        "Encodes this `Content-Range` value into `out` without allocation, returning `Err(SinkOverflow)` if `self` has invalid bounds or `out` overflows." =>
+            sink encode(&self, out) -> Result<usize, SinkOverflow>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."]
     #[inline]
@@ -157,15 +156,11 @@ impl fmt::Display for ContentRange {
         f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?)
     }
 }
-#[doc = "Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation."]
-#[inline]
-pub fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str> {
-    ContentRange::bytes(range, complete_len).format_into(buf)
-}
-#[doc = "Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`."]
-#[inline]
-pub fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str> {
-    ContentRange::unsatisfied(complete_len).format_into(buf)
+crate::pub_getters! {
+    "Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation." =>
+        fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str>  = ContentRange::bytes(range, complete_len).format_into(buf);
+    "Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`." =>
+        fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str>  = ContentRange::unsatisfied(complete_len).format_into(buf);
 }
 #[cold]
 #[inline(never)]
@@ -341,8 +336,7 @@ pub struct ByteRangeIter<'a> {
 }
 #[inline]
 fn scan_u64_fast(b: &[u8], i: &mut usize) -> Option<u64> {
-    let len = b.len();
-    let start = *i;
+    let (len, start) = (b.len(), *i);
     let rem = len - start;
     crate::ret_if!(rem == 0, None);
     if rem >= 8 {
@@ -355,9 +349,7 @@ fn scan_u64_fast(b: &[u8], i: &mut usize) -> Option<u64> {
             *i = start + n;
             return Some(if n <= 4 { _swar_dec4_le((d as u32) << ((4 - n) << 3)) } else { _swar_dec8_le(d << ((8 - n) << 3)) });
         }
-        let mut v = _swar_dec8_le(d);
-        let mut p = start + 8;
-        let lim = len.min(start + 18);
+        let (mut v, mut p, lim) = (_swar_dec8_le(d), start + 8, len.min(start + 18));
         if p + 8 <= lim {
             let w2 = read_le_u64(b, p);
             let d2 = w2.wrapping_sub(0x3030_3030_3030_3030);
@@ -436,10 +428,7 @@ impl Iterator for ByteRangeIter<'_> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         crate::ret_if!(self.done, None);
-        let res = match parse_one_fast(self.rest) {
-            Some(v) => Ok(v),
-            None => parse_one_at(self.rest, 0),
-        };
+        let res = parse_one_fast(self.rest).map_or_else(|| parse_one_at(self.rest, 0), Ok);
         Some(match res {
             Ok((spec, None)) => {
                 (self.done, self.rest) = (true, b"");
@@ -457,11 +446,9 @@ impl Iterator for ByteRangeIter<'_> {
     }
 }
 impl core::iter::FusedIterator for ByteRangeIter<'_> {}
-/// Returns `true` if `input` has at least 8 bytes and starts with an ASCII case-insensitive `"bytes="` prefix.
-#[doc(hidden)]
-#[inline(always)]
-pub fn _has_bytes_eq_fast(input: &[u8]) -> bool {
-    input.len() >= 8 && ((read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0")
+crate::pub_getters! {
+    #[inline(always)] #[doc(hidden)] "Returns `true` if `input` has at least 8 bytes and starts with an ASCII case-insensitive `\"bytes=\"` prefix." =>
+        fn _has_bytes_eq_fast(input: &[u8]) -> bool  = input.len() >= 8 && ((read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0");
 }
 #[doc = "Parses a `Range` header value (`bytes=...`) into a zero-allocation iterator of specs."]
 #[inline(always)]

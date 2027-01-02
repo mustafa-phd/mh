@@ -14,14 +14,9 @@
 //! assert_eq!(sink.as_slice(), b"https://example.com:8443");
 //! ```
 
-use crate::{
-    bail_if, classify_known_header, doc_enum, ensure, impl_error_display, is_tchar,
-    sink::write_atomic,
-    split_byte_swar, trim_ows,
-    uri::{self, HostKind},
-    write_u64_sink, ByteSink, KnownHeader,
-};
-
+use crate::sink::write_atomic;
+use crate::uri::{self, HostKind};
+use crate::{bail_if, classify_known_header, doc_enum, ensure, impl_error_display, is_tchar, split_byte_swar, trim_ows, write_u64_sink, ByteSink, KnownHeader};
 doc_enum! { /// Error returned when parsing or encoding `Origin` or `Access-Control-*` CORS headers.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CorsError {
     Empty => "CORS header value was empty."; InvalidOrigin => "`Origin` header value violated RFC 6454 / Fetch syntax.";
@@ -436,19 +431,25 @@ impl<'a> Iterator for CorsHeaderIter<'a> {
     }
 }
 impl core::iter::FusedIterator for CorsHeaderIter<'_> {}
+#[inline]
+fn scan_cors_header_list<'a>(s: &'a [u8], mut on_custom: impl FnMut(&'a [u8])) -> Result<KnownHeaderMask, CorsError> {
+    let mut known = KnownHeaderMask::EMPTY;
+    parse_comma_list(s, |tok| {
+        if let Some(kh) = classify_known_header(tok) {
+            known.insert(kh);
+        } else {
+            ensure!(is_tchar(tok) && tok != b"*", CorsError::InvalidHeaderName);
+            on_custom(tok);
+        }
+        Ok(())
+    })?;
+    Ok(known)
+}
 impl<'a> CorsRequestHeaders<'a> {
     #[inline]
     fn parse_trimmed(s: &'a [u8]) -> Result<Self, CorsError> {
-        let (mut known, mut has_custom) = (KnownHeaderMask::EMPTY, false);
-        parse_comma_list(s, |tok| {
-            if let Some(kh) = classify_known_header(tok) {
-                known.insert(kh);
-            } else {
-                ensure!(is_tchar(tok) && tok != b"*", CorsError::InvalidHeaderName);
-                has_custom = true;
-            }
-            Ok(())
-        })?;
+        let mut has_custom = false;
+        let known = scan_cors_header_list(s, |_| has_custom = true)?;
         Ok(Self { raw: s, known, has_custom })
     }
     crate::pub_getters! {
@@ -467,11 +468,7 @@ impl<'a> CorsRequestHeaders<'a> {
     #[doc = "Returns `true` if `name` (ASCII case-insensitive) appeared in the list (O(1) for known headers)."]
     #[inline]
     pub fn contains(&self, name: &[u8]) -> bool {
-        if let Some(kh) = classify_known_header(name) {
-            self.known.contains(kh)
-        } else {
-            self.has_custom && self.iter().any(|h| crate::eq_ascii_ci_fast(h, name))
-        }
+        classify_known_header(name).map_or_else(|| self.has_custom && self.iter().any(|h| crate::eq_ascii_ci_fast(h, name)), |kh| self.known.contains(kh))
     }
     #[doc = "Transactionally serializes this header list into `out`."]
     #[inline]
@@ -570,8 +567,7 @@ const fn derive_list_seed(items: &[&[u8]], salt: u64) -> u64 {
     s | 1
 }
 const fn build_origin_bloom(list: &[&[u8]], seed: u64) -> u64 {
-    let mut bloom = 0u64;
-    let mut i = 0usize;
+    let (mut bloom, mut i) = (0u64, 0usize);
     while i < list.len() {
         bloom |= bloom_bits_ci(list[i], seed);
         i += 1;
@@ -591,8 +587,7 @@ const CORS_ORIGIN_SMALL_TAB: usize = 128;
 const CORS_ORIGIN_SMALL_MAX: usize = 96;
 const fn build_origin_index_tab<const TAB: usize>(list: &[&[u8]], seed: u64) -> [u8; TAB] {
     let mut tab = [0u8; TAB];
-    let mask = TAB - 1;
-    let mut i = 0usize;
+    let (mask, mut i) = (TAB - 1, 0usize);
     while i < list.len() {
         if let Some(slot) = insert_ci_slot(&mut tab, list, i, seed, mask) {
             tab[slot] = (i + 1) as u8;
@@ -864,8 +859,7 @@ mod alloc_helpers {
             crate::ret_if!(stack_len == 0 || (vary_count == 1 && !has_dup && first_raw_eq_stack), Ok(()));
             return insert_vary(headers, &stack_buf[..stack_len]);
         }
-        let extra = VARY_MASK_TABLE[missing_cors as usize];
-        let sep = usize::from(stack_len > 0) * 2;
+        let (extra, sep) = (VARY_MASK_TABLE[missing_cors as usize], usize::from(stack_len > 0) * 2);
         let total = stack_len + sep + extra.len();
         if total > stack_buf.len() {
             let mut merged = alloc::vec::Vec::with_capacity(total);
@@ -887,8 +881,7 @@ mod alloc_helpers {
     }
     #[inline]
     pub(super) fn stage_header_list(prefix: Option<&[u8]>, names: &[&[u8]], allow_wildcard_prefix: bool, buf: &mut alloc::vec::Vec<u8>) -> Result<crate::Span, crate::SecureError> {
-        let off = buf.len();
-        let mut first = true;
+        let (off, mut first) = (buf.len(), true);
         if let Some(p) = prefix {
             buf.extend_from_slice(p);
             first = false;
@@ -1141,8 +1134,7 @@ impl<'a> CorsPolicy<'a> {
     #[doc = "Creates a restrictive CORS policy for `allowed_origins` seeded deterministically with `seed` (usable in `const` contexts)."]
     #[inline]
     pub const fn new_with_seed(allowed_origins: CorsAllowedOrigins<'a>, seed: u64) -> Self {
-        let oseed_base = crate::_swar::splitmix64(seed ^ 0x243f_6a88_85a3_08d3) | 1;
-        let hseed_base = crate::_swar::splitmix64(seed ^ 0x1319_8a2e_0370_7345) | 1;
+        let (oseed_base, hseed_base) = (crate::_swar::splitmix64(seed ^ 0x243f_6a88_85a3_08d3) | 1, crate::_swar::splitmix64(seed ^ 0x1319_8a2e_0370_7345) | 1);
         let (origin_seed, origin_bloom) = match allowed_origins {
             CorsAllowedOrigins::List(l) => {
                 let oseed = derive_list_seed(l, oseed_base);
@@ -1173,10 +1165,8 @@ impl<'a> CorsPolicy<'a> {
     #[doc = "Re-seeds the internal origin and custom-header Bloom filters and lookup hashes with `seed`."]
     #[inline]
     pub const fn with_seed(mut self, seed: u64) -> Self {
-        let oseed = crate::_swar::splitmix64(seed ^ 0x243f_6a88_85a3_08d3) | 1;
-        let hseed = crate::_swar::splitmix64(seed ^ 0x1319_8a2e_0370_7345) | 1;
-        self.origin_seed = oseed;
-        self.header_seed = hseed;
+        let (oseed, hseed) = (crate::_swar::splitmix64(seed ^ 0x243f_6a88_85a3_08d3) | 1, crate::_swar::splitmix64(seed ^ 0x1319_8a2e_0370_7345) | 1);
+        (self.origin_seed, self.header_seed) = (oseed, hseed);
         if let CorsAllowedOrigins::List(l) = self.allowed_origins {
             self.origin_bloom = build_origin_bloom(l, oseed);
         }
@@ -1227,9 +1217,6 @@ impl<'a> CorsPolicy<'a> {
         CompiledCorsPolicy { policy: *self, origin_index, header_index }
     }
     /// Compiles this policy into a [`CompiledCorsPolicy`] with O(1) origin and custom-header hash tables.
-    ///
-    /// Uses fixed-size inline tables for up to 192 origins and 95 custom headers, and dynamically sized power-of-two open-addressing tables when the `alloc` feature is enabled and allowlists exceed
-    /// the inline limits.
     #[inline]
     pub fn compile(&self) -> CompiledCorsPolicy<'a> {
         #[cfg(feature = "alloc")]
@@ -1274,10 +1261,8 @@ impl<'a> CorsPolicy<'a> {
     #[inline]
     const fn apply_header_meta(&mut self, headers: &'a [&'a [u8]], seed: u64) {
         let (known, bloom, has_custom) = build_header_meta(headers, seed);
-        self.allowed_known = known;
-        self.allowed_custom_bloom = bloom;
-        self.allowed_has_custom = has_custom;
-        self.header_seed = seed;
+        (self.allowed_known, self.allowed_custom_bloom) = (known, bloom);
+        (self.allowed_has_custom, self.header_seed) = (has_custom, seed);
     }
     #[inline]
     fn resolve_origin_with<'b>(&self, origin: Option<&'b [u8]>, origin_contains: impl FnOnce(&[&[u8]], &[u8]) -> bool) -> Result<(AccessControlAllowOrigin<'b>, bool), CorsRejectReason> {
@@ -1342,17 +1327,11 @@ impl<'a> CorsPolicy<'a> {
         if let Some(raw_hdrs) = req_headers {
             let s = trim_ows(raw_hdrs);
             ensure!(!s.is_empty(), CorsRejectReason::InvalidRequestHeaders);
-            let (mut known, mut custom_denied) = (KnownHeaderMask::EMPTY, false);
-            parse_comma_list(s, |tok| {
-                if let Some(kh) = classify_known_header(tok) {
-                    known.insert(kh);
-                } else {
-                    ensure!(is_tchar(tok) && tok != b"*", CorsError::InvalidHeaderName);
-                    if !emit_any_header && !custom_denied && (!self.allowed_has_custom || !custom_allowed(tok)) {
-                        custom_denied = true;
-                    }
+            let mut custom_denied = false;
+            let known = scan_cors_header_list(s, |tok| {
+                if !emit_any_header && !custom_denied && (!self.allowed_has_custom || !custom_allowed(tok)) {
+                    custom_denied = true;
                 }
-                Ok(())
             })
             .map_err(|_| CorsRejectReason::InvalidRequestHeaders)?;
             if emit_any_header {

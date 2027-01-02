@@ -1,8 +1,5 @@
 //! Zero-copy, `no_std`, allocation-free W3C `Server-Timing` and `Timing-Allow-Origin` header parsers and [`ByteSink`] encoders.
 //!
-//! Implements the W3C Server Timing (`Server-Timing`) and W3C Resource Timing (`Timing-Allow-Origin`)
-//! specifications without heap allocation.
-//!
 //! ```
 //! use marbhttp_header_secure::server_timing::{
 //!     encode_server_timing, parse_server_timing, ServerTiming, ServerTimingMetric, TimingAllowOrigin,
@@ -27,12 +24,9 @@
 //! assert!(!tao.allows(b"https://evil.example"));
 //! ```
 
-use crate::{
-    cors::parse_origin,
-    doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked,
-    sink::{write_atomic, write_atomic_slice, write_separated},
-    skip_ows, split_byte_swar, trim_ows, write_quoted_escaped, write_raw_quoted, ByteSink, TypedHeaderName,
-};
+use crate::cors::parse_origin;
+use crate::sink::{write_atomic, write_atomic_slice, write_separated};
+use crate::{doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, skip_ows, split_byte_swar, trim_ows, write_quoted_escaped, write_raw_quoted, ByteSink, TypedHeaderName};
 doc_err_enum! {
     /// Error returned when parsing or encoding `Server-Timing` or `Timing-Allow-Origin` headers.
     #[non_exhaustive]
@@ -73,8 +67,7 @@ pub fn parse_duration_micros(s: &[u8]) -> Option<u64> {
     crate::ret_if!(i == s.len(), Some(micros));
     crate::ret_if!(s[i] != b'.', None);
     i += 1;
-    let frac_start = i;
-    let mut scale = 100u64;
+    let (frac_start, mut scale) = (i, 100u64);
     while i < s.len() {
         let d = s[i].wrapping_sub(b'0');
         crate::ret_if!(d > 9, None);
@@ -102,17 +95,13 @@ impl<'a> ServerTimingMetric<'a> {
     #[inline(always)] const fn new(name: &'a [u8]) -> Self => Self { name, dur: None, desc: None, desc_quoted: false }, "Creates a new [`ServerTimingMetric`] with `name` and no parameters.";
     "Returns `dur` parsed into integer microseconds, or `None` if absent or overflowing `u64`." => dur_micros(&self) -> Option<u64> = self.dur.and_then(parse_duration_micros);
     }
-    #[doc = "Sets the `dur` parameter (decimal milliseconds slice, e.g. `b\"12.5\"`)."]
-    #[inline(always)]
-    pub const fn with_dur(mut self, dur: &'a [u8]) -> Self {
-        self.dur = Some(dur);
-        self
+    crate::const_setters! {
+        #[doc = "Sets the `dur` parameter (decimal milliseconds slice, e.g. `b\"12.5\"`)."] with_dur(dur: &'a [u8]) => dur = Some(dur),
     }
     #[doc = "Sets the `desc` parameter (automatically quoted on encode if not a bare `token`)."]
     #[inline(always)]
     pub const fn with_desc(mut self, desc: &'a [u8]) -> Self {
-        self.desc = Some(desc);
-        self.desc_quoted = false;
+        (self.desc, self.desc_quoted) = (Some(desc), false);
         self
     }
     #[inline]
@@ -155,18 +144,15 @@ impl<'a> ServerTimingMetric<'a> {
         if self.desc.is_none() {
             let total = self.name.len().checked_add(self.dur.map_or(0, |d| 5 + d.len())).ok_or(ServerTimingError::Overflow)?;
             let mut dyn_out = crate::sink::DynSinkRef(out);
-            match self.dur {
-                Some(d) => crate::sink::write_slices::<128>(&mut dyn_out, &[self.name, b";dur=", d])?,
-                None => crate::sink::write_slices::<128>(&mut dyn_out, &[self.name])?,
-            }
+            let slices: &[&[u8]] = if let Some(d) = self.dur { &[self.name, b";dur=", d] } else { &[self.name] };
+            crate::sink::write_slices::<128>(&mut dyn_out, slices)?;
             return Ok(total);
         }
         self.encode_dyn(&mut crate::sink::DynSinkRef(out))
     }
 }
 fn scan_metric<'a>(s: &'a [u8], mut i: usize) -> Result<(ServerTimingMetric<'a>, usize), ServerTimingError> {
-    let len = s.len();
-    let name_start = i;
+    let (len, name_start) = (s.len(), i);
     i = crate::scan_tchar_end(s, i);
     ensure!(i > name_start, ServerTimingError::InvalidName);
     let name = &s[name_start..i];
@@ -202,8 +188,7 @@ fn scan_metric<'a>(s: &'a [u8], mut i: usize) -> Result<(ServerTimingMetric<'a>,
                 dur = Some(pv);
             }
         } else if eq_ascii_ci_fast(pk, b"desc") && desc.is_none() {
-            desc = Some(pv);
-            desc_quoted = quoted;
+            (desc, desc_quoted) = (Some(pv), quoted);
         }
     }
     Ok((ServerTimingMetric { name, dur, desc, desc_quoted }, i))
@@ -242,8 +227,7 @@ fn scan_validated_metric_params<'a>(s: &'a [u8], name: &'a [u8], mut i: usize) -
                 dur = Some(pv);
             }
         } else if eq_ascii_ci_fast(pk, b"desc") && desc.is_none() {
-            desc = Some(pv);
-            desc_quoted = quoted;
+            (desc, desc_quoted) = (Some(pv), quoted);
         }
     }
     ServerTimingMetric { name, dur, desc, desc_quoted }
@@ -261,8 +245,7 @@ impl<'a> Iterator for ServerTimingIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         crate::ret_if!(self.done, None);
         let s = self.raw;
-        let len = s.len();
-        let mut i = self.pos;
+        let (len, mut i) = (s.len(), self.pos);
         while i < len && matches!(s[i], b' ' | b'\t' | b',') {
             i += 1;
         }
@@ -280,8 +263,7 @@ impl<'a> Iterator for ServerTimingIter<'a> {
                     }
                     self.pos = next + 1;
                 } else {
-                    self.pos = len;
-                    self.done = true;
+                    (self.pos, self.done) = (len, true);
                 }
                 Some(Ok(metric))
             }
@@ -302,10 +284,9 @@ crate::pub_getters! {
 pub fn encode_server_timing<S: ByteSink + ?Sized>(metrics: &[ServerTimingMetric<'_>], out: &mut S) -> Result<usize, ServerTimingError> {
     encode_server_timing_dyn(metrics, &mut crate::sink::DynSinkRef(out))
 }
-#[doc = "Validates and transactionally encodes a list of `Timing-Allow-Origin` entries into `out`."]
-#[inline]
-pub fn encode_timing_allow_origin<S: ByteSink + ?Sized>(origins: &[&[u8]], out: &mut S) -> Result<usize, ServerTimingError> {
-    encode_timing_allow_origin_dyn(origins, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    "Validates and transactionally encodes a list of `Timing-Allow-Origin` entries into `out`." =>
+        fn encode_timing_allow_origin[S: crate::ByteSink + ?Sized](origins: &[&[u8]], out: &mut S) -> Result<usize, ServerTimingError>  = encode_timing_allow_origin_dyn(origins, &mut crate::sink::DynSinkRef(out));
 }
 #[inline(never)]
 fn encode_server_timing_dyn(metrics: &[ServerTimingMetric<'_>], out: &mut dyn ByteSink) -> Result<usize, ServerTimingError> {
@@ -343,18 +324,15 @@ impl<'a> ServerTiming<'a> {
     #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw header bytes.";
     #[inline(always)] const iter(&self) -> ServerTimingIter<'a> => parse_server_timing(self.raw), "Returns a zero-copy iterator over all validated [`ServerTimingMetric`] entries.";
     }
-    #[doc = "Transactionally encodes this validated `Server-Timing` header into `out`."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ServerTimingError> {
-        write_atomic_slice(out, self.raw)
+    crate::pub_getters! {
+        "Transactionally encodes this validated `Server-Timing` header into `out`." => sink encode(&self, out) -> Result<usize, ServerTimingError>  = write_atomic_slice(out, self.raw);
     }
     /// Looks up the first metric matching `name` (exact case-sensitive match per W3C Server Timing).
     #[inline]
     pub fn get(&self, name: &[u8]) -> Option<ServerTimingMetric<'a>> {
         let s = self.raw;
         let len = s.len();
-        let nlen = name.len();
-        let mut i = 0usize;
+        let (nlen, mut i) = (name.len(), 0usize);
         while i < len {
             while i < len && matches!(s[i], b' ' | b'\t' | b',') {
                 i += 1;
@@ -402,9 +380,7 @@ impl<'a> TimingAllowOrigin<'a> {
     pub fn parse(input: &'a [u8]) -> Result<Self, ServerTimingError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), ServerTimingError::Empty);
-        let mut count = 0usize;
-        let mut has_star = false;
-        let mut rem = s;
+        let (mut count, mut has_star, mut rem) = (0usize, false, s);
         loop {
             let (seg, rest) = split_byte_swar(rem, b',');
             let tok = trim_ows(seg);

@@ -1,16 +1,5 @@
 //! Protocol-agnostic, sans-IO connection pool and lease manager (`#![no_std]` + `alloc`).
 //!
-//! Manages:
-//! - Exclusive HTTP/1.1 idle connection reuse (LIFO or FIFO) with per-context and global capacity
-//!   bounds, monotonic-timestamp idle TTL eviction, and O(log M) / O(1)-amortized global eviction.
-//! - Multiplexed HTTP/2 and HTTP/3 connections with concurrent stream-slot checkout/release,
-//!   dynamic `SETTINGS_MAX_CONCURRENT_STREAMS` updates, and GOAWAY draining where new requests stop
-//!   routing while in-flight streams finish cleanly.
-//! - Full security/proxy context isolation via [`PoolKey`] (`scheme`, `host`, `port`, TLS SNI,
-//!   ALPN protocol, proxy identity, and caller-supplied TLS/mTLS context fingerprint).
-//! - Integrated [`AltSvcCache`] alternative selection / exponential backoff failure reporting and
-//!   RFC 8336 / RFC 9412 `ORIGIN`-frame connection coalescing.
-//!
 //! ```
 //! use marbhttp_header_secure::altsvc::OriginKey;
 //! use marbhttp_header_secure::pool::{AcquireOutcome, ConnectionPool, PoolConfig, ReuseOrder};
@@ -29,14 +18,11 @@
 //! assert_eq!(pool.acquire(&origin, 20), Ok(AcquireOutcome::Reused(7)));
 //! ```
 
-use crate::{
-    altsvc::{hash_origin_ref, AltSvcCache, CachedAltSvc, OriginKey, OriginKeyRef},
-    arena::{IndexedSlab, IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList, KeyValTable, INTMAP_EMPTY},
-    doc_err_enum, hash_bytes_wy,
-    origin::{OriginPayloadError, OriginPayloadIter},
-    to_ascii_lower_box,
-    uri::parse_origin_tuple,
-};
+use crate::altsvc::{hash_origin_ref, AltSvcCache, CachedAltSvc, OriginKey, OriginKeyRef};
+use crate::arena::{IndexedSlab, IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList, KeyValTable, INTMAP_EMPTY};
+use crate::origin::{OriginPayloadError, OriginPayloadIter};
+use crate::uri::parse_origin_tuple;
+use crate::{doc_err_enum, hash_bytes_wy, to_ascii_lower_box};
 use alloc::{boxed::Box, vec::Vec};
 use core::task::Waker;
 
@@ -93,8 +79,6 @@ fn hash_pool_key_ref(key: PoolKeyRef<'_>, seed: u64) -> u64 {
     }
 }
 /// Full security and proxy isolation key for [`ConnectionPool`] buckets.
-///
-/// Prevents cross-context connection reuse across distinct `(scheme, host, port)`, TLS SNI overrides, negotiated ALPN protocols, upstream proxies, or caller-defined TLS/mTLS/certificate-verification contexts.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PoolKey {
     origin: OriginKey,
@@ -145,8 +129,6 @@ impl PoolKey {
 }
 crate::impl_from!(OriginKey => PoolKey: |origin| Self::from_origin(origin));
 /// Zero-allocation borrowed lookup key for [`ConnectionPool`] buckets.
-///
-/// Matches [`PoolKey`]'s ordering and equality without heap allocations on hot-path lookups.
 #[derive(Clone, Copy, Debug)]
 pub struct PoolKeyRef<'a> {
     origin: OriginKeyRef<'a>,
@@ -407,14 +389,12 @@ impl OriginSet {
     #[inline]
     fn contains_ref(&self, origin: OriginKeyRef<'_>) -> bool {
         crate::ret_if!(self.items.is_empty(), false);
-        let h = hash_origin_ref(origin, self.index.seed());
-        let items = &self.items;
+        let (h, items) = (hash_origin_ref(origin, self.index.seed()), &self.items);
         self.index.find_by(h, |&slot| items[slot as usize].as_ref_key() == origin).is_some()
     }
     #[inline]
     fn insert_with(&mut self, oref: OriginKeyRef<'_>, make: impl FnOnce() -> OriginKey) -> bool {
-        let h = hash_origin_ref(oref, self.index.ensure_seed());
-        let items = &self.items;
+        let (h, items) = (hash_origin_ref(oref, self.index.ensure_seed()), &self.items);
         let (bucket, existed) = self.index.probe_or_grow_fill(h, u32::MAX, |&slot| items[slot as usize].as_ref_key() == oref);
         crate::ret_if!(existed, false);
         let idx = self.items.len() as u32;
@@ -440,10 +420,6 @@ struct MuxEntry<T> {
 }
 impl<T> MuxEntry<T> {
     /// Returns `true` if this multiplexed connection is authoritative for `origin` per RFC 8336 §2.3-2.4.
-    ///
-    /// Before any `ORIGIN` frame is received (`origin_set_initialized == false`), the connection is authoritative for its own origin plus any explicitly registered coalesced origins.
-    /// Once an `ORIGIN` frame has been received (`origin_set_initialized == true`), the connection is ONLY authoritative for origins explicitly present in `coalesced_origins` (even an empty
-    /// `ORIGIN` frame suppresses the connection's own default origin).
     #[inline]
     fn is_authoritative_for(&self, origin: &OriginKey) -> bool {
         let oref = origin.as_ref_key();
@@ -510,8 +486,6 @@ impl<T> OriginBucket<T> {
     }
 }
 /// Parses an RFC 8336 / RFC 9412 ASCII `https` origin serialization (`https://host[:port]`) into a borrowed [`OriginKeyRef`].
-///
-/// Non-`https` schemes are rejected per RFC 8336 §2.1 without allocating.
 #[inline]
 fn parse_ascii_origin_ref(raw: &[u8]) -> Option<OriginKeyRef<'_>> {
     let (scheme, auth, rest) = parse_origin_tuple(raw)?;
@@ -520,7 +494,6 @@ fn parse_ascii_origin_ref(raw: &[u8]) -> Option<OriginKeyRef<'_>> {
     Some(OriginKeyRef::new(scheme, host, auth.port().unwrap_or(443)))
 }
 /// Protocol-agnostic, sans-IO connection pool and lease manager supporting both exclusive HTTP/1.1 and multiplexed HTTP/2 / HTTP/3 connections, zero-allocation hot-path lookups, in-flight dial
-/// coalescing, full security/proxy context isolation, O(1) idle multiplexed eviction, and [`AltSvcCache`] + RFC 8336 `ORIGIN` coalescing/suppression integration.
 #[derive(Debug)]
 pub struct ConnectionPool<T> {
     config: PoolConfig,
@@ -576,8 +549,7 @@ impl<T> ConnectionPool<T> {
     #[inline]
     fn find_bucket_slot(&self, key: PoolKeyRef<'_>) -> Option<(usize, u32)> {
         crate::ret_if!(self.bucket_index.len() == 0, None);
-        let h = hash_pool_key_ref(key, self.bucket_index.seed());
-        let buckets = &self.buckets;
+        let (h, buckets) = (hash_pool_key_ref(key, self.bucket_index.seed()), &self.buckets);
         let idx = self.bucket_index.find_by(h, |&slot| buckets.get(slot).is_some_and(|b| pool_key_ref_eq(b.key.as_ref_key(), key)))?;
         Some((idx, self.bucket_index.vals[idx]))
     }
@@ -774,9 +746,6 @@ impl<T> ConnectionPool<T> {
         self.acquire_key_ref_if(key.as_ref_key(), now_secs, is_alive)
     }
     /// Zero-allocation-lookup variant of [`Self::acquire_key_if`] accepting a borrowed [`PoolKeyRef`].
-    ///
-    /// Pops idle connections in [`PoolConfig::reuse_order`] (LIFO/FIFO) and invokes `is_alive(&mut conn)` on each candidate; unhealthy connections are dropped immediately until a healthy idle connection
-    /// is found or no idle connections remain (in which case an active slot is reserved and [`AcquireOutcome::NeedNew`] is returned).
     pub fn acquire_key_ref_if(&mut self, key: PoolKeyRef<'_>, now_secs: u64, mut is_alive: impl FnMut(&mut T) -> bool) -> Result<AcquireOutcome<T>, PoolError> {
         crate::bail_if!(self.draining, PoolError::Draining);
         let (slot, reused) = if let Some((_, slot)) = self.find_bucket_slot(key) {
@@ -810,8 +779,7 @@ impl<T> ConnectionPool<T> {
     /// Zero-allocation-lookup variant of [`Self::release_key`] accepting a borrowed [`PoolKeyRef`].
     pub fn release_key_ref(&mut self, key: PoolKeyRef<'_>, conn: T, now_secs: u64) -> Option<T> {
         let can_pool = !(self.draining || self.config.max_idle_per_origin == 0 || self.config.max_total_idle == 0 || self.config.idle_timeout_secs == 0);
-        let mut evicted = None;
-        let mut found_slot = self.find_bucket_slot(key).map(|(_, s)| s);
+        let (mut evicted, mut found_slot) = (None, self.find_bucket_slot(key).map(|(_, s)| s));
         if let Some(slot) = found_slot {
             if let Some(bucket) = self.buckets.get_mut(slot)
                 && bucket.active > 0
@@ -844,10 +812,7 @@ impl<T> ConnectionPool<T> {
                 found_slot = None;
             }
         }
-        let slot = match found_slot {
-            Some(s) => s,
-            None => self.insert_new_bucket(key.to_owned_key()),
-        };
+        let slot = found_slot.unwrap_or_else(|| self.insert_new_bucket(key.to_owned_key()));
         self.push_idle_node(slot, conn, now_secs);
         evicted
     }
@@ -866,8 +831,7 @@ impl<T> ConnectionPool<T> {
     }
     /// Evicts up to `max_evictions` expired idle exclusive connections at `now_secs` in O(k) time, without scanning non-expired buckets.
     pub fn evict_expired_bounded(&mut self, now_secs: u64, max_evictions: usize) -> Vec<T> {
-        let mut out = Vec::new();
-        let timeout = self.config.idle_timeout_secs;
+        let (mut out, timeout) = (Vec::new(), self.config.idle_timeout_secs);
         while out.len() < max_evictions {
             let Some(head) = self.global_idle.head() else {
                 break;
@@ -893,9 +857,7 @@ impl<T> ConnectionPool<T> {
             let Some(top) = self.buckets.get(slot).and_then(|b| b.mux_heap.first().copied()) else {
                 return Some(slot);
             };
-            if top.unavailable || !self.mux_conns.get(top.id.0).is_some_and(|e| self.is_mux_idle_expired(e, now_secs)) {
-                return Some(slot);
-            }
+            crate::ret_if!(top.unavailable || !self.mux_conns.get(top.id.0).is_some_and(|e| self.is_mux_idle_expired(e, now_secs)), Some(slot));
             let _ = self.remove_mux_conn(top.id);
         }
     }
@@ -931,9 +893,7 @@ impl<T> ConnectionPool<T> {
         self.prune_slot_at_if_empty(idx, slot);
         out
     }
-    // ------------------------------------------------------------------------
     // Multiplexed HTTP/2 & HTTP/3 connection management & dial coalescing
-    // ------------------------------------------------------------------------
     /// Zero-allocation-lookup variant of [`Self::register_dial_waker`] accepting a borrowed [`PoolKeyRef`].
     pub fn register_dial_waker_ref(&mut self, key: PoolKeyRef<'_>, waker: &Waker) -> bool {
         if let Some((_, slot)) = self.find_bucket_slot(key)
@@ -951,8 +911,7 @@ impl<T> ConnectionPool<T> {
             && let Some(bucket) = self.buckets.get_mut(slot)
         {
             if bucket.dial_in_flight {
-                bucket.in_flight_dial_waiters = bucket.in_flight_dial_waiters.saturating_add(1);
-                self.total_dial_waiters = self.total_dial_waiters.saturating_add(1);
+                (bucket.in_flight_dial_waiters, self.total_dial_waiters) = (bucket.in_flight_dial_waiters.saturating_add(1), self.total_dial_waiters.saturating_add(1));
                 if let Some(w) = waker {
                     bucket.push_dial_waker(w);
                 }
@@ -967,8 +926,7 @@ impl<T> ConnectionPool<T> {
         crate::bail_if!(self.config.max_active_per_origin == 0 || self.config.max_total_mux == 0, PoolError::OriginLimitReached);
         let slot = self.insert_new_bucket(key.to_owned_key());
         if let Some(bucket) = self.buckets.get_mut(slot) {
-            bucket.dial_in_flight = true;
-            bucket.pending_mux_dials = 1;
+            (bucket.dial_in_flight, bucket.pending_mux_dials) = (true, 1);
         }
         self.total_pending_mux_dials += 1;
         Ok(DialOutcome::StartDial)
@@ -987,25 +945,18 @@ impl<T> ConnectionPool<T> {
         (waiters, wakers)
     }
     /// Completes an in-flight dial started via [`Self::begin_dial`], returning the registration result and collected singleflight [`Waker`]s without waking them.
-    ///
-    /// Callers holding a synchronous mutex around [`ConnectionPool`] should drop the lock guard before waking the returned [`Waker`]s to avoid lock convoys and re-entrant deadlocks.
     pub fn finish_dial_taking_wakers(&mut self, key: &PoolKey, conn: T, max_streams: usize, initial_streams: usize, now_secs: u64) -> (Result<DialFinishOutcome<T>, T>, Vec<Waker>) {
         let (waiters, wakers) = self.find_bucket_slot(key.as_ref_key()).map_or((0, Vec::new()), |(_, s)| self.take_dial_state_in_slot(s, false));
         let res = self.register_mux_conn_evicting(key, conn, max_streams, initial_streams, now_secs).map(|(id, evicted_idle)| DialFinishOutcome { id, waiters_notified: waiters, evicted_idle });
         (res, wakers)
     }
     /// Completes an in-flight dial started via [`Self::begin_dial`], registering `conn` as a tracked multiplexed connection, waking all registered singleflight [`Waker`]s, and returning the
-    /// number of coalesced waiters plus any O(1)-evicted idle multiplexed connection when the global `max_total_mux` cap is reached.
-    ///
-    /// Returns `Err(conn)` if the pool is draining or at its global `max_total_mux` cap with no idle multiplexed connection available to evict.
     pub fn finish_dial(&mut self, key: &PoolKey, conn: T, max_streams: usize, initial_streams: usize, now_secs: u64) -> Result<DialFinishOutcome<T>, T> {
         let (res, wakers) = self.finish_dial_taking_wakers(key, conn, max_streams, initial_streams, now_secs);
         wakers.into_iter().for_each(Waker::wake);
         res
     }
     /// Cancels an in-flight dial started via [`Self::begin_dial`], releasing its pending dial slot and returning `(waiters, wakers)` without waking them.
-    ///
-    /// Callers holding a synchronous mutex around [`ConnectionPool`] should drop the lock guard before waking the returned [`Waker`]s to avoid lock convoys and re-entrant deadlocks.
     pub fn cancel_dial_taking_wakers(&mut self, key: &PoolKey) -> (usize, Vec<Waker>) {
         if let Some((idx, slot)) = self.find_bucket_slot(key.as_ref_key()) {
             let res = self.take_dial_state_in_slot(slot, true);
@@ -1016,7 +967,6 @@ impl<T> ConnectionPool<T> {
         }
     }
     /// Cancels an in-flight dial started via [`Self::begin_dial`] (e.g. on TCP/TLS/QUIC failure), releasing its pending dial slot, waking all registered singleflight [`Waker`]s, and returning
-    /// the number of coalesced waiters to wake/fail.
     pub fn cancel_dial(&mut self, key: &PoolKey) -> usize {
         let (waiters, wakers) = self.cancel_dial_taking_wakers(key);
         wakers.into_iter().for_each(Waker::wake);
@@ -1025,8 +975,7 @@ impl<T> ConnectionPool<T> {
     #[inline]
     fn find_coalesce_slot(&self, origin: OriginKeyRef<'_>) -> Option<(usize, u32)> {
         crate::ret_if!(self.coalesce_index.len() == 0, None);
-        let h = hash_origin_ref(origin, self.coalesce_index.seed());
-        let buckets = &self.coalesce_buckets;
+        let (h, buckets) = (hash_origin_ref(origin, self.coalesce_index.seed()), &self.coalesce_buckets);
         let bucket = self.coalesce_index.find_by(h, |&slot| buckets.get(slot).is_some_and(|b| b.origin.as_ref_key() == origin))?;
         Some((bucket, self.coalesce_index.vals[bucket]))
     }
@@ -1037,8 +986,7 @@ impl<T> ConnectionPool<T> {
         if existed {
             let slot = coalesce_index.vals[bucket];
             if let Some(cb) = coalesce_buckets.get_mut(slot) {
-                let mut inserted = false;
-                let next_idx = cb.ids.len() as u32;
+                let (mut inserted, next_idx) = (false, cb.ids.len() as u32);
                 cb.pos.get_or_insert_with(id.0, || {
                     inserted = true;
                     next_idx
@@ -1139,7 +1087,6 @@ impl<T> ConnectionPool<T> {
         best.map(|(id, _)| id)
     }
     /// Finds an existing non-draining HTTPS multiplexed connection with available stream capacity that advertised `key.origin()` via RFC 8336 / RFC 9412 `ORIGIN`, strictly enforcing `https`-only
-    /// same-scheme coalescing, matching `tls_context_id`, `proxy`, (when specified) `alpn`, and RFC 8336 origin-set authority.
     pub fn find_coalesced_mux(&self, key: &PoolKey) -> Option<MuxConnId> {
         crate::ret_if!(key.origin().scheme() != b"https", None);
         let (_, slot) = self.find_coalesce_slot(key.origin().as_ref_key())?;
@@ -1207,19 +1154,15 @@ impl<T> ConnectionPool<T> {
         Ok(MuxAcquireOutcome::NeedNew)
     }
     /// Registers a newly established multiplexed H2/H3 connection `conn` under `key`, returning both its [`MuxConnId`] and any oldest idle multiplexed connection evicted in O(1) to satisfy
-    /// [`PoolConfig::max_total_mux`].
-    ///
-    /// Enforces [`PoolConfig::max_active_per_origin`] when no prior pending dial reservation exists for `key`, returning `Err(conn)` without evicting other origins' idle connections.
     pub fn register_mux_conn_evicting(&mut self, key: &PoolKey, conn: T, max_streams: usize, initial_streams: usize, now_secs: u64) -> Result<(MuxConnId, Option<T>), T> {
         if self.draining || self.config.max_total_mux == 0 {
             self.discard_mux_dial(key);
             return Err(conn);
         }
         let mut found_slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
-        let (has_pending_dial, at_origin_limit) = match found_slot.and_then(|s| self.buckets.get(s)) {
-            Some(b) => (b.pending_mux_dials > 0, self.config.max_active_per_origin == 0 || b.total_active_slots() >= self.config.max_active_per_origin),
-            None => (false, self.config.max_active_per_origin == 0),
-        };
+        let (has_pending_dial, at_origin_limit) = found_slot
+            .and_then(|s| self.buckets.get(s))
+            .map_or((false, self.config.max_active_per_origin == 0), |b| (b.pending_mux_dials > 0, self.config.max_active_per_origin == 0 || b.total_active_slots() >= self.config.max_active_per_origin));
         crate::bail_if!(!has_pending_dial && at_origin_limit, conn);
         let mut evicted_idle = None;
         if self.mux_conns.len() >= self.config.max_total_mux {
@@ -1305,8 +1248,6 @@ impl<T> ConnectionPool<T> {
         true
     }
     /// Releases one finished stream slot on multiplexed connection `id` at `now_secs`.
-    ///
-    /// If `id` is in [`MuxConnState::Draining`] (due to `GOAWAY` or pool drain) and its final active stream just finished, the connection is removed and returned as [`MuxReleaseOutcome::Drained`].
     pub fn release_mux_stream(&mut self, id: MuxConnId, now_secs: u64) -> MuxReleaseOutcome<T> {
         let (should_drain_remove, became_idle, active_streams, bucket_slot, heap_pos, updated) = {
             let Some(entry) = self.mux_conns.get_mut(id.0) else {
@@ -1333,9 +1274,6 @@ impl<T> ConnectionPool<T> {
         MuxReleaseOutcome::StillActive { active_streams }
     }
     /// Transitions multiplexed connection `id` into [`MuxConnState::Draining`] (e.g. upon receiving HTTP/2 or HTTP/3 `GOAWAY`), stopping new stream checkouts while letting in-flight streams finish.
-    ///
-    /// If no streams are currently active on `id`, immediately removes and returns `Some(conn)` for closure. Otherwise returns `None`, and the connection will be returned from [`Self::release_mux_stream`]
-    /// as [`MuxReleaseOutcome::Drained`] once its final active stream completes.
     pub fn mark_mux_goaway(&mut self, id: MuxConnId) -> Option<T> {
         let (remove_now, bucket_slot, pos, updated) = {
             let entry = self.mux_conns.get_mut(id.0)?;
@@ -1382,20 +1320,14 @@ impl<T> ConnectionPool<T> {
         self.prune_slot_if_empty(entry.bucket_slot);
         Some(entry.conn)
     }
-    // ------------------------------------------------------------------------
     // ORIGIN coalescing & AltSvcCache integration
-    // ------------------------------------------------------------------------
     /// Registers additional authoritative `https` origins that an HTTPS multiplexed connection `id` may serve (e.g. from TLS SAN + DNS or an RFC 8336 / RFC 9412 `ORIGIN` frame).
-    ///
-    /// Non-`https` origins are ignored, non-`https` connections cannot participate in coalescing, and insertions stop once [`PoolConfig::max_coalesced_origins_per_conn`] or
-    /// [`PoolConfig::max_total_coalesced_origins`] is reached. Returns `false` if `id` is not found in the pool or is not an `https` connection.
     pub fn register_coalesced_origins(&mut self, id: MuxConnId, origins: &[OriginKey]) -> bool {
         let Some(entry) = self.mux_conns.get_mut(id.0) else {
             return false;
         };
         crate::ret_if!(entry.key.origin().scheme() != b"https", false);
-        let max_per_conn = self.config.max_coalesced_origins_per_conn;
-        let max_total = self.config.max_total_coalesced_origins;
+        let (max_per_conn, max_total) = (self.config.max_coalesced_origins_per_conn, self.config.max_total_coalesced_origins);
         for origin in origins {
             crate::brk_if!(entry.coalesced_origins.len() >= max_per_conn || self.total_coalesced_entries >= max_total);
             if origin.scheme() == b"https" && entry.coalesced_origins.insert_with(origin.as_ref_key(), || origin.clone()) {
@@ -1408,17 +1340,6 @@ impl<T> ConnectionPool<T> {
         true
     }
     /// Parses an RFC 8336 (HTTP/2) or RFC 9412 (HTTP/3) `ORIGIN` frame payload and updates the Origin Set for HTTPS multiplexed connection `id`.
-    ///
-    /// Per RFC 8336 §2.1, §2.3-2.4:
-    /// - Unknown connection IDs and non-`https` (cleartext) connections are ignored immediately
-    ///   without parsing or allocating, and cleartext connections never participate in coalescing.
-    /// - Receiving an `ORIGIN` frame on an `https` connection (even with an empty payload)
-    ///   initializes the connection's Origin Set, suppressing implicit authority for the connection's default origin unless explicitly listed in an `ORIGIN` frame.
-    /// - Individual unparseable or non-`https` origin entries are ignored.
-    /// - Newly registered origins are strictly capped by [`PoolConfig::max_coalesced_origins_per_conn`]
-    ///   and [`PoolConfig::max_total_coalesced_origins`] without intermediate heap allocations.
-    ///
-    /// Returns the number of newly registered `https` origins, or [`OriginPayloadError::Truncated`] if the length-prefixed frame payload on a tracked `https` connection is truncated.
     pub fn register_coalesced_origin_frame(&mut self, id: MuxConnId, origin_frame_payload: &[u8]) -> Result<usize, OriginPayloadError> {
         let Some(entry) = self.mux_conns.get_mut(id.0) else {
             return Ok(0);
@@ -1429,10 +1350,8 @@ impl<T> ConnectionPool<T> {
             let _ = item?;
         }
         entry.origin_set_initialized = true;
-        let max_per_conn = self.config.max_coalesced_origins_per_conn;
-        let max_total = self.config.max_total_coalesced_origins;
-        let mut remaining = max_per_conn.saturating_sub(entry.coalesced_origins.len()).min(max_total.saturating_sub(self.total_coalesced_entries));
-        let mut added = 0usize;
+        let (max_per_conn, max_total) = (self.config.max_coalesced_origins_per_conn, self.config.max_total_coalesced_origins);
+        let (mut remaining, mut added) = (max_per_conn.saturating_sub(entry.coalesced_origins.len()).min(max_total.saturating_sub(self.total_coalesced_entries)), 0usize);
         if remaining > 0 {
             for item in OriginPayloadIter::new(origin_frame_payload) {
                 let Ok(raw) = item else {
@@ -1468,18 +1387,11 @@ impl<T> ConnectionPool<T> {
         }
     }
     /// Selects and acquires a multiplexed stream slot for `base_key` using integrated `ORIGIN` coalescing/suppression and [`AltSvcCache`] lookup:
-    ///
-    /// 1. If `preferred_protocols` is non-empty and `alt_svc` has a healthy alternative with a strictly higher protocol preference than `base_key`'s existing connection (e.g., upgrading
-    ///    from an active HTTP/2 connection to HTTP/3), selects or dials the `Alt-Svc` alternative first (falling back to reusing the active connection if the alternative is at capacity).
-    /// 2. Reuses an existing healthy, RFC 8336-authoritative multiplexed connection directly matching `base_key`. 3. Reuses a security-context-compatible `ORIGIN`-coalesced multiplexed connection.
-    /// 4. Consults `alt_svc.best_alternative(base_key.origin(), preferred_protocols, now_secs)` and derives an alternative [`PoolKey`] preserving `base_key`'s TLS SNI (origin host),
-    ///    proxy identity, and `tls_context_id` per RFC 7838 §2.1. 5. Falls back to reserving a new dial slot for `base_key`.
     pub fn select_and_acquire_mux(&mut self, base_key: &PoolKey, alt_svc: &AltSvcCache, preferred_protocols: &[&[u8]], now_secs: u64) -> Result<AltSvcPoolDecision, PoolError> {
         crate::bail_if!(self.draining, PoolError::Draining);
         let base_slot = self.evict_expired_mux_in_slot(base_key.as_ref_key(), now_secs);
         let existing_id = base_slot.and_then(|s| self.select_mux_in_slot(s, base_key.origin()));
-        let best_alt = alt_svc.best_alternative(base_key.origin(), preferred_protocols, now_secs);
-        let mut alt_attempted = false;
+        let (best_alt, mut alt_attempted) = (alt_svc.best_alternative(base_key.origin(), preferred_protocols, now_secs), false);
         if !preferred_protocols.is_empty()
             && let Some(alt) = best_alt
         {
@@ -1525,9 +1437,6 @@ impl<T> ConnectionPool<T> {
         Ok(AltSvcPoolDecision::OriginNeedNew { target_key: base_key.clone() })
     }
     /// Reports a failed dial or handshake to an `Alt-Svc` target selected by [`Self::select_and_acquire_mux`]: releases the pending dial slot on `failed_key` and records exponential backoff in `alt_svc`
-    /// (including H3 origin backoff when `failed_key.alpn()` is `"h3"` / `"h3-*"`).
-    ///
-    /// Returns the monotonic timestamp until which the failed alternative is cooled down.
     pub fn report_alt_svc_failure(&mut self, origin: &OriginKey, failed_key: &PoolKey, alt_svc: &mut AltSvcCache, now_secs: u64) -> u64 {
         self.discard_mux_dial(failed_key);
         let proto = failed_key.alpn().unwrap_or(b"");
@@ -1540,7 +1449,6 @@ impl<T> ConnectionPool<T> {
         until
     }
     /// Initiates graceful drain: rejects future acquisitions, drains and returns all currently idle exclusive and idle multiplexed connections, and transitions any active multiplexed connections
-    /// into [`MuxConnState::Draining`] so they are returned once their active streams finish.
     pub fn start_drain(&mut self) -> Vec<T> {
         self.draining = true;
         let mut out = Vec::with_capacity(self.total_idle);

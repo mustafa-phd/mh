@@ -1,24 +1,13 @@
 //! Shared internal HTTP/2 and HTTP/3 protocol primitives separated from header/arena storage.
-//!
-//! Houses RFC 9218 stream priority scheduling (`UrgencyBuckets`, `SlabPriorityScheduler`),
-//! stream-table directories and LRU state (`SeededDirectDir`, `BlockedQueue`, `InactiveLruTable`),
-//! HPACK/QPACK section/template/tail-value caches (`Lru4`, `Lru4SectionArena`, `TailCacheEntry`,
-//! `SecKv`, `EncSecSlot`, `TplBase`, `TemplateSet`, `ValWireTable`), and zero-copy single-pass
-//! `HeaderMap` outbound bridging helpers.
 
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 
-use crate::{
-    _swar::{copy_lower_ascii_swar, has_ascii_upper, hash_bytes_wy},
-    arena::{IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList},
-    binary_http::should_skip_head_entry,
-    codec::{copy_short_inline, eq_bytes_eqlen, push_str_slice, IndexingMode},
-    HeaderMap,
-};
-
-// ---------------------------------------------------------------------------
+use crate::_swar::{copy_lower_ascii_swar, has_ascii_upper, hash_bytes_wy};
+use crate::arena::{IntMap, IntrusiveKey, IntrusiveLink, IntrusiveList};
+use crate::binary_http::should_skip_head_entry;
+use crate::codec::{copy_short_inline, eq_bytes_eqlen, push_str_slice, IndexingMode};
+use crate::HeaderMap;
 // RFC 9218 O(1) Priority Scheduling
-// ---------------------------------------------------------------------------
 /// 8-bucket (`0..=7`) O(1) RFC 9218 intrusive urgency queue with a non-empty bitmask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UrgencyBuckets<K: IntrusiveKey> {
@@ -200,8 +189,7 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
     #[inline]
     pub fn push(&mut self, key: K, priority: crate::ExtensiblePriority) {
         crate::ret_if!(self.reprioritize(key, priority));
-        let u = priority.urgency.min(7);
-        let reuse = self.free_head != u32::MAX;
+        let (u, reuse) = (priority.urgency.min(7), self.free_head != u32::MAX);
         let idx = if reuse {
             let i = self.free_head;
             self.free_head = self.nodes[i as usize].link.next;
@@ -225,8 +213,7 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
         let Some(&idx) = self.index.get(key.into()) else {
             return false;
         };
-        let u = priority.urgency.min(7);
-        let n = self.nodes[idx as usize];
+        let (u, n) = (priority.urgency.min(7), self.nodes[idx as usize]);
         self.nodes[idx as usize].urgency = u;
         self.nodes[idx as usize].incremental = priority.incremental;
         if n.state == SchedState::Active && n.urgency != u {
@@ -241,8 +228,7 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
         let Some(idx) = self.index.remove(key.into()) else {
             return false;
         };
-        let n = self.nodes[idx as usize];
-        let link = self.take_link(idx);
+        let (n, link) = (self.nodes[idx as usize], self.take_link(idx));
         match n.state {
             SchedState::Active => {
                 self.buckets.unlink_links(n.urgency as usize, link, &mut *self.nodes, Self::node_link);
@@ -309,8 +295,7 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
     pub fn drain_pending_recheck(&mut self, mut decide: impl FnMut(K) -> PendingRecheckAction) {
         while let Some(idx) = self.pending_recheck.head() {
             let n = self.nodes[idx as usize];
-            let action = decide(n.key);
-            let link = self.take_link(idx);
+            let (action, link) = (decide(n.key), self.take_link(idx));
             self.pending_recheck.unlink_links(link, &mut *self.nodes, Self::node_link);
             match action {
                 PendingRecheckAction::Unblock => {
@@ -372,9 +357,7 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
         (self.free_head, self.buckets, self.blocked, self.pending_recheck, self.active_len, self.blocked_len) = (u32::MAX, UrgencyBuckets::EMPTY, IntrusiveList::EMPTY, IntrusiveList::EMPTY, 0, 0);
     }
 }
-// ---------------------------------------------------------------------------
 // CursorBuf, SeededDirectDir, Cold Box Helpers, BlockedQueue, InactiveLruTable
-// ---------------------------------------------------------------------------
 /// Reusable byte queue backed by a `Vec<u8>` with a moving read head and lazy compaction.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
@@ -548,8 +531,7 @@ impl SeededDirectDir {
     #[inline(never)]
     pub fn rebuild(&mut self, next_len: usize, hash_seed: u64, mut for_each_live: impl FnMut(&mut dyn FnMut(u32, u32))) {
         let cap = next_len.next_power_of_two().max(64);
-        self.dir_mask = (cap - 1) as u32;
-        self.dir_shift = (32 - cap.trailing_zeros()) as u8;
+        (self.dir_mask, self.dir_shift) = ((cap - 1) as u32, (32 - cap.trailing_zeros()) as u8);
         self.dir.clear();
         self.dir.resize(cap, u32::MAX);
         if let Some(ix) = self.index.as_deref_mut() {
@@ -728,9 +710,7 @@ impl<T: PackedU16> InactiveLruTable<T> {
         }
     }
 }
-// ---------------------------------------------------------------------------
 // 4-Way LRU Section Arena & SWAR / Bounded-Eq / Tail-Cache Helpers
-// ---------------------------------------------------------------------------
 /// Compact 4-way LRU ordering state.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
@@ -777,8 +757,7 @@ impl ArenaSpan {
 fn compact_vec_in_place<T: Copy>(buf: &mut Vec<T>, spans: &mut [ArenaSpan]) {
     let n = spans.len();
     for i in 1..n {
-        let cur = spans[i];
-        let mut j = i;
+        let (cur, mut j) = (spans[i], i);
         while j > 0 && spans[j - 1].off > cur.off {
             spans[j] = spans[j - 1];
             j -= 1;
@@ -1044,8 +1023,7 @@ impl<const K: usize, const V: usize> TailCacheEntry<K, V> {
     #[cold]
     #[inline(never)]
     pub fn insert_with_flags<const SLOTS: usize>(slot: &mut Option<Box<[Self]>>, idx0: usize, tag: u16, key: &[u8], val: &[u8], flags: u8) {
-        let table = slot.get_or_insert_with(|| alloc_boxed_slice_cold(Self::EMPTY, SLOTS));
-        let mut dst = idx0 & (SLOTS - 1);
+        let (table, mut dst) = (slot.get_or_insert_with(|| alloc_boxed_slice_cold(Self::EMPTY, SLOTS)), idx0 & (SLOTS - 1));
         for p in 0..4 {
             let i = (idx0 + p) & (SLOTS - 1);
             if table[i].tag == 0 {
@@ -1063,63 +1041,36 @@ impl<const K: usize, const V: usize> TailCacheEntry<K, V> {
 #[doc(hidden)]
 #[inline(always)]
 pub fn check_or_insert_recent<const N: usize>(table: &mut [u16; N], sig: u64) -> bool {
-    let idx = ((sig >> 12) as usize) & (N - 1);
-    let tag = (sig as u16) | 1;
+    let (idx, tag) = (((sig >> 12) as usize) & (N - 1), (sig as u16) | 1);
     let seen = table[idx] == tag;
     table[idx] = tag;
     seen
 }
-// ---------------------------------------------------------------------------
 // Shared QPACK/HPACK Section, Template & Value-Wire Cache Primitives
-// ---------------------------------------------------------------------------
-/// Maximum headers cached in a [`SecKv`] template block.
-#[doc(hidden)]
-pub const SEC_KV_HDR_MAX: usize = 24;
-/// Maximum header name length stored in [`SecKv`].
-#[doc(hidden)]
-pub const SEC_KV_NAME_MAX: usize = 24;
-/// Maximum header value length stored in [`SecKv`].
-#[doc(hidden)]
-pub const SEC_KV_VAL_MAX: usize = 192;
-/// Total byte capacity of a [`SecKv`] backing buffer.
-#[doc(hidden)]
-pub const SEC_KV_USABLE: usize = 512;
-/// Maximum literal header name length cached in a [`TplBase`].
-#[doc(hidden)]
-pub const LIT_NAME_MAX: usize = 24;
-/// Maximum encoded wire length of a variable header name in [`TplBase`].
-#[doc(hidden)]
-pub const LIT_NAME_WIRE_MAX: usize = 28;
-/// Maximum headers supported by the stack-packed outbound `HeaderMap` bridge and section caches.
-#[doc(hidden)]
-pub const ENC_SEC_HDR_MAX: usize = 32;
-/// Maximum total KV bytes cached in an [`EncSecSlot`].
-#[doc(hidden)]
-pub const ENC_SEC_KV_MAX: usize = 4096;
-/// Number of template slots in a [`TemplateSet`].
-#[doc(hidden)]
-pub const TPL_SLOTS: usize = 4;
-/// Number of sets in a [`ValWireTable`].
-#[doc(hidden)]
-pub const VAL_WIRE_SETS: usize = 64;
-/// Number of ways per set in a [`ValWireTable`].
-#[doc(hidden)]
-pub const VAL_WIRE_WAYS: usize = 4;
-/// Maximum unencoded value length cached in a [`ValWireSlot`].
-#[doc(hidden)]
-pub const VAL_WIRE_MAX: usize = 30;
-/// Maximum wire-encoded value length cached in a [`ValWireSlot`].
-#[doc(hidden)]
-pub const VAL_WIRE_ENC_MAX: usize = 31;
-/// Compact key/value storage for cached header-section templates.
-#[doc(hidden)]
-#[repr(C)]
-#[derive(Clone, Debug)]
-pub struct SecKv {
-    /// `(offset, name_len, value_len)` metadata per cached header.
-    pub meta: [(u16, u8, u8); SEC_KV_HDR_MAX],
-    /// Contiguous backing byte slab.
-    pub bytes: Box<[u8]>,
+crate::pub_consts! {
+    "Maximum headers cached in a [`SecKv`] template block." => SEC_KV_HDR_MAX: usize = 24;
+    "Maximum header name length stored in [`SecKv`]." => SEC_KV_NAME_MAX: usize = 24;
+    "Maximum header value length stored in [`SecKv`]." => SEC_KV_VAL_MAX: usize = 192;
+    "Total byte capacity of a [`SecKv`] backing buffer." => SEC_KV_USABLE: usize = 512;
+    "Maximum literal header name length cached in a [`TplBase`]." => LIT_NAME_MAX: usize = 24;
+    "Maximum encoded wire length of a variable header name in [`TplBase`]." => LIT_NAME_WIRE_MAX: usize = 28;
+    "Maximum headers supported by the stack-packed outbound `HeaderMap` bridge and section caches." => ENC_SEC_HDR_MAX: usize = 32;
+    "Maximum total KV bytes cached in an [`EncSecSlot`]." => ENC_SEC_KV_MAX: usize = 4096;
+    "Number of template slots in a [`TemplateSet`]." => TPL_SLOTS: usize = 4;
+    "Number of sets in a [`ValWireTable`]." => VAL_WIRE_SETS: usize = 64;
+    "Number of ways per set in a [`ValWireTable`]." => VAL_WIRE_WAYS: usize = 4;
+    "Maximum unencoded value length cached in a [`ValWireSlot`]." => VAL_WIRE_MAX: usize = 30;
+    "Maximum wire-encoded value length cached in a [`ValWireSlot`]." => VAL_WIRE_ENC_MAX: usize = 31;
+}
+crate::doc_struct! {
+    /// Compact key/value storage for cached header-section templates.
+    #[doc(hidden)]
+    #[repr(C)]
+    #[derive(Clone, Debug)]
+    pub struct SecKv {
+        meta: [(u16, u8, u8); SEC_KV_HDR_MAX] => "`(offset, name_len, value_len)` metadata per cached header.";
+        bytes: Box<[u8]> => "Contiguous backing byte slab.";
+    }
 }
 /// Extra per-slot metadata stored inside an [`EncSecSlot`].
 #[doc(hidden)]
@@ -1168,8 +1119,7 @@ impl<E: EncSlotExtra> Lru4ArenaSlot for EncSecSlot<E> {
     #[inline(always)]
     fn set_buf_off(&mut self, new_off: usize) {
         let kv_len = self.wire_off.saturating_sub(self.kv_off);
-        self.kv_off = new_off as u32;
-        self.wire_off = (new_off as u32) + kv_len;
+        (self.kv_off, self.wire_off) = (new_off as u32, (new_off as u32) + kv_len);
     }
     #[inline(always)]
     fn set_aux_off(&mut self, new_off: usize) {
@@ -1390,8 +1340,7 @@ impl ValWireTable {
         crate::ret_if!(!push_str_slice(buf, pos, value, (127, 0x80, 0x00), use_huff), false);
         let (vl, wl) = (value.len(), *pos - start);
         if wl <= VAL_WIRE_ENC_MAX {
-            let set_idx = ((val_hash ^ u64::from(use_huff)) & (VAL_WIRE_SETS as u64 - 1)) as usize;
-            let tbl = cache.get_or_insert_with(Self::alloc_boxed);
+            let (set_idx, tbl) = (((val_hash ^ u64::from(use_huff)) & (VAL_WIRE_SETS as u64 - 1)) as usize, cache.get_or_insert_with(Self::alloc_boxed));
             let sbase = set_idx * VAL_WIRE_WAYS;
             let set = &mut tbl.slots[sbase..sbase + VAL_WIRE_WAYS];
             let victim = set.iter().position(|s| s.wire_len == 0).or_else(|| set.iter().position(|s| (s.flags & 2) == 0)).unwrap_or_else(|| {
@@ -1483,10 +1432,9 @@ impl TplBase {
             && (self.pfx_hdr_len as usize) + 1 + (self.sfx_hdr_len as usize) == headers.len()
             && kv_matches_split(&self.kv, &headers[..self.pfx_hdr_len as usize], &headers[self.pfx_hdr_len as usize + 1..])
     }
-    #[doc = "Returns `true` if `name` matches the variable header name."]
-    #[inline(always)]
-    pub fn var_name_matches(&self, name: &[u8]) -> bool {
-        self.var_name_wire_len != 0 && (self.var_name_len as usize) == name.len() && eq_bytes_eqlen(&self.var_name[..name.len()], name)
+    crate::pub_getters! {
+        #[inline(always)] var_name_matches(&self, name: &[u8]) -> bool  =>
+            self.var_name_wire_len != 0 && (self.var_name_len as usize) == name.len() && eq_bytes_eqlen(&self.var_name[..name.len()], name), "Returns `true` if `name` matches the variable header name.";
     }
     /// Emits the variable header name wire prefix and value into `buf[*pos..]`.
     #[inline(always)]
@@ -1595,16 +1543,12 @@ pub fn fast_val_hash(value: &[u8], seed: u64) -> u64 {
         hash_bytes_wy::<false>(value, seed)
     }
 }
-// ---------------------------------------------------------------------------
 // Zero-Copy Single-Pass HeaderMap Outbound Bridge (H1 -> H2 / H3)
-// ---------------------------------------------------------------------------
-/// Iterates `prefix` followed by all outbound entries of `headers`, skipping `Host`/`Protocol` as requested,
-/// lowercasing custom names only when `HeaderMap`'s O(1) `_all_custom_names_lowercase()` flag is `false`.
+/// Iterates `prefix` followed by all outbound entries of `headers`, skipping `Host`/`Protocol` as requested, lowercasing custom names only when `HeaderMap`'s O(1) `_all_custom_names_lowercase()` flag is `false`.
 #[doc(hidden)]
 #[inline]
 pub fn for_each_header_map_entry<'a>(prefix: &[(&'a [u8], &'a [u8])], headers: &'a HeaderMap, (skip_host, skip_protocol): (bool, bool), mut emit: impl FnMut(&[u8], &'a [u8], IndexingMode)) {
-    let all_lower = headers._all_custom_names_lowercase();
-    let mut lower_buf = crate::sink::StackSpillBuf::<64>::new();
+    let (all_lower, mut lower_buf) = (headers._all_custom_names_lowercase(), crate::sink::StackSpillBuf::<64>::new());
     for &(k, v) in prefix {
         emit(k, v, IndexingMode::Indexed);
     }
@@ -1658,9 +1602,6 @@ fn with_header_map_stack_slow<R>(prefix: &[(&[u8], &[u8])], headers: &HeaderMap,
     Some(on_packed(&stack_pairs[..n], sens_mask))
 }
 /// Zero-allocation stack-packed `HeaderMap` outbound bridge for up to [`ENC_SEC_HDR_MAX`] headers.
-///
-/// Exploits `HeaderMap::_all_custom_names_lowercase()` so pre-lowercased H1/H2/H3 maps incur zero byte copies or lowercasing passes. Returns `None` if total headers exceed [`ENC_SEC_HDR_MAX`] or
-/// lowercase scratch exceeds 256 bytes.
 #[doc(hidden)]
 #[inline]
 pub fn with_header_map_stack<R>(prefix: &[(&[u8], &[u8])], headers: &HeaderMap, (skip_host, skip_protocol): (bool, bool), on_packed: impl FnOnce(&[(&[u8], &[u8])], u32) -> R) -> Option<R> {

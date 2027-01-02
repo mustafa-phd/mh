@@ -1,10 +1,5 @@
 //! Cross-protocol RFC 8470 `Early-Data` header and `425 Too Early` 0-RTT replay protection.
 //!
-//! Provides `#![no_std]`, zero-allocation primitives usable across HTTP/1.1, HTTP/2, and HTTP/3
-//! servers and intermediaries to parse/emit the `Early-Data: 1` header field (RFC 8470 §5.1),
-//! evaluate 0-RTT replay risk against a configurable [`EarlyDataPolicy`], and construct
-//! `425 Too Early` responses (RFC 8470 §5.2).
-//!
 //! ```
 //! use marbhttp_header_secure::early_data::{
 //!     encode_too_early_http1, EarlyData, EarlyDataDecision, EarlyDataPolicy, EarlyDataRequest,
@@ -31,10 +26,9 @@
 //! assert_eq!(sink.as_slice(), b"HTTP/1.1 425 Too Early\r\ncontent-length: 0\r\n\r\n");
 //! ```
 
-use crate::{doc_err_enum, ensure, eq_ascii_ci_fast, sink::write_atomic, trim_ows, ByteSink, CombinableTypedHeader, SinkOverflow, TypedHeaderName};
-/// RFC 8470 §5.2 `425 Too Early` HTTP status code.
-pub const TOO_EARLY_STATUS: u16 = 425;
+use crate::{doc_err_enum, ensure, eq_ascii_ci_fast, sink::write_atomic, trim_ows, CombinableTypedHeader, SinkOverflow, TypedHeaderName};
 crate::pub_consts! {
+    "RFC 8470 §5.2 `425 Too Early` HTTP status code." => TOO_EARLY_STATUS: u16 = 425;
     "Canonical lowercase RFC 8470 `Early-Data` header name bytes." => EARLY_DATA_HEADER_NAME: &[u8] = b"early-data";
     "Minimal HTTP/2 and HTTP/3 `:status` + `content-length` header pairs for a `425 Too Early` response." => TOO_EARLY_H2_H3_HEADERS: [(&[u8], &[u8]); 2] = [(b":status", b"425"), (b"content-length", b"0")];
     "Pre-formatted HTTP/1.1 `425 Too Early` response head with zero-length body." => TOO_EARLY_HTTP1_RESPONSE: &[u8] = b"HTTP/1.1 425 Too Early\r\ncontent-length: 0\r\n\r\n";
@@ -67,10 +61,9 @@ impl EarlyData {
     crate::pub_getters! {
     #[inline(always)] const as_bytes(&self) -> &'static [u8] => Self::VALUE, "Returns the canonical wire value bytes (`b\"1\"`).";
     }
-    #[doc = "Transactionally encodes `1` into `out`, returning the number of bytes written (`1`)."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        write_atomic(out, |s| s.try_extend_from_slice(Self::VALUE))
+    crate::pub_getters! {
+        "Transactionally encodes `1` into `out`, returning the number of bytes written (`1`)." =>
+            sink encode(&self, out) -> Result<usize, SinkOverflow>  = write_atomic(out, |s| s.try_extend_from_slice(Self::VALUE));
     }
 }
 crate::typed::impl_typed_headers! {
@@ -99,10 +92,9 @@ crate::pub_getters! {
 #[inline(always)] const fn can_retry_after_425(was_sent_in_early_data: bool) -> bool => was_sent_in_early_data,
         "Returns `true` if a client receiving `425 Too Early` may automatically retry the request after the TLS handshake completes (RFC 8470 §5.2: only when the request was sent in early data).";
 }
-#[doc = "Transactionally writes a minimal HTTP/1.1 `425 Too Early` response (`content-length: 0`) into `out`."]
-#[inline]
-pub fn encode_too_early_http1<S: ByteSink + ?Sized>(out: &mut S) -> Result<usize, SinkOverflow> {
-    write_atomic(out, |s| s.try_extend_from_slice(TOO_EARLY_HTTP1_RESPONSE))
+crate::pub_getters! {
+    "Transactionally writes a minimal HTTP/1.1 `425 Too Early` response (`content-length: 0`) into `out`." =>
+        fn encode_too_early_http1[S: crate::ByteSink + ?Sized](out: &mut S) -> Result<usize, SinkOverflow>  = write_atomic(out, |s| s.try_extend_from_slice(TOO_EARLY_HTTP1_RESPONSE));
 }
 crate::doc_enum! {
     /// Reason a request carrying 0-RTT early data was rejected with `425 Too Early`.

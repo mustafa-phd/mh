@@ -1,8 +1,5 @@
 //! RFC 9209 `Proxy-Status` HTTP header field parser and encoder.
 //!
-//! Provides a fast single-pass RFC 9209 / RFC 9651 Structured Field List parser and transactional
-//! encoder shared across HTTP/1.1, HTTP/2, and HTTP/3 (including MASQUE) crates.
-//!
 //! ```
 //! # #[cfg(feature = "alloc")]
 //! # {
@@ -30,7 +27,6 @@ use crate::{
     sink::stage_atomic,
     ByteSink,
 };
-
 /// Lowercase HTTP header name for RFC 9209 `Proxy-Status`.
 pub const PROXY_STATUS_HEADER: &[u8] = b"proxy-status";
 /// Maximum number of `Proxy-Status` hops accepted by [`parse_proxy_status`] (RFC 9209).
@@ -285,18 +281,15 @@ pub fn encode_proxy_status_entry<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<
     encode_proxy_status_dyn(core::slice::from_ref(entry), &mut as_dyn_sink(out))
 }
 #[cfg(feature = "alloc")]
-#[doc = "Transactionally encodes a non-empty slice of [`ProxyStatusEntry`] hops as an RFC 9209 `Proxy-Status` Structured Field List into `out`."]
-#[inline(always)]
-pub fn encode_proxy_status<S: ByteSink + ?Sized>(entries: &[ProxyStatusEntry<'_>], out: &mut S) -> Result<usize, ProxyStatusError> {
-    encode_proxy_status_dyn(entries, &mut as_dyn_sink(out))
+crate::pub_getters! {
+    #[inline(always)] "Transactionally encodes a non-empty slice of [`ProxyStatusEntry`] hops as an RFC 9209 `Proxy-Status` Structured Field List into `out`." =>
+        fn encode_proxy_status[S: crate::ByteSink + ?Sized](entries: &[ProxyStatusEntry<'_>], out: &mut S) -> Result<usize, ProxyStatusError>  = encode_proxy_status_dyn(entries, &mut as_dyn_sink(out));
 }
 #[cfg(feature = "alloc")]
 #[inline]
 fn decode_sfv_str<'a>(raw: &'a [u8]) -> Result<Cow<'a, str>, ProxyStatusError> {
     crate::ensure!(raw.len() <= MAX_PROXY_STATUS_PARAM_LEN, ProxyStatusError::InvalidHeaderValue);
-    if !raw.contains(&b'\\') {
-        return core::str::from_utf8(raw).map(Cow::Borrowed).map_err(|_| ProxyStatusError::InvalidHeaderValue);
-    }
+    crate::ret_if!(!raw.contains(&b'\\'), core::str::from_utf8(raw).map(Cow::Borrowed).map_err(|_| ProxyStatusError::InvalidHeaderValue));
     let mut buf = Vec::with_capacity(raw.len());
     sfv::unescape_string(raw, &mut buf).map_err(map_sfv_err)?;
     String::from_utf8(buf).map(Cow::Owned).map_err(|_| ProxyStatusError::InvalidHeaderValue)
@@ -343,8 +336,7 @@ fn decode_next_proto_b64<'a>(raw: &[u8]) -> Result<Cow<'a, [u8]>, ProxyStatusErr
 #[cfg(feature = "alloc")]
 fn parse_proxy_status_long<'a>(header_value: &'a [u8], on_entry: &mut dyn FnMut(ProxyStatusEntry<'a>)) -> Result<usize, ProxyStatusError> {
     crate::ensure!(header_value.len() <= MAX_PROXY_STATUS_HEADER_LEN, ProxyStatusError::InvalidHeaderValue);
-    let trimmed = crate::trim_ows(header_value);
-    let mut count = 0usize;
+    let (trimmed, mut count) = (crate::trim_ows(header_value), 0usize);
     for member in sfv::parse_list(trimmed) {
         crate::ensure!(count < MAX_PROXY_STATUS_ENTRIES, ProxyStatusError::InvalidHeaderValue);
         let ListMember::Item(item) = member.map_err(map_sfv_err)? else {
@@ -403,10 +395,6 @@ pub fn parse_proxy_status_with<'a>(header_value: &'a [u8], mut on_entry: impl Fn
 }
 #[cfg(feature = "alloc")]
 /// Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass.
-///
-/// Extracts each proxy hop (Token or String) and known parameters (`error`, `next-hop`, `next-protocol`,
-/// `received-status`, `details`, `rcode`), tolerating unknown extension parameters and unknown `error` tokens while
-/// enforcing DoS bounds ([`MAX_PROXY_STATUS_HEADER_LEN`], [`MAX_PROXY_STATUS_ENTRIES`], [`MAX_PROXY_STATUS_PARAMS`], [`MAX_PROXY_STATUS_PARAM_LEN`]).
 pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, ProxyStatusError> {
     let mut entries = Vec::with_capacity(if header_value.len() <= 64 { 1 } else { 2 });
     parse_proxy_status_with(header_value, |entry| entries.push(entry))?;

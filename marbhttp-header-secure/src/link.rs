@@ -12,11 +12,8 @@
 //! assert_eq!(sink.as_slice(), b"</p/3>; rel=next");
 //! ```
 
-use crate::{
-    _swar::{find_byte_from_swar, scan_comma_outside_quotes, scan_quoted_end, word_has_mask},
-    doc_err_enum, ensure, eq_ascii_ci_fast, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end, skip_ows, skip_ows_comma as skip_ows_commas, trim_ows, write_quoted_escaped, ByteSink,
-};
-
+use crate::_swar::{find_byte_from_swar, scan_comma_outside_quotes, scan_quoted_end, word_has_mask};
+use crate::{doc_err_enum, ensure, eq_ascii_ci_fast, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end, skip_ows, skip_ows_comma as skip_ows_commas, trim_ows, write_quoted_escaped, ByteSink};
 doc_err_enum! { /// Error returned when parsing or encoding an RFC 8288 `Link` header value.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum LinkError {
     Empty => "`Link` header value was empty.", "empty Link header value";
@@ -127,8 +124,7 @@ fn is_valid_target(t: &[u8]) -> bool {
 fn scan_link_param<const VALIDATE: bool>(b: &[u8], start: usize) -> Result<(LinkParam<'_>, usize), LinkError> {
     let ne = if VALIDATE { scan_tchar_end(b, start) } else { crate::scan_param_token_end_trusted(b, start) };
     ensure!(ne > start, LinkError::InvalidParameter);
-    let name = &b[start..ne];
-    let mut i = skip_ows(b, ne);
+    let (name, mut i) = (&b[start..ne], skip_ows(b, ne));
     crate::ret_if!(i >= b.len() || matches!(b[i], b';' | b','), Ok((LinkParam { name, value: b"", quoted: false }, i)));
     ensure!(b[i] == b'=', LinkError::InvalidParameter);
     i = skip_ows(b, i + 1);
@@ -217,10 +213,8 @@ impl<'a> LinkValue<'a> {
     "Returns the first `type` parameter value, if present." => media_type(&self) -> Option<&'a [u8]> = self.param(b"type").map(|p| p.value);
     "Returns the first `hreflang` parameter value, if present." => hreflang(&self) -> Option<&'a [u8]> = self.param(b"hreflang").map(|p| p.value);
     }
-    #[doc = "Transactionally validates and encodes this [`LinkValue`] into `out`."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+    crate::pub_getters! {
+        "Transactionally validates and encodes this [`LinkValue`] into `out`." => sink encode(&self, out) -> Result<usize, LinkError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     #[doc = "Parses a single RFC 8288 `link-value` (trimmed of surrounding OWS)."]
     #[inline]
@@ -272,10 +266,8 @@ impl<'a> Link<'a> {
     #[inline(always)] const iter(&self) -> LinkIter<'a> => LinkIter { rest: self.raw }, "Returns a zero-copy iterator over all validated [`LinkValue`] entries.";
     #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the underlying validated raw `Link` header slice.";
     }
-    #[doc = "Transactionally encodes this [`Link`] header value into `out`."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, LinkError> {
-        crate::sink::write_atomic_slice(out, self.raw)
+    crate::pub_getters! {
+        "Transactionally encodes this [`Link`] header value into `out`." => sink encode(&self, out) -> Result<usize, LinkError>  = crate::sink::write_atomic_slice(out, self.raw);
     }
     crate::pub_getters! {
     "Returns the first [`LinkValue`] whose `rel` parameter includes `relation` (ASCII case-insensitive)." =>
@@ -283,8 +275,6 @@ impl<'a> Link<'a> {
     }
 }
 /// Validates an RFC 8288 `Link` header value and invokes `visit` for each [`LinkValue`] in a single pass, returning the number of link-values visited.
-///
-/// Because validation and visitation happen in one pass, `visit` may be called for earlier valid entries before an error is returned on a later malformed entry.
 ///
 /// ```
 /// use marbhttp_header_secure::link::parse_link_each; let mut next_target = None; let count = parse_link_each(b"</p/2>; rel=\"next\", </s.css>; rel=preload", |lv| { if lv.has_rel(b"next") {

@@ -1,7 +1,5 @@
 //! Zero-copy, `no_std`-compatible RFC 9530 HTTP Digest headers (`Content-Digest`, `Repr-Digest`, `Want-Content-Digest`, `Want-Repr-Digest`) built directly on [`crate::sfv`].
 //!
-//! All headers in this module use [`TypedHeaderName::Custom`] so [`crate::KnownHeader::COUNT`] remains unchanged.
-//!
 //! ```
 //! use marbhttp_header_secure::digest::{ContentDigest, WantContentDigest};
 //! use marbhttp_header_secure::TypedHeader;
@@ -13,12 +11,9 @@
 //! assert_eq!(ContentDigest::NAME.as_bytes(), b"content-digest");
 //! ```
 
-use crate::{
-    _swar, base64, ensure,
-    sfv::{self, BareItem, ListMember, SfvError},
-    sink::{write_atomic, write_atomic_slice, write_separated},
-    skip_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName,
-};
+use crate::sfv::{self, BareItem, ListMember, SfvError};
+use crate::sink::{write_atomic, write_atomic_slice, write_separated};
+use crate::{_swar, base64, ensure, skip_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
 use core::fmt;
 crate::doc_enum! {
     /// Error returned when parsing or encoding RFC 9530 digest headers.
@@ -69,31 +64,23 @@ impl core::error::Error for DigestError {
         }
     }
 }
-impl From<SfvError> for DigestError {
-    #[inline(always)]
-    fn from(e: SfvError) -> Self {
-        match e {
-            SfvError::Overflow => Self::Overflow,
-            other => Self::Sfv(other),
-        }
+crate::impl_from!(SfvError => DigestError: |e| if matches!(e, SfvError::Overflow) { Self::Overflow } else { Self::Sfv(e) });
+crate::impl_from_sink_overflow!(DigestError => Overflow);
+crate::doc_struct! {
+    /// Single parsed or constructed RFC 9530 digest dictionary entry (`algorithm=:base64:`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct DigestEntry<'a> {
+        algorithm: &'a [u8] => "Hash algorithm SFV key (e.g. `b\"sha-256\"`, `b\"sha-512\"`).";
+        value: &'a [u8] => "Base64-encoded digest bytes (without surrounding `:` delimiters).";
     }
 }
-crate::impl_from_sink_overflow!(DigestError => Overflow);
-/// Single parsed or constructed RFC 9530 digest dictionary entry (`algorithm=:base64:`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DigestEntry<'a> {
-    /// Hash algorithm SFV key (e.g. `b"sha-256"`, `b"sha-512"`).
-    pub algorithm: &'a [u8],
-    /// Base64-encoded digest bytes (without surrounding `:` delimiters).
-    pub value: &'a [u8],
-}
-/// Single parsed or constructed RFC 9530 digest preference entry (`algorithm=0..=10`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DigestPreference<'a> {
-    /// Hash algorithm SFV key (e.g. `b"sha-256"`, `b"sha-512"`).
-    pub algorithm: &'a [u8],
-    /// Preference weight in `0..=10`.
-    pub weight: u8,
+crate::doc_struct! {
+    /// Single parsed or constructed RFC 9530 digest preference entry (`algorithm=0..=10`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct DigestPreference<'a> {
+        algorithm: &'a [u8] => "Hash algorithm SFV key (e.g. `b\"sha-256\"`, `b\"sha-512\"`).";
+        weight: u8 => "Preference weight in `0..=10`.";
+    }
 }
 #[inline]
 fn advance_past_dict_member(s: &[u8], i: usize) -> &[u8] {
@@ -143,8 +130,7 @@ impl<'a> Iterator for WantDigestIter<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let (s, algorithm, eq) = next_dict_key(&mut self.rest)?;
-        let mut p = eq + 1 + usize::from(s.get(eq + 1) == Some(&b'-'));
-        let mut weight = 0u8;
+        let (mut p, mut weight) = (eq + 1 + usize::from(s.get(eq + 1) == Some(&b'-')), 0u8);
         let dstart = p;
         while let Some(&b) = s.get(p) {
             let d = b.wrapping_sub(b'0');
@@ -193,8 +179,7 @@ fn encode_digest_list_dyn<T>(items: &[T], est: impl Fn(&T) -> usize, emit: impl 
 }
 #[inline]
 fn validate_dict_fast<const STRICT: bool>(input: &[u8], parse_val: impl Fn(&[u8], usize, usize) -> Option<(usize, bool)>) -> Option<Result<(), DigestError>> {
-    let len = input.len();
-    let mut i = 0usize;
+    let (len, mut i) = (input.len(), 0usize);
     while i < len && input[i] == b' ' {
         i += 1;
     }
@@ -356,15 +341,11 @@ fn encode_digests_dyn(entries: &[DigestEntry<'_>], out: &mut dyn ByteSink) -> Re
         out,
     )
 }
-#[doc = "Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`."]
-#[inline]
-pub fn encode_digests<S: ByteSink + ?Sized>(entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError> {
-    encode_digests_dyn(entries, &mut crate::sink::DynSinkRef(out))
-}
-#[doc = "Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`."]
-#[inline]
-pub fn encode_want_digests<S: ByteSink + ?Sized>(prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError> {
-    encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    "Transactionally encodes a non-empty slice of [`DigestEntry`] items as an RFC 9530 SFV dictionary into `out`." =>
+        fn encode_digests[S: crate::ByteSink + ?Sized](entries: &[DigestEntry<'_>], out: &mut S) -> Result<usize, DigestError>  = encode_digests_dyn(entries, &mut crate::sink::DynSinkRef(out));
+    "Transactionally encodes a non-empty slice of [`DigestPreference`] items (`0..=10`) as an RFC 9530 SFV dictionary into `out`." =>
+        fn encode_want_digests[S: crate::ByteSink + ?Sized](prefs: &[DigestPreference<'_>], out: &mut S) -> Result<usize, DigestError>  = encode_want_digests_dyn(prefs, &mut crate::sink::DynSinkRef(out));
 }
 #[inline(never)]
 fn encode_want_digests_dyn(prefs: &[DigestPreference<'_>], out: &mut dyn ByteSink) -> Result<usize, DigestError> {

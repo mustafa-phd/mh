@@ -1,8 +1,5 @@
 //! Zero-copy, `no_std`-compatible W3C Content Security Policy Level 3 parser and injection-safe [`ByteSink`] builder.
 //!
-//! Both [`ContentSecurityPolicy`] and [`ContentSecurityPolicyReportOnly`] use [`TypedHeaderName::Custom`]
-//! so [`crate::KnownHeader::COUNT`] remains unchanged.
-//!
 //! ```
 //! use marbhttp_header_secure::csp::{ContentSecurityPolicy, CspBuilder, CspDirective, CspKeyword};
 //! use marbhttp_header_secure::SliceSink;
@@ -224,12 +221,7 @@ crate::doc_enum! {
         "Validated host, scheme, or raw source token (e.g. `b\"https:\"`, `b\"https://cdn.example.com\"`)." => Raw(&'a [u8]);
     }
 }
-impl From<CspKeyword> for CspSource<'_> {
-    #[inline(always)]
-    fn from(kw: CspKeyword) -> Self {
-        Self::Keyword(kw)
-    }
-}
+crate::impl_from!(CspKeyword => CspSource<'_>: |kw| Self::Keyword(kw));
 #[inline(always)]
 const fn is_csp_ws(b: u8) -> bool {
     b == b' ' || b == b'\t'
@@ -317,8 +309,7 @@ fn validate_raw_source(src: &[u8]) -> Result<(), CspError> {
 /// Validates a W3C CSP Level 3 serialized policy list in a single SIMD/SWAR-accelerated pass.
 fn validate_csp_wire(input: &[u8]) -> Result<(), CspError> {
     ensure!(!input.is_empty(), CspError::Empty);
-    let mut i = 0usize;
-    let len = input.len();
+    let (mut i, len) = (0usize, input.len());
     loop {
         let mut policy_directives = 0usize;
         loop {
@@ -452,8 +443,7 @@ impl<'a> CspPolicy<'a> {
         let len = bytes.len();
         let target_len = target.len();
         crate::ret_if!(target_len == 0, None);
-        let t0 = target[0] | 0x20;
-        let mut i = 0usize;
+        let (t0, mut i) = (target[0] | 0x20, 0usize);
         while i < len {
             while i < len && is_csp_ws(bytes[i]) {
                 i += 1;
@@ -646,8 +636,7 @@ impl<'s, S: ByteSink + ?Sized> CspBuilder<'s, S> {
     #[inline(always)]
     fn write_directive(&mut self, name: &[u8], sources: &[CspSource<'_>], extra: Option<CspSource<'_>>) -> Result<&mut Self, CspError> {
         write_directive_dyn(&mut crate::sink::DynSinkRef(self.out), self.has_directive_in_policy, name, sources, extra)?;
-        self.has_directive_in_policy = true;
-        self.has_policy = true;
+        (self.has_directive_in_policy, self.has_policy) = (true, true);
         Ok(self)
     }
     /// Starts a new comma-separated policy in a multi-policy CSP header.
@@ -675,8 +664,7 @@ pub const DEFAULT_STRICT_POLICY: &[u8] = concat!(
     "script-src-attr 'none'; style-src 'self' https:; upgrade-insecure-requests"
 )
 .as_bytes();
-#[doc = "Transactionally writes the `helmet`-compatible strict default CSP baseline policy into `out`."]
-#[inline]
-pub fn encode_default_policy<S: ByteSink + ?Sized>(out: &mut S) -> Result<usize, CspError> {
-    crate::sink::write_atomic_slice(out, DEFAULT_STRICT_POLICY)
+crate::pub_getters! {
+    "Transactionally writes the `helmet`-compatible strict default CSP baseline policy into `out`." =>
+        fn encode_default_policy[S: crate::ByteSink + ?Sized](out: &mut S) -> Result<usize, CspError>  = crate::sink::write_atomic_slice(out, DEFAULT_STRICT_POLICY);
 }

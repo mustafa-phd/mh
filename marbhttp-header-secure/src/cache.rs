@@ -1,15 +1,4 @@
 //! Zero-dependency, `#![no_std]`-compatible, `#![forbid(unsafe_code)]` RFC 9111 HTTP Cache Policy
-//! decision engine.
-//!
-//! Built directly on [`crate::cond`] (`CacheControl`, `EntityTag`, `HttpDate`, `Vary`, `parse_age`)
-//! and [`crate::classify_known_header`] with single-pass header scanning and bounded O(1) limits.
-//!
-//! Core policy evaluation ([`CacheOptions`], [`CacheRequest`], [`CacheResponse`],
-//! [`CachePolicyMeta`], [`RevalidationHeaders`], [`calculate_age`],
-//! [`calculate_freshness_lifetime`], [`vary_matches`]) works in pure `#![no_std]` without `alloc`.
-//! With the `alloc` (or default `std`) feature enabled, `CachePolicy` and `RevalidationResult`
-//! provide the complete owned decision engine with `Vary` target matching and `304 Not Modified`
-//! header merging.
 //!
 //! ```
 //! use marbhttp_header_secure::cache::{
@@ -48,8 +37,6 @@ use crate::{classify_known_header, KnownHeader, TokenListIter};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 /// Maximum number of distinct `Vary` header field-names tracked per response.
-///
-/// Responses declaring more than this many distinct `Vary` fields fail closed (treated as non-matching) to prevent quadratic matching or unbounded memory use.
 pub const MAX_VARY_FIELDS: usize = 16;
 crate::pub_consts! {
     "Default maximum total bytes stored inside an owned cache policy buffer (16 KiB)." => DEFAULT_MAX_STORED_BYTES: usize = 16 * 1024;
@@ -180,13 +167,9 @@ const fn compute_initial_age(date: Option<HttpDate>, age_header: u32, request_ti
     }
 }
 /// Calculates RFC 9111 §4.2.3 current age in seconds using explicit Unix epoch second timestamps.
-///
-/// Combines apparent age (`response_time - date`), response delay (`response_time - request_time`), corrected age value (`age_header + response_delay`), and resident time (`now - response_time`),
-/// saturating on overflow and clamping negative clock skew to `0`.
 #[inline]
 pub const fn calculate_age(date: Option<HttpDate>, age_header: u32, request_time: u64, response_time: u64, now: u64) -> u64 {
-    let corrected_initial_age = compute_initial_age(date, age_header, request_time, response_time);
-    let resident_time = now.saturating_sub(response_time);
+    let (corrected_initial_age, resident_time) = (compute_initial_age(date, age_header, request_time, response_time), now.saturating_sub(response_time));
     corrected_initial_age.saturating_add(resident_time)
 }
 crate::doc_enum! {
@@ -199,9 +182,6 @@ crate::doc_enum! {
     }
 }
 /// Calculates RFC 9111 §4.2.1 / §4.2.2 freshness lifetime in seconds.
-///
-/// Precedence: 1. `s-maxage` (when `options.shared` is `true`) 2. `max-age` 3. `Expires - Date` ([`ExpiresHeader::Invalid`] yields `0` per RFC 9111 §5.3)
-/// 4. Heuristic lifetime (`options.heuristic_percent`% of `Date - Last-Modified`, capped at `options.heuristic_max_age`) for heuristically cacheable status codes.
 #[inline]
 pub const fn calculate_freshness_lifetime(response_cc: CacheControl, status: u16, date: Option<HttpDate>, expires: ExpiresHeader, last_modified: Option<HttpDate>, response_time: u64, options: &CacheOptions) -> u64 {
     if options.shared
@@ -287,7 +267,6 @@ fn scan_request_headers<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> ScannedReque
     out
 }
 /// Slice-chunk cursor over the OWS-normalized, comma-combined value of all request headers matching `field_name` (ASCII case-insensitive). Yields whole non-OWS runs and `b" "`/`b", "`
-/// slices instead of individual bytes.
 struct NormalizedChunkIter<'a> {
     field_name: &'a [u8],
     headers: &'a [(&'a [u8], &'a [u8])],
@@ -310,8 +289,7 @@ impl<'a> NormalizedChunkIter<'a> {
             let (name, val) = self.headers[self.hdr_idx];
             self.hdr_idx += 1;
             if crate::_swar::eq_ascii_ci(name, self.field_name) {
-                self.cur = trim_ows(val);
-                self.pos = 0;
+                (self.cur, self.pos) = (trim_ows(val), 0);
                 if self.saw_any {
                     self.pending_sep = true;
                 } else {
@@ -352,8 +330,7 @@ impl<'a> NormalizedChunkIter<'a> {
 /// Slice-based comparison of two multi-line selecting header streams under OWS normalization.
 #[inline]
 fn eq_normalized_multi_pair(field_name: &[u8], a_headers: &[(&[u8], &[u8])], b_headers: &[(&[u8], &[u8])]) -> bool {
-    let mut a_it = NormalizedChunkIter::new(field_name, a_headers);
-    let mut b_it = NormalizedChunkIter::new(field_name, b_headers);
+    let (mut a_it, mut b_it) = (NormalizedChunkIter::new(field_name, a_headers), NormalizedChunkIter::new(field_name, b_headers));
     let (mut a_rem, mut b_rem) = (b"".as_slice(), b"".as_slice());
     loop {
         if a_rem.is_empty() {
@@ -370,16 +347,14 @@ fn eq_normalized_multi_pair(field_name: &[u8], a_headers: &[(&[u8], &[u8])], b_h
         }
         let n = a_rem.len().min(b_rem.len());
         crate::ret_if!(a_rem[..n] != b_rem[..n], false);
-        a_rem = &a_rem[n..];
-        b_rem = &b_rem[n..];
+        (a_rem, b_rem) = (&a_rem[n..], &b_rem[n..]);
     }
 }
 /// Slice-based comparison of a multi-line selecting header against an already-normalized slice.
 #[cfg(feature = "alloc")]
 #[inline]
 fn eq_normalized_multi(field_name: &[u8], headers: &[(&[u8], &[u8])], expected: &[u8]) -> bool {
-    let mut iter = NormalizedChunkIter::new(field_name, headers);
-    let mut pos = 0usize;
+    let (mut iter, mut pos) = (NormalizedChunkIter::new(field_name, headers), 0usize);
     while let Some(chunk) = iter.next_chunk() {
         crate::ret_if!(expected.get(pos..pos + chunk.len()) != Some(chunk), false);
         pos += chunk.len();
@@ -427,13 +402,9 @@ fn eq_normalized_pair(a: &[u8], b: &[u8]) -> bool {
     }
 }
 /// Single-pass parser, validator, and deduplicator for a `Vary` header value.
-///
-/// Returns `false` if `val` is invalid, contains `*`, is empty, or exceeds `fields.len()`.
 #[inline]
 fn parse_vary_header_masked<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &mut usize, len_mask: &mut u64, first_mask: &mut u32) -> bool {
-    let b = trim_ows(val);
-    let mut i = 0usize;
-    let mut saw_any = false;
+    let (b, mut i, mut saw_any) = (trim_ows(val), 0usize, false);
     while i < b.len() {
         i = crate::_swar::skip_ows_sep(b, i, b',');
         crate::brk_if!(i >= b.len());
@@ -448,8 +419,7 @@ fn parse_vary_header_masked<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &
             crate::ret_if!(b[i] != b',', false);
             i += 1;
         }
-        let lb = 1u64 << field.len().min(63);
-        let fb = 1u32 << (field[0] & 31);
+        let (lb, fb) = (1u64 << field.len().min(63), 1u32 << (field[0] & 31));
         let maybe_dup = (*len_mask & lb) != 0 && (*first_mask & fb) != 0;
         if !maybe_dup || !fields[..*count].iter().any(|&f| crate::_swar::eq_ascii_ci(f, field)) {
             crate::ret_if!(*count >= fields.len(), false);
@@ -462,11 +432,6 @@ fn parse_vary_header_masked<'a>(val: &'a [u8], fields: &mut [&'a [u8]], count: &
     saw_any
 }
 /// Fast single-token check for the common `Vary: Accept-Encoding` / `Vary: *` case.
-///
-/// Returns:
-/// - `Some(None)` if `val` is empty or `*` (i.e. `vary_any = true`)
-/// - `Some(Some(field))` if `val` is a single valid non-`*` field token
-/// - `None` if `val` has multiple tokens, commas, or invalid syntax requiring full parsing
 #[inline]
 fn try_single_vary_token(val: &[u8]) -> Option<Option<&[u8]>> {
     let b = trim_ows(val);
@@ -493,11 +458,8 @@ fn record_vary_hit(first_idx: &mut [u32; MAX_VARY_FIELDS], multi_mask: &mut u16,
 const VARY_SLOT_MAP_LEN: usize = 32;
 #[inline(always)]
 fn vary_name_hash(name: &[u8]) -> usize {
-    let len = name.len();
-    let b0 = (name[0] | 0x20) as u32;
-    let bl = (name[len - 1] | 0x20) as u32;
-    let bm = (name[len >> 1] | 0x20) as u32;
-    let b2 = (name[len.saturating_sub(2)] | 0x20) as u32;
+    let (len, b0) = (name.len(), (name[0] | 0x20) as u32);
+    let (bl, bm, b2) = ((name[len - 1] | 0x20) as u32, (name[len >> 1] | 0x20) as u32, (name[len.saturating_sub(2)] | 0x20) as u32);
     let h = (len as u32).wrapping_mul(0x9e37_79b1) ^ (b0 | (bl << 8) | (bm << 16) | (b2 << 24));
     ((h ^ (h >> 16)).wrapping_mul(0x045d_9f3b) >> 27) as usize
 }
@@ -541,8 +503,7 @@ fn index_vary_headers(
 }
 #[inline]
 fn find_single_vary_header(field: &[u8], headers: &[(&[u8], &[u8])]) -> (usize, bool) {
-    let mut first = usize::MAX;
-    let mut multi = false;
+    let (mut first, mut multi) = (usize::MAX, false);
     for (i, &(name, _)) in headers.iter().enumerate() {
         if crate::_swar::eq_ascii_ci(name, field) {
             if first == usize::MAX {
@@ -566,11 +527,6 @@ fn vary_pair_eq(field: &[u8], a_headers: &[(&[u8], &[u8])], (a_first, a_multi): 
     }
 }
 /// Evaluates RFC 9111 §4.1 `Vary` header matching between stored and incoming request headers without allocation.
-///
-/// - Rejects `Vary: *` (or malformed `Vary` values) by returning `false`.
-/// - Deduplicates selecting field names ASCII case-insensitively and bounds them to
-///   [`MAX_VARY_FIELDS`] (failing closed if exceeded).
-/// - Normalizes leading/trailing/internal OWS and combines repeated header lines with `", "`.
 pub fn vary_matches(vary_headers: &[&[u8]], stored_req_headers: &[(&[u8], &[u8])], incoming_req_headers: &[(&[u8], &[u8])]) -> bool {
     crate::ret_if!(vary_headers.is_empty(), true);
     if vary_headers.len() == 1
@@ -762,10 +718,8 @@ fn cdn_cc_to_cache_control(cdn: crate::cdn_cache::CdnCacheControl) -> CacheContr
         .with_public(cdn.public)
         .with_must_revalidate(cdn.must_revalidate)
         .with_proxy_revalidate(cdn.proxy_revalidate);
-    cc.max_age = cdn.max_age.map(clamp);
-    cc.s_maxage = cdn.s_maxage.map(clamp);
-    cc.stale_while_revalidate = cdn.stale_while_revalidate.map(clamp);
-    cc.stale_if_error = cdn.stale_if_error.map(clamp);
+    (cc.max_age, cc.s_maxage) = (cdn.max_age.map(clamp), cdn.s_maxage.map(clamp));
+    (cc.stale_while_revalidate, cc.stale_if_error) = (cdn.stale_while_revalidate.map(clamp), cdn.stale_if_error.map(clamp));
     cc
 }
 #[cfg(feature = "alloc")]
@@ -966,8 +920,6 @@ const META_SAW_EXPIRES: u8 = 1 << 2;
 const META_EXPIRES_INVALID: u8 = 1 << 3;
 const META_REQ_HAD_AUTH: u8 = 1 << 4;
 /// Compact, `Copy`, allocation-free RFC 9111 cache policy metadata.
-///
-/// Captures storability, precomputed initial age and freshness lifetime, staleness, and `Cache-Control` directive decisions without requiring `alloc` or `std`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CachePolicyMeta {
     options: CacheOptions,
@@ -1064,13 +1016,10 @@ impl CachePolicyMeta {
         self.in_stale_window(window, now)
     }
     /// Evaluates whether this stored response's freshness satisfies an incoming request's `Cache-Control` directives at `now` without revalidation (RFC 9111 §4 & §5.2.1).
-    ///
-    /// Note: callers using [`CachePolicyMeta`] directly are responsible for target and `Vary` matching (e.g. via [`vary_matches`]).
     #[inline]
     pub const fn satisfies_freshness(&self, req_cc: CacheControl, now: u64) -> bool {
         crate::ret_if!(!self.is_storable() || self.response_cc.no_cache() || req_cc.no_cache(), false);
-        let age = self.age(now);
-        let lifetime = self.freshness_lifetime;
+        let (age, lifetime) = (self.age(now), self.freshness_lifetime);
         if let Some(req_max) = req_cc.max_age
             && (req_max == 0 || age > req_max as u64)
         {
@@ -1083,9 +1032,7 @@ impl CachePolicyMeta {
         }
         crate::ret_if!(age < lifetime, true);
         crate::ret_if!(self.forbids_stale(), false);
-        if req_cc.has_max_stale() {
-            return if let Some(ms) = req_cc.max_stale { age.saturating_sub(lifetime) <= ms as u64 } else { true };
-        }
+        crate::ret_if!(req_cc.has_max_stale(), if let Some(ms) = req_cc.max_stale { age.saturating_sub(lifetime) <= ms as u64 } else { true });
         false
     }
 }
@@ -1136,8 +1083,7 @@ fn write_vary_entry(buf: &mut [u8], k: usize, entry: VaryEntry) {
 #[cfg(feature = "alloc")]
 #[inline(always)]
 fn read_vary_entry(buf: &[u8], k: usize) -> VaryEntry {
-    let off = k * VARY_ENTRY_BYTES;
-    let u = |i: usize| u32::from_ne_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+    let (off, u) = (k * VARY_ENTRY_BYTES, |i: usize| u32::from_ne_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]));
     VaryEntry { name: ByteRange { off: u(off), len: u(off + 4) }, value: ByteRange { off: u(off + 8), len: u(off + 12) } }
 }
 #[cfg(feature = "alloc")]
@@ -1155,8 +1101,7 @@ fn method_matches(stored: &[u8], inc: &[u8]) -> bool {
 #[cfg(feature = "alloc")]
 #[inline]
 fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_buf_len: usize) -> Option<ByteRange> {
-    let off = buf.len();
-    let len = trimmed.len();
+    let (off, len) = (buf.len(), trimmed.len());
     let (mut run_start, mut i) = (0usize, 0usize);
     while i < len {
         let b = trimmed[i];
@@ -1186,8 +1131,7 @@ fn push_normalized_single_bounded(buf: &mut Vec<u8>, trimmed: &[u8], max_buf_len
 #[cfg(feature = "alloc")]
 #[inline]
 fn push_normalized_multi_iter<'a>(buf: &mut Vec<u8>, vals: impl Iterator<Item = &'a [u8]>, max_buf_len: usize) -> Option<ByteRange> {
-    let off = buf.len();
-    let mut first = true;
+    let (off, mut first) = (buf.len(), true);
     for val in vals {
         if !first {
             crate::ret_if!(buf.len().checked_add(2)? > max_buf_len, None);
@@ -1325,9 +1269,6 @@ fn pack_policy_arena(meta: CachePolicyMeta, method_bytes: &[u8], uri_bytes: &[u8
     Some(CachePolicy { meta, buf, vary_len_mask, vary_first_mask, method, uri, host, etag, no_vary_search, nvs_list, vary_count: vary_count as u8, nvs_flags })
 }
 /// Owned RFC 9111 HTTP Cache Policy decision engine (requires `alloc` or `std`).
-///
-/// Stores compact, bounded request/response caching metadata in a single arena buffer and supports storability evaluation, age/freshness/staleness calculation, RFC 9111 §4.1 `Vary`
-/// matching, conditional revalidation header generation, and RFC 9111 §4.3.4 `304 Not Modified` response merging.
 ///
 /// ```
 /// use marbhttp_header_secure::cache::{CachePolicy, CacheRequest, CacheResponse};
@@ -1481,8 +1422,7 @@ impl CachePolicy {
     #[inline]
     fn parsed_no_vary_search(&self) -> Option<crate::cdn_cache::NoVarySearch<'_>> {
         crate::ret_if!((self.nvs_flags & NVS_FLAG_PRESENT) == 0, None);
-        let key_order = (self.nvs_flags & NVS_FLAG_KEY_ORDER) != 0;
-        let mode = self.nvs_flags & NVS_MODE_MASK;
+        let (key_order, mode) = ((self.nvs_flags & NVS_FLAG_KEY_ORDER) != 0, self.nvs_flags & NVS_MODE_MASK);
         let (params, except) = match mode {
             NVS_MODE_ALL => (crate::cdn_cache::NoVarySearchParams::All, ((self.nvs_flags & NVS_FLAG_EXCEPT) != 0).then(|| crate::sfv::InnerList::from_validated_inner(self.nvs_list.get(&self.buf)))),
             NVS_MODE_LIST => (crate::cdn_cache::NoVarySearchParams::List(crate::sfv::InnerList::from_validated_inner(self.nvs_list.get(&self.buf))), None),
@@ -1500,8 +1440,7 @@ impl CachePolicy {
             let nvs_match = self.parsed_no_vary_search().is_some_and(|nvs| nvs.urls_equivalent(stored_uri, req.uri));
             crate::ret_if!(!nvs_match, None);
         }
-        let mut sreq = ScannedRequest::default();
-        let vary_count = self.vary_count as usize;
+        let (mut sreq, vary_count) = (ScannedRequest::default(), self.vary_count as usize);
         if vary_count <= 1 {
             let single_entry = (vary_count == 1).then(|| read_vary_entry(&self.buf, 0));
             let single_name = single_entry.map_or(b"".as_slice(), |e| e.name.get(&self.buf));
@@ -1574,13 +1513,6 @@ impl CachePolicy {
     }
     /// Merges a revalidation response with explicit `request_time` and `response_time` timestamps into an updated [`CachePolicy`] per RFC 9111 §4.3.4.
     ///
-    /// - On `304 Not Modified` with matching validators, refreshes timestamps, resets `Age` (or
-    ///   adopts the `304`'s `Age`), preserves the stored `Date` when the `304` omits `Date` (RFC 9111 §3.2), updates any `Cache-Control`, `Expires`, `Date`, `ETag`, `Last-Modified`,
-    ///   and `Vary` headers provided in the `304`, and returns `modified = false`.
-    /// - On a non-storable cached policy, `304 Not Modified` never resurrects the entry.
-    /// - On `200 OK` (or any non-`304` status, or a `304` whose `ETag` does not weak-match the
-    ///   stored `ETag`), builds a fresh policy and returns `modified = true`.
-    ///
     /// ```
     /// use marbhttp_header_secure::cache::{CachePolicy, CacheRequest, CacheResponse};
     ///
@@ -1604,8 +1536,7 @@ impl CachePolicy {
         let (merged_expires, merged_saw_expires, merged_expires_invalid) =
             if sresp.has(SRESP_SAW_EXPIRES) { (sresp.expires, true, sresp.has(SRESP_EXPIRES_INVALID)) } else { (self.meta.expires, self.meta.has_flag(META_SAW_EXPIRES), self.meta.has_flag(META_EXPIRES_INVALID)) };
         let (merged_date, merged_last_modified) = (sresp.date.or(self.meta.date), sresp.last_modified.or(self.meta.last_modified));
-        let req_has_auth = self.meta.has_flag(META_REQ_HAD_AUTH) || sreq.has_authorization;
-        let stored_method = self.method.get(&self.buf);
+        let (req_has_auth, stored_method) = (self.meta.has_flag(META_REQ_HAD_AUTH) || sreq.has_authorization, self.method.get(&self.buf));
         let storable = !sreq.invalid_cc && !invalid_cc && evaluate_storable(stored_method, self.meta.status, sreq.cc.to_cc(), req_has_auth, merged_cc.to_cc(), merged_saw_expires, &self.meta.options);
         let initial_age = compute_initial_age(sresp.date, sresp.age, request_time, response_time);
         let freshness_lifetime =
@@ -1626,8 +1557,7 @@ impl CachePolicy {
             let va = if sresp.has(SRESP_SAW_VARY) { eval_vary_any(&sresp, resp.headers) } else { self.meta.vary_any() };
             return RevalidationResult { policy: Self::non_storable(make_meta(false, va)), modified: false };
         }
-        let old_nvs = self.no_vary_search();
-        let etag_unchanged = sresp.etag.is_none_or(|new| old_etag == Some(new));
+        let (old_nvs, etag_unchanged) = (self.no_vary_search(), sresp.etag.is_none_or(|new| old_etag == Some(new)));
         let nvs_unchanged = sresp.no_vary_search.is_none_or(|new| old_nvs == Some(new));
         if !sresp.has(SRESP_SAW_VARY) && etag_unchanged && nvs_unchanged {
             let mut policy = self.clone();

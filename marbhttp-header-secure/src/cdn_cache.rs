@@ -1,7 +1,4 @@
 //! Zero-copy, `no_std`, allocation-free RFC 9213 `CDN-Cache-Control` and RFC 9211 `Cache-Status`
-//! Structured Field codecs built on [`crate::sfv`].
-//!
-//! Matches `pingora` and Envoy CDN caching header semantics without heap allocation.
 //!
 //! ```
 //! use marbhttp_header_secure::cdn_cache::{
@@ -23,12 +20,9 @@
 //! assert_eq!((e1.cache, e1.fwd, e1.fwd_status, e1.stored), (CacheIdentifier::String(b"CDN Edge"), Some(CacheStatusForward::Miss), Some(200), Some(true)));
 //! ```
 
-use crate::{
-    doc_err_enum, ensure,
-    sfv::{self, BareItem, ListMember, SfvError, MAX_INT as SFV_INT_MAX, MIN_INT as SFV_INT_MIN},
-    sink::{stage_atomic, write_atomic_slice, write_separated},
-    trim_ows, write_i64_sink, ByteSink, TypedHeaderName, HEX_LUT_STATIC,
-};
+use crate::sfv::{self, BareItem, ListMember, SfvError, MAX_INT as SFV_INT_MAX, MIN_INT as SFV_INT_MIN};
+use crate::sink::{stage_atomic, write_atomic_slice, write_separated};
+use crate::{doc_err_enum, ensure, trim_ows, write_i64_sink, ByteSink, TypedHeaderName, HEX_LUT_STATIC};
 const MAX_NVS_RULES: usize = 64;
 const MAX_NVS_QUERY_PARAMS: usize = 64;
 doc_err_enum! {
@@ -43,16 +37,7 @@ doc_err_enum! {
     }
 }
 crate::impl_from_sink_overflow!(CdnCacheError => Overflow);
-impl From<SfvError> for CdnCacheError {
-    #[inline]
-    fn from(e: SfvError) -> Self {
-        match e {
-            SfvError::Overflow => Self::Overflow,
-            SfvError::NumberOutOfRange | SfvError::InvalidValue => Self::InvalidDirective,
-            _ => Self::InvalidSyntax,
-        }
-    }
-}
+crate::impl_from!(SfvError => CdnCacheError: |e| match e { SfvError::Overflow => Self::Overflow, SfvError::NumberOutOfRange | SfvError::InvalidValue => Self::InvalidDirective, _ => Self::InvalidSyntax });
 crate::doc_struct! {
     /// Parsed RFC 9213 `CDN-Cache-Control` Structured Field Dictionary.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -135,9 +120,6 @@ impl CdnCacheControl {
     }
     /// Evaluates RFC 9111 §5.2.2.3 (`must-understand`) and §5.2.2.5 (`no-store`) storage eligibility.
     ///
-    /// When `must-understand` is present, a cache MUST NOT store the response unless it understands the status code's caching requirements (`status_understood == true`); if it does understand
-    /// them, RFC 9111 §5.2.2.3 specifies ignoring a paired `no-store` directive.
-    ///
     /// ```
     /// use marbhttp_header_secure::cdn_cache::CdnCacheControl; let cc = CdnCacheControl::parse(b"must-understand, no-store, max-age=60").unwrap(); assert!(cc.allows_storage(true));
     /// assert!(!cc.allows_storage(false)); assert!(!CdnCacheControl::new().with_no_store(true).allows_storage(true)); assert!(CdnCacheControl::is_cacheable_status(200));
@@ -174,8 +156,6 @@ impl CdnCacheControl {
         }
     }
     /// Parses an RFC 9213 `CDN-Cache-Control` Structured Field Dictionary.
-    ///
-    /// Unknown extension directives are validated as RFC 9651 syntax and ignored.
     pub fn parse(input: &[u8]) -> Result<Self, CdnCacheError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), CdnCacheError::Empty);
@@ -359,16 +339,14 @@ impl<'a> CacheStatusEntry<'a> {
     #[doc = "Sets `;detail=\"...\"` as a Structured Field String."]
     #[inline]
     pub const fn with_detail(mut self, detail: &'a [u8]) -> Self {
-        self.detail = Some(detail);
-        self.detail_is_token = false;
+        (self.detail, self.detail_is_token) = (Some(detail), false);
         self.raw_wire_fields &= !Self::RAW_DETAIL;
         self
     }
     #[doc = "Sets `;detail=<token>` as a Structured Field Token."]
     #[inline]
     pub const fn with_detail_token(mut self, detail: &'a [u8]) -> Self {
-        self.detail = Some(detail);
-        self.detail_is_token = true;
+        (self.detail, self.detail_is_token) = (Some(detail), true);
         self.raw_wire_fields &= !Self::RAW_DETAIL;
         self
     }
@@ -420,8 +398,7 @@ impl<'a> CacheStatusEntry<'a> {
                 (6, b's') if pk == b"stored" => entry.stored = Some(pv.as_bool().ok_or(bad)?),
                 (6, b'd') if pk == b"detail" => match pv {
                     BareItem::String(s) => {
-                        entry.detail = Some(s);
-                        entry.detail_is_token = false;
+                        (entry.detail, entry.detail_is_token) = (Some(s), false);
                         if crate::_swar::find_byte_swar(s, b'\\').is_some() {
                             raw_wire_fields |= Self::RAW_DETAIL;
                         } else {
@@ -429,8 +406,7 @@ impl<'a> CacheStatusEntry<'a> {
                         }
                     }
                     BareItem::Token(t) => {
-                        entry.detail = Some(t);
-                        entry.detail_is_token = true;
+                        (entry.detail, entry.detail_is_token) = (Some(t), true);
                         raw_wire_fields &= !Self::RAW_DETAIL;
                     }
                     _ => return Err(bad),
@@ -526,10 +502,9 @@ crate::pub_getters! {
 #[inline(always)] const fn parse_cache_status(input: &[u8]) -> CacheStatusIter<'_> =>
         CacheStatusIter { inner: sfv::parse_list(input) }, "Parses an RFC 9211 `Cache-Status` Structured Field List into a zero-copy [`CacheStatusIter`].";
 }
-#[doc = "Transactionally validates and encodes a slice of [`CacheStatusEntry`] items as an RFC 9211 `Cache-Status` header value into `out`."]
-#[inline(always)]
-pub fn encode_cache_status<S: ByteSink + ?Sized>(entries: &[CacheStatusEntry<'_>], out: &mut S) -> Result<usize, CdnCacheError> {
-    encode_cache_status_dyn(entries, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    #[inline(always)] "Transactionally validates and encodes a slice of [`CacheStatusEntry`] items as an RFC 9211 `Cache-Status` header value into `out`." =>
+        fn encode_cache_status[S: crate::ByteSink + ?Sized](entries: &[CacheStatusEntry<'_>], out: &mut S) -> Result<usize, CdnCacheError>  = encode_cache_status_dyn(entries, &mut crate::sink::DynSinkRef(out));
 }
 /// Zero-copy validated RFC 9211 `Cache-Status` header wrapper implementing [`crate::TypedHeader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -556,10 +531,8 @@ impl<'a> CacheStatus<'a> {
     #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw header bytes.";
     #[inline(always)] const iter(&self) -> CacheStatusIter<'a> => parse_cache_status(self.raw), "Returns a zero-copy iterator over all validated [`CacheStatusEntry`] items.";
     }
-    #[doc = "Transactionally encodes this validated `Cache-Status` header into `out`."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
-        write_atomic_slice(out, self.raw)
+    crate::pub_getters! {
+        "Transactionally encodes this validated `Cache-Status` header into `out`." => sink encode(&self, out) -> Result<usize, CdnCacheError>  = write_atomic_slice(out, self.raw);
     }
 }
 crate::doc_enum! {
@@ -672,8 +645,7 @@ impl<'a> NoVarySearch<'a> {
             NoVarySearchParams::All => (true, self.except_iter()),
             NoVarySearchParams::List(_) => (false, self.params_iter()),
         };
-        let mut n = 0usize;
-        let mut rule_enc_mask = 0u64;
+        let (mut n, mut rule_enc_mask) = (0usize, 0u64);
         for rule in it {
             crate::ret_if!(n >= out.len(), None);
             if has_encoded_byte::<false, true>(rule) {
@@ -694,17 +666,12 @@ impl<'a> NoVarySearch<'a> {
         queries_equiv_with_rules(self.key_order, (qa, qb), (qa_enc, qb_enc), ignore_by_default, &rules[..rule_len], rule_enc_mask)
     }
     /// Returns `true` if two query strings (with or without leading `?`) are cache-equivalent under this `No-Vary-Search` policy (`draft-ietf-httpbis-no-vary-search` §5) without heap allocation.
-    ///
-    /// Applies `application/x-www-form-urlencoded` decoding (`+` -> space, `%XX` -> byte) to query parameters and SFV unescaping + percent-decoding to `params`/`except` SFV strings, ignores parameters
-    /// matched by `params`/`except`, and respects `key-order` while preserving relative value order for repeated keys. Fails closed (`false`) if rule or non-ignored query parameter counts
-    /// exceed bounded stack limits.
     pub fn queries_equivalent(&self, query_a: &[u8], query_b: &[u8]) -> bool {
         crate::ret_if!(matches!(self.params, NoVarySearchParams::All) && self.except.is_none(), true);
         let qa = query_a.strip_prefix(b"?").unwrap_or(query_a);
         let qb = query_b.strip_prefix(b"?").unwrap_or(query_b);
         crate::ret_if!(qa == qb, true);
-        let qa_enc = has_encoded_byte::<true, false>(qa);
-        let qb_enc = has_encoded_byte::<true, false>(qb);
+        let (qa_enc, qb_enc) = (has_encoded_byte::<true, false>(qa), has_encoded_byte::<true, false>(qb));
         crate::ret_if!(matches!(self.params, NoVarySearchParams::None), queries_equiv_with_rules(self.key_order, (qa, qb), (qa_enc, qb_enc), false, &[], 0));
         let mut small_rules = [b"".as_slice(); 8];
         if let Some((ignore_by_default, rule_len, rule_enc_mask)) = self.collect_rules_into(&mut small_rules) {
@@ -720,8 +687,7 @@ impl<'a> NoVarySearch<'a> {
             let mut i = 0usize;
             for &chunk in u.as_chunks::<8>().0 {
                 let w = u64::from_ne_bytes(chunk);
-                let q = w ^ 0x3f3f_3f3f_3f3f_3f3f;
-                let h = w ^ 0x2323_2323_2323_2323;
+                let (q, h) = (w ^ 0x3f3f_3f3f_3f3f_3f3f, w ^ 0x2323_2323_2323_2323);
                 let m = ((q.wrapping_sub(0x0101_0101_0101_0101) & !q) | (h.wrapping_sub(0x0101_0101_0101_0101) & !h)) & 0x8080_8080_8080_8080;
                 crate::brk_if!(m != 0);
                 i += 8;
@@ -781,10 +747,9 @@ impl<'a> NoVarySearch<'a> {
             Ok(())
         })
     }
-    #[doc = "Transactionally encodes this [`NoVarySearch`] header as an RFC 9651 Structured Field Dictionary into `out`."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
-        self.encode_into(&mut crate::sink::DynSinkRef(out))
+    crate::pub_getters! {
+        "Transactionally encodes this [`NoVarySearch`] header as an RFC 9651 Structured Field Dictionary into `out`." =>
+            sink encode(&self, out) -> Result<usize, CdnCacheError>  = self.encode_into(&mut crate::sink::DynSinkRef(out));
     }
     #[doc = "Returns a zero-copy iterator over excepted parameter names in `except`, if present."]
     #[inline]
@@ -816,10 +781,7 @@ impl<'a> Iterator for QueryParamIter<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         while !self.rest.is_empty() {
-            let (seg, next_rest) = match crate::_swar::find_byte_swar(self.rest, b'&') {
-                Some(i) => (&self.rest[..i], &self.rest[i + 1..]),
-                None => (self.rest, b"".as_slice()),
-            };
+            let (seg, next_rest) = crate::_swar::find_byte_swar(self.rest, b'&').map_or((self.rest, b"".as_slice()), |i| (&self.rest[..i], &self.rest[i + 1..]));
             self.rest = next_rest;
             crate::cont_if!(seg.is_empty());
             return Some(match crate::_swar::find_byte_swar(seg, b'=') {
@@ -947,8 +909,7 @@ impl<'a, const FORM: bool, const SFV: bool> Iterator for DecodedIter<'a, FORM, S
             && let Some((h1, off1)) = self.peek_raw_byte(0)
             && let Some((h2, off2)) = self.peek_raw_byte(off1)
         {
-            let hi = HEX_LUT_STATIC[h1 as usize];
-            let lo = HEX_LUT_STATIC[h2 as usize];
+            let (hi, lo) = (HEX_LUT_STATIC[h1 as usize], HEX_LUT_STATIC[h2 as usize]);
             if (hi | lo) != 0xFF {
                 self.pos += off2;
                 return Some((hi << 4) | lo);

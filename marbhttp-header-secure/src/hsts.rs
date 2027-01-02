@@ -1,6 +1,5 @@
 //! Zero-allocation RFC 6797 `Strict-Transport-Security` (HSTS) parser and encoder.
 //!
-//! # Examples
 //! ```
 //! use marbhttp_header_secure::{StrictTransportSecurity, parse_hsts};
 //! let hsts = parse_hsts(b"max-age=31536000; includeSubDomains; preload").unwrap();
@@ -10,7 +9,7 @@
 //! assert_eq!(&buf[..n], b"max-age=31536000; includeSubDomains; preload");
 //! ```
 
-use crate::{bail_if, doc_err_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, is_ctl_byte, is_tchar_byte, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, skip_ows, walk_quoted_chunks, ByteSink, SinkOverflow};
+use crate::{bail_if, doc_err_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, is_ctl_byte, is_tchar_byte, parse_u64_decimal, scan_quoted_checked, scan_tchar_end, skip_ows, walk_quoted_chunks, SinkOverflow};
 use core::fmt;
 
 doc_err_enum! { /// Errors returned when parsing an RFC 6797 `Strict-Transport-Security` header value.
@@ -32,10 +31,8 @@ impl StrictTransportSecurity {
     "Creates a new `StrictTransportSecurity` value with `max_age` seconds and both flags disabled." => const fn new(max_age: u64) -> Self = Self { max_age, include_sub_domains: false, preload: false };
     "Parses an RFC 6797 `Strict-Transport-Security` header value." => fn parse(input: &[u8]) -> Result<Self, HstsError> = parse_hsts(input);
     }
-    #[doc = "Formats this HSTS header value into `dst` without allocation, returning `None` if `dst` is too small."]
-    #[inline]
-    pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-        self.write_into_slice(dst)
+    crate::pub_getters! {
+        "Formats this HSTS header value into `dst` without allocation, returning `None` if `dst` is too small." => format_into(&self, dst: &mut [u8]) -> Option<usize>  = self.write_into_slice(dst);
     }
     crate::const_setters! {
         #[doc = "Consuming builder setter for `includeSubDomains`."] with_include_sub_domains(value: bool) => include_sub_domains = value,
@@ -60,10 +57,9 @@ impl StrictTransportSecurity {
         }
         Some(pos)
     }
-    #[doc = "Encodes this HSTS header value into `out` atomically (truncating `out` on overflow)."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        crate::sink::write_exact_buf::<64>(&mut crate::sink::DynSinkRef(out), self.encoded_len(), |dst| self.write_into_slice(dst))
+    crate::pub_getters! {
+        "Encodes this HSTS header value into `out` atomically (truncating `out` on overflow)." =>
+            sink encode(&self, out) -> Result<usize, SinkOverflow>  = crate::sink::write_exact_buf::<64>(&mut crate::sink::DynSinkRef(out), self.encoded_len(), |dst| self.write_into_slice(dst));
     }
 }
 impl fmt::Display for StrictTransportSecurity {
@@ -132,8 +128,7 @@ fn skip_directive_val_and_delim(input: &[u8], i: &mut usize) -> Result<bool, Hst
         *i = if input[*i] == b'"' {
             scan_quoted_checked(input, *i + 1, is_ctl_byte, HstsError::InvalidSyntax, HstsError::InvalidSyntax)?.1
         } else {
-            let vs = *i;
-            let e = scan_tchar_end(input, *i);
+            let (vs, e) = (*i, scan_tchar_end(input, *i));
             ensure!(e > vs, HstsError::InvalidSyntax);
             e
         };

@@ -11,15 +11,14 @@
 //! );
 //! ```
 
-use crate::{
-    _swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, read_le_u16, read_le_u32, scan_all_16_8_1, sink::write_atomic, split_byte_swar, swar_bad_vchar8,
-    tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS,
-};
+use crate::sink::write_atomic;
+use crate::{_swar, bail_if, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, read_le_u16, read_le_u32};
 #[cfg(feature = "alloc")]
 use crate::{
     arena::{find_empty_slot, IntrusiveLink, IntrusiveList, KeyValTable, INTMAP_EMPTY},
     Span,
 };
+use crate::{scan_all_16_8_1, split_byte_swar, swar_bad_vchar8, tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, CF_COOKIE, CHAR_FLAGS};
 #[cfg(feature = "alloc")]
 use alloc::{boxed::Box, vec::Vec};
 /// Maximum cookie lifetime in seconds enforced by RFC 6265bis (400 days = 34,560,000 seconds).
@@ -64,8 +63,6 @@ pub struct Cookie<'a> {
 }
 #[cfg(feature = "alloc")]
 /// Validated, combinable multi-header RFC 6265 `Cookie` collection supporting HTTP/2 and HTTP/3 split `Cookie` headers.
-///
-/// Implements [`crate::TypedHeader`] and [`crate::CombinableTypedHeader`] so `HeaderMap::typed_get_combined::<Cookies>()` decodes all `Cookie` headers without silently losing pairs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cookies<'a> {
     parts: Vec<Cookie<'a>>,
@@ -430,9 +427,6 @@ impl<'a> SetCookie<'a> {
         crate::sink::stage_atomic::<256, _>(sink, total, |st| Ok(self.write_attrs(ma_slice, st)?))
     }
     /// Parses a single RFC 6265 §4.1.1 `Set-Cookie` header value with O(1) attribute dispatch.
-    ///
-    /// Performs syntax validation only; call [`Self::validate_security`] or [`Self::parse_strict`] to also enforce RFC 6265bis `__Secure-`, `__Host-`, and `SameSite=None` invariants
-    /// (which [`Self::write_to`] always enforces).
     pub fn parse(header: &'a [u8]) -> Result<Self, CookieError> {
         let (pair_raw, mut rest) = split_byte_swar(trim_ows(header), b';');
         let (name, value) = parse_cookie_pair(trim_ows(pair_raw))?;
@@ -560,22 +554,24 @@ impl<'a> Cookies<'a> {
         }
         Ok(())
     }
-    #[doc = "Transactionally encodes all combined `Cookie` headers into `out`, joining multiple headers with `\"; \"` per RFC 9113 §8.2.3."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CookieError> {
+    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CookieError> {
         ensure!(!self.parts.is_empty(), CookieError::EmptyName);
         let mut total = (self.parts.len() - 1) * 2;
         for part in &self.parts {
             total = total.checked_add(part.as_bytes().len()).ok_or(CookieError::Overflow)?;
         }
         crate::sink::write_claimed_or_atomic(
-            &mut crate::sink::DynSinkRef(out),
+            out,
             total,
             |dst| {
                 let _ = self.write_parts(&mut crate::SliceSink::new(dst));
             },
             |s| self.write_parts(s),
         )
+    }
+    crate::pub_getters! {
+        "Transactionally encodes all combined `Cookie` headers into `out`, joining multiple headers with `\"; \"` per RFC 9113 §8.2.3." =>
+            sink encode(&self, out) -> Result<usize, CookieError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
 }
 #[cfg(feature = "alloc")]
@@ -742,8 +738,7 @@ impl HttpDate {
         const fn d2(v: u8) -> [u8; 2] {
             [b'0' + (v / 10), b'0' + (v % 10)]
         }
-        let day4 = DAYS_4.0[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize];
-        let mon4 = MONTHS_4.0[(self.month - 1) as usize];
+        let (day4, mon4) = (DAYS_4.0[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize], MONTHS_4.0[(self.month - 1) as usize]);
         let (d, y_hi, y_lo, h, m, s) = (d2(self.day), d2((self.year / 100) as u8), d2((self.year % 100) as u8), d2(self.hour), d2(self.minute), d2(self.second));
         Some([
             day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M',
@@ -783,8 +778,6 @@ fn domain_matches_non_ip(request_host: &[u8], cd: &[u8]) -> bool {
     request_host[split - 1] == b'.' && crate::eq_ascii_ci_fast(&request_host[split..], cd)
 }
 /// Returns `true` if `request_host` domain-matches `cookie_domain` per RFC 6265 §5.1.3.
-///
-/// Strips a single leading `.` from `cookie_domain` (per RFC 6265 §5.2.3), performs ASCII case-insensitive comparison, and forbids suffix-matching against IPv4 or IPv6 literals.
 pub fn domain_matches(request_host: &[u8], cookie_domain: &[u8]) -> bool {
     let cd = cookie_domain.strip_prefix(b".").unwrap_or(cookie_domain);
     crate::ret_if!(request_host.is_empty() || cd.is_empty() || cd.starts_with(b".") || cd.ends_with(b"."), false);
@@ -816,8 +809,6 @@ impl SetCookie<'_> {
             fn matches_domain(&self, request_host: &[u8]) -> bool = self.domain.is_some_and(|d| domain_matches(request_host, d));
     }
     /// Returns `true` if this cookie should be sent to `request_host` given that it was set by `origin_host` per RFC 6265 §5.1.3 / §5.3.
-    ///
-    /// Host-only cookies (`self.domain.is_none()`) match only `request_host.eq_ignore_ascii_case(origin_host)`. Domain cookies match iff both `origin_host` and `request_host` domain-match `self.domain`.
     #[inline]
     pub fn matches_request_host(&self, request_host: &[u8], origin_host: &[u8]) -> bool {
         crate::ret_if!(request_host.is_empty() || origin_host.is_empty(), false);
@@ -829,9 +820,6 @@ impl SetCookie<'_> {
 }
 crate::doc_struct! {
     /// Site relationship and CHIPS partition context for `CookieJar` storage and outbound matching.
-    ///
-    /// Pass this to context-aware `CookieJar` methods (`store_raw_in_context`, `store_set_cookie_in_context`, `matching_cookies_in_context`, `write_cookie_header_in_context`) to enforce RFC 6265bis `SameSite`
-    /// filtering and W3C PrivacyCG CHIPS (`Partitioned`) top-level site isolation.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct CookieRequestContext<'a> {
         same_site: bool => "`true` if the request is same-site with the target origin (RFC 6265bis §5.2).";
@@ -1067,8 +1055,7 @@ mod jar {
                     *sp = Span { off: 0, len: 0 };
                 }
             }
-            self.buf = new_buf;
-            self.dead_bytes = 0;
+            (self.buf, self.dead_bytes) = (new_buf, 0);
         }
         fn intern_and_inc(&mut self, key: &[u8]) -> Result<u16, CookieError> {
             let seed = self.index.ensure_seed();
@@ -1150,8 +1137,7 @@ mod jar {
     const KEY_INDEX_THRESHOLD: u32 = 8;
     #[inline(always)]
     fn hash_cookie_key(partition_id: u16, domain: &[u8], name: &[u8], path: &[u8], seed: u64) -> u64 {
-        let h_dom = _swar::hash_bytes_wy::<true>(domain, seed);
-        let h_name = _swar::hash_bytes_wy::<false>(name, seed ^ 0x517c_c1b7_2722_0a95);
+        let (h_dom, h_name) = (_swar::hash_bytes_wy::<true>(domain, seed), _swar::hash_bytes_wy::<false>(name, seed ^ 0x517c_c1b7_2722_0a95));
         let h_path = _swar::hash_bytes_wy::<false>(path, seed ^ 0x9e37_79b9_7f4a_7c15);
         non_empty_hash(_swar::splitmix64_mix(h_dom ^ h_name.rotate_left(21) ^ h_path.rotate_left(43) ^ (partition_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
     }
@@ -1180,8 +1166,7 @@ mod jar {
     const SECURE_INDEX_THRESHOLD: u32 = 8;
     #[inline(always)]
     fn hash_secure_suffix_name(partition_id: u16, suffix: &[u8], name: &[u8], seed: u64) -> u64 {
-        let h_suf = _swar::hash_bytes_wy::<true>(suffix, seed);
-        let h_name = _swar::hash_bytes_wy::<false>(name, seed ^ 0x517c_c1b7_2722_0a95);
+        let (h_suf, h_name) = (_swar::hash_bytes_wy::<true>(suffix, seed), _swar::hash_bytes_wy::<false>(name, seed ^ 0x517c_c1b7_2722_0a95));
         non_empty_hash(_swar::splitmix64_mix(h_suf ^ h_name.rotate_left(23) ^ (partition_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
     }
     #[inline]
@@ -1362,15 +1347,6 @@ mod jar {
         *secure_head = new_sec_head;
     }
     /// Stateful, alloc-backed RFC 6265 HTTP client cookie store indexed by domain via a keyed open-addressed table.
-    ///
-    /// Stores cookie bytes in a single flat arena with compact [`Span`] slots and intrusive per-domain chains,
-    /// providing O(1) per-label domain suffix lookups, RFC 6265 §5.3 storage/replacement/eviction, RFC 6265 §5.4
-    /// longest-path + creation-order `Cookie` header serialization into any [`ByteSink`], and strict DoS bounds via [`CookieJarLimits`].
-    ///
-    /// # `no_std` Seeding
-    ///
-    /// Under `std`, hashing is automatically seeded from `std::collections::hash_map::RandomState`. On `no_std` targets without ASLR handling untrusted input, pass a CSPRNG seed via [`CookieJar::with_seed`]
-    /// or [`CookieJar::with_seed_and_limits`].
     ///
     /// ```
     /// use marbhttp_header_secure::cookie::CookieJar; use marbhttp_header_secure::SliceSink;
@@ -1622,8 +1598,7 @@ mod jar {
         #[cold]
         #[inline(never)]
         fn activate_secure_index(&mut self) {
-            let seed = self.domains.ensure_seed();
-            let aux = self.aux.get_or_insert_with(|| Box::new(JarAux::default()));
+            let (seed, aux) = (self.domains.ensure_seed(), self.aux.get_or_insert_with(|| Box::new(JarAux::default())));
             crate::ret_if!(aux.secure_index.active);
             if aux.secure_index.kv.seed() == 0 {
                 aux.secure_index.kv.seed = seed;
@@ -1646,8 +1621,7 @@ mod jar {
         #[cold]
         #[inline(never)]
         fn activate_key_index(&mut self) {
-            let seed = self.domains.ensure_seed();
-            let aux = self.aux.get_or_insert_with(|| Box::new(JarAux::default()));
+            let (seed, aux) = (self.domains.ensure_seed(), self.aux.get_or_insert_with(|| Box::new(JarAux::default())));
             crate::ret_if!(aux.key_index.active);
             if aux.key_index.kv.seed() == 0 {
                 aux.key_index.kv.seed = seed;
@@ -1777,8 +1751,7 @@ mod jar {
             self.free_slot(cur);
         }
         fn retain_in_bucket(&mut self, bucket: usize, mut keep: impl FnMut(u32, CookieSlot) -> bool) -> usize {
-            let mut removed = 0usize;
-            let mut cur = self.domains.vals[bucket].slots.head().unwrap_or(COOKIE_SLOT_NONE);
+            let (mut removed, mut cur) = (0usize, self.domains.vals[bucket].slots.head().unwrap_or(COOKIE_SLOT_NONE));
             while cur != COOKIE_SLOT_NONE {
                 let slot = self.slots[cur as usize];
                 let next = slot.domain_link.next;
@@ -1793,8 +1766,7 @@ mod jar {
         }
         fn retain_all(&mut self, mut keep: impl FnMut(u32, CookieSlot) -> bool) -> usize {
             crate::ret_if!(self.len == 0, 0);
-            let mut removed = 0usize;
-            let mut bucket = 0usize;
+            let (mut removed, mut bucket) = (0usize, 0usize);
             while bucket < self.domains.keys.len() {
                 if self.domains.keys[bucket] != INTMAP_EMPTY {
                     let before_len = self.domains.len();
@@ -1898,10 +1870,8 @@ mod jar {
         fn reset_storage(&mut self) {
             self.buf.clear();
             self.slots.clear();
-            self.free_head = COOKIE_SLOT_NONE;
-            self.order = IntrusiveList::EMPTY;
-            self.live_bytes = 0;
-            self.dead_bytes = 0;
+            (self.free_head, self.order) = (COOKIE_SLOT_NONE, IntrusiveList::EMPTY);
+            (self.live_bytes, self.dead_bytes) = (0, 0);
             self.min_expires_at = i64::MAX;
             if let Some(aux) = self.aux.as_deref_mut() {
                 aux.partitions.clear();
@@ -1929,8 +1899,7 @@ mod jar {
                 slot.domain = copy_span(slot.domain, &self.buf, &mut new_buf);
                 slot.path = copy_span(slot.path, &self.buf, &mut new_buf);
             }
-            self.buf = new_buf;
-            self.dead_bytes = 0;
+            (self.buf, self.dead_bytes) = (new_buf, 0);
         }
         #[inline]
         fn maybe_compact(&mut self) {
@@ -2006,10 +1975,7 @@ mod jar {
                 Some(p) if p.starts_with(b"/") => p,
                 _ => default_path(request_path),
             };
-            let existing_pid = match partition_key_bytes {
-                Some(pk) => self.find_partition_id(pk),
-                None => Some(PARTITION_NONE),
-            };
+            let existing_pid = partition_key_bytes.map_or(Some(PARTITION_NONE), |pk| self.find_partition_id(pk));
             // RFC 6265bis §5.7 step 20: non-secure origins MUST NOT overwrite, downgrade, shadow,
             // or delete (via Max-Age<=0 / past Expires) an existing live Secure cookie.
             if !is_secure && let Some(pid) = existing_pid {
@@ -2131,10 +2097,7 @@ mod jar {
                 ensure!(self.buf.len().checked_add(cookie_bytes).is_some_and(|n| u32::try_from(n).is_ok()), CookieError::Overflow);
             }
             ensure!(self.free_head != COOKIE_SLOT_NONE || u32::try_from(self.slots.len()).is_ok(), CookieError::Overflow);
-            let partition_id = match partition_key_bytes {
-                Some(pk) => self.intern_partition_id(pk)?,
-                None => PARTITION_NONE,
-            };
+            let partition_id = partition_key_bytes.map_or(Ok(PARTITION_NONE), |pk| self.intern_partition_id(pk))?;
             let name_span = self.append_bytes(set_cookie.name)?;
             let val_span = self.append_bytes(set_cookie.value)?;
             let dom_span = self.append_bytes(cookie_domain.as_slice())?;
@@ -2215,14 +2178,12 @@ mod jar {
             let slice = out.as_mut_slice();
             crate::ret_if!(slice.len() <= 1);
             let precedes = |a: u32, b: u32| {
-                let sa = self.slots[a as usize];
-                let sb = self.slots[b as usize];
+                let (sa, sb) = (self.slots[a as usize], self.slots[b as usize]);
                 sa.path.len > sb.path.len || (sa.path.len == sb.path.len && sa.creation_seq < sb.creation_seq)
             };
             if slice.len() <= 32 {
                 for i in 1..slice.len() {
-                    let key = slice[i];
-                    let mut j = i;
+                    let (key, mut j) = (slice[i], i);
                     while j > 0 && precedes(key, slice[j - 1]) {
                         slice[j] = slice[j - 1];
                         j -= 1;
@@ -2231,8 +2192,7 @@ mod jar {
                 }
             } else {
                 slice.sort_unstable_by(|&a, &b| {
-                    let sa = self.slots[a as usize];
-                    let sb = self.slots[b as usize];
+                    let (sa, sb) = (self.slots[a as usize], self.slots[b as usize]);
                     sb.path.len.cmp(&sa.path.len).then_with(|| sa.creation_seq.cmp(&sb.creation_seq))
                 });
             }
@@ -2243,8 +2203,7 @@ mod jar {
             self.collect_matching_slots(q, &mut stage);
             let idxs = stage.as_slice();
             crate::ret_if!(idxs.is_empty(), Vec::new());
-            let partitions = self.aux.as_deref().map(|a| &a.partitions);
-            let mut out = Vec::with_capacity(idxs.len());
+            let (partitions, mut out) = (self.aux.as_deref().map(|a| &a.partitions), Vec::with_capacity(idxs.len()));
             for &i in idxs {
                 out.push(self.slots[i as usize].as_ref(&self.buf, partitions));
             }
