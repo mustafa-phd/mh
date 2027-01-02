@@ -795,9 +795,16 @@ impl H2Connection {
         if clear_scratch {
             self.scratch.clear();
         }
-        (self.outbound, self.cold) = (None, None);
+        if self.outbound.is_some() {
+            self.outbound = None;
+        }
+        if self.cold.is_some() {
+            self.cold = None;
+        }
         self.streams.reset_for_upgrade(self.config.max_concurrent_streams);
-        self.queues.inner = None;
+        if self.queues.inner.is_some() {
+            self.queues.inner = None;
+        }
         (self.last_remote_stream_id, self.last_local_stream_id, self.remote_open_streams, self.last_data_flow_len, self.last_consumed_frame_len, self.rst_stream_count) = (0, 0, 0, 0, 0, 0);
         (self.conn_recv_window, self.conn_send_window) = (self.config.initial_connection_window_size as i32, DEFAULT_INITIAL_WINDOW_SIZE as i32);
         (self.remote_initial_window_size, self.remote_max_frame_size, self.remote_max_header_list_size, self.remote_header_table_size, self.remote_max_concurrent_streams) =

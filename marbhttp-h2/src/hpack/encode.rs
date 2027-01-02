@@ -366,10 +366,19 @@ impl HpackEncoder {
         rest = Self::step_kv(rest, h[7], nl_vl[7], &mut diff)?;
         (diff == 0).then_some(rest)
     }
+    #[cold]
+    #[inline(never)]
+    fn check_prefix_n<'a>(mut rest: &'a [u8], headers: &[(&[u8], &[u8])], nl_vl: &[u16; 9]) -> Option<&'a [u8]> {
+        let mut diff = 0u64;
+        for (&kv, &lnv) in headers.iter().zip(nl_vl) {
+            rest = Self::step_kv(rest, kv, lnv, &mut diff)?;
+        }
+        (diff == 0).then_some(rest)
+    }
     #[inline(always)]
     fn enc_sec_check(ec: &EncCache, sec: &HpackEncSlot, headers: &[(&[u8], &[u8])], want_meta: u16, dyn_gen: u32) -> EncHit {
         let (ex, n) = (&sec.extra, headers.len());
-        if !sec.valid || ex.meta != want_meta || ((ex.dgen ^ dyn_gen) & ex.mask) != 0 {
+        if !sec.valid || (((ex.meta ^ want_meta) as u32) | ((ex.dgen ^ dyn_gen) & ex.mask)) != 0 {
             return EncHit::Miss;
         }
         if (ex.tflags & EHF_LONG) != 0 {
@@ -378,21 +387,11 @@ impl HpackEncoder {
         if n == 0 || n > 9 {
             return EncHit::Miss;
         }
-        let Some(mut rest) = ec.arena.buf.get(sec.kv_off as usize..sec.wire_off as usize) else { return EncHit::Miss };
+        let Some(rest) = ec.arena.buf.get(sec.kv_off as usize..sec.wire_off as usize) else { return EncHit::Miss };
         let prefix_n = n - 1;
-        if let (Some(h8), 8) = (headers.first_chunk::<8>(), prefix_n) {
-            let Some(tail) = Self::check_prefix_8(rest, h8, &ex.nl_vl) else { return EncHit::Miss };
-            rest = tail;
-        } else {
-            let mut diff = 0u64;
-            for (&kv, &lnv) in headers[..prefix_n].iter().zip(&ex.nl_vl) {
-                let Some(tail) = Self::step_kv(rest, kv, lnv, &mut diff) else { return EncHit::Miss };
-                rest = tail;
-            }
-            if diff != 0 {
-                return EncHit::Miss;
-            }
-        }
+        let Some(rest) = (if let (Some(h8), 8) = (headers.first_chunk::<8>(), prefix_n) { Self::check_prefix_8(rest, h8, &ex.nl_vl) } else { Self::check_prefix_n(rest, &headers[..prefix_n], &ex.nl_vl) }) else {
+            return EncHit::Miss;
+        };
         let (lnv, (lk, lv)) = (ex.nl_vl[prefix_n], headers[prefix_n]);
         let (lnl, lvl, kn) = ((lnv & 0xFF) as usize, (lnv >> 8) as usize, lk.len());
         if kn == lnl
