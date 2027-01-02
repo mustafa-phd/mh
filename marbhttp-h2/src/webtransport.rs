@@ -92,7 +92,7 @@ pub fn parse_webtransport_request<'a, 'b>(head: &H2RequestHead, scratch: &'a Hea
     let parsed_auth = parse_authority_bytes(authority).map_err(|_| H2Error::InvalidPseudoHeader)?;
     let buf = scratch.buffer();
     let (mut origin, mut negotiated_protocol) = (None, None);
-    for hdr in scratch.headers() {
+    for hdr in scratch.headers().get(head.regular_start..).unwrap_or(&[]) {
         let name = hdr.name.as_slice(buf);
         if name == ORIGIN_HEADER {
             ensure!(origin.is_none(), H2Error::InvalidHeaderValue);

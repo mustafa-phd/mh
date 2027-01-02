@@ -624,14 +624,11 @@ fn validate_and_lower_h2c_name_slow(dst: &mut [u8], src: &[u8]) -> Option<bool> 
 #[inline(always)]
 fn validate_and_lower_h2c_name(dst: &mut [u8], src: &[u8]) -> Option<bool> {
     const H8: u64 = 0x8080_8080_8080_8080;
-    const L7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
     (!src.is_empty()).then_some(())?;
     let ((dst_chunks, dst_rem), (src_chunks, src_rem)) = (dst[..src.len()].as_chunks_mut::<8>(), src.as_chunks::<8>());
     for (dc, &sc) in dst_chunks.iter_mut().zip(src_chunks) {
         let w = u64::from_le_bytes(sc);
-        let d = w ^ 0x2d2d_2d2d_2d2d_2d2d;
-        let is_dash = !(((d & L7).wrapping_add(L7) | d) & H8) & H8;
-        if (_swar::swar_bad_alnum8(w) & !is_dash) != 0 {
+        if _swar::swar_bad_alnum8(w) != 0 {
             return validate_and_lower_h2c_name_slow(dst, src);
         }
         let upper = w.wrapping_add(0x3f3f_3f3f_3f3f_3f3f) & !w.wrapping_add(0x2525_2525_2525_2525) & H8;

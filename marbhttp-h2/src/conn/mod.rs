@@ -970,6 +970,10 @@ impl H2Connection {
             cap.take_pending_eof(sid);
         }
     }
+    #[cfg(feature = "tokio-async")]
+    pub(crate) fn is_capsule_stream(&self, stream_id: u32) -> bool {
+        self.is_extended_connect_stream(stream_id) || self.cold.as_deref().and_then(|c| c.capsules.as_deref()).is_some_and(|cap| cap.pending_eof_capsules.contains(stream_id as u64))
+    }
     pub(crate) fn active_max_frame_size(&self) -> u32 {
         self.cold.as_deref().and_then(|c| c.active_max_frame_size).unwrap_or(self.config.max_frame_size)
     }

@@ -143,6 +143,7 @@ pub(crate) fn write_header_block_frames(
     stream_id: u32, block: &[u8], max_frame_size: u32, pad_len: u8, fixed_prefix: usize, out: &mut dyn ByteSink, first_frame: impl FnOnce(&[u8], bool) -> Frame<'_>,
 ) -> Result<usize, H2Error> {
     let max_f = max_frame_size as usize;
+    ensure!(max_f > 0, H2Error::FrameSizeError);
     let first_max = max_f.saturating_sub(fixed_prefix + if pad_len > 0 { 1 + pad_len as usize } else { 0 });
     write_atomic(out, |out| {
         let (first, mut rem) = block.split_at(block.len().min(first_max));

@@ -584,11 +584,13 @@ fn tokio_h2_extended_features_priority_425_capsule_and_h2c_upgrade() {
                     server_handle.send_too_early(req.stream_id).await.unwrap();
                 } else {
                     req.send.send_response(&[(b":status".as_slice(), b"200".as_slice())], false).await.unwrap();
+                    let mut got_req_cap = Vec::new();
                     while let Some(Ok(ev)) = req.recv.recv_event().await {
-                        if matches!(ev, TokioH2Event::Data { end_stream: true, .. }) {
-                            break;
+                        if let TokioH2Event::Capsule { capsule_type: 0, payload, .. } = ev {
+                            got_req_cap.extend_from_slice(&payload);
                         }
                     }
+                    assert_eq!(got_req_cap, b"ping");
                     server_handle.send_capsule(req.stream_id, 0, b"pong", true).await.unwrap();
                     break;
                 }
@@ -611,14 +613,11 @@ fn tokio_h2_extended_features_priority_425_capsule_and_h2c_upgrade() {
         client_handle.send_capsule(ec_send.stream_id(), 0, b"ping", true).await.unwrap();
         let mut got_capsule = Vec::new();
         while let Some(Ok(ev)) = ec_recv.recv_event().await {
-            if let TokioH2Event::Data { data, end_stream, .. } = ev {
-                got_capsule.extend_from_slice(&data);
-                if end_stream {
-                    break;
-                }
+            if let TokioH2Event::Capsule { capsule_type: 0, payload, .. } = ev {
+                got_capsule.extend_from_slice(&payload);
             }
         }
-        assert!(!got_capsule.is_empty());
+        assert_eq!(got_capsule, b"pong");
         srv_task.await.unwrap();
         drop(client_handle);
         let _ = (client_task.await, server_task.await);
