@@ -393,10 +393,7 @@ mod tests {
                 "body_codec_writer_vectored_4k",
             ],
         );
-        let tsv = bench::format_tsv_simple(&r.report);
-        let lines: Vec<&str> = tsv.lines().collect();
-        assert_eq!(lines[0], "workload\tns_per_op\tgibs");
-        assert_eq!(lines.len(), r.report.results.len() + 1);
+        bench::assert_tsv_contract(&r.report);
     }
 
     #[test]

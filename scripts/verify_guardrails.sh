@@ -1612,6 +1612,28 @@ if os.path.isdir(rattle_root):
                 errors.append(
                     f"rattle-dedup-exec-regression: dedup_exec={rattle_dedup_exec_loc} < PR #1065 baseline 61000"
                 )
+        stage2_domain_re = re.compile(
+            r"^\s*\[domain\]\s+([a-z0-9_]+)\b.*?\bdedup_exec=\s*(\d+)\s*\(\s*([0-9]+(?:\.[0-9]+)?)%\s+Rust\)",
+            re.MULTILINE,
+        )
+        stage2_domains = {
+            m.group(1): (int(m.group(2)), float(m.group(3)))
+            for m in stage2_domain_re.finditer(stage2_proc.stdout)
+        }
+        for dname in rattle_domain_coverage:
+            if dname not in stage2_domains:
+                errors.append(
+                    f"rattle-domain-dedup-missing: domain `{dname}` missing from verify_stage2.py output"
+                )
+                continue
+            d_dedup_loc, d_dedup_pct = stage2_domains[dname]
+            rattle_domain_coverage[dname]["dedup_exec_loc"] = d_dedup_loc
+            rattle_domain_coverage[dname]["dedup_exec_pct"] = d_dedup_pct
+            rattle_domain_coverage[dname]["min_dedup_exec_pct_ratchet"] = 50.0
+            if d_dedup_pct < 50.0:
+                errors.append(
+                    f"rattle-domain-dedup-exec-regression: domain `{dname}` dedup_exec_pct={d_dedup_pct:.1f}% < PR #1065 floor 50.0%"
+                )
 
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
