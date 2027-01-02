@@ -55,8 +55,7 @@ crate::pub_getters! {
 #[inline(always)] const fn parse_baggage(input: &[u8]) -> BaggageIter<'_> => BaggageIter(StreamCursor::new(input)), "Parses a W3C `baggage` header value into a zero-copy streaming [`BaggageIter`].";
 }
 crate::pub_getters! {
-    "Transactionally validates and encodes a slice of [`BaggageMember`] entries into `out` as a comma-separated W3C `baggage` header value." =>
-        fn encode_baggage[S: crate::ByteSink + ?Sized](members: &[BaggageMember<'_>], out: &mut S) -> Result<usize, BaggageError>  = encode_baggage_dyn(members, &mut crate::sink::DynSinkRef(out));
+    #[inline] fn encode_baggage[S: crate::ByteSink + ?Sized](members: &[BaggageMember<'_>], out: &mut S) -> Result<usize, BaggageError> => encode_baggage_dyn(members, &mut crate::sink::DynSinkRef(out)), "Transactionally validates and encodes a slice of [`BaggageMember`] entries into `out` as a comma-separated W3C `baggage` header value.";
 }
 crate::doc_struct! {
     /// A single validated property (`key` or `key=value`) attached to a [`BaggageMember`].
@@ -126,8 +125,7 @@ impl<'a> BaggageMember<'a> {
         Ok(Self { key, value, raw_properties: raw_props })
     }
     crate::pub_getters! {
-        "Looks up the first property matching `key` (exact case-sensitive match per W3C Baggage)." =>
-            get_property(&self, key: &[u8]) -> Option<Option<&'a [u8]>>  = self.properties().find(|p| p.key == key).map(|p| p.value);
+        #[inline] get_property(&self, key: &[u8]) -> Option<Option<&'a [u8]>> => self.properties().find(|p| p.key == key).map(|p| p.value), "Looks up the first property matching `key` (exact case-sensitive match per W3C Baggage).";
     }
     #[cold]
     #[inline(never)]
@@ -287,7 +285,7 @@ impl<'a> Baggage<'a> {
     #[inline(always)] const iter(&self) -> BaggageIter<'a> => parse_baggage(self.raw), "Returns a zero-copy iterator over all validated [`BaggageMember`] items.";
     }
     crate::pub_getters! {
-        "Transactionally encodes this validated `baggage` header into `out`." => sink encode(&self, out) -> Result<usize, BaggageError>  = write_atomic_slice(out, self.raw);
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, BaggageError> => write_atomic_slice(out, self.raw), "Transactionally encodes this validated `baggage` header into `out`.";
     }
     /// Returns the last [`BaggageMember`] matching `key` (per W3C Baggage deduplication rules).
     #[inline]

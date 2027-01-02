@@ -580,8 +580,7 @@ impl<'a, S: ByteSink + ?Sized> DynSinkRef<'a, S> {
     }
 }
 crate::pub_getters! {
-    #[inline(always)] "Wraps `sink` in a [`DynSinkRef`] so generic callers can invoke `&mut dyn ByteSink` helpers without monomorphization bloat." =>
-        fn as_dyn_sink[S: crate::ByteSink + ?Sized](sink: &mut S) -> DynSinkRef<'_, S>  = DynSinkRef(sink);
+    #[inline(always)] fn as_dyn_sink[S: crate::ByteSink + ?Sized](sink: &mut S) -> DynSinkRef<'_, S> => DynSinkRef(sink), "Wraps `sink` in a [`DynSinkRef`] so generic callers can invoke `&mut dyn ByteSink` helpers without monomorphization bloat.";
 }
 impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
     #[inline(always)]

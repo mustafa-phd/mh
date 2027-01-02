@@ -64,10 +64,9 @@ crate::doc_struct! {
 crate::impl_default!(CacheOptions => Self::shared());
 impl CacheOptions {
     crate::pub_getters! {
-        "Creates default options for a shared HTTP cache (RFC 9111 §3)." => const fn new() -> Self = Self::shared();
-        "Creates options for a private HTTP cache (`shared = false`)." => const fn private() -> Self = Self::shared().with_shared(false);
-        "Creates options for a shared HTTP cache (`shared = true`)." =>
-            const fn shared() -> Self = Self { shared: true, heuristic_percent: DEFAULT_HEURISTIC_PERCENT, heuristic_max_age: DEFAULT_HEURISTIC_MAX_AGE, max_stored_bytes: DEFAULT_MAX_STORED_BYTES };
+        #[inline] const fn new() -> Self => Self::shared(), "Creates default options for a shared HTTP cache (RFC 9111 §3).";
+        #[inline] const fn private() -> Self => Self::shared().with_shared(false), "Creates options for a private HTTP cache (`shared = false`).";
+        #[inline] const fn shared() -> Self => Self { shared: true, heuristic_percent: DEFAULT_HEURISTIC_PERCENT, heuristic_max_age: DEFAULT_HEURISTIC_MAX_AGE, max_stored_bytes: DEFAULT_MAX_STORED_BYTES }, "Creates options for a shared HTTP cache (`shared = true`).";
     }
     crate::const_setters! {
         /// Sets whether the cache is shared (`true`) or private (`false`).
@@ -115,17 +114,15 @@ pub struct RevalidationHeaders<'a> {
 }
 impl<'a> RevalidationHeaders<'a> {
     crate::pub_getters! {
-        "Returns the `If-None-Match` header value derived from the stored `ETag`, if any." => const if_none_match(&self) -> Option<&'a [u8]> = self.if_none_match;
-        "Returns `If-Modified-Since` IMF-fixdate from `Last-Modified` or fallback `Date`, if any." => if_modified_since(&self) -> Option<&[u8]> = self.if_modified_since.as_ref().map(|b| b.as_slice());
-        "Returns the `If-Modified-Since` header value as an ASCII `&str`, if any." => if_modified_since_str(&self) -> Option<&str> = self.if_modified_since.as_ref().and_then(|b| core::str::from_utf8(b).ok());
-        "Returns `true` if neither `If-None-Match` nor `If-Modified-Since` could be produced." => const is_empty(&self) -> bool = self.if_none_match.is_none() && self.if_modified_since.is_none();
+        #[inline] const if_none_match(&self) -> Option<&'a [u8]> => self.if_none_match, "Returns the `If-None-Match` header value derived from the stored `ETag`, if any.";
+        #[inline] if_modified_since(&self) -> Option<&[u8]> => self.if_modified_since.as_ref().map(|b| b.as_slice()), "Returns `If-Modified-Since` IMF-fixdate from `Last-Modified` or fallback `Date`, if any.";
+        #[inline] if_modified_since_str(&self) -> Option<&str> => self.if_modified_since.as_ref().and_then(|b| core::str::from_utf8(b).ok()), "Returns the `If-Modified-Since` header value as an ASCII `&str`, if any.";
+        #[inline] const is_empty(&self) -> bool => self.if_none_match.is_none() && self.if_modified_since.is_none(), "Returns `true` if neither `If-None-Match` nor `If-Modified-Since` could be produced.";
     }
 }
 crate::pub_getters! {
-    "Returns `true` if `status` is heuristically cacheable per RFC 9110 §15.1 / RFC 9111 §3 (`200`, `203`, `204`, `206`, `300`, `301`, `308`, `404`, `405`, `410`, `414`, `501`)." =>
-        const fn is_heuristically_cacheable_status(status: u16) -> bool = matches!(status, 200 | 203 | 204 | 206 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501);
-    "Returns `true` if `method` is cacheable by default per RFC 9111 §3 and `draft-ietf-httpbis-safe-method-w-body` (`GET`, `HEAD`, or `QUERY`)." =>
-        const fn is_cacheable_method(method: &[u8]) -> bool = matches!(method, b"GET" | b"HEAD" | b"QUERY");
+    #[inline] const fn is_heuristically_cacheable_status(status: u16) -> bool => matches!(status, 200 | 203 | 204 | 206 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501), "Returns `true` if `status` is heuristically cacheable per RFC 9110 §15.1 / RFC 9111 §3 (`200`, `203`, `204`, `206`, `300`, `301`, `308`, `404`, `405`, `410`, `414`, `501`).";
+    #[inline] const fn is_cacheable_method(method: &[u8]) -> bool => matches!(method, b"GET" | b"HEAD" | b"QUERY"), "Returns `true` if `method` is cacheable by default per RFC 9111 §3 and `draft-ietf-httpbis-safe-method-w-body` (`GET`, `HEAD`, or `QUERY`).";
 }
 /// Returns `true` if `status` is an understood cacheable-eligible HTTP status code (standard RFC 9110 status codes in `200..=599`, excluding `304 Not Modified`).
 #[inline]
@@ -982,27 +979,23 @@ impl CachePolicyMeta {
         age >= self.freshness_lifetime && age < self.freshness_lifetime.saturating_add(window as u64)
     }
     crate::pub_getters! {
-    "Returns `true` if the response is storable according to RFC 9111 §3." => const is_storable(&self) -> bool = self.has_flag(META_STORABLE);
-    "Returns the [`CacheOptions`] used to evaluate this policy." => const options(&self) -> CacheOptions = self.options;
-    "Returns the stored HTTP response status code." => const status(&self) -> u16 = self.status;
-    "Returns the parsed response [`CacheControl`] directives." => const response_cache_control(&self) -> CacheControl = self.response_cc.to_cc();
-    "Returns the parsed response `Date` header, if present." => const date(&self) -> Option<HttpDate> = self.date;
-    "Returns the parsed response `Last-Modified` header, if present." => const last_modified(&self) -> Option<HttpDate> = self.last_modified;
-    "Returns the parsed response `Expires` header, if present and valid." => const expires(&self) -> Option<HttpDate> = self.expires;
-    "Returns `true` if the response declared `Vary: *` (or exceeded [`MAX_VARY_FIELDS`])." => const vary_any(&self) -> bool = self.has_flag(META_VARY_ANY);
-    "Returns the RFC 9111 §4.2.1 / §4.2.2 freshness lifetime in seconds." => const freshness_lifetime(&self) -> u64 = self.freshness_lifetime;
-    "Returns `true` if the response carries the RFC 8246 `immutable` directive." => const is_immutable(&self) -> bool = self.response_cc.immutable();
-    "Returns the RFC 9111 §4.2.3 current age in seconds at timestamp `now` (Unix epoch seconds)." => const age(&self, now: u64) -> u64 = self.initial_age.saturating_add(now.saturating_sub(self.response_time));
-    "Returns `true` if a stale response may be served on origin error (RFC 5861 `stale-if-error`)." => const stale_if_error(&self, now: u64) -> bool = self.stale_if_error_opt(None, now);
-    "Returns `true` if stale may be served on origin error (response or request `stale-if-error`)." =>
-                const stale_if_error_with_request(&self, req_cc: CacheControl, now: u64) -> bool = self.stale_if_error_opt(req_cc.stale_if_error, now);
-    "Returns `true` if the stored response is stale (or requires revalidation) at `now`." =>
-                const fn stale(&self, now: u64) -> bool = !self.is_storable() || self.response_cc.no_cache() || self.age(now) >= self.freshness_lifetime;
-    "Returns remaining fresh time-to-live in seconds at `now` (`0` if stale, non-storable, or `no-cache`)." =>
-                const fn time_to_live(&self, now: u64) -> u64 = if !self.is_storable() || self.response_cc.no_cache() { 0 } else { self.freshness_lifetime.saturating_sub(self.age(now)) };
-    "Returns `true` if a stale response may be served while asynchronously revalidating per RFC 5861 `stale-while-revalidate`." =>
-                const fn stale_while_revalidate(&self, now: u64) -> bool = if !self.is_storable() || self.response_cc.no_cache() || self.forbids_stale() { false }
-                    else if let Some(swr) = self.response_cc.stale_while_revalidate() { self.in_stale_window(swr, now) } else { false };
+    #[inline] const is_storable(&self) -> bool => self.has_flag(META_STORABLE), "Returns `true` if the response is storable according to RFC 9111 §3.";
+    #[inline] const options(&self) -> CacheOptions => self.options, "Returns the [`CacheOptions`] used to evaluate this policy.";
+    #[inline] const status(&self) -> u16 => self.status, "Returns the stored HTTP response status code.";
+    #[inline] const response_cache_control(&self) -> CacheControl => self.response_cc.to_cc(), "Returns the parsed response [`CacheControl`] directives.";
+    #[inline] const date(&self) -> Option<HttpDate> => self.date, "Returns the parsed response `Date` header, if present.";
+    #[inline] const last_modified(&self) -> Option<HttpDate> => self.last_modified, "Returns the parsed response `Last-Modified` header, if present.";
+    #[inline] const expires(&self) -> Option<HttpDate> => self.expires, "Returns the parsed response `Expires` header, if present and valid.";
+    #[inline] const vary_any(&self) -> bool => self.has_flag(META_VARY_ANY), "Returns `true` if the response declared `Vary: *` (or exceeded [`MAX_VARY_FIELDS`]).";
+    #[inline] const freshness_lifetime(&self) -> u64 => self.freshness_lifetime, "Returns the RFC 9111 §4.2.1 / §4.2.2 freshness lifetime in seconds.";
+    #[inline] const is_immutable(&self) -> bool => self.response_cc.immutable(), "Returns `true` if the response carries the RFC 8246 `immutable` directive.";
+    #[inline] const age(&self, now: u64) -> u64 => self.initial_age.saturating_add(now.saturating_sub(self.response_time)), "Returns the RFC 9111 §4.2.3 current age in seconds at timestamp `now` (Unix epoch seconds).";
+    #[inline] const stale_if_error(&self, now: u64) -> bool => self.stale_if_error_opt(None, now), "Returns `true` if a stale response may be served on origin error (RFC 5861 `stale-if-error`).";
+    #[inline] const stale_if_error_with_request(&self, req_cc: CacheControl, now: u64) -> bool => self.stale_if_error_opt(req_cc.stale_if_error, now), "Returns `true` if stale may be served on origin error (response or request `stale-if-error`).";
+    #[inline] const fn stale(&self, now: u64) -> bool => !self.is_storable() || self.response_cc.no_cache() || self.age(now) >= self.freshness_lifetime, "Returns `true` if the stored response is stale (or requires revalidation) at `now`.";
+    #[inline] const fn time_to_live(&self, now: u64) -> u64 => if !self.is_storable() || self.response_cc.no_cache() { 0 } else { self.freshness_lifetime.saturating_sub(self.age(now)) }, "Returns remaining fresh time-to-live in seconds at `now` (`0` if stale, non-storable, or `no-cache`).";
+    #[inline] const fn stale_while_revalidate(&self, now: u64) -> bool => if !self.is_storable() || self.response_cc.no_cache() || self.forbids_stale() { false }
+                    else if let Some(swr) = self.response_cc.stale_while_revalidate() { self.in_stale_window(swr, now) } else { false }, "Returns `true` if a stale response may be served while asynchronously revalidating per RFC 5861 `stale-while-revalidate`.";
     }
     #[inline]
     const fn stale_if_error_opt(&self, req_sie: Option<u32>, now: u64) -> bool {
@@ -1308,29 +1301,14 @@ crate::doc_struct! {
 #[cfg(feature = "alloc")]
 type PolicyTarget<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>, Option<&'a [u8]>, Option<(&'a [u8], u8, &'a [u8])>);
 #[cfg(feature = "alloc")]
-macro_rules! forward_meta {
-    ($($doc:literal => $fn:ident($($arg:ident: $aty:ty),*) -> $ret:ty;)*) => {
-        $(
-            #[doc = $doc]
-            #[inline]
-            pub const fn $fn(&self $(, $arg: $aty)*) -> $ret {
-                self.meta.$fn($($arg),*)
-            }
-        )*
-    };
-}
-#[cfg(feature = "alloc")]
 impl CachePolicy {
     crate::pub_getters! {
-        "Evaluates a new shared-cache [`CachePolicy`] at timestamp `now` (Unix epoch seconds)." =>
-            fn new(req: &CacheRequest<'_>, resp: &CacheResponse<'_>, now: u64) -> Self = Self::with_options(req, resp, CacheOptions::shared(), now, now);
-        "Returns the underlying allocation-free [`CachePolicyMeta`]." => const meta(&self) -> &CachePolicyMeta = &self.meta;
-        "Returns the stored raw `ETag` bytes (e.g. `b\"\\\"abc\\\"\"` or `b\"W/\\\"abc\\\"\"`), if present." => etag(&self) -> Option<&[u8]> = self.etag.is_some().then(|| self.etag.get(&self.buf));
-        "Returns the stored validated `No-Vary-Search` header bytes, if present." => no_vary_search(&self) -> Option<&[u8]> = self.no_vary_search.is_some().then(|| self.no_vary_search.get(&self.buf));
-        "Returns `true` if stored response carries a validator (`ETag`, `Last-Modified`, or `Date`)." =>
-            const can_revalidate(&self) -> bool = self.etag.is_some() || self.meta.last_modified.is_some() || self.meta.date.is_some();
-        "Merges a revalidation response at timestamp `now` (`request_time = response_time = now`) into an updated [`CachePolicy`] per RFC 9111 §4.3.4." =>
-            fn revalidated_policy(&self, req: &CacheRequest<'_>, resp: &CacheResponse<'_>, now: u64) -> RevalidationResult = self.revalidated_policy_at(req, resp, now, now);
+        #[inline] fn new(req: &CacheRequest<'_>, resp: &CacheResponse<'_>, now: u64) -> Self => Self::with_options(req, resp, CacheOptions::shared(), now, now), "Evaluates a new shared-cache [`CachePolicy`] at timestamp `now` (Unix epoch seconds).";
+        #[inline] const meta(&self) -> &CachePolicyMeta => &self.meta, "Returns the underlying allocation-free [`CachePolicyMeta`].";
+        #[inline] etag(&self) -> Option<&[u8]> => self.etag.is_some().then(|| self.etag.get(&self.buf)), "Returns the stored raw `ETag` bytes (e.g. `b\"\\\"abc\\\"\"` or `b\"W/\\\"abc\\\"\"`), if present.";
+        #[inline] no_vary_search(&self) -> Option<&[u8]> => self.no_vary_search.is_some().then(|| self.no_vary_search.get(&self.buf)), "Returns the stored validated `No-Vary-Search` header bytes, if present.";
+        #[inline] const can_revalidate(&self) -> bool => self.etag.is_some() || self.meta.last_modified.is_some() || self.meta.date.is_some(), "Returns `true` if stored response carries a validator (`ETag`, `Last-Modified`, or `Date`).";
+        #[inline] fn revalidated_policy(&self, req: &CacheRequest<'_>, resp: &CacheResponse<'_>, now: u64) -> RevalidationResult => self.revalidated_policy_at(req, resp, now, now), "Merges a revalidation response at timestamp `now` (`request_time = response_time = now`) into an updated [`CachePolicy`] per RFC 9111 §4.3.4.";
     }
     /// Evaluates a new [`CachePolicy`] with explicit [`CacheOptions`] and `request_time` / `response_time` Unix epoch second timestamps (RFC 9111 §4.2.3).
     pub fn with_options(req: &CacheRequest<'_>, resp: &CacheResponse<'_>, options: CacheOptions, request_time: u64, response_time: u64) -> Self {
@@ -1402,22 +1380,22 @@ impl CachePolicy {
             nvs_flags: 0,
         }
     }
-    forward_meta! {
-        "Returns `true` if the response is storable according to RFC 9111 §3." => is_storable() -> bool;
-        "Returns the [`CacheOptions`] configured on this policy." => options() -> CacheOptions;
-        "Returns the stored HTTP response status code." => status() -> u16;
-        "Returns the parsed response [`CacheControl`] directives." => response_cache_control() -> CacheControl;
-        "Returns the parsed response `Date` header, if present." => date() -> Option<HttpDate>;
-        "Returns the parsed response `Last-Modified` header, if present." => last_modified() -> Option<HttpDate>;
-        "Returns the parsed response `Expires` header, if present and valid." => expires() -> Option<HttpDate>;
-        "Returns `true` if the response declared `Vary: *` (or exceeded [`MAX_VARY_FIELDS`])." => vary_any() -> bool;
-        "Returns the RFC 9111 §4.2.3 current age in seconds at timestamp `now`." => age(now: u64) -> u64;
-        "Returns the RFC 9111 §4.2.1 / §4.2.2 freshness lifetime in seconds." => freshness_lifetime() -> u64;
-        "Returns remaining fresh time-to-live in seconds at `now`." => time_to_live(now: u64) -> u64;
-        "Returns `true` if the stored response is stale (or requires revalidation) at `now`." => stale(now: u64) -> bool;
-        "Returns `true` if the response carries the RFC 8246 `immutable` directive." => is_immutable() -> bool;
-        "Returns `true` if a stale response may be served while revalidating (RFC 5861)." => stale_while_revalidate(now: u64) -> bool;
-        "Returns `true` if a stale response may be served on origin error (RFC 5861)." => stale_if_error(now: u64) -> bool;
+    crate::pub_getters! {
+        #[inline] const is_storable(&self) -> bool => self.meta.is_storable(), "Returns `true` if the response is storable according to RFC 9111 §3.";
+        #[inline] const options(&self) -> CacheOptions => self.meta.options(), "Returns the [`CacheOptions`] configured on this policy.";
+        #[inline] const status(&self) -> u16 => self.meta.status(), "Returns the stored HTTP response status code.";
+        #[inline] const response_cache_control(&self) -> CacheControl => self.meta.response_cache_control(), "Returns the parsed response [`CacheControl`] directives.";
+        #[inline] const date(&self) -> Option<HttpDate> => self.meta.date(), "Returns the parsed response `Date` header, if present.";
+        #[inline] const last_modified(&self) -> Option<HttpDate> => self.meta.last_modified(), "Returns the parsed response `Last-Modified` header, if present.";
+        #[inline] const expires(&self) -> Option<HttpDate> => self.meta.expires(), "Returns the parsed response `Expires` header, if present and valid.";
+        #[inline] const vary_any(&self) -> bool => self.meta.vary_any(), "Returns `true` if the response declared `Vary: *` (or exceeded [`MAX_VARY_FIELDS`]).";
+        #[inline] const age(&self, now: u64) -> u64 => self.meta.age(now), "Returns the RFC 9111 §4.2.3 current age in seconds at timestamp `now`.";
+        #[inline] const freshness_lifetime(&self) -> u64 => self.meta.freshness_lifetime(), "Returns the RFC 9111 §4.2.1 / §4.2.2 freshness lifetime in seconds.";
+        #[inline] const time_to_live(&self, now: u64) -> u64 => self.meta.time_to_live(now), "Returns remaining fresh time-to-live in seconds at `now`.";
+        #[inline] const stale(&self, now: u64) -> bool => self.meta.stale(now), "Returns `true` if the stored response is stale (or requires revalidation) at `now`.";
+        #[inline] const is_immutable(&self) -> bool => self.meta.is_immutable(), "Returns `true` if the response carries the RFC 8246 `immutable` directive.";
+        #[inline] const stale_while_revalidate(&self, now: u64) -> bool => self.meta.stale_while_revalidate(now), "Returns `true` if a stale response may be served while revalidating (RFC 5861).";
+        #[inline] const stale_if_error(&self, now: u64) -> bool => self.meta.stale_if_error(now), "Returns `true` if a stale response may be served on origin error (RFC 5861).";
     }
     #[inline]
     fn parsed_no_vary_search(&self) -> Option<crate::cdn_cache::NoVarySearch<'_>> {
@@ -1496,14 +1474,9 @@ impl CachePolicy {
         }
     }
     crate::pub_getters! {
-        "Returns `true` if this policy matches `req`'s method, URI, `Host`, and RFC 9111 §4.1 `Vary` selecting headers." =>
-            fn matches_request(&self, req: &CacheRequest<'_>) -> bool = self.match_request_inner(req, false, false).is_some();
-        "Returns `true` if the stored response matches `req` and may be served stale on origin error per RFC 5861 `stale-if-error` (honoring both response and request directives)." =>
-            fn satisfies_on_error(&self, req: &CacheRequest<'_>, now: u64) -> bool =
-                !self.meta.response_cc.no_cache() && self.match_request_inner(req, true, false).is_some_and(|cc| self.meta.stale_if_error_with_request(cc, now));
-        "Generates conditional request headers (`If-None-Match` from stored `ETag`, `If-Modified-Since` from stored `Last-Modified` or fallback `Date`) for RFC 9111 §4.3 revalidation." =>
-            fn revalidation_headers(&self) -> RevalidationHeaders<'_> =
-                RevalidationHeaders { if_none_match: self.etag(), if_modified_since: self.meta.last_modified.or(self.meta.date).and_then(HttpDate::to_imf_fixdate) };
+        #[inline] fn matches_request(&self, req: &CacheRequest<'_>) -> bool => self.match_request_inner(req, false, false).is_some(), "Returns `true` if this policy matches `req`'s method, URI, `Host`, and RFC 9111 §4.1 `Vary` selecting headers.";
+        #[inline] fn satisfies_on_error(&self, req: &CacheRequest<'_>, now: u64) -> bool => !self.meta.response_cc.no_cache() && self.match_request_inner(req, true, false).is_some_and(|cc| self.meta.stale_if_error_with_request(cc, now)), "Returns `true` if the stored response matches `req` and may be served stale on origin error per RFC 5861 `stale-if-error` (honoring both response and request directives).";
+        #[inline] fn revalidation_headers(&self) -> RevalidationHeaders<'_> => RevalidationHeaders { if_none_match: self.etag(), if_modified_since: self.meta.last_modified.or(self.meta.date).and_then(HttpDate::to_imf_fixdate) }, "Generates conditional request headers (`If-None-Match` from stored `ETag`, `If-Modified-Since` from stored `Last-Modified` or fallback `Date`) for RFC 9111 §4.3 revalidation.";
     }
     /// Returns `true` if the stored response can satisfy `req` at `now` without revalidation (RFC 9111 §4).
     pub fn satisfies_without_revalidation(&self, req: &CacheRequest<'_>, now: u64) -> bool {

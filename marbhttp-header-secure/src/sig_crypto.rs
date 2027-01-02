@@ -28,7 +28,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     core::hint::black_box(diff) == 0
 }
 crate::pub_getters! {
-"Alias for [`ct_eq`]: compares two byte slices in constant time without early exit on mismatch." => fn constant_time_eq(a: &[u8], b: &[u8]) -> bool = ct_eq(a, b);
+#[inline] fn constant_time_eq(a: &[u8], b: &[u8]) -> bool => ct_eq(a, b), "Alias for [`ct_eq`]: compares two byte slices in constant time without early exit on mismatch.";
 }
 #[cfg(feature = "crypto")]
 #[doc = "Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed."]
@@ -481,11 +481,11 @@ impl Sha384 {
     }
     const INIT: [u64; 8] = [0xcbbb_9d5d_c105_9ed8, 0x629a_292a_367c_d507, 0x9159_015a_3070_dd17, 0x152f_ecd8_f70e_5939, 0x6733_2667_ffc0_0b31, 0x8eb4_4a87_6858_1511, 0xdb0c_2e0d_64f9_8fa7, 0x47b5_481d_befa_4fa4];
     crate::pub_getters! {
-    "Creates a new SHA-384 streaming hasher." => const fn new() -> Self = Self { inner: Sha512::from_iv(Self::INIT) };
+    #[inline] const fn new() -> Self => Self { inner: Sha512::from_iv(Self::INIT) }, "Creates a new SHA-384 streaming hasher.";
     }
     crate::pub_getters! {
-        "Resets the hasher state to its initial value for reuse." => reset(&mut self) = self.inner.reset_with_iv(Self::INIT);
-        "Feeds `data` into the SHA-384 hasher." => update(&mut self, data: &[u8]) = self.inner.update(data);
+        #[inline] reset(&mut self) => self.inner.reset_with_iv(Self::INIT), "Resets the hasher state to its initial value for reuse.";
+        #[inline] update(&mut self, data: &[u8]) => self.inner.update(data), "Feeds `data` into the SHA-384 hasher.";
     }
     #[doc = "Finalizes the SHA-384 computation, returns the 48-byte digest, and resets the hasher for reuse."]
     #[inline]

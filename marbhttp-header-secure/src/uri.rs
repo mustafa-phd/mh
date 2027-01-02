@@ -65,16 +65,17 @@ fn find_port_colon(h: &[u8]) -> Option<usize> {
 }
 #[cold]
 #[inline(never)]
-fn parse_pq_slow(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
-    let q = pchar_scan::<true>(buf, off, len, br).ok_or(SecureError::MalformedRequestTarget)?;
+fn parse_pq_slow(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool, resume_at: usize, found_q: Option<usize>) -> Result<PathAndQuery, SecureError> {
+    let tail_q = pchar_scan::<true>(buf, off + resume_at, len - resume_at, br).ok_or(SecureError::MalformedRequestTarget)?;
+    let q = found_q.or_else(|| tail_q.map(|tq| resume_at + tq));
     Ok(_make_pq(base_off, len, q))
 }
 #[inline]
 fn parse_pq_inner(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
-    if let Some(pq) = scan_pq_fast(&buf[off..off + len], base_off) {
-        return Ok(pq);
+    match scan_pq_fast(&buf[off..off + len], base_off) {
+        Ok(pq) => Ok(pq),
+        Err((resume_at, found_q)) => parse_pq_slow(buf, off, len, base_off, br, resume_at, found_q),
     }
-    parse_pq_slow(buf, off, len, base_off, br)
 }
 #[cold]
 #[inline(never)]
@@ -814,18 +815,35 @@ fn _make_pq(base_off: u32, len: usize, q: Option<usize>) -> PathAndQuery {
     }
 }
 #[inline(always)]
-fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
+fn scan_pq_fast(s: &[u8], base_off: u32) -> Result<PathAndQuery, (usize, Option<usize>)> {
     let len = s.len();
     let q = if len >= 16 {
         if len <= 32 {
             let (w0, w1, w2, w3) = (read_le_u64(s, 0), read_le_u64(s, 8), read_le_u64(s, len - 16), read_le_u64(s, len - 8));
-            crate::ret_if!((_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1) | _swar_bad_pchar8(w2) | _swar_bad_pchar8(w3)) != 0, None);
+            let (b0, b1, b2, b3) = (_swar_bad_pchar8(w0), _swar_bad_pchar8(w1), _swar_bad_pchar8(w2), _swar_bad_pchar8(w3));
+            if (b0 | b1 | b2 | b3) != 0 {
+                if b0 != 0 {
+                    return Err((0, None));
+                }
+                let q0 = find_q_word(w0, 0);
+                if b1 != 0 {
+                    return Err((8, q0));
+                }
+                return Err((16, q0.or_else(|| find_q_word(w1, 8))));
+            }
             find_q_word(w0, 0).or_else(|| find_q_word(w1, 8)).or_else(|| find_q_word(w2, len - 16)).or_else(|| find_q_word(w3, len - 8))
         } else {
             let (mut i, mut q) = (0usize, None);
             while i + 16 <= len {
                 let (w0, w1) = (read_le_u64(s, i), read_le_u64(s, i + 8));
-                crate::ret_if!((_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0, None);
+                let (b0, b1) = (_swar_bad_pchar8(w0), _swar_bad_pchar8(w1));
+                if (b0 | b1) != 0 {
+                    if b0 != 0 {
+                        return Err((i, q));
+                    }
+                    let q_next = q.or_else(|| find_q_word(w0, i));
+                    return Err((i + 8, q_next));
+                }
                 if q.is_none() {
                     q = find_q_word(w0, i).or_else(|| find_q_word(w1, i + 8));
                 }
@@ -833,7 +851,7 @@ fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
             }
             if i < len {
                 let (w0, w1) = (read_le_u64(s, len - 16), read_le_u64(s, len - 8));
-                crate::ret_if!((_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0, None);
+                crate::ret_if!((_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0, Err((i, q)));
                 if q.is_none() {
                     q = find_q_word(w0, len - 16).or_else(|| find_q_word(w1, len - 8));
                 }
@@ -842,16 +860,19 @@ fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> {
         }
     } else if len >= 8 {
         let (w0, w1) = (read_le_u64(s, 0), read_le_u64(s, len - 8));
-        crate::ret_if!((_swar_bad_pchar8(w0) | _swar_bad_pchar8(w1)) != 0, None);
+        let (b0, b1) = (_swar_bad_pchar8(w0), _swar_bad_pchar8(w1));
+        if (b0 | b1) != 0 {
+            return Err(if b0 != 0 { (0, None) } else { (8, find_q_word(w0, 0)) });
+        }
         find_q_word(w0, 0).or_else(|| find_q_word(w1, len - 8))
     } else if len >= 4 {
         let (w0, w1) = (read_le_u32(s, 0), read_le_u32(s, len - 4));
-        crate::ret_if!((swar_bad_pchar4(w0) | swar_bad_pchar4(w1)) != 0, None);
+        crate::ret_if!((swar_bad_pchar4(w0) | swar_bad_pchar4(w1)) != 0, Err((0, None)));
         pick_q(_swar::word_has_mask4(w0, b'?') as u64, || _swar::word_has_mask4(w1, b'?') as u64, len - 4, 3)
     } else {
-        return None;
+        return Err((0, None));
     };
-    Some(_make_pq(base_off, len, q))
+    Ok(_make_pq(base_off, len, q))
 }
 #[cold]
 #[inline(never)]
@@ -1062,8 +1083,8 @@ fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedT
                 None
             } else {
                 Some(match scan_pq_fast(&ps[p..], base_off + p as u32) {
-                    Some(pq) => pq,
-                    None => parse_pq_slow(ps, p, len - p, base_off + p as u32, br)?,
+                    Ok(pq) => pq,
+                    Err((resume_at, found_q)) => parse_pq_slow(ps, p, len - p, base_off + p as u32, br, resume_at, found_q)?,
                 })
             };
             return Ok(ParsedTarget {
@@ -1080,27 +1101,20 @@ fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedT
 crate::pub_getters! {
     #[inline(always)] #[doc(hidden)] fn _parse_target_fast_direct(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTarget, SecureError> =>
         parse_target_fast_entry(ps, Span { off: base_off, len: ps.len() as u32 }, ps, br), "Fast-path target parser shared with `marbhttp-header` for short/medium URLs.";
-    #[inline(always)] #[doc(hidden)] "Fast-path path-and-query scanner shared with `marbhttp-header`." => fn _scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> = scan_pq_fast(s, base_off);
+    #[inline(always)] #[doc(hidden)] fn _scan_pq_fast(s: &[u8], base_off: u32) -> Option<PathAndQuery> => scan_pq_fast(s, base_off).ok(), "Fast-path path-and-query scanner shared with `marbhttp-header`.";
     #[inline] fn parse_authority_bytes(bytes: &[u8]) -> Result<Authority, SecureError> => parse_authority(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedHost)? }),
         "Convenience wrapper around [`parse_authority`] for a standalone byte slice (`off = 0`).";
-    "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules." =>
-        fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> = parse_target_with_browser(buf, span, false);
-    "Percent-decodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when no `%` is present." =>
-        fn percent_decode_slice['a](input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> = decoded_to_slice(input, buf, percent_decode);
-    #[cfg(feature = "alloc")] "Percent-decodes `input`, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when decoded." =>
-        fn percent_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> = decoded_to_cow(input, percent_decode);
-    "Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe." =>
-        fn percent_encode_slice['a](input: &'a [u8], set: EncodeSet, buf: &'a mut [u8]) -> Result<&'a [u8], SinkOverflow> = decoded_to_slice(input, buf, |i, s| percent_encode(i, set, s));
-    "Decodes a WHATWG `application/x-www-form-urlencoded` component into `buf`, returning `input` zero-copy when clean." =>
-        fn form_decode_slice['a](input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> = decoded_to_slice(input, buf, form_decode);
+    #[inline] fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> => parse_target_with_browser(buf, span, false), "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules.";
+    #[inline] fn percent_decode_slice['a](input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> => decoded_to_slice(input, buf, percent_decode), "Percent-decodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when no `%` is present.";
+    #[inline] #[cfg(feature = "alloc")] fn percent_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> => decoded_to_cow(input, percent_decode), "Percent-decodes `input`, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when decoded.";
+    #[inline] fn percent_encode_slice['a](input: &'a [u8], set: EncodeSet, buf: &'a mut [u8]) -> Result<&'a [u8], SinkOverflow> => decoded_to_slice(input, buf, |i, s| percent_encode(i, set, s)), "Percent-encodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when all bytes are safe.";
+    #[inline] fn form_decode_slice['a](input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> => decoded_to_slice(input, buf, form_decode), "Decodes a WHATWG `application/x-www-form-urlencoded` component into `buf`, returning `input` zero-copy when clean.";
     #[cfg(feature = "alloc")] #[inline] fn form_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> =>
         decoded_to_cow(input, form_decode), "Decodes a WHATWG `application/x-www-form-urlencoded` component, returning [`Cow::Borrowed`] zero-copy when clean or [`Cow::Owned`] when decoded.";
-    "Normalizes an RFC 3986 URI path into a caller-supplied stack slice `buf`, returning `path` zero-copy on the fast path." =>
-        fn normalize_path_slice['a](path: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> = decoded_to_slice(path, buf, normalize_path);
+    #[inline] fn normalize_path_slice['a](path: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> => decoded_to_slice(path, buf, normalize_path), "Normalizes an RFC 3986 URI path into a caller-supplied stack slice `buf`, returning `path` zero-copy on the fast path.";
     #[cfg(feature = "alloc")] #[inline] fn normalize_path_cow(path: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> =>
         decoded_to_cow(path, normalize_path), "Normalizes an RFC 3986 URI path, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when rewritten.";
-    "Percent-decodes `input` into `out` with a zero-copy fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`." =>
-        fn percent_decode_norm['a](input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> = map_decoded(percent_decode(input, &mut SliceSink::new(out)), out);
+    #[inline] fn percent_decode_norm['a](input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> => map_decoded(percent_decode(input, &mut SliceSink::new(out)), out), "Percent-decodes `input` into `out` with a zero-copy fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`.";
     #[inline] fn encode_query_pairs_checked[S: ByteSink + ?Sized](pairs: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, QueryBuildError> =>
         Ok(encode_query_pairs(pairs, out)?), "Encodes a slice of `(key, value)` query pairs atomically into `out` without allocation, returning [`QueryBuildError`].";
     #[inline] fn resolve_reference_into[S: ByteSink + ?Sized](base: &[u8], reference: &[u8], out: &mut S) -> Result<usize, UriResolveError> =>
@@ -1122,7 +1136,7 @@ pub fn _parse_abs_http_fast(ps: &[u8], base_off: u32) -> Option<ParsedTarget> {
     let ss = fast_http_scheme_len(ps)?;
     let a_start = ss + 3;
     let (host_len, port, kind, p) = parse_abs_host_fast(ps, a_start)?;
-    let pq = if p == ps.len() { None } else { Some(scan_pq_fast(&ps[p..], base_off + p as u32)?) };
+    let pq = if p == ps.len() { None } else { Some(scan_pq_fast(&ps[p..], base_off + p as u32).ok()?) };
     Some(ParsedTarget {
         form: TargetForm::Absolute,
         scheme: Some(Span { off: base_off, len: ss as u32 }),
@@ -1139,7 +1153,7 @@ pub fn _parse_target_slow(ps: &[u8], base_off: u32, br: bool) -> Result<ParsedTa
     if ps[0] == b'/' {
         crate::ret_if!(ps.len() == 1, Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: base_off, len: 1 }, query: None }) }));
         bail_if!(ps[1] == b'/', SecureError::MalformedRequestTarget);
-        let pq = parse_pq_slow(ps, 0, ps.len(), base_off, br)?;
+        let pq = parse_pq_slow(ps, 0, ps.len(), base_off, br, 0, None)?;
         return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
     }
     if let Some(ss) = fast_http_scheme_len(ps) {
@@ -1155,8 +1169,8 @@ fn parse_target_fast_entry(_buf: &[u8], span: Span, ps: &[u8], br: bool) -> Resu
         crate::ret_if!(len == 1, Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: span.off, len: 1 }, query: None }) }));
         bail_if!(ps[1] == b'/', SecureError::MalformedRequestTarget);
         let pq = match scan_pq_fast(ps, span.off) {
-            Some(pq) => pq,
-            None => parse_pq_slow(ps, 0, len, span.off, br)?,
+            Ok(pq) => pq,
+            Err((resume_at, found_q)) => parse_pq_slow(ps, 0, len, span.off, br, resume_at, found_q)?,
         };
         return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
     }
@@ -1339,7 +1353,7 @@ pub struct QueryIter<'a> {
 }
 impl<'a> QueryIter<'a> {
     crate::pub_getters! {
-        "Creates a [`QueryIter`] over a raw query byte slice (without leading `?`)." => const fn new(query: &'a [u8]) -> Self = Self { rest: query };
+        #[inline] const fn new(query: &'a [u8]) -> Self => Self { rest: query }, "Creates a [`QueryIter`] over a raw query byte slice (without leading `?`).";
     }
 }
 impl<'a> Iterator for QueryIter<'a> {
@@ -1398,11 +1412,8 @@ pub fn parse_authority(buf: &[u8], span: Span) -> Result<Authority, SecureError>
     Ok(Authority { host: Span { off: span.off, len: host_len as u32 }, port, kind })
 }
 crate::pub_getters! {
-    "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency." =>
-        fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> = parse_target_fast_entry(buf, span, span_bytes(buf, span)?, allow_browser_target);
-    "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)." =>
-        fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> =
-        parse_target_fast_entry(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }, bytes, false);
+    #[inline] fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> => parse_target_fast_entry(buf, span, span_bytes(buf, span)?, allow_browser_target), "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency.";
+    #[inline] fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> => parse_target_fast_entry(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }, bytes, false), "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`).";
 }
 #[doc = "Validates and splits a path-and-query span in `buf` into [`PathAndQuery`]."]
 #[inline]
@@ -1893,8 +1904,7 @@ pub fn normalize_path<'a, S: ByteSink + ?Sized>(path: &'a [u8], out: &mut S) -> 
     }
 }
 crate::pub_getters! {
-    #[doc(hidden)] "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments." =>
-        fn _is_clean_path(path: &[u8]) -> bool  = !path.is_empty() && path[0] == b'/' && matches!(scan_path_swar::<true, false, false>(path, false), Ok((None, _)));
+    #[inline] #[doc(hidden)] fn _is_clean_path(path: &[u8]) -> bool => !path.is_empty() && path[0] == b'/' && matches!(scan_path_swar::<true, false, false>(path, false), Ok((None, _))), "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments.";
 }
 crate::doc_err_enum! {
     /// Error returned by [`UriBuilder`] when validating or emitting a URI target.
@@ -2003,7 +2013,7 @@ impl<'a> UriBuilder<'a> {
     #[inline(always)] const fn asterisk() -> Self => Self { asterisk: true, ..Self::new() }, "Creates a [`UriBuilder`] configured for RFC 9112 §3.2.4 asterisk-form (`*`).";
     }
     crate::pub_getters! {
-        "Validates all components and transactionally writes the formatted URI into `out`." => sink write_into(&self, out) -> Result<usize, UriBuildError>  = self.write_into_with_form(out).map(|(n, _)| n);
+        #[inline] fn write_into[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, UriBuildError> => self.write_into_with_form(out).map(|(n, _)| n), "Validates all components and transactionally writes the formatted URI into `out`.";
     }
     #[doc = "Sets the URI scheme (e.g. `b\"https\"`)."]
     #[inline(always)]
@@ -2677,13 +2687,11 @@ pub struct QueryEncoder<'a, S: ByteSink + ?Sized> {
 }
 impl<'a, S: ByteSink + ?Sized> QueryEncoder<'a, S> {
     crate::pub_getters! {
-        "Creates a new [`QueryEncoder`] writing into `out`." => fn new(out: &'a mut S) -> Self = Self { out, count: 0, first_sep: 0, written: 0 };
+        #[inline] fn new(out: &'a mut S) -> Self => Self { out, count: 0, first_sep: 0, written: 0 }, "Creates a new [`QueryEncoder`] writing into `out`.";
         #[inline(always)] const bytes_written(&self) -> usize => self.written, "Returns the total number of bytes written by this encoder so far.";
-        "Transactionally appends a percent-encoded `key=value` parameter (preceded by `&` if not the first parameter)." =>
-            pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, UriBuildError> = self.push_entry(key, Some(value));
-        "Transactionally appends a percent-encoded value-less flag parameter `key` (preceded by `&` if not the first parameter)." =>
-            flag(&mut self, key: &[u8]) -> Result<&mut Self, UriBuildError> = self.push_entry(key, None);
-        #[doc(hidden)] "" => fn _with_leading_question_mark(out: &'a mut S) -> Self = Self { out, count: 0, first_sep: b'?', written: 0 };
+        #[inline] pair(&mut self, key: &[u8], value: &[u8]) -> Result<&mut Self, UriBuildError> => self.push_entry(key, Some(value)), "Transactionally appends a percent-encoded `key=value` parameter (preceded by `&` if not the first parameter).";
+        #[inline] flag(&mut self, key: &[u8]) -> Result<&mut Self, UriBuildError> => self.push_entry(key, None), "Transactionally appends a percent-encoded value-less flag parameter `key` (preceded by `&` if not the first parameter).";
+        #[inline] #[doc(hidden)] fn _with_leading_question_mark(out: &'a mut S) -> Self => Self { out, count: 0, first_sep: b'?', written: 0 }, "";
     }
     #[inline]
     fn push_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<&mut Self, UriBuildError> {
@@ -2737,14 +2745,13 @@ pub struct QueryBuilder {
 #[cfg(feature = "alloc")]
 impl QueryBuilder {
     crate::pub_getters! {
-        "Creates an empty [`QueryBuilder`] without allocating." => const fn new() -> Self = Self { buf: String::new(), has_pair: false };
-        "Creates an empty [`QueryBuilder`] pre-allocated for at least `capacity` bytes." => fn with_capacity(capacity: usize) -> Self = Self { buf: String::with_capacity(capacity), has_pair: false };
+        #[inline] const fn new() -> Self => Self { buf: String::new(), has_pair: false }, "Creates an empty [`QueryBuilder`] without allocating.";
+        #[inline] fn with_capacity(capacity: usize) -> Self => Self { buf: String::with_capacity(capacity), has_pair: false }, "Creates an empty [`QueryBuilder`] pre-allocated for at least `capacity` bytes.";
         #[inline(always)] into_string(self) -> String => self.buf, "Consumes this builder and returns the encoded `String` (without leading `?`).";
         #[inline(always)] into_bytes(self) -> Vec<u8> => self.buf.into_bytes(), "Consumes this builder and returns the encoded `Vec<u8>` (without leading `?`).";
-        "Transactionally appends a percent-encoded value-less flag parameter `key`." => flag(&mut self, key: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> = self.push_entry(key.as_ref(), None);
-        "Transactionally appends a percent-encoded `key=value` parameter." =>
-            pair(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> = self.push_entry(key.as_ref(), Some(value.as_ref()));
-        "Clears all appended parameters while retaining allocated capacity." => clear(&mut self) -> () = { self.buf.clear(); self.has_pair = false; };
+        #[inline] flag(&mut self, key: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> => self.push_entry(key.as_ref(), None), "Transactionally appends a percent-encoded value-less flag parameter `key`.";
+        #[inline] pair(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<&mut Self, UriBuildError> => self.push_entry(key.as_ref(), Some(value.as_ref())), "Transactionally appends a percent-encoded `key=value` parameter.";
+        #[inline] clear(&mut self) -> () => { self.buf.clear(); self.has_pair = false; }, "Clears all appended parameters while retaining allocated capacity.";
         #[inline(always)] as_bytes(&self) -> &[u8] => self.buf.as_bytes(), "Returns the encoded query bytes (without leading `?`).";
         #[inline(always)] as_str(&self) -> &str => self.buf.as_str(), "Returns the encoded query string (without leading `?`).";
         #[inline(always)] len(&self) -> usize => self.buf.len(), "Returns the encoded byte length.";
@@ -2823,7 +2830,7 @@ impl<'a> NormalizedPath<'a> {
     );
 }
 crate::pub_getters! {
-    "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments." => fn is_clean_path(path: &[u8]) -> bool = _is_clean_path(path);
+    #[inline] fn is_clean_path(path: &[u8]) -> bool => _is_clean_path(path), "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments.";
 }
 #[doc = "Percent-decodes and normalizes an origin-form URI path (`/`-prefixed) into `out` with a zero-copy fast path."]
 #[inline]

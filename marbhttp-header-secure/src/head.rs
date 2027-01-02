@@ -21,8 +21,11 @@
 
 use crate::{
     canonical_reason, classify_known_header, encode_http1_request_head_map_version, encode_http1_response_head_map_version, ensure, eq_ascii_ci_fast, is_hop_by_hop_known,
-    known_header::is_protected_connection_target_known, trim_ows, uri::UriBuilder, validate::validate_method_slice, ByteSink, CombinableTypedHeader, Extensions, Header, HeaderKey, HeaderMap, HeaderMapValues,
-    Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError, Span, TypedHeader, TypedInsertError,
+    known_header::{is_custom_hop_by_hop_name, is_protected_connection_target_known, KnownBitset, HOP_BY_HOP_KNOWN_MASK},
+    trim_ows,
+    uri::UriBuilder,
+    validate::validate_method_slice,
+    ByteSink, CombinableTypedHeader, Extensions, Header, HeaderKey, HeaderMap, HeaderMapValues, Http1EncodeError, KnownHeader, ParseError, SecureConfig, SecureError, Span, TypedHeader, TypedInsertError,
 };
 use alloc::vec::Vec;
 
@@ -52,22 +55,18 @@ macro_rules! impl_head_map_methods {
         impl_head_map_methods!(@typed_builder $kind, typed_header => typed_insert, "Encodes and inserts or replaces a [`TypedHeader`]");
         impl_head_map_methods!(@typed_builder $kind, append_typed_header => typed_append, "Encodes and appends a [`TypedHeader`] without removing existing values");
         crate::pub_getters! {
-"Returns the first raw value for `key`, if present." => fn get_header[K: HeaderKey](&self, key: K) -> Option<&[u8]> = self.headers.get(key);
-"Returns the first UTF-8 value for `key`, or `None` if absent." => fn get_header_str[K: HeaderKey](&self, key: K) -> Option<Result<&str, core::str::Utf8Error>> = self.headers.get_str(key);
-"Returns an iterator over all raw values for `key` in insertion order." => fn get_all_headers[K: HeaderKey](&self, key: K) -> HeaderMapValues<'_> = self.headers.get_all(key);
-"Looks up and decodes the first [`TypedHeader`] value." => fn typed_get['a, H: TypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = self.headers.typed_get();
-"Looks up and decodes the first [`TypedHeader`] value, returning `Ok(None)` if absent." =>
-                fn typed_try_get['a, H: TypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.headers.typed_try_get();
-"Returns an iterator decoding all values for [`TypedHeader`] `H` in insertion order." =>
-                fn typed_get_all['a, H: TypedHeader<'a> + 'a](&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a = self.headers.typed_get_all();
-"Decodes and combines all values for [`CombinableTypedHeader`] `H` in insertion order." =>
-                fn typed_get_combined['a, H: CombinableTypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = self.headers.typed_get_combined();
-"Decodes and combines all values for [`CombinableTypedHeader`] `H`, returning `Ok(None)` if absent." =>
-                fn typed_try_get_combined['a, H: CombinableTypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.headers.typed_try_get_combined();
+#[inline] fn get_header[K: HeaderKey](&self, key: K) -> Option<&[u8]> => self.headers.get(key), "Returns the first raw value for `key`, if present.";
+#[inline] fn get_header_str[K: HeaderKey](&self, key: K) -> Option<Result<&str, core::str::Utf8Error>> => self.headers.get_str(key), "Returns the first UTF-8 value for `key`, or `None` if absent.";
+#[inline] fn get_all_headers[K: HeaderKey](&self, key: K) -> HeaderMapValues<'_> => self.headers.get_all(key), "Returns an iterator over all raw values for `key` in insertion order.";
+#[inline] fn typed_get['a, H: TypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> => self.headers.typed_get(), "Looks up and decodes the first [`TypedHeader`] value.";
+#[inline] fn typed_try_get['a, H: TypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> => self.headers.typed_try_get(), "Looks up and decodes the first [`TypedHeader`] value, returning `Ok(None)` if absent.";
+#[inline] fn typed_get_all['a, H: TypedHeader<'a> + 'a](&'a self) -> impl Iterator<Item = Result<H, H::DecodeError>> + 'a => self.headers.typed_get_all(), "Returns an iterator decoding all values for [`TypedHeader`] `H` in insertion order.";
+#[inline] fn typed_get_combined['a, H: CombinableTypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> => self.headers.typed_get_combined(), "Decodes and combines all values for [`CombinableTypedHeader`] `H` in insertion order.";
+#[inline] fn typed_try_get_combined['a, H: CombinableTypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> => self.headers.typed_try_get_combined(), "Decodes and combines all values for [`CombinableTypedHeader`] `H`, returning `Ok(None)` if absent.";
             #[inline(always)] const version(&self) -> u8 => self.version, "Returns the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
             #[inline(always)] const headers(&self) -> &HeaderMap => &self.headers, "Returns a shared reference to the [`HeaderMap`].";
-            "Consumes this builder and returns the owned [`HeaderMap`]." => into_headers(self) -> HeaderMap = self.headers;
-            "Strips RFC 9110 §7.6.1 hop-by-hop headers in place." => sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) -> () = sanitize_hop_by_hop(&mut self.headers, keep_te_trailers);
+            #[inline] into_headers(self) -> HeaderMap => self.headers, "Consumes this builder and returns the owned [`HeaderMap`].";
+            #[inline] sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) -> () => sanitize_hop_by_hop(&mut self.headers, keep_te_trailers), "Strips RFC 9110 §7.6.1 hop-by-hop headers in place.";
             #[inline(always)] const extensions(&self) -> &Extensions => &self.extensions, "Returns a shared reference to the [`Extensions`] type map.";
         }
         #[doc = "Returns a mutable reference to the [`HeaderMap`]."]
@@ -114,8 +113,8 @@ macro_rules! impl_head_map_methods {
     };
 }
 #[inline]
-fn for_each_connection_nomination(headers: &HeaderMap, skip_simple: bool, mut on_custom: impl FnMut(&[u8])) -> u128 {
-    let mut nominated_known = 0u128;
+fn for_each_connection_nomination(headers: &HeaderMap, skip_simple: bool, mut on_custom: impl FnMut(&[u8])) -> KnownBitset {
+    let mut nominated_known = KnownBitset::EMPTY;
     for val in headers.get_all(KnownHeader::Connection) {
         if skip_simple {
             let t = trim_ows(val);
@@ -126,9 +125,9 @@ fn for_each_connection_nomination(headers: &HeaderMap, skip_simple: bool, mut on
             crate::cont_if!(tok.is_empty());
             if let Some(kh) = classify_known_header(tok) {
                 if !is_hop_by_hop_known(kh) && !is_protected_connection_target_known(kh) {
-                    nominated_known |= 1u128 << kh.index();
+                    nominated_known.insert(kh);
                 }
-            } else if !eq_ascii_ci_fast(tok, b"close") && !eq_ascii_ci_fast(tok, b"keep-alive") && !eq_ascii_ci_fast(tok, b"proxy-connection") {
+            } else if !eq_ascii_ci_fast(tok, b"close") && !is_custom_hop_by_hop_name(tok) {
                 on_custom(tok);
             }
         }
@@ -139,7 +138,7 @@ fn for_each_connection_nomination(headers: &HeaderMap, skip_simple: bool, mut on
 fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
     let (mut stack_buf, mut stack_len, mut stack_spans, mut stack_count) = ([0u8; 256], 0usize, [(0u16, 0u16); 16], 0usize);
     let (mut spill_buf, mut spill_spans): (Vec<u8>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
-    let mut extra_known = for_each_connection_nomination(headers, false, |tok| {
+    let extra_known = for_each_connection_nomination(headers, false, |tok| {
         if stack_count < 16 && stack_len + tok.len() <= 256 {
             stack_buf[stack_len..stack_len + tok.len()].copy_from_slice(tok);
             stack_spans[stack_count] = (stack_len as u16, (stack_len + tok.len()) as u16);
@@ -152,13 +151,11 @@ fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
         }
     });
     let mut removed = false;
-    while extra_known != 0 {
-        let idx = extra_known.trailing_zeros() as usize;
-        extra_known &= extra_known - 1;
+    extra_known.for_each_index(|idx| {
         if idx < KnownHeader::COUNT {
             removed |= headers.remove_known_no_compact(KnownHeader::ALL[idx]);
         }
-    }
+    });
     for &(s, e) in &stack_spans[..stack_count] {
         removed |= headers.remove_custom_no_compact(&stack_buf[s as usize..e as usize]);
     }
@@ -167,15 +164,14 @@ fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
     }
     removed
 }
-const CONN_BIT: u64 = 1u64 << KnownHeader::Connection.index();
-const TE_BIT: u64 = 1u64 << KnownHeader::Te.index();
-const OTHER_HOP_MASK: u64 = crate::known_header::HOP_BY_HOP_KNOWN_MASK & !CONN_BIT & !TE_BIT;
+const CONN_TE_MASK: KnownBitset = KnownBitset::from_headers(&[KnownHeader::Connection, KnownHeader::Te]);
+const OTHER_HOP_MASK: KnownBitset = HOP_BY_HOP_KNOWN_MASK.difference(CONN_TE_MASK);
 /// Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.
 pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
-    let hop_hit = headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK;
-    crate::ret_if!(hop_hit == 0 && !headers.may_have_custom_hop());
+    let hop_hit = headers.known_mask().intersection(HOP_BY_HOP_KNOWN_MASK);
+    crate::ret_if!(hop_hit.is_empty() && !headers.may_have_custom_hop());
     let mut removed = false;
-    if (hop_hit & CONN_BIT) != 0 {
+    if hop_hit.contains(KnownHeader::Connection) {
         let mut conn_it = headers.get_all(KnownHeader::Connection);
         if let Some(first) = conn_it.next() {
             if !(conn_it.next().is_none() && {
@@ -187,36 +183,31 @@ pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
             removed |= headers.remove_known_no_compact(KnownHeader::Connection);
         }
     }
-    let other_hop = hop_hit & !CONN_BIT;
-    if other_hop != 0 {
-        let mut bits = other_hop & OTHER_HOP_MASK;
-        while bits != 0 {
-            let idx = bits.trailing_zeros() as usize;
-            removed |= headers.remove_known_no_compact(KnownHeader::ALL[idx]);
-            bits &= bits - 1;
-        }
-        if (other_hop & TE_BIT) != 0 {
-            if !keep_te_trailers {
-                removed |= headers.remove_known_no_compact(KnownHeader::Te);
-            } else {
-                let (mut count, mut exact_clean, mut has_trailers) = (0usize, false, false);
-                for v in headers.get_all(KnownHeader::Te) {
-                    count += 1;
-                    if count == 1 && v == b"trailers" {
-                        (exact_clean, has_trailers) = (true, true);
-                    } else {
-                        exact_clean = false;
-                        if !has_trailers && v.split(|&b| b == b',').any(|p| eq_ascii_ci_fast(trim_ows(p), b"trailers")) {
-                            has_trailers = true;
-                        }
+    let other_hop = hop_hit.intersection(OTHER_HOP_MASK);
+    other_hop.for_each_index(|idx| {
+        removed |= headers.remove_known_no_compact(KnownHeader::ALL[idx]);
+    });
+    if hop_hit.contains(KnownHeader::Te) {
+        if !keep_te_trailers {
+            removed |= headers.remove_known_no_compact(KnownHeader::Te);
+        } else {
+            let (mut count, mut exact_clean, mut has_trailers) = (0usize, false, false);
+            for v in headers.get_all(KnownHeader::Te) {
+                count += 1;
+                if count == 1 && v == b"trailers" {
+                    (exact_clean, has_trailers) = (true, true);
+                } else {
+                    exact_clean = false;
+                    if !has_trailers && v.split(|&b| b == b',').any(|p| eq_ascii_ci_fast(trim_ows(p), b"trailers")) {
+                        has_trailers = true;
                     }
                 }
-                if !exact_clean {
-                    if has_trailers {
-                        let _ = headers.insert(KnownHeader::Te, b"trailers");
-                    } else {
-                        removed |= headers.remove_known_no_compact(KnownHeader::Te);
-                    }
+            }
+            if !exact_clean {
+                if has_trailers {
+                    let _ = headers.insert(KnownHeader::Te, b"trailers");
+                } else {
+                    removed |= headers.remove_known_no_compact(KnownHeader::Te);
                 }
             }
         }
@@ -249,8 +240,7 @@ impl RequestHead {
         crate::uri::validate_target(target, method, Span { off: 0, len: tlen }, None, cfg.max_target, cfg.allow_browser_target)
     }
     crate::pub_getters! {
-        "Creates a new HTTP/1.1 request head after validating `method` and `target` strictly against default [`SecureConfig`]." =>
-            fn new(method: impl AsRef<[u8]>, target: impl AsRef<[u8]>) -> Result<Self, SecureError> = Self::new_with_config(method, target, &SecureConfig::new());
+        #[inline] fn new(method: impl AsRef<[u8]>, target: impl AsRef<[u8]>) -> Result<Self, SecureError> => Self::new_with_config(method, target, &SecureConfig::new()), "Creates a new HTTP/1.1 request head after validating `method` and `target` strictly against default [`SecureConfig`].";
         #[inline(always)] method(&self) -> &[u8] => self.method.as_slice(), "Returns the request method bytes.";
         #[inline(always)] target(&self) -> &[u8] => self.target.as_slice(), "Returns the request target bytes.";
     }
@@ -333,9 +323,7 @@ impl RequestHead {
     }
     #[cfg(feature = "extensions")]
     crate::pub_getters! {
-        "Strips sensitive headers on redirect from `from_uri` to `to_uri` according to `config`." =>
-            sanitize_redirect_with_config(&mut self, from_uri: &[u8], to_uri: &[u8], config: &crate::redirect::RedirectSanitizeConfig) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> =
-                crate::redirect::sanitize_redirect_headers_with_config(&mut self.headers, from_uri, to_uri, config);
+        #[inline] sanitize_redirect_with_config(&mut self, from_uri: &[u8], to_uri: &[u8], config: &crate::redirect::RedirectSanitizeConfig) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> => crate::redirect::sanitize_redirect_headers_with_config(&mut self.headers, from_uri, to_uri, config), "Strips sensitive headers on redirect from `from_uri` to `to_uri` according to `config`.";
     }
     #[doc = "Validates against `cfg` and encodes this HTTP/1.x request head into `out` atomically."]
     #[inline]
@@ -363,8 +351,8 @@ impl RequestHead {
     }
 }
 #[inline]
-fn scan_connection_nominations(headers: &HeaderMap) -> (u128, bool) {
-    crate::ret_if!((headers.known_mask()[0] & CONN_BIT) == 0, (0, false));
+fn scan_connection_nominations(headers: &HeaderMap) -> (KnownBitset, bool) {
+    crate::ret_if!(!headers.known_mask().contains(KnownHeader::Connection), (KnownBitset::EMPTY, false));
     let mut has_custom = false;
     let nominated_known = for_each_connection_nomination(headers, true, |_| has_custom = true);
     (nominated_known, has_custom)
@@ -393,7 +381,7 @@ fn emit_lowercased<E>(name: &[u8], value: &[u8], sensitive: bool, emit: &mut imp
 }
 fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_trailers: bool, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
     let (all_custom_lower, check_custom_hop) = (headers._all_custom_names_lowercase(), headers.may_have_custom_hop());
-    if (headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK) == 0 && !check_custom_hop && all_custom_lower {
+    if !headers.known_mask().intersects(HOP_BY_HOP_KNOWN_MASK) && !check_custom_hop && all_custom_lower {
         for (name, value, known, sensitive) in headers._iter_outbound() {
             crate::cont_if!(skip_host && known == Some(KnownHeader::Host));
             emit(name, value, sensitive)?;
@@ -412,10 +400,10 @@ fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_
                 }
                 continue;
             }
-            crate::cont_if!(is_hop_by_hop_known(kh) || (nominated_known != 0 && (nominated_known & (1u128 << kh.index())) != 0));
+            crate::cont_if!(is_hop_by_hop_known(kh) || nominated_known.contains(kh));
             emit(name, value, sensitive)?;
         } else {
-            crate::cont_if!((check_custom_hop && (eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection"))) || (has_nominated_custom && is_custom_connection_nominated(headers, name)));
+            crate::cont_if!((check_custom_hop && is_custom_hop_by_hop_name(name)) || (has_nominated_custom && is_custom_connection_nominated(headers, name)));
             if all_custom_lower {
                 emit(name, value, sensitive)?;
             } else {
@@ -457,9 +445,7 @@ impl ResponseHead {
     crate::pub_getters! {
         #[inline(always)] const status(&self) -> u16 => self.status, "Returns the numeric HTTP status code (`100..=599`).";
         #[inline(always)] const reason(&self) -> &'static str => canonical_reason(self.status), "Returns the canonical RFC 9110 reason phrase for [`Self::status`].";
-        #[cfg(feature = "extensions")]
-        "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place." =>
-            apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> = preset.apply_to_header_map(&mut self.headers);
+        #[inline] #[cfg(feature = "extensions")] apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> => preset.apply_to_header_map(&mut self.headers), "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place.";
     }
     #[doc = "Atomically validates and updates the numeric HTTP status code (`100..=599`)."]
     #[inline]

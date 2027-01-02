@@ -958,9 +958,9 @@ pub mod sfv {
         #[doc = "Empty parameter set."]
         pub const EMPTY: Self = Self { raw: b"" };
         crate::pub_getters! {
-            "Returns the validated raw wire bytes of these parameters." => const as_bytes(&self) -> &'a [u8] = self.raw;
-            "Returns `true` when no parameters are present." => const is_empty(&self) -> bool = self.raw.is_empty();
-            "Returns a zero-copy iterator over `(key, BareItem)` parameters." => const iter(&self) -> ParamsIter<'a> = ParamsIter { raw: self.raw, pos: 0 };
+            #[inline] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire bytes of these parameters.";
+            #[inline] const is_empty(&self) -> bool => self.raw.is_empty(), "Returns `true` when no parameters are present.";
+            #[inline] const iter(&self) -> ParamsIter<'a> => ParamsIter { raw: self.raw, pos: 0 }, "Returns a zero-copy iterator over `(key, BareItem)` parameters.";
         }
         #[doc = "Looks up `key`, returning the last value per RFC 9651 §3.1.2 overwrite rules."]
         #[inline]
@@ -1018,7 +1018,7 @@ pub mod sfv {
     impl core::iter::FusedIterator for ParamsIter<'_> {}
     impl<'a> InnerList<'a> {
         crate::pub_getters! {
-            "Returns a zero-copy iterator over [`Item`] members of this inner list." => const iter(&self) -> InnerListIter<'a> = InnerListIter { raw: self.inner, pos: 0 };
+            #[inline] const iter(&self) -> InnerListIter<'a> => InnerListIter { raw: self.inner, pos: 0 }, "Returns a zero-copy iterator over [`Item`] members of this inner list.";
         }
         crate::impl_encode_dyn! {
             "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings." => (&self, out) -> Result<usize, SfvError> {
@@ -1054,7 +1054,7 @@ pub mod sfv {
     impl core::iter::FusedIterator for InnerListIter<'_> {}
     impl<'a> BareItem<'a> {
         crate::pub_getters! {
-            "Transactionally serializes this [`BareItem`] into `out`." => sink encode(&self, out) -> Result<usize, SfvError>  = write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_bare_item(*self, s));
+            #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SfvError> => write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_bare_item(*self, s)), "Transactionally serializes this [`BareItem`] into `out`.";
         }
         #[inline(always)]
         pub(crate) const fn as_bool(self) -> Option<bool> {
@@ -1146,10 +1146,8 @@ pub mod sfv {
             })
         }
         crate::pub_getters! {
-            "Transactionally serializes this [`Item`] (escaping [`BareItem::String`]) and its canonical parameters into `out`." =>
-                sink encode(&self, out) -> Result<usize, SfvError>  = self.encode_impl::<false>(&mut crate::sink::DynSinkRef(out));
-            "Transactionally serializes a parsed [`Item`] in canonical RFC 9651 form without double-escaping [`BareItem::String`]." =>
-                sink encode_parsed(&self, out) -> Result<usize, SfvError>  = self.encode_impl::<true>(&mut crate::sink::DynSinkRef(out));
+            #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SfvError> => self.encode_impl::<false>(&mut crate::sink::DynSinkRef(out)), "Transactionally serializes this [`Item`] (escaping [`BareItem::String`]) and its canonical parameters into `out`.";
+            #[inline] fn encode_parsed[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SfvError> => self.encode_impl::<true>(&mut crate::sink::DynSinkRef(out)), "Transactionally serializes a parsed [`Item`] in canonical RFC 9651 form without double-escaping [`BareItem::String`].";
         }
     }
     impl ListMember<'_> {
@@ -1229,9 +1227,9 @@ pub mod sfv {
     }
     impl core::iter::FusedIterator for DictIter<'_> {}
     crate::pub_getters! {
-        "Parses an RFC 9651 §4.2.3 Structured Field Item." => fn parse_item(input: &[u8]) -> Result<Item<'_>, SfvError> = Item::parse(input);
-        "Parses an RFC 9651 §4.2.1 Structured Field List into a zero-copy streaming [`ListIter`]." => const fn parse_list(input: &[u8]) -> ListIter<'_> = ListIter(SfvCursor::new(input, false));
-        "Parses an RFC 9651 §4.2.2 Structured Field Dictionary into a zero-copy streaming [`DictIter`]." => const fn parse_dict(input: &[u8]) -> DictIter<'_> = DictIter(SfvCursor::new(input, false));
+        #[inline] fn parse_item(input: &[u8]) -> Result<Item<'_>, SfvError> => Item::parse(input), "Parses an RFC 9651 §4.2.3 Structured Field Item.";
+        #[inline] const fn parse_list(input: &[u8]) -> ListIter<'_> => ListIter(SfvCursor::new(input, false)), "Parses an RFC 9651 §4.2.1 Structured Field List into a zero-copy streaming [`ListIter`].";
+        #[inline] const fn parse_dict(input: &[u8]) -> DictIter<'_> => DictIter(SfvCursor::new(input, false)), "Parses an RFC 9651 §4.2.2 Structured Field Dictionary into a zero-copy streaming [`DictIter`].";
         #[inline] fn encode_list_members[S: ByteSink + ?Sized](members: &[MemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> =>
             write_comma_items(members, &mut crate::sink::DynSinkRef(out), |&m, s| write_member_entry(m, s)), "Transactionally serializes an RFC 9651 List of items and/or inner lists into `out`.";
         #[inline] fn unescape_string[S: ByteSink + ?Sized](raw: &[u8], out: &mut S) -> Result<usize, SfvError> =>
@@ -1346,8 +1344,8 @@ impl ExtensiblePriority {
     crate::pub_getters! {
         #[inline(always)] const fn new(urgency: u8, incremental: bool) -> Self =>
             Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental }, "Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`.";
-        "Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`." => fn try_parse(input: &[u8]) -> Option<Self> = Self::parse(input);
-        "Parses an RFC 9218 §4 priority value, falling back to [`Self::DEFAULT`] if `input` is malformed." => fn parse_or_default(input: &[u8]) -> Self = Self::parse(input).unwrap_or_default();
+        #[inline] fn try_parse(input: &[u8]) -> Option<Self> => Self::parse(input), "Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`.";
+        #[inline] fn parse_or_default(input: &[u8]) -> Self => Self::parse(input).unwrap_or_default(), "Parses an RFC 9218 §4 priority value, falling back to [`Self::DEFAULT`] if `input` is malformed.";
         #[inline] fn parse_headers_or_default['a, I: IntoIterator<Item = &'a [u8]>](values: I) -> Self =>
             Self::parse_headers(values).unwrap_or_default(), "Parses multiple `Priority` header field values in order, falling back to [`Self::DEFAULT`] if any value is malformed.";
     }

@@ -11,7 +11,7 @@
 //! assert!(allow2.contains(b"ETag"));
 //! ```
 
-use crate::{_swar, bail_if, classify_known_header, doc_err_enum, is_forbidden_trailer_name, matches_obfuscated_header, tchar_name_valid_no_us, trim_ows, KnownHeader, OBF_TRAILER};
+use crate::{_swar, bail_if, classify_known_header, doc_err_enum, is_forbidden_trailer_name, known_header::KnownBitset, matches_obfuscated_header, tchar_name_valid_no_us, trim_ows, KnownHeader, OBF_TRAILER};
 /// Maximum number of non-[`KnownHeader`] custom trailer names stored in a [`TrailerAllowlist`] (`16`).
 pub const MAX_CUSTOM_ALLOWLIST: usize = 16;
 const ALLOWLIST_INLINE_MAX: usize = 4;
@@ -29,14 +29,6 @@ doc_err_enum! {
         ForbiddenTrailer => "Declared trailer name is forbidden by RFC 9110 §6.5.1.", "forbidden trailer header name";
         MalformedName => "Declared trailer name violated RFC 9110 token syntax.", "malformed trailer header name";
     }
-}
-#[inline(always)]
-const fn known_has(mask: [u64; 2], idx: usize) -> bool {
-    (mask[idx >> 6] & (1u64 << (idx & 63))) != 0
-}
-#[inline(always)]
-const fn known_set(mask: &mut [u64; 2], idx: usize) {
-    mask[idx >> 6] |= 1u64 << (idx & 63);
 }
 #[inline(always)]
 const fn fold_allowlist_seed(seed: u64) -> u32 {
@@ -80,10 +72,18 @@ fn next_allowlist_seed() -> u64 {
         _swar::next_intmap_seed()
     }
 }
+#[inline(always)]
+const fn known_has(bits: &KnownBitset, k: KnownHeader) -> bool {
+    bits.contains(k)
+}
+#[inline(always)]
+const fn known_set(bits: &mut KnownBitset, k: KnownHeader) {
+    bits.insert(k);
+}
 /// Compiled O(1) trailer allowlist using a 128-bit [`KnownHeader`] bitmask plus up to [`MAX_CUSTOM_ALLOWLIST`] (16) custom names indexed by a seeded 24-slot tagged open-addressed hash table.
 #[derive(Clone, Copy, Debug)]
 pub struct TrailerAllowlist<'a> {
-    known_mask: [u64; 2],
+    known_mask: KnownBitset,
     seed: u32,
     custom_len_mask: u16,
     custom_len: u8,
@@ -125,10 +125,8 @@ impl core::hash::Hash for TrailerAllowlist<'_> {
 impl<'a> TrailerAllowlist<'a> {
     crate::pub_getters! {
     #[inline(always)] const fn empty() -> Self => Self::empty_with_seed(DEFAULT_ALLOWLIST_SEED), "Creates an empty allowlist rejecting all trailer names until entries are added.";
-    "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`], returning `Err(TrailerAllowlistError::Overflow)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied." =>
-                fn try_from_slice(names: &[&'a [u8]]) -> Result<Self, TrailerAllowlistError> = Self::try_from_slice_inner(names, DEFAULT_ALLOWLIST_SEED, true);
-    "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`; fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied." =>
-                fn from_slice_with_seed(names: &[&'a [u8]], seed: u64) -> Self = Self::try_from_slice_with_seed(names, seed).unwrap_or_else(|_| Self::overflowed());
+    #[inline] fn try_from_slice(names: &[&'a [u8]]) -> Result<Self, TrailerAllowlistError> => Self::try_from_slice_inner(names, DEFAULT_ALLOWLIST_SEED, true), "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`], returning `Err(TrailerAllowlistError::Overflow)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied.";
+    #[inline] fn from_slice_with_seed(names: &[&'a [u8]], seed: u64) -> Self => Self::try_from_slice_with_seed(names, seed).unwrap_or_else(|_| Self::overflowed()), "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`; fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied.";
     #[inline(always)] const fn is_overflowed(&self) -> bool =>
                 self.custom_len == ALLOWLIST_OVERFLOW, "Returns `true` if construction exceeded [`MAX_CUSTOM_ALLOWLIST`] custom names (causing this allowlist to fail closed).";
     }
@@ -136,7 +134,7 @@ impl<'a> TrailerAllowlist<'a> {
     #[inline]
     pub const fn with_known(mut self, h: KnownHeader) -> Self {
         if !self.is_overflowed() {
-            known_set(&mut self.known_mask, h.index());
+            known_set(&mut self.known_mask, h);
         }
         self
     }
@@ -148,17 +146,17 @@ impl<'a> TrailerAllowlist<'a> {
         Ok(out)
     }
     crate::pub_getters! {
-    #[inline(always)] #[doc(hidden)] "Returns `true` if any [`KnownHeader`] bit is set in this allowlist." => const fn _has_known(&self) -> bool = (self.known_mask[0] | self.known_mask[1]) != 0;
+    #[inline(always)] #[doc(hidden)] const fn _has_known(&self) -> bool => !self.known_mask.is_empty(), "Returns `true` if any [`KnownHeader`] bit is set in this allowlist.";
     }
     /// Creates an empty allowlist initialized with an explicit hash `seed` (useful in `no_std` or deterministic environments).
     #[inline(always)]
     pub const fn empty_with_seed(seed: u64) -> Self {
-        Self { known_mask: [0; 2], seed: fold_allowlist_seed(seed), custom_len_mask: 0, custom_len: 0, slots: [ALLOWLIST_EMPTY_SLOT; ALLOWLIST_SLOTS], custom: [b""; MAX_CUSTOM_ALLOWLIST] }
+        Self { known_mask: KnownBitset::EMPTY, seed: fold_allowlist_seed(seed), custom_len_mask: 0, custom_len: 0, slots: [ALLOWLIST_EMPTY_SLOT; ALLOWLIST_SLOTS], custom: [b""; MAX_CUSTOM_ALLOWLIST] }
     }
     #[inline(always)]
     const fn overflowed() -> Self {
         Self {
-            known_mask: [0; 2],
+            known_mask: KnownBitset::EMPTY,
             seed: fold_allowlist_seed(DEFAULT_ALLOWLIST_SEED),
             custom_len_mask: 0,
             custom_len: ALLOWLIST_OVERFLOW,
@@ -211,7 +209,7 @@ impl<'a> TrailerAllowlist<'a> {
     #[inline]
     fn push_name_classified(&mut self, n: &'a [u8], known: Option<KnownHeader>, auto_seed: bool) -> bool {
         if let Some(kh) = known {
-            known_set(&mut self.known_mask, kh.index());
+            self.known_mask.insert(kh);
             return true;
         }
         let len = self.custom_len as usize;
@@ -244,7 +242,7 @@ impl<'a> TrailerAllowlist<'a> {
     }
     #[cold]
     #[inline(never)]
-    fn rollback_extend(&mut self, saved_known: [u64; 2], saved_len: u8, saved_len_mask: u16) {
+    fn rollback_extend(&mut self, saved_known: KnownBitset, saved_len: u8, saved_len_mask: u16) {
         (self.known_mask, self.custom_len_mask) = (saved_known, saved_len_mask);
         let (cur, prev) = (self.custom_len as usize, saved_len as usize);
         if cur > prev {
@@ -261,10 +259,8 @@ impl<'a> TrailerAllowlist<'a> {
         }
     }
     crate::pub_getters! {
-        "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`," =>
-            fn try_from_slice_with_seed(names: &[&'a [u8]], seed: u64) -> Result<Self, TrailerAllowlistError>  = Self::try_from_slice_inner(names, seed, false);
-        "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`]; fails closed (rejecting all trailers, [`Self::is_overflowed`] `== true`) if more than" =>
-            fn from_slice(names: &[&'a [u8]]) -> Self  = Self::try_from_slice(names).unwrap_or_else(|_| Self::overflowed());
+        #[inline] fn try_from_slice_with_seed(names: &[&'a [u8]], seed: u64) -> Result<Self, TrailerAllowlistError> => Self::try_from_slice_inner(names, seed, false), "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`,";
+        #[inline] fn from_slice(names: &[&'a [u8]]) -> Self => Self::try_from_slice(names).unwrap_or_else(|_| Self::overflowed()), "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`]; fails closed (rejecting all trailers, [`Self::is_overflowed`] `== true`) if more than";
     }
     #[inline]
     fn extend_from_trailer_header_inner(&mut self, value: &'a [u8], auto_seed: bool) -> Result<(), TrailerAllowlistError> {
@@ -276,7 +272,7 @@ impl<'a> TrailerAllowlist<'a> {
                     self.rollback_extend(saved_known, saved_len, saved_len_mask);
                     return Err(TrailerAllowlistError::ForbiddenTrailer);
                 }
-                known_set(&mut self.known_mask, kh.index());
+                known_set(&mut self.known_mask, kh);
                 continue;
             }
             let Ok(has_us) = tchar_name_valid_no_us(tok) else {
@@ -331,7 +327,7 @@ impl<'a> TrailerAllowlist<'a> {
         if name.is_empty() || self.is_overflowed() {
             return false;
         } else if let Some(kh) = known {
-            return known_has(self.known_mask, kh.index());
+            return known_has(&self.known_mask, kh);
         }
         self._contains_custom(name)
     }

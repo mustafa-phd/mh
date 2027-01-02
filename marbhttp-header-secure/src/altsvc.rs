@@ -146,7 +146,7 @@ impl<'a> AltSvcEntry<'a> {
                 Self { protocol_id, authority: b"", host, port, max_age: None, persist: false }, "Constructs a new [`AltSvcEntry`] for `protocol_id`, optional `host`, and `port`.";
     }
     crate::pub_getters! {
-        "Transactionally encodes this single `Alt-Svc` entry into `out`." => sink encode(&self, out) -> Result<usize, AltSvcError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, AltSvcError> => self.encode_dyn(&mut crate::sink::DynSinkRef(out)), "Transactionally encodes this single `Alt-Svc` entry into `out`.";
     }
     crate::const_setters! {
         /// Sets the `ma` freshness lifetime parameter in seconds.
@@ -226,7 +226,7 @@ impl<'a> AltSvc<'a> {
     #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire bytes of this `Alt-Svc` header value.";
     }
     crate::pub_getters! {
-        "Transactionally encodes the validated `Alt-Svc` wire bytes into `out`." => sink encode(&self, out) -> Result<usize, SinkOverflow>  = write_atomic_slice(out, self.raw);
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> => write_atomic_slice(out, self.raw), "Transactionally encodes the validated `Alt-Svc` wire bytes into `out`.";
     }
     crate::pub_getters! {
     #[inline(always)] const fn iter(&self) -> AltSvcIter<'a> =>
@@ -268,8 +268,7 @@ fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Re
     })
 }
 crate::pub_getters! {
-    "Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`." =>
-        fn encode_entries[S: crate::ByteSink + ?Sized](entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError>  = encode_entries_dyn(entries, &mut crate::sink::DynSinkRef(out));
+    #[inline] fn encode_entries[S: crate::ByteSink + ?Sized](entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> => encode_entries_dyn(entries, &mut crate::sink::DynSinkRef(out)), "Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`.";
 }
 #[cfg(feature = "alloc")]
 mod cache {
@@ -301,8 +300,7 @@ mod cache {
     }
     impl OriginKey {
         crate::pub_getters! {
-            "Constructs a canonical [`OriginKey`] by ASCII-lowercasing `scheme` and `host`." =>
-                fn new(scheme: &[u8], host: &[u8], port: u16) -> Self = Self { scheme: to_ascii_lower_box(scheme), host: to_ascii_lower_box(host), port };
+            #[inline] fn new(scheme: &[u8], host: &[u8], port: u16) -> Self => Self { scheme: to_ascii_lower_box(scheme), host: to_ascii_lower_box(host), port }, "Constructs a canonical [`OriginKey`] by ASCII-lowercasing `scheme` and `host`.";
             #[inline(always)] scheme(&self) -> &[u8] => &self.scheme, "Returns the canonical lowercase scheme bytes (e.g. `b\"https\"`).";
             #[inline(always)] host(&self) -> &[u8] => &self.host, "Returns the canonical lowercase host bytes (e.g. `b\"example.com\"`).";
             #[inline(always)] const port(&self) -> u16 => self.port, "Returns the origin port number (e.g. `443`).";
@@ -324,7 +322,7 @@ mod cache {
             #[inline(always)] const scheme(&self) -> &'a [u8] => self.scheme, "Returns the scheme bytes.";
             #[inline(always)] const host(&self) -> &'a [u8] => self.host, "Returns the host bytes.";
             #[inline(always)] const port(&self) -> u16 => self.port, "Returns the port number.";
-            "Converts this borrowed key into an owned canonical [`OriginKey`]." => to_owned_key(&self) -> OriginKey = OriginKey::new(self.scheme, self.host, self.port);
+            #[inline] to_owned_key(&self) -> OriginKey => OriginKey::new(self.scheme, self.host, self.port), "Converts this borrowed key into an owned canonical [`OriginKey`].";
         }
     }
     impl PartialEq for OriginKeyRef<'_> {
@@ -410,7 +408,7 @@ mod cache {
             #[inline(always)] fn effective_host['a](&'a self, origin_host: &'a [u8]) -> &'a [u8] =>
                 self.host.as_deref().unwrap_or(origin_host), "Returns the effective target host (`self.host` if set, otherwise `origin_host`).";
             #[inline(always)] const is_expired(&self, now_secs: u64) -> bool => now_secs >= self.expires_at, "Returns `true` if this entry has expired at monotonic timestamp `now_secs`.";
-            "Returns `true` if `protocol_id` identifies an HTTP/3 ALPN (`\"h3\"` or `\"h3-...\"`)." => is_h3(&self) -> bool = self.protocol_id.as_ref() == b"h3" || self.protocol_id.starts_with(b"h3-");
+            #[inline] is_h3(&self) -> bool => self.protocol_id.as_ref() == b"h3" || self.protocol_id.starts_with(b"h3-"), "Returns `true` if `protocol_id` identifies an HTTP/3 ALPN (`\"h3\"` or `\"h3-...\"`).";
         }
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -588,11 +586,9 @@ mod cache {
         }
         crate::pub_getters! {
         #[inline(always)] const config(&self) -> AltSvcCacheConfig => self.config, "Returns the active [`AltSvcCacheConfig`].";
-        "Returns the number of origins currently holding cached alternatives." => origin_count(&self) -> usize = self.origins.len();
-        "Returns all non-expired, non-broken cached alternatives for `origin` at `now_secs`." =>
-                        fn lookup(&self, origin: &OriginKey, now_secs: u64) -> Vec<&CachedAltSvc> = self.lookup_ref(origin.as_ref_key(), now_secs);
-        "Returns `true` if HTTP/3 is currently in broken cooldown for `origin` at `now_secs`." =>
-                        fn is_h3_broken(&self, origin: &OriginKey, now_secs: u64) -> bool = self.is_h3_broken_ref(origin.as_ref_key(), now_secs);
+        #[inline] origin_count(&self) -> usize => self.origins.len(), "Returns the number of origins currently holding cached alternatives.";
+        #[inline] fn lookup(&self, origin: &OriginKey, now_secs: u64) -> Vec<&CachedAltSvc> => self.lookup_ref(origin.as_ref_key(), now_secs), "Returns all non-expired, non-broken cached alternatives for `origin` at `now_secs`.";
+        #[inline] fn is_h3_broken(&self, origin: &OriginKey, now_secs: u64) -> bool => self.is_h3_broken_ref(origin.as_ref_key(), now_secs), "Returns `true` if HTTP/3 is currently in broken cooldown for `origin` at `now_secs`.";
         }
         #[doc = "Parses a raw `Alt-Svc` header value and ingests it for `origin` at monotonic timestamp `now_secs`."]
         pub fn ingest_header(&mut self, origin: &OriginKey, raw_header: &[u8], now_secs: u64) -> Result<(), AltSvcError> {

@@ -374,18 +374,10 @@ fn prepare_resp_head(version: u8, status: u16, hdr_count: usize, cfg: &SecureCon
     Ok((prefix, reason, base))
 }
 crate::pub_getters! {
-    "Validates and encodes an outbound HTTP/1.1 request head into `out` in a single pass with atomic rollback on error, returning bytes written." =>
-        fn encode_http1_request_head[S: ByteSink + ?Sized](method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError>
-        = encode_http1_request_head_version(method, target, 1, headers, cfg, out);
-    "Validates and encodes an outbound HTTP/1.1 response head (with canonical RFC 9110 reason phrase) into `out` in a single pass with atomic rollback on error, returning bytes written." =>
-        fn encode_http1_response_head[S: ByteSink + ?Sized](status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError>
-        = encode_http1_response_head_version(1, status, headers, cfg, out);
-    #[cfg(feature = "alloc")] "Validates and encodes an outbound HTTP/1.1 request head directly from a [`crate::HeaderMap`] into `out`, returning bytes written." =>
-        fn encode_http1_request_head_map[S: ByteSink + ?Sized](method: &[u8], target: &[u8], headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError>
-        = encode_http1_request_head_map_version(method, target, 1, headers, cfg, out);
-    #[cfg(feature = "alloc")] "Validates and encodes an outbound HTTP/1.1 response head directly from a [`crate::HeaderMap`] into `out`, returning bytes written." =>
-        fn encode_http1_response_head_map[S: ByteSink + ?Sized](status: u16, headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError>
-        = encode_http1_response_head_map_version(1, status, headers, cfg, out);
+    #[inline] fn encode_http1_request_head[S: ByteSink + ?Sized](method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> => encode_http1_request_head_version(method, target, 1, headers, cfg, out), "Validates and encodes an outbound HTTP/1.1 request head into `out` in a single pass with atomic rollback on error, returning bytes written.";
+    #[inline] fn encode_http1_response_head[S: ByteSink + ?Sized](status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> => encode_http1_response_head_version(1, status, headers, cfg, out), "Validates and encodes an outbound HTTP/1.1 response head (with canonical RFC 9110 reason phrase) into `out` in a single pass with atomic rollback on error, returning bytes written.";
+    #[inline] #[cfg(feature = "alloc")] fn encode_http1_request_head_map[S: ByteSink + ?Sized](method: &[u8], target: &[u8], headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> => encode_http1_request_head_map_version(method, target, 1, headers, cfg, out), "Validates and encodes an outbound HTTP/1.1 request head directly from a [`crate::HeaderMap`] into `out`, returning bytes written.";
+    #[inline] #[cfg(feature = "alloc")] fn encode_http1_response_head_map[S: ByteSink + ?Sized](status: u16, headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> => encode_http1_response_head_map_version(1, status, headers, cfg, out), "Validates and encodes an outbound HTTP/1.1 response head directly from a [`crate::HeaderMap`] into `out`, returning bytes written.";
 }
 #[inline(never)]
 fn encode_http1_request_head_dyn(
@@ -627,22 +619,18 @@ mod vectored {
         write_encoded_head_and_body(writer, body, cfg.max_head, total, |s| encode_http1_response_head_dyn(version, status, (prefix, reason, base, total), headers, cfg, s))
     }
     crate::pub_getters! {
-        "Validates and encodes an outbound HTTP/1.1 request head and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`], returning total bytes written." =>
-            fn write_http1_request_vectored[W: Write + ?Sized](
+        #[inline] fn write_http1_request_vectored[W: Write + ?Sized](
                 writer: &mut W, method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])], body: &[IoSlice<'_>], cfg: &SecureConfig
-            ) -> Result<usize, Http1WriteError> = write_http1_request_vectored_version(writer, method, target, 1, headers, body, cfg);
-        "Validates and encodes an outbound HTTP/1.1 response head and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`], returning total bytes written." =>
-            fn write_http1_response_vectored[W: Write + ?Sized](
+            ) -> Result<usize, Http1WriteError> => write_http1_request_vectored_version(writer, method, target, 1, headers, body, cfg), "Validates and encodes an outbound HTTP/1.1 request head and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`], returning total bytes written.";
+        #[inline] fn write_http1_response_vectored[W: Write + ?Sized](
                 writer: &mut W, status: u16, headers: &[(&[u8], &[u8])], body: &[IoSlice<'_>], cfg: &SecureConfig
-            ) -> Result<usize, Http1WriteError> = write_http1_response_vectored_version(writer, 1, status, headers, body, cfg);
-        "Validates and encodes an outbound HTTP/1.1 request head from a [`HeaderMap`] and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`]." =>
-            fn write_http1_request_map_vectored[W: Write + ?Sized](
+            ) -> Result<usize, Http1WriteError> => write_http1_response_vectored_version(writer, 1, status, headers, body, cfg), "Validates and encodes an outbound HTTP/1.1 response head and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`], returning total bytes written.";
+        #[inline] fn write_http1_request_map_vectored[W: Write + ?Sized](
                 writer: &mut W, method: &[u8], target: &[u8], headers: &HeaderMap, body: &[IoSlice<'_>], cfg: &SecureConfig
-            ) -> Result<usize, Http1WriteError> = write_http1_request_map_vectored_version(writer, method, target, 1, headers, body, cfg);
-        "Validates and encodes an outbound HTTP/1.1 response head from a [`HeaderMap`] and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`]." =>
-            fn write_http1_response_map_vectored[W: Write + ?Sized](
+            ) -> Result<usize, Http1WriteError> => write_http1_request_map_vectored_version(writer, method, target, 1, headers, body, cfg), "Validates and encodes an outbound HTTP/1.1 request head from a [`HeaderMap`] and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].";
+        #[inline] fn write_http1_response_map_vectored[W: Write + ?Sized](
                 writer: &mut W, status: u16, headers: &HeaderMap, body: &[IoSlice<'_>], cfg: &SecureConfig
-            ) -> Result<usize, Http1WriteError> = write_http1_response_map_vectored_version(writer, 1, status, headers, body, cfg);
+            ) -> Result<usize, Http1WriteError> => write_http1_response_map_vectored_version(writer, 1, status, headers, body, cfg), "Validates and encodes an outbound HTTP/1.1 response head from a [`HeaderMap`] and writes it together with zero-copy `body` [`IoSlice`]s using [`Write::write_vectored`].";
     }
     /// Validates and encodes an outbound HTTP/1.0 (`version = 0`) or HTTP/1.1 (`version = 1`) request head
     pub fn write_http1_request_map_vectored_version<W: Write + ?Sized>(

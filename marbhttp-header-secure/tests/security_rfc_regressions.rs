@@ -378,3 +378,200 @@ fn rfc9110_unsatisfiable_byte_ranges_and_media_type_tchar_params() {
     }
     assert!(parse_media_type(b"text/html; charset=utf-8").is_ok());
 }
+
+#[cfg(feature = "extensions")]
+#[test]
+fn rfc9842_urlpattern_escapes_and_named_segments() {
+    use marbhttp_header_secure::compression_dict::{DictionaryMatchPolicy, UseAsDictionary};
+
+    let policy = DictionaryMatchPolicy::new();
+    let dict_uri = b"https://example.com/dict.bin";
+
+    // Escaped `*` matches literal `*` only, NOT arbitrary wildcard characters.
+    assert!(policy.matches_url_pattern(br"/app/a\*b.js", b"/app/a*b.js"));
+    assert!(!policy.matches_url_pattern(br"/app/a\*b.js", b"/app/aXYZb.js"));
+    assert!(!policy.matches_url_pattern(br"/app/a\*b.js", br"/app/a\*b.js"));
+
+    // Escaped backslash `\\` matches literal `\`.
+    assert!(policy.matches_url_pattern(br"/app/a\\b", br"/app/a\b"));
+    assert!(!policy.matches_url_pattern(br"/app/a\\b", br"/app/a\\b"));
+
+    // Escaped `?` and `#` are literal path characters, not query/fragment delimiters.
+    let esc_q = UseAsDictionary::new(br"/app/file\?v=1");
+    assert!(!policy.matches_request(&esc_q, dict_uri, b"https://example.com/app/file?v=1", None));
+    assert!(policy.matches_url_pattern(br"/app/file\?v=1", b"/app/file?v=1"));
+    assert!(policy.matches_url_pattern(br"/app/doc\#sec", b"/app/doc#sec"));
+
+    // Named URLPattern segments `:id` match a single non-empty path segment (not `/`).
+    let named = UseAsDictionary::new(b"/users/:id/profile.json");
+    assert!(policy.matches_request(&named, dict_uri, b"https://example.com/users/42/profile.json", None));
+    assert!(!policy.matches_request(&named, dict_uri, b"https://example.com/users//profile.json", None));
+    assert!(!policy.matches_request(&named, dict_uri, b"https://example.com/users/a/b/profile.json", None));
+
+    // Escaped `:` matches literal `:`.
+    assert!(policy.matches_url_pattern(br"/users/\:id/profile", b"/users/:id/profile"));
+    assert!(!policy.matches_url_pattern(br"/users/\:id/profile", b"/users/42/profile"));
+
+    // Forbidden custom regex groups, dangling backslash, and unbalanced braces fail closed.
+    assert!(!policy.matches_url_pattern(b"/app/([0-9]+).js", b"/app/123.js"));
+    assert!(!policy.matches_url_pattern(b"/app/trailing\\", b"/app/trailing\\"));
+    assert!(!policy.matches_url_pattern(b"/app/{unclosed", b"/app/unclosed"));
+}
+
+#[cfg(feature = "proto-h2-h3")]
+#[test]
+fn rfc9484_icmp_error_suppression_rules() {
+    use core::net::{Ipv4Addr, Ipv6Addr};
+    use marbhttp_header_secure::masque_ip::{build_icmpv4_dest_unreachable, build_icmpv4_time_exceeded, build_icmpv6_dest_unreachable, build_icmpv6_time_exceeded, icmpv6_checksum, ipv4_checksum, IpPacketError};
+
+    let make_v4 = |src: [u8; 4], dst: [u8; 4], proto: u8, frag: u16, payload: &[u8]| {
+        let mut pkt = [0u8; 64];
+        let total = 20 + payload.len();
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        pkt[6..8].copy_from_slice(&frag.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = proto;
+        pkt[12..16].copy_from_slice(&src);
+        pkt[16..20].copy_from_slice(&dst);
+        let csum = ipv4_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+        pkt[20..total].copy_from_slice(payload);
+        (pkt, total)
+    };
+
+    let mut out = [0u8; 128];
+    let gw4 = Ipv4Addr::new(192, 0, 2, 1);
+
+    // MUST NOT generate ICMPv4 error for multicast or broadcast destination.
+    let (mcast4, mlen) = make_v4([192, 0, 2, 10], [224, 0, 0, 1], 17, 0, &[0; 8]);
+    assert_eq!(build_icmpv4_time_exceeded(gw4, &mcast4[..mlen], &mut SliceSink::new(&mut out)), Err(IpPacketError::IcmpErrorSuppressed));
+    let (bcast4, blen) = make_v4([192, 0, 2, 10], [255, 255, 255, 255], 17, 0, &[0; 8]);
+    assert_eq!(build_icmpv4_dest_unreachable(gw4, &bcast4[..blen], 3, &mut SliceSink::new(&mut out)), Err(IpPacketError::IcmpErrorSuppressed));
+
+    // MUST NOT generate ICMPv4 error for non-initial IPv4 fragment (frag offset > 0).
+    let (frag4, flen) = make_v4([192, 0, 2, 10], [198, 51, 100, 1], 17, 1, &[0; 8]);
+    assert_eq!(build_icmpv4_time_exceeded(gw4, &frag4[..flen], &mut SliceSink::new(&mut out)), Err(IpPacketError::IcmpErrorSuppressed));
+
+    // MUST NOT generate ICMPv4 error in response to an ICMPv4 error (type 3/11).
+    let (icmp_err4, elen) = make_v4([192, 0, 2, 10], [198, 51, 100, 1], 1, 0, &[3, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(build_icmpv4_time_exceeded(gw4, &icmp_err4[..elen], &mut SliceSink::new(&mut out)), Err(IpPacketError::IcmpErrorSuppressed));
+
+    // Informational ICMPv4 (Echo Request type 8) to unicast MAY still generate an ICMPv4 error.
+    let (icmp_echo4, qlen) = make_v4([192, 0, 2, 10], [198, 51, 100, 1], 1, 0, &[8, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(build_icmpv4_time_exceeded(gw4, &icmp_echo4[..qlen], &mut SliceSink::new(&mut out)).is_ok());
+
+    // IPv6 suppression: multicast destination and ICMPv6 error (type < 128).
+    let make_v6 = |src: Ipv6Addr, dst: Ipv6Addr, next_hdr: u8, payload: &[u8]| {
+        let mut pkt = [0u8; 96];
+        let total = 40 + payload.len();
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        pkt[6] = next_hdr;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40..total].copy_from_slice(payload);
+        (pkt, total)
+    };
+    let gw6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let src6: Ipv6Addr = "2001:db8::10".parse().unwrap();
+    let mcast6: Ipv6Addr = "ff02::1".parse().unwrap();
+    let unicast6: Ipv6Addr = "2001:db8:1::20".parse().unwrap();
+
+    let (v6_mcast, v6_mlen) = make_v6(src6, mcast6, 17, &[0; 8]);
+    assert_eq!(build_icmpv6_time_exceeded(gw6, &v6_mcast[..v6_mlen], &mut SliceSink::new(&mut out)), Err(IpPacketError::IcmpErrorSuppressed));
+
+    let mut icmp6_err_pay = [1u8, 0, 0, 0, 0, 0, 0, 0];
+    let c6 = icmpv6_checksum(src6, unicast6, &icmp6_err_pay);
+    icmp6_err_pay[2..4].copy_from_slice(&c6.to_be_bytes());
+    let (v6_err, v6_elen) = make_v6(src6, unicast6, 58, &icmp6_err_pay);
+    assert_eq!(build_icmpv6_dest_unreachable(gw6, &v6_err[..v6_elen], 0, &mut SliceSink::new(&mut out)), Err(IpPacketError::IcmpErrorSuppressed));
+
+    // Informational ICMPv6 Echo Request (type 128) to unicast MAY generate an ICMPv6 error.
+    let (v6_echo, v6_qlen) = make_v6(src6, unicast6, 58, &[128, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(build_icmpv6_time_exceeded(gw6, &v6_echo[..v6_qlen], &mut SliceSink::new(&mut out)).is_ok());
+}
+
+#[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
+#[test]
+fn rfc9298_connect_udp_rejects_bracketed_ipv6_and_rfc9209_preserves_extensions() {
+    use marbhttp_header_secure::masque_ip::{expand_connect_udp_template, parse_connect_udp_template, MasqueTemplateError};
+    use marbhttp_header_secure::proxy_status::{encode_proxy_status, parse_proxy_status, ProxyStatusEntry};
+    use std::borrow::Cow;
+
+    // RFC 9298 §3: CONNECT-UDP MUST NOT accept bracketed IPv6 literals.
+    let tpl = "/.well-known/masque/udp/{target_host}/{target_port}/";
+    assert_eq!(expand_connect_udp_template(tpl, "[2001:db8::1]", 443), Err(MasqueTemplateError::InvalidTemplate));
+    assert_eq!(parse_connect_udp_template(tpl, "/.well-known/masque/udp/[2001:db8::1]/443/"), Err(MasqueTemplateError::InvalidTemplate));
+    assert_eq!(parse_connect_udp_template(tpl, "/.well-known/masque/udp/%5B2001%3Adb8%3A%3A1%5D/443/"), Err(MasqueTemplateError::InvalidTemplate));
+    // Unbracketed IPv6 expands (percent-encoding `:`) and round-trips cleanly.
+    let valid_path = expand_connect_udp_template(tpl, "2001:db8::1", 443).unwrap();
+    assert_eq!(valid_path, "/.well-known/masque/udp/2001%3Adb8%3A%3A1/443/");
+    let parsed_udp = parse_connect_udp_template(tpl, &valid_path).unwrap();
+    assert_eq!((parsed_udp.host.as_str(), parsed_udp.port), ("2001:db8::1", 443));
+
+    // RFC 9209: Preserve unknown error extension tokens and unknown extension parameters across parse & encode.
+    let wire = b"edge-gw;error=custom_vendor_err;ext-flag;ext-num=42;ext-str=\"hi\"";
+    let entries = parse_proxy_status(wire).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].error, None);
+    assert_eq!(entries[0].unknown_error(), Some("custom_vendor_err"));
+    assert_eq!(entries[0].extra_params(), &[(Cow::Borrowed("ext-flag"), None), (Cow::Borrowed("ext-num"), Some(Cow::Borrowed("42"))), (Cow::Borrowed("ext-str"), Some(Cow::Borrowed("\"hi\""))),]);
+    let mut reencoded = Vec::new();
+    encode_proxy_status(&entries, &mut reencoded).unwrap();
+    assert_eq!(reencoded, wire);
+    let reparsed = parse_proxy_status(&reencoded).unwrap();
+    assert_eq!(reparsed, entries);
+
+    // Builder API also constructs & encodes unknown errors and extra params cleanly.
+    let built = ProxyStatusEntry::with_token("edge-gw").with_unknown_error("custom_vendor_err").with_extra_param("ext-flag", None).with_extra_param("ext-num", Some(Cow::Borrowed("42")));
+    let mut built_wire = Vec::new();
+    encode_proxy_status(core::slice::from_ref(&built), &mut built_wire).unwrap();
+    assert_eq!(built_wire, b"edge-gw;error=custom_vendor_err;ext-flag;ext-num=42");
+}
+
+#[test]
+fn fast_path_resume_from_offset_preserves_exact_semantics() {
+    use marbhttp_header_secure::digest::{ContentDigest, WantContentDigest};
+    use marbhttp_header_secure::range::{parse_byte_ranges_into, ByteRangeSpec};
+    use marbhttp_header_secure::uri::parse_path_and_query;
+    use marbhttp_header_secure::{validate_request_headers_strict, Header, SecureConfig, Span};
+
+    // 1. digest.rs: fast prefix followed by SFV parameter/OWS or trailing comma error.
+    let sha256_val = "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:";
+    let digest_with_param = format!("{sha256_val}, sha-512=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==:;foo=1");
+    assert!(ContentDigest::parse(digest_with_param.as_bytes()).is_ok());
+    let digest_trailing_comma = format!("{sha256_val}, ");
+    assert!(ContentDigest::parse(digest_trailing_comma.as_bytes()).is_err());
+    assert!(WantContentDigest::parse(b"sha-256=10, sha-512=5;foo=bar").is_ok());
+    assert!(WantContentDigest::parse(b"sha-256=10, ").is_err());
+
+    // 2. range.rs: fast prefix followed by whitespace / suffix range or invalid range.
+    let mut out = [ByteRangeSpec::Suffix(0); 8];
+    let n = parse_byte_ranges_into(b"bytes=0-10, 20-30, -50", &mut out).unwrap();
+    assert_eq!(n, 3);
+    assert_eq!(out[0], ByteRangeSpec::FromTo(0, 10));
+    assert_eq!(out[1], ByteRangeSpec::FromTo(20, 30));
+    assert_eq!(out[2], ByteRangeSpec::Suffix(50));
+    assert!(parse_byte_ranges_into(b"bytes=0-10, 20-30, bad", &mut out).is_err());
+
+    // 3. uri.rs: clean prefix followed by percent-encoding after `?`.
+    let uri_ok = b"/api/v1/items/1234567890?a=1&b=hello%20world";
+    let pq = parse_path_and_query(uri_ok, Span { off: 0, len: uri_ok.len() as u32 }).unwrap();
+    assert_eq!(pq.path.as_slice(uri_ok), b"/api/v1/items/1234567890");
+    assert_eq!(pq.query.map(|q| q.as_slice(uri_ok)), Some(b"a=1&b=hello%20world".as_slice()));
+    let uri_bad = b"/api/v1/items/1234567890?a=1&b=%ZZ";
+    assert!(parse_path_and_query(uri_bad, Span { off: 0, len: uri_bad.len() as u32 }).is_err());
+
+    // 4. validate.rs: fast prefix headers followed by non-alnum tchar name and HTAB value.
+    let buf = b"Host: example.com\r\nContent-Length: 12\r\nX-Custom.Header!: val\twith\thtab\r\n\r\n";
+    let headers = [
+        Header { name: Span { off: 0, len: 4 }, value: Span { off: 6, len: 11 } },
+        Header { name: Span { off: 19, len: 14 }, value: Span { off: 35, len: 2 } },
+        Header { name: Span { off: 39, len: 16 }, value: Span { off: 57, len: 13 } },
+    ];
+    let meta = validate_request_headers_strict(buf, &headers, &SecureConfig::default(), None, 1, None).unwrap();
+    assert_eq!(meta.content_length, Some(12));
+    assert!(meta.host.is_some());
+}

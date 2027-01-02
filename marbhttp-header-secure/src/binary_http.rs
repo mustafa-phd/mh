@@ -77,16 +77,15 @@ macro_rules! define_binary_http_validate {
         }
         impl $req_head {
             $crate::pub_getters! {
-                "Returns the `:method` slice from `scratch`." => method<'a>(&self, sc: &'a $scratch) -> &'a [u8] = self.method.as_slice(sc.buffer());
-                "Returns the `:scheme` slice from `scratch`, if present." => scheme<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> = self.scheme.map(|s| s.as_slice(sc.buffer()));
-                "Returns the `:authority` slice from `scratch`, if present." => authority<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> = self.authority.map(|s| s.as_slice(sc.buffer()));
-                "Returns the `:path` slice from `scratch`, if present." => path<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> = self.path.map(|s| s.as_slice(sc.buffer()));
-                "Returns the `:protocol` slice from `scratch`, if present." => protocol<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> = self.protocol.map(|s| s.as_slice(sc.buffer()));
-                "Returns effective host (`:authority` or `host`)." => effective_host<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> = self.authority.or(self.host).map(|s| s.as_slice(sc.buffer()));
-                "Returns the slice of regular (non-pseudo) header spans from `scratch`." => regular_headers<'a>(&self, sc: &'a $scratch) -> &'a [$crate::Header] = &sc.headers()[self.regular_start..self.header_count];
-                "Returns [`RequestMethod`] for response framing." => request_method(&self, sc: &$scratch) -> $crate::binary_http::RequestMethod = $crate::binary_http::RequestMethod::from_bytes(self.method(sc));
-                "Returns the binary HTTP body [`Framing`] corresponding to this validated request." => const framing(&self) -> $crate::binary_http::Framing =
-                    if let Some(cl) = self.content_length { $crate::binary_http::Framing::ContentLength(cl) } else { $crate::binary_http::Framing::StreamDelimited };
+                #[inline] method<'a>(&self, sc: &'a $scratch) -> &'a [u8] => self.method.as_slice(sc.buffer()), "Returns the `:method` slice from `scratch`.";
+                #[inline] scheme<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> => self.scheme.map(|s| s.as_slice(sc.buffer())), "Returns the `:scheme` slice from `scratch`, if present.";
+                #[inline] authority<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> => self.authority.map(|s| s.as_slice(sc.buffer())), "Returns the `:authority` slice from `scratch`, if present.";
+                #[inline] path<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> => self.path.map(|s| s.as_slice(sc.buffer())), "Returns the `:path` slice from `scratch`, if present.";
+                #[inline] protocol<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> => self.protocol.map(|s| s.as_slice(sc.buffer())), "Returns the `:protocol` slice from `scratch`, if present.";
+                #[inline] effective_host<'a>(&self, sc: &'a $scratch) -> Option<&'a [u8]> => self.authority.or(self.host).map(|s| s.as_slice(sc.buffer())), "Returns effective host (`:authority` or `host`).";
+                #[inline] regular_headers<'a>(&self, sc: &'a $scratch) -> &'a [$crate::Header] => &sc.headers()[self.regular_start..self.header_count], "Returns the slice of regular (non-pseudo) header spans from `scratch`.";
+                #[inline] request_method(&self, sc: &$scratch) -> $crate::binary_http::RequestMethod => $crate::binary_http::RequestMethod::from_bytes(self.method(sc)), "Returns [`RequestMethod`] for response framing.";
+                #[inline] const framing(&self) -> $crate::binary_http::Framing => if let Some(cl) = self.content_length { $crate::binary_http::Framing::ContentLength(cl) } else { $crate::binary_http::Framing::StreamDelimited }, "Returns the binary HTTP body [`Framing`] corresponding to this validated request.";
             }
             #[doc = "Serializes this validated request head into an HTTP/1.1 request wire block."]
             pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> {
@@ -124,8 +123,7 @@ macro_rules! define_binary_http_validate {
             #[inline]
             pub fn regular_headers<'a>(&self, sc: &'a $scratch) -> &'a [$crate::Header] { &sc.headers()[self.regular_start..self.header_count] }
             $crate::pub_getters! {
-                "Returns the binary HTTP body [`Framing`] for this response given the originating [`RequestMethod`]." =>
-                    const framing(&self, method: $crate::binary_http::RequestMethod) -> $crate::binary_http::Framing = $crate::binary_http::response_framing(self.status, self.content_length, method);
+                #[inline] const framing(&self, method: $crate::binary_http::RequestMethod) -> $crate::binary_http::Framing => $crate::binary_http::response_framing(self.status, self.content_length, method), "Returns the binary HTTP body [`Framing`] for this response given the originating [`RequestMethod`].";
             }
             #[doc = "Serializes this validated response head into an HTTP/1.1 response wire block."]
             pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> {
@@ -417,12 +415,9 @@ fn write_cookie_overflow(headers: &[Header], buf: &[u8], start_idx: usize, st: &
     Ok(())
 }
 crate::pub_getters! {
-    "Returns `true` when `name` is a non-empty lowercase RFC 9110 `tchar` header name without `'_'`." => fn is_valid_strict_header_name(name: &[u8]) -> bool =
-        !name.is_empty() && (lower_name_fast_ok(name) || name.iter().fold(0u16, |a, &b| a | (CHAR_FLAGS[b as usize] & (CF_CC_NOT_LOWER_TCHAR | CF_CC_UNDERSCORE))) == 0);
-    "Returns `true` when `value` is empty, or has no leading/trailing OWS and contains only printable ASCII (`0x20..=0x7E`)." => fn is_valid_strict_header_value(value: &[u8]) -> bool =
-        value.is_empty() || (!matches!(value[0], b' ' | b'\t') && !matches!(value[value.len() - 1], b' ' | b'\t') && is_all_vchar_sp(value));
-    "Validates a binary HTTP `:path` pseudo-header value against RFC 3986 pchar rules." =>
-        fn path_valid(path: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> = path_valid_provenance(path, method, false, cfg);
+    #[inline] fn is_valid_strict_header_name(name: &[u8]) -> bool => !name.is_empty() && (lower_name_fast_ok(name) || name.iter().fold(0u16, |a, &b| a | (CHAR_FLAGS[b as usize] & (CF_CC_NOT_LOWER_TCHAR | CF_CC_UNDERSCORE))) == 0), "Returns `true` when `name` is a non-empty lowercase RFC 9110 `tchar` header name without `'_'`.";
+    #[inline] fn is_valid_strict_header_value(value: &[u8]) -> bool => value.is_empty() || (!matches!(value[0], b' ' | b'\t') && !matches!(value[value.len() - 1], b' ' | b'\t') && is_all_vchar_sp(value)), "Returns `true` when `value` is empty, or has no leading/trailing OWS and contains only printable ASCII (`0x20..=0x7E`).";
+    #[inline] fn path_valid(path: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> => path_valid_provenance(path, method, false, cfg), "Validates a binary HTTP `:path` pseudo-header value against RFC 3986 pchar rules.";
     #[inline(always)] fn validate_trailers[const STATIC_MASKS: bool](headers: &[Header], buf: &[u8], provenance: impl Into<ValidationProvenance>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> =>
         validate_trailers_core(headers, buf, provenance.into(), STATIC_MASKS, cfg), "Validates a decoded HTTP/2 or HTTP/3 trailing header block.";
     #[inline(always)] fn write_http1_response[S: ByteSink + ?Sized](status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> =>
@@ -1036,11 +1031,11 @@ pub struct OutboundHeaderValidator<'a> {
 }
 impl<'a> OutboundHeaderValidator<'a> {
     crate::pub_getters! {
-        "Creates a new streaming outbound validator for `mode`." => const fn new(mode: OutboundMode) -> Self = Self {
+        #[inline] const fn new(mode: OutboundMode) -> Self => Self {
             mode, method: None, scheme: None, authority: None, path: None, protocol: None, status: None, content_length: None,
             header_count: 0, total_list_size: 0, max_name_len: 0, max_val_len: 0, path_len: 0,
             seen_regular: false, has_host: false, has_priority: false, has_capsule_protocol: false, allow_ext_connect_override: None,
-        };
+        }, "Creates a new streaming outbound validator for `mode`.";
         #[inline(always)] const header_count(&self) -> usize => self.header_count, "Returns the number of headers validated so far.";
         #[inline(always)] const total_list_size(&self) -> usize => self.total_list_size, "Returns the accumulated RFC 9113/9114 header list size (`sum(name.len() + value.len() + 32)`).";
         #[inline(always)] const max_name_len(&self) -> usize => self.max_name_len, "Returns the maximum header name length observed so far.";
@@ -1057,13 +1052,9 @@ impl<'a> OutboundHeaderValidator<'a> {
                 has_auth_or_host: self.has_auth_or_host(), is_get_or_head: self.is_get_or_head(), has_priority: !is_trl && self.has_priority, has_capsule_protocol: !is_trl && self.has_capsule_protocol,
             }
         }, "Returns cached outbound validation metadata for H2/H3 section caches.";
-        "Feeds one `(name, value)` header (pseudo or regular) without provenance shortcuts." =>
-            push(&mut self, name: &[u8], value: &'a [u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> = self.push_with_provenance(name, value, false, false, cfg);
-        "Feeds one `(name, value)` header (pseudo or regular) with optional `safe_reg` / `safe_trl` provenance flags." =>
-            push_with_provenance(&mut self, name: &[u8], value: &'a [u8], safe_reg: bool, safe_trl: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> = self.step(name, value, safe_reg, safe_trl, cfg).map(|_| ());
-        "Feeds one regular or trailer `(name, value)` header without requiring `value` to borrow for `'a`." =>
-            push_regular(&mut self, name: &[u8], value: &[u8], safe_reg: bool, safe_trl: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> =
-            self.push_regular_step(name, value, safe_reg, safe_trl, cfg).map(|_| ());
+        #[inline] push(&mut self, name: &[u8], value: &'a [u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> => self.push_with_provenance(name, value, false, false, cfg), "Feeds one `(name, value)` header (pseudo or regular) without provenance shortcuts.";
+        #[inline] push_with_provenance(&mut self, name: &[u8], value: &'a [u8], safe_reg: bool, safe_trl: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> => self.step(name, value, safe_reg, safe_trl, cfg).map(|_| ()), "Feeds one `(name, value)` header (pseudo or regular) with optional `safe_reg` / `safe_trl` provenance flags.";
+        #[inline] push_regular(&mut self, name: &[u8], value: &[u8], safe_reg: bool, safe_trl: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> => self.push_regular_step(name, value, safe_reg, safe_trl, cfg).map(|_| ()), "Feeds one regular or trailer `(name, value)` header without requiring `value` to borrow for `'a`.";
     }
     #[doc = "Overrides `cfg.allow_extended_connect` for this validator without copying [`SecureConfig`]."]
     #[inline(always)]

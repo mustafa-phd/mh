@@ -78,8 +78,7 @@ crate::pub_getters! {
 #[inline(always)] fn url_enc(v: u8) -> u8 => B64URL_ENC[(v & 0x3F) as usize], "Encodes a 6-bit value (`0..=63`) as a Base64URL character.";
 }
 crate::pub_getters! {
-    "Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow." =>
-        fn encode_url_nopad_into_sink[S: crate::ByteSink + ?Sized](input: &[u8], out: &mut S) -> Result<usize, crate::SinkOverflow>  = encode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out));
+    #[inline] fn encode_url_nopad_into_sink[S: crate::ByteSink + ?Sized](input: &[u8], out: &mut S) -> Result<usize, crate::SinkOverflow> => encode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out)), "Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow.";
 }
 crate::pub_getters! {
 #[inline(always)] const fn url_nopad_encoded_len(n: usize) -> usize => (n / 3) * 4 + match n % 3 { 0 => 0, 1 => 2, _ => 3, }, "Returns the unpadded Base64URL encoded length for `n` raw bytes.";

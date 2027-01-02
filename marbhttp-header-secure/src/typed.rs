@@ -89,14 +89,7 @@ pub fn decode_combined<'a, H: CombinableTypedHeader<'a>>(mut values: impl Iterat
     }
     Some(Ok(acc))
 }
-macro_rules! impl_typed_headers { ($($ty:ty => ($name:expr, $de:ty, $ee:ty, $dec:expr, $enc:expr);)+) => { $(
-        impl<'a> $crate::TypedHeader<'a> for $ty {
-            type DecodeError = $de; type EncodeError = $ee; const NAME: $crate::TypedHeaderName = $name;
-            #[inline] fn decode(value: &'a [u8]) -> Result<Self, Self::DecodeError> { ($dec)(value) }
-            #[inline] fn encode<S: $crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, Self::EncodeError> { ($enc)(self, out) }
-        }
-    )+ }; }
-pub(crate) use impl_typed_headers;
+pub(crate) use crate::impl_typed_headers;
 impl_typed_headers! {
     StrictTransportSecurity => (TypedHeaderName::Known(KnownHeader::StrictTransportSecurity), HstsError, SinkOverflow, Self::parse, Self::encode);
     ExtensiblePriority => (TypedHeaderName::Custom(b"priority"), SfvError, SinkOverflow, |v| Self::parse(v).ok_or(SfvError::InvalidSyntax), |s: &Self, o| Self::encode(*s, o));
@@ -165,18 +158,6 @@ pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, $ee> {
         }
     };
 }
-macro_rules! def_date_headers {
-    ($( $(#[$m:meta])* pub struct $ty:ident => $kh:ident; )+) => {
-        $(
-            def_known_newtype! {
-                $(#[$m])*
-                pub struct $ty(HttpDate) [Hash] => $kh, CookieError, SinkOverflow,
-                    HttpDate::_parse_rfc9110,
-                    |d: &HttpDate, out: &mut S| HttpDate::encode(*d, out);
-            }
-        )+
-    };
-}
 macro_rules! def_validated_slice_header {
     (
         $(#[$m:meta])*
@@ -196,7 +177,7 @@ macro_rules! def_validated_slice_header {
             }
             crate::pub_getters! {
                 #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.0, "Returns the validated, OWS-trimmed wire byte slice.";
-                "Transactionally encodes the validated wire bytes into `out`." => fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> = crate::sink::write_atomic_slice(out, self.0);
+                #[inline] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> => crate::sink::write_atomic_slice(out, self.0), "Transactionally encodes the validated wire bytes into `out`.";
             }
         }
         impl_typed_headers! {
@@ -230,7 +211,7 @@ def_validated_slice_header! {
 }
 impl<'a> Host<'a> {
     crate::pub_getters! {
-        "Parses the validated `Host` header into its [`crate::uri::Authority`] components." => authority(&self) -> Result<crate::uri::Authority, SecureError> = crate::uri::parse_authority_bytes(self.0);
+        #[inline] authority(&self) -> Result<crate::uri::Authority, SecureError> => crate::uri::parse_authority_bytes(self.0), "Parses the validated `Host` header into its [`crate::uri::Authority`] components.";
     }
 }
 def_known_newtype! {
@@ -239,15 +220,21 @@ def_known_newtype! {
         |v: &[u8]| crate::parse_content_length(crate::trim_ows(v)).ok_or(SecureError::MalformedContentLength),
         |n: &u64, out: &mut S| crate::sink::write_atomic(out, |s| crate::write_u64_sink(*n, s));
 }
-def_date_headers! {
+def_known_newtype! {
     /// Typed RFC 9110 §8.8.2 `Last-Modified` header.
-    pub struct LastModified => LastModified;
+    pub struct LastModified(HttpDate) [Hash] => LastModified, CookieError, SinkOverflow, HttpDate::_parse_rfc9110, |d: &HttpDate, out: &mut S| HttpDate::encode(*d, out);
+}
+def_known_newtype! {
     /// Typed RFC 9111 §5.3 `Expires` header.
-    pub struct Expires => Expires;
+    pub struct Expires(HttpDate) [Hash] => Expires, CookieError, SinkOverflow, HttpDate::_parse_rfc9110, |d: &HttpDate, out: &mut S| HttpDate::encode(*d, out);
+}
+def_known_newtype! {
     /// Typed RFC 9110 §13.1.3 `If-Modified-Since` header.
-    pub struct IfModifiedSince => IfModifiedSince;
+    pub struct IfModifiedSince(HttpDate) [Hash] => IfModifiedSince, CookieError, SinkOverflow, HttpDate::_parse_rfc9110, |d: &HttpDate, out: &mut S| HttpDate::encode(*d, out);
+}
+def_known_newtype! {
     /// Typed RFC 9110 §13.1.4 `If-Unmodified-Since` header.
-    pub struct IfUnmodifiedSince => IfUnmodifiedSince;
+    pub struct IfUnmodifiedSince(HttpDate) [Hash] => IfUnmodifiedSince, CookieError, SinkOverflow, HttpDate::_parse_rfc9110, |d: &HttpDate, out: &mut S| HttpDate::encode(*d, out);
 }
 def_known_newtype! {
     /// Typed RFC 9110 §11.7.2 `Proxy-Authorization` header.
@@ -356,14 +343,13 @@ fn validate_connection_line(raw: &[u8]) -> Result<&[u8], SecureError> {
 pub struct Connection<'a>(CombinedLines<'a>);
 impl<'a> Connection<'a> {
     crate::pub_getters! {
-        "Parses and validates a single `Connection` header field value." => fn parse(value: &'a [u8]) -> Result<Self, SecureError> = Ok(Self(CombinedLines::single(validate_connection_line(value)?)));
+        #[inline] fn parse(value: &'a [u8]) -> Result<Self, SecureError> => Ok(Self(CombinedLines::single(validate_connection_line(value)?))), "Parses and validates a single `Connection` header field value.";
         #[inline(always)] lines(&self) -> &[&'a [u8]] => self.0.as_slice(), "Returns the validated header line slices combined in this `Connection` header.";
-        "Returns `true` if `close` is present in the combined `Connection` options." => has_close(&self) -> bool = self.contains(b"close");
-        "Returns `true` if `keep-alive` is present in the combined `Connection` options." => has_keep_alive(&self) -> bool = self.contains(b"keep-alive");
-        "Returns `true` if `upgrade` is present in the combined `Connection` options." => has_upgrade(&self) -> bool = self.contains(b"upgrade");
-        "Transactionally encodes the combined `Connection` header value into `out`." => fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> = self.0.encode(out);
-        "Returns `true` if any combined `Connection` option matches `token` ASCII case-insensitively." =>
-            fn contains(&self, token: &[u8]) -> bool = self.lines().iter().flat_map(|line| line.split(|&b| b == b',')).map(crate::trim_ows).any(|tok| !tok.is_empty() && crate::eq_ascii_ci_fast(tok, token));
+        #[inline] has_close(&self) -> bool => self.contains(b"close"), "Returns `true` if `close` is present in the combined `Connection` options.";
+        #[inline] has_keep_alive(&self) -> bool => self.contains(b"keep-alive"), "Returns `true` if `keep-alive` is present in the combined `Connection` options.";
+        #[inline] has_upgrade(&self) -> bool => self.contains(b"upgrade"), "Returns `true` if `upgrade` is present in the combined `Connection` options.";
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> => self.0.encode(out), "Transactionally encodes the combined `Connection` header value into `out`.";
+        #[inline] fn contains(&self, token: &[u8]) -> bool => self.lines().iter().flat_map(|line| line.split(|&b| b == b',')).map(crate::trim_ows).any(|tok| !tok.is_empty() && crate::eq_ascii_ci_fast(tok, token)), "Returns `true` if any combined `Connection` option matches `token` ASCII case-insensitively.";
     }
 }
 impl<'a> CombinableTypedHeader<'a> for Connection<'a> {
@@ -388,7 +374,7 @@ impl<'a> TransferEncoding<'a> {
     crate::pub_getters! {
         #[inline(always)] const is_chunked(&self) -> bool => self.chunked, "Returns `true` if `chunked` is the final transfer coding.";
         #[inline(always)] lines(&self) -> &[&'a [u8]] => self.lines.as_slice(), "Returns the validated header line slices combined in this `Transfer-Encoding` header.";
-        "Transactionally encodes the combined `Transfer-Encoding` header value into `out`." => fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> = self.lines.encode(out);
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> => self.lines.encode(out), "Transactionally encodes the combined `Transfer-Encoding` header value into `out`.";
     }
 }
 impl_typed_headers! {

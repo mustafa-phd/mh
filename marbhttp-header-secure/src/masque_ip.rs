@@ -69,11 +69,9 @@ pub const fn is_valid_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix:
     prefix_len <= bits && !has_nonzero_host_bits(ip, bits, prefix_len)
 }
 crate::pub_getters! {
-    #[doc(hidden)] "Returns `(u128_value, bit_width)` for `addr`." => const fn ip_addr_to_u128_bits(addr: IpAddr) -> (u128, u8) = ip_to_u128_bits(addr);
-    "Computes the RFC 1071 16-bit one's-complement internet checksum over `data` (used by IPv4 headers and ICMPv4 messages)." =>
-        fn ipv4_checksum(data: &[u8]) -> u16 = fold_ones_complement(ones_complement_sum(0, data));
-    "Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over the IPv6 pseudo-header (`src`, `dst`, `icmpv6_packet.len()`, `58`) and `icmpv6_packet`." =>
-        fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 = fold_ones_complement(ones_complement_sum(icmpv6_pseudo_sum(src, dst, icmpv6_packet.len()), icmpv6_packet));
+    #[inline] #[doc(hidden)] const fn ip_addr_to_u128_bits(addr: IpAddr) -> (u128, u8) => ip_to_u128_bits(addr), "Returns `(u128_value, bit_width)` for `addr`.";
+    #[inline] fn ipv4_checksum(data: &[u8]) -> u16 => fold_ones_complement(ones_complement_sum(0, data)), "Computes the RFC 1071 16-bit one's-complement internet checksum over `data` (used by IPv4 headers and ICMPv4 messages).";
+    #[inline] fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, icmpv6_packet: &[u8]) -> u16 => fold_ones_complement(ones_complement_sum(icmpv6_pseudo_sum(src, dst, icmpv6_packet.len()), icmpv6_packet)), "Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over the IPv6 pseudo-header (`src`, `dst`, `icmpv6_packet.len()`, `58`) and `icmpv6_packet`.";
     fn validate_ip_packet(packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> =>
         parse_ip_header_inner(packet, true), "Validates an encapsulated IPv4 or IPv6 packet in a single O(1), allocation-free pass per RFC 9484 §6.";
 }
@@ -108,6 +106,7 @@ crate::doc_err_enum! {
         SpoofedInvokingPacket => "Embedded invoking IP packet failed outer-destination, assigned-address, or route-authorization anti-spoofing checks.", "invoking IP packet failed anti-spoofing validation";
         AddressNotAssigned => "IP packet source or destination address does not belong to any address assigned to this `connect-ip` session.", "IP address not assigned to connect-ip session";
         RouteNotPermitted => "IP packet destination or protocol is not permitted by any advertised route on this `connect-ip` session.", "IP route not permitted by connect-ip session";
+        IcmpErrorSuppressed => "ICMP error generation was suppressed per RFC 792 / RFC 1812 / RFC 4443 / RFC 9484 (invoking packet was an ICMP error, multicast/broadcast/unspecified, or non-initial fragment).", "ICMP error generation suppressed";
     }
 }
 crate::pub_consts! {
@@ -214,7 +213,14 @@ impl Icmpv6Error {
 }
 #[inline(never)]
 fn build_icmpv4_error_dyn(src: Ipv4Addr, invoking_packet: &[u8], error: Icmpv4Error, out: &mut dyn ByteSink) -> Result<usize, IpPacketError> {
-    let IpAddr::V4(dst) = validate_ip_packet(invoking_packet)?.src else { return Err(IpPacketError::UnsupportedVersion) };
+    let info = validate_ip_packet(invoking_packet)?;
+    let (IpAddr::V4(dst), IpAddr::V4(inv_dst)) = (info.src, info.dst) else { return Err(IpPacketError::UnsupportedVersion) };
+    let frag_off = u16::from_be_bytes([invoking_packet[6], invoking_packet[7]]) & 0x1fff;
+    let is_icmp_err = info.ip_protocol == IP_PROTOCOL_ICMPV4 && invoking_packet.get(info.header_len).is_some_and(|&t| matches!(t, 3 | 4 | 5 | 11 | 12));
+    bail_if!(
+        is_icmp_err || frag_off != 0 || inv_dst.is_multicast() || inv_dst.is_broadcast() || inv_dst.is_unspecified() || dst.is_multicast() || dst.is_broadcast() || dst.is_unspecified(),
+        IpPacketError::IcmpErrorSuppressed
+    );
     let embedded = &invoking_packet[..invoking_packet.len().min(ICMPV4_MAX_PACKET_LEN - 28)];
     let mut ip_hdr = [0u8; 20];
     (ip_hdr[0], ip_hdr[8], ip_hdr[9]) = (0x45, 64, IP_PROTOCOL_ICMPV4);
@@ -262,7 +268,10 @@ icmp_builders!(build_icmpv4_error, Ipv4Addr =>
 );
 #[inline(never)]
 fn build_icmpv6_error_dyn(src: Ipv6Addr, invoking_packet: &[u8], error: Icmpv6Error, out: &mut dyn ByteSink) -> Result<usize, IpPacketError> {
-    let IpAddr::V6(dst) = validate_ip_packet(invoking_packet)?.src else { return Err(IpPacketError::UnsupportedVersion) };
+    let info = validate_ip_packet(invoking_packet)?;
+    let (IpAddr::V6(dst), IpAddr::V6(inv_dst)) = (info.src, info.dst) else { return Err(IpPacketError::UnsupportedVersion) };
+    let is_icmp_err = info.ip_protocol == IP_PROTOCOL_ICMPV6 && invoking_packet.get(info.header_len).is_some_and(|&t| t < 128);
+    bail_if!(is_icmp_err || inv_dst.is_multicast() || inv_dst.is_unspecified() || dst.is_multicast() || dst.is_unspecified(), IpPacketError::IcmpErrorSuppressed);
     let embedded = &invoking_packet[..invoking_packet.len().min(ICMPV6_MAX_PACKET_LEN - 48)];
     let payload_len = 8 + embedded.len();
     let mut ip_hdr = [0u8; 40];
@@ -272,10 +281,9 @@ fn build_icmpv6_error_dyn(src: Ipv6Addr, invoking_packet: &[u8], error: Icmpv6Er
     ip_hdr[24..40].copy_from_slice(&dst.octets());
     write_icmp_error(out, &ip_hdr, icmpv6_pseudo_sum(src, dst, payload_len), error.header_fields(), embedded)
 }
-#[doc = "Builds a complete RFC 4443 / RFC 9484 IPv6 + ICMPv6 error packet addressed to `invoking_packet`'s source IP with accurate IPv6 pseudo-header checksum, capped at 1280 bytes total."]
-#[inline(always)]
-pub fn build_icmpv6_error<S: ByteSink + ?Sized>(src: Ipv6Addr, invoking_packet: &[u8], error: Icmpv6Error, out: &mut S) -> Result<usize, IpPacketError> {
-    build_icmpv6_error_dyn(src, invoking_packet, error, &mut as_dyn_sink(out))
+crate::impl_encode_dyn! {
+    "Builds a complete RFC 4443 / RFC 9484 IPv6 + ICMPv6 error packet addressed to `invoking_packet`'s source IP with accurate IPv6 pseudo-header checksum, capped at 1280 bytes total." =>
+        pub fn build_icmpv6_error(src: Ipv6Addr, invoking_packet: &[u8], error: Icmpv6Error) -> Result<usize, IpPacketError> => build_icmpv6_error_dyn(src, invoking_packet, error);
 }
 icmp_builders!(build_icmpv6_error, Ipv6Addr =>
     "Builds an ICMPv6 Time Exceeded (Type `3`, Code `0`: Hop Limit exceeded in transit) packet for `invoking_packet`." build_icmpv6_time_exceeded() => Icmpv6Error::TimeExceeded { code: 0 };
@@ -527,10 +535,9 @@ mod templates {
     /// Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.
     pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, MasqueTemplateError> {
         bail_if!(target_host.is_empty() || target_port == 0, MasqueTemplateError::InvalidTemplate);
-        let host = target_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(target_host);
-        bail_if!(host.is_empty() || host.as_bytes().iter().any(|&b| matches!(b, b'[' | b']')) || is_dot_segment(host.as_bytes()), MasqueTemplateError::InvalidTemplate);
+        bail_if!(target_host.as_bytes().iter().any(|&b| matches!(b, b'[' | b']')) || is_dot_segment(target_host.as_bytes()), MasqueTemplateError::InvalidTemplate);
         let parts = parse_two_var_template(template, "target_host", "target_port", true)?;
-        let enc_host = percent_encode_cow(host.as_bytes(), EncodeSet::Unreserved);
+        let enc_host = percent_encode_cow(target_host.as_bytes(), EncodeSet::Unreserved);
         let enc_host = core::str::from_utf8(&enc_host).map_err(|_| MasqueTemplateError::InvalidTemplate)?;
         let mut port_buf = [0u8; 5];
         let port_str = format_u64_stack(target_port as u64, &mut port_buf)?;
@@ -546,7 +553,7 @@ mod templates {
     }
     impl ConnectUdpTarget {
         crate::pub_getters! {
-            "Returns the parsed [`IpAddr`] if [`Self::host`] is an IPv4 or IPv6 literal, or `None` for a domain name." => ip(&self) -> Option<IpAddr> = self.host.parse::<IpAddr>().ok();
+            #[inline] ip(&self) -> Option<IpAddr> => self.host.parse::<IpAddr>().ok(), "Returns the parsed [`IpAddr`] if [`Self::host`] is an IPv4 or IPv6 literal, or `None` for a domain name.";
         }
     }
     fn has_invalid_uri_or_dot_segment(s: &str) -> bool {
@@ -584,7 +591,7 @@ mod templates {
         let b = host.as_bytes();
         bail_if!(b.is_empty() || b.len() > 255, MasqueTemplateError::InvalidTemplate);
         ret_if!(_fast_canonical_ipv4(b), Ok(host));
-        ret_if!(b[0] == b'[', core::str::from_utf8(parse_ipv6_authority(b)?).map_err(|_| MasqueTemplateError::InvalidTemplate));
+        bail_if!(b[0] == b'[', MasqueTemplateError::InvalidTemplate);
         if b.contains(&b':') {
             bail_if!(b.len() > 45, MasqueTemplateError::InvalidTemplate);
             let mut bracketed = [0u8; 47];

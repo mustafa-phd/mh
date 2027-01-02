@@ -309,14 +309,6 @@ macro_rules! pub_getters {
         #[doc = $doc] $(#[$a])* pub fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
         $crate::pub_getters!($($rest)*);
     };
-    ($(#[$a:meta])* const fn $name:ident $(<$lt:lifetime>)? ($($p:ident: $pt:ty),* $(,)?) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* pub const fn $name $(<$lt>)? ($($p: $pt),*) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* fn $name:ident $(<$lt:lifetime>)? ($($p:ident: $pt:ty),* $(,)?) $(-> $ty:ty)? => $body:expr, $doc:literal; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* pub fn $name $(<$lt>)? ($($p: $pt),*) $(-> $ty)? { $body }
-        $crate::pub_getters!($($rest)*);
-    };
     ($(#[$a:meta])* $name:ident (&mut $self:ident $(, $p:ident: $pt:ty)*) $(-> $ty:ty)? => $body:expr, $doc:literal; $($rest:tt)*) => {
         #[doc = $doc] $(#[$a])* pub fn $name (&mut $self $(, $p: $pt)*) $(-> $ty)? { $body }
         $crate::pub_getters!($($rest)*);
@@ -337,72 +329,12 @@ macro_rules! pub_getters {
         #[doc = $doc] $(#[$a])* pub fn $name <$($g)+> ($($params)*) $(-> $ty)? { $body }
         $crate::pub_getters!($($rest)*);
     };
-    ($(#[$a:meta])* const fn $name:ident ($($params:tt)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* pub const fn $name ($($params)*) -> $ty { $body }
+    ($(#[$a:meta])* const fn $name:ident $(<$lt:lifetime>)? ($($params:tt)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
+        #[doc = $doc] $(#[$a])* pub const fn $name $(<$lt>)? ($($params)*) -> $ty { $body }
         $crate::pub_getters!($($rest)*);
     };
-    ($(#[$a:meta])* fn $name:ident ($($params:tt)*) $(-> $ty:ty)? => $body:expr, $doc:literal; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* pub fn $name ($($params)*) $(-> $ty)? { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => const $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub const fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => const $name:ident ($self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub const fn $name ($self $(, $p: $pt)*) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => $name:ident ($self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name ($self $(, $p: $pt)*) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => $name:ident (&mut $self:ident $(, $p:ident: $pt:ty)*) $(-> $ty:ty)? = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name (&mut $self $(, $p: $pt)*) $(-> $ty)? { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => const fn $name:ident [$($g:tt)+] ($($params:tt)*) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub const fn $name <$($g)+> ($($params)*) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    (#[inline(always)] $(#[$a:meta])* $doc:literal => fn $name:ident [$($g:tt)+] ($($params:tt)*) $(-> $ty:ty)? = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline(always)] pub fn $name <$($g)+> ($($params)*) $(-> $ty)? { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => fn $name:ident [$($g:tt)+] ($($params:tt)*) $(-> $ty:ty)? = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name <$($g)+> ($($params)*) $(-> $ty)? { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    (#[inline(always)] $(#[$a:meta])* $doc:literal => const fn $name:ident ($($params:tt)*) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline(always)] pub const fn $name ($($params)*) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => const fn $name:ident ($($params:tt)*) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub const fn $name ($($params)*) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    (#[inline(always)] $(#[$a:meta])* $doc:literal => fn $name:ident ($($params:tt)*) $(-> $ty:ty)? = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline(always)] pub fn $name ($($params)*) $(-> $ty)? { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => fn $name:ident ($($params:tt)*) $(-> $ty:ty)? = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name ($($params)*) $(-> $ty)? { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => const fn $name:ident $(<$lt:lifetime>)? ($($p:ident: $pt:ty),* $(,)?) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub const fn $name $(<$lt>)? ($($p: $pt),*) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => fn $name:ident $(<$lt:lifetime>)? ($($p:ident: $pt:ty),* $(,)?) $(-> $ty:ty)? = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name $(<$lt>)? ($($p: $pt),*) $(-> $ty)? { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => sink $name:ident (&$self:ident, $out:ident) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name<S: $crate::ByteSink + ?Sized>(&$self, $out: &mut S) -> $ty { $body }
+    ($(#[$a:meta])* fn $name:ident $(<$lt:lifetime>)? ($($params:tt)*) $(-> $ty:ty)? => $body:expr, $doc:literal; $($rest:tt)*) => {
+        #[doc = $doc] $(#[$a])* pub fn $name $(<$lt>)? ($($params)*) $(-> $ty)? { $body }
         $crate::pub_getters!($($rest)*);
     };
 }
@@ -415,6 +347,16 @@ macro_rules! impl_encode_dyn {
         }
         #[inline(never)]
         fn encode_dyn(&$self, $out: &mut dyn crate::ByteSink) -> Result<usize, $err> $body
+    };
+    ($($(#[$m:meta])* $doc:literal => pub fn $name:ident($($arg:ident: $aty:ty),* $(,)?) -> Result<usize, $err:ty> => $dyn_fn:ident($($pass:expr),* $(,)?);)+) => {
+        $(
+            $(#[$m])*
+            #[doc = $doc]
+            #[inline]
+            pub fn $name<S: crate::ByteSink + ?Sized>($($arg: $aty,)* out: &mut S) -> Result<usize, $err> {
+                $dyn_fn($($pass,)* &mut crate::as_dyn_sink(out))
+            }
+        )+
     };
 }
 pub(crate) use impl_encode_dyn;
@@ -539,20 +481,17 @@ pub mod _swar {
             (read_le_u64(s, off) | LOWER) == pack8(lower8, 0), "Returns `true` if the 8 bytes at `s[off..off + 8]` ASCII case-insensitively equal `lower8`.";
         #[inline(always)] fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> =>
             scan_quoted_checked(s, i, is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1), "Scans an RFC 9110 quoted-string body starting at `i`, returning the index of the closing `\"`.";
-        #[inline(always)] "Formats `v` as ASCII decimal into `out`." =>
-            fn write_u64_sink[S: super::ByteSink + ?Sized](v: u64, out: &mut S) -> Result<(), super::SinkOverflow> = super::write_dec_sink(v, false, out);
+        #[inline(always)] fn write_u64_sink[S: super::ByteSink + ?Sized](v: u64, out: &mut S) -> Result<(), super::SinkOverflow> => super::write_dec_sink(v, false, out), "Formats `v` as ASCII decimal into `out`.";
         #[inline(always)] const fn is_ctl_byte(b: u8) -> bool => (b < 0x20 && b != b'\t') || b == 0x7f, "Returns `true` when `b` is a forbidden RFC 9110 control byte (`< 0x20` except `\\t`, or `0x7F`).";
         #[inline(always)] fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool => super::eq_ascii_ci_fast(a, b), "ASCII case-insensitive byte-slice equality using 8-byte SWAR.";
         #[inline(always)] fn eq_ascii_ci_no_delim(a: &[u8], b: &[u8]) -> bool =>
             super::eq_ascii_ci_fast_ex::<true>(a, b), "ASCII case-insensitive byte-slice equality using 8-byte SWAR, additionally rejecting `':'`, `'\\r'`, or `'\\n'` in the matched bytes.";
-        #[inline(always)] "Returns `true` when `b[off..off + 10]` is ASCII case-insensitively `\"connection\"`." =>
-            fn is_connection_10(b: &[u8], off: usize) -> bool = off + 10 <= b.len()
+        #[inline(always)] fn is_connection_10(b: &[u8], off: usize) -> bool => off + 10 <= b.len()
                 && (read_le_u64(b, off) | LOWER) == u64::from_le_bytes(*b"connecti")
-                && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"on");
-        #[inline(always)] "Returns `true` when `b[off..off + 10]` is ASCII case-insensitively `\"keep-alive\"`." =>
-            fn is_keep_alive_10(b: &[u8], off: usize) -> bool = off + 10 <= b.len()
+                && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"on"), "Returns `true` when `b[off..off + 10]` is ASCII case-insensitively `\"connection\"`.";
+        #[inline(always)] fn is_keep_alive_10(b: &[u8], off: usize) -> bool => off + 10 <= b.len()
                 && (read_le_u64(b, off) | 0x2020_2000_2020_2020) == u64::from_le_bytes(*b"keep-ali")
-                && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"ve");
+                && (super::read_le_u16(b, off + 8) | 0x2020) == u16::from_le_bytes(*b"ve"), "Returns `true` when `b[off..off + 10]` is ASCII case-insensitively `\"keep-alive\"`.";
     }
     #[doc = "Returns the decimal digit count of `n` in O(1) time."]
     #[inline(always)]
@@ -1468,8 +1407,6 @@ pub const TE_TOKEN_CHARS: [bool; 256] = {
     }
     t
 };
-#[doc = "Static reference to the RFC 9110 tchar table (64-byte aligned), avoiding duplicated `.rodata` for runtime indexing."]
-pub static TE_TOKEN_CHARS_STATIC: Aligned64<[bool; 256]> = Aligned64(TE_TOKEN_CHARS);
 #[doc = "Shared RFC 9110 tchar lookup table alias for sibling crates."]
 #[doc(hidden)]
 pub use TE_TOKEN_CHARS as TOKEN_MAP;
@@ -1500,7 +1437,7 @@ crate::pub_getters! {
         "Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3.";
     #[inline] fn te_chunked(value: &[u8], allow_list: bool) -> bool => if !allow_list { eq_ascii_ci_fast(trim_ows(value), b"chunked") } else { te_list_line(value) == Some(true) },
         "True when `value` is `chunked`, or (with `allow_list`) a tchar token list ending in a single `chunked`.";
-    "True when `value` contains no control bytes except TAB and no `0x7F`." => fn value_control_free(value: &[u8]) -> bool = is_all_vchar_sp(value) || value_control_free_slow(value);
+    #[inline] fn value_control_free(value: &[u8]) -> bool => is_all_vchar_sp(value) || value_control_free_slow(value), "True when `value` contains no control bytes except TAB and no `0x7F`.";
 }
 pub(crate) const CF_PCHAR_MASK: u16 = 0x0003;
 pub(crate) const CF_AUTH_TCHAR: u16 = 1 << 2;
@@ -1915,7 +1852,7 @@ pub fn parse_content_length(value: &[u8]) -> Option<u64> {
     }
 }
 crate::pub_getters! {
-    #[inline(always)] #[doc(hidden)] "Trims leading and trailing HTTP OWS (`SP` / `HTAB`) from `value`." => fn trim_ows(value: &[u8]) -> &[u8]  = trim_slice(value, 0).0;
+    #[inline(always)] #[doc(hidden)] fn trim_ows(value: &[u8]) -> &[u8] => trim_slice(value, 0).0, "Trims leading and trailing HTTP OWS (`SP` / `HTAB`) from `value`.";
 }
 #[inline(always)]
 pub(crate) fn trim_slice(mut sl: &[u8], mut off: usize) -> (&[u8], usize) {
@@ -2074,30 +2011,26 @@ fn validate_tchar_flags_slow(n: &[u8]) -> Result<(bool, bool), SecureError> {
     }
     Ok((has_us, has_up))
 }
-macro_rules! impl_typed_header {
-    ($ty:ty, $err:ty, $kh:ident, |$v:ident| $dec:expr, |$s:ident, $o:ident| $enc:expr) => {
-        impl<'a> crate::TypedHeader<'a> for $ty {
-            type DecodeError = $err;
-            type EncodeError = crate::SinkOverflow;
-            const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::$kh);
-            #[inline]
-            fn decode($v: &'a [u8]) -> core::result::Result<Self, Self::DecodeError> {
-                $dec
+macro_rules! impl_typed_headers {
+    ($($ty:ty => ($name:expr, $de:ty, $ee:ty, $dec:expr, $enc:expr);)+) => {
+        $(
+            impl<'a> $crate::TypedHeader<'a> for $ty {
+                type DecodeError = $de;
+                type EncodeError = $ee;
+                const NAME: $crate::TypedHeaderName = $name;
+                #[inline]
+                fn decode(value: &'a [u8]) -> core::result::Result<Self, Self::DecodeError> {
+                    ($dec)(value)
+                }
+                #[inline]
+                fn encode<S: $crate::ByteSink + ?Sized>(&self, out: &mut S) -> core::result::Result<usize, Self::EncodeError> {
+                    ($enc)(self, out)
+                }
             }
-            #[inline]
-            fn encode<S: crate::ByteSink + ?Sized>(&$s, $o: &mut S) -> core::result::Result<usize, Self::EncodeError> {
-                $enc
-            }
-        }
-    };
-    ($ty:ty, $err:ty, $kh:ident, copy) => {
-        crate::impl_typed_header!($ty, $err, $kh, |v| Self::parse(v), |self, out| Self::encode(*self, out));
-    };
-    ($ty:ty, $err:ty, $kh:ident) => {
-        crate::impl_typed_header!($ty, $err, $kh, |v| Self::parse(v), |self, out| Self::encode(self, out));
+        )+
     };
 }
-pub(crate) use impl_typed_header;
+pub(crate) use impl_typed_headers;
 /// Internal shared token-list parsing, validation, and formatting helpers.
 #[doc(hidden)]
 pub mod _token_list {
@@ -2187,9 +2120,8 @@ pub mod _token_list {
         true
     }
     crate::pub_getters! {
-        "Formats a validated raw token list into `dst`." => fn format_raw_token_list(raw: &[u8], dst: &mut [u8]) -> Option<usize> = encode_raw_token_list(raw, &mut SliceSink::new(dst)).ok();
-        "Encodes a slice of items as a comma-separated token list into `out`." =>
-            fn encode_mapped_tokens[T, S: ByteSink + ?Sized](items: &[T], as_bytes: fn(&T) -> &[u8], out: &mut S) -> result::Result<usize, SinkOverflow> = encode_comma_list(items.iter().map(as_bytes), out);
+        #[inline] fn format_raw_token_list(raw: &[u8], dst: &mut [u8]) -> Option<usize> => encode_raw_token_list(raw, &mut SliceSink::new(dst)).ok(), "Formats a validated raw token list into `dst`.";
+        #[inline] fn encode_mapped_tokens[T, S: ByteSink + ?Sized](items: &[T], as_bytes: fn(&T) -> &[u8], out: &mut S) -> result::Result<usize, SinkOverflow> => encode_comma_list(items.iter().map(as_bytes), out), "Encodes a slice of items as a comma-separated token list into `out`.";
     }
     #[inline]
     fn encode_comma_list<'a, I: Iterator<Item = &'a [u8]>, S: ByteSink + ?Sized>(items: I, out: &mut S) -> result::Result<usize, SinkOverflow> {
@@ -2273,7 +2205,9 @@ macro_rules! impl_token_list_header {
                 crate::format_raw_token_list(self.raw, dst)
             }
         }
-        crate::impl_typed_header!($ty<'a>, $err, $kh);
+        crate::impl_typed_headers! {
+            $ty<'a> => (crate::TypedHeaderName::Known(crate::KnownHeader::$kh), $err, crate::SinkOverflow, Self::parse, Self::encode);
+        }
         impl core::fmt::Display for $ty<'_> {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 crate::display_raw_token_list(self.raw, f)

@@ -28,11 +28,11 @@ crate::doc_struct! {
 }
 impl StrictTransportSecurity {
     crate::pub_getters! {
-    "Creates a new `StrictTransportSecurity` value with `max_age` seconds and both flags disabled." => const fn new(max_age: u64) -> Self = Self { max_age, include_sub_domains: false, preload: false };
-    "Parses an RFC 6797 `Strict-Transport-Security` header value." => fn parse(input: &[u8]) -> Result<Self, HstsError> = parse_hsts(input);
+    #[inline] const fn new(max_age: u64) -> Self => Self { max_age, include_sub_domains: false, preload: false }, "Creates a new `StrictTransportSecurity` value with `max_age` seconds and both flags disabled.";
+    #[inline] fn parse(input: &[u8]) -> Result<Self, HstsError> => parse_hsts(input), "Parses an RFC 6797 `Strict-Transport-Security` header value.";
     }
     crate::pub_getters! {
-        "Formats this HSTS header value into `dst` without allocation, returning `None` if `dst` is too small." => format_into(&self, dst: &mut [u8]) -> Option<usize>  = self.write_into_slice(dst);
+        #[inline] format_into(&self, dst: &mut [u8]) -> Option<usize> => self.write_into_slice(dst), "Formats this HSTS header value into `dst` without allocation, returning `None` if `dst` is too small.";
     }
     crate::const_setters! {
         #[doc = "Consuming builder setter for `includeSubDomains`."] with_include_sub_domains(value: bool) => include_sub_domains = value,
@@ -58,8 +58,7 @@ impl StrictTransportSecurity {
         Some(pos)
     }
     crate::pub_getters! {
-        "Encodes this HSTS header value into `out` atomically (truncating `out` on overflow)." =>
-            sink encode(&self, out) -> Result<usize, SinkOverflow>  = crate::sink::write_exact_buf::<64>(&mut crate::sink::DynSinkRef(out), self.encoded_len(), |dst| self.write_into_slice(dst));
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, SinkOverflow> => crate::sink::write_exact_buf::<64>(&mut crate::sink::DynSinkRef(out), self.encoded_len(), |dst| self.write_into_slice(dst)), "Encodes this HSTS header value into `out` atomically (truncating `out` on overflow).";
     }
 }
 impl fmt::Display for StrictTransportSecurity {

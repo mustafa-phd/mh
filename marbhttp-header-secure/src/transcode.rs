@@ -43,15 +43,11 @@ crate::doc_enum! {
     }
 }
 crate::pub_getters! {
-    "Returns `true` if `cache_control` contains the RFC 9111 `no-transform` directive (ASCII case-insensitive), properly skipping quoted-string parameter values." =>
-        fn has_no_transform(cache_control: &[u8]) -> bool = crate::cond::parse_cache_control(cache_control).is_ok_and(|cc| cc.no_transform());
-    "Returns `true` if `etag` (trimmed of OWS) has the case-sensitive RFC 9110 §8.8.3 weak prefix `W/`." => fn is_weak_etag(etag: &[u8]) -> bool = trim_ows(etag).starts_with(b"W/");
-    "Transactionally weakens a strong RFC 9110 §8.8.3 `ETag` (`\"abc\"` -> `W/\"abc\"`), preserving already-weak tags (`W/\"abc\"`) unchanged." =>
-        fn weaken_etag[S: ByteSink + ?Sized](etag: &[u8], out: &mut S) -> Result<usize, TranscodeError> = weaken_etag_dyn(etag, &mut crate::sink::DynSinkRef(out));
-    "Returns `true` if neither `req_cache_control` nor `resp_cache_control` contains `no-transform` (RFC 9111 §5.2.1.6 and §5.2.2.6)." =>
-        fn allows_transcode(req_cache_control: Option<&[u8]>, resp_cache_control: Option<&[u8]>) -> bool = !req_cache_control.is_some_and(has_no_transform) && !resp_cache_control.is_some_and(has_no_transform);
-    "Validates an RFC 9110 §8.8.3 `entity-tag` (`[ \"W/\" ] DQUOTE *etagc DQUOTE`). `etagc = %x21 / %x23-7E / obs-text` (excludes CTLs, SP, DQUOTE, and DEL)." =>
-        fn is_valid_etag(etag: &[u8]) -> bool = crate::cond::parse_etag(etag).is_ok();
+    #[inline] fn has_no_transform(cache_control: &[u8]) -> bool => crate::cond::parse_cache_control(cache_control).is_ok_and(|cc| cc.no_transform()), "Returns `true` if `cache_control` contains the RFC 9111 `no-transform` directive (ASCII case-insensitive), properly skipping quoted-string parameter values.";
+    #[inline] fn is_weak_etag(etag: &[u8]) -> bool => trim_ows(etag).starts_with(b"W/"), "Returns `true` if `etag` (trimmed of OWS) has the case-sensitive RFC 9110 §8.8.3 weak prefix `W/`.";
+    #[inline] fn weaken_etag[S: ByteSink + ?Sized](etag: &[u8], out: &mut S) -> Result<usize, TranscodeError> => weaken_etag_dyn(etag, &mut crate::sink::DynSinkRef(out)), "Transactionally weakens a strong RFC 9110 §8.8.3 `ETag` (`\"abc\"` -> `W/\"abc\"`), preserving already-weak tags (`W/\"abc\"`) unchanged.";
+    #[inline] fn allows_transcode(req_cache_control: Option<&[u8]>, resp_cache_control: Option<&[u8]>) -> bool => !req_cache_control.is_some_and(has_no_transform) && !resp_cache_control.is_some_and(has_no_transform), "Returns `true` if neither `req_cache_control` nor `resp_cache_control` contains `no-transform` (RFC 9111 §5.2.1.6 and §5.2.2.6).";
+    #[inline] fn is_valid_etag(etag: &[u8]) -> bool => crate::cond::parse_etag(etag).is_ok(), "Validates an RFC 9110 §8.8.3 `entity-tag` (`[ \"W/\" ] DQUOTE *etagc DQUOTE`). `etagc = %x21 / %x23-7E / obs-text` (excludes CTLs, SP, DQUOTE, and DEL).";
 }
 #[doc = "Weakens a strong `ETag` into a newly allocated `Vec<u8>`."]
 #[cfg(feature = "alloc")]
@@ -97,8 +93,7 @@ pub fn is_integrity_digest_header(name: &[u8]) -> bool {
     }
 }
 crate::pub_getters! {
-    #[cfg(feature = "alloc")] "Returns `true` if `headers` contains any HTTP integrity digest header (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, or `Unencoded-Digest`)." =>
-        fn has_integrity_digest_header(headers: &crate::HeaderMap) -> bool  = INTEGRITY_DIGEST_HEADERS.iter().any(|&h| headers.get(h).is_some());
+    #[inline] #[cfg(feature = "alloc")] fn has_integrity_digest_header(headers: &crate::HeaderMap) -> bool => INTEGRITY_DIGEST_HEADERS.iter().any(|&h| headers.get(h).is_some()), "Returns `true` if `headers` contains any HTTP integrity digest header (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, or `Unencoded-Digest`).";
 }
 #[cfg(feature = "alloc")]
 const REPRESENTATION_DIGEST_HEADERS: [&[u8]; 4] = [b"content-md5", b"content-digest", b"repr-digest", b"digest"];
@@ -470,8 +465,7 @@ impl AcceptEncoding {
     #[inline(always)] const explicit_quality(self, enc: TranscodeEncoding) -> Option<u16> => self.explicit[enc.index()], "Returns the explicit q-value (`0..=1000`) declared for `enc`, if any.";
     #[inline(always)] const wildcard_quality(self) -> Option<u16> => self.wildcard, "Returns the wildcard (`*`) q-value (`0..=1000`), if present.";
     #[inline(always)] const accepts(self, enc: TranscodeEncoding) -> bool => self.quality(enc) > 0, "Returns `true` if `enc` is acceptable (`quality(enc) > 0`).";
-    "Selects the highest-quality acceptable encoding from `preference`, optionally permitting RFC 9842 dictionary-compressed codings (`dcb`/`dcz`) when `allow_dict` is `true`." =>
-                fn select(self, preference: &[TranscodeEncoding], allow_dict: bool) -> Option<TranscodeEncoding> = self.select_filtered(preference, |enc| allow_dict || !enc.is_dictionary_compressed());
+    #[inline] fn select(self, preference: &[TranscodeEncoding], allow_dict: bool) -> Option<TranscodeEncoding> => self.select_filtered(preference, |enc| allow_dict || !enc.is_dictionary_compressed()), "Selects the highest-quality acceptable encoding from `preference`, optionally permitting RFC 9842 dictionary-compressed codings (`dcb`/`dcz`) when `allow_dict` is `true`.";
     }
     #[doc = "Returns an [`AcceptEncoding`] accepting only `identity` (`q=1.0`)."]
     #[inline(always)]

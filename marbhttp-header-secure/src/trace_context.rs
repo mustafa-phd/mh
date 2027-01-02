@@ -169,7 +169,7 @@ impl<'a> Tracestate<'a> {
     #[inline(always)] const is_empty(&self) -> bool => self.len == 0, "Returns `true` when this `tracestate` has no list members.";
     #[inline(always)] as_slice(&self) -> &[(&'a [u8], &'a [u8])] => &self.entries[..self.len as usize], "Returns the validated `(key, value)` members as a slice.";
     #[inline(always)] iter(&self) -> core::slice::Iter<'_, (&'a [u8], &'a [u8])> => self.as_slice().iter(), "Returns an iterator over `(key, value)` members in list order.";
-    "Looks up the value for vendor `key`." => get(&self, key: &[u8]) -> Option<&'a [u8]> = self.as_slice().iter().find(|&&(k, _)| k == key).map(|&(_, v)| v);
+    #[inline] get(&self, key: &[u8]) -> Option<&'a [u8]> => self.as_slice().iter().find(|&&(k, _)| k == key).map(|&(_, v)| v), "Looks up the value for vendor `key`.";
     }
     #[doc = "Parses and validates a W3C `tracestate` header value in a single pass."]
     #[inline]

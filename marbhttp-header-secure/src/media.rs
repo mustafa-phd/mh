@@ -68,24 +68,9 @@ pub struct AcceptEncoding {
     rejected: u8,
     weights: [u16; 6],
 }
-macro_rules! ae_flag_fns {
-    ($($c:ident = $bit:expr, $cdoc:literal; $fn:ident, $fdoc:literal);* $(;)?) => {
-        impl AcceptEncoding {
-            $(
-                #[doc = $cdoc]
-                pub const $c: u8 = $bit;
-                #[doc = $fdoc]
-                #[inline(always)]
-                pub const fn $fn(self) -> bool {
-                    (self.accepted & Self::$c) != 0 && (self.rejected & Self::$c) == 0
-                }
-            )*
-        }
-    };
-}
 impl AcceptEncoding {
     crate::pub_getters! {
-        "Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value." => fn parse(input: &[u8]) -> Result<Self, MediaError> = parse_accept_encoding(input);
+        #[inline] fn parse(input: &[u8]) -> Result<Self, MediaError> => parse_accept_encoding(input), "Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value.";
         #[inline(always)] const bits(self) -> u8 => self.accepted, "Returns the raw bitmask of explicitly accepted (`q > 0`) codings.";
         #[inline(always)] const rejected_bits(self) -> u8 => self.rejected, "Returns the raw bitmask of explicitly rejected (`q = 0`) codings.";
         #[inline(always)] const is_rejected(self, mask: u8) -> bool => (self.rejected & mask) != 0, "Returns `true` if any coding bit in `mask` was explicitly rejected with `q=0`.";
@@ -132,13 +117,28 @@ impl AcceptEncoding {
         }
     }
 }
-ae_flag_fns!(
-        GZIP = 1 << 0, "Bitmask flag for `gzip` (and RFC 9110 §8.4.1.3 alias `x-gzip`)."; gzip, "Returns `true` if `gzip` (or `x-gzip`) was explicitly accepted (`q > 0`) and not rejected.";
-        BR = 1 << 1, "Bitmask flag for `br` (Brotli)."; br, "Returns `true` if `br` was explicitly accepted (`q > 0`) and not rejected.";
-        ZSTD = 1 << 2, "Bitmask flag for `zstd` (Zstandard)."; zstd, "Returns `true` if `zstd` was explicitly accepted (`q > 0`) and not rejected.";
-        DEFLATE = 1 << 3, "Bitmask flag for `deflate`."; deflate, "Returns `true` if `deflate` was explicitly accepted (`q > 0`) and not rejected.";
-        IDENTITY = 1 << 4, "Bitmask flag for `identity`."; identity, "Returns `true` if `identity` was explicitly listed with `q > 0` and not rejected.";
-        WILDCARD = 1 << 5, "Bitmask flag for `*` (wildcard)."; wildcard, "Returns `true` if `*` was listed with `q > 0` and not rejected."; );
+impl AcceptEncoding {
+    crate::pub_consts! {
+        "Bitmask flag for `gzip` (and RFC 9110 §8.4.1.3 alias `x-gzip`)." => GZIP: u8 = 1 << 0;
+        "Bitmask flag for `br` (Brotli)." => BR: u8 = 1 << 1;
+        "Bitmask flag for `zstd` (Zstandard)." => ZSTD: u8 = 1 << 2;
+        "Bitmask flag for `deflate`." => DEFLATE: u8 = 1 << 3;
+        "Bitmask flag for `identity`." => IDENTITY: u8 = 1 << 4;
+        "Bitmask flag for `*` (wildcard)." => WILDCARD: u8 = 1 << 5;
+    }
+    #[inline(always)]
+    const fn has_flag(self, bit: u8) -> bool {
+        (self.accepted & bit) != 0 && (self.rejected & bit) == 0
+    }
+    crate::pub_getters! {
+        #[inline(always)] const gzip(self) -> bool => self.has_flag(Self::GZIP), "Returns `true` if `gzip` (or `x-gzip`) was explicitly accepted (`q > 0`) and not rejected.";
+        #[inline(always)] const br(self) -> bool => self.has_flag(Self::BR), "Returns `true` if `br` was explicitly accepted (`q > 0`) and not rejected.";
+        #[inline(always)] const zstd(self) -> bool => self.has_flag(Self::ZSTD), "Returns `true` if `zstd` was explicitly accepted (`q > 0`) and not rejected.";
+        #[inline(always)] const deflate(self) -> bool => self.has_flag(Self::DEFLATE), "Returns `true` if `deflate` was explicitly accepted (`q > 0`) and not rejected.";
+        #[inline(always)] const identity(self) -> bool => self.has_flag(Self::IDENTITY), "Returns `true` if `identity` was explicitly listed with `q > 0` and not rejected.";
+        #[inline(always)] const wildcard(self) -> bool => self.has_flag(Self::WILDCARD), "Returns `true` if `*` was listed with `q > 0` and not rejected.";
+    }
+}
 #[repr(C, align(64))]
 struct CodingTable {
     bytes: [u8; 26],
@@ -308,7 +308,9 @@ impl AcceptEncoding {
         }
     }
 }
-crate::impl_typed_header!(AcceptEncoding, MediaError, AcceptEncoding, |v| Self::parse(v), |self, out| self.encode(out));
+crate::impl_typed_headers! {
+    AcceptEncoding => (crate::TypedHeaderName::Known(crate::KnownHeader::AcceptEncoding), MediaError, crate::SinkOverflow, Self::parse, Self::encode);
+}
 impl<'a> crate::CombinableTypedHeader<'a> for AcceptEncoding {
     #[inline]
     fn combine_value(&mut self, value: &'a [u8]) -> Result<(), Self::DecodeError> {
@@ -448,13 +450,11 @@ pub fn format_media_type_into(ty: &[u8], subtype: &[u8], params: &[(&[u8], &[u8]
     encode_media_type(ty, subtype, params, &mut crate::SliceSink::new(dst))
 }
 crate::pub_getters! {
-"Parses and validates an RFC 9110 §8.3.1 `Content-Type` media-type header value." => fn parse_media_type(input: &[u8]) -> Result<MediaType<'_>, MediaError> = parse_media_inner::<true>(input);
+#[inline] fn parse_media_type(input: &[u8]) -> Result<MediaType<'_>, MediaError> => parse_media_inner::<true>(input), "Parses and validates an RFC 9110 §8.3.1 `Content-Type` media-type header value.";
 }
 crate::pub_getters! {
-    "Encodes a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `out` without allocation." =>
-        fn encode_content_encoding[S: crate::ByteSink + ?Sized](codings: &[ContentCoding], out: &mut S) -> Result<usize, crate::SinkOverflow>  = crate::encode_mapped_tokens(codings, coding_bytes, out);
-    "Formats a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `dst` without allocation." =>
-        fn format_content_encoding_into(codings: &[ContentCoding], dst: &mut [u8]) -> Option<usize>  = encode_content_encoding(codings, &mut crate::SliceSink::new(dst)).ok();
+    #[inline] fn encode_content_encoding[S: crate::ByteSink + ?Sized](codings: &[ContentCoding], out: &mut S) -> Result<usize, crate::SinkOverflow> => crate::encode_mapped_tokens(codings, coding_bytes, out), "Encodes a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `out` without allocation.";
+    #[inline] fn format_content_encoding_into(codings: &[ContentCoding], dst: &mut [u8]) -> Option<usize> => encode_content_encoding(codings, &mut crate::SliceSink::new(dst)).ok(), "Formats a slice of [`ContentCoding`] values as a comma-separated RFC 9110 `Content-Encoding` header into `dst` without allocation.";
 }
 #[doc = "Parses an RFC 9110 §12.5.3 `Accept-Encoding` header value into a compact weighted [`AcceptEncoding`]."]
 pub fn parse_accept_encoding(input: &[u8]) -> Result<AcceptEncoding, MediaError> {
@@ -528,15 +528,12 @@ impl<'a> MediaType<'a> {
             "Constructs a parameter-free [`MediaType`] from `ty` and `subtype` token slices.";
         #[inline(always)] const fn params(&self) -> MediaParamsIter<'a> => MediaParamsIter { rest: self.params },
             "Returns a zero-copy iterator over all `(name, value)` parameters in this media-type (surrounding `\"` stripped; raw `quoted-pair` escapes preserved).";
-        "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small." =>
-            format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
-        "Parses an RFC 9110 §8.3.1 `Content-Type` header value." => fn parse(input: &'a [u8]) -> Result<Self, MediaError> = parse_media_type(input);
+        #[inline] format_into(&self, dst: &mut [u8]) -> Option<usize> => self.encode(&mut crate::SliceSink::new(dst)).ok(), "Formats this `MediaType` (including parameters) into `dst` without allocation, returning `None` if `dst` is too small.";
+        #[inline] fn parse(input: &'a [u8]) -> Result<Self, MediaError> => parse_media_type(input), "Parses an RFC 9110 §8.3.1 `Content-Type` header value.";
         #[inline(always)] charset(&self) -> Option<&'a [u8]> => self.cached_param(self.charset_sp), "Returns the raw `charset` parameter value, if present.";
         #[inline(always)] boundary(&self) -> Option<&'a [u8]> => self.cached_param(self.boundary_sp), "Returns the raw `boundary` parameter value, if present.";
-        "Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive)." =>
-            is_type(&self, ty: &[u8], subtype: &[u8]) -> bool = eq_ci(self.ty, ty) && eq_ci(self.subtype, subtype);
-        "Looks up the first parameter matching `name` (ASCII case-insensitive), returning the raw slice with surrounding `\"` stripped (use [`Self::param_unescaped`] to unescape RFC 9110 `\\\"` / `\\\\` pairs)." =>
-            param(&self, name: &[u8]) -> Option<&'a [u8]> = self.params().find(|&(k, _)| eq_ci(k, name)).map(|(_, v)| v);
+        #[inline] is_type(&self, ty: &[u8], subtype: &[u8]) -> bool => eq_ci(self.ty, ty) && eq_ci(self.subtype, subtype), "Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive).";
+        #[inline] param(&self, name: &[u8]) -> Option<&'a [u8]> => self.params().find(|&(k, _)| eq_ci(k, name)).map(|(_, v)| v), "Looks up the first parameter matching `name` (ASCII case-insensitive), returning the raw slice with surrounding `\"` stripped (use [`Self::param_unescaped`] to unescape RFC 9110 `\\\"` / `\\\\` pairs).";
     }
     #[doc = "Looks up the first parameter matching `name` (ASCII case-insensitive) and unescapes RFC 9110 §5.6.4 `quoted-pair` (`\\\"`, `\\\\`) escapes into `out` (zero-copy if no backslash is present)."]
     #[inline]
@@ -603,7 +600,9 @@ impl<'a> MediaType<'a> {
         }
     }
 }
-crate::impl_typed_header!(MediaType<'a>, MediaError, ContentType);
+crate::impl_typed_headers! {
+    MediaType<'a> => (crate::TypedHeaderName::Known(crate::KnownHeader::ContentType), MediaError, crate::SinkOverflow, Self::parse, Self::encode);
+}
 impl fmt::Display for MediaType<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let canonical = self.params.is_empty() || crate::is_canonical_delimited::<b';', true>(self.params);
@@ -1153,9 +1152,9 @@ macro_rules! impl_offered_common {
     ($ty:ident, $len_doc:literal, $empty_doc:literal) => {
         impl $ty<'_> {
             crate::pub_getters! {
-                #[doc(hidden)] "Internal bucket hash seed for testing randomized seeding." => const fn _bucket_seed(&self) -> u64 = self.buckets.seed;
-                $len_doc => const fn len(&self) -> usize = self.len as usize;
-                $empty_doc => const fn is_empty(&self) -> bool = self.len == 0;
+                #[inline] #[doc(hidden)] const fn _bucket_seed(&self) -> u64 => self.buckets.seed, "Internal bucket hash seed for testing randomized seeding.";
+                #[inline] const fn len(&self) -> usize => self.len as usize, $len_doc;
+                #[inline] const fn is_empty(&self) -> bool => self.len == 0, $empty_doc;
             }
         }
     };
@@ -1580,7 +1579,7 @@ macro_rules! def_negotiated_header {
         impl Eq for $ty<'_> {}
         impl<'a> $ty<'a> {
             crate::pub_getters! {
-                $pdoc => fn parse(input: &'a [u8]) -> Result<Self, MediaError> = $parse_fn(input);
+                #[inline] fn parse(input: &'a [u8]) -> Result<Self, MediaError> => $parse_fn(input), $pdoc;
                 #[inline(always)] const iter(&self) -> $iter<'_> => $iter { hdr: self, idx: 0, tail_off: self.tail_off as usize }, $itdoc;
             }
             #[doc = $qdoc]
@@ -1621,10 +1620,12 @@ macro_rules! def_negotiated_header {
                 self.negotiate_offered_inner(offered)
             }
         }
-        crate::impl_typed_header!($ty<'a>, MediaError, $kh, |v| Self::parse(v), |self, out| {
-            out.try_extend_from_slice(self.raw)?;
-            Ok(self.raw.len())
-        });
+        crate::impl_typed_headers! {
+            $ty<'a> => (crate::TypedHeaderName::Known(crate::KnownHeader::$kh), MediaError, crate::SinkOverflow, Self::parse, |s: &Self, out: &mut S| {
+                out.try_extend_from_slice(s.raw)?;
+                Ok(s.raw.len())
+            });
+        }
         #[doc = $pfdoc]
         pub fn $parse_fn(input: &[u8]) -> Result<$ty<'_>, MediaError> {
             let (len, mut i, base, mut spans, mut cached_len, mut tail_off) = (input.len(), 0usize, input.as_ptr().addr(), [$span::EMPTY; $inline_cap], 0u8, input.len());
@@ -1761,8 +1762,8 @@ crate::impl_token_list_header!(
 );
 impl<'a> ContentEncoding<'a> {
     crate::pub_getters! {
-        "Returns `true` if `coding` is listed (ASCII case-insensitive)." => contains(&self, coding: &[u8]) -> bool = self.iter().any(|c| eq_ci(c, coding));
-        "Returns `true` if `coding` is listed (treating `x-gzip` as an alias for `gzip`)." => contains_coding(&self, coding: ContentCoding) -> bool = self.iter().any(|c| classify_coding(c) == coding as u8);
+        #[inline] contains(&self, coding: &[u8]) -> bool => self.iter().any(|c| eq_ci(c, coding)), "Returns `true` if `coding` is listed (ASCII case-insensitive).";
+        #[inline] contains_coding(&self, coding: ContentCoding) -> bool => self.iter().any(|c| classify_coding(c) == coding as u8), "Returns `true` if `coding` is listed (treating `x-gzip` as an alias for `gzip`).";
     }
 }
 #[doc = "Parses an RFC 9110 §8.4 `Content-Encoding` header value (non-empty comma-separated `token` list)."]

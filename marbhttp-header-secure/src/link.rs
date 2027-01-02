@@ -205,13 +205,13 @@ fn write_param<S: ByteSink>(name: &[u8], value: &[u8], out: &mut S) -> Result<()
 }
 impl<'a> LinkValue<'a> {
     crate::pub_getters! {
-    "Creates a parameter-free [`LinkValue`] targeting `target`." => const fn new(target: &'a [u8]) -> Self = Self { target, params: b"" };
+    #[inline] const fn new(target: &'a [u8]) -> Self => Self { target, params: b"" }, "Creates a parameter-free [`LinkValue`] targeting `target`.";
     #[inline(always)] const params(&self) -> LinkParamsIter<'a> => LinkParamsIter { rest: self.params }, "Returns a zero-copy iterator over all [`LinkParam`] entries of this link-value.";
-    "Looks up the first parameter matching `name` (ASCII case-insensitive)." => param(&self, name: &[u8]) -> Option<LinkParam<'a>> = self.params().find(|p| eq_ascii_ci_fast(p.name, name));
-    "Returns the first `rel` parameter value, if present." => rel(&self) -> Option<&'a [u8]> = self.param(b"rel").map(|p| p.value);
-    "Returns the first `title` parameter value, if present." => title(&self) -> Option<&'a [u8]> = self.param(b"title").map(|p| p.value);
-    "Returns the first `type` parameter value, if present." => media_type(&self) -> Option<&'a [u8]> = self.param(b"type").map(|p| p.value);
-    "Returns the first `hreflang` parameter value, if present." => hreflang(&self) -> Option<&'a [u8]> = self.param(b"hreflang").map(|p| p.value);
+    #[inline] param(&self, name: &[u8]) -> Option<LinkParam<'a>> => self.params().find(|p| eq_ascii_ci_fast(p.name, name)), "Looks up the first parameter matching `name` (ASCII case-insensitive).";
+    #[inline] rel(&self) -> Option<&'a [u8]> => self.param(b"rel").map(|p| p.value), "Returns the first `rel` parameter value, if present.";
+    #[inline] title(&self) -> Option<&'a [u8]> => self.param(b"title").map(|p| p.value), "Returns the first `title` parameter value, if present.";
+    #[inline] media_type(&self) -> Option<&'a [u8]> => self.param(b"type").map(|p| p.value), "Returns the first `type` parameter value, if present.";
+    #[inline] hreflang(&self) -> Option<&'a [u8]> => self.param(b"hreflang").map(|p| p.value), "Returns the first `hreflang` parameter value, if present.";
     }
     #[doc = "Parses a single RFC 8288 `link-value` (trimmed of surrounding OWS)."]
     #[inline]
@@ -260,16 +260,15 @@ impl<'a> LinkValue<'a> {
 }
 impl<'a> Link<'a> {
     crate::pub_getters! {
-    "Parses and validates an RFC 8288 `Link` header value containing one or more comma-separated link-values." => fn parse(input: &'a [u8]) -> Result<Self, LinkError> = parse_link(input);
+    #[inline] fn parse(input: &'a [u8]) -> Result<Self, LinkError> => parse_link(input), "Parses and validates an RFC 8288 `Link` header value containing one or more comma-separated link-values.";
     #[inline(always)] const iter(&self) -> LinkIter<'a> => LinkIter { rest: self.raw }, "Returns a zero-copy iterator over all validated [`LinkValue`] entries.";
     #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the underlying validated raw `Link` header slice.";
     }
     crate::pub_getters! {
-        "Transactionally encodes this [`Link`] header value into `out`." => sink encode(&self, out) -> Result<usize, LinkError>  = crate::sink::write_atomic_slice(out, self.raw);
+        #[inline] fn encode[S: crate::ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, LinkError> => crate::sink::write_atomic_slice(out, self.raw), "Transactionally encodes this [`Link`] header value into `out`.";
     }
     crate::pub_getters! {
-    "Returns the first [`LinkValue`] whose `rel` parameter includes `relation` (ASCII case-insensitive)." =>
-                fn find_rel(&self, relation: &[u8]) -> Option<LinkValue<'a>> = self.iter().find(|lv| lv.has_rel(relation));
+    #[inline] fn find_rel(&self, relation: &[u8]) -> Option<LinkValue<'a>> => self.iter().find(|lv| lv.has_rel(relation)), "Returns the first [`LinkValue`] whose `rel` parameter includes `relation` (ASCII case-insensitive).";
     }
 }
 /// Validates an RFC 8288 `Link` header value and invokes `visit` for each [`LinkValue`] in a single pass, returning the number of link-values visited.
