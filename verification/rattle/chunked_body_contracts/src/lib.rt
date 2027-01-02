@@ -1458,8 +1458,8 @@ pub fn chunked_hex_size_strict_parse_loop(
 /// read boundaries (`marbhttp-body/src/lib.rs`).
 #[total]
 pub fn chunked_incremental_feed_resume_fsm_loop(buf: &[u8], max_body: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 65536 ∧ max_body ≤ 65536 }
-    ensures { match result { Some((state, body_bytes)) ⇒ state ≤ 4 ∧ body_bytes ≤ max_body, None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (max_body ≤ 65536) }
+    ensures { (state : ℕ) → (body_bytes : ℕ) → result ≡ Some (state, body_bytes) → (state ≤ 4) × (body_bytes ≤ max_body) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1532,8 +1532,8 @@ pub fn chunked_incremental_feed_resume_fsm_loop(buf: &[u8], max_body: usize) -> 
 /// `marbhttp-body/src/lib.rs`).
 #[total]
 pub fn chunked_trailer_allowlist_filter_loop(buf: &[u8], max_trailers: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 16384 ∧ max_trailers ≤ 64 }
-    ensures { match result { Some((accepted, consumed)) ⇒ accepted ≤ max_trailers ∧ consumed ≤ buf.len(), None ⇒ true } }
+    requires { (length buf.now ≤ 16384) × (max_trailers ≤ 64) }
+    ensures { (accepted : ℕ) → (consumed : ℕ) → result ≡ Some (accepted, consumed) → (accepted ≤ max_trailers) × (consumed ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1574,8 +1574,8 @@ pub fn chunked_trailer_allowlist_filter_loop(buf: &[u8], max_trailers: usize) ->
 /// (`marbhttp-body/src/lib.rs`).
 #[total]
 pub fn chunked_multi_extension_quoted_unescape_loop(buf: &[u8], max_exts: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 4096 ∧ max_exts ≤ 32 }
-    ensures { match result { Some((exts, unescaped_len)) ⇒ exts ≤ max_exts ∧ unescaped_len ≤ buf.len(), None ⇒ true } }
+    requires { (length buf.now ≤ 4096) × (max_exts ≤ 32) }
+    ensures { (exts : ℕ) → (unescaped_len : ℕ) → result ≡ Some (exts, unescaped_len) → (exts ≤ max_exts) × (unescaped_len ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -3521,7 +3521,7 @@ pub fn chunked_timeout_guard_min_throughput_and_io_cap_fsm_loop(ops: &[u8], vals
 /// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`, `marbhttp-body/src/lib.rs::BodyConfig`).
 #[total]
 pub fn chunked_decompress_bomb_ratio_and_trailer_pipeline_fsm_loop(ops: &[u8], comp_lens: &[usize], raw_lens: &[usize], max_ratio: usize, max_raw: usize, max_trailers: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length comp_lens.now && length ops.now ≡ length raw_lens.now && 1 ≤ max_ratio && 64 ≤ max_raw && 1 ≤ max_trailers }
+    requires { (length ops.now ≡ length comp_lens.now) × (length ops.now ≡ length raw_lens.now) × (1 ≤ max_ratio) × (64 ≤ max_raw) × (1 ≤ max_trailers) }
     ensures { (rb : ℕ) → (tr : ℕ) → (ch : ℕ) → result ≡ Some (rb, tr, ch) → specs.chunked_stream_body_within_cap_spec rb max_raw ≡ true }
     ensures { (rb : ℕ) → (tr : ℕ) → (ch : ℕ) → result ≡ Some (rb, tr, ch) → specs.chunked_trailer_count_within_cap_spec tr max_trailers ≡ true }
 {
@@ -3590,7 +3590,7 @@ pub fn chunked_decompress_bomb_ratio_and_trailer_pipeline_fsm_loop(ops: &[u8], c
 /// (`marbhttp-body/src/body.rs::Collect`, `marbhttp-body/src/io.rs::RETAINED_CAP`).
 #[total]
 pub fn chunked_pull_buf_compact_and_refill_scheduler_fsm_loop(ops: &[u8], amounts: &[usize], max_buf: usize, max_total: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length amounts.now && 64 ≤ max_buf && 64 ≤ max_total }
+    requires { (length ops.now ≡ length amounts.now) × (64 ≤ max_buf) × (64 ≤ max_total) }
     ensures { (pk : ℕ) → (tot : ℕ) → (cmp : ℕ) → result ≡ Some (pk, tot, cmp) → specs.chunked_stream_body_within_cap_spec pk max_buf ≡ true }
     ensures { (pk : ℕ) → (tot : ℕ) → (cmp : ℕ) → result ≡ Some (pk, tot, cmp) → specs.chunked_wire_encoder_bytes_bounded_spec tot max_total ≡ true }
 {
@@ -3663,7 +3663,7 @@ pub fn chunked_pull_buf_compact_and_refill_scheduler_fsm_loop(ops: &[u8], amount
 /// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`, `marbhttp-body/src/body.rs::BodyFrame`).
 #[total]
 pub fn chunked_to_h2_h3_data_frame_transcode_bridge_fsm_loop(ops: &[u8], sizes: &[usize], max_frame: usize, max_frames: usize, max_body: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now && 64 ≤ max_frame && 1 ≤ max_frames && 64 ≤ max_body }
+    requires { (length ops.now ≡ length sizes.now) × (64 ≤ max_frame) × (1 ≤ max_frames) × (64 ≤ max_body) }
     ensures { (fr : ℕ) → (bd : ℕ) → (tr : ℕ) → result ≡ Some (fr, bd, tr) → specs.chunked_wire_encoder_frames_bounded_spec fr max_frames ≡ true }
     ensures { (fr : ℕ) → (bd : ℕ) → (tr : ℕ) → result ≡ Some (fr, bd, tr) → specs.chunked_stream_body_within_cap_spec bd max_body ≡ true }
 {
@@ -3743,7 +3743,7 @@ pub fn chunked_to_h2_h3_data_frame_transcode_bridge_fsm_loop(ops: &[u8], sizes: 
 /// `marbhttp-body/src/body.rs::Limited`).
 #[total]
 pub fn chunked_collect_bounded_coalesce_and_hint_fsm_loop(ops: &[u8], sizes: &[usize], max_bytes: usize, max_trailers: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now && 64 ≤ max_bytes && 1 ≤ max_trailers }
+    requires { (length ops.now ≡ length sizes.now) × (64 ≤ max_bytes) × (1 ≤ max_trailers) }
     ensures { (tot : ℕ) → (tr : ℕ) → (cap : ℕ) → result ≡ Some (tot, tr, cap) → specs.chunked_stream_body_within_cap_spec tot max_bytes ≡ true }
     ensures { (tot : ℕ) → (tr : ℕ) → (cap : ℕ) → result ≡ Some (tot, tr, cap) → specs.chunked_trailer_count_within_cap_spec tr max_trailers ≡ true }
 {
@@ -3794,7 +3794,7 @@ pub fn chunked_collect_bounded_coalesce_and_hint_fsm_loop(ops: &[u8], sizes: &[u
 /// `marbhttp-body/src/lib.rs::BodyConfig`).
 #[total]
 pub fn chunked_content_encoding_transcode_flush_fsm_loop(ops: &[u8], in_lens: &[usize], out_lens: &[usize], max_in: usize, max_out: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length in_lens.now && length ops.now ≡ length out_lens.now && 64 ≤ max_in && 64 ≤ max_out }
+    requires { (length ops.now ≡ length in_lens.now) × (length ops.now ≡ length out_lens.now) × (64 ≤ max_in) × (64 ≤ max_out) }
     ensures { (ib : ℕ) → (ob : ℕ) → (fl : ℕ) → result ≡ Some (ib, ob, fl) → specs.chunked_stream_body_within_cap_spec ib max_in ≡ true }
     ensures { (ib : ℕ) → (ob : ℕ) → (fl : ℕ) → result ≡ Some (ib, ob, fl) → specs.chunked_wire_encoder_bytes_bounded_spec ob max_out ≡ true }
 {
@@ -3847,7 +3847,7 @@ pub fn chunked_content_encoding_transcode_flush_fsm_loop(ops: &[u8], in_lens: &[
 /// (`marbhttp-body-secure/src/lib.rs::validate_trailers_slow`, `marbhttp-body-secure/src/lib.rs::is_forbidden_classified`).
 #[total]
 pub fn chunked_trailer_section_forbidden_and_cap_fsm_loop(kinds: &[u8], sizes: &[usize], max_trailers: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
-    requires { length kinds.now ≡ length sizes.now && 1 ≤ max_trailers && 32 ≤ max_bytes }
+    requires { (length kinds.now ≡ length sizes.now) × (1 ≤ max_trailers) × (32 ≤ max_bytes) }
     ensures { (tr : ℕ) → (tb : ℕ) → (al : ℕ) → result ≡ Some (tr, tb, al) → specs.chunked_trailer_count_within_cap_spec tr max_trailers ≡ true }
     ensures { (tr : ℕ) → (tb : ℕ) → (al : ℕ) → result ≡ Some (tr, tb, al) → specs.chunked_wire_encoder_bytes_bounded_spec tb max_bytes ≡ true }
 {
@@ -5190,7 +5190,7 @@ pub fn chk_f8_chunk_ndjson_sse_framing_bridge_fsm_loop(ops: &[u8], sizes: &[usiz
 #[total]
 pub fn chunked_extension_strict_scan_kernel(line: &[u8], max_exts: usize) -> Option<(usize, usize)>
     requires { specs.ch_ext_cap_spec max_exts ≡ true }
-    ensures { (cnt : usize) → (p : usize) → result ≡ Some (cnt, p) → specs.ch_ext_res_spec cnt max_exts p (length line) ≡ true }
+    ensures { (cnt : ℕ) → (p : ℕ) → result ≡ Some (cnt, p) → specs.ch_ext_res_spec cnt max_exts p (length line.now) ≡ true }
 {
     let n = line.len();
     let mut pos: usize = 0;
@@ -5231,7 +5231,7 @@ pub fn chunked_extension_strict_scan_kernel(line: &[u8], max_exts: usize) -> Opt
 #[total]
 pub fn chunked_trailer_forbidden_scan_kernel(names: &[u8], max_trailers: usize) -> Option<usize>
     requires { specs.ch_tr_cap_spec max_trailers ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.ch_tr_res_spec cnt max_trailers ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.ch_tr_res_spec cnt max_trailers ≡ true }
 {
     let n = names.len();
     let mut pos: usize = 0;
@@ -5267,7 +5267,7 @@ pub fn chunked_trailer_forbidden_scan_kernel(names: &[u8], max_trailers: usize) 
 #[total]
 pub fn content_length_stream_countdown_kernel(chunks: &[u64], content_length: u64) -> Option<u64>
     requires { specs.cl_cd_in_spec content_length ≡ true }
-    ensures { (rem : u64) → result ≡ Some rem → specs.cl_cd_res_spec rem content_length ≡ true }
+    ensures { (rem : ℕ) → result ≡ Some rem → specs.cl_cd_res_spec rem content_length ≡ true }
 {
     let n = chunks.len();
     let mut i: usize = 0;
@@ -5288,7 +5288,7 @@ pub fn content_length_stream_countdown_kernel(chunks: &[u64], content_length: u6
 #[total]
 pub fn chunked_inplace_frame_offsets_kernel(buf: &[u8], max_chunks: usize) -> Option<(usize, usize)>
     requires { specs.ch_ip_cap_spec max_chunks ≡ true }
-    ensures { (tot : usize) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.ch_ip_res_spec tot (length buf) cnt max_chunks ≡ true }
+    ensures { (tot : ℕ) → (cnt : ℕ) → result ≡ Some (tot, cnt) → specs.ch_ip_res_spec tot (length buf.now) cnt max_chunks ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -6961,15 +6961,15 @@ pub fn w12f_chk_partial_crlf_state_carry_exec(chunks_end_cr: &[u8], chunks_start
 /// Mirrors `marbhttp-body/src/body.rs::BodyFrame::data_ref` computing a
 /// rolling 64-bit byte integrity accumulator over a decoded body slice.
 #[total]
-pub fn w12f_chk_body_xor_checksum_slice_exec(data: &[u8], init_acc: u64) -> u64
-    ensures { specs.w12f_chk_body_xor_checksum_slice_exec_spec (length data.now) init_acc result ≡ true }
+pub fn w12f_chk_body_xor_checksum_slice_exec(bytes: &[u8], init_acc: u64) -> u64
+    ensures { specs.w12f_chk_body_xor_checksum_slice_exec_spec (length bytes.now) init_acc result ≡ true }
 {
-    let n = data.len();
+    let n = bytes.len();
     let mut acc = init_acc;
     let mut sum: u64 = 0;
     let mut i: usize = 0;
     'w12f_chk_ck: while i < n {
-        let b = data[i] as u64;
+        let b = bytes[i] as u64;
         acc = (acc.wrapping_mul(131) ^ b).wrapping_add(17);
         sum = sum.wrapping_add(b);
         i += 1;

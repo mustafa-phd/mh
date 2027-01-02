@@ -104,10 +104,7 @@ pub fn is_csp_wire_byte_allowed(b: u8) -> bool
 #[total]
 pub fn validate_csp_wire_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.all_csp_wire_bytes buf.now }
-    ensures clean {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → ((32 ≤ b) × (b ≤ 126)) ⊎ (b ≡ 9)
-    }
+    ensures clean { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → ((32 ≤ b) × (b ≤ 126)) ⊎ (b ≡ 9) }
 {
     let n = buf.len();
     let mut i: usize = 0;
@@ -197,10 +194,7 @@ pub fn hsts_max_age_accumulate(acc: u64, digit: u8) -> Option<u64>
 pub fn validate_csp_directive_name_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.valid_csp_name_spec buf.now }
     ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
-    ensures clean {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_csp_name_byte_spec b ≡ true
-    }
+    ensures clean { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_csp_name_byte_spec b ≡ true }
 {
     let n = buf.len();
     if n == 0 {
@@ -851,7 +845,7 @@ pub fn cache_control_directives_scan_loop(
 #[total]
 pub fn hsts_and_security_headers_policy_loop(buf: &[u8]) -> Option<(usize, usize)>
     requires { length buf.now ≤ 4096 }
-    ensures { match result { Some((max_age, flags)) ⇒ max_age ≤ 315360000 ∧ flags ≤ 3, None ⇒ true } }
+    ensures { (max_age : ℕ) → (flags : ℕ) → result ≡ Some (max_age, flags) → (max_age ≤ 315360000) × (flags ≤ 3) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -904,8 +898,8 @@ pub fn hsts_and_security_headers_policy_loop(buf: &[u8]) -> Option<(usize, usize
 /// (`marbhttp-header-secure/src/forwarded.rs`).
 #[total]
 pub fn forwarded_rfc7239_elements_fsm_loop(buf: &[u8], max_hops: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 16384 ∧ max_hops ≤ 64 }
-    ensures { match result { Some((hops, params)) ⇒ hops ≤ max_hops ∧ params ≤ 256, None ⇒ true } }
+    requires { (length buf.now ≤ 16384) × (max_hops ≤ 64) }
+    ensures { (hops : ℕ) → (params : ℕ) → result ≡ Some (hops, params) → (hops ≤ max_hops) × (params ≤ 256) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -961,8 +955,8 @@ pub fn forwarded_rfc7239_elements_fsm_loop(buf: &[u8], max_hops: usize) -> Optio
 /// credential-conflict audit (`marbhttp-header-secure/src/cors.rs`).
 #[total]
 pub fn cors_preflight_request_audit_loop(buf: &[u8], allow_credentials: bool, max_hdrs: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 8192 ∧ max_hdrs ≤ 128 }
-    ensures { match result { Some((hdrs, has_wildcard)) ⇒ hdrs ≤ max_hdrs ∧ has_wildcard ≤ 1, None ⇒ true } }
+    requires { (length buf.now ≤ 8192) × (max_hdrs ≤ 128) }
+    ensures { (hdrs : ℕ) → (has_wildcard : ℕ) → result ≡ Some (hdrs, has_wildcard) → (hdrs ≤ max_hdrs) × (has_wildcard ≤ 1) }
 {
     let n = buf.len();
     let mut pos: usize = 0;

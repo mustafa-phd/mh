@@ -131,10 +131,7 @@ pub fn parse_http_date_dec2(b0: u8, b1: u8) -> Option<u8>
 /// parses 4 ASCII decimal digits into `0..=9999`.
 #[total]
 pub fn parse_http_date_dec4(b0: u8, b1: u8, b2: u8, b3: u8) -> Option<u16>
-    ensures {
-        48 ≤ b0 → b0 ≤ 57 → 48 ≤ b1 → b1 ≤ 57 → 48 ≤ b2 → b2 ≤ 57 → 48 ≤ b3 → b3 ≤ 57
-        → result ≡ Some ((b0 - 48) * 1000 + (b1 - 48) * 100 + (b2 - 48) * 10 + (b3 - 48))
-    }
+    ensures { 48 ≤ b0 → b0 ≤ 57 → 48 ≤ b1 → b1 ≤ 57 → 48 ≤ b2 → b2 ≤ 57 → 48 ≤ b3 → b3 ≤ 57 → result ≡ Some ((b0 - 48) * 1000 + (b1 - 48) * 100 + (b2 - 48) * 10 + (b3 - 48)) }
     ensures { b0 < 48 → result ≡ None }
     ensures { 57 < b0 → result ≡ None }
     ensures { b3 < 48 → result ≡ None }
@@ -188,10 +185,7 @@ pub fn cookie_quoted_inner_bounds(len: usize, first_quote: bool, last_quote: boo
 pub fn validate_cookie_av_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.valid_cookie_av_spec buf.now }
     ensures non_empty { length buf.now ≡ 0 → result ≡ false }
-    ensures clean {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → (32 ≤ b) × (b ≤ 126) × (b ≢ 59)
-    }
+    ensures clean { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → (32 ≤ b) × (b ≤ 126) × (b ≢ 59) }
 {
     let n = buf.len();
     if n == 0 {
@@ -660,41 +654,33 @@ pub fn cookie_http_date_imf_fixdate(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 32u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 64 {
-                return None;
-            }
-            scan_i += 1;
-        }
-        if quoted {
+        if n - pos < 29 {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        if buf[pos + 3] != b',' || buf[pos + 4] != b' ' || buf[pos + 7] != b' ' || buf[pos + 11] != b' ' {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
+        if buf[pos + 16] != b' ' || buf[pos + 19] != b':' || buf[pos + 22] != b':' || buf[pos + 25] != b' ' {
+            return None;
         }
+        if buf[pos + 26] != b'G' || buf[pos + 27] != b'M' || buf[pos + 28] != b'T' {
+            return None;
+        }
+        let d0 = buf[pos + 5];
+        let d1 = buf[pos + 6];
+        if d0 < b'0' || d0 > b'3' || d1 < b'0' || d1 > b'9' {
+            return None;
+        }
+        if n - pos < 29 { return None; }
+        pos += 29;
+        if pos < n && buf[pos] == b';' {
+            pos += 1;
+        }
+        if 29 > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += 29;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -725,41 +711,40 @@ pub fn cookie_parse_pair_eq_split_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+        'ck_ows: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') {
+            pos += 1;
+        }
+        if pos >= n {
+            break;
+        }
+        let name_start = pos;
+        'ck_name: while pos < n && buf[pos] != b'=' && buf[pos] != b';' {
+            if buf[pos] <= 0x20 || buf[pos] >= 0x7F {
                 return None;
             }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 61u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 4096 {
+            pos += 1;
+        }
+        if pos == name_start || pos >= n || buf[pos] != b'=' {
+            return None;
+        }
+        pos += 1;
+        let val_start = pos;
+        'ck_val: while pos < n && buf[pos] != b';' {
+            let b = buf[pos];
+            if b < 0x21 || b >= 0x7F || b == b',' || b == b'\\' {
                 return None;
             }
-            scan_i += 1;
+            pos += 1;
         }
-        if quoted {
+        let pair_len = (pos - name_start);
+        if pos < n && buf[pos] == b';' {
+            pos += 1;
+        }
+        if pair_len > max_total_bytes - total_payload {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
-            return None;
-        }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += pair_len;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -773,12 +758,7 @@ pub fn cookie_header_pairs_strict_scan_loop(
 ) -> Option<(usize, usize)>
     requires { length buf.now ≤ 65536 }
     requires { max_pairs ≤ 512 }
-    ensures {
-        match result {
-            Some((pairs, consumed)) ⇒ pairs ≤ max_pairs ∧ consumed ≡ buf.len(),
-            None ⇒ true,
-        }
-    }
+    ensures { (pairs : ℕ) → (consumed : ℕ) → result ≡ Some (pairs, consumed) → (pairs ≤ max_pairs) × (consumed ≡ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -839,12 +819,7 @@ pub fn set_cookie_attributes_prefix_fsm_loop(
 ) -> Option<(usize, usize)>
     requires { length buf.now ≤ 16384 }
     requires { max_attrs ≤ 64 }
-    ensures {
-        match result {
-            Some((attr_count, flags)) ⇒ attr_count ≤ max_attrs ∧ flags ≤ 15,
-            None ⇒ true,
-        }
-    }
+    ensures { (attr_count : ℕ) → (flags : ℕ) → result ≡ Some (attr_count, flags) → (attr_count ≤ max_attrs) × (flags ≤ 15) }
 {
     let n = buf.len();
     if n == 0 { return None; }
@@ -948,12 +923,7 @@ pub fn bhttp_indeterminate_message_walk_loop(
 ) -> Option<(usize, usize)>
     requires { length buf.now ≤ 65536 }
     requires { max_chunks ≤ 1024 }
-    ensures {
-        match result {
-            Some((chunks, body_bytes)) ⇒ chunks ≤ max_chunks ∧ body_bytes ≤ buf.len(),
-            None ⇒ true,
-        }
-    }
+    ensures { (chunks : ℕ) → (body_bytes : ℕ) → result ≡ Some (chunks, body_bytes) → (chunks ≤ max_chunks) × (body_bytes ≤ length buf.now) }
 {
     let n = buf.len();
     if n == 0 { return None; }
@@ -2810,7 +2780,7 @@ pub fn cba_f8_trailer_allowlist_probe_table_fsm_loop(ops: &[u8], sizes: &[usize]
 #[total]
 pub fn cookie_set_cookie_attrs_parse_kernel(hdr: &[u8], max_attrs: usize) -> Option<(usize, u8)>
     requires { specs.ck_attr_cap_spec max_attrs ≡ true }
-    ensures { (cnt : usize) → (fl : u8) → result ≡ Some (cnt, fl) → specs.ck_attr_res_spec cnt max_attrs ≡ true }
+    ensures { (cnt : ℕ) → (fl : ℕ) → result ≡ Some (cnt, fl) → specs.ck_attr_res_spec cnt max_attrs ≡ true }
 {
     let n = hdr.len();
     let mut pos: usize = 0;
@@ -2867,8 +2837,8 @@ pub fn cookie_set_cookie_attrs_parse_kernel(hdr: &[u8], max_attrs: usize) -> Opt
 /// (`marbhttp-header-secure/src/cookie.rs::Cookie`).
 #[total]
 pub fn cookie_host_secure_prefix_gate_kernel(name: &[u8], is_secure: bool, has_domain: bool, path_is_root: bool) -> Option<u8>
-    requires { specs.ck_pfx_in_spec (length name) ≡ true }
-    ensures { (kind : u8) → result ≡ Some kind → specs.ck_pfx_res_spec kind ≡ true }
+    requires { specs.ck_pfx_in_spec (length name.now) ≡ true }
+    ensures { (kind : ℕ) → result ≡ Some kind → specs.ck_pfx_res_spec kind ≡ true }
 {
     let n = name.len();
     if n == 0 {
@@ -2908,7 +2878,7 @@ pub fn cookie_host_secure_prefix_gate_kernel(name: &[u8], is_secure: bool, has_d
 #[total]
 pub fn cookie_request_pairs_scan_kernel(hdr: &[u8], max_pairs: usize) -> Option<(usize, usize)>
     requires { specs.ck_req_cap_spec max_pairs ≡ true }
-    ensures { (cnt : usize) → (p : usize) → result ≡ Some (cnt, p) → specs.ck_req_res_spec cnt max_pairs p (length hdr) ≡ true }
+    ensures { (cnt : ℕ) → (p : ℕ) → result ≡ Some (cnt, p) → specs.ck_req_res_spec cnt max_pairs p (length hdr.now) ≡ true }
 {
     let n = hdr.len();
     let mut pos: usize = 0;
@@ -2942,8 +2912,8 @@ pub fn cookie_request_pairs_scan_kernel(hdr: &[u8], max_pairs: usize) -> Option<
 /// (`marbhttp-header-secure/src/binary_http.rs::framing`).
 #[total]
 pub fn bhttp_framing_zero_pad_verify_kernel(msg: &[u8], body_end: usize) -> Option<(u8, usize)>
-    requires { specs.bh_pad_in_spec (length msg) ≡ true }
-    ensures { (ind : u8) → (pad : usize) → result ≡ Some (ind, pad) → specs.bh_pad_res_spec ind pad (length msg) ≡ true }
+    requires { specs.bh_pad_in_spec (length msg.now) ≡ true }
+    ensures { (ind : ℕ) → (pad : ℕ) → result ≡ Some (ind, pad) → specs.bh_pad_res_spec ind pad (length msg.now) ≡ true }
 {
     let n = msg.len();
     if n == 0 || body_end > n {
@@ -2970,7 +2940,7 @@ pub fn bhttp_framing_zero_pad_verify_kernel(msg: &[u8], body_end: usize) -> Opti
 #[total]
 pub fn arena_field_block_alloc_kernel(sizes: &[u16], arena_cap: usize, max_entries: usize) -> Option<(usize, usize)>
     requires { specs.ar_blk_cap_spec arena_cap ≡ true }
-    ensures { (used : usize) → (cnt : usize) → result ≡ Some (used, cnt) → specs.ar_blk_res_spec used arena_cap cnt max_entries ≡ true }
+    ensures { (used : ℕ) → (cnt : ℕ) → result ≡ Some (used, cnt) → specs.ar_blk_res_spec used arena_cap cnt max_entries ≡ true }
 {
     let n = sizes.len();
     if n > max_entries {
@@ -2993,8 +2963,8 @@ pub fn arena_field_block_alloc_kernel(sizes: &[u16], arena_cap: usize, max_entri
 /// (`marbhttp-header-secure/src/cookie.rs::MAX_COOKIE_LIFETIME_SECS`).
 #[total]
 pub fn cookie_max_age_clamp_batch_kernel(ages: &[u64]) -> Option<(u64, usize)>
-    requires { specs.ck_age_in_spec (length ages) ≡ true }
-    ensures { (mx : u64) → (cnt : usize) → result ≡ Some (mx, cnt) → specs.ck_age_res_spec mx cnt (length ages) ≡ true }
+    requires { specs.ck_age_in_spec (length ages.now) ≡ true }
+    ensures { (mx : ℕ) → (cnt : ℕ) → result ≡ Some (mx, cnt) → specs.ck_age_res_spec mx cnt (length ages.now) ≡ true }
 {
     let cap: u64 = 34_560_000;
     let n = ages.len();
@@ -4214,8 +4184,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/cookie.rs::Cookie`).
     #[total]
     pub fn cookie_pair_write_into_slice(name: &[u8], val: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.ck_wr_in_spec (length name) (length val) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.ck_wr_out_spec w (length out.old) ≡ true }
+        requires { specs.ck_wr_in_spec (length name.now) (length val.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.ck_wr_out_spec w (length out.old) ≡ true }
     {
         let nlen = name.len();
         let vlen = val.len();
@@ -4251,8 +4221,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/binary_http.rs::write_http1`).
     #[total]
     pub fn bhttp_field_line_write_into_slice(name: &[u8], val: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.bh_fw_in_spec (length name) (length val) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.bh_fw_out_spec w (length out.old) ≡ true }
+        requires { specs.bh_fw_in_spec (length name.now) (length val.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.bh_fw_out_spec w (length out.old) ≡ true }
     {
         let nlen = name.len();
         let vlen = val.len();

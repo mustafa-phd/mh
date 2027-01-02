@@ -60,7 +60,7 @@ from Rattle.cookie_binary_http_arena_contracts.specs use
     all_cookie_av_bytes,
     all_zero_bytes,
     valid_cookie_av_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌+◌, ◌*◌, ◌>◌, ◌≥◌, take, true, false, None
 from native.List use get_elem?
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
     w12_bhttp_indet_field_lines_decode_kernel-given, w12_cookie_domain_match_kernel-given,
@@ -170,32 +170,20 @@ bhttp_known_length_fields_scan_loop = record {
 
 abbrev pub cookie_http_date_imf_fixdate {𝓁} : cookie_http_date_imf_fixdate-given {𝓁, _}
 cookie_http_date_imf_fixdate = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub cookie_parse_pair_eq_split_scan {𝓁} : cookie_parse_pair_eq_split_scan-given {𝓁, _}
 cookie_parse_pair_eq_split_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  ck_ows = λ now. (now.pos ≤ now.n);
+  ck_ows-measure = λ now. now.n - now.pos;
+  ck_name = λ now. (now.pos ≤ now.n);
+  ck_name-measure = λ now. now.n - now.pos;
+  ck_val = λ now. (now.pos ≤ now.n);
+  ck_val-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub cookie_header_pairs_strict_scan_loop {𝓁} : cookie_header_pairs_strict_scan_loop-given {𝓁, _}

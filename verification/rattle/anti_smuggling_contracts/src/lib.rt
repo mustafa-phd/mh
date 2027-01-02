@@ -105,14 +105,8 @@ pub fn should_keep_alive(
     ensures { is_connect_2xx ≡ true → result ≡ false }
     ensures { is_close_delimited ≡ true → result ≡ false }
     ensures { is_http11 ≡ false → conn_keep_alive ≡ false → result ≡ false }
-    ensures {
-        is_101 ≡ false → is_connect_2xx ≡ false → conn_close ≡ false → is_close_delimited ≡ false
-        → is_http11 ≡ true → result ≡ true
-    }
-    ensures {
-        is_101 ≡ false → is_connect_2xx ≡ false → conn_close ≡ false → is_close_delimited ≡ false
-        → is_http11 ≡ false → conn_keep_alive ≡ true → result ≡ true
-    }
+    ensures { is_101 ≡ false → is_connect_2xx ≡ false → conn_close ≡ false → is_close_delimited ≡ false → is_http11 ≡ true → result ≡ true }
+    ensures { is_101 ≡ false → is_connect_2xx ≡ false → conn_close ≡ false → is_close_delimited ≡ false → is_http11 ≡ false → conn_keep_alive ≡ true → result ≡ true }
 {
     let persists = if is_http11 { !conn_close } else { !conn_close && conn_keep_alive };
     !is_101 && !is_connect_2xx && persists && !is_close_delimited
@@ -124,16 +118,10 @@ pub fn should_keep_alive(
 pub fn scan_header_value_no_crlf_nul(buf: &[u8]) -> Option<usize>
     ensures exact { result ≡ specs.scan_crlf_nul_spec buf.now }
     ensures found {
-        (idx : ℕ) → result ≡ Some idx
-        → (idx < length buf.now)
-          × ((item_at buf.now idx ≡ Some 0) ⊎ ((item_at buf.now idx ≡ Some 10) ⊎ (item_at buf.now idx ≡ Some 13)))
-          × ((j : ℕ) → j < idx
-              → (item_at buf.now j ≢ Some 0) × (item_at buf.now j ≢ Some 10) × (item_at buf.now j ≢ Some 13))
+        (idx : ℕ) → result ≡ Some idx → (idx < length buf.now) × ((item_at buf.now idx ≡ Some 0) ⊎ ((item_at buf.now idx ≡ Some 10) ⊎ (item_at buf.now idx ≡ Some 13)))
+        × ((j : ℕ) → j < idx → (item_at buf.now j ≢ Some 0) × (item_at buf.now j ≢ Some 10) × (item_at buf.now j ≢ Some 13))
     }
-    ensures clean {
-        result ≡ None → (j : ℕ) → j < length buf.now
-        → (item_at buf.now j ≢ Some 0) × (item_at buf.now j ≢ Some 10) × (item_at buf.now j ≢ Some 13)
-    }
+    ensures clean { result ≡ None → (j : ℕ) → j < length buf.now → (item_at buf.now j ≢ Some 0) × (item_at buf.now j ≢ Some 10) × (item_at buf.now j ≢ Some 13) }
 {
     let mut i = 0;
     while i < buf.len() {
@@ -240,15 +228,7 @@ pub fn h1_smuggling_header_block_audit_loop(
     requires { length buf.now ≤ 65536 }
     requires { minor ≤ 1 }
     requires { max_headers ≤ 256 }
-    ensures {
-        match result {
-            Some((headers, host_count, framing)) ⇒
-                specs.h1_host_header_mandatory_spec(minor, host_count)
-                ∧ headers ≤ max_headers
-                ∧ framing ≤ 2,
-            None ⇒ true,
-        }
-    }
+    ensures { (headers : ℕ) → (host_count : ℕ) → (framing : ℕ) → result ≡ Some (headers, host_count, framing) → (specs.h1_host_header_mandatory_spec minor host_count ≡ true) × (headers ≤ max_headers) × (framing ≤ 2) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -337,12 +317,7 @@ pub fn h1_transfer_encoding_chain_validate_loop(
 ) -> Option<(usize, usize)>
     requires { length buf.now ≤ 4096 }
     requires { max_codings ≤ 16 }
-    ensures {
-        match result {
-            Some((codings, saw_chunked)) ⇒ codings ≤ max_codings ∧ saw_chunked ≤ 1,
-            None ⇒ true,
-        }
-    }
+    ensures { (codings : ℕ) → (saw_chunked : ℕ) → result ≡ Some (codings, saw_chunked) → (codings ≤ max_codings) × (saw_chunked ≤ 1) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -394,12 +369,7 @@ pub fn h1_content_length_list_reconcile_loop(
 ) -> Option<(usize, usize)>
     requires { length buf.now ≤ 1024 }
     requires { max_body ≤ 1073741824 }
-    ensures {
-        match result {
-            Some((cl, count)) ⇒ cl ≤ max_body ∧ count ≥ 1,
-            None ⇒ true,
-        }
-    }
+    ensures { (cl : ℕ) → (count : ℕ) → result ≡ Some (cl, count) → (cl ≤ max_body) × (count ≥ 1) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -442,12 +412,7 @@ pub fn h2_pseudo_and_forbidden_headers_audit_loop(
 ) -> Option<(usize, usize)>
     requires { length buf.now ≤ 65536 }
     requires { max_headers ≤ 256 }
-    ensures {
-        match result {
-            Some((pseudos, regulars)) ⇒ pseudos + regulars ≤ max_headers,
-            None ⇒ true,
-        }
-    }
+    ensures { (pseudos : ℕ) → (regulars : ℕ) → result ≡ Some (pseudos, regulars) → pseudos + regulars ≤ max_headers }
 {
     let n = buf.len();
     let mut pos: usize = 0;

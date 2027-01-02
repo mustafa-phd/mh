@@ -58,10 +58,7 @@ pub fn validate_authority_no_userinfo(has_at: bool, host_len: usize, total_len: 
     ensures { host_len > 255 → result ≡ false }
     ensures { total_len > 261 → result ≡ false }
     ensures { host_len > total_len → result ≡ false }
-    ensures {
-        has_at ≡ false → 1 ≤ host_len → host_len ≤ 255 → total_len ≤ 261 → host_len ≤ total_len
-        → result ≡ true
-    }
+    ensures { has_at ≡ false → 1 ≤ host_len → host_len ≤ 255 → total_len ≤ 261 → host_len ≤ total_len → result ≡ true }
     ensures { result ≡ specs.validate_authority_no_userinfo_spec has_at host_len total_len }
 {
     !has_at && host_len >= 1 && host_len <= 255 && total_len <= 261 && host_len <= total_len
@@ -1660,41 +1657,28 @@ pub fn uri_swar_host_regname_scan_loop(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+        let start = pos;
+        'uri_reg: while pos < n && buf[pos] != b'/' && buf[pos] != b':' {
+            let b = buf[pos];
+            let unres = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+                || b == b'-' || b == b'.' || b == b'_' || b == b'~';
+            if !unres {
                 return None;
             }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 46u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 255 {
-                return None;
-            }
-            scan_i += 1;
+            pos += 1;
         }
-        if quoted {
+        let hlen = pos - start;
+        if hlen == 0 || hlen > 255 {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        if pos < n {
+            pos += 1;
+        }
+        if hlen > max_total_bytes - total_payload {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += hlen;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -1725,41 +1709,40 @@ pub fn uri_ipv6_struct_hextet_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 58u8 {
-                saw_delim = true;
+        if buf[pos] != b'[' {
+            return None;
+        }
+        let start = pos;
+        pos += 1;
+        let mut hextets: usize = 0;
+        let mut digits: usize = 0;
+        let mut closed = false;
+        'uri_v6_hx: while pos < n {
+            let b = buf[pos];
+            pos += 1;
+            if b == b']' {
+                if digits > 0 && hextets < 8 { hextets += 1; }
+                closed = true;
                 break;
             }
-            if scan_i - seg_start >= 64 {
+            if b == b':' {
+                if digits > 0 && hextets < 8 { hextets += 1; }
+                digits = 0;
+            } else if (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F') {
+                if digits >= 4 {
+                    return None;
+                }
+                digits += 1;
+            } else {
                 return None;
             }
-            scan_i += 1;
         }
-        if quoted {
+        let addr_len = pos - start;
+        if !closed || hextets == 0 || hextets > 8 || addr_len > max_total_bytes - total_payload {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
-            return None;
-        }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += addr_len;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -1790,41 +1773,38 @@ pub fn uri_hex2_non_ctl_percent_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+        let b = buf[pos];
+        if b == b'%' {
+            if n - pos < 3 {
                 return None;
             }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 37u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 4096 {
+            let h1 = buf[pos + 1];
+            let h2 = buf[pos + 2];
+            let v1 = if h1 >= b'0' && h1 <= b'9' { h1 - b'0' }
+                else if h1 >= b'a' && h1 <= b'f' { h1 - b'a' + 10 }
+                else if h1 >= b'A' && h1 <= b'F' { h1 - b'A' + 10 }
+                else { return None; };
+            let v2 = if h2 >= b'0' && h2 <= b'9' { h2 - b'0' }
+                else if h2 >= b'a' && h2 <= b'f' { h2 - b'a' + 10 }
+                else if h2 >= b'A' && h2 <= b'F' { h2 - b'A' + 10 }
+                else { return None; };
+            let decoded = (v1 << 4) | v2;
+            if decoded < 0x20 || decoded == 0x7F {
                 return None;
             }
-            scan_i += 1;
-        }
-        if quoted {
-            return None;
-        }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
-            return None;
-        }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
+            if n - pos < 3 { return None; }
+            pos += 3;
         } else {
-            pos = scan_i;
+            if b < 0x20 || b == 0x7F {
+                return None;
+            }
+            pos += 1;
         }
+        if max_total_bytes - total_payload < 1 {
+            return None;
+        }
+        total_payload += 1;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -1855,41 +1835,41 @@ pub fn uri_canonical_ipv4_prefix_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+        let start = pos;
+        let mut octets: usize = 0;
+        'uri_v4_oct: while octets < 4 {
+            let dstart = pos;
+            let mut val: usize = 0;
+            'uri_v4_dig: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+                if pos > dstart && buf[dstart] == b'0' {
+                    return None;
+                }
+                val = val * 10 + ((buf[pos] - b'0') as usize);
+                if val > 255 {
+                    return None;
+                }
+                pos += 1;
+            }
+            if pos == dstart {
                 return None;
             }
-            if b == b'"' {
-                quoted = !quoted;
+            octets += 1;
+            if octets < 4 {
+                if pos >= n || buf[pos] != b'.' {
+                    return None;
+                }
+                pos += 1;
             }
-            if !quoted && b == 46u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 15 {
-                return None;
-            }
-            scan_i += 1;
         }
-        if quoted {
+        let ip_len = pos - start;
+        if pos < n && buf[pos] == b',' {
+            pos += 1;
+        }
+        if ip_len > max_total_bytes - total_payload {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
-            return None;
-        }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += ip_len;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -1920,41 +1900,31 @@ pub fn uri_port_tail_decimal_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 58u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 16 {
-                return None;
-            }
-            scan_i += 1;
-        }
-        if quoted {
+        if buf[pos] != b':' {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        pos += 1;
+        let pstart = pos;
+        let mut port: usize = 0;
+        'uri_port_d: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+            port = port * 10 + ((buf[pos] - b'0') as usize);
+            if port > 65535 {
+                return None;
+            }
+            pos += 1;
+        }
+        let plen = pos - pstart;
+        if plen == 0 || plen > 5 {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
+        if pos < n && buf[pos] == b',' {
+            pos += 1;
         }
+        if plen > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += plen;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -1985,41 +1955,40 @@ pub fn range_digits_swar_parse_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+        let mut lo: usize = 0;
+        let s0 = pos;
+        'rng_lo: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+            if lo > 10_000_000 {
                 return None;
             }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 45u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 64 {
+            lo = lo * 10 + ((buf[pos] - b'0') as usize);
+            pos += 1;
+        }
+        if pos >= n || buf[pos] != b'-' {
+            return None;
+        }
+        pos += 1;
+        let mut hi: usize = 0;
+        let s1 = pos;
+        'rng_hi: while pos < n && buf[pos] >= b'0' && buf[pos] <= b'9' {
+            if hi > 10_000_000 {
                 return None;
             }
-            scan_i += 1;
+            hi = hi * 10 + ((buf[pos] - b'0') as usize);
+            pos += 1;
         }
-        if quoted {
+        if (pos == s0 + 1 && pos == s1) || (s0 < s1 - 1 && pos > s1 && lo > hi) {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        let span = pos - s0;
+        if pos < n && buf[pos] == b',' {
+            pos += 1;
+        }
+        if span > max_total_bytes - total_payload {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += span;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -2050,41 +2019,38 @@ pub fn uri_origin_scheme_host_port_eq(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+        let start = pos;
+        'orig_sch: while pos < n && buf[pos] != b':' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')) {
                 return None;
             }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 32u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 1024 {
+            pos += 1;
+        }
+        if pos == start || n - pos < 3 || buf[pos] != b':' || buf[pos + 1] != b'/' || buf[pos + 2] != b'/' {
+            return None;
+        }
+        pos += 3;
+        let hstart = pos;
+        'orig_host: while pos < n && buf[pos] != b' ' && buf[pos] != b'/' {
+            let b = buf[pos];
+            if b <= 0x20 || b >= 0x7F {
                 return None;
             }
-            scan_i += 1;
+            pos += 1;
         }
-        if quoted {
+        if pos == hstart {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        let olen = pos - start;
+        if pos < n {
+            pos += 1;
+        }
+        if olen > max_total_bytes - total_payload {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += olen;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -2093,7 +2059,7 @@ pub fn uri_origin_scheme_host_port_eq(
 #[total]
 pub fn uri_full_rfc3986_parse_and_normalize_loop(buf: &[u8]) -> Option<(usize, usize, usize)>
     requires { length buf.now ≤ 16384 }
-    ensures { match result { Some((port, depth, path_len)) ⇒ specs.uri_port_bounds_spec(port) ∧ depth ≤ buf.len() ∧ path_len ≤ buf.len(), None ⇒ true } }
+    ensures { (port : ℕ) → (depth : ℕ) → (path_len : ℕ) → result ≡ Some (port, depth, path_len) → (specs.uri_port_bounds_spec port ≡ true) × (depth ≤ length buf.now) × (path_len ≤ length buf.now) }
 {
     let n = buf.len();
     if n < 4 { return None; }
@@ -2187,7 +2153,7 @@ pub fn uri_full_rfc3986_parse_and_normalize_loop(buf: &[u8]) -> Option<(usize, u
 #[total]
 pub fn uri_ipv6_address_strict_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
     requires { length buf.now ≤ 128 }
-    ensures { match result { Some((groups, compressed)) ⇒ groups ≤ 8 ∧ compressed ≤ 1, None ⇒ true } }
+    ensures { (groups : ℕ) → (compressed : ℕ) → result ≡ Some (groups, compressed) → (groups ≤ 8) × (compressed ≤ 1) }
 {
     let n = buf.len();
     if n < 2 { return None; }
@@ -2260,8 +2226,11 @@ pub fn uri_ipv6_address_strict_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
 /// (`marbhttp-header-secure/src/range.rs`).
 #[total]
 pub fn range_header_multi_spec_resolve_loop(buf: &[u8], entity_len: usize, max_ranges: usize) -> Option<(usize, usize, usize)>
-    requires { length buf.now ≤ 8192 ∧ entity_len ≤ 1073741824 ∧ max_ranges ≤ 64 }
-    ensures { match result { Some((ranges, overlaps, total_bytes)) ⇒ specs.range_count_within_cap_spec(ranges, max_ranges) ∧ overlaps ≤ max_ranges ∧ total_bytes ≤ 1073741824, None ⇒ true } }
+    requires { (length buf.now ≤ 8192) × (entity_len ≤ 1073741824) × (max_ranges ≤ 64) }
+    ensures {
+        (ranges : ℕ) → (overlaps : ℕ) → (total_bytes : ℕ) → result ≡ Some (ranges, overlaps, total_bytes) → (specs.range_count_within_cap_spec ranges max_ranges ≡ true) × (overlaps ≤ max_ranges)
+        × (total_bytes ≤ 1073741824)
+    }
 {
     let n = buf.len();
     if entity_len == 0 || n < 7 { return None; }
@@ -2335,7 +2304,7 @@ pub fn range_header_multi_spec_resolve_loop(buf: &[u8], entity_len: usize, max_r
 #[total]
 pub fn uri_percent_decode_and_canonicalize_loop(buf: &[u8], reject_encoded_slash: bool) -> Option<(usize, usize)>
     requires { length buf.now ≤ 16384 }
-    ensures { match result { Some((decoded_len, escapes)) ⇒ specs.uri_percent_decode_len_spec(decoded_len, buf.len()) ∧ escapes ≤ buf.len(), None ⇒ true } }
+    ensures { (decoded_len : ℕ) → (escapes : ℕ) → result ≡ Some (decoded_len, escapes) → (specs.uri_percent_decode_len_spec decoded_len (length buf.now) ≡ true) × (escapes ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -2374,8 +2343,8 @@ pub fn uri_percent_decode_and_canonicalize_loop(buf: &[u8], reject_encoded_slash
 /// (`marbhttp-header-secure/src/redirect.rs`, `marbhttp-header-secure/src/origin.rs`).
 #[total]
 pub fn uri_origin_and_redirect_policy_walk_loop(buf: &[u8], max_hops: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 16384 ∧ max_hops ≤ 32 }
-    ensures { match result { Some((hops, cross_origin)) ⇒ specs.uri_redirect_hops_valid_spec(hops, max_hops) ∧ cross_origin ≤ hops, None ⇒ true } }
+    requires { (length buf.now ≤ 16384) × (max_hops ≤ 32) }
+    ensures { (hops : ℕ) → (cross_origin : ℕ) → result ≡ Some (hops, cross_origin) → (specs.uri_redirect_hops_valid_spec hops max_hops ≡ true) × (cross_origin ≤ hops) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -4116,8 +4085,8 @@ pub fn uri_f8_redirect_origin_uri_port_norm_fsm_loop(ops: &[u8], sizes: &[usize]
 /// (`marbhttp-header-secure/src/uri.rs::parse_port_u16`).
 #[total]
 pub fn uri_ipv6_authority_parse_kernel(auth: &[u8]) -> Option<(usize, u16)>
-    requires { specs.uri_v6_in_spec (length auth) ≡ true }
-    ensures { (hend : usize) → (port : u16) → result ≡ Some (hend, port) → specs.uri_v6_res_spec hend (length auth) ≡ true }
+    requires { specs.uri_v6_in_spec (length auth.now) ≡ true }
+    ensures { (hend : ℕ) → (port : ℕ) → result ≡ Some (hend, port) → specs.uri_v6_res_spec hend (length auth.now) ≡ true }
 {
     let n = auth.len();
     if n < 3 || auth[0] != b'[' {
@@ -4173,8 +4142,8 @@ pub fn uri_ipv6_authority_parse_kernel(auth: &[u8]) -> Option<(usize, u16)>
 /// (`marbhttp-header-secure/src/uri.rs::scheme_valid`).
 #[total]
 pub fn uri_scheme_rfc3986_validate_kernel(scheme: &[u8]) -> Option<usize>
-    requires { specs.uri_sch_in_spec (length scheme) ≡ true }
-    ensures { (l : usize) → result ≡ Some l → specs.uri_sch_res_spec l (length scheme) ≡ true }
+    requires { specs.uri_sch_in_spec (length scheme.now) ≡ true }
+    ensures { (l : ℕ) → result ≡ Some l → specs.uri_sch_res_spec l (length scheme.now) ≡ true }
 {
     let n = scheme.len();
     if n == 0 || n > 64 {
@@ -4203,8 +4172,8 @@ pub fn uri_scheme_rfc3986_validate_kernel(scheme: &[u8]) -> Option<usize>
 /// (`marbhttp-header-secure/src/range.rs::ResolvedByteRange`).
 #[total]
 pub fn range_bytes_list_resolve_kernel(starts: &[u64], ends: &[u64], total_len: u64) -> Option<(u64, usize)>
-    requires { specs.rng_lst_in_spec (length starts) (length ends) ≡ true }
-    ensures { (cov : u64) → (cnt : usize) → result ≡ Some (cov, cnt) → specs.rng_lst_res_spec cnt (length starts) ≡ true }
+    requires { specs.rng_lst_in_spec (length starts.now) (length ends.now) ≡ true }
+    ensures { (cov : ℕ) → (cnt : ℕ) → result ≡ Some (cov, cnt) → specs.rng_lst_res_spec cnt (length starts.now) ≡ true }
 {
     let n = starts.len();
     if n == 0 || n != ends.len() || total_len == 0 {
@@ -4230,8 +4199,8 @@ pub fn range_bytes_list_resolve_kernel(starts: &[u64], ends: &[u64], total_len: 
 /// (`marbhttp-header-secure/src/range.rs::ContentRange`).
 #[total]
 pub fn content_range_header_parse_kernel(hdr: &[u8]) -> Option<(u64, u64, u64)>
-    requires { specs.crng_in_spec (length hdr) ≡ true }
-    ensures { (s : u64) → (e : u64) → (t : u64) → result ≡ Some (s, e, t) → specs.crng_res_spec s e t ≡ true }
+    requires { specs.crng_in_spec (length hdr.now) ≡ true }
+    ensures { (s : ℕ) → (e : ℕ) → (t : ℕ) → result ≡ Some (s, e, t) → specs.crng_res_spec s e t ≡ true }
 {
     let n = hdr.len();
     if n < 9 || hdr[0] != b'b' || hdr[1] != b'y' || hdr[2] != b't' || hdr[3] != b'e' || hdr[4] != b's' || hdr[5] != b' ' {
@@ -4278,7 +4247,7 @@ pub fn content_range_header_parse_kernel(hdr: &[u8]) -> Option<(u64, u64, u64)>
 #[total]
 pub fn link_header_entries_scan_kernel(hdr: &[u8], max_links: usize) -> Option<(usize, usize)>
     requires { specs.lnk_cap_spec max_links ≡ true }
-    ensures { (cnt : usize) → (p : usize) → result ≡ Some (cnt, p) → specs.lnk_res_spec cnt max_links p (length hdr) ≡ true }
+    ensures { (cnt : ℕ) → (p : ℕ) → result ≡ Some (cnt, p) → specs.lnk_res_spec cnt max_links p (length hdr.now) ≡ true }
 {
     let n = hdr.len();
     let mut pos: usize = 0;
@@ -4323,8 +4292,8 @@ pub fn redirect_origin_relation_classify_kernel(
     src_port: u16,
     dst_port: u16,
 ) -> Option<u8>
-    requires { specs.redir_in_spec (length src_host) (length dst_host) ≡ true }
-    ensures { (rel : u8) → result ≡ Some rel → specs.redir_res_spec rel ≡ true }
+    requires { specs.redir_in_spec (length src_host.now) (length dst_host.now) ≡ true }
+    ensures { (rel : ℕ) → result ≡ Some rel → specs.redir_res_spec rel ≡ true }
 {
     let sn = src_host.len();
     let dn = dst_host.len();
@@ -4355,7 +4324,7 @@ pub fn redirect_origin_relation_classify_kernel(
 #[total]
 pub fn origin_frame_payload_scan_kernel(payload: &[u8], max_origins: usize) -> Option<(usize, usize)>
     requires { specs.orig_cap_spec max_origins ≡ true }
-    ensures { (cnt : usize) → (p : usize) → result ≡ Some (cnt, p) → specs.orig_res_spec cnt max_origins p (length payload) ≡ true }
+    ensures { (cnt : ℕ) → (p : ℕ) → result ≡ Some (cnt, p) → specs.orig_res_spec cnt max_origins p (length payload.now) ≡ true }
 {
     let n = payload.len();
     let mut pos: usize = 0;
@@ -4382,8 +4351,8 @@ pub fn origin_frame_payload_scan_kernel(payload: &[u8], max_origins: usize) -> O
 /// (`marbhttp-header-secure/src/uri.rs::pchar_valid`).
 #[total]
 pub fn uri_query_pchar_validate_kernel(query: &[u8]) -> Option<(usize, usize)>
-    requires { specs.uri_q_in_spec (length query) ≡ true }
-    ensures { (len : usize) → (pct : usize) → result ≡ Some (len, pct) → specs.uri_q_res_spec len (length query) ≡ true }
+    requires { specs.uri_q_in_spec (length query.now) ≡ true }
+    ensures { (len : ℕ) → (pct : ℕ) → result ≡ Some (len, pct) → specs.uri_q_res_spec len (length query.now) ≡ true }
 {
     let n = query.len();
     let mut pos: usize = 0;
@@ -4416,8 +4385,8 @@ pub fn uri_query_pchar_validate_kernel(query: &[u8]) -> Option<(usize, usize)>
 /// (`marbhttp-header/src/simd/uri_range.rs::dec_range_u64`).
 #[total]
 pub fn range_ascii_u64_pair_parse_kernel(spec: &[u8]) -> Option<(u64, u64)>
-    requires { specs.rng_u64_in_spec (length spec) ≡ true }
-    ensures { (a : u64) → (b : u64) → result ≡ Some (a, b) → specs.rng_u64_res_spec a b ≡ true }
+    requires { specs.rng_u64_in_spec (length spec.now) ≡ true }
+    ensures { (a : ℕ) → (b : ℕ) → result ≡ Some (a, b) → specs.rng_u64_res_spec a b ≡ true }
 {
     let n = spec.len();
     if n < 3 {
@@ -4458,8 +4427,8 @@ pub fn range_ascii_u64_pair_parse_kernel(spec: &[u8]) -> Option<(u64, u64)>
 /// (`marbhttp-header-secure/src/uri.rs::scheme_valid`).
 #[total]
 pub fn uri_host_regname_validate_kernel(host: &[u8]) -> Option<(usize, usize)>
-    requires { specs.uri_hn_in_spec (length host) ≡ true }
-    ensures { (l : usize) → (dots : usize) → result ≡ Some (l, dots) → specs.uri_hn_res_spec l (length host) ≡ true }
+    requires { specs.uri_hn_in_spec (length host.now) ≡ true }
+    ensures { (l : ℕ) → (dots : ℕ) → result ≡ Some (l, dots) → specs.uri_hn_res_spec l (length host.now) ≡ true }
 {
     let n = host.len();
     if n == 0 || n > 253 {
@@ -4493,8 +4462,8 @@ pub fn uri_host_regname_validate_kernel(host: &[u8]) -> Option<(usize, usize)>
 /// (`marbhttp-header-secure/src/range.rs::ResolvedByteRange`).
 #[total]
 pub fn range_suffix_bytes_parse_kernel(spec: &[u8], total_len: u64) -> Option<(u64, u64)>
-    requires { specs.rng_suf_in_spec (length spec) ≡ true }
-    ensures { (s : u64) → (e : u64) → result ≡ Some (s, e) → specs.rng_suf_res_spec s e ≡ true }
+    requires { specs.rng_suf_in_spec (length spec.now) ≡ true }
+    ensures { (s : ℕ) → (e : ℕ) → result ≡ Some (s, e) → specs.rng_suf_res_spec s e ≡ true }
 {
     let n = spec.len();
     if n < 2 || spec[0] != b'-' || total_len == 0 {
@@ -5502,8 +5471,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/uri.rs::pchar_valid`).
     #[total]
     pub fn uri_remove_dot_segments_into_slice(path: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.uri_dot_in_spec (length path) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.uri_dot_out_spec w (length out.old) ≡ true }
+        requires { specs.uri_dot_in_spec (length path.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.uri_dot_out_spec w (length out.old) ≡ true }
     {
         let n = path.len();
         let cap = out.len();
@@ -5559,8 +5528,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/uri.rs::pchar_valid`).
     #[total]
     pub fn uri_percent_upper_norm_into_slice(src: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.uri_pnorm_in_spec (length src) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.uri_pnorm_out_spec w (length out.old) ≡ true }
+        requires { specs.uri_pnorm_in_spec (length src.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.uri_pnorm_out_spec w (length out.old) ≡ true }
     {
         let n = src.len();
         let cap = out.len();
@@ -5602,8 +5571,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/origin.rs::write_payload_into_slice`).
     #[total]
     pub fn origin_entry_encode_into_slice(origin: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.orig_enc_in_spec (length origin) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.orig_enc_out_spec w (length out.old) ≡ true }
+        requires { specs.orig_enc_in_spec (length origin.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.orig_enc_out_spec w (length out.old) ≡ true }
     {
         let n = origin.len();
         let cap = out.len();

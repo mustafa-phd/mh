@@ -58,7 +58,7 @@ from Rattle.simd_header_contracts.crate.given use
     simd_swar8_crlf_line_framer_loop-given,
     simd_swar8_uri_unreserved_and_escape_loop-given
 from Rattle.simd_header_contracts.specs use find_colon_or_eol_go, find_colon_or_eol_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌+◌, ◌*◌, ◌>◌, ◌≥◌, take, true, false, None
 from native.List use get_elem?
 from Rattle.simd_header_contracts.crate.given use
     w12f_simd_find_first_crlf_swar8_exec-given,
@@ -164,17 +164,10 @@ simd_crlf_line_offsets_scan_loop = record {
 
 abbrev pub simd_form_unquoted_run_scan {𝓁} : simd_form_unquoted_run_scan-given {𝓁, _}
 simd_form_unquoted_run_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  simd_uq = λ now. (now.pos ≤ now.n);
+  simd_uq-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub simd_swar8_header_block_index_loop {𝓁} : simd_swar8_header_block_index_loop-given {𝓁, _}

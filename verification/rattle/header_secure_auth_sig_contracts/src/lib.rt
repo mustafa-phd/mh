@@ -68,12 +68,7 @@ pub fn validate_cookie_chips_and_prefixes(
     ensures { is_host_prefix ≡ true → is_secure ≡ false → result ≡ false }
     ensures { is_host_prefix ≡ true → has_domain ≡ true → result ≡ false }
     ensures { is_host_prefix ≡ true → is_root_path ≡ false → result ≡ false }
-    ensures {
-        (is_partitioned ≡ false ⊎ is_secure ≡ true)
-        → (is_secure_prefix ≡ false ⊎ is_secure ≡ true)
-        → (is_host_prefix ≡ false ⊎ ((is_secure ≡ true) × (has_domain ≡ false) × (is_root_path ≡ true)))
-        → result ≡ true
-    }
+    ensures { (is_partitioned ≡ false ⊎ is_secure ≡ true) → (is_secure_prefix ≡ false ⊎ is_secure ≡ true) → (is_host_prefix ≡ false ⊎ ((is_secure ≡ true) × (has_domain ≡ false) × (is_root_path ≡ true))) → result ≡ true }
 {
     if is_partitioned && !is_secure {
         return false;
@@ -90,9 +85,7 @@ pub fn validate_cookie_chips_and_prefixes(
 /// Checks whether a byte is a valid ASCII hex digit (`0-9`, `A-F`, `a-f`).
 #[total]
 pub fn is_ascii_hex_byte(b: u8) -> bool
-    ensures {
-        result ≡ ((leb 48 b && leb b 57) || (leb 65 b && leb b 70) || (leb 97 b && leb b 102))
-    }
+    ensures { result ≡ ((leb 48 b && leb b 57) || (leb 65 b && leb b 70) || (leb 97 b && leb b 102)) }
 {
     (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
 }
@@ -125,10 +118,7 @@ pub fn validate_percent_encoding_slice(buf: &[u8]) -> bool
 pub fn validate_http_sig_covered_ids(ids: &[u64]) -> bool
     ensures exact { result ≡ specs.valid_http_sig_ids_spec ids.now }
     ensures cap_rejected { length ids.now > 64 → result ≡ false }
-    ensures distinct {
-        result ≡ true → (i j : ℕ) → i < j → j < length ids.now
-        → item_at ids.now i ≢ item_at ids.now j
-    }
+    ensures distinct { result ≡ true → (i j : ℕ) → i < j → j < length ids.now → item_at ids.now i ≢ item_at ids.now j }
 {
     let n = ids.len();
     if n > 64 {
@@ -349,10 +339,7 @@ pub fn http_sig_window_not_expired(now_secs: u64, created: u64, expires: u64) ->
 #[total]
 pub fn validate_basic_no_ctl_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.all_non_ctl_bytes buf.now }
-    ensures clean {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → (32 ≤ b) × (b ≢ 127)
-    }
+    ensures clean { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → (32 ≤ b) × (b ≢ 127) }
 {
     let n = buf.len();
     let mut i: usize = 0;
@@ -659,9 +646,7 @@ pub fn classify_auth_scheme_tag(buf: &[u8]) -> u8
 pub fn constant_time_eq_prefix_diff(a: &[u8], b: &[u8]) -> u8
     requires { length a.now ≡ length b.now }
     ensures exact { result ≡ specs.xor_or_fold_spec a.now b.now }
-    ensures zero_iff_eq {
-        result ≡ 0 → (j : ℕ) → j < length a.now → item_at a.now j ≡ item_at b.now j
-    }
+    ensures zero_iff_eq { result ≡ 0 → (j : ℕ) → j < length a.now → item_at a.now j ≡ item_at b.now j }
 {
     let n = a.len();
     let mut diff: u8 = 0;
@@ -890,10 +875,7 @@ pub fn validate_http_sig_base_lines(buf: &[u8]) -> Option<usize>
 #[total]
 pub fn parse_authorization_scheme_split(buf: &[u8]) -> Option<(usize, usize)>
     ensures { length buf.now ≡ 0 → result ≡ None }
-    ensures {
-        (se ps : ℕ) → result ≡ Some (se, ps)
-        → (0 < se) × (se < ps) × (ps ≤ length buf.now)
-    }
+    ensures { (se ps : ℕ) → result ≡ Some (se, ps) → (0 < se) × (se < ps) × (ps ≤ length buf.now) }
 {
     let n = buf.len();
     let se = scan_auth_scheme_end(buf);
@@ -997,10 +979,7 @@ pub fn validate_digest_qop_token(buf: &[u8]) -> bool
 #[total]
 pub fn validate_basic_user_no_colon(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.all_valid_basic_user_bytes buf.now }
-    ensures clean {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → (32 ≤ b) × (b ≢ 58) × (b ≢ 127)
-    }
+    ensures clean { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → (32 ≤ b) × (b ≢ 58) × (b ≢ 127) }
 {
     let n = buf.len();
     let mut i: usize = 0;
@@ -1039,10 +1018,7 @@ pub fn basic_encoded_wire_len(user_len: usize, pass_len: usize) -> Option<usize>
 pub fn validate_auth_param_name_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.is_valid_tchar_token_spec buf.now }
     ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
-    ensures all_tchar {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_tchar_spec b ≡ true
-    }
+    ensures all_tchar { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_tchar_spec b ≡ true }
 {
     let n = buf.len();
     if n == 0 {
@@ -1137,10 +1113,7 @@ pub fn http_sig_base_total_len(
 pub fn validate_http_sig_keyid_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.is_valid_sig_keyid_spec buf.now }
     ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
-    ensures clean {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_sig_keyid_byte_spec b ≡ true
-    }
+    ensures clean { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_sig_keyid_byte_spec b ≡ true }
 {
     let n = buf.len();
     if n == 0 {
@@ -1189,10 +1162,7 @@ pub fn decode_base64_sextet(b: u8) -> Option<u8>
 pub fn validate_digest_hex_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.is_valid_hex_token_spec buf.now }
     ensures empty_rejected { length buf.now ≡ 0 → result ≡ false }
-    ensures all_hex {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_hex_byte b ≡ true
-    }
+    ensures all_hex { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_hex_byte b ≡ true }
 {
     let n = buf.len();
     if n == 0 {
@@ -1303,10 +1273,7 @@ pub fn validate_digest_algorithm_tag(buf: &[u8]) -> u8
 #[total]
 pub fn parse_basic_authorization_bounds(buf: &[u8]) -> Option<(usize, usize)>
     ensures { length buf.now < 7 → result ≡ None }
-    ensures {
-        (ps pe : ℕ) → result ≡ Some (ps, pe)
-        → (6 ≤ ps) × (ps < pe) × (pe ≤ length buf.now)
-    }
+    ensures { (ps pe : ℕ) → result ≡ Some (ps, pe) → (6 ≤ ps) × (ps < pe) × (pe ≤ length buf.now) }
 {
     let n = buf.len();
     if n < 7 {
@@ -1421,10 +1388,7 @@ pub fn validate_http_sig_component_param_key(buf: &[u8]) -> u8
 #[total]
 pub fn parse_http_sig_entry_prefix(buf: &[u8], start: usize) -> Option<(usize, usize)>
     requires { start ≤ length buf.now }
-    ensures {
-        (le op : ℕ) → result ≡ Some (le, op)
-        → (start < le) × (le + 1 ≡ op) × (op < length buf.now)
-    }
+    ensures { (le op : ℕ) → result ≡ Some (le, op) → (start < le) × (le + 1 ≡ op) × (op < length buf.now) }
 {
     let n = buf.len();
     let le = match scan_http_sig_label_end(buf, start) {
@@ -1443,10 +1407,7 @@ pub fn parse_http_sig_entry_prefix(buf: &[u8], start: usize) -> Option<(usize, u
 #[total]
 pub fn validate_http_sig_tag_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.all_sig_keyid_bytes buf.now }
-    ensures clean {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_sig_keyid_byte_spec b ≡ true
-    }
+    ensures clean { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_sig_keyid_byte_spec b ≡ true }
 {
     let n = buf.len();
     let mut i: usize = 0;
@@ -1569,10 +1530,7 @@ pub fn auth_quoted_unescaped_len(buf: &[u8]) -> Option<usize>
 /// matching `marbhttp-header-secure/src/auth.rs::BasicCredentials`.
 #[total]
 pub fn basic_decoded_cred_split(buf: &[u8]) -> Option<(usize, usize)>
-    ensures {
-        (col plen : ℕ) → result ≡ Some (col, plen)
-        → (col < length buf.now) × (col + 1 + plen ≡ length buf.now)
-    }
+    ensures { (col plen : ℕ) → result ≡ Some (col, plen) → (col < length buf.now) × (col + 1 + plen ≡ length buf.now) }
 {
     if !validate_basic_no_ctl_slice(buf) {
         return None;
@@ -1916,10 +1874,7 @@ pub fn validate_http_sig_sfv_int_abs(abs_val: u64) -> bool
 #[total]
 pub fn validate_http_sig_field_name_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.is_valid_lower_tchar_spec buf.now }
-    ensures clean {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_lower_tchar_spec b ≡ true
-    }
+    ensures clean { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → specs.is_lower_tchar_spec b ≡ true }
 {
     let n = buf.len();
     if n == 0 {
@@ -1958,10 +1913,7 @@ pub fn validate_http_sig_field_name_slice(buf: &[u8]) -> bool
 #[total]
 pub fn http_sig_value_no_crlf_slice(buf: &[u8]) -> bool
     ensures exact { result ≡ specs.all_no_crlf_bytes buf.now }
-    ensures clean {
-        result ≡ true → (j : ℕ) → j < length buf.now
-        → (b : ℕ) → item_at buf.now j ≡ Some b → (b ≢ 13) × (b ≢ 10)
-    }
+    ensures clean { result ≡ true → (j : ℕ) → j < length buf.now → (b : ℕ) → item_at buf.now j ≡ Some b → (b ≢ 13) × (b ≢ 10) }
 {
     let n = buf.len();
     let mut i: usize = 0;
@@ -1981,10 +1933,7 @@ pub fn http_sig_value_no_crlf_slice(buf: &[u8]) -> bool
 #[total]
 pub fn parse_http_sig_byte_seq_bounds(buf: &[u8], start: usize) -> Option<(usize, usize, usize)>
     requires { start ≤ length buf.now }
-    ensures {
-        (bs be nx : ℕ) → result ≡ Some (bs, be, nx)
-        → (start + 1 ≡ bs) × (bs ≤ be) × (be + 1 ≡ nx) × (nx ≤ length buf.now)
-    }
+    ensures { (bs be nx : ℕ) → result ≡ Some (bs, be, nx) → (start + 1 ≡ bs) × (bs ≤ be) × (be + 1 ≡ nx) × (nx ≤ length buf.now) }
 {
     let n = buf.len();
     if start >= n || buf[start] != 58 {
@@ -2052,7 +2001,7 @@ pub fn http_sig_covered_count_accept(current: usize) -> Option<usize>
 /// `;req` parameter, matching `marbhttp-header-secure/src/http_sig.rs::DerivedComponent`.
 #[total]
 pub fn http_sig_derived_allows_req(derived_tag: u8) -> bool
-    ensures { result ≡ true ↔ (1 ≤ derived_tag) × (derived_tag ≤ 8) }
+    ensures { (result ≡ true ↔ (1 ≤ derived_tag)) × (derived_tag ≤ 8) }
     ensures { derived_tag ≡ 9 → result ≡ false }
     ensures { derived_tag ≡ 0 → result ≡ false }
     ensures { derived_tag > 9 → result ≡ false }
@@ -2644,41 +2593,27 @@ pub fn http_sig_alg_token_validate(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+        let start = pos;
+        'sig_alg_tok: while pos < n && buf[pos] != b',' {
+            let b = buf[pos];
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-';
+            if !ok {
                 return None;
             }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 44u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 128 {
-                return None;
-            }
-            scan_i += 1;
+            pos += 1;
         }
-        if quoted {
+        let tok_len = pos - start;
+        if tok_len < 4 || tok_len > 32 {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        if pos < n && buf[pos] == b',' {
+            pos += 1;
+        }
+        if tok_len > max_total_bytes - total_payload {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += tok_len;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -2709,41 +2644,30 @@ pub fn http_sig_derived_comp_validate(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 32u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 256 {
-                return None;
-            }
-            scan_i += 1;
-        }
-        if quoted {
+        if buf[pos] != b'@' {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        let start = pos;
+        pos += 1;
+        'sig_drv_nm: while pos < n && buf[pos] != b' ' && buf[pos] != b';' {
+            let b = buf[pos];
+            if !((b >= b'a' && b <= b'z') || b == b'-') {
+                return None;
+            }
+            pos += 1;
+        }
+        let clen = pos - start;
+        if clen < 5 || clen > 24 {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
+        if pos < n {
+            pos += 1;
         }
+        if clen > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += clen;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -2774,41 +2698,28 @@ pub fn http_sig_field_comp_name_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
+        let start = pos;
+        'sig_fld_nm: while pos < n && buf[pos] != b',' && buf[pos] != b' ' {
+            let b = buf[pos];
+            let lower_tok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+                || b == b'-' || b == b'_' || b == b'.' || b == b'*';
+            if !lower_tok {
                 return None;
             }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 44u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 256 {
-                return None;
-            }
-            scan_i += 1;
+            pos += 1;
         }
-        if quoted {
+        let flen = pos - start;
+        if flen == 0 || flen > 64 {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        'sig_fld_sep: while pos < n && (buf[pos] == b',' || buf[pos] == b' ') {
+            pos += 1;
+        }
+        if flen > max_total_bytes - total_payload {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += flen;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -2839,41 +2750,40 @@ pub fn http_sig_sfv_str_escape_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
+        if buf[pos] != b'"' {
+            return None;
+        }
+        pos += 1;
+        let mut unescaped: usize = 0;
+        let mut closed = false;
+        'sig_sfv_str: while pos < n {
+            let b = buf[pos];
+            pos += 1;
             if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 34u8 {
-                saw_delim = true;
+                closed = true;
                 break;
             }
-            if scan_i - seg_start >= 4096 {
+            if b == b'\\' {
+                if pos >= n {
+                    return None;
+                }
+                let esc = buf[pos];
+                if esc != b'"' && esc != b'\\' {
+                    return None;
+                }
+                pos += 1;
+            } else if b < 0x20 || b > 0x7E {
                 return None;
             }
-            scan_i += 1;
+            if unescaped < max_total_bytes {
+                unescaped += 1;
+            }
         }
-        if quoted {
+        if !closed || unescaped > max_total_bytes - total_payload {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
-            return None;
-        }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
+        total_payload += unescaped;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -3638,7 +3548,7 @@ pub fn rfc9421_sig_base_lines_build_loop(
 #[total]
 pub fn rfc9421_sig_params_timestamp_and_alg_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
     requires { length buf.now ≤ 8192 }
-    ensures { match result { Some((params, flags)) ⇒ params ≤ 32 ∧ flags ≤ 31, None ⇒ true } }
+    ensures { (params : ℕ) → (flags : ℕ) → result ≡ Some (params, flags) → (params ≤ 32) × (flags ≤ 31) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -3717,7 +3627,7 @@ pub fn rfc9421_sig_params_timestamp_and_alg_fsm_loop(buf: &[u8]) -> Option<(usiz
 #[total]
 pub fn auth_bearer_and_basic_scheme_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
     requires { length buf.now ≤ 16384 }
-    ensures { match result { Some((scheme_id, cred_len)) ⇒ scheme_id ≤ 3 ∧ cred_len ≤ buf.len(), None ⇒ true } }
+    ensures { (scheme_id : ℕ) → (cred_len : ℕ) → result ≡ Some (scheme_id, cred_len) → (scheme_id ≤ 3) × (cred_len ≤ length buf.now) }
 {
     let n = buf.len();
     if n < 3 { return None; }
@@ -3758,7 +3668,7 @@ pub fn auth_bearer_and_basic_scheme_fsm_loop(buf: &[u8]) -> Option<(usize, usize
 #[total]
 pub fn w3c_traceparent_and_tracestate_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
     requires { length buf.now ≤ 4096 }
-    ensures { match result { Some((version, flags)) ⇒ version < 255 ∧ flags ≤ 255, None ⇒ true } }
+    ensures { (version : ℕ) → (flags : ℕ) → result ≡ Some (version, flags) → version < 255 × flags ≤ 255 }
 {
     let n = buf.len();
     if n != 55 { return None; }
@@ -3790,8 +3700,8 @@ pub fn w3c_traceparent_and_tracestate_fsm_loop(buf: &[u8]) -> Option<(usize, usi
 /// RFC 9110 token keys and member count limits (`marbhttp-header-secure/src/baggage.rs`).
 #[total]
 pub fn w3c_baggage_list_members_fsm_loop(buf: &[u8], max_members: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 8192 ∧ max_members ≤ 180 }
-    ensures { match result { Some((members, props)) ⇒ members ≤ max_members ∧ props ≤ buf.len(), None ⇒ true } }
+    requires { (length buf.now ≤ 8192) × (max_members ≤ 180) }
+    ensures { (members : ℕ) → (props : ℕ) → result ≡ Some (members, props) → (members ≤ max_members) × (props ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -6080,8 +5990,8 @@ pub fn auth_f8_write_claimed_or_atomic_sink_fsm_loop(ops: &[u8], sizes: &[usize]
 /// (`marbhttp-header-secure/src/auth.rs::AuthScheme`).
 #[total]
 pub fn auth_bearer_token68_validate_kernel(tok: &[u8]) -> Option<usize>
-    requires { specs.au_b68_in_spec (length tok) ≡ true }
-    ensures { (l : usize) → result ≡ Some l → specs.au_b68_res_spec l (length tok) ≡ true }
+    requires { specs.au_b68_in_spec (length tok.now) ≡ true }
+    ensures { (l : ℕ) → result ≡ Some l → specs.au_b68_res_spec l (length tok.now) ≡ true }
 {
     let n = tok.len();
     if n == 0 {
@@ -6115,7 +6025,7 @@ pub fn auth_bearer_token68_validate_kernel(tok: &[u8]) -> Option<usize>
 #[total]
 pub fn auth_digest_params_scan_kernel(hdr: &[u8], max_params: usize) -> Option<(usize, usize)>
     requires { specs.au_dig_cap_spec max_params ≡ true }
-    ensures { (cnt : usize) → (p : usize) → result ≡ Some (cnt, p) → specs.au_dig_res_spec cnt max_params p (length hdr) ≡ true }
+    ensures { (cnt : ℕ) → (p : ℕ) → result ≡ Some (cnt, p) → specs.au_dig_res_spec cnt max_params p (length hdr.now) ≡ true }
 {
     let n = hdr.len();
     let mut pos: usize = 0;
@@ -6164,7 +6074,7 @@ pub fn auth_digest_params_scan_kernel(hdr: &[u8], max_params: usize) -> Option<(
 #[total]
 pub fn httpsig_covered_components_scan_kernel(input: &[u8], max_comp: usize) -> Option<(usize, usize)>
     requires { specs.hs_cov_cap_spec max_comp ≡ true }
-    ensures { (cnt : usize) → (end : usize) → result ≡ Some (cnt, end) → specs.hs_cov_res_spec cnt max_comp end (length input) ≡ true }
+    ensures { (cnt : ℕ) → (end : ℕ) → result ≡ Some (cnt, end) → specs.hs_cov_res_spec cnt max_comp end (length input.now) ≡ true }
 {
     let n = input.len();
     if n < 2 || input[0] != b'(' {
@@ -6211,8 +6121,8 @@ pub fn httpsig_covered_components_scan_kernel(input: &[u8], max_comp: usize) -> 
 /// (`marbhttp-header-secure/src/sig_crypto.rs::ct_eq`).
 #[total]
 pub fn httpsig_ct_digest_compare_kernel(a: &[u8], b: &[u8]) -> Option<bool>
-    requires { specs.hs_ct_in_spec (length a) (length b) ≡ true }
-    ensures { (eq : bool) → result ≡ Some eq → specs.hs_ct_res_spec (length a) (length b) ≡ true }
+    requires { specs.hs_ct_in_spec (length a.now) (length b.now) ≡ true }
+    ensures { (eq : Bool) → result ≡ Some eq → specs.hs_ct_res_spec (length a.now) (length b.now) ≡ true }
 {
     let n = a.len();
     if n != b.len() {
@@ -6231,8 +6141,8 @@ pub fn httpsig_ct_digest_compare_kernel(a: &[u8], b: &[u8]) -> Option<bool>
 /// (`marbhttp-header-secure/src/http_sig.rs::SignatureAlgorithm`).
 #[total]
 pub fn httpsig_algorithm_classify_kernel(alg: &[u8]) -> Option<u8>
-    requires { specs.hs_alg_in_spec (length alg) ≡ true }
-    ensures { (id : u8) → result ≡ Some id → specs.hs_alg_res_spec id ≡ true }
+    requires { specs.hs_alg_in_spec (length alg.now) ≡ true }
+    ensures { (id : ℕ) → result ≡ Some id → specs.hs_alg_res_spec id ≡ true }
 {
     let n = alg.len();
     if n < 7 || n > 32 {
@@ -6264,7 +6174,7 @@ pub fn httpsig_algorithm_classify_kernel(alg: &[u8]) -> Option<u8>
 #[total]
 pub fn client_cert_sfv_der_len_kernel(hdr: &[u8], max_der: usize) -> Option<usize>
     requires { specs.cc_der_cap_spec max_der ≡ true }
-    ensures { (dl : usize) → result ≡ Some dl → specs.cc_der_res_spec dl max_der ≡ true }
+    ensures { (dl : ℕ) → result ≡ Some dl → specs.cc_der_res_spec dl max_der ≡ true }
 {
     let n = hdr.len();
     if n < 6 || hdr[0] != b':' || hdr[n - 1] != b':' {
@@ -7666,8 +7576,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/http_sig.rs::ComponentId`).
     #[total]
     pub fn httpsig_base_line_write_into_slice(comp: &[u8], val: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.hs_blw_in_spec (length comp) (length val) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.hs_blw_out_spec w (length out.old) ≡ true }
+        requires { specs.hs_blw_in_spec (length comp.now) (length val.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.hs_blw_out_spec w (length out.old) ≡ true }
     {
         let clen = comp.len();
         let vlen = val.len();

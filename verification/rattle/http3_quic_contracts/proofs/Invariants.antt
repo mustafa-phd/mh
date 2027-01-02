@@ -112,7 +112,7 @@ from Rattle.http3_quic_contracts.crate.given use
     wt_flow_control_drain_credits-given,
     wt_stream_cap_batch_admit-given
 from Rattle.http3_quic_contracts.specs use is_monotone_noninc_from, is_monotone_noninc_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, false, None
 from native.List use get_elem?
 from Rattle.http3_quic_contracts.crate.given use
     w12_quic_ack_frame_encode_into-given,

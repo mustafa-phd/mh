@@ -98,7 +98,7 @@ from Rattle.h3_transport_quic_contracts.crate.given use
     slice_coalesced_quic_packets_count-given,
     quic_zero_rtt_policy_replay_scan-given
 from Rattle.h3_transport_quic_contracts.specs use decode_quic_varint_spec, decode_varint_bytes_go
-from RattleGenerated.Prelude use Some, drop, length, ◌+◌, ◌-◌, ◌^◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ◌+◌, ◌-◌, ◌^◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, false, None, ℕ
 from Rattle.h3_transport_quic_contracts.crate.given use
     w12_quic_path_migration_state_fsm_kernel-given,
     w12_quic_bbr_pacing_gain_fsm_kernel-given,
@@ -295,17 +295,8 @@ h3_settings_frame_pairs_scan_loop = record {
 
 abbrev pub quic_zero_rtt_policy_replay_scan {𝓁} : quic_zero_rtt_policy_replay_scan-given {𝓁, _}
 quic_zero_rtt_policy_replay_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub quic_varint_sequence_decode_loop {𝓁} : quic_varint_sequence_decode_loop-given {𝓁, _}
@@ -1075,8 +1066,8 @@ w12_quic_path_challenge_response_encode_into = record {
 
 abbrev pub w12_quic_stream_frame_encode_into {𝓁} : w12_quic_stream_frame_encode_into-given {𝓁, _}
 w12_quic_stream_frame_encode_into = record {
-  w12_qsf_cp = λ now. (now.i ≤ length now.data.now) × (now.pos ≤ length now.out.old);
-  w12_qsf_cp-measure = λ now. length now.data - now.i;
+  w12_qsf_cp = λ now. (now.i ≤ length now.bytes.now) × (now.pos ≤ length now.out.old);
+  w12_qsf_cp-measure = λ now. length now.bytes - now.i;
 }
 
 abbrev pub w12_quic_packet_threshold_loss_detect_kernel {𝓁} : w12_quic_packet_threshold_loss_detect_kernel-given {𝓁, _}

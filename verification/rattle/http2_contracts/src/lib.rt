@@ -175,10 +175,7 @@ pub fn h2_stream_cap_admit(active: u32, max_concurrent: u32) -> Option<u32>
 #[total]
 pub fn decode_h2_frame_header_slice(buf: &[u8]) -> Option<(u32, u8, u8, u32)>
     ensures { length buf.now < 9 → result ≡ None }
-    ensures {
-        (len ty fl sid : _) → result ≡ Some (len, ty, fl, sid)
-        → (len ≤ 16777215) × (sid ≤ 2147483647)
-    }
+    ensures { (len ty fl sid : _) → result ≡ Some (len, ty, fl, sid) → (len ≤ 16777215) × (sid ≤ 2147483647) }
 {
     if buf.len() < 9 {
         return None;
@@ -204,10 +201,7 @@ pub fn strip_h2_frame_padding_bounds(
 ) -> Option<usize>
     ensures { padded ≡ false → result ≡ Some payload_len }
     ensures { padded ≡ true → payload_len < pad_len + 1 → result ≡ None }
-    ensures {
-        padded ≡ true → pad_len + 1 ≤ payload_len
-        → result ≡ Some (payload_len - 1 - pad_len)
-    }
+    ensures { padded ≡ true → pad_len + 1 ≤ payload_len → result ≡ Some (payload_len - 1 - pad_len) }
 {
     if !padded {
         return Some(payload_len);
@@ -227,10 +221,7 @@ pub fn strip_h2_frame_padding_bounds(
 pub fn scan_h2_frames_batch_count(buf: &[u8], max_frame_size: u32) -> Option<(usize, usize)>
     requires { 16384 ≤ max_frame_size }
     requires { max_frame_size ≤ 16777215 }
-    ensures {
-        (cnt consumed : ℕ) → result ≡ Some (cnt, consumed)
-        → (cnt ≤ consumed) × (consumed ≤ length buf.now)
-    }
+    ensures { (cnt consumed : ℕ) → result ≡ Some (cnt, consumed) → (cnt ≤ consumed) × (consumed ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -873,41 +864,25 @@ pub fn h2_client_preface_verify_scan(
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 10u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 256 {
-                return None;
-            }
-            scan_i += 1;
-        }
-        if quoted {
+        if n - pos < 24 {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        let ok0 = buf[pos] == b'P' && buf[pos + 1] == b'R' && buf[pos + 2] == b'I' && buf[pos + 3] == b' ';
+        let ok1 = buf[pos + 4] == b'*' && buf[pos + 5] == b' ' && buf[pos + 6] == b'H' && buf[pos + 7] == b'T';
+        let ok2 = buf[pos + 8] == b'T' && buf[pos + 9] == b'P' && buf[pos + 10] == b'/' && buf[pos + 11] == b'2';
+        let ok3 = buf[pos + 12] == b'.' && buf[pos + 13] == b'0' && buf[pos + 14] == b'\n' && buf[pos + 15] == b'\n';
+        let ok4 = buf[pos + 16] == b'\n' && buf[pos + 17] == b'\n' && buf[pos + 18] == b'S' && buf[pos + 19] == b'M';
+        let ok5 = buf[pos + 20] == b'\n' && buf[pos + 21] == b'\n' && buf[pos + 22] == b'\n' && buf[pos + 23] == b'\n';
+        if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
+        if n - pos < 24 { return None; }
+        pos += 24;
+        if 24 > max_total_bytes - total_payload {
+            return None;
         }
+        total_payload += 24;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -1264,8 +1239,8 @@ pub fn h2_stream_rst_goaway_lifecycle_loop(
 /// stream scheduler audit (`marbhttp-h2/src/frame.rs`, `marbhttp-h2/src/sched.rs`).
 #[total]
 pub fn h2_stream_priority_and_weight_fsm_loop(buf: &[u8], max_updates: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 32768 ∧ max_updates ≤ 512 }
-    ensures { match result { Some((updates, highest_urg)) ⇒ updates ≤ max_updates ∧ highest_urg ≤ 7, None ⇒ true } }
+    requires { (length buf.now ≤ 32768) × (max_updates ≤ 512) }
+    ensures { (updates : ℕ) → (highest_urg : ℕ) → result ≡ Some (updates, highest_urg) → (updates ≤ max_updates) × (highest_urg ≤ 7) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1293,8 +1268,8 @@ pub fn h2_stream_priority_and_weight_fsm_loop(buf: &[u8], max_updates: usize) ->
 /// `marbhttp-h2/src/lifecycle.rs`).
 #[total]
 pub fn h2_data_padding_and_end_stream_fsm_loop(buf: &[u8], init_win: usize) -> Option<(usize, usize, usize)>
-    requires { length buf.now ≤ 65536 ∧ init_win ≤ 2147483647 }
-    ensures { match result { Some((data_bytes, rem_win, closed)) ⇒ data_bytes ≤ buf.len() ∧ rem_win ≤ init_win ∧ closed ≤ 1, None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (init_win ≤ 2147483647) }
+    ensures { (data_bytes : ℕ) → (rem_win : ℕ) → (closed : ℕ) → result ≡ Some (data_bytes, rem_win, closed) → (data_bytes ≤ length buf.now) × (rem_win ≤ init_win) × (closed ≤ 1) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1334,7 +1309,7 @@ pub fn h2_data_padding_and_end_stream_fsm_loop(buf: &[u8], init_win: usize) -> O
 #[total]
 pub fn h2_push_promise_and_reserved_state_loop(buf: &[u8], enable_push: bool) -> Option<(usize, usize)>
     requires { length buf.now ≤ 32768 }
-    ensures { match result { Some((promised, last_even_sid)) ⇒ promised ≤ 512 ∧ last_even_sid ≤ 2147483647, None ⇒ true } }
+    ensures { (promised : ℕ) → (last_even_sid : ℕ) → result ≡ Some (promised, last_even_sid) → (promised ≤ 512) × (last_even_sid ≤ 2147483647) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1374,7 +1349,7 @@ pub fn h2_push_promise_and_reserved_state_loop(buf: &[u8], enable_push: bool) ->
 #[total]
 pub fn h2_h2c_upgrade_and_preface_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
     requires { length buf.now ≤ 16384 }
-    ensures { match result { Some((settings_count, max_frame)) ⇒ settings_count ≤ 64 ∧ max_frame ≤ 16777215, None ⇒ true } }
+    ensures { (settings_count : ℕ) → (max_frame : ℕ) → result ≡ Some (settings_count, max_frame) → (settings_count ≤ 64) × (max_frame ≤ 16777215) }
 {
     let n = buf.len();
     if n < 33 { return None; }
@@ -4658,7 +4633,7 @@ pub fn h2_extended_connect_websocket_and_wt_tunnel_fsm_loop(ops: &[u8], proto_id
 /// (`marbhttp-h2/src/conn/mod.rs::H2Connection`, `marbhttp-h2/src/conn/settings.rs::apply_setting`).
 #[total]
 pub fn h2_conn_full_settings_matrix_and_error_dispatch_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_streams: usize, max_mfs: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_streams && 16384 ≤ max_mfs && max_mfs ≤ 16777215 }
+    requires { (length ops.now ≡ length arg_a.now) × (length ops.now ≡ length arg_b.now) × (1 ≤ max_streams) × (16384 ≤ max_mfs) × (max_mfs ≤ 16777215) }
     ensures { (pk : ℕ) → (mfs : ℕ) → (ev : ℕ) → result ≡ Some (pk, mfs, ev) → specs.h2_outbound_queue_depth_bounded_spec pk max_streams ≡ true }
     ensures { (pk : ℕ) → (mfs : ℕ) → (ev : ℕ) → result ≡ Some (pk, mfs, ev) → specs.h2_max_frame_size_range_spec mfs ≡ true }
 {
@@ -4807,7 +4782,7 @@ pub fn h2_conn_full_settings_matrix_and_error_dispatch_fsm_loop(ops: &[u8], arg_
 /// (`marbhttp-h2/src/frame.rs::encode_frames_batch`, `marbhttp-h2/src/conn/outbound.rs::send_data_segments_partial`).
 #[total]
 pub fn h2_outbound_batch_packer_and_partial_write_fsm_loop(ops: &[u8], sids: &[usize], lens: &[usize], max_mfs: usize, max_buf: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sids.now && length ops.now ≡ length lens.now && 16384 ≤ max_mfs && max_mfs ≤ 16777215 && 16384 ≤ max_buf }
+    requires { (length ops.now ≡ length sids.now) × (length ops.now ≡ length lens.now) × (16384 ≤ max_mfs) × (max_mfs ≤ 16777215) × (16384 ≤ max_buf) }
     ensures { (pk_b : ℕ) → (mfs : ℕ) → (fl : ℕ) → result ≡ Some (pk_b, mfs, fl) → specs.h2_hdr_list_bytes_cap_spec pk_b max_buf ≡ true }
     ensures { (pk_b : ℕ) → (mfs : ℕ) → (fl : ℕ) → result ≡ Some (pk_b, mfs, fl) → specs.h2_max_frame_size_range_spec mfs ≡ true }
 {
@@ -4919,7 +4894,7 @@ pub fn h2_outbound_batch_packer_and_partial_write_fsm_loop(ops: &[u8], sids: &[u
 /// (`marbhttp-h2/src/conn/inbound.rs::feed_frames_batch`, `marbhttp-h2/src/frame.rs::decode_frames_batch`).
 #[total]
 pub fn h2_inbound_batch_demux_and_closed_stream_fsm_loop(ops: &[u8], sids: &[usize], lens: &[usize], max_streams: usize, max_closed_track: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sids.now && length ops.now ≡ length lens.now && 1 ≤ max_streams && 1 ≤ max_closed_track }
+    requires { (length ops.now ≡ length sids.now) × (length ops.now ≡ length lens.now) × (1 ≤ max_streams) × (1 ≤ max_closed_track) }
     ensures { (pk_s : ℕ) → (cl : ℕ) → (demux : ℕ) → result ≡ Some (pk_s, cl, demux) → specs.h2_outbound_queue_depth_bounded_spec pk_s max_streams ≡ true }
     ensures { (pk_s : ℕ) → (cl : ℕ) → (demux : ℕ) → result ≡ Some (pk_s, cl, demux) → specs.h2_outbound_queue_depth_bounded_spec cl max_closed_track ≡ true }
 {
@@ -4995,7 +4970,7 @@ pub fn h2_inbound_batch_demux_and_closed_stream_fsm_loop(ops: &[u8], sids: &[usi
 /// multiple DATA frames (`marbhttp-h2/src/conn/mod.rs::H2Connection`, `marbhttp-h2/src/frame.rs::parse_frame`).
 #[total]
 pub fn h2_stream_content_length_and_trailer_reconcile_fsm_loop(ops: &[u8], vals: &[usize], expected_cl: usize, max_frames: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length vals.now && 1 ≤ max_frames }
+    requires { (length ops.now ≡ length vals.now) × (1 ≤ max_frames) }
     ensures { (rx : ℕ) → (fr : ℕ) → (tr : ℕ) → result ≡ Some (rx, fr, tr) → specs.h2_outbound_queue_depth_bounded_spec fr max_frames ≡ true }
 {
     let n = ops.len();
@@ -5066,7 +5041,7 @@ pub fn h2_stream_content_length_and_trailer_reconcile_fsm_loop(ops: &[u8], vals:
 /// `marbhttp-h2/src/conn/mod.rs::H2Connection`).
 #[total]
 pub fn h2_client_pool_multiplex_balance_and_drain_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_conns: usize, max_mcs: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1 ≤ max_conns && 1 ≤ max_mcs }
+    requires { (length ops.now ≡ length arg_a.now) × (length ops.now ≡ length arg_b.now) × (1 ≤ max_conns) × (1 ≤ max_mcs) }
     ensures { (pk_c : ℕ) → (pk_s : ℕ) → (dis : ℕ) → result ≡ Some (pk_c, pk_s, dis) → specs.h2_outbound_queue_depth_bounded_spec pk_c max_conns ≡ true }
     ensures { (pk_c : ℕ) → (pk_s : ℕ) → (dis : ℕ) → result ≡ Some (pk_c, pk_s, dis) → specs.h2_outbound_queue_depth_bounded_spec pk_s max_mcs ≡ true }
 {
@@ -5136,7 +5111,7 @@ pub fn h2_client_pool_multiplex_balance_and_drain_fsm_loop(ops: &[u8], arg_a: &[
 /// `marbhttp-h2/src/conn/inbound.rs::feed_frame`).
 #[total]
 pub fn h2_dos_ping_settings_empty_frame_guard_fsm_loop(ops: &[u8], vals: &[usize], max_pings: usize, max_settings: usize, max_empty: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length vals.now && 1 ≤ max_pings && 1 ≤ max_settings && 1 ≤ max_empty }
+    requires { (length ops.now ≡ length vals.now) × (1 ≤ max_pings) × (1 ≤ max_settings) × (1 ≤ max_empty) }
     ensures { (pg : ℕ) → (st : ℕ) → (em : ℕ) → result ≡ Some (pg, st, em) → specs.h2_outbound_queue_depth_bounded_spec pg max_pings ≡ true }
     ensures { (pg : ℕ) → (st : ℕ) → (em : ℕ) → result ≡ Some (pg, st, em) → specs.h2_outbound_queue_depth_bounded_spec st max_settings ≡ true }
 {
@@ -5208,7 +5183,7 @@ pub fn h2_dos_ping_settings_empty_frame_guard_fsm_loop(ops: &[u8], vals: &[usize
 /// (`marbhttp-h2/src/conn/mod.rs::H2Connection`, `marbhttp-h2/src/frame.rs::FrameType`).
 #[total]
 pub fn h2_grpc_length_prefixed_message_and_status_fsm_loop(ops: &[u8], sizes: &[usize], max_msg_bytes: usize, max_msgs: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now && 64 ≤ max_msg_bytes && 1 ≤ max_msgs }
+    requires { (length ops.now ≡ length sizes.now) × (64 ≤ max_msg_bytes) × (1 ≤ max_msgs) }
     ensures { (ms : ℕ) → (pk : ℕ) → (st : ℕ) → result ≡ Some (ms, pk, st) → specs.h2_outbound_queue_depth_bounded_spec ms max_msgs ≡ true }
     ensures { (ms : ℕ) → (pk : ℕ) → (st : ℕ) → result ≡ Some (ms, pk, st) → specs.h2_hdr_list_bytes_cap_spec pk max_msg_bytes ≡ true }
 {
@@ -5269,7 +5244,7 @@ pub fn h2_grpc_length_prefixed_message_and_status_fsm_loop(ops: &[u8], sizes: &[
 /// `marbhttp-h2/src/conn/outbound.rs::send_data_segments_partial`).
 #[total]
 pub fn h2_stream_fair_quantum_pacing_and_burst_fsm_loop(ops: &[u8], arg_a: &[usize], arg_b: &[usize], max_burst: usize, max_streams: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length arg_a.now && length ops.now ≡ length arg_b.now && 1024 ≤ max_burst && 1 ≤ max_streams }
+    requires { (length ops.now ≡ length arg_a.now) × (length ops.now ≡ length arg_b.now) × (1024 ≤ max_burst) × (1 ≤ max_streams) }
     ensures { (pk_s : ℕ) → (pk_b : ℕ) → (q_ok : ℕ) → result ≡ Some (pk_s, pk_b, q_ok) → specs.h2_outbound_queue_depth_bounded_spec pk_s max_streams ≡ true }
     ensures { (pk_s : ℕ) → (pk_b : ℕ) → (q_ok : ℕ) → result ≡ Some (pk_s, pk_b, q_ok) → specs.h2_hdr_list_bytes_cap_spec pk_b max_burst ≡ true }
 {
@@ -5325,9 +5300,9 @@ pub fn h2_stream_fair_quantum_pacing_and_burst_fsm_loop(ops: &[u8], arg_a: &[usi
 /// (`marbhttp-h2/src/conn/settings.rs::apply_setting`, `marbhttp-h2/src/conn/mod.rs::H2Connection`).
 #[total]
 pub fn h2_settings_ack_barrier_and_commit_queue_fsm_loop(ops: &[u8], vals: &[usize], max_inflight: usize, max_mfs: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length vals.now && 1 ≤ max_inflight && 16384 ≤ max_mfs && max_mfs ≤ 16777215 }
-    ensures { (pk : ℕ) → (mfs : ℕ) → (com : ℕ) → result ≡ Some (pk, mfs, com) → specs.h2_outbound_queue_depth_bounded_spec pk max_inflight ≡ true }
-    ensures { (pk : ℕ) → (mfs : ℕ) → (com : ℕ) → result ≡ Some (pk, mfs, com) → specs.h2_max_frame_size_range_spec mfs ≡ true }
+    requires { (length ops.now ≡ length vals.now) × (1 ≤ max_inflight) × (16384 ≤ max_mfs) × (max_mfs ≤ 16777215) }
+    ensures { (pk : ℕ) → (mfs : ℕ) → (commits : ℕ) → result ≡ Some (pk, mfs, commits) → specs.h2_outbound_queue_depth_bounded_spec pk max_inflight ≡ true }
+    ensures { (pk : ℕ) → (mfs : ℕ) → (commits : ℕ) → result ≡ Some (pk, mfs, commits) → specs.h2_max_frame_size_range_spec mfs ≡ true }
 {
     let n = ops.len();
     let mut i: usize = 0;
@@ -5384,7 +5359,7 @@ pub fn h2_settings_ack_barrier_and_commit_queue_fsm_loop(ops: &[u8], vals: &[usi
 /// (`marbhttp-h2/src/conn/mod.rs::H2Connection`, `marbhttp-h2/src/lifecycle.rs::PendingReply`).
 #[total]
 pub fn h2_conn_vs_stream_error_isolation_fsm_loop(ops: &[u8], err_codes: &[usize], max_stream_errs: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length err_codes.now && 1 ≤ max_stream_errs }
+    requires { (length ops.now ≡ length err_codes.now) × (1 ≤ max_stream_errs) }
     ensures { (se : ℕ) → (ce : ℕ) → (ok : ℕ) → result ≡ Some (se, ce, ok) → specs.h2_outbound_queue_depth_bounded_spec se max_stream_errs ≡ true }
 {
     let n = ops.len();
@@ -5430,7 +5405,7 @@ pub fn h2_conn_vs_stream_error_isolation_fsm_loop(ops: &[u8], err_codes: &[usize
 /// (`marbhttp-h2/src/conn/mod.rs::H2Connection`, `marbhttp-h2/src/conn/inbound.rs::apply_window_update`).
 #[total]
 pub fn h2_bdp_autotune_recv_window_controller_fsm_loop(ops: &[u8], vals: &[usize], max_win: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length vals.now && 65535 ≤ max_win && max_win ≤ 2147483647 }
+    requires { (length ops.now ≡ length vals.now) × (65535 ≤ max_win) × (max_win ≤ 2147483647) }
     ensures { (win : ℕ) → (wu : ℕ) → (smp : ℕ) → result ≡ Some (win, wu, smp) → specs.h2_window_update_delta_valid_spec win ≡ true }
 {
     let n = ops.len();
@@ -5485,7 +5460,7 @@ pub fn h2_bdp_autotune_recv_window_controller_fsm_loop(ops: &[u8], vals: &[usize
 /// relay, and FIN/RST teardown (`marbhttp-h2/src/conn/mod.rs::H2Connection`, `marbhttp-h2/src/frame.rs::FrameType`).
 #[total]
 pub fn h2_rfc9113_connect_tcp_tunnel_relay_fsm_loop(ops: &[u8], sizes: &[usize], max_tunnels: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now && 1 ≤ max_tunnels && 64 ≤ max_bytes }
+    requires { (length ops.now ≡ length sizes.now) × (1 ≤ max_tunnels) × (64 ≤ max_bytes) }
     ensures { (pk : ℕ) → (tb : ℕ) → (cl : ℕ) → result ≡ Some (pk, tb, cl) → specs.h2_ext_connect_sessions_bounded_spec pk max_tunnels ≡ true }
     ensures { (pk : ℕ) → (tb : ℕ) → (cl : ℕ) → result ≡ Some (pk, tb, cl) → specs.h2_ext_connect_capsules_bounded_spec tb max_bytes ≡ true }
 {
@@ -5537,7 +5512,7 @@ pub fn h2_rfc9113_connect_tcp_tunnel_relay_fsm_loop(ops: &[u8], sizes: &[usize],
 /// sequential header blocks (`marbhttp-h2/src/conn/mod.rs::H2Connection`, `marbhttp-h2/src/frame.rs::FrameHeader`).
 #[total]
 pub fn h2_header_block_scratch_arena_watermark_fsm_loop(ops: &[u8], sizes: &[usize], max_arena: usize, max_blocks: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now && 256 ≤ max_arena && 1 ≤ max_blocks }
+    requires { (length ops.now ≡ length sizes.now) × (256 ≤ max_arena) × (1 ≤ max_blocks) }
     ensures { (pk : ℕ) → (bk : ℕ) → (rs : ℕ) → result ≡ Some (pk, bk, rs) → specs.h2_hdr_list_bytes_cap_spec pk max_arena ≡ true }
     ensures { (pk : ℕ) → (bk : ℕ) → (rs : ℕ) → result ≡ Some (pk, bk, rs) → specs.h2_outbound_queue_depth_bounded_spec bk max_blocks ≡ true }
 {
@@ -5584,7 +5559,7 @@ pub fn h2_header_block_scratch_arena_watermark_fsm_loop(ops: &[u8], sizes: &[usi
 /// Models `marbhttp-h2/src/conn/mod.rs::H2Connection` and `marbhttp-h2/src/frame.rs::FrameHeader`.
 #[total]
 pub fn h2_rfc9113_goaway_drain_graceful_shutdown_fsm_loop(ops: &[u8], stream_ids: &[u32], max_streams: usize) -> Option<(u32, usize, usize)>
-    requires { length ops.now ≡ length stream_ids.now && length ops.now ≤ 2048 && 1 ≤ max_streams && max_streams ≤ 1024 }
+    requires { (length ops.now ≡ length stream_ids.now) × (length ops.now ≤ 2048) × (1 ≤ max_streams) × (max_streams ≤ 1024) }
     ensures { (lid : ℕ) → (dr : ℕ) → (rj : ℕ) → result ≡ Some (lid, dr, rj) → specs.h2_outbound_queue_depth_bounded_spec dr (length ops.now) ≡ true }
     ensures { (lid : ℕ) → (dr : ℕ) → (rj : ℕ) → result ≡ Some (lid, dr, rj) → specs.h2_outbound_queue_depth_bounded_spec rj (length ops.now) ≡ true }
 {
@@ -5668,7 +5643,7 @@ pub fn h2_rfc9113_goaway_drain_graceful_shutdown_fsm_loop(ops: &[u8], stream_ids
 /// Models `marbhttp-h2/src/conn/mod.rs::H2Connection` and `marbhttp-h2/src/frame.rs::FrameType`.
 #[total]
 pub fn h2_rfc9113_rst_stream_rate_limiter_fsm_loop(ops: &[u8], costs: &[usize], max_burst: usize, refill_per_tick: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length costs.now && length ops.now ≤ 2048 && 8 ≤ max_burst && max_burst ≤ 4096 && 1 ≤ refill_per_tick && refill_per_tick ≤ max_burst }
+    requires { (length ops.now ≡ length costs.now) × (length ops.now ≤ 2048) × (8 ≤ max_burst) × (max_burst ≤ 4096) × (1 ≤ refill_per_tick) × (refill_per_tick ≤ max_burst) }
     ensures { (tk : ℕ) → (rs : ℕ) → (tr : ℕ) → result ≡ Some (tk, rs, tr) → specs.h2_outbound_queue_depth_bounded_spec tk max_burst ≡ true }
     ensures { (tk : ℕ) → (rs : ℕ) → (tr : ℕ) → result ≡ Some (tk, rs, tr) → specs.h2_outbound_queue_depth_bounded_spec rs (length ops.now) ≡ true }
 {
@@ -5746,7 +5721,7 @@ pub fn h2_rfc9113_rst_stream_rate_limiter_fsm_loop(ops: &[u8], costs: &[usize], 
 /// Models `marbhttp-h2/src/conn/outbound.rs::send_data_segments_partial` and `marbhttp-h2/src/frame.rs::FrameHeader`.
 #[total]
 pub fn h2_rfc9113_outbound_priority_coalescing_fsm_loop(ops: &[u8], lens: &[usize], max_frame_size: usize, max_batch_bytes: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length lens.now && length ops.now ≤ 2048 && 16384 ≤ max_frame_size && max_frame_size ≤ 16777215 && max_frame_size + 9 ≤ max_batch_bytes && max_batch_bytes ≤ 1048576 }
+    requires { (length ops.now ≡ length lens.now) × (length ops.now ≤ 2048) × (16384 ≤ max_frame_size) × (max_frame_size ≤ 16777215) × (max_frame_size + 9 ≤ max_batch_bytes) × (max_batch_bytes ≤ 1048576) }
     ensures { (fl : ℕ) → (fq : ℕ) → (pk : ℕ) → result ≡ Some (fl, fq, pk) → specs.h2_hdr_list_bytes_cap_spec pk max_batch_bytes ≡ true }
     ensures { (fl : ℕ) → (fq : ℕ) → (pk : ℕ) → result ≡ Some (fl, fq, pk) → specs.h2_outbound_queue_depth_bounded_spec fq (length ops.now) ≡ true }
 {
@@ -8071,8 +8046,8 @@ pub fn h2_f8_outbound_precond_push_promise_fsm_loop(ops: &[u8], sizes: &[usize],
 /// (`marbhttp-h2/src/conn/settings.rs::apply_setting`).
 #[total]
 pub fn h2_settings_6byte_pairs_parse_kernel(payload: &[u8]) -> Option<(usize, u32)>
-    requires { specs.h2_s6_in_spec (length payload) ≡ true }
-    ensures { (cnt : usize) → (mfs : u32) → result ≡ Some (cnt, mfs) → specs.h2_s6_res_spec cnt (length payload) mfs ≡ true }
+    requires { specs.h2_s6_in_spec (length payload.now) ≡ true }
+    ensures { (cnt : ℕ) → (mfs : ℕ) → result ≡ Some (cnt, mfs) → specs.h2_s6_res_spec cnt (length payload.now) mfs ≡ true }
 {
     let n = payload.len();
     if (n % 6) != 0 {
@@ -8110,7 +8085,7 @@ pub fn h2_settings_6byte_pairs_parse_kernel(payload: &[u8]) -> Option<(usize, u3
 #[total]
 pub fn h2_frame_headers_batch_walk_kernel(buf: &[u8], max_frame_size: usize) -> Option<(usize, usize)>
     requires { specs.h2_fhb_cap_spec max_frame_size ≡ true }
-    ensures { (cnt : usize) → (p : usize) → result ≡ Some (cnt, p) → specs.h2_fhb_res_spec p (length buf) ≡ true }
+    ensures { (cnt : ℕ) → (p : ℕ) → result ≡ Some (cnt, p) → specs.h2_fhb_res_spec p (length buf.now) ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -8140,7 +8115,7 @@ pub fn h2_frame_headers_batch_walk_kernel(buf: &[u8], max_frame_size: usize) -> 
 #[total]
 pub fn h2_window_update_batch_apply_kernel(incs: &[u32], init_win: u32) -> Option<u32>
     requires { specs.h2_wu_in_spec init_win ≡ true }
-    ensures { (w : u32) → result ≡ Some w → specs.h2_wu_res_spec w ≡ true }
+    ensures { (w : ℕ) → result ≡ Some w → specs.h2_wu_res_spec w ≡ true }
 {
     let max_win: u32 = 0x7FFF_FFFF;
     if init_win > max_win {
@@ -8164,8 +8139,8 @@ pub fn h2_window_update_batch_apply_kernel(incs: &[u32], init_win: u32) -> Optio
 /// (`marbhttp-h2/src/conn/inbound.rs::feed_preface`).
 #[total]
 pub fn h2_client_preface_verify_kernel(buf: &[u8]) -> Option<usize>
-    requires { specs.h2_prf_in_spec (length buf) ≡ true }
-    ensures { (p : usize) → result ≡ Some p → specs.h2_prf_res_spec p (length buf) ≡ true }
+    requires { specs.h2_prf_in_spec (length buf.now) ≡ true }
+    ensures { (p : ℕ) → result ≡ Some p → specs.h2_prf_res_spec p (length buf.now) ≡ true }
 {
     let preface: [u8; 24] = *b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     let n = buf.len();
@@ -9436,15 +9411,15 @@ pub mod mut_decoders {
     /// Models RFC 9113 Section 4.1 9-byte HTTP/2 frame header serialization into `out`
     /// (`marbhttp-h2/src/frame.rs::FrameHeader`).
     #[total]
-    pub fn h2_encode_frame_header_into_slice(length: u32, frame_type: u8, flags: u8, stream_id: u32, out: &mut [u8]) -> Option<usize>
+    pub fn h2_encode_frame_header_into_slice(payload_len: u32, frame_type: u8, flags: u8, stream_id: u32, out: &mut [u8]) -> Option<usize>
         ensures { (w : ℕ) → result ≡ Some w → specs.h2_enc_frame_hdr_out_bound_spec w (length out.old) ≡ true }
     {
-        if length > 0x00FF_FFFF || stream_id > 0x7FFF_FFFF || out.len() < 9 {
+        if payload_len > 0x00FF_FFFF || stream_id > 0x7FFF_FFFF || out.len() < 9 {
             return None;
         }
-        out[0] = ((length >> 16) & 0xFF) as u8;
-        out[1] = ((length >> 8) & 0xFF) as u8;
-        out[2] = (length & 0xFF) as u8;
+        out[0] = ((payload_len >> 16) & 0xFF) as u8;
+        out[1] = ((payload_len >> 8) & 0xFF) as u8;
+        out[2] = (payload_len & 0xFF) as u8;
         out[3] = frame_type;
         out[4] = flags;
         out[5] = ((stream_id >> 24) & 0x7F) as u8;
@@ -11235,5 +11210,310 @@ pub mod w125f_wire_kernels {
             i += 1;
         }
         Some(pos)
+    }
+
+    // LIVE: marbhttp-h2/src/conn/inbound.rs:feed_frames_batch_progress
+    pub fn w126_h2_inbound_frame_batch_dispatch(
+        wire: &[u8],
+        max_frame_size: usize,
+        max_frames: usize,
+    ) -> Option<(usize, usize)>
+        requires { specs.w126_h2_inbound_batch_spec (length wire.now) max_frames }
+        ensures { (frames : ℕ) → (consumed : ℕ) → result ≡ Some (frames, consumed) → consumed ≤ length wire.now }
+    {
+        let n = wire.len();
+        if max_frame_size < 16384 || max_frame_size > 16777215 {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut frames: usize = 0;
+        while pos < n {
+            if frames >= max_frames || n - pos < 9 {
+                break;
+            }
+            let flen = ((wire[pos] as usize) << 16)
+                | ((wire[pos + 1] as usize) << 8)
+                | (wire[pos + 2] as usize);
+            let ftype = wire[pos + 3];
+            let flags = wire[pos + 4];
+            let sid = (((wire[pos + 5] & 0x7F) as u32) << 24)
+                | ((wire[pos + 6] as u32) << 16)
+                | ((wire[pos + 7] as u32) << 8)
+                | (wire[pos + 8] as u32);
+            if flen > max_frame_size {
+                return None;
+            }
+            if ftype == 0 && sid == 0 {
+                return None;
+            }
+            if ftype == 4 && sid != 0 {
+                return None;
+            }
+            if ftype == 4 && (flags & 0x01) != 0 && flen != 0 {
+                return None;
+            }
+            if ftype == 4 && (flags & 0x01) == 0 && (flen % 6) != 0 {
+                return None;
+            }
+            if ftype == 6 && (sid != 0 || flen != 8) {
+                return None;
+            }
+            if ftype == 7 && (sid != 0 || flen < 8) {
+                return None;
+            }
+            if ftype == 8 && flen != 4 {
+                return None;
+            }
+            if n - pos < 9 + flen {
+                break;
+            }
+            pos += 9 + flen;
+            if frames < max_frames {
+                frames += 1;
+            }
+        }
+        Some((frames, pos))
+    }
+
+    // LIVE: marbhttp-h2/src/conn/inbound.rs:is_redundant_goaway
+    pub fn w126_h2_inbound_goaway_redundancy_gate(
+        frames: &[u8],
+        init_last_sid: u32,
+    ) -> Option<(u32, usize)>
+        requires { specs.w126_h2_goaway_gate_spec (length frames.now) init_last_sid }
+        ensures { (last_sid : ℕ) → (accepted : ℕ) → result ≡ Some (last_sid, accepted) → last_sid ≤ init_last_sid }
+    {
+        let n = frames.len();
+        let mut pos: usize = 0;
+        let mut cur_last: u32 = init_last_sid;
+        let mut cur_err: u32 = 0;
+        let mut accepted: usize = 0;
+        let mut seen_any: bool = false;
+        while pos < n {
+            if n - pos < 8 {
+                return None;
+            }
+            let sid = (((frames[pos] & 0x7F) as u32) << 24)
+                | ((frames[pos + 1] as u32) << 16)
+                | ((frames[pos + 2] as u32) << 8)
+                | (frames[pos + 3] as u32);
+            let err = ((frames[pos + 4] as u32) << 24)
+                | ((frames[pos + 5] as u32) << 16)
+                | ((frames[pos + 6] as u32) << 8)
+                | (frames[pos + 7] as u32);
+            if n - pos < 8 { return None; }
+            pos += 8;
+            if sid > cur_last {
+                return None;
+            }
+            let redundant = seen_any && sid == cur_last && err == cur_err;
+            if !redundant {
+                cur_last = sid;
+                cur_err = err;
+                seen_any = true;
+                if accepted < n {
+                    accepted += 1;
+                }
+            }
+        }
+        Some((cur_last, accepted))
+    }
+
+    // LIVE: marbhttp-h2/src/conn/inbound.rs:feed_wt_capsule_data
+    pub fn w126_h2_inbound_wt_capsule_varint_decode(
+        buf: &[u8],
+        max_caps: usize,
+    ) -> Option<(usize, usize)>
+        requires { specs.w126_h2_wt_capsule_spec (length buf.now) max_caps }
+        ensures { (caps : ℕ) → (consumed : ℕ) → result ≡ Some (caps, consumed) → consumed ≤ length buf.now }
+    {
+        let n = buf.len();
+        let mut pos: usize = 0;
+        let mut caps: usize = 0;
+        while pos < n {
+            if caps >= max_caps {
+                break;
+            }
+            let tb0 = buf[pos];
+            let t_enc = (tb0 >> 6) & 3;
+            let t_len: usize = 1usize << (t_enc as u32);
+            if n - pos < t_len {
+                break;
+            }
+            let mut cap_type: u64 = (tb0 & 0x3F) as u64;
+            let mut ti: usize = 1;
+            'tvar: while ti < t_len {
+                cap_type = (cap_type << 8) | (buf[pos + ti] as u64);
+                ti += 1;
+            }
+            let after_t = pos + t_len;
+            if after_t >= n {
+                break;
+            }
+            let lb0 = buf[after_t];
+            let l_enc = (lb0 >> 6) & 3;
+            let l_len: usize = 1usize << (l_enc as u32);
+            if n - after_t < l_len {
+                break;
+            }
+            let mut cap_len: u64 = (lb0 & 0x3F) as u64;
+            let mut li: usize = 1;
+            'lvar: while li < l_len {
+                cap_len = (cap_len << 8) | (buf[after_t + li] as u64);
+                li += 1;
+            }
+            let payload_start = after_t + l_len;
+            if cap_len > (n - payload_start) as u64 {
+                break;
+            }
+            if cap_type == 0x2843 && cap_len < 4 {
+                return None;
+            }
+            pos = payload_start + (cap_len as usize);
+            if caps < max_caps {
+                caps += 1;
+            }
+        }
+        Some((caps, pos))
+    }
+
+    // LIVE: marbhttp-h2/src/conn/outbound.rs:validate_recv_window_inc
+    pub fn w126_h2_outbound_recv_window_inc_check(
+        incs: &[u8],
+        cur_win: u32,
+    ) -> Option<(u32, usize)>
+        requires { specs.w126_h2_recv_win_inc_spec (length incs.now) cur_win }
+        ensures { (win : ℕ) → (cnt : ℕ) → result ≡ Some (win, cnt) → win ≤ 2147483647 }
+    {
+        let n = incs.len();
+        let max_win: u32 = 0x7FFF_FFFF;
+        if cur_win > max_win {
+            return None;
+        }
+        let mut win: u32 = cur_win;
+        let mut pos: usize = 0;
+        let mut cnt: usize = 0;
+        while pos < n {
+            if n - pos < 4 {
+                return None;
+            }
+            let raw = (((incs[pos] & 0x7F) as u32) << 24)
+                | ((incs[pos + 1] as u32) << 16)
+                | ((incs[pos + 2] as u32) << 8)
+                | (incs[pos + 3] as u32);
+            if n - pos < 4 { return None; }
+            pos += 4;
+            if raw == 0 {
+                return None;
+            }
+            if max_win - win < raw {
+                return None;
+            }
+            win += raw;
+            if cnt < n {
+                cnt += 1;
+            }
+        }
+        Some((win, cnt))
+    }
+
+    // LIVE: marbhttp-h2/src/conn/outbound.rs:send_priority_update
+    pub fn w126_h2_outbound_priority_update_encode(
+        stream_id: u32,
+        urgency: u8,
+        incremental: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { specs.w126_h2_priority_upd_spec urgency (length out.old) }
+        ensures { (written : ℕ) → result ≡ Some written → written ≤ length out.old }
+    {
+        let cap = out.len();
+        if cap < 20 || stream_id == 0 || stream_id > 0x7FFF_FFFF || urgency > 7 {
+            return None;
+        }
+        let mut payload_len: usize = 4;
+        if urgency != 3 {
+            payload_len += 3;
+        }
+        if incremental {
+            if payload_len > 4 {
+                payload_len += 3;
+            } else {
+                payload_len += 1;
+            }
+        }
+        out[0] = ((payload_len >> 16) & 0xFF) as u8;
+        out[1] = ((payload_len >> 8) & 0xFF) as u8;
+        out[2] = (payload_len & 0xFF) as u8;
+        out[3] = 0x10;
+        out[4] = 0x00;
+        out[5] = 0x00;
+        out[6] = 0x00;
+        out[7] = 0x00;
+        out[8] = 0x00;
+        out[9] = ((stream_id >> 24) & 0x7F) as u8;
+        out[10] = ((stream_id >> 16) & 0xFF) as u8;
+        out[11] = ((stream_id >> 8) & 0xFF) as u8;
+        out[12] = (stream_id & 0xFF) as u8;
+        let mut w: usize = 13;
+        if urgency != 3 {
+            out[w] = b'u';
+            out[w + 1] = b'=';
+            out[w + 2] = b'0' + urgency;
+            w += 3;
+        }
+        if incremental {
+            if w > 13 {
+                out[w] = b',';
+                out[w + 1] = b' ';
+                out[w + 2] = b'i';
+                w += 3;
+            } else {
+                out[w] = b'i';
+                w += 1;
+            }
+        }
+        Some(w)
+    }
+
+    // LIVE: marbhttp-h2/src/sched.rs:next_streams_batch
+    pub fn w126_h2_sched_urgency_batch_pop_into(
+        entries: &[u8],
+        out_sids: &mut [u32],
+    ) -> Option<usize>
+        requires { specs.w126_h2_sched_batch_spec (length entries.now) (length out_sids.old) }
+        ensures { (emitted : ℕ) → result ≡ Some emitted → emitted ≤ length out_sids.old }
+    {
+        let n = entries.len();
+        let cap = out_sids.len();
+        let mut emitted: usize = 0;
+        let mut urg: u8 = 0;
+        while urg < 8 {
+            if emitted >= cap {
+                break;
+            }
+            let mut pos: usize = 0;
+            'scan: while pos < n {
+                if emitted >= cap || n - pos < 6 {
+                    break;
+                }
+                let e_urg = entries[pos] & 7;
+                let e_flags = entries[pos + 1];
+                let sid = (((entries[pos + 2] & 0x7F) as u32) << 24)
+                    | ((entries[pos + 3] as u32) << 16)
+                    | ((entries[pos + 4] as u32) << 8)
+                    | (entries[pos + 5] as u32);
+                if n - pos < 6 { return None; }
+                pos += 6;
+                let active = (e_flags & 1) != 0;
+                let unblocked = (e_flags & 2) != 0;
+                if e_urg == urg && active && unblocked && sid != 0 {
+                    out_sids[emitted] = sid;
+                    if emitted < cap { emitted += 1; }
+                }
+            }
+            urg += 1;
+        }
+        Some(emitted)
     }
 }

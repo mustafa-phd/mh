@@ -50,7 +50,7 @@ from Rattle.http2_h3_wave92_contracts.crate.given use
     h2_frame_sequence_header_walk_loop-given,
     h3_unidirectional_stream_registry_loop-given
 from Rattle.http2_h3_wave92_contracts.specs use min_list_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌+◌, ◌*◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, false, None
 from native.List use get_elem?
 from Rattle.http2_h3_wave92_contracts.crate.given use
     w12f_w92_wt_available_protocols_encode_into_slice-given,

@@ -25,14 +25,8 @@ pub fn reset_stream_ownership_allowed(
     ensures { sid > 4611686018427387903 → result ≡ false }
     ensures { sid ≤ 4611686018427387903 → (sid % 4 < 2) → result ≡ true }
     ensures { sid ≤ 4611686018427387903 → (2 ≤ sid % 4) → is_local_critical ≡ true → result ≡ false }
-    ensures {
-        sid ≤ 4611686018427387903 → (2 ≤ sid % 4) → is_local_critical ≡ false → local_is_server ≡ false
-        → result ≡ eqb (sid % 2) 0
-    }
-    ensures {
-        sid ≤ 4611686018427387903 → (2 ≤ sid % 4) → is_local_critical ≡ false → local_is_server ≡ true
-        → result ≡ eqb (sid % 2) 1
-    }
+    ensures { sid ≤ 4611686018427387903 → (2 ≤ sid % 4) → is_local_critical ≡ false → local_is_server ≡ false → result ≡ eqb (sid % 2) 0 }
+    ensures { sid ≤ 4611686018427387903 → (2 ≤ sid % 4) → is_local_critical ≡ false → local_is_server ≡ true → result ≡ eqb (sid % 2) 1 }
 {
     if sid > 4611686018427387903 {
         false
@@ -113,10 +107,7 @@ pub fn qpack_admit_blocked_stream(
 pub fn decode_quic_varint_slice(buf: &[u8]) -> Option<(u64, usize)>
     ensures exact { result ≡ specs.decode_quic_varint_spec buf.now }
     ensures empty_rejected { length buf.now ≡ 0 → result ≡ None }
-    ensures bounded {
-        (v len : ℕ) → result ≡ Some (v, len)
-        → (1 ≤ len) × (len ≤ 8) × (len ≤ length buf.now) × (v ≤ 4611686018427387903)
-    }
+    ensures bounded { (v len : ℕ) → result ≡ Some (v, len) → (1 ≤ len) × (len ≤ 8) × (len ≤ length buf.now) × (v ≤ 4611686018427387903) }
 {
     let n = buf.len();
     if n == 0 {
@@ -238,11 +229,7 @@ pub fn decode_quic_varint_stream_count(buf: &[u8]) -> Option<usize>
 /// prefix from `buf`, matching `marbhttp-h3/src/lib.rs::decode_varint`.
 #[total]
 pub fn decode_quic_varint_pair(buf: &[u8]) -> Option<(u64, u64, usize)>
-    ensures {
-        (ty len hdr : ℕ) → result ≡ Some (ty, len, hdr)
-        → (2 ≤ hdr) × (hdr ≤ 16) × (hdr ≤ length buf.now)
-          × (ty ≤ 4611686018427387903) × (len ≤ 4611686018427387903)
-    }
+    ensures { (ty len hdr : ℕ) → result ≡ Some (ty, len, hdr) → (2 ≤ hdr) × (hdr ≤ 16) × (hdr ≤ length buf.now) × (ty ≤ 4611686018427387903) × (len ≤ 4611686018427387903) }
 {
     let n = buf.len();
     let (ty, n1) = match decode_quic_varint_slice(buf) {
@@ -450,10 +437,7 @@ pub fn quic_gso_cap_batch_bytes(
 #[total]
 pub fn decode_quic_long_header_fixed(buf: &[u8]) -> Option<(u8, u32, usize, usize)>
     ensures { length buf.now < 7 → result ≡ None }
-    ensures {
-        (pty ver dl sl : _) → result ≡ Some (pty, ver, dl, sl)
-        → (pty ≤ 3) × (dl ≤ 20) × (sl ≤ 20) × (7 + dl + sl ≤ length buf.now)
-    }
+    ensures { (pty ver dl sl : _) → result ≡ Some (pty, ver, dl, sl) → (pty ≤ 3) × (dl ≤ 20) × (sl ≤ 20) × (7 + dl + sl ≤ length buf.now) }
 {
     let n = buf.len();
     if n < 7 {
@@ -517,10 +501,7 @@ pub fn quic_frame_stream_header_bounds(
     has_len: bool,
 ) -> Option<(u64, u64, u64, usize)>
     ensures { length buf.now ≡ 0 → result ≡ None }
-    ensures {
-        (sid off len consumed : _) → result ≡ Some (sid, off, len, consumed)
-        → (1 ≤ consumed) × (consumed ≤ length buf.now)
-    }
+    ensures { (sid off len consumed : _) → result ≡ Some (sid, off, len, consumed) → (1 ≤ consumed) × (consumed ≤ length buf.now) }
 {
     let n = buf.len();
     let (sid, c0) = match decode_quic_varint_slice(buf) {
@@ -575,10 +556,7 @@ pub fn classify_quic_packet_type(first_byte: u8) -> u8
 #[total]
 pub fn decode_quic_initial_token_bounds(buf: &[u8], offset: usize) -> Option<(usize, usize)>
     requires { offset ≤ length buf.now }
-    ensures {
-        (ts te : ℕ) → result ≡ Some (ts, te)
-        → (offset < ts) × (ts ≤ te) × (te ≤ length buf.now)
-    }
+    ensures { (ts te : ℕ) → result ≡ Some (ts, te) → (offset < ts) × (ts ≤ te) × (te ≤ length buf.now) }
 {
     let n = buf.len();
     if offset >= n {
@@ -620,10 +598,7 @@ pub fn decode_quic_packet_number(buf: &[u8], pn_len: usize) -> Option<u32>
 #[total]
 pub fn decode_quic_ack_frame_prefix(buf: &[u8]) -> Option<(u64, u64, u64, usize)>
     ensures { length buf.now < 3 → result ≡ None }
-    ensures {
-        (la ad rc consumed : ℕ) → result ≡ Some (la, ad, rc, consumed)
-        → (3 ≤ consumed) × (consumed ≤ 24) × (consumed ≤ length buf.now)
-    }
+    ensures { (la ad rc consumed : ℕ) → result ≡ Some (la, ad, rc, consumed) → (3 ≤ consumed) × (consumed ≤ 24) × (consumed ≤ length buf.now) }
 {
     let n = buf.len();
     if n < 3 {
@@ -650,10 +625,7 @@ pub fn decode_quic_ack_frame_prefix(buf: &[u8]) -> Option<(u64, u64, u64, usize)
 #[total]
 pub fn decode_quic_crypto_frame_bounds(buf: &[u8]) -> Option<(u64, usize, usize)>
     ensures { length buf.now < 2 → result ≡ None }
-    ensures {
-        (off ds de : ℕ) → result ≡ Some (off, ds, de)
-        → (2 ≤ ds) × (ds ≤ de) × (de ≤ length buf.now)
-    }
+    ensures { (off ds de : ℕ) → result ≡ Some (off, ds, de) → (2 ≤ ds) × (ds ≤ de) × (de ≤ length buf.now) }
 {
     let n = buf.len();
     let (off, dlen_u64, hdr) = match decode_quic_varint_pair(buf) {
@@ -673,10 +645,7 @@ pub fn decode_quic_crypto_frame_bounds(buf: &[u8]) -> Option<(u64, usize, usize)
 #[total]
 pub fn decode_quic_connection_close_bounds(buf: &[u8], is_app: bool) -> Option<(u64, usize, usize)>
     ensures { length buf.now < 2 → result ≡ None }
-    ensures {
-        (ec rs re : ℕ) → result ≡ Some (ec, rs, re)
-        → (2 ≤ rs) × (rs ≤ re) × (re ≤ length buf.now)
-    }
+    ensures { (ec rs re : ℕ) → result ≡ Some (ec, rs, re) → (2 ≤ rs) × (rs ≤ re) × (re ≤ length buf.now) }
 {
     let n = buf.len();
     if n < 2 {
@@ -791,10 +760,7 @@ pub fn quic_short_header_pn_len_valid(first: u8) -> Option<u8>
 #[total]
 pub fn quic_retry_packet_bounds(hdr_prefix_end: usize, total_len: usize) -> Option<(usize, usize)>
     requires { hdr_prefix_end ≤ total_len }
-    ensures {
-        (tlen tag_off : ℕ) → result ≡ Some (tlen, tag_off)
-        → (1 ≤ tlen) × (hdr_prefix_end + tlen ≡ tag_off) × (tag_off + 16 ≡ total_len)
-    }
+    ensures { (tlen tag_off : ℕ) → result ≡ Some (tlen, tag_off) → (1 ≤ tlen) × (hdr_prefix_end + tlen ≡ tag_off) × (tag_off + 16 ≡ total_len) }
 {
     if total_len < hdr_prefix_end + 17 {
         None
@@ -910,10 +876,7 @@ pub fn quic_transport_param_active_cid_limit_valid(limit: u64) -> bool
 /// matching `marbhttp-h3/src/quic.rs::parse_quic_packet_header`.
 #[total]
 pub fn decode_quic_transport_param_tlv(buf: &[u8]) -> Option<(u64, usize, usize)>
-    ensures {
-        (id vs ve : ℕ) → result ≡ Some (id, vs, ve)
-        → (2 ≤ vs) × (vs ≤ ve) × (ve ≤ length buf.now)
-    }
+    ensures { (id vs ve : ℕ) → result ≡ Some (id, vs, ve) → (2 ≤ vs) × (vs ≤ ve) × (ve ≤ length buf.now) }
 {
     let n = buf.len();
     let (id, c1) = match decode_quic_varint_slice(buf) {
@@ -1578,45 +1541,35 @@ pub fn quic_zero_rtt_policy_replay_scan(
     let mut pos: usize = 0;
     let mut items: usize = 0;
     let mut total_payload: usize = 0;
+    let mut replay_blocked: usize = 0;
     while pos < n {
         if items >= max_items {
             return None;
         }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 32u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 4096 {
-                return None;
-            }
-            scan_i += 1;
-        }
-        if quoted {
+        if n - pos < 3 {
             return None;
         }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
+        let method_id = buf[pos];
+        let early_flag = buf[pos + 1] & 0x01;
+        let body_len = buf[pos + 2] as usize;
+        pos += 3;
+        if body_len > n - pos {
             return None;
         }
-        total_payload += seg_len;
-        items = items.saturating_add(1);
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
+        let is_safe = method_id == 0 || method_id == 1 || method_id == 2;
+        if early_flag == 1 && !is_safe {
+            if replay_blocked < max_items {
+                replay_blocked += 1;
+            }
+            return None;
         }
+        if n - pos < body_len { return None; }
+        pos += body_len;
+        if body_len > max_total_bytes - total_payload {
+            return None;
+        }
+        total_payload += body_len;
+        if items < max_items { items += 1; }
     }
     Some((items, total_payload, pos))
 }
@@ -1899,8 +1852,8 @@ pub fn quic_ack_ranges_monotonic_scan_loop(
 /// audit (`marbhttp-h3/src/transport.rs`, `marbhttp-h3/src/quic.rs`).
 #[total]
 pub fn quic_stream_frame_reassembly_fsm_loop(buf: &[u8], max_stream_data: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 32768 ∧ max_stream_data ≤ 134217728 }
-    ensures { match result { Some((high_water, fin_seen)) ⇒ high_water ≤ max_stream_data ∧ fin_seen ≤ 1, None ⇒ true } }
+    requires { (length buf.now ≤ 32768) × (max_stream_data ≤ 134217728) }
+    ensures { (high_water : ℕ) → (fin_seen : ℕ) → result ≡ Some (high_water, fin_seen) → (high_water ≤ max_stream_data) × (fin_seen ≤ 1) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1933,8 +1886,8 @@ pub fn quic_stream_frame_reassembly_fsm_loop(buf: &[u8], max_stream_data: usize)
 /// (`marbhttp-h3/src/transport.rs`).
 #[total]
 pub fn quic_flow_control_credit_trace_loop(buf: &[u8], init_limit: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 32768 ∧ init_limit ≤ 134217728 }
-    ensures { match result { Some((sent, limit)) ⇒ sent ≤ limit ∧ limit ≤ 134217728, None ⇒ true } }
+    requires { (length buf.now ≤ 32768) × (init_limit ≤ 134217728) }
+    ensures { (sent : ℕ) → (limit : ℕ) → result ≡ Some (sent, limit) → (sent ≤ limit) × (limit ≤ 134217728) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1963,8 +1916,8 @@ pub fn quic_flow_control_credit_trace_loop(buf: &[u8], init_limit: usize) -> Opt
 /// (`marbhttp-h3/src/transport.rs`, `marbhttp-h3/src/qlog.rs`).
 #[total]
 pub fn quic_loss_detection_rtt_and_cwnd_loop(buf: &[u8], max_dgram: usize) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 32768 ∧ 1200 ≤ max_dgram ∧ max_dgram ≤ 1500 }
-    ensures { match result { Some((cwnd, in_flight)) ⇒ cwnd ≥ 2 * max_dgram ∧ in_flight ≤ 134217728, None ⇒ true } }
+    requires { (length buf.now ≤ 32768) × (1200 ≤ max_dgram) × (max_dgram ≤ 1500) }
+    ensures { (cwnd : ℕ) → (in_flight : ℕ) → result ≡ Some (cwnd, in_flight) → (cwnd ≥ 2 * max_dgram) × (in_flight ≤ 134217728) }
 {
     let n = buf.len();
     let min_win = 2 * max_dgram;
@@ -3739,8 +3692,8 @@ pub fn h3t_f6_quic_loss_detection_pto_ack_eliciting_fsm_loop(
 ) -> Option<(usize, usize, usize)>
     requires { length ops.now ≡ length vals.now }
     requires { length ops.now ≡ length spaces.now }
-    requires { 1 ≤ max_pto && max_pto ≤ 32 }
-    requires { 12000 ≤ max_cwnd && max_cwnd ≤ 67108864 }
+    requires { (1 ≤ max_pto) × (max_pto ≤ 32) }
+    requires { (12000 ≤ max_cwnd) × (max_cwnd ≤ 67108864) }
     ensures { (pto : ℕ) → (cw : ℕ) → (acked : ℕ) → result ≡ Some (pto, cw, acked) → specs.h3t_f6_pto_backoff_bounded_spec pto max_pto ≡ true }
     ensures { (pto : ℕ) → (cw : ℕ) → (acked : ℕ) → result ≡ Some (pto, cw, acked) → specs.h3t_f6_cwnd_within_cap_spec cw max_cwnd ≡ true }
 {
@@ -3901,8 +3854,8 @@ pub fn h3t_f6_h3_webtransport_capsule_stream_mux_fsm_loop(
 ) -> Option<(usize, usize, usize)>
     requires { length ops.now ≡ length caps.now }
     requires { length ops.now ≡ length flags.now }
-    requires { 1 ≤ max_sess && max_sess ≤ 1024 }
-    requires { 1 ≤ max_strms && max_strms ≤ 4096 }
+    requires { (1 ≤ max_sess) × (max_sess ≤ 1024) }
+    requires { (1 ≤ max_strms) × (max_strms ≤ 4096) }
     ensures { (asess : ℕ) → (ast : ℕ) → (capn : ℕ) → result ≡ Some (asess, ast, capn) → specs.h3t_f6_wt_sessions_bounded_spec asess max_sess ≡ true }
     ensures { (asess : ℕ) → (ast : ℕ) → (capn : ℕ) → result ≡ Some (asess, ast, capn) → specs.h3t_f6_wt_streams_bounded_spec ast max_strms ≡ true }
 {
@@ -4017,8 +3970,8 @@ pub fn h3t_f6_masque_connect_udp_ip_capsule_routing_fsm_loop(
 ) -> Option<(usize, usize, usize)>
     requires { length ops.now ≡ length plens.now }
     requires { length ops.now ≡ length lens.now }
-    requires { 1 ≤ max_routes && max_routes ≤ 1024 }
-    requires { 64 ≤ max_wire && max_wire ≤ 1048576 }
+    requires { (1 ≤ max_routes) × (max_routes ≤ 1024) }
+    requires { (64 ≤ max_wire) × (max_wire ≤ 1048576) }
     ensures { (rt : ℕ) → (wb : ℕ) → (dg : ℕ) → result ≡ Some (rt, wb, dg) → specs.h3t_f6_masque_routes_bounded_spec rt max_routes ≡ true }
     ensures { (rt : ℕ) → (wb : ℕ) → (dg : ℕ) → result ≡ Some (rt, wb, dg) → specs.h3t_f6_masque_wire_bounded_spec wb max_wire ≡ true }
 {
@@ -4119,7 +4072,7 @@ pub fn h3t_f6_masque_connect_udp_ip_capsule_routing_fsm_loop(
 /// modeling `marbhttp-h3/src/transport.rs::flush_all_bidi` and `marbhttp-h3/src/quic.rs::QuicPacketHeader`.
 #[total]
 pub fn h3t_f6_quic_gso_gro_coalescing_ecn_pacing_fsm_loop(ops: &[u8], sizes: &[usize], ecns: &[u8], max_segs: usize, max_bytes: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now && length ops.now ≡ length ecns.now && 1 ≤ max_segs && max_segs ≤ 64 && 1200 ≤ max_bytes && max_bytes ≤ 131072 }
+    requires { (length ops.now ≡ length sizes.now) × (length ops.now ≡ length ecns.now) × (1 ≤ max_segs) × (max_segs ≤ 64) × (1200 ≤ max_bytes) × (max_bytes ≤ 131072) }
     ensures { (sg : ℕ) → (bt : ℕ) → (fl : ℕ) → result ≡ Some (sg, bt, fl) → specs.h3t_f6_gso_segs_bounded_spec sg max_segs ≡ true }
     ensures { (sg : ℕ) → (bt : ℕ) → (fl : ℕ) → result ≡ Some (sg, bt, fl) → specs.h3t_f6_gso_bytes_bounded_spec bt max_bytes ≡ true }
 {
@@ -4253,7 +4206,7 @@ pub fn h3t_f6_quic_gso_gro_coalescing_ecn_pacing_fsm_loop(ops: &[u8], sizes: &[u
 /// `marbhttp-h3/src/quic.rs::QuicPacketHeader` and `marbhttp-h3/src/transport.rs::flush_all_bidi`.
 #[total]
 pub fn h3t_f6_quic_cid_rotation_stateless_reset_migration_fsm_loop(ops: &[u8], seqs: &[usize], path_ids: &[usize], max_cids: usize, max_paths: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length seqs.now && length ops.now ≡ length path_ids.now && 2 ≤ max_cids && max_cids ≤ 64 && 1 ≤ max_paths && max_paths ≤ 16 }
+    requires { (length ops.now ≡ length seqs.now) × (length ops.now ≡ length path_ids.now) × (2 ≤ max_cids) × (max_cids ≤ 64) × (1 ≤ max_paths) × (max_paths ≤ 16) }
     ensures { (ac : ℕ) → (vp : ℕ) → (rt : ℕ) → result ≡ Some (ac, vp, rt) → specs.h3t_f6_cid_active_bounded_spec ac max_cids ≡ true }
     ensures { (ac : ℕ) → (vp : ℕ) → (rt : ℕ) → result ≡ Some (ac, vp, rt) → specs.h3t_f6_path_validated_bounded_spec vp max_paths ≡ true }
 {
@@ -4355,7 +4308,7 @@ pub fn h3t_f6_quic_cid_rotation_stateless_reset_migration_fsm_loop(ops: &[u8], s
 /// and `marbhttp-h3/src/transport.rs::flush_all_bidi`.
 #[total]
 pub fn h3t_f6_h3_control_stream_settings_goaway_fsm_loop(ops: &[u8], vals: &[usize], max_frames: usize, init_goaway: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length vals.now && 1 ≤ max_frames && max_frames ≤ 4096 && init_goaway ≤ 4611686018427387903 }
+    requires { (length ops.now ≡ length vals.now) × (1 ≤ max_frames) × (max_frames ≤ 4096) × (init_goaway ≤ 4611686018427387903) }
     ensures { (fr : ℕ) → (ga : ℕ) → (pg : ℕ) → result ≡ Some (fr, ga, pg) → specs.h3t_f6_h3_ctrl_frames_bounded_spec fr max_frames ≡ true }
     ensures { (fr : ℕ) → (ga : ℕ) → (pg : ℕ) → result ≡ Some (fr, ga, pg) → specs.h3t_f6_h3_goaway_monotonic_spec ga pg ≡ true }
 {
@@ -5982,7 +5935,7 @@ pub fn h3t_f8_qlog_event_json_escape_budget_fsm_loop(ops: &[u8], sizes: &[usize]
 #[total]
 pub fn quic_varint_sequence_decode_kernel(buf: &[u8], max_ints: usize) -> Option<(u64, usize)>
     requires { specs.qt_vi_cap_spec max_ints ≡ true }
-    ensures { (sum : u64) → (cnt : usize) → result ≡ Some (sum, cnt) → specs.qt_vi_res_spec cnt max_ints ≡ true }
+    ensures { (sum : ℕ) → (cnt : ℕ) → result ≡ Some (sum, cnt) → specs.qt_vi_res_spec cnt max_ints ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -6015,8 +5968,8 @@ pub fn quic_varint_sequence_decode_kernel(buf: &[u8], max_ints: usize) -> Option
 /// (`marbhttp-h3/src/quic.rs::QUIC_VERSION_2`).
 #[total]
 pub fn quic_long_header_packet_parse_kernel(pkt: &[u8]) -> Option<(u32, usize, usize)>
-    requires { specs.qt_lh_in_spec (length pkt) ≡ true }
-    ensures { (ver : u32) → (dcid : usize) → (scid : usize) → result ≡ Some (ver, dcid, scid) → specs.qt_lh_res_spec dcid scid ≡ true }
+    requires { specs.qt_lh_in_spec (length pkt.now) ≡ true }
+    ensures { (ver : ℕ) → (dcid : ℕ) → (scid : ℕ) → result ≡ Some (ver, dcid, scid) → specs.qt_lh_res_spec dcid scid ≡ true }
 {
     let n = pkt.len();
     if n < 7 || (pkt[0] & 0x80) == 0 || (pkt[0] & 0x40) == 0 {
@@ -6056,8 +6009,8 @@ pub fn quic_long_header_packet_parse_kernel(pkt: &[u8]) -> Option<(u32, usize, u
 /// (`marbhttp-h3/src/quic.rs::QUIC_VERSION_1`).
 #[total]
 pub fn quic_version_negotiation_select_kernel(versions: &[u32]) -> Option<u32>
-    requires { specs.qt_vn_in_spec (length versions) ≡ true }
-    ensures { (v : u32) → result ≡ Some v → specs.qt_vn_res_spec v ≡ true }
+    requires { specs.qt_vn_in_spec (length versions.now) ≡ true }
+    ensures { (v : ℕ) → result ≡ Some v → specs.qt_vn_res_spec v ≡ true }
 {
     let n = versions.len();
     let mut i: usize = 0;
@@ -6082,8 +6035,8 @@ pub fn quic_version_negotiation_select_kernel(versions: &[u32]) -> Option<u32>
 /// (`marbhttp-h3/src/quic.rs::ANTI_AMPLIFICATION_FACTOR`).
 #[total]
 pub fn quic_anti_amplification_budget_kernel(rx_bytes: &[u64], tx_bytes: &[u64]) -> Option<(u64, u64)>
-    requires { specs.qt_amp_in_spec (length rx_bytes) (length tx_bytes) ≡ true }
-    ensures { (rx : u64) → (tx : u64) → result ≡ Some (rx, tx) → specs.qt_amp_res_spec rx tx ≡ true }
+    requires { specs.qt_amp_in_spec (length rx_bytes.now) (length tx_bytes.now) ≡ true }
+    ensures { (rx : ℕ) → (tx : ℕ) → result ≡ Some (rx, tx) → specs.qt_amp_res_spec rx tx ≡ true }
 {
     let n = rx_bytes.len();
     if n != tx_bytes.len() {
@@ -6109,8 +6062,8 @@ pub fn quic_anti_amplification_budget_kernel(rx_bytes: &[u64], tx_bytes: &[u64])
 /// (`marbhttp-h3/src/quic.rs::MIN_INITIAL_DATAGRAM_LEN`).
 #[total]
 pub fn quic_initial_datagram_len_check_kernel(lens: &[u16]) -> Option<(usize, u16)>
-    requires { specs.qt_ini_in_spec (length lens) ≡ true }
-    ensures { (cnt : usize) → (mn : u16) → result ≡ Some (cnt, mn) → specs.qt_ini_res_spec cnt (length lens) mn ≡ true }
+    requires { specs.qt_ini_in_spec (length lens.now) ≡ true }
+    ensures { (cnt : ℕ) → (mn : ℕ) → result ≡ Some (cnt, mn) → specs.qt_ini_res_spec cnt (length lens.now) mn ≡ true }
 {
     let n = lens.len();
     if n == 0 {
@@ -6135,8 +6088,8 @@ pub fn quic_initial_datagram_len_check_kernel(lens: &[u16]) -> Option<(usize, u1
 /// (`marbhttp-h3/src/quic.rs::STATELESS_RESET_TOKEN_LEN`).
 #[total]
 pub fn quic_stateless_reset_token_match_kernel(pkt: &[u8], expected_token: &[u8]) -> Option<bool>
-    requires { specs.qt_srt_in_spec (length expected_token) ≡ true }
-    ensures { (m : bool) → result ≡ Some m → specs.qt_srt_res_spec (length pkt) ≡ true }
+    requires { specs.qt_srt_in_spec (length expected_token.now) ≡ true }
+    ensures { (m : Bool) → result ≡ Some m → specs.qt_srt_res_spec (length pkt.now) ≡ true }
 {
     let n = pkt.len();
     if n < 21 || expected_token.len() != 16 {
@@ -6159,8 +6112,8 @@ pub fn quic_stateless_reset_token_match_kernel(pkt: &[u8], expected_token: &[u8]
 /// (`marbhttp-h3/src/quic.rs::RETRY_INTEGRITY_TAG_LEN`).
 #[total]
 pub fn quic_retry_integrity_bounds_kernel(pkt: &[u8]) -> Option<(usize, usize)>
-    requires { specs.qt_rty_in_spec (length pkt) ≡ true }
-    ensures { (tok : usize) → (tag_off : usize) → result ≡ Some (tok, tag_off) → specs.qt_rty_res_spec tok tag_off (length pkt) ≡ true }
+    requires { specs.qt_rty_in_spec (length pkt.now) ≡ true }
+    ensures { (tok : ℕ) → (tag_off : ℕ) → result ≡ Some (tok, tag_off) → specs.qt_rty_res_spec tok tag_off (length pkt.now) ≡ true }
 {
     let n = pkt.len();
     if n < 24 || (pkt[0] & 0xF0) != 0xF0 {
@@ -6198,8 +6151,8 @@ pub fn quic_retry_integrity_bounds_kernel(pkt: &[u8]) -> Option<(usize, usize)>
 /// (`marbhttp-h3/src/transport.rs::H3TransportDriver`).
 #[total]
 pub fn quic_ack_ranges_monotonic_kernel(largest_ack: u64, gaps: &[u64], lens: &[u64]) -> Option<(u64, usize)>
-    requires { specs.qt_ack_in_spec (length gaps) (length lens) ≡ true }
-    ensures { (lo : u64) → (cnt : usize) → result ≡ Some (lo, cnt) → specs.qt_ack_res_spec lo largest_ack cnt (length gaps) ≡ true }
+    requires { specs.qt_ack_in_spec (length gaps.now) (length lens.now) ≡ true }
+    ensures { (lo : ℕ) → (cnt : ℕ) → result ≡ Some (lo, cnt) → specs.qt_ack_res_spec lo largest_ack cnt (length gaps.now) ≡ true }
 {
     let n = gaps.len();
     if n != lens.len() {
@@ -6228,7 +6181,7 @@ pub fn quic_ack_ranges_monotonic_kernel(largest_ack: u64, gaps: &[u64], lens: &[
 #[total]
 pub fn quic_stream_frame_fc_window_kernel(offsets: &[u64], lens: &[u64], max_data: u64) -> Option<(u64, usize)>
     requires { specs.qt_sfc_cap_spec max_data ≡ true }
-    ensures { (hi : u64) → (cnt : usize) → result ≡ Some (hi, cnt) → specs.qt_sfc_res_spec hi max_data cnt (length offsets) ≡ true }
+    ensures { (hi : ℕ) → (cnt : ℕ) → result ≡ Some (hi, cnt) → specs.qt_sfc_res_spec hi max_data cnt (length offsets.now) ≡ true }
 {
     let n = offsets.len();
     if n != lens.len() {
@@ -6256,7 +6209,7 @@ pub fn quic_stream_frame_fc_window_kernel(offsets: &[u64], lens: &[u64], max_dat
 #[total]
 pub fn quic_transport_params_tlv_scan_kernel(buf: &[u8], max_params: usize) -> Option<(usize, u64)>
     requires { specs.qt_tp_cap_spec max_params ≡ true }
-    ensures { (cnt : usize) → (mask : u64) → result ≡ Some (cnt, mask) → specs.qt_tp_res_spec cnt max_params ≡ true }
+    ensures { (cnt : ℕ) → (mask : ℕ) → result ≡ Some (cnt, mask) → specs.qt_tp_res_spec cnt max_params ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -6295,7 +6248,7 @@ pub fn quic_transport_params_tlv_scan_kernel(buf: &[u8], max_params: usize) -> O
 #[total]
 pub fn quic_driver_buffer_watermark_kernel(deltas: &[i32], max_buf: usize) -> Option<(usize, usize)>
     requires { specs.qt_bwm_cap_spec max_buf ≡ true }
-    ensures { (cur : usize) → (pk : usize) → result ≡ Some (cur, pk) → specs.qt_bwm_res_spec cur max_buf pk ≡ true }
+    ensures { (cur : ℕ) → (pk : ℕ) → result ≡ Some (cur, pk) → specs.qt_bwm_res_spec cur max_buf pk ≡ true }
 {
     let n = deltas.len();
     let mut i: usize = 0;
@@ -6329,7 +6282,7 @@ pub fn quic_driver_buffer_watermark_kernel(deltas: &[i32], max_buf: usize) -> Op
 #[total]
 pub fn quic_max_streams_credit_gate_kernel(stream_ids: &[u64], max_streams: u64) -> Option<(u64, usize)>
     requires { specs.qt_ms_cap_spec max_streams ≡ true }
-    ensures { (hi : u64) → (cnt : usize) → result ≡ Some (hi, cnt) → specs.qt_ms_res_spec cnt (length stream_ids) ≡ true }
+    ensures { (hi : ℕ) → (cnt : ℕ) → result ≡ Some (hi, cnt) → specs.qt_ms_res_spec cnt (length stream_ids.now) ≡ true }
 {
     let n = stream_ids.len();
     let mut i: usize = 0;
@@ -6351,8 +6304,8 @@ pub fn quic_max_streams_credit_gate_kernel(stream_ids: &[u64], max_streams: u64)
 /// (`marbhttp-h3/src/lib.rs::H3ErrorCode`).
 #[total]
 pub fn quic_conn_close_frame_parse_kernel(buf: &[u8]) -> Option<(u16, usize)>
-    requires { specs.qt_cc_in_spec (length buf) ≡ true }
-    ensures { (ec : u16) → (rlen : usize) → result ≡ Some (ec, rlen) → specs.qt_cc_res_spec rlen (length buf) ≡ true }
+    requires { specs.qt_cc_in_spec (length buf.now) ≡ true }
+    ensures { (ec : ℕ) → (rlen : ℕ) → result ≡ Some (ec, rlen) → specs.qt_cc_res_spec rlen (length buf.now) ≡ true }
 {
     let n = buf.len();
     if n < 4 || (buf[0] != 0x1C && buf[0] != 0x1D) {
@@ -6377,8 +6330,8 @@ pub fn quic_conn_close_frame_parse_kernel(buf: &[u8]) -> Option<(u16, usize)>
 /// (`marbhttp-h3/src/quic.rs::QUIC_VERSION_1`).
 #[total]
 pub fn quic_short_header_key_phase_kernel(first_bytes: &[u8]) -> Option<(usize, u8)>
-    requires { specs.qt_kp_in_spec (length first_bytes) ≡ true }
-    ensures { (flips : usize) → (kp : u8) → result ≡ Some (flips, kp) → specs.qt_kp_res_spec flips (length first_bytes) kp ≡ true }
+    requires { specs.qt_kp_in_spec (length first_bytes.now) ≡ true }
+    ensures { (flips : ℕ) → (kp : ℕ) → result ≡ Some (flips, kp) → specs.qt_kp_res_spec flips (length first_bytes.now) kp ≡ true }
 {
     let n = first_bytes.len();
     let mut i: usize = 0;
@@ -6404,7 +6357,7 @@ pub fn quic_short_header_key_phase_kernel(first_bytes: &[u8]) -> Option<(usize, 
 #[total]
 pub fn quic_max_data_monotonic_kernel(updates: &[u64], init_max: u64) -> Option<u64>
     requires { specs.qt_md_in_spec init_max ≡ true }
-    ensures { (mx : u64) → result ≡ Some mx → specs.qt_md_res_spec mx init_max ≡ true }
+    ensures { (mx : ℕ) → result ≡ Some mx → specs.qt_md_res_spec mx init_max ≡ true }
 {
     let n = updates.len();
     let mut i: usize = 0;
@@ -6423,8 +6376,8 @@ pub fn quic_max_data_monotonic_kernel(updates: &[u64], init_max: u64) -> Option<
 /// (`marbhttp-h3/src/quic.rs::STATELESS_RESET_TOKEN_LEN`).
 #[total]
 pub fn quic_new_cid_retire_check_kernel(seqs: &[u64], retires: &[u64], active_limit: u64) -> Option<(u64, usize)>
-    requires { specs.qt_ncid_in_spec (length seqs) (length retires) ≡ true }
-    ensures { (hi : u64) → (cnt : usize) → result ≡ Some (hi, cnt) → specs.qt_ncid_res_spec cnt (length seqs) ≡ true }
+    requires { specs.qt_ncid_in_spec (length seqs.now) (length retires.now) ≡ true }
+    ensures { (hi : ℕ) → (cnt : ℕ) → result ≡ Some (hi, cnt) → specs.qt_ncid_res_spec cnt (length seqs.now) ≡ true }
 {
     let n = seqs.len();
     if n != retires.len() || active_limit == 0 {
@@ -6456,7 +6409,7 @@ pub fn quic_new_cid_retire_check_kernel(seqs: &[u64], retires: &[u64], active_li
 #[total]
 pub fn quic_crypto_frame_reassembly_bound_kernel(offsets: &[u32], lens: &[u32], max_crypto: u32) -> Option<(u32, usize)>
     requires { specs.qt_cry_cap_spec max_crypto ≡ true }
-    ensures { (hi : u32) → (cnt : usize) → result ≡ Some (hi, cnt) → specs.qt_cry_res_spec hi max_crypto cnt (length offsets) ≡ true }
+    ensures { (hi : ℕ) → (cnt : ℕ) → result ≡ Some (hi, cnt) → specs.qt_cry_res_spec hi max_crypto cnt (length offsets.now) ≡ true }
 {
     let n = offsets.len();
     if n != lens.len() {
@@ -6483,8 +6436,8 @@ pub fn quic_crypto_frame_reassembly_bound_kernel(offsets: &[u32], lens: &[u32], 
 /// (`marbhttp-h3/src/quic.rs::QUIC_VERSION_1`).
 #[total]
 pub fn quic_path_challenge_response_match_kernel(chal: &[u8], resp: &[u8]) -> Option<bool>
-    requires { specs.qt_pcr_in_spec (length chal) (length resp) ≡ true }
-    ensures { (ok : bool) → result ≡ Some ok → specs.qt_pcr_res_spec (length chal) ≡ true }
+    requires { specs.qt_pcr_in_spec (length chal.now) (length resp.now) ≡ true }
+    ensures { (ok : Bool) → result ≡ Some ok → specs.qt_pcr_res_spec (length chal.now) ≡ true }
 {
     if chal.len() != 8 || resp.len() != 8 {
         return None;
@@ -7695,8 +7648,8 @@ pub mod mut_decoders {
     /// (`marbhttp-h3/src/quic.rs::QUIC_VERSION_1`).
     #[total]
     pub fn quic_varint_batch_encode_into_slice(vals: &[u64], out: &mut [u8]) -> Option<usize>
-        requires { specs.qt_ve_in_spec (length vals) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.qt_ve_out_spec w (length out.old) ≡ true }
+        requires { specs.qt_ve_in_spec (length vals.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.qt_ve_out_spec w (length out.old) ≡ true }
     {
         let n = vals.len();
         let cap = out.len();
@@ -7739,7 +7692,7 @@ pub mod mut_decoders {
     #[total]
     pub fn quic_initial_zero_pad_into_slice(out: &mut [u8], cur_len: usize, target_len: usize) -> Option<usize>
         requires { specs.qt_pad_in_spec cur_len target_len ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.qt_pad_out_spec w (length out.old) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.qt_pad_out_spec w (length out.old) ≡ true }
     {
         let cap = out.len();
         if cur_len > target_len || target_len > cap {
@@ -9760,12 +9713,12 @@ pub mod w12_mut_slice_kernels {
         stream_id: u8,
         offset: u16,
         fin: bool,
-        data: &[u8],
+        bytes: &[u8],
         out: &mut [u8],
     ) -> Option<usize>
         ensures { (w : ℕ) → result ≡ Some w → specs.w12_qstream_hdr_spec w (length out.old) ≡ true }
     {
-        let dlen = data.len();
+        let dlen = bytes.len();
         let cap = out.len();
         if stream_id > 63 || offset > 16_383 || dlen > 63 {
             return None;
@@ -9795,7 +9748,7 @@ pub mod w12_mut_slice_kernels {
         let mut i: usize = 0;
         'w12_qsf_cp: while i < dlen {
             if pos >= cap { return None; }
-            out[pos] = data[i];
+            out[pos] = bytes[i];
             pos += 1;
             i += 1;
         }

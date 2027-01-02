@@ -93,7 +93,7 @@ from Rattle.multipart_contracts.crate.given use
     multipart_bchar_boundary_strict_scan-given,
     multipart_boundary_needs_quotes_scan-given
 from Rattle.multipart_contracts.specs use all_bchars, is_bchar_spec, is_valid_boundary_spec
-from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌*◌, ◌>◌, ◌≥◌, take, false, None
 from native.List use get_elem?
 
 from Rattle.multipart_contracts.crate.given use
@@ -338,32 +338,18 @@ multipart_quoted_string_unescape_len = record {
 
 abbrev pub multipart_bchar_boundary_strict_scan {𝓁} : multipart_bchar_boundary_strict_scan-given {𝓁, _}
 multipart_bchar_boundary_strict_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  mp_bchar = λ now. (now.pos ≤ now.n);
+  mp_bchar-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub multipart_boundary_needs_quotes_scan {𝓁} : multipart_boundary_needs_quotes_scan-given {𝓁, _}
 multipart_boundary_needs_quotes_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
+  loop-pos = λ now. (now.n ≡ length now.buf.now) × (now.pos ≤ now.n) × (now.items ≤ now.max_items) × (now.total_payload ≤ now.max_total_bytes);
+  loop-pos-measure = λ now. now.n - now.pos;
+  mp_nq = λ now. (now.pos ≤ now.n);
+  mp_nq-measure = λ now. now.n - now.pos;
 }
 
 abbrev pub multipart_boundary_stream_fsm_loop {𝓁} : multipart_boundary_stream_fsm_loop-given {𝓁, _}

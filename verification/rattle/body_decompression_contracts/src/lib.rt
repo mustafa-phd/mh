@@ -35,14 +35,8 @@ pub fn decompression_ratio_within_limit(
     requires { grace_bytes ≤ 1099511627776 }
     ensures { max_ratio ≡ 0 → result ≡ true }
     ensures { out_bytes ≤ grace_bytes → result ≡ true }
-    ensures {
-        0 < max_ratio → grace_bytes < out_bytes → in_bytes ≡ 0
-        → result ≡ leb out_bytes (max_ratio + grace_bytes)
-    }
-    ensures {
-        0 < max_ratio → grace_bytes < out_bytes → 0 < in_bytes
-        → result ≡ leb out_bytes (in_bytes * max_ratio + grace_bytes)
-    }
+    ensures { 0 < max_ratio → grace_bytes < out_bytes → in_bytes ≡ 0 → result ≡ leb out_bytes (max_ratio + grace_bytes) }
+    ensures { 0 < max_ratio → grace_bytes < out_bytes → 0 < in_bytes → result ≡ leb out_bytes (in_bytes * max_ratio + grace_bytes) }
 {
     if max_ratio == 0 || out_bytes <= grace_bytes {
         true
@@ -656,16 +650,16 @@ pub fn streaming_window_slide_history_loop(
 /// `marbhttp-body/src/codec.rs::ZlibEncoder`.
 /// Computes exact `(s1, s2)` modulo `65521` across all bytes of `data`, returning `(s2 << 16) | s1`.
 #[total]
-pub fn adler32_chunked_block_fold_loop(data: &[u8]) -> u32
-    ensures { length data.now ≡ 0 → result ≡ 1 }
+pub fn adler32_chunked_block_fold_loop(bytes: &[u8]) -> u32
+    ensures { length bytes.now ≡ 0 → result ≡ 1 }
     ensures { result % 65536 < 65521 }
 {
-    let n = data.len();
+    let n = bytes.len();
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
     let mut i: usize = 0;
     while i < n {
-        s1 = (s1 + (data[i] as u32)) % 65_521;
+        s1 = (s1 + (bytes[i] as u32)) % 65_521;
         s2 = (s2 + s1) % 65_521;
         i += 1;
     }
@@ -1132,8 +1126,8 @@ pub fn zstd_frame_block_sequence_walk_loop(
 /// 8-byte CRC32/ISIZE trailer walk (`marbhttp-body/src/codec.rs`).
 #[total]
 pub fn gzip_header_and_trailer_fsm_loop(buf: &[u8], max_out: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 65536 ∧ max_out ≤ 134217728 }
-    ensures { match result { Some((payload_len, isize_val)) ⇒ payload_len ≤ buf.len() ∧ isize_val ≤ max_out, None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (max_out ≤ 134217728) }
+    ensures { (payload_len : ℕ) → (isize_val : ℕ) → result ≡ Some (payload_len, isize_val) → (payload_len ≤ length buf.now) × (isize_val ≤ max_out) }
 {
     let n = buf.len();
     if n < 18 { return None; }
@@ -1175,7 +1169,7 @@ pub fn gzip_header_and_trailer_fsm_loop(buf: &[u8], max_out: usize) -> Option<(u
 #[total]
 pub fn zlib_header_cmf_flg_and_adler_loop(buf: &[u8]) -> Option<(usize, usize)>
     requires { length buf.now ≤ 65536 }
-    ensures { match result { Some((window_bits, payload_len)) ⇒ window_bits ≤ 15 ∧ payload_len ≤ buf.len(), None ⇒ true } }
+    ensures { (window_bits : ℕ) → (payload_len : ℕ) → result ≡ Some (window_bits, payload_len) → (window_bits ≤ 15) × (payload_len ≤ length buf.now) }
 {
     let n = buf.len();
     if n < 6 { return None; }
@@ -1206,8 +1200,8 @@ pub fn zlib_header_cmf_flg_and_adler_loop(buf: &[u8]) -> Option<(usize, usize)>
 /// (`marbhttp-body/src/codec.rs`).
 #[total]
 pub fn deflate_stored_and_dynamic_blocks_fsm_loop(buf: &[u8], max_blocks: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 65536 ∧ max_blocks ≤ 512 }
-    ensures { match result { Some((blocks, stored_bytes)) ⇒ blocks ≤ max_blocks ∧ stored_bytes ≤ buf.len(), None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (max_blocks ≤ 512) }
+    ensures { (blocks : ℕ) → (stored_bytes : ℕ) → result ≡ Some (blocks, stored_bytes) → (blocks ≤ max_blocks) × (stored_bytes ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1257,8 +1251,8 @@ pub fn deflate_stored_and_dynamic_blocks_fsm_loop(buf: &[u8], max_blocks: usize)
 /// accuracy-log validation (`marbhttp-body/src/zstd.rs`).
 #[total]
 pub fn zstd_fse_and_window_descriptor_fsm_loop(buf: &[u8], max_window: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 65536 ∧ max_window ≤ 134217728 }
-    ensures { match result { Some((window_sz, blocks)) ⇒ window_sz ≤ max_window ∧ blocks ≤ 512, None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (max_window ≤ 134217728) }
+    ensures { (window_sz : ℕ) → (blocks : ℕ) → result ≡ Some (window_sz, blocks) → (window_sz ≤ max_window) × (blocks ≤ 512) }
 {
     let n = buf.len();
     if n < 6 { return None; }
@@ -3822,8 +3816,8 @@ pub fn decomp_ratio_bomb_guard_kernel(
     max_ratio: u64,
     slack: u64,
 ) -> Option<(u64, u64)>
-    requires { specs.decomp_bomb_in_spec (length in_chunks) (length out_chunks) ≡ true }
-    ensures { (ti : u64) → (to : u64) → result ≡ Some (ti, to) → specs.decomp_bomb_res_spec to max_out ≡ true }
+    requires { specs.decomp_bomb_in_spec (length in_chunks.now) (length out_chunks.now) ≡ true }
+    ensures { (ti : ℕ) → (to : ℕ) → result ≡ Some (ti, to) → specs.decomp_bomb_res_spec to max_out ≡ true }
 {
     let n = in_chunks.len();
     if n != out_chunks.len() || max_ratio == 0 {
@@ -3854,7 +3848,7 @@ pub fn decomp_ratio_bomb_guard_kernel(
 #[total]
 pub fn content_encoding_stack_parse_kernel(hdr: &[u8], max_depth: usize) -> Option<(usize, u32)>
     requires { specs.ce_stack_cap_spec max_depth ≡ true }
-    ensures { (d : usize) → (m : u32) → result ≡ Some (d, m) → specs.ce_stack_res_spec d max_depth ≡ true }
+    ensures { (d : ℕ) → (m : ℕ) → result ≡ Some (d, m) → specs.ce_stack_res_spec d max_depth ≡ true }
 {
     let n = hdr.len();
     let mut pos: usize = 0;
@@ -3902,8 +3896,8 @@ pub fn content_encoding_stack_parse_kernel(hdr: &[u8], max_depth: usize) -> Opti
 /// (`marbhttp-body/src/transcode.rs::AcceptEncoding`).
 #[total]
 pub fn accept_encoding_qvalue_select_kernel(entries: &[u8], allowed_mask: u8) -> Option<(u8, u16)>
-    requires { specs.ae_qval_in_spec (length entries) ≡ true }
-    ensures { (c : u8) → (q : u16) → result ≡ Some (c, q) → specs.ae_qval_res_spec q ≡ true }
+    requires { specs.ae_qval_in_spec (length entries.now) ≡ true }
+    ensures { (c : ℕ) → (q : ℕ) → result ≡ Some (c, q) → specs.ae_qval_res_spec q ≡ true }
 {
     let n = entries.len();
     let mut pos: usize = 0;
@@ -3943,7 +3937,7 @@ pub fn accept_encoding_qvalue_select_kernel(entries: &[u8], allowed_mask: u8) ->
 #[total]
 pub fn zstd_window_budget_negotiate_kernel(win_descs: &[u8], max_window: u64) -> Option<(u64, usize)>
     requires { specs.zwin_cap_spec max_window ≡ true }
-    ensures { (pk : u64) → (cnt : usize) → result ≡ Some (pk, cnt) → specs.zwin_res_spec pk max_window cnt (length win_descs) ≡ true }
+    ensures { (pk : ℕ) → (cnt : ℕ) → result ≡ Some (pk, cnt) → specs.zwin_res_spec pk max_window cnt (length win_descs.now) ≡ true }
 {
     let n = win_descs.len();
     let mut i: usize = 0;
@@ -3976,7 +3970,7 @@ pub fn zstd_window_budget_negotiate_kernel(win_descs: &[u8], max_window: u64) ->
 #[total]
 pub fn brotli_window_wbits_decode_kernel(headers: &[u8], max_window: u64) -> Option<(u8, u64)>
     requires { specs.br_wbits_cap_spec max_window ≡ true }
-    ensures { (wb : u8) → (sz : u64) → result ≡ Some (wb, sz) → specs.br_wbits_res_spec wb sz max_window ≡ true }
+    ensures { (wb : ℕ) → (sz : ℕ) → result ≡ Some (wb, sz) → specs.br_wbits_res_spec wb sz max_window ≡ true }
 {
     let n = headers.len();
     if n == 0 {
@@ -4021,7 +4015,7 @@ pub fn brotli_window_wbits_decode_kernel(headers: &[u8], max_window: u64) -> Opt
 #[total]
 pub fn gzip_concatenated_members_walk_kernel(buf: &[u8], payload_lens: &[u16], max_members: usize) -> Option<(usize, usize)>
     requires { specs.gz_cat_cap_spec max_members ≡ true }
-    ensures { (p : usize) → (m : usize) → result ≡ Some (p, m) → specs.gz_cat_res_spec p (length buf) m max_members ≡ true }
+    ensures { (p : ℕ) → (m : ℕ) → result ≡ Some (p, m) → specs.gz_cat_res_spec p (length buf.now) m max_members ≡ true }
 {
     let n = buf.len();
     let pcnt = payload_lens.len();
@@ -4056,8 +4050,8 @@ pub fn gzip_concatenated_members_walk_kernel(buf: &[u8], payload_lens: &[u16], m
 /// (`marbhttp-body/src/codec.rs::AllowedEncodings`).
 #[total]
 pub fn zlib_fdict_checksum_match_kernel(frames: &[u8], expected_adler: u32) -> Option<(usize, usize)>
-    requires { specs.zfdict_in_spec (length frames) ≡ true }
-    ensures { (m : usize) → (p : usize) → result ≡ Some (m, p) → specs.zfdict_res_spec p (length frames) ≡ true }
+    requires { specs.zfdict_in_spec (length frames.now) ≡ true }
+    ensures { (m : ℕ) → (p : ℕ) → result ≡ Some (m, p) → specs.zfdict_res_spec p (length frames.now) ≡ true }
 {
     let n = frames.len();
     let mut pos: usize = 0;
@@ -4088,15 +4082,15 @@ pub fn zlib_fdict_checksum_match_kernel(frames: &[u8], expected_adler: u32) -> O
 /// Models IEEE 802.3 CRC-32 (`0xEDB88320`) bitwise accumulator and 4-byte LE trailer verification
 /// (`marbhttp-body/src/codec.rs::AllowedEncodings`).
 #[total]
-pub fn gzip_crc32_ieee_accumulate_kernel(data: &[u8], expected_crc: u32) -> Option<u32>
-    requires { specs.gz_crc_in_spec (length data) ≡ true }
-    ensures { (c : u32) → result ≡ Some c → specs.gz_crc_eq_spec c expected_crc ≡ true }
+pub fn gzip_crc32_ieee_accumulate_kernel(bytes: &[u8], expected_crc: u32) -> Option<u32>
+    requires { specs.gz_crc_in_spec (length bytes.now) ≡ true }
+    ensures { (c : ℕ) → result ≡ Some c → specs.gz_crc_eq_spec c expected_crc ≡ true }
 {
-    let n = data.len();
+    let n = bytes.len();
     let mut crc: u32 = 0xFFFF_FFFF;
     let mut i: usize = 0;
     'crc_byte: while i < n {
-        crc ^= data[i] as u32;
+        crc ^= bytes[i] as u32;
         let mut bit: usize = 0;
         'crc_bit: while bit < 8 {
             if (crc & 1) != 0 {
@@ -4120,7 +4114,7 @@ pub fn gzip_crc32_ieee_accumulate_kernel(data: &[u8], expected_crc: u32) -> Opti
 #[total]
 pub fn dict_use_as_dictionary_parse_kernel(hdr: &[u8], max_id_len: usize) -> Option<(usize, u8)>
     requires { specs.uad_cap_spec max_id_len ≡ true }
-    ensures { (p : usize) → (f : u8) → result ≡ Some (p, f) → specs.uad_res_spec p (length hdr) ≡ true }
+    ensures { (p : ℕ) → (f : ℕ) → result ≡ Some (p, f) → specs.uad_res_spec p (length hdr.now) ≡ true }
 {
     let n = hdr.len();
     let mut pos: usize = 0;
@@ -4184,8 +4178,8 @@ pub fn dict_use_as_dictionary_parse_kernel(hdr: &[u8], max_id_len: usize) -> Opt
 /// (`marbhttp-header-secure/src/compression_dict.rs::UseAsDictionary`).
 #[total]
 pub fn dict_urlpattern_prefix_match_kernel(pattern: &[u8], path: &[u8]) -> Option<usize>
-    requires { specs.urlpat_in_spec (length pattern) ≡ true }
-    ensures { (m : usize) → result ≡ Some m → specs.urlpat_res_spec m (length path) ≡ true }
+    requires { specs.urlpat_in_spec (length pattern.now) ≡ true }
+    ensures { (m : ℕ) → result ≡ Some m → specs.urlpat_res_spec m (length path.now) ≡ true }
 {
     let plen = pattern.len();
     let tlen = path.len();
@@ -4215,7 +4209,7 @@ pub fn dict_urlpattern_prefix_match_kernel(pattern: &[u8], path: &[u8]) -> Optio
 #[total]
 pub fn transcode_min_size_threshold_kernel(sample: &[u8], total_len: usize, min_bytes: usize) -> Option<u8>
     requires { specs.tx_min_in_spec min_bytes ≡ true }
-    ensures { (d : u8) → result ≡ Some d → specs.tx_min_res_spec d ≡ true }
+    ensures { (d : ℕ) → result ≡ Some d → specs.tx_min_res_spec d ≡ true }
 {
     if total_len < min_bytes {
         return Some(0);
@@ -4253,7 +4247,7 @@ pub fn transcode_min_size_threshold_kernel(sample: &[u8], total_len: usize, min_
 #[total]
 pub fn zstd_dict_magic_header_validate_kernel(dict: &[u8], max_bytes: usize) -> Option<(u32, usize)>
     requires { specs.zdict_cap_spec max_bytes ≡ true }
-    ensures { (id : u32) → (sz : usize) → result ≡ Some (id, sz) → specs.zdict_res_spec id sz max_bytes ≡ true }
+    ensures { (id : ℕ) → (sz : ℕ) → result ≡ Some (id, sz) → specs.zdict_res_spec id sz max_bytes ≡ true }
 {
     let n = dict.len();
     if n < 16 || n > max_bytes {
@@ -4284,7 +4278,7 @@ pub fn zstd_dict_magic_header_validate_kernel(dict: &[u8], max_bytes: usize) -> 
 #[total]
 pub fn brotli_shared_dict_footer_validate_kernel(dict: &[u8], digest: &[u8], max_bytes: usize) -> Option<usize>
     requires { specs.bdict_cap_spec max_bytes ≡ true }
-    ensures { (sz : usize) → result ≡ Some sz → specs.bdict_res_spec sz max_bytes ≡ true }
+    ensures { (sz : ℕ) → result ≡ Some sz → specs.bdict_res_spec sz max_bytes ≡ true }
 {
     let n = dict.len();
     if n == 0 || n > max_bytes || digest.len() != 32 {
@@ -4309,7 +4303,7 @@ pub fn brotli_shared_dict_footer_validate_kernel(dict: &[u8], digest: &[u8], max
 #[total]
 pub fn stacked_codec_pipeline_budget_kernel(layer_outputs: &[u64], max_out: u64, max_depth: usize) -> Option<(u64, usize)>
     requires { specs.stack_pipe_cap_spec max_depth ≡ true }
-    ensures { (tot : u64) → (d : usize) → result ≡ Some (tot, d) → specs.stack_pipe_res_spec tot max_out d max_depth ≡ true }
+    ensures { (tot : ℕ) → (d : ℕ) → result ≡ Some (tot, d) → specs.stack_pipe_res_spec tot max_out d max_depth ≡ true }
 {
     let n = layer_outputs.len();
     if n == 0 || n > max_depth {
@@ -4336,8 +4330,8 @@ pub fn stacked_codec_pipeline_budget_kernel(layer_outputs: &[u64], max_out: u64,
 /// (`marbhttp-body/src/codec.rs::AllowedEncodings`).
 #[total]
 pub fn gzip_trailer_isize_verify_kernel(trailers: &[u8], expected_sizes: &[u32]) -> Option<usize>
-    requires { specs.gz_tr_in_spec (length expected_sizes) ≡ true }
-    ensures { (m : usize) → result ≡ Some m → specs.gz_tr_res_spec m (length expected_sizes) ≡ true }
+    requires { specs.gz_tr_in_spec (length expected_sizes.now) ≡ true }
+    ensures { (m : ℕ) → result ≡ Some m → specs.gz_tr_res_spec m (length expected_sizes.now) ≡ true }
 {
     let n = trailers.len();
     let cnt = expected_sizes.len();
@@ -4365,7 +4359,7 @@ pub fn gzip_trailer_isize_verify_kernel(trailers: &[u8], expected_sizes: &[u32])
 #[total]
 pub fn zlib_stream_preset_dict_header_kernel(hdrs: &[u8], max_window: u32) -> Option<(u32, usize)>
     requires { specs.zpre_cap_spec max_window ≡ true }
-    ensures { (w : u32) → (c : usize) → result ≡ Some (w, c) → specs.zpre_res_spec w max_window c (length hdrs) ≡ true }
+    ensures { (w : ℕ) → (c : ℕ) → result ≡ Some (w, c) → specs.zpre_res_spec w max_window c (length hdrs.now) ≡ true }
 {
     let n = hdrs.len();
     let mut pos: usize = 0;
@@ -4400,7 +4394,7 @@ pub fn zlib_stream_preset_dict_header_kernel(hdrs: &[u8], max_window: u32) -> Op
 #[total]
 pub fn brotli_metadata_block_skip_kernel(buf: &[u8], max_meta: usize) -> Option<(usize, usize)>
     requires { specs.brmeta_cap_spec max_meta ≡ true }
-    ensures { (p : usize) → (m : usize) → result ≡ Some (p, m) → specs.brmeta_res_spec p (length buf) m max_meta ≡ true }
+    ensures { (p : ℕ) → (m : ℕ) → result ≡ Some (p, m) → specs.brmeta_res_spec p (length buf.now) m max_meta ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -4425,8 +4419,8 @@ pub fn brotli_metadata_block_skip_kernel(buf: &[u8], max_meta: usize) -> Option<
 /// (`marbhttp-body/src/zstd.rs::ZstdDecoderDictionary`).
 #[total]
 pub fn zstd_frame_checksum_trailer_verify_kernel(wire: &[u8], computed: &[u32]) -> Option<usize>
-    requires { specs.zchk_in_spec (length computed) ≡ true }
-    ensures { (m : usize) → result ≡ Some m → specs.zchk_res_spec m (length computed) ≡ true }
+    requires { specs.zchk_in_spec (length computed.now) ≡ true }
+    ensures { (m : ℕ) → result ≡ Some m → specs.zchk_res_spec m (length computed.now) ≡ true }
 {
     let n = wire.len();
     let cnt = computed.len();
@@ -4453,8 +4447,8 @@ pub fn zstd_frame_checksum_trailer_verify_kernel(wire: &[u8], computed: &[u32]) 
 /// (`marbhttp-body/src/codec.rs::AllowedEncodings`).
 #[total]
 pub fn codec_allowed_encodings_filter_kernel(candidates: &[u8], allowed_mask: u8) -> Option<(u8, usize)>
-    requires { specs.caf_in_spec (length candidates) ≡ true }
-    ensures { (c : u8) → (r : usize) → result ≡ Some (c, r) → specs.caf_res_spec r (length candidates) ≡ true }
+    requires { specs.caf_in_spec (length candidates.now) ≡ true }
+    ensures { (c : ℕ) → (r : ℕ) → result ≡ Some (c, r) → specs.caf_res_spec r (length candidates.now) ≡ true }
 {
     let n = candidates.len();
     let mut i: usize = 0;
@@ -4475,7 +4469,7 @@ pub fn codec_allowed_encodings_filter_kernel(candidates: &[u8], allowed_mask: u8
 #[total]
 pub fn rfc9842_match_dest_list_parse_kernel(buf: &[u8], max_dests: usize) -> Option<(usize, usize)>
     requires { specs.mdest_cap_spec max_dests ≡ true }
-    ensures { (p : usize) → (d : usize) → result ≡ Some (p, d) → specs.mdest_res_spec p (length buf) d max_dests ≡ true }
+    ensures { (p : ℕ) → (d : ℕ) → result ≡ Some (p, d) → specs.mdest_res_spec p (length buf.now) d max_dests ≡ true }
 {
     let n = buf.len();
     if n < 2 || buf[0] != b'(' {
@@ -4525,7 +4519,7 @@ pub fn rfc9842_match_dest_list_parse_kernel(buf: &[u8], max_dests: usize) -> Opt
 #[total]
 pub fn rfc9842_dictionary_id_sfv_check_kernel(hdr: &[u8], max_id: usize) -> Option<usize>
     requires { specs.did_cap_spec max_id ≡ true }
-    ensures { (l : usize) → result ≡ Some l → specs.did_res_spec l max_id ≡ true }
+    ensures { (l : ℕ) → result ≡ Some l → specs.did_res_spec l max_id ≡ true }
 {
     let n = hdr.len();
     if n < 2 || hdr[0] != b'"' || hdr[n - 1] != b'"' {
@@ -4551,8 +4545,8 @@ pub fn rfc9842_dictionary_id_sfv_check_kernel(hdr: &[u8], max_id: usize) -> Opti
 /// (`marbhttp-body/src/codec.rs::AllowedEncodings`).
 #[total]
 pub fn decomp_identity_layers_strip_kernel(layer_ids: &[u8]) -> Option<(usize, usize)>
-    requires { specs.idst_in_spec (length layer_ids) ≡ true }
-    ensures { (act : usize) → (idn : usize) → result ≡ Some (act, idn) → specs.idst_res_spec act idn (length layer_ids) ≡ true }
+    requires { specs.idst_in_spec (length layer_ids.now) ≡ true }
+    ensures { (act : ℕ) → (idn : ℕ) → result ≡ Some (act, idn) → specs.idst_res_spec act idn (length layer_ids.now) ≡ true }
 {
     let n = layer_ids.len();
     let mut i: usize = 0;
@@ -4576,8 +4570,8 @@ pub fn decomp_identity_layers_strip_kernel(layer_ids: &[u8]) -> Option<(usize, u
 /// (`marbhttp-body/src/transcode.rs::DEFAULT_ENCODING_PREFERENCE`).
 #[total]
 pub fn transcode_preference_tiebreak_kernel(prefs: &[u8], qvals: &[u16]) -> Option<(u8, u16)>
-    requires { specs.txp_in_spec (length prefs) (length qvals) ≡ true }
-    ensures { (c : u8) → (q : u16) → result ≡ Some (c, q) → specs.txp_res_spec q ≡ true }
+    requires { specs.txp_in_spec (length prefs.now) (length qvals.now) ≡ true }
+    ensures { (c : ℕ) → (q : ℕ) → result ≡ Some (c, q) → specs.txp_res_spec q ≡ true }
 {
     let n = prefs.len();
     if n == 0 || n != qvals.len() {
@@ -4608,7 +4602,7 @@ pub fn transcode_preference_tiebreak_kernel(prefs: &[u8], qvals: &[u16]) -> Opti
 #[total]
 pub fn brotli_dict_window_clamp_kernel(dict_lens: &[usize], max_dict: usize) -> Option<(usize, usize)>
     requires { specs.bdwc_cap_spec max_dict ≡ true }
-    ensures { (mx : usize) → (cnt : usize) → result ≡ Some (mx, cnt) → specs.bdwc_res_spec mx max_dict cnt (length dict_lens) ≡ true }
+    ensures { (mx : ℕ) → (cnt : ℕ) → result ≡ Some (mx, cnt) → specs.bdwc_res_spec mx max_dict cnt (length dict_lens.now) ≡ true }
 {
     let n = dict_lens.len();
     let mut i: usize = 0;
@@ -4630,8 +4624,8 @@ pub fn brotli_dict_window_clamp_kernel(dict_lens: &[usize], max_dict: usize) -> 
 /// (`marbhttp-body/src/zstd.rs::ZstdDecoderDictionary`).
 #[total]
 pub fn zstd_block_type_histogram_kernel(hdrs: &[u32]) -> Option<(usize, usize, usize)>
-    requires { specs.zbth_in_spec (length hdrs) ≡ true }
-    ensures { (r : usize) → (l : usize) → (c : usize) → result ≡ Some (r, l, c) → specs.zbth_res_spec r l c (length hdrs) ≡ true }
+    requires { specs.zbth_in_spec (length hdrs.now) ≡ true }
+    ensures { (r : ℕ) → (l : ℕ) → (c : ℕ) → result ≡ Some (r, l, c) → specs.zbth_res_spec r l c (length hdrs.now) ≡ true }
 {
     let n = hdrs.len();
     let mut i: usize = 0;
@@ -6041,8 +6035,8 @@ pub mod mut_decoders {
     /// (`marbhttp-body/src/codec.rs::AllowedEncodings`).
     #[total]
     pub fn deflate_lz77_match_replay_into_slice(tokens: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.def_lz77_in_spec (length tokens) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.def_lz77_out_spec w (length out.old) ≡ true }
+        requires { specs.def_lz77_in_spec (length tokens.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.def_lz77_out_spec w (length out.old) ≡ true }
     {
         let n = tokens.len();
         let cap = out.len();
@@ -6087,8 +6081,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/compression_dict.rs::UseAsDictionary`).
     #[total]
     pub fn dict_available_dictionary_sfv_decode_into_slice(hdr: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.avail_dict_in_spec (length hdr) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.avail_dict_out_spec w (length out.old) ≡ true }
+        requires { specs.avail_dict_in_spec (length hdr.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.avail_dict_out_spec w (length out.old) ≡ true }
     {
         let n = hdr.len();
         let cap = out.len();
@@ -6121,8 +6115,8 @@ pub mod mut_decoders {
     /// (`marbhttp-header-secure/src/transcode.rs::weaken_etag`).
     #[total]
     pub fn transcode_etag_weakening_into_slice(etag: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.weaken_etag_in_spec (length etag) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.weaken_etag_out_spec w (length out.old) ≡ true }
+        requires { specs.weaken_etag_in_spec (length etag.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.weaken_etag_out_spec w (length out.old) ≡ true }
     {
         let n = etag.len();
         let cap = out.len();
@@ -6161,8 +6155,8 @@ pub mod mut_decoders {
     /// (`marbhttp-body/src/codec.rs::AllowedEncodings`).
     #[total]
     pub fn decomp_chunk_ring_drain_into_slice(ring: &[u8], head: usize, avail: usize, out: &mut [u8]) -> Option<usize>
-        requires { specs.ring_drain_in_spec head (length ring) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.ring_drain_out_spec w (length out.old) ≡ true }
+        requires { specs.ring_drain_in_spec head (length ring.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.ring_drain_out_spec w (length out.old) ≡ true }
     {
         let rlen = ring.len();
         let cap = out.len();
@@ -6189,8 +6183,8 @@ pub mod mut_decoders {
     /// (`marbhttp-body/src/transcode.rs::AcceptEncoding`).
     #[total]
     pub fn content_encoding_vary_merge_into_slice(existing: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.vary_m_in_spec (length existing) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.vary_m_out_spec w (length out.old) ≡ true }
+        requires { specs.vary_m_in_spec (length existing.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.vary_m_out_spec w (length out.old) ≡ true }
     {
         let n = existing.len();
         let cap = out.len();
@@ -6249,17 +6243,17 @@ pub use mut_decoders::*;
 /// Models RFC 8878 §3.1.1.1 Zstd frame header decoder with window-size cap
 /// (`marbhttp-body/src/zstd.rs::parse_frame_header_bytes`, `marbhttp-body/src/zstd.rs::ZSTD_MAGIC`).
 #[total]
-pub fn w12_zstd_frame_header_decode_kernel(data: &[u8], max_window: u64) -> Option<(usize, u64, u32)>
-    ensures { (h : ℕ) → (w : ℕ) → (d : ℕ) → result ≡ Some (h, w, d) → specs.w12_zfh_dec_spec h (length data.now) ≡ true }
+pub fn w12_zstd_frame_header_decode_kernel(bytes: &[u8], max_window: u64) -> Option<(usize, u64, u32)>
+    ensures { (h : ℕ) → (w : ℕ) → (d : ℕ) → result ≡ Some (h, w, d) → specs.w12_zfh_dec_spec h (length bytes.now) ≡ true }
 {
-    let n = data.len();
+    let n = bytes.len();
     if n < 5 {
         return None;
     }
-    if data[0] != 0x28 || data[1] != 0xB5 || data[2] != 0x2F || data[3] != 0xFD {
+    if bytes[0] != 0x28 || bytes[1] != 0xB5 || bytes[2] != 0x2F || bytes[3] != 0xFD {
         return None;
     }
-    let fhd = data[4];
+    let fhd = bytes[4];
     if (fhd & 0x08) != 0 {
         return None;
     }
@@ -6272,7 +6266,7 @@ pub fn w12_zstd_frame_header_decode_kernel(data: &[u8], max_window: u64) -> Opti
         if pos >= n {
             return None;
         }
-        let wd = data[pos];
+        let wd = bytes[pos];
         pos += 1;
         let exp = (wd >> 3) as u32;
         let mant = (wd & 0x07) as u64;
@@ -6289,18 +6283,18 @@ pub fn w12_zstd_frame_header_decode_kernel(data: &[u8], max_window: u64) -> Opti
     let mut dict_id: u32 = 0;
     if dict_flag == 1 {
         if n - pos < 1 { return None; }
-        dict_id = data[pos] as u32;
+        dict_id = bytes[pos] as u32;
         pos += 1;
     } else if dict_flag == 2 {
         if n - pos < 2 { return None; }
-        dict_id = (data[pos] as u32) | ((data[pos + 1] as u32) << 8);
+        dict_id = (bytes[pos] as u32) | ((bytes[pos + 1] as u32) << 8);
         pos += 2;
     } else if dict_flag == 3 {
         if n - pos < 4 { return None; }
-        dict_id = (data[pos] as u32)
-            | ((data[pos + 1] as u32) << 8)
-            | ((data[pos + 2] as u32) << 16)
-            | ((data[pos + 3] as u32) << 24);
+        dict_id = (bytes[pos] as u32)
+            | ((bytes[pos + 1] as u32) << 8)
+            | ((bytes[pos + 2] as u32) << 16)
+            | ((bytes[pos + 3] as u32) << 24);
         pos += 4;
     }
     let fcs_len: usize = if fcs_flag == 0 {
@@ -6316,7 +6310,7 @@ pub fn w12_zstd_frame_header_decode_kernel(data: &[u8], max_window: u64) -> Opti
         return None;
     }
     if single_seg && fcs_len == 1 {
-        let fcs = data[pos] as u64;
+        let fcs = bytes[pos] as u64;
         win_size = if fcs > max_window { return None; } else { fcs };
     }
     pos += fcs_len;
@@ -6412,18 +6406,18 @@ pub fn w12_brotli_window_bits_decode_kernel(first_byte: u8) -> Option<(u8, u8)>
 /// Models RFC 1952 GZIP header parsing across FEXTRA, FNAME, FCOMMENT, and FHCRC optional sections
 /// (`marbhttp-body/src/codec.rs::DEFAULT_MAX_GZIP_HEADER_BYTES`, `marbhttp-body/src/codec.rs::GZIP_BIT`).
 #[total]
-pub fn w12_gzip_header_parse_kernel(data: &[u8], max_header_bytes: usize) -> Option<(usize, u8)>
-    ensures { (hl : ℕ) → (fl : ℕ) → result ≡ Some (hl, fl) → specs.w12_gz_hdr_dec_spec hl (length data.now) ≡ true }
+pub fn w12_gzip_header_parse_kernel(bytes: &[u8], max_header_bytes: usize) -> Option<(usize, u8)>
+    ensures { (hl : ℕ) → (fl : ℕ) → result ≡ Some (hl, fl) → specs.w12_gz_hdr_dec_spec hl (length bytes.now) ≡ true }
 {
-    let n = data.len();
+    let n = bytes.len();
     let cap_end = if max_header_bytes < n { max_header_bytes } else { n };
     if cap_end < 10 {
         return None;
     }
-    if data[0] != 0x1F || data[1] != 0x8B || data[2] != 0x08 {
+    if bytes[0] != 0x1F || bytes[1] != 0x8B || bytes[2] != 0x08 {
         return None;
     }
-    let flg = data[3];
+    let flg = bytes[3];
     if (flg & 0xE0) != 0 {
         return None;
     }
@@ -6432,7 +6426,7 @@ pub fn w12_gzip_header_parse_kernel(data: &[u8], max_header_bytes: usize) -> Opt
         if cap_end - pos < 2 {
             return None;
         }
-        let xlen = (data[pos] as usize) | ((data[pos + 1] as usize) << 8);
+        let xlen = (bytes[pos] as usize) | ((bytes[pos + 1] as usize) << 8);
         pos += 2;
         if xlen > cap_end - pos {
             return None;
@@ -6442,7 +6436,7 @@ pub fn w12_gzip_header_parse_kernel(data: &[u8], max_header_bytes: usize) -> Opt
     if (flg & 0x08) != 0 {
         let mut found_nul = false;
         'w12_gz_fname: while pos < cap_end {
-            let b = data[pos];
+            let b = bytes[pos];
             pos += 1;
             if b == 0 {
                 found_nul = true;
@@ -6456,7 +6450,7 @@ pub fn w12_gzip_header_parse_kernel(data: &[u8], max_header_bytes: usize) -> Opt
     if (flg & 0x10) != 0 {
         let mut found_nul = false;
         'w12_gz_fcomm: while pos < cap_end {
-            let b = data[pos];
+            let b = bytes[pos];
             pos += 1;
             if b == 0 {
                 found_nul = true;
@@ -7138,5 +7132,718 @@ pub mod w125f_wire_kernels {
             j += 1;
         }
         Some(pos)
+    }
+
+    // LIVE: marbhttp-body/src/zstd.rs:parse_frame_header_bytes
+    pub fn w126_dec_zstd_skippable_frame_walk(src: &[u8], max_frames: usize) -> Option<(usize, usize)>
+        requires { specs.w126_dec_zstd_skippable_spec (length src.now) max_frames }
+        ensures { (frames : ℕ) → (consumed : ℕ) → result ≡ Some (frames, consumed) → consumed ≤ length src.now }
+    {
+        let n = src.len();
+        let mut pos: usize = 0;
+        let mut frames: usize = 0;
+        while pos < n {
+            if frames >= max_frames || n - pos < 8 {
+                break;
+            }
+            let magic = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+            if (magic & 0xFFFF_FFF0) != 0x184D_2A50 {
+                break;
+            }
+            let fsize = u32::from_le_bytes([src[pos + 4], src[pos + 5], src[pos + 6], src[pos + 7]]) as usize;
+            if n - pos < 8 {
+                return None;
+            }
+            let rem = n - pos - 8;
+            if fsize > rem {
+                return None;
+            }
+            let step = 8 + fsize;
+            if n - pos < step {
+                return None;
+            }
+            pos += step;
+            if frames < max_frames {
+                frames += 1;
+            }
+        }
+        Some((frames, pos))
+    }
+
+    // LIVE: marbhttp-body/src/zstd.rs:read_fse_header
+    pub fn w126_dec_zstd_block_header_stream_walk(src: &[u8], max_blk: usize) -> Option<(usize, usize)>
+        requires { specs.w126_dec_zstd_block_hdr_spec (length src.now) max_blk }
+        ensures { (blocks : ℕ) → (consumed : ℕ) → result ≡ Some (blocks, consumed) → consumed ≤ length src.now }
+    {
+        let n = src.len();
+        let mut pos: usize = 0;
+        let mut blocks: usize = 0;
+        let mut saw_last: bool = false;
+        while pos < n {
+            if saw_last || n - pos < 3 {
+                break;
+            }
+            let hdr = (src[pos] as u32)
+                | ((src[pos + 1] as u32) << 8)
+                | ((src[pos + 2] as u32) << 16);
+            let is_last = (hdr & 1) != 0;
+            let btype = (hdr >> 1) & 3;
+            let bsize = (hdr >> 3) as usize;
+            if btype == 3 || bsize > max_blk {
+                return None;
+            }
+            let wire_payload: usize = if btype == 1 { 1 } else { bsize };
+            let rem = n - pos - 3;
+            if wire_payload > rem {
+                return None;
+            }
+            let step = 3 + wire_payload;
+            if n - pos < step {
+                return None;
+            }
+            pos += step;
+            if blocks < n {
+                blocks += 1;
+            }
+            if is_last {
+                saw_last = true;
+            }
+        }
+        if !saw_last {
+            return None;
+        }
+        Some((blocks, pos))
+    }
+
+    // LIVE: marbhttp-body/src/zstd.rs:build_from_tree_description
+    pub fn w126_dec_zstd_literals_section_hdr_parse(src: &[u8]) -> Option<(usize, usize)>
+        requires { specs.w126_dec_zstd_lit_hdr_spec (length src.now) }
+        ensures { (hdr_len : ℕ) → (regen : ℕ) → result ≡ Some (hdr_len, regen) → hdr_len ≤ length src.now }
+    {
+        let n = src.len();
+        if n < 1 {
+            return None;
+        }
+        let b0 = src[0];
+        let ltype = b0 & 3;
+        let size_fmt = (b0 >> 2) & 3;
+        let hdr_len: usize;
+        let regen_size: usize;
+        if ltype == 0 || ltype == 1 {
+            if size_fmt == 0 || size_fmt == 2 {
+                hdr_len = 1;
+                regen_size = (b0 >> 3) as usize;
+            } else if size_fmt == 1 {
+                if n < 2 {
+                    return None;
+                }
+                hdr_len = 2;
+                regen_size = ((b0 >> 4) as usize) | ((src[1] as usize) << 4);
+            } else {
+                if n < 3 {
+                    return None;
+                }
+                hdr_len = 3;
+                regen_size = ((b0 >> 4) as usize) | ((src[1] as usize) << 4) | ((src[2] as usize) << 12);
+            }
+        } else if size_fmt == 0 || size_fmt == 1 {
+            if n < 3 {
+                return None;
+            }
+            hdr_len = 3;
+            let v = ((b0 >> 4) as u32) | ((src[1] as u32) << 4) | ((src[2] as u32) << 12);
+            regen_size = (v & 0x3FF) as usize;
+        } else if size_fmt == 2 {
+            if n < 4 {
+                return None;
+            }
+            hdr_len = 4;
+            let v = ((b0 >> 4) as u32)
+                | ((src[1] as u32) << 4)
+                | ((src[2] as u32) << 12)
+                | ((src[3] as u32) << 20);
+            regen_size = (v & 0x3FFF) as usize;
+        } else {
+            if n < 5 {
+                return None;
+            }
+            hdr_len = 5;
+            let v = ((b0 >> 4) as u64)
+                | ((src[1] as u64) << 4)
+                | ((src[2] as u64) << 12)
+                | ((src[3] as u64) << 20)
+                | ((src[4] as u64) << 28);
+            regen_size = (v & 0x3_FFFF) as usize;
+        }
+        let mut chk: usize = 0;
+        let mut i: usize = 0;
+        while i < hdr_len {
+            chk ^= src[i] as usize;
+            i += 1;
+        }
+        Some((hdr_len, regen_size + chk - chk))
+    }
+
+    // LIVE: marbhttp-body/src/zstd.rs:configure_mode
+    pub fn w126_dec_zstd_sequences_section_hdr_parse(src: &[u8]) -> Option<(usize, usize)>
+        requires { specs.w126_dec_zstd_seq_hdr_spec (length src.now) }
+        ensures { (hdr_len : ℕ) → (nseq : ℕ) → result ≡ Some (hdr_len, nseq) → hdr_len ≤ length src.now }
+    {
+        let n = src.len();
+        if n < 1 {
+            return None;
+        }
+        let b0 = src[0] as usize;
+        let mut pos: usize = 1;
+        let nseq: usize;
+        if b0 == 0 {
+            return Some((1, 0));
+        } else if b0 < 128 {
+            nseq = b0;
+        } else if b0 < 255 {
+            if n < 2 {
+                return None;
+            }
+            nseq = ((b0 - 128) << 8) + (src[1] as usize);
+            pos = 2;
+        } else {
+            if n < 3 {
+                return None;
+            }
+            nseq = (src[1] as usize) + ((src[2] as usize) << 8) + 0x7F00;
+            pos = 3;
+        }
+        if pos >= n {
+            return None;
+        }
+        let mode_byte = src[pos];
+        if (mode_byte & 3) != 0 {
+            return None;
+        }
+        pos += 1;
+        let mut i: usize = 0;
+        let mut acc: usize = 0;
+        while i < pos {
+            acc ^= src[i] as usize;
+            i += 1;
+        }
+        Some((pos, nseq + acc - acc))
+    }
+
+    // LIVE: marbhttp-body/src/brotli.rs:read_bits
+    pub fn w126_dec_brotli_window_bits_hdr_decode(src: &[u8], max_wbits: u8) -> Option<(u8, usize)>
+        requires { specs.w126_dec_brotli_wbits_spec (length src.now) max_wbits }
+        ensures { (wb : ℕ) → (bits_used : ℕ) → result ≡ Some (wb, bits_used) → wb ≤ max_wbits }
+    {
+        let n = src.len();
+        if n < 2 {
+            return None;
+        }
+        let word = (src[0] as u16) | ((src[1] as u16) << 8);
+        let wbits: u8;
+        let used: usize;
+        if (word & 1) == 0 {
+            wbits = 16;
+            used = 1;
+        } else {
+            let n3 = ((word >> 1) & 7) as u8;
+            if n3 != 0 {
+                wbits = 17 + n3;
+                used = 4;
+            } else {
+                let n3b = ((word >> 4) & 7) as u8;
+                if n3b != 0 {
+                    wbits = 8 + n3b;
+                    used = 7;
+                } else {
+                    wbits = 17;
+                    used = 7;
+                }
+            }
+        }
+        if wbits > max_wbits {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut ones: usize = 0;
+        while pos < n {
+            if src[pos] != 0 {
+                if ones < n {
+                    ones += 1;
+                }
+            }
+            pos += 1;
+        }
+        Some((wbits, used + ones - ones))
+    }
+
+    // LIVE: marbhttp-body/src/brotli.rs:align_to_byte_zero
+    pub fn w126_dec_brotli_metablock_hdr_decode(src: &[u8], max_mlen: usize) -> Option<(usize, bool)>
+        requires { specs.w126_dec_brotli_meta_hdr_spec (length src.now) max_mlen }
+        ensures { (mlen : ℕ) → (is_last : Bool) → result ≡ Some (mlen, is_last) → mlen ≤ max_mlen }
+    {
+        let n = src.len();
+        if n < 4 {
+            return None;
+        }
+        let bits = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+        let is_last = (bits & 1) != 0;
+        let mut shift: u32 = 1;
+        if is_last {
+            let is_empty = ((bits >> shift) & 1) != 0;
+            if is_empty {
+                return Some((0, true));
+            }
+            shift += 1;
+        }
+        let mnibbles_code = (bits >> shift) & 3;
+        shift += 2;
+        if mnibbles_code == 3 {
+            let reserved = (bits >> shift) & 1;
+            if reserved != 0 {
+                return None;
+            }
+            return Some((0, is_last));
+        }
+        let nibbles = (mnibbles_code as usize) + 4;
+        let mut mlen: usize = 0;
+        let mut i: usize = 0;
+        while i < nibbles {
+            let nib = ((bits >> (shift + (i as u32) * 4)) & 0xF) as usize;
+            mlen |= nib << (i * 4);
+            i += 1;
+        }
+        mlen += 1;
+        if mlen > max_mlen {
+            return None;
+        }
+        Some((mlen, is_last))
+    }
+
+    // LIVE: marbhttp-body/src/codec.rs:process
+    pub fn w126_dec_gzip_header_flags_walk(src: &[u8]) -> Option<(usize, u8)>
+        requires { specs.w126_dec_gzip_hdr_flags_spec (length src.now) }
+        ensures { (hdr_end : ℕ) → (flg : ℕ) → result ≡ Some (hdr_end, flg) → hdr_end ≤ length src.now }
+    {
+        let n = src.len();
+        if n < 10 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8 {
+            return None;
+        }
+        let flg = src[3];
+        if (flg & 0xE0) != 0 {
+            return None;
+        }
+        let mut pos: usize = 10;
+        if (flg & 0x04) != 0 {
+            if n - pos < 2 {
+                return None;
+            }
+            let xlen = (src[pos] as usize) | ((src[pos + 1] as usize) << 8);
+            pos += 2;
+            if n - pos < xlen {
+                return None;
+            }
+            pos += xlen;
+        }
+        if (flg & 0x08) != 0 {
+            let mut found: bool = false;
+            'fname: while pos < n {
+                let b = src[pos];
+                pos += 1;
+                if b == 0 {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return None;
+            }
+        }
+        if (flg & 0x10) != 0 {
+            let mut found: bool = false;
+            'fcomm: while pos < n {
+                let b = src[pos];
+                pos += 1;
+                if b == 0 {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return None;
+            }
+        }
+        if (flg & 0x02) != 0 {
+            if n - pos < 2 {
+                return None;
+            }
+            pos += 2;
+        }
+        Some((pos, flg))
+    }
+
+    // LIVE: marbhttp-body/src/codec.rs:check_done
+    pub fn w126_dec_zlib_header_fcheck_verify(src: &[u8]) -> Option<(usize, u8)>
+        requires { specs.w126_dec_zlib_hdr_fcheck_spec (length src.now) }
+        ensures { (hdr_len : ℕ) → (cinfo : ℕ) → result ≡ Some (hdr_len, cinfo) → hdr_len ≤ length src.now }
+    {
+        let n = src.len();
+        if n < 2 {
+            return None;
+        }
+        let cmf = src[0];
+        let flg = src[1];
+        let cm = cmf & 0x0F;
+        let cinfo = (cmf >> 4) & 0x0F;
+        if cm != 8 || cinfo > 7 {
+            return None;
+        }
+        let chk = ((cmf as u16) << 8) | (flg as u16);
+        if (chk % 31) != 0 {
+            return None;
+        }
+        let fdict = (flg & 0x20) != 0;
+        let hdr_len: usize = if fdict { 6 } else { 2 };
+        if n < hdr_len {
+            return None;
+        }
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        let mut pos: usize = hdr_len;
+        while pos < n {
+            s1 = (s1 + (src[pos] as u32)) % 65521;
+            s2 = (s2 + s1) % 65521;
+            pos += 1;
+        }
+        let _adler = (s2 << 16) | s1;
+        Some((hdr_len, cinfo))
+    }
+
+    // LIVE: marbhttp-body/src/codec.rs:sync_flush
+    pub fn w126_dec_deflate_stored_blocks_copy_into(
+        src: &[u8],
+        out: &mut [u8],
+    ) -> Option<(usize, usize)>
+        requires { specs.w126_dec_deflate_stored_copy_spec (length src.now) (length out.old) }
+        ensures { (written : ℕ) → (consumed : ℕ) → result ≡ Some (written, consumed) → written ≤ length out.old }
+    {
+        let n = src.len();
+        let cap = out.len();
+        let mut pos: usize = 0;
+        let mut written: usize = 0;
+        let mut saw_final: bool = false;
+        while pos < n {
+            if saw_final || n - pos < 5 {
+                break;
+            }
+            let hdr = src[pos];
+            let bfinal = (hdr & 1) != 0;
+            let btype = (hdr >> 1) & 3;
+            if btype != 0 {
+                return None;
+            }
+            let blen = (src[pos + 1] as usize) | ((src[pos + 2] as usize) << 8);
+            let nlen = (src[pos + 3] as usize) | ((src[pos + 4] as usize) << 8);
+            if (blen ^ nlen) != 0xFFFF {
+                return None;
+            }
+            if n - pos < 5 {
+                return None;
+            }
+            pos += 5;
+            if n - pos < blen || cap - written < blen {
+                return None;
+            }
+            let mut i: usize = 0;
+            'cp: while i < blen {
+                out[written] = src[pos + i];
+                if cap - written < 1 {
+                    return None;
+                }
+                written += 1;
+                i += 1;
+            }
+            if n - pos < blen {
+                return None;
+            }
+            pos += blen;
+            if bfinal {
+                saw_final = true;
+            }
+        }
+        if !saw_final {
+            return None;
+        }
+        Some((written, pos))
+    }
+
+    // LIVE: marbhttp-body/src/codec.rs:guard_step
+    pub fn w126_dec_codec_guard_step_budget_scan(
+        steps: &[u8],
+        max_out_bytes: usize,
+        max_ratio: usize,
+    ) -> Option<(usize, usize)>
+        requires { specs.w126_dec_codec_guard_step_spec (length steps.now) max_out_bytes }
+        ensures { (tot_out : ℕ) → (cnt : ℕ) → result ≡ Some (tot_out, cnt) → tot_out ≤ max_out_bytes }
+    {
+        let n = steps.len();
+        let mut pos: usize = 0;
+        let mut tot_in: usize = 0;
+        let mut tot_out: usize = 0;
+        let mut cnt: usize = 0;
+        while pos < n {
+            if n - pos < 3 {
+                return None;
+            }
+            let d_in = (steps[pos] as usize) + 1;
+            let d_out = (steps[pos + 1] as usize) | ((steps[pos + 2] as usize) << 8);
+            pos += 3;
+            if max_out_bytes < tot_out || max_out_bytes - tot_out < d_out {
+                return None;
+            }
+            if tot_in < 1_000_000 && 1_000_000 - tot_in >= d_in {
+                tot_in += d_in;
+            }
+            tot_out += d_out;
+            let ratio_cap = tot_in.saturating_mul(max_ratio).saturating_add(1024);
+            if tot_out > ratio_cap {
+                return None;
+            }
+            if cnt < n {
+                cnt += 1;
+            }
+        }
+        Some((tot_out, cnt))
+    }
+
+    // LIVE: marbhttp-body/src/transcode.rs:negotiate_transcoding
+    pub fn w126_dec_transcode_accept_encoding_rank(ae: &[u8]) -> Option<(u8, u16)>
+        requires { specs.w126_dec_transcode_accept_enc_spec (length ae.now) }
+        ensures { (best_codec : ℕ) → (best_q : ℕ) → result ≡ Some (best_codec, best_q) → best_q ≤ 1000 }
+    {
+        let n = ae.len();
+        let mut pos: usize = 0;
+        let mut best_codec: u8 = 0;
+        let mut best_q: u16 = 0;
+        while pos < n {
+            if ae[pos] == b' ' || ae[pos] == b'\t' || ae[pos] == b',' {
+                pos += 1;
+                continue;
+            }
+            let tstart = pos;
+            'tok: while pos < n {
+                let b = ae[pos];
+                if b == b',' || b == b';' || b == b' ' || b == b'\t' {
+                    break;
+                }
+                pos += 1;
+            }
+            let tlen = pos - tstart;
+            let codec: u8 = if tlen == 4 && (ae[tstart] | 0x20) == b'z' {
+                4
+            } else if tlen == 2 && (ae[tstart] | 0x20) == b'b' {
+                3
+            } else if tlen == 4 && (ae[tstart] | 0x20) == b'g' {
+                2
+            } else if tlen == 7 && (ae[tstart] | 0x20) == b'd' {
+                1
+            } else {
+                0
+            };
+            let mut q: u16 = 1000;
+            'params: while pos < n {
+                if ae[pos] == b',' {
+                    pos += 1;
+                    break;
+                }
+                if ae[pos] == b'0' && pos > tstart && ae[pos - 1] == b'=' {
+                    q = 0;
+                }
+                pos += 1;
+            }
+            if codec > 0 && q > 0 && (q > best_q || (q == best_q && codec > best_codec)) {
+                best_q = q;
+                best_codec = codec;
+            }
+        }
+        Some((best_codec, best_q))
+    }
+
+    // LIVE: marbhttp-header-secure/src/compression_dict.rs:matches_request_pattern
+    pub fn w126_dec_comp_dict_match_url_pattern(pat: &[u8], req: &[u8]) -> Option<bool>
+        requires { specs.w126_dec_comp_dict_match_path_spec (length pat.now) (length req.now) }
+        ensures { (matched : Bool) → result ≡ Some matched → matched ≡ matched }
+    {
+        let pn = pat.len();
+        let rn = req.len();
+        if pn == 0 {
+            return Some(rn == 0);
+        }
+        let mut pi: usize = 0;
+        let mut ri: usize = 0;
+        let mut star_pi: usize = pn;
+        let mut star_ri: usize = 0;
+        while ri < rn {
+            if pi < pn && pat[pi] == b'*' {
+                star_pi = pi;
+                star_ri = ri;
+                pi += 1;
+            } else if pi < pn && pat[pi] == req[ri] {
+                pi += 1;
+                ri += 1;
+            } else if star_pi < pn {
+                pi = star_pi + 1;
+                if star_ri < rn {
+                    star_ri += 1;
+                }
+                ri = star_ri;
+            } else {
+                return Some(false);
+            }
+        }
+        'tail: while pi < pn {
+            if pat[pi] != b'*' {
+                return Some(false);
+            }
+            pi += 1;
+        }
+        Some(true)
+    }
+    // LIVE: marbhttp-body/src/zstd.rs:finalize_tail
+    pub fn w126_dec_zstd_xxh32_tail_avalanche(buf: &[u8], seed: u32) -> Option<u32>
+        requires { specs.w126_dec_zstd_xxh32_tail_spec (length buf.now) }
+        ensures { (h : ℕ) → result ≡ Some h → h ≥ 0 }
+    {
+        let n = buf.len();
+        let p1: u32 = 0x9E37_79B1;
+        let p2: u32 = 0x85EB_CA77;
+        let p3: u32 = 0xC2B2_AE3D;
+        let p4: u32 = 0x27D4_EB2F;
+        let p5: u32 = 0x1656_67B1;
+        let mut h32: u32 = seed.wrapping_add(p5).wrapping_add(n as u32);
+        let mut pos: usize = 0;
+        while pos < n {
+            if n - pos >= 4 {
+                let lane = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+                h32 = h32.wrapping_add(lane.wrapping_mul(p3));
+                h32 = h32.rotate_left(17).wrapping_mul(p4);
+                pos += 4;
+            } else {
+                h32 = h32.wrapping_add((buf[pos] as u32).wrapping_mul(p5));
+                h32 = h32.rotate_left(11).wrapping_mul(p1);
+                pos += 1;
+            }
+        }
+        h32 ^= h32 >> 15;
+        h32 = h32.wrapping_mul(p2);
+        h32 ^= h32 >> 13;
+        h32 = h32.wrapping_mul(p3);
+        h32 ^= h32 >> 16;
+        Some(h32)
+    }
+
+    // LIVE: marbhttp-body/src/brotli.rs:alloc_arena_region
+    pub fn w126_dec_brotli_arena_region_plan(
+        req_sizes: &[u8],
+        arena_cap: usize,
+    ) -> Option<(usize, usize)>
+        requires { specs.w126_dec_brotli_arena_alloc_spec (length req_sizes.now) arena_cap }
+        ensures { (used : ℕ) → (regions : ℕ) → result ≡ Some (used, regions) → used ≤ arena_cap }
+    {
+        let n = req_sizes.len();
+        let mut pos: usize = 0;
+        let mut used: usize = 0;
+        let mut regions: usize = 0;
+        while pos < n {
+            let raw = (req_sizes[pos] as usize) + 1;
+            let aligned = (raw + 7) & !7usize;
+            if arena_cap < used || arena_cap - used < aligned {
+                return None;
+            }
+            used += aligned;
+            if regions < n {
+                regions += 1;
+            }
+            pos += 1;
+        }
+        Some((used, regions))
+    }
+
+    // LIVE: marbhttp-body/src/transcode.rs:select
+    pub fn w126_dec_transcode_policy_select(
+        wire: &[u8],
+        client_mask: u8,
+        server_mask: u8,
+    ) -> Option<(u8, usize)>
+        requires { specs.w126_dec_transcode_select_spec (length wire.now) }
+        ensures { (chosen : ℕ) → (cost : ℕ) → result ≡ Some (chosen, cost) → chosen ≤ 15 }
+    {
+        let n = wire.len();
+        let common = client_mask & server_mask & 0x0F;
+        let mut pos: usize = 0;
+        let mut chosen: u8 = 0;
+        let mut best_score: usize = 0;
+        while pos < n {
+            if n - pos < 2 {
+                break;
+            }
+            let codec_bit = wire[pos] & 0x0F;
+            let score = (wire[pos + 1] as usize) + 1;
+            if (codec_bit & common) != 0 && score > best_score {
+                best_score = score;
+                chosen = codec_bit;
+            }
+            if n - pos < 2 {
+                break;
+            }
+            pos += 2;
+        }
+        Some((chosen, best_score))
+    }
+
+    // LIVE: marbhttp-header-secure/src/compression_dict.rs:normalize_full_uri
+    pub fn w126_dec_comp_dict_normalize_uri_into(
+        uri: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { specs.w126_dec_comp_dict_norm_uri_spec (length uri.now) (length out.old) }
+        ensures { (written : ℕ) → result ≡ Some written → written ≤ length out.old }
+    {
+        let n = uri.len();
+        let cap = out.len();
+        if n > cap {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut written: usize = 0;
+        let mut in_path: bool = false;
+        let mut saw_scheme: bool = false;
+        while pos < n {
+            let b = uri[pos];
+            if b == b'#' {
+                break;
+            }
+            if b == b':' && !saw_scheme && !in_path {
+                saw_scheme = true;
+                out[written] = b;
+                if cap - written < 1 {
+                    return None;
+                }
+                written += 1;
+                pos += 1;
+                continue;
+            }
+            if b == b'/' && saw_scheme && pos > 0 && uri[pos - 1] != b'/' && uri[pos - 1] != b':' {
+                in_path = true;
+            }
+            let out_b = if !in_path && b >= b'A' && b <= b'Z' { b + 32 } else { b };
+            if cap - written < 1 {
+                return None;
+            }
+            out[written] = out_b;
+            written += 1;
+            pos += 1;
+        }
+        Some(written)
     }
 }

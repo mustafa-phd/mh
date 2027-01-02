@@ -83,7 +83,7 @@ from Rattle.http1_framing_contracts.crate.given use
     h1_conditional_etag_and_if_match_fsm_loop-given,
     h1_upgrade_and_connection_options_fsm_loop-given
 from Rattle.http1_framing_contracts.specs use all_eq_to, all_equal_spec
-from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌*◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, false, None
 from native.List use get_elem?
 from Rattle.http1_framing_contracts.crate.given use
     w12g_h1_date_rfc7231_imf_fixdate_validate_exec-given,
@@ -133,6 +133,11 @@ from Rattle.http1_framing_contracts.crate.given use
     w125f_ws_frame_header_encode_into-given,
     w125f_ws_payload_mask_xor_into-given,
     w125f_h1_content_length_decimal_encode_into-given
+
+from RattleGenerated.Lib use w126_h1_encode_request_line_into-given, w126_h1_encode_request_line_into-required
+from RattleGenerated.Lib use w126_h1_encode_response_status_line_into-given, w126_h1_encode_response_status_line_into-required
+from RattleGenerated.Lib use w126_h1_validate_header_block_sec_fast-given, w126_h1_validate_header_block_sec_fast-required
+from RattleGenerated.Lib use w126_h1_vectored_iovec_advance_cursor-given, w126_h1_vectored_iovec_advance_cursor-required
 
 abbrev pub all_content_lengths_equal {𝓁} : all_content_lengths_equal-given {𝓁, _}
 all_content_lengths_equal = record {
@@ -1177,4 +1182,33 @@ w125f_h1_content_length_decimal_encode_into = record {
   w125f_cl_dig-measure = λ now. 20 - now.dn;
   w125f_cl_wr = λ now. (now.k ≤ 20) × (now.pos ≤ length now.out.old);
   w125f_cl_wr-measure = λ now. now.k;
+}
+abbrev pub w126_h1_encode_request_line_into {g : w126_h1_encode_request_line_into-given} : w126_h1_encode_request_line_into-required g
+w126_h1_encode_request_line_into = record {
+  loop-mi = λ now → now.mi ≤ now.mlen;
+  loop-mi-measure = λ now → now.mlen - now.mi;
+  targ = λ now → now.ti ≤ now.tlen;
+  targ-measure = λ now → now.tlen - now.ti;
+}
+
+abbrev pub w126_h1_encode_response_status_line_into {g : w126_h1_encode_response_status_line_into-given} : w126_h1_encode_response_status_line_into-required g
+w126_h1_encode_response_status_line_into = record {
+  loop-ri = λ now → now.ri ≤ now.rlen;
+  loop-ri-measure = λ now → now.rlen - now.ri;
+}
+
+abbrev pub w126_h1_validate_header_block_sec_fast {g : w126_h1_validate_header_block_sec_fast-given} : w126_h1_validate_header_block_sec_fast-required g
+w126_h1_validate_header_block_sec_fast = record {
+  loop-pos = λ now → now.pos ≤ now.n;
+  loop-pos-measure = λ now → now.n - now.pos;
+  name = λ now → now.pos ≤ now.n;
+  name-measure = λ now → now.n - now.pos;
+  val = λ now → now.pos ≤ now.n;
+  val-measure = λ now → now.n - now.pos;
+}
+
+abbrev pub w126_h1_vectored_iovec_advance_cursor {g : w126_h1_vectored_iovec_advance_cursor-given} : w126_h1_vectored_iovec_advance_cursor-required g
+w126_h1_vectored_iovec_advance_cursor = record {
+  loop-idx = λ now → now.idx ≤ now.n;
+  loop-idx-measure = λ now → now.n - now.idx;
 }

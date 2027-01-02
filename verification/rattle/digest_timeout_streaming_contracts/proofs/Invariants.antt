@@ -50,7 +50,7 @@ from Rattle.digest_timeout_streaming_contracts.crate.given use
     constant_time_eq_slice-given,
     find_line_feed_slice-given
 from Rattle.digest_timeout_streaming_contracts.specs use bytes_eq_spec, find_lf_go, find_lf_spec
-from RattleGenerated.Prelude use cond, drop, eqb, false, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use cond, drop, eqb, false, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌+◌, ◌*◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, Some, None
 from native.List use get_elem?
 from Rattle.digest_timeout_streaming_contracts.crate.given use
     w12e_dts_want_content_digest_priority_exec-given,
@@ -664,14 +664,14 @@ w125f_sse_event_encode_into = record {
   w125f_sse_ty-measure = λ now. length now.event_type - now.ti;
   w125f_sse_dp = λ now. (now.dpi ≤ 6) × (now.pos ≤ length now.out.old);
   w125f_sse_dp-measure = λ now. 6 - now.dpi;
-  w125f_sse_dt = λ now. (now.di ≤ length now.data.now) × (now.pos ≤ length now.out.old);
-  w125f_sse_dt-measure = λ now. length now.data - now.di;
+  w125f_sse_dt = λ now. (now.di ≤ length now.bytes.now) × (now.pos ≤ length now.out.old);
+  w125f_sse_dt-measure = λ now. length now.bytes - now.di;
 }
 
 abbrev pub w125f_ndjson_record_frame_encode_into {𝓁} : w125f_ndjson_record_frame_encode_into-given {𝓁, _}
 w125f_ndjson_record_frame_encode_into = record {
-  w125f_ndj_cp = λ now. (now.i ≤ length now.record.now) × (now.pos ≤ length now.out.old);
-  w125f_ndj_cp-measure = λ now. length now.record - now.i;
+  w125f_ndj_cp = λ now. (now.i ≤ length now.rec.now) × (now.pos ≤ length now.out.old);
+  w125f_ndj_cp-measure = λ now. length now.rec - now.i;
 }
 
 abbrev pub w125f_content_digest_sfv_encode_into {𝓁} : w125f_content_digest_sfv_encode_into-given {𝓁, _}

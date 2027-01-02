@@ -83,7 +83,7 @@ from Rattle.chunked_body_contracts.crate.given use
     sse_event_lines_dispatch_scan-given,
     chunked_validate_trailer_eol-given
 from Rattle.chunked_body_contracts.specs use parse_chunk_hex_go, parse_chunk_hex_spec
-from RattleGenerated.Prelude use drop, length, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use drop, length, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌+◌, ◌*◌, ◌>◌, ◌≥◌, ◌≢◌, take, true, false, Some, None, ℕ
 from Rattle.chunked_body_contracts.crate.given use
     w12f_chk_chunk_size_overflow_hex_guard_exec-given,
     w12f_chk_body_ring_drain_plan_exec-given,

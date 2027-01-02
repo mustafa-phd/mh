@@ -1,5 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, ◌≤◌
 
 abbrev pub sum_chunks_go : List ℕ → ℕ → ℕ → Option ℕ
 sum_chunks_go [] total _ = Some total
@@ -604,3 +604,50 @@ w125f_dcz_strip_spec written cap = leb written cap
 
 abbrev pub w125f_tc_hdr_spec : ℕ → ℕ → Bool
 w125f_tc_hdr_spec written cap = leb 1 written && leb written cap
+-- Wave 126-F authentic decompression & streaming codec kernel specs
+abbrev pub w126_dec_zstd_skippable_spec : ℕ → ℕ → Type 0
+w126_dec_zstd_skippable_spec n max_frames = (max_frames ≤ 64) × (n ≤ 65536)
+
+abbrev pub w126_dec_zstd_block_hdr_spec : ℕ → ℕ → Type 0
+w126_dec_zstd_block_hdr_spec n max_blk = (max_blk ≤ 131072) × (n ≤ 65536)
+
+abbrev pub w126_dec_zstd_lit_hdr_spec : ℕ → Type 0
+w126_dec_zstd_lit_hdr_spec n = (n ≤ 65536)
+
+abbrev pub w126_dec_zstd_seq_hdr_spec : ℕ → Type 0
+w126_dec_zstd_seq_hdr_spec n = (n ≤ 65536)
+
+abbrev pub w126_dec_brotli_wbits_spec : ℕ → ℕ → Type 0
+w126_dec_brotli_wbits_spec n max_wbits = (max_wbits ≤ 24) × (n ≤ 65536)
+
+abbrev pub w126_dec_brotli_meta_hdr_spec : ℕ → ℕ → Type 0
+w126_dec_brotli_meta_hdr_spec n max_mlen = (max_mlen ≤ 16777216) × (n ≤ 65536)
+
+abbrev pub w126_dec_gzip_hdr_flags_spec : ℕ → Type 0
+w126_dec_gzip_hdr_flags_spec n = (n ≤ 65536)
+
+abbrev pub w126_dec_zlib_hdr_fcheck_spec : ℕ → Type 0
+w126_dec_zlib_hdr_fcheck_spec n = (n ≤ 65536)
+
+abbrev pub w126_dec_deflate_stored_copy_spec : ℕ → ℕ → Type 0
+w126_dec_deflate_stored_copy_spec src_len out_len = (src_len ≤ 65536) × (out_len ≤ 65536)
+
+abbrev pub w126_dec_codec_guard_step_spec : ℕ → ℕ → Type 0
+w126_dec_codec_guard_step_spec n limit = (n ≤ 65536) × (limit ≤ 16777216)
+
+abbrev pub w126_dec_transcode_accept_enc_spec : ℕ → Type 0
+w126_dec_transcode_accept_enc_spec n = (n ≤ 65536)
+
+abbrev pub w126_dec_comp_dict_match_path_spec : ℕ → ℕ → Type 0
+w126_dec_comp_dict_match_path_spec plen rlen = (plen ≤ 65536) × (rlen ≤ 65536)
+abbrev pub w126_dec_zstd_xxh32_tail_spec : ℕ → Type 0
+w126_dec_zstd_xxh32_tail_spec n = (n ≤ 65536)
+
+abbrev pub w126_dec_brotli_arena_alloc_spec : ℕ → ℕ → Type 0
+w126_dec_brotli_arena_alloc_spec n arena_cap = (n ≤ 65536) × (arena_cap ≤ 65536)
+
+abbrev pub w126_dec_transcode_select_spec : ℕ → Type 0
+w126_dec_transcode_select_spec n = (n ≤ 65536)
+
+abbrev pub w126_dec_comp_dict_norm_uri_spec : ℕ → ℕ → Type 0
+w126_dec_comp_dict_norm_uri_spec src_len out_len = (src_len ≤ out_len)

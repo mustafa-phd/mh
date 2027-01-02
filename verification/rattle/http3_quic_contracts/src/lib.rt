@@ -98,19 +98,8 @@ pub fn is_valid_masque_prefix_len(is_ipv6: bool, prefix_len: u8) -> bool
 pub fn validate_goaway_sequence(ids: &[u64]) -> bool
     ensures exact { result ≡ specs.is_monotone_noninc_spec ids.now }
     ensures empty_ok { length ids.now ≡ 0 → result ≡ true }
-    ensures monotone {
-        result ≡ true → (j : ℕ) → j + 1 < length ids.now
-        → (a b : ℕ) → item_at ids.now j ≡ Some a → item_at ids.now (j + 1) ≡ Some b
-        → b ≤ a
-    }
-    ensures rejected_witness {
-        result ≡ false
-        → (j : ℕ) × (a : ℕ) × (b : ℕ)
-          × (j + 1 < length ids.now)
-          × (item_at ids.now j ≡ Some a)
-          × (item_at ids.now (j + 1) ≡ Some b)
-          × (a < b)
-    }
+    ensures monotone { result ≡ true → (j : ℕ) → j + 1 < length ids.now → (a b : ℕ) → item_at ids.now j ≡ Some a → item_at ids.now (j + 1) ≡ Some b → b ≤ a }
+    ensures rejected_witness { result ≡ false → (j : ℕ) × (a : ℕ) × (b : ℕ) × (j + 1 < length ids.now) × (item_at ids.now j ≡ Some a) × (item_at ids.now (j + 1) ≡ Some b) × (a < b) }
 {
     if ids.len() <= 1 {
         return true;
@@ -195,11 +184,7 @@ pub fn decode_capsule_header_slice(
     buf: &[u8],
     max_capsule_len: usize,
 ) -> Option<(u64, usize, usize)>
-    ensures {
-        (ty plen total : ℕ) → result ≡ Some (ty, plen, total)
-        → (plen ≤ max_capsule_len) × (2 ≤ total) × (total ≤ length buf.now)
-          × (ty ≤ 4611686018427387903)
-    }
+    ensures { (ty plen total : ℕ) → result ≡ Some (ty, plen, total) → (plen ≤ max_capsule_len) × (2 ≤ total) × (total ≤ length buf.now) × (ty ≤ 4611686018427387903) }
 {
     let n = buf.len();
     if n < 2 {
@@ -346,10 +331,7 @@ pub fn wt_session_budget_check(
     ensures { max_sessions < active_sessions → result ≡ false }
     ensures { max_bidi < active_bidi → result ≡ false }
     ensures { max_uni < active_uni → result ≡ false }
-    ensures {
-        active_sessions ≤ max_sessions → active_bidi ≤ max_bidi → active_uni ≤ max_uni
-        → result ≡ true
-    }
+    ensures { active_sessions ≤ max_sessions → active_bidi ≤ max_bidi → active_uni ≤ max_uni → result ≡ true }
 {
     active_sessions <= max_sessions && active_bidi <= max_bidi && active_uni <= max_uni
 }
@@ -434,10 +416,7 @@ pub fn h3_is_forbidden_h2_frame_type(frame_type: u64) -> bool
 #[total]
 pub fn decode_h3_frame_header_slice(buf: &[u8]) -> Option<(u64, u64, usize)>
     ensures { length buf.now < 2 → result ≡ None }
-    ensures {
-        (ft plen consumed : _) → result ≡ Some (ft, plen, consumed)
-        → (2 ≤ consumed) × (consumed ≤ 16) × (consumed ≤ length buf.now)
-    }
+    ensures { (ft plen consumed : _) → result ≡ Some (ft, plen, consumed) → (2 ≤ consumed) × (consumed ≤ 16) × (consumed ≤ length buf.now) }
 {
     let n = buf.len();
     if n < 2 {
@@ -1603,7 +1582,7 @@ pub fn h3_request_stream_frame_fsm_loop(
 #[total]
 pub fn h3_control_stream_frames_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
     requires { length buf.now ≤ 32768 }
-    ensures { match result { Some((frames, goaway_count)) ⇒ frames ≤ 512 ∧ goaway_count ≤ frames, None ⇒ true } }
+    ensures { (frames : ℕ) → (goaway_count : ℕ) → result ≡ Some (frames, goaway_count) → (frames ≤ 512) × (goaway_count ≤ frames) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1650,8 +1629,8 @@ pub fn h3_control_stream_frames_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
 /// (`marbhttp-h3/src/webtransport.rs`).
 #[total]
 pub fn h3_webtransport_capsule_stream_loop(buf: &[u8], max_capsules: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 65536 ∧ max_capsules ≤ 512 }
-    ensures { match result { Some((capsules, closed)) ⇒ capsules ≤ max_capsules ∧ closed ≤ 1, None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (max_capsules ≤ 512) }
+    ensures { (capsules : ℕ) → (closed : ℕ) → result ≡ Some (capsules, closed) → (capsules ≤ max_capsules) × (closed ≤ 1) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1687,8 +1666,8 @@ pub fn h3_webtransport_capsule_stream_loop(buf: &[u8], max_capsules: usize) -> O
 /// capsule prefix validation (`marbhttp-h3/src/masque.rs`).
 #[total]
 pub fn h3_masque_connect_udp_and_ip_fsm_loop(buf: &[u8], max_dgrams: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 65536 ∧ max_dgrams ≤ 512 }
-    ensures { match result { Some((dgrams, payload_bytes)) ⇒ dgrams ≤ max_dgrams ∧ payload_bytes ≤ buf.len(), None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (max_dgrams ≤ 512) }
+    ensures { (dgrams : ℕ) → (payload_bytes : ℕ) → result ≡ Some (dgrams, payload_bytes) → (dgrams ≤ max_dgrams) × (payload_bytes ≤ length buf.now) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -1727,8 +1706,8 @@ pub fn h3_masque_connect_udp_and_ip_fsm_loop(buf: &[u8], max_dgrams: usize) -> O
 /// `marbhttp-h3/src/transport.rs`).
 #[total]
 pub fn quic_initial_and_short_header_walk_loop(buf: &[u8], max_packets: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 65536 ∧ max_packets ≤ 64 }
-    ensures { match result { Some((packets, long_pkts)) ⇒ packets ≤ max_packets ∧ long_pkts ≤ packets, None ⇒ true } }
+    requires { (length buf.now ≤ 65536) × (max_packets ≤ 64) }
+    ensures { (packets : ℕ) → (long_pkts : ℕ) → result ≡ Some (packets, long_pkts) → (packets ≤ max_packets) × (long_pkts ≤ packets) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -5921,7 +5900,7 @@ pub fn h3_f8_h3_varint_clamp_conn_close_fsm_loop(ops: &[u8], sizes: &[usize], me
 #[total]
 pub fn h3_frame_stream_walk_kernel(buf: &[u8], max_frames: usize) -> Option<(usize, usize)>
     requires { specs.h3_fsw_cap_spec max_frames ≡ true }
-    ensures { (p : usize) → (c : usize) → result ≡ Some (p, c) → specs.h3_fsw_res_spec p (length buf) c max_frames ≡ true }
+    ensures { (p : ℕ) → (c : ℕ) → result ≡ Some (p, c) → specs.h3_fsw_res_spec p (length buf.now) c max_frames ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -5956,8 +5935,8 @@ pub fn h3_frame_stream_walk_kernel(buf: &[u8], max_frames: usize) -> Option<(usi
 /// (`marbhttp-h3/src/conn.rs::H3Role`).
 #[total]
 pub fn h3_settings_payload_validate_kernel(pairs: &[u64]) -> Option<(usize, u64)>
-    requires { specs.h3_set_in_spec (length pairs) ≡ true }
-    ensures { (cnt : usize) → (mx : u64) → result ≡ Some (cnt, mx) → specs.h3_set_res_spec cnt (length pairs) ≡ true }
+    requires { specs.h3_set_in_spec (length pairs.now) ≡ true }
+    ensures { (cnt : ℕ) → (mx : ℕ) → result ≡ Some (cnt, mx) → specs.h3_set_res_spec cnt (length pairs.now) ≡ true }
 {
     let n = pairs.len();
     if (n & 1) != 0 {
@@ -5993,8 +5972,8 @@ pub fn h3_settings_payload_validate_kernel(pairs: &[u64]) -> Option<(usize, u64)
 /// (`marbhttp-h3/src/conn.rs::GoAwayStreamDisposition`).
 #[total]
 pub fn h3_goaway_monotonic_check_kernel(ids: &[u64], is_server: bool) -> Option<(u64, usize)>
-    requires { specs.h3_go_in_spec (length ids) ≡ true }
-    ensures { (last : u64) → (cnt : usize) → result ≡ Some (last, cnt) → specs.h3_go_res_spec cnt (length ids) ≡ true }
+    requires { specs.h3_go_in_spec (length ids.now) ≡ true }
+    ensures { (last : ℕ) → (cnt : ℕ) → result ≡ Some (last, cnt) → specs.h3_go_res_spec cnt (length ids.now) ≡ true }
 {
     let n = ids.len();
     if n == 0 {
@@ -6020,8 +5999,8 @@ pub fn h3_goaway_monotonic_check_kernel(ids: &[u64], is_server: bool) -> Option<
 /// (`marbhttp-h3/src/conn_state.rs::PUSH_TRAILERS_RECV`).
 #[total]
 pub fn h3_uni_stream_type_dispatch_kernel(types: &[u8]) -> Option<(u8, usize)>
-    requires { specs.h3_uni_in_spec (length types) ≡ true }
-    ensures { (mask : u8) → (grease : usize) → result ≡ Some (mask, grease) → specs.h3_uni_res_spec grease (length types) ≡ true }
+    requires { specs.h3_uni_in_spec (length types.now) ≡ true }
+    ensures { (mask : ℕ) → (grease : ℕ) → result ≡ Some (mask, grease) → specs.h3_uni_res_spec grease (length types.now) ≡ true }
 {
     let n = types.len();
     let mut i: usize = 0;
@@ -6050,7 +6029,7 @@ pub fn h3_uni_stream_type_dispatch_kernel(types: &[u8]) -> Option<(u8, usize)>
 #[total]
 pub fn h3_masque_capsule_tlv_walk_kernel(buf: &[u8], max_capsules: usize) -> Option<(usize, usize)>
     requires { specs.h3_cap_max_spec max_capsules ≡ true }
-    ensures { (p : usize) → (cnt : usize) → result ≡ Some (p, cnt) → specs.h3_cap_res_spec p (length buf) cnt max_capsules ≡ true }
+    ensures { (p : ℕ) → (cnt : ℕ) → result ≡ Some (p, cnt) → specs.h3_cap_res_spec p (length buf.now) cnt max_capsules ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -6083,7 +6062,7 @@ pub fn h3_masque_capsule_tlv_walk_kernel(buf: &[u8], max_capsules: usize) -> Opt
 #[total]
 pub fn h3_masque_ip_prefix_list_kernel(entries: &[u8], max_entries: usize) -> Option<(usize, usize)>
     requires { specs.h3_mip_cap_spec max_entries ≡ true }
-    ensures { (v4 : usize) → (v6 : usize) → result ≡ Some (v4, v6) → specs.h3_mip_res_spec v4 v6 max_entries ≡ true }
+    ensures { (v4 : ℕ) → (v6 : ℕ) → result ≡ Some (v4, v6) → specs.h3_mip_res_spec v4 v6 max_entries ≡ true }
 {
     let n = entries.len();
     let mut pos: usize = 0;
@@ -6122,8 +6101,8 @@ pub fn h3_masque_ip_prefix_list_kernel(entries: &[u8], max_entries: usize) -> Op
 /// (`marbhttp-header-secure/src/ohttp.rs::HpkeKemId`).
 #[total]
 pub fn h3_ohttp_key_config_parse_kernel(buf: &[u8]) -> Option<(u8, u16, usize)>
-    requires { specs.h3_oh_in_spec (length buf) ≡ true }
-    ensures { (kid : u8) → (kem : u16) → (scnt : usize) → result ≡ Some (kid, kem, scnt) → specs.h3_oh_res_spec scnt (length buf) ≡ true }
+    requires { specs.h3_oh_in_spec (length buf.now) ≡ true }
+    ensures { (kid : ℕ) → (kem : ℕ) → (scnt : ℕ) → result ≡ Some (kid, kem, scnt) → specs.h3_oh_res_spec scnt (length buf.now) ≡ true }
 {
     let n = buf.len();
     if n < 7 {
@@ -6169,8 +6148,8 @@ pub fn h3_ohttp_key_config_parse_kernel(buf: &[u8]) -> Option<(u8, u16, usize)>
 /// (`marbhttp-h3/src/webtransport.rs::negotiate_wt_protocol`).
 #[total]
 pub fn h3_wt_protocol_negotiate_kernel(client_protos: &[u8], server_protos: &[u8]) -> Option<usize>
-    requires { specs.h3_wt_in_spec (length client_protos) (length server_protos) ≡ true }
-    ensures { (idx : usize) → result ≡ Some idx → specs.h3_wt_res_spec idx (length client_protos) ≡ true }
+    requires { specs.h3_wt_in_spec (length client_protos.now) (length server_protos.now) ≡ true }
+    ensures { (idx : ℕ) → result ≡ Some idx → specs.h3_wt_res_spec idx (length client_protos.now) ≡ true }
 {
     let cn = client_protos.len();
     let sn = server_protos.len();
@@ -6194,7 +6173,7 @@ pub fn h3_wt_protocol_negotiate_kernel(client_protos: &[u8], server_protos: &[u8
 #[total]
 pub fn h3_altsvc_entries_scan_kernel(hdr: &[u8], max_entries: usize) -> Option<(usize, usize)>
     requires { specs.h3_alt_cap_spec max_entries ≡ true }
-    ensures { (cnt : usize) → (p : usize) → result ≡ Some (cnt, p) → specs.h3_alt_res_spec cnt max_entries p (length hdr) ≡ true }
+    ensures { (cnt : ℕ) → (p : ℕ) → result ≡ Some (cnt, p) → specs.h3_alt_res_spec cnt max_entries p (length hdr.now) ≡ true }
 {
     let n = hdr.len();
     if n == 5 && hdr[0] == b'c' && hdr[1] == b'l' && hdr[2] == b'e' && hdr[3] == b'a' && hdr[4] == b'r' {
@@ -6245,8 +6224,8 @@ pub fn h3_altsvc_entries_scan_kernel(hdr: &[u8], max_entries: usize) -> Option<(
 /// (`marbhttp-header-secure/src/early_data.rs::TOO_EARLY_STATUS`).
 #[total]
 pub fn h3_early_data_replay_gate_kernel(methods: &[u8], early_flags: &[u8]) -> Option<(usize, usize)>
-    requires { specs.h3_ed_in_spec (length methods) (length early_flags) ≡ true }
-    ensures { (ok : usize) → (rej : usize) → result ≡ Some (ok, rej) → specs.h3_ed_res_spec ok rej (length methods) ≡ true }
+    requires { specs.h3_ed_in_spec (length methods.now) (length early_flags.now) ≡ true }
+    ensures { (ok : ℕ) → (rej : ℕ) → result ≡ Some (ok, rej) → specs.h3_ed_res_spec ok rej (length methods.now) ≡ true }
 {
     let n = methods.len();
     if n != early_flags.len() {
@@ -6273,8 +6252,8 @@ pub fn h3_early_data_replay_gate_kernel(methods: &[u8], early_flags: &[u8]) -> O
 /// (`marbhttp-header-secure/src/proto_shared.rs::UrgencyBuckets`).
 #[total]
 pub fn h3_priority_urgency_bucket_count_kernel(urgencies: &[u8], inc_flags: &[u8]) -> Option<(usize, usize)>
-    requires { specs.h3_pri_in_spec (length urgencies) (length inc_flags) ≡ true }
-    ensures { (hi : usize) → (inc : usize) → result ≡ Some (hi, inc) → specs.h3_pri_res_spec hi inc (length urgencies) ≡ true }
+    requires { specs.h3_pri_in_spec (length urgencies.now) (length inc_flags.now) ≡ true }
+    ensures { (hi : ℕ) → (inc : ℕ) → result ≡ Some (hi, inc) → specs.h3_pri_res_spec hi inc (length urgencies.now) ≡ true }
 {
     let n = urgencies.len();
     if n != inc_flags.len() {
@@ -6304,7 +6283,7 @@ pub fn h3_priority_urgency_bucket_count_kernel(urgencies: &[u8], inc_flags: &[u8
 #[total]
 pub fn h3_push_id_budget_gate_kernel(push_ids: &[u64], max_push_id: u64) -> Option<(u64, usize)>
     requires { specs.h3_push_cap_spec max_push_id ≡ true }
-    ensures { (hi : u64) → (cnt : usize) → result ≡ Some (hi, cnt) → specs.h3_push_res_spec cnt (length push_ids) ≡ true }
+    ensures { (hi : ℕ) → (cnt : ℕ) → result ≡ Some (hi, cnt) → specs.h3_push_res_spec cnt (length push_ids.now) ≡ true }
 {
     let n = push_ids.len();
     let mut i: usize = 0;
@@ -6326,8 +6305,8 @@ pub fn h3_push_id_budget_gate_kernel(push_ids: &[u64], max_push_id: u64) -> Opti
 /// (`marbhttp-header-secure/src/webtransport.rs::WT_CLOSE_MESSAGE_MAX_LEN`).
 #[total]
 pub fn h3_wt_close_session_validate_kernel(payload: &[u8]) -> Option<(u32, usize)>
-    requires { specs.h3_wtc_in_spec (length payload) ≡ true }
-    ensures { (err : u32) → (mlen : usize) → result ≡ Some (err, mlen) → specs.h3_wtc_res_spec mlen ≡ true }
+    requires { specs.h3_wtc_in_spec (length payload.now) ≡ true }
+    ensures { (err : ℕ) → (mlen : ℕ) → result ≡ Some (err, mlen) → specs.h3_wtc_res_spec mlen ≡ true }
 {
     let n = payload.len();
     if n < 4 || n - 4 > 1024 {
@@ -6351,8 +6330,8 @@ pub fn h3_wt_close_session_validate_kernel(payload: &[u8]) -> Option<(u32, usize
 /// (`marbhttp-h3/src/conn.rs::H3Role`).
 #[total]
 pub fn h3_pseudo_header_order_check_kernel(is_pseudo: &[u8]) -> Option<(usize, usize)>
-    requires { specs.h3_pho_in_spec (length is_pseudo) ≡ true }
-    ensures { (ps : usize) → (rg : usize) → result ≡ Some (ps, rg) → specs.h3_pho_res_spec ps rg (length is_pseudo) ≡ true }
+    requires { specs.h3_pho_in_spec (length is_pseudo.now) ≡ true }
+    ensures { (ps : ℕ) → (rg : ℕ) → result ≡ Some (ps, rg) → specs.h3_pho_res_spec ps rg (length is_pseudo.now) ≡ true }
 {
     let n = is_pseudo.len();
     let mut i: usize = 0;
@@ -6378,8 +6357,8 @@ pub fn h3_pseudo_header_order_check_kernel(is_pseudo: &[u8]) -> Option<(usize, u
 /// (`marbhttp-h3/src/conn.rs::H3Role`).
 #[total]
 pub fn h3_grease_frame_type_count_kernel(ftypes: &[u64]) -> Option<usize>
-    requires { specs.h3_gr_in_spec (length ftypes) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.h3_gr_res_spec cnt (length ftypes) ≡ true }
+    requires { specs.h3_gr_in_spec (length ftypes.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.h3_gr_res_spec cnt (length ftypes.now) ≡ true }
 {
     let n = ftypes.len();
     let mut i: usize = 0;
@@ -6402,7 +6381,7 @@ pub fn h3_grease_frame_type_count_kernel(ftypes: &[u64]) -> Option<usize>
 #[total]
 pub fn h3_proxy_status_entries_scan_kernel(hdr: &[u8], max_entries: usize) -> Option<(usize, usize)>
     requires { specs.h3_ps_cap_spec max_entries ≡ true }
-    ensures { (cnt : usize) → (p : usize) → result ≡ Some (cnt, p) → specs.h3_ps_res_spec cnt max_entries p (length hdr) ≡ true }
+    ensures { (cnt : ℕ) → (p : ℕ) → result ≡ Some (cnt, p) → specs.h3_ps_res_spec cnt max_entries p (length hdr.now) ≡ true }
 {
     let n = hdr.len();
     let mut pos: usize = 0;
@@ -6432,8 +6411,8 @@ pub fn h3_proxy_status_entries_scan_kernel(hdr: &[u8], max_entries: usize) -> Op
 /// (`marbhttp-h3/src/webtransport.rs::H3OriginPolicy`).
 #[total]
 pub fn h3_wt_origin_host_match_kernel(a: &[u8], b: &[u8]) -> Option<bool>
-    requires { specs.h3_oh_m_in_spec (length a) (length b) ≡ true }
-    ensures { (eq : bool) → result ≡ Some eq → specs.h3_oh_m_res_spec (length a) ≡ true }
+    requires { specs.h3_oh_m_in_spec (length a.now) (length b.now) ≡ true }
+    ensures { (eq : Bool) → result ≡ Some eq → specs.h3_oh_m_res_spec (length a.now) ≡ true }
 {
     let n = a.len();
     if n == 0 || b.is_empty() {
@@ -6458,8 +6437,8 @@ pub fn h3_wt_origin_host_match_kernel(a: &[u8], b: &[u8]) -> Option<bool>
 /// (`marbhttp-h3/src/conn_state.rs::PUSH_TRAILERS_PEND`).
 #[total]
 pub fn h3_cancel_push_unique_scan_kernel(ids: &[u64]) -> Option<usize>
-    requires { specs.h3_cp_in_spec (length ids) ≡ true }
-    ensures { (cnt : usize) → result ≡ Some cnt → specs.h3_cp_res_spec cnt (length ids) ≡ true }
+    requires { specs.h3_cp_in_spec (length ids.now) ≡ true }
+    ensures { (cnt : ℕ) → result ≡ Some cnt → specs.h3_cp_res_spec cnt (length ids.now) ≡ true }
 {
     let n = ids.len();
     let mut i: usize = 0;
@@ -6481,8 +6460,8 @@ pub fn h3_cancel_push_unique_scan_kernel(ids: &[u64]) -> Option<usize>
 /// (`marbhttp-h3/src/conn.rs::H3Role`).
 #[total]
 pub fn h3_request_stream_fsm_kernel(events: &[u8]) -> Option<u8>
-    requires { specs.h3_fsm_in_spec (length events) ≡ true }
-    ensures { (st : u8) → result ≡ Some st → specs.h3_fsm_res_spec st ≡ true }
+    requires { specs.h3_fsm_in_spec (length events.now) ≡ true }
+    ensures { (st : ℕ) → result ≡ Some st → specs.h3_fsm_res_spec st ≡ true }
 {
     let n = events.len();
     let mut i: usize = 0;
@@ -6509,8 +6488,8 @@ pub fn h3_request_stream_fsm_kernel(events: &[u8]) -> Option<u8>
 /// (`marbhttp-h3/src/masque.rs::MASQUE_CONTEXT_ID_ZERO`).
 #[total]
 pub fn h3_masque_udp_datagram_batch_kernel(buf: &[u8]) -> Option<(usize, usize)>
-    requires { specs.h3_mudp_in_spec (length buf) ≡ true }
-    ensures { (cnt : usize) → (p : usize) → result ≡ Some (cnt, p) → specs.h3_mudp_res_spec p (length buf) ≡ true }
+    requires { specs.h3_mudp_in_spec (length buf.now) ≡ true }
+    ensures { (cnt : ℕ) → (p : ℕ) → result ≡ Some (cnt, p) → specs.h3_mudp_res_spec p (length buf.now) ≡ true }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -6540,7 +6519,7 @@ pub fn h3_masque_udp_datagram_batch_kernel(buf: &[u8]) -> Option<(usize, usize)>
 #[total]
 pub fn h3_qlog_stats_accumulate_kernel(frame_lens: &[u32], max_bytes: u64) -> Option<(u64, usize)>
     requires { specs.h3_qlg_cap_spec max_bytes ≡ true }
-    ensures { (tot : u64) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.h3_qlg_res_spec tot max_bytes cnt (length frame_lens) ≡ true }
+    ensures { (tot : ℕ) → (cnt : ℕ) → result ≡ Some (tot, cnt) → specs.h3_qlg_res_spec tot max_bytes cnt (length frame_lens.now) ≡ true }
 {
     let n = frame_lens.len();
     let mut i: usize = 0;
@@ -7856,8 +7835,8 @@ pub mod mut_decoders {
     /// (`marbhttp-h3/src/masque.rs::CAPSULE_TYPE_ADDRESS_ASSIGN`).
     #[total]
     pub fn h3_capsule_tlv_encode_into_slice(ctype: u8, payload: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.h3_ctw_in_spec (length payload) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.h3_ctw_out_spec w (length out.old) ≡ true }
+        requires { specs.h3_ctw_in_spec (length payload.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.h3_ctw_out_spec w (length out.old) ≡ true }
     {
         let n = payload.len();
         let cap = out.len();
@@ -7883,8 +7862,8 @@ pub mod mut_decoders {
     /// (`marbhttp-h3/src/conn.rs::H3Role`).
     #[total]
     pub fn h3_data_frame_write_into_slice(payload: &[u8], out: &mut [u8]) -> Option<usize>
-        requires { specs.h3_dfw_in_spec (length payload) ≡ true }
-        ensures { (w : usize) → result ≡ Some w → specs.h3_dfw_out_spec w (length out.old) ≡ true }
+        requires { specs.h3_dfw_in_spec (length payload.now) ≡ true }
+        ensures { (w : ℕ) → result ≡ Some w → specs.h3_dfw_out_spec w (length out.old) ≡ true }
     {
         let n = payload.len();
         let cap = out.len();

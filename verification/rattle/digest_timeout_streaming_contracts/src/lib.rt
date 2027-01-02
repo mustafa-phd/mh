@@ -83,9 +83,7 @@ pub fn find_line_feed_slice(buf: &[u8], start: usize) -> usize
     requires { start ≤ length buf.now }
     ensures exact { result ≡ specs.find_lf_spec buf.now start }
     ensures bounds { (start ≤ result) × (result ≤ length buf.now) }
-    ensures stop_or_end {
-        (result ≡ length buf.now) ⊎ (item_at buf.now result ≡ Some 10)
-    }
+    ensures stop_or_end { (result ≡ length buf.now) ⊎ (item_at buf.now result ≡ Some 10) }
 {
     let n = buf.len();
     let mut i = start;
@@ -173,10 +171,7 @@ pub fn timeout_guard_latch_error(latched: u8, new_err: u8) -> u8
 pub fn constant_time_eq_slice(a: &[u8], b: &[u8]) -> bool
     ensures exact { result ≡ specs.bytes_eq_spec a.now b.now }
     ensures len_mismatch { length a.now ≢ length b.now → result ≡ false }
-    ensures eq_all {
-        result ≡ true → (j : ℕ) → j < length a.now
-        → item_at a.now j ≡ item_at b.now j
-    }
+    ensures eq_all { result ≡ true → (j : ℕ) → j < length a.now → item_at a.now j ≡ item_at b.now j }
 {
     let n = a.len();
     if n != b.len() {
@@ -584,8 +579,8 @@ pub fn streaming_digest_chunk_feed_loop(
 /// (`marbhttp-header-secure/src/digest.rs`).
 #[total]
 pub fn rfc9530_repr_digest_base64_verify_loop(buf: &[u8], max_entries: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 8192 ∧ max_entries ≤ 16 }
-    ensures { match result { Some((entries, strong_mask)) ⇒ entries ≤ max_entries ∧ strong_mask ≤ 3, None ⇒ true } }
+    requires { (length buf.now ≤ 8192) × (max_entries ≤ 16) }
+    ensures { (entries : ℕ) → (strong_mask : ℕ) → result ≡ Some (entries, strong_mask) → (entries ≤ max_entries) × (strong_mask ≤ 3) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -634,8 +629,8 @@ pub fn rfc9530_repr_digest_base64_verify_loop(buf: &[u8], max_entries: usize) ->
 /// (`marbhttp-header-secure/src/server_timing.rs`).
 #[total]
 pub fn server_timing_metrics_list_fsm_loop(buf: &[u8], max_metrics: usize) -> Option<(usize, usize)>
-    requires { length buf.now ≤ 8192 ∧ max_metrics ≤ 64 }
-    ensures { match result { Some((metrics, with_dur)) ⇒ metrics ≤ max_metrics ∧ with_dur ≤ metrics, None ⇒ true } }
+    requires { (length buf.now ≤ 8192) × (max_metrics ≤ 64) }
+    ensures { (metrics : ℕ) → (with_dur : ℕ) → result ≡ Some (metrics, with_dur) → (metrics ≤ max_metrics) × (with_dur ≤ metrics) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -698,7 +693,7 @@ pub fn server_timing_metrics_list_fsm_loop(buf: &[u8], max_metrics: usize) -> Op
 #[total]
 pub fn rfc9218_priority_header_dict_fsm_loop(buf: &[u8]) -> Option<(usize, usize)>
     requires { length buf.now ≤ 1024 }
-    ensures { match result { Some((urgency, incremental)) ⇒ urgency ≤ 7 ∧ incremental ≤ 1, None ⇒ true } }
+    ensures { (urgency : ℕ) → (incremental : ℕ) → result ≡ Some (urgency, incremental) → (urgency ≤ 7) × (incremental ≤ 1) }
 {
     let n = buf.len();
     let mut pos: usize = 0;
@@ -4439,10 +4434,10 @@ pub mod w12_mut_slice_kernels {
         }
         (1u64 << 32) | ((w as u64) & 4294967295)
     }
-    pub fn w12_dts_ndjson_outbound_frame_encode_into_slice(record: &[u8], use_rs: u8, out: &mut [u8]) -> u64
-        ensures { specs.w12_dts_ndjson_outbound_frame_encode_into_slice_spec (length record.now) use_rs (length out.old) result ≡ true }
+    pub fn w12_dts_ndjson_outbound_frame_encode_into_slice(rec: &[u8], use_rs: u8, out: &mut [u8]) -> u64
+        ensures { specs.w12_dts_ndjson_outbound_frame_encode_into_slice_spec (length rec.now) use_rs (length out.old) result ≡ true }
     {
-        let rlen = record.len();
+        let rlen = rec.len();
         let olen = out.len();
         let overhead: usize = if use_rs != 0 { 2 } else { 1 };
         if rlen == 0 || olen < overhead || rlen > olen - overhead {
@@ -4456,7 +4451,7 @@ pub mod w12_mut_slice_kernels {
         let mut non_ascii: u64 = 0;
         let mut i: usize = 0;
         'w12_dts_nd_out: while i < rlen {
-            let b = record[i];
+            let b = rec[i];
             if b == 10 || b == 13 || b == 30 {
                 return 0;
             }
@@ -4704,13 +4699,13 @@ pub mod w125f_wire_kernels {
     #[total]
     pub fn w125f_sse_event_encode_into(
         event_type: &[u8],
-        data: &[u8],
+        bytes: &[u8],
         out: &mut [u8],
     ) -> Option<usize>
         ensures { (w : ℕ) → result ≡ Some w → specs.w125f_sse_enc_spec w (length out.old) ≡ true }
     {
         let tlen = event_type.len();
-        let dlen = data.len();
+        let dlen = bytes.len();
         let cap = out.len();
         if cap < 8 {
             return None;
@@ -4749,7 +4744,7 @@ pub mod w125f_wire_kernels {
         if cap - pos < 8 || dlen > cap - pos - 8 {
             return None;
         }
-        let dpfx = b"data: ";
+        let dpfx = b"bytes: ";
         let mut dpi: usize = 0;
         'w125f_sse_dp: while dpi < 6 {
             if pos >= cap {
@@ -4761,7 +4756,7 @@ pub mod w125f_wire_kernels {
         }
         let mut di: usize = 0;
         'w125f_sse_dt: while di < dlen {
-            let b = data[di];
+            let b = bytes[di];
             if b == b'\r' || b == b'\n' || b == 0 || pos >= cap {
                 return None;
             }
@@ -4782,13 +4777,13 @@ pub mod w125f_wire_kernels {
     /// into `&mut [u8]` (`marbhttp-body/src/ndjson.rs::NdjsonFormat`, `marbhttp-body/src/ndjson.rs::RS`).
     #[total]
     pub fn w125f_ndjson_record_frame_encode_into(
-        record: &[u8],
+        rec: &[u8],
         use_json_seq: bool,
         out: &mut [u8],
     ) -> Option<usize>
         ensures { (w : ℕ) → result ≡ Some w → specs.w125f_ndjson_spec w (length out.old) ≡ true }
     {
-        let rlen = record.len();
+        let rlen = rec.len();
         let cap = out.len();
         let extra: usize = if use_json_seq { 2 } else { 1 };
         if rlen == 0 || cap < extra || rlen > cap - extra {
@@ -4801,7 +4796,7 @@ pub mod w125f_wire_kernels {
         }
         let mut i: usize = 0;
         'w125f_ndj_cp: while i < rlen {
-            let b = record[i];
+            let b = rec[i];
             if b == b'\n' || b == 0x1E || pos >= cap {
                 return None;
             }
