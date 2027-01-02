@@ -24,16 +24,11 @@ pub(crate) mod avx512_only {
             if hs >= total {
                 return Err((hs, hcur.offset_from(hstart) as usize, sec_mask));
             }
-            let (v1, v33) = (_mm512_set1_epi8(1), _mm512_set1_epi8(33));
-            let (m0f, zero) = (_mm512_set1_epi8(0x0f), _mm512_setzero_si512());
-            let lo_tbl = _mm512_broadcast_i32x4(_mm_load_si128(ALNUM_DASH_LO.as_ptr().cast()));
-            let hi_tbl = _mm512_broadcast_i32x4(_mm_load_si128(ALNUM_DASH_HI.as_ptr().cast()));
-            let mut line_start = hs;
-            let mut chunk_base = hs;
-            let mut skip_bit0 = 0u64;
-            let main_end = total.saturating_sub(2);
-            let crlf = u16::from_le_bytes(*b"\r\n");
-            let colon_sp = u16::from_le_bytes(*b": ") as u32;
+            let ((v1, v33, m0f, zero), (lo_tbl, hi_tbl)) = (
+                (_mm512_set1_epi8(1), _mm512_set1_epi8(33), _mm512_set1_epi8(0x0f), _mm512_setzero_si512()),
+                (_mm512_broadcast_i32x4(_mm_load_si128(ALNUM_DASH_LO.as_ptr().cast())), _mm512_broadcast_i32x4(_mm_load_si128(ALNUM_DASH_HI.as_ptr().cast()))),
+            );
+            let (mut line_start, mut chunk_base, mut skip_bit0, main_end, crlf, colon_sp) = (hs, hs, 0u64, total.saturating_sub(2), u16::from_le_bytes(*b"\r\n"), u16::from_le_bytes(*b": ") as u32);
             macro_rules! avx512_nlen {
                 ($non_alnum:expr) => {
                     if line_start >= chunk_base {
@@ -118,7 +113,10 @@ pub(crate) mod avx512_only {
             )
         }
     });
-    def_native_mode_pair!(req def_avx512_uri_fn, inline_dyn, inline_dyn, pub(crate) parse_request_native_avx512, parse_request_native_avx512_batch, parse_request_native_avx512_mode, Result<usize, Error>);
+    def_native_mode_pair!(
+        @mode def_avx512_uri_fn, inline_dyn, inline_dyn, pub(crate) parse_request_native_avx512, parse_request_native_avx512_batch, parse_request_native_avx512_mode,
+        (b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>]), Result<usize, Error>
+    );
     def_avx512_uri_fn!(inline unsafe fn parse_response_native_avx512_long(b: &[u8], o: &mut ResponseHead, headers: &mut [MaybeUninit<Header>]) -> Result<usize, Error> {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `32 <= total <= MAX_TOTAL`.
         unsafe { parse_resp_native_long_body!(b, o, headers, |hs, hstart, hend| parse_headers_avx512_ctl_plain(b, hs, hstart, hend)) }
@@ -149,7 +147,10 @@ pub(crate) mod avx512_only {
             })
         }
     });
-    def_native_mode_pair!(req_sec def_avx512_uri_fn, inline_dyn, inline_dyn, pub(crate) parse_request_secure_native_avx512, parse_request_secure_native_avx512_batch, parse_request_secure_native_avx512_mode);
+    def_native_mode_pair!(
+        @mode def_avx512_uri_fn, inline_dyn, inline_dyn, pub(crate) parse_request_secure_native_avx512, parse_request_secure_native_avx512_batch, parse_request_secure_native_avx512_mode,
+        (pre: &[u8], headers: &mut [MaybeUninit<Header>], count: &mut usize), (u64, u64)
+    );
     def_native_mode_pair!(resp_sec def_avx512_uri_fn, inline_dyn, inline_dyn, parse_response_secure_native_avx512, parse_response_secure_native_avx512_batch, parse_headers_avx512_ctl_core);
     def_x86_compat_pair!(@compat_hdrs def_avx512_uri_fn, inline_dyn, inline_dyn, fn parse_headers_compat_native_avx512, fn parse_headers_avx512_compat, parse_headers_avx512_ctl_core);
     def_x86_compat_pair!(@compat_native def_avx512_uri_fn, pub(crate), fn parse_request_compat_native_avx512_inner, fn parse_response_compat_native_avx512_inner, parse_headers_compat_native_avx512);

@@ -73,8 +73,7 @@ pub(crate) unsafe fn trim_ows_fast<const RELAXED: bool>(ptr: *const u8, colon_po
         if colon_pos + 1 >= eol_pos {
             return (eol_pos, eol_pos);
         }
-        let mut vs = colon_pos + 1 + usize::from(*ptr.add(colon_pos + 1) == b' ');
-        let mut ve = eol_pos;
+        let (mut vs, mut ve) = (colon_pos + 1 + usize::from(*ptr.add(colon_pos + 1) == b' '), eol_pos);
         if vs >= ve {
             return (ve, ve);
         }
@@ -110,9 +109,7 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool, const IS_RESP: 
                 return Err(if hcur >= hend { Error::TooManyHeaders } else { Error::Incomplete }));
             let b = *ptr.add(colon_pos);
             if colon_pos == pos && matches!(b, b'\r' | b'\n') {
-                if FUSED && b == b'\n' {
-                    mask_state &= !4;
-                }
+                mask_state &= !(u8::from(FUSED && b == b'\n') << 2);
                 pos = consume_eol(buf, pos, b == b'\r')?;
                 break;
             }
@@ -128,9 +125,7 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool, const IS_RESP: 
             ensure!(vsp < total, Error::Incomplete);
             let (eol_pos, is_cr, next_pos) = simd_block_scanner!(@scan_value sc, ptr, total, vsp, block_end, bad_val_mask, mask_state,
                 return Err(Error::Incomplete), |_at| return Err(Error::Incomplete));
-            if FUSED {
-                mask_state &= !((!is_cr as u8) << 2);
-            }
+            mask_state &= !(u8::from(FUSED && !is_cr) << 2);
             let (vs, ve) = trim_ows_fast::<false>(ptr, colon_pos, eol_pos);
             write_header_at(hcur, pos, colon_pos, vs, ve);
             if FUSED {
@@ -147,20 +142,33 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool, const IS_RESP: 
 }
 
 #[cfg(target_arch = "x86_64")]
-macro_rules! for_each_header_block_sse42 {
-    ($sl:expr, $hs:expr, |$ptr:ident, $pos:ident, $cp:ident, $le:ident| $body:expr) => {{
+macro_rules! for_each_header_block_x86 {
+    ($w:literal, $mask_ty:ty, $sl:expr, $hs:expr, $zero:expr, |$p:ident| $load:expr, |$dn:ident| $bad_name:expr, |$dv:ident| $bad_val:expr, |$ptr:ident, $pos:ident, $cp:ident, $le:ident| $body:expr) => {{
         let (he, $ptr, mut $pos) = ($sl.len(), $sl.as_ptr(), $hs);
-        simd_block_scanner!(@init sc, TCHAR_A.as_ptr(), be, bn, bv, ms);
+        let (mut dat, mut be, mut bn, mut bv, mut ms) = ($zero, 0usize, 0 as $mask_ty, 0 as $mask_ty, 0u8);
         while $pos < he {
             let mut sp = $pos;
-            let $cp = simd_block_scanner!(@scan_name sc, $ptr, he, sp, be, bn, bv, ms, return Err(Error::Invalid));
-            ensure!($cp != $pos && *$ptr.add($cp) == b':', Error::Invalid);
+            let $cp = simd_block_scanner!(@scan_name_w $w, dat, $ptr, he, sp, be, bn, ms, |$p| $load, |$dn| $bad_name, return Err(Error::Invalid));
+            crate::ensure!($cp != $pos && *$ptr.add($cp) == b':', Error::Invalid);
             let mut vsp = $cp + 1;
-            ensure!(vsp < he, Error::Invalid);
-            let ($le, _, next_pos) = simd_block_scanner!(@scan_value sc, $ptr, he, vsp, be, bv, ms, return Err(Error::Invalid), |_cr| return Err(Error::Invalid));
+            crate::ensure!(vsp < he, Error::Invalid);
+            let ($le, _, next_pos) = simd_block_scanner!(@scan_value_w $w, dat, $ptr, he, vsp, be, bv, ms, |$p| $load, |$dv| $bad_val, return Err(Error::Invalid), |_cr| return Err(Error::Invalid));
             $body;
             $pos = next_pos;
         }
+    }};
+    (@lookup $w:literal, $mask_ty:ty, $sl:expr, $hs:expr, $name:expr, $zero:expr, |$p:ident| $load:expr, |$dn:ident| $bad_name:expr, |$dv:ident| $bad_val:expr) => {{
+        if $sl.len() < $w {
+            return checked_lookup_swar($sl, $hs, $name);
+        }
+        let (nlen, mut found) = ($name.len(), None);
+        for_each_header_block_x86!($w, $mask_ty, $sl, $hs, $zero, |$p| $load, |$dn| $bad_name, |$dv| $bad_val, |ptr, pos, cp, le| {
+            if found.is_none() && cp - pos == nlen && name_eq_ci_unchecked(core::slice::from_raw_parts(ptr.add(pos), nlen), $name) {
+                let (vs, ve) = trim_ows_fast::<false>(ptr, cp, le);
+                found = Some(Span { off: vs as u32, len: (ve - vs) as u32 });
+            }
+        });
+        Ok(found)
     }};
 }
 /// # Safety
@@ -175,13 +183,24 @@ pub(crate) unsafe fn parse_header_block_sse42(sl: &[u8], hs: usize, out: &mut [H
     let mut slot = 0usize;
     // SAFETY: caller verified SSE4.2 (implying SSSE3) support and `sl.len() >= 16` with `hs < sl.len()`.
     unsafe {
-        for_each_header_block_sse42!(sl, hs, |ptr, pos, cp, le| {
-            ensure!(slot < out.len(), Error::TooManyHeaders);
-            let (vs, ve) = trim_ows_fast::<false>(ptr, cp, le);
-            out[slot] = Header { name: Span { off: pos as u32, len: (cp - pos) as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } };
-            record_known_header_slot(idx, core::slice::from_raw_parts(ptr.add(pos), cp - pos), slot);
-            slot += 1;
-        });
+        let ((v1, v33), (lo_t, hi_t, m0f, z)) = ((_mm_set1_epi8(1), _mm_set1_epi8(33)), nibble_lut_init!(128 TCHAR_A));
+        for_each_header_block_x86!(
+            16,
+            u16,
+            sl,
+            hs,
+            z,
+            |p| _mm_loadu_si128(p.cast()),
+            |d| _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(lo_t, hi_t, m0f, d), z)) as u16,
+            |d| _mm_movemask_epi8(_mm_cmpgt_epi8(v33, _mm_add_epi8(d, v1))) as u16,
+            |ptr, pos, cp, le| {
+                ensure!(slot < out.len(), Error::TooManyHeaders);
+                let (vs, ve) = trim_ows_fast::<false>(ptr, cp, le);
+                out[slot] = Header { name: Span { off: pos as u32, len: (cp - pos) as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } };
+                record_known_header_slot(idx, core::slice::from_raw_parts(ptr.add(pos), cp - pos), slot);
+                slot += 1;
+            }
+        );
     }
     Ok(slot)
 }
@@ -191,20 +210,15 @@ pub(crate) unsafe fn parse_header_block_sse42(sl: &[u8], hs: usize, out: &mut [H
 #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
 #[inline(never)]
 pub(crate) unsafe fn checked_lookup_sse42(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
-    if sl.len() < 16 {
-        return checked_lookup_swar(sl, hs, name);
-    }
-    let (nlen, mut found) = (name.len(), None);
-    // SAFETY: caller verified SSE4.2 (implying SSSE3) support and `sl.len() >= 16` with `hs <= sl.len()`.
+    // SAFETY: caller verified SSE4.2 (implying SSSE3) support and `hs <= sl.len()`.
     unsafe {
-        for_each_header_block_sse42!(sl, hs, |ptr, pos, cp, le| {
-            if found.is_none() && cp - pos == nlen && name_eq_ci_unchecked(core::slice::from_raw_parts(ptr.add(pos), nlen), name) {
-                let (vs, ve) = trim_ows_fast::<false>(ptr, cp, le);
-                found = Some(Span { off: vs as u32, len: (ve - vs) as u32 });
-            }
-        });
+        let ((v1, v33), (lo_t, hi_t, m0f, z)) = ((_mm_set1_epi8(1), _mm_set1_epi8(33)), nibble_lut_init!(128 TCHAR_A));
+        for_each_header_block_x86!(
+            @lookup 16, u16, sl, hs, name, z, |p| _mm_loadu_si128(p.cast()),
+            |d| _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(lo_t, hi_t, m0f, d), z)) as u16,
+            |d| _mm_movemask_epi8(_mm_cmpgt_epi8(v33, _mm_add_epi8(d, v1))) as u16
+        )
     }
-    Ok(found)
 }
 
 define_tier_pair! {
@@ -236,9 +250,11 @@ def_tier_batch_quad!(
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(feature = "simd-tier-override", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
 #[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
 #[inline(never)]
-pub(crate) unsafe fn parse_lazy_heads_batch_sse42(buf: &[u8], out: &mut [crate::lazy::LazyHead], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
-    batch_parse_loop!(buf, out, offsets, |_sl, head, slot| parse_lazy_head_fallback_direct(head).map(|(h, n)| {
-        *slot = h;
-        n
-    }))
+pub(crate) unsafe fn parse_lazy_heads_batch_sse42(buf: &[u8], out: &mut [crate::lazy::LazyHead], offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
+    batch_parse_with(buf, out.len(), offsets, |head, idx| {
+        parse_lazy_head_fallback_direct(head).map(|(h, n)| {
+            out[idx] = h;
+            n
+        })
+    })
 }

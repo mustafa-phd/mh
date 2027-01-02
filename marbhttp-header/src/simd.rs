@@ -214,9 +214,7 @@ impl<'b> HeaderOut<'b> for crate::Header<'b> {
 unsafe fn parse_compat_in_place<'b, const RESTORE_ON_ERR: bool, R>(
     buf: &'b [u8], dst: &mut [MaybeUninit<crate::Header<'b>>], parse: impl FnOnce(&mut [MaybeUninit<Header>]) -> Result<(R, usize), Error>,
 ) -> Result<(R, usize), Error> {
-    const {
-        assert!(core::mem::size_of::<crate::Header<'static>>() >= core::mem::size_of::<Header>() && core::mem::align_of::<crate::Header<'static>>() >= core::mem::align_of::<Header>());
-    }
+    const { assert!(core::mem::size_of::<crate::Header<'static>>() >= core::mem::size_of::<Header>() && core::mem::align_of::<crate::Header<'static>>() >= core::mem::align_of::<Header>()) };
     let (len, base_ptr) = (dst.len(), dst.as_mut_ptr());
     struct RestoreGuard<'a, 'b, const RESTORE_ON_ERR: bool> {
         ptr: *mut MaybeUninit<crate::Header<'b>>,
@@ -286,12 +284,6 @@ pub(super) unsafe fn parse_headers_compat_swar_tail<'b>(buf: &'b [u8], pos: usiz
 mod dispatch;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! simd_block_scanner {
-    (@name_mask $sc:ident, $dat:expr) => {
-        _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!($sc.4, $sc.5, $sc.2, $dat), $sc.3)) as u16
-    };
-    (@val_mask $sc:ident, $dat:expr) => {
-        _mm_movemask_epi8(_mm_cmpgt_epi8($sc.1, _mm_add_epi8($dat, $sc.0))) as u16
-    };
     (@init $sc:ident, $ta:expr, $be:ident, $bn:ident, $bv:ident, $ms:ident) => {
         let mut $sc = {
             let z = _mm_setzero_si128();
@@ -303,24 +295,18 @@ macro_rules! simd_block_scanner {
         loop {
             if $sp >= $be {
                 let bp = if $total - $sp >= $w { $sp } else { $total - $w };
-                $be = bp + $w;
                 let $p = ($ptr).add(bp);
                 $dat = $load;
                 let $dn = $dat;
-                $bn = $nmask;
-                $ms = ($ms & 4) | 1;
+                ($be, $bn, $ms) = (bp + $w, $nmask, ($ms & 4) | 1);
             } else if ($ms & 1) == 0 {
                 let $dn = $dat;
-                $bn = $nmask;
-                $ms |= 1;
+                ($bn, $ms) = ($nmask, $ms | 1);
             }
             let comb = $bn >> ($w - ($be - $sp));
-            if comb == 0 {
-                if $be >= $total { $on_eof; }
-                $sp = $be;
-                continue;
-            }
-            break $sp + comb.trailing_zeros() as usize;
+            if comb != 0 { break $sp + comb.trailing_zeros() as usize; }
+            if $be >= $total { $on_eof; }
+            $sp = $be;
         }
     };
     (@scan_value_w $w:literal, $dat:expr, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, |$p:ident| $load:expr, |$dv:ident| $vmask:expr, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr) => {
@@ -343,8 +329,7 @@ macro_rules! simd_block_scanner {
                 }
             } else if ($ms & 2) == 0 {
                 let $dv = $dat;
-                $bv = $vmask;
-                $ms |= 2;
+                ($bv, $ms) = ($vmask, $ms | 2);
             }
             let comb = $bv >> ($w - ($be - $sp));
             if comb == 0 {
@@ -355,7 +340,7 @@ macro_rules! simd_block_scanner {
             let at = $sp + comb.trailing_zeros() as usize;
             match check_val_eol($ptr, $total, at) {
                 ValEol::Done(a, cr, nx) => break (a, cr, nx),
-                ValEol::Cont => { $sp = at + 1; continue; }
+                ValEol::Cont => $sp = at + 1,
                 ValEol::Eof => { $on_eof; }
                 ValEol::CrEof => { let $cr_at = at; $on_cr_eof; }
                 ValEol::Inv => return Err(Error::Invalid),
@@ -363,10 +348,12 @@ macro_rules! simd_block_scanner {
         }
     };
     (@scan_name $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bn:ident, $bv:ident, $ms:ident, $on_eof:expr) => {
-        simd_block_scanner!(@scan_name_w 16, $sc.6, $ptr, $total, $sp, $be, $bn, $ms, |p| _mm_loadu_si128(p as *const __m128i), |d| simd_block_scanner!(@name_mask $sc, d), $on_eof)
+        simd_block_scanner!(@scan_name_w 16, $sc.6, $ptr, $total, $sp, $be, $bn, $ms, |p| _mm_loadu_si128(p.cast()),
+            |d| _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!($sc.4, $sc.5, $sc.2, d), $sc.3)) as u16, $on_eof)
     };
     (@scan_value $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr) => {
-        simd_block_scanner!(@scan_value_w 16, $sc.6, $ptr, $total, $sp, $be, $bv, $ms, |p| _mm_loadu_si128(p as *const __m128i), |d| simd_block_scanner!(@val_mask $sc, d), $on_eof, |$cr_at| $on_cr_eof)
+        simd_block_scanner!(@scan_value_w 16, $sc.6, $ptr, $total, $sp, $be, $bv, $ms, |p| _mm_loadu_si128(p.cast()),
+            |d| _mm_movemask_epi8(_mm_cmpgt_epi8($sc.1, _mm_add_epi8(d, $sc.0))) as u16, $on_eof, |$cr_at| $on_cr_eof)
     };
 }
 
@@ -476,17 +463,12 @@ mod safe_plan {
         #[inline(always)]
         pub(crate) const fn avx2_native_req_plan(total: usize, hs: usize) -> Avx2NativeReqPlan {
             let rem = total - hs;
-            if rem >= 11 && rem <= 26 {
-                Avx2NativeReqPlan::OneHdrSmall { load_off: total - 20, rshift: (26 - rem) as u32 }
-            } else if rem >= 27 && rem <= 32 {
-                Avx2NativeReqPlan::OneHdrWide { load_off: total - 32, ctl_rshift: (32 - rem) as u32, host_rshift: (38 - rem) as u32, tail_shift: (rem - 4) as u32 }
-            } else if rem >= 33 && rem <= 64 {
-                Avx2NativeReqPlan::TwoHdr { lo_off: hs, hi_off: total - 32, hi_lshift: (rem - 32) as u32, tail_shift: (rem - 4) as u32 }
-            } else if rem >= 68 && rem <= 96 {
-                let tail_rem = rem - 64;
-                Avx2NativeReqPlan::ThreeHdrMed { lo_off: hs, mid_off: hs + 32, hi_off: total - 32, tail_rshift: (32 - tail_rem) as u32, tail_shift: (tail_rem - 4) as u32 }
-            } else {
-                Avx2NativeReqPlan::Long
+            match rem {
+                11..=26 => Avx2NativeReqPlan::OneHdrSmall { load_off: total - 20, rshift: (26 - rem) as u32 },
+                27..=32 => Avx2NativeReqPlan::OneHdrWide { load_off: total - 32, ctl_rshift: (32 - rem) as u32, host_rshift: (38 - rem) as u32, tail_shift: (rem - 4) as u32 },
+                33..=64 => Avx2NativeReqPlan::TwoHdr { lo_off: hs, hi_off: total - 32, hi_lshift: (rem - 32) as u32, tail_shift: (rem - 4) as u32 },
+                68..=96 => Avx2NativeReqPlan::ThreeHdrMed { lo_off: hs, mid_off: hs + 32, hi_off: total - 32, tail_rshift: (96 - rem) as u32, tail_shift: (rem - 68) as u32 },
+                _ => Avx2NativeReqPlan::Long,
             }
         }
         #[inline(always)]
@@ -703,12 +685,6 @@ mod safe_plan {
         let lim = written.min(headers.len());
         headers[..lim].fill(MaybeUninit::new(crate::EMPTY_HEADER));
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[cold]
-    #[inline(never)]
-    pub fn restore_compat_written<'b>(headers: &mut [MaybeUninit<crate::Header<'b>>], raw: u64) {
-        restore_compat_count(headers, ((raw >> 16) & 0xFFFF_FFFF) as usize);
-    }
     #[cold]
     #[inline(never)]
     pub(crate) fn checked_lookup_swar(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
@@ -905,6 +881,21 @@ mod safe_plan {
     pub(crate) use x64_neon_plan::*;
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! nibble_lut_init {
+    (128 $lo:expr) => {
+        (_mm_loadu_si128($lo.as_ptr().cast()), _mm_loadu_si128(TCHAR_B.as_ptr().cast()), _mm_set1_epi8(0x0f), _mm_setzero_si128())
+    };
+    (256 $lo:expr) => {
+        (_mm256_broadcastsi128_si256(_mm_loadu_si128($lo.as_ptr().cast())), _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_B.as_ptr().cast())), _mm256_set1_epi8(0x0f), _mm256_setzero_si256())
+    };
+    (512 $lo:expr) => {
+        (_mm512_broadcast_i32x4(_mm_loadu_si128($lo.as_ptr().cast())), _mm512_broadcast_i32x4(_mm_loadu_si128(TCHAR_B.as_ptr().cast())), _mm512_set1_epi8(0x0f), _mm512_setzero_si512())
+    };
+    (neon $lo:expr) => {
+        (vld1q_u8($lo.as_ptr()), vld1q_u8(TCHAR_B.as_ptr()), vdupq_n_u8(0x0f), vdupq_n_u8(0))
+    };
+}
 #[macro_use]
 mod sse;
 #[macro_use]

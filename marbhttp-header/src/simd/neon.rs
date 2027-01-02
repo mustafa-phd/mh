@@ -56,16 +56,8 @@ impl NeonHdrConsts {
     pub(crate) unsafe fn load() -> Self {
         // SAFETY: NEON is enabled and `TCHAR_A`/`TCHAR_A_NO_US`/`TCHAR_B` are 16-byte static tables.
         unsafe {
-            Self {
-                ta: vld1q_u8(TCHAR_A.as_ptr()),
-                ta_no_us: vld1q_u8(TCHAR_A_NO_US.as_ptr()),
-                tb: vld1q_u8(TCHAR_B.as_ptr()),
-                m0f: vdupq_n_u8(0x0f),
-                zero: vdupq_n_u8(0),
-                v32: vdupq_n_u8(32),
-                v9: vdupq_n_u8(9),
-                v127: vdupq_n_u8(127),
-            }
+            let (ta, tb, m0f, zero) = nibble_lut_init!(neon TCHAR_A);
+            Self { ta, ta_no_us: vld1q_u8(TCHAR_A_NO_US.as_ptr()), tb, m0f, zero, v32: vdupq_n_u8(32), v9: vdupq_n_u8(9), v127: vdupq_n_u8(127) }
         }
     }
 }
@@ -79,14 +71,11 @@ def_neon_fn!(inline pub(crate) unsafe fn neon_scan_name_with_consts<const STOP_U
                 let mask = neon_nibble_mask(nibble_lut_bad_neon(ta, c.tb, c.m0f, c.zero, vld1q_u8(ptr.add(sp))));
                 if mask != 0 {
                     let at = sp + ((mask.trailing_zeros() >> 2) as usize);
-                    let b = *ptr.add(at);
-                    if b == b':' {
-                        return (SwarNameScan::Colon(at), false);
-                    }
-                    if STOP_US && b == b'_' {
-                        return (neon_scan_name_with_consts::<false>(buf, at + 1, c).0, true);
-                    }
-                    return (SwarNameScan::Invalid, false);
+                    return match *ptr.add(at) {
+                        b':' => (SwarNameScan::Colon(at), false),
+                        b'_' if STOP_US => (neon_scan_name_with_consts::<false>(buf, at + 1, c).0, true),
+                        _ => (SwarNameScan::Invalid, false),
+                    };
                 }
                 sp += 16;
             }
@@ -126,10 +115,8 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: Head
     }
     // SAFETY: NEON is enabled; `tot >= 16`, `hs < tot`, and `hstart..hend` is valid for writes.
     unsafe {
-        let (v1, v33) = (vdupq_n_u8(1), vdupq_n_u8(33));
+        let (v1, v33, crlf, colon_sp) = (vdupq_n_u8(1), vdupq_n_u8(33), u16::from_le_bytes(*b"\r\n"), u16::from_le_bytes(*b": ") as u32);
         let (lo_tbl, hi_tbl, m0f, zero) = (vld1q_u8(ALNUM_DASH_LO.as_ptr()), vld1q_u8(ALNUM_DASH_HI.as_ptr()), vdupq_n_u8(0x0f), vdupq_n_u8(0));
-        let crlf = u16::from_le_bytes(*b"\r\n");
-        let colon_sp = u16::from_le_bytes(*b": ") as u32;
         let (mut line_start, mut chunk_base, mut hcur, mut sec_mask, mut skip_bit0) = (hs, hs, hstart, 0u64, 0u64);
         'main: {
             while chunk_base + 16 <= tot {
@@ -169,9 +156,7 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: Head
                         H::write_at(hcur, ptr, line_start, cp, cp + 2, at);
                         if FUSED {
                             let idx = hcur.offset_from(hstart) as usize;
-                            if idx < 64 && sec_first_hit::<IS_RESP>(nlen, *ptr.add(line_start)) {
-                                sec_mask |= 1u64 << idx;
-                            }
+                            sec_mask |= u64::from(idx < 64 && sec_first_hit::<IS_RESP>(nlen, *ptr.add(line_start))) << (idx & 63);
                         }
                         hcur = hcur.add(1);
                         line_start = at + 2;
@@ -204,11 +189,10 @@ def_neon_fn!(plain pub(crate) unsafe fn neon_parse_headers_into<const FUSED: boo
     let c = unsafe { NeonHdrConsts::load() };
     loop {
         ensure!(pos < tot, Error::Incomplete);
-        match buf[pos] {
-            b'\r' => { pos = consume_eol(buf, pos, true)?; break; }
-            b'\n' => { (all_crlf, pos) = (false, pos + 1); break; }
-            b if b <= 32 => return Err(Error::Invalid),
-            _ => {}
+        if let Some(end_res) = crate::scalar::check_header_block_end(buf, pos) {
+            let (n, crlf) = end_res?;
+            (pos, all_crlf) = (n, all_crlf & crlf);
+            break;
         }
         ensure!(cnt < hcap, Error::TooManyHeaders);
         let ns = pos;
@@ -217,8 +201,7 @@ def_neon_fn!(plain pub(crate) unsafe fn neon_parse_headers_into<const FUSED: boo
         let cp = match scan {
             SwarNameScan::Colon(col) if col > ns => {
                 if FUSED && saw_us {
-                    us_idx = cnt;
-                    sec_ok = false;
+                    (us_idx, sec_ok) = (cnt, false);
                 }
                 col
             }
@@ -287,19 +270,16 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_lazy_head_neon_core(head: &[u8]) 
                 }
             }};
         }
-        let mut p = hs;
-        let mut prev_vec = vdupq_n_u8(*ptr.add(hs - 1));
+        let blank_nm = |prev, curr| neon_nibble_mask(vandq_u8(vceqq_u8(prev, lf), vorrq_u8(vceqq_u8(curr, cr), vceqq_u8(curr, lf))));
+        let (mut p, mut prev_vec) = (hs, vdupq_n_u8(*ptr.add(hs - 1)));
         while p + 16 <= tot {
             let curr = vld1q_u8(ptr.add(p));
-            let prev = vextq_u8::<15>(prev_vec, curr);
-            check_nm!(p, neon_nibble_mask(vandq_u8(vceqq_u8(prev, lf), vorrq_u8(vceqq_u8(curr, cr), vceqq_u8(curr, lf)))));
-            prev_vec = curr;
-            p += 16;
+            check_nm!(p, blank_nm(vextq_u8::<15>(prev_vec, curr), curr));
+            (prev_vec, p) = (curr, p + 16);
         }
         if p < tot {
             let at0 = tot - 16;
-            let (prev, curr) = (vld1q_u8(ptr.add(at0 - 1)), vld1q_u8(ptr.add(at0)));
-            check_nm!(p, neon_nibble_mask(vandq_u8(vceqq_u8(prev, lf), vorrq_u8(vceqq_u8(curr, cr), vceqq_u8(curr, lf)))) >> ((p - at0) << 2));
+            check_nm!(p, blank_nm(vld1q_u8(ptr.add(at0 - 1)), vld1q_u8(ptr.add(at0))) >> ((p - at0) << 2));
         }
         Err(Error::Incomplete)
     }
@@ -376,9 +356,14 @@ def_resume_pair!(
     |b| parse_request_line_neon::<false>(b).ok().map(|(ms, ps, ver, hs, _, _)| (ms, ps, ver, hs)),
     |b, p, hs, he| parse_headers_neon_ctl_core::<Header, false, false>(b, p, hs, he).map(|(e, n, _)| (e, n)).map_err(|(ls, w, _)| (ls, w))
 );
-def_neon_fn!(never pub(crate) unsafe fn parse_lazy_heads_batch_neon(buf: &[u8], out: &mut [crate::lazy::LazyHead], mut offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
+def_neon_fn!(never pub(crate) unsafe fn parse_lazy_heads_batch_neon(buf: &[u8], out: &mut [crate::lazy::LazyHead], offsets: Option<&mut [usize]>) -> Result<(usize, usize), Error> {
     // SAFETY: NEON is enabled on this function.
-    unsafe { batch_parse_loop!(buf, out, offsets, |_sl, head, slot| (if head.len() >= 18 { parse_lazy_head_neon_core(head) } else { parse_lazy_head_fallback_direct(head) }).map(|(h, n)| { *slot = h; n })) }
+    batch_parse_with(buf, out.len(), offsets, |head, idx| {
+        (if head.len() >= 18 { unsafe { parse_lazy_head_neon_core(head) } } else { parse_lazy_head_fallback_direct(head) }).map(|(h, n)| {
+            out[idx] = h;
+            n
+        })
+    })
 });
 #[cfg(target_arch = "aarch64")]
 def_tier_batch_quad!(

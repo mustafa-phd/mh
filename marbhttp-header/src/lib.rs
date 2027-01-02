@@ -251,7 +251,7 @@ macro_rules! impl_str_from_try {
             type Error = Error;
             #[inline]
             fn try_from(s: &str) -> result::Result<Self, Error> {
-                Self::$from_bytes(s.as_bytes()).ok_or($err)
+                Self::try_from(s.as_bytes())
             }
         }
         impl str::FromStr for $ty {
@@ -429,23 +429,23 @@ def_status_preds!(
     "Returns `true` for `5xx` server error status codes.", is_server_error => 500..600,
 );
 def_status_consts!(
-    CONTINUE = 100 => "`100 Continue`", SWITCHING_PROTOCOLS = 101 => "`101 Switching Protocols`", EARLY_HINTS = 103 => "`103 Early Hints`",
-    OK = 200 => "`200 OK`", CREATED = 201 => "`201 Created`", ACCEPTED = 202 => "`202 Accepted`",
-    NON_AUTHORITATIVE_INFORMATION = 203 => "`203 Non-Authoritative Information`", NO_CONTENT = 204 => "`204 No Content`", RESET_CONTENT = 205 => "`205 Reset Content`",
-    PARTIAL_CONTENT = 206 => "`206 Partial Content`", MULTIPLE_CHOICES = 300 => "`300 Multiple Choices`", MOVED_PERMANENTLY = 301 => "`301 Moved Permanently`",
-    FOUND = 302 => "`302 Found`", SEE_OTHER = 303 => "`303 See Other`", NOT_MODIFIED = 304 => "`304 Not Modified`",
-    TEMPORARY_REDIRECT = 307 => "`307 Temporary Redirect`", PERMANENT_REDIRECT = 308 => "`308 Permanent Redirect`", BAD_REQUEST = 400 => "`400 Bad Request`",
-    UNAUTHORIZED = 401 => "`401 Unauthorized`", PAYMENT_REQUIRED = 402 => "`402 Payment Required`", FORBIDDEN = 403 => "`403 Forbidden`",
-    NOT_FOUND = 404 => "`404 Not Found`", METHOD_NOT_ALLOWED = 405 => "`405 Method Not Allowed`", NOT_ACCEPTABLE = 406 => "`406 Not Acceptable`",
-    PROXY_AUTHENTICATION_REQUIRED = 407 => "`407 Proxy Authentication Required`", REQUEST_TIMEOUT = 408 => "`408 Request Timeout`", CONFLICT = 409 => "`409 Conflict`",
-    GONE = 410 => "`410 Gone`", LENGTH_REQUIRED = 411 => "`411 Length Required`", PRECONDITION_FAILED = 412 => "`412 Precondition Failed`",
-    PAYLOAD_TOO_LARGE = 413 => "`413 Payload Too Large`", URI_TOO_LONG = 414 => "`414 URI Too Long`", UNSUPPORTED_MEDIA_TYPE = 415 => "`415 Unsupported Media Type`",
-    RANGE_NOT_SATISFIABLE = 416 => "`416 Range Not Satisfiable`", EXPECTATION_FAILED = 417 => "`417 Expectation Failed`", MISDIRECTED_REQUEST = 421 => "`421 Misdirected Request`",
-    UNPROCESSABLE_ENTITY = 422 => "`422 Unprocessable Entity`", UPGRADE_REQUIRED = 426 => "`426 Upgrade Required`", PRECONDITION_REQUIRED = 428 => "`428 Precondition Required`",
-    TOO_MANY_REQUESTS = 429 => "`429 Too Many Requests`", REQUEST_HEADER_FIELDS_TOO_LARGE = 431 => "`431 Request Header Fields Too Large`", UNAVAILABLE_FOR_LEGAL_REASONS = 451 => "`451 Unavailable For Legal Reasons`",
-    INTERNAL_SERVER_ERROR = 500 => "`500 Internal Server Error`", NOT_IMPLEMENTED = 501 => "`501 Not Implemented`", BAD_GATEWAY = 502 => "`502 Bad Gateway`",
-    SERVICE_UNAVAILABLE = 503 => "`503 Service Unavailable`", GATEWAY_TIMEOUT = 504 => "`504 Gateway Timeout`", HTTP_VERSION_NOT_SUPPORTED = 505 => "`505 HTTP Version Not Supported`",
-    INSUFFICIENT_STORAGE = 507 => "`507 Insufficient Storage`", LOOP_DETECTED = 508 => "`508 Loop Detected`", NETWORK_AUTHENTICATION_REQUIRED = 511 => "`511 Network Authentication Required`",
+    CONTINUE = 100 => "`100 Continue`", SWITCHING_PROTOCOLS = 101 => "`101 Switching Protocols`", EARLY_HINTS = 103 => "`103 Early Hints`", OK = 200 => "`200 OK`",
+    CREATED = 201 => "`201 Created`", ACCEPTED = 202 => "`202 Accepted`", NON_AUTHORITATIVE_INFORMATION = 203 => "`203 Non-Authoritative Information`", NO_CONTENT = 204 => "`204 No Content`",
+    RESET_CONTENT = 205 => "`205 Reset Content`", PARTIAL_CONTENT = 206 => "`206 Partial Content`", MULTIPLE_CHOICES = 300 => "`300 Multiple Choices`", MOVED_PERMANENTLY = 301 => "`301 Moved Permanently`",
+    FOUND = 302 => "`302 Found`", SEE_OTHER = 303 => "`303 See Other`", NOT_MODIFIED = 304 => "`304 Not Modified`", TEMPORARY_REDIRECT = 307 => "`307 Temporary Redirect`",
+    PERMANENT_REDIRECT = 308 => "`308 Permanent Redirect`", BAD_REQUEST = 400 => "`400 Bad Request`", UNAUTHORIZED = 401 => "`401 Unauthorized`", PAYMENT_REQUIRED = 402 => "`402 Payment Required`",
+    FORBIDDEN = 403 => "`403 Forbidden`", NOT_FOUND = 404 => "`404 Not Found`", METHOD_NOT_ALLOWED = 405 => "`405 Method Not Allowed`", NOT_ACCEPTABLE = 406 => "`406 Not Acceptable`",
+    PROXY_AUTHENTICATION_REQUIRED = 407 => "`407 Proxy Authentication Required`", REQUEST_TIMEOUT = 408 => "`408 Request Timeout`", CONFLICT = 409 => "`409 Conflict`", GONE = 410 => "`410 Gone`",
+    LENGTH_REQUIRED = 411 => "`411 Length Required`", PRECONDITION_FAILED = 412 => "`412 Precondition Failed`", PAYLOAD_TOO_LARGE = 413 => "`413 Payload Too Large`", URI_TOO_LONG = 414 => "`414 URI Too Long`",
+    UNSUPPORTED_MEDIA_TYPE = 415 => "`415 Unsupported Media Type`", RANGE_NOT_SATISFIABLE = 416 => "`416 Range Not Satisfiable`", EXPECTATION_FAILED = 417 =>
+        "`417 Expectation Failed`", MISDIRECTED_REQUEST = 421 => "`421 Misdirected Request`",
+    UNPROCESSABLE_ENTITY = 422 => "`422 Unprocessable Entity`", UPGRADE_REQUIRED = 426 => "`426 Upgrade Required`", PRECONDITION_REQUIRED = 428 =>
+        "`428 Precondition Required`", TOO_MANY_REQUESTS = 429 => "`429 Too Many Requests`",
+    REQUEST_HEADER_FIELDS_TOO_LARGE = 431 => "`431 Request Header Fields Too Large`", UNAVAILABLE_FOR_LEGAL_REASONS = 451 => "`451 Unavailable For Legal Reasons`", INTERNAL_SERVER_ERROR = 500 =>
+        "`500 Internal Server Error`",
+    NOT_IMPLEMENTED = 501 => "`501 Not Implemented`", BAD_GATEWAY = 502 => "`502 Bad Gateway`", SERVICE_UNAVAILABLE = 503 => "`503 Service Unavailable`", GATEWAY_TIMEOUT = 504 => "`504 Gateway Timeout`",
+    HTTP_VERSION_NOT_SUPPORTED = 505 => "`505 HTTP Version Not Supported`", INSUFFICIENT_STORAGE = 507 => "`507 Insufficient Storage`", LOOP_DETECTED = 508 =>
+        "`508 Loop Detected`", NETWORK_AUTHENTICATION_REQUIRED = 511 => "`511 Network Authentication Required`",
 );
 impl Default for StatusCode {
     #[inline]
@@ -530,18 +530,11 @@ impl<'b> HeaderSink<'b> for CompatSliceSink<'_, '_, 'b> {
     fn push(&mut self, buf: &'b [u8], idx: usize, n: span::Span, v: span::Span) {
         self.0.push(idx, Header { name: simd::ascii_or_empty(n.as_slice(buf)), value: v.as_slice(buf) });
     }
-    fn fold(&mut self, buf: &'b [u8], idx: usize, mut pos: usize, vend: usize) {
-        let Some(prev) = self.0.get_mut(idx).map(|h| &mut h.value) else {
-            return;
-        };
-        if prev.is_empty() {
-            pos = skip_ows(&buf[..vend], pos);
-            *prev = &buf[pos..vend];
-        } else {
-            let off = prev.as_ptr().addr() - buf.as_ptr().addr();
-            if vend > off {
-                *prev = &buf[off..vend];
-            }
+    fn fold(&mut self, buf: &'b [u8], idx: usize, pos: usize, vend: usize) {
+        if let Some(prev) = self.0.get_mut(idx).map(|h| &mut h.value)
+            && let Some((s, e)) = span::diagnostic::fold_span(buf, prev.as_ptr().addr() - buf.as_ptr().addr(), prev.is_empty(), pos, vend)
+        {
+            *prev = &buf[s..e];
         }
     }
 }
@@ -634,15 +627,8 @@ macro_rules! def_strict_msg {
                 if $fb.len() <= simd::MAX_TOTAL {
                     let mut $fh = <$Head>::default();
                     match $($disp)::+::<RESTORE_ON_ERR>($fb, &mut $fh, out) {
-                        Ok((pos, $fa)) => {
-                            let $fs = self;
-                            $fast;
-                            return Ok(Status::Complete((pos, $fh.count)));
-                        }
-                        Err(span::Error::Incomplete) => {
-                            $(self.$f = None;)*
-                            return Ok(Status::Partial);
-                        }
+                        Ok((pos, $fa)) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
+                        Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); }
                         Err(_) => {}
                     }
                 }
@@ -668,12 +654,7 @@ macro_rules! def_strict_msg {
             #[inline(never)]
             fn parse_default_fallback<const RESTORE: bool>(&mut self, buf: &'b [u8], ib: &mut simd::InitBuf<'_, Header<'b>>, slow_only: bool) -> Result<(usize, usize)> {
                 let cfg = span::SpanConfig::new();
-                if slow_only {
-                    self.parse_core_slow(buf, &cfg, ib)
-                } else {
-                    ib.clear();
-                    self.parse_core::<RESTORE>(buf, &cfg, ib)
-                }
+                if slow_only { self.parse_core_slow(buf, &cfg, ib) } else { ib.clear(); self.parse_core::<RESTORE>(buf, &cfg, ib) }
             }
             #[inline(always)]
             fn parse_default_core<const $nr: bool>(&mut self, $nb: &'b [u8], $no: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
@@ -681,8 +662,7 @@ macro_rules! def_strict_msg {
                 match $native {
                     Some(Ok(ok)) => Ok(Status::Complete(ok)),
                     Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* Ok(Status::Partial) }
-                    Some(Err(_)) => $ns.parse_default_fallback::<$nr>($nb, $no, true),
-                    None => $ns.parse_default_fallback::<$nr>($nb, $no, false),
+                    other => $ns.parse_default_fallback::<$nr>($nb, $no, other.is_some()),
                 }
             }
             #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."]
@@ -807,11 +787,7 @@ pub mod range {
     pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if input.len() >= 16 && marbhttp_header_secure::range::_has_bytes_eq_fast(input) {
-            #[cfg(target_arch = "x86_64")]
-            let res = crate::simd::parse_byte_ranges_fast_x86(input, out);
-            #[cfg(target_arch = "aarch64")]
-            let res = crate::simd::parse_byte_ranges_fast_neon(input, out);
-            return res.or_else(|(at, cnt)| marbhttp_header_secure::range::_parse_byte_ranges_slow(input, at, cnt, out));
+            return crate::simd::parse_byte_ranges_fast(input, out).or_else(|(at, cnt)| marbhttp_header_secure::range::_parse_byte_ranges_slow(input, at, cnt, out));
         }
         marbhttp_header_secure::range::parse_byte_ranges_into(input, out)
     }
