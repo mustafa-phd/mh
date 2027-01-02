@@ -435,7 +435,22 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     if [ "$EMIT_JSON" -eq 1 ]; then
         python3 -B - "$BINS_CSV" "${LLVM_PROFDATA_BIN:-}" "${LLVM_BOLT_BIN:-}" "${PERF2BOLT_BIN:-}" "${PERF_BIN:-}" "$BOLT_AVAILABLE" "$CHECK_STATUS" <<'PY'
 import json, sys
-json.dump({"schema_version": 1, "tool": "pgo_bolt_gate", "status": sys.argv[7], "bins": sys.argv[1].split(","), "llvm_profdata": sys.argv[2] or None, "llvm_bolt": sys.argv[3] or None, "perf2bolt": sys.argv[4] or None, "perf": sys.argv[5] or None, "bolt_ready": sys.argv[6] == "1"}, sys.stdout, indent=2, sort_keys=True)
+json.dump(
+    {
+        "schema_version": 1,
+        "tool": "pgo_bolt_gate",
+        "status": sys.argv[7],
+        "bins": sys.argv[1].split(","),
+        "llvm_profdata": sys.argv[2] or None,
+        "llvm_bolt": sys.argv[3] or None,
+        "perf2bolt": sys.argv[4] or None,
+        "perf": sys.argv[5] or None,
+        "bolt_ready": sys.argv[6] == "1",
+    },
+    sys.stdout,
+    indent=2,
+    sort_keys=True,
+)
 sys.stdout.write("\n")
 PY
     else
@@ -479,7 +494,19 @@ if [ "$BOLT_AVAILABLE" -eq 0 ] && [ "$STRICT_BOLT" -eq 1 ]; then
     if [ "$EMIT_JSON" -eq 1 ]; then
         python3 -B - "$BINS_CSV" <<'PY'
 import json, sys
-json.dump({"schema_version": 1, "tool": "pgo_bolt_gate", "status": "error", "reason": "bolt toolchain unavailable or perf record blocked", "bins": sys.argv[1].split(","), "benchmarks": {}}, sys.stdout, indent=2, sort_keys=True)
+json.dump(
+    {
+        "schema_version": 1,
+        "tool": "pgo_bolt_gate",
+        "status": "error",
+        "reason": "bolt toolchain unavailable or perf record blocked",
+        "bins": sys.argv[1].split(","),
+        "benchmarks": {},
+    },
+    sys.stdout,
+    indent=2,
+    sort_keys=True,
+)
 sys.stdout.write("\n")
 PY
     fi
