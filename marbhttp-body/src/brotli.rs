@@ -89,8 +89,7 @@ impl BrotliSharedDictionary {
     }
 }
 /// RFC 7932 Appendix A static dictionary (122,784 bytes) stored in `.rodata`.
-const DICT_DATA_CONST: &[u8; 122_784] = include_bytes!("brotli_dict.bin");
-static DICT_DATA: [u8; 122_784] = *DICT_DATA_CONST;
+static DICT_DATA: [u8; 122_784] = *include_bytes!("brotli_dict.bin");
 const DICT_MIN_LEN: usize = 4;
 const DICT_MAX_LEN: usize = 24;
 const DICT_SIZE_BITS: [u8; 25] = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5];
@@ -2566,8 +2565,76 @@ const fn br_win_size_for_bits(wbits: u8) -> usize {
     (1usize << wbits) - 16
 }
 type BrHashChain = HashChain<BR_ENC_HASH_BITS, BR_ENC_WIN_SIZE, BR_ENC_WIN_SIZE, 16_384>;
+enum BrBitSink<'a> {
+    Vec(&'a mut Vec<u8>),
+    Slice { dst: &'a mut [u8], pos: usize },
+}
+impl BrBitSink<'_> {
+    #[inline(always)]
+    fn slice_pos(&self) -> usize {
+        match self {
+            Self::Slice { pos, .. } => *pos,
+            Self::Vec(v) => v.len(),
+        }
+    }
+}
+impl super::BitOut for BrBitSink<'_> {
+    #[inline(never)]
+    fn push_byte(&mut self, b: u8) {
+        match self {
+            Self::Vec(v) => v.push(b),
+            Self::Slice { dst, pos } => {
+                if let Some(slot) = dst.get_mut(*pos) {
+                    *slot = b;
+                    *pos += 1;
+                } else {
+                    *pos = usize::MAX;
+                }
+            }
+        }
+    }
+    #[inline(never)]
+    fn push_slice(&mut self, s: &[u8]) {
+        match self {
+            Self::Vec(v) => v.extend_from_slice(s),
+            Self::Slice { dst, pos } => {
+                let next = pos.saturating_add(s.len());
+                if next <= dst.len() {
+                    dst[*pos..next].copy_from_slice(s);
+                    *pos = next;
+                } else {
+                    *pos = usize::MAX;
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    fn reserve_extra(&mut self, extra: usize) {
+        if let Self::Vec(v) = self {
+            v.reserve(extra);
+        }
+    }
+    #[inline(always)]
+    fn cur_len(&self) -> usize {
+        match self {
+            Self::Vec(v) => v.len(),
+            Self::Slice { pos, .. } => *pos,
+        }
+    }
+    #[inline(always)]
+    fn truncate_to(&mut self, len: usize) {
+        match self {
+            Self::Vec(v) => v.truncate(len),
+            Self::Slice { pos, .. } => {
+                if *pos != usize::MAX {
+                    *pos = len;
+                }
+            }
+        }
+    }
+}
 #[inline(always)]
-fn write_cl_fixed<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, len: u8) {
+fn write_cl_fixed(bw: &mut LsbBitWriter<'_, BrBitSink<'_>>, len: u8) {
     const LUT: [(u8, u8); 6] = [(0b00, 2), (0b0111, 4), (0b011, 3), (0b10, 2), (0b01, 2), (0b1111, 4)];
     let (code, nb) = LUT[usize::from(len.min(5))];
     bw.put_bits_fast(u32::from(code), nb);
@@ -2627,8 +2694,8 @@ fn prepare_complex_prefix_code(lens: &[u8], alphabet_size: usize, tokens: &mut [
     }
     (n_tokens, cl_lens, cl_codes, cl_nz)
 }
-#[inline]
-fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8], alphabet_size: usize, info: PrefixInfo, tokens: &mut [(u8, u8, u8)]) {
+#[inline(never)]
+fn write_prefix_code(bw: &mut LsbBitWriter<'_, BrBitSink<'_>>, lens: &[u8], alphabet_size: usize, info: PrefixInfo, tokens: &mut [(u8, u8, u8)]) {
     let al_bits = if alphabet_size <= 1 { 0u8 } else { (usize::BITS - (alphabet_size - 1).leading_zeros()) as u8 };
     if info.nz == 0 {
         // Simple prefix code with 1 dummy symbol 0
@@ -2924,7 +2991,7 @@ impl BrotliStaticDictIndex {
             let mut widx = 0usize;
             while widx < nwords {
                 let off = base + widx * clen;
-                let h = Self::hash4_at(DICT_DATA_CONST, off);
+                let h = Self::hash4_at(&DICT_DATA, off);
                 let entry = ((clen as u16) << 11) | (widx as u16);
                 let mut probe = 0usize;
                 while probe < 8 {
@@ -3180,8 +3247,8 @@ const fn mnibbles_for_mlen(mlen: usize) -> (u32, u8) {
     };
     (code, ((code + 4) * 4) as u8)
 }
-struct BrMetaOut<'a, W: super::BitOut = Vec<u8>> {
-    buf: &'a mut W,
+struct BrMetaOut<'a, 'b> {
+    buf: &'a mut BrBitSink<'b>,
     bit_buf: &'a mut u64,
     bit_len: &'a mut u8,
     header_emitted: bool,
@@ -3389,8 +3456,9 @@ fn try_build_dist_trees(cmds: &[BrCmd], scratch: &mut BrotliHuffScratch, dist_bo
     }
 }
 #[inline(always)]
-fn emit_br_cmds<W: super::BitOut>(
-    bw: &mut LsbBitWriter<'_, W>, cmds: &[BrCmd], scratch: &BrotliHuffScratch, (iac_nz, dist_plan, dist_nz): (usize, DistTreePlan, usize), mut emit_lits: impl FnMut(&mut LsbBitWriter<'_, W>, usize, usize),
+fn emit_br_cmds(
+    bw: &mut LsbBitWriter<'_, BrBitSink<'_>>, cmds: &[BrCmd], scratch: &BrotliHuffScratch, (iac_nz, dist_plan, dist_nz): (usize, DistTreePlan, usize),
+    mut emit_lits: impl FnMut(&mut LsbBitWriter<'_, BrBitSink<'_>>, usize, usize),
 ) {
     for cmd in cmds {
         if iac_nz > 1 {
@@ -3491,11 +3559,12 @@ fn prepare_compressed_meta(win: &[u8], cmds: &[BrCmd], scratch: &mut BrotliHuffS
     }
     PreparedBrMeta { lit_bound, min_lit, max_lit, total_lits, iac_bound, dist_bound, lit_info, iac_info, dist_info, lit_plan, dist_plan }
 }
-fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, cmds: &[BrCmd], scratch: &mut BrotliHuffScratch, out: BrMetaOut<'_, W>) -> bool {
+#[inline(never)]
+fn emit_compressed_meta_from_cmds(win: &[u8], raw_len: usize, cmds: &[BrCmd], scratch: &mut BrotliHuffScratch, out: BrMetaOut<'_, '_>) -> bool {
     let PreparedBrMeta { lit_bound, min_lit, max_lit, total_lits, iac_bound, dist_bound, lit_info, iac_info, dist_info, lit_plan, dist_plan } =
         prepare_compressed_meta(win, cmds, scratch, out.max_lit_trees, (out.block_start, out.prev1, out.prev2));
-    let out_start = out.buf.cur_len();
-    out.buf.reserve_extra(raw_len + 64);
+    let out_start = super::BitOut::cur_len(out.buf);
+    super::BitOut::reserve_extra(out.buf, raw_len + 64);
     let mut bw = LsbBitWriter::from_parts(out.buf, *out.bit_buf, *out.bit_len);
     if !out.header_emitted {
         let (wb_val, wb_nb) = encode_br_wbits(out.wbits);
@@ -3630,8 +3699,8 @@ fn emit_compressed_meta_from_cmds<W: super::BitOut>(win: &[u8], raw_len: usize, 
         bw.align_zero();
     }
     let (next_bit_buf, next_bit_len) = bw.into_parts_flushed();
-    if out.buf.cur_len() - out_start >= raw_len {
-        out.buf.truncate_to(out_start);
+    if super::BitOut::cur_len(out.buf) - out_start >= raw_len {
+        super::BitOut::truncate_to(out.buf, out_start);
         return false;
     }
     (*out.bit_buf, *out.bit_len) = (next_bit_buf, next_bit_len);
@@ -3852,8 +3921,9 @@ impl BrotliEncInner {
         } else {
             2
         };
+        let mut sink = BrBitSink::Vec(&mut self.out_buf);
         let meta_out = BrMetaOut {
-            buf: &mut self.out_buf,
+            buf: &mut sink,
             bit_buf: &mut self.bit_buf,
             bit_len: &mut self.bit_len,
             header_emitted: self.header_emitted,
@@ -4023,16 +4093,11 @@ impl BrotliEncInner {
         }
         push_br_tail_lits(&mut self.cmds, anchor, end);
         let scratch = self.huff_scratch.get_or_insert_with(BrotliHuffScratch::new_boxed);
-        fn emit_direct<const CHECKED: bool>(src: &[u8], cmds: &[BrCmd], scratch: &mut BrotliHuffScratch, out: &mut [u8]) -> Option<usize> {
-            let (mut bit_buf, mut bit_len, mut direct) = (0u64, 1u8, super::SliceOut::<CHECKED>::new(out));
-            let meta_out = BrMetaOut { buf: &mut direct, bit_buf: &mut bit_buf, bit_len: &mut bit_len, header_emitted: true, wbits: 16, is_last: true, max_lit_trees: 1, ndirect: 0, block_start: 0, prev1: 0, prev2: 0 };
-            (emit_compressed_meta_from_cmds(src, src.len(), cmds, scratch, meta_out) && (!CHECKED || direct.pos != usize::MAX)).then_some(direct.pos)
-        }
-        if out.len() >= end * 2 + 256 {
-            emit_direct::<false>(src, &self.cmds, scratch, out)
-        } else {
-            emit_direct::<true>(src, &self.cmds, scratch, out)
-        }
+        let (mut bit_buf, mut bit_len, mut direct) = (0u64, 1u8, BrBitSink::Slice { dst: out, pos: 0 });
+        let meta_out = BrMetaOut { buf: &mut direct, bit_buf: &mut bit_buf, bit_len: &mut bit_len, header_emitted: true, wbits: 16, is_last: true, max_lit_trees: 1, ndirect: 0, block_start: 0, prev1: 0, prev2: 0 };
+        let ok = emit_compressed_meta_from_cmds(src, src.len(), &self.cmds, scratch, meta_out);
+        let written = direct.slice_pos();
+        (ok && written != usize::MAX).then_some(written)
     }
     fn try_encode_buffered_oneshot(&mut self, level: CompressionLevel, wbits: u8, output: &mut [u8], out_pos: &mut usize) -> Option<bool> {
         let src_len = self.window.len();

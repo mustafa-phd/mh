@@ -2573,21 +2573,60 @@ impl<'a, P: BodyPolicy> core::iter::Iterator for TrailerIter<'a, P> {
 }
 impl<P: BodyPolicy> core::iter::FusedIterator for TrailerIter<'_, P> {}
 type TrailerScanOut = (Option<(usize, usize)>, usize, usize, usize);
+trait TrailerPolicyOps<'a> {
+    fn trailer_line(&mut self, buf: &[u8], pos: usize, next_count: usize) -> Result<Option<(usize, usize, usize)>, ()>;
+    fn validate_trailer_with_eol(&mut self, buf: &[u8], pos: usize, eol: usize, next_count: usize) -> Result<usize, ()>;
+    fn scan_fast(&mut self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, rem_bytes: usize, on_trl: &mut dyn FnMut(Trailer<'a>)) -> FastTrailerScan;
+}
+struct TrailerPolicyAdapter<'p, P: BodyPolicy> {
+    policy: &'p P,
+    err: Option<P::Error>,
+}
+impl<'p, P: BodyPolicy> TrailerPolicyAdapter<'p, P> {
+    #[inline(always)]
+    fn new(policy: &'p P) -> Self {
+        Self { policy, err: None }
+    }
+    #[inline(always)]
+    fn map_err<T>(self, res: Result<T, Option<BE>>) -> Result<T, P::Error> {
+        match res {
+            Ok(v) => Ok(v),
+            Err(Some(be)) => Err(P::Error::from(be)),
+            Err(None) => Err(self.err.unwrap_or_else(|| P::Error::from(BE::MalformedTrailer))),
+        }
+    }
+}
+impl<'a, P: BodyPolicy> TrailerPolicyOps<'a> for TrailerPolicyAdapter<'_, P> {
+    fn trailer_line(&mut self, buf: &[u8], pos: usize, next_count: usize) -> Result<Option<(usize, usize, usize)>, ()> {
+        self.policy.trailer_line(buf, pos, next_count).map_err(|e| {
+            self.err = Some(e);
+        })
+    }
+    fn validate_trailer_with_eol(&mut self, buf: &[u8], pos: usize, eol: usize, next_count: usize) -> Result<usize, ()> {
+        self.policy.validate_trailer_with_eol(buf, pos, eol, next_count).map_err(|e| {
+            self.err = Some(e);
+        })
+    }
+    fn scan_fast(&mut self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, rem_bytes: usize, on_trl: &mut dyn FnMut(Trailer<'a>)) -> FastTrailerScan {
+        self.policy.scan_trailers_fast_cb(buf, pos, cnt, lim, rem_bytes, on_trl)
+    }
+}
 #[cold]
 #[inline(never)]
-fn scan_trailers<'a, P: BodyPolicy>(policy: &P, buf: &'a [u8], mut pos: usize, mut cnt: usize, lim: usize, mut rem_bytes: usize, mut on_trl: impl FnMut(Trailer<'a>)) -> Result<TrailerScanOut, P::Error> {
-    let st = policy.limits().2;
+fn scan_trailers_core<'a>(
+    ops: &mut dyn TrailerPolicyOps<'a>, st: bool, buf: &'a [u8], (mut pos, mut cnt, lim, mut rem_bytes): (usize, usize, usize, usize), on_trl: &mut dyn FnMut(Trailer<'a>),
+) -> Result<TrailerScanOut, Option<BE>> {
     while pos < buf.len() {
         if buf[pos] == b'\r' || buf[pos] == b'\n' {
             return match consume_crlf(&buf[pos..], st) {
                 Ok(r) => Ok((Some((pos, buf.len() - r.len())), pos, cnt, rem_bytes)),
                 Err(true) => Ok((None, pos, cnt, rem_bytes)),
-                Err(false) => Err(P::Error::from(BE::MalformedTrailer)),
+                Err(false) => Err(Some(BE::MalformedTrailer)),
             };
         }
-        match policy.trailer_line(buf, pos, cnt + 1)? {
-            Some((_, _, a)) if a >= lim => return Err(P::Error::from(BE::OverheadTooLarge)),
-            Some((_, _, a)) if a - pos > rem_bytes => return Err(P::Error::from(BE::MalformedTrailer)),
+        match ops.trailer_line(buf, pos, cnt + 1).map_err(|()| None)? {
+            Some((_, _, a)) if a >= lim => return Err(Some(BE::OverheadTooLarge)),
+            Some((_, _, a)) if a - pos > rem_bytes => return Err(Some(BE::MalformedTrailer)),
             Some((c, e, a)) => {
                 rem_bytes -= a - pos;
                 on_trl(Trailer { name: &buf[pos..pos + c], value: trim_ows(&buf[pos + c + 1..e]) });
@@ -2595,26 +2634,32 @@ fn scan_trailers<'a, P: BodyPolicy>(policy: &P, buf: &'a [u8], mut pos: usize, m
             }
             None => {
                 let rem_len = buf.len() - pos;
-                bail_if!(rem_len > 0 && rem_len.saturating_add((if st { 2usize } else { 1usize }) - usize::from(buf.last() == Some(&b'\r'))) > rem_bytes, P::Error::from(BE::MalformedTrailer));
+                bail_if!(rem_len > 0 && rem_len.saturating_add((if st { 2usize } else { 1usize }) - usize::from(buf.last() == Some(&b'\r'))) > rem_bytes, Some(BE::MalformedTrailer));
                 break;
             }
         }
     }
     Ok((None, pos, cnt, rem_bytes))
 }
+#[cold]
 #[inline(never)]
-fn trailers_slice_inner<'a, const HAS_CB: bool, P: BodyPolicy>(policy: &P, buf: &'a [u8], start: usize, tot: u64, mut on_trl: impl FnMut(Trailer<'a>)) -> Result<DecodedChunked<'a>, P::Error> {
+fn trailers_slice_core<'a>(ops: &mut dyn TrailerPolicyOps<'a>, (st, max_total): (bool, usize), buf: &'a [u8], start: usize, tot: u64, on_trl: &mut dyn FnMut(Trailer<'a>)) -> Result<DecodedChunked<'a>, Option<BE>> {
     let lim = if buf.len() < 102_400 { usize::MAX } else { trailer_overhead_limit(buf.len() as u64, tot, 0) };
-    let max_total = policy.total_budgets().1;
-    let (pos, cnt, rem_bytes) = match if HAS_CB { policy.scan_trailers_fast_cb(buf, start, 0, lim, max_total, &mut on_trl) } else { policy.scan_trailers_fast(buf, start, 0, lim, max_total) } {
+    let (pos, cnt, rem_bytes) = match ops.scan_fast(buf, start, 0, lim, max_total, on_trl) {
         FastTrailerScan::Complete { end, consumed } => return Ok(DecodedChunked { consumed, trailers: &buf[start..end] }),
         FastTrailerScan::Partial { pos, count, bytes } => (pos, count, max_total.saturating_sub(bytes)),
     };
-    match scan_trailers(policy, buf, pos, cnt, lim, rem_bytes, on_trl)?.0 {
-        Some((_, c)) if c >= lim => Err(P::Error::from(BE::OverheadTooLarge)),
+    match scan_trailers_core(ops, st, buf, (pos, cnt, lim, rem_bytes), on_trl)?.0 {
+        Some((_, c)) if c >= lim => Err(Some(BE::OverheadTooLarge)),
         Some((te, consumed)) => Ok(DecodedChunked { consumed, trailers: &buf[start..te] }),
-        None => Err(P::Error::from(if lim != usize::MAX { BE::OverheadTooLarge } else { BE::Incomplete })),
+        None => Err(Some(if lim != usize::MAX { BE::OverheadTooLarge } else { BE::Incomplete })),
     }
+}
+#[inline(always)]
+fn trailers_slice_inner<'a, const HAS_CB: bool, P: BodyPolicy>(policy: &P, buf: &'a [u8], start: usize, tot: u64, mut on_trl: impl FnMut(Trailer<'a>)) -> Result<DecodedChunked<'a>, P::Error> {
+    let mut adapter = TrailerPolicyAdapter::new(policy);
+    let res = trailers_slice_core(&mut adapter, (policy.limits().2, policy.total_budgets().1), buf, start, tot, &mut on_trl);
+    adapter.map_err(res)
 }
 #[inline(always)]
 fn incomplete_err_rt<E: From<BE>>(chk: bool, r: u64, d: u64) -> E {
@@ -3280,67 +3325,72 @@ impl ChunkedPullCore {
             Err(e) => Err(e),
         }
     }
-    #[cold]
-    #[inline(never)]
-    fn pull_trailers_inner<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, policy: &P, buf: &'a [u8], ts: usize, on_trailer: F) -> Result<Step<'a>, P::Error> {
-        let res = self.pull_trailers_tx::<STREAM, P, F>(policy, buf, ts, on_trailer);
+    #[inline(always)]
+    fn pull_trailers_inner<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, policy: &P, buf: &'a [u8], ts: usize, mut on_trailer: F) -> Result<Step<'a>, P::Error> {
+        let mut adapter = TrailerPolicyAdapter::new(policy);
+        let res = self.pull_trailers_core(&mut adapter, STREAM, (policy.limits().2, policy.total_budgets().1, policy.trailer_limits().1), buf, ts, &mut on_trailer);
+        let res = adapter.map_err(res);
         self.latch_result::<P, _>(res)
     }
-    fn pull_trailers_tx<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, policy: &P, buf: &'a [u8], ts: usize, mut on_trailer: F) -> Result<Step<'a>, P::Error> {
-        let (lim, max_total) = (trailer_overhead_limit(self.read.saturating_add(buf.len() as u64), self.total, self.read), policy.total_budgets().1);
+    #[cold]
+    #[inline(never)]
+    fn pull_trailers_core<'a>(
+        &mut self, ops: &mut dyn TrailerPolicyOps<'a>, stream: bool, (st, max_total, max_content): (bool, usize, usize), buf: &'a [u8], ts: usize, on_trailer: &mut dyn FnMut(Trailer<'a>),
+    ) -> Result<Step<'a>, Option<BE>> {
+        let lim = trailer_overhead_limit(self.read.saturating_add(buf.len() as u64), self.total, self.read);
         let mut rem_bytes = max_total.saturating_sub(self.budget_bytes as usize);
-        let done_end = |s: &mut Self, te, consumed| -> Result<Step<'a>, P::Error> {
+        let done_end = |s: &mut Self, te, consumed| -> Result<Step<'a>, Option<BE>> {
             let nr = s.read.saturating_add(consumed as u64);
-            bail_if!(overhead_exceeded(nr, s.total), P::Error::from(BE::OverheadTooLarge));
+            bail_if!(overhead_exceeded(nr, s.total), Some(BE::OverheadTooLarge));
             s.finish_done(nr);
-            Ok(Step::End { trailers: if STREAM { &[] } else { &buf[ts..te] }, consumed })
+            Ok(Step::End { trailers: if stream { &[] } else { &buf[ts..te] }, consumed })
         };
-        let done_inc = |s: &mut Self, adv: usize, rem: u64, cur: usize, cnt: usize, rem_b: usize| -> Result<Step<'a>, P::Error> {
+        let done_inc = |s: &mut Self, adv: usize, rem: u64, cur: usize, cnt: usize, rem_b: usize| -> Result<Step<'a>, Option<BE>> {
             let nr = s.read.saturating_add(adv as u64);
-            bail_if!(overhead_exceeded(nr.saturating_add((buf.len() - adv) as u64), s.total), P::Error::from(BE::OverheadTooLarge));
+            bail_if!(overhead_exceeded(nr.saturating_add((buf.len() - adv) as u64), s.total), Some(BE::OverheadTooLarge));
             (s.trailer_cursor, s.trailer_count, s.budget_bytes, s.remaining, s.read) = (cur as u32, cnt as u32, max_total.saturating_sub(rem_b).min(u32::MAX as usize) as u32, rem, nr);
             Ok(Step::Incomplete { consumed: adv })
         };
-        let (mut pos, mut cnt, st, max_content) = (ts.saturating_add(self.trailer_cursor as usize), self.trailer_count as usize, policy.limits().2, policy.trailer_limits().1);
+        let (mut pos, mut cnt) = (ts.saturating_add(self.trailer_cursor as usize), self.trailer_count as usize);
         if self.remaining != 0 {
             let s = buf.get(pos..).unwrap_or(&[]);
             let lim_s = &s[..s.len().min(max_content.saturating_add(1))];
             let from = (self.remaining as usize).min(lim_s.len());
-            let (rel, adv, cur, min_eol) = (scan_bytes_swar::<false>(&lim_s[from..]), if STREAM { pos } else { ts }, if STREAM { 0 } else { pos - ts }, if st { 2usize } else { 1usize });
+            let (rel, adv, cur, min_eol) = (scan_bytes_swar::<false>(&lim_s[from..]), if stream { pos } else { ts }, if stream { 0 } else { pos - ts }, if st { 2usize } else { 1usize });
             if rel == usize::MAX {
-                return if s.len() > max_content || s.len().saturating_add(min_eol) > rem_bytes { Err(P::Error::from(BE::MalformedTrailer)) } else { done_inc(self, adv, lim_s.len() as u64, cur, cnt, rem_bytes) };
+                return if s.len() > max_content || s.len().saturating_add(min_eol) > rem_bytes { Err(Some(BE::MalformedTrailer)) } else { done_inc(self, adv, lim_s.len() as u64, cur, cnt, rem_bytes) };
             }
             let eol = from + rel;
             match consume_crlf(&s[eol..], st) {
                 Ok(rest) => {
                     let after = buf.len() - rest.len();
                     let line_len = after - pos;
-                    bail_if!(after >= lim, P::Error::from(BE::OverheadTooLarge));
-                    bail_if!(eol > max_content || line_len > rem_bytes, P::Error::from(BE::MalformedTrailer));
-                    let col = policy.validate_trailer_with_eol(buf, pos, pos + eol, cnt + 1)?;
+                    bail_if!(after >= lim, Some(BE::OverheadTooLarge));
+                    bail_if!(eol > max_content || line_len > rem_bytes, Some(BE::MalformedTrailer));
+                    let col = ops.validate_trailer_with_eol(buf, pos, pos + eol, cnt + 1).map_err(|()| None)?;
                     on_trailer(Trailer { name: &buf[pos..pos + col], value: trim_ows(&buf[pos + col + 1..pos + eol]) });
                     (cnt, pos, rem_bytes, self.remaining) = (cnt + 1, after, rem_bytes - line_len, 0);
                 }
                 Err(true) => {
-                    bail_if!(eol > max_content || s.len().saturating_add(1) > rem_bytes, P::Error::from(BE::MalformedTrailer));
+                    bail_if!(eol > max_content || s.len().saturating_add(1) > rem_bytes, Some(BE::MalformedTrailer));
                     let col = find_colon_swar(&s[..eol]);
-                    bail_if!(col == 0 || col >= eol, P::Error::from(BE::MalformedTrailer));
+                    bail_if!(col == 0 || col >= eol, Some(BE::MalformedTrailer));
                     return done_inc(self, adv, eol as u64, cur, cnt, rem_bytes);
                 }
-                Err(false) => return Err(P::Error::from(BE::MalformedTrailer)),
+                Err(false) => return Err(Some(BE::MalformedTrailer)),
             }
         }
-        match if STREAM { policy.scan_trailers_fast_cb(buf, pos, cnt, lim, rem_bytes, &mut on_trailer) } else { policy.scan_trailers_fast(buf, pos, cnt, lim, rem_bytes) } {
+        match ops.scan_fast(buf, pos, cnt, lim, rem_bytes, on_trailer) {
             FastTrailerScan::Complete { end, consumed } => return done_end(self, end, consumed),
             FastTrailerScan::Partial { pos: np, count: nc, bytes } => (pos, cnt, rem_bytes) = (np, nc, rem_bytes.saturating_sub(bytes)),
         }
-        let (done, next_pos, next_cnt, next_rem_bytes) = scan_trailers(policy, buf, pos, cnt, lim, rem_bytes, on_trailer)?;
+        let (done, next_pos, next_cnt, next_rem_bytes) = scan_trailers_core(ops, st, buf, (pos, cnt, lim, rem_bytes), on_trailer)?;
         match done {
             Some((te, consumed)) => done_end(self, te, consumed),
             None => {
                 let rem = buf.get(next_pos..).unwrap_or(&[]);
                 let scanned = if rem.is_empty() || rem[0] == b'\r' || rem[0] == b'\n' { 0 } else { rem.len().min(max_content.saturating_add(1)) - usize::from(rem.last() == Some(&b'\r')) };
-                let (adv, cur) = if STREAM { (next_pos, 0) } else { (ts, next_pos - ts) };
+                let (adv, cur) = if stream { (next_pos, 0) } else { (ts, next_pos - ts) };
                 done_inc(self, adv, scanned as u64, cur, next_cnt, next_rem_bytes)
             }
         }

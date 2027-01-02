@@ -107,7 +107,9 @@ fn ws_deflate_small_and_incompressible_bypass_preserves_context_takeover() {
     let pn = decomp.decompress_message(Opcode::Text, &buf, &mut plain).unwrap();
     assert_eq!(&plain[..pn], compressible);
 
-    // 3. Incompressible high-entropy payload (>= 64 bytes) bypassed uncompressed (RSV1 = 0)
+    // 3. Incompressible high-entropy payload (>= 64 bytes):
+    //    - Under active context takeover, stays compressed (RSV1 = 1) to keep sender/receiver LZ77 state synchronized.
+    //    - Under no_context_takeover, bypassed uncompressed (RSV1 = 0).
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut incompressible = Vec::with_capacity(256);
     for _ in 0..256 {
@@ -118,10 +120,19 @@ fn ws_deflate_small_and_incompressible_bypass_preserves_context_takeover() {
     }
     buf.clear();
     let r_incomp = comp.compress_message_or_bypass(Opcode::Binary, &incompressible, &mut buf).unwrap();
-    assert_eq!(r_incomp, CompressedMessage { len: incompressible.len(), compressed: false });
+    assert!(r_incomp.compressed);
+    plain.clear();
+    let pn_incomp = decomp.decompress_message(Opcode::Binary, &buf, &mut plain).unwrap();
+    assert_eq!(&plain[..pn_incomp], incompressible.as_slice());
+
+    let nct_cfg = PerMessageDeflateConfig::new().with_server_no_context_takeover(true);
+    let mut nct_comp = ws_message_compressor(&nct_cfg, WsRole::Server).with_min_compress_size(64);
+    buf.clear();
+    let r_bypass = nct_comp.compress_message_or_bypass(Opcode::Binary, &incompressible, &mut buf).unwrap();
+    assert_eq!(r_bypass, CompressedMessage { len: incompressible.len(), compressed: false });
     assert_eq!(buf.as_slice(), incompressible.as_slice());
 
-    // 4. Subsequent compressed message STILL decodes cleanly even though receiver never decompressed #3!
+    // 4. Subsequent compressed message STILL decodes cleanly with synchronized context takeover!
     let next_msg = b"hello world hello world hello world hello world hello world hello world hello world";
     buf.clear();
     let r_comp2 = comp.compress_message_or_bypass(Opcode::Text, next_msg, &mut buf).unwrap();
