@@ -481,8 +481,17 @@ impl AcceptEncoding {
         Self { explicit, wildcard: None }
     }
     /// Returns the effective q-value (`0..=1000`) for `enc`.
+    ///
+    /// Per RFC 9842 §§4, 5, 6.2, wildcard `*` never matches dictionary-compressed encodings (`dcb`/`dcz`);
+    /// clients must explicitly advertise `dcb` or `dcz` with `q > 0`.
     #[inline(always)]
     pub const fn quality(self, enc: TranscodeEncoding) -> u16 {
+        if enc.is_dictionary_compressed() {
+            return match self.explicit[enc.index()] {
+                Some(q) => q,
+                None => 0,
+            };
+        }
         match (self.explicit[enc.index()], self.wildcard) {
             (Some(q), _) | (None, Some(q)) => q,
             (None, None) => matches!(enc, TranscodeEncoding::Identity) as u16,
@@ -551,6 +560,20 @@ pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
     }
 }
 #[inline]
+fn is_valid_available_dictionary(raw: &[u8]) -> bool {
+    let s = trim_ows(raw);
+    let Ok(item) = crate::priority::sfv::parse_item(s) else {
+        return false;
+    };
+    let crate::priority::sfv::BareItem::ByteSequence(b64) = item.bare else {
+        return false;
+    };
+    let Some(pad) = crate::base64::pad_len(b64) else {
+        return false;
+    };
+    (b64.len() / 4).saturating_mul(3).saturating_sub(pad) == 32
+}
+#[inline]
 const fn pass_through_plan(encoding: Option<TranscodeEncoding>, guard: Option<TranscodeGuardReason>, vary: bool, vary_dict: bool) -> TranscodePlan {
     TranscodePlan {
         action: TranscodeAction::PassThrough { encoding, guard },
@@ -605,6 +628,10 @@ pub fn negotiate_transcoding(req: &TranscodeRequest<'_>, policy: &TranscodePolic
     // Validate ETag syntax up front if supplied.
     let has_strong_etag = req.etag.map_or(Ok(false), |raw| crate::cond::parse_etag(raw).map(|e| !e.weak).map_err(|_| TranscodeError::InvalidETag))?;
     let accept = req.accept_encoding.map_or_else(|| Ok(AcceptEncoding::identity_only()), AcceptEncoding::parse)?;
+    // Per RFC 9842 §§4, 5, 6.2, proxies must never select `dcb`/`dcz` unless the client supplied a valid
+    // `Available-Dictionary` SHA-256 byte sequence AND explicitly advertised `dcb`/`dcz` in `Accept-Encoding`.
+    let has_valid_avail_dict = req.available_dictionary.is_some_and(is_valid_available_dictionary);
+    let allow_dict_select = policy.allow_dictionary_transcode && has_valid_avail_dict;
     let dict_vary = origin.is_dictionary_compressed() || (policy.allow_dictionary_transcode && req.available_dictionary.is_some());
     let mut target = if origin == TranscodeEncoding::Identity {
         if req.content_length.is_some_and(|n| n < policy.min_compress_bytes) {
@@ -615,18 +642,18 @@ pub fn negotiate_transcoding(req: &TranscodeRequest<'_>, policy: &TranscodePolic
             crate::bail_if!(!accept.accepts(TranscodeEncoding::Identity), TranscodeError::UnsupportedEncoding);
             return Ok(pass_through_plan(Some(TranscodeEncoding::Identity), Some(TranscodeGuardReason::IncompressibleContentType), false, false));
         }
-        accept.select(&policy.preference, policy.allow_dictionary_transcode).ok_or(TranscodeError::UnsupportedEncoding)?
-    } else if policy.prefer_pass_through && accept.accepts(origin) {
+        accept.select(&policy.preference, allow_dict_select).ok_or(TranscodeError::UnsupportedEncoding)?
+    } else if policy.prefer_pass_through && accept.accepts(origin) && (!origin.is_dictionary_compressed() || has_valid_avail_dict) {
         return Ok(pass_through_plan(Some(origin), None, true, dict_vary));
     } else {
-        accept.select(&policy.preference, policy.allow_dictionary_transcode).ok_or(TranscodeError::UnsupportedEncoding)?
+        accept.select(&policy.preference, allow_dict_select).ok_or(TranscodeError::UnsupportedEncoding)?
     };
     crate::ret_if!(target == origin, Ok(pass_through_plan(Some(origin), None, true, dict_vary)));
     // 4. Strong ETag constraint (RFC 9110 §8.8.3.2): do not mutate if weakening is forbidden.
     crate::ret_if!(has_strong_etag && !policy.allow_weaken_strong_etag, Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::StrongETagPreserved), false, false)));
     // 5. Integrity digest constraint (Digest / Repr-Digest / Content-Digest / Content-MD5 / Unencoded-Digest).
     crate::ret_if!(req.has_integrity_digest && !policy.allow_strip_integrity_digests, Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::IntegrityDigestProtected), false, false)));
-    if target.is_dictionary_compressed() && !policy.allow_dictionary_transcode {
+    if target.is_dictionary_compressed() && !allow_dict_select {
         target = TranscodeEncoding::Identity;
         crate::ret_if!(target == origin, Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::CompressionDictionaryTransport), false, false)));
     }

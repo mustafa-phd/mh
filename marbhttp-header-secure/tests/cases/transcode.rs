@@ -528,6 +528,60 @@ fn apply_response_transcode_strips_unencoded_digest_case_insensitively() {
     assert_eq!(no_transform.get(b"unencoded-digest".as_slice()), Some(b"sha-256=:FFFF:".as_slice()));
 }
 
+#[test]
+fn rfc9842_wildcard_and_available_dictionary_compliance() {
+    use marbhttp_header_secure::transcode::{negotiate_transcoding, AcceptEncoding, TranscodeAction, TranscodeEncoding, TranscodePolicy, TranscodeRequest};
+
+    // Valid 32-byte SHA-256 SFV Byte Sequence (empty-string SHA-256).
+    const VALID_DICT: &[u8] = b":47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:";
+
+    // 1. RFC 9842 §4/§5: wildcard `*` MUST NOT match `dcb` or `dcz`.
+    let wild = AcceptEncoding::parse(b"*").unwrap();
+    assert_eq!(wild.quality(TranscodeEncoding::Dcb), 0);
+    assert_eq!(wild.quality(TranscodeEncoding::Dcz), 0);
+    assert_eq!(wild.quality(TranscodeEncoding::Gzip), 1000);
+
+    let policy =
+        TranscodePolicy::new().with_allow_dictionary_transcode(true).with_preference([TranscodeEncoding::Dcz, TranscodeEncoding::Dcb, TranscodeEncoding::Zstd, TranscodeEncoding::Gzip, TranscodeEncoding::Identity]);
+    let base = TranscodeRequest::new().with_status_code(200).with_content_type(b"application/json").with_content_length(4096);
+
+    // Wildcard Accept-Encoding + valid Available-Dictionary must NEVER select dcb/dcz.
+    let wild_with_dict = base.with_accept_encoding(b"*").with_available_dictionary(VALID_DICT);
+    let plan = negotiate_transcoding(&wild_with_dict, &policy).unwrap();
+    assert_eq!(plan.action, TranscodeAction::Encode(TranscodeEncoding::Zstd));
+
+    // 2. Explicit `dcz, dcb` WITHOUT Available-Dictionary must NEVER select dcb/dcz.
+    let no_dict = base.with_accept_encoding(b"dcz, dcb, gzip");
+    let plan = negotiate_transcoding(&no_dict, &policy).unwrap();
+    assert_eq!(plan.action, TranscodeAction::Encode(TranscodeEncoding::Gzip));
+    assert!(!plan.headers.add_vary_available_dictionary);
+
+    // 3. Explicit `dcz, dcb` with MALFORMED or wrong-length Available-Dictionary must NEVER select dcb/dcz.
+    for bad_dict in [
+        b"".as_slice(),
+        b":AAAA:".as_slice(),         // 3 bytes, not 32
+        b"not-a-byte-seq".as_slice(), // not SFV Byte Sequence
+        b":!!!!:".as_slice(),         // invalid base64
+    ] {
+        let bad = base.with_accept_encoding(b"dcz, dcb, gzip").with_available_dictionary(bad_dict);
+        let plan = negotiate_transcoding(&bad, &policy).unwrap();
+        assert_eq!(plan.action, TranscodeAction::Encode(TranscodeEncoding::Gzip));
+    }
+
+    // 4. Explicit `dcz` + valid 32-byte Available-Dictionary + policy opt-in selects Dcz with Vary: Available-Dictionary.
+    let valid = base.with_accept_encoding(b"dcz, gzip").with_available_dictionary(VALID_DICT);
+    let plan = negotiate_transcoding(&valid, &policy).unwrap();
+    assert_eq!(plan.action, TranscodeAction::Encode(TranscodeEncoding::Dcz));
+    assert!(plan.headers.add_vary_accept_encoding);
+    assert!(plan.headers.add_vary_available_dictionary);
+
+    // 5. Upstream `Content-Encoding: dcb` with client `Accept-Encoding: dcb` but missing Available-Dictionary
+    //    must NOT pass through `dcb` (decodes instead when policy permits).
+    let upstream_dcb_no_dict = base.with_accept_encoding(b"dcb").with_content_encoding(b"dcb");
+    let plan = negotiate_transcoding(&upstream_dcb_no_dict, &policy).unwrap();
+    assert_eq!(plan.action, TranscodeAction::Decode(TranscodeEncoding::Dcb));
+}
+
 #[cfg(feature = "std")]
 mod vectored_http1_tests {
     use crate::common::ScriptedVectoredWriter;

@@ -25,11 +25,13 @@ fn bad_host(c: &[u8; 16]) -> [u8; 16] {
 }
 #[inline(always)]
 fn nonzero_mask_16(a: [u8; 16]) -> u16 {
-    let mut m = 0u16;
-    for (i, &b) in a.iter().enumerate() {
-        m |= u16::from(b != 0) << i;
-    }
-    m
+    let w0 = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+    let w1 = u64::from_le_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
+    let nz0 = (!_swar::word_has_mask(w0, 0) & 0x8080_8080_8080_8080) >> 7;
+    let nz1 = (!_swar::word_has_mask(w1, 0) & 0x8080_8080_8080_8080) >> 7;
+    let m0 = (nz0.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u16;
+    let m1 = (nz1.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u16;
+    m0 | (m1 << 8)
 }
 #[inline(always)]
 const fn swar_bad_pchar4(w: u32) -> u32 {
@@ -747,23 +749,30 @@ fn pchar_scan<const FIND_Q: bool>(buf: &[u8], off: usize, len: usize, br: bool) 
     }
     let (mut i, mut q) = (0usize, None);
     while len - i >= 16 {
-        let c = chunk16(s, i);
-        let bm = nonzero_mask_16(bad_pchar(c));
-        if bm == 0 {
+        let (w0, w1) = (read_le_u64(s, i), read_le_u64(s, i + 8));
+        let (b0, b1) = (_swar_bad_pchar8(w0), _swar_bad_pchar8(w1));
+        if (b0 | b1) == 0 {
             if FIND_Q && q.is_none() {
-                let qm = byte_mask_16(c, b'?');
-                if qm != 0 {
-                    q = Some(i + qm.trailing_zeros() as usize);
-                }
+                q = find_q_word(w0, i).or_else(|| find_q_word(w1, i + 8));
             }
             i += 16;
             continue;
         }
-        let adv = bm.trailing_zeros() as usize;
+        let adv = if b0 != 0 { (b0.trailing_zeros() >> 3) as usize } else { 8 + ((b1.trailing_zeros() >> 3) as usize) };
         if FIND_Q && q.is_none() && adv > 0 {
-            let qm = byte_mask_16(c, b'?') & ((1u16 << adv) - 1);
-            if qm != 0 {
-                q = Some(i + qm.trailing_zeros() as usize);
+            let q0 = _swar::word_has_mask(w0, b'?');
+            if adv <= 8 {
+                let mq = q0 & (u64::MAX >> (64 - (adv << 3)));
+                if mq != 0 {
+                    q = Some(i + (mq.trailing_zeros() >> 3) as usize);
+                }
+            } else if q0 != 0 {
+                q = Some(i + (q0.trailing_zeros() >> 3) as usize);
+            } else {
+                let mq = _swar::word_has_mask(w1, b'?') & (u64::MAX >> (64 - ((adv - 8) << 3)));
+                if mq != 0 {
+                    q = Some(i + 8 + (mq.trailing_zeros() >> 3) as usize);
+                }
             }
         }
         i += adv;
@@ -865,20 +874,22 @@ pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
     let s = &buf[off..off + len];
     if len >= 32 {
         if len <= 64 {
-            let b0 = crate::or16(bad_pchar(chunk16(s, 0)), bad_pchar(chunk16(s, 16)));
-            let b1 = crate::or16(bad_pchar(chunk16(s, len - 32)), bad_pchar(chunk16(s, len - 16)));
-            return !crate::is_nonzero16(crate::or16(b0, b1));
+            let mut bad = _swar_bad_pchar8(read_le_u64(s, 0)) | _swar_bad_pchar8(read_le_u64(s, 8)) | _swar_bad_pchar8(read_le_u64(s, 16)) | _swar_bad_pchar8(read_le_u64(s, 24));
+            bad |= _swar_bad_pchar8(read_le_u64(s, len - 32)) | _swar_bad_pchar8(read_le_u64(s, len - 24)) | _swar_bad_pchar8(read_le_u64(s, len - 16)) | _swar_bad_pchar8(read_le_u64(s, len - 8));
+            return bad == 0;
         }
         return origin_target_long(s);
     }
     if len >= 16 {
-        !crate::is_nonzero16(crate::or16(bad_pchar(chunk16(s, 0)), bad_pchar(chunk16(s, len - 16))))
+        (_swar_bad_pchar8(read_le_u64(s, 0)) | _swar_bad_pchar8(read_le_u64(s, 8)) | _swar_bad_pchar8(read_le_u64(s, len - 16)) | _swar_bad_pchar8(read_le_u64(s, len - 8))) == 0
     } else if len >= 8 {
         (_swar_bad_pchar8(read_le_u64(s, 0)) | _swar_bad_pchar8(read_le_u64(s, len - 8))) == 0
     } else if len >= 4 {
         (swar_bad_pchar4(read_le_u32(s, 0)) | swar_bad_pchar4(read_le_u32(s, len - 4))) == 0
+    } else if len == 2 {
+        bad_pchar_byte(s[1]) == 0
     } else {
-        s[1..].iter().all(|&b| bad_pchar_byte(b) == 0)
+        (bad_pchar_byte(s[1]) | bad_pchar_byte(s[2])) == 0
     }
 }
 #[inline(always)]
