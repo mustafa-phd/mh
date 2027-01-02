@@ -356,12 +356,6 @@ impl ConnState {
         }
     }
 
-    /// Returns the per-worker 1-second cached RFC 7231 `Date` header value.
-    #[inline]
-    pub fn date_header(&mut self) -> [u8; 29] {
-        cached_http_date()
-    }
-
     /// Compresses `input` with a reusable `marbhttp_body` `StreamCodec` into `out` without
     /// re-zeroing already-initialized capacity, returning `Some(written_len)` on success.
     pub(crate) fn compress_with_scratch<C: StreamCodec>(enc: &mut C, input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
@@ -388,18 +382,6 @@ impl ConnState {
                 }
                 Err(_) => return None,
             }
-        }
-    }
-
-    /// Compresses `input` with a reusable `marbhttp_body` `StreamCodec` into `out` and truncates
-    /// `out` to the exact compressed byte length.
-    pub fn compress_with<C: StreamCodec>(enc: &mut C, input: &[u8], out: &mut Vec<u8>) -> bool {
-        match Self::compress_with_scratch(enc, input, out) {
-            Some(n) => {
-                out.truncate(n);
-                true
-            }
-            None => false,
         }
     }
 }
@@ -487,41 +469,47 @@ pub fn format_http_date(epoch_secs: u64, out: &mut [u8; 29]) {
     out[25..29].copy_from_slice(b" GMT");
 }
 
-/// Entrypoint for `httpbin_mh`: reads `BIND` (default `127.0.0.1:8080`) and optional
-/// `--workers <N>` CLI flag or `HTTPBIN_WORKERS` / `WORKERS` env var, then serves forever.
-pub fn run_from_env() -> std::io::Result<()> {
-    let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
-    let workers = parse_worker_count();
-    if workers <= 1 {
-        let listener = TcpListener::bind(&bind)?;
-        return serve_listener(listener, None);
-    }
-    let addr = bind.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "failed to resolve BIND address"))?;
-    serve_multi(addr, workers, None)
+/// Parsed CLI options for the `httpbin_mh` binary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CliArgs {
+    pub help: bool,
+    pub workers: Option<usize>,
 }
 
-fn parse_worker_count() -> usize {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if let Some(val) = arg.strip_prefix("--workers=")
-            && let Ok(n) = val.parse::<usize>()
-        {
-            return n.clamp(1, 32);
+/// Parses and validates `httpbin_mh` CLI flags (`-h`/`--help`, `--workers <N>`, `--workers=<N>`).
+pub fn parse_cli_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<CliArgs, String> {
+    let mut cli = CliArgs::default();
+    crate::parse_flags(args, |a, i, fl, inl| match fl {
+        "-h" | "--help" if inl.is_none() => {
+            cli.help = true;
+            Ok(())
         }
-        if arg == "--workers"
-            && let Some(val) = args.next()
-            && let Ok(n) = val.parse::<usize>()
+        "--workers" => {
+            let n = crate::parse_usize_flag(a, i, fl, inl, 1)?;
+            cli.workers = Some(n.clamp(1, 32));
+            Ok(())
+        }
+        _ => Err(format!("unknown argument '{}'", a[*i])),
+    })?;
+    Ok(cli)
+}
+
+/// Resolves worker count with precedence: CLI `--workers` > `HTTPBIN_WORKERS` > `WORKERS` > `default_workers`.
+pub fn resolve_worker_count_from(cli_workers: Option<usize>, httpbin_workers_env: Option<&str>, workers_env: Option<&str>, default_workers: usize) -> usize {
+    if let Some(n) = cli_workers {
+        return n.clamp(1, 32);
+    }
+    for raw in [httpbin_workers_env, workers_env].into_iter().flatten() {
+        if let Ok(n) = raw.parse::<usize>()
+            && n >= 1
         {
             return n.clamp(1, 32);
         }
     }
-    for var in ["HTTPBIN_WORKERS", "WORKERS"] {
-        if let Ok(val) = std::env::var(var)
-            && let Ok(n) = val.parse::<usize>()
-        {
-            return n.clamp(1, 32);
-        }
-    }
+    default_workers.clamp(1, 32)
+}
+
+fn default_worker_count() -> usize {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
     {
         std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16)
@@ -530,6 +518,20 @@ fn parse_worker_count() -> usize {
     {
         1
     }
+}
+
+/// Entrypoint for `httpbin_mh` with an optional validated `--workers <N>` CLI override.
+pub fn run_from_env_with_workers(cli_workers: Option<usize>) -> std::io::Result<()> {
+    let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    let env_httpbin = std::env::var("HTTPBIN_WORKERS").ok();
+    let env_workers = std::env::var("WORKERS").ok();
+    let workers = resolve_worker_count_from(cli_workers, env_httpbin.as_deref(), env_workers.as_deref(), default_worker_count());
+    if workers <= 1 {
+        let listener = TcpListener::bind(&bind)?;
+        return serve_listener(listener, None);
+    }
+    let addr = bind.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "failed to resolve BIND address"))?;
+    serve_multi(addr, workers, None)
 }
 
 /// Serves incoming TCP connections on `addr` across `workers` event-loop threads using
@@ -1978,6 +1980,25 @@ mod tests {
                 assert!(!head.to_ascii_lowercase().contains("transfer-encoding:"), "204 must not emit Transfer-Encoding: {head}");
             }
         }
+    }
+
+    #[test]
+    fn cli_args_accepts_and_validates_workers_flag() {
+        assert_eq!(parse_cli_args::<[&str; 0], _>([]).unwrap(), CliArgs::default());
+        assert_eq!(parse_cli_args(["--workers", "4"]).unwrap(), CliArgs { help: false, workers: Some(4) });
+        assert_eq!(parse_cli_args(["--workers=8"]).unwrap(), CliArgs { help: false, workers: Some(8) });
+        assert_eq!(parse_cli_args(["--workers=99"]).unwrap(), CliArgs { help: false, workers: Some(32) });
+        assert_eq!(parse_cli_args(["-h"]).unwrap(), CliArgs { help: true, workers: None });
+        assert_eq!(parse_cli_args(["--workers=2", "--help"]).unwrap(), CliArgs { help: true, workers: Some(2) });
+
+        for bad in [vec!["--workers"], vec!["--workers="], vec!["--workers", "0"], vec!["--workers=0"], vec!["--workers", "abc"], vec!["--help=1"], vec!["--unknown"]] {
+            assert!(parse_cli_args(bad.clone()).is_err(), "expected error for {bad:?}");
+        }
+
+        assert_eq!(resolve_worker_count_from(Some(6), Some("2"), Some("1"), 4), 6);
+        assert_eq!(resolve_worker_count_from(None, Some("3"), Some("1"), 4), 3);
+        assert_eq!(resolve_worker_count_from(None, Some("0"), Some("5"), 4), 5);
+        assert_eq!(resolve_worker_count_from(None, None, None, 4), 4);
     }
 
     #[test]

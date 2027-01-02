@@ -212,7 +212,7 @@ pub fn read_http_response(stream: &mut TcpStream, is_head: bool) -> HttpResp {
     HttpResp { status, raw_head, headers, body }
 }
 
-pub fn decode_chunked_simple(wire: &[u8]) -> Vec<u8> {
+fn decode_chunked_simple(wire: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < wire.len() {
@@ -614,7 +614,7 @@ pub struct H3WtLoopbackOutcome {
 }
 
 impl H3WtLoopbackOutcome {
-    pub const fn all_passed(&self) -> bool {
+    const fn all_passed(&self) -> bool {
         self.quic_settings_exchanged
             && self.h3_get_ok
             && self.h3_post_trailers_ok
@@ -1143,5 +1143,22 @@ pub mod quic_tls {
 
     pub fn build_interop_client_config() -> Result<ClientConfig, String> {
         build_client_config_inner(None)
+    }
+
+    pub async fn connect_h3_client(
+        addr: std::net::SocketAddr, sni: &str, client_cfg: ClientConfig, h3_cfg: marbhttp_h3::H3Config, timeout: std::time::Duration, label: &str,
+    ) -> Result<(quinn::Endpoint, marbhttp_h3::QuinnH3Connection, tokio::task::JoinHandle<()>), String> {
+        let bind_addr: std::net::SocketAddr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().map_err(|e| format!("{label} bind addr: {e}"))?;
+        let mut ep = quinn::Endpoint::client(bind_addr).map_err(|e| format!("{label} bind: {e}"))?;
+        ep.set_default_client_config(client_cfg);
+        let conn =
+            tokio::time::timeout(timeout, ep.connect(addr, sni).map_err(|e| format!("{label} connect: {e}"))?).await.map_err(|_| format!("{label} handshake timed out"))?.map_err(|e| format!("{label} handshake: {e}"))?;
+        let client = marbhttp_h3::QuinnH3Connection::new_client(conn, h3_cfg).map_err(|e| format!("{label} init: {e:?}"))?;
+        client.open_control_streams().await.map_err(|e| format!("{label} control streams: {e:?}"))?;
+        let uni_cli = client.clone();
+        let uni_task = tokio::spawn(async move {
+            let _ = uni_cli.drive_uni_streams().await;
+        });
+        Ok((ep, client, uni_task))
     }
 }

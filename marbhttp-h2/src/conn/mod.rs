@@ -814,12 +814,7 @@ impl H2Connection {
         if clear_scratch {
             self.scratch.clear();
         }
-        if self.outbound.is_some() {
-            self.outbound = None;
-        }
-        if self.cold.is_some() {
-            self.cold = None;
-        }
+        (self.outbound, self.cold) = (None, None);
         self.streams.reset_for_upgrade(self.config.max_concurrent_streams);
         self.queues.reset();
         (self.last_remote_stream_id, self.last_local_stream_id, self.remote_open_streams, self.last_data_flow_len, self.last_consumed_frame_len, self.rst_stream_count) = (0, 0, 0, 0, 0, 0);
@@ -982,12 +977,7 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     pub(super) fn clear_stream_cold_inner(&mut self, sid: u32, keep_capsules: bool, is_wt: bool) {
-        let c = if keep_capsules {
-            self.cold_mut()
-        } else {
-            let Some(c) = self.cold.as_deref_mut() else { return };
-            c
-        };
+        let Some(c) = (if keep_capsules { Some(self.cold_mut()) } else { self.cold.as_deref_mut() }) else { return };
         let k = sid as u64;
         c.stream_recv_windows.remove(k);
         c.stream_pending_release.remove(k);
@@ -1114,11 +1104,8 @@ impl H2Connection {
     fn set_cold_stream_opt<V>(&mut self, sid: u32, val: Option<V>, map: impl FnOnce(&mut ColdQueues) -> &mut IntMap<V>) {
         if let Some(v) = val {
             map(self.cold_mut()).insert(sid as u64, v);
-        } else if let Some(c) = self.cold.as_deref_mut() {
-            let m = map(c);
-            if !m.is_empty() {
-                m.remove(sid as u64);
-            }
+        } else if let Some(m) = self.cold.as_deref_mut().map(map).filter(|m| !m.is_empty()) {
+            m.remove(sid as u64);
         }
     }
     pub(super) fn set_stream_out_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>) {
@@ -1332,9 +1319,8 @@ impl H2Connection {
     /// Configures optional local Draft-15 WebTransport `SETTINGS` (`0x2b61..=0x2b65`) for [`Self::send_local_settings`] and [`Self::webtransport_session_config`].
     pub fn set_local_wt_settings(&mut self, cfg: &crate::webtransport::WebTransportConfig) {
         let s = |v: u64| Some(v.min(u32::MAX as u64) as u32);
-        let max_sessions = (self.config.wt_max_sessions > 0).then_some(self.config.wt_max_sessions);
         self.cold_mut().local_wt_settings = Some(PeerWtSettings {
-            max_sessions,
+            max_sessions: (self.config.wt_max_sessions > 0).then_some(self.config.wt_max_sessions),
             initial_max_data: s(cfg.initial_max_data),
             initial_max_stream_data_uni: s(cfg.initial_max_stream_data_uni),
             initial_max_stream_data_bidi: s(cfg.initial_max_stream_data_bidi),
@@ -1394,10 +1380,7 @@ impl H2Connection {
         if diff == 0 {
             return true;
         }
-        let Some(c) = self.cold.as_deref() else { return false };
-        if (c.unblocked_log.len() as u64) < diff {
-            return false;
-        }
+        let Some(c) = self.cold.as_deref().filter(|c| (c.unblocked_log.len() as u64) >= diff) else { return false };
         for &(ep, sid) in c.unblocked_log.range(c.unblocked_log.len() - (diff as usize)..) {
             if sid == 0 || ep.wrapping_sub(since).wrapping_sub(1) >= diff {
                 return false;
@@ -1425,24 +1408,13 @@ impl H2Connection {
     #[inline(never)]
     fn prune_pending_priorities(&mut self, max_sid: u32) {
         let Some(c) = self.cold.as_deref_mut() else { return };
-        if c.pending_priorities.is_empty() {
-            c.pending_priority_min_sid = 0;
-            return;
-        }
         let (mut stale, mut n, mut next_min) = ([0u32; MAX_PENDING_PRIORITIES], 0usize, 0u32);
-        c.pending_priorities.for_each_mut(|k, _| {
-            let sid = k as u32;
-            if sid <= max_sid {
-                if n < stale.len() {
-                    (stale[n], n) = (sid, n + 1);
-                }
-            } else if next_min == 0 || sid < next_min {
-                next_min = sid;
-            }
+        c.pending_priorities.for_each_mut(|k, _| match k as u32 {
+            sid if sid <= max_sid && n < stale.len() => (stale[n], n) = (sid, n + 1),
+            sid if sid > max_sid && (next_min == 0 || sid < next_min) => next_min = sid,
+            _ => {}
         });
-        stale[..n].iter().for_each(|&sid| {
-            c.pending_priorities.remove(sid as u64);
-        });
+        stale[..n].iter().for_each(|&sid| _ = c.pending_priorities.remove(sid as u64));
         c.pending_priority_min_sid = next_min;
     }
     #[cold]
@@ -1542,19 +1514,9 @@ impl H2Connection {
     }
     #[inline(never)]
     fn apply_h2c_upgrade_into(&mut self, config: &H2Config, raw: &[u8]) -> Result<(H2RequestHead, usize), H2Error> {
-        let pre = match precheck_h2c_upgrade(config, raw) {
-            Ok(p) => p,
-            Err(e) => {
-                self.reset_for_upgrade(config, true);
-                return Err(e);
-            }
-        };
+        let pre = precheck_h2c_upgrade(config, raw).inspect_err(|_| self.reset_for_upgrade(config, true))?;
         self.reset_for_upgrade(config, false);
-        self.finish_h2c_upgrade_prechecked(raw, pre).inspect_err(|_| {
-            self.scratch.clear();
-            self.cold = None;
-            self.sync_fast_ready();
-        })
+        self.finish_h2c_upgrade_prechecked(raw, pre).inspect_err(|_| (self.scratch.clear(), self.cold = None, self.sync_fast_ready()).0)
     }
     #[inline(always)]
     fn new_maybe_seeded(config: H2Config, seed: Option<u64>) -> Self {

@@ -1,7 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false, leb, length, ltb, not, true,
-    ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], bit_or, bit_xor, cond, drop, eqb, false, leb, length, ltb, not, true, ℕ, ◌%◌, ◌&&◌, ◌||◌, ◌∷◌
 from std.List use reverse
 
 abbrev pub is_hex_byte : ℕ → Bool
@@ -168,70 +166,8 @@ abbrev pub all_no_crlf_bytes : List ℕ → Bool
 all_no_crlf_bytes [] = true
 all_no_crlf_bytes (b ∷ rest) = cond (is_not_crlf_spec b) (all_no_crlf_bytes rest) false
 
-abbrev pub base64_decoded_len_spec : ℕ → ℕ → Option ℕ
-base64_decoded_len_spec enc_len pad =
-  cond (eqb (enc_len % 4) 0 && leb pad 2 && leb pad enc_len)
-    (Some ((enc_len / 4) * 3 - pad))
-    None
-
-abbrev pub base64_trailing_bits_ok_spec : ℕ → ℕ → Bool
-base64_trailing_bits_ok_spec sextet pad =
-  cond (eqb pad 0) true
-    (cond (eqb pad 1) (eqb (bit_and sextet 3) 0)
-      (cond (eqb pad 2) (eqb (bit_and sextet 15) 0) false))
-
-abbrev pub http_sig_window_valid_spec : ℕ → ℕ → ℕ → Bool
-http_sig_window_valid_spec created expires now_ts =
-  leb created now_ts && ltb now_ts expires
-
-abbrev pub ohttp_header_min_len_spec : ℕ → ℕ → Bool
-ohttp_header_min_len_spec enc_len buf_len =
-  leb (7 + enc_len) buf_len
-
-abbrev pub client_cert_chain_len_valid_spec : ℕ → ℕ → Bool
-client_cert_chain_len_valid_spec depth max_depth =
-  leb 1 depth && leb depth max_depth
-
 abbrev pub clear_site_data_mask_valid_spec : ℕ → Bool
 clear_site_data_mask_valid_spec mask = ltb 0 mask && leb mask 63
-
-abbrev pub permissions_policy_item_valid_spec : ℕ → Bool
-permissions_policy_item_valid_spec kind = leb kind 2
-
-abbrev pub coop_policy_code_valid_spec : ℕ → Bool
-coop_policy_code_valid_spec code = leb code 3
-
-abbrev pub coep_policy_code_valid_spec : ℕ → Bool
-coep_policy_code_valid_spec code = leb code 2
-
-abbrev pub corp_policy_code_valid_spec : ℕ → Bool
-corp_policy_code_valid_spec code = leb code 2
-
-abbrev pub sec_fetch_site_valid_spec : ℕ → Bool
-sec_fetch_site_valid_spec site = leb site 3
-
-abbrev pub sec_fetch_mode_valid_spec : ℕ → Bool
-sec_fetch_mode_valid_spec mode = leb mode 4
-
-abbrev pub sec_fetch_csrf_decision_spec : ℕ → ℕ → ℕ → Bool → Bool
-sec_fetch_csrf_decision_spec site mode dest is_safe =
-  eqb site 0 || eqb site 1 || eqb site 3
-    || (eqb mode 1 && is_safe && (eqb dest 0 || eqb dest 1 || eqb dest 2))
-
-abbrev pub sfv_key_start_byte_spec : ℕ → Bool
-sfv_key_start_byte_spec b = (leb 97 b && leb b 122) || eqb b 42
-
-abbrev pub sfv_key_cont_byte_spec : ℕ → Bool
-sfv_key_cont_byte_spec b =
-  (leb 97 b && leb b 122)
-    || (leb 48 b && leb b 57)
-    || eqb b 95
-    || eqb b 45
-    || eqb b 46
-    || eqb b 42
-
-abbrev pub rfc9421_is_sfv_lcalpha_spec : ℕ → Bool
-rfc9421_is_sfv_lcalpha_spec b = leb 97 b && leb b 122
 
 abbrev pub rfc9421_is_sfv_key_char_spec : ℕ → Bool
 rfc9421_is_sfv_key_char_spec b =
@@ -248,9 +184,6 @@ rfc9421_comp_name_char_spec b =
   (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
     || eqb b 45 || eqb b 95 || eqb b 46 || eqb b 64
 
-abbrev pub rfc9421_created_le_expires_spec : ℕ → ℕ → Bool
-rfc9421_created_le_expires_spec created expires = leb created expires
-
 abbrev pub rfc9421_members_bounded_spec : ℕ → ℕ → Bool
 rfc9421_members_bounded_spec cnt max_members = ltb 0 cnt && leb cnt max_members
 
@@ -266,21 +199,9 @@ rfc9421_base_line_clean_byte_spec b = eqb b 9 || (leb 32 b && leb b 126)
 abbrev pub rfc9421_sig_base_lines_valid_spec : ℕ → ℕ → Bool
 rfc9421_sig_base_lines_valid_spec lines comp_count = eqb lines (suc comp_count)
 
-
-
-
-
-
 -- Wave 124-F4: RFC 9421 HTTP Message Signatures, Auth Basic/Bearer/Digest, Client-Cert SFV specs
 abbrev pub auth_sig_covered_count_valid_spec : ℕ → ℕ → Bool
 auth_sig_covered_count_valid_spec comps max_c = leb 1 comps && leb comps max_c
-
-abbrev pub auth_sig_label_byte_spec : ℕ → Bool
-auth_sig_label_byte_spec b =
-  (leb 97 b && leb b 122) || (leb 48 b && leb b 57) || eqb b 45 || eqb b 95 || eqb b 46
-
-abbrev pub auth_sig_b64_pad_valid_spec : ℕ → Bool
-auth_sig_b64_pad_valid_spec pad = leb pad 2
 
 abbrev pub auth_sig_b64_quad_aligned_spec : ℕ → Bool
 auth_sig_b64_quad_aligned_spec len = leb 4 len && eqb (len % 4) 0
@@ -288,28 +209,11 @@ auth_sig_b64_quad_aligned_spec len = leb 4 len && eqb (len % 4) 0
 abbrev pub auth_scheme_id_valid_spec : ℕ → Bool
 auth_scheme_id_valid_spec sid = leb 1 sid && leb sid 3
 
-abbrev pub auth_digest_param_count_spec : ℕ → ℕ → Bool
-auth_digest_param_count_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
-
 abbrev pub auth_client_cert_chain_len_spec : ℕ → ℕ → Bool
 auth_client_cert_chain_len_spec certs max_certs = leb 1 certs && leb certs max_certs
 
 abbrev pub auth_sig_window_valid_spec : ℕ → ℕ → Bool
 auth_sig_window_valid_spec created expires = leb created expires
-
-abbrev pub auth_token68_byte_valid_spec : ℕ → Bool
-auth_token68_byte_valid_spec b =
-  (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
-    || eqb b 45 || eqb b 46 || eqb b 95 || eqb b 126 || eqb b 43 || eqb b 47 || eqb b 61
-
-abbrev pub auth_crypto_sig_len_spec : ℕ → Bool
-auth_crypto_sig_len_spec slen = eqb slen 32 || eqb slen 64 || eqb slen 256
-
-abbrev pub auth_sfv_byteseq_delims_spec : ℕ → ℕ → Bool
-auth_sfv_byteseq_delims_spec b0 b1 = eqb b0 58 && eqb b1 58
-
-abbrev pub auth_nonce_len_bounded_spec : ℕ → Bool
-auth_nonce_len_bounded_spec nlen = leb 1 nlen && leb nlen 256
 
 abbrev pub auth_sig_components_bounded_spec : ℕ → ℕ → Bool
 auth_sig_components_bounded_spec comps cap = leb comps cap
@@ -323,9 +227,6 @@ auth_csd_mask_valid_spec mask = leb 1 mask && leb mask 63
 
 abbrev pub auth_csd_wire_len_bounded_spec : ℕ → Bool
 auth_csd_wire_len_bounded_spec wlen = leb wlen 80
-
-abbrev pub auth_csd_directives_bounded_spec : ℕ → ℕ → Bool
-auth_csd_directives_bounded_spec cnt cap = leb cnt cap
 
 abbrev pub auth_sig_covered_max64_spec : ℕ → Bool
 auth_sig_covered_max64_spec cnt = leb cnt 64
@@ -353,12 +254,6 @@ auth_client_cert_der_bounded_spec bytes cap = leb bytes cap
 
 abbrev pub auth_hsts_max_age_bounded_spec : ℕ → ℕ → Bool
 auth_hsts_max_age_bounded_spec age cap = leb age cap
-
-abbrev pub auth_csd_escape_byte_valid_spec : ℕ → Bool
-auth_csd_escape_byte_valid_spec b = eqb b 34 || eqb b 92
-
-abbrev pub auth_csd_vchar_sp_valid_spec : ℕ → Bool
-auth_csd_vchar_sp_valid_spec b = leb 32 b && leb b 126
 
 -- Wave 124-F6: HardenedResponseHeaders, ClearSiteData, Ed25519/HMAC constant-time sig_crypto
 abbrev pub auth_f6_hardened_headers_bounded_spec : ℕ → ℕ → Bool
@@ -390,7 +285,6 @@ auth_f6_fetch_meta_decision_valid_spec d = leb d 2
 
 abbrev pub auth_f6_seed_zeroize_clean_spec : ℕ → Bool
 auth_f6_seed_zeroize_clean_spec live = eqb live 0
-
 
 abbrev pub auth_f7_fused_masked_rem_spec : ℕ → ℕ → Bool
 auth_f7_fused_masked_rem_spec rem total = leb rem total
@@ -470,59 +364,75 @@ auth_f8_atomic_sink_bytes_spec used cap = leb used cap
 abbrev pub auth_f8_atomic_sink_writes_spec : ℕ → ℕ → Bool
 auth_f8_atomic_sink_writes_spec cnt cap = leb cnt cap
 
-abbrev pub auth_f9_asch_bytes_spec : ℕ → ℕ → Bool
-auth_f9_asch_bytes_spec used cap = leb used cap
+-- Mutable-output-slice RFC 4648 standard Base64 decoder output bound
+abbrev pub base64_std_dec_out_bound_spec : ℕ → ℕ → Bool
+base64_std_dec_out_bound_spec written out_len = leb written out_len
 
-abbrev pub auth_f9_asch_params_spec : ℕ → ℕ → Bool
-auth_f9_asch_params_spec cnt cap = leb cnt cap
+abbrev pub au_b68_in_spec : ℕ → Bool
+au_b68_in_spec len = leb 0 len
 
-abbrev pub auth_f9_abas_bytes_spec : ℕ → ℕ → Bool
-auth_f9_abas_bytes_spec used cap = leb used cap
+abbrev pub au_b68_res_spec : ℕ → ℕ → Bool
+au_b68_res_spec l len = leb 1 l && eqb l len
 
-abbrev pub auth_f9_abas_chals_spec : ℕ → ℕ → Bool
-auth_f9_abas_chals_spec cnt cap = leb cnt cap
+abbrev pub au_dig_cap_spec : ℕ → Bool
+au_dig_cap_spec cap = leb 0 cap
 
-abbrev pub auth_f9_hsig_bytes_spec : ℕ → ℕ → Bool
-auth_f9_hsig_bytes_spec used cap = leb used cap
+abbrev pub au_dig_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+au_dig_res_spec cnt cap p len = leb cnt cap && leb p len
 
-abbrev pub auth_f9_hsig_comps_spec : ℕ → ℕ → Bool
-auth_f9_hsig_comps_spec cnt cap = leb cnt cap
+abbrev pub hs_cov_cap_spec : ℕ → Bool
+hs_cov_cap_spec cap = leb 0 cap
 
-abbrev pub auth_f9_hspv_bytes_spec : ℕ → ℕ → Bool
-auth_f9_hspv_bytes_spec used cap = leb used cap
+abbrev pub hs_cov_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+hs_cov_res_spec cnt cap end len = leb cnt cap && leb end len
 
-abbrev pub auth_f9_hspv_sigs_spec : ℕ → ℕ → Bool
-auth_f9_hspv_sigs_spec cnt cap = leb cnt cap
+abbrev pub hs_ct_in_spec : ℕ → ℕ → Bool
+hs_ct_in_spec a b = leb 0 a && leb 0 b
 
-abbrev pub auth_f9_ohpk_bytes_spec : ℕ → ℕ → Bool
-auth_f9_ohpk_bytes_spec used cap = leb used cap
+abbrev pub hs_ct_res_spec : ℕ → ℕ → Bool
+hs_ct_res_spec a b = eqb a b
 
-abbrev pub auth_f9_ohpk_suites_spec : ℕ → ℕ → Bool
-auth_f9_ohpk_suites_spec cnt cap = leb cnt cap
+abbrev pub hs_alg_in_spec : ℕ → Bool
+hs_alg_in_spec len = leb 0 len
 
-abbrev pub auth_f9_oerr_bytes_spec : ℕ → ℕ → Bool
-auth_f9_oerr_bytes_spec used cap = leb used cap
+abbrev pub hs_alg_res_spec : ℕ → Bool
+hs_alg_res_spec id = leb 1 id && leb id 3
 
-abbrev pub auth_f9_oerr_suites_spec : ℕ → ℕ → Bool
-auth_f9_oerr_suites_spec cnt cap = leb cnt cap
+abbrev pub cc_der_cap_spec : ℕ → Bool
+cc_der_cap_spec cap = leb 0 cap
 
-abbrev pub auth_f9_aerr_bytes_spec : ℕ → ℕ → Bool
-auth_f9_aerr_bytes_spec used cap = leb used cap
+abbrev pub cc_der_res_spec : ℕ → ℕ → Bool
+cc_der_res_spec dl cap = leb dl cap
 
-abbrev pub auth_f9_aerr_params_spec : ℕ → ℕ → Bool
-auth_f9_aerr_params_spec cnt cap = leb cnt cap
+abbrev pub hs_blw_in_spec : ℕ → ℕ → Bool
+hs_blw_in_spec a b = leb 0 a && leb 0 b
 
-abbrev pub auth_f10_b64snk_bytes_spec : ℕ → ℕ → Bool
-auth_f10_b64snk_bytes_spec used cap = leb used cap
+abbrev pub hs_blw_out_spec : ℕ → ℕ → Bool
+hs_blw_out_spec w cap = leb w cap
 
-abbrev pub auth_f10_b64snk_blocks_spec : ℕ → ℕ → Bool
-auth_f10_b64snk_blocks_spec cnt cap = leb cnt cap
+abbrev pub au_zer_in_spec : ℕ → Bool
+au_zer_in_spec len = leb 0 len
+
+abbrev pub au_zer_out_spec : ℕ → ℕ → Bool
+au_zer_out_spec w cap = eqb w cap
+
+abbrev pub auth_f10_authsc_bytes_spec : ℕ → ℕ → Bool
+auth_f10_authsc_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_authsc_params_spec : ℕ → ℕ → Bool
+auth_f10_authsc_params_spec cnt cap = leb cnt cap
 
 abbrev pub auth_f10_b64url_bytes_spec : ℕ → ℕ → Bool
 auth_f10_b64url_bytes_spec used cap = leb used cap
 
 abbrev pub auth_f10_b64url_quads_spec : ℕ → ℕ → Bool
 auth_f10_b64url_quads_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f10_b64snk_bytes_spec : ℕ → ℕ → Bool
+auth_f10_b64snk_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_b64snk_blocks_spec : ℕ → ℕ → Bool
+auth_f10_b64snk_blocks_spec cnt cap = leb cnt cap
 
 abbrev pub auth_f10_b64csp_bytes_spec : ℕ → ℕ → Bool
 auth_f10_b64csp_bytes_spec used cap = leb used cap
@@ -536,6 +446,12 @@ auth_f10_ccert_bytes_spec used cap = leb used cap
 abbrev pub auth_f10_ccert_certs_spec : ℕ → ℕ → Bool
 auth_f10_ccert_certs_spec cnt cap = leb cnt cap
 
+abbrev pub auth_f10_csphst_bytes_spec : ℕ → ℕ → Bool
+auth_f10_csphst_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_csphst_tokens_spec : ℕ → ℕ → Bool
+auth_f10_csphst_tokens_spec cnt cap = leb cnt cap
+
 abbrev pub auth_f10_hsig_bytes_spec : ℕ → ℕ → Bool
 auth_f10_hsig_bytes_spec used cap = leb used cap
 
@@ -548,14 +464,44 @@ auth_f10_scryp_bytes_spec used cap = leb used cap
 abbrev pub auth_f10_scryp_blocks_spec : ℕ → ℕ → Bool
 auth_f10_scryp_blocks_spec cnt cap = leb cnt cap
 
-abbrev pub auth_f10_authsc_bytes_spec : ℕ → ℕ → Bool
-auth_f10_authsc_bytes_spec used cap = leb used cap
+abbrev pub auth_f9_abas_bytes_spec : ℕ → ℕ → Bool
+auth_f9_abas_bytes_spec used cap = leb used cap
 
-abbrev pub auth_f10_authsc_params_spec : ℕ → ℕ → Bool
-auth_f10_authsc_params_spec cnt cap = leb cnt cap
+abbrev pub auth_f9_abas_chals_spec : ℕ → ℕ → Bool
+auth_f9_abas_chals_spec cnt cap = leb cnt cap
 
-abbrev pub auth_f10_csphst_bytes_spec : ℕ → ℕ → Bool
-auth_f10_csphst_bytes_spec used cap = leb used cap
+abbrev pub auth_f9_aerr_bytes_spec : ℕ → ℕ → Bool
+auth_f9_aerr_bytes_spec used cap = leb used cap
 
-abbrev pub auth_f10_csphst_tokens_spec : ℕ → ℕ → Bool
-auth_f10_csphst_tokens_spec cnt cap = leb cnt cap
+abbrev pub auth_f9_aerr_params_spec : ℕ → ℕ → Bool
+auth_f9_aerr_params_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_asch_bytes_spec : ℕ → ℕ → Bool
+auth_f9_asch_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_asch_params_spec : ℕ → ℕ → Bool
+auth_f9_asch_params_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_hsig_bytes_spec : ℕ → ℕ → Bool
+auth_f9_hsig_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_hsig_comps_spec : ℕ → ℕ → Bool
+auth_f9_hsig_comps_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_hspv_bytes_spec : ℕ → ℕ → Bool
+auth_f9_hspv_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_hspv_sigs_spec : ℕ → ℕ → Bool
+auth_f9_hspv_sigs_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_oerr_bytes_spec : ℕ → ℕ → Bool
+auth_f9_oerr_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_oerr_suites_spec : ℕ → ℕ → Bool
+auth_f9_oerr_suites_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_ohpk_bytes_spec : ℕ → ℕ → Bool
+auth_f9_ohpk_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_ohpk_suites_spec : ℕ → ℕ → Bool
+auth_f9_ohpk_suites_spec cnt cap = leb cnt cap

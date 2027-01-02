@@ -4720,6 +4720,80 @@ fn run_wpt_cache_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
 }
 type HeaderValidator = fn(&[u8]) -> bool;
 
+fn check_header_roundtrip<T: Copy + PartialEq, R, E1, E2, const N: usize>(b: &[u8], parse: fn(&[u8]) -> Result<T, E1>, encode: impl FnOnce(T, &mut SliceSink<'_>) -> Result<R, E2>) -> bool {
+    parse(b).is_ok_and(|v| check_roundtrip_ok::<N>(|s| encode(v, s).is_ok(), |out| parse(out).ok() == Some(v)))
+}
+
+fn check_roundtrip_ok<const N: usize>(encode: impl FnOnce(&mut SliceSink<'_>) -> bool, reparse: impl FnOnce(&[u8]) -> bool) -> bool {
+    let mut buf = [0u8; N];
+    let mut sink = SliceSink::new(&mut buf);
+    encode(&mut sink) && reparse(sink.as_slice())
+}
+
+#[derive(Default)]
+struct WptHeaderTally {
+    total: usize,
+    parsed_ok: usize,
+    strict_total: usize,
+    strict_failed: usize,
+}
+
+impl WptHeaderTally {
+    fn record(&mut self, ok: bool, strict_valid: bool, skip_strict: bool, expect_reject: bool) {
+        self.total += 1;
+        if expect_reject {
+            if !ok {
+                self.parsed_ok += 1;
+            } else {
+                self.strict_failed += 1;
+            }
+            self.strict_total += 1;
+        } else {
+            let enforce = strict_valid && !skip_strict;
+            if ok {
+                self.parsed_ok += 1;
+            } else if enforce {
+                self.strict_failed += 1;
+            }
+            if enforce {
+                self.strict_total += 1;
+            }
+        }
+    }
+
+    fn scan_specs(&mut self, text: &str, strict_valid: bool, cfg: &WptHeaderCorpusSpec<'_>, extracted: &mut Vec<String>) {
+        for &(hdr_name, validate_fn) in cfg.specs {
+            extracted.clear();
+            extract_header_lines(text, hdr_name, extracted);
+            if cfg.include_py_pairs {
+                extract_py_header_pairs(text, &hdr_name.to_ascii_lowercase(), extracted);
+            }
+            for val in extracted.iter() {
+                if is_wpt_template_val(val) {
+                    continue;
+                }
+                self.record(validate_fn(val.as_bytes()), strict_valid, (cfg.skip_strict)(val), (cfg.expect_reject)(val));
+            }
+        }
+    }
+
+    fn scan_simple(&mut self, text: &str, strict_valid: bool, specs: &[(&str, HeaderValidator)], include_py_pairs: bool, extracted: &mut Vec<String>) {
+        for &(hdr_name, validate_fn) in specs {
+            extracted.clear();
+            extract_header_lines(text, hdr_name, extracted);
+            if include_py_pairs {
+                extract_py_header_pairs(text, &hdr_name.to_ascii_lowercase(), extracted);
+            }
+            for val in extracted.iter() {
+                if is_wpt_template_val(val) {
+                    continue;
+                }
+                self.record(validate_fn(val.as_bytes()), strict_valid, false, false);
+            }
+        }
+    }
+}
+
 struct WptHeaderCorpusSpec<'a> {
     suite: &'a str,
     tag: &'a str,
@@ -4733,53 +4807,22 @@ struct WptHeaderCorpusSpec<'a> {
 
 fn run_wpt_header_corpus_with(r: &mut ConformanceReport, cfg: WptHeaderCorpusSpec<'_>) -> usize {
     let files = walk_corpus_files(&cfg.dir);
-    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed) = (0usize, 0usize, 0usize, 0usize);
+    let mut tally = WptHeaderTally::default();
     let mut extracted = Vec::new();
     for f in &files {
         let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
         let Ok(text) = std::str::from_utf8(&raw) else { continue };
         let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
-        for &(hdr_name, validate_fn) in cfg.specs {
-            extracted.clear();
-            extract_header_lines(text, hdr_name, &mut extracted);
-            if cfg.include_py_pairs {
-                extract_py_header_pairs(text, &hdr_name.to_ascii_lowercase(), &mut extracted);
-            }
-            for val in &extracted {
-                if is_wpt_template_val(val) {
-                    continue;
-                }
-                total += 1;
-                let ok = validate_fn(val.as_bytes());
-                if (cfg.expect_reject)(val) {
-                    if !ok {
-                        parsed_ok += 1;
-                    } else {
-                        strict_failed += 1;
-                    }
-                    strict_total += 1;
-                } else {
-                    let enforce = strict_valid && !(cfg.skip_strict)(val);
-                    if ok {
-                        parsed_ok += 1;
-                    } else if enforce {
-                        strict_failed += 1;
-                    }
-                    if enforce {
-                        strict_total += 1;
-                    }
-                }
-            }
-        }
+        tally.scan_specs(text, strict_valid, &cfg, &mut extracted);
     }
-    if total > 0 {
-        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
-        r.check(cfg.suite, cfg.check_name, verdicts_ok, &format!("WPT {} verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})", cfg.tag));
+    if tally.total > 0 {
+        let verdicts_ok = tally.parsed_ok > 0 && tally.strict_failed == 0;
+        r.check(cfg.suite, cfg.check_name, verdicts_ok, &format!("WPT {} verdict mismatch (parsed={}/{}, strict_failed={}/{})", cfg.tag, tally.parsed_ok, tally.total, tally.strict_failed, tally.strict_total));
         if !r.quiet_stdout {
-            println!("  [corpora] {}: files={} total={total} parsed={parsed_ok} strict_checked={strict_total} strict_failed={strict_failed}", cfg.tag, files.len());
+            println!("  [corpora] {}: files={} total={} parsed={} strict_checked={} strict_failed={}", cfg.tag, files.len(), tally.total, tally.parsed_ok, tally.strict_total, tally.strict_failed);
         }
     }
-    total
+    tally.total
 }
 fn run_wpt_header_corpus(r: &mut ConformanceReport, suite: &str, tag: &str, check_name: &str, dir: PathBuf, specs: &[(&str, HeaderValidator)], include_py_pairs: bool) -> usize {
     run_wpt_header_corpus_with(r, WptHeaderCorpusSpec { suite, tag, check_name, dir, specs, include_py_pairs, skip_strict: |_| false, expect_reject: |_| false })
@@ -4800,11 +4843,7 @@ fn run_wpt_csp_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
 }
 fn run_wpt_referrer_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_ref(b: &[u8]) -> bool {
-        ReferrerPolicy::parse(b).is_ok_and(|rp| {
-            let mut buf = [0u8; 64];
-            let mut sink = SliceSink::new(&mut buf);
-            rp.encode(&mut sink).is_ok() && ReferrerPolicy::parse(sink.as_slice()) == Ok(rp)
-        })
+        check_header_roundtrip::<_, _, _, _, 64>(b, ReferrerPolicy::parse, |v, s| v.encode(s))
     }
     run_wpt_header_corpus(r, "corpora_wpt_referrer", "wpt-referrer", "wpt_referrer_policy_verdicts", resolve_dir_or_fallback(root.join("referrer-policy"), root.to_path_buf()), &[("Referrer-Policy", check_ref)], false)
 }
@@ -4910,11 +4949,7 @@ fn run_w3c_trace_context_corpus(r: &mut ConformanceReport, root: &Path) -> usize
 }
 fn run_wpt_clear_site_data_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_csd(b: &[u8]) -> bool {
-        ClearSiteData::parse(b).is_ok_and(|csd| {
-            let mut buf = [0u8; 128];
-            let mut sink = SliceSink::new(&mut buf);
-            csd.encode(&mut sink).is_ok() && ClearSiteData::parse(sink.as_slice()) == Ok(csd)
-        })
+        check_header_roundtrip::<_, _, _, _, 128>(b, ClearSiteData::parse, |v, s| v.encode(s))
     }
     run_wpt_header_corpus(
         r,
@@ -4928,11 +4963,7 @@ fn run_wpt_clear_site_data_corpus(r: &mut ConformanceReport, root: &Path) -> usi
 }
 fn run_wpt_coop_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_coop(b: &[u8]) -> bool {
-        CrossOriginOpenerPolicy::parse(b).is_ok_and(|coop| {
-            let mut buf = [0u8; 64];
-            let mut sink = SliceSink::new(&mut buf);
-            coop.encode(&mut sink).is_ok() && CrossOriginOpenerPolicy::parse(sink.as_slice()) == Ok(coop)
-        })
+        check_header_roundtrip::<_, _, _, _, 64>(b, CrossOriginOpenerPolicy::parse, |v, s| v.encode(s))
     }
     fn is_coop_proposal(val: &str) -> bool {
         val.starts_with("same-site") || val.contains("unsafe-allow-outgoing") || val.contains("restrict-properties")
@@ -4953,11 +4984,7 @@ fn run_wpt_coop_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
 }
 fn run_wpt_coep_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_coep(b: &[u8]) -> bool {
-        CrossOriginEmbedderPolicy::parse(b).is_ok_and(|coep| {
-            let mut buf = [0u8; 64];
-            let mut sink = SliceSink::new(&mut buf);
-            coep.encode(&mut sink).is_ok() && CrossOriginEmbedderPolicy::parse(sink.as_slice()) == Ok(coep)
-        })
+        check_header_roundtrip::<_, _, _, _, 64>(b, CrossOriginEmbedderPolicy::parse, |v, s| v.encode(s))
     }
     fn is_unknown_null(val: &str) -> bool {
         val.contains("unknown-should-be-parsed-as-null")
@@ -4978,62 +5005,27 @@ fn run_wpt_coep_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
 }
 fn run_wpt_fetch_metadata_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_site(b: &[u8]) -> bool {
-        SecFetchSite::parse(b).is_ok_and(|v| {
-            let mut buf = [0u8; 32];
-            let mut sink = SliceSink::new(&mut buf);
-            v.encode(&mut sink).is_ok() && SecFetchSite::parse(sink.as_slice()) == Ok(v)
-        })
+        check_header_roundtrip::<_, _, _, _, 32>(b, SecFetchSite::parse, |v, s| v.encode(s))
     }
     fn check_mode(b: &[u8]) -> bool {
-        SecFetchMode::parse(b).is_ok_and(|v| {
-            let mut buf = [0u8; 32];
-            let mut sink = SliceSink::new(&mut buf);
-            v.encode(&mut sink).is_ok() && SecFetchMode::parse(sink.as_slice()) == Ok(v)
-        })
+        check_header_roundtrip::<_, _, _, _, 32>(b, SecFetchMode::parse, |v, s| v.encode(s))
     }
     fn check_dest(b: &[u8]) -> bool {
-        SecFetchDest::parse(b).is_ok_and(|v| {
-            let mut buf = [0u8; 32];
-            let mut sink = SliceSink::new(&mut buf);
-            v.encode(&mut sink).is_ok() && SecFetchDest::parse(sink.as_slice()) == Ok(v)
-        })
+        check_header_roundtrip::<_, _, _, _, 32>(b, SecFetchDest::parse, |v, s| v.encode(s))
     }
     fn check_user(b: &[u8]) -> bool {
-        SecFetchUser::parse(b).is_ok_and(|v| {
-            let mut buf = [0u8; 16];
-            let mut sink = SliceSink::new(&mut buf);
-            v.encode(&mut sink).is_ok() && SecFetchUser::parse(sink.as_slice()) == Ok(v)
-        })
+        check_header_roundtrip::<_, _, _, _, 16>(b, SecFetchUser::parse, |v, s| v.encode(s))
     }
     let dir = resolve_dir_or_fallback(root.join("fetch").join("metadata"), root.to_path_buf());
     let files = walk_corpus_files(&dir);
     let specs: &[(&str, HeaderValidator)] = &[("Sec-Fetch-Site", check_site), ("Sec-Fetch-Mode", check_mode), ("Sec-Fetch-Dest", check_dest), ("Sec-Fetch-User", check_user)];
-    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed, mut js_exp_checked) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut tally, mut js_exp_checked) = (WptHeaderTally::default(), 0usize);
     let mut extracted = Vec::new();
     for f in &files {
         let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
         let Ok(text) = std::str::from_utf8(&raw) else { continue };
         let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
-        for &(hdr_name, validate_fn) in specs {
-            extracted.clear();
-            extract_header_lines(text, hdr_name, &mut extracted);
-            extract_py_header_pairs(text, &hdr_name.to_ascii_lowercase(), &mut extracted);
-            for val in &extracted {
-                if is_wpt_template_val(val) {
-                    continue;
-                }
-                total += 1;
-                let ok = validate_fn(val.as_bytes());
-                if ok {
-                    parsed_ok += 1;
-                } else if strict_valid {
-                    strict_failed += 1;
-                }
-                if strict_valid {
-                    strict_total += 1;
-                }
-            }
-        }
+        tally.scan_simple(text, strict_valid, specs, true, &mut extracted);
         if matches!(ext, "js" | "html" | "htm") && text.contains("validate_expectations") {
             for blk in split_js_object_blocks(text) {
                 for (key, validate_fn) in [("site", check_site as HeaderValidator), ("mode", check_mode), ("dest", check_dest), ("user", check_user)] {
@@ -5042,35 +5034,30 @@ fn run_wpt_fetch_metadata_corpus(r: &mut ConformanceReport, root: &Path) -> usiz
                         && !is_wpt_template_val(&val)
                         && !(key == "dest" && val == "text")
                     {
-                        total += 1;
                         js_exp_checked += 1;
-                        strict_total += 1;
-                        if validate_fn(val.as_bytes()) {
-                            parsed_ok += 1;
-                        } else {
-                            strict_failed += 1;
-                        }
+                        tally.record(validate_fn(val.as_bytes()), true, false, false);
                     }
                 }
             }
         }
     }
-    if total > 0 {
-        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
-        r.check("corpora_wpt_fetch_metadata", "wpt_fetch_metadata_verdicts", verdicts_ok, &format!("WPT wpt-fetch-metadata verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"));
+    if tally.total > 0 {
+        let verdicts_ok = tally.parsed_ok > 0 && tally.strict_failed == 0;
+        r.check(
+            "corpora_wpt_fetch_metadata",
+            "wpt_fetch_metadata_verdicts",
+            verdicts_ok,
+            &format!("WPT wpt-fetch-metadata verdict mismatch (parsed={}/{}, strict_failed={}/{})", tally.parsed_ok, tally.total, tally.strict_failed, tally.strict_total),
+        );
         if !r.quiet_stdout {
-            println!("  [corpora] wpt-fetch-metadata: files={} total={total} parsed={parsed_ok} js_expectations={js_exp_checked} strict_failed={strict_failed}", files.len());
+            println!("  [corpora] wpt-fetch-metadata: files={} total={} parsed={} js_expectations={js_exp_checked} strict_failed={}", files.len(), tally.total, tally.parsed_ok, tally.strict_failed);
         }
     }
-    total
+    tally.total
 }
 fn run_wpt_permissions_policy_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_pp(b: &[u8]) -> bool {
-        PermissionsPolicy::parse(b).is_ok_and(|pp| {
-            let mut buf = [0u8; 512];
-            let mut sink = SliceSink::new(&mut buf);
-            pp.encode(&mut sink).is_ok() && PermissionsPolicy::parse(sink.as_slice()).is_ok()
-        })
+        PermissionsPolicy::parse(b).is_ok_and(|pp| check_roundtrip_ok::<512>(|s| pp.encode(s).is_ok(), |out| PermissionsPolicy::parse(out).is_ok()))
     }
     fn is_bare_self_shorthand(val: &str) -> bool {
         val.ends_with("=self") || val.contains("=self,") || val.contains("=self;")
@@ -5090,9 +5077,16 @@ fn run_wpt_permissions_policy_corpus(r: &mut ConformanceReport, root: &Path) -> 
     )
 }
 fn run_wpt_server_timing_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+    fn check_st(b: &[u8]) -> bool {
+        ServerTiming::parse(b).is_ok_and(|st| check_roundtrip_ok::<256>(|s| st.encode(s).is_ok(), |out| ServerTiming::parse(out).is_ok()))
+    }
+    fn check_tao(b: &[u8]) -> bool {
+        TimingAllowOrigin::parse(b).is_ok()
+    }
     let dir = resolve_dir_or_fallback(root.join("server-timing"), root.to_path_buf());
     let files = walk_corpus_files(&dir);
-    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed, mut parsing_exact) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let specs: &[(&str, HeaderValidator)] = &[("Server-Timing", check_st), ("Timing-Allow-Origin", check_tao)];
+    let (mut tally, mut parsing_exact) = (WptHeaderTally::default(), 0usize);
     let mut extracted = Vec::new();
     for f in &files {
         let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
@@ -5114,7 +5108,7 @@ fn run_wpt_server_timing_corpus(r: &mut ConformanceReport, root: &Path) -> usize
                 if let Some(val) = extracted.first()
                     && !is_wpt_template_val(val)
                 {
-                    total += 1;
+                    tally.total += 1;
                     match ServerTiming::parse(val.as_bytes()) {
                         Ok(st) => {
                             let got: Vec<_> = st.iter().filter_map(Result::ok).collect();
@@ -5128,17 +5122,17 @@ fn run_wpt_server_timing_corpus(r: &mut ConformanceReport, root: &Path) -> usize
                                     name_ok && desc_ok
                                 });
                             if matches_exp {
-                                parsed_ok += 1;
+                                tally.parsed_ok += 1;
                                 parsing_exact += 1;
                             } else {
-                                strict_failed += 1;
+                                tally.strict_failed += 1;
                             }
-                            strict_total += 1;
+                            tally.strict_total += 1;
                         }
                         Err(_) => {
                             // Empty or deliberately malformed WPT parsing fixtures expect [] or lenient browser recovery.
                             if exp_metrics.is_empty() {
-                                parsed_ok += 1;
+                                tally.parsed_ok += 1;
                                 parsing_exact += 1;
                             }
                         }
@@ -5148,42 +5142,21 @@ fn run_wpt_server_timing_corpus(r: &mut ConformanceReport, root: &Path) -> usize
             }
         }
         let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
-        for (hdr_name, is_tao) in [("Server-Timing", false), ("Timing-Allow-Origin", true)] {
-            extracted.clear();
-            extract_header_lines(text, hdr_name, &mut extracted);
-            for val in &extracted {
-                if is_wpt_template_val(val) {
-                    continue;
-                }
-                total += 1;
-                let ok = if is_tao {
-                    TimingAllowOrigin::parse(val.as_bytes()).is_ok()
-                } else {
-                    ServerTiming::parse(val.as_bytes()).is_ok_and(|st| {
-                        let mut buf = [0u8; 256];
-                        let mut sink = SliceSink::new(&mut buf);
-                        st.encode(&mut sink).is_ok() && ServerTiming::parse(sink.as_slice()).is_ok()
-                    })
-                };
-                if ok {
-                    parsed_ok += 1;
-                } else if strict_valid {
-                    strict_failed += 1;
-                }
-                if strict_valid {
-                    strict_total += 1;
-                }
-            }
-        }
+        tally.scan_simple(text, strict_valid, specs, false, &mut extracted);
     }
-    if total > 0 {
-        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
-        r.check("corpora_wpt_server_timing", "wpt_server_timing_verdicts", verdicts_ok, &format!("WPT wpt-server-timing verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"));
+    if tally.total > 0 {
+        let verdicts_ok = tally.parsed_ok > 0 && tally.strict_failed == 0;
+        r.check(
+            "corpora_wpt_server_timing",
+            "wpt_server_timing_verdicts",
+            verdicts_ok,
+            &format!("WPT wpt-server-timing verdict mismatch (parsed={}/{}, strict_failed={}/{})", tally.parsed_ok, tally.total, tally.strict_failed, tally.strict_total),
+        );
         if !r.quiet_stdout {
-            println!("  [corpora] wpt-server-timing: files={} total={total} parsed={parsed_ok} parsing_exact={parsing_exact} strict_failed={strict_failed}", files.len());
+            println!("  [corpora] wpt-server-timing: files={} total={} parsed={} parsing_exact={parsing_exact} strict_failed={}", files.len(), tally.total, tally.parsed_ok, tally.strict_failed);
         }
     }
-    total
+    tally.total
 }
 fn run_rfc9458_ohttp_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
     let Ok(text) = fs::read_to_string(path) else { return 0 };

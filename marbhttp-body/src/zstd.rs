@@ -123,33 +123,17 @@ impl XxHash64 {
     }
     #[inline(always)]
     fn fold_stripes(v: &mut [u64; 4], stripes: &[[u8; 32]]) {
-        let [mut v0, mut v1, mut v2, mut v3] = *v;
+        let mut acc = *v;
         let (quads, rem) = stripes.as_chunks::<4>();
-        for [a, b, c, d] in quads {
-            v0 = xxh64_round(v0, le_u64(a, 0));
-            v1 = xxh64_round(v1, le_u64(a, 8));
-            v2 = xxh64_round(v2, le_u64(a, 16));
-            v3 = xxh64_round(v3, le_u64(a, 24));
-            v0 = xxh64_round(v0, le_u64(b, 0));
-            v1 = xxh64_round(v1, le_u64(b, 8));
-            v2 = xxh64_round(v2, le_u64(b, 16));
-            v3 = xxh64_round(v3, le_u64(b, 24));
-            v0 = xxh64_round(v0, le_u64(c, 0));
-            v1 = xxh64_round(v1, le_u64(c, 8));
-            v2 = xxh64_round(v2, le_u64(c, 16));
-            v3 = xxh64_round(v3, le_u64(c, 24));
-            v0 = xxh64_round(v0, le_u64(d, 0));
-            v1 = xxh64_round(v1, le_u64(d, 8));
-            v2 = xxh64_round(v2, le_u64(d, 16));
-            v3 = xxh64_round(v3, le_u64(d, 24));
+        for quad in quads {
+            for s in quad {
+                Self::stripe_round(&mut acc, s);
+            }
         }
         for s in rem {
-            v0 = xxh64_round(v0, le_u64(s, 0));
-            v1 = xxh64_round(v1, le_u64(s, 8));
-            v2 = xxh64_round(v2, le_u64(s, 16));
-            v3 = xxh64_round(v3, le_u64(s, 24));
+            Self::stripe_round(&mut acc, s);
         }
-        *v = [v0, v1, v2, v3];
+        *v = acc;
     }
     #[inline(always)]
     fn fold_repeated(v: &mut [u64; 4], byte: u8, n_stripes: usize) {
@@ -1586,16 +1570,7 @@ impl ZstdInner {
                         reader.refill(seq_data);
                     }
                     let (of_extra, ml_extra, ll_extra) = if reader.bits_in_buf >= total_bits {
-                        let extras = (u64::from(reader.read_bits_unchecked_avail(of_code)), reader.read_bits_unchecked_avail(ml_nbits), reader.read_bits_unchecked_avail(ll_nbits));
-                        seq_remaining -= 1;
-                        if seq_remaining > 0 {
-                            ll_state = usize::from(ll_entry.baseline) + reader.read_bits_unchecked_avail(ll_entry.num_bits) as usize;
-                            ml_state = usize::from(ml_entry.baseline) + reader.read_bits_unchecked_avail(ml_entry.num_bits) as usize;
-                            of_state = usize::from(of_entry.baseline) + reader.read_bits_unchecked_avail(of_entry.num_bits) as usize;
-                        } else {
-                            bail_if!(reader.bits_remaining() != 0, CE::InvalidData);
-                        }
-                        extras
+                        (u64::from(reader.read_bits_unchecked_avail(of_code)), reader.read_bits_unchecked_avail(ml_nbits), reader.read_bits_unchecked_avail(ll_nbits))
                     } else {
                         let of_e = u64::from(reader.read_bits(seq_data, of_code)?);
                         let ml_ll = ml_nbits + ll_nbits;
@@ -1604,20 +1579,20 @@ impl ZstdInner {
                             bail_if!(reader.bits_in_buf < ml_ll, CE::InvalidData);
                         }
                         let extras = (of_e, reader.read_bits_unchecked_avail(ml_nbits), reader.read_bits_unchecked_avail(ll_nbits));
-                        seq_remaining -= 1;
-                        if seq_remaining > 0 {
-                            if reader.bits_in_buf < state_bits {
-                                reader.refill(seq_data);
-                                bail_if!(reader.bits_in_buf < state_bits, CE::InvalidData);
-                            }
-                            ll_state = usize::from(ll_entry.baseline) + reader.read_bits_unchecked_avail(ll_entry.num_bits) as usize;
-                            ml_state = usize::from(ml_entry.baseline) + reader.read_bits_unchecked_avail(ml_entry.num_bits) as usize;
-                            of_state = usize::from(of_entry.baseline) + reader.read_bits_unchecked_avail(of_entry.num_bits) as usize;
-                        } else {
-                            bail_if!(reader.bits_remaining() != 0, CE::InvalidData);
+                        if seq_remaining > 1 && reader.bits_in_buf < state_bits {
+                            reader.refill(seq_data);
+                            bail_if!(reader.bits_in_buf < state_bits, CE::InvalidData);
                         }
                         extras
                     };
+                    seq_remaining -= 1;
+                    if seq_remaining > 0 {
+                        ll_state = usize::from(ll_entry.baseline) + reader.read_bits_unchecked_avail(ll_entry.num_bits) as usize;
+                        ml_state = usize::from(ml_entry.baseline) + reader.read_bits_unchecked_avail(ml_entry.num_bits) as usize;
+                        of_state = usize::from(of_entry.baseline) + reader.read_bits_unchecked_avail(of_entry.num_bits) as usize;
+                    } else {
+                        bail_if!(reader.bits_remaining() != 0, CE::InvalidData);
+                    }
                     let offset_val = u64::from(of_entry.base) + of_extra;
                     let ml = (ml_entry.base + ml_extra) as usize;
                     let ll = (ll_entry.base + ll_extra) as usize;
@@ -1668,15 +1643,17 @@ impl ZstdInner {
                             }
                         }
                         if direct_intra_only {
+                            #[inline(always)]
+                            fn copy_fixed<const N: usize>(output: &mut [u8], op: usize, off: usize) {
+                                let (prev, cur) = output.split_at_mut(op);
+                                cur[..N].copy_from_slice(&prev[op - off..op - off + N]);
+                            }
                             if ml <= 16 && actual_offset >= 16 && op + 16 <= out_len {
-                                let (prev, cur) = output.split_at_mut(op);
-                                cur[..16].copy_from_slice(&prev[op - actual_offset..op - actual_offset + 16]);
+                                copy_fixed::<16>(output, op, actual_offset);
                             } else if ml <= 8 && actual_offset >= 8 && op + 8 <= out_len {
-                                let (prev, cur) = output.split_at_mut(op);
-                                cur[..8].copy_from_slice(&prev[op - actual_offset..op - actual_offset + 8]);
+                                copy_fixed::<8>(output, op, actual_offset);
                             } else if ml <= 32 && actual_offset >= 32 && op + 32 <= out_len {
-                                let (prev, cur) = output.split_at_mut(op);
-                                cur[..32].copy_from_slice(&prev[op - actual_offset..op - actual_offset + 32]);
+                                copy_fixed::<32>(output, op, actual_offset);
                             } else {
                                 super::copy_match_in_output(output, op, actual_offset, ml);
                             }
@@ -2373,14 +2350,26 @@ impl<const SYMS: usize, const SIZE: usize> FseEncTable<SYMS, SIZE> {
         let (mut syms, mut states) = ([EMPTY_FSE_SYM_ENC; SYMS], [0u16; SIZE]);
         fill_fse_enc_from_dec(acc_log, dec, table_size, &mut syms, &mut states).then_some(Self { acc_log, states, syms })
     }
-    fn build_fse_enc_runtime(acc_log: u8, probs: &[i16]) -> Option<Self> {
+    const fn empty() -> Self {
+        Self { acc_log: 0, states: [0u16; SIZE], syms: [EMPTY_FSE_SYM_ENC; SYMS] }
+    }
+    fn build_fse_enc_runtime_into(&mut self, acc_log: u8, probs: &[i16], dec: &mut [FseEntry]) -> bool {
         let table_size = 1usize << acc_log;
-        if table_size > SIZE {
-            return None;
+        if acc_log == 0 || table_size > SIZE || dec.len() < table_size {
+            return false;
         }
+        if build_fse_into(&mut dec[..table_size], acc_log, probs).is_err() {
+            return false;
+        }
+        self.acc_log = acc_log;
+        self.syms.fill(EMPTY_FSE_SYM_ENC);
+        self.states[..table_size].fill(0);
+        fill_fse_enc_from_dec(acc_log, &dec[..table_size], table_size, &mut self.syms, &mut self.states)
+    }
+    fn build_fse_enc_runtime(acc_log: u8, probs: &[i16]) -> Option<Self> {
+        let mut table = Self::empty();
         let mut dec = [EMPTY_FSE_ENTRY; SIZE];
-        build_fse_into(&mut dec[..table_size], acc_log, probs).ok()?;
-        Self::from_dec(acc_log, &dec[..table_size])
+        table.build_fse_enc_runtime_into(acc_log, probs, &mut dec).then_some(table)
     }
     #[inline(always)]
     fn init_state(&self, sym: u8) -> (usize, u8) {
@@ -2858,7 +2847,7 @@ fn try_build_huff_literals(literals: &[u8], huff_buf: &mut Vec<u8>) -> Option<us
 enum SeqTableMode<'a, const SYMS: usize, const SIZE: usize, const MAX_STATES: usize> {
     Predef(&'static FseEncTable<SYMS, SIZE>),
     Rle,
-    Custom(FseEncTable<SYMS, MAX_STATES>),
+    Custom(&'a FseEncTable<SYMS, MAX_STATES>),
     Repeat(&'a FseEncTable<SYMS, MAX_STATES>),
 }
 impl<const SYMS: usize, const SIZE: usize, const MAX_STATES: usize> SeqTableMode<'_, SYMS, SIZE, MAX_STATES> {
@@ -2876,8 +2865,7 @@ impl<const SYMS: usize, const SIZE: usize, const MAX_STATES: usize> SeqTableMode
         match self {
             Self::Predef(t) => t.init_state(sym),
             Self::Rle => (0, 0),
-            Self::Custom(t) => t.init_state(sym),
-            Self::Repeat(t) => t.init_state(sym),
+            Self::Custom(t) | Self::Repeat(t) => t.init_state(sym),
         }
     }
     #[inline(always)]
@@ -2885,20 +2873,21 @@ impl<const SYMS: usize, const SIZE: usize, const MAX_STATES: usize> SeqTableMode
         match self {
             Self::Predef(t) => t.prev_state_with_size(SIZE, sym, cur_state),
             Self::Rle => (0, 0, 0),
-            Self::Custom(t) => t.prev_state(sym, cur_state),
-            Self::Repeat(t) => t.prev_state(sym, cur_state),
+            Self::Custom(t) | Self::Repeat(t) => t.prev_state(sym, cur_state),
         }
     }
-    fn into_seq_update(self) -> SeqUpdate<SYMS, MAX_STATES> {
+    #[inline(always)]
+    fn seq_action(&self) -> SeqAction {
         match self {
-            Self::Custom(t) => SeqUpdate::Set(t),
-            Self::Repeat(_) => SeqUpdate::Keep,
-            Self::Predef(_) | Self::Rle => SeqUpdate::Clear,
+            Self::Custom(_) => SeqAction::Set,
+            Self::Repeat(_) => SeqAction::Keep,
+            Self::Predef(_) | Self::Rle => SeqAction::Clear,
         }
     }
 }
 fn select_seq_fse_mode<'a, const SYMS: usize, const SIZE: usize, const MAX_STATES: usize>(
-    freqs: &[u32; SYMS], n_seq: usize, predef: &'static FseEncTable<SYMS, SIZE>, try_adaptive: bool, prev: Option<&'a FseEncTable<SYMS, MAX_STATES>>, hdr_out: &mut Vec<u8>,
+    freqs: &[u32; SYMS], n_seq: usize, predef: &'static FseEncTable<SYMS, SIZE>, try_adaptive: bool, prev: Option<&'a FseEncTable<SYMS, MAX_STATES>>, custom_slot: &'a mut Option<FseEncTable<SYMS, MAX_STATES>>,
+    (dec_scratch, hdr_out): (&mut [FseEntry; 512], &mut Vec<u8>),
 ) -> SeqTableMode<'a, SYMS, SIZE, MAX_STATES> {
     let (mut nz, mut single_sym, mut max_sym) = (0usize, 0u8, 0usize);
     for (s, &f) in freqs.iter().enumerate() {
@@ -2933,9 +2922,10 @@ fn select_seq_fse_mode<'a, const SYMS: usize, const SIZE: usize, const MAX_STATE
     if !normalize_fse_counts(&freqs[..=max_sym], n_seq as u32, target_log, &mut probs) {
         return best_free.1;
     }
-    let Some(custom) = FseEncTable::<SYMS, MAX_STATES>::build_fse_enc_runtime(target_log, &probs[..=max_sym]) else {
+    let custom = custom_slot.get_or_insert_with(FseEncTable::empty);
+    if !custom.build_fse_enc_runtime_into(target_log, &probs[..=max_sym], dec_scratch) {
         return best_free.1;
-    };
+    }
     let custom_bits: u64 = freqs[..=max_sym].iter().enumerate().filter(|&(_, &f)| f > 0).map(|(s, &f)| u64::from(f) * u64::from(custom.syms[s].nb_hi)).sum();
     let start = hdr_out.len();
     write_fse_header(hdr_out, target_log, &probs[..=max_sym]);
@@ -2986,17 +2976,23 @@ impl<'a> PrevEntropyRef<'a> {
         self.ll.is_some() || self.of.is_some() || self.ml.is_some()
     }
 }
-enum SeqUpdate<const SYMS: usize, const MAX_STATES: usize> {
+#[derive(Clone, Copy)]
+enum SeqAction {
     Keep,
     Clear,
-    Set(FseEncTable<SYMS, MAX_STATES>),
+    Set,
 }
-impl<const SYMS: usize, const MAX_STATES: usize> SeqUpdate<SYMS, MAX_STATES> {
-    fn apply(self, entropy: &mut Option<Box<ZstdEncEntropyState>>, dict_mask: &mut u8, bit: u8, slot: impl FnOnce(&mut ZstdEncEntropyState) -> &mut Option<FseEncTable<SYMS, MAX_STATES>>) {
+impl SeqAction {
+    fn apply<const SYMS: usize, const MAX_STATES: usize>(
+        self, entropy: &mut Option<Box<ZstdEncEntropyState>>, staging: &mut Option<Box<ZstdEncEntropyState>>, dict_mask: &mut u8, bit: u8,
+        slot: impl Fn(&mut ZstdEncEntropyState) -> &mut Option<FseEncTable<SYMS, MAX_STATES>>,
+    ) {
         match self {
-            Self::Set(t) => {
+            Self::Set => {
                 *dict_mask &= !bit;
-                *slot(entropy.get_or_insert_with(Default::default)) = Some(t);
+                if let Some(st) = staging.as_deref_mut() {
+                    core::mem::swap(slot(entropy.get_or_insert_with(Default::default)), slot(st));
+                }
             }
             Self::Clear => {
                 *dict_mask &= !bit;
@@ -3011,26 +3007,30 @@ impl<const SYMS: usize, const MAX_STATES: usize> SeqUpdate<SYMS, MAX_STATES> {
 struct ZstdEntropySlot<'a> {
     dict_tables: Option<&'a ZstdEncEntropyState>,
     entropy: &'a mut Option<Box<ZstdEncEntropyState>>,
+    staging: &'a mut Option<Box<ZstdEncEntropyState>>,
     dict_mask: &'a mut u8,
 }
+#[derive(Clone, Copy)]
 struct ZstdEntropyUpdate {
-    huff: Option<EncHuffTable>,
-    ll: SeqUpdate<36, 512>,
-    of: SeqUpdate<29, 256>,
-    ml: SeqUpdate<53, 512>,
+    huff: bool,
+    ll: SeqAction,
+    of: SeqAction,
+    ml: SeqAction,
 }
 impl ZstdEntropyUpdate {
-    fn none() -> Self {
-        Self { huff: None, ll: SeqUpdate::Keep, of: SeqUpdate::Keep, ml: SeqUpdate::Keep }
+    const fn none() -> Self {
+        Self { huff: false, ll: SeqAction::Keep, of: SeqAction::Keep, ml: SeqAction::Keep }
     }
-    fn apply_to(self, entropy: &mut Option<Box<ZstdEncEntropyState>>, dict_mask: &mut u8) {
-        if let Some(h) = self.huff {
+    fn apply_to(self, entropy: &mut Option<Box<ZstdEncEntropyState>>, staging: &mut Option<Box<ZstdEncEntropyState>>, dict_mask: &mut u8) {
+        if self.huff {
             *dict_mask &= !DICT_ENTROPY_HUFF;
-            entropy.get_or_insert_with(Default::default).huff = Some(h);
+            if let Some(st) = staging.as_deref_mut() {
+                core::mem::swap(&mut entropy.get_or_insert_with(Default::default).huff, &mut st.huff);
+            }
         }
-        self.ll.apply(entropy, dict_mask, DICT_ENTROPY_LL, |e| &mut e.ll);
-        self.of.apply(entropy, dict_mask, DICT_ENTROPY_OF, |e| &mut e.of);
-        self.ml.apply(entropy, dict_mask, DICT_ENTROPY_ML, |e| &mut e.ml);
+        self.ll.apply(entropy, staging, dict_mask, DICT_ENTROPY_LL, |e| &mut e.ll);
+        self.of.apply(entropy, staging, dict_mask, DICT_ENTROPY_OF, |e| &mut e.of);
+        self.ml.apply(entropy, staging, dict_mask, DICT_ENTROPY_ML, |e| &mut e.ml);
     }
 }
 #[derive(Clone, Debug, Default)]
@@ -3067,6 +3067,7 @@ struct ZstdEncInner {
     dict: Option<ZstdEncoderDictionary>,
     oneshot_htab: super::OneshotHtab,
     entropy: Option<Box<ZstdEncEntropyState>>,
+    entropy_staging: Option<Box<ZstdEncEntropyState>>,
     dict_entropy_mask: u8,
 }
 const _: () = assert!(core::mem::size_of::<ZstdEncInner>() <= 2800);
@@ -3090,6 +3091,7 @@ impl ZstdEncInner {
             dict: None,
             oneshot_htab: super::OneshotHtab::new(),
             entropy: None,
+            entropy_staging: None,
             dict_entropy_mask: 0,
         }
     }
@@ -3227,7 +3229,7 @@ impl ZstdEncInner {
             self.literals.extend_from_slice(&win[anchor..end]);
         }
         let dict_tables = self.dict.as_ref().and_then(|d| d.inner.enc_tables.as_deref());
-        let slot = ZstdEntropySlot { dict_tables, entropy: &mut self.entropy, dict_mask: &mut self.dict_entropy_mask };
+        let slot = ZstdEntropySlot { dict_tables, entropy: &mut self.entropy, staging: &mut self.entropy_staging, dict_mask: &mut self.dict_entropy_mask };
         if !Self::try_emit_compressed_into_vec(&mut self.out_buf, &self.literals, &self.seqs, raw_len, u32::from(last), level, (&mut self.huff_tmp, &mut self.enc_seqs, slot)) {
             self.rep_offsets = saved_rep;
             return false;
@@ -3237,7 +3239,8 @@ impl ZstdEncInner {
     }
     #[inline(always)]
     fn emit_compressed_block_dispatch(
-        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, prev_entropy: PrevEntropyRef<'_>, out: &mut Vec<u8>,
+        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, (huff_tmp, enc_seqs): (&mut Vec<u8>, &mut Vec<EncSeq>), prev_entropy: PrevEntropyRef<'_>, staging: &mut Option<Box<ZstdEncEntropyState>>,
+        out: &mut Vec<u8>,
     ) -> ZstdEntropyUpdate {
         let has_repeat_seq = prev_entropy.has_seq_tables();
         if !level.zstd_use_adaptive_fse() && !has_repeat_seq && literals.len() < level.zstd_huff_min_literals() {
@@ -3245,11 +3248,11 @@ impl ZstdEncInner {
             Self::emit_sequences_predefined(seqs, out);
             let mut upd = ZstdEntropyUpdate::none();
             if !seqs.is_empty() {
-                (upd.ll, upd.of, upd.ml) = (SeqUpdate::Clear, SeqUpdate::Clear, SeqUpdate::Clear);
+                (upd.ll, upd.of, upd.ml) = (SeqAction::Clear, SeqAction::Clear, SeqAction::Clear);
             }
             upd
         } else {
-            Self::emit_compressed_block(literals, seqs, level, huff_tmp, enc_seqs, prev_entropy, out)
+            Self::emit_compressed_block(literals, seqs, level, (huff_tmp, enc_seqs), prev_entropy, staging, out)
         }
     }
     #[cold]
@@ -3264,13 +3267,13 @@ impl ZstdEncInner {
         }
         dst.extend_from_slice(&[0u8; 3]);
         let prev = PrevEntropyRef::from_parts(slot.dict_tables, slot.entropy.as_deref(), *slot.dict_mask);
-        let upd = Self::emit_compressed_block_dispatch(literals, seqs, level, huff_tmp, enc_seqs, prev, dst);
+        let upd = Self::emit_compressed_block_dispatch(literals, seqs, level, (huff_tmp, enc_seqs), prev, slot.staging, dst);
         let comp_len = dst.len() - (hdr_pos + 3);
         if comp_len >= raw_len {
             dst.truncate(hdr_pos);
             return false;
         }
-        upd.apply_to(slot.entropy, slot.dict_mask);
+        upd.apply_to(slot.entropy, slot.staging, slot.dict_mask);
         dst[hdr_pos..hdr_pos + 3].copy_from_slice(&encode_block_header(last_bit != 0, 2, comp_len));
         true
     }
@@ -3359,7 +3362,8 @@ impl ZstdEncInner {
     }
     #[inline(never)]
     fn emit_compressed_block(
-        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, prev_entropy: PrevEntropyRef<'_>, out: &mut Vec<u8>,
+        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, (huff_tmp, enc_seqs): (&mut Vec<u8>, &mut Vec<EncSeq>), prev_entropy: PrevEntropyRef<'_>, staging: &mut Option<Box<ZstdEncEntropyState>>,
+        out: &mut Vec<u8>,
     ) -> ZstdEntropyUpdate {
         let mut upd = ZstdEntropyUpdate::none();
         // 1. Literals section (RLE if all identical and >= 4 bytes, Treeless/Huffman if profitable, else Raw)
@@ -3368,7 +3372,10 @@ impl ZstdEncInner {
             && let Some((hdr_start, new_huff)) = try_build_huff_literals_with_prev(literals, prev_entropy.huff, huff_tmp)
         {
             out.extend_from_slice(&huff_tmp[hdr_start..]);
-            upd.huff = new_huff;
+            if let Some(h) = new_huff {
+                staging.get_or_insert_with(Default::default).huff = Some(h);
+                upd.huff = true;
+            }
         } else {
             Self::emit_raw_or_rle_literals(literals, out);
         }
@@ -3385,12 +3392,15 @@ impl ZstdEncInner {
             return upd;
         }
         Self::push_seq_count(out, n_seq);
-        Self::emit_sequences_adaptive(seqs, try_adaptive, huff_tmp, enc_seqs, prev_entropy, &mut upd, out);
+        Self::emit_sequences_adaptive(seqs, try_adaptive, (huff_tmp, enc_seqs), prev_entropy, staging, &mut upd, out);
         upd
     }
     #[cold]
     #[inline(never)]
-    fn emit_sequences_adaptive(seqs: &[ZstdSeq], try_adaptive: bool, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, prev_entropy: PrevEntropyRef<'_>, upd: &mut ZstdEntropyUpdate, out: &mut Vec<u8>) {
+    fn emit_sequences_adaptive(
+        seqs: &[ZstdSeq], try_adaptive: bool, (huff_tmp, enc_seqs): (&mut Vec<u8>, &mut Vec<EncSeq>), prev_entropy: PrevEntropyRef<'_>, staging: &mut Option<Box<ZstdEncEntropyState>>, upd: &mut ZstdEntropyUpdate,
+        out: &mut Vec<u8>,
+    ) {
         let n_seq = seqs.len();
         // High/Best or repeat-table path: encode sequences once while collecting frequencies, then select Predefined, RLE, Repeat, or adaptive FSE tables.
         let mut ll_freqs = [0u32; 36];
@@ -3410,9 +3420,11 @@ impl ZstdEncInner {
             enc_seqs.push(EncSeq { ll_c, ml_c, of_c, ll_nb, ml_nb, of_nb, ll_ex: ll_ex as u16, ml_ex: ml_ex as u16, of_ex });
         }
         huff_tmp.clear();
-        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC, try_adaptive, prev_entropy.ll, huff_tmp);
-        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC, try_adaptive, prev_entropy.of, huff_tmp);
-        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC, try_adaptive, prev_entropy.ml, huff_tmp);
+        let st = staging.get_or_insert_with(Default::default);
+        let mut dec_scratch = [EMPTY_FSE_ENTRY; 512];
+        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC, try_adaptive, prev_entropy.ll, &mut st.ll, (&mut dec_scratch, huff_tmp));
+        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC, try_adaptive, prev_entropy.of, &mut st.of, (&mut dec_scratch, huff_tmp));
+        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC, try_adaptive, prev_entropy.ml, &mut st.ml, (&mut dec_scratch, huff_tmp));
         let modes_byte = (ll_mode.mode_bits() << 6) | (of_mode.mode_bits() << 4) | (ml_mode.mode_bits() << 2);
         out.push(modes_byte);
         out.extend_from_slice(huff_tmp);
@@ -3423,9 +3435,9 @@ impl ZstdEncInner {
             |ll_c, ml_c, of_c| (ll_mode.init_state(ll_c), ml_mode.init_state(ml_c), of_mode.init_state(of_c)),
             |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| (ll_mode.prev_state(ll_c, ll_st), ml_mode.prev_state(ml_c, ml_st), of_mode.prev_state(of_c, of_st)),
         );
-        upd.ll = ll_mode.into_seq_update();
-        upd.of = of_mode.into_seq_update();
-        upd.ml = ml_mode.into_seq_update();
+        upd.ll = ll_mode.seq_action();
+        upd.of = of_mode.seq_action();
+        upd.ml = ml_mode.seq_action();
     }
     fn flush_block(&mut self, level: super::CompressionLevel, window_log: u8, last: bool) {
         let raw_len = self.window.len() - self.block_start;

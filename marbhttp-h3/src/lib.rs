@@ -647,8 +647,8 @@ pub mod frame {
     const fn map_origin_err(e: marbhttp_header_secure::origin::OriginEncodeError) -> H3Error {
         match e {
             marbhttp_header_secure::origin::OriginEncodeError::SinkOverflow => H3Error::BufferTooSmall,
-            marbhttp_header_secure::origin::OriginEncodeError::OriginTooLong => H3Error::FrameError,
             marbhttp_header_secure::origin::OriginEncodeError::PayloadOverflow => H3Error::FrameTooLarge,
+            _ => H3Error::FrameError,
         }
     }
     #[inline(never)]

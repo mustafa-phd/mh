@@ -267,3 +267,322 @@ fn uri_and_range_16_to_32_byte_single_vector_boundaries() {
     assert_eq!(n, 3);
     assert_eq!(out[..3], [marbhttp_header::range::ByteRangeSpec::FromTo(0, 499), marbhttp_header::range::ByteRangeSpec::FromTo(500, 999), marbhttp_header::range::ByteRangeSpec::FromTo(1000, 1499),]);
 }
+
+#[cfg(feature = "simd-tier-override")]
+fn for_each_simd_tier(mut f: impl FnMut(u8)) {
+    struct TierRestore(u8);
+    impl Drop for TierRestore {
+        fn drop(&mut self) {
+            marbhttp_header::__set_simd_tier_cap(self.0);
+        }
+    }
+    let prev = marbhttp_header::__set_simd_tier_cap(0xFF);
+    let _guard = TierRestore(prev);
+    for mask in [0x00u8, 0x01, 0x03, 0x07, 0xFF] {
+        marbhttp_header::__set_simd_tier_cap(mask);
+        f(mask);
+    }
+}
+
+#[cfg(not(feature = "simd-tier-override"))]
+fn for_each_simd_tier(mut f: impl FnMut(u8)) {
+    f(0xFF);
+}
+
+#[test]
+fn all_eight_batch_uninit_parsers_initialize_full_struct_and_tail_all_tiers() {
+    use marbhttp_header::span::{
+        parse_requests_batch, parse_requests_batch_uninit, parse_requests_batch_uninit_with_offsets, parse_requests_batch_with_offsets, parse_requests_secure_batch, parse_requests_secure_batch_uninit,
+        parse_requests_secure_batch_uninit_with_offsets, parse_requests_secure_batch_with_offsets, parse_responses_batch, parse_responses_batch_uninit_with_offsets, parse_responses_batch_with_offsets,
+        parse_responses_secure_batch, parse_responses_secure_batch_uninit_with_offsets, parse_responses_secure_batch_with_offsets, Header as SpanHeader, RequestN, SecureOutcome,
+    };
+
+    let reqs: [&[u8]; 5] = [
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: b.example\r\n\r\n",
+        b"GET /two HTTP/1.1\r\nHost: c.example\r\nAccept: */*\r\n\r\n",
+        b"GET /three HTTP/1.1\r\nHost: d.example.com\r\nAccept: text/html\r\nUser-Agent: test-agent-123456\r\n\r\n",
+        b"POST /long/path/v1/items HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\nAccept: application/json\r\nX-Trace-Id: 0123456789abcdef0123456789abcdef\r\nConnection: keep-alive\r\n\r\n",
+    ];
+    let mut req_buf = Vec::new();
+    let mut req_offs_exp = Vec::new();
+    for r in reqs {
+        req_offs_exp.push(req_buf.len());
+        req_buf.extend_from_slice(r);
+    }
+    let req_full = req_buf.len();
+    req_buf.extend_from_slice(b"GET /partial HTTP/1.1\r\nHost: e");
+
+    let resps: [&[u8]; 4] = [
+        b"HTTP/1.1 204 No Content\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nCache-Control: no-store\r\nX-Request-Id: 0123456789abcdef0123456789abcdef\r\n\r\n",
+    ];
+    let mut resp_buf = Vec::new();
+    let mut resp_offs_exp = Vec::new();
+    for r in resps {
+        resp_offs_exp.push(resp_buf.len());
+        resp_buf.extend_from_slice(r);
+    }
+    let resp_full = resp_buf.len();
+    resp_buf.extend_from_slice(b"HTTP/1.1 200 OK\r\nX-Par");
+
+    let cfg = SecureConfig::default();
+
+    for_each_simd_tier(|mask| {
+        // 1 & 2: parse_requests_batch_uninit & _with_offsets
+        let mut init_r: [RequestN<16>; 8] = core::array::from_fn(|_| RequestN::default());
+        let mut init_ro = [0usize; 8];
+        let (rc, rn) = parse_requests_batch(&req_buf, &mut init_r).unwrap();
+        let (rc2, rn2) = parse_requests_batch_with_offsets(&req_buf, &mut init_r, &mut init_ro).unwrap();
+        assert_eq!((rc, rn), (reqs.len(), req_full), "tier={mask:#x}");
+        assert_eq!((rc2, rn2), (reqs.len(), req_full), "tier={mask:#x}");
+
+        let mut u_r = [const { MaybeUninit::<RequestN<16>>::uninit() }; 8];
+        let (got_r, got_rn) = parse_requests_batch_uninit(&req_buf, &mut u_r).unwrap();
+        assert_eq!((got_r.len(), got_rn), (reqs.len(), req_full), "tier={mask:#x}");
+        for (i, item) in got_r.iter().enumerate() {
+            let cloned = item.clone();
+            let _dbg = format!("{cloned:?}");
+            assert_eq!(cloned, init_r[i], "req uninit mismatch at {i} tier={mask:#x}");
+            assert!(cloned.headers[cloned.count..].iter().all(|h| *h == SpanHeader::default()), "uninit tail at {i} tier={mask:#x}");
+        }
+
+        let mut u_r2 = [const { MaybeUninit::<RequestN<16>>::uninit() }; 8];
+        let mut u_ro = [0usize; 8];
+        let (got_r2, got_rn2) = parse_requests_batch_uninit_with_offsets(&req_buf, &mut u_r2, &mut u_ro).unwrap();
+        assert_eq!((got_r2.len(), got_rn2), (reqs.len(), req_full), "tier={mask:#x}");
+        assert_eq!(&u_ro[..got_r2.len()], &req_offs_exp[..], "tier={mask:#x}");
+        assert_eq!(got_r2, &init_r[..reqs.len()], "tier={mask:#x}");
+
+        // 3 & 4: parse_responses_batch_uninit & _with_offsets
+        let mut init_p: [ResponseN<16>; 8] = core::array::from_fn(|_| ResponseN::default());
+        let mut init_po = [0usize; 8];
+        let (pc, pn) = parse_responses_batch(&resp_buf, &mut init_p).unwrap();
+        let (pc2, pn2) = parse_responses_batch_with_offsets(&resp_buf, &mut init_p, &mut init_po).unwrap();
+        assert_eq!((pc, pn), (resps.len(), resp_full), "tier={mask:#x}");
+        assert_eq!((pc2, pn2), (resps.len(), resp_full), "tier={mask:#x}");
+
+        let mut u_p = [const { MaybeUninit::<ResponseN<16>>::uninit() }; 8];
+        let (got_p, got_pn) = parse_responses_batch_uninit(&resp_buf, &mut u_p).unwrap();
+        assert_eq!((got_p.len(), got_pn), (resps.len(), resp_full), "tier={mask:#x}");
+        for (i, item) in got_p.iter().enumerate() {
+            let cloned = item.clone();
+            let _dbg = format!("{cloned:?}");
+            assert_eq!(cloned, init_p[i], "resp uninit mismatch at {i} tier={mask:#x}");
+            assert!(cloned.headers[cloned.count..].iter().all(|h| *h == SpanHeader::default()), "uninit tail at {i} tier={mask:#x}");
+        }
+
+        let mut u_p2 = [const { MaybeUninit::<ResponseN<16>>::uninit() }; 8];
+        let mut u_po = [0usize; 8];
+        let (got_p2, got_pn2) = parse_responses_batch_uninit_with_offsets(&resp_buf, &mut u_p2, &mut u_po).unwrap();
+        assert_eq!((got_p2.len(), got_pn2), (resps.len(), resp_full), "tier={mask:#x}");
+        assert_eq!(&u_po[..got_p2.len()], &resp_offs_exp[..], "tier={mask:#x}");
+        assert_eq!(got_p2, &init_p[..resps.len()], "tier={mask:#x}");
+
+        // 5 & 6: parse_requests_secure_batch_uninit & _with_offsets
+        let mut init_sr: [RequestN<16>; 8] = core::array::from_fn(|_| RequestN::default());
+        let mut init_sro: [Option<SecureOutcome>; 8] = [const { None }; 8];
+        let mut init_sroff = [0usize; 8];
+        let (src, srn) = parse_requests_secure_batch(&req_buf, &mut init_sr, &mut init_sro, &cfg).unwrap();
+        let (src2, srn2) = parse_requests_secure_batch_with_offsets(&req_buf, &mut init_sr, &mut init_sro, &mut init_sroff, &cfg).unwrap();
+        assert_eq!((src, srn), (reqs.len(), req_full), "tier={mask:#x}");
+        assert_eq!((src2, srn2), (reqs.len(), req_full), "tier={mask:#x}");
+
+        let mut u_sr = [const { MaybeUninit::<RequestN<16>>::uninit() }; 8];
+        let mut u_sro: [Option<SecureOutcome>; 8] = [const { None }; 8];
+        let (got_sr, got_srn) = parse_requests_secure_batch_uninit(&req_buf, &mut u_sr, &mut u_sro, &cfg).unwrap();
+        assert_eq!((got_sr.len(), got_srn), (reqs.len(), req_full), "tier={mask:#x}");
+        for (i, item) in got_sr.iter().enumerate() {
+            let cloned = item.clone();
+            let _dbg = format!("{cloned:?}");
+            assert_eq!(cloned, init_sr[i], "sec req uninit mismatch at {i} tier={mask:#x}");
+            assert!(cloned.headers[cloned.count..].iter().all(|h| *h == SpanHeader::default()), "uninit tail at {i} tier={mask:#x}");
+            assert!(u_sro[i].is_some());
+        }
+
+        let mut u_sr2 = [const { MaybeUninit::<RequestN<16>>::uninit() }; 8];
+        let mut u_sro2: [Option<SecureOutcome>; 8] = [const { None }; 8];
+        let mut u_sroff = [0usize; 8];
+        let (got_sr2, got_srn2) = parse_requests_secure_batch_uninit_with_offsets(&req_buf, &mut u_sr2, &mut u_sro2, &mut u_sroff, &cfg).unwrap();
+        assert_eq!((got_sr2.len(), got_srn2), (reqs.len(), req_full), "tier={mask:#x}");
+        assert_eq!(&u_sroff[..got_sr2.len()], &req_offs_exp[..], "tier={mask:#x}");
+        assert_eq!(got_sr2, &init_sr[..reqs.len()], "tier={mask:#x}");
+
+        // 7 & 8: parse_responses_secure_batch_uninit & _with_offsets
+        let mut init_sp: [ResponseN<16>; 8] = core::array::from_fn(|_| ResponseN::default());
+        let mut init_spo: [Option<SecureResponseOutcome>; 8] = [const { None }; 8];
+        let mut init_spoff = [0usize; 8];
+        let (spc, spn) = parse_responses_secure_batch(&resp_buf, &mut init_sp, &mut init_spo, &cfg).unwrap();
+        let (spc2, spn2) = parse_responses_secure_batch_with_offsets(&resp_buf, &mut init_sp, &mut init_spo, &mut init_spoff, &cfg).unwrap();
+        assert_eq!((spc, spn), (resps.len(), resp_full), "tier={mask:#x}");
+        assert_eq!((spc2, spn2), (resps.len(), resp_full), "tier={mask:#x}");
+
+        let mut u_sp = [const { MaybeUninit::<ResponseN<16>>::uninit() }; 8];
+        let mut u_spo: [Option<SecureResponseOutcome>; 8] = [const { None }; 8];
+        let (got_sp, got_spn) = parse_responses_secure_batch_uninit(&resp_buf, &mut u_sp, &mut u_spo, &cfg).unwrap();
+        assert_eq!((got_sp.len(), got_spn), (resps.len(), resp_full), "tier={mask:#x}");
+        for (i, item) in got_sp.iter().enumerate() {
+            let cloned = item.clone();
+            let _dbg = format!("{cloned:?}");
+            assert_eq!(cloned, init_sp[i], "sec resp uninit mismatch at {i} tier={mask:#x}");
+            assert!(cloned.headers[cloned.count..].iter().all(|h| *h == SpanHeader::default()), "uninit tail at {i} tier={mask:#x}");
+            assert!(u_spo[i].is_some());
+        }
+
+        let mut u_sp2 = [const { MaybeUninit::<ResponseN<16>>::uninit() }; 8];
+        let mut u_spo2: [Option<SecureResponseOutcome>; 8] = [const { None }; 8];
+        let mut u_spoff = [0usize; 8];
+        let (got_sp2, got_spn2) = parse_responses_secure_batch_uninit_with_offsets(&resp_buf, &mut u_sp2, &mut u_spo2, &mut u_spoff, &cfg).unwrap();
+        assert_eq!((got_sp2.len(), got_spn2), (resps.len(), resp_full), "tier={mask:#x}");
+        assert_eq!(&u_spoff[..got_sp2.len()], &resp_offs_exp[..], "tier={mask:#x}");
+        assert_eq!(got_sp2, &init_sp[..resps.len()], "tier={mask:#x}");
+    });
+}
+
+#[test]
+fn compat_and_span_16_to_31_byte_buffers_never_assert_across_tiers() {
+    use marbhttp_header::span::{parse_request, parse_request_secure_default, parse_response, parse_response_secure_default, RequestN};
+    use marbhttp_header::{Request as CompatRequest, Response as CompatResponse, Status};
+
+    for_each_simd_tier(|mask| {
+        for len in 16..=31 {
+            // Valid header block of exact length `len`: "X-A: " (5) + 'v'*(len-9) + "\r\n\r\n" (4)
+            let mut hbuf = b"X-A: ".to_vec();
+            hbuf.resize(len - 4, b'v');
+            hbuf.extend_from_slice(b"\r\n\r\n");
+            assert_eq!(hbuf.len(), len);
+            let mut hdrs = [EMPTY_HEADER; 8];
+            let res = parse_headers(&hbuf, &mut hdrs).unwrap_or_else(|e| panic!("hdr len={len} tier={mask:#x}: {e:?}"));
+            assert!(matches!(res, Status::Complete((n, hs)) if n == len && hs.len() == 1 && hs[0].name == "X-A"));
+
+            // Malformed 16..=31B header block (CTL bailout path)
+            let mut bad_h = hbuf.clone();
+            bad_h[len - 5] = b'\x00';
+            let mut hdrs_bad = [EMPTY_HEADER; 8];
+            assert!(parse_headers(&bad_h, &mut hdrs_bad).is_err(), "bad hdr len={len} tier={mask:#x}");
+
+            // Valid request of exact length `len` (for len >= 27: "GET / HTTP/1.1\r\nHost: a" + pad + "\r\n\r\n")
+            if len >= 27 {
+                let mut rbuf = b"GET / HTTP/1.1\r\nHost: ".to_vec();
+                rbuf.resize(len - 4, b'a');
+                rbuf.extend_from_slice(b"\r\n\r\n");
+                assert_eq!(rbuf.len(), len);
+                let mut ch = [EMPTY_HEADER; 8];
+                let mut creq = CompatRequest::new(&mut ch);
+                assert_eq!(creq.parse(&rbuf), Ok(Status::Complete(len)), "req len={len} tier={mask:#x}");
+                let mut sreq = RequestN::<8>::default();
+                assert_eq!(parse_request(&rbuf, &mut sreq), Ok(len), "span req len={len} tier={mask:#x}");
+                assert!(parse_request_secure_default(&rbuf, &mut sreq).is_ok(), "sec req len={len} tier={mask:#x}");
+            }
+
+            // Valid response of exact length `len` (for len >= 19: "HTTP/1.1 200 OK\r\n\r\n" or with header)
+            if len >= 19 {
+                let mut pbuf = if len == 19 {
+                    b"HTTP/1.1 200 OK\r\n\r\n".to_vec()
+                } else {
+                    let mut v = b"HTTP/1.1 200 ".to_vec();
+                    v.resize(len - 4, b'O');
+                    v.extend_from_slice(b"\r\n\r\n");
+                    v
+                };
+                assert_eq!(pbuf.len(), len);
+                let mut ch = [EMPTY_HEADER; 8];
+                let mut cresp = CompatResponse::new(&mut ch);
+                assert_eq!(cresp.parse(&pbuf), Ok(Status::Complete(len)), "resp len={len} tier={mask:#x}");
+                let mut sresp = ResponseN::<8>::default();
+                assert_eq!(parse_response(&pbuf, &mut sresp), Ok(len), "span resp len={len} tier={mask:#x}");
+                assert!(parse_response_secure_default(&pbuf, &mut sresp).is_ok(), "sec resp len={len} tier={mask:#x}");
+                pbuf[13] = b'\x00';
+                let mut ch_bad = [EMPTY_HEADER; 8];
+                let mut cresp_bad = CompatResponse::new(&mut ch_bad);
+                assert!(cresp_bad.parse(&pbuf).is_err(), "bad resp len={len} tier={mask:#x}");
+            }
+        }
+    });
+}
+
+#[cfg(feature = "simd-tier-override")]
+#[test]
+fn parse_compat_in_place_unwind_restores_empty_headers() {
+    use marbhttp_header::Header as CompatHeader;
+    let buf = b"Host: example.com\r\n\r\n";
+    let mut hdrs = [CompatHeader { name: "Sentinel", value: b"value" }; 8];
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        marbhttp_header::__test_parse_compat_in_place_unwind(buf, &mut hdrs, |sp| {
+            for slot in sp.iter_mut() {
+                slot.write(marbhttp_header::span::Header { name: marbhttp_header::span::Span { off: 0xDEAD_BEEF, len: 0xCAFE_BABE }, value: marbhttp_header::span::Span { off: 0x1234_5678, len: 0x9ABC_DEF0 } });
+            }
+            panic!("simulated panic inside parse_compat_in_place");
+        });
+    }));
+    assert!(caught.is_err(), "panic must propagate through parse_compat_in_place");
+    let restored = (hdrs.len() * core::mem::size_of::<marbhttp_header::span::Header>()).div_ceil(core::mem::size_of::<CompatHeader<'static>>()).min(hdrs.len());
+    for (i, h) in hdrs[..restored].iter().enumerate() {
+        assert_eq!(*h, EMPTY_HEADER, "slot {i} must be restored to EMPTY_HEADER on unwind");
+    }
+    for (i, h) in hdrs[restored..].iter().enumerate() {
+        assert_eq!(h.name, "Sentinel", "untouched slot {} must remain valid", restored + i);
+    }
+}
+
+#[test]
+fn uri_pq_16_to_31_byte_late_query_and_fragment_delimiters_all_tiers() {
+    for_each_simd_tier(|mask| {
+        for len in 16usize..=31 {
+            // Test `?` at every valid position (especially late positions 16..len) with non-zero base_off
+            let prefix = b"GET ";
+            for qpos in 1..len {
+                let mut buf = prefix.to_vec();
+                buf.push(b'/');
+                for pos in 1..len {
+                    buf.push(if pos == qpos { b'?' } else { b'a' + (pos % 26) as u8 });
+                }
+                buf.extend_from_slice(b" HTTP/1.1\r\n");
+                let sp = marbhttp_header::span::Span { off: prefix.len() as u32, len: len as u32 };
+                let t = parse_target(&buf, sp).unwrap_or_else(|e| panic!("origin target len={len} qpos={qpos} tier={mask:#x} failed: {e:?}"));
+                let pq = t.path_and_query.expect("origin target must have path_and_query");
+                assert_eq!(pq.path.off as usize, prefix.len(), "path off len={len} qpos={qpos} tier={mask:#x}");
+                assert_eq!(pq.path.len as usize, qpos, "path len len={len} qpos={qpos} tier={mask:#x}");
+                let q = pq.query.expect("expected query span");
+                assert_eq!(q.off as usize, prefix.len() + qpos + 1, "query off len={len} qpos={qpos} tier={mask:#x}");
+                assert_eq!(q.len as usize, len - qpos - 1, "query len len={len} qpos={qpos} tier={mask:#x}");
+            }
+
+            // Test `#` (fragment delimiter, forbidden in RFC 9110/9112 request-target) at every position 1..len
+            for fpos in 1..len {
+                let mut uri = vec![b'/'];
+                for pos in 1..len {
+                    uri.push(if pos == fpos { b'#' } else { b'a' + (pos % 26) as u8 });
+                }
+                let sp = marbhttp_header::span::Span { off: 0, len: len as u32 };
+                assert!(parse_target(&uri, sp).is_err(), "fragment `#` at len={len} fpos={fpos} tier={mask:#x} must be rejected");
+            }
+
+            // Test late `?` combined with `#` after `?` (must be rejected)
+            if len >= 18 {
+                let mut uri = vec![b'/'];
+                uri.extend(core::iter::repeat_n(b'x', len - 3));
+                uri.extend_from_slice(b"?#");
+                assert_eq!(uri.len(), len);
+                let sp = marbhttp_header::span::Span { off: 0, len: len as u32 };
+                assert!(parse_target(&uri, sp).is_err(), "late ?# at len={len} tier={mask:#x} must be rejected");
+            }
+
+            // Test late `?` combined with valid percent-encoding `%20` in the upper 16B half
+            if len >= 20 {
+                let mut uri = vec![b'/'];
+                uri.extend(core::iter::repeat_n(b'p', len - 5));
+                uri.extend_from_slice(b"?%20");
+                assert_eq!(uri.len(), len);
+                let sp = marbhttp_header::span::Span { off: 0, len: len as u32 };
+                let t = parse_target(&uri, sp).unwrap_or_else(|e| panic!("late ?%20 len={len} tier={mask:#x} failed: {e:?}"));
+                let pq = t.path_and_query.expect("path_and_query");
+                assert_eq!(pq.path.len as usize, len - 4);
+                let q = pq.query.expect("query");
+                assert_eq!(q.as_slice(&uri), b"%20");
+            }
+        }
+    });
+}

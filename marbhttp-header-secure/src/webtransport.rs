@@ -26,15 +26,11 @@ use crate::{
     ByteSink,
 };
 
-/// Maximum byte length of a `WT_CLOSE_SESSION` UTF-8 application error message (`1024`).
-pub const WT_CLOSE_MESSAGE_MAX_LEN: usize = 1_024;
-/// Maximum allowed WebTransport stream count limit (`2^60`).
-pub const WT_MAX_STREAMS_LIMIT: u64 = 1u64 << 60;
-/// WebTransport `WT_RESET_STREAM` capsule type (`0x190b_4d39`).
-pub const CAPSULE_TYPE_WT_RESET_STREAM: u64 = 0x190b_4d39;
-/// WebTransport `WT_STREAMS_BLOCKED` (unidirectional) capsule type (`0x190b_4d44`).
-pub const CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI: u64 = 0x190b_4d44;
 crate::pub_consts! {
+    "Maximum byte length of a `WT_CLOSE_SESSION` UTF-8 application error message (`1024`)." => WT_CLOSE_MESSAGE_MAX_LEN: usize = 1_024;
+    "Maximum allowed WebTransport stream count limit (`2^60`)." => WT_MAX_STREAMS_LIMIT: u64 = 1u64 << 60;
+    "WebTransport `WT_RESET_STREAM` capsule type (`0x190b_4d39`)." => CAPSULE_TYPE_WT_RESET_STREAM: u64 = 0x190b_4d39;
+    "WebTransport `WT_STREAMS_BLOCKED` (unidirectional) capsule type (`0x190b_4d44`)." => CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI: u64 = 0x190b_4d44;
     "WebTransport Extended CONNECT `:protocol` token (`\"webtransport\"`)." => PROTOCOL_WEBTRANSPORT: &[u8] = b"webtransport";
     "Lowercase header name for client-offered WebTransport subprotocols (`\"wt-available-protocols\"`)." => WT_AVAILABLE_PROTOCOLS_HEADER: &[u8] = b"wt-available-protocols";
     "Lowercase header name for the server-selected WebTransport subprotocol (`\"wt-protocol\"`)." => WT_PROTOCOL_HEADER: &[u8] = b"wt-protocol";
@@ -87,25 +83,19 @@ fn encode_wt_available_protocols_dyn(protocols: &[&[u8]], out: &mut dyn ByteSink
         Ok(())
     })
 }
-#[doc = "Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for `WT-Available-Protocols`."]
-#[inline]
-pub fn encode_wt_available_protocols<S: ByteSink + ?Sized>(protocols: &[&[u8]], out: &mut S) -> Result<usize, WtProtocolError> {
-    encode_wt_available_protocols_dyn(protocols, &mut DynSinkRef(out))
-}
-#[doc = "Transactionally encodes a single selected WebTransport subprotocol as an RFC 9651 Structured Field String for `WT-Protocol`."]
-#[inline]
-pub fn encode_wt_protocol<S: ByteSink + ?Sized>(protocol: &[u8], out: &mut S) -> Result<usize, WtProtocolError> {
-    encode_wt_available_protocols_dyn(&[protocol], &mut DynSinkRef(out))
-}
 crate::pub_getters! {
-"Builds WebTransport `200` Extended `CONNECT` response headers." => const fn webtransport_response_headers() -> [(&'static [u8], &'static [u8]); 1] = [(b":status", b"200")];
-"Builds WebTransport `200` Extended `CONNECT` response headers including a pre-encoded `wt-protocol` header value." =>
+    "Transactionally encodes a non-empty list of WebTransport subprotocols as an RFC 9651 Structured Field List of Strings for `WT-Available-Protocols`." =>
+        fn encode_wt_available_protocols[S: ByteSink + ?Sized](protocols: &[&[u8]], out: &mut S) -> Result<usize, WtProtocolError> = encode_wt_available_protocols_dyn(protocols, &mut DynSinkRef(out));
+    "Transactionally encodes a single selected WebTransport subprotocol as an RFC 9651 Structured Field String for `WT-Protocol`." =>
+        fn encode_wt_protocol[S: ByteSink + ?Sized](protocol: &[u8], out: &mut S) -> Result<usize, WtProtocolError> = encode_wt_available_protocols_dyn(&[protocol], &mut DynSinkRef(out));
+    "Builds WebTransport `200` Extended `CONNECT` response headers." => const fn webtransport_response_headers() -> [(&'static [u8], &'static [u8]); 1] = [(b":status", b"200")];
+    "Builds WebTransport `200` Extended `CONNECT` response headers including a pre-encoded `wt-protocol` header value." =>
         const fn webtransport_response_headers_with_protocol(protocol: &[u8]) -> [(&[u8], &[u8]); 2] = [(b":status", b"200"), (WT_PROTOCOL_HEADER, protocol)];
-#[inline(always)] const fn wt_stream_is_client(stream_id: u64) -> bool => (stream_id & 0x01) == 0, "Returns `true` if `stream_id` is client-initiated (even parity: `(stream_id & 0x01) == 0`).";
-#[inline(always)] const fn wt_stream_is_bidi(stream_id: u64) -> bool => (stream_id & 0x02) == 0, "Returns `true` if `stream_id` is bidirectional (`(stream_id & 0x02) == 0`).";
-#[inline(always)] const fn wt_stream_dir(stream_id: u64) -> WebTransportStreamDir =>
+    #[inline(always)] const fn wt_stream_is_client(stream_id: u64) -> bool => (stream_id & 0x01) == 0, "Returns `true` if `stream_id` is client-initiated (even parity: `(stream_id & 0x01) == 0`).";
+    #[inline(always)] const fn wt_stream_is_bidi(stream_id: u64) -> bool => (stream_id & 0x02) == 0, "Returns `true` if `stream_id` is bidirectional (`(stream_id & 0x02) == 0`).";
+    #[inline(always)] const fn wt_stream_dir(stream_id: u64) -> WebTransportStreamDir =>
         if wt_stream_is_bidi(stream_id) { WebTransportStreamDir::Bidi } else { WebTransportStreamDir::Uni }, "Returns the [`WebTransportStreamDir`] of `stream_id`.";
-#[inline(always)] fn advance_flow_counter[E](cur: u64, add: u64, limit: u64, err: E) -> Result<u64, E> =>
+    #[inline(always)] fn advance_flow_counter[E](cur: u64, add: u64, limit: u64, err: E) -> Result<u64, E> =>
         match cur.checked_add(add) { Some(next) if next <= limit => Ok(next), _ => Err(err), }, "Advances a monotonic flow-control counter by `add`, returning `Err(err)` on overflow or limit breach.";
 }
 /// Iterates over the raw SFV string slices in a `WT-Available-Protocols` header value.
@@ -208,20 +198,17 @@ pub fn check_same_origin(origin: &[u8], request_scheme: &[u8], request_authority
     };
     origins_match_tuple(orig_scheme, orig_host, orig_port, request_scheme, auth.host_slice(request_authority), auth.port())
 }
-/// Policy for validating the HTTP `Origin` header on incoming WebTransport Extended `CONNECT` requests.
-///
-/// Defaults to [`Self::SameOrigin`] to protect against Cross-Site WebTransport Hijacking.
-#[derive(Clone, Copy, Default)]
-pub enum OriginPolicy<'a> {
-    /// Requires any present `Origin` header to match the request's `(:scheme, :authority)` via [`check_same_origin`] (permits non-browser clients that omit `Origin`).
-    #[default]
-    SameOrigin,
-    /// Requires a present `Origin` header matching one of the allowed serialized origins (e.g. `b"https://app.example.com"`), compared by normalized `(scheme, host, effective_port)`.
-    AllowList(&'a [&'a [u8]]),
-    /// Delegates `Origin` validation to a caller-supplied predicate receiving `Option<&[u8]>` (`None` when `Origin` is absent).
-    Custom(&'a dyn Fn(Option<&[u8]>) -> bool),
-    /// Accepts any request regardless of `Origin` (use only when authentication is enforced out-of-band).
-    AllowAny,
+crate::doc_enum! {
+    /// Policy for validating the HTTP `Origin` header on incoming WebTransport Extended `CONNECT` requests.
+    ///
+    /// Defaults to [`Self::SameOrigin`] to protect against Cross-Site WebTransport Hijacking.
+    #[derive(Clone, Copy, Default)]
+    pub enum OriginPolicy<'a> {
+        "Requires any present `Origin` header to match the request's `(:scheme, :authority)` via [`check_same_origin`] (permits non-browser clients that omit `Origin`)." => #[default] SameOrigin;
+        "Requires a present `Origin` header matching one of the allowed serialized origins (e.g. `b\"https://app.example.com\"`), compared by normalized `(scheme, host, effective_port)`." => AllowList(&'a [&'a [u8]]);
+        "Delegates `Origin` validation to a caller-supplied predicate receiving `Option<&[u8]>` (`None` when `Origin` is absent)." => Custom(&'a dyn Fn(Option<&[u8]>) -> bool);
+        "Accepts any request regardless of `Origin` (use only when authentication is enforced out-of-band)." => AllowAny;
+    }
 }
 impl fmt::Debug for OriginPolicy<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -320,39 +307,27 @@ impl WtFcMetric {
         #[inline(always)] const fn bit(self) -> u8 => match self { Self::Data => WT_FC_DATA, Self::Bidi => WT_FC_BIDI, Self::Uni => WT_FC_UNI, }, "Returns the enforcement bitmask flag for this metric.";
     }
 }
-/// Compact O(1) per-session WebTransport draft-15 flow-control credit state shared across H2 and H3.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WtFlowControlState {
-    /// Local advertised maximum cumulative inbound session data bytes.
-    pub local_max_data: u64,
-    /// Cumulative inbound session data bytes received so far.
-    pub local_data_recv: u64,
-    /// Peer advertised maximum cumulative outbound session data bytes.
-    pub peer_max_data: u64,
-    /// Cumulative outbound session data bytes sent so far.
-    pub peer_data_sent: u64,
-    /// Local advertised maximum cumulative peer-initiated bidirectional streams.
-    pub local_max_streams_bidi: u64,
-    /// Cumulative peer-initiated bidirectional streams opened so far.
-    pub local_streams_bidi_recv: u64,
-    /// Peer advertised maximum cumulative locally initiated bidirectional streams.
-    pub peer_max_streams_bidi: u64,
-    /// Cumulative locally initiated bidirectional streams opened so far.
-    pub peer_streams_bidi_sent: u64,
-    /// Local advertised maximum cumulative peer-initiated unidirectional streams.
-    pub local_max_streams_uni: u64,
-    /// Cumulative peer-initiated unidirectional streams opened so far.
-    pub local_streams_uni_recv: u64,
-    /// Peer advertised maximum cumulative locally initiated unidirectional streams.
-    pub peer_max_streams_uni: u64,
-    /// Cumulative locally initiated unidirectional streams opened so far.
-    pub peer_streams_uni_sent: u64,
-    /// Whether any inbound draft-15 session flow-control limit is enforced.
-    pub enforced_local: bool,
-    /// Whether any outbound draft-15 session flow-control limit is enforced.
-    pub enforced_peer: bool,
-    local_mask: u8,
-    peer_mask: u8,
+crate::doc_struct! {
+    /// Compact O(1) per-session WebTransport draft-15 flow-control credit state shared across H2 and H3.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct WtFlowControlState {
+        "Local advertised maximum cumulative inbound session data bytes." => pub local_max_data: u64,
+        "Cumulative inbound session data bytes received so far." => pub local_data_recv: u64,
+        "Peer advertised maximum cumulative outbound session data bytes." => pub peer_max_data: u64,
+        "Cumulative outbound session data bytes sent so far." => pub peer_data_sent: u64,
+        "Local advertised maximum cumulative peer-initiated bidirectional streams." => pub local_max_streams_bidi: u64,
+        "Cumulative peer-initiated bidirectional streams opened so far." => pub local_streams_bidi_recv: u64,
+        "Peer advertised maximum cumulative locally initiated bidirectional streams." => pub peer_max_streams_bidi: u64,
+        "Cumulative locally initiated bidirectional streams opened so far." => pub peer_streams_bidi_sent: u64,
+        "Local advertised maximum cumulative peer-initiated unidirectional streams." => pub local_max_streams_uni: u64,
+        "Cumulative peer-initiated unidirectional streams opened so far." => pub local_streams_uni_recv: u64,
+        "Peer advertised maximum cumulative locally initiated unidirectional streams." => pub peer_max_streams_uni: u64,
+        "Cumulative locally initiated unidirectional streams opened so far." => pub peer_streams_uni_sent: u64,
+        "Whether any inbound draft-15 session flow-control limit is enforced." => pub enforced_local: bool,
+        "Whether any outbound draft-15 session flow-control limit is enforced." => pub enforced_peer: bool,
+        "Inbound enforcement bitmask." => local_mask: u8,
+        "Outbound enforcement bitmask." => peer_mask: u8,
+    }
 }
 impl WtFlowControlState {
     /// Constructs a [`WtFlowControlState`] from local and peer `(enforced, max_data, max_bidi, max_uni)` tuples.
@@ -367,8 +342,7 @@ impl WtFlowControlState {
                 ((d > 0) as u8) | (((b > 0) as u8) << 1) | (((u > 0) as u8) << 2)
             }
         }
-        let local_mask = mask(local_enforced, local_max_data, local_max_streams_bidi, local_max_streams_uni);
-        let peer_mask = mask(peer_enforced, peer_max_data, peer_max_streams_bidi, peer_max_streams_uni);
+        let (local_mask, peer_mask) = (mask(local_enforced, local_max_data, local_max_streams_bidi, local_max_streams_uni), mask(peer_enforced, peer_max_data, peer_max_streams_bidi, peer_max_streams_uni));
         Self {
             local_max_data,
             local_data_recv: 0,
@@ -389,40 +363,28 @@ impl WtFlowControlState {
         }
     }
     crate::pub_getters! {
-    "Returns `true` if inbound session `MAX_DATA` enforcement is active." => const is_local_data_enforced(&self) -> bool = (self.local_mask & WT_FC_DATA) != 0;
-    "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active." => const is_local_streams_bidi_enforced(&self) -> bool = (self.local_mask & WT_FC_BIDI) != 0;
-    "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active." => const is_local_streams_uni_enforced(&self) -> bool = (self.local_mask & WT_FC_UNI) != 0;
-    "Returns `true` if outbound session `MAX_DATA` enforcement is active." => const is_peer_data_enforced(&self) -> bool = (self.peer_mask & WT_FC_DATA) != 0;
-    "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active." => const is_peer_streams_bidi_enforced(&self) -> bool = (self.peer_mask & WT_FC_BIDI) != 0;
-    "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active." => const is_peer_streams_uni_enforced(&self) -> bool = (self.peer_mask & WT_FC_UNI) != 0;
+        "Returns `true` if inbound session `MAX_DATA` enforcement is active." => const is_local_data_enforced(&self) -> bool = (self.local_mask & WT_FC_DATA) != 0;
+        "Returns `true` if inbound session `MAX_STREAMS_BIDI` enforcement is active." => const is_local_streams_bidi_enforced(&self) -> bool = (self.local_mask & WT_FC_BIDI) != 0;
+        "Returns `true` if inbound session `MAX_STREAMS_UNI` enforcement is active." => const is_local_streams_uni_enforced(&self) -> bool = (self.local_mask & WT_FC_UNI) != 0;
+        "Returns `true` if outbound session `MAX_DATA` enforcement is active." => const is_peer_data_enforced(&self) -> bool = (self.peer_mask & WT_FC_DATA) != 0;
+        "Returns `true` if outbound session `MAX_STREAMS_BIDI` enforcement is active." => const is_peer_streams_bidi_enforced(&self) -> bool = (self.peer_mask & WT_FC_BIDI) != 0;
+        "Returns `true` if outbound session `MAX_STREAMS_UNI` enforcement is active." => const is_peer_streams_uni_enforced(&self) -> bool = (self.peer_mask & WT_FC_UNI) != 0;
+        "Returns remaining outbound credit for `metric`, or `None` if not enforced." =>
+            const peer_available(&self, metric: WtFcMetric) -> Option<u64> = match self.peer_slot(metric) { Some((cur, max)) => Some(max.saturating_sub(cur)), None => None };
+        "Returns the peer's advertised limit for `metric`, or `None` if not enforced." =>
+            const peer_limit(&self, metric: WtFcMetric) -> Option<u64> = match self.peer_slot(metric) { Some((_, max)) => Some(max), None => None };
     }
-    #[doc = "Checks whether adding `add` to `(is_local, metric)` fits within the enforced limit without mutating state."]
+    /// Checks whether adding `add` to `(is_local, metric)` fits within the enforced limit without mutating state.
     #[inline]
     pub fn check<E>(&self, is_local: bool, metric: WtFcMetric, add: u64, err: E) -> Result<(), E> {
         let mut copy = *self;
         copy.check_and_add(is_local, metric, add, err)
     }
-    #[doc = "Rolls back `sub` from an outbound peer counter (e.g. when a speculative send fails)."]
+    /// Rolls back `sub` from an outbound peer counter (e.g. when a speculative send fails).
     #[inline]
     pub fn rollback_peer(&mut self, metric: WtFcMetric, sub: u64) {
         let cur = self.slot_mut(false, metric).0;
         *cur = cur.saturating_sub(sub);
-    }
-    #[doc = "Returns remaining outbound credit for `metric`, or `None` if not enforced."]
-    #[inline]
-    pub const fn peer_available(&self, metric: WtFcMetric) -> Option<u64> {
-        let Some((cur, max)) = self.peer_slot(metric) else {
-            return None;
-        };
-        Some(max.saturating_sub(cur))
-    }
-    #[doc = "Returns the peer's advertised limit for `metric`, or `None` if not enforced."]
-    #[inline]
-    pub const fn peer_limit(&self, metric: WtFcMetric) -> Option<u64> {
-        let Some((_, max)) = self.peer_slot(metric) else {
-            return None;
-        };
-        Some(max)
     }
     #[inline(always)]
     fn slot_mut(&mut self, is_local: bool, metric: WtFcMetric) -> (&mut u64, &mut u64, &mut u8, &mut bool) {

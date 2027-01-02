@@ -3,17 +3,24 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.uri_range_contracts.crate.given use
     uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop-given,
-    uri_f10_uri_origin_target_fast_norm_depth_fsm_loop-given,
-    uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop-given,
-    uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop-given,
-    uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop-given,
     uri_f10_redirect_origin_payload_encode_fsm_loop-given,
-    uri_f9_uri_swar_pchar_bad_host_port_fsm_loop-given,
-    uri_f9_uri_scheme_valid_find_port_colon_fsm_loop-given,
+    uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop-given,
+    uri_f10_uri_origin_target_fast_norm_depth_fsm_loop-given,
+    uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop-given,
+    uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop-given,
+    uri_f9_range_bytes_unit_write_u64_sink_fsm_loop-given,
     uri_f9_range_resolved_byte_content_format_fsm_loop-given,
     uri_f9_simd_range_chunk_core_dec_u64_fsm_loop-given,
-    uri_f9_range_bytes_unit_write_u64_sink_fsm_loop-given,
-    uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop-given,
+    uri_f9_uri_scheme_valid_find_port_colon_fsm_loop-given,
+    uri_f9_uri_swar_pchar_bad_host_port_fsm_loop-given,
+    uri_host_regname_validate_kernel-given, range_suffix_bytes_parse_kernel-given,
+    uri_ipv6_authority_parse_kernel-given, uri_scheme_rfc3986_validate_kernel-given,
+    range_bytes_list_resolve_kernel-given, content_range_header_parse_kernel-given,
+    link_header_entries_scan_kernel-given, redirect_origin_relation_classify_kernel-given,
+    origin_frame_payload_scan_kernel-given, uri_query_pchar_validate_kernel-given,
+    range_ascii_u64_pair_parse_kernel-given, uri_remove_dot_segments_into_slice-given,
+    uri_percent_upper_norm_into_slice-given, origin_entry_encode_into_slice-given,
+    uri_percent_decode_into_slice-given, uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop-given,
     uri_f8_load_range_masks_avx2_16_31b_fsm_loop-given,
     uri_f8_classify_abs_short_host_ipv4_fsm_loop-given,
     uri_f8_abs_http_uri_fast_authority_pq_fsm_loop-given,
@@ -61,21 +68,12 @@ from Rattle.uri_range_contracts.crate.given use
     uri_scheme_validate_and_split_slice-given,
     uri_userinfo_rejection_and_host_scan-given,
     uri_swar_host_regname_scan_loop-given,
-    uri_swar_path_pchar_scan_loop-given,
     uri_ipv6_struct_hextet_scan-given,
     uri_hex2_non_ctl_percent_scan-given,
     uri_canonical_ipv4_prefix_scan-given,
     uri_port_tail_decimal_scan-given,
-    range_resolved_span_format_scan-given,
-    range_content_range_format_scan-given,
-    range_unsatisfied_format_scan-given,
     range_digits_swar_parse_scan-given,
-    range_multipart_byteranges_scan-given,
     uri_origin_scheme_host_port_eq-given,
-    uri_redirect_location_resolve-given,
-    uri_link_rel_anchor_param_scan-given,
-    uri_unreserved_byte_fast_scan-given,
-    range_put_u64_decimal_len_scan-given,
     uri_full_rfc3986_parse_and_normalize_loop-given,
     uri_ipv6_address_strict_fsm_loop-given,
     range_header_multi_spec_resolve_loop-given,
@@ -297,7 +295,6 @@ uri_percent_encode_needed_scan = record {
   loop-i-measure = λ now. length now.buf - now.i;
 }
 
-
 abbrev pub uri_scheme_validate_and_split_slice {𝓁} : uri_scheme_validate_and_split_slice-given {𝓁, _}
 uri_scheme_validate_and_split_slice = record {
   loop-i = λ now.
@@ -475,21 +472,6 @@ uri_swar_host_regname_scan_loop = record {
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }
 
-abbrev pub uri_swar_path_pchar_scan_loop {𝓁} : uri_swar_path_pchar_scan_loop-given {𝓁, _}
-uri_swar_path_pchar_scan_loop = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
 abbrev pub uri_ipv6_struct_hextet_scan {𝓁} : uri_ipv6_struct_hextet_scan-given {𝓁, _}
 uri_ipv6_struct_hextet_scan = record {
   loop-pos = λ now.
@@ -550,51 +532,6 @@ uri_port_tail_decimal_scan = record {
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }
 
-abbrev pub range_resolved_span_format_scan {𝓁} : range_resolved_span_format_scan-given {𝓁, _}
-range_resolved_span_format_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub range_content_range_format_scan {𝓁} : range_content_range_format_scan-given {𝓁, _}
-range_content_range_format_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub range_unsatisfied_format_scan {𝓁} : range_unsatisfied_format_scan-given {𝓁, _}
-range_unsatisfied_format_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
 abbrev pub range_digits_swar_parse_scan {𝓁} : range_digits_swar_parse_scan-given {𝓁, _}
 range_digits_swar_parse_scan = record {
   loop-pos = λ now.
@@ -610,83 +547,8 @@ range_digits_swar_parse_scan = record {
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }
 
-abbrev pub range_multipart_byteranges_scan {𝓁} : range_multipart_byteranges_scan-given {𝓁, _}
-range_multipart_byteranges_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
 abbrev pub uri_origin_scheme_host_port_eq {𝓁} : uri_origin_scheme_host_port_eq-given {𝓁, _}
 uri_origin_scheme_host_port_eq = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub uri_redirect_location_resolve {𝓁} : uri_redirect_location_resolve-given {𝓁, _}
-uri_redirect_location_resolve = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub uri_link_rel_anchor_param_scan {𝓁} : uri_link_rel_anchor_param_scan-given {𝓁, _}
-uri_link_rel_anchor_param_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub uri_unreserved_byte_fast_scan {𝓁} : uri_unreserved_byte_fast_scan-given {𝓁, _}
-uri_unreserved_byte_fast_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub range_put_u64_decimal_len_scan {𝓁} : range_put_u64_decimal_len_scan-given {𝓁, _}
-range_put_u64_decimal_len_scan = record {
   loop-pos = λ now.
     (now.n ≡ length now.buf.now)
     × (now.pos ≤ now.n)
@@ -918,7 +780,7 @@ uri_f8_load_range_masks_avx2_16_31b_fsm_loop = record {
 
 abbrev pub uri_f8_classify_abs_short_host_ipv4_fsm_loop {𝓁} : uri_f8_classify_abs_short_host_ipv4_fsm_loop-given {𝓁, _}
 uri_f8_classify_abs_short_host_ipv4_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
@@ -936,42 +798,134 @@ uri_f8_range_coalesce_16_31b_overlap_fsm_loop = record {
 
 abbrev pub uri_f8_redirect_origin_uri_port_norm_fsm_loop {𝓁} : uri_f8_redirect_origin_uri_port_norm_fsm_loop-given {𝓁, _}
 uri_f8_redirect_origin_uri_port_norm_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub uri_f9_uri_swar_pchar_bad_host_port_fsm_loop {𝓁} : uri_f9_uri_swar_pchar_bad_host_port_fsm_loop-given {𝓁, _}
-uri_f9_uri_swar_pchar_bad_host_port_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub uri_percent_decode_into_slice {𝓁} : uri_percent_decode_into_slice-given {𝓁, _}
+uri_percent_decode_into_slice = record {
+  pct_loop = λ now. (now.n ≡ length now.src.now) × (now.pos ≤ now.n) × (now.written ≤ now.pos) × (now.written ≤ length now.out.old);
+  pct_loop-measure = λ now. length now.src - now.pos;
 }
 
-abbrev pub uri_f9_uri_scheme_valid_find_port_colon_fsm_loop {𝓁} : uri_f9_uri_scheme_valid_find_port_colon_fsm_loop-given {𝓁, _}
-uri_f9_uri_scheme_valid_find_port_colon_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub uri_ipv6_authority_parse_kernel {𝓁} : uri_ipv6_authority_parse_kernel-given {𝓁, _}
+uri_ipv6_authority_parse_kernel = record {
+  uriv6_host = λ now. now.pos ≤ length now.auth.now;
+  uriv6_host-measure = λ now. length now.auth - now.pos;
+  uriv6_port = λ now. (now.pos ≤ length now.auth.now) × (now.port ≤ 65535);
+  uriv6_port-measure = λ now. length now.auth - now.pos;
 }
 
-abbrev pub uri_f9_range_resolved_byte_content_format_fsm_loop {𝓁} : uri_f9_range_resolved_byte_content_format_fsm_loop-given {𝓁, _}
-uri_f9_range_resolved_byte_content_format_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub uri_scheme_rfc3986_validate_kernel {𝓁} : uri_scheme_rfc3986_validate_kernel-given {𝓁, _}
+uri_scheme_rfc3986_validate_kernel = record {
+  urisch_loop = λ now. now.i ≤ length now.scheme.now;
+  urisch_loop-measure = λ now. length now.scheme - now.i;
 }
 
-abbrev pub uri_f9_simd_range_chunk_core_dec_u64_fsm_loop {𝓁} : uri_f9_simd_range_chunk_core_dec_u64_fsm_loop-given {𝓁, _}
-uri_f9_simd_range_chunk_core_dec_u64_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub range_bytes_list_resolve_kernel {𝓁} : range_bytes_list_resolve_kernel-given {𝓁, _}
+range_bytes_list_resolve_kernel = record {
+  rnglst_loop = λ now. now.i ≤ length now.starts.now;
+  rnglst_loop-measure = λ now. length now.starts - now.i;
 }
 
-abbrev pub uri_f9_range_bytes_unit_write_u64_sink_fsm_loop {𝓁} : uri_f9_range_bytes_unit_write_u64_sink_fsm_loop-given {𝓁, _}
-uri_f9_range_bytes_unit_write_u64_sink_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub content_range_header_parse_kernel {𝓁} : content_range_header_parse_kernel-given {𝓁, _}
+content_range_header_parse_kernel = record {
+  crng_s = λ now. now.pos ≤ length now.hdr.now;
+  crng_s-measure = λ now. length now.hdr - now.pos;
+  crng_e = λ now. now.pos ≤ length now.hdr.now;
+  crng_e-measure = λ now. length now.hdr - now.pos;
+  crng_t = λ now. now.pos ≤ length now.hdr.now;
+  crng_t-measure = λ now. length now.hdr - now.pos;
+}
+
+abbrev pub link_header_entries_scan_kernel {𝓁} : link_header_entries_scan_kernel-given {𝓁, _}
+link_header_entries_scan_kernel = record {
+  lnk_outer = λ now. (now.pos ≤ length now.hdr.now) × (now.links ≤ now.max_links);
+  lnk_outer-measure = λ now. length now.hdr - now.pos;
+  lnk_ws = λ now. now.pos ≤ length now.hdr.now;
+  lnk_ws-measure = λ now. length now.hdr - now.pos;
+  lnk_uri = λ now. now.pos ≤ length now.hdr.now;
+  lnk_uri-measure = λ now. length now.hdr - now.pos;
+  lnk_params = λ now. now.pos ≤ length now.hdr.now;
+  lnk_params-measure = λ now. length now.hdr - now.pos;
+}
+
+abbrev pub redirect_origin_relation_classify_kernel {𝓁} : redirect_origin_relation_classify_kernel-given {𝓁, _}
+redirect_origin_relation_classify_kernel = record {
+  redir_cmp = λ now. now.i ≤ length now.src_host.now;
+  redir_cmp-measure = λ now. length now.src_host - now.i;
+}
+
+abbrev pub origin_frame_payload_scan_kernel {𝓁} : origin_frame_payload_scan_kernel-given {𝓁, _}
+origin_frame_payload_scan_kernel = record {
+  orig_loop = λ now. (now.pos ≤ length now.payload.now) × (now.count ≤ now.max_origins);
+  orig_loop-measure = λ now. length now.payload - now.pos;
+}
+
+abbrev pub uri_query_pchar_validate_kernel {𝓁} : uri_query_pchar_validate_kernel-given {𝓁, _}
+uri_query_pchar_validate_kernel = record {
+  uriq_loop = λ now. now.pos ≤ length now.query.now;
+  uriq_loop-measure = λ now. length now.query - now.pos;
+}
+
+abbrev pub range_ascii_u64_pair_parse_kernel {𝓁} : range_ascii_u64_pair_parse_kernel-given {𝓁, _}
+range_ascii_u64_pair_parse_kernel = record {
+  rpair_a = λ now. now.pos ≤ length now.spec.now;
+  rpair_a-measure = λ now. length now.spec - now.pos;
+  rpair_b = λ now. now.pos ≤ length now.spec.now;
+  rpair_b-measure = λ now. length now.spec - now.pos;
+}
+
+abbrev pub uri_remove_dot_segments_into_slice {𝓁} : uri_remove_dot_segments_into_slice-given {𝓁, _}
+uri_remove_dot_segments_into_slice = record {
+  udot_outer = λ now. (now.i ≤ length now.path.now) × (now.pos ≤ length now.out.old);
+  udot_outer-measure = λ now. length now.path - now.i;
+  udot_seg = λ now. now.i ≤ length now.path.now;
+  udot_seg-measure = λ now. length now.path - now.i;
+  udot_pop = λ now. now.pos ≤ length now.out.old;
+  udot_pop-measure = λ now. now.pos;
+  udot_cp = λ now. (now.k ≤ now.slen) × (now.pos ≤ length now.out.old);
+  udot_cp-measure = λ now. now.slen - now.k;
+}
+
+abbrev pub uri_percent_upper_norm_into_slice {𝓁} : uri_percent_upper_norm_into_slice-given {𝓁, _}
+uri_percent_upper_norm_into_slice = record {
+  upnorm_loop = λ now. now.i ≤ length now.src.now;
+  upnorm_loop-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub origin_entry_encode_into_slice {𝓁} : origin_entry_encode_into_slice-given {𝓁, _}
+origin_entry_encode_into_slice = record {
+  oenc_cp = λ now. (now.i ≤ length now.origin.now) × (now.pos ≤ length now.out.old);
+  oenc_cp-measure = λ now. length now.origin - now.i;
+}
+
+abbrev pub uri_host_regname_validate_kernel {𝓁} : uri_host_regname_validate_kernel-given {𝓁, _}
+uri_host_regname_validate_kernel = record {
+  urihn_loop = λ now. now.i ≤ length now.host.now;
+  urihn_loop-measure = λ now. length now.host - now.i;
+}
+
+abbrev pub range_suffix_bytes_parse_kernel {𝓁} : range_suffix_bytes_parse_kernel-given {𝓁, _}
+range_suffix_bytes_parse_kernel = record {
+  rngsuf_loop = λ now. now.i ≤ length now.spec.now;
+  rngsuf_loop-measure = λ now. length now.spec - now.i;
 }
 
 abbrev pub uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop {𝓁} : uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop-given {𝓁, _}
 uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f10_redirect_origin_payload_encode_fsm_loop {𝓁} : uri_f10_redirect_origin_payload_encode_fsm_loop-given {𝓁, _}
+uri_f10_redirect_origin_payload_encode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop {𝓁} : uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop-given {𝓁, _}
+uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
@@ -982,26 +936,44 @@ uri_f10_uri_origin_target_fast_norm_depth_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop {𝓁} : uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop-given {𝓁, _}
-uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
 abbrev pub uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop {𝓁} : uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop-given {𝓁, _}
 uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop {𝓁} : uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop-given {𝓁, _}
-uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop = record {
+abbrev pub uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop {𝓁} : uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop-given {𝓁, _}
+uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f9_range_bytes_unit_write_u64_sink_fsm_loop {𝓁} : uri_f9_range_bytes_unit_write_u64_sink_fsm_loop-given {𝓁, _}
+uri_f9_range_bytes_unit_write_u64_sink_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f9_range_resolved_byte_content_format_fsm_loop {𝓁} : uri_f9_range_resolved_byte_content_format_fsm_loop-given {𝓁, _}
+uri_f9_range_resolved_byte_content_format_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f9_simd_range_chunk_core_dec_u64_fsm_loop {𝓁} : uri_f9_simd_range_chunk_core_dec_u64_fsm_loop-given {𝓁, _}
+uri_f9_simd_range_chunk_core_dec_u64_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub uri_f10_redirect_origin_payload_encode_fsm_loop {𝓁} : uri_f10_redirect_origin_payload_encode_fsm_loop-given {𝓁, _}
-uri_f10_redirect_origin_payload_encode_fsm_loop = record {
+abbrev pub uri_f9_uri_scheme_valid_find_port_colon_fsm_loop {𝓁} : uri_f9_uri_scheme_valid_find_port_colon_fsm_loop-given {𝓁, _}
+uri_f9_uri_scheme_valid_find_port_colon_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub uri_f9_uri_swar_pchar_bad_host_port_fsm_loop {𝓁} : uri_f9_uri_swar_pchar_bad_host_port_fsm_loop-given {𝓁, _}
+uri_f9_uri_swar_pchar_bad_host_port_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

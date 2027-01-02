@@ -424,6 +424,99 @@ class TestRattleBenchmarkTools(unittest.TestCase):
                     judge.main()
                 self.assertIn("refusing self-diff", str(ctx.exception))
 
+    def test_peak_memory_sampler_captures_transient_in_load_spike(self):
+        import time
+
+        in_load = {"active": False}
+
+        def fake_sample(_proc):
+            if in_load["active"]:
+                return {"rss_mb": 42.5, "pss_mb": 31.0, "footprint_mb": 31.0, "processes": 1}
+            return {"rss_mb": 8.0, "pss_mb": 4.0, "footprint_mb": 4.0, "processes": 1}
+
+        with bench.PeakMemorySampler(mock.MagicMock(), interval_s=0.005, sample_fn=fake_sample) as sampler:
+            in_load["active"] = True
+            time.sleep(0.03)
+            in_load["active"] = False
+            time.sleep(0.01)
+
+        peak = sampler.peak()
+        self.assertGreaterEqual(sampler.sample_count, 3)
+        self.assertEqual(peak["rss_mb"], 42.5)
+        self.assertEqual(peak["pss_mb"], 31.0)
+        self.assertEqual(peak["footprint_mb"], 31.0)
+
+    def test_bench_measure_and_tail_run_sample_peak_memory_during_load(self):
+        import threading
+
+        state = {"active": False, "peak_seen": False}
+        sampled_in_load = threading.Event()
+
+        def fake_memory(_proc):
+            if state["active"]:
+                state["peak_seen"] = True
+                sampled_in_load.set()
+                return {"rss_mb": 64.0, "pss_mb": 48.0, "footprint_mb": 48.0, "processes": 1}
+            return {"rss_mb": 10.0, "pss_mb": 6.0, "footprint_mb": 6.0, "processes": 1}
+
+        def fake_bench_oha(method, path, extra, duration, concurrency=None, rate=None):
+            sampled_in_load.clear()
+            state["active"] = True
+            sampled_in_load.wait(timeout=1.0)
+            state["active"] = False
+            return {"requests": 100, "rps": 1000.0, "p50_ms": 0.1, "p95_ms": 0.2, "p99_ms": 0.3}
+
+        fake_p = mock.MagicMock()
+        fake_p.pid = 77777
+        fake_proc = mock.MagicMock()
+        orig_sampler = bench.PeakMemorySampler
+
+        def fast_sampler(proc, interval_s=0.1, sample_fn=None):
+            return orig_sampler(proc, interval_s=0.002, sample_fn=sample_fn)
+
+        with mock.patch.object(bench, "WORKLOADS", [("get", "GET", "/get", [])]), \
+             mock.patch.object(bench, "start", return_value=(fake_p, fake_proc)), \
+             mock.patch.object(bench, "stop"), \
+             mock.patch.object(bench, "memory", side_effect=fake_memory), \
+             mock.patch.object(bench, "PeakMemorySampler", side_effect=fast_sampler), \
+             mock.patch.object(bench, "cpu_seconds", return_value=0.0), \
+             mock.patch.object(bench, "oha", side_effect=fake_bench_oha), \
+             mock.patch.object(bench, "log"), \
+             mock.patch.object(bench.time, "sleep", return_value=None):
+            res = bench.measure("httpbin_mh", 1, 100, 4)
+
+        self.assertTrue(state["peak_seen"])
+        self.assertEqual(res["idle"]["pss_mb"], 6.0)
+        self.assertEqual(res["peak"]["rss_mb"], 64.0)
+        self.assertEqual(res["peak"]["pss_mb"], 48.0)
+
+        state["active"] = False
+        state["peak_seen"] = False
+
+        def fake_tail_oha(path_body, duration, rate):
+            sampled_in_load.clear()
+            state["active"] = True
+            sampled_in_load.wait(timeout=1.0)
+            state["active"] = False
+            return {"requests": 50, "rps": 500.0, "p50_ms": 0.2, "p95_ms": 0.4, "p99_ms": 0.8}
+
+        curl_ok = subprocess.CompletedProcess(args=["curl"], returncode=0, stdout="", stderr="")
+        with mock.patch.object(tail.subprocess, "Popen", return_value=fake_p), \
+             mock.patch.object(tail.psutil, "Process", return_value=fake_proc), \
+             mock.patch.object(tail.subprocess, "run", return_value=curl_ok), \
+             mock.patch.object(tail.os, "killpg"), \
+             mock.patch.object(tail, "memory", side_effect=fake_memory), \
+             mock.patch.object(tail, "PeakMemorySampler", side_effect=lambda proc: orig_sampler(proc, interval_s=0.002, sample_fn=fake_memory)), \
+             mock.patch.object(tail, "cpu_seconds", return_value=0.0), \
+             mock.patch.object(tail, "oha", side_effect=fake_tail_oha):
+            tail_res = tail.run("httpbin_mh", "/tmp/body.json", 1, 100)
+
+        self.assertTrue(state["peak_seen"])
+        self.assertEqual(tail_res["peak_rss_mb"], 64.0)
+        self.assertEqual(tail_res["peak_pss_mb"], 48.0)
+        self.assertEqual(tail_res["rss_mb_after"], 10.0)
+        self.assertEqual(tail_res["pss_mb_after"], 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()
