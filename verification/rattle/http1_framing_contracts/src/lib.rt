@@ -6759,3 +6759,1444 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F12: Production HTTP/1.1 Wire Framing, Priority, Forwarded, Conditional, Server-Timing, Traceparent, Baggage & WebSocket ===
+
+
+
+
+
+/// Models RFC 7239 `Forwarded` hop-list scanner with quoted-string balance check
+/// (`marbhttp-header-secure/src/forwarded.rs::ForwardedIter`, `marbhttp-header-secure/src/forwarded.rs::MAX_FORWARDED_EXTENSIONS`).
+#[total]
+pub fn w12_forwarded_elements_scan_kernel(hdr: &[u8], max_hops: usize) -> Option<usize>
+    requires { max_hops ≥ 1 }
+    ensures { (h : ℕ) → result ≡ Some h → specs.w12_h1_fwd_scan_spec h max_hops ≡ true }
+{
+    let n = hdr.len();
+    let mut i: usize = 0;
+    let mut hops: usize = 0;
+    'w12_fwd_lp: while i < n {
+        if hdr[i] == b',' || hdr[i] == b' ' || hdr[i] == b'\t' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut in_q = false;
+        'w12_fwd_seg: while i < n {
+            let b = hdr[i];
+            if b == b'\\' && in_q {
+                if n - i < 2 { return None; }
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_q = !in_q;
+            } else if b == b',' && !in_q {
+                break;
+            } else if b < 0x20 && b != b'\t' {
+                return None;
+            }
+            i += 1;
+        }
+        if in_q || i == start { return None; }
+        if hops >= max_hops { return None; }
+        hops += 1;
+    }
+    Some(hops)
+}
+
+/// Models RFC 9110 §8.8.3.2 strong & weak ETag comparison (`W/"..."` vs `"..."`)
+/// (`marbhttp-header-secure/src/cond.rs::if_match`, `marbhttp-header-secure/src/cond.rs::if_none_match`).
+#[total]
+pub fn w12_cond_etag_compare_kernel(a: &[u8], b: &[u8], weak_allowed: bool) -> Option<u8>
+    ensures { (m : ℕ) → result ≡ Some m → specs.w12_h1_etag_spec m ≡ true }
+{
+    let al = a.len();
+    let bl = b.len();
+    let (a_weak, a_off): (bool, usize) = if al >= 2 && a[0] == b'W' && a[1] == b'/' { (true, 2) } else { (false, 0) };
+    let (b_weak, b_off): (bool, usize) = if bl >= 2 && b[0] == b'W' && b[1] == b'/' { (true, 2) } else { (false, 0) };
+    if al - a_off < 2 || bl - b_off < 2 { return None; }
+    if a[a_off] != b'"' || a[al - 1] != b'"' || b[b_off] != b'"' || b[bl - 1] != b'"' {
+        return None;
+    }
+    if !weak_allowed && (a_weak || b_weak) {
+        return Some(0);
+    }
+    let olen = al - a_off;
+    if olen != bl - b_off {
+        return Some(0);
+    }
+    let mut i: usize = 0;
+    'w12_etag_lp: while i < olen {
+        if a[a_off + i] != b[b_off + i] {
+            return Some(0);
+        }
+        i += 1;
+    }
+    Some(1)
+}
+
+
+/// Models W3C Trace Context `traceparent` 55-byte hex validator (version `00`, non-zero 16B trace-id & 8B parent-id)
+/// (`marbhttp-header-secure/src/trace_context.rs::Traceparent`, `marbhttp-header-secure/src/trace_context.rs::TraceContextError`).
+#[total]
+pub fn w12_traceparent_w3c_parse_kernel(hdr: &[u8]) -> Option<(u8, u8)>
+    ensures { (ver : ℕ) → (fl : ℕ) → result ≡ Some (ver, fl) → specs.w12_h1_tp_dec_spec ver ≡ true }
+{
+    if hdr.len() != 55 { return None; }
+    if hdr[0] != b'0' || hdr[1] != b'0' || hdr[2] != b'-' || hdr[35] != b'-' || hdr[52] != b'-' {
+        return None;
+    }
+    let mut tid_nonzero = false;
+    let mut i: usize = 3;
+    'w12_tp_tid: while i < 35 {
+        let b = hdr[i];
+        let hex = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f');
+        if !hex { return None; }
+        if b != b'0' { tid_nonzero = true; }
+        i += 1;
+    }
+    if !tid_nonzero { return None; }
+    let mut pid_nonzero = false;
+    let mut j: usize = 36;
+    'w12_tp_pid: while j < 52 {
+        let b = hdr[j];
+        let hex = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f');
+        if !hex { return None; }
+        if b != b'0' { pid_nonzero = true; }
+        j += 1;
+    }
+    if !pid_nonzero { return None; }
+    let f0 = hdr[53];
+    let f1 = hdr[54];
+    let v0: u8 = if f0 >= b'0' && f0 <= b'9' { f0 - b'0' } else if f0 >= b'a' && f0 <= b'f' { f0 - b'a' + 10 } else { return None; };
+    let v1: u8 = if f1 >= b'0' && f1 <= b'9' { f1 - b'0' } else if f1 >= b'a' && f1 <= b'f' { f1 - b'a' + 10 } else { return None; };
+    Some((0, (v0 << 4) | v1))
+}
+
+/// Models W3C `baggage` comma-separated `key=value[;prop]` list-member scanner
+/// (`marbhttp-header-secure/src/baggage.rs::BaggageMember`, `marbhttp-header-secure/src/baggage.rs::is_valid_baggage_value`).
+#[total]
+pub fn w12_baggage_members_scan_kernel(hdr: &[u8], max_members: usize) -> Option<usize>
+    requires { max_members ≥ 1 }
+    ensures { (c : ℕ) → result ≡ Some c → specs.w12_h1_bag_scan_spec c max_members ≡ true }
+{
+    let n = hdr.len();
+    let mut i: usize = 0;
+    let mut members: usize = 0;
+    'w12_bag_lp: while i < n {
+        if hdr[i] == b',' || hdr[i] == b' ' || hdr[i] == b'\t' {
+            i += 1;
+            continue;
+        }
+        let mut saw_eq = false;
+        let seg_start = i;
+        'w12_bag_seg: while i < n && hdr[i] != b',' {
+            let b = hdr[i];
+            if b == b'=' { saw_eq = true; }
+            if b < 0x20 || b >= 0x7F { return None; }
+            i += 1;
+        }
+        if !saw_eq || i == seg_start { return None; }
+        if members >= max_members { return None; }
+        members += 1;
+    }
+    Some(members)
+}
+
+
+
+/// Models RFC 6455 §5.2 WebSocket frame header decoder with RSV-zero, control-frame & minimal-length checks
+/// (`marbhttp-header-secure/src/websocket.rs::classify_ws_err`).
+#[total]
+pub fn w12_ws_frame_header_decode_kernel(wire: &[u8]) -> Option<(u8, bool, usize, usize)>
+    ensures { (op : ℕ) → (fin : Bool) → (hl : ℕ) → (pl : ℕ) → result ≡ Some (op, fin, hl, pl) → specs.w12_h1_ws_hdr_dec_spec hl (length wire.now) ≡ true }
+{
+    let n = wire.len();
+    if n < 2 { return None; }
+    let b0 = wire[0];
+    let b1 = wire[1];
+    if (b0 & 0x70) != 0 { return None; }
+    let fin = (b0 & 0x80) != 0;
+    let op = b0 & 0x0F;
+    if op == 3 || op == 4 || op == 5 || op == 6 || op == 7 || op > 10 {
+        return None;
+    }
+    let masked = (b1 & 0x80) != 0;
+    let l7 = (b1 & 0x7F) as usize;
+    let mut pos: usize = 2;
+    let plen: usize = if l7 <= 125 {
+        l7
+    } else if l7 == 126 {
+        if n < 4 { return None; }
+        let v = ((wire[2] as usize) << 8) | (wire[3] as usize);
+        if v <= 125 { return None; }
+        pos = 4;
+        v
+    } else {
+        if n < 10 || (wire[2] & 0x80) != 0 { return None; }
+        let v64: u64 = ((wire[2] as u64) << 56) | ((wire[3] as u64) << 48)
+            | ((wire[4] as u64) << 40) | ((wire[5] as u64) << 32)
+            | ((wire[6] as u64) << 24) | ((wire[7] as u64) << 16)
+            | ((wire[8] as u64) << 8) | (wire[9] as u64);
+        if v64 <= 65_535 || v64 > 0x7FFF_FFFF { return None; }
+        pos = 10;
+        v64 as usize
+    };
+    if op >= 8 && (!fin || plen > 125) { return None; }
+    if masked {
+        if n - pos < 4 { return None; }
+        pos += 4;
+    }
+    Some((op, fin, pos, plen))
+}
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FL_KEEP_ALIVE` parsing
+/// `Keep-Alive: timeout=N, max=M` connection reuse parameters.
+#[total]
+pub fn w12_h1_keepalive_timeout_max_parse_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12_h1_keepalive_timeout_max_parse_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut timeout_s: u64 = 0;
+    let mut max_reqs: u64 = 0;
+    let mut has_to: u64 = 0;
+    let mut has_mx: u64 = 0;
+    let mut i: usize = 0;
+    'w12_h1_ka_o: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 44 {
+            i += 1;
+            continue;
+        }
+        let mut kind: u8 = 0;
+        if n - i >= 8 && (hdr[i] == 116 || hdr[i] == 84) && hdr[i + 7] == 61 {
+            kind = 1;
+            if n - i >= 8 { i += 8; }
+        } else if n - i >= 4 && (hdr[i] == 109 || hdr[i] == 77) && hdr[i + 3] == 61 {
+            kind = 2;
+            if n - i >= 4 { i += 4; }
+        }
+        if kind != 0 {
+            let mut val: u64 = 0;
+            let mut digs: u64 = 0;
+            'w12_h1_ka_d: while i < n && hdr[i] >= 48 && hdr[i] <= 57 {
+                if val < 1000000 {
+                    val = val * 10 + ((hdr[i] - 48) as u64);
+                }
+                if digs < 16 { digs += 1; }
+                i += 1;
+            }
+            if digs > 0 {
+                if kind == 1 { timeout_s = val; has_to = 1; }
+                else { max_reqs = val; has_mx = 1; }
+            }
+        } else {
+            'w12_h1_ka_s: while i < n && hdr[i] != 44 {
+                i += 1;
+            }
+        }
+    }
+    (has_to << 41) | (has_mx << 40) | ((timeout_s & 1048575) << 20) | (max_reqs & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FramingState` classifying
+/// `Expect: 100-continue` vs unsupported expectation tokens (417).
+#[total]
+pub fn w12_h1_expect_100_continue_classify_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12_h1_expect_100_continue_classify_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut lo: usize = 0;
+    'w12_h1_ex_l: while lo < n && (hdr[lo] == 32 || hdr[lo] == 9) {
+        lo += 1;
+    }
+    let mut hi: usize = n;
+    'w12_h1_ex_r: while hi > lo && (hdr[hi - 1] == 32 || hdr[hi - 1] == 9) {
+        hi -= 1;
+    }
+    let tlen = hi - lo;
+    if tlen != 12 {
+        return 2; // 417 Expectation Failed
+    }
+    let pat: [u8; 12] = [49, 48, 48, 45, 99, 111, 110, 116, 105, 110, 117, 101];
+    let mut k: usize = 0;
+    'w12_h1_ex_c: while k < 12 {
+        let b = hdr[lo + k];
+        let low = if b >= 65 && b <= 90 { b + 32 } else { b };
+        if low != pat[k] {
+            return 2;
+        }
+        k += 1;
+    }
+    1
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FL_CONN_MASK` scanning
+/// `Upgrade:` protocol list for `websocket` or `h2c` with version slash.
+#[total]
+pub fn w12_h1_upgrade_protocol_token_scan_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12_h1_upgrade_protocol_token_scan_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut saw_ws: u64 = 0;
+    let mut saw_h2c: u64 = 0;
+    let mut protos: u64 = 0;
+    let mut bad: u64 = 0;
+    let mut i: usize = 0;
+    'w12_h1_up_o: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 44 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut slash_pos: usize = n;
+        'w12_h1_up_t: while i < n && hdr[i] != 44 && hdr[i] != 32 && hdr[i] != 9 {
+            let b = hdr[i];
+            if b <= 32 || b >= 127 {
+                bad = 1;
+            }
+            if b == 47 && slash_pos == n {
+                slash_pos = i;
+            }
+            i += 1;
+        }
+        let name_end = if slash_pos < i { slash_pos } else { i };
+        let tlen = name_end - start;
+        if tlen > 0 {
+            if protos < 64 { protos += 1; }
+            let c0 = hdr[start];
+            let l0 = if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 };
+            if tlen == 9 && l0 == 119 {
+                saw_ws = 1;
+            } else if tlen == 3 && l0 == 104 && hdr[start + 1] == 50 {
+                saw_h2c = 1;
+            }
+        }
+    }
+    (bad << 40) | (saw_ws << 36) | (saw_h2c << 32) | (protos & 255)
+}
+
+
+
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::is_cacheable_method` parsing
+/// an `Allow:` / `Access-Control-Allow-Methods:` comma list into a method bitmask.
+#[total]
+pub fn w12_h1_allow_methods_bitmask_scan_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12_h1_allow_methods_bitmask_scan_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut mask: u64 = 0;
+    let mut count: u64 = 0;
+    let mut i: usize = 0;
+    'w12_h1_am_o: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 44 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        'w12_h1_am_t: while i < n && hdr[i] != 44 && hdr[i] != 32 && hdr[i] != 9 {
+            i += 1;
+        }
+        let tlen = i - start;
+        if tlen > 0 {
+            if count < 64 { count += 1; }
+            let c0 = hdr[start];
+            if tlen == 3 && c0 == 71 { mask |= 1; } // GET
+            else if tlen == 4 && c0 == 72 { mask |= 2; } // HEAD
+            else if tlen == 4 && c0 == 80 { mask |= 4; } // POST
+            else if tlen == 3 && c0 == 80 { mask |= 8; } // PUT
+            else if tlen == 6 && c0 == 68 { mask |= 16; } // DELETE
+            else if tlen == 7 && c0 == 79 { mask |= 32; } // OPTIONS
+            else if tlen == 5 && c0 == 80 { mask |= 64; } // PATCH
+        }
+    }
+    ((count & 255) << 16) | (mask & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/proxy_status.rs::ProxyId` counting
+/// RFC 9110 `Via:` proxy hops and detecting loop-back pseudonym collisions.
+#[total]
+pub fn w12_h1_via_pseudonym_chain_depth_exec(via: &[u8], max_hops: usize) -> u64
+    ensures { specs.w12_h1_via_pseudonym_chain_depth_exec_spec (length via.now) max_hops result ≡ true }
+{
+    let n = via.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut hops: usize = 1;
+    let mut in_comment: u8 = 0;
+    let mut depth_err: u64 = 0;
+    let mut ver_dots: u64 = 0;
+    let mut i: usize = 0;
+    'w12_h1_via_lp: while i < n {
+        let b = via[i];
+        if in_comment != 0 {
+            if b == 41 {
+                in_comment = 0;
+            }
+        } else if b == 40 {
+            in_comment = 1;
+        } else if b == 44 {
+            if hops >= max_hops {
+                depth_err = 1;
+                break;
+            }
+            hops += 1;
+        } else if b == 46 && ver_dots < 255 {
+            ver_dots += 1;
+        } else if b < 32 && b != 9 {
+            depth_err = 2;
+            break;
+        }
+        i += 1;
+    }
+    if in_comment != 0 && depth_err == 0 {
+        depth_err = 3;
+    }
+    (depth_err << 32) | (((hops as u64) & 65535) << 16) | (ver_dots & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::calculate_age` parsing
+/// RFC 9110 `Retry-After` delta-seconds with cap enforcement.
+#[total]
+pub fn w12_h1_retry_after_delta_parse_exec(hdr: &[u8], max_secs: u64) -> u64
+    ensures { specs.w12_h1_retry_after_delta_parse_exec_spec (length hdr.now) max_secs result ≡ true }
+{
+    let n = hdr.len();
+    let mut i: usize = 0;
+    'w12_h1_ra_ws: while i < n && (hdr[i] == 32 || hdr[i] == 9) {
+        i += 1;
+    }
+    if i >= n {
+        return 0;
+    }
+    let mut val: u64 = 0;
+    let mut digs: u64 = 0;
+    let mut non_dig: u64 = 0;
+    'w12_h1_ra_d: while i < n {
+        let b = hdr[i];
+        if b >= 48 && b <= 57 {
+            if val <= 100000000 {
+                val = val * 10 + ((b - 48) as u64);
+            }
+            if digs < 32 { digs += 1; }
+        } else if b != 32 && b != 9 {
+            non_dig = 1;
+            break;
+        }
+        i += 1;
+    }
+    if non_dig != 0 || digs == 0 {
+        return 0;
+    }
+    let capped = if val > max_secs { max_secs } else { val };
+    (1u64 << 40) | (capped & 1099511627775)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/media.rs::ContentCoding` scanning
+/// `Accept-Charset` tokens for `utf-8`, `iso-8859-1`, and wildcard `*`.
+#[total]
+pub fn w12_h1_accept_charset_utf8_pref_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12_h1_accept_charset_utf8_pref_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut saw_utf8: u64 = 0;
+    let mut saw_latin1: u64 = 0;
+    let mut saw_star: u64 = 0;
+    let mut items: u64 = 0;
+    let mut i: usize = 0;
+    'w12_h1_ac_o: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 44 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        'w12_h1_ac_t: while i < n && hdr[i] != 44 && hdr[i] != 59 {
+            i += 1;
+        }
+        let tlen = i - start;
+        if tlen > 0 {
+            if items < 64 { items += 1; }
+            let c0 = hdr[start];
+            let l0 = if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 };
+            if tlen == 5 && l0 == 117 { saw_utf8 = 1; }
+            else if tlen == 10 && l0 == 105 { saw_latin1 = 1; }
+            else if tlen == 1 && l0 == 42 { saw_star = 1; }
+        }
+        'w12_h1_ac_q: while i < n && hdr[i] != 44 {
+            i += 1;
+        }
+    }
+    (saw_utf8 << 24) | (saw_latin1 << 20) | (saw_star << 16) | (items & 255)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/pool.rs::PoolKey::from_origin` parsing
+/// RFC 7838 `Alt-Svc: h3=":443"; ma=86400` entries and clear directive.
+#[total]
+pub fn w12_h1_alt_svc_entry_parse_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12_h1_alt_svc_entry_parse_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    if n == 5 && hdr[0] == 99 && hdr[1] == 108 && hdr[2] == 101 && hdr[3] == 97 && hdr[4] == 114 {
+        return 1u64 << 40; // Alt-Svc: clear
+    }
+    let mut h3_seen: u64 = 0;
+    let mut h2_seen: u64 = 0;
+    let mut entries: u64 = 0;
+    let mut ma_seen: u64 = 0;
+    let mut i: usize = 0;
+    'w12_h1_as_o: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 44 {
+            i += 1;
+            continue;
+        }
+        if n - i >= 3 && hdr[i] == 104 && hdr[i + 1] == 51 && hdr[i + 2] == 61 {
+            h3_seen = 1;
+            if entries < 64 { entries += 1; }
+        } else if n - i >= 3 && hdr[i] == 104 && hdr[i + 1] == 50 && hdr[i + 2] == 61 {
+            h2_seen = 1;
+            if entries < 64 { entries += 1; }
+        } else if n - i >= 3 && hdr[i] == 109 && hdr[i + 1] == 97 && hdr[i + 2] == 61 {
+            ma_seen = 1;
+        }
+        i += 1;
+    }
+    (h3_seen << 36) | (h2_seen << 32) | (ma_seen << 28) | (entries & 255)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/trailer_allowlist.rs::TrailerAllowlist`
+/// validating request `TE: trailers` header (RFC 9110 §10.1.4).
+#[total]
+pub fn w12_h1_te_trailers_header_validate_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12_h1_te_trailers_header_validate_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut saw_trailers: u64 = 0;
+    let mut saw_other: u64 = 0;
+    let mut toks: u64 = 0;
+    let mut i: usize = 0;
+    'w12_h1_te_o: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 44 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        'w12_h1_te_t: while i < n && hdr[i] != 44 && hdr[i] != 32 && hdr[i] != 9 {
+            i += 1;
+        }
+        let tlen = i - start;
+        if tlen > 0 {
+            if toks < 64 { toks += 1; }
+            let c0 = hdr[start];
+            let l0 = if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 };
+            if tlen == 8 && l0 == 116 {
+                saw_trailers = 1;
+            } else {
+                saw_other = 1;
+            }
+        }
+    }
+    (saw_trailers << 24) | (saw_other << 20) | (toks & 255)
+}
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::ExpiresHeader` validating
+/// RFC 9110 IMF-fixdate (`Day, DD Mon YYYY HH:MM:SS GMT`) wire structure.
+#[total]
+pub fn w12g_h1_date_rfc7231_imf_fixdate_validate_exec(date: &[u8]) -> u64
+    ensures { specs.w12g_h1_date_rfc7231_imf_fixdate_validate_exec_spec (length date.now) result ≡ true }
+{
+    let n = date.len();
+    if n != 29 {
+        return 0;
+    }
+    if date[3] != 44 || date[4] != 32 || date[7] != 32 || date[11] != 32
+        || date[16] != 32 || date[19] != 58 || date[22] != 58 || date[25] != 32
+        || date[26] != 71 || date[27] != 77 || date[28] != 84
+    {
+        return 0;
+    }
+    let dig_pos: [usize; 12] = [5, 6, 12, 13, 14, 15, 17, 18, 20, 21, 23, 24];
+    let mut bad: u64 = 0;
+    let mut sum_digs: u64 = 0;
+    let mut k: usize = 0;
+    'w12g_h1_dt: while k < 12 {
+        let b = date[dig_pos[k]];
+        if b < 48 || b > 57 {
+            bad = 1;
+            break;
+        }
+        if sum_digs < 255 { sum_digs += (b - 48) as u64; }
+        k += 1;
+    }
+    if bad != 0 { return 0; }
+    let hh = ((date[17] - 48) as u64) * 10 + ((date[18] - 48) as u64);
+    let mm = ((date[20] - 48) as u64) * 10 + ((date[21] - 48) as u64);
+    let ss = ((date[23] - 48) as u64) * 10 + ((date[24] - 48) as u64);
+    if hh > 23 || mm > 59 || ss > 60 { return 0; }
+    (1u64 << 32) | (hh << 16) | (mm << 8) | ss
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/proxy_status.rs::is_sfv_token_str`
+/// scanning W3C `Server-Timing: db;dur=53, app;dur=47.2` entries.
+#[total]
+pub fn w12g_h1_server_timing_metrics_scan_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12g_h1_server_timing_metrics_scan_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut metrics: u64 = 0;
+    let mut dur_cnt: u64 = 0;
+    let mut desc_cnt: u64 = 0;
+    let mut in_q: u8 = 0;
+    let mut i: usize = 0;
+    'w12g_h1_st: while i < n {
+        let b = hdr[i];
+        if in_q != 0 {
+            if b == 34 { in_q = 0; }
+        } else if b == 34 {
+            in_q = 1;
+        } else if b == 44 {
+            if metrics < 65535 { metrics += 1; }
+        } else if b == 100 && n - i >= 4 && hdr[i + 1] == 117 && hdr[i + 2] == 114 && hdr[i + 3] == 61 {
+            if dur_cnt < 65535 { dur_cnt += 1; }
+        } else if b == 100 && n - i >= 5 && hdr[i + 1] == 101 && hdr[i + 2] == 115 && hdr[i + 3] == 99 && hdr[i + 4] == 61 {
+            if desc_cnt < 65535 { desc_cnt += 1; }
+        }
+        i += 1;
+    }
+    if n > 0 && metrics < 65535 { metrics += 1; }
+    ((metrics & 65535) << 32) | ((dur_cnt & 65535) << 16) | (desc_cnt & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FusedScan` validating
+/// W3C `traceparent: 00-<32hex>-<16hex>-<2hex>` fixed 55-byte format.
+#[total]
+pub fn w12g_h1_traceparent_w3c_validate_exec(tp: &[u8]) -> u64
+    ensures { specs.w12g_h1_traceparent_w3c_validate_exec_spec (length tp.now) result ≡ true }
+{
+    if tp.len() != 55 {
+        return 0;
+    }
+    if tp[2] != 45 || tp[35] != 45 || tp[52] != 45 {
+        return 0;
+    }
+    let mut non_zero_trace: u64 = 0;
+    let mut non_zero_span: u64 = 0;
+    let mut i: usize = 0;
+    'w12g_h1_tp: while i < 55 {
+        if i != 2 && i != 35 && i != 52 {
+            let b = tp[i];
+            let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102);
+            if !ok {
+                return 0;
+            }
+            if b != 48 {
+                if i >= 3 && i < 35 { non_zero_trace = 1; }
+                else if i >= 36 && i < 52 { non_zero_span = 1; }
+            }
+        }
+        i += 1;
+    }
+    if non_zero_trace == 0 || non_zero_span == 0 {
+        return 0;
+    }
+    let sampled = if tp[54] == 49 || tp[54] == 51 || tp[54] == 53 { 1u64 } else { 0u64 };
+    (1u64 << 32) | (sampled << 16) | ((tp[0] as u64) << 8) | (tp[1] as u64)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::RevalidationHeaders` scanning
+/// `If-None-Match:` comma-separated ETag list for `*` or target ETag match.
+#[total]
+pub fn w12g_h1_if_none_match_list_scan_exec(hdr: &[u8], target_tag: &[u8]) -> u64
+    ensures { specs.w12g_h1_if_none_match_list_scan_exec_spec (length hdr.now) (length target_tag.now) result ≡ true }
+{
+    let n = hdr.len();
+    let tlen = target_tag.len();
+    if n == 1 && hdr[0] == 42 {
+        return 1u64 << 40; // wildcard matches any representation
+    }
+    let mut tags: u64 = 0;
+    let mut matched: u64 = 0;
+    let mut i: usize = 0;
+    'w12g_h1_inm_o: while i < n {
+        if hdr[i] != 34 {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let start = i;
+        'w12g_h1_inm_q: while i < n && hdr[i] != 34 {
+            i += 1;
+        }
+        let end = i;
+        if i < n && hdr[i] == 34 { i += 1; }
+        if tags < 65535 { tags += 1; }
+        if end - start == tlen && matched == 0 {
+            let mut ok: u8 = 1;
+            let mut j: usize = 0;
+            'w12g_h1_inm_eq: while j < tlen {
+                if hdr[start + j] != target_tag[j] {
+                    ok = 0;
+                    break;
+                }
+                j += 1;
+            }
+            if ok == 1 { matched = 1; }
+        }
+    }
+    (matched << 32) | (tags & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FramingState` validating
+/// RFC 6455 `Sec-WebSocket-Key` exact 24-char base64 encoding of 16 nonce bytes.
+#[total]
+pub fn w12g_h1_websocket_key_24b64_validate_exec(key: &[u8]) -> u64
+    ensures { specs.w12g_h1_websocket_key_24b64_validate_exec_spec (length key.now) result ≡ true }
+{
+    if key.len() != 24 {
+        return 0;
+    }
+    if key[22] != 61 || key[23] != 61 {
+        return 0;
+    }
+    let mut bad: u64 = 0;
+    let mut h: u64 = 2166136261;
+    let mut i: usize = 0;
+    'w12g_h1_wsk: while i < 22 {
+        let b = key[i];
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 43 || b == 47;
+        if !ok {
+            bad = 1;
+            break;
+        }
+        h = (h ^ (b as u64)).wrapping_mul(16777619);
+        i += 1;
+    }
+    if bad != 0 { return 0; }
+    (1u64 << 32) | (h & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/header_map.rs::HeaderMap` enforcing
+/// W3C Baggage limits (max 180 list-members and 8192 total bytes).
+#[total]
+pub fn w12g_h1_baggage_list_member_cap_exec(hdr: &[u8], max_members: usize) -> u64
+    ensures { specs.w12g_h1_baggage_list_member_cap_exec_spec (length hdr.now) max_members result ≡ true }
+{
+    let n = hdr.len();
+    if n == 0 || n > 8192 {
+        return 0;
+    }
+    let mut members: usize = 0;
+    let mut props: u64 = 0;
+    let mut bad: u64 = 0;
+    let mut i: usize = 0;
+    'w12g_h1_bg_o: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 44 {
+            i += 1;
+            continue;
+        }
+        let mut saw_eq: u8 = 0;
+        'w12g_h1_bg_m: while i < n && hdr[i] != 44 {
+            let b = hdr[i];
+            if b < 32 || b == 127 { bad = 1; break; }
+            if b == 61 { saw_eq = 1; }
+            if b == 59 && props < 65535 { props += 1; }
+            i += 1;
+        }
+        if bad != 0 || saw_eq == 0 {
+            if bad == 0 { bad = 2; }
+            break;
+        }
+        if members >= max_members {
+            bad = 3;
+            break;
+        }
+        members += 1;
+    }
+    (bad << 40) | (((members as u64) & 65535) << 20) | (props & 1048575)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::CacheRequest` scanning
+/// RFC 7240 `Prefer:` tokens (`respond-async`, `return=minimal`, `wait=N`).
+#[total]
+pub fn w12g_h1_prefer_header_directives_scan_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12g_h1_prefer_header_directives_scan_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut flags: u64 = 0;
+    let mut wait_s: u64 = 0;
+    let mut i: usize = 0;
+    'w12g_h1_pf_o: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 44 || hdr[i] == 59 {
+            i += 1;
+            continue;
+        }
+        if n - i >= 13 && hdr[i] == 114 && hdr[i + 7] == 45 && hdr[i + 8] == 97 {
+            flags |= 1; // respond-async
+            if n - i >= 13 { i += 13; }
+        } else if n - i >= 5 && hdr[i] == 119 && hdr[i + 1] == 97 && hdr[i + 2] == 105 && hdr[i + 3] == 116 && hdr[i + 4] == 61 {
+            flags |= 2;
+            if n - i >= 5 { i += 5; }
+            let mut v: u64 = 0;
+            'w12g_h1_pf_d: while i < n && hdr[i] >= 48 && hdr[i] <= 57 {
+                if v < 86400 { v = v * 10 + ((hdr[i] - 48) as u64); }
+                i += 1;
+            }
+            wait_s = v;
+        } else {
+            i += 1;
+        }
+    }
+    (flags << 24) | (wait_s & 16777215)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/media.rs::ContentCoding` auditing
+/// `Content-Encoding` coding stack depth against decompression-bomb chaining.
+#[total]
+pub fn w12g_h1_content_encoding_stack_depth_exec(hdr: &[u8], max_layers: usize) -> u64
+    ensures { specs.w12g_h1_content_encoding_stack_depth_exec_spec (length hdr.now) max_layers result ≡ true }
+{
+    let n = hdr.len();
+    let mut layers: usize = 0;
+    let mut unknown: u64 = 0;
+    let mut too_deep: u64 = 0;
+    let mut mask: u64 = 0;
+    let mut i: usize = 0;
+    'w12g_h1_ce_o: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 44 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        'w12g_h1_ce_t: while i < n && hdr[i] != 44 && hdr[i] != 32 && hdr[i] != 9 {
+            i += 1;
+        }
+        let tlen = i - start;
+        if tlen > 0 {
+            if layers >= max_layers {
+                too_deep = 1;
+                break;
+            }
+            layers += 1;
+            let c0 = hdr[start];
+            let l0 = if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 };
+            if tlen == 4 && l0 == 103 { mask |= 1; }
+            else if tlen == 2 && l0 == 98 { mask |= 2; }
+            else if tlen == 4 && l0 == 122 { mask |= 4; }
+            else if tlen == 7 && l0 == 100 { mask |= 8; }
+            else if unknown < 64 { unknown += 1; }
+        }
+    }
+    (too_deep << 40) | ((unknown & 255) << 28) | ((mask & 255) << 16) | ((layers as u64) & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/validate.rs::FramingState` checking
+/// `Upgrade-Insecure-Requests: 1` and `Sec-Fetch-Mode` security headers.
+#[total]
+pub fn w12g_h1_upgrade_insecure_requests_check_exec(uir: &[u8], fetch_mode: &[u8]) -> u64
+    ensures { specs.w12g_h1_upgrade_insecure_requests_check_exec_spec (length uir.now) (length fetch_mode.now) result ≡ true }
+{
+    let ulen = uir.len();
+    let flen = fetch_mode.len();
+    let mut want_https: u64 = 0;
+    if ulen == 1 && uir[0] == 49 {
+        want_https = 1;
+    }
+    let mut mode_hash: u64 = 2166136261;
+    let mut bad: u64 = 0;
+    let mut i: usize = 0;
+    'w12g_h1_uir: while i < flen {
+        let b = fetch_mode[i];
+        if !((b >= 97 && b <= 122) || b == 45) {
+            bad = 1;
+            break;
+        }
+        mode_hash = (mode_hash ^ (b as u64)).wrapping_mul(16777619);
+        i += 1;
+    }
+    (want_https << 40) | (bad << 36) | (mode_hash & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::CacheResponse` classifying
+/// RFC 9110 `Accept-Ranges:` response tokens (`marbhttp-header-secure/src/cache.rs::bytes` vs `none`).
+#[total]
+pub fn w12g_h1_accept_ranges_unit_classify_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12g_h1_accept_ranges_unit_classify_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut lo: usize = 0;
+    'w12g_h1_ar_l: while lo < n && (hdr[lo] == 32 || hdr[lo] == 9) {
+        lo += 1;
+    }
+    let mut hi: usize = n;
+    'w12g_h1_ar_r: while hi > lo && (hdr[hi - 1] == 32 || hdr[hi - 1] == 9) {
+        hi -= 1;
+    }
+    let tlen = hi - lo;
+    if tlen == 5 && hdr[lo] == 98 && hdr[lo + 1] == 121 && hdr[lo + 2] == 116 && hdr[lo + 3] == 101 && hdr[lo + 4] == 115 {
+        return 1; // bytes
+    }
+    if tlen == 4 && hdr[lo] == 110 && hdr[lo + 1] == 111 && hdr[lo + 2] == 110 && hdr[lo + 3] == 101 {
+        return 2; // none
+    }
+    0
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/uri.rs::scheme_valid` classifying
+/// `Location:` header values into absolute, scheme-relative, or path-relative.
+#[total]
+pub fn w12g_h1_location_redirect_relative_classify_exec(loc: &[u8]) -> u64
+    ensures { specs.w12g_h1_location_redirect_relative_classify_exec_spec (length loc.now) result ≡ true }
+{
+    let n = loc.len();
+    if n == 0 || n > 8192 {
+        return 0;
+    }
+    let mut has_ctl: u64 = 0;
+    let mut colon_pos: usize = n;
+    let mut i: usize = 0;
+    'w12g_h1_loc: while i < n {
+        let b = loc[i];
+        if b <= 32 || b >= 127 {
+            has_ctl = 1;
+            break;
+        }
+        if b == 58 && colon_pos == n {
+            colon_pos = i;
+        }
+        i += 1;
+    }
+    if has_ctl != 0 { return 0; }
+    let kind: u64 = if n >= 2 && loc[0] == 47 && loc[1] == 47 {
+        2 // scheme-relative //host/path
+    } else if loc[0] == 47 {
+        1 // origin-relative /path
+    } else if colon_pos > 0 && colon_pos < 12 {
+        3 // absolute URI scheme://...
+    } else {
+        4 // relative path
+    };
+    (kind << 32) | ((n as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/media.rs::parse_media_cand` scanning
+/// RFC 8288 `Link: <uri>; rel=preload; as=style` entries for Early Hints (103).
+#[total]
+pub fn w12g_h1_link_preload_rel_extract_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12g_h1_link_preload_rel_extract_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut links: u64 = 0;
+    let mut preloads: u64 = 0;
+    let mut in_angle: u8 = 0;
+    let mut i: usize = 0;
+    'w12g_h1_lk: while i < n {
+        let b = hdr[i];
+        if in_angle != 0 {
+            if b == 62 { in_angle = 0; }
+        } else if b == 60 {
+            in_angle = 1;
+            if links < 65535 { links += 1; }
+        } else if b == 112 && n - i >= 7 && hdr[i + 1] == 114 && hdr[i + 2] == 101
+            && hdr[i + 3] == 108 && hdr[i + 4] == 111 && hdr[i + 5] == 97 && hdr[i + 6] == 100
+        {
+            if preloads < 65535 { preloads += 1; }
+        }
+        i += 1;
+    }
+    ((links & 65535) << 16) | (preloads & 65535)
+}
+
+pub mod w12_mut_slice_kernels {
+    /// Models RFC 9112 §3 HTTP/1.1 request-line (`<METHOD> <TARGET> HTTP/1.1\r\n`) encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/http1_encode.rs::http1_req_version_bytes`, `marbhttp-header-secure/src/http1_encode.rs::write_hdr_direct`).
+    #[total]
+    pub fn w12_http1_request_line_encode_into(
+        method: &[u8],
+        target: &[u8],
+        is_http10: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h1_reqline_enc_spec w (length out.old) ≡ true }
+    {
+        let ml = method.len();
+        let tl = target.len();
+        let cap = out.len();
+        if ml == 0 || tl == 0 || cap < 12 || ml > cap - 12 || tl > cap - 12 - ml {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_h1rl_m: while i < ml {
+            let b = method[i];
+            if b <= 0x20 || b >= 0x7F || pos >= cap { return None; }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if pos >= cap { return None; }
+        out[pos] = b' ';
+        pos += 1;
+        let mut j: usize = 0;
+        'w12_h1rl_t: while j < tl {
+            let b = target[j];
+            if b <= 0x20 || b >= 0x7F || pos >= cap { return None; }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        if cap - pos < 11 { return None; }
+        let ver: [u8; 11] = if is_http10 { *b" HTTP/1.0\r\n" } else { *b" HTTP/1.1\r\n" };
+        out[pos] = ver[0]; out[pos + 1] = ver[1]; out[pos + 2] = ver[2]; out[pos + 3] = ver[3];
+        out[pos + 4] = ver[4]; out[pos + 5] = ver[5]; out[pos + 6] = ver[6]; out[pos + 7] = ver[7];
+        out[pos + 8] = ver[8]; out[pos + 9] = ver[9]; out[pos + 10] = ver[10];
+        pos += 11;
+        Some(pos)
+    }
+    /// Models RFC 9112 §4 HTTP/1.1 status-line (`HTTP/1.1 <3-digit> <reason>\r\n`) encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/http1_encode.rs::write_hdr_direct`).
+    #[total]
+    pub fn w12_http1_status_line_encode_into(
+        status: u16,
+        reason: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h1_stline_enc_spec w (length out.old) ≡ true }
+    {
+        let rl = reason.len();
+        let cap = out.len();
+        if status < 100 || status > 599 || cap < 15 || rl > cap - 15 {
+            return None;
+        }
+        let pfx: [u8; 9] = *b"HTTP/1.1 ";
+        out[0] = pfx[0]; out[1] = pfx[1]; out[2] = pfx[2]; out[3] = pfx[3];
+        out[4] = pfx[4]; out[5] = pfx[5]; out[6] = pfx[6]; out[7] = pfx[7];
+        out[8] = pfx[8];
+        out[9] = b'0' + ((status / 100) % 10) as u8;
+        out[10] = b'0' + ((status / 10) % 10) as u8;
+        out[11] = b'0' + (status % 10) as u8;
+        out[12] = b' ';
+        let mut pos: usize = 13;
+        let mut i: usize = 0;
+        'w12_h1sl_r: while i < rl {
+            let b = reason[i];
+            if (b < 0x20 && b != b'\t') || b == 0x7F || pos >= cap {
+                return None;
+            }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < 2 { return None; }
+        out[pos] = b'\r';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        Some(pos)
+    }
+    /// Models RFC 9112 §5 HTTP/1.1 field-line (`<name>: <value>\r\n`) CRLF-injection-free encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/http1_encode.rs::validate_one_header`, `marbhttp-header-secure/src/http1_encode.rs::write_hdr_direct`).
+    #[total]
+    pub fn w12_http1_header_line_encode_into(
+        name: &[u8],
+        val: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h1_hdr_enc_spec w (length out.old) ≡ true }
+    {
+        let nl = name.len();
+        let vl = val.len();
+        let cap = out.len();
+        if nl == 0 || cap < 4 || nl > cap - 4 || vl > cap - 4 - nl {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_h1hl_n: while i < nl {
+            let b = name[i];
+            if b <= 0x20 || b >= 0x7F || b == b':' || pos >= cap { return None; }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < 2 { return None; }
+        out[pos] = b':';
+        out[pos + 1] = b' ';
+        pos += 2;
+        let mut j: usize = 0;
+        'w12_h1hl_v: while j < vl {
+            let b = val[j];
+            if b == b'\r' || b == b'\n' || b == 0 || pos >= cap { return None; }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        if cap - pos < 2 { return None; }
+        out[pos] = b'\r';
+        out[pos + 1] = b'\n';
+        pos += 2;
+        Some(pos)
+    }
+    /// Models RFC 9218 `Priority: u=<0..7>[, i]` SFV header encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/priority.rs::Item`, `marbhttp-header-secure/src/priority.rs::Params`).
+    #[total]
+    pub fn w12_rfc9218_priority_sfv_encode_into(
+        urgency: u8,
+        incremental: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h1_prio_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if urgency > 7 || cap < 3 { return None; }
+        out[0] = b'u';
+        out[1] = b'=';
+        out[2] = b'0' + urgency;
+        if incremental {
+            if cap < 6 { return None; }
+            out[3] = b',';
+            out[4] = b' ';
+            out[5] = b'i';
+            Some(6)
+        } else {
+            Some(3)
+        }
+    }
+    /// Models W3C `Server-Timing: <name>;dur=<ms>` metric encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/server_timing.rs::ServerTimingMetric`, `marbhttp-header-secure/src/server_timing.rs::write_validated`).
+    #[total]
+    pub fn w12_server_timing_metric_encode_into(
+        name: &[u8],
+        dur_ms: u32,
+        has_dur: bool,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h1_st_enc_spec w (length out.old) ≡ true }
+    {
+        let nl = name.len();
+        let cap = out.len();
+        if nl == 0 || nl > cap { return None; }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_stm_n: while i < nl {
+            let b = name[i];
+            if b <= 0x20 || b >= 0x7F || b == b';' || b == b',' || pos >= cap { return None; }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if has_dur {
+            if cap - pos < 15 { return None; }
+            out[pos] = b';'; out[pos + 1] = b'd'; out[pos + 2] = b'u'; out[pos + 3] = b'r'; out[pos + 4] = b'=';
+            pos += 5;
+            let d = dur_ms;
+            if d >= 100_000 { out[pos] = b'0' + ((d / 100_000) % 10) as u8; pos += 1; }
+            if d >= 10_000 { out[pos] = b'0' + ((d / 10_000) % 10) as u8; pos += 1; }
+            if d >= 1_000 { out[pos] = b'0' + ((d / 1_000) % 10) as u8; pos += 1; }
+            if d >= 100 { out[pos] = b'0' + ((d / 100) % 10) as u8; pos += 1; }
+            if d >= 10 { out[pos] = b'0' + ((d / 10) % 10) as u8; pos += 1; }
+            out[pos] = b'0' + (d % 10) as u8;
+            pos += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 6455 §5.2 WebSocket frame header (2/4/10B + optional 4B masking key) + payload encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/websocket.rs::WS_GUID`, `marbhttp-header-secure/src/websocket.rs::push_bytes`).
+    #[total]
+    pub fn w12_ws_frame_header_encode_into(
+        fin: bool,
+        opcode: u8,
+        masked: bool,
+        mask_key: u32,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h1_ws_hdr_enc_spec w (length out.old) ≡ true }
+    {
+        let plen = payload.len();
+        let cap = out.len();
+        if opcode > 15 { return None; }
+        if opcode >= 8 && (!fin || plen > 125) { return None; }
+        let len_extra: usize = if plen <= 125 { 0 } else if plen <= 65_535 { 2 } else { 8 };
+        let mask_extra: usize = if masked { 4 } else { 0 };
+        let hdr_len = 2 + len_extra + mask_extra;
+        if hdr_len > cap || plen > cap - hdr_len { return None; }
+        out[0] = (if fin { 0x80 } else { 0x00 }) | opcode;
+        let mbit: u8 = if masked { 0x80 } else { 0x00 };
+        let mut pos: usize = 2;
+        if plen <= 125 {
+            out[1] = mbit | (plen as u8);
+        } else if plen <= 65_535 {
+            out[1] = mbit | 126;
+            out[2] = ((plen >> 8) & 0xFF) as u8;
+            out[3] = (plen & 0xFF) as u8;
+            pos = 4;
+        } else {
+            out[1] = mbit | 127;
+            let p64 = plen as u64;
+            out[2] = ((p64 >> 56) & 0xFF) as u8;
+            out[3] = ((p64 >> 48) & 0xFF) as u8;
+            out[4] = ((p64 >> 40) & 0xFF) as u8;
+            out[5] = ((p64 >> 32) & 0xFF) as u8;
+            out[6] = ((p64 >> 24) & 0xFF) as u8;
+            out[7] = ((p64 >> 16) & 0xFF) as u8;
+            out[8] = ((p64 >> 8) & 0xFF) as u8;
+            out[9] = (p64 & 0xFF) as u8;
+            pos = 10;
+        }
+        let mk: [u8; 4] = [
+            ((mask_key >> 24) & 0xFF) as u8,
+            ((mask_key >> 16) & 0xFF) as u8,
+            ((mask_key >> 8) & 0xFF) as u8,
+            (mask_key & 0xFF) as u8,
+        ];
+        if masked {
+            out[pos] = mk[0];
+            out[pos + 1] = mk[1];
+            out[pos + 2] = mk[2];
+            out[pos + 3] = mk[3];
+            pos += 4;
+        }
+        let mut i: usize = 0;
+        'w12_wsf_cp: while i < plen {
+            if pos >= cap { return None; }
+            let b = if masked { payload[i] ^ mk[i & 3] } else { payload[i] };
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 6455 §5.3 in-place WebSocket 4-byte cyclic XOR masking on `&mut [u8]`
+    /// (`marbhttp-header-secure/src/websocket.rs::WS_GUID`).
+    #[total]
+    pub fn w12_ws_payload_mask_xor_in_place(mask_key: u32, buf: &mut [u8]) -> usize
+        ensures { specs.w12_h1_ws_mask_spec result (length buf.old) ≡ true }
+    {
+        let n = buf.len();
+        let mk: [u8; 4] = [
+            ((mask_key >> 24) & 0xFF) as u8,
+            ((mask_key >> 16) & 0xFF) as u8,
+            ((mask_key >> 8) & 0xFF) as u8,
+            (mask_key & 0xFF) as u8,
+        ];
+        let mut i: usize = 0;
+        'w12_wsm_lp: while i < n {
+            buf[i] ^= mk[i & 3];
+            i += 1;
+        }
+        i
+    }
+    pub fn w12_h1_request_line_encode_into_slice(method: &[u8], target: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_h1_request_line_encode_into_slice_spec (length method.now) (length target.now) (length out.old) result ≡ true }
+    {
+        let mlen = method.len();
+        let tlen = target.len();
+        let olen = out.len();
+        if mlen == 0 || tlen == 0 || olen < 12 || mlen > olen - 12 || tlen > olen - 12 - mlen {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12_h1_rle_m: while i < mlen {
+            let b = method[i];
+            if b < 65 || b > 90 {
+                return 0;
+            }
+            if w < olen { out[w] = b; w += 1; }
+            i += 1;
+        }
+        if w < olen { out[w] = 32; w += 1; }
+        let mut j: usize = 0;
+        'w12_h1_rle_t: while j < tlen {
+            let b = target[j];
+            if b <= 32 || b >= 127 {
+                return 0;
+            }
+            if w < olen { out[w] = b; w += 1; }
+            j += 1;
+        }
+        let ver: [u8; 11] = [32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10];
+        let mut k: usize = 0;
+        'w12_h1_rle_v: while k < 11 {
+            if w < olen { out[w] = ver[k]; w += 1; }
+            k += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12_h1_response_status_encode_into_slice(status: u16, reason: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_h1_response_status_encode_into_slice_spec status (length reason.now) (length out.old) result ≡ true }
+    {
+        let rlen = reason.len();
+        let olen = out.len();
+        if status < 100 || status > 599 || olen < 15 || rlen > olen - 15 {
+            return 0;
+        }
+        let pfx: [u8; 9] = [72, 84, 84, 80, 47, 49, 46, 49, 32];
+        let mut w: usize = 0;
+        let mut k: usize = 0;
+        'w12_h1_rse_p: while k < 9 {
+            if w < olen { out[w] = pfx[k]; w += 1; }
+            k += 1;
+        }
+        if olen - w >= 4 {
+            out[w] = 48 + ((status / 100) as u8);
+            out[w + 1] = 48 + (((status / 10) % 10) as u8);
+            out[w + 2] = 48 + ((status % 10) as u8);
+            out[w + 3] = 32;
+            w += 4;
+        }
+        let mut i: usize = 0;
+        'w12_h1_rse_r: while i < rlen {
+            let b = reason[i];
+            if (b < 32 && b != 9) || b == 127 {
+                return 0;
+            }
+            if w < olen { out[w] = b; w += 1; }
+            i += 1;
+        }
+        if olen - w >= 2 {
+            out[w] = 13;
+            out[w + 1] = 10;
+            w += 2;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12_h1_content_disposition_filename_extract_into_slice(hdr: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_h1_content_disposition_filename_extract_into_slice_spec (length hdr.now) (length out.old) result ≡ true }
+    {
+        let n = hdr.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut found: u64 = 0;
+        let mut stripped_sep: u64 = 0;
+        let mut i: usize = 0;
+        'w12_h1_cd_find: while n - i >= 9 {
+            if hdr[i] == 102 && hdr[i + 1] == 105 && hdr[i + 2] == 108 && hdr[i + 3] == 101
+                && hdr[i + 4] == 110 && hdr[i + 5] == 97 && hdr[i + 6] == 109 && hdr[i + 7] == 101
+                && hdr[i + 8] == 61
+            {
+                found = 1;
+                if n - i >= 9 { i += 9; }
+                break;
+            }
+            i += 1;
+        }
+        if found == 1 {
+            let quoted = if i < n && hdr[i] == 34 { 1u8 } else { 0u8 };
+            if quoted != 0 { i += 1; }
+            'w12_h1_cd_cp: while i < n {
+                let b = hdr[i];
+                if quoted != 0 && b == 34 { break; }
+                if quoted == 0 && (b == 59 || b == 32) { break; }
+                if b == 47 || b == 92 || b == 0 {
+                    if stripped_sep < 65535 { stripped_sep += 1; }
+                } else if w < olen {
+                    out[w] = b;
+                    w += 1;
+                }
+                i += 1;
+            }
+        }
+        (found << 40) | ((stripped_sep & 65535) << 20) | ((w as u64) & 1048575)
+    }
+    pub fn w12g_h1_forwarded_rfc7239_encode_into_slice(client_ip: &[u8], is_https: u8, out: &mut [u8]) -> u64
+        ensures { specs.w12g_h1_forwarded_rfc7239_encode_into_slice_spec (length client_ip.now) is_https (length out.old) result ≡ true }
+    {
+        let ilen = client_ip.len();
+        let olen = out.len();
+        if ilen == 0 || ilen > 64 || olen < 18 || ilen > olen - 18 {
+            return 0;
+        }
+        out[0] = 102;
+        out[1] = 111;
+        out[2] = 114;
+        out[3] = 61;
+        let mut w: usize = 4;
+        let mut i: usize = 0;
+        'w12g_h1_fw_ip: while i < ilen {
+            let b = client_ip[i];
+            let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || b == 46 || b == 58 || b == 91 || b == 93 || b == 34;
+            if !ok { return 0; }
+            if w < olen { out[w] = b; w += 1; }
+            i += 1;
+        }
+        let pfx: [u8; 11] = [59, 112, 114, 111, 116, 111, 61, 104, 116, 116, 112];
+        let mut k: usize = 0;
+        'w12g_h1_fw_pr: while k < 11 {
+            if w < olen { out[w] = pfx[k]; w += 1; }
+            k += 1;
+        }
+        if is_https != 0 && w < olen {
+            out[w] = 115;
+            w += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12g_h1_max_forwards_decrement_encode_into_slice(val: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12g_h1_max_forwards_decrement_encode_into_slice_spec (length val.now) (length out.old) result ≡ true }
+    {
+        let n = val.len();
+        let olen = out.len();
+        if n == 0 || n > 5 || olen < 5 {
+            return 0;
+        }
+        let mut num: u64 = 0;
+        let mut i: usize = 0;
+        'w12g_h1_mf_p: while i < n {
+            let b = val[i];
+            if b < 48 || b > 57 { return 0; }
+            num = num * 10 + ((b - 48) as u64);
+            i += 1;
+        }
+        if num == 0 {
+            out[0] = 48;
+            return (2u64 << 32) | 1; // terminal hop
+        }
+        let next_v = num - 1;
+        let mut tmp: [u8; 5] = [0; 5];
+        let mut nd: usize = 0;
+        let mut v = next_v;
+        if v == 0 {
+            tmp[0] = 48;
+            nd = 1;
+        } else {
+            'w12g_h1_mf_d: while v > 0 && nd < 5 {
+                tmp[nd] = 48 + ((v % 10) as u8);
+                nd += 1;
+                v /= 10;
+            }
+        }
+        let mut w: usize = 0;
+        'w12g_h1_mf_c: while w < nd {
+            out[w] = tmp[nd - 1 - w];
+            w += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+}

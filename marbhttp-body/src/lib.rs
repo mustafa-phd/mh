@@ -2851,26 +2851,30 @@ impl UniformChunkMatcher {
         (de, w)
     }
     #[inline(always)]
+    fn try_copy_n<const N: usize, const CHECK_LIMIT: bool>(self, buf: &mut [u8], de: usize, w: usize, sz: usize, rem_max: &mut u64) -> Option<(usize, usize)> {
+        let (span, dec) = (self.step * N, (sz as u64) * (N as u64));
+        if buf.len() - de < span + 2 || (CHECK_LIMIT && dec > *rem_max) || !self.matches_n::<N>(&buf[de..de + span]) {
+            return None;
+        }
+        *rem_max -= dec;
+        Some(Self::copy_n::<N>(buf, de, w, self.p0, self.step, sz))
+    }
+    #[inline(always)]
     fn scan_uniform_run_in_place<const CHECK_LIMIT: bool>(self, buf: &mut [u8], mut de: usize, mut w: usize, sz: usize, rem_max: &mut u64) -> (usize, usize) {
-        let (p0, step, len, sz64) = (self.p0, self.step, buf.len(), sz as u64);
         if !self.valid_step(sz) {
             return (de, w);
         }
-        while len - de >= step * 8 + 2 && (!CHECK_LIMIT || sz64 * 8 <= *rem_max) && self.matches_n::<8>(&buf[de..de + step * 8]) {
-            *rem_max -= sz64 * 8;
-            (de, w) = Self::copy_n::<8>(buf, de, w, p0, step, sz);
+        while let Some(next) = self.try_copy_n::<8, CHECK_LIMIT>(buf, de, w, sz, rem_max) {
+            (de, w) = next;
         }
-        if len - de >= step * 4 + 2 && (!CHECK_LIMIT || sz64 * 4 <= *rem_max) && self.matches_n::<4>(&buf[de..de + step * 4]) {
-            *rem_max -= sz64 * 4;
-            (de, w) = Self::copy_n::<4>(buf, de, w, p0, step, sz);
+        if let Some(next) = self.try_copy_n::<4, CHECK_LIMIT>(buf, de, w, sz, rem_max) {
+            (de, w) = next;
         }
-        if len - de >= step * 2 + 2 && (!CHECK_LIMIT || sz64 * 2 <= *rem_max) && self.matches_n::<2>(&buf[de..de + step * 2]) {
-            *rem_max -= sz64 * 2;
-            (de, w) = Self::copy_n::<2>(buf, de, w, p0, step, sz);
+        if let Some(next) = self.try_copy_n::<2, CHECK_LIMIT>(buf, de, w, sz, rem_max) {
+            (de, w) = next;
         }
-        if len - de >= step + 2 && (!CHECK_LIMIT || sz64 <= *rem_max) && self.matches_n::<1>(&buf[de..de + step]) {
-            *rem_max -= sz64;
-            (de, w) = Self::copy_n::<1>(buf, de, w, p0, step, sz);
+        if let Some(next) = self.try_copy_n::<1, CHECK_LIMIT>(buf, de, w, sz, rem_max) {
+            (de, w) = next;
         }
         (de, w)
     }
@@ -3609,6 +3613,13 @@ impl ChunkedPullCore {
             }
         }
     }
+    #[inline(always)]
+    fn finish_in_place_end<const ONESHOT: bool>(&mut self, base: u64, tot: u64, written: usize, ts: usize, end: usize) -> InPlaceCoreOut {
+        if !ONESHOT {
+            (self.read, self.total, self.budget_bytes, self.state) = (base + end as u64, tot, 0, PS::Done);
+        }
+        InPlaceCoreOut::Step(InPlaceStep::End { written, consumed: end, trailers_start: ts, trailers_end: ts })
+    }
     #[inline(never)]
     fn in_place_size_loop_core<const CHK: bool, const ONESHOT: bool>(&mut self, buf: &mut [u8], (sr, sw): (usize, usize), (mb, me, st, max_ext_total): (u64, usize, bool, usize)) -> Result<InPlaceCoreOut, BE> {
         let (len, base, mut read, mut w, mut rem_max, mut rem_ext_total) = (
@@ -3641,8 +3652,7 @@ impl ChunkedPullCore {
             } else if is_zero_chunk_end(rem) {
                 let (ds, end, tot) = (read + 3, read + 5, mb - rem_max);
                 chk_ovh!(base + end as u64, tot);
-                set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
-                return Ok(InPlaceCoreOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds }));
+                return Ok(self.finish_in_place_end::<ONESHOT>(base, tot, w, ds, end));
             } else {
                 let parsed = if ONESHOT {
                     parse_chunk_size_fallback(rem, me.min(rem_ext_total), st).map(|(sz, a, ext)| {
@@ -3673,8 +3683,7 @@ impl ChunkedPullCore {
                 if starts_with_crlf(&buf[ds..]) {
                     let end = ds + 2;
                     chk_ovh!(base + end as u64, tot);
-                    set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
-                    return Ok(InPlaceCoreOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds }));
+                    return Ok(self.finish_in_place_end::<ONESHOT>(base, tot, w, ds, end));
                 }
                 if ONESHOT {
                     return Ok(InPlaceCoreOut::OneshotTrailers { w, ds, tot });
@@ -3702,9 +3711,7 @@ impl ChunkedPullCore {
             if let Some(m) = fast_u {
                 (de, w) = if ((len - de) as u64) <= rem_max { m.scan_uniform_run_in_place::<false>(buf, de, w, szu, &mut rem_max) } else { m.scan_uniform_run_in_place::<true>(buf, de, w, szu, &mut rem_max) };
                 if UniformChunkMatcher::match_crlf_zero_end::<CHK, BE>(&buf[de..], base + de as u64, mb - rem_max)? {
-                    let (ts, end, tot) = (de + 5, de + 7, mb - rem_max);
-                    set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
-                    return Ok(InPlaceCoreOut::Step(InPlaceStep::End { written: w, consumed: end, trailers_start: ts, trailers_end: ts }));
+                    return Ok(self.finish_in_place_end::<ONESHOT>(base, mb - rem_max, w, de + 5, de + 7));
                 }
             }
             read = if starts_with_crlf(&buf[de..]) {

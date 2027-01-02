@@ -79,13 +79,7 @@ CACHE_DIR="${TARGET_DIR}/debug/.doctest-cache"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/marbhttp_debug_fast.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-if [ "$(uname -s)" = "Linux" ] && [[ "${RUSTFLAGS:-}" != *"-fuse-ld="* ]]; then
-    if command -v mold >/dev/null 2>&1; then
-        export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=mold"
-    elif command -v ld.lld >/dev/null 2>&1; then
-        export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld"
-    fi
-fi
+mh_enable_fast_linker
 
 # Single non-contending Cargo build step emits JSON artifacts so test binaries
 # and rustdoc --test invocations can execute in parallel with zero .cargo-lock waits.
@@ -164,9 +158,11 @@ specs = sys.argv[5:]
 
 os.makedirs(cache_dir, exist_ok=True)
 rustdoc_ver = subprocess.check_output(["rustdoc", "--version"], text=True).strip()
-rustdoc_flags = shlex.split(os.environ.get("RUSTDOCFLAGS", ""))
+rustdoc_flags_raw = os.environ.get("RUSTDOCFLAGS", "")
+rustdoc_flags = shlex.split(rustdoc_flags_raw)
 lld_args = []
-if sys.platform.startswith("linux"):
+has_custom_linker = ("-fuse-ld=" in rustdoc_flags_raw) or ("linker=" in rustdoc_flags_raw)
+if sys.platform.startswith("linux") and not has_custom_linker:
     if shutil.which("mold"):
         lld_args = ["-C", "link-arg=-fuse-ld=mold"]
     elif shutil.which("ld.lld"):
@@ -326,7 +322,6 @@ for spec in specs:
             f"{crate_name}={rlib_path}",
         ]
         cmd.extend(lld_args)
-        cmd.extend(rustdoc_flags)
         for dep_name, (_, dep_rlib, _) in sorted(libs.items()):
             if dep_name != crate_name:
                 cmd.extend(["--extern", f"{dep_name}={dep_rlib}"])
@@ -443,7 +438,7 @@ else:
 
 cgu = "1" if len(uncached_docs) >= cpu_count else "4"
 for (name, cmd, src_path, features, libs, ext_rlibs, cache_file), fp in uncached_docs:
-    doc_cmd = cmd + ["-C", f"codegen-units={cgu}"]
+    doc_cmd = cmd + ["-C", f"codegen-units={cgu}"] + rustdoc_flags
     work.append((est_cost("doc", "", name), run_doctest, (name, doc_cmd, src_path, features, libs, ext_rlibs, cache_file, fp)))
 
 for pkg, name, exe in test_bins:

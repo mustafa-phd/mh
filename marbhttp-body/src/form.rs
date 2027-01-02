@@ -818,25 +818,7 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
             }
             return Ok(self.commit_field(total));
         }
-        write_field_staged(writer, |out| self.field_inner(name, value, cfg.as_ref(), out))
-    }
-}
-#[cfg(feature = "std")]
-fn write_field_staged<W: std::io::Write>(writer: &mut W, mut emit: impl FnMut(&mut dyn ByteSink) -> Result<usize, FE>) -> Result<usize, FormWriteError> {
-    let mut stack = [0u8; 512];
-    let mut sink = crate::SliceSink::new(&mut stack);
-    match emit(&mut sink) {
-        Ok(n) => {
-            writer.write_all(&stack[..n])?;
-            Ok(n)
-        }
-        Err(FE::SinkOverflow) => {
-            let mut buf = alloc::vec::Vec::new();
-            let n = emit(&mut buf)?;
-            writer.write_all(&buf)?;
-            Ok(n)
-        }
-        Err(e) => Err(FormWriteError::Form(e)),
+        crate::io::write_staged(writer, |e| *e == FE::SinkOverflow, |out| self.field_inner(name, value, cfg.as_ref(), out))
     }
 }
 #[doc = "Streaming `application/x-www-form-urlencoded` encoder interface shared by [`FormEncoder`] and hardened wrappers (such as `SecureFormEncoder`)."]
@@ -852,7 +834,7 @@ pub trait FormStreamEncoder {
     #[cfg(feature = "std")]
     #[doc = "Encodes and writes one `(name, value)` pair directly to `writer` using stack staging or zero-copy vectored [`std::io::IoSlice`] I/O."]
     fn write_field_vectored<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], writer: &mut W) -> Result<usize, FormWriteError> {
-        write_field_staged(writer, |out| self.field(name, value, out))
+        crate::io::write_staged(writer, |e| *e == FE::SinkOverflow, |out| self.field(name, value, out))
     }
 }
 #[doc(hidden)]

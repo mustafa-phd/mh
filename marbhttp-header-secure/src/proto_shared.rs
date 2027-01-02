@@ -128,29 +128,24 @@ impl<K: Copy + Eq + Into<u64>> Default for SlabPriorityScheduler<K> {
 }
 impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
     crate::pub_getters! {
-    "Creates an empty [`SlabPriorityScheduler`] with zero initial heap allocations." => const fn new() -> Self = Self::from_index(IntMap::new());
-    "Creates an empty [`SlabPriorityScheduler`] seeded explicitly with `seed` for stream-ID hashing." => const fn with_seed(seed: u64) -> Self = Self::from_index(IntMap::with_seed(seed));
-    #[inline(always)] len(&self) -> usize => self.index.len(), "Returns the total number of tracked streams (active + blocked + pending recheck).";
-    #[inline(always)] is_empty(&self) -> bool => self.index.is_empty(), "Returns `true` if no streams are currently tracked.";
-    #[inline(always)] const active_len(&self) -> usize => self.active_len, "Returns the number of active (schedulable) streams across all urgency buckets.";
-    #[inline(always)] const blocked_len(&self) -> usize => self.blocked_len, "Returns the number of blocked streams (including those queued for pending recheck).";
-    #[inline(always)] contains(&self, key: K) -> bool => self.index.contains_key(key.into()), "Returns `true` if `key` is currently tracked by this scheduler.";
+        "Creates an empty [`SlabPriorityScheduler`] with zero initial heap allocations." => const fn new() -> Self = Self::from_index(IntMap::new());
+        "Creates an empty [`SlabPriorityScheduler`] seeded explicitly with `seed` for stream-ID hashing." => const fn with_seed(seed: u64) -> Self = Self::from_index(IntMap::with_seed(seed));
+        #[inline(always)] len(&self) -> usize => self.index.len(), "Returns the total number of tracked streams (active + blocked + pending recheck).";
+        #[inline(always)] is_empty(&self) -> bool => self.index.is_empty(), "Returns `true` if no streams are currently tracked.";
+        #[inline(always)] const active_len(&self) -> usize => self.active_len, "Returns the number of active (schedulable) streams across all urgency buckets.";
+        #[inline(always)] const blocked_len(&self) -> usize => self.blocked_len, "Returns the number of blocked streams (including those queued for pending recheck).";
+        #[inline(always)] contains(&self, key: K) -> bool => self.index.contains_key(key.into()), "Returns `true` if `key` is currently tracked by this scheduler.";
+        #[inline(always)] fn peek_next(&self) -> Option<K> =>
+            self.buckets.peek_highest().map(|idx| self.nodes[idx as usize].key), "Peeks the highest-priority active stream key without rotating incremental buckets.";
+        "Returns the stored [`crate::ExtensiblePriority`] for `key`, if tracked." => fn priority(&self, key: K) -> Option<crate::ExtensiblePriority> = {
+            let n = self.nodes[*self.index.get(key.into())? as usize];
+            Some(crate::ExtensiblePriority { urgency: n.urgency, incremental: n.incremental })
+        };
     }
-    #[doc = "Scans active streams in RFC 9218 priority order until `decide` selects a stream or no active streams remain."]
+    /// Scans active streams in RFC 9218 priority order until `decide` selects a stream or no active streams remain.
     #[inline]
     pub fn select_next(&mut self, mut decide: impl FnMut(K) -> StreamSelectAction) -> Option<K> {
         self.pop_or_rotate_next(true, |k, _| decide(k)).map(|(k, _)| k)
-    }
-    crate::pub_getters! {
-    #[inline(always)] fn peek_next(&self) -> Option<K> =>
-                self.buckets.peek_highest().map(|idx| self.nodes[idx as usize].key), "Peeks the highest-priority active stream key without rotating incremental buckets.";
-    }
-    /// Returns the stored [`crate::ExtensiblePriority`] for `key`, if tracked.
-    #[inline]
-    pub fn priority(&self, key: K) -> Option<crate::ExtensiblePriority> {
-        let &idx = self.index.get(key.into())?;
-        let n = self.nodes[idx as usize];
-        Some(crate::ExtensiblePriority { urgency: n.urgency, incremental: n.incremental })
     }
     #[inline(always)]
     fn node_link(ns: &mut [SchedNode<K>], k: u32) -> Option<&mut IntrusiveLink<u32>> {
@@ -217,9 +212,9 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
         let link = self.buckets.link_tail(u as usize, idx, &mut *self.nodes, Self::node_link);
         let node = SchedNode { key, urgency: u, incremental: priority.incremental, state: SchedState::Active, link };
         if reuse {
-            self.nodes[idx as usize] = node;
+            self.nodes[idx as usize] = node
         } else {
-            self.nodes.push(node);
+            self.nodes.push(node)
         }
         self.index.insert(key.into(), idx);
         self.active_len += 1;
@@ -354,9 +349,9 @@ impl<K: Copy + Eq + Into<u64>> SlabPriorityScheduler<K> {
             match decide(n.key, prio) {
                 StreamSelectAction::Select => {
                     if requeue_if_incremental {
-                        self.rotate_if_incremental(u, idx);
+                        self.rotate_if_incremental(u, idx)
                     } else {
-                        self.detach_and_free_active(u, idx, n.key);
+                        self.detach_and_free_active(u, idx, n.key)
                     }
                     return Some((n.key, prio));
                 }
@@ -389,33 +384,15 @@ pub struct CursorBuf {
 }
 impl CursorBuf {
     crate::pub_getters! {
-    #[inline(always)] const fn new() -> Self => Self { buf: Vec::new(), head: 0 }, "Creates an empty [`CursorBuf`].";
-    #[inline(always)] len(&self) -> usize => self.buf.len() - self.head, "Returns the number of unread bytes.";
-    #[inline(always)] is_empty(&self) -> bool => self.head >= self.buf.len(), "Returns `true` if no unread bytes remain.";
-    #[inline(always)] as_slice(&self) -> &[u8] => &self.buf[self.head..], "Returns the unread byte slice.";
-    }
-    #[doc = "Returns mutable access to the underlying `Vec<u8>`."]
-    #[inline]
-    pub fn vec_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.buf
-    }
-    #[doc = "Appends `data` unconditionally."]
-    #[inline]
-    pub fn extend_from_slice(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data)
-    }
-    #[doc = "Clears all buffered bytes while retaining capacity."]
-    #[inline]
-    pub fn clear(&mut self) {
-        self.buf.clear();
-        self.head = 0;
-    }
-    #[doc = "Compacts the buffer if appending `extra` bytes would exceed `max_buf`."]
-    #[inline]
-    pub fn compact_for(&mut self, extra: usize, max_buf: usize) {
-        if self.head > 0 && self.buf.len().saturating_add(extra) > max_buf {
-            self.compact();
-        }
+        #[inline(always)] const fn new() -> Self => Self { buf: Vec::new(), head: 0 }, "Creates an empty [`CursorBuf`].";
+        #[inline(always)] len(&self) -> usize => self.buf.len() - self.head, "Returns the number of unread bytes.";
+        #[inline(always)] is_empty(&self) -> bool => self.head >= self.buf.len(), "Returns `true` if no unread bytes remain.";
+        #[inline(always)] as_slice(&self) -> &[u8] => &self.buf[self.head..], "Returns the unread byte slice.";
+        "Returns mutable access to the underlying `Vec<u8>`." => fn vec_mut(&mut self) -> &mut Vec<u8> = &mut self.buf;
+        "Appends `data` unconditionally." => fn extend_from_slice(&mut self, data: &[u8]) -> () = self.buf.extend_from_slice(data);
+        "Clears all buffered bytes while retaining capacity." => fn clear(&mut self) -> () = { self.buf.clear(); self.head = 0; };
+        "Compacts the buffer if appending `extra` bytes would exceed `max_buf`." =>
+            fn compact_for(&mut self, extra: usize, max_buf: usize) -> () = if self.head > 0 && self.buf.len().saturating_add(extra) > max_buf { self.compact(); };
     }
     #[doc = "Shifts unread bytes to the front of the backing buffer."]
     #[inline]
@@ -469,14 +446,13 @@ impl CursorBuf {
 pub fn alloc_boxed_cold<T>(f: impl FnOnce() -> T) -> Box<T> {
     Box::new(f())
 }
-/// Returns a mutable reference to `*slot`, allocating `init()` on the heap in a cold helper if `None`.
-#[doc(hidden)]
-#[inline(always)]
-pub fn get_or_alloc_boxed<T>(slot: &mut Option<Box<T>>, init: impl FnOnce() -> T) -> &mut T {
-    match slot {
-        Some(v) => v,
-        None => slot.insert(alloc_boxed_cold(init)),
-    }
+crate::pub_getters! {
+    #[inline(always)] #[doc(hidden)] "Returns a mutable reference to `*slot`, allocating `init()` on the heap in a cold helper if `None`." =>
+        fn get_or_alloc_boxed[T](slot: &mut Option<Box<T>>, init: impl FnOnce() -> T) -> &mut T = match slot { Some(v) => v, None => slot.insert(alloc_boxed_cold(init)) };
+    #[inline(always)] #[doc(hidden)] "Normalizes a stream-table hash seed so it is always non-zero." =>
+        const fn normalize_stream_seed(seed: u64) -> u64 = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
+    #[inline(always)] #[doc(hidden)] "Derives an odd multiplicative hash factor from a stream-table seed." =>
+        const fn slot_mul_from_seed(seed: u64) -> u64 = (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xbf58_476d_1ce4_e5b9) | 1;
 }
 /// Allocates a boxed slice of `len` clones of `elem` in a cold out-of-line helper.
 #[doc(hidden)]
@@ -484,22 +460,6 @@ pub fn get_or_alloc_boxed<T>(slot: &mut Option<Box<T>>, init: impl FnOnce() -> T
 #[inline(never)]
 pub fn alloc_boxed_slice_cold<T: Clone>(elem: T, len: usize) -> Box<[T]> {
     alloc::vec![elem; len].into_boxed_slice()
-}
-/// Normalizes a stream-table hash seed so it is always non-zero.
-#[doc(hidden)]
-#[inline(always)]
-pub const fn normalize_stream_seed(seed: u64) -> u64 {
-    if seed == 0 {
-        0x9e37_79b9_7f4a_7c15
-    } else {
-        seed
-    }
-}
-/// Derives an odd multiplicative hash factor from a stream-table seed.
-#[doc(hidden)]
-#[inline(always)]
-pub const fn slot_mul_from_seed(seed: u64) -> u64 {
-    (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xbf58_476d_1ce4_e5b9) | 1
 }
 crate::doc_struct! {
     /// Shared direct-mapped directory + collision `IntMap<u32>` for seeded H2/H3 stream tables.
@@ -524,9 +484,7 @@ impl SeededDirectDir {
     #[inline]
     pub fn clear(&mut self) {
         self.dir.clear();
-        self.dir_mask = 0;
-        self.dir_shift = 0;
-        self.index = None;
+        (self.dir_mask, self.dir_shift, self.index) = (0, 0, None);
     }
     crate::pub_getters! {
     #[inline(always)] const dir_index(&self, sid: u32) -> usize => ((sid.wrapping_mul(self.dir_mul) >> self.dir_shift) & self.dir_mask) as usize, "Computes the direct-mapped bucket index for `sid`.";
@@ -553,9 +511,9 @@ impl SeededDirectDir {
     pub fn record(&mut self, sid: u32, slot: u32, hash_seed: u64) {
         let di = self.dir_index(sid);
         if self.dir[di] == u32::MAX {
-            self.dir[di] = slot;
+            self.dir[di] = slot
         } else {
-            self.insert_collision_cold(sid, slot, hash_seed);
+            self.insert_collision_cold(sid, slot, hash_seed)
         }
     }
     /// Looks up `sid` in the direct directory or overflow collision map, validating direct hits via `slot_sid`.
@@ -639,16 +597,10 @@ impl<T> BlockedQueue<T> {
         Some(item)
     }
     crate::pub_getters! {
-    "Returns `true` if no blocked items are queued." => is_empty(&self) -> bool = self.queue.is_empty();
-    }
-    #[doc = "Returns a mutable reference to the most recently queued item."]
-    #[inline]
-    pub fn back_mut(&mut self) -> Option<&mut T> {
-        self.queue.back_mut()
-    }
-    crate::pub_getters! {
-    "Returns `true` if any trailers are queued or the last queued item satisfies `is_fin`." =>
-                fn closed_or_has_trailers(&self, is_fin: impl FnOnce(&T) -> bool) -> bool = self.trailers_count > 0 || self.queue.back().is_some_and(is_fin);
+        "Returns `true` if no blocked items are queued." => is_empty(&self) -> bool = self.queue.is_empty();
+        "Returns `true` if any trailers are queued or the last queued item satisfies `is_fin`." =>
+            fn closed_or_has_trailers(&self, is_fin: impl FnOnce(&T) -> bool) -> bool = self.trailers_count > 0 || self.queue.back().is_some_and(is_fin);
+        "Returns a mutable reference to the most recently queued item." => fn back_mut(&mut self) -> Option<&mut T> = self.queue.back_mut();
     }
 }
 /// Trait for compact stream metadata packed into `u16` for [`InactiveLruTable`].
@@ -787,20 +739,10 @@ impl Lru4 {
     /// Initial 4-way order `[0, 1, 2, 3]`.
     pub const INIT: Self = Self([0, 1, 2, 3]);
     crate::pub_getters! {
-    #[inline(always)] const slot(self, ord: usize) -> usize => (self.0[ord] & 3) as usize, "Returns the way index at LRU rank `ord`.";
-    #[inline(always)] const victim(self) -> usize => (self.0[3] & 3) as usize, "Returns the least-recently-used way index.";
-    }
-    #[doc = "Promotes the victim entry (rank 3) to most-recently-used."]
-    #[inline(always)]
-    pub fn promote_victim(&mut self) {
-        self.0.rotate_right(1)
-    }
-    #[doc = "Promotes the entry at rank `ord` to most-recently-used."]
-    #[inline(always)]
-    pub fn promote(&mut self, ord: usize) {
-        if ord > 0 {
-            self.0[..=ord].rotate_right(1);
-        }
+        #[inline(always)] const slot(self, ord: usize) -> usize => (self.0[ord] & 3) as usize, "Returns the way index at LRU rank `ord`.";
+        #[inline(always)] const victim(self) -> usize => (self.0[3] & 3) as usize, "Returns the least-recently-used way index.";
+        #[inline(always)] "Promotes the victim entry (rank 3) to most-recently-used." => fn promote_victim(&mut self) -> () = self.0.rotate_right(1);
+        #[inline(always)] "Promotes the entry at rank `ord` to most-recently-used." => fn promote(&mut self, ord: usize) -> () = if ord > 0 { self.0[..=ord].rotate_right(1); };
     }
 }
 /// Slot descriptor for [`Lru4SectionArena`].
@@ -885,35 +827,13 @@ impl<S: Lru4ArenaSlot, A: Copy, const SETS: usize, const SLOTS: usize> Lru4Secti
         Self { orders: [Lru4::INIT; SETS], tags: [0; SLOTS], slots, aux: Vec::new(), buf: Vec::new() }
     }
     crate::pub_getters! {
-    #[inline(always)] const fn set_of(sig: u64) -> usize => ((sig >> 4) as usize) & (SETS - 1), "Computes the set index from a 64-bit signature.";
-    #[inline(always)] const fn tag_of(sig: u64) -> u16 => (sig as u16) | 1, "Computes the non-zero 16-bit tag from a 64-bit signature.";
-    }
-    #[doc = "Promotes `ord` in `set` to MRU."]
-    #[inline(always)]
-    pub fn promote(&mut self, set: usize, ord: usize) {
-        self.orders[set & (SETS - 1)].promote(ord)
-    }
-    #[doc = "Promotes the victim way in `set` to MRU."]
-    #[inline(always)]
-    pub fn promote_victim(&mut self, set: usize) {
-        self.orders[set & (SETS - 1)].promote_victim()
-    }
-    #[doc = "Records the signature tag for slot `idx`."]
-    #[inline(always)]
-    pub fn set_tag(&mut self, idx: usize, sig: u64) {
-        self.tags[idx & (SLOTS - 1)] = Self::tag_of(sig)
-    }
-    #[doc = "Returns the flat slot index for `(set, ord)`."]
-    #[inline(always)]
-    pub fn slot_idx(&self, set: usize, ord: usize) -> usize {
-        let set = set & (SETS - 1);
-        set * 4 + self.orders[set].slot(ord)
-    }
-    #[doc = "Returns the victim slot index for `set`."]
-    #[inline(always)]
-    pub fn victim_idx(&self, set: usize) -> usize {
-        let set = set & (SETS - 1);
-        set * 4 + self.orders[set].victim()
+        #[inline(always)] const fn set_of(sig: u64) -> usize => ((sig >> 4) as usize) & (SETS - 1), "Computes the set index from a 64-bit signature.";
+        #[inline(always)] const fn tag_of(sig: u64) -> u16 => (sig as u16) | 1, "Computes the non-zero 16-bit tag from a 64-bit signature.";
+        #[inline(always)] slot_idx(&self, set: usize, ord: usize) -> usize => { let s = set & (SETS - 1); s * 4 + self.orders[s].slot(ord) }, "Returns the flat slot index for `(set, ord)`.";
+        #[inline(always)] victim_idx(&self, set: usize) -> usize => { let s = set & (SETS - 1); s * 4 + self.orders[s].victim() }, "Returns the victim slot index for `set`.";
+        #[inline(always)] "Promotes `ord` in `set` to MRU." => fn promote(&mut self, set: usize, ord: usize) -> () = self.orders[set & (SETS - 1)].promote(ord);
+        #[inline(always)] "Promotes the victim way in `set` to MRU." => fn promote_victim(&mut self, set: usize) -> () = self.orders[set & (SETS - 1)].promote_victim();
+        #[inline(always)] "Records the signature tag for slot `idx`." => fn set_tag(&mut self, idx: usize, sig: u64) -> () = { self.tags[idx & (SLOTS - 1)] = Self::tag_of(sig); };
     }
     #[doc = "Probes the 4-way set for `sig`, promoting the matching way to MRU and returning its flat slot index."]
     #[inline(always)]
@@ -1134,9 +1054,7 @@ impl<const K: usize, const V: usize> TailCacheEntry<K, V> {
             }
         }
         let e = &mut table[dst];
-        e.tag = tag;
-        e.val_len = val.len() as u8;
-        e.flags = flags;
+        (e.tag, e.val_len, e.flags) = (tag, val.len() as u8, flags);
         e.key[..key.len()].copy_from_slice(key);
         e.val[..val.len()].copy_from_slice(val);
     }
@@ -1372,9 +1290,9 @@ impl<E: EncSlotExtra, const SETS: usize, const SLOTS: usize> EncSecArenaExt<E> f
         self.buf.extend_from_slice(wire);
         self.slots[victim] = EncSecSlot { sig, kv_off, wire_off, meta_off, wire_len: wire.len() as u16, hdr_len: headers.len() as u8, hdr_pfx_len: hs as u8, valid: true, extra };
         if let Some(ord) = existing_ord {
-            self.promote(set, ord);
+            self.promote(set, ord)
         } else {
-            self.promote_victim(set);
+            self.promote_victim(set)
         }
         self.set_tag(victim, sig);
         true
@@ -1660,22 +1578,11 @@ pub fn tpl_shape_bit(headers: &[(&[u8], &[u8])]) -> u32 {
     let b = ((n.wrapping_mul(7)) ^ headers[0].0.len() ^ (headers[n - 1].0.len() << 2)) & 31;
     1u32 << b
 }
-/// Updates the template-shape bitmask when a template or exact slot is inserted.
-#[doc(hidden)]
-#[inline(always)]
-pub fn set_tpl_mask(mask: &mut u32, headers: &[(&[u8], &[u8])], is_tpl: bool) {
-    let bit = tpl_shape_bit(headers);
-    if is_tpl {
-        *mask |= bit;
-    } else {
-        *mask &= !bit;
-    }
-}
-/// Returns `true` if `headers` matches a known template shape in `mask`.
-#[doc(hidden)]
-#[inline(always)]
-pub fn has_tpl_mask(mask: u32, headers: &[(&[u8], &[u8])]) -> bool {
-    (mask & tpl_shape_bit(headers)) != 0
+crate::pub_getters! {
+    #[inline(always)] #[doc(hidden)] "Updates the template-shape bitmask when a template or exact slot is inserted." =>
+        fn set_tpl_mask(mask: &mut u32, headers: &[(&[u8], &[u8])], is_tpl: bool) -> () = { let bit = tpl_shape_bit(headers); if is_tpl { *mask |= bit } else { *mask &= !bit } };
+    #[inline(always)] #[doc(hidden)] "Returns `true` if `headers` matches a known template shape in `mask`." =>
+        fn has_tpl_mask(mask: u32, headers: &[(&[u8], &[u8])]) -> bool = (mask & tpl_shape_bit(headers)) != 0;
 }
 /// Fast 64-bit hash for variable header values.
 #[doc(hidden)]

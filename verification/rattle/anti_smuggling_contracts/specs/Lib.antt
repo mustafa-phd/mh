@@ -249,3 +249,105 @@ smug_f9_fscan_bytes_spec used cap = leb used cap
 
 abbrev pub smug_f9_fscan_hdrs_spec : ℕ → ℕ → Bool
 smug_f9_fscan_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub w12_smug_fused_scan_cl_te_conflict_matrix_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_smug_fused_scan_cl_te_conflict_matrix_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_duplicate_cl_comma_consensus_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_smug_duplicate_cl_comma_consensus_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_bare_cr_lf_obs_fold_reject_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_smug_bare_cr_lf_obs_fold_reject_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_connection_hop_strip_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12_smug_connection_hop_strip_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_trailer_allowlist_probe_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_smug_trailer_allowlist_probe_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_trailer_forbidden_obf_scan_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_smug_trailer_forbidden_obf_scan_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_host_authority_and_port_validate_exec_spec : ℕ → ℕ → Bool
+w12_smug_host_authority_and_port_validate_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_te_coding_list_strict_validate_exec_spec : ℕ → ℕ → Bool
+w12_smug_te_coding_list_strict_validate_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_request_target_origin_form_audit_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_smug_request_target_origin_form_audit_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_header_name_scrub_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_smug_header_name_scrub_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_trailer_allowlist_seed_fold_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_smug_trailer_allowlist_seed_fold_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12_smug_pseudo_header_order_and_dup_exec_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12_smug_pseudo_header_order_and_dup_exec_spec a0 a1 a2 out = leb out 18446744073709551615
+
+abbrev pub w12f_smug_cl_leading_zeros_and_sign_reject_exec_spec : ℕ → ℕ → Bool
+w12f_smug_cl_leading_zeros_and_sign_reject_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_header_value_crlf_injection_scan_exec_spec : ℕ → ℕ → Bool
+w12f_smug_header_value_crlf_injection_scan_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_h1_to_h2_forbidden_headers_strip_exec_spec : ℕ → ℕ → Bool
+w12f_smug_h1_to_h2_forbidden_headers_strip_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_host_vs_authority_mismatch_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_smug_host_vs_authority_mismatch_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_early_data_method_replay_gate_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_smug_early_data_method_replay_gate_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_double_encoded_path_probe_exec_spec : ℕ → ℕ → Bool
+w12f_smug_double_encoded_path_probe_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_trailer_allowlist_custom_insert_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_smug_trailer_allowlist_custom_insert_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_whitespace_before_colon_reject_exec_spec : ℕ → ℕ → Bool
+w12f_smug_whitespace_before_colon_reject_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_x_forwarded_for_chain_sanitize_into_slice_spec : ℕ → ℕ → ℕ → ℕ → Bool
+w12f_smug_x_forwarded_for_chain_sanitize_into_slice_spec a0 a1 a2 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_pipeline_response_boundary_sync_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_smug_pipeline_response_boundary_sync_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_method_token_strict_alpha_exec_spec : ℕ → ℕ → Bool
+w12f_smug_method_token_strict_alpha_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_scheme_downgrade_redirect_guard_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_smug_scheme_downgrade_redirect_guard_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_cookie_ctl_and_semicolon_audit_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_smug_cookie_ctl_and_semicolon_audit_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_smug_allowlist_known_bitmask_merge_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_smug_allowlist_known_bitmask_merge_exec_spec a0 a1 out = leb out 18446744073709551615

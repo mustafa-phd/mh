@@ -541,3 +541,36 @@ lz_f9_zstd_prev_bytes_spec used cap = leb used cap
 
 abbrev pub lz_f9_zstd_prev_tabs_spec : ℕ → ℕ → Bool
 lz_f9_zstd_prev_tabs_spec cnt cap = leb cnt cap
+
+abbrev pub w12_zfh_enc_spec : ℕ → ℕ → Bool
+w12_zfh_enc_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w12_zbh_enc_spec : ℕ → ℕ → Bool
+w12_zbh_enc_spec written cap = leb 3 written && leb written cap
+
+abbrev pub w12_zlit_enc_spec : ℕ → ℕ → Bool
+w12_zlit_enc_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w12_zseq_enc_spec : ℕ → ℕ → Bool
+w12_zseq_enc_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w12_zskip_enc_spec : ℕ → ℕ → Bool
+w12_zskip_enc_spec written cap = leb 8 written && leb written cap
+
+abbrev pub w12_xxh_lanes_spec : ℕ → ℕ → Bool
+w12_xxh_lanes_spec proc n = leb proc n
+
+abbrev pub w12_br_meta_enc_spec : ℕ → ℕ → Bool
+w12_br_meta_enc_spec written cap = leb 2 written && leb written cap
+
+abbrev pub w12_br_xform_enc_spec : ℕ → ℕ → Bool
+w12_br_xform_enc_spec written cap = leb written cap
+
+abbrev pub w12_def_stored_spec : ℕ → ℕ → Bool
+w12_def_stored_spec written cap = leb 5 written && leb written cap
+
+abbrev pub w12_gzip_enc_spec : ℕ → ℕ → Bool
+w12_gzip_enc_spec written cap = leb 18 written && leb written cap
+
+abbrev pub w12_adler_spec : ℕ → ℕ → Bool
+w12_adler_spec s1 s2 = ltb s1 65521 && ltb s2 65521

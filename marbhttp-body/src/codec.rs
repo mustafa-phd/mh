@@ -867,9 +867,9 @@ mod gzip_header {
 pub use gzip_header::{GzipHeader, GzipHeaderBuilder};
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
 mod lz_common {
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[cfg(feature = "deflate")]
     use super::CodecError;
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[cfg(feature = "deflate")]
     use marbhttp_header_secure::bail_if;
     #[inline(always)]
     pub(super) const fn bit_rev_u16(v: u16, bits: u8) -> u16 {
@@ -1573,8 +1573,8 @@ mod lz_common {
             self.pos = len;
         }
     }
-    /// Shared non-zero code-length scanner used by DEFLATE and Brotli canonical Huffman builders.
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    /// Shared non-zero code-length scanner used by DEFLATE canonical Huffman builders.
+    #[cfg(feature = "deflate")]
     #[inline(always)]
     pub(super) fn for_each_nonzero_len(lengths: &[u8], mut f: impl FnMut(usize, u8) -> Result<(), CodecError>) -> Result<(), CodecError> {
         let (chunks, rem) = lengths.as_chunks::<8>();
@@ -1598,8 +1598,8 @@ mod lz_common {
         }
         Ok(())
     }
-    /// Shared canonical Huffman length validation and `next_code` preparation for DEFLATE and Brotli.
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    /// Shared canonical Huffman length validation and `next_code` preparation for DEFLATE.
+    #[cfg(feature = "deflate")]
     pub(super) fn prepare_canonical_huff(lengths: &[u8], nz_out: &mut [u16], allow_single_sym: bool, allow_incomplete_single: bool) -> Result<(u8, usize, u16, [u16; 16], bool), CodecError> {
         let (mut counts, mut max_bits, mut non_zero, mut last_sym) = ([0u16; 16], 0u8, 0usize, 0u16);
         for_each_nonzero_len(lengths, |sym, l| {
@@ -5898,11 +5898,12 @@ mod std_io {
         codec: C,
         trailing_checked: bool,
         latched_err: Option<CodecError>,
+        pending_io_err: Option<io::Error>,
     }
     impl<R, C, const BUF: usize> CodecReader<R, C, BUF> {
         /// Wraps `reader` and `codec` into a streaming [`std::io::Read`] adapter (lazily allocates its read buffer on first read).
         pub const fn new(reader: R, codec: C) -> Self {
-            Self { io: crate::io::BufferedReaderCore::new(reader), codec, trailing_checked: false, latched_err: None }
+            Self { io: crate::io::BufferedReaderCore::new(reader), codec, trailing_checked: false, latched_err: None, pending_io_err: None }
         }
         impl_codec_accessors!();
         /// Consumes this reader and returns the underlying `R`.
@@ -5986,6 +5987,9 @@ mod std_io {
         }
         fn prepare_read(&mut self) -> io::Result<bool> {
             self.check_latched()?;
+            if let Some(err) = self.pending_io_err.take() {
+                return Err(err);
+            }
             if self.codec.is_finished() {
                 self.check_trailing_eof()?;
                 return Ok(true);
@@ -6009,6 +6013,10 @@ mod std_io {
             Ok(produced)
         }
         fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
+            if bufs.iter().all(|b| b.is_empty()) {
+                self.check_latched()?;
+                return Ok(0);
+            }
             if self.prepare_read()? {
                 return Ok(0);
             }
@@ -6021,7 +6029,18 @@ mod std_io {
                 if total > 0 && self.io.is_empty() {
                     break;
                 }
-                let (produced, finished) = self.step_read(dst)?;
+                let (produced, finished) = match self.step_read(dst) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        if total > 0 {
+                            if self.latched_err.is_none() {
+                                self.pending_io_err = Some(e);
+                            }
+                            return Ok(total);
+                        }
+                        return Err(e);
+                    }
+                };
                 total += produced;
                 if finished {
                     if total == 0 {
