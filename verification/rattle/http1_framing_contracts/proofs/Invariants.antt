@@ -2,21 +2,22 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http1_framing_contracts.crate.given use
-    h1_f10_http1_encode_prevalidated_stream_fsm_loop-given,
-    h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop-given,
-    h1_f10_priority_sfv_min_int_inner_list_fsm_loop-given,
     h1_f10_extensions_any_clone_box_mut_fsm_loop-given,
-    h1_f10_typed_header_insert_decode_err_fsm_loop-given,
-    h1_f10_header_types_secure_config_meta_fsm_loop-given,
     h1_f10_forwarded_node_id_element_xff_iter_fsm_loop-given,
-    h1_f9_http1_encode_validate_one_header_fsm_loop-given,
-    h1_f9_http1_encode_status_req_prefix_fsm_loop-given,
-    h1_f9_bhttp_to_verified_http1_into_fsm_loop-given,
+    h1_f10_header_types_secure_config_meta_fsm_loop-given,
+    h1_f10_http1_encode_prevalidated_stream_fsm_loop-given,
+    h1_f10_priority_sfv_min_int_inner_list_fsm_loop-given,
+    h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop-given,
+    h1_f10_typed_header_insert_decode_err_fsm_loop-given,
     h1_f9_bhttp_request_method_framing_fsm_loop-given,
+    h1_f9_bhttp_to_verified_http1_into_fsm_loop-given,
     h1_f9_h1_encode_canonical_reason_rest_fsm_loop-given,
     h1_f9_h1_sse42_parse_header_block_fsm_loop-given,
     h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop-given,
-    h1_f8_single_pass_vectored_spill_enc_fsm_loop-given,
+    h1_f9_http1_encode_status_req_prefix_fsm_loop-given,
+    h1_f9_http1_encode_validate_one_header_fsm_loop-given,
+    h1_request_line_split_kernel-given, h1_status_line_parse_kernel-given,
+    http1_encode_header_line_into_slice-given, h1_f8_single_pass_vectored_spill_enc_fsm_loop-given,
     h1_f8_stage_sink_atomic_head_commit_fsm_loop-given,
     h1_f8_slice_sink_overflow_rollback_fsm_loop-given,
     h1_f8_h1_batch_slot_pipeline_resp_fsm_loop-given,
@@ -76,10 +77,6 @@ from Rattle.http1_framing_contracts.crate.given use
     h1_request_line_scan_slice-given,
     h1_obs_fold_and_ctl_reject_scan-given,
     h1_status_line_scan_slice-given,
-    h1_lazy_heads_batch_split_scan-given,
-    h1_media_accept_enc_list_scan-given,
-    h1_cache_vary_fields_list_scan-given,
-    h1_known_header_classify_scan-given,
     h1_pipelined_requests_framing_fsm_loop-given,
     h1_response_framing_and_keepalive_fsm_loop-given,
     h1_content_encoding_and_accept_qvalue_loop-given,
@@ -133,7 +130,6 @@ h1_header_block_lines_scan_slice = record {
   loop-pos_val-measure = λ now. length now.buf - now.pos_val;
 }
 
-
 abbrev pub h1_status_line_scan_slice {𝓁} : h1_status_line_scan_slice-given {𝓁, _}
 h1_status_line_scan_slice = record {
   loop-i = λ now.
@@ -155,66 +151,6 @@ h1_obs_fold_and_ctl_reject_scan = record {
     (now.n ≡ length now.buf.now)
     × (now.pos_line ≤ now.n);
   loop-pos_line-measure = λ now. length now.buf - now.pos_line;
-}
-
-abbrev pub h1_lazy_heads_batch_split_scan {𝓁} : h1_lazy_heads_batch_split_scan-given {𝓁, _}
-h1_lazy_heads_batch_split_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub h1_media_accept_enc_list_scan {𝓁} : h1_media_accept_enc_list_scan-given {𝓁, _}
-h1_media_accept_enc_list_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub h1_cache_vary_fields_list_scan {𝓁} : h1_cache_vary_fields_list_scan-given {𝓁, _}
-h1_cache_vary_fields_list_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub h1_known_header_classify_scan {𝓁} : h1_known_header_classify_scan-given {𝓁, _}
-h1_known_header_classify_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }
 
 abbrev pub h1_pipelined_requests_framing_fsm_loop {𝓁} : h1_pipelined_requests_framing_fsm_loop-given {𝓁, _}
@@ -695,7 +631,6 @@ h1_encode_response_map_wire_budget_fsm_loop = record {
   loop-i-measure = λ now. length now.name_lens - now.i;
 }
 
-
 abbrev pub h1_f7_conn_keepalive_close_fsm_loop {𝓁} : h1_f7_conn_keepalive_close_fsm_loop-given {𝓁, _}
 h1_f7_conn_keepalive_close_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.msgs ≤ now.n) × (now.keepalive ≤ 1);
@@ -746,7 +681,7 @@ h1_f8_stage_sink_atomic_head_commit_fsm_loop = record {
 
 abbrev pub h1_f8_slice_sink_overflow_rollback_fsm_loop {𝓁} : h1_f8_slice_sink_overflow_rollback_fsm_loop-given {𝓁, _}
 h1_f8_slice_sink_overflow_rollback_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
@@ -764,31 +699,83 @@ h1_f8_h1_percent_encode_ctl_reject_fsm_loop = record {
 
 abbrev pub h1_f8_h1_too_early_425_wire_encode_fsm_loop {𝓁} : h1_f8_h1_too_early_425_wire_encode_fsm_loop-given {𝓁, _}
 h1_f8_h1_too_early_425_wire_encode_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub h1_f9_http1_encode_validate_one_header_fsm_loop {𝓁} : h1_f9_http1_encode_validate_one_header_fsm_loop-given {𝓁, _}
-h1_f9_http1_encode_validate_one_header_fsm_loop = record {
+abbrev pub http1_encode_header_line_into_slice {𝓁} : http1_encode_header_line_into_slice-given {𝓁, _}
+http1_encode_header_line_into_slice = record {
+  cp_name = λ now. (now.nlen ≡ length now.name.now) × (now.i ≤ now.nlen) × (now.pos ≤ length now.out.old);
+  cp_name-measure = λ now. length now.name - now.i;
+  cp_val = λ now. (now.vlen ≡ length now.val.now) × (now.j ≤ now.vlen) × (now.pos ≤ length now.out.old);
+  cp_val-measure = λ now. length now.val - now.j;
+}
+
+abbrev pub h1_request_line_split_kernel {𝓁} : h1_request_line_split_kernel-given {𝓁, _}
+h1_request_line_split_kernel = record {
+  h1rl_m = λ now. now.pos ≤ length now.line.now;
+  h1rl_m-measure = λ now. length now.line - now.pos;
+  h1rl_t = λ now. now.pos ≤ length now.line.now;
+  h1rl_t-measure = λ now. length now.line - now.pos;
+}
+
+abbrev pub h1_status_line_parse_kernel {𝓁} : h1_status_line_parse_kernel-given {𝓁, _}
+h1_status_line_parse_kernel = record {
+  h1sl_r = λ now. now.pos ≤ length now.line.now;
+  h1sl_r-measure = λ now. length now.line - now.pos;
+}
+
+abbrev pub h1_f10_extensions_any_clone_box_mut_fsm_loop {𝓁} : h1_f10_extensions_any_clone_box_mut_fsm_loop-given {𝓁, _}
+h1_f10_extensions_any_clone_box_mut_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub h1_f9_http1_encode_status_req_prefix_fsm_loop {𝓁} : h1_f9_http1_encode_status_req_prefix_fsm_loop-given {𝓁, _}
-h1_f9_http1_encode_status_req_prefix_fsm_loop = record {
+abbrev pub h1_f10_forwarded_node_id_element_xff_iter_fsm_loop {𝓁} : h1_f10_forwarded_node_id_element_xff_iter_fsm_loop-given {𝓁, _}
+h1_f10_forwarded_node_id_element_xff_iter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_header_types_secure_config_meta_fsm_loop {𝓁} : h1_f10_header_types_secure_config_meta_fsm_loop-given {𝓁, _}
+h1_f10_header_types_secure_config_meta_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub h1_f9_bhttp_to_verified_http1_into_fsm_loop {𝓁} : h1_f9_bhttp_to_verified_http1_into_fsm_loop-given {𝓁, _}
-h1_f9_bhttp_to_verified_http1_into_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+abbrev pub h1_f10_http1_encode_prevalidated_stream_fsm_loop {𝓁} : h1_f10_http1_encode_prevalidated_stream_fsm_loop-given {𝓁, _}
+h1_f10_http1_encode_prevalidated_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_priority_sfv_min_int_inner_list_fsm_loop {𝓁} : h1_f10_priority_sfv_min_int_inner_list_fsm_loop-given {𝓁, _}
+h1_f10_priority_sfv_min_int_inner_list_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop {𝓁} : h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop-given {𝓁, _}
+h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_typed_header_insert_decode_err_fsm_loop {𝓁} : h1_f10_typed_header_insert_decode_err_fsm_loop-given {𝓁, _}
+h1_f10_typed_header_insert_decode_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
 abbrev pub h1_f9_bhttp_request_method_framing_fsm_loop {𝓁} : h1_f9_bhttp_request_method_framing_fsm_loop-given {𝓁, _}
 h1_f9_bhttp_request_method_framing_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f9_bhttp_to_verified_http1_into_fsm_loop {𝓁} : h1_f9_bhttp_to_verified_http1_into_fsm_loop-given {𝓁, _}
+h1_f9_bhttp_to_verified_http1_into_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
@@ -800,7 +787,7 @@ h1_f9_h1_encode_canonical_reason_rest_fsm_loop = record {
 
 abbrev pub h1_f9_h1_sse42_parse_header_block_fsm_loop {𝓁} : h1_f9_h1_sse42_parse_header_block_fsm_loop-given {𝓁, _}
 h1_f9_h1_sse42_parse_header_block_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
@@ -810,44 +797,14 @@ h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub h1_f10_http1_encode_prevalidated_stream_fsm_loop {𝓁} : h1_f10_http1_encode_prevalidated_stream_fsm_loop-given {𝓁, _}
-h1_f10_http1_encode_prevalidated_stream_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop {𝓁} : h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop-given {𝓁, _}
-h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop = record {
+abbrev pub h1_f9_http1_encode_status_req_prefix_fsm_loop {𝓁} : h1_f9_http1_encode_status_req_prefix_fsm_loop-given {𝓁, _}
+h1_f9_http1_encode_status_req_prefix_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub h1_f10_priority_sfv_min_int_inner_list_fsm_loop {𝓁} : h1_f10_priority_sfv_min_int_inner_list_fsm_loop-given {𝓁, _}
-h1_f10_priority_sfv_min_int_inner_list_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub h1_f10_extensions_any_clone_box_mut_fsm_loop {𝓁} : h1_f10_extensions_any_clone_box_mut_fsm_loop-given {𝓁, _}
-h1_f10_extensions_any_clone_box_mut_fsm_loop = record {
+abbrev pub h1_f9_http1_encode_validate_one_header_fsm_loop {𝓁} : h1_f9_http1_encode_validate_one_header_fsm_loop-given {𝓁, _}
+h1_f9_http1_encode_validate_one_header_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub h1_f10_typed_header_insert_decode_err_fsm_loop {𝓁} : h1_f10_typed_header_insert_decode_err_fsm_loop-given {𝓁, _}
-h1_f10_typed_header_insert_decode_err_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub h1_f10_header_types_secure_config_meta_fsm_loop {𝓁} : h1_f10_header_types_secure_config_meta_fsm_loop-given {𝓁, _}
-h1_f10_header_types_secure_config_meta_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub h1_f10_forwarded_node_id_element_xff_iter_fsm_loop {𝓁} : h1_f10_forwarded_node_id_element_xff_iter_fsm_loop-given {𝓁, _}
-h1_f10_forwarded_node_id_element_xff_iter_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

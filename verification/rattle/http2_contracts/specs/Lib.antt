@@ -1,6 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub apply_window_updates_spec : ℕ → List ℕ → Option ℕ
 apply_window_updates_spec cur [] = Some cur
@@ -40,15 +39,6 @@ h2_settings_payload_valid_spec plen = eqb (plen % 6) 0
 abbrev pub h2_ping_frame_valid_spec : ℕ → ℕ → Bool
 h2_ping_frame_valid_spec plen sid = eqb plen 8 && eqb sid 0
 
-abbrev pub h2_window_update_frame_valid_spec : ℕ → ℕ → Bool
-h2_window_update_frame_valid_spec plen inc = eqb plen 4 && ltb 0 inc && leb inc 2147483647
-
-abbrev pub h2_rst_stream_frame_valid_spec : ℕ → ℕ → Bool
-h2_rst_stream_frame_valid_spec plen sid = eqb plen 4 && ltb 0 sid
-
-abbrev pub h2_goaway_frame_valid_spec : ℕ → ℕ → Bool
-h2_goaway_frame_valid_spec plen sid = leb 8 plen && eqb sid 0
-
 abbrev pub h2_connect_protocol_update_spec : Bool → ℕ → Option Bool
 h2_connect_protocol_update_spec already_enabled val =
   cond (eqb val 1) (Some true)
@@ -72,13 +62,6 @@ abbrev pub h2_recv_window_clamp_spec : ℕ → ℕ → ℕ
 h2_recv_window_clamp_spec cur add =
   cond (leb add (2147483647 - cur)) (cur + add) 2147483647
 
-abbrev pub h2_window_update_valid_spec : ℕ → ℕ → Bool
-h2_window_update_valid_spec cur inc =
-  ltb 0 inc && leb inc 2147483647 && leb cur 2147483647 && leb inc (2147483647 - cur)
-
-abbrev pub h2_continuation_stream_match_spec : ℕ → ℕ → Bool
-h2_continuation_stream_match_spec expected_sid frame_sid = eqb expected_sid frame_sid
-
 abbrev pub h2_header_block_admit_spec : ℕ → ℕ → ℕ → Option ℕ
 h2_header_block_admit_spec used add max_block =
   cond (leb used max_block && leb add (max_block - used)) (Some (used + add)) None
@@ -96,9 +79,6 @@ h2_setting_value_valid_spec id val =
 abbrev pub h2_client_stream_parity_spec : ℕ → Bool
 h2_client_stream_parity_spec sid = ltb 0 sid && eqb (sid % 2) 1
 
-abbrev pub h2_server_stream_parity_spec : ℕ → Bool
-h2_server_stream_parity_spec sid = ltb 0 sid && eqb (sid % 2) 0
-
 abbrev pub h2_stream_monotonic_spec : ℕ → ℕ → Bool
 h2_stream_monotonic_spec last_sid new_sid = ltb last_sid new_sid && leb new_sid 2147483647
 
@@ -109,36 +89,18 @@ h2_goaway_admits_stream_spec goaway_sent last_sid sid =
 abbrev pub h2_concurrent_streams_admit_spec : ℕ → ℕ → Bool
 h2_concurrent_streams_admit_spec active max_conc = ltb active max_conc
 
-abbrev pub h2_headers_end_flag_spec : ℕ → Bool
-h2_headers_end_flag_spec flags = eqb ((flags - (flags % 4)) % 8) 4
-
-abbrev pub h2_frame_header_len_spec : ℕ
-h2_frame_header_len_spec = 9
-
 abbrev pub h2_continuation_count_bounded_spec : ℕ → ℕ → Bool
 h2_continuation_count_bounded_spec conts max_conts = leb conts max_conts
-
-
-
 
 -- Wave 124-F4: RFC 9113 HTTP/2 frame/SETTINGS/WINDOW_UPDATE/CONTINUATION/GOAWAY/HPACK specs
 abbrev pub h2_frame_payload_bounded_spec : ℕ → ℕ → Bool
 h2_frame_payload_bounded_spec plen max_fsize = leb plen max_fsize
 
-abbrev pub h2_settings_ack_len_spec : Bool → ℕ → Bool
-h2_settings_ack_len_spec is_ack plen = cond is_ack (eqb plen 0) (eqb (plen % 6) 0)
-
 abbrev pub h2_settings_max_frame_size_valid_spec : ℕ → Bool
 h2_settings_max_frame_size_valid_spec val = leb 16384 val && leb val 16777215
 
-abbrev pub h2_settings_enable_push_valid_spec : ℕ → Bool
-h2_settings_enable_push_valid_spec val = eqb val 0 || eqb val 1
-
 abbrev pub h2_settings_init_window_valid_spec : ℕ → Bool
 h2_settings_init_window_valid_spec val = leb val 2147483647
-
-abbrev pub h2_window_update_inc_valid_spec : ℕ → Bool
-h2_window_update_inc_valid_spec inc = leb 1 inc && leb inc 2147483647
 
 abbrev pub h2_window_sum_no_overflow_spec : ℕ → ℕ → Bool
 h2_window_sum_no_overflow_spec cur inc = leb (cur + inc) 2147483647
@@ -148,24 +110,6 @@ h2_continuation_lock_sid_spec expected actual = leb 1 expected && eqb expected a
 
 abbrev pub h2_goaway_monotonic_spec : ℕ → ℕ → Bool
 h2_goaway_monotonic_spec prev_last next_last = leb next_last prev_last
-
-abbrev pub h2_ping_wire_frame_spec : ℕ → ℕ → Bool
-h2_ping_wire_frame_spec sid plen = eqb sid 0 && eqb plen 8
-
-abbrev pub h2_rst_stream_wire_frame_spec : ℕ → ℕ → Bool
-h2_rst_stream_wire_frame_spec sid plen = leb 1 sid && eqb plen 4
-
-abbrev pub h2_padding_fits_payload_spec : ℕ → ℕ → Bool
-h2_padding_fits_payload_spec pad_len plen = ltb pad_len plen
-
-abbrev pub h2_client_stream_id_odd_spec : ℕ → Bool
-h2_client_stream_id_odd_spec sid = leb 1 sid && eqb (sid % 2) 1
-
-abbrev pub h2_server_stream_id_even_spec : ℕ → Bool
-h2_server_stream_id_even_spec sid = leb 2 sid && eqb (sid % 2) 0
-
-abbrev pub h2_hpack_indexed_nonzero_spec : ℕ → Bool
-h2_hpack_indexed_nonzero_spec idx = leb 1 idx
 
 abbrev pub h2_hpack_dyn_size_bounded_spec : ℕ → ℕ → Bool
 h2_hpack_dyn_size_bounded_spec sz max_sz = leb sz max_sz
@@ -231,26 +175,17 @@ h2_continuation_block_bytes_bounded_spec bytes cap = leb bytes cap
 abbrev pub h2_continuation_frames_bounded_spec : ℕ → ℕ → Bool
 h2_continuation_frames_bounded_spec cnt cap = leb cnt cap
 
-abbrev pub h2_data_pad_strictly_lt_payload_spec : ℕ → ℕ → Bool
-h2_data_pad_strictly_lt_payload_spec pad plen = ltb pad plen
-
 abbrev pub h2_data_chunk_within_max_frame_spec : ℕ → ℕ → Bool
 h2_data_chunk_within_max_frame_spec chunk mfs = leb chunk mfs
 
 abbrev pub h2_ping_inflight_bounded_spec : ℕ → ℕ → Bool
 h2_ping_inflight_bounded_spec inflight cap = leb inflight cap
 
-abbrev pub h2_ping_payload_len_exact_spec : ℕ → Bool
-h2_ping_payload_len_exact_spec plen = eqb plen 8
-
 abbrev pub h2_ext_connect_sessions_bounded_spec : ℕ → ℕ → Bool
 h2_ext_connect_sessions_bounded_spec active cap = leb active cap
 
 abbrev pub h2_ext_connect_capsules_bounded_spec : ℕ → ℕ → Bool
 h2_ext_connect_capsules_bounded_spec bytes cap = leb bytes cap
-
-abbrev pub h2_goaway_last_sid_nonincreasing_spec : ℕ → ℕ → Bool
-h2_goaway_last_sid_nonincreasing_spec next prev = leb next prev
 
 abbrev pub h2_goaway_sid_31bit_spec : ℕ → Bool
 h2_goaway_sid_31bit_spec sid = leb sid 2147483647
@@ -352,9 +287,6 @@ h2_f6_cont_blocks_bounded_spec cnt cap = leb cnt cap
 abbrev pub h2_f6_goaway_faults_zero_spec : ℕ → Bool
 h2_f6_goaway_faults_zero_spec bad = eqb bad 0
 
-
-
-
 abbrev pub h2_f7_read_buf_bytes_spec : ℕ → ℕ → Bool
 h2_f7_read_buf_bytes_spec v cap = leb v cap
 
@@ -439,65 +371,33 @@ h2_f8_outbound_bytes_spec used cap = leb used cap
 abbrev pub h2_f8_outbound_streams_spec : ℕ → ℕ → Bool
 h2_f8_outbound_streams_spec cnt cap = leb cnt cap
 
-abbrev pub h2_f9_h2raw_bytes_spec : ℕ → ℕ → Bool
-h2_f9_h2raw_bytes_spec used cap = leb used cap
+-- Mutable-output-slice RFC 9113 HTTP/2 9-byte frame header encoder output bound
+abbrev pub h2_enc_frame_hdr_out_bound_spec : ℕ → ℕ → Bool
+h2_enc_frame_hdr_out_bound_spec written out_len = eqb written 9 && leb 9 out_len
 
-abbrev pub h2_f9_h2raw_frames_spec : ℕ → ℕ → Bool
-h2_f9_h2raw_frames_spec cnt cap = leb cnt cap
+abbrev pub h2_s6_in_spec : ℕ → Bool
+h2_s6_in_spec len = leb 0 len
 
-abbrev pub h2_f9_h2in_bytes_spec : ℕ → ℕ → Bool
-h2_f9_h2in_bytes_spec used cap = leb used cap
+abbrev pub h2_s6_res_spec : ℕ → ℕ → ℕ → Bool
+h2_s6_res_spec cnt len mfs = leb cnt len && leb 16384 mfs && leb mfs 16777215
 
-abbrev pub h2_f9_h2in_frames_spec : ℕ → ℕ → Bool
-h2_f9_h2in_frames_spec cnt cap = leb cnt cap
+abbrev pub h2_fhb_cap_spec : ℕ → Bool
+h2_fhb_cap_spec cap = leb 0 cap
 
-abbrev pub h2_f9_h2err_bytes_spec : ℕ → ℕ → Bool
-h2_f9_h2err_bytes_spec used cap = leb used cap
+abbrev pub h2_fhb_res_spec : ℕ → ℕ → Bool
+h2_fhb_res_spec p len = eqb p len
 
-abbrev pub h2_f9_h2err_frames_spec : ℕ → ℕ → Bool
-h2_f9_h2err_frames_spec cnt cap = leb cnt cap
+abbrev pub h2_wu_in_spec : ℕ → Bool
+h2_wu_in_spec w = leb 0 w
 
-abbrev pub h2_f9_h2out_bytes_spec : ℕ → ℕ → Bool
-h2_f9_h2out_bytes_spec used cap = leb used cap
+abbrev pub h2_wu_res_spec : ℕ → Bool
+h2_wu_res_spec w = leb w 2147483647
 
-abbrev pub h2_f9_h2out_streams_spec : ℕ → ℕ → Bool
-h2_f9_h2out_streams_spec cnt cap = leb cnt cap
+abbrev pub h2_prf_in_spec : ℕ → Bool
+h2_prf_in_spec len = leb 0 len
 
-abbrev pub h2_f9_h2ext_bytes_spec : ℕ → ℕ → Bool
-h2_f9_h2ext_bytes_spec used cap = leb used cap
-
-abbrev pub h2_f9_h2ext_streams_spec : ℕ → ℕ → Bool
-h2_f9_h2ext_streams_spec cnt cap = leb cnt cap
-
-abbrev pub h2_f9_h2set_bytes_spec : ℕ → ℕ → Bool
-h2_f9_h2set_bytes_spec used cap = leb used cap
-
-abbrev pub h2_f9_h2set_entries_spec : ℕ → ℕ → Bool
-h2_f9_h2set_entries_spec cnt cap = leb cnt cap
-
-abbrev pub h2_f9_h2sch_bytes_spec : ℕ → ℕ → Bool
-h2_f9_h2sch_bytes_spec used cap = leb used cap
-
-abbrev pub h2_f9_h2sch_buckets_spec : ℕ → ℕ → Bool
-h2_f9_h2sch_buckets_spec cnt cap = leb cnt cap
-
-abbrev pub h2_f10_tkrbuf_bytes_spec : ℕ → ℕ → Bool
-h2_f10_tkrbuf_bytes_spec used cap = leb used cap
-
-abbrev pub h2_f10_tkrbuf_chunks_spec : ℕ → ℕ → Bool
-h2_f10_tkrbuf_chunks_spec cnt cap = leb cnt cap
-
-abbrev pub h2_f10_tkpoll_bytes_spec : ℕ → ℕ → Bool
-h2_f10_tkpoll_bytes_spec used cap = leb used cap
-
-abbrev pub h2_f10_tkpoll_frames_spec : ℕ → ℕ → Bool
-h2_f10_tkpoll_frames_spec cnt cap = leb cnt cap
-
-abbrev pub h2_f10_tkflsh_bytes_spec : ℕ → ℕ → Bool
-h2_f10_tkflsh_bytes_spec used cap = leb used cap
-
-abbrev pub h2_f10_tkflsh_timers_spec : ℕ → ℕ → Bool
-h2_f10_tkflsh_timers_spec cnt cap = leb cnt cap
+abbrev pub h2_prf_res_spec : ℕ → ℕ → Bool
+h2_prf_res_spec p len = eqb p 24 && leb p len
 
 abbrev pub h2_f10_inraw_bytes_spec : ℕ → ℕ → Bool
 h2_f10_inraw_bytes_spec used cap = leb used cap
@@ -528,3 +428,63 @@ h2_f10_h2cdec_bytes_spec used cap = leb used cap
 
 abbrev pub h2_f10_h2cdec_frames_spec : ℕ → ℕ → Bool
 h2_f10_h2cdec_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_tkrbuf_bytes_spec : ℕ → ℕ → Bool
+h2_f10_tkrbuf_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_tkrbuf_chunks_spec : ℕ → ℕ → Bool
+h2_f10_tkrbuf_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_tkpoll_bytes_spec : ℕ → ℕ → Bool
+h2_f10_tkpoll_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_tkpoll_frames_spec : ℕ → ℕ → Bool
+h2_f10_tkpoll_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_tkflsh_bytes_spec : ℕ → ℕ → Bool
+h2_f10_tkflsh_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_tkflsh_timers_spec : ℕ → ℕ → Bool
+h2_f10_tkflsh_timers_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f9_h2raw_bytes_spec : ℕ → ℕ → Bool
+h2_f9_h2raw_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f9_h2raw_frames_spec : ℕ → ℕ → Bool
+h2_f9_h2raw_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f9_h2in_bytes_spec : ℕ → ℕ → Bool
+h2_f9_h2in_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f9_h2in_frames_spec : ℕ → ℕ → Bool
+h2_f9_h2in_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f9_h2err_bytes_spec : ℕ → ℕ → Bool
+h2_f9_h2err_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f9_h2err_frames_spec : ℕ → ℕ → Bool
+h2_f9_h2err_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f9_h2ext_bytes_spec : ℕ → ℕ → Bool
+h2_f9_h2ext_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f9_h2ext_streams_spec : ℕ → ℕ → Bool
+h2_f9_h2ext_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f9_h2out_bytes_spec : ℕ → ℕ → Bool
+h2_f9_h2out_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f9_h2out_streams_spec : ℕ → ℕ → Bool
+h2_f9_h2out_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f9_h2sch_bytes_spec : ℕ → ℕ → Bool
+h2_f9_h2sch_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f9_h2sch_buckets_spec : ℕ → ℕ → Bool
+h2_f9_h2sch_buckets_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f9_h2set_bytes_spec : ℕ → ℕ → Bool
+h2_f9_h2set_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f9_h2set_entries_spec : ℕ → ℕ → Bool
+h2_f9_h2set_entries_spec cnt cap = leb cnt cap

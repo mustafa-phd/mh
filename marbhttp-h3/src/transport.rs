@@ -188,18 +188,15 @@ impl OutStreamQueue {
     fn flush_step<const IS_UNI: bool, T: QuicTransport>(transport: &mut T, sid: u64, buf: &mut CursorBuf, pending_fin: &mut bool) -> Result<(usize, bool), H3Error> {
         let slice = buf.as_slice();
         if slice.is_empty() {
-            return if !*pending_fin {
-                Ok((0, false))
-            } else {
-                match if IS_UNI { transport.send_uni_fin(sid) } else { transport.send_bidi_fin(sid) } {
-                    Ok(true) => {
+            ret_if!(!*pending_fin, Ok((0, false)));
+            return if IS_UNI { transport.send_uni_fin(sid) } else { transport.send_bidi_fin(sid) }
+                .map(|ok| {
+                    if ok {
                         *pending_fin = false;
-                        Ok((0, true))
                     }
-                    Ok(false) => Ok((0, false)),
-                    Err(e) => Err(Self::map_tx_err(transport, e)),
-                }
-            };
+                    (0, ok)
+                })
+                .map_err(|e| Self::map_tx_err(transport, e));
         }
         match if IS_UNI { transport.send_uni_stream_fin(sid, slice, *pending_fin) } else { transport.send_bidi_stream(sid, slice, *pending_fin) } {
             Ok(0) => Ok((0, false)),
@@ -219,9 +216,7 @@ impl OutStreamQueue {
         while !buf.is_empty() || *pending_fin {
             let (adv, progressed) = Self::flush_step::<IS_UNI, T>(transport, sid, buf, pending_fin)?;
             total += adv;
-            if !progressed {
-                break;
-            }
+            ret_if!(!progressed, Ok(total));
         }
         Ok(total)
     }
@@ -305,29 +300,19 @@ pub trait QuicTransport {
                 total_len += s.len();
             }
         }
-        if non_empty == 0 {
-            if fin {
-                let _ = send_one(self, &[], true)?;
-            }
-            return Ok(0);
-        }
+        ret_if!(non_empty == 0, if fin { send_one(self, &[], true).map(|_| 0) } else { Ok(0) });
         ret_if!(non_empty == 1, send_one(self, bufs[first_idx], fin));
         let active = &bufs[first_idx..=last_idx];
         if total_len <= 64 {
             let (mut tmp, mut off) = ([0u8; 64], 0usize);
-            for s in active {
-                if !s.is_empty() {
-                    tmp[off..off + s.len()].copy_from_slice(s);
-                    off += s.len();
-                }
+            for s in active.iter().filter(|s| !s.is_empty()) {
+                tmp[off..off + s.len()].copy_from_slice(s);
+                off += s.len();
             }
             return send_one(self, &tmp[..off], fin);
         }
         let (mut total, last_active) = (0usize, active.len() - 1);
-        for (i, &slice) in active.iter().enumerate() {
-            if slice.is_empty() {
-                continue;
-            }
+        for (i, &slice) in active.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
             match send_one(self, slice, fin && i == last_active) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -728,24 +713,16 @@ impl H3TransportDriver {
             => |s, tr| s.conn.h3_datagram_enabled().then(|| crate::masque::masque_max_datagram_payload_size(tr.max_datagram_size()?, stream_id, context_id)).flatten();
     }
     fn known_uni_type(&self, sid: u64) -> Option<UniStreamType> {
-        let s = Some(sid);
-        if self.conn.control_stream_id() == s {
-            Some(UniStreamType::Control)
-        } else if self.conn.qpack_encoder_stream_id() == s {
-            Some(UniStreamType::QpackEncoder)
-        } else if self.conn.qpack_decoder_stream_id() == s {
-            Some(UniStreamType::QpackDecoder)
-        } else if self.conn.push_stream_id(sid).is_some() || self.ext.as_deref().is_some_and(|e| e.has_pending_uni(sid, PendingUniKind::PushId)) {
-            Some(UniStreamType::Push)
-        } else if self.conn.webtransport_uni_session(sid).is_some() || self.ext.as_deref().is_some_and(|e| e.has_pending_uni(sid, PendingUniKind::WtUni) || e.wt_buffered_streams.get(sid).is_some_and(|b| b.is_uni)) {
+        let (s, ext) = (Some(sid), self.ext.as_deref());
+        ret_if!(self.conn.control_stream_id() == s, Some(UniStreamType::Control));
+        ret_if!(self.conn.qpack_encoder_stream_id() == s, Some(UniStreamType::QpackEncoder));
+        ret_if!(self.conn.qpack_decoder_stream_id() == s, Some(UniStreamType::QpackDecoder));
+        ret_if!(self.conn.push_stream_id(sid).is_some() || ext.is_some_and(|e| e.has_pending_uni(sid, PendingUniKind::PushId)), Some(UniStreamType::Push));
+        ret_if!(
+            self.conn.webtransport_uni_session(sid).is_some() || ext.is_some_and(|e| e.has_pending_uni(sid, PendingUniKind::WtUni) || e.wt_buffered_streams.get(sid).is_some_and(|b| b.is_uni)),
             Some(UniStreamType::WebTransport)
-        } else if let Some(ty) = self.conn.extension_uni_stream_type(sid) {
-            Some(UniStreamType::Unknown(ty))
-        } else if self.ext.as_deref().is_some_and(|e| e.unknown_uni_streams.contains(sid)) {
-            Some(UniStreamType::Unknown(0))
-        } else {
-            None
-        }
+        );
+        self.conn.extension_uni_stream_type(sid).or_else(|| ext.is_some_and(|e| e.unknown_uni_streams.contains(sid)).then_some(0)).map(UniStreamType::Unknown)
     }
     fn apply_push_priority(&mut self, push_id: u64, priority: H3Priority) -> Option<u64> {
         (push_id <= MAX_VARINT)
@@ -891,9 +868,7 @@ impl H3TransportDriver {
     #[cold]
     #[inline(never)]
     fn drain_buffered_wt_for_session<T: QuicTransport>(&mut self, transport: &mut T, session_id: u64, on_event: &mut dyn FnMut(H3Event<'_>, &H3Connection)) -> Result<usize, H3Error> {
-        let Some(queue) = self.conn.is_webtransport_session(session_id).then(|| self.ext.as_deref_mut().and_then(|e| e.wt_buffered_by_session.remove(session_id))).flatten() else {
-            return Ok(0);
-        };
+        let Some(queue) = self.conn.is_webtransport_session(session_id).then(|| self.ext.as_deref_mut().and_then(|e| e.wt_buffered_by_session.remove(session_id))).flatten() else { return Ok(0) };
         let (mut promoted, mut cur) = (0usize, queue.list.head());
         while let Some((sid, entry)) = cur.and_then(|s| self.ext.as_deref_mut().and_then(|e| e.take_wt_buffered(s)).map(|e| (s, e))) {
             cur = entry.link.next;
@@ -927,9 +902,7 @@ impl H3TransportDriver {
     #[cold]
     #[inline(never)]
     fn append_buffered_wt_stream<const IS_UNI: bool, T: QuicTransport>(&mut self, transport: &mut T, sid: u64, data: &[u8], fin: bool, on_event: &mut dyn FnMut(H3Event<'_>, &H3Connection)) -> Result<(), H3Error> {
-        let Some((session_id, cur_stream)) = self.ext.as_deref().and_then(|e| e.wt_buffered_streams.get(sid)).map(|b| (b.session_id, b.buf.len())) else {
-            return Ok(());
-        };
+        let Some((session_id, cur_stream)) = self.ext.as_deref().and_then(|e| e.wt_buffered_streams.get(sid)).map(|b| (b.session_id, b.buf.len())) else { return Ok(()) };
         if self.conn.is_webtransport_session(session_id) {
             self.drain_buffered_wt_for_session(transport, session_id, on_event)?;
             ret_if!(
@@ -1285,9 +1258,7 @@ impl H3TransportDriver {
         let seed = self.conn.hash_seed();
         let q = core::mem::replace(&mut self.ext_mut().out_uni, OutStreamQueue::with_seed(seed));
         let mut guard = RestoreGuard::new(self, q, |drv, q| drv.ext_mut().out_uni = q);
-        let (drv, Some(q)) = guard.parts_mut() else {
-            return Ok(0);
-        };
+        let (drv, Some(q)) = guard.parts_mut() else { return Ok(0) };
         flush_prio_queue::<true, T, _>(
             q,
             transport,
@@ -1336,15 +1307,12 @@ impl H3TransportDriver {
         let dec_len = dec_slice.len();
         let sent = if !queue.is_empty() {
             queue.append(dec_slice, max_out)?;
-            self.conn.consume_decoder_stream_bytes(usize::MAX);
-            self.conn.note_qpack_stream_sent(false, dec_len);
             Self::flush_uni_queue(transport, id, queue)?
         } else {
-            let n = Self::send_or_queue_uni(transport, id, queue, dec_slice, max_out)?;
-            self.conn.consume_decoder_stream_bytes(usize::MAX);
-            self.conn.note_qpack_stream_sent(false, dec_len);
-            n
+            Self::send_or_queue_uni(transport, id, queue, dec_slice, max_out)?
         };
+        self.conn.consume_decoder_stream_bytes(usize::MAX);
+        self.conn.note_qpack_stream_sent(false, dec_len);
         Ok(total + sent)
     }
     fn flush_decoder_out<T: QuicTransport>(&mut self, transport: &mut T) -> Result<(), H3Error> {
@@ -1378,9 +1346,7 @@ impl H3TransportDriver {
                 drv.ext_mut().control_buf = b;
             }
         });
-        let (drv, Some(buf)) = guard.parts_mut() else {
-            return Ok(());
-        };
+        let (drv, Some(buf)) = guard.parts_mut() else { return Ok(()) };
         Self::drain_buffered(buf, data, max_buf, |slice| {
             let mut pos = 0;
             while pos < slice.len() {
@@ -1420,15 +1386,19 @@ impl H3TransportDriver {
         }
         Ok(())
     }
+    fn consume_aborted_wt(&mut self, is_uni: bool, sid: u64, fin: bool) -> bool {
+        let Some(e) = self.ext.as_deref_mut() else { return false };
+        let set = if is_uni { &mut e.aborted_wt_uni } else { &mut e.aborted_wt_bidi };
+        if fin {
+            set.remove(sid)
+        } else {
+            set.contains(sid)
+        }
+    }
     fn handle_uni_data<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, transport: &mut T, sid: u64, data: &[u8], fin: bool, on_event: &mut F) -> Result<(), H3Error> {
         self.conn.ensure_app_data()?;
         bail_if!(sid > MAX_VARINT, H3Error::IdError);
-        if self.ext.as_deref().is_some_and(|e| e.aborted_wt_uni.contains(sid)) {
-            if fin && let Some(e) = self.ext.as_deref_mut() {
-                e.aborted_wt_uni.remove(sid);
-            }
-            return Ok(());
-        }
+        ret_if!(self.consume_aborted_wt(true, sid, fin), Ok(()));
         let (ty, pos) = if let Some(ty) = self.known_uni_type(sid) {
             (ty, 0)
         } else {
@@ -1562,9 +1532,7 @@ impl H3TransportDriver {
     fn resolve_ext_uni_prefix<'a, R>(
         &mut self, sid: u64, rem: &'a [u8], fin: bool, kind: PendingUniKind, bind: impl FnOnce(&mut H3Connection, u64, &[u8]) -> Result<(R, usize), H3Error>,
     ) -> Result<ExtUniPrefix<'a, R>, H3Error> {
-        let Some(prev) = self.ext.as_deref_mut().and_then(|e| e.take_pending_uni(sid, kind)) else {
-            return Ok(Some((None, rem)));
-        };
+        let Some(prev) = self.ext.as_deref_mut().and_then(|e| e.take_pending_uni(sid, kind)) else { return Ok(Some((None, rem))) };
         let (hdr, prev_len, total) = accum_prefix(prev, rem);
         match bind(&mut self.conn, sid, &hdr[..total]) {
             Ok((val, consumed)) => Ok(Some((Some(val), &rem[consumed.saturating_sub(prev_len)..]))),
@@ -1662,9 +1630,7 @@ impl H3TransportDriver {
     #[cold]
     #[inline(never)]
     fn resume_unblocked_push_stream<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, sid: u64, on_event: &mut F) -> Result<(), H3Error> {
-        let Some(pbuf) = self.ext.as_deref_mut().and_then(|e| e.take_push_buf(sid)) else {
-            return Ok(());
-        };
+        let Some(pbuf) = self.ext.as_deref_mut().and_then(|e| e.take_push_buf(sid)) else { return Ok(()) };
         let pfin = pbuf.pending_fin;
         self.drain_push_buf(sid, PushInBuf { buf: pbuf.buf, remaining_data: pbuf.remaining_data, pending_fin: false }, &[], pfin, on_event)?;
         if pfin && !self.conn.is_stream_blocked(sid) {
@@ -1675,9 +1641,7 @@ impl H3TransportDriver {
     #[cold]
     #[inline(never)]
     fn feed_push_uni_data<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, transport: &mut T, sid: u64, rem: &[u8], fin: bool, on_event: &mut F) -> Result<(), H3Error> {
-        let Some((bound, rem)) = self.resolve_ext_uni_prefix(sid, rem, fin, PendingUniKind::PushId, H3Connection::bind_push_stream)? else {
-            return Ok(());
-        };
+        let Some((bound, rem)) = self.resolve_ext_uni_prefix(sid, rem, fin, PendingUniKind::PushId, H3Connection::bind_push_stream)? else { return Ok(()) };
         if let Some(pid) = bound
             && self.conn.is_push_cancelled(pid)
         {
@@ -1973,12 +1937,7 @@ impl H3TransportDriver {
             ret_if!(!self.needs_capsule_budget(), self.drain_bidi_frames_fast(sid, data, fin, &mut |ev, c| on_event(ev, c)));
             ret_if!(!self.conn.local_enable_webtransport(), self.drain_bidi_unbuffered(sid, data, fin, self.capsule_budget(), on_event));
         }
-        if self.ext.as_deref().is_some_and(|e| e.aborted_wt_bidi.contains(sid)) {
-            if fin && let Some(e) = self.ext.as_deref_mut() {
-                e.aborted_wt_bidi.remove(sid);
-            }
-            return Ok(());
-        }
+        ret_if!(self.consume_aborted_wt(false, sid, fin), Ok(()));
         ret_if!(self.ext.as_deref().is_some_and(|e| e.wt_buffered_streams.contains_key(sid)), self.append_buffered_wt_stream::<false, T>(transport, sid, data, fin, on_event));
         if let Some(session_id) = self.conn.webtransport_bidi_session(sid) {
             return self.deliver_wt_in_data::<false, T>(transport, sid, session_id, data, fin, on_event);
@@ -1992,12 +1951,11 @@ impl H3TransportDriver {
         {
             return Ok(());
         }
-        let st = match self.conn.transport_bidi_opt_mut().and_then(|tb| tb.remove_in(sid)) {
-            Some(st) => st,
-            None => {
-                self.check_bidi_in_admit(sid)?;
-                BidiStreamState::default()
-            }
+        let st = if let Some(st) = self.conn.transport_bidi_opt_mut().and_then(|tb| tb.remove_in(sid)) {
+            st
+        } else {
+            self.check_bidi_in_admit(sid)?;
+            BidiStreamState::default()
         };
         self.drain_bidi_state(sid, st, data, fin, on_event)
     }
@@ -2049,22 +2007,16 @@ impl H3TransportDriver {
         let mut err_stream: Option<(u64, bool, bool)> = None;
         let res = match event {
             TransportEvent::UniStreamClosed { stream_id } | TransportEvent::UniStreamReset { stream_id, .. } => self.conn.close_uni_stream(stream_id).map(|()| self.release_uni_stream(stream_id)),
-            TransportEvent::UniStreamStopped { stream_id, .. } => {
-                if stream_id > MAX_VARINT {
-                    Err(H3Error::IdError)
-                } else if self.is_local_critical_uni(stream_id) {
-                    Err(H3Error::ClosedCriticalStream)
-                } else {
-                    self.close_non_critical_uni(stream_id)
-                }
-            }
+            TransportEvent::UniStreamStopped { stream_id, .. } if stream_id > MAX_VARINT => Err(H3Error::IdError),
+            TransportEvent::UniStreamStopped { stream_id, .. } if self.is_local_critical_uni(stream_id) => Err(H3Error::ClosedCriticalStream),
+            TransportEvent::UniStreamStopped { stream_id, .. } => self.close_non_critical_uni(stream_id),
             TransportEvent::UniStreamData { stream_id, data, fin } => {
                 err_stream = Some((stream_id, true, fin));
                 self.handle_uni_data(transport, stream_id, data, fin, &mut |ev, c| on_event(ev, c))
             }
             TransportEvent::BidiStreamData { .. } | TransportEvent::Datagram { .. } => Ok(()),
+            TransportEvent::BidiStreamReset { stream_id, .. } | TransportEvent::BidiStreamStopSending { stream_id, .. } if stream_id > MAX_VARINT => Err(H3Error::IdError),
             TransportEvent::BidiStreamReset { stream_id, error_code } => {
-                bail_if!(stream_id > MAX_VARINT, H3Error::IdError);
                 self.clear_bidi_driver_state(stream_id);
                 let ev = self.conn.on_stream_reset(stream_id, error_code);
                 on_event(ev, &self.conn);
@@ -2073,7 +2025,6 @@ impl H3TransportDriver {
                 return self.flush_decoder_out(transport);
             }
             TransportEvent::BidiStreamStopSending { stream_id, error_code } => {
-                bail_if!(stream_id > MAX_VARINT, H3Error::IdError);
                 if let Some(tb) = self.conn.transport_bidi_opt_mut() {
                     tb.remove_out(stream_id);
                 }
@@ -2088,19 +2039,10 @@ impl H3TransportDriver {
             }
             TransportEvent::HandshakeAlpn { alpn } => self.conn.lifecycle_mut().on_handshake_alpn(alpn),
             TransportEvent::HandshakeConfirmed => self.conn.lifecycle_mut().confirm_handshake(),
-            TransportEvent::AddressValidated => {
-                self.conn.lifecycle_mut().validate_address();
-                Ok(())
-            }
+            TransportEvent::AddressValidated => (self.conn.lifecycle_mut().validate_address(), Ok(())).1,
             TransportEvent::ZeroRttPacket { header } => self.conn.lifecycle_mut().on_zero_rtt_packet(&header),
-            TransportEvent::ConnectionClose { frame } => {
-                self.conn.lifecycle_mut().on_connection_close(&frame);
-                Ok(())
-            }
-            TransportEvent::StatelessReset => {
-                self.conn.lifecycle_mut().on_stateless_reset();
-                Ok(())
-            }
+            TransportEvent::ConnectionClose { frame } => (self.conn.lifecycle_mut().on_connection_close(&frame), Ok(())).1,
+            TransportEvent::StatelessReset => (self.conn.lifecycle_mut().on_stateless_reset(), Ok(())).1,
         };
         self.maybe_flush_aborted_wt_children(transport);
         res.or_else(|e| self.handle_process_event_err(transport, err_stream, e))?;
@@ -2311,14 +2253,7 @@ impl H3TransportDriver {
         self.check_bidi_out_admit(stream_id, self.bidi_out_empty())?;
         let avail = self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes());
         self.encode_with_qpack_stream(transport, avail, |c, s, e| c.encode_push_promise(stream_id, push_id, headers, s, e))?;
-        let res = self.with_tx_wire(|this, wire| this.send_parts_inner::<T, false>(transport, stream_id, (wire, &[], &[]), false, false, true).map_err(|(e, _)| e));
-        let sent = match res {
-            Ok(n) => n,
-            Err(e) => {
-                self.queue_tx_enc_buf();
-                return Err(e);
-            }
-        };
+        let sent = self.with_tx_wire(|this, wire| this.send_parts_inner::<T, false>(transport, stream_id, (wire, &[], &[]), false, false, true).map_err(|(e, _)| e)).inspect_err(|_| self.queue_tx_enc_buf())?;
         self.flush_qpack_encoder_stream(transport)?;
         Ok(sent)
     }
@@ -2365,21 +2300,15 @@ impl H3TransportDriver {
         let (_hlen, expected_body, is_info, merged_prio) = self.encode_with_qpack_stream(transport, avail - data_wire_len, encode)?;
         let (data_hdr, tail): (&[u8], &[u8]) = match body.filter(|p| !p.is_empty()) {
             Some(p) if p.len() <= 256 && p.len() <= max_payload => {
-                let hdr_len = {
+                let n = {
                     let mut sink = marbhttp_header_secure::SliceSink::new(data_hdr_buf);
-                    if let Err(e) = (H3FrameHeader { frame_type: H3FrameType::Data, length: p.len() as u64 }.encode(&mut sink)) {
-                        self.queue_tx_enc_buf();
-                        return Err(e);
-                    }
+                    (H3FrameHeader { frame_type: H3FrameType::Data, length: p.len() as u64 }.encode(&mut sink)).inspect_err(|_| self.queue_tx_enc_buf())?;
                     sink.as_slice().len()
                 };
-                (&data_hdr_buf[..hdr_len], p)
+                (&data_hdr_buf[..n], p)
             }
             Some(p) => {
-                if let Err(e) = (H3FrameHeader { frame_type: H3FrameType::Data, length: p.len().min(max_payload) as u64 }.encode(&mut self.tx_wire_buf)) {
-                    self.queue_tx_enc_buf();
-                    return Err(e);
-                }
+                (H3FrameHeader { frame_type: H3FrameType::Data, length: p.len().min(max_payload) as u64 }.encode(&mut self.tx_wire_buf)).inspect_err(|_| self.queue_tx_enc_buf())?;
                 (&[], p)
             }
             None => (&[], &[]),
@@ -2429,21 +2358,18 @@ impl H3TransportDriver {
         }
         Ok(())
     }
-    fn check_out_data_len(st: OutStreamState, len: usize, fin: bool) -> Result<u64, H3Error> {
-        bail_if!(st.phase() != OUT_PHASE_HEADERS, H3Error::FrameUnexpected);
-        let next = st.sent_body.checked_add(len as u64).ok_or(H3Error::ContentLengthMismatch)?;
-        bail_if!(st.expected_body().is_some_and(|exp| next > exp || (fin && next != exp)), H3Error::ContentLengthMismatch);
-        Ok(next)
-    }
-    fn next_out_state(fin: bool, is_trailers: bool, is_info: bool, expected_body: Option<u64>, body: Option<&[u8]>) -> OutStreamState {
-        let phase = if fin || is_trailers {
-            OUT_PHASE_FINISHED
-        } else if is_info {
-            OUT_PHASE_INFO
-        } else {
-            OUT_PHASE_HEADERS
+    fwd_driver! {
+        @priv_fn
+        check_out_data_len(st: OutStreamState, len: usize, fin: bool) -> Result<u64, H3Error> => {
+            bail_if!(st.phase() != OUT_PHASE_HEADERS, H3Error::FrameUnexpected);
+            let next = st.sent_body.checked_add(len as u64).ok_or(H3Error::ContentLengthMismatch)?;
+            bail_if!(st.expected_body().is_some_and(|exp| next > exp || (fin && next != exp)), H3Error::ContentLengthMismatch);
+            Ok(next)
         };
-        OutStreamState::new(phase, if is_trailers || is_info { None } else { expected_body }, body.map_or(0, <[u8]>::len) as u64)
+        next_out_state(fin: bool, is_trailers: bool, is_info: bool, expected_body: Option<u64>, body: Option<&[u8]>) -> OutStreamState => {
+            let phase = if fin || is_trailers { OUT_PHASE_FINISHED } else if is_info { OUT_PHASE_INFO } else { OUT_PHASE_HEADERS };
+            OutStreamState::new(phase, if is_trailers || is_info { None } else { expected_body }, body.map_or(0, <[u8]>::len) as u64)
+        };
     }
     #[inline(always)]
     fn begin_out_stream<const IS_PUSH: bool>(&self, sid: u64) -> Result<(OutStreamState, u64), H3Error> {
@@ -2562,9 +2488,7 @@ impl H3TransportDriver {
         if !IS_PUSH && self.conn.is_webtransport_session_closed(sid) {
             self.reject_buffered_wt_for_session(transport, sid);
         }
-        if let Some(e) = send_err {
-            return Err(e);
-        }
+        send_err.map_or(Ok(()), Err)?;
         if self.local_qpack_encoder_stream_id != NO_ID {
             self.flush_qpack_encoder_stream(transport)?;
         }
@@ -2763,7 +2687,7 @@ impl H3TransportDriver {
         bail_if!(stream_id > MAX_VARINT || (stream_id & 0x03) != 0x00, H3Error::IdError);
         bail_if!(!self.conn.is_extended_connect_stream(stream_id), H3Error::FrameUnexpected);
         let wire = crate::masque::encode_masque_wire(encode)?;
-        self.send_data(transport, stream_id, wire.as_slice(), fin)
+        self.send_data(transport, stream_id, wire.payload_from(0), fin)
     }
     fn queue_tx_enc_buf(&mut self) {
         let Some(ext) = self.ext.as_deref_mut().filter(|e| !e.tx_enc_buf.is_empty()) else { return };
@@ -3036,17 +2960,13 @@ impl H3TransportDriver {
         } else {
             (payload.len(), fin)
         };
-        match self.send_data_common::<false, DynTransportRef<'_>>(transport, sid, &payload[..take], send_fin) {
-            Ok(w) => Ok((take, w)),
-            Err(H3Error::BufferTooSmall) => Ok((0, 0)),
-            Err(e) => Err(e),
-        }
+        self.send_data_common::<false, DynTransportRef<'_>>(transport, sid, &payload[..take], send_fin).map(|w| (take, w)).or_else(|e| if e == H3Error::BufferTooSmall { Ok((0, 0)) } else { Err(e) })
     }
-    fn finish_stream_abort_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode, is_reset: bool) -> Result<(), H3Error> {
-        self.maybe_flush_aborted_wt_children(transport);
-        self.flush_decoder_out(transport)?;
-        let res = if is_reset { transport.reset_stream(sid, code) } else { transport.stop_sending(sid, code) };
-        res.map_err(|_| H3Error::ConnectionClosed)
+    fwd_driver! { @priv_mut
+        finish_stream_abort_dyn(transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode, is_reset: bool) -> Result<(), H3Error> => |s| {
+            s.maybe_flush_aborted_wt_children(transport); s.flush_decoder_out(transport)?;
+            (if is_reset { transport.reset_stream(sid, code) } else { transport.stop_sending(sid, code) }).map_err(|_| H3Error::ConnectionClosed)
+        };
     }
     #[inline(never)]
     fn reset_stream_dyn(&mut self, transport: &mut DynTransportRef<'_>, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> {
@@ -3133,28 +3053,23 @@ impl H3TransportDriver {
         let seg_cap = transport.path_mtu().unwrap_or(max_pay).clamp(1, max_pay);
         payload.chunks(seg_cap).try_fold(0usize, |acc, chunk| Ok(acc.saturating_add(self.queue_gso_packet_with_ecn(transport, chunk, level, key_phase, ecn)?)))
     }
-    #[doc = "Flushes any queued UDP GSO packet batch through `transport`, passing its ECN codepoint and enforcing RFC 9000 §8.1 anti-amplification accounting for actually transmitted bytes."]
-    pub fn flush_gso_batch<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
-        let Some(ext) = self.ext.as_deref_mut().filter(|e| !e.gso_batcher.is_empty()) else {
-            return Ok(0);
-        };
-        ext.gso_batcher.drain_bytes_with(Some(self.conn.lifecycle_mut()), |seg| transport.send_packet_batch_with_ecn(seg.data, seg.segment_size, seg.ecn).map_err(|_| H3Error::ConnectionClosed))
-    }
-    #[doc = "Marks peer address/path validation complete (lifting the RFC 9000 §8.1 anti-amplification limit) and drains any queued GSO batches through `transport`."]
-    pub fn on_path_validated<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
-        self.conn.lifecycle_mut().validate_address();
-        self.drain_gso_loop(transport, false)
+    fwd_driver! { @tr
+        "Flushes any queued UDP GSO packet batch through `transport`, passing its ECN codepoint and enforcing RFC 9000 §8.1 anti-amplification accounting for actually transmitted bytes."
+            => flush_gso_batch() -> Result<usize, H3Error> => |s, tr| {
+                let Some(ext) = s.ext.as_deref_mut().filter(|e| !e.gso_batcher.is_empty()) else { return Ok(0) };
+                ext.gso_batcher.drain_bytes_with(Some(s.conn.lifecycle_mut()), |seg| tr.send_packet_batch_with_ecn(seg.data, seg.segment_size, seg.ecn).map_err(|_| H3Error::ConnectionClosed))
+            };
+        "Marks peer address/path validation complete (lifting the RFC 9000 §8.1 anti-amplification limit) and drains any queued GSO batches through `transport`."
+            => on_path_validated() -> Result<usize, H3Error> => |s, tr| { s.conn.lifecycle_mut().validate_address(); s.drain_gso_loop(tr, false) };
     }
     #[doc = "Splits a UDP GRO coalesced receive buffer into individual datagrams, crediting RFC 9000 §8.1 anti-amplification bytes before invoking `on_datagram` for each datagram."]
     #[inline]
     pub fn process_gro_datagrams<F: FnMut(&[u8], &mut H3Connection) -> Result<(), H3Error>>(&mut self, buf: &[u8], segment_size: usize, mut on_datagram: F) -> Result<usize, H3Error> {
-        let mut count = 0usize;
-        for dgram in crate::quic::split_gro_datagrams(buf, segment_size) {
+        crate::quic::split_gro_datagrams(buf, segment_size).try_fold(0usize, |n, dgram| {
             self.conn.lifecycle_mut().record_received_bytes(dgram.len());
             on_datagram(dgram, &mut self.conn)?;
-            count += 1;
-        }
-        Ok(count)
+            Ok(n + 1)
+        })
     }
 }
 #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto", feature = "quinn"))]
@@ -3224,10 +3139,7 @@ mod adapter_common {
         }
     }
     pub(super) fn dispatch_adapter_event<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(transport: &mut T, driver: &mut H3TransportDriver, ev: TransportEvent<'_>, on_event: &mut F) -> Result<(), H3Error> {
-        match driver.process_event(transport, ev, on_event) {
-            Err(e) if e.is_connection_error() => Err(e),
-            _ => Ok(()),
-        }
+        driver.process_event(transport, ev, on_event).or_else(|e| if e.is_connection_error() { Err(e) } else { Ok(()) })
     }
     pub(super) fn sync_adapter_close(driver: &mut H3TransportDriver, frame: ConnectionCloseFrame<'_>) {
         if !driver.connection().lifecycle().is_closed() {
@@ -3261,11 +3173,7 @@ mod adapter_common {
         }
     }
     pub(super) fn flush_adapter_writable<T: QuicTransport>(transport: &mut T, driver: &mut H3TransportDriver) -> Result<usize, H3Error> {
-        match driver.flush_pending(transport) {
-            Ok(n) => Ok(n),
-            Err(e) if !e.is_connection_error() => Ok(0),
-            Err(e) => Err(e),
-        }
+        driver.flush_pending(transport).or_else(|e| if e.is_connection_error() { Err(e) } else { Ok(0) })
     }
     #[derive(Default)]
     pub(super) struct GsoBatchQueue {
@@ -3290,15 +3198,14 @@ mod adapter_common {
         }
     }
     pub(super) fn dispatch_gro_datagrams<F: FnMut(&[u8])>(buf: &[u8], segment_size: usize, mut lifecycle: Option<&mut crate::quic::QuicLifecycle>, mut on_datagram: F) -> usize {
-        let mut count = 0usize;
-        for dgram in crate::quic::split_gro_datagrams(buf, segment_size) {
-            if let Some(lc) = lifecycle.as_deref_mut() {
-                lc.record_received_bytes(dgram.len());
-            }
-            on_datagram(dgram);
-            count += 1;
-        }
-        count
+        crate::quic::split_gro_datagrams(buf, segment_size)
+            .inspect(|dgram| {
+                if let Some(lc) = lifecycle.as_deref_mut() {
+                    lc.record_received_bytes(dgram.len());
+                }
+                on_datagram(dgram);
+            })
+            .count()
     }
 }
 #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
@@ -3379,11 +3286,8 @@ impl<'a> TokioQuicheTransport<'a> {
         let disabled_zero_rtt = self.is_disabled_zero_rtt(driver);
         loop {
             match self.conn.dgram_recv(scratch) {
-                Ok(len) => {
-                    if !disabled_zero_rtt {
-                        dispatch_adapter_event(self, driver, TransportEvent::Datagram { data: &scratch[..len] }, &mut on_event)?;
-                    }
-                }
+                Ok(len) if !disabled_zero_rtt => dispatch_adapter_event(self, driver, TransportEvent::Datagram { data: &scratch[..len] }, &mut on_event)?,
+                Ok(_) => {}
                 Err(Qe::Done) => break,
                 Err(Qe::BufferTooShort) => return Err(H3Error::BufferTooSmall),
                 Err(_) => return Err(H3Error::ConnectionClosed),
@@ -3405,32 +3309,19 @@ impl<'a> TokioQuicheTransport<'a> {
             }
             loop {
                 match self.conn.stream_recv(stream_id, scratch) {
-                    Ok((len, fin)) => {
-                        if dispatch_adapter_stream_data(self, driver, stream_id, &scratch[..len], fin, disabled_zero_rtt, &mut on_event)? {
-                            break;
-                        }
-                    }
-                    Err(Qe::Done) => break,
+                    Ok((len, fin)) if !dispatch_adapter_stream_data(self, driver, stream_id, &scratch[..len], fin, disabled_zero_rtt, &mut on_event)? => continue,
+                    Ok(_) | Err(Qe::Done) => break,
                     Err(Qe::BufferTooShort) => return Err(H3Error::BufferTooSmall),
-                    Err(Qe::StreamReset(code)) => {
-                        dispatch_adapter_event(self, driver, stream_reset_event(stream_id, code), &mut on_event)?;
-                        break;
-                    }
-                    Err(Qe::StreamStopped(code)) => {
-                        dispatch_adapter_event(self, driver, stream_stopped_event(stream_id, code), &mut on_event)?;
-                        break;
-                    }
+                    Err(Qe::StreamReset(code)) => dispatch_adapter_event(self, driver, stream_reset_event(stream_id, code), &mut on_event)?,
+                    Err(Qe::StreamStopped(code)) => dispatch_adapter_event(self, driver, stream_stopped_event(stream_id, code), &mut on_event)?,
+                    Err(Qe::InvalidStreamState(_)) if is_uni => dispatch_adapter_event(self, driver, TransportEvent::UniStreamClosed { stream_id }, &mut on_event)?,
                     Err(Qe::InvalidStreamState(_)) => {
-                        if is_uni {
-                            dispatch_adapter_event(self, driver, TransportEvent::UniStreamClosed { stream_id }, &mut on_event)?;
-                        } else {
-                            driver.isolate_bidi_stream_error(self, stream_id, H3Error::StreamStopped);
-                            driver.maybe_flush_aborted_wt_children(self);
-                        }
-                        break;
+                        driver.isolate_bidi_stream_error(self, stream_id, H3Error::StreamStopped);
+                        driver.maybe_flush_aborted_wt_children(self);
                     }
                     Err(_) => return Err(H3Error::ConnectionClosed),
                 }
+                break;
             }
         }
         Ok(())
@@ -3576,13 +3467,12 @@ impl<'a> QuinnProtoTransport<'a> {
     }
     fn close_frame_from_error(reason: &quinn_proto::ConnectionError) -> ConnectionCloseFrame<'_> {
         use quinn_proto::ConnectionError as Ce;
-        let no_err = crate::error::QuicTransportErrorCode::NoError.as_u64();
         match reason {
             Ce::ApplicationClosed(ac) => ConnectionCloseFrame::Application { error_code: ac.error_code.into_inner(), reason: &ac.reason },
             Ce::ConnectionClosed(cc) => ConnectionCloseFrame::Transport { error_code: u64::from(cc.error_code), frame_type: 0, reason: &cc.reason },
             Ce::TransportError(te) => ConnectionCloseFrame::Transport { error_code: u64::from(te.code), frame_type: 0, reason: te.reason.as_bytes() },
             Ce::TimedOut | Ce::Reset | Ce::VersionMismatch => ConnectionCloseFrame::Transport {
-                error_code: no_err,
+                error_code: crate::error::QuicTransportErrorCode::NoError.as_u64(),
                 frame_type: 0,
                 reason: match reason {
                     Ce::TimedOut => b"timed out",
@@ -3625,21 +3515,14 @@ impl<'a> QuinnProtoTransport<'a> {
                 res
             };
             match next_item {
-                Ok(Some(chunk)) => {
-                    if dispatch_adapter_stream_data(self, driver, stream_id, &chunk.bytes, false, disabled_zero_rtt, &mut *on_event)? {
-                        break;
-                    }
-                }
+                Ok(Some(chunk)) if !dispatch_adapter_stream_data(self, driver, stream_id, &chunk.bytes, false, disabled_zero_rtt, &mut *on_event)? => continue,
+                Ok(Some(_)) | Err(quinn_proto::ReadError::Blocked) => break,
                 Ok(None) => {
                     let _ = dispatch_adapter_stream_data(self, driver, stream_id, &[], true, disabled_zero_rtt, on_event)?;
-                    break;
                 }
-                Err(quinn_proto::ReadError::Blocked) => break,
-                Err(quinn_proto::ReadError::Reset(code)) => {
-                    dispatch_adapter_event(self, driver, stream_reset_event(stream_id, code.into_inner()), on_event)?;
-                    break;
-                }
+                Err(quinn_proto::ReadError::Reset(code)) => dispatch_adapter_event(self, driver, stream_reset_event(stream_id, code.into_inner()), on_event)?,
             }
+            break;
         }
         Ok(())
     }
@@ -3698,12 +3581,7 @@ impl<'a> QuinnProtoTransport<'a> {
     }
     fn write_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, QuinnProtoError> {
         let id = Self::stream_id(sid)?;
-        if data.is_empty() {
-            if fin {
-                let _ = self.finish_stream(sid, id)?;
-            }
-            return Ok(0);
-        }
+        ret_if!(data.is_empty(), if fin { self.finish_stream(sid, id).map(|_| 0) } else { Ok(0) });
         match self.conn.send_stream(id).write(data) {
             Ok(n) => {
                 if fin && n == data.len() {
@@ -3744,8 +3622,7 @@ impl QuicTransport for QuinnProtoTransport<'_> {
 #[doc = "Maps RFC 9218 urgency (`0..=7`) to `quinn` stream priority (`7` highest .. `0` lowest)."]
 #[cfg(any(feature = "quinn-proto", feature = "quinn"))]
 pub(crate) const fn h3_priority_to_quinn(priority: H3Priority) -> i32 {
-    let urgency = if priority.urgency > 7 { 7 } else { priority.urgency };
-    (7 - urgency) as i32
+    7 - if priority.urgency > 7 { 7 } else { priority.urgency as i32 }
 }
 #[cfg(any(feature = "quinn-proto", feature = "quinn"))]
 pub(crate) fn extract_alpn_common(hs: &dyn core::any::Any) -> Option<&[u8]> {

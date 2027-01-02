@@ -43,6 +43,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -402,6 +403,87 @@ def detect_linux_machine(cpuinfo_text=None):
     return platform.processor() or platform.machine() or "unknown"
 
 
+def merge_peak_memory(peak, sample):
+    """Return element-wise maximum of memory metrics while preserving None PSS on non-Linux."""
+    out = dict(peak)
+    for k in ("rss_mb", "footprint_mb"):
+        val = sample.get(k)
+        if val is not None:
+            out[k] = max(out.get(k, 0.0) or 0.0, val)
+    pss = sample.get("pss_mb")
+    if pss is not None:
+        cur = out.get("pss_mb")
+        out["pss_mb"] = pss if cur is None else max(cur, pss)
+    return out
+
+
+class PeakMemorySampler:
+    """Continuously samples process-tree memory in a background thread during active load."""
+
+    def __init__(self, proc, interval_s=0.1, sample_fn=None):
+        self._proc = proc
+        self._interval_s = interval_s
+        self._sample_fn = memory if sample_fn is None else sample_fn
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._peak = {"rss_mb": 0.0, "pss_mb": None, "footprint_mb": 0.0}
+        self._samples = 0
+        self._thread = None
+
+    def _record(self, sample):
+        if not sample:
+            return
+        with self._lock:
+            self._samples += 1
+            self._peak = merge_peak_memory(self._peak, sample)
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self._record(self._sample_fn(self._proc))
+            except Exception:
+                pass
+            if self._stop.wait(self._interval_s):
+                break
+
+    def start(self):
+        self._stop.clear()
+        try:
+            self._record(self._sample_fn(self._proc))
+        except Exception:
+            pass
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(1.0, self._interval_s * 5))
+            self._thread = None
+        try:
+            self._record(self._sample_fn(self._proc))
+        except Exception:
+            pass
+        return self.peak()
+
+    def peak(self):
+        with self._lock:
+            return dict(self._peak)
+
+    @property
+    def sample_count(self):
+        with self._lock:
+            return self._samples
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop()
+        return False
+
+
 def measure(variant, duration, rate, concurrency):
     p, proc = start(variant)
     try:
@@ -409,22 +491,23 @@ def measure(variant, duration, rate, concurrency):
             oha(method, path, extra, 1, concurrency=8)
         time.sleep(1)
         result = {"variant": variant, "idle": memory(proc), "workloads": {}}
-        peak = {"rss_mb": 0.0, "pss_mb": 0.0, "footprint_mb": 0.0}
+        peak = {"rss_mb": 0.0, "pss_mb": None, "footprint_mb": 0.0}
         for name, method, path, extra in WORKLOADS:
             c0 = cpu_seconds(proc)
-            closed = oha(method, path, extra, duration, concurrency=concurrency)
+            with PeakMemorySampler(proc) as sampler:
+                closed = oha(method, path, extra, duration, concurrency=concurrency)
             closed["cpu_s_per_1k"] = round((cpu_seconds(proc) - c0) / max(closed["requests"], 1) * 1000, 4)
-            m = memory(proc)
-            peak = {k: max(peak[k], m[k] or 0.0) for k in peak}
+            peak = merge_peak_memory(peak, sampler.peak())
             c0 = cpu_seconds(proc)
-            opened = oha(method, path, extra, duration, rate=rate)
+            with PeakMemorySampler(proc) as sampler:
+                opened = oha(method, path, extra, duration, rate=rate)
             opened["cpu_s_per_1k"] = round((cpu_seconds(proc) - c0) / max(opened["requests"], 1) * 1000, 4)
-            m = memory(proc)
-            peak = {k: max(peak[k], m[k] or 0.0) for k in peak}
+            peak = merge_peak_memory(peak, sampler.peak())
             result["workloads"][name] = {"closed": closed, "open": opened}
+            pss_disp = peak["pss_mb"] if peak["pss_mb"] is not None else peak["footprint_mb"]
             log(f"{variant:12s} {name:10s} max {closed['rps']:>9} rps | at {rate} rps p50 "
                 f"{opened['p50_ms']} ms p95 {opened['p95_ms']} ms p99 {opened['p99_ms']} ms "
-                f"cpu/1k {opened['cpu_s_per_1k']} s pss {peak['pss_mb']} MB")
+                f"cpu/1k {opened['cpu_s_per_1k']} s pss {pss_disp} MB")
         result["peak"] = peak
         return result
     finally:

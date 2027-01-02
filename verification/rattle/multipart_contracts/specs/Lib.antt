@@ -60,11 +60,6 @@ secure_part_header_policy_spec name_len max_name ctl_ok has_us strict_no_us =
 abbrev pub is_transport_pad_byte_spec : ℕ → Bool
 is_transport_pad_byte_spec b = eqb b 32 || eqb b 9
 
-abbrev pub all_transport_pad_bytes_spec : List ℕ → Bool
-all_transport_pad_bytes_spec [] = true
-all_transport_pad_bytes_spec (b ∷ rest) =
-  cond (is_transport_pad_byte_spec b) (all_transport_pad_bytes_spec rest) false
-
 abbrev pub is_mp_tchar_spec : ℕ → Bool
 is_mp_tchar_spec b =
   (leb 48 b && leb b 57)
@@ -119,17 +114,12 @@ mp_obs_fold_byte_spec b = eqb b 32 || eqb b 9
 
 
 -- Wave 124-F4: RFC 7578 multipart boundary/preamble/parts, RFC 8187 Content-Disposition, Form specs
+
 abbrev pub mp_boundary_len_rfc2046_spec : ℕ → Bool
 mp_boundary_len_rfc2046_spec blen = leb 1 blen && leb blen 70
 
 abbrev pub mp_parts_count_bounded_spec : ℕ → ℕ → Bool
 mp_parts_count_bounded_spec parts max_parts = leb parts max_parts
-
-abbrev pub mp_part_headers_bounded_spec : ℕ → ℕ → Bool
-mp_part_headers_bounded_spec hdrs max_hdrs = leb hdrs max_hdrs
-
-abbrev pub mp_body_bytes_bounded_spec : ℕ → ℕ → Bool
-mp_body_bytes_bounded_spec body total = leb body total
 
 abbrev pub mp_disp_type_valid_spec : ℕ → Bool
 mp_disp_type_valid_spec kind = leb 1 kind && leb kind 3
@@ -137,17 +127,11 @@ mp_disp_type_valid_spec kind = leb 1 kind && leb kind 3
 abbrev pub mp_disp_param_count_spec : ℕ → ℕ → Bool
 mp_disp_param_count_spec params max_p = leb params max_p
 
-abbrev pub mp_ext_value_charset_utf8_spec : ℕ → Bool
-mp_ext_value_charset_utf8_spec clen = eqb clen 5
-
 abbrev pub mp_form_fields_bounded_spec : ℕ → ℕ → Bool
 mp_form_fields_bounded_spec fields max_f = leb fields max_f
 
 abbrev pub mp_form_pct_decoded_le_raw_spec : ℕ → ℕ → Bool
 mp_form_pct_decoded_le_raw_spec dec raw = leb dec raw
-
-abbrev pub mp_closing_dash_dash_seen_spec : Bool → Bool
-mp_closing_dash_dash_seen_spec saw_close = saw_close
 
 abbrev pub mp_parts_within_limit_spec : ℕ → ℕ → Bool
 mp_parts_within_limit_spec parts max_parts = leb parts max_parts
@@ -159,6 +143,7 @@ abbrev pub mp_nested_depth_bounded_spec : ℕ → ℕ → Bool
 mp_nested_depth_bounded_spec depth max_depth = leb depth max_depth
 
 -- Wave 124-F6: MultipartConstraints, MultipartRuleSession, FormDecoder/FormEncoder/FormReader/FormWriter
+
 abbrev pub mp_f6_rule_session_parts_bounded_spec : ℕ → ℕ → Bool
 mp_f6_rule_session_parts_bounded_spec parts cap = leb parts cap
 
@@ -261,35 +246,296 @@ mp_f8_mp_iter_bytes_spec used cap = leb used cap
 abbrev pub mp_f8_mp_iter_pairs_spec : ℕ → ℕ → Bool
 mp_f8_mp_iter_pairs_spec cnt cap = leb cnt cap
 
-abbrev pub mp_f9_mpfr_bytes_spec : ℕ → ℕ → Bool
-mp_f9_mpfr_bytes_spec used cap = leb used cap
+abbrev pub mp_bchk_in_spec : ℕ → Bool
+mp_bchk_in_spec len = leb 0 len
 
-abbrev pub mp_f9_mpfr_rules_spec : ℕ → ℕ → Bool
-mp_f9_mpfr_rules_spec cnt cap = leb cnt cap
+abbrev pub mp_bchk_res_spec : ℕ → Bool
+mp_bchk_res_spec len = leb 1 len && leb len 70
 
-abbrev pub mp_f9_mpbc_bytes_spec : ℕ → ℕ → Bool
-mp_f9_mpbc_bytes_spec used cap = leb used cap
+abbrev pub mp_pre_cap_spec : ℕ → Bool
+mp_pre_cap_spec cap = leb 0 cap
 
-abbrev pub mp_f9_mpbc_parts_spec : ℕ → ℕ → Bool
-mp_f9_mpbc_parts_spec cnt cap = leb cnt cap
+abbrev pub mp_pre_res_spec : ℕ → ℕ → Bool
+mp_pre_res_spec pos len = leb pos len
 
-abbrev pub mp_f9_smp_bytes_spec : ℕ → ℕ → Bool
-mp_f9_smp_bytes_spec used cap = leb used cap
+abbrev pub mp_epi_cap_spec : ℕ → Bool
+mp_epi_cap_spec cap = leb 0 cap
 
-abbrev pub mp_f9_smp_parts_spec : ℕ → ℕ → Bool
-mp_f9_smp_parts_spec cnt cap = leb cnt cap
+abbrev pub mp_epi_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+mp_epi_res_spec end len epi cap = leb end len && leb epi cap
 
-abbrev pub mp_f9_frm_bytes_spec : ℕ → ℕ → Bool
-mp_f9_frm_bytes_spec used cap = leb used cap
+abbrev pub mp_phdr_cap_spec : ℕ → Bool
+mp_phdr_cap_spec cap = leb 0 cap
 
-abbrev pub mp_f9_frm_fields_spec : ℕ → ℕ → Bool
-mp_f9_frm_fields_spec cnt cap = leb cnt cap
+abbrev pub mp_phdr_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+mp_phdr_res_spec end len cnt cap = leb end len && leb cnt cap
 
-abbrev pub mp_f9_sfrm_bytes_spec : ℕ → ℕ → Bool
-mp_f9_sfrm_bytes_spec used cap = leb used cap
+abbrev pub mp_nous_in_spec : ℕ → Bool
+mp_nous_in_spec len = leb 0 len
 
-abbrev pub mp_f9_sfrm_fields_spec : ℕ → ℕ → Bool
-mp_f9_sfrm_fields_spec cnt cap = leb cnt cap
+abbrev pub mp_nous_res_spec : ℕ → ℕ → Bool
+mp_nous_res_spec l len = eqb l len
+
+abbrev pub mp_cd_cap_spec : ℕ → Bool
+mp_cd_cap_spec cap = leb 0 cap
+
+abbrev pub mp_cd_res_spec : ℕ → ℕ → Bool
+mp_cd_res_spec cnt cap = leb cnt cap
+
+abbrev pub mp_ext_in_spec : ℕ → Bool
+mp_ext_in_spec len = leb 0 len
+
+abbrev pub mp_ext_res_spec : ℕ → ℕ → ℕ → Bool
+mp_ext_res_spec cs body len = leb 1 cs && leb (cs + body) len
+
+abbrev pub mp_frule_in_spec : ℕ → ℕ → Bool
+mp_frule_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub mp_frule_res_spec : ℕ → ℕ → Bool
+mp_frule_res_spec cnt len = leb cnt len
+
+abbrev pub mp_fn_in_spec : ℕ → Bool
+mp_fn_in_spec len = leb 0 len
+
+abbrev pub mp_fn_res_spec : ℕ → ℕ → Bool
+mp_fn_res_spec l len = leb 1 l && leb l len
+
+abbrev pub mp_bud_cap_spec : ℕ → Bool
+mp_bud_cap_spec cap = leb 0 cap
+
+abbrev pub mp_bud_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+mp_bud_res_spec tot mt cnt mp = leb tot mt && leb cnt mp
+
+abbrev pub mp_ct_in_spec : ℕ → Bool
+mp_ct_in_spec len = leb 0 len
+
+abbrev pub mp_ct_res_spec : ℕ → ℕ → ℕ → Bool
+mp_ct_res_spec s l len = leb 1 l && leb (s + l) len
+
+abbrev pub fm_cnt_cap_spec : ℕ → Bool
+fm_cnt_cap_spec cap = leb 0 cap
+
+abbrev pub fm_cnt_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+fm_cnt_res_spec f cap p len = leb f cap && leb p len
+
+abbrev pub fm_pct_in_spec : ℕ → Bool
+fm_pct_in_spec len = leb 0 len
+
+abbrev pub fm_pct_res_spec : ℕ → ℕ → Bool
+fm_pct_res_spec dec len = leb dec len
+
+abbrev pub fm_sec_in_spec : ℕ → ℕ → Bool
+fm_sec_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub fm_sec_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+fm_sec_res_spec tot mt cnt len = leb tot mt && leb cnt len
+
+abbrev pub fm_elen_cap_spec : ℕ → Bool
+fm_elen_cap_spec cap = leb 0 cap
+
+abbrev pub fm_elen_res_spec : ℕ → ℕ → Bool
+fm_elen_res_spec el cap = leb el cap
+
+abbrev pub mp_carry_cap_spec : ℕ → Bool
+mp_carry_cap_spec cap = leb 0 cap
+
+abbrev pub mp_carry_res_spec : ℕ → ℕ → Bool
+mp_carry_res_spec em cap = leb em cap
+
+abbrev pub mp_cte_in_spec : ℕ → Bool
+mp_cte_in_spec len = leb 0 len
+
+abbrev pub mp_cte_res_spec : ℕ → Bool
+mp_cte_res_spec k = leb 1 k && leb k 3
+
+abbrev pub mp_ent_in_spec : ℕ → Bool
+mp_ent_in_spec len = leb 0 len
+
+abbrev pub mp_ent_res_spec : ℕ → ℕ → Bool
+mp_ent_res_spec len tr = leb 16 len && leb 4 tr
+
+abbrev pub mp_dep_cap_spec : ℕ → Bool
+mp_dep_cap_spec cap = leb 0 cap
+
+abbrev pub mp_dep_res_spec : ℕ → ℕ → ℕ → Bool
+mp_dep_res_spec cur cap pk = leb cur cap && leb pk cap
+
+abbrev pub mp_csf_in_spec : ℕ → Bool
+mp_csf_in_spec len = leb 0 len
+
+abbrev pub mp_csf_res_spec : ℕ → ℕ → Bool
+mp_csf_res_spec cnt len = leb cnt len
+
+abbrev pub fm_str_cap_spec : ℕ → Bool
+fm_str_cap_spec cap = leb 0 cap
+
+abbrev pub fm_str_res_spec : ℕ → ℕ → Bool
+fm_str_res_spec rem cap = leb rem cap
+
+abbrev pub fm_ebud_cap_spec : ℕ → Bool
+fm_ebud_cap_spec cap = leb 0 cap
+
+abbrev pub fm_ebud_res_spec : ℕ → ℕ → Bool
+fm_ebud_res_spec tot cap = leb tot cap
+
+abbrev pub mp_col_in_spec : ℕ → Bool
+mp_col_in_spec len = leb 0 len
+
+abbrev pub mp_col_res_spec : ℕ → ℕ → Bool
+mp_col_res_spec c len = eqb c len
+
+abbrev pub mp_bcrlf_in_spec : ℕ → Bool
+mp_bcrlf_in_spec len = leb 0 len
+
+abbrev pub mp_bcrlf_res_spec : ℕ → ℕ → Bool
+mp_bcrlf_res_spec e len = leb e len
+
+abbrev pub mp_dt_in_spec : ℕ → Bool
+mp_dt_in_spec len = leb 0 len
+
+abbrev pub mp_dt_res_spec : ℕ → Bool
+mp_dt_res_spec k = leb 1 k && leb k 3
+
+abbrev pub mp_fdup_in_spec : ℕ → Bool
+mp_fdup_in_spec len = leb 0 len
+
+abbrev pub mp_fdup_res_spec : ℕ → ℕ → Bool
+mp_fdup_res_spec cnt len = leb cnt len
+
+abbrev pub fm_u8_in_spec : ℕ → Bool
+fm_u8_in_spec len = leb 0 len
+
+abbrev pub fm_u8_res_spec : ℕ → ℕ → Bool
+fm_u8_res_spec ch len = leb ch len
+
+abbrev pub mp_qstr_in_spec : ℕ → Bool
+mp_qstr_in_spec len = leb 0 len
+
+abbrev pub mp_qstr_out_spec : ℕ → ℕ → Bool
+mp_qstr_out_spec w cap = leb w cap
+
+abbrev pub fm_dec_in_spec : ℕ → Bool
+fm_dec_in_spec len = leb 0 len
+
+abbrev pub fm_dec_out_spec : ℕ → ℕ → Bool
+fm_dec_out_spec w cap = leb w cap
+
+abbrev pub fm_enc_in_spec : ℕ → Bool
+fm_enc_in_spec len = leb 0 len
+
+abbrev pub fm_enc_out_spec : ℕ → ℕ → Bool
+fm_enc_out_spec w cap = leb w cap
+
+abbrev pub mp_wbnd_in_spec : ℕ → Bool
+mp_wbnd_in_spec len = leb 0 len
+
+abbrev pub mp_wbnd_out_spec : ℕ → ℕ → Bool
+mp_wbnd_out_spec w cap = leb w cap
+
+abbrev pub mp_5987_in_spec : ℕ → Bool
+mp_5987_in_spec len = leb 0 len
+
+abbrev pub mp_5987_out_spec : ℕ → ℕ → Bool
+mp_5987_out_spec w cap = leb w cap
+
+abbrev pub mp_lws_in_spec : ℕ → Bool
+mp_lws_in_spec len = leb 0 len
+
+abbrev pub mp_lws_res_spec : ℕ → ℕ → Bool
+mp_lws_res_spec end len = leb 2 end && leb end len
+
+abbrev pub mp_hlc_cap_spec : ℕ → Bool
+mp_hlc_cap_spec cap = leb 0 cap
+
+abbrev pub mp_hlc_res_spec : ℕ → ℕ → Bool
+mp_hlc_res_spec mx cap = leb mx cap
+
+abbrev pub mp_reqf_in_spec : ℕ → Bool
+mp_reqf_in_spec len = leb 0 len
+
+abbrev pub mp_reqf_res_spec : ℕ → Bool
+mp_reqf_res_spec m = leb 0 m
+
+abbrev pub fm_kv_cap_spec : ℕ → ℕ → Bool
+fm_kv_cap_spec a b = leb 0 a && leb 0 b
+
+abbrev pub fm_kv_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+fm_kv_res_spec mk ck mv cv = leb mk ck && leb mv cv
+
+abbrev pub fm_kc_in_spec : ℕ → Bool
+fm_kc_in_spec len = leb 0 len
+
+abbrev pub fm_kc_res_spec : ℕ → ℕ → Bool
+fm_kc_res_spec l len = leb 1 l && eqb l len
+
+abbrev pub mp_esc_cap_spec : ℕ → Bool
+mp_esc_cap_spec cap = leb 0 cap
+
+abbrev pub mp_esc_res_spec : ℕ → ℕ → Bool
+mp_esc_res_spec cnt cap = leb cnt cap
+
+abbrev pub fm_emp_in_spec : ℕ → Bool
+fm_emp_in_spec len = leb 0 len
+
+abbrev pub fm_emp_res_spec : ℕ → ℕ → Bool
+fm_emp_res_spec emp tot = leb emp tot
+
+abbrev pub mp_crlf_in_spec : ℕ → Bool
+mp_crlf_in_spec len = leb 0 len
+
+abbrev pub mp_crlf_res_spec : ℕ → ℕ → Bool
+mp_crlf_res_spec cnt len = leb cnt len
+
+abbrev pub mp_idxm_cap_spec : ℕ → Bool
+mp_idxm_cap_spec cap = leb 0 cap
+
+abbrev pub mp_idxm_res_spec : ℕ → ℕ → Bool
+mp_idxm_res_spec cnt cap = leb cnt cap
+
+abbrev pub mp_thb_cap_spec : ℕ → Bool
+mp_thb_cap_spec cap = leb 0 cap
+
+abbrev pub mp_thb_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+mp_thb_res_spec tot cap cnt len = leb tot cap && leb cnt len
+
+abbrev pub mp_fdn_cap_spec : ℕ → Bool
+mp_fdn_cap_spec cap = leb 0 cap
+
+abbrev pub mp_fdn_res_spec : ℕ → ℕ → Bool
+mp_fdn_res_spec l cap = leb 1 l && leb l cap
+
+abbrev pub fm_tbg_cap_spec : ℕ → Bool
+fm_tbg_cap_spec cap = leb 0 cap
+
+abbrev pub fm_tbg_res_spec : ℕ → ℕ → Bool
+fm_tbg_res_spec tot cap = leb tot cap
+
+abbrev pub mp_mtp_in_spec : ℕ → Bool
+mp_mtp_in_spec len = leb 0 len
+
+abbrev pub mp_mtp_res_spec : ℕ → ℕ → Bool
+mp_mtp_res_spec p len = eqb p 19 && leb p len
+
+abbrev pub fm_ctl_in_spec : ℕ → Bool
+fm_ctl_in_spec len = leb 0 len
+
+abbrev pub fm_ctl_res_spec : ℕ → ℕ → Bool
+fm_ctl_res_spec l len = eqb l len
+
+abbrev pub mp_extract_part_out_bound_spec : ℕ → ℕ → Bool
+mp_extract_part_out_bound_spec w cap = leb w cap
+
+abbrev pub mp_f10_mpfrm_bytes_spec : ℕ → ℕ → Bool
+mp_f10_mpfrm_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f10_mpfrm_fields_spec : ℕ → ℕ → Bool
+mp_f10_mpfrm_fields_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f10_mpcdis_bytes_spec : ℕ → ℕ → Bool
+mp_f10_mpcdis_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f10_mpcdis_params_spec : ℕ → ℕ → Bool
+mp_f10_mpcdis_params_spec cnt cap = leb cnt cap
 
 abbrev pub mp_f10_mprul_bytes_spec : ℕ → ℕ → Bool
 mp_f10_mprul_bytes_spec used cap = leb used cap
@@ -303,26 +549,44 @@ mp_f10_mpstp_bytes_spec used cap = leb used cap
 abbrev pub mp_f10_mpstp_parts_spec : ℕ → ℕ → Bool
 mp_f10_mpstp_parts_spec cnt cap = leb cnt cap
 
-abbrev pub mp_f10_mpbdg_bytes_spec : ℕ → ℕ → Bool
-mp_f10_mpbdg_bytes_spec used cap = leb used cap
-
-abbrev pub mp_f10_mpbdg_hdrs_spec : ℕ → ℕ → Bool
-mp_f10_mpbdg_hdrs_spec cnt cap = leb cnt cap
-
-abbrev pub mp_f10_mpfrm_bytes_spec : ℕ → ℕ → Bool
-mp_f10_mpfrm_bytes_spec used cap = leb used cap
-
-abbrev pub mp_f10_mpfrm_fields_spec : ℕ → ℕ → Bool
-mp_f10_mpfrm_fields_spec cnt cap = leb cnt cap
-
 abbrev pub mp_f10_mpsfm_bytes_spec : ℕ → ℕ → Bool
 mp_f10_mpsfm_bytes_spec used cap = leb used cap
 
 abbrev pub mp_f10_mpsfm_fields_spec : ℕ → ℕ → Bool
 mp_f10_mpsfm_fields_spec cnt cap = leb cnt cap
 
-abbrev pub mp_f10_mpcdis_bytes_spec : ℕ → ℕ → Bool
-mp_f10_mpcdis_bytes_spec used cap = leb used cap
+abbrev pub mp_f10_mpbdg_bytes_spec : ℕ → ℕ → Bool
+mp_f10_mpbdg_bytes_spec used cap = leb used cap
 
-abbrev pub mp_f10_mpcdis_params_spec : ℕ → ℕ → Bool
-mp_f10_mpcdis_params_spec cnt cap = leb cnt cap
+abbrev pub mp_f10_mpbdg_hdrs_spec : ℕ → ℕ → Bool
+mp_f10_mpbdg_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f9_frm_bytes_spec : ℕ → ℕ → Bool
+mp_f9_frm_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f9_frm_fields_spec : ℕ → ℕ → Bool
+mp_f9_frm_fields_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f9_mpbc_bytes_spec : ℕ → ℕ → Bool
+mp_f9_mpbc_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f9_mpbc_parts_spec : ℕ → ℕ → Bool
+mp_f9_mpbc_parts_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f9_mpfr_bytes_spec : ℕ → ℕ → Bool
+mp_f9_mpfr_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f9_mpfr_rules_spec : ℕ → ℕ → Bool
+mp_f9_mpfr_rules_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f9_sfrm_bytes_spec : ℕ → ℕ → Bool
+mp_f9_sfrm_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f9_sfrm_fields_spec : ℕ → ℕ → Bool
+mp_f9_sfrm_fields_spec cnt cap = leb cnt cap
+
+abbrev pub mp_f9_smp_bytes_spec : ℕ → ℕ → Bool
+mp_f9_smp_bytes_spec used cap = leb used cap
+
+abbrev pub mp_f9_smp_parts_spec : ℕ → ℕ → Bool
+mp_f9_smp_parts_spec cnt cap = leb cnt cap

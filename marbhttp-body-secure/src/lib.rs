@@ -1296,14 +1296,16 @@ impl SecureTranscodeConfig {
         })?;
         Ok(SecureContentTranscoder { inner: ContentTranscoder::from_guarded_decoder(outer, dec, to, level) })
     }
+    #[cfg(all(feature = "alloc", any(feature = "brotli", feature = "zstd")))]
+    fn check_dict_transcode_allowed(&self, from: bcodec::ContentEncoding, to: bcodec::ContentEncoding) -> Result<(), bcodec::CodecError> {
+        bail_if!(!self.policy.allow_dictionary_transcode || !self.decompression.allowed_encodings.allows(from) || !self.policy.allowed_client.allows(to) || !to.is_supported(), bcodec::CodecError::UnsupportedEncoding);
+        Ok(())
+    }
     #[cfg(all(feature = "alloc", feature = "brotli"))]
     /// Builds a policy-enforced [`SecureContentTranscoder`] decoding an RFC 9842 `dcb` stream with `dict` into `to`,
     /// enforcing `self.policy.allow_dictionary_transcode`, `self.decompression.allowed_encodings`, `max_brotli_window_bytes`, and decompression-bomb limits.
     pub fn transcoder_for_dcb(&self, dict: bcodec::BrotliSharedDictionary, to: bcodec::ContentEncoding, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
-        bail_if!(
-            !self.policy.allow_dictionary_transcode || !self.decompression.allowed_encodings.allows(bcodec::ContentEncoding::Br) || !self.policy.allowed_client.allows(to) || !to.is_supported(),
-            bcodec::CodecError::UnsupportedEncoding
-        );
+        self.check_dict_transcode_allowed(bcodec::ContentEncoding::Br, to)?;
         let dec = self.decompression.wrap(bcodec::DcbDecoder::with_decoder(dict, bcodec::BrotliDecoder::with_max_window_bytes(self.decompression.max_brotli_window_bytes)));
         Ok(SecureContentTranscoder { inner: ContentTranscoder::from_dcb_decoder(dec, to, level) })
     }
@@ -1311,10 +1313,7 @@ impl SecureTranscodeConfig {
     /// Builds a policy-enforced [`SecureContentTranscoder`] decoding an RFC 9842 `dcz` stream with `dict_bytes` into `to`,
     /// enforcing `self.policy.allow_dictionary_transcode`, `self.decompression.allowed_encodings`, `max_zstd_window_bytes`, and decompression-bomb limits.
     pub fn transcoder_for_dcz(&self, dict_bytes: &[u8], to: bcodec::ContentEncoding, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
-        bail_if!(
-            !self.policy.allow_dictionary_transcode || !self.decompression.allowed_encodings.allows(bcodec::ContentEncoding::Zstd) || !self.policy.allowed_client.allows(to) || !to.is_supported(),
-            bcodec::CodecError::UnsupportedEncoding
-        );
+        self.check_dict_transcode_allowed(bcodec::ContentEncoding::Zstd, to)?;
         let dict = bcodec::ZstdDecoderDictionary::new(dict_bytes)?;
         let sha = Sha256::digest(dict_bytes);
         let dec = self.decompression.wrap(bcodec::DczDecoder::from_dictionary_and_sha256(dict, sha, self.decompression.max_zstd_window_bytes));
