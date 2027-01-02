@@ -920,7 +920,7 @@ def rust_file_has_symbol(rs_path, sym_leaf):
                 return True
     return False
 
-# Temporary symbol-rename aliases for symbols compacted in PR #1039 / PR #1045 pending
+# Temporary symbol-rename aliases for symbols compacted in PR #1039 / PR #1045 / PR #1058 pending
 # citation cleanup in verification/rattle/.
 # Both old and new names resolve cleanly against the real replacement symbol.
 migrated_symbol_aliases = {
@@ -928,6 +928,7 @@ migrated_symbol_aliases = {
     ("marbhttp-header-secure/src/known_header.rs", "KNOWN_NAME_SPANS"): "KNOWN_NAME_OFFSETS",
     ("marbhttp-body/src/zstd.rs", "parse_fse_table_with_raw"): "parse_fse_table_into",
     ("marbhttp-h3/src/conn_state.rs", "WT_FC_DATA"): "wt_fc_err",
+    ("marbhttp-h3/src/quinn_async.rs", "ingest_capsules"): "ingest_masque_capsules",
 }
 
 if os.path.isdir("verification"):
