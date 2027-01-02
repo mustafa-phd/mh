@@ -180,14 +180,14 @@ fn lazy_blank_search_and_header_lookup_across_chunk_boundaries() {
 fn invalid_long_host_and_long_ipv6_absolute_uri() {
     let bad_long_host = b"very-long-hostname-exceeding-32-bytes-with-bad<char.example.com";
     let sp = marbhttp_header::span::Span { off: 0, len: bad_long_host.len() as u32 };
-    assert!(parse_authority(bad_long_host, sp).is_err());
+    assert!(matches!(parse_authority(bad_long_host, sp), Err(marbhttp_header::span::SecureError::MalformedHost)));
 
     let ipv6_uri = b"http://[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:8443/v1/test?k=1";
     let sp_uri = marbhttp_header::span::Span { off: 0, len: ipv6_uri.len() as u32 };
     assert!(parse_target(ipv6_uri, sp_uri).is_ok());
 
     let mut hdrs = [EMPTY_HEADER; 4];
-    assert!(parse_headers(b"Bad\x00Name: val\r\n\r\n", &mut hdrs).is_err());
+    assert!(matches!(parse_headers(b"Bad\x00Name: val\r\n\r\n", &mut hdrs), Err(marbhttp_header::Error::HeaderName)));
 }
 
 #[test]
@@ -268,27 +268,6 @@ fn uri_and_range_16_to_32_byte_single_vector_boundaries() {
     assert_eq!(out[..3], [marbhttp_header::range::ByteRangeSpec::FromTo(0, 499), marbhttp_header::range::ByteRangeSpec::FromTo(500, 999), marbhttp_header::range::ByteRangeSpec::FromTo(1000, 1499),]);
 }
 
-#[cfg(feature = "simd-tier-override")]
-fn for_each_simd_tier(mut f: impl FnMut(u8)) {
-    struct TierRestore(u8);
-    impl Drop for TierRestore {
-        fn drop(&mut self) {
-            marbhttp_header::__set_simd_tier_cap(self.0);
-        }
-    }
-    let prev = marbhttp_header::__set_simd_tier_cap(0xFF);
-    let _guard = TierRestore(prev);
-    for mask in [0x00u8, 0x01, 0x03, 0x07, 0xFF] {
-        marbhttp_header::__set_simd_tier_cap(mask);
-        f(mask);
-    }
-}
-
-#[cfg(not(feature = "simd-tier-override"))]
-fn for_each_simd_tier(mut f: impl FnMut(u8)) {
-    f(0xFF);
-}
-
 #[test]
 fn all_eight_batch_uninit_parsers_initialize_full_struct_and_tail_all_tiers() {
     use marbhttp_header::span::{
@@ -330,7 +309,7 @@ fn all_eight_batch_uninit_parsers_initialize_full_struct_and_tail_all_tiers() {
 
     let cfg = SecureConfig::default();
 
-    for_each_simd_tier(|mask| {
+    crate::tiers::for_each_tier(|mask| {
         // 1 & 2: parse_requests_batch_uninit & _with_offsets
         let mut init_r: [RequestN<16>; 8] = core::array::from_fn(|_| RequestN::default());
         let mut init_ro = [0usize; 8];
@@ -446,7 +425,7 @@ fn compat_and_span_16_to_31_byte_buffers_never_assert_across_tiers() {
     use marbhttp_header::span::{parse_request, parse_request_secure_default, parse_response, parse_response_secure_default, RequestN};
     use marbhttp_header::{Request as CompatRequest, Response as CompatResponse, Status};
 
-    for_each_simd_tier(|mask| {
+    crate::tiers::for_each_tier(|mask| {
         for len in 16..=31 {
             // Valid header block of exact length `len`: "X-A: " (5) + 'v'*(len-9) + "\r\n\r\n" (4)
             let mut hbuf = b"X-A: ".to_vec();
@@ -461,7 +440,7 @@ fn compat_and_span_16_to_31_byte_buffers_never_assert_across_tiers() {
             let mut bad_h = hbuf.clone();
             bad_h[len - 5] = b'\x00';
             let mut hdrs_bad = [EMPTY_HEADER; 8];
-            assert!(parse_headers(&bad_h, &mut hdrs_bad).is_err(), "bad hdr len={len} tier={mask:#x}");
+            assert!(matches!(parse_headers(&bad_h, &mut hdrs_bad), Err(marbhttp_header::Error::HeaderValue)), "bad hdr len={len} tier={mask:#x}");
 
             // Valid request of exact length `len` (for len >= 27: "GET / HTTP/1.1\r\nHost: a" + pad + "\r\n\r\n")
             if len >= 27 {
@@ -497,7 +476,7 @@ fn compat_and_span_16_to_31_byte_buffers_never_assert_across_tiers() {
                 pbuf[13] = b'\x00';
                 let mut ch_bad = [EMPTY_HEADER; 8];
                 let mut cresp_bad = CompatResponse::new(&mut ch_bad);
-                assert!(cresp_bad.parse(&pbuf).is_err(), "bad resp len={len} tier={mask:#x}");
+                assert!(matches!(cresp_bad.parse(&pbuf), Err(marbhttp_header::Error::Status)), "bad resp len={len} tier={mask:#x}");
             }
         }
     });
@@ -517,7 +496,7 @@ fn parse_compat_in_place_unwind_restores_empty_headers() {
             panic!("simulated panic inside parse_compat_in_place");
         });
     }));
-    assert!(caught.is_err(), "panic must propagate through parse_compat_in_place");
+    assert_eq!(caught.unwrap_err().downcast_ref::<&str>(), Some(&"simulated panic inside parse_compat_in_place"), "panic must propagate through parse_compat_in_place");
     let restored = (hdrs.len() * core::mem::size_of::<marbhttp_header::span::Header>()).div_ceil(core::mem::size_of::<CompatHeader<'static>>()).min(hdrs.len());
     for (i, h) in hdrs[..restored].iter().enumerate() {
         assert_eq!(*h, EMPTY_HEADER, "slot {i} must be restored to EMPTY_HEADER on unwind");
@@ -529,7 +508,7 @@ fn parse_compat_in_place_unwind_restores_empty_headers() {
 
 #[test]
 fn uri_pq_16_to_31_byte_late_query_and_fragment_delimiters_all_tiers() {
-    for_each_simd_tier(|mask| {
+    crate::tiers::for_each_tier(|mask| {
         for len in 16usize..=31 {
             // Test `?` at every valid position (especially late positions 16..len) with non-zero base_off
             let prefix = b"GET ";
@@ -557,7 +536,7 @@ fn uri_pq_16_to_31_byte_late_query_and_fragment_delimiters_all_tiers() {
                     uri.push(if pos == fpos { b'#' } else { b'a' + (pos % 26) as u8 });
                 }
                 let sp = marbhttp_header::span::Span { off: 0, len: len as u32 };
-                assert!(parse_target(&uri, sp).is_err(), "fragment `#` at len={len} fpos={fpos} tier={mask:#x} must be rejected");
+                assert!(matches!(parse_target(&uri, sp), Err(marbhttp_header::span::SecureError::MalformedRequestTarget)), "fragment `#` at len={len} fpos={fpos} tier={mask:#x} must be rejected");
             }
 
             // Test late `?` combined with `#` after `?` (must be rejected)
@@ -567,7 +546,7 @@ fn uri_pq_16_to_31_byte_late_query_and_fragment_delimiters_all_tiers() {
                 uri.extend_from_slice(b"?#");
                 assert_eq!(uri.len(), len);
                 let sp = marbhttp_header::span::Span { off: 0, len: len as u32 };
-                assert!(parse_target(&uri, sp).is_err(), "late ?# at len={len} tier={mask:#x} must be rejected");
+                assert!(matches!(parse_target(&uri, sp), Err(marbhttp_header::span::SecureError::MalformedRequestTarget)), "late ?# at len={len} tier={mask:#x} must be rejected");
             }
 
             // Test late `?` combined with valid percent-encoding `%20` in the upper 16B half
@@ -614,7 +593,7 @@ fn abs_http_dns_label_63_64_65_byte_boundaries_match_scalar_across_tiers() {
         format!("http://{label63}.{label65}/path"),
     ];
 
-    for_each_simd_tier(|mask| {
+    crate::tiers::for_each_tier(|mask| {
         for raw in &valid_cases {
             let b = raw.as_bytes();
             let got = parse_target_bytes(b);
@@ -626,7 +605,7 @@ fn abs_http_dns_label_63_64_65_byte_boundaries_match_scalar_across_tiers() {
             let b = raw.as_bytes();
             let got = parse_target_bytes(b);
             let exp = parse_target_bytes_scalar(b);
-            assert!(got.is_err(), "expected 64B+/invalid DNS label rejection len={} tier={mask:#x}: {raw}", b.len());
+            assert!(matches!(got, Err(marbhttp_header::span::SecureError::MalformedRequestTarget)), "expected 64B+/invalid DNS label rejection len={} tier={mask:#x}: {raw}", b.len());
             assert_eq!(got, exp, "invalid URI mismatch len={} tier={mask:#x}: {raw}", b.len());
         }
     });

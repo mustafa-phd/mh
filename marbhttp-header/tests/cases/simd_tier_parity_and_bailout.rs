@@ -95,7 +95,7 @@ fn ctl_nul_obs_fold_and_obs_text_rejection_parity() {
             let mut cur = ParseCursor::new();
             assert_eq!(parse_request_resume(raw, &mut req, &mut cur), Err(Error::Invalid));
             let mut sreq = Request::default();
-            assert!(parse_request_secure_default(raw, &mut sreq).is_err());
+            assert!(matches!(parse_request_secure_default(raw, &mut sreq), Err(span::SecureError::Parse(span::ParseError::Invalid))));
         }
         for &raw in invalid_resps {
             let mut resp = Response::default();
@@ -231,8 +231,8 @@ fn uri_and_byte_range_edge_cases_across_tiers() {
         let p_v4 = parse_target_bytes(ipv4_uri).expect("ipv4");
         assert_eq!(p_v4.authority.map(|a| (a.kind, a.port)), Some((HostKind::Ipv4, Some(9000))));
 
-        assert!(parse_target_bytes(b"http://[::1]:99999/bad-port").is_err());
-        assert!(parse_target_bytes(b"http://example.com/bad%2Gpct").is_err());
+        assert!(matches!(parse_target_bytes(b"http://[::1]:99999/bad-port"), Err(span::SecureError::MalformedRequestTarget)));
+        assert!(matches!(parse_target_bytes(b"http://example.com/bad%2Gpct"), Err(span::SecureError::MalformedRequestTarget)));
 
         // Byte-Range boundary cases: <16B, 16..=38B, >38B, >64B, OWS, suffix & open ranges
         let range_cases: &[(&[u8], &[ByteRangeSpec])] = &[
@@ -259,8 +259,8 @@ fn uri_and_byte_range_edge_cases_across_tiers() {
             assert_eq!(&out[..n], expected, "range: {:?}", raw);
         }
         let mut out = [ByteRangeSpec::From(0); 4];
-        assert!(parse_byte_ranges_into(b"bytes=10-5", &mut out).is_err());
-        assert!(parse_byte_ranges_into(b"bytes=0-1, bad", &mut out).is_err());
+        assert!(matches!(parse_byte_ranges_into(b"bytes=10-5", &mut out), Err(marbhttp_header::range::RangeError::InvalidBounds)));
+        assert!(matches!(parse_byte_ranges_into(b"bytes=0-1, bad", &mut out), Err(marbhttp_header::range::RangeError::InvalidSyntax)));
     });
 }
 

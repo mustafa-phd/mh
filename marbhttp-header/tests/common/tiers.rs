@@ -29,11 +29,12 @@ mod tier_override {
     }
 }
 
-/// Runs `f(cap)` across every runtime SIMD tier (`cap = 0, 1, 3, 7`) when `simd-tier-override` is
-/// enabled, or once with `0xFF` under default features, serialized by `TIER_LOCK`.
+/// Runs `f(cap)` across every runtime SIMD tier (`cap = 0, 8, 1, 3, 7`: Scalar, SSE2-only, SSE4.2,
+/// AVX2, AVX-512) when `simd-tier-override` is enabled, or once with `0xFF` under default features,
+/// serialized by `TIER_LOCK`.
 pub fn for_each_tier(mut f: impl FnMut(u8)) {
     #[cfg(feature = "simd-tier-override")]
-    for cap in [0u8, 1u8, 3u8, 7u8] {
+    for cap in [0u8, 8u8, 1u8, 3u8, 7u8] {
         let _g = tier_override::TierGuard::set(cap);
         f(cap);
     }
@@ -41,8 +42,9 @@ pub fn for_each_tier(mut f: impl FnMut(u8)) {
     f(0xFF);
 }
 
-/// Runs `f` across every runtime SIMD tier (`cap = 0, 1, 3, 7`) when `simd-tier-override` is
-/// enabled, asserting identical output against the scalar baseline (`cap = 0`).
+/// Runs `f` across every runtime SIMD tier (`cap = 0, 8, 1, 3, 7`: Scalar, SSE2-only, SSE4.2,
+/// AVX2, AVX-512) when `simd-tier-override` is enabled, asserting identical output against the
+/// scalar baseline (`cap = 0`).
 /// Under default features (single compiled/runtime active tier), runs `f` once on the active tier.
 pub fn with_all_tiers<T: PartialEq + core::fmt::Debug>(label: &str, f: impl Fn() -> T) -> T {
     let base = {
@@ -51,7 +53,7 @@ pub fn with_all_tiers<T: PartialEq + core::fmt::Debug>(label: &str, f: impl Fn()
         f()
     };
     #[cfg(feature = "simd-tier-override")]
-    for cap in [1u8, 3u8, 7u8] {
+    for cap in [8u8, 1u8, 3u8, 7u8] {
         let _g = tier_override::TierGuard::set(cap);
         assert_eq!(f(), base, "{label}: SIMD tier cap={cap} diverged from scalar baseline");
     }
@@ -61,11 +63,11 @@ pub fn with_all_tiers<T: PartialEq + core::fmt::Debug>(label: &str, f: impl Fn()
 }
 
 /// Genuinely compares `simd_fn` (active SIMD tier under default features, and all explicit tier
-/// caps `0, 1, 3, 7` under `simd-tier-override`) against a distinct pure-scalar `scalar_fn`.
+/// caps `0, 8, 1, 3, 7` under `simd-tier-override`) against a distinct pure-scalar `scalar_fn`.
 pub fn with_all_tiers_vs_scalar<T: PartialEq + core::fmt::Debug>(label: &str, simd_fn: impl Fn() -> T, scalar_fn: impl Fn() -> T) -> T {
     let scalar = scalar_fn();
     #[cfg(feature = "simd-tier-override")]
-    for cap in [0u8, 1u8, 3u8, 7u8] {
+    for cap in [0u8, 8u8, 1u8, 3u8, 7u8] {
         let _g = tier_override::TierGuard::set(cap);
         assert_eq!(simd_fn(), scalar, "{label}: SIMD tier cap={cap} diverged from scalar reference");
     }

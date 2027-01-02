@@ -414,20 +414,20 @@ fn revalidated_policy_at_rfc9111_edge_cases_and_full_api() {
 #[test]
 fn workspace_reexports_smoke() {
     use marbhttp_header::{
-        altsvc::AltSvc, csp::ContentSecurityPolicy, digest::ContentDigest, trace_context::Traceparent, AcceptRanges, AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, Connection,
-        ContentLength, Expires, Host, IfModifiedSince, IfUnmodifiedSince, LastModified, Location, MaxForwards, ProxyAuthorization, Referer, Server, TransferEncoding, TypedHeader, UserAgent,
+        altsvc::AltSvc, digest::ContentDigest, AcceptRanges, AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, Connection, ContentLength, Expires, Host, IfModifiedSince, IfUnmodifiedSince,
+        LastModified, Location, MaxForwards, ProxyAuthorization, Referer, Server, TransferEncoding, TypedHeader, UserAgent,
     };
 
     let d = parse_http_date(DATE_T0).unwrap();
-    assert_eq!(
-        (
-            AltSvc::parse(b"h3=\":443\"; ma=3600").unwrap().iter().count(),
-            ContentSecurityPolicy::parse(b"default-src 'self'").unwrap().first_policy().directives().count(),
-            ContentDigest::parse(b"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:").unwrap().iter().count(),
-            Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap().trace_flags,
-        ),
-        (1, 1, 1, 1)
-    );
+    assert_eq!((AltSvc::parse(b"h3=\":443\"; ma=3600").unwrap().iter().count(), ContentDigest::parse(b"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:").unwrap().iter().count(),), (1, 1));
+    #[cfg(feature = "extensions")]
+    {
+        use marbhttp_header::{csp::ContentSecurityPolicy, trace_context::Traceparent};
+        assert_eq!(
+            (ContentSecurityPolicy::parse(b"default-src 'self'").unwrap().first_policy().directives().count(), Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap().trace_flags,),
+            (1, 1)
+        );
+    }
     assert_eq!(
         (
             AcceptRanges::decode(b"bytes").unwrap().as_bytes(),

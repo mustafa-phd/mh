@@ -16,65 +16,70 @@ pub(crate) mod avx512_only {
             return Err((hs, unsafe { hcur.offset_from(hstart) as usize }, sec_mask));
         }
         let main_end = total.saturating_sub(2);
-        // SAFETY: Caller verified AVX-512F/BW/VL+AVX2+BMI1+BMI2 and valid slice/header output bounds.
-        unsafe {
-            let ((v1, v33, m0f, zero), (lo_tbl, hi_tbl)) = (
+        // SAFETY: Caller verified AVX-512F/BW/VL+AVX2+BMI1+BMI2; `ALNUM_DASH_LO`/`HI` are 16-byte aligned static LUTs.
+        let ((v1, v33, m0f, zero), (lo_tbl, hi_tbl)) = unsafe {
+            (
                 (_mm512_set1_epi8(1), _mm512_set1_epi8(33), _mm512_set1_epi8(0x0f), _mm512_setzero_si512()),
                 (_mm512_broadcast_i32x4(_mm_load_si128(ALNUM_DASH_LO.as_ptr().cast())), _mm512_broadcast_i32x4(_mm_load_si128(ALNUM_DASH_HI.as_ptr().cast()))),
-            );
-            let nlen_512 = |non_alnum: &u64, cb: usize, ls: usize| -> usize {
-                if ls >= cb {
-                    (*non_alnum >> (ls - cb)).trailing_zeros() as usize
-                } else if ls + 64 <= total {
-                    nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, _mm512_loadu_si512(ptr.add(ls).cast())).trailing_zeros() as usize
-                } else {
-                    let lk = avx512_ctl_tail_mask(total - ls);
-                    (nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, _mm512_maskz_loadu_epi8(lk, ptr.add(ls).cast())) | !lk).trailing_zeros() as usize
-                }
-            };
-            parse_headers_ctl_64_loop::<H, STOP_ON_EMPTY, HOOK, u64>(
-                buf, (hs, main_end), (hstart, hcur, hend), (sec_mask, idx),
-                (
-                    |cb, skip_bit0| {
-                        let mut v = _mm512_loadu_si512(ptr.add(*cb).cast());
-                        let mut vm = _mm512_cmpgt_epi8_mask(v33, _mm512_add_epi8(v, v1)) & !skip_bit0;
-                        if vm == 0 {
-                            *cb += 64;
-                            while *cb + 128 <= main_end {
-                                let (r0, r1) = (_mm512_loadu_si512(ptr.add(*cb).cast()), _mm512_loadu_si512(ptr.add(*cb + 64).cast()));
-                                let (p0, p1) = (_mm512_add_epi8(r0, v1), _mm512_add_epi8(r1, v1));
-                                if _mm512_cmpgt_epi8_mask(v33, _mm512_min_epi8(p0, p1)) != 0 {
-                                    vm = _mm512_cmpgt_epi8_mask(v33, p0);
-                                    if vm != 0 {
-                                        v = r0;
-                                    } else {
-                                        *cb += 64;
-                                        v = r1;
-                                        vm = _mm512_cmpgt_epi8_mask(v33, p1);
-                                    }
-                                    break;
-                                }
-                                *cb += 128;
-                            }
-                            if vm == 0 {
-                                return None;
-                            }
-                        }
-                        Some((vm, nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, v)))
-                    },
-                    nlen_512,
-                ),
-                (
-                    |cb, skip_bit0| {
-                        let rem = total - cb;
-                        let k = avx512_ctl_tail_mask(rem);
-                        let v = load_512_masked(ptr.add(cb), rem, k);
-                        (_mm512_mask_cmpgt_epi8_mask(k, v33, _mm512_add_epi8(v, v1)) & !skip_bit0, rem < 64, nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, v) | !k)
-                    },
-                    nlen_512,
-                ),
             )
-        }
+        };
+        let nlen_512 = |non_alnum: &u64, cb: usize, ls: usize| -> usize {
+            if ls >= cb {
+                (*non_alnum >> (ls - cb)).trailing_zeros() as usize
+            } else if ls + 64 <= total {
+                // SAFETY: AVX-512F/BW/VL verified by caller and `ls + 64 <= total`.
+                unsafe { nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, _mm512_loadu_si512(ptr.add(ls).cast())) }.trailing_zeros() as usize
+            } else {
+                let lk = avx512_ctl_tail_mask(total - ls);
+                // SAFETY: AVX-512F/BW/VL verified by caller; `lk` masks lanes strictly within `total - ls`.
+                let bad = unsafe { nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, _mm512_maskz_loadu_epi8(lk, ptr.add(ls).cast())) };
+                (bad | !lk).trailing_zeros() as usize
+            }
+        };
+        let load_main = |cb: &mut usize, skip_bit0: u64| {
+            // SAFETY: `parse_headers_ctl_64_loop` guarantees `*cb + 64 <= main_end <= total`.
+            let (mut v, mut vm) = unsafe {
+                let v0 = _mm512_loadu_si512(ptr.add(*cb).cast());
+                (v0, _mm512_cmpgt_epi8_mask(v33, _mm512_add_epi8(v0, v1)) & !skip_bit0)
+            };
+            if vm == 0 {
+                *cb += 64;
+                while *cb + 128 <= main_end {
+                    // SAFETY: `*cb + 128 <= main_end <= total`; both 64B unaligned loads are in bounds.
+                    let hit = unsafe {
+                        let (r0, r1) = (_mm512_loadu_si512(ptr.add(*cb).cast()), _mm512_loadu_si512(ptr.add(*cb + 64).cast()));
+                        let (p0, p1) = (_mm512_add_epi8(r0, v1), _mm512_add_epi8(r1, v1));
+                        (_mm512_cmpgt_epi8_mask(v33, _mm512_min_epi8(p0, p1)) != 0).then(|| (r0, r1, _mm512_cmpgt_epi8_mask(v33, p0), _mm512_cmpgt_epi8_mask(v33, p1)))
+                    };
+                    if let Some((r0, r1, m0, m1)) = hit {
+                        if m0 != 0 {
+                            (v, vm) = (r0, m0);
+                        } else {
+                            *cb += 64;
+                            (v, vm) = (r1, m1);
+                        }
+                        break;
+                    }
+                    *cb += 128;
+                }
+                if vm == 0 {
+                    return None;
+                }
+            }
+            // SAFETY: AVX-512F/BW/VL verified by caller.
+            Some((vm, unsafe { nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, v) }))
+        };
+        let load_tail = |cb: usize, skip_bit0: u64| {
+            let rem = total - cb;
+            let k = avx512_ctl_tail_mask(rem);
+            // SAFETY: AVX-512F/BW/VL verified by caller; `k` masks `rem` valid bytes starting at `cb`.
+            unsafe {
+                let v = load_512_masked(ptr.add(cb), rem, k);
+                (_mm512_mask_cmpgt_epi8_mask(k, v33, _mm512_add_epi8(v, v1)) & !skip_bit0, rem < 64, nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, v) | !k)
+            }
+        };
+        // SAFETY: Caller verified AVX-512F/BW/VL+AVX2+BMI1+BMI2 and valid slice/header output bounds.
+        unsafe { parse_headers_ctl_64_loop::<H, STOP_ON_EMPTY, HOOK, u64>(buf, (hs, main_end), (hstart, hcur, hend), (sec_mask, idx), (load_main, nlen_512), (load_tail, nlen_512)) }
     });
     def_avx512_uri_fn!(never pub(crate) unsafe fn parse_headers_avx512_ctl_plain(b: &[u8], hs: usize, hstart: *mut Header, hend: *mut Header) -> Result<(usize, usize), (usize, usize)> {
         // SAFETY: AVX-512F/BW/VL+AVX2+BMI1+BMI2 verified by caller; `hstart..hend` is valid for writes.

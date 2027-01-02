@@ -20,9 +20,10 @@ rust-version = "1.89"
 features = ["std"]
 
 [features]
-default = ["std"]
+default = ["std", "extensions"]
 alloc = ["marbhttp-header-secure/alloc"]
 std = ["alloc", "marbhttp-header-secure/std"]
+extensions = ["marbhttp-header-secure/extensions"]
 simd-tier-override = []
 
 [dependencies]
@@ -30,6 +31,7 @@ marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", 
 
 [lib]
 bench = false
+test = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

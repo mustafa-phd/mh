@@ -218,7 +218,7 @@ fn parse_compat_in_place_restores_on_error_and_unwind() {
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = marbhttp_header::__test_parse_compat_in_place_restore(buf, &mut dst, 8, || panic!("simulated unwind"));
     }));
-    assert!(caught.is_err());
+    assert_eq!(caught.unwrap_err().downcast_ref::<&str>(), Some(&"simulated unwind"));
     for h in &dst {
         assert!(h == &EMPTY_HEADER || h == &sentinel);
         let _ = (h.name.as_bytes(), h.value);

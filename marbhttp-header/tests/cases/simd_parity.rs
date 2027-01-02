@@ -738,7 +738,7 @@ fn check_underscore_req(label: &str, raw: &[u8], lenient_cfg: &SecureConfig, mis
         };
         (plain, req_plain.count, strict_res, len_res)
     });
-    assert!(plain.is_ok() && count > 0 && strict_res.is_err() && len_res.is_ok() != missing_host);
+    assert!(plain.is_ok() && count > 0 && matches!(strict_res, Err(span::SecureError::UnderscoreInHeaderName | span::SecureError::MissingHost)) && len_res.is_ok() != missing_host);
 }
 
 #[test]
@@ -794,7 +794,7 @@ fn bare_lf_headers_strict_rejected_and_lenient_accepted_including_with_underscor
             };
             (req_plain.count, strict_res, lf_res, assert_req_matches_plain(raw, &both_cfg, &req_plain))
         });
-        assert!(cnt > 0 && strict_res.is_err() && lf_res.is_ok() == (idx < 4) && both_res.is_ok());
+        assert!(cnt > 0 && matches!(strict_res, Err(span::SecureError::BareLineEnding | span::SecureError::UnderscoreInHeaderName)) && lf_res.is_ok() == (idx < 4) && both_res.is_ok());
     }
     let bare_cr = b"GET /cr HTTP/1.1\r\nHost: api.example.com\rAccept: */*\r\n\r\n";
     assert_eq!(
@@ -1143,7 +1143,7 @@ fn scan_uri_pq_avx2_16_to_31_byte_query_positions_regression() {
             let res = assert_uri_simd_vs_scalar(&format!("pq_16_31_origin_len{len}_q{q_idx}"), &origin, span::Span { off: 0, len: len as u32 }, false);
             if q_idx == 0 {
                 // Starts with `?` (not `/`), so not valid origin-form
-                assert!(res.is_err(), "len={len} q_idx=0 should fail");
+                assert!(matches!(res, Err(span::SecureError::MalformedRequestTarget)), "len={len} q_idx=0 should fail");
             } else {
                 let pq = res.expect("valid origin with query").path_and_query.expect("origin path_and_query");
                 assert_eq!(pq.path, span::Span { off: 0, len: q_idx as u32 }, "origin path mismatch len={len} q={q_idx}");
@@ -1192,12 +1192,12 @@ fn scan_uri_pq_avx2_16_to_31_byte_query_positions_regression() {
 
             let mut pct_bad = pct_ok.clone();
             pct_bad[len - 2] = b'Z';
-            assert!(assert_uri_simd_vs_scalar(&format!("pq_16_31_pct_bad_{len}"), &pct_bad, span::Span { off: 0, len: len as u32 }, false).is_err());
+            assert!(matches!(assert_uri_simd_vs_scalar(&format!("pq_16_31_pct_bad_{len}"), &pct_bad, span::Span { off: 0, len: len as u32 }, false), Err(span::SecureError::MalformedRequestTarget)));
 
             let mut bad_hi = vec![b'a'; len];
             bad_hi[0] = b'/';
             bad_hi[len - 1] = b' ';
-            assert!(assert_uri_simd_vs_scalar(&format!("pq_16_31_bad_hi_{len}"), &bad_hi, span::Span { off: 0, len: len as u32 }, false).is_err());
+            assert!(matches!(assert_uri_simd_vs_scalar(&format!("pq_16_31_bad_hi_{len}"), &bad_hi, span::Span { off: 0, len: len as u32 }, false), Err(span::SecureError::MalformedRequestTarget)));
         }
     }
 }

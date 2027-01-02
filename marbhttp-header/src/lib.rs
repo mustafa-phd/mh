@@ -24,17 +24,21 @@
 //!
 //! ```
 //! use marbhttp_header::{
-//!     altsvc::AltSvc, csp::ContentSecurityPolicy, digest::ContentDigest, trace_context::Traceparent,
+//!     altsvc::AltSvc, digest::ContentDigest,
 //!     ContentLength, Host, Method, StatusCode, TypedHeader,
 //! };
+//! # #[cfg(feature = "extensions")]
+//! # use marbhttp_header::{csp::ContentSecurityPolicy, trace_context::Traceparent};
 //!
 //! assert_eq!(Method::from_bytes(b"GET"), Some(Method::Get));
 //! assert_eq!(StatusCode::from_u16(200).and_then(StatusCode::canonical_reason), Some("OK"));
 //! assert_eq!(ContentLength::decode(b"42").unwrap().0, 42);
 //! assert_eq!(Host::decode(b"api.example.com:8443").unwrap().as_bytes(), b"api.example.com:8443");
 //! assert_eq!(AltSvc::parse(b"h3=\":443\"; ma=3600").unwrap().iter().count(), 1);
+//! # #[cfg(feature = "extensions")]
 //! assert!(ContentSecurityPolicy::parse(b"default-src 'self'").is_ok());
 //! assert_eq!(ContentDigest::parse(b"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:").unwrap().iter().count(), 1);
+//! # #[cfg(feature = "extensions")]
 //! assert_eq!(Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap().trace_flags, 1);
 //! ```
 #[cfg(feature = "alloc")]
@@ -48,12 +52,14 @@ mod simd;
 pub mod span;
 pub(crate) use marbhttp_header_secure::is_tchar_byte;
 pub use marbhttp_header_secure::{
-    altsvc, auth, browser_sec, canonical_reason, cdn_cache, classify_known_header, cond, content_disposition, cookie, cors, csp, decode_combined, digest, encode_http1_request_head, encode_http1_request_head_version,
-    encode_http1_response_head, encode_http1_response_head_version, forwarded, host_valid, is_forbidden_trailer_name, link, parse_content_length, parse_hsts, sfv, te_chunked, trace_context, value_control_free,
-    websocket, AcceptRanges, AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, ByteSink, CombinableTypedHeader, Connection, ContentLength, Expires, ExtensiblePriority, HeaderIndex, Host,
-    HstsError, Http1EncodeError, IfModifiedSince, IfUnmodifiedSince, IndexedHeaderValuesIter, IndexingMode, KnownHeader, LastModified, Location, MaxForwards, ProxyAuthorization, Referer, RequestMethod, ResponseFraming,
-    Server, SinkOverflow, SliceSink, StrictTransportSecurity, TransferEncoding, TypedHeader, TypedHeaderName, TypedInsertError, UserAgent,
+    altsvc, auth, canonical_reason, cdn_cache, classify_known_header, cond, content_disposition, cookie, cors, decode_combined, digest, encode_http1_request_head, encode_http1_request_head_version,
+    encode_http1_response_head, encode_http1_response_head_version, forwarded, host_valid, is_forbidden_trailer_name, link, parse_content_length, parse_hsts, sfv, te_chunked, value_control_free, websocket, AcceptRanges,
+    AccessControlAllowCredentials, AccessControlExposeHeaders, AccessControlMaxAge, ByteSink, CombinableTypedHeader, Connection, ContentLength, Expires, ExtensiblePriority, HeaderIndex, Host, HstsError,
+    Http1EncodeError, IfModifiedSince, IfUnmodifiedSince, IndexedHeaderValuesIter, IndexingMode, KnownHeader, LastModified, Location, MaxForwards, ProxyAuthorization, Referer, RequestMethod, ResponseFraming, Server,
+    SinkOverflow, SliceSink, StrictTransportSecurity, TransferEncoding, TypedHeader, TypedHeaderName, TypedInsertError, UserAgent,
 };
+#[cfg(feature = "extensions")]
+pub use marbhttp_header_secure::{browser_sec, csp, trace_context};
 #[cfg(feature = "alloc")]
 pub use marbhttp_header_secure::{
     encode_http1_request_head_map, encode_http1_request_head_map_version, encode_http1_response_head_map, encode_http1_response_head_map_version, sanitize_hop_by_hop, BoundedVecSink, Entry, Extensions, HeaderKey,
