@@ -17,12 +17,11 @@ use crate::{
     varint::{decode_varint, encode_varint_into, varint_len, MAX_VARINT},
     write_atomic,
 };
-use alloc::{borrow::Cow, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[doc(hidden)]
-pub use marbhttp_header_secure::proxy_status::{ps_scan_tok, swar_bad_qstr, PS_QSTR, PS_TOK_START};
+pub use marbhttp_header_secure::proxy_status::{parse_proxy_status_fast, ps_scan_qstr_cold, ps_scan_qstr_end, ps_scan_tok, swar_bad_qstr, PS_QSTR, PS_TOK_START};
 use marbhttp_header_secure::{
-    base64,
     binary_http::{as_dyn_sink, IntSet},
     sfv::{self, BareItem},
     ByteSink,
@@ -348,10 +347,7 @@ masque_wrap! {
         = marbhttp_header_secure::proxy_status::encode_proxy_status(entries, out).map_err(map_proxy_status_err);
     "Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass."
         => parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error>
-        = match parse_proxy_status_fast(header_value) {
-            Some(entries) => Ok(entries),
-            None => marbhttp_header_secure::proxy_status::parse_proxy_status(header_value).map_err(map_proxy_status_err),
-        };
+        = marbhttp_header_secure::proxy_status::parse_proxy_status(header_value).map_err(map_proxy_status_err);
     "Transactionally encodes `entry` into `out` as an RFC 9209 `Proxy-Status` header value and returns `(recommended_status_bytes, bytes_written)` for constructing a MASQUE error response."
         => encode_masque_error_response<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<(&'static [u8], usize), H3Error>
         = Ok((entry.recommended_status_bytes(), encode_proxy_status_entry(entry, out)?));
@@ -385,161 +381,6 @@ fn validate_connect_path<'a>(head: &H3RequestHead, scratch: &'a QpackScratch, pr
     );
     let path = head.path(scratch).ok_or(H3Error::InvalidPseudoHeader)?;
     core::str::from_utf8(path).map_err(|_| H3Error::InvalidPseudoHeader)
-}
-#[doc(hidden)]
-#[inline(always)]
-pub fn ps_scan_qstr_end(b: &[u8]) -> Option<usize> {
-    let mut i = 0usize;
-    let (chunks, rem) = b.as_chunks::<8>();
-    for chunk in chunks {
-        let bad = swar_bad_qstr(u64::from_le_bytes(*chunk));
-        if bad != 0 {
-            let off = (bad.trailing_zeros() >> 3) as usize;
-            return (chunk[off] == b'"').then_some(i + off);
-        }
-        i += 8;
-    }
-    for &c in rem {
-        ret_if!(!(0x20..=0x7e).contains(&c) || c == b'"' || c == b'\\', (c == b'"').then_some(i));
-        i += 1;
-    }
-    None
-}
-#[doc(hidden)]
-#[cold]
-#[inline(never)]
-pub fn ps_scan_qstr_cold(b: &[u8]) -> Option<usize> {
-    ps_scan_qstr_end(b)
-}
-#[cold]
-#[inline(never)]
-fn decode_next_proto_b64_fast<'a>(raw: &[u8]) -> Option<Cow<'a, [u8]>> {
-    ret_if!(raw.len() > MAX_PROXY_STATUS_PARAM_LEN, None);
-    ret_if!(raw.is_empty(), Some(Cow::Borrowed(&[])));
-    let max_dec = (raw.len() / 4) * 3;
-    ret_if!(max_dec > 64, None);
-    let mut stack = [0u8; 64];
-    let (dec_len, err) = base64::decode_standard_ct(raw, &mut stack)?;
-    ret_if!(err != 0, None);
-    let decoded = &stack[..dec_len];
-    Some(match decoded {
-        b"h2" => Cow::Borrowed(b"h2".as_slice()),
-        b"h3" => Cow::Borrowed(b"h3".as_slice()),
-        b"http/1.1" => Cow::Borrowed(b"http/1.1".as_slice()),
-        b"http/1.0" => Cow::Borrowed(b"http/1.0".as_slice()),
-        _ => Cow::Owned(decoded.to_vec()),
-    })
-}
-#[doc(hidden)]
-#[inline(always)]
-pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'_>>> {
-    ret_if!(header_value.len() > MAX_PROXY_STATUS_PARAM_LEN, None);
-    let s = core::str::from_utf8(header_value).ok()?;
-    let b = s.as_bytes();
-    let len = b.len();
-    let mut i = 0usize;
-    while i < len && (b[i] == b' ' || b[i] == b'\t') {
-        i += 1;
-    }
-    ret_if!(i >= len, None);
-    let mut out = Vec::with_capacity(if len <= 64 { 1 } else { 2 });
-    loop {
-        ret_if!(out.len() >= MAX_PROXY_STATUS_ENTRIES, None);
-        let mut entry = if b[i] == b'"' {
-            let k = ps_scan_qstr_cold(&b[i + 1..])?;
-            let val = &s[i + 1..i + 1 + k];
-            i += k + 2;
-            ProxyStatusEntry::with_string(Cow::Borrowed(val))
-        } else {
-            let n = ps_scan_tok(&b[i..]);
-            ret_if!(n == 0, None);
-            let val = &s[i..i + n];
-            i += n;
-            ProxyStatusEntry::with_token(Cow::Borrowed(val))
-        };
-        let mut params = 0usize;
-        while i < len && b[i] == b';' {
-            i += 1;
-            while i < len && b[i] == b' ' {
-                i += 1;
-            }
-            params += 1;
-            ret_if!(params > MAX_PROXY_STATUS_PARAMS || i >= len, None);
-            let rest = &b[i..];
-            let qslot: Option<&mut Option<Cow<'_, str>>> = match rest[0] {
-                b'e' if let Some(val) = rest.strip_prefix(b"error=") => {
-                    let n = ps_scan_tok(val);
-                    ret_if!(n == 0, None);
-                    entry.error = ProxyErrorType::from_token(&val[..n]);
-                    i += 6 + n;
-                    None
-                }
-                b'd' if rest.starts_with(b"details=") => {
-                    i += 8;
-                    Some(&mut entry.details)
-                }
-                b'r' if rest.starts_with(b"rcode=") => {
-                    i += 6;
-                    Some(&mut entry.rcode)
-                }
-                b'r' if let Some(val) = rest.strip_prefix(b"received-status=") => {
-                    let &[d0, d1, d2] = val.first_chunk::<3>()?;
-                    ret_if!(!matches!(d0, b'1'..=b'9') || !d1.is_ascii_digit() || !d2.is_ascii_digit() || matches!(val.get(3), Some(b'0'..=b'9' | b'.')), None);
-                    entry.received_status = Some(((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16));
-                    i += 19;
-                    None
-                }
-                b'n' if let Some(val) = rest.strip_prefix(b"next-protocol=") => {
-                    if let Some(after_colon) = val.strip_prefix(b":") {
-                        let end = after_colon.iter().position(|&c| c == b':')?;
-                        entry.next_protocol = Some(decode_next_proto_b64_fast(&after_colon[..end])?);
-                        i += 14 + 1 + end + 1;
-                    } else {
-                        let n = ps_scan_tok(val);
-                        ret_if!(n == 0, None);
-                        entry.next_protocol = Some(Cow::Borrowed(&val[..n]));
-                        i += 14 + n;
-                    }
-                    None
-                }
-                b'n' if let Some(val) = rest.strip_prefix(b"next-hop=") => {
-                    i += 9;
-                    if val.first() == Some(&b'"') {
-                        let k = ps_scan_qstr_cold(&val[1..])?;
-                        entry.next_hop = Some(Cow::Borrowed(&s[i + 1..i + 1 + k]));
-                        i += k + 2;
-                    } else {
-                        let n = ps_scan_tok(val);
-                        ret_if!(n == 0, None);
-                        entry.next_hop = Some(Cow::Borrowed(&s[i..i + n]));
-                        i += n;
-                    }
-                    None
-                }
-                _ => return None,
-            };
-            if let Some(slot) = qslot {
-                ret_if!(b.get(i) != Some(&b'"'), None);
-                let k = ps_scan_qstr_end(&b[i + 1..])?;
-                *slot = Some(Cow::Borrowed(&s[i + 1..i + 1 + k]));
-                i += k + 2;
-            }
-        }
-        out.push(entry);
-        ret_if!(i >= len, Some(out));
-        if b[i] != b',' {
-            while i < len && (b[i] == b' ' || b[i] == b'\t') {
-                i += 1;
-            }
-            ret_if!(i >= len, Some(out));
-            ret_if!(b[i] != b',', None);
-        }
-        i += 1;
-        while i < len && (b[i] == b' ' || b[i] == b'\t') {
-            i += 1;
-        }
-        ret_if!(i >= len, None);
-    }
 }
 pub use marbhttp_header_secure::proxy_status::{ProxyErrorType, ProxyId, ProxyStatusEntry, MAX_PROXY_STATUS_ENTRIES, MAX_PROXY_STATUS_HEADER_LEN, MAX_PROXY_STATUS_PARAMS, MAX_PROXY_STATUS_PARAM_LEN};
 const fn map_proxy_status_err(err: marbhttp_header_secure::proxy_status::ProxyStatusError) -> H3Error {

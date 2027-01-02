@@ -2897,3 +2897,329 @@ async fn wave126_wt_async_read_write_and_auto_driven_uni_control_streams() {
     client.close(H3ErrorCode::NoError, b"done");
     server.close(H3ErrorCode::NoError, b"done");
 }
+
+#[tokio::test]
+async fn wave129d_large_data_chunk_cancel_safety_preserves_frame_boundary() {
+    use core::future::Future;
+
+    let pair = QuinnH3Pair::established(crate::common::h3_cfg(), crate::common::h3_cfg(), false).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let (start_read_tx, start_read_rx) = tokio::sync::oneshot::channel::<()>();
+    let large_payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+    let tail_payload = b"after-cancel-intact".to_vec();
+    let mut expected = large_payload.clone();
+    expected.extend_from_slice(&tail_payload);
+
+    let srv_task = tokio::spawn(async move {
+        let mut st = server.accept_request_stream().await.unwrap();
+        let req = match st.recv_frame().await.unwrap().unwrap() {
+            QuinnH3StreamFrame::RequestHeaders(h) => h,
+            other => panic!("expected RequestHeaders, got {other:?}"),
+        };
+        assert_eq!(req.method(), b"POST");
+        // Hold off reading until the client has canceled its large send_data mid-write.
+        let _ = start_read_rx.await;
+        let mut received = Vec::new();
+        while let Some(frame) = st.recv_frame().await.unwrap() {
+            if let QuinnH3StreamFrame::Data { data, .. } = frame {
+                received.extend_from_slice(&data);
+            }
+        }
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+        st.send_response(&[(b":status", b"200")], true).await.unwrap();
+    });
+
+    let mut req = client.open_request_stream().await.unwrap();
+    req.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/cancel-large")], false).await.unwrap();
+
+    // Poll send_data(&large_payload, false) until it yields Pending (having written the DATA header + partial body),
+    // then drop the future to trigger DataChunkCancelGuard.
+    {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = Box::pin(req.send_data(&large_payload, false));
+        assert!(matches!(fut.as_mut().poll(&mut cx), std::task::Poll::Pending), "2 MiB write with unread peer must yield Pending so cancel guard is exercised");
+    }
+
+    // Now let the server drain and send a follow-up DATA chunk with fin=true.
+    let _ = start_read_tx.send(());
+    req.send_data(&tail_payload, true).await.unwrap();
+
+    let resp = tokio::time::timeout(Duration::from_secs(10), req.recv_frame()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(resp, QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    srv_task.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wave129d_wt_async_write_backpressure_waits_for_max_data_instead_of_would_block() {
+    use core::future::poll_fn;
+    use core::pin::Pin;
+    use tokio::io::AsyncWrite;
+
+    // Tight initial WT_MAX_DATA = 16 bytes so a 96-byte AsyncWriteExt::write_all must block and wait for WT_MAX_DATA.
+    let wt_cfg = wt_async_cfg(16, 8, 8);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let payload: Vec<u8> = (0..96u8).collect();
+    let expected = payload.clone();
+
+    let srv_task = tokio::spawn(async move {
+        let (sess, _sid) = accept_wt_session(&server).await;
+        let (_ctrl_send, mut ctrl_recv) = sess.split();
+        let cap_pump = tokio::spawn(async move { while matches!(ctrl_recv.recv_capsules().await, Ok(Some(_))) {} });
+
+        let mut u = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni()).await.unwrap().unwrap().unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 16];
+        while let Some(n) = u.read(&mut buf).await.unwrap() {
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, expected);
+        cap_pump.abort();
+    });
+
+    let (c_sess, sid) = open_wt_session(&client, b"wt.example", b"/async-bp").await;
+    let (_c_send, mut c_recv) = c_sess.split();
+    let c_cap_pump = tokio::spawn(async move { while matches!(c_recv.recv_capsules().await, Ok(Some(_))) {} });
+
+    let mut uni = client.open_webtransport_uni(sid).await.unwrap();
+    // Before Wave 129-D, poll_write returned Err(WouldBlock) as soon as the 16-byte WT_MAX_DATA window emptied.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut rem = payload.as_slice();
+        while !rem.is_empty() {
+            let n = poll_fn(|cx| Pin::new(&mut uni).poll_write(cx, rem)).await.unwrap();
+            assert!(n > 0);
+            rem = &rem[n..];
+        }
+        poll_fn(|cx| Pin::new(&mut uni).poll_shutdown(cx)).await.unwrap();
+    })
+    .await
+    .unwrap();
+
+    srv_task.await.unwrap();
+    c_cap_pump.abort();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wave129d_wt_concurrent_streams_atomic_max_data_reservation_and_cancel_refund() {
+    use core::future::Future;
+
+    // Initial WT_MAX_DATA = 32 bytes across 2 concurrent uni streams, each writing 64 bytes.
+    let wt_cfg = wt_async_cfg(32, 8, 8);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_task = tokio::spawn(async move {
+        let (sess, _sid) = accept_wt_session(&server).await;
+        let (_ctrl_send, mut ctrl_recv) = sess.split();
+        let cap_pump = tokio::spawn(async move { while matches!(ctrl_recv.recv_capsules().await, Ok(Some(_))) {} });
+
+        let u1 = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni()).await.unwrap().unwrap().unwrap();
+        let u2 = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni()).await.unwrap().unwrap().unwrap();
+        let read_all = |mut u: marbhttp_h3::QuinnH3WebTransportUniStream| async move {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 32];
+            while let Some(n) = u.read(&mut buf).await.unwrap() {
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        };
+        let (d1, d2) = tokio::join!(read_all(u1), read_all(u2));
+        // u1 sends 64 bytes (possibly preceded by partial bytes from the canceled write) and u2 sends 64 bytes.
+        assert!(d1.len() + d2.len() >= 128, "expected >= 128 total bytes, got {}", d1.len() + d2.len());
+        cap_pump.abort();
+    });
+
+    let (c_sess, sid) = open_wt_session(&client, b"wt.example", b"/atomic-fc").await;
+    let (_c_send, mut c_recv) = c_sess.split();
+    let c_cap_pump = tokio::spawn(async move { while matches!(c_recv.recv_capsules().await, Ok(Some(_))) {} });
+
+    let mut u1 = client.open_webtransport_uni(sid).await.unwrap();
+    let mut u2 = client.open_webtransport_uni(sid).await.unwrap();
+
+    // Poll a 64-byte write on u1 once and drop it while pending (exceeding the 32B window) to exercise credit refund.
+    {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = Box::pin(u1.write(&[b'x'; 64]));
+        let _ = fut.as_mut().poll(&mut cx);
+    }
+
+    // Both streams concurrently write 64 bytes each; atomic reservation prevents overshooting peer WT_MAX_DATA.
+    let t1 = tokio::spawn(async move {
+        u1.write(&[b'a'; 64]).await.unwrap();
+        u1.finish().unwrap();
+    });
+    let t2 = tokio::spawn(async move {
+        u2.write(&[b'b'; 64]).await.unwrap();
+        u2.finish().unwrap();
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        t1.await.unwrap();
+        t2.await.unwrap();
+    })
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), srv_task).await.unwrap().unwrap();
+    c_cap_pump.abort();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wave129d_wt_outbound_setup_failure_resets_stream_instead_of_fin() {
+    let wt_cfg = wt_async_cfg(4096, 2, 2);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_task = tokio::spawn(async move {
+        let (_sess, sid) = accept_wt_session(&server).await;
+        // Accept a subsequent valid uni stream to prove the connection was NOT corrupted by the failed outbound setup.
+        let mut u = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni_for_session(sid)).await.unwrap().unwrap().unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 32];
+        while let Some(n) = u.read(&mut buf).await.unwrap() {
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"valid-after-reset");
+    });
+
+    let (_c_sess, sid) = open_wt_session(&client, b"wt.example", b"/setup-reset").await;
+
+    // Attempt to open outbound WT uni & bidi streams on a non-existent session ID:
+    // registration fails after opening the QUIC stream, which must RESET_STREAM (never emit clean FIN).
+    let invalid_sid = sid + 400;
+    assert!(client.open_webtransport_uni(invalid_sid).await.is_err());
+    assert!(client.open_webtransport_bidi(invalid_sid).await.is_err());
+
+    // Connection and real WT session remain completely healthy.
+    let mut valid_uni = client.open_webtransport_uni(sid).await.unwrap();
+    valid_uni.write(b"valid-after-reset").await.unwrap();
+    valid_uni.finish().unwrap();
+
+    srv_task.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wave129d_client_pool_weak_conns_zero_retained_after_idle_eviction() {
+    use marbhttp_h3::quinn_async::QuinnH3ClientPool;
+    use marbhttp_header_secure::altsvc::AltSvcCacheConfig;
+    use marbhttp_header_secure::pool::{PoolConfig, PoolKey};
+
+    let mut pcfg = PoolConfig::default();
+    pcfg.max_total_mux = 4;
+    pcfg.idle_timeout_secs = 1;
+    let pool = QuinnH3ClientPool::new(pcfg, AltSvcCacheConfig::default());
+
+    let pair1 = QuinnH3Pair::established(crate::common::h3_cfg(), crate::common::h3_cfg(), false).await;
+    let pair2 = QuinnH3Pair::established(crate::common::h3_cfg(), crate::common::h3_cfg(), false).await;
+    let key1 = PoolKey::new(b"https", b"one.example", 443);
+    let key2 = PoolKey::new(b"https", b"two.example", 443);
+
+    let (id1, conn1) = pool.acquire_or_dial(&key1, 4, || async { Ok::<_, QuinnH3Error>(pair1.client.clone()) }).await.unwrap();
+    let (id2, conn2) = pool.acquire_or_dial(&key2, 4, || async { Ok::<_, QuinnH3Error>(pair2.client.clone()) }).await.unwrap();
+    assert_eq!(pool.debug_tracked_conn_count(), 2);
+
+    pool.release_stream(id1);
+    pool.release_stream(id2);
+    drop(conn1);
+    drop(conn2);
+
+    // Wait past the 1s idle timeout, then evict expired connections.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let evicted = pool.evict_expired();
+    assert_eq!(evicted.len(), 2, "both idle connections should be evicted");
+    drop(evicted);
+
+    // Pool tracking map must retain zero entries after idle eviction.
+    assert_eq!(pool.debug_tracked_conn_count(), 0);
+    assert_eq!(pool.mux_stats().mux_connections, 0);
+
+    pair1.close_and_join().await;
+    pair2.close_and_join().await;
+}
+
+#[tokio::test]
+async fn wave129d_wt_demux_ready_lists_bounded_under_per_session_reads_and_churn() {
+    let wt_cfg = wt_async_cfg(65_536, 64, 64).with_max_uni_streams(128).with_wt_max_buffered_streams(32);
+    let pair = QuinnH3Pair::established(wt_cfg, wt_cfg, true).await;
+    let client = pair.client.clone();
+    let server = pair.server.clone();
+
+    let srv_task = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let (mut sess, sid) = accept_wt_session(&server).await;
+
+            // Read 12 uni streams and 12 bidi streams exclusively via per-session accept APIs.
+            for _ in 0..12 {
+                let mut u = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_uni_for_session(sid)).await.unwrap().unwrap().unwrap();
+                let mut buf = [0u8; 16];
+                while u.read(&mut buf).await.unwrap().is_some() {}
+                let (uni_len, bidi_len, dgram_len) = server.debug_wt_ready_lens();
+                assert!(uni_len <= 1 && bidi_len <= 1 && dgram_len <= 1, "ready lists must stay <= active sessions, got ({uni_len}, {bidi_len}, {dgram_len})");
+            }
+            for _ in 0..12 {
+                let b = tokio::time::timeout(Duration::from_secs(5), server.accept_webtransport_bidi_for_session(sid)).await.unwrap().unwrap();
+                let (mut send, mut recv) = b.split();
+                let mut buf = [0u8; 16];
+                while recv.read(&mut buf).await.unwrap().is_some() {}
+                send.finish().unwrap();
+                let (uni_len, bidi_len, dgram_len) = server.debug_wt_ready_lens();
+                assert!(uni_len <= 1 && bidi_len <= 1 && dgram_len <= 1, "ready lists must stay <= active sessions, got ({uni_len}, {bidi_len}, {dgram_len})");
+            }
+
+            // After draining all per-session queues, all ready lists must be empty.
+            assert_eq!(server.debug_wt_ready_lens(), (0, 0, 0));
+            sess.close_webtransport_session(0, b"done").await.unwrap();
+
+            // Churn 4 short-lived sessions that receive a stream before closing without reading it.
+            for _ in 0..4 {
+                let (mut s_churn, _sid_churn) = accept_wt_session(&server).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                s_churn.close_webtransport_session(0, b"churn").await.unwrap();
+            }
+            assert_eq!(server.debug_wt_ready_lens(), (0, 0, 0), "closing sessions must unlink ready-list entries");
+        }
+    });
+
+    let (_c_sess, sid) = open_wt_session(&client, b"wt.example", b"/bounded-demux").await;
+    for _ in 0..12 {
+        let mut u = client.open_webtransport_uni(sid).await.unwrap();
+        u.write(b"u").await.unwrap();
+        u.finish().unwrap();
+    }
+    for _ in 0..12 {
+        let b = client.open_webtransport_bidi(sid).await.unwrap();
+        let (mut send, mut recv) = b.split();
+        send.write(b"b").await.unwrap();
+        send.finish().unwrap();
+        let mut buf = [0u8; 16];
+        while recv.read(&mut buf).await.unwrap().is_some() {}
+    }
+
+    let mut churn_sessions = Vec::new();
+    for _ in 0..4 {
+        let (cs, csid) = open_wt_session(&client, b"wt.example", b"/churn").await;
+        if let Ok(mut u) = client.open_webtransport_uni(csid).await {
+            let _ = u.write(b"unclaimed").await;
+            let _ = u.finish();
+        }
+        churn_sessions.push(cs);
+    }
+
+    srv_task.await.unwrap();
+    drop(churn_sessions);
+    pair.close_and_join().await;
+}

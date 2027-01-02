@@ -1342,31 +1342,27 @@ impl H3TransportDriver {
         });
         let (drv, Some(buf)) = guard.parts_mut() else { return Ok(()) };
         Self::drain_buffered(buf, data, max_buf, |slice| {
-            let mut pos = 0;
-            while pos < slice.len() {
-                match drv.conn.feed_control_frame(&slice[pos..]) {
-                    Ok((ev, n)) => {
-                        match ev {
-                            H3Event::PriorityUpdate { is_push: false, element_id, .. } => {
-                                let _ = transport.set_stream_priority(element_id, drv.conn.stream_priority(element_id));
-                            }
-                            H3Event::PriorityUpdate { is_push: true, element_id, .. } => {
-                                let prio = drv.conn.push_priority(element_id);
-                                if let Some(sid) = drv.apply_push_priority(element_id, prio) {
-                                    let _ = transport.set_stream_priority(sid, prio);
-                                }
-                            }
-                            H3Event::CancelPush { push_id } => drv.cancel_push_state(transport, push_id),
-                            _ => {}
+            drain_control_frames_with(
+                drv,
+                |d| &mut d.conn,
+                slice,
+                |d, ev| {
+                    match ev {
+                        H3Event::PriorityUpdate { is_push: false, element_id, .. } => {
+                            let _ = transport.set_stream_priority(element_id, d.conn.stream_priority(element_id));
                         }
-                        on_event(ev, &drv.conn);
-                        pos += n;
+                        H3Event::PriorityUpdate { is_push: true, element_id, .. } => {
+                            let prio = d.conn.push_priority(element_id);
+                            if let Some(sid) = d.apply_push_priority(element_id, prio) {
+                                let _ = transport.set_stream_priority(sid, prio);
+                            }
+                        }
+                        H3Event::CancelPush { push_id } => d.cancel_push_state(transport, push_id),
+                        _ => {}
                     }
-                    Err(H3Error::Incomplete) => return (pos, None),
-                    Err(e) => return (pos, Some(e)),
-                }
-            }
-            (pos, None)
+                    on_event(ev, &d.conn);
+                },
+            )
         })
     }
     fn handle_uni_data<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, transport: &mut T, sid: u64, data: &[u8], fin: bool, on_event: &mut F) -> Result<(), H3Error> {
@@ -1679,9 +1675,14 @@ impl H3TransportDriver {
     #[inline(never)]
     fn handle_wt_bidi_open_cold<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, data: &[u8], fin: bool, on_event: &mut dyn FnMut(H3Event<'_>, &H3Connection)) -> Result<bool, H3Error> {
         let (hdr, prev_len, total) = accum_prefix(self.ext.as_deref_mut().and_then(|e| e.pending_wt_bidi.remove(sid)).unwrap_or(([0u8; 16], 0)), data);
-        let parsed_session = match crate::varint::decode_varint(&hdr[..total]) {
-            Ok((crate::frame::BIDI_STREAM_WEBTRANSPORT, n1)) => crate::varint::decode_varint(&hdr[n1..total]).map(|(session_id, n2)| (session_id, n1 + n2)),
-            Ok(_) => {
+        let mut wt_ty_len = None;
+        match classify_wt_bidi_prefix(&hdr[..total], fin, &mut wt_ty_len) {
+            Some(Ok(Some((session_id, consumed)))) => {
+                bail_if!((session_id & 0x03) != 0 || session_id > MAX_VARINT, H3Error::IdError);
+                self.bind_or_buffer_wt_stream::<false, T>(transport, sid, session_id, &data[consumed.saturating_sub(prev_len)..], fin, on_event)?;
+                Ok(true)
+            }
+            Some(Ok(None)) => {
                 bail_if!((sid & 0x03) == 0x01, H3Error::FrameUnexpected);
                 if prev_len > 0 {
                     let existing = self.conn.transport_bidi_opt_mut().and_then(|tb| tb.remove_in(sid));
@@ -1694,23 +1695,15 @@ impl H3TransportDriver {
                     let active = self.conn.has_active_stream(sid);
                     self.conn.transport_bidi_mut().insert_in(sid, st, active);
                 }
-                return Ok(false);
+                Ok(false)
             }
-            Err(e) => Err(e),
-        };
-        match parsed_session {
-            Ok((session_id, consumed)) => {
-                bail_if!((session_id & 0x03) != 0 || session_id > MAX_VARINT, H3Error::IdError);
-                self.bind_or_buffer_wt_stream::<false, T>(transport, sid, session_id, &data[consumed.saturating_sub(prev_len)..], fin, on_event)?;
-                Ok(true)
-            }
-            Err(H3Error::Incomplete) if !fin => {
+            None => {
                 bail_if!(self.ext.as_deref().is_some_and(|e| e.pending_wt_bidi.len() >= self.conn.metadata_cap()), H3Error::MaxConcurrentStreamsExceeded);
                 self.ext_mut().pending_wt_bidi.insert(sid, (hdr, total as u8));
                 Ok(true)
             }
-            Err(H3Error::Incomplete) => Err(H3Error::FrameError),
-            Err(e) => Err(e),
+            Some(Err(H3Error::Incomplete)) => Err(H3Error::FrameError),
+            Some(Err(e)) => Err(e),
         }
     }
     #[inline(always)]
@@ -2886,25 +2879,49 @@ impl H3TransportDriver {
         self.finish_stream_abort_dyn(transport, sid, code, false)
     }
     #[doc = "Queues an outbound 0-RTT or 1-RTT QUIC packet with explicit ECN codepoint `ecn`, splitting on ECN/epoch boundaries and returning an error if backpressure or anti-amplification prevents queueing."]
+    #[inline]
     pub fn queue_gso_packet_with_ecn<T: QuicTransport>(&mut self, transport: &mut T, packet: &[u8], level: crate::quic::EncryptionLevel, key_phase: bool, ecn: crate::quic::QuicEcnCodepoint) -> Result<usize, H3Error> {
-        self.conn.lifecycle().ensure_open()?;
-        bail_if!(matches!(level, crate::quic::EncryptionLevel::ZeroRtt) && self.conn.lifecycle().zero_rtt_policy() == crate::quic::ZeroRttPolicy::Disabled, H3Error::InvalidEncryptionState);
         let max_seg = transport.max_gso_segments().max(1);
         let max_pay = transport.max_gso_payload_bytes().clamp(1, crate::quic::MAX_GSO_PAYLOAD_BYTES);
         let mtu = transport.path_mtu().unwrap_or(max_pay).clamp(1, max_pay);
+        if let Some(e) = self.ext.as_deref_mut()
+            && e.gso_batcher.max_segments() == max_seg
+            && e.gso_batcher.max_payload_bytes() == max_pay
+            && e.gso_batcher.path_mtu() == mtu
+        {
+            if e.gso_batcher.try_push_with_ecn(packet, level, key_phase, ecn, Some(self.conn.lifecycle()))? == crate::quic::QuicGsoPushOutcome::Queued {
+                return Ok(0);
+            }
+            let flushed = self.drain_gso_loop(transport, true)?;
+            if let Some(e) = self.ext.as_deref_mut()
+                && e.gso_batcher.try_push_with_ecn(packet, level, key_phase, ecn, Some(self.conn.lifecycle()))? == crate::quic::QuicGsoPushOutcome::Queued
+            {
+                return Ok(flushed);
+            }
+            return Err(H3Error::AntiAmplificationLimit);
+        }
+        self.queue_gso_packet_slow(transport, packet, level, key_phase, ecn, (max_seg, max_pay, mtu))
+    }
+    #[cold]
+    #[inline(never)]
+    fn queue_gso_packet_slow<T: QuicTransport>(
+        &mut self, transport: &mut T, packet: &[u8], level: crate::quic::EncryptionLevel, key_phase: bool, ecn: crate::quic::QuicEcnCodepoint, (max_seg, max_pay, mtu): (usize, usize, usize),
+    ) -> Result<usize, H3Error> {
         let seed = self.conn.hash_seed();
         let mut flushed = 0usize;
-        if let Some(e) = self.ext.as_deref()
-            && !e.gso_batcher.is_empty()
-            && (mtu < e.gso_batcher.segment_size() || max_pay < e.gso_batcher.buffered_bytes() || max_seg < e.gso_batcher.packet_count())
-        {
-            flushed = flushed.saturating_add(self.drain_gso_loop(transport, true)?);
-        }
-        for attempt in 0..2 {
+        let gso = &mut Self::ensure_ext(&mut self.ext, seed).gso_batcher;
+        if gso.max_segments() != max_seg || gso.max_payload_bytes() != max_pay || gso.path_mtu() != mtu {
+            if !gso.is_empty() && (mtu < gso.segment_size() || max_pay < gso.buffered_bytes() || max_seg < gso.packet_count()) {
+                self.conn.lifecycle().ensure_open()?;
+                flushed = flushed.saturating_add(self.drain_gso_loop(transport, true)?);
+            }
             let gso = &mut Self::ensure_ext(&mut self.ext, seed).gso_batcher;
             gso.set_max_segments(max_seg);
             gso.set_max_payload_bytes(max_pay);
             gso.set_path_mtu(mtu);
+        }
+        for attempt in 0..2 {
+            let gso = &mut Self::ensure_ext(&mut self.ext, seed).gso_batcher;
             ret_if!(gso.try_push_with_ecn(packet, level, key_phase, ecn, Some(self.conn.lifecycle()))? == crate::quic::QuicGsoPushOutcome::Queued, Ok(flushed));
             if attempt == 0 {
                 flushed = flushed.saturating_add(self.drain_gso_loop(transport, true)?);
@@ -3455,14 +3472,13 @@ impl QuicTransport for QuinnProtoTransport<'_> {
         self.conn.datagrams().send(buf.freeze(), true).map(|()| total).map_err(QuinnProtoError::SendDatagram)
     }
 }
-#[cfg(feature = "quinn")]
-#[doc = "Shared control-stream frame feeding loop used by async (`QuinnH3Connection`) drivers."]
-pub(crate) fn drain_control_frames<F: FnMut(H3Event<'_>, &H3Connection)>(conn: &mut H3Connection, slice: &[u8], mut on_event: F) -> (usize, Option<H3Error>) {
+#[doc = "Shared control-stream frame feeding loop used by both `H3TransportDriver` and `QuinnH3Connection`."]
+pub(crate) fn drain_control_frames_with<C: ?Sized, F: FnMut(&mut C, H3Event<'_>)>(ctx: &mut C, mut conn_mut: impl FnMut(&mut C) -> &mut H3Connection, slice: &[u8], mut on_event: F) -> (usize, Option<H3Error>) {
     let mut pos = 0;
     while pos < slice.len() {
-        match conn.feed_control_frame(&slice[pos..]) {
+        match conn_mut(ctx).feed_control_frame(&slice[pos..]) {
             Ok((ev, n)) => {
-                on_event(ev, conn);
+                on_event(ctx, ev);
                 pos += n;
             }
             Err(H3Error::Incomplete) => return (pos, None),
@@ -3471,19 +3487,6 @@ pub(crate) fn drain_control_frames<F: FnMut(H3Event<'_>, &H3Connection)>(conn: &
     }
     (pos, None)
 }
-#[cfg(feature = "quinn")]
-#[doc = "Shared QPACK encoder stream feeding + unblocked stream polling loop for async drivers."]
-pub(crate) fn feed_qpack_encoder_unblocked<F: FnMut(u64, Result<H3Event<'_>, H3Error>, &H3Connection) -> bool>(conn: &mut H3Connection, data: &[u8], mut on_unblocked: F) -> Result<usize, H3Error> {
-    let consumed = conn.feed_qpack_encoder_stream(data)?;
-    while let Some((bsid, ev_res)) = conn.poll_unblocked_with_stream() {
-        if !on_unblocked(bsid, ev_res, conn) {
-            break;
-        }
-    }
-    conn.emit_qpack_insert_count_increment();
-    Ok(consumed)
-}
-#[cfg(feature = "quinn")]
 /// Classifies the leading varint(s) of a peer-initiated bidi stream into WebTransport
 /// (`Some(Ok(Some((session_id, used))))`), regular HTTP/3 (`Some(Ok(None))`), error, or incomplete (`None`).
 pub(crate) fn classify_wt_bidi_prefix(buf: &[u8], eof: bool, wt_ty_len: &mut Option<usize>) -> Option<Result<Option<(u64, usize)>, H3Error>> {

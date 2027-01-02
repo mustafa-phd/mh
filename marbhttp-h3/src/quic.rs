@@ -839,6 +839,7 @@ impl QuicGsoBatcher {
         Some(QuicGsoSegment { data, segment_size, packet_count, level: self.level, key_phase: self.key_phase, ecn: self.ecn })
     }
     #[doc = "Attempts to append `packet` at `(level, key_phase, ecn)` to the active GSO batch, enforcing path MTU, GSO payload caps, ECN/epoch batch splitting, and optional `lifecycle` anti-amplification bounds."]
+    #[inline]
     pub fn try_push_with_ecn(&mut self, packet: &[u8], level: EncryptionLevel, key_phase: bool, ecn: QuicEcnCodepoint, lifecycle: Option<&QuicLifecycle>) -> Result<QuicGsoPushOutcome, H3Error> {
         let max_seg = self.max_segment_size.min(self.max_payload_bytes);
         bail_if!(packet.is_empty() || packet.len() > max_seg, H3Error::InvalidQuicPacket);
