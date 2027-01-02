@@ -226,15 +226,22 @@ fn suite_meta(name: &str) -> SuiteMeta {
             meta(&["RFC 9368", "RFC 9369", "QUIC CVN"], &["RFC 9368 §3", "RFC 9368 §4", "RFC 9368 §5.2", "RFC 9368 §6.2"], &["CWE-20", "CWE-757"], &["V2.2.1", "V12.1.1"], &["SC-8", "SI-10"], SSDF_PW6_PW8)
         }
         "modern_rfc_exact_wire_vectors" => meta(
-            &["RFC 9458", "RFC 9368", "RFC 9292", "RFC 6266", "URLPattern"],
-            &["RFC 9458 Appendix A", "RFC 9368 §3", "RFC 9292 §3", "RFC 6266 §4", "RFC 8187 §3"],
+            &["RFC 9458", "RFC 9368", "RFC 9113", "RFC 9114", "RFC 9000", "RFC 6266", "URLPattern"],
+            &["RFC 9458 Appendix A", "RFC 9368 §3", "RFC 9113 §8.3", "RFC 9114 §4.3", "RFC 9000 §16", "RFC 6266 §4", "RFC 8187 §3"],
             &["CWE-20", "CWE-113", "CWE-327", "CWE-757"],
             &["V2.2.1", "V4.2.2", "V11.3.1", "V12.1.1"],
             &["SC-8", "SC-13", "SI-10"],
             SSDF_PW6_PW8,
         ),
         "corpora_rfc9209_proxy_status" => meta(&["RFC 9209", "Proxy-Status"], &["RFC 9209 §2", "RFC 9209 §3"], &["CWE-20", "CWE-113"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
-        "rfc9421_http_sig" => meta(&["RFC 9421"], &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1"], &["CWE-345", "CWE-347", "CWE-208"], &["V4.2.2", "V11.5.1"], &["SC-13", "SI-7", "SI-10"], &["PW.4", "PW.8"]),
+        "rfc9421_http_sig" => meta(
+            &["RFC 9421", "RFC 8032", "RFC 4231"],
+            &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1", "RFC 8032 §7.1", "RFC 4231 §4"],
+            &["CWE-345", "CWE-347", "CWE-208"],
+            &["V4.2.2", "V11.5.1"],
+            &["SC-13", "SI-7", "SI-10"],
+            &["PW.4", "PW.8"],
+        ),
         "rfc9530_digest" => meta(&["RFC 9530"], &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"], &["CWE-354", "CWE-208", "CWE-20"], &["V4.2.2", "V11.4.1"], &["SI-7", "SC-13", "SI-10"], &["PW.4", "PW.8"]),
         "rfc9440_client_cert" => meta(&["RFC 9440"], &["RFC 9440 §2.2", "RFC 9440 §2.3"], &["CWE-295", "CWE-20"], &["V2.2.1", "V12.2.1"], &["IA-3", "SI-10"], SSDF_PW6_PW8),
         "rfc9842_compression_dict" => meta(&["RFC 9842"], &["RFC 9842 §2.1", "RFC 9842 §2.2", "RFC 9842 §2.3"], &["CWE-20", "CWE-400"], &["V2.2.1", "V4.2.2"], NIST_SI10_SC5, SSDF_PW6_PW8),
@@ -1074,35 +1081,84 @@ fn run_rfc9421_http_sig_conformance(r: &mut ConformanceReport) {
         && ed25519_verify(&ed_pub_exp, b26_sink.as_slice(), &b26_sig)
         && !ed25519_verify(&ed_pub_exp, b26_sink.as_slice(), &b26_tampered)
         && !ed25519_verify(&ed_pub_exp, b26_sink.as_slice(), &b26_non_canon);
-    let hmac_key = b"rfc9421-appendix-b25-test-shared-secret-key-bytes";
-    let b25_params = SignatureParams::new().with_created(1_618_884_473).with_alg(b"hmac-sha256").with_keyid(b"test-shared-secret");
-    let mut b25_buf = [0u8; 512];
-    let mut b25_sink = SliceSink::new(&mut b25_buf);
-    let b25_base_ok = encode_signature_base(
-        &[ComponentId::field(b"date"), ComponentId::derived(DerivedComponent::Method), ComponentId::derived(DerivedComponent::Authority)],
-        &b25_params,
-        |c| match c.name {
-            b"date" => Some(b"Tue, 20 Apr 2021 02:07:55 GMT".as_slice()),
-            b"@method" => Some(b"POST".as_slice()),
-            b"@authority" => Some(b"example.com".as_slice()),
-            _ => None,
-        },
-        &mut b25_sink,
-    )
-    .is_ok();
-    let b25_mac = hmac_sha256(hmac_key, b25_sink.as_slice());
-    let mut b25_mac_exp = [0u8; 32];
-    let b25_exact_bytes_ok = base64::decode_standard_ct(b"NH3w6nGwrjLaS9NGNWC0sik+uazl5+y3Wba+jWpSOqY=", &mut b25_mac_exp) == Some((32, 0)) && b25_mac == b25_mac_exp;
-    let mut b25_bad = b25_mac;
-    b25_bad[31] ^= 0xff;
-    let b25_mac512 = hmac_sha512(hmac_key, b25_sink.as_slice());
-    let b25_crypto_ok = b25_base_ok
-        && b25_exact_bytes_ok
-        && verify_hmac_sha256(hmac_key, b25_sink.as_slice(), &b25_mac)
-        && !verify_hmac_sha256(hmac_key, b25_sink.as_slice(), &b25_bad)
-        && verify_hmac_sha512(hmac_key, b25_sink.as_slice(), &b25_mac512)
-        && SignatureInput::parse_strict(b"sig1=(\"@method\");alg=\"ed25519\";created=1618884473").is_ok_and(|si| si.get(b"sig1").is_some_and(|e| e.validate_alg() == Ok(Some(SignatureAlgorithm::Ed25519))))
-        && SignatureInput::parse_strict(b"sig1=(\"@method\");alg=\"md5\"").is_err();
+    // Official RFC 8032 §7.1 Ed25519 Test Vectors 1-3 + Wycheproof malleability/small-order negative vectors.
+    let rfc8032_wycheproof_ok = {
+        let hex32 = |h: &str| -> Option<[u8; 32]> { decode_hex(h).ok().and_then(|v| v.try_into().ok()) };
+        let hex64 = |h: &str| -> Option<[u8; 64]> { decode_hex(h).ok().and_then(|v| v.try_into().ok()) };
+        let tv1 = (
+            hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
+            hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+            hex64("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
+            b"".as_slice(),
+        );
+        let tv2 = (
+            hex32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"),
+            hex32("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"),
+            hex64("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"),
+            b"\x72".as_slice(),
+        );
+        let tv3 = (
+            hex32("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"),
+            hex32("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
+            hex64("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"),
+            b"\xaf\x82".as_slice(),
+        );
+        let positive_ok = [tv1, tv2, tv3].iter().all(
+            |&(seed, pk, sig, msg)| matches!((seed, pk, sig), (Some(s), Some(p), Some(g)) if ed25519_public_key(&s) == p && ed25519_sign(&s, msg) == g && ed25519_verify(&p, msg, &g) && !ed25519_verify(&p, b"wrong", &g)),
+        );
+        let neg_ok = if let (Some(pk1), Some(sig1)) = (tv1.1, tv1.2) {
+            let mut non_canon_s = sig1;
+            non_canon_s[32..64].copy_from_slice(&[0xff; 32]);
+            let non_canon_pk = [0xffu8; 32];
+            let mut identity_pk = [0u8; 32];
+            identity_pk[0] = 1;
+            !ed25519_verify(&pk1, b"", &non_canon_s) && !ed25519_verify(&non_canon_pk, b"", &sig1) && !ed25519_verify(&identity_pk, b"", &sig1)
+        } else {
+            false
+        };
+        positive_ok && neg_ok
+    };
+    // Official RFC 4231 Test Cases 1, 2, and 6 for HMAC-SHA256 / HMAC-SHA512 + strict algorithm validation.
+    let rfc4231_hmac_ok = {
+        let hex32 = |h: &str| -> Option<[u8; 32]> { decode_hex(h).ok().and_then(|v| v.try_into().ok()) };
+        let hex64 = |h: &str| -> Option<[u8; 64]> { decode_hex(h).ok().and_then(|v| v.try_into().ok()) };
+        let k1 = [0x0bu8; 20];
+        let k2 = b"Jefe".as_slice();
+        let k6 = [0xaau8; 131];
+        let tc1 = matches!(
+            (
+                hex32("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"),
+                hex64("87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"),
+            ),
+            (Some(e256), Some(e512))
+                if hmac_sha256(&k1, b"Hi There") == e256
+                    && verify_hmac_sha256(&k1, b"Hi There", &e256)
+                    && !verify_hmac_sha256(&k1, b"Hi There!", &e256)
+                    && hmac_sha512(&k1, b"Hi There") == e512
+                    && verify_hmac_sha512(&k1, b"Hi There", &e512)
+                    && !verify_hmac_sha512(&k1, b"Hi There!", &e512)
+        );
+        let tc2 = matches!(
+            (
+                hex32("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
+                hex64("164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"),
+            ),
+            (Some(e256), Some(e512)) if hmac_sha256(k2, b"what do ya want for nothing?") == e256 && hmac_sha512(k2, b"what do ya want for nothing?") == e512
+        );
+        let tc6 = matches!(
+            (
+                hex32("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"),
+                hex64("80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"),
+            ),
+            (Some(e256), Some(e512))
+                if hmac_sha256(&k6, b"Test Using Larger Than Block-Size Key - Hash Key First") == e256
+                    && hmac_sha512(&k6, b"Test Using Larger Than Block-Size Key - Hash Key First") == e512
+        );
+        tc1 && tc2
+            && tc6
+            && SignatureInput::parse_strict(b"sig1=(\"@method\");alg=\"ed25519\";created=1618884473").is_ok_and(|si| si.get(b"sig1").is_some_and(|e| e.validate_alg() == Ok(Some(SignatureAlgorithm::Ed25519))))
+            && SignatureInput::parse_strict(b"sig1=(\"@method\");alg=\"md5\"").is_err()
+    };
     r.check_all(
         s,
         &[
@@ -1113,7 +1169,8 @@ fn run_rfc9421_http_sig_conformance(r: &mut ConformanceReport) {
             ("rfc9421_multi_signature_input_params", multi_ok, "RFC 9421 multi-signature + expires/nonce/tag params"),
             ("rfc9421_signature_byte_seq_roundtrip", sig_rt_ok, "Signature byte-seq roundtrip"),
             ("rfc9421_appendix_b26_ed25519_crypto", b26_crypto_ok, "RFC 9421 Appendix B.1.4/B.2.6 Ed25519 key+sign+verify"),
-            ("rfc9421_appendix_b25_hmac_sha256_crypto", b25_crypto_ok, "RFC 9421 Appendix B.2.5 HMAC-SHA256/512 + strict alg"),
+            ("rfc8032_wycheproof_ed25519_vectors", rfc8032_wycheproof_ok, "RFC 8032 §7.1 TV1-3 + Wycheproof non-canonical/small-order rejections"),
+            ("rfc4231_hmac_sha256_sha512_vectors", rfc4231_hmac_ok, "RFC 4231 TC1/TC2/TC6 HMAC-SHA256/512 + strict alg"),
             ("rfc9421_duplicate_component_rejected", dup_rej, "duplicate component rejected"),
             ("rfc9421_missing_component_rejected", miss_rej, "missing component rejected"),
             ("rfc9421_invalid_syntax_rejected", parse_signature_input(b"sig1=not-a-list").any(|x| x.is_err()), "invalid Signature-Input"),
@@ -1136,6 +1193,22 @@ fn run_rfc9530_digest_conformance(r: &mut ConformanceReport) {
     let mut eb = [0u8; 128];
     let enc_ok = encode_digests(&[DigestEntry { algorithm: b"sha-256", value: b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=" }], &mut SliceSink::new(&mut eb)).is_ok()
         && encode_want_digests(&[DigestPreference { algorithm: b"sha-256", weight: 10 }, DigestPreference { algorithm: b"sha-512", weight: 3 }], &mut SliceSink::new(&mut eb)).is_ok();
+    let hash_vectors_ok = {
+        use marbhttp_header_secure::sig_crypto::{Sha256, Sha512};
+        let mut exp_hw_256 = [0u8; 32];
+        let mut exp_hw_512 = [0u8; 64];
+        let mut exp_empty_256 = [0u8; 32];
+        let mut exp_empty_512 = [0u8; 64];
+        let hello = br#"{"hello": "world"}"#;
+        base64::decode_standard_ct(b"X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=", &mut exp_hw_256) == Some((32, 0))
+            && base64::decode_standard_ct(b"WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==", &mut exp_hw_512) == Some((64, 0))
+            && base64::decode_standard_ct(b"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", &mut exp_empty_256) == Some((32, 0))
+            && base64::decode_standard_ct(b"z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==", &mut exp_empty_512) == Some((64, 0))
+            && Sha256::digest(hello) == exp_hw_256
+            && Sha512::digest(hello) == exp_hw_512
+            && Sha256::digest(b"") == exp_empty_256
+            && Sha512::digest(b"") == exp_empty_512
+    };
     r.check_all(
         s,
         &[
@@ -1144,6 +1217,7 @@ fn run_rfc9530_digest_conformance(r: &mut ConformanceReport) {
             ("rfc9530_want_content_digest_weights", want_ok, "Want-Content-Digest"),
             ("rfc9530_want_repr_digest", want_repr_ok, "Want-Repr-Digest"),
             ("rfc9530_encode_helpers", enc_ok, "Digest encode helpers"),
+            ("rfc9530_sha256_sha512_official_vectors", hash_vectors_ok, "RFC 9530 SHA-256/SHA-512 hash computation for official example payloads"),
             ("rfc9530_reject_weight_gt_10", WantContentDigest::parse(b"sha-256=11").is_err(), "weight > 10 rejected"),
             ("rfc9530_reject_non_bytes_digest", ContentDigest::parse(b"sha-256=\"not-bytes\"").is_err(), "non-bytes digest rejected"),
             ("rfc9530_reject_empty_digest", ContentDigest::parse(b"").is_err(), "empty Content-Digest rejected"),
@@ -1664,7 +1738,7 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
             && vn_sink.as_slice()[1..] == exp_vn_tail;
         vi_ok && vn_ok
     };
-    let bhttp_rfc9292_exact = {
+    let binary_http_h2h3_projection_exact = {
         let cfg = marbhttp_header_secure::SecureConfig::default();
         let mut buf = Vec::new();
         let mut hdrs = Vec::new();
@@ -1728,7 +1802,7 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
         &[
             ("rfc9458_ohttp_appendix_a_wire_exact", ohttp_wire_exact, "RFC 9458 OHTTP HPKE info, key-config list & encap response exact wire bytes"),
             ("rfc9368_quic_cvn_wire_exact", quic_cvn_wire_exact, "RFC 9368 QUIC CVN version_information & VN packet exact wire bytes"),
-            ("rfc9292_binary_http_wire_exact", bhttp_rfc9292_exact, "RFC 9292 Binary HTTP request/response validation, H1 projection & varint"),
+            ("binary_http_h2h3_validation_and_h1_projection", binary_http_h2h3_projection_exact, "H2/H3 pseudo-header validation, HTTP/1.1 projection, BodyTracker & RFC 9000 varint"),
             ("url_pattern_match_and_reject_exact", url_pattern_exact, "URLPattern wildcard/query/exact match & custom-regex rejection"),
             ("rfc6266_rfc8187_content_disposition_exact", rfc6266_content_disp_exact, "RFC 6266 / RFC 8187 Content-Disposition filename* precedence & reject"),
         ],

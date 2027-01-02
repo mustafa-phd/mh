@@ -45,6 +45,7 @@ JSON_REPORT_EMITTED=0
 CURRENT_STEP="init"
 LAST_ERR_LINE=""
 LAST_ERR_CMD=""
+LAST_RECORDED_STATUS=""
 
 on_err() {
     LAST_ERR_LINE="$1"
@@ -55,7 +56,7 @@ cleanup() {
     rc=$?
     trap - EXIT ERR
     if [ "$rc" -ne 0 ] && [ "${SELF_TEST:-0}" -eq 0 ] && [ "${JSON_REPORT_EMITTED:-0}" -eq 0 ] && { [ "${EMIT_JSON:-0}" -eq 1 ] || [ -n "${REPORT_JSON_PATH:-}" ]; }; then
-        if [ "${FAIL_COUNT:-0}" -eq 0 ] && [ -n "${RESULTS_JSONL:-}" ]; then
+        if { [ "${FAIL_COUNT:-0}" -eq 0 ] || [ "${LAST_RECORDED_STATUS:-}" != "FAIL" ]; } && [ -n "${RESULTS_JSONL:-}" ]; then
             err_detail="early exit (rc=${rc}"
             if [ -n "${LAST_ERR_LINE:-}" ]; then
                 err_detail="${err_detail}, line ${LAST_ERR_LINE}"
@@ -242,6 +243,7 @@ record_result() {
     tool_name="$2"
     status="$3"
     note="$4"
+    LAST_RECORDED_STATUS="$status"
     row="$(printf '| %-16s | %-30s | [%-8s] | %s' "$cat_name" "$tool_name" "$status" "$note")"
     if [ -z "$SUMMARY_ROWS" ]; then
         SUMMARY_ROWS="$row"
@@ -578,18 +580,24 @@ compliance_summary = {k: list(by_status["verified"][k]) for k in FIELDS}
 compliance_summary["by_status"] = by_status
 compliance_summary["control_status"] = control_seen
 
+exit_code_int = int(exit_code_s)
+fail_int = max(int(fail_s), sum(1 for r in results if r["status"] == "FAIL"))
+skip_int = int(skip_s)
+if exit_code_int != 0 or fail_int > 0 or (strict_s == "1" and skip_int > 0):
+    overall_status = "fail"
+
 report = {
     "schema_version": 1,
     "tool": "bench/verify/run_security_verify.sh",
     "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "status": overall_status,
-    "exit_code": int(exit_code_s),
+    "exit_code": exit_code_int,
     "strict_mode": strict_s == "1",
     "totals": {
         "passed": int(pass_s),
         "detected": int(det_s),
-        "skipped": int(skip_s),
-        "failed": int(fail_s),
+        "skipped": skip_int,
+        "failed": fail_int,
     },
     "compliance_summary": compliance_summary,
     "results": results,

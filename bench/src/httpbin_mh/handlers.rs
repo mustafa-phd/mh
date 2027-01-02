@@ -168,6 +168,12 @@ struct ReqCtx<'a> {
     query_start: Option<usize>,
     host: Option<(usize, usize)>,
     origin_hdr: Option<(usize, usize)>,
+    content_type: Option<(usize, usize)>,
+    user_agent: Option<(usize, usize)>,
+    xff: Option<(usize, usize)>,
+    xf_proto: Option<(usize, usize)>,
+    xf_protocol: Option<(usize, usize)>,
+    xf_ssl_on: bool,
     peer_ip: &'a str,
     keep_alive: bool,
     is_head: bool,
@@ -175,7 +181,7 @@ struct ReqCtx<'a> {
     http_version: u8,
 }
 
-impl ReqCtx<'_> {
+impl<'a> ReqCtx<'a> {
     #[inline]
     fn method<'b>(&self, raw: &'b [u8]) -> &'b str {
         std::str::from_utf8(&raw[self.method.0..self.method.1]).unwrap_or("GET")
@@ -204,6 +210,34 @@ impl ReqCtx<'_> {
         self.origin_hdr.and_then(|(s, e)| std::str::from_utf8(&raw[s..e]).ok())
     }
     #[inline]
+    fn content_type_bytes<'b>(&self, raw: &'b [u8]) -> &'b [u8] {
+        self.content_type.map_or(&[], |(s, e)| &raw[s..e])
+    }
+    #[inline]
+    fn user_agent_bytes<'b>(&self, raw: &'b [u8]) -> Option<&'b [u8]> {
+        self.user_agent.map(|(s, e)| &raw[s..e])
+    }
+    #[inline]
+    fn resolved_origin<'b>(&self, raw: &'b [u8]) -> &'b str
+    where
+        'a: 'b,
+    {
+        self.xff.and_then(|(s, e)| std::str::from_utf8(&raw[s..e]).ok()).unwrap_or(self.peer_ip)
+    }
+    #[inline]
+    fn resolved_scheme<'b>(&self, raw: &'b [u8]) -> &'b str {
+        if let Some(proto) = self.xf_proto.and_then(|(s, e)| std::str::from_utf8(&raw[s..e]).ok()).filter(|s| is_valid_uri_scheme(s)) {
+            return proto;
+        }
+        if let Some(proto) = self.xf_protocol.and_then(|(s, e)| std::str::from_utf8(&raw[s..e]).ok()).filter(|s| is_valid_uri_scheme(s)) {
+            return proto;
+        }
+        if self.xf_ssl_on {
+            return "https";
+        }
+        "http"
+    }
+    #[inline]
     fn is_http10(&self) -> bool {
         self.http_version == 0
     }
@@ -221,7 +255,27 @@ pub fn dispatch(state: &mut ConnState, outcome: &SecureOutcome, peer_ip: &str, k
         None => (t_r.end, None),
     };
     let host = outcome.host.map(|s| (s.off as usize, (s.off + s.len) as usize));
-    let origin_hdr = state.req.headers_slice().iter().find(|h| h.name.get(raw).is_some_and(|n| n.eq_ignore_ascii_case(b"Origin"))).map(|h| (h.value.off as usize, (h.value.off + h.value.len) as usize));
+    let mut origin_hdr = None;
+    let mut content_type = None;
+    let mut user_agent = None;
+    let mut xff = None;
+    let mut xf_proto = None;
+    let mut xf_protocol = None;
+    let mut xf_ssl_on = false;
+    for h in state.req.headers_slice() {
+        let Some(name) = h.name.get(raw) else { continue };
+        let val_r = (h.value.off as usize, (h.value.off + h.value.len) as usize);
+        match name.len() {
+            6 if origin_hdr.is_none() && name.eq_ignore_ascii_case(b"Origin") => origin_hdr = Some(val_r),
+            10 if user_agent.is_none() && name.eq_ignore_ascii_case(b"User-Agent") => user_agent = Some(val_r),
+            12 if content_type.is_none() && name.eq_ignore_ascii_case(b"Content-Type") => content_type = Some(val_r),
+            15 if name.eq_ignore_ascii_case(b"X-Forwarded-For") && xff.is_none() => xff = Some(val_r),
+            15 if !xf_ssl_on && name.eq_ignore_ascii_case(b"X-Forwarded-Ssl") => xf_ssl_on = &raw[val_r.0..val_r.1] == b"on",
+            17 if xf_proto.is_none() && name.eq_ignore_ascii_case(b"X-Forwarded-Proto") => xf_proto = Some(val_r),
+            20 if xf_protocol.is_none() && name.eq_ignore_ascii_case(b"X-Forwarded-Protocol") => xf_protocol = Some(val_r),
+            _ => {}
+        }
+    }
     let is_head = &raw[m_r.clone()] == b"HEAD";
 
     let ctx = ReqCtx {
@@ -232,6 +286,12 @@ pub fn dispatch(state: &mut ConnState, outcome: &SecureOutcome, peer_ip: &str, k
         query_start,
         host,
         origin_hdr,
+        content_type,
+        user_agent,
+        xff,
+        xf_proto,
+        xf_protocol,
+        xf_ssl_on,
         peer_ip,
         keep_alive,
         is_head,
@@ -539,7 +599,7 @@ fn handle_dump_request(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchActio
 
 fn write_get_json(state: &mut ConnState, ctx: &ReqCtx<'_>) {
     let raw = &state.read_buf[..ctx.head_len];
-    let origin = resolve_origin(&state.req, raw, ctx.peer_ip);
+    let origin = ctx.resolved_origin(raw);
     let query = ctx.query(raw);
 
     state.json_buf.clear();
@@ -550,7 +610,7 @@ fn write_get_json(state: &mut ConnState, ctx: &ReqCtx<'_>) {
     state.json_buf.extend_from_slice(b",\n  \"origin\": ");
     write_json_str(&mut state.json_buf, origin);
     state.json_buf.extend_from_slice(b",\n  \"url\": ");
-    write_url_json(&mut state.json_buf, &state.req, raw, ctx);
+    write_url_json(&mut state.json_buf, raw, ctx);
     state.json_buf.extend_from_slice(b"\n}\n");
 }
 
@@ -571,7 +631,7 @@ fn handle_headers(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
 
 fn handle_ip(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
     let raw = &state.read_buf[..ctx.head_len];
-    let origin = resolve_origin(&state.req, raw, ctx.peer_ip);
+    let origin = ctx.resolved_origin(raw);
     state.json_buf.clear();
     state.json_buf.extend_from_slice(b"{\n  \"origin\": ");
     write_json_str(&mut state.json_buf, origin);
@@ -581,7 +641,7 @@ fn handle_ip(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
 
 fn handle_user_agent(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
     let raw = &state.read_buf[..ctx.head_len];
-    let ua = state.req.get_header(raw, b"User-Agent");
+    let ua = ctx.user_agent_bytes(raw);
     state.json_buf.clear();
     state.json_buf.extend_from_slice(b"{\n  \"user-agent\": ");
     match ua {
@@ -624,7 +684,7 @@ fn handle_anything(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
 }
 
 fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: bool, include_method: bool) {
-    let raw_ct = state.req.get_header(&state.read_buf[..ctx.head_len], b"Content-Type").unwrap_or(b"");
+    let raw_ct = ctx.content_type_bytes(&state.read_buf[..ctx.head_len]);
     let is_form_urlencoded = starts_with_ignore_ascii_case(raw_ct, b"application/x-www-form-urlencoded");
     let is_multipart = !is_form_urlencoded && starts_with_ignore_ascii_case(raw_ct, b"multipart/form-data");
 
@@ -633,11 +693,11 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
         None => &state.body_buf,
     };
     let body_len = body_bytes.len();
-    let body_utf8 = if !is_form_urlencoded && !is_multipart && body_len > 0 { std::str::from_utf8(body_bytes).ok() } else { None };
+    let body_utf8 = if !is_multipart && body_len > 0 { std::str::from_utf8(body_bytes).ok() } else { None };
 
     // Pre-size `json_buf` once for large bodies (borrowing a warm buffer from the per-worker pool)
     // to eliminate intermediate reallocations during escaping and pretty-printing.
-    let est_cap = if body_utf8.is_some() && include_json { body_len.saturating_mul(4).saturating_add(1024) } else { body_len.saturating_add(1024) };
+    let est_cap = if !is_form_urlencoded && body_utf8.is_some() && include_json { body_len.saturating_mul(4).saturating_add(1024) } else { body_len.saturating_add(1024) };
     if est_cap > state.json_buf.capacity() {
         if est_cap > MAX_IDLE_BUF_CAP {
             let old = std::mem::replace(&mut state.json_buf, take_large_buf(est_cap));
@@ -648,7 +708,7 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
     }
 
     let raw = &state.read_buf[..ctx.head_len];
-    let ct_bytes = state.req.get_header(raw, b"Content-Type").unwrap_or(b"");
+    let ct_bytes = ctx.content_type_bytes(raw);
 
     let mut form: Vec<(String, Vec<String>)> = Vec::new();
     let mut files: Vec<(String, Vec<String>)> = Vec::new();
@@ -656,7 +716,7 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
     let mut parse_as_json = false;
 
     if is_form_urlencoded {
-        if let Ok(s) = std::str::from_utf8(body_bytes) {
+        if let Some(s) = body_utf8 {
             form = parse_query_params(s);
         }
     } else if is_multipart {
@@ -672,7 +732,7 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
     }
 
     let query = ctx.query(raw);
-    let origin = resolve_origin(&state.req, raw, ctx.peer_ip);
+    let origin = ctx.resolved_origin(raw);
     let out = &mut state.json_buf;
     out.clear();
     out.extend_from_slice(b"{\n  \"args\": ");
@@ -682,7 +742,7 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
         out.extend_from_slice(b"\"data:application/octet-stream;base64,");
         write_base64_bytes(body_bytes, out);
         out.push(b'"');
-    } else if let Some(s) = body_utf8 {
+    } else if !is_form_urlencoded && let Some(s) = body_utf8 {
         write_json_str(out, s);
     } else {
         out.extend_from_slice(b"\"\"");
@@ -714,7 +774,7 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
     out.extend_from_slice(b",\n  \"origin\": ");
     write_json_str(out, origin);
     out.extend_from_slice(b",\n  \"url\": ");
-    write_url_json(out, &state.req, raw, ctx);
+    write_url_json(out, raw, ctx);
     out.extend_from_slice(b"\n}\n");
 }
 
@@ -735,7 +795,7 @@ enum Compression {
 
 fn handle_compressed(state: &mut ConnState, ctx: &ReqCtx<'_>, kind: Compression) -> DispatchAction {
     let raw = &state.read_buf[..ctx.head_len];
-    let origin = resolve_origin(&state.req, raw, ctx.peer_ip);
+    let origin = ctx.resolved_origin(raw);
     let query = ctx.query(raw);
 
     let (flag_key, encoding_hdr, flag_after_origin) = match kind {
@@ -852,13 +912,13 @@ fn handle_stream_bytes(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> Dis
 fn handle_stream_json(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize) -> DispatchAction {
     let count = n.min(MAX_STREAM_LINES);
     let raw = &state.read_buf[..ctx.head_len];
-    let origin = resolve_origin(&state.req, raw, ctx.peer_ip);
+    let origin = ctx.resolved_origin(raw);
     let query = ctx.query(raw);
 
     state.json_buf.clear();
     for i in 0..count {
         state.json_buf.extend_from_slice(b"{\"url\": ");
-        write_url_json(&mut state.json_buf, &state.req, raw, ctx);
+        write_url_json(&mut state.json_buf, raw, ctx);
         state.json_buf.extend_from_slice(b", \"args\": ");
         write_query_args_json(&mut state.json_buf, query, None);
         state.json_buf.extend_from_slice(b", \"headers\": ");
@@ -1933,7 +1993,7 @@ fn handle_redirect(state: &mut ConnState, ctx: &ReqCtx<'_>, n: usize, kind: Redi
         };
     }
     let host = ctx.host(&state.read_buf);
-    let scheme = resolve_scheme(&state.req, &state.read_buf[..ctx.head_len]);
+    let scheme = ctx.resolved_scheme(&state.read_buf[..ctx.head_len]);
     let loc = if n <= 1 { format!("{scheme}://{host}/get") } else { format!("{scheme}://{host}/absolute-redirect/{}", n - 1) };
     send_redirect_html(state, ctx, 302, &loc, &[])
 }
@@ -2239,21 +2299,11 @@ fn is_secure_request(state: &ConnState) -> bool {
     resolve_scheme(&state.req, &state.read_buf) == "https"
 }
 
-#[inline]
-fn resolve_origin<'a>(req: &RequestN<64>, raw: &'a [u8], peer_ip: &'a str) -> &'a str {
-    if let Some(xff) = req.get_header(raw, b"X-Forwarded-For")
-        && let Ok(s) = std::str::from_utf8(xff)
-    {
-        return s;
-    }
-    peer_ip
-}
-
 /// Streams the full request URL as a JSON string directly into `out` with zero heap allocation
 /// on the common ASCII / non-percent-encoded path.
 #[inline]
-fn write_url_json(out: &mut Vec<u8>, req: &RequestN<64>, raw: &[u8], ctx: &ReqCtx<'_>) {
-    let scheme = resolve_scheme(req, raw);
+fn write_url_json(out: &mut Vec<u8>, raw: &[u8], ctx: &ReqCtx<'_>) {
+    let scheme = ctx.resolved_scheme(raw);
     let host = ctx.host(raw);
     let path_iri = uri_to_iri_part_cow(ctx.path(raw), false);
     let query = ctx.query(raw);

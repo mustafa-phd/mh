@@ -80,12 +80,8 @@ for codec_feat in $MH_BODY_CODEC_FEATURES; do
     run_cargo --no-default-features --features "$codec_feat" --lib --tests -p marbhttp-body
     run_cargo --no-default-features --features "$codec_feat" --lib --tests -p marbhttp-body-secure
 done
-for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES $MH_HEADER_SECURE_PAIRWISE_FEATURES; do
-    cargo check --no-default-features --features "$hs_feat" --lib --tests -p marbhttp-header-secure
-done
-for h3_feat in $MH_H3_SLICE_FEATURES; do
-    cargo check --no-default-features --features "$h3_feat" --lib --tests -p marbhttp-h3
-done
+mh_check_header_secure_feature_matrix
+mh_check_h3_slice_features
 
 if [ "$CHECK_ONLY" -eq 0 ] && [ "$SKIP_DOC" -eq 0 ]; then
     printf '[no_std] 4/4 parallel --no-default-features doctests\n'

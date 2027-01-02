@@ -83,6 +83,8 @@ struct E2eCli {
     warmup: usize,
     concurrency: usize,
     h2_in_flight: usize,
+    h3_in_flight: usize,
+    workload: Option<String>,
     server_threads: usize,
     target_rps: usize,
     transport: TcpTransport,
@@ -101,6 +103,8 @@ impl Default for E2eCli {
             warmup: 32,
             concurrency: 4,
             h2_in_flight: 8,
+            h3_in_flight: 8,
+            workload: None,
             server_threads: 2,
             target_rps: 0,
             transport: TcpTransport::Auto,
@@ -116,6 +120,7 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
     let mut warmup_set = false;
     let mut conc_set = false;
     let mut h2_inflight_set = false;
+    let mut h3_inflight_set = false;
     let mut srv_threads_set = false;
     parse_flags(args, |a, i, fl, inl| match fl {
         "-h" | "--help" if inl.is_none() => {
@@ -154,6 +159,21 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
             h2_inflight_set = true;
             Ok(())
         }
+        "--h3-in-flight" => {
+            cli.h3_in_flight = parse_usize_flag(a, i, fl, inl, 1)?;
+            h3_inflight_set = true;
+            Ok(())
+        }
+        "--workload" => {
+            let val = take_flag_val(a, i, fl, inl)?;
+            for item in val.split(',') {
+                if !matches!(item, "all" | "h3-1rtt" | "h3" | "h3-0rtt" | "0rtt" | "h3-dgram" | "dgram" | "wt" | "webtransport") {
+                    return Err(format!("invalid --workload item '{item}'"));
+                }
+            }
+            cli.workload = Some(val.to_string());
+            Ok(())
+        }
         "--server-threads" => {
             cli.server_threads = parse_usize_flag(a, i, fl, inl, 1)?;
             srv_threads_set = true;
@@ -189,6 +209,9 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
         }
         if !h2_inflight_set {
             cli.h2_in_flight = 4;
+        }
+        if !h3_inflight_set {
+            cli.h3_in_flight = 4;
         }
         if !srv_threads_set {
             cli.server_threads = 2;
@@ -1591,6 +1614,481 @@ mod linux_transport {
             let _ = h.join();
         }
     }
+
+    struct H2cProxyClient {
+        stream: TcpStream,
+        conn: marbhttp_h2::H2Connection,
+        preface_done: bool,
+        rbuf: Vec<u8>,
+        filled: usize,
+        wbuf: Vec<u8>,
+        woff: usize,
+        want_w: bool,
+        peer_closed: bool,
+        close_conn: bool,
+        stream_paths: HashMap<u32, String>,
+        pending_reqs: VecDeque<(u32, Vec<u8>)>,
+        in_flight_ups: HashMap<u64, u32>,
+        pending_tx: HashMap<u32, (Vec<u8>, usize)>,
+    }
+
+    impl H2cProxyClient {
+        fn flush_pending_tx(&mut self) {
+            if self.pending_tx.is_empty() {
+                return;
+            }
+            let sids: Vec<u32> = self.pending_tx.keys().copied().collect();
+            for sid in sids {
+                let mut done = false;
+                if let Some((body, off)) = self.pending_tx.get_mut(&sid) {
+                    if let Ok((n, _)) = self.conn.send_data_partial(sid, &body[*off..], true, &mut self.wbuf) {
+                        *off += n;
+                        if *off >= body.len() {
+                            done = true;
+                        }
+                    } else {
+                        done = true;
+                    }
+                }
+                if done {
+                    self.pending_tx.remove(&sid);
+                }
+            }
+        }
+    }
+
+    struct H2cProxyUpstream {
+        stream: TcpStream,
+        owner: Option<(u64, u32)>,
+        wbuf: Vec<u8>,
+        woff: usize,
+        rbuf: Vec<u8>,
+        filled: usize,
+        resp: SpanResp,
+        want_w: bool,
+        connecting: bool,
+    }
+
+    fn run_h2c_proxy_epoll_worker(listener: TcpListener, stop: Option<Arc<AtomicBool>>, up_addr: std::net::SocketAddr) {
+        if listener.set_nonblocking(true).is_err() {
+            return;
+        }
+        let Ok(ep) = Epoll::new() else { return };
+        if ep.add(listener.as_raw_fd(), EPOLLIN, 0).is_err() {
+            return;
+        }
+        let max_frame_size = H2Config::default().max_frame_size as usize;
+        let mut clients: ConnSlab<H2cProxyClient> = ConnSlab::with_capacity(64);
+        let mut upstreams: ConnSlab<H2cProxyUpstream> = ConnSlab::with_capacity(128);
+        let mut idle_upstreams: Vec<u64> = Vec::with_capacity(64);
+        let mut free_req_bufs: Vec<Vec<u8>> = Vec::with_capacity(64);
+        let mut events = [EpollEvent { events: 0, data: 0 }; 64];
+
+        let dispatch_pending = |cli_tok: u64, cli: &mut H2cProxyClient, upstreams: &mut ConnSlab<H2cProxyUpstream>, idle_upstreams: &mut Vec<u64>, free_req_bufs: &mut Vec<Vec<u8>>| -> bool {
+            'req: while let Some((sid, mut fwd_req)) = cli.pending_reqs.pop_front() {
+                while let Some(up_tok) = idle_upstreams.pop() {
+                    let Some(up) = upstreams.get_mut(up_tok) else {
+                        continue;
+                    };
+                    up.wbuf.clear();
+                    std::mem::swap(&mut up.wbuf, &mut fwd_req);
+                    up.woff = 0;
+                    up.filled = 0;
+                    if flush_nonblocking(&mut up.stream, &mut up.wbuf, &mut up.woff) {
+                        let want_w = up.woff < up.wbuf.len();
+                        let mod_ok = if want_w != up.want_w {
+                            up.want_w = want_w;
+                            let mut mask = EPOLLIN | EPOLLRDHUP;
+                            if want_w {
+                                mask |= EPOLLOUT;
+                            }
+                            ep.modify(up.stream.as_raw_fd(), mask, up_tok | UPSTREAM_TOKEN_BIT).is_ok()
+                        } else {
+                            true
+                        };
+                        if mod_ok {
+                            up.owner = Some((cli_tok, sid));
+                            cli.in_flight_ups.insert(up_tok, sid);
+                            if free_req_bufs.len() < 128 {
+                                free_req_bufs.push(fwd_req);
+                            }
+                            continue 'req;
+                        }
+                    }
+                    std::mem::swap(&mut up.wbuf, &mut fwd_req);
+                    ep.del(up.stream.as_raw_fd());
+                    upstreams.remove(up_tok);
+                }
+                let Ok((mut stream, connected)) = connect_nonblocking(up_addr) else {
+                    let _ = cli.conn.send_rst_stream(sid, ErrorCode::InternalError, &mut cli.wbuf);
+                    continue;
+                };
+                let mut woff = 0usize;
+                let (connecting, want_w) = if connected {
+                    if !flush_nonblocking(&mut stream, &mut fwd_req, &mut woff) {
+                        let _ = cli.conn.send_rst_stream(sid, ErrorCode::InternalError, &mut cli.wbuf);
+                        continue;
+                    }
+                    (false, woff < fwd_req.len())
+                } else {
+                    (true, true)
+                };
+                let fd = stream.as_raw_fd();
+                let mut mask = EPOLLIN | EPOLLRDHUP;
+                if want_w {
+                    mask |= EPOLLOUT;
+                }
+                let up_tok = upstreams.insert(H2cProxyUpstream { stream, owner: Some((cli_tok, sid)), wbuf: fwd_req, woff, rbuf: vec![0u8; 2048], filled: 0, resp: SpanResp::default(), want_w, connecting });
+                if ep.add(fd, mask, up_tok | UPSTREAM_TOKEN_BIT).is_err() {
+                    upstreams.remove(up_tok);
+                    let _ = cli.conn.send_rst_stream(sid, ErrorCode::InternalError, &mut cli.wbuf);
+                    continue;
+                }
+                cli.in_flight_ups.insert(up_tok, sid);
+            }
+            true
+        };
+
+        while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
+            let Ok(n) = ep.wait(&mut events, 25) else { break };
+            for ev in &events[..n] {
+                let tok = ev.data;
+                if tok == 0 {
+                    loop {
+                        match listener.accept() {
+                            Ok((st, _)) => {
+                                if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+                                    break;
+                                }
+                                let _ = st.set_nodelay(true);
+                                if st.set_nonblocking(true).is_err() {
+                                    continue;
+                                }
+                                let conn = H2Connection::new(H2Config::default());
+                                let wbuf = Vec::with_capacity(4096);
+                                let cfd = st.as_raw_fd();
+                                let cli_tok = clients.insert(H2cProxyClient {
+                                    stream: st,
+                                    conn,
+                                    preface_done: false,
+                                    rbuf: vec![0u8; 8192],
+                                    filled: 0,
+                                    wbuf,
+                                    woff: 0,
+                                    want_w: false,
+                                    peer_closed: false,
+                                    close_conn: false,
+                                    stream_paths: HashMap::new(),
+                                    pending_reqs: VecDeque::with_capacity(8),
+                                    in_flight_ups: HashMap::new(),
+                                    pending_tx: HashMap::new(),
+                                });
+                                if ep.add(cfd, EPOLLIN | EPOLLRDHUP, cli_tok).is_err() {
+                                    clients.remove(cli_tok);
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => return,
+                        }
+                    }
+                    continue;
+                }
+
+                let ev_bits = ev.events;
+                if (tok & UPSTREAM_TOKEN_BIT) == 0 {
+                    let mut alive = true;
+                    if let Some(cli) = clients.get_mut(tok) {
+                        if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
+                            alive = false;
+                        }
+                        if alive && (ev_bits & (EPOLLIN | EPOLLRDHUP)) != 0 {
+                            let (ok, closed) = read_into_buf(&mut cli.stream, &mut cli.rbuf, &mut cli.filled);
+                            if !ok {
+                                alive = false;
+                            } else {
+                                cli.peer_closed |= closed;
+                                let mut pos = 0usize;
+                                if !cli.preface_done && cli.filled >= CLIENT_PREFACE.len() {
+                                    if cli.conn.feed_preface(&cli.rbuf[..CLIENT_PREFACE.len()]).is_err() {
+                                        let _ = cli.conn.send_goaway(cli.conn.last_remote_stream_id(), ErrorCode::ProtocolError, b"h2c-proxy", &mut cli.wbuf);
+                                        let _ = flush_nonblocking(&mut cli.stream, &mut cli.wbuf, &mut cli.woff);
+                                        alive = false;
+                                    } else {
+                                        pos = CLIENT_PREFACE.len();
+                                        cli.preface_done = true;
+                                        if cli.conn.send_local_settings(&mut cli.wbuf).is_err() {
+                                            alive = false;
+                                        }
+                                    }
+                                }
+                                if alive && cli.preface_done {
+                                    while cli.filled - pos >= 9 {
+                                        let b = &cli.rbuf[pos..pos + 9];
+                                        let payload_len = ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize);
+                                        if payload_len > max_frame_size {
+                                            let _ = cli.conn.send_goaway(cli.conn.last_remote_stream_id(), ErrorCode::FrameSizeError, b"h2c-proxy", &mut cli.wbuf);
+                                            cli.close_conn = true;
+                                            break;
+                                        }
+                                        let frame_len = 9 + payload_len;
+                                        if cli.filled - pos < frame_len {
+                                            break;
+                                        }
+                                        match cli.conn.feed_frame(&cli.rbuf[pos..pos + frame_len]) {
+                                            Ok((H2Event::Settings { ack: false }, _)) => {
+                                                let _ = cli.conn.send_settings_ack(&mut cli.wbuf);
+                                            }
+                                            Ok((H2Event::Ping { ack: false, opaque_data }, _)) => {
+                                                let _ = cli.conn.send_ping(opaque_data, true, &mut cli.wbuf);
+                                            }
+                                            Ok((H2Event::WindowUpdate { .. }, _)) => {
+                                                cli.flush_pending_tx();
+                                            }
+                                            Ok((H2Event::RequestHeaders { stream_id, head, end_stream }, _)) => {
+                                                let path = head.path(cli.conn.header_scratch()).and_then(|p| std::str::from_utf8(p).ok()).unwrap_or("/health").to_string();
+                                                if end_stream {
+                                                    let mut fwd = free_req_bufs.pop().unwrap_or_else(|| Vec::with_capacity(128 + path.len()));
+                                                    fwd.clear();
+                                                    let _ = write!(fwd, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
+                                                    cli.pending_reqs.push_back((stream_id, fwd));
+                                                } else {
+                                                    cli.stream_paths.insert(stream_id, path);
+                                                }
+                                            }
+                                            Ok((H2Event::Data { stream_id, end_stream: true, .. }, _)) | Ok((H2Event::Trailers { stream_id }, _)) => {
+                                                let path = cli.stream_paths.remove(&stream_id).unwrap_or_else(|| "/health".to_string());
+                                                let mut fwd = free_req_bufs.pop().unwrap_or_else(|| Vec::with_capacity(128 + path.len()));
+                                                fwd.clear();
+                                                let _ = write!(fwd, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
+                                                cli.pending_reqs.push_back((stream_id, fwd));
+                                            }
+                                            Ok((H2Event::RstStream { stream_id, .. }, _)) => {
+                                                cli.stream_paths.remove(&stream_id);
+                                                cli.pending_tx.remove(&stream_id);
+                                            }
+                                            Ok((H2Event::GoAway { .. }, _)) => {
+                                                cli.close_conn = true;
+                                                pos += frame_len;
+                                                break;
+                                            }
+                                            Ok(_) => {}
+                                            Err(err) if err.scope() == ErrorScope::Stream => {
+                                                if let Some(se) = cli.conn.take_last_stream_error() {
+                                                    let _ = cli.conn.send_rst_stream(se.stream_id, se.error_code, &mut cli.wbuf);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = cli.conn.send_goaway(cli.conn.last_remote_stream_id(), err.error_code(), b"h2c-proxy", &mut cli.wbuf);
+                                                cli.close_conn = true;
+                                                pos += frame_len;
+                                                break;
+                                            }
+                                        }
+                                        pos += frame_len;
+                                    }
+                                    consume_buf(&mut cli.rbuf, &mut cli.filled, pos);
+                                    if alive {
+                                        let _ = dispatch_pending(tok, cli, &mut upstreams, &mut idle_upstreams, &mut free_req_bufs);
+                                    }
+                                }
+                            }
+                        }
+                        if alive && !cli.wbuf.is_empty() && !flush_nonblocking(&mut cli.stream, &mut cli.wbuf, &mut cli.woff) {
+                            alive = false;
+                        }
+                        if alive {
+                            let want_w = cli.woff < cli.wbuf.len();
+                            if (cli.peer_closed || cli.close_conn) && !want_w && cli.in_flight_ups.is_empty() && cli.pending_reqs.is_empty() && cli.pending_tx.is_empty() {
+                                alive = false;
+                            } else if want_w != cli.want_w {
+                                cli.want_w = want_w;
+                                let mut mask = EPOLLIN | EPOLLRDHUP;
+                                if want_w {
+                                    mask |= EPOLLOUT;
+                                }
+                                if ep.modify(cli.stream.as_raw_fd(), mask, tok).is_err() {
+                                    alive = false;
+                                }
+                            }
+                        }
+                    }
+                    if !alive && let Some(mut cli) = clients.remove(tok) {
+                        ep.del(cli.stream.as_raw_fd());
+                        while let Some((_, buf)) = cli.pending_reqs.pop_front() {
+                            if free_req_bufs.len() < 128 {
+                                free_req_bufs.push(buf);
+                            }
+                        }
+                        for (up_tok, _) in cli.in_flight_ups.drain() {
+                            if let Some(up) = upstreams.remove(up_tok) {
+                                ep.del(up.stream.as_raw_fd());
+                            }
+                        }
+                    }
+                } else {
+                    let up_tok = tok & !UPSTREAM_TOKEN_BIT;
+                    let mut remove_up = false;
+                    let mut done_owner: Option<(u64, u32, bool)> = None;
+                    if let Some(up) = upstreams.get_mut(up_tok) {
+                        if let Some((cli_tok, sid)) = up.owner {
+                            let mut up_alive = true;
+                            let mut body_span: Option<(usize, usize, usize)> = None;
+                            if up.connecting {
+                                if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 {
+                                    up_alive = false;
+                                } else if (ev_bits & EPOLLOUT) != 0 {
+                                    if check_socket_error(up.stream.as_raw_fd()).is_err() {
+                                        up_alive = false;
+                                    } else {
+                                        up.connecting = false;
+                                        if !flush_nonblocking(&mut up.stream, &mut up.wbuf, &mut up.woff) {
+                                            up_alive = false;
+                                        }
+                                    }
+                                }
+                            } else {
+                                if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
+                                    up_alive = false;
+                                }
+                                if up_alive && (ev_bits & EPOLLOUT) != 0 && !flush_nonblocking(&mut up.stream, &mut up.wbuf, &mut up.woff) {
+                                    up_alive = false;
+                                }
+                            }
+                            if up_alive && !up.connecting && (ev_bits & (EPOLLIN | EPOLLRDHUP)) != 0 {
+                                let (ok, closed) = read_into_buf(&mut up.stream, &mut up.rbuf, &mut up.filled);
+                                if !ok {
+                                    up_alive = false;
+                                } else {
+                                    match parse_complete_upstream_body(&up.rbuf[..up.filled], &mut up.resp) {
+                                        Ok(Some(span)) => body_span = Some(span),
+                                        Ok(None) if closed => up_alive = false,
+                                        Ok(None) => {}
+                                        Err(()) => up_alive = false,
+                                    }
+                                }
+                            }
+                            if let Some((body_start, body_end, consumed)) = body_span {
+                                let mut cli_ok = true;
+                                if let Some(cli) = clients.get_mut(cli_tok) {
+                                    let body = &up.rbuf[body_start..body_end];
+                                    if cli.conn.send_response(sid, &[(b":status", b"200"), (b"content-type", b"application/json")], false, &mut cli.wbuf).is_ok()
+                                        && let Ok((sent, _)) = cli.conn.send_data_partial(sid, body, true, &mut cli.wbuf)
+                                        && sent < body.len()
+                                    {
+                                        cli.pending_tx.insert(sid, (body.to_vec(), sent));
+                                    }
+                                    cli_ok = flush_nonblocking(&mut cli.stream, &mut cli.wbuf, &mut cli.woff);
+                                }
+                                consume_buf(&mut up.rbuf, &mut up.filled, consumed);
+                                up.owner = None;
+                                if up.want_w {
+                                    up.want_w = false;
+                                    if ep.modify(up.stream.as_raw_fd(), EPOLLIN | EPOLLRDHUP, tok).is_err() {
+                                        remove_up = true;
+                                    }
+                                }
+                                if !remove_up && idle_upstreams.len() < 64 {
+                                    idle_upstreams.push(up_tok);
+                                } else {
+                                    remove_up = true;
+                                }
+                                if remove_up {
+                                    ep.del(up.stream.as_raw_fd());
+                                }
+                                done_owner = Some((cli_tok, sid, cli_ok));
+                            } else if !up_alive {
+                                ep.del(up.stream.as_raw_fd());
+                                remove_up = true;
+                                done_owner = Some((cli_tok, sid, false));
+                            } else {
+                                let want_w = up.connecting || up.woff < up.wbuf.len();
+                                if want_w != up.want_w {
+                                    up.want_w = want_w;
+                                    let mut mask = EPOLLIN | EPOLLRDHUP;
+                                    if want_w {
+                                        mask |= EPOLLOUT;
+                                    }
+                                    if ep.modify(up.stream.as_raw_fd(), mask, tok).is_err() {
+                                        ep.del(up.stream.as_raw_fd());
+                                        remove_up = true;
+                                        done_owner = Some((cli_tok, sid, false));
+                                    }
+                                }
+                            }
+                        } else {
+                            let closed_or_err = (ev_bits & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0;
+                            if closed_or_err || !read_into_buf(&mut up.stream, &mut up.rbuf, &mut up.filled).0 || up.filled == 0 {
+                                ep.del(up.stream.as_raw_fd());
+                                remove_up = true;
+                            }
+                        }
+                    }
+                    if remove_up {
+                        upstreams.remove(up_tok);
+                    }
+                    if let Some((cli_tok, sid, ok)) = done_owner {
+                        let mut cli_alive = true;
+                        if let Some(cli) = clients.get_mut(cli_tok) {
+                            cli.in_flight_ups.remove(&up_tok);
+                            if !ok {
+                                let _ = cli.conn.send_rst_stream(sid, ErrorCode::InternalError, &mut cli.wbuf);
+                                if !flush_nonblocking(&mut cli.stream, &mut cli.wbuf, &mut cli.woff) {
+                                    cli_alive = false;
+                                }
+                            }
+                            if cli_alive {
+                                let _ = dispatch_pending(cli_tok, cli, &mut upstreams, &mut idle_upstreams, &mut free_req_bufs);
+                                let want_w = cli.woff < cli.wbuf.len();
+                                if (cli.peer_closed || cli.close_conn) && !want_w && cli.in_flight_ups.is_empty() && cli.pending_reqs.is_empty() && cli.pending_tx.is_empty() {
+                                    cli_alive = false;
+                                } else if want_w != cli.want_w {
+                                    cli.want_w = want_w;
+                                    let mut mask = EPOLLIN | EPOLLRDHUP;
+                                    if want_w {
+                                        mask |= EPOLLOUT;
+                                    }
+                                    if ep.modify(cli.stream.as_raw_fd(), mask, cli_tok).is_err() {
+                                        cli_alive = false;
+                                    }
+                                }
+                            }
+                        }
+                        if !cli_alive && let Some(mut cli) = clients.remove(cli_tok) {
+                            ep.del(cli.stream.as_raw_fd());
+                            while let Some((_, buf)) = cli.pending_reqs.pop_front() {
+                                if free_req_bufs.len() < 128 {
+                                    free_req_bufs.push(buf);
+                                }
+                            }
+                            for (u2, _) in cli.in_flight_ups.drain() {
+                                if let Some(up2) = upstreams.remove(u2) {
+                                    ep.del(up2.stream.as_raw_fd());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn serve_h2c_proxy_epoll_loop(listener: TcpListener, server_threads: usize, stop: Option<Arc<AtomicBool>>, up_addr: std::net::SocketAddr) {
+        let threads = server_threads.max(1);
+        if threads == 1 {
+            run_h2c_proxy_epoll_worker(listener, stop, up_addr);
+            return;
+        }
+        let listeners = split_reuseport_listeners(listener, threads);
+        let mut handles = Vec::with_capacity(listeners.len());
+        for l in listeners {
+            let s = stop.as_ref().map(Arc::clone);
+            handles.push(thread::spawn(move || run_h2c_proxy_epoll_worker(l, s, up_addr)));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    }
 }
 
 fn serve_h1_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
@@ -1876,6 +2374,12 @@ fn serve_h2c_proxy_conn(mut cli: TcpStream, up_addr: SocketAddr, pool: &Mutex<Ve
 fn serve_h2c_proxy_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
     let Some(upstream) = UpstreamOriginHandle::spawn(server_threads, transport, stop.as_ref().map(Arc::clone)) else { return };
     let up_addr = upstream.addr;
+    #[cfg(target_os = "linux")]
+    if transport.use_epoll() {
+        linux_transport::serve_h2c_proxy_epoll_loop(listener, server_threads, stop.clone(), up_addr);
+        upstream.shutdown(stop);
+        return;
+    }
     let pool_srv = Arc::clone(&upstream.pool);
     serve_tcp_multithreaded(listener, server_threads, stop.clone(), move |cli| {
         serve_h2c_proxy_conn(cli, up_addr, &pool_srv);
@@ -2138,6 +2642,12 @@ fn h2_process_buffered_frames(cli: &mut marbhttp_h2::H2Connection, raw_rx: &mut 
                     }
                     completed += 1;
                 }
+            }
+            H2Event::GoAway { error_code, .. } => {
+                return Err(format!("h2 server sent GOAWAY ({error_code:?})"));
+            }
+            H2Event::RstStream { stream_id, error_code } => {
+                return Err(format!("h2 server sent RST_STREAM on stream {stream_id} ({error_code:?})"));
             }
             _ => {}
         }
@@ -3148,6 +3658,8 @@ fn run_all(cfg: RunCfg, rattle_corpus: bool) -> Result<Vec<BenchMetric>, String>
 
 fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
     let allocator = if cfg!(feature = "mimalloc") { "mimalloc" } else { "system" };
+    let peak_rss_kib = metrics.iter().map(|m| m.server_rss_kib.max(m.client_rss_kib)).max().unwrap_or(0).max(read_proc_rss_kib(None));
+    let peak_pss_kib = metrics.iter().map(|m| m.server_pss_kib.max(m.client_pss_kib)).max().unwrap_or(0).max(read_proc_pss_kib(None));
     let mut out = String::with_capacity(1536);
     let _ = write!(
         out,
@@ -3165,8 +3677,8 @@ fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
         cli.transport.resolved_label(),
         cli.udp_offload && cfg!(target_os = "linux"),
         allocator,
-        read_proc_rss_kib(None),
-        read_proc_pss_kib(None)
+        peak_rss_kib,
+        peak_pss_kib
     );
     for (i, m) in metrics.iter().enumerate() {
         if i > 0 {
@@ -3293,6 +3805,8 @@ mod tests {
                 warmup: 4,
                 concurrency: 2,
                 h2_in_flight: 4,
+                h3_in_flight: 4,
+                workload: None,
                 server_threads: 2,
                 target_rps: 0,
                 transport: TcpTransport::Auto,
@@ -3301,7 +3815,24 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_cli(["--iters", "50", "--warmup", "0", "--concurrency=3", "--h2-in-flight=16", "--server-threads", "4", "--target-rps", "500", "--transport", "blocking", "--no-udp-offload"]).unwrap(),
+            parse_cli([
+                "--iters",
+                "50",
+                "--warmup",
+                "0",
+                "--concurrency=3",
+                "--h2-in-flight=16",
+                "--h3-in-flight=12",
+                "--workload=h3-1rtt,wt",
+                "--server-threads",
+                "4",
+                "--target-rps",
+                "500",
+                "--transport",
+                "blocking",
+                "--no-udp-offload"
+            ])
+            .unwrap(),
             E2eCli {
                 help: false,
                 json: false,
@@ -3311,6 +3842,8 @@ mod tests {
                 warmup: 0,
                 concurrency: 3,
                 h2_in_flight: 16,
+                h3_in_flight: 12,
+                workload: Some("h3-1rtt,wt".to_string()),
                 server_threads: 4,
                 target_rps: 500,
                 transport: TcpTransport::Blocking,
@@ -3318,6 +3851,8 @@ mod tests {
                 serve: None,
             }
         );
+        assert!(parse_cli(["--h3-in-flight", "0"]).is_err());
+        assert!(parse_cli(["--workload", "unknown-wl"]).is_err());
         assert_eq!(parse_cli(["--transport=epoll"]).unwrap().transport, TcpTransport::Epoll);
         assert!(parse_cli(["--transport", "invalid"]).is_err());
         assert!(parse_cli(["--iters", "0"]).is_err());

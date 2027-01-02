@@ -153,15 +153,23 @@ mh_run_httpbin_test_suite() {
         fi
     }
 
-    if [ -n "${HTTPBIN_TEST_PYTHON:-}" ] && [ -x "${HTTPBIN_TEST_PYTHON}" ] && "${HTTPBIN_TEST_PYTHON}" -B -c 'import requests, werkzeug' >/dev/null 2>&1; then
+    _has_test_deps() {
+        "$1" -B -c 'import requests, werkzeug
+try:
+    from compression import zstd
+except ImportError:
+    from backports import zstd' >/dev/null 2>&1
+    }
+
+    if [ -n "${HTTPBIN_TEST_PYTHON:-}" ] && [ -x "${HTTPBIN_TEST_PYTHON}" ] && _has_test_deps "${HTTPBIN_TEST_PYTHON}"; then
         _exec_suite "${HTTPBIN_TEST_PYTHON}"
         return $?
     fi
-    if [ -x "$_venv_py" ] && "$_venv_py" -B -c 'import requests, werkzeug' >/dev/null 2>&1; then
+    if [ -x "$_venv_py" ] && _has_test_deps "$_venv_py"; then
         _exec_suite "$_venv_py"
         return $?
     fi
-    if command -v python3 >/dev/null 2>&1 && python3 -B -c 'import requests, werkzeug' >/dev/null 2>&1; then
+    if command -v python3 >/dev/null 2>&1 && _has_test_deps python3; then
         _exec_suite python3
         return $?
     fi
@@ -186,7 +194,7 @@ mh_run_httpbin_judge_suite() {
     command -v python3 >/dev/null 2>&1 || return 2
 
     (
-        _ref_url="${HTTPBIN_REF_URL:-}"
+        _ref_url="${HTTPBIN_REF_URL:-${MH_REF_HTTPBIN_URL:-}}"
         _ref_pid=""
         _cleanup_ref() {
             if [ -n "$_ref_pid" ]; then
@@ -448,4 +456,48 @@ mh_resolve_qemu_aarch64_bin() {
 
 mh_has_aarch64_linker() {
     command -v aarch64-linux-gnu-gcc >/dev/null 2>&1
+}
+
+mh_missing_quiche_build_tools() {
+    _missing=""
+    for _tool in cmake clang perl go; do
+        if ! command -v "$_tool" >/dev/null 2>&1; then
+            _missing="${_missing:+${_missing}, }${_tool}"
+        fi
+    done
+    printf '%s\n' "$_missing"
+}
+
+mh_check_header_secure_feature_matrix() {
+    for _hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES $MH_HEADER_SECURE_PAIRWISE_FEATURES; do
+        cargo check --no-default-features --features "$_hs_feat" --lib --tests -p marbhttp-header-secure || return $?
+    done
+}
+
+mh_check_h3_slice_features() {
+    for _h3_feat in $MH_H3_SLICE_FEATURES; do
+        cargo check --no-default-features --features "$_h3_feat" --lib --tests -p marbhttp-h3 || return $?
+    done
+}
+
+mh_run_header_simd_matrix() {
+    _tag="${1:-compliance}"
+    _target_dir="${2:-${CARGO_TARGET_DIR:-target}}"
+    _target_dir="${_target_dir%/}"
+    case "$(uname -m)" in
+        x86_64|amd64)
+            printf '[%s] SIMD matrix: x86_64 scalar, v2, v3, avx2-nobmi, avx512, simd-tier-override\n' "$_tag"
+            RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir "${_target_dir}/simd-scalar" || return $?
+            RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir "${_target_dir}/simd-v2" || return $?
+            RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir "${_target_dir}/simd-v3" || return $?
+            RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir "${_target_dir}/simd-avx2-nobmi" || return $?
+            RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir "${_target_dir}/simd-avx512" || return $?
+            RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --features simd-tier-override --tests --target-dir "${_target_dir}/simd-override"
+            ;;
+        aarch64|arm64)
+            printf '[%s] SIMD matrix: aarch64 NEON + simd-tier-override\n' "$_tag"
+            RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --tests --target-dir "${_target_dir}/simd-neon" || return $?
+            RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --features simd-tier-override --tests --target-dir "${_target_dir}/simd-override"
+            ;;
+    esac
 }

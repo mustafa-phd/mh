@@ -36,7 +36,7 @@ const BODY_READ_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK_META_BYTES: usize = 256 * 1024;
 const INITIAL_RESP_CAP: usize = 2 * 1024;
 const INITIAL_JSON_CAP: usize = 2 * 1024;
-pub(crate) const MAX_IDLE_BUF_CAP: usize = 512 * 1024;
+pub(crate) const MAX_IDLE_BUF_CAP: usize = 16 * 1024;
 const MAX_POOL_BUFS: usize = 8;
 const MAX_POOLED_BUF_CAP: usize = 1024 * 1024;
 const MAX_POOL_SIZE: usize = 128;
@@ -520,8 +520,47 @@ fn default_worker_count() -> usize {
     }
 }
 
+#[cfg(unix)]
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SIGNAL_STOP.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_shutdown_signal_handlers() {
+    SIGNAL_STOP.store(false, Ordering::Relaxed);
+    // SAFETY: `handle_shutdown_signal` only executes an async-signal-safe atomic store.
+    // `sigaction` is called with zeroed `sa_mask` and `sa_flags = 0` (no SA_RESTART) so
+    // `epoll_wait`/`kqueue`/`poll` wakes immediately on SIGTERM/SIGINT for clean shutdown
+    // (allowing LLVM PGO atexit handlers to flush `.profraw` files).
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+#[inline]
+fn stop_requested(stop: Option<&Arc<AtomicBool>>) -> bool {
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return true;
+    }
+    #[cfg(unix)]
+    if SIGNAL_STOP.load(Ordering::Relaxed) {
+        return true;
+    }
+    false
+}
+
 /// Entrypoint for `httpbin_mh` with an optional validated `--workers <N>` CLI override.
 pub fn run_from_env_with_workers(cli_workers: Option<usize>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    install_shutdown_signal_handlers();
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let env_httpbin = std::env::var("HTTPBIN_WORKERS").ok();
     let env_workers = std::env::var("WORKERS").ok();
@@ -1639,7 +1678,7 @@ fn serve_epoll(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> std::io:
     let _date_guard = EventLoopDateGuard::enter(Instant::now());
 
     loop {
-        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if stop_requested(stop.as_ref()) {
             return Ok(());
         }
 
@@ -1716,7 +1755,7 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
     let _date_guard = EventLoopDateGuard::enter(Instant::now());
 
     loop {
-        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if stop_requested(stop.as_ref()) {
             return Ok(());
         }
         let max_wait_ms: i32 = if stop.is_some() { 5 } else { 50 };
@@ -1766,7 +1805,7 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
     let _date_guard = EventLoopDateGuard::enter(Instant::now());
 
     loop {
-        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if stop_requested(stop.as_ref()) {
             return Ok(());
         }
         let now = Instant::now();
@@ -1844,6 +1883,38 @@ mod tests {
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {}", &text[..text.len().min(200)]);
         assert!(elapsed < Duration::from_millis(800), "split-packet 64 KiB POST stalled: {elapsed:?}");
+    }
+
+    #[test]
+    fn post_64k_json_shrinks_idle_keepalive_buffers() {
+        let mut state = ConnState::new();
+        let body = format!("{{\"payload\":\"{}\"}}", "a".repeat(64 * 1024));
+        let req = format!("POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}", body.len(), body);
+        state.read_buf = req.into_bytes();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        let (server_stream, peer) = listener.accept().expect("accept");
+        server_stream.set_nonblocking(true).expect("nonblocking");
+        let now = Instant::now();
+        let req_len = state.read_buf.len();
+        let mut conn = Connection::new(server_stream, peer, state, now);
+        conn.filled = req_len;
+        let _ = conn.drive(now, true);
+        let mut drain = [0u8; 8192];
+        for _ in 0..64 {
+            if conn.want_read() && !conn.want_write() {
+                break;
+            }
+            let _ = client.read(&mut drain);
+            let _ = conn.drive(Instant::now(), true);
+        }
+        assert!(conn.state.read_buf.capacity() <= MAX_IDLE_BUF_CAP, "read_buf retained {} bytes", conn.state.read_buf.capacity());
+        assert!(conn.state.body_buf.capacity() <= MAX_IDLE_BUF_CAP, "body_buf retained {} bytes", conn.state.body_buf.capacity());
+        assert!(conn.state.json_buf.capacity() <= MAX_IDLE_BUF_CAP, "json_buf retained {} bytes", conn.state.json_buf.capacity());
+        assert!(conn.state.resp_buf.capacity() <= MAX_IDLE_BUF_CAP, "resp_buf retained {} bytes", conn.state.resp_buf.capacity());
+        assert!(conn.state.comp_buf.capacity() <= MAX_IDLE_BUF_CAP, "comp_buf retained {} bytes", conn.state.comp_buf.capacity());
     }
 
     #[test]

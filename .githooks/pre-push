@@ -87,35 +87,13 @@ run_step env RUSTDOCFLAGS="$DOC_FLAGS" cargo doc --no-deps --no-default-features
 run_step env RUSTDOCFLAGS="$DOC_FLAGS" cargo doc --no-deps --no-default-features $H23_PKG_FLAGS
 run_step env RUSTDOCFLAGS="$DOC_FLAGS" cargo doc --no-deps --no-default-features --features alloc $H1_PKG_FLAGS $H23_PKG_FLAGS
 run_step env RUSTDOCFLAGS="$DOC_FLAGS" cargo doc --no-deps -p marbhttp-h3 --features "$H3_QUINN_FEATURES"
-run_step cargo test --no-default-features --lib --tests $H1_PKG_FLAGS
-run_step cargo test --no-default-features --lib --tests $H23_PKG_FLAGS
-run_step bash scripts/test_debug_fast.sh --doc-only --no-default-features
-run_step cargo test --no-default-features --features alloc --lib --tests $H1_PKG_FLAGS $H23_PKG_FLAGS
-run_step cargo test --no-default-features --features deflate --lib --tests -p marbhttp-body
-run_step cargo test --no-default-features --features brotli --lib --tests -p marbhttp-body
-run_step cargo test --no-default-features --features zstd --lib --tests -p marbhttp-body
-run_step cargo test --no-default-features --features deflate --lib --tests -p marbhttp-body-secure
-run_step cargo test --no-default-features --features brotli --lib --tests -p marbhttp-body-secure
-run_step cargo test --no-default-features --features zstd --lib --tests -p marbhttp-body-secure
+run_step bash scripts/run_no_std_tests.sh
 run_step cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
 run_step cargo test -p marbhttp-h2 --features tokio-async --lib --tests
 run_step cargo clippy --no-deps -p bench --all-features --all-targets -- -D warnings
 run_step cargo clippy --no-deps -p marbhttp-h3 --features "$H3_QUINN_FEATURES" --all-targets -- -D warnings
 run_step cargo test -p marbhttp-h3 --features "$H3_QUINN_FEATURES" --lib --tests
-case "$(uname -m)" in
-    x86_64|amd64)
-        run_step env RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-scalar"
-        run_step env RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-v2"
-        run_step env RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-v3"
-        run_step env RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-avx2-nobmi"
-        run_step env RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir "${TARGET_DIR}/simd-avx512"
-        run_step env RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --features simd-tier-override --tests --target-dir "${TARGET_DIR}/simd-override"
-        ;;
-    aarch64|arm64)
-        run_step env RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-neon"
-        run_step env RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --features simd-tier-override --tests --target-dir "${TARGET_DIR}/simd-override"
-        ;;
-esac
+run_step mh_run_header_simd_matrix pre-push "$TARGET_DIR"
 case "$(uname -m)" in
     aarch64|arm64) ;;
     *)
@@ -166,12 +144,7 @@ if [ "${STRICT_KANI:-0}" = "1" ]; then
 else
     printf '[pre-push] SKIP: cargo kani -p bench && cargo kani -p marbhttp-header (set STRICT_KANI=1 to run full Kani formal verification on push)\n'
 fi
-missing_quiche_tools=""
-for tool in cmake clang perl go; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        missing_quiche_tools="${missing_quiche_tools:+${missing_quiche_tools}, }${tool}"
-    fi
-done
+missing_quiche_tools="$(mh_missing_quiche_build_tools)"
 if [ -z "$missing_quiche_tools" ]; then
     run_step cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
     run_step cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests

@@ -222,12 +222,24 @@ STATIC_JSON="${TMP_DIR}/static.json"
 CHECKS_JSONL="${TMP_DIR}/checks.jsonl"
 : >"$CHECKS_JSONL"
 OVERALL_STATUS="pass"
+CURRENT_STEP="static_guardrails"
+LAST_ERR_LINE=""
+LAST_ERR_CMD=""
+LAST_RECORDED_CHECK=""
+LAST_RECORDED_STATUS=""
+
+on_err() {
+    LAST_ERR_LINE="$1"
+    LAST_ERR_CMD="$2"
+}
 
 record_check() {
     local name="$1"
     local status="$2"
     local details="$3"
     local passed_tests="${4:-}"
+    LAST_RECORDED_CHECK="$name"
+    LAST_RECORDED_STATUS="$status"
     python3 -B - "$CHECKS_JSONL" "$name" "$status" "$details" "$passed_tests" <<'PY'
 import json
 import sys
@@ -249,13 +261,14 @@ emit_compliance_report() {
     if [ "$EMIT_JSON" -eq 1 ] || [ -n "$REPORT_JSON_PATH" ]; then
         local git_commit
         git_commit="$(git rev-parse HEAD 2>/dev/null || printf 'unknown')"
-        python3 -B - "$STATIC_JSON" "$CHECKS_JSONL" "$OVERALL_STATUS" "$STRICT_PROVENANCE" "$git_commit" "$EMIT_JSON" "$REPORT_JSON_PATH" <<'PY'
+        python3 -B - "$STATIC_JSON" "$CHECKS_JSONL" "$OVERALL_STATUS" "$STRICT_PROVENANCE" "$git_commit" "$EMIT_JSON" "$REPORT_JSON_PATH" "$exit_code" <<'PY'
 import datetime
 import json
 import os
 import sys
 
-static_path, checks_path, overall_status, strict_prov, git_commit, emit_stdout, report_path = sys.argv[1:8]
+static_path, checks_path, overall_status, strict_prov, git_commit, emit_stdout, report_path, exit_code_s = sys.argv[1:9]
+exit_code = int(exit_code_s)
 static_data = {}
 if os.path.isfile(static_path):
     with open(static_path, "r", encoding="utf-8") as fh:
@@ -425,12 +438,17 @@ compliance_summary = {k: list(by_status["verified"][k]) for k in COMP_FIELDS}
 compliance_summary["by_status"] = by_status
 compliance_summary["control_status"] = control_seen
 
+violations = static_data.get("violations", [])
+if exit_code != 0 or check_totals["failed"] > 0 or len(violations) > 0:
+    overall_status = "fail"
+
 report = {
     "schema_version": 1,
     "tool": "scripts/verify_guardrails.sh",
     "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "git_commit": git_commit,
     "status": overall_status,
+    "exit_code": exit_code,
     "strict_provenance": strict_prov,
     "compliance_metadata": {
         "framework_versions": {
@@ -445,7 +463,7 @@ report = {
     "counters": static_data.get("counters", {}),
     "rattle_domain_coverage": static_data.get("rattle_domain_coverage", {}),
     "checks": checks,
-    "violations": static_data.get("violations", []),
+    "violations": violations,
 }
 rendered = json.dumps(report, indent=2) + "\n"
 if report_path:
@@ -462,11 +480,22 @@ PY
 
 cleanup_and_report() {
     local rc=$?
-    trap - EXIT
+    trap - EXIT ERR
+    if [ "$rc" -ne 0 ] && { [ "$LAST_RECORDED_STATUS" != "fail" ] || [ "$LAST_RECORDED_CHECK" != "$CURRENT_STEP" ]; }; then
+        local err_detail="aborted with exit ${rc}"
+        if [ -n "${LAST_ERR_LINE:-}" ]; then
+            err_detail="${err_detail} (line ${LAST_ERR_LINE})"
+        fi
+        if [ -n "${LAST_ERR_CMD:-}" ]; then
+            err_detail="${err_detail}: ${LAST_ERR_CMD}"
+        fi
+        record_check "${CURRENT_STEP:-early_exit}" "fail" "$err_detail" || true
+    fi
     emit_compliance_report "$rc" || true
     rm -rf "$TMP_DIR"
     exit "$rc"
 }
+trap 'on_err "${LINENO:-}" "${BASH_COMMAND:-}"' ERR
 trap cleanup_and_report EXIT
 
 STRICT_PROVENANCE="$STRICT_PROVENANCE" STATIC_JSON="$STATIC_JSON" EMIT_JSON="$EMIT_JSON" python3 -B - <<'PY'
@@ -2003,6 +2032,7 @@ fi
 fi
 
 if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
+    CURRENT_STEP="pre_commit_gates"
     TARGET_DIR="${CARGO_TARGET_DIR:-target}"
     TARGET_DIR="${TARGET_DIR%/}"
     log_msg "[guardrails] Running pre-commit lockfile, rustfmt, and clippy feature-matrix gates..."
@@ -2038,29 +2068,26 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
 fi
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
+    CURRENT_STEP="feature_matrix"
     mh_enable_fast_linker
     log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features, isolated/pairwise codecs & header-secure, tokio-async, H3 quinn/quiche, simd-tier-override)..."
     run_cmd_logged bash scripts/test_debug_fast.sh --no-default-features
     run_cmd_logged bash scripts/test_debug_fast.sh --alloc
     run_cmd_logged bash scripts/test_debug_fast.sh --all-features
-    run_cmd_logged cargo check --no-default-features -p marbhttp-header-secure --lib --tests
-    for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES $MH_HEADER_SECURE_PAIRWISE_FEATURES; do
-        run_cmd_logged cargo check --no-default-features --features "$hs_feat" -p marbhttp-header-secure --lib --tests
-    done
+    run_cmd_logged mh_check_header_secure_feature_matrix
     for codec_feat in $MH_BODY_CODEC_FEATURES; do
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
         run_cmd_logged cargo clippy --no-deps --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
     done
-    for h3_feat in $MH_H3_SLICE_FEATURES; do
-        run_cmd_logged cargo check --no-default-features --features "$h3_feat" -p marbhttp-h3 --lib --tests
-    done
+    run_cmd_logged mh_check_h3_slice_features
     run_cmd_logged cargo test --no-default-features --features quinn -p marbhttp-h3 --lib --tests
-    if command -v cmake >/dev/null 2>&1 && command -v clang >/dev/null 2>&1 && command -v perl >/dev/null 2>&1 && command -v go >/dev/null 2>&1; then
+    missing_quiche_tools="$(mh_missing_quiche_build_tools)"
+    if [ -z "$missing_quiche_tools" ]; then
         run_cmd_logged cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
         run_cmd_logged cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests
     else
-        log_msg "[guardrails] SKIP: marbhttp-h3 --features tokio-quiche (requires cmake, clang, perl, go)"
+        log_msg "[guardrails] SKIP: marbhttp-h3 --features tokio-quiche (missing: ${missing_quiche_tools})"
     fi
     run_cmd_logged cargo test -p marbhttp-h2 --features tokio-async --lib --tests
     run_cmd_logged cargo clippy --no-deps -p bench --features h3-quic --all-targets -- -D warnings

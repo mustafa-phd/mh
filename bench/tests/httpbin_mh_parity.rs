@@ -1805,9 +1805,14 @@ fn httpbin_mh_judge_py_differential_when_available() {
     let srv = TestServer::start();
     let candidate = format!("http://{}", srv.addr);
 
-    let require_full = std::env::var_os("MH_REQUIRE_JUDGE_PY").is_some_and(|v| v == "1");
+    let require_full = std::env::var_os("MH_REQUIRE_JUDGE_PY").is_some_and(|v| v == "1") || std::env::var_os("STRICT_HTTPBIN_DIFF").is_some_and(|v| v == "1");
     let full_corpus = require_full || std::env::var_os("MH_FULL_JUDGE_CORPUS").is_some_and(|v| v == "1");
-    let has_py_test_deps = Command::new(&py_bin).args(["-B", "-c", "import werkzeug, requests"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    let has_py_test_deps = Command::new(&py_bin)
+        .args(["-B", "-c", "import werkzeug, requests\ntry:\n    from compression import zstd\nexcept ImportError:\n    from backports import zstd\n"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success());
     let has_uv = Command::new("uv").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
 
     // 1. Run the 120-test upstream test_httpbin.py suite over HTTP when Python deps are available or required.
@@ -1818,14 +1823,14 @@ fn httpbin_mh_judge_py_differential_when_available() {
             c
         } else {
             let mut c = Command::new("uv");
-            c.args(["run", "--with", "requests", "--with", "werkzeug", "python3", "-B"]);
+            c.args(["run", "--with", "requests", "--with", "werkzeug", "--with", "backports.zstd", "--with", "brotli", "python3", "-B"]);
             c
         };
         let out =
             cmd.args([run_tests_py.to_str().expect("utf8 run_tests path"), "--target", &candidate, "--label", "httpbin_mh", "--no-log", "--verbose"]).current_dir(&manifest_dir).output().expect("execute run_tests.py");
         assert!(out.status.success(), "run_tests.py HTTP parity failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     } else if require_full {
-        panic!("MH_REQUIRE_JUDGE_PY=1 set but neither {} (werkzeug, requests) nor uv is available", py_bin.display());
+        panic!("MH_REQUIRE_JUDGE_PY=1/STRICT_HTTPBIN_DIFF=1 set but neither {} (werkzeug, requests, zstd) nor uv is available", py_bin.display());
     }
 
     // 2. Resolve external reference server (fail-closed — never trivially self-diff two Rust httpbin_mh
@@ -1846,9 +1851,8 @@ fn httpbin_mh_judge_py_differential_when_available() {
     let local_py_dir = manifest_dir.join("rattle-benchmark/httpbin-py");
     let local_venv_python = local_py_dir.join(".venv/bin/python");
     let local_venv_gunicorn = local_py_dir.join(".venv/bin/gunicorn");
-    let reference: Option<String> = if let Ok(url) = std::env::var("MH_REF_HTTPBIN_URL")
-        && !url.trim().is_empty()
-    {
+    let ref_url_env = std::env::var("MH_REF_HTTPBIN_URL").ok().filter(|u| !u.trim().is_empty()).or_else(|| std::env::var("HTTPBIN_REF_URL").ok().filter(|u| !u.trim().is_empty()));
+    let reference: Option<String> = if let Some(url) = ref_url_env {
         Some(url.trim().to_owned())
     } else if let Ok(dir) = std::env::var("MH_REF_HTTPBIN_DIR")
         && !dir.trim().is_empty()
@@ -1886,8 +1890,12 @@ fn httpbin_mh_judge_py_differential_when_available() {
 
     let Some(reference) = reference else {
         if require_full {
-            panic!("MH_REQUIRE_JUDGE_PY=1 set but no external reference httpbin found (set MH_REF_HTTPBIN_URL, MH_REF_HTTPBIN_DIR, or provision bench/rattle-benchmark/httpbin-py/.venv); refusing to self-diff");
+            panic!(
+                "MH_REQUIRE_JUDGE_PY=1/STRICT_HTTPBIN_DIFF=1 set but no external reference httpbin found \
+                 (set MH_REF_HTTPBIN_URL/HTTPBIN_REF_URL, MH_REF_HTTPBIN_DIR, or provision bench/rattle-benchmark/httpbin-py/.venv); refusing to self-diff"
+            );
         }
+        eprintln!("[httpbin_mh_parity] NOTE: skipping live judge.py differential parity (no external reference httpbin; set MH_REF_HTTPBIN_URL/HTTPBIN_REF_URL or MH_REQUIRE_JUDGE_PY=1 to require)");
         return;
     };
     assert_ne!(oracle_endpoint_key(&reference), oracle_endpoint_key(&candidate), "MH_REF_HTTPBIN_URL ({reference}) must not point to the candidate httpbin_mh server ({candidate}); refusing to self-diff");
