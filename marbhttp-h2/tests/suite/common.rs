@@ -494,3 +494,8 @@ pub fn feed_err_out(conn: &mut H2Connection, wire: &[u8]) -> (FeedError, Vec<u8>
     let fe = conn.feed_frame_into(wire, &mut out).unwrap_err();
     (fe, out)
 }
+
+#[cfg(feature = "tokio-async")]
+pub fn block_on<F: core::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+}

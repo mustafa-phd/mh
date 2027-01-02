@@ -4,7 +4,7 @@ use super::{BLOCK_HDR_MAX, HASH_INIT_CAP, HASH_MAX_PROBE, SPAN_NONE, STATIC_AREN
 use crate::error::H2Error;
 use alloc::vec::Vec;
 use marbhttp_header_secure::{
-    binary_http::{pack_prov, write_atomic, BinaryRequestHead, DynamicArena, FastReqCache, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
+    binary_http::{as_dyn_sink, pack_prov, write_atomic, BinaryRequestHead, DynamicArena, FastReqCache, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
     impl_default, ByteSink, Header as SpanHeader, SecureConfig, Span,
 };
 pub(super) const EMPTY_FAST_REQ: FastReqCache = FastReqCache::empty_with_val_bound(0);
@@ -206,8 +206,9 @@ impl HeaderBlockScratch {
     pub fn to_header_map_with_seed(&self, seed: u64) -> Result<marbhttp_header_secure::HeaderMap, H2Error> {
         self.build_header_map(marbhttp_header_secure::HeaderMap::with_seed(seed))
     }
-    /// Writes all RFC 9113 §8.2.3 `cookie` header values in this scratch buffer joined by `"; "` into `out`, returning `Ok(None)` if no `cookie` header is present.
-    pub fn write_recombined_cookie(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<usize>, H2Error> {
+    #[cold]
+    #[inline(never)]
+    fn write_recombined_cookie_dyn(&self, out: &mut dyn ByteSink) -> Result<Option<usize>, H2Error> {
         let mut found = false;
         let w = write_atomic(out, |out| -> Result<(), H2Error> {
             for (_, value) in self.iter().filter(|(n, _)| *n == b"cookie") {
@@ -219,6 +220,10 @@ impl HeaderBlockScratch {
             Ok(())
         })?;
         Ok(found.then_some(w))
+    }
+    /// Writes all RFC 9113 §8.2.3 `cookie` header values in this scratch buffer joined by `"; "` into `out`, returning `Ok(None)` if no `cookie` header is present.
+    pub fn write_recombined_cookie(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<Option<usize>, H2Error> {
+        self.write_recombined_cookie_dyn(&mut as_dyn_sink(out))
     }
     #[cold]
     #[inline(never)]

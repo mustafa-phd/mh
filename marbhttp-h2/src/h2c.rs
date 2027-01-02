@@ -122,14 +122,18 @@ fn encode_http2_settings_dyn(settings: &[Setting], out: &mut dyn ByteSink) -> Re
     }
     Ok(el)
 }
-#[doc = "Encodes a client [`H2Config`]'s local `SETTINGS` parameters as an unpadded base64url `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], returning bytes written."]
-pub fn encode_config_http2_settings<S: ByteSink + ?Sized>(config: &H2Config, out: &mut S) -> Result<usize, H2Error> {
+#[inline(never)]
+fn encode_config_http2_settings_dyn(config: &H2Config, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let mut norm = config.with_role(H2Role::Client);
     H2Connection::normalize_config_in_place(&mut norm);
     let mut settings = [Setting { id: SettingId::HeaderTableSize, value: 0 }; MAX_LOCAL_SETTINGS_COUNT];
     let n = collect_local_settings(&norm, &mut settings);
     ensure!(n <= norm.max_settings_entries, H2Error::ControlFrameLimitExceeded);
-    encode_http2_settings_dyn(&settings[..n], &mut as_dyn_sink(out))
+    encode_http2_settings_dyn(&settings[..n], out)
+}
+#[doc = "Encodes a client [`H2Config`]'s local `SETTINGS` parameters as an unpadded base64url `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], returning bytes written."]
+pub fn encode_config_http2_settings<S: ByteSink + ?Sized>(config: &H2Config, out: &mut S) -> Result<usize, H2Error> {
+    encode_config_http2_settings_dyn(config, &mut as_dyn_sink(out))
 }
 #[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], returning bytes written and rolling back `out` on error."]
 #[inline(always)]

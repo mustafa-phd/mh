@@ -1,5 +1,3 @@
-#![cfg(feature = "tokio-async")]
-
 use core::{
     future::Future,
     pin::Pin,

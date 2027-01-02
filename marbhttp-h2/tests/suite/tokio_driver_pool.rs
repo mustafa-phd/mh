@@ -1,6 +1,6 @@
 //! Wave 122-B async integration tests for `TokioH2Driver` and `TokioH2ClientPool` (`ConnectionPool` + `AltSvcCache`).
-#![cfg(feature = "tokio-async")]
 
+use super::common::block_on;
 use marbhttp_h2::{
     tokio_async::{TokioH2ClientPool, TokioH2Driver, TokioH2Event, TokioH2Handle},
     ErrorCode, H2Config, H2Event, H2Role,
@@ -14,10 +14,6 @@ use std::sync::{
     Arc,
 };
 use tokio::sync::Notify;
-
-fn block_on<F: core::future::Future>(fut: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(fut)
-}
 
 #[test]
 fn tokio_h2_driver_request_response_trailers_ping_goaway() {

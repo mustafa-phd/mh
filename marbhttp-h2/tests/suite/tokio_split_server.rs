@@ -1,17 +1,13 @@
 //! Async regression tests for split server request/response multiplexing, stream `Drop` cancellation
 //! and connection flow-control window reclamation, bounded queue backpressure, RFC 9218 priority
 //! scheduling, and two-phase graceful `GOAWAY` shutdown.
-#![cfg(feature = "tokio-async")]
 
+use super::common::block_on;
 use marbhttp_h2::{
     tokio_async::{TokioH2Driver, TokioH2Event},
     ErrorCode, H2Config, H2Role,
 };
 use std::time::Duration;
-
-fn block_on<F: core::future::Future>(fut: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(fut)
-}
 
 #[test]
 fn tokio_h2_split_server_multiplexing_informational_trailers_and_reset() {
