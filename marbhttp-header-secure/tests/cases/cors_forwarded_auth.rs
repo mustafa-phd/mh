@@ -684,7 +684,15 @@ fn websocket_rfc6455_codecs_and_typed_headers() {
     assert_eq!((enc_with(64, |s| accept.encode(s)).as_slice(), accept.encode(&mut tsink), tsink.is_empty()), (b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".as_slice(), Err(marbhttp_header_secure::SinkOverflow), true));
 
     // TypedHeader round-trip via HeaderIndex, HeaderMap, RequestHead, ResponseHead.
-    let raw_req = b"Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, superchat\r\nSec-WebSocket-Extensions: permessage-deflate\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+    let raw_req = concat!(
+        "Upgrade: websocket\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Version: 13\r\n",
+        "Sec-WebSocket-Protocol: chat, superchat\r\n",
+        "Sec-WebSocket-Extensions: permessage-deflate\r\n",
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+    )
+    .as_bytes();
     let sp_of = |needle: &[u8]| {
         let off = raw_req.windows(needle.len()).position(|w| w == needle).unwrap() as u32;
         Span { off, len: needle.len() as u32 }

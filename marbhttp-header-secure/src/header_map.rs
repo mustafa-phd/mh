@@ -1,6 +1,5 @@
 //! Alloc-backed mutable HTTP [`HeaderMap`] with O(1) [`KnownHeader`] indexing and keyed custom-header hashing.
 //!
-//! # Examples
 //! ```
 //! use marbhttp_header_secure::{HeaderMap, KnownHeader};
 //! let mut map = HeaderMap::new();
@@ -9,11 +8,9 @@
 //! assert_eq!((map.get(KnownHeader::Host), map.get(b"x-trace")), (Some(b"example.com".as_slice()), Some(b"a".as_slice())));
 //! ```
 
-use crate::{
-    _swar::has_ascii_upper,
-    arena::{find_empty_slot, IntrusiveLink, IntrusiveList, KeyValTable, INTMAP_EMPTY},
-    classify_known_header, ensure, eq_ascii_ci_fast, impl_default, tchar_name_valid_flags, value_control_free, Header, KnownHeader, ParseError, SecureError, Span,
-};
+use crate::_swar::has_ascii_upper;
+use crate::arena::{find_empty_slot, IntrusiveLink, IntrusiveList, KeyValTable, INTMAP_EMPTY};
+use crate::{classify_known_header, ensure, eq_ascii_ci_fast, impl_default, tchar_name_valid_flags, value_control_free, Header, KnownHeader, ParseError, SecureError, Span};
 use alloc::{boxed::Box, vec::Vec};
 
 const ORDER_NONE: u32 = u32::MAX;
@@ -184,14 +181,6 @@ fn insert_custom_key(custom: &mut KeyValTable<(u32, u32)>, name: &[u8], entries:
     (slot, ex)
 }
 /// Mutable, alloc-backed HTTP header container with O(1) [`KnownHeader`] slot indexing and DoS-resistant custom-key hashing.
-///
-/// Preserves original header name casing and insertion order while performing ASCII case-insensitive key matching.
-/// All mutations validate names (`tchar`) and values (`value_control_free`) before modifying the map. Entries marked sensitive are redacted as `"Sensitive"` in [`core::fmt::Debug`] output.
-///
-/// # `no_std` Seeding
-///
-/// Under `std`, custom-header hashing is seeded automatically from `std::collections::hash_map::RandomState`.
-/// In `no_std` builds without ASLR handling untrusted input, construct the map with [`HeaderMap::with_seed`] using a CSPRNG-derived seed to prevent hash-flooding DoS.
 #[derive(Clone)]
 pub struct HeaderMap {
     buf: Vec<u8>,
@@ -399,11 +388,7 @@ impl HeaderMap {
     #[inline(always)]
     fn known_head(&self, idx: usize) -> u32 {
         crate::ret_if!(!self.known_has(idx), SLOT_NONE);
-        if let Some(k) = self.known.as_deref() {
-            k[idx].0
-        } else {
-            Self::scan_known_head(&self.entries, idx)
-        }
+        self.known.as_deref().map_or_else(|| Self::scan_known_head(&self.entries, idx), |k| k[idx].0)
     }
     #[inline(always)]
     fn register_known(&mut self, ki: usize, sec_mask: &mut u8) -> (EntryLoc, bool) {
@@ -432,8 +417,7 @@ impl HeaderMap {
     #[cold]
     #[inline(never)]
     fn materialize_known(&mut self) -> &mut [(u32, u32); KnownHeader::COUNT] {
-        let mut tab = Self::alloc_known_table();
-        let mut cur = self.order.head().unwrap_or(ORDER_NONE);
+        let (mut tab, mut cur) = (Self::alloc_known_table(), self.order.head().unwrap_or(ORDER_NONE));
         while cur != ORDER_NONE {
             let e = self.entries[cur as usize];
             let kid = e.known_id() as usize;
@@ -584,8 +568,7 @@ impl HeaderMap {
                 }
             }
             total_bytes += h.name.len as u64 + h.value.len as u64;
-            max_n = max_n.max(h.name.len);
-            max_v = max_v.max(h.value.len);
+            (max_n, max_v) = (max_n.max(h.name.len), max_v.max(h.value.len));
         }
         if self.len == 0 {
             ensure!(headers.len() < SLOT_NONE as usize && total_bytes <= u32::MAX as u64, SecureError::TooLarge);
@@ -608,8 +591,7 @@ impl HeaderMap {
                 has_up |= up;
                 let map = &mut *guard.map;
                 let (noff, voff) = if packed {
-                    let noff = cur_off;
-                    let voff = cur_off + n.len() as u32;
+                    let (noff, voff) = (cur_off, cur_off + n.len() as u32);
                     cur_off = voff + v.len() as u32;
                     (noff, voff)
                 } else {
@@ -752,7 +734,6 @@ impl HeaderMap {
         Ok(map)
     }
     /// Populates this map with all non-pseudo regular headers from decoded HTTP/2 or HTTP/3 [`Header`] spans referencing `buf`,
-    /// using `prevalidated_mask` (bit `i` = header `i` has pre-validated name and value) and `is_sensitive(index)`.
     #[doc(hidden)]
     #[inline]
     pub fn _populate_from_decoded_spans(&mut self, buf: &[u8], headers: &[Header], prevalidated_mask: u64, mut is_sensitive: impl FnMut(usize) -> bool) -> Result<(), SecureError> {
@@ -949,11 +930,7 @@ impl HeaderMap {
     }
     #[inline(always)]
     fn head_for<K: HeaderKey>(&self, key: K) -> u32 {
-        if let Some(kh) = key.known() {
-            self.known_head(kh.index())
-        } else {
-            self.find_custom_slot(key.as_bytes()).map_or(SLOT_NONE, |s| self.custom.vals[s].0)
-        }
+        key.known().map_or_else(|| self.find_custom_slot(key.as_bytes()).map_or(SLOT_NONE, |s| self.custom.vals[s].0), |kh| self.known_head(kh.index()))
     }
     #[inline]
     fn chain_set_sensitive(&mut self, mut cur: u32, sensitive: bool) {
@@ -978,11 +955,7 @@ impl HeaderMap {
     }
     #[inline]
     fn find_loc<K: HeaderKey>(&self, key: K) -> Option<EntryLoc> {
-        if let Some(kh) = key.known() {
-            self.known_has(kh.index()).then_some(EntryLoc::Known(kh))
-        } else {
-            self.find_custom_slot(key.as_bytes()).map(EntryLoc::Custom)
-        }
+        key.known().map_or_else(|| self.find_custom_slot(key.as_bytes()).map(EntryLoc::Custom), |kh| self.known_has(kh.index()).then_some(EntryLoc::Known(kh)))
     }
     #[inline]
     fn remove_value_loc(&mut self, loc: EntryLoc) -> Option<Vec<u8>> {
@@ -1247,8 +1220,7 @@ impl HeaderMap {
                 }
                 guard.map.wire_bytes -= e.name.len as usize + e.value.len as usize + 4;
                 guard.map.len -= 1;
-                guard.map.contiguous = false;
-                guard.any_removed = true;
+                (guard.map.contiguous, guard.any_removed) = (false, true);
             }
             cur = next_order;
         }
@@ -1454,8 +1426,7 @@ impl HeaderMap {
         let name = key.as_bytes();
         ensure!(self.fits_bytes(name.len(), 0) && self.has_slot_capacity(), SecureError::TooLarge);
         let (loc, existed, known_id, tail) = self.prepare_chain(Some(key), name, replace);
-        let is_head = replace || !existed;
-        let noff = self.buf.len() as u32;
+        let (is_head, noff) = (replace || !existed, self.buf.len() as u32);
         self.buf.extend_from_slice(name);
         let idx = self.alloc_slot_spans(Span { off: noff, len: name.len() as u32 }, value_span, is_head, known_id, false);
         self.link_into_chain(loc, idx, tail, is_head);
@@ -1591,8 +1562,7 @@ impl HeaderMap {
         let head = self.chain_head(loc);
         crate::ret_if!(head == SLOT_NONE, None);
         let e = self.entries[head as usize];
-        let next = e.next_same();
-        let val = e.value.as_slice(&self.buf).to_vec();
+        let (next, val) = (e.next_same(), e.value.as_slice(&self.buf).to_vec());
         if next == SLOT_NONE {
             self.remove_loc(loc);
             return Some(val);
@@ -1855,8 +1825,6 @@ impl IntoIterator for HeaderMap {
 impl_order_iter!(HeaderMapIntoIter, (Vec<u8>, Vec<u8>), |e, buf| (e.name.as_slice(buf).to_vec(), e.value.as_slice(buf).to_vec()));
 impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::Extend<(K, V)> for HeaderMap {
     /// Appends all valid `(name, value)` pairs from `iter` in order, skipping any entry that fails header validation.
-    ///
-    /// Use [`HeaderMap::try_extend`] when you need fallible, atomic error reporting on invalid entries.
     fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
         let it = iter.into_iter();
         let (lower, _) = it.size_hint();
@@ -1870,8 +1838,6 @@ impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::Extend<(K, V)> for HeaderMap {
 }
 impl<K: HeaderKey, V: AsRef<[u8]>> core::iter::FromIterator<(K, V)> for HeaderMap {
     /// Collects all valid `(name, value)` pairs from `iter` into a [`HeaderMap`], skipping any entry that fails header validation.
-    ///
-    /// Use [`HeaderMap::try_from_iter`] when you need fallible error reporting on invalid entries.
     fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
         let mut map = Self::new();
         map.extend(iter);
@@ -1977,8 +1943,7 @@ impl PartialEq for HeaderMap {
             }
         }
         if self.custom.len() != 0 {
-            let mut remaining = self.custom.len();
-            let same_seed = self.custom.seed() == other.custom.seed();
+            let (mut remaining, same_seed) = (self.custom.len(), self.custom.seed() == other.custom.seed());
             for (&k, &ch) in self.custom.keys.iter().zip(self.custom.vals.iter()) {
                 crate::cont_if!(k == INTMAP_EMPTY);
                 let name = self.entries[ch.0 as usize].name.as_slice(&self.buf);

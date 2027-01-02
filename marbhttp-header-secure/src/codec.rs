@@ -15,7 +15,6 @@ pub mod prefixed_int {
     use crate::{doc_enum, impl_error_display, ByteSink, SinkOverflow};
     #[cfg(feature = "alloc")]
     use alloc::vec::Vec;
-
     doc_enum! { /// Error returned when decoding a variable-length prefixed integer.
     #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum PrefixedIntError {
         Incomplete => "Input ended before the integer's terminating byte."; Overflow => "Decoded integer exceeded `u64::MAX` or `prefix_bits` was outside `1..=8`."; } }
@@ -113,23 +112,9 @@ pub_consts! {
 "Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: value consists exclusively of strict RFC 3986 `pchar` bytes." => PROV_VALID_PCHAR: u8 = 1 << 3;
 "Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: header had the never-indexed flag set." => PROV_NEVER_INDEXED: u8 = 1 << 4;
 "Inline header span capacity for [`FieldBlock`]." => FIELD_BLOCK_INLINE_HDRS: usize = 24; }
-impl From<prefixed_int::PrefixedIntError> for StringCodecError {
-    #[inline(always)]
-    fn from(e: prefixed_int::PrefixedIntError) -> Self {
-        match e {
-            prefixed_int::PrefixedIntError::Incomplete => Self::Incomplete,
-            prefixed_int::PrefixedIntError::Overflow => Self::IntegerOverflow,
-        }
-    }
-}
-impl From<huffman::HuffmanError> for StringCodecError {
-    #[inline(always)]
-    fn from(e: huffman::HuffmanError) -> Self {
-        match e {
-            huffman::HuffmanError::InvalidCode => Self::InvalidHuffman,
-            huffman::HuffmanError::OutputTooLarge => Self::TooLarge,
-        }
-    }
+crate::impl_from! {
+    prefixed_int::PrefixedIntError => StringCodecError: |e| match e { prefixed_int::PrefixedIntError::Incomplete => Self::Incomplete, prefixed_int::PrefixedIntError::Overflow => Self::IntegerOverflow };
+    huffman::HuffmanError => StringCodecError: |e| match e { huffman::HuffmanError::InvalidCode => Self::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => Self::TooLarge };
 }
 impl_error_display!(StringCodecError {
     Incomplete => "incomplete prefixed string",
@@ -845,8 +830,7 @@ pub mod capsule {
                         self.hdr_len = avail as u8;
                         break;
                     };
-                    chunk = &chunk[n - prev..];
-                    self.hdr_len = 0;
+                    (chunk, self.hdr_len) = (&chunk[n - prev..], 0);
                     (ty, l)
                 };
                 let Ok(plen) = usize::try_from(length) else {

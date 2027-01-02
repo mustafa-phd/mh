@@ -1,6 +1,4 @@
 //! Shared `#![no_std]` WebTransport Extended `CONNECT` constants, RFC 9651 subprotocol negotiation
-//! (`WT-Available-Protocols`, `WT-Protocol`), and RFC 6454 `Origin` validation helpers shared by
-//! `marbhttp-h2` and `marbhttp-h3`.
 //!
 //! ```
 //! use marbhttp_header_secure::webtransport::{check_same_origin, encode_wt_available_protocols, negotiate_wt_protocol};
@@ -17,15 +15,11 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::{
-    cors::{parse_origin, Origin},
-    doc_err_enum, ensure,
-    sfv::{self, BareItem, ListMember, SfvError},
-    sink::{stage_atomic, DynSinkRef},
-    uri::{default_port_for_scheme, parse_authority_bytes},
-    ByteSink,
-};
-
+use crate::cors::{parse_origin, Origin};
+use crate::sfv::{self, BareItem, ListMember, SfvError};
+use crate::sink::{stage_atomic, DynSinkRef};
+use crate::uri::{default_port_for_scheme, parse_authority_bytes};
+use crate::{doc_err_enum, ensure, ByteSink};
 crate::pub_consts! {
     "Maximum byte length of a `WT_CLOSE_SESSION` UTF-8 application error message (`1024`)." => WT_CLOSE_MESSAGE_MAX_LEN: usize = 1_024;
     "Maximum allowed WebTransport stream count limit (`2^60`)." => WT_MAX_STREAMS_LIMIT: u64 = 1u64 << 60;
@@ -59,16 +53,7 @@ doc_err_enum! {
     }
 }
 crate::impl_from_sink_overflow!(WtProtocolError => BufferTooSmall);
-impl From<SfvError> for WtProtocolError {
-    #[inline]
-    fn from(err: SfvError) -> Self {
-        if matches!(err, SfvError::Overflow) {
-            Self::BufferTooSmall
-        } else {
-            Self::InvalidHeaderValue
-        }
-    }
-}
+crate::impl_from!(SfvError => WtProtocolError: |err| if matches!(err, SfvError::Overflow) { Self::BufferTooSmall } else { Self::InvalidHeaderValue });
 #[inline(never)]
 fn encode_wt_available_protocols_dyn(protocols: &[&[u8]], out: &mut dyn ByteSink) -> Result<usize, WtProtocolError> {
     ensure!(!protocols.is_empty(), WtProtocolError::InvalidHeaderValue);
@@ -200,8 +185,6 @@ pub fn check_same_origin(origin: &[u8], request_scheme: &[u8], request_authority
 }
 crate::doc_enum! {
     /// Policy for validating the HTTP `Origin` header on incoming WebTransport Extended `CONNECT` requests.
-    ///
-    /// Defaults to [`Self::SameOrigin`] to protect against Cross-Site WebTransport Hijacking.
     #[derive(Clone, Copy, Default)]
     pub enum OriginPolicy<'a> {
         "Requires any present `Origin` header to match the request's `(:scheme, :authority)` via [`check_same_origin`] (permits non-browser clients that omit `Origin`)." => #[default] SameOrigin;
@@ -245,14 +228,11 @@ pub fn validate_origin_allowlist<'a>(origin: Option<&[u8]>, mut allowed: impl It
     let raw_origin = origin.ok_or(WtProtocolError::OriginRejected)?;
     let raw_trimmed = crate::trim_ows(raw_origin);
     let (os, oh, op) = parse_origin_tuple(raw_trimmed)?;
-    let eff_port = op.or_else(|| default_port_for_scheme(os));
-    let min_prefix = os.len() + 3 + oh.len();
+    let (eff_port, min_prefix) = (op.or_else(|| default_port_for_scheme(os)), os.len() + 3 + oh.len());
     let matched = allowed.any(|cand| {
         crate::ret_if!(cand == raw_origin || cand == raw_trimmed, true);
         let c = crate::trim_ows(cand);
-        if c.len() < min_prefix || &c[os.len()..os.len() + 3] != b"://" || !c[..os.len()].eq_ignore_ascii_case(os) || !c[os.len() + 3..min_prefix].eq_ignore_ascii_case(oh) {
-            return false;
-        }
+        crate::ret_if!(c.len() < min_prefix || &c[os.len()..os.len() + 3] != b"://" || !c[..os.len()].eq_ignore_ascii_case(os) || !c[os.len() + 3..min_prefix].eq_ignore_ascii_case(oh), false);
         crate::ret_if!(c.len() == min_prefix, eff_port == default_port_for_scheme(os));
         matches!(parse_origin(c), Ok(Origin::Tuple { scheme: cs, host: ch, port: cp, .. }) if origins_match_tuple(os, oh, op, cs, ch, cp))
     });

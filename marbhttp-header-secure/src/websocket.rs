@@ -14,13 +14,9 @@
 
 use core::fmt;
 
-use crate::{
-    _swar::{scan_comma_outside_quotes, scan_quoted_end},
-    base64, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, scan_tchar_end,
-    sink::write_atomic,
-    skip_ows, skip_ows_comma, trim_ows, value_control_free, ByteSink, SinkOverflow,
-};
-
+use crate::_swar::{scan_comma_outside_quotes, scan_quoted_end};
+use crate::sink::write_atomic;
+use crate::{base64, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, scan_tchar_end, skip_ows, skip_ows_comma, trim_ows, value_control_free, ByteSink, SinkOverflow};
 const WS_GUID: &[u8; 36] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 doc_err_enum! { /// Error returned when parsing or encoding RFC 6455 WebSocket upgrade headers.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum WebSocketError {
@@ -94,10 +90,7 @@ fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u
         } else if start != i + 1 || s[i] != b' ' {
             canonical = false;
         }
-        let (end, item_canon) = match item_end(s, start) {
-            Ok(res) => res,
-            Err(e) => return Err(classify_ws_err(s, e)),
-        };
+        let (end, item_canon) = item_end(s, start).map_err(|e| classify_ws_err(s, e))?;
         canonical &= item_canon;
         i = skip_ows(s, end);
         if i != end {
@@ -165,13 +158,22 @@ macro_rules! impl_ws_list {
         }
     };
 }
-#[doc = "Single protocol entry (`protocol-name [\"/\" protocol-version]`) in an RFC 9110 §7.8 `Upgrade` header."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct UpgradeProtocol<'a> {
-    #[doc = "Validated `tchar` protocol name (e.g. `b\"websocket\"` or `b\"h2c\"`)."]
-    pub name: &'a [u8],
-    #[doc = "Optional validated `tchar` protocol version (e.g. `Some(b\"2.0\")` in `HTTP/2.0`)."]
-    pub version: Option<&'a [u8]>,
+crate::doc_struct! {
+    #[doc = "Single protocol entry (`protocol-name [\"/\" protocol-version]`) in an RFC 9110 §7.8 `Upgrade` header."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct UpgradeProtocol<'a> {
+        name: &'a [u8] => "Validated `tchar` protocol name (e.g. `b\"websocket\"` or `b\"h2c\"`).";
+        version: Option<&'a [u8]> => "Optional validated `tchar` protocol version (e.g. `Some(b\"2.0\")` in `HTTP/2.0`).";
+    }
+}
+#[inline(always)]
+fn ws_next_start<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8], usize)> {
+    let (s, i) = (*rest, skip_ows_comma(rest, 0));
+    if i >= s.len() {
+        *rest = b"";
+        return None;
+    }
+    Some((s, i))
 }
 #[doc = "Zero-copy iterator over validated [`UpgradeProtocol`] items in an [`Upgrade`] header."]
 #[derive(Clone, Debug)]
@@ -182,11 +184,7 @@ impl<'a> Iterator for UpgradeIter<'a> {
     type Item = UpgradeProtocol<'a>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (s, i) = (self.rest, skip_ows_comma(self.rest, 0));
-        if i >= s.len() {
-            self.rest = b"";
-            return None;
-        }
+        let (s, i) = ws_next_start(&mut self.rest)?;
         let ne = scan_tchar_end(s, i);
         let name = &s[i..ne];
         if ne < s.len() && s[ne] == b'/' {
@@ -499,11 +497,7 @@ impl<'a> Iterator for SecWebSocketProtocolIter<'a> {
     type Item = &'a [u8];
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (s, i) = (self.rest, skip_ows_comma(self.rest, 0));
-        if i >= s.len() {
-            self.rest = b"";
-            return None;
-        }
+        let (s, i) = ws_next_start(&mut self.rest)?;
         let e = scan_tchar_end(s, i);
         self.rest = &s[e..];
         Some(&s[i..e])
@@ -659,8 +653,7 @@ impl<'a> WebSocketExtension<'a> {
 fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize, bool), WebSocketError> {
     let ne = scan_tchar_end(s, start);
     ensure!(ne > start, WebSocketError::InvalidExtension);
-    let mut prev_end = ne;
-    let mut i = skip_ows(s, ne);
+    let (mut prev_end, mut i) = (ne, skip_ows(s, ne));
     let mut canonical = i == prev_end;
     while i < s.len() && s[i] == b';' {
         let semi = i;
@@ -670,8 +663,7 @@ fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize, bool), We
         }
         let pne = scan_tchar_end(s, i);
         ensure!(pne > i, WebSocketError::InvalidExtension);
-        prev_end = pne;
-        i = skip_ows(s, pne);
+        (prev_end, i) = (pne, skip_ows(s, pne));
         if i != prev_end {
             canonical = false;
         }
@@ -689,8 +681,7 @@ fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize, bool), We
                 ensure!(ve > i, WebSocketError::InvalidExtension);
                 ve
             };
-            prev_end = ve;
-            i = skip_ows(s, ve);
+            (prev_end, i) = (ve, skip_ows(s, ve));
             if i != prev_end {
                 canonical = false;
             }
@@ -707,11 +698,7 @@ impl<'a> Iterator for SecWebSocketExtensionsIter<'a> {
     type Item = WebSocketExtension<'a>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (s, i) = (self.rest, skip_ows_comma(self.rest, 0));
-        if i >= s.len() {
-            self.rest = b"";
-            return None;
-        }
+        let (s, i) = ws_next_start(&mut self.rest)?;
         let Some((ne, end)) = scan_extension_end_trusted(s, i) else {
             self.rest = b"";
             return None;
@@ -767,7 +754,6 @@ impl<'a> SecWebSocketExtensions<'a> {
     }
 }
 impl_ws_list!(SecWebSocketExtensions, 16, "Transactionally encodes this `Sec-WebSocket-Extensions` value into `out`.");
-
 /// Maximum payload length for RFC 6455 §5.5 control frames (`Close`, `Ping`, `Pong`).
 pub const MAX_CONTROL_PAYLOAD: usize = 125;
 /// Maximum RFC 6455 §5.2 wire frame header size in bytes (`2 + 8 + 4`).
@@ -903,9 +889,7 @@ impl FrameHeader {
         /// Sets or clears the 4-byte masking key.
         with_mask(mask: Option<[u8; 4]>) => mask = mask,
     }
-    /// Validates RFC 6455 header invariants and encodes this header minimally into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, WsFrameError> {
+    fn encode_to_buf(&self) -> Result<([u8; MAX_FRAME_HEADER_LEN], usize), WsFrameError> {
         ensure!(!self.rsv2 && !self.rsv3, WsFrameError::InvalidRsvBits);
         ensure!((self.payload_len >> 63) == 0, WsFrameError::PayloadLengthOverflow);
         if self.opcode.is_control() {
@@ -934,15 +918,19 @@ impl FrameHeader {
             buf[pos..pos + 4].copy_from_slice(&m);
             pos += 4;
         }
+        Ok((buf, pos))
+    }
+    /// Validates RFC 6455 header invariants and encodes this header minimally into `out`.
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, WsFrameError> {
+        let (buf, pos) = self.encode_to_buf()?;
         out.try_extend_from_slice(&buf[..pos])?;
         Ok(pos)
     }
     /// Incrementally decodes and validates an RFC 6455 frame header from `input` (`allow_rsv1` permits RFC 7692 `RSV1` on initial data frames).
     #[inline]
     pub fn decode(input: &[u8], allow_rsv1: bool) -> Result<FrameHeaderStatus, WsFrameError> {
-        if input.len() < 2 {
-            return Ok(FrameHeaderStatus::Partial(2 - input.len()));
-        }
+        crate::ret_if!(input.len() < 2, Ok(FrameHeaderStatus::Partial(2 - input.len())));
         let (b0, b1) = (input[0], input[1]);
         let (fin, rsv1, rsv2, rsv3) = ((b0 & 0x80) != 0, (b0 & 0x40) != 0, (b0 & 0x20) != 0, (b0 & 0x10) != 0);
         let opcode = Opcode::from_u8(b0)?;
@@ -958,9 +946,7 @@ impl FrameHeader {
             _ => 0,
         };
         let hdr_len = 2 + ext_len + if masked { 4 } else { 0 };
-        if input.len() < hdr_len {
-            return Ok(FrameHeaderStatus::Partial(hdr_len - input.len()));
-        }
+        crate::ret_if!(input.len() < hdr_len, Ok(FrameHeaderStatus::Partial(hdr_len - input.len())));
         let payload_len = match len7 {
             126 => {
                 let n = u16::from_be_bytes([input[2], input[3]]);

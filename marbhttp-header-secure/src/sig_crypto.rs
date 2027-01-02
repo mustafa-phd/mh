@@ -1,11 +1,5 @@
 //! Constant-time cryptographic primitives for RFC 9421 HTTP Message Signatures.
 //!
-//! Pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency implementations of:
-//! - Constant-time byte-slice equality (`ct_eq`)
-//! - FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA256
-//! - FIPS 180-4 SHA-512 and RFC 2104 HMAC-SHA512
-//! - RFC 8032 Ed25519 key derivation, signing, and strict verification
-//!
 //! ```
 //! use marbhttp_header_secure::sig_crypto::{ct_eq, ed25519_public_key, ed25519_sign, ed25519_verify};
 //!
@@ -18,13 +12,10 @@
 //! ```
 
 /// Compares two byte slices in constant time with respect to their contents.
-///
-/// Returns `false` immediately when lengths differ (length is not secret for fixed-size MACs and signatures); when lengths match, every byte is XORed into an accumulator without data-dependent branches.
 #[inline]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     crate::ret_if!(a.len() != b.len(), false);
-    let mut diff = 0u8;
-    let mut i = 0usize;
+    let (mut diff, mut i) = (0u8, 0usize);
     while i < a.len() {
         diff |= a[i] ^ b[i];
         i += 1;
@@ -81,9 +72,7 @@ fn finalize_blocks<const B: usize, const PAD_LIMIT: usize>(block: &mut [u8; B], 
     block[PAD_LIMIT..B].copy_from_slice(len_be);
     compress(block);
 }
-// ============================================================================
 // SHA-256 (FIPS 180-4) & HMAC-SHA256 (RFC 2104)
-// ============================================================================
 /// FIPS 180-4 SHA-256 round constants (64-byte aligned).
 pub static SHA256_K: crate::Aligned64<[u32; 64]> = crate::Aligned64([
     0x428a_2f98,
@@ -280,9 +269,7 @@ macro_rules! def_sha2_hmac {
             }
             #[doc = concat!("Feeds `data` into the ", $alg, " hasher.")]
             pub fn update(&mut self, data: &[u8]) {
-                if data.is_empty() {
-                    return;
-                }
+                crate::ret_if!(data.is_empty());
                 self.total_bytes = self.total_bytes.wrapping_add(data.len() as $lty);
                 let state = &mut self.state;
                 update_blocks::<$blk>(&mut self.block, &mut self.block_len, data, |blk| Self::compress(state, blk));
@@ -356,8 +343,7 @@ macro_rules! def_sha2_hmac {
             let mut inner = $name::new();
             inner.update(&ipad.0);
             inner.update(msg);
-            let inner_hash = crate::auth::ZeroizeBuf(inner.finalize());
-            let mut outer = $name::new();
+            let (inner_hash, mut outer) = (crate::auth::ZeroizeBuf(inner.finalize()), $name::new());
             outer.update(&opad.0);
             outer.update(&inner_hash.0);
             outer.finalize()
@@ -380,9 +366,7 @@ def_sha2_hmac! {
     hmac = hmac_sha256, hmac_doc = "Computes an RFC 2104 HMAC-SHA256 authentication tag over `msg` using `key`.",
     verify = verify_hmac_sha256, verify_doc = "Verifies an RFC 2104 HMAC-SHA256 tag in constant time."
 }
-// ============================================================================
 // SHA-512 (FIPS 180-4) & HMAC-SHA512 (RFC 2104)
-// ============================================================================
 /// FIPS 180-4 SHA-512 round constants (64-byte aligned).
 pub static SHA512_K: crate::Aligned64<[u64; 80]> = crate::Aligned64([
     0x428a_2f98_d728_ae22,
@@ -491,15 +475,9 @@ impl Sha384 {
     crate::pub_getters! {
     "Creates a new SHA-384 streaming hasher." => const fn new() -> Self = Self { inner: Sha512::from_iv(Self::INIT) };
     }
-    #[doc = "Resets the hasher state to its initial value for reuse."]
-    #[inline]
-    pub fn reset(&mut self) {
-        self.inner.reset_with_iv(Self::INIT)
-    }
-    #[doc = "Feeds `data` into the SHA-384 hasher."]
-    #[inline]
-    pub fn update(&mut self, data: &[u8]) {
-        self.inner.update(data)
+    crate::pub_getters! {
+        "Resets the hasher state to its initial value for reuse." => reset(&mut self) = self.inner.reset_with_iv(Self::INIT);
+        "Feeds `data` into the SHA-384 hasher." => update(&mut self, data: &[u8]) = self.inner.update(data);
     }
     #[doc = "Finalizes the SHA-384 computation, returns the 48-byte digest, and resets the hasher for reuse."]
     #[inline]
@@ -534,9 +512,7 @@ impl Sha384 {
         Self::encode_state(&self.inner.state)
     }
 }
-// ============================================================================
 // RFC 8032 Ed25519 (GF(2^255 - 19), Extended Edwards Coordinates)
-// ============================================================================
 const MASK51: u64 = (1u64 << 51) - 1;
 // 2 * p and 4 * p in 5x51-bit limbs: prevent underflow without per-op carry propagation.
 const TWO_P0: u64 = 2 * ((1u64 << 51) - 19);
@@ -647,8 +623,7 @@ impl Fe {
     /// Computes `self^(p - 2) = self^(-1) mod p` (returns 0 for 0).
     const fn invert(self) -> Self {
         // p - 2 = 2^255 - 21 = 8 * (2^252 - 3) + 3.
-        let p2523 = self.pow22523();
-        let x3 = self.sq().mul(self);
+        let (p2523, x3) = (self.pow22523(), self.sq().mul(self));
         p2523.sq_n(3).mul(x3)
     }
     /// Packs a field element into canonical 256-bit 4x64-bit little-endian limbs (`< 2^255 - 19`).
@@ -684,15 +659,11 @@ impl Fe {
     }
     /// Decodes a 255-bit canonical `y` coordinate and top sign bit from a compressed Ed25519 point. Rejects non-canonical encodings `y >= 2^255 - 19`.
     fn from_compressed_y(bytes: &[u8; 32]) -> Option<(Self, u8)> {
-        let sign = bytes[31] >> 7;
-        let mut b = *bytes;
+        let (sign, mut b) = (bytes[31] >> 7, *bytes);
         b[31] &= 0x7f;
         let [w0, w1, w2, w3] = bytes32_to_limbs4(&b);
-        let h0 = w0 & MASK51;
-        let h1 = ((w0 >> 51) | (w1 << 13)) & MASK51;
-        let h2 = ((w1 >> 38) | (w2 << 26)) & MASK51;
-        let h3 = ((w2 >> 25) | (w3 << 39)) & MASK51;
-        let h4 = (w3 >> 12) & MASK51;
+        let (h0, h1, h2) = (w0 & MASK51, ((w0 >> 51) | (w1 << 13)) & MASK51, ((w1 >> 38) | (w2 << 26)) & MASK51);
+        let (h3, h4) = (((w2 >> 25) | (w3 << 39)) & MASK51, (w3 >> 12) & MASK51);
         crate::ret_if!(h1 == MASK51 && h2 == MASK51 && h3 == MASK51 && h4 == MASK51 && h0 >= (MASK51 - 18), None);
         Some((Self([h0, h1, h2, h3, h4]), sign))
     }
@@ -789,8 +760,7 @@ const fn batch_to_packed_niels<const N: usize>(pts: &[Point; N]) -> [PackedNiels
         prods[i] = prods[i - 1].mul(pts[i].z);
         i += 1;
     }
-    let mut inv = prods[N - 1].invert();
-    let mut j = N;
+    let (mut inv, mut j) = (prods[N - 1].invert(), N);
     while j > 1 {
         j -= 1;
         let z_inv = inv.mul(prods[j - 1]);
@@ -802,11 +772,9 @@ const fn batch_to_packed_niels<const N: usize>(pts: &[Point; N]) -> [PackedNiels
 }
 const fn build_base_table() -> [[PackedNielsPoint; 8]; 16] {
     let mut flat = [Point::IDENTITY; 128];
-    let mut base = Point::BASE;
-    let mut p = 0usize;
+    let (mut base, mut p) = (Point::BASE, 0usize);
     while p < 16 {
-        let base_cached = CachedPoint::from_point(base);
-        let mut cur = base;
+        let (base_cached, mut cur) = (CachedPoint::from_point(base), base);
         flat[p * 8] = cur;
         let mut m = 1usize;
         while m < 8 {
@@ -856,13 +824,9 @@ impl Point {
     /// Dedicated doubling for `a = -1` twisted Edwards curves (`dbl-2008-hwcd`).
     #[inline(always)]
     const fn double_inner<const WITH_T: bool>(self) -> Self {
-        let a = self.x.sq();
-        let b = self.y.sq();
-        let c = self.z.sq();
-        let c = c.add(c);
-        let g = b.sub2(a);
-        let f = c.sub(g);
-        let h = a.add(b);
+        let (a, b, c) = (self.x.sq(), self.y.sq(), self.z.sq());
+        let (c, g) = (c.add(c), b.sub2(a));
+        let (f, h) = (c.sub(g), a.add(b));
         let e = self.x.add(self.y).sq().sub(h);
         Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: if WITH_T { e.mul(h) } else { Fe::ZERO } }
     }
@@ -876,8 +840,7 @@ impl Point {
     }
     fn to_bytes(self) -> [u8; 32] {
         let z_inv = self.z.invert();
-        let x = self.x.mul(z_inv);
-        let y = self.y.mul(z_inv);
+        let (x, y) = (self.x.mul(z_inv), self.y.mul(z_inv));
         let mut out = y.to_bytes();
         out[31] |= (x.to_bytes()[0] & 1) << 7;
         out
@@ -887,38 +850,26 @@ impl Point {
     const fn double_no_t(self) -> Self {
         self.double_inner::<false>()
     }
+    #[inline(always)]
+    const fn finish_add(a: Fe, b: Fe, c: Fe, d: Fe) -> Self {
+        let (e, f, g, h) = (b.sub2(a), d.sub2(c), d.add(c), b.add(a));
+        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+    }
     /// Complete unified addition with a [`CachedPoint`] (`add-2008-hwcd-3`).
     #[inline]
     const fn add_cached(self, rhs: CachedPoint) -> Self {
-        let a = self.y.sub2(self.x).mul(rhs.y_minus_x);
-        let b = self.y.add(self.x).mul(rhs.y_plus_x);
-        let c = self.t.mul(rhs.t2d);
-        let d = self.z.mul(rhs.z2);
-        let e = b.sub2(a);
-        let f = d.sub2(c);
-        let g = d.add(c);
-        let h = b.add(a);
-        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+        Self::finish_add(self.y.sub2(self.x).mul(rhs.y_minus_x), self.y.add(self.x).mul(rhs.y_plus_x), self.t.mul(rhs.t2d), self.z.mul(rhs.z2))
     }
     /// Complete mixed addition with an affine [`NielsPoint`] (7M, `Z2 = 1`).
     #[inline]
     const fn add_niels(self, rhs: NielsPoint) -> Self {
-        let a = self.y.sub2(self.x).mul(rhs.y_minus_x);
-        let b = self.y.add(self.x).mul(rhs.y_plus_x);
-        let c = self.t.mul(rhs.xy2d);
-        let d = self.z.add(self.z);
-        let e = b.sub2(a);
-        let f = d.sub2(c);
-        let g = d.add(c);
-        let h = b.add(a);
-        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+        Self::finish_add(self.y.sub2(self.x).mul(rhs.y_minus_x), self.y.add(self.x).mul(rhs.y_plus_x), self.t.mul(rhs.xy2d), self.z.add(self.z))
     }
     fn build_wnaf_table(self) -> [CachedPoint; 8] {
         let mut table = [CachedPoint::IDENTITY; 8];
         let p2 = CachedPoint::from_point(self.double());
         table[0] = CachedPoint::from_point(self);
-        let mut cur = self;
-        let mut i = 1usize;
+        let (mut cur, mut i) = (self, 1usize);
         while i < 8 {
             cur = cur.add_cached(p2);
             table[i] = CachedPoint::from_point(cur);
@@ -930,18 +881,14 @@ impl Point {
     fn recode_wnaf<const W: usize>(scalar: &[u8; 32]) -> [i8; 256] {
         let mut naf = [0i8; 256];
         let l4 = bytes32_to_limbs4(scalar);
-        let mut limbs = [l4[0], l4[1], l4[2], l4[3], 0u64];
-        let half = 1i32 << (W - 1);
-        let mod_w = 1i32 << W;
-        let mask = mod_w - 1;
-        let mut pos = 0usize;
+        let (mut limbs, half, mod_w) = ([l4[0], l4[1], l4[2], l4[3], 0u64], 1i32 << (W - 1), 1i32 << W);
+        let (mask, mut pos) = (mod_w - 1, 0usize);
         while pos < 256 {
             if ((limbs[pos >> 6] >> (pos & 63)) & 1) == 0 {
                 pos += 1;
                 continue;
             }
-            let word = pos >> 6;
-            let bit = pos & 63;
+            let (word, bit) = (pos >> 6, pos & 63);
             let mut val = (limbs[word] >> bit) as i32;
             if bit + W > 64 {
                 val |= (limbs[word + 1] << (64 - bit)) as i32;
@@ -974,8 +921,7 @@ impl Point {
             e[2 * i + 1] = (scalar[i] >> 4) as i8;
             i += 1;
         }
-        let mut carry = 0i8;
-        let mut j = 0usize;
+        let (mut carry, mut j) = (0i8, 0usize);
         while j < 63 {
             e[j] += carry;
             carry = (e[j] + 8) >> 4;
@@ -987,11 +933,8 @@ impl Point {
     }
     #[inline]
     fn ct_lookup_niels(table: &[PackedNielsPoint; 8], digit: i8) -> NielsPoint {
-        let sign = ((digit >> 7) as u8) & 1;
-        let mask = digit >> 7;
-        let abs = ((digit + mask) ^ mask) as u8;
-        let mut res = PackedNielsPoint::IDENTITY;
-        let mut j = 1u8;
+        let (sign, mask) = (((digit >> 7) as u8) & 1, digit >> 7);
+        let (abs, mut res, mut j) = (((digit + mask) ^ mask) as u8, PackedNielsPoint::IDENTITY, 1u8);
         while j <= 8 {
             let eq = core::hint::black_box((((abs ^ j) as u64).wrapping_sub(1) >> 63) & 1);
             res = PackedNielsPoint::ct_select(res, table[(j - 1) as usize], eq);
@@ -1002,9 +945,7 @@ impl Point {
     }
     /// Constant-time fixed-base scalar multiplication `scalar * B` for `scalar < 2^255`.
     fn scalar_mul_base(scalar: &[u8; 32]) -> Self {
-        let mut e = Self::recode_radix16(scalar);
-        let mut acc = Self::IDENTITY;
-        let mut pass = 4usize;
+        let (mut e, mut acc, mut pass) = (Self::recode_radix16(scalar), Self::IDENTITY, 4usize);
         while pass > 0 {
             pass -= 1;
             if pass < 3 {
@@ -1021,9 +962,7 @@ impl Point {
     }
     /// Variable-time width-6/width-5 wNAF Straus-Shamir `s1 * B + s2 * p2` for public verification inputs.
     fn double_scalar_mul_base(s1: &[u8; 32], s2: &[u8; 32], p2: Self) -> Self {
-        let n1 = Self::recode_wnaf::<6>(s1);
-        let n2 = Self::recode_wnaf::<5>(s2);
-        let t2 = p2.build_wnaf_table();
+        let (n1, n2, t2) = (Self::recode_wnaf::<6>(s1), Self::recode_wnaf::<5>(s2), p2.build_wnaf_table());
         let mut i = 255usize;
         while i > 0 && (n1[i] | n2[i]) == 0 {
             i -= 1;
@@ -1031,8 +970,7 @@ impl Point {
         crate::ret_if!((n1[i] | n2[i]) == 0, Self::IDENTITY);
         let mut acc = Self::IDENTITY;
         loop {
-            let d1 = n1[i];
-            let d2 = n2[i];
+            let (d1, d2) = (n1[i], n2[i]);
             if d1 != 0 {
                 let pt = BASE_WNAF_TABLE[(d1.unsigned_abs() >> 1) as usize].unpack();
                 acc = acc.add_niels(if d1 > 0 { pt } else { pt.neg() });
@@ -1051,13 +989,11 @@ impl Point {
     fn from_bytes(bytes: &[u8; 32]) -> Option<Self> {
         let (y, sign) = Fe::from_compressed_y(bytes)?;
         let y2 = y.sq();
-        let u = y2.sub2(Fe::ONE);
-        let v = Fe::D.mul(y2).add(Fe::ONE);
+        let (u, v) = (y2.sub2(Fe::ONE), Fe::D.mul(y2).add(Fe::ONE));
         // x = u * v^3 * (u * v^7)^((p - 5) / 8)
         let v2 = v.sq();
         let v3 = v2.mul(v);
-        let v7 = v3.sq().mul(v);
-        let uv3 = u.mul(v3);
+        let (v7, uv3) = (v3.sq().mul(v), u.mul(v3));
         let uv7 = u.mul(v7);
         let mut x = uv3.mul(uv7.pow22523());
         let vx2 = v.mul(x.sq());
@@ -1105,9 +1041,6 @@ fn scalar_is_canonical(s: &[u8; 32]) -> bool {
     sub_scalar_l(&bytes32_to_limbs4(s)).1 == 1
 }
 /// Constant-time reduction of a 512-bit little-endian integer modulo `L`.
-///
-/// Uses fixed-width word-wise reduction: 1. `y = x[0..4] + x[4..6] * (2^256 mod L) + x[6..8] * (2^384 mod L)` (`y < 2^381`) 2. `p = (y >> 256) * (16 * (L - 2^252))` (`p < 1.5 * L`)
-/// 3. `z = (y & (2^256 - 1)) + 3 * L - p` (`0 < z < 19 * L`) 4. `r = (z & (2^252 - 1)) - (z >> 252) * (L - 2^252)` with one constant-time conditional `+ L`.
 fn reduce_512_mod_l(x: &[u64; 8]) -> [u8; 32] {
     const C256: [u64; 4] = [0xd6ec_3174_8d98_951d, 0xc6ef_5bf4_737d_cf70, 0xffff_ffff_ffff_fffe, 0x0fff_ffff_ffff_ffff];
     const C384: [u64; 4] = [0x3982_2129_a02a_6271, 0xb64a_7f43_5e4f_dd95, 0x7ed9_ce5a_30a2_c131, 0x0210_6215_d086_329a];
@@ -1154,19 +1087,16 @@ fn reduce_512_mod_l(x: &[u64; 8]) -> [u8; 32] {
         (z[i], borrow) = (d1, u64::from(b0 || b1));
     }
     z[4] = z[4].wrapping_sub(borrow);
-    let q3 = (z[3] >> 60) | (z[4] << 4);
-    let mut r3 = [z[0], z[1], z[2], z[3] & 0x0fff_ffff_ffff_ffff];
+    let (q3, mut r3) = ((z[3] >> 60) | (z[4] << 4), [z[0], z[1], z[2], z[3] & 0x0fff_ffff_ffff_ffff]);
     let t0 = (q3 as u128) * (SCALAR_L[0] as u128);
     let t1 = (q3 as u128) * (SCALAR_L[1] as u128) + (t0 >> 64);
-    let mut t = [t0 as u64, t1 as u64, (t1 >> 64) as u64, 0u64];
-    let mut b = 0u64;
+    let (mut t, mut b) = ([t0 as u64, t1 as u64, (t1 >> 64) as u64, 0u64], 0u64);
     for i in 0..4 {
         let (d0, b0) = r3[i].overflowing_sub(t[i]);
         let (d1, b1) = d0.overflowing_sub(b);
         (r3[i], b) = (d1, u64::from(b0 || b1));
     }
-    let mask = core::hint::black_box(0u64.wrapping_sub(b));
-    let mut c = 0u128;
+    let (mask, mut c) = (core::hint::black_box(0u64.wrapping_sub(b)), 0u128);
     for i in 0..4 {
         let acc = (r3[i] as u128) + ((SCALAR_L[i] & mask) as u128) + c;
         (r3[i], c) = (acc as u64, acc >> 64);
@@ -1231,13 +1161,11 @@ fn ed25519_expand_seed(seed: &[u8; 32]) -> (crate::auth::ZeroizeBuf<64>, crate::
 /// Signs `msg` with a 32-byte RFC 8032 Ed25519 private seed, returning the 64-byte signature `(R || S)`.
 pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
     let (h, a) = ed25519_expand_seed(seed);
-    let pk = Point::scalar_mul_base(&a.0).to_bytes();
-    let mut r_hash = Sha512::new();
+    let (pk, mut r_hash) = (Point::scalar_mul_base(&a.0).to_bytes(), Sha512::new());
     r_hash.update(&h.0[32..64]);
     r_hash.update(msg);
     let r = crate::auth::ZeroizeBuf(scalar_from_hash64(&crate::auth::ZeroizeBuf(r_hash.finalize()).0));
-    let cap_r = Point::scalar_mul_base(&r.0).to_bytes();
-    let mut k_hash = Sha512::new();
+    let (cap_r, mut k_hash) = (Point::scalar_mul_base(&r.0).to_bytes(), Sha512::new());
     k_hash.update(&cap_r);
     k_hash.update(&pk);
     k_hash.update(msg);
@@ -1250,8 +1178,6 @@ pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
     sig
 }
 /// Verifies an RFC 8032 Ed25519 signature over `msg` against `public_key`.
-///
-/// Enforces canonical scalar `S < L` and canonical point decoding for both `public_key` and `R`, checking `S * B - k * A == R`.
 pub fn ed25519_verify(public_key: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -> bool {
     let mut r_bytes = [0u8; 32];
     let mut s_bytes = [0u8; 32];
@@ -1270,7 +1196,6 @@ pub fn ed25519_verify(public_key: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -
     k_hash.update(msg);
     let k = scalar_from_hash64(&k_hash.finalize());
     let check = Point::double_scalar_mul_base(&s_bytes, &k, a_point.neg());
-    let rx_z = r_point.x.mul(check.z);
-    let ry_z = r_point.y.mul(check.z);
+    let (rx_z, ry_z) = (r_point.x.mul(check.z), r_point.y.mul(check.z));
     ct_eq(&check.x.sub(rx_z).to_bytes(), &[0u8; 32]) & ct_eq(&check.y.sub(ry_z).to_bytes(), &[0u8; 32])
 }

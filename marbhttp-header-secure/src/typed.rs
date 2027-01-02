@@ -1,20 +1,16 @@
 //! Zero-dependency, `no_std`-compatible [`TypedHeader`] bridge for [`crate::HeaderIndex`], `HeaderMap`, `RequestHead`, and `ResponseHead`.
 
-use crate::{
-    auth::{parse_authorization, AuthError, Credentials},
-    content_disposition::{ContentDisposition, DispositionError},
-    cookie::{Cookie, CookieError, HttpDate, SetCookie},
-    cors::{AccessControlAllowOrigin, CorsError, CorsHeaderList, CorsMethod, CorsMethods, CorsRequestHeaders, Origin},
-    forwarded::{ForwardedElement, ForwardedError, ViaHop},
-    hsts::{HstsError, StrictTransportSecurity},
-    priority::{sfv::SfvError, ExtensiblePriority},
-    range::{ContentRange, RangeError},
-    ByteSink, KnownHeader, SecureError, SinkOverflow,
-};
-use crate::{
-    link::{Link, LinkError},
-    websocket::{SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, WebSocketError},
-};
+use crate::auth::{parse_authorization, AuthError, Credentials};
+use crate::content_disposition::{ContentDisposition, DispositionError};
+use crate::cookie::{Cookie, CookieError, HttpDate, SetCookie};
+use crate::cors::{AccessControlAllowOrigin, CorsError, CorsHeaderList, CorsMethod, CorsMethods, CorsRequestHeaders, Origin};
+use crate::forwarded::{ForwardedElement, ForwardedError, ViaHop};
+use crate::hsts::{HstsError, StrictTransportSecurity};
+use crate::link::{Link, LinkError};
+use crate::priority::{sfv::SfvError, ExtensiblePriority};
+use crate::range::{ContentRange, RangeError};
+use crate::websocket::{SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Upgrade, WebSocketError};
+use crate::{ByteSink, KnownHeader, SecureError, SinkOverflow};
 crate::doc_enum! {
     #[doc = "Canonical header name for a [`TypedHeader`] implementation."]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

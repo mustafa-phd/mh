@@ -1,8 +1,5 @@
 //! Compiled O(1) RFC 9110 §6.5.1 trailer allowlist shared across HTTP/1.1, HTTP/2, and HTTP/3.
 //!
-//! Uses a 128-bit [`KnownHeader`] bitmask plus up to [`MAX_CUSTOM_ALLOWLIST`] (16) custom names
-//! indexed by a seeded 24-slot tagged open-addressed hash table with zero heap allocation.
-//!
 //! ```
 //! use marbhttp_header_secure::{KnownHeader, TrailerAllowlist};
 //!
@@ -57,8 +54,7 @@ fn hash_header_ci(name: &[u8], seed: u32) -> u32 {
 }
 #[inline(always)]
 fn allowlist_slot_and_tag(h: u32) -> (usize, u8) {
-    let slot = ((u64::from(h) * (ALLOWLIST_SLOTS as u64)) >> 32) as usize;
-    let tag = ((h >> 24) as u8) & 0x0F;
+    let (slot, tag) = (((u64::from(h) * (ALLOWLIST_SLOTS as u64)) >> 32) as usize, ((h >> 24) as u8) & 0x0F);
     (slot, (if tag == 0 { 1 } else { tag }) << 4)
 }
 #[inline(always)]
@@ -249,8 +245,7 @@ impl<'a> TrailerAllowlist<'a> {
     #[cold]
     #[inline(never)]
     fn rollback_extend(&mut self, saved_known: [u64; 2], saved_len: u8, saved_len_mask: u16) {
-        self.known_mask = saved_known;
-        self.custom_len_mask = saved_len_mask;
+        (self.known_mask, self.custom_len_mask) = (saved_known, saved_len_mask);
         let (cur, prev) = (self.custom_len as usize, saved_len as usize);
         if cur > prev {
             self.custom[prev..cur].fill(b"");
@@ -265,17 +260,11 @@ impl<'a> TrailerAllowlist<'a> {
             }
         }
     }
-    /// Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`,
-    /// returning `Err(TrailerAllowlistError::Overflow)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied.
-    #[inline]
-    pub fn try_from_slice_with_seed(names: &[&'a [u8]], seed: u64) -> Result<Self, TrailerAllowlistError> {
-        Self::try_from_slice_inner(names, seed, false)
-    }
-    /// Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`]; fails closed (rejecting all trailers, [`Self::is_overflowed`] `== true`) if more than
-    /// [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied instead of silently truncating.
-    #[inline]
-    pub fn from_slice(names: &[&'a [u8]]) -> Self {
-        Self::try_from_slice(names).unwrap_or_else(|_| Self::overflowed())
+    crate::pub_getters! {
+        "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`," =>
+            fn try_from_slice_with_seed(names: &[&'a [u8]], seed: u64) -> Result<Self, TrailerAllowlistError>  = Self::try_from_slice_inner(names, seed, false);
+        "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`]; fails closed (rejecting all trailers, [`Self::is_overflowed`] `== true`) if more than" =>
+            fn from_slice(names: &[&'a [u8]]) -> Self  = Self::try_from_slice(names).unwrap_or_else(|_| Self::overflowed());
     }
     #[inline]
     fn extend_from_trailer_header_inner(&mut self, value: &'a [u8], auto_seed: bool) -> Result<(), TrailerAllowlistError> {
@@ -305,14 +294,12 @@ impl<'a> TrailerAllowlist<'a> {
         Ok(())
     }
     /// Parses an RFC 9110 `Trailer` header value (`#field-name`) and merges its declared field names into this
-    /// allowlist atomically, rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow.
     #[inline]
     pub fn extend_from_trailer_header(&mut self, value: &'a [u8]) -> Result<(), TrailerAllowlistError> {
         let auto_seed = self.seed == fold_allowlist_seed(DEFAULT_ALLOWLIST_SEED);
         self.extend_from_trailer_header_inner(value, auto_seed)
     }
     /// Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`] using an explicit hash `seed`,
-    /// rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow.
     #[inline]
     pub fn from_trailer_header_with_seed(value: &'a [u8], seed: u64) -> Result<Self, TrailerAllowlistError> {
         let mut out = Self::empty_with_seed(seed);

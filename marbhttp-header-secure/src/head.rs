@@ -1,6 +1,5 @@
 //! Owned HTTP/1.1 [`RequestHead`] / [`ResponseHead`] builders and RFC 9110 §7.6.1 [`sanitize_hop_by_hop`].
 //!
-//! # Examples
 //! ```
 //! use marbhttp_header_secure::{KnownHeader, RequestHead, ResponseHead, SecureConfig, sanitize_hop_by_hop};
 //! let mut req = RequestHead::new(b"GET", b"/api").unwrap()
@@ -114,32 +113,44 @@ macro_rules! impl_head_map_methods {
             }
     };
 }
-#[inline(never)]
-fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
-    let (mut extra_known, mut stack_buf, mut stack_len, mut stack_spans, mut stack_count) = (0u128, [0u8; 256], 0usize, [(0u16, 0u16); 16], 0usize);
-    let (mut spill_buf, mut spill_spans): (Vec<u8>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+#[inline]
+fn for_each_connection_nomination(headers: &HeaderMap, skip_simple: bool, mut on_custom: impl FnMut(&[u8])) -> u128 {
+    let mut nominated_known = 0u128;
     for val in headers.get_all(KnownHeader::Connection) {
+        if skip_simple {
+            let t = trim_ows(val);
+            crate::cont_if!(eq_ascii_ci_fast(t, b"keep-alive") || eq_ascii_ci_fast(t, b"close"));
+        }
         for raw in val.split(|&b| b == b',') {
             let tok = trim_ows(raw);
             crate::cont_if!(tok.is_empty());
             if let Some(kh) = classify_known_header(tok) {
                 if !is_hop_by_hop_known(kh) && !is_protected_connection_target_known(kh) {
-                    extra_known |= 1u128 << kh.index();
+                    nominated_known |= 1u128 << kh.index();
                 }
             } else if !eq_ascii_ci_fast(tok, b"close") && !eq_ascii_ci_fast(tok, b"keep-alive") && !eq_ascii_ci_fast(tok, b"proxy-connection") {
-                if stack_count < 16 && stack_len + tok.len() <= 256 {
-                    stack_buf[stack_len..stack_len + tok.len()].copy_from_slice(tok);
-                    stack_spans[stack_count] = (stack_len as u16, (stack_len + tok.len()) as u16);
-                    stack_len += tok.len();
-                    stack_count += 1;
-                } else {
-                    let start = spill_buf.len();
-                    spill_buf.extend_from_slice(tok);
-                    spill_spans.push((start, spill_buf.len()));
-                }
+                on_custom(tok);
             }
         }
     }
+    nominated_known
+}
+#[inline(never)]
+fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
+    let (mut stack_buf, mut stack_len, mut stack_spans, mut stack_count) = ([0u8; 256], 0usize, [(0u16, 0u16); 16], 0usize);
+    let (mut spill_buf, mut spill_spans): (Vec<u8>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+    let mut extra_known = for_each_connection_nomination(headers, false, |tok| {
+        if stack_count < 16 && stack_len + tok.len() <= 256 {
+            stack_buf[stack_len..stack_len + tok.len()].copy_from_slice(tok);
+            stack_spans[stack_count] = (stack_len as u16, (stack_len + tok.len()) as u16);
+            stack_len += tok.len();
+            stack_count += 1;
+        } else {
+            let start = spill_buf.len();
+            spill_buf.extend_from_slice(tok);
+            spill_spans.push((start, spill_buf.len()));
+        }
+    });
     let mut removed = false;
     while extra_known != 0 {
         let idx = extra_known.trailing_zeros() as usize;
@@ -159,10 +170,6 @@ fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
 const CONN_BIT: u64 = 1u64 << KnownHeader::Connection.index();
 static OTHER_HOP: crate::Aligned64<[KnownHeader; 5]> = crate::Aligned64([KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade]);
 /// Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.
-///
-/// Removes `Connection` plus non-protected field-names nominated in `Connection` header values, as well as `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`,
-/// `Trailer`, `Transfer-Encoding`, `Upgrade`, and `TE` (unless `keep_te_trailers` is `true` and `TE` includes `trailers`, in which case `TE` is normalized to `trailers`). Ignores `Connection`
-/// tokens naming protected framing, authentication, or forwarding headers (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`).
 pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
     let hop_hit = headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK;
     crate::ret_if!(hop_hit == 0 && !headers.may_have_custom_hop());
@@ -309,8 +316,7 @@ impl RequestHead {
     }
     #[doc = "Resolves an RFC 3986 §5.2 redirect `location` against the current request target, validates it against `cfg`, and updates this request head's target atomically."]
     pub fn resolve_redirect_target(&mut self, location: &[u8], cfg: &SecureConfig) -> Result<(), SecureError> {
-        let cur = self.target.as_slice();
-        let mut resolved = SmallBytes::<64>::new();
+        let (cur, mut resolved) = (self.target.as_slice(), SmallBytes::<64>::new());
         if cur.first() == Some(&b'/') { crate::uri::resolve_origin_redirect_into(cur, location, &mut resolved) } else { crate::uri::resolve_reference_into(cur, location, &mut resolved) }
             .map_err(|_| SecureError::MalformedRequestTarget)?;
         Self::validate_req_target(self.method.as_slice(), resolved.as_slice(), cfg)?;
@@ -318,7 +324,6 @@ impl RequestHead {
         Ok(())
     }
     /// Strips sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, sensitive-flagged entries, and `Referer` on HTTPS/WSS downgrade)
-    /// when redirecting cross-origin or downgrading scheme from `from_uri` to `to_uri`.
     #[inline]
     pub fn sanitize_redirect(&mut self, from_uri: &[u8], to_uri: &[u8]) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> {
         crate::redirect::sanitize_redirect_headers(&mut self.headers, from_uri, to_uri)
@@ -334,10 +339,6 @@ impl RequestHead {
         encode_http1_request_head_map_version(self.method.as_slice(), self.target.as_slice(), self.version, &self.headers, cfg, out)
     }
     /// Streams this HTTP/1.x request head as RFC 9113 §8.3.1 / RFC 9114 §4.3.1 HTTP/2 & HTTP/3 pseudo-headers and lowercase non-hop-by-hop regular headers `(name, value, sensitive)`
-    /// into `emit` without per-header heap allocations.
-    ///
-    /// Emits `:method`, `:scheme` (omitted for standard `CONNECT`), `:authority` (using `authority` if provided, else the `Host` header if present), and `:path` (omitted for standard `CONNECT`),
-    /// followed by all non-hop-by-hop headers (stripping `Host`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, and normalizing `TE` to `trailers`).
     pub fn visit_h2_h3_headers<E>(&self, scheme: &[u8], authority: Option<&[u8]>, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
         let method = self.method.as_slice();
         let is_connect = method == b"CONNECT";
@@ -360,22 +361,8 @@ impl RequestHead {
 #[inline]
 fn scan_connection_nominations(headers: &HeaderMap) -> (u128, bool) {
     crate::ret_if!((headers.known_mask()[0] & CONN_BIT) == 0, (0, false));
-    let (mut nominated_known, mut has_custom) = (0u128, false);
-    for val in headers.get_all(KnownHeader::Connection) {
-        let t = trim_ows(val);
-        crate::cont_if!(eq_ascii_ci_fast(t, b"keep-alive") || eq_ascii_ci_fast(t, b"close"));
-        for raw in val.split(|&b| b == b',') {
-            let tok = trim_ows(raw);
-            crate::cont_if!(tok.is_empty());
-            if let Some(kh) = classify_known_header(tok) {
-                if !is_hop_by_hop_known(kh) && !is_protected_connection_target_known(kh) {
-                    nominated_known |= 1u128 << kh.index();
-                }
-            } else if !eq_ascii_ci_fast(tok, b"close") && !eq_ascii_ci_fast(tok, b"keep-alive") && !eq_ascii_ci_fast(tok, b"proxy-connection") {
-                has_custom = true;
-            }
-        }
-    }
+    let mut has_custom = false;
+    let nominated_known = for_each_connection_nomination(headers, true, |_| has_custom = true);
     (nominated_known, has_custom)
 }
 #[cold]
@@ -401,8 +388,7 @@ fn emit_lowercased<E>(name: &[u8], value: &[u8], sensitive: bool, emit: &mut imp
     emit(&lower, value, sensitive)
 }
 fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_trailers: bool, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
-    let all_custom_lower = headers._all_custom_names_lowercase();
-    let check_custom_hop = headers.may_have_custom_hop();
+    let (all_custom_lower, check_custom_hop) = (headers._all_custom_names_lowercase(), headers.may_have_custom_hop());
     if (headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK) == 0 && !check_custom_hop && all_custom_lower {
         for (name, value, known, sensitive) in headers._iter_outbound() {
             crate::cont_if!(skip_host && known == Some(KnownHeader::Host));
@@ -488,8 +474,7 @@ impl ResponseHead {
     pub fn encode_http1<S: ByteSink + ?Sized>(&self, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
         encode_http1_response_head_map_version(self.version, self.status, &self.headers, cfg, out)
     }
-    /// Streams this HTTP/1.x response head as RFC 9113 §8.3.2 / RFC 9114 §4.3.2 `:status` and lowercase non-hop-by-hop regular headers `(name, value, sensitive)` into `emit` without
-    /// per-header heap allocations.
+    /// Streams this HTTP/1.x response head as RFC 9113 §8.3.2 / RFC 9114 §4.3.2 `:status` and lowercase non-hop-by-hop regular headers `(name, value, sensitive)` into `emit` without per-header heap allocations.
     pub fn visit_h2_h3_headers<E>(&self, mut emit: impl FnMut(&[u8], &[u8], bool) -> Result<(), E>) -> Result<(), E> {
         let s = self.status;
         let status_buf = [b'0' + (s / 100) as u8, b'0' + ((s / 10) % 10) as u8, b'0' + (s % 10) as u8];
