@@ -250,12 +250,16 @@ pub mod validate {
     pub fn evaluate_h2_early_data(
         head: &H2RequestHead, sc: &crate::hpack::HeaderBlockScratch, received_in_early_data: bool, policy: &marbhttp_header_secure::early_data::EarlyDataPolicy,
     ) -> marbhttp_header_secure::early_data::EarlyDataDecision {
-        let (mut has_hdr, mut has_creds) = (false, false);
-        for (name, value) in sc.iter() {
-            if name == marbhttp_header_secure::early_data::EARLY_DATA_HEADER_NAME && marbhttp_header_secure::early_data::EarlyData::parse(value).is_ok() {
+        let (buf, mut has_hdr, mut has_creds) = (sc.buffer(), false, false);
+        for hdr in sc.headers().get(head.regular_start..).unwrap_or(&[]) {
+            let name = hdr.name.as_slice(buf);
+            if !has_hdr && name == marbhttp_header_secure::early_data::EARLY_DATA_HEADER_NAME && marbhttp_header_secure::early_data::EarlyData::parse(hdr.value.as_slice(buf)).is_ok() {
                 has_hdr = true;
-            } else if matches!(name, b"authorization" | b"proxy-authorization" | b"cookie") {
+            } else if !has_creds && matches!(name, b"authorization" | b"proxy-authorization" | b"cookie") {
                 has_creds = true;
+            }
+            if has_hdr && has_creds {
+                break;
             }
         }
         let req = marbhttp_header_secure::early_data::EarlyDataRequest::new(head.method(sc), head.path(sc).unwrap_or(b""))

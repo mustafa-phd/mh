@@ -230,17 +230,14 @@ fn async_webtransport_capsules_early_hints_and_priority_update() {
             while let Some(mut req) = accept.accept_request().await {
                 if req.headers.iter().any(|(n, v)| n == b":protocol" && v == b"webtransport") {
                     req.send.accept_webtransport_session(&[]).await.unwrap();
-                    let mut raw_cap_bytes = Vec::new();
+                    let mut saw_cap = false;
                     while let Some(Ok(ev)) = req.recv.recv_event().await {
-                        if let TokioH2Event::Data { data, end_stream, .. } = ev {
-                            raw_cap_bytes.extend_from_slice(&data);
-                            if end_stream {
-                                break;
-                            }
+                        if matches!(ev, TokioH2Event::Capsule { .. }) {
+                            assert_eq!(ev.as_wt_capsule(), Some(Ok(WtCapsule::Datagram { payload: b"wt-ping" })));
+                            saw_cap = true;
                         }
                     }
-                    let (decoded, _) = marbhttp_h2::decode_wt_capsule_wire(&raw_cap_bytes, 4096).unwrap();
-                    assert_eq!(decoded, WtCapsule::Datagram { payload: b"wt-ping" });
+                    assert!(saw_cap);
                     req.send.send_wt_capsule(&WtCapsule::Datagram { payload: b"wt-pong" }, true).await.unwrap();
                     served += 1;
                 } else {
@@ -262,17 +259,14 @@ fn async_webtransport_capsules_early_hints_and_priority_update() {
         let (mut wt_send, mut wt_recv) = client_handle.open_webtransport_session(b"https", b"wt.example", b"/wt", &[]).await.unwrap();
         wt_send.send_priority_update(b"u=0, i").await.unwrap();
         wt_send.send_wt_capsule(&WtCapsule::Datagram { payload: b"wt-ping" }, true).await.unwrap();
-        let mut wt_reply_bytes = Vec::new();
+        let mut saw_reply_cap = false;
         while let Some(Ok(ev)) = wt_recv.recv_event().await {
-            if let TokioH2Event::Data { data, end_stream, .. } = ev {
-                wt_reply_bytes.extend_from_slice(&data);
-                if end_stream {
-                    break;
-                }
+            if matches!(ev, TokioH2Event::Capsule { .. }) {
+                assert_eq!(ev.as_wt_capsule(), Some(Ok(WtCapsule::Datagram { payload: b"wt-pong" })));
+                saw_reply_cap = true;
             }
         }
-        let (reply_cap, _) = marbhttp_h2::decode_wt_capsule_wire(&wt_reply_bytes, 4096).unwrap();
-        assert_eq!(reply_cap, WtCapsule::Datagram { payload: b"wt-pong" });
+        assert!(saw_reply_cap);
 
         // Also test TokioH2Event::as_wt_capsule helper directly.
         let cap_ev = TokioH2Event::Capsule { stream_id: 1, capsule_type: 0, payload: b"dgram".to_vec() };
@@ -361,5 +355,161 @@ fn async_h2c_upgrade_and_prior_knowledge_roundtrip() {
         assert_eq!(body2, b"prior-h2c");
         drop(cli2);
         srv2.await.unwrap();
+    });
+}
+
+#[test]
+fn tokio_capsule_delivery_driver_and_split_including_multi_and_truncated() {
+    block_on(async {
+        // 1. TokioH2Driver::next_event delivers multiple back-to-back capsules from a single DATA frame.
+        let (c_io, s_io) = tokio::io::duplex(32 * 1024);
+        let cfg_srv = H2Config::new().with_enable_connect_protocol(true).with_wt_max_sessions(4);
+        let cfg_cli = H2Config::new().with_role(H2Role::Client).with_enable_connect_protocol(true).with_wt_max_sessions(4);
+        let mut srv = TokioH2Driver::new(s_io, cfg_srv);
+        let mut cli = TokioH2Driver::new(c_io, cfg_cli);
+
+        let srv_task = tokio::spawn(async move {
+            srv.handshake().await.unwrap();
+            let mut caps = Vec::new();
+            while let Some(ev) = srv.next_event().await.unwrap() {
+                match ev {
+                    TokioH2Event::RequestHeaders { stream_id, .. } => {
+                        srv.send_response(stream_id, &[(b":status", b"200")], false).await.unwrap();
+                    }
+                    TokioH2Event::Capsule { capsule_type, payload, .. } => {
+                        caps.push((capsule_type, payload));
+                        if caps.len() == 2 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            caps
+        });
+
+        cli.handshake().await.unwrap();
+        while !matches!(cli.next_event().await.unwrap(), Some(TokioH2Event::Settings)) {}
+        let st = cli.open_stream(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/m")], false).await.unwrap();
+        while !matches!(cli.next_event().await.unwrap(), Some(TokioH2Event::ResponseHeaders { .. })) {}
+        // Encode two capsules (type 0 "one", type 0 "two") in a single DATA frame.
+        let two_caps = [0u8, 3, b'o', b'n', b'e', 0, 3, b't', b'w', b'o'];
+        st.send_data(&mut cli, &two_caps, true).await.unwrap();
+        let caps = srv_task.await.unwrap();
+        assert_eq!(caps, vec![(0, b"one".to_vec()), (0, b"two".to_vec())]);
+        drop(cli);
+
+        // 2. Truncated capsule on END_STREAM triggers CapsuleError + RST_STREAM on TokioH2Connection.
+        let (c_io2, s_io2) = tokio::io::duplex(32 * 1024);
+        let (srv_handle, mut accept, srv_conn) = TokioH2Driver::new(s_io2, H2Config::new().with_enable_connect_protocol(true).with_wt_max_sessions(4)).split_server();
+        let srv_conn_task = tokio::spawn(srv_conn);
+        let (cli_handle, cli_conn) = TokioH2Driver::new(c_io2, H2Config::new().with_role(H2Role::Client).with_enable_connect_protocol(true).with_wt_max_sessions(4)).split();
+        let cli_conn_task = tokio::spawn(cli_conn);
+        cli_handle.ping().await.unwrap();
+
+        let srv_trunc = tokio::spawn(async move {
+            let mut req = accept.accept_request().await.unwrap();
+            req.send.accept_webtransport_session(&[]).await.unwrap();
+            let err = req.recv.recv_event().await.expect("must deliver CapsuleError").unwrap_err();
+            assert!(matches!(err, TokioH2Error::H2(H2Error::CapsuleError)), "expected CapsuleError, got {err:?}");
+            drop((req, accept, srv_handle));
+        });
+
+        let (mut wt_send, mut wt_recv) = cli_handle.open_webtransport_session(b"https", b"wt.example", b"/trunc", &[]).await.unwrap();
+        // Type 0, declared length 10, only 2 payload bytes + END_STREAM -> truncated capsule!
+        wt_send.send_data(&[0u8, 10, b'a', b'b'], true).await.unwrap();
+        let mut saw_rst = false;
+        while let Some(ev) = wt_recv.recv_event().await {
+            if matches!(ev, Ok(TokioH2Event::Reset { error_code: marbhttp_h2::ErrorCode::ProtocolError, .. })) {
+                saw_rst = true;
+                break;
+            }
+        }
+        assert!(saw_rst, "truncated capsule must send RST_STREAM(PROTOCOL_ERROR) to peer");
+        srv_trunc.await.unwrap();
+        drop((wt_send, wt_recv, cli_handle));
+        let _ = (srv_conn_task.await, cli_conn_task.await);
+    });
+}
+
+#[test]
+fn tokio_split_respects_peer_max_frame_size_on_incremental_send() {
+    block_on(async {
+        let (c_io, s_io) = tokio::io::duplex(128 * 1024);
+        // Server advertises 16_384 max frame size; client advertises 32_768 locally.
+        let srv_cfg = H2Config::new().with_max_frame_size(16_384);
+        let cli_cfg = H2Config::new().with_role(H2Role::Client).with_max_frame_size(32_768);
+        let (srv_handle, mut accept, srv_conn) = TokioH2Driver::new(s_io, srv_cfg).split_server();
+        let srv_task = tokio::spawn(srv_conn);
+        let (cli_handle, cli_conn) = TokioH2Driver::new(c_io, cli_cfg).split();
+        let cli_task = tokio::spawn(cli_conn);
+        // Exchange SETTINGS via PING so both peers observe each other's MAX_FRAME_SIZE.
+        cli_handle.ping().await.unwrap();
+
+        let payload = vec![b'X'; 40_000];
+        let expected = payload.clone();
+        let srv_reader = tokio::spawn(async move {
+            let mut req = accept.accept_request().await.unwrap();
+            let mut got = Vec::with_capacity(40_000);
+            while let Some(ev) = req.recv.recv_event().await {
+                if let TokioH2Event::Data { data, end_stream, .. } = ev.unwrap() {
+                    assert!(data.len() <= 16_384, "peer must slice DATA frames to server MAX_FRAME_SIZE=16384, got {}", data.len());
+                    got.extend_from_slice(&data);
+                    if end_stream {
+                        break;
+                    }
+                }
+            }
+            req.send.send_response(&[(b":status".as_slice(), b"200".as_slice())], true).await.unwrap();
+            drop((req, accept, srv_handle));
+            got
+        });
+
+        let (mut send, mut recv) = cli_handle.open_stream(&[(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"ex"), (b":path", b"/mfs")], false).await.unwrap();
+        send.send_data(&payload, true).await.unwrap();
+        while let Some(ev) = recv.recv_event().await {
+            if matches!(ev.unwrap(), TokioH2Event::ResponseHeaders { .. }) {
+                break;
+            }
+        }
+        let got = srv_reader.await.unwrap();
+        assert_eq!(got, expected);
+        drop((send, recv, cli_handle));
+        let _ = (cli_task.await, srv_task.await);
+    });
+}
+
+#[test]
+fn tokio_h2c_upgrade_rejects_smuggling_and_reserved_headers() {
+    block_on(async {
+        type H2cBadCase<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [(&'a [u8], &'a [u8])]);
+        let bad_cases: &[H2cBadCase<'_>] = &[
+            (b"GET /evil HTTP/1.1\r\nX-Inj: 1", b"ex.com", b"/", &[]),
+            (b"G\x00ET", b"ex.com", b"/", &[]),
+            (b"GET", b"ex.com", b"/ HTTP/1.1\r\nHost: evil\r\n\r\nGET /admin", &[]),
+            (b"GET", b"ex.com", b"/has space", &[]),
+            (b"GET", b"ex.com\r\nX-Evil: 1", b"/", &[]),
+            (b"GET", b"ex.com", b"/", &[(b"x-bad:name", b"1")]),
+            (b"GET", b"ex.com", b"/", &[(b"x bad", b"1")]),
+            (b"GET", b"ex.com", b"/", &[(b"x-ok", b"v\r\nX-Injected: 1")]),
+            (b"GET", b"ex.com", b"/", &[(b"x-ok", b"v\x00")]),
+            (b"GET", b"ex.com", b"/", &[(b"Host", b"evil.com")]),
+            (b"GET", b"ex.com", b"/", &[(b"Transfer-Encoding", b"chunked")]),
+            (b"GET", b"ex.com", b"/", &[(b"Content-Length", b"42")]),
+            (b"GET", b"ex.com", b"/", &[(b"Connection", b"keep-alive")]),
+            (b"GET", b"ex.com", b"/", &[(b"Upgrade", b"websocket")]),
+            (b"GET", b"ex.com", b"/", &[(b"HTTP2-Settings", b"AAAA")]),
+            (b"GET", b"ex.com", b"/", &[(b"TE", b"trailers")]),
+            (b"GET", b"ex.com", b"/", &[(b"Keep-Alive", b"timeout=5")]),
+            (b"GET", b"ex.com", b"/", &[(b"Proxy-Connection", b"keep-alive")]),
+        ];
+        for &(method, auth, path, hdrs) in bad_cases {
+            let (c_io, mut s_io) = tokio::io::duplex(4096);
+            let res = TokioH2Driver::connect_h2c_upgrade(c_io, H2Config::new(), method, auth, path, hdrs).await;
+            assert!(res.is_err(), "expected connect_h2c_upgrade to reject ({:?}, {:?}, {:?}, {:?})", method, auth, path, hdrs);
+            let mut leaked = [0u8; 64];
+            let n = tokio::io::AsyncReadExt::read(&mut s_io, &mut leaked).await.unwrap();
+            assert_eq!(n, 0, "rejected h2c upgrade must not write any bytes to wire");
+        }
     });
 }

@@ -158,26 +158,7 @@ type TailValEntry = TailCacheEntry<TAIL_RAW_MAX, TAIL_DEC_MAX>;
 type ResolvedIndexedName<'a> = (&'a [u8], usize, usize, u8, u8, bool, bool);
 #[inline(always)]
 fn eq_wire_128(a: &[u8], b: &[u8]) -> bool {
-    if a.len() <= 16 {
-        if let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<8>(), b.first_chunk::<8>(), a.last_chunk::<8>(), b.last_chunk::<8>()) {
-            return ((u64::from_ne_bytes(*fa) ^ u64::from_ne_bytes(*fb)) | (u64::from_ne_bytes(*la) ^ u64::from_ne_bytes(*lb))) == 0;
-        }
-        return eq_bounded::<0, 8>(a, b);
-    }
-    if a.len() <= 32 {
-        let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<16>(), b.first_chunk::<16>(), a.last_chunk::<16>(), b.last_chunk::<16>()) else { return false };
-        return ((u128::from_ne_bytes(*fa) ^ u128::from_ne_bytes(*fb)) | (u128::from_ne_bytes(*la) ^ u128::from_ne_bytes(*lb))) == 0;
-    }
-    if a.len() > 64 {
-        let (Some(fa), Some(fb), Some(la), Some(lb)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>()) else { return false };
-        let mut d = [0u8; 32];
-        for i in 0..32 {
-            d[i] = (fa[i] ^ fb[i]) | (fa[i + 32] ^ fb[i + 32]) | (la[i] ^ lb[i]) | (la[i + 32] ^ lb[i + 32]);
-        }
-        let &[lo, hi] = d.as_chunks::<16>().0 else { return false };
-        return (u128::from_ne_bytes(lo) | u128::from_ne_bytes(hi)) == 0;
-    }
-    eq_bounded::<32, 64>(a, b)
+    eq_bounded::<0, 128>(a, b)
 }
 #[inline(always)]
 fn resolve_indexed_name(dynamic: &DynamicTable, index: usize) -> Result<ResolvedIndexedName<'_>, H2Error> {
