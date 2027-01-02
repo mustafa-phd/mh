@@ -2,6 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.anti_smuggling_contracts.crate.given use
+    smug_f10_validate_cl_te_conn_flag_mask_fsm_loop-given,
+    smug_f10_trailer_allowlist_slots_overflow_seed_fsm_loop-given,
+    smug_f10_transcode_no_transform_weak_etag_fsm_loop-given,
+    smug_f10_scalar_fused_scan_err_crlf_mask_fsm_loop-given,
+    smug_f10_websocket_list_classify_writer_fsm_loop-given,
+    smug_f10_baggage_trace_context_key_scan_fsm_loop-given,
     smug_f9_validate_fused_scan_framing_state_fsm_loop-given,
     smug_f9_validate_connection_known_hop_by_hop_fsm_loop-given,
     smug_f9_body_secure_forbidden_trailer_obf_fsm_loop-given,
@@ -339,5 +345,41 @@ smug_f9_body_secure_trailer_eol_slow_scan_fsm_loop = record {
 abbrev pub smug_f9_header_validate_name_kind_host_span_fsm_loop {𝓁} : smug_f9_header_validate_name_kind_host_span_fsm_loop-given {𝓁, _}
 smug_f9_header_validate_name_kind_host_span_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f10_validate_cl_te_conn_flag_mask_fsm_loop {𝓁} : smug_f10_validate_cl_te_conn_flag_mask_fsm_loop-given {𝓁, _}
+smug_f10_validate_cl_te_conn_flag_mask_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f10_trailer_allowlist_slots_overflow_seed_fsm_loop {𝓁} : smug_f10_trailer_allowlist_slots_overflow_seed_fsm_loop-given {𝓁, _}
+smug_f10_trailer_allowlist_slots_overflow_seed_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f10_transcode_no_transform_weak_etag_fsm_loop {𝓁} : smug_f10_transcode_no_transform_weak_etag_fsm_loop-given {𝓁, _}
+smug_f10_transcode_no_transform_weak_etag_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f10_scalar_fused_scan_err_crlf_mask_fsm_loop {𝓁} : smug_f10_scalar_fused_scan_err_crlf_mask_fsm_loop-given {𝓁, _}
+smug_f10_scalar_fused_scan_err_crlf_mask_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f10_websocket_list_classify_writer_fsm_loop {𝓁} : smug_f10_websocket_list_classify_writer_fsm_loop-given {𝓁, _}
+smug_f10_websocket_list_classify_writer_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f10_baggage_trace_context_key_scan_fsm_loop {𝓁} : smug_f10_baggage_trace_context_key_scan_fsm_loop-given {𝓁, _}
+smug_f10_baggage_trace_context_key_scan_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

@@ -264,3 +264,39 @@ uri_f9_rbsk_bytes_spec used cap = leb used cap
 
 abbrev pub uri_f9_rbsk_digits_spec : ℕ → ℕ → Bool
 uri_f9_rbsk_digits_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_crdyn_bytes_spec : ℕ → ℕ → Bool
+uri_f10_crdyn_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_crdyn_ranges_spec : ℕ → ℕ → Bool
+uri_f10_crdyn_ranges_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_uorig_bytes_spec : ℕ → ℕ → Bool
+uri_f10_uorig_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_uorig_segs_spec : ℕ → ℕ → Bool
+uri_f10_uorig_segs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_udots_bytes_spec : ℕ → ℕ → Bool
+uri_f10_udots_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_udots_segs_spec : ℕ → ℕ → Bool
+uri_f10_udots_segs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_upqfb_bytes_spec : ℕ → ℕ → Bool
+uri_f10_upqfb_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_upqfb_parts_spec : ℕ → ℕ → Bool
+uri_f10_upqfb_parts_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_srng_bytes_spec : ℕ → ℕ → Bool
+uri_f10_srng_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_srng_ranges_spec : ℕ → ℕ → Bool
+uri_f10_srng_ranges_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_redor_bytes_spec : ℕ → ℕ → Bool
+uri_f10_redor_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_redor_items_spec : ℕ → ℕ → Bool
+uri_f10_redor_items_spec cnt cap = leb cnt cap

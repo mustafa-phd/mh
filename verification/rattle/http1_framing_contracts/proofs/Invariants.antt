@@ -2,6 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http1_framing_contracts.crate.given use
+    h1_f10_http1_encode_prevalidated_stream_fsm_loop-given,
+    h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop-given,
+    h1_f10_priority_sfv_min_int_inner_list_fsm_loop-given,
+    h1_f10_extensions_any_clone_box_mut_fsm_loop-given,
+    h1_f10_typed_header_insert_decode_err_fsm_loop-given,
+    h1_f10_header_types_secure_config_meta_fsm_loop-given,
+    h1_f10_forwarded_node_id_element_xff_iter_fsm_loop-given,
     h1_f9_http1_encode_validate_one_header_fsm_loop-given,
     h1_f9_http1_encode_status_req_prefix_fsm_loop-given,
     h1_f9_bhttp_to_verified_http1_into_fsm_loop-given,
@@ -800,5 +807,47 @@ h1_f9_h1_sse42_parse_header_block_fsm_loop = record {
 abbrev pub h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop {𝓁} : h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop-given {𝓁, _}
 h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_http1_encode_prevalidated_stream_fsm_loop {𝓁} : h1_f10_http1_encode_prevalidated_stream_fsm_loop-given {𝓁, _}
+h1_f10_http1_encode_prevalidated_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop {𝓁} : h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop-given {𝓁, _}
+h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_priority_sfv_min_int_inner_list_fsm_loop {𝓁} : h1_f10_priority_sfv_min_int_inner_list_fsm_loop-given {𝓁, _}
+h1_f10_priority_sfv_min_int_inner_list_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_extensions_any_clone_box_mut_fsm_loop {𝓁} : h1_f10_extensions_any_clone_box_mut_fsm_loop-given {𝓁, _}
+h1_f10_extensions_any_clone_box_mut_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_typed_header_insert_decode_err_fsm_loop {𝓁} : h1_f10_typed_header_insert_decode_err_fsm_loop-given {𝓁, _}
+h1_f10_typed_header_insert_decode_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_header_types_secure_config_meta_fsm_loop {𝓁} : h1_f10_header_types_secure_config_meta_fsm_loop-given {𝓁, _}
+h1_f10_header_types_secure_config_meta_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_forwarded_node_id_element_xff_iter_fsm_loop {𝓁} : h1_f10_forwarded_node_id_element_xff_iter_fsm_loop-given {𝓁, _}
+h1_f10_forwarded_node_id_element_xff_iter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
   loop-i-measure = λ now. length now.ops - now.i;
 }

@@ -304,3 +304,45 @@ simd_f9_kna5_bytes_spec used cap = leb used cap
 
 abbrev pub simd_f9_kna5_lanes_spec : ℕ → ℕ → Bool
 simd_f9_kna5_lanes_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_sluts_bytes_spec : ℕ → ℕ → Bool
+simd_f10_sluts_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_sluts_lanes_spec : ℕ → ℕ → Bool
+simd_f10_sluts_lanes_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_sa512_bytes_spec : ℕ → ℕ → Bool
+simd_f10_sa512_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_sa512_hdrs_spec : ℕ → ℕ → Bool
+simd_f10_sa512_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_sneon_bytes_spec : ℕ → ℕ → Bool
+simd_f10_sneon_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_sneon_hdrs_spec : ℕ → ℕ → Bool
+simd_f10_sneon_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_sdisp_bytes_spec : ℕ → ℕ → Bool
+simd_f10_sdisp_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_sdisp_tiers_spec : ℕ → ℕ → Bool
+simd_f10_sdisp_tiers_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_slazy_bytes_spec : ℕ → ℕ → Bool
+simd_f10_slazy_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_slazy_blocks_spec : ℕ → ℕ → Bool
+simd_f10_slazy_blocks_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_suows_bytes_spec : ℕ → ℕ → Bool
+simd_f10_suows_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_suows_chunks_spec : ℕ → ℕ → Bool
+simd_f10_suows_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_skani_bytes_spec : ℕ → ℕ → Bool
+simd_f10_skani_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_skani_shifts_spec : ℕ → ℕ → Bool
+simd_f10_skani_shifts_spec cnt cap = leb cnt cap

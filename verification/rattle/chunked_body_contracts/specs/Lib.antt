@@ -341,3 +341,39 @@ chk_f9_bsdig_bytes_spec used cap = leb used cap
 
 abbrev pub chk_f9_bsdig_hdrs_spec : ℕ → ℕ → Bool
 chk_f9_bsdig_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f10_bfrm_bytes_spec : ℕ → ℕ → Bool
+chk_f10_bfrm_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f10_bfrm_frames_spec : ℕ → ℕ → Bool
+chk_f10_bfrm_frames_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f10_bioio_bytes_spec : ℕ → ℕ → Bool
+chk_f10_bioio_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f10_bioio_slices_spec : ℕ → ℕ → Bool
+chk_f10_bioio_slices_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f10_blimb_bytes_spec : ℕ → ℕ → Bool
+chk_f10_blimb_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f10_blimb_chunks_spec : ℕ → ℕ → Bool
+chk_f10_blimb_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f10_ndjsn_bytes_spec : ℕ → ℕ → Bool
+chk_f10_ndjsn_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f10_ndjsn_lines_spec : ℕ → ℕ → Bool
+chk_f10_ndjsn_lines_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f10_btime_bytes_spec : ℕ → ℕ → Bool
+chk_f10_btime_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f10_btime_ticks_spec : ℕ → ℕ → Bool
+chk_f10_btime_ticks_spec cnt cap = leb cnt cap
+
+abbrev pub chk_f10_btrrf_bytes_spec : ℕ → ℕ → Bool
+chk_f10_btrrf_bytes_spec used cap = leb used cap
+
+abbrev pub chk_f10_btrrf_trails_spec : ℕ → ℕ → Bool
+chk_f10_btrrf_trails_spec cnt cap = leb cnt cap

@@ -421,3 +421,45 @@ h3t_f9_wtem_bytes_spec used cap = leb used cap
 
 abbrev pub h3t_f9_wtem_protos_spec : ℕ → ℕ → Bool
 h3t_f9_wtem_protos_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_h3trf_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_h3trf_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_h3trf_streams_spec : ℕ → ℕ → Bool
+h3t_f10_h3trf_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_h3tre_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_h3tre_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_h3tre_hdrs_spec : ℕ → ℕ → Bool
+h3t_f10_h3tre_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_qarch_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_qarch_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_qarch_chunks_spec : ℕ → ℕ → Bool
+h3t_f10_qarch_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_qauti_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_qauti_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_qauti_streams_spec : ℕ → ℕ → Bool
+h3t_f10_qauti_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_h3csu_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_h3csu_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_h3csu_streams_spec : ℕ → ℕ → Bool
+h3t_f10_h3csu_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_h3cex_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_h3cex_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_h3cex_streams_spec : ℕ → ℕ → Bool
+h3t_f10_h3cex_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_mipar_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_mipar_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_mipar_addrs_spec : ℕ → ℕ → Bool
+h3t_f10_mipar_addrs_spec cnt cap = leb cnt cap

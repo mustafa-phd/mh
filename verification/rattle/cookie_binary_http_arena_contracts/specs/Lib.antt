@@ -323,3 +323,45 @@ cba_f9_ck_pr_bytes_spec used cap = leb used cap
 
 abbrev pub cba_f9_ck_pr_cnt_spec : ℕ → ℕ → Bool
 cba_f9_ck_pr_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_ckav_bytes_spec : ℕ → ℕ → Bool
+cba_f10_ckav_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_ckav_attrs_spec : ℕ → ℕ → Bool
+cba_f10_ckav_attrs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_bhttp_bytes_spec : ℕ → ℕ → Bool
+cba_f10_bhttp_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_bhttp_hdrs_spec : ℕ → ℕ → Bool
+cba_f10_bhttp_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_arhsl_bytes_spec : ℕ → ℕ → Bool
+cba_f10_arhsl_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_arhsl_hdrs_spec : ℕ → ℕ → Bool
+cba_f10_arhsl_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_arcln_bytes_spec : ℕ → ℕ → Bool
+cba_f10_arcln_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_arcln_slots_spec : ℕ → ℕ → Bool
+cba_f10_arcln_slots_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_brsec_bytes_spec : ℕ → ℕ → Bool
+cba_f10_brsec_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_brsec_params_spec : ℕ → ℕ → Bool
+cba_f10_brsec_params_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_cormt_bytes_spec : ℕ → ℕ → Bool
+cba_f10_cormt_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_cormt_items_spec : ℕ → ℕ → Bool
+cba_f10_cormt_items_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_cksam_bytes_spec : ℕ → ℕ → Bool
+cba_f10_cksam_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_cksam_attrs_spec : ℕ → ℕ → Bool
+cba_f10_cksam_attrs_spec cnt cap = leb cnt cap

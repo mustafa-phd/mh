@@ -480,3 +480,51 @@ h2_f9_h2sch_bytes_spec used cap = leb used cap
 
 abbrev pub h2_f9_h2sch_buckets_spec : ℕ → ℕ → Bool
 h2_f9_h2sch_buckets_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_tkrbuf_bytes_spec : ℕ → ℕ → Bool
+h2_f10_tkrbuf_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_tkrbuf_chunks_spec : ℕ → ℕ → Bool
+h2_f10_tkrbuf_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_tkpoll_bytes_spec : ℕ → ℕ → Bool
+h2_f10_tkpoll_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_tkpoll_frames_spec : ℕ → ℕ → Bool
+h2_f10_tkpoll_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_tkflsh_bytes_spec : ℕ → ℕ → Bool
+h2_f10_tkflsh_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_tkflsh_timers_spec : ℕ → ℕ → Bool
+h2_f10_tkflsh_timers_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_inraw_bytes_spec : ℕ → ℕ → Bool
+h2_f10_inraw_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_inraw_frames_spec : ℕ → ℕ → Bool
+h2_f10_inraw_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_ingoa_bytes_spec : ℕ → ℕ → Bool
+h2_f10_ingoa_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_ingoa_streams_spec : ℕ → ℕ → Bool
+h2_f10_ingoa_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_outres_bytes_spec : ℕ → ℕ → Bool
+h2_f10_outres_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_outres_frames_spec : ℕ → ℕ → Bool
+h2_f10_outres_frames_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_setbdp_bytes_spec : ℕ → ℕ → Bool
+h2_f10_setbdp_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_setbdp_entries_spec : ℕ → ℕ → Bool
+h2_f10_setbdp_entries_spec cnt cap = leb cnt cap
+
+abbrev pub h2_f10_h2cdec_bytes_spec : ℕ → ℕ → Bool
+h2_f10_h2cdec_bytes_spec used cap = leb used cap
+
+abbrev pub h2_f10_h2cdec_frames_spec : ℕ → ℕ → Bool
+h2_f10_h2cdec_frames_spec cnt cap = leb cnt cap
