@@ -1063,6 +1063,18 @@ EOF
             return 1
         fi
     done
+    if [ "$(mh_kani_count_verified "Complete - 12 successfully verified harnesses, 0 failures, 12 total.")" -ne 12 ]; then
+        echo "error: self-test failed: mh_kani_count_verified failed to parse Complete summary line" >&2
+        return 1
+    fi
+    if [ "$(mh_kani_count_verified "no harnesses ran")" -ne 0 ]; then
+        echo "error: self-test failed: mh_kani_count_verified must return 0 on empty output" >&2
+        return 1
+    fi
+    if ! grep -q -- '-Zmiri-strict-provenance' scripts/miri_verify.sh || ! grep -q 'simd_tier_override' scripts/miri_verify.sh; then
+        echo "error: self-test failed: scripts/miri_verify.sh missing strict-provenance or simd_tier_override coverage" >&2
+        return 1
+    fi
 
     cargo metadata --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
     cargo metadata --no-deps --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
@@ -2252,8 +2264,8 @@ fi
 step "5/5 Rust & formal / C-ABI verification tools"
 
 if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
-    echo "  [miri] running bash scripts/miri_verify.sh --full"
-    miri_out="$(bash scripts/miri_verify.sh --full)"
+    echo "  [miri] running STRICT_PROVENANCE=1 bash scripts/miri_verify.sh --full"
+    miri_out="$(STRICT_PROVENANCE=1 bash scripts/miri_verify.sh --full)"
     printf '%s\n' "$miri_out"
     miri_passed="$(printf '%s\n' "$miri_out" | sed -nE 's/^\[miri\] OK: ([0-9]+) test\(s\) passed.*/\1/p' | tail -n 1)"
     if [ "${miri_passed:-0}" -le 0 ]; then
@@ -2261,7 +2273,7 @@ if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
         echo "error: scripts/miri_verify.sh --full executed 0 tests; refusing hollow PASS" >&2
         exit 1
     fi
-    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${miri_passed} no_std tests verified via scripts/miri_verify.sh --full"
+    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${miri_passed} tests verified with -Zmiri-strict-provenance via scripts/miri_verify.sh --full"
 else
     echo "  [miri] nightly Miri not installed; validating target list via bash scripts/miri_verify.sh --check-targets"
     miri_out="$(bash scripts/miri_verify.sh --check-targets)"
@@ -2315,8 +2327,8 @@ fi
 
 ANTT_LOCAL_BIN="$(mh_resolve_antt_bin sec-verify 2>/dev/null || true)"
 if [ -n "$ANTT_LOCAL_BIN" ] && [ -x "$ANTT_LOCAL_BIN" ]; then
-    echo "  [antt] running bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-rattle-diff --skip-offline-tests --skip-aarch64"
-    ANTT_BIN="$ANTT_LOCAL_BIN" bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-rattle-diff --skip-offline-tests --skip-aarch64
+    echo "  [antt] running bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64"
+    ANTT_BIN="$ANTT_LOCAL_BIN" bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64
     record_result "Rust/Formal" "AnTT (Stage 1 proofs)" "PASS" "scripts/verify_guardrails.sh --verify-antt passed (0 errors, 0 open goals)"
 else
     echo "  [SKIP: run bash verification/antt/setup_antt.sh] AnTT not installed locally."
@@ -2326,9 +2338,9 @@ fi
 RATTLE_CANDIDATE="${MH_RATTLE_DIR:-${MH_RATTLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mh-rattle}}"
 RATTLE_LOCAL_DIR="$(resolve_rattle_module_dir "$RATTLE_CANDIDATE" 2>/dev/null || true)"
 if [ -n "$RATTLE_LOCAL_DIR" ] || [ -n "${MH_RATTLE_DIR:-}" ]; then
-    echo "  [rattle] running bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-rattle-diff --skip-offline-tests --skip-aarch64"
+    echo "  [rattle] running bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64"
     rattle_rc=0
-    MH_RATTLE_DIR="${RATTLE_LOCAL_DIR:-${MH_RATTLE_DIR}}" bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-rattle-diff --skip-offline-tests --skip-aarch64 || rattle_rc=$?
+    MH_RATTLE_DIR="${RATTLE_LOCAL_DIR:-${MH_RATTLE_DIR}}" bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64 || rattle_rc=$?
     if [ "$rattle_rc" -ne 0 ]; then
         record_result "Rust/Formal" "Rattle (Stage 2 proofs)" "FAIL" "scripts/verify_guardrails.sh --verify-rattle failed (exit ${rattle_rc})"
         echo "error: Stage 2 Rattle verification failed (exit $rattle_rc)" >&2
