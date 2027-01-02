@@ -154,3 +154,69 @@ simd_token_list_items_bounded_spec items cap = leb items cap
 abbrev pub simd_form_unquoted_runs_bounded_spec : ℕ → ℕ → Bool
 simd_form_unquoted_runs_bounded_spec runs total = leb runs total
 
+abbrev pub simd_five_tier_bailout_pos_spec : ℕ → ℕ → Bool
+simd_five_tier_bailout_pos_spec pos total = leb pos total
+
+abbrev pub simd_five_tier_resumed_headers_spec : ℕ → ℕ → Bool
+simd_five_tier_resumed_headers_spec hdrs cap = leb hdrs cap
+
+abbrev pub simd_three_hdr_med_bounds_spec : ℕ → Bool
+simd_three_hdr_med_bounds_spec span = leb 65 span && leb span 96
+
+abbrev pub simd_three_hdr_med_windows_spec : ℕ → ℕ → Bool
+simd_three_hdr_med_windows_spec wins cap = leb wins cap
+
+abbrev pub simd_span_block_equiv_matches_spec : ℕ → ℕ → Bool
+simd_span_block_equiv_matches_spec matched total = leb matched total
+
+abbrev pub simd_span_block_mismatches_zero_spec : ℕ → Bool
+simd_span_block_mismatches_zero_spec mismatches = eqb mismatches 0
+
+abbrev pub simd_range_mask_lanes_bounded_spec : ℕ → ℕ → Bool
+simd_range_mask_lanes_bounded_spec lanes total = leb lanes total
+
+abbrev pub simd_range_ows_clean_count_spec : ℕ → ℕ → Bool
+simd_range_ows_clean_count_spec clean cap = leb clean cap
+
+abbrev pub simd_lazy_batch_heads_bounded_spec : ℕ → ℕ → Bool
+simd_lazy_batch_heads_bounded_spec heads cap = leb heads cap
+
+abbrev pub simd_checked_lookup_probes_spec : ℕ → ℕ → Bool
+simd_checked_lookup_probes_spec probes total = leb probes total
+
+
+abbrev pub simd_f7_avx512_masked_tail_bytes_spec : ℕ → ℕ → Bool
+simd_f7_avx512_masked_tail_bytes_spec parsed total = leb parsed total
+
+abbrev pub simd_f7_avx512_compat_headers_spec : ℕ → ℕ → Bool
+simd_f7_avx512_compat_headers_spec hdrs cap = leb hdrs cap
+
+abbrev pub simd_f7_avx2_ctl_cursor_spec : ℕ → ℕ → Bool
+simd_f7_avx2_ctl_cursor_spec cursor total = leb cursor total
+
+abbrev pub simd_f7_avx2_batch_heads_spec : ℕ → ℕ → Bool
+simd_f7_avx2_batch_heads_spec heads cap = leb heads cap
+
+abbrev pub simd_f7_sse_tier_cap_mask_spec : ℕ → Bool
+simd_f7_sse_tier_cap_mask_spec mask = leb mask 31
+
+abbrev pub simd_f7_sse_fallback_count_spec : ℕ → ℕ → Bool
+simd_f7_sse_fallback_count_spec fb total = leb fb total
+
+abbrev pub simd_f7_neon_sve2_lanes_spec : ℕ → ℕ → Bool
+simd_f7_neon_sve2_lanes_spec lanes total = leb lanes total
+
+abbrev pub simd_f7_neon_sve2_caps_spec : ℕ → Bool
+simd_f7_neon_sve2_caps_spec bits = leb bits 3
+
+abbrev pub simd_f7_lazy_head_spans_spec : ℕ → ℕ → Bool
+simd_f7_lazy_head_spans_spec spans cap = leb spans cap
+
+abbrev pub simd_f7_lazy_head_bytes_spec : ℕ → ℕ → Bool
+simd_f7_lazy_head_bytes_spec bytes total = leb bytes total
+
+abbrev pub simd_f7_fused_dispatch_hdrs_spec : ℕ → ℕ → Bool
+simd_f7_fused_dispatch_hdrs_spec hdrs cap = leb hdrs cap
+
+abbrev pub simd_f7_fused_dispatch_err_zero_spec : ℕ → Bool
+simd_f7_fused_dispatch_err_zero_spec errs = eqb errs 0

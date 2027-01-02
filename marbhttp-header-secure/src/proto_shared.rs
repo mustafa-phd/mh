@@ -1696,7 +1696,6 @@ pub fn fast_val_hash(value: &[u8], seed: u64) -> u64 {
 #[doc(hidden)]
 #[inline]
 pub fn for_each_header_map_entry<'a>(prefix: &[(&'a [u8], &'a [u8])], headers: &'a HeaderMap, (skip_host, skip_protocol): (bool, bool), mut emit: impl FnMut(&[u8], &'a [u8], IndexingMode)) {
-    use crate::sink::ByteSink;
     let all_lower = headers._all_custom_names_lowercase();
     let mut lower_buf = crate::sink::StackSpillBuf::<64>::new();
     for &(k, v) in prefix {
@@ -1706,11 +1705,8 @@ pub fn for_each_header_map_entry<'a>(prefix: &[(&'a [u8], &'a [u8])], headers: &
         crate::cont_if!(should_skip_head_entry(skip_host, skip_protocol, name, known));
         let mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
         if known.is_none() && !all_lower && has_ascii_upper(name) {
-            lower_buf.truncate(0);
-            if let Some(dst) = lower_buf.try_claim_slice(name.len()) {
-                copy_lower_ascii_swar(dst, name);
-                emit(lower_buf.as_slice(), value, mode);
-            }
+            let lower = lower_buf.set_ascii_lower(name);
+            emit(lower, value, mode);
         } else {
             emit(name, value, mode);
         }

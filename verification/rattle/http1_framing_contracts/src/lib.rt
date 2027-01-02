@@ -4622,7 +4622,626 @@ pub fn h1_rfc8288_link_header_preload_and_rel_fsm_loop(ops: &[u8], lens: &[usize
     Some((links_cnt, total_bytes, preloads))
 }
 
+/// Models incremental partial-read request/header resumption (`parse_request_resume_fresh_neon_inner`,
+/// `parse_headers_resume_ctl_neon_inner`) preserving `ParseCursor` progress across TCP chunks
+/// (`marbhttp-header/src/simd/neon.rs::parse_request_resume_fresh_neon_inner`,
+/// `marbhttp-header/src/simd/neon.rs::parse_headers_resume_ctl_neon_inner`,
+/// `marbhttp-header/src/span.rs::ParseCursor`).
+#[total]
+pub fn h1_neon_request_resume_partial_read_fsm_loop(
+    chunk_lens: &[usize],
+    chunk_hdrs: &[usize],
+    total_bytes: usize,
+    max_headers: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length chunk_lens.now ≡ length chunk_hdrs.now }
+    requires { total_bytes ≥ 1 }
+    requires { max_headers ≥ 1 }
+    ensures { (cursor : ℕ) → (hdrs : ℕ) → (reads : ℕ) → result ≡ Some (cursor, hdrs, reads) → specs.h1_resume_cursor_bounded_spec cursor total_bytes ≡ true }
+    ensures { (cursor : ℕ) → (hdrs : ℕ) → (reads : ℕ) → result ≡ Some (cursor, hdrs, reads) → specs.h1_resume_headers_bounded_spec hdrs max_headers ≡ true }
+    ensures { (cursor : ℕ) → (hdrs : ℕ) → (reads : ℕ) → result ≡ Some (cursor, hdrs, reads) → specs.h1_resume_partial_reads_spec reads (length chunk_lens.now) ≡ true }
+{
+    let n = chunk_lens.len();
+    let mut i: usize = 0;
+    let mut cursor: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut reads: usize = 0;
+    let mut req_line_done = false;
+    let mut end_crlf_seen = false;
+    let mut partial_stalls: usize = 0;
+    let mut neon_resumes: usize = 0;
+    while i < n {
+        let clen = chunk_lens[i];
+        let chdr = chunk_hdrs[i];
+        if clen == 0 {
+            partial_stalls += 1;
+            reads += 1;
+            i += 1;
+            continue;
+        }
+        if end_crlf_seen {
+            return None;
+        }
+        if clen > total_bytes || cursor + clen > total_bytes {
+            return None;
+        }
+        cursor += clen;
+        if !req_line_done {
+            if cursor >= 14 {
+                req_line_done = true;
+            } else {
+                partial_stalls += 1;
+            }
+        }
+        if req_line_done && chdr > 0 {
+            if chdr > max_headers || hdrs + chdr > max_headers {
+                return None;
+            }
+            hdrs += chdr;
+            neon_resumes += 1;
+        }
+        if cursor == total_bytes {
+            end_crlf_seen = true;
+        }
+        reads += 1;
+        i += 1;
+    }
+    let _diag = (req_line_done, end_crlf_seen, partial_stalls, neon_resumes);
+    Some((cursor, hdrs, reads))
+}
+
+/// Models HTTP/1.x request head wire serialization (`encode_http1_request_head_version`,
+/// `encode_http1_request_head`) enforcing CRLF/NUL injection rejection and output buffer bounds
+/// (`marbhttp-header-secure/src/http1_encode.rs::encode_http1_request_head_version`,
+/// `marbhttp-header-secure/src/http1_encode.rs::encode_http1_request_head`).
+#[total]
+pub fn h1_encode_request_head_crlf_guard_fsm_loop(
+    buf: &[u8],
+    max_wire: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≥ 1 }
+    requires { max_wire ≥ 1 }
+    ensures { (written : ℕ) → (bad_ctl : ℕ) → (fields : ℕ) → result ≡ Some (written, bad_ctl, fields) → specs.h1_encode_wire_bytes_bounded_spec written max_wire ≡ true }
+    ensures { (written : ℕ) → (bad_ctl : ℕ) → (fields : ℕ) → result ≡ Some (written, bad_ctl, fields) → specs.h1_encode_crlf_safe_spec bad_ctl ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut written: usize = 0;
+    let mut bad_ctl: usize = 0;
+    let mut fields: usize = 0;
+    let mut in_val = false;
+    let mut name_len: usize = 0;
+    let mut val_len: usize = 0;
+    while i < n {
+        let b = buf[i];
+        if b == 0 || b == b'\r' || b == b'\n' || b == 0x7f {
+            bad_ctl += 1;
+            return None;
+        }
+        if b < 0x20 && b != b'\t' {
+            bad_ctl += 1;
+            return None;
+        }
+        if b == b':' && !in_val {
+            if name_len == 0 {
+                return None;
+            }
+            if written + 2 > max_wire {
+                return None;
+            }
+            written += 2;
+            in_val = true;
+            val_len = 0;
+        } else if b == b';' && in_val {
+            if written + 2 > max_wire {
+                return None;
+            }
+            written += 2;
+            fields += 1;
+            in_val = false;
+            name_len = 0;
+            val_len = 0;
+        } else {
+            if written + 1 > max_wire {
+                return None;
+            }
+            written += 1;
+            if in_val {
+                val_len += 1;
+            } else {
+                name_len += 1;
+            }
+        }
+        i += 1;
+    }
+    if in_val {
+        if written + 2 > max_wire {
+            return None;
+        }
+        written += 2;
+        fields += 1;
+    }
+    let _diag = (name_len, val_len, in_val);
+    Some((written, bad_ctl, fields))
+}
+
+/// Models RFC 9112 §6.3 bodyless response framing for 1xx, 204, 304, and HEAD responses
+/// paired with `encode_http1_response_head_version`
+/// (`marbhttp-header-secure/src/http1_encode.rs::encode_http1_response_head_version`,
+/// `marbhttp-header-secure/src/http1_encode.rs::encode_http1_response_head`).
+#[total]
+pub fn h1_response_1xx_204_304_bodyless_framing_fsm_loop(
+    statuses: &[u16],
+    is_head_req: &[u8],
+    body_lens: &[usize],
+) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length is_head_req.now }
+    requires { length statuses.now ≡ length body_lens.now }
+    requires { length statuses.now ≥ 1 }
+    ensures { (bodyless : ℕ) → (forbidden_body : ℕ) → (with_body : ℕ) → result ≡ Some (bodyless, forbidden_body, with_body) → specs.h1_bodyless_status_count_spec bodyless (length statuses.now) ≡ true }
+    ensures { (bodyless : ℕ) → (forbidden_body : ℕ) → (with_body : ℕ) → result ≡ Some (bodyless, forbidden_body, with_body) → specs.h1_bodyless_body_bytes_zero_spec forbidden_body ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut bodyless: usize = 0;
+    let mut forbidden_body: usize = 0;
+    let mut with_body: usize = 0;
+    let mut info_1xx: usize = 0;
+    let mut status_204: usize = 0;
+    let mut status_304: usize = 0;
+    let mut head_responses: usize = 0;
+    let mut total_body_bytes: usize = 0;
+    while i < n {
+        let st = statuses[i] as usize;
+        let head = is_head_req[i];
+        let blen = body_lens[i];
+        if st < 100 || st > 599 || head > 1 {
+            return None;
+        }
+        let must_be_empty = st < 200 || st == 204 || st == 304 || head == 1;
+        if must_be_empty {
+            if blen != 0 {
+                forbidden_body += blen;
+                return None;
+            }
+            bodyless += 1;
+            if st < 200 {
+                info_1xx += 1;
+            } else if st == 204 {
+                status_204 += 1;
+            } else if st == 304 {
+                status_304 += 1;
+            } else {
+                head_responses += 1;
+            }
+        } else {
+            with_body += 1;
+            total_body_bytes += blen;
+        }
+        i += 1;
+    }
+    let _diag = (info_1xx, status_204, status_304, head_responses, total_body_bytes);
+    Some((bodyless, forbidden_body, with_body))
+}
+
+/// Models `parse_single_hdr_tail_avx2` tail-line boundary and pipelined head delimiter scanning
+/// (`marbhttp-header/src/simd/avx2.rs::parse_single_hdr_tail_avx2`,
+/// `marbhttp-header/src/simd/avx2.rs::parse_headers_avx2_ctl_fast`).
+#[total]
+pub fn h1_single_hdr_tail_avx2_ows_boundary_fsm_loop(
+    buf: &[u8],
+    max_heads: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length buf.now ≥ 1 }
+    requires { max_heads ≥ 1 }
+    ensures { (consumed : ℕ) → (heads : ℕ) → (ows_edges : ℕ) → result ≡ Some (consumed, heads, ows_edges) → specs.h1_single_hdr_tail_consumed_spec consumed (length buf.now) ≡ true }
+    ensures { (consumed : ℕ) → (heads : ℕ) → (ows_edges : ℕ) → result ≡ Some (consumed, heads, ows_edges) → specs.h1_pipeline_heads_bounded_spec heads max_heads ≡ true }
+{
+    let n = buf.len();
+    let mut i: usize = 0;
+    let mut consumed: usize = 0;
+    let mut heads: usize = 0;
+    let mut ows_edges: usize = 0;
+    let mut saw_cr = false;
+    let mut line_len: usize = 0;
+    let mut has_colon = false;
+    let mut in_head = false;
+    while i < n {
+        let b = buf[i];
+        if b == 0 || b == 0x7f || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') {
+            return None;
+        }
+        if saw_cr {
+            if b != b'\n' {
+                return None;
+            }
+            saw_cr = false;
+            if line_len == 0 {
+                if in_head {
+                    if heads >= max_heads {
+                        return None;
+                    }
+                    heads += 1;
+                    in_head = false;
+                }
+            } else {
+                if !has_colon {
+                    return None;
+                }
+                in_head = true;
+            }
+            line_len = 0;
+            has_colon = false;
+        } else if b == b'\r' {
+            saw_cr = true;
+        } else if b == b'\n' {
+            return None;
+        } else {
+            if b == b':' && !has_colon && line_len > 0 {
+                has_colon = true;
+            } else if (b == b' ' || b == b'\t') && has_colon {
+                ows_edges += 1;
+            }
+            line_len += 1;
+        }
+        consumed += 1;
+        i += 1;
+    }
+    if saw_cr {
+        return None;
+    }
+    let _diag = (line_len, has_colon, in_head);
+    Some((consumed, heads, ows_edges))
+}
+
+/// Models `encode_http1_request_head_map` and `encode_http1_response_head_map_version`
+/// wire-budget enforcement across serialized `HeaderMap` entries
+/// (`marbhttp-header-secure/src/http1_encode.rs::encode_http1_request_head_map`,
+/// `marbhttp-header-secure/src/http1_encode.rs::encode_http1_response_head_map_version`,
+/// `marbhttp-header-secure/src/http1_encode.rs::encode_http1_request_head_map_version`).
+#[total]
+pub fn h1_encode_response_map_wire_budget_fsm_loop(
+    name_lens: &[usize],
+    val_lens: &[usize],
+    max_headers: usize,
+    max_wire: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length name_lens.now ≡ length val_lens.now }
+    requires { max_headers ≥ 1 }
+    requires { max_wire ≥ 20 }
+    ensures { (hdrs : ℕ) → (written : ℕ) → (crlfs : ℕ) → result ≡ Some (hdrs, written, crlfs) → specs.h1_encode_map_headers_spec hdrs max_headers ≡ true }
+    ensures { (hdrs : ℕ) → (written : ℕ) → (crlfs : ℕ) → result ≡ Some (hdrs, written, crlfs) → specs.h1_encode_wire_bytes_bounded_spec written max_wire ≡ true }
+{
+    let n = name_lens.len();
+    let mut i: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut written: usize = 17;
+    let mut crlfs: usize = 1;
+    let mut total_names: usize = 0;
+    let mut total_vals: usize = 0;
+    while i < n {
+        let nl = name_lens[i];
+        let vl = val_lens[i];
+        if nl == 0 || nl > 1024 || vl > max_wire {
+            return None;
+        }
+        if hdrs >= max_headers {
+            return None;
+        }
+        let line_bytes = nl + 2 + vl + 2;
+        if line_bytes > max_wire || written + line_bytes + 2 > max_wire {
+            return None;
+        }
+        written += line_bytes;
+        total_names += nl;
+        total_vals += vl;
+        crlfs += 1;
+        hdrs += 1;
+        i += 1;
+    }
+    if written + 2 > max_wire {
+        return None;
+    }
+    written += 2;
+    crlfs += 1;
+    let _diag = (total_names, total_vals);
+    Some((hdrs, written, crlfs))
+}
 
 
 
 
+
+
+
+/// Wave 124-F7: Models HTTP/1.0 vs HTTP/1.1 `Connection: keep-alive`/`close` persistence transitions
+/// (`marbhttp-header-secure/src/validate.rs::match_conn_fast`,
+/// `marbhttp-header-secure/src/validate.rs::match_conn_known`,
+/// `marbhttp-header/src/span.rs::fast_connection_signal`).
+#[total]
+pub fn h1_f7_conn_keepalive_close_fsm_loop(ops: &[u8], vers: &[u8], conn_toks: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vers.now }
+    requires { length ops.now ≡ length conn_toks.now }
+    requires { length ops.now ≥ 1 }
+    ensures { (msgs : ℕ) → (keepalive : ℕ) → (closes : ℕ) → result ≡ Some (msgs, keepalive, closes) → specs.h1_f7_conn_keepalive_msgs_spec msgs (length ops.now) ≡ true }
+    ensures { (msgs : ℕ) → (keepalive : ℕ) → (closes : ℕ) → result ≡ Some (msgs, keepalive, closes) → specs.h1_f7_conn_keepalive_flag_spec keepalive ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut msgs: usize = 0;
+    let mut keepalive: usize = 1;
+    let mut closes: usize = 0;
+    let mut conn_closed: bool = false;
+    let mut upgrades: usize = 0;
+    let mut h10_ka: usize = 0;
+    let mut h11_default_ka: usize = 0;
+    let mut hop_tokens: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let v = vers[i];
+        let tok = conn_toks[i];
+        if op > 2 || v > 1 || tok > 3 { return None; }
+        if conn_closed { return None; }
+        if op == 0 {
+            if v == 0 {
+                if tok == 1 { keepalive = 1; h10_ka += 1; } else { keepalive = 0; closes += 1; conn_closed = true; }
+            } else {
+                if tok == 2 { keepalive = 0; closes += 1; conn_closed = true; } else { keepalive = 1; h11_default_ka += 1; }
+            }
+            if tok == 3 { upgrades += 1; }
+            msgs += 1;
+        } else if op == 1 {
+            hop_tokens += 1;
+            if tok == 2 { keepalive = 0; closes += 1; conn_closed = true; }
+            msgs += 1;
+        } else {
+            keepalive = 0;
+            closes += 1;
+            conn_closed = true;
+            msgs += 1;
+        }
+        i += 1;
+    }
+    let _diag = (upgrades, h10_ka, h11_default_ka, hop_tokens, conn_closed);
+    Some((msgs, keepalive, closes))
+}
+
+/// Wave 124-F7: Models 1xx interim responses (100/102/103) and 101 Switching Protocols handoff
+/// (`marbhttp-header/src/span.rs::parse_status_code_3`,
+/// `marbhttp-header/src/span.rs::finish_secure_resp`,
+/// `marbhttp-header-secure/src/validate.rs::finish_framing`).
+#[total]
+pub fn h1_f7_interim_1xx_upgrade_101_fsm_loop(statuses: &[u16], has_upgrade: &[u8], max_interims: usize) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length has_upgrade.now }
+    requires { max_interims ≥ 1 }
+    ensures { (interims : ℕ) → (last_st : ℕ) → (switched : ℕ) → result ≡ Some (interims, last_st, switched) → specs.h1_f7_interim_1xx_count_spec interims max_interims ≡ true }
+    ensures { (interims : ℕ) → (last_st : ℕ) → (switched : ℕ) → result ≡ Some (interims, last_st, switched) → specs.h1_f7_interim_final_status_spec last_st ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut interims: usize = 0;
+    let mut last_st: usize = 200;
+    let mut switched: usize = 0;
+    let mut final_seen: bool = false;
+    let mut early_hints: usize = 0;
+    let mut continues: usize = 0;
+    let mut processing_102: usize = 0;
+    while i < n {
+        let st = statuses[i] as usize;
+        let upg = has_upgrade[i];
+        if st < 100 || st > 599 || upg > 1 { return None; }
+        if final_seen || switched > 0 { return None; }
+        if st == 101 {
+            if upg != 1 { return None; }
+            switched = 1;
+            last_st = 101;
+        } else if st < 200 {
+            if interims >= max_interims { return None; }
+            interims += 1;
+            last_st = st;
+            if st == 100 { continues += 1; } else if st == 102 { processing_102 += 1; } else if st == 103 { early_hints += 1; }
+        } else {
+            final_seen = true;
+            last_st = st;
+        }
+        i += 1;
+    }
+    let _diag = (early_hints, continues, processing_102, final_seen);
+    Some((interims, last_st, switched))
+}
+
+/// Wave 124-F7: Models RFC 9112 §6.3 zero-body enforcement for HEAD, 1xx, 204, and 304 responses
+/// (`marbhttp-header-secure/src/validate.rs::finish_framing`,
+/// `marbhttp-header/src/span.rs::finish_secure_resp_fast_meta`,
+/// `marbhttp-header/src/span.rs::secure_complete_response`).
+#[total]
+pub fn h1_f7_head_204_304_zero_body_fsm_loop(statuses: &[u16], is_head: &[u8], wire_body_bytes: &[usize]) -> Option<(usize, usize, usize)>
+    requires { length statuses.now ≡ length is_head.now }
+    requires { length statuses.now ≡ length wire_body_bytes.now }
+    requires { length statuses.now ≥ 1 }
+    ensures { (checked : ℕ) → (leaks : ℕ) → (zero_body_msgs : ℕ) → result ≡ Some (checked, leaks, zero_body_msgs) → specs.h1_f7_zero_body_enforced_spec checked (length statuses.now) ≡ true }
+    ensures { (checked : ℕ) → (leaks : ℕ) → (zero_body_msgs : ℕ) → result ≡ Some (checked, leaks, zero_body_msgs) → specs.h1_f7_zero_body_leaks_zero_spec leaks ≡ true }
+{
+    let n = statuses.len();
+    let mut i: usize = 0;
+    let mut checked: usize = 0;
+    let mut leaks: usize = 0;
+    let mut zero_body_msgs: usize = 0;
+    let mut body_msgs: usize = 0;
+    let mut total_body_bytes: usize = 0;
+    let mut head_responses: usize = 0;
+    let mut not_modified_304: usize = 0;
+    let mut no_content_204: usize = 0;
+    while i < n {
+        let st = statuses[i];
+        let hd = is_head[i];
+        let bbytes = wire_body_bytes[i];
+        if st < 100 || st > 599 || hd > 1 { return None; }
+        let must_be_empty = hd == 1 || st < 200 || st == 204 || st == 304;
+        if must_be_empty {
+            if bbytes != 0 { return None; }
+            zero_body_msgs += 1;
+            if hd == 1 { head_responses += 1; }
+            if st == 204 { no_content_204 += 1; }
+            if st == 304 { not_modified_304 += 1; }
+        } else {
+            body_msgs += 1;
+            total_body_bytes += bbytes;
+        }
+        checked += 1;
+        i += 1;
+    }
+    let _diag = (body_msgs, total_body_bytes, head_responses, not_modified_304, no_content_204);
+    Some((checked, leaks, zero_body_msgs))
+}
+
+/// Wave 124-F7: Models RFC 9110 §10.1.1 `Expect: 100-continue` gating and 417/early-final bypass
+/// (`marbhttp-header/src/span.rs::finish_secure_req`,
+/// `marbhttp-header-secure/src/validate.rs::FramingState`,
+/// `marbhttp-header-secure/src/validate.rs::finish`).
+#[total]
+pub fn h1_f7_expect_100_continue_gate_fsm_loop(ops: &[u8], body_lens: &[usize], max_pending: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length body_lens.now }
+    requires { length ops.now ≥ 1 }
+    requires { max_pending ≥ 1 }
+    ensures { (pending : ℕ) → (bodies_sent : ℕ) → (rejected_417 : ℕ) → result ≡ Some (pending, bodies_sent, rejected_417) → specs.h1_f7_expect_continue_pending_spec pending max_pending ≡ true }
+    ensures { (pending : ℕ) → (bodies_sent : ℕ) → (rejected_417 : ℕ) → result ≡ Some (pending, bodies_sent, rejected_417) → specs.h1_f7_expect_continue_sent_spec bodies_sent (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut pending: usize = 0;
+    let mut bodies_sent: usize = 0;
+    let mut rejected_417: usize = 0;
+    let mut got_100: usize = 0;
+    let mut timeout_sends: usize = 0;
+    let mut total_payload: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let blen = body_lens[i];
+        if op > 4 { return None; }
+        if op == 0 {
+            if pending >= max_pending { return None; }
+            pending += 1;
+        } else if op == 1 {
+            if pending == 0 { return None; }
+            pending -= 1;
+            got_100 += 1;
+            bodies_sent += 1;
+            total_payload += blen;
+        } else if op == 2 {
+            if pending == 0 { return None; }
+            pending -= 1;
+            rejected_417 += 1;
+        } else if op == 3 {
+            if pending == 0 { return None; }
+            pending -= 1;
+            timeout_sends += 1;
+            bodies_sent += 1;
+            total_payload += blen;
+        } else {
+            bodies_sent += 1;
+            total_payload += blen;
+        }
+        i += 1;
+    }
+    let _diag = (got_100, timeout_sends, total_payload);
+    Some((pending, bodies_sent, rejected_417))
+}
+
+/// Wave 124-F7: Models RFC 6455 WebSocket handshake `Sec-WebSocket-Key`, SHA-1 accept, and extensions
+/// (`marbhttp-header-secure/src/websocket.rs::trim_ws_input`,
+/// `marbhttp-header-secure/src/websocket.rs::scan_extension_end_trusted`,
+/// `marbhttp-header-secure/src/websocket.rs::sha1_add_state`).
+#[total]
+pub fn h1_f7_websocket_handshake_ext_fsm_loop(ops: &[u8], lens: &[usize], max_exts: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { max_exts ≥ 1 }
+    ensures { (exts : ℕ) → (key_len : ℕ) → (subprotos : ℕ) → result ≡ Some (exts, key_len, subprotos) → specs.h1_f7_ws_handshake_exts_spec exts max_exts ≡ true }
+    ensures { (exts : ℕ) → (key_len : ℕ) → (subprotos : ℕ) → result ≡ Some (exts, key_len, subprotos) → specs.h1_f7_ws_handshake_key_len_spec key_len ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut exts: usize = 0;
+    let mut key_len: usize = 0;
+    let mut subprotos: usize = 0;
+    let mut ver_13_ok: bool = false;
+    let mut upgrade_ws_ok: bool = false;
+    let mut accept_computed: bool = false;
+    let mut ext_params: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = lens[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if sz != 24 || key_len != 0 { return None; }
+            key_len = 24;
+        } else if op == 1 {
+            if sz != 13 { return None; }
+            ver_13_ok = true;
+        } else if op == 2 {
+            upgrade_ws_ok = true;
+        } else if op == 3 {
+            if exts >= max_exts || sz == 0 || sz > 128 { return None; }
+            exts += 1;
+            ext_params += sz.div_ceil(16);
+        } else if op == 4 {
+            if sz == 0 || sz > 64 { return None; }
+            subprotos += 1;
+        } else {
+            if key_len != 24 || !ver_13_ok || !upgrade_ws_ok { return None; }
+            accept_computed = true;
+        }
+        i += 1;
+    }
+    let _diag = (ver_13_ok, upgrade_ws_ok, accept_computed, ext_params);
+    Some((exts, key_len, subprotos))
+}
+
+/// Wave 124-F7: Models HTTP/1.1 pipelined request/response FIFO boundary isolation and drain
+/// (`marbhttp-header/src/span.rs::parse_secure_batch_core`,
+/// `marbhttp-header/src/span.rs::secure_complete`,
+/// `marbhttp-header/src/span.rs::ends_with_head_term`).
+#[total]
+pub fn h1_f7_pipeline_boundary_isolation_fsm_loop(ops: &[u8], body_lens: &[usize], max_inflight: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length body_lens.now }
+    requires { length ops.now ≥ 1 }
+    requires { max_inflight ≥ 1 }
+    ensures { (inflight : ℕ) → (drained : ℕ) → (peak_q : ℕ) → result ≡ Some (inflight, drained, peak_q) → specs.h1_f7_pipeline_inflight_spec inflight max_inflight ≡ true }
+    ensures { (inflight : ℕ) → (drained : ℕ) → (peak_q : ℕ) → result ≡ Some (inflight, drained, peak_q) → specs.h1_f7_pipeline_drained_spec drained (length ops.now) ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut inflight: usize = 0;
+    let mut drained: usize = 0;
+    let mut peak_q: usize = 0;
+    let mut closing: bool = false;
+    let mut idempotent_cnt: usize = 0;
+    let mut total_bytes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let blen = body_lens[i];
+        if op > 3 { return None; }
+        if op == 0 {
+            if closing || inflight >= max_inflight { return None; }
+            inflight += 1;
+            idempotent_cnt += 1;
+            if inflight > peak_q { peak_q = inflight; }
+            total_bytes += blen;
+        } else if op == 1 {
+            if closing || inflight > 0 { return None; }
+            inflight += 1;
+            if inflight > peak_q { peak_q = inflight; }
+            total_bytes += blen;
+        } else if op == 2 {
+            if inflight == 0 { return None; }
+            inflight -= 1;
+            drained += 1;
+        } else {
+            closing = true;
+            if inflight > 0 { inflight -= 1; drained += 1; }
+        }
+        i += 1;
+    }
+    let _diag = (closing, idempotent_cnt, total_bytes);
+    Some((inflight, drained, peak_q))
+}

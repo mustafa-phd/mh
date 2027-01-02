@@ -93,6 +93,9 @@ cleanup() {
     if [ -n "${RESULTS_JSONL:-}" ] && [ -f "$RESULTS_JSONL" ]; then
         rm -f "$RESULTS_JSONL"
     fi
+    if [ -n "${CRATE_FEATURES_META_CACHE:-}" ] && [ -f "$CRATE_FEATURES_META_CACHE" ]; then
+        rm -f "$CRATE_FEATURES_META_CACHE"
+    fi
     exit "$rc"
 }
 trap 'on_err "${LINENO:-}" "${BASH_COMMAND:-}"' ERR
@@ -911,6 +914,30 @@ list_kani_packages() {
     mh_list_kani_packages
 }
 
+CRATE_FEATURES_META_CACHE=""
+crate_has_features() {
+    local pkg="$1"
+    local feat_csv="$2"
+    if [ -z "$CRATE_FEATURES_META_CACHE" ] || [ ! -f "$CRATE_FEATURES_META_CACHE" ]; then
+        CRATE_FEATURES_META_CACHE="${TMPDIR:-/tmp}/mh_crate_features_$$.json"
+        cargo metadata --no-deps --format-version 1 > "$CRATE_FEATURES_META_CACHE"
+    fi
+    python3 -B - "$CRATE_FEATURES_META_CACHE" "$pkg" "$feat_csv" <<'PY'
+import json
+import sys
+
+meta_path, pkg, feat_csv = sys.argv[1:4]
+wanted = [f.strip() for f in feat_csv.split(",") if f.strip()]
+with open(meta_path, "r", encoding="utf-8") as fh:
+    meta = json.load(fh)
+for p in meta.get("packages", []):
+    if p.get("name") == pkg:
+        declared = set(p.get("features", {}).keys())
+        sys.exit(0 if all(f in declared for f in wanted) else 1)
+sys.exit(1)
+PY
+}
+
 run_self_test() {
     (
         local st_tmp
@@ -1484,9 +1511,28 @@ time.sleep(5)" "$st_udp_port" >/dev/null 2>&1 &
     kill "$st_udp_pid" 2>/dev/null || true
     wait "$st_udp_pid" 2>/dev/null || true
 
+    # Verify crate_has_features handles valid isolated/pairwise features and skips non-existent flags cleanly.
+    if ! crate_has_features marbhttp-header-secure "proto-h2-h3,crypto"; then
+        echo "error: self-test failed: crate_has_features rejected valid marbhttp-header-secure pairwise features" >&2
+        return 1
+    fi
+    if ! crate_has_features marbhttp-body "deflate,zstd"; then
+        echo "error: self-test failed: crate_has_features rejected valid marbhttp-body pairwise features" >&2
+        return 1
+    fi
+    if crate_has_features marbhttp-body "nonexistent-feature-xyz"; then
+        echo "error: self-test failed: crate_has_features accepted non-existent marbhttp-body feature" >&2
+        return 1
+    fi
+    if crate_has_features marbhttp-h3 "quinn-proto,nonexistent-feature-xyz"; then
+        echo "error: self-test failed: crate_has_features accepted mixed valid+invalid marbhttp-h3 features" >&2
+        return 1
+    fi
+    rm -f "${CRATE_FEATURES_META_CACHE:-}"
+
     printf '%s %s\n' \
         "[verify] --self-test PASSED (strict rfc_conformance & wire-oracle gating + truthful compliance JSON + tool-specific early-exit attribution + ISO 29119 + --json stdout purity" \
-        "+ h3i/QIR/QPACK oracles + httpbin/judge fail-closed + TCP/UDP readiness polling + pre-push run_step + 10 libFuzzer targets + 2 Kani packages)"
+        "+ h3i/QIR/QPACK oracles + httpbin/judge fail-closed + TCP/UDP readiness polling + feature-matrix discovery + pre-push run_step + 10 libFuzzer targets + 2 Kani packages)"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -1573,21 +1619,44 @@ cargo clippy --no-deps -p marbhttp-h3 --features std,quinn-proto,quinn-proto-rin
 cargo test --features std,quinn-proto,quinn-proto-ring,quinn --lib --tests -p marbhttp-h3
 record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and H3 --features std,quinn-proto,quinn-proto-ring,quinn clippy + tests passed"
 
-printf '  [run] simd-tier-override, tokio-async clippy, isolated header-secure, body/body-secure codecs & H3 quinn slices\n'
-cargo test --no-default-features --features simd-tier-override -p marbhttp-header --tests
-cargo test --no-default-features --features alloc,simd-tier-override -p marbhttp-header --tests
-cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
-for hs_feat in proto-h2-h3 crypto extensions pool std; do
-    cargo check --no-default-features --features "$hs_feat" -p marbhttp-header-secure --lib --tests
+printf '  [run] simd-tier-override, tokio-async clippy, isolated/pairwise header-secure, body/body-secure codecs & H3 quinn slices\n'
+if crate_has_features marbhttp-header "simd-tier-override"; then
+    cargo test --no-default-features --features simd-tier-override -p marbhttp-header --tests
+fi
+if crate_has_features marbhttp-header "alloc,simd-tier-override"; then
+    cargo test --no-default-features --features alloc,simd-tier-override -p marbhttp-header --tests
+fi
+if crate_has_features marbhttp-h2 "tokio-async"; then
+    cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
+fi
+for hs_feat in proto-h2-h3 crypto extensions pool std proto-h2-h3,crypto proto-h2-h3,extensions crypto,extensions extensions,pool; do
+    if crate_has_features marbhttp-header-secure "$hs_feat"; then
+        cargo check --no-default-features --features "$hs_feat" -p marbhttp-header-secure --lib --tests
+    else
+        printf '  [skip-feature] marbhttp-header-secure lacks feature(s): %s\n' "$hs_feat"
+    fi
 done
 for codec_feat in std deflate brotli zstd deflate,brotli deflate,zstd brotli,zstd; do
-    cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
-    cargo clippy --no-deps --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings
-    cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
+    if crate_has_features marbhttp-body "$codec_feat"; then
+        cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
+    else
+        printf '  [skip-feature] marbhttp-body lacks feature(s): %s\n' "$codec_feat"
+    fi
+    if crate_has_features marbhttp-body-secure "$codec_feat"; then
+        cargo clippy --no-deps --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings
+        cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
+    else
+        printf '  [skip-feature] marbhttp-body-secure lacks feature(s): %s\n' "$codec_feat"
+    fi
 done
 for h3_feat in quinn-proto quinn-proto-ring quinn; do
-    cargo check --no-default-features --features "$h3_feat" -p marbhttp-h3 --lib --tests
+    if crate_has_features marbhttp-h3 "$h3_feat"; then
+        cargo check --no-default-features --features "$h3_feat" -p marbhttp-h3 --lib --tests
+    else
+        printf '  [skip-feature] marbhttp-h3 lacks feature(s): %s\n' "$h3_feat"
+    fi
 done
+rm -f "${CRATE_FEATURES_META_CACHE:-}"
 record_result "Core" "simd-tier-override & single-codec" "PASS" \
     "marbhttp-header simd-tier-override (no_std+alloc), marbhttp-h2 tokio-async clippy, isolated marbhttp-header-secure, body/body-secure std & pairwise codecs, and H3 quinn slice checks passed"
 

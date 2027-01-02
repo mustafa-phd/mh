@@ -254,12 +254,6 @@ fn encode_quic_packet_header_slow(header: &QuicPacketHeader<'_>, out: &mut dyn B
             check_long_hdr(version, dcid, scid, pn_len)?;
             let mut hdr = [0u8; 64];
             let mut pos = write_long_prefix(0xc0 | (long_pkt_type(version, 0, true) << 4) | (pn_len - 1), version, dcid, scid, &mut hdr);
-            if token.is_empty() {
-                hdr[pos] = 0;
-                pos += 1 + encode_varint(payload_len, &mut hdr[pos + 1..])?;
-                out.try_extend_from_slice(&hdr[..pos])?;
-                return Ok(pos);
-            }
             pos += encode_varint(token.len() as u64, &mut hdr[pos..])?;
             if pos + token.len() + 8 <= hdr.len() {
                 hdr[pos..pos + token.len()].copy_from_slice(token);
@@ -290,25 +284,22 @@ fn encode_quic_packet_header_slow(header: &QuicPacketHeader<'_>, out: &mut dyn B
             bail_if!(retry_token.is_empty(), H3Error::InvalidQuicPacket);
             let mut hdr = [0u8; 64];
             let pos = write_long_prefix(0xc0 | (long_pkt_type(version, 3, true) << 4), version, dcid, scid, &mut hdr);
-            crate::write_atomic(out, |out| {
-                out.reserve(pos + retry_token.len() + RETRY_INTEGRITY_TAG_LEN);
-                for p in [&hdr[..pos], retry_token, &integrity_tag] {
-                    out.try_extend_from_slice(p)?;
-                }
-                Ok(())
-            })
+            write_slices_atomic(out, pos + retry_token.len() + RETRY_INTEGRITY_TAG_LEN, &[&hdr[..pos], retry_token, &integrity_tag])
         }
         QuicPacketHeader::VersionNegotiation { dcid, scid, versions } => {
             bail_if!(dcid.len() > 255 || scid.len() > 255 || versions.is_empty() || (versions.len() & 3) != 0, H3Error::InvalidQuicPacket);
-            crate::write_atomic(out, |out| {
-                out.reserve(7 + dcid.len() + scid.len() + versions.len());
-                for p in [&[0x80, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid, versions] {
-                    out.try_extend_from_slice(p)?;
-                }
-                Ok(())
-            })
+            write_slices_atomic(out, 7 + dcid.len() + scid.len() + versions.len(), &[&[0x80, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid, versions])
         }
     }
+}
+fn write_slices_atomic(out: &mut dyn ByteSink, cap: usize, parts: &[&[u8]]) -> Result<usize, H3Error> {
+    crate::write_atomic(out, |out| {
+        out.reserve(cap);
+        for p in parts {
+            out.try_extend_from_slice(p)?;
+        }
+        Ok(())
+    })
 }
 #[inline(always)]
 fn short_header_first_byte(spin_bit: bool, key_phase: bool, pn_len: u8) -> u8 {
@@ -426,7 +417,7 @@ pub const EARLY_DATA_HEADER: (&[u8], &[u8]) = (b"early-data", b"1");
 #[doc = "RFC 8470 §5.2 HTTP `425 Too Early` status code."]
 pub const STATUS_TOO_EARLY: u16 = 425;
 #[doc = "Returns `true` if `method` is an RFC 9110 §9.2.1 safe HTTP method permitted on `0-RTT`."]
-#[inline]
+#[inline(always)]
 pub fn is_safe_zero_rtt_method(method: &[u8]) -> bool {
     marbhttp_header_secure::early_data::is_safe_method(method)
 }
@@ -625,7 +616,8 @@ impl QuicLifecycle {
             Ok(())
         }
     }
-    fn is_zero_rtt_method_allowed(&self, method: &[u8]) -> bool {
+    #[inline(always)]
+    pub(crate) fn is_zero_rtt_method_allowed(&self, method: &[u8]) -> bool {
         match self.zero_rtt_policy {
             ZeroRttPolicy::AllowAll => true,
             ZeroRttPolicy::Disabled => false,
@@ -891,14 +883,7 @@ impl QuicGsoBatcher {
         }
         if self.packet_count == 0 {
             self.buf.clear();
-            self.head = 0;
-            self.segment_size = packet.len();
-            self.leading_partial = 0;
-            self.level = level;
-            self.key_phase = kp;
-            self.ecn = ecn;
-            self.has_short_tail = false;
-            self.packet_count = 1;
+            (self.head, self.segment_size, self.leading_partial, self.level, self.key_phase, self.ecn, self.has_short_tail, self.packet_count) = (0, packet.len(), 0, level, kp, ecn, false, 1);
             self.buf.extend_from_slice(packet);
             return Ok(QuicGsoPushOutcome::Queued);
         }
@@ -957,10 +942,8 @@ impl QuicGsoBatcher {
                 let rem = self.buffered_bytes();
                 let lead = (self.segment_size - offset_in_seg).min(rem);
                 if lead == rem {
-                    self.segment_size = rem;
                     self.leading_partial = 0;
-                    self.packet_count = 1;
-                    self.has_short_tail = false;
+                    self.recompute_aligned_tail();
                 } else {
                     self.leading_partial = lead;
                     let tail = rem - lead;
@@ -977,26 +960,13 @@ impl QuicGsoBatcher {
     where
         F: FnOnce(QuicGsoSegment<'_>) -> Result<R, H3Error>,
     {
-        let Some(seg) = self.peek() else {
-            return Ok(None);
-        };
-        let bytes = seg.data.len();
-        if let Some(lc) = lifecycle.as_deref() {
-            lc.ensure_open()?;
-            bail_if!(!lc.can_send_bytes(bytes), H3Error::AntiAmplificationLimit);
-        }
-        let out = send_batch(seg)?;
-        if let Some(lc) = lifecycle {
-            lc.record_gso_batch_sent(bytes)?;
-        }
-        if self.leading_partial > 0 {
-            self.head += bytes;
-            self.leading_partial = 0;
-            self.recompute_aligned_tail();
-        } else {
-            self.clear();
-        }
-        Ok(Some(out))
+        let mut out = None;
+        self.drain_bytes_with(lifecycle, |seg| {
+            let n = seg.data.len();
+            out = Some(send_batch(seg)?);
+            Ok(n)
+        })?;
+        Ok(out)
     }
 }
 /// Zero-copy iterator splitting a UDP GRO coalesced receive buffer into individual datagrams.
@@ -1007,10 +977,10 @@ pub struct QuicGroIter<'a> {
 }
 impl<'a> Iterator for QuicGroIter<'a> {
     type Item = &'a [u8];
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         ret_if!(self.rem.is_empty(), None);
-        let take = if self.segment_size == 0 || self.rem.len() <= self.segment_size { self.rem.len() } else { self.segment_size };
+        let take = if self.segment_size == 0 { self.rem.len() } else { self.rem.len().min(self.segment_size) };
         let (head, tail) = self.rem.split_at(take);
         self.rem = tail;
         Some(head)

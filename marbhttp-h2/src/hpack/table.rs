@@ -7,45 +7,6 @@ use marbhttp_header_secure::{
     binary_http::{pack_prov, write_atomic, BinaryRequestHead, DynamicArena, FastReqCache, FieldBlock, FieldBlockInlineParts, ValidationProvenance, FIELD_BLOCK_INLINE_HDRS},
     impl_default, ByteSink, Header as SpanHeader, SecureConfig, Span,
 };
-#[inline]
-pub(super) fn probe_insert(slots: &mut [(u32, u32)], used: &mut usize, hash: usize, val: (u32, u32), dropped: u32, count: u32) -> bool {
-    let (mask, mut i, mut oldest_i, mut oldest_age) = (slots.len() - 1, hash & (slots.len() - 1), 0usize, u32::MAX);
-    for _ in 0..HASH_MAX_PROBE {
-        let (cur, fp) = slots[i];
-        if cur == 0 {
-            (slots[i], *used) = (val, *used + 1);
-            return *used * 4 >= slots.len() * 3;
-        }
-        let age = cur.wrapping_sub(1).wrapping_sub(dropped);
-        if age >= count || fp == val.1 {
-            slots[i] = val;
-            return false;
-        }
-        if age < oldest_age {
-            (oldest_age, oldest_i) = (age, i);
-        }
-        i = (i + 1) & mask;
-    }
-    slots[oldest_i] = val;
-    (*used).max(count as usize) * 4 >= slots.len() * 3
-}
-#[inline]
-pub(super) fn probe_find(slots: &[(u32, u32)], hash: usize, want_fp: u32, mut on_match: impl FnMut(u32) -> Option<usize>) -> Option<usize> {
-    let (mask, mut i) = (slots.len() - 1, hash & (slots.len() - 1));
-    for _ in 0..HASH_MAX_PROBE {
-        let (tag, fp) = slots[i];
-        if tag == 0 {
-            return None;
-        }
-        if fp == want_fp
-            && let Some(found) = on_match(tag)
-        {
-            return Some(found);
-        }
-        i = (i + 1) & mask;
-    }
-    None
-}
 pub(super) const EMPTY_FAST_REQ: FastReqCache = FastReqCache::empty_with_val_bound(0);
 
 #[derive(Clone, Debug)]
@@ -69,11 +30,47 @@ impl DynIndex {
         (self.used, _) = (0, self.slots.clear());
         self.slots.resize((count * 4).max(HASH_INIT_CAP).next_power_of_two(), (0, 0));
     }
-    pub(super) fn insert(&mut self, hash: usize, val: (u32, u32), dropped: u32, count: u32) -> bool {
+    #[inline]
+    pub(super) fn probe_insert(&mut self, hash: usize, val: (u32, u32), dropped: u32, count: u32) -> bool {
         if self.slots.is_empty() {
             self.reset(0);
         }
-        probe_insert(&mut self.slots, &mut self.used, hash, val, dropped, count)
+        let (mask, mut i, mut oldest_i, mut oldest_age) = (self.slots.len() - 1, hash & (self.slots.len() - 1), 0usize, u32::MAX);
+        for _ in 0..HASH_MAX_PROBE {
+            let (cur, fp) = self.slots[i];
+            if cur == 0 {
+                (self.slots[i], self.used) = (val, self.used + 1);
+                return self.used * 4 >= self.slots.len() * 3;
+            }
+            let age = cur.wrapping_sub(1).wrapping_sub(dropped);
+            if age >= count || fp == val.1 {
+                self.slots[i] = val;
+                return false;
+            }
+            if age < oldest_age {
+                (oldest_age, oldest_i) = (age, i);
+            }
+            i = (i + 1) & mask;
+        }
+        self.slots[oldest_i] = val;
+        self.used.max(count as usize) * 4 >= self.slots.len() * 3
+    }
+    #[inline]
+    pub(super) fn find(&self, hash: usize, want_fp: u32, mut on_match: impl FnMut(u32) -> Option<usize>) -> Option<usize> {
+        let (mask, mut i) = (self.slots.len() - 1, hash & (self.slots.len() - 1));
+        for _ in 0..HASH_MAX_PROBE {
+            let (tag, fp) = self.slots[i];
+            if tag == 0 {
+                return None;
+            }
+            if fp == want_fp
+                && let Some(found) = on_match(tag)
+            {
+                return Some(found);
+            }
+            i = (i + 1) & mask;
+        }
+        None
     }
 }
 /// Flat-arena FIFO dynamic table enforcing RFC 7541 §4 size accounting and eviction.
@@ -153,9 +150,6 @@ impl HeaderBlockScratch {
     #[inline(never)]
     fn materialize_static(&mut self) {
         let (key, n) = (self.static_key, (self.static_key >> 56) as usize);
-        if n == 0 {
-            return;
-        }
         self.clear();
         for &b in &key.to_le_bytes()[..n] {
             let m = STATIC_META_U32[(b & 0x7F) as usize];

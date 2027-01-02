@@ -2,6 +2,16 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.anti_smuggling_contracts.crate.given use
+    smug_f7_head_crlf_leading_empty_fsm_loop-given,
+    smug_f7_method_long_name_underscore_fsm_loop-given,
+    smug_f7_finish_framing_cl_te_matrix_fsm_loop-given,
+    smug_f7_trailing_crlf_eol_boundary_fsm_loop-given,
+    smug_f7_check_hdr_bounds_overflow_fsm_loop-given,
+    smug_f7_scan_trusted_headers_parity_fsm_loop-given,
+    smug_f6_prevalidated_cl_te_conflict_fsm_loop-given,
+    smug_f6_forwarded_and_proxy_status_hop_fsm_loop-given,
+    smug_f6_h2c_upgrade_and_hop_by_hop_strip_fsm_loop-given,
+    smug_f6_host_authority_abs_uri_port_fsm_loop-given,
     smug_rfc9112_cl_te_desync_matrix_fsm_loop-given,
     smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop-given,
     smug_proxy_hop_by_hop_and_h2_gateway_strip_fsm_loop-given,
@@ -187,3 +197,63 @@ smug_chunk_ext_smuggling_and_hex_prefix_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
+abbrev pub smug_f6_prevalidated_cl_te_conflict_fsm_loop {𝓁} : smug_f6_prevalidated_cl_te_conflict_fsm_loop-given {𝓁, _}
+smug_f6_prevalidated_cl_te_conflict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_hdrs) × (now.conflicts ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f6_forwarded_and_proxy_status_hop_fsm_loop {𝓁} : smug_f6_forwarded_and_proxy_status_hop_fsm_loop-given {𝓁, _}
+smug_f6_forwarded_and_proxy_status_hop_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hops ≤ now.max_hops) × (now.peak_param ≤ 1024);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f6_h2c_upgrade_and_hop_by_hop_strip_fsm_loop {𝓁} : smug_f6_h2c_upgrade_and_hop_by_hop_strip_fsm_loop-given {𝓁, _}
+smug_f6_h2c_upgrade_and_hop_by_hop_strip_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.leaks ≡ 0) × (now.bad_upgrades ≡ 0) × (now.bad_te ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f6_host_authority_abs_uri_port_fsm_loop {𝓁} : smug_f6_host_authority_abs_uri_port_fsm_loop-given {𝓁, _}
+smug_f6_host_authority_abs_uri_port_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.reqs ≤ now.max_reqs) × (now.mismatches ≡ 0) × (now.last_port ≤ 65535);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+
+abbrev pub smug_f7_head_crlf_leading_empty_fsm_loop {𝓁} : smug_f7_head_crlf_leading_empty_fsm_loop-given {𝓁, _}
+smug_f7_head_crlf_leading_empty_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.empty_lines ≤ now.max_leading) × (now.bare_lf ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f7_method_long_name_underscore_fsm_loop {𝓁} : smug_f7_method_long_name_underscore_fsm_loop-given {𝓁, _}
+smug_f7_method_long_name_underscore_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.checked ≤ now.n) × (now.us_accepted ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f7_finish_framing_cl_te_matrix_fsm_loop {𝓁} : smug_f7_finish_framing_cl_te_matrix_fsm_loop-given {𝓁, _}
+smug_f7_finish_framing_cl_te_matrix_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.cl_val ≤ now.max_cl) × (now.conflicts ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f7_trailing_crlf_eol_boundary_fsm_loop {𝓁} : smug_f7_trailing_crlf_eol_boundary_fsm_loop-given {𝓁, _}
+smug_f7_trailing_crlf_eol_boundary_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.pos ≤ now.total_bytes) × (now.bad_eols ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub smug_f7_check_hdr_bounds_overflow_fsm_loop {𝓁} : smug_f7_check_hdr_bounds_overflow_fsm_loop-given {𝓁, _}
+smug_f7_check_hdr_bounds_overflow_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.name_lens.now) × (now.i ≤ now.n) × (now.cnt ≤ now.max_hdrs) × (now.off ≤ now.total_bytes);
+  loop-i-measure = λ now. length now.name_lens - now.i;
+}
+
+abbrev pub smug_f7_scan_trusted_headers_parity_fsm_loop {𝓁} : smug_f7_scan_trusted_headers_parity_fsm_loop-given {𝓁, _}
+smug_f7_scan_trusted_headers_parity_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_hdrs) × (now.errs ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}

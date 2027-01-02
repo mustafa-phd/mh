@@ -17,7 +17,7 @@ use crate::{
     varint::{decode_varint, encode_varint_into, varint_len, MAX_VARINT},
     write_atomic,
 };
-use alloc::{string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use marbhttp_header_secure::{
     binary_http::{as_dyn_sink, IntSet},
@@ -64,25 +64,27 @@ pub const fn masque_max_datagram_payload_size(max_quic_datagram: usize, stream_i
 }
 #[inline(always)]
 fn encode_masque_datagram_inner<S: ByteSink + ?Sized>(stream_id: Option<u64>, context_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
+    if let Some(sid) = stream_id
+        && (sid & 0x03) == 0
+        && sid < 256
+        && context_id < 64
+        && let Some(dst) = out.try_claim_slice(2 + payload.len())
+    {
+        dst[0] = (sid >> 2) as u8;
+        dst[1] = context_id as u8;
+        dst[2..].copy_from_slice(payload);
+        return Ok(2 + payload.len());
+    }
     let mut hdr = [0u8; 16];
-    let hlen = match stream_id {
-        Some(sid) if (sid & 0x03) == 0 && sid < 256 && context_id < 64 => {
-            hdr[0] = (sid >> 2) as u8;
-            hdr[1] = context_id as u8;
-            2
-        }
-        None if context_id < 64 => {
-            hdr[0] = context_id as u8;
-            1
-        }
-        _ => {
-            let mut n = 0usize;
-            if let Some(sid) = stream_id {
-                bail_if!((sid & 0x03) != 0 || sid > MAX_VARINT, H3Error::IdError);
-                n += crate::varint::encode_varint(sid >> 2, &mut hdr[n..])?;
-            }
-            n + crate::varint::encode_varint(context_id, &mut hdr[n..])?
-        }
+    let hlen = if let Some(sid) = stream_id {
+        bail_if!((sid & 0x03) != 0 || sid > MAX_VARINT, H3Error::IdError);
+        let n = crate::varint::encode_varint(sid >> 2, &mut hdr)?;
+        n + crate::varint::encode_varint(context_id, &mut hdr[n..])?
+    } else if context_id < 64 {
+        hdr[0] = context_id as u8;
+        1
+    } else {
+        crate::varint::encode_varint(context_id, &mut hdr)?
     };
     write_atomic(out, |out| {
         out.try_extend_from_slice(&hdr[..hlen])?;
@@ -154,11 +156,8 @@ define_ip_iters! {
     IpAddressRangeIter, IpAddressRange, "Zero-allocation borrowing iterator over validated [`IpAddressRange`] entries." => |b: &mut &[u8]| { let (range, rest) = decode_route_entry(b)?; *b = rest; Some(range) };
 }
 const fn validate_ip_prefix(addr: IpAddr, prefix_len: u8, allow_zero_prefix: bool) -> Result<(), H3Error> {
-    if marbhttp_header_secure::masque_ip::is_valid_ip_prefix(addr, prefix_len, allow_zero_prefix) {
-        Ok(())
-    } else {
-        Err(H3Error::CapsuleError)
-    }
+    bail_if!(!marbhttp_header_secure::masque_ip::is_valid_ip_prefix(addr, prefix_len, allow_zero_prefix), H3Error::CapsuleError);
+    Ok(())
 }
 fn decode_ip_addr(ver: u8, buf: &[u8]) -> Option<(IpAddr, &[u8])> {
     match ver {
@@ -194,11 +193,8 @@ fn next_addr_entry(buf: &mut &[u8]) -> Option<(u64, IpAddr, u8)> {
 }
 const fn check_route_range(r: IpAddressRange) -> Result<(), H3Error> {
     let ((s, sb), (e, eb)) = (marbhttp_header_secure::masque_ip::ip_addr_to_u128_bits(r.start), marbhttp_header_secure::masque_ip::ip_addr_to_u128_bits(r.end));
-    if sb != eb || s > e {
-        Err(H3Error::CapsuleError)
-    } else {
-        Ok(())
-    }
+    bail_if!(sb != eb || s > e, H3Error::CapsuleError);
+    Ok(())
 }
 fn validate_entries(mut buf: &[u8], mut step: impl FnMut(&[u8]) -> Result<&[u8], H3Error>) -> Result<(), H3Error> {
     let mut count = 0usize;
@@ -343,7 +339,7 @@ masque_wrap! {
         = marbhttp_header_secure::proxy_status::encode_proxy_status(entries, out).map_err(map_proxy_status_err);
     "Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass."
         => parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error>
-        = marbhttp_header_secure::proxy_status::parse_proxy_status(header_value).map_err(map_proxy_status_err);
+        = parse_proxy_status_fast(header_value).map_or_else(|| parse_proxy_status_slow(header_value), Ok);
     "Transactionally encodes `entry` into `out` as an RFC 9209 `Proxy-Status` header value and returns `(recommended_status_bytes, bytes_written)` for constructing a MASQUE error response."
         => encode_masque_error_response<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<(&'static [u8], usize), H3Error>
         = Ok((entry.recommended_status_bytes(), encode_proxy_status_entry(entry, out)?));
@@ -386,6 +382,210 @@ const fn map_proxy_status_err(err: marbhttp_header_secure::proxy_status::ProxySt
         marbhttp_header_secure::proxy_status::ProxyStatusError::BufferTooSmall => H3Error::BufferTooSmall,
         marbhttp_header_secure::proxy_status::ProxyStatusError::InvalidHeaderValue | _ => H3Error::InvalidHeaderValue,
     }
+}
+const PS_TOK: u8 = 1;
+const PS_QSTR: u8 = 2;
+const PS_TOK_START: u8 = 4;
+const PS_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 128 {
+        let b = i as u8;
+        let mut f = 0u8;
+        if b >= 0x20 && b <= 0x7e && b != b'"' && b != b'\\' {
+            f |= PS_QSTR;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/') {
+            f |= PS_TOK;
+        }
+        if b.is_ascii_alphabetic() || b == b'*' {
+            f |= PS_TOK_START;
+        }
+        t[i] = f;
+        i += 1;
+    }
+    t
+};
+#[inline(always)]
+fn ps_skip_ows(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+#[inline(always)]
+fn ps_scan_tok_len(b: &[u8]) -> usize {
+    let Some((&first, tail)) = b.split_first() else { return 0 };
+    if (PS_LUT[first as usize] & PS_TOK_START) == 0 {
+        return 0;
+    }
+    let mut n = 1;
+    for &c in tail {
+        if (PS_LUT[c as usize] & PS_TOK) == 0 {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+#[inline(always)]
+const fn swar_bad_qstr(w: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let non_ascii_or_del = (w | w.wrapping_add(LO)) & HI;
+    let below_sp = w.wrapping_sub(0x2020_2020_2020_2020) & HI;
+    let q = w ^ 0x2222_2222_2222_2222;
+    let has_q = q.wrapping_sub(LO) & !q & HI;
+    let bs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+    let has_bs = bs.wrapping_sub(LO) & !bs & HI;
+    non_ascii_or_del | below_sp | has_q | has_bs
+}
+#[inline(always)]
+fn ps_scan_qstr_end(b: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let (chunks, rem) = b.as_chunks::<8>();
+    for chunk in chunks {
+        let bad = swar_bad_qstr(u64::from_ne_bytes(*chunk));
+        if bad != 0 {
+            let off = (bad.trailing_zeros() >> 3) as usize;
+            return (chunk[off] == b'"').then_some(i + off);
+        }
+        i += 8;
+    }
+    for &c in rem {
+        if (PS_LUT[c as usize] & PS_QSTR) == 0 {
+            return (c == b'"').then_some(i);
+        }
+        i += 1;
+    }
+    None
+}
+#[cold]
+#[inline(never)]
+fn ps_scan_qstr_end_cold(b: &[u8]) -> Option<usize> {
+    ps_scan_qstr_end(b)
+}
+#[cold]
+#[inline(never)]
+fn ps_scan_tok_len_cold(b: &[u8]) -> usize {
+    ps_scan_tok_len(b)
+}
+#[cold]
+#[inline(never)]
+fn ps_parse_error_tok_cold(tok: &[u8]) -> Option<ProxyErrorType> {
+    ProxyErrorType::from_token(tok)
+}
+#[inline(always)]
+fn ps_parse_error_tok(tok: &[u8]) -> Option<ProxyErrorType> {
+    if tok == b"dns_error" {
+        return Some(ProxyErrorType::DnsError);
+    }
+    ps_parse_error_tok_cold(tok)
+}
+#[inline(always)]
+fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'_>>> {
+    ret_if!(header_value.len() > MAX_PROXY_STATUS_PARAM_LEN, None);
+    let s = core::str::from_utf8(header_value).ok()?;
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut i = ps_skip_ows(b, 0);
+    ret_if!(i >= len, None);
+    let mut out = Vec::with_capacity(if len <= 64 { 1 } else { 2 });
+    loop {
+        ret_if!(out.len() >= MAX_PROXY_STATUS_ENTRIES, None);
+        let proxy = if b[i] == b'"' {
+            let start = i + 1;
+            let k = ps_scan_qstr_end_cold(&b[start..])?;
+            i = start + k + 1;
+            ProxyId::String(Cow::Borrowed(&s[start..start + k]))
+        } else {
+            let n = ps_scan_tok_len(&b[i..]);
+            ret_if!(n == 0, None);
+            let start = i;
+            i += n;
+            ProxyId::Token(Cow::Borrowed(&s[start..i]))
+        };
+        out.push(ProxyStatusEntry { proxy, error: None, next_hop: None, next_protocol: None, received_status: None, details: None, rcode: None });
+        let entry = out.last_mut()?;
+        let mut params = 0usize;
+        while i < len && b[i] == b';' {
+            i += 1;
+            while i < len && b[i] == b' ' {
+                i += 1;
+            }
+            params += 1;
+            ret_if!(params > MAX_PROXY_STATUS_PARAMS || i >= len, None);
+            let rest = &b[i..];
+            let qslot: Option<&mut Option<Cow<'_, str>>> = match rest[0] {
+                b'e' if let Some(val) = rest.strip_prefix(b"error=") => {
+                    let n = ps_scan_tok_len(val);
+                    ret_if!(n == 0, None);
+                    entry.error = ps_parse_error_tok(&val[..n]);
+                    i += 6 + n;
+                    None
+                }
+                b'd' if rest.starts_with(b"details=") => {
+                    i += 8;
+                    Some(&mut entry.details)
+                }
+                b'r' if rest.starts_with(b"rcode=") => {
+                    i += 6;
+                    Some(&mut entry.rcode)
+                }
+                b'r' if let Some(val) = rest.strip_prefix(b"received-status=") => {
+                    let &[d0, d1, d2] = val.first_chunk::<3>()?;
+                    ret_if!(!matches!(d0, b'1'..=b'9') || !d1.is_ascii_digit() || !d2.is_ascii_digit() || matches!(val.get(3), Some(b'0'..=b'9' | b'.')), None);
+                    entry.received_status = Some(((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16));
+                    i += 19;
+                    None
+                }
+                b'n' if let Some(val) = rest.strip_prefix(b"next-protocol=") => {
+                    let n = ps_scan_tok_len(val);
+                    ret_if!(n == 0, None);
+                    entry.next_protocol = Some(Cow::Borrowed(&val[..n]));
+                    i += 14 + n;
+                    None
+                }
+                b'n' if let Some(val) = rest.strip_prefix(b"next-hop=") => {
+                    i += 9;
+                    if val.first() == Some(&b'"') {
+                        let start = i + 1;
+                        let k = ps_scan_qstr_end_cold(&val[1..])?;
+                        i = start + k + 1;
+                        entry.next_hop = Some(Cow::Borrowed(&s[start..start + k]));
+                    } else {
+                        let n = ps_scan_tok_len_cold(val);
+                        ret_if!(n == 0, None);
+                        let start = i;
+                        i += n;
+                        entry.next_hop = Some(Cow::Borrowed(&s[start..i]));
+                    }
+                    None
+                }
+                _ => return None,
+            };
+            if let Some(slot) = qslot {
+                ret_if!(b.get(i) != Some(&b'"'), None);
+                let start = i + 1;
+                let k = ps_scan_qstr_end(&b[start..])?;
+                i = start + k + 1;
+                *slot = Some(Cow::Borrowed(&s[start..start + k]));
+            }
+        }
+        ret_if!(i >= len, Some(out));
+        if b[i] != b',' {
+            i = ps_skip_ows(b, i);
+            ret_if!(i >= len, Some(out));
+            ret_if!(b[i] != b',', None);
+        }
+        i = ps_skip_ows(b, i + 1);
+        ret_if!(i >= len, None);
+    }
+}
+#[cold]
+#[inline(never)]
+fn parse_proxy_status_slow(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> {
+    marbhttp_header_secure::proxy_status::parse_proxy_status(header_value).map_err(map_proxy_status_err)
 }
 /// Builds RFC 9209 MASQUE error response headers pairing the recommended HTTP `:status` for `error` with a pre-encoded `proxy-status` header value.
 #[inline]

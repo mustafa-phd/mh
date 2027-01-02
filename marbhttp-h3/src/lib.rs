@@ -688,18 +688,8 @@ pub mod frame {
         let mut hdr = [0u8; 16];
         let hlen = H3FrameHeader { frame_type: H3FrameType::Settings, length: plen }.encode_into_slice(&mut hdr)?;
         let total = usize::try_from(plen).ok().and_then(|p| hlen.checked_add(p)).ok_or(H3Error::FrameTooLarge)?;
-        if total <= 256 {
-            let mut stack = [0u8; 256];
-            stack[..hlen].copy_from_slice(&hdr[..hlen]);
-            let mut off = hlen;
-            for s in settings {
-                off += encode_varint(s.id.as_u64(), &mut stack[off..])?;
-                off += encode_varint(s.value, &mut stack[off..])?;
-            }
-            out.try_extend_from_slice(&stack[..off])?;
-            return Ok(off);
-        }
         crate::write_atomic(out, |out| {
+            out.reserve(total);
             out.try_extend_from_slice(&hdr[..hlen])?;
             for s in settings {
                 encode_varint_vec(s.id.as_u64(), out)?;
@@ -1040,7 +1030,7 @@ pub mod frame {
         pub fn encode_h3_datagram(stream_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> = encode_h3_datagram_dyn(stream_id, payload, &mut as_dyn_sink(out));
     }
     #[inline(never)]
-    fn encode_wt_stream_hdr(prefix: u64, session_id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
+    fn encode_wt_stream_hdr_slow(prefix: u64, session_id: u64, out: &mut dyn ByteSink) -> Result<usize, H3Error> {
         bail_if!((session_id & 0x03) != 0 || session_id > MAX_VARINT, H3Error::IdError);
         let mut hdr = [0u8; 16];
         let n1 = encode_varint(prefix, &mut hdr)?;
@@ -1048,8 +1038,23 @@ pub mod frame {
         out.try_extend_from_slice(&hdr[..n1 + n2])?;
         Ok(n1 + n2)
     }
-    #[inline]
+    #[inline(always)]
+    fn encode_wt_stream_hdr<S: ByteSink + ?Sized>(prefix: u64, session_id: u64, out: &mut S) -> Result<usize, H3Error> {
+        if (session_id & 0x03) == 0 && session_id < 64 {
+            out.try_extend_from_slice(&[0x40, prefix as u8, session_id as u8])?;
+            return Ok(3);
+        }
+        encode_wt_stream_hdr_slow(prefix, session_id, &mut as_dyn_sink(out))
+    }
+    #[inline(always)]
     fn decode_wt_stream_hdr(buf: &[u8], expected: u64, mismatch_err: H3Error) -> Result<(u64, usize), H3Error> {
+        if let Some(&[0x40, b1, sid]) = buf.first_chunk::<3>()
+            && b1 == expected as u8
+            && sid < 0x40
+            && (sid & 0x03) == 0
+        {
+            return Ok((sid as u64, 3));
+        }
         let (ty, n1) = decode_varint(buf)?;
         bail_if!(ty != expected, mismatch_err);
         let (session_id, n2) = decode_varint(&buf[n1..])?;
@@ -1064,9 +1069,9 @@ pub mod frame {
     }
     frame_fns! { @sink
         #[doc = "Encodes a WebTransport unidirectional stream header (`0x54` + `session_id` VarInt) into `out`."] #[inline(always)]
-        pub fn encode_webtransport_uni_header(session_id: u64, out: &mut S) -> Result<usize, H3Error> = encode_wt_stream_hdr(UNI_STREAM_WEBTRANSPORT, session_id, &mut as_dyn_sink(out));
+        pub fn encode_webtransport_uni_header(session_id: u64, out: &mut S) -> Result<usize, H3Error> = encode_wt_stream_hdr(UNI_STREAM_WEBTRANSPORT, session_id, out);
         #[doc = "Encodes a WebTransport bidirectional stream signal header (`0x41` + `session_id` VarInt) into `out`."] #[inline(always)]
-        pub fn encode_webtransport_bidi_header(session_id: u64, out: &mut S) -> Result<usize, H3Error> = encode_wt_stream_hdr(BIDI_STREAM_WEBTRANSPORT, session_id, &mut as_dyn_sink(out));
+        pub fn encode_webtransport_bidi_header(session_id: u64, out: &mut S) -> Result<usize, H3Error> = encode_wt_stream_hdr(BIDI_STREAM_WEBTRANSPORT, session_id, out);
         #[doc = "Encodes a WebTransport `CLOSE_WEBTRANSPORT_SESSION` (`0x2843`) capsule into `out`."] #[inline]
         pub fn encode_close_webtransport_session(error_code: u32, message: &[u8], out: &mut S) -> Result<usize, H3Error> = encode_capsule(&Capsule::CloseWebTransportSession { error_code, message }, out);
         #[doc = "Encodes a WebTransport `DRAIN_WEBTRANSPORT_SESSION` (`0x78ae`) capsule into `out`."] #[inline]
@@ -1075,8 +1080,9 @@ pub mod frame {
     frame_fns! {
         #[doc = "Decodes a `CLOSE_WEBTRANSPORT_SESSION` capsule value (`u32` error code + UTF-8 message)."] #[inline]
         pub fn decode_close_webtransport_session(payload: &[u8]) -> Result<(u32, &[u8]), H3Error> = {
-            bail_if!(payload.len() < 4 || payload.len() > 4 + MAX_WEBTRANSPORT_CLOSE_MSG_LEN || core::str::from_utf8(&payload[4..]).is_err(), H3Error::FrameError);
-            Ok((u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]), &payload[4..]))
+            let (code, msg) = payload.split_first_chunk::<4>().ok_or(H3Error::FrameError)?;
+            bail_if!(msg.len() > MAX_WEBTRANSPORT_CLOSE_MSG_LEN || (!msg.is_ascii() && core::str::from_utf8(msg).is_err()), H3Error::FrameError);
+            Ok((u32::from_be_bytes(*code), msg))
         };
     }
     impl<'a> Capsule<'a> {

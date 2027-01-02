@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, leb, length, ltb, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, leb, length, ltb, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub parse_port_go : List ℕ → ℕ → Option ℕ
 parse_port_go [] acc = Some acc
@@ -137,3 +137,64 @@ uri_forwarded_hops_bounded_spec hops cap = leb hops cap
 
 abbrev pub uri_redirect_chain_hops_bounded_spec : ℕ → ℕ → Bool
 uri_redirect_chain_hops_bounded_spec hops cap = leb hops cap
+
+-- Wave 124-F6: RFC 3986 URI normalization/resolution, Range coalescing & QueryBuilder
+abbrev pub uri_f6_dotseg_depth_bounded_spec : ℕ → ℕ → Bool
+uri_f6_dotseg_depth_bounded_spec depth cap = leb depth cap
+
+abbrev pub uri_f6_path_bytes_bounded_spec : ℕ → ℕ → Bool
+uri_f6_path_bytes_bounded_spec bytes cap = leb bytes cap
+
+abbrev pub uri_f6_ranges_coalesced_bounded_spec : ℕ → ℕ → Bool
+uri_f6_ranges_coalesced_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f6_overlaps_within_cap_spec : ℕ → ℕ → Bool
+uri_f6_overlaps_within_cap_spec ov cap = leb ov cap
+
+abbrev pub uri_f6_query_pairs_bounded_spec : ℕ → ℕ → Bool
+uri_f6_query_pairs_bounded_spec pairs cap = leb pairs cap
+
+abbrev pub uri_f6_query_wire_bounded_spec : ℕ → ℕ → Bool
+uri_f6_query_wire_bounded_spec wire cap = leb wire cap
+
+abbrev pub uri_f6_auth_port_valid_spec : ℕ → Bool
+uri_f6_auth_port_valid_spec port = leb port 65535
+
+abbrev pub uri_f6_ref_resolutions_bounded_spec : ℕ → ℕ → Bool
+uri_f6_ref_resolutions_bounded_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f7_host_port_len_spec : ℕ → ℕ → Bool
+uri_f7_host_port_len_spec parsed total = leb parsed total
+
+abbrev pub uri_f7_host_port_num_spec : ℕ → Bool
+uri_f7_host_port_num_spec port = leb port 65535
+
+abbrev pub uri_f7_simd_range_specs_spec : ℕ → ℕ → Bool
+uri_f7_simd_range_specs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f7_simd_range_bytes_spec : ℕ → ℕ → Bool
+uri_f7_simd_range_bytes_spec bytes total = leb bytes total
+
+abbrev pub uri_f7_content_range_end_spec : ℕ → ℕ → Bool
+uri_f7_content_range_end_spec end_pos total = leb end_pos total
+
+abbrev pub uri_f7_content_range_cnt_spec : ℕ → ℕ → Bool
+uri_f7_content_range_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f7_pchar_pct_decoded_spec : ℕ → ℕ → Bool
+uri_f7_pchar_pct_decoded_spec out_len in_len = leb out_len in_len
+
+abbrev pub uri_f7_pchar_dot_depth_spec : ℕ → ℕ → Bool
+uri_f7_pchar_dot_depth_spec depth cap = leb depth cap
+
+abbrev pub uri_f7_origin_authority_forms_spec : ℕ → ℕ → Bool
+uri_f7_origin_authority_forms_spec parsed total = leb parsed total
+
+abbrev pub uri_f7_origin_authority_err_zero_spec : ℕ → Bool
+uri_f7_origin_authority_err_zero_spec errs = eqb errs 0
+
+abbrev pub uri_f7_ipv6_zone_groups_spec : ℕ → Bool
+uri_f7_ipv6_zone_groups_spec groups = leb groups 8
+
+abbrev pub uri_f7_ipv6_zone_len_spec : ℕ → ℕ → Bool
+uri_f7_ipv6_zone_len_spec zlen cap = leb zlen cap

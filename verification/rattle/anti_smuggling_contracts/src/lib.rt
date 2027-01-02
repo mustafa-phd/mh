@@ -237,7 +237,7 @@ pub fn h1_smuggling_header_block_audit_loop(
     minor: usize,
     max_headers: usize,
 ) -> Option<(usize, usize, usize)>
-    requires { buf.len() ≤ 65536 }
+    requires { length buf.now ≤ 65536 }
     requires { minor ≤ 1 }
     requires { max_headers ≤ 256 }
     ensures {
@@ -335,7 +335,7 @@ pub fn h1_transfer_encoding_chain_validate_loop(
     buf: &[u8],
     max_codings: usize,
 ) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 4096 }
+    requires { length buf.now ≤ 4096 }
     requires { max_codings ≤ 16 }
     ensures {
         match result {
@@ -392,7 +392,7 @@ pub fn h1_content_length_list_reconcile_loop(
     buf: &[u8],
     max_body: usize,
 ) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 1024 }
+    requires { length buf.now ≤ 1024 }
     requires { max_body ≤ 1073741824 }
     ensures {
         match result {
@@ -440,7 +440,7 @@ pub fn h2_pseudo_and_forbidden_headers_audit_loop(
     buf: &[u8],
     max_headers: usize,
 ) -> Option<(usize, usize)>
-    requires { buf.len() ≤ 65536 }
+    requires { length buf.now ≤ 65536 }
     requires { max_headers ≤ 256 }
     ensures {
         match result {
@@ -961,7 +961,7 @@ pub fn smug_rfc9112_cl_te_desync_matrix_fsm_loop(ops: &[u8], vals: &[usize], max
             hdrs += 1;
         } else if op == 1 {
             if hdrs >= max_headers || has_cl { conflicts += 1; return None; }
-            if te_chunked_seen { te_after_chunked = true; conflicts += 1; return None; }
+            if te_chunked_seen { conflicts += 1; return None; }
             if v == 1 { te_chunked_seen = true; framing_mode = 2; }
             else if v >= 2 && v <= 5 { te_tokens += 1; }
             else { return None; }
@@ -1224,3 +1224,714 @@ pub fn smug_chunk_ext_smuggling_and_hex_prefix_fsm_loop(ops: &[u8], vals: &[usiz
     Some((exts, bad_eol, chunks_audited))
 }
 
+// =========================================================================
+// Wave 124-F6: Prevalidated CL/TE Desync, Forwarded/Proxy-Status, h2c Upgrade & Host
+// Live crates:
+//   `marbhttp-header-secure/src/header_map.rs::from_headers_with_flags`
+//   `marbhttp-header-secure/src/head.rs::sanitize_hop_by_hop`
+//   `marbhttp-header-secure/src/head.rs::visit_h2_h3_headers`
+//   `marbhttp-header-secure/src/proxy_status.rs::parse_proxy_status`
+// =========================================================================
+
+#[total]
+pub fn smug_f6_prevalidated_cl_te_conflict_fsm_loop(ops: &[u8], cl_vals: &[usize], te_kinds: &[u8], max_hdrs: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length cl_vals.now }
+    requires { length ops.now ≡ length te_kinds.now }
+    requires { max_hdrs ≤ 512 }
+    ensures { (h : ℕ) → (cf : ℕ) → (w1 : ℕ) → result ≡ Some (h, cf, w1) → specs.smug_f6_preval_headers_bounded_spec h max_hdrs ≡ true }
+    ensures { (h : ℕ) → (cf : ℕ) → (w1 : ℕ) → result ≡ Some (h, cf, w1) → specs.smug_f6_cl_te_conflicts_zero_spec cf ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut conflicts: usize = 0;
+    let mut has_cl: bool = false;
+    let mut cl_val: usize = 0;
+    let mut cl_count: usize = 0;
+    let mut has_te: bool = false;
+    let mut te_chunked: bool = false;
+    let mut te_count: usize = 0;
+    let mut has_host: bool = false;
+    let mut host_count: usize = 0;
+    let mut is_h2_or_h3: bool = false;
+    let mut reqs_clean: usize = 0;
+    let mut dup_cl_same: usize = 0;
+    let mut obs_fold_seen: usize = 0;
+    let mut bare_cr_seen: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let clv = cl_vals[i];
+        let tek = te_kinds[i];
+        if op == 1 {
+            if hdrs >= max_hdrs { return None; }
+            if has_te { return None; }
+            if has_cl && cl_val != clv { return None; }
+            if has_cl && cl_val == clv { dup_cl_same += 1; }
+            has_cl = true;
+            cl_val = clv;
+            cl_count += 1;
+            hdrs += 1;
+        } else if op == 2 {
+            if hdrs >= max_hdrs || is_h2_or_h3 { return None; }
+            if has_cl { return None; }
+            if te_chunked { return None; }
+            if tek == 0 { return None; }
+            has_te = true;
+            te_count += 1;
+            if tek == 1 { te_chunked = true; }
+            else if tek == 2 || tek == 3 || tek == 4 { hdrs += 0; }
+            else { return None; }
+            hdrs += 1;
+        } else if op == 3 {
+            if hdrs >= max_hdrs || has_host { return None; }
+            has_host = true;
+            host_count += 1;
+            hdrs += 1;
+        } else if op == 4 {
+            if hdrs >= max_hdrs { return None; }
+            hdrs += 1;
+        } else if op == 5 {
+            if has_cl && has_te { return None; }
+            if has_te && !te_chunked { return None; }
+            if !has_host && !is_h2_or_h3 { return None; }
+            reqs_clean += 1;
+            has_cl = false;
+            cl_val = 0;
+            cl_count = 0;
+            has_te = false;
+            te_chunked = false;
+            te_count = 0;
+            has_host = false;
+            host_count = 0;
+            hdrs = 0;
+        } else if op == 6 {
+            is_h2_or_h3 = tek != 0;
+        } else if op == 7 {
+            obs_fold_seen += 1;
+            return None;
+        } else if op == 8 {
+            bare_cr_seen += 1;
+            return None;
+        } else { return None; }
+        i += 1;
+    }
+    if conflicts != 0 { return None; }
+    let _diag1 = (has_cl, cl_val, cl_count, has_te, te_chunked, te_count, has_host, host_count);
+    let _diag2 = (is_h2_or_h3, reqs_clean, dup_cl_same, obs_fold_seen, bare_cr_seen);
+    Some((hdrs, conflicts, reqs_clean))
+}
+
+#[total]
+pub fn smug_f6_forwarded_and_proxy_status_hop_fsm_loop(ops: &[u8], param_lens: &[usize], esc_lens: &[usize], max_hops: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length param_lens.now }
+    requires { length ops.now ≡ length esc_lens.now }
+    requires { max_hops ≤ 128 }
+    ensures { (h : ℕ) → (pp : ℕ) → (w1 : ℕ) → result ≡ Some (h, pp, w1) → specs.smug_f6_forwarded_hops_bounded_spec h max_hops ≡ true }
+    ensures { (h : ℕ) → (pp : ℕ) → (w1 : ℕ) → result ≡ Some (h, pp, w1) → specs.smug_f6_proxy_param_bounded_spec pp ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hops: usize = 0;
+    let mut peak_param: usize = 0;
+    let mut has_for: bool = false;
+    let mut has_by: bool = false;
+    let mut has_proto: bool = false;
+    let mut has_host: bool = false;
+    let mut trusted_hops: usize = 0;
+    let mut untrusted_hops: usize = 0;
+    let mut proxy_entries: usize = 0;
+    let mut xff_stripped: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut quoted_params: usize = 0;
+    let mut ipv6_brackets: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let plen = param_lens[i];
+        let elen = esc_lens[i];
+        if op == 1 {
+            if hops >= max_hops || plen == 0 || plen > 256 { return None; }
+            hops += 1;
+            trusted_hops += 1;
+            has_for = true;
+            total_bytes += plen + 4;
+            if plen > peak_param { peak_param = plen; }
+        } else if op == 2 {
+            if hops >= max_hops || plen == 0 || plen > 256 { return None; }
+            hops += 1;
+            untrusted_hops += 1;
+            has_for = true;
+            total_bytes += plen + 4;
+            if plen > peak_param { peak_param = plen; }
+        } else if op == 3 {
+            if plen == 0 || plen > 256 { return None; }
+            has_by = true;
+            total_bytes += plen + 3;
+            if plen > peak_param { peak_param = plen; }
+        } else if op == 4 {
+            if plen != 4 && plen != 5 { return None; }
+            has_proto = true;
+            total_bytes += plen + 6;
+            if plen > peak_param { peak_param = plen; }
+        } else if op == 5 {
+            if plen == 0 || plen > 255 { return None; }
+            has_host = true;
+            total_bytes += plen + 5;
+            if plen > peak_param { peak_param = plen; }
+        } else if op == 6 {
+            if elen > plen { return None; }
+            let wire = plen + elen;
+            if wire > 1024 { return None; }
+            proxy_entries += 1;
+            quoted_params += 1;
+            total_bytes += wire;
+            if wire > peak_param { peak_param = wire; }
+        } else if op == 7 {
+            if plen == 0 || plen > 45 { return None; }
+            ipv6_brackets += 1;
+            total_bytes += plen + 2;
+            if plen + 2 > peak_param { peak_param = plen + 2; }
+        } else if op == 8 {
+            xff_stripped += 1;
+        } else if op == 9 {
+            hops = 0;
+            has_for = false;
+            has_by = false;
+            has_proto = false;
+            has_host = false;
+        } else { return None; }
+        i += 1;
+    }
+    let _diag1 = (has_for, has_by, has_proto, has_host, trusted_hops, untrusted_hops);
+    let _diag2 = (proxy_entries, xff_stripped, total_bytes, quoted_params, ipv6_brackets);
+    Some((hops, peak_param, proxy_entries))
+}
+
+#[total]
+pub fn smug_f6_h2c_upgrade_and_hop_by_hop_strip_fsm_loop(ops: &[u8], kinds: &[u8], keep_te_trailers: bool) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length kinds.now }
+    ensures { (lk : ℕ) → (bu : ℕ) → (bte : ℕ) → result ≡ Some (lk, bu, bte) → specs.smug_f6_hop_by_hop_leaks_zero_spec lk ≡ true }
+    ensures { (lk : ℕ) → (bu : ℕ) → (bte : ℕ) → result ≡ Some (lk, bu, bte) → specs.smug_f6_upgrade_smug_rejected_spec bu ≡ true }
+    ensures { (lk : ℕ) → (bu : ℕ) → (bte : ℕ) → result ≡ Some (lk, bu, bte) → specs.smug_f6_te_trailers_valid_spec bte ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut leaks: usize = 0;
+    let mut bad_upgrades: usize = 0;
+    let mut bad_te: usize = 0;
+    let mut stripped_conn: usize = 0;
+    let mut stripped_keepalive: usize = 0;
+    let mut stripped_proxy_conn: usize = 0;
+    let mut stripped_upgrade: usize = 0;
+    let mut stripped_te: usize = 0;
+    let mut kept_te_trailers: usize = 0;
+    let mut stripped_custom_conn_tok: usize = 0;
+    let mut h2c_valid_upgrades: usize = 0;
+    let mut ws_valid_upgrades: usize = 0;
+    let mut h2_gateway_mode: bool = false;
+    let mut has_conn_hdr: bool = false;
+    let mut has_upgrade_hdr: bool = false;
+    let mut has_http2_settings: bool = false;
+    while i < n {
+        let op = ops[i];
+        let k = kinds[i];
+        if op == 1 {
+            stripped_conn += 1;
+            has_conn_hdr = false;
+        } else if op == 2 {
+            stripped_keepalive += 1;
+        } else if op == 3 {
+            stripped_proxy_conn += 1;
+        } else if op == 4 {
+            if h2_gateway_mode { stripped_upgrade += 1; has_upgrade_hdr = false; }
+            else if k == 1 { has_upgrade_hdr = true; }
+            else if k == 2 { has_upgrade_hdr = true; }
+            else { return None; }
+        } else if op == 5 {
+            if k == 1 && keep_te_trailers { kept_te_trailers += 1; }
+            else if k == 1 && !keep_te_trailers { stripped_te += 1; }
+            else if k == 2 { if h2_gateway_mode { return None; } stripped_te += 1; }
+            else { return None; }
+        } else if op == 6 {
+            stripped_custom_conn_tok += 1;
+        } else if op == 7 {
+            if h2_gateway_mode { return None; }
+            has_conn_hdr = true;
+            has_upgrade_hdr = true;
+            has_http2_settings = k == 1;
+            if !has_http2_settings { return None; }
+            h2c_valid_upgrades += 1;
+        } else if op == 8 {
+            if h2_gateway_mode { return None; }
+            has_conn_hdr = true;
+            has_upgrade_hdr = true;
+            ws_valid_upgrades += 1;
+        } else if op == 9 {
+            h2_gateway_mode = k != 0;
+            if h2_gateway_mode { has_conn_hdr = false; has_upgrade_hdr = false; has_http2_settings = false; }
+        } else if op == 10 {
+            if h2_gateway_mode && (has_conn_hdr || has_upgrade_hdr || has_http2_settings) { return None; }
+        } else { return None; }
+        i += 1;
+    }
+    if leaks != 0 || bad_upgrades != 0 || bad_te != 0 { return None; }
+    let _diag1 = (stripped_conn, stripped_keepalive, stripped_proxy_conn, stripped_upgrade, stripped_te, kept_te_trailers);
+    let _diag2 = (stripped_custom_conn_tok, h2c_valid_upgrades, ws_valid_upgrades, h2_gateway_mode, has_conn_hdr, has_upgrade_hdr, has_http2_settings);
+    Some((leaks, bad_upgrades, bad_te))
+}
+
+#[total]
+pub fn smug_f6_host_authority_abs_uri_port_fsm_loop(ops: &[u8], host_hashes: &[usize], ports: &[usize], max_reqs: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length host_hashes.now }
+    requires { length ops.now ≡ length ports.now }
+    requires { max_reqs ≤ 4096 }
+    ensures { (rq : ℕ) → (mm : ℕ) → (lp : ℕ) → result ≡ Some (rq, mm, lp) → specs.smug_f6_reqs_audited_bounded_spec rq max_reqs ≡ true }
+    ensures { (rq : ℕ) → (mm : ℕ) → (lp : ℕ) → result ≡ Some (rq, mm, lp) → specs.smug_f6_host_authority_mismatches_zero_spec mm ≡ true }
+    ensures { (rq : ℕ) → (mm : ℕ) → (lp : ℕ) → result ≡ Some (rq, mm, lp) → specs.smug_f6_abs_uri_port_valid_spec lp ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut reqs: usize = 0;
+    let mut mismatches: usize = 0;
+    let mut last_port: usize = 443;
+    let mut cur_host_hash: usize = 0;
+    let mut has_host: bool = false;
+    let mut cur_auth_hash: usize = 0;
+    let mut has_auth: bool = false;
+    let mut cur_uri_hash: usize = 0;
+    let mut has_abs_uri: bool = false;
+    let mut has_userinfo: bool = false;
+    let mut is_connect: bool = false;
+    let mut origin_form_reqs: usize = 0;
+    let mut abs_form_reqs: usize = 0;
+    let mut authority_form_reqs: usize = 0;
+    let mut asterisk_form_reqs: usize = 0;
+    let mut default_port_norms: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let hh = host_hashes[i];
+        let pt = ports[i];
+        if op == 1 {
+            if pt == 0 || pt > 65535 || has_host || hh == 0 { return None; }
+            if has_auth && cur_auth_hash != hh { return None; }
+            if has_abs_uri && cur_uri_hash != hh { return None; }
+            has_host = true;
+            cur_host_hash = hh;
+            last_port = pt;
+            if pt == 80 || pt == 443 { default_port_norms += 1; }
+        } else if op == 2 {
+            if pt == 0 || pt > 65535 || has_auth || hh == 0 { return None; }
+            if has_host && cur_host_hash != hh { return None; }
+            if has_abs_uri && cur_uri_hash != hh { return None; }
+            has_auth = true;
+            cur_auth_hash = hh;
+            last_port = pt;
+        } else if op == 3 {
+            if pt == 0 || pt > 65535 || hh == 0 { return None; }
+            if has_host && cur_host_hash != hh { return None; }
+            if has_auth && cur_auth_hash != hh { return None; }
+            has_abs_uri = true;
+            cur_uri_hash = hh;
+            last_port = pt;
+            abs_form_reqs += 1;
+        } else if op == 4 {
+            has_userinfo = true;
+            return None;
+        } else if op == 5 {
+            if pt == 0 || pt > 65535 || hh == 0 { return None; }
+            is_connect = true;
+            has_auth = true;
+            cur_auth_hash = hh;
+            last_port = pt;
+            authority_form_reqs += 1;
+        } else if op == 6 {
+            origin_form_reqs += 1;
+        } else if op == 7 {
+            asterisk_form_reqs += 1;
+        } else if op == 8 {
+            if !has_host && !has_auth { return None; }
+            if has_userinfo { return None; }
+            if reqs >= max_reqs { return None; }
+            reqs += 1;
+            has_host = false;
+            cur_host_hash = 0;
+            has_auth = false;
+            cur_auth_hash = 0;
+            has_abs_uri = false;
+            cur_uri_hash = 0;
+            is_connect = false;
+        } else { return None; }
+        i += 1;
+    }
+    if mismatches != 0 { return None; }
+    let _diag1 = (cur_host_hash, has_host, cur_auth_hash, has_auth, cur_uri_hash, has_abs_uri);
+    let _diag2 = (has_userinfo, is_connect, origin_form_reqs, abs_form_reqs, authority_form_reqs, asterisk_form_reqs, default_port_norms);
+    Some((reqs, mismatches, last_port))
+}
+
+
+
+/// Wave 124-F7: Models strict CRLF and leading empty-line caps preventing bare-LF smuggling
+/// (`marbhttp-header-secure/src/validate.rs::check_leading_empty_lines`,
+/// `marbhttp-header-secure/src/validate.rs::check_head_crlf`,
+/// `marbhttp-header-secure/src/validate.rs::check_eol_slow`).
+#[total]
+pub fn smug_f7_head_crlf_leading_empty_fsm_loop(
+    ops: &[u8],
+    line_lens: &[usize],
+    max_leading: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length line_lens.now }
+    requires { max_leading ≥ 1 }
+    ensures { (empty_lines : ℕ) → (bare_lf : ℕ) → (valid_eols : ℕ) → result ≡ Some (empty_lines, bare_lf, valid_eols) → specs.smug_f7_crlf_leading_empty_spec empty_lines max_leading ≡ true }
+    ensures { (empty_lines : ℕ) → (bare_lf : ℕ) → (valid_eols : ℕ) → result ≡ Some (empty_lines, bare_lf, valid_eols) → specs.smug_f7_crlf_bare_lf_zero_spec bare_lf ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut empty_lines: usize = 0;
+    let mut bare_lf: usize = 0;
+    let mut valid_eols: usize = 0;
+    let mut saw_start_line: bool = false;
+    let mut saw_term: bool = false;
+    let mut total_bytes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = line_lens[i];
+        if op > 4 {
+            return None;
+        }
+        if saw_term {
+            return None;
+        }
+        if op == 0 {
+            if saw_start_line || empty_lines >= max_leading || sz != 2 {
+                return None;
+            }
+            empty_lines += 1;
+            valid_eols += 1;
+            total_bytes += 2;
+        } else if op == 1 {
+            if saw_start_line || sz < 4 {
+                return None;
+            }
+            saw_start_line = true;
+            valid_eols += 1;
+            total_bytes += sz;
+        } else if op == 2 {
+            if !saw_start_line || sz < 3 {
+                return None;
+            }
+            valid_eols += 1;
+            total_bytes += sz;
+        } else if op == 3 {
+            return None;
+        } else {
+            if !saw_start_line || sz != 2 {
+                return None;
+            }
+            saw_term = true;
+            valid_eols += 1;
+            total_bytes += 2;
+        }
+        i += 1;
+    }
+    let _diag = (total_bytes, saw_term);
+    Some((empty_lines, bare_lf, valid_eols))
+}
+
+/// Wave 124-F7: Models method token validation and long header-name underscore/CTL rejection
+/// (`marbhttp-header-secure/src/validate.rs::validate_method_slice`,
+/// `marbhttp-header-secure/src/validate.rs::scan_long_name_bad`,
+/// `marbhttp-header-secure/src/validate.rs::header_no_underscores`).
+#[total]
+pub fn smug_f7_method_long_name_underscore_fsm_loop(
+    ops: &[u8],
+    name_lens: &[usize],
+    has_bad_byte: &[u8],
+    max_name: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length name_lens.now }
+    requires { length ops.now ≡ length has_bad_byte.now }
+    requires { length ops.now ≥ 1 }
+    requires { max_name ≥ 1 }
+    ensures { (checked : ℕ) → (us_accepted : ℕ) → (long_names : ℕ) → result ≡ Some (checked, us_accepted, long_names) → specs.smug_f7_method_name_checked_spec checked (length ops.now) ≡ true }
+    ensures { (checked : ℕ) → (us_accepted : ℕ) → (long_names : ℕ) → result ≡ Some (checked, us_accepted, long_names) → specs.smug_f7_method_name_us_zero_spec us_accepted ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut checked: usize = 0;
+    let mut us_accepted: usize = 0;
+    let mut long_names: usize = 0;
+    let mut methods_ok: usize = 0;
+    let mut short_names: usize = 0;
+    let mut total_name_bytes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let nlen = name_lens[i];
+        let bad = has_bad_byte[i];
+        if op > 2 || bad != 0 {
+            return None;
+        }
+        if nlen == 0 || nlen > max_name {
+            return None;
+        }
+        if op == 0 {
+            if nlen > 64 {
+                return None;
+            }
+            methods_ok += 1;
+            checked += 1;
+            total_name_bytes += nlen;
+        } else if op == 1 {
+            if nlen > 64 {
+                return None;
+            }
+            short_names += 1;
+            checked += 1;
+            total_name_bytes += nlen;
+        } else {
+            if nlen <= 64 {
+                return None;
+            }
+            long_names += 1;
+            checked += 1;
+            total_name_bytes += nlen;
+        }
+        i += 1;
+    }
+    let _diag = (methods_ok, short_names, total_name_bytes);
+    Some((checked, us_accepted, long_names))
+}
+
+/// Wave 124-F7: Models `finish_framing` CL/TE conflict matrix and 1xx/204/304 zero-body rules
+/// (`marbhttp-header-secure/src/validate.rs::finish_framing`,
+/// `marbhttp-header-secure/src/validate.rs::parse_cl_fast`,
+/// `marbhttp-header-secure/src/validate.rs::finish`).
+#[total]
+pub fn smug_f7_finish_framing_cl_te_matrix_fsm_loop(
+    ops: &[u8],
+    vals: &[usize],
+    status: usize,
+    max_cl: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length vals.now }
+    requires { max_cl ≥ 1 }
+    ensures { (cl_val : ℕ) → (conflicts : ℕ) → (chunked_flag : ℕ) → result ≡ Some (cl_val, conflicts, chunked_flag) → specs.smug_f7_finish_framing_cl_spec cl_val max_cl ≡ true }
+    ensures { (cl_val : ℕ) → (conflicts : ℕ) → (chunked_flag : ℕ) → result ≡ Some (cl_val, conflicts, chunked_flag) → specs.smug_f7_finish_framing_conflict_zero_spec conflicts ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut cl_val: usize = 0;
+    let mut conflicts: usize = 0;
+    let mut chunked_flag: usize = 0;
+    let mut has_cl: bool = false;
+    let mut has_te: bool = false;
+    let mut dup_cl_matched: usize = 0;
+    let no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304;
+    while i < n {
+        let op = ops[i];
+        let v = vals[i];
+        if op > 3 {
+            return None;
+        }
+        if op == 0 {
+            if v > max_cl || has_te {
+                return None;
+            }
+            if no_body_status && v > 0 {
+                return None;
+            }
+            if has_cl {
+                if cl_val != v {
+                    return None;
+                }
+                dup_cl_matched += 1;
+            } else {
+                cl_val = v;
+                has_cl = true;
+            }
+        } else if op == 1 {
+            if has_cl || no_body_status || has_te {
+                return None;
+            }
+            has_te = true;
+            chunked_flag = 1;
+        } else if op == 2 {
+            if has_cl || has_te {
+                return None;
+            }
+        } else {
+            if has_cl && has_te {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    let _diag = (dup_cl_matched, no_body_status);
+    Some((cl_val, conflicts, chunked_flag))
+}
+
+/// Wave 124-F7: Models `finish_trailing_crlf` and `check_eols_slow` boundary validation
+/// (`marbhttp-header-secure/src/validate.rs::finish_trailing_crlf`,
+/// `marbhttp-header-secure/src/validate.rs::check_eols_slow`,
+/// `marbhttp-header-secure/src/validate.rs::check_resp_status_sp`).
+#[total]
+pub fn smug_f7_trailing_crlf_eol_boundary_fsm_loop(
+    ops: &[u8],
+    advances: &[usize],
+    total_bytes: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length advances.now }
+    requires { total_bytes ≥ 2 }
+    ensures { (pos : ℕ) → (bad_eols : ℕ) → (checked_lines : ℕ) → result ≡ Some (pos, bad_eols, checked_lines) → specs.smug_f7_trailing_crlf_pos_spec pos total_bytes ≡ true }
+    ensures { (pos : ℕ) → (bad_eols : ℕ) → (checked_lines : ℕ) → result ≡ Some (pos, bad_eols, checked_lines) → specs.smug_f7_trailing_crlf_bad_zero_spec bad_eols ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut pos: usize = 0;
+    let mut bad_eols: usize = 0;
+    let mut checked_lines: usize = 0;
+    let mut trailing_checked: bool = false;
+    let mut status_sp_ok: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let adv = advances[i];
+        if op > 3 {
+            return None;
+        }
+        if trailing_checked {
+            return None;
+        }
+        if op == 0 {
+            if adv < 2 || pos + adv > total_bytes {
+                return None;
+            }
+            pos += adv;
+            checked_lines += 1;
+        } else if op == 1 {
+            if adv != 1 || pos + 1 > total_bytes {
+                return None;
+            }
+            pos += 1;
+            status_sp_ok += 1;
+        } else if op == 2 {
+            if adv != 2 || pos + 2 > total_bytes {
+                return None;
+            }
+            pos += 2;
+            trailing_checked = true;
+            checked_lines += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (status_sp_ok, trailing_checked);
+    Some((pos, bad_eols, checked_lines))
+}
+
+/// Wave 124-F7: Models `check_hdr_bounds` per-header name/value length and buffer-offset overflow guards
+/// (`marbhttp-header-secure/src/validate.rs::check_hdr_bounds`,
+/// `marbhttp-header-secure/src/validate.rs::validate_entry`,
+/// `marbhttp-header-secure/src/validate.rs::try_validate_fast`).
+#[total]
+pub fn smug_f7_check_hdr_bounds_overflow_fsm_loop(
+    name_lens: &[usize],
+    val_lens: &[usize],
+    total_bytes: usize,
+    max_hdrs: usize,
+    max_name: usize,
+    max_val: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length name_lens.now ≡ length val_lens.now }
+    requires { total_bytes ≥ 4 }
+    requires { max_hdrs ≥ 1 }
+    requires { max_name ≥ 1 }
+    requires { max_val ≥ 1 }
+    ensures { (cnt : ℕ) → (off : ℕ) → (peak_val : ℕ) → result ≡ Some (cnt, off, peak_val) → specs.smug_f7_hdr_bounds_cnt_spec cnt max_hdrs ≡ true }
+    ensures { (cnt : ℕ) → (off : ℕ) → (peak_val : ℕ) → result ≡ Some (cnt, off, peak_val) → specs.smug_f7_hdr_bounds_off_spec off total_bytes ≡ true }
+{
+    let n = name_lens.len();
+    let mut i: usize = 0;
+    let mut cnt: usize = 0;
+    let mut off: usize = 0;
+    let mut peak_val: usize = 0;
+    let mut total_name_bytes: usize = 0;
+    let mut total_val_bytes: usize = 0;
+    while i < n {
+        let nl = name_lens[i];
+        let vl = val_lens[i];
+        if cnt >= max_hdrs {
+            return None;
+        }
+        if nl == 0 || nl > max_name || vl > max_val {
+            return None;
+        }
+        let need = nl + vl + 4;
+        if need > total_bytes || off + need > total_bytes {
+            return None;
+        }
+        off += need;
+        cnt += 1;
+        total_name_bytes += nl;
+        total_val_bytes += vl;
+        if vl > peak_val {
+            peak_val = vl;
+        }
+        i += 1;
+    }
+    let _diag = (total_name_bytes, total_val_bytes);
+    Some((cnt, off, peak_val))
+}
+
+/// Wave 124-F7: Models `scan_trusted_headers` and `scan_fast_headers_inner` fast/slow validation parity
+/// (`marbhttp-header-secure/src/validate.rs::scan_trusted_headers`,
+/// `marbhttp-header-secure/src/validate.rs::scan_fast_headers_inner`,
+/// `marbhttp-header-secure/src/validate.rs::scan_fast_sec_other`).
+#[total]
+pub fn smug_f7_scan_trusted_headers_parity_fsm_loop(
+    ops: &[u8],
+    lens: &[usize],
+    max_hdrs: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length lens.now }
+    requires { max_hdrs ≥ 1 }
+    ensures { (hdrs : ℕ) → (errs : ℕ) → (sec_other : ℕ) → result ≡ Some (hdrs, errs, sec_other) → specs.smug_f7_trusted_scan_hdrs_spec hdrs max_hdrs ≡ true }
+    ensures { (hdrs : ℕ) → (errs : ℕ) → (sec_other : ℕ) → result ≡ Some (hdrs, errs, sec_other) → specs.smug_f7_trusted_scan_err_zero_spec errs ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut hdrs: usize = 0;
+    let mut errs: usize = 0;
+    let mut sec_other: usize = 0;
+    let mut plain_hdrs: usize = 0;
+    let mut host_hdrs: usize = 0;
+    let mut total_bytes: usize = 0;
+    while i < n {
+        let op = ops[i];
+        let sz = lens[i];
+        if op > 3 || sz == 0 || hdrs >= max_hdrs {
+            return None;
+        }
+        if op == 0 {
+            plain_hdrs += 1;
+            hdrs += 1;
+            total_bytes += sz;
+        } else if op == 1 {
+            if host_hdrs > 0 {
+                return None;
+            }
+            host_hdrs = 1;
+            hdrs += 1;
+            total_bytes += sz;
+        } else if op == 2 {
+            sec_other += 1;
+            hdrs += 1;
+            total_bytes += sz;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let _diag = (plain_hdrs, host_hdrs, total_bytes);
+    Some((hdrs, errs, sec_other))
+}
