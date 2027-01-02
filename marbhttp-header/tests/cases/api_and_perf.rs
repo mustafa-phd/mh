@@ -853,7 +853,19 @@ mod perf_cliffs {
         cfg_any.allow_any_method = true;
         let cfg_strict = SecureConfig::default();
         let mut req = RequestN::<16>::default();
-        for raw in "A / HTTP/1.1\r\nHost: example.com\r\n\r\n|A /a HTTP/1.1\r\nHost: example.com\r\n\r\n|AB / HTTP/1.1\r\nHost: example.com\r\n\r\n|AB /x?k=1 HTTP/1.1\r\nHost: example.com\r\n\r\n|GET / HTTP/1.1\r\nHost: example.com\r\n\r\n|POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n|PURGE /cache HTTP/1.1\r\nHost: example.com\r\n\r\n| / HTTP/1.1\r\nHost: example.com\r\n\r\n|   / HTTP/1.1\r\nHost: example.com\r\n\r\n".split('|') {
+        for raw in concat!(
+            "A / HTTP/1.1\r\nHost: example.com\r\n\r\n|",
+            "A /a HTTP/1.1\r\nHost: example.com\r\n\r\n|",
+            "AB / HTTP/1.1\r\nHost: example.com\r\n\r\n|",
+            "AB /x?k=1 HTTP/1.1\r\nHost: example.com\r\n\r\n|",
+            "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n|",
+            "POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n|",
+            "PURGE /cache HTTP/1.1\r\nHost: example.com\r\n\r\n|",
+            " / HTTP/1.1\r\nHost: example.com\r\n\r\n|",
+            "   / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        )
+        .split('|')
+        {
             let raw = raw.as_bytes();
             let (r_sec, r_hdr) = (verify_http1_request_head(raw, &cfg_any), parse_request_secure(raw, &mut req, &cfg_any));
             assert_eq!(r_sec.is_ok(), r_hdr.is_ok(), "parity mismatch (allow_any_method=true) on {:?}", core::str::from_utf8(raw));
@@ -1148,7 +1160,13 @@ mod perf_cliffs {
             assert_eq!(PathNormError::from(src), dst);
         }
         // Delegation parity with marbhttp-header-secure
-        for name in "connection|Keep-Alive|Proxy-Authenticate|Proxy-Authorization|Proxy-Connection|TE|Trailer|Transfer-Encoding|Upgrade|Forwarded|X-Forwarded-For|X-Forwarded-Host|X-Forwarded-Proto|X-Real-IP|True-Client-IP|CF-Connecting-IP|Content-Type|Host|X-Custom".split('|') {
+        for name in concat!(
+            "connection|Keep-Alive|Proxy-Authenticate|Proxy-Authorization|Proxy-Connection|TE|Trailer|",
+            "Transfer-Encoding|Upgrade|Forwarded|X-Forwarded-For|X-Forwarded-Host|X-Forwarded-Proto|",
+            "X-Real-IP|True-Client-IP|CF-Connecting-IP|Content-Type|Host|X-Custom"
+        )
+        .split('|')
+        {
             let name = name.as_bytes();
             assert_eq!(marbhttp_header::is_hop_by_hop_header(name), marbhttp_header_secure::is_hop_by_hop_header(name), "hop-by-hop mismatch for {name:?}");
             assert_eq!(marbhttp_header::is_protected_forwarding_header(name), marbhttp_header_secure::is_protected_forwarding_header(name), "protected-forwarding mismatch for {name:?}");

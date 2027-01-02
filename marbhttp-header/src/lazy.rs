@@ -30,8 +30,7 @@ pub struct LazyHead {
 #[doc = "Parses the HTTP/1.x request line and locates the terminating blank line without eagerly parsing headers."]
 #[inline(always)]
 pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
-    let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    crate::simd::parse_lazy_head(head).map_err(|e| if e == Error::Incomplete && buf.len() > crate::simd::MAX_TOTAL { Error::Invalid } else { e })
+    crate::simd::parse_lazy_head(crate::span::capped_head(buf)).map_err(|e| crate::span::cap_inc(e, buf.len() > crate::simd::MAX_TOTAL))
 }
 #[doc = "Parses a contiguous buffer of pipelined HTTP/1.x request heads lazily into `out`, returning `(parsed_count, bytes_consumed)`."]
 #[doc = "Stops cleanly on an incomplete trailing head and hoists runtime SIMD dispatch once across the entire batch."]

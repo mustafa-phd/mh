@@ -114,20 +114,13 @@ pub(crate) fn eq_ci(a: &[u8], b: &[u8]) -> bool {
 }
 #[inline(always)]
 pub(crate) fn fold_byte(b: u8) -> (u8, u8) {
-    if b.is_ascii_alphabetic() {
-        (0x20, b | 0x20)
-    } else {
-        (0, b)
-    }
+    let m = u8::from(b.is_ascii_alphabetic()) << 5;
+    (m, b | m)
 }
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) const fn is_ows_trim<const RELAXED: bool>(b: u8) -> bool {
-    if RELAXED {
-        matches!(b, b' ' | b'\t')
-    } else {
-        b <= b' '
-    }
+    (RELAXED && matches!(b, b' ' | b'\t')) || (!RELAXED && b <= b' ')
 }
 #[inline(always)]
 pub(crate) fn trim_ows(b: &[u8], s: usize, e: usize) -> (usize, usize) {
@@ -166,15 +159,12 @@ pub(crate) fn swar_name_scan(buf: &[u8], pos: usize) -> SwarNameScan {
 #[inline(always)]
 pub(crate) fn swar_name_scan_track_us(buf: &[u8], mut pos: usize) -> (SwarNameScan, bool) {
     let mut saw_us = false;
-    while pos < buf.len() {
-        let b = buf[pos];
+    while let Some(&b) = buf.get(pos) {
         if crate::is_tchar_byte(b) {
             saw_us |= b == b'_';
             pos += 1;
-        } else if b == b':' {
-            return (SwarNameScan::Colon(pos), saw_us);
         } else {
-            return (SwarNameScan::Invalid, saw_us);
+            return (if b == b':' { SwarNameScan::Colon(pos) } else { SwarNameScan::Invalid }, saw_us);
         }
     }
     (SwarNameScan::Eof, saw_us)
@@ -216,11 +206,8 @@ pub(crate) fn parse_headers_with<const RESUME: bool, const TRACK_US: bool>(
                 Err(e) => return Err(e),
             },
             b'\n' => {
-                all_crlf = false;
-                if RESUME && fused {
-                    flags |= crate::span::CUR_NON_CRLF;
-                }
-                pos += 1;
+                (all_crlf, pos) = (false, pos + 1);
+                flags |= u8::from(RESUME && fused) * crate::span::CUR_NON_CRLF;
                 break;
             }
             b if b <= 32 => return Err(Error::Invalid),
@@ -272,9 +259,7 @@ pub(crate) fn parse_headers_with<const RESUME: bool, const TRACK_US: bool>(
         };
         all_crlf &= cr;
         if RESUME && fused {
-            if !cr {
-                flags |= crate::span::CUR_NON_CRLF;
-            }
+            flags |= u8::from(!cr) * crate::span::CUR_NON_CRLF;
             let nlen = cp - ns;
             if nlen >= 64 {
                 flags |= crate::span::CUR_LONG_NAME;
@@ -466,21 +451,8 @@ pub(crate) fn parse_header_block_swar(sl: &[u8], hs: usize, start_slot: usize, o
 
 // --- Scalar header name/value lookup helpers ---
 
-#[inline(always)]
-fn word32_has_delim(w: u32) -> bool {
-    let (c, r, n) = (w ^ 0x3a3a_3a3a, w ^ 0x0d0d_0d0d, w ^ 0x0a0a_0a0a);
-    (((c.wrapping_sub(0x0101_0101) & !c) | (r.wrapping_sub(0x0101_0101) & !r) | (n.wrapping_sub(0x0101_0101) & !n)) & 0x8080_8080) != 0
-}
 #[inline]
 pub(crate) fn has_header_name_delim(name: &[u8]) -> bool {
-    let len = name.len();
-    if len >= 8 {
-        let has = |w| (word_has_mask(w, b':') | word_has_mask(w, b'\r') | word_has_mask(w, b'\n')) != 0;
-        return (0..len - 7).step_by(8).any(|p| has(read_le_u64(name, p))) || has(read_le_u64(name, len - 8));
-    }
-    if len >= 4 {
-        return word32_has_delim(read_le_u32(name, 0)) || (len > 4 && word32_has_delim(read_le_u32(name, len - 4)));
-    }
     name.iter().any(|&b| matches!(b, b':' | b'\r' | b'\n'))
 }
 #[inline(always)]
@@ -571,13 +543,6 @@ pub(crate) fn port_valid_fast(p: &[u8]) -> bool {
 #[inline(never)]
 pub(crate) fn host_valid_cold(buf: &[u8], hs: Span) -> bool {
     marbhttp_header_secure::host_valid(hs.as_slice(buf))
-}
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-/// Validates a dotted-quad IPv4 literal (`0.0.0.0`..`255.255.255.255`) with no leading zeros.
-#[cold]
-#[inline(never)]
-pub(crate) fn fast_ipv4_inline(s: &[u8]) -> bool {
-    marbhttp_header_secure::uri::_fast_canonical_ipv4(s)
 }
 #[inline(always)]
 pub(crate) fn is_ascii_hex_pair(b1: u8, b2: u8) -> bool {

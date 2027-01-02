@@ -120,7 +120,11 @@ fn content_type_media_type_and_params_iter() {
         (MediaError::InvalidMediaType, "|text|text/|/html|text / html|text/html extra"),
         (
             MediaError::InvalidParameter,
-            "text/html; charset=|text/html; charset = utf-8|text/html; charset=\"unterminated|text/html; charset=\"bad\x00nul\"|text/html; charset=\"bad\x7fdel\"|text/html; charset=\"bad\\\x00\"|text/html; charset=\"trailing\\|text/html; a=1 b=2|text/html; =val",
+            concat!(
+                "text/html; charset=|text/html; charset = utf-8|text/html; charset=\"unterminated|",
+                "text/html; charset=\"bad\x00nul\"|text/html; charset=\"bad\x7fdel\"|",
+                "text/html; charset=\"bad\\\x00\"|text/html; charset=\"trailing\\|text/html; a=1 b=2|text/html; =val"
+            ),
         ),
     ] {
         for bad in cases.split('|') {

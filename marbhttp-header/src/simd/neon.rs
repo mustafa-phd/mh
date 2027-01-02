@@ -205,15 +205,8 @@ def_neon_fn!(plain pub(crate) unsafe fn neon_parse_headers_into<const FUSED: boo
     loop {
         ensure!(pos < tot, Error::Incomplete);
         match buf[pos] {
-            b'\r' => {
-                pos = consume_eol(buf, pos, true)?;
-                break;
-            }
-            b'\n' => {
-                all_crlf = false;
-                pos += 1;
-                break;
-            }
+            b'\r' => { pos = consume_eol(buf, pos, true)?; break; }
+            b'\n' => { (all_crlf, pos) = (false, pos + 1); break; }
             b if b <= 32 => return Err(Error::Invalid),
             _ => {}
         }
@@ -366,15 +359,12 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_compat_native_neon<'b>(bu
     // SAFETY: NEON is enabled; `hstart..hstart.add(headers.len())` is valid for writes.
     unsafe {
         let hend = hstart.add(headers.len());
-        match parse_headers_neon_ctl_core::<crate::Header<'b>, false, false>(buf, pos, hstart, hend) {
-            Ok((e, c, _)) => Ok((e, c)),
-            Err((ls, w, _)) => parse_headers_compat_swar_tail(buf, ls, w, hstart, hend).map_err(|(e, written)| {
-                if written > 0 {
-                    restore_compat_count(headers, written);
-                }
+        parse_headers_neon_ctl_core::<crate::Header<'b>, false, false>(buf, pos, hstart, hend).map(|(e, c, _)| (e, c)).or_else(|(ls, w, _)| {
+            parse_headers_compat_swar_tail(buf, ls, w, hstart, hend).map_err(|(e, written)| {
+                if written > 0 { restore_compat_count(headers, written); }
                 e
-            }),
-        }
+            })
+        })
     }
 });
 def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_plain(b: &[u8], pos: usize, hstart: *mut Header, hend: *mut Header) -> Result<(usize, usize), (usize, usize)> {
