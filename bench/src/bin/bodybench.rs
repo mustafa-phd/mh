@@ -1,8 +1,6 @@
-macro_rules! impl_ip { ($($t:ty),*) => {$(impl IpDec for $t { #[inline] fn step_ip(&mut self, b: &mut [u8]) -> InPlaceStep { self.step(b).unwrap() } })*}; }
-
 use bench::{
-    bench_gated_ns_per_iter, build_chunked_payload as chunked, build_chunked_payload_with_trailers as chunked_trl, eager_chunked_len as eager_n, eager_secure_chunked_len as sec_eager_n, encode_codec_vec, finish_or_exit,
-    init_baseline_cli, run_codec_all, run_step_full, run_step_full_mut, BaselineGate, BenchReport, BenchRole, StepDecoder, TimingSpec,
+    bench_gated_ns_per_iter, build_chunked_payload as chunked, build_chunked_payload_with_trailers as chunked_trl, eager_chunked_len as eager_n, eager_secure_chunked_len as sec_eager_n, encode_codec_vec,
+    fill_repeated_pattern, finish_or_exit, init_baseline_cli, run_codec_all, run_step_full, run_step_full_mut, BaselineGate, BenchReport, BenchRole, StepDecoder, TimingSpec,
 };
 use marbhttp_body::{
     codec::{BrotliDecoder, BrotliEncoder, ContentEncodingDecoder, ContentEncodingEncoder, DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder},
@@ -26,9 +24,22 @@ const TRL_L: &[u8] = concat!(
     "X-Final-Digest: crc32c=1a2b3c4d\r\n"
 )
 .as_bytes();
-impl_ip!(InPlaceChunkedDecoder, SecureInPlaceChunkedDecoder);
 trait IpDec {
     fn step_ip(&mut self, b: &mut [u8]) -> InPlaceStep;
+}
+
+impl IpDec for InPlaceChunkedDecoder {
+    #[inline]
+    fn step_ip(&mut self, b: &mut [u8]) -> InPlaceStep {
+        self.step(b).unwrap()
+    }
+}
+
+impl IpDec for SecureInPlaceChunkedDecoder {
+    #[inline]
+    fn step_ip(&mut self, b: &mut [u8]) -> InPlaceStep {
+        self.step(b).unwrap()
+    }
 }
 struct CodecPayloads {
     plain: Vec<u8>,
@@ -61,16 +72,8 @@ impl CodecPayloads {
             "</script></main></body></html>\n"
         )
         .as_bytes();
-        let mut plain = Vec::with_capacity(4096);
-        while plain.len() < 4096 {
-            let take = (4096 - plain.len()).min(SAMPLE.len());
-            plain.extend_from_slice(&SAMPLE[..take]);
-        }
-        let mut web_html = Vec::with_capacity(8192);
-        while web_html.len() < 8192 {
-            let take = (8192 - web_html.len()).min(WEB_SAMPLE.len());
-            web_html.extend_from_slice(&WEB_SAMPLE[..take]);
-        }
+        let plain = fill_repeated_pattern(SAMPLE, 4096);
+        let web_html = fill_repeated_pattern(WEB_SAMPLE, 8192);
         let rle_plain = vec![b'Z'; 4096];
         let zstd_raw = bench::zstd_fixtures::raw_frame(&plain, true, true, 0);
         let zstd_rle = bench::zstd_fixtures::rle_frame(b'Z', rle_plain.len(), true);
