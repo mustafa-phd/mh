@@ -2,8 +2,9 @@ use crate::common::{assert_enc_err, enc_stack};
 use marbhttp_header_secure::{
     websocket::{
         apply_mask, apply_mask_offset, encode_close_payload, is_valid_close_code, parse_close_payload, strip_deflate_trailer, ClientMaxWindowBits, FrameHeader, FrameHeaderStatus, Opcode, PerMessageDeflateConfig,
-        PerMessageDeflateError, PerMessageDeflateOffer, PerMessageDeflatePolicy, SecWebSocketExtensions, Utf8Validator, WsDeflateCompressor, WsDeflateDecompressor, WsFrameConfig, WsFrameDecoder, WsFrameError,
-        WsMessageCompressor, WsMessageDecompressor, WsRole, DEFLATE_TRAILER, MAX_CONTROL_PAYLOAD, MAX_WINDOW_BITS, MIN_WINDOW_BITS, PERMESSAGE_DEFLATE,
+        PerMessageDeflateError, PerMessageDeflateOffer, PerMessageDeflatePolicy, SecWebSocketExtensions, Utf8Validator, WsBackpressureConfig, WsBackpressureState, WsDeflateCompressor, WsDeflateDecompressor,
+        WsFrameConfig, WsFrameDecoder, WsFrameError, WsKeepalive, WsKeepaliveAction, WsKeepaliveConfig, WsKeepaliveDeadline, WsKeepaliveTimerKind, WsMessageCompressor, WsMessageDecompressor, WsOutboundBackpressure,
+        WsRole, DEFLATE_TRAILER, MAX_CONTROL_PAYLOAD, MAX_WINDOW_BITS, MIN_WINDOW_BITS, PERMESSAGE_DEFLATE,
     },
     ByteSink, SliceSink,
 };
@@ -754,4 +755,93 @@ fn rfc6455_close_handshake_state_machine_and_decoder_enforcement() {
     let en = dec.encode_echo_close(None, &mut SliceSink::new(&mut echo_buf)).unwrap();
     assert_eq!(en, 4);
     assert_eq!(dec.close_state(), WsCloseState::Closed);
+}
+
+#[test]
+fn ws_outbound_backpressure_and_keepalive_hooks() {
+    // 1. Outbound backpressure hysteresis (high/low water marks) and OutboundQueueFull.
+    let bp_cfg = WsBackpressureConfig::new().with_high_water_mark(100).with_low_water_mark(40).with_max_queued_bytes(100);
+    let mut bp = WsOutboundBackpressure::new(bp_cfg);
+    assert_eq!(bp.state(), WsBackpressureState::Ready);
+    assert_eq!(bp.try_enqueue(60), Ok(WsBackpressureState::Ready));
+    assert_eq!(bp.try_enqueue(40), Ok(WsBackpressureState::Backpressured));
+    assert!(bp.is_backpressured());
+    assert_eq!(bp.try_enqueue(1), Err(WsFrameError::OutboundQueueFull));
+    // Flushing 50 leaves 50 > 40 -> still Backpressured (hysteresis).
+    assert_eq!(bp.on_flushed(50), WsBackpressureState::Backpressured);
+    // Flushing 10 leaves 40 <= 40 -> transitions back to Ready.
+    assert_eq!(bp.on_flushed(10), WsBackpressureState::Ready);
+    assert!(!bp.is_backpressured());
+    bp.reset();
+    assert_eq!(bp.queued_bytes(), 0);
+
+    // 2. Idle keepalive ping/pong lifecycle and wire encoding.
+    let ka_cfg = WsKeepaliveConfig::new().with_idle_ping_interval_ms(1_000).with_pong_timeout_ms(500);
+    let mut ka = WsKeepalive::new(ka_cfg, 100);
+    assert_eq!(ka.next_deadline(), Some(WsKeepaliveDeadline { kind: WsKeepaliveTimerKind::IdlePing, deadline_ms: 1_100 }));
+    assert_eq!(ka.poll(1_099), WsKeepaliveAction::None);
+    let WsKeepaliveAction::SendPing { payload } = ka.poll(1_100) else { panic!("expected SendPing") };
+    assert_eq!(ka.next_deadline(), Some(WsKeepaliveDeadline { kind: WsKeepaliveTimerKind::PongTimeout, deadline_ms: 1_600 }));
+
+    // Encode ping frame for server (unmasked) and client (masked).
+    let mut wire = [0u8; 32];
+    let sn = ka.encode_keepalive_ping(WsRole::Server, None, payload, &mut SliceSink::new(&mut wire)).unwrap();
+    assert_eq!(sn, 10);
+    let FrameHeaderStatus::Complete(shdr, shlen) = FrameHeader::decode(&wire[..sn], false).unwrap() else { panic!("expected ping") };
+    assert_eq!((shdr.opcode, shdr.fin, shdr.mask, &wire[shlen..sn]), (Opcode::Ping, true, None, payload.as_slice()));
+    assert_eq!(ka.encode_keepalive_ping(WsRole::Client, None, payload, &mut SliceSink::new(&mut wire)), Err(WsFrameError::UnmaskedClientFrame));
+
+    // Mismatched pong does not clear pending ping; matching pong does.
+    assert!(!ka.on_recv_pong(&[0u8; 8], 1_200));
+    assert!(ka.has_pending_ping());
+    assert!(ka.on_recv_pong(&payload, 1_250));
+    assert!(!ka.has_pending_ping());
+    assert_eq!(ka.next_deadline(), Some(WsKeepaliveDeadline { kind: WsKeepaliveTimerKind::IdlePing, deadline_ms: 2_250 }));
+
+    // Unanswered ping expires with TimedOut.
+    let WsKeepaliveAction::SendPing { .. } = ka.poll(2_250) else { panic!("expected second SendPing") };
+    assert_eq!(ka.poll(2_750), WsKeepaliveAction::TimedOut);
+    assert!(ka.is_timed_out());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn ws_context_takeover_preserved_across_incompressible_message() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    struct CountingCompressor {
+        resets: Arc<AtomicUsize>,
+    }
+    impl WsDeflateCompressor for CountingCompressor {
+        fn compress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
+            out.try_extend_from_slice(input)?;
+            out.try_extend_from_slice(b"EXTRA_OVERHEAD")?;
+            Ok(())
+        }
+        fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), WsFrameError> {
+            out.try_extend_from_slice(&DEFLATE_TRAILER)?;
+            Ok(())
+        }
+        fn reset(&mut self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // With context takeover enabled (no_context_takeover = false): must NOT reset or bypass.
+    let ct_resets = Arc::new(AtomicUsize::new(0));
+    let mut ct = WsMessageCompressor::new(CountingCompressor { resets: Arc::clone(&ct_resets) }, false).with_min_compress_size(0).with_bypass_incompressible(true);
+    let mut out = Vec::new();
+    let res_ct = ct.compress_message_or_bypass(Opcode::Text, b"hello", &mut out).unwrap();
+    assert!(res_ct.compressed, "context takeover must keep RSV1=1 to preserve LZ77 window sync");
+    assert_eq!(out, b"helloEXTRA_OVERHEAD");
+    assert_eq!(ct_resets.load(Ordering::SeqCst), 0);
+
+    // With no_context_takeover = true: bypass is safe and resets after message.
+    let nct_resets = Arc::new(AtomicUsize::new(0));
+    let mut nct = WsMessageCompressor::new(CountingCompressor { resets: Arc::clone(&nct_resets) }, true).with_min_compress_size(0).with_bypass_incompressible(true);
+    out.clear();
+    let res_nct = nct.compress_message_or_bypass(Opcode::Text, b"hello", &mut out).unwrap();
+    assert!(!res_nct.compressed, "no_context_takeover may safely bypass incompressible message");
+    assert_eq!(out, b"hello");
+    assert_eq!(nct_resets.load(Ordering::SeqCst), 1);
 }

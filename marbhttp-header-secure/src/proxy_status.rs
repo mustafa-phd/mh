@@ -417,6 +417,39 @@ pub const fn swar_bad_qstr(w: u64) -> u64 {
     non_ascii_or_del | below_sp | has_q | has_bs
 }
 #[cfg(feature = "alloc")]
+#[doc(hidden)]
+#[inline]
+pub fn ps_scan_qstr_end(b: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let (chunks, rem) = b.as_chunks::<8>();
+    for chunk in chunks {
+        let bad = swar_bad_qstr(u64::from_ne_bytes(*chunk));
+        if bad != 0 {
+            let off = (bad.trailing_zeros() >> 3) as usize;
+            return (chunk[off] == b'"').then_some(i + off);
+        }
+        i += 8;
+    }
+    for &c in rem {
+        crate::ret_if!(!(0x20..=0x7e).contains(&c) || c == b'"' || c == b'\\', (c == b'"').then_some(i));
+        i += 1;
+    }
+    None
+}
+#[cfg(feature = "alloc")]
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn ps_scan_qstr_cold(b: &[u8]) -> Option<usize> {
+    ps_scan_qstr_end(b)
+}
+#[cfg(feature = "alloc")]
+#[doc(hidden)]
+#[inline]
+pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'_>>> {
+    parse_proxy_status(header_value).ok()
+}
+#[cfg(feature = "alloc")]
 /// Streaming single-pass RFC 9209 `Proxy-Status` parser that invokes `on_entry` for each hop without allocating a `Vec`.
 #[inline]
 pub fn parse_proxy_status_with<'a>(header_value: &'a [u8], mut on_entry: impl FnMut(ProxyStatusEntry<'a>)) -> Result<usize, ProxyStatusError> {

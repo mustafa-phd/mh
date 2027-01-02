@@ -191,6 +191,7 @@ pub struct HeaderMap {
     wire_bytes: usize,
     known: Option<Box<[(u32, u32); KnownHeader::COUNT]>>,
     known_mask: [u64; 2],
+    known_ids: [u8; KNOWN_LAZY_THRESHOLD],
     custom: KeyValTable<(u32, u32)>,
     may_have_underscore: bool,
     may_have_custom_uppercase: bool,
@@ -328,6 +329,7 @@ impl HeaderMap {
             wire_bytes: 0,
             known: None,
             known_mask: [0; 2],
+            known_ids: [KNOWN_NONE; KNOWN_LAZY_THRESHOLD],
             custom,
             may_have_underscore: false,
             may_have_custom_uppercase: false,
@@ -378,17 +380,18 @@ impl HeaderMap {
         self.known_mask[idx >> 6] &= !(1u64 << (idx & 63))
     }
     #[inline(always)]
-    fn scan_known_head(entries: &[Slot], idx: usize) -> u32 {
-        let kid = idx as u8;
-        for (i, e) in entries.iter().enumerate() {
-            crate::ret_if!(e.known_id() == kid && e.is_head(), i as u32);
+    fn scan_known_head_inline(known_ids: &[u8; KNOWN_LAZY_THRESHOLD], idx: usize) -> u32 {
+        let m = crate::byte_mask_16(known_ids, idx as u8);
+        if m != 0 {
+            m.trailing_zeros()
+        } else {
+            SLOT_NONE
         }
-        SLOT_NONE
     }
     #[inline(always)]
     fn known_head(&self, idx: usize) -> u32 {
         crate::ret_if!(!self.known_has(idx), SLOT_NONE);
-        self.known.as_deref().map_or_else(|| Self::scan_known_head(&self.entries, idx), |k| k[idx].0)
+        self.known.as_deref().map_or_else(|| Self::scan_known_head_inline(&self.known_ids, idx), |k| k[idx].0)
     }
     #[inline(always)]
     fn register_known(&mut self, ki: usize, sec_mask: &mut u8) -> (EntryLoc, bool) {
@@ -405,7 +408,7 @@ impl HeaderMap {
         if let Some(k) = self.known.as_deref() {
             return k[idx];
         }
-        let head = Self::scan_known_head(&self.entries, idx);
+        let head = Self::scan_known_head_inline(&self.known_ids, idx);
         crate::ret_if!(head == SLOT_NONE, (SLOT_NONE, SLOT_NONE));
         let mut tail = head;
         loop {
@@ -436,6 +439,7 @@ impl HeaderMap {
     #[inline]
     fn clear_tables(&mut self) {
         self.known_mask = [0; 2];
+        self.known_ids = [KNOWN_NONE; KNOWN_LAZY_THRESHOLD];
         if let Some(k) = self.known.as_deref_mut() {
             k.fill((SLOT_NONE, SLOT_NONE));
         }
@@ -452,8 +456,7 @@ impl HeaderMap {
         Ok(map)
     }
     #[inline(always)]
-    fn validate_hdr_span<'a>(buf: &'a [u8], h: &Header) -> Result<ValidatedHdr<'a>, SecureError> {
-        let (n, v) = (h.name.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?, h.value.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?);
+    fn validate_hdr_slices<'a>(n: &'a [u8], v: &'a [u8]) -> Result<ValidatedHdr<'a>, SecureError> {
         let known = classify_known_header(n);
         let (us, up) = if known.is_none() {
             ensure!(!n.is_empty(), SecureError::MalformedHeaderName);
@@ -463,6 +466,11 @@ impl HeaderMap {
         };
         ensure!(value_control_free(v), SecureError::MalformedHeaderValue);
         Ok((n, v, known, us, up))
+    }
+    #[inline(always)]
+    fn validate_hdr_span<'a>(buf: &'a [u8], h: &Header) -> Result<ValidatedHdr<'a>, SecureError> {
+        let (n, v) = (h.name.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?, h.value.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?);
+        Self::validate_hdr_slices(n, v)
     }
     #[cold]
     #[inline(never)]
@@ -494,6 +502,9 @@ impl HeaderMap {
                 SLOT_NONE
             };
             self.entries[cur as usize].next_same = Slot::pack_next(SLOT_NONE, !existed, kid, e.is_sensitive());
+            if !existed && (cur as usize) < KNOWN_LAZY_THRESHOLD {
+                self.known_ids[cur as usize] = kid;
+            }
             self.link_into_chain(loc, cur, tail, !existed);
             cur = e.order.next;
         }
@@ -619,6 +630,7 @@ impl HeaderMap {
                 Self::push_contiguous_slot(
                     &mut map.entries,
                     &mut map.known,
+                    &mut map.known_ids,
                     &mut map.custom.vals,
                     loc,
                     (Span { off: noff, len: n.len() as u32 }, Span { off: voff, len: v.len() as u32 }),
@@ -654,8 +666,8 @@ impl HeaderMap {
     }
     #[doc = "Validates and appends parsed [`Header`] spans referencing `buf` atomically in a single pass, marking entries sensitive where `is_sensitive(index)` returns `true`."]
     pub fn extend_from_headers_with_flags(&mut self, buf: &[u8], headers: &[Header], mut is_sensitive: impl FnMut(usize) -> bool) -> Result<(), SecureError> {
-        self.extend_spans_inner::<false, false>(buf, headers, |i, h| {
-            let (n, v, known, us, up) = Self::validate_hdr_span(buf, h)?;
+        self.extend_spans_inner::<true, false>(buf, headers, |i, h| {
+            let (n, v, known, us, up) = Self::validate_hdr_slices(h.name.as_slice(buf), h.value.as_slice(buf))?;
             Ok((n, v, known, us, up, is_sensitive(i)))
         })?;
         Ok(())
@@ -1083,6 +1095,9 @@ impl HeaderMap {
     fn free_slot(&mut self, cur: u32, e: Slot) {
         self.order.unlink_links(e.order, &mut self.entries, Self::order_link);
         (self.entries[cur as usize].order, self.entries[cur as usize].next_same) = (IntrusiveLink::EMPTY, self.free_head);
+        if (cur as usize) < KNOWN_LAZY_THRESHOLD {
+            self.known_ids[cur as usize] = KNOWN_NONE;
+        }
         self.wire_bytes -= e.name.len as usize + e.value.len as usize + 4;
         self.free_head = cur;
         self.len -= 1;
@@ -1139,6 +1154,7 @@ impl HeaderMap {
             }
         } else if (self.known_mask[0] | self.known_mask[1]) != 0 {
             let mut tails = [SLOT_NONE; KnownHeader::COUNT];
+            self.known_ids = [KNOWN_NONE; KNOWN_LAZY_THRESHOLD];
             let (mut new_mask, mut new_sec, mut cur) = ([0u64; 2], 0u8, order_head);
             while cur != ORDER_NONE {
                 let e = self.entries[cur as usize];
@@ -1151,6 +1167,9 @@ impl HeaderMap {
                     let prev = tails[kid];
                     if prev == SLOT_NONE {
                         self.entries[cur as usize].set_head(true);
+                        if (cur as usize) < KNOWN_LAZY_THRESHOLD {
+                            self.known_ids[cur as usize] = kid as u8;
+                        }
                     } else {
                         self.entries[cur as usize].set_head(false);
                         self.entries[prev as usize].set_next_same(cur);
@@ -1257,6 +1276,9 @@ impl HeaderMap {
             self.entries.push(Slot { name: name_span, value: value_span, order: link, next_same });
             i
         };
+        if (idx as usize) < KNOWN_LAZY_THRESHOLD {
+            self.known_ids[idx as usize] = if is_head { known_id } else { KNOWN_NONE };
+        }
         self.len += 1;
         self.wire_bytes += name_span.len as usize + value_span.len as usize + 4;
         idx
@@ -1325,13 +1347,16 @@ impl HeaderMap {
     }
     #[inline]
     fn push_contiguous_slot(
-        entries: &mut Vec<Slot>, known: &mut Option<Box<[(u32, u32); KnownHeader::COUNT]>>, custom_chains: &mut [(u32, u32)], loc: EntryLoc, (name, value): (Span, Span),
+        entries: &mut Vec<Slot>, known: &mut Option<Box<[(u32, u32); KnownHeader::COUNT]>>, known_ids: &mut [u8; KNOWN_LAZY_THRESHOLD], custom_chains: &mut [(u32, u32)], loc: EntryLoc, (name, value): (Span, Span),
         (total_len, existed, known_id, sensitive): (usize, bool, u8, bool),
     ) {
         let idx = entries.len() as u32;
         let prev = if idx == 0 { ORDER_NONE } else { idx - 1 };
         let next = if (idx as usize) + 1 < total_len { idx + 1 } else { ORDER_NONE };
         entries.push(Slot { name, value, order: IntrusiveLink { prev, next }, next_same: Slot::pack_next(SLOT_NONE, !existed, known_id, sensitive) });
+        if (idx as usize) < KNOWN_LAZY_THRESHOLD {
+            known_ids[idx as usize] = if !existed { known_id } else { KNOWN_NONE };
+        }
         let chain = match loc {
             EntryLoc::Known(kh) => known.as_deref_mut().map(|k| &mut k[kh.index()]),
             EntryLoc::Custom(s) => Some(&mut custom_chains[s]),
@@ -1344,7 +1369,7 @@ impl HeaderMap {
                 chain.1 = idx;
             }
         } else if existed && let EntryLoc::Known(kh) = loc {
-            let mut tail = Self::scan_known_head(&entries[..idx as usize], kh.index());
+            let mut tail = Self::scan_known_head_inline(known_ids, kh.index());
             if tail != SLOT_NONE {
                 while entries[tail as usize].next_same() != SLOT_NONE {
                     tail = entries[tail as usize].next_same();
@@ -1383,7 +1408,7 @@ impl HeaderMap {
                 }
                 (EntryLoc::Custom(slot), ex)
             };
-            Self::push_contiguous_slot(&mut new_entries, &mut self.known, &mut self.custom.vals, loc, (ns, vs), (self.len, existed, kid_u8, e.is_sensitive()));
+            Self::push_contiguous_slot(&mut new_entries, &mut self.known, &mut self.known_ids, &mut self.custom.vals, loc, (ns, vs), (self.len, existed, kid_u8, e.is_sensitive()));
             cur = e.order.next;
         }
         let new_order = if new_entries.is_empty() { IntrusiveList::EMPTY } else { IntrusiveList::from_raw(0, (new_entries.len() - 1) as u32) };
@@ -1565,6 +1590,10 @@ impl HeaderMap {
             EntryLoc::Known(kh) => {
                 if let Some(known) = self.known.as_deref_mut() {
                     known[kh.index()].0 = next;
+                } else if (next as usize) < KNOWN_LAZY_THRESHOLD {
+                    self.known_ids[next as usize] = kh.index() as u8;
+                } else {
+                    self.materialize_known();
                 }
             }
             EntryLoc::Custom(s) => self.custom.vals[s].0 = next,

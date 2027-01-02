@@ -785,6 +785,7 @@ doc_err_enum! {
         CompressionFailed => "RFC 7692 `permessage-deflate` compression failed or did not end with sync-flush trailer.", "WebSocket permessage-deflate compression failed";
         DecompressionFailed => "RFC 7692 `permessage-deflate` decompression failed.", "WebSocket permessage-deflate decompression failed";
         ConnectionClosed => "WebSocket connection is closing or closed (RFC 6455 §5.5.1 / §7.1).", "WebSocket connection is closing or closed";
+        OutboundQueueFull => "Outbound WebSocket write queue exceeded configured hard byte limit.", "WebSocket outbound queue full";
         BufferTooSmall => "Destination [`ByteSink`] lacked capacity for encoded frame header.", "output buffer too small";
     }
 }
@@ -2071,20 +2072,14 @@ impl<C: WsDeflateCompressor> WsMessageCompressor<C> {
             self.compressor.reset();
         }
         match res {
-            Ok(written) if !self.bypass_incompressible || written < payload.len() => Ok(CompressedMessage { len: written, compressed: true }),
+            Ok(written) if !self.bypass_incompressible || !self.no_context_takeover || written < payload.len() => Ok(CompressedMessage { len: written, compressed: true }),
             Ok(_) => {
                 out.truncate(start);
-                if !self.no_context_takeover {
-                    self.compressor.reset();
-                }
                 let len = write_atomic(out, |s| s.try_extend_from_slice(payload))?;
                 Ok(CompressedMessage { len, compressed: false })
             }
-            Err(WsFrameError::BufferTooSmall) if self.bypass_incompressible => {
+            Err(WsFrameError::BufferTooSmall) if self.bypass_incompressible && self.no_context_takeover => {
                 out.truncate(start);
-                if !self.no_context_takeover {
-                    self.compressor.reset();
-                }
                 let len = write_atomic(out, |s| s.try_extend_from_slice(payload))?;
                 Ok(CompressedMessage { len, compressed: false })
             }
@@ -2292,5 +2287,242 @@ impl<D: WsDeflateDecompressor> WsMessageDecompressor<D> {
         self.start_message(opcode)?;
         self.push_chunk(compressed, out)?;
         self.finish_message(out)
+    }
+}
+/// Default outbound WebSocket high-water mark in bytes (`64 KiB`).
+pub const DEFAULT_OUTBOUND_HIGH_WATER_MARK: usize = 64 * 1024;
+crate::doc_enum! {
+    /// Flow-control state returned by [`WsOutboundBackpressure`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum WsBackpressureState {
+        "Outbound queue is below the active water mark and ready to accept more messages." => Ready;
+        "Outbound queue has reached or exceeded `high_water_mark`; callers should pause reads/producers until flushed below `low_water_mark`." => Backpressured;
+    }
+}
+crate::doc_struct! {
+    /// Configuration for [`WsOutboundBackpressure`].
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct WsBackpressureConfig {
+        high_water_mark: usize => "Queued byte threshold at which backpressure activates (default `64 KiB`).";
+        low_water_mark: usize => "Queued byte threshold at or below which backpressure clears for hysteresis (default `32 KiB`).";
+        max_queued_bytes: usize => "Hard cap on queued outbound bytes; enqueuing beyond this fails with [`WsFrameError::OutboundQueueFull`] (`0` = unlimited; default `256 KiB`).";
+    }
+}
+crate::impl_default!(WsBackpressureConfig => Self::new());
+impl WsBackpressureConfig {
+    crate::pub_getters! {
+        "Creates a balanced default outbound backpressure configuration (`64 KiB` high-water, `32 KiB` low-water, `256 KiB` hard cap)." =>
+            const fn new() -> Self = Self {
+                high_water_mark: DEFAULT_OUTBOUND_HIGH_WATER_MARK,
+                low_water_mark: DEFAULT_OUTBOUND_HIGH_WATER_MARK / 2,
+                max_queued_bytes: DEFAULT_OUTBOUND_HIGH_WATER_MARK * 4,
+            };
+    }
+    /// Sets the high-water mark in bytes (clamping `low_water_mark` if it exceeds the new high-water mark).
+    #[inline]
+    pub const fn with_high_water_mark(mut self, bytes: usize) -> Self {
+        self.high_water_mark = bytes;
+        if self.low_water_mark > bytes {
+            self.low_water_mark = bytes;
+        }
+        self
+    }
+    /// Sets the low-water mark in bytes (clamped to `<= high_water_mark`).
+    #[inline]
+    pub const fn with_low_water_mark(mut self, bytes: usize) -> Self {
+        self.low_water_mark = if bytes > self.high_water_mark { self.high_water_mark } else { bytes };
+        self
+    }
+    crate::const_setters! {
+        /// Sets the hard maximum queued outbound bytes (`0` disables hard rejection).
+        with_max_queued_bytes(bytes: usize) => max_queued_bytes = bytes,
+    }
+}
+/// Sans-IO, `no_std`, zero-allocation outbound WebSocket backpressure & high-water mark tracker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WsOutboundBackpressure {
+    config: WsBackpressureConfig,
+    queued_bytes: usize,
+    backpressured: bool,
+}
+impl WsOutboundBackpressure {
+    crate::pub_getters! {
+        "Creates a new outbound backpressure tracker from `config`." =>
+            const fn new(config: WsBackpressureConfig) -> Self = Self { config, queued_bytes: 0, backpressured: false };
+        #[inline(always)] const config(&self) -> &WsBackpressureConfig => &self.config, "Returns the active [`WsBackpressureConfig`].";
+        #[inline(always)] const queued_bytes(&self) -> usize => self.queued_bytes, "Returns the number of outbound bytes currently queued.";
+        #[inline(always)] const is_backpressured(&self) -> bool => self.backpressured, "Returns `true` if the outbound queue is currently backpressured.";
+        #[inline(always)] const state(&self) -> WsBackpressureState => if self.backpressured { WsBackpressureState::Backpressured } else { WsBackpressureState::Ready },
+            "Returns the current [`WsBackpressureState`].";
+        #[inline(always)] const available_bytes(&self) -> usize =>
+            if self.config.max_queued_bytes == 0 { usize::MAX } else { self.config.max_queued_bytes.saturating_sub(self.queued_bytes) },
+            "Returns remaining byte headroom before [`WsFrameError::OutboundQueueFull`] (`usize::MAX` if uncapped).";
+    }
+    /// Accounts for `bytes` enqueued for outbound transmission, returning the updated [`WsBackpressureState`] or [`WsFrameError::OutboundQueueFull`].
+    #[inline]
+    pub fn try_enqueue(&mut self, bytes: usize) -> Result<WsBackpressureState, WsFrameError> {
+        let next = self.queued_bytes.checked_add(bytes).ok_or(WsFrameError::OutboundQueueFull)?;
+        ensure!(self.config.max_queued_bytes == 0 || next <= self.config.max_queued_bytes, WsFrameError::OutboundQueueFull);
+        self.queued_bytes = next;
+        if self.config.high_water_mark > 0 && self.queued_bytes >= self.config.high_water_mark {
+            self.backpressured = true;
+        }
+        Ok(self.state())
+    }
+    /// Accounts for `bytes` flushed to the transport, clearing backpressure once `queued_bytes <= low_water_mark`.
+    #[inline]
+    pub fn on_flushed(&mut self, bytes: usize) -> WsBackpressureState {
+        self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
+        if self.backpressured && self.queued_bytes <= self.config.low_water_mark {
+            self.backpressured = false;
+        }
+        self.state()
+    }
+    /// Resets queued byte accounting and clears backpressure while preserving configuration.
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        (self.queued_bytes, self.backpressured) = (0, false);
+    }
+}
+crate::doc_enum! {
+    /// Active sans-IO timer kind on [`WsKeepalive`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum WsKeepaliveTimerKind {
+        "Waiting for connection idleness before sending an RFC 6455 Ping keepalive frame." => IdlePing;
+        "Waiting for a matching RFC 6455 Pong reply to an outstanding keepalive Ping." => PongTimeout;
+    }
+}
+crate::doc_struct! {
+    /// Next sans-IO keepalive deadline armed on [`WsKeepalive`] in caller-defined monotonic milliseconds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct WsKeepaliveDeadline {
+        kind: WsKeepaliveTimerKind => "Which keepalive timer will fire next.";
+        deadline_ms: u64 => "Monotonic millisecond timestamp at which the timer expires.";
+    }
+}
+crate::doc_enum! {
+    /// Action returned by [`WsKeepalive::poll`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum WsKeepaliveAction {
+        "No keepalive action is due at the current timestamp." => None;
+        "Connection has been idle; caller should send an RFC 6455 Ping frame with `payload`." => SendPing {
+            "8-byte big-endian monotonic keepalive sequence payload to carry in the Ping frame." => payload: [u8; 8],
+        };
+        "Outstanding keepalive Ping did not receive a Pong within `pong_timeout_ms`; caller should close the connection." => TimedOut;
+    }
+}
+crate::doc_struct! {
+    /// Configuration for [`WsKeepalive`].
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct WsKeepaliveConfig {
+        idle_ping_interval_ms: u64 => "Idle duration in monotonic milliseconds before emitting a keepalive Ping (`0` = disabled).";
+        pong_timeout_ms: u64 => "Maximum wait in monotonic milliseconds for a Pong reply after sending a keepalive Ping (`0` = disabled).";
+    }
+}
+crate::impl_default!(WsKeepaliveConfig => Self::new());
+impl WsKeepaliveConfig {
+    crate::pub_getters! {
+        "Creates a disabled default keepalive configuration (`idle_ping_interval_ms = 0`, `pong_timeout_ms = 0`)." =>
+            const fn new() -> Self = Self { idle_ping_interval_ms: 0, pong_timeout_ms: 0 };
+    }
+    crate::const_setters! {
+        /// Sets the idle Ping interval in monotonic milliseconds (`0` = disabled).
+        with_idle_ping_interval_ms(ms: u64) => idle_ping_interval_ms = ms,
+        /// Sets the Pong reply timeout in monotonic milliseconds (`0` = disabled).
+        with_pong_timeout_ms(ms: u64) => pong_timeout_ms = ms,
+    }
+}
+/// Sans-IO, `no_std`, zero-allocation RFC 6455 idle Ping/Pong keepalive state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WsKeepalive {
+    config: WsKeepaliveConfig,
+    last_activity_ms: u64,
+    ping_sent_at_ms: Option<u64>,
+    ping_seq: u64,
+    timed_out: bool,
+}
+impl WsKeepalive {
+    crate::pub_getters! {
+        "Creates a new keepalive state machine initialized at monotonic timestamp `now_ms`." =>
+            const fn new(config: WsKeepaliveConfig, now_ms: u64) -> Self = Self { config, last_activity_ms: now_ms, ping_sent_at_ms: None, ping_seq: 0, timed_out: false };
+        #[inline(always)] const config(&self) -> &WsKeepaliveConfig => &self.config, "Returns the active [`WsKeepaliveConfig`].";
+        #[inline(always)] const has_pending_ping(&self) -> bool => self.ping_sent_at_ms.is_some(), "Returns `true` if a keepalive Ping is awaiting a Pong reply.";
+        #[inline(always)] const is_timed_out(&self) -> bool => self.timed_out, "Returns `true` if a keepalive Pong timeout has fired.";
+    }
+    /// Records inbound frame activity at `now_ms`, refreshing the idle keepalive timer.
+    #[inline]
+    pub fn on_recv_activity(&mut self, now_ms: u64) {
+        self.last_activity_ms = self.last_activity_ms.max(now_ms);
+    }
+    /// Records an inbound Pong frame with `payload` at `now_ms`; returns `true` if it satisfied the outstanding keepalive Ping.
+    #[inline]
+    pub fn on_recv_pong(&mut self, payload: &[u8], now_ms: u64) -> bool {
+        self.on_recv_activity(now_ms);
+        if self.ping_sent_at_ms.is_some() && payload == self.ping_seq.to_be_bytes() {
+            self.ping_sent_at_ms = None;
+            return true;
+        }
+        false
+    }
+    /// Returns the next armed [`WsKeepaliveDeadline`], or `None` if keepalive timers are disabled or already timed out.
+    #[inline]
+    pub const fn next_deadline(&self) -> Option<WsKeepaliveDeadline> {
+        if self.timed_out {
+            return None;
+        }
+        if let Some(sent_ms) = self.ping_sent_at_ms {
+            if self.config.pong_timeout_ms == 0 {
+                None
+            } else {
+                Some(WsKeepaliveDeadline { kind: WsKeepaliveTimerKind::PongTimeout, deadline_ms: sent_ms.saturating_add(self.config.pong_timeout_ms) })
+            }
+        } else if self.config.idle_ping_interval_ms == 0 {
+            None
+        } else {
+            Some(WsKeepaliveDeadline { kind: WsKeepaliveTimerKind::IdlePing, deadline_ms: self.last_activity_ms.saturating_add(self.config.idle_ping_interval_ms) })
+        }
+    }
+    /// Advances keepalive timers to `now_ms` and returns the next [`WsKeepaliveAction`] to perform.
+    #[inline]
+    pub fn poll(&mut self, now_ms: u64) -> WsKeepaliveAction {
+        crate::ret_if!(self.timed_out, WsKeepaliveAction::TimedOut);
+        if let Some(sent_ms) = self.ping_sent_at_ms {
+            if self.config.pong_timeout_ms > 0 && now_ms >= sent_ms.saturating_add(self.config.pong_timeout_ms) {
+                self.timed_out = true;
+                return WsKeepaliveAction::TimedOut;
+            }
+            return WsKeepaliveAction::None;
+        }
+        if self.config.idle_ping_interval_ms > 0 && now_ms >= self.last_activity_ms.saturating_add(self.config.idle_ping_interval_ms) {
+            self.ping_seq = self.ping_seq.wrapping_add(1);
+            self.ping_sent_at_ms = Some(now_ms);
+            return WsKeepaliveAction::SendPing { payload: self.ping_seq.to_be_bytes() };
+        }
+        WsKeepaliveAction::None
+    }
+    /// Encodes a keepalive Ping wire frame for `role` (`mask` required for [`WsRole::Client`], forbidden for [`WsRole::Server`]) with 8-byte `payload` into `out`.
+    #[inline]
+    pub fn encode_keepalive_ping<S: ByteSink + ?Sized>(&self, role: WsRole, mask: Option<[u8; 4]>, payload: [u8; 8], out: &mut S) -> Result<usize, WsFrameError> {
+        match role {
+            WsRole::Client => ensure!(mask.is_some(), WsFrameError::UnmaskedClientFrame),
+            WsRole::Server => ensure!(mask.is_none(), WsFrameError::MaskedServerFrame),
+        }
+        let hdr = FrameHeader::new(true, Opcode::Ping, payload.len() as u64).with_mask(mask);
+        let (hdr_buf, hdr_len) = hdr.encode_to_buf()?;
+        let mut wire = payload;
+        if let Some(m) = mask {
+            apply_mask(m, &mut wire);
+        }
+        Ok(write_atomic(out, |s| {
+            s.try_extend_from_slice(&hdr_buf[..hdr_len])?;
+            s.try_extend_from_slice(&wire)
+        })?)
+    }
+    /// Resets keepalive timers to `now_ms` while preserving configuration.
+    #[inline(always)]
+    pub fn reset(&mut self, now_ms: u64) {
+        (self.last_activity_ms, self.ping_sent_at_ms, self.timed_out) = (now_ms, None, false);
     }
 }

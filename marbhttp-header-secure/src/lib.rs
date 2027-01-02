@@ -1210,11 +1210,11 @@ pub(crate) fn write_i64_sink<S: ByteSink + ?Sized>(v: i64, out: &mut S) -> Resul
 }
 #[inline(always)]
 pub(crate) fn byte_mask_16(c: &[u8; 16], target: u8) -> u16 {
-    let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-    let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
-    let m0 = ((_swar::word_has_mask(w0, target) >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u16;
-    let m1 = ((_swar::word_has_mask(w1, target) >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u16;
-    m0 | (m1 << 8)
+    let mut m = 0u16;
+    for (i, &b) in c.iter().enumerate() {
+        m |= u16::from(b == target) << i;
+    }
+    m
 }
 #[inline(always)]
 pub(crate) const fn wymix(a: u64, b: u64) -> u64 {
@@ -1254,18 +1254,16 @@ pub(crate) fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] {
     map_bytes(c, |b| b.wrapping_sub(0x20).saturating_sub(0x5e))
 }
 #[inline(always)]
+pub(crate) fn bad_alnum_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
+    zip_bytes16(bad_alnum(c), *mask, |x, y| x & y)
+}
+#[inline(always)]
 pub(crate) fn us16(c: &[u8; 16]) -> [u8; 16] {
     map_bytes(c, |b| if b == b'_' { 0xff } else { 0 })
 }
 #[inline(always)]
 pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool {
-    let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-    if nl <= 8 {
-        nl != 0 && (_swar::word_has_mask(w0, b'_') & (u64::MAX >> (64 - (nl << 3)))) != 0
-    } else {
-        let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
-        (_swar::word_has_mask(w0, b'_') | (_swar::word_has_mask(w1, b'_') & (u64::MAX >> (64 - ((nl - 8) << 3))))) != 0
-    }
+    ((byte_mask_16(c, b'_') as u32) & ((1u32 << nl) - 1)) != 0
 }
 #[inline(always)]
 pub(crate) fn span_bytes(buf: &[u8], s: Span) -> Result<&[u8], SecureError> {
@@ -1635,6 +1633,18 @@ impl<T: PartialEq, const N: usize> PartialEq<&[T; N]> for Aligned64<[T; N]> {
         self.0 == **other
     }
 }
+pub(crate) static LEN_MASK: Aligned64<[[u8; 16]; 17]> = Aligned64({
+    let (mut t, mut l) = ([[0u8; 16]; 17], 0usize);
+    while l <= 16 {
+        let mut i = 0;
+        while i < l {
+            t[l][i] = 0xff;
+            i += 1;
+        }
+        l += 1;
+    }
+    t
+});
 pub(crate) static SEC_FIRST_BYTE_STATIC: Aligned64<[u8; 18]> = Aligned64([0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't']);
 #[doc(hidden)]
 #[inline]
@@ -1967,22 +1977,22 @@ fn is_all_ascii_range_gt64<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
 #[inline(always)]
 pub(crate) fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
     let l = value.len();
-    if l > 64 {
-        is_all_ascii_range_gt64::<LO, SPAN>(value)
-    } else if let (Some(f), Some(t)) = (value.first_chunk::<32>(), value.last_chunk::<32>()) {
-        chunk32_pair_in_range::<LO, SPAN>(f, t)
-    } else if l >= 16 {
-        let (a, b, mut bad) = (chunk16(value, 0), chunk16(value, l - 16), [0u8; 16]);
-        for i in 0..16 {
-            bad[i] = a[i].wrapping_sub(LO).max(b[i].wrapping_sub(LO)).saturating_sub(SPAN);
+    if l >= 16 {
+        if l <= 32 {
+            let (a, b, mut bad) = (chunk16(value, 0), chunk16(value, l - 16), [0u8; 16]);
+            for i in 0..16 {
+                bad[i] = a[i].wrapping_sub(LO).max(b[i].wrapping_sub(LO)).saturating_sub(SPAN);
+            }
+            !is_nonzero16(bad)
+        } else if let (Some(f), Some(t)) = (value.first_chunk::<32>(), value.last_chunk::<32>())
+            && l <= 64
+        {
+            chunk32_pair_in_range::<LO, SPAN>(f, t)
+        } else {
+            is_all_ascii_range_gt64::<LO, SPAN>(value)
         }
-        !is_nonzero16(bad)
     } else if l >= 8 {
         (swar_bad_ascii_range8::<LO, SPAN>(read_le_u64(value, 0)) | swar_bad_ascii_range8::<LO, SPAN>(read_le_u64(value, l - 8))) == 0
-    } else if l >= 4 {
-        let (lo4, hi4) = ((LO as u32) * 0x0101_0101, (0x7fu8.wrapping_sub(LO.wrapping_add(SPAN)) as u32) * 0x0101_0101);
-        let (w0, w1) = (read_le_u32(value, 0), read_le_u32(value, l - 4));
-        (((w0 | w0.wrapping_sub(lo4) | w0.wrapping_add(hi4)) | (w1 | w1.wrapping_sub(lo4) | w1.wrapping_add(hi4))) & 0x8080_8080) == 0
     } else {
         value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(LO).saturating_sub(SPAN)) == 0
     }

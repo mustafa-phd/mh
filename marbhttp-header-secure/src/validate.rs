@@ -1,10 +1,10 @@
 //! HTTP/1.x security validation, incremental framing state machine, and trusted/strict header scanners.
 
 use crate::{
-    _swar, bad_alnum, bad_relaxed, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_7, eq_ascii_ci_fast, has_underscore_fast, has_us_le16, host_valid,
-    is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32,
-    read_le_u64, reject_if_forbidden_underscore, span_bytes, swar_bad_alnum8, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, value_control_free, value_relaxed_free, ConnectionSignals, Header,
-    ParseError, SecureConfig, SecureError, SecureMetadata, Span, SEC_FIRST_BYTE_STATIC,
+    _swar, bad_alnum, bad_alnum_mask16, bad_relaxed, bad_val, bad_val_fast, byte_mask_16, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_7, eq_ascii_ci_fast,
+    has_underscore_fast, has_us_le16, host_valid, is_connection_name_10, is_host_name_4, is_nonzero16, is_standard_method, masked_nonzero16, maybe_security_header_first_rt, name_has_no_us_fast, or16, parse_cl_le19,
+    parse_content_length, read_le_u16, read_le_u32, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, value_control_free, value_relaxed_free,
+    zip_bytes16, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
 /// Typed result of a fused SIMD framing header scan.
 #[doc(hidden)]
@@ -916,7 +916,7 @@ enum FastScan {
 fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_name: usize, max_cl: u64, ver: u8) -> FastScan {
     let (blen, lim16, lim2) = (buf.len(), buf.len() - 16, (buf.len() - 2) as u64);
     let (mut flags, mut host_p, mut cl_value, mut prev_end) = (0u32, 0u64, 0u64, no0);
-    let (mut line_bad_acc, mut name_bad_u64) = (0u32, 0u64);
+    let (mut line_bad_acc, mut name_bad_acc) = (0u32, [0u8; 16]);
     let mut bail_idx = usize::MAX;
     for (idx, h) in hs.iter().enumerate() {
         let (no, nl) = (h.name.off as usize, h.name.len as usize);
@@ -932,7 +932,9 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             line_bad_acc |= u32::from((no < prev_end) | ((vo as u64) < (no as u64 + nl as u64)));
             prev_end = ve + 2;
             if vl > 0 {
-                if !crate::is_all_vchar_sp(&buf[vo..ve]) {
+                if vl <= 16 && vo <= lim16 {
+                    name_bad_acc = or16(name_bad_acc, zip_bytes16(bad_val_fast(chunk16(buf, vo)), LEN_MASK[vl], |x, y| x & y));
+                } else if !crate::is_all_vchar_sp(&buf[vo..ve]) {
                     bail_idx = idx;
                     break;
                 }
@@ -945,13 +947,10 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                 break;
             }
             let c = chunk16(buf, no);
-            let w0 = read_le_u64(buf, no);
-            if nl <= 8 {
-                let mask = u64::MAX >> (64 - (nl << 3));
-                name_bad_u64 |= (if TRUSTED { _swar::word_has_mask(w0, b'_') } else { swar_bad_alnum8(w0) }) & mask;
+            if TRUSTED {
+                line_bad_acc |= (byte_mask_16(c, b'_') as u32) & ((1u32 << nl) - 1);
             } else {
-                let w1 = read_le_u64(buf, no + nl - 8);
-                name_bad_u64 |= if TRUSTED { _swar::word_has_mask(w0, b'_') | _swar::word_has_mask(w1, b'_') } else { swar_bad_alnum8(w0) | swar_bad_alnum8(w1) };
+                name_bad_acc = or16(name_bad_acc, bad_alnum_mask16(c, &LEN_MASK[nl]));
             }
             if (!RESP || nl >= 7) && ((SEC_FIRST_BITS[nl - 1] >> (c[0] & 31)) & 1) != 0 {
                 let (vo, vl) = (h.value.off as usize, h.value.len as usize);
@@ -1003,19 +1002,19 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
                     }
                     flags |= FS_TE | FS_CHUNK;
                 } else {
-                    let (w0, w1, w2, w3) = (read_le_u64(buf, no), read_le_u64(buf, no + 8), read_le_u64(buf, no + nl - 16), read_le_u64(buf, no + nl - 8));
-                    name_bad_u64 |= if TRUSTED {
-                        _swar::word_has_mask(w0, b'_') | _swar::word_has_mask(w1, b'_') | _swar::word_has_mask(w2, b'_') | _swar::word_has_mask(w3, b'_')
+                    let (c0, c1) = (chunk16(buf, no), chunk16(buf, no + nl - 16));
+                    if TRUSTED {
+                        line_bad_acc |= u32::from(is_nonzero16(or16(us16(c0), us16(c1))));
                     } else {
-                        swar_bad_alnum8(w0) | swar_bad_alnum8(w1) | swar_bad_alnum8(w2) | swar_bad_alnum8(w3)
-                    };
+                        name_bad_acc = or16(name_bad_acc, or16(bad_alnum(c0), bad_alnum(c1)));
+                    }
                 }
             } else {
                 line_bad_acc |= scan_long_name_bad::<TRUSTED>(&buf[no..no + nl]);
             }
         }
     }
-    crate::ret_if!(line_bad_acc != 0 || name_bad_u64 != 0, FastScan::Bail(FastResume { start_idx: 0, flags: 0, host_p: 0, cl_value: 0 }));
+    crate::ret_if!(line_bad_acc != 0 || (!TRUSTED && is_nonzero16(name_bad_acc)), FastScan::Bail(FastResume { start_idx: 0, flags: 0, host_p: 0, cl_value: 0 }));
     crate::ret_if!(bail_idx != usize::MAX, FastScan::Bail(FastResume { start_idx: bail_idx, flags, host_p, cl_value }));
     FastScan::Done(flags, host_p, cl_value)
 }
@@ -1558,6 +1557,17 @@ pub mod h1_conn {
             "Waiting for an HTTP/1.1 request or response header block to complete." => Header;
             "Waiting for the next request on an idle keep-alive connection." => Idle;
             "Waiting for a `100 Continue` interim response or client body fallback." => Continue;
+            "Waiting for HTTP/1.1 request or response body bytes to arrive (Slowloris protection)." => BodyRead;
+            "Waiting for HTTP/1.1 request or response body bytes to be written/flushed." => BodyWrite;
+        }
+    }
+    doc_enum! {
+        /// Result of bounded keep-alive request body draining on [`H1Conn`].
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum H1DrainAction {
+            "Unread request body draining is in progress within the configured `max_drain_bytes` budget." => Continue;
+            "Request body has been completely drained within budget; connection remains eligible for keep-alive." => Complete;
+            "Unread request body exceeded `max_drain_bytes` (or draining is disabled); connection has been marked closing." => LimitExceeded;
         }
     }
     doc_struct! {
@@ -1580,6 +1590,9 @@ pub mod h1_conn {
             header_timeout_ms: u64 => "Sans-IO header read timeout in monotonic milliseconds (`0` = disabled).";
             idle_timeout_ms: u64 => "Sans-IO keep-alive idle timeout in monotonic milliseconds (`0` = disabled).";
             continue_timeout_ms: u64 => "Sans-IO `Expect: 100-continue` fallback timeout in monotonic milliseconds (`0` = disabled).";
+            body_read_timeout_ms: u64 => "Sans-IO body read timeout in monotonic milliseconds for Slowloris protection (`0` = disabled).";
+            body_write_timeout_ms: u64 => "Sans-IO body write/flush timeout in monotonic milliseconds (`0` = disabled).";
+            max_drain_bytes: u64 => "Maximum unread request body bytes to drain for keep-alive reuse before closing (`0` = disabled, close immediately).";
         }
     }
     crate::impl_default!(H1ConnConfig => Self::new());
@@ -1589,6 +1602,7 @@ pub mod h1_conn {
                 const fn new() -> Self = Self {
                     max_pipeline: 1, max_interim_responses: DEFAULT_MAX_INTERIM_RESPONSES, allow_pipelining: false,
                     max_exchanges: 0, header_timeout_ms: 0, idle_timeout_ms: 0, continue_timeout_ms: 0,
+                    body_read_timeout_ms: 0, body_write_timeout_ms: 0, max_drain_bytes: 0,
                 };
         }
         /// Sets the maximum pipeline depth (clamped to `1..=MAX_PIPELINE_DEPTH`) and enables pipelining when `depth > 1`.
@@ -1617,6 +1631,12 @@ pub mod h1_conn {
             with_idle_timeout_ms(ms: u64) => idle_timeout_ms = ms,
             /// Sets the sans-IO `Expect: 100-continue` fallback timeout in monotonic milliseconds (`0` = disabled).
             with_continue_timeout_ms(ms: u64) => continue_timeout_ms = ms,
+            /// Sets the sans-IO body read timeout in monotonic milliseconds (`0` = disabled).
+            with_body_read_timeout_ms(ms: u64) => body_read_timeout_ms = ms,
+            /// Sets the sans-IO body write timeout in monotonic milliseconds (`0` = disabled).
+            with_body_write_timeout_ms(ms: u64) => body_write_timeout_ms = ms,
+            /// Sets the maximum unread request body bytes to drain for keep-alive reuse (`0` = disabled).
+            with_max_drain_bytes(bytes: u64) => max_drain_bytes = bytes,
         }
     }
     doc_struct! {
@@ -1819,6 +1839,8 @@ pub mod h1_conn {
         exchanges_completed: u64,
         timer_kind: Option<H1TimerKind>,
         timer_deadline_ms: u64,
+        draining_req_body: bool,
+        drained_bytes: u64,
     }
     impl H1Conn {
         crate::pub_getters! {
@@ -1827,7 +1849,7 @@ pub mod h1_conn {
             "Creates a new sans-IO HTTP/1.1 connection for `role` and `config`." => const fn with_config(role: H1Role, config: H1ConnConfig) -> Self = Self {
                 role, config, state: H1State::Idle, keep_alive: true, must_close: false, req_body: BodyTracker::Idle, resp_body: BodyTracker::Idle,
                 queue: [PendingExchange::EMPTY; MAX_PIPELINE_DEPTH], q_head: 0, q_len: 0, exchanges_completed: 0,
-                timer_kind: None, timer_deadline_ms: 0,
+                timer_kind: None, timer_deadline_ms: 0, draining_req_body: false, drained_bytes: 0,
             };
             #[inline(always)] const role(&self) -> H1Role => self.role, "Returns the endpoint role (`Server` or `Client`).";
             #[inline(always)] const state(&self) -> H1State => self.state, "Returns the current lifecycle [`H1State`].";
@@ -1838,6 +1860,8 @@ pub mod h1_conn {
             #[inline(always)] const is_reading_response_body(&self) -> bool => self.resp_body.is_active(), "Returns `true` if a response body is currently being read or written.";
             #[inline(always)] const is_reading_request_trailers(&self) -> bool => self.req_body.is_reading_trailers(), "Returns `true` if a chunked request body has finished its `0\\r\\n` terminator and is reading trailers.";
             #[inline(always)] const is_reading_response_trailers(&self) -> bool => self.resp_body.is_reading_trailers(), "Returns `true` if a chunked response body has finished its `0\\r\\n` terminator and is reading trailers.";
+            #[inline(always)] const is_draining_request_body(&self) -> bool => self.draining_req_body, "Returns `true` if unread request body bytes are currently being drained for keep-alive reuse.";
+            #[inline(always)] const drained_bytes(&self) -> u64 => self.drained_bytes, "Returns the number of unread request body bytes drained during the current bounded drain.";
             #[inline(always)] const must_close(&self) -> bool => self.must_close || !self.keep_alive, "Returns `true` if the connection must close once in-flight exchanges complete.";
             #[inline(always)] const can_reuse(&self) -> bool => matches!(self.state, H1State::Idle) && self.keep_alive && !self.must_close && self.q_len == 0,
                 "Returns `true` if the connection is idle and eligible for keep-alive reuse.";
@@ -1894,6 +1918,16 @@ pub mod h1_conn {
         pub fn arm_continue_timer(&mut self, now_ms: u64) -> Option<H1Deadline> {
             self.arm_timer(H1TimerKind::Continue, now_ms, self.config.continue_timeout_ms)
         }
+        /// Arms the sans-IO body read timeout at `now_ms` (if `body_read_timeout_ms > 0`) for Slowloris protection.
+        #[inline]
+        pub fn arm_body_read_timer(&mut self, now_ms: u64) -> Option<H1Deadline> {
+            self.arm_timer(H1TimerKind::BodyRead, now_ms, self.config.body_read_timeout_ms)
+        }
+        /// Arms the sans-IO body write/flush timeout at `now_ms` (if `body_write_timeout_ms > 0`).
+        #[inline]
+        pub fn arm_body_write_timer(&mut self, now_ms: u64) -> Option<H1Deadline> {
+            self.arm_timer(H1TimerKind::BodyWrite, now_ms, self.config.body_write_timeout_ms)
+        }
         /// Clears any armed sans-IO deadline timer on this connection.
         #[inline(always)]
         pub fn clear_timers(&mut self) {
@@ -1902,7 +1936,7 @@ pub mod h1_conn {
         /// Evaluates the armed sans-IO deadline at `now_ms`, firing and returning the expired [`H1TimerKind`] if due.
         ///
         /// - [`H1TimerKind::Continue`] transitions a pending `Expect: 100-continue` request out of [`ExpectState::PendingContinue`] (client fallback) without closing the connection.
-        /// - [`H1TimerKind::Header`] and [`H1TimerKind::Idle`] transition the connection to closing via [`Self::mark_closing`].
+        /// - [`H1TimerKind::Header`], [`H1TimerKind::Idle`], [`H1TimerKind::BodyRead`], and [`H1TimerKind::BodyWrite`] transition the connection to closing via [`Self::mark_closing`].
         #[inline]
         pub fn on_timeout(&mut self, now_ms: u64) -> Option<H1TimerKind> {
             let kind = self.timer_kind?;
@@ -1910,9 +1944,59 @@ pub mod h1_conn {
             self.clear_timers();
             match kind {
                 H1TimerKind::Continue => self.satisfy_active_expect_fallback(),
-                H1TimerKind::Header | H1TimerKind::Idle => self.mark_closing(),
+                H1TimerKind::Header | H1TimerKind::Idle | H1TimerKind::BodyRead | H1TimerKind::BodyWrite => self.mark_closing(),
             }
             Some(kind)
+        }
+        /// Begins bounded keep-alive draining of an unread request body against `config.max_drain_bytes`.
+        ///
+        /// Returns [`H1DrainAction::Complete`] if no request body is active, [`H1DrainAction::LimitExceeded`] (and marks the connection closing)
+        /// if draining is disabled (`max_drain_bytes == 0`) or a known `Content-Length` remainder exceeds `max_drain_bytes`, or [`H1DrainAction::Continue`] otherwise.
+        #[inline]
+        pub fn begin_drain_request_body(&mut self) -> H1DrainAction {
+            if !self.req_body.is_active() {
+                (self.draining_req_body, self.drained_bytes) = (false, 0);
+                return H1DrainAction::Complete;
+            }
+            let max_drain = self.config.max_drain_bytes;
+            if max_drain == 0 || matches!(self.req_body, BodyTracker::ContentLength(rem) if rem > max_drain) {
+                self.draining_req_body = false;
+                self.mark_closing();
+                return H1DrainAction::LimitExceeded;
+            }
+            (self.draining_req_body, self.drained_bytes) = (true, 0);
+            H1DrainAction::Continue
+        }
+        /// Accounts for `n` discarded request body bytes during bounded keep-alive draining.
+        ///
+        /// If cumulative drained bytes exceed `config.max_drain_bytes`, cleanly marks the connection closing and returns `Ok(H1DrainAction::LimitExceeded)`.
+        #[inline]
+        pub fn on_drain_request_body_bytes(&mut self, n: u64) -> Result<H1DrainAction, H1ConnError> {
+            let next_drained = self.drained_bytes.saturating_add(n);
+            if self.config.max_drain_bytes == 0 || next_drained > self.config.max_drain_bytes {
+                self.draining_req_body = false;
+                self.mark_closing();
+                return Ok(H1DrainAction::LimitExceeded);
+            }
+            let res = self.req_body.advance(n);
+            let finished = self.poison_res(res)?;
+            self.drained_bytes = next_drained;
+            if n > 0 {
+                self.satisfy_active_expect_fallback();
+            }
+            if finished {
+                self.draining_req_body = false;
+                Ok(H1DrainAction::Complete)
+            } else {
+                Ok(H1DrainAction::Continue)
+            }
+        }
+        /// Completes bounded keep-alive draining of a chunked request body (after `0\r\n` and trailers), returning [`H1DrainAction::Complete`].
+        #[inline]
+        pub fn on_drain_request_body_complete(&mut self) -> Result<H1DrainAction, H1ConnError> {
+            self.on_request_body_complete()?;
+            self.draining_req_body = false;
+            Ok(H1DrainAction::Complete)
         }
         /// Requests a graceful close after all currently in-flight exchanges finish.
         #[inline]
@@ -1926,7 +2010,7 @@ pub mod h1_conn {
         }
         #[inline(always)]
         fn poison(&mut self, err: H1ConnError) -> H1ConnError {
-            (self.state, self.keep_alive, self.must_close) = (H1State::Closed, false, true);
+            (self.state, self.keep_alive, self.must_close, self.draining_req_body) = (H1State::Closed, false, true, false);
             err
         }
         #[inline(always)]
@@ -1954,7 +2038,7 @@ pub mod h1_conn {
         #[inline]
         fn push_exchange(&mut self, ex: PendingExchange, req_framing: H1BodyFraming) {
             self.queue[((self.q_head as usize) + (self.q_len as usize)) % MAX_PIPELINE_DEPTH] = ex;
-            (self.q_len, self.req_body) = (self.q_len + 1, BodyTracker::from_framing(req_framing));
+            (self.q_len, self.req_body, self.draining_req_body, self.drained_bytes) = (self.q_len + 1, BodyTracker::from_framing(req_framing), false, 0);
             let at_cap = self.config.max_exchanges > 0 && self.exchanges_completed.saturating_add(self.q_len as u64) >= self.config.max_exchanges;
             if !ex.keep_alive || ex.upgrade_requested || matches!(ex.method, RequestMethod::Connect) || at_cap {
                 self.must_close = true;

@@ -1143,3 +1143,86 @@ fn wave128c_single_pass_origin_frame_atomicity_and_sni_guard() {
     let wrong_sni = PoolKey::new(b"https", b"allow1.example", 443).with_alpn(b"h2").with_sni(b"sni-b.example");
     assert!(matches!(core.select_target(&wrong_sni, &[], 15), Ok(AltSvcPoolDecision::OriginNeedNew { .. })));
 }
+
+#[test]
+fn lifetime_min_heap_evicts_out_of_order_idle_and_mux_in_order() {
+    // Exclusive idle pool with out-of-order created_at timestamps.
+    let cfg = PoolConfig::new().with_idle_timeout_secs(1_000).with_max_lifetime_secs(50);
+    let mut pool: ConnectionPool<&'static str> = ConnectionPool::new(cfg);
+    let k = PoolKey::new(b"https", b"heap.example", 443);
+    for _ in 0..4 {
+        assert_eq!(pool.acquire_key(&k, 100), Ok(AcquireOutcome::NeedNew));
+    }
+    // Release with out-of-order created_at: 80, 55, 90, 65 (all idle_since=100, age < 50).
+    assert_eq!(pool.release_key_with_created_at(&k, "c80", 80, 100), None);
+    assert_eq!(pool.release_key_with_created_at(&k, "c55", 55, 100), None);
+    assert_eq!(pool.release_key_with_created_at(&k, "c90", 90, 100), None);
+    assert_eq!(pool.release_key_with_created_at(&k, "c65", 65, 100), None);
+
+    // At t=105: c55 (age=50 >= 50) expires; c65 (age=40), c80 (25), c90 (15) remain.
+    assert_eq!(pool.evict_expired(105), vec!["c55"]);
+    assert_eq!(pool.stats().total_idle, 3);
+
+    // At t=115: c65 (age=50 >= 50) expires; c80 and c90 remain.
+    assert_eq!(pool.evict_expired(115), vec!["c65"]);
+    assert_eq!(pool.stats().total_idle, 2);
+
+    // At t=140: both c80 and c90 expire.
+    assert_eq!(pool.evict_expired(140), vec!["c80", "c90"]);
+    assert_eq!(pool.stats().total_idle, 0);
+
+    // Multiplexed pool lifetime heap eviction with out-of-order created_at.
+    let mk = PoolKey::new(b"https", b"mux-heap.example", 443).with_alpn(b"h2");
+    let m1 = pool.register_mux_conn(&mk, "m-old", 100, 0, 200).unwrap();
+    let m2 = pool.register_mux_conn(&mk, "m-new", 100, 0, 230).unwrap();
+    let m3 = pool.register_mux_conn(&mk, "m-mid", 100, 0, 215).unwrap();
+    // Touch m1 to become active then idle later at t=240 (created_at stays 200).
+    assert_eq!(pool.acquire_mux_stream(&mk, 240), Ok(MuxAcquireOutcome::Reused { id: m1, active_streams: 1, max_streams: 100 }));
+    assert_eq!(pool.release_mux_stream(m1, 240), MuxReleaseOutcome::StillActive { active_streams: 0 });
+    // At t=255: m1 (created=200, age=55 >= 50) expires even though idle_since=240; m2 and m3 stay.
+    assert_eq!(pool.evict_expired(255), vec!["m-old"]);
+    assert_eq!(pool.mux_conn(m1), None);
+    assert!(pool.mux_conn(m2).is_some() && pool.mux_conn(m3).is_some());
+    // At t=270: m3 (created=215, age=55 >= 50) expires; m2 (created=230, age=40) stays.
+    assert_eq!(pool.evict_expired(270), vec!["m-mid"]);
+    assert_eq!(pool.mux_conn(m3), None);
+    assert!(pool.mux_conn(m2).is_some());
+}
+
+#[test]
+fn passive_health_backoff_tracks_failures_and_recovers() {
+    let cfg = PoolConfig::new().with_health_failure_threshold(2).with_health_base_backoff_secs(5).with_health_max_backoff_secs(15);
+    let mut pool: ConnectionPool<&'static str> = ConnectionPool::new(cfg);
+    let k = PoolKey::new(b"https", b"flaky.example", 443);
+
+    assert!(pool.is_endpoint_healthy(&k, 100));
+    assert_eq!(pool.endpoint_failure_count(&k), 0);
+
+    // 1st failure: below threshold (2), still healthy.
+    assert_eq!(pool.record_endpoint_failure(&k, 100), None);
+    assert!(pool.is_endpoint_healthy(&k, 100));
+    assert_eq!(pool.endpoint_failure_count(&k), 1);
+
+    // 2nd failure: reaches threshold -> backoff 5s (until 105).
+    assert_eq!(pool.record_endpoint_failure(&k, 100), Some(105));
+    assert!(!pool.is_endpoint_healthy(&k, 100));
+    assert_eq!(pool.endpoint_backoff_until(&k, 100), Some(105));
+    assert_eq!(pool.acquire_key(&k, 104), Err(PoolError::EndpointUnhealthy));
+
+    // 3rd failure at t=105: exponential backoff 10s (until 115).
+    assert_eq!(pool.record_endpoint_failure(&k, 105), Some(115));
+    assert_eq!(pool.acquire_key(&k, 114), Err(PoolError::EndpointUnhealthy));
+
+    // 4th failure at t=115: capped at max_backoff_secs=15s (until 130).
+    assert_eq!(pool.record_endpoint_failure(&k, 115), Some(130));
+    assert_eq!(pool.endpoint_backoff_until(&k, 115), Some(130));
+
+    // Once backoff expires at t=130, endpoint is healthy and acquire succeeds.
+    assert!(pool.is_endpoint_healthy(&k, 130));
+    assert_eq!(pool.acquire_key(&k, 130), Ok(AcquireOutcome::NeedNew));
+
+    // Recording success resets failure count and clears backoff.
+    pool.record_endpoint_success(&k);
+    assert_eq!(pool.endpoint_failure_count(&k), 0);
+    assert_eq!(pool.endpoint_backoff_until(&k, 130), None);
+}
