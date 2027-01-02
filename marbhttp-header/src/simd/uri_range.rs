@@ -474,7 +474,7 @@ def_neon_fn!(inline pub(crate) unsafe fn path_scan_neon_16<const FUSED: bool>(bu
                 (d, neon_mask_nonzero(vorrq_u8(vcltq_u8(d, v33), vcgeq_u8(d, v127))))
             },
             |d| neon_mask_nonzero(nibble_lut_bad_neon(lo_t, hi_t, m0f, z, *d)),
-            |d| vmaxvq_u8(nibble_lut_bad_neon(lo_t, hi_t, m0f, z, *d)) == 0,
+            |d| neon_nibble_mask(nibble_lut_bad_neon(lo_t, hi_t, m0f, z, *d)) == 0,
         )
     };
     r.unwrap_or_else(|np| path_scan_swar_tail::<FUSED>(buf, np, path_ok))
@@ -711,11 +711,11 @@ def_neon_fn!(inline pub(crate) unsafe fn scan_uri_pq_neon(s: &[u8], base_off: u3
         scan_uri_pq_chunks::<16>(s, base_off, |ptr, off| {
             let d = vld1q_u8(ptr.add(off));
             let bad_v = nibble_lut_bad_neon(lo_t, hi_t, m0f, zero, d);
-            if vmaxvq_u8(bad_v) != 0 && (vmaxvq_u8(vandq_u8(bad_v, vmvnq_u8(vceqq_u8(d, vpct)))) != 0 || !check_pct_mask_ptr(s, off, neon_mask_nonzero(bad_v))) {
+            if neon_nibble_mask(bad_v) != 0 && (neon_nibble_mask(vandq_u8(bad_v, vmvnq_u8(vceqq_u8(d, vpct)))) != 0 || !check_pct_mask_ptr(s, off, neon_mask_nonzero(bad_v))) {
                 return None;
             }
-            let qv = vceqq_u8(d, vq);
-            Some(if vmaxvq_u8(qv) == 0 { 0 } else { neon_mask_nonzero(qv) })
+            let qnm = neon_nibble_mask(vceqq_u8(d, vq));
+            Some(if qnm == 0 { 0 } else { 1u64 << (qnm.trailing_zeros() >> 2) })
         })
     }
 });
@@ -848,7 +848,7 @@ cfg_not_static_avx512! {
     });
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[inline]
+#[inline(always)]
 pub(crate) fn classify_abs_short_host(ps: &[u8], auth_start: usize, nh: u64, dm: u64, avail: usize) -> Option<(usize, marbhttp_header_secure::uri::HostKind)> {
     use marbhttp_header_secure::uri::HostKind;
     let (host_len, dots) = if nh != 0 {
@@ -870,6 +870,20 @@ pub(crate) fn classify_abs_short_host(ps: &[u8], auth_start: usize, nh: u64, dm:
         Some((host_len, HostKind::RegName))
     }
 }
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn finish_abs_wide_host<const W: usize>(
+    ps: &[u8], auth_start: usize, rem_auth: usize, (nh0, dm0, avail0): (u64, u64, usize), scan_chunk: impl FnMut(usize, usize) -> (u64, u64, usize),
+) -> Option<(usize, marbhttp_header_secure::uri::HostKind)> {
+    if nh0 == 0 && avail0 < rem_auth {
+        if (W == 64 && dm0 == 0) || ((dm0 & 1) | (dm0 & (dm0 >> 1))) != 0 {
+            return None;
+        }
+        scan_abs_long_host_chunks::<W>(ps, auth_start, (W, (64 - dm0.leading_zeros()) as usize, (dm0 >> (W - 1)) != 0), scan_chunk)
+    } else {
+        classify_abs_short_host(ps, auth_start, nh0, dm0, avail0)
+    }
+}
 cfg_not_static_avx512! {
     #[cfg(target_arch = "x86_64")]
     def_avx2_fn!(x64 fn scan_abs_http_avx2(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
@@ -889,18 +903,11 @@ cfg_not_static_avx512! {
                     let load32 = |at: usize, rem: usize| if rem >= 32 { (_mm256_loadu_si256(ptr.add(at).cast()), 32usize, 0usize) } else { (_mm256_loadu_si256(ptr.add(len - 32).cast()), rem, 32 - rem) };
                     let (d0, avail0, shift0) = load32(auth_start, rem_auth);
                     let (nh0, dm0) = host_m(d0, shift0);
-                    let (h, k) = if nh0 == 0 && avail0 < rem_auth {
-                        if ((dm0 & 1) | (dm0 & (dm0 >> 1))) != 0 {
-                            return None;
-                        }
-                        scan_abs_long_host_chunks::<32>(ps, auth_start, (32, (32 - dm0.leading_zeros()) as usize, (dm0 >> 31) != 0), |off, rem| {
-                            let (d, av, sh) = load32(auth_start + off, rem);
-                            let (nh, dm) = host_m(d, sh);
-                            (u64::from(nh), u64::from(dm), av)
-                        })?
-                    } else {
-                        classify_abs_short_host(ps, auth_start, u64::from(nh0), u64::from(dm0), avail0)?
-                    };
+                    let (h, k) = finish_abs_wide_host::<32>(ps, auth_start, rem_auth, (u64::from(nh0), u64::from(dm0), avail0), |off, rem| {
+                        let (d, av, sh) = load32(auth_start + off, rem);
+                        let (nh, dm) = host_m(d, sh);
+                        (u64::from(nh), u64::from(dm), av)
+                    })?;
                     Some((h, k, (rem_auth < 32).then_some(d0)))
                 },
                 |a_end, pq_len, off, tail32| {
@@ -1012,19 +1019,12 @@ def_avx512_uri_fn!(base #[inline] ; pub(crate) unsafe fn scan_abs_http_avx512(ps
                 let k = avx512_ctl_tail_mask(avail0);
                 let d0 = load_512_masked(ptr.add(auth_start), rem_auth, k);
                 let (nh0, dm0) = (nibble_lut_bad_512_mask(host_lo_t, hi_t, m0f, z, d0) & k, _mm512_mask_cmpeq_epi8_mask(k, d0, vdot));
-                let (hl, kind) = if nh0 == 0 && avail0 < rem_auth {
-                    if dm0 == 0 || ((dm0 & 1) | (dm0 & (dm0 >> 1))) != 0 {
-                        return None;
-                    }
-                    scan_abs_long_host_chunks::<64>(ps, auth_start, (64, (64 - dm0.leading_zeros()) as usize, (dm0 >> 63) != 0), |off, rem| {
-                        let av = rem.min(64);
-                        let kc = avx512_ctl_tail_mask(av);
-                        let dc = load_512_masked(ptr.add(auth_start + off), rem, kc);
-                        (nibble_lut_bad_512_mask(host_lo_t, hi_t, m0f, z, dc) & kc, _mm512_mask_cmpeq_epi8_mask(kc, dc, vdot), av)
-                    })?
-                } else {
-                    classify_abs_short_host(ps, auth_start, nh0, dm0, avail0)?
-                };
+                let (hl, kind) = finish_abs_wide_host::<64>(ps, auth_start, rem_auth, (nh0, dm0, avail0), |off, rem| {
+                    let av = rem.min(64);
+                    let kc = avx512_ctl_tail_mask(av);
+                    let dc = load_512_masked(ptr.add(auth_start + off), rem, kc);
+                    (nibble_lut_bad_512_mask(host_lo_t, hi_t, m0f, z, dc) & kc, _mm512_mask_cmpeq_epi8_mask(kc, dc, vdot), av)
+                })?;
                 Some((hl, kind, ()))
             },
             |a_end, pq_len, off, ()| Some(make_uri_pq(off, pq_len, scan_pq_masked_avx512(ps, a_end, pq_len, (_mm512_broadcast_i32x4(_mm_loadu_si128(PCHAR_LO_T.as_ptr().cast())), hi_t, m0f, z, vpct, vq))?)),

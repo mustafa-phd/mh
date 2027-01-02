@@ -23,6 +23,7 @@ def_avx512_uri_fn!(base #[inline(never)] ; pub(crate) unsafe fn checked_lookup_a
         )
     }
 });
+#[inline]
 pub(crate) fn checked_lookup(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Result<Option<Span>, Error> {
     let sl = &buf[..he];
     dispatch_simd!(
@@ -661,7 +662,7 @@ pub(crate) fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usi
     extract_value_span_slow(buf, v0, he)
 }
 def_avx2_fn!(
-    fn get_header_avx2_pre(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8)) -> Option<(Span, usize)> {
+    inline fn get_header_avx2_pre(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8)) -> Option<(Span, usize)> {
         let (buf, nlen) = (buf.get(..he)?, name.len());
         // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf` is bounded to `..he`.
         let v0 = unsafe {

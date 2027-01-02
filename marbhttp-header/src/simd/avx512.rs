@@ -7,37 +7,30 @@ use super::*;
 pub(crate) mod avx512_only {
     #[cfg(target_arch = "x86_64")]
     use super::*;
-    macro_rules! alnum_dash_mask_512_tbl {
-        ($v:expr, $lo_tbl:expr, $hi_tbl:expr, $m0f:expr, $zero:expr) => {{
-            let v = $v;
-            let lo = _mm512_shuffle_epi8($lo_tbl, v);
-            let hi = _mm512_shuffle_epi8($hi_tbl, _mm512_and_si512(_mm512_srli_epi16(v, 4), $m0f));
-            _mm512_cmpeq_epi8_mask(_mm512_and_si512(lo, hi), $zero)
-        }};
-    }
     def_avx512_uri_fn!(inline pub(crate) unsafe fn parse_headers_avx512_ctl_core<'b, H: HeaderOut<'b>, const STOP_ON_EMPTY: bool, const HOOK: u8>(
         buf: &'b [u8], hs: usize, hstart: *mut H, mut hcur: *mut H, hend: *mut H, mut sec_mask: u64, mut idx: Option<&mut marbhttp_header_secure::HeaderIndex>,
     ) -> Result<(usize, usize, u64), (usize, usize, u64)> {
+        let (total, ptr) = (buf.len(), buf.as_ptr());
+        if hs >= total {
+            // SAFETY: Caller guarantees `hstart <= hcur` within the same header buffer.
+            return Err((hs, unsafe { hcur.offset_from(hstart) as usize }, sec_mask));
+        }
+        let (mut line_start, mut chunk_base, mut skip_bit0, main_end, crlf, colon_sp) = (hs, hs, 0u64, total.saturating_sub(2), u16::from_le_bytes(*b"\r\n"), u16::from_le_bytes(*b": ") as u32);
         // SAFETY: Caller verified AVX-512F/BW/VL+AVX2+BMI1+BMI2 and valid slice/header output bounds.
         unsafe {
-            let (total, ptr) = (buf.len(), buf.as_ptr());
-            if hs >= total {
-                return Err((hs, hcur.offset_from(hstart) as usize, sec_mask));
-            }
             let ((v1, v33, m0f, zero), (lo_tbl, hi_tbl)) = (
                 (_mm512_set1_epi8(1), _mm512_set1_epi8(33), _mm512_set1_epi8(0x0f), _mm512_setzero_si512()),
                 (_mm512_broadcast_i32x4(_mm_load_si128(ALNUM_DASH_LO.as_ptr().cast())), _mm512_broadcast_i32x4(_mm_load_si128(ALNUM_DASH_HI.as_ptr().cast()))),
             );
-            let (mut line_start, mut chunk_base, mut skip_bit0, main_end, crlf, colon_sp) = (hs, hs, 0u64, total.saturating_sub(2), u16::from_le_bytes(*b"\r\n"), u16::from_le_bytes(*b": ") as u32);
             macro_rules! avx512_nlen {
                 ($non_alnum:expr) => {
                     if line_start >= chunk_base {
                         ($non_alnum >> (line_start - chunk_base)).trailing_zeros() as usize
                     } else if line_start + 64 <= total {
-                        alnum_dash_mask_512_tbl!(_mm512_loadu_si512(ptr.add(line_start).cast()), lo_tbl, hi_tbl, m0f, zero).trailing_zeros() as usize
+                        nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, _mm512_loadu_si512(ptr.add(line_start).cast())).trailing_zeros() as usize
                     } else {
                         let lk = avx512_ctl_tail_mask(total - line_start);
-                        (alnum_dash_mask_512_tbl!(_mm512_maskz_loadu_epi8(lk, ptr.add(line_start).cast()), lo_tbl, hi_tbl, m0f, zero) | !lk).trailing_zeros() as usize
+                        (nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, _mm512_maskz_loadu_epi8(lk, ptr.add(line_start).cast())) | !lk).trailing_zeros() as usize
                     }
                 };
             }
@@ -68,7 +61,7 @@ pub(crate) mod avx512_only {
                             continue;
                         }
                     }
-                    let non_alnum = alnum_dash_mask_512_tbl!(v, lo_tbl, hi_tbl, m0f, zero);
+                    let non_alnum = nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, v);
                     ctl_emit_loop!('main, false, ptr, total, chunk_base, vm, crlf, line_start, hstart, hcur, hend, sec_mask, STOP_ON_EMPTY, |at| {
                         let nlen = avx512_nlen!(non_alnum);
                         ctl_write_checked_hdr!('main, H, HOOK, ptr, hstart, hcur, sec_mask, idx, line_start, at, nlen, colon_sp);
@@ -81,7 +74,7 @@ pub(crate) mod avx512_only {
                     let k = avx512_ctl_tail_mask(rem);
                     let v = load_512_masked(ptr.add(chunk_base), rem, k);
                     let mut vm = _mm512_mask_cmpgt_epi8_mask(k, v33, _mm512_add_epi8(v, v1)) & !skip_bit0;
-                    let non_alnum = alnum_dash_mask_512_tbl!(v, lo_tbl, hi_tbl, m0f, zero) | !k;
+                    let non_alnum = nibble_lut_bad_512_mask(lo_tbl, hi_tbl, m0f, zero, v) | !k;
                     ctl_emit_loop!('main, true, ptr, total, chunk_base, vm, crlf, line_start, hstart, hcur, hend, sec_mask, STOP_ON_EMPTY, |at| {
                         let nlen = avx512_nlen!(non_alnum);
                         ctl_write_checked_hdr!('main, H, HOOK, ptr, hstart, hcur, sec_mask, idx, line_start, at, nlen, colon_sp);
