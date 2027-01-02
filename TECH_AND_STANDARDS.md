@@ -43,7 +43,7 @@ repository evaluated or used in `mustafa-phd/mh` (`marbhttp`).
 | PGO + LLVM BOLT + PMU regression gates | **Used** | `scripts/pgo_bolt_gate.sh` (`-Cprofile-generate/use`, `llvm-profdata`, `llvm-bolt`), `scripts/perf_stat_gate.sh` |
 | `mimalloc` allocator (opt-in bench-only) | **Used** | `bench/Cargo.toml` (`mimalloc` feature), `bench/competitors_ext/codecs/Cargo.toml`; excluded from library crates to preserve 0-dep `no_std` policy |
 | `jemalloc` allocator | **Not Used** | Library crates are 0-dep `no_std` (H1 alloc-free; H2/H3 arena-reusing); `bench/` already provides opt-in `mimalloc` without adding a second C allocator |
-| Embedded async runtime in core crates | **Not Used** | Violates `no_std` & 0-dep invariants; core crates stay sans-IO while `tokio` is strictly opt-in (`tokio-async` in `marbhttp-h2`, `quinn` in `marbhttp-h3`) |
+| Embedded async runtime in core crates | **Not Used** | Violates `no_std` & 0-dep invariants; core crates stay sans-IO (`tokio` is opt-in: `marbhttp-h2/src/tokio_async.rs`, `marbhttp-h3/src/quinn_async.rs`) |
 | Public Suffix List (PSL) in cookies | **Not Used** | Violates 0-dep `no_std` minimal-footprint policy; `marbhttp-header-secure/src/cookie.rs` delegates PSL domain checks to the application layer |
 
 ---
@@ -124,15 +124,17 @@ repository evaluated or used in `mustafa-phd/mh` (`marbhttp`).
 | RFC 9421 — HTTP Message Signatures | **Used** | `marbhttp-header-secure/src/http_sig.rs` (§2.5 signature-base), `marbhttp-header-secure/src/sig_crypto.rs` (pure-Rust HMAC-SHA256/512 & Ed25519) |
 | RFC 9440 — `Client-Cert` Header Field | **Used** | `marbhttp-header-secure/src/client_cert.rs` (`ClientCert`, `ClientCertChain`) |
 | RFC 9458 — Oblivious HTTP (OHTTP) | **Used** | `marbhttp-header-secure/src/ohttp.rs` (`OhttpKeyConfig`, `OhttpEncapsulatedRequest`, `OhttpEncapsulatedResponse`), `bench/src/bin/rfc_conformance.rs` |
+| RFC 9180 — HPKE AEAD Cryptography | **Not Used** | Zero-dep `no_std` policy excludes HPKE AEAD crypto; `marbhttp-header-secure/src/ohttp.rs` handles RFC 9458 wire framing and delegates RFC 9180 AEAD to caller |
 | RFC 9484 — MASQUE `connect-ip` + ICMP | **Used** | `marbhttp-header-secure/src/masque_ip.rs` (IP/ICMP validation & builders), `marbhttp-h3/src/masque.rs` (`ConnectIpSession`, `IpCapsule`) |
 | RFC 9530 — Digest Fields (`Content-Digest`) | **Used** | `marbhttp-header-secure/src/digest.rs`, `marbhttp-body/src/digest.rs`, `marbhttp-body-secure/src/digest.rs` (SHA-256/512 + `Unencoded-Digest`) |
-| RFC 9651 — Structured Field Values (SFV) | **Used** | `marbhttp-header-secure/src/priority.rs` (`pub mod sfv`), `bench/src/bin/rfc_conformance.rs` (`run_structured_fields_corpus`) |
+| RFC 9651 — Structured Field Values (obsoletes RFC 8941) | **Used** | `marbhttp-header-secure/src/priority.rs` (`pub mod sfv`), `bench/src/bin/rfc_conformance.rs` (`run_structured_fields_corpus`) |
 | RFC 9842 — Compression Dict Transport | **Used** | `marbhttp-header-secure/src/compression_dict.rs`, `marbhttp-body/src/codec.rs` (`dcb`/`dcz`), `marbhttp-body/src/{brotli.rs,zstd.rs}` |
+| `draft-ietf-httpbis-unencoded-digest` | **Used** | `marbhttp-header-secure/src/digest.rs` (`UnencodedDigest`, `WantUnencodedDigest`), `marbhttp-body/src/digest.rs` |
 | `draft-ietf-webtrans-http3` (Draft-15) | **Used** | `marbhttp-h3/src/{webtransport.rs,conn.rs,conn_state.rs,transport.rs,quinn_async.rs}` |
 | `draft-ietf-webtrans-http2` | **Used** | `marbhttp-h2/src/webtransport.rs` (`WtCapsule`, `WebTransportSession`, `OriginPolicy`) |
-| `draft-ietf-quic-qlog-*` (JSON-seq) | **Used** | `marbhttp-h3/src/qlog.rs` (`H3QlogObserver`, `H3ConnectionStats`), `bench/src/bin/proto_harness.rs` (`--emit-qlog`, `--emit-h3i-qlog`) |
+| `draft-ietf-quic-qlog-main-schema` & `draft-ietf-quic-qlog-h3-events` | **Used** | `marbhttp-h3/src/qlog.rs` (`H3QlogObserver`), `bench/src/bin/proto_harness.rs` (`--emit-qlog`, `--emit-h3i-qlog`) |
 | `draft-ietf-masque-connect-udp-listen` / `connect-ethernet` / `quic-proxy` | **Not Used** | Pre-RFC drafts not yet finalized; `marbhttp-h3/src/masque.rs` implements published RFC 9298 & RFC 9484 |
-| `draft-ietf-httpbis-resumable-upload` / `incremental` | **Not Used** | Pre-RFC `httpbis` drafts without finalized header syntax; tracked as future candidates in `ref/standards/README.md` |
+| `draft-ietf-httpbis-resumable-upload` / `incremental` / `safe-method-w-body` | **Not Used** | Pre-RFC `httpbis` drafts without finalized typed headers (`QUERY` parses as generic token); `ref/standards/README.md` |
 | `draft-ietf-quic-multipath` | **Not Used** | Transport-layer packet scheduling belongs in QUIC transport adapters (`quinn`/`tokio-quiche`), not in sans-IO `marbhttp-h3` |
 
 ### 3.3 W3C & WHATWG Web Standards
@@ -164,13 +166,14 @@ repository evaluated or used in `mustafa-phd/mh` (`marbhttp`).
 | OWASP API Security Top 10 (2023) | **Used** | Protocol controls (`API2`, `API4`, `API7`, `API8`) mapped in `ref/standards/certifications-and-security.md` across `header-secure`, `body-secure`, `h2`, `h3` |
 | CWE-444 — HTTP Request Smuggling | **Used** | `marbhttp-header-secure/src/validate.rs`, `marbhttp-body-secure/src/lib.rs`, `verification/rattle/anti_smuggling_contracts/src/lib.rt`, `bench/src/bin/sec_diff.rs` |
 | CWE-113 — CRLF / Header Injection | **Used** | `marbhttp-header-secure/src/{header_map.rs,typed.rs,http1_encode.rs,cookie.rs,redirect.rs,cors.rs,csp.rs,browser_sec.rs}`, `bench/src/kani_proofs.rs` |
-| CWE-400/409/770 — DoS & Bombs | **Used** | `marbhttp-body/src/codec.rs` (`DecompressionGuard`), `marbhttp-body-secure/src/{lib.rs,timeout.rs}`, `marbhttp-h2/src/conn/`, `marbhttp-h3/src/{conn.rs,qpack.rs,quic.rs}` |
+| CWE-400/409/770 (`CVE-2023-44487`) — DoS & Bombs | **Used** | `marbhttp-body/src/codec.rs`, `marbhttp-body-secure/src/{lib.rs,timeout.rs}`, `marbhttp-h2/src/conn/`, `marbhttp-h3/src/{conn.rs,qpack.rs,quic.rs}` |
+| CWE-755 — Panic / Crash DoS on Malformed Wire Input | **Used** | `scripts/verify_guardrails.sh` (0 `.unwrap()`/`todo!` in `marbhttp-*/src/` & 0 hot-path panics), `bench/src/bin/{difffuzz.rs,fuzz_all.rs}` |
 | CWE-918 — SSRF (URI/redirect layer) | **Used** | `marbhttp-header-secure/src/{uri.rs,redirect.rs}` (rejects backslash/userinfo confusion, port overflow, traversal); egress CIDR/DNS checks stay app-layer |
 | CWE-20 (Input) & CWE-208 (Timing) | **Used** | `marbhttp-header-secure/src/{validate.rs,base64.rs,sig_crypto.rs}`, `marbhttp-body-secure/src/digest.rs` (`constant_time_eq`) |
-| NIST SP 800-53 Rev. 5 (`SI-10/16`, `SC-5/13`) | **Used** | `ref/standards/certifications-and-security.md`, `scripts/verify_guardrails.sh`, `bench/src/bin/rfc_conformance.rs`, `bench/verify/run_security_verify.sh` |
+| NIST SP 800-53 Rev. 5 (`SI-10/16`, `SC-5/13`) & SP 800-90A/B/C | **Used** | `ref/standards/certifications-and-security.md`, `scripts/verify_guardrails.sh`, `rfc_conformance.rs`, `with_seed` CSPRNG contract |
 | NIST SSDF (SP 800-218 v1.1 `PW.4/6/7/8`) | **Used** | Zero-dep supply chain, locked `Cargo.lock`, `.githooks/{pre-commit,pre-push}`, `scripts/verify_guardrails.sh`, `ref/standards/compliance-traceability.md` |
 | ISO/IEC/IEEE 29119-2 / 29119-4 Testing | **Used** | `ref/standards/certifications-and-security.md`, `scripts/verify_guardrails.sh`, `bench/src/bin/rfc_conformance.rs`, `bench/verify/run_security_verify.sh` |
-| FIPS 140-3 Constant-Time & Zeroize | **Used** | `marbhttp-body/src/digest.rs`, `marbhttp-body-secure/src/digest.rs` (`constant_time_eq`), `marbhttp-header-secure/src/{sig_crypto.rs,base64.rs,auth.rs}` |
+| FIPS 140-3 & FIPS 180-4 (SHA-256/512, CT, Zeroize) | **Used** | `marbhttp-body/src/digest.rs`, `marbhttp-body-secure/src/digest.rs` (`constant_time_eq`), `marbhttp-header-secure/src/{sig_crypto.rs,base64.rs,auth.rs}` |
 | Full FIPS 140-3 CMVP & `write_volatile` | **Not Used** | `#![forbid(unsafe_code)]` bans `write_volatile` and 0-dep `no_std` excludes TLS/AEAD; pair `marbhttp-*` with `aws-lc-rs`/`BoringSSL` at app boundary |
 | RFC MUST/MUST NOT Traceability & JSON | **Used** | `ref/standards/{README.md,compliance-traceability.md}`, `scripts/verify_guardrails.sh`, `bench/src/bin/rfc_conformance.rs`, `bench/verify/run_security_verify.sh` |
 
@@ -295,7 +298,7 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 | `HTTPWookiee` / `smugglex` / `Smuggler` | **Not Used** | External black-box H1 smuggling scanners (inventory-only in `run_security_verify.sh`); equivalent vectors run deterministically in `sec_diff` and `http-garden` |
 | FRAMESHIFTER / T-Reqs / HDiff / Mecone | **Not Used** | Academic proxy differential fuzzers needing live proxy farms (inventory-only in `run_security_verify.sh`); covered by `http-garden`, `sec_diff`, `difffuzz` |
 | Gudifu / Prism / HDHUNTER / Narcissus / PulseParse | **Not Used** | Academic parser-differential prototypes not packaged for Rust CI (inventory-only in `run_security_verify.sh`); covered by `bench/src/diff_oracle.rs` |
-| Grammar-Aware URL Parser Diff Fuzzer | **Not Used** | External research tool (inventory-only in `run_security_verify.sh`); URL differential testing runs via `wpt-url`, `sec_diff`, and `proto_harness --stdin uri` |
+| Grammar-Aware Differential Fuzzing of URL Parsers | **Not Used** | Research tool (inventory-only in `run_security_verify.sh`); URL diff testing runs via `wpt-url`, `sec_diff`, and `proto_harness --stdin uri` |
 | `awesome-network-protocol-fuzzing` / `awesome-stateful-fuzzers` / `Awesome-HTTPRequestSmuggling` | **Not Used** | Curated bibliographies (not executable suites); consulted only as literature sources |
 
 ---
@@ -365,12 +368,12 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 | Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
 |---|---|---|
 | `h2o/picohttpparser` | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/picohttpparser/` (C SSE4.2 HTTP/1.x baseline) |
-| `vkrasnov/picohttpparser` (`avx2` fork) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/picohttpparser/`, `bench/competitors_ext/test_picohttpparser_avx2_pin.sh` |
+| `picohttpparser-avx2` (`vkrasnov/picohttpparser`) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/picohttpparser/`, `bench/competitors_ext/test_picohttpparser_avx2_pin.sh` |
 | `nodejs/llhttp` (`release/v9.5.0`) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/llhttp/`, `bench/competitors_ext/test_llhttp_sha256.sh`, plus corpus in `rfc_conformance.rs` |
 | `c9s/h3` (C HTTP/1.x parser) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/h3/` |
 | `nikneym/hparse` (Zig SIMD HTTP/1.x) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/hparse/`, `bench/competitors_ext/test_hparse_timing_contract.sh` |
 | `uNetworking/uWebSockets` (HTTP/1.x) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/uWebSockets/` (C++20 `HttpParser.h` baseline; H2 deferred because it wraps `nghttp2`) |
-| `errantmind/faf` / TechEmpower `Rust/faf` | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/faf/` (SSE4.2 HTTP/1.x fast-scan baseline) |
+| `faf` (`TechEmpower/FrameworkBenchmarks` `Rust/faf`) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/faf/` (SSE4.2 HTTP/1.x fast-scan baseline) |
 | `nghttp2/nghttp2` | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/nghttp2/` (C HTTP/2 & HPACK baseline) |
 | `h2o/h2o` (HTTP/2 & HTTP/3 codecs) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/h2o/`, `bench/competitors_ext/h2o-h3/` |
 | `litespeedtech/ls-hpack` | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/ls-hpack/` (C HPACK baseline) |
@@ -396,8 +399,8 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 
 | Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
 |---|---|---|
-| `google/quiche` | **Not Used** | Deferred in `bench/competitors_ext/sources.json`: requires Bazel, Abseil, BoringSSL, and a heavy C++20 build graph incompatible with lightweight harnesses |
+| `google-quiche` (`google/quiche`) | **Not Used** | Deferred in `bench/competitors_ext/sources.json`: requires Bazel, Abseil, BoringSSL, and a heavy C++20 build graph incompatible with lightweight harnesses |
 | `meta/proxygen` | **Not Used** | Deferred in `bench/competitors_ext/sources.json`: requires C++20, `folly`, `fizz`, `wangle`, and a heavy CMake/OpenSSL stack |
 | `meta/mvfst` | **Not Used** | Deferred in `bench/competitors_ext/sources.json`: requires C++20, `folly`, `fizz`, and Meta's heavy C++ build toolchain |
-| `uNetworking/uWebSockets` (HTTP/2 mode) | **Not Used** | Deferred in `bench/competitors_ext/sources.json`: delegates H2 framing & HPACK to `nghttp2`, already benchmarked in `bench/competitors_ext/nghttp2/` |
+| `uWebSockets-h2` (`uNetworking/uWebSockets` H2) | **Not Used** | Deferred in `bench/competitors_ext/sources.json`: delegates H2 framing & HPACK to `nghttp2`, already benchmarked in `bench/competitors_ext/nghttp2/` |
 | `httpbin-rattle` / `httpbin-go` | **Not Used** | Optional external ports in `bench/rattle-benchmark/tools/{bench.py,tail.py,builds.py}`; not vendored in-tree (only `httpbin_mh` is built here) |
