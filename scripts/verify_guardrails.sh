@@ -1113,6 +1113,7 @@ if os.path.isfile(fetch_script_path) and os.path.isfile(rfc_conf_path):
     with open(rfc_conf_path, "r", encoding="utf-8") as fh:
         rfc_text = fh.read()
     fetched_raw = re.findall(r'^\s*fetch_(?:git_repo|file)\s+"([^"]+)"', fetch_text, re.MULTILINE)
+    fetched_raw.extend(re.findall(r'^\s*"([a-z0-9-]+)\|[^"]+"', fetch_text, re.MULTILINE))
     fetched_suites = set()
     for name in fetched_raw:
         if name == "wpt-urltestdata":
@@ -1522,17 +1523,17 @@ if os.path.isdir(rattle_root):
         if os.path.isfile(specs_file):
             with open(specs_file, "r", encoding="utf-8") as sfh:
                 rattle_antt_specs += sum(1 for ln in sfh if antt_spec_re.match(ln))
-    if rattle_antt_specs < 1650:
+    if rattle_antt_specs < 1900:
         errors.append(
-            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < Wave 124-F8 baseline 1650"
+            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < Wave 124-F9 baseline 1900"
         )
-    if rattle_total_kernels < 1600:
+    if rattle_total_kernels < 1950:
         errors.append(
-            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < Wave 124-F8 baseline 1600"
+            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < Wave 124-F9 baseline 1950"
         )
-    if citations_checked < 2800:
+    if citations_checked < 3150:
         errors.append(
-            f"rattle-citations-regression: citations_checked={citations_checked} < Wave 124-F8 baseline 2800"
+            f"rattle-citations-regression: citations_checked={citations_checked} < Wave 124-F9 baseline 3150"
         )
 
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
