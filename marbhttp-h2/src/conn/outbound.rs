@@ -5,7 +5,7 @@ use crate::{
     error::{ErrorCode, H2Error},
     frame::{encode_data_segments, encode_frame, write_client_preface, Capsule, Frame, FrameFlags, FrameHeader, FrameSegments, FrameType, StreamPriority, FRAME_HEADER_LEN, MAX_WINDOW_SIZE, STREAM_ID_MASK},
     hpack::{HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE},
-    outbound::{write_header_frames, write_push_promise_frames, H2OutboundKind, H2OutboundMeta, H2OutboundValidator, OutboundEncoder, OutboundHeaders},
+    outbound::{write_header_block_frames, write_header_frames, H2OutboundKind, H2OutboundMeta, H2OutboundValidator, OutboundEncoder, OutboundHeaders},
     sched::{StreamInit, QUEUE_READY, QUEUE_WRITABLE},
     validate::RequestMethod,
 };
@@ -67,12 +67,17 @@ impl H2Connection {
     }
     fn open_reserved_local_slot(&mut self, slot: u32) {
         let (remote_iws, local_iws) = (self.remote_initial_window_size, self.active_initial_window_size());
-        let e = self.streams.get_slot_mut(slot);
-        let delta = (remote_iws as i64) - (e.recv_window as i64);
-        (e.send_window, e.recv_window, e.state) = (((e.send_window as i64) + delta) as i32, local_iws as i32, StreamState::HalfClosedRemote);
+        let (writable, b, ready) = {
+            let e = self.streams.get_slot_mut(slot);
+            let delta = (remote_iws as i64) - (e.recv_window as i64);
+            (e.send_window, e.recv_window, e.state) = (((e.send_window as i64) + delta) as i32, local_iws as i32, StreamState::HalfClosedRemote);
+            (e.is_writable(), e.prio_bucket(), e.is_data_ready())
+        };
         self.dec_reserved_stream(false);
         self.cold_mut().local_open_streams += 1;
-        self.queues.on_reserved_local_opened_slot(&mut self.streams, slot);
+        if writable && (self.queues.inner.is_some() || b != 6) {
+            self.queues.on_window_opened_slot(&mut self.streams, slot, b, ready);
+        }
     }
     fn send_informational_response_inner(&mut self, stream_id: u32, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
@@ -174,7 +179,7 @@ impl H2Connection {
     pub(crate) fn validate_recv_window_inc(&mut self, stream_id: u32, increment: u32) -> Result<(), H2Error> {
         ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow);
         if stream_id == 0 {
-            return crate::lifecycle::validate_window_inc(self.conn_recv_window, increment);
+            return crate::lifecycle::validate_window_inc_with_peak(self.conn_recv_window, increment, 0);
         }
         let (local_iws, pending_peak) = (self.active_initial_window_size(), self.pending_local_iws_peak_delta());
         let e = self.active_stream_mut(stream_id)?;
@@ -331,8 +336,8 @@ impl H2Connection {
                 ensure!(self.remote_goaway_last_stream_id == GOAWAY_NONE, H2Error::RefusedStream);
                 ensure!(self.is_peer_initiated(assoc_sid), H2Error::ProtocolError);
                 let assoc = self.streams.get(assoc_sid).ok_or(if self.is_known_closed(assoc_sid) { H2Error::StreamClosed } else { H2Error::ProtocolError })?;
-                ensure!(matches!(assoc.state, StreamState::Open | StreamState::HalfClosedRemote) && !assoc.is_pushed(), H2Error::ProtocolError);
-                ensure!(self.reserved_local_streams() < self.config.max_local_concurrent_streams, H2Error::MaxConcurrentStreamsExceeded);
+                ensure!(matches!(assoc.state, StreamState::Open | StreamState::HalfClosedRemote) && !assoc.has_flag(crate::sched::FLAG_PUSHED), H2Error::ProtocolError);
+                ensure!(self.cold.as_deref().map_or(0, |c| c.reserved_local_streams) < self.config.max_local_concurrent_streams, H2Error::MaxConcurrentStreamsExceeded);
                 Ok(None)
             }
             OutboundPrecond::InfoResponse { stream_id } => {
@@ -352,41 +357,24 @@ impl H2Connection {
                 let e = self.streams.get_slot(slot);
                 ensure!(e.request_method() != RequestMethod::Connect, H2Error::ProtocolError);
                 let sid = e.sid;
-                self.finish_stream_out_body(slot, sid)?;
+                self.check_stream_out_body(slot, sid, 0, true)?;
                 Ok(None)
             }
         }
     }
-    fn mark_ping_strikes_reset(&mut self) {
-        if let Some(tm) = self.timers_mut_existing() {
-            tm.reset_ping_strikes = true;
-        }
+    #[inline(always)]
+    const fn padded_wire_len(len: usize, pad_len: u8) -> usize {
+        len + if pad_len > 0 { 1 + pad_len as usize } else { 0 }
     }
-    fn write_single_headers_frame(stream_id: u32, end_stream: bool, buf: &mut [u8], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        let mut hdr = [0u8; FRAME_HEADER_LEN];
-        FrameHeader { length: (buf.len() - FRAME_HEADER_LEN) as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut hdr)?;
-        buf[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-        out.try_extend_from_slice(buf).map_err(H2Error::from)?;
-        Ok(buf.len())
-    }
-    fn header_pad_len(&mut self, block_len: usize, fixed_prefix: usize, max_f: u32) -> u8 {
-        if self.config.outbound_padding == H2PaddingPolicy::Disabled {
-            return 0;
+    fn data_pad_len(&mut self, padded: bool, chunk_len: usize, max_f: usize, rem_win: usize, rem_payload: usize) -> u8 {
+        match padded {
+            false => 0,
+            true => self.select_pad_len(chunk_len, (max_f - chunk_len).min(rem_win.saturating_sub(rem_payload))),
         }
-        let max_body = (max_f as usize).saturating_sub(fixed_prefix);
-        self.select_pad_len(fixed_prefix + block_len.min(max_body), max_body)
     }
     fn restore_padding_rng(&mut self, saved_rng: Option<u64>) {
         if let (Some(c), Some(r)) = (self.cold.as_deref_mut(), saved_rng) {
             c.padding_rng_state = r;
-        }
-    }
-    fn write_buf_headers_frame(&mut self, stream_id: u32, end_stream: bool, plen: usize, pad_len: u8, max_f: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        let ob = self.ensure_outbound();
-        if pad_len == 0 && plen <= max_f as usize {
-            Self::write_single_headers_frame(stream_id, end_stream, &mut ob.buf, out)
-        } else {
-            write_header_frames(stream_id, end_stream, &ob.buf[FRAME_HEADER_LEN..], max_f, pad_len, out)
         }
     }
     #[inline(never)]
@@ -408,15 +396,33 @@ impl H2Connection {
         let res = encoded.and_then(|(log, meta)| {
             let extra = self.check_outbound_precond(precond, meta)?;
             let plen = self.outbound.as_deref().map_or(0, |o| o.buf.len() - FRAME_HEADER_LEN);
-            let pad_len = self.header_pad_len(plen, if matches!(precond, OutboundPrecond::PushPromise { .. }) { 4 } else { 0 }, max_f);
-            let w = match precond {
-                OutboundPrecond::PushPromise { assoc_sid, promised_sid } => write_push_promise_frames(assoc_sid, promised_sid, &self.ensure_outbound().buf[FRAME_HEADER_LEN..], max_f, pad_len, out)?,
-                _ => self.write_buf_headers_frame(stream_id, end_stream, plen, pad_len, max_f, out)?,
+            let pad_len = if self.config.outbound_padding == H2PaddingPolicy::Disabled {
+                0
+            } else {
+                let prefix = if matches!(precond, OutboundPrecond::PushPromise { .. }) { 4 } else { 0 };
+                let max_body = (max_f as usize).saturating_sub(prefix);
+                self.select_pad_len(prefix + plen.min(max_body), max_body)
             };
             let ob = self.ensure_outbound();
+            let w =
+                match precond {
+                    OutboundPrecond::PushPromise { assoc_sid, promised_sid } => write_header_block_frames(assoc_sid, &ob.buf[FRAME_HEADER_LEN..], max_f, pad_len, 4, out, |header_block, end_headers| {
+                        Frame::PushPromise { stream_id: assoc_sid, end_headers, promised_stream_id: promised_sid, header_block, pad_len }
+                    })?,
+                    _ if pad_len == 0 && plen <= max_f as usize => {
+                        let mut hdr = [0u8; FRAME_HEADER_LEN];
+                        FrameHeader { length: plen as u32, frame_type: FrameType::Headers, flags: 0x04 | u8::from(end_stream), stream_id }.encode(&mut hdr)?;
+                        ob.buf[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+                        out.try_extend_from_slice(&ob.buf).map_err(H2Error::from)?;
+                        ob.buf.len()
+                    }
+                    _ => write_header_frames(stream_id, end_stream, &ob.buf[FRAME_HEADER_LEN..], max_f, pad_len, out)?,
+                };
             ob.hpack.commit_tx_log(&log);
             ob.hpack.commit_pending_size_updates();
-            self.mark_ping_strikes_reset();
+            if let Some(tm) = self.timers_mut_existing() {
+                tm.reset_ping_strikes = true;
+            }
             Ok((meta, extra, w))
         });
         if res.is_err() {
@@ -441,15 +447,8 @@ impl H2Connection {
             sid,
             StreamInit { state, expected: None, out_expected: meta.content_length, headers_received: false, local_headers_sent: true, method: meta.method, priority: meta.priority.apply(StreamPriority::DEFAULT) },
         )?;
-        if meta.is_ext_connect
-            && let Some(e) = self.streams.get_mut(sid)
-        {
-            e.set_ext_connect(true);
-            if meta.is_wt_session {
-                e.set_flag(crate::sched::FLAG_WT_SESSION, true);
-                let c = self.cold_mut();
-                c.active_wt_sessions = c.active_wt_sessions.saturating_add(1);
-            }
+        if meta.is_ext_connect {
+            self.mark_ext_connect_cold(sid, meta.is_wt_session);
         }
         Ok(sid)
     }
@@ -475,8 +474,9 @@ impl H2Connection {
         let (meta, expected, w) =
             self.validate_and_write_headers(stream_id, end_stream, H2OutboundKind::Response { informational: false, is_connect: is_c }, headers, OutboundPrecond::FinalResponse { slot_res, end_stream }, out)?;
         let (slot, _) = slot_res?;
-        self.set_stream_out_body_expected(slot, stream_id, expected);
+        self.set_cold_stream_opt(stream_id, expected, |c| &mut c.out_body_remaining);
         let e = self.streams.get_slot_mut(slot);
+        e.set_flag(crate::sched::FLAG_HAS_OUT_CL, expected.is_some());
         e.set_flag(crate::sched::FLAG_LOCAL_HDRS_SENT, true);
         if meta.status >= 300 && e.request_method() == RequestMethod::Connect {
             self.clear_connect_flags_slot(slot);
@@ -505,29 +505,34 @@ impl H2Connection {
         self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
         Ok(w)
     }
-    fn finish_data_write_core(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool) {
+    fn finish_data_write(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool, reset_ping: bool) {
+        if reset_ping && let Some(tm) = self.timers_mut_existing() {
+            tm.reset_ping_strikes = true;
+        }
         if flow_len > 0 {
             let flow = flow_len as i32;
             self.conn_send_window -= flow;
             let e = self.streams.get_slot_mut(slot);
             e.send_window -= flow;
-            let (sid, b, dep, inc) = (e.sid, e.prio_bucket(), e.send_window <= 0, e.priority().incremental);
-            if body_len > 0 {
-                self.advance_stream_out_body(slot, sid, body_len);
+            let (sid, b, dep, inc, has_cl) = (e.sid, e.prio_bucket(), e.send_window <= 0, e.priority().incremental, e.has_flag(crate::sched::FLAG_HAS_OUT_CL));
+            if body_len > 0
+                && has_cl
+                && let Some(rem) = self.cold.as_deref_mut().and_then(|c| c.out_body_remaining.get_mut(sid as u64))
+            {
+                *rem -= body_len as u64;
             }
             if !end_stream {
                 let e = self.streams.get_slot(slot);
-                let (rw, rr) = (inc && self.queues.slot_has_next::<QUEUE_WRITABLE>(slot) && e.is_linked(QUEUE_WRITABLE), inc && self.queues.slot_has_next::<QUEUE_READY>(slot) && e.is_linked(QUEUE_READY));
+                let (rw, rr) = (
+                    inc && self.queues.slot_has_next::<QUEUE_WRITABLE>(slot) && e.has_flag(crate::sched::FLAG_WRITABLE_LINKED),
+                    inc && self.queues.slot_has_next::<QUEUE_READY>(slot) && e.has_flag(crate::sched::FLAG_READY_LINKED),
+                );
                 self.queues.on_data_sent_slot(&mut self.streams, slot, b, dep, rw, rr);
             }
         }
         if end_stream {
             self.close_stream_side_slot(slot, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
         }
-    }
-    fn finish_data_write(&mut self, slot: u32, flow_len: usize, body_len: usize, end_stream: bool) {
-        self.mark_ping_strikes_reset();
-        self.finish_data_write_core(slot, flow_len, body_len, end_stream);
     }
     fn check_send_data_slot(&self, stream_id: u32, len: usize, end_stream: bool) -> Result<u32, H2Error> {
         let slot = self.writable_stream_slot(stream_id, true)?;
@@ -582,7 +587,7 @@ impl H2Connection {
         Ok(())
     }
     fn write_data_slice_frame(hdr: &[u8; FRAME_HEADER_LEN], chunks: &[&[u8]], ci: &mut usize, off: &mut usize, chunk_len: usize, pad_len: u8, out: &mut dyn ByteSink) -> Result<(), H2Error> {
-        let wire_len = chunk_len + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+        let wire_len = Self::padded_wire_len(chunk_len, pad_len);
         if let Some(dst) = out.try_claim_slice(FRAME_HEADER_LEN + wire_len) {
             dst[..FRAME_HEADER_LEN].copy_from_slice(hdr);
             let mut pos = FRAME_HEADER_LEN;
@@ -614,15 +619,14 @@ impl H2Connection {
         let (max_f, padded) = (self.effective_max_send_frame_size() as usize, self.config.outbound_padding != H2PaddingPolicy::Disabled);
         let avail_win = if padded { self.conn_send_window.min(self.streams.get_slot(slot).send_window).max(0) as usize } else { 0 };
         let saved_rng = if padded { self.cold.as_deref().map(|c| c.padding_rng_state) } else { None };
-        let est = total.max(1).div_ceil(max_f).saturating_mul(FRAME_HEADER_LEN).saturating_add(total);
-        out.reserve(est);
+        out.reserve(total.max(1).div_ceil(max_f).saturating_mul(FRAME_HEADER_LEN).saturating_add(total));
         let mut total_flow_len = 0usize;
         let write_res = write_atomic(out, |out| -> Result<(), H2Error> {
             let (mut ci, mut off, mut rem_payload, mut rem_win, mut hdr) = (0usize, 0usize, total, avail_win, [0u8; FRAME_HEADER_LEN]);
             loop {
                 let chunk_len = rem_payload.min(max_f);
-                let pad_len = if padded { self.select_pad_len(chunk_len, (max_f - chunk_len).min(rem_win.saturating_sub(rem_payload))) } else { 0 };
-                let wire_len = chunk_len + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+                let pad_len = self.data_pad_len(padded, chunk_len, max_f, rem_win, rem_payload);
+                let wire_len = Self::padded_wire_len(chunk_len, pad_len);
                 let flags = if end_stream && chunk_len == rem_payload { FrameFlags::END_STREAM } else { 0 } | if pad_len > 0 { FrameFlags::PADDED } else { 0 };
                 FrameHeader { length: wire_len as u32, frame_type: FrameType::Data, flags, stream_id }.encode(&mut hdr)?;
                 Self::write_data_slice_frame(&hdr, chunks, &mut ci, &mut off, chunk_len, pad_len, out)?;
@@ -633,7 +637,7 @@ impl H2Connection {
             }
         });
         let written = write_res.inspect_err(|_| self.restore_padding_rng(saved_rng))?;
-        self.finish_data_write(slot, total_flow_len, total, end_stream);
+        self.finish_data_write(slot, total_flow_len, total, end_stream, true);
         Ok(written)
     }
     /// Encodes `DATA` frame(s) directly from a disjoint slice chain `chunks` up to peer `max_frame_size` without intermediate allocations, deducting connection & stream send windows.
@@ -669,10 +673,9 @@ impl H2Connection {
         let (start_len, saved_rng, mut item_flow, mut item_wire) = (out.len(), if padded { self.cold.as_deref().map(|c| c.padding_rng_state) } else { None }, 0usize, 0usize);
         let res: Result<(), H2Error> = (|| {
             if to_send == 0 {
-                let pad_len = if padded { self.select_pad_len(0, max_f.min(avail_win)) } else { 0 };
+                let pad_len = self.data_pad_len(padded, 0, max_f, avail_win, 0);
                 let seg = encode_data_segments(stream_id, end_stream, &[], pad_len)?;
-                item_flow = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
-                item_wire = seg.wire_len();
+                (item_flow, item_wire) = (Self::padded_wire_len(0, pad_len), seg.wire_len());
                 out.push(seg);
                 return Ok(());
             }
@@ -685,9 +688,9 @@ impl H2Connection {
                 let mut slice = &chunk[..chunk.len().min(rem_payload)];
                 while !slice.is_empty() {
                     let (part, rest) = slice.split_at(slice.len().min(max_f));
-                    let pad_len = if padded { self.select_pad_len(part.len(), (max_f - part.len()).min(rem_win.saturating_sub(rem_payload))) } else { 0 };
+                    let pad_len = self.data_pad_len(padded, part.len(), max_f, rem_win, rem_payload);
                     let seg = encode_data_segments(stream_id, end_stream && part.len() == rem_payload, part, pad_len)?;
-                    let flow = part.len() + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+                    let flow = Self::padded_wire_len(part.len(), pad_len);
                     (item_flow, item_wire, rem_payload, rem_win, slice) = (item_flow + flow, item_wire + seg.wire_len(), rem_payload - part.len(), rem_win.saturating_sub(flow), rest);
                     out.push(seg);
                 }
@@ -699,10 +702,7 @@ impl H2Connection {
             self.restore_padding_rng(saved_rng);
             return Err(e);
         }
-        if reset_ping {
-            self.mark_ping_strikes_reset();
-        }
-        self.finish_data_write_core(slot, item_flow, to_send, end_stream);
+        self.finish_data_write(slot, item_flow, to_send, end_stream, reset_ping);
         Ok(item_wire)
     }
     /// Zero-copy vectored `DATA` encoder for `chunks`: appends [`FrameSegments`] borrowing payload slices directly, respecting `max_frame_size`, send windows, and padding policy.
@@ -722,10 +722,11 @@ impl H2Connection {
         Ok((n, self.push_vectored_data_segments((stream_id, slot), if n == 0 { &[] } else { chunks }, n, end, true, out)?))
     }
     fn finish_data_segments<'a>(&mut self, stream_id: u32, slot: u32, data: &'a [u8], end_stream: bool, max_f: usize, avail_win: usize) -> Result<FrameSegments<'a>, H2Error> {
-        let pad_len = if self.config.outbound_padding != H2PaddingPolicy::Disabled { self.select_pad_len(data.len(), (max_f - data.len()).min(avail_win.saturating_sub(data.len()))) } else { 0 };
-        let flow_len = data.len() + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+        let padded = self.config.outbound_padding != H2PaddingPolicy::Disabled;
+        let pad_len = self.data_pad_len(padded, data.len(), max_f, avail_win, data.len());
+        let flow_len = Self::padded_wire_len(data.len(), pad_len);
         let segs = encode_data_segments(stream_id, end_stream, data, pad_len)?;
-        self.finish_data_write(slot, flow_len, data.len(), end_stream);
+        self.finish_data_write(slot, flow_len, data.len(), end_stream, true);
         Ok(segs)
     }
     /// Encodes a single zero-copy vectored `DATA` frame as [`FrameSegments`] without copying `data` into a flat buffer, deducting connection and stream send windows.
@@ -743,13 +744,10 @@ impl H2Connection {
     /// When `data` is non-empty and the available send window is zero, returns `Ok((FrameSegments::empty(), 0))` (matching [`Self::send_data_partial`]) so callers can handle zero-window backpressure without erroring.
     pub fn send_data_segments_partial<'a>(&mut self, stream_id: u32, data: &'a [u8], end_stream: bool) -> Result<(FrameSegments<'a>, usize), H2Error> {
         let (slot, avail_win) = self.prepare_partial_data(stream_id, data.len(), end_stream)?;
-        let max_f = self.effective_max_send_frame_size() as usize;
-        if data.is_empty() {
-            return Ok((self.finish_data_segments(stream_id, slot, &[], end_stream, max_f, avail_win)?, 0));
-        }
-        if avail_win == 0 {
+        if !data.is_empty() && avail_win == 0 {
             return Ok((FrameSegments::empty(), 0));
         }
+        let max_f = self.effective_max_send_frame_size() as usize;
         let send_len = data.len().min(max_f).min(avail_win);
         Ok((self.finish_data_segments(stream_id, slot, &data[..send_len], end_stream && send_len == data.len(), max_f, avail_win)?, send_len))
     }
