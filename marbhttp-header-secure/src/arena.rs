@@ -8,7 +8,6 @@ use crate::{
     codec::{copy_short_inline, copy_short_padded, pack_prov, split_prefixed_string, unpack_prov16, StringCodecError, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD},
     huffman, impl_default, Header, Span,
 };
-
 const CLEAN_SPAN_NONE: Span = Span { off: u32::MAX, len: u32::MAX };
 pub(crate) const INTMAP_EMPTY: u64 = u64::MAX;
 impl_default!(FieldBlock => Self::new());
@@ -198,20 +197,13 @@ impl FieldBlock {
         self.heap_headers.clear();
         self.never_indexed_extra.clear();
     }
-    #[doc = "Returns mutable references to inline storage when neither buffer nor header list has spilled to heap."]
-    #[inline(always)]
-    pub fn inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-        self.inline_parts_inner(true)
-    }
-    #[doc = "Returns mutable references to existing inline storage without allocating a new slab when neither buffer nor header list has spilled to heap."]
-    #[inline(always)]
-    pub fn try_inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-        self.inline_parts_inner(false)
-    }
-    #[doc = "Returns mutable references to the heap byte buffer and header span vector."]
-    #[inline(always)]
-    pub fn heap_parts_mut(&mut self) -> (&mut Vec<u8>, &mut Vec<Header>) {
-        (&mut self.heap_buf, &mut self.heap_headers)
+    crate::pub_getters! {
+        #[inline(always)] inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>>  =>
+            self.inline_parts_inner(true), "Returns mutable references to inline storage when neither buffer nor header list has spilled to heap.";
+        #[inline(always)] try_inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>>  =>
+            self.inline_parts_inner(false), "Returns mutable references to existing inline storage without allocating a new slab when neither buffer nor header list has spilled to heap.";
+        #[inline(always)] heap_parts_mut(&mut self) -> (&mut Vec<u8>, &mut Vec<Header>)  =>
+            (&mut self.heap_buf, &mut self.heap_headers), "Returns mutable references to the heap byte buffer and header span vector.";
     }
     #[doc = "Returns `true` if the decoded header at `index` had the never-indexed flag set."]
     #[inline]

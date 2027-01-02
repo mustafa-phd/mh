@@ -2,6 +2,8 @@
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::*;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use crate::ensure;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! nibble_and_256 {
@@ -108,21 +110,15 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool, const IS_RESP: 
         let slm = if IS_RESP { marbhttp_header_secure::_swar::SEC_LEN_MASK_RESP } else { marbhttp_header_secure::_swar::SEC_LEN_MASK_REQ };
         let (mut sec_mask, mut sec_ok, mut us_idx) = (0u64, FUSED, usize::MAX);
         loop {
-            if pos >= total {
-                return Err(Error::Incomplete);
-            }
+            ensure!(pos < total, Error::Incomplete);
             let mut sp = pos;
             let colon_pos = simd_block_scanner!(@scan_name sc, ptr, total, sp, block_end, bad_name_mask, bad_val_mask, mask_state,
                 return Err(if hcur >= hend { Error::TooManyHeaders } else { Error::Incomplete }));
             let b = *ptr.add(colon_pos);
             if colon_pos == pos && matches!(b, b'\r' | b'\n') {
                 if b == b'\r' {
-                    if pos + 1 >= total {
-                        return Err(Error::Incomplete);
-                    }
-                    if *ptr.add(pos + 1) != b'\n' {
-                        return Err(Error::Invalid);
-                    }
+                    ensure!(pos + 1 < total, Error::Incomplete);
+                    ensure!(*ptr.add(pos + 1) == b'\n', Error::Invalid);
                     pos += 2;
                 } else {
                     if FUSED {
@@ -133,25 +129,15 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool, const IS_RESP: 
                 break;
             }
             if FUSED && b == b'_' {
-                if hcur >= hend {
-                    return Err(Error::TooManyHeaders);
-                }
+                ensure!(hcur < hend, Error::TooManyHeaders);
                 (us_idx, sec_ok, sc.4, block_end) = (hcur.offset_from(hstart) as usize, false, _mm_loadu_si128(TCHAR_A.as_ptr() as *const __m128i), 0);
                 continue;
             }
-            if colon_pos == pos {
-                return Err(Error::Invalid);
-            }
-            if hcur >= hend {
-                return Err(Error::TooManyHeaders);
-            }
-            if b != b':' {
-                return Err(Error::Invalid);
-            }
+            ensure!(colon_pos != pos, Error::Invalid);
+            ensure!(hcur < hend, Error::TooManyHeaders);
+            ensure!(b == b':', Error::Invalid);
             let mut vsp = colon_pos + 1;
-            if vsp >= total {
-                return Err(Error::Incomplete);
-            }
+            ensure!(vsp < total, Error::Incomplete);
             let (eol_pos, is_cr, next_pos) = simd_block_scanner!(@scan_value sc, ptr, total, vsp, block_end, bad_val_mask, mask_state,
                 return Err(Error::Incomplete), |_at| return Err(Error::Incomplete));
             if FUSED {
@@ -180,13 +166,9 @@ macro_rules! for_each_header_block_sse42 {
         while $pos < he {
             let mut sp = $pos;
             let $cp = simd_block_scanner!(@scan_name sc, $ptr, he, sp, be, bn, bv, ms, return Err(Error::Invalid));
-            if $cp == $pos || *$ptr.add($cp) != b':' {
-                return Err(Error::Invalid);
-            }
+            ensure!($cp != $pos && *$ptr.add($cp) == b':', Error::Invalid);
             let mut vsp = $cp + 1;
-            if vsp >= he {
-                return Err(Error::Invalid);
-            }
+            ensure!(vsp < he, Error::Invalid);
             let ($le, _, next_pos) = simd_block_scanner!(@scan_value sc, $ptr, he, vsp, be, bv, ms, return Err(Error::Invalid), |_cr| return Err(Error::Invalid));
             $body;
             $pos = next_pos;
@@ -206,9 +188,7 @@ pub(crate) unsafe fn parse_header_block_sse42(sl: &[u8], hs: usize, out: &mut [H
     // SAFETY: caller verified SSE4.2 (implying SSSE3) support and `sl.len() >= 16` with `hs < sl.len()`.
     unsafe {
         for_each_header_block_sse42!(sl, hs, |ptr, pos, cp, le| {
-            if slot >= out.len() {
-                return Err(Error::TooManyHeaders);
-            }
+            ensure!(slot < out.len(), Error::TooManyHeaders);
             let (vs, ve) = trim_ows_fast::<false>(ptr, cp, le);
             out[slot] = Header { name: Span { off: pos as u32, len: (cp - pos) as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } };
             record_known_header_slot(idx, core::slice::from_raw_parts(ptr.add(pos), cp - pos), slot);

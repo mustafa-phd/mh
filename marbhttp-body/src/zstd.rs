@@ -2256,11 +2256,12 @@ struct FseSymEnc {
     nb_hi: u8,
 }
 const EMPTY_FSE_SYM_ENC: FseSymEnc = FseSymEnc { base_offset: 0, p: 0, split: 0, nb_lo: 0, nb_hi: 0 };
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 struct FseEncTable<const SYMS: usize, const SIZE: usize> {
-    acc_log: u8,
     states: [u16; SIZE],
     syms: [FseSymEnc; SYMS],
+    acc_log: u8,
 }
 #[inline(always)]
 fn build_huff_rank_idx(rank_count: &[usize; 13], max_bits: u8) -> Option<[usize; 13]> {
@@ -2460,6 +2461,7 @@ enum ZstdEncState {
     Done,
     Errored(CE),
 }
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 struct EncHuffTable {
     codes: [u16; 256],
@@ -3349,15 +3351,20 @@ impl ZstdEncInner {
             out.push_slice(literals);
         }
     }
-    fn emit_compressed_block_predef<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, out: &mut W) {
+    #[inline(always)]
+    fn emit_block_literals<W: super::BitOut>(literals: &[u8], level: super::CompressionLevel, prev_huff: Option<&EncHuffTable>, huff_tmp: &mut Vec<u8>, out: &mut W) -> Option<EncHuffTable> {
         if literals.len() >= level.zstd_huff_min_literals()
             && Self::is_all_same(literals).is_none()
-            && let Some(hdr_start) = try_build_huff_literals(literals, huff_tmp)
+            && let Some((hdr_start, new_huff)) = try_build_huff_literals_with_prev(literals, prev_huff, huff_tmp)
         {
             out.push_slice(&huff_tmp[hdr_start..]);
-        } else {
-            Self::emit_raw_or_rle_literals(literals, out);
+            return new_huff;
         }
+        Self::emit_raw_or_rle_literals(literals, out);
+        None
+    }
+    fn emit_compressed_block_predef<W: super::BitOut>(literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, out: &mut W) {
+        let _ = Self::emit_block_literals(literals, level, None, huff_tmp, out);
         Self::emit_sequences_predefined(seqs, out);
     }
     #[inline(never)]
@@ -3367,17 +3374,9 @@ impl ZstdEncInner {
     ) -> ZstdEntropyUpdate {
         let mut upd = ZstdEntropyUpdate::none();
         // 1. Literals section (RLE if all identical and >= 4 bytes, Treeless/Huffman if profitable, else Raw)
-        if literals.len() >= level.zstd_huff_min_literals()
-            && Self::is_all_same(literals).is_none()
-            && let Some((hdr_start, new_huff)) = try_build_huff_literals_with_prev(literals, prev_entropy.huff, huff_tmp)
-        {
-            out.extend_from_slice(&huff_tmp[hdr_start..]);
-            if let Some(h) = new_huff {
-                staging.get_or_insert_with(Default::default).huff = Some(h);
-                upd.huff = true;
-            }
-        } else {
-            Self::emit_raw_or_rle_literals(literals, out);
+        if let Some(h) = Self::emit_block_literals(literals, level, prev_entropy.huff, huff_tmp, out) {
+            staging.get_or_insert_with(Default::default).huff = Some(h);
+            upd.huff = true;
         }
         // 2. Sequences section
         let try_adaptive = level.zstd_use_adaptive_fse();
@@ -3460,21 +3459,30 @@ impl ZstdEncInner {
         }
         self.hc.slide_window_tracked(&mut self.window, &mut self.block_start, &mut self.win_base, &mut self.dict_slid, 1usize << window_log);
     }
-    fn write_oneshot_raw_or_rle_direct(src: &[u8], fcs_val: u64, checksum: bool, is_rle: bool, dst: &mut [u8]) -> usize {
-        let mut p = ZstdEncoder::write_oneshot_frame_header(dst, fcs_val, checksum);
-        dst[p..p + 3].copy_from_slice(&encode_block_header(true, u32::from(is_rle), src.len()));
-        p += 3;
-        if is_rle {
-            (dst[p], p) = (src[0], p + 1);
-        } else {
-            dst[p..p + src.len()].copy_from_slice(src);
-            p += src.len();
-        }
+    #[inline(always)]
+    fn finish_oneshot_frame(src: &[u8], mut pos: usize, checksum: bool, dst: &mut [u8]) -> usize {
         if checksum {
-            dst[p..p + 4].copy_from_slice(&XxHash64::hash_u32(src).to_le_bytes());
-            p += 4;
+            dst[pos..pos + 4].copy_from_slice(&XxHash64::hash_u32(src).to_le_bytes());
+            pos += 4;
         }
-        p
+        pos
+    }
+    #[inline(always)]
+    fn write_oneshot_raw_block(src: &[u8], p: usize, dst: &mut [u8]) -> usize {
+        dst[p..p + 3].copy_from_slice(&encode_block_header(true, 0, src.len()));
+        dst[p + 3..p + 3 + src.len()].copy_from_slice(src);
+        p + 3 + src.len()
+    }
+    fn write_oneshot_raw_or_rle_direct(src: &[u8], fcs_val: u64, checksum: bool, is_rle: bool, dst: &mut [u8]) -> usize {
+        let p = ZstdEncoder::write_oneshot_frame_header(dst, fcs_val, checksum);
+        let end_pos = if is_rle {
+            dst[p..p + 3].copy_from_slice(&encode_block_header(true, 1, src.len()));
+            dst[p + 3] = src[0];
+            p + 4
+        } else {
+            Self::write_oneshot_raw_block(src, p, dst)
+        };
+        Self::finish_oneshot_frame(src, end_pos, checksum, dst)
     }
     fn emit_oneshot_compressed_direct(
         src: &[u8], fcs_val: u64, level: super::CompressionLevel, checksum: bool, (anchor, matched_bytes): (usize, usize), (literals, seqs, huff_tmp): (&mut Vec<u8>, &[ZstdSeq], &mut Vec<u8>), dst: &mut [u8],
@@ -3508,15 +3516,9 @@ impl ZstdEncInner {
             end_pos = p + 3 + hlen + 1;
         }
         if end_pos == 0 {
-            dst[p..p + 3].copy_from_slice(&encode_block_header(true, 0, src.len()));
-            dst[p + 3..p + 3 + src.len()].copy_from_slice(src);
-            end_pos = p + 3 + src.len();
+            end_pos = Self::write_oneshot_raw_block(src, p, dst);
         }
-        if checksum {
-            dst[end_pos..end_pos + 4].copy_from_slice(&XxHash64::hash_u32(src).to_le_bytes());
-            end_pos += 4;
-        }
-        end_pos
+        Self::finish_oneshot_frame(src, end_pos, checksum, dst)
     }
     fn drain_out(&mut self, output: &mut [u8], out_pos: &mut usize) {
         drain_vec_out(&mut self.out_buf, &mut self.out_pos, output, out_pos);

@@ -1,7 +1,4 @@
 //! Zero-copy, `no_std`, allocation-free RFC 9842 Compression Dictionary Transport header codecs
-//! (`Use-As-Dictionary`, `Available-Dictionary`, and `Dictionary-ID`) built on [`crate::sfv`].
-//!
-//! All headers in this module use [`TypedHeaderName::Custom`] so [`crate::KnownHeader::COUNT`] remains unchanged.
 //!
 //! ```
 //! use marbhttp_header_secure::compression_dict::{AvailableDictionary, DictionaryId, UseAsDictionary};
@@ -21,13 +18,9 @@
 //! assert_eq!(did.id, b"app-v1");
 //! ```
 
-use crate::{
-    base64, doc_err_enum, ensure,
-    sfv::{self, BareItem, InnerList, InnerListIter, SfvError},
-    sink::{stage_atomic, write_atomic_slice, write_wrapped_slice},
-    trim_ows, ByteSink, TypedHeaderName,
-};
-
+use crate::sfv::{self, BareItem, InnerList, InnerListIter, SfvError};
+use crate::sink::{stage_atomic, write_atomic_slice, write_wrapped_slice};
+use crate::{base64, doc_err_enum, ensure, trim_ows, ByteSink, TypedHeaderName};
 /// Maximum `id` string length permitted by RFC 9842 §2.1.3 / §2.3 (1024 bytes).
 pub const MAX_DICTIONARY_ID_LEN: usize = 1024;
 doc_err_enum! {
@@ -45,16 +38,7 @@ doc_err_enum! {
     }
 }
 crate::impl_from_sink_overflow!(CompressionDictError => Overflow);
-impl From<SfvError> for CompressionDictError {
-    #[inline]
-    fn from(e: SfvError) -> Self {
-        match e {
-            SfvError::Overflow => Self::Overflow,
-            SfvError::NumberOutOfRange | SfvError::InvalidValue => Self::InvalidValue,
-            _ => Self::InvalidSyntax,
-        }
-    }
-}
+crate::impl_from!(SfvError => CompressionDictError: |e| match e { SfvError::Overflow => Self::Overflow, SfvError::NumberOutOfRange | SfvError::InvalidValue => Self::InvalidValue, _ => Self::InvalidSyntax });
 /// Zero-copy iterator over `match-dest` destination strings in [`UseAsDictionary`].
 #[derive(Clone, Debug)]
 pub struct MatchDestIter<'a> {
@@ -99,10 +83,8 @@ impl<'a> UseAsDictionary<'a> {
     #[inline(always)] const fn new(match_pattern: &'a [u8]) -> Self =>
                 Self { match_pattern, match_dest: None, id: None, dict_type: None, raw_wire_fields: 0 }, "Creates a new [`UseAsDictionary`] with the required `match` URL pattern and all optional fields unset.";
     }
-    #[doc = "Transactionally encodes this [`UseAsDictionary`] header into `out`."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CompressionDictError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+    crate::pub_getters! {
+        "Transactionally encodes this [`UseAsDictionary`] header into `out`." => sink encode(&self, out) -> Result<usize, CompressionDictError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     #[doc = "Sets the optional `id` member."]
     #[inline]
@@ -285,9 +267,6 @@ pub const DEFAULT_MAX_PATTERN_LEN: usize = 2048;
 crate::doc_struct! {
     /// RFC 9842 §2.1 / §4.1 Compression Dictionary matching policy.
     ///
-    /// Evaluates whether a stored dictionary described by [`UseAsDictionary`] is eligible for a request target under same-origin enforcement, `type=raw` filtering, `match-dest` Fetch
-    /// destination matching, and bounded wildcard URL pattern matching (`*`).
-    ///
     /// ```
     /// use marbhttp_header_secure::compression_dict::{DictionaryMatchPolicy, UseAsDictionary};
     ///
@@ -320,8 +299,6 @@ impl DictionaryMatchPolicy {
         with_max_pattern_len(max_len: usize) => max_pattern_len = max_len,
     }
     /// Returns `true` if `request_dest` satisfies `dict`'s `match-dest` filter (RFC 9842 §2.1.2).
-    ///
-    /// An omitted or empty `match-dest` matches every destination.
     #[inline]
     pub fn matches_dest(&self, dict: &UseAsDictionary<'_>, request_dest: Option<&[u8]>) -> bool {
         let mut iter = dict.match_dest_iter();
@@ -334,8 +311,6 @@ impl DictionaryMatchPolicy {
         sfv::unescaped_string_eq(first, dest) == Ok(true) || iter.any(|d| sfv::unescaped_string_eq(d, dest) == Ok(true))
     }
     /// Matches `target` against `pattern` supporting `*` wildcards in O(N + M) time and O(1) space.
-    ///
-    /// Rejects patterns containing unescaped custom URLPattern regex groups `(...)` per RFC 9842 §2.1.1.
     #[inline]
     pub fn matches_url_pattern(&self, pattern: &[u8], target: &[u8]) -> bool {
         crate::ret_if!(pattern.is_empty() || pattern.len() > self.max_pattern_len || has_custom_regex_group(pattern), false);
@@ -359,8 +334,7 @@ impl DictionaryMatchPolicy {
     #[cold]
     #[inline(never)]
     fn matches_request_resolve_relative(&self, pat_path_raw: &[u8], pat_query: Option<&[u8]>, dict_uri: &[u8], req_path: &[u8], req_query: Option<&[u8]>) -> bool {
-        let mut resolved_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
-        let dict_path = extract_path_and_query_parts(strip_fragment(dict_uri)).0;
+        let (mut resolved_buf, dict_path) = (crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new(), extract_path_and_query_parts(strip_fragment(dict_uri)).0);
         let dir_end = dict_path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
         let dir = if dir_end > 0 { &dict_path[..dir_end] } else { b"/".as_slice() };
         crate::ret_if!(!resolve_path_into(dir, pat_path_raw, crate::uri::slice_has_dot_segment(pat_path_raw), &mut resolved_buf), false);
@@ -415,10 +389,6 @@ impl DictionaryMatchPolicy {
         self.matches_request_paths(pat_path_raw, pat_query, dict_uri, req_path_raw, req_query)
     }
     /// Evaluates whether `dict` (served from `dict_uri`) matches `request_uri` and `request_dest`.
-    ///
-    /// Resolves relative `match` URL patterns against `dict_uri`, normalizes authority-only and full URIs per RFC 9842 §2.1.1 / RFC 3986, enforces same-origin and custom-regex-group rejection,
-    /// handles optional URLPattern query matching, and executes wildcard matching in strictly linear O(N + M) time using a zero-allocation stack fast path (`<= 2048` bytes) with `alloc` fallback
-    /// for longer inputs.
     pub fn matches_request(&self, dict: &UseAsDictionary<'_>, dict_uri: &[u8], request_uri: &[u8], request_dest: Option<&[u8]>) -> bool {
         crate::ret_if!(!self.is_supported_type(dict) || !self.matches_dest(dict, request_dest), false);
         crate::ret_if!(self.require_same_origin && crate::redirect::same_origin(dict_uri, request_uri) != Ok(true), false);
@@ -580,8 +550,7 @@ fn wildcard_match_linear(pattern: &[u8], text: &[u8]) -> bool {
     };
     let prefix = &pattern[..first_star];
     crate::ret_if!(!text.starts_with(prefix), false);
-    let mut rem_text = &text[prefix.len()..];
-    let mut last_star = pattern.len();
+    let (mut rem_text, mut last_star) = (&text[prefix.len()..], pattern.len());
     while last_star > first_star {
         last_star -= 1;
         crate::brk_if!(pattern[last_star] == b'*');
@@ -592,10 +561,7 @@ fn wildcard_match_linear(pattern: &[u8], text: &[u8]) -> bool {
     crate::ret_if!(first_star == last_star, true);
     let mut middle = &pattern[first_star + 1..last_star];
     while !middle.is_empty() {
-        let (seg, next_mid) = match crate::_swar::find_byte_swar(middle, b'*') {
-            Some(i) => (&middle[..i], &middle[i + 1..]),
-            None => (middle, b"".as_slice()),
-        };
+        let (seg, next_mid) = crate::_swar::find_byte_swar(middle, b'*').map_or((middle, b"".as_slice()), |i| (&middle[..i], &middle[i + 1..]));
         middle = next_mid;
         crate::cont_if!(seg.is_empty());
         let Some(pos) = find_subslice_two_way(rem_text, seg) else {
@@ -610,13 +576,11 @@ fn wildcard_match_linear(pattern: &[u8], text: &[u8]) -> bool {
 fn maximal_suffix<const REVERSE: bool>(needle: &[u8]) -> (usize, usize) {
     let (mut ms, mut j, mut k, mut p) = (usize::MAX, 0usize, 1usize, 1usize);
     while j + k < needle.len() {
-        let a = needle[j + k];
-        let b = needle[ms.wrapping_add(k)];
+        let (a, b) = (needle[j + k], needle[ms.wrapping_add(k)]);
         let lt = if REVERSE { a > b } else { a < b };
         if lt {
             j += k;
-            k = 1;
-            p = j.wrapping_sub(ms);
+            (k, p) = (1, j.wrapping_sub(ms));
         } else if a == b {
             if k != p {
                 k += 1;
@@ -626,8 +590,7 @@ fn maximal_suffix<const REVERSE: bool>(needle: &[u8]) -> (usize, usize) {
             }
         } else {
             ms = j;
-            j = ms.wrapping_add(1);
-            k = 1;
+            (j, k) = (ms.wrapping_add(1), 1);
             p = 1;
         }
     }
@@ -646,9 +609,7 @@ fn find_subslice_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if !is_periodic {
         period = split.max(n - split) + 1;
     }
-    let mut pos = 0usize;
-    let mut memory = 0usize;
-    let limit = haystack.len() - n;
+    let (mut pos, mut memory, limit) = (0usize, 0usize, haystack.len() - n);
     while pos <= limit {
         let mut i = split.max(memory);
         while i < n && needle[i] == haystack[pos + i] {

@@ -168,6 +168,11 @@ macro_rules! def_avx2_fn {
         cfg_tier!(avx2 def_avx2_fn!(@emit #[cfg_attr(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline(always))] fn $name $([$($g)*])? ($($args)*) -> $ret { $($body)* }););
     };
 }
+#[cfg(any(
+    not(target_arch = "x86_64"),
+    feature = "simd-tier-override",
+    not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))
+))]
 macro_rules! dispatch_avx2 {
     (@u $call:expr) => {{
         // SAFETY: AVX2+BMI1+BMI2 verified at compile time or via `feature_bits()`.
@@ -612,8 +617,12 @@ macro_rules! dispatch_batch_simd {
             },
             x86_avx2: $scalar, x86_sse42: dispatch_sse42!(@u $s42),
             x86_none: if feature_bits() & FEAT_SSE42 != 0 { dispatch_sse42!(@u $s42) } else { $scalar },
-            // SAFETY: NEON is baseline on aarch64 and verified by `allow_neon_fast()`.
-            aarch64: if allow_neon_fast() { unsafe { $neon } } else { $scalar },
+            aarch64: if allow_neon_fast() {
+                // SAFETY: NEON is baseline on aarch64 and verified by `allow_neon_fast()`.
+                unsafe { $neon }
+            } else {
+                $scalar
+            },
             other: $scalar,
         }
     };
@@ -799,7 +808,6 @@ def_batch_dispatch_pair!(
 );
 /// # Safety
 /// Every element in `slice` must be initialized.
-#[cfg(any(target_arch = "x86_64", kani))]
 #[inline(always)]
 pub(crate) unsafe fn assume_init_slice<T>(slice: &[MaybeUninit<T>]) -> &[T] {
     // SAFETY: Caller guarantees all elements of `slice` are initialized; `MaybeUninit<T>` has the same layout as `T`.
@@ -815,7 +823,7 @@ pub(crate) unsafe fn assume_init_slice_mut<T>(slice: &mut [MaybeUninit<T>]) -> &
 #[cfg(target_arch = "x86_64")]
 #[cold]
 #[inline(never)]
-pub(crate) fn parse_secure_native_bail<const IS_RESP: bool>(pre: &[u8], headers: &mut [MaybeUninit<Header>], count: &mut usize, (line_start, written, mut sec_mask): (usize, usize, u64)) -> Option<(usize, usize, u64)> {
+pub(crate) fn parse_secure_native_bail<const IS_RESP: bool>(pre: &[u8], headers: &mut [MaybeUninit<Header>], count: &mut usize, (line_start, written, sec_mask): (usize, usize, u64)) -> Option<(usize, usize, u64)> {
     let cap = headers.len();
     if written <= cap
         && line_start < pre.len()
@@ -825,13 +833,11 @@ pub(crate) fn parse_secure_native_bail<const IS_RESP: bool>(pre: &[u8], headers:
         // SAFETY: `swar_parse_headers_into_track_us` initialized `headers[written..cnt]`.
         let tail = unsafe { assume_init_slice(&headers[written..cnt]) };
         if strict_crlf && us_idx == more && cnt <= 64 && end <= MAX_SECURE_NATIVE_TOTAL && tail.iter().all(|h| h.name.len <= 63) {
-            for (j, h) in tail.iter().enumerate() {
+            let extra = tail.iter().enumerate().fold(0u64, |m, (j, h)| {
                 let name = h.name.as_slice(pre);
-                if !name.is_empty() && sec_first_hit::<IS_RESP>(name.len(), name[0]) {
-                    sec_mask |= 1u64 << (written + j);
-                }
-            }
-            return Some((end, cnt, sec_mask));
+                m | (u64::from(!name.is_empty() && sec_first_hit::<IS_RESP>(name.len(), name[0])) << (written + j))
+            });
+            return Some((end, cnt, sec_mask | extra));
         }
         *count = (*count).min(cap).max(cnt);
         return None;
@@ -1001,9 +1007,8 @@ pub(crate) fn dispatch_parse_headers_compat<'b>(buf: &'b [u8], dst: &mut [crate:
     if buf.len() >= 16 {
         let r = headers.as_mut_ptr_range();
         let (hs, he) = (r.start.cast::<crate::Header<'b>>(), r.end.cast::<crate::Header<'b>>());
-        let res = try_x86_64_simd!(Some(parse_headers_avx512_compat(buf, 0, hs, he)), (buf.len() >= 32).then(|| parse_headers_avx2_compat(buf, 0, hs, he)), None);
-        if let Some(r) = res {
-            return r.map_err(|(e, written)| {
+        if let Some(res) = try_x86_64_simd!(Some(parse_headers_avx512_compat(buf, 0, hs, he)), (buf.len() >= 32).then(|| parse_headers_avx2_compat(buf, 0, hs, he)), None) {
+            return res.map_err(|(e, written)| {
                 restore_compat_written(headers, (written as u64) << 16);
                 e
             });

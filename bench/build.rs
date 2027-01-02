@@ -917,6 +917,10 @@ fn normalize_rattle_for_clippy(src: &str) -> String {
         .replace(".len() == 0", ".is_empty()")
         .replace("((cmf << 8) + flg) % 31 != 0", "!((cmf << 8) + flg).is_multiple_of(31)")
         .replace("((cmf * 256) + flg) % 31 != 0", "!((cmf * 256) + flg).is_multiple_of(31)")
+        .replace("return (err << 40) | 0;", "return err << 40;")
+        .replace("let pid = (id_b & 0x3F) as u8;", "let pid = id_b & 0x3F;")
+        .replace("} else if token[0] == 116 {\n        502 // tls_*\n    } else if token[0] == 104 {\n        502 // http_*", "} else if token[0] == 116 || token[0] == 104 {\n        502 // tls_* / http_*")
+        .replace("(y % 4 == 0 && y % 100 != 0) || y % 400 == 0", "(y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)")
         .replace(
             "if c >= win_size {\n            fill = win_size;\n            slides += 1;\n        } else if fill + c > win_size {\n            fill = win_size;\n            slides += 1;",
             "if c >= win_size || fill + c > win_size {\n            fill = win_size;\n            slides += 1;",

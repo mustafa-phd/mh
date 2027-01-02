@@ -1,6 +1,5 @@
 //! RFC 9651 Structured Field Values (`sfv`) and RFC 9218 §4 HTTP Extensible Priority parser and encoder.
 //!
-//! # Examples
 //! ```
 //! use marbhttp_header_secure::{ExtensiblePriority, SliceSink};
 //! let p = ExtensiblePriority::parse(b"u=1, i").unwrap();
@@ -23,7 +22,6 @@ pub mod sfv {
         _swar, base64, doc_enum, ensure, impl_error_display, lower_hex_nibble, read_le_u64, scan_clean_quoted, sink::write_atomic, split_byte_swar, swar_bad_alnum8, swar_bad_vchar8, swar_out8, write_i64_sink,
         write_quoted_escaped, ByteSink, Utf8ByteStepper, CF_SFV_B64, CF_SFV_KEY, CF_SFV_TOKEN, CHAR_FLAGS,
     };
-
     pub(crate) const MAX_INT: i64 = 999_999_999_999_999;
     pub(crate) const MIN_INT: i64 = -MAX_INT;
     doc_enum! {
@@ -366,8 +364,7 @@ pub mod sfv {
     }
     #[inline(never)]
     fn parse_int_or_dec<'a, const VALIDATE: bool>(s: &'a [u8], i: &mut usize, allow_dec: bool) -> Result<BareItem<'a>, SfvError> {
-        let len = s.len();
-        let neg = s.get(*i) == Some(&b'-');
+        let (len, neg) = (s.len(), s.get(*i) == Some(&b'-'));
         if neg {
             *i += 1;
         }
@@ -995,11 +992,8 @@ pub mod sfv {
     impl<'a> InnerList<'a> {
         crate::pub_getters! {
             "Returns a zero-copy iterator over [`Item`] members of this inner list." => const iter(&self) -> InnerListIter<'a> = InnerListIter { raw: self.inner, pos: 0 };
-        }
-        #[doc = "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings."]
-        #[inline]
-        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+            "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings." =>
+                sink encode(&self, out) -> Result<usize, SfvError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
         }
         #[inline(never)]
         fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SfvError> {
@@ -1033,10 +1027,8 @@ pub mod sfv {
     }
     impl core::iter::FusedIterator for InnerListIter<'_> {}
     impl<'a> BareItem<'a> {
-        #[doc = "Transactionally serializes this [`BareItem`] into `out`."]
-        #[inline]
-        pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_bare_item(*self, s))
+        crate::pub_getters! {
+            "Transactionally serializes this [`BareItem`] into `out`." => sink encode(&self, out) -> Result<usize, SfvError>  = write_atomic(&mut crate::sink::DynSinkRef(out), |s| write_bare_item(*self, s));
         }
         #[inline(always)]
         pub(crate) const fn as_bool(self) -> Option<bool> {
@@ -1127,15 +1119,11 @@ pub mod sfv {
                 Ok(())
             })
         }
-        #[doc = "Transactionally serializes this [`Item`] (escaping [`BareItem::String`]) and its canonical parameters into `out`."]
-        #[inline]
-        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            self.encode_impl::<false>(&mut crate::sink::DynSinkRef(out))
-        }
-        #[doc = "Transactionally serializes a parsed [`Item`] in canonical RFC 9651 form without double-escaping [`BareItem::String`]."]
-        #[inline]
-        pub fn encode_parsed<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
-            self.encode_impl::<true>(&mut crate::sink::DynSinkRef(out))
+        crate::pub_getters! {
+            "Transactionally serializes this [`Item`] (escaping [`BareItem::String`]) and its canonical parameters into `out`." =>
+                sink encode(&self, out) -> Result<usize, SfvError>  = self.encode_impl::<false>(&mut crate::sink::DynSinkRef(out));
+            "Transactionally serializes a parsed [`Item`] in canonical RFC 9651 form without double-escaping [`BareItem::String`]." =>
+                sink encode_parsed(&self, out) -> Result<usize, SfvError>  = self.encode_impl::<true>(&mut crate::sink::DynSinkRef(out));
         }
     }
     impl ListMember<'_> {
@@ -1516,11 +1504,7 @@ impl UploadLimit {
     crate::pub_getters! {
         #[inline(always)] const fn new() -> Self =>
             Self { max_size: None, min_size: None, expires: None, max_append_size: None, min_append_size: None }, "Creates an empty [`UploadLimit`] with all fields unset.";
-    }
-    #[doc = "Transactionally encodes this [`UploadLimit`] dictionary into `out`."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, sfv::SfvError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+        "Transactionally encodes this [`UploadLimit`] dictionary into `out`." => sink encode(&self, out) -> Result<usize, sfv::SfvError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     crate::const_setters! {
         /// Sets the `max-size` member.
@@ -1600,8 +1584,7 @@ fn parse_sfv_nonneg_int(input: &[u8]) -> Result<u64, sfv::SfvError> {
     let s = crate::trim_ows(input);
     crate::ensure!(!s.is_empty(), sfv::SfvError::InvalidSyntax);
     if s.len() <= 15 {
-        let mut val = 0u64;
-        let mut all_digits = true;
+        let (mut val, mut all_digits) = (0u64, true);
         for &b in s {
             let d = b.wrapping_sub(b'0');
             if d > 9 {

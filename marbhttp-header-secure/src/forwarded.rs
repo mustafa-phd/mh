@@ -8,13 +8,9 @@
 //! assert_eq!(parse_x_forwarded_for(b"192.0.2.1, ::1").count(), 2);
 //! ```
 
-use crate::{
-    _swar, bail_if, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, is_tchar_byte, read_le_u64, scan_quoted_checked, scan_tchar_end, skip_ows, split_byte_swar, trim_ows,
-    unescape_quoted_to_sink,
-    uri::{self, Authority},
-    write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, Span, StreamCursor,
-};
-
+use crate::uri::{self, Authority};
+use crate::{_swar, bail_if, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, is_tchar_byte, read_le_u64};
+use crate::{scan_quoted_checked, scan_tchar_end, skip_ows, split_byte_swar, trim_ows, unescape_quoted_to_sink, write_quoted_escaped, write_raw_quoted, write_u64_sink, ByteSink, Span, StreamCursor};
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
 pub const MAX_FORWARDED_EXTENSIONS: usize = 8;
 doc_enum! { /// Error returned when parsing or formatting `Forwarded`, `X-Forwarded-*`, or `Via` headers.
@@ -114,9 +110,7 @@ macro_rules! def_ip_cidr {
             #[doc = "Creates a CIDR block from raw big-endian octets and `prefix_len`, masking host bits."]
             #[inline]
             pub const fn new(octets: [u8; $octets], prefix_len: u8) -> Result<Self, ForwardedError> {
-                if prefix_len > $max {
-                    return Err(ForwardedError::InvalidCidr);
-                }
+                crate::bail_if!(prefix_len > $max, ForwardedError::InvalidCidr);
                 let mask = if prefix_len == 0 { 0 } else { <$bits>::MAX << ($max - prefix_len) };
                 Ok(Self { network: <$bits>::from_be_bytes(octets) & mask, mask, prefix_len })
             }
@@ -211,8 +205,7 @@ pub fn parse_ipv6_addr(s: &[u8]) -> Option<core::net::Ipv6Addr> {
     let (mut head_len, mut tail_start, mut i) = (0usize, None::<usize>, 0usize);
     if s[0] == b':' {
         crate::ret_if!(s[1] != b':', None);
-        tail_start = Some(0);
-        i = 2;
+        (tail_start, i) = (Some(0), 2);
         crate::ret_if!(i == len, Some(core::net::Ipv6Addr::from(groups)));
     }
     while i < len {
@@ -597,11 +590,8 @@ crate::pub_getters! {
     "Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]." => const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> = ForwardedIter(StreamCursor::new(input));
     "Parses an `X-Forwarded-For` header value into a zero-copy iterator of validated IP hops." => const fn parse_x_forwarded_for(input: &[u8]) -> XForwardedForIter<'_> = XForwardedForIter(StreamCursor::new(input));
     "Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]." => const fn parse_via(input: &[u8]) -> ViaIter<'_> = ViaIter(StreamCursor::new(input));
-}
-#[doc = "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`."]
-#[inline]
-pub fn encode_x_forwarded_proto<S: ByteSink + ?Sized>(proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
-    crate::sink::write_atomic_slice(out, parse_x_forwarded_proto(proto)?)
+    "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`." =>
+        fn encode_x_forwarded_proto[S: crate::ByteSink + ?Sized](proto: &[u8], out: &mut S) -> Result<usize, ForwardedError>  = crate::sink::write_atomic_slice(out, parse_x_forwarded_proto(proto)?);
 }
 #[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."]
 #[inline]
@@ -700,8 +690,6 @@ where
     Ok(last_untrusted)
 }
 /// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass and returns the rightmost IP hop for which `is_trusted(ip)` returns `false`.
-///
-/// Returns `Ok(None)` when every hop is trusted, `Err(ForwardedError::Empty)` when no headers or an empty header value is supplied, or `Err(ForwardedError::InvalidNode)` if any hop is malformed.
 pub fn resolve_x_forwarded_for_client_by<'a, I>(headers: I, mut is_trusted: impl FnMut(&'a [u8]) -> bool) -> Result<Option<&'a [u8]>, ForwardedError>
 where
     I: IntoIterator<Item = &'a [u8]>,
@@ -709,11 +697,6 @@ where
     resolve_rightmost_untrusted(headers, parse_x_forwarded_for, Some, |ip| is_trusted(ip))
 }
 /// Validates all hops across multiple `X-Forwarded-For` header values in a single zero-allocation pass and returns the rightmost IP hop not matching any CIDR in `trusted_cidrs`.
-///
-/// Scans each header right-to-left, parsing each rightmost hop once until the rightmost untrusted hop is found, and only syntax-validating remaining attacker-controlled prefix hops without redundant
-/// IP parsing or CIDR checks.
-///
-/// Returns `Ok(None)` when every hop matches a trusted CIDR, `Err(ForwardedError::Empty)` when no headers or an empty header value is supplied, or `Err(ForwardedError::InvalidNode)` on malformed hops.
 #[inline]
 pub fn resolve_x_forwarded_for_client_cidrs<'a, I>(headers: I, trusted_cidrs: &[IpCidr]) -> Result<Option<&'a [u8]>, ForwardedError>
 where
@@ -751,8 +734,7 @@ where
 }
 #[inline]
 fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let mut i = s.len();
-    let mut in_quote = false;
+    let (mut i, mut in_quote) = (s.len(), false);
     while i > 0 {
         if !in_quote {
             while i >= 8 {
@@ -783,22 +765,13 @@ fn rsplit_forwarded_comma(s: &[u8]) -> (&[u8], Option<&[u8]>) {
     (s, None)
 }
 /// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass and returns the rightmost `for=` [`NodeId`] for which `is_trusted(node_id)` returns `false`.
-///
-/// Elements without a `for=` parameter are still syntax-validated and skipped when selecting the client node. Returns `Ok(None)` when all `for=` nodes are trusted (or no `for=` parameters were present),
-/// `Err(ForwardedError::Empty)` when no headers or an empty header value is supplied, or an error on malformed syntax/nodes.
 pub fn resolve_forwarded_client_by<'a, I>(headers: I, mut is_trusted: impl FnMut(NodeId<'a>) -> bool) -> Result<Option<NodeId<'a>>, ForwardedError>
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
     resolve_rightmost_untrusted(headers, parse_forwarded, |el| el.for_node.map(|n| n.id), |id| is_trusted(*id))
 }
-/// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass
-/// and returns the rightmost `for=` [`NodeId`] whose IP address does not match any CIDR in `trusted_cidrs`.
-///
-/// Scans each header right-to-left, parsing each rightmost `for=` node once until the rightmost untrusted
-/// hop is found, and only syntax-validating remaining attacker-controlled prefix elements without redundant IP parsing or CIDR checks.
-///
-/// Non-IP nodes (`NodeId::Unknown` and `NodeId::Obfuscated`) never match an IP CIDR and are treated as untrusted. Returns `Ok(None)` when all `for=` nodes match a trusted CIDR (or none were present).
+/// Validates all elements across multiple RFC 7239 `Forwarded` header values in a single zero-allocation pass and returns the rightmost `for=` [`NodeId`] whose IP address does not match any CIDR in `trusted_cidrs`.
 #[inline]
 pub fn resolve_forwarded_client_cidrs<'a, I>(headers: I, trusted_cidrs: &[IpCidr]) -> Result<Option<NodeId<'a>>, ForwardedError>
 where

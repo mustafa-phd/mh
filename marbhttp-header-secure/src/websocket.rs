@@ -14,13 +14,9 @@
 
 use core::fmt;
 
-use crate::{
-    _swar::{scan_comma_outside_quotes, scan_quoted_end},
-    base64, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, scan_tchar_end,
-    sink::write_atomic,
-    skip_ows, skip_ows_comma, trim_ows, value_control_free, ByteSink, SinkOverflow,
-};
-
+use crate::_swar::{scan_comma_outside_quotes, scan_quoted_end};
+use crate::sink::write_atomic;
+use crate::{base64, doc_err_enum, ensure, eq_ascii_ci_fast, is_ctl_byte, is_tchar, scan_quoted_checked, scan_tchar_end, skip_ows, skip_ows_comma, trim_ows, value_control_free, ByteSink, SinkOverflow};
 const WS_GUID: &[u8; 36] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 doc_err_enum! { /// Error returned when parsing or encoding RFC 6455 WebSocket upgrade headers.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum WebSocketError {
@@ -94,10 +90,7 @@ fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u
         } else if start != i + 1 || s[i] != b' ' {
             canonical = false;
         }
-        let (end, item_canon) = match item_end(s, start) {
-            Ok(res) => res,
-            Err(e) => return Err(classify_ws_err(s, e)),
-        };
+        let (end, item_canon) = item_end(s, start).map_err(|e| classify_ws_err(s, e))?;
         canonical &= item_canon;
         i = skip_ows(s, end);
         if i != end {
@@ -165,13 +158,22 @@ macro_rules! impl_ws_list {
         }
     };
 }
-#[doc = "Single protocol entry (`protocol-name [\"/\" protocol-version]`) in an RFC 9110 §7.8 `Upgrade` header."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct UpgradeProtocol<'a> {
-    #[doc = "Validated `tchar` protocol name (e.g. `b\"websocket\"` or `b\"h2c\"`)."]
-    pub name: &'a [u8],
-    #[doc = "Optional validated `tchar` protocol version (e.g. `Some(b\"2.0\")` in `HTTP/2.0`)."]
-    pub version: Option<&'a [u8]>,
+crate::doc_struct! {
+    #[doc = "Single protocol entry (`protocol-name [\"/\" protocol-version]`) in an RFC 9110 §7.8 `Upgrade` header."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct UpgradeProtocol<'a> {
+        name: &'a [u8] => "Validated `tchar` protocol name (e.g. `b\"websocket\"` or `b\"h2c\"`).";
+        version: Option<&'a [u8]> => "Optional validated `tchar` protocol version (e.g. `Some(b\"2.0\")` in `HTTP/2.0`).";
+    }
+}
+#[inline(always)]
+fn ws_next_start<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8], usize)> {
+    let (s, i) = (*rest, skip_ows_comma(rest, 0));
+    if i >= s.len() {
+        *rest = b"";
+        return None;
+    }
+    Some((s, i))
 }
 #[doc = "Zero-copy iterator over validated [`UpgradeProtocol`] items in an [`Upgrade`] header."]
 #[derive(Clone, Debug)]
@@ -182,11 +184,7 @@ impl<'a> Iterator for UpgradeIter<'a> {
     type Item = UpgradeProtocol<'a>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (s, i) = (self.rest, skip_ows_comma(self.rest, 0));
-        if i >= s.len() {
-            self.rest = b"";
-            return None;
-        }
+        let (s, i) = ws_next_start(&mut self.rest)?;
         let ne = scan_tchar_end(s, i);
         let name = &s[i..ne];
         if ne < s.len() && s[ne] == b'/' {
@@ -499,11 +497,7 @@ impl<'a> Iterator for SecWebSocketProtocolIter<'a> {
     type Item = &'a [u8];
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (s, i) = (self.rest, skip_ows_comma(self.rest, 0));
-        if i >= s.len() {
-            self.rest = b"";
-            return None;
-        }
+        let (s, i) = ws_next_start(&mut self.rest)?;
         let e = scan_tchar_end(s, i);
         self.rest = &s[e..];
         Some(&s[i..e])
@@ -659,8 +653,7 @@ impl<'a> WebSocketExtension<'a> {
 fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize, bool), WebSocketError> {
     let ne = scan_tchar_end(s, start);
     ensure!(ne > start, WebSocketError::InvalidExtension);
-    let mut prev_end = ne;
-    let mut i = skip_ows(s, ne);
+    let (mut prev_end, mut i) = (ne, skip_ows(s, ne));
     let mut canonical = i == prev_end;
     while i < s.len() && s[i] == b';' {
         let semi = i;
@@ -670,8 +663,7 @@ fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize, bool), We
         }
         let pne = scan_tchar_end(s, i);
         ensure!(pne > i, WebSocketError::InvalidExtension);
-        prev_end = pne;
-        i = skip_ows(s, pne);
+        (prev_end, i) = (pne, skip_ows(s, pne));
         if i != prev_end {
             canonical = false;
         }
@@ -689,8 +681,7 @@ fn scan_extension_end(s: &[u8], start: usize) -> Result<(usize, usize, bool), We
                 ensure!(ve > i, WebSocketError::InvalidExtension);
                 ve
             };
-            prev_end = ve;
-            i = skip_ows(s, ve);
+            (prev_end, i) = (ve, skip_ows(s, ve));
             if i != prev_end {
                 canonical = false;
             }
@@ -707,11 +698,7 @@ impl<'a> Iterator for SecWebSocketExtensionsIter<'a> {
     type Item = WebSocketExtension<'a>;
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (s, i) = (self.rest, skip_ows_comma(self.rest, 0));
-        if i >= s.len() {
-            self.rest = b"";
-            return None;
-        }
+        let (s, i) = ws_next_start(&mut self.rest)?;
         let Some((ne, end)) = scan_extension_end_trusted(s, i) else {
             self.rest = b"";
             return None;
@@ -767,7 +754,6 @@ impl<'a> SecWebSocketExtensions<'a> {
     }
 }
 impl_ws_list!(SecWebSocketExtensions, 16, "Transactionally encodes this `Sec-WebSocket-Extensions` value into `out`.");
-
 /// Maximum payload length for RFC 6455 §5.5 control frames (`Close`, `Ping`, `Pong`).
 pub const MAX_CONTROL_PAYLOAD: usize = 125;
 /// Maximum RFC 6455 §5.2 wire frame header size in bytes (`2 + 8 + 4`).
@@ -794,6 +780,8 @@ doc_err_enum! {
         ExpectedContinuation => "Received a new data frame while a fragmented message was still in progress.", "expected WebSocket continuation frame";
         InvalidUtf8 => "Text frame or Close reason payload contained invalid UTF-8.", "invalid UTF-8 in WebSocket payload";
         InvalidClosePayload => "Close frame payload had length 1 or an invalid RFC 6455 §7.4.1 status code.", "invalid WebSocket close payload";
+        CompressionFailed => "RFC 7692 `permessage-deflate` compression failed or did not end with sync-flush trailer.", "WebSocket permessage-deflate compression failed";
+        DecompressionFailed => "RFC 7692 `permessage-deflate` decompression failed.", "WebSocket permessage-deflate decompression failed";
         BufferTooSmall => "Destination [`ByteSink`] lacked capacity for encoded frame header.", "output buffer too small";
     }
 }
@@ -862,6 +850,8 @@ impl WsFrameConfig {
     crate::const_setters! {
         /// Enables or disables RFC 7692 `permessage-deflate` RSV1 bit negotiation on initial data frames.
         with_allow_rsv1(allow: bool) => allow_rsv1 = allow,
+        /// Enables RFC 7692 `permessage-deflate` RSV1 handling from a negotiated [`PerMessageDeflateConfig`].
+        with_permessage_deflate(_config: PerMessageDeflateConfig) => allow_rsv1 = true,
         /// Sets the maximum single-frame payload size in bytes.
         with_max_frame_payload(limit: u64) => max_frame_payload = limit,
         /// Sets the maximum cumulative message payload size in bytes.
@@ -903,9 +893,7 @@ impl FrameHeader {
         /// Sets or clears the 4-byte masking key.
         with_mask(mask: Option<[u8; 4]>) => mask = mask,
     }
-    /// Validates RFC 6455 header invariants and encodes this header minimally into `out`.
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, WsFrameError> {
+    fn encode_to_buf(&self) -> Result<([u8; MAX_FRAME_HEADER_LEN], usize), WsFrameError> {
         ensure!(!self.rsv2 && !self.rsv3, WsFrameError::InvalidRsvBits);
         ensure!((self.payload_len >> 63) == 0, WsFrameError::PayloadLengthOverflow);
         if self.opcode.is_control() {
@@ -934,15 +922,19 @@ impl FrameHeader {
             buf[pos..pos + 4].copy_from_slice(&m);
             pos += 4;
         }
+        Ok((buf, pos))
+    }
+    /// Validates RFC 6455 header invariants and encodes this header minimally into `out`.
+    #[inline]
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, WsFrameError> {
+        let (buf, pos) = self.encode_to_buf()?;
         out.try_extend_from_slice(&buf[..pos])?;
         Ok(pos)
     }
     /// Incrementally decodes and validates an RFC 6455 frame header from `input` (`allow_rsv1` permits RFC 7692 `RSV1` on initial data frames).
     #[inline]
     pub fn decode(input: &[u8], allow_rsv1: bool) -> Result<FrameHeaderStatus, WsFrameError> {
-        if input.len() < 2 {
-            return Ok(FrameHeaderStatus::Partial(2 - input.len()));
-        }
+        crate::ret_if!(input.len() < 2, Ok(FrameHeaderStatus::Partial(2 - input.len())));
         let (b0, b1) = (input[0], input[1]);
         let (fin, rsv1, rsv2, rsv3) = ((b0 & 0x80) != 0, (b0 & 0x40) != 0, (b0 & 0x20) != 0, (b0 & 0x10) != 0);
         let opcode = Opcode::from_u8(b0)?;
@@ -958,9 +950,7 @@ impl FrameHeader {
             _ => 0,
         };
         let hdr_len = 2 + ext_len + if masked { 4 } else { 0 };
-        if input.len() < hdr_len {
-            return Ok(FrameHeaderStatus::Partial(hdr_len - input.len()));
-        }
+        crate::ret_if!(input.len() < hdr_len, Ok(FrameHeaderStatus::Partial(hdr_len - input.len())));
         let payload_len = match len7 {
             126 => {
                 let n = u16::from_be_bytes([input[2], input[3]]);
@@ -1010,6 +1000,18 @@ pub fn parse_close_payload(payload: &[u8]) -> Result<Option<(u16, &str)>, WsFram
     let code = u16::from_be_bytes([payload[0], payload[1]]);
     ensure!(is_valid_close_code(code), WsFrameError::InvalidClosePayload);
     Ok(Some((code, core::str::from_utf8(&payload[2..]).map_err(|_| WsFrameError::InvalidUtf8)?)))
+}
+/// Validates and transactionally encodes an RFC 6455 §5.5.1 `Close` frame payload (`2..=125` bytes) into `out`.
+#[inline]
+pub fn encode_close_payload<S: ByteSink + ?Sized>(code: u16, reason: &str, out: &mut S) -> Result<usize, WsFrameError> {
+    ensure!(is_valid_close_code(code), WsFrameError::InvalidClosePayload);
+    let total = 2usize.checked_add(reason.len()).ok_or(WsFrameError::ControlFrameTooLarge)?;
+    ensure!(total <= MAX_CONTROL_PAYLOAD, WsFrameError::ControlFrameTooLarge);
+    write_atomic(out, |s| {
+        s.try_extend_from_slice(&code.to_be_bytes())?;
+        s.try_extend_from_slice(reason.as_bytes())
+    })?;
+    Ok(total)
 }
 /// O(1)-state incremental RFC 3629 UTF-8 validator (`no_std`, `#![forbid(unsafe_code)]`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1127,6 +1129,11 @@ impl WsFrameDecoder {
         #[inline(always)] const is_fragmented(&self) -> bool => !matches!(self.active, ActiveMessage::None), "Returns `true` if a fragmented data message is currently in progress.";
         #[inline(always)] const is_message_compressed(&self) -> bool => matches!(self.active, ActiveMessage::Text { compressed: true } | ActiveMessage::Binary { compressed: true }),
             "Returns `true` if the active fragmented message has RFC 7692 `RSV1` (`permessage-deflate`) set.";
+        #[inline(always)] const active_opcode(&self) -> Option<Opcode> => match self.active {
+            ActiveMessage::None => None,
+            ActiveMessage::Text { .. } => Some(Opcode::Text),
+            ActiveMessage::Binary { .. } => Some(Opcode::Binary),
+        }, "Returns the opcode of the active fragmented data message, if any.";
         #[inline(always)] const message_bytes(&self) -> u64 => self.message_bytes, "Returns the cumulative payload bytes accepted for the current data message.";
     }
     #[inline(always)]
@@ -1143,8 +1150,9 @@ impl WsFrameDecoder {
     /// Incrementally decodes and validates the next wire frame header, updating fragmentation state.
     #[inline]
     pub fn decode_header(&mut self, input: &[u8]) -> Result<FrameHeaderStatus, WsFrameError> {
-        let FrameHeaderStatus::Complete(hdr, consumed) = FrameHeader::decode(input, self.config.allow_rsv1)? else {
-            return FrameHeader::decode(input, self.config.allow_rsv1);
+        let (hdr, consumed) = match FrameHeader::decode(input, self.config.allow_rsv1)? {
+            FrameHeaderStatus::Partial(need) => return Ok(FrameHeaderStatus::Partial(need)),
+            FrameHeaderStatus::Complete(hdr, consumed) => (hdr, consumed),
         };
         match self.config.role {
             WsRole::Server => ensure!(hdr.mask.is_some(), WsFrameError::UnmaskedClientFrame),
@@ -1153,6 +1161,7 @@ impl WsFrameDecoder {
         ensure!(hdr.payload_len <= self.config.max_frame_payload, WsFrameError::PayloadTooLarge);
         if hdr.opcode.is_control() {
             if hdr.opcode == Opcode::Close {
+                ensure!(hdr.payload_len != 1, WsFrameError::InvalidClosePayload);
                 self.close_state.reset();
             }
             return Ok(FrameHeaderStatus::Complete(hdr, consumed));
@@ -1203,5 +1212,692 @@ impl WsFrameDecoder {
             self.clear_message();
         }
         Ok(())
+    }
+}
+/// RFC 7692 §7 `permessage-deflate` WebSocket extension token.
+pub const PERMESSAGE_DEFLATE: &[u8] = b"permessage-deflate";
+/// RFC 7692 §7.2.1 / §7.2.2 four-byte RFC 1951 SYNC_FLUSH trailer stripped on send and appended on receive.
+pub const DEFLATE_TRAILER: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
+/// Minimum LZ77 sliding-window exponent permitted by RFC 7692 §7.1.2 (`2^8 = 256` bytes).
+pub const MIN_WINDOW_BITS: u8 = 8;
+/// Maximum LZ77 sliding-window exponent permitted by RFC 7692 §7.1.2 (`2^15 = 32768` bytes).
+pub const MAX_WINDOW_BITS: u8 = 15;
+doc_err_enum! {
+    /// Error returned when parsing, validating, negotiating, or encoding RFC 7692 `permessage-deflate` parameters.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum PerMessageDeflateError {
+        NotPerMessageDeflate => "Extension token was not `permessage-deflate`.", "extension is not permessage-deflate";
+        UnknownParameter => "Extension contained an unrecognized RFC 7692 parameter.", "unknown permessage-deflate parameter";
+        DuplicateParameter => "Extension repeated an RFC 7692 parameter.", "duplicate permessage-deflate parameter";
+        UnexpectedParameterValue => "`server_no_context_takeover` or `client_no_context_takeover` carried a value.", "unexpected permessage-deflate parameter value";
+        MissingParameterValue => "`server_max_window_bits` (or `client_max_window_bits` in a server response) omitted its required value.", "missing permessage-deflate parameter value";
+        InvalidWindowBits => "Window bits parameter was not an unpadded decimal integer in `8..=15`.", "invalid permessage-deflate window bits";
+        ServerResponseMismatch => "Server `permessage-deflate` response violated the client's offered constraints.", "permessage-deflate response violates client offer";
+        BufferTooSmall => "Destination [`ByteSink`] lacked capacity.", "output buffer too small";
+    }
+}
+crate::impl_from_sink_overflow!(PerMessageDeflateError => BufferTooSmall);
+#[inline]
+const fn is_valid_window_bits(bits: u8) -> bool {
+    bits >= MIN_WINDOW_BITS && bits <= MAX_WINDOW_BITS
+}
+#[inline]
+fn parse_window_bits(raw: &[u8]) -> Result<u8, PerMessageDeflateError> {
+    match raw {
+        b"8" => Ok(8),
+        b"9" => Ok(9),
+        b"10" => Ok(10),
+        b"11" => Ok(11),
+        b"12" => Ok(12),
+        b"13" => Ok(13),
+        b"14" => Ok(14),
+        b"15" => Ok(15),
+        _ => Err(PerMessageDeflateError::InvalidWindowBits),
+    }
+}
+#[inline]
+fn write_window_bits<W: WsWriter + ?Sized>(w: &mut W, name: &[u8], bits: u8) -> Result<(), W::Err> {
+    w.push_bytes(b"; ")?;
+    w.push_bytes(name)?;
+    w.push_byte(b'=')?;
+    if bits < 10 {
+        w.push_byte(b'0' + bits)
+    } else {
+        w.push_bytes(&[b'1', b'0' + (bits - 10)])
+    }
+}
+/// Client-offered RFC 7692 §7.1.2.2 `client_max_window_bits` state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ClientMaxWindowBits {
+    /// Parameter absent from offer; server MUST NOT include `client_max_window_bits` in its response.
+    #[default]
+    Unspecified,
+    /// Valueless `client_max_window_bits` offer; server may choose any `8..=15` window size.
+    Negotiable,
+    /// Explicit maximum client window bits (`8..=15`); server may choose `8..=bits`.
+    Bits(u8),
+}
+crate::doc_struct! {
+    /// Parsed or constructed RFC 7692 §7.1 client `permessage-deflate` extension offer.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct PerMessageDeflateOffer {
+        server_no_context_takeover: bool => "Client requests that the server not reuse LZ77 sliding window across messages.";
+        client_no_context_takeover: bool => "Client hints that it will not reuse LZ77 sliding window across messages.";
+        server_max_window_bits: Option<u8> => "Optional maximum server LZ77 window bits (`8..=15`) requested by client.";
+        client_max_window_bits: ClientMaxWindowBits => "Client `client_max_window_bits` capability/limit advertised to server.";
+    }
+}
+impl PerMessageDeflateOffer {
+    crate::pub_getters! {
+        "Creates a default `permessage-deflate` client offer with no parameters." =>
+            const fn new() -> Self = Self { server_no_context_takeover: false, client_no_context_takeover: false, server_max_window_bits: None, client_max_window_bits: ClientMaxWindowBits::Unspecified };
+    }
+    crate::const_setters! {
+        /// Sets the `server_no_context_takeover` offer parameter.
+        with_server_no_context_takeover(v: bool) => server_no_context_takeover = v,
+        /// Sets the `client_no_context_takeover` offer parameter.
+        with_client_no_context_takeover(v: bool) => client_no_context_takeover = v,
+        /// Sets the `server_max_window_bits` offer parameter (`Some(8..=15)` or `None`).
+        with_server_max_window_bits(v: Option<u8>) => server_max_window_bits = v,
+        /// Sets the `client_max_window_bits` offer parameter.
+        with_client_max_window_bits(v: ClientMaxWindowBits) => client_max_window_bits = v,
+    }
+    /// Parses and validates an RFC 7692 §7.1 client `permessage-deflate` offer from a parsed [`WebSocketExtension`].
+    pub fn parse(ext: &WebSocketExtension<'_>) -> Result<Self, PerMessageDeflateError> {
+        ensure!(ext.name == PERMESSAGE_DEFLATE, PerMessageDeflateError::NotPerMessageDeflate);
+        let (mut offer, mut seen_mask) = (Self::new(), 0u8);
+        for p in ext.params() {
+            match p.name {
+                b"server_no_context_takeover" => {
+                    ensure!((seen_mask & 1) == 0, PerMessageDeflateError::DuplicateParameter);
+                    ensure!(p.value.is_none(), PerMessageDeflateError::UnexpectedParameterValue);
+                    seen_mask |= 1;
+                    offer.server_no_context_takeover = true;
+                }
+                b"client_no_context_takeover" => {
+                    ensure!((seen_mask & 2) == 0, PerMessageDeflateError::DuplicateParameter);
+                    ensure!(p.value.is_none(), PerMessageDeflateError::UnexpectedParameterValue);
+                    seen_mask |= 2;
+                    offer.client_no_context_takeover = true;
+                }
+                b"server_max_window_bits" => {
+                    ensure!((seen_mask & 4) == 0, PerMessageDeflateError::DuplicateParameter);
+                    let val = p.value.ok_or(PerMessageDeflateError::MissingParameterValue)?;
+                    seen_mask |= 4;
+                    offer.server_max_window_bits = Some(parse_window_bits(val)?);
+                }
+                b"client_max_window_bits" => {
+                    ensure!((seen_mask & 8) == 0, PerMessageDeflateError::DuplicateParameter);
+                    seen_mask |= 8;
+                    offer.client_max_window_bits = match p.value {
+                        None => ClientMaxWindowBits::Negotiable,
+                        Some(val) => ClientMaxWindowBits::Bits(parse_window_bits(val)?),
+                    };
+                }
+                _ => return Err(PerMessageDeflateError::UnknownParameter),
+            }
+        }
+        Ok(offer)
+    }
+    #[inline]
+    fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
+        w.push_bytes(PERMESSAGE_DEFLATE)?;
+        if self.server_no_context_takeover {
+            w.push_bytes(b"; server_no_context_takeover")?;
+        }
+        if self.client_no_context_takeover {
+            w.push_bytes(b"; client_no_context_takeover")?;
+        }
+        if let Some(bits) = self.server_max_window_bits {
+            write_window_bits(w, b"server_max_window_bits", bits)?;
+        }
+        match self.client_max_window_bits {
+            ClientMaxWindowBits::Unspecified => {}
+            ClientMaxWindowBits::Negotiable => w.push_bytes(b"; client_max_window_bits")?,
+            ClientMaxWindowBits::Bits(bits) => write_window_bits(w, b"client_max_window_bits", bits)?,
+        }
+        Ok(())
+    }
+    /// Validates window-bit bounds and transactionally encodes this client offer into `out`.
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, PerMessageDeflateError> {
+        if let Some(bits) = self.server_max_window_bits {
+            ensure!(is_valid_window_bits(bits), PerMessageDeflateError::InvalidWindowBits);
+        }
+        if let ClientMaxWindowBits::Bits(bits) = self.client_max_window_bits {
+            ensure!(is_valid_window_bits(bits), PerMessageDeflateError::InvalidWindowBits);
+        }
+        Ok(write_atomic(out, |s| self.write_to(s))?)
+    }
+}
+impl fmt::Display for PerMessageDeflateOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_to(&mut FmtWsWriter(f))
+    }
+}
+crate::doc_struct! {
+    /// Server-side RFC 7692 `permessage-deflate` negotiation policy.
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct PerMessageDeflatePolicy {
+        server_no_context_takeover: bool => "Force `server_no_context_takeover` in negotiated responses.";
+        client_no_context_takeover: bool => "Request `client_no_context_takeover` in negotiated responses.";
+        max_server_window_bits: u8 => "Maximum LZ77 window bits (`8..=15`) the server will allocate for compression.";
+        max_client_window_bits: u8 => "Maximum LZ77 window bits (`8..=15`) the server will request from clients when negotiable.";
+        min_window_bits: u8 => "Minimum LZ77 window bits (`8..=15`) accepted by the server (offers requiring smaller windows are declined).";
+    }
+}
+impl Default for PerMessageDeflatePolicy {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl PerMessageDeflatePolicy {
+    crate::pub_getters! {
+        "Creates a default server policy permitting context takeover and `8..=15` window bits." =>
+            const fn new() -> Self = Self {
+                server_no_context_takeover: false,
+                client_no_context_takeover: false,
+                max_server_window_bits: MAX_WINDOW_BITS,
+                max_client_window_bits: MAX_WINDOW_BITS,
+                min_window_bits: MIN_WINDOW_BITS,
+            };
+    }
+    crate::const_setters! {
+        /// Configures whether the server forces `server_no_context_takeover`.
+        with_server_no_context_takeover(v: bool) => server_no_context_takeover = v,
+        /// Configures whether the server requests `client_no_context_takeover`.
+        with_client_no_context_takeover(v: bool) => client_no_context_takeover = v,
+        /// Sets the maximum server window bits (`8..=15`).
+        with_max_server_window_bits(v: u8) => max_server_window_bits = v,
+        /// Sets the maximum client window bits (`8..=15`) requested when the client supports negotiation.
+        with_max_client_window_bits(v: u8) => max_client_window_bits = v,
+        /// Sets the minimum acceptable window bits (`8..=15`).
+        with_min_window_bits(v: u8) => min_window_bits = v,
+    }
+}
+crate::doc_struct! {
+    /// Negotiated RFC 7692 §7.1 server response / active session `permessage-deflate` parameters.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct PerMessageDeflateConfig {
+        server_no_context_takeover: bool => "True if the server will not reuse LZ77 context across messages.";
+        client_no_context_takeover: bool => "True if the client must not reuse LZ77 context across messages.";
+        server_max_window_bits: Option<u8> => "Explicit `server_max_window_bits` (`8..=15`) negotiated on the wire (`None` implies `15`).";
+        client_max_window_bits: Option<u8> => "Explicit `client_max_window_bits` (`8..=15`) negotiated on the wire (`None` implies `15`).";
+    }
+}
+impl PerMessageDeflateConfig {
+    crate::pub_getters! {
+        "Creates a default negotiated `permessage-deflate` config (context takeover allowed, 15-bit windows)." =>
+            const fn new() -> Self = Self { server_no_context_takeover: false, client_no_context_takeover: false, server_max_window_bits: None, client_max_window_bits: None };
+        #[inline(always)] const effective_server_window_bits(&self) -> u8 => match self.server_max_window_bits { Some(b) => b, None => MAX_WINDOW_BITS },
+            "Returns the effective server LZ77 window bits (`8..=15`, defaulting to `15`).";
+        #[inline(always)] const effective_client_window_bits(&self) -> u8 => match self.client_max_window_bits { Some(b) => b, None => MAX_WINDOW_BITS },
+            "Returns the effective client LZ77 window bits (`8..=15`, defaulting to `15`).";
+        "Returns `true` if the local endpoint with `role` must reset its compressor context after each message." =>
+            const fn no_context_takeover_for_sender(&self, role: WsRole) -> bool = match role {
+                WsRole::Server => self.server_no_context_takeover,
+                WsRole::Client => self.client_no_context_takeover,
+            };
+        "Returns `true` if the local endpoint with `role` must reset its decompressor context after each message." =>
+            const fn no_context_takeover_for_receiver(&self, role: WsRole) -> bool = match role {
+                WsRole::Server => self.client_no_context_takeover,
+                WsRole::Client => self.server_no_context_takeover,
+            };
+    }
+    crate::const_setters! {
+        /// Sets `server_no_context_takeover`.
+        with_server_no_context_takeover(v: bool) => server_no_context_takeover = v,
+        /// Sets `client_no_context_takeover`.
+        with_client_no_context_takeover(v: bool) => client_no_context_takeover = v,
+        /// Sets explicit `server_max_window_bits` (`Some(8..=15)` or `None`).
+        with_server_max_window_bits(v: Option<u8>) => server_max_window_bits = v,
+        /// Sets explicit `client_max_window_bits` (`Some(8..=15)` or `None`).
+        with_client_max_window_bits(v: Option<u8>) => client_max_window_bits = v,
+    }
+    /// Parses and validates a server's RFC 7692 §7.1 `permessage-deflate` response from a [`WebSocketExtension`].
+    pub fn parse_response(ext: &WebSocketExtension<'_>) -> Result<Self, PerMessageDeflateError> {
+        let offer = PerMessageDeflateOffer::parse(ext)?;
+        let client_max_window_bits = match offer.client_max_window_bits {
+            ClientMaxWindowBits::Unspecified => None,
+            ClientMaxWindowBits::Negotiable => return Err(PerMessageDeflateError::MissingParameterValue),
+            ClientMaxWindowBits::Bits(bits) => Some(bits),
+        };
+        Ok(Self {
+            server_no_context_takeover: offer.server_no_context_takeover,
+            client_no_context_takeover: offer.client_no_context_takeover,
+            server_max_window_bits: offer.server_max_window_bits,
+            client_max_window_bits,
+        })
+    }
+    /// Validates that this server response conforms to the client's `offer` per RFC 7692 §7.1.1 & §7.1.2.
+    pub fn validate_response(&self, offer: &PerMessageDeflateOffer) -> Result<(), PerMessageDeflateError> {
+        if let Some(bits) = self.server_max_window_bits {
+            ensure!(is_valid_window_bits(bits), PerMessageDeflateError::InvalidWindowBits);
+        }
+        if let Some(bits) = self.client_max_window_bits {
+            ensure!(is_valid_window_bits(bits), PerMessageDeflateError::InvalidWindowBits);
+        }
+        ensure!(!offer.server_no_context_takeover || self.server_no_context_takeover, PerMessageDeflateError::ServerResponseMismatch);
+        if let Some(req_swb) = offer.server_max_window_bits {
+            ensure!(is_valid_window_bits(req_swb), PerMessageDeflateError::InvalidWindowBits);
+            let Some(ans_swb) = self.server_max_window_bits else {
+                return Err(PerMessageDeflateError::ServerResponseMismatch);
+            };
+            ensure!(ans_swb <= req_swb, PerMessageDeflateError::ServerResponseMismatch);
+        }
+        match offer.client_max_window_bits {
+            ClientMaxWindowBits::Unspecified => ensure!(self.client_max_window_bits.is_none(), PerMessageDeflateError::ServerResponseMismatch),
+            ClientMaxWindowBits::Negotiable => {}
+            ClientMaxWindowBits::Bits(req_cwb) => {
+                ensure!(is_valid_window_bits(req_cwb), PerMessageDeflateError::InvalidWindowBits);
+                if let Some(ans_cwb) = self.client_max_window_bits {
+                    ensure!(ans_cwb <= req_cwb, PerMessageDeflateError::ServerResponseMismatch);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Negotiates a server `permessage-deflate` response for a single client `offer` under `policy`.
+    pub fn negotiate(offer: &PerMessageDeflateOffer, policy: &PerMessageDeflatePolicy) -> Option<Self> {
+        let min_wb = policy.min_window_bits.clamp(MIN_WINDOW_BITS, MAX_WINDOW_BITS);
+        let max_swb = policy.max_server_window_bits.clamp(MIN_WINDOW_BITS, MAX_WINDOW_BITS);
+        let max_cwb = policy.max_client_window_bits.clamp(MIN_WINDOW_BITS, MAX_WINDOW_BITS);
+        crate::ret_if!(min_wb > max_swb || min_wb > max_cwb, None);
+        let server_max_window_bits = match offer.server_max_window_bits {
+            Some(req) => {
+                crate::ret_if!(!is_valid_window_bits(req) || req < min_wb, None);
+                Some(req.min(max_swb))
+            }
+            None => (max_swb < MAX_WINDOW_BITS).then_some(max_swb),
+        };
+        let client_max_window_bits = match offer.client_max_window_bits {
+            ClientMaxWindowBits::Unspecified => None,
+            ClientMaxWindowBits::Negotiable => (max_cwb < MAX_WINDOW_BITS).then_some(max_cwb),
+            ClientMaxWindowBits::Bits(req) => {
+                crate::ret_if!(!is_valid_window_bits(req) || req < min_wb, None);
+                let chosen = req.min(max_cwb);
+                (chosen < MAX_WINDOW_BITS || chosen < req).then_some(chosen)
+            }
+        };
+        Some(Self {
+            server_no_context_takeover: offer.server_no_context_takeover || policy.server_no_context_takeover,
+            client_no_context_takeover: offer.client_no_context_takeover || policy.client_no_context_takeover,
+            server_max_window_bits,
+            client_max_window_bits,
+        })
+    }
+    /// Selects and negotiates the first compatible `permessage-deflate` offer from `exts` per RFC 7692 §7.1.
+    pub fn negotiate_from_extensions(exts: &SecWebSocketExtensions<'_>, policy: &PerMessageDeflatePolicy) -> Option<Self> {
+        for ext in exts.iter() {
+            if ext.name != PERMESSAGE_DEFLATE {
+                continue;
+            }
+            if let Ok(offer) = PerMessageDeflateOffer::parse(&ext)
+                && let Some(cfg) = Self::negotiate(&offer, policy)
+            {
+                return Some(cfg);
+            }
+        }
+        None
+    }
+    #[inline]
+    fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
+        w.push_bytes(PERMESSAGE_DEFLATE)?;
+        if self.server_no_context_takeover {
+            w.push_bytes(b"; server_no_context_takeover")?;
+        }
+        if self.client_no_context_takeover {
+            w.push_bytes(b"; client_no_context_takeover")?;
+        }
+        if let Some(bits) = self.server_max_window_bits {
+            write_window_bits(w, b"server_max_window_bits", bits)?;
+        }
+        if let Some(bits) = self.client_max_window_bits {
+            write_window_bits(w, b"client_max_window_bits", bits)?;
+        }
+        Ok(())
+    }
+    /// Validates window-bit bounds and transactionally encodes this negotiated response into `out`.
+    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, PerMessageDeflateError> {
+        if let Some(bits) = self.server_max_window_bits {
+            ensure!(is_valid_window_bits(bits), PerMessageDeflateError::InvalidWindowBits);
+        }
+        if let Some(bits) = self.client_max_window_bits {
+            ensure!(is_valid_window_bits(bits), PerMessageDeflateError::InvalidWindowBits);
+        }
+        Ok(write_atomic(out, |s| self.write_to(s))?)
+    }
+}
+impl fmt::Display for PerMessageDeflateConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_to(&mut FmtWsWriter(f))
+    }
+}
+/// Strips the RFC 7692 §7.2.1 trailing `0x00, 0x00, 0xFF, 0xFF` SYNC_FLUSH octets from `buf`, returning `None` if absent.
+#[inline]
+pub fn strip_deflate_trailer(buf: &[u8]) -> Option<&[u8]> {
+    buf.strip_suffix(&DEFLATE_TRAILER)
+}
+/// Pluggable raw RFC 1951 DEFLATE compressor hook for RFC 7692 `permessage-deflate` framing (`no_std`, zero-alloc).
+pub trait WsDeflateCompressor {
+    /// Compresses `input` bytes into `out`.
+    fn compress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError>;
+    /// Emits an RFC 1951 SYNC_FLUSH boundary ending with [`DEFLATE_TRAILER`] (`[0x00, 0x00, 0xFF, 0xFF]`).
+    fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), WsFrameError>;
+    /// Resets the LZ77 sliding window between messages when `no_context_takeover` is active.
+    fn reset(&mut self);
+}
+/// Pluggable raw RFC 1951 INFLATE decompressor hook for RFC 7692 `permessage-deflate` framing (`no_std`, zero-alloc).
+pub trait WsDeflateDecompressor {
+    /// Decompresses raw RFC 1951 `input` bytes into `out`.
+    fn decompress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError>;
+    /// Finalizes decompression of the current message after [`DEFLATE_TRAILER`] has been fed.
+    fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), WsFrameError>;
+    /// Resets the LZ77 sliding window between messages when `no_context_takeover` is active.
+    fn reset(&mut self);
+}
+struct TailStripSink<'a, S: ByteSink + ?Sized> {
+    inner: &'a mut S,
+    tail: [u8; 4],
+    tail_len: usize,
+    written: usize,
+}
+impl<'a, S: ByteSink + ?Sized> TailStripSink<'a, S> {
+    #[inline]
+    fn new(inner: &'a mut S) -> Self {
+        Self { inner, tail: [0; 4], tail_len: 0, written: 0 }
+    }
+    #[inline]
+    fn finish_strip(self) -> Result<usize, WsFrameError> {
+        ensure!(self.tail_len == 4 && self.tail == DEFLATE_TRAILER, WsFrameError::CompressionFailed);
+        Ok(self.written)
+    }
+}
+impl<S: ByteSink + ?Sized> ByteSink for TailStripSink<'_, S> {
+    #[inline]
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        if self.tail_len < 4 {
+            self.tail[self.tail_len] = byte;
+            self.tail_len += 1;
+            return Ok(());
+        }
+        self.inner.try_push(self.tail[0])?;
+        self.written += 1;
+        self.tail = [self.tail[1], self.tail[2], self.tail[3], byte];
+        Ok(())
+    }
+    #[inline]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        crate::ret_if!(bytes.is_empty(), Ok(()));
+        if bytes.len() >= 4 {
+            if self.tail_len > 0 {
+                self.inner.try_extend_from_slice(&self.tail[..self.tail_len])?;
+                self.written += self.tail_len;
+            }
+            let flush_len = bytes.len() - 4;
+            if flush_len > 0 {
+                self.inner.try_extend_from_slice(&bytes[..flush_len])?;
+                self.written += flush_len;
+            }
+            self.tail.copy_from_slice(&bytes[flush_len..]);
+            self.tail_len = 4;
+            return Ok(());
+        }
+        for &b in bytes {
+            self.try_push(b)?;
+        }
+        Ok(())
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.inner.len() + self.tail_len
+    }
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        let base = self.inner.len();
+        if len >= base {
+            self.tail_len = (len - base).min(self.tail_len);
+        } else {
+            self.inner.truncate(len);
+            self.tail_len = 0;
+        }
+    }
+}
+/// Streaming and oneshot RFC 7692 §7.2.1 `permessage-deflate` message compressor wrapper.
+#[derive(Clone, Debug)]
+pub struct WsMessageCompressor<C> {
+    compressor: C,
+    no_context_takeover: bool,
+    tail: [u8; 4],
+    tail_len: u8,
+    written: usize,
+    active: bool,
+}
+impl<C: WsDeflateCompressor> WsMessageCompressor<C> {
+    /// Creates a new message compressor with explicit `no_context_takeover` behavior.
+    #[inline]
+    pub const fn new(compressor: C, no_context_takeover: bool) -> Self {
+        Self { compressor, no_context_takeover, tail: [0; 4], tail_len: 0, written: 0, active: false }
+    }
+    /// Creates a new message compressor configured from a negotiated [`PerMessageDeflateConfig`] and [`WsRole`].
+    #[inline]
+    pub const fn for_role(compressor: C, config: &PerMessageDeflateConfig, role: WsRole) -> Self {
+        Self::new(compressor, config.no_context_takeover_for_sender(role))
+    }
+    crate::pub_getters! {
+        #[inline(always)] const no_context_takeover(&self) -> bool => self.no_context_takeover, "Returns `true` if the compressor resets its LZ77 context after each message.";
+        #[inline(always)] const inner(&self) -> &C => &self.compressor, "Returns a shared reference to the underlying [`WsDeflateCompressor`].";
+    }
+    /// Returns a mutable reference to the underlying [`WsDeflateCompressor`].
+    #[inline(always)]
+    pub const fn inner_mut(&mut self) -> &mut C {
+        &mut self.compressor
+    }
+    /// Resets in-flight message state and the underlying compressor.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.tail_len = 0;
+        self.written = 0;
+        self.active = false;
+        self.compressor.reset();
+    }
+    /// Starts a new streaming compressed data message (`Opcode::Text` or `Opcode::Binary`).
+    #[inline]
+    pub fn start_message(&mut self, opcode: Opcode) -> Result<(), WsFrameError> {
+        ensure!(matches!(opcode, Opcode::Text | Opcode::Binary), WsFrameError::InvalidOpcode);
+        ensure!(!self.active, WsFrameError::ExpectedContinuation);
+        self.tail_len = 0;
+        self.written = 0;
+        self.active = true;
+        Ok(())
+    }
+    /// Compresses the next streaming chunk into `out`, buffering the trailing 4 bytes for RFC 7692 tail stripping.
+    pub fn push_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
+        ensure!(self.active, WsFrameError::UnexpectedContinuation);
+        let mut sink = TailStripSink { inner: out, tail: self.tail, tail_len: self.tail_len as usize, written: self.written };
+        let res = self.compressor.compress_chunk(input, &mut sink);
+        self.tail = sink.tail;
+        self.tail_len = sink.tail_len as u8;
+        self.written = sink.written;
+        if res.is_err() {
+            self.active = false;
+            self.tail_len = 0;
+            self.written = 0;
+            if self.no_context_takeover {
+                self.compressor.reset();
+            }
+        }
+        res
+    }
+    /// Finishes the active streaming message, strips [`DEFLATE_TRAILER`], resets context if required, and returns compressed bytes written.
+    pub fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, WsFrameError> {
+        ensure!(self.active, WsFrameError::UnexpectedContinuation);
+        self.active = false;
+        let mut sink = TailStripSink { inner: out, tail: self.tail, tail_len: self.tail_len as usize, written: self.written };
+        self.tail_len = 0;
+        self.written = 0;
+        let res = self.compressor.finish_message(&mut sink).and_then(|()| sink.finish_strip());
+        if self.no_context_takeover {
+            self.compressor.reset();
+        }
+        res
+    }
+    /// Compresses a complete data message in one shot, stripping [`DEFLATE_TRAILER`] and resetting context if configured.
+    pub fn compress_message<S: ByteSink + ?Sized>(&mut self, opcode: Opcode, payload: &[u8], out: &mut S) -> Result<usize, WsFrameError> {
+        ensure!(matches!(opcode, Opcode::Text | Opcode::Binary), WsFrameError::InvalidOpcode);
+        let mut sink = TailStripSink::new(out);
+        let res = self.compressor.compress_chunk(payload, &mut sink).and_then(|()| self.compressor.finish_message(&mut sink)).and_then(|()| sink.finish_strip());
+        if self.no_context_takeover {
+            self.compressor.reset();
+        }
+        res
+    }
+}
+struct BoundedUtf8Sink<'a, S: ByteSink + ?Sized> {
+    inner: &'a mut S,
+    utf8: Option<&'a mut Utf8Validator>,
+    remaining: u64,
+    written: usize,
+    err: Option<WsFrameError>,
+}
+impl<S: ByteSink + ?Sized> ByteSink for BoundedUtf8Sink<'_, S> {
+    #[inline]
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        self.try_extend_from_slice(&[byte])
+    }
+    #[inline]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        crate::ret_if!(bytes.is_empty(), Ok(()));
+        if (bytes.len() as u64) > self.remaining {
+            self.err = Some(WsFrameError::PayloadTooLarge);
+            return Err(SinkOverflow);
+        }
+        if let Some(ref mut v) = self.utf8
+            && let Err(e) = v.push(bytes)
+        {
+            self.err = Some(e);
+            return Err(SinkOverflow);
+        }
+        self.inner.try_extend_from_slice(bytes)?;
+        self.remaining -= bytes.len() as u64;
+        self.written += bytes.len();
+        Ok(())
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        self.inner.truncate(len);
+    }
+}
+/// Streaming and oneshot RFC 7692 §7.2.2 `permessage-deflate` message decompressor with bomb-limit and UTF-8 enforcement.
+#[derive(Clone, Debug)]
+pub struct WsMessageDecompressor<D> {
+    decompressor: D,
+    no_context_takeover: bool,
+    max_message_payload: u64,
+    active_opcode: Option<Opcode>,
+    decompressed_bytes: u64,
+    utf8: Utf8Validator,
+}
+impl<D: WsDeflateDecompressor> WsMessageDecompressor<D> {
+    /// Creates a new message decompressor with explicit `no_context_takeover` and decompressed payload limit.
+    #[inline]
+    pub const fn new(decompressor: D, no_context_takeover: bool, max_message_payload: u64) -> Self {
+        Self { decompressor, no_context_takeover, max_message_payload, active_opcode: None, decompressed_bytes: 0, utf8: Utf8Validator::new() }
+    }
+    /// Creates a new message decompressor configured from a negotiated [`PerMessageDeflateConfig`], [`WsRole`], and payload limit.
+    #[inline]
+    pub const fn for_role(decompressor: D, config: &PerMessageDeflateConfig, role: WsRole, max_message_payload: u64) -> Self {
+        Self::new(decompressor, config.no_context_takeover_for_receiver(role), max_message_payload)
+    }
+    crate::pub_getters! {
+        #[inline(always)] const no_context_takeover(&self) -> bool => self.no_context_takeover, "Returns `true` if the decompressor resets its LZ77 context after each message.";
+        #[inline(always)] const max_message_payload(&self) -> u64 => self.max_message_payload, "Returns the configured maximum decompressed payload size in bytes.";
+        #[inline(always)] const decompressed_bytes(&self) -> u64 => self.decompressed_bytes, "Returns the number of decompressed bytes emitted for the current message.";
+        #[inline(always)] const inner(&self) -> &D => &self.decompressor, "Returns a shared reference to the underlying [`WsDeflateDecompressor`].";
+    }
+    /// Returns a mutable reference to the underlying [`WsDeflateDecompressor`].
+    #[inline(always)]
+    pub const fn inner_mut(&mut self) -> &mut D {
+        &mut self.decompressor
+    }
+    #[inline]
+    fn clear_active(&mut self) {
+        self.active_opcode = None;
+        self.decompressed_bytes = 0;
+        self.utf8.reset();
+    }
+    /// Resets in-flight message state and the underlying decompressor.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.clear_active();
+        self.decompressor.reset();
+    }
+    /// Starts a new streaming compressed data message (`Opcode::Text` or `Opcode::Binary`).
+    #[inline]
+    pub fn start_message(&mut self, opcode: Opcode) -> Result<(), WsFrameError> {
+        ensure!(matches!(opcode, Opcode::Text | Opcode::Binary), WsFrameError::InvalidOpcode);
+        ensure!(self.active_opcode.is_none(), WsFrameError::ExpectedContinuation);
+        self.active_opcode = Some(opcode);
+        self.decompressed_bytes = 0;
+        self.utf8.reset();
+        Ok(())
+    }
+    /// Decompresses the next compressed fragment chunk into `out`, enforcing `max_message_payload` and UTF-8 for `Opcode::Text`.
+    pub fn push_chunk<S: ByteSink + ?Sized>(&mut self, compressed: &[u8], out: &mut S) -> Result<usize, WsFrameError> {
+        let opcode = self.active_opcode.ok_or(WsFrameError::UnexpectedContinuation)?;
+        let remaining = self.max_message_payload.saturating_sub(self.decompressed_bytes);
+        let mut sink = BoundedUtf8Sink { inner: out, utf8: (opcode == Opcode::Text).then_some(&mut self.utf8), remaining, written: 0, err: None };
+        let res = self.decompressor.decompress_chunk(compressed, &mut sink);
+        let written = sink.written;
+        let sink_err = sink.err;
+        self.decompressed_bytes = self.decompressed_bytes.saturating_add(written as u64);
+        if let Some(e) = sink_err {
+            self.clear_active();
+            if self.no_context_takeover {
+                self.decompressor.reset();
+            }
+            return Err(e);
+        }
+        if let Err(e) = res {
+            self.clear_active();
+            if self.no_context_takeover {
+                self.decompressor.reset();
+            }
+            return Err(e);
+        }
+        Ok(written)
+    }
+    /// Appends [`DEFLATE_TRAILER`], finalizes decompression and UTF-8 validation, resets context if required, and returns total bytes written.
+    pub fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, WsFrameError> {
+        let opcode = self.active_opcode.ok_or(WsFrameError::UnexpectedContinuation)?;
+        let remaining = self.max_message_payload.saturating_sub(self.decompressed_bytes);
+        let mut sink = BoundedUtf8Sink { inner: out, utf8: (opcode == Opcode::Text).then_some(&mut self.utf8), remaining, written: 0, err: None };
+        let res = self.decompressor.decompress_chunk(&DEFLATE_TRAILER, &mut sink).and_then(|()| self.decompressor.finish_message(&mut sink));
+        let written = sink.written;
+        let sink_err = sink.err;
+        let total = self.decompressed_bytes.saturating_add(written as u64);
+        let utf8_res = if opcode == Opcode::Text { self.utf8.finish() } else { Ok(()) };
+        self.clear_active();
+        if self.no_context_takeover {
+            self.decompressor.reset();
+        }
+        if let Some(e) = sink_err {
+            return Err(e);
+        }
+        res?;
+        utf8_res?;
+        Ok(total as usize)
+    }
+    /// Decompresses a complete compressed data message in one shot (appending [`DEFLATE_TRAILER`], enforcing limits and UTF-8).
+    pub fn decompress_message<S: ByteSink + ?Sized>(&mut self, opcode: Opcode, compressed: &[u8], out: &mut S) -> Result<usize, WsFrameError> {
+        self.start_message(opcode)?;
+        self.push_chunk(compressed, out)?;
+        self.finish_message(out)
     }
 }

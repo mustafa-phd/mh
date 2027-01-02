@@ -1605,24 +1605,75 @@ fn serve_h1_loop(listener: TcpListener, server_threads: usize, transport: TcpTra
     serve_tcp_multithreaded(listener, server_threads, stop, |st| serve_h1_static_conn(st, RESP));
 }
 
-fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
-    const UPSTREAM_RESP: &[u8] =
-        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 79\r\nConnection: keep-alive\r\n\r\n{\"status\":\"ok\",\"service\":\"upstream-origin\",\"proxy\":\"marbhttp\",\"items\":[1,2,3,4]}";
-    let Ok(up_listener) = bind_tcp_listener_for_bench() else { return };
-    let Ok(up_addr) = up_listener.local_addr() else { return };
-    let up_stop = stop.as_ref().map(Arc::clone);
-    let up_threads = server_threads.max(1);
-    let up_handle = thread::spawn(move || {
-        #[cfg(target_os = "linux")]
-        if transport.use_epoll() {
-            linux_transport::serve_h1_epoll_loop(up_listener, up_threads, up_stop, UPSTREAM_RESP);
-            return;
-        }
-        serve_tcp_multithreaded(up_listener, up_threads, up_stop, |st| serve_h1_static_conn(st, UPSTREAM_RESP));
-    });
+const PROXY_UPSTREAM_RESP: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 79\r\nConnection: keep-alive\r\n\r\n{\"status\":\"ok\",\"service\":\"upstream-origin\",\"proxy\":\"marbhttp\",\"items\":[1,2,3,4]}";
 
-    let pool: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::with_capacity(32)));
-    let pool_blocking = Arc::clone(&pool);
+struct UpstreamOriginHandle {
+    addr: SocketAddr,
+    pool: Arc<Mutex<Vec<TcpStream>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl UpstreamOriginHandle {
+    fn spawn(server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) -> Option<Self> {
+        let up_listener = bind_tcp_listener_for_bench().ok()?;
+        let addr = up_listener.local_addr().ok()?;
+        let up_threads = server_threads.max(1);
+        let handle = thread::spawn(move || {
+            #[cfg(target_os = "linux")]
+            if transport.use_epoll() {
+                linux_transport::serve_h1_epoll_loop(up_listener, up_threads, stop, PROXY_UPSTREAM_RESP);
+                return;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = transport;
+            serve_tcp_multithreaded(up_listener, up_threads, stop, |st| serve_h1_static_conn(st, PROXY_UPSTREAM_RESP));
+        });
+        Some(Self { addr, pool: Arc::new(Mutex::new(Vec::with_capacity(32))), handle: Some(handle) })
+    }
+
+    fn shutdown(mut self, stop: Option<Arc<AtomicBool>>) {
+        if let Ok(mut g) = self.pool.lock() {
+            g.clear();
+        }
+        if let Some(s) = stop {
+            s.store(true, Ordering::Release);
+        }
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn forward_to_upstream_pooled(up_addr: SocketAddr, pool: &Mutex<Vec<TcpStream>>, tag: &str, fwd_req: &[u8], up_rbuf: &mut Vec<u8>, up_body: &mut Vec<u8>) -> bool {
+    let mut up_stream = match pool.lock().ok().and_then(|mut g| g.pop()) {
+        Some(s) => s,
+        None => match connect_tcp_stream(up_addr, tag) {
+            Ok(s) => s,
+            Err(_) => return false,
+        },
+    };
+    let ok = up_stream.write_all(fwd_req).is_ok() && read_http1_response_from(&mut up_stream, up_rbuf, false, true, Some(up_body)).is_ok();
+    if !ok {
+        let Ok(mut fresh) = connect_tcp_stream(up_addr, tag) else { return false };
+        if fresh.write_all(fwd_req).is_err() || read_http1_response_from(&mut fresh, up_rbuf, false, true, Some(up_body)).is_err() {
+            return false;
+        }
+        up_stream = fresh;
+    }
+    if let Ok(mut g) = pool.lock()
+        && g.len() < 32
+    {
+        g.push(up_stream);
+    }
+    true
+}
+
+fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
+    let Some(upstream) = UpstreamOriginHandle::spawn(server_threads, transport, stop.as_ref().map(Arc::clone)) else { return };
+    let up_addr = upstream.addr;
+    let pool_blocking = Arc::clone(&upstream.pool);
     let run_blocking = |listener: TcpListener| {
         let pool = pool_blocking;
         serve_tcp_multithreaded(listener, server_threads, stop.clone(), move |mut cli| {
@@ -1647,25 +1698,8 @@ fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, transport: 
                             let _ = write!(fwd_req, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
                             rbuf.drain(..out.consumed);
 
-                            let mut up_stream = match pool.lock().ok().and_then(|mut g| g.pop()) {
-                                Some(s) => s,
-                                None => match connect_tcp_stream(up_addr, "h1-proxy-up") {
-                                    Ok(s) => s,
-                                    Err(_) => return,
-                                },
-                            };
-                            let exchange_ok = up_stream.write_all(&fwd_req).is_ok() && read_http1_response_from(&mut up_stream, &mut up_rbuf, false, true, Some(&mut up_body)).is_ok();
-                            if !exchange_ok {
-                                let Ok(mut fresh) = connect_tcp_stream(up_addr, "h1-proxy-up") else { return };
-                                if fresh.write_all(&fwd_req).is_err() || read_http1_response_from(&mut fresh, &mut up_rbuf, false, true, Some(&mut up_body)).is_err() {
-                                    return;
-                                }
-                                up_stream = fresh;
-                            }
-                            if let Ok(mut g) = pool.lock()
-                                && g.len() < 32
-                            {
-                                g.push(up_stream);
+                            if !forward_to_upstream_pooled(up_addr, &pool, "h1-proxy-up", &fwd_req, &mut up_rbuf, &mut up_body) {
+                                return;
                             }
                             resp_out.clear();
                             let _ = write!(resp_out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", up_body.len());
@@ -1693,14 +1727,7 @@ fn serve_h1_proxy_loop(listener: TcpListener, server_threads: usize, transport: 
         run_blocking(listener);
     }
 
-    if let Ok(mut g) = pool.lock() {
-        g.clear();
-    }
-    if let Some(s) = stop {
-        s.store(true, Ordering::Release);
-    }
-    let _ = TcpStream::connect_timeout(&up_addr, Duration::from_millis(50));
-    let _ = up_handle.join();
+    upstream.shutdown(stop);
 }
 
 fn serve_h2c_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
@@ -1742,27 +1769,7 @@ fn serve_h2c_proxy_conn(mut cli: TcpStream, up_addr: SocketAddr, pool: &Mutex<Ve
     let forward_one = |path: &str, fwd_req: &mut Vec<u8>, up_rbuf: &mut Vec<u8>, up_body: &mut Vec<u8>| -> bool {
         fwd_req.clear();
         let _ = write!(fwd_req, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-h2c-proxy\r\nConnection: keep-alive\r\n\r\n");
-        let mut up_stream = match pool.lock().ok().and_then(|mut g| g.pop()) {
-            Some(s) => s,
-            None => match connect_tcp_stream(up_addr, "h2c-proxy-up") {
-                Ok(s) => s,
-                Err(_) => return false,
-            },
-        };
-        let ok = up_stream.write_all(fwd_req).is_ok() && read_http1_response_from(&mut up_stream, up_rbuf, false, true, Some(up_body)).is_ok();
-        if !ok {
-            let Ok(mut fresh) = connect_tcp_stream(up_addr, "h2c-proxy-up") else { return false };
-            if fresh.write_all(fwd_req).is_err() || read_http1_response_from(&mut fresh, up_rbuf, false, true, Some(up_body)).is_err() {
-                return false;
-            }
-            up_stream = fresh;
-        }
-        if let Ok(mut g) = pool.lock()
-            && g.len() < 32
-        {
-            g.push(up_stream);
-        }
-        true
+        forward_to_upstream_pooled(up_addr, pool, "h2c-proxy-up", fwd_req, up_rbuf, up_body)
     };
 
     loop {
@@ -1867,35 +1874,13 @@ fn serve_h2c_proxy_conn(mut cli: TcpStream, up_addr: SocketAddr, pool: &Mutex<Ve
 }
 
 fn serve_h2c_proxy_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
-    const UPSTREAM_RESP: &[u8] =
-        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 79\r\nConnection: keep-alive\r\n\r\n{\"status\":\"ok\",\"service\":\"upstream-origin\",\"proxy\":\"marbhttp\",\"items\":[1,2,3,4]}";
-    let Ok(up_listener) = bind_tcp_listener_for_bench() else { return };
-    let Ok(up_addr) = up_listener.local_addr() else { return };
-    let up_stop = stop.as_ref().map(Arc::clone);
-    let up_threads = server_threads.max(1);
-    let up_handle = thread::spawn(move || {
-        #[cfg(target_os = "linux")]
-        if transport.use_epoll() {
-            linux_transport::serve_h1_epoll_loop(up_listener, up_threads, up_stop, UPSTREAM_RESP);
-            return;
-        }
-        serve_tcp_multithreaded(up_listener, up_threads, up_stop, |st| serve_h1_static_conn(st, UPSTREAM_RESP));
-    });
-
-    let pool: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::with_capacity(32)));
-    let pool_srv = Arc::clone(&pool);
+    let Some(upstream) = UpstreamOriginHandle::spawn(server_threads, transport, stop.as_ref().map(Arc::clone)) else { return };
+    let up_addr = upstream.addr;
+    let pool_srv = Arc::clone(&upstream.pool);
     serve_tcp_multithreaded(listener, server_threads, stop.clone(), move |cli| {
         serve_h2c_proxy_conn(cli, up_addr, &pool_srv);
     });
-
-    if let Ok(mut g) = pool.lock() {
-        g.clear();
-    }
-    if let Some(s) = stop {
-        s.store(true, Ordering::Release);
-    }
-    let _ = TcpStream::connect_timeout(&up_addr, Duration::from_millis(50));
-    let _ = up_handle.join();
+    upstream.shutdown(stop);
 }
 
 fn start_httpbin_server(cfg: RunCfg) -> Result<ServerHandle, String> {

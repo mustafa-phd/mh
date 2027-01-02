@@ -82,10 +82,8 @@ impl<'a> SliceSink<'a> {
     #[inline(always)] as_slice(&self) -> &[u8] => &self.buf[..self.pos], "Returns the written prefix of the backing buffer.";
     #[inline(always)] into_written(self) -> &'a [u8] => &self.buf[..self.pos], "Consumes the sink and returns the written prefix with lifetime `'a`.";
     }
-    #[doc = "Resets the write cursor to zero."]
-    #[inline(always)]
-    pub fn clear(&mut self) {
-        self.pos = 0
+    crate::pub_getters! {
+        #[inline(always)] clear(&mut self) => self.pos = 0, "Resets the write cursor to zero.";
     }
     crate::pub_getters! {
     #[inline(always)] fn remaining(&self) -> usize => self.buf.len() - self.pos, "Returns the remaining writable capacity in bytes.";
@@ -146,10 +144,8 @@ mod alloc_sinks {
         #[inline(always)] const limit(&self) -> usize => self.limit, "Returns the configured byte limit.";
         #[inline(always)] remaining(&self) -> usize => self.limit.saturating_sub(self.buf.len()), "Returns the remaining writable capacity before reaching `limit`.";
         }
-        #[doc = "Clears the backing buffer while retaining its allocation."]
-        #[inline(always)]
-        pub fn clear(&mut self) {
-            self.buf.clear()
+        crate::pub_getters! {
+            #[inline(always)] clear(&mut self) => self.buf.clear(), "Clears the backing buffer while retaining its allocation.";
         }
     }
     impl ByteSink for BoundedVecSink<'_> {
@@ -427,9 +423,7 @@ impl<const N: usize> StackSpillBuf<N> {
     #[cfg(feature = "alloc")]
     #[inline]
     pub(crate) fn set_ascii_lower(&mut self, src: &[u8]) -> &[u8] {
-        if src.len() > N || !self.is_inline() {
-            return self.set_ascii_lower_heap(src);
-        }
+        crate::ret_if!(src.len() > N || !self.is_inline(), self.set_ascii_lower_heap(src));
         match self {
             Self::Inline { buf, len } => {
                 crate::_swar::copy_lower_ascii_swar(&mut buf[..src.len()], src);
@@ -585,10 +579,9 @@ impl<'a, S: ByteSink + ?Sized> DynSinkRef<'a, S> {
         #[inline(always)] fn new(sink: &'a mut S) -> Self => Self(sink), "Wraps a mutable [`ByteSink`] reference so it can be passed as `&mut dyn ByteSink`.";
     }
 }
-#[doc = "Wraps `sink` in a [`DynSinkRef`] so generic callers can invoke `&mut dyn ByteSink` helpers without monomorphization bloat."]
-#[inline(always)]
-pub fn as_dyn_sink<S: ByteSink + ?Sized>(sink: &mut S) -> DynSinkRef<'_, S> {
-    DynSinkRef(sink)
+crate::pub_getters! {
+    #[inline(always)] "Wraps `sink` in a [`DynSinkRef`] so generic callers can invoke `&mut dyn ByteSink` helpers without monomorphization bloat." =>
+        fn as_dyn_sink[S: crate::ByteSink + ?Sized](sink: &mut S) -> DynSinkRef<'_, S>  = DynSinkRef(sink);
 }
 impl<S: ByteSink + ?Sized> ByteSink for DynSinkRef<'_, S> {
     #[inline(always)]

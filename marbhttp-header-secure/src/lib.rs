@@ -15,16 +15,6 @@
 //! let m304 = validate_response_headers(r304, &[Header { name: sp(27, 14), value: sp(43, 2) }], &cfg, 1, Some(304)).unwrap();
 //! assert_eq!((m304.content_length, m304.should_keep_alive_response(1, Some(304))), (Some(42), true));
 //! ```
-//!
-//! # `no_std` Hash Seeding
-//!
-//! With the default `std` feature enabled, internal keyed hash tables (such as `HeaderMap`'s
-//! custom-header index) draw initial entropy from `std::collections::hash_map::RandomState`.
-//! In `no_std` builds (`--no-default-features --features alloc`), the fallback mixes stack and
-//! static addresses with a per-call atomic counter. On embedded `no_std` targets without ASLR
-//! that process untrusted input, callers should supply a CSPRNG-derived seed explicitly via
-//! `HeaderMap::with_seed` (or the corresponding `with_seed` map/set constructor) to prevent
-//! hash-flooding DoS.
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -534,8 +524,7 @@ pub mod _swar {
         let Ok(b) = <&[u8; 14]>::try_from(n) else {
             return false;
         };
-        let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let w1 = u64::from_le_bytes([b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13]]);
+        let (w0, w1) = (u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]), u64::from_le_bytes([b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13]]));
         (w0 | 0x0020_2020_2020_2020) == CL.0 && (w1 | 0x2020_2020_2020_0020) == CL.1
     }
     crate::pub_getters! {
@@ -611,8 +600,7 @@ pub mod _swar {
         let Ok(b) = <&[u8; 17]>::try_from(n) else {
             return false;
         };
-        let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let w1 = u64::from_le_bytes([b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]]);
+        let (w0, w1) = (u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]), u64::from_le_bytes([b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]]));
         b[8] == b'-' && (w0 | LOWER) == TE.0 && (w1 | LOWER) == TE.1
     }
     #[inline(always)]
@@ -677,10 +665,6 @@ pub mod _swar {
         super::wymix(super::wymix(a ^ h, b ^ K1) ^ (len as u64).wrapping_mul(K0), K0 ^ seed)
     }
     /// Returns a fresh per-instance randomized hash seed for open-addressed tables.
-    ///
-    /// With the `std` feature enabled, initial entropy is drawn from `std::collections::hash_map::RandomState`. In `no_std` builds, the fallback mixes stack
-    /// and static addresses with a per-call atomic counter via `splitmix64`; `no_std` deployments without ASLR handling untrusted input should pass a CSPRNG-derived seed
-    /// explicitly via `HeaderMap::with_seed` (or the corresponding `with_seed` map/set constructor).
     #[doc(hidden)]
     #[cold]
     #[inline(never)]
@@ -860,8 +844,7 @@ pub mod _swar {
     #[inline(always)]
     const fn pow10_const(t: usize) -> u64 {
         crate::ret_if!(t == 0, 0);
-        let mut p = 1u64;
-        let mut i = 0usize;
+        let (mut p, mut i) = (1u64, 0usize);
         while i < t {
             p *= 10;
             i += 1;
@@ -1419,8 +1402,7 @@ fn eq_ascii_ci_16<const FORBID_DELIM: bool>(a: &[u8; 16], b: &[u8; 16]) -> bool 
     let mut bad = [0u8; 16];
     for i in 0..16 {
         let (ca, cb) = (a[i], b[i]);
-        let diff = ca ^ cb;
-        let lc = ca | 0x20;
+        let (diff, lc) = (ca ^ cb, ca | 0x20);
         let not_alpha = lc.wrapping_sub(b'a').saturating_sub(25);
         let mut lane = (diff & !0x20) | if (diff & 0x20) != 0 { not_alpha } else { 0 };
         if FORBID_DELIM {
@@ -1729,8 +1711,7 @@ pub(crate) fn scan_all_16_8_1(s: &[u8], bad16: fn(&[u8; 16]) -> [u8; 16], bad8: 
 #[inline]
 pub(crate) fn scan_clean_vchar_sp_3<const D1: u8, const D2: u8, const D3: u8>(s: &[u8], mut i: usize) -> usize {
     while i + 16 <= s.len() {
-        let c = chunk16(s, i);
-        let mut m = 0u16;
+        let (c, mut m) = (chunk16(s, i), 0u16);
         for (k, &b) in c.iter().enumerate() {
             m |= u16::from(b.wrapping_sub(0x20) > 0x5e || b == D1 || b == D2 || b == D3) << k;
         }
@@ -1907,11 +1888,8 @@ pub fn parse_content_length(value: &[u8]) -> Option<u64> {
         }),
     }
 }
-#[doc = "Trims leading and trailing HTTP OWS (`SP` / `HTAB`) from `value`."]
-#[doc(hidden)]
-#[inline(always)]
-pub fn trim_ows(value: &[u8]) -> &[u8] {
-    trim_slice(value, 0).0
+crate::pub_getters! {
+    #[inline(always)] #[doc(hidden)] "Trims leading and trailing HTTP OWS (`SP` / `HTAB`) from `value`." => fn trim_ows(value: &[u8]) -> &[u8]  = trim_slice(value, 0).0;
 }
 #[inline(always)]
 pub(crate) fn trim_slice(mut sl: &[u8], mut off: usize) -> (&[u8], usize) {
@@ -1945,8 +1923,7 @@ pub(crate) fn host_alpha_fast(v: &[u8]) -> bool {
 }
 #[inline(always)]
 const fn swar_bad_ascii_range8<const LO: u8, const SPAN: u8>(w: u64) -> u64 {
-    let lo8 = (LO as u64) * 0x0101_0101_0101_0101;
-    let hi8 = (0x7fu8.wrapping_sub(LO.wrapping_add(SPAN)) as u64) * 0x0101_0101_0101_0101;
+    let (lo8, hi8) = ((LO as u64) * 0x0101_0101_0101_0101, (0x7fu8.wrapping_sub(LO.wrapping_add(SPAN)) as u64) * 0x0101_0101_0101_0101);
     (w | w.wrapping_sub(lo8) | w.wrapping_add(hi8)) & 0x8080_8080_8080_8080
 }
 #[inline(never)]
@@ -1954,8 +1931,7 @@ fn is_all_ascii_range_gt64<const LO: u8, const SPAN: u8>(value: &[u8]) -> bool {
     let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
     for ch in chunks {
         if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>()) {
-            a0 = or_bad_range_32::<LO, SPAN>(a0, c0);
-            a1 = or_bad_range_32::<LO, SPAN>(a1, c1);
+            (a0, a1) = (or_bad_range_32::<LO, SPAN>(a0, c0), or_bad_range_32::<LO, SPAN>(a1, c1));
         }
     }
     if !rem.is_empty() {
@@ -1988,8 +1964,7 @@ pub(crate) fn is_all_ascii_range<const LO: u8, const SPAN: u8>(value: &[u8]) -> 
     } else if l >= 8 {
         (swar_bad_ascii_range8::<LO, SPAN>(read_le_u64(value, 0)) | swar_bad_ascii_range8::<LO, SPAN>(read_le_u64(value, l - 8))) == 0
     } else if l >= 4 {
-        let lo4 = (LO as u32) * 0x0101_0101;
-        let hi4 = (0x7fu8.wrapping_sub(LO.wrapping_add(SPAN)) as u32) * 0x0101_0101;
+        let (lo4, hi4) = ((LO as u32) * 0x0101_0101, (0x7fu8.wrapping_sub(LO.wrapping_add(SPAN)) as u32) * 0x0101_0101);
         let (w0, w1) = (read_le_u32(value, 0), read_le_u32(value, l - 4));
         (((w0 | w0.wrapping_sub(lo4) | w0.wrapping_add(hi4)) | (w1 | w1.wrapping_sub(lo4) | w1.wrapping_add(hi4))) & 0x8080_8080) == 0
     } else {
@@ -2006,8 +1981,7 @@ fn value_relaxed_free_ge32(value: &[u8]) -> bool {
     let (mut a0, mut a1, (chunks, rem)) = ([0u8; 32], [0u8; 32], value.as_chunks::<64>());
     for ch in chunks {
         if let (Some(c0), Some(c1)) = (ch.first_chunk::<32>(), ch.last_chunk::<32>()) {
-            a0 = or_bad_relaxed_32(a0, c0);
-            a1 = or_bad_relaxed_32(a1, c1);
+            (a0, a1) = (or_bad_relaxed_32(a0, c0), or_bad_relaxed_32(a1, c1));
         }
     }
     if !rem.is_empty() {

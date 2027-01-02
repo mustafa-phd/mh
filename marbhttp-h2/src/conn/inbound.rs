@@ -71,14 +71,10 @@ impl H2Connection {
     /// Parses and processes a single HTTP/2 frame from `buf`, returning `(H2Event, bytes_consumed)` and recording [`Self::last_consumed_frame_len`].
     #[inline]
     pub fn feed_frame<'a>(&mut self, buf: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
-        if let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() {
-            if self.has_flag(F_FAST_READY) {
-                return self.feed_frame_fast_raw(hdr_bytes, rest);
-            }
-            self.feed_frame_slow_raw(hdr_bytes, rest)
-        } else {
-            Err(self.feed_frame_incomplete())
-        }
+        let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() else {
+            return Err(self.feed_frame_incomplete());
+        };
+        self.feed_frame_raw(hdr_bytes, rest)
     }
     #[inline]
     fn feed_frame_fast_raw<'a>(&mut self, hdr_bytes: &[u8; FRAME_HEADER_LEN], rest: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
@@ -191,11 +187,7 @@ impl H2Connection {
         let is_active = self.is_extended_connect_stream(stream_id);
         let is_pending_eof = !is_active && self.cold.as_deref_mut().and_then(|c| c.capsules.as_deref_mut()).is_some_and(|cap| cap.take_pending_eof(stream_id));
         ensure!(is_active || is_pending_eof, H2Error::CapsuleError);
-        let reader = self.cold.as_deref_mut().and_then(|c| c.capsules.as_deref_mut()).and_then(|cap| {
-            let r = cap.capsule_readers.remove(stream_id as u64)?;
-            cap.capsule_buffered_bytes = cap.capsule_buffered_bytes.saturating_sub(r.buffered_len());
-            Some(r)
-        });
+        let reader = self.cold.as_deref_mut().and_then(|c| c.capsules.as_deref_mut()).and_then(|cap| cap.remove_reader(stream_id));
         let rem_budget = (self.config.max_body.min(1024 * 1024) as usize).saturating_sub(self.capsule_buffered_bytes());
         let mut reader = reader.unwrap_or_else(|| CapsuleReader::new(rem_budget));
         reader.set_max_capsule_len(rem_budget);
@@ -220,7 +212,7 @@ impl H2Connection {
         &mut self, stream_id: u32, session: &mut crate::webtransport::WebTransportSession, data: &[u8], end_stream: bool, mut on_capsule: F,
     ) -> Result<(), H2Error> {
         let is_wt_active = self.is_wt_session_stream(stream_id);
-        let is_wt_pending_eof = !is_wt_active && self.cold.as_deref().and_then(|c| c.capsules.as_deref()).is_some_and(|cap| cap.is_pending_wt_eof(stream_id));
+        let is_wt_pending_eof = !is_wt_active && self.cold.as_deref().and_then(|c| c.capsules.as_deref()).is_some_and(|cap| cap.pending_eof_wt_capsules.contains(stream_id as u64));
         ensure!(is_wt_active || is_wt_pending_eof, H2Error::CapsuleError);
         let mut wt_err = None;
         let feed_res = self.feed_capsule_data(stream_id, data, end_stream, |ev, _| {
@@ -435,17 +427,20 @@ impl H2Connection {
             _ => 0,
         }
     }
-    /// Drains queued automatic control replies (`GOAWAY`, `RST_STREAM`, `SETTINGS ACK`, `PING ACK`, or `WINDOW_UPDATE`) in FIFO order into `out`.
-    #[inline]
-    pub fn drain_pending_into(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    fn drain_pending_inner(&mut self, out: &mut dyn ByteSink, err_on_zero_small: bool) -> Result<usize, FeedError> {
         if !self.cold.as_deref().is_some_and(|c| !c.pending_replies.is_empty()) {
             return Ok(0);
         }
-        match self.flush_pending_reply(&mut as_dyn_sink(out)) {
+        match self.flush_pending_reply(out) {
             Ok(w) => Ok(w),
-            Err(fe) if fe.error == H2Error::BufferTooSmall && fe.written > 0 => Ok(fe.written),
-            Err(fe) => Err(fe.error),
+            Err(fe) if fe.error == H2Error::BufferTooSmall && (!err_on_zero_small || fe.written > 0) => Ok(fe.written),
+            Err(fe) => Err(fe),
         }
+    }
+    /// Drains queued automatic control replies (`GOAWAY`, `RST_STREAM`, `SETTINGS ACK`, `PING ACK`, or `WINDOW_UPDATE`) in FIFO order into `out`.
+    #[inline]
+    pub fn drain_pending_into(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+        self.drain_pending_inner(&mut as_dyn_sink(out), true).map_err(|fe| fe.error)
     }
     #[inline]
     fn emit_or_queue_reply(&mut self, reply: PendingReply, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
@@ -455,10 +450,7 @@ impl H2Connection {
         }
         match self.emit_pending_reply(reply, false, out) {
             Ok(w) => Ok(w),
-            Err(H2Error::BufferTooSmall) => {
-                self.enqueue_pending_reply(reply)?;
-                Ok(0)
-            }
+            Err(H2Error::BufferTooSmall) => self.enqueue_pending_reply(reply).map(|()| 0),
             Err(e) => Err(e),
         }
     }
@@ -484,14 +476,12 @@ impl H2Connection {
         } else {
             None
         };
-        if let Some(r) = reply {
-            return match self.emit_or_queue_reply(r, out) {
-                Ok(extra) => FeedError { error, consumed, written: prev_written + extra },
-                Err(H2Error::OutboundControlFrameLimitExceeded) => FeedError { error: H2Error::OutboundControlFrameLimitExceeded, consumed, written: prev_written },
-                Err(_) => FeedError { error, consumed, written: prev_written },
-            };
-        }
-        FeedError { error, consumed, written: prev_written }
+        let (error, written) = match reply.map(|r| self.emit_or_queue_reply(r, out)) {
+            Some(Ok(extra)) => (error, prev_written + extra),
+            Some(Err(H2Error::OutboundControlFrameLimitExceeded)) => (H2Error::OutboundControlFrameLimitExceeded, prev_written),
+            _ => (error, prev_written),
+        };
+        FeedError { error, consumed, written }
     }
     /// Transactionally processes one HTTP/2 frame from `buf` and emits mandatory RFC 9113 replies (`SETTINGS`/`PING` ACK, `RST_STREAM`, `GOAWAY`, `WINDOW_UPDATE`, and optional BDP updates) into `out`.
     #[inline(always)]
@@ -500,15 +490,7 @@ impl H2Connection {
     }
     #[inline(never)]
     fn feed_frame_into_dyn<'a>(&mut self, buf: &'a [u8], out: &mut dyn ByteSink) -> Result<FeedOutcome<'a>, FeedError> {
-        let prev_w = if self.cold.as_deref().is_some_and(|c| !c.pending_replies.is_empty()) {
-            match self.flush_pending_reply(out) {
-                Ok(w) => w,
-                Err(fe) if fe.error == H2Error::BufferTooSmall => fe.written,
-                Err(fe) => return Err(fe),
-            }
-        } else {
-            0
-        };
+        let prev_w = self.drain_pending_inner(out, false)?;
         let res = if let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() {
             if !out.is_unbounded() && !self.precheck_reply_capacity_raw(decode_raw_header(hdr_bytes), rest, out) {
                 return Err(FeedError { error: H2Error::BufferTooSmall, consumed: 0, written: prev_w });
@@ -632,7 +614,14 @@ impl H2Connection {
             }
             Frame::RstStream { stream_id, error_code } => {
                 *frame_sid = stream_id;
-                self.handle_rst_stream(stream_id).map(|()| H2Event::RstStream { stream_id, error_code })
+                let removed = self.remove_stream(stream_id);
+                ensure!(removed || self.is_known_closed(stream_id) || self.is_goaway_refused(stream_id), H2Error::ProtocolError);
+                if !removed && self.cold.is_some() {
+                    self.clear_stream_cold_inner(stream_id, false, false);
+                }
+                self.record_reset(stream_id, false);
+                self.record_rst_event()?;
+                self.record_control_frame().map(|()| H2Event::RstStream { stream_id, error_code })
             }
             Frame::Continuation { stream_id, end_headers, header_block } => {
                 *frame_sid = stream_id;
@@ -640,7 +629,13 @@ impl H2Connection {
             }
             Frame::PushPromise { stream_id, end_headers, promised_stream_id, header_block, .. } => {
                 *frame_sid = stream_id;
-                self.handle_push_promise(stream_id, end_headers, promised_stream_id, header_block)
+                ensure!(self.config.role == H2Role::Client && !self.has_flag(F_LOC_PUSH_DISABLED), H2Error::ProtocolError);
+                let assoc_ok = self.is_local_initiated(stream_id) && (self.streams.get(stream_id).is_some_and(|e| matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal)) || self.is_locally_reset(stream_id));
+                ensure!(assoc_ok && promised_stream_id != 0 && (promised_stream_id & 1) == 0 && promised_stream_id > self.last_remote_stream_id, H2Error::ProtocolError);
+                if !self.is_goaway_refused(promised_stream_id) {
+                    self.advance_last_remote_stream_id(promised_stream_id, true);
+                }
+                self.finish_or_buffer_headers(stream_id, false, end_headers, HeaderBlockKind::PushPromise { promised_stream_id }, header_block)
             }
             Frame::AltSvc { stream_id, origin, field_value } => self.record_control_frame().map(|()| {
                 if self.config.role == H2Role::Server || (stream_id == 0) == origin.is_empty() {
@@ -654,7 +649,7 @@ impl H2Connection {
             }
             Frame::Unknown { header, payload } => self.record_control_frame().map(|()| {
                 let raw_ty = header.frame_type.as_u8();
-                if self.is_extension_frame_registered(raw_ty) {
+                if self.cold.as_deref().and_then(|c| c.ext.as_deref()).is_some_and(|e| e.has_ext_frame(raw_ty)) {
                     H2Event::ExtensionFrame { frame_type: raw_ty, flags: header.flags, stream_id: header.stream_id, payload }
                 } else {
                     H2Event::Ignored { frame_type: header.frame_type, stream_id: header.stream_id }
@@ -696,10 +691,14 @@ impl H2Connection {
         }
     }
     fn finish_or_buffer_headers<'a>(&mut self, stream_id: u32, end_stream: bool, end_headers: bool, kind: HeaderBlockKind, header_block: &[u8]) -> Result<H2Event<'a>, H2Error> {
-        if end_headers {
-            return self.finalize_header_block(stream_id, end_stream, kind, header_block);
-        }
         let max_list = self.active_max_header_list_size() as usize;
+        if end_headers {
+            if let Err(e) = self.hpack.decode_into(header_block, &mut self.scratch, max_list) {
+                self.remove_if_resp_or_trailers(stream_id, kind);
+                return Err(e);
+            }
+            return self.finalize_decoded_header_block(stream_id, end_stream, kind);
+        }
         let max_wire = max_list.saturating_mul(4).saturating_add(64);
         if header_block.len() > max_wire {
             self.remove_if_resp_or_trailers(stream_id, kind);
@@ -716,29 +715,13 @@ impl H2Connection {
         self.flags &= !F_FAST_READY;
         Ok(H2Event::ContinuationPending { stream_id })
     }
-    fn handle_push_promise<'a>(&mut self, stream_id: u32, end_headers: bool, promised_stream_id: u32, header_block: &[u8]) -> Result<H2Event<'a>, H2Error> {
-        ensure!(self.config.role == H2Role::Client && !self.has_flag(F_LOC_PUSH_DISABLED), H2Error::ProtocolError);
-        let assoc_ok = self.is_local_initiated(stream_id) && (self.streams.get(stream_id).is_some_and(|e| matches!(e.state, StreamState::Open | StreamState::HalfClosedLocal)) || self.is_locally_reset(stream_id));
-        ensure!(assoc_ok && promised_stream_id != 0 && (promised_stream_id & 1) == 0 && promised_stream_id > self.last_remote_stream_id, H2Error::ProtocolError);
-        if !self.is_goaway_refused(promised_stream_id) {
-            self.advance_last_remote_stream_id(promised_stream_id, true);
-        }
-        self.finish_or_buffer_headers(stream_id, false, end_headers, HeaderBlockKind::PushPromise { promised_stream_id }, header_block)
-    }
-    fn handle_rst_stream(&mut self, stream_id: u32) -> Result<(), H2Error> {
-        let removed = self.remove_stream(stream_id);
-        ensure!(removed || self.is_known_closed(stream_id) || self.is_goaway_refused(stream_id), H2Error::ProtocolError);
-        if !removed && self.cold.is_some() {
-            self.clear_stream_cold(stream_id, false);
-        }
-        self.record_reset(stream_id, false);
-        self.record_rst_event()?;
-        self.record_control_frame()
-    }
     #[cold]
     #[inline(never)]
-    fn resolve_request_priority(&mut self, stream_id: u32) -> StreamPriority {
+    fn resolve_request_priority(&mut self, stream_id: u32, decay_ctrl: bool) -> StreamPriority {
         if let Some(c) = self.cold.as_deref_mut() {
+            if decay_ctrl && c.control_frame_streak > 0 {
+                c.control_frame_streak = c.control_frame_streak.saturating_sub(2);
+            }
             if let Some(t) = c.timers.as_deref_mut() {
                 t.idle_deadline_us = None;
             }
@@ -750,25 +733,15 @@ impl H2Connection {
     }
     #[cold]
     #[inline(never)]
-    fn mark_ext_connect_cold(&mut self, stream_id: u32, is_wt_session: bool) {
+    pub(super) fn mark_ext_connect_cold(&mut self, stream_id: u32, is_wt_session: bool) {
         if let Some(e) = self.streams.get_mut(stream_id) {
-            e.set_ext_connect(true);
+            e.flags = (e.flags & !super::FLAG_METHOD_MASK) | crate::sched::METHOD_EXT_CONNECT;
             if is_wt_session {
                 e.set_flag(crate::sched::FLAG_WT_SESSION, true);
                 let c = self.cold_mut();
                 c.active_wt_sessions = c.active_wt_sessions.saturating_add(1);
             }
         }
-    }
-    #[cold]
-    #[inline(never)]
-    fn on_request_headers_cold(&mut self, stream_id: u32) -> StreamPriority {
-        if let Some(c) = self.cold.as_deref_mut()
-            && c.control_frame_streak > 0
-        {
-            c.control_frame_streak = c.control_frame_streak.saturating_sub(2);
-        }
-        self.resolve_request_priority(stream_id)
     }
     #[cold]
     #[inline(never)]
@@ -781,7 +754,7 @@ impl H2Connection {
             ensure!(cl <= self.config.max_body, H2Error::BodyTooLarge);
             ensure!(!end_stream || cl == 0, H2Error::ContentLengthMismatch);
         }
-        let prio = if cold_none && !self.scratch.has_priority() { StreamPriority::DEFAULT } else { self.on_request_headers_cold(stream_id) };
+        let prio = if cold_none && !self.scratch.has_priority() { StreamPriority::DEFAULT } else { self.resolve_request_priority(stream_id, true) };
         let active_iws = if cold_none { self.config.initial_window_size } else { self.active_initial_window_size() };
         let seed = self.hpack.hash_seed();
         if max_body <= u32::MAX as u64 {
@@ -807,11 +780,6 @@ impl H2Connection {
             self.mark_ext_connect_cold(stream_id, is_wt_session);
         }
         Ok(H2Event::RequestHeaders { stream_id, head, end_stream })
-    }
-    #[inline(always)]
-    fn finish_request_headers<'a>(&mut self, stream_id: u32, end_stream: bool) -> Result<H2Event<'a>, H2Error> {
-        let cold_none = self.cold.is_none();
-        self.finish_request_headers_fast(stream_id, end_stream, cold_none)
     }
     #[inline]
     fn finish_request_headers_fast<'a>(&mut self, stream_id: u32, end_stream: bool, cold_none: bool) -> Result<H2Event<'a>, H2Error> {
@@ -929,7 +897,7 @@ impl H2Connection {
             self.record_reset(promised_stream_id, true);
             return Ok(H2Event::PushPromiseCancelled { stream_id, promised_stream_id });
         }
-        if self.reserved_remote_streams() >= self.max_reserved_remote_streams() {
+        if self.cold.as_deref().map_or(0, |c| c.reserved_remote_streams) >= self.max_reserved_remote_streams() {
             return Err(self.record_stream_error(promised_stream_id, H2Error::MaxConcurrentStreamsExceeded));
         }
         let head = validate_req_cold(&self.scratch, &self.config.header_security).map_err(|e| if e.is_stream_error() { self.record_stream_error(promised_stream_id, e) } else { e })?;
@@ -938,7 +906,7 @@ impl H2Connection {
             return Err(self.record_stream_error(promised_stream_id, H2Error::StreamProtocolError));
         }
         let method = if method_bytes == b"HEAD" { RequestMethod::Head } else { RequestMethod::Other };
-        let prio = if self.cold.is_none() && !self.scratch.has_priority() { StreamPriority::DEFAULT } else { self.resolve_request_priority(promised_stream_id) };
+        let prio = if self.cold.is_none() && !self.scratch.has_priority() { StreamPriority::DEFAULT } else { self.resolve_request_priority(promised_stream_id, false) };
         self.insert_stream(promised_stream_id, StreamInit { state: StreamState::ReservedRemote, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: prio })?;
         let base_local_iws = self.active_initial_window_size() as i32;
         if let Some(e) = self.streams.get_mut(promised_stream_id) {
@@ -947,14 +915,6 @@ impl H2Connection {
         }
         self.cold_mut().reserved_remote_streams = self.cold_mut().reserved_remote_streams.saturating_add(1);
         Ok(H2Event::PushPromise { stream_id, promised_stream_id, head })
-    }
-    fn finalize_header_block<'a>(&mut self, stream_id: u32, end_stream: bool, kind: HeaderBlockKind, header_block: &[u8]) -> Result<H2Event<'a>, H2Error> {
-        let max_list = self.active_max_header_list_size() as usize;
-        if let Err(e) = self.hpack.decode_into(header_block, &mut self.scratch, max_list) {
-            self.remove_if_resp_or_trailers(stream_id, kind);
-            return Err(e);
-        }
-        self.finalize_decoded_header_block(stream_id, end_stream, kind)
     }
     #[cold]
     #[inline(never)]
@@ -991,10 +951,12 @@ impl H2Connection {
             HeaderBlockKind::Trailers => {
                 let res = validate_h2_trailers(&self.scratch, &self.config.header_security).and_then(|()| self.streams.slot_of(stream_id).map_or(Ok(()), |s| self.finish_stream_in_body(s, stream_id)));
                 self.fail_stream(stream_id, res)?;
-                self.close_stream_side(stream_id, StreamState::HalfClosedLocal, StreamState::HalfClosedRemote);
+                if let Some(slot) = self.streams.slot_of(stream_id) {
+                    self.close_stream_side_slot(slot, StreamState::HalfClosedLocal, StreamState::HalfClosedRemote);
+                }
                 Ok(H2Event::Trailers { stream_id })
             }
-            HeaderBlockKind::Request => self.finish_request_headers(stream_id, end_stream),
+            HeaderBlockKind::Request => self.finish_request_headers_fast(stream_id, end_stream, self.cold.is_none()),
             HeaderBlockKind::Response => self.finalize_response_block(stream_id, end_stream),
         }
     }
@@ -1051,7 +1013,15 @@ impl H2Connection {
             }
             let expected = expected_response_body_len(head.status, head.content_length, method);
             let max_body = if tunnel { u64::MAX } else { self.config.max_body };
-            if let Err(err) = self.set_stream_in_body_expected(slot, stream_id, expected, max_body).and_then(|()| if end_stream { self.finish_stream_in_body(slot, stream_id) } else { Ok(()) }) {
+            let body_res = self.streams.get_slot_mut(slot).set_body_expected_inline(expected, max_body).and_then(|large| {
+                self.set_cold_stream_opt(stream_id, large, |c| &mut c.large_in_bodies);
+                if end_stream {
+                    self.finish_stream_in_body(slot, stream_id)
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(err) = body_res {
                 self.remove_stream_slot(slot);
                 return Err(err);
             }
@@ -1113,7 +1083,7 @@ impl H2Connection {
         if len == 0 {
             return self.record_control_frame();
         }
-        let budget = self.effective_data_frame_budget();
+        let budget = self.config.data_frame_budget.unwrap_or_else(|| (self.config.initial_connection_window_size / 2).max(super::DEFAULT_MIN_DATA_FRAME_BUDGET));
         if budget == 0 {
             return Ok(());
         }
@@ -1153,7 +1123,9 @@ impl H2Connection {
     #[inline(never)]
     fn push_large_or_unbounded_data_cold(&mut self, slot: u32, stream_id: u32, len: usize, end_stream: bool) -> Result<bool, H2Error> {
         if self.streams.get_slot(slot).is_large_in_body() {
-            self.push_stream_in_body(slot, stream_id, len)?;
+            if let Some(bt) = self.cold.as_deref_mut().and_then(|c| c.large_in_bodies.get_mut(stream_id as u64)) {
+                bt.push(len)?;
+            }
             if end_stream {
                 self.finish_stream_in_body(slot, stream_id)?;
             }
@@ -1176,23 +1148,22 @@ impl H2Connection {
                 return Err(self.finish_frame_err(stream_id, err));
             }
             entry.recv_window -= flow_len;
-            let remove_slot = if entry.is_inline_bounded_body() {
-                if let Err(e) = entry.push_bounded_inline(data.len(), end_stream) {
+            let remove_res = if (entry.flags & 2) == 0 {
+                entry.push_bounded_inline(data.len(), end_stream).map(|()| {
+                    let rm = end_stream && entry.state == StreamState::HalfClosedLocal;
+                    if end_stream && !rm {
+                        entry.state = StreamState::HalfClosedRemote;
+                    }
+                    rm
+                })
+            } else {
+                self.push_large_or_unbounded_data_cold(slot, stream_id, data.len(), end_stream)
+            };
+            let remove_slot = match remove_res {
+                Ok(rm) => rm,
+                Err(e) => {
                     let err = self.reject_data_slot(slot, conn_win, flow_len, e);
                     return Err(self.finish_frame_err(stream_id, err));
-                }
-                let rm = end_stream && entry.state == StreamState::HalfClosedLocal;
-                if end_stream && !rm {
-                    entry.state = StreamState::HalfClosedRemote;
-                }
-                rm
-            } else {
-                match self.push_large_or_unbounded_data_cold(slot, stream_id, data.len(), end_stream) {
-                    Ok(rm) => rm,
-                    Err(e) => {
-                        let err = self.reject_data_slot(slot, conn_win, flow_len, e);
-                        return Err(self.finish_frame_err(stream_id, err));
-                    }
                 }
             };
             if pad_bytes != 0 && !end_stream {

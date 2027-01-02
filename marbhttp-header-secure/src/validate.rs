@@ -6,7 +6,6 @@ use crate::{
     read_le_u16, read_le_u32, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us16, value_control_free, value_relaxed_free, ConnectionSignals, Header,
     ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE_STATIC,
 };
-
 /// Typed result of a fused SIMD framing header scan.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,30 +108,22 @@ fn match_conn_known(v: &[u8]) -> u32 {
     match v.len() {
         10 => {
             if let Ok(b) = <&[u8; 10]>::try_from(v) {
-                let w8 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                let w2 = u16::from_le_bytes([b[8], b[9]]);
-                if (w8 | 0x2020_2000_2020_2020) == _swar::pack8(b"keep-ali", 0) && (w2 | 0x2020) == u16::from_le_bytes(*b"ve") {
-                    return FS_KA;
-                }
+                let (w8, w2) = (u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]), u16::from_le_bytes([b[8], b[9]]));
+                crate::ret_if!((w8 | 0x2020_2000_2020_2020) == _swar::pack8(b"keep-ali", 0) && (w2 | 0x2020) == u16::from_le_bytes(*b"ve"), FS_KA);
             }
             0
         }
         7 => {
             if let Ok(b) = <&[u8; 7]>::try_from(v) {
-                let w0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                let w1 = u32::from_le_bytes([b[3], b[4], b[5], b[6]]);
-                if (w0 | 0x2020_2020) == u32::from_le_bytes(*b"upgr") && (w1 | 0x2020_2020) == u32::from_le_bytes(*b"rade") {
-                    return FS_CUPG;
-                }
+                let (w0, w1) = (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), u32::from_le_bytes([b[3], b[4], b[5], b[6]]));
+                crate::ret_if!((w0 | 0x2020_2020) == u32::from_le_bytes(*b"upgr") && (w1 | 0x2020_2020) == u32::from_le_bytes(*b"rade"), FS_CUPG);
             }
             0
         }
         5 => {
             if let Ok(b) = <&[u8; 5]>::try_from(v) {
                 let w0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                if (w0 | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (b[4] | 0x20) == b'e' {
-                    return FS_CLOSE;
-                }
+                crate::ret_if!((w0 | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (b[4] | 0x20) == b'e', FS_CLOSE);
             }
             0
         }
@@ -159,9 +150,7 @@ fn match_conn_fast(v: &[u8]) -> Option<u32> {
 }
 #[inline]
 pub(crate) fn validate_expect_value(vb: &[u8]) -> Result<bool, SecureError> {
-    if vb.eq_ignore_ascii_case(b"100-continue") {
-        return Ok(true);
-    }
+    crate::ret_if!(vb.eq_ignore_ascii_case(b"100-continue"), Ok(true));
     let mut saw_any = false;
     for tok in vb.split(|&b| b == b',').map(crate::trim_ows).filter(|t| !t.is_empty()) {
         saw_any = true;
@@ -177,10 +166,8 @@ impl FramingState {
     "Returns the first framing error recorded so far, if any." => error(&self) -> Option<SecureError> = self.error;
     "Returns `true` if all observed line endings were strict CRLF." => crlf_ok(&self) -> bool = (self.flags & FS_BAD_CRLF) == 0;
     }
-    #[doc = "Records whether a line ending was strict CRLF."]
-    #[inline(always)]
-    pub fn record_crlf(&mut self, crlf: bool) {
-        self.flags |= u32::from(!crlf) * FS_BAD_CRLF
+    crate::pub_getters! {
+        #[inline(always)] record_crlf(&mut self, crlf: bool) => self.flags |= u32::from(!crlf) * FS_BAD_CRLF, "Records whether a line ending was strict CRLF.";
     }
     #[inline(always)]
     fn init(resp: bool, c: &SecureConfig) -> Self {
@@ -208,9 +195,7 @@ impl FramingState {
             }
             Host => (self.flags & FS_RESP) != 0,
             Expect => {
-                if (self.flags & FS_RESP) != 0 {
-                    return true;
-                }
+                crate::ret_if!((self.flags & FS_RESP) != 0, true);
                 if vb.eq_ignore_ascii_case(b"100-continue") {
                     self.flags |= FS_EXPECT_100;
                     return true;
@@ -541,8 +526,7 @@ impl FramingState {
     #[inline(never)]
     pub fn _scan_fused_masked<const IS_RESP: bool>(pre: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<FusedScan> {
         crate::ret_if!(init.len() > 64, None);
-        let mut scan = FusedScan::empty();
-        let cfg = (ver, code, g.max_content_length, g.allow_te_list);
+        let (mut scan, cfg) = (FusedScan::empty(), (ver, code, g.max_content_length, g.allow_te_list));
         while sec_mask != 0 {
             let idx = sec_mask.trailing_zeros() as usize;
             sec_mask &= sec_mask - 1;
@@ -550,9 +534,7 @@ impl FramingState {
             let (no, nl) = (hdr.name.off as usize, hdr.name.len as usize);
             if nl <= 17 && (!IS_RESP || nl >= 7) {
                 let b0 = *pre.get(no)? | 0x20;
-                if (b0 == SEC_FIRST_BYTE_STATIC[nl] || (!IS_RESP && nl == 14 && b0 == b'h')) && !Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, (no, nl, b0), cfg, &mut scan) {
-                    return None;
-                }
+                crate::ret_if!((b0 == SEC_FIRST_BYTE_STATIC[nl] || (!IS_RESP && nl == 14 && b0 == b'h')) && !Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, (no, nl, b0), cfg, &mut scan), None);
             }
         }
         ((scan.flags & FusedScan::FL_CL_TE_MASK) != FusedScan::FL_CL_TE_MASK).then_some(scan)
@@ -567,18 +549,14 @@ impl FramingState {
         crate::ret_if!(max_n < 17, None);
         crate::ret_if!(pre.len() > max_v && init.iter().any(|h| (h.value.len as usize) > max_v), None);
         let len_bits = if IS_RESP { SEC_LEN_MASK_RESP } else { SEC_LEN_MASK_REQ };
-        let mut scan = FusedScan::empty();
-        let cfg = (ver, code, g.max_content_length, g.allow_te_list);
-        let check_max_n = pre.len() > max_n;
+        let (mut scan, cfg, check_max_n) = (FusedScan::empty(), (ver, code, g.max_content_length, g.allow_te_list), pre.len() > max_n);
         for (idx, &hdr) in init.iter().enumerate() {
             let nl = hdr.name.len as usize;
             if nl <= 17 {
                 if ((len_bits >> nl) & 1) != 0 {
                     let no = hdr.name.off as usize;
                     let b0 = *pre.get(no)? | 0x20;
-                    if (b0 == SEC_FIRST_BYTE_STATIC[nl] || (!IS_RESP && nl == 14 && b0 == b'h')) && !Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, (no, nl, b0), cfg, &mut scan) {
-                        return None;
-                    }
+                    crate::ret_if!((b0 == SEC_FIRST_BYTE_STATIC[nl] || (!IS_RESP && nl == 14 && b0 == b'h')) && !Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, (no, nl, b0), cfg, &mut scan), None);
                 }
             } else if check_max_n && nl > max_n {
                 return None;
@@ -782,8 +760,7 @@ fn check_resp_status_sp(buf: &[u8], multi_sp: bool) -> Result<(), SecureError> {
 #[cold]
 #[inline(never)]
 fn check_leading_empty_lines(prefix: &[u8], strict_crlf: bool, max_leading: usize) -> Result<(), SecureError> {
-    let mut i = 0usize;
-    let mut lines = 0usize;
+    let (mut i, mut lines) = (0usize, 0usize);
     while i < prefix.len() {
         match prefix[i] {
             b'\r' => {
@@ -1219,6 +1196,7 @@ pub fn validate_preparsed_response_headers(buf: &[u8], headers: &[Header], confi
     validate_entry::<true, true>(buf, headers, config, version, None, None, status)
 }
 /// Fail-closed request header validator over already-parsed spans.
+///
 /// ```
 /// use marbhttp_header_secure::{validate_request_headers_strict, Header, SecureConfig, Span}; let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n";
 /// let hs = [Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } }, Header { name: Span { off: 35, len: 14 }, value: Span { off: 51, len: 1 } }];
@@ -1446,14 +1424,7 @@ pub fn matches_obfuscated_header(name: &[u8], kind: u8) -> bool {
     }
     false
 }
-
 /// Zero-copy, `no_std`, `#![forbid(unsafe_code)]` sans-IO HTTP/1.1 connection lifecycle state machine.
-///
-/// Coordinates multi-message keep-alive reuse, bounded O(1) pipelining request/response ordering,
-/// interim `1xx` response loops (`100 Continue`, `102 Processing`, `103 Early Hints`),
-/// `Expect: 100-continue` handshakes (reusing [`crate::FramingState`] and `Expect` validation),
-/// `101 Switching Protocols` upgrade handoff, `2xx CONNECT` tunnel handoff, and fail-closed
-/// connection-close / smuggling / incomplete-body guards.
 pub mod h1_conn {
     use crate::{
         bail_if,

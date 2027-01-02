@@ -1,5 +1,4 @@
 //! Zero-allocation `no_std` RFC 9110 / RFC 9111 conditional and caching header parsers and evaluators:
-//! **HTTP-date** (`IMF-fixdate` / `obs-date`), **ETag** (`EntityTag`, `If-Match`, `If-None-Match`), and **Cache-Control** directives.
 //!
 //! ```
 //! use marbhttp_header_secure::cond::{if_none_match, parse_cache_control, parse_etag, parse_http_date};
@@ -13,11 +12,8 @@
 
 use core::fmt;
 
-use crate::{
-    _swar::{eq_ascii_4, eq_ascii_8, eq_ascii_ci, find_etag_stop, scan_quoted_end, scan_token_end, skip_ows, skip_ows_sep},
-    def_err_enum, ensure, trim_ows,
-};
-
+use crate::_swar::{eq_ascii_4, eq_ascii_8, eq_ascii_ci, find_etag_stop, scan_quoted_end, scan_token_end, skip_ows, skip_ows_sep};
+use crate::{def_err_enum, ensure, trim_ows};
 def_err_enum!(
     #[doc = "Errors returned when parsing HTTP-date, ETag, Cache-Control, Vary, Age, or Retry-After header values."]
     pub enum CondError {
@@ -92,10 +88,9 @@ crate::pub_getters! {
 "Formats an RFC 9111 §5.1 `Age` delta-seconds value into `dst` without allocation." =>
         fn format_age_into(age: u32, dst: &mut [u8]) -> Option<usize> = crate::range::write_u64_dec(age as u64, dst);
 }
-#[doc = "Encodes an RFC 9111 §5.1 `Age` delta-seconds value into `out` without allocation."]
-#[inline]
-pub fn encode_age<S: crate::ByteSink + ?Sized>(age: u32, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-    crate::range::write_u64_dec_sink(age as u64, out)
+crate::pub_getters! {
+    "Encodes an RFC 9111 §5.1 `Age` delta-seconds value into `out` without allocation." =>
+        fn encode_age[S: crate::ByteSink + ?Sized](age: u32, out: &mut S) -> Result<usize, crate::SinkOverflow>  = crate::range::write_u64_dec_sink(age as u64, out);
 }
 #[doc = "Parses a single RFC 9110 §8.8.3 `ETag` header value."]
 #[inline]
@@ -120,11 +115,7 @@ impl<'a> EntityTag<'a> {
         #[inline(always)] weak_eq(&self, other: &Self) -> bool => self.tag == other.tag, "RFC 9110 §8.8.3.2 weak comparison: opaque-tags are byte-equal regardless of weakness.";
         "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes." =>
             format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
-    }
-    #[doc = "Encodes this `ETag` into `out` without allocation."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+        "Encodes this `ETag` into `out` without allocation." => sink encode(&self, out) -> Result<usize, crate::SinkOverflow>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
@@ -390,11 +381,7 @@ impl CacheControl {
             format_into(&self, dst: &mut [u8]) -> Option<usize> = self.encode(&mut crate::SliceSink::new(dst)).ok();
         #[inline] fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> =>
             self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64)), "Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`).";
-    }
-    #[doc = "Encodes these `Cache-Control` directives into `out` without allocation."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, crate::SinkOverflow> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+        "Encodes these `Cache-Control` directives into `out` without allocation." => sink encode(&self, out) -> Result<usize, crate::SinkOverflow>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     /// Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present).
     #[inline]

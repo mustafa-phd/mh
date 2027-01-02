@@ -1,8 +1,5 @@
 //! Shared, zero-allocation, constant-time Base64 and Base64URL codecs (`no_std`, `#![forbid(unsafe_code)]`).
 //!
-//! Consolidates standard RFC 4648 Base64 encoding, decoding, and validation used across
-//! `auth`, `websocket`, `csp`, and `sfv`/`priority`, plus unpadded Base64URL helpers for `h2c`.
-//!
 //! ```
 //! use marbhttp_header_secure::base64::{decode_standard_ct, encode_standard};
 //!
@@ -80,10 +77,9 @@ crate::pub_getters! {
 #[inline(always)] fn url_dec(b: u8) -> u8 => if b < 128 { B64URL_DEC[b as usize] } else { 0xFF }, "Decodes a single Base64URL character (`A-Za-z0-9-_`) to `0..=63`, or `0xFF` if invalid.";
 #[inline(always)] fn url_enc(v: u8) -> u8 => B64URL_ENC[(v & 0x3F) as usize], "Encodes a 6-bit value (`0..=63`) as a Base64URL character.";
 }
-#[doc = "Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow."]
-#[inline]
-pub fn encode_url_nopad_into_sink<S: crate::ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<usize, crate::SinkOverflow> {
-    encode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    "Encodes `input` as unpadded Base64URL into `out`, rolling back `out` on sink overflow." =>
+        fn encode_url_nopad_into_sink[S: crate::ByteSink + ?Sized](input: &[u8], out: &mut S) -> Result<usize, crate::SinkOverflow>  = encode_url_nopad_into_sink_dyn(input, &mut crate::sink::DynSinkRef(out));
 }
 crate::pub_getters! {
 #[inline(always)] const fn url_nopad_encoded_len(n: usize) -> usize => (n / 3) * 4 + match n % 3 { 0 => 0, 1 => 2, _ => 3, }, "Returns the unpadded Base64URL encoded length for `n` raw bytes.";
@@ -273,8 +269,7 @@ fn bad_csp_b64_16(c: &[u8; 16]) -> ([u8; 16], [u8; 16]) {
     let (mut bad, mut url) = ([0u8; 16], [0u8; 16]);
     for i in 0..16 {
         let b = c[i];
-        let is_dash = b ^ b'-';
-        let is_under = b ^ b'_';
+        let (is_dash, is_under) = (b ^ b'-', b ^ b'_');
         bad[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/').min(is_dash).min(is_under);
         url[i] = u8::from(is_dash == 0) | u8::from(is_under == 0);
     }
@@ -315,8 +310,7 @@ pub fn is_valid_csp_token(val: &[u8]) -> bool {
             let (chunks, _) = body.as_chunks::<16>();
             for c in chunks {
                 let (b, u) = bad_csp_b64_16(c);
-                bad_acc = or16(bad_acc, b);
-                url_acc = or16(url_acc, u);
+                (bad_acc, url_acc) = (or16(bad_acc, b), or16(url_acc, u));
             }
             let (bt, ut) = bad_csp_b64_16(chunk16(body, body.len() - 16));
             crate::ret_if!(is_nonzero16(or16(bad_acc, bt)), false);
@@ -409,8 +403,7 @@ fn encode_url_nopad_into_sink_dyn(input: &[u8], out: &mut dyn crate::ByteSink) -
 /// Encodes `src` as unpadded Base64URL into `dst`, returning the number of bytes written or `None` if `dst` is too small.
 #[inline]
 pub fn encode_url_nopad_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
-    let full = src.len() / 3;
-    let rem_len = src.len() % 3;
+    let (full, rem_len) = (src.len() / 3, src.len() % 3);
     let out_len = full * 4 + if rem_len == 0 { 0 } else { rem_len + 1 };
     crate::ret_if!(dst.len() < out_len, None);
     let (in3, rem) = src.as_chunks::<3>();

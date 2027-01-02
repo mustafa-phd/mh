@@ -263,26 +263,15 @@ pub fn huffman_decode_into_slice_checked(input: &[u8], dst: &mut [u8]) -> Result
     let cap = dst.len();
     huffman_decode_slice_capped(input, dst, cap)
 }
-#[doc = "Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`."]
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), HuffmanError> {
-    huffman_decode_with_flags(input, out, max_out_len).map(|_| ())
-}
-#[doc = "Encodes `input` using the RFC 7541/9204 static Huffman code into any [`ByteSink`]."]
-#[inline]
-pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
-    huffman_encode_into_dyn(input, &mut crate::sink::DynSinkRef(out))
-}
-#[doc = "Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning bytes written."]
-#[inline]
-pub fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, HuffmanError> {
-    huffman_decode_into_slice_checked(input, dst).map(|(n, _)| n)
-}
-#[doc = "Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into any [`ByteSink`], enforcing `max_out_len` and returning bytes written."]
-#[inline]
-pub fn huffman_decode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S, max_out_len: usize) -> Result<usize, HuffmanError> {
-    huffman_decode_sink(input, out, max_out_len).map(|(n, _)| n)
+crate::pub_getters! {
+    #[cfg(feature = "alloc")] "Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`." =>
+        fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), HuffmanError>  = huffman_decode_with_flags(input, out, max_out_len).map(|_| ());
+    "Encodes `input` using the RFC 7541/9204 static Huffman code into any [`ByteSink`]." =>
+        fn huffman_encode_into[S: crate::ByteSink + ?Sized](input: &[u8], out: &mut S) -> Result<(), SinkOverflow>  = huffman_encode_into_dyn(input, &mut crate::sink::DynSinkRef(out));
+    "Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning bytes written." =>
+        fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, HuffmanError>  = huffman_decode_into_slice_checked(input, dst).map(|(n, _)| n);
+    "Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into any [`ByteSink`], enforcing `max_out_len` and returning bytes written." =>
+        fn huffman_decode_into[S: crate::ByteSink + ?Sized](input: &[u8], out: &mut S, max_out_len: usize) -> Result<usize, HuffmanError>  = huffman_decode_sink(input, out, max_out_len).map(|(n, _)| n);
 }
 #[doc = "Branchlessly Huffman-encodes `input` into `dst` (requiring at least `max_out + 8` bytes of scratch padding) if the encoded length is `<= max_out`, returning bytes written or `None`."]
 #[inline]

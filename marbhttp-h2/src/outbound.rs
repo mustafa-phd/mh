@@ -139,7 +139,9 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
     }
 }
 #[inline]
-fn write_header_block_frames(stream_id: u32, block: &[u8], max_frame_size: u32, pad_len: u8, fixed_prefix: usize, out: &mut dyn ByteSink, first_frame: impl FnOnce(&[u8], bool) -> Frame<'_>) -> Result<usize, H2Error> {
+pub(crate) fn write_header_block_frames(
+    stream_id: u32, block: &[u8], max_frame_size: u32, pad_len: u8, fixed_prefix: usize, out: &mut dyn ByteSink, first_frame: impl FnOnce(&[u8], bool) -> Frame<'_>,
+) -> Result<usize, H2Error> {
     let max_f = max_frame_size as usize;
     let first_max = max_f.saturating_sub(fixed_prefix + if pad_len > 0 { 1 + pad_len as usize } else { 0 });
     write_atomic(out, |out| {
@@ -156,8 +158,4 @@ fn write_header_block_frames(stream_id: u32, block: &[u8], max_frame_size: u32, 
 #[inline]
 pub(crate) fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     write_header_block_frames(stream_id, block, max_frame_size, pad_len, 0, out, |header_block, end_headers| Frame::Headers { stream_id, end_stream, end_headers, priority: None, header_block, pad_len })
-}
-#[inline]
-pub(crate) fn write_push_promise_frames(stream_id: u32, promised_stream_id: u32, block: &[u8], max_frame_size: u32, pad_len: u8, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-    write_header_block_frames(stream_id, block, max_frame_size, pad_len, 4, out, |header_block, end_headers| Frame::PushPromise { stream_id, end_headers, promised_stream_id, header_block, pad_len })
 }

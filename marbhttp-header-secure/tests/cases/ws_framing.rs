@@ -1,6 +1,11 @@
+use crate::common::{assert_enc_err, enc_stack};
 use marbhttp_header_secure::{
-    websocket::{apply_mask, apply_mask_offset, is_valid_close_code, parse_close_payload, FrameHeader, FrameHeaderStatus, Opcode, Utf8Validator, WsFrameConfig, WsFrameDecoder, WsFrameError, WsRole, MAX_CONTROL_PAYLOAD},
-    SliceSink,
+    websocket::{
+        apply_mask, apply_mask_offset, encode_close_payload, is_valid_close_code, parse_close_payload, strip_deflate_trailer, ClientMaxWindowBits, FrameHeader, FrameHeaderStatus, Opcode, PerMessageDeflateConfig,
+        PerMessageDeflateError, PerMessageDeflateOffer, PerMessageDeflatePolicy, SecWebSocketExtensions, Utf8Validator, WsDeflateCompressor, WsDeflateDecompressor, WsFrameConfig, WsFrameDecoder, WsFrameError,
+        WsMessageCompressor, WsMessageDecompressor, WsRole, DEFLATE_TRAILER, MAX_CONTROL_PAYLOAD, MAX_WINDOW_BITS, MIN_WINDOW_BITS, PERMESSAGE_DEFLATE,
+    },
+    ByteSink, SliceSink,
 };
 
 fn ref_mask(mask: [u8; 4], data: &mut [u8], offset: usize) {
@@ -239,8 +244,296 @@ fn decoder_fragmentation_interleaved_controls_rsv1_and_role_masking() {
     let f_trunc = FrameHeader::new(false, Opcode::Text, 1).with_mask(Some(mask));
     let n = f_trunc.encode(&mut SliceSink::new(&mut raw)).unwrap();
     let FrameHeaderStatus::Complete(ht, _) = dec.decode_header(&raw[..n]).unwrap() else { panic!("expected complete") };
+    assert_eq!(dec.active_opcode(), Some(Opcode::Text));
     dec.validate_payload_chunk(&ht, &[0xE2], true).unwrap();
     let f_empty_end = FrameHeader::new(true, Opcode::Continuation, 0).with_mask(Some(mask));
     let n = f_empty_end.encode(&mut SliceSink::new(&mut raw)).unwrap();
     assert_eq!(dec.decode_header(&raw[..n]), Err(WsFrameError::InvalidUtf8));
+
+    // Fail-fast 1-byte Close header rejection
+    dec.reset();
+    assert_eq!(dec.active_opcode(), None);
+    let bad_close = FrameHeader::new(true, Opcode::Close, 1).with_mask(Some(mask));
+    let n = bad_close.encode(&mut SliceSink::new(&mut raw)).unwrap();
+    assert_eq!(dec.decode_header(&raw[..n]), Err(WsFrameError::InvalidClosePayload));
+}
+
+#[test]
+fn close_payload_encode_roundtrip_and_bounds() {
+    let (buf, n) = enc_stack::<128, _>(|s| encode_close_payload(1000, "normal closure", s));
+    assert_eq!(parse_close_payload(&buf[..n]), Ok(Some((1000, "normal closure"))));
+    let (buf_empty, n_empty) = enc_stack::<16, _>(|s| encode_close_payload(1001, "", s));
+    assert_eq!(parse_close_payload(&buf_empty[..n_empty]), Ok(Some((1001, ""))));
+
+    assert_enc_err(16, WsFrameError::InvalidClosePayload, |s| encode_close_payload(1005, "nope", s));
+    assert_enc_err(128, WsFrameError::ControlFrameTooLarge, |s| encode_close_payload(1000, &"a".repeat(124), s));
+    assert_enc_err(4, WsFrameError::BufferTooSmall, |s| encode_close_payload(1000, "hello", s));
+}
+
+#[test]
+fn rfc7692_permessage_deflate_offer_parse_encode_and_validation() {
+    assert_eq!(PERMESSAGE_DEFLATE, b"permessage-deflate");
+    assert_eq!(DEFLATE_TRAILER, [0x00, 0x00, 0xFF, 0xFF]);
+    assert_eq!((MIN_WINDOW_BITS, MAX_WINDOW_BITS), (8, 15));
+
+    // Minimal offer
+    let exts = SecWebSocketExtensions::parse(b"permessage-deflate").unwrap();
+    let offer = PerMessageDeflateOffer::parse(&exts.iter().next().unwrap()).unwrap();
+    assert_eq!(offer, PerMessageDeflateOffer::new());
+    let (buf, n) = enc_stack::<128, _>(|s| offer.encode(s));
+    assert_eq!(&buf[..n], b"permessage-deflate");
+    assert_eq!(offer.to_string(), "permessage-deflate");
+
+    // Full offer with quoted window bits and valueless client_max_window_bits
+    let exts = SecWebSocketExtensions::parse(br#"permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits="9"; client_max_window_bits"#).unwrap();
+    let offer = PerMessageDeflateOffer::parse(&exts.iter().next().unwrap()).unwrap();
+    assert_eq!(
+        offer,
+        PerMessageDeflateOffer::new().with_server_no_context_takeover(true).with_client_no_context_takeover(true).with_server_max_window_bits(Some(9)).with_client_max_window_bits(ClientMaxWindowBits::Negotiable)
+    );
+    let (buf, n) = enc_stack::<128, _>(|s| offer.encode(s));
+    assert_eq!(&buf[..n], b"permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=9; client_max_window_bits");
+
+    // Explicit client_max_window_bits roundtrip across 8..=15
+    for bits in MIN_WINDOW_BITS..=MAX_WINDOW_BITS {
+        let off = PerMessageDeflateOffer::new().with_server_max_window_bits(Some(bits)).with_client_max_window_bits(ClientMaxWindowBits::Bits(bits));
+        let (buf, n) = enc_stack::<128, _>(|s| off.encode(s));
+        let parsed_exts = SecWebSocketExtensions::parse(&buf[..n]).unwrap();
+        assert_eq!(PerMessageDeflateOffer::parse(&parsed_exts.iter().next().unwrap()), Ok(off));
+    }
+
+    // Reject non-permessage-deflate, unknown, duplicate, unexpected value, missing value, invalid window bits
+    let cases: &[(&[u8], PerMessageDeflateError)] = &[
+        (b"x-webkit-deflate-frame", PerMessageDeflateError::NotPerMessageDeflate),
+        (b"permessage-deflate; unknown_param", PerMessageDeflateError::UnknownParameter),
+        (b"permessage-deflate; server_no_context_takeover; server_no_context_takeover", PerMessageDeflateError::DuplicateParameter),
+        (b"permessage-deflate; client_no_context_takeover; client_no_context_takeover", PerMessageDeflateError::DuplicateParameter),
+        (b"permessage-deflate; server_max_window_bits=10; server_max_window_bits=12", PerMessageDeflateError::DuplicateParameter),
+        (b"permessage-deflate; client_max_window_bits=10; client_max_window_bits", PerMessageDeflateError::DuplicateParameter),
+        (b"permessage-deflate; server_no_context_takeover=1", PerMessageDeflateError::UnexpectedParameterValue),
+        (br#"permessage-deflate; client_no_context_takeover="""#, PerMessageDeflateError::UnexpectedParameterValue),
+        (b"permessage-deflate; server_max_window_bits", PerMessageDeflateError::MissingParameterValue),
+        (b"permessage-deflate; server_max_window_bits=7", PerMessageDeflateError::InvalidWindowBits),
+        (b"permessage-deflate; server_max_window_bits=16", PerMessageDeflateError::InvalidWindowBits),
+        (b"permessage-deflate; server_max_window_bits=08", PerMessageDeflateError::InvalidWindowBits),
+        (b"permessage-deflate; client_max_window_bits=09", PerMessageDeflateError::InvalidWindowBits),
+        (br#"permessage-deflate; client_max_window_bits="""#, PerMessageDeflateError::InvalidWindowBits),
+    ];
+    for &(raw, expected) in cases {
+        let exts = SecWebSocketExtensions::parse(raw).unwrap();
+        assert_eq!(PerMessageDeflateOffer::parse(&exts.iter().next().unwrap()), Err(expected), "failed for {:?}", core::str::from_utf8(raw));
+    }
+
+    // Encode rejects out-of-range window bits and rolls back on BufferTooSmall
+    assert_enc_err(64, PerMessageDeflateError::InvalidWindowBits, |s| PerMessageDeflateOffer::new().with_server_max_window_bits(Some(7)).encode(s));
+    assert_enc_err(64, PerMessageDeflateError::InvalidWindowBits, |s| PerMessageDeflateOffer::new().with_client_max_window_bits(ClientMaxWindowBits::Bits(16)).encode(s));
+    assert_enc_err(8, PerMessageDeflateError::BufferTooSmall, |s| PerMessageDeflateOffer::new().encode(s));
+}
+
+#[test]
+fn rfc7692_permessage_deflate_negotiation_and_response_validation() {
+    // Server skips unknown / incompatible offers and negotiates the first valid offer
+    let exts = SecWebSocketExtensions::parse(b"foo; bar=1, permessage-deflate; bad_param, permessage-deflate; server_max_window_bits=8, permessage-deflate; server_max_window_bits=12; client_max_window_bits").unwrap();
+    let policy = PerMessageDeflatePolicy::new().with_min_window_bits(10).with_max_server_window_bits(11).with_max_client_window_bits(12).with_client_no_context_takeover(true);
+    let cfg = PerMessageDeflateConfig::negotiate_from_extensions(&exts, &policy).unwrap();
+    assert_eq!(cfg, PerMessageDeflateConfig::new().with_client_no_context_takeover(true).with_server_max_window_bits(Some(11)).with_client_max_window_bits(Some(12)));
+    assert_eq!((cfg.effective_server_window_bits(), cfg.effective_client_window_bits()), (11, 12));
+    assert_eq!((cfg.no_context_takeover_for_sender(WsRole::Server), cfg.no_context_takeover_for_receiver(WsRole::Server)), (false, true));
+    assert_eq!((cfg.no_context_takeover_for_sender(WsRole::Client), cfg.no_context_takeover_for_receiver(WsRole::Client)), (true, false));
+
+    // Encode + parse_response roundtrip + validate_response against client offer
+    let (wire, n) = enc_stack::<128, _>(|s| cfg.encode(s));
+    assert_eq!(&wire[..n], cfg.to_string().as_bytes());
+    let resp_exts = SecWebSocketExtensions::parse(&wire[..n]).unwrap();
+    let parsed_resp = PerMessageDeflateConfig::parse_response(&resp_exts.iter().next().unwrap()).unwrap();
+    assert_eq!(parsed_resp, cfg);
+
+    let matching_offer = PerMessageDeflateOffer::new().with_server_max_window_bits(Some(12)).with_client_max_window_bits(ClientMaxWindowBits::Negotiable);
+    assert_eq!(parsed_resp.validate_response(&matching_offer), Ok(()));
+
+    // Server response with valueless client_max_window_bits is forbidden by RFC 7692 §7.1.2.2
+    let bad_resp = SecWebSocketExtensions::parse(b"permessage-deflate; client_max_window_bits").unwrap();
+    assert_eq!(PerMessageDeflateConfig::parse_response(&bad_resp.iter().next().unwrap()), Err(PerMessageDeflateError::MissingParameterValue));
+
+    // Client response validation rejects constraint violations
+    let strict_offer = PerMessageDeflateOffer::new().with_server_no_context_takeover(true).with_server_max_window_bits(Some(10)).with_client_max_window_bits(ClientMaxWindowBits::Unspecified);
+    assert_eq!(PerMessageDeflateConfig::new().validate_response(&strict_offer), Err(PerMessageDeflateError::ServerResponseMismatch));
+    assert_eq!(PerMessageDeflateConfig::new().with_server_no_context_takeover(true).validate_response(&strict_offer), Err(PerMessageDeflateError::ServerResponseMismatch));
+    assert_eq!(PerMessageDeflateConfig::new().with_server_no_context_takeover(true).with_server_max_window_bits(Some(11)).validate_response(&strict_offer), Err(PerMessageDeflateError::ServerResponseMismatch));
+    assert_eq!(
+        PerMessageDeflateConfig::new().with_server_no_context_takeover(true).with_server_max_window_bits(Some(10)).with_client_max_window_bits(Some(12)).validate_response(&strict_offer),
+        Err(PerMessageDeflateError::ServerResponseMismatch)
+    );
+    assert_eq!(PerMessageDeflateConfig::new().with_server_no_context_takeover(true).with_server_max_window_bits(Some(10)).validate_response(&strict_offer), Ok(()));
+
+    // WsFrameConfig::with_permessage_deflate enables RSV1
+    let fcfg = WsFrameConfig::new(WsRole::Client).with_permessage_deflate(cfg);
+    assert!(fcfg.allow_rsv1);
+}
+
+/// Pure-safe RFC 1951 stored-block (`BTYPE=00`) compressor for testing RFC 7692 framing hooks.
+struct StoredDeflateCompressor {
+    resets: usize,
+    messages: usize,
+    emit_trailer: bool,
+}
+impl StoredDeflateCompressor {
+    fn new(emit_trailer: bool) -> Self {
+        Self { resets: 0, messages: 0, emit_trailer }
+    }
+}
+impl WsDeflateCompressor for StoredDeflateCompressor {
+    fn compress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
+        for chunk in input.chunks(u16::MAX as usize) {
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.try_push(0x00)?; // BFINAL=0, BTYPE=00 (non-final stored block)
+            out.try_extend_from_slice(&len.to_le_bytes())?;
+            out.try_extend_from_slice(&nlen.to_le_bytes())?;
+            out.try_extend_from_slice(chunk)?;
+        }
+        Ok(())
+    }
+    fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), WsFrameError> {
+        self.messages += 1;
+        // Empty stored block (SYNC_FLUSH): [0x00, 0x00, 0x00, 0xFF, 0xFF]
+        out.try_push(0x00)?;
+        if self.emit_trailer {
+            out.try_extend_from_slice(&DEFLATE_TRAILER)?;
+        }
+        Ok(())
+    }
+    fn reset(&mut self) {
+        self.resets += 1;
+    }
+}
+
+/// Pure-safe RFC 1951 stored-block (`BTYPE=00`) streaming decompressor for testing RFC 7692 framing hooks.
+struct StoredDeflateDecompressor {
+    buf: Vec<u8>,
+    resets: usize,
+    messages: usize,
+}
+impl StoredDeflateDecompressor {
+    fn new() -> Self {
+        Self { buf: Vec::new(), resets: 0, messages: 0 }
+    }
+}
+impl WsDeflateDecompressor for StoredDeflateDecompressor {
+    fn decompress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
+        self.buf.extend_from_slice(input);
+        let mut pos = 0usize;
+        while pos + 5 <= self.buf.len() {
+            let hdr = self.buf[pos];
+            if (hdr & 0x06) != 0 {
+                return Err(WsFrameError::DecompressionFailed);
+            }
+            let len = u16::from_le_bytes([self.buf[pos + 1], self.buf[pos + 2]]);
+            let nlen = u16::from_le_bytes([self.buf[pos + 3], self.buf[pos + 4]]);
+            if len != !nlen {
+                return Err(WsFrameError::DecompressionFailed);
+            }
+            let end = pos + 5 + len as usize;
+            if end > self.buf.len() {
+                break;
+            }
+            if len > 0 {
+                out.try_extend_from_slice(&self.buf[pos + 5..end])?;
+            }
+            pos = end;
+        }
+        if pos > 0 {
+            self.buf.drain(..pos);
+        }
+        Ok(())
+    }
+    fn finish_message<S: ByteSink + ?Sized>(&mut self, _out: &mut S) -> Result<(), WsFrameError> {
+        if !self.buf.is_empty() {
+            self.buf.clear();
+            return Err(WsFrameError::DecompressionFailed);
+        }
+        self.messages += 1;
+        Ok(())
+    }
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.resets += 1;
+    }
+}
+
+#[test]
+fn rfc7692_streaming_and_oneshot_deflate_framing_utf8_bomb_and_context_takeover() {
+    assert_eq!(strip_deflate_trailer(&[0x00, 0x00, 0x00, 0xFF, 0xFF]), Some(&[0x00][..]));
+    assert_eq!(strip_deflate_trailer(&[0x00, 0x01, 0x02]), None);
+
+    let cfg_no_ctx = PerMessageDeflateConfig::new().with_client_no_context_takeover(true).with_server_no_context_takeover(false);
+    let mut comp = WsMessageCompressor::for_role(StoredDeflateCompressor::new(true), &cfg_no_ctx, WsRole::Client);
+    let mut decomp = WsMessageDecompressor::for_role(StoredDeflateDecompressor::new(), &cfg_no_ctx, WsRole::Server, 64);
+    assert!(comp.no_context_takeover());
+    assert!(decomp.no_context_takeover());
+
+    // 1. Oneshot empty message produces RFC 7692 §7.2.3.6 single byte [0x00] and roundtrips
+    let mut wire = [0u8; 64];
+    let mut wsink = SliceSink::new(&mut wire);
+    let wn = comp.compress_message(Opcode::Text, b"", &mut wsink).unwrap();
+    assert_eq!(&wire[..wn], &[0x00]);
+    assert_eq!(comp.inner().resets, 1);
+
+    let mut plain = [0u8; 64];
+    let mut psink = SliceSink::new(&mut plain);
+    let pn = decomp.decompress_message(Opcode::Text, &wire[..wn], &mut psink).unwrap();
+    assert_eq!(pn, 0);
+    assert_eq!(decomp.inner().resets, 1);
+
+    // 2. Streaming fragmented Text message with split 4-byte UTF-8 emoji
+    let mut wsink = SliceSink::new(&mut wire);
+    comp.start_message(Opcode::Text).unwrap();
+    comp.push_chunk(b"hi ", &mut wsink).unwrap();
+    comp.push_chunk(&[0xF0, 0x9F], &mut wsink).unwrap();
+    comp.push_chunk(&[0x9A, 0x80], &mut wsink).unwrap();
+    let wn = comp.finish_message(&mut wsink).unwrap();
+    assert_eq!(comp.inner().resets, 2);
+
+    let mut psink = SliceSink::new(&mut plain);
+    decomp.start_message(Opcode::Text).unwrap();
+    for chunk in wire[..wn].chunks(3) {
+        decomp.push_chunk(chunk, &mut psink).unwrap();
+    }
+    let pn = decomp.finish_message(&mut psink).unwrap();
+    assert_eq!(&plain[..pn], "hi 🚀".as_bytes());
+    assert_eq!(decomp.inner().resets, 2);
+
+    // 3. Invalid UTF-8 in compressed Text is rejected; same bytes in Binary succeed
+    let mut wsink = SliceSink::new(&mut wire);
+    let wn = comp.compress_message(Opcode::Text, &[0xFF, 0xFE], &mut wsink).unwrap();
+    assert_eq!(decomp.decompress_message(Opcode::Text, &wire[..wn], &mut SliceSink::new(&mut plain)), Err(WsFrameError::InvalidUtf8));
+    let mut psink = SliceSink::new(&mut plain);
+    let pn = decomp.decompress_message(Opcode::Binary, &wire[..wn], &mut psink).unwrap();
+    assert_eq!(&plain[..pn], &[0xFF, 0xFE]);
+
+    // 4. Decompression bomb limit enforced fail-fast
+    let mut big_wire = [0u8; 256];
+    let mut big_sink = SliceSink::new(&mut big_wire);
+    let bwn = comp.compress_message(Opcode::Binary, &[b'A'; 80], &mut big_sink).unwrap();
+    let mut big_out = [0u8; 256];
+    assert_eq!(decomp.decompress_message(Opcode::Binary, &big_wire[..bwn], &mut SliceSink::new(&mut big_out)), Err(WsFrameError::PayloadTooLarge));
+
+    // 5. Context takeover (no_context_takeover = false) does NOT reset between messages
+    let mut comp_keep = WsMessageCompressor::for_role(StoredDeflateCompressor::new(true), &cfg_no_ctx, WsRole::Server);
+    let mut decomp_keep = WsMessageDecompressor::for_role(StoredDeflateDecompressor::new(), &cfg_no_ctx, WsRole::Client, 64);
+    assert!(!comp_keep.no_context_takeover());
+    assert!(!decomp_keep.no_context_takeover());
+    let mut wsink = SliceSink::new(&mut wire);
+    let wn = comp_keep.compress_message(Opcode::Text, b"keep", &mut wsink).unwrap();
+    assert_eq!(comp_keep.inner().resets, 0);
+    let mut psink = SliceSink::new(&mut plain);
+    let pn = decomp_keep.decompress_message(Opcode::Text, &wire[..wn], &mut psink).unwrap();
+    assert_eq!(&plain[..pn], b"keep");
+    assert_eq!(decomp_keep.inner().resets, 0);
+
+    // 6. Missing sync-flush trailer rejected with CompressionFailed; control opcodes rejected
+    let mut bad_comp = WsMessageCompressor::new(StoredDeflateCompressor::new(false), true);
+    assert_eq!(bad_comp.compress_message(Opcode::Text, b"abc", &mut SliceSink::new(&mut wire)), Err(WsFrameError::CompressionFailed));
+    assert_eq!(bad_comp.compress_message(Opcode::Ping, b"abc", &mut SliceSink::new(&mut wire)), Err(WsFrameError::InvalidOpcode));
+    assert_eq!(decomp_keep.start_message(Opcode::Close), Err(WsFrameError::InvalidOpcode));
 }

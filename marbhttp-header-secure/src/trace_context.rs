@@ -1,7 +1,5 @@
 //! Zero-copy, `no_std`-compatible W3C Trace Context (`traceparent` and `tracestate`) parser and [`ByteSink`] encoder.
 //!
-//! Both [`Traceparent`] and [`Tracestate`] use [`crate::TypedHeaderName::Custom`] so [`crate::KnownHeader::COUNT`] remains unchanged.
-//!
 //! ```
 //! use marbhttp_header_secure::trace_context::{Traceparent, Tracestate};
 //! use marbhttp_header_secure::SliceSink;
@@ -182,8 +180,7 @@ impl<'a> Tracestate<'a> {
     }
     /// Parses and appends members from an additional `tracestate` header value in header order, enforcing the 32-member cap and rejecting duplicates.
     pub fn append_header(&mut self, input: &'a [u8]) -> Result<(), TraceContextError> {
-        let saved_len = self.len;
-        let res = self.append_header_inner(input);
+        let (saved_len, res) = (self.len, self.append_header_inner(input));
         if res.is_err() {
             self.entries[saved_len as usize..self.len as usize].fill((b"", b""));
             self.len = saved_len;

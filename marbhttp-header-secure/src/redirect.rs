@@ -1,12 +1,4 @@
 //! Cross-origin and scheme-downgrade HTTP redirect header sanitization, RFC 9110 method rewriting,
-//! body-header stripping, and `Host` header update helpers.
-//!
-//! Matches the credential-stripping redirect policies of `reqwest` and `tower-http`:
-//! when following a redirect to a different origin (scheme, host, or effective port) or
-//! downgrading from a secure scheme (`https`/`wss`) to any non-TLS scheme (e.g. `http`, `ws`, `ftp`),
-//! strips `Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, and any header
-//! marked sensitive in `HeaderMap` (plus `Referer` on secure-to-insecure
-//! downgrades by default).
 //!
 //! ```
 //! use marbhttp_header_secure::redirect::{
@@ -59,13 +51,13 @@ impl RedirectRelation {
         #[inline(always)] const strips_credentials(self) -> bool => !matches!(self, Self::SameOrigin), "Returns `true` if sensitive credentials must be stripped for this redirect.";
     }
 }
-/// Result of applying RFC 9110 §15.4 redirect method-rewriting rules for a status code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RedirectMethodRewrite<'a> {
-    /// Effective HTTP method to use for the redirected request (e.g. `b"GET"` after `303` or `301`/`302` `POST`).
-    pub method: &'a [u8],
-    /// `true` if the method was rewritten to `GET`, requiring the request body and body-framing headers to be stripped.
-    pub strip_body: bool,
+crate::doc_struct! {
+    /// Result of applying RFC 9110 §15.4 redirect method-rewriting rules for a status code.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct RedirectMethodRewrite<'a> {
+        method: &'a [u8] => "Effective HTTP method to use for the redirected request (e.g. `b\"GET\"` after `303` or `301`/`302` `POST`).";
+        strip_body: bool => "`true` if the method was rewritten to `GET`, requiring the request body and body-framing headers to be stripped.";
+    }
 }
 crate::doc_struct! {
     /// Parsed normalized origin tuple `(scheme, host, effective_port)` borrowed from a URI byte slice.
@@ -171,8 +163,7 @@ fn parse_uri_origin_with_kind(raw: &[u8]) -> Result<(UriOrigin<'_>, SchemeKind),
     // Reject control bytes (including CR, LF, NUL, DEL) and ASCII space in the URI tail (path/query/fragment).
     ensure!(crate::value_uri_ref_free(&after[auth_end..]), RedirectError::InvalidUri);
     let auth = uri::parse_authority_bytes(auth_raw).map_err(|_| RedirectError::InvalidUri)?;
-    let host = auth.host.as_slice(auth_raw);
-    let port = auth.port.or_else(|| kind.default_port());
+    let (host, port) = (auth.host.as_slice(auth_raw), auth.port.or_else(|| kind.default_port()));
     Ok((UriOrigin { scheme, host, port }, kind))
 }
 crate::pub_getters! {
@@ -181,10 +172,9 @@ crate::pub_getters! {
 "Returns `true` if `from_uri` and `to_uri` share the exact same RFC 6454 origin (scheme, host, and effective port)." =>
         fn same_origin(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, RedirectError> = Ok(classify_redirect(from_uri, to_uri)? == RedirectRelation::SameOrigin);
 }
-#[doc = "Formats the RFC 9110 §7.2 `Host` header value for `to_uri` into `out`, omitting default ports (`80` for `http`/`ws`, `443` for `https`/`wss`)."]
-#[inline]
-pub fn format_host_for_uri<S: ByteSink + ?Sized>(to_uri: &[u8], out: &mut S) -> Result<usize, RedirectError> {
-    format_host_for_uri_dyn(to_uri, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    "Formats the RFC 9110 §7.2 `Host` header value for `to_uri` into `out`, omitting default ports (`80` for `http`/`ws`, `443` for `https`/`wss`)." =>
+        fn format_host_for_uri[S: crate::ByteSink + ?Sized](to_uri: &[u8], out: &mut S) -> Result<usize, RedirectError>  = format_host_for_uri_dyn(to_uri, &mut crate::sink::DynSinkRef(out));
 }
 crate::pub_getters! {
 #[inline] fn is_scheme_downgrade(from_uri: &[u8], to_uri: &[u8]) -> Result<bool, RedirectError> => Ok(classify_redirect(from_uri, to_uri)? == RedirectRelation::SchemeDowngrade),
@@ -202,10 +192,6 @@ pub fn classify_redirect(from_uri: &[u8], to_uri: &[u8]) -> Result<RedirectRelat
     }
 }
 /// Applies RFC 9110 §15.4 redirect method-rewriting rules for `status` and `method`.
-///
-/// - `301` / `302`: rewrites `POST` to `GET` with `strip_body = true`; preserves all other methods.
-/// - `303`: rewrites any method other than `GET` or `HEAD` to `GET` with `strip_body = true`.
-/// - `307` / `308` (and other statuses): preserves the original method and body (`strip_body = false`).
 #[inline]
 pub fn rewrite_redirect_method(status: u16, method: &[u8]) -> RedirectMethodRewrite<'_> {
     match status {
@@ -215,7 +201,6 @@ pub fn rewrite_redirect_method(status: u16, method: &[u8]) -> RedirectMethodRewr
     }
 }
 /// Returns `true` if `name` is a request body or representation header that must be stripped when a redirect rewrites the request method to `GET` and drops the body (`Content-Length`, `Content-Type`,
-/// `Content-Encoding`, `Content-Language`, `Content-Location`, `Content-Digest`, `Repr-Digest`, `Unencoded-Digest`, `Transfer-Encoding`, or `Content-MD5`).
 #[inline]
 pub fn is_redirect_body_header(name: &[u8]) -> bool {
     match crate::classify_known_header(name) {
@@ -311,24 +296,17 @@ pub fn is_sensitive_redirect_header(name: &[u8]) -> bool {
     }
 }
 /// Strips sensitive headers from `headers` in place when redirecting from `from_uri` to `to_uri` according to [`RedirectSanitizeConfig::DEFAULT`].
-///
-/// Returns the [`RedirectRelation`] classified for `(from_uri, to_uri)`.
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn sanitize_redirect_headers(headers: &mut HeaderMap, from_uri: &[u8], to_uri: &[u8]) -> Result<RedirectRelation, RedirectError> {
     sanitize_redirect_headers_with_config(headers, from_uri, to_uri, &RedirectSanitizeConfig::DEFAULT)
 }
 /// Strips sensitive headers from `headers` in place when redirecting from `from_uri` to `to_uri` according to an explicit [`RedirectSanitizeConfig`].
-///
-/// On [`RedirectRelation::SameOrigin`], `headers` is left untouched. On [`RedirectRelation::CrossOrigin`] or [`RedirectRelation::SchemeDowngrade`], strips configured credential headers (`Authorization`,
-/// `Proxy-Authorization`, `Cookie`, `Cookie2`), any entry marked sensitive in [`HeaderMap`], and (on scheme downgrade when enabled) `Referer`.
 #[cfg(feature = "alloc")]
 pub fn sanitize_redirect_headers_with_config(headers: &mut HeaderMap, from_uri: &[u8], to_uri: &[u8], config: &RedirectSanitizeConfig) -> Result<RedirectRelation, RedirectError> {
     let rel = classify_redirect(from_uri, to_uri)?;
     crate::ret_if!(!rel.strips_credentials(), Ok(rel));
-    let strip_referer = config.strip_referer_on_downgrade && rel == RedirectRelation::SchemeDowngrade;
-    let km = headers.known_mask();
-    let mut removed = false;
+    let (strip_referer, km, mut removed) = (config.strip_referer_on_downgrade && rel == RedirectRelation::SchemeDowngrade, headers.known_mask(), false);
     if config.strip_credentials {
         let hit = [km[0] & REDIRECT_CRED_MASK[0], km[1] & REDIRECT_CRED_MASK[1]];
         if (hit[0] | hit[1]) != 0 {

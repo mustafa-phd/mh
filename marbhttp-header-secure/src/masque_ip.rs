@@ -1,5 +1,4 @@
 //! HTTP-version-independent RFC 9484 IPv4/IPv6/ICMP packet validation, TTL decrement,
-//! ICMP error builders, and RFC 9298/9484 URI-template codecs shared across HTTP/2 and HTTP/3.
 
 use crate::{bail_if, binary_http::as_dyn_sink, ret_if, ByteSink};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -344,7 +343,6 @@ pub fn parse_icmp_error_packet(packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketE
     Ok(IcmpErrorInfo { version: outer.version, icmp_type, icmp_code, rest_of_header, outer, invoking, invoking_len: embedded.len() })
 }
 /// Validates a tunneled ICMPv4/ICMPv6 error packet for a CONNECT-IP client per RFC 9484 §6/§9, verifying outer/invoking consistency (`outer.dst == invoking.src`), assigned client IP ownership, and advertised route
-/// authorization to block cross-client ICMP spoofing (failing closed when either `assigned_addresses` or `allowed_routes` is empty).
 pub fn validate_tunneled_icmp_error(packet: &[u8], assigned_addresses: &[AssignedAddress], allowed_routes: &[IpAddressRange]) -> Result<IcmpErrorInfo, IpPacketError> {
     let info = parse_icmp_error_packet(packet)?;
     bail_if!(info.outer.dst != info.invoking.src, IpPacketError::SpoofedInvokingPacket);
@@ -353,8 +351,6 @@ pub fn validate_tunneled_icmp_error(packet: &[u8], assigned_addresses: &[Assigne
     Ok(info)
 }
 /// Validates an encapsulated IPv4 or IPv6 packet and decrements its TTL (IPv4) or Hop Limit (IPv6) in O(1) with an incremental RFC 1624 IPv4 header checksum update.
-///
-/// If TTL or Hop Limit is `<= 1`, returns [`IpPacketError::TtlExpired`] without mutating `packet`.
 pub fn decrement_ip_ttl(packet: &mut [u8]) -> Result<IpPacketInfo, IpPacketError> {
     let mut info = validate_ip_packet(packet)?;
     bail_if!(info.ttl <= 1, IpPacketError::TtlExpired);
@@ -439,8 +435,7 @@ mod templates {
             bail_if!(is_invalid_uri_byte(b), MasqueTemplateError::InvalidTemplate);
             match b {
                 b'{' => {
-                    let start = i + 1;
-                    let mut rel_end = 0usize;
+                    let (start, mut rel_end) = (i + 1, 0usize);
                     while start + rel_end < bytes.len() {
                         let vb = bytes[start + rel_end];
                         crate::brk_if!(vb == b'}');
@@ -530,10 +525,6 @@ mod templates {
         percent_decode_cow(raw.as_bytes()).map_err(|_| MasqueTemplateError::InvalidTemplate)
     }
     /// Expands an RFC 9298 §3 CONNECT-UDP URI template (RFC 6570 Level 1) containing `{target_host}` and `{target_port}`.
-    ///
-    /// Percent-encodes `target_host` (including IPv6 `:` characters; surrounding `[...]` brackets if present are stripped
-    /// before encoding). Rejects empty templates/hosts, port `0`, invalid URI characters, adjacent variables, dot-segment
-    /// path traversal (`.` / `..` or `%2e` equivalents), unclosed/stray braces, unknown or duplicate variables, or templates missing either required variable.
     pub fn expand_connect_udp_template(template: &str, target_host: &str, target_port: u16) -> Result<String, MasqueTemplateError> {
         bail_if!(target_host.is_empty() || target_port == 0, MasqueTemplateError::InvalidTemplate);
         let host = target_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(target_host);
@@ -559,9 +550,7 @@ mod templates {
         }
     }
     fn has_invalid_uri_or_dot_segment(s: &str) -> bool {
-        let bytes = s.as_bytes();
-        let mut seg_start = 0usize;
-        let mut in_path = true;
+        let (bytes, mut seg_start, mut in_path) = (s.as_bytes(), 0usize, true);
         for (i, &b) in bytes.iter().enumerate() {
             crate::ret_if!(is_invalid_uri_byte(b), true);
             if in_path {
@@ -623,10 +612,6 @@ mod templates {
         Ok(host)
     }
     /// Server-side RFC 9298 §3 `CONNECT-UDP` URI-template parser extracting and validating `(target_host, target_port)` from `request_target`.
-    ///
-    /// Matches `template` literals strictly, percent-decodes `target_host`, normalizes bracketed IPv6 literals to
-    /// canonical unbracketed form, and rejects path traversal (`.` / `..` / `%2e`), path/query smuggling delimiters,
-    /// duplicate or missing template variables, invalid ports (`0`, `> 65535`, leading zeros, non-digits), invalid percent-encoding, and non-IPv4/IPv6/DNS hosts (including `host:port` smuggling).
     pub fn parse_connect_udp_template(template: &str, request_target: &str) -> Result<ConnectUdpTarget, MasqueTemplateError> {
         let tpl = parse_two_var_template(template, "target_host", "target_port", true)?;
         let (Some(raw_host), Some(raw_port)) = tpl.extract(request_target)? else { return Err(MasqueTemplateError::InvalidTemplate) };
@@ -687,9 +672,6 @@ mod templates {
         Ok(Some(alloc::borrow::Cow::Borrowed(validate_connect_udp_host(raw)?)))
     }
     /// Expands an RFC 9484 §3 CONNECT-IP URI template (RFC 6570 Level 1) supporting static paths, `{target}`, and `{ipproto}`.
-    ///
-    /// Percent-encodes reserved characters in `target` (such as IPv6 `:` and CIDR `/`), substitutes `*` for `None` when a
-    /// variable is present, and rejects invalid URI characters, adjacent variables, dot-segment traversal, or invalid targets.
     pub fn expand_connect_ip_template(template: &str, target: Option<&str>, ip_protocol: Option<u8>) -> Result<String, MasqueTemplateError> {
         let tpl = parse_two_var_template(template, "target", "ipproto", false)?;
         let norm_storage;

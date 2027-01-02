@@ -90,11 +90,16 @@ fn cache_control_canonical_order_and_vary_staging() {
         .with_public(true)
         .with_has_max_stale(true);
     (cc.max_stale, cc.max_age, cc.s_maxage, cc.min_fresh, cc.stale_while_revalidate, cc.stale_if_error) = (Some(u32::MAX), Some(u32::MAX), Some(u32::MAX), Some(u32::MAX), Some(u32::MAX), Some(u32::MAX));
-    let expected = b"public, private, no-cache, no-store, no-transform, only-if-cached, must-revalidate, proxy-revalidate, immutable, must-understand, max-stale=4294967295, max-age=4294967295, s-maxage=4294967295, min-fresh=4294967295, stale-while-revalidate=4294967295, stale-if-error=4294967295";
+    let expected = concat!(
+        "public, private, no-cache, no-store, no-transform, only-if-cached, must-revalidate, proxy-revalidate, ",
+        "immutable, must-understand, max-stale=4294967295, max-age=4294967295, s-maxage=4294967295, ",
+        "min-fresh=4294967295, stale-while-revalidate=4294967295, stale-if-error=4294967295"
+    )
+    .as_bytes();
     let mut buf = [0u8; 320];
     let n = cc.format_into(&mut buf).unwrap();
     let eout = crate::common::enc_ok::<320, _>(|s| cc.encode(s));
-    assert_eq!((&buf[..n], eout.as_slice()), (expected.as_slice(), expected.as_slice()));
+    assert_eq!((&buf[..n], eout.as_slice()), (expected, expected));
     assert!(cc.format_into(&mut buf[..10]).is_none());
 
     let bn = CacheControl::default().with_has_max_stale(true).format_into(&mut buf).unwrap();
@@ -103,7 +108,7 @@ fn cache_control_canonical_order_and_vary_staging() {
 
     #[cfg(feature = "alloc")]
     {
-        assert_eq!(cc.to_string().as_bytes(), expected.as_slice());
+        assert_eq!(cc.to_string().as_bytes(), expected);
         let mut cbuf = Vec::new();
         parse_content_encoding(vec!["gzip"; 70].join(",").as_bytes()).unwrap().encode(&mut cbuf).unwrap();
         assert_eq!(cbuf, vec!["gzip"; 70].join(", ").as_bytes());
