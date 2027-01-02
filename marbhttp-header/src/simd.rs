@@ -282,80 +282,6 @@ pub(super) unsafe fn parse_headers_compat_swar_tail<'b>(buf: &'b [u8], pos: usiz
 
 #[macro_use]
 mod dispatch;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-macro_rules! simd_block_scanner {
-    (@init $sc:ident, $ta:expr, $be:ident, $bn:ident, $bv:ident, $ms:ident) => {
-        let mut $sc = {
-            let z = _mm_setzero_si128();
-            (_mm_set1_epi8(1), _mm_set1_epi8(33), _mm_set1_epi8(15), z, _mm_loadu_si128($ta as *const __m128i), _mm_loadu_si128(TCHAR_B.as_ptr() as *const __m128i), z)
-        };
-        let (mut $be, mut $bn, mut $bv, mut $ms): (usize, u16, u16, u8) = (0, 0, 0, 4);
-    };
-    (@scan_name_w $w:literal, $dat:expr, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bn:ident, $ms:ident, |$p:ident| $load:expr, |$dn:ident| $nmask:expr, $on_eof:expr) => {
-        loop {
-            if $sp >= $be {
-                let bp = if $total - $sp >= $w { $sp } else { $total - $w };
-                let $p = ($ptr).add(bp);
-                $dat = $load;
-                let $dn = $dat;
-                ($be, $bn, $ms) = (bp + $w, $nmask, ($ms & 4) | 1);
-            } else if ($ms & 1) == 0 {
-                let $dn = $dat;
-                ($bn, $ms) = ($nmask, $ms | 1);
-            }
-            let comb = $bn >> ($w - ($be - $sp));
-            if comb != 0 { break $sp + comb.trailing_zeros() as usize; }
-            if $be >= $total { $on_eof; }
-            $sp = $be;
-        }
-    };
-    (@scan_value_w $w:literal, $dat:expr, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, |$p:ident| $load:expr, |$dv:ident| $vmask:expr, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr) => {
-        loop {
-            if $sp >= $be {
-                loop {
-                    let full = $total - $sp >= $w;
-                    let bp = if full { $sp } else { $total - $w };
-                    let $p = ($ptr).add(bp);
-                    $dat = $load;
-                    let $dv = $dat;
-                    let m = $vmask;
-                    if full && m == 0 {
-                        $sp += $w;
-                        if $sp >= $total { $on_eof; }
-                        continue;
-                    }
-                    ($be, $bv, $ms) = (bp + $w, m, ($ms & 4) | 2);
-                    break;
-                }
-            } else if ($ms & 2) == 0 {
-                let $dv = $dat;
-                ($bv, $ms) = ($vmask, $ms | 2);
-            }
-            let comb = $bv >> ($w - ($be - $sp));
-            if comb == 0 {
-                if $be >= $total { $on_eof; }
-                $sp = $be;
-                continue;
-            }
-            let at = $sp + comb.trailing_zeros() as usize;
-            match check_val_eol($ptr, $total, at) {
-                ValEol::Done(a, cr, nx) => break (a, cr, nx),
-                ValEol::Cont => $sp = at + 1,
-                ValEol::Eof => { $on_eof; }
-                ValEol::CrEof => { let $cr_at = at; $on_cr_eof; }
-                ValEol::Inv => return Err(Error::Invalid),
-            }
-        }
-    };
-    (@scan_name $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bn:ident, $bv:ident, $ms:ident, $on_eof:expr) => {
-        simd_block_scanner!(@scan_name_w 16, $sc.6, $ptr, $total, $sp, $be, $bn, $ms, |p| _mm_loadu_si128(p.cast()),
-            |d| _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!($sc.4, $sc.5, $sc.2, d), $sc.3)) as u16, $on_eof)
-    };
-    (@scan_value $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr) => {
-        simd_block_scanner!(@scan_value_w 16, $sc.6, $ptr, $total, $sp, $be, $bv, $ms, |p| _mm_loadu_si128(p.cast()),
-            |d| _mm_movemask_epi8(_mm_cmpgt_epi8($sc.1, _mm_add_epi8(d, $sc.0))) as u16, $on_eof, |$cr_at| $on_cr_eof)
-    };
-}
 
 cfg_tier!(avx2 macro_rules! avx2_blank_hit32 {
     ($ptr:expr, $lf:expr, $v14:expr, $o:expr) => {
@@ -909,6 +835,8 @@ pub use avx2::{parse_hdr_tail, parse_headers_avx2_ctl_core, parse_request_compat
 pub use lazy_scan::{next_header_matches_batch, HeaderIndexAvx512, HeaderIndexNeon};
 #[cfg(any())]
 pub use safe_plan::{avx2_ctl_tail_plan, hdr_tail_window, range_ows_span_clean, restore_compat_count, restore_compat_written};
+#[cfg(any())]
+pub use sse::X86BlockScanner as simd_block_scanner;
 #[cfg(any())]
 pub use uri_range::{
     dec_range_spec_inline, dec_range_u64, decode_range_chunk_inline, load_range_masks_avx2, load_range_masks_sse2, nibble_lut_bad_512_mask, parse_byte_ranges_avx2, parse_byte_ranges_avx2_single, parse_byte_ranges_sse2,
