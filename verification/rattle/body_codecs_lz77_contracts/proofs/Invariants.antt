@@ -2,6 +2,22 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
+    lz_f10_brotli_dict_max_size_sha256_const_fsm_loop-given,
+    lz_f10_codec_gzip_deflate_from_token_fsm_loop-given,
+    lz_f10_codec_identity_zstd_br_bitmask_fsm_loop-given,
+    lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop-given,
+    lz_f10_transcode_encoding_pref_header_updates_fsm_loop-given,
+    lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop-given,
+    lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop-given,
+    lz_f10_zstd_skippable_magic_seq_tables_fsm_loop-given,
+    lz_f9_brotli_shared_dict_transform_enc_fsm_loop-given,
+    lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop-given,
+    lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop-given,
+    lz_f9_transcode_parse_outermost_encoding_into_fsm_loop-given,
+    lz_f9_transcode_streaming_policy_decision_fsm_loop-given,
+    lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop-given,
+    lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop-given,
+    lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop-given,
     zstd_fcs_field_decode_kernel-given, deflate_dyn_header_counts_kernel-given,
     zstd_window_exponent_scan_kernel-given, brotli_distance_extra_bits_kernel-given,
     deflate_huffman_max_depth_kernel-given, gzip_fextra_subfields_walk_kernel-given,
@@ -2179,4 +2195,100 @@ abbrev pub deflate_dyn_header_counts_kernel {𝓁} : deflate_dyn_header_counts_k
 deflate_dyn_header_counts_kernel = record {
   ddhc_loop = λ now. now.pos ≤ length now.triples.now;
   ddhc_loop-measure = λ now. length now.triples - now.pos;
+}
+
+abbrev pub lz_f10_brotli_dict_max_size_sha256_const_fsm_loop {𝓁} : lz_f10_brotli_dict_max_size_sha256_const_fsm_loop-given {𝓁, _}
+lz_f10_brotli_dict_max_size_sha256_const_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_codec_gzip_deflate_from_token_fsm_loop {𝓁} : lz_f10_codec_gzip_deflate_from_token_fsm_loop-given {𝓁, _}
+lz_f10_codec_gzip_deflate_from_token_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_codec_identity_zstd_br_bitmask_fsm_loop {𝓁} : lz_f10_codec_identity_zstd_br_bitmask_fsm_loop-given {𝓁, _}
+lz_f10_codec_identity_zstd_br_bitmask_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop {𝓁} : lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop-given {𝓁, _}
+lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_transcode_encoding_pref_header_updates_fsm_loop {𝓁} : lz_f10_transcode_encoding_pref_header_updates_fsm_loop-given {𝓁, _}
+lz_f10_transcode_encoding_pref_header_updates_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop {𝓁} : lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop-given {𝓁, _}
+lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop {𝓁} : lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop-given {𝓁, _}
+lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_zstd_skippable_magic_seq_tables_fsm_loop {𝓁} : lz_f10_zstd_skippable_magic_seq_tables_fsm_loop-given {𝓁, _}
+lz_f10_zstd_skippable_magic_seq_tables_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_brotli_shared_dict_transform_enc_fsm_loop {𝓁} : lz_f9_brotli_shared_dict_transform_enc_fsm_loop-given {𝓁, _}
+lz_f9_brotli_shared_dict_transform_enc_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop {𝓁} : lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop-given {𝓁, _}
+lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop {𝓁} : lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop-given {𝓁, _}
+lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_transcode_parse_outermost_encoding_into_fsm_loop {𝓁} : lz_f9_transcode_parse_outermost_encoding_into_fsm_loop-given {𝓁, _}
+lz_f9_transcode_parse_outermost_encoding_into_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_transcode_streaming_policy_decision_fsm_loop {𝓁} : lz_f9_transcode_streaming_policy_decision_fsm_loop-given {𝓁, _}
+lz_f9_transcode_streaming_policy_decision_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop {𝓁} : lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop-given {𝓁, _}
+lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop {𝓁} : lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop-given {𝓁, _}
+lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop {𝓁} : lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop-given {𝓁, _}
+lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

@@ -188,3 +188,87 @@ hdr_f8_hmap_entries_spec cnt cap = leb cnt cap
 -- Mutable-output-slice RFC 9110 header-name ASCII lowercase normalization bound
 abbrev pub header_name_lower_out_bound_spec : ℕ → ℕ → ℕ → Bool
 header_name_lower_out_bound_spec written src_len out_len = eqb written src_len && leb written out_len
+
+abbrev pub hdr_f10_hdtyp_bytes_spec : ℕ → ℕ → Bool
+hdr_f10_hdtyp_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f10_hdtyp_hdrs_spec : ℕ → ℕ → Bool
+hdr_f10_hdtyp_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f10_hmapb_bytes_spec : ℕ → ℕ → Bool
+hdr_f10_hmapb_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f10_hmapb_entries_spec : ℕ → ℕ → Bool
+hdr_f10_hmapb_entries_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f10_khdrf_bytes_spec : ℕ → ℕ → Bool
+hdr_f10_khdrf_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f10_khdrf_names_spec : ℕ → ℕ → Bool
+hdr_f10_khdrf_names_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f10_lzyix_bytes_spec : ℕ → ℕ → Bool
+hdr_f10_lzyix_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f10_lzyix_hdrs_spec : ℕ → ℕ → Bool
+hdr_f10_lzyix_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f10_medcc_bytes_spec : ℕ → ℕ → Bool
+hdr_f10_medcc_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f10_medcc_codings_spec : ℕ → ℕ → Bool
+hdr_f10_medcc_codings_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f10_bsnkz_bytes_spec : ℕ → ℕ → Bool
+hdr_f10_bsnkz_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f10_bsnkz_writes_spec : ℕ → ℕ → Bool
+hdr_f10_bsnkz_writes_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f10_spmsg_bytes_spec : ℕ → ℕ → Bool
+hdr_f10_spmsg_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f10_spmsg_hdrs_spec : ℕ → ℕ → Bool
+hdr_f10_spmsg_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_hmap_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_hmap_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_hmap_nodes_spec : ℕ → ℕ → Bool
+hdr_f9_hmap_nodes_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_hsens_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_hsens_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_hsens_ids_spec : ℕ → ℕ → Bool
+hdr_f9_hsens_ids_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_lbatch_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_lbatch_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_lbatch_heads_spec : ℕ → ℕ → Bool
+hdr_f9_lbatch_heads_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_lget_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_lget_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_lget_vals_spec : ℕ → ℕ → Bool
+hdr_f9_lget_vals_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_lscan_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_lscan_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_lscan_hits_spec : ℕ → ℕ → Bool
+hdr_f9_lscan_hits_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_sfused_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_sfused_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_sfused_errs_spec : ℕ → ℕ → Bool
+hdr_f9_sfused_errs_spec cnt cap = leb cnt cap
+
+abbrev pub hdr_f9_sasc_bytes_spec : ℕ → ℕ → Bool
+hdr_f9_sasc_bytes_spec used cap = leb used cap
+
+abbrev pub hdr_f9_sasc_spans_spec : ℕ → ℕ → Bool
+hdr_f9_sasc_spans_spec cnt cap = leb cnt cap
