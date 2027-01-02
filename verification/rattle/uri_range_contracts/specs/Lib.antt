@@ -1,6 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, leb, length, ltb, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, leb, length, ltb, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌∷◌
 
 abbrev pub parse_port_go : List ℕ → ℕ → Option ℕ
 parse_port_go [] acc = Some acc
@@ -62,31 +61,6 @@ abbrev pub advance_range_cursor_spec : ℕ → ℕ → ℕ → Option ℕ
 advance_range_cursor_spec pos step len =
   cond (leb pos len && leb step (len - pos)) (Some (pos + step)) None
 
-abbrev pub ipv4_octet_valid_spec : ℕ → Bool
-ipv4_octet_valid_spec val = leb val 255
-
-abbrev pub uri_scheme_char_spec : ℕ → Bool
-uri_scheme_char_spec b =
-  (leb 97 b && leb b 122) || (leb 65 b && leb b 90) || (leb 48 b && leb b 57)
-
-abbrev pub uri_hex_digit_spec : ℕ → Bool
-uri_hex_digit_spec b =
-  (leb 48 b && leb b 57) || (leb 65 b && leb b 70) || (leb 97 b && leb b 102)
-
-abbrev pub uri_ipv6_groups_valid_spec : ℕ → Bool → Bool
-uri_ipv6_groups_valid_spec groups has_compress =
-  cond has_compress (ltb groups 8) (leb 8 groups && leb groups 8)
-
-abbrev pub uri_host_label_len_valid_spec : ℕ → Bool
-uri_host_label_len_valid_spec len = leb 1 len && leb len 63
-
-abbrev pub range_spec_pair_ordered_spec : ℕ → ℕ → ℕ → Bool
-range_spec_pair_ordered_spec start end_pos entity_len =
-  leb start end_pos && ltb end_pos entity_len
-
-abbrev pub range_total_len_valid_spec : ℕ → ℕ → Bool
-range_total_len_valid_spec total max_total = leb total max_total
-
 abbrev pub uri_percent_decode_len_spec : ℕ → ℕ → Bool
 uri_percent_decode_len_spec decoded raw_len = leb decoded raw_len
 
@@ -99,15 +73,6 @@ uri_port_bounds_spec port = leb port 65535
 abbrev pub range_count_within_cap_spec : ℕ → ℕ → Bool
 range_count_within_cap_spec count max_ranges = leb count max_ranges
 
-
-
--- Wave 124-F4: RFC 3986 URI authority/dot-segment, RFC 9110 Range, RFC 8288 Link, Origin/Redirect specs
-abbrev pub uri_scheme_len_valid_spec : ℕ → Bool
-uri_scheme_len_valid_spec slen = leb 1 slen && leb slen 64
-
-abbrev pub uri_ipv6_groups_bounded_spec : ℕ → Bool
-uri_ipv6_groups_bounded_spec grps = leb grps 8
-
 abbrev pub uri_dot_segment_depth_spec : ℕ → ℕ → Bool
 uri_dot_segment_depth_spec depth max_depth = leb depth max_depth
 
@@ -116,9 +81,6 @@ uri_pct_encoded_count_spec pcts total = leb (pcts * 3) total
 
 abbrev pub uri_range_count_bounded_spec : ℕ → ℕ → Bool
 uri_range_count_bounded_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
-
-abbrev pub uri_range_satisfiable_spec : ℕ → ℕ → ℕ → Bool
-uri_range_satisfiable_spec start end_pos repr_len = leb start end_pos && ltb end_pos repr_len
 
 abbrev pub uri_link_entries_bounded_spec : ℕ → ℕ → Bool
 uri_link_entries_bounded_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
@@ -235,68 +197,90 @@ uri_f8_origin_norm_len_spec used cap = leb used cap
 abbrev pub uri_f8_origin_norm_hops_spec : ℕ → ℕ → Bool
 uri_f8_origin_norm_hops_spec cnt cap = leb cnt cap
 
-abbrev pub uri_f9_upch_bytes_spec : ℕ → ℕ → Bool
-uri_f9_upch_bytes_spec used cap = leb used cap
+-- Mutable-output-slice RFC 3986 / x-www-form-urlencoded percent-decoder output bound
+abbrev pub uri_pct_dec_out_bound_spec : ℕ → ℕ → ℕ → Bool
+uri_pct_dec_out_bound_spec written src_len out_len = leb written src_len && leb written out_len
 
-abbrev pub uri_f9_upch_segs_spec : ℕ → ℕ → Bool
-uri_f9_upch_segs_spec cnt cap = leb cnt cap
+abbrev pub uri_v6_in_spec : ℕ → Bool
+uri_v6_in_spec len = leb 0 len
 
-abbrev pub uri_f9_usch_bytes_spec : ℕ → ℕ → Bool
-uri_f9_usch_bytes_spec used cap = leb used cap
+abbrev pub uri_v6_res_spec : ℕ → ℕ → Bool
+uri_v6_res_spec hend len = leb 3 hend && leb hend len
 
-abbrev pub uri_f9_usch_parts_spec : ℕ → ℕ → Bool
-uri_f9_usch_parts_spec cnt cap = leb cnt cap
+abbrev pub uri_sch_in_spec : ℕ → Bool
+uri_sch_in_spec len = leb 0 len
 
-abbrev pub uri_f9_rngf_bytes_spec : ℕ → ℕ → Bool
-uri_f9_rngf_bytes_spec used cap = leb used cap
+abbrev pub uri_sch_res_spec : ℕ → ℕ → Bool
+uri_sch_res_spec l len = leb 1 l && leb l len
 
-abbrev pub uri_f9_rngf_spans_spec : ℕ → ℕ → Bool
-uri_f9_rngf_spans_spec cnt cap = leb cnt cap
+abbrev pub rng_lst_in_spec : ℕ → ℕ → Bool
+rng_lst_in_spec a b = leb 0 a && leb 0 b
 
-abbrev pub uri_f9_srng_bytes_spec : ℕ → ℕ → Bool
-uri_f9_srng_bytes_spec used cap = leb used cap
+abbrev pub rng_lst_res_spec : ℕ → ℕ → Bool
+rng_lst_res_spec cnt len = leb 1 cnt && leb cnt len
 
-abbrev pub uri_f9_srng_specs_spec : ℕ → ℕ → Bool
-uri_f9_srng_specs_spec cnt cap = leb cnt cap
+abbrev pub crng_in_spec : ℕ → Bool
+crng_in_spec len = leb 0 len
 
-abbrev pub uri_f9_rbsk_bytes_spec : ℕ → ℕ → Bool
-uri_f9_rbsk_bytes_spec used cap = leb used cap
+abbrev pub crng_res_spec : ℕ → ℕ → ℕ → Bool
+crng_res_spec s e t = leb s e && ltb e t
 
-abbrev pub uri_f9_rbsk_digits_spec : ℕ → ℕ → Bool
-uri_f9_rbsk_digits_spec cnt cap = leb cnt cap
+abbrev pub lnk_cap_spec : ℕ → Bool
+lnk_cap_spec cap = leb 0 cap
 
-abbrev pub uri_f10_crdyn_bytes_spec : ℕ → ℕ → Bool
-uri_f10_crdyn_bytes_spec used cap = leb used cap
+abbrev pub lnk_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+lnk_res_spec cnt cap p len = leb cnt cap && leb p len
 
-abbrev pub uri_f10_crdyn_ranges_spec : ℕ → ℕ → Bool
-uri_f10_crdyn_ranges_spec cnt cap = leb cnt cap
+abbrev pub redir_in_spec : ℕ → ℕ → Bool
+redir_in_spec a b = leb 0 a && leb 0 b
 
-abbrev pub uri_f10_uorig_bytes_spec : ℕ → ℕ → Bool
-uri_f10_uorig_bytes_spec used cap = leb used cap
+abbrev pub redir_res_spec : ℕ → Bool
+redir_res_spec rel = leb 1 rel && leb rel 3
 
-abbrev pub uri_f10_uorig_segs_spec : ℕ → ℕ → Bool
-uri_f10_uorig_segs_spec cnt cap = leb cnt cap
+abbrev pub orig_cap_spec : ℕ → Bool
+orig_cap_spec cap = leb 0 cap
 
-abbrev pub uri_f10_udots_bytes_spec : ℕ → ℕ → Bool
-uri_f10_udots_bytes_spec used cap = leb used cap
+abbrev pub orig_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+orig_res_spec cnt cap p len = leb cnt cap && eqb p len
 
-abbrev pub uri_f10_udots_segs_spec : ℕ → ℕ → Bool
-uri_f10_udots_segs_spec cnt cap = leb cnt cap
+abbrev pub uri_q_in_spec : ℕ → Bool
+uri_q_in_spec len = leb 0 len
 
-abbrev pub uri_f10_upqfb_bytes_spec : ℕ → ℕ → Bool
-uri_f10_upqfb_bytes_spec used cap = leb used cap
+abbrev pub uri_q_res_spec : ℕ → ℕ → Bool
+uri_q_res_spec l len = eqb l len
 
-abbrev pub uri_f10_upqfb_parts_spec : ℕ → ℕ → Bool
-uri_f10_upqfb_parts_spec cnt cap = leb cnt cap
+abbrev pub rng_u64_in_spec : ℕ → Bool
+rng_u64_in_spec len = leb 0 len
 
-abbrev pub uri_f10_srng_bytes_spec : ℕ → ℕ → Bool
-uri_f10_srng_bytes_spec used cap = leb used cap
+abbrev pub rng_u64_res_spec : ℕ → ℕ → Bool
+rng_u64_res_spec a b = leb a b
 
-abbrev pub uri_f10_srng_ranges_spec : ℕ → ℕ → Bool
-uri_f10_srng_ranges_spec cnt cap = leb cnt cap
+abbrev pub uri_dot_in_spec : ℕ → Bool
+uri_dot_in_spec len = leb 0 len
 
-abbrev pub uri_f10_redor_bytes_spec : ℕ → ℕ → Bool
-uri_f10_redor_bytes_spec used cap = leb used cap
+abbrev pub uri_dot_out_spec : ℕ → ℕ → Bool
+uri_dot_out_spec w cap = leb 1 w && leb w cap
 
-abbrev pub uri_f10_redor_items_spec : ℕ → ℕ → Bool
-uri_f10_redor_items_spec cnt cap = leb cnt cap
+abbrev pub uri_pnorm_in_spec : ℕ → Bool
+uri_pnorm_in_spec len = leb 0 len
+
+abbrev pub uri_pnorm_out_spec : ℕ → ℕ → Bool
+uri_pnorm_out_spec w cap = leb w cap
+
+abbrev pub orig_enc_in_spec : ℕ → Bool
+orig_enc_in_spec len = leb 0 len
+
+abbrev pub orig_enc_out_spec : ℕ → ℕ → Bool
+orig_enc_out_spec w cap = leb w cap
+
+abbrev pub uri_hn_in_spec : ℕ → Bool
+uri_hn_in_spec len = leb 0 len
+
+abbrev pub uri_hn_res_spec : ℕ → ℕ → Bool
+uri_hn_res_spec l len = leb 1 l && eqb l len
+
+abbrev pub rng_suf_in_spec : ℕ → Bool
+rng_suf_in_spec len = leb 0 len
+
+abbrev pub rng_suf_res_spec : ℕ → ℕ → Bool
+rng_suf_res_spec s e = leb s e

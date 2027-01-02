@@ -2,21 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
-    cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop-given,
-    cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop-given,
-    cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop-given,
-    cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop-given,
-    cba_f10_browser_sec_match_tok_parse_params_fsm_loop-given,
-    cba_f10_cors_method_comma_list_tuple_trim_fsm_loop-given,
-    cba_f10_cookie_samesite_error_av_guard_fsm_loop-given,
-    cba_f9_cookie_multi_iter_bad_octet16_fsm_loop-given,
-    cba_f9_cookie_set_cookie_http_date_fsm_loop-given,
-    cba_f9_arena_inline_slab_field_block_fsm_loop-given,
-    cba_f9_arena_ensure_inline_spill_headers_fsm_loop-given,
-    cba_f9_arena_field_block_inline_parts_spill_fsm_loop-given,
-    cba_f9_bhttp_framing_verified_h1_encode_fsm_loop-given,
-    cba_f9_cookie_cookies_iter_strict_pair_fsm_loop-given,
-    cba_f8_stack_spill_buf_arena_claim_fsm_loop-given,
+    cookie_set_cookie_attrs_parse_kernel-given, cookie_host_secure_prefix_gate_kernel-given,
+    cookie_request_pairs_scan_kernel-given, bhttp_framing_zero_pad_verify_kernel-given,
+    arena_field_block_alloc_kernel-given, cookie_max_age_clamp_batch_kernel-given,
+    cookie_pair_write_into_slice-given, bhttp_field_line_write_into_slice-given,
+    cookie_strip_dquote_value_into_slice-given, cba_f8_stack_spill_buf_arena_claim_fsm_loop-given,
     cba_f8_bhttp_known_indet_chunk_len_fsm_loop-given,
     cba_f8_cookie_prefix_domain_attr_fsm_loop-given,
     cba_f8_arena_scratch_reset_watermark_fsm_loop-given,
@@ -47,15 +37,8 @@ from Rattle.cookie_binary_http_arena_contracts.crate.given use
     cookie_header_pairs_scan_loop-given,
     cookie_path_match_loop-given,
     validate_cookie_av_slice-given,
-    cookie_swar_octet_valid_scan-given,
-    cookie_multi_header_iter_walk-given,
-    cookie_set_cookie_attr_chain-given,
     cookie_http_date_imf_fixdate-given,
-    cookie_encode_pairs_budget_scan-given,
-    cookie_jar_host_prefix_guard-given,
-    cookie_request_context_match-given,
     cookie_parse_pair_eq_split_scan-given,
-    cookie_valid_value_quoted_scan-given,
     cookie_header_pairs_strict_scan_loop-given,
     set_cookie_attributes_prefix_fsm_loop-given,
     bhttp_indeterminate_message_walk_loop-given
@@ -155,51 +138,6 @@ bhttp_known_length_fields_scan_loop = record {
   loop-k1-measure = λ now. now.l1 - now.k1;
 }
 
-abbrev pub cookie_swar_octet_valid_scan {𝓁} : cookie_swar_octet_valid_scan-given {𝓁, _}
-cookie_swar_octet_valid_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub cookie_multi_header_iter_walk {𝓁} : cookie_multi_header_iter_walk-given {𝓁, _}
-cookie_multi_header_iter_walk = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub cookie_set_cookie_attr_chain {𝓁} : cookie_set_cookie_attr_chain-given {𝓁, _}
-cookie_set_cookie_attr_chain = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
 abbrev pub cookie_http_date_imf_fixdate {𝓁} : cookie_http_date_imf_fixdate-given {𝓁, _}
 cookie_http_date_imf_fixdate = record {
   loop-pos = λ now.
@@ -215,68 +153,8 @@ cookie_http_date_imf_fixdate = record {
   loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }
 
-abbrev pub cookie_encode_pairs_budget_scan {𝓁} : cookie_encode_pairs_budget_scan-given {𝓁, _}
-cookie_encode_pairs_budget_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub cookie_jar_host_prefix_guard {𝓁} : cookie_jar_host_prefix_guard-given {𝓁, _}
-cookie_jar_host_prefix_guard = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub cookie_request_context_match {𝓁} : cookie_request_context_match-given {𝓁, _}
-cookie_request_context_match = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
 abbrev pub cookie_parse_pair_eq_split_scan {𝓁} : cookie_parse_pair_eq_split_scan-given {𝓁, _}
 cookie_parse_pair_eq_split_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub cookie_valid_value_quoted_scan {𝓁} : cookie_valid_value_quoted_scan-given {𝓁, _}
-cookie_valid_value_quoted_scan = record {
   loop-pos = λ now.
     (now.n ≡ length now.buf.now)
     × (now.pos ≤ now.n)
@@ -486,7 +364,7 @@ cba_f8_bhttp_known_indet_chunk_len_fsm_loop = record {
 
 abbrev pub cba_f8_cookie_prefix_domain_attr_fsm_loop {𝓁} : cba_f8_cookie_prefix_domain_attr_fsm_loop-given {𝓁, _}
 cba_f8_cookie_prefix_domain_attr_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
@@ -504,90 +382,76 @@ cba_f8_ohttp_key_config_list_iter_fsm_loop = record {
 
 abbrev pub cba_f8_trailer_allowlist_probe_table_fsm_loop {𝓁} : cba_f8_trailer_allowlist_probe_table_fsm_loop-given {𝓁, _}
 cba_f8_trailer_allowlist_probe_table_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub cba_f9_cookie_multi_iter_bad_octet16_fsm_loop {𝓁} : cba_f9_cookie_multi_iter_bad_octet16_fsm_loop-given {𝓁, _}
-cba_f9_cookie_multi_iter_bad_octet16_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub cookie_strip_dquote_value_into_slice {𝓁} : cookie_strip_dquote_value_into_slice-given {𝓁, _}
+cookie_strip_dquote_value_into_slice = record {
+  ck_copy = λ now. (now.n ≡ length now.src.now) × (now.start ≤ now.pos) × (now.pos ≤ now.end) × (now.end ≤ now.n) × (now.written ≤ length now.out.old) × (now.written ≤ now.n);
+  ck_copy-measure = λ now. now.end - now.pos;
 }
 
-abbrev pub cba_f9_cookie_set_cookie_http_date_fsm_loop {𝓁} : cba_f9_cookie_set_cookie_http_date_fsm_loop-given {𝓁, _}
-cba_f9_cookie_set_cookie_http_date_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub cookie_set_cookie_attrs_parse_kernel {𝓁} : cookie_set_cookie_attrs_parse_kernel-given {𝓁, _}
+cookie_set_cookie_attrs_parse_kernel = record {
+  ckat_nv = λ now. now.pos ≤ length now.hdr.now;
+  ckat_nv-measure = λ now. length now.hdr - now.pos;
+  ckat_outer = λ now. (now.pos ≤ length now.hdr.now) × (now.attrs ≤ now.max_attrs);
+  ckat_outer-measure = λ now. length now.hdr - now.pos;
+  ckat_ws = λ now. now.pos ≤ length now.hdr.now;
+  ckat_ws-measure = λ now. length now.hdr - now.pos;
+  ckat_tok = λ now. now.pos ≤ length now.hdr.now;
+  ckat_tok-measure = λ now. length now.hdr - now.pos;
+  ckat_skip = λ now. now.pos ≤ length now.hdr.now;
+  ckat_skip-measure = λ now. length now.hdr - now.pos;
 }
 
-abbrev pub cba_f9_arena_inline_slab_field_block_fsm_loop {𝓁} : cba_f9_arena_inline_slab_field_block_fsm_loop-given {𝓁, _}
-cba_f9_arena_inline_slab_field_block_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub cookie_host_secure_prefix_gate_kernel {𝓁} : cookie_host_secure_prefix_gate_kernel-given {𝓁, _}
+cookie_host_secure_prefix_gate_kernel = record {
+  ckpfx_chk = λ now. now.i ≤ length now.name.now;
+  ckpfx_chk-measure = λ now. length now.name - now.i;
 }
 
-abbrev pub cba_f9_arena_ensure_inline_spill_headers_fsm_loop {𝓁} : cba_f9_arena_ensure_inline_spill_headers_fsm_loop-given {𝓁, _}
-cba_f9_arena_ensure_inline_spill_headers_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub cookie_request_pairs_scan_kernel {𝓁} : cookie_request_pairs_scan_kernel-given {𝓁, _}
+cookie_request_pairs_scan_kernel = record {
+  ckreq_outer = λ now. (now.pos ≤ length now.hdr.now) × (now.pairs ≤ now.max_pairs);
+  ckreq_outer-measure = λ now. length now.hdr - now.pos;
+  ckreq_ws = λ now. now.pos ≤ length now.hdr.now;
+  ckreq_ws-measure = λ now. length now.hdr - now.pos;
+  ckreq_item = λ now. now.pos ≤ length now.hdr.now;
+  ckreq_item-measure = λ now. length now.hdr - now.pos;
 }
 
-abbrev pub cba_f9_arena_field_block_inline_parts_spill_fsm_loop {𝓁} : cba_f9_arena_field_block_inline_parts_spill_fsm_loop-given {𝓁, _}
-cba_f9_arena_field_block_inline_parts_spill_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub bhttp_framing_zero_pad_verify_kernel {𝓁} : bhttp_framing_zero_pad_verify_kernel-given {𝓁, _}
+bhttp_framing_zero_pad_verify_kernel = record {
+  bhpad_loop = λ now. now.pos ≤ length now.msg.now;
+  bhpad_loop-measure = λ now. length now.msg - now.pos;
 }
 
-abbrev pub cba_f9_bhttp_framing_verified_h1_encode_fsm_loop {𝓁} : cba_f9_bhttp_framing_verified_h1_encode_fsm_loop-given {𝓁, _}
-cba_f9_bhttp_framing_verified_h1_encode_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub arena_field_block_alloc_kernel {𝓁} : arena_field_block_alloc_kernel-given {𝓁, _}
+arena_field_block_alloc_kernel = record {
+  arblk_loop = λ now. (now.i ≤ length now.sizes.now) × (now.used ≤ now.arena_cap);
+  arblk_loop-measure = λ now. length now.sizes - now.i;
 }
 
-abbrev pub cba_f9_cookie_cookies_iter_strict_pair_fsm_loop {𝓁} : cba_f9_cookie_cookies_iter_strict_pair_fsm_loop-given {𝓁, _}
-cba_f9_cookie_cookies_iter_strict_pair_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub cookie_max_age_clamp_batch_kernel {𝓁} : cookie_max_age_clamp_batch_kernel-given {𝓁, _}
+cookie_max_age_clamp_batch_kernel = record {
+  ckage_loop = λ now. (now.i ≤ length now.ages.now) × (now.max_clamped ≤ 34560000);
+  ckage_loop-measure = λ now. length now.ages - now.i;
 }
 
-abbrev pub cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop {𝓁} : cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop-given {𝓁, _}
-cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub cookie_pair_write_into_slice {𝓁} : cookie_pair_write_into_slice-given {𝓁, _}
+cookie_pair_write_into_slice = record {
+  ckwr_n = λ now. (now.i ≤ length now.name.now) × (now.pos ≤ length now.out.old);
+  ckwr_n-measure = λ now. length now.name - now.i;
+  ckwr_v = λ now. (now.j ≤ length now.val.now) × (now.pos ≤ length now.out.old);
+  ckwr_v-measure = λ now. length now.val - now.j;
 }
 
-abbrev pub cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop {𝓁} : cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop-given {𝓁, _}
-cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop {𝓁} : cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop-given {𝓁, _}
-cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop {𝓁} : cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop-given {𝓁, _}
-cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub cba_f10_browser_sec_match_tok_parse_params_fsm_loop {𝓁} : cba_f10_browser_sec_match_tok_parse_params_fsm_loop-given {𝓁, _}
-cba_f10_browser_sec_match_tok_parse_params_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub cba_f10_cors_method_comma_list_tuple_trim_fsm_loop {𝓁} : cba_f10_cors_method_comma_list_tuple_trim_fsm_loop-given {𝓁, _}
-cba_f10_cors_method_comma_list_tuple_trim_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
-}
-
-abbrev pub cba_f10_cookie_samesite_error_av_guard_fsm_loop {𝓁} : cba_f10_cookie_samesite_error_av_guard_fsm_loop-given {𝓁, _}
-cba_f10_cookie_samesite_error_av_guard_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub bhttp_field_line_write_into_slice {𝓁} : bhttp_field_line_write_into_slice-given {𝓁, _}
+bhttp_field_line_write_into_slice = record {
+  bhfw_n = λ now. (now.i ≤ length now.name.now) × (now.pos ≤ length now.out.old);
+  bhfw_n-measure = λ now. length now.name - now.i;
+  bhfw_v = λ now. (now.j ≤ length now.val.now) × (now.pos ≤ length now.out.old);
+  bhfw_v-measure = λ now. length now.val - now.j;
 }

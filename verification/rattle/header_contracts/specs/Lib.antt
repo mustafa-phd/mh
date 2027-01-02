@@ -1,6 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, ltb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, not
+from RattleGenerated.Prelude use Bool, List, [], cond, drop, eqb, leb, ℕ, ◌&&◌, ◌||◌, ◌∷◌, not
 
 abbrev pub is_path_stop_spec : ℕ → Bool
 is_path_stop_spec b = leb b 32 || leb 127 b
@@ -13,97 +12,22 @@ scan_path_end_go idx (b ∷ rest) =
 abbrev pub scan_path_end_spec : List ℕ → ℕ → ℕ
 scan_path_end_spec xs start = scan_path_end_go start (drop start xs)
 
-abbrev pub is_method_char_spec : ℕ → Bool
-is_method_char_spec b =
-  (leb 65 b && leb b 90) || (leb 48 b && leb b 57) || eqb b 45
-
-abbrev pub all_method_chars_spec : List ℕ → Bool
-all_method_chars_spec [] = true
-all_method_chars_spec (b ∷ rest) =
-  cond (is_method_char_spec b) (all_method_chars_spec rest) false
-
 abbrev pub http_version_minor_valid_spec : ℕ → Bool
 http_version_minor_valid_spec minor = eqb minor 0 || eqb minor 1
 
-abbrev pub header_span_valid_spec : ℕ → ℕ → ℕ → Bool
-header_span_valid_spec start end_pos buf_len =
-  leb start end_pos && leb end_pos buf_len
-
-abbrev pub header_count_admit_spec : ℕ → ℕ → Option ℕ
-header_count_admit_spec count max_headers =
-  cond (ltb count max_headers) (Some (suc count)) None
-
-abbrev pub header_block_size_valid_spec : ℕ → ℕ → Bool
-header_block_size_valid_spec total max_total = leb total max_total
-
-abbrev pub is_field_vchar_or_ows_spec : ℕ → Bool
-is_field_vchar_or_ows_spec b =
-  (leb 32 b && leb b 126) || eqb b 9 || leb 128 b
-
-abbrev pub all_field_val_bytes_spec : List ℕ → Bool
-all_field_val_bytes_spec [] = true
-all_field_val_bytes_spec (b ∷ rest) =
-  cond (is_field_vchar_or_ows_spec b) (all_field_val_bytes_spec rest) false
-
-abbrev pub is_tchar_byte_spec : ℕ → Bool
-is_tchar_byte_spec b =
-  (leb 48 b && leb b 57)
-    || (leb 65 b && leb b 90)
-    || (leb 97 b && leb b 122)
-    || eqb b 33 || eqb b 35 || eqb b 36 || eqb b 37 || eqb b 38
-    || eqb b 39 || eqb b 42 || eqb b 43 || eqb b 45 || eqb b 46
-    || eqb b 94 || eqb b 95 || eqb b 96 || eqb b 124 || eqb b 126
-
-abbrev pub is_http_ows_spec : ℕ → Bool
-is_http_ows_spec b = eqb b 32 || eqb b 9
-
-abbrev pub is_field_vchar_spec : ℕ → Bool
-is_field_vchar_spec b = (leb 33 b && leb b 126) || leb 128 b
-
-abbrev pub is_status_digit_spec : ℕ → Bool
-is_status_digit_spec b = leb 48 b && leb b 57
-
 abbrev pub http1_status_code_valid_spec : ℕ → Bool
 http1_status_code_valid_spec code = leb 100 code && leb code 599
-
-abbrev pub header_name_len_valid_spec : ℕ → ℕ → Bool
-header_name_len_valid_spec len max_len = leb 1 len && leb len max_len
 
 abbrev pub header_value_trim_bounds_spec : ℕ → ℕ → ℕ → Bool
 header_value_trim_bounds_spec trim_start trim_end buf_len =
   leb trim_start trim_end && leb trim_end buf_len
 
-abbrev pub request_target_origin_form_spec : ℕ → Bool
-request_target_origin_form_spec first_byte = eqb first_byte 47
-
-abbrev pub header_line_crlf_step_spec : ℕ → ℕ → Option ℕ
-header_line_crlf_step_spec cr_pos buf_len =
-  cond (ltb (suc cr_pos) buf_len) (Some (suc (suc cr_pos))) None
-
-abbrev pub header_section_complete_spec : ℕ → ℕ → ℕ → Bool
-header_section_complete_spec consumed headers max_headers =
-  leb 2 consumed && leb headers max_headers
-
-
-
 -- Wave 124-F4: RFC 9110 header field-name/value, Via/TE/Expect/Media-Type specs
 abbrev pub hdr_field_count_bounded_spec : ℕ → ℕ → Bool
 hdr_field_count_bounded_spec count max_hdrs = leb count max_hdrs
 
-abbrev pub hdr_name_len_valid_spec : ℕ → Bool
-hdr_name_len_valid_spec nlen = leb 1 nlen && leb nlen 256
-
-abbrev pub hdr_value_byte_safe_spec : ℕ → Bool
-hdr_value_byte_safe_spec b = eqb b 9 || (leb 32 b && leb b 126) || leb 128 b
-
-abbrev pub hdr_no_obs_fold_lead_spec : ℕ → Bool
-hdr_no_obs_fold_lead_spec b = not (eqb b 32 || eqb b 9)
-
 abbrev pub hdr_via_hop_count_spec : ℕ → ℕ → Bool
 hdr_via_hop_count_spec hops max_hops = leb 1 hops && leb hops max_hops
-
-abbrev pub hdr_te_coding_valid_spec : ℕ → ℕ → Bool
-hdr_te_coding_valid_spec count max_cnt = leb count max_cnt
 
 abbrev pub hdr_media_type_valid_spec : ℕ → ℕ → Bool
 hdr_media_type_valid_spec tlen slen = leb 1 tlen && leb 1 slen
@@ -186,12 +110,8 @@ hdr_host_v0_valid_count_spec valid total = leb valid total
 abbrev pub hdr_fast_1_2_hdr_hits_spec : ℕ → ℕ → Bool
 hdr_fast_1_2_hdr_hits_spec hits total = leb hits total
 
-abbrev pub hdr_span_config_limits_spec : ℕ → ℕ → Bool
-hdr_span_config_limits_spec used cap = leb used cap
-
 abbrev pub hdr_ctl_tail_chunks_spec : ℕ → ℕ → Bool
 hdr_ctl_tail_chunks_spec chunks total = leb chunks total
-
 
 abbrev pub hdr_f7_span_line_meta_pos_spec : ℕ → ℕ → Bool
 hdr_f7_span_line_meta_pos_spec pos total = leb pos total
@@ -265,86 +185,6 @@ hdr_f8_hmap_bytes_spec used cap = leb used cap
 abbrev pub hdr_f8_hmap_entries_spec : ℕ → ℕ → Bool
 hdr_f8_hmap_entries_spec cnt cap = leb cnt cap
 
-abbrev pub hdr_f9_lbatch_bytes_spec : ℕ → ℕ → Bool
-hdr_f9_lbatch_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f9_lbatch_heads_spec : ℕ → ℕ → Bool
-hdr_f9_lbatch_heads_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f9_lget_bytes_spec : ℕ → ℕ → Bool
-hdr_f9_lget_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f9_lget_vals_spec : ℕ → ℕ → Bool
-hdr_f9_lget_vals_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f9_sfused_bytes_spec : ℕ → ℕ → Bool
-hdr_f9_sfused_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f9_sfused_errs_spec : ℕ → ℕ → Bool
-hdr_f9_sfused_errs_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f9_hmap_bytes_spec : ℕ → ℕ → Bool
-hdr_f9_hmap_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f9_hmap_nodes_spec : ℕ → ℕ → Bool
-hdr_f9_hmap_nodes_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f9_hsens_bytes_spec : ℕ → ℕ → Bool
-hdr_f9_hsens_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f9_hsens_ids_spec : ℕ → ℕ → Bool
-hdr_f9_hsens_ids_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f9_sasc_bytes_spec : ℕ → ℕ → Bool
-hdr_f9_sasc_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f9_sasc_spans_spec : ℕ → ℕ → Bool
-hdr_f9_sasc_spans_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f9_lscan_bytes_spec : ℕ → ℕ → Bool
-hdr_f9_lscan_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f9_lscan_hits_spec : ℕ → ℕ → Bool
-hdr_f9_lscan_hits_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f10_lzyix_bytes_spec : ℕ → ℕ → Bool
-hdr_f10_lzyix_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f10_lzyix_hdrs_spec : ℕ → ℕ → Bool
-hdr_f10_lzyix_hdrs_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f10_spmsg_bytes_spec : ℕ → ℕ → Bool
-hdr_f10_spmsg_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f10_spmsg_hdrs_spec : ℕ → ℕ → Bool
-hdr_f10_spmsg_hdrs_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f10_hmapb_bytes_spec : ℕ → ℕ → Bool
-hdr_f10_hmapb_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f10_hmapb_entries_spec : ℕ → ℕ → Bool
-hdr_f10_hmapb_entries_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f10_hdtyp_bytes_spec : ℕ → ℕ → Bool
-hdr_f10_hdtyp_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f10_hdtyp_hdrs_spec : ℕ → ℕ → Bool
-hdr_f10_hdtyp_hdrs_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f10_khdrf_bytes_spec : ℕ → ℕ → Bool
-hdr_f10_khdrf_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f10_khdrf_names_spec : ℕ → ℕ → Bool
-hdr_f10_khdrf_names_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f10_medcc_bytes_spec : ℕ → ℕ → Bool
-hdr_f10_medcc_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f10_medcc_codings_spec : ℕ → ℕ → Bool
-hdr_f10_medcc_codings_spec cnt cap = leb cnt cap
-
-abbrev pub hdr_f10_bsnkz_bytes_spec : ℕ → ℕ → Bool
-hdr_f10_bsnkz_bytes_spec used cap = leb used cap
-
-abbrev pub hdr_f10_bsnkz_writes_spec : ℕ → ℕ → Bool
-hdr_f10_bsnkz_writes_spec cnt cap = leb cnt cap
+-- Mutable-output-slice RFC 9110 header-name ASCII lowercase normalization bound
+abbrev pub header_name_lower_out_bound_spec : ℕ → ℕ → ℕ → Bool
+header_name_lower_out_bound_spec written src_len out_len = eqb written src_len && leb written out_len
