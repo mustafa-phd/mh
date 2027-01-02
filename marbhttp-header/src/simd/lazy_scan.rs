@@ -81,48 +81,46 @@ pub(crate) trait SimdBlock: Copy {
     unsafe fn folded_eq_mask(v: Self::Vec, f: Self::Vec, t: Self::Vec) -> u64;
 }
 macro_rules! impl_simd_block {
-    (@w u, $e:expr) => {
-        // SAFETY: caller upholds `SimdBlock` pointer/ISA invariants.
-        unsafe { $e }
-    };
-    (@w s, $e:expr) => { $e };
-    ($w:ident, $name:ident, $lanes:expr, $vec:ty, $(#[$tf:meta])*, |$p:ident| $load:expr, |$b:ident| $splat:expr, |$ve:ident, $te:ident| $eq:expr, |$vf:ident, $ff:ident, $tfv:ident| $folded:expr) => {
+    ($name:ident, $lanes:expr, $vec:ty, $(#[$tf:meta])*, |$p:ident| $load:expr, |$b:ident| $splat:expr, |$ve:ident, $te:ident| $eq:expr, |$vf:ident, $ff:ident, $tfv:ident| $folded:expr) => {
         #[derive(Clone, Copy)]
         pub struct $name;
         impl SimdBlock for $name {
             const LANES: usize = $lanes;
             type Vec = $vec;
-            $(#[$tf])* #[inline] unsafe fn load($p: *const u8) -> $vec { impl_simd_block!(@w u, $load) }
-            $(#[$tf])* #[inline] unsafe fn splat($b: u8) -> $vec { impl_simd_block!(@w $w, $splat) }
-            $(#[$tf])* #[inline] unsafe fn eq_mask($ve: $vec, $te: $vec) -> u64 { impl_simd_block!(@w $w, $eq) }
-            $(#[$tf])* #[inline] unsafe fn folded_eq_mask($vf: $vec, $ff: $vec, $tfv: $vec) -> u64 { impl_simd_block!(@w $w, $folded) }
+            $(#[$tf])* #[inline] unsafe fn load($p: *const u8) -> $vec {
+                // SAFETY: caller upholds `SimdBlock` pointer/ISA invariants.
+                unsafe { $load }
+            }
+            $(#[$tf])* #[inline] unsafe fn splat($b: u8) -> $vec { $splat }
+            $(#[$tf])* #[inline] unsafe fn eq_mask($ve: $vec, $te: $vec) -> u64 { $eq }
+            $(#[$tf])* #[inline] unsafe fn folded_eq_mask($vf: $vec, $ff: $vec, $tfv: $vec) -> u64 { $folded }
         }
     };
 }
 impl_simd_block!(
-    s, SwarBlock, 8, u64, ,
+    SwarBlock, 8, u64, ,
     |p| u64::from_le(core::ptr::read_unaligned(p.cast())), |b| b as u64,
     |v, t| pack_swar_bits(word_has_mask(v, t as u8)), |v, f, t| pack_swar_bits(word_has_mask(v | (f * 0x0101_0101_0101_0101), t as u8))
 );
 cfg_tier!(sse42 impl_simd_block!(
-    s, Sse2Block, 16, __m128i, #[target_feature(enable = "sse2")],
+    Sse2Block, 16, __m128i, #[target_feature(enable = "sse2")],
     |p| _mm_loadu_si128(p.cast()), |b| _mm_set1_epi8(b as i8),
     |v, t| (_mm_movemask_epi8(_mm_cmpeq_epi8(v, t)) as u32 & 0xFFFF) as u64,
     |v, f, t| (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(v, f), t)) as u32 & 0xFFFF) as u64
 ););
 cfg_tier!(avx2 impl_simd_block!(
-    s, Avx2Block, 32, __m256i, #[target_feature(enable = "avx2")],
+    Avx2Block, 32, __m256i, #[target_feature(enable = "avx2")],
     |p| _mm256_loadu_si256(p.cast()), |b| _mm256_set1_epi8(b as i8),
     |v, t| (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, t)) as u32) as u64,
     |v, f, t| (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(v, f), t)) as u32) as u64
 ););
 cfg_tier!(avx512 impl_simd_block!(
-    s, Avx512Block, 64, __m512i, #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")],
+    Avx512Block, 64, __m512i, #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")],
     |p| _mm512_loadu_si512(p.cast()), |b| _mm512_set1_epi8(b as i8),
     |v, t| _mm512_cmpeq_epu8_mask(v, t), |v, f, t| _mm512_cmpeq_epu8_mask(_mm512_or_si512(v, f), t)
 ););
 cfg_tier!(neon impl_simd_block!(
-    s, NeonBlock, 16, uint8x16_t, #[target_feature(enable = "neon")],
+    NeonBlock, 16, uint8x16_t, #[target_feature(enable = "neon")],
     |p| vld1q_u8(p), |b| vdupq_n_u8(b),
     |v, t| { /* SAFETY: NEON enabled. */ unsafe { neon_mask_nonzero(vceqq_u8(v, t)) } },
     |v, f, t| { /* SAFETY: NEON enabled. */ unsafe { neon_mask_nonzero(vceqq_u8(vorrq_u8(v, f), t)) } }
@@ -237,17 +235,12 @@ macro_rules! def_tier_wrappers {
         def_tier_wrappers!(@fn $t, $(#[$a])* #[inline], $feol(buf: &[u8], p: usize, he: usize) -> usize => find_eol_tier::<$b>);
         def_tier_wrappers!(@fn $t, $(#[$a])* #[inline(never)], $nhmb(buf: &[u8], hs: usize, he: usize, name: &[u8], pre: (u8, u8, u8, u8), out: &mut [Span]) -> (usize, usize) => next_header_matches_batch_tier::<$b>);
     };
-    (@head $t:ident, $(#[$a:meta])* $b:ty, $bs:ident, $gh:ident) => {
+    (@rest $t:ident, $(#[$a:meta])* $b:ty, $bhi:ident, $hf:ident) => { def_tier_wrappers!(@mid $t, $(#[$a])* $b, $bhi, $hf); };
+    (@rest $t:ident, $(#[$a:meta])* $b:ty, $bhi:ident, $hf:ident, $feol:ident, $nhmb:ident) => { def_tier_wrappers!(@tail $t, $(#[$a])* $b, $bhi, $hf, $feol, $nhmb); };
+    ($t:ident, $(#[$a:meta])* $b:ty, $bs:ident, $gh:ident, $($rest:ident),+) => {
         def_tier_wrappers!(@fn $t, $(#[$a])* #[inline], $bs(buf: &[u8], hs: usize, tot: usize) -> Option<usize> => blank_search_tier::<$b>);
         def_tier_wrappers!(@fn $t, $(#[$a])* #[inline], $gh(buf: &[u8], hs: usize, he: usize, name: &[u8], pre: (u8, u8, u8, u8)) -> Option<(Span, usize)> => get_header_tier::<$b>);
-    };
-    ($t:ident, $(#[$a:meta])* $b:ty, $bs:ident, $gh:ident, $bhi:ident, $hf:ident, $feol:ident, $nhmb:ident) => {
-        def_tier_wrappers!(@head $t, $(#[$a])* $b, $bs, $gh);
-        def_tier_wrappers!(@tail $t, $(#[$a])* $b, $bhi, $hf, $feol, $nhmb);
-    };
-    ($t:ident, $(#[$a:meta])* $b:ty, $bs:ident, $gh:ident, $bhi:ident, $hf:ident) => {
-        def_tier_wrappers!(@head $t, $(#[$a])* $b, $bs, $gh);
-        def_tier_wrappers!(@mid $t, $(#[$a])* $b, $bhi, $hf);
+        def_tier_wrappers!(@rest $t, $(#[$a])* $b, $($rest),+);
     };
 }
 #[cfg(target_arch = "x86_64")]
@@ -330,18 +323,20 @@ cfg_tier!(avx2 macro_rules! blank_search_avx2_body {
             }
             if bp < $tot {
                 if $tot >= 33 {
+                    macro_rules! scan32 {
+                        ($at:expr, $keep:expr) => {{
+                            let h = avx2_blank_hit32!(ptr, lf, v14, $at);
+                            if _mm256_testz_si256(h, h) == 0 {
+                                scan_m!($at, ((_mm256_movemask_epi8(h) as u32) & $keep) as u64);
+                            }
+                        }};
+                    }
                     if bp + 32 < $tot {
-                        let h0 = avx2_blank_hit32!(ptr, lf, v14, bp);
-                        if _mm256_testz_si256(h0, h0) == 0 {
-                            scan_m!(bp, _mm256_movemask_epi8(h0) as u32 as u64);
-                        }
+                        scan32!(bp, u32::MAX);
                         bp += 32;
                     }
                     let (at0, skip) = ($tot - 32, bp.saturating_sub($tot - 32));
-                    let h = avx2_blank_hit32!(ptr, lf, v14, at0);
-                    if _mm256_testz_si256(h, h) == 0 {
-                        scan_m!(at0, ((_mm256_movemask_epi8(h) as u32) & !((1u32 << (skip & 31)) - 1)) as u64);
-                    }
+                    scan32!(at0, !((1u32 << (skip & 31)) - 1));
                 } else {
                     while bp < $tot {
                         if *ptr.add(bp - 1) == b'\n' {
@@ -383,23 +378,13 @@ pub(crate) fn find_blank_line(head: &[u8], hs: usize) -> Option<usize> {
     );
     blank_search_swar(head, hs)
 }
-/// # Safety
-/// CPU must support AVX2+BMI1+BMI2.
 #[cfg(target_arch = "x86_64")]
-#[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
-#[cold]
-#[inline(never)]
-pub(crate) unsafe fn parse_lazy_req_line_slow(head: &[u8]) -> Result<(Span, Span, u8, usize), Error> {
+def_avx2_fn!(@emit_item #[cold] #[inline(never)] ; pub(crate) unsafe fn parse_lazy_req_line_slow(head: &[u8]) -> Result<(Span, Span, u8, usize), Error> {
     // SAFETY: Caller verified AVX2+BMI1+BMI2 and `head.len() >= 36`.
     unsafe { parse_request_line_avx2_body!('rline, false, head) }.map(|(m, p, v, h, _, _)| (m, p, v, h))
-}
+});
 cfg_not_static_avx512! {
-    /// # Safety
-    /// CPU must support AVX2+BMI1+BMI2 and `head.len() >= 36`.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
-    #[inline]
-    pub(crate) unsafe fn parse_lazy_head_avx2_core(head: &[u8]) -> Result<(crate::lazy::LazyHead, usize), Error> {
+    def_avx2_fn!(inline fn parse_lazy_head_avx2_core(head: &[u8]) -> Result<(crate::lazy::LazyHead, usize), Error> {
     let (tot, ptr) = (head.len(), head.as_ptr());
     // SAFETY: Caller verified AVX2+BMI1+BMI2 and `head.len() >= 36`.
     unsafe {
@@ -444,7 +429,7 @@ cfg_not_static_avx512! {
         };
         Ok((crate::lazy::LazyHead { method: ms, path: ps, version: ver, headers_start: hs as u32, headers_end: e as u32 }, c))
         }
-    }
+    });
 }
 #[inline(always)]
 pub(crate) fn parse_lazy_head(head: &[u8]) -> Result<(crate::lazy::LazyHead, usize), Error> {
@@ -503,49 +488,40 @@ pub(crate) unsafe fn build_header_index_tier<B: SimdBlock>(buf: &[u8], hs: usize
         let (mut bs, mut cm, mut em) = refill!(pos);
         while pos < he {
             let mut sp = pos;
-            let (nlen, eol_start) = loop {
+            let le = loop {
                 if sp >= bs + B::LANES {
                     if sp >= he {
                         return;
                     }
                     (bs, cm, em) = refill!(sp);
                 }
-                let off = sp - bs;
-                let (cm_s, em_s) = (cm >> off, em >> off);
+                let (cm_s, em_s) = (cm >> (sp - bs), em >> (sp - bs));
                 if (cm_s | em_s) != 0 {
                     let (ctz, etz) = (cm_s.trailing_zeros() as usize, em_s.trailing_zeros() as usize);
                     if cm_s != 0 && (em_s == 0 || ctz < etz) {
+                        record_known_header_slot(idx, &buf[pos..sp + ctz], slot);
+                        slot += 1;
                         if em_s != 0 {
-                            record_known_header_slot(idx, core::slice::from_raw_parts(ptr.add(pos), sp - pos + ctz), slot);
-                            slot += 1;
-                            pos = advance_eol_idx(buf, sp + etz, he);
-                            break (usize::MAX, 0);
+                            break sp + etz;
                         }
-                        break (sp - pos + ctz, bs + B::LANES);
+                        let mut ep = bs + B::LANES;
+                        break loop {
+                            if ep >= he {
+                                break he;
+                            }
+                            if ep >= bs + B::LANES {
+                                (bs, cm, em) = refill!(ep);
+                            }
+                            let m = em >> (ep - bs);
+                            if m != 0 {
+                                break ep + m.trailing_zeros() as usize;
+                            }
+                            ep = bs + B::LANES;
+                        };
                     }
-                    pos = advance_eol_idx(buf, sp + etz, he);
-                    break (usize::MAX, 0);
+                    break sp + etz;
                 }
                 sp = bs + B::LANES;
-            };
-            if nlen == usize::MAX {
-                continue;
-            }
-            record_known_header_slot(idx, core::slice::from_raw_parts(ptr.add(pos), nlen), slot);
-            slot += 1;
-            let mut ep = eol_start;
-            let le = loop {
-                if ep >= he {
-                    break he;
-                }
-                if ep >= bs + B::LANES {
-                    (bs, cm, em) = refill!(ep);
-                }
-                let m = em >> (ep - bs);
-                if m != 0 {
-                    break ep + m.trailing_zeros() as usize;
-                }
-                ep = bs + B::LANES;
             };
             pos = advance_eol_idx(buf, le, he);
         }
@@ -623,7 +599,7 @@ pub(crate) unsafe fn has_folded_line_tier<B: SimdBlock>(buf: &[u8], hs: usize, h
         }
     }
 }
-pub(crate) fn has_folded_line_simd(buf: &[u8], mut pos: usize, he: usize) -> bool {
+pub(crate) fn has_folded_line_simd(buf: &[u8], pos: usize, he: usize) -> bool {
     if pos > he || he > buf.len() {
         return true;
     }
@@ -638,16 +614,9 @@ pub(crate) fn has_folded_line_simd(buf: &[u8], mut pos: usize, he: usize) -> boo
         neon: if he >= 17 { return has_folded_line_neon(buf, pos, he); },
         sse2: if he >= 17 { return has_folded_line_sse2(buf, pos, he); }
     );
-    while pos + 8 <= he {
-        let mut h = word_has_mask(read_le_u64(buf, pos), b'\n');
-        while h != 0 {
-            let nl = pos + ((h.trailing_zeros() as usize) >> 3);
-            if nl + 1 < he && matches!(buf[nl + 1], b' ' | b'\t') {
-                return true;
-            }
-            h &= h - 1;
-        }
-        pos += 8;
+    if he >= 9 {
+        // SAFETY: `SwarBlock` requires no SIMD features and `pos < he <= buf.len()` with `he >= 9`.
+        return unsafe { has_folded_line_tier::<SwarBlock>(buf, pos, he) };
     }
     (pos..he).any(|p| buf[p] == b'\n' && p + 1 < he && matches!(buf[p + 1], b' ' | b'\t'))
 }
@@ -688,19 +657,14 @@ pub(crate) fn extract_value_span_slow(buf: &[u8], v0: usize, he: usize) -> (Span
     };
     (finish_value_span(buf, vs, le), le)
 }
-/// # Safety
-/// all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
 #[inline(always)]
-pub(crate) unsafe fn finish_extract_value_mask(ptr: *const u8, v0: usize, he: usize, mask: u64) -> Option<(Span, usize)> {
-    // SAFETY: Caller guarantees `v0 < he <= buf.len()` and `mask` marks CR/LF bytes starting at `v0`.
-    unsafe {
-        if mask == 0 {
-            return None;
-        }
-        let (vs_off, rel_le) = (usize::from(*ptr.add(v0) == b' '), mask.trailing_zeros() as usize);
-        let (vs, le) = (v0 + vs_off, v0 + rel_le);
-        (rel_le > vs_off && le <= he && *ptr.add(vs) > b' ' && *ptr.add(le - 1) > b' ').then_some((Span { off: vs as u32, len: (rel_le - vs_off) as u32 }, le))
+pub(crate) fn finish_extract_value_mask(buf: &[u8], v0: usize, he: usize, mask: u64) -> Option<(Span, usize)> {
+    if mask == 0 || v0 >= he || he > buf.len() {
+        return None;
     }
+    let (vs_off, rel_le) = (usize::from(buf[v0] == b' '), mask.trailing_zeros() as usize);
+    let (vs, le) = (v0 + vs_off, v0 + rel_le);
+    (rel_le > vs_off && le <= he && buf[vs] > b' ' && buf[le - 1] > b' ').then_some((Span { off: vs as u32, len: (rel_le - vs_off) as u32 }, le))
 }
 /// # Safety
 /// Caller must verify CPU features required by `B` and `he <= buf.len()`.
@@ -715,12 +679,12 @@ unsafe fn extract_value_span_tier<B: SimdBlock>(buf: &[u8], v0: usize, he: usize
             let (at, sh) = if v0 + B::LANES <= tot { (v0, 0) } else { (tot - B::LANES, v0 - (tot - B::LANES)) };
             let d = B::load(ptr.add(at));
             let m0 = (B::eq_mask(d, cr) | B::eq_mask(d, lf)) >> sh;
-            if let Some(found) = finish_extract_value_mask(ptr, v0, he, m0) {
+            if let Some(found) = finish_extract_value_mask(buf, v0, he, m0) {
                 return found;
             }
             if B::LANES == 16 && m0 == 0 && v0 + 32 <= tot {
                 let d1 = B::load(ptr.add(v0 + 16));
-                if let Some(found) = finish_extract_value_mask(ptr, v0, he, (B::eq_mask(d1, cr) | B::eq_mask(d1, lf)) << 16) {
+                if let Some(found) = finish_extract_value_mask(buf, v0, he, (B::eq_mask(d1, cr) | B::eq_mask(d1, lf)) << 16) {
                     return found;
                 }
             }
@@ -742,79 +706,69 @@ pub(crate) fn extract_value_span(buf: &[u8], v0: usize, he: usize) -> (Span, usi
     }
     extract_value_span_slow(buf, v0, he)
 }
-cfg_tier!(avx2 macro_rules! avx2_header_cand_loop {
-        ($buf:expr, $hs:expr, $he:expr, $nlen:expr, $fm0:expr, $t0:expr, $lf0:expr, $lt0:expr, |$base:ident, $m:ident, $bp_id:ident| $on:expr) => {{
-            let (ptr, scan_end) = ($buf.as_ptr(), $he.saturating_sub($nlen));
-            let (lf, fv, tv, lfv, ltv, mut $bp_id) = (_mm256_set1_epi8(10), _mm256_set1_epi8($fm0 as i8), _mm256_set1_epi8($t0 as i8), _mm256_set1_epi8($lf0 as i8), _mm256_set1_epi8($lt0 as i8), $hs + 1);
+def_avx2_fn!(
+    fn get_header_avx2_pre(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8)) -> Option<(Span, usize)> {
+        let (buf, nlen) = (buf.get(..he)?, name.len());
+        // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf` is bounded to `..he`.
+        let v0 = unsafe {
+            let (ptr, scan_end) = (buf.as_ptr(), he.saturating_sub(nlen));
+            let (lf, fv, tv, lfv, ltv, mut bp) = (_mm256_set1_epi8(10), _mm256_set1_epi8(fm0 as i8), _mm256_set1_epi8(t0 as i8), _mm256_set1_epi8(lf0 as i8), _mm256_set1_epi8(lt0 as i8), hs + 1);
             macro_rules! load_hit32 {
                 ($o:expr) => {{
-                    let (d, dl) = (_mm256_loadu_si256(ptr.add($o).cast()), _mm256_loadu_si256(ptr.add($o + $nlen - 1).cast()));
+                    let (d, dl) = (_mm256_loadu_si256(ptr.add($o).cast()), _mm256_loadu_si256(ptr.add($o + nlen - 1).cast()));
                     (d, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_or_si256(d, fv), tv), _mm256_cmpeq_epi8(_mm256_or_si256(dl, lfv), ltv)))
                 }};
             }
-            macro_rules! run_on {
-                ($bval:expr, $mval:expr) => {{
-                    let ($base, mut $m) = ($bval, $mval);
-                    if $m != 0 { let _ = &mut $m; $on }
-                }};
-            }
-            while $bp_id + 64 <= scan_end {
-                let ((d0, h0), (d1, h1), base_at) = (load_hit32!($bp_id), load_hit32!($bp_id + 32), $bp_id);
-                $bp_id += 64;
-                let any = _mm256_or_si256(h0, h1);
-                if _mm256_testz_si256(any, any) != 0 { continue; }
-                let lf64 = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(d0, lf)) as u32 as u64) | ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(d1, lf)) as u32 as u64) << 32);
-                let hm = (_mm256_movemask_epi8(h0) as u32 as u64) | ((_mm256_movemask_epi8(h1) as u32 as u64) << 32);
-                run_on!(base_at, ((lf64 << 1) | u64::from(*ptr.add(base_at - 1) == b'\n')) & hm);
-            }
-            macro_rules! emit_cand32 {
-                ($at:expr, $keep:expr) => {{
-                    let (base_at, (d, h)) = ($at, load_hit32!($at));
-                    if _mm256_testz_si256(h, h) == 0 {
-                        let lfm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(d, lf)) as u32;
-                        let plf = u32::from(base_at > 0 && *ptr.add(base_at - 1) == b'\n');
-                        run_on!(base_at, ((((lfm << 1) | plf) & (_mm256_movemask_epi8(h) as u32)) & $keep) as u64);
+            let check = |base, m| (m != 0).then(|| check_candidates(buf, base, m, he, name, lf0, lt0)).flatten();
+            'find: {
+                while bp + 64 <= scan_end {
+                    let ((d0, h0), (d1, h1), base_at) = (load_hit32!(bp), load_hit32!(bp + 32), bp);
+                    bp += 64;
+                    let any = _mm256_or_si256(h0, h1);
+                    if _mm256_testz_si256(any, any) != 0 {
+                        continue;
                     }
-                }};
-            }
-            if $bp_id + 32 <= scan_end {
-                let at = $bp_id;
-                $bp_id += 32;
-                emit_cand32!(at, u32::MAX);
-            }
-            if $bp_id < scan_end {
-                if scan_end >= 32 {
-                    let (at, skip) = (scan_end - 32, $bp_id - (scan_end - 32));
-                    $bp_id = scan_end;
-                    emit_cand32!(at, !((1u32 << skip) - 1));
-                } else {
-                    let (mut m_tail, base_at) = (0u64, $bp_id);
-                    while $bp_id < scan_end {
-                        if *ptr.add($bp_id - 1) == b'\n' && (*ptr.add($bp_id) | $fm0) == $t0 && (*ptr.add($bp_id + $nlen - 1) | $lf0) == $lt0 {
-                            m_tail |= 1u64 << ($bp_id - base_at);
-                        }
-                        $bp_id += 1;
+                    let lf64 = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(d0, lf)) as u32 as u64) | ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(d1, lf)) as u32 as u64) << 32);
+                    let hm = (_mm256_movemask_epi8(h0) as u32 as u64) | ((_mm256_movemask_epi8(h1) as u32 as u64) << 32);
+                    if let Some(v) = check(base_at, ((lf64 << 1) | u64::from(*ptr.add(base_at - 1) == b'\n')) & hm) {
+                        break 'find Some(v);
                     }
-                    run_on!(base_at, m_tail);
                 }
+                macro_rules! emit_cand32 {
+                    ($at:expr, $keep:expr) => {{
+                        let (base_at, (d, h)) = ($at, load_hit32!($at));
+                        if _mm256_testz_si256(h, h) == 0 {
+                            let lfm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(d, lf)) as u32;
+                            let plf = u32::from(base_at > 0 && *ptr.add(base_at - 1) == b'\n');
+                            if let Some(v) = check(base_at, ((((lfm << 1) | plf) & (_mm256_movemask_epi8(h) as u32)) & $keep) as u64) {
+                                break 'find Some(v);
+                            }
+                        }
+                    }};
+                }
+                if bp + 32 <= scan_end {
+                    let at = bp;
+                    bp += 32;
+                    emit_cand32!(at, u32::MAX);
+                }
+                if bp < scan_end {
+                    if scan_end >= 32 {
+                        let (at, skip) = (scan_end - 32, bp - (scan_end - 32));
+                        emit_cand32!(at, !((1u32 << skip) - 1));
+                    } else {
+                        let (mut m_tail, base_at) = (0u64, bp);
+                        while bp < scan_end {
+                            if *ptr.add(bp - 1) == b'\n' && (*ptr.add(bp) | fm0) == t0 && (*ptr.add(bp + nlen - 1) | lf0) == lt0 {
+                                m_tail |= 1u64 << (bp - base_at);
+                            }
+                            bp += 1;
+                        }
+                        break 'find check(base_at, m_tail);
+                    }
+                }
+                None
             }
-            let _ = $bp_id;
-        }}; });
-def_avx2_fn!(inline fn find_header_v0_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8)) -> Option<usize> {
-    let nlen = name.len();
-    // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf` is bounded to `..he`.
-    unsafe {
-        avx2_header_cand_loop!(buf, hs, he, nlen, fm0, t0, lf0, lt0, |base, m, _bp| if let Some(v) = check_candidates(buf, base, m, he, name, lf0, lt0) {
-            return Some(v);
-        });
-    }
-    None
-});
-def_avx2_fn!(
-    fn get_header_avx2_pre(buf: &[u8], hs: usize, he: usize, name: &[u8], pre: (u8, u8, u8, u8)) -> Option<(Span, usize)> {
-        let buf = buf.get(..he)?;
-        // SAFETY: caller verified AVX2+BMI1+BMI2 and `buf` is bounded to `..he`.
-        let v0 = unsafe { find_header_v0_avx2(buf, hs, he, name, pre) }?;
+        }?;
         // SAFETY: AVX2+BMI1+BMI2 enabled on this function and `he <= buf.len()`.
         Some(unsafe { extract_value_span_tier::<Avx2Block>(buf, v0, he) })
     }
@@ -856,10 +810,8 @@ pub(crate) fn dispatch_get_header_tier(buf: &[u8], pos: usize, end: usize, name:
 }
 #[inline(never)]
 pub(crate) fn get_header_fast(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<Span> {
-    if name.is_empty() {
-        return get_header_swar(buf, hs, he, name).map(|(sp, _)| sp);
-    }
-    dispatch_get_header_tier(buf, hs, he, name, name_pre(name)).map(|(sp, _)| sp).filter(|_| !has_header_name_delim(name))
+    let pre = if name.is_empty() { (0, 0, 0, 0) } else { name_pre(name) };
+    dispatch_get_header_tier(buf, hs, he, name, pre).map(|(sp, _)| sp).filter(|_| !has_header_name_delim(name))
 }
 #[inline]
 pub(crate) fn next_header_match(buf: &[u8], pos: usize, end: usize, name: &[u8], pre: (u8, u8, u8, u8)) -> Option<(Span, usize)> {

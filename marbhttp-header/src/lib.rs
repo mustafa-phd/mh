@@ -639,7 +639,7 @@ macro_rules! def_strict_msg {
                 $(self.$f = None;)*
                 dst.clear();
                 let ($s, mut sink) = (self, CompatSliceSink(dst));
-                DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None)))
+                DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, pos, &mut sink, $c, $is_resp)))
             }
             #[inline]
             fn parse_core<const RESTORE_ON_ERR: bool>(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
@@ -764,7 +764,7 @@ pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
 fn parse_headers_slow<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
     let mut u = simd::InitBuf::from_slice(dst);
     let mut sink = CompatSliceSink(&mut u);
-    match DiagOutcome::into_compat(scalar_headers(src, (0, 0), &mut sink, &span::SpanConfig::new(), false, None))? {
+    match DiagOutcome::into_compat(scalar_headers(src, 0, &mut sink, &span::SpanConfig::new(), false))? {
         Status::Complete((pos, _count)) => Ok(Status::Complete((pos, u.into_init()))),
         Status::Partial => Ok(Status::Partial),
     }

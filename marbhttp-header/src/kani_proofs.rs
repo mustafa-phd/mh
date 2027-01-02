@@ -729,8 +729,7 @@ fn kani_direct_check_pct_mask_ptr_bounds() {
     let rem = len - base;
     let mask = if rem >= 8 { u64::from(raw_mask) } else { u64::from(raw_mask) & ((1u64 << rem) - 1) };
 
-    // SAFETY: `buf` is valid for `len` bytes and every set bit `k` in `mask` satisfies `base + k < len`.
-    let ok = unsafe { check_pct_mask_ptr(buf.as_ptr(), len, base, mask) };
+    let ok = check_pct_mask_ptr(&buf[..len], base, mask);
     if ok && mask != 0 {
         let first = base + mask.trailing_zeros() as usize;
         assert!(first + 2 < len);
@@ -749,8 +748,7 @@ fn kani_direct_finish_extract_value_mask_bounds() {
     kani::assume(he <= buf.len());
     kani::assume(v0 < he);
 
-    // SAFETY: `v0 < he <= buf.len()` and `finish_extract_value_mask` checks `le <= he` and `rel_le > vs_off`.
-    let res = unsafe { finish_extract_value_mask(buf.as_ptr(), v0, he, u32::from(mask)) };
+    let res = finish_extract_value_mask(&buf[..he], v0, he, u64::from(mask));
     if let Some((sp, le)) = res {
         let vs = sp.off as usize;
         let ve = (sp.off + sp.len) as usize;
@@ -775,13 +773,7 @@ fn kani_direct_classify_abs_short_host_bounds() {
     let nh32 = u32::from(nh) & valid_bits;
     let dm32 = u32::from(dm) & valid_bits;
 
-    let res = if allow_ipv4 {
-        // SAFETY: `auth_start + avail <= buf.len()` and all set bits in `nh32`/`dm32` are `< avail`.
-        unsafe { classify_abs_short_host::<true>(buf.as_ptr(), auth_start, nh32, dm32, avail) }
-    } else {
-        // SAFETY: `auth_start + avail <= buf.len()` and all set bits in `nh32`/`dm32` are `< avail`.
-        unsafe { classify_abs_short_host::<false>(buf.as_ptr(), auth_start, nh32, dm32, avail) }
-    };
+    let res = if allow_ipv4 { classify_abs_short_host::<true>(&buf, auth_start, nh32, dm32, avail) } else { classify_abs_short_host::<false>(&buf, auth_start, nh32, dm32, avail) };
     if let Some((host_len, _kind)) = res {
         assert!((1..=avail).contains(&host_len));
         assert!(auth_start + host_len <= buf.len());
@@ -868,10 +860,8 @@ fn kani_direct_parse_get_root_line_bounds() {
 #[kani::proof]
 fn kani_direct_parse_req_method_slow_bounds() {
     let buf: [u8; 16] = kani::any();
-    // SAFETY: `buf` has 16 bytes, keeping all 4B/8B unaligned reads in bounds.
-    let w0 = unsafe { read_unaligned_ptr::<u32>(buf.as_ptr(), 0).to_le() };
-    // SAFETY: `buf` has >= 16 readable bytes.
-    if let Some(mlen) = unsafe { parse_req_method_slow(buf.as_ptr(), w0) } {
+    let w8 = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+    if let Some(mlen) = parse_req_method_slow(w8) {
         assert!((3..=7).contains(&mlen));
         assert_eq!(buf[mlen], b' ');
     }
@@ -888,8 +878,7 @@ fn kani_direct_host_valid_simple_masks_bounds() {
     let dot_mask: u32 = kani::any();
     kani::assume(off <= buf.len());
     kani::assume(host_len <= buf.len() - off);
-    // SAFETY: `off + host_len <= buf.len()`.
-    if unsafe { host_valid_simple_masks(buf.as_ptr(), off, host_len, bad_mask, dot_mask) } {
+    if host_valid_simple_masks(&buf, off, host_len, bad_mask, dot_mask) {
         assert!((1..=32).contains(&host_len));
         assert_eq!(bad_mask, 0);
         assert_eq!(dot_mask & 1, 0);

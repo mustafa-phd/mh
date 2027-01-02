@@ -1639,24 +1639,9 @@ fn chunked_split_read_promotion_across_varied_split_sizes() {
 #[cfg(feature = "std")]
 #[test]
 fn codec_writer_write_vectored_coalesces_slices_and_reuses_staging_buf() {
+    use crate::common::io::CountingWriter;
     use marbhttp_body::codec::{CodecWriter, IdentityCodec};
     use std::io::{IoSlice, Write};
-
-    #[derive(Default)]
-    struct CountingWriter {
-        buf: Vec<u8>,
-        writes: usize,
-    }
-    impl Write for CountingWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.writes += 1;
-            self.buf.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
     // 16 small slices coalesce into a single inner write instead of 16 separate inner writes.
     let parts: Vec<[u8; 64]> = (0..16u8).map(|i| [b'a' + i; 64]).collect();

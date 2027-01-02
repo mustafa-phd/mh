@@ -74,6 +74,52 @@ pub(crate) fn write_all_io_slices<W: Write>(writer: &mut W, iov: &[IoSlice<'_>])
     }
     Ok(())
 }
+pub(crate) struct IoSliceBatch<'a, const N: usize> {
+    iov: [IoSlice<'a>; N],
+    pub(crate) cnt: usize,
+}
+impl<'a, const N: usize> IoSliceBatch<'a, N> {
+    pub(crate) fn new() -> Self {
+        Self { iov: [IoSlice::new(&[]); N], cnt: 0 }
+    }
+    pub(crate) fn flush<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        if self.cnt > 0 {
+            write_all_io_slices(writer, &self.iov[..self.cnt])?;
+            self.cnt = 0;
+        }
+        Ok(())
+    }
+    pub(crate) fn push_one<W: Write>(&mut self, s: &'a [u8], writer: &mut W) -> io::Result<()> {
+        if self.cnt == N {
+            self.flush(writer)?;
+        }
+        self.iov[self.cnt] = IoSlice::new(s);
+        self.cnt += 1;
+        Ok(())
+    }
+    pub(crate) fn push_pair<W: Write>(&mut self, a: &'a [u8], b: &'a [u8], writer: &mut W) -> io::Result<()> {
+        if self.cnt + 2 > N {
+            self.flush(writer)?;
+        }
+        self.push_unchecked_pair(a, b);
+        Ok(())
+    }
+    pub(crate) fn push_triple<W: Write>(&mut self, a: &'a [u8], b: &'a [u8], c: &'a [u8], writer: &mut W) -> io::Result<()> {
+        if self.cnt + 3 > N {
+            self.flush(writer)?;
+        }
+        self.push_unchecked_triple(a, b, c);
+        Ok(())
+    }
+    pub(crate) fn push_unchecked_pair(&mut self, a: &'a [u8], b: &'a [u8]) {
+        (self.iov[self.cnt], self.iov[self.cnt + 1]) = (IoSlice::new(a), IoSlice::new(b));
+        self.cnt += 2;
+    }
+    pub(crate) fn push_unchecked_triple(&mut self, a: &'a [u8], b: &'a [u8], c: &'a [u8]) {
+        (self.iov[self.cnt], self.iov[self.cnt + 1], self.iov[self.cnt + 2]) = (IoSlice::new(a), IoSlice::new(b), IoSlice::new(c));
+        self.cnt += 3;
+    }
+}
 pub(crate) fn write_staged<W: Write, E, WE: From<io::Error> + From<E>>(writer: &mut W, is_overflow: impl Fn(&E) -> bool, mut emit: impl FnMut(&mut dyn ByteSink) -> Result<usize, E>) -> Result<usize, WE> {
     let mut stack = [0u8; 512];
     let mut sink = SliceSink::new(&mut stack);
@@ -959,18 +1005,12 @@ impl<W: Write, P: EncodePolicy> Write for BodyWriter<W, P> {
             return Ok(total_len);
         }
         let (hdr, hdr_start, _wire_len) = self.encoder.begin_vectored_chunk(total_len).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-        let mut iov = [IoSlice::new(b""); 32];
-        iov[0] = IoSlice::new(&hdr[usize::from(hdr_start)..]);
-        let mut cnt = 1usize;
+        let mut batch = IoSliceBatch::<32>::new();
+        batch.push_one(&hdr[usize::from(hdr_start)..], &mut self.inner)?;
         for s in bufs.iter().map(|b| &**b).filter(|s| !s.is_empty()).chain(core::iter::once(b"\r\n".as_slice())) {
-            if cnt == iov.len() {
-                write_all_io_slices(&mut self.inner, &iov)?;
-                cnt = 0;
-            }
-            iov[cnt] = IoSlice::new(s);
-            cnt += 1;
+            batch.push_one(s, &mut self.inner)?;
         }
-        write_all_io_slices(&mut self.inner, &iov[..cnt])?;
+        batch.flush(&mut self.inner)?;
         Ok(total_len)
     }
     fn flush(&mut self) -> io::Result<()> {

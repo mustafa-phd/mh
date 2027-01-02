@@ -50,22 +50,17 @@ pub(crate) unsafe fn check_val_eol(ptr: *const u8, total: usize, at: usize) -> V
         }
     }
 }
-/// # Safety
-/// all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[cold]
 #[inline(never)]
-pub(crate) unsafe fn trim_ows_ptr_slow<const RELAXED: bool>(ptr: *const u8, mut vs: usize, mut ve: usize) -> (usize, usize) {
-    // SAFETY: caller guarantees `vs <= ve <= buf.len()`.
-    unsafe {
-        while vs < ve && is_ows_trim::<RELAXED>(*ptr.add(vs)) {
-            vs += 1;
-        }
-        while ve > vs && is_ows_trim::<RELAXED>(*ptr.add(ve - 1)) {
-            ve -= 1;
-        }
-        (vs, ve)
+pub(crate) fn trim_ows_ptr_slow<const RELAXED: bool>(buf: &[u8], mut vs: usize, mut ve: usize) -> (usize, usize) {
+    while vs < ve && is_ows_trim::<RELAXED>(buf[vs]) {
+        vs += 1;
     }
+    while ve > vs && is_ows_trim::<RELAXED>(buf[ve - 1]) {
+        ve -= 1;
+    }
+    (vs, ve)
 }
 /// Trims leading and trailing OWS from a header value slice `[colon_pos + 1..eol_pos)`.
 ///
@@ -86,7 +81,7 @@ pub(crate) unsafe fn trim_ows_fast<const RELAXED: bool>(ptr: *const u8, colon_po
         }
         let needs_slow = if RELAXED { is_ows_trim::<true>(*ptr.add(vs)) || is_ows_trim::<true>(*ptr.add(ve - 1)) } else { (*ptr.add(vs) <= b' ') | (*ptr.add(ve - 1) <= b' ') };
         if needs_slow {
-            (vs, ve) = trim_ows_ptr_slow::<RELAXED>(ptr, vs, ve);
+            (vs, ve) = trim_ows_ptr_slow::<RELAXED>(core::slice::from_raw_parts(ptr, eol_pos), vs, ve);
         }
         (vs, ve)
     }

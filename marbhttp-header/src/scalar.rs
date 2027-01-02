@@ -41,10 +41,12 @@ pub(crate) const fn pack_fused_err(e: Error) -> u64 {
 }
 #[inline(always)]
 pub(crate) const fn unpack_fused_err(v: u64) -> Error {
-    match v & 3 {
-        0 => Error::Incomplete,
-        1 => Error::Invalid,
-        _ => Error::TooManyHeaders,
+    if (v & 3) == 0 {
+        Error::Incomplete
+    } else if (v & 3) == 1 {
+        Error::Invalid
+    } else {
+        Error::TooManyHeaders
     }
 }
 #[inline(always)]
@@ -131,12 +133,13 @@ pub(crate) fn trim_ows(b: &[u8], s: usize, e: usize) -> (usize, usize) {
 #[inline(always)]
 pub(crate) fn consume_eol(b: &[u8], eol: usize, cr: bool) -> Result<usize, Error> {
     if !cr {
-        return Ok(eol + 1);
-    }
-    match b.get(eol + 1) {
-        Some(b'\n') => Ok(eol + 2),
-        None => Err(Error::Incomplete),
-        Some(_) => Err(Error::Invalid),
+        Ok(eol + 1)
+    } else if b.get(eol + 1) == Some(&b'\n') {
+        Ok(eol + 2)
+    } else if eol + 1 >= b.len() {
+        Err(Error::Incomplete)
+    } else {
+        Err(Error::Invalid)
     }
 }
 
@@ -157,17 +160,16 @@ pub(crate) fn swar_name_scan(buf: &[u8], pos: usize) -> SwarNameScan {
     }
 }
 #[inline(always)]
-pub(crate) fn swar_name_scan_track_us(buf: &[u8], mut pos: usize) -> (SwarNameScan, bool) {
-    let mut saw_us = false;
-    while let Some(&b) = buf.get(pos) {
-        if crate::is_tchar_byte(b) {
-            saw_us |= b == b'_';
-            pos += 1;
-        } else {
-            return (if b == b':' { SwarNameScan::Colon(pos) } else { SwarNameScan::Invalid }, saw_us);
-        }
-    }
-    (SwarNameScan::Eof, saw_us)
+pub(crate) fn swar_name_scan_track_us(buf: &[u8], pos: usize) -> (SwarNameScan, bool) {
+    let scan = swar_name_scan(buf, pos);
+    let end = if let SwarNameScan::Colon(c) = scan {
+        c
+    } else if matches!(scan, SwarNameScan::Eof) {
+        buf.len()
+    } else {
+        return (scan, false);
+    };
+    (scan, buf[pos..end].contains(&b'_'))
 }
 #[inline]
 pub(crate) fn parse_headers_with<const RESUME: bool, const TRACK_US: bool>(
@@ -339,14 +341,30 @@ pub(crate) enum PartialHeaders {
     Incomplete(usize, usize),
     TooManyHeaders(usize, usize),
 }
+#[inline(always)]
+fn swar_scan_header_line<const RELAXED: bool>(buf: &[u8], pos: usize) -> Result<(Span, Span, usize), Error> {
+    let cp = match swar_name_scan(buf, pos) {
+        SwarNameScan::Colon(c) if c > pos => c,
+        SwarNameScan::Eof => return Err(Error::Incomplete),
+        _ => return Err(Error::Invalid),
+    };
+    let (eol, cr) = match swar_value_scan_inner::<RELAXED>(buf, cp + 1) {
+        SwarValueScan::Eol(e, c) => (e, c),
+        SwarValueScan::Invalid => return Err(Error::Invalid),
+        SwarValueScan::Eof => return Err(Error::Incomplete),
+    };
+    let next_pos = consume_eol(buf, eol, cr)?;
+    let (vs, ve) = trim_ows(buf, cp + 1, eol);
+    Ok((Span { off: pos as u32, len: (cp - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 }, next_pos))
+}
 #[cold]
 #[inline(never)]
 pub(crate) fn swar_parse_headers_partial<const RELAXED: bool>(buf: &[u8], mut pos: usize, headers: &mut [MaybeUninit<Header>], mut cnt: usize) -> PartialHeaders {
     let (tot, hcap) = (buf.len(), headers.len());
-    let eol_err = |e, p, c| if matches!(e, Error::Incomplete) { PartialHeaders::Incomplete(p, c) } else { PartialHeaders::Stop(p, c) };
+    let map_err = |e, p, c| if matches!(e, Error::Incomplete) { PartialHeaders::Incomplete(p, c) } else { PartialHeaders::Stop(p, c) };
     while pos < tot {
         match buf[pos] {
-            b'\r' => return consume_eol(buf, pos, true).map_or_else(|e| eol_err(e, pos, cnt), |n| PartialHeaders::Done(n, cnt)),
+            b'\r' => return consume_eol(buf, pos, true).map_or_else(|e| map_err(e, pos, cnt), |n| PartialHeaders::Done(n, cnt)),
             b'\n' => return PartialHeaders::Done(pos + 1, cnt),
             b if b <= 32 => return PartialHeaders::Stop(pos, cnt),
             _ => {}
@@ -354,24 +372,12 @@ pub(crate) fn swar_parse_headers_partial<const RELAXED: bool>(buf: &[u8], mut po
         if cnt >= hcap {
             return PartialHeaders::TooManyHeaders(pos, cnt);
         }
-        let cp = match swar_name_scan(buf, pos) {
-            SwarNameScan::Colon(c) if c > pos => c,
-            SwarNameScan::Eof => return PartialHeaders::Incomplete(pos, cnt),
-            _ => return PartialHeaders::Stop(pos, cnt),
+        let (name, value, next_pos) = match swar_scan_header_line::<RELAXED>(buf, pos) {
+            Ok(v) => v,
+            Err(e) => return map_err(e, pos, cnt),
         };
-        let (eol, cr) = match swar_value_scan_inner::<RELAXED>(buf, cp + 1) {
-            SwarValueScan::Eol(e, c) => (e, c),
-            SwarValueScan::Invalid => return PartialHeaders::Stop(pos, cnt),
-            SwarValueScan::Eof => return PartialHeaders::Incomplete(pos, cnt),
-        };
-        let next_pos = match consume_eol(buf, eol, cr) {
-            Ok(n) => n,
-            Err(e) => return eol_err(e, pos, cnt),
-        };
-        let (vs, ve) = trim_ows(buf, cp + 1, eol);
-        headers[cnt].write(Header { name: Span { off: pos as u32, len: (cp - pos) as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } });
-        cnt += 1;
-        pos = next_pos;
+        headers[cnt].write(Header { name, value });
+        (cnt, pos) = (cnt + 1, next_pos);
     }
     PartialHeaders::Incomplete(pos, cnt)
 }
@@ -379,13 +385,9 @@ pub(crate) fn for_each_checked_header_swar(sl: &[u8], hs: usize, mut on_hdr: imp
     let (he, mut pos) = (sl.len(), hs);
     while pos < he {
         ensure!(!matches!(sl[pos], b' ' | b'\t'), Error::Invalid);
-        let SwarNameScan::Colon(cp) = swar_name_scan(sl, pos) else { return Err(Error::Invalid) };
-        ensure!(cp != pos, Error::Invalid);
-        let SwarValueScan::Eol(le, cr) = swar_value_scan_inner::<false>(sl, cp + 1) else { return Err(Error::Invalid) };
-        ensure!(!cr || (le + 1 < he && sl[le + 1] == b'\n'), Error::Invalid);
-        let (vs, ve) = trim_ows(sl, cp + 1, le);
-        on_hdr(Span { off: pos as u32, len: (cp - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 })?;
-        pos = le + 1 + usize::from(cr);
+        let (name, value, next_pos) = swar_scan_header_line::<false>(sl, pos).map_err(|_| Error::Invalid)?;
+        on_hdr(name, value)?;
+        pos = next_pos;
     }
     Ok(())
 }
@@ -401,13 +403,10 @@ pub(crate) fn pack_swar_bits(m: u64) -> u64 {
 pub(crate) fn blank_search_scalar_tail(buf: &[u8], mut j: usize) -> Option<usize> {
     let tot = buf.len();
     while j < tot {
-        if (buf[j] == b'\r' && j + 1 < tot && buf[j + 1] == b'\n') || buf[j] == b'\n' {
+        if (buf[j] == b'\r' && buf.get(j + 1) == Some(&b'\n')) || buf[j] == b'\n' {
             return Some(j);
         }
-        while j < tot && buf[j] != b'\n' {
-            j += 1;
-        }
-        j += usize::from(j < tot);
+        j = buf[j..].iter().position(|&b| b == b'\n').map_or(tot, |i| j + i + 1);
     }
     None
 }
@@ -455,23 +454,14 @@ pub(crate) fn parse_header_block_swar(sl: &[u8], hs: usize, start_slot: usize, o
 pub(crate) fn has_header_name_delim(name: &[u8]) -> bool {
     name.iter().any(|&b| matches!(b, b':' | b'\r' | b'\n'))
 }
+pub(crate) use marbhttp_header_secure::_swar::eq_ascii_ci as name_eq_ci_unchecked;
 #[inline(always)]
-pub(crate) fn name_eq_ci_unchecked(hay: &[u8], name: &[u8]) -> bool {
-    marbhttp_header_secure::_swar::eq_ascii_ci(hay, name)
+pub(crate) fn trim_leading_ows(buf: &[u8], vs: usize, he: usize) -> usize {
+    crate::skip_ows(&buf[..he], vs)
 }
 #[inline(always)]
-pub(crate) fn trim_leading_ows(buf: &[u8], mut vs: usize, he: usize) -> usize {
-    vs += usize::from(vs < he && buf[vs] == b' ');
-    if vs < he && matches!(buf[vs], b' ' | b'\t') {
-        vs = trim_ows(buf, vs + 1, he).0;
-    }
-    vs
-}
-#[inline(always)]
-pub(crate) fn finish_value_span(buf: &[u8], vs: usize, mut ve: usize) -> Span {
-    if ve > vs && matches!(buf[ve - 1], b' ' | b'\t') {
-        ve = trim_ows(buf, vs, ve - 1).1;
-    }
+pub(crate) fn finish_value_span(buf: &[u8], vs: usize, ve: usize) -> Span {
+    let (vs, ve) = trim_ows(buf, vs, ve);
     Span { off: vs as u32, len: (ve - vs) as u32 }
 }
 #[inline(always)]
@@ -490,14 +480,8 @@ pub(crate) fn find_colon_or_eol_swar_slice(buf: &[u8], start: usize, end: usize)
         }
         p += 8;
     }
-    while p < end {
-        let b = buf[p];
-        if matches!(b, b':' | b'\r' | b'\n') {
-            return (p, b == b':');
-        }
-        p += 1;
-    }
-    (end, false)
+    let at = buf[p..end].iter().position(|&b| matches!(b, b':' | b'\r' | b'\n')).map_or(end, |i| p + i);
+    (at, at < end && buf[at] == b':')
 }
 #[inline(always)]
 pub(crate) fn check_candidates(buf: &[u8], base: usize, mut cand: u64, he: usize, name: &[u8], lf: u8, lt: u8) -> Option<usize> {
@@ -522,12 +506,9 @@ pub(crate) fn get_header_scalar_tail(buf: &[u8], hs: usize, he: usize, name: &[u
     while pos < he {
         let le = find_eol_swar(buf, pos, he);
         if pos + nlen < le && buf[pos + nlen] == b':' && name_eq_ci_unchecked(&buf[pos..pos + nlen], name) {
-            return Some((finish_value_span(buf, trim_leading_ows(buf, pos + nlen + 1, le), le), le));
+            return Some((finish_value_span(buf, pos + nlen + 1, le), le));
         }
-        if le >= he {
-            break;
-        }
-        pos = advance_eol_idx(buf, le, he);
+        pos = if le >= he { he } else { advance_eol_idx(buf, le, he) };
     }
     None
 }

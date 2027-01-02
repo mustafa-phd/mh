@@ -32,5 +32,13 @@ mod simd_cliffs_regression;
 mod simd_parity;
 #[path = "cases/simd_perf_parity_new.rs"]
 mod simd_perf_parity_new;
+#[path = "cases/simd_safety_and_perf_regressions.rs"]
+mod simd_safety_and_perf_regressions;
+#[path = "cases/simd_tier_parity_and_bailout.rs"]
+mod simd_tier_parity_and_bailout;
+#[path = "cases/single_pass_bailout.rs"]
+mod single_pass_bailout;
+#[path = "cases/soundness_and_batch_uninit.rs"]
+mod soundness_and_batch_uninit;
 #[path = "cases/suite.rs"]
 mod suite;

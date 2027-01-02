@@ -845,55 +845,7 @@ macro_rules! impl_sse_stream_encoder {
     };
 }
 #[cfg(feature = "std")]
-pub(crate) struct IoSliceBatch<'a, const N: usize> {
-    iov: [std::io::IoSlice<'a>; N],
-    pub(crate) cnt: usize,
-}
-#[cfg(feature = "std")]
-impl<'a, const N: usize> IoSliceBatch<'a, N> {
-    pub(crate) fn new() -> Self {
-        Self { iov: [std::io::IoSlice::new(&[]); N], cnt: 0 }
-    }
-    pub(crate) fn flush<W: std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        if self.cnt > 0 {
-            crate::io::write_all_io_slices(writer, &self.iov[..self.cnt])?;
-            self.cnt = 0;
-        }
-        Ok(())
-    }
-    pub(crate) fn push_one<W: std::io::Write>(&mut self, s: &'a [u8], writer: &mut W) -> std::io::Result<()> {
-        if self.cnt == N {
-            self.flush(writer)?;
-        }
-        self.iov[self.cnt] = std::io::IoSlice::new(s);
-        self.cnt += 1;
-        Ok(())
-    }
-    pub(crate) fn push_pair<W: std::io::Write>(&mut self, a: &'a [u8], b: &'a [u8], writer: &mut W) -> std::io::Result<()> {
-        if self.cnt + 2 > N {
-            self.flush(writer)?;
-        }
-        (self.iov[self.cnt], self.iov[self.cnt + 1]) = (std::io::IoSlice::new(a), std::io::IoSlice::new(b));
-        self.cnt += 2;
-        Ok(())
-    }
-    pub(crate) fn push_triple<W: std::io::Write>(&mut self, a: &'a [u8], b: &'a [u8], c: &'a [u8], writer: &mut W) -> std::io::Result<()> {
-        if self.cnt + 3 > N {
-            self.flush(writer)?;
-        }
-        (self.iov[self.cnt], self.iov[self.cnt + 1], self.iov[self.cnt + 2]) = (std::io::IoSlice::new(a), std::io::IoSlice::new(b), std::io::IoSlice::new(c));
-        self.cnt += 3;
-        Ok(())
-    }
-    pub(crate) fn push_unchecked_pair(&mut self, a: &'a [u8], b: &'a [u8]) {
-        (self.iov[self.cnt], self.iov[self.cnt + 1]) = (std::io::IoSlice::new(a), std::io::IoSlice::new(b));
-        self.cnt += 2;
-    }
-    pub(crate) fn push_unchecked_triple(&mut self, a: &'a [u8], b: &'a [u8], c: &'a [u8]) {
-        (self.iov[self.cnt], self.iov[self.cnt + 1], self.iov[self.cnt + 2]) = (std::io::IoSlice::new(a), std::io::IoSlice::new(b), std::io::IoSlice::new(c));
-        self.cnt += 3;
-    }
-}
+use crate::io::IoSliceBatch;
 #[cfg(feature = "std")]
 impl<P: SseEncodePolicy> SseEncoder<P> {
     fn write_single_vectored<W: std::io::Write>(&mut self, prefix: &'static [u8], value: &[u8], writer: &mut W) -> Result<usize, SseWriteError> {
@@ -1696,6 +1648,8 @@ mod alloc_sse {
         }
     }
 }
+#[cfg(any())]
+pub use crate::io::{IoSliceBatch, IoSliceBatch as push_pair};
 #[cfg(feature = "std")]
 pub use alloc_sse::std_sse::{SseReadError, SseReader, SseWriteError, SseWriter};
 #[cfg(feature = "alloc")]

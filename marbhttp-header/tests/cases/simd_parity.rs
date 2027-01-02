@@ -1201,3 +1201,65 @@ fn scan_uri_pq_avx2_16_to_31_byte_query_positions_regression() {
         }
     }
 }
+
+#[test]
+fn avx512_boundary_length_parity_req_resp_lazy_uri_range() {
+    // Exercise exact 16B/32B/64B SIMD lane boundaries (15, 16, 31, 32, 63, 64, 65B) across
+    // request, response, standalone header-block, lazy head, URI, and byte-range parsers.
+    const BOUNDS: [usize; 7] = [15, 16, 31, 32, 63, 64, 65];
+    for &b in &BOUNDS {
+        // 1. Request with header value and path at boundary length `b`
+        let mut req = Vec::with_capacity(64 + b * 2);
+        req.extend_from_slice(b"GET /");
+        req.extend(core::iter::repeat_n(b'p', b.saturating_sub(1)));
+        req.extend_from_slice(b" HTTP/1.1\r\nHost: ex.com\r\nX-B: ");
+        req.extend(core::iter::repeat_n(b'v', b));
+        req.extend_from_slice(b"\r\nX-Tail: ok\r\n\r\n");
+        let _ = assert_req_simd_vs_scalar::<16>(&format!("avx512_req_{b}"), &req);
+
+        // 2. Standalone header block + lazy head at boundary length `b`
+        let hdr_off = req.iter().position(|&c| c == b'\n').unwrap() + 1;
+        let _ = assert_headers_simd_vs_scalar::<16>(&format!("avx512_hdrs_{b}"), &req[hdr_off..]);
+        let lazy_res = with_all_tiers(&format!("avx512_lazy_{b}"), || {
+            let (head, n) = lazy::parse_head(&req).unwrap();
+            (n, lazy::get_header(&req, &head, b"x-b").map(|s| s.as_slice(&req).to_vec()), lazy::get_header(&req, &head, b"x-tail").map(|s| s.as_slice(&req).to_vec()))
+        });
+        assert_eq!(lazy_res.0, req.len());
+        assert_eq!(lazy_res.1.as_deref(), Some(vec![b'v'; b].as_slice()));
+        assert_eq!(lazy_res.2.as_deref(), Some(b"ok".as_slice()));
+
+        // 3. Response with reason & header value at boundary length `b`
+        let mut resp = Vec::with_capacity(64 + b * 2);
+        resp.extend_from_slice(b"HTTP/1.1 200 ");
+        resp.extend(core::iter::repeat_n(b'R', b));
+        resp.extend_from_slice(b"\r\nServer: ");
+        resp.extend(core::iter::repeat_n(b's', b));
+        resp.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let _ = assert_resp_simd_vs_scalar::<16>(&format!("avx512_resp_{b}"), &resp);
+
+        // 4. URI origin-form + query split at boundary length `b`
+        let mut u = vec![b'a'; b];
+        u[0] = b'/';
+        u[b / 2] = b'?';
+        let parsed = assert_uri_simd_vs_scalar(&format!("avx512_uri_{b}"), &u, span::Span { off: 0, len: b as u32 }, false).expect("valid boundary URI");
+        let pq = parsed.path_and_query.expect("origin pq");
+        assert_eq!(pq.path, span::Span { off: 0, len: (b / 2) as u32 });
+        assert_eq!(pq.query, Some(span::Span { off: (b / 2 + 1) as u32, len: (b - b / 2 - 1) as u32 }));
+
+        // 5. Byte-range header padded to boundary length `b`
+        let mut rng = b"bytes=0-1".to_vec();
+        let mut next = 2usize;
+        while rng.len() < b {
+            let chunk = format!(",{next}-{}", next + 1);
+            next += 2;
+            rng.extend_from_slice(chunk.as_bytes());
+        }
+        let exact = &rng[..rng.len().min(b.max(11))];
+        // Ensure valid range ending on a digit if truncated
+        let mut rng_valid = exact.to_vec();
+        if matches!(rng_valid.last(), Some(b',' | b'-')) {
+            rng_valid.push(b'9');
+        }
+        let _ = assert_range_simd_vs_scalar(&format!("avx512_range_{b}"), &rng_valid, 32);
+    }
+}

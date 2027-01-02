@@ -550,7 +550,7 @@ impl<P: NdjsonEncodePolicy> NdjsonStreamEncoder for NdjsonEncoder<P> {
         let slices_per_rec = if is_seq { 3usize } else { 2usize };
         let (mut total_written, mut idx) = (0usize, 0usize);
         while idx < records.len() {
-            let mut batch = crate::sse::IoSliceBatch::<32>::new();
+            let mut batch = crate::io::IoSliceBatch::<32>::new();
             let (mut batch_recs, mut batch_bytes, mut batch_err) = (0usize, 0usize, None);
             while idx < records.len() && batch.cnt + slices_per_rec <= 32 {
                 let rec = records[idx];

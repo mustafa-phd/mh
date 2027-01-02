@@ -29,6 +29,18 @@ mod tier_override {
     }
 }
 
+/// Runs `f(cap)` across every runtime SIMD tier (`cap = 0, 1, 3, 7`) when `simd-tier-override` is
+/// enabled, or once with `0xFF` under default features, serialized by `TIER_LOCK`.
+pub fn for_each_tier(mut f: impl FnMut(u8)) {
+    #[cfg(feature = "simd-tier-override")]
+    for cap in [0u8, 1u8, 3u8, 7u8] {
+        let _g = tier_override::TierGuard::set(cap);
+        f(cap);
+    }
+    #[cfg(not(feature = "simd-tier-override"))]
+    f(0xFF);
+}
+
 /// Runs `f` across every runtime SIMD tier (`cap = 0, 1, 3, 7`) when `simd-tier-override` is
 /// enabled, asserting identical output against the scalar baseline (`cap = 0`).
 /// Under default features (single compiled/runtime active tier), runs `f` once on the active tier.

@@ -140,33 +140,79 @@ macro_rules! cfg_not_static_avx512 {
         )+
     };
 }
+macro_rules! dispatch_tier_expr {
+    ($a512:expr, $a2:expr, $s42:expr, $aarch64:expr, $x86_a2:expr, $sc:expr) => {
+        simd_cfg_dispatch! {
+            x86_64_avx512: $a512,
+            x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 { $a512 } else { $a2 },
+            x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { $a512 } else if f & FEAT_AVX2 != 0 { $a2 } else { $s42 } },
+            x86_64_none: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { $a512 } else if f & FEAT_AVX2 != 0 { $a2 } else if f & FEAT_SSE42 != 0 { $s42 } else { $sc } },
+            x86_avx2: $x86_a2,
+            x86_sse42: if feature_bits() & FEAT_AVX2 != 0 { $x86_a2 } else { $s42 },
+            x86_none: { let f = feature_bits(); if f & FEAT_AVX2 != 0 { $x86_a2 } else if f & FEAT_SSE42 != 0 { $s42 } else { $sc } },
+            aarch64: $aarch64,
+            other: $sc,
+        }
+    };
+}
 macro_rules! def_avx2_fn {
-    (@emit $(#[$a:meta])* fn $name:ident $([$($g:tt)*])? ($($args:tt)*) -> $ret:ty { $($body:tt)* }) => {
+    (@emit_item $(#[$a:meta])* ; $($item:tt)*) => {
         /// # Safety
         /// Caller must ensure AVX2+BMI1+BMI2 are enabled and all buffer/pointer preconditions are upheld.
         #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2"))]
         $(#[$a])*
-        pub unsafe fn $name $(<$($g)*>)? ($($args)*) -> $ret {
-            $($body)*
-        }
+        $($item)*
     };
     (x64 fn $name:ident $([$($g:tt)*])? ($($args:tt)*) -> $ret:ty { $($body:tt)* }) => {
         #[cfg(target_arch = "x86_64")]
-        def_avx2_fn!(@emit #[cfg_attr(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline(always))] fn $name $([$($g)*])? ($($args)*) -> $ret { $($body)* });
+        def_avx2_fn!(always_only pub unsafe fn $name $(<$($g)*>)? ($($args)*) -> $ret { $($body)* });
     };
     (noinline_x64 fn $name:ident $([$($g:tt)*])? ($($args:tt)*) -> $ret:ty { $($body:tt)* }) => {
         #[cfg(target_arch = "x86_64")]
-        def_avx2_fn!(@emit #[inline(never)] fn $name $([$($g)*])? ($($args)*) -> $ret { $($body)* });
+        def_avx2_fn!(never pub unsafe fn $name $(<$($g)*>)? ($($args)*) -> $ret { $($body)* });
     };
     (noinline fn $name:ident $([$($g:tt)*])? ($($args:tt)*) -> $ret:ty { $($body:tt)* }) => {
-        cfg_tier!(avx2 def_avx2_fn!(@emit #[inline(never)] fn $name $([$($g)*])? ($($args)*) -> $ret { $($body)* }););
+        cfg_tier!(avx2 def_avx2_fn!(never pub unsafe fn $name $(<$($g)*>)? ($($args)*) -> $ret { $($body)* }););
     };
     (inline fn $name:ident $([$($g:tt)*])? ($($args:tt)*) -> $ret:ty { $($body:tt)* }) => {
-        cfg_tier!(avx2 def_avx2_fn!(@emit #[inline] fn $name $([$($g)*])? ($($args)*) -> $ret { $($body)* }););
+        cfg_tier!(avx2 def_avx2_fn!(inline pub unsafe fn $name $(<$($g)*>)? ($($args)*) -> $ret { $($body)* }););
     };
     (fn $name:ident $([$($g:tt)*])? ($($args:tt)*) -> $ret:ty { $($body:tt)* }) => {
-        cfg_tier!(avx2 def_avx2_fn!(@emit #[cfg_attr(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline(always))] fn $name $([$($g)*])? ($($args)*) -> $ret { $($body)* }););
+        cfg_tier!(avx2 def_avx2_fn!(always_only pub unsafe fn $name $(<$($g)*>)? ($($args)*) -> $ret { $($body)* }););
     };
+    (inline $($item:tt)*) => { def_avx2_fn!(@emit_item #[inline] ; $($item)*); };
+    (inline_always $($item:tt)*) => {
+        def_avx2_fn!(
+            @emit_item
+            #[cfg_attr(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), inline)]
+            #[cfg_attr(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline(always))] ;
+            $($item)*
+        );
+    };
+    (always_only $($item:tt)*) => { def_avx2_fn!(@emit_item #[cfg_attr(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline(always))] ; $($item)*); };
+    (never $($item:tt)*) => { def_avx2_fn!(@emit_item #[inline(never)] ; $($item)*); };
+}
+macro_rules! def_avx512_uri_fn {
+    (@emit $(#[$a:meta])* ; $($f:literal),+ ; $($item:tt)*) => {
+        /// # Safety
+        /// CPU must support the required AVX-512 feature set.
+        #[cfg(target_arch = "x86_64")]
+        #[cfg_attr(not(all($(target_feature = $f),+)), target_feature($(enable = $f),+))]
+        $(#[$a])*
+        $($item)*
+    };
+    (full $(#[$a:meta])* ; $($item:tt)*) => { def_avx512_uri_fn!(@emit $(#[$a])* ; "avx512f", "avx512bw", "avx512vl", "avx2", "bmi1", "bmi2" ; $($item)*); };
+    (base $(#[$a:meta])* ; $($item:tt)*) => { def_avx512_uri_fn!(@emit $(#[$a])* ; "avx512f", "avx512bw", "avx512vl" ; $($item)*); };
+    (inline_dyn $($item:tt)*) => {
+        def_avx512_uri_fn!(
+            full
+            #[cfg_attr(not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")), inline(never))]
+            #[cfg_attr(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), inline)] ;
+            $($item)*
+        );
+    };
+    (inline $($item:tt)*) => { def_avx512_uri_fn!(full #[inline] ; $($item)*); };
+    (never $($item:tt)*) => { def_avx512_uri_fn!(full #[inline(never)] ; $($item)*); };
 }
 #[cfg(any(
     not(target_arch = "x86_64"),
@@ -192,13 +238,7 @@ macro_rules! dispatch_avx512 {
         // SAFETY: AVX-512F/BW/VL (+ AVX2+BMI1+BMI2) verified at compile time or via `feature_bits()`.
         unsafe { $call }
     }};
-    (@rt $call:expr) => { if feature_bits() & FEAT_AVX512 != 0 { dispatch_avx512!(@u $call) } };
-    ($call:expr) => {
-        simd_cfg_dispatch! {
-            x86_64_avx512: dispatch_avx512!(@u $call), x86_64_avx2: dispatch_avx512!(@rt $call), x86_64_sse42: dispatch_avx512!(@rt $call), x86_64_none: dispatch_avx512!(@rt $call),
-            x86_avx2: {}, x86_sse42: {}, x86_none: {}, aarch64: {}, other: {}
-        }
-    };
+    ($call:expr) => { dispatch_tier_expr!(dispatch_avx512!(@u $call), {}, {}, {}, {}, {}) };
 }
 macro_rules! def_neon_fn {
     (@emit $(#[$a:meta])* ; $($item:tt)*) => {
@@ -232,9 +272,6 @@ macro_rules! dispatch_sse42 {
         // SAFETY: SSE4.2 (implying SSSE3) verified at compile time or via `feature_bits()`.
         unsafe { $call }
     }};
-    ($call:expr) => {
-        dispatch_sse42!($call, ())
-    };
     ($call:expr, $miss:expr) => {
         simd_cfg_dispatch! {
             x86_64_avx512: dispatch_sse42!(@u $call), x86_64_avx2: dispatch_sse42!(@u $call), x86_64_sse42: dispatch_sse42!(@u $call),
@@ -245,18 +282,8 @@ macro_rules! dispatch_sse42 {
 }
 #[cfg(target_arch = "x86_64")]
 macro_rules! try_x86_64_simd {
-    ($a512:expr, $a2:expr) => {
-        try_x86_64_simd!($a512, $a2, None)
-    };
-    ($a512:expr, $a2:expr, $miss:expr) => {
-        simd_cfg_dispatch! {
-            x86_64_avx512: dispatch_avx512!(@u $a512),
-            x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 { dispatch_avx512!(@u $a512) } else { dispatch_avx2!(@u $a2) },
-            x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u $a512) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u $a2) } else { $miss } },
-            x86_64_none: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u $a512) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u $a2) } else { $miss } },
-            x86_avx2: $miss, x86_sse42: $miss, x86_none: $miss, aarch64: $miss, other: $miss
-        }
-    };
+    ($a512:expr, $a2:expr) => { try_x86_64_simd!($a512, $a2, None) };
+    ($a512:expr, $a2:expr, $miss:expr) => { dispatch_tier_expr!(dispatch_avx512!(@u $a512), dispatch_avx2!(@u $a2), $miss, $miss, $miss, $miss) };
 }
 #[cfg(not(target_arch = "x86_64"))]
 macro_rules! try_x86_64_simd {
@@ -396,27 +423,19 @@ macro_rules! define_dispatch {
         pub unsafe fn $name $(<$($lt,)? $($g : $gb),*>)? (buf: &$($blt)? [u8] $(, $arg: $ty)*) -> $ret {
             macro_rules! c {
                 ($f:expr) => {{
-                    // SAFETY: caller verified target feature (or scalar fallback) before invoking `$f`.
+                    // SAFETY: caller verified target feature (or scalar fallback) and valid `hstart..hend` header range before invoking `$f`.
                     unsafe { ($f)(buf $(, $arg)*) }
                 }};
             }
-            simd_cfg_dispatch! {
-                x86_64_avx512: c!($a512),
-                x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 { c!($a512) } else { c!($a2) },
-                x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { c!($a512) } else if f & FEAT_AVX2 != 0 { c!($a2) } else { c!($s42) } },
-                x86_64_none: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { c!($a512) } else if f & FEAT_AVX2 != 0 { c!($a2) } else if f & FEAT_SSE42 != 0 { c!($s42) } else { c!($sc) } },
-                x86_avx2: c!($a2),
-                x86_sse42: if feature_bits() & FEAT_AVX2 != 0 { c!($a2) } else { c!($s42) },
-                x86_none: { let f = feature_bits(); if f & FEAT_AVX2 != 0 { c!($a2) } else if f & FEAT_SSE42 != 0 { c!($s42) } else { c!($sc) } },
-                aarch64: {
+            dispatch_tier_expr!(
+                c!($a512), c!($a2), c!($s42),
+                {
                     #[cfg(all(feature = "std", not(miri)))]
-                    if allow_sve2_fast() {
-                        return c!($sve2);
-                    }
+                    if allow_sve2_fast() { return c!($sve2); }
                     if allow_neon_fast() { c!($neon) } else { c!($sc) }
                 },
-                other: c!($sc),
-            }
+                c!($a2), c!($sc)
+            )
         }
     };
 }
@@ -456,6 +475,11 @@ def_try_sec_native!(
     try_parse_request_secure_native, RequestN, parse_request_secure_native_avx512, parse_request_secure_native_avx2;
     try_parse_response_secure_native, ResponseN, parse_response_secure_native_avx512, parse_response_secure_native_avx2;
 );
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn try_parse_request_native_or<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>) -> Result<usize, Error> {
+    with_req_head(o, |h, hdrs| try_x86_64_simd!(parse_request_native_avx512(b, h, hdrs), parse_request_native_avx2(b, h, hdrs), parse_request_native_fallback(b, h, hdrs)))
+}
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn try_parse_response_native_or<const N: usize>(b: &[u8], o: &mut crate::span::ResponseN<N>) -> Result<usize, Error> {
@@ -508,7 +532,7 @@ pub(super) fn parse_req_line_fused_cb(x: &[u8], h: &mut RequestHead) -> Result<(
 }
 #[inline]
 pub(super) fn parse_resp_line_fused_cb(x: &[u8], h: &mut ResponseHead) -> Result<(usize, HeadMeta), Error> {
-    let (ver, code, r, pos, meta, _) = crate::span::parse_response_line_meta_scalar(x, 0)?;
+    let (ver, code, r, pos, meta, _) = crate::span::parse_response_line_meta_with(x, 0, scan_reason_fast_baseline)?;
     (h.version, h.code, h.reason) = (ver, code, r);
     Ok((pos, meta))
 }
@@ -607,24 +631,16 @@ macro_rules! batch_secure_loop {
 }
 macro_rules! dispatch_batch_simd {
     (@body $a512:expr, $a2:expr, $s42:expr, $neon:expr, $scalar:expr) => {
-        simd_cfg_dispatch! {
-            x86_64_avx512: dispatch_avx512!(@u $a512),
-            x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 { dispatch_avx512!(@u $a512) } else { dispatch_avx2!(@u $a2) },
-            x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u $a512) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u $a2) } else { dispatch_sse42!(@u $s42) } },
-            x86_64_none: {
-                let f = feature_bits();
-                if f & FEAT_AVX512 != 0 { dispatch_avx512!(@u $a512) } else if f & FEAT_AVX2 != 0 { dispatch_avx2!(@u $a2) } else if f & FEAT_SSE42 != 0 { dispatch_sse42!(@u $s42) } else { $scalar }
-            },
-            x86_avx2: $scalar, x86_sse42: dispatch_sse42!(@u $s42),
-            x86_none: if feature_bits() & FEAT_SSE42 != 0 { dispatch_sse42!(@u $s42) } else { $scalar },
-            aarch64: if allow_neon_fast() {
+        dispatch_tier_expr!(
+            dispatch_avx512!(@u $a512), dispatch_avx2!(@u $a2), dispatch_sse42!(@u $s42),
+            if allow_neon_fast() {
                 // SAFETY: NEON is baseline on aarch64 and verified by `allow_neon_fast()`.
                 unsafe { $neon }
             } else {
                 $scalar
             },
-            other: $scalar,
-        }
+            $scalar, $scalar
+        )
     };
     ($buf:expr, $out:expr, $offsets:expr, $a512:expr, $a2:expr, $s42:expr, $neon:expr, $scalar:expr) => {{
         if $buf.is_empty() || $out.is_empty() || $offsets.as_ref().is_some_and(|o| o.is_empty()) { return Ok((0, 0)); }
@@ -844,20 +860,6 @@ pub(crate) fn parse_secure_native_bail<const IS_RESP: bool>(pre: &[u8], headers:
     }
     *count = if written <= cap && line_start < pre.len() { cap } else { (*count).min(cap).max(written) };
     None
-}
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn try_parse_request_native_or<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>) -> Result<usize, Error> {
-    with_req_head(o, |h, hdrs| {
-        simd_cfg_dispatch! {
-            x86_64_avx512: dispatch_avx512!(@u parse_request_native_avx512(b, h, hdrs)),
-            x86_64_avx2: if b.len() >= 80 && (feature_bits() & FEAT_AVX512) != 0 { dispatch_avx512!(@u parse_request_native_avx512(b, h, hdrs)) } else { dispatch_avx2!(@u parse_request_native_avx2(b, h, hdrs)) },
-            x86_64_sse42: try_x86_64_simd!(parse_request_native_avx512(b, h, hdrs), parse_request_native_avx2(b, h, hdrs), parse_request_native_fallback(b, h, hdrs)),
-            x86_64_none: try_x86_64_simd!(parse_request_native_avx512(b, h, hdrs), parse_request_native_avx2(b, h, hdrs), parse_request_native_fallback(b, h, hdrs)),
-            x86_avx2: parse_request_native_fallback(b, h, hdrs), x86_sse42: parse_request_native_fallback(b, h, hdrs),
-            x86_none: parse_request_native_fallback(b, h, hdrs), aarch64: parse_request_native_fallback(b, h, hdrs), other: parse_request_native_fallback(b, h, hdrs)
-        }
-    })
 }
 #[inline(always)]
 fn with_init<T, R>(headers: &mut InitBuf<'_, T>, f: impl FnOnce(&mut [MaybeUninit<T>]) -> Result<(R, usize), Error>) -> Result<R, Error> {
