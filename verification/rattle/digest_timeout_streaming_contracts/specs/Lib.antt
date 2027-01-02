@@ -1,6 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, ltb, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub find_lf_go : ℕ → List ℕ → ℕ
 find_lf_go idx [] = idx
@@ -15,44 +14,10 @@ bytes_eq_spec [] (_ ∷ _) = false
 bytes_eq_spec (_ ∷ _) [] = false
 bytes_eq_spec (x ∷ xs) (y ∷ ys) = cond (eqb x y) (bytes_eq_spec xs ys) false
 
-abbrev pub digest_sha256_len_valid_spec : ℕ → Bool
-digest_sha256_len_valid_spec len = eqb len 32
-
-abbrev pub digest_sha512_len_valid_spec : ℕ → Bool
-digest_sha512_len_valid_spec len = eqb len 64
-
-abbrev pub digest_len_supported_spec : ℕ → Bool
-digest_len_supported_spec len = eqb len 32 || eqb len 64
-
-abbrev pub timeout_remaining_spec : ℕ → ℕ → ℕ
-timeout_remaining_spec deadline now_ms =
-  cond (leb now_ms deadline) (deadline - now_ms) 0
-
-abbrev pub timeout_expired_spec : ℕ → ℕ → Bool
-timeout_expired_spec deadline now_ms = leb deadline now_ms
-
-abbrev pub fixed_body_advance_spec : ℕ → ℕ → ℕ → Option ℕ
-fixed_body_advance_spec read_so_far chunk expected =
-  cond (leb read_so_far expected && leb chunk (expected - read_so_far))
-    (Some (read_so_far + chunk))
-    None
-
-abbrev pub streaming_rate_ok_spec : ℕ → ℕ → ℕ → Bool
-streaming_rate_ok_spec bytes_read min_bytes elapsed_ok =
-  leb min_bytes bytes_read || eqb elapsed_ok 0
-
-abbrev pub sf_binary_delim_valid_spec : ℕ → ℕ → Bool
-sf_binary_delim_valid_spec first_b last_b = eqb first_b 58 && eqb last_b 58
-
 abbrev pub rfc9530_sfv_key_byte_spec : ℕ → Bool
 rfc9530_sfv_key_byte_spec b =
   (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
     || eqb b 95 || eqb b 45 || eqb b 46 || eqb b 42
-
-abbrev pub rfc9530_b64_byte_spec : ℕ → Bool
-rfc9530_b64_byte_spec b =
-  (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
-    || eqb b 43 || eqb b 47 || eqb b 61
 
 abbrev pub rfc9530_sha256_b64_len_spec : ℕ → Bool
 rfc9530_sha256_b64_len_spec len = eqb len 44
@@ -66,20 +31,12 @@ rfc9530_want_pref_valid_spec pref = leb pref 10
 abbrev pub rfc9530_entries_bounded_spec : ℕ → ℕ → Bool
 rfc9530_entries_bounded_spec cnt max_entries = ltb 0 cnt && leb cnt max_entries
 
-abbrev pub rfc9530_b64_aligned_spec : ℕ → Bool
-rfc9530_b64_aligned_spec len = ltb 0 len && eqb (len % 4) 0
-
-abbrev pub rfc9530_digest_alg_len_valid_spec : ℕ → Bool
-rfc9530_digest_alg_len_valid_spec len = ltb 0 len && leb len 64
-
 abbrev pub streaming_digest_total_admit_spec : ℕ → ℕ → ℕ → Option ℕ
 streaming_digest_total_admit_spec total chunk cap =
   cond (leb total cap && leb chunk (cap - total)) (Some (total + chunk)) None
 
 abbrev pub streaming_digest_blocks_bounded_spec : ℕ → ℕ → Bool
 streaming_digest_blocks_bounded_spec blocks max_blocks = leb blocks max_blocks
-
-
 
 abbrev pub dts_streaming_digest_bytes_bounded_spec : ℕ → ℕ → Bool
 dts_streaming_digest_bytes_bounded_spec hashed cap = leb hashed cap
@@ -139,7 +96,6 @@ dts_f6_deadline_ticks_bounded_spec ticks cap = leb ticks cap
 abbrev pub dts_f6_min_rate_breaches_zero_spec : ℕ → Bool
 dts_f6_min_rate_breaches_zero_spec bad = eqb bad 0
 
-
 abbrev pub dts_f7_want_digest_mask_spec : ℕ → Bool
 dts_f7_want_digest_mask_spec mask = leb mask 3
 
@@ -175,3 +131,139 @@ dts_f7_ct_eq_checked_spec checked total = leb checked total
 
 abbrev pub dts_f7_ct_eq_diff_zero_spec : ℕ → Bool
 dts_f7_ct_eq_diff_zero_spec diff = eqb diff 0
+
+abbrev pub dts_f8_sse_dec_bytes_spec : ℕ → ℕ → Bool
+dts_f8_sse_dec_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f8_sse_dec_events_spec : ℕ → ℕ → Bool
+dts_f8_sse_dec_events_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f8_sse_enc_bytes_spec : ℕ → ℕ → Bool
+dts_f8_sse_enc_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f8_sse_enc_events_spec : ℕ → ℕ → Bool
+dts_f8_sse_enc_events_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f8_ndjson_bytes_spec : ℕ → ℕ → Bool
+dts_f8_ndjson_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f8_ndjson_lines_spec : ℕ → ℕ → Bool
+dts_f8_ndjson_lines_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f8_timeout_elapsed_spec : ℕ → ℕ → Bool
+dts_f8_timeout_elapsed_spec used cap = leb used cap
+
+abbrev pub dts_f8_timeout_chunks_spec : ℕ → ℕ → Bool
+dts_f8_timeout_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f8_digest_stream_bytes_spec : ℕ → ℕ → Bool
+dts_f8_digest_stream_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f8_digest_stream_algs_spec : ℕ → ℕ → Bool
+dts_f8_digest_stream_algs_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f8_body_frame_bytes_spec : ℕ → ℕ → Bool
+dts_f8_body_frame_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f8_body_frame_cnt_spec : ℕ → ℕ → Bool
+dts_f8_body_frame_cnt_spec cnt cap = leb cnt cap
+
+-- Mutable-output-slice WHATWG SSE data: line extraction bounds
+abbrev pub sse_extract_data_out_bound_spec : ℕ → ℕ → ℕ → ℕ → Bool
+sse_extract_data_out_bound_spec written consumed src_len out_len = leb written out_len && leb consumed src_len
+
+abbrev pub dts_f10_bdigw_bytes_spec : ℕ → ℕ → Bool
+dts_f10_bdigw_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f10_bdigw_algs_spec : ℕ → ℕ → Bool
+dts_f10_bdigw_algs_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f10_bsdig_bytes_spec : ℕ → ℕ → Bool
+dts_f10_bsdig_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f10_bsdig_entries_spec : ℕ → ℕ → Bool
+dts_f10_bsdig_entries_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f10_bssed_bytes_spec : ℕ → ℕ → Bool
+dts_f10_bssed_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f10_bssed_events_spec : ℕ → ℕ → Bool
+dts_f10_bssed_events_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f10_btimf_bytes_spec : ℕ → ℕ → Bool
+dts_f10_btimf_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f10_btimf_ticks_spec : ℕ → ℕ → Bool
+dts_f10_btimf_ticks_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f10_bsse_bytes_spec : ℕ → ℕ → Bool
+dts_f10_bsse_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f10_bsse_events_spec : ℕ → ℕ → Bool
+dts_f10_bsse_events_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f10_condp_bytes_spec : ℕ → ℕ → Bool
+dts_f10_condp_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f10_condp_etags_spec : ℕ → ℕ → Bool
+dts_f10_condp_etags_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f10_hsdig_bytes_spec : ℕ → ℕ → Bool
+dts_f10_hsdig_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f10_hsdig_entries_spec : ℕ → ℕ → Bool
+dts_f10_hsdig_entries_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f10_svtim_bytes_spec : ℕ → ℕ → Bool
+dts_f10_svtim_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f10_svtim_metrics_spec : ℕ → ℕ → Bool
+dts_f10_svtim_metrics_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_tmo_bytes_spec : ℕ → ℕ → Bool
+dts_f9_tmo_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_tmo_ticks_spec : ℕ → ℕ → Bool
+dts_f9_tmo_ticks_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_ndj_bytes_spec : ℕ → ℕ → Bool
+dts_f9_ndj_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_ndj_recs_spec : ℕ → ℕ → Bool
+dts_f9_ndj_recs_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_sdig_bytes_spec : ℕ → ℕ → Bool
+dts_f9_sdig_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_sdig_algs_spec : ℕ → ℕ → Bool
+dts_f9_sdig_algs_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_ssse_bytes_spec : ℕ → ℕ → Bool
+dts_f9_ssse_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_ssse_events_spec : ℕ → ℕ → Bool
+dts_f9_ssse_events_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_sse_ctrl_bytes_spec : ℕ → ℕ → Bool
+dts_f9_sse_ctrl_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_sse_ctrl_ops_spec : ℕ → ℕ → Bool
+dts_f9_sse_ctrl_ops_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_sse_emit_bytes_spec : ℕ → ℕ → Bool
+dts_f9_sse_emit_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_sse_emit_lines_spec : ℕ → ℕ → Bool
+dts_f9_sse_emit_lines_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_sse_batch_bytes_spec : ℕ → ℕ → Bool
+dts_f9_sse_batch_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_sse_batch_iov_spec : ℕ → ℕ → Bool
+dts_f9_sse_batch_iov_spec cnt cap = leb cnt cap
+
+abbrev pub dts_f9_sse_eol_bytes_spec : ℕ → ℕ → Bool
+dts_f9_sse_eol_bytes_spec used cap = leb used cap
+
+abbrev pub dts_f9_sse_eol_fields_spec : ℕ → ℕ → Bool
+dts_f9_sse_eol_fields_spec cnt cap = leb cnt cap

@@ -1,4 +1,6 @@
-//! Shared Linux `epoll` and `SO_REUSEPORT` listener utilities used by `httpbin_mh` and `e2e_bench`.
+//! Shared Linux `epoll`, `SO_REUSEPORT` listener, and O(1) `ConnSlab` utilities used by `httpbin_mh` and `e2e_bench`.
+
+pub use crate::conn_slab::ConnSlab;
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};

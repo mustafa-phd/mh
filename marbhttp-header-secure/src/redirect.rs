@@ -290,19 +290,12 @@ fn format_host_for_uri_dyn(to_uri: &[u8], out: &mut dyn ByteSink) -> Result<usiz
 #[cfg(feature = "alloc")]
 pub fn update_redirect_host_header(headers: &mut HeaderMap, to_uri: &[u8]) -> Result<(), RedirectError> {
     let (origin, kind) = parse_uri_origin_with_kind(to_uri)?;
-    let explicit_port = origin.port.filter(|&p| Some(p) != kind.default_port());
-    if let Some(port) = explicit_port {
-        let mut stack = [0u8; 264];
-        let mut sink = crate::SliceSink::new(&mut stack);
-        if sink.try_extend_from_slice(origin.host).is_ok() && sink.try_push(b':').is_ok() && crate::_swar::write_u64_sink(u64::from(port), &mut sink).is_ok() {
-            headers.insert(KnownHeader::Host, sink.as_slice()).map_err(|_| RedirectError::InvalidUri)?;
-        } else {
-            let mut buf = alloc::vec::Vec::with_capacity(origin.host.len() + 6);
-            buf.extend_from_slice(origin.host);
-            buf.push(b':');
-            let _ = crate::_swar::write_u64_sink(u64::from(port), &mut buf);
-            headers.insert(KnownHeader::Host, &buf).map_err(|_| RedirectError::InvalidUri)?;
-        }
+    if let Some(port) = origin.port.filter(|&p| Some(p) != kind.default_port()) {
+        let mut buf = crate::sink::StackSpillBuf::<264>::new();
+        buf.try_extend_from_slice(origin.host)?;
+        buf.try_push(b':')?;
+        crate::_swar::write_u64_sink(u64::from(port), &mut buf)?;
+        headers.insert(KnownHeader::Host, buf.as_slice()).map_err(|_| RedirectError::InvalidUri)?;
     } else {
         headers.insert(KnownHeader::Host, origin.host).map_err(|_| RedirectError::InvalidUri)?;
     }
@@ -356,9 +349,14 @@ pub fn sanitize_redirect_headers_with_config(headers: &mut HeaderMap, from_uri: 
             removed |= headers.remove_known_no_compact(KnownHeader::Referer);
         }
     }
-    if config.strip_sensitive_entries && headers.iter_with_flags().any(|(_, _, is_sensitive)| is_sensitive) {
-        headers.retain_with_flags(|_, _, is_sensitive| !is_sensitive);
-    } else if removed {
+    let mut removed_sensitive = false;
+    if config.strip_sensitive_entries {
+        headers.retain_with_flags(|_, _, is_sensitive| {
+            removed_sensitive |= is_sensitive;
+            !is_sensitive
+        });
+    }
+    if removed && !removed_sensitive {
         headers.maybe_compact();
     }
     Ok(rel)

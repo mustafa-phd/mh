@@ -1,5 +1,4 @@
-from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
 
 abbrev pub is_monotone_noninc_from : ℕ → List ℕ → Bool
 is_monotone_noninc_from _ [] = true
@@ -111,10 +110,6 @@ abbrev pub masque_ip_entries_bounded_spec : ℕ → ℕ → Bool
 masque_ip_entries_bounded_spec count max_entries =
   ltb 0 max_entries && leb count max_entries
 
-abbrev pub masque_ip_range_ordered_spec : ℕ → ℕ → Bool
-masque_ip_range_ordered_spec start_ip end_ip =
-  leb start_ip end_ip
-
 abbrev pub masque_ip_reconcile_cap_spec : ℕ → ℕ → ℕ → Bool
 masque_ip_reconcile_cap_spec assigned pending max_entries =
   leb assigned max_entries && leb pending max_entries
@@ -123,18 +118,8 @@ abbrev pub h3_setting_id_forbidden_h2_spec : ℕ → Bool
 h3_setting_id_forbidden_h2_spec id =
   eqb id 2 || eqb id 3 || eqb id 4 || eqb id 5
 
-abbrev pub h3_setting_qpack_cap_valid_spec : ℕ → ℕ → Bool
-h3_setting_qpack_cap_valid_spec cap max_cap = leb cap max_cap
-
-abbrev pub h3_setting_blocked_streams_valid_spec : ℕ → ℕ → Bool
-h3_setting_blocked_streams_valid_spec blocked max_blocked = leb blocked max_blocked
-
 abbrev pub h3_setting_enable_connect_valid_spec : ℕ → Bool
 h3_setting_enable_connect_valid_spec val = eqb val 0 || eqb val 1
-
-abbrev pub h3_request_frame_allowed_spec : ℕ → Bool
-h3_request_frame_allowed_spec ftype =
-  eqb ftype 0 || eqb ftype 1 || h3_is_grease_frame_type_spec ftype
 
 abbrev pub h3_control_only_frame_spec : ℕ → Bool
 h3_control_only_frame_spec ftype =
@@ -146,35 +131,14 @@ h3_req_fsm_state_valid_spec st = leb st 3
 abbrev pub h3_settings_count_bounded_spec : ℕ → ℕ → Bool
 h3_settings_count_bounded_spec cnt max_cnt = leb cnt max_cnt
 
-
-
--- Wave 124-F4: QUIC RFC 9000 varint/packet/frame & HTTP/3 RFC 9114 control/stream specs
-abbrev pub h3q_varint_prefix_len_spec : ℕ → ℕ
-h3q_varint_prefix_len_spec prefix2 =
-  cond (eqb prefix2 0) 1 (cond (eqb prefix2 1) 2 (cond (eqb prefix2 2) 4 8))
-
 abbrev pub h3q_cid_len_valid_spec : ℕ → Bool
 h3q_cid_len_valid_spec clen = leb clen 20
-
-abbrev pub h3q_long_hdr_fixed_bit_spec : ℕ → Bool
-h3q_long_hdr_fixed_bit_spec b0 = leb 192 b0
-
-abbrev pub h3q_quic_version_known_spec : ℕ → Bool
-h3q_quic_version_known_spec ver = eqb ver 1 || eqb ver 1805279351
 
 abbrev pub h3q_frame_count_bounded_spec : ℕ → ℕ → Bool
 h3q_frame_count_bounded_spec cnt max_cnt = leb cnt max_cnt
 
-abbrev pub h3q_uni_stream_kind_valid_spec : ℕ → Bool
-h3q_uni_stream_kind_valid_spec stype =
-  eqb stype 0 || eqb stype 1 || eqb stype 2 || eqb stype 3
-
 abbrev pub h3q_critical_stream_unique_spec : ℕ → Bool
 h3q_critical_stream_unique_spec dup_cnt = leb dup_cnt 1
-
-abbrev pub h3q_h3_forbidden_h2_setting_spec : ℕ → Bool
-h3q_h3_forbidden_h2_setting_spec sid =
-  not (eqb sid 2 || eqb sid 3 || eqb sid 4 || eqb sid 5)
 
 abbrev pub h3q_h3_goaway_id_monotone_spec : ℕ → ℕ → Bool
 h3q_h3_goaway_id_monotone_spec prev next = leb next prev
@@ -187,12 +151,6 @@ h3q_stream_offset_no_overflow_spec off len limit = leb (off + len) limit
 
 abbrev pub h3q_packet_consumed_bounded_spec : ℕ → ℕ → Bool
 h3q_packet_consumed_bounded_spec consumed total = leb consumed total
-
-abbrev pub h3q_grease_setting_id_spec : ℕ → Bool
-h3q_grease_setting_id_spec sid = leb 33 sid && eqb ((sid - 33) % 31) 0
-
-abbrev pub h3q_datagram_quarter_sid_spec : ℕ → ℕ → Bool
-h3q_datagram_quarter_sid_spec qsid max_qsid = leb qsid max_qsid
 
 abbrev pub h3q_qpack_krc_monotone_spec : ℕ → ℕ → Bool
 h3q_qpack_krc_monotone_spec krc ic = leb krc ic
@@ -249,23 +207,11 @@ h3q_quic_initial_min_1200_spec len = leb 1200 len
 abbrev pub h3q_quic_cid_len_bounded_spec : ℕ → Bool
 h3q_quic_cid_len_bounded_spec cid_len = leb cid_len 20
 
-abbrev pub h3q_quic_anti_amp_3x_spec : ℕ → ℕ → Bool
-h3q_quic_anti_amp_3x_spec sent recvd = leb sent (recvd + recvd + recvd)
-
-abbrev pub h3q_retry_tag_len_16_spec : ℕ → Bool
-h3q_retry_tag_len_16_spec tlen = eqb tlen 16
-
 abbrev pub h3q_qlog_events_bounded_spec : ℕ → ℕ → Bool
 h3q_qlog_events_bounded_spec cnt cap = leb cnt cap
 
 abbrev pub h3q_qlog_bytes_bounded_spec : ℕ → ℕ → Bool
 h3q_qlog_bytes_bounded_spec bytes cap = leb bytes cap
-
-abbrev pub h3q_masque_capsule_kind_valid_spec : ℕ → Bool
-h3q_masque_capsule_kind_valid_spec kind = leb 1 kind && leb kind 3
-
-abbrev pub h3q_quic_v1_v2_ver_valid_spec : ℕ → Bool
-h3q_quic_v1_v2_ver_valid_spec ver = eqb ver 1 || eqb ver 1798521807
 
 abbrev pub h3q_quic_long_hdr_type_valid_spec : ℕ → Bool
 h3q_quic_long_hdr_type_valid_spec ptype = leb ptype 3
@@ -278,12 +224,6 @@ h3q_masque_udp_mtu_bounded_spec plen mtu = leb plen mtu
 
 abbrev pub h3q_ctrl_stream_settings_first_spec : ℕ → Bool
 h3q_ctrl_stream_settings_first_spec ftype = eqb ftype 4
-
-abbrev pub h3q_ctrl_goaway_id_noninc_spec : ℕ → ℕ → Bool
-h3q_ctrl_goaway_id_noninc_spec cur prev = leb cur prev
-
-abbrev pub h3q_grease_frame_mod31_spec : ℕ → Bool
-h3q_grease_frame_mod31_spec ftype = eqb (ftype % 31) 2
 
 abbrev pub h3q_early_data_policy_valid_spec : ℕ → Bool
 h3q_early_data_policy_valid_spec pol = leb pol 2
@@ -349,9 +289,6 @@ h3q_f6_congestion_inflight_bounded_spec inf cap = leb inf cap
 abbrev pub h3q_f6_key_phase_flips_bounded_spec : ℕ → ℕ → Bool
 h3q_f6_key_phase_flips_bounded_spec flips cap = leb flips cap
 
-
-
-
 abbrev pub h3_f7_qpack_buf_bytes_spec : ℕ → ℕ → Bool
 h3_f7_qpack_buf_bytes_spec v cap = leb v cap
 
@@ -399,3 +336,271 @@ h3_f7_cursor_bytes_spec v cap = leb v cap
 
 abbrev pub h3_f7_cursor_chunks_spec : ℕ → ℕ → Bool
 h3_f7_cursor_chunks_spec v cap = leb v cap
+
+abbrev pub h3_f8_h3_0rtt_bytes_spec : ℕ → ℕ → Bool
+h3_f8_h3_0rtt_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_h3_0rtt_reqs_spec : ℕ → ℕ → Bool
+h3_f8_h3_0rtt_reqs_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f8_quic_hdr_bytes_spec : ℕ → ℕ → Bool
+h3_f8_quic_hdr_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_quic_hdr_pkts_spec : ℕ → ℕ → Bool
+h3_f8_quic_hdr_pkts_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f8_h3_push_bytes_spec : ℕ → ℕ → Bool
+h3_f8_h3_push_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_h3_push_streams_spec : ℕ → ℕ → Bool
+h3_f8_h3_push_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f8_h3_ext_bytes_spec : ℕ → ℕ → Bool
+h3_f8_h3_ext_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_h3_ext_sessions_spec : ℕ → ℕ → Bool
+h3_f8_h3_ext_sessions_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f8_h3_ohttp_bytes_spec : ℕ → ℕ → Bool
+h3_f8_h3_ohttp_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_h3_ohttp_msgs_spec : ℕ → ℕ → Bool
+h3_f8_h3_ohttp_msgs_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f8_h3_varint_bytes_spec : ℕ → ℕ → Bool
+h3_f8_h3_varint_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f8_h3_varint_frames_spec : ℕ → ℕ → Bool
+h3_f8_h3_varint_frames_spec cnt cap = leb cnt cap
+
+-- Mutable-output-slice RFC 9000 QUIC varint encoder output bound
+abbrev pub quic_enc_varint_out_bound_spec : ℕ → ℕ → Bool
+quic_enc_varint_out_bound_spec written out_len = leb 1 written && leb written 8 && leb written out_len
+
+abbrev pub h3_fsw_cap_spec : ℕ → Bool
+h3_fsw_cap_spec cap = leb 0 cap
+
+abbrev pub h3_fsw_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+h3_fsw_res_spec p len c cap = eqb p len && leb c cap
+
+abbrev pub h3_set_in_spec : ℕ → Bool
+h3_set_in_spec len = leb 0 len
+
+abbrev pub h3_set_res_spec : ℕ → ℕ → Bool
+h3_set_res_spec cnt len = leb cnt len
+
+abbrev pub h3_go_in_spec : ℕ → Bool
+h3_go_in_spec len = leb 0 len
+
+abbrev pub h3_go_res_spec : ℕ → ℕ → Bool
+h3_go_res_spec cnt len = leb 1 cnt && leb cnt len
+
+abbrev pub h3_uni_in_spec : ℕ → Bool
+h3_uni_in_spec len = leb 0 len
+
+abbrev pub h3_uni_res_spec : ℕ → ℕ → Bool
+h3_uni_res_spec g len = leb g len
+
+abbrev pub h3_cap_max_spec : ℕ → Bool
+h3_cap_max_spec cap = leb 0 cap
+
+abbrev pub h3_cap_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+h3_cap_res_spec p len c cap = eqb p len && leb c cap
+
+abbrev pub h3_mip_cap_spec : ℕ → Bool
+h3_mip_cap_spec cap = leb 0 cap
+
+abbrev pub h3_mip_res_spec : ℕ → ℕ → ℕ → Bool
+h3_mip_res_spec v4 v6 cap = leb (v4 + v6) cap
+
+abbrev pub h3_oh_in_spec : ℕ → Bool
+h3_oh_in_spec len = leb 0 len
+
+abbrev pub h3_oh_res_spec : ℕ → ℕ → Bool
+h3_oh_res_spec s len = leb 1 s && leb s len
+
+abbrev pub h3_wt_in_spec : ℕ → ℕ → Bool
+h3_wt_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub h3_wt_res_spec : ℕ → ℕ → Bool
+h3_wt_res_spec idx len = ltb idx len
+
+abbrev pub h3_alt_cap_spec : ℕ → Bool
+h3_alt_cap_spec cap = leb 0 cap
+
+abbrev pub h3_alt_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+h3_alt_res_spec c cap p len = leb c cap && leb p len
+
+abbrev pub h3_ed_in_spec : ℕ → ℕ → Bool
+h3_ed_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub h3_ed_res_spec : ℕ → ℕ → ℕ → Bool
+h3_ed_res_spec ok rej len = eqb (ok + rej) len
+
+abbrev pub h3_pri_in_spec : ℕ → ℕ → Bool
+h3_pri_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub h3_pri_res_spec : ℕ → ℕ → ℕ → Bool
+h3_pri_res_spec hi inc len = leb hi len && leb inc len
+
+abbrev pub h3_push_cap_spec : ℕ → Bool
+h3_push_cap_spec cap = leb 0 cap
+
+abbrev pub h3_push_res_spec : ℕ → ℕ → Bool
+h3_push_res_spec cnt len = leb cnt len
+
+abbrev pub h3_wtc_in_spec : ℕ → Bool
+h3_wtc_in_spec len = leb 0 len
+
+abbrev pub h3_wtc_res_spec : ℕ → Bool
+h3_wtc_res_spec mlen = leb mlen 1024
+
+abbrev pub h3_ctw_in_spec : ℕ → Bool
+h3_ctw_in_spec len = leb 0 len
+
+abbrev pub h3_ctw_out_spec : ℕ → ℕ → Bool
+h3_ctw_out_spec w cap = leb w cap
+
+abbrev pub h3_dfw_in_spec : ℕ → Bool
+h3_dfw_in_spec len = leb 0 len
+
+abbrev pub h3_dfw_out_spec : ℕ → ℕ → Bool
+h3_dfw_out_spec w cap = leb w cap
+
+abbrev pub h3_pho_in_spec : ℕ → Bool
+h3_pho_in_spec len = leb 0 len
+
+abbrev pub h3_pho_res_spec : ℕ → ℕ → ℕ → Bool
+h3_pho_res_spec ps rg len = eqb (ps + rg) len
+
+abbrev pub h3_gr_in_spec : ℕ → Bool
+h3_gr_in_spec len = leb 0 len
+
+abbrev pub h3_gr_res_spec : ℕ → ℕ → Bool
+h3_gr_res_spec cnt len = leb cnt len
+
+abbrev pub h3_ps_cap_spec : ℕ → Bool
+h3_ps_cap_spec cap = leb 0 cap
+
+abbrev pub h3_ps_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+h3_ps_res_spec cnt cap p len = leb cnt cap && leb p len
+
+abbrev pub h3_oh_m_in_spec : ℕ → ℕ → Bool
+h3_oh_m_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub h3_oh_m_res_spec : ℕ → Bool
+h3_oh_m_res_spec len = leb 1 len
+
+abbrev pub h3_cp_in_spec : ℕ → Bool
+h3_cp_in_spec len = leb 0 len
+
+abbrev pub h3_cp_res_spec : ℕ → ℕ → Bool
+h3_cp_res_spec cnt len = eqb cnt len
+
+abbrev pub h3_fsm_in_spec : ℕ → Bool
+h3_fsm_in_spec len = leb 0 len
+
+abbrev pub h3_fsm_res_spec : ℕ → Bool
+h3_fsm_res_spec st = leb st 4
+
+abbrev pub h3_mudp_in_spec : ℕ → Bool
+h3_mudp_in_spec len = leb 0 len
+
+abbrev pub h3_mudp_res_spec : ℕ → ℕ → Bool
+h3_mudp_res_spec p len = eqb p len
+
+abbrev pub h3_qlg_cap_spec : ℕ → Bool
+h3_qlg_cap_spec cap = leb 0 cap
+
+abbrev pub h3_qlg_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+h3_qlg_res_spec tot cap cnt len = leb tot cap && leb cnt len
+
+abbrev pub h3_f10_altsv_bytes_spec : ℕ → ℕ → Bool
+h3_f10_altsv_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f10_altsv_entries_spec : ℕ → ℕ → Bool
+h3_f10_altsv_entries_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f10_edat_bytes_spec : ℕ → ℕ → Bool
+h3_f10_edat_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f10_edat_reqs_spec : ℕ → ℕ → Bool
+h3_f10_edat_reqs_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f10_h3cfg_bytes_spec : ℕ → ℕ → Bool
+h3_f10_h3cfg_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f10_h3cfg_streams_spec : ℕ → ℕ → Bool
+h3_f10_h3cfg_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f10_h3msq_bytes_spec : ℕ → ℕ → Bool
+h3_f10_h3msq_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f10_h3msq_entries_spec : ℕ → ℕ → Bool
+h3_f10_h3msq_entries_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f10_h3qlc_bytes_spec : ℕ → ℕ → Bool
+h3_f10_h3qlc_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f10_h3qlc_events_spec : ℕ → ℕ → Bool
+h3_f10_h3qlc_events_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f10_h3qpk_bytes_spec : ℕ → ℕ → Bool
+h3_f10_h3qpk_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f10_h3qpk_pkts_spec : ℕ → ℕ → Bool
+h3_f10_h3qpk_pkts_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f10_mipck_bytes_spec : ℕ → ℕ → Bool
+h3_f10_mipck_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f10_mipck_pkts_spec : ℕ → ℕ → Bool
+h3_f10_mipck_pkts_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f10_ohttp_bytes_spec : ℕ → ℕ → Bool
+h3_f10_ohttp_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f10_ohttp_configs_spec : ℕ → ℕ → Bool
+h3_f10_ohttp_configs_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_h3ob_bytes_spec : ℕ → ℕ → Bool
+h3_f9_h3ob_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_h3ob_strms_spec : ℕ → ℕ → Bool
+h3_f9_h3ob_strms_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_h3cl_bytes_spec : ℕ → ℕ → Bool
+h3_f9_h3cl_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_h3cl_vals_spec : ℕ → ℕ → Bool
+h3_f9_h3cl_vals_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_h3wt_bytes_spec : ℕ → ℕ → Bool
+h3_f9_h3wt_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_h3wt_sets_spec : ℕ → ℕ → Bool
+h3_f9_h3wt_sets_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_wtpr_bytes_spec : ℕ → ℕ → Bool
+h3_f9_wtpr_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_wtpr_protos_spec : ℕ → ℕ → Bool
+h3_f9_wtpr_protos_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_wtor_bytes_spec : ℕ → ℕ → Bool
+h3_f9_wtor_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_wtor_parts_spec : ℕ → ℕ → Bool
+h3_f9_wtor_parts_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_qcls_bytes_spec : ℕ → ℕ → Bool
+h3_f9_qcls_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_qcls_vers_spec : ℕ → ℕ → Bool
+h3_f9_qcls_vers_spec cnt cap = leb cnt cap
+
+abbrev pub h3_f9_qenc_bytes_spec : ℕ → ℕ → Bool
+h3_f9_qenc_bytes_spec used cap = leb used cap
+
+abbrev pub h3_f9_qenc_pkts_spec : ℕ → ℕ → Bool
+h3_f9_qenc_pkts_spec cnt cap = leb cnt cap

@@ -2496,3 +2496,86 @@ async fn p1_p2_zero_rtt_rejection_clears_settings_and_allows_lower_1rtt_settings
     srv_h3.close(H3ErrorCode::NoError, b"done");
     join_driver(c_uni).await;
 }
+
+#[test]
+fn zero_rtt_settings_cache_eviction_overwrite_compaction_and_error_chains() {
+    use core::error::Error as _;
+    use marbhttp_h3::{H3Error, PeerSettings, QuinnH3Error, ZeroRttSettingsCache};
+    use marbhttp_header_secure::SecureError;
+
+    // 1. Capacity 0 clamps to 1.
+    let c1 = ZeroRttSettingsCache::new(0);
+    assert!(c1.is_empty());
+    let s1 = PeerSettings::new().with_max_field_section_size(Some(1024));
+    let s2 = PeerSettings::new().with_max_field_section_size(Some(2048));
+    c1.insert("a:443", s1);
+    assert_eq!((c1.len(), c1.get("a:443")), (1, Some(s1)));
+    c1.insert("b:443", s2);
+    assert_eq!((c1.len(), c1.get("a:443"), c1.get("b:443")), (1, None, Some(s2)));
+
+    // 2. Overwrite preserves capacity & does not evict peers; remove + reinsert triggers stale queue compaction cleanly.
+    let cache = ZeroRttSettingsCache::new(3);
+    for i in 0..3u64 {
+        cache.insert(format!("o{i}:443"), PeerSettings::new().with_max_field_section_size(Some(1000 + i)));
+    }
+    assert_eq!(cache.len(), 3);
+    let updated = PeerSettings::new().with_max_field_section_size(Some(9999)).with_h3_datagram(true);
+    cache.insert("o0:443", updated);
+    assert_eq!((cache.len(), cache.get("o0:443")), (3, Some(updated)));
+    for i in 0..10u64 {
+        cache.remove("o1:443");
+        cache.insert("o1:443", PeerSettings::new().with_max_field_section_size(Some(2000 + i)));
+    }
+    assert_eq!(cache.len(), 3);
+    assert!(cache.get("o0:443").is_some() && cache.get("o1:443").is_some() && cache.get("o2:443").is_some());
+    // Inserting a 4th origin evicts the oldest live entry ("o0:443").
+    cache.insert("o3:443", s1);
+    assert_eq!((cache.len(), cache.get("o0:443"), cache.get("o3:443")), (3, None, Some(s1)));
+    cache.clear();
+    assert!(cache.is_empty());
+
+    // 3. Multi-level Error::source() chain: QuinnH3Error::H3 -> H3Error::HeaderSecurity -> SecureError.
+    let qerr = QuinnH3Error::from(H3Error::HeaderSecurity(SecureError::TooLarge));
+    let h3_src = qerr.source().expect("QuinnH3Error::H3 must expose H3Error source");
+    let sec_src = h3_src.source().expect("H3Error::HeaderSecurity must expose SecureError source");
+    assert_eq!(sec_src.downcast_ref::<SecureError>(), Some(&SecureError::TooLarge));
+    assert!(QuinnH3Error::ControlStreamNotInitialized.source().is_none());
+}
+
+#[tokio::test]
+async fn zero_rtt_confirmation_preserves_settings_and_completes_request() {
+    use marbhttp_h3::{H3Config, PeerSettings, ZeroRttPolicy};
+
+    let (_cep, _sep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+    let remembered = PeerSettings::new().with_max_field_section_size(Some(8192)).with_h3_datagram(true);
+    let srv_cfg = H3Config::new().with_max_field_section_size(16_384).with_enable_h3_datagram(true).with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent);
+    let srv_h3 = QuinnH3Connection::new_server(s_raw, srv_cfg).unwrap();
+    srv_h3.open_control_streams().await.unwrap();
+    let srv_task = tokio::spawn({
+        let h3 = srv_h3.clone();
+        async move {
+            let mut st = h3.accept_request_stream().await.unwrap();
+            let _ = st.recv_frame().await.unwrap().unwrap();
+            st.send_response(&[(b":status", b"200")], true).await.unwrap();
+        }
+    });
+
+    let cli_h3 = QuinnH3Connection::from_0rtt_with_settings(c_raw, H3Config::new().with_enable_h3_datagram(true), H3Role::Client, 1, Some(remembered)).unwrap();
+    cli_h3.open_control_streams().await.unwrap();
+    // Confirm 0-RTT (accepted == true): remembered settings remain intact for RFC 9114 §7.2.4.2 downgrade validation.
+    cli_h3.complete_0rtt(true).await.unwrap();
+    assert_eq!(cli_h3.zero_rtt_peer_settings(), Some(remembered));
+
+    let c_uni = spawn_uni(&cli_h3);
+    let mut req = cli_h3.open_request_stream().await.unwrap();
+    req.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/confirmed")], true).await.unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), req.recv_frame()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(resp, QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+    wait_peer_settings(&[&cli_h3]).await;
+    assert_eq!(cli_h3.peer_settings().max_field_section_size, Some(16_384));
+
+    srv_task.await.unwrap();
+    cli_h3.close(H3ErrorCode::NoError, b"done");
+    srv_h3.close(H3ErrorCode::NoError, b"done");
+    join_driver(c_uni).await;
+}

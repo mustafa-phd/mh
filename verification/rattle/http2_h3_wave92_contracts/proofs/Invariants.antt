@@ -2,6 +2,26 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http2_h3_wave92_contracts.crate.given use
+    w92_f10_h2_conn_role_padding_stream_state_fsm_loop-given,
+    w92_f10_h2_outbound_priority_merge_field_fsm_loop-given,
+    w92_f10_h2_sched_inline_mask_slot_seed_fsm_loop-given,
+    w92_f10_h2_webtransport_protocol_negotiate_req_fsm_loop-given,
+    w92_f10_h3_conn_state_push_trailers_wt_active_fsm_loop-given,
+    w92_f10_h3_qlog_counting_event_hot_stats_fsm_loop-given,
+    w92_f10_header_secure_wt_flow_counter_sfv_unescape_fsm_loop-given,
+    w92_f9_h2_frame_flags_priority_setting_fsm_loop-given,
+    w92_f9_h2_outbound_client_preface_modes_fsm_loop-given,
+    w92_f9_h2_sched_link_unlink_smallbuf_fsm_loop-given,
+    w92_f9_h2_settings_immutable_connect_proto_fsm_loop-given,
+    w92_f9_h3_conn_bounded_ext_decoder_inst_fsm_loop-given,
+    w92_f9_h3_conn_goaway_stream_disposition_fsm_loop-given,
+    w92_f9_h3_conn_outbound_capsule_datagram_fsm_loop-given,
+    w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop-given,
+    w92_f8_h2_h3_capsule_protocol_parity_fsm_loop-given,
+    w92_f8_h2_h3_ext_connect_head_parity_fsm_loop-given,
+    w92_f8_h2_h3_read_buf_transport_budget_fsm_loop-given,
+    w92_f8_h2_h3_hpack_qpack_dyn_evict_fsm_loop-given,
+    w92_f8_h2_h3_goaway_0rtt_graceful_fsm_loop-given,
     w92_f7_h2_h3_long_mixed_case_parity_fsm_loop-given,
     w92_f7_rfc9218_urgency_incr_map_fsm_loop-given,
     w92_f7_goaway_graceful_retry_mono_fsm_loop-given,
@@ -172,7 +192,6 @@ w92_cross_proto_target_select_fallback_fsm_loop = record {
   loop-i-measure = λ now. length now.prefs - now.i;
 }
 
-
 abbrev pub w92_f7_h2_h3_long_mixed_case_parity_fsm_loop {𝓁} : w92_f7_h2_h3_long_mixed_case_parity_fsm_loop-given {𝓁, _}
 w92_f7_h2_h3_long_mixed_case_parity_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
@@ -218,5 +237,125 @@ w92_f7_coop_poll_fairness_parity_fsm_loop = record {
 abbrev pub w92_f7_trailer_allowlist_h2_h3_fsm_loop {𝓁} : w92_f7_trailer_allowlist_h2_h3_fsm_loop-given {𝓁, _}
 w92_f7_trailer_allowlist_h2_h3_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop {𝓁} : w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop-given {𝓁, _}
+w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f8_h2_h3_capsule_protocol_parity_fsm_loop {𝓁} : w92_f8_h2_h3_capsule_protocol_parity_fsm_loop-given {𝓁, _}
+w92_f8_h2_h3_capsule_protocol_parity_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f8_h2_h3_ext_connect_head_parity_fsm_loop {𝓁} : w92_f8_h2_h3_ext_connect_head_parity_fsm_loop-given {𝓁, _}
+w92_f8_h2_h3_ext_connect_head_parity_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f8_h2_h3_read_buf_transport_budget_fsm_loop {𝓁} : w92_f8_h2_h3_read_buf_transport_budget_fsm_loop-given {𝓁, _}
+w92_f8_h2_h3_read_buf_transport_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f8_h2_h3_hpack_qpack_dyn_evict_fsm_loop {𝓁} : w92_f8_h2_h3_hpack_qpack_dyn_evict_fsm_loop-given {𝓁, _}
+w92_f8_h2_h3_hpack_qpack_dyn_evict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f8_h2_h3_goaway_0rtt_graceful_fsm_loop {𝓁} : w92_f8_h2_h3_goaway_0rtt_graceful_fsm_loop-given {𝓁, _}
+w92_f8_h2_h3_goaway_0rtt_graceful_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f10_h2_conn_role_padding_stream_state_fsm_loop {𝓁} : w92_f10_h2_conn_role_padding_stream_state_fsm_loop-given {𝓁, _}
+w92_f10_h2_conn_role_padding_stream_state_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f10_h2_outbound_priority_merge_field_fsm_loop {𝓁} : w92_f10_h2_outbound_priority_merge_field_fsm_loop-given {𝓁, _}
+w92_f10_h2_outbound_priority_merge_field_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f10_h2_sched_inline_mask_slot_seed_fsm_loop {𝓁} : w92_f10_h2_sched_inline_mask_slot_seed_fsm_loop-given {𝓁, _}
+w92_f10_h2_sched_inline_mask_slot_seed_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f10_h2_webtransport_protocol_negotiate_req_fsm_loop {𝓁} : w92_f10_h2_webtransport_protocol_negotiate_req_fsm_loop-given {𝓁, _}
+w92_f10_h2_webtransport_protocol_negotiate_req_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f10_h3_conn_state_push_trailers_wt_active_fsm_loop {𝓁} : w92_f10_h3_conn_state_push_trailers_wt_active_fsm_loop-given {𝓁, _}
+w92_f10_h3_conn_state_push_trailers_wt_active_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f10_h3_qlog_counting_event_hot_stats_fsm_loop {𝓁} : w92_f10_h3_qlog_counting_event_hot_stats_fsm_loop-given {𝓁, _}
+w92_f10_h3_qlog_counting_event_hot_stats_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f10_header_secure_wt_flow_counter_sfv_unescape_fsm_loop {𝓁} : w92_f10_header_secure_wt_flow_counter_sfv_unescape_fsm_loop-given {𝓁, _}
+w92_f10_header_secure_wt_flow_counter_sfv_unescape_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f9_h2_frame_flags_priority_setting_fsm_loop {𝓁} : w92_f9_h2_frame_flags_priority_setting_fsm_loop-given {𝓁, _}
+w92_f9_h2_frame_flags_priority_setting_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f9_h2_outbound_client_preface_modes_fsm_loop {𝓁} : w92_f9_h2_outbound_client_preface_modes_fsm_loop-given {𝓁, _}
+w92_f9_h2_outbound_client_preface_modes_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f9_h2_sched_link_unlink_smallbuf_fsm_loop {𝓁} : w92_f9_h2_sched_link_unlink_smallbuf_fsm_loop-given {𝓁, _}
+w92_f9_h2_sched_link_unlink_smallbuf_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f9_h2_settings_immutable_connect_proto_fsm_loop {𝓁} : w92_f9_h2_settings_immutable_connect_proto_fsm_loop-given {𝓁, _}
+w92_f9_h2_settings_immutable_connect_proto_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f9_h3_conn_bounded_ext_decoder_inst_fsm_loop {𝓁} : w92_f9_h3_conn_bounded_ext_decoder_inst_fsm_loop-given {𝓁, _}
+w92_f9_h3_conn_bounded_ext_decoder_inst_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f9_h3_conn_goaway_stream_disposition_fsm_loop {𝓁} : w92_f9_h3_conn_goaway_stream_disposition_fsm_loop-given {𝓁, _}
+w92_f9_h3_conn_goaway_stream_disposition_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w92_f9_h3_conn_outbound_capsule_datagram_fsm_loop {𝓁} : w92_f9_h3_conn_outbound_capsule_datagram_fsm_loop-given {𝓁, _}
+w92_f9_h3_conn_outbound_capsule_datagram_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

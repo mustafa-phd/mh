@@ -4028,4 +4028,115 @@ mod api_parity {
             assert!(ds.header_scratch().iter().any(|(k, v)| k == b"x-custom-header-23" && v == b"value-23"));
         }
     }
+
+    #[test]
+    fn over64b_mixed_case_custom_headers_validated_encoded_and_enforced_against_max_field_section_size() {
+        use marbhttp_h3::{H3Setting, H3SettingId};
+        use marbhttp_header_secure::{HeaderMap, RequestHead, ResponseHead, SecureConfig, SecureError};
+
+        // 1. >64B mixed-case custom header names (65B, 128B, 200B) are never dropped on request, response, or trailer paths.
+        let wide_sec = SecureConfig::new().with_max_name(256).with_max_headers(64);
+        let cfg = crate::common::h3_cfg().with_header_security(wide_sec).with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+        let (mut cli, mut srv) = exchange_ctrl(cfg);
+        let names: Vec<Vec<u8>> = [65usize, 128, 200]
+            .into_iter()
+            .map(|n| {
+                let mut b = b"X-Mixed-".to_vec();
+                while b.len() < n {
+                    b.push(if b.len().is_multiple_of(2) { b'A' } else { b'z' });
+                }
+                b
+            })
+            .collect();
+        let mut req = RequestHead::new(b"GET", b"/over64").unwrap();
+        for (idx, name) in names.iter().enumerate() {
+            req.headers_mut().append(name.as_slice(), format!("v-{idx}").as_bytes()).unwrap();
+        }
+        // Push past the 256B stack lowercase scratch to force encode_header_map_slow.
+        for i in 0..16usize {
+            req.headers_mut().append(format!("X-Extra-Upper-{i:02}").as_bytes(), b"ok").unwrap();
+        }
+        let (mut wire, mut enc) = (Vec::new(), Vec::new());
+        cli.encode_request_head(0, &req, b"https", Some(b"over64.example"), &mut wire, Some(&mut enc)).unwrap();
+        if !enc.is_empty() {
+            srv.feed_qpack_encoder_stream(&enc).unwrap();
+        }
+        assert!(matches!(srv.feed_request_frame(0, &wire, false).unwrap().0, H3Event::RequestHeaders { stream_id: 0, .. }));
+        for (idx, name) in names.iter().enumerate() {
+            let lower = name.to_ascii_lowercase();
+            let val = format!("v-{idx}");
+            assert!(srv.header_scratch().iter().any(|(k, v)| k == lower.as_slice() && v == val.as_bytes()), "missing >64B header len={}", name.len());
+        }
+
+        // 2. Outbound validation MUST reject a >64B mixed-case custom header exceeding SecureConfig::max_name (never silently drop it).
+        let tight_sec = SecureConfig::new().with_max_name(80);
+        let (mut c_tight, _s_tight) = exchange_ctrl(crate::common::h3_cfg().with_header_security(tight_sec));
+        let mut too_long_req = RequestHead::new(b"GET", b"/reject").unwrap();
+        let name_96 = [b"X-".as_slice(), &[b'M'; 94]].concat();
+        too_long_req.headers_mut().append(name_96.as_slice(), b"v").unwrap();
+        for i in 0..16usize {
+            too_long_req.headers_mut().append(format!("X-Pad-Upper-{i:02}").as_bytes(), b"p").unwrap();
+        }
+        assert_eq!(c_tight.encode_request_head(0, &too_long_req, b"https", Some(b"t.example"), &mut Vec::new(), None), Err(H3Error::HeaderSecurity(SecureError::TooLarge)));
+
+        // 3. Peer SETTINGS_MAX_FIELD_SECTION_SIZE MUST count >64B mixed-case custom headers and return FieldSectionTooLarge.
+        let (mut c_lim, mut s_lim) = exchange_ctrl(crate::common::h3_cfg().with_header_security(wide_sec));
+        let mut lim_settings = Vec::new();
+        marbhttp_h3::encode_h3_settings(&[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 300 }], &mut lim_settings).unwrap();
+        let (mut c_lim2, mut s_lim2) =
+            (H3Connection::new_client_established(crate::common::h3_cfg().with_header_security(wide_sec)), H3Connection::new_established(crate::common::h3_cfg().with_header_security(wide_sec)));
+        let _ = (&mut c_lim, &mut s_lim);
+        c_lim2.feed_control_frame(&lim_settings).unwrap();
+        s_lim2.feed_control_frame(&lim_settings).unwrap();
+        let mut resp = ResponseHead::new(200).unwrap();
+        let big_mixed = [b"X-Long-Mixed-".as_slice(), &[b'Q'; 180]].concat();
+        resp.headers_mut().append(big_mixed.as_slice(), [b'v'; 120]).unwrap();
+        for i in 0..4usize {
+            resp.headers_mut().append(format!("X-More-Upper-{i:02}").as_bytes(), b"x").unwrap();
+        }
+        assert_eq!(s_lim2.encode_response_head(0, &resp, &mut Vec::new(), None), Err(H3Error::FieldSectionTooLarge));
+
+        // 4. Trailers slow-path also lowercases and validates >64B mixed-case headers.
+        let mut trailers = HeaderMap::new();
+        let tr_name = [b"X-Trailer-Mixed-".as_slice(), &[b'Z'; 72]].concat();
+        trailers.append(tr_name.as_slice(), b"digest-ok").unwrap();
+        for i in 0..16usize {
+            trailers.append(format!("X-Tr-Pad-{i:02}").as_bytes(), b"1").unwrap();
+        }
+        let mut twire = Vec::new();
+        cli.encode_trailers_map(0, &trailers, &mut twire, None).unwrap();
+        assert!(matches!(srv.feed_request_frame(0, &twire, true).unwrap().0, H3Event::Trailers { stream_id: 0 }));
+        assert!(srv.header_scratch().iter().any(|(k, v)| k == tr_name.to_ascii_lowercase().as_slice() && v == b"digest-ok"));
+    }
+
+    #[test]
+    fn h3_error_source_chain_and_zero_rtt_replay_safety_matrix() {
+        use core::error::Error as _;
+        use marbhttp_h3::{EncryptionLevel, ZeroRttPolicy};
+        use marbhttp_header_secure::SecureError;
+
+        // 1. H3Error::source() preserves inner SecureError while non-wrapping variants return None.
+        let wrapped = H3Error::HeaderSecurity(SecureError::TooLarge);
+        let src = wrapped.source().expect("HeaderSecurity must expose SecureError source");
+        assert_eq!(src.downcast_ref::<SecureError>(), Some(&SecureError::TooLarge));
+        assert!(H3Error::FieldSectionTooLarge.source().is_none());
+        assert!(H3Error::ZeroRttReplayRejected.source().is_none());
+
+        // 2. Server 0-RTT replay-safety across RejectNonIdempotent and Disabled.
+        let mut cli = H3Connection::new_client_established(crate::common::h3_cfg());
+        let (mut get_wire, mut post_wire) = (Vec::new(), Vec::new());
+        cli.encode_headers(0, &req4(b"GET", b"0rtt.example", b"/safe"), &mut get_wire, None).unwrap();
+        cli.encode_headers(4, &req4(b"POST", b"0rtt.example", b"/mutate"), &mut post_wire, None).unwrap();
+        let zrtt = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: b"1234", scid: b"5678", payload_len: 100, pn_len: 2 };
+
+        let mut srv_safe = H3Connection::new(crate::common::h3_cfg().with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent));
+        srv_safe.lifecycle_mut().on_zero_rtt_packet(&zrtt).unwrap();
+        assert!(matches!(srv_safe.feed_request_frame(0, &get_wire, true).unwrap().0, H3Event::RequestHeaders { level: EncryptionLevel::ZeroRtt, .. }));
+        let err = srv_safe.feed_request_frame(4, &post_wire, true).unwrap_err();
+        assert_eq!(err, H3Error::ZeroRttReplayRejected);
+        assert!(err.is_retryable_request_error());
+
+        let mut srv_dis = H3Connection::new(crate::common::h3_cfg().with_zero_rtt_policy(ZeroRttPolicy::Disabled));
+        assert_eq!(srv_dis.lifecycle_mut().on_zero_rtt_packet(&zrtt), Err(H3Error::ZeroRttReplayRejected));
+    }
 }

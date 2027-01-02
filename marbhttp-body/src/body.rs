@@ -1315,7 +1315,9 @@ mod alloc_pull {
         }
     }
 }
+#[cfg(feature = "std")]
+pub(crate) use alloc_pull::PullRefillError;
 #[cfg(feature = "alloc")]
 pub use alloc_pull::ReplayBody;
 #[cfg(feature = "alloc")]
-pub(crate) use alloc_pull::{BodyPullBuf, PullByteSource, PullRefillError};
+pub(crate) use alloc_pull::{BodyPullBuf, PullByteSource};

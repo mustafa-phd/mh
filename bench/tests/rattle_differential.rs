@@ -6233,3 +6233,1151 @@ fn diff_wave124_f6_hpack_qpack_h2_h3_quic_transport_wave92() {
     assert!(rt_h3t::h3t_f6_quic_cid_rotation_stateless_reset_migration_fsm_loop(&[0, 3], &[1, 0], &[0, 2], 8, 8).is_some());
     assert!(rt_h3t::h3t_f6_h3_control_stream_settings_goaway_fsm_loop(&[0, 1], &[0, 8], 16, 16).is_some());
 }
+
+type F7FiveArgFsm = fn(&[u8], &[usize], &[usize], usize, usize) -> Option<(usize, usize, usize)>;
+
+fn assert_f7_five_arg_fsm(f: F7FiveArgFsm, name: &str) {
+    let ok = f(&[0, 1, 2, 3, 4, 5], &[64, 32, 16, 8, 12, 0], &[4, 8, 2, 4, 4, 0], 1024, 128);
+    assert!(ok.is_some(), "{name}: valid 6-step FSM sequence must succeed");
+    assert_eq!(f(&[1], &[16], &[4], 1024, 128), None, "{name}: op 1 before phase init must reject");
+    assert_eq!(f(&[0, 0], &[2048, 1], &[0, 0], 1024, 128), None, "{name}: primary cap overflow must reject");
+    assert_eq!(f(&[0, 5, 1], &[16, 0, 8], &[0, 0, 4], 1024, 128), None, "{name}: op after EOF close must reject");
+    assert_eq!(f(&[6], &[1], &[1], 1024, 128), None, "{name}: invalid opcode > 5 must reject");
+}
+
+#[test]
+fn diff_wave124_f7_anti_smuggling_fsm_kernels() {
+    use rattle::anti_smuggling_contracts as rt;
+
+    assert!(rt::smug_f7_head_crlf_leading_empty_fsm_loop(&[0, 1, 2, 4], &[2, 16, 12, 2], 2).is_some());
+    assert_eq!(rt::smug_f7_head_crlf_leading_empty_fsm_loop(&[0, 0, 0], &[2, 2, 2], 2), None);
+    assert_eq!(rt::smug_f7_head_crlf_leading_empty_fsm_loop(&[2], &[12], 2), None);
+
+    assert!(rt::smug_f7_method_long_name_underscore_fsm_loop(&[0, 1, 2], &[3, 16, 70], &[0, 0, 0], 128).is_some());
+    assert_eq!(rt::smug_f7_method_long_name_underscore_fsm_loop(&[0], &[3], &[1], 128), None);
+    assert_eq!(rt::smug_f7_method_long_name_underscore_fsm_loop(&[2], &[32], &[0], 128), None);
+
+    assert!(rt::smug_f7_finish_framing_cl_te_matrix_fsm_loop(&[0, 0, 3], &[64, 64, 0], 200, 1024).is_some());
+    assert_eq!(rt::smug_f7_finish_framing_cl_te_matrix_fsm_loop(&[0, 0], &[64, 32], 200, 1024), None);
+    assert_eq!(rt::smug_f7_finish_framing_cl_te_matrix_fsm_loop(&[0, 1], &[64, 0], 200, 1024), None);
+
+    assert!(rt::smug_f7_trailing_crlf_eol_boundary_fsm_loop(&[0, 2], &[16, 2], 64).is_some());
+    assert_eq!(rt::smug_f7_trailing_crlf_eol_boundary_fsm_loop(&[2, 0], &[2, 8], 64), None);
+
+    assert!(rt::smug_f7_check_hdr_bounds_overflow_fsm_loop(&[4, 10], &[12, 24], 256, 8, 64, 128).is_some());
+    assert_eq!(rt::smug_f7_check_hdr_bounds_overflow_fsm_loop(&[0], &[4], 64, 8, 64, 128), None);
+
+    assert!(rt::smug_f7_scan_trusted_headers_parity_fsm_loop(&[0, 1, 2], &[12, 16, 20], 8).is_some());
+    assert_eq!(rt::smug_f7_scan_trusted_headers_parity_fsm_loop(&[1, 1], &[12, 12], 8), None);
+}
+
+#[test]
+fn diff_wave124_f7_body_codecs_lz77_fsm_kernels() {
+    use rattle::body_codecs_lz77_contracts as rt;
+
+    assert!(rt::lz_f7_zstd_fse_normalize_table_fsm_loop(&[4, 1, 11], &[0, 1, 0], 4).is_some());
+    assert_eq!(rt::lz_f7_zstd_fse_normalize_table_fsm_loop(&[20], &[0], 4), None);
+
+    assert!(rt::lz_f7_zstd_repeat_offset_seq_fsm_loop(&[0, 1, 2, 3], &[8, 0, 0, 0], &[4, 0, 2, 1], 16).is_some());
+    assert_eq!(rt::lz_f7_zstd_repeat_offset_seq_fsm_loop(&[0], &[0], &[1], 16), None);
+
+    assert!(rt::lz_f7_zstd_huff_4stream_weights_fsm_loop(&[0, 0, 1, 2], &[4, 3, 128, 0]).is_some());
+    assert_eq!(rt::lz_f7_zstd_huff_4stream_weights_fsm_loop(&[0], &[12]), None);
+
+    assert!(rt::lz_f7_brotli_prefix_arena_mtf_fsm_loop(&[0, 1, 2], &[8, 4, 3], 64).is_some());
+    assert_eq!(rt::lz_f7_brotli_prefix_arena_mtf_fsm_loop(&[0], &[128], 64), None);
+
+    assert!(rt::lz_f7_brotli_wbits_dict_xform_fsm_loop(&[0, 1, 2], &[16, 12, 8], 16).is_some());
+    assert_eq!(rt::lz_f7_brotli_wbits_dict_xform_fsm_loop(&[0], &[9], 16), None);
+
+    assert!(rt::lz_f7_deflate_lz77_crc_adler_fsm_loop(&[0, 1, 2], &[16, 4, 0], &[0, 4, 0], 128).is_some());
+    assert_eq!(rt::lz_f7_deflate_lz77_crc_adler_fsm_loop(&[1], &[4], &[4], 128), None);
+}
+
+#[test]
+fn diff_wave124_f7_body_decompression_fsm_kernels() {
+    use rattle::body_decompression_contracts as rt;
+
+    assert_f7_five_arg_fsm(rt::dec_f7_zstd_window_log_bomb_guard_fsm_loop, "dec_f7_zstd_window_log_bomb_guard_fsm_loop");
+    assert_f7_five_arg_fsm(rt::dec_f7_zstd_formatted_dict_entropy_fsm_loop, "dec_f7_zstd_formatted_dict_entropy_fsm_loop");
+    assert_f7_five_arg_fsm(rt::dec_f7_zstd_xxh64_frame_checksum_fsm_loop, "dec_f7_zstd_xxh64_frame_checksum_fsm_loop");
+    assert_f7_five_arg_fsm(rt::dec_f7_brotli_ring_metablock_bomb_fsm_loop, "dec_f7_brotli_ring_metablock_bomb_fsm_loop");
+    assert_f7_five_arg_fsm(rt::dec_f7_brotli_shared_dict_prefix_fsm_loop, "dec_f7_brotli_shared_dict_prefix_fsm_loop");
+    assert_f7_five_arg_fsm(rt::dec_f7_deflate_gzip_trailer_crc_fsm_loop, "dec_f7_deflate_gzip_trailer_crc_fsm_loop");
+    assert_f7_five_arg_fsm(rt::dec_f7_multilayer_encoding_stack_fsm_loop, "dec_f7_multilayer_encoding_stack_fsm_loop");
+    assert_f7_five_arg_fsm(rt::dec_f7_zstd_brotli_win_clamp_fsm_loop, "dec_f7_zstd_brotli_win_clamp_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f7_chunked_body_fsm_kernels() {
+    use rattle::chunked_body_contracts as rt;
+
+    assert!(rt::chk_f7_chunked_hex_ext_budget_fsm_loop(&[0, 1, 2, 3, 4], &[4, 8, 4, 4, 0], 1024, 4).is_some());
+    assert_eq!(rt::chk_f7_chunked_hex_ext_budget_fsm_loop(&[0], &[16], 1024, 4), None);
+
+    assert!(rt::chk_f7_trailer_section_cap_fsm_loop(&[0, 1, 2, 3], &[0, 12, 16, 2], 8, 128).is_some());
+    assert_eq!(rt::chk_f7_trailer_section_cap_fsm_loop(&[1], &[12], 8, 128), None);
+
+    assert!(rt::chk_f7_sse_multiline_retry_id_fsm_loop(&[0, 1, 2, 3, 4], &[16, 8, 4, 1000, 0], 8, 256).is_some());
+    assert_eq!(rt::chk_f7_sse_multiline_retry_id_fsm_loop(&[0], &[0], 8, 256), None);
+
+    assert!(rt::chk_f7_ndjson_swar_delim_record_fsm_loop(&[0, 1, 2, 4], &[3, 16, 1, 0], 8, 128).is_some());
+    assert_eq!(rt::chk_f7_ndjson_swar_delim_record_fsm_loop(&[0], &[2], 8, 128), None);
+
+    assert!(rt::chk_f7_transcode_plan_pipeline_fsm_loop(&[0, 1, 2, 3], &[1, 16, 8, 4], 128).is_some());
+    assert_eq!(rt::chk_f7_transcode_plan_pipeline_fsm_loop(&[0], &[5], 128), None);
+
+    assert!(rt::chk_f7_limited_body_exact_drain_fsm_loop(&[16, 32, 0], &[0, 0, 1], 64).is_some());
+    assert_eq!(rt::chk_f7_limited_body_exact_drain_fsm_loop(&[128], &[0], 64), None);
+}
+
+#[test]
+fn diff_wave124_f7_cookie_binary_http_arena_fsm_kernels() {
+    use rattle::cookie_binary_http_arena_contracts as rt;
+
+    assert!(rt::cba_f7_cookie_jar_prefix_evict_fsm_loop(&[0, 1, 2, 3], &[32, 48, 24, 24], &[0, 3, 1, 0], 8, 512).is_some());
+    assert_eq!(rt::cba_f7_cookie_jar_prefix_evict_fsm_loop(&[1], &[32], &[1], 8, 512), None);
+
+    let mut tp_ops = Vec::with_capacity(28);
+    let mut tp_vals = Vec::with_capacity(28);
+    tp_ops.push(0);
+    tp_vals.push(0);
+    for _ in 0..16 {
+        tp_ops.push(1);
+        tp_vals.push(0x11);
+    }
+    tp_ops.push(2);
+    tp_vals.push(0);
+    for _ in 0..8 {
+        tp_ops.push(3);
+        tp_vals.push(0x22);
+    }
+    tp_ops.push(4);
+    tp_vals.push(1);
+    assert!(rt::cba_f7_traceparent_swar_hex_fsm_loop(&tp_ops, &tp_vals).is_some());
+    assert_eq!(rt::cba_f7_traceparent_swar_hex_fsm_loop(&[0], &[255]), None);
+
+    assert!(rt::cba_f7_server_timing_metric_dur_fsm_loop(&[0, 1, 2, 3], &[0, 125, 0, 0], 8, 10_000).is_some());
+    assert_eq!(rt::cba_f7_server_timing_metric_dur_fsm_loop(&[1], &[10], 8, 10_000), None);
+
+    assert!(rt::cba_f7_trailer_allowlist_filter_fsm_loop(&[0, 1, 2], &[0, 1, 0], &[1, 0, 1]).is_some());
+    assert_eq!(rt::cba_f7_trailer_allowlist_filter_fsm_loop(&[3], &[0], &[0]), None);
+
+    assert!(rt::cba_f7_bytesink_bounded_staging_fsm_loop(&[16, 32, 8], &[0, 1, 0], 64).is_some());
+    assert_eq!(rt::cba_f7_bytesink_bounded_staging_fsm_loop(&[128], &[0], 64), None);
+
+    assert!(rt::cba_f7_bhttp_indeterminate_chunk_fsm_loop(&[0, 1, 2, 3], &[32, 64, 0, 16], 8, 512).is_some());
+    assert_eq!(rt::cba_f7_bhttp_indeterminate_chunk_fsm_loop(&[1], &[16], 8, 512), None);
+}
+
+#[test]
+fn diff_wave124_f7_digest_timeout_streaming_fsm_kernels() {
+    use rattle::digest_timeout_streaming_contracts as rt;
+
+    assert!(rt::dts_f7_want_content_digest_negotiate_fsm_loop(&[0, 1], &[8, 5]).is_some());
+    assert_eq!(rt::dts_f7_want_content_digest_negotiate_fsm_loop(&[0], &[11]), None);
+
+    assert!(rt::dts_f7_digest_verifier_streaming_fsm_loop(&[0, 1, 2], &[32, 64, 0], 1024).is_some());
+    assert_eq!(rt::dts_f7_digest_verifier_streaming_fsm_loop(&[0], &[16], 1024), None);
+
+    assert!(rt::dts_f7_body_timeout_guard_deadline_fsm_loop(&[0, 1, 2], &[100, 200, 50], 500, 2000).is_some());
+    assert_eq!(rt::dts_f7_body_timeout_guard_deadline_fsm_loop(&[0], &[600], 500, 2000), None);
+
+    assert!(rt::dts_f7_slowloris_min_rate_window_fsm_loop(&[512, 2048], &[1, 2], 500, 1).is_some());
+    assert_eq!(rt::dts_f7_slowloris_min_rate_window_fsm_loop(&[10, 10], &[1, 2], 500, 1), None);
+
+    assert!(rt::dts_f7_streaming_backpressure_window_fsm_loop(&[0, 0, 1], &[32, 40, 40], 128, 64).is_some());
+    assert_eq!(rt::dts_f7_streaming_backpressure_window_fsm_loop(&[1], &[16], 128, 64), None);
+
+    assert!(rt::dts_f7_constant_time_digest_eq_fsm_loop(&[1, 2, 3, 4], &[1, 2, 3, 4]).is_some());
+    assert_eq!(rt::dts_f7_constant_time_digest_eq_fsm_loop(&[1, 2, 3, 4], &[1, 2, 3, 5]), None);
+}
+
+#[test]
+fn diff_wave124_f7_h3_transport_quic_fsm_kernels() {
+    use rattle::h3_transport_quic_contracts as rt;
+
+    assert_f7_five_arg_fsm(rt::h3t_f7_gso_gro_mtu_batching_fsm_loop, "h3t_f7_gso_gro_mtu_batching_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3t_f7_flush_bidi_prio_queue_fsm_loop, "h3t_f7_flush_bidi_prio_queue_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3t_f7_masque_ip_capsule_addr_fsm_loop, "h3t_f7_masque_ip_capsule_addr_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3t_f7_masque_route_range_adv_fsm_loop, "h3t_f7_masque_route_range_adv_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3t_f7_masque_udp_ip_dgram_fsm_loop, "h3t_f7_masque_udp_ip_dgram_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3t_f7_masque_proxy_status_swar_fsm_loop, "h3t_f7_masque_proxy_status_swar_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3t_f7_accum_prefix_collect_bound_fsm_loop, "h3t_f7_accum_prefix_collect_bound_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3t_f7_connect_ip_session_ttl_fsm_loop, "h3t_f7_connect_ip_session_ttl_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f7_header_compression_fsm_kernels() {
+    use rattle::header_compression_contracts as rt;
+
+    assert_f7_five_arg_fsm(rt::hc_f7_hpack_deccache_wire_sig_fsm_loop, "hc_f7_hpack_deccache_wire_sig_fsm_loop");
+    assert_f7_five_arg_fsm(rt::hc_f7_hpack_dyn_table_evict_fsm_loop, "hc_f7_hpack_dyn_table_evict_fsm_loop");
+    assert_f7_five_arg_fsm(rt::hc_f7_hpack_streaming_int_item_fsm_loop, "hc_f7_hpack_streaming_int_item_fsm_loop");
+    assert_f7_five_arg_fsm(rt::hc_f7_hpack_lit_classify_meta_fsm_loop, "hc_f7_hpack_lit_classify_meta_fsm_loop");
+    assert_f7_five_arg_fsm(rt::hc_f7_hpack_enc_bloom_sigs_fsm_loop, "hc_f7_hpack_enc_bloom_sigs_fsm_loop");
+    assert_f7_five_arg_fsm(rt::hc_f7_qpack_long_mixed_case_fallback_fsm_loop, "hc_f7_qpack_long_mixed_case_fallback_fsm_loop");
+    assert_f7_five_arg_fsm(rt::hc_f7_qpack_never_indexed_mode_fsm_loop, "hc_f7_qpack_never_indexed_mode_fsm_loop");
+    assert_f7_five_arg_fsm(rt::hc_f7_qpack_dyn_ref_static_exact_fsm_loop, "hc_f7_qpack_dyn_ref_static_exact_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f7_header_contracts_fsm_kernels() {
+    use rattle::header_contracts as rt;
+
+    assert!(rt::hdr_f7_span_line_meta_parity_fsm_loop(&[0, 1, 3, 4], &[2, 16, 12, 2], &[0, 0, 0, 0], 64).is_some());
+    assert_eq!(rt::hdr_f7_span_line_meta_parity_fsm_loop(&[2], &[16], &[99], 64), None);
+
+    assert!(rt::hdr_f7_compat_initbuf_restore_fsm_loop(&[0, 1, 2, 4], &[0, 4, 0, 2], 16).is_some());
+    assert_eq!(rt::hdr_f7_compat_initbuf_restore_fsm_loop(&[1], &[4], 16), None);
+
+    assert!(rt::hdr_f7_parse_cursor_resume_fsm_loop(&[0, 1, 3, 4], &[16, 12, 2, 0], 64, 8).is_some());
+    assert_eq!(rt::hdr_f7_parse_cursor_resume_fsm_loop(&[1], &[12], 64, 8), None);
+
+    assert!(rt::hdr_f7_method_version_status_fsm_loop(&[0, 1], &[3, 8], &[1, 0]).is_some());
+    assert_eq!(rt::hdr_f7_method_version_status_fsm_loop(&[0], &[2], &[1]), None);
+
+    assert!(rt::hdr_f7_secure_native_packed_bounds_fsm_loop(&[0, 1, 2], &[32, 48, 48], &[2, 1, 0], 128, 16).is_some());
+    assert_eq!(rt::hdr_f7_secure_native_packed_bounds_fsm_loop(&[0], &[256], &[1], 128, 16), None);
+
+    assert!(rt::hdr_f7_secure_batch_core_drain_fsm_loop(&[0, 1, 2], &[32, 16, 0], 128, 8).is_some());
+    assert_eq!(rt::hdr_f7_secure_batch_core_drain_fsm_loop(&[2], &[0], 128, 8), None);
+}
+
+#[test]
+fn diff_wave124_f7_header_secure_auth_sig_fsm_kernels() {
+    use rattle::header_secure_auth_sig_contracts as rt;
+
+    assert!(rt::auth_f7_branchless_scan_fused_masked_fsm_loop(&[0, 1, 3], &[0, 64, 0], false, 1024).is_some());
+    assert_eq!(rt::auth_f7_branchless_scan_fused_masked_fsm_loop(&[0, 0], &[0, 0], false, 1024), None);
+
+    assert!(rt::auth_f7_framing_try_fast_apply_cold_fsm_loop(&[0, 1, 3], &[0, 64, 1], 8, 1024).is_some());
+    assert_eq!(rt::auth_f7_framing_try_fast_apply_cold_fsm_loop(&[1, 2], &[64, 0], 8, 1024), None);
+
+    assert!(rt::auth_f7_ohttp_key_config_encap_fsm_loop(&[0, 1, 2, 3], &[12, 4, 16, 24], 256, 8).is_some());
+    assert_eq!(rt::auth_f7_ohttp_key_config_encap_fsm_loop(&[1], &[4], 256, 8), None);
+
+    assert!(rt::auth_f7_proxy_status_sfv_token_fsm_loop(&[0, 1, 2, 4], &[8, 12, 16, 0], 8).is_some());
+    assert_eq!(rt::auth_f7_proxy_status_sfv_token_fsm_loop(&[1], &[12], 8), None);
+
+    assert!(rt::auth_f7_http_auth_challenge_token68_fsm_loop(&[0, 1, 3], &[6, 16, 1], 8, 64).is_some());
+    assert_eq!(rt::auth_f7_http_auth_challenge_token68_fsm_loop(&[1], &[16], 8, 64), None);
+
+    assert!(rt::auth_f7_sig_crypto_block_zeroize_fsm_loop(&[0, 1, 2, 3], &[0, 32, 0, 0], 64).is_some());
+    assert_eq!(rt::auth_f7_sig_crypto_block_zeroize_fsm_loop(&[0, 1], &[0, 32], 64), None);
+}
+
+#[test]
+fn diff_wave124_f7_http1_framing_fsm_kernels() {
+    use rattle::http1_framing_contracts as rt;
+
+    assert!(rt::h1_f7_conn_keepalive_close_fsm_loop(&[0, 1, 2], &[1, 1, 1], &[0, 1, 2]).is_some());
+    assert_eq!(rt::h1_f7_conn_keepalive_close_fsm_loop(&[0, 0], &[1, 1], &[2, 0]), None);
+
+    assert!(rt::h1_f7_interim_1xx_upgrade_101_fsm_loop(&[100, 103, 200], &[0, 0, 0], 4).is_some());
+    assert_eq!(rt::h1_f7_interim_1xx_upgrade_101_fsm_loop(&[101], &[0], 4), None);
+
+    assert!(rt::h1_f7_head_204_304_zero_body_fsm_loop(&[200, 204, 304], &[1, 0, 0], &[0, 0, 0]).is_some());
+    assert_eq!(rt::h1_f7_head_204_304_zero_body_fsm_loop(&[204], &[0], &[1]), None);
+
+    assert!(rt::h1_f7_expect_100_continue_gate_fsm_loop(&[0, 1, 0, 2], &[0, 128, 0, 0], 4).is_some());
+    assert_eq!(rt::h1_f7_expect_100_continue_gate_fsm_loop(&[1], &[0], 4), None);
+
+    assert!(rt::h1_f7_websocket_handshake_ext_fsm_loop(&[0, 1, 2, 3, 4, 5], &[24, 13, 0, 16, 8, 0], 4).is_some());
+    assert_eq!(rt::h1_f7_websocket_handshake_ext_fsm_loop(&[0], &[16], 4), None);
+
+    assert!(rt::h1_f7_pipeline_boundary_isolation_fsm_loop(&[0, 2, 1, 2], &[0, 0, 64, 0], 4).is_some());
+    assert_eq!(rt::h1_f7_pipeline_boundary_isolation_fsm_loop(&[2], &[0], 4), None);
+}
+
+#[test]
+fn diff_wave124_f7_http2_contracts_fsm_kernels() {
+    use rattle::http2_contracts as rt;
+
+    assert_f7_five_arg_fsm(rt::h2_f7_tokio_read_buf_hard_cap_fsm_loop, "h2_f7_tokio_read_buf_hard_cap_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h2_f7_coop_per_poll_budget_fsm_loop, "h2_f7_coop_per_poll_budget_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h2_f7_priority_sched_bucket_pack_fsm_loop, "h2_f7_priority_sched_bucket_pack_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h2_f7_raw_frame_header_builtin_fsm_loop, "h2_f7_raw_frame_header_builtin_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h2_f7_settings_12b_ack_bounds_fsm_loop, "h2_f7_settings_12b_ack_bounds_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h2_f7_flow_control_window_upd_fsm_loop, "h2_f7_flow_control_window_upd_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h2_f7_field_value_list_size_fsm_loop, "h2_f7_field_value_list_size_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h2_f7_client_pool_sni_coalesce_fsm_loop, "h2_f7_client_pool_sni_coalesce_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f7_http2_h3_wave92_fsm_kernels() {
+    use rattle::http2_h3_wave92_contracts as rt;
+
+    assert_f7_five_arg_fsm(rt::w92_f7_h2_h3_long_mixed_case_parity_fsm_loop, "w92_f7_h2_h3_long_mixed_case_parity_fsm_loop");
+    assert_f7_five_arg_fsm(rt::w92_f7_rfc9218_urgency_incr_map_fsm_loop, "w92_f7_rfc9218_urgency_incr_map_fsm_loop");
+    assert_f7_five_arg_fsm(rt::w92_f7_goaway_graceful_retry_mono_fsm_loop, "w92_f7_goaway_graceful_retry_mono_fsm_loop");
+    assert_f7_five_arg_fsm(rt::w92_f7_ext_connect_protocol_parity_fsm_loop, "w92_f7_ext_connect_protocol_parity_fsm_loop");
+    assert_f7_five_arg_fsm(rt::w92_f7_settings_0rtt_mismatch_fsm_loop, "w92_f7_settings_0rtt_mismatch_fsm_loop");
+    assert_f7_five_arg_fsm(rt::w92_f7_flow_credit_conservation_fsm_loop, "w92_f7_flow_credit_conservation_fsm_loop");
+    assert_f7_five_arg_fsm(rt::w92_f7_coop_poll_fairness_parity_fsm_loop, "w92_f7_coop_poll_fairness_parity_fsm_loop");
+    assert_f7_five_arg_fsm(rt::w92_f7_trailer_allowlist_h2_h3_fsm_loop, "w92_f7_trailer_allowlist_h2_h3_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f7_http3_quic_fsm_kernels() {
+    use rattle::http3_quic_contracts as rt;
+
+    assert_f7_five_arg_fsm(rt::h3_f7_qpack_push_str_gt64b_fsm_loop, "h3_f7_qpack_push_str_gt64b_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3_f7_zero_rtt_peer_settings_fsm_loop, "h3_f7_zero_rtt_peer_settings_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3_f7_quic_long_short_hdr_fsm_loop, "h3_f7_quic_long_short_hdr_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3_f7_uni_critical_streams_fsm_loop, "h3_f7_uni_critical_streams_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3_f7_req_resp_pseudo_cl_fsm_loop, "h3_f7_req_resp_pseudo_cl_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3_f7_webtransport_proto_neg_fsm_loop, "h3_f7_webtransport_proto_neg_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3_f7_webtransport_stream_dgram_fsm_loop, "h3_f7_webtransport_stream_dgram_fsm_loop");
+    assert_f7_five_arg_fsm(rt::h3_f7_quinn_async_cursor_driver_fsm_loop, "h3_f7_quinn_async_cursor_driver_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f7_multipart_fsm_kernels() {
+    use rattle::multipart_contracts as rt;
+
+    assert!(rt::mp_f7_boundary_bchar_preamble_fsm_loop(&[0, 1, 2, 3, 4], &[8, 1, 16, 0, 4], 16, 8).is_some());
+    assert_eq!(rt::mp_f7_boundary_bchar_preamble_fsm_loop(&[2], &[16], 16, 8), None);
+
+    assert!(rt::mp_f7_secure_part_policy_disp_fsm_loop(&[0, 1, 2], &[8, 12, 6], &[0, 0, 0], 8, 64).is_some());
+    assert_eq!(rt::mp_f7_secure_part_policy_disp_fsm_loop(&[0], &[8], &[1], 8, 64), None);
+
+    assert!(rt::mp_f7_form_unquoted_pct_decode_fsm_loop(&[0, 3, 1, 4], &[4, 1, 3, 1], 32, 8).is_some());
+    assert_eq!(rt::mp_f7_form_unquoted_pct_decode_fsm_loop(&[3], &[1], 32, 8), None);
+
+    assert!(rt::mp_f7_streaming_boundary_prefix_fsm_loop(&[0, 1, 3], &[16, 16, 0], 16, 128).is_some());
+    assert_eq!(rt::mp_f7_streaming_boundary_prefix_fsm_loop(&[3], &[0], 16, 128), None);
+
+    assert!(rt::mp_f7_part_count_total_budget_fsm_loop(&[0, 1, 2], &[0, 32, 0], 8, 1024).is_some());
+    assert_eq!(rt::mp_f7_part_count_total_budget_fsm_loop(&[1], &[32], 8, 1024), None);
+
+    assert!(rt::mp_f7_strict_epilogue_delim_fsm_loop(&[0, 1, 2], &[1, 0, 0]).is_some());
+    assert_eq!(rt::mp_f7_strict_epilogue_delim_fsm_loop(&[0], &[0]), None);
+}
+
+#[test]
+fn diff_wave124_f7_simd_header_fsm_kernels() {
+    use rattle::simd_header_contracts as rt;
+
+    assert!(rt::simd_f7_avx512_masked_tail_compat_fsm_loop(&[0, 1, 2, 4, 5], &[64, 16, 12, 2, 0], &[1, 4, 0, 0, 0], 128, 8).is_some());
+    assert_eq!(rt::simd_f7_avx512_masked_tail_compat_fsm_loop(&[5], &[0], &[0], 128, 8), None);
+
+    assert!(rt::simd_f7_avx2_ctl_resume_batch_fsm_loop(&[0, 1, 2, 3, 4], &[8, 16, 0, 4, 2], &[0, 2, 0, 0, 0], 128, 8).is_some());
+    assert_eq!(rt::simd_f7_avx2_ctl_resume_batch_fsm_loop(&[0, 1], &[8, 16], &[0, 1], 128, 8), None);
+
+    assert!(rt::simd_f7_sse_tier_cap_fallback_fsm_loop(&[0, 1, 2], &[31, 0, 0], &[0, 64, 8]).is_some());
+    assert_eq!(rt::simd_f7_sse_tier_cap_fallback_fsm_loop(&[0], &[32], &[0]), None);
+
+    assert!(rt::simd_f7_neon_sve2_capability_gate_fsm_loop(&[0, 1, 2], &[3, 0, 0], &[0, 32, 8]).is_some());
+    assert_eq!(rt::simd_f7_neon_sve2_capability_gate_fsm_loop(&[0], &[4], &[0]), None);
+
+    assert!(rt::simd_f7_lazy_head_scan_index_fsm_loop(&[0, 1, 2, 3], &[12, 16, 20, 2], 128, 8).is_some());
+    assert_eq!(rt::simd_f7_lazy_head_scan_index_fsm_loop(&[3, 0], &[2, 8], 128, 8), None);
+
+    assert!(rt::simd_f7_fused_req_resp_dispatch_fsm_loop(&[0, 2, 3, 4], &[0, 4, 0, 0], &[0, 0, 1, 0], 16).is_some());
+    assert_eq!(rt::simd_f7_fused_req_resp_dispatch_fsm_loop(&[2], &[4], &[0], 16), None);
+}
+
+#[test]
+fn diff_wave124_f7_uri_range_fsm_kernels() {
+    use rattle::uri_range_contracts as rt;
+
+    assert!(rt::uri_f7_host_port_swar_parse_fsm_loop(&[0, 1, 0, 3, 4, 4], &[7, 0, 3, 0, 8, 0], 64).is_some());
+    assert_eq!(rt::uri_f7_host_port_swar_parse_fsm_loop(&[3], &[0], 64), None);
+
+    assert!(rt::uri_f7_simd_byte_ranges_parity_fsm_loop(&[0, 1, 4, 2], &[6, 16, 1, 4], 64, 8).is_some());
+    assert_eq!(rt::uri_f7_simd_byte_ranges_parity_fsm_loop(&[1], &[4], 64, 8), None);
+
+    assert!(rt::uri_f7_content_range_coalesce_fsm_loop(&[0, 10, 50], &[15, 25, 50], 100, 8).is_some());
+    assert_eq!(rt::uri_f7_content_range_coalesce_fsm_loop(&[20], &[10], 100, 8), None);
+
+    assert!(rt::uri_f7_pchar_pct_dot_norm_fsm_loop(&[0, 1, 2, 3, 4], &[4, 2, 3, 3, 4], 32, 8).is_some());
+    assert_eq!(rt::uri_f7_pchar_pct_dot_norm_fsm_loop(&[1], &[3], 32, 8), None);
+
+    assert!(rt::uri_f7_origin_authority_form_fsm_loop(&[0, 1, 2, 3], &[0, 0, 2, 3], &[0, 1, 0, 0]).is_some());
+    assert_eq!(rt::uri_f7_origin_authority_form_fsm_loop(&[2], &[0], &[0]), None);
+
+    assert!(rt::uri_f7_ipv6_literal_zone_fsm_loop(&[0, 1, 2, 4, 5], &[0, 4, 0, 4, 0], 16).is_some());
+    assert_eq!(rt::uri_f7_ipv6_literal_zone_fsm_loop(&[0, 1, 5], &[0, 4, 0], 16), None);
+}
+
+#[test]
+fn diff_wave124_f7_web_security_cache_fsm_kernels() {
+    use rattle::web_security_cache_contracts as rt;
+
+    assert!(rt::wsc_f7_cache_status_expires_freshness_fsm_loop(&[200, 304, 404], &[60, 0, 30], &[0, 0, 0], 8).is_some());
+    assert_eq!(rt::wsc_f7_cache_status_expires_freshness_fsm_loop(&[99], &[60], &[0], 8), None);
+
+    assert!(rt::wsc_f7_cors_method_header_mask_fsm_loop(&[0, 1, 3, 4], &[1, 0, 0, 0], 8).is_some());
+    assert_eq!(rt::wsc_f7_cors_method_header_mask_fsm_loop(&[2, 3], &[0, 0], 8), None);
+
+    assert!(rt::wsc_f7_redirect_origin_downgrade_guard_fsm_loop(&[301, 307, 200], &[1, 1, 1], &[1, 0, 0], 5).is_some());
+    assert_eq!(rt::wsc_f7_redirect_origin_downgrade_guard_fsm_loop(&[301, 302], &[1, 0], &[1, 1], 5), None);
+
+    assert!(rt::wsc_f7_pool_mux_idle_eviction_fsm_loop(&[0, 1, 0, 2, 3], &[0, 0, 0, 0, 0], 4, 4).is_some());
+    assert_eq!(rt::wsc_f7_pool_mux_idle_eviction_fsm_loop(&[1], &[0], 4, 4), None);
+
+    assert!(rt::wsc_f7_vary_etag_conditional_reval_fsm_loop(&[0, 1, 2], &[42, 42, 99], &[1, 1, 1]).is_some());
+    assert_eq!(rt::wsc_f7_vary_etag_conditional_reval_fsm_loop(&[0], &[0], &[1]), None);
+
+    assert!(rt::wsc_f7_hsts_csp_coop_policy_fsm_loop(&[0, 1, 2, 3], &[31_536_000, 0, 0, 0], 8, 63_072_000).is_some());
+    assert_eq!(rt::wsc_f7_hsts_csp_coop_policy_fsm_loop(&[1], &[0], 8, 63_072_000), None);
+}
+
+type F8FiveArgFsm = fn(&[u8], &[usize], &[usize], usize, usize) -> Option<(usize, usize, usize)>;
+
+fn assert_f8_tx_fsm(f: F8FiveArgFsm, name: &str) {
+    assert_eq!(f(&[0, 1, 2, 3, 0, 1, 4, 5], &[0, 128, 32, 0, 0, 64, 0, 16], &[0, 4, 1, 0, 0, 2, 0, 1], 512, 32), Some((80, 2, 1)), "{name}: valid commit+rollback+drain sequence must return exact (used, items, commits)");
+    assert_eq!(f(&[1], &[16], &[1], 512, 32), None, "{name}: op 1 before op 0 must reject");
+    assert_eq!(f(&[0, 1], &[0, 1024], &[0, 1], 512, 32), None, "{name}: max_bytes overflow must reject");
+    assert_eq!(f(&[0, 1, 3, 5, 0], &[0, 16, 0, 8, 0], &[0, 1, 0, 1, 0], 512, 32), None, "{name}: op 0 after op 5 must reject");
+    assert_eq!(f(&[6], &[1], &[1], 512, 32), None, "{name}: invalid opcode > 5 must reject");
+}
+
+fn assert_f8_window_fsm(f: F8FiveArgFsm, name: &str) {
+    assert_eq!(
+        f(&[0, 1, 2, 3, 4, 0, 5], &[100, 40, 20, 0, 0, 64, 16], &[4, 1, 0, 1, 0, 2, 1], 256, 16),
+        Some((48, 1, 2)),
+        "{name}: valid window+pause+resume+reset+close sequence must return exact (win, items, flushes)"
+    );
+    assert_eq!(f(&[0], &[512], &[1], 256, 16), None, "{name}: max_window overflow must reject");
+    assert_eq!(f(&[3], &[0], &[1], 256, 16), None, "{name}: resume without pause must reject");
+    assert_eq!(f(&[0, 5, 0], &[32, 8, 8], &[2, 1, 1], 256, 16), None, "{name}: op after close must reject");
+    assert_eq!(f(&[6], &[1], &[1], 256, 16), None, "{name}: invalid opcode > 5 must reject");
+}
+
+fn assert_f8_cache_fsm(f: F8FiveArgFsm, name: &str) {
+    assert_eq!(
+        f(&[0, 0, 1, 2, 3, 4, 0, 5], &[64, 80, 32, 16, 128, 0, 48, 16], &[1, 70, 1, 1, 0, 0, 1, 0], 256, 8),
+        Some((32, 1, 2)),
+        "{name}: valid insert+hit+evict+resize+clear+seal sequence must return exact (bytes, entries, evictions)"
+    );
+    assert_eq!(f(&[0], &[0], &[1], 256, 8), None, "{name}: zero-byte insert must reject");
+    assert_eq!(f(&[0], &[512], &[1], 256, 8), None, "{name}: insert exceeding max_bytes must reject");
+    assert_eq!(f(&[0, 5, 0], &[32, 8, 8], &[1, 0, 1], 256, 8), None, "{name}: op after seal must reject");
+    assert_eq!(f(&[6], &[1], &[1], 256, 8), None, "{name}: invalid opcode > 5 must reject");
+}
+
+#[test]
+fn diff_wave124_f8_anti_smuggling_fsm_kernels() {
+    use rattle::anti_smuggling_contracts as rt;
+
+    assert_f8_tx_fsm(rt::smug_f8_fused_scan_cl_te_conflict_fsm_loop, "smug_f8_fused_scan_cl_te_conflict_fsm_loop");
+    assert_f8_window_fsm(rt::smug_f8_trailer_allowlist_obf_reject_fsm_loop, "smug_f8_trailer_allowlist_obf_reject_fsm_loop");
+    assert_f8_cache_fsm(rt::smug_f8_long_mixed_case_host_dup_guard_fsm_loop, "smug_f8_long_mixed_case_host_dup_guard_fsm_loop");
+    assert_f8_tx_fsm(rt::smug_f8_early_data_non_idempotent_gate_fsm_loop, "smug_f8_early_data_non_idempotent_gate_fsm_loop");
+    assert_f8_window_fsm(rt::smug_f8_header_ctl_nul_cr_lf_zero_leak_fsm_loop, "smug_f8_header_ctl_nul_cr_lf_zero_leak_fsm_loop");
+    assert_f8_cache_fsm(rt::smug_f8_digest_integrity_smuggle_guard_fsm_loop, "smug_f8_digest_integrity_smuggle_guard_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_body_codecs_lz77_fsm_kernels() {
+    use rattle::body_codecs_lz77_contracts as rt;
+
+    assert_f8_tx_fsm(rt::lz_f8_zstd_fse_normalize_runtime_enc_fsm_loop, "lz_f8_zstd_fse_normalize_runtime_enc_fsm_loop");
+    assert_f8_window_fsm(rt::lz_f8_zstd_repeat_offset_push_seq_fsm_loop, "lz_f8_zstd_repeat_offset_push_seq_fsm_loop");
+    assert_f8_cache_fsm(rt::lz_f8_zstd_huff_literals_prev_reuse_fsm_loop, "lz_f8_zstd_huff_literals_prev_reuse_fsm_loop");
+    assert_f8_tx_fsm(rt::lz_f8_zstd_dict_enc_tables_parse_fsm_loop, "lz_f8_zstd_dict_enc_tables_parse_fsm_loop");
+    assert_f8_window_fsm(rt::lz_f8_brotli_complex_prefix_code_enc_fsm_loop, "lz_f8_brotli_complex_prefix_code_enc_fsm_loop");
+    assert_f8_cache_fsm(rt::lz_f8_codec_allowed_encodings_intersect_fsm_loop, "lz_f8_codec_allowed_encodings_intersect_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_body_decompression_fsm_kernels() {
+    use rattle::body_decompression_contracts as rt;
+
+    assert_f8_tx_fsm(rt::dec_f8_zstd_decoder_bounded_window_fsm_loop, "dec_f8_zstd_decoder_bounded_window_fsm_loop");
+    assert_f8_window_fsm(rt::dec_f8_zstd_dict_decoder_entropy_fsm_loop, "dec_f8_zstd_dict_decoder_entropy_fsm_loop");
+    assert_f8_cache_fsm(rt::dec_f8_brotli_cl_lens_repeat_space_fsm_loop, "dec_f8_brotli_cl_lens_repeat_space_fsm_loop");
+    assert_f8_tx_fsm(rt::dec_f8_brotli_prefix_arena_mtf_decode_fsm_loop, "dec_f8_brotli_prefix_arena_mtf_decode_fsm_loop");
+    assert_f8_window_fsm(rt::dec_f8_brotli_dict_transform_ferment_fsm_loop, "dec_f8_brotli_dict_transform_ferment_fsm_loop");
+    assert_f8_cache_fsm(rt::dec_f8_streaming_codec_bomb_ratio_guard_fsm_loop, "dec_f8_streaming_codec_bomb_ratio_guard_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_chunked_body_fsm_kernels() {
+    use rattle::chunked_body_contracts as rt;
+
+    assert_f8_tx_fsm(rt::chk_f8_body_chunk_hex_frame_stream_fsm_loop, "chk_f8_body_chunk_hex_frame_stream_fsm_loop");
+    assert_f8_window_fsm(rt::chk_f8_chunk_trailer_allowlist_cap_fsm_loop, "chk_f8_chunk_trailer_allowlist_cap_fsm_loop");
+    assert_f8_cache_fsm(rt::chk_f8_chunk_timeout_progress_budget_fsm_loop, "chk_f8_chunk_timeout_progress_budget_fsm_loop");
+    assert_f8_tx_fsm(rt::chk_f8_chunk_digest_incremental_verify_fsm_loop, "chk_f8_chunk_digest_incremental_verify_fsm_loop");
+    assert_f8_window_fsm(rt::chk_f8_chunk_codec_transcode_framing_fsm_loop, "chk_f8_chunk_codec_transcode_framing_fsm_loop");
+    assert_f8_cache_fsm(rt::chk_f8_chunk_ndjson_sse_framing_bridge_fsm_loop, "chk_f8_chunk_ndjson_sse_framing_bridge_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_cookie_binary_http_arena_fsm_kernels() {
+    use rattle::cookie_binary_http_arena_contracts as rt;
+
+    assert_f8_tx_fsm(rt::cba_f8_stack_spill_buf_arena_claim_fsm_loop, "cba_f8_stack_spill_buf_arena_claim_fsm_loop");
+    assert_f8_window_fsm(rt::cba_f8_bhttp_known_indet_chunk_len_fsm_loop, "cba_f8_bhttp_known_indet_chunk_len_fsm_loop");
+    assert_f8_cache_fsm(rt::cba_f8_cookie_prefix_domain_attr_fsm_loop, "cba_f8_cookie_prefix_domain_attr_fsm_loop");
+    assert_f8_tx_fsm(rt::cba_f8_arena_scratch_reset_watermark_fsm_loop, "cba_f8_arena_scratch_reset_watermark_fsm_loop");
+    assert_f8_window_fsm(rt::cba_f8_ohttp_key_config_list_iter_fsm_loop, "cba_f8_ohttp_key_config_list_iter_fsm_loop");
+    assert_f8_cache_fsm(rt::cba_f8_trailer_allowlist_probe_table_fsm_loop, "cba_f8_trailer_allowlist_probe_table_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_digest_timeout_streaming_fsm_kernels() {
+    use rattle::digest_timeout_streaming_contracts as rt;
+
+    assert_f8_tx_fsm(rt::dts_f8_sse_decoder_field_line_budget_fsm_loop, "dts_f8_sse_decoder_field_line_budget_fsm_loop");
+    assert_f8_window_fsm(rt::dts_f8_secure_sse_encoder_limits_fsm_loop, "dts_f8_secure_sse_encoder_limits_fsm_loop");
+    assert_f8_cache_fsm(rt::dts_f8_ndjson_swar_delim_fused_scan_fsm_loop, "dts_f8_ndjson_swar_delim_fused_scan_fsm_loop");
+    assert_f8_tx_fsm(rt::dts_f8_body_timeout_guard_monotonic_fsm_loop, "dts_f8_body_timeout_guard_monotonic_fsm_loop");
+    assert_f8_window_fsm(rt::dts_f8_digest_verifier_multi_alg_stream_fsm_loop, "dts_f8_digest_verifier_multi_alg_stream_fsm_loop");
+    assert_f8_cache_fsm(rt::dts_f8_body_frame_data_trailer_drain_fsm_loop, "dts_f8_body_frame_data_trailer_drain_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_h3_transport_quic_fsm_kernels() {
+    use rattle::h3_transport_quic_contracts as rt;
+
+    assert_f8_tx_fsm(rt::h3t_f8_masque_udp_datagram_ctx_zero_fsm_loop, "h3t_f8_masque_udp_datagram_ctx_zero_fsm_loop");
+    assert_f8_window_fsm(rt::h3t_f8_masque_ip_capsule_prefix_valid_fsm_loop, "h3t_f8_masque_ip_capsule_prefix_valid_fsm_loop");
+    assert_f8_cache_fsm(rt::h3t_f8_transport_flush_bidi_prio_guard_fsm_loop, "h3t_f8_transport_flush_bidi_prio_guard_fsm_loop");
+    assert_f8_tx_fsm(rt::h3t_f8_transport_accum_prefix_cap_fsm_loop, "h3t_f8_transport_accum_prefix_cap_fsm_loop");
+    assert_f8_window_fsm(rt::h3t_f8_webtransport_proto_origin_neg_fsm_loop, "h3t_f8_webtransport_proto_origin_neg_fsm_loop");
+    assert_f8_cache_fsm(rt::h3t_f8_qlog_event_json_escape_budget_fsm_loop, "h3t_f8_qlog_event_json_escape_budget_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_header_compression_fsm_kernels() {
+    use rattle::header_compression_contracts as rt;
+
+    assert_f8_tx_fsm(rt::hc_f8_qpack_gt64b_mixed_case_slow_path_fsm_loop, "hc_f8_qpack_gt64b_mixed_case_slow_path_fsm_loop");
+    assert_f8_window_fsm(rt::hc_f8_qpack_dyn_sim_stream_ref_fsm_loop, "hc_f8_qpack_dyn_sim_stream_ref_fsm_loop");
+    assert_f8_cache_fsm(rt::hc_f8_qpack_static_exact_prefix_cache_fsm_loop, "hc_f8_qpack_static_exact_prefix_cache_fsm_loop");
+    assert_f8_tx_fsm(rt::hc_f8_hpack_dyn_table_probe_evict_fsm_loop, "hc_f8_hpack_dyn_table_probe_evict_fsm_loop");
+    assert_f8_window_fsm(rt::hc_f8_hpack_enc_cache_bloom_wire_sig_fsm_loop, "hc_f8_hpack_enc_cache_bloom_wire_sig_fsm_loop");
+    assert_f8_cache_fsm(rt::hc_f8_huffman_decode_resume_padding_fsm_loop, "hc_f8_huffman_decode_resume_padding_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_header_contracts_fsm_kernels() {
+    use rattle::header_contracts as rt;
+
+    assert_f8_tx_fsm(rt::hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop, "hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop");
+    assert_f8_window_fsm(rt::hdr_f8_parse_default_fallback_restore_fsm_loop, "hdr_f8_parse_default_fallback_restore_fsm_loop");
+    assert_f8_cache_fsm(rt::hdr_f8_span_header_slice_cursor_resume_fsm_loop, "hdr_f8_span_header_slice_cursor_resume_fsm_loop");
+    assert_f8_tx_fsm(rt::hdr_f8_header_name_value_span_disjoint_fsm_loop, "hdr_f8_header_name_value_span_disjoint_fsm_loop");
+    assert_f8_window_fsm(rt::hdr_f8_lazy_head_batch_drain_progress_fsm_loop, "hdr_f8_lazy_head_batch_drain_progress_fsm_loop");
+    assert_f8_cache_fsm(rt::hdr_f8_header_map_spill_capacity_guard_fsm_loop, "hdr_f8_header_map_spill_capacity_guard_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_header_secure_auth_sig_fsm_kernels() {
+    use rattle::header_secure_auth_sig_contracts as rt;
+
+    assert_f8_tx_fsm(rt::auth_f8_stack_spill_buf_try_claim_slice_fsm_loop, "auth_f8_stack_spill_buf_try_claim_slice_fsm_loop");
+    assert_f8_window_fsm(rt::auth_f8_stack_spill_set_ascii_lower_gt64b_fsm_loop, "auth_f8_stack_spill_set_ascii_lower_gt64b_fsm_loop");
+    assert_f8_cache_fsm(rt::auth_f8_for_each_header_map_entry_spill_fsm_loop, "auth_f8_for_each_header_map_entry_spill_fsm_loop");
+    assert_f8_tx_fsm(rt::auth_f8_ohttp_invalid_length_kem_aead_fsm_loop, "auth_f8_ohttp_invalid_length_kem_aead_fsm_loop");
+    assert_f8_window_fsm(rt::auth_f8_integrity_digest_header_transcode_fsm_loop, "auth_f8_integrity_digest_header_transcode_fsm_loop");
+    assert_f8_cache_fsm(rt::auth_f8_fused_scan_validate_framing_fsm_loop, "auth_f8_fused_scan_validate_framing_fsm_loop");
+    assert_f8_tx_fsm(rt::auth_f8_write_claimed_or_atomic_sink_fsm_loop, "auth_f8_write_claimed_or_atomic_sink_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_http1_framing_fsm_kernels() {
+    use rattle::http1_framing_contracts as rt;
+
+    assert_f8_tx_fsm(rt::h1_f8_single_pass_vectored_spill_enc_fsm_loop, "h1_f8_single_pass_vectored_spill_enc_fsm_loop");
+    assert_f8_window_fsm(rt::h1_f8_stage_sink_atomic_head_commit_fsm_loop, "h1_f8_stage_sink_atomic_head_commit_fsm_loop");
+    assert_f8_cache_fsm(rt::h1_f8_slice_sink_overflow_rollback_fsm_loop, "h1_f8_slice_sink_overflow_rollback_fsm_loop");
+    assert_f8_tx_fsm(rt::h1_f8_h1_batch_slot_pipeline_resp_fsm_loop, "h1_f8_h1_batch_slot_pipeline_resp_fsm_loop");
+    assert_f8_window_fsm(rt::h1_f8_h1_percent_encode_ctl_reject_fsm_loop, "h1_f8_h1_percent_encode_ctl_reject_fsm_loop");
+    assert_f8_cache_fsm(rt::h1_f8_h1_too_early_425_wire_encode_fsm_loop, "h1_f8_h1_too_early_425_wire_encode_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_http2_fsm_kernels() {
+    use rattle::http2_contracts as rt;
+
+    assert_f8_tx_fsm(rt::h2_f8_tokio_read_buf_bounded_drain_fsm_loop, "h2_f8_tokio_read_buf_bounded_drain_fsm_loop");
+    assert_f8_window_fsm(rt::h2_f8_tokio_per_poll_frame_budget_fsm_loop, "h2_f8_tokio_per_poll_frame_budget_fsm_loop");
+    assert_f8_cache_fsm(rt::h2_f8_prio_buckets16_rotate_fair_fsm_loop, "h2_f8_prio_buckets16_rotate_fair_fsm_loop");
+    assert_f8_tx_fsm(rt::h2_f8_raw_frame_header_setting_ok_fsm_loop, "h2_f8_raw_frame_header_setting_ok_fsm_loop");
+    assert_f8_window_fsm(rt::h2_f8_remote_settings_immutable_ack_fsm_loop, "h2_f8_remote_settings_immutable_ack_fsm_loop");
+    assert_f8_cache_fsm(rt::h2_f8_outbound_precond_push_promise_fsm_loop, "h2_f8_outbound_precond_push_promise_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_http2_h3_wave92_fsm_kernels() {
+    use rattle::http2_h3_wave92_contracts as rt;
+
+    assert_f8_tx_fsm(rt::w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop, "w92_f8_h2_h3_foreach_hmap_gt64b_spill_fsm_loop");
+    assert_f8_window_fsm(rt::w92_f8_h2_h3_capsule_protocol_parity_fsm_loop, "w92_f8_h2_h3_capsule_protocol_parity_fsm_loop");
+    assert_f8_cache_fsm(rt::w92_f8_h2_h3_ext_connect_head_parity_fsm_loop, "w92_f8_h2_h3_ext_connect_head_parity_fsm_loop");
+    assert_f8_tx_fsm(rt::w92_f8_h2_h3_read_buf_transport_budget_fsm_loop, "w92_f8_h2_h3_read_buf_transport_budget_fsm_loop");
+    assert_f8_window_fsm(rt::w92_f8_h2_h3_hpack_qpack_dyn_evict_fsm_loop, "w92_f8_h2_h3_hpack_qpack_dyn_evict_fsm_loop");
+    assert_f8_cache_fsm(rt::w92_f8_h2_h3_goaway_0rtt_graceful_fsm_loop, "w92_f8_h2_h3_goaway_0rtt_graceful_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_http3_quic_fsm_kernels() {
+    use rattle::http3_quic_contracts as rt;
+
+    assert_f8_tx_fsm(rt::h3_f8_zero_rtt_early_data_replay_fsm_loop, "h3_f8_zero_rtt_early_data_replay_fsm_loop");
+    assert_f8_window_fsm(rt::h3_f8_quic_long_short_hdr_enc_level_fsm_loop, "h3_f8_quic_long_short_hdr_enc_level_fsm_loop");
+    assert_f8_cache_fsm(rt::h3_f8_h3_goaway_push_stream_state_fsm_loop, "h3_f8_h3_goaway_push_stream_state_fsm_loop");
+    assert_f8_tx_fsm(rt::h3_f8_h3_ext_conn_state_wt_count_fsm_loop, "h3_f8_h3_ext_conn_state_wt_count_fsm_loop");
+    assert_f8_window_fsm(rt::h3_f8_h3_ohttp_hpke_encap_len_fsm_loop, "h3_f8_h3_ohttp_hpke_encap_len_fsm_loop");
+    assert_f8_cache_fsm(rt::h3_f8_h3_varint_clamp_conn_close_fsm_loop, "h3_f8_h3_varint_clamp_conn_close_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_multipart_fsm_kernels() {
+    use rattle::multipart_contracts as rt;
+
+    assert_f8_tx_fsm(rt::mp_f8_multipart_validate_boundary_fsm_loop, "mp_f8_multipart_validate_boundary_fsm_loop");
+    assert_f8_window_fsm(rt::mp_f8_secure_multipart_part_policy_fsm_loop, "mp_f8_secure_multipart_part_policy_fsm_loop");
+    assert_f8_cache_fsm(rt::mp_f8_form_decode_unquoted_run_fsm_loop, "mp_f8_form_decode_unquoted_run_fsm_loop");
+    assert_f8_tx_fsm(rt::mp_f8_content_disp_rfc8187_ext_val_fsm_loop, "mp_f8_content_disp_rfc8187_ext_val_fsm_loop");
+    assert_f8_window_fsm(rt::mp_f8_multipart_field_rule_body_cap_fsm_loop, "mp_f8_multipart_field_rule_body_cap_fsm_loop");
+    assert_f8_cache_fsm(rt::mp_f8_form_iter_bounded_utf8_check_fsm_loop, "mp_f8_form_iter_bounded_utf8_check_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_simd_header_fsm_kernels() {
+    use rattle::simd_header_contracts as rt;
+
+    assert_f8_tx_fsm(rt::simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop, "simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop");
+    assert_f8_window_fsm(rt::simd_f8_avx2_lazy_head_batch_one_pipeline_fsm_loop, "simd_f8_avx2_lazy_head_batch_one_pipeline_fsm_loop");
+    assert_f8_cache_fsm(rt::simd_f8_avx2_batch_slot_uninit_commit_fsm_loop, "simd_f8_avx2_batch_slot_uninit_commit_fsm_loop");
+    assert_f8_tx_fsm(rt::simd_f8_avx512_avx2_ctl_tail_parity_fsm_loop, "simd_f8_avx512_avx2_ctl_tail_parity_fsm_loop");
+    assert_f8_window_fsm(rt::simd_f8_avx2_colon_crlf_mask_advance_fsm_loop, "simd_f8_avx2_colon_crlf_mask_advance_fsm_loop");
+    assert_f8_tx_fsm(rt::simd_f8_simd_req_resp_tier_fallback_fsm_loop, "simd_f8_simd_req_resp_tier_fallback_fsm_loop");
+    assert_f8_cache_fsm(rt::simd_f8_simd_uninit_batch_offset_table_fsm_loop, "simd_f8_simd_uninit_batch_offset_table_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_uri_range_fsm_kernels() {
+    use rattle::uri_range_contracts as rt;
+
+    assert_f8_tx_fsm(rt::uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop, "uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop");
+    assert_f8_window_fsm(rt::uri_f8_load_range_masks_avx2_16_31b_fsm_loop, "uri_f8_load_range_masks_avx2_16_31b_fsm_loop");
+    assert_f8_cache_fsm(rt::uri_f8_classify_abs_short_host_ipv4_fsm_loop, "uri_f8_classify_abs_short_host_ipv4_fsm_loop");
+    assert_f8_tx_fsm(rt::uri_f8_abs_http_uri_fast_authority_pq_fsm_loop, "uri_f8_abs_http_uri_fast_authority_pq_fsm_loop");
+    assert_f8_window_fsm(rt::uri_f8_range_coalesce_16_31b_overlap_fsm_loop, "uri_f8_range_coalesce_16_31b_overlap_fsm_loop");
+    assert_f8_cache_fsm(rt::uri_f8_redirect_origin_uri_port_norm_fsm_loop, "uri_f8_redirect_origin_uri_port_norm_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f8_web_security_cache_fsm_kernels() {
+    use rattle::web_security_cache_contracts as rt;
+
+    assert_f8_tx_fsm(rt::wsc_f8_transcode_integrity_digest_plan_fsm_loop, "wsc_f8_transcode_integrity_digest_plan_fsm_loop");
+    assert_f8_window_fsm(rt::wsc_f8_transcode_weaken_etag_qvalue_fsm_loop, "wsc_f8_transcode_weaken_etag_qvalue_fsm_loop");
+    assert_f8_cache_fsm(rt::wsc_f8_csp_directive_source_wire_fsm_loop, "wsc_f8_csp_directive_source_wire_fsm_loop");
+    assert_f8_tx_fsm(rt::wsc_f8_hsts_parse_max_age_encode_fsm_loop, "wsc_f8_hsts_parse_max_age_encode_fsm_loop");
+    assert_f8_window_fsm(rt::wsc_f8_cors_comma_list_header_mask_fsm_loop, "wsc_f8_cors_comma_list_header_mask_fsm_loop");
+    assert_f8_cache_fsm(rt::wsc_f8_redirect_sanitize_scheme_origin_fsm_loop, "wsc_f8_redirect_sanitize_scheme_origin_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_anti_smuggling_fsm_kernels() {
+    use rattle::anti_smuggling_contracts as rt;
+
+    assert_f8_tx_fsm(rt::smug_f9_validate_fused_scan_framing_state_fsm_loop, "smug_f9_validate_fused_scan_framing_state_fsm_loop");
+    assert_f8_window_fsm(rt::smug_f9_validate_connection_known_hop_by_hop_fsm_loop, "smug_f9_validate_connection_known_hop_by_hop_fsm_loop");
+    assert_f8_cache_fsm(rt::smug_f9_body_secure_forbidden_trailer_obf_fsm_loop, "smug_f9_body_secure_forbidden_trailer_obf_fsm_loop");
+    assert_f8_tx_fsm(rt::smug_f9_body_secure_framing_ka_expect_pairs_fsm_loop, "smug_f9_body_secure_framing_ka_expect_pairs_fsm_loop");
+    assert_f8_window_fsm(rt::smug_f9_body_secure_trailer_eol_slow_scan_fsm_loop, "smug_f9_body_secure_trailer_eol_slow_scan_fsm_loop");
+    assert_f8_cache_fsm(rt::smug_f9_header_validate_name_kind_host_span_fsm_loop, "smug_f9_header_validate_name_kind_host_span_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_body_codecs_lz77_fsm_kernels() {
+    use rattle::body_codecs_lz77_contracts as rt;
+
+    assert_f8_tx_fsm(rt::lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop, "lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop");
+    assert_f8_window_fsm(rt::lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop, "lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop");
+    assert_f8_cache_fsm(rt::lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop, "lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop");
+    assert_f8_tx_fsm(rt::lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop, "lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop");
+    assert_f8_window_fsm(rt::lz_f9_transcode_parse_outermost_encoding_into_fsm_loop, "lz_f9_transcode_parse_outermost_encoding_into_fsm_loop");
+    assert_f8_cache_fsm(rt::lz_f9_transcode_streaming_policy_decision_fsm_loop, "lz_f9_transcode_streaming_policy_decision_fsm_loop");
+    assert_f8_tx_fsm(rt::lz_f9_brotli_shared_dict_transform_enc_fsm_loop, "lz_f9_brotli_shared_dict_transform_enc_fsm_loop");
+    assert_f8_window_fsm(rt::lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop, "lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_body_decompression_fsm_kernels() {
+    use rattle::body_decompression_contracts as rt;
+
+    assert_f8_tx_fsm(rt::dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop, "dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop");
+    assert_f8_window_fsm(rt::dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop, "dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop");
+    assert_f8_cache_fsm(rt::dec_f9_codec_from_header_outer_guarded_fsm_loop, "dec_f9_codec_from_header_outer_guarded_fsm_loop");
+    assert_f8_tx_fsm(rt::dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop, "dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop");
+    assert_f8_window_fsm(rt::dec_f9_zstd_frame_header_window_parse_fsm_loop, "dec_f9_zstd_frame_header_window_parse_fsm_loop");
+    assert_f8_cache_fsm(rt::dec_f9_codec_flush_impl_history_reset_fsm_loop, "dec_f9_codec_flush_impl_history_reset_fsm_loop");
+    assert_f8_tx_fsm(rt::dec_f9_transcode_accept_encoding_select_fsm_loop, "dec_f9_transcode_accept_encoding_select_fsm_loop");
+    assert_f8_window_fsm(rt::dec_f9_compression_dict_use_as_dict_match_fsm_loop, "dec_f9_compression_dict_use_as_dict_match_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_chunked_body_fsm_kernels() {
+    use rattle::chunked_body_contracts as rt;
+
+    assert_f8_tx_fsm(rt::chk_f9_body_frame_data_trailer_transitions_fsm_loop, "chk_f9_body_frame_data_trailer_transitions_fsm_loop");
+    assert_f8_window_fsm(rt::chk_f9_body_limited_chain_fuse_stream_fsm_loop, "chk_f9_body_limited_chain_fuse_stream_fsm_loop");
+    assert_f8_cache_fsm(rt::chk_f9_body_deferred_trailers_inspect_fsm_loop, "chk_f9_body_deferred_trailers_inspect_fsm_loop");
+    assert_f8_tx_fsm(rt::chk_f9_digest_algorithm_sfv_key_base64_fsm_loop, "chk_f9_digest_algorithm_sfv_key_base64_fsm_loop");
+    assert_f8_window_fsm(rt::chk_f9_digest_algorithms_multi_hash_set_fsm_loop, "chk_f9_digest_algorithms_multi_hash_set_fsm_loop");
+    assert_f8_cache_fsm(rt::chk_f9_body_secure_digest_from_headers_fsm_loop, "chk_f9_body_secure_digest_from_headers_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_cookie_binary_http_arena_fsm_kernels() {
+    use rattle::cookie_binary_http_arena_contracts as rt;
+
+    assert_f8_tx_fsm(rt::cba_f9_cookie_multi_iter_bad_octet16_fsm_loop, "cba_f9_cookie_multi_iter_bad_octet16_fsm_loop");
+    assert_f8_window_fsm(rt::cba_f9_cookie_set_cookie_http_date_fsm_loop, "cba_f9_cookie_set_cookie_http_date_fsm_loop");
+    assert_f8_cache_fsm(rt::cba_f9_arena_inline_slab_field_block_fsm_loop, "cba_f9_arena_inline_slab_field_block_fsm_loop");
+    assert_f8_tx_fsm(rt::cba_f9_arena_ensure_inline_spill_headers_fsm_loop, "cba_f9_arena_ensure_inline_spill_headers_fsm_loop");
+    assert_f8_window_fsm(rt::cba_f9_arena_field_block_inline_parts_spill_fsm_loop, "cba_f9_arena_field_block_inline_parts_spill_fsm_loop");
+    assert_f8_cache_fsm(rt::cba_f9_bhttp_framing_verified_h1_encode_fsm_loop, "cba_f9_bhttp_framing_verified_h1_encode_fsm_loop");
+    assert_f8_tx_fsm(rt::cba_f9_cookie_cookies_iter_strict_pair_fsm_loop, "cba_f9_cookie_cookies_iter_strict_pair_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_digest_timeout_streaming_fsm_kernels() {
+    use rattle::digest_timeout_streaming_contracts as rt;
+
+    assert_f8_tx_fsm(rt::dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop, "dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop");
+    assert_f8_window_fsm(rt::dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop, "dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop");
+    assert_f8_cache_fsm(rt::dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop, "dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop");
+    assert_f8_tx_fsm(rt::dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop, "dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop");
+    assert_f8_window_fsm(rt::dts_f9_secure_sse_writer_policy_counters_fsm_loop, "dts_f9_secure_sse_writer_policy_counters_fsm_loop");
+    assert_f8_cache_fsm(rt::dts_f9_secure_digest_verifier_constant_time_fsm_loop, "dts_f9_secure_digest_verifier_constant_time_fsm_loop");
+    assert_f8_tx_fsm(rt::dts_f9_body_timeout_guard_throughput_u128_fsm_loop, "dts_f9_body_timeout_guard_throughput_u128_fsm_loop");
+    assert_f8_window_fsm(rt::dts_f9_ndjson_fused_delim_scan_stream_fsm_loop, "dts_f9_ndjson_fused_delim_scan_stream_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_h3_transport_quic_fsm_kernels() {
+    use rattle::h3_transport_quic_contracts as rt;
+
+    assert_f8_tx_fsm(rt::h3t_f9_transport_restore_guard_flush_bidi_fsm_loop, "h3t_f9_transport_restore_guard_flush_bidi_fsm_loop");
+    assert_f8_window_fsm(rt::h3t_f9_transport_max_data_payload_accum_fsm_loop, "h3t_f9_transport_max_data_payload_accum_fsm_loop");
+    assert_f8_cache_fsm(rt::h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop, "h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop");
+    assert_f8_tx_fsm(rt::h3t_f9_masque_requested_address_capsule_fsm_loop, "h3t_f9_masque_requested_address_capsule_fsm_loop");
+    assert_f8_window_fsm(rt::h3t_f9_transport_parts_mut_map_tx_err_fsm_loop, "h3t_f9_transport_parts_mut_map_tx_err_fsm_loop");
+    assert_f8_cache_fsm(rt::h3t_f9_quic_encryption_level_accessor_fsm_loop, "h3t_f9_quic_encryption_level_accessor_fsm_loop");
+    assert_f8_tx_fsm(rt::h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop, "h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_header_compression_fsm_kernels() {
+    use rattle::header_compression_contracts as rt;
+
+    assert_f8_tx_fsm(rt::hc_f9_hpack_decode_lit_prefix_classify_fsm_loop, "hc_f9_hpack_decode_lit_prefix_classify_fsm_loop");
+    assert_f8_window_fsm(rt::hc_f9_hpack_encode_bloom_emit_indexed_fsm_loop, "hc_f9_hpack_encode_bloom_emit_indexed_fsm_loop");
+    assert_f8_cache_fsm(rt::hc_f9_qpack_static_lookup_dyn_sim_state_fsm_loop, "hc_f9_qpack_static_lookup_dyn_sim_state_fsm_loop");
+    assert_f8_tx_fsm(rt::hc_f9_huffman_encode_shorter_verify_pad_fsm_loop, "hc_f9_huffman_encode_shorter_verify_pad_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_header_fsm_kernels() {
+    use rattle::header_contracts as rt;
+
+    assert_f8_tx_fsm(rt::hdr_f9_lazy_head_batch_with_offsets_fsm_loop, "hdr_f9_lazy_head_batch_with_offsets_fsm_loop");
+    assert_f8_window_fsm(rt::hdr_f9_lazy_head_get_header_checked_iter_fsm_loop, "hdr_f9_lazy_head_get_header_checked_iter_fsm_loop");
+    assert_f8_cache_fsm(rt::hdr_f9_scalar_pack_unpack_fused_res_fsm_loop, "hdr_f9_scalar_pack_unpack_fused_res_fsm_loop");
+    assert_f8_tx_fsm(rt::hdr_f9_header_map_hash_name_ci_chain_fsm_loop, "hdr_f9_header_map_hash_name_ci_chain_fsm_loop");
+    assert_f8_window_fsm(rt::hdr_f9_header_map_sensitive_known_id_fsm_loop, "hdr_f9_header_map_sensitive_known_id_fsm_loop");
+    assert_f8_cache_fsm(rt::hdr_f9_scalar_unpack_parse_res_ascii_fsm_loop, "hdr_f9_scalar_unpack_parse_res_ascii_fsm_loop");
+    assert_f8_tx_fsm(rt::hdr_f9_lazy_scan_checked_lookup_folded_eq_fsm_loop, "hdr_f9_lazy_scan_checked_lookup_folded_eq_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_header_secure_auth_sig_fsm_kernels() {
+    use rattle::header_secure_auth_sig_contracts as rt;
+
+    assert_f8_tx_fsm(rt::auth_f9_auth_scheme_param_iter_credentials_fsm_loop, "auth_f9_auth_scheme_param_iter_credentials_fsm_loop");
+    assert_f8_window_fsm(rt::auth_f9_auth_basic_challenge_payload_fsm_loop, "auth_f9_auth_basic_challenge_payload_fsm_loop");
+    assert_f8_cache_fsm(rt::auth_f9_http_sig_derived_component_valid_fsm_loop, "auth_f9_http_sig_derived_component_valid_fsm_loop");
+    assert_f8_tx_fsm(rt::auth_f9_http_sig_parse_input_validated_crlf_fsm_loop, "auth_f9_http_sig_parse_input_validated_crlf_fsm_loop");
+    assert_f8_window_fsm(rt::auth_f9_ohttp_hpke_kem_kdf_aead_key_config_fsm_loop, "auth_f9_ohttp_hpke_kem_kdf_aead_key_config_fsm_loop");
+    assert_f8_cache_fsm(rt::auth_f9_ohttp_error_kdf_suite_bounds_fsm_loop, "auth_f9_ohttp_error_kdf_suite_bounds_fsm_loop");
+    assert_f8_tx_fsm(rt::auth_f9_auth_error_param_token_bounds_fsm_loop, "auth_f9_auth_error_param_token_bounds_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_http1_framing_fsm_kernels() {
+    use rattle::http1_framing_contracts as rt;
+
+    assert_f8_tx_fsm(rt::h1_f9_http1_encode_validate_one_header_fsm_loop, "h1_f9_http1_encode_validate_one_header_fsm_loop");
+    assert_f8_window_fsm(rt::h1_f9_http1_encode_status_req_prefix_fsm_loop, "h1_f9_http1_encode_status_req_prefix_fsm_loop");
+    assert_f8_cache_fsm(rt::h1_f9_bhttp_to_verified_http1_into_fsm_loop, "h1_f9_bhttp_to_verified_http1_into_fsm_loop");
+    assert_f8_tx_fsm(rt::h1_f9_bhttp_request_method_framing_fsm_loop, "h1_f9_bhttp_request_method_framing_fsm_loop");
+    assert_f8_window_fsm(rt::h1_f9_h1_encode_canonical_reason_rest_fsm_loop, "h1_f9_h1_encode_canonical_reason_rest_fsm_loop");
+    assert_f8_cache_fsm(rt::h1_f9_h1_sse42_parse_header_block_fsm_loop, "h1_f9_h1_sse42_parse_header_block_fsm_loop");
+    assert_f8_tx_fsm(rt::h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop, "h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_http2_fsm_kernels() {
+    use rattle::http2_contracts as rt;
+
+    assert_f8_tx_fsm(rt::h2_f9_h2_frame_header_raw_write_9_fsm_loop, "h2_f9_h2_frame_header_raw_write_9_fsm_loop");
+    assert_f8_window_fsm(rt::h2_f9_h2_inbound_feed_preface_frame_fsm_loop, "h2_f9_h2_inbound_feed_preface_frame_fsm_loop");
+    assert_f8_cache_fsm(rt::h2_f9_h2_inbound_slow_incomplete_err_fsm_loop, "h2_f9_h2_inbound_slow_incomplete_err_fsm_loop");
+    assert_f8_tx_fsm(rt::h2_f9_h2_outbound_send_request_head_fsm_loop, "h2_f9_h2_outbound_send_request_head_fsm_loop");
+    assert_f8_window_fsm(rt::h2_f9_h2_outbound_ext_connect_push_fsm_loop, "h2_f9_h2_outbound_ext_connect_push_fsm_loop");
+    assert_f8_cache_fsm(rt::h2_f9_h2_settings_remote_apply_ack_fsm_loop, "h2_f9_h2_settings_remote_apply_ack_fsm_loop");
+    assert_f8_tx_fsm(rt::h2_f9_h2_sched_prio_buckets16_rotate_fsm_loop, "h2_f9_h2_sched_prio_buckets16_rotate_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_http2_h3_wave92_fsm_kernels() {
+    use rattle::http2_h3_wave92_contracts as rt;
+
+    assert_f8_tx_fsm(rt::w92_f9_h2_settings_immutable_connect_proto_fsm_loop, "w92_f9_h2_settings_immutable_connect_proto_fsm_loop");
+    assert_f8_window_fsm(rt::w92_f9_h2_sched_link_unlink_smallbuf_fsm_loop, "w92_f9_h2_sched_link_unlink_smallbuf_fsm_loop");
+    assert_f8_cache_fsm(rt::w92_f9_h2_frame_flags_priority_setting_fsm_loop, "w92_f9_h2_frame_flags_priority_setting_fsm_loop");
+    assert_f8_tx_fsm(rt::w92_f9_h3_conn_goaway_stream_disposition_fsm_loop, "w92_f9_h3_conn_goaway_stream_disposition_fsm_loop");
+    assert_f8_window_fsm(rt::w92_f9_h3_conn_outbound_capsule_datagram_fsm_loop, "w92_f9_h3_conn_outbound_capsule_datagram_fsm_loop");
+    assert_f8_cache_fsm(rt::w92_f9_h3_conn_bounded_ext_decoder_inst_fsm_loop, "w92_f9_h3_conn_bounded_ext_decoder_inst_fsm_loop");
+    assert_f8_tx_fsm(rt::w92_f9_h2_outbound_client_preface_modes_fsm_loop, "w92_f9_h2_outbound_client_preface_modes_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_http3_quic_fsm_kernels() {
+    use rattle::http3_quic_contracts as rt;
+
+    assert_f8_tx_fsm(rt::h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop, "h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop");
+    assert_f8_window_fsm(rt::h3_f9_quic_conn_close_version_list_iter_fsm_loop, "h3_f9_quic_conn_close_version_list_iter_fsm_loop");
+    assert_f8_cache_fsm(rt::h3_f9_h3_conn_role_clamp_varint_u64_fsm_loop, "h3_f9_h3_conn_role_clamp_varint_u64_fsm_loop");
+    assert_f8_tx_fsm(rt::h3_f9_h3_conn_wt_bidi_fin_custom_setting_fsm_loop, "h3_f9_h3_conn_wt_bidi_fin_custom_setting_fsm_loop");
+    assert_f8_window_fsm(rt::h3_f9_h3_wt_available_protocols_negotiate_fsm_loop, "h3_f9_h3_wt_available_protocols_negotiate_fsm_loop");
+    assert_f8_cache_fsm(rt::h3_f9_h3_wt_origin_policy_extract_parts_fsm_loop, "h3_f9_h3_wt_origin_policy_extract_parts_fsm_loop");
+    assert_f8_tx_fsm(rt::h3_f9_h3_conn_outbound_checked_encoder_box_fsm_loop, "h3_f9_h3_conn_outbound_checked_encoder_box_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_multipart_fsm_kernels() {
+    use rattle::multipart_contracts as rt;
+
+    assert_f8_tx_fsm(rt::mp_f9_multipart_field_rule_hash_slot_fsm_loop, "mp_f9_multipart_field_rule_hash_slot_fsm_loop");
+    assert_f8_window_fsm(rt::mp_f9_multipart_bchar_attr_delim_suffix_fsm_loop, "mp_f9_multipart_bchar_attr_delim_suffix_fsm_loop");
+    assert_f8_cache_fsm(rt::mp_f9_secure_multipart_encode_policy_part_fsm_loop, "mp_f9_secure_multipart_encode_policy_part_fsm_loop");
+    assert_f8_tx_fsm(rt::mp_f9_form_scan_unquoted_decode_utf8_fsm_loop, "mp_f9_form_scan_unquoted_decode_utf8_fsm_loop");
+    assert_f8_window_fsm(rt::mp_f9_secure_form_config_encoder_limits_fsm_loop, "mp_f9_secure_form_config_encoder_limits_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_simd_header_fsm_kernels() {
+    use rattle::simd_header_contracts as rt;
+
+    assert_f8_tx_fsm(rt::simd_f9_avx2_ctl_core_fast_alnum_dash_fsm_loop, "simd_f9_avx2_ctl_core_fast_alnum_dash_fsm_loop");
+    assert_f8_window_fsm(rt::simd_f9_avx2_http1_ver_crlf_path_stop_fsm_loop, "simd_f9_avx2_http1_ver_crlf_path_stop_fsm_loop");
+    assert_f8_cache_fsm(rt::simd_f9_lazy_scan_blank_search_tier_tail_fsm_loop, "simd_f9_lazy_scan_blank_search_tier_tail_fsm_loop");
+    assert_f8_tx_fsm(rt::simd_f9_lazy_scan_get_header_tier_avx2_fsm_loop, "simd_f9_lazy_scan_get_header_tier_avx2_fsm_loop");
+    assert_f8_window_fsm(rt::simd_f9_avx2_req_method_slow_packed_ctl_fsm_loop, "simd_f9_avx2_req_method_slow_packed_ctl_fsm_loop");
+    assert_f8_cache_fsm(rt::simd_f9_kani_avx2_ctl_tail_window_bounds_fsm_loop, "simd_f9_kani_avx2_ctl_tail_window_bounds_fsm_loop");
+    assert_f8_tx_fsm(rt::simd_f9_kani_neon_avx512_header_index_fsm_loop, "simd_f9_kani_neon_avx512_header_index_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_uri_range_fsm_kernels() {
+    use rattle::uri_range_contracts as rt;
+
+    assert_f8_tx_fsm(rt::uri_f9_uri_swar_pchar_bad_host_port_fsm_loop, "uri_f9_uri_swar_pchar_bad_host_port_fsm_loop");
+    assert_f8_window_fsm(rt::uri_f9_uri_scheme_valid_find_port_colon_fsm_loop, "uri_f9_uri_scheme_valid_find_port_colon_fsm_loop");
+    assert_f8_cache_fsm(rt::uri_f9_range_resolved_byte_content_format_fsm_loop, "uri_f9_range_resolved_byte_content_format_fsm_loop");
+    assert_f8_tx_fsm(rt::uri_f9_simd_range_chunk_core_dec_u64_fsm_loop, "uri_f9_simd_range_chunk_core_dec_u64_fsm_loop");
+    assert_f8_window_fsm(rt::uri_f9_range_bytes_unit_write_u64_sink_fsm_loop, "uri_f9_range_bytes_unit_write_u64_sink_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f9_web_security_cache_fsm_kernels() {
+    use rattle::web_security_cache_contracts as rt;
+
+    assert_f8_tx_fsm(rt::wsc_f9_cors_origin_method_mask_headers_fsm_loop, "wsc_f9_cors_origin_method_mask_headers_fsm_loop");
+    assert_f8_window_fsm(rt::wsc_f9_csp_directive_keyword_hash_source_fsm_loop, "wsc_f9_csp_directive_keyword_hash_source_fsm_loop");
+    assert_f8_cache_fsm(rt::wsc_f9_cache_request_response_revalidation_fsm_loop, "wsc_f9_cache_request_response_revalidation_fsm_loop");
+    assert_f8_tx_fsm(rt::wsc_f9_cache_heuristic_status_method_fsm_loop, "wsc_f9_cache_heuristic_status_method_fsm_loop");
+    assert_f8_window_fsm(rt::wsc_f9_altsvc_scan_entry_origin_key_fsm_loop, "wsc_f9_altsvc_scan_entry_origin_key_fsm_loop");
+    assert_f8_cache_fsm(rt::wsc_f9_altsvc_encode_entries_dyn_iter_fsm_loop, "wsc_f9_altsvc_encode_entries_dyn_iter_fsm_loop");
+    assert_f8_tx_fsm(rt::wsc_f9_cors_known_header_mask_methods_fsm_loop, "wsc_f9_cors_known_header_mask_methods_fsm_loop");
+}
+
+fn assert_f10_tx_fsm(f: F8FiveArgFsm, name: &str) {
+    assert_f8_tx_fsm(f, name);
+}
+
+fn assert_f10_window_fsm(f: F8FiveArgFsm, name: &str) {
+    assert_eq!(
+        f(&[0, 1, 2, 3, 4, 0, 5], &[100, 40, 20, 0, 0, 64, 16], &[4, 1, 0, 1, 0, 2, 1], 256, 16),
+        Some((48, 1, 1)),
+        "{name}: valid window+flush+pause+resume+reset+close sequence must return exact (win, items, flushes)"
+    );
+    assert_eq!(f(&[0], &[512], &[1], 256, 16), None, "{name}: max_window overflow must reject");
+    assert_eq!(f(&[3], &[0], &[1], 256, 16), None, "{name}: resume without pause must reject");
+    assert_eq!(f(&[0, 5, 0], &[32, 8, 8], &[2, 1, 1], 256, 16), None, "{name}: op after close must reject");
+    assert_eq!(f(&[6], &[1], &[1], 256, 16), None, "{name}: invalid opcode > 5 must reject");
+}
+
+fn assert_f10_cache_fsm(f: F8FiveArgFsm, name: &str) {
+    assert_eq!(
+        f(&[0, 0, 1, 2, 3, 4, 0, 5], &[64, 80, 32, 96, 16, 0, 48, 16], &[1, 2, 1, 0, 1, 0, 2, 1], 256, 8),
+        Some((32, 1, 4)),
+        "{name}: valid insert+hit+resize+evict+clear+seal sequence must return exact (bytes, entries, evictions)"
+    );
+    assert_eq!(f(&[0], &[0], &[1], 256, 8), None, "{name}: zero-byte insert must reject");
+    assert_eq!(f(&[0], &[64], &[0], 256, 8), None, "{name}: zero-tag insert must reject");
+    assert_eq!(f(&[0], &[512], &[1], 256, 8), None, "{name}: insert exceeding max_bytes must reject");
+    assert_eq!(f(&[0, 5, 0], &[32, 8, 8], &[1, 0, 1], 256, 8), None, "{name}: op after seal must reject");
+    assert_eq!(f(&[6], &[1], &[1], 256, 8), None, "{name}: invalid opcode > 5 must reject");
+}
+
+fn assert_f10_batch_fsm(f: F8FiveArgFsm, name: &str) {
+    assert_eq!(
+        f(&[0, 1, 2, 3, 4, 5], &[100, 40, 20, 0, 50, 10], &[4, 1, 0, 0, 2, 1], 256, 16),
+        Some((80, 4, 2)),
+        "{name}: valid enqueue+flush+throttle+resume+topup+finish sequence must return exact (used, items, batches)"
+    );
+    assert_eq!(f(&[0], &[0], &[1], 256, 16), None, "{name}: zero-byte enqueue must reject");
+    assert_eq!(f(&[0], &[512], &[1], 256, 16), None, "{name}: max_bytes overflow must reject");
+    assert_eq!(f(&[3], &[0], &[0], 256, 16), None, "{name}: unthrottle when not throttled must reject");
+    assert_eq!(f(&[0, 5, 0], &[32, 8, 8], &[2, 1, 1], 256, 16), None, "{name}: op after done must reject");
+    assert_eq!(f(&[6], &[1], &[1], 256, 16), None, "{name}: invalid opcode > 5 must reject");
+}
+
+#[test]
+fn diff_wave124_f10_anti_smuggling_fsm_kernels() {
+    use rattle::anti_smuggling_contracts as rt;
+
+    assert_f10_tx_fsm(rt::smug_f10_validate_cl_te_conn_flag_mask_fsm_loop, "smug_f10_validate_cl_te_conn_flag_mask_fsm_loop");
+    assert_f10_window_fsm(rt::smug_f10_trailer_allowlist_slots_overflow_seed_fsm_loop, "smug_f10_trailer_allowlist_slots_overflow_seed_fsm_loop");
+    assert_f10_cache_fsm(rt::smug_f10_transcode_no_transform_weak_etag_fsm_loop, "smug_f10_transcode_no_transform_weak_etag_fsm_loop");
+    assert_f10_batch_fsm(rt::smug_f10_scalar_fused_scan_err_crlf_mask_fsm_loop, "smug_f10_scalar_fused_scan_err_crlf_mask_fsm_loop");
+    assert_f10_tx_fsm(rt::smug_f10_websocket_list_classify_writer_fsm_loop, "smug_f10_websocket_list_classify_writer_fsm_loop");
+    assert_f10_window_fsm(rt::smug_f10_baggage_trace_context_key_scan_fsm_loop, "smug_f10_baggage_trace_context_key_scan_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_body_codecs_lz77_fsm_kernels() {
+    use rattle::body_codecs_lz77_contracts as rt;
+
+    assert_f10_tx_fsm(rt::lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop, "lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop");
+    assert_f10_window_fsm(rt::lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop, "lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop");
+    assert_f10_cache_fsm(rt::lz_f10_brotli_dict_max_size_sha256_const_fsm_loop, "lz_f10_brotli_dict_max_size_sha256_const_fsm_loop");
+    assert_f10_batch_fsm(rt::lz_f10_codec_identity_zstd_br_bitmask_fsm_loop, "lz_f10_codec_identity_zstd_br_bitmask_fsm_loop");
+    assert_f10_tx_fsm(rt::lz_f10_transcode_encoding_pref_header_updates_fsm_loop, "lz_f10_transcode_encoding_pref_header_updates_fsm_loop");
+    assert_f10_window_fsm(rt::lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop, "lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop");
+    assert_f10_cache_fsm(rt::lz_f10_zstd_skippable_magic_seq_tables_fsm_loop, "lz_f10_zstd_skippable_magic_seq_tables_fsm_loop");
+    assert_f10_batch_fsm(rt::lz_f10_codec_gzip_deflate_from_token_fsm_loop, "lz_f10_codec_gzip_deflate_from_token_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_body_decompression_fsm_kernels() {
+    use rattle::body_decompression_contracts as rt;
+
+    assert_f10_tx_fsm(rt::dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop, "dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop");
+    assert_f10_window_fsm(rt::dec_f10_brotli_dict_data_max_size_bytes_fsm_loop, "dec_f10_brotli_dict_data_max_size_bytes_fsm_loop");
+    assert_f10_cache_fsm(rt::dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop, "dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop");
+    assert_f10_batch_fsm(rt::dec_f10_transcode_action_updates_pref_fsm_loop, "dec_f10_transcode_action_updates_pref_fsm_loop");
+    assert_f10_tx_fsm(rt::dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop, "dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop");
+    assert_f10_window_fsm(rt::dec_f10_body_lib_decompression_budget_limits_fsm_loop, "dec_f10_body_lib_decompression_budget_limits_fsm_loop");
+    assert_f10_cache_fsm(rt::dec_f10_body_io_refill_error_mapping_fsm_loop, "dec_f10_body_io_refill_error_mapping_fsm_loop");
+    assert_f10_batch_fsm(rt::dec_f10_compression_dict_match_dest_raw_id_fsm_loop, "dec_f10_compression_dict_match_dest_raw_id_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_chunked_body_fsm_kernels() {
+    use rattle::chunked_body_contracts as rt;
+
+    assert_f10_tx_fsm(rt::chk_f10_body_next_frame_data_trailers_fsm_loop, "chk_f10_body_next_frame_data_trailers_fsm_loop");
+    assert_f10_window_fsm(rt::chk_f10_body_io_read_vectored_write_slices_fsm_loop, "chk_f10_body_io_read_vectored_write_slices_fsm_loop");
+    assert_f10_cache_fsm(rt::chk_f10_body_lib_max_body_total_budgets_fsm_loop, "chk_f10_body_lib_max_body_total_budgets_fsm_loop");
+    assert_f10_batch_fsm(rt::chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop, "chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop");
+    assert_f10_tx_fsm(rt::chk_f10_body_secure_timeout_clock_progress_fsm_loop, "chk_f10_body_secure_timeout_clock_progress_fsm_loop");
+    assert_f10_window_fsm(rt::chk_f10_body_io_owned_trailer_refill_buf_fsm_loop, "chk_f10_body_io_owned_trailer_refill_buf_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_cookie_binary_http_arena_fsm_kernels() {
+    use rattle::cookie_binary_http_arena_contracts as rt;
+
+    assert_f10_tx_fsm(rt::cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop, "cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop");
+    assert_f10_window_fsm(rt::cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop, "cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop");
+    assert_f10_cache_fsm(rt::cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop, "cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop");
+    assert_f10_batch_fsm(rt::cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop, "cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop");
+    assert_f10_tx_fsm(rt::cba_f10_browser_sec_match_tok_parse_params_fsm_loop, "cba_f10_browser_sec_match_tok_parse_params_fsm_loop");
+    assert_f10_window_fsm(rt::cba_f10_cors_method_comma_list_tuple_trim_fsm_loop, "cba_f10_cors_method_comma_list_tuple_trim_fsm_loop");
+    assert_f10_cache_fsm(rt::cba_f10_cookie_samesite_error_av_guard_fsm_loop, "cba_f10_cookie_samesite_error_av_guard_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_digest_timeout_streaming_fsm_kernels() {
+    use rattle::digest_timeout_streaming_contracts as rt;
+
+    assert_f10_tx_fsm(rt::dts_f10_body_digest_sfv_negotiate_weights_fsm_loop, "dts_f10_body_digest_sfv_negotiate_weights_fsm_loop");
+    assert_f10_window_fsm(rt::dts_f10_body_secure_digest_entries_verify_fsm_loop, "dts_f10_body_secure_digest_entries_verify_fsm_loop");
+    assert_f10_cache_fsm(rt::dts_f10_header_secure_digest_dict_member_iter_fsm_loop, "dts_f10_header_secure_digest_dict_member_iter_fsm_loop");
+    assert_f10_batch_fsm(rt::dts_f10_body_sse_step_state_policy_fsm_loop, "dts_f10_body_sse_step_state_policy_fsm_loop");
+    assert_f10_tx_fsm(rt::dts_f10_body_secure_sse_decoder_event_reader_fsm_loop, "dts_f10_body_secure_sse_decoder_event_reader_fsm_loop");
+    assert_f10_window_fsm(rt::dts_f10_body_secure_timeout_init_fail_clock_fsm_loop, "dts_f10_body_secure_timeout_init_fail_clock_fsm_loop");
+    assert_f10_cache_fsm(rt::dts_f10_server_timing_duration_metric_params_fsm_loop, "dts_f10_server_timing_duration_metric_params_fsm_loop");
+    assert_f10_batch_fsm(rt::dts_f10_cond_retry_after_http_date_etag_list_fsm_loop, "dts_f10_cond_retry_after_http_date_etag_list_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_h3_transport_quic_fsm_kernels() {
+    use rattle::h3_transport_quic_contracts as rt;
+
+    assert_f10_tx_fsm(rt::h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop, "h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop");
+    assert_f10_window_fsm(rt::h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop, "h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop");
+    assert_f10_cache_fsm(rt::h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop, "h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop");
+    assert_f10_batch_fsm(rt::h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop, "h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop");
+    assert_f10_tx_fsm(rt::h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop, "h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop");
+    assert_f10_window_fsm(rt::h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop, "h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop");
+    assert_f10_cache_fsm(rt::h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop, "h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_header_compression_fsm_kernels() {
+    use rattle::header_compression_contracts as rt;
+
+    assert_f10_tx_fsm(rt::hc_f10_hpack_decode_into_static_key_fast_slow_fsm_loop, "hc_f10_hpack_decode_into_static_key_fast_slow_fsm_loop");
+    assert_f10_window_fsm(rt::hc_f10_hpack_scratch_inline_heap_cookie_recombine_fsm_loop, "hc_f10_hpack_scratch_inline_heap_cookie_recombine_fsm_loop");
+    assert_f10_cache_fsm(rt::hc_f10_hpack_table_padded_entry_eviction_fsm_loop, "hc_f10_hpack_table_padded_entry_eviction_fsm_loop");
+    assert_f10_batch_fsm(rt::hc_f10_hpack_encode_pool_volatile_mask_fsm_loop, "hc_f10_hpack_encode_pool_volatile_mask_fsm_loop");
+    assert_f10_tx_fsm(rt::hc_f10_qpack_dynamic_table_validation_bits_fsm_loop, "hc_f10_qpack_dynamic_table_validation_bits_fsm_loop");
+    assert_f10_window_fsm(rt::hc_f10_qpack_enc_tracked_sections_wire_refs_fsm_loop, "hc_f10_qpack_enc_tracked_sections_wire_refs_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_header_fsm_kernels() {
+    use rattle::header_contracts as rt;
+
+    assert_f10_tx_fsm(rt::hdr_f10_lazy_build_index_headers_cleared_fsm_loop, "hdr_f10_lazy_build_index_headers_cleared_fsm_loop");
+    assert_f10_window_fsm(rt::hdr_f10_span_inline_msg_head_clear_run_fsm_loop, "hdr_f10_span_inline_msg_head_clear_run_fsm_loop");
+    assert_f10_cache_fsm(rt::hdr_f10_header_map_order_known_sensitive_bits_fsm_loop, "hdr_f10_header_map_order_known_sensitive_bits_fsm_loop");
+    assert_f10_batch_fsm(rt::hdr_f10_head_typed_get_all_combined_fsm_loop, "hdr_f10_head_typed_get_all_combined_fsm_loop");
+    assert_f10_tx_fsm(rt::hdr_f10_known_header_flat_packed_spans_fsm_loop, "hdr_f10_known_header_flat_packed_spans_fsm_loop");
+    assert_f10_window_fsm(rt::hdr_f10_media_content_coding_accept_enc_fsm_loop, "hdr_f10_media_content_coding_accept_enc_fsm_loop");
+    assert_f10_cache_fsm(rt::hdr_f10_sink_byte_push_extend_zeros_fsm_loop, "hdr_f10_sink_byte_push_extend_zeros_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_header_secure_auth_sig_fsm_kernels() {
+    use rattle::header_secure_auth_sig_contracts as rt;
+
+    assert_f10_tx_fsm(rt::auth_f10_base64_encode_standard_into_sink_direct_fsm_loop, "auth_f10_base64_encode_standard_into_sink_direct_fsm_loop");
+    assert_f10_window_fsm(rt::auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop, "auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop");
+    assert_f10_cache_fsm(rt::auth_f10_base64_url_nopad_sink_csp_token_fsm_loop, "auth_f10_base64_url_nopad_sink_csp_token_fsm_loop");
+    assert_f10_batch_fsm(rt::auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop, "auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop");
+    assert_f10_tx_fsm(rt::auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop, "auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop");
+    assert_f10_window_fsm(rt::auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop, "auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop");
+    assert_f10_cache_fsm(rt::auth_f10_auth_quoted_token68_params_scan_fsm_loop, "auth_f10_auth_quoted_token68_params_scan_fsm_loop");
+    assert_f10_batch_fsm(rt::auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop, "auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_http1_framing_fsm_kernels() {
+    use rattle::http1_framing_contracts as rt;
+
+    assert_f10_tx_fsm(rt::h1_f10_http1_encode_prevalidated_stream_fsm_loop, "h1_f10_http1_encode_prevalidated_stream_fsm_loop");
+    assert_f10_window_fsm(rt::h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop, "h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop");
+    assert_f10_cache_fsm(rt::h1_f10_priority_sfv_min_int_inner_list_fsm_loop, "h1_f10_priority_sfv_min_int_inner_list_fsm_loop");
+    assert_f10_batch_fsm(rt::h1_f10_extensions_any_clone_box_mut_fsm_loop, "h1_f10_extensions_any_clone_box_mut_fsm_loop");
+    assert_f10_tx_fsm(rt::h1_f10_typed_header_insert_decode_err_fsm_loop, "h1_f10_typed_header_insert_decode_err_fsm_loop");
+    assert_f10_window_fsm(rt::h1_f10_header_types_secure_config_meta_fsm_loop, "h1_f10_header_types_secure_config_meta_fsm_loop");
+    assert_f10_cache_fsm(rt::h1_f10_forwarded_node_id_element_xff_iter_fsm_loop, "h1_f10_forwarded_node_id_element_xff_iter_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_http2_fsm_kernels() {
+    use rattle::http2_contracts as rt;
+
+    assert_f10_tx_fsm(rt::h2_f10_tokio_driver_bounded_read_buf_fsm_loop, "h2_f10_tokio_driver_bounded_read_buf_fsm_loop");
+    assert_f10_window_fsm(rt::h2_f10_tokio_driver_cooperative_poll_budgets_fsm_loop, "h2_f10_tokio_driver_cooperative_poll_budgets_fsm_loop");
+    assert_f10_cache_fsm(rt::h2_f10_tokio_driver_write_flush_timers_fsm_loop, "h2_f10_tokio_driver_write_flush_timers_fsm_loop");
+    assert_f10_batch_fsm(rt::h2_f10_conn_inbound_fast_raw_capsule_dispatch_fsm_loop, "h2_f10_conn_inbound_fast_raw_capsule_dispatch_fsm_loop");
+    assert_f10_tx_fsm(rt::h2_f10_conn_inbound_goaway_push_cancel_fsm_loop, "h2_f10_conn_inbound_goaway_push_cancel_fsm_loop");
+    assert_f10_window_fsm(rt::h2_f10_conn_outbound_info_response_trailers_fsm_loop, "h2_f10_conn_outbound_info_response_trailers_fsm_loop");
+    assert_f10_cache_fsm(rt::h2_f10_conn_settings_bdp_target_commit_fsm_loop, "h2_f10_conn_settings_bdp_target_commit_fsm_loop");
+    assert_f10_batch_fsm(rt::h2_f10_frame_h2c_cleartext_b64url_detect_fsm_loop, "h2_f10_frame_h2c_cleartext_b64url_detect_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_http2_h3_wave92_fsm_kernels() {
+    use rattle::http2_h3_wave92_contracts as rt;
+
+    assert_f10_tx_fsm(rt::w92_f10_h2_webtransport_protocol_negotiate_req_fsm_loop, "w92_f10_h2_webtransport_protocol_negotiate_req_fsm_loop");
+    assert_f10_window_fsm(rt::w92_f10_h2_outbound_priority_merge_field_fsm_loop, "w92_f10_h2_outbound_priority_merge_field_fsm_loop");
+    assert_f10_cache_fsm(rt::w92_f10_h2_sched_inline_mask_slot_seed_fsm_loop, "w92_f10_h2_sched_inline_mask_slot_seed_fsm_loop");
+    assert_f10_batch_fsm(rt::w92_f10_h2_conn_role_padding_stream_state_fsm_loop, "w92_f10_h2_conn_role_padding_stream_state_fsm_loop");
+    assert_f10_tx_fsm(rt::w92_f10_header_secure_wt_flow_counter_sfv_unescape_fsm_loop, "w92_f10_header_secure_wt_flow_counter_sfv_unescape_fsm_loop");
+    assert_f10_window_fsm(rt::w92_f10_h3_conn_state_push_trailers_wt_active_fsm_loop, "w92_f10_h3_conn_state_push_trailers_wt_active_fsm_loop");
+    assert_f10_cache_fsm(rt::w92_f10_h3_qlog_counting_event_hot_stats_fsm_loop, "w92_f10_h3_qlog_counting_event_hot_stats_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_http3_quic_fsm_kernels() {
+    use rattle::http3_quic_contracts as rt;
+
+    assert_f10_tx_fsm(rt::h3_f10_h3_conn_wt_bidi_fast_cfg_goaway_fsm_loop, "h3_f10_h3_conn_wt_bidi_fast_cfg_goaway_fsm_loop");
+    assert_f10_window_fsm(rt::h3_f10_h3_quic_reset_token_long_hdr_encode_fsm_loop, "h3_f10_h3_quic_reset_token_long_hdr_encode_fsm_loop");
+    assert_f10_cache_fsm(rt::h3_f10_h3_masque_capsule_addr_entries_fsm_loop, "h3_f10_h3_masque_capsule_addr_entries_fsm_loop");
+    assert_f10_batch_fsm(rt::h3_f10_masque_ip_ipv4_icmpv6_ones_comp_sum_fsm_loop, "h3_f10_masque_ip_ipv4_icmpv6_ones_comp_sum_fsm_loop");
+    assert_f10_tx_fsm(rt::h3_f10_altsvc_trusted_u64_encode_dyn_fsm_loop, "h3_f10_altsvc_trusted_u64_encode_dyn_fsm_loop");
+    assert_f10_window_fsm(rt::h3_f10_early_data_too_early_reason_combine_fsm_loop, "h3_f10_early_data_too_early_reason_combine_fsm_loop");
+    assert_f10_cache_fsm(rt::h3_f10_ohttp_hpke_key_nonce_encode_configs_fsm_loop, "h3_f10_ohttp_hpke_key_nonce_encode_configs_fsm_loop");
+    assert_f10_batch_fsm(rt::h3_f10_h3_qlog_hook_cold_stats_on_event_fsm_loop, "h3_f10_h3_qlog_hook_cold_stats_on_event_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_multipart_fsm_kernels() {
+    use rattle::multipart_contracts as rt;
+
+    assert_f10_tx_fsm(rt::mp_f10_multipart_inline_rule_slots_matcher_fsm_loop, "mp_f10_multipart_inline_rule_slots_matcher_fsm_loop");
+    assert_f10_window_fsm(rt::mp_f10_multipart_step_field_rule_seed_fsm_loop, "mp_f10_multipart_step_field_rule_seed_fsm_loop");
+    assert_f10_cache_fsm(rt::mp_f10_secure_multipart_part_budget_synthetic_hdrs_fsm_loop, "mp_f10_secure_multipart_part_budget_synthetic_hdrs_fsm_loop");
+    assert_f10_batch_fsm(rt::mp_f10_body_form_safe_masks_step_fsm_loop, "mp_f10_body_form_safe_masks_step_fsm_loop");
+    assert_f10_tx_fsm(rt::mp_f10_secure_form_decoder_reader_writer_fsm_loop, "mp_f10_secure_form_decoder_reader_writer_fsm_loop");
+    assert_f10_window_fsm(rt::mp_f10_content_disposition_rfc8187_ext_ascii_fsm_loop, "mp_f10_content_disposition_rfc8187_ext_ascii_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_simd_header_fsm_kernels() {
+    use rattle::simd_header_contracts as rt;
+
+    assert_f10_tx_fsm(rt::simd_f10_simd_luts_table_load16_ptr_fsm_loop, "simd_f10_simd_luts_table_load16_ptr_fsm_loop");
+    assert_f10_window_fsm(rt::simd_f10_simd_avx512_ctl_core_native_req_resp_fsm_loop, "simd_f10_simd_avx512_ctl_core_native_req_resp_fsm_loop");
+    assert_f10_cache_fsm(rt::simd_f10_simd_neon_req_line_ctl_core_fsm_loop, "simd_f10_simd_neon_req_line_ctl_core_fsm_loop");
+    assert_f10_batch_fsm(rt::simd_f10_simd_dispatch_cpu_feature_tiers_fsm_loop, "simd_f10_simd_dispatch_cpu_feature_tiers_fsm_loop");
+    assert_f10_tx_fsm(rt::simd_f10_simd_lazy_scan_checked_avx2_avx512_fsm_loop, "simd_f10_simd_lazy_scan_checked_avx2_avx512_fsm_loop");
+    assert_f10_window_fsm(rt::simd_f10_simd_uri_range_inline_spec_ows_fsm_loop, "simd_f10_simd_uri_range_inline_spec_ows_fsm_loop");
+    assert_f10_cache_fsm(rt::simd_f10_kani_simd_tail_window_shift_bounds_fsm_loop, "simd_f10_kani_simd_tail_window_shift_bounds_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_uri_range_fsm_kernels() {
+    use rattle::uri_range_contracts as rt;
+
+    assert_f10_tx_fsm(rt::uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop, "uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop");
+    assert_f10_window_fsm(rt::uri_f10_uri_origin_target_fast_norm_depth_fsm_loop, "uri_f10_uri_origin_target_fast_norm_depth_fsm_loop");
+    assert_f10_cache_fsm(rt::uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop, "uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop");
+    assert_f10_batch_fsm(rt::uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop, "uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop");
+    assert_f10_tx_fsm(rt::uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop, "uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop");
+    assert_f10_window_fsm(rt::uri_f10_redirect_origin_payload_encode_fsm_loop, "uri_f10_redirect_origin_payload_encode_fsm_loop");
+}
+
+#[test]
+fn diff_wave124_f10_web_security_cache_fsm_kernels() {
+    use rattle::web_security_cache_contracts as rt;
+
+    assert_f10_tx_fsm(rt::wsc_f10_proxy_status_sfv_list_entry_param_bounds_fsm_loop, "wsc_f10_proxy_status_sfv_list_entry_param_bounds_fsm_loop");
+    assert_f10_window_fsm(rt::wsc_f10_proxy_status_sfv_err_hash_str_param_fsm_loop, "wsc_f10_proxy_status_sfv_err_hash_str_param_fsm_loop");
+    assert_f10_cache_fsm(rt::wsc_f10_pool_single_probe_origin_key_hash_fsm_loop, "wsc_f10_pool_single_probe_origin_key_hash_fsm_loop");
+    assert_f10_batch_fsm(rt::wsc_f10_pool_idle_bucket_mux_link_tls_fsm_loop, "wsc_f10_pool_idle_bucket_mux_link_tls_fsm_loop");
+    assert_f10_tx_fsm(rt::wsc_f10_compression_dict_match_dest_dot_seg_fsm_loop, "wsc_f10_compression_dict_match_dest_dot_seg_fsm_loop");
+    assert_f10_window_fsm(rt::wsc_f10_cdn_cache_nvs_rules_query_params_fsm_loop, "wsc_f10_cdn_cache_nvs_rules_query_params_fsm_loop");
+    assert_f10_cache_fsm(rt::wsc_f10_cache_vary_fields_status_mask_expires_fsm_loop, "wsc_f10_cache_vary_fields_status_mask_expires_fsm_loop");
+    assert_f10_batch_fsm(rt::wsc_f10_cors_comma_tok_forwarded_ext_bounds_fsm_loop, "wsc_f10_cors_comma_tok_forwarded_ext_bounds_fsm_loop");
+}

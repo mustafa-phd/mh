@@ -1,0 +1,204 @@
+use marbhttp_header_secure::{
+    h1_conn::{validate_expect_header, ExpectState, H1BodyFraming, H1Conn, H1ConnConfig, H1ConnError, H1RequestAction, H1RequestSpec, H1ResponseAction, H1ResponseSpec, H1Role, H1State},
+    ConnectionSignals, FramingState, RequestMethod, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, Span,
+};
+
+const CONN_NONE: ConnectionSignals = ConnectionSignals::_from_bits(0);
+const CONN_KA: ConnectionSignals = ConnectionSignals::_from_bits(1);
+const CONN_CLOSE: ConnectionSignals = ConnectionSignals::_from_bits(2);
+const CONN_UPGRADE: ConnectionSignals = ConnectionSignals::_from_bits(4);
+
+fn make_req_outcome(ver: u8, cl: Option<u64>, chunked: bool, conn: ConnectionSignals, upgrade: Option<Span>, expect: bool) -> SecureOutcome {
+    let mut meta = SecureMetadata::_new(cl, chunked, Some(Span { off: 0, len: 4 }), upgrade, false, conn);
+    meta.expect_100_continue = expect;
+    SecureOutcome::_from_meta(64, Span { off: 0, len: 3 }, Span { off: 4, len: 1 }, ver, 1, meta)
+}
+
+fn make_resp_outcome(code: u16, ver: u8, cl: Option<u64>, chunked: bool, conn: ConnectionSignals, upgrade: Option<Span>) -> SecureResponseOutcome {
+    let meta = SecureMetadata::_new(cl, chunked, None, upgrade, false, conn);
+    SecureResponseOutcome::_from_meta(32, ver, code, Span { off: 13, len: 2 }, 1, meta)
+}
+
+#[test]
+fn server_keep_alive_reuse_and_body_tracking() {
+    let mut conn = H1Conn::server();
+    assert_eq!(conn.role(), H1Role::Server);
+    assert!(conn.can_reuse());
+
+    // Exchange 1: POST with Content-Length: 5 -> 200 OK with Content-Length: 2
+    let req1 = make_req_outcome(1, Some(5), false, CONN_NONE, None, false);
+    let act1 = conn.on_request_head(&req1, RequestMethod::Other).unwrap();
+    assert_eq!(act1, H1RequestAction { body_framing: H1BodyFraming::ContentLength(5), expect_100_continue: false, protocol_upgrade: false, keep_alive: true });
+    assert!(conn.is_reading_request_body());
+    conn.on_request_body_bytes(3).unwrap();
+    conn.on_request_body_bytes(2).unwrap();
+    assert!(!conn.is_reading_request_body());
+
+    let r1 = conn.on_send_response_head(H1ResponseSpec::new(200).with_content_length(2)).unwrap();
+    assert_eq!(r1, H1ResponseAction::Final { status: 200, body_framing: H1BodyFraming::ContentLength(2), keep_alive: true });
+    assert!(conn.on_response_body_bytes(2).unwrap());
+    assert!(conn.can_reuse());
+    assert_eq!(conn.exchanges_completed(), 1);
+
+    // Exchange 2: HEAD -> 200 OK with Content-Length: 100 (NoBody!)
+    let req2 = make_req_outcome(1, None, false, CONN_NONE, None, false);
+    conn.on_request_head(&req2, RequestMethod::Head).unwrap();
+    let r2 = conn.on_send_response_head(H1ResponseSpec::new(200).with_content_length(100)).unwrap();
+    assert_eq!(r2, H1ResponseAction::Final { status: 200, body_framing: H1BodyFraming::NoBody, keep_alive: true });
+    assert!(conn.can_reuse());
+    assert_eq!(conn.exchanges_completed(), 2);
+
+    // Exchange 3: HTTP/1.0 without keep-alive closes after response
+    let req3 = make_req_outcome(0, None, false, CONN_NONE, None, false);
+    let act3 = conn.on_request_head(&req3, RequestMethod::Other).unwrap();
+    assert!(!act3.keep_alive);
+    assert_eq!(conn.state(), H1State::Closing);
+    let r3 = conn.on_send_response_head(H1ResponseSpec::new(204).with_version(0)).unwrap();
+    assert_eq!(r3, H1ResponseAction::Final { status: 204, body_framing: H1BodyFraming::NoBody, keep_alive: false });
+    assert_eq!(conn.state(), H1State::Closed);
+    assert!(!conn.can_reuse());
+}
+
+#[test]
+fn pipelining_ordering_bounds_and_close_guard() {
+    // Disabled by default
+    let mut strict = H1Conn::server();
+    let get = make_req_outcome(1, None, false, CONN_NONE, None, false);
+    strict.on_request_head(&get, RequestMethod::Other).unwrap();
+    assert_eq!(strict.on_request_head(&get, RequestMethod::Other), Err(H1ConnError::PipeliningDisabled));
+
+    // Enabled with max_pipeline = 3
+    let mut srv = H1Conn::with_config(H1Role::Server, H1ConnConfig::new().with_max_pipeline(3));
+    srv.on_request_head(&get, RequestMethod::Other).unwrap();
+    srv.on_request_head(&get, RequestMethod::Head).unwrap();
+    let close_req = make_req_outcome(1, None, false, CONN_CLOSE, None, false);
+    srv.on_request_head(&close_req, RequestMethod::Other).unwrap();
+    assert_eq!(srv.in_flight(), 3);
+    assert_eq!(srv.state(), H1State::Closing);
+    // Rejects 4th request because closing
+    assert_eq!(srv.on_request_head(&get, RequestMethod::Other), Err(H1ConnError::ConnectionClosing));
+
+    // Drain FIFO: 1st GET (chunked), 2nd HEAD (no body), 3rd GET (close)
+    let r1 = srv.on_send_response_head(H1ResponseSpec::new(200).with_chunked(true)).unwrap();
+    assert_eq!(r1, H1ResponseAction::Final { status: 200, body_framing: H1BodyFraming::Chunked, keep_alive: false });
+    srv.on_response_body_complete().unwrap();
+    assert_eq!(srv.in_flight(), 2);
+
+    let r2 = srv.on_send_response_head(H1ResponseSpec::new(200).with_content_length(50)).unwrap();
+    assert_eq!(r2, H1ResponseAction::Final { status: 200, body_framing: H1BodyFraming::NoBody, keep_alive: false });
+    assert_eq!(srv.in_flight(), 1);
+
+    let r3 = srv.on_send_response_head(H1ResponseSpec::new(200).with_content_length(4)).unwrap();
+    assert_eq!(r3, H1ResponseAction::Final { status: 200, body_framing: H1BodyFraming::ContentLength(4), keep_alive: false });
+    assert!(srv.on_response_body_bytes(4).unwrap());
+    assert_eq!(srv.state(), H1State::Closed);
+    assert_eq!(srv.exchanges_completed(), 3);
+}
+
+#[test]
+fn expect_100_continue_reuses_framing_and_guards_early_rejection() {
+    assert_eq!(validate_expect_header(b"100-continue"), Ok(true));
+    assert_eq!(validate_expect_header(b"100-Continue, 100-CONTINUE"), Ok(true));
+    assert_eq!(validate_expect_header(b"100-continue, unknown"), Err(SecureError::ExpectationFailed));
+    assert_eq!(validate_expect_header(b""), Err(SecureError::ExpectationFailed));
+
+    // Feed through FramingState directly (zero duplication with PR #1039)
+    let cfg = SecureConfig::new();
+    let raw = b"POST /upload HTTP/1.1\r\nHost: ex.com\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n";
+    let mut fs = FramingState::new(&cfg);
+    fs.header(raw, Span { off: 23, len: 4 }, Span { off: 29, len: 6 }, 1, true);
+    fs.header(raw, Span { off: 37, len: 6 }, Span { off: 45, len: 12 }, 1, true);
+    fs.header(raw, Span { off: 59, len: 14 }, Span { off: 75, len: 2 }, 1, true);
+
+    let mut srv = H1Conn::server();
+    let (meta, act) = srv.on_request_from_framing(&fs, raw, Some(Span { off: 0, len: 4 }), Some(Span { off: 5, len: 7 }), 1, RequestMethod::Other).unwrap();
+    assert!(meta.has_expect_100_continue());
+    assert!(act.expect_100_continue);
+    assert_eq!(srv.expect_state(), ExpectState::PendingContinue);
+
+    // Send 103 Early Hints, then 100 Continue
+    assert_eq!(srv.on_send_informational(103), Ok(H1ResponseAction::Informational { status: 103, expect_100_satisfied: false }));
+    assert_eq!(srv.expect_state(), ExpectState::PendingContinue);
+    assert_eq!(srv.on_send_informational(100), Ok(H1ResponseAction::Informational { status: 100, expect_100_satisfied: true }));
+    assert_eq!(srv.expect_state(), ExpectState::ContinueSent);
+
+    // Receive body then 200 OK -> stays keep-alive
+    srv.on_request_body_bytes(10).unwrap();
+    let fin = srv.on_send_response_head(H1ResponseSpec::new(200).with_content_length(0)).unwrap();
+    assert_eq!(fin, H1ResponseAction::Final { status: 200, body_framing: H1BodyFraming::NoBody, keep_alive: true });
+    assert!(srv.can_reuse());
+
+    // Early rejection before reading body forces connection close (smuggling guard)
+    let mut srv2 = H1Conn::server();
+    srv2.on_request_from_framing(&fs, raw, Some(Span { off: 0, len: 4 }), Some(Span { off: 5, len: 7 }), 1, RequestMethod::Other).unwrap();
+    let rej = srv2.on_send_response_head(H1ResponseSpec::new(413).with_content_length(0)).unwrap();
+    assert_eq!(rej, H1ResponseAction::Final { status: 413, body_framing: H1BodyFraming::NoBody, keep_alive: false });
+    assert!(srv2.must_close());
+    assert_eq!(srv2.state(), H1State::Closed);
+}
+
+#[test]
+fn interim_1xx_limit_101_upgrade_and_connect_tunnel() {
+    // Client interim 1xx loop + limit
+    let mut cli = H1Conn::with_config(H1Role::Client, H1ConnConfig::new().with_max_interim_responses(2));
+    cli.on_send_request_head(H1RequestSpec::new(RequestMethod::Other)).unwrap();
+    let r102 = make_resp_outcome(102, 1, None, false, CONN_NONE, None);
+    let r103 = make_resp_outcome(103, 1, None, false, CONN_NONE, None);
+    assert_eq!(cli.on_response_head(&r102), Ok(H1ResponseAction::Informational { status: 102, expect_100_satisfied: false }));
+    assert_eq!(cli.on_response_head(&r103), Ok(H1ResponseAction::Informational { status: 103, expect_100_satisfied: false }));
+    assert_eq!(cli.on_response_head(&r103), Err(H1ConnError::TooManyInterimResponses));
+    assert_eq!(cli.state(), H1State::Closed);
+
+    // 101 Switching Protocols upgrade handoff (client + server)
+    let mut ws_cli = H1Conn::client();
+    let upg_act = ws_cli.on_send_request_head(H1RequestSpec::new(RequestMethod::Other).with_connection(CONN_UPGRADE).with_upgrade(true)).unwrap();
+    assert!(upg_act.protocol_upgrade);
+    let r101 = make_resp_outcome(101, 1, None, false, CONN_UPGRADE, Some(Span { off: 0, len: 9 }));
+    assert_eq!(ws_cli.on_response_head(&r101), Ok(H1ResponseAction::Upgraded));
+    assert_eq!(ws_cli.state(), H1State::Upgraded);
+    assert_eq!(ws_cli.on_send_request_head(H1RequestSpec::new(RequestMethod::Other)), Err(H1ConnError::ConnectionUpgraded));
+
+    // Reject 101 if request did not ask for upgrade
+    let mut bad_upg = H1Conn::client();
+    bad_upg.on_send_request_head(H1RequestSpec::new(RequestMethod::Other)).unwrap();
+    assert_eq!(bad_upg.on_response_head(&r101), Err(H1ConnError::UpgradeNotRequested));
+    assert_eq!(bad_upg.state(), H1State::Closed);
+
+    // 200 OK to CONNECT establishes tunnel
+    let mut tun = H1Conn::client();
+    tun.on_send_request_head(H1RequestSpec::new(RequestMethod::Connect)).unwrap();
+    let r200 = make_resp_outcome(200, 1, None, false, CONN_NONE, None);
+    assert_eq!(tun.on_response_head(&r200), Ok(H1ResponseAction::TunnelEstablished));
+    assert_eq!(tun.state(), H1State::Tunnel);
+    assert_eq!(tun.on_send_request_head(H1RequestSpec::new(RequestMethod::Other)), Err(H1ConnError::ConnectionTunneled));
+}
+
+#[test]
+fn close_delimited_eof_and_smuggling_overflow_guards() {
+    // Close-delimited HTTP/1.0 response completes cleanly on EOF
+    let mut cli = H1Conn::client();
+    cli.on_send_request_head(H1RequestSpec::new(RequestMethod::Other).with_version(0).with_connection(CONN_KA)).unwrap();
+    let resp = make_resp_outcome(200, 0, None, false, CONN_NONE, None);
+    let act = cli.on_response_head(&resp).unwrap();
+    assert_eq!(act, H1ResponseAction::Final { status: 200, body_framing: H1BodyFraming::CloseDelimited, keep_alive: false });
+    assert_eq!(cli.on_response_body_bytes(128), Ok(false));
+    cli.on_eof().unwrap();
+    assert_eq!(cli.state(), H1State::Closed);
+    assert_eq!(cli.exchanges_completed(), 1);
+
+    // Truncated Content-Length fails on EOF
+    let mut trunc = H1Conn::client();
+    trunc.on_send_request_head(H1RequestSpec::new(RequestMethod::Other)).unwrap();
+    let resp_cl = make_resp_outcome(200, 1, Some(10), false, CONN_NONE, None);
+    trunc.on_response_head(&resp_cl).unwrap();
+    trunc.on_response_body_bytes(4).unwrap();
+    assert_eq!(trunc.on_eof(), Err(H1ConnError::IncompleteBody));
+    assert_eq!(trunc.state(), H1State::Closed);
+
+    // Body overflow poisons connection
+    let mut ovf = H1Conn::client();
+    ovf.on_send_request_head(H1RequestSpec::new(RequestMethod::Other)).unwrap();
+    ovf.on_response_head(&resp_cl).unwrap();
+    assert_eq!(ovf.on_response_body_bytes(11), Err(H1ConnError::BodyOverflow));
+    assert_eq!(ovf.state(), H1State::Closed);
+}

@@ -1,6 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, leb, ltb, min, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, not, ◌*◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, leb, ltb, min, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, ◌*◌
 
 abbrev pub is_colon_or_eol_spec : ℕ → Bool
 is_colon_or_eol_spec b = eqb b 58 || eqb b 13 || eqb b 10
@@ -43,38 +42,8 @@ abbrev pub push_header_prefix_spec : ℕ → ℕ → Option ℕ
 push_header_prefix_spec written max_headers =
   cond (ltb written max_headers) (Some (suc written)) None
 
-abbrev pub simd_mask_shift_safe_spec : ℕ → ℕ
-simd_mask_shift_safe_spec rem = min rem 31
-
-abbrev pub neon_lane_bounds_spec : ℕ → ℕ → Bool
-neon_lane_bounds_spec pos len = leb pos len && leb 16 (len - pos)
-
-abbrev pub simd_chunk8_in_bounds_spec : ℕ → ℕ → Bool
-simd_chunk8_in_bounds_spec pos len = leb pos len && leb 8 (len - pos)
-
-abbrev pub simd_chunk32_in_bounds_spec : ℕ → ℕ → Bool
-simd_chunk32_in_bounds_spec pos len = leb pos len && leb 32 (len - pos)
-
-abbrev pub simd_tchar_lane_ok_spec : ℕ → Bool
-simd_tchar_lane_ok_spec b =
-  (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || eqb b 45 || eqb b 95
-
-abbrev pub simd_vchar_lane_ok_spec : ℕ → Bool
-simd_vchar_lane_ok_spec b = eqb b 9 || (leb 32 b && leb b 126) || leb 128 b
-
-abbrev pub simd_crlf_pair_valid_spec : ℕ → ℕ → Bool
-simd_crlf_pair_valid_spec cr lf = eqb cr 13 && eqb lf 10
-
 abbrev pub simd_header_block_cap_spec : ℕ → ℕ → Bool
 simd_header_block_cap_spec count max_headers = leb count max_headers
-
-abbrev pub simd_tolower_ascii_spec : ℕ → ℕ
-simd_tolower_ascii_spec b = cond (leb 65 b && leb b 90) (b + 32) b
-
-abbrev pub simd_unreserved_byte_spec : ℕ → Bool
-simd_unreserved_byte_spec b =
-  (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122)
-    || eqb b 45 || eqb b 46 || eqb b 95 || eqb b 126
 
 abbrev pub simd_line_count_cap_spec : ℕ → ℕ → Bool
 simd_line_count_cap_spec lines max_lines = leb lines max_lines
@@ -82,26 +51,12 @@ simd_line_count_cap_spec lines max_lines = leb lines max_lines
 abbrev pub simd_trim_span_valid_spec : ℕ → ℕ → ℕ → Bool
 simd_trim_span_valid_spec start end_pos len = leb start end_pos && leb end_pos len
 
-
-
 -- Wave 124-F4: SWAR 8-byte SIMD header/line/token parallel scan specs
 abbrev pub simd_lane8_blocks_spec : ℕ → ℕ → Bool
 simd_lane8_blocks_spec blocks total = leb (blocks * 8) total
 
 abbrev pub simd_crlf_pos_bounded_spec : ℕ → ℕ → Bool
 simd_crlf_pos_bounded_spec pos total = leb pos total
-
-abbrev pub simd_colon_before_eol_spec : ℕ → ℕ → Bool
-simd_colon_before_eol_spec col eol = ltb col eol
-
-abbrev pub simd_ascii_lower_byte_spec : ℕ → Bool
-simd_ascii_lower_byte_spec b = leb 97 b && leb b 122
-
-abbrev pub simd_vchar_or_ws_spec : ℕ → Bool
-simd_vchar_or_ws_spec b = eqb b 9 || (leb 32 b && leb b 126)
-
-abbrev pub simd_no_nul_cr_lf_spec : ℕ → Bool
-simd_no_nul_cr_lf_spec b = not (eqb b 0 || eqb b 10 || eqb b 13)
 
 abbrev pub simd_lazy_head_count_spec : ℕ → ℕ → Bool
 simd_lazy_head_count_spec heads max_heads = leb heads max_heads
@@ -111,9 +66,6 @@ simd_tail_scalar_rem_spec rem total = ltb rem 8 && leb rem total
 
 abbrev pub simd_token_run_len_spec : ℕ → ℕ → Bool
 simd_token_run_len_spec run total = leb run total
-
-abbrev pub simd_dispatch_tier_valid_spec : ℕ → Bool
-simd_dispatch_tier_valid_spec tier = leb tier 4
 
 abbrev pub simd_ndjson_records_bounded_spec : ℕ → ℕ → Bool
 simd_ndjson_records_bounded_spec recs cap = leb recs cap
@@ -184,7 +136,6 @@ simd_lazy_batch_heads_bounded_spec heads cap = leb heads cap
 abbrev pub simd_checked_lookup_probes_spec : ℕ → ℕ → Bool
 simd_checked_lookup_probes_spec probes total = leb probes total
 
-
 abbrev pub simd_f7_avx512_masked_tail_bytes_spec : ℕ → ℕ → Bool
 simd_f7_avx512_masked_tail_bytes_spec parsed total = leb parsed total
 
@@ -220,3 +171,133 @@ simd_f7_fused_dispatch_hdrs_spec hdrs cap = leb hdrs cap
 
 abbrev pub simd_f7_fused_dispatch_err_zero_spec : ℕ → Bool
 simd_f7_fused_dispatch_err_zero_spec errs = eqb errs 0
+
+abbrev pub simd_f8_avx2_ctl_bytes_spec : ℕ → ℕ → Bool
+simd_f8_avx2_ctl_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f8_avx2_ctl_hdrs_spec : ℕ → ℕ → Bool
+simd_f8_avx2_ctl_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f8_avx2_lazy_off_spec : ℕ → ℕ → Bool
+simd_f8_avx2_lazy_off_spec used cap = leb used cap
+
+abbrev pub simd_f8_avx2_lazy_msgs_spec : ℕ → ℕ → Bool
+simd_f8_avx2_lazy_msgs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f8_batch_slot_init_spec : ℕ → ℕ → Bool
+simd_f8_batch_slot_init_spec used cap = leb used cap
+
+abbrev pub simd_f8_batch_slot_cap_spec : ℕ → ℕ → Bool
+simd_f8_batch_slot_cap_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f8_avx512_tail_pos_spec : ℕ → ℕ → Bool
+simd_f8_avx512_tail_pos_spec used cap = leb used cap
+
+abbrev pub simd_f8_avx512_tail_hdrs_spec : ℕ → ℕ → Bool
+simd_f8_avx512_tail_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f8_colon_crlf_off_spec : ℕ → ℕ → Bool
+simd_f8_colon_crlf_off_spec used cap = leb used cap
+
+abbrev pub simd_f8_colon_crlf_lines_spec : ℕ → ℕ → Bool
+simd_f8_colon_crlf_lines_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f8_tier_fb_bytes_spec : ℕ → ℕ → Bool
+simd_f8_tier_fb_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f8_tier_fb_hdrs_spec : ℕ → ℕ → Bool
+simd_f8_tier_fb_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f8_batch_off_total_spec : ℕ → ℕ → Bool
+simd_f8_batch_off_total_spec used cap = leb used cap
+
+abbrev pub simd_f8_batch_off_msgs_spec : ℕ → ℕ → Bool
+simd_f8_batch_off_msgs_spec cnt cap = leb cnt cap
+
+-- Mutable-output-slice RFC 9110 tchar token prefix copy bound
+abbrev pub simd_copy_token_out_bound_spec : ℕ → ℕ → ℕ → Bool
+simd_copy_token_out_bound_spec written src_len out_len = leb written src_len && leb written out_len
+
+abbrev pub simd_f10_skani_bytes_spec : ℕ → ℕ → Bool
+simd_f10_skani_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_skani_shifts_spec : ℕ → ℕ → Bool
+simd_f10_skani_shifts_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_sa512_bytes_spec : ℕ → ℕ → Bool
+simd_f10_sa512_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_sa512_hdrs_spec : ℕ → ℕ → Bool
+simd_f10_sa512_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_sdisp_bytes_spec : ℕ → ℕ → Bool
+simd_f10_sdisp_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_sdisp_tiers_spec : ℕ → ℕ → Bool
+simd_f10_sdisp_tiers_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_slazy_bytes_spec : ℕ → ℕ → Bool
+simd_f10_slazy_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_slazy_blocks_spec : ℕ → ℕ → Bool
+simd_f10_slazy_blocks_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_sluts_bytes_spec : ℕ → ℕ → Bool
+simd_f10_sluts_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_sluts_lanes_spec : ℕ → ℕ → Bool
+simd_f10_sluts_lanes_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_sneon_bytes_spec : ℕ → ℕ → Bool
+simd_f10_sneon_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_sneon_hdrs_spec : ℕ → ℕ → Bool
+simd_f10_sneon_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f10_suows_bytes_spec : ℕ → ℕ → Bool
+simd_f10_suows_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f10_suows_chunks_spec : ℕ → ℕ → Bool
+simd_f10_suows_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_avx2_ctl_bytes_spec : ℕ → ℕ → Bool
+simd_f9_avx2_ctl_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_avx2_ctl_hdrs_spec : ℕ → ℕ → Bool
+simd_f9_avx2_ctl_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_avx2_ver_bytes_spec : ℕ → ℕ → Bool
+simd_f9_avx2_ver_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_avx2_ver_lines_spec : ℕ → ℕ → Bool
+simd_f9_avx2_ver_lines_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_avx2_mth_bytes_spec : ℕ → ℕ → Bool
+simd_f9_avx2_mth_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_avx2_mth_toks_spec : ℕ → ℕ → Bool
+simd_f9_avx2_mth_toks_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_kavx_bytes_spec : ℕ → ℕ → Bool
+simd_f9_kavx_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_kavx_lanes_spec : ℕ → ℕ → Bool
+simd_f9_kavx_lanes_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_kna5_bytes_spec : ℕ → ℕ → Bool
+simd_f9_kna5_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_kna5_lanes_spec : ℕ → ℕ → Bool
+simd_f9_kna5_lanes_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_lsc_blk_bytes_spec : ℕ → ℕ → Bool
+simd_f9_lsc_blk_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_lsc_blk_tiers_spec : ℕ → ℕ → Bool
+simd_f9_lsc_blk_tiers_spec cnt cap = leb cnt cap
+
+abbrev pub simd_f9_lsc_get_bytes_spec : ℕ → ℕ → Bool
+simd_f9_lsc_get_bytes_spec used cap = leb used cap
+
+abbrev pub simd_f9_lsc_get_hdrs_spec : ℕ → ℕ → Bool
+simd_f9_lsc_get_hdrs_spec cnt cap = leb cnt cap

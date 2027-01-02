@@ -2,6 +2,27 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.simd_header_contracts.crate.given use
+    simd_f10_kani_simd_tail_window_shift_bounds_fsm_loop-given,
+    simd_f10_simd_avx512_ctl_core_native_req_resp_fsm_loop-given,
+    simd_f10_simd_dispatch_cpu_feature_tiers_fsm_loop-given,
+    simd_f10_simd_lazy_scan_checked_avx2_avx512_fsm_loop-given,
+    simd_f10_simd_luts_table_load16_ptr_fsm_loop-given,
+    simd_f10_simd_neon_req_line_ctl_core_fsm_loop-given,
+    simd_f10_simd_uri_range_inline_spec_ows_fsm_loop-given,
+    simd_f9_avx2_ctl_core_fast_alnum_dash_fsm_loop-given,
+    simd_f9_avx2_http1_ver_crlf_path_stop_fsm_loop-given,
+    simd_f9_avx2_req_method_slow_packed_ctl_fsm_loop-given,
+    simd_f9_kani_avx2_ctl_tail_window_bounds_fsm_loop-given,
+    simd_f9_kani_neon_avx512_header_index_fsm_loop-given,
+    simd_f9_lazy_scan_blank_search_tier_tail_fsm_loop-given,
+    simd_f9_lazy_scan_get_header_tier_avx2_fsm_loop-given,
+    simd_copy_valid_token_prefix_into_slice-given, simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop-given,
+    simd_f8_avx2_lazy_head_batch_one_pipeline_fsm_loop-given,
+    simd_f8_avx2_batch_slot_uninit_commit_fsm_loop-given,
+    simd_f8_avx512_avx2_ctl_tail_parity_fsm_loop-given,
+    simd_f8_avx2_colon_crlf_mask_advance_fsm_loop-given,
+    simd_f8_simd_req_resp_tier_fallback_fsm_loop-given,
+    simd_f8_simd_uninit_batch_offset_table_fsm_loop-given,
     simd_f7_avx512_masked_tail_compat_fsm_loop-given,
     simd_f7_avx2_ctl_resume_batch_fsm_loop-given,
     simd_f7_sse_tier_cap_fallback_fsm_loop-given,
@@ -30,8 +51,6 @@ from Rattle.simd_header_contracts.crate.given use
     simd_validate_token_list_slice-given,
     simd_crlf_line_offsets_scan_loop-given,
     simd_header_name_lowercase_match_scan-given,
-    simd_ndjson_swar_delim_scan-given,
-    simd_sse_has_crlf_nul_scan-given,
     simd_form_unquoted_run_scan-given,
     simd_swar8_header_block_index_loop-given,
     simd_swar8_tchar_and_lowercase_scan_loop-given,
@@ -86,7 +105,6 @@ simd_validate_token_list_slice = record {
   loop-i_tws-measure = λ now. length now.buf - now.i_tws;
 }
 
-
 abbrev pub simd_header_name_lowercase_match_scan {𝓁} : simd_header_name_lowercase_match_scan-given {𝓁, _}
 simd_header_name_lowercase_match_scan = record {
   loop-i = λ now.
@@ -106,36 +124,6 @@ simd_crlf_line_offsets_scan_loop = record {
     (now.n ≡ length now.buf.now)
     × (now.pos_line ≤ now.n);
   loop-pos_line-measure = λ now. length now.buf - now.pos_line;
-}
-
-abbrev pub simd_ndjson_swar_delim_scan {𝓁} : simd_ndjson_swar_delim_scan-given {𝓁, _}
-simd_ndjson_swar_delim_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub simd_sse_has_crlf_nul_scan {𝓁} : simd_sse_has_crlf_nul_scan-given {𝓁, _}
-simd_sse_has_crlf_nul_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
 }
 
 abbrev pub simd_form_unquoted_run_scan {𝓁} : simd_form_unquoted_run_scan-given {𝓁, _}
@@ -323,7 +311,6 @@ simd_neon_lazy_batch_checked_lookup_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-
 abbrev pub simd_f7_avx512_masked_tail_compat_fsm_loop {𝓁} : simd_f7_avx512_masked_tail_compat_fsm_loop-given {𝓁, _}
 simd_f7_avx512_masked_tail_compat_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.parsed ≤ now.total_bytes) × (now.hdrs ≤ now.max_hdrs);
@@ -357,5 +344,137 @@ simd_f7_lazy_head_scan_index_fsm_loop = record {
 abbrev pub simd_f7_fused_req_resp_dispatch_fsm_loop {𝓁} : simd_f7_fused_req_resp_dispatch_fsm_loop-given {𝓁, _}
 simd_f7_fused_req_resp_dispatch_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.hdrs ≤ now.max_hdrs) × (now.errs ≡ 0);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop {𝓁} : simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop-given {𝓁, _}
+simd_f8_avx2_ctl_plain_packed_zero_spill_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f8_avx2_lazy_head_batch_one_pipeline_fsm_loop {𝓁} : simd_f8_avx2_lazy_head_batch_one_pipeline_fsm_loop-given {𝓁, _}
+simd_f8_avx2_lazy_head_batch_one_pipeline_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f8_avx2_batch_slot_uninit_commit_fsm_loop {𝓁} : simd_f8_avx2_batch_slot_uninit_commit_fsm_loop-given {𝓁, _}
+simd_f8_avx2_batch_slot_uninit_commit_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f8_avx512_avx2_ctl_tail_parity_fsm_loop {𝓁} : simd_f8_avx512_avx2_ctl_tail_parity_fsm_loop-given {𝓁, _}
+simd_f8_avx512_avx2_ctl_tail_parity_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f8_avx2_colon_crlf_mask_advance_fsm_loop {𝓁} : simd_f8_avx2_colon_crlf_mask_advance_fsm_loop-given {𝓁, _}
+simd_f8_avx2_colon_crlf_mask_advance_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f8_simd_req_resp_tier_fallback_fsm_loop {𝓁} : simd_f8_simd_req_resp_tier_fallback_fsm_loop-given {𝓁, _}
+simd_f8_simd_req_resp_tier_fallback_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f8_simd_uninit_batch_offset_table_fsm_loop {𝓁} : simd_f8_simd_uninit_batch_offset_table_fsm_loop-given {𝓁, _}
+simd_f8_simd_uninit_batch_offset_table_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_copy_valid_token_prefix_into_slice {𝓁} : simd_copy_valid_token_prefix_into_slice-given {𝓁, _}
+simd_copy_valid_token_prefix_into_slice = record {
+  tok_scan = λ now. (now.n ≡ length now.src.now) × (now.i ≤ now.n) × (now.i ≤ length now.out.old);
+  tok_scan-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub simd_f10_kani_simd_tail_window_shift_bounds_fsm_loop {𝓁} : simd_f10_kani_simd_tail_window_shift_bounds_fsm_loop-given {𝓁, _}
+simd_f10_kani_simd_tail_window_shift_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f10_simd_avx512_ctl_core_native_req_resp_fsm_loop {𝓁} : simd_f10_simd_avx512_ctl_core_native_req_resp_fsm_loop-given {𝓁, _}
+simd_f10_simd_avx512_ctl_core_native_req_resp_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f10_simd_dispatch_cpu_feature_tiers_fsm_loop {𝓁} : simd_f10_simd_dispatch_cpu_feature_tiers_fsm_loop-given {𝓁, _}
+simd_f10_simd_dispatch_cpu_feature_tiers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f10_simd_lazy_scan_checked_avx2_avx512_fsm_loop {𝓁} : simd_f10_simd_lazy_scan_checked_avx2_avx512_fsm_loop-given {𝓁, _}
+simd_f10_simd_lazy_scan_checked_avx2_avx512_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f10_simd_luts_table_load16_ptr_fsm_loop {𝓁} : simd_f10_simd_luts_table_load16_ptr_fsm_loop-given {𝓁, _}
+simd_f10_simd_luts_table_load16_ptr_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f10_simd_neon_req_line_ctl_core_fsm_loop {𝓁} : simd_f10_simd_neon_req_line_ctl_core_fsm_loop-given {𝓁, _}
+simd_f10_simd_neon_req_line_ctl_core_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f10_simd_uri_range_inline_spec_ows_fsm_loop {𝓁} : simd_f10_simd_uri_range_inline_spec_ows_fsm_loop-given {𝓁, _}
+simd_f10_simd_uri_range_inline_spec_ows_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f9_avx2_ctl_core_fast_alnum_dash_fsm_loop {𝓁} : simd_f9_avx2_ctl_core_fast_alnum_dash_fsm_loop-given {𝓁, _}
+simd_f9_avx2_ctl_core_fast_alnum_dash_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f9_avx2_http1_ver_crlf_path_stop_fsm_loop {𝓁} : simd_f9_avx2_http1_ver_crlf_path_stop_fsm_loop-given {𝓁, _}
+simd_f9_avx2_http1_ver_crlf_path_stop_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f9_avx2_req_method_slow_packed_ctl_fsm_loop {𝓁} : simd_f9_avx2_req_method_slow_packed_ctl_fsm_loop-given {𝓁, _}
+simd_f9_avx2_req_method_slow_packed_ctl_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f9_kani_avx2_ctl_tail_window_bounds_fsm_loop {𝓁} : simd_f9_kani_avx2_ctl_tail_window_bounds_fsm_loop-given {𝓁, _}
+simd_f9_kani_avx2_ctl_tail_window_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f9_kani_neon_avx512_header_index_fsm_loop {𝓁} : simd_f9_kani_neon_avx512_header_index_fsm_loop-given {𝓁, _}
+simd_f9_kani_neon_avx512_header_index_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f9_lazy_scan_blank_search_tier_tail_fsm_loop {𝓁} : simd_f9_lazy_scan_blank_search_tier_tail_fsm_loop-given {𝓁, _}
+simd_f9_lazy_scan_blank_search_tier_tail_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub simd_f9_lazy_scan_get_header_tier_avx2_fsm_loop {𝓁} : simd_f9_lazy_scan_get_header_tier_avx2_fsm_loop-given {𝓁, _}
+simd_f9_lazy_scan_get_header_tier_avx2_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

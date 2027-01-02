@@ -338,8 +338,7 @@ fn map_hs_plan(origin_override: Option<ContentEncoding>, has_explicit_etag: bool
     })
 }
 
-pub(crate) fn parse_outermost_encoding(raw: &[u8], allowed: AllowedEncodings, require_supported: bool) -> Result<Option<ContentEncoding>, CE> {
-    let mut outer = None;
+fn parse_outermost_encoding_into(raw: &[u8], allowed: AllowedEncodings, require_supported: bool, outer: &mut Option<ContentEncoding>) -> Result<(), CE> {
     for part in raw.split(|&b| b == b',') {
         let tok = marbhttp_header_secure::trim_ows(part);
         if tok.is_empty() {
@@ -348,9 +347,15 @@ pub(crate) fn parse_outermost_encoding(raw: &[u8], allowed: AllowedEncodings, re
         let enc = ContentEncoding::from_token(tok)?;
         if enc != ContentEncoding::Identity {
             bail_if!(!allowed.allows(enc) || (require_supported && !enc.is_supported()), CE::UnsupportedEncoding);
-            outer = Some(enc);
+            *outer = Some(enc);
         }
     }
+    Ok(())
+}
+
+pub(crate) fn parse_outermost_encoding(raw: &[u8], allowed: AllowedEncodings, require_supported: bool) -> Result<Option<ContentEncoding>, CE> {
+    let mut outer = None;
+    parse_outermost_encoding_into(raw, allowed, require_supported, &mut outer)?;
     Ok(outer)
 }
 
@@ -369,9 +374,7 @@ const fn guarded_pass_through(orig: ContentEncoding, reason: TranscodeGuardReaso
     }
 }
 
-fn negotiate_stacked_override(raw_ce: Option<&[u8]>, accept_encoding: Option<&[u8]>, etag: Option<&[u8]>, has_integrity_digest: bool, has_avail_dict: bool, policy: &TranscodePolicy) -> Result<TranscodeDecision, CE> {
-    let raw = raw_ce.ok_or(CE::UnsupportedEncoding)?;
-    let orig = parse_outermost_encoding(raw, policy.allowed_origin, true)?.ok_or(CE::UnsupportedEncoding)?;
+fn negotiate_stacked_override(orig: ContentEncoding, accept_encoding: Option<&[u8]>, etag: Option<&[u8]>, has_integrity_digest: bool, has_avail_dict: bool, policy: &TranscodePolicy) -> Result<TranscodeDecision, CE> {
     let has_strong_etag = match etag {
         Some(raw_etag) => !marbhttp_header_secure::cond::parse_etag(raw_etag).map_err(|_| CE::InvalidData)?.weak,
         None => false,
@@ -402,11 +405,19 @@ fn negotiate_stacked_override(raw_ce: Option<&[u8]>, accept_encoding: Option<&[u
     })
 }
 
+fn map_hs_err(e: marbhttp_header_secure::transcode::TranscodeError) -> CE {
+    use marbhttp_header_secure::transcode::TranscodeError as HsErr;
+    match e {
+        HsErr::InvalidAcceptEncoding | HsErr::InvalidETag => CE::InvalidData,
+        _ => CE::UnsupportedEncoding,
+    }
+}
+
 /// Negotiates a [`TranscodeDecision`] from full HTTP request/response metadata (`TranscodeRequest`) with all RFC 9110 / RFC 9111 / RFC 9530 / RFC 9842 proxy safety guards enforced:
 /// `Cache-Control: no-transform`, `206` / `Content-Range`, strong `ETag` weakening/preservation, integrity digests (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, `Unencoded-Digest`),
 /// stacked `Content-Encoding`, and RFC 9842 Compression Dictionary Transport.
 pub fn negotiate_transcoding_request(req: &TranscodeRequest<'_>, policy: &TranscodePolicy) -> Result<TranscodeDecision, CE> {
-    use marbhttp_header_secure::transcode::{self as hs, TranscodeError as HsErr};
+    use marbhttp_header_secure::transcode as hs;
     let origin = req.content_encoding.and_then(|raw| ContentEncoding::from_token(raw).ok());
     if let Some(orig) = origin
         && !policy.allowed_origin.allows(orig)
@@ -414,12 +425,11 @@ pub fn negotiate_transcoding_request(req: &TranscodeRequest<'_>, policy: &Transc
         return Err(CE::UnsupportedEncoding);
     }
     let hs_policy = to_hs_policy(policy, origin);
-    let hs_plan = hs::negotiate_transcoding(req, &hs_policy).map_err(|e| match e {
-        HsErr::InvalidAcceptEncoding | HsErr::InvalidETag => CE::InvalidData,
-        _ => CE::UnsupportedEncoding,
-    })?;
+    let hs_plan = hs::negotiate_transcoding(req, &hs_policy).map_err(map_hs_err)?;
     if policy.allow_stacked_transcode && hs_plan.guard_reason() == Some(TranscodeGuardReason::StackedContentEncoding) {
-        return negotiate_stacked_override(req.content_encoding, req.accept_encoding, req.etag, req.has_integrity_digest, req.available_dictionary.is_some(), policy);
+        let raw = req.content_encoding.ok_or(CE::UnsupportedEncoding)?;
+        let orig = parse_outermost_encoding(raw, policy.allowed_origin, true)?.ok_or(CE::UnsupportedEncoding)?;
+        return negotiate_stacked_override(orig, req.accept_encoding, req.etag, req.has_integrity_digest, req.available_dictionary.is_some(), policy);
     }
     map_hs_plan(origin, req.etag.is_some(), hs_plan, policy)
 }
@@ -430,27 +440,22 @@ pub fn negotiate_transcoding_request(req: &TranscodeRequest<'_>, policy: &Transc
 pub fn negotiate_transcoding_headers(
     status_code: Option<u16>, req_headers: Option<&marbhttp_header_secure::HeaderMap>, resp_headers: &marbhttp_header_secure::HeaderMap, policy: &TranscodePolicy,
 ) -> Result<TranscodeDecision, CE> {
-    use marbhttp_header_secure::transcode::{self as hs, TranscodeError as HsErr};
+    use marbhttp_header_secure::transcode as hs;
     use marbhttp_header_secure::KnownHeader;
     let origin = resp_headers.get(KnownHeader::ContentEncoding).and_then(|raw| ContentEncoding::from_token(raw).ok());
     let hs_policy = to_hs_policy(policy, origin);
-    let hs_plan = hs::negotiate_transcoding_headers(status_code, req_headers, resp_headers, &hs_policy).map_err(|e| match e {
-        HsErr::InvalidAcceptEncoding | HsErr::InvalidETag => CE::InvalidData,
-        _ => CE::UnsupportedEncoding,
-    })?;
+    let hs_plan = hs::negotiate_transcoding_headers(status_code, req_headers, resp_headers, &hs_policy).map_err(map_hs_err)?;
     if policy.allow_stacked_transcode && hs_plan.guard_reason() == Some(TranscodeGuardReason::StackedContentEncoding) {
-        let mut combined = Vec::new();
+        let mut orig = None;
         for val in resp_headers.get_all(KnownHeader::ContentEncoding) {
-            if !combined.is_empty() {
-                combined.push(b',');
-            }
-            combined.extend_from_slice(val);
+            parse_outermost_encoding_into(val, policy.allowed_origin, true, &mut orig)?;
         }
+        let orig = orig.ok_or(CE::UnsupportedEncoding)?;
         let ae = req_headers.and_then(|h| h.get(KnownHeader::AcceptEncoding));
         let etag = resp_headers.get(KnownHeader::ETag);
-        let has_digest = [b"digest".as_slice(), b"repr-digest", b"content-digest", b"content-md5", b"unencoded-digest"].iter().any(|&h| resp_headers.get(h).is_some());
+        let has_digest = resp_headers.iter().any(|(name, _)| hs::is_integrity_digest_header(name));
         let has_avail = req_headers.is_some_and(|h| h.get(b"available-dictionary".as_slice()).is_some());
-        return negotiate_stacked_override(Some(&combined), ae, etag, has_digest, has_avail, policy);
+        return negotiate_stacked_override(orig, ae, etag, has_digest, has_avail, policy);
     }
     let has_etag = resp_headers.get(KnownHeader::ETag).is_some();
     map_hs_plan(None, has_etag, hs_plan, policy)
@@ -636,10 +641,9 @@ mod alloc_transcode {
         /// Builds a [`ContentTranscoder`] decoding a single or stacked `Content-Encoding` header (e.g. `b"gzip, br"`) into `to` with decompression-bomb protection (`guard`).
         pub fn from_header_with_guard(content_encoding: &[u8], to: ContentEncoding, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
             bail_if!(!to.is_supported(), CE::UnsupportedEncoding);
-            let Some(outer) = parse_outermost_encoding(content_encoding, AllowedEncodings::all(), true)? else {
+            let Some((outer, dec)) = ContentEncodingDecoder::from_header_outer_guarded_with_outer(content_encoding, crate::codec::DEFAULT_MAX_ENCODING_DEPTH, guard)? else {
                 return Self::from_encodings_with_guard(ContentEncoding::Identity, to, level, guard);
             };
-            let dec = ContentEncodingDecoder::from_header_guarded(content_encoding, crate::codec::DEFAULT_MAX_ENCODING_DEPTH, guard)?;
             Ok(Self::from_guarded_decoder(outer, BoundedDecoder::new(dec, guard), to, level))
         }
         /// Builds a [`ContentTranscoder`] decoding an RFC 9842 `dcb` (Dictionary-Compressed Brotli) stream into `to` with decompression-bomb protection (`guard`).
@@ -689,40 +693,6 @@ mod alloc_transcode {
                         return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
                     }
                     let (mut in_pos, mut out_pos) = (0usize, 0usize);
-                    if mid.is_unallocated() && !*dec_done {
-                        let mut stack_mid = [0u8; 4096];
-                        loop {
-                            let dp = dec.process(&input[in_pos..], &mut stack_mid, is_eof).inspect_err(|&e| *err = Some(e))?;
-                            in_pos += dp.consumed;
-                            if dp.finished {
-                                *dec_done = true;
-                            }
-                            if dp.produced > 0 || *dec_done {
-                                let ep = enc.process(&stack_mid[..dp.produced], &mut output[out_pos..], *dec_done).inspect_err(|&e| *err = Some(e))?;
-                                out_pos += ep.produced;
-                                if ep.consumed < dp.produced {
-                                    mid.push_slice(&stack_mid[ep.consumed..dp.produced]);
-                                    return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
-                                }
-                                if ep.finished {
-                                    if in_pos < input.len() {
-                                        *err = Some(CE::InvalidData);
-                                        return Err(CE::InvalidData);
-                                    }
-                                    return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
-                                }
-                                if out_pos == output.len() || (*dec_done && ep.produced == 0) {
-                                    return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
-                                }
-                                if *dec_done {
-                                    continue;
-                                }
-                            }
-                            if dp.consumed == 0 && dp.produced == 0 {
-                                return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: false });
-                            }
-                        }
-                    }
                     loop {
                         // 1. Drain any decoded bytes from `mid` into `enc` -> `output`.
                         while !mid.is_empty() || *dec_done {
@@ -863,17 +833,15 @@ mod alloc_transcode {
         where
             C: StreamCodec,
         {
+            fn map_frame<D, T, O>(f: Option<BodyFrame<D, T>>, wrap: impl FnOnce(D) -> O) -> Option<BodyFrame<O, T>> {
+                f.map(|frame| match frame {
+                    BodyFrame::Data(d) => BodyFrame::Data(wrap(d)),
+                    BodyFrame::Trailers(t) => BodyFrame::Trailers(t),
+                })
+            }
             match &mut self.inner {
-                TranscodeBodyInner::PassThrough(b) => match b.next_frame().map_err(crate::codec::CodecBodyError::Inner)? {
-                    Some(BodyFrame::Data(d)) => Ok(Some(BodyFrame::Data(TranscodeData::PassThrough(d)))),
-                    Some(BodyFrame::Trailers(t)) => Ok(Some(BodyFrame::Trailers(t))),
-                    None => Ok(None),
-                },
-                TranscodeBodyInner::Coded(cb) => match cb.next_frame_fallible()? {
-                    Some(BodyFrame::Data(v)) => Ok(Some(BodyFrame::Data(TranscodeData::Transcoded(v)))),
-                    Some(BodyFrame::Trailers(t)) => Ok(Some(BodyFrame::Trailers(t))),
-                    None => Ok(None),
-                },
+                TranscodeBodyInner::PassThrough(b) => Ok(map_frame(b.next_frame().map_err(crate::codec::CodecBodyError::Inner)?, TranscodeData::PassThrough)),
+                TranscodeBodyInner::Coded(cb) => Ok(map_frame(cb.next_frame_fallible()?, TranscodeData::Transcoded)),
             }
         }
         fn is_done_inner(&self) -> bool {

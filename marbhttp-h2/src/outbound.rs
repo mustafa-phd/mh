@@ -88,15 +88,11 @@ pub(crate) struct H2OutboundValidator<'a, 'c> {
 impl<'a, 'c> H2OutboundValidator<'a, 'c> {
     #[inline]
     pub(crate) fn new(kind: H2OutboundKind, max_list: Option<u32>, cfg: &'c SecureConfig) -> Self {
-        let (mode, allow_ext) = match kind {
-            H2OutboundKind::Request { allow_connect_proto } => (OutboundMode::Request, Some(allow_connect_proto)),
-            H2OutboundKind::PushPromise => (OutboundMode::Request, Some(false)),
-            H2OutboundKind::Response { .. } => (OutboundMode::Response, None),
-            H2OutboundKind::Trailers => (OutboundMode::Trailers, None),
-        };
-        let inner = match allow_ext {
-            Some(allow) => OutboundHeaderValidator::new(mode).with_allow_extended_connect(allow),
-            None => OutboundHeaderValidator::new(mode),
+        let inner = match kind {
+            H2OutboundKind::Request { allow_connect_proto } => OutboundHeaderValidator::new(OutboundMode::Request).with_allow_extended_connect(allow_connect_proto),
+            H2OutboundKind::PushPromise => OutboundHeaderValidator::new(OutboundMode::Request).with_allow_extended_connect(false),
+            H2OutboundKind::Response { .. } => OutboundHeaderValidator::new(OutboundMode::Response),
+            H2OutboundKind::Trailers => OutboundHeaderValidator::new(OutboundMode::Trailers),
         };
         Self { inner, kind, cfg, max_list, is_wt_session: false, priority: OutboundPriority::EMPTY }
     }
@@ -105,9 +101,7 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
         if name.first() == Some(&b':') {
             match self.kind {
                 H2OutboundKind::Request { allow_connect_proto: false } if name == b":protocol" => return Err(H2Error::ProtocolError),
-                H2OutboundKind::Request { allow_connect_proto: true } if name == b":protocol" => {
-                    self.is_wt_session = value.eq_ignore_ascii_case(crate::webtransport::PROTOCOL_WEBTRANSPORT);
-                }
+                H2OutboundKind::Request { allow_connect_proto: true } if name == b":protocol" => self.is_wt_session = value.eq_ignore_ascii_case(crate::webtransport::PROTOCOL_WEBTRANSPORT),
                 H2OutboundKind::PushPromise if name == b":method" => ensure!(value == b"GET" || value == b"HEAD", H2Error::ProtocolError),
                 _ => {}
             }
@@ -123,27 +117,25 @@ impl<'a, 'c> H2OutboundValidator<'a, 'c> {
     pub(crate) fn finish(&self) -> Result<H2OutboundMeta, H2Error> {
         let s = self.inner.finish(self.cfg).map_err(map_err)?;
         ensure!(self.max_list.is_none_or(|lim| s.total_list_size <= lim as usize), H2Error::HeaderListTooLarge);
+        let mut meta = H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, is_wt_session: false, priority: self.priority };
         match self.kind {
-            H2OutboundKind::Request { .. } => Ok(H2OutboundMeta {
-                method: s.method.unwrap_or(RequestMethod::Other),
-                status: 0,
-                content_length: s.content_length,
-                is_ext_connect: s.is_extended_connect,
-                is_wt_session: s.is_extended_connect && self.is_wt_session,
-                priority: self.priority,
-            }),
+            H2OutboundKind::Request { .. } => {
+                (meta.method, meta.content_length, meta.is_ext_connect, meta.is_wt_session) =
+                    (s.method.unwrap_or(RequestMethod::Other), s.content_length, s.is_extended_connect, s.is_extended_connect && self.is_wt_session);
+            }
             H2OutboundKind::PushPromise => {
                 ensure!(s.content_length.is_none(), H2Error::ProtocolError);
-                Ok(H2OutboundMeta { method: s.method.unwrap_or(RequestMethod::Other), status: 0, content_length: None, is_ext_connect: false, is_wt_session: false, priority: self.priority })
+                meta.method = s.method.unwrap_or(RequestMethod::Other);
             }
             H2OutboundKind::Response { informational, is_connect } => {
                 let status = s.status.unwrap_or(0);
                 ensure!(if informational { status < 200 } else { status >= 200 }, H2Error::InvalidPseudoHeader);
                 ensure!(!(is_connect && status < 300 && s.content_length.is_some()), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
-                Ok(H2OutboundMeta { method: RequestMethod::Other, status, content_length: s.content_length, is_ext_connect: false, is_wt_session: false, priority: self.priority })
+                (meta.status, meta.content_length) = (status, s.content_length);
             }
-            H2OutboundKind::Trailers => Ok(H2OutboundMeta { method: RequestMethod::Other, status: 0, content_length: None, is_ext_connect: false, is_wt_session: false, priority: OutboundPriority::EMPTY }),
+            H2OutboundKind::Trailers => meta.priority = OutboundPriority::EMPTY,
         }
+        Ok(meta)
     }
 }
 #[inline]

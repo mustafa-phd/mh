@@ -283,4 +283,5 @@ define_secure_error! {
     TooManyLeadingEmptyLines => "Too many leading empty lines.", "too many leading empty lines";
     ConnectionListsFramingHeader => "Connection header lists forbidden framing header.", "Connection header lists forbidden framing header";
     TargetTooLarge => "Request-target exceeds configured maximum length.", "request-target exceeds configured maximum length";
+    ExpectationFailed => "Unsupported HTTP Expect header (417 Expectation Failed).", "unsupported HTTP Expect header (417 Expectation Failed)";
 }

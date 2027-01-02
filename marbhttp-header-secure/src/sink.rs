@@ -304,16 +304,6 @@ impl<const N: usize> StackSpillBuf<N> {
     pub(crate) fn new() -> Self {
         Self::Inline { buf: [0u8; N], len: 0 }
     }
-    #[cfg(feature = "extensions")]
-    #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
-    #[cfg(feature = "extensions")]
-    #[inline(always)]
-    pub(crate) fn last(&self) -> Option<u8> {
-        self.as_slice().last().copied()
-    }
     #[cfg(feature = "alloc")]
     #[inline(always)]
     pub(crate) fn is_inline(&self) -> bool {
@@ -372,23 +362,6 @@ impl<const N: usize> StackSpillBuf<N> {
             Self::Heap(v) => crate::_swar::copy_lower_ascii_swar(v, src),
         }
         out
-    }
-    #[cfg(feature = "extensions")]
-    #[inline(always)]
-    pub(crate) fn pop(&mut self) -> Option<u8> {
-        match self {
-            Self::Inline { buf, len } => {
-                let n = *len as usize;
-                if n == 0 {
-                    None
-                } else {
-                    *len = (n - 1) as u16;
-                    Some(buf[n - 1])
-                }
-            }
-            #[cfg(feature = "alloc")]
-            Self::Heap(v) => v.pop(),
-        }
     }
     #[cfg(feature = "alloc")]
     #[inline(always)]

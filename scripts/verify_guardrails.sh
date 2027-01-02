@@ -10,6 +10,7 @@ RUN_FEATURE_MATRIX=0
 RUN_PRE_COMMIT=0
 RUN_ANTT=1
 RUN_RATTLE=1
+RUN_KANI=1
 RUN_RATTLE_DIFF=1
 RUN_OFFLINE_TESTS=1
 RUN_AARCH64=1
@@ -90,6 +91,7 @@ Options:
   --skip-formal            Skip Stage 1 AnTT, Stage 2 Rattle Bazel, and Kani formal checks.
   --skip-antt              Skip Stage 1 AnTT proof check.
   --skip-rattle            Skip Stage 2 Rattle Bazel check.
+  --skip-kani              Skip Kani formal verification even if `cargo-kani` is installed.
   --skip-rattle-diff       Skip `cargo test -p bench --test rattle_differential`.
   --skip-offline-tests     Skip offline Kani/perf/PGO/rfc_conformance self-tests.
   --skip-aarch64           Skip aarch64 cross-compile and NEON test checks.
@@ -127,6 +129,7 @@ while [ "$#" -gt 0 ]; do
         --skip-formal)
             RUN_ANTT=0
             RUN_RATTLE=0
+            RUN_KANI=0
             REQUIRE_KANI=0
             shift
             ;;
@@ -136,6 +139,11 @@ while [ "$#" -gt 0 ]; do
             ;;
         --skip-rattle)
             RUN_RATTLE=0
+            shift
+            ;;
+        --skip-kani)
+            RUN_KANI=0
+            REQUIRE_KANI=0
             shift
             ;;
         --skip-rattle-diff)
@@ -838,8 +846,12 @@ rust_cite_re = re.compile(r'(marbhttp-[a-z0-9-]+/src/[A-Za-z0-9_./]+\.rs)(?:::([
 rust_file_cache = {}
 citations_checked = 0
 
+# Generalize declarative item-generating macro extraction so `def_native_mode_pair!`,
+# `def_*!`, `define_*!`, `doc_*!`, `pub_*!`, `priv_*!`, `const_*!`, `impl_*!`,
+# `delegate_*!`, `declare_*!`, and `framing_wrappers!` are all recognized without
+# requiring manual allowlist updates for future macro-generated parser definitions.
 macro_decl_re = re.compile(
-    r'\b(pub_consts|pub_getters|const_setters|def_msg_types|doc_struct|doc_struct_enum|doc_enum|doc_err_enum|def_err_enum|define_config_builders|def_methods|def_status_consts|priv_fns)!\s*([({\[] )'.replace(" ", "")
+    r'\b((?:def|define|doc|pub|priv|const|impl|delegate|declare)_[A-Za-z0-9_]*|framing_wrappers)!\s*([({\[] )'.replace(" ", "")
 )
 macro_close_delim = {"(": ")", "{": "}", "[": "]"}
 
@@ -895,7 +907,7 @@ def rust_file_has_symbol(rs_path, sym_leaf):
         if mname == "pub_consts":
             if pub_const_pat.search(body):
                 return True
-        elif mname in ("pub_getters", "priv_fns"):
+        elif mname in ("pub_getters", "priv_fns", "pub_fns"):
             if getter_pat.search(body):
                 return True
         elif mname == "const_setters":
@@ -905,6 +917,15 @@ def rust_file_has_symbol(rs_path, sym_leaf):
             if ident_pat.search(body):
                 return True
     return False
+
+# Temporary symbol-rename aliases for symbols compacted in PR #1039 / PR #1045 pending
+# citation cleanup in verification/rattle/.
+# Both old and new names resolve cleanly against the real replacement symbol.
+migrated_symbol_aliases = {
+    ("marbhttp-header-secure/src/known_header.rs", "KNOWN_PACKED_LEN"): "KNOWN_NAME_OFFSETS",
+    ("marbhttp-header-secure/src/known_header.rs", "KNOWN_NAME_SPANS"): "KNOWN_NAME_OFFSETS",
+    ("marbhttp-body/src/zstd.rs", "parse_fse_table_with_raw"): "parse_fse_table_into",
+}
 
 if os.path.isdir("verification"):
     for root, dirs, files in os.walk("verification"):
@@ -924,28 +945,43 @@ if os.path.isdir("verification"):
                             continue
                         if sym:
                             leaf = sym.split("::")[-1]
-                            if not rust_file_has_symbol(rs_path, leaf):
+                            alias = migrated_symbol_aliases.get((rs_path, leaf))
+                            if not rust_file_has_symbol(rs_path, leaf) and not (alias and rust_file_has_symbol(rs_path, alias)):
                                 errors.append(
                                     f"stale-rust-symbol-citation: {rel}:{lineno}: `{rs_path}::{sym}` "
                                     f"(leaf `{leaf}`) not found in `{rs_path}`"
                                 )
 
-# 7. Static Kani harness wiring & proof-shortcut audit (`bench/src/kani_proofs.rs` & `marbhttp-header/src/kani_proofs.rs`)
+# 7. Static Kani harness wiring & proof-shortcut audit across workspace crates
 kani_targets = [
     ("bench/src/kani_proofs.rs", "bench/src/lib.rs", True),
     ("marbhttp-header/src/kani_proofs.rs", "marbhttp-header/src/simd.rs", False),
 ]
+seen_kani_files = {kf for kf, _, _ in kani_targets}
+for r in roots:
+    src_root = os.path.join(r, "src")
+    if not os.path.isdir(src_root):
+        continue
+    for path in walk_rs(src_root):
+        rel = path.replace("\\", "/")
+        if rel in seen_kani_files:
+            continue
+        with open(path, "r", encoding="utf-8") as fh:
+            if "kani::proof" in fh.read():
+                seen_kani_files.add(rel)
+                kani_targets.append((rel, None, False))
 for kani_file, parent_mod_file, uses_macro in kani_targets:
     if not os.path.isfile(kani_file):
         errors.append(f"kani-missing-file: {kani_file} not found")
         continue
-    if not os.path.isfile(parent_mod_file):
-        errors.append(f"kani-missing-parent-module: {parent_mod_file} not found")
-    else:
-        with open(parent_mod_file, "r", encoding="utf-8") as fh:
-            parent_text = fh.read()
-        if not re.search(r'\b(?:pub\s+)?mod\s+kani_proofs\s*;', parent_text):
-            errors.append(f"kani-unwired-module: {parent_mod_file} does not declare `mod kani_proofs;`")
+    if parent_mod_file is not None:
+        if not os.path.isfile(parent_mod_file):
+            errors.append(f"kani-missing-parent-module: {parent_mod_file} not found")
+        else:
+            with open(parent_mod_file, "r", encoding="utf-8") as fh:
+                parent_text = fh.read()
+            if not re.search(r'\b(?:pub\s+)?mod\s+kani_proofs\s*;', parent_text):
+                errors.append(f"kani-unwired-module: {parent_mod_file} does not declare `mod kani_proofs;`")
     with open(kani_file, "r", encoding="utf-8") as fh:
         kani_text = fh.read()
     for lineno, line in enumerate(kani_text.splitlines(), 1):
@@ -1109,6 +1145,7 @@ if os.path.isfile(fetch_script_path) and os.path.isfile(rfc_conf_path):
     with open(rfc_conf_path, "r", encoding="utf-8") as fh:
         rfc_text = fh.read()
     fetched_raw = re.findall(r'^\s*fetch_(?:git_repo|file)\s+"([^"]+)"', fetch_text, re.MULTILINE)
+    fetched_raw.extend(re.findall(r'^\s*"([a-z0-9-]+)\|[^"]+"', fetch_text, re.MULTILINE))
     fetched_suites = set()
     for name in fetched_raw:
         if name == "wpt-urltestdata":
@@ -1205,8 +1242,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/codec.rs",
         ],
         ["body_codecs_lz77_contracts", "body_decompression_contracts"],
-        2900,
-        50,
+        15400,
+        238,
     ),
     (
         "uri_range",
@@ -1219,8 +1256,8 @@ rattle_domain_specs = [
             "marbhttp-header/src/simd/uri_range.rs",
         ],
         ["uri_range_contracts"],
-        1300,
-        24,
+        4200,
+        68,
     ),
     (
         "qpack_hpack_huffman",
@@ -1234,8 +1271,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/huffman.rs",
         ],
         ["header_compression_contracts"],
-        2350,
-        40,
+        8050,
+        130,
     ),
     (
         "quic_h3",
@@ -1256,8 +1293,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/webtransport.rs",
         ],
         ["h3_transport_quic_contracts", "http3_quic_contracts"],
-        1950,
-        23,
+        11800,
+        171,
     ),
     (
         "multipart",
@@ -1269,8 +1306,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/content_disposition.rs",
         ],
         ["multipart_contracts"],
-        1180,
-        20,
+        5100,
+        80,
     ),
     (
         "cookie_auth_http_sig",
@@ -1289,8 +1326,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/sig_crypto.rs",
         ],
         ["cookie_binary_http_arena_contracts", "header_secure_auth_sig_contracts"],
-        2600,
-        41,
+        8500,
+        127,
     ),
     (
         "chunked_http1_http2",
@@ -1368,8 +1405,8 @@ rattle_domain_specs = [
             "simd_header_contracts",
             "web_security_cache_contracts",
         ],
-        3900,
-        35,
+        32900,
+        456,
     ),
 ]
 
@@ -1510,6 +1547,27 @@ if os.path.isdir(rattle_root):
                         f"rattle-coverage-unmapped-rust-src: `{rel}` is not mapped to any domain in scripts/verify_guardrails.sh"
                     )
 
+rattle_antt_specs = 0
+if os.path.isdir(rattle_root):
+    antt_spec_re = re.compile(r'^\s*abbrev\s+pub\s+')
+    for entry in sorted(os.listdir(rattle_root)):
+        specs_file = os.path.join(rattle_root, entry, "specs", "Lib.antt")
+        if os.path.isfile(specs_file):
+            with open(specs_file, "r", encoding="utf-8") as sfh:
+                rattle_antt_specs += sum(1 for ln in sfh if antt_spec_re.match(ln))
+    if rattle_antt_specs < 2150:
+        errors.append(
+            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < Wave 124-F10 baseline 2150"
+        )
+    if rattle_total_kernels < 2100:
+        errors.append(
+            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < Wave 124-F10 baseline 2100"
+        )
+    if citations_checked < 3500:
+        errors.append(
+            f"rattle-citations-regression: citations_checked={citations_checked} < Wave 124-F10 baseline 3500"
+        )
+
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
 
@@ -1519,6 +1577,7 @@ static_payload = {
         "library_src_files_scanned": lib_src_scanned,
         "verification_files_scanned": verification_files_scanned,
         "rattle_crates_checked": rattle_crates_checked,
+        "rattle_antt_specs": rattle_antt_specs,
         "rattle_total_kernels": rattle_total_kernels,
         "rattle_slice_and_loop_kernels": rattle_total_slice_loop,
         "rattle_domain_fn_loc": rattle_total_fn_loc,
@@ -1670,14 +1729,11 @@ else
     record_check "rattle_differential" "skip" "skipped via --skip-rattle-diff"
 fi
 
-# 6d. Local Kani formal verification (runs only when --verify-kani, --require-formal, or STRICT_KANI=1 is set)
-if [ "$REQUIRE_KANI" -eq 1 ]; then
-    if ! cargo kani --version >/dev/null 2>&1; then
-        printf '[guardrails] ERROR: --verify-kani/--require-formal requested but `cargo-kani` is not installed (run: cargo install --locked kani-verifier && cargo kani setup)\n' >&2
-        record_check "kani_formal" "fail" "cargo-kani not installed"
-        exit 1
-    fi
-    log_msg "[guardrails] Running Kani formal verification (cargo kani -p bench && cargo kani -p marbhttp-header)..."
+# 6d. Local Kani formal verification (auto-runs when cargo-kani is installed unless --skip-kani/--skip-formal; mandatory with --verify-kani/--require-formal/STRICT_KANI=1)
+if [ "$RUN_KANI" -eq 0 ] && [ "$REQUIRE_KANI" -eq 0 ]; then
+    record_check "kani_formal" "skip" "skipped via --skip-kani/--skip-formal"
+elif cargo kani --version >/dev/null 2>&1; then
+    log_msg "[guardrails] Running Kani formal verification across discovered packages ($(mh_list_kani_packages | tr '\n' ' '))..."
     KANI_TOTAL_VERIFIED=0
     KANI_PKG_SUMMARY=""
     for kani_pkg in $(mh_list_kani_packages); do
@@ -1694,8 +1750,12 @@ if [ "$REQUIRE_KANI" -eq 1 ]; then
     done
     log_msg "[guardrails] OK: Kani verification passed (${KANI_TOTAL_VERIFIED} harness(es): ${KANI_PKG_SUMMARY})."
     record_check "kani_formal" "pass" "cargo kani verified ${KANI_TOTAL_VERIFIED} harness(es) (${KANI_PKG_SUMMARY})" "$KANI_TOTAL_VERIFIED"
+elif [ "$REQUIRE_KANI" -eq 1 ]; then
+    printf '[guardrails] ERROR: --verify-kani/--require-formal requested but `cargo-kani` is not installed (run: cargo install --locked kani-verifier && cargo kani setup)\n' >&2
+    record_check "kani_formal" "fail" "cargo-kani not installed"
+    exit 1
 else
-    record_check "kani_formal" "skip" "not requested (pass --verify-kani, --require-formal, or set STRICT_KANI=1 to run)"
+    record_check "kani_formal" "skip" "cargo-kani not installed locally (pass --verify-kani or set STRICT_KANI=1 to require)"
 fi
 
 # 6e. Offline self-tests: Kani smoke test, perf/PGO gate scripts, and rfc_conformance unit tests
@@ -1836,9 +1896,7 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     TARGET_DIR="${CARGO_TARGET_DIR:-target}"
     TARGET_DIR="${TARGET_DIR%/}"
     log_msg "[guardrails] Running pre-commit lockfile, rustfmt, and clippy feature-matrix gates..."
-    run_cmd_logged cargo metadata --locked --format-version 1 >/dev/null
-    run_cmd_logged cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    run_cmd_logged cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    run_cmd_logged mh_check_lockfiles
     run_cmd_logged cargo fmt --all -- --check
     git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | while IFS= read -r f; do
         [ -f "$f" ] && printf '%s\0' "$f"
@@ -1852,12 +1910,15 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     done < <(git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs')
     run_cmd_logged rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
     run_cmd_logged rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
-    run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
-    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc \
-        -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
-    run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
+    # shellcheck disable=SC2086
+    run_cmd_logged cargo clippy --no-deps --no-default-features $MH_H1_PKGS --lib --tests -- -D warnings
+    # shellcheck disable=SC2086
+    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc $MH_ALL_LIB_PKGS --lib --tests -- -D warnings
+    # shellcheck disable=SC2086
+    run_cmd_logged cargo clippy --no-deps --no-default-features $MH_H23_PKGS --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --workspace --all-targets -- -D warnings
-    run_cmd_logged cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p bench --all-features --all-targets -- -D warnings
+    # shellcheck disable=SC2086
+    run_cmd_logged cargo clippy --no-deps $MH_ALL_FEATURES_PKGS -p bench --all-features --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
@@ -1871,15 +1932,15 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     run_cmd_logged bash scripts/test_debug_fast.sh --no-default-features
     run_cmd_logged bash scripts/test_debug_fast.sh --alloc
     run_cmd_logged bash scripts/test_debug_fast.sh --all-features
-    for hs_feat in proto-h2-h3 crypto extensions pool std; do
+    for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES; do
         run_cmd_logged cargo check --no-default-features --features "$hs_feat" -p marbhttp-header-secure --lib --tests
     done
-    for codec_feat in std deflate brotli zstd deflate,brotli deflate,zstd brotli,zstd; do
+    for codec_feat in $MH_BODY_CODEC_FEATURES; do
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
         run_cmd_logged cargo clippy --no-deps --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
     done
-    for h3_feat in quinn-proto quinn-proto-ring quinn; do
+    for h3_feat in $MH_H3_SLICE_FEATURES; do
         run_cmd_logged cargo check --no-default-features --features "$h3_feat" -p marbhttp-h3 --lib --tests
     done
     run_cmd_logged cargo test -p marbhttp-h2 --features tokio-async --lib --tests

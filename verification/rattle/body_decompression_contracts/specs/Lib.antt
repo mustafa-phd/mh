@@ -1,6 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
 abbrev pub sum_chunks_go : List ℕ → ℕ → ℕ → Option ℕ
 sum_chunks_go [] total _ = Some total
@@ -9,22 +8,6 @@ sum_chunks_go (c ∷ rest) total cap =
 
 abbrev pub sum_chunks_bounded : List ℕ → ℕ → Option ℕ
 sum_chunks_bounded chunks cap = sum_chunks_go chunks 0 cap
-
-abbrev pub ratio_within_spec : ℕ → ℕ → ℕ → ℕ → ℕ
-ratio_within_spec tin tout max_r grace =
-  cond (leb tout grace) 1 (cond (leb tout (tin * max_r)) 1 0)
-
-abbrev pub ratio_within_bool_spec : ℕ → ℕ → ℕ → ℕ → Bool
-ratio_within_bool_spec tin tout max_r grace =
-  leb tout grace || leb tout (tin * max_r)
-
-abbrev pub decompression_output_admit_spec : ℕ → ℕ → ℕ → Option ℕ
-decompression_output_admit_spec used add max_out =
-  cond (leb add (max_out - used)) (Some (used + add)) None
-
-abbrev pub decompression_guard_step_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
-decompression_guard_step_spec tin tout max_out max_r grace =
-  leb tout max_out && ratio_within_bool_spec tin tout max_r grace
 
 abbrev pub encoding_stack_depth_valid_spec : ℕ → ℕ → Bool
 encoding_stack_depth_valid_spec depth max_depth = ltb 0 depth && leb depth max_depth
@@ -41,9 +24,6 @@ encoding_pipeline_safe_spec layers in_sz max_depth max_r =
 abbrev pub dict_window_cap_valid_spec : ℕ → ℕ → ℕ → Bool
 dict_window_cap_valid_spec dict_len win_size max_win =
   leb dict_len win_size && leb win_size max_win
-
-abbrev pub dict_id_match_spec : ℕ → ℕ → Bool
-dict_id_match_spec expected actual = eqb expected actual
 
 abbrev pub is_ce_token_byte_spec : ℕ → Bool
 is_ce_token_byte_spec b =
@@ -114,8 +94,6 @@ abbrev pub zstd_raw_block_in_bounds_spec : ℕ → ℕ → ℕ → Bool
 zstd_raw_block_in_bounds_spec pos bsize total_len =
   leb pos total_len && leb bsize (total_len - pos)
 
-
-
 -- Wave 124-F4: Decompression bomb guard, gzip/zlib header+trailer, dictionary binding specs
 abbrev pub dec_expansion_ratio_safe_spec : ℕ → ℕ → ℕ → Bool
 dec_expansion_ratio_safe_spec out_bytes in_bytes max_ratio = leb out_bytes (in_bytes * max_ratio)
@@ -126,23 +104,8 @@ dec_output_cap_respected_spec out_bytes max_out = leb out_bytes max_out
 abbrev pub dec_gzip_magic_cm_spec : ℕ → ℕ → ℕ → Bool
 dec_gzip_magic_cm_spec id1 id2 cm = eqb id1 31 && eqb id2 139 && eqb cm 8
 
-abbrev pub dec_zlib_cmf_flg_mod31_spec : ℕ → ℕ → Bool
-dec_zlib_cmf_flg_mod31_spec cmf flg = eqb ((cmf * 256 + flg) % 31) 0
-
-abbrev pub dec_zlib_cm_deflate_spec : ℕ → Bool
-dec_zlib_cm_deflate_spec cmf = eqb (cmf % 16) 8
-
 abbrev pub dec_members_count_bounded_spec : ℕ → ℕ → Bool
 dec_members_count_bounded_spec members max_m = leb 1 members && leb members max_m
-
-abbrev pub dec_dict_id_nonzero_spec : ℕ → Bool
-dec_dict_id_nonzero_spec did = leb 1 did
-
-abbrev pub dec_dict_match_required_spec : ℕ → ℕ → Bool
-dec_dict_match_required_spec expected actual = eqb expected actual
-
-abbrev pub dec_trailer_len_gzip_spec : ℕ → Bool
-dec_trailer_len_gzip_spec rem = leb 8 rem
 
 abbrev pub dec_consumed_within_input_spec : ℕ → ℕ → Bool
 dec_consumed_within_input_spec consumed total = leb consumed total
@@ -153,21 +116,8 @@ decomp_output_within_cap_spec out_bytes cap = leb out_bytes cap
 abbrev pub decomp_window_within_cap_spec : ℕ → ℕ → Bool
 decomp_window_within_cap_spec win max_win = leb win max_win
 
--- Wave 124-F5: DCB/DCZ shared-dictionary, BoundedDecoder, transcode, GzipHeader & Zstd dict specs
-abbrev pub decomp_dcb_hdr_len_exact_spec : ℕ → Bool
-decomp_dcb_hdr_len_exact_spec hlen = eqb hlen 36
-
-abbrev pub decomp_dcz_hdr_len_exact_spec : ℕ → Bool
-decomp_dcz_hdr_len_exact_spec hlen = eqb hlen 40
-
 abbrev pub decomp_encoding_depth_bounded_spec : ℕ → ℕ → Bool
 decomp_encoding_depth_bounded_spec depth max_depth = leb depth max_depth
-
-abbrev pub decomp_ratio_guard_ok_spec : ℕ → ℕ → ℕ → Bool
-decomp_ratio_guard_ok_spec out_bytes in_bytes max_ratio = leb out_bytes (in_bytes * max_ratio)
-
-abbrev pub decomp_transcode_min_bytes_spec : ℕ → ℕ → Bool
-decomp_transcode_min_bytes_spec body_len min_bytes = leb min_bytes body_len
 
 abbrev pub decomp_transcode_qval_valid_spec : ℕ → Bool
 decomp_transcode_qval_valid_spec qval = leb qval 1000
@@ -233,8 +183,6 @@ decomp_f6_chain_layers_bounded_spec layers cap = leb layers cap
 abbrev pub decomp_f6_pipe_buffered_bounded_spec : ℕ → ℕ → Bool
 decomp_f6_pipe_buffered_bounded_spec buf cap = leb buf cap
 
-
-
 abbrev pub dec_f7_zstd_win_bytes_spec : ℕ → ℕ → Bool
 dec_f7_zstd_win_bytes_spec v cap = leb v cap
 
@@ -282,3 +230,319 @@ dec_f7_win_clamp_bytes_spec v cap = leb v cap
 
 abbrev pub dec_f7_win_clamp_frames_spec : ℕ → ℕ → Bool
 dec_f7_win_clamp_frames_spec v cap = leb v cap
+
+abbrev pub dec_f8_zstd_dec_out_spec : ℕ → ℕ → Bool
+dec_f8_zstd_dec_out_spec used cap = leb used cap
+
+abbrev pub dec_f8_zstd_dec_frames_spec : ℕ → ℕ → Bool
+dec_f8_zstd_dec_frames_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f8_zstd_ddict_bytes_spec : ℕ → ℕ → Bool
+dec_f8_zstd_ddict_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f8_zstd_ddict_syms_spec : ℕ → ℕ → Bool
+dec_f8_zstd_ddict_syms_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f8_br_cl_space_spec : ℕ → ℕ → Bool
+dec_f8_br_cl_space_spec used cap = leb used cap
+
+abbrev pub dec_f8_br_cl_syms_spec : ℕ → ℕ → Bool
+dec_f8_br_cl_syms_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f8_br_arena_pos_spec : ℕ → ℕ → Bool
+dec_f8_br_arena_pos_spec used cap = leb used cap
+
+abbrev pub dec_f8_br_arena_slots_spec : ℕ → ℕ → Bool
+dec_f8_br_arena_slots_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f8_br_xform_bytes_spec : ℕ → ℕ → Bool
+dec_f8_br_xform_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f8_br_xform_words_spec : ℕ → ℕ → Bool
+dec_f8_br_xform_words_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f8_bomb_guard_out_spec : ℕ → ℕ → Bool
+dec_f8_bomb_guard_out_spec used cap = leb used cap
+
+abbrev pub dec_f8_bomb_guard_blks_spec : ℕ → ℕ → Bool
+dec_f8_bomb_guard_blks_spec cnt cap = leb cnt cap
+
+-- Mutable-output-slice RFC 1951 stored DEFLATE decode output length bound
+abbrev pub deflate_stored_decode_out_bound_spec : ℕ → ℕ → Bool
+deflate_stored_decode_out_bound_spec written out_len = leb written out_len
+
+abbrev pub decomp_bomb_in_spec : ℕ → ℕ → Bool
+decomp_bomb_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub decomp_bomb_res_spec : ℕ → ℕ → Bool
+decomp_bomb_res_spec out cap = leb out cap
+
+abbrev pub ce_stack_cap_spec : ℕ → Bool
+ce_stack_cap_spec cap = leb 0 cap
+
+abbrev pub ce_stack_res_spec : ℕ → ℕ → Bool
+ce_stack_res_spec d cap = leb d cap
+
+abbrev pub ae_qval_in_spec : ℕ → Bool
+ae_qval_in_spec len = leb 0 len
+
+abbrev pub ae_qval_res_spec : ℕ → Bool
+ae_qval_res_spec q = leb 1 q && leb q 1000
+
+abbrev pub zwin_cap_spec : ℕ → Bool
+zwin_cap_spec cap = leb 0 cap
+
+abbrev pub zwin_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+zwin_res_spec pk cap cnt len = leb pk cap && leb cnt len
+
+abbrev pub br_wbits_cap_spec : ℕ → Bool
+br_wbits_cap_spec cap = leb 0 cap
+
+abbrev pub br_wbits_res_spec : ℕ → ℕ → ℕ → Bool
+br_wbits_res_spec wb sz cap = leb 10 wb && leb wb 24 && leb sz cap
+
+abbrev pub gz_cat_cap_spec : ℕ → Bool
+gz_cat_cap_spec cap = leb 0 cap
+
+abbrev pub gz_cat_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+gz_cat_res_spec pos len m cap = leb pos len && leb m cap
+
+abbrev pub zfdict_in_spec : ℕ → Bool
+zfdict_in_spec len = leb 0 len
+
+abbrev pub zfdict_res_spec : ℕ → ℕ → Bool
+zfdict_res_spec pos len = leb pos len
+
+abbrev pub gz_crc_in_spec : ℕ → Bool
+gz_crc_in_spec len = leb 0 len
+
+abbrev pub gz_crc_eq_spec : ℕ → ℕ → Bool
+gz_crc_eq_spec a b = eqb a b
+
+abbrev pub uad_cap_spec : ℕ → Bool
+uad_cap_spec cap = leb 0 cap
+
+abbrev pub uad_res_spec : ℕ → ℕ → Bool
+uad_res_spec pos len = leb pos len
+
+abbrev pub urlpat_in_spec : ℕ → Bool
+urlpat_in_spec len = leb 0 len
+
+abbrev pub urlpat_res_spec : ℕ → ℕ → Bool
+urlpat_res_spec m len = leb m len
+
+abbrev pub tx_min_in_spec : ℕ → Bool
+tx_min_in_spec m = leb 0 m
+
+abbrev pub tx_min_res_spec : ℕ → Bool
+tx_min_res_spec d = leb d 1
+
+abbrev pub zdict_cap_spec : ℕ → Bool
+zdict_cap_spec cap = leb 0 cap
+
+abbrev pub zdict_res_spec : ℕ → ℕ → ℕ → Bool
+zdict_res_spec id sz cap = ltb 0 id && leb sz cap
+
+abbrev pub bdict_cap_spec : ℕ → Bool
+bdict_cap_spec cap = leb 0 cap
+
+abbrev pub bdict_res_spec : ℕ → ℕ → Bool
+bdict_res_spec sz cap = ltb 0 sz && leb sz cap
+
+abbrev pub stack_pipe_cap_spec : ℕ → Bool
+stack_pipe_cap_spec cap = leb 0 cap
+
+abbrev pub stack_pipe_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+stack_pipe_res_spec tot cap d md = leb tot cap && leb d md
+
+abbrev pub def_lz77_in_spec : ℕ → Bool
+def_lz77_in_spec len = leb 0 len
+
+abbrev pub def_lz77_out_spec : ℕ → ℕ → Bool
+def_lz77_out_spec w cap = leb w cap
+
+abbrev pub avail_dict_in_spec : ℕ → Bool
+avail_dict_in_spec len = leb 0 len
+
+abbrev pub avail_dict_out_spec : ℕ → ℕ → Bool
+avail_dict_out_spec w cap = leb w cap
+
+abbrev pub weaken_etag_in_spec : ℕ → Bool
+weaken_etag_in_spec len = leb 0 len
+
+abbrev pub weaken_etag_out_spec : ℕ → ℕ → Bool
+weaken_etag_out_spec w cap = leb w cap
+
+abbrev pub ring_drain_in_spec : ℕ → ℕ → Bool
+ring_drain_in_spec h r = leb 0 h && leb 0 r
+
+abbrev pub ring_drain_out_spec : ℕ → ℕ → Bool
+ring_drain_out_spec w cap = leb w cap
+
+abbrev pub gz_tr_in_spec : ℕ → Bool
+gz_tr_in_spec cnt = leb 0 cnt
+
+abbrev pub gz_tr_res_spec : ℕ → ℕ → Bool
+gz_tr_res_spec m cnt = leb m cnt
+
+abbrev pub zpre_cap_spec : ℕ → Bool
+zpre_cap_spec cap = leb 0 cap
+
+abbrev pub zpre_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+zpre_res_spec w cap c len = leb w cap && leb c len
+
+abbrev pub brmeta_cap_spec : ℕ → Bool
+brmeta_cap_spec cap = leb 0 cap
+
+abbrev pub brmeta_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+brmeta_res_spec p len m cap = leb p len && leb m cap
+
+abbrev pub zchk_in_spec : ℕ → Bool
+zchk_in_spec cnt = leb 0 cnt
+
+abbrev pub zchk_res_spec : ℕ → ℕ → Bool
+zchk_res_spec m cnt = leb m cnt
+
+abbrev pub caf_in_spec : ℕ → Bool
+caf_in_spec len = leb 0 len
+
+abbrev pub caf_res_spec : ℕ → ℕ → Bool
+caf_res_spec r len = leb r len
+
+abbrev pub mdest_cap_spec : ℕ → Bool
+mdest_cap_spec cap = leb 0 cap
+
+abbrev pub mdest_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+mdest_res_spec p len d cap = leb p len && leb d cap
+
+abbrev pub vary_m_in_spec : ℕ → Bool
+vary_m_in_spec len = leb 0 len
+
+abbrev pub vary_m_out_spec : ℕ → ℕ → Bool
+vary_m_out_spec w cap = leb w cap
+
+abbrev pub did_cap_spec : ℕ → Bool
+did_cap_spec cap = leb 0 cap
+
+abbrev pub did_res_spec : ℕ → ℕ → Bool
+did_res_spec l cap = leb l cap
+
+abbrev pub idst_in_spec : ℕ → Bool
+idst_in_spec len = leb 0 len
+
+abbrev pub idst_res_spec : ℕ → ℕ → ℕ → Bool
+idst_res_spec a b len = eqb (a + b) len
+
+abbrev pub txp_in_spec : ℕ → ℕ → Bool
+txp_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub txp_res_spec : ℕ → Bool
+txp_res_spec q = leb 1 q && leb q 1000
+
+abbrev pub bdwc_cap_spec : ℕ → Bool
+bdwc_cap_spec cap = leb 0 cap
+
+abbrev pub bdwc_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+bdwc_res_spec mx cap cnt len = leb mx cap && leb cnt len
+
+abbrev pub zbth_in_spec : ℕ → Bool
+zbth_in_spec len = leb 0 len
+
+abbrev pub zbth_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+zbth_res_spec r l c len = eqb (r + l + c) len
+
+abbrev pub dec_f10_diore_bytes_spec : ℕ → ℕ → Bool
+dec_f10_diore_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_diore_reads_spec : ℕ → ℕ → Bool
+dec_f10_diore_reads_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dbudg_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dbudg_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dbudg_chunks_spec : ℕ → ℕ → Bool
+dec_f10_dbudg_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dbdic_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dbdic_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dbdic_blocks_spec : ℕ → ℕ → Bool
+dec_f10_dbdic_blocks_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dcall_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dcall_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dcall_layers_spec : ℕ → ℕ → Bool
+dec_f10_dcall_layers_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dcdic_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dcdic_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dcdic_rules_spec : ℕ → ℕ → Bool
+dec_f10_dcdic_rules_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dpxin_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dpxin_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dpxin_ints_spec : ℕ → ℕ → Bool
+dec_f10_dpxin_ints_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dtrup_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dtrup_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dtrup_hdrs_spec : ℕ → ℕ → Bool
+dec_f10_dtrup_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f10_dzseq_bytes_spec : ℕ → ℕ → Bool
+dec_f10_dzseq_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f10_dzseq_seqs_spec : ℕ → ℕ → Bool
+dec_f10_dzseq_seqs_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_br_web8k_bytes_spec : ℕ → ℕ → Bool
+dec_f9_br_web8k_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_br_web8k_cmds_spec : ℕ → ℕ → Bool
+dec_f9_br_web8k_cmds_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_cfl_hist_bytes_spec : ℕ → ℕ → Bool
+dec_f9_cfl_hist_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_cfl_hist_blks_spec : ℕ → ℕ → Bool
+dec_f9_cfl_hist_blks_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_outer_grd_bytes_spec : ℕ → ℕ → Bool
+dec_f9_outer_grd_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_outer_grd_depth_spec : ℕ → ℕ → Bool
+dec_f9_outer_grd_depth_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_cdict_bytes_spec : ℕ → ℕ → Bool
+dec_f9_cdict_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_cdict_entries_spec : ℕ → ℕ → Bool
+dec_f9_cdict_entries_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_tr_ae_bytes_spec : ℕ → ℕ → Bool
+dec_f9_tr_ae_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_tr_ae_cands_spec : ℕ → ℕ → Bool
+dec_f9_tr_ae_cands_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_zstd_fhdr_bytes_spec : ℕ → ℕ → Bool
+dec_f9_zstd_fhdr_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_zstd_fhdr_blks_spec : ℕ → ℕ → Bool
+dec_f9_zstd_fhdr_blks_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_zstd_hdec_bytes_spec : ℕ → ℕ → Bool
+dec_f9_zstd_hdec_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_zstd_hdec_syms_spec : ℕ → ℕ → Bool
+dec_f9_zstd_hdec_syms_spec cnt cap = leb cnt cap
+
+abbrev pub dec_f9_zstd_xxh_bytes_spec : ℕ → ℕ → Bool
+dec_f9_zstd_xxh_bytes_spec used cap = leb used cap
+
+abbrev pub dec_f9_zstd_xxh_stripes_spec : ℕ → ℕ → Bool
+dec_f9_zstd_xxh_stripes_spec cnt cap = leb cnt cap

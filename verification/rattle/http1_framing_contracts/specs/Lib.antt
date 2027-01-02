@@ -1,5 +1,4 @@
-from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, not
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌+◌, ◌&&◌, ◌||◌, ◌∷◌, not
 
 abbrev pub all_eq_to : ℕ → List ℕ → Bool
 all_eq_to _ [] = true
@@ -43,57 +42,15 @@ abbrev pub keep_alive_from_framing_spec : Bool → Bool → Bool → ℕ → Boo
 keep_alive_from_framing_spec is_101 is_c2xx conn_persists framing =
   cond (is_101 || is_c2xx || eqb framing 3) false conn_persists
 
-abbrev pub h1_keepalive_decision_spec : ℕ → Bool → Bool → Bool
-h1_keepalive_decision_spec minor has_close has_keep_alive =
-  cond has_close false (cond (eqb minor 1) true has_keep_alive)
-
-abbrev pub h1_expect_100_continue_spec : Bool → ℕ → Bool
-h1_expect_100_continue_spec has_expect minor = has_expect && eqb minor 1
-
-abbrev pub h1_upgrade_protocol_valid_spec : Bool → Bool → Bool
-h1_upgrade_protocol_valid_spec has_upgrade has_conn_upgrade =
-  cond has_upgrade has_conn_upgrade true
-
-abbrev pub h1_response_body_mode_spec : Bool → ℕ → Bool → Bool → ℕ
-h1_response_body_mode_spec is_head status te_chunked has_cl =
-  cond (is_head || is_no_body_status_spec status) 0 (cond te_chunked 1 (cond has_cl 2 3))
-
-abbrev pub h1_pipelined_head_offset_spec : ℕ → ℕ → Bool
-h1_pipelined_head_offset_spec consumed total = leb consumed total
-
-abbrev pub h1_trailers_allowed_spec : Bool → Bool → Bool
-h1_trailers_allowed_spec te_chunked has_te_trailers = te_chunked && has_te_trailers
-
-abbrev pub h1_reason_phrase_byte_spec : ℕ → Bool
-h1_reason_phrase_byte_spec b = eqb b 9 || (leb 32 b && leb b 126) || leb 128 b
-
 abbrev pub h1_qvalue_milli_valid_spec : ℕ → Bool
 h1_qvalue_milli_valid_spec q = leb q 1000
-
-abbrev pub h1_etag_match_mode_spec : Bool → Bool → Bool
-h1_etag_match_mode_spec is_weak allow_weak = cond is_weak allow_weak true
 
 abbrev pub h1_pipeline_count_valid_spec : ℕ → ℕ → Bool
 h1_pipeline_count_valid_spec count max_reqs = leb count max_reqs
 
-
-
 -- Wave 124-F4: HTTP/1.1 framing, informational responses, TE/CL negotiation, and trailers
 abbrev pub h1_status_code_valid_spec : ℕ → Bool
 h1_status_code_valid_spec code = leb 100 code && leb code 599
-
-abbrev pub h1_is_informational_status_spec : ℕ → Bool
-h1_is_informational_status_spec code = leb 100 code && ltb code 200
-
-abbrev pub h1_is_redirect_status_spec : ℕ → Bool
-h1_is_redirect_status_spec code =
-  eqb code 301 || eqb code 302 || eqb code 303 || eqb code 307 || eqb code 308
-
-abbrev pub h1_method_allows_body_spec : ℕ → Bool
-h1_method_allows_body_spec mkind = not (eqb mkind 0 || eqb mkind 1)
-
-abbrev pub h1_te_chunked_final_spec : ℕ → Bool → Bool
-h1_te_chunked_final_spec codings ends_chunked = leb 1 codings && ends_chunked
 
 abbrev pub h1_cl_vs_te_exclusive_spec : Bool → Bool → Bool
 h1_cl_vs_te_exclusive_spec has_cl has_te = not (has_cl && has_te)
@@ -108,19 +65,8 @@ h1_trailer_header_count_spec count max_tr = leb count max_tr
 abbrev pub h1_content_range_span_spec : ℕ → ℕ → ℕ → Bool
 h1_content_range_span_spec start end_pos total = leb start end_pos && ltb end_pos total
 
-abbrev pub h1_version_minor_valid_spec : ℕ → Bool
-h1_version_minor_valid_spec minor = eqb minor 0 || eqb minor 1
-
-abbrev pub h1_header_name_tchar_spec : ℕ → Bool
-h1_header_name_tchar_spec b =
-  (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122)
-    || eqb b 45 || eqb b 95 || eqb b 46
-
 abbrev pub h1_response_framing_bytes_spec : ℕ → ℕ → Bool
 h1_response_framing_bytes_spec consumed total = leb consumed total
-
-abbrev pub h1_upgrade_switch_101_spec : ℕ → Bool → Bool
-h1_upgrade_switch_101_spec status has_upgrade = cond (eqb status 101) has_upgrade true
 
 abbrev pub h1_keepalive_timeout_param_spec : ℕ → ℕ → Bool
 h1_keepalive_timeout_param_spec timeout max_reqs = leb timeout 86400 && leb max_reqs 10000
@@ -200,7 +146,6 @@ h1_encode_map_headers_spec hdrs cap = leb hdrs cap
 abbrev pub h1_resume_partial_reads_spec : ℕ → ℕ → Bool
 h1_resume_partial_reads_spec reads total = leb reads total
 
-
 abbrev pub h1_f7_conn_keepalive_msgs_spec : ℕ → ℕ → Bool
 h1_f7_conn_keepalive_msgs_spec msgs total = leb msgs total
 
@@ -236,3 +181,139 @@ h1_f7_pipeline_inflight_spec inflight cap = leb inflight cap
 
 abbrev pub h1_f7_pipeline_drained_spec : ℕ → ℕ → Bool
 h1_f7_pipeline_drained_spec drained total = leb drained total
+
+abbrev pub h1_f8_h1_vec_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_vec_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_vec_hdrs_spec : ℕ → ℕ → Bool
+h1_f8_h1_vec_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_stage_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_stage_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_stage_ops_spec : ℕ → ℕ → Bool
+h1_f8_h1_stage_ops_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_slice_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_slice_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_slice_writes_spec : ℕ → ℕ → Bool
+h1_f8_h1_slice_writes_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_pipe_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_pipe_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_pipe_msgs_spec : ℕ → ℕ → Bool
+h1_f8_h1_pipe_msgs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_pct_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_pct_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_pct_tokens_spec : ℕ → ℕ → Bool
+h1_f8_h1_pct_tokens_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_425_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_425_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_425_resps_spec : ℕ → ℕ → Bool
+h1_f8_h1_425_resps_spec cnt cap = leb cnt cap
+
+-- Mutable-output-slice HTTP/1.1 header line encoder output bound
+abbrev pub h1_encode_hdr_line_out_bound_spec : ℕ → ℕ → ℕ → ℕ → Bool
+h1_encode_hdr_line_out_bound_spec written nlen vlen out_len = eqb written (nlen + vlen + 4) && leb written out_len
+
+abbrev pub h1_rl_in_spec : ℕ → Bool
+h1_rl_in_spec len = leb 0 len
+
+abbrev pub h1_rl_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+h1_rl_res_spec m t end len = leb 1 m && leb 1 t && leb end len
+
+abbrev pub h1_sl_in_spec : ℕ → Bool
+h1_sl_in_spec len = leb 0 len
+
+abbrev pub h1_sl_res_spec : ℕ → ℕ → ℕ → Bool
+h1_sl_res_spec st end len = leb 100 st && leb st 599 && leb end len
+
+abbrev pub h1_f10_extcl_bytes_spec : ℕ → ℕ → Bool
+h1_f10_extcl_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_extcl_entries_spec : ℕ → ℕ → Bool
+h1_f10_extcl_entries_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_fwdnd_bytes_spec : ℕ → ℕ → Bool
+h1_f10_fwdnd_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_fwdnd_hops_spec : ℕ → ℕ → Bool
+h1_f10_fwdnd_hops_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_htype_bytes_spec : ℕ → ℕ → Bool
+h1_f10_htype_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_htype_hdrs_spec : ℕ → ℕ → Bool
+h1_f10_htype_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_h1enc_bytes_spec : ℕ → ℕ → Bool
+h1_f10_h1enc_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_h1enc_hdrs_spec : ℕ → ℕ → Bool
+h1_f10_h1enc_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_prios_bytes_spec : ℕ → ℕ → Bool
+h1_f10_prios_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_prios_items_spec : ℕ → ℕ → Bool
+h1_f10_prios_items_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_psurg_bytes_spec : ℕ → ℕ → Bool
+h1_f10_psurg_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_psurg_buckets_spec : ℕ → ℕ → Bool
+h1_f10_psurg_buckets_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_typhi_bytes_spec : ℕ → ℕ → Bool
+h1_f10_typhi_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_typhi_hdrs_spec : ℕ → ℕ → Bool
+h1_f10_typhi_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_bmeth_bytes_spec : ℕ → ℕ → Bool
+h1_f9_bmeth_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_bmeth_reqs_spec : ℕ → ℕ → Bool
+h1_f9_bmeth_reqs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_bh1_bytes_spec : ℕ → ℕ → Bool
+h1_f9_bh1_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_bh1_hdrs_spec : ℕ → ℕ → Bool
+h1_f9_bh1_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_h1rsn_bytes_spec : ℕ → ℕ → Bool
+h1_f9_h1rsn_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_h1rsn_codes_spec : ℕ → ℕ → Bool
+h1_f9_h1rsn_codes_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_h1sse_bytes_spec : ℕ → ℕ → Bool
+h1_f9_h1sse_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_h1sse_hdrs_spec : ℕ → ℕ → Bool
+h1_f9_h1sse_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_h1eol_bytes_spec : ℕ → ℕ → Bool
+h1_f9_h1eol_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_h1eol_spans_spec : ℕ → ℕ → Bool
+h1_f9_h1eol_spans_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_h1pfx_bytes_spec : ℕ → ℕ → Bool
+h1_f9_h1pfx_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_h1pfx_lines_spec : ℕ → ℕ → Bool
+h1_f9_h1pfx_lines_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_h1enc_bytes_spec : ℕ → ℕ → Bool
+h1_f9_h1enc_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_h1enc_hdrs_spec : ℕ → ℕ → Bool
+h1_f9_h1enc_hdrs_spec cnt cap = leb cnt cap

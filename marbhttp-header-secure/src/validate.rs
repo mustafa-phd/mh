@@ -157,6 +157,19 @@ fn match_conn_fast(v: &[u8]) -> Option<u32> {
     crate::ret_if!(known != 0, Some(known));
     match_conn_other(v)
 }
+#[inline]
+pub(crate) fn validate_expect_value(vb: &[u8]) -> Result<bool, SecureError> {
+    if vb.eq_ignore_ascii_case(b"100-continue") {
+        return Ok(true);
+    }
+    let mut saw_any = false;
+    for tok in vb.split(|&b| b == b',').map(crate::trim_ows).filter(|t| !t.is_empty()) {
+        saw_any = true;
+        ensure!(tok.eq_ignore_ascii_case(b"100-continue"), SecureError::ExpectationFailed);
+    }
+    ensure!(saw_any, SecureError::ExpectationFailed);
+    Ok(true)
+}
 impl FramingState {
     crate::pub_getters! {
     "Creates a request framing validator from `cfg`." => fn new(cfg: &SecureConfig) -> Self = Self::init(false, cfg);
@@ -195,10 +208,14 @@ impl FramingState {
             }
             Host => (self.flags & FS_RESP) != 0,
             Expect => {
-                if (self.flags & FS_RESP) == 0 && vb.eq_ignore_ascii_case(b"100-continue") {
-                    self.flags |= FS_EXPECT_100;
+                if (self.flags & FS_RESP) != 0 {
+                    return true;
                 }
-                true
+                if vb.eq_ignore_ascii_case(b"100-continue") {
+                    self.flags |= FS_EXPECT_100;
+                    return true;
+                }
+                false
             }
             Connection => match match_conn_fast(vb) {
                 Some(b) => {
@@ -496,9 +513,8 @@ impl FramingState {
                         return false;
                     };
                     if eq_ascii_7(vs, b"chun", b"nked") {
+                        crate::ret_if!(allow_te && scan.rem != 0, false);
                         scan.flags |= FusedScan::FL_TE_CHUNKED;
-                    } else if allow_te {
-                        scan.rem |= 1u64 << idx;
                     } else {
                         return false;
                     }
@@ -524,7 +540,6 @@ impl FramingState {
     #[doc(hidden)]
     #[inline(never)]
     pub fn _scan_fused_masked<const IS_RESP: bool>(pre: &[u8], init: &[Header], mut sec_mask: u64, ver: u8, code: u16, g: &SecureConfig) -> Option<FusedScan> {
-        const SEC_FIRST_RESP: [u8; 18] = [0, 0, 0, 0, 0, 0, 0, b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
         crate::ret_if!(init.len() > 64, None);
         let mut scan = FusedScan::empty();
         let cfg = (ver, code, g.max_content_length, g.allow_te_list);
@@ -533,10 +548,9 @@ impl FramingState {
             sec_mask &= sec_mask - 1;
             let &hdr = init.get(idx)?;
             let (no, nl) = (hdr.name.off as usize, hdr.name.len as usize);
-            if nl <= 17 {
+            if nl <= 17 && (!IS_RESP || nl >= 7) {
                 let b0 = *pre.get(no)? | 0x20;
-                let expected = if IS_RESP { SEC_FIRST_RESP[nl] } else { SEC_FIRST_BYTE_STATIC[nl] };
-                if (b0 == expected || (!IS_RESP && nl == 14 && b0 == b'h')) && !Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, (no, nl, b0), cfg, &mut scan) {
+                if (b0 == SEC_FIRST_BYTE_STATIC[nl] || (!IS_RESP && nl == 14 && b0 == b'h')) && !Self::scan_fused_sec_hdr::<IS_RESP>(pre, hdr, idx, (no, nl, b0), cfg, &mut scan) {
                     return None;
                 }
             }
@@ -627,7 +641,7 @@ impl FramingState {
                 self.host_span = vs;
             }
             Expect if (self.flags & FS_RESP) == 0 => {
-                if vb.eq_ignore_ascii_case(b"100-continue") {
+                if validate_expect_value(vb)? {
                     self.flags |= FS_EXPECT_100;
                 }
             }
@@ -710,7 +724,7 @@ impl FramingState {
             upgrade: has(FS_UPG).then_some(self.upgrade_span),
             h2c_upgrade: (f & (FS_H2 | FS_H2C)) == (FS_H2 | FS_H2C),
             connection: ConnectionSignals(((f >> 13) & 0x7) as u8),
-            expect_100_continue: has(FS_EXPECT_100),
+            expect_100_continue: ver >= 1 && has(FS_EXPECT_100),
         })
     }
 }
@@ -835,20 +849,13 @@ crate::pub_getters! {
     #[inline(always)] fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> =>
         validate_method_slice(span_bytes(buf, method)?, config), "Validates a request method against the 9-method whitelist (or tchar token syntax if `allow_any_method`).";
 }
-static SEC_FIRST_BITS_REQ: crate::Aligned64<[u32; 17]> = crate::Aligned64({
-    let mut t = [0u32; 17];
-    t[4] = 1 << (b'h' & 31);
-    t[6] = 1 << (b'e' & 31);
-    t[7] = 1 << (b'u' & 31);
-    t[10] = 1 << (b'c' & 31);
-    t[14] = (1 << (b'c' & 31)) | (1 << (b'h' & 31));
-    t
-});
-static SEC_FIRST_BITS_RESP: crate::Aligned64<[u32; 17]> = crate::Aligned64({
-    let mut t = [0u32; 17];
-    t[7] = 1 << (b'u' & 31);
-    t[10] = 1 << (b'c' & 31);
-    t[14] = 1 << (b'c' & 31);
+static SEC_FIRST_BITS: crate::Aligned64<[u32; 16]> = crate::Aligned64({
+    let mut t = [0u32; 16];
+    t[3] = 1 << (b'h' & 31);
+    t[5] = 1 << (b'e' & 31);
+    t[6] = 1 << (b'u' & 31);
+    t[9] = 1 << (b'c' & 31);
+    t[13] = (1 << (b'c' & 31)) | (1 << (b'h' & 31));
     t
 });
 #[cold]
@@ -895,7 +902,6 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
     let (mut flags, mut host_p, mut cl_value, mut prev_end) = (0u32, 0u64, 0u64, no0);
     let (mut line_bad_acc, mut name_bad_acc) = (0u32, [0u8; 16]);
     let mut bail_idx = usize::MAX;
-    let sec_first_bits = if RESP { &SEC_FIRST_BITS_RESP } else { &SEC_FIRST_BITS_REQ };
     for (idx, h) in hs.iter().enumerate() {
         let (no, nl) = (h.name.off as usize, h.name.len as usize);
         let ve_u64 = h.value.off as u64 + h.value.len as u64;
@@ -928,7 +934,7 @@ fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs
             } else {
                 name_bad_acc = or16(name_bad_acc, bad_alnum_mask16(c, &LEN_MASK[nl]));
             }
-            if ((sec_first_bits[nl] >> (c[0] & 31)) & 1) != 0 {
+            if (!RESP || nl >= 7) && ((SEC_FIRST_BITS[nl - 1] >> (c[0] & 31)) & 1) != 0 {
                 let (vo, vl) = (h.value.off as usize, h.value.len as usize);
                 if !RESP && nl == 4 {
                     if is_host_name_4(c, 0) {
@@ -1439,4 +1445,725 @@ pub fn matches_obfuscated_header(name: &[u8], kind: u8) -> bool {
         crate::ret_if!((mask & kind) != 0 && target.iter().copied().filter(|&b| b != b'-').eq(stripped.iter().copied()), true);
     }
     false
+}
+
+/// Zero-copy, `no_std`, `#![forbid(unsafe_code)]` sans-IO HTTP/1.1 connection lifecycle state machine.
+///
+/// Coordinates multi-message keep-alive reuse, bounded O(1) pipelining request/response ordering,
+/// interim `1xx` response loops (`100 Continue`, `102 Processing`, `103 Early Hints`),
+/// `Expect: 100-continue` handshakes (reusing [`crate::FramingState`] and `Expect` validation),
+/// `101 Switching Protocols` upgrade handoff, `2xx CONNECT` tunnel handoff, and fail-closed
+/// connection-close / smuggling / incomplete-body guards.
+pub mod h1_conn {
+
+    use crate::{
+        binary_http::RequestMethod,
+        doc_err_enum, ensure,
+        types::{is_connect_2xx, is_no_body_response},
+        ConnectionSignals, FramingState, ResponseFraming, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, Span,
+    };
+
+    /// Maximum number of concurrent pipelined HTTP/1.1 exchanges tracked in O(1) inline storage.
+    pub const MAX_PIPELINE_DEPTH: usize = 16;
+    /// Default maximum number of interim `1xx` responses permitted per exchange (DoS guard).
+    pub const DEFAULT_MAX_INTERIM_RESPONSES: u8 = 8;
+
+    doc_err_enum! {
+        /// Error returned by [`H1Conn`] when an HTTP/1.1 lifecycle invariant or smuggling guard is violated.
+        #[non_exhaustive]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum H1ConnError {
+            InvalidRole => "Operation is not valid for the configured HTTP/1.1 endpoint role.", "invalid operation for HTTP/1.1 role";
+            ConnectionClosed => "Connection is already closed or poisoned by a prior error.", "HTTP/1.1 connection closed";
+            ConnectionClosing => "Connection is draining toward close and cannot accept new requests.", "HTTP/1.1 connection closing";
+            ConnectionUpgraded => "Connection has been handed off via `101 Switching Protocols`.", "HTTP/1.1 connection upgraded";
+            ConnectionTunneled => "Connection has been handed off to a `CONNECT` tunnel.", "HTTP/1.1 connection tunneled";
+            BodyInProgress => "Previous message body is still in progress and must finish first.", "HTTP/1.1 message body still in progress";
+            NoBodyExpected => "Body data or completion was signaled when no body is active.", "no HTTP/1.1 body active";
+            IncompleteBody => "Message body ended before reaching its declared `Content-Length`.", "incomplete HTTP/1.1 message body";
+            BodyOverflow => "More body bytes were supplied than declared by `Content-Length`.", "HTTP/1.1 body exceeds Content-Length";
+            PipelineFull => "Pipelined exchange queue reached its configured maximum depth.", "HTTP/1.1 pipeline queue full";
+            PipeliningDisabled => "Pipelined request arrived while pipelining is disabled.", "HTTP/1.1 pipelining disabled";
+            UnexpectedResponse => "Received or sent a response with no pending request in flight.", "unexpected HTTP/1.1 response";
+            InvalidStatusCode => "HTTP status code was outside the valid `100..=599` range or invalid for this call.", "invalid HTTP/1.1 status code";
+            TooManyInterimResponses => "Exchange exceeded the configured maximum number of `1xx` interim responses.", "too many HTTP/1.1 1xx responses";
+            UpgradeNotRequested => "`101 Switching Protocols` was sent for a request that did not negotiate an HTTP/1.1 upgrade.", "HTTP/1.1 101 without upgrade request";
+            UpgradeWithPipeline => "`101 Switching Protocols` cannot occur while additional pipelined requests are queued.", "HTTP/1.1 101 with pipelined requests";
+            UnexpectedEof => "Peer closed the transport while an exchange or framed body was still in flight.", "unexpected EOF on HTTP/1.1 connection";
+            InvalidFraming => "Underlying HTTP/1.1 head or `Expect` header failed security validation.", "invalid HTTP/1.1 framing";
+        }
+    }
+
+    /// Endpoint role of an [`H1Conn`] state machine.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum H1Role {
+        /// HTTP/1.1 server: receives requests, emits interim/final responses.
+        Server,
+        /// HTTP/1.1 client: sends requests, receives interim/final responses.
+        Client,
+    }
+
+    /// High-level lifecycle state of an [`H1Conn`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum H1State {
+        /// Idle and ready to start a new HTTP/1.1 exchange (reusable if keep-alive is active).
+        Idle,
+        /// Active HTTP/1.1 exchange(s) in flight (reading/writing heads or bodies).
+        Active,
+        /// Draining remaining in-flight exchange(s) before closing; no new requests permitted.
+        Closing,
+        /// Handed off to an upgraded protocol after `101 Switching Protocols` (e.g. WebSocket).
+        Upgraded,
+        /// Handed off to a raw byte tunnel after a `2xx` response to `CONNECT`.
+        Tunnel,
+        /// Permanently closed (either cleanly after final exchange or fail-closed on error).
+        Closed,
+    }
+
+    /// Framing mode for an active request or response body.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum H1BodyFraming {
+        /// No message body (`0` bytes).
+        NoBody,
+        /// Exact fixed-length body (`Content-Length: N`).
+        ContentLength(u64),
+        /// Chunked transfer-coded body (`Transfer-Encoding: chunked`).
+        Chunked,
+        /// Response body terminated by transport EOF (always forces close).
+        CloseDelimited,
+    }
+
+    /// `Expect: 100-continue` handshake state for the front exchange.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum ExpectState {
+        /// Exchange did not include `Expect: 100-continue`.
+        None,
+        /// Request advertised `Expect: 100-continue`; awaiting `100 Continue` or an early final response.
+        PendingContinue,
+        /// `100 Continue` was sent/received; client may transmit the request body.
+        ContinueSent,
+        /// Final response (`>= 200`) was issued before reading the expected request body (forces close).
+        RejectedEarly,
+    }
+
+    /// Configuration for [`H1Conn`].
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct H1ConnConfig {
+        /// Maximum number of pipelined exchanges allowed in flight (`1..=MAX_PIPELINE_DEPTH`).
+        pub max_pipeline: u8,
+        /// Maximum number of interim `1xx` responses allowed per exchange (`0..=255`).
+        pub max_interim_responses: u8,
+        /// Whether HTTP/1.1 request pipelining (`in_flight > 1`) is permitted.
+        pub allow_pipelining: bool,
+    }
+    impl H1ConnConfig {
+        /// Creates a conservative default configuration (pipelining disabled, max 8 interim `1xx`).
+        #[inline]
+        pub const fn new() -> Self {
+            Self { max_pipeline: 1, max_interim_responses: DEFAULT_MAX_INTERIM_RESPONSES, allow_pipelining: false }
+        }
+        /// Sets the maximum pipeline depth (clamped to `1..=MAX_PIPELINE_DEPTH`) and enables pipelining when `depth > 1`.
+        #[inline]
+        pub const fn with_max_pipeline(mut self, depth: u8) -> Self {
+            let clamped = if depth == 0 {
+                1
+            } else if (depth as usize) > MAX_PIPELINE_DEPTH {
+                MAX_PIPELINE_DEPTH as u8
+            } else {
+                depth
+            };
+            self.max_pipeline = clamped;
+            self.allow_pipelining = clamped > 1;
+            self
+        }
+        crate::const_setters! {
+            /// Sets the maximum number of interim `1xx` responses allowed per exchange.
+            with_max_interim_responses(max: u8) => max_interim_responses = max,
+            /// Explicitly enables or disables pipelining.
+            with_allow_pipelining(allow: bool) => allow_pipelining = allow,
+        }
+    }
+    impl Default for H1ConnConfig {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// Action returned when an HTTP/1.1 request head is accepted by [`H1Conn`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct H1RequestAction {
+        /// Request body framing derived from validated headers.
+        pub body_framing: H1BodyFraming,
+        /// Whether `Expect: 100-continue` is pending on this request.
+        pub expect_100_continue: bool,
+        /// Whether the request negotiated a protocol upgrade (`Upgrade` + `Connection: upgrade`).
+        pub protocol_upgrade: bool,
+        /// Whether keep-alive remains eligible after this request.
+        pub keep_alive: bool,
+    }
+
+    /// Action returned when an HTTP/1.1 response head is processed by [`H1Conn`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum H1ResponseAction {
+        /// Interim `1xx` informational response (`100`, `102`, `103`, etc., excluding `101`).
+        Informational {
+            /// Interim 3-digit status code (`100..=199`, `!= 101`).
+            status: u16,
+            /// `true` when `status == 100` satisfied a pending `Expect: 100-continue` handshake.
+            expect_100_satisfied: bool,
+        },
+        /// `101 Switching Protocols` accepted; connection has transitioned to [`H1State::Upgraded`].
+        Upgraded,
+        /// `2xx` response to `CONNECT` accepted; connection has transitioned to [`H1State::Tunnel`].
+        TunnelEstablished,
+        /// Final response (`>= 200`) accepted with its body framing and post-response persistence decision.
+        Final {
+            /// Final 3-digit status code (`200..=599`).
+            status: u16,
+            /// Body framing for this response.
+            body_framing: H1BodyFraming,
+            /// `true` if the connection may remain open after this response body finishes.
+            keep_alive: bool,
+        },
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BodyTracker {
+        Idle,
+        ContentLength(u64),
+        Chunked,
+        CloseDelimited,
+    }
+    impl BodyTracker {
+        #[inline(always)]
+        const fn from_framing(f: H1BodyFraming) -> Self {
+            match f {
+                H1BodyFraming::NoBody => Self::Idle,
+                H1BodyFraming::ContentLength(0) => Self::Idle,
+                H1BodyFraming::ContentLength(n) => Self::ContentLength(n),
+                H1BodyFraming::Chunked => Self::Chunked,
+                H1BodyFraming::CloseDelimited => Self::CloseDelimited,
+            }
+        }
+        #[inline(always)]
+        const fn is_active(self) -> bool {
+            !matches!(self, Self::Idle)
+        }
+        #[inline]
+        fn advance(&mut self, n: u64) -> Result<bool, H1ConnError> {
+            match self {
+                Self::Idle => Err(H1ConnError::NoBodyExpected),
+                Self::ContentLength(rem) => {
+                    ensure!(n <= *rem, H1ConnError::BodyOverflow);
+                    *rem -= n;
+                    if *rem == 0 {
+                        *self = Self::Idle;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                }
+                Self::Chunked | Self::CloseDelimited => Ok(false),
+            }
+        }
+        #[inline]
+        fn complete(&mut self) -> Result<(), H1ConnError> {
+            match *self {
+                Self::Idle => Err(H1ConnError::NoBodyExpected),
+                Self::ContentLength(0) | Self::Chunked | Self::CloseDelimited => {
+                    *self = Self::Idle;
+                    Ok(())
+                }
+                Self::ContentLength(_) => Err(H1ConnError::IncompleteBody),
+            }
+        }
+    }
+
+    /// Outbound HTTP/1.1 request head metadata for client [`H1Conn::on_send_request_head`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct H1RequestSpec {
+        /// Originating HTTP request method.
+        pub method: RequestMethod,
+        /// HTTP minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).
+        pub version: u8,
+        /// Declared `Content-Length`, if any.
+        pub content_length: Option<u64>,
+        /// `true` when `Transfer-Encoding: chunked` is set.
+        pub is_chunked: bool,
+        /// `Connection` header signals.
+        pub connection: ConnectionSignals,
+        /// `true` when an `Upgrade` header is sent alongside `Connection: upgrade`.
+        pub upgrade: bool,
+        /// `true` when `Expect: 100-continue` is sent.
+        pub expect_100_continue: bool,
+    }
+    impl H1RequestSpec {
+        /// Creates an HTTP/1.1 keep-alive request spec with no body, no upgrade, and no `Expect`.
+        #[inline]
+        pub const fn new(method: RequestMethod) -> Self {
+            Self { method, version: 1, content_length: None, is_chunked: false, connection: ConnectionSignals::_from_bits(0), upgrade: false, expect_100_continue: false }
+        }
+        crate::const_setters! {
+            /// Sets the HTTP minor version (`0` or `1`).
+            with_version(version: u8) => version = version,
+            /// Sets `Content-Length`.
+            with_content_length(len: u64) => content_length = Some(len),
+            /// Enables or disables `Transfer-Encoding: chunked`.
+            with_chunked(is_chunked: bool) => is_chunked = is_chunked,
+            /// Sets `Connection` header signals.
+            with_connection(connection: ConnectionSignals) => connection = connection,
+            /// Sets whether an `Upgrade` header is present.
+            with_upgrade(upgrade: bool) => upgrade = upgrade,
+            /// Sets whether `Expect: 100-continue` is present.
+            with_expect_100_continue(expect: bool) => expect_100_continue = expect,
+        }
+    }
+
+    /// Outbound HTTP/1.1 response head metadata for server [`H1Conn::on_send_response_head`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct H1ResponseSpec {
+        /// 3-digit HTTP status code (`100..=599`).
+        pub status: u16,
+        /// HTTP minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).
+        pub version: u8,
+        /// Declared `Content-Length`, if any.
+        pub content_length: Option<u64>,
+        /// `true` when `Transfer-Encoding: chunked` is set.
+        pub is_chunked: bool,
+        /// `Connection` header signals.
+        pub connection: ConnectionSignals,
+        /// `true` when an `Upgrade` header is included in a `101 Switching Protocols` response.
+        pub has_upgrade_header: bool,
+    }
+    impl H1ResponseSpec {
+        /// Creates an HTTP/1.1 response spec for `status` with no body and default keep-alive.
+        #[inline]
+        pub const fn new(status: u16) -> Self {
+            Self { status, version: 1, content_length: None, is_chunked: false, connection: ConnectionSignals::_from_bits(0), has_upgrade_header: false }
+        }
+        crate::const_setters! {
+            /// Sets the HTTP minor version (`0` or `1`).
+            with_version(version: u8) => version = version,
+            /// Sets `Content-Length`.
+            with_content_length(len: u64) => content_length = Some(len),
+            /// Enables or disables `Transfer-Encoding: chunked`.
+            with_chunked(is_chunked: bool) => is_chunked = is_chunked,
+            /// Sets `Connection` header signals.
+            with_connection(connection: ConnectionSignals) => connection = connection,
+            /// Sets whether an `Upgrade` header is present on a `101` response.
+            with_upgrade_header(has_upgrade: bool) => has_upgrade_header = has_upgrade,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PendingExchange {
+        method: RequestMethod,
+        version: u8,
+        keep_alive: bool,
+        upgrade_requested: bool,
+        expect_state: ExpectState,
+        interim_count: u8,
+    }
+    impl PendingExchange {
+        const EMPTY: Self = Self { method: RequestMethod::Other, version: 1, keep_alive: false, upgrade_requested: false, expect_state: ExpectState::None, interim_count: 0 };
+    }
+
+    /// Validates an HTTP `Expect` header value using the crate's canonical `validate_expect_value` rule.
+    ///
+    /// Returns `Ok(true)` for `100-continue` (case-insensitive, including comma-separated duplicates) and
+    /// `Err(SecureError::ExpectationFailed)` (`417 Expectation Failed`) for any unsupported expectation.
+    #[inline]
+    pub fn validate_expect_header(value: &[u8]) -> Result<bool, SecureError> {
+        crate::validate::validate_expect_value(value)
+    }
+
+    /// Sans-IO, zero-copy, `no_std` HTTP/1.1 connection lifecycle state machine with O(1) transitions.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct H1Conn {
+        role: H1Role,
+        config: H1ConnConfig,
+        state: H1State,
+        keep_alive: bool,
+        must_close: bool,
+        req_body: BodyTracker,
+        resp_body: BodyTracker,
+        queue: [PendingExchange; MAX_PIPELINE_DEPTH],
+        q_head: u8,
+        q_len: u8,
+        exchanges_completed: u64,
+    }
+
+    impl H1Conn {
+        /// Creates a new sans-IO HTTP/1.1 server connection with default configuration.
+        #[inline]
+        pub const fn server() -> Self {
+            Self::with_config(H1Role::Server, H1ConnConfig::new())
+        }
+        /// Creates a new sans-IO HTTP/1.1 client connection with default configuration.
+        #[inline]
+        pub const fn client() -> Self {
+            Self::with_config(H1Role::Client, H1ConnConfig::new())
+        }
+        /// Creates a new sans-IO HTTP/1.1 connection for `role` and `config`.
+        #[inline]
+        pub const fn with_config(role: H1Role, config: H1ConnConfig) -> Self {
+            Self {
+                role,
+                config,
+                state: H1State::Idle,
+                keep_alive: true,
+                must_close: false,
+                req_body: BodyTracker::Idle,
+                resp_body: BodyTracker::Idle,
+                queue: [PendingExchange::EMPTY; MAX_PIPELINE_DEPTH],
+                q_head: 0,
+                q_len: 0,
+                exchanges_completed: 0,
+            }
+        }
+        crate::pub_getters! {
+            #[inline(always)] const role(&self) -> H1Role => self.role, "Returns the endpoint role (`Server` or `Client`).";
+            #[inline(always)] const state(&self) -> H1State => self.state, "Returns the current lifecycle [`H1State`].";
+            #[inline(always)] const config(&self) -> &H1ConnConfig => &self.config, "Returns the active [`H1ConnConfig`].";
+            #[inline(always)] const in_flight(&self) -> usize => self.q_len as usize, "Returns the number of in-flight exchanges currently queued.";
+            #[inline(always)] const exchanges_completed(&self) -> u64 => self.exchanges_completed, "Returns the total number of completed HTTP/1.1 exchanges on this connection.";
+            #[inline(always)] const is_reading_request_body(&self) -> bool => self.req_body.is_active(), "Returns `true` if a request body is currently being read or written.";
+            #[inline(always)] const is_reading_response_body(&self) -> bool => self.resp_body.is_active(), "Returns `true` if a response body is currently being read or written.";
+            #[inline(always)] const must_close(&self) -> bool => self.must_close || !self.keep_alive, "Returns `true` if the connection must close once in-flight exchanges complete.";
+            #[inline(always)] const can_reuse(&self) -> bool => matches!(self.state, H1State::Idle) && self.keep_alive && !self.must_close && self.q_len == 0,
+                "Returns `true` if the connection is idle and eligible for keep-alive reuse.";
+        }
+        /// Returns the [`ExpectState`] of the front in-flight exchange, or [`ExpectState::None`] if idle.
+        #[inline]
+        pub const fn expect_state(&self) -> ExpectState {
+            if self.q_len == 0 {
+                ExpectState::None
+            } else {
+                self.queue[self.q_head as usize].expect_state
+            }
+        }
+        /// Requests a graceful close after all currently in-flight exchanges finish.
+        #[inline]
+        pub fn mark_closing(&mut self) {
+            self.must_close = true;
+            self.keep_alive = false;
+            match self.state {
+                H1State::Idle => self.state = H1State::Closed,
+                H1State::Active => self.state = H1State::Closing,
+                H1State::Closing | H1State::Upgraded | H1State::Tunnel | H1State::Closed => {}
+            }
+        }
+        #[inline(always)]
+        fn poison(&mut self, err: H1ConnError) -> H1ConnError {
+            self.state = H1State::Closed;
+            self.keep_alive = false;
+            self.must_close = true;
+            err
+        }
+        #[inline]
+        fn check_accept_request(&self) -> Result<(), H1ConnError> {
+            match self.state {
+                H1State::Closed => return Err(H1ConnError::ConnectionClosed),
+                H1State::Closing => return Err(H1ConnError::ConnectionClosing),
+                H1State::Upgraded => return Err(H1ConnError::ConnectionUpgraded),
+                H1State::Tunnel => return Err(H1ConnError::ConnectionTunneled),
+                H1State::Idle | H1State::Active => {}
+            }
+            ensure!(!self.req_body.is_active(), H1ConnError::BodyInProgress);
+            ensure!(!self.must_close, H1ConnError::ConnectionClosing);
+            if self.q_len > 0 {
+                ensure!(self.config.allow_pipelining, H1ConnError::PipeliningDisabled);
+                ensure!(self.q_len < self.config.max_pipeline, H1ConnError::PipelineFull);
+            }
+            Ok(())
+        }
+        #[inline]
+        fn push_exchange(&mut self, ex: PendingExchange, req_framing: H1BodyFraming) {
+            let idx = ((self.q_head as usize) + (self.q_len as usize)) % MAX_PIPELINE_DEPTH;
+            self.queue[idx] = ex;
+            self.q_len += 1;
+            self.req_body = BodyTracker::from_framing(req_framing);
+            if !ex.keep_alive || ex.upgrade_requested || matches!(ex.method, RequestMethod::Connect) {
+                self.must_close = true;
+                if !ex.keep_alive {
+                    self.keep_alive = false;
+                }
+            }
+            self.state = if self.must_close { H1State::Closing } else { H1State::Active };
+        }
+        #[inline]
+        fn pop_front(&mut self) {
+            if self.q_len > 0 {
+                self.q_head = ((self.q_head as usize + 1) % MAX_PIPELINE_DEPTH) as u8;
+                self.q_len -= 1;
+                self.exchanges_completed = self.exchanges_completed.saturating_add(1);
+            }
+            if self.q_len == 0 && !self.resp_body.is_active() {
+                self.state = if self.must_close || !self.keep_alive { H1State::Closed } else { H1State::Idle };
+            }
+        }
+        #[inline]
+        const fn req_framing(cl: Option<u64>, is_chunked: bool) -> H1BodyFraming {
+            if is_chunked {
+                H1BodyFraming::Chunked
+            } else if let Some(n) = cl {
+                if n == 0 {
+                    H1BodyFraming::NoBody
+                } else {
+                    H1BodyFraming::ContentLength(n)
+                }
+            } else {
+                H1BodyFraming::NoBody
+            }
+        }
+        /// Server: accepts a validated [`SecureOutcome`] request head and advances connection state.
+        #[inline]
+        pub fn on_request_head(&mut self, outcome: &SecureOutcome, method: RequestMethod) -> Result<H1RequestAction, H1ConnError> {
+            ensure!(self.role == H1Role::Server, H1ConnError::InvalidRole);
+            self.accept_request_spec(
+                H1RequestSpec {
+                    method,
+                    version: outcome.version,
+                    content_length: outcome.content_length,
+                    is_chunked: outcome.is_chunked,
+                    connection: outcome.connection,
+                    upgrade: outcome.upgrade.is_some(),
+                    expect_100_continue: outcome.has_expect_100_continue(),
+                },
+                outcome.should_keep_alive(),
+                outcome.is_protocol_upgrade(),
+            )
+        }
+        /// Server: finalizes a [`FramingState`] (reusing PR #1039's unified framing + `Expect` validator) and advances state.
+        #[inline]
+        pub fn on_request_from_framing(
+            &mut self, framing: &FramingState, buf: &[u8], method_span: Option<Span>, path_span: Option<Span>, version: u8, method: RequestMethod,
+        ) -> Result<(SecureMetadata, H1RequestAction), H1ConnError> {
+            ensure!(self.role == H1Role::Server, H1ConnError::InvalidRole);
+            let meta = framing.finish(buf, method_span, path_span, version, None).map_err(|_| self.poison(H1ConnError::InvalidFraming))?;
+            let action = self.accept_request_spec(
+                H1RequestSpec {
+                    method,
+                    version,
+                    content_length: meta.content_length,
+                    is_chunked: meta.is_chunked,
+                    connection: meta.connection,
+                    upgrade: meta.upgrade.is_some(),
+                    expect_100_continue: meta.has_expect_100_continue(),
+                },
+                meta.should_keep_alive_request(version),
+                meta.is_protocol_upgrade(),
+            )?;
+            Ok((meta, action))
+        }
+        /// Client: records an outbound HTTP/1.1 request head into the pipeline queue.
+        #[inline]
+        pub fn on_send_request_head(&mut self, spec: H1RequestSpec) -> Result<H1RequestAction, H1ConnError> {
+            ensure!(self.role == H1Role::Client, H1ConnError::InvalidRole);
+            if spec.content_length.is_some() && spec.is_chunked {
+                return Err(self.poison(H1ConnError::InvalidFraming));
+            }
+            let ka = spec.connection.persists(spec.version);
+            let proto_upg = spec.upgrade && spec.connection.has_upgrade();
+            self.accept_request_spec(spec, ka, proto_upg)
+        }
+        #[inline]
+        fn accept_request_spec(&mut self, spec: H1RequestSpec, req_keep_alive: bool, protocol_upgrade: bool) -> Result<H1RequestAction, H1ConnError> {
+            self.check_accept_request()?;
+            let body_framing = Self::req_framing(spec.content_length, spec.is_chunked);
+            let expect_100_continue = spec.version >= 1 && spec.expect_100_continue;
+            let expect_state = if expect_100_continue { ExpectState::PendingContinue } else { ExpectState::None };
+            let keep_alive = self.keep_alive && req_keep_alive && !protocol_upgrade && !matches!(spec.method, RequestMethod::Connect);
+            self.push_exchange(PendingExchange { method: spec.method, version: spec.version, keep_alive, upgrade_requested: protocol_upgrade, expect_state, interim_count: 0 }, body_framing);
+            Ok(H1RequestAction { body_framing, expect_100_continue, protocol_upgrade, keep_alive })
+        }
+        /// Advances the active request body by `n` bytes (for `Content-Length` or `Chunked` request bodies).
+        #[inline]
+        pub fn on_request_body_bytes(&mut self, n: u64) -> Result<(), H1ConnError> {
+            if let Err(e) = self.req_body.advance(n) {
+                return Err(self.poison(e));
+            }
+            Ok(())
+        }
+        /// Marks the active request body complete (required for `Chunked`; validates `remaining == 0` for `Content-Length`).
+        #[inline]
+        pub fn on_request_body_complete(&mut self) -> Result<(), H1ConnError> {
+            if let Err(e) = self.req_body.complete() {
+                return Err(self.poison(e));
+            }
+            Ok(())
+        }
+        /// Server: records an outbound interim `1xx` response (`100`, `102`, `103`, etc., excluding `101`).
+        #[inline]
+        pub fn on_send_informational(&mut self, status: u16) -> Result<H1ResponseAction, H1ConnError> {
+            ensure!(self.role == H1Role::Server, H1ConnError::InvalidRole);
+            self.handle_informational(status)
+        }
+        /// Server: records an outbound final (`>= 200`) or `101 Switching Protocols` response head.
+        #[inline]
+        pub fn on_send_response_head(&mut self, spec: H1ResponseSpec) -> Result<H1ResponseAction, H1ConnError> {
+            ensure!(self.role == H1Role::Server, H1ConnError::InvalidRole);
+            if spec.content_length.is_some() && spec.is_chunked {
+                return Err(self.poison(H1ConnError::InvalidFraming));
+            }
+            let is_upgrade = spec.status == 101 && spec.has_upgrade_header && spec.connection.has_upgrade();
+            self.handle_response_spec(spec, is_upgrade)
+        }
+        /// Client: processes a validated [`SecureResponseOutcome`] from the server.
+        #[inline]
+        pub fn on_response_head(&mut self, outcome: &SecureResponseOutcome) -> Result<H1ResponseAction, H1ConnError> {
+            ensure!(self.role == H1Role::Client, H1ConnError::InvalidRole);
+            self.handle_response_spec(
+                H1ResponseSpec {
+                    status: outcome.code,
+                    version: outcome.version,
+                    content_length: outcome.content_length,
+                    is_chunked: outcome.is_chunked,
+                    connection: outcome.connection,
+                    has_upgrade_header: outcome.upgrade.is_some(),
+                },
+                outcome.is_protocol_upgrade(),
+            )
+        }
+        #[inline]
+        fn handle_informational(&mut self, status: u16) -> Result<H1ResponseAction, H1ConnError> {
+            ensure!((100..200).contains(&status) && status != 101, H1ConnError::InvalidStatusCode);
+            ensure!(self.q_len > 0, H1ConnError::UnexpectedResponse);
+            ensure!(!self.resp_body.is_active(), H1ConnError::BodyInProgress);
+            let front = &mut self.queue[self.q_head as usize];
+            if front.interim_count >= self.config.max_interim_responses {
+                return Err(self.poison(H1ConnError::TooManyInterimResponses));
+            }
+            front.interim_count += 1;
+            let expect_100_satisfied = status == 100 && front.expect_state == ExpectState::PendingContinue;
+            if expect_100_satisfied {
+                front.expect_state = ExpectState::ContinueSent;
+            }
+            Ok(H1ResponseAction::Informational { status, expect_100_satisfied })
+        }
+        #[inline]
+        fn handle_response_spec(&mut self, spec: H1ResponseSpec, is_upgrade_resp: bool) -> Result<H1ResponseAction, H1ConnError> {
+            let status = spec.status;
+            ensure!((100..600).contains(&status), H1ConnError::InvalidStatusCode);
+            ensure!(self.q_len > 0, H1ConnError::UnexpectedResponse);
+            ensure!(!self.resp_body.is_active(), H1ConnError::BodyInProgress);
+            if status < 200 && status != 101 {
+                return self.handle_informational(status);
+            }
+            let front = self.queue[self.q_head as usize];
+            if status == 101 {
+                if !is_upgrade_resp || !front.upgrade_requested || front.version < 1 || spec.version < 1 {
+                    return Err(self.poison(H1ConnError::UpgradeNotRequested));
+                }
+                if self.q_len > 1 || self.req_body.is_active() {
+                    return Err(self.poison(H1ConnError::UpgradeWithPipeline));
+                }
+                self.q_head = ((self.q_head as usize + 1) % MAX_PIPELINE_DEPTH) as u8;
+                self.q_len = 0;
+                self.exchanges_completed = self.exchanges_completed.saturating_add(1);
+                self.keep_alive = false;
+                self.must_close = true;
+                self.state = H1State::Upgraded;
+                return Ok(H1ResponseAction::Upgraded);
+            }
+            if is_connect_2xx(Some(status), front.method) {
+                if self.q_len > 1 || self.req_body.is_active() {
+                    return Err(self.poison(H1ConnError::UpgradeWithPipeline));
+                }
+                self.q_head = ((self.q_head as usize + 1) % MAX_PIPELINE_DEPTH) as u8;
+                self.q_len = 0;
+                self.exchanges_completed = self.exchanges_completed.saturating_add(1);
+                self.keep_alive = false;
+                self.must_close = true;
+                self.state = H1State::Tunnel;
+                return Ok(H1ResponseAction::TunnelEstablished);
+            }
+            let rf = if is_no_body_response(Some(status), front.method) {
+                ResponseFraming::NoBody
+            } else if spec.is_chunked {
+                ResponseFraming::Chunked
+            } else if let Some(n) = spec.content_length {
+                ResponseFraming::ContentLength(n)
+            } else {
+                ResponseFraming::CloseDelimited
+            };
+            let body_framing = match rf {
+                ResponseFraming::NoBody => H1BodyFraming::NoBody,
+                ResponseFraming::ContentLength(0) => H1BodyFraming::NoBody,
+                ResponseFraming::ContentLength(n) => H1BodyFraming::ContentLength(n),
+                ResponseFraming::Chunked => H1BodyFraming::Chunked,
+                ResponseFraming::CloseDelimited => H1BodyFraming::CloseDelimited,
+            };
+            // If server/client finishes an exchange while the request body is still unread (e.g. Expect: 100-continue early rejection),
+            // RFC 9110 §10.1.1 / RFC 9112 §9.6 require closing the connection to prevent unread body bytes from smuggling as the next request.
+            let early_unread_body = self.req_body.is_active() && self.q_len == 1;
+            if early_unread_body && front.expect_state == ExpectState::PendingContinue {
+                self.queue[self.q_head as usize].expect_state = ExpectState::RejectedEarly;
+            }
+            let resp_ka = spec.connection.persists(spec.version) && !matches!(rf, ResponseFraming::CloseDelimited);
+            let ka = self.keep_alive && front.keep_alive && resp_ka && !early_unread_body && !self.must_close;
+            if !ka {
+                self.keep_alive = false;
+                self.must_close = true;
+            }
+            self.resp_body = BodyTracker::from_framing(body_framing);
+            if !self.resp_body.is_active() {
+                self.pop_front();
+            } else if self.must_close {
+                self.state = H1State::Closing;
+            }
+            Ok(H1ResponseAction::Final { status, body_framing, keep_alive: ka })
+        }
+        /// Advances the active response body by `n` bytes.
+        ///
+        /// Automatically completes the exchange when a `Content-Length` body reaches `0` remaining bytes.
+        #[inline]
+        pub fn on_response_body_bytes(&mut self, n: u64) -> Result<bool, H1ConnError> {
+            let finished = match self.resp_body.advance(n) {
+                Ok(done) => done,
+                Err(e) => return Err(self.poison(e)),
+            };
+            if finished {
+                self.pop_front();
+            }
+            Ok(finished)
+        }
+        /// Marks the active response body complete (required for `Chunked` / `CloseDelimited`; validates `remaining == 0` for `Content-Length`).
+        #[inline]
+        pub fn on_response_body_complete(&mut self) -> Result<(), H1ConnError> {
+            if let Err(e) = self.resp_body.complete() {
+                return Err(self.poison(e));
+            }
+            self.pop_front();
+            Ok(())
+        }
+        /// Signals transport EOF from the peer.
+        ///
+        /// Succeeds cleanly when idle or when terminating a `CloseDelimited` response body; fails closed with
+        /// [`H1ConnError::IncompleteBody`] or [`H1ConnError::UnexpectedEof`] if a framed body or exchange is truncated.
+        #[inline]
+        pub fn on_eof(&mut self) -> Result<(), H1ConnError> {
+            if matches!(self.resp_body, BodyTracker::CloseDelimited) && self.q_len == 1 {
+                self.resp_body = BodyTracker::Idle;
+                self.must_close = true;
+                self.keep_alive = false;
+                self.pop_front();
+                self.state = H1State::Closed;
+                return Ok(());
+            }
+            if self.req_body.is_active() || self.resp_body.is_active() {
+                return Err(self.poison(H1ConnError::IncompleteBody));
+            }
+            if self.q_len > 0 {
+                return Err(self.poison(H1ConnError::UnexpectedEof));
+            }
+            self.keep_alive = false;
+            self.must_close = true;
+            if !matches!(self.state, H1State::Upgraded | H1State::Tunnel) {
+                self.state = H1State::Closed;
+            }
+            Ok(())
+        }
+    }
 }

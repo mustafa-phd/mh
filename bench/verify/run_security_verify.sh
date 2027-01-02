@@ -96,6 +96,15 @@ cleanup() {
     if [ -n "${CRATE_FEATURES_META_CACHE:-}" ] && [ -f "$CRATE_FEATURES_META_CACHE" ]; then
         rm -f "$CRATE_FEATURES_META_CACHE"
     fi
+    if [ -n "${H3I_QLOG_TMP:-}" ] && [ -f "$H3I_QLOG_TMP" ]; then
+        rm -f "$H3I_QLOG_TMP"
+    fi
+    if [ -n "${QIR_ADAPTER_DIR:-}" ] && [ -d "$QIR_ADAPTER_DIR" ]; then
+        rm -rf "$QIR_ADAPTER_DIR"
+    fi
+    if [ -n "${QPACK_WORK_DIR:-}" ] && [ -d "$QPACK_WORK_DIR" ]; then
+        rm -rf "$QPACK_WORK_DIR"
+    fi
     exit "$rc"
 }
 trap 'on_err "${LINENO:-}" "${BASH_COMMAND:-}"' ERR
@@ -635,7 +644,10 @@ run_h3i_against_server() {
     local h3i_out=""
     local h3i_rc=0
     h3i_out="$("$h3i_bin" "example.com:${h3_port}" --connect-to "127.0.0.1:${h3_port}" --verify-peer=false --qlog-input "$qlog_path" 2>&1)" || h3i_rc=$?
-    if [ "$h3i_rc" -ne 0 ] || ! printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*200' || printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*(4[0-9]{2}|5[0-9]{2})'; then
+    if [ "$h3i_rc" -ne 0 ] \
+        || ! printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*200' \
+        || printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*(4[0-9]{2}|5[0-9]{2})' \
+        || printf '%s\n' "$h3i_out" | grep -qE 'H3_(FRAME_ERROR|GENERAL_PROTOCOL_ERROR|CLOSED_CRITICAL_STREAM|ID_ERROR|SETTINGS_ERROR)|QPACK_DECOMPRESSION_FAILED'; then
         printf '%s\n' "$h3i_out" >&2
         if [ "$h3i_rc" -ne 0 ]; then
             return "$h3i_rc"
@@ -650,16 +662,25 @@ prepare_quic_interop_adapter() {
     local proto_bin="$2"
     local image_name="${QUIC_INTEROP_IMAGE:-marbhttp-quic-interop:local}"
     mkdir -p "$adapter_dir"
+    if [ -x "$proto_bin" ]; then
+        cp "$proto_bin" "$adapter_dir/proto_harness"
+        chmod +x "$adapter_dir/proto_harness"
+    fi
     cat > "$adapter_dir/run_endpoint.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-exec "${proto_bin}" --quic-interop-endpoint
+BIN="/usr/local/bin/proto_harness"
+if [ ! -x "\$BIN" ]; then
+    BIN="${proto_bin}"
+fi
+exec "\$BIN" --quic-interop-endpoint
 EOF
     chmod +x "$adapter_dir/run_endpoint.sh"
     cat > "$adapter_dir/Dockerfile" <<'EOF'
 FROM debian:bookworm-slim
+COPY proto_harness /usr/local/bin/proto_harness
 COPY run_endpoint.sh /run_endpoint.sh
-RUN chmod +x /run_endpoint.sh
+RUN chmod +x /usr/local/bin/proto_harness /run_endpoint.sh
 ENTRYPOINT ["/run_endpoint.sh"]
 EOF
     python3 -B - "$adapter_dir" "$image_name" <<'PY'
@@ -691,7 +712,27 @@ run_quic_interop_runner() {
     # Official quic-interop-runner CLI: `-j <file>` is the JSON results output path (NOT implementations.json),
     # `-l <dir>` is the log directory, `-t` selects test cases, and `-s`/`-c` select server/client names.
     QUIC_INTEROP_IMPLEMENTATIONS="$impls_json" \
-        "$qir_bin" -j "$results_json" -l "$logs_dir" -t "$tests_csv" -s marbhttp -c marbhttp
+        "$qir_bin" -j "$results_json" -l "$logs_dir" -t "$tests_csv" -s marbhttp -c marbhttp || return $?
+    if [ ! -s "$results_json" ]; then
+        echo "error: quic-interop-runner did not produce results JSON at $results_json" >&2
+        return 1
+    fi
+    python3 -B - "$results_json" <<'PY' || return 1
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+def iter_results(obj):
+    if isinstance(obj, list):
+        for item in obj:
+            yield from iter_results(item)
+    elif isinstance(obj, dict):
+        if "result" in obj:
+            yield obj
+        for v in obj.values():
+            yield from iter_results(v)
+failed = [r for r in iter_results(doc) if str(r.get("result", "")).lower() in ("failed", "fail", "error")]
+if failed:
+    raise SystemExit(f"quic-interop-runner reported failed test(s): {failed}")
+PY
 }
 
 run_qpack_diff_oracle() {
@@ -803,10 +844,16 @@ if mh_blocks != ext_blocks:
     raise SystemExit(f"QPACK differential mismatch:\n  marbhttp={mh_blocks!r}\n  external={ext_blocks!r}")
 PY
 
-    # Malformed QIFS rejection check (truncated 5-byte frame header; valid QIFS frames require 12-byte header)
+    # Malformed QIFS rejection checks (truncated 5-byte frame header and truncated payload)
     printf '\x00\x00\x00\x00\x01' > "$bad_qifs"
     if "$proto_bin" --qpack-decode-qifs < "$bad_qifs" >/dev/null 2>&1; then
         echo "error: marbhttp QPACK decoder accepted truncated malformed QIFS frame" >&2
+        return 1
+    fi
+    local bad_qifs_trunc="${work_dir}/malformed_trunc_payload.qifs"
+    printf '\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x40\xff' > "$bad_qifs_trunc"
+    if "$proto_bin" --qpack-decode-qifs < "$bad_qifs_trunc" >/dev/null 2>&1; then
+        echo "error: marbhttp QPACK decoder accepted QIFS frame with truncated payload" >&2
         return 1
     fi
 }
@@ -1016,9 +1063,21 @@ EOF
             return 1
         fi
     done
+    if [ "$(mh_kani_count_verified "Complete - 12 successfully verified harnesses, 0 failures, 12 total.")" -ne 12 ]; then
+        echo "error: self-test failed: mh_kani_count_verified failed to parse Complete summary line" >&2
+        return 1
+    fi
+    if [ "$(mh_kani_count_verified "no harnesses ran")" -ne 0 ]; then
+        echo "error: self-test failed: mh_kani_count_verified must return 0 on empty output" >&2
+        return 1
+    fi
+    if ! grep -q -- '-Zmiri-strict-provenance' scripts/miri_verify.sh || ! grep -q 'simd_tier_override' scripts/miri_verify.sh; then
+        echo "error: self-test failed: scripts/miri_verify.sh missing strict-provenance or simd_tier_override coverage" >&2
+        return 1
+    fi
 
-    cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    cargo metadata --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    cargo metadata --no-deps --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 
     # Strict mode must never record PASS from built-in fallbacks when external wire oracles are absent,
     # and compliance_summary must never report SKIP/FAIL checks as verified.
@@ -1169,7 +1228,7 @@ elif [ "${1:-}" = "--qpack-encode-qifs" ]; then
     exit 0
 elif [ "${1:-}" = "--qpack-decode-qifs" ]; then
     payload="$(cat)"
-    if [ "${#payload}" -lt 12 ]; then
+    if [ "${#payload}" -lt 12 ] || [ "${#payload}" -eq 13 ]; then
         echo "malformed QIFS frame" >&2
         exit 1
     fi
@@ -1253,6 +1312,32 @@ EOF
     chmod +x "$st_tmp/mock_qir"
     run_quic_interop_runner "$st_tmp/mock_qir" "$st_tmp/qir_adapter" "$qir_impls" "handshake,http3" || {
         echo "error: self-test failed: run_quic_interop_runner passed incompatible flags" >&2
+        return 1
+    }
+    cat > "$st_tmp/mock_qir_fail" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out_json=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -j) out_json="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+printf '{"results":[[{"name":"http3","result":"failed"}]]}\n' > "$out_json"
+EOF
+    chmod +x "$st_tmp/mock_qir_fail"
+    if run_quic_interop_runner "$st_tmp/mock_qir_fail" "$st_tmp/qir_adapter" "$qir_impls" "handshake,http3" 2>/dev/null; then
+        echo "error: self-test failed: run_quic_interop_runner must fail when results.json reports failed tests" >&2
+        return 1
+    fi
+    # Verify fetch_official_corpora.sh uses a single shared sparse checkout for WPT and parses cleanly
+    bash -n bench/verify/fetch_official_corpora.sh || {
+        echo "error: self-test failed: fetch_official_corpora.sh syntax error" >&2
+        return 1
+    }
+    grep -q 'fetch_wpt_shared_corpora' bench/verify/fetch_official_corpora.sh || {
+        echo "error: self-test failed: fetch_official_corpora.sh missing consolidated WPT sparse checkout" >&2
         return 1
     }
 
@@ -1605,19 +1690,23 @@ bash bench/verify/check_bytesink_bloat.sh
 record_result "Core" "check_bytesink_bloat.sh" "PASS" "ByteSink .text bloat ratio within threshold"
 
 printf '  [run] pure no_std tests (HTTP/1.x split from marbhttp-h2/marbhttp-h3 so alloc does not unify)\n'
-cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
-cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3
+# shellcheck disable=SC2086
+cargo test --no-default-features --lib --tests $MH_H1_PKGS
+# shellcheck disable=SC2086
+cargo test --no-default-features --lib --tests $MH_H23_PKGS
 record_result "Core" "pure no_std tests" "PASS" "split --no-default-features HTTP/1.x and H2/H3 tests passed"
 
 printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure, marbhttp-h2, marbhttp-h3)\n'
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3
+# shellcheck disable=SC2086
+cargo test --no-default-features --features alloc --lib --tests $MH_ALL_LIB_PKGS
 record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed (HTTP/1.x + H2 + H3)"
 
-printf '  [run] all-features tests (HTTP/1.x + H2 --all-features, H3 --features std,quinn-proto,quinn-proto-ring,quinn clippy + tests)\n'
-cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2
-cargo clippy --no-deps -p marbhttp-h3 --features std,quinn-proto,quinn-proto-ring,quinn --all-targets -- -D warnings
-cargo test --features std,quinn-proto,quinn-proto-ring,quinn --lib --tests -p marbhttp-h3
-record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and H3 --features std,quinn-proto,quinn-proto-ring,quinn clippy + tests passed"
+printf '  [run] all-features tests (HTTP/1.x + H2 --all-features, H3 --features %s clippy + tests)\n' "$MH_H3_QUINN_FEATURES"
+# shellcheck disable=SC2086
+cargo test --all-features --lib --tests $MH_ALL_FEATURES_PKGS
+cargo clippy --no-deps -p marbhttp-h3 --features "$MH_H3_QUINN_FEATURES" --all-targets -- -D warnings
+cargo test --features "$MH_H3_QUINN_FEATURES" --lib --tests -p marbhttp-h3
+record_result "Core" "all-features tests" "PASS" "HTTP/1.x+H2 --all-features and H3 --features ${MH_H3_QUINN_FEATURES} clippy + tests passed"
 
 printf '  [run] simd-tier-override, tokio-async clippy, isolated/pairwise header-secure, body/body-secure codecs & H3 quinn slices\n'
 if crate_has_features marbhttp-header "simd-tier-override"; then
@@ -1629,14 +1718,14 @@ fi
 if crate_has_features marbhttp-h2 "tokio-async"; then
     cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
 fi
-for hs_feat in proto-h2-h3 crypto extensions pool std proto-h2-h3,crypto proto-h2-h3,extensions crypto,extensions extensions,pool; do
+for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES $MH_HEADER_SECURE_PAIRWISE_FEATURES; do
     if crate_has_features marbhttp-header-secure "$hs_feat"; then
         cargo check --no-default-features --features "$hs_feat" -p marbhttp-header-secure --lib --tests
     else
         printf '  [skip-feature] marbhttp-header-secure lacks feature(s): %s\n' "$hs_feat"
     fi
 done
-for codec_feat in std deflate brotli zstd deflate,brotli deflate,zstd brotli,zstd; do
+for codec_feat in $MH_BODY_CODEC_FEATURES; do
     if crate_has_features marbhttp-body "$codec_feat"; then
         cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
     else
@@ -1649,7 +1738,7 @@ for codec_feat in std deflate brotli zstd deflate,brotli deflate,zstd brotli,zst
         printf '  [skip-feature] marbhttp-body-secure lacks feature(s): %s\n' "$codec_feat"
     fi
 done
-for h3_feat in quinn-proto quinn-proto-ring quinn; do
+for h3_feat in $MH_H3_SLICE_FEATURES; do
     if crate_has_features marbhttp-h3 "$h3_feat"; then
         cargo check --no-default-features --features "$h3_feat" -p marbhttp-h3 --lib --tests
     else
@@ -2035,10 +2124,11 @@ if [ -n "$H3SPEC_BIN" ] || [ -n "$H3I_BIN" ]; then
     fi
     if [ -n "$H3I_BIN" ]; then
         printf '  [run] h3i against proto_harness --h3-quic-server 127.0.0.1:%s\n' "$H3_QUIC_PORT"
-        h3i_qlog_tmp="$(mktemp "${TMPDIR:-/tmp}/mh_h3i_replay.XXXXXX.sqlog")"
+        H3I_QLOG_TMP="$(mktemp "${TMPDIR:-/tmp}/mh_h3i_replay.XXXXXX.sqlog")"
         h3i_rc=0
-        run_h3i_against_server "$H3I_BIN" "${TARGET_DIR}/release/proto_harness" "$H3_QUIC_PORT" "$h3i_qlog_tmp" || h3i_rc=$?
-        rm -f "$h3i_qlog_tmp"
+        run_h3i_against_server "$H3I_BIN" "${TARGET_DIR}/release/proto_harness" "$H3_QUIC_PORT" "$H3I_QLOG_TMP" || h3i_rc=$?
+        rm -f "$H3I_QLOG_TMP"
+        H3I_QLOG_TMP=""
         if [ "$h3i_rc" -ne 0 ]; then
             kill "$H3_QUIC_SRV_PID" 2>/dev/null || true
             wait "$H3_QUIC_SRV_PID" 2>/dev/null || true
@@ -2068,12 +2158,13 @@ elif [ -n "${QUIC_INTEROP_DIR:-}" ] && [ -x "${QUIC_INTEROP_DIR}/run.py" ]; then
     QUIC_INTEROP_BIN="${QUIC_INTEROP_DIR}/run.py"
 fi
 if [ -n "$QUIC_INTEROP_BIN" ]; then
-    qir_adapter_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_quic_interop.XXXXXX")"
-    qir_impls_json="$(prepare_quic_interop_adapter "$qir_adapter_dir" "${TARGET_DIR_ABS}/release/proto_harness")"
+    QIR_ADAPTER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mh_quic_interop.XXXXXX")"
+    qir_impls_json="$(prepare_quic_interop_adapter "$QIR_ADAPTER_DIR" "${TARGET_DIR_ABS}/release/proto_harness")"
     printf '  [run] quic-interop-runner (%s) with adapter %s\n' "$QUIC_INTEROP_BIN" "$qir_impls_json"
     qir_rc=0
-    run_quic_interop_runner "$QUIC_INTEROP_BIN" "$qir_adapter_dir" "$qir_impls_json" "handshake,http3" || qir_rc=$?
-    rm -rf "$qir_adapter_dir"
+    run_quic_interop_runner "$QUIC_INTEROP_BIN" "$QIR_ADAPTER_DIR" "$qir_impls_json" "handshake,http3" || qir_rc=$?
+    rm -rf "$QIR_ADAPTER_DIR"
+    QIR_ADAPTER_DIR=""
     if [ "$qir_rc" -ne 0 ]; then
         record_result "RFC/Conformance" "quic-interop-runner" "FAIL" "quic-interop-runner failed (exit ${qir_rc})"
         echo "error: quic-interop-runner failed (exit $qir_rc)" >&2
@@ -2116,10 +2207,11 @@ fi
 LS_QPACK_ORACLE_BIN="$(resolve_qpack_oracle_bin || true)"
 if [ -n "$LS_QPACK_ORACLE_BIN" ]; then
     printf '  [run] QPACK wire differential check (%s vs proto_harness --qpack-decode-qifs)\n' "$LS_QPACK_ORACLE_BIN"
-    qpack_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_qpack_diff.XXXXXX")"
+    QPACK_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mh_qpack_diff.XXXXXX")"
     qpack_rc=0
-    run_qpack_diff_oracle "$LS_QPACK_ORACLE_BIN" "${TARGET_DIR}/release/proto_harness" "$qpack_work_dir" || qpack_rc=$?
-    rm -rf "$qpack_work_dir"
+    run_qpack_diff_oracle "$LS_QPACK_ORACLE_BIN" "${TARGET_DIR}/release/proto_harness" "$QPACK_WORK_DIR" || qpack_rc=$?
+    rm -rf "$QPACK_WORK_DIR"
+    QPACK_WORK_DIR=""
     if [ "$qpack_rc" -ne 0 ]; then
         record_result "RFC/Conformance" "ls-qpack (QPACK wire diff)" "FAIL" "QPACK wire differential oracle failed (exit ${qpack_rc})"
         echo "error: QPACK wire differential oracle failed (exit $qpack_rc)" >&2
@@ -2172,8 +2264,8 @@ fi
 step "5/5 Rust & formal / C-ABI verification tools"
 
 if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
-    echo "  [miri] running bash scripts/miri_verify.sh --full"
-    miri_out="$(bash scripts/miri_verify.sh --full)"
+    echo "  [miri] running STRICT_PROVENANCE=1 bash scripts/miri_verify.sh --full"
+    miri_out="$(STRICT_PROVENANCE=1 bash scripts/miri_verify.sh --full)"
     printf '%s\n' "$miri_out"
     miri_passed="$(printf '%s\n' "$miri_out" | sed -nE 's/^\[miri\] OK: ([0-9]+) test\(s\) passed.*/\1/p' | tail -n 1)"
     if [ "${miri_passed:-0}" -le 0 ]; then
@@ -2181,7 +2273,7 @@ if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
         echo "error: scripts/miri_verify.sh --full executed 0 tests; refusing hollow PASS" >&2
         exit 1
     fi
-    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${miri_passed} no_std tests verified via scripts/miri_verify.sh --full"
+    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${miri_passed} tests verified with -Zmiri-strict-provenance via scripts/miri_verify.sh --full"
 else
     echo "  [miri] nightly Miri not installed; validating target list via bash scripts/miri_verify.sh --check-targets"
     miri_out="$(bash scripts/miri_verify.sh --check-targets)"
@@ -2235,8 +2327,8 @@ fi
 
 ANTT_LOCAL_BIN="$(mh_resolve_antt_bin sec-verify 2>/dev/null || true)"
 if [ -n "$ANTT_LOCAL_BIN" ] && [ -x "$ANTT_LOCAL_BIN" ]; then
-    echo "  [antt] running bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-rattle-diff --skip-offline-tests --skip-aarch64"
-    ANTT_BIN="$ANTT_LOCAL_BIN" bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-rattle-diff --skip-offline-tests --skip-aarch64
+    echo "  [antt] running bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64"
+    ANTT_BIN="$ANTT_LOCAL_BIN" bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64
     record_result "Rust/Formal" "AnTT (Stage 1 proofs)" "PASS" "scripts/verify_guardrails.sh --verify-antt passed (0 errors, 0 open goals)"
 else
     echo "  [SKIP: run bash verification/antt/setup_antt.sh] AnTT not installed locally."
@@ -2246,9 +2338,9 @@ fi
 RATTLE_CANDIDATE="${MH_RATTLE_DIR:-${MH_RATTLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mh-rattle}}"
 RATTLE_LOCAL_DIR="$(resolve_rattle_module_dir "$RATTLE_CANDIDATE" 2>/dev/null || true)"
 if [ -n "$RATTLE_LOCAL_DIR" ] || [ -n "${MH_RATTLE_DIR:-}" ]; then
-    echo "  [rattle] running bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-rattle-diff --skip-offline-tests --skip-aarch64"
+    echo "  [rattle] running bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64"
     rattle_rc=0
-    MH_RATTLE_DIR="${RATTLE_LOCAL_DIR:-${MH_RATTLE_DIR}}" bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-rattle-diff --skip-offline-tests --skip-aarch64 || rattle_rc=$?
+    MH_RATTLE_DIR="${RATTLE_LOCAL_DIR:-${MH_RATTLE_DIR}}" bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64 || rattle_rc=$?
     if [ "$rattle_rc" -ne 0 ]; then
         record_result "Rust/Formal" "Rattle (Stage 2 proofs)" "FAIL" "scripts/verify_guardrails.sh --verify-rattle failed (exit ${rattle_rc})"
         echo "error: Stage 2 Rattle verification failed (exit $rattle_rc)" >&2

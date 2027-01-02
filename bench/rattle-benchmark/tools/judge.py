@@ -244,6 +244,16 @@ def compare(item, ra, rb):
     return diffs
 
 
+def _endpoint_key(url):
+    u = urlparse(url.strip())
+    scheme = (u.scheme or "http").lower()
+    host = (u.hostname or "").lower()
+    if host in ("localhost", "127.0.0.1", "::1"):
+        host = "127.0.0.1"
+    port = u.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--a", required=True, help="reference (original Python)")
@@ -253,6 +263,9 @@ def main():
     ap.add_argument("--corpus", default=str(CORPUS))
     ap.add_argument("--no-log", action="store_true", help="do not write report or append to judge-runs.jsonl")
     args = ap.parse_args()
+
+    if _endpoint_key(args.a) == _endpoint_key(args.b):
+        raise SystemExit(f"error: --a ({args.a}) and --b ({args.b}) resolve to the same server; refusing self-diff")
 
     corpus = [json.loads(line) for line in Path(args.corpus).read_text().splitlines() if line.strip()]
     if not corpus:

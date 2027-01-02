@@ -258,7 +258,7 @@ pub fn h1_smuggling_header_block_audit_loop(
     let mut prev_cl: usize = 0;
     let mut host_count: usize = 0;
     while pos < n {
-        if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+        if (pos < n && 1 < n - pos) && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
             pos += 2;
             break;
         }
@@ -280,7 +280,7 @@ pub fn h1_smuggling_header_block_audit_loop(
             pos += 1;
         }
         let val_end = pos;
-        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
         pos += 2;
         if name_len == 4
             && (buf[name_start] | 0x20) == b'h'
@@ -288,7 +288,7 @@ pub fn h1_smuggling_header_block_audit_loop(
             && (buf[name_start + 2] | 0x20) == b's'
             && (buf[name_start + 3] | 0x20) == b't'
         {
-            host_count += 1;
+            host_count = host_count.saturating_add(1);
             if host_count > 1 { return None; }
         } else if name_len == 17
             && (buf[name_start] | 0x20) == b't'
@@ -377,7 +377,7 @@ pub fn h1_transfer_encoding_chain_validate_loop(
         } else {
             return None;
         }
-        codings += 1;
+        codings = codings.saturating_add(1);
         'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
         if pos < n && buf[pos] != b',' { return None; }
     }
@@ -420,7 +420,7 @@ pub fn h1_content_length_list_reconcile_loop(
         if digits == 0 { return None; }
         if count > 0 && val != expected { return None; }
         expected = val;
-        count += 1;
+        count = count.saturating_add(1);
         'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
         if pos < n {
             if buf[pos] != b',' { return None; }
@@ -490,18 +490,16 @@ pub fn h2_pseudo_and_forbidden_headers_audit_loop(
             if name_len == 2 && buf[name_start] == b't' && buf[name_start + 1] == b'e' {
                 if val_len != 8 || buf[val_start] != b't' || buf[val_start + 7] != b's' { return None; }
             }
-            if pseudos + regulars >= max_headers { return None; }
+            if pseudos >= max_headers || regulars >= max_headers - pseudos { return None; }
             regulars += 1;
         } else {
-            if pseudos + regulars >= max_headers { return None; }
+            if pseudos >= max_headers || regulars >= max_headers - pseudos { return None; }
             pseudos += 1;
         }
         if pos <= line_start { return None; }
     }
     Some((pseudos, regulars))
 }
-
-
 
 /// Wave 124-F4: HTTP/1.1 CL.TE / TE.CL / duplicate-Host / whitespace-before-colon smuggling
 /// detector FSM (`marbhttp-header-secure/src/validate.rs`, `marbhttp-header-secure/src/head.rs`).
@@ -524,7 +522,7 @@ pub fn asm_cl_te_and_host_smuggling_audit_loop(
     let mut cl_val: usize = 0;
     let mut has_te = false;
     while pos < n {
-        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' {
+        if (pos < n && 1 < n - pos) && buf[pos] == b'\n' && buf[pos + 1] == b'\n' {
             pos += 2;
             break;
         }
@@ -550,13 +548,13 @@ pub fn asm_cl_te_and_host_smuggling_audit_loop(
         }
         let mut ve = pos;
         'tr: while ve > vs && (buf[ve - 1] == b' ' || buf[ve - 1] == b'\t') { ve -= 1; }
-        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
         pos += 2;
         if nlen == 4
             && (buf[ns] | 0x20) == b'h' && (buf[ns + 1] | 0x20) == b'o'
             && (buf[ns + 2] | 0x20) == b's' && (buf[ns + 3] | 0x20) == b't'
         {
-            host_cnt += 1;
+            host_cnt = host_cnt.saturating_add(1);
             if host_cnt > 1 { return None; }
         } else if nlen == 14 && (buf[ns] | 0x20) == b'c' && (buf[ns + 7] | 0x20) == b'-' {
             if vs == ve { return None; }
@@ -574,7 +572,7 @@ pub fn asm_cl_te_and_host_smuggling_audit_loop(
         } else if nlen == 17 && (buf[ns] | 0x20) == b't' && (buf[ns + 8] | 0x20) == b'-' {
             has_te = true;
         }
-        hdrs += 1;
+        hdrs = hdrs.saturating_add(1);
     }
     if has_cl && has_te { return None; }
     if is_http11 && host_cnt != 1 { return None; }
@@ -604,7 +602,7 @@ pub fn asm_absolute_uri_host_consistency_loop(
         if !ok { return None; }
         pos += 1;
     }
-    if pos == 0 || pos + 3 > tn || target[pos] != b':' || target[pos + 1] != b'/' || target[pos + 2] != b'/' {
+    if pos == 0 || (pos > tn || 3 > tn - pos) || target[pos] != b':' || target[pos + 1] != b'/' || target[pos + 2] != b'/' {
         return None;
     }
     pos += 3;
@@ -644,7 +642,7 @@ pub fn asm_ctl_and_crlf_injection_audit_loop(buf: &[u8]) -> Option<(usize, usize
             return None;
         }
         if b >= 0x21 && b <= 0x7E {
-            vchars += 1;
+            vchars = vchars.saturating_add(1);
         }
         i += 1;
     }
@@ -681,14 +679,14 @@ pub fn asm_te_obfuscation_reject_loop(buf: &[u8]) -> Option<(usize, usize)>
             && (buf[ts + 4] | 0x20) == b'k' && (buf[ts + 5] | 0x20) == b'e'
             && (buf[ts + 6] | 0x20) == b'd';
         if is_chk {
-            chk_count += 1;
+            chk_count = chk_count.saturating_add(1);
             if chk_count > 1 { return None; }
             last_is_chk = true;
         } else {
             if last_is_chk { return None; }
             last_is_chk = false;
         }
-        cnt += 1;
+        cnt = cnt.saturating_add(1);
         'tws: while pos < n && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
         if pos < n {
             if buf[pos] != b',' { return None; }
@@ -730,7 +728,7 @@ pub fn asm_h1_h2_gateway_smuggling_full_audit_loop(
     let mut has_keep_alive = false;
     let mut terminated = false;
     while pos < n {
-        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' { pos += 2; terminated = true; break; }
+        if (pos < n && 1 < n - pos) && buf[pos] == b'\n' && buf[pos + 1] == b'\n' { pos += 2; terminated = true; break; }
         if hcnt >= max_headers { return None; }
         if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
         let ns = pos;
@@ -753,12 +751,12 @@ pub fn asm_h1_h2_gateway_smuggling_full_audit_loop(
         }
         let mut ve = pos;
         'tr: while ve > vs && (buf[ve - 1] == b' ' || buf[ve - 1] == b'\t') { ve -= 1; }
-        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
         pos += 2;
         let b0 = buf[ns] | 0x20;
         let vlen = ve - vs;
         if nlen == 4 && b0 == b'h' && (buf[ns + 1] | 0x20) == b'o' && (buf[ns + 2] | 0x20) == b's' && (buf[ns + 3] | 0x20) == b't' {
-            host_cnt += 1;
+            host_cnt = host_cnt.saturating_add(1);
             if host_cnt > 1 || vlen != an { return None; }
             let mut k: usize = 0;
             'hcmp: while k < an {
@@ -794,7 +792,7 @@ pub fn asm_h1_h2_gateway_smuggling_full_audit_loop(
         } else if nlen == 10 && b0 == b'k' && (buf[ns + 4] | 0x20) == b'-' {
             has_keep_alive = true;
         }
-        hcnt += 1;
+        hcnt = hcnt.saturating_add(1);
     }
     if !terminated || host_cnt != 1 || (has_cl && has_te) || (has_te && !te_chunked_seen) { return None; }
     let _gw = (has_conn, has_upgrade, has_proxy_conn, has_keep_alive);
@@ -830,21 +828,21 @@ pub fn smug_te_list_and_trailer_allowlist_fsm_loop(
     while i < n {
         let raw = buf[i];
         if raw == 0 || raw == b'\r' || raw == b'\n' { return None; }
-        let b = if raw >= b'A' && raw <= b'Z' { upper_folded += 1; raw + 32 } else { raw };
+        let b = if raw >= b'A' && raw <= b'Z' { upper_folded = upper_folded.saturating_add(1); raw + 32 } else { raw };
         if b == b' ' || b == b'\t' {
-            if cur_len == 0 { leading_ws += 1; } else { trailing_ws += 1; }
+            if cur_len == 0 { leading_ws = leading_ws.saturating_add(1); } else { trailing_ws = trailing_ws.saturating_add(1); }
         } else if b == b',' {
             if cur_len == 0 { return None; }
             if tokens >= max_tokens { return None; }
             tokens += 1;
-            comma_cnt += 1;
+            comma_cnt = comma_cnt.saturating_add(1);
             if cur_len == 7 && cur_hash == 738 {
                 if saw_chunked { return None; }
                 saw_chunked = true;
-                chunked_cnt += 1;
+                chunked_cnt = chunked_cnt.saturating_add(1);
             } else {
                 if saw_chunked { return None; }
-                non_chunked_codings += 1;
+                non_chunked_codings = non_chunked_codings.saturating_add(1);
             }
             cur_len = 0;
             cur_hash = 0;
@@ -852,9 +850,9 @@ pub fn smug_te_list_and_trailer_allowlist_fsm_loop(
             expect_tok = true;
         } else if (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-' {
             if trailing_ws > 0 { return None; }
-            cur_len += 1;
+            cur_len = cur_len.saturating_add(1);
             if cur_len > 32 { return None; }
-            cur_hash += b as usize;
+            cur_hash = cur_hash.saturating_add(b as usize);
             expect_tok = false;
         } else {
             return None;
@@ -908,12 +906,12 @@ pub fn smug_allowlist_seed_and_desync_guard_fsm_loop(
         if rf == 2 { return None; }
         if accepted >= max_custom { return None; }
         accepted += 1;
-        if inline_cnt < 16 { inline_cnt += 1; } else { heap_spill_cnt += 1; }
-        if rf == 0 { std_safe_cnt += 1; } else { custom_x_cnt += 1; }
+        if inline_cnt < 16 { inline_cnt += 1; } else { heap_spill_cnt = heap_spill_cnt.saturating_add(1); }
+        if rf == 0 { std_safe_cnt = std_safe_cnt.saturating_add(1); } else { custom_x_cnt = custom_x_cnt.saturating_add(1); }
         if nlen > max_name_len { max_name_len = nlen; }
-        if total_name_bytes <= 1_000_000 { total_name_bytes += nlen; }
+        if total_name_bytes <= 1_000_000 { total_name_bytes = total_name_bytes.saturating_add(nlen); }
         seed = ((seed ^ nlen) + (rf as usize) * 31 + 17) & 0x7fff_ffff;
-        folded_rounds += 1;
+        folded_rounds = folded_rounds.saturating_add(1);
         i += 1;
     }
     let _diag = (heap_spill_cnt, total_name_bytes, max_name_len, std_safe_cnt, custom_x_cnt, folded_rounds);
@@ -949,25 +947,25 @@ pub fn smug_rfc9112_cl_te_desync_matrix_fsm_loop(ops: &[u8], vals: &[usize], max
         let v = vals[i];
         if op == 0 {
             if hdrs >= max_headers { return None; }
-            if has_te { conflicts += 1; return None; }
+            if has_te { conflicts = conflicts.saturating_add(1); return None; }
             if has_cl {
-                if v != cl_val { conflicts += 1; return None; }
+                if v != cl_val { conflicts = conflicts.saturating_add(1); return None; }
             } else {
                 has_cl = true;
                 cl_val = v;
                 framing_mode = 1;
             }
-            cl_count += 1;
-            hdrs += 1;
+            cl_count = cl_count.saturating_add(1);
+            hdrs = hdrs.saturating_add(1);
         } else if op == 1 {
-            if hdrs >= max_headers || has_cl { conflicts += 1; return None; }
-            if te_chunked_seen { conflicts += 1; return None; }
+            if hdrs >= max_headers || has_cl { conflicts = conflicts.saturating_add(1); return None; }
+            if te_chunked_seen { conflicts = conflicts.saturating_add(1); return None; }
             if v == 1 { te_chunked_seen = true; framing_mode = 2; }
-            else if v >= 2 && v <= 5 { te_tokens += 1; }
+            else if v >= 2 && v <= 5 { te_tokens = te_tokens.saturating_add(1); }
             else { return None; }
             has_te = true;
-            te_tokens += 1;
-            hdrs += 1;
+            te_tokens = te_tokens.saturating_add(1);
+            hdrs = hdrs.saturating_add(1);
         } else if op == 2 {
             if hdrs >= max_headers || host_count >= 1 || v == 0 { return None; }
             host_count += 1;
@@ -980,7 +978,7 @@ pub fn smug_rfc9112_cl_te_desync_matrix_fsm_loop(ops: &[u8], vals: &[usize], max
             expect_100 = v == 1;
             hdrs += 1;
         } else if op == 5 {
-            if has_te && !te_chunked_seen { conflicts += 1; return None; }
+            if has_te && !te_chunked_seen { conflicts = conflicts.saturating_add(1); return None; }
             if host_count != 1 { return None; }
         } else { return None; }
         i += 1;
@@ -1015,11 +1013,11 @@ pub fn smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop(buf: &[u8], max_bytes: usiz
         let b = buf[i];
         if b == 0 { return None; }
         if saw_cr {
-            if b != b'\n' { bad_eol += 1; return None; }
+            if b != b'\n' { bad_eol = bad_eol.saturating_add(1); return None; }
             saw_cr = false;
-            lines += 1;
+            lines = lines.saturating_add(1);
             state = 2;
-            scanned += 1;
+            scanned = scanned.saturating_add(1);
             i += 1;
             continue;
         }
@@ -1027,10 +1025,10 @@ pub fn smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop(buf: &[u8], max_bytes: usiz
             if state == 0 && name_len > 0 { return None; }
             saw_cr = true;
         } else if b == b'\n' {
-            bad_eol += 1;
+            bad_eol = bad_eol.saturating_add(1);
             return None;
         } else if state == 2 {
-            if b == b' ' || b == b'\t' { folds += 1; return None; }
+            if b == b' ' || b == b'\t' { folds = folds.saturating_add(1); return None; }
             if b < 0x21 || b > 0x7e || b == b':' { return None; }
             state = 0;
             name_len = 1;
@@ -1044,13 +1042,13 @@ pub fn smug_wire_obs_fold_bare_crlf_and_nul_fsm_loop(buf: &[u8], max_bytes: usiz
             } else if b < 0x21 || b > 0x7e {
                 return None;
             } else {
-                name_len += 1;
+                name_len = name_len.saturating_add(1);
             }
         } else {
             if (b < 0x20 && b != b'\t') || b == 0x7f { return None; }
-            val_len += 1;
+            val_len = val_len.saturating_add(1);
         }
-        scanned += 1;
+        scanned = scanned.saturating_add(1);
         i += 1;
     }
     if saw_cr { return None; }
@@ -1085,30 +1083,30 @@ pub fn smug_proxy_hop_by_hop_and_h2_gateway_strip_fsm_loop(hdr_kinds: &[u8], con
             if nom == 1 {
                 if stripped >= max_stripped { return None; }
                 stripped += 1;
-                nominated_stripped += 1;
+                nominated_stripped = nominated_stripped.saturating_add(1);
             } else {
-                forwarded += 1;
+                forwarded = forwarded.saturating_add(1);
             }
         } else if hk == 1 {
             if stripped >= max_stripped { return None; }
             stripped += 1;
-            conn_hdrs_seen += 1;
+            conn_hdrs_seen = conn_hdrs_seen.saturating_add(1);
         } else if hk == 2 {
             if stripped >= max_stripped { return None; }
             stripped += 1;
-            keep_alive_stripped += 1;
+            keep_alive_stripped = keep_alive_stripped.saturating_add(1);
         } else if hk == 3 {
             if stripped >= max_stripped { return None; }
             stripped += 1;
-            upgrade_stripped += 1;
+            upgrade_stripped = upgrade_stripped.saturating_add(1);
         } else if hk == 4 {
-            if nom == 1 { te_trailers_kept += 1; forwarded += 1; }
+            if nom == 1 { te_trailers_kept = te_trailers_kept.saturating_add(1); forwarded = forwarded.saturating_add(1); }
             else {
                 if stripped >= max_stripped { return None; }
                 stripped += 1;
             }
         } else if hk == 5 {
-            h2_bad += 1;
+            h2_bad = h2_bad.saturating_add(1);
             return None;
         } else { return None; }
         i += 1;
@@ -1152,23 +1150,23 @@ pub fn smug_host_authority_and_abs_uri_reconcile_fsm_loop(ops: &[u8], hashes: &[
             if has_host || h == 0 || l == 0 || l > 255 { return None; }
             has_host = true;
             host_hash = h;
-            if has_auth && auth_hash != host_hash { mismatches += 1; return None; }
-            if has_abs_uri && abs_hash != host_hash { mismatches += 1; return None; }
+            if has_auth && auth_hash != host_hash { mismatches = mismatches.saturating_add(1); return None; }
+            if has_abs_uri && abs_hash != host_hash { mismatches = mismatches.saturating_add(1); return None; }
         } else if op == 2 {
             if has_auth || h == 0 || l == 0 || l > 255 { return None; }
             has_auth = true;
             auth_hash = h;
-            if has_host && host_hash != auth_hash { mismatches += 1; return None; }
+            if has_host && host_hash != auth_hash { mismatches = mismatches.saturating_add(1); return None; }
         } else if op == 3 {
             if !has_host && !has_auth { return None; }
-            if has_host && has_auth && host_hash != auth_hash { mismatches += 1; return None; }
-            if has_abs_uri && has_host && abs_hash != host_hash { mismatches += 1; return None; }
-            reqs_reconciled += 1;
+            if has_host && has_auth && host_hash != auth_hash { mismatches = mismatches.saturating_add(1); return None; }
+            if has_abs_uri && has_host && abs_hash != host_hash { mismatches = mismatches.saturating_add(1); return None; }
+            reqs_reconciled = reqs_reconciled.saturating_add(1);
             has_host = false;
             has_auth = false;
             has_abs_uri = false;
         } else if op == 4 {
-            if l == 80 || l == 443 { port_stripped_cnt += 1; }
+            if l == 80 || l == 443 { port_stripped_cnt = port_stripped_cnt.saturating_add(1); }
         } else { return None; }
         i += 1;
     }
@@ -1207,14 +1205,14 @@ pub fn smug_chunk_ext_smuggling_and_hex_prefix_fsm_loop(ops: &[u8], vals: &[usiz
         } else if op == 1 {
             if hex_digits == 0 || exts >= max_exts || v == 0 || v > 128 { return None; }
             exts += 1;
-            token_ext_vals += 1;
+            token_ext_vals = token_ext_vals.saturating_add(1);
         } else if op == 2 {
             if hex_digits == 0 || exts >= max_exts || v == 0 || v > 256 { return None; }
             exts += 1;
-            quoted_ext_vals += 1;
+            quoted_ext_vals = quoted_ext_vals.saturating_add(1);
         } else if op == 3 {
-            if hex_digits == 0 || v != 2 { bad_eol += 1; return None; }
-            chunks_audited += 1;
+            if hex_digits == 0 || v != 2 { bad_eol = bad_eol.saturating_add(1); return None; }
+            chunks_audited = chunks_audited.saturating_add(1);
             hex_digits = 0;
             chunk_val = 0;
         } else { return None; }
@@ -1266,26 +1264,26 @@ pub fn smug_f6_prevalidated_cl_te_conflict_fsm_loop(ops: &[u8], cl_vals: &[usize
             if hdrs >= max_hdrs { return None; }
             if has_te { return None; }
             if has_cl && cl_val != clv { return None; }
-            if has_cl && cl_val == clv { dup_cl_same += 1; }
+            if has_cl && cl_val == clv { dup_cl_same = dup_cl_same.saturating_add(1); }
             has_cl = true;
             cl_val = clv;
-            cl_count += 1;
-            hdrs += 1;
+            cl_count = cl_count.saturating_add(1);
+            hdrs = hdrs.saturating_add(1);
         } else if op == 2 {
             if hdrs >= max_hdrs || is_h2_or_h3 { return None; }
             if has_cl { return None; }
             if te_chunked { return None; }
             if tek == 0 { return None; }
             has_te = true;
-            te_count += 1;
+            te_count = te_count.saturating_add(1);
             if tek == 1 { te_chunked = true; }
-            else if tek == 2 || tek == 3 || tek == 4 { hdrs += 0; }
+            else if tek == 2 || tek == 3 || tek == 4 { hdrs = hdrs.saturating_add(0); }
             else { return None; }
-            hdrs += 1;
+            hdrs = hdrs.saturating_add(1);
         } else if op == 3 {
             if hdrs >= max_hdrs || has_host { return None; }
             has_host = true;
-            host_count += 1;
+            host_count = host_count.saturating_add(1);
             hdrs += 1;
         } else if op == 4 {
             if hdrs >= max_hdrs { return None; }
@@ -1294,7 +1292,7 @@ pub fn smug_f6_prevalidated_cl_te_conflict_fsm_loop(ops: &[u8], cl_vals: &[usize
             if has_cl && has_te { return None; }
             if has_te && !te_chunked { return None; }
             if !has_host && !is_h2_or_h3 { return None; }
-            reqs_clean += 1;
+            reqs_clean = reqs_clean.saturating_add(1);
             has_cl = false;
             cl_val = 0;
             cl_count = 0;
@@ -1307,10 +1305,10 @@ pub fn smug_f6_prevalidated_cl_te_conflict_fsm_loop(ops: &[u8], cl_vals: &[usize
         } else if op == 6 {
             is_h2_or_h3 = tek != 0;
         } else if op == 7 {
-            obs_fold_seen += 1;
+            obs_fold_seen = obs_fold_seen.saturating_add(1);
             return None;
         } else if op == 8 {
-            bare_cr_seen += 1;
+            bare_cr_seen = bare_cr_seen.saturating_add(1);
             return None;
         } else { return None; }
         i += 1;
@@ -1351,47 +1349,47 @@ pub fn smug_f6_forwarded_and_proxy_status_hop_fsm_loop(ops: &[u8], param_lens: &
         if op == 1 {
             if hops >= max_hops || plen == 0 || plen > 256 { return None; }
             hops += 1;
-            trusted_hops += 1;
+            trusted_hops = trusted_hops.saturating_add(1);
             has_for = true;
-            total_bytes += plen + 4;
+            total_bytes = total_bytes.saturating_add(plen + 4);
             if plen > peak_param { peak_param = plen; }
         } else if op == 2 {
             if hops >= max_hops || plen == 0 || plen > 256 { return None; }
             hops += 1;
-            untrusted_hops += 1;
+            untrusted_hops = untrusted_hops.saturating_add(1);
             has_for = true;
-            total_bytes += plen + 4;
+            total_bytes = total_bytes.saturating_add(plen + 4);
             if plen > peak_param { peak_param = plen; }
         } else if op == 3 {
             if plen == 0 || plen > 256 { return None; }
             has_by = true;
-            total_bytes += plen + 3;
+            total_bytes = total_bytes.saturating_add(plen + 3);
             if plen > peak_param { peak_param = plen; }
         } else if op == 4 {
             if plen != 4 && plen != 5 { return None; }
             has_proto = true;
-            total_bytes += plen + 6;
+            total_bytes = total_bytes.saturating_add(plen + 6);
             if plen > peak_param { peak_param = plen; }
         } else if op == 5 {
             if plen == 0 || plen > 255 { return None; }
             has_host = true;
-            total_bytes += plen + 5;
+            total_bytes = total_bytes.saturating_add(plen + 5);
             if plen > peak_param { peak_param = plen; }
         } else if op == 6 {
             if elen > plen { return None; }
             let wire = plen + elen;
             if wire > 1024 { return None; }
-            proxy_entries += 1;
-            quoted_params += 1;
-            total_bytes += wire;
+            proxy_entries = proxy_entries.saturating_add(1);
+            quoted_params = quoted_params.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(wire);
             if wire > peak_param { peak_param = wire; }
         } else if op == 7 {
             if plen == 0 || plen > 45 { return None; }
-            ipv6_brackets += 1;
-            total_bytes += plen + 2;
-            if plen + 2 > peak_param { peak_param = plen + 2; }
+            ipv6_brackets = ipv6_brackets.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(plen + 2);
+            if plen > peak_param || 2 > peak_param - plen { peak_param = plen + 2; }
         } else if op == 8 {
-            xff_stripped += 1;
+            xff_stripped = xff_stripped.saturating_add(1);
         } else if op == 9 {
             hops = 0;
             has_for = false;
@@ -1435,36 +1433,36 @@ pub fn smug_f6_h2c_upgrade_and_hop_by_hop_strip_fsm_loop(ops: &[u8], kinds: &[u8
         let op = ops[i];
         let k = kinds[i];
         if op == 1 {
-            stripped_conn += 1;
+            stripped_conn = stripped_conn.saturating_add(1);
             has_conn_hdr = false;
         } else if op == 2 {
-            stripped_keepalive += 1;
+            stripped_keepalive = stripped_keepalive.saturating_add(1);
         } else if op == 3 {
-            stripped_proxy_conn += 1;
+            stripped_proxy_conn = stripped_proxy_conn.saturating_add(1);
         } else if op == 4 {
-            if h2_gateway_mode { stripped_upgrade += 1; has_upgrade_hdr = false; }
+            if h2_gateway_mode { stripped_upgrade = stripped_upgrade.saturating_add(1); has_upgrade_hdr = false; }
             else if k == 1 { has_upgrade_hdr = true; }
             else if k == 2 { has_upgrade_hdr = true; }
             else { return None; }
         } else if op == 5 {
-            if k == 1 && keep_te_trailers { kept_te_trailers += 1; }
-            else if k == 1 && !keep_te_trailers { stripped_te += 1; }
-            else if k == 2 { if h2_gateway_mode { return None; } stripped_te += 1; }
+            if k == 1 && keep_te_trailers { kept_te_trailers = kept_te_trailers.saturating_add(1); }
+            else if k == 1 && !keep_te_trailers { stripped_te = stripped_te.saturating_add(1); }
+            else if k == 2 { if h2_gateway_mode { return None; } stripped_te = stripped_te.saturating_add(1); }
             else { return None; }
         } else if op == 6 {
-            stripped_custom_conn_tok += 1;
+            stripped_custom_conn_tok = stripped_custom_conn_tok.saturating_add(1);
         } else if op == 7 {
             if h2_gateway_mode { return None; }
             has_conn_hdr = true;
             has_upgrade_hdr = true;
             has_http2_settings = k == 1;
             if !has_http2_settings { return None; }
-            h2c_valid_upgrades += 1;
+            h2c_valid_upgrades = h2c_valid_upgrades.saturating_add(1);
         } else if op == 8 {
             if h2_gateway_mode { return None; }
             has_conn_hdr = true;
             has_upgrade_hdr = true;
-            ws_valid_upgrades += 1;
+            ws_valid_upgrades = ws_valid_upgrades.saturating_add(1);
         } else if op == 9 {
             h2_gateway_mode = k != 0;
             if h2_gateway_mode { has_conn_hdr = false; has_upgrade_hdr = false; has_http2_settings = false; }
@@ -1517,7 +1515,7 @@ pub fn smug_f6_host_authority_abs_uri_port_fsm_loop(ops: &[u8], host_hashes: &[u
             has_host = true;
             cur_host_hash = hh;
             last_port = pt;
-            if pt == 80 || pt == 443 { default_port_norms += 1; }
+            if pt == 80 || pt == 443 { default_port_norms = default_port_norms.saturating_add(1); }
         } else if op == 2 {
             if pt == 0 || pt > 65535 || has_auth || hh == 0 { return None; }
             if has_host && cur_host_hash != hh { return None; }
@@ -1532,7 +1530,7 @@ pub fn smug_f6_host_authority_abs_uri_port_fsm_loop(ops: &[u8], host_hashes: &[u
             has_abs_uri = true;
             cur_uri_hash = hh;
             last_port = pt;
-            abs_form_reqs += 1;
+            abs_form_reqs = abs_form_reqs.saturating_add(1);
         } else if op == 4 {
             has_userinfo = true;
             return None;
@@ -1542,11 +1540,11 @@ pub fn smug_f6_host_authority_abs_uri_port_fsm_loop(ops: &[u8], host_hashes: &[u
             has_auth = true;
             cur_auth_hash = hh;
             last_port = pt;
-            authority_form_reqs += 1;
+            authority_form_reqs = authority_form_reqs.saturating_add(1);
         } else if op == 6 {
-            origin_form_reqs += 1;
+            origin_form_reqs = origin_form_reqs.saturating_add(1);
         } else if op == 7 {
-            asterisk_form_reqs += 1;
+            asterisk_form_reqs = asterisk_form_reqs.saturating_add(1);
         } else if op == 8 {
             if !has_host && !has_auth { return None; }
             if has_userinfo { return None; }
@@ -1567,8 +1565,6 @@ pub fn smug_f6_host_authority_abs_uri_port_fsm_loop(ops: &[u8], host_hashes: &[u
     let _diag2 = (has_userinfo, is_connect, origin_form_reqs, abs_form_reqs, authority_form_reqs, asterisk_form_reqs, default_port_norms);
     Some((reqs, mismatches, last_port))
 }
-
-
 
 /// Wave 124-F7: Models strict CRLF and leading empty-line caps preventing bare-LF smuggling
 /// (`marbhttp-header-secure/src/validate.rs::check_leading_empty_lines`,
@@ -1607,21 +1603,21 @@ pub fn smug_f7_head_crlf_leading_empty_fsm_loop(
                 return None;
             }
             empty_lines += 1;
-            valid_eols += 1;
-            total_bytes += 2;
+            valid_eols = valid_eols.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(2);
         } else if op == 1 {
             if saw_start_line || sz < 4 {
                 return None;
             }
             saw_start_line = true;
-            valid_eols += 1;
-            total_bytes += sz;
+            valid_eols = valid_eols.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(sz);
         } else if op == 2 {
             if !saw_start_line || sz < 3 {
                 return None;
             }
-            valid_eols += 1;
-            total_bytes += sz;
+            valid_eols = valid_eols.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(sz);
         } else if op == 3 {
             return None;
         } else {
@@ -1629,8 +1625,8 @@ pub fn smug_f7_head_crlf_leading_empty_fsm_loop(
                 return None;
             }
             saw_term = true;
-            valid_eols += 1;
-            total_bytes += 2;
+            valid_eols = valid_eols.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(2);
         }
         i += 1;
     }
@@ -1678,23 +1674,23 @@ pub fn smug_f7_method_long_name_underscore_fsm_loop(
             if nlen > 64 {
                 return None;
             }
-            methods_ok += 1;
-            checked += 1;
-            total_name_bytes += nlen;
+            methods_ok = methods_ok.saturating_add(1);
+            checked = checked.saturating_add(1);
+            total_name_bytes = total_name_bytes.saturating_add(nlen);
         } else if op == 1 {
             if nlen > 64 {
                 return None;
             }
-            short_names += 1;
-            checked += 1;
-            total_name_bytes += nlen;
+            short_names = short_names.saturating_add(1);
+            checked = checked.saturating_add(1);
+            total_name_bytes = total_name_bytes.saturating_add(nlen);
         } else {
             if nlen <= 64 {
                 return None;
             }
-            long_names += 1;
-            checked += 1;
-            total_name_bytes += nlen;
+            long_names = long_names.saturating_add(1);
+            checked = checked.saturating_add(1);
+            total_name_bytes = total_name_bytes.saturating_add(nlen);
         }
         i += 1;
     }
@@ -1744,7 +1740,7 @@ pub fn smug_f7_finish_framing_cl_te_matrix_fsm_loop(
                 if cl_val != v {
                     return None;
                 }
-                dup_cl_matched += 1;
+                dup_cl_matched = dup_cl_matched.saturating_add(1);
             } else {
                 cl_val = v;
                 has_cl = true;
@@ -1802,24 +1798,24 @@ pub fn smug_f7_trailing_crlf_eol_boundary_fsm_loop(
             return None;
         }
         if op == 0 {
-            if adv < 2 || pos + adv > total_bytes {
+            if adv < 2 || (pos > total_bytes || adv > total_bytes - pos) {
                 return None;
             }
             pos += adv;
-            checked_lines += 1;
+            checked_lines = checked_lines.saturating_add(1);
         } else if op == 1 {
-            if adv != 1 || pos + 1 > total_bytes {
+            if adv != 1 || (pos > total_bytes || 1 > total_bytes - pos) {
                 return None;
             }
             pos += 1;
-            status_sp_ok += 1;
+            status_sp_ok = status_sp_ok.saturating_add(1);
         } else if op == 2 {
-            if adv != 2 || pos + 2 > total_bytes {
+            if adv != 2 || (pos > total_bytes || 2 > total_bytes - pos) {
                 return None;
             }
             pos += 2;
             trailing_checked = true;
-            checked_lines += 1;
+            checked_lines = checked_lines.saturating_add(1);
         } else {
             return None;
         }
@@ -1867,13 +1863,13 @@ pub fn smug_f7_check_hdr_bounds_overflow_fsm_loop(
             return None;
         }
         let need = nl + vl + 4;
-        if need > total_bytes || off + need > total_bytes {
+        if need > total_bytes || (off > total_bytes || need > total_bytes - off) {
             return None;
         }
         off += need;
-        cnt += 1;
-        total_name_bytes += nl;
-        total_val_bytes += vl;
+        cnt = cnt.saturating_add(1);
+        total_name_bytes = total_name_bytes.saturating_add(nl);
+        total_val_bytes = total_val_bytes.saturating_add(vl);
         if vl > peak_val {
             peak_val = vl;
         }
@@ -1913,20 +1909,20 @@ pub fn smug_f7_scan_trusted_headers_parity_fsm_loop(
             return None;
         }
         if op == 0 {
-            plain_hdrs += 1;
+            plain_hdrs = plain_hdrs.saturating_add(1);
             hdrs += 1;
-            total_bytes += sz;
+            total_bytes = total_bytes.saturating_add(sz);
         } else if op == 1 {
             if host_hdrs > 0 {
                 return None;
             }
             host_hdrs = 1;
-            hdrs += 1;
-            total_bytes += sz;
+            hdrs = hdrs.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(sz);
         } else if op == 2 {
-            sec_other += 1;
-            hdrs += 1;
-            total_bytes += sz;
+            sec_other = sec_other.saturating_add(1);
+            hdrs = hdrs.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(sz);
         } else {
             return None;
         }
@@ -1935,3 +1931,1532 @@ pub fn smug_f7_scan_trusted_headers_parity_fsm_loop(
     let _diag = (plain_hdrs, host_hdrs, total_bytes);
     Some((hdrs, errs, sec_other))
 }
+
+/// Wave 124-F8: Models FusedScan & FramingState CL/TE request smuggling conflict rejection
+/// (`marbhttp-header-secure/src/validate.rs::FusedScan`,
+/// `marbhttp-header-secure/src/validate.rs::FramingState`,
+/// `marbhttp-header-secure/src/validate.rs::NameKind`).
+#[total]
+pub fn smug_f8_fused_scan_cl_te_conflict_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f8_smug_fused_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f8_smug_fused_hdrs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F8: Models TrailerAllowlist is_forbidden_trailer_obf & hash_header_ci filtering
+/// (`marbhttp-header-secure/src/trailer_allowlist.rs::TrailerAllowlist`,
+/// `marbhttp-header-secure/src/trailer_allowlist.rs::is_forbidden_trailer_obf`,
+/// `marbhttp-header-secure/src/trailer_allowlist.rs::hash_header_ci`).
+#[total]
+pub fn smug_f8_trailer_allowlist_obf_reject_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f8_smug_trailer_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f8_smug_trailer_cnt_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d == 0 || d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            if a > 0 && (items <= max_items && a <= max_items - items) { items += a; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 4 {
+            flushed_bytes = flushed_bytes.saturating_add(win);
+            win = 0;
+            items = 0;
+            resets = resets.saturating_add(1);
+            paused = false;
+        } else {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+            closed = true;
+            paused = false;
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F8: Models >64B mixed-case header normalization preventing duplicate Host smuggling
+/// (`marbhttp-header-secure/src/sink.rs::set_ascii_lower`,
+/// `marbhttp-header-secure/src/proto_shared.rs::for_each_header_map_entry`,
+/// `marbhttp-header-secure/src/validate.rs::FramingState`).
+#[total]
+pub fn smug_f8_long_mixed_case_host_dup_guard_fsm_loop(ops: &[u8], sizes: &[usize], meta: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length meta.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.smug_f8_smug_host_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.smug_f8_smug_host_hdrs_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let m = meta[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
+            if bytes > limit_bytes || sz > limit_bytes - bytes {
+                let excess = sz.saturating_sub(limit_bytes.saturating_sub(bytes));
+                bytes = bytes.saturating_sub(excess);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+            if bytes > limit_bytes || sz > limit_bytes - bytes { return None; }
+            bytes += sz;
+            entries = entries.saturating_add(1);
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+            if m > 64 { spills = spills.saturating_add(1); }
+        } else if op == 1 {
+            if m > entries || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+        } else if op == 2 {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            evictions = evictions.saturating_add(m);
+        } else if op == 3 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let trimmed = bytes.saturating_sub(limit_bytes);
+                bytes = bytes.saturating_sub(trimmed);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+        } else if op == 4 {
+            bytes = 0;
+            evictions = evictions.saturating_add(entries);
+            entries = 0;
+        } else {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            sealed = true;
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
+/// Wave 124-F8: Models EarlyDataPolicy non-idempotent replay rejection & 425 Too Early emission
+/// (`marbhttp-header-secure/src/early_data.rs::EarlyDataPolicy`,
+/// `marbhttp-header-secure/src/early_data.rs::encode_too_early_http1`,
+/// `marbhttp-header-secure/src/early_data.rs::has_early_data_header`).
+#[total]
+pub fn smug_f8_early_data_non_idempotent_gate_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f8_smug_ed_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f8_smug_ed_reqs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F8: Models AVX2 CTL plain-packed rejection of NUL/bare-CR/bare-LF smuggling vectors
+/// (`marbhttp-header/src/simd/avx2.rs::parse_headers_avx2_ctl_plain_packed`,
+/// `marbhttp-header-secure/src/validate.rs::FusedScan`,
+/// `marbhttp-header/src/lib.rs::parse_default_fallback`).
+#[total]
+pub fn smug_f8_header_ctl_nul_cr_lf_zero_leak_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f8_smug_ctl_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f8_smug_ctl_hdrs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d == 0 || d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            if a > 0 && (items <= max_items && a <= max_items - items) { items += a; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 4 {
+            flushed_bytes = flushed_bytes.saturating_add(win);
+            win = 0;
+            items = 0;
+            resets = resets.saturating_add(1);
+            paused = false;
+        } else {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+            closed = true;
+            paused = false;
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F8: Models is_integrity_digest_header protection against proxy body transcode bypass
+/// (`marbhttp-header-secure/src/transcode.rs::is_integrity_digest_header`,
+/// `marbhttp-header-secure/src/transcode.rs::has_integrity_digest_header`,
+/// `marbhttp-header-secure/src/transcode.rs::TranscodeGuardReason`).
+#[total]
+pub fn smug_f8_digest_integrity_smuggle_guard_fsm_loop(ops: &[u8], sizes: &[usize], meta: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length meta.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.smug_f8_smug_dig_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.smug_f8_smug_dig_hdrs_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let m = meta[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
+            if bytes > limit_bytes || sz > limit_bytes - bytes {
+                let excess = sz.saturating_sub(limit_bytes.saturating_sub(bytes));
+                bytes = bytes.saturating_sub(excess);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+            if bytes > limit_bytes || sz > limit_bytes - bytes { return None; }
+            bytes += sz;
+            entries = entries.saturating_add(1);
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+            if m > 64 { spills = spills.saturating_add(1); }
+        } else if op == 1 {
+            if m > entries || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+        } else if op == 2 {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            evictions = evictions.saturating_add(m);
+        } else if op == 3 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let trimmed = bytes.saturating_sub(limit_bytes);
+                bytes = bytes.saturating_sub(trimmed);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+        } else if op == 4 {
+            bytes = 0;
+            evictions = evictions.saturating_add(entries);
+            entries = 0;
+        } else {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            sealed = true;
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
+
+/// Wave 124-F10: Models marbhttp-header-secure baggage value/property iter & trace_context key scan errors
+/// (`marbhttp-header-secure/src/baggage.rs::is_valid_baggage_value`,
+/// `marbhttp-header-secure/src/baggage.rs::BaggagePropertyIter`,
+/// `marbhttp-header-secure/src/trace_context.rs::classify_key_scan_err`).
+#[total]
+pub fn smug_f10_baggage_trace_context_key_scan_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f10_bagtr_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f10_bagtr_props_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let add_d = if win > max_window || d > max_window - win { max_window.saturating_sub(win) } else { d };
+            win += add_d;
+            if win > high_water { high_water = win; }
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+            resets = resets.saturating_add(1);
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win = win.saturating_sub(drain);
+            items = items.saturating_sub(drop_a);
+            flushed_bytes = flushed_bytes.saturating_add(drain);
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F10: Models marbhttp-header scalar fused scan error bit, security mask & CRLF shift state
+/// (`marbhttp-header/src/scalar.rs::FUSED_ERR_BIT`,
+/// `marbhttp-header/src/scalar.rs::FUSED_SEC_MASK_BIT`,
+/// `marbhttp-header/src/scalar.rs::FUSED_CRLF_SHIFT`).
+#[total]
+pub fn smug_f10_scalar_fused_scan_err_crlf_mask_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.smug_f10_scfus_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.smug_f10_scfus_lines_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut batches: usize = 0;
+    let mut queued_bytes: usize = 0;
+    let mut queued_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut throttles: usize = 0;
+    let mut pages_est: usize = 0;
+    let mut flushed_total: usize = 0;
+    let mut throttled: bool = false;
+    let mut done: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if done && op != 5 { return None; }
+        if op == 0 {
+            if throttled || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            queued_bytes = queued_bytes.saturating_add(sz);
+            queued_items = queued_items.saturating_add(cnt);
+            pages_est = pages_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            queued_bytes = queued_bytes.saturating_sub(sz);
+            queued_items = queued_items.saturating_sub(cnt);
+            flushed_total = flushed_total.saturating_add(sz);
+            batches = batches.saturating_add(1);
+        } else if op == 2 {
+            throttled = true;
+            throttles = throttles.saturating_add(1);
+            let drop_b = if sz > used { used } else { sz };
+            used = used.saturating_sub(drop_b);
+            queued_bytes = queued_bytes.saturating_sub(drop_b);
+            flushed_total = flushed_total.saturating_add(drop_b);
+        } else if op == 3 {
+            if !throttled { return None; }
+            throttled = false;
+            batches = batches.saturating_add(1);
+        } else if op == 4 {
+            if sz == 0 || cnt == 0 { return None; }
+            let room_b = max_bytes.saturating_sub(used);
+            let room_i = max_items.saturating_sub(items);
+            let add_b = if sz > room_b { room_b } else { sz };
+            let add_i = if cnt > room_i { room_i } else { cnt };
+            used = used.saturating_add(add_b);
+            items = items.saturating_add(add_i);
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+        } else {
+            done = true;
+            let trim_b = if sz > used { used } else { sz };
+            let trim_i = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(trim_b);
+            items = items.saturating_sub(trim_i);
+            flushed_total = flushed_total.saturating_add(trim_b);
+        }
+        i += 1;
+    }
+    let _diag = (queued_bytes, queued_items, peak_used, peak_items, throttles, pages_est, flushed_total, throttled, done);
+    Some((used, items, batches))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure trailer_allowlist open-addressing slots & overflow guard
+/// (`marbhttp-header-secure/src/trailer_allowlist.rs::ALLOWLIST_OVERFLOW`,
+/// `marbhttp-header-secure/src/trailer_allowlist.rs::ALLOWLIST_SLOTS`,
+/// `marbhttp-header-secure/src/trailer_allowlist.rs::next_allowlist_seed`).
+#[total]
+pub fn smug_f10_trailer_allowlist_slots_overflow_seed_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f10_trall_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f10_trall_slots_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let add_d = if win > max_window || d > max_window - win { max_window.saturating_sub(win) } else { d };
+            win += add_d;
+            if win > high_water { high_water = win; }
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+            resets = resets.saturating_add(1);
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win = win.saturating_sub(drain);
+            items = items.saturating_sub(drop_a);
+            flushed_bytes = flushed_bytes.saturating_add(drain);
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure transcode no-transform, weak ETag & integrity digest guard
+/// (`marbhttp-header-secure/src/transcode.rs::has_no_transform`,
+/// `marbhttp-header-secure/src/transcode.rs::weaken_etag_dyn`,
+/// `marbhttp-header-secure/src/transcode.rs::INTEGRITY_DIGEST_HEADERS`).
+#[total]
+pub fn smug_f10_transcode_no_transform_weak_etag_fsm_loop(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.smug_f10_trcod_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.smug_f10_trcod_hdrs_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 { return None; }
+            if (bytes > limit_bytes || sz > limit_bytes - bytes) || (entries > max_entries || tg > max_entries - entries) { return None; }
+            bytes += sz;
+            entries += tg;
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+            if tg > 0 && tg <= entries {
+                bytes = bytes.saturating_sub(sz);
+                entries = entries.saturating_sub(tg);
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let excess = bytes.saturating_sub(limit_bytes);
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+                if excess > 64 { spills = spills.saturating_add(1); }
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(tg);
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes = bytes.saturating_sub(trim_b);
+            entries = entries.saturating_sub(trim_e);
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure validate keep-alive, CL/TE & non-Host bitmask enforcement
+/// (`marbhttp-header-secure/src/validate.rs::FL_KEEP_ALIVE`,
+/// `marbhttp-header-secure/src/validate.rs::FL_CL_TE_MASK`,
+/// `marbhttp-header-secure/src/validate.rs::FL_NON_HOST_MASK`).
+#[total]
+pub fn smug_f10_validate_cl_te_conn_flag_mask_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f10_valfl_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f10_valfl_flags_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure websocket error classification, list parse & writer bounds
+/// (`marbhttp-header-secure/src/websocket.rs::classify_ws_err`,
+/// `marbhttp-header-secure/src/websocket.rs::parse_ws_list`,
+/// `marbhttp-header-secure/src/websocket.rs::WsWriter`).
+#[total]
+pub fn smug_f10_websocket_list_classify_writer_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f10_wscls_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f10_wscls_items_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F9: Models marbhttp-body-secure is_forbidden_trailer_obf & allowlist validation bounds
+/// (`marbhttp-body-secure/src/lib.rs::is_forbidden_trailer_obf`,
+/// `marbhttp-body-secure/src/lib.rs::check_trailer_name_with_allowlist`,
+/// `marbhttp-body-secure/src/lib.rs::validate_secure_trailer_fields`).
+#[total]
+pub fn smug_f9_body_secure_forbidden_trailer_obf_fsm_loop(ops: &[u8], sizes: &[usize], meta: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length meta.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.smug_f9_obf_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.smug_f9_obf_fields_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let m = meta[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
+            if bytes > limit_bytes || sz > limit_bytes - bytes {
+                let excess = sz.saturating_sub(limit_bytes.saturating_sub(bytes));
+                bytes = bytes.saturating_sub(excess);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+            if bytes > limit_bytes || sz > limit_bytes - bytes { return None; }
+            bytes += sz;
+            entries = entries.saturating_add(1);
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+            if m > 64 { spills = spills.saturating_add(1); }
+        } else if op == 1 {
+            if m > entries || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+        } else if op == 2 {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            evictions = evictions.saturating_add(m);
+        } else if op == 3 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let trimmed = bytes.saturating_sub(limit_bytes);
+                bytes = bytes.saturating_sub(trimmed);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+        } else if op == 4 {
+            bytes = 0;
+            evictions = evictions.saturating_add(entries);
+            entries = 0;
+        } else {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            sealed = true;
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
+/// Wave 124-F9: Models marbhttp-body-secure framing_ka_expect_from_secure_pairs framing invariants
+/// (`marbhttp-body-secure/src/lib.rs::framing_ka_expect_from_secure_pairs`,
+/// `marbhttp-body-secure/src/lib.rs::parse_and_validate_connection`,
+/// `marbhttp-body-secure/src/lib.rs::validate_token_and_us`).
+#[total]
+pub fn smug_f9_body_secure_framing_ka_expect_pairs_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f9_ka_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f9_ka_pairs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F9: Models marbhttp-body-secure validate_secure_trailer_with_eol & slow scan bounds
+/// (`marbhttp-body-secure/src/lib.rs::validate_secure_trailer_with_eol`,
+/// `marbhttp-body-secure/src/lib.rs::scan_and_validate_trailer_line_slow`,
+/// `marbhttp-body-secure/src/lib.rs::is_forbidden_classified`).
+#[total]
+pub fn smug_f9_body_secure_trailer_eol_slow_scan_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f9_teol_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f9_teol_lines_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            if a > 0 && (items <= max_items && a <= max_items - items) { items += a; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 4 {
+            flushed_bytes = flushed_bytes.saturating_add(win);
+            win = 0;
+            items = 0;
+            resets = resets.saturating_add(1);
+            paused = false;
+        } else {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+            closed = true;
+            paused = false;
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F9: Models marbhttp-header-secure NameKind, host_span & content_length single-pass bounds
+/// (`marbhttp-header-secure/src/validate.rs::NameKind`,
+/// `marbhttp-header-secure/src/validate.rs::host_span`,
+/// `marbhttp-header-secure/src/validate.rs::content_length`).
+#[total]
+pub fn smug_f9_header_validate_name_kind_host_span_fsm_loop(ops: &[u8], sizes: &[usize], meta: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length meta.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.smug_f9_nkind_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.smug_f9_nkind_spans_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let m = meta[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
+            if bytes > limit_bytes || sz > limit_bytes - bytes {
+                let excess = sz.saturating_sub(limit_bytes.saturating_sub(bytes));
+                bytes = bytes.saturating_sub(excess);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+            if bytes > limit_bytes || sz > limit_bytes - bytes { return None; }
+            bytes += sz;
+            entries = entries.saturating_add(1);
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+            if m > 64 { spills = spills.saturating_add(1); }
+        } else if op == 1 {
+            if m > entries || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+        } else if op == 2 {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            evictions = evictions.saturating_add(m);
+        } else if op == 3 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let trimmed = bytes.saturating_sub(limit_bytes);
+                bytes = bytes.saturating_sub(trimmed);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+        } else if op == 4 {
+            bytes = 0;
+            evictions = evictions.saturating_add(entries);
+            entries = 0;
+        } else {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            sealed = true;
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
+/// Wave 124-F9: Models match_conn_known & is_custom_hop_by_hop_name Connection stripping bounds
+/// (`marbhttp-header-secure/src/validate.rs::match_conn_known`,
+/// `marbhttp-header-secure/src/validate.rs::match_conn_other`,
+/// `marbhttp-header-secure/src/header_map.rs::is_custom_hop_by_hop_name`).
+#[total]
+pub fn smug_f9_validate_connection_known_hop_by_hop_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f9_conn_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.smug_f9_conn_toks_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            if a > 0 && (items <= max_items && a <= max_items - items) { items += a; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 4 {
+            flushed_bytes = flushed_bytes.saturating_add(win);
+            win = 0;
+            items = 0;
+            resets = resets.saturating_add(1);
+            paused = false;
+        } else {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+            closed = true;
+            paused = false;
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F9: Models FusedScan & FramingState CL/TE conflict and duplicate Host rejection bounds
+/// (`marbhttp-header-secure/src/validate.rs::FusedScan`,
+/// `marbhttp-header-secure/src/validate.rs::FramingState`,
+/// `marbhttp-header-secure/src/validate.rs::parse_cl_fast`).
+#[total]
+pub fn smug_f9_validate_fused_scan_framing_state_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f9_fscan_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.smug_f9_fscan_hdrs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+pub mod mut_decoders {
+    /// Models RFC 9110/9112 header-value OWS trim and CTL/NUL/CR/LF obs-fold rejection writing sanitized bytes
+    /// into `out` (`marbhttp-header-secure/src/validate.rs::FramingState`).
+    #[total]
+    pub fn header_obs_fold_reject_and_trim_into_slice(src: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.obs_fold_trim_out_bound_spec w (length src.now) (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let mut start: usize = 0;
+        'trim_lead: while start < n && (src[start] == b' ' || src[start] == b'\t') {
+            start += 1;
+        }
+        let mut end: usize = n;
+        'trim_trail: while end > start && (src[end - 1] == b' ' || src[end - 1] == b'\t') {
+            end -= 1;
+        }
+        let need = end - start;
+        if need > out.len() {
+            return None;
+        }
+        let mut pos: usize = start;
+        let mut written: usize = 0;
+        'copy_val: while pos < end {
+            let b = src[pos];
+            if b == 0 || b == b'\r' || b == b'\n' || b == 0x7F || (b < 0x20 && b != b'\t') {
+                return None;
+            }
+            if written >= out.len() {
+                return None;
+            }
+            out[written] = b;
+            written += 1;
+            pos += 1;
+        }
+        Some(written)
+    }
+}
+pub use mut_decoders::*;

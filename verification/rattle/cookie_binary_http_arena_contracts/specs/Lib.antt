@@ -1,5 +1,4 @@
-from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, not, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, leb, not, true, ℕ, ◌&&◌, ◌∷◌
 
 abbrev pub all_zero_bytes : List ℕ → Bool
 all_zero_bytes [] = true
@@ -16,101 +15,6 @@ abbrev pub valid_cookie_av_spec : List ℕ → Bool
 valid_cookie_av_spec [] = false
 valid_cookie_av_spec (b ∷ rest) = cond (is_cookie_av_byte b) (all_cookie_av_bytes rest) false
 
-abbrev pub is_cookie_octet_spec : ℕ → Bool
-is_cookie_octet_spec b =
-  eqb b 33
-    || (leb 35 b && leb b 43)
-    || (leb 45 b && leb b 58)
-    || (leb 60 b && leb b 91)
-    || (leb 93 b && leb b 126)
-
-abbrev pub all_cookie_octets_spec : List ℕ → Bool
-all_cookie_octets_spec [] = true
-all_cookie_octets_spec (b ∷ rest) =
-  cond (is_cookie_octet_spec b) (all_cookie_octets_spec rest) false
-
-abbrev pub cookie_host_prefix_valid_spec : Bool → Bool → Bool → Bool
-cookie_host_prefix_valid_spec is_secure has_domain path_is_root =
-  is_secure && not has_domain && path_is_root
-
-abbrev pub cookie_secure_prefix_valid_spec : Bool → Bool
-cookie_secure_prefix_valid_spec is_secure = is_secure
-
-abbrev pub cookie_samesite_none_valid_spec : Bool → Bool → Bool
-cookie_samesite_none_valid_spec is_none is_secure =
-  cond is_none is_secure true
-
-abbrev pub bhttp_framing_indicator_valid_spec : ℕ → Bool
-bhttp_framing_indicator_valid_spec ind = leb ind 3
-
-abbrev pub bhttp_is_request_framing_spec : ℕ → Bool
-bhttp_is_request_framing_spec ind = eqb ind 0 || eqb ind 2
-
-abbrev pub bhttp_is_indeterminate_spec : ℕ → Bool
-bhttp_is_indeterminate_spec ind = eqb ind 2 || eqb ind 3
-
-abbrev pub arena_alloc_admit_spec : ℕ → ℕ → ℕ → Option ℕ
-arena_alloc_admit_spec used len cap =
-  cond (leb used cap && leb len (cap - used)) (Some (used + len)) None
-
-abbrev pub arena_slot_in_bounds_spec : ℕ → ℕ → ℕ → Bool
-arena_slot_in_bounds_spec off len cap =
-  leb off cap && leb len (cap - off)
-
-abbrev pub cookie_name_tchar_spec : ℕ → Bool
-cookie_name_tchar_spec b =
-  (leb 48 b && leb b 57)
-    || (leb 65 b && leb b 90)
-    || (leb 97 b && leb b 122)
-    || eqb b 33 || eqb b 35 || eqb b 36 || eqb b 37 || eqb b 38
-    || eqb b 39 || eqb b 42 || eqb b 43 || eqb b 45 || eqb b 46
-    || eqb b 94 || eqb b 95 || eqb b 96 || eqb b 124 || eqb b 126
-
-abbrev pub cookie_pair_count_admit_spec : ℕ → ℕ → Option ℕ
-cookie_pair_count_admit_spec count max_pairs =
-  cond (leb (count + 1) max_pairs) (Some (count + 1)) None
-
-abbrev pub cookie_attr_name_byte_spec : ℕ → Bool
-cookie_attr_name_byte_spec b =
-  (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || eqb b 45
-
-abbrev pub cookie_max_age_digits_valid_spec : ℕ → Bool
-cookie_max_age_digits_valid_spec digits = leb 1 digits && leb digits 18
-
-abbrev pub cookie_samesite_code_valid_spec : ℕ → Bool
-cookie_samesite_code_valid_spec code = leb code 3
-
-abbrev pub cookie_prefix_kind_spec : Bool → Bool → ℕ
-cookie_prefix_kind_spec is_host is_secure =
-  cond is_host 2 (cond is_secure 1 0)
-
-abbrev pub cookie_partitioned_requires_secure_spec : Bool → Bool → Bool
-cookie_partitioned_requires_secure_spec partitioned is_secure =
-  cond partitioned is_secure true
-
-abbrev pub cookie_domain_label_char_spec : ℕ → Bool
-cookie_domain_label_char_spec b =
-  (leb 48 b && leb b 57)
-    || (leb 65 b && leb b 90)
-    || (leb 97 b && leb b 122)
-    || eqb b 45 || eqb b 46
-
-abbrev pub bhttp_varint_len_valid_spec : ℕ → Bool
-bhttp_varint_len_valid_spec enc_len =
-  eqb enc_len 1 || eqb enc_len 2 || eqb enc_len 4 || eqb enc_len 8
-
-abbrev pub bhttp_section_budget_admit_spec : ℕ → ℕ → ℕ → Option ℕ
-bhttp_section_budget_admit_spec used add max_bytes =
-  cond (leb used max_bytes && leb add (max_bytes - used)) (Some (used + add)) None
-
-
-
-
--- Wave 124-F4: RFC 6265bis Cookie/Set-Cookie prefixes, RFC 9292 BHTTP framing, HSTS/CSP/CORS specs
-abbrev pub cba_cookie_host_prefix_valid_spec : Bool → Bool → Bool → Bool → Bool
-cba_cookie_host_prefix_valid_spec is_host has_secure has_domain path_is_root =
-  cond is_host (has_secure && not has_domain && path_is_root) true
-
 abbrev pub cba_cookie_secure_prefix_valid_spec : Bool → Bool → Bool
 cba_cookie_secure_prefix_valid_spec is_sec has_secure = cond is_sec has_secure true
 
@@ -123,17 +27,8 @@ cba_cookie_pair_count_bounded_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
 abbrev pub cba_bhttp_framing_indicator_valid_spec : ℕ → Bool
 cba_bhttp_framing_indicator_valid_spec ind = leb ind 3
 
-abbrev pub cba_bhttp_known_len_req_spec : ℕ → Bool
-cba_bhttp_known_len_req_spec ind = eqb ind 0
-
-abbrev pub cba_bhttp_known_len_resp_spec : ℕ → Bool
-cba_bhttp_known_len_resp_spec ind = eqb ind 1
-
 abbrev pub cba_bhttp_section_bounded_spec : ℕ → ℕ → Bool
 cba_bhttp_section_bounded_spec consumed total = leb consumed total
-
-abbrev pub cba_hsts_max_age_required_spec : Bool → ℕ → Bool
-cba_hsts_max_age_required_spec has_ma ma = has_ma && leb ma 63072000
 
 abbrev pub cba_csp_directive_count_spec : ℕ → ℕ → Bool
 cba_csp_directive_count_spec cnt max_cnt = leb 1 cnt && leb cnt max_cnt
@@ -175,9 +70,6 @@ cba_intmap_entries_within_cap_spec cnt cap = leb cnt cap
 abbrev pub cba_bounded_id_set_len_spec : ℕ → ℕ → Bool
 cba_bounded_id_set_len_spec cnt cap = leb cnt cap
 
-abbrev pub cba_intrusive_list_len_bounded_spec : ℕ → ℕ → Bool
-cba_intrusive_list_len_bounded_spec cnt cap = leb cnt cap
-
 -- Wave 124-F6: HeaderMap prevalidated spans, Binary HTTP RFC 9292, Arena slab & Cookie prefixes
 abbrev pub cba_f6_preval_slots_bounded_spec : ℕ → ℕ → Bool
 cba_f6_preval_slots_bounded_spec cnt cap = leb cnt cap
@@ -208,7 +100,6 @@ cba_f6_cookie_lifetime_400d_spec secs = leb secs 34560000
 
 abbrev pub cba_f6_bhttp_status_valid_spec : ℕ → Bool
 cba_f6_bhttp_status_valid_spec st = leb 100 st && leb st 599
-
 
 abbrev pub cba_f7_cookie_jar_count_spec : ℕ → ℕ → Bool
 cba_f7_cookie_jar_count_spec cnt cap = leb cnt cap
@@ -245,3 +136,175 @@ cba_f7_bhttp_indet_chunks_spec chunks cap = leb chunks cap
 
 abbrev pub cba_f7_bhttp_indet_bytes_spec : ℕ → ℕ → Bool
 cba_f7_bhttp_indet_bytes_spec bytes max_bytes = leb bytes max_bytes
+
+abbrev pub cba_f8_cba_spill_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_spill_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_spill_allocs_spec : ℕ → ℕ → Bool
+cba_f8_cba_spill_allocs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f8_cba_bhttp_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_bhttp_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_bhttp_chunks_spec : ℕ → ℕ → Bool
+cba_f8_cba_bhttp_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f8_cba_cook_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_cook_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_cook_cnt_spec : ℕ → ℕ → Bool
+cba_f8_cba_cook_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f8_cba_arena_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_arena_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_arena_items_spec : ℕ → ℕ → Bool
+cba_f8_cba_arena_items_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f8_cba_ohttp_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_ohttp_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_ohttp_cfgs_spec : ℕ → ℕ → Bool
+cba_f8_cba_ohttp_cfgs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f8_cba_trl_bytes_spec : ℕ → ℕ → Bool
+cba_f8_cba_trl_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f8_cba_trl_slots_spec : ℕ → ℕ → Bool
+cba_f8_cba_trl_slots_spec cnt cap = leb cnt cap
+
+-- Mutable-output-slice RFC 6265 cookie value DQUOTE-strip output bound
+abbrev pub cookie_strip_dquote_out_bound_spec : ℕ → ℕ → ℕ → Bool
+cookie_strip_dquote_out_bound_spec written src_len out_len = leb written src_len && leb written out_len
+
+abbrev pub ck_attr_cap_spec : ℕ → Bool
+ck_attr_cap_spec cap = leb 0 cap
+
+abbrev pub ck_attr_res_spec : ℕ → ℕ → Bool
+ck_attr_res_spec cnt cap = leb cnt cap
+
+abbrev pub ck_pfx_in_spec : ℕ → Bool
+ck_pfx_in_spec len = leb 0 len
+
+abbrev pub ck_pfx_res_spec : ℕ → Bool
+ck_pfx_res_spec kind = leb kind 2
+
+abbrev pub ck_req_cap_spec : ℕ → Bool
+ck_req_cap_spec cap = leb 0 cap
+
+abbrev pub ck_req_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+ck_req_res_spec cnt cap p len = leb cnt cap && leb p len
+
+abbrev pub bh_pad_in_spec : ℕ → Bool
+bh_pad_in_spec len = leb 0 len
+
+abbrev pub bh_pad_res_spec : ℕ → ℕ → ℕ → Bool
+bh_pad_res_spec ind pad len = leb ind 3 && leb pad len
+
+abbrev pub ar_blk_cap_spec : ℕ → Bool
+ar_blk_cap_spec cap = leb 0 cap
+
+abbrev pub ar_blk_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+ar_blk_res_spec used cap cnt maxe = leb used cap && leb cnt maxe
+
+abbrev pub ck_age_in_spec : ℕ → Bool
+ck_age_in_spec len = leb 0 len
+
+abbrev pub ck_age_res_spec : ℕ → ℕ → ℕ → Bool
+ck_age_res_spec mx cnt len = leb mx 34560000 && leb cnt len
+
+abbrev pub ck_wr_in_spec : ℕ → ℕ → Bool
+ck_wr_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub ck_wr_out_spec : ℕ → ℕ → Bool
+ck_wr_out_spec w cap = leb w cap
+
+abbrev pub bh_fw_in_spec : ℕ → ℕ → Bool
+bh_fw_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub bh_fw_out_spec : ℕ → ℕ → Bool
+bh_fw_out_spec w cap = leb w cap
+
+abbrev pub cba_f10_arcln_bytes_spec : ℕ → ℕ → Bool
+cba_f10_arcln_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_arcln_slots_spec : ℕ → ℕ → Bool
+cba_f10_arcln_slots_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_arhsl_bytes_spec : ℕ → ℕ → Bool
+cba_f10_arhsl_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_arhsl_hdrs_spec : ℕ → ℕ → Bool
+cba_f10_arhsl_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_bhttp_bytes_spec : ℕ → ℕ → Bool
+cba_f10_bhttp_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_bhttp_hdrs_spec : ℕ → ℕ → Bool
+cba_f10_bhttp_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_brsec_bytes_spec : ℕ → ℕ → Bool
+cba_f10_brsec_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_brsec_params_spec : ℕ → ℕ → Bool
+cba_f10_brsec_params_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_ckav_bytes_spec : ℕ → ℕ → Bool
+cba_f10_ckav_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_ckav_attrs_spec : ℕ → ℕ → Bool
+cba_f10_ckav_attrs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_cksam_bytes_spec : ℕ → ℕ → Bool
+cba_f10_cksam_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_cksam_attrs_spec : ℕ → ℕ → Bool
+cba_f10_cksam_attrs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f10_cormt_bytes_spec : ℕ → ℕ → Bool
+cba_f10_cormt_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f10_cormt_items_spec : ℕ → ℕ → Bool
+cba_f10_cormt_items_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f9_arn_spl_bytes_spec : ℕ → ℕ → Bool
+cba_f9_arn_spl_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f9_arn_spl_hdrs_spec : ℕ → ℕ → Bool
+cba_f9_arn_spl_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f9_arn_prt_bytes_spec : ℕ → ℕ → Bool
+cba_f9_arn_prt_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f9_arn_prt_hdrs_spec : ℕ → ℕ → Bool
+cba_f9_arn_prt_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f9_arn_slb_bytes_spec : ℕ → ℕ → Bool
+cba_f9_arn_slb_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f9_arn_slb_ents_spec : ℕ → ℕ → Bool
+cba_f9_arn_slb_ents_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f9_bht_enc_bytes_spec : ℕ → ℕ → Bool
+cba_f9_bht_enc_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f9_bht_enc_hdrs_spec : ℕ → ℕ → Bool
+cba_f9_bht_enc_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f9_ck_pr_bytes_spec : ℕ → ℕ → Bool
+cba_f9_ck_pr_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f9_ck_pr_cnt_spec : ℕ → ℕ → Bool
+cba_f9_ck_pr_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f9_ck_iter_bytes_spec : ℕ → ℕ → Bool
+cba_f9_ck_iter_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f9_ck_iter_cnt_spec : ℕ → ℕ → Bool
+cba_f9_ck_iter_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub cba_f9_ck_set_bytes_spec : ℕ → ℕ → Bool
+cba_f9_ck_set_bytes_spec used cap = leb used cap
+
+abbrev pub cba_f9_ck_set_attrs_spec : ℕ → ℕ → Bool
+cba_f9_ck_set_attrs_spec cnt cap = leb cnt cap

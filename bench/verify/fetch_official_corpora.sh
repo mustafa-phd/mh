@@ -335,6 +335,160 @@ fetch_file() {
     fi
 }
 
+WPT_REPO_URL="https://github.com/web-platform-tests/wpt.git"
+WPT_PINNED_SHA="078ddfbdf50e1444e3de9f3f47de93bee84e28c0"
+
+materialize_wpt_target() {
+    local shared_dir="$1"
+    local name="$2"
+    local sparse_paths="$3"
+    local dest="$CORPORA_DIR/$name"
+
+    if [[ "$REFRESH" -eq 1 && ( -e "$dest" || -L "$dest" ) ]]; then
+        rm -rf "$dest"
+    fi
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        if [[ -L "$dest" || ! -d "$dest" ]]; then
+            echo "[corpora] [ERROR] $name: refusing unsafe cached path '$dest'" >&2
+            return 1
+        fi
+        if [[ -f "$dest/.pinned_ref" ]] && [[ "$(tr -d '[:space:]' < "$dest/.pinned_ref")" == "$WPT_PINNED_SHA" ]]; then
+            printf '[corpora] [CACHED] %s @ %s -> %s\n' "$name" "${WPT_PINNED_SHA:0:12}" "$dest"
+            CACHED=$((CACHED + 1))
+            return 0
+        fi
+        if [[ -d "$dest/.git" ]] && verify_git_checkout_sha "$dest" "$WPT_PINNED_SHA" >/dev/null 2>&1; then
+            printf '%s\n' "$WPT_PINNED_SHA" > "$dest/.pinned_ref"
+            printf '[corpora] [CACHED] %s @ %s -> %s\n' "$name" "${WPT_PINNED_SHA:0:12}" "$dest"
+            CACHED=$((CACHED + 1))
+            return 0
+        fi
+        rm -rf "$dest"
+    fi
+
+    local tmp_dest
+    tmp_dest="$(mktemp -d "$STAGE_DIR/${name}.XXXXXX")"
+    local sp src_rel src_path dst_parent
+    for sp in $sparse_paths; do
+        src_rel="${sp%/}"
+        src_path="$shared_dir/$src_rel"
+        if [[ ! -d "$src_path" ]]; then
+            rm -rf "$tmp_dest"
+            echo "[corpora] [ERROR] $name: missing sparse path '$src_rel' in shared WPT checkout" >&2
+            return 1
+        fi
+        dst_parent="$tmp_dest/$(dirname "$src_rel")"
+        mkdir -p "$dst_parent"
+        cp -R "$src_path" "$dst_parent/"
+    done
+    printf '%s\n' "$WPT_PINNED_SHA" > "$tmp_dest/.pinned_ref"
+    mv "$tmp_dest" "$dest"
+    FETCHED=$((FETCHED + 1))
+}
+
+fetch_wpt_shared_corpora() {
+    local shared_dir="$CORPORA_DIR/_wpt-shared"
+    local -a targets=(
+        "wpt-eventsource|eventsource/resources/"
+        "wpt-cookies-cors|cookies/ cors/"
+        "wpt-fetch-headers|fetch/api/headers/"
+        "wpt-mimesniff|mimesniff/mime-types/resources/"
+        "wpt-range|fetch/range/"
+        "wpt-cache|fetch/http-cache/"
+        "wpt-csp|content-security-policy/"
+        "wpt-referrer|referrer-policy/"
+        "wpt-clear-site-data|clear-site-data/"
+        "wpt-coop|html/cross-origin-opener-policy/"
+        "wpt-coep|html/cross-origin-embedder-policy/"
+        "wpt-fetch-metadata|fetch/metadata/"
+        "wpt-permissions-policy|permissions-policy/"
+        "wpt-server-timing|server-timing/"
+    )
+
+    local all_cached=1
+    local entry name sp dest
+    if [[ "$REFRESH" -eq 0 ]]; then
+        for entry in "${targets[@]}"; do
+            name="${entry%%|*}"
+            dest="$CORPORA_DIR/$name"
+            if [[ -L "$dest" || ! -d "$dest" ]]; then
+                all_cached=0
+                break
+            fi
+            if [[ -f "$dest/.pinned_ref" ]] && [[ "$(tr -d '[:space:]' < "$dest/.pinned_ref")" == "$WPT_PINNED_SHA" ]]; then
+                continue
+            fi
+            if [[ -d "$dest/.git" ]] && verify_git_checkout_sha "$dest" "$WPT_PINNED_SHA" >/dev/null 2>&1; then
+                continue
+            fi
+            all_cached=0
+            break
+        done
+    else
+        all_cached=0
+    fi
+
+    if [[ "$all_cached" -eq 1 ]]; then
+        for entry in "${targets[@]}"; do
+            name="${entry%%|*}"
+            dest="$CORPORA_DIR/$name"
+            printf '[corpora] [CACHED] %s @ %s -> %s\n' "$name" "${WPT_PINNED_SHA:0:12}" "$dest"
+            CACHED=$((CACHED + 1))
+        done
+        return 0
+    fi
+
+    if [[ "$REFRESH" -eq 1 && ( -e "$shared_dir" || -L "$shared_dir" ) ]]; then
+        rm -rf "$shared_dir"
+    fi
+
+    local shared_ready=0
+    if [[ -d "$shared_dir/.git" && ! -L "$shared_dir" ]]; then
+        if verify_git_checkout_sha "$shared_dir" "$WPT_PINNED_SHA" >/dev/null 2>&1; then
+            shared_ready=1
+        else
+            rm -rf "$shared_dir"
+        fi
+    fi
+
+    if [[ "$shared_ready" -eq 0 ]]; then
+        if ! command -v git >/dev/null 2>&1; then
+            printf '[corpora] [SKIP]   wpt-shared (git not installed)\n' >&2
+            FAILED=$((FAILED + ${#targets[@]}))
+            return 0
+        fi
+        local -a all_sparse=()
+        for entry in "${targets[@]}"; do
+            for sp in ${entry#*|}; do
+                all_sparse+=("$sp")
+            done
+        done
+        printf '[corpora] [FETCH]  _wpt-shared @ %s (single sparse checkout for %d WPT suites)\n' "${WPT_PINNED_SHA:0:12}" "${#targets[@]}"
+        local tmp_shared
+        tmp_shared="$(mktemp -d "$STAGE_DIR/_wpt-shared.XXXXXX")"
+        if git clone --filter=blob:none --no-checkout --sparse -q "$WPT_REPO_URL" "$tmp_shared" 2>/dev/null \
+            && git -C "$tmp_shared" sparse-checkout set --cone "${all_sparse[@]}" 2>/dev/null \
+            && git -C "$tmp_shared" fetch --depth 1 --filter=blob:none -q origin "$WPT_PINNED_SHA" 2>/dev/null \
+            && git -C "$tmp_shared" checkout -q FETCH_HEAD 2>/dev/null \
+            && verify_git_checkout_sha "$tmp_shared" "$WPT_PINNED_SHA"; then
+            printf '%s\n' "$WPT_PINNED_SHA" > "$tmp_shared/.pinned_ref"
+            mv "$tmp_shared" "$shared_dir"
+            shared_ready=1
+        else
+            rm -rf "$tmp_shared"
+            printf '[corpora] [WARN]   failed to fetch _wpt-shared @ %s (offline or unreachable)\n' "${WPT_PINNED_SHA:0:12}" >&2
+            FAILED=$((FAILED + ${#targets[@]}))
+            return 0
+        fi
+    fi
+
+    for entry in "${targets[@]}"; do
+        name="${entry%%|*}"
+        sp="${entry#*|}"
+        materialize_wpt_target "$shared_dir" "$name" "$sp"
+    done
+}
+
 main() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -399,72 +553,17 @@ main() {
     fetch_git_repo "llhttp" \
         "https://github.com/nodejs/llhttp.git" \
         "485eb19ecd469c37e40e3d5ae444415c7c4b2eae"
-    fetch_git_repo "wpt-eventsource" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "eventsource/resources/"
     fetch_git_repo "h3spec" \
         "https://github.com/kazu-yamamoto/h3spec.git" \
         "45444f7cb9b4bbe7a9a7295144352ab16c3064ed"
-    fetch_git_repo "wpt-cookies-cors" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "cookies/ cors/"
     fetch_git_repo "cache-tests" \
         "https://github.com/http-tests/cache-tests.git" \
         "$CACHE_TESTS_SHA"
-    fetch_git_repo "wpt-fetch-headers" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "fetch/api/headers/"
-    fetch_git_repo "wpt-mimesniff" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "mimesniff/mime-types/resources/"
-    fetch_git_repo "wpt-range" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "fetch/range/"
-    fetch_git_repo "wpt-cache" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "fetch/http-cache/"
-    fetch_git_repo "wpt-csp" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "content-security-policy/"
-    fetch_git_repo "wpt-referrer" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "referrer-policy/"
     fetch_git_repo "w3c-trace-context" \
         "https://github.com/w3c/trace-context.git" \
         "acab820be9db7b3433668baa5cdd43f57f4c4be0" \
         "test/"
-    fetch_git_repo "wpt-clear-site-data" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "clear-site-data/"
-    fetch_git_repo "wpt-coop" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "html/cross-origin-opener-policy/"
-    fetch_git_repo "wpt-coep" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "html/cross-origin-embedder-policy/"
-    fetch_git_repo "wpt-fetch-metadata" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "fetch/metadata/"
-    fetch_git_repo "wpt-permissions-policy" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "permissions-policy/"
-    fetch_git_repo "wpt-server-timing" \
-        "https://github.com/web-platform-tests/wpt.git" \
-        "078ddfbdf50e1444e3de9f3f47de93bee84e28c0" \
-        "server-timing/"
+    fetch_wpt_shared_corpora
     fetch_file "rfc9458-ohttp" \
         "https://www.rfc-editor.org/rfc/rfc9458.txt" \
         "rfc9458-ohttp/rfc9458.txt" \

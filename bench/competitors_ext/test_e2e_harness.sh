@@ -65,6 +65,14 @@ grep -q -- '--server-threads' "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" || fail
 [[ -f "${SCRIPT_DIR}/quiche_e2e/src/main.rs" ]] || fail "missing standalone quiche_e2e/src/main.rs"
 grep -q '^\[workspace\]' "${SCRIPT_DIR}/quiche_e2e/Cargo.toml" || fail "quiche_e2e/Cargo.toml must declare [workspace]"
 grep -q '^quiche = ' "${SCRIPT_DIR}/quiche_e2e/Cargo.toml" || fail "quiche_e2e/Cargo.toml must depend on quiche"
+python3 -B - "${SCRIPT_DIR}/quiche_e2e/src/main.rs" <<'PY' || fail "quiche_e2e must stop elapsed timer before mem_sampler.finish_all()"
+import sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+elapsed_idx = src.find("let elapsed = measured_start.map_or(")
+finish_idx = src.find("mem_sampler.finish_all()")
+assert elapsed_idx != -1 and finish_idx != -1, "missing elapsed or finish_all in quiche_e2e"
+assert elapsed_idx < finish_idx, "elapsed must be computed before mem_sampler.finish_all()"
+PY
 if grep -q 'fn response_body' "${E2E_DIR}/src/main.rs"; then
     fail "e2e_servers pingora must not implement nonexistent ServeHttp::response_body"
 fi
@@ -264,7 +272,7 @@ live_out="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
     UWS_E2E_BIN="${TMP_WORK}/bin/stub_uws_server" \
     QUICHE_E2E_BIN="${TMP_WORK}/bin/stub_quiche_e2e" \
     E2E_SERVERS_BIN="${TMP_BIN}" \
-    bash "${SCRIPT_DIR}/run_e2e.sh" --iters 4 --warmup 2 --concurrency 2 --uwebsockets --quiche --json)"
+    bash "${SCRIPT_DIR}/run_e2e.sh" --iters 4 --warmup 2 --concurrency 2 --h2-in-flight 6 --workload h3-1rtt,h3-0rtt,h3-dgram,wt --uwebsockets --quiche --json)"
 echo "${live_out}" | python3 -B -m json.tool >/dev/null || fail "run_e2e.sh --json --uwebsockets --quiche did not emit a single valid JSON document: ${live_out}"
 echo "${live_out}" | python3 -B -c '
 import json, sys
@@ -279,7 +287,22 @@ assert uws["requests"] == 8, uws
 assert uws["rps"] > 0, uws
 assert docs[1]["stack"] == "quiche-h3-e2e", docs[1]
 assert "--iters 4" in docs[1]["args"] and "--warmup 2" in docs[1]["args"], docs[1]
+assert "--h3-in-flight 6" in docs[1]["args"], f"expected --h2-in-flight fallback to --h3-in-flight: {docs[1]}"
+assert "--workload h3-1rtt,h3-0rtt,h3-dgram,wt" in docs[1]["args"], f"expected --workload forwarding: {docs[1]}"
 ' || fail "live uWebSockets/quiche E2E runner verification failed: ${live_out}"
+
+quiche_override_out="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    QUICHE_E2E_BIN="${TMP_WORK}/bin/stub_quiche_e2e" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --iters 4 --concurrency 2 --h2-in-flight 6 --h3-in-flight 12 --workload wt --quiche --json)"
+echo "${quiche_override_out}" | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+q = doc["runs"][0]
+assert "--h3-in-flight 12" in q["args"] and "--workload wt" in q["args"], q
+' || fail "run_e2e.sh --h3-in-flight override verification failed: ${quiche_override_out}"
+rc=0
+PATH="${TMP_WORK}/bin:${PATH}" bash "${SCRIPT_DIR}/run_e2e.sh" --workload bogus >/dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "expected exit 2 for invalid --workload, got ${rc}"
 
 # 5c. Verify run_e2e.sh --json --features merges e2e_bench + e2e_servers into a single valid JSON document
 mkdir -p "${TMP_WORK}/bin_json"

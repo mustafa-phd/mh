@@ -1046,4 +1046,4 @@ define_tier_pair! {
     }
 }
 #[cfg(any())]
-pub use {crate::span::clear_headers_tail as zero_headers_tail, dispatch_parse_compat, dispatch_parse_response_compat, try_parse_headers_resume_ctl};
+pub use {crate::span::clear_headers_tail as zero_headers_tail, dispatch_parse_compat, dispatch_parse_response_compat, try_parse_headers_resume_ctl, BatchSlots as BatchSlot};

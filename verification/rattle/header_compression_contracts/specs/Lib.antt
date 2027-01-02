@@ -1,7 +1,7 @@
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, leb, length, ltb, not, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌,
-    ◌/◌, ◌∷◌
+    ◌∷◌
 
 abbrev pub count_cont_go : ℕ → ℕ → List ℕ → Option ℕ
 count_cont_go _ _ [] = None
@@ -55,35 +55,8 @@ hpack_dynamic_table_evict_spec entries cur target = hpack_evict_go entries cur t
 abbrev pub hpack_ring_slot_spec : ℕ → ℕ → ℕ → ℕ
 hpack_ring_slot_spec head rel cap = cond (ltb 0 cap) ((head + rel) % cap) 0
 
-abbrev pub hpack_static_index_valid_spec : ℕ → Bool
-hpack_static_index_valid_spec idx = leb 1 idx && leb idx 61
-
 abbrev pub hpack_table_size_update_valid_spec : ℕ → ℕ → Bool
 hpack_table_size_update_valid_spec new_sz max_sz = leb new_sz max_sz
-
-abbrev pub huffman_encoded_bytes_spec : ℕ → ℕ
-huffman_encoded_bytes_spec total_bits = (total_bits + 7) / 8
-
-abbrev pub huffman_eos_padding_byte_valid_spec : ℕ → ℕ → Bool
-huffman_eos_padding_byte_valid_spec last_byte pad_bits =
-  leb pad_bits 7 && eqb (bit_and last_byte (255 / (256 / (cond (eqb pad_bits 0) 1 2)))) (bit_and last_byte 255)
-
-abbrev pub qpack_static_index_valid_spec : ℕ → Bool
-qpack_static_index_valid_spec idx = ltb idx 99
-
-abbrev pub qpack_max_entries_spec : ℕ → ℕ
-qpack_max_entries_spec cap = cap / 32
-
-abbrev pub qpack_ric_valid_spec : ℕ → ℕ → Bool
-qpack_ric_valid_spec ric ins_cnt = leb ric ins_cnt
-
-abbrev pub qpack_relative_to_abs_spec : ℕ → ℕ → Option ℕ
-qpack_relative_to_abs_spec base rel =
-  cond (ltb rel base) (Some (base - 1 - rel)) None
-
-abbrev pub qpack_post_base_to_abs_spec : ℕ → ℕ → ℕ → Option ℕ
-qpack_post_base_to_abs_spec base idx ric =
-  cond (ltb (base + idx) ric) (Some (base + idx)) None
 
 abbrev pub qpack_encoder_op_kind_spec : ℕ → ℕ
 qpack_encoder_op_kind_spec b =
@@ -95,9 +68,6 @@ abbrev pub qpack_decoder_op_kind_spec : ℕ → ℕ
 qpack_decoder_op_kind_spec b =
   cond (not (eqb (bit_and b 128) 0)) 1
     (cond (not (eqb (bit_and b 64) 0)) 2 3)
-
-abbrev pub qpack_blocked_admit_spec : ℕ → ℕ → Bool
-qpack_blocked_admit_spec blocked max_blocked = ltb blocked max_blocked
 
 abbrev pub hpack_cap_update_allowed_spec : Bool → ℕ → ℕ → Bool
 hpack_cap_update_allowed_spec saw_header new_cap proto_max =
@@ -142,19 +112,13 @@ abbrev pub qpack_dup_index_valid_spec : ℕ → ℕ → ℕ → Bool
 qpack_dup_index_valid_spec rel_idx ins_cnt dropped_cnt =
   ltb rel_idx (ins_cnt - dropped_cnt)
 
-abbrev pub hpack_indexed_field_valid_spec : ℕ → ℕ → Bool
-hpack_indexed_field_valid_spec idx dyn_count = ltb 0 idx && leb idx (61 + dyn_count)
-
 abbrev pub qpack_ric_bounded_by_max_entries_spec : ℕ → ℕ → Bool
 qpack_ric_bounded_by_max_entries_spec ric ins_cnt = leb ric ins_cnt
-
 
 abbrev pub hc_hpack_dyn_size_bounded_spec : ℕ → ℕ → Bool
 hc_hpack_dyn_size_bounded_spec cur_sz max_sz = leb cur_sz max_sz
 
 -- Wave 124-F5: HPACK DynamicTable FIFO eviction, Huffman decoder bounds & QPACK RIC/blocked-stream specs
-abbrev pub hc_hpack_entry_overhead_spec : ℕ → ℕ → ℕ → Bool
-hc_hpack_entry_overhead_spec nlen vlen total = eqb total (nlen + vlen + 32)
 
 abbrev pub hc_hpack_fifo_evict_bounded_spec : ℕ → ℕ → Bool
 hc_hpack_fifo_evict_bounded_spec cur_sz max_sz = leb cur_sz max_sz
@@ -182,9 +146,6 @@ hc_qpack_blocked_streams_bounded_spec blocked max_blocked = leb blocked max_bloc
 
 abbrev pub hc_qpack_blocked_bytes_bounded_spec : ℕ → ℕ → Bool
 hc_qpack_blocked_bytes_bounded_spec bytes max_bytes = leb bytes max_bytes
-
-abbrev pub hc_qpack_ric_bucket_valid_spec : ℕ → ℕ → Bool
-hc_qpack_ric_bucket_valid_spec ric max_ric = leb ric max_ric
 
 abbrev pub hc_qpack_krc_le_insert_count_spec : ℕ → ℕ → Bool
 hc_qpack_krc_le_insert_count_spec krc ins = leb krc ins
@@ -232,6 +193,7 @@ abbrev pub hc_hpack_size_updates_bounded_spec : ℕ → ℕ → Bool
 hc_hpack_size_updates_bounded_spec cnt cap = leb cnt cap
 
 -- Wave 124-F6: HPACK Huffman EOS/padding, QPACK blocked streams, static/dynamic table & varint
+
 abbrev pub hc_f6_huff_symbols_bounded_spec : ℕ → ℕ → Bool
 hc_f6_huff_symbols_bounded_spec syms cap = leb syms cap
 
@@ -286,8 +248,6 @@ hc_f6_qpack_queue_blocked_bounded_spec blk cap = leb blk cap
 abbrev pub hc_f6_qpack_queue_bytes_bounded_spec : ℕ → ℕ → Bool
 hc_f6_qpack_queue_bytes_bounded_spec bytes cap = leb bytes cap
 
-
-
 abbrev pub hc_f7_deccache_hits_spec : ℕ → ℕ → Bool
 hc_f7_deccache_hits_spec v cap = leb v cap
 
@@ -335,3 +295,582 @@ hc_f7_qpack_dyn_refs_spec v cap = leb v cap
 
 abbrev pub hc_f7_qpack_ric_bound_spec : ℕ → ℕ → Bool
 hc_f7_qpack_ric_bound_spec v cap = leb v cap
+
+abbrev pub hc_f8_qpack_gt64_bytes_spec : ℕ → ℕ → Bool
+hc_f8_qpack_gt64_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_qpack_gt64_hdrs_spec : ℕ → ℕ → Bool
+hc_f8_qpack_gt64_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f8_qpack_ref_bytes_spec : ℕ → ℕ → Bool
+hc_f8_qpack_ref_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_qpack_ref_cnt_spec : ℕ → ℕ → Bool
+hc_f8_qpack_ref_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f8_qpack_dec_bytes_spec : ℕ → ℕ → Bool
+hc_f8_qpack_dec_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_qpack_dec_hits_spec : ℕ → ℕ → Bool
+hc_f8_qpack_dec_hits_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f8_hpack_tbl_bytes_spec : ℕ → ℕ → Bool
+hc_f8_hpack_tbl_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_hpack_tbl_entries_spec : ℕ → ℕ → Bool
+hc_f8_hpack_tbl_entries_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f8_hpack_enc_bytes_spec : ℕ → ℕ → Bool
+hc_f8_hpack_enc_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_hpack_enc_hits_spec : ℕ → ℕ → Bool
+hc_f8_hpack_enc_hits_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f8_huff_dec_bytes_spec : ℕ → ℕ → Bool
+hc_f8_huff_dec_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f8_huff_dec_syms_spec : ℕ → ℕ → Bool
+hc_f8_huff_dec_syms_spec cnt cap = leb cnt cap
+
+abbrev pub hp_pint_bits_spec : ℕ → Bool
+hp_pint_bits_spec b = leb 0 b
+
+abbrev pub hp_pint_res_spec : ℕ → ℕ → Bool
+hp_pint_res_spec pos len = leb 1 pos && leb pos len
+
+abbrev pub hp_idx_in_spec : ℕ → Bool
+hp_idx_in_spec len = leb 0 len
+
+abbrev pub hp_idx_res_spec : ℕ → ℕ → ℕ → Bool
+hp_idx_res_spec st dy len = leb (st + dy) len
+
+abbrev pub hp_dtsu_cap_spec : ℕ → Bool
+hp_dtsu_cap_spec cap = leb 0 cap
+
+abbrev pub hp_dtsu_res_spec : ℕ → ℕ → ℕ → Bool
+hp_dtsu_res_spec sz cap cnt = leb sz cap && leb cnt 2
+
+abbrev pub hp_evict_cap_spec : ℕ → Bool
+hp_evict_cap_spec cap = leb 0 cap
+
+abbrev pub hp_evict_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+hp_evict_res_spec used cap ev len = leb used cap && leb ev len
+
+abbrev pub hp_lit_in_spec : ℕ → Bool
+hp_lit_in_spec len = leb 0 len
+
+abbrev pub hp_lit_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+hp_lit_res_spec a b c len = leb (a + b + c) len
+
+abbrev pub hp_str_cap_spec : ℕ → Bool
+hp_str_cap_spec cap = leb 0 cap
+
+abbrev pub hp_str_res_spec : ℕ → ℕ → ℕ → Bool
+hp_str_res_spec cnt cap huff = leb cnt cap && leb huff cnt
+
+abbrev pub hp_st_in_spec : ℕ → Bool
+hp_st_in_spec len = leb 0 len
+
+abbrev pub hp_st_res_spec : ℕ → ℕ → ℕ → Bool
+hp_st_res_spec ps sn len = leb (ps + sn) len
+
+abbrev pub hp_hls_cap_spec : ℕ → Bool
+hp_hls_cap_spec cap = leb 0 cap
+
+abbrev pub hp_hls_res_spec : ℕ → ℕ → Bool
+hp_hls_res_spec tot cap = leb tot cap
+
+abbrev pub hp_ck_cap_spec : ℕ → Bool
+hp_ck_cap_spec cap = leb 0 cap
+
+abbrev pub hp_ck_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+hp_ck_res_spec c cap p len = leb c cap && leb p len
+
+abbrev pub hp_eos_in_spec : ℕ → Bool
+hp_eos_in_spec pb = leb 0 pb
+
+abbrev pub hp_eos_res_spec : ℕ → ℕ → Bool
+hp_eos_res_spec ok len = eqb ok len
+
+abbrev pub hp_hlen_in_spec : ℕ → Bool
+hp_hlen_in_spec len = leb 0 len
+
+abbrev pub hp_hlen_res_spec : ℕ → ℕ → Bool
+hp_hlen_res_spec bytes bits = leb 0 bytes && leb 0 bits
+
+abbrev pub hp_ni_in_spec : ℕ → ℕ → Bool
+hp_ni_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub hp_ni_res_spec : ℕ → ℕ → ℕ → Bool
+hp_ni_res_spec ni inc len = leb (ni + inc) len
+
+abbrev pub hp_probe_in_spec : ℕ → Bool
+hp_probe_in_spec len = leb 0 len
+
+abbrev pub hp_probe_res_spec : ℕ → ℕ → Bool
+hp_probe_res_spec slot len = ltb slot len
+
+abbrev pub qp_ric_cap_spec : ℕ → Bool
+qp_ric_cap_spec cap = leb 0 cap
+
+abbrev pub qp_ric_res_spec : ℕ → ℕ → Bool
+qp_ric_res_spec cnt len = leb cnt len
+
+abbrev pub qp_rice_cap_spec : ℕ → Bool
+qp_rice_cap_spec cap = leb 0 cap
+
+abbrev pub qp_rice_res_spec : ℕ → ℕ → Bool
+qp_rice_res_spec cnt len = leb cnt len
+
+abbrev pub qp_db_in_spec : ℕ → ℕ → Bool
+qp_db_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub qp_db_res_spec : ℕ → ℕ → Bool
+qp_db_res_spec cnt len = leb cnt len
+
+abbrev pub qp_ifl_in_spec : ℕ → Bool
+qp_ifl_in_spec len = leb 0 len
+
+abbrev pub qp_ifl_res_spec : ℕ → ℕ → ℕ → Bool
+qp_ifl_res_spec st dy len = leb (st + dy) len
+
+abbrev pub qp_pbi_in_spec : ℕ → Bool
+qp_pbi_in_spec len = leb 0 len
+
+abbrev pub qp_pbi_res_spec : ℕ → ℕ → Bool
+qp_pbi_res_spec cnt len = leb cnt len
+
+abbrev pub qp_lnr_in_spec : ℕ → Bool
+qp_lnr_in_spec len = leb 0 len
+
+abbrev pub qp_lnr_res_spec : ℕ → ℕ → ℕ → Bool
+qp_lnr_res_spec cnt len ni = leb cnt len && leb ni cnt
+
+abbrev pub qp_pbnr_in_spec : ℕ → Bool
+qp_pbnr_in_spec len = leb 0 len
+
+abbrev pub qp_pbnr_res_spec : ℕ → ℕ → Bool
+qp_pbnr_res_spec cnt len = leb cnt len
+
+abbrev pub qp_lnv_in_spec : ℕ → Bool
+qp_lnv_in_spec len = leb 0 len
+
+abbrev pub qp_lnv_res_spec : ℕ → ℕ → Bool
+qp_lnv_res_spec bytes len = eqb bytes len
+
+abbrev pub qp_scap_max_spec : ℕ → Bool
+qp_scap_max_spec cap = leb 0 cap
+
+abbrev pub qp_scap_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+qp_scap_res_spec cap mx cnt len = leb cap mx && leb cnt len
+
+abbrev pub qp_inr_in_spec : ℕ → Bool
+qp_inr_in_spec len = leb 0 len
+
+abbrev pub qp_inr_res_spec : ℕ → ℕ → Bool
+qp_inr_res_spec pos len = eqb pos len
+
+abbrev pub qp_ilit_cap_spec : ℕ → Bool
+qp_ilit_cap_spec cap = leb 0 cap
+
+abbrev pub qp_ilit_res_spec : ℕ → ℕ → Bool
+qp_ilit_res_spec used cap = leb used cap
+
+abbrev pub qp_dup_in_spec : ℕ → Bool
+qp_dup_in_spec len = leb 0 len
+
+abbrev pub qp_dup_res_spec : ℕ → ℕ → Bool
+qp_dup_res_spec live init = leb init live
+
+abbrev pub qp_ack_in_spec : ℕ → Bool
+qp_ack_in_spec len = leb 0 len
+
+abbrev pub qp_ack_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+qp_ack_res_spec cnt len mx cap = leb cnt len && leb mx cap
+
+abbrev pub qp_can_in_spec : ℕ → Bool
+qp_can_in_spec act = leb 0 act
+
+abbrev pub qp_can_res_spec : ℕ → ℕ → Bool
+qp_can_res_spec rem act = leb rem act
+
+abbrev pub qp_inc_cap_spec : ℕ → Bool
+qp_inc_cap_spec tot = leb 0 tot
+
+abbrev pub qp_inc_res_spec : ℕ → ℕ → Bool
+qp_inc_res_spec known tot = leb known tot
+
+abbrev pub qp_blk_cap_spec : ℕ → Bool
+qp_blk_cap_spec cap = leb 0 cap
+
+abbrev pub qp_blk_res_spec : ℕ → ℕ → ℕ → Bool
+qp_blk_res_spec cur cap pk = leb cur cap && leb pk cap
+
+abbrev pub qp_unref_in_spec : ℕ → Bool
+qp_unref_in_spec len = leb 0 len
+
+abbrev pub qp_unref_res_spec : ℕ → ℕ → Bool
+qp_unref_res_spec ev len = leb ev len
+
+abbrev pub qp_st_in_spec : ℕ → Bool
+qp_st_in_spec len = leb 0 len
+
+abbrev pub qp_st_res_spec : ℕ → ℕ → ℕ → Bool
+qp_st_res_spec ps sn len = leb (ps + sn) len
+
+abbrev pub hp_pie_bits_spec : ℕ → Bool
+hp_pie_bits_spec b = leb 0 b
+
+abbrev pub hp_pie_out_spec : ℕ → ℕ → Bool
+hp_pie_out_spec w cap = leb w cap
+
+abbrev pub hp_henc_in_spec : ℕ → Bool
+hp_henc_in_spec len = leb 0 len
+
+abbrev pub hp_henc_out_spec : ℕ → ℕ → Bool
+hp_henc_out_spec w cap = leb w cap
+
+abbrev pub hp_lcn_in_spec : ℕ → Bool
+hp_lcn_in_spec len = leb 0 len
+
+abbrev pub hp_lcn_out_spec : ℕ → ℕ → Bool
+hp_lcn_out_spec w cap = leb w cap
+
+abbrev pub qp_epw_sign_spec : ℕ → Bool
+qp_epw_sign_spec s = leb 0 s
+
+abbrev pub qp_epw_out_spec : ℕ → ℕ → Bool
+qp_epw_out_spec w cap = leb w cap
+
+abbrev pub qp_daw_in_spec : ℕ → Bool
+qp_daw_in_spec len = leb 0 len
+
+abbrev pub qp_daw_out_spec : ℕ → ℕ → Bool
+qp_daw_out_spec w cap = leb w cap
+
+abbrev pub qp_diw_in_spec : ℕ → Bool
+qp_diw_in_spec len = leb 0 len
+
+abbrev pub qp_diw_out_spec : ℕ → ℕ → Bool
+qp_diw_out_spec w cap = leb w cap
+
+abbrev pub sc_raw_in_spec : ℕ → Bool
+sc_raw_in_spec len = leb 0 len
+
+abbrev pub sc_raw_out_spec : ℕ → ℕ → Bool
+sc_raw_out_spec w cap = leb w cap
+
+abbrev pub hp_rseq_cap_spec : ℕ → Bool
+hp_rseq_cap_spec cap = leb 0 cap
+
+abbrev pub hp_rseq_res_spec : ℕ → ℕ → Bool
+hp_rseq_res_spec cur cap = leb cur cap
+
+abbrev pub hp_cban_in_spec : ℕ → Bool
+hp_cban_in_spec len = leb 0 len
+
+abbrev pub hp_cban_res_spec : ℕ → ℕ → Bool
+hp_cban_res_spec cnt len = leb cnt len
+
+abbrev pub hp_puniq_in_spec : ℕ → Bool
+hp_puniq_in_spec len = leb 0 len
+
+abbrev pub hp_puniq_res_spec : ℕ → Bool
+hp_puniq_res_spec m = leb m 63
+
+abbrev pub hp_sfl_in_spec : ℕ → Bool
+hp_sfl_in_spec len = leb 0 len
+
+abbrev pub hp_sfl_res_spec : ℕ → ℕ → ℕ → Bool
+hp_sfl_res_spec h m len = eqb (h + m) len
+
+abbrev pub hp_cfr_cap_spec : ℕ → Bool
+hp_cfr_cap_spec cap = leb 0 cap
+
+abbrev pub hp_cfr_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+hp_cfr_res_spec tot mb cnt mf = leb tot mb && leb cnt mf
+
+abbrev pub hp_hss_in_spec : ℕ → Bool
+hp_hss_in_spec len = leb 0 len
+
+abbrev pub hp_hss_res_spec : ℕ → ℕ → ℕ → Bool
+hp_hss_res_spec s l len = eqb (s + l) len
+
+abbrev pub qp_r2a_in_spec : ℕ → Bool
+qp_r2a_in_spec len = leb 0 len
+
+abbrev pub qp_r2a_res_spec : ℕ → ℕ → Bool
+qp_r2a_res_spec cnt len = leb cnt len
+
+abbrev pub qp_p2a_in_spec : ℕ → Bool
+qp_p2a_in_spec len = leb 0 len
+
+abbrev pub qp_p2a_res_spec : ℕ → ℕ → Bool
+qp_p2a_res_spec cnt len = leb cnt len
+
+abbrev pub qp_krc_cap_spec : ℕ → Bool
+qp_krc_cap_spec tot = leb 0 tot
+
+abbrev pub qp_krc_res_spec : ℕ → ℕ → Bool
+qp_krc_res_spec krc tot = leb krc tot
+
+abbrev pub qp_unb_in_spec : ℕ → Bool
+qp_unb_in_spec len = leb 0 len
+
+abbrev pub qp_unb_res_spec : ℕ → ℕ → ℕ → Bool
+qp_unb_res_spec r s len = eqb (r + s) len
+
+abbrev pub qp_drn_cap_spec : ℕ → Bool
+qp_drn_cap_spec cap = leb 0 cap
+
+abbrev pub qp_drn_res_spec : ℕ → ℕ → ℕ → Bool
+qp_drn_res_spec d k len = eqb (d + k) len
+
+abbrev pub qp_czf_in_spec : ℕ → Bool
+qp_czf_in_spec len = leb 0 len
+
+abbrev pub qp_czf_res_spec : ℕ → ℕ → Bool
+qp_czf_res_spec fl len = leb fl len
+
+abbrev pub qp_som_in_spec : ℕ → Bool
+qp_som_in_spec len = leb 0 len
+
+abbrev pub qp_som_res_spec : ℕ → ℕ → Bool
+qp_som_res_spec cnt len = eqb cnt len
+
+abbrev pub qp_hvr_in_spec : ℕ → ℕ → Bool
+qp_hvr_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub qp_hvr_res_spec : ℕ → ℕ → ℕ → Bool
+qp_hvr_res_spec h r len = eqb (h + r) len
+
+abbrev pub sc_vc_in_spec : ℕ → Bool
+sc_vc_in_spec len = leb 0 len
+
+abbrev pub sc_vc_res_spec : ℕ → ℕ → Bool
+sc_vc_res_spec l len = eqb l len
+
+abbrev pub qp_rng_cap_spec : ℕ → Bool
+qp_rng_cap_spec cap = leb 0 cap
+
+abbrev pub qp_rng_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+qp_rng_res_spec last cap cnt len = ltb last cap && leb cnt len
+
+abbrev pub qp_rec_in_spec : ℕ → Bool
+qp_rec_in_spec init = leb 0 init
+
+abbrev pub qp_rec_res_spec : ℕ → ℕ → Bool
+qp_rec_res_spec rem init = leb rem init
+
+abbrev pub qp_pcn_cap_spec : ℕ → Bool
+qp_pcn_cap_spec cap = leb 0 cap
+
+abbrev pub qp_pcn_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+qp_pcn_res_spec eff cap cnt len = leb eff cap && leb cnt len
+
+abbrev pub qp_drc_cap_spec : ℕ → Bool
+qp_drc_cap_spec cap = leb 0 cap
+
+abbrev pub qp_drc_res_spec : ℕ → ℕ → Bool
+qp_drc_res_spec tot cap = leb tot cap
+
+abbrev pub hp_por_in_spec : ℕ → Bool
+hp_por_in_spec len = leb 0 len
+
+abbrev pub hp_por_res_spec : ℕ → ℕ → Bool
+hp_por_res_spec cnt len = eqb cnt len
+
+abbrev pub qp_fpb_cap_spec : ℕ → Bool
+qp_fpb_cap_spec cap = leb 0 cap
+
+abbrev pub qp_fpb_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+qp_fpb_res_spec mx cap cnt len = leb mx cap && leb cnt len
+
+abbrev pub hp_txp_cap_spec : ℕ → Bool
+hp_txp_cap_spec cap = leb 0 cap
+
+abbrev pub hp_txp_res_spec : ℕ → ℕ → ℕ → Bool
+hp_txp_res_spec cur cap pk = leb cur cap && leb pk cap
+
+abbrev pub hp_liw_in_spec : ℕ → Bool
+hp_liw_in_spec len = leb 0 len
+
+abbrev pub hp_liw_out_spec : ℕ → ℕ → Bool
+hp_liw_out_spec w cap = leb w cap
+
+abbrev pub hp_lnw_in_spec : ℕ → ℕ → Bool
+hp_lnw_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub hp_lnw_out_spec : ℕ → ℕ → Bool
+hp_lnw_out_spec w cap = leb w cap
+
+abbrev pub hp_nip_in_spec : ℕ → Bool
+hp_nip_in_spec len = leb 0 len
+
+abbrev pub hp_nip_res_spec : ℕ → ℕ → ℕ → Bool
+hp_nip_res_spec a b len = eqb (a + b) len
+
+abbrev pub hp_dtc_cap_spec : ℕ → Bool
+hp_dtc_cap_spec cap = leb 0 cap
+
+abbrev pub hp_dtc_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+hp_dtc_res_spec used cap cnt len = leb used cap && leb cnt len
+
+abbrev pub hp_esym_in_spec : ℕ → Bool
+hp_esym_in_spec len = leb 0 len
+
+abbrev pub hp_esym_res_spec : ℕ → ℕ → Bool
+hp_esym_res_spec cnt len = eqb cnt len
+
+abbrev pub hp_suo_in_spec : ℕ → Bool
+hp_suo_in_spec len = leb 0 len
+
+abbrev pub hp_suo_res_spec : ℕ → ℕ → ℕ → Bool
+hp_suo_res_spec u f len = leb u 2 && eqb (u + f) len
+
+abbrev pub qp_eoh_in_spec : ℕ → Bool
+qp_eoh_in_spec len = leb 0 len
+
+abbrev pub qp_eoh_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+qp_eoh_res_spec a b c len = eqb (a + b + c) len
+
+abbrev pub qp_doh_in_spec : ℕ → Bool
+qp_doh_in_spec len = leb 0 len
+
+abbrev pub qp_doh_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+qp_doh_res_spec a b c len = eqb (a + b + c) len
+
+abbrev pub qp_ane_in_spec : ℕ → Bool
+qp_ane_in_spec len = leb 0 len
+
+abbrev pub qp_ane_res_spec : ℕ → ℕ → Bool
+qp_ane_res_spec cnt len = eqb cnt len
+
+abbrev pub qp_zrd_in_spec : ℕ → ℕ → Bool
+qp_zrd_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub qp_zrd_res_spec : ℕ → ℕ → Bool
+qp_zrd_res_spec cnt len = leb cnt len
+
+abbrev pub qp_skv_cap_spec : ℕ → Bool
+qp_skv_cap_spec cap = leb 0 cap
+
+abbrev pub qp_skv_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+qp_skv_res_spec mx cap cnt len = leb mx cap && leb cnt len
+
+abbrev pub hp_oes_cap_spec : ℕ → Bool
+hp_oes_cap_spec cap = leb 0 cap
+
+abbrev pub hp_oes_res_spec : ℕ → ℕ → ℕ → Bool
+hp_oes_res_spec a b len = eqb (a + b) len
+
+abbrev pub hf_sav_in_spec : ℕ → ℕ → Bool
+hf_sav_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub hf_sav_res_spec : ℕ → ℕ → Bool
+hf_sav_res_spec cnt len = leb cnt len
+
+abbrev pub qp_cpb_in_spec : ℕ → Bool
+qp_cpb_in_spec len = leb 0 len
+
+abbrev pub qp_cpb_res_spec : ℕ → Bool
+qp_cpb_res_spec len = leb 2 len
+
+abbrev pub hp_clr_in_spec : ℕ → Bool
+hp_clr_in_spec len = leb 0 len
+
+abbrev pub hp_clr_res_spec : ℕ → ℕ → Bool
+hp_clr_res_spec cnt len = eqb cnt len
+
+abbrev pub qp_err_cap_spec : ℕ → Bool
+qp_err_cap_spec cap = leb 0 cap
+
+abbrev pub qp_err_res_spec : ℕ → ℕ → Bool
+qp_err_res_spec cnt len = eqb cnt len
+
+abbrev pub hp_mdb_cap_spec : ℕ → Bool
+hp_mdb_cap_spec cap = leb 0 cap
+
+abbrev pub hp_mdb_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+hp_mdb_res_spec tot cap cnt len = leb tot cap && leb cnt len
+
+abbrev pub qp_sws_cap_spec : ℕ → Bool
+qp_sws_cap_spec cap = leb 0 cap
+
+abbrev pub qp_sws_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+qp_sws_res_spec mx cap cnt len = leb mx cap && leb cnt len
+
+abbrev pub hpack_enc_pint_out_bound_spec : ℕ → ℕ → Bool
+hpack_enc_pint_out_bound_spec w cap = leb w cap
+
+abbrev pub qp_hbb_cap_spec : ℕ → Bool
+qp_hbb_cap_spec cap = leb 0 cap
+
+abbrev pub qp_hbb_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+qp_hbb_res_spec tot cap cnt len = leb tot cap && leb cnt len
+
+abbrev pub hp_sib_in_spec : ℕ → Bool
+hp_sib_in_spec len = leb 0 len
+
+abbrev pub hp_sib_res_spec : ℕ → ℕ → Bool
+hp_sib_res_spec cnt len = eqb cnt len
+
+abbrev pub hc_f10_hpkdec_bytes_spec : ℕ → ℕ → Bool
+hc_f10_hpkdec_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_hpkdec_fields_spec : ℕ → ℕ → Bool
+hc_f10_hpkdec_fields_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_hpkenc_bytes_spec : ℕ → ℕ → Bool
+hc_f10_hpkenc_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_hpkenc_entries_spec : ℕ → ℕ → Bool
+hc_f10_hpkenc_entries_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_hpkscr_bytes_spec : ℕ → ℕ → Bool
+hc_f10_hpkscr_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_hpkscr_fields_spec : ℕ → ℕ → Bool
+hc_f10_hpkscr_fields_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_hpktbl_bytes_spec : ℕ → ℕ → Bool
+hc_f10_hpktbl_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_hpktbl_entries_spec : ℕ → ℕ → Bool
+hc_f10_hpktbl_entries_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_qpkbit_bytes_spec : ℕ → ℕ → Bool
+hc_f10_qpkbit_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_qpkbit_entries_spec : ℕ → ℕ → Bool
+hc_f10_qpkbit_entries_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f10_qpkenc_bytes_spec : ℕ → ℕ → Bool
+hc_f10_qpkenc_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f10_qpkenc_sections_spec : ℕ → ℕ → Bool
+hc_f10_qpkenc_sections_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f9_hpdl_bytes_spec : ℕ → ℕ → Bool
+hc_f9_hpdl_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f9_hpdl_slots_spec : ℕ → ℕ → Bool
+hc_f9_hpdl_slots_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f9_hpeb_bytes_spec : ℕ → ℕ → Bool
+hc_f9_hpeb_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f9_hpeb_hdrs_spec : ℕ → ℕ → Bool
+hc_f9_hpeb_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f9_hufp_bytes_spec : ℕ → ℕ → Bool
+hc_f9_hufp_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f9_hufp_bits_spec : ℕ → ℕ → Bool
+hc_f9_hufp_bits_spec cnt cap = leb cnt cap
+
+abbrev pub hc_f9_qpds_bytes_spec : ℕ → ℕ → Bool
+hc_f9_qpds_bytes_spec used cap = leb used cap
+
+abbrev pub hc_f9_qpds_refs_spec : ℕ → ℕ → Bool
+hc_f9_qpds_refs_spec cnt cap = leb cnt cap

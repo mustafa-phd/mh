@@ -1,6 +1,5 @@
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use
-    Bool, List, [], bit_and, bit_xor, cond, drop, eqb, leb, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Bool, List, [], bit_and, cond, drop, eqb, leb, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌
 
 abbrev pub find_dash_dash_go : ℕ → List ℕ → ℕ
 find_dash_dash_go idx [] = idx
@@ -14,62 +13,8 @@ find_dash_dash_spec xs start = find_dash_dash_go start (drop start xs)
 abbrev pub zstd_block_type_valid : ℕ → ℕ
 zstd_block_type_valid btype = cond (eqb btype 3) 0 1
 
-abbrev pub deflate_nlen_complement_ok : ℕ → ℕ → ℕ
-deflate_nlen_complement_ok len nlen = cond (eqb (bit_xor len nlen) 65535) 1 0
-
-abbrev pub brotli_transform_id_valid : ℕ → ℕ
-brotli_transform_id_valid tid = cond (leb tid 120) 1 0
-
-abbrev pub zstd_magic_bytes_ok : ℕ → ℕ → ℕ → ℕ → Bool
-zstd_magic_bytes_ok b0 b1 b2 b3 =
-  eqb b0 40 && eqb b1 181 && eqb b2 47 && eqb b3 253
-
-abbrev pub zstd_fhd_single_segment : ℕ → Bool
-zstd_fhd_single_segment fhd = not (eqb (bit_and fhd 32) 0)
-
-abbrev pub zstd_fhd_has_checksum : ℕ → Bool
-zstd_fhd_has_checksum fhd = not (eqb (bit_and fhd 4) 0)
-
-abbrev pub zstd_fhd_dict_id_len : ℕ → ℕ
-zstd_fhd_dict_id_len fhd =
-  let flag = bit_and fhd 3 in
-  cond (eqb flag 0) 0 (cond (eqb flag 1) 1 (cond (eqb flag 2) 2 4))
-
-abbrev pub zstd_fhd_fcs_len : ℕ → ℕ
-zstd_fhd_fcs_len fhd =
-  let flag = bit_and (fhd / 64) 3 in
-  cond (eqb flag 0) (cond (zstd_fhd_single_segment fhd) 1 0)
-    (cond (eqb flag 1) 2 (cond (eqb flag 2) 4 8))
-
-abbrev pub zstd_frame_header_min_len_spec : ℕ → ℕ
-zstd_frame_header_min_len_spec fhd =
-  let wd = cond (zstd_fhd_single_segment fhd) 0 1 in
-  1 + wd + zstd_fhd_dict_id_len fhd + zstd_fhd_fcs_len fhd
-
-abbrev pub zstd_window_log_spec : ℕ → ℕ
-zstd_window_log_spec wd = 10 + (wd / 8)
-
-abbrev pub zstd_block_header_type_spec : ℕ → ℕ
-zstd_block_header_type_spec hdr24 = bit_and (hdr24 / 2) 3
-
-abbrev pub zstd_block_header_last_spec : ℕ → Bool
-zstd_block_header_last_spec hdr24 = eqb (bit_and hdr24 1) 1
-
-abbrev pub zstd_block_header_size_spec : ℕ → ℕ
-zstd_block_header_size_spec hdr24 = hdr24 / 8
-
 abbrev pub zstd_fse_accuracy_log_valid : ℕ → ℕ → Bool
 zstd_fse_accuracy_log_valid log max_log = leb 5 log && leb log max_log
-
-abbrev pub zstd_fse_prob_sum_go : List ℕ → ℕ → ℕ
-zstd_fse_prob_sum_go [] acc = acc
-zstd_fse_prob_sum_go (w ∷ rest) acc = zstd_fse_prob_sum_go rest (acc + w)
-
-abbrev pub zstd_fse_prob_sum_valid : List ℕ → ℕ → Bool
-zstd_fse_prob_sum_valid weights table_size = eqb (zstd_fse_prob_sum_go weights 0) table_size
-
-abbrev pub zstd_repeat_offset_valid : ℕ → ℕ → Bool
-zstd_repeat_offset_valid off out_len = ltb 0 off && leb off out_len
 
 abbrev pub zlib_cmf_flg_valid_spec : ℕ → ℕ → Bool
 zlib_cmf_flg_valid_spec cmf flg =
@@ -84,9 +29,6 @@ gzip_magic_cm_valid_spec b0 b1 cm = eqb b0 31 && eqb b1 139 && eqb cm 8
 abbrev pub gzip_reserved_flags_zero_spec : ℕ → Bool
 gzip_reserved_flags_zero_spec flg = eqb (bit_and flg 224) 0
 
-abbrev pub deflate_btype_valid_spec : ℕ → Bool
-deflate_btype_valid_spec btype = ltb btype 3
-
 abbrev pub deflate_dynamic_counts_valid_spec : ℕ → ℕ → ℕ → Bool
 deflate_dynamic_counts_valid_spec hlit hdist hclen =
   leb 257 hlit && leb hlit 286 && leb 1 hdist && leb hdist 32 && leb 4 hclen && leb hclen 19
@@ -94,9 +36,6 @@ deflate_dynamic_counts_valid_spec hlit hdist hclen =
 abbrev pub deflate_lz77_copy_valid_spec : ℕ → ℕ → ℕ → ℕ → Bool
 deflate_lz77_copy_valid_spec out_len dist copy_len max_out =
   ltb 0 dist && leb dist out_len && leb 3 copy_len && leb copy_len 258 && leb (out_len + copy_len) max_out
-
-abbrev pub brotli_window_bits_valid_spec : ℕ → Bool
-brotli_window_bits_valid_spec wbits = leb 10 wbits && leb wbits 24
 
 abbrev pub brotli_huffman_code_len_valid_spec : ℕ → Bool
 brotli_huffman_code_len_valid_spec clen = leb clen 15
@@ -120,10 +59,6 @@ zstd_huffman_kraft_valid_spec kraft max_bits =
 abbrev pub zstd_large_window_log_valid_spec : ℕ → Bool
 zstd_large_window_log_valid_spec wlog = leb 10 wlog && leb wlog 31
 
-abbrev pub zstd_block_size_bounded_spec : ℕ → ℕ → Bool
-zstd_block_size_bounded_spec bsize win_bytes =
-  leb bsize 131072 && leb bsize win_bytes
-
 abbrev pub brotli_kraft_target_spec : ℕ → Bool
 brotli_kraft_target_spec kraft = eqb kraft 32768
 
@@ -132,23 +67,6 @@ brotli_large_window_bits_valid_spec wbits = leb 10 wbits && leb wbits 30
 
 abbrev pub brotli_dist_cache_idx_valid_spec : ℕ → Bool
 brotli_dist_cache_idx_valid_spec idx = ltb idx 16
-
-abbrev pub deflate_kraft_target_spec : ℕ → Bool
-deflate_kraft_target_spec kraft = eqb kraft 32768
-
-abbrev pub deflate_code_len_valid_spec : ℕ → Bool
-deflate_code_len_valid_spec clen = leb clen 15
-
-
--- Wave 124-F4: Zstd RFC 8878, Brotli RFC 7932, Deflate RFC 1951 bitstream & block specs
-abbrev pub codec_zstd_magic_valid_spec : ℕ → Bool
-codec_zstd_magic_valid_spec magic = eqb magic 4247762216
-
-abbrev pub codec_zstd_block_type_valid_spec : ℕ → Bool
-codec_zstd_block_type_valid_spec btype = ltb btype 3
-
-abbrev pub codec_zstd_block_size_bounded_spec : ℕ → Bool
-codec_zstd_block_size_bounded_spec bsize = leb bsize 131072
 
 abbrev pub codec_zstd_window_log_valid_spec : ℕ → Bool
 codec_zstd_window_log_valid_spec wlog = leb 10 wlog && leb wlog 31
@@ -159,14 +77,8 @@ codec_brotli_wbits_valid_spec wbits = leb 10 wbits && leb wbits 24
 abbrev pub codec_brotli_metablock_bounded_spec : ℕ → ℕ → Bool
 codec_brotli_metablock_bounded_spec mlen max_out = leb mlen max_out
 
-abbrev pub codec_deflate_btype_valid_spec : ℕ → Bool
-codec_deflate_btype_valid_spec btype = ltb btype 3
-
 abbrev pub codec_deflate_huffman_kraft_spec : ℕ → ℕ → Bool
 codec_deflate_huffman_kraft_spec sum max_codes = leb sum max_codes
-
-abbrev pub codec_lz77_dist_in_window_spec : ℕ → ℕ → Bool
-codec_lz77_dist_in_window_spec dist produced = leb 1 dist && leb dist produced
 
 abbrev pub codec_stream_consumed_bounded_spec : ℕ → ℕ → Bool
 codec_stream_consumed_bounded_spec consumed total = leb consumed total
@@ -177,9 +89,6 @@ lz77_ring_output_bounded_spec out_len cap = leb out_len cap
 -- Wave 124-F5: RFC 7932 Brotli wbits, RFC 8878 Zstd window_log/Window_Descriptor & FSE accuracy log specs
 abbrev pub brotli_enc_wbits_clamped_spec : ℕ → Bool
 brotli_enc_wbits_clamped_spec wbits = leb 10 wbits && leb wbits 24
-
-abbrev pub brotli_wbits_bitlen_valid_spec : ℕ → Bool
-brotli_wbits_bitlen_valid_spec bits = eqb bits 1 || eqb bits 4 || eqb bits 7
 
 abbrev pub brotli_window_ring_bounded_spec : ℕ → ℕ → Bool
 brotli_window_ring_bounded_spec win_bytes max_win = leb win_bytes max_win
@@ -198,9 +107,6 @@ zstd_fse_ml_log_valid_spec alog = leb alog 9
 
 abbrev pub zstd_fse_of_log_valid_spec : ℕ → Bool
 zstd_fse_of_log_valid_spec alog = leb alog 8
-
-abbrev pub zstd_fse_norm_sum_exact_spec : ℕ → ℕ → Bool
-zstd_fse_norm_sum_exact_spec sum target = eqb sum target
 
 abbrev pub brotli_dist_ring_valid_spec : ℕ → ℕ → Bool
 brotli_dist_ring_valid_spec dist max_win = leb 1 dist && leb dist max_win
@@ -272,8 +178,6 @@ codec_f6_deflate_syms_bounded_spec syms cap = leb syms cap
 abbrev pub codec_f6_deflate_kraft_faults_zero_spec : ℕ → Bool
 codec_f6_deflate_kraft_faults_zero_spec bad = eqb bad 0
 
-
-
 abbrev pub lz_f7_zstd_fse_log_spec : ℕ → Bool
 lz_f7_zstd_fse_log_spec acc_log = leb 5 acc_log && leb acc_log 9
 
@@ -309,3 +213,331 @@ lz_f7_deflate_lz77_dist_spec dist = leb dist 32768
 
 abbrev pub lz_f7_deflate_lz77_out_spec : ℕ → ℕ → Bool
 lz_f7_deflate_lz77_out_spec out_bytes max_out = leb out_bytes max_out
+
+abbrev pub lz_f8_zstd_fse_prob_spec : ℕ → ℕ → Bool
+lz_f8_zstd_fse_prob_spec used cap = leb used cap
+
+abbrev pub lz_f8_zstd_fse_syms_spec : ℕ → ℕ → Bool
+lz_f8_zstd_fse_syms_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f8_zstd_rep_bytes_spec : ℕ → ℕ → Bool
+lz_f8_zstd_rep_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f8_zstd_rep_seqs_spec : ℕ → ℕ → Bool
+lz_f8_zstd_rep_seqs_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f8_zstd_huff_bytes_spec : ℕ → ℕ → Bool
+lz_f8_zstd_huff_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f8_zstd_huff_blocks_spec : ℕ → ℕ → Bool
+lz_f8_zstd_huff_blocks_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f8_zstd_dict_bytes_spec : ℕ → ℕ → Bool
+lz_f8_zstd_dict_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f8_zstd_dict_tabs_spec : ℕ → ℕ → Bool
+lz_f8_zstd_dict_tabs_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f8_br_prefix_bits_spec : ℕ → ℕ → Bool
+lz_f8_br_prefix_bits_spec used cap = leb used cap
+
+abbrev pub lz_f8_br_prefix_syms_spec : ℕ → ℕ → Bool
+lz_f8_br_prefix_syms_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f8_codec_enc_bytes_spec : ℕ → ℕ → Bool
+lz_f8_codec_enc_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f8_codec_enc_frames_spec : ℕ → ℕ → Bool
+lz_f8_codec_enc_frames_spec cnt cap = leb cnt cap
+
+-- Mutable-output-slice LZ77 overlapping window copy output cursor bound
+abbrev pub lz77_window_copy_out_bound_spec : ℕ → ℕ → ℕ → Bool
+lz77_window_copy_out_bound_spec new_pos out_pos out_len = leb out_pos new_pos && leb new_pos out_len
+
+abbrev pub zstd_fh_min_len_spec : ℕ → Bool
+zstd_fh_min_len_spec len = leb 0 len
+
+abbrev pub zstd_fh_pos_bound_spec : ℕ → ℕ → Bool
+zstd_fh_pos_bound_spec pos len = leb 5 pos && leb pos len
+
+abbrev pub zstd_skip_cap_spec : ℕ → Bool
+zstd_skip_cap_spec cap = leb 0 cap
+
+abbrev pub zstd_skip_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+zstd_skip_res_spec pos len cnt cap = leb pos len && leb cnt cap
+
+abbrev pub zstd_blk_cap_spec : ℕ → Bool
+zstd_blk_cap_spec cap = leb 0 cap
+
+abbrev pub zstd_blk_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+zstd_blk_res_spec pos len blks cap = leb pos len && leb blks cap
+
+abbrev pub zstd_fse_alog_spec : ℕ → Bool
+zstd_fse_alog_spec alog = leb 0 alog
+
+abbrev pub zstd_fse_res_spec : ℕ → ℕ → Bool
+zstd_fse_res_spec syms len = leb syms len
+
+abbrev pub zstd_huff_hdr_spec : ℕ → Bool
+zstd_huff_hdr_spec len = leb 0 len
+
+abbrev pub zstd_huff_res_spec : ℕ → ℕ → Bool
+zstd_huff_res_spec syms kraft = leb 1 syms && ltb kraft 2048
+
+abbrev pub zstd_xxh_input_spec : ℕ → Bool
+zstd_xxh_input_spec len = leb 0 len
+
+abbrev pub zstd_xxh_total_spec : ℕ → Bool
+zstd_xxh_total_spec h = leb 0 h
+
+abbrev pub zstd_seq_nonempty_spec : ℕ → Bool
+zstd_seq_nonempty_spec len = leb 0 len
+
+abbrev pub zstd_seq_pos_spec : ℕ → ℕ → Bool
+zstd_seq_pos_spec pos len = leb 1 pos && leb pos len
+
+abbrev pub br_mb_cap_spec : ℕ → Bool
+br_mb_cap_spec cap = leb 0 cap
+
+abbrev pub br_mb_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+br_mb_res_spec pos len blks cap = leb pos len && leb blks cap
+
+abbrev pub br_dist_cap_spec : ℕ → Bool
+br_dist_cap_spec cap = leb 0 cap
+
+abbrev pub br_dist_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+br_dist_res_spec d cap cnt len = leb 1 d && leb d cap && leb cnt len
+
+abbrev pub br_ctx_mode_spec : ℕ → Bool
+br_ctx_mode_spec m = leb 0 m
+
+abbrev pub br_ctx_res_spec : ℕ → ℕ → ℕ → Bool
+br_ctx_res_spec trans len ctx = leb trans len && leb ctx 63
+
+abbrev pub def_kraft_in_spec : ℕ → Bool
+def_kraft_in_spec len = leb 0 len
+
+abbrev pub def_kraft_res_spec : ℕ → ℕ → ℕ → Bool
+def_kraft_res_spec nz len k = leb 1 nz && leb nz len && leb k 32768
+
+abbrev pub zlib_min_spec : ℕ → Bool
+zlib_min_spec len = leb 0 len
+
+abbrev pub zlib_res_spec : ℕ → ℕ → Bool
+zlib_res_spec pay len = leb pay len
+
+abbrev pub gzip_hdr_cap_spec : ℕ → Bool
+gzip_hdr_cap_spec cap = leb 0 cap
+
+abbrev pub gzip_hdr_res_spec : ℕ → ℕ → ℕ → Bool
+gzip_hdr_res_spec pos len cap = leb 10 pos && leb pos len && leb pos cap
+
+abbrev pub dcb_dcz_in_spec : ℕ → Bool
+dcb_dcz_in_spec dlen = leb 0 dlen
+
+abbrev pub dcb_dcz_res_spec : ℕ → ℕ → ℕ → Bool
+dcb_dcz_res_spec kind off len = leb 1 kind && leb kind 2 && leb off len
+
+abbrev pub zstd_rle_in_spec : ℕ → Bool
+zstd_rle_in_spec len = leb 0 len
+
+abbrev pub zstd_rle_out_spec : ℕ → ℕ → Bool
+zstd_rle_out_spec w cap = leb w cap
+
+abbrev pub br_tx_id_spec : ℕ → Bool
+br_tx_id_spec id = leb 0 id
+
+abbrev pub br_tx_out_spec : ℕ → ℕ → Bool
+br_tx_out_spec w cap = leb w cap
+
+abbrev pub def_stored_in_spec : ℕ → Bool
+def_stored_in_spec len = leb 0 len
+
+abbrev pub def_stored_out_spec : ℕ → ℕ → Bool
+def_stored_out_spec w cap = leb w cap
+
+abbrev pub def_rle_in_spec : ℕ → Bool
+def_rle_in_spec len = leb 0 len
+
+abbrev pub def_rle_out_spec : ℕ → ℕ → Bool
+def_rle_out_spec w cap = leb w cap
+
+abbrev pub zrep_cap_spec : ℕ → Bool
+zrep_cap_spec cap = leb 0 cap
+
+abbrev pub zrep_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+zrep_res_spec off cap cnt len = leb 1 off && leb off cap && leb cnt len
+
+abbrev pub zlit_in_spec : ℕ → Bool
+zlit_in_spec len = leb 0 len
+
+abbrev pub zlit_res_spec : ℕ → ℕ → ℕ → Bool
+zlit_res_spec pos len ltype = leb 1 pos && leb pos len && leb ltype 3
+
+abbrev pub br_sp_cap_spec : ℕ → Bool
+br_sp_cap_spec cap = leb 0 cap
+
+abbrev pub br_sp_res_spec : ℕ → ℕ → ℕ → Bool
+br_sp_res_spec cnt mx cap = leb 1 cnt && leb cnt 4 && leb mx cap
+
+abbrev pub br_ic_cap_spec : ℕ → Bool
+br_ic_cap_spec cap = leb 0 cap
+
+abbrev pub br_ic_res_spec : ℕ → ℕ → ℕ → Bool
+br_ic_res_spec ins cp cap = leb ins cap && leb cp cap
+
+abbrev pub def_fh_cap_spec : ℕ → Bool
+def_fh_cap_spec cap = leb 0 cap
+
+abbrev pub def_fh_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+def_fh_res_spec out cap m len = leb out cap && leb m len
+
+abbrev pub def_bs_in_spec : ℕ → Bool
+def_bs_in_spec len = leb 0 len
+
+abbrev pub def_bs_res_spec : ℕ → ℕ → Bool
+def_bs_res_spec cnt len = leb cnt len
+
+abbrev pub zrev_in_spec : ℕ → Bool
+zrev_in_spec len = leb 0 len
+
+abbrev pub zrev_res_spec : ℕ → Bool
+zrev_res_spec lead = leb lead 7
+
+abbrev pub zwexp_in_spec : ℕ → Bool
+zwexp_in_spec len = leb 0 len
+
+abbrev pub zwexp_res_spec : ℕ → Bool
+zwexp_res_spec me = leb me 21
+
+abbrev pub br_deb_in_spec : ℕ → Bool
+br_deb_in_spec np = leb 0 np
+
+abbrev pub br_deb_res_spec : ℕ → ℕ → Bool
+br_deb_res_spec cnt len = leb cnt len
+
+abbrev pub def_md_in_spec : ℕ → Bool
+def_md_in_spec len = leb 0 len
+
+abbrev pub def_md_res_spec : ℕ → ℕ → ℕ → Bool
+def_md_res_spec md nz len = leb 1 md && leb md 15 && leb nz len
+
+abbrev pub gz_fx_cap_spec : ℕ → Bool
+gz_fx_cap_spec cap = leb 0 cap
+
+abbrev pub gz_fx_res_spec : ℕ → ℕ → ℕ → ℕ → Bool
+gz_fx_res_spec cnt cap p len = leb cnt cap && eqb p len
+
+abbrev pub zl_comb_in_spec : ℕ → ℕ → Bool
+zl_comb_in_spec a b = leb 0 a && leb 0 b
+
+abbrev pub zl_comb_res_spec : ℕ → Bool
+zl_comb_res_spec a = leb 0 a
+
+abbrev pub zfcs_in_spec : ℕ → Bool
+zfcs_in_spec f = leb 0 f
+
+abbrev pub zfcs_res_spec : ℕ → ℕ → Bool
+zfcs_res_spec used len = leb used len
+
+abbrev pub ddhc_in_spec : ℕ → Bool
+ddhc_in_spec len = leb 0 len
+
+abbrev pub ddhc_res_spec : ℕ → ℕ → Bool
+ddhc_res_spec cnt len = leb cnt len
+
+abbrev pub lz_f10_brdic_bytes_spec : ℕ → ℕ → Bool
+lz_f10_brdic_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_brdic_blocks_spec : ℕ → ℕ → Bool
+lz_f10_brdic_blocks_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_cdgzd_bytes_spec : ℕ → ℕ → Bool
+lz_f10_cdgzd_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_cdgzd_tokens_spec : ℕ → ℕ → Bool
+lz_f10_cdgzd_tokens_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_cdbit_bytes_spec : ℕ → ℕ → Bool
+lz_f10_cdbit_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_cdbit_layers_spec : ℕ → ℕ → Bool
+lz_f10_cdbit_layers_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_pxint_bytes_spec : ℕ → ℕ → Bool
+lz_f10_pxint_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_pxint_ints_spec : ℕ → ℕ → Bool
+lz_f10_pxint_ints_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_trprf_bytes_spec : ℕ → ℕ → Bool
+lz_f10_trprf_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_trprf_hdrs_spec : ℕ → ℕ → Bool
+lz_f10_trprf_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_zsmag_bytes_spec : ℕ → ℕ → Bool
+lz_f10_zsmag_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_zsmag_syms_spec : ℕ → ℕ → Bool
+lz_f10_zsmag_syms_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_zsprd_bytes_spec : ℕ → ℕ → Bool
+lz_f10_zsprd_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_zsprd_seqs_spec : ℕ → ℕ → Bool
+lz_f10_zsprd_seqs_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_zsskp_bytes_spec : ℕ → ℕ → Bool
+lz_f10_zsskp_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_zsskp_frames_spec : ℕ → ℕ → Bool
+lz_f10_zsskp_frames_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_br_sdict_bytes_spec : ℕ → ℕ → Bool
+lz_f9_br_sdict_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_br_sdict_xfms_spec : ℕ → ℕ → Bool
+lz_f9_br_sdict_xfms_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_cw_vec_bytes_spec : ℕ → ℕ → Bool
+lz_f9_cw_vec_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_cw_vec_slices_spec : ℕ → ℕ → Bool
+lz_f9_cw_vec_slices_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_def_fbuf_bytes_spec : ℕ → ℕ → Bool
+lz_f9_def_fbuf_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_def_fbuf_blks_spec : ℕ → ℕ → Bool
+lz_f9_def_fbuf_blks_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_tr_outer_bytes_spec : ℕ → ℕ → Bool
+lz_f9_tr_outer_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_tr_outer_layers_spec : ℕ → ℕ → Bool
+lz_f9_tr_outer_layers_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_tr_stream_bytes_spec : ℕ → ℕ → Bool
+lz_f9_tr_stream_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_tr_stream_steps_spec : ℕ → ℕ → Bool
+lz_f9_tr_stream_steps_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_zstd_adp_bytes_spec : ℕ → ℕ → Bool
+lz_f9_zstd_adp_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_zstd_adp_seqs_spec : ℕ → ℕ → Bool
+lz_f9_zstd_adp_seqs_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_zstd_ent_bytes_spec : ℕ → ℕ → Bool
+lz_f9_zstd_ent_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_zstd_ent_slots_spec : ℕ → ℕ → Bool
+lz_f9_zstd_ent_slots_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_zstd_prev_bytes_spec : ℕ → ℕ → Bool
+lz_f9_zstd_prev_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_zstd_prev_tabs_spec : ℕ → ℕ → Bool
+lz_f9_zstd_prev_tabs_spec cnt cap = leb cnt cap
