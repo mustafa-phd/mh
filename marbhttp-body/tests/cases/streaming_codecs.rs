@@ -1674,3 +1674,187 @@ fn codec_writer_write_vectored_coalesces_slices_and_reuses_staging_buf() {
         assert_eq!(codec_all(GzipDecoder::new(), &inner.buf).unwrap(), expected);
     }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn codec_writer_wouldblock_retains_pending_bytes_and_small_4k_streaming_roundtrips() {
+    use marbhttp_body::codec::{CodecWriter, CompressionLevel, IdentityCodec, StreamCodec};
+    use std::io::{ErrorKind, Write};
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct WouldBlockWriter {
+        out: Vec<u8>,
+        step: usize,
+        max_per_write: usize,
+        block_enabled: Rc<Cell<bool>>,
+    }
+    impl WouldBlockWriter {
+        fn new(max_per_write: usize, block_enabled: Rc<Cell<bool>>) -> Self {
+            Self { out: Vec::new(), step: 0, max_per_write, block_enabled }
+        }
+    }
+    impl Write for WouldBlockWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.step += 1;
+            if self.block_enabled.get() && self.step % 2 == 1 {
+                return Err(std::io::Error::new(ErrorKind::WouldBlock, "would block"));
+            }
+            let n = if self.block_enabled.get() { buf.len().min(self.max_per_write) } else { buf.len() };
+            self.out.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.step += 1;
+            if self.block_enabled.get() && self.step % 2 == 1 {
+                return Err(std::io::Error::new(ErrorKind::WouldBlock, "flush would block"));
+            }
+            Ok(())
+        }
+    }
+
+    fn write_all_nonblocking<W: Write>(w: &mut W, mut data: &[u8]) {
+        while !data.is_empty() {
+            match w.write(data) {
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("unexpected write error: {e}"),
+            }
+        }
+    }
+    fn flush_nonblocking<W: Write>(w: &mut W) {
+        loop {
+            match w.flush() {
+                Ok(()) => return,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("unexpected flush error: {e}"),
+            }
+        }
+    }
+    fn finish_after_flush<C: StreamCodec>(cw: CodecWriter<WouldBlockWriter, C, 256>, block_enabled: &Cell<bool>) -> Vec<u8> {
+        block_enabled.set(false);
+        cw.finish().unwrap().out
+    }
+
+    // Build a 4 KiB compressible payload.
+    let mut payload = Vec::with_capacity(4096);
+    while payload.len() < 4096 {
+        payload.extend_from_slice(b"{\"wave\":\"126-D\",\"streaming\":true,\"fast_path\":4096,\"ok\":1}\n");
+    }
+    payload.truncate(4096);
+
+    // IdentityCodec non-blocking write + flush preserves every byte.
+    let blk = Rc::new(Cell::new(true));
+    let mut id_w = CodecWriter::<_, _, 256>::new(WouldBlockWriter::new(17, Rc::clone(&blk)), IdentityCodec::new());
+    write_all_nonblocking(&mut id_w, &payload);
+    flush_nonblocking(&mut id_w);
+    assert_eq!(finish_after_flush(id_w, &blk), payload);
+
+    #[cfg(feature = "deflate")]
+    {
+        use marbhttp_body::codec::{DeflateEncoder, GzipDecoder, GzipEncoder};
+        // 4 KiB multi-chunk streaming via CodecWriter hits lazy oneshot path and round-trips cleanly.
+        let mut gz = CodecWriter::<_, _, 8192>::new(Vec::new(), GzipEncoder::with_level(CompressionLevel::Default));
+        gz.write_all(&payload[..1500]).unwrap();
+        gz.write_all(&payload[1500..3000]).unwrap();
+        gz.write_all(&payload[3000..]).unwrap();
+        let wire = gz.finish().unwrap();
+        assert_eq!(codec_all(GzipDecoder::new(), &wire).unwrap(), payload);
+
+        // Non-blocking WouldBlock during DeflateEncoder/GzipEncoder streaming write/flush drops zero bytes.
+        let blk_d = Rc::new(Cell::new(true));
+        let mut wb = CodecWriter::<_, _, 256>::new(WouldBlockWriter::new(19, Rc::clone(&blk_d)), DeflateEncoder::with_level(CompressionLevel::Fast));
+        write_all_nonblocking(&mut wb, &payload);
+        flush_nonblocking(&mut wb);
+        let wire_d = finish_after_flush(wb, &blk_d);
+        assert_eq!(codec_all(marbhttp_body::codec::DeflateDecoder::new(), &wire_d).unwrap(), payload);
+
+        let blk_g = Rc::new(Cell::new(true));
+        let mut enc_clean = CodecWriter::<_, _, 256>::new(WouldBlockWriter::new(13, Rc::clone(&blk_g)), GzipEncoder::with_level(CompressionLevel::Fast));
+        write_all_nonblocking(&mut enc_clean, &payload[..2048]);
+        flush_nonblocking(&mut enc_clean);
+        write_all_nonblocking(&mut enc_clean, &payload[2048..]);
+        flush_nonblocking(&mut enc_clean);
+        let wire2 = finish_after_flush(enc_clean, &blk_g);
+        assert_eq!(codec_all(GzipDecoder::new(), &wire2).unwrap(), payload);
+    }
+
+    #[cfg(feature = "zstd")]
+    {
+        use marbhttp_body::codec::{ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary};
+        let mut zs = CodecWriter::<_, _, 8192>::new(Vec::new(), ZstdEncoder::with_level(CompressionLevel::Default));
+        zs.write_all(&payload[..2048]).unwrap();
+        zs.write_all(&payload[2048..]).unwrap();
+        let wire = zs.finish().unwrap();
+        assert_eq!(codec_all(ZstdDecoder::new(), &wire).unwrap(), payload);
+
+        // Small dictionary stream via CodecWriter.
+        let dict_bytes = b"{\"wave\":\"126-D\",\"streaming\":true,\"fast_path\":4096,\"ok\":1}\n";
+        let enc_dict = ZstdEncoderDictionary::new(dict_bytes).unwrap();
+        let dec_dict = ZstdDecoderDictionary::new(dict_bytes).unwrap();
+        let mut zsd = CodecWriter::<_, _, 8192>::new(Vec::new(), ZstdEncoder::with_level(CompressionLevel::Default).with_dictionary(enc_dict));
+        zsd.write_all(&payload[..2048]).unwrap();
+        zsd.write_all(&payload[2048..]).unwrap();
+        let wire_d = zsd.finish().unwrap();
+        assert_eq!(codec_all(ZstdDecoder::with_dictionary(dec_dict), &wire_d).unwrap(), payload);
+    }
+
+    #[cfg(feature = "brotli")]
+    {
+        use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder};
+        let mut br = CodecWriter::<_, _, 8192>::new(Vec::new(), BrotliEncoder::with_level(CompressionLevel::Default));
+        br.write_all(&payload[..2048]).unwrap();
+        br.write_all(&payload[2048..]).unwrap();
+        let wire = br.finish().unwrap();
+        assert_eq!(codec_all(BrotliDecoder::new(), &wire).unwrap(), payload);
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn codec_body_next_frame_into_fallible_clears_buffer_on_error() {
+    use marbhttp_body::body::{Body, BodyFrame};
+    use marbhttp_body::codec::{CodecBody, CodecBodyError, IdentityCodec};
+
+    struct FailBody;
+    impl Body for FailBody {
+        type Data = Vec<u8>;
+        type Trailers = ();
+        type Error = &'static str;
+        fn next_frame(&mut self) -> Result<Option<BodyFrame<Self::Data, Self::Trailers>>, Self::Error> {
+            Err("boom")
+        }
+    }
+
+    let mut cb = CodecBody::<_, _, 8192>::new(FailBody, IdentityCodec::new());
+    let mut out = Vec::new();
+    let err = cb.next_frame_into_fallible(&mut out).unwrap_err();
+    assert_eq!(err, CodecBodyError::Inner("boom"));
+    assert!(out.is_empty(), "caller buffer must not be polluted with 8 KiB of zeroes on error");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn body_reader_coalesces_64_small_chunks_and_body_writer_small_vectored_roundtrips() {
+    use marbhttp_body::{BodyConfig, BodyDecoder, BodyEncoder, BodyReader, BodyWriter, Framing};
+    use std::io::{Cursor, IoSlice, Write};
+
+    // 64 small chunks via BodyWriter::write_vectored (hits stack coalescing fast path).
+    let mut bw = BodyWriter::new(Vec::new(), BodyEncoder::new(Framing::Chunked));
+    let mut expected = Vec::new();
+    for i in 0..64u8 {
+        let a = [b'A' + (i % 26); 8];
+        let b = [b'0' + (i % 10); 8];
+        expected.extend_from_slice(&a);
+        expected.extend_from_slice(&b);
+        assert_eq!(bw.write_vectored(&[IoSlice::new(&a), IoSlice::new(&[]), IoSlice::new(&b)]).unwrap(), 16);
+    }
+    let wire = bw.finish().unwrap();
+
+    // Collect all 64 small chunks via BodyReader::collect_bounded (hits single-pass coalesce_chunked_into).
+    let mut br = BodyReader::<_, _, 4096>::new(Cursor::new(wire.as_slice()), BodyDecoder::new(Framing::Chunked, BodyConfig::new()).unwrap());
+    let collected = br.collect_bounded(4096).unwrap();
+    assert_eq!(collected.body, expected);
+    assert!(collected.trailers.is_empty());
+}
