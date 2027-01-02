@@ -397,19 +397,6 @@ struct PrefixTreeSlot {
     single_sym: u16,
 }
 const EMPTY_PREFIX_TREE_SLOT: PrefixTreeSlot = PrefixTreeSlot { fast_off: 0, sub_off: 0, fast_mask: 0, single_sym: u16::MAX };
-#[inline(always)]
-fn fill_fast_entries(fast: &mut [u16], entry: u16, l: usize, rev: u16) {
-    let (step, mut p, len) = (1usize << l, usize::from(rev), fast.len());
-    let step4 = step << 2;
-    while p + step4 <= len {
-        (fast[p], fast[p + step], fast[p + step * 2], fast[p + step * 3]) = (entry, entry, entry, entry);
-        p += step4;
-    }
-    while p < len {
-        fast[p] = entry;
-        p += step;
-    }
-}
 fn build_simple_entries(syms: &[u16; 4], n: usize, tree_select: u32) -> ([u16; 8], usize) {
     let mut out = [0u16; 8];
     match n {
@@ -491,7 +478,7 @@ fn build_prefix_slot_from_packed(arena: &mut Vec<u16>, arena_pos: &mut usize, ma
             let (sym, len) = (pk >> 4, (pk & 0xF) as u8);
             let (l, rev) = (usize::from(len), bit_rev_u16(next_code[usize::from(len)], len));
             next_code[l] += 1;
-            fill_fast_entries(fast, (u16::from(len) << 11) | sym, l, rev);
+            super::fill_huff_stride(fast, (u16::from(len) << 11) | sym, l, rev);
         }
         return Ok(PrefixTreeSlot { fast_off: fast_off as u32, sub_off: 0, fast_mask: (fast_size - 1) as u16, single_sym: u16::MAX });
     }
@@ -502,7 +489,7 @@ fn build_prefix_slot_from_packed(arena: &mut Vec<u16>, arena_pos: &mut usize, ma
         let (l, rev) = (usize::from(len), bit_rev_u16(next_code[usize::from(len)], len));
         next_code[l] += 1;
         if l <= BR_FAST_BITS {
-            fill_fast_entries(&mut arena[fast_off..fast_off + fast_size], (u16::from(len) << 11) | sym, l, rev);
+            super::fill_huff_stride(&mut arena[fast_off..fast_off + fast_size], (u16::from(len) << 11) | sym, l, rev);
         } else {
             let p = fast_off + (usize::from(rev) & BR_FAST_MASK);
             arena[p] = arena[p].max(u16::from(len - BR_FAST_BITS as u8));
@@ -537,7 +524,7 @@ fn build_prefix_slot_from_packed(arena: &mut Vec<u16>, arena_pos: &mut usize, ma
     Ok(PrefixTreeSlot { fast_off: fast_off as u32, sub_off: sub_base as u32, fast_mask: (fast_size - 1) as u16, single_sym: u16::MAX })
 }
 fn build_prefix_slot_from_lengths(arena: &mut Vec<u16>, arena_pos: &mut usize, st: &ComplexSymLenState, nz_packed: &[u16; 704]) -> Result<PrefixTreeSlot, CE> {
-    let next_code = canonical_next_codes(&st.bl_count, usize::from(st.max_bits));
+    let next_code = super::canonical_next_codes(&st.bl_count, usize::from(st.max_bits));
     build_prefix_slot_from_packed(arena, arena_pos, st.max_bits, &nz_packed[..st.non_zero], next_code)
 }
 /// Two-level compact 16-bit canonical LSB-first Huffman table for RFC 7932 prefix codes (up to 15-bit codes, up to 704 symbols).
@@ -813,16 +800,8 @@ fn advance_cl_repeat(cur_sym: usize, alphabet: usize, repeat_prev: Option<u8>, c
     }
     Ok(delta)
 }
-#[inline(always)]
-fn canonical_next_codes<const N: usize>(bl_count: &[u16; N], max_bits: usize) -> [u16; N] {
-    let (mut next_code, mut code) = ([0u16; N], 0u16);
-    for b in 1..=max_bits {
-        code = code.wrapping_add(bl_count[b - 1]) << 1;
-        next_code[b] = code;
-    }
-    next_code
-}
 /// Compact stack-allocated fast LUT for RFC 7932 code-length prefix codes (max 5 bits, 32 entries).
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 struct ClFastTable {
     fast: [u16; 32],
@@ -846,7 +825,7 @@ impl ClFastTable {
                 (bl_count[usize::from(l)], max_cl) = (bl_count[usize::from(l)] + 1, max_cl.max(usize::from(l)));
             }
         }
-        let mut next_code = canonical_next_codes(&bl_count, max_cl);
+        let mut next_code = super::canonical_next_codes(&bl_count, max_cl);
         let cl_size = 1usize << max_cl;
         self.mask = cl_size - 1;
         for (sym, &len) in cl_lens.iter().enumerate() {
@@ -854,7 +833,7 @@ impl ClFastTable {
                 let l = usize::from(len);
                 let rev = bit_rev_u16(next_code[l], len);
                 next_code[l] += 1;
-                fill_fast_entries(&mut self.fast[..cl_size], (u16::from(len) << 11) | (sym as u16), l, rev);
+                super::fill_huff_stride(&mut self.fast[..cl_size], (u16::from(len) << 11) | (sym as u16), l, rev);
             }
         }
     }
@@ -2592,7 +2571,7 @@ fn write_prefix_code<W: super::BitOut>(bw: &mut LsbBitWriter<'_, W>, lens: &[u8]
         }
     }
 }
-static INSERT_SMALL_CODE: [u8; 130] = {
+static INSERT_SMALL_CODE: Aligned64<[u8; 130]> = Aligned64({
     let mut lut = [0u8; 130];
     let mut v = 0usize;
     while v < 130 {
@@ -2604,8 +2583,8 @@ static INSERT_SMALL_CODE: [u8; 130] = {
         v += 1;
     }
     lut
-};
-static COPY_SMALL_CODE: [u8; 132] = {
+});
+static COPY_SMALL_CODE: Aligned64<[u8; 132]> = Aligned64({
     let mut lut = [0u8; 132];
     let mut v = 0usize;
     while v < 132 {
@@ -2618,7 +2597,7 @@ static COPY_SMALL_CODE: [u8; 132] = {
         v += 1;
     }
     lut
-};
+});
 #[inline(always)]
 fn find_insert_code(ins: usize) -> (usize, u32, u8) {
     let code = if ins < 130 {
@@ -2763,6 +2742,7 @@ fn push_br_static_dict_cmd(cmds: &mut Vec<BrCmd>, anchor: usize, pos: usize, (cl
     cmds.push(BrCmd { lit_start: anchor as u32, ins_len: ins_len as u32, ins_ex, dist_ex, iac, copy_ex: copy_ex as u16, dcode, ins_nb, copy_nb, dist_nb });
 }
 /// Single contiguous heap-allocated scratch buffer for Brotli Huffman tree building and context modeling.
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 struct BrotliHuffScratch {
     lit_freqs: [u32; 256],
@@ -2942,8 +2922,14 @@ impl BrotliStaticDictIndex {
         best
     }
 }
-/// Compile-time static dictionary lookup index in pure `.rodata` (eliminates per-encoder 32 KiB rebuilds).
-static BROTLI_STATIC_DICT_INDEX: Aligned64<BrotliStaticDictIndex> = Aligned64(BrotliStaticDictIndex::build());
+/// Lazily initialized static dictionary lookup index (zero `.rodata` footprint for decode-only and lean builds).
+#[cfg(feature = "std")]
+static BROTLI_STATIC_DICT_INDEX: std::sync::OnceLock<Box<Aligned64<BrotliStaticDictIndex>>> = std::sync::OnceLock::new();
+#[cfg(feature = "std")]
+#[inline]
+fn get_static_dict_index() -> &'static BrotliStaticDictIndex {
+    &BROTLI_STATIC_DICT_INDEX.get_or_init(|| Box::new(Aligned64(BrotliStaticDictIndex::build()))).0
+}
 fn count_nz_freqs(freqs: &[u32]) -> PrefixInfo {
     let mut nz = 0usize;
     let mut syms = [0u16; 4];
@@ -3306,6 +3292,8 @@ struct BrotliEncInner {
     huff_scratch: Option<Box<BrotliHuffScratch>>,
     dict: Option<BrotliSharedDictionary>,
     oneshot_htab: super::OneshotHtab,
+    #[cfg(not(feature = "std"))]
+    static_dict: Option<Box<Aligned64<BrotliStaticDictIndex>>>,
 }
 impl BrotliEncInner {
     fn new() -> Self {
@@ -3328,6 +3316,8 @@ impl BrotliEncInner {
             huff_scratch: None,
             dict: None,
             oneshot_htab: super::OneshotHtab::new(),
+            #[cfg(not(feature = "std"))]
+            static_dict: None,
         }
     }
     fn reset(&mut self) {
@@ -3411,7 +3401,10 @@ impl BrotliEncInner {
         let dict_inner = self.dict.as_ref().map(|d| &*d.inner);
         let dict_prefix_len = dict_inner.map_or(0, |d| d.prefix().len());
         let dict_slid = self.dict_slid;
-        let static_dict = if use_static_dict { Some(&BROTLI_STATIC_DICT_INDEX.0) } else { None };
+        #[cfg(feature = "std")]
+        let static_dict = if use_static_dict { Some(get_static_dict_index()) } else { None };
+        #[cfg(not(feature = "std"))]
+        let static_dict = if use_static_dict { Some(&ensure_boxed(&mut self.static_dict, || Aligned64(BrotliStaticDictIndex::build())).0) } else { None };
         let stream_base = self.total_written;
         while pos + 4 <= end {
             let cand = self.hc.insert(win, pos, win_base, use_prev, win_size);
@@ -3523,11 +3516,17 @@ impl BrotliEncInner {
         *anchor = *pos;
         Some(advance)
     }
-    fn scan_oneshot_cmds(src: &[u8], level: CompressionLevel, htab: &mut super::OneshotHtab, cmds: &mut Vec<BrCmd>) -> (usize, usize) {
+    fn scan_oneshot_cmds(
+        src: &[u8], level: CompressionLevel, htab: &mut super::OneshotHtab, cmds: &mut Vec<BrCmd>, #[cfg(not(feature = "std"))] static_dict_slot: &mut Option<Box<Aligned64<BrotliStaticDictIndex>>>,
+    ) -> (usize, usize) {
         cmds.clear();
         let mut last_dist = [4usize, 11, 15, 16];
         let end = src.len();
         if level.as_level() >= 4 && end > 4096 {
+            #[cfg(feature = "std")]
+            let sd = get_static_dict_index();
+            #[cfg(not(feature = "std"))]
+            let sd = &ensure_boxed(static_dict_slot, || Aligned64(BrotliStaticDictIndex::build())).0;
             let (mut pos, mut anchor, mut matched, mut misses) = (0usize, 0usize, 0usize, 0usize);
             let gen_base = htab.alloc_gen(end);
             while pos + 4 <= end {
@@ -3540,7 +3539,7 @@ impl BrotliEncInner {
                     best_len = super::match_len_u64(src, cand, pos, 4, (end - pos).min(16_384));
                     best_dist = pos - cand;
                 }
-                let sd_hit = Self::probe_static_dict(Some(&BROTLI_STATIC_DICT_INDEX.0), best_len, &src[pos..end]);
+                let sd_hit = Self::probe_static_dict(Some(sd), best_len, &src[pos..end]);
                 Self::emit_lz77_or_static_dict_step(cmds, sd_hit, pos.min(BR_ENC_WIN_SIZE), (best_len, best_dist), &mut last_dist, (&mut pos, &mut anchor, &mut misses, &mut matched));
             }
             (anchor, matched)
@@ -3564,7 +3563,14 @@ impl BrotliEncInner {
     }
     fn try_encode_oneshot_compressed(&mut self, src: &[u8], level: CompressionLevel, out: &mut [u8]) -> Option<usize> {
         let end = src.len();
-        let (anchor, matched_bytes) = Self::scan_oneshot_cmds(src, level, &mut self.oneshot_htab, &mut self.cmds);
+        let (anchor, matched_bytes) = Self::scan_oneshot_cmds(
+            src,
+            level,
+            &mut self.oneshot_htab,
+            &mut self.cmds,
+            #[cfg(not(feature = "std"))]
+            &mut self.static_dict,
+        );
         let cmds_len = self.cmds.len();
         if cmds_len == 0 || Self::is_incompressible_cmds(end, cmds_len, matched_bytes) {
             return None;
