@@ -880,13 +880,17 @@ impl H3Connection {
     #[cfg(feature = "quinn")]
     conn_methods! {
         @get
-        "Internal helper." => pub(crate) check_data_frame_limit(s) -> Result<usize, H3Error> = { s.ensure_open()?; Ok(s.config.max_frame_payload_size) };
         "Internal helper." => pub(crate) wt_peer_available_fc(s, session_id: u64, metric: WtFcMetric) -> Option<u64> = s.ext.as_deref()?.wt_flow_control.get(session_id)?.peer_available(metric);
         "Internal helper." => pub(crate) wt_peer_limit_fc(s, session_id: u64, metric: WtFcMetric) -> Option<u64> = s.ext.as_deref()?.wt_flow_control.get(session_id)?.peer_limit(metric);
     }
     #[cfg(feature = "quinn")]
     conn_methods! {
         @mut
+        "Internal helper." => pub(crate) apply_outbound_priority_update(s, is_push: bool, element_id: u64, priority_field_value: &[u8]) -> Option<H3Priority> = {
+            let prio = H3Priority::parse(priority_field_value)?;
+            if is_push { s.set_push_priority(element_id, prio); } else { s.set_stream_priority(element_id, prio); }
+            Some(prio)
+        };
         "Internal helper." => pub(crate) rollback_wt_peer_fc(s, session_id: u64, metric: WtFcMetric, sub: u64) -> () = { let _ = s.with_wt_fc_mut(session_id, |fc| { fc.rollback_peer(metric, sub); Ok(()) }); };
         "Internal helper." => pub(crate) reset_local_critical_for_0rtt_rejection(s) -> () = {
             s.encoder = None;

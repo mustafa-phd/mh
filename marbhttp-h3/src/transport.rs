@@ -285,9 +285,11 @@ pub trait QuicTransport {
         "Transmits a contiguous UDP GSO packet batch with per-segment size `segment_size` and ECN marking `ecn`."
             => send_packet_batch_with_ecn(&mut self, batch: &[u8], segment_size: usize, _ecn: crate::quic::QuicEcnCodepoint) -> Result<usize, Self::Error> = self.send_packet_batch(batch, segment_size);
     }
-    /// Writes multiple contiguous slices (`bufs`) to a bidirectional or unidirectional QUIC stream, optionally setting `FIN` after the final slice. Coalesces small multi-slice writes into a single stream write call.
-    #[inline(always)]
+    /// Writes multiple contiguous slices (`bufs`) to a bidirectional or unidirectional QUIC stream, optionally setting `FIN` after the final slice.
+    /// Coalesces small and medium multi-slice writes into a single stream write call.
+    #[inline]
     fn send_stream_vectored(&mut self, stream_id: u64, is_uni: bool, bufs: &[&[u8]], fin: bool) -> Result<usize, Self::Error> {
+        const VECTORED_COALESCE_LIMIT: usize = 1536;
         let send_one = |t: &mut Self, s: &[u8], f: bool| if is_uni { t.send_uni_stream_fin(stream_id, s, f) } else { t.send_bidi_stream(stream_id, s, f) };
         let (mut non_empty, mut total_len, mut first_idx, mut last_idx) = (0usize, 0usize, 0usize, 0usize);
         for (i, s) in bufs.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
@@ -299,8 +301,8 @@ pub trait QuicTransport {
         ret_if!(non_empty == 0, if fin { send_one(self, &[], true).map(|_| 0) } else { Ok(0) });
         ret_if!(non_empty == 1, send_one(self, bufs[first_idx], fin));
         let active = &bufs[first_idx..=last_idx];
-        if total_len <= 64 {
-            let (mut tmp, mut off) = ([0u8; 64], 0usize);
+        if total_len <= VECTORED_COALESCE_LIMIT {
+            let (mut tmp, mut off) = ([0u8; VECTORED_COALESCE_LIMIT], 0usize);
             for s in active.iter().filter(|s| !s.is_empty()) {
                 tmp[off..off + s.len()].copy_from_slice(s);
                 off += s.len();
@@ -3006,6 +3008,10 @@ macro_rules! impl_adapter_common {
         #[inline] pub fn take_gso_batches(&mut self) -> Vec<(Vec<u8>, usize)> { self.gso_out.take_all() }
         /// Drains all UDP GSO packet batches staged via [`QuicTransport::send_packet_batch_with_ecn`] as `(batch_bytes, segment_size, ecn)` tuples.
         #[inline] pub fn take_gso_batches_with_ecn(&mut self) -> Vec<(Vec<u8>, usize, crate::quic::QuicEcnCodepoint)> { self.gso_out.take_all_with_ecn() }
+        /// Drains all staged UDP GSO packet batches into `on_batch(batch_bytes, segment_size)` without per-batch heap allocations, reusing the staging buffer across calls.
+        #[inline] pub fn drain_gso_batches<F: FnMut(&[u8], usize)>(&mut self, mut on_batch: F) -> usize { self.gso_out.drain_with_ecn(|b, seg, _| on_batch(b, seg)) }
+        /// Drains all staged UDP GSO packet batches into `on_batch(batch_bytes, segment_size, ecn)` without per-batch heap allocations, reusing the staging buffer across calls.
+        #[inline] pub fn drain_gso_batches_with_ecn<F: FnMut(&[u8], usize, crate::quic::QuicEcnCodepoint)>(&mut self, on_batch: F) -> usize { self.gso_out.drain_with_ecn(on_batch) }
         /// Splits a UDP GRO receive buffer into individual datagram slices, crediting RFC 9000 §8.1 anti-amplification bytes on optional `lifecycle`.
         #[inline] pub fn handle_gro_datagrams<F: FnMut(&[u8])>(buf: &[u8], segment_size: usize, lifecycle: Option<&mut crate::quic::QuicLifecycle>, on_datagram: F) -> usize
             { dispatch_gro_datagrams(buf, segment_size, lifecycle, on_datagram) }
@@ -3092,22 +3098,50 @@ mod adapter_common {
     }
     #[derive(Default)]
     pub(super) struct GsoBatchQueue {
-        batches: Vec<(Vec<u8>, usize, crate::quic::QuicEcnCodepoint)>,
+        buf: Vec<u8>,
+        meta: Vec<(usize, usize, usize, crate::quic::QuicEcnCodepoint)>,
     }
     impl GsoBatchQueue {
         const MAX_QUEUED_BATCHES: usize = crate::quic::DEFAULT_GSO_MAX_SEGMENTS;
         impl_adapter_common! { @methods
             pub(super) fn push_batch(&mut self, batch: &[u8], segment_size: usize, ecn: crate::quic::QuicEcnCodepoint) -> usize = {
-                ret_if!(batch.is_empty() || self.batches.len() >= Self::MAX_QUEUED_BATCHES, 0);
+                ret_if!(batch.is_empty() || self.meta.len() >= Self::MAX_QUEUED_BATCHES, 0);
                 let clamped_len = batch.len().min(crate::quic::MAX_GSO_PAYLOAD_BYTES);
                 let seg = if segment_size == 0 { clamped_len } else { segment_size.min(clamped_len) };
                 let accepted = if clamped_len == batch.len() { clamped_len } else { clamped_len - (clamped_len % seg) };
                 ret_if!(accepted == 0, 0);
-                self.batches.push((batch[..accepted].to_vec(), seg, ecn));
+                let off = self.buf.len();
+                self.buf.extend_from_slice(&batch[..accepted]);
+                self.meta.push((off, accepted, seg, ecn));
                 accepted
             };
-            pub(super) fn take_all(&mut self) -> Vec<(Vec<u8>, usize)> = core::mem::take(&mut self.batches).into_iter().map(|(b, s, _)| (b, s)).collect();
-            pub(super) fn take_all_with_ecn(&mut self) -> Vec<(Vec<u8>, usize, crate::quic::QuicEcnCodepoint)> = core::mem::take(&mut self.batches);
+            pub(super) fn take_all(&mut self) -> Vec<(Vec<u8>, usize)> = {
+                let mut out = Vec::with_capacity(self.meta.len());
+                for &(off, len, seg, _) in &self.meta {
+                    out.push((self.buf[off..off + len].to_vec(), seg));
+                }
+                self.buf.clear();
+                self.meta.clear();
+                out
+            };
+            pub(super) fn take_all_with_ecn(&mut self) -> Vec<(Vec<u8>, usize, crate::quic::QuicEcnCodepoint)> = {
+                let mut out = Vec::with_capacity(self.meta.len());
+                for &(off, len, seg, ecn) in &self.meta {
+                    out.push((self.buf[off..off + len].to_vec(), seg, ecn));
+                }
+                self.buf.clear();
+                self.meta.clear();
+                out
+            };
+        }
+        pub(super) fn drain_with_ecn<F: FnMut(&[u8], usize, crate::quic::QuicEcnCodepoint)>(&mut self, mut on_batch: F) -> usize {
+            let count = self.meta.len();
+            for &(off, len, seg, ecn) in &self.meta {
+                on_batch(&self.buf[off..off + len], seg, ecn);
+            }
+            self.buf.clear();
+            self.meta.clear();
+            count
         }
     }
     pub(super) fn dispatch_gro_datagrams<F: FnMut(&[u8])>(buf: &[u8], segment_size: usize, mut lifecycle: Option<&mut crate::quic::QuicLifecycle>, mut on_datagram: F) -> usize {
@@ -3360,31 +3394,62 @@ impl<'a> QuinnProtoTransport<'a> {
     }
     #[doc = "Drains all currently available ordered bytes (and FIN or RESET) from `stream_id` into `driver`."]
     pub fn drain_stream_readable<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, driver: &mut H3TransportDriver, stream_id: u64, on_event: &mut F) -> Result<(), H3Error> {
+        const READ_CHUNK_BATCH: usize = 8;
         let id = Self::stream_id(stream_id).map_err(|_| H3Error::IdError)?;
         let is_uni = (stream_id & 0x02) != 0;
         let disabled_zero_rtt = self.is_disabled_zero_rtt(driver);
         ret_if!(disabled_zero_rtt && is_uni, Ok(()));
         loop {
-            let next_item = {
+            let mut batch: [Option<bytes::Bytes>; READ_CHUNK_BATCH] = [const { None }; READ_CHUNK_BATCH];
+            let (mut count, mut eof, mut blocked, mut reset_code) = (0usize, false, false, None::<u64>);
+            {
                 let mut recv = self.conn.recv_stream(id);
                 let mut chunks = match recv.read(true) {
                     Ok(c) => c,
                     Err(quinn_proto::ReadableError::ClosedStream) => break,
                     Err(quinn_proto::ReadableError::IllegalOrderedRead) => return Err(H3Error::FrameError),
                 };
-                let res = chunks.next(65536);
-                let _ = chunks.finalize();
-                res
-            };
-            match next_item {
-                Ok(Some(chunk)) if !dispatch_adapter_stream_data(self, driver, stream_id, &chunk.bytes, false, disabled_zero_rtt, &mut *on_event)? => continue,
-                Ok(Some(_)) | Err(quinn_proto::ReadError::Blocked) => break,
-                Ok(None) => {
-                    let _ = dispatch_adapter_stream_data(self, driver, stream_id, &[], true, disabled_zero_rtt, on_event)?;
+                while count < READ_CHUNK_BATCH {
+                    match chunks.next(65536) {
+                        Ok(Some(chunk)) => {
+                            batch[count] = Some(chunk.bytes);
+                            count += 1;
+                        }
+                        Ok(None) => {
+                            eof = true;
+                            break;
+                        }
+                        Err(quinn_proto::ReadError::Blocked) => {
+                            blocked = true;
+                            break;
+                        }
+                        Err(quinn_proto::ReadError::Reset(code)) => {
+                            reset_code = Some(code.into_inner());
+                            break;
+                        }
+                    }
                 }
-                Err(quinn_proto::ReadError::Reset(code)) => dispatch_adapter_event(self, driver, stream_reset_event(stream_id, code.into_inner()), on_event)?,
+                let _ = chunks.finalize();
             }
-            break;
+            for (idx, slot) in batch.iter_mut().take(count).enumerate() {
+                if let Some(bytes) = slot.take() {
+                    let fin = eof && idx + 1 == count;
+                    if dispatch_adapter_stream_data(self, driver, stream_id, &bytes, fin, disabled_zero_rtt, &mut *on_event)? {
+                        return Ok(());
+                    }
+                }
+            }
+            if count == 0 && eof {
+                let _ = dispatch_adapter_stream_data(self, driver, stream_id, &[], true, disabled_zero_rtt, on_event)?;
+                break;
+            }
+            if let Some(code) = reset_code {
+                dispatch_adapter_event(self, driver, stream_reset_event(stream_id, code), on_event)?;
+                break;
+            }
+            if blocked || eof || count < READ_CHUNK_BATCH {
+                break;
+            }
         }
         Ok(())
     }
@@ -3403,7 +3468,7 @@ impl<'a> QuinnProtoTransport<'a> {
         }
         self.poll_stopped(driver, &mut on_event)?;
         self.drain_accepted_streams(quinn_proto::Dir::Uni, driver, &mut on_event)?;
-        let mut has_datagrams = false;
+        let (mut has_datagrams, mut any_writable) = (false, false);
         while let Some(ev) = self.conn.poll() {
             match ev {
                 quinn_proto::Event::HandshakeDataReady | quinn_proto::Event::Connected if !self.is_closed() => {
@@ -3419,12 +3484,15 @@ impl<'a> QuinnProtoTransport<'a> {
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Readable { id }) => self.drain_stream_readable(driver, u64::from(id), &mut on_event)?,
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Writable { id }) => {
                     driver.on_stream_writable(u64::from(id));
-                    let _ = flush_adapter_writable(self, driver)?;
-                    self.poll_stopped(driver, &mut on_event)?;
+                    any_writable = true;
                 }
                 quinn_proto::Event::Stream(quinn_proto::StreamEvent::Stopped { id, error_code }) => dispatch_adapter_event(self, driver, stream_stopped_event(u64::from(id), error_code.into_inner()), &mut on_event)?,
                 _ => {}
             }
+        }
+        if any_writable && !self.is_closed() {
+            let _ = flush_adapter_writable(self, driver)?;
+            self.poll_stopped(driver, &mut on_event)?;
         }
         let disabled_zero_rtt = has_datagrams && self.is_disabled_zero_rtt(driver);
         while has_datagrams && let Some(dg) = self.conn.datagrams().recv() {
@@ -3507,10 +3575,11 @@ pub(crate) fn classify_wt_bidi_prefix(buf: &[u8], eof: bool, wt_ty_len: &mut Opt
         Err(err) => Some(Err(err)),
     }
 }
-#[doc = "Maps RFC 9218 urgency (`0..=7`) to `quinn` stream priority (`7` highest .. `0` lowest)."]
+#[doc = "Maps RFC 9218 [`H3Priority`] (`urgency` `0..=7` and `incremental`) to `quinn` stream priority (`15` highest .. `0` lowest)."]
 #[cfg(any(feature = "quinn-proto", feature = "quinn"))]
 pub(crate) const fn h3_priority_to_quinn(priority: H3Priority) -> i32 {
-    7 - if priority.urgency > 7 { 7 } else { priority.urgency as i32 }
+    let inv = 7 - if priority.urgency > 7 { 7 } else { priority.urgency as i32 };
+    (inv << 1) | if priority.incremental { 0 } else { 1 }
 }
 #[cfg(any(feature = "quinn-proto", feature = "quinn"))]
 pub(crate) fn extract_alpn_common(hs: &dyn core::any::Any) -> Option<&[u8]> {

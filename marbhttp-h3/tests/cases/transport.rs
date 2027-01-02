@@ -1809,9 +1809,13 @@ mod quinn_proto_integration {
         let mut ctr = pair.c_tr();
         let sid = ctr.open_stream(Dir::Bi).unwrap();
         let id = quinn_proto::StreamId::from(quinn_proto::VarInt::try_from(sid).unwrap());
+        cdrv.set_stream_priority_with_transport(&mut ctr, sid, H3Priority { urgency: 0, incremental: false });
+        assert_eq!(ctr.connection_mut().send_stream(id).priority().unwrap(), 15);
         cdrv.set_stream_priority_with_transport(&mut ctr, sid, H3Priority { urgency: 0, incremental: true });
-        assert_eq!(ctr.connection_mut().send_stream(id).priority().unwrap(), 7);
+        assert_eq!(ctr.connection_mut().send_stream(id).priority().unwrap(), 14);
         cdrv.set_stream_priority_with_transport(&mut ctr, sid, H3Priority { urgency: 7, incremental: false });
+        assert_eq!(ctr.connection_mut().send_stream(id).priority().unwrap(), 1);
+        cdrv.set_stream_priority_with_transport(&mut ctr, sid, H3Priority { urgency: 7, incremental: true });
         assert_eq!(ctr.connection_mut().send_stream(id).priority().unwrap(), 0);
 
         let dbg = format!("{ctr:?}");

@@ -1255,3 +1255,317 @@ async fn wave124_c1_h3_pool_peer_goaway_drains_without_premature_eviction_and_dr
     crate::quinn_loopback::join_driver(c1_uni).await;
     crate::quinn_loopback::join_driver(s1_uni).await;
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn insight_4b96e6be_vectored_coalesce_1536_and_gso_drain() {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use marbhttp_h3::transport::QuicTransport;
+
+    #[derive(Default)]
+    struct CountingTransport {
+        calls: Vec<(u64, Vec<u8>, bool)>,
+    }
+    impl QuicTransport for CountingTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, stream_id: u64, data: &[u8]) -> Result<usize, ()> {
+            self.calls.push((stream_id, data.to_vec(), false));
+            Ok(data.len())
+        }
+        fn send_bidi_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
+            self.calls.push((stream_id, data.to_vec(), fin));
+            Ok(data.len())
+        }
+        fn reset_stream(&mut self, _: u64, _: marbhttp_h3::H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn stop_sending(&mut self, _: u64, _: marbhttp_h3::H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn close_connection(&mut self, _: marbhttp_h3::H3ErrorCode, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    let mut tr = CountingTransport::default();
+    let a = vec![0xAAu8; 800];
+    let b = vec![0xBBu8; 700];
+    // 800 + 700 = 1500 <= 1536: must coalesce into a single send_bidi_stream call.
+    let written = tr.send_stream_vectored(4, false, &[&a, &b], true).unwrap();
+    assert_eq!(written, 1500);
+    assert_eq!(tr.calls.len(), 1);
+    assert_eq!(tr.calls[0].0, 4);
+    assert_eq!(tr.calls[0].1.len(), 1500);
+    assert!(tr.calls[0].1[..800].iter().all(|&x| x == 0xAA));
+    assert!(tr.calls[0].1[800..].iter().all(|&x| x == 0xBB));
+    assert!(tr.calls[0].2);
+
+    // 1000 + 1000 = 2000 > 1536: falls back to per-slice send_bidi_stream calls.
+    tr.calls.clear();
+    let c = vec![0xCCu8; 1000];
+    let d = vec![0xDDu8; 1000];
+    let written2 = tr.send_stream_vectored(8, false, &[&c, &d], true).unwrap();
+    assert_eq!(written2, 2000);
+    assert_eq!(tr.calls.len(), 2);
+    assert!(!tr.calls[0].2);
+    assert!(tr.calls[1].2);
+}
+
+#[cfg(all(feature = "quinn-proto", feature = "quinn-proto-ring"))]
+#[test]
+fn insight_4b96e6be_quinn_proto_gso_zero_copy_drain() {
+    use marbhttp_h3::quic::{EncryptionLevel, QuicEcnCodepoint};
+
+    let (mut pair, mut cdrv, _sdrv) = crate::quinn_proto_loopback::QuinnPair::established(crate::common::h3_cfg());
+    let mut ctr = pair.c_tr();
+    let pkt = vec![0x33u8; 1200];
+    assert_eq!(cdrv.queue_gso_packet(&mut ctr, &pkt, EncryptionLevel::OneRtt, false).unwrap(), 0);
+    assert_eq!(cdrv.queue_gso_packet(&mut ctr, &pkt, EncryptionLevel::OneRtt, false).unwrap(), 0);
+    assert_eq!(cdrv.flush_gso_batch(&mut ctr).unwrap(), 2400);
+
+    let mut batches_seen = 0usize;
+    let mut total_bytes = 0usize;
+    ctr.drain_gso_batches_with_ecn(|buf, seg_size, ecn| {
+        assert_eq!(buf.len(), 2400);
+        assert_eq!(seg_size, 1200);
+        assert!(matches!(ecn, QuicEcnCodepoint::None | QuicEcnCodepoint::Ect0 | QuicEcnCodepoint::Ect1 | QuicEcnCodepoint::Ce));
+        batches_seen += 1;
+        total_bytes += buf.len();
+    });
+    assert_eq!(batches_seen, 1);
+    assert_eq!(total_bytes, 2400);
+    // Second drain must be empty and buffer reusable for next cycle.
+    let mut second = 0usize;
+    ctr.drain_gso_batches(|_, _| second += 1);
+    assert_eq!(second, 0);
+    assert_eq!(cdrv.queue_gso_packet(&mut ctr, &pkt, EncryptionLevel::OneRtt, false).unwrap(), 0);
+    assert_eq!(cdrv.flush_gso_batch(&mut ctr).unwrap(), 1200);
+    ctr.drain_gso_batches(|buf, seg| {
+        assert_eq!(buf.len(), 1200);
+        assert_eq!(seg, 1200);
+        second += 1;
+    });
+    assert_eq!(second, 1);
+    assert!(format!("{ctr:?}").contains(stringify!(QuinnProtoTransport)));
+}
+
+#[cfg(feature = "quinn")]
+#[tokio::test]
+async fn insight_31951553_quinn_async_coalesced_data_and_multi_chunk_roundtrip() {
+    use bytes::Bytes;
+    use marbhttp_h3::{H3Config, QuinnH3StreamFrame};
+
+    let cfg = H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(16);
+    let pair = crate::quinn_loopback::QuinnH3Pair::established(cfg, cfg, false).await;
+
+    let small = vec![0x11u8; 128]; // <= 256B stack-coalesced tier
+    let medium = vec![0x22u8; 4096]; // 257..=16384B reusable pending tier
+    let large = vec![0x33u8; 24 * 1024]; // > 16384B header+prefix coalesced tier
+    let bytes_chunk = Bytes::from(vec![0x44u8; 2048]);
+    let mut expected = Vec::with_capacity(small.len() + medium.len() + large.len() + bytes_chunk.len());
+    expected.extend_from_slice(&small);
+    expected.extend_from_slice(&medium);
+    expected.extend_from_slice(&large);
+    expected.extend_from_slice(&bytes_chunk);
+
+    let srv_expected = expected.clone();
+    let srv_conn = pair.server.clone();
+    let srv = tokio::spawn(async move {
+        let mut st = srv_conn.accept_request_stream().await.unwrap();
+        let req = match st.recv_frame().await.unwrap().unwrap() {
+            QuinnH3StreamFrame::RequestHeaders(h) => h,
+            other => panic!("expected RequestHeaders, got {other:?}"),
+        };
+        assert_eq!(req.path(), b"/multi-tier-data");
+        let mut got = Vec::new();
+        while let Some(frame) = st.recv_frame().await.unwrap() {
+            if let QuinnH3StreamFrame::Data { data, .. } = frame {
+                got.extend_from_slice(&data);
+            }
+        }
+        assert_eq!(got, srv_expected);
+        st.send_response(&[(b":status", b"200"), (b"x-dyn-hdr", b"dynamic-table-value")], false).await.unwrap();
+        st.send_data(&got[..200], false).await.unwrap();
+        st.send_data_bytes(Bytes::from(got[200..].to_vec()), true).await.unwrap();
+    });
+
+    let mut req = pair.client.open_request_stream().await.unwrap();
+    req.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/multi-tier-data"), (b"x-req-dyn", b"qpack-dyn-entry")], false).await.unwrap();
+    req.send_data(&small, false).await.unwrap();
+    req.send_data(&medium, false).await.unwrap();
+    req.send_data(&large, false).await.unwrap();
+    req.send_data_bytes(bytes_chunk, true).await.unwrap();
+
+    let resp = match req.recv_frame().await.unwrap().unwrap() {
+        QuinnH3StreamFrame::ResponseHeaders(h) => h,
+        other => panic!("expected ResponseHeaders, got {other:?}"),
+    };
+    assert_eq!(resp.status, 200);
+    let mut resp_body = Vec::new();
+    while let Some(frame) = req.recv_frame().await.unwrap() {
+        if let QuinnH3StreamFrame::Data { data, .. } = frame {
+            resp_body.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(resp_body, expected);
+    srv.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[cfg(feature = "quinn")]
+#[tokio::test]
+async fn insight_9babf911_pool_o1_get_conn_and_0rtt_retry() {
+    use marbhttp_h3::quinn_async::{QuinnH3ClientPool, QuinnH3Connection, QuinnH3Error, QuinnH3StreamFrame};
+    use marbhttp_h3::{H3Config, H3Error, H3ErrorCode};
+    use marbhttp_header_secure::altsvc::AltSvcCacheConfig;
+    use marbhttp_header_secure::pool::{MuxConnId, PoolConfig, PoolKey};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // 1. Error classification helpers.
+    assert!(QuinnH3Error::Read(quinn::ReadError::ZeroRttRejected).is_zero_rtt_rejected());
+    assert!(QuinnH3Error::Read(quinn::ReadError::ZeroRttRejected).is_retryable_request_error());
+    assert!(QuinnH3Error::H3(H3Error::RequestRejected).is_retryable_request_error());
+    assert!(!QuinnH3Error::H3(H3Error::FrameError).is_retryable_request_error());
+
+    // 2. O(1) QuinnH3ClientPool::get_conn lookup and removal without shadow maps.
+    let (_ce, _se, cq, _sq) = crate::quinn_loopback::make_quinn_pair(b"h3", false).await;
+    let client = QuinnH3Connection::new_client(cq, crate::common::h3_cfg()).unwrap();
+    let pool = QuinnH3ClientPool::new(PoolConfig::default(), AltSvcCacheConfig::default());
+    let key = PoolKey::new(b"https", b"o1-lookup.example", 443);
+    let c_clone = client.clone();
+    let (id, _) = pool.acquire_or_dial::<&'static str, _, _>(&key, 16, || async move { Ok(c_clone) }).await.unwrap();
+    assert!(pool.get_conn(id).is_some());
+    pool.release_stream(id);
+    assert!(pool.get_conn(id).is_some());
+    assert!(pool.remove_mux_conn(id).is_some());
+    let removed_id: MuxConnId = id;
+    assert!(pool.get_conn(removed_id).is_none());
+    client.close(H3ErrorCode::NoError, b"done");
+
+    // 3. send_request_with_0rtt_retry: retries idempotent GET on 425 Too Early, does not retry unsafe POST.
+    let pair = crate::quinn_loopback::QuinnH3Pair::established(H3Config::new(), H3Config::new(), false).await;
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let srv_conn = pair.server.clone();
+    let g_hits = Arc::clone(&get_hits);
+    let p_hits = Arc::clone(&post_hits);
+    let srv = tokio::spawn(async move {
+        for _ in 0..3 {
+            let mut st = srv_conn.accept_request_stream().await.unwrap();
+            let req = match st.recv_frame().await.unwrap().unwrap() {
+                QuinnH3StreamFrame::RequestHeaders(h) => h,
+                other => panic!("expected RequestHeaders, got {other:?}"),
+            };
+            if req.method() == b"GET" {
+                let n = g_hits.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    st.send_response(&[(b":status", b"425")], true).await.unwrap();
+                } else {
+                    st.send_response(&[(b":status", b"200")], false).await.unwrap();
+                    st.send_data(b"retried-ok", true).await.unwrap();
+                }
+            } else {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                st.send_response(&[(b":status", b"425")], true).await.unwrap();
+            }
+        }
+    });
+
+    let (mut get_stream, get_resp, retried_get) =
+        pair.client.send_request_with_0rtt_retry(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/early")], None, None).await.unwrap();
+    assert_eq!(get_resp.status, 200);
+    assert!(retried_get);
+    let body = match get_stream.recv_frame().await.unwrap().unwrap() {
+        QuinnH3StreamFrame::Data { data, .. } => data,
+        other => panic!("expected Data, got {other:?}"),
+    };
+    assert_eq!(body, b"retried-ok");
+    assert_eq!(get_hits.load(Ordering::SeqCst), 2);
+
+    let (_post_stream, post_resp, retried_post) =
+        pair.client.send_request_with_0rtt_retry(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/mutate")], Some(b"payload"), None).await.unwrap();
+    assert_eq!(post_resp.status, 425);
+    assert!(!retried_post);
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+
+    srv.await.unwrap();
+    pair.close_and_join().await;
+}
+
+#[cfg(feature = "quinn")]
+#[tokio::test]
+async fn insight_3aebd0e7_dynamic_priority_update_and_incremental_streams() {
+    use marbhttp_h3::{H3Config, H3Priority, QuinnH3ControlEvent, QuinnH3StreamFrame};
+    use std::time::Duration;
+
+    let pair = crate::quinn_loopback::QuinnH3Pair::established(H3Config::new(), H3Config::new(), false).await;
+    let payload_a = vec![b'A'; 48 * 1024];
+    let payload_b = vec![b'B'; 48 * 1024];
+
+    let srv_conn = pair.server.clone();
+    let pa = payload_a.clone();
+    let pb = payload_b.clone();
+    let srv = tokio::spawn(async move {
+        let mut st1 = srv_conn.accept_request_stream().await.unwrap();
+        let mut st2 = srv_conn.accept_request_stream().await.unwrap();
+        let _ = st1.recv_frame().await.unwrap().unwrap();
+        let _ = st2.recv_frame().await.unwrap().unwrap();
+
+        // Wait for dynamic PRIORITY_UPDATE for st1 (u=0, i) to arrive on server control stream.
+        let mut updated = false;
+        for _ in 0..8 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), srv_conn.next_control_event()).await
+                && let QuinnH3ControlEvent::PriorityUpdate { is_push: false, element_id, priority_field_value } = ev
+                && element_id == st1.stream_id()
+            {
+                assert_eq!(priority_field_value, b"u=0, i");
+                updated = true;
+                break;
+            }
+        }
+        assert!(updated, "server must observe dynamic PRIORITY_UPDATE for stream 1");
+        assert_eq!(srv_conn.stream_priority(st1.stream_id()), H3Priority { urgency: 0, incremental: true });
+
+        // Explicitly reprioritize st2 to incremental urgency 1 as well and stream both concurrently.
+        srv_conn.set_stream_priority(st2.stream_id(), H3Priority { urgency: 1, incremental: true });
+        assert_eq!(srv_conn.stream_priority(st2.stream_id()), H3Priority { urgency: 1, incremental: true });
+
+        st1.send_response(&[(b":status", b"200")], false).await.unwrap();
+        st2.send_response(&[(b":status", b"200")], false).await.unwrap();
+        let (r1, r2) = tokio::join!(st1.send_data(&pa, true), st2.send_data(&pb, true));
+        r1.unwrap();
+        r2.unwrap();
+    });
+
+    let mut req1 = pair.client.open_request_stream().await.unwrap();
+    let mut req2 = pair.client.open_request_stream().await.unwrap();
+    req1.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/a")], true).await.unwrap();
+    req2.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/b")], true).await.unwrap();
+
+    // Client sends dynamic PRIORITY_UPDATE for req1 after headers are already sent.
+    pair.client.send_priority_update(false, req1.stream_id(), b"u=0, i").await.unwrap();
+    assert_eq!(pair.client.stream_priority(req1.stream_id()), H3Priority { urgency: 0, incremental: true });
+
+    let read_all = |mut s: marbhttp_h3::QuinnH3BidiStream| async move {
+        let resp = match s.recv_frame().await.unwrap().unwrap() {
+            QuinnH3StreamFrame::ResponseHeaders(h) => h,
+            other => panic!("expected ResponseHeaders, got {other:?}"),
+        };
+        assert_eq!(resp.status, 200);
+        let mut out = Vec::new();
+        while let Some(frame) = s.recv_frame().await.unwrap() {
+            if let QuinnH3StreamFrame::Data { data, .. } = frame {
+                out.extend_from_slice(&data);
+            }
+        }
+        out
+    };
+    let (got_a, got_b) = tokio::join!(read_all(req1), read_all(req2));
+    assert_eq!(got_a, payload_a);
+    assert_eq!(got_b, payload_b);
+
+    srv.await.unwrap();
+    pair.close_and_join().await;
+}
