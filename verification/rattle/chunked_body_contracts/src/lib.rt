@@ -279,7 +279,7 @@ pub fn scan_chunked_stream_frames(
             Some(c) => c,
             None => return None,
         };
-        if cr_pos + 1 >= n || buf[cr_pos + 1] != 10 {
+        if (cr_pos >= n || 1 >= n - cr_pos) || buf[cr_pos + 1] != 10 {
             return None;
         }
         let body_start = cr_pos + 2;
@@ -299,7 +299,7 @@ pub fn scan_chunked_stream_frames(
             return None;
         }
         decoded = next_decoded;
-        chunks += 1;
+        chunks = chunks.saturating_add(1);
         pos = next_pos;
     }
     None
@@ -320,22 +320,22 @@ pub fn scan_trailer_lines_count(
     let mut pos: usize = 0;
     let mut count: usize = 0;
     let mut total_bytes: usize = 0;
-    while pos + 1 < n {
+    while pos < n && 1 < n - pos {
         if buf[pos] == 13 && buf[pos + 1] == 10 {
             return Some(count);
         }
         let mut i = pos;
         let mut saw_colon = false;
-        while i + 1 < n && !(buf[i] == 13 && buf[i + 1] == 10) {
+        while (i < n && 1 < n - i) && !(buf[i] == 13 && buf[i + 1] == 10) {
             if buf[i] == 58 {
                 saw_colon = true;
             }
             if buf[i] == 0 || buf[i] == 10 || buf[i] == 13 {
                 return None;
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
-        if i + 1 >= n || buf[i] != 13 || buf[i + 1] != 10 || !saw_colon {
+        if (i >= n || 1 >= n - i) || buf[i] != 13 || buf[i + 1] != 10 || !saw_colon {
             return None;
         }
         let line_len = (i + 2) - pos;
@@ -405,7 +405,7 @@ pub fn chunked_eol_terminator_len(buf: &[u8], pos: usize, strict_crlf: bool) -> 
         return None;
     }
     if buf[pos] == 13 {
-        if pos + 1 < n && buf[pos + 1] == 10 {
+        if (pos < n && 1 < n - pos) && buf[pos + 1] == 10 {
             Some(2)
         } else {
             None
@@ -475,7 +475,7 @@ pub fn chunked_trailer_empty_line_end(buf: &[u8], pos: usize) -> Option<usize>
     ensures { (nx : ℕ) → result ≡ Some nx → (nx ≡ pos + 2) × (nx ≤ length buf.now) }
 {
     let n = buf.len();
-    if pos + 1 < n && buf[pos] == 13 && buf[pos + 1] == 10 {
+    if (pos < n && 1 < n - pos) && buf[pos] == 13 && buf[pos + 1] == 10 {
         Some(pos + 2)
     } else {
         None
@@ -702,12 +702,12 @@ pub fn chunked_stream_frame_walk_slice(
             }
             pos = pos_ext;
         }
-        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
             return None;
         }
         pos += 2;
         if sz == 0 {
-            if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            if (pos >= n || 1 >= n - pos) || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
                 return None;
             }
             return Some((chunks, body_total, pos + 2));
@@ -716,12 +716,12 @@ pub fn chunked_stream_frame_walk_slice(
             return None;
         }
         pos += sz;
-        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
             return None;
         }
         pos += 2;
-        body_total += sz;
-        chunks += 1;
+        body_total = body_total.saturating_add(sz);
+        chunks = chunks.saturating_add(1);
     }
     None
 }
@@ -743,7 +743,7 @@ pub fn chunked_trailer_lines_validate_slice(
     let n = buf.len();
     let mut pos = start;
     let mut count: usize = 0;
-    while pos + 1 < n {
+    while pos < n && 1 < n - pos {
         if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
             return Some((count, pos + 2));
         }
@@ -779,19 +779,14 @@ pub fn chunked_trailer_lines_validate_slice(
             pos_val += 1;
         }
         pos = pos_val;
-        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
             return None;
         }
         pos += 2;
-        count += 1;
+        count = count.saturating_add(1);
     }
     None
 }
-
-
-
-
-
 
 /// Stateful RFC 9112 §7.1.1 chunk-extension parameter list validator modeling
 /// `marbhttp-body/src/lib.rs::InPlaceStep`.
@@ -815,7 +810,7 @@ pub fn chunked_ext_params_validate_slice(
             pos_lws += 1;
         }
         pos = pos_lws;
-        if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
+        if (pos < n && 1 < n - pos) && buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
             return Some((count, pos + 2));
         }
         if pos >= n || buf[pos] != b';' {
@@ -858,7 +853,7 @@ pub fn chunked_ext_params_validate_slice(
                 while pos_qval < n {
                     let b = buf[pos_qval];
                     if b == b'\\' {
-                        if pos_qval + 1 >= n {
+                        if pos_qval >= n || 1 >= n - pos_qval {
                             return None;
                         }
                         pos_qval += 2;
@@ -892,7 +887,7 @@ pub fn chunked_ext_params_validate_slice(
                 }
             }
         }
-        count += 1;
+        count = count.saturating_add(1);
     }
     None
 }
@@ -1003,141 +998,11 @@ pub fn sse_event_lines_dispatch_scan(
             && buf[start + 3] == b'a'
             && buf[start + 4] == b':'
         {
-            data_lines += 1;
+            data_lines = data_lines.saturating_add(1);
             has_data = true;
         }
     }
     Some((events, data_lines))
-}
-
-/// Stateful RFC 9112 §7.1.2 fast chunked trailer-section callback scanner modeling
-/// `marbhttp-body/src/lib.rs::scan_trailers_fast_cb`.
-/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
-/// rejecting NUL/control framing violations and integer overflow, returning
-/// `Some((items, total_payload, cursor_end))`.
-#[total]
-pub fn chunked_trailer_fast_cb_scan(
-    buf: &[u8],
-    max_items: usize,
-    max_total_bytes: usize,
-) -> Option<(usize, usize, usize)>
-    requires { max_total_bytes ≤ 134_217_728 }
-    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
-    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
-{
-    let n = buf.len();
-    if n == 0 {
-        return Some((0, 0, 0));
-    }
-    let mut pos: usize = 0;
-    let mut items: usize = 0;
-    let mut total_payload: usize = 0;
-    while pos < n {
-        if items >= max_items {
-            return None;
-        }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 10u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 8192 {
-                return None;
-            }
-            scan_i += 1;
-        }
-        if quoted {
-            return None;
-        }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
-            return None;
-        }
-        total_payload += seg_len;
-        items += 1;
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
-    }
-    Some((items, total_payload, pos))
-}
-
-/// Stateful RFC 9112 §7.1.2 standalone trailer-block fold & CTL rejection scan modeling
-/// `marbhttp-body/src/lib.rs::scan_standalone_trailers_fold`.
-/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
-/// rejecting NUL/control framing violations and integer overflow, returning
-/// `Some((items, total_payload, cursor_end))`.
-#[total]
-pub fn chunked_standalone_trailers_fold(
-    buf: &[u8],
-    max_items: usize,
-    max_total_bytes: usize,
-) -> Option<(usize, usize, usize)>
-    requires { max_total_bytes ≤ 134_217_728 }
-    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
-    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
-{
-    let n = buf.len();
-    if n == 0 {
-        return Some((0, 0, 0));
-    }
-    let mut pos: usize = 0;
-    let mut items: usize = 0;
-    let mut total_payload: usize = 0;
-    while pos < n {
-        if items >= max_items {
-            return None;
-        }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 10u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 8192 {
-                return None;
-            }
-            scan_i += 1;
-        }
-        if quoted {
-            return None;
-        }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
-            return None;
-        }
-        total_payload += seg_len;
-        items += 1;
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
-    }
-    Some((items, total_payload, pos))
 }
 
 /// Stateful RFC 9112 §7.1.2 single trailer-line name/value/CRLF validator modeling
@@ -1195,72 +1060,7 @@ pub fn chunked_validate_trailer_eol(
             return None;
         }
         total_payload += seg_len;
-        items += 1;
-        if saw_delim {
-            pos = scan_i + 1;
-        } else {
-            pos = scan_i;
-        }
-    }
-    Some((items, total_payload, pos))
-}
-
-/// Stateful RFC 9112 §6.3 TE/CL framing & keep-alive header scanner modeling
-/// `marbhttp-body/src/lib.rs::framing_and_keep_alive_from_request_headers`.
-/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
-/// rejecting NUL/control framing violations and integer overflow, returning
-/// `Some((items, total_payload, cursor_end))`.
-#[total]
-pub fn chunked_framing_keep_alive_scan(
-    buf: &[u8],
-    max_items: usize,
-    max_total_bytes: usize,
-) -> Option<(usize, usize, usize)>
-    requires { max_total_bytes ≤ 134_217_728 }
-    ensures { length buf.now ≡ 0 → result ≡ Some (0, 0, 0) }
-    ensures { (it : ℕ) → (tp : ℕ) → (ce : ℕ) → result ≡ Some (it, tp, ce) → (it ≤ max_items) × (tp ≤ max_total_bytes) × (ce ≤ length buf.now) }
-{
-    let n = buf.len();
-    if n == 0 {
-        return Some((0, 0, 0));
-    }
-    let mut pos: usize = 0;
-    let mut items: usize = 0;
-    let mut total_payload: usize = 0;
-    while pos < n {
-        if items >= max_items {
-            return None;
-        }
-        let seg_start = pos;
-        let mut scan_i = pos;
-        let mut saw_delim = false;
-        let mut quoted = false;
-        while scan_i < n {
-            let b = buf[scan_i];
-            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7F {
-                return None;
-            }
-            if b == b'"' {
-                quoted = !quoted;
-            }
-            if !quoted && b == 10u8 {
-                saw_delim = true;
-                break;
-            }
-            if scan_i - seg_start >= 8192 {
-                return None;
-            }
-            scan_i += 1;
-        }
-        if quoted {
-            return None;
-        }
-        let seg_len = scan_i - seg_start;
-        if seg_len > max_total_bytes - total_payload {
-            return None;
-        }
-        total_payload += seg_len;
-        items += 1;
+        items = items.saturating_add(1);
         if saw_delim {
             pos = scan_i + 1;
         } else {
@@ -1280,7 +1080,7 @@ pub fn chunked_trailer_headers_scan_loop(buf: &[u8], max_trailers: usize) -> Opt
     let n = buf.len();
     let mut pos = 0usize;
     let mut cnt = 0usize;
-    while pos + 1 < n {
+    while pos < n && 1 < n - pos {
         if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
             return Some((cnt, pos + 2));
         }
@@ -1300,11 +1100,11 @@ pub fn chunked_trailer_headers_scan_loop(buf: &[u8], max_trailers: usize) -> Opt
             }
             scan_pos += 1;
         }
-        if !saw_colon || scan_pos + 1 >= n || buf[scan_pos] != b'\r' || buf[scan_pos + 1] != b'\n' {
+        if !saw_colon || (scan_pos >= n || 1 >= n - scan_pos) || buf[scan_pos] != b'\r' || buf[scan_pos + 1] != b'\n' {
             return None;
         }
         pos = scan_pos + 2;
-        cnt += 1;
+        cnt = cnt.saturating_add(1);
     }
     None
 }
@@ -1337,7 +1137,7 @@ pub fn chunked_ext_and_quoted_val_scan_loop(
             return None;
         }
         if buf[pos] == b'\r' {
-            if pos + 1 >= n || buf[pos + 1] != b'\n' {
+            if (pos >= n || 1 >= n - pos) || buf[pos + 1] != b'\n' {
                 return None;
             }
             let ext_len = pos - start;
@@ -1437,7 +1237,7 @@ pub fn chunked_ext_and_quoted_val_scan_loop(
         if pos - start > max_ext_bytes {
             return None;
         }
-        ext_count += 1;
+        ext_count = ext_count.saturating_add(1);
     }
     None
 }
@@ -1460,7 +1260,7 @@ pub fn chunked_trailer_section_parse_loop(
     let mut pos = start;
     let mut count: usize = 0;
     let mut total_bytes: usize = 0;
-    while pos + 1 < n {
+    while pos < n && 1 < n - pos {
         if buf[pos] == b'\r' && buf[pos + 1] == b'\n' {
             return Some((count, total_bytes, pos + 2));
         }
@@ -1517,7 +1317,7 @@ pub fn chunked_trailer_section_parse_loop(
             }
             vi += 1;
         }
-        if vi + 1 >= n || buf[vi] != b'\r' || buf[vi + 1] != b'\n' {
+        if (vi >= n || 1 >= n - vi) || buf[vi] != b'\r' || buf[vi + 1] != b'\n' {
             return None;
         }
         let line_len = (vi + 2) - line_start;
@@ -1525,7 +1325,7 @@ pub fn chunked_trailer_section_parse_loop(
             return None;
         }
         total_bytes += line_len;
-        count += 1;
+        count = count.saturating_add(1);
         pos = vi + 2;
     }
     None
@@ -1568,7 +1368,7 @@ pub fn chunked_full_stream_state_machine_loop(
                 Some(next) => { sz = next; }
                 None => { return None; }
             }
-            digits += 1;
+            digits = digits.saturating_add(1);
             hi += 1;
         }
         if hi == hex_start {
@@ -1598,8 +1398,8 @@ pub fn chunked_full_stream_state_machine_loop(
         if buf[crlf_pos] != b'\r' || buf[crlf_pos + 1] != b'\n' {
             return None;
         }
-        payload += sz;
-        chunks += 1;
+        payload = payload.saturating_add(sz);
+        chunks = chunks.saturating_add(1);
         pos = next_pos;
     }
     None
@@ -1635,7 +1435,7 @@ pub fn chunked_hex_size_strict_parse_loop(
             Some(next) => { sz = next; }
             None => { return None; }
         }
-        digits += 1;
+        digits = digits.saturating_add(1);
         hi += 1;
     }
     if digits == 0 || hi >= n {
@@ -1643,7 +1443,7 @@ pub fn chunked_hex_size_strict_parse_loop(
     }
     let delim = buf[hi];
     if delim == b'\r' {
-        if hi + 1 >= n || buf[hi + 1] != b'\n' {
+        if (hi >= n || 1 >= n - hi) || buf[hi + 1] != b'\n' {
             return None;
         }
         return Some((sz, digits, hi));
@@ -1683,7 +1483,7 @@ pub fn chunked_incremental_feed_resume_fsm_loop(buf: &[u8], max_body: usize) -> 
                 state = 1;
                 pos += 1;
             } else if b == b'\r' {
-                if sz_digs == 0 || pos + 1 >= n || buf[pos + 1] != b'\n' { return None; }
+                if sz_digs == 0 || (pos >= n || 1 >= n - pos) || buf[pos + 1] != b'\n' { return None; }
                 pos += 2;
                 if cur_sz == 0 {
                     state = 4;
@@ -1695,7 +1495,7 @@ pub fn chunked_incremental_feed_resume_fsm_loop(buf: &[u8], max_body: usize) -> 
             }
         } else if state == 1 {
             if b == b'\r' {
-                if pos + 1 >= n || buf[pos + 1] != b'\n' { return None; }
+                if (pos >= n || 1 >= n - pos) || buf[pos + 1] != b'\n' { return None; }
                 pos += 2;
                 if cur_sz == 0 {
                     state = 4;
@@ -1716,7 +1516,7 @@ pub fn chunked_incremental_feed_resume_fsm_loop(buf: &[u8], max_body: usize) -> 
             pos += take;
             if cur_sz == 0 { state = 3; }
         } else if state == 3 {
-            if b != b'\r' || pos + 1 >= n || buf[pos + 1] != b'\n' { return None; }
+            if b != b'\r' || (pos >= n || 1 >= n - pos) || buf[pos + 1] != b'\n' { return None; }
             pos += 2;
             state = 0;
             sz_digs = 0;
@@ -1739,7 +1539,7 @@ pub fn chunked_trailer_allowlist_filter_loop(buf: &[u8], max_trailers: usize) ->
     let mut pos: usize = 0;
     let mut accepted: usize = 0;
     while pos < n {
-        if pos + 1 < n && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { return Some((accepted, pos + 2)); }
+        if (pos < n && 1 < n - pos) && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { return Some((accepted, pos + 2)); }
         if buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
         let ns = pos;
         'tn: while pos < n && buf[pos] != b':' {
@@ -1762,7 +1562,7 @@ pub fn chunked_trailer_allowlist_filter_loop(buf: &[u8], max_trailers: usize) ->
             if b == 0 || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F { return None; }
             pos += 1;
         }
-        if pos + 1 >= n || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\r' || buf[pos + 1] != b'\n' { return None; }
         pos += 2;
         if accepted >= max_trailers { return None; }
         accepted += 1;
@@ -1783,7 +1583,7 @@ pub fn chunked_multi_extension_quoted_unescape_loop(buf: &[u8], max_exts: usize)
     let mut unescaped_len: usize = 0;
     while pos < n {
         if buf[pos] == b'\r' {
-            if pos + 1 >= n || buf[pos + 1] != b'\n' { return None; }
+            if (pos >= n || 1 >= n - pos) || buf[pos + 1] != b'\n' { return None; }
             return Some((exts, unescaped_len));
         }
         if buf[pos] != b';' { return None; }
@@ -1805,16 +1605,16 @@ pub fn chunked_multi_extension_quoted_unescape_loop(buf: &[u8], max_exts: usize)
                     let b = buf[pos];
                     if b == b'"' { pos += 1; closed = true; break; }
                     if b == b'\\' {
-                        if pos + 1 >= n { return None; }
+                        if pos >= n || 1 >= n - pos { return None; }
                         let esc = buf[pos + 1];
                         if esc < 0x20 && esc != b'\t' { return None; }
                         pos += 2;
-                        unescaped_len += 1;
+                        unescaped_len = unescaped_len.saturating_add(1);
                         continue;
                     }
                     if b < 0x20 && b != b'\t' { return None; }
                     pos += 1;
-                    unescaped_len += 1;
+                    unescaped_len = unescaped_len.saturating_add(1);
                 }
                 if !closed { return None; }
             } else {
@@ -1823,7 +1623,7 @@ pub fn chunked_multi_extension_quoted_unescape_loop(buf: &[u8], max_exts: usize)
                     let b = buf[pos];
                     if b <= 0x20 || b >= 0x7F { return None; }
                     pos += 1;
-                    unescaped_len += 1;
+                    unescaped_len = unescaped_len.saturating_add(1);
                 }
                 if pos == vs { return None; }
             }
@@ -1876,24 +1676,24 @@ pub fn chunked_e2e_chunks_ext_trailers_fsm_loop(
             if b == 0 || b == b'\n' || b == 0x7F { return None; }
             pos += 1;
         }
-        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
         pos += 2;
         if sz == 0 {
             saw_zero = true;
             break;
         }
-        if total_body + sz > max_body || pos + sz + 2 > n { return None; }
+        if (total_body > max_body || sz > max_body - total_body) || (pos > n || sz > n - pos || 2 > n - pos - sz) { return None; }
         pos += sz;
         if buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
         pos += 2;
         total_body += sz;
-        chunks += 1;
+        chunks = chunks.saturating_add(1);
     }
     if !saw_zero { return None; }
     let mut tr_cnt: usize = 0;
     let mut tr_done = false;
     'trl: while pos < n {
-        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' {
+        if (pos < n && 1 < n - pos) && buf[pos] == b'\n' && buf[pos + 1] == b'\n' {
             pos += 2;
             tr_done = true;
             break;
@@ -1914,9 +1714,9 @@ pub fn chunked_e2e_chunks_ext_trailers_fsm_loop(
             if b == 0 || b == b'\n' || b == 0x7F { return None; }
             pos += 1;
         }
-        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
         pos += 2;
-        tr_cnt += 1;
+        tr_cnt = tr_cnt.saturating_add(1);
     }
     if !tr_done { return None; }
     Some((chunks, total_body, pos))
@@ -1958,7 +1758,7 @@ pub fn ndjson_json_object_records_fsm_loop(
         let lb = buf[end - 1];
         let ok_delim = (fb == b'{' && lb == b'}') || (fb == b'[' && lb == b']');
         if !ok_delim { return None; }
-        payload_bytes += rlen;
+        payload_bytes = payload_bytes.saturating_add(rlen);
         lines += 1;
     }
     Some((lines, payload_bytes, pos))
@@ -2103,7 +1903,7 @@ pub fn chunked_ext_kv_strict_fsm_loop(
                 'qs: while pos < n {
                     let b = buf[pos];
                     if b == b'\\' {
-                        if pos + 1 >= n { return None; }
+                        if pos >= n || 1 >= n - pos { return None; }
                         let nb = buf[pos + 1];
                         if nb < 0x20 && nb != b'\t' { return None; }
                         pos += 2;
@@ -2129,7 +1929,7 @@ pub fn chunked_ext_kv_strict_fsm_loop(
                 if pos == vs { return None; }
             }
         }
-        exts += 1;
+        exts = exts.saturating_add(1);
     }
     Some((exts, pos))
 }
@@ -2188,7 +1988,7 @@ pub fn chunked_full_streaming_parser_e2e_fsm_loop(
                     pos += 1;
                     let mut closed = false;
                     'eqs: while pos < n {
-                        if buf[pos] == b'\\' { if pos + 1 >= n { return None; } pos += 2; }
+                        if buf[pos] == b'\\' { if pos >= n || 1 >= n - pos { return None; } pos += 2; }
                         else if buf[pos] == b'"' { pos += 1; closed = true; break; }
                         else { if buf[pos] == 0 || buf[pos] == b'\n' || buf[pos] == b'\n' { return None; } pos += 1; }
                     }
@@ -2202,22 +2002,22 @@ pub fn chunked_full_streaming_parser_e2e_fsm_loop(
                     if pos == evs { return None; }
                 }
             }
-            ext_cnt += 1;
+            ext_cnt = ext_cnt.saturating_add(1);
         }
-        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
         pos += 2;
         if sz == 0 { saw_zero = true; break; }
-        if sz > max_total - total || pos + sz + 2 > n { return None; }
+        if sz > max_total - total || (pos > n || sz > n - pos || 2 > n - pos - sz) { return None; }
         if buf[pos + sz] != b'\n' || buf[pos + sz + 1] != b'\n' { return None; }
         pos += sz + 2;
         total += sz;
-        chunks += 1;
+        chunks = chunks.saturating_add(1);
     }
     if !saw_zero { return None; }
     let mut tr_cnt: usize = 0;
     let mut tr_done = false;
     'trl: while pos < n {
-        if pos + 1 < n && buf[pos] == b'\n' && buf[pos + 1] == b'\n' { pos += 2; tr_done = true; break; }
+        if (pos < n && 1 < n - pos) && buf[pos] == b'\n' && buf[pos + 1] == b'\n' { pos += 2; tr_done = true; break; }
         if tr_cnt >= max_trailers || buf[pos] == b' ' || buf[pos] == b'\t' { return None; }
         let ns = pos;
         'tn: while pos < n && buf[pos] != b':' {
@@ -2234,9 +2034,9 @@ pub fn chunked_full_streaming_parser_e2e_fsm_loop(
             if buf[pos] == 0 || buf[pos] == b'\n' || buf[pos] == 0x7F { return None; }
             pos += 1;
         }
-        if pos + 1 >= n || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
+        if (pos >= n || 1 >= n - pos) || buf[pos] != b'\n' || buf[pos + 1] != b'\n' { return None; }
         pos += 2;
-        tr_cnt += 1;
+        tr_cnt = tr_cnt.saturating_add(1);
     }
     if !tr_done { return None; }
     Some((chunks, total, pos))
@@ -2277,7 +2077,7 @@ pub fn chunked_body_timeout_and_digest_stream_loop(
         prev_ms = ms;
         tot_ms = ms;
         if cs == 0 {
-            zero_chunks += 1;
+            zero_chunks = zero_chunks.saturating_add(1);
             if zero_chunks > 8 { return None; }
         } else {
             zero_chunks = 0;
@@ -2285,7 +2085,7 @@ pub fn chunked_body_timeout_and_digest_stream_loop(
             tot_bytes += cs;
             if cs > max_chunk_seen { max_chunk_seen = cs; }
             let combined = rem_block + cs;
-            blocks64 += combined / 64;
+            blocks64 = blocks64.saturating_add(combined / 64);
             rem_block = combined % 64;
         }
         if dt >= 1000 && min_bytes_per_sec > 0 {
@@ -2293,7 +2093,7 @@ pub fn chunked_body_timeout_and_digest_stream_loop(
             if secs <= 3600 && min_bytes_per_sec <= 1_000_000 {
                 let req_min = secs * min_bytes_per_sec;
                 if cs < req_min {
-                    slow_strikes += 1;
+                    slow_strikes = slow_strikes.saturating_add(1);
                     if slow_strikes >= 3 { return None; }
                 } else {
                     slow_strikes = 0;
@@ -2302,7 +2102,7 @@ pub fn chunked_body_timeout_and_digest_stream_loop(
         }
         i += 1;
     }
-    let final_blocks = blocks64 + (if rem_block + 9 <= 64 { 1 } else { 2 });
+    let final_blocks = blocks64 + (if rem_block <= 64 && 9 <= 64 - rem_block { 1 } else { 2 });
     let _diag = (zero_chunks, slow_strikes, max_chunk_seen, rem_block);
     Some((tot_bytes, final_blocks, tot_ms))
 }
@@ -2343,10 +2143,10 @@ pub fn chunked_sse_ndjson_multiplex_stream_loop(
         let le = pos;
         if pos < n && buf[pos] == b'\n' {
             pos += 1;
-            if pos < n && buf[pos] == b'\n' { pos += 1; crlf_lines += 1; }
+            if pos < n && buf[pos] == b'\n' { pos += 1; crlf_lines = crlf_lines.saturating_add(1); }
         } else if pos < n && buf[pos] == b'\n' {
             pos += 1;
-            lf_lines += 1;
+            lf_lines = lf_lines.saturating_add(1);
         }
         let llen = le - ls;
         if is_sse {
@@ -2360,7 +2160,7 @@ pub fn chunked_sse_ndjson_multiplex_stream_loop(
                     ev_has_type = false;
                 }
             } else if buf[ls] == b':' {
-                comments += 1;
+                comments = comments.saturating_add(1);
             } else {
                 let mut col = ls;
                 'fc: while col < le && buf[col] != b':' { col += 1; }
@@ -2370,8 +2170,8 @@ pub fn chunked_sse_ndjson_multiplex_stream_loop(
                 let vlen = le - vs;
                 if flen == 4 && buf[ls] == b'd' && buf[ls + 1] == b'a' && buf[ls + 2] == b't' && buf[ls + 3] == b'a' {
                     in_event = true;
-                    ev_data_lines += 1;
-                    data_bytes += vlen;
+                    ev_data_lines = ev_data_lines.saturating_add(1);
+                    data_bytes = data_bytes.saturating_add(vlen);
                     if vlen > max_rec_len { max_rec_len = vlen; }
                 } else if flen == 2 && buf[ls] == b'i' && buf[ls + 1] == b'd' {
                     ev_has_id = true;
@@ -2391,9 +2191,9 @@ pub fn chunked_sse_ndjson_multiplex_stream_loop(
                 let ok_j = (fb == b'{' && lb == b'}') || (fb == b'[' && lb == b']') || (fb == b'"' && lb == b'"');
                 if !ok_j { return None; }
                 let rlen = e - s;
-                data_bytes += rlen;
+                data_bytes = data_bytes.saturating_add(rlen);
                 if rlen > max_rec_len { max_rec_len = rlen; }
-                recs += 1;
+                recs = recs.saturating_add(1);
             }
         }
     }
@@ -2460,7 +2260,7 @@ pub fn chunked_secure_streaming_fsm_loop(
             } else if b == b'\n' || b == 0 {
                 return None;
             } else {
-                ext_bytes += 1;
+                ext_bytes = ext_bytes.saturating_add(1);
                 if ext_bytes > max_ext_bytes { return None; }
             }
         } else if state == 3 {
@@ -2471,14 +2271,14 @@ pub fn chunked_secure_streaming_fsm_loop(
             } else {
                 if cur_size > max_body_bytes || decoded_total > max_body_bytes - cur_size { return None; }
                 data_rem = cur_size;
-                chunk_count += 1;
+                chunk_count = chunk_count.saturating_add(1);
                 state = 4;
             }
             cur_size = 0;
             hex_digits = 0;
             ext_bytes = 0;
         } else if state == 4 {
-            decoded_total += 1;
+            decoded_total = decoded_total.saturating_add(1);
             data_rem -= 1;
             if data_rem == 0 { state = 5; }
         } else if state == 5 {
@@ -2503,7 +2303,7 @@ pub fn chunked_secure_streaming_fsm_loop(
                 if trailer_name_len == 0 { return None; }
                 state = 9;
             } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'-' || (b >= b'0' && b <= b'9') {
-                trailer_name_len += 1;
+                trailer_name_len = trailer_name_len.saturating_add(1);
                 if trailer_name_len > 128 { return None; }
             } else {
                 return None;
@@ -2514,12 +2314,12 @@ pub fn chunked_secure_streaming_fsm_loop(
             } else if b == b'\n' || b == 0 {
                 return None;
             } else {
-                trailer_val_len += 1;
+                trailer_val_len = trailer_val_len.saturating_add(1);
                 if trailer_val_len > 4096 { return None; }
             }
         } else if state == 10 {
             if b != b'\n' { return None; }
-            trailer_count += 1;
+            trailer_count = trailer_count.saturating_add(1);
             state = 7;
         } else if state == 11 {
             if b != b'\n' { return None; }
@@ -2570,13 +2370,13 @@ pub fn chunked_trailer_policy_and_limits_fsm_loop(
             // Non-zero data chunk
             if zero_seen || sz == 0 { return None; }
             if sz > max_body || body_bytes > max_body - sz { return None; }
-            body_bytes += sz;
-            chunk_count += 1;
+            body_bytes = body_bytes.saturating_add(sz);
+            chunk_count = chunk_count.saturating_add(1);
             if sz > largest_chunk { largest_chunk = sz; }
         } else if ev == 1 {
             // Chunk extension bytes
             if zero_seen || sz > 4096 || ext_bytes_total > 16384 - sz { return None; }
-            ext_bytes_total += sz;
+            ext_bytes_total = ext_bytes_total.saturating_add(sz);
         } else if ev == 2 {
             // Terminal 0-size chunk
             if zero_seen || sz != 0 { return None; }
@@ -2586,20 +2386,20 @@ pub fn chunked_trailer_policy_and_limits_fsm_loop(
             if !zero_seen || trailer_ok >= max_trailers { return None; }
             if sz == 0 || sz > 4096 || trailer_bytes > 32768 - sz { return None; }
             trailer_ok += 1;
-            trailer_bytes += sz;
+            trailer_bytes = trailer_bytes.saturating_add(sz);
         } else if ev == 4 {
             // Custom allowlisted trailer
             if !zero_seen || trailer_ok >= max_trailers { return None; }
             if sz == 0 || sz > 4096 || trailer_bytes > 32768 - sz { return None; }
             trailer_ok += 1;
-            trailer_bytes += sz;
-            allowlist_hits += 1;
+            trailer_bytes = trailer_bytes.saturating_add(sz);
+            allowlist_hits = allowlist_hits.saturating_add(1);
         } else if ev == 5 {
             // Forbidden trailer (Transfer-Encoding, Content-Length, Host, Authorization, Cookie) -> reject
             return None;
         } else if ev == 6 {
             // Backpressure pause signal
-            backpressure_pauses += 1;
+            backpressure_pauses = backpressure_pauses.saturating_add(1);
         } else {
             return None;
         }
@@ -2638,7 +2438,7 @@ pub fn chunked_ext_token_and_quoted_string_fsm_loop(
         let b = buf[i];
         if b == 0 || b == b'\r' || b == b'\n' { return None; }
         if state == 0 {
-            if b == b' ' || b == b'\t' { ows_skipped += 1; }
+            if b == b' ' || b == b'\t' { ows_skipped = ows_skipped.saturating_add(1); }
             else if b == b';' {
                 if exts >= max_exts { return None; }
                 exts += 1;
@@ -2647,51 +2447,51 @@ pub fn chunked_ext_token_and_quoted_string_fsm_loop(
                 state = 1;
             } else { return None; }
         } else if state == 1 {
-            if b == b' ' || b == b'\t' { if name_len == 0 { ows_skipped += 1; } else { state = 2; } }
+            if b == b' ' || b == b'\t' { if name_len == 0 { ows_skipped = ows_skipped.saturating_add(1); } else { state = 2; } }
             else if b == b'=' { if name_len == 0 { return None; } state = 3; }
             else if b == b';' {
                 if name_len == 0 || exts >= max_exts { return None; }
-                bare_flags += 1;
+                bare_flags = bare_flags.saturating_add(1);
                 exts += 1;
                 name_len = 0;
             } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' {
-                name_len += 1;
+                name_len = name_len.saturating_add(1);
                 if name_len > 64 { return None; }
             } else { return None; }
         } else if state == 2 {
-            if b == b' ' || b == b'\t' { ows_skipped += 1; }
+            if b == b' ' || b == b'\t' { ows_skipped = ows_skipped.saturating_add(1); }
             else if b == b'=' { state = 3; }
             else if b == b';' {
                 if exts >= max_exts { return None; }
-                bare_flags += 1;
+                bare_flags = bare_flags.saturating_add(1);
                 exts += 1;
                 name_len = 0;
                 state = 1;
             } else { return None; }
         } else if state == 3 {
-            if b == b' ' || b == b'\t' { ows_skipped += 1; }
-            else if b == b'"' { quoted_vals += 1; val_len = 0; state = 5; }
+            if b == b' ' || b == b'\t' { ows_skipped = ows_skipped.saturating_add(1); }
+            else if b == b'"' { quoted_vals = quoted_vals.saturating_add(1); val_len = 0; state = 5; }
             else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' {
-                token_vals += 1;
+                token_vals = token_vals.saturating_add(1);
                 val_len = 1;
                 state = 4;
             } else { return None; }
         } else if state == 4 {
-            if b == b' ' || b == b'\t' { ows_skipped += 1; state = 0; }
+            if b == b' ' || b == b'\t' { ows_skipped = ows_skipped.saturating_add(1); state = 0; }
             else if b == b';' {
                 if exts >= max_exts { return None; }
                 exts += 1;
                 name_len = 0;
                 state = 1;
             } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' {
-                val_len += 1;
+                val_len = val_len.saturating_add(1);
                 if val_len > 256 { return None; }
             } else { return None; }
         } else {
-            if escaped { escaped = false; esc_pairs += 1; val_len += 1; }
+            if escaped { escaped = false; esc_pairs = esc_pairs.saturating_add(1); val_len = val_len.saturating_add(1); }
             else if b == b'\\' { escaped = true; }
             else if b == b'"' { state = 0; }
-            else if b >= 0x20 && b != 0x7f { val_len += 1; if val_len > 256 { return None; } }
+            else if b >= 0x20 && b != 0x7f { val_len = val_len.saturating_add(1); if val_len > 256 { return None; } }
             else { return None; }
         }
         i += 1;
@@ -2740,7 +2540,7 @@ pub fn chunked_rolling_checksum_and_size_histogram_fsm_loop(
     while i < n {
         let sz = chunk_sizes[i];
         let h = chunk_hashes[i];
-        if zero_terminated { trailing_after_zero += 1; return None; }
+        if zero_terminated { trailing_after_zero = trailing_after_zero.saturating_add(1); return None; }
         if sz == 0 {
             zero_terminated = true;
             rolling_acc = (rolling_acc ^ h) & 0x7fff_ffff;
@@ -2748,18 +2548,18 @@ pub fn chunked_rolling_checksum_and_size_histogram_fsm_loop(
             if chunks >= max_chunks { return None; }
             if sz > max_total_bytes || total_bytes > max_total_bytes - sz { return None; }
             chunks += 1;
-            total_bytes += sz;
+            total_bytes = total_bytes.saturating_add(sz);
             if sz < min_chunk { min_chunk = sz; }
             if sz > max_chunk { max_chunk = sz; }
-            if sz < 16 { tiny_chunks += 1; consecutive_tiny += 1; if consecutive_tiny > max_consecutive_tiny { max_consecutive_tiny = consecutive_tiny; } }
-            else if sz < 256 { small_chunks += 1; consecutive_tiny = 0; }
-            else if sz < 4096 { medium_chunks += 1; consecutive_tiny = 0; }
-            else if sz < 65536 { large_chunks += 1; consecutive_tiny = 0; }
-            else { huge_chunks += 1; consecutive_tiny = 0; }
+            if sz < 16 { tiny_chunks = tiny_chunks.saturating_add(1); consecutive_tiny = consecutive_tiny.saturating_add(1); if consecutive_tiny > max_consecutive_tiny { max_consecutive_tiny = consecutive_tiny; } }
+            else if sz < 256 { small_chunks = small_chunks.saturating_add(1); consecutive_tiny = 0; }
+            else if sz < 4096 { medium_chunks = medium_chunks.saturating_add(1); consecutive_tiny = 0; }
+            else if sz < 65536 { large_chunks = large_chunks.saturating_add(1); consecutive_tiny = 0; }
+            else { huge_chunks = huge_chunks.saturating_add(1); consecutive_tiny = 0; }
             if consecutive_tiny > 64 { return None; }
-            if (sz & 7) == 0 { aligned_chunks += 1; } else { unaligned_chunks += 1; }
+            if (sz & 7) == 0 { aligned_chunks = aligned_chunks.saturating_add(1); } else { unaligned_chunks = unaligned_chunks.saturating_add(1); }
             rolling_acc = ((rolling_acc ^ (sz & 0xffff)) + (h & 0xffff)) & 0x7fff_ffff;
-            crc_rounds += 1;
+            crc_rounds = crc_rounds.saturating_add(1);
         }
         i += 1;
     }
@@ -2807,34 +2607,34 @@ pub fn chunked_ndjson_jsonseq_streaming_codec_fsm_loop(ops: &[u8], rec_lens: &[u
         } else if op == 1 {
             if eof_seen || rlen == 0 { return None; }
             if mode_jsonseq && !in_record {
-                if fl == 1 { rs_prefixes_seen += 1; in_record = true; }
+                if fl == 1 { rs_prefixes_seen = rs_prefixes_seen.saturating_add(1); in_record = true; }
                 else { return None; }
             } else { in_record = true; }
-            if cur_line + rlen > max_line_bytes { return None; }
+            if cur_line > max_line_bytes || rlen > max_line_bytes - cur_line { return None; }
             cur_line += rlen;
-            buffered_bytes += rlen;
+            buffered_bytes = buffered_bytes.saturating_add(rlen);
             if cur_line > peak_line { peak_line = cur_line; }
         } else if op == 2 {
             if eof_seen { return None; }
             if !in_record && cur_line == 0 {
                 if mode_jsonseq { return None; }
-                empty_lines_skipped += 1;
+                empty_lines_skipped = empty_lines_skipped.saturating_add(1);
             } else {
                 if records >= max_recs { return None; }
                 records += 1;
-                total_bytes += cur_line;
-                if fl == 1 { crlf_lines += 1; total_bytes += 2; } else { lf_lines += 1; total_bytes += 1; }
+                total_bytes = total_bytes.saturating_add(cur_line);
+                if fl == 1 { crlf_lines = crlf_lines.saturating_add(1); total_bytes = total_bytes.saturating_add(2); } else { lf_lines = lf_lines.saturating_add(1); total_bytes = total_bytes.saturating_add(1); }
                 cur_line = 0;
                 in_record = false;
             }
         } else if op == 3 {
             if eof_seen || !mode_jsonseq { return None; }
-            if in_record && cur_line > 0 { truncated_recs += 1; cur_line = 0; }
-            rs_prefixes_seen += 1;
+            if in_record && cur_line > 0 { truncated_recs = truncated_recs.saturating_add(1); cur_line = 0; }
+            rs_prefixes_seen = rs_prefixes_seen.saturating_add(1);
             in_record = true;
         } else if op == 4 {
             if buffered_bytes > 0 {
-                flushed_batches += 1;
+                flushed_batches = flushed_batches.saturating_add(1);
                 buffered_bytes = 0;
             }
         } else if op == 5 {
@@ -2843,7 +2643,7 @@ pub fn chunked_ndjson_jsonseq_streaming_codec_fsm_loop(ops: &[u8], rec_lens: &[u
             if in_record && cur_line > 0 {
                 if records >= max_recs { return None; }
                 records += 1;
-                total_bytes += cur_line;
+                total_bytes = total_bytes.saturating_add(cur_line);
                 cur_line = 0;
                 in_record = false;
             }
@@ -2852,9 +2652,9 @@ pub fn chunked_ndjson_jsonseq_streaming_codec_fsm_loop(ops: &[u8], rec_lens: &[u
             if records >= max_recs { return None; }
             records += 1;
             if rlen > peak_line { peak_line = rlen; }
-            total_bytes += rlen + if mode_jsonseq { 2 } else { 1 };
-            if mode_jsonseq { rs_prefixes_seen += 1; }
-            lf_lines += 1;
+            total_bytes = total_bytes.saturating_add(rlen + if mode_jsonseq { 2 } else { 1 });
+            if mode_jsonseq { rs_prefixes_seen = rs_prefixes_seen.saturating_add(1); }
+            lf_lines = lf_lines.saturating_add(1);
         } else { return None; }
         i += 1;
     }
@@ -2905,24 +2705,24 @@ pub fn chunked_secure_sse_event_stream_codec_fsm_loop(ops: &[u8], field_lens: &[
             if i != 0 || bom_stripped || flen != 3 { return None; }
             bom_stripped = true;
         } else if op == 1 {
-            if ev == 1 { nul_rejected += 1; return None; }
+            if ev == 1 { nul_rejected = nul_rejected.saturating_add(1); return None; }
             if cur_fields >= max_fields { return None; }
             let add = if has_data { flen + 1 } else { flen };
-            if cur_data_bytes + add > max_data_bytes { return None; }
+            if cur_data_bytes > max_data_bytes || add > max_data_bytes - cur_data_bytes { return None; }
             cur_data_bytes += add;
             cur_fields += 1;
             has_data = true;
             if cur_data_bytes > peak_data_bytes { peak_data_bytes = cur_data_bytes; }
             if cur_fields > peak_fields { peak_fields = cur_fields; }
-            if ev == 2 { crlf_eols += 1; } else if ev == 3 { cr_eols += 1; } else { lf_eols += 1; }
+            if ev == 2 { crlf_eols = crlf_eols.saturating_add(1); } else if ev == 3 { cr_eols = cr_eols.saturating_add(1); } else { lf_eols = lf_eols.saturating_add(1); }
         } else if op == 2 {
-            if ev == 1 { nul_rejected += 1; return None; }
+            if ev == 1 { nul_rejected = nul_rejected.saturating_add(1); return None; }
             if cur_fields >= max_fields || flen > 256 { return None; }
             cur_fields += 1;
             has_event_type = flen > 0;
             if cur_fields > peak_fields { peak_fields = cur_fields; }
         } else if op == 3 {
-            if ev == 1 { nul_rejected += 1; return None; }
+            if ev == 1 { nul_rejected = nul_rejected.saturating_add(1); return None; }
             if cur_fields >= max_fields || flen > max_id_len { return None; }
             cur_fields += 1;
             cur_id_len = flen;
@@ -2935,14 +2735,14 @@ pub fn chunked_secure_sse_event_stream_codec_fsm_loop(ops: &[u8], field_lens: &[
             if cur_fields > peak_fields { peak_fields = cur_fields; }
         } else if op == 5 {
             if flen > max_data_bytes { return None; }
-            comments_skipped += 1;
+            comments_skipped = comments_skipped.saturating_add(1);
         } else if op == 6 {
             if cur_fields >= max_fields { return None; }
             cur_fields += 1;
-            unknown_fields += 1;
+            unknown_fields = unknown_fields.saturating_add(1);
             if cur_fields > peak_fields { peak_fields = cur_fields; }
         } else if op == 7 {
-            if has_data { events_dispatched += 1; }
+            if has_data { events_dispatched = events_dispatched.saturating_add(1); }
             cur_data_bytes = 0;
             cur_fields = 0;
             has_data = false;
@@ -2995,37 +2795,37 @@ pub fn chunked_body_timeout_guard_slowloris_fsm_loop(ops: &[u8], dt_ms: &[usize]
             grace_ms = if dt <= max_total_ms { dt } else { max_total_ms };
         } else if op == 1 {
             if completed { return None; }
-            if elapsed_ms + dt > max_total_ms { return None; }
+            if elapsed_ms > max_total_ms || dt > max_total_ms - elapsed_ms { return None; }
             elapsed_ms += dt;
-            if cur_idle_ms + dt > max_idle_ms { return None; }
+            if cur_idle_ms > max_idle_ms || dt > max_idle_ms - cur_idle_ms { return None; }
             cur_idle_ms += dt;
             if cur_idle_ms > peak_idle_ms { peak_idle_ms = cur_idle_ms; }
-            pending_polls += 1;
+            pending_polls = pending_polls.saturating_add(1);
         } else if op == 2 {
             if completed || b == 0 { return None; }
-            if elapsed_ms + dt > max_total_ms { return None; }
+            if elapsed_ms > max_total_ms || dt > max_total_ms - elapsed_ms { return None; }
             elapsed_ms += dt;
-            if cur_idle_ms + dt > max_idle_ms { return None; }
-            if cur_idle_ms + dt > peak_idle_ms { peak_idle_ms = cur_idle_ms + dt; }
-            if total_rx + b > max_body_bytes { return None; }
+            if cur_idle_ms > max_idle_ms || dt > max_idle_ms - cur_idle_ms { return None; }
+            if cur_idle_ms > peak_idle_ms || dt > peak_idle_ms - cur_idle_ms { peak_idle_ms = cur_idle_ms + dt; }
+            if total_rx > max_body_bytes || b > max_body_bytes - total_rx { return None; }
             total_rx += b;
-            chunks_rx += 1;
+            chunks_rx = chunks_rx.saturating_add(1);
             cur_idle_ms = 0;
             last_progress_ms = elapsed_ms;
             if b > peak_chunk_bytes { peak_chunk_bytes = b; }
-            if b < 16 { tiny_chunk_streak += 1; if tiny_chunk_streak > 32 { return None; } }
+            if b < 16 { tiny_chunk_streak = tiny_chunk_streak.saturating_add(1); if tiny_chunk_streak > 32 { return None; } }
             else { tiny_chunk_streak = 0; }
             if elapsed_ms > grace_ms && min_rate_bps > 0 {
                 let active_s = (elapsed_ms - grace_ms) / 1000;
                 if active_s > 0 && total_rx < active_s * min_rate_bps { return None; }
-                rate_checks_passed += 1;
+                rate_checks_passed = rate_checks_passed.saturating_add(1);
             }
         } else if op == 3 {
             if completed { return None; }
-            if elapsed_ms + dt > max_total_ms { return None; }
+            if elapsed_ms > max_total_ms || dt > max_total_ms - elapsed_ms { return None; }
             elapsed_ms += dt;
-            if cur_idle_ms + dt > max_idle_ms { return None; }
-            if cur_idle_ms + dt > peak_idle_ms { peak_idle_ms = cur_idle_ms + dt; }
+            if cur_idle_ms > max_idle_ms || dt > max_idle_ms - cur_idle_ms { return None; }
+            if cur_idle_ms > peak_idle_ms || dt > peak_idle_ms - cur_idle_ms { peak_idle_ms = cur_idle_ms + dt; }
             completed = true;
             cur_idle_ms = 0;
         } else if op == 4 {
@@ -3033,7 +2833,7 @@ pub fn chunked_body_timeout_guard_slowloris_fsm_loop(ops: &[u8], dt_ms: &[usize]
             if elapsed_ms > grace_ms && min_rate_bps > 0 {
                 let active_s = (elapsed_ms - grace_ms) / 1000;
                 if active_s > 0 && total_rx < active_s * min_rate_bps { return None; }
-                rate_checks_passed += 1;
+                rate_checks_passed = rate_checks_passed.saturating_add(1);
             }
         } else { return None; }
         i += 1;
@@ -3073,30 +2873,30 @@ pub fn chunked_wire_encoder_framing_and_trailers_fsm_loop(ops: &[u8], sizes: &[u
             if zero_chunk_written || sz == 0 || frames >= max_frames { return None; }
             let hex_len = if sz < 16 { 1 } else if sz < 256 { 2 } else if sz < 4096 { 3 } else if sz < 65536 { 4 } else if sz < 1048576 { 5 } else { 8 };
             let frame_wire = hex_len + ex + 2 + sz + 2;
-            if wire_bytes + frame_wire > max_wire_bytes { return None; }
+            if wire_bytes > max_wire_bytes || frame_wire > max_wire_bytes - wire_bytes { return None; }
             frames += 1;
             wire_bytes += frame_wire;
-            payload_bytes += sz;
-            ext_bytes_written += ex;
-            hex_overhead_bytes += hex_len + 4;
+            payload_bytes = payload_bytes.saturating_add(sz);
+            ext_bytes_written = ext_bytes_written.saturating_add(ex);
+            hex_overhead_bytes = hex_overhead_bytes.saturating_add(hex_len + 4);
             if sz > max_single_chunk { max_single_chunk = sz; }
         } else if op == 1 {
             if zero_chunk_written { return None; }
             let term_wire = 1 + ex + 2;
-            if wire_bytes + term_wire > max_wire_bytes { return None; }
+            if wire_bytes > max_wire_bytes || term_wire > max_wire_bytes - wire_bytes { return None; }
             zero_chunk_written = true;
             wire_bytes += term_wire;
-            ext_bytes_written += ex;
-            hex_overhead_bytes += 3;
+            ext_bytes_written = ext_bytes_written.saturating_add(ex);
+            hex_overhead_bytes = hex_overhead_bytes.saturating_add(3);
         } else if op == 2 {
             if !zero_chunk_written || crlf_finalized || sz == 0 || ex == 0 { return None; }
             let tr_wire = sz + 2 + ex + 2;
-            if wire_bytes + tr_wire > max_wire_bytes { return None; }
-            trailers_written += 1;
+            if wire_bytes > max_wire_bytes || tr_wire > max_wire_bytes - wire_bytes { return None; }
+            trailers_written = trailers_written.saturating_add(1);
             wire_bytes += tr_wire;
         } else if op == 3 {
             if !zero_chunk_written || crlf_finalized { return None; }
-            if wire_bytes + 2 > max_wire_bytes { return None; }
+            if wire_bytes > max_wire_bytes || 2 > max_wire_bytes - wire_bytes { return None; }
             wire_bytes += 2;
             crlf_finalized = true;
         } else { return None; }
@@ -3136,21 +2936,21 @@ pub fn chunked_body_backpressure_watermark_pipe_fsm_loop(ops: &[u8], amounts: &[
         let amt = amounts[i];
         if op == 0 {
             if upstream_eof || downstream_closed || amt == 0 { return None; }
-            if cur_buf + amt > max_buffered || total_in + amt > max_total { return None; }
+            if (cur_buf > max_buffered || amt > max_buffered - cur_buf) || (total_in > max_total || amt > max_total - total_in) { return None; }
             cur_buf += amt;
             total_in += amt;
             if cur_buf > peak_buf { peak_buf = cur_buf; }
-            if !paused && cur_buf >= high_wm { paused = true; backpressure_pauses += 1; }
+            if !paused && cur_buf >= high_wm { paused = true; backpressure_pauses = backpressure_pauses.saturating_add(1); }
         } else if op == 1 {
             if downstream_closed || amt == 0 || amt > cur_buf { return None; }
-            if total_out + amt > max_total { return None; }
+            if total_out > max_total || amt > max_total - total_out { return None; }
             cur_buf -= amt;
             total_out += amt;
-            if paused && cur_buf <= low_wm { paused = false; resumes += 1; wake_signals += 1; }
+            if paused && cur_buf <= low_wm { paused = false; resumes = resumes.saturating_add(1); wake_signals = wake_signals.saturating_add(1); }
         } else if op == 2 {
             if upstream_eof { return None; }
             upstream_eof = true;
-            wake_signals += 1;
+            wake_signals = wake_signals.saturating_add(1);
         } else if op == 3 {
             if downstream_closed { return None; }
             downstream_closed = true;
@@ -3159,8 +2959,8 @@ pub fn chunked_body_backpressure_watermark_pipe_fsm_loop(ops: &[u8], amounts: &[
             if amt == 0 || amt > max_buffered { return None; }
             high_wm = amt;
             low_wm = amt / 3;
-            if !paused && cur_buf >= high_wm { paused = true; backpressure_pauses += 1; }
-            else if paused && cur_buf <= low_wm { paused = false; resumes += 1; }
+            if !paused && cur_buf >= high_wm { paused = true; backpressure_pauses = backpressure_pauses.saturating_add(1); }
+            else if paused && cur_buf <= low_wm { paused = false; resumes = resumes.saturating_add(1); }
         } else { return None; }
         i += 1;
     }
@@ -3199,7 +2999,7 @@ pub fn chunked_incremental_decoder_eof_and_trailers_fsm_loop(ops: &[u8], lens: &
             if state != 0 { return None; }
             if v == 0 { state = 3; }
             else {
-                if chunks >= max_chunks || body_bytes + v > max_body { return None; }
+                if chunks >= max_chunks || (body_bytes > max_body || v > max_body - body_bytes) { return None; }
                 rem_chunk = v;
                 chunks += 1;
                 state = 1;
@@ -3207,23 +3007,23 @@ pub fn chunked_incremental_decoder_eof_and_trailers_fsm_loop(ops: &[u8], lens: &
         } else if op == 1 {
             if state != 0 && state != 1 { return None; }
             if v > 256 { return None; }
-            ext_seen += 1;
+            ext_seen = ext_seen.saturating_add(1);
         } else if op == 2 {
             if state != 1 || v == 0 || v > rem_chunk { return None; }
             rem_chunk -= v;
-            body_bytes += v;
-            if rem_chunk == 0 { state = 2; } else { partial_reads += 1; }
+            body_bytes = body_bytes.saturating_add(v);
+            if rem_chunk == 0 { state = 2; } else { partial_reads = partial_reads.saturating_add(1); }
         } else if op == 3 {
             if state != 2 { return None; }
-            crlf_checks += 1;
+            crlf_checks = crlf_checks.saturating_add(1);
             state = 0;
         } else if op == 4 {
-            if state != 3 || v == 0 || trailers >= max_trailers || trailer_bytes + v > 16384 { return None; }
+            if state != 3 || v == 0 || trailers >= max_trailers || (trailer_bytes > 16384 || v > 16384 - trailer_bytes) { return None; }
             trailers += 1;
             trailer_bytes += v;
         } else if op == 5 {
             if state != 3 { return None; }
-            crlf_checks += 1;
+            crlf_checks = crlf_checks.saturating_add(1);
             state = 4;
         } else { return None; }
         i += 1;
@@ -3271,17 +3071,17 @@ pub fn chunked_rfc9112_strict_hex_ext_trailer_pipeline_fsm_loop(ops: &[u8], vals
             hex_digits += 1;
         } else if op == 1 {
             if phase != 0 || hex_digits == 0 || v == 0 { return None; }
-            if ext_bytes + v > max_ext_bytes { return None; }
+            if ext_bytes > max_ext_bytes || v > max_ext_bytes - ext_bytes { return None; }
             ext_bytes += v;
-            ext_params += 1;
-            if v >= 4 { quoted_exts += 1; }
+            ext_params = ext_params.saturating_add(1);
+            if v >= 4 { quoted_exts = quoted_exts.saturating_add(1); }
         } else if op == 2 {
             if phase != 0 || hex_digits == 0 { return None; }
-            crlf_delims += 1;
+            crlf_delims = crlf_delims.saturating_add(1);
             if cur_size == 0 {
                 phase = 3;
             } else {
-                if chunks >= max_chunks || body_bytes + cur_size > max_body { return None; }
+                if chunks >= max_chunks || (body_bytes > max_body || cur_size > max_body - body_bytes) { return None; }
                 rem_data = cur_size;
                 if cur_size > peak_chunk { peak_chunk = cur_size; }
                 chunks += 1;
@@ -3292,20 +3092,20 @@ pub fn chunked_rfc9112_strict_hex_ext_trailer_pipeline_fsm_loop(ops: &[u8], vals
         } else if op == 3 {
             if phase != 1 || v == 0 || v > rem_data { return None; }
             rem_data -= v;
-            body_bytes += v;
+            body_bytes = body_bytes.saturating_add(v);
             if rem_data == 0 { phase = 2; }
         } else if op == 4 {
             if phase != 2 { return None; }
-            crlf_delims += 1;
+            crlf_delims = crlf_delims.saturating_add(1);
             phase = 0;
         } else if op == 5 {
             if phase != 3 || v == 0 || v > 4096 { return None; }
-            trailers_ok += 1;
-            trailer_bytes += v;
-            crlf_delims += 1;
+            trailers_ok = trailers_ok.saturating_add(1);
+            trailer_bytes = trailer_bytes.saturating_add(v);
+            crlf_delims = crlf_delims.saturating_add(1);
         } else if op == 6 {
             if phase != 3 { return None; }
-            crlf_delims += 1;
+            crlf_delims = crlf_delims.saturating_add(1);
             phase = 4;
             eof_clean = true;
         } else if op == 7 {
@@ -3353,35 +3153,35 @@ pub fn chunked_range_replay_and_limited_body_adapter_fsm_loop(ops: &[u8], sizes:
         let sz = sizes[i];
         if op == 0 {
             if fused_eof || sz == 0 { return None; }
-            if total_seen + sz > max_limit { return None; }
-            frames_in += 1;
+            if total_seen > max_limit || sz > max_limit - total_seen { return None; }
+            frames_in = frames_in.saturating_add(1);
             let seg_start = total_seen;
             let seg_end = total_seen + sz;
             total_seen = seg_end;
             if !replay_overflowed {
-                if replay_buf_len + sz <= max_replay {
+                if replay_buf_len <= max_replay && sz <= max_replay - replay_buf_len {
                     replay_buf_len += sz;
                 } else {
                     replay_overflowed = true;
                 }
             }
             if seg_end <= range_start {
-                skipped_prefix += sz;
+                skipped_prefix = skipped_prefix.saturating_add(sz);
             } else if seg_start > range_end {
-                clipped_suffix += sz;
+                clipped_suffix = clipped_suffix.saturating_add(sz);
             } else {
                 let lo = if seg_start > range_start { seg_start } else { range_start };
                 let hi = if seg_end <= range_end + 1 { seg_end } else { range_end + 1 };
                 if hi > lo {
                     let take = hi - lo;
-                    if emitted_bytes + take > max_limit { return None; }
+                    if emitted_bytes > max_limit || take > max_limit - emitted_bytes { return None; }
                     emitted_bytes += take;
-                    frames_emitted += 1;
+                    frames_emitted = frames_emitted.saturating_add(1);
                 }
             }
         } else if op == 1 {
             if fused_eof { return None; }
-            trailers_forwarded += 1;
+            trailers_forwarded = trailers_forwarded.saturating_add(1);
         } else if op == 2 {
             if fused_eof { return None; }
             if chain_part == 0 {
@@ -3391,9 +3191,9 @@ pub fn chunked_range_replay_and_limited_body_adapter_fsm_loop(ops: &[u8], sizes:
             }
         } else if op == 3 {
             if !replay_overflowed && replay_buf_len <= max_replay {
-                clone_attempts_ok += 1;
+                clone_attempts_ok = clone_attempts_ok.saturating_add(1);
             } else {
-                clone_attempts_denied += 1;
+                clone_attempts_denied = clone_attempts_denied.saturating_add(1);
             }
         } else if op == 4 {
             fused_eof = true;
@@ -3445,15 +3245,15 @@ pub fn chunked_sse_multiline_retry_and_last_event_id_fsm_loop(ops: &[u8], lens: 
             else { return None; }
         } else if op == 1 {
             let add = if cur_data_lines > 0 { v + 1 } else { v };
-            if total_data_bytes + add > max_data_bytes { return None; }
-            cur_data_lines += 1;
-            cur_data_bytes += add;
+            if total_data_bytes > max_data_bytes || add > max_data_bytes - total_data_bytes { return None; }
+            cur_data_lines = cur_data_lines.saturating_add(1);
+            cur_data_bytes = cur_data_bytes.saturating_add(add);
             total_data_bytes += add;
-            lf_lines += 1;
+            lf_lines = lf_lines.saturating_add(1);
         } else if op == 2 {
             if v == 0 || v > 128 { return None; }
-            custom_event_types += 1;
-            crlf_lines += 1;
+            custom_event_types = custom_event_types.saturating_add(1);
+            crlf_lines = crlf_lines.saturating_add(1);
         } else if op == 3 {
             if v > max_id_len { return None; }
             if v == 0 {
@@ -3461,16 +3261,16 @@ pub fn chunked_sse_multiline_retry_and_last_event_id_fsm_loop(ops: &[u8], lens: 
             } else {
                 last_event_id_len = v;
             }
-            lf_lines += 1;
+            lf_lines = lf_lines.saturating_add(1);
         } else if op == 4 {
-            nul_ids_ignored += 1;
+            nul_ids_ignored = nul_ids_ignored.saturating_add(1);
         } else if op == 5 {
             if v == 0 || v > 300000 { return None; }
             retry_ms = v;
-            retry_updates += 1;
+            retry_updates = retry_updates.saturating_add(1);
         } else if op == 6 {
-            comments_skipped += 1;
-            lf_lines += 1;
+            comments_skipped = comments_skipped.saturating_add(1);
+            lf_lines = lf_lines.saturating_add(1);
         } else if op == 7 {
             if cur_data_lines > 0 {
                 if events_dispatched >= max_events { return None; }
@@ -3478,11 +3278,11 @@ pub fn chunked_sse_multiline_retry_and_last_event_id_fsm_loop(ops: &[u8], lens: 
                 cur_data_lines = 0;
                 cur_data_bytes = 0;
             } else {
-                empty_dispatches_ignored += 1;
+                empty_dispatches_ignored = empty_dispatches_ignored.saturating_add(1);
             }
-            crlf_lines += 1;
+            crlf_lines = crlf_lines.saturating_add(1);
         } else if op == 8 {
-            unknown_fields_ignored += 1;
+            unknown_fields_ignored = unknown_fields_ignored.saturating_add(1);
         } else {
             return None;
         }
@@ -3527,17 +3327,17 @@ pub fn chunked_ndjson_rfc7464_record_stream_fsm_loop(ops: &[u8], sizes: &[usize]
             json_seq_mode = sz != 0;
         } else if op == 1 {
             if !json_seq_mode { return None; }
-            if rs_seen && cur_rec_len > 0 { truncated_records += 1; }
+            if rs_seen && cur_rec_len > 0 { truncated_records = truncated_records.saturating_add(1); }
             rs_seen = true;
             cur_rec_len = 0;
             brace_depth = 0;
         } else if op == 2 {
-            if sz == 0 || cur_rec_len + sz > max_rec_bytes { return None; }
-            if total_bytes + sz > max_total { return None; }
+            if sz == 0 || (cur_rec_len > max_rec_bytes || sz > max_rec_bytes - cur_rec_len) { return None; }
+            if total_bytes > max_total || sz > max_total - total_bytes { return None; }
             if json_seq_mode && !rs_seen { return None; }
             cur_rec_len += sz;
             total_bytes += sz;
-            buf_len += sz;
+            buf_len = buf_len.saturating_add(sz);
             if cur_rec_len > peak_rec_len { peak_rec_len = cur_rec_len; }
         } else if op == 3 {
             if brace_depth >= 64 { return None; }
@@ -3547,24 +3347,24 @@ pub fn chunked_ndjson_rfc7464_record_stream_fsm_loop(ops: &[u8], sizes: &[usize]
             brace_depth -= 1;
         } else if op == 5 {
             if cur_rec_len == 0 {
-                empty_lines_skipped += 1;
+                empty_lines_skipped = empty_lines_skipped.saturating_add(1);
             } else {
                 if brace_depth != 0 || records_ok >= max_records { return None; }
                 records_ok += 1;
-                buf_offset += cur_rec_len;
+                buf_offset = buf_offset.saturating_add(cur_rec_len);
                 cur_rec_len = 0;
                 rs_seen = false;
                 if buf_offset >= 4096 && buf_offset <= buf_len {
                     buf_len -= buf_offset;
                     buf_offset = 0;
-                    compactions += 1;
+                    compactions = compactions.saturating_add(1);
                 }
             }
         } else if op == 6 {
             if buf_offset > 0 && buf_offset <= buf_len {
                 buf_len -= buf_offset;
                 buf_offset = 0;
-                compactions += 1;
+                compactions = compactions.saturating_add(1);
             }
         } else {
             return None;
@@ -3610,27 +3410,27 @@ pub fn chunked_body_digest_trailers_and_te_verify_fsm_loop(ops: &[u8], vals: &[u
             else { return None; }
         } else if op == 1 {
             te_trailers_declared = true;
-            trailer_hdr_names += v;
+            trailer_hdr_names = trailer_hdr_names.saturating_add(v);
         } else if op == 2 {
-            if body_eof || v == 0 || body_bytes + v > max_body { return None; }
+            if body_eof || v == 0 || (body_bytes > max_body || v > max_body - body_bytes) { return None; }
             body_bytes += v;
             running_acc = (running_acc + v * 31) % 65521;
-            chunks_hashed += 1;
+            chunks_hashed = chunks_hashed.saturating_add(1);
         } else if op == 3 {
             if body_eof { return None; }
             body_eof = true;
         } else if op == 4 {
             if !body_eof || trailers_accepted >= max_trailers { return None; }
             if v == 0 {
-                forbidden_blocked += 1;
+                forbidden_blocked = forbidden_blocked.saturating_add(1);
                 return None;
             }
             trailers_accepted += 1;
-            allowlist_hits += 1;
+            allowlist_hits = allowlist_hits.saturating_add(1);
         } else if op == 5 {
             if !body_eof || (!sha256_active && !sha512_active) { return None; }
             if v != running_acc { return None; }
-            digests_verified += 1;
+            digests_verified = digests_verified.saturating_add(1);
         } else {
             return None;
         }
@@ -3672,36 +3472,36 @@ pub fn chunked_timeout_guard_min_throughput_and_io_cap_fsm_loop(ops: &[u8], vals
         let op = ops[i];
         let v = vals[i];
         if op == 0 {
-            if elapsed_ms + v > max_total_ms { return None; }
-            if cur_idle_ms + v > max_idle_ms { return None; }
+            if elapsed_ms > max_total_ms || v > max_total_ms - elapsed_ms { return None; }
+            if cur_idle_ms > max_idle_ms || v > max_idle_ms - cur_idle_ms { return None; }
             elapsed_ms += v;
             cur_idle_ms += v;
-            window_ms += v;
+            window_ms = window_ms.saturating_add(v);
             if cur_idle_ms > peak_idle_ms { peak_idle_ms = cur_idle_ms; }
         } else if op == 1 {
             if v == 0 { return None; }
             cur_idle_ms = 0;
-            window_bytes += v;
-            total_rx_bytes += v;
-            reads_ok += 1;
+            window_bytes = window_bytes.saturating_add(v);
+            total_rx_bytes = total_rx_bytes.saturating_add(v);
+            reads_ok = reads_ok.saturating_add(1);
             if v > cur_buf_cap {
                 let next_cap = if v <= max_buf_cap { v } else { max_buf_cap };
                 cur_buf_cap = next_cap;
                 if cur_buf_cap > peak_buf_cap { peak_buf_cap = cur_buf_cap; }
-                grow_events += 1;
+                grow_events = grow_events.saturating_add(1);
             }
         } else if op == 2 {
             if window_ms >= 1000 {
                 let required = (min_rate_bps * window_ms) / 1000;
                 if window_bytes < required { return None; }
-                rate_checks_ok += 1;
+                rate_checks_ok = rate_checks_ok.saturating_add(1);
                 window_bytes = 0;
                 window_ms = 0;
             }
         } else if op == 3 {
             if cur_buf_cap > 4096 {
                 cur_buf_cap = 4096;
-                shrink_events += 1;
+                shrink_events = shrink_events.saturating_add(1);
             }
         } else if op == 4 {
             if v == 0 || v > 1048576 { return None; }
@@ -3752,22 +3552,22 @@ pub fn chunked_decompress_bomb_ratio_and_trailer_pipeline_fsm_loop(ops: &[u8], c
             if rl >= 1024 && rl <= 65536 { slack_budget = rl; }
         } else if op == 1 {
             if zero_chunk_seen || stream_eof || cl == 0 { return None; }
-            if raw_total + rl > max_raw { return None; }
+            if raw_total > max_raw || rl > max_raw - raw_total { return None; }
             let next_comp = comp_total + cl;
             let next_raw = raw_total + rl;
             if next_raw > slack_budget && next_raw > next_comp * max_ratio { return None; }
-            if next_raw > next_comp * (max_ratio / 2 + 1) { ratio_warnings += 1; }
+            if next_raw > next_comp * (max_ratio / 2 + 1) { ratio_warnings = ratio_warnings.saturating_add(1); }
             comp_total = next_comp;
             raw_total = next_raw;
-            chunks_ok += 1;
-            if codec_id == 1 { gzip_members += 1; }
-            else if codec_id == 2 { deflate_blocks += 1; }
-            else if codec_id == 3 { brotli_metablocks += 1; }
-            else if codec_id == 4 { zstd_frames += 1; }
+            chunks_ok = chunks_ok.saturating_add(1);
+            if codec_id == 1 { gzip_members = gzip_members.saturating_add(1); }
+            else if codec_id == 2 { deflate_blocks = deflate_blocks.saturating_add(1); }
+            else if codec_id == 3 { brotli_metablocks = brotli_metablocks.saturating_add(1); }
+            else if codec_id == 4 { zstd_frames = zstd_frames.saturating_add(1); }
         } else if op == 2 {
             if zero_chunk_seen { return None; }
             zero_chunk_seen = true;
-            crc_checks_ok += 1;
+            crc_checks_ok = crc_checks_ok.saturating_add(1);
         } else if op == 3 {
             if !zero_chunk_seen || stream_eof || trailers_ok >= max_trailers { return None; }
             if cl == 0 { return None; }
@@ -3776,7 +3576,7 @@ pub fn chunked_decompress_bomb_ratio_and_trailer_pipeline_fsm_loop(ops: &[u8], c
             if !zero_chunk_seen || stream_eof { return None; }
             stream_eof = true;
         } else if op == 5 {
-            flush_points += 1;
+            flush_points = flush_points.saturating_add(1);
         } else { return None; }
         i += 1;
     }
@@ -3815,41 +3615,41 @@ pub fn chunked_pull_buf_compact_and_refill_scheduler_fsm_loop(ops: &[u8], amount
         if op == 0 {
             if upstream_eof || amt == 0 { return None; }
             let active = tail - head;
-            if active + amt > max_buf || total_pulled + amt > max_total { return None; }
-            if tail + amt > max_buf {
+            if (active > max_buf || amt > max_buf - active) || (total_pulled > max_total || amt > max_total - total_pulled) { return None; }
+            if tail > max_buf || amt > max_buf - tail {
                 tail = active;
                 head = 0;
-                compactions += 1;
+                compactions = compactions.saturating_add(1);
             }
             tail += amt;
-            total_pulled += amt;
-            refills_ok += 1;
+            total_pulled = total_pulled.saturating_add(amt);
+            refills_ok = refills_ok.saturating_add(1);
             let cur = tail - head;
             if cur > peak_active { peak_active = cur; }
-            if cur * 4 >= max_buf * 3 { high_wm_hits += 1; }
+            if cur * 4 >= max_buf * 3 { high_wm_hits = high_wm_hits.saturating_add(1); }
         } else if op == 1 {
             let active = tail - head;
             if amt == 0 || amt > active { return None; }
             head += amt;
-            total_consumed += amt;
-            zero_copy_slices += 1;
+            total_consumed = total_consumed.saturating_add(amt);
+            zero_copy_slices = zero_copy_slices.saturating_add(1);
             if head == tail {
                 head = 0;
                 tail = 0;
-                clears_at_empty += 1;
+                clears_at_empty = clears_at_empty.saturating_add(1);
             } else if (tail - head) * 4 <= max_buf {
-                low_wm_refills += 1;
+                low_wm_refills = low_wm_refills.saturating_add(1);
             }
         } else if op == 2 {
             if head > 0 {
                 let active = tail - head;
                 tail = active;
                 head = 0;
-                compactions += 1;
+                compactions = compactions.saturating_add(1);
             }
         } else if op == 3 {
             upstream_eof = true;
-            refills_eof += 1;
+            refills_eof = refills_eof.saturating_add(1);
         } else { return None; }
         i += 1;
     }
@@ -3885,29 +3685,29 @@ pub fn chunked_to_h2_h3_data_frame_transcode_bridge_fsm_loop(ops: &[u8], sizes: 
         let sz = sizes[i];
         if op == 0 {
             if in_eof || out_fin || sz == 0 { return None; }
-            if body_emitted + pending_coalesce + sz > max_body { return None; }
-            chunks_in += 1;
-            if sz < max_frame / 4 && pending_coalesce + sz <= max_frame {
+            if body_emitted > max_body || pending_coalesce > max_body - body_emitted || sz > max_body - body_emitted - pending_coalesce { return None; }
+            chunks_in = chunks_in.saturating_add(1);
+            if sz < max_frame / 4 && (pending_coalesce <= max_frame && sz <= max_frame - pending_coalesce) {
                 pending_coalesce += sz;
-                coalesced_small += 1;
+                coalesced_small = coalesced_small.saturating_add(1);
             } else {
                 if pending_coalesce > 0 {
                     if frames_emitted >= max_frames { return None; }
                     frames_emitted += 1;
-                    body_emitted += pending_coalesce;
+                    body_emitted = body_emitted.saturating_add(pending_coalesce);
                     pending_coalesce = 0;
                 }
                 let take = if sz <= max_frame { sz } else { max_frame };
-                if sz > max_frame { splits_performed += 1; }
+                if sz > max_frame { splits_performed = splits_performed.saturating_add(1); }
                 if frames_emitted >= max_frames { return None; }
                 frames_emitted += 1;
-                body_emitted += take;
+                body_emitted = body_emitted.saturating_add(take);
             }
         } else if op == 1 {
             if pending_coalesce > 0 {
                 if frames_emitted >= max_frames { return None; }
                 frames_emitted += 1;
-                body_emitted += pending_coalesce;
+                body_emitted = body_emitted.saturating_add(pending_coalesce);
                 pending_coalesce = 0;
             }
         } else if op == 2 {
@@ -3916,13 +3716,13 @@ pub fn chunked_to_h2_h3_data_frame_transcode_bridge_fsm_loop(ops: &[u8], sizes: 
             if pending_coalesce > 0 {
                 if frames_emitted >= max_frames { return None; }
                 frames_emitted += 1;
-                body_emitted += pending_coalesce;
+                body_emitted = body_emitted.saturating_add(pending_coalesce);
                 pending_coalesce = 0;
             }
             if frames_emitted <= 1 { cl_synthesized = true; }
         } else if op == 3 {
             if !in_eof || out_fin || sz == 0 { return None; }
-            trailers_emitted += 1;
+            trailers_emitted = trailers_emitted.saturating_add(1);
         } else if op == 4 {
             if !in_eof || out_fin { return None; }
             out_fin = true;
@@ -3965,16 +3765,16 @@ pub fn chunked_collect_bounded_coalesce_and_hint_fsm_loop(ops: &[u8], sizes: &[u
             }
         } else if op == 1 {
             if eof_reached { return None; }
-            if sz == 0 { empty_frames += 1; }
+            if sz == 0 { empty_frames = empty_frames.saturating_add(1); }
             else {
-                if total_bytes + sz > max_bytes { return None; }
+                if total_bytes > max_bytes || sz > max_bytes - total_bytes { return None; }
                 total_bytes += sz;
-                frames_collected += 1;
+                frames_collected = frames_collected.saturating_add(1);
                 if total_bytes > alloc_cap {
                     let doubled = if alloc_cap == 0 { 64 } else { alloc_cap * 2 };
                     let next_c = if doubled >= total_bytes { doubled } else { total_bytes };
                     alloc_cap = if next_c <= max_bytes { next_c } else { max_bytes };
-                    reallocs += 1;
+                    reallocs = reallocs.saturating_add(1);
                 }
             }
         } else if op == 2 {
@@ -4018,22 +3818,22 @@ pub fn chunked_content_encoding_transcode_flush_fsm_loop(ops: &[u8], in_lens: &[
             src_codec = il;
             dst_codec = ol;
         } else if op == 1 {
-            if finished || il == 0 || in_bytes + il > max_in || out_bytes + ol > max_out { return None; }
+            if finished || il == 0 || (in_bytes > max_in || il > max_in - in_bytes) || (out_bytes > max_out || ol > max_out - out_bytes) { return None; }
             in_bytes += il;
-            pending_in += il;
+            pending_in = pending_in.saturating_add(il);
             out_bytes += ol;
-            blocks_transcoded += 1;
+            blocks_transcoded = blocks_transcoded.saturating_add(1);
         } else if op == 2 {
-            if finished || out_bytes + ol > max_out { return None; }
+            if finished || (out_bytes > max_out || ol > max_out - out_bytes) { return None; }
             out_bytes += ol;
             pending_in = 0;
-            flushes += 1;
-            sync_flushes += 1;
+            flushes = flushes.saturating_add(1);
+            sync_flushes = sync_flushes.saturating_add(1);
         } else if op == 3 {
-            if finished || out_bytes + ol > max_out { return None; }
+            if finished || (out_bytes > max_out || ol > max_out - out_bytes) { return None; }
             out_bytes += ol;
             pending_in = 0;
-            flushes += 1;
+            flushes = flushes.saturating_add(1);
             finished = true;
         } else { return None; }
         i += 1;
@@ -4065,17 +3865,17 @@ pub fn chunked_trailer_section_forbidden_and_cap_fsm_loop(kinds: &[u8], sizes: &
         let k = kinds[i];
         let sz = sizes[i];
         if k == 0 {
-            forbidden_seen += 1;
+            forbidden_seen = forbidden_seen.saturating_add(1);
             return None;
         } else if k == 1 || k == 2 || k == 3 || k == 4 {
-            if sz == 0 || trailers >= max_trailers || total_bytes + sz > max_bytes { return None; }
+            if sz == 0 || trailers >= max_trailers || (total_bytes > max_bytes || sz > max_bytes - total_bytes) { return None; }
             trailers += 1;
             total_bytes += sz;
-            allowlisted += 1;
-            if k == 1 { digest_trailers += 1; }
-            else if k == 2 { timing_trailers += 1; }
-            else if k == 3 { grpc_trailers += 1; }
-            else { custom_trailers += 1; }
+            allowlisted = allowlisted.saturating_add(1);
+            if k == 1 { digest_trailers = digest_trailers.saturating_add(1); }
+            else if k == 2 { timing_trailers = timing_trailers.saturating_add(1); }
+            else if k == 3 { grpc_trailers = grpc_trailers.saturating_add(1); }
+            else { custom_trailers = custom_trailers.saturating_add(1); }
         } else { return None; }
         i += 1;
     }
@@ -4141,91 +3941,91 @@ pub fn chk_f6_sse_event_decoder_step_into_fsm_loop(ops: &[u8], lens: &[usize], r
         if eof_flushed && op != 12 { return None; }
         if op == 1 {
             if i != 0 || bom_stripped { return None; }
-            if total_bytes + 3 > max_bytes { return None; }
+            if total_bytes > max_bytes || 3 > max_bytes - total_bytes { return None; }
             total_bytes += 3;
             bom_stripped = true;
         } else if op == 2 {
-            if len > max_event_bytes || total_bytes + len + 6 > max_bytes { return None; }
+            if len > max_event_bytes || (total_bytes > max_bytes || len > max_bytes - total_bytes || 6 > max_bytes - total_bytes - len) { return None; }
             let sep = if has_data { 1 } else { 0 };
-            if cur_data_bytes + sep + len > max_event_bytes || cur_event_fields >= 4096 { return None; }
+            if (cur_data_bytes > max_event_bytes || sep > max_event_bytes - cur_data_bytes || len > max_event_bytes - cur_data_bytes - sep) || cur_event_fields >= 4096 { return None; }
             total_bytes += len + 6;
             cur_data_bytes += sep + len;
-            cur_data_lines += 1;
+            cur_data_lines = cur_data_lines.saturating_add(1);
             cur_event_fields += 1;
             has_data = true;
-            lf_lines += 1;
+            lf_lines = lf_lines.saturating_add(1);
             if cur_data_bytes > peak_event_bytes { peak_event_bytes = cur_data_bytes; }
             if cur_data_lines > peak_data_lines { peak_data_lines = cur_data_lines; }
         } else if op == 3 {
-            if len > max_event_bytes || total_bytes + len + 7 > max_bytes { return None; }
+            if len > max_event_bytes || (total_bytes > max_bytes || len > max_bytes - total_bytes || 7 > max_bytes - total_bytes - len) { return None; }
             let sep = if has_data { 1 } else { 0 };
-            if cur_data_bytes + sep + len > max_event_bytes || cur_event_fields >= 4096 { return None; }
+            if (cur_data_bytes > max_event_bytes || sep > max_event_bytes - cur_data_bytes || len > max_event_bytes - cur_data_bytes - sep) || cur_event_fields >= 4096 { return None; }
             total_bytes += len + 7;
             cur_data_bytes += sep + len;
-            cur_data_lines += 1;
+            cur_data_lines = cur_data_lines.saturating_add(1);
             cur_event_fields += 1;
             has_data = true;
-            crlf_lines += 1;
+            crlf_lines = crlf_lines.saturating_add(1);
             if cur_data_bytes > peak_event_bytes { peak_event_bytes = cur_data_bytes; }
             if cur_data_lines > peak_data_lines { peak_data_lines = cur_data_lines; }
         } else if op == 4 {
-            if len == 0 || len > 1024 || total_bytes + len + 7 > max_bytes { return None; }
+            if len == 0 || len > 1024 || (total_bytes > max_bytes || len > max_bytes - total_bytes || 7 > max_bytes - total_bytes - len) { return None; }
             if cur_event_fields >= 4096 { return None; }
             total_bytes += len + 7;
             cur_event_type_len = len;
             has_event_type = true;
             cur_event_fields += 1;
-            lf_lines += 1;
+            lf_lines = lf_lines.saturating_add(1);
         } else if op == 5 {
-            if len > max_id_len || total_bytes + len + 4 > max_bytes { return None; }
+            if len > max_id_len || (total_bytes > max_bytes || len > max_bytes - total_bytes || 4 > max_bytes - total_bytes - len) { return None; }
             if r_ms == 1 { return None; }
             if cur_event_fields >= 4096 { return None; }
             total_bytes += len + 4;
             last_id_len = len;
             cur_event_fields += 1;
-            lf_lines += 1;
+            lf_lines = lf_lines.saturating_add(1);
         } else if op == 6 {
-            if len > 20 || total_bytes + len + 7 > max_bytes { return None; }
+            if len > 20 || (total_bytes > max_bytes || len > max_bytes - total_bytes || 7 > max_bytes - total_bytes - len) { return None; }
             if cur_event_fields >= 4096 { return None; }
             total_bytes += len + 7;
             retry_ms = r_ms;
             has_retry = true;
             cur_event_fields += 1;
-            lf_lines += 1;
+            lf_lines = lf_lines.saturating_add(1);
         } else if op == 7 {
-            if len > max_event_bytes || total_bytes + len + 2 > max_bytes { return None; }
+            if len > max_event_bytes || (total_bytes > max_bytes || len > max_bytes - total_bytes || 2 > max_bytes - total_bytes - len) { return None; }
             total_bytes += len + 2;
-            comments_seen += 1;
-            lf_lines += 1;
+            comments_seen = comments_seen.saturating_add(1);
+            lf_lines = lf_lines.saturating_add(1);
         } else if op == 8 {
-            if len > max_event_bytes || total_bytes + len + 2 > max_bytes { return None; }
+            if len > max_event_bytes || (total_bytes > max_bytes || len > max_bytes - total_bytes || 2 > max_bytes - total_bytes - len) { return None; }
             total_bytes += len + 2;
-            unknown_fields += 1;
-            lf_lines += 1;
+            unknown_fields = unknown_fields.saturating_add(1);
+            lf_lines = lf_lines.saturating_add(1);
         } else if op == 9 {
-            if total_bytes + 1 > max_bytes { return None; }
+            if total_bytes > max_bytes || 1 > max_bytes - total_bytes { return None; }
             total_bytes += 1;
             if has_data { if events >= max_events { return None; } events += 1; }
-            if !has_data { empty_dispatches += 1; }
+            if !has_data { empty_dispatches = empty_dispatches.saturating_add(1); }
             cur_data_bytes = 0;
             cur_data_lines = 0;
             cur_event_fields = 0;
             cur_event_type_len = 0;
             has_event_type = false;
             has_data = false;
-            lf_lines += 1;
+            lf_lines = lf_lines.saturating_add(1);
         } else if op == 10 {
-            if total_bytes + 2 > max_bytes { return None; }
+            if total_bytes > max_bytes || 2 > max_bytes - total_bytes { return None; }
             total_bytes += 2;
             if has_data { if events >= max_events { return None; } events += 1; }
-            if !has_data { empty_dispatches += 1; }
+            if !has_data { empty_dispatches = empty_dispatches.saturating_add(1); }
             cur_data_bytes = 0;
             cur_data_lines = 0;
             cur_event_fields = 0;
             cur_event_type_len = 0;
             has_event_type = false;
             has_data = false;
-            crlf_lines += 1;
+            crlf_lines = crlf_lines.saturating_add(1);
         } else if op == 11 {
             if has_data && cur_data_bytes > 0 { return None; }
             eof_flushed = true;
@@ -4242,7 +4042,7 @@ pub fn chk_f6_sse_event_decoder_step_into_fsm_loop(ops: &[u8], lens: &[usize], r
             retry_ms = 0;
             has_retry = false;
             eof_flushed = false;
-            resets += 1;
+            resets = resets.saturating_add(1);
         } else { return None; }
         i += 1;
     }
@@ -4287,53 +4087,53 @@ pub fn chk_f6_sse_encoder_writer_keepalive_fsm_loop(ops: &[u8], payload_lens: &[
         let lcnt = line_counts[i];
         if op == 1 {
             if plen > 1048576 || lcnt == 0 || lcnt > 1024 { return None; }
-            if cur_fields + lcnt > max_fields { return None; }
+            if cur_fields > max_fields || lcnt > max_fields - cur_fields { return None; }
             let need = plen + lcnt * 7;
-            if wire_written + need > max_wire { return None; }
+            if wire_written > max_wire || need > max_wire - wire_written { return None; }
             wire_written += need;
-            cur_event_wire += need;
+            cur_event_wire = cur_event_wire.saturating_add(need);
             cur_fields += lcnt;
             has_data = true;
-            if lcnt > 1 { multiline_splits += lcnt - 1; }
+            if lcnt > 1 { multiline_splits = multiline_splits.saturating_add(lcnt - 1); }
             if cur_event_wire > peak_event_wire { peak_event_wire = cur_event_wire; }
             if cur_fields > peak_fields { peak_fields = cur_fields; }
         } else if op == 2 {
             if plen == 0 || plen > 1024 || cur_fields >= max_fields { return None; }
             let need = plen + 8;
-            if wire_written + need > max_wire { return None; }
+            if wire_written > max_wire || need > max_wire - wire_written { return None; }
             wire_written += need;
-            cur_event_wire += need;
+            cur_event_wire = cur_event_wire.saturating_add(need);
             cur_fields += 1;
             has_event = true;
             if cur_fields > peak_fields { peak_fields = cur_fields; }
         } else if op == 3 {
             if plen > 4096 || lcnt != 0 || cur_fields >= max_fields { return None; }
             let need = plen + 5;
-            if wire_written + need > max_wire { return None; }
+            if wire_written > max_wire || need > max_wire - wire_written { return None; }
             wire_written += need;
-            cur_event_wire += need;
+            cur_event_wire = cur_event_wire.saturating_add(need);
             cur_fields += 1;
             has_id = true;
             if cur_fields > peak_fields { peak_fields = cur_fields; }
         } else if op == 4 {
             if plen == 0 || plen > 20 || cur_fields >= max_fields { return None; }
             let need = plen + 8;
-            if wire_written + need > max_wire { return None; }
+            if wire_written > max_wire || need > max_wire - wire_written { return None; }
             wire_written += need;
-            cur_event_wire += need;
+            cur_event_wire = cur_event_wire.saturating_add(need);
             cur_fields += 1;
             has_retry = true;
             if cur_fields > peak_fields { peak_fields = cur_fields; }
         } else if op == 5 {
-            if plen > 65536 || wire_written + plen + 3 > max_wire { return None; }
+            if plen > 65536 || (wire_written > max_wire || plen > max_wire - wire_written || 3 > max_wire - wire_written - plen) { return None; }
             wire_written += plen + 3;
-            comments += 1;
+            comments = comments.saturating_add(1);
         } else if op == 6 {
-            if wire_written + 2 > max_wire { return None; }
+            if wire_written > max_wire || 2 > max_wire - wire_written { return None; }
             wire_written += 2;
-            keepalives += 1;
+            keepalives = keepalives.saturating_add(1);
         } else if op == 7 {
-            if wire_written + 1 > max_wire { return None; }
+            if wire_written > max_wire || 1 > max_wire - wire_written { return None; }
             if events_sent >= max_events { return None; }
             wire_written += 1;
             events_sent += 1;
@@ -4347,11 +4147,11 @@ pub fn chk_f6_sse_encoder_writer_keepalive_fsm_loop(ops: &[u8], payload_lens: &[
             if plen > 1048576 || lcnt == 0 || lcnt > 512 { return None; }
             if events_sent >= max_events { return None; }
             let need = plen + lcnt * 7 + 1;
-            if wire_written + need > max_wire { return None; }
+            if wire_written > max_wire || need > max_wire - wire_written { return None; }
             wire_written += need;
             events_sent += 1;
             if need > peak_event_wire { peak_event_wire = need; }
-            if lcnt > 1 { multiline_splits += lcnt - 1; }
+            if lcnt > 1 { multiline_splits = multiline_splits.saturating_add(lcnt - 1); }
             cur_fields = 0;
             cur_event_wire = 0;
             has_data = false;
@@ -4359,7 +4159,7 @@ pub fn chk_f6_sse_encoder_writer_keepalive_fsm_loop(ops: &[u8], payload_lens: &[
             has_id = false;
             has_retry = false;
         } else if op == 9 {
-            flushes += 1;
+            flushes = flushes.saturating_add(1);
         } else if op == 10 {
             events_sent = 0;
             wire_written = 0;
@@ -4369,7 +4169,7 @@ pub fn chk_f6_sse_encoder_writer_keepalive_fsm_loop(ops: &[u8], payload_lens: &[
             has_event = false;
             has_id = false;
             has_retry = false;
-            resets += 1;
+            resets = resets.saturating_add(1);
         } else { return None; }
         i += 1;
     }
@@ -4415,28 +4215,28 @@ pub fn chk_f6_chunked_hex_ext_trailer_streaming_fsm_loop(ops: &[u8], sizes: &[us
         if op == 1 {
             if state != 0 || zero_chunk_seen { return None; }
             if sz == 0 || sz > max_payload || ex > max_ext_bytes { return None; }
-            if frames >= max_frames || payload_bytes + sz > max_payload { return None; }
+            if frames >= max_frames || (payload_bytes > max_payload || sz > max_payload - payload_bytes) { return None; }
             frames += 1;
             cur_chunk_orig = sz;
             cur_chunk_rem = sz;
             cur_ext_bytes = ex;
-            total_ext_bytes += ex;
-            hex_digits_total += 1;
-            crlf_verified += 1;
+            total_ext_bytes = total_ext_bytes.saturating_add(ex);
+            hex_digits_total = hex_digits_total.saturating_add(1);
+            crlf_verified = crlf_verified.saturating_add(1);
             state = 1;
             if sz > peak_chunk_size { peak_chunk_size = sz; }
             if ex > peak_ext_bytes { peak_ext_bytes = ex; }
         } else if op == 2 {
             if state != 1 || cur_chunk_rem == 0 { return None; }
             if sz == 0 || sz > cur_chunk_rem { return None; }
-            if payload_bytes + sz > max_payload { return None; }
+            if payload_bytes > max_payload || sz > max_payload - payload_bytes { return None; }
             cur_chunk_rem -= sz;
             payload_bytes += sz;
-            if cur_chunk_rem > 0 { partial_reads += 1; }
+            if cur_chunk_rem > 0 { partial_reads = partial_reads.saturating_add(1); }
             if cur_chunk_rem == 0 { state = 2; }
         } else if op == 3 {
             if state != 2 || cur_chunk_rem != 0 { return None; }
-            crlf_verified += 1;
+            crlf_verified = crlf_verified.saturating_add(1);
             cur_chunk_orig = 0;
             cur_ext_bytes = 0;
             state = 0;
@@ -4445,28 +4245,28 @@ pub fn chk_f6_chunked_hex_ext_trailer_streaming_fsm_loop(ops: &[u8], sizes: &[us
             if ex > max_ext_bytes { return None; }
             zero_chunk_seen = true;
             cur_ext_bytes = ex;
-            total_ext_bytes += ex;
-            hex_digits_total += 1;
-            crlf_verified += 1;
+            total_ext_bytes = total_ext_bytes.saturating_add(ex);
+            hex_digits_total = hex_digits_total.saturating_add(1);
+            crlf_verified = crlf_verified.saturating_add(1);
             state = 3;
             if ex > peak_ext_bytes { peak_ext_bytes = ex; }
         } else if op == 5 {
             if state != 3 || !zero_chunk_seen { return None; }
-            if sz == 0 || sz > 8192 || trailer_count >= max_trailers || trailer_bytes + sz > 65536 { return None; }
+            if sz == 0 || sz > 8192 || trailer_count >= max_trailers || (trailer_bytes > 65536 || sz > 65536 - trailer_bytes) { return None; }
             trailer_count += 1;
             trailer_bytes += sz;
-            crlf_verified += 1;
+            crlf_verified = crlf_verified.saturating_add(1);
         } else if op == 6 {
             if state != 3 || !zero_chunk_seen { return None; }
-            crlf_verified += 1;
+            crlf_verified = crlf_verified.saturating_add(1);
             eof_clean = true;
             state = 4;
         } else if op == 7 {
             if state != 1 || cur_chunk_rem == 0 { return None; }
-            if payload_bytes + cur_chunk_rem > max_payload { return None; }
+            if payload_bytes > max_payload || cur_chunk_rem > max_payload - payload_bytes { return None; }
             payload_bytes += cur_chunk_rem;
             cur_chunk_rem = 0;
-            crlf_verified += 1;
+            crlf_verified = crlf_verified.saturating_add(1);
             state = 0;
         } else if op == 8 {
             if !eof_clean || state != 4 { return None; }
@@ -4482,7 +4282,7 @@ pub fn chk_f6_chunked_hex_ext_trailer_streaming_fsm_loop(ops: &[u8], sizes: &[us
             trailer_bytes = 0;
             zero_chunk_seen = false;
             eof_clean = false;
-            resets += 1;
+            resets = resets.saturating_add(1);
         } else { return None; }
         i += 1;
     }
@@ -4522,46 +4322,46 @@ pub fn chk_f6_ndjson_record_and_bom_streaming_fsm_loop(ops: &[u8], sizes: &[usiz
         if eof_closed && op != 9 { return None; }
         if op == 1 {
             if i != 0 || bom_seen { return None; }
-            if total_bytes + 3 > max_bytes { return None; }
+            if total_bytes > max_bytes || 3 > max_bytes - total_bytes { return None; }
             total_bytes += 3;
             bom_seen = true;
         } else if op == 2 {
             if sz == 0 || sz > max_record_len { return None; }
-            if cur_len + sz > max_record_len || total_bytes + sz > max_bytes { return None; }
+            if (cur_len > max_record_len || sz > max_record_len - cur_len) || (total_bytes > max_bytes || sz > max_bytes - total_bytes) { return None; }
             cur_len += sz;
             total_bytes += sz;
-            partial_fragments += 1;
+            partial_fragments = partial_fragments.saturating_add(1);
         } else if op == 3 {
-            if total_bytes + 1 > max_bytes { return None; }
+            if total_bytes > max_bytes || 1 > max_bytes - total_bytes { return None; }
             total_bytes += 1;
-            if cur_len == 0 { empty_lines_skipped += 1; }
-            if cur_len > 0 { if records >= max_records { return None; } records += 1; lf_records += 1; }
+            if cur_len == 0 { empty_lines_skipped = empty_lines_skipped.saturating_add(1); }
+            if cur_len > 0 { if records >= max_records { return None; } records += 1; lf_records = lf_records.saturating_add(1); }
             if cur_len > peak_record_len { peak_record_len = cur_len; }
             cur_len = 0;
         } else if op == 4 {
-            if total_bytes + 2 > max_bytes { return None; }
+            if total_bytes > max_bytes || 2 > max_bytes - total_bytes { return None; }
             total_bytes += 2;
-            if cur_len == 0 { empty_lines_skipped += 1; }
-            if cur_len > 0 { if records >= max_records { return None; } records += 1; crlf_records += 1; }
+            if cur_len == 0 { empty_lines_skipped = empty_lines_skipped.saturating_add(1); }
+            if cur_len > 0 { if records >= max_records { return None; } records += 1; crlf_records = crlf_records.saturating_add(1); }
             if cur_len > peak_record_len { peak_record_len = cur_len; }
             cur_len = 0;
         } else if op == 5 {
-            if total_bytes + 1 > max_bytes { return None; }
+            if total_bytes > max_bytes || 1 > max_bytes - total_bytes { return None; }
             total_bytes += 1;
             rs_mode = true;
-            if cur_len > 0 { truncated_skipped += 1; cur_len = 0; }
+            if cur_len > 0 { truncated_skipped = truncated_skipped.saturating_add(1); cur_len = 0; }
         } else if op == 6 {
-            if !rs_mode || total_bytes + 1 > max_bytes { return None; }
+            if !rs_mode || (total_bytes > max_bytes || 1 > max_bytes - total_bytes) { return None; }
             total_bytes += 1;
-            if cur_len > 0 { if records >= max_records { return None; } records += 1; rs_records += 1; }
+            if cur_len > 0 { if records >= max_records { return None; } records += 1; rs_records = rs_records.saturating_add(1); }
             if cur_len > peak_record_len { peak_record_len = cur_len; }
             cur_len = 0;
         } else if op == 7 {
             if sz == 0 || sz > max_record_len { return None; }
-            if cur_len != 0 || records >= max_records || total_bytes + sz + 1 > max_bytes { return None; }
+            if cur_len != 0 || records >= max_records || (total_bytes > max_bytes || sz > max_bytes - total_bytes || 1 > max_bytes - total_bytes - sz) { return None; }
             records += 1;
             total_bytes += sz + 1;
-            lf_records += 1;
+            lf_records = lf_records.saturating_add(1);
             if sz > peak_record_len { peak_record_len = sz; }
         } else if op == 8 {
             if cur_len > 0 { if records >= max_records { return None; } records += 1; if cur_len > peak_record_len { peak_record_len = cur_len; } cur_len = 0; }
@@ -4573,18 +4373,13 @@ pub fn chk_f6_ndjson_record_and_bom_streaming_fsm_loop(ops: &[u8], sizes: &[usiz
             bom_seen = false;
             rs_mode = false;
             eof_closed = false;
-            resets += 1;
+            resets = resets.saturating_add(1);
         } else { return None; }
         i += 1;
     }
     let _diag = (cur_len, bom_seen, rs_mode, empty_lines_skipped, crlf_records, lf_records, rs_records, truncated_skipped, peak_record_len, partial_fragments, eof_closed, resets);
     Some((records, total_bytes, peak_record_len))
 }
-
-
-
-
-
 
 /// Wave 124-F7: Models RFC 9112 §7.1 chunked hex-size parsing and chunk-extension byte budget
 /// (`marbhttp-body/src/body.rs::Limited`,
@@ -4619,26 +4414,26 @@ pub fn chk_f7_chunked_hex_ext_budget_fsm_loop(ops: &[u8], vals: &[usize], max_by
         } else if op == 1 {
             if cur_rem > 0 || exts >= max_exts || v == 0 || v > 256 { return None; }
             exts += 1;
-            ext_bytes += v;
+            ext_bytes = ext_bytes.saturating_add(v);
         } else if op == 2 {
             if cur_rem > 0 || hex_digits == 0 { return None; }
             if v == 0 {
                 eof_seen = true;
             } else {
-                if v > max_bytes || bytes + v > max_bytes { return None; }
+                if v > max_bytes || (bytes > max_bytes || v > max_bytes - bytes) { return None; }
                 cur_rem = v;
-                chunks += 1;
+                chunks = chunks.saturating_add(1);
             }
             hex_digits = 0;
-            crlf_pairs += 1;
+            crlf_pairs = crlf_pairs.saturating_add(1);
         } else if op == 3 {
             if cur_rem == 0 || v == 0 || v > cur_rem { return None; }
-            if bytes + v > max_bytes { return None; }
+            if bytes > max_bytes || v > max_bytes - bytes { return None; }
             bytes += v;
             cur_rem -= v;
         } else {
             if cur_rem != 0 { return None; }
-            crlf_pairs += 1;
+            crlf_pairs = crlf_pairs.saturating_add(1);
         }
         i += 1;
     }
@@ -4675,18 +4470,18 @@ pub fn chk_f7_trailer_section_cap_fsm_loop(ops: &[u8], lens: &[usize], max_hdrs:
             if in_trailers { return None; }
             in_trailers = true;
         } else if op == 1 {
-            if !in_trailers || sz < 4 || hdrs >= max_hdrs || bytes + sz > max_bytes { return None; }
+            if !in_trailers || sz < 4 || hdrs >= max_hdrs || (bytes > max_bytes || sz > max_bytes - bytes) { return None; }
             hdrs += 1;
             bytes += sz;
             if sz > peak_trailer { peak_trailer = sz; }
         } else if op == 2 {
-            if !in_trailers || sz < 8 || hdrs >= max_hdrs || bytes + sz > max_bytes { return None; }
+            if !in_trailers || sz < 8 || hdrs >= max_hdrs || (bytes > max_bytes || sz > max_bytes - bytes) { return None; }
             hdrs += 1;
             bytes += sz;
-            digest_trailers += 1;
+            digest_trailers = digest_trailers.saturating_add(1);
             if sz > peak_trailer { peak_trailer = sz; }
         } else {
-            if !in_trailers || bytes + 2 > max_bytes { return None; }
+            if !in_trailers || (bytes > max_bytes || 2 > max_bytes - bytes) { return None; }
             bytes += 2;
             closed = 1;
         }
@@ -4722,19 +4517,19 @@ pub fn chk_f7_sse_multiline_retry_id_fsm_loop(ops: &[u8], vals: &[usize], max_ev
         let v = vals[i];
         if op > 5 { return None; }
         if op == 0 {
-            if v == 0 || cur_bytes + v > max_event_bytes { return None; }
+            if v == 0 || (cur_bytes > max_event_bytes || v > max_event_bytes - cur_bytes) { return None; }
             cur_bytes += v;
-            data_lines += 1;
+            data_lines = data_lines.saturating_add(1);
         } else if op == 1 {
             if v == 0 || v > 128 { return None; }
-            event_types += 1;
+            event_types = event_types.saturating_add(1);
         } else if op == 2 {
             if v > 256 { return None; }
-            id_updates += 1;
+            id_updates = id_updates.saturating_add(1);
         } else if op == 3 {
             retry_ms = v;
         } else if op == 4 {
-            comments_skipped += 1;
+            comments_skipped = comments_skipped.saturating_add(1);
         } else {
             if data_lines > 0 {
                 if events >= max_events { return None; }
@@ -4778,20 +4573,20 @@ pub fn chk_f7_ndjson_swar_delim_record_fsm_loop(ops: &[u8], lens: &[usize], max_
             if recs > 0 || cur_line > 0 || sz != 3 { return None; }
             bom_stripped = 1;
         } else if op == 1 {
-            if sz == 0 || cur_line + sz > max_line { return None; }
+            if sz == 0 || (cur_line > max_line || sz > max_line - cur_line) { return None; }
             cur_line += sz;
-            swar_words += sz.div_ceil(8);
+            swar_words = swar_words.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 8 + 1 });
             if cur_line > peak_line { peak_line = cur_line; }
         } else if op == 2 {
             if cur_line == 0 {
-                blank_lines += 1;
+                blank_lines = blank_lines.saturating_add(1);
             } else {
                 if recs >= max_recs { return None; }
                 recs += 1;
                 cur_line = 0;
             }
         } else if op == 3 {
-            rs_delims += 1;
+            rs_delims = rs_delims.saturating_add(1);
             if cur_line > 0 {
                 if recs >= max_recs { return None; }
                 recs += 1;
@@ -4839,15 +4634,15 @@ pub fn chk_f7_transcode_plan_pipeline_fsm_loop(ops: &[u8], sizes: &[usize], max_
             enc_mask &= 31;
         } else if op == 1 {
             compressible = sz == 1;
-            vary_added += 1;
+            vary_added = vary_added.saturating_add(1);
         } else if op == 2 {
-            if sz == 0 || out_bytes + sz > max_out { return None; }
+            if sz == 0 || (out_bytes > max_out || sz > max_out - out_bytes) { return None; }
             out_bytes += sz;
-            if compressible && enc_mask != 0 { recompressed += 1; } else { passthroughs += 1; }
+            if compressible && enc_mask != 0 { recompressed = recompressed.saturating_add(1); } else { passthroughs = passthroughs.saturating_add(1); }
         } else if op == 3 {
-            if sz == 0 || out_bytes + sz > max_out { return None; }
+            if sz == 0 || (out_bytes > max_out || sz > max_out - out_bytes) { return None; }
             out_bytes += sz;
-            passthroughs += 1;
+            passthroughs = passthroughs.saturating_add(1);
         } else {
             enc_mask = 0;
         }
@@ -4881,14 +4676,14 @@ pub fn chk_f7_limited_body_exact_drain_fsm_loop(lens: &[usize], is_trailer: &[u8
         let tr = is_trailer[i];
         if tr > 1 { return None; }
         if tr == 1 {
-            trailer_frames += 1;
+            trailer_frames = trailer_frames.saturating_add(1);
         } else {
-            if sz > limit || consumed + sz > limit { return None; }
+            if sz > limit || (consumed > limit || sz > limit - consumed) { return None; }
             consumed += sz;
-            if sz == 0 { empty_frames += 1; }
+            if sz == 0 { empty_frames = empty_frames.saturating_add(1); }
             if sz > peak_frame { peak_frame = sz; }
         }
-        frames += 1;
+        frames = frames.saturating_add(1);
         i += 1;
     }
     let rem = limit.saturating_sub(consumed);
@@ -4937,24 +4732,24 @@ pub fn chk_f8_body_chunk_hex_frame_stream_fsm_loop(ops: &[u8], sizes: &[usize], 
             phase = 1;
         } else if op == 1 {
             if !active || sz == 0 || cnt == 0 { return None; }
-            if used + sz > max_bytes || items + cnt > max_items { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
             used += sz;
             items += cnt;
-            blocks_est += sz.div_ceil(32);
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
             if used > peak_used { peak_used = used; }
             if items > peak_items { peak_items = items; }
-            if sz > 64 { spill_events += 1; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
             phase = 2;
         } else if op == 2 {
             if !active || sz > used || cnt > items { return None; }
             used = used.saturating_sub(sz);
             items = items.saturating_sub(cnt);
-            drained_bytes += sz;
+            drained_bytes = drained_bytes.saturating_add(sz);
             if used < saved_used { saved_used = used; }
             if items < saved_items { saved_items = items; }
         } else if op == 3 {
             if !active { return None; }
-            commits += 1;
+            commits = commits.saturating_add(1);
             saved_used = used;
             saved_items = items;
             active = false;
@@ -4963,7 +4758,7 @@ pub fn chk_f8_body_chunk_hex_frame_stream_fsm_loop(ops: &[u8], sizes: &[usize], 
             if !active { return None; }
             used = saved_used;
             items = saved_items;
-            rollbacks += 1;
+            rollbacks = rollbacks.saturating_add(1);
             active = false;
             phase = 1;
         } else {
@@ -4972,7 +4767,7 @@ pub fn chk_f8_body_chunk_hex_frame_stream_fsm_loop(ops: &[u8], sizes: &[usize], 
             let drop_cnt = if cnt > items { items } else { cnt };
             used = used.saturating_sub(drain);
             items = items.saturating_sub(drop_cnt);
-            drained_bytes += drain;
+            drained_bytes = drained_bytes.saturating_add(drain);
             saved_used = used;
             saved_items = items;
             phase = 3;
@@ -5017,44 +4812,44 @@ pub fn chk_f8_chunk_trailer_allowlist_cap_fsm_loop(ops: &[u8], deltas: &[usize],
         if op > 5 { return None; }
         if closed && op != 5 { return None; }
         if op == 0 {
-            if paused || d == 0 || win + d > max_window { return None; }
-            if items + a > max_items { return None; }
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
             win += d;
             items += a;
-            credits_spent += d;
-            chunks_est += d.div_ceil(16);
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
             if win > high_water { high_water = win; }
             if items > peak_items { peak_items = items; }
         } else if op == 1 {
             if d == 0 || d > win || a > items { return None; }
             win = win.saturating_sub(d);
             items = items.saturating_sub(a);
-            flushed_bytes += d;
-            flushes += 1;
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
         } else if op == 2 {
             if paused { return None; }
             paused = true;
-            pause_cnt += 1;
+            pause_cnt = pause_cnt.saturating_add(1);
             let trim = if d > win { win } else { d };
             win = win.saturating_sub(trim);
-            flushed_bytes += trim;
+            flushed_bytes = flushed_bytes.saturating_add(trim);
         } else if op == 3 {
             if !paused { return None; }
             paused = false;
-            if a > 0 && items + a <= max_items { items += a; }
+            if a > 0 && (items <= max_items && a <= max_items - items) { items += a; }
             if items > peak_items { peak_items = items; }
         } else if op == 4 {
-            flushed_bytes += win;
+            flushed_bytes = flushed_bytes.saturating_add(win);
             win = 0;
             items = 0;
-            resets += 1;
+            resets = resets.saturating_add(1);
             paused = false;
         } else {
             if d > win || a > items { return None; }
             win = win.saturating_sub(d);
             items = items.saturating_sub(a);
-            flushed_bytes += d;
-            flushes += 1;
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
             closed = true;
             paused = false;
         }
@@ -5098,38 +4893,38 @@ pub fn chk_f8_chunk_timeout_progress_budget_fsm_loop(ops: &[u8], sizes: &[usize]
         if sealed && op != 5 { return None; }
         if op == 0 {
             if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
-            if bytes + sz > limit_bytes {
-                let excess = (bytes + sz).saturating_sub(limit_bytes);
+            if bytes > limit_bytes || sz > limit_bytes - bytes {
+                let excess = sz.saturating_sub(limit_bytes.saturating_sub(bytes));
                 bytes = bytes.saturating_sub(excess);
-                if entries > 0 { entries = entries.saturating_sub(1); evictions += 1; }
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
             }
-            if bytes + sz > limit_bytes { return None; }
+            if bytes > limit_bytes || sz > limit_bytes - bytes { return None; }
             bytes += sz;
-            entries += 1;
-            slots_est += sz.div_ceil(64);
+            entries = entries.saturating_add(1);
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
             if bytes > peak_bytes { peak_bytes = bytes; }
             if entries > peak_entries { peak_entries = entries; }
-            if m > 64 { spills += 1; }
+            if m > 64 { spills = spills.saturating_add(1); }
         } else if op == 1 {
             if m > entries || sz > bytes { return None; }
-            hits += 1;
+            hits = hits.saturating_add(1);
         } else if op == 2 {
             if sz > bytes || m > entries { return None; }
             bytes = bytes.saturating_sub(sz);
             entries = entries.saturating_sub(m);
-            evictions += m;
+            evictions = evictions.saturating_add(m);
         } else if op == 3 {
             if sz == 0 || sz > max_bytes { return None; }
             limit_bytes = sz;
-            resizes += 1;
+            resizes = resizes.saturating_add(1);
             if bytes > limit_bytes {
                 let trimmed = bytes.saturating_sub(limit_bytes);
                 bytes = bytes.saturating_sub(trimmed);
-                if entries > 0 { entries = entries.saturating_sub(1); evictions += 1; }
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
             }
         } else if op == 4 {
             bytes = 0;
-            evictions += entries;
+            evictions = evictions.saturating_add(entries);
             entries = 0;
         } else {
             if sz > bytes || m > entries { return None; }
@@ -5184,24 +4979,24 @@ pub fn chk_f8_chunk_digest_incremental_verify_fsm_loop(ops: &[u8], sizes: &[usiz
             phase = 1;
         } else if op == 1 {
             if !active || sz == 0 || cnt == 0 { return None; }
-            if used + sz > max_bytes || items + cnt > max_items { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
             used += sz;
             items += cnt;
-            blocks_est += sz.div_ceil(32);
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
             if used > peak_used { peak_used = used; }
             if items > peak_items { peak_items = items; }
-            if sz > 64 { spill_events += 1; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
             phase = 2;
         } else if op == 2 {
             if !active || sz > used || cnt > items { return None; }
             used = used.saturating_sub(sz);
             items = items.saturating_sub(cnt);
-            drained_bytes += sz;
+            drained_bytes = drained_bytes.saturating_add(sz);
             if used < saved_used { saved_used = used; }
             if items < saved_items { saved_items = items; }
         } else if op == 3 {
             if !active { return None; }
-            commits += 1;
+            commits = commits.saturating_add(1);
             saved_used = used;
             saved_items = items;
             active = false;
@@ -5210,7 +5005,7 @@ pub fn chk_f8_chunk_digest_incremental_verify_fsm_loop(ops: &[u8], sizes: &[usiz
             if !active { return None; }
             used = saved_used;
             items = saved_items;
-            rollbacks += 1;
+            rollbacks = rollbacks.saturating_add(1);
             active = false;
             phase = 1;
         } else {
@@ -5219,7 +5014,7 @@ pub fn chk_f8_chunk_digest_incremental_verify_fsm_loop(ops: &[u8], sizes: &[usiz
             let drop_cnt = if cnt > items { items } else { cnt };
             used = used.saturating_sub(drain);
             items = items.saturating_sub(drop_cnt);
-            drained_bytes += drain;
+            drained_bytes = drained_bytes.saturating_add(drain);
             saved_used = used;
             saved_items = items;
             phase = 3;
@@ -5264,44 +5059,44 @@ pub fn chk_f8_chunk_codec_transcode_framing_fsm_loop(ops: &[u8], deltas: &[usize
         if op > 5 { return None; }
         if closed && op != 5 { return None; }
         if op == 0 {
-            if paused || d == 0 || win + d > max_window { return None; }
-            if items + a > max_items { return None; }
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
             win += d;
             items += a;
-            credits_spent += d;
-            chunks_est += d.div_ceil(16);
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
             if win > high_water { high_water = win; }
             if items > peak_items { peak_items = items; }
         } else if op == 1 {
             if d == 0 || d > win || a > items { return None; }
             win = win.saturating_sub(d);
             items = items.saturating_sub(a);
-            flushed_bytes += d;
-            flushes += 1;
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
         } else if op == 2 {
             if paused { return None; }
             paused = true;
-            pause_cnt += 1;
+            pause_cnt = pause_cnt.saturating_add(1);
             let trim = if d > win { win } else { d };
             win = win.saturating_sub(trim);
-            flushed_bytes += trim;
+            flushed_bytes = flushed_bytes.saturating_add(trim);
         } else if op == 3 {
             if !paused { return None; }
             paused = false;
-            if a > 0 && items + a <= max_items { items += a; }
+            if a > 0 && (items <= max_items && a <= max_items - items) { items += a; }
             if items > peak_items { peak_items = items; }
         } else if op == 4 {
-            flushed_bytes += win;
+            flushed_bytes = flushed_bytes.saturating_add(win);
             win = 0;
             items = 0;
-            resets += 1;
+            resets = resets.saturating_add(1);
             paused = false;
         } else {
             if d > win || a > items { return None; }
             win = win.saturating_sub(d);
             items = items.saturating_sub(a);
-            flushed_bytes += d;
-            flushes += 1;
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
             closed = true;
             paused = false;
         }
@@ -5345,38 +5140,38 @@ pub fn chk_f8_chunk_ndjson_sse_framing_bridge_fsm_loop(ops: &[u8], sizes: &[usiz
         if sealed && op != 5 { return None; }
         if op == 0 {
             if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
-            if bytes + sz > limit_bytes {
-                let excess = (bytes + sz).saturating_sub(limit_bytes);
+            if bytes > limit_bytes || sz > limit_bytes - bytes {
+                let excess = sz.saturating_sub(limit_bytes.saturating_sub(bytes));
                 bytes = bytes.saturating_sub(excess);
-                if entries > 0 { entries = entries.saturating_sub(1); evictions += 1; }
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
             }
-            if bytes + sz > limit_bytes { return None; }
+            if bytes > limit_bytes || sz > limit_bytes - bytes { return None; }
             bytes += sz;
-            entries += 1;
-            slots_est += sz.div_ceil(64);
+            entries = entries.saturating_add(1);
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
             if bytes > peak_bytes { peak_bytes = bytes; }
             if entries > peak_entries { peak_entries = entries; }
-            if m > 64 { spills += 1; }
+            if m > 64 { spills = spills.saturating_add(1); }
         } else if op == 1 {
             if m > entries || sz > bytes { return None; }
-            hits += 1;
+            hits = hits.saturating_add(1);
         } else if op == 2 {
             if sz > bytes || m > entries { return None; }
             bytes = bytes.saturating_sub(sz);
             entries = entries.saturating_sub(m);
-            evictions += m;
+            evictions = evictions.saturating_add(m);
         } else if op == 3 {
             if sz == 0 || sz > max_bytes { return None; }
             limit_bytes = sz;
-            resizes += 1;
+            resizes = resizes.saturating_add(1);
             if bytes > limit_bytes {
                 let trimmed = bytes.saturating_sub(limit_bytes);
                 bytes = bytes.saturating_sub(trimmed);
-                if entries > 0 { entries = entries.saturating_sub(1); evictions += 1; }
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
             }
         } else if op == 4 {
             bytes = 0;
-            evictions += entries;
+            evictions = evictions.saturating_add(entries);
             entries = 0;
         } else {
             if sz > bytes || m > entries { return None; }
@@ -5390,997 +5185,224 @@ pub fn chk_f8_chunk_ndjson_sse_framing_bridge_fsm_loop(ops: &[u8], sizes: &[usiz
     Some((bytes, entries, evictions))
 }
 
-/// Wave 124-F9: Models BodyFrame data/trailers state transitions & size_hint bounds
-/// (`marbhttp-body/src/body.rs::BodyFrame`,
-/// `marbhttp-body/src/body.rs::is_trailers`,
-/// `marbhttp-body/src/body.rs::size_hint`).
+/// Models RFC 9112 Section 7.1.1 chunk-ext (`;name=val`) strict syntax validator
+/// (`marbhttp-body-secure/src/lib.rs::SecureChunkedDecoder`).
 #[total]
-pub fn chk_f9_body_frame_data_trailer_transitions_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length counts.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.chk_f9_bframe_bytes_spec used max_bytes ≡ true }
-    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.chk_f9_bframe_cnt_spec items max_items ≡ true }
+pub fn chunked_extension_strict_scan_kernel(line: &[u8], max_exts: usize) -> Option<(usize, usize)>
+    requires { specs.ch_ext_cap_spec max_exts ≡ true }
+    ensures { (cnt : usize) → (p : usize) → result ≡ Some (cnt, p) → specs.ch_ext_res_spec cnt max_exts p (length line) ≡ true }
 {
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut used: usize = 0;
-    let mut items: usize = 0;
-    let mut commits: usize = 0;
-    let mut saved_used: usize = 0;
-    let mut saved_items: usize = 0;
-    let mut peak_used: usize = 0;
-    let mut peak_items: usize = 0;
-    let mut spill_events: usize = 0;
-    let mut blocks_est: usize = 0;
-    let mut rollbacks: usize = 0;
-    let mut drained_bytes: usize = 0;
-    let mut phase: usize = 0;
-    let mut active: bool = false;
-    while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let cnt = counts[i];
-        if op > 5 { return None; }
-        if op == 0 {
-            if active || phase > 2 { return None; }
-            saved_used = used;
-            saved_items = items;
-            active = true;
-            phase = 1;
-        } else if op == 1 {
-            if !active || sz == 0 || cnt == 0 { return None; }
-            if used + sz > max_bytes || items + cnt > max_items { return None; }
-            used += sz;
-            items += cnt;
-            blocks_est += sz.div_ceil(32);
-            if used > peak_used { peak_used = used; }
-            if items > peak_items { peak_items = items; }
-            if sz > 64 { spill_events += 1; }
-            phase = 2;
-        } else if op == 2 {
-            if !active || sz > used || cnt > items { return None; }
-            used = used.saturating_sub(sz);
-            items = items.saturating_sub(cnt);
-            drained_bytes += sz;
-            if used < saved_used { saved_used = used; }
-            if items < saved_items { saved_items = items; }
-        } else if op == 3 {
-            if !active { return None; }
-            commits += 1;
-            saved_used = used;
-            saved_items = items;
-            active = false;
-            phase = 2;
-        } else if op == 4 {
-            if !active { return None; }
-            used = saved_used;
-            items = saved_items;
-            rollbacks += 1;
-            active = false;
-            phase = 1;
-        } else {
-            if active { return None; }
-            let drain = if sz > used { used } else { sz };
-            let drop_cnt = if cnt > items { items } else { cnt };
-            used = used.saturating_sub(drain);
-            items = items.saturating_sub(drop_cnt);
-            drained_bytes += drain;
-            saved_used = used;
-            saved_items = items;
-            phase = 3;
+    let n = line.len();
+    let mut pos: usize = 0;
+    let mut exts: usize = 0;
+    'chext_outer: while pos < n {
+        if line[pos] != b';' || exts >= max_exts {
+            return None;
         }
-        i += 1;
-    }
-    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
-    Some((used, items, commits))
-}
-
-/// Wave 124-F9: Models Body combinators limited, chain & fuse bounded payload enforcement
-/// (`marbhttp-body/src/body.rs::limited`,
-/// `marbhttp-body/src/body.rs::chain`,
-/// `marbhttp-body/src/body.rs::fuse`).
-#[total]
-pub fn chk_f9_body_limited_chain_fuse_stream_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length deltas.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_window ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.chk_f9_blim_bytes_spec win max_window ≡ true }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.chk_f9_blim_frames_spec items max_items ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut win: usize = 0;
-    let mut items: usize = 0;
-    let mut flushes: usize = 0;
-    let mut high_water: usize = 0;
-    let mut peak_items: usize = 0;
-    let mut credits_spent: usize = 0;
-    let mut flushed_bytes: usize = 0;
-    let mut chunks_est: usize = 0;
-    let mut resets: usize = 0;
-    let mut pause_cnt: usize = 0;
-    let mut paused: bool = false;
-    let mut closed: bool = false;
-    while i < n {
-        let op = ops[i];
-        let d = deltas[i];
-        let a = aux[i];
-        if op > 5 { return None; }
-        if closed && op != 5 { return None; }
-        if op == 0 {
-            if paused || d == 0 || win + d > max_window { return None; }
-            if items + a > max_items { return None; }
-            win += d;
-            items += a;
-            credits_spent += d;
-            chunks_est += d.div_ceil(16);
-            if win > high_water { high_water = win; }
-            if items > peak_items { peak_items = items; }
-        } else if op == 1 {
-            if d > win || a > items { return None; }
-            win = win.saturating_sub(d);
-            items = items.saturating_sub(a);
-            flushed_bytes += d;
-            flushes += 1;
-        } else if op == 2 {
-            if paused { return None; }
-            paused = true;
-            pause_cnt += 1;
-            let trim = if d > win { win } else { d };
-            win = win.saturating_sub(trim);
-            flushed_bytes += trim;
-        } else if op == 3 {
-            if !paused { return None; }
-            paused = false;
-            if a > 0 && items + a <= max_items { items += a; }
-            if items > peak_items { peak_items = items; }
-        } else if op == 4 {
-            flushed_bytes += win;
-            win = 0;
-            items = 0;
-            resets += 1;
-            paused = false;
-        } else {
-            if d > win || a > items { return None; }
-            win = win.saturating_sub(d);
-            items = items.saturating_sub(a);
-            flushed_bytes += d;
-            flushes += 1;
-            closed = true;
-            paused = false;
-        }
-        i += 1;
-    }
-    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
-    Some((win, items, flushes))
-}
-
-/// Wave 124-F9: Models Body with_deferred_trailers, inspect_frame & into_frames bounds
-/// (`marbhttp-body/src/body.rs::with_deferred_trailers`,
-/// `marbhttp-body/src/body.rs::inspect_frame`,
-/// `marbhttp-body/src/body.rs::into_frames`).
-#[total]
-pub fn chk_f9_body_deferred_trailers_inspect_fsm_loop(ops: &[u8], sizes: &[usize], meta: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length meta.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_entries ≥ 1 }
-    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.chk_f9_bdef_bytes_spec bytes max_bytes ≡ true }
-    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.chk_f9_bdef_trls_spec entries max_entries ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut bytes: usize = 0;
-    let mut entries: usize = 0;
-    let mut evictions: usize = 0;
-    let mut limit_bytes: usize = max_bytes;
-    let mut hits: usize = 0;
-    let mut spills: usize = 0;
-    let mut peak_bytes: usize = 0;
-    let mut peak_entries: usize = 0;
-    let mut slots_est: usize = 0;
-    let mut resizes: usize = 0;
-    let mut sealed: bool = false;
-    while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let m = meta[i];
-        if op > 5 { return None; }
-        if sealed && op != 5 { return None; }
-        if op == 0 {
-            if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
-            if bytes + sz > limit_bytes {
-                let excess = (bytes + sz).saturating_sub(limit_bytes);
-                bytes = bytes.saturating_sub(excess);
-                if entries > 0 { entries = entries.saturating_sub(1); evictions += 1; }
+        pos += 1;
+        let kstart = pos;
+        'chext_key: while pos < n && line[pos] != b'=' && line[pos] != b';' {
+            let b = line[pos];
+            if b <= 0x20 || b >= 0x7F {
+                return None;
             }
-            if bytes + sz > limit_bytes { return None; }
-            bytes += sz;
-            entries += 1;
-            slots_est += sz.div_ceil(64);
-            if bytes > peak_bytes { peak_bytes = bytes; }
-            if entries > peak_entries { peak_entries = entries; }
-            if m > 64 { spills += 1; }
-        } else if op == 1 {
-            if m > entries || sz > bytes { return None; }
-            hits += 1;
-        } else if op == 2 {
-            if sz > bytes || m > entries { return None; }
-            bytes = bytes.saturating_sub(sz);
-            entries = entries.saturating_sub(m);
-            evictions += m;
-        } else if op == 3 {
-            if sz == 0 || sz > max_bytes { return None; }
-            limit_bytes = sz;
-            resizes += 1;
-            if bytes > limit_bytes {
-                let trimmed = bytes.saturating_sub(limit_bytes);
-                bytes = bytes.saturating_sub(trimmed);
-                if entries > 0 { entries = entries.saturating_sub(1); evictions += 1; }
+            pos += 1;
+        }
+        if pos == kstart {
+            return None;
+        }
+        if pos < n && line[pos] == b'=' {
+            pos += 1;
+            'chext_val: while pos < n && line[pos] != b';' {
+                let b = line[pos];
+                if b < 0x20 || b >= 0x7F {
+                    return None;
+                }
+                pos += 1;
             }
-        } else if op == 4 {
-            bytes = 0;
-            evictions += entries;
-            entries = 0;
-        } else {
-            if sz > bytes || m > entries { return None; }
-            bytes = bytes.saturating_sub(sz);
-            entries = entries.saturating_sub(m);
-            sealed = true;
         }
-        i += 1;
+        exts = exts.saturating_add(1);
     }
-    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
-    Some((bytes, entries, evictions))
+    Some((exts, pos))
 }
 
-/// Wave 124-F9: Models marbhttp-body DigestAlgorithm as_sfv_key, digest_len & base64_len bounds
-/// (`marbhttp-body/src/digest.rs::DigestAlgorithm`,
-/// `marbhttp-body/src/digest.rs::as_sfv_key`,
-/// `marbhttp-body/src/digest.rs::base64_len`).
+/// Models RFC 9112 Section 7.1.2 forbidden trailer header rejection across trailer names
+/// (`marbhttp-body-secure/src/lib.rs::SecureTrailerIter`).
 #[total]
-pub fn chk_f9_digest_algorithm_sfv_key_base64_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length counts.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.chk_f9_dalg_bytes_spec used max_bytes ≡ true }
-    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.chk_f9_dalg_keys_spec items max_items ≡ true }
+pub fn chunked_trailer_forbidden_scan_kernel(names: &[u8], max_trailers: usize) -> Option<usize>
+    requires { specs.ch_tr_cap_spec max_trailers ≡ true }
+    ensures { (cnt : usize) → result ≡ Some cnt → specs.ch_tr_res_spec cnt max_trailers ≡ true }
 {
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut used: usize = 0;
-    let mut items: usize = 0;
-    let mut commits: usize = 0;
-    let mut saved_used: usize = 0;
-    let mut saved_items: usize = 0;
-    let mut peak_used: usize = 0;
-    let mut peak_items: usize = 0;
-    let mut spill_events: usize = 0;
-    let mut blocks_est: usize = 0;
-    let mut rollbacks: usize = 0;
-    let mut drained_bytes: usize = 0;
-    let mut phase: usize = 0;
-    let mut active: bool = false;
-    while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let cnt = counts[i];
-        if op > 5 { return None; }
-        if op == 0 {
-            if active || phase > 2 { return None; }
-            saved_used = used;
-            saved_items = items;
-            active = true;
-            phase = 1;
-        } else if op == 1 {
-            if !active || sz == 0 || cnt == 0 { return None; }
-            if used + sz > max_bytes || items + cnt > max_items { return None; }
-            used += sz;
-            items += cnt;
-            blocks_est += sz.div_ceil(32);
-            if used > peak_used { peak_used = used; }
-            if items > peak_items { peak_items = items; }
-            if sz > 64 { spill_events += 1; }
-            phase = 2;
-        } else if op == 2 {
-            if !active || sz > used || cnt > items { return None; }
-            used = used.saturating_sub(sz);
-            items = items.saturating_sub(cnt);
-            drained_bytes += sz;
-            if used < saved_used { saved_used = used; }
-            if items < saved_items { saved_items = items; }
-        } else if op == 3 {
-            if !active { return None; }
-            commits += 1;
-            saved_used = used;
-            saved_items = items;
-            active = false;
-            phase = 2;
-        } else if op == 4 {
-            if !active { return None; }
-            used = saved_used;
-            items = saved_items;
-            rollbacks += 1;
-            active = false;
-            phase = 1;
-        } else {
-            if active { return None; }
-            let drain = if sz > used { used } else { sz };
-            let drop_cnt = if cnt > items { items } else { cnt };
-            used = used.saturating_sub(drain);
-            items = items.saturating_sub(drop_cnt);
-            drained_bytes += drain;
-            saved_used = used;
-            saved_items = items;
-            phase = 3;
+    let n = names.len();
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    'chtr_outer: while pos < n {
+        if count >= max_trailers {
+            return None;
         }
-        i += 1;
+        let start = pos;
+        'chtr_name: while pos < n && names[pos] != b'\n' {
+            pos += 1;
+        }
+        let tlen = pos - start;
+        if tlen == 0 {
+            return None;
+        }
+        if (tlen == 14 && (names[start] | 0x20) == b'c' && (names[start + 8] | 0x20) == b'l')
+            || (tlen == 17 && (names[start] | 0x20) == b't' && (names[start + 9] | 0x20) == b'e')
+            || (tlen == 4 && (names[start] | 0x20) == b'h' && (names[start + 3] | 0x20) == b't')
+        {
+            return None;
+        }
+        count = count.saturating_add(1);
+        if pos < n {
+            pos += 1;
+        }
     }
-    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
-    Some((used, items, commits))
+    Some(count)
 }
 
-/// Wave 124-F9: Models marbhttp-body DigestAlgorithms sha256/sha512 streaming accumulation bounds
-/// (`marbhttp-body/src/digest.rs::DigestAlgorithms`,
-/// `marbhttp-body/src/digest.rs::with_sha256`,
-/// `marbhttp-body/src/digest.rs::with_sha512`).
+/// Models `SecureClDecoder` Content-Length streaming countdown & over-delivery guard
+/// (`marbhttp-body-secure/src/lib.rs::SecureClDecoder`).
 #[total]
-pub fn chk_f9_digest_algorithms_multi_hash_set_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length deltas.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_window ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.chk_f9_dalgs_bytes_spec win max_window ≡ true }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.chk_f9_dalgs_mask_spec items max_items ≡ true }
+pub fn content_length_stream_countdown_kernel(chunks: &[u64], content_length: u64) -> Option<u64>
+    requires { specs.cl_cd_in_spec content_length ≡ true }
+    ensures { (rem : u64) → result ≡ Some rem → specs.cl_cd_res_spec rem content_length ≡ true }
 {
-    let n = ops.len();
+    let n = chunks.len();
     let mut i: usize = 0;
-    let mut win: usize = 0;
-    let mut items: usize = 0;
-    let mut flushes: usize = 0;
-    let mut high_water: usize = 0;
-    let mut peak_items: usize = 0;
-    let mut credits_spent: usize = 0;
-    let mut flushed_bytes: usize = 0;
-    let mut chunks_est: usize = 0;
-    let mut resets: usize = 0;
-    let mut pause_cnt: usize = 0;
-    let mut paused: bool = false;
-    let mut closed: bool = false;
-    while i < n {
-        let op = ops[i];
-        let d = deltas[i];
-        let a = aux[i];
-        if op > 5 { return None; }
-        if closed && op != 5 { return None; }
-        if op == 0 {
-            if paused || d == 0 || win + d > max_window { return None; }
-            if items + a > max_items { return None; }
-            win += d;
-            items += a;
-            credits_spent += d;
-            chunks_est += d.div_ceil(16);
-            if win > high_water { high_water = win; }
-            if items > peak_items { peak_items = items; }
-        } else if op == 1 {
-            if d > win || a > items { return None; }
-            win = win.saturating_sub(d);
-            items = items.saturating_sub(a);
-            flushed_bytes += d;
-            flushes += 1;
-        } else if op == 2 {
-            if paused { return None; }
-            paused = true;
-            pause_cnt += 1;
-            let trim = if d > win { win } else { d };
-            win = win.saturating_sub(trim);
-            flushed_bytes += trim;
-        } else if op == 3 {
-            if !paused { return None; }
-            paused = false;
-            if a > 0 && items + a <= max_items { items += a; }
-            if items > peak_items { peak_items = items; }
-        } else if op == 4 {
-            flushed_bytes += win;
-            win = 0;
-            items = 0;
-            resets += 1;
-            paused = false;
-        } else {
-            if d > win || a > items { return None; }
-            win = win.saturating_sub(d);
-            items = items.saturating_sub(a);
-            flushed_bytes += d;
-            flushes += 1;
-            closed = true;
-            paused = false;
+    let mut remaining = content_length;
+    'clcd_loop: while i < n {
+        let c = chunks[i];
+        if c > remaining {
+            return None;
         }
+        remaining -= c;
         i += 1;
     }
-    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
-    Some((win, items, flushes))
+    Some(remaining)
 }
 
-/// Wave 124-F9: Models marbhttp-body-secure from_content_digest & from_repr_digest bounded decode
-/// (`marbhttp-body-secure/src/digest.rs::from_content_digest`,
-/// `marbhttp-body-secure/src/digest.rs::from_repr_digest`,
-/// `marbhttp-body-secure/src/digest.rs::decode_fixed_digest`).
+/// Models `SecureInPlaceChunkedDecoder` hex chunk-size line + CRLF framing walk
+/// (`marbhttp-body-secure/src/lib.rs::SecureInPlaceChunkedDecoder`).
 #[total]
-pub fn chk_f9_body_secure_digest_from_headers_fsm_loop(ops: &[u8], sizes: &[usize], meta: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length meta.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_entries ≥ 1 }
-    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.chk_f9_bsdig_bytes_spec bytes max_bytes ≡ true }
-    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.chk_f9_bsdig_hdrs_spec entries max_entries ≡ true }
+pub fn chunked_inplace_frame_offsets_kernel(buf: &[u8], max_chunks: usize) -> Option<(usize, usize)>
+    requires { specs.ch_ip_cap_spec max_chunks ≡ true }
+    ensures { (tot : usize) → (cnt : usize) → result ≡ Some (tot, cnt) → specs.ch_ip_res_spec tot (length buf) cnt max_chunks ≡ true }
 {
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut bytes: usize = 0;
-    let mut entries: usize = 0;
-    let mut evictions: usize = 0;
-    let mut limit_bytes: usize = max_bytes;
-    let mut hits: usize = 0;
-    let mut spills: usize = 0;
-    let mut peak_bytes: usize = 0;
-    let mut peak_entries: usize = 0;
-    let mut slots_est: usize = 0;
-    let mut resizes: usize = 0;
-    let mut sealed: bool = false;
-    while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let m = meta[i];
-        if op > 5 { return None; }
-        if sealed && op != 5 { return None; }
-        if op == 0 {
-            if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
-            if bytes + sz > limit_bytes {
-                let excess = (bytes + sz).saturating_sub(limit_bytes);
-                bytes = bytes.saturating_sub(excess);
-                if entries > 0 { entries = entries.saturating_sub(1); evictions += 1; }
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut chunks: usize = 0;
+    let mut total_data: usize = 0;
+    let mut done = false;
+    'chip_outer: while pos < n && !done {
+        if chunks >= max_chunks {
+            return None;
+        }
+        let mut sz: usize = 0;
+        let mut digits: usize = 0;
+        'chip_hex: while pos < n && buf[pos] != b'\r' {
+            let b = buf[pos];
+            let d: usize = if b >= b'0' && b <= b'9' {
+                (b - b'0') as usize
+            } else if b >= b'a' && b <= b'f' {
+                (b - b'a' + 10) as usize
+            } else if b >= b'A' && b <= b'F' {
+                (b - b'A' + 10) as usize
+            } else {
+                return None;
+            };
+            if digits >= 8 {
+                return None;
             }
-            if bytes + sz > limit_bytes { return None; }
-            bytes += sz;
-            entries += 1;
-            slots_est += sz.div_ceil(64);
-            if bytes > peak_bytes { peak_bytes = bytes; }
-            if entries > peak_entries { peak_entries = entries; }
-            if m > 64 { spills += 1; }
-        } else if op == 1 {
-            if m > entries || sz > bytes { return None; }
-            hits += 1;
-        } else if op == 2 {
-            if sz > bytes || m > entries { return None; }
-            bytes = bytes.saturating_sub(sz);
-            entries = entries.saturating_sub(m);
-            evictions += m;
-        } else if op == 3 {
-            if sz == 0 || sz > max_bytes { return None; }
-            limit_bytes = sz;
-            resizes += 1;
-            if bytes > limit_bytes {
-                let trimmed = bytes.saturating_sub(limit_bytes);
-                bytes = bytes.saturating_sub(trimmed);
-                if entries > 0 { entries = entries.saturating_sub(1); evictions += 1; }
-            }
-        } else if op == 4 {
-            bytes = 0;
-            evictions += entries;
-            entries = 0;
-        } else {
-            if sz > bytes || m > entries { return None; }
-            bytes = bytes.saturating_sub(sz);
-            entries = entries.saturating_sub(m);
-            sealed = true;
+            sz = (sz << 4) | d;
+            digits = digits.saturating_add(1);
+            pos += 1;
         }
-        i += 1;
-    }
-    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
-    Some((bytes, entries, evictions))
-}
-
-/// Wave 124-F10: Models marbhttp-body body NextFrame data/trailer extraction & terminal framing invariants
-/// (`marbhttp-body/src/body.rs::into_data`,
-/// `marbhttp-body/src/body.rs::into_trailers`,
-/// `marbhttp-body/src/body.rs::NextFrame`).
-#[total]
-pub fn chk_f10_body_next_frame_data_trailers_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length counts.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.chk_f10_bfrm_bytes_spec used max_bytes ≡ true }
-    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.chk_f10_bfrm_frames_spec items max_items ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut used: usize = 0;
-    let mut items: usize = 0;
-    let mut commits: usize = 0;
-    let mut saved_used: usize = 0;
-    let mut saved_items: usize = 0;
-    let mut peak_used: usize = 0;
-    let mut peak_items: usize = 0;
-    let mut spill_events: usize = 0;
-    let mut blocks_est: usize = 0;
-    let mut rollbacks: usize = 0;
-    let mut drained_bytes: usize = 0;
-    let mut phase: usize = 0;
-    let mut active: bool = false;
-    while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let cnt = counts[i];
-        if op > 5 { return None; }
-        if op == 0 {
-            if active || phase > 2 { return None; }
-            saved_used = used;
-            saved_items = items;
-            active = true;
-            phase = 1;
-        } else if op == 1 {
-            if !active || sz == 0 || cnt == 0 { return None; }
-            if used + sz > max_bytes || items + cnt > max_items { return None; }
-            used += sz;
-            items += cnt;
-            blocks_est += sz.div_ceil(32);
-            if used > peak_used { peak_used = used; }
-            if items > peak_items { peak_items = items; }
-            if sz > 64 { spill_events += 1; }
-            phase = 2;
-        } else if op == 2 {
-            if !active || sz > used || cnt > items { return None; }
-            used = used.saturating_sub(sz);
-            items = items.saturating_sub(cnt);
-            drained_bytes += sz;
-            if used < saved_used { saved_used = used; }
-            if items < saved_items { saved_items = items; }
-        } else if op == 3 {
-            if !active { return None; }
-            commits += 1;
-            saved_used = used;
-            saved_items = items;
-            active = false;
-            phase = 2;
-        } else if op == 4 {
-            if !active { return None; }
-            used = saved_used;
-            items = saved_items;
-            rollbacks += 1;
-            active = false;
-            phase = 1;
-        } else {
-            if active { return None; }
-            let drain = if sz > used { used } else { sz };
-            let drop_cnt = if cnt > items { items } else { cnt };
-            used = used.saturating_sub(drain);
-            items = items.saturating_sub(drop_cnt);
-            drained_bytes += drain;
-            saved_used = used;
-            saved_items = items;
-            phase = 3;
+        if digits == 0 || 2 > n - pos || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
         }
-        i += 1;
-    }
-    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
-    Some((used, items, commits))
-}
-
-/// Wave 124-F10: Models marbhttp-body io EINTR-safe read, vectored read & write_all_io_slices bounds
-/// (`marbhttp-body/src/io.rs::read_no_intr`,
-/// `marbhttp-body/src/io.rs::read_vectored_no_intr`,
-/// `marbhttp-body/src/io.rs::write_all_io_slices`).
-#[total]
-pub fn chk_f10_body_io_read_vectored_write_slices_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length deltas.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_window ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.chk_f10_bioio_bytes_spec win max_window ≡ true }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.chk_f10_bioio_slices_spec items max_items ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut win: usize = 0;
-    let mut items: usize = 0;
-    let mut flushes: usize = 0;
-    let mut high_water: usize = 0;
-    let mut peak_items: usize = 0;
-    let mut credits_spent: usize = 0;
-    let mut flushed_bytes: usize = 0;
-    let mut chunks_est: usize = 0;
-    let mut resets: usize = 0;
-    let mut pause_cnt: usize = 0;
-    let mut paused: bool = false;
-    let mut closed: bool = false;
-    while i < n {
-        let op = ops[i];
-        let d = deltas[i];
-        let a = aux[i];
-        if op > 5 { return None; }
-        if closed && op != 5 { return None; }
-        if op == 0 {
-            if paused || d == 0 || win + d > max_window { return None; }
-            if items + a > max_items { return None; }
-            win += d;
-            items += a;
-            credits_spent += d;
-            chunks_est += d.div_ceil(16);
-            if win > high_water { high_water = win; }
-            if items > peak_items { peak_items = items; }
-        } else if op == 1 {
-            if d > win || a > items { return None; }
-            win = win.saturating_sub(d);
-            items = items.saturating_sub(a);
-            flushed_bytes += d;
-            flushes += 1;
-        } else if op == 2 {
-            if paused { return None; }
-            paused = true;
-            pause_cnt += 1;
-            let trim = if d > win { win } else { d };
-            win = win.saturating_sub(trim);
-            flushed_bytes += trim;
-        } else if op == 3 {
-            if !paused { return None; }
-            paused = false;
-            let add_d = if win + d > max_window { max_window.saturating_sub(win) } else { d };
-            win += add_d;
-            if win > high_water { high_water = win; }
-        } else if op == 4 {
-            win = 0;
-            items = 0;
-            paused = false;
-            resets += 1;
-        } else {
-            closed = true;
-            let drain = if d > win { win } else { d };
-            let drop_a = if a > items { items } else { a };
-            win = win.saturating_sub(drain);
-            items = items.saturating_sub(drop_a);
-            flushed_bytes += drain;
-        }
-        i += 1;
-    }
-    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
-    Some((win, items, flushes))
-}
-
-/// Wave 124-F10: Models marbhttp-body lib max_body ceiling, limits & total budget accounting
-/// (`marbhttp-body/src/lib.rs::max_body`,
-/// `marbhttp-body/src/lib.rs::limits`,
-/// `marbhttp-body/src/lib.rs::total_budgets`).
-#[total]
-pub fn chk_f10_body_lib_max_body_total_budgets_fsm_loop(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length tags.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_entries ≥ 1 }
-    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.chk_f10_blimb_bytes_spec bytes max_bytes ≡ true }
-    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.chk_f10_blimb_chunks_spec entries max_entries ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut bytes: usize = 0;
-    let mut entries: usize = 0;
-    let mut evictions: usize = 0;
-    let mut limit_bytes: usize = max_bytes;
-    let mut hits: usize = 0;
-    let mut spills: usize = 0;
-    let mut peak_bytes: usize = 0;
-    let mut peak_entries: usize = 0;
-    let mut slots_est: usize = 0;
-    let mut resizes: usize = 0;
-    let mut sealed: bool = false;
-    while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let tg = tags[i];
-        if op > 5 { return None; }
-        if sealed && op != 5 { return None; }
-        if op == 0 {
-            if sz == 0 || tg == 0 { return None; }
-            if bytes + sz > limit_bytes || entries + tg > max_entries { return None; }
-            bytes += sz;
-            entries += tg;
-            slots_est += sz.div_ceil(32);
-            if bytes > peak_bytes { peak_bytes = bytes; }
-            if entries > peak_entries { peak_entries = entries; }
-        } else if op == 1 {
-            if entries == 0 || sz > bytes { return None; }
-            hits += 1;
-            if tg > 0 && tg <= entries {
-                bytes = bytes.saturating_sub(sz);
-                entries = entries.saturating_sub(tg);
-                evictions += tg;
-            }
-        } else if op == 2 {
-            if sz == 0 || sz > max_bytes { return None; }
-            limit_bytes = sz;
-            resizes += 1;
-            if bytes > limit_bytes {
-                let excess = bytes.saturating_sub(limit_bytes);
-                bytes = limit_bytes;
-                evictions += 1;
-                if excess > 64 { spills += 1; }
-            }
-        } else if op == 3 {
-            if sz > bytes || tg > entries { return None; }
-            bytes = bytes.saturating_sub(sz);
-            entries = entries.saturating_sub(tg);
-            evictions += tg;
-        } else if op == 4 {
-            bytes = 0;
-            entries = 0;
-            limit_bytes = max_bytes;
-            evictions += 1;
-        } else {
-            sealed = true;
-            let trim_b = if sz > bytes { bytes } else { sz };
-            let trim_e = if tg > entries { entries } else { tg };
-            bytes = bytes.saturating_sub(trim_b);
-            entries = entries.saturating_sub(trim_e);
-        }
-        i += 1;
-    }
-    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
-    Some((bytes, entries, evictions))
-}
-
-/// Wave 124-F10: Models marbhttp-body ndjson step state, non-ASCII line flag & BOM detection bounds
-/// (`marbhttp-body/src/ndjson.rs::NdjsonStep`,
-/// `marbhttp-body/src/ndjson.rs::LINE_NON_ASCII`,
-/// `marbhttp-body/src/ndjson.rs::LINE_SAW_BOM`).
-#[total]
-pub fn chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length counts.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.chk_f10_ndjsn_bytes_spec used max_bytes ≡ true }
-    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.chk_f10_ndjsn_lines_spec items max_items ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut used: usize = 0;
-    let mut items: usize = 0;
-    let mut batches: usize = 0;
-    let mut queued_bytes: usize = 0;
-    let mut queued_items: usize = 0;
-    let mut peak_used: usize = 0;
-    let mut peak_items: usize = 0;
-    let mut throttles: usize = 0;
-    let mut pages_est: usize = 0;
-    let mut flushed_total: usize = 0;
-    let mut throttled: bool = false;
-    let mut done: bool = false;
-    while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let cnt = counts[i];
-        if op > 5 { return None; }
-        if done && op != 5 { return None; }
-        if op == 0 {
-            if throttled || sz == 0 || cnt == 0 { return None; }
-            if used + sz > max_bytes || items + cnt > max_items { return None; }
-            used += sz;
-            items += cnt;
-            queued_bytes += sz;
-            queued_items += cnt;
-            pages_est += sz.div_ceil(64);
-            if used > peak_used { peak_used = used; }
-            if items > peak_items { peak_items = items; }
-        } else if op == 1 {
-            if sz > used || cnt > items { return None; }
-            used = used.saturating_sub(sz);
-            items = items.saturating_sub(cnt);
-            queued_bytes = queued_bytes.saturating_sub(sz);
-            queued_items = queued_items.saturating_sub(cnt);
-            flushed_total += sz;
-            batches += 1;
-        } else if op == 2 {
-            throttled = true;
-            throttles += 1;
-            let drop_b = if sz > used { used } else { sz };
-            used = used.saturating_sub(drop_b);
-            queued_bytes = queued_bytes.saturating_sub(drop_b);
-            flushed_total += drop_b;
-        } else if op == 3 {
-            if !throttled { return None; }
-            throttled = false;
-            batches += 1;
-        } else if op == 4 {
-            if sz == 0 || cnt == 0 { return None; }
-            let room_b = max_bytes.saturating_sub(used);
-            let room_i = max_items.saturating_sub(items);
-            let add_b = if sz > room_b { room_b } else { sz };
-            let add_i = if cnt > room_i { room_i } else { cnt };
-            used += add_b;
-            items += add_i;
-            if used > peak_used { peak_used = used; }
-            if items > peak_items { peak_items = items; }
-        } else {
+        pos = pos.saturating_add(2);
+        if sz == 0 {
             done = true;
-            let trim_b = if sz > used { used } else { sz };
-            let trim_i = if cnt > items { items } else { cnt };
-            used = used.saturating_sub(trim_b);
-            items = items.saturating_sub(trim_i);
-            flushed_total += trim_b;
+            break;
         }
-        i += 1;
+        if sz > n - pos {
+            return None;
+        }
+        pos = pos.saturating_add(sz);
+        if 2 > n - pos || buf[pos] != b'\r' || buf[pos + 1] != b'\n' {
+            return None;
+        }
+        pos = pos.saturating_add(2);
+        total_data = total_data.saturating_add(sz);
+        chunks = chunks.saturating_add(1);
     }
-    let _diag = (queued_bytes, queued_items, peak_used, peak_items, throttles, pages_est, flushed_total, throttled, done);
-    Some((used, items, batches))
+    if !done {
+        return None;
+    }
+    Some((total_data, chunks))
 }
 
-/// Wave 124-F10: Models marbhttp-body-secure timeout BodyClock uninit subsec & progress recording bounds
-/// (`marbhttp-body-secure/src/timeout.rs::BodyClock`,
-/// `marbhttp-body-secure/src/timeout.rs::UNINIT_SUBSEC`,
-/// `marbhttp-body-secure/src/timeout.rs::record_progress_unchecked`).
-#[total]
-pub fn chk_f10_body_secure_timeout_clock_progress_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length counts.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.chk_f10_btime_bytes_spec used max_bytes ≡ true }
-    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.chk_f10_btime_ticks_spec items max_items ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut used: usize = 0;
-    let mut items: usize = 0;
-    let mut commits: usize = 0;
-    let mut saved_used: usize = 0;
-    let mut saved_items: usize = 0;
-    let mut peak_used: usize = 0;
-    let mut peak_items: usize = 0;
-    let mut spill_events: usize = 0;
-    let mut blocks_est: usize = 0;
-    let mut rollbacks: usize = 0;
-    let mut drained_bytes: usize = 0;
-    let mut phase: usize = 0;
-    let mut active: bool = false;
-    while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let cnt = counts[i];
-        if op > 5 { return None; }
-        if op == 0 {
-            if active || phase > 2 { return None; }
-            saved_used = used;
-            saved_items = items;
-            active = true;
-            phase = 1;
-        } else if op == 1 {
-            if !active || sz == 0 || cnt == 0 { return None; }
-            if used + sz > max_bytes || items + cnt > max_items { return None; }
-            used += sz;
-            items += cnt;
-            blocks_est += sz.div_ceil(32);
-            if used > peak_used { peak_used = used; }
-            if items > peak_items { peak_items = items; }
-            if sz > 64 { spill_events += 1; }
-            phase = 2;
-        } else if op == 2 {
-            if !active || sz > used || cnt > items { return None; }
-            used = used.saturating_sub(sz);
-            items = items.saturating_sub(cnt);
-            drained_bytes += sz;
-            if used < saved_used { saved_used = used; }
-            if items < saved_items { saved_items = items; }
-        } else if op == 3 {
-            if !active { return None; }
-            commits += 1;
-            saved_used = used;
-            saved_items = items;
-            active = false;
-            phase = 2;
-        } else if op == 4 {
-            if !active { return None; }
-            used = saved_used;
-            items = saved_items;
-            rollbacks += 1;
-            active = false;
-            phase = 1;
-        } else {
-            if active { return None; }
-            let drain = if sz > used { used } else { sz };
-            let drop_cnt = if cnt > items { items } else { cnt };
-            used = used.saturating_sub(drain);
-            items = items.saturating_sub(drop_cnt);
-            drained_bytes += drain;
-            saved_used = used;
-            saved_items = items;
-            phase = 3;
+pub mod mut_decoders {
+    /// Models RFC 9112 HTTP/1.1 chunked transfer decoding directly into `out`, returning `(written, consumed)`
+    /// (`marbhttp-body/src/lib.rs::DecodedChunked`).
+    #[total]
+    pub fn chunked_body_decode_into_slice(src: &[u8], out: &mut [u8]) -> Option<(usize, usize)>
+        ensures { (w : ℕ) → (c : ℕ) → result ≡ Some (w, c) → specs.chunked_decode_out_bound_spec w c (length src.now) (length out.old) ≡ true }
+    {
+        let n = src.len();
+        let cap = out.len();
+        let mut pos: usize = 0;
+        let mut written: usize = 0;
+        'chunk_loop: while pos < n {
+            let mut csize: usize = 0;
+            let mut digits: usize = 0;
+            'hex_loop: while pos < n {
+                let b = src[pos];
+                let d: usize = if b >= b'0' && b <= b'9' {
+                    (b - b'0') as usize
+                } else if b >= b'a' && b <= b'f' {
+                    (b - b'a' + 10) as usize
+                } else if b >= b'A' && b <= b'F' {
+                    (b - b'A' + 10) as usize
+                } else {
+                    break;
+                };
+                if digits >= 12 {
+                    return None;
+                }
+                csize = (csize << 4) | d;
+                digits += 1;
+                pos += 1;
+            }
+            if digits == 0 || n - pos < 2 || src[pos] != b'\r' || src[pos + 1] != b'\n' {
+                return None;
+            }
+            pos += 2;
+            if csize == 0 {
+                if n - pos < 2 || src[pos] != b'\r' || src[pos + 1] != b'\n' {
+                    return None;
+                }
+                pos += 2;
+                return Some((written, pos));
+            }
+            if csize > n - pos || csize > cap - written {
+                return None;
+            }
+            let mut k: usize = 0;
+            'copy_chunk: while k < csize {
+                out[written] = src[pos];
+                written += 1;
+                pos += 1;
+                k += 1;
+            }
+            if n - pos < 2 || src[pos] != b'\r' || src[pos + 1] != b'\n' {
+                return None;
+            }
+            pos += 2;
         }
-        i += 1;
+        None
     }
-    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
-    Some((used, items, commits))
 }
-
-/// Wave 124-F10: Models marbhttp-body io OwnedTrailer, Refill buffer & body-to-io error translation
-/// (`marbhttp-body/src/io.rs::OwnedTrailer`,
-/// `marbhttp-body/src/io.rs::Refill`,
-/// `marbhttp-body/src/io.rs::body_err_to_io`).
-#[total]
-pub fn chk_f10_body_io_owned_trailer_refill_buf_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length deltas.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_window ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.chk_f10_btrrf_bytes_spec win max_window ≡ true }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.chk_f10_btrrf_trails_spec items max_items ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut win: usize = 0;
-    let mut items: usize = 0;
-    let mut flushes: usize = 0;
-    let mut high_water: usize = 0;
-    let mut peak_items: usize = 0;
-    let mut credits_spent: usize = 0;
-    let mut flushed_bytes: usize = 0;
-    let mut chunks_est: usize = 0;
-    let mut resets: usize = 0;
-    let mut pause_cnt: usize = 0;
-    let mut paused: bool = false;
-    let mut closed: bool = false;
-    while i < n {
-        let op = ops[i];
-        let d = deltas[i];
-        let a = aux[i];
-        if op > 5 { return None; }
-        if closed && op != 5 { return None; }
-        if op == 0 {
-            if paused || d == 0 || win + d > max_window { return None; }
-            if items + a > max_items { return None; }
-            win += d;
-            items += a;
-            credits_spent += d;
-            chunks_est += d.div_ceil(16);
-            if win > high_water { high_water = win; }
-            if items > peak_items { peak_items = items; }
-        } else if op == 1 {
-            if d > win || a > items { return None; }
-            win = win.saturating_sub(d);
-            items = items.saturating_sub(a);
-            flushed_bytes += d;
-            flushes += 1;
-        } else if op == 2 {
-            if paused { return None; }
-            paused = true;
-            pause_cnt += 1;
-            let trim = if d > win { win } else { d };
-            win = win.saturating_sub(trim);
-            flushed_bytes += trim;
-        } else if op == 3 {
-            if !paused { return None; }
-            paused = false;
-            let add_d = if win + d > max_window { max_window.saturating_sub(win) } else { d };
-            win += add_d;
-            if win > high_water { high_water = win; }
-        } else if op == 4 {
-            win = 0;
-            items = 0;
-            paused = false;
-            resets += 1;
-        } else {
-            closed = true;
-            let drain = if d > win { win } else { d };
-            let drop_a = if a > items { items } else { a };
-            win = win.saturating_sub(drain);
-            items = items.saturating_sub(drop_a);
-            flushed_bytes += drain;
-        }
-        i += 1;
-    }
-    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
-    Some((win, items, flushes))
-}
+pub use mut_decoders::*;
