@@ -674,3 +674,66 @@ fn body_sse_refill_drains_current_spillover_before_eof_and_next_chunk() {
     let payloads_multi: Vec<&[u8]> = events_multi.iter().map(|e| e.data.as_slice()).collect();
     assert_eq!(payloads_multi, [b"abcdef".as_slice(), b"second", b"third", b"fifth", b"sixth", b"seventh"]);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn sse_writer_coalesced_vectored_single_call_and_direct_control_methods() {
+    use marbhttp_body::sse::{SseEncoder, SseEvent, SseWriter};
+    use std::io::{IoSlice, Write};
+
+    #[derive(Default)]
+    struct CountingVecWriter {
+        buf: Vec<u8>,
+        writes: usize,
+        vectored_writes: usize,
+    }
+    impl Write for CountingVecWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+            self.vectored_writes += 1;
+            let mut n = 0;
+            for b in bufs {
+                self.buf.extend_from_slice(b);
+                n += b.len();
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut w_ev = SseWriter::new(CountingVecWriter::default(), SseEncoder::new());
+    let ev = SseEvent::new(b"line1\nline2\r\n\nline4").with_event(b"upd").with_id(b"7").with_retry(2500).with_comment(b"note");
+    let n_ev = w_ev.encode_event(&ev).unwrap();
+    let ev_inner = w_ev.into_inner();
+    assert_eq!(ev_inner.vectored_writes, 1, "multi-line encode_event must coalesce headers and data into 1 write_vectored call");
+    assert_eq!(ev_inner.writes, 0);
+
+    // Direct zero-alloc control methods + empty comment + single-line/empty data fast paths.
+    let mut w = SseWriter::new(CountingVecWriter::default(), SseEncoder::new());
+    assert_eq!(w.encode_event(&ev).unwrap(), n_ev);
+    let n_ka = w.keep_alive().unwrap();
+    let n_ec = w.comment(b"").unwrap();
+    let n_rt = w.retry(1000).unwrap();
+    let n_sd = w.data(b"single").unwrap();
+    let n_ed = w.data(b"").unwrap();
+    let n_ee = w.end_event().unwrap();
+    let total = n_ev + n_ka + n_ec + n_rt + n_sd + n_ed + n_ee;
+    assert_eq!(w.wire_written(), total as u64);
+
+    let mut ref_enc = SseEncoder::new();
+    let mut ref_buf = Vec::new();
+    ref_enc.encode_event(&ev, &mut ref_buf).unwrap();
+    ref_enc.keep_alive(&mut ref_buf).unwrap();
+    ref_enc.comment(b"", &mut ref_buf).unwrap();
+    ref_enc.retry(1000, &mut ref_buf).unwrap();
+    ref_enc.data(b"single", &mut ref_buf).unwrap();
+    ref_enc.data(b"", &mut ref_buf).unwrap();
+    ref_enc.end_event(&mut ref_buf).unwrap();
+    assert_eq!(w.into_inner().buf, ref_buf);
+}

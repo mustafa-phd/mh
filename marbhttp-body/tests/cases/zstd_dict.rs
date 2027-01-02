@@ -275,3 +275,48 @@ fn zstd_dictionary_edge_cases_raw_mismatch_zero_did_empty_and_large_prefix() {
     let big_wire = codec_all(ZstdEncoder::new().with_dictionary(big_enc), tail_payload).unwrap();
     assert_eq!(codec_all(ZstdDecoder::with_dictionary(big_dec), &big_wire).unwrap(), tail_payload);
 }
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_dict_borrowed_entropy_reset_and_adaptive_roundtrip() {
+    let mut dict_content = Vec::new();
+    for i in 0..64 {
+        dict_content.extend_from_slice(b"{\"status\":\"ok\",\"region\":\"us-east-1\",\"idx\":");
+        dict_content.push(b'0' + (i % 10) as u8);
+        dict_content.extend_from_slice(b",\"msg\":\"borrowed-entropy-table-seed\"}\n");
+    }
+    let fmt = build_formatted_dict(0x4242, [1, 4, 8], &dict_content);
+    let enc_dict = ZstdEncoderDictionary::from_formatted(&fmt).unwrap();
+    let dec_dict = ZstdDecoderDictionary::from_formatted(&fmt).unwrap();
+
+    // Multi-block payload (>128 KiB) exercises adaptive/repeat entropy updates across blocks,
+    // followed by reset() re-borrowing the immutable shared dictionary tables cleanly.
+    let mut multi_block = Vec::with_capacity(140 * 1024);
+    while multi_block.len() < 140 * 1024 {
+        multi_block.extend_from_slice(&dict_content);
+    }
+
+    for level in [CompressionLevel::Default, CompressionLevel::Best] {
+        let mut enc = ZstdEncoder::with_level(level).with_dictionary(enc_dict.clone());
+        let enc_clone = enc.clone();
+        for round in 0..3 {
+            let input = if round == 1 { &multi_block[..] } else { &dict_content[..512] };
+            let mut compressed = Vec::new();
+            let mut out = [0u8; 4096];
+            let mut pos = 0;
+            loop {
+                let p = enc.process(&input[pos..], &mut out, true).unwrap();
+                pos += p.consumed;
+                compressed.extend_from_slice(&out[..p.produced]);
+                if p.finished {
+                    break;
+                }
+            }
+            let decoded = codec_all(ZstdDecoder::with_dictionary(dec_dict.clone()), &compressed).unwrap();
+            assert_eq!(decoded, input, "level={level:?} round={round}");
+            enc.reset();
+        }
+        let cloned_wire = codec_all(enc_clone, &dict_content[..256]).unwrap();
+        assert_eq!(codec_all(ZstdDecoder::with_dictionary(dec_dict.clone()), &cloned_wire).unwrap(), &dict_content[..256]);
+    }
+}

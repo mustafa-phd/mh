@@ -3051,19 +3051,59 @@ struct EncSeq {
     ml_ex: u16,
     of_ex: u32,
 }
+const DICT_ENTROPY_HUFF: u8 = 1 << 0;
+const DICT_ENTROPY_LL: u8 = 1 << 1;
+const DICT_ENTROPY_OF: u8 = 1 << 2;
+const DICT_ENTROPY_ML: u8 = 1 << 3;
+const DICT_ENTROPY_ALL: u8 = DICT_ENTROPY_HUFF | DICT_ENTROPY_LL | DICT_ENTROPY_OF | DICT_ENTROPY_ML;
+#[derive(Clone, Copy)]
+struct PrevEntropyRef<'a> {
+    huff: Option<&'a EncHuffTable>,
+    ll: Option<&'a PrevSeqTable<36, 512>>,
+    of: Option<&'a PrevSeqTable<29, 256>>,
+    ml: Option<&'a PrevSeqTable<53, 512>>,
+}
+impl<'a> PrevEntropyRef<'a> {
+    #[inline(always)]
+    fn from_parts(dict_t: Option<&'a DictEncTables>, owned: Option<&'a ZstdEncEntropyState>, mask: u8) -> Self {
+        Self {
+            huff: if mask & DICT_ENTROPY_HUFF != 0 { dict_t.and_then(|t| t.huff.as_ref()) } else { owned.and_then(|e| e.huff.as_ref()) },
+            ll: if mask & DICT_ENTROPY_LL != 0 { dict_t.and_then(|t| t.ll.as_ref()) } else { owned.and_then(|e| e.ll.as_ref()) },
+            of: if mask & DICT_ENTROPY_OF != 0 { dict_t.and_then(|t| t.of.as_ref()) } else { owned.and_then(|e| e.of.as_ref()) },
+            ml: if mask & DICT_ENTROPY_ML != 0 { dict_t.and_then(|t| t.ml.as_ref()) } else { owned.and_then(|e| e.ml.as_ref()) },
+        }
+    }
+    #[inline(always)]
+    fn has_seq_tables(&self) -> bool {
+        self.ll.is_some() || self.of.is_some() || self.ml.is_some()
+    }
+}
 enum SeqUpdate<const SYMS: usize, const MAX_STATES: usize> {
     Keep,
     Clear,
     Set(PrevSeqTable<SYMS, MAX_STATES>),
 }
 impl<const SYMS: usize, const MAX_STATES: usize> SeqUpdate<SYMS, MAX_STATES> {
-    fn apply(self, slot: &mut Option<PrevSeqTable<SYMS, MAX_STATES>>) {
+    fn apply(self, entropy: &mut Option<Box<ZstdEncEntropyState>>, dict_mask: &mut u8, bit: u8, slot: impl FnOnce(&mut ZstdEncEntropyState) -> &mut Option<PrevSeqTable<SYMS, MAX_STATES>>) {
         match self {
-            Self::Set(t) => *slot = Some(t),
-            Self::Clear => *slot = None,
+            Self::Set(t) => {
+                *dict_mask &= !bit;
+                *slot(entropy.get_or_insert_with(Default::default)) = Some(t);
+            }
+            Self::Clear => {
+                *dict_mask &= !bit;
+                if let Some(e) = entropy.as_deref_mut() {
+                    *slot(e) = None;
+                }
+            }
             Self::Keep => {}
         }
     }
+}
+struct ZstdEntropySlot<'a> {
+    dict_tables: Option<&'a DictEncTables>,
+    entropy: &'a mut Option<Box<ZstdEncEntropyState>>,
+    dict_mask: &'a mut u8,
 }
 struct ZstdEntropyUpdate {
     huff: Option<EncHuffTable>,
@@ -3075,13 +3115,14 @@ impl ZstdEntropyUpdate {
     fn none() -> Self {
         Self { huff: None, ll: SeqUpdate::Keep, of: SeqUpdate::Keep, ml: SeqUpdate::Keep }
     }
-    fn apply_to(self, entropy: &mut ZstdEncEntropyState) {
+    fn apply_to(self, entropy: &mut Option<Box<ZstdEncEntropyState>>, dict_mask: &mut u8) {
         if let Some(h) = self.huff {
-            entropy.huff = Some(h);
+            *dict_mask &= !DICT_ENTROPY_HUFF;
+            entropy.get_or_insert_with(Default::default).huff = Some(h);
         }
-        self.ll.apply(&mut entropy.ll);
-        self.of.apply(&mut entropy.of);
-        self.ml.apply(&mut entropy.ml);
+        self.ll.apply(entropy, dict_mask, DICT_ENTROPY_LL, |e| &mut e.ll);
+        self.of.apply(entropy, dict_mask, DICT_ENTROPY_OF, |e| &mut e.of);
+        self.ml.apply(entropy, dict_mask, DICT_ENTROPY_ML, |e| &mut e.ml);
     }
 }
 #[derive(Clone, Debug, Default)]
@@ -3097,9 +3138,6 @@ impl ZstdEncEntropyState {
         self.ll = None;
         self.of = None;
         self.ml = None;
-    }
-    fn has_seq_tables(&self) -> bool {
-        self.ll.is_some() || self.of.is_some() || self.ml.is_some()
     }
 }
 #[derive(Clone, Debug)]
@@ -3120,8 +3158,10 @@ struct ZstdEncInner {
     total_in: u64,
     dict: Option<ZstdEncoderDictionary>,
     oneshot_htab: super::OneshotHtab,
-    entropy: ZstdEncEntropyState,
+    entropy: Option<Box<ZstdEncEntropyState>>,
+    dict_entropy_mask: u8,
 }
+const _: () = assert!(core::mem::size_of::<ZstdEncInner>() <= 2800);
 impl ZstdEncInner {
     fn new() -> Self {
         Self {
@@ -3141,19 +3181,15 @@ impl ZstdEncInner {
             total_in: 0,
             dict: None,
             oneshot_htab: super::OneshotHtab::new(),
-            entropy: ZstdEncEntropyState::default(),
+            entropy: None,
+            dict_entropy_mask: 0,
         }
     }
     fn seed_from_dict(&mut self) {
         if let Some(ref dict) = self.dict {
             self.dict_slid = 0;
             self.rep_offsets = dict.inner.rep_offsets;
-            if let Some(ref tables) = dict.inner.enc_tables {
-                self.entropy.huff = tables.huff.clone();
-                self.entropy.ll = tables.ll.clone();
-                self.entropy.of = tables.of.clone();
-                self.entropy.ml = tables.ml.clone();
-            }
+            self.dict_entropy_mask = if dict.inner.enc_tables.is_some() { DICT_ENTROPY_ALL } else { 0 };
         }
     }
     fn reset(&mut self) {
@@ -3164,7 +3200,10 @@ impl ZstdEncInner {
         self.seqs.clear();
         self.huff_tmp.clear();
         (self.block_start, self.dict_slid, self.out_pos, self.rep_offsets, self.total_in) = (0, 0, 0, [1, 4, 8], 0);
-        self.entropy.clear();
+        if let Some(ref mut e) = self.entropy {
+            e.clear();
+        }
+        self.dict_entropy_mask = 0;
         self.hc.reset_advance(&mut self.win_base, used);
         self.hasher.reset();
         self.seed_from_dict();
@@ -3279,7 +3318,9 @@ impl ZstdEncInner {
         } else if anchor < end {
             self.literals.extend_from_slice(&win[anchor..end]);
         }
-        if !Self::try_emit_compressed_into_vec(&mut self.out_buf, &self.literals, &self.seqs, raw_len, u32::from(last), level, (&mut self.huff_tmp, &mut self.enc_seqs, &mut self.entropy)) {
+        let dict_tables = self.dict.as_ref().and_then(|d| d.inner.enc_tables.as_deref());
+        let slot = ZstdEntropySlot { dict_tables, entropy: &mut self.entropy, dict_mask: &mut self.dict_entropy_mask };
+        if !Self::try_emit_compressed_into_vec(&mut self.out_buf, &self.literals, &self.seqs, raw_len, u32::from(last), level, (&mut self.huff_tmp, &mut self.enc_seqs, slot)) {
             self.rep_offsets = saved_rep;
             return false;
         }
@@ -3288,14 +3329,14 @@ impl ZstdEncInner {
     }
     #[inline(always)]
     fn emit_compressed_block_dispatch(
-        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, prev_entropy: Option<&ZstdEncEntropyState>, out: &mut Vec<u8>,
+        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, prev_entropy: PrevEntropyRef<'_>, out: &mut Vec<u8>,
     ) -> ZstdEntropyUpdate {
-        let has_repeat_seq = prev_entropy.is_some_and(ZstdEncEntropyState::has_seq_tables);
+        let has_repeat_seq = prev_entropy.has_seq_tables();
         if !level.zstd_use_adaptive_fse() && !has_repeat_seq && literals.len() < level.zstd_huff_min_literals() {
             Self::emit_raw_or_rle_literals(literals, out);
             Self::emit_sequences_predefined(seqs, out);
             let mut upd = ZstdEntropyUpdate::none();
-            if prev_entropy.is_some() && !seqs.is_empty() {
+            if !seqs.is_empty() {
                 (upd.ll, upd.of, upd.ml) = (SeqUpdate::Clear, SeqUpdate::Clear, SeqUpdate::Clear);
             }
             upd
@@ -3306,7 +3347,7 @@ impl ZstdEncInner {
     #[cold]
     #[inline(never)]
     fn try_emit_compressed_into_vec(
-        dst: &mut Vec<u8>, literals: &[u8], seqs: &[ZstdSeq], raw_len: usize, last_bit: u32, level: super::CompressionLevel, (huff_tmp, enc_seqs, entropy): (&mut Vec<u8>, &mut Vec<EncSeq>, &mut ZstdEncEntropyState),
+        dst: &mut Vec<u8>, literals: &[u8], seqs: &[ZstdSeq], raw_len: usize, last_bit: u32, level: super::CompressionLevel, (huff_tmp, enc_seqs, slot): (&mut Vec<u8>, &mut Vec<EncSeq>, ZstdEntropySlot<'_>),
     ) -> bool {
         let hdr_pos = dst.len();
         let need = 3 + literals.len() + seqs.len() * 4 + 16;
@@ -3314,13 +3355,14 @@ impl ZstdEncInner {
             dst.reserve(need);
         }
         dst.extend_from_slice(&[0u8; 3]);
-        let upd = Self::emit_compressed_block_dispatch(literals, seqs, level, huff_tmp, enc_seqs, Some(&*entropy), dst);
+        let prev = PrevEntropyRef::from_parts(slot.dict_tables, slot.entropy.as_deref(), *slot.dict_mask);
+        let upd = Self::emit_compressed_block_dispatch(literals, seqs, level, huff_tmp, enc_seqs, prev, dst);
         let comp_len = dst.len() - (hdr_pos + 3);
         if comp_len >= raw_len {
             dst.truncate(hdr_pos);
             return false;
         }
-        upd.apply_to(entropy);
+        upd.apply_to(slot.entropy, slot.dict_mask);
         dst[hdr_pos..hdr_pos + 3].copy_from_slice(&encode_block_header(last_bit != 0, 2, comp_len));
         true
     }
@@ -3409,25 +3451,22 @@ impl ZstdEncInner {
     }
     #[inline(never)]
     fn emit_compressed_block(
-        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, prev_entropy: Option<&ZstdEncEntropyState>, out: &mut Vec<u8>,
+        literals: &[u8], seqs: &[ZstdSeq], level: super::CompressionLevel, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, prev_entropy: PrevEntropyRef<'_>, out: &mut Vec<u8>,
     ) -> ZstdEntropyUpdate {
         let mut upd = ZstdEntropyUpdate::none();
         // 1. Literals section (RLE if all identical and >= 4 bytes, Treeless/Huffman if profitable, else Raw)
-        let prev_huff = prev_entropy.and_then(|e| e.huff.as_ref());
         if literals.len() >= level.zstd_huff_min_literals()
             && Self::is_all_same(literals).is_none()
-            && let Some((hdr_start, new_huff)) = try_build_huff_literals_with_prev(literals, prev_huff, huff_tmp)
+            && let Some((hdr_start, new_huff)) = try_build_huff_literals_with_prev(literals, prev_entropy.huff, huff_tmp)
         {
             out.extend_from_slice(&huff_tmp[hdr_start..]);
-            if prev_entropy.is_some() {
-                upd.huff = new_huff;
-            }
+            upd.huff = new_huff;
         } else {
             Self::emit_raw_or_rle_literals(literals, out);
         }
         // 2. Sequences section
         let try_adaptive = level.zstd_use_adaptive_fse();
-        let has_repeat_seq = prev_entropy.is_some_and(ZstdEncEntropyState::has_seq_tables);
+        let has_repeat_seq = prev_entropy.has_seq_tables();
         if !try_adaptive && !has_repeat_seq {
             Self::emit_sequences_predefined(seqs, out);
             return upd;
@@ -3443,7 +3482,7 @@ impl ZstdEncInner {
     }
     #[cold]
     #[inline(never)]
-    fn emit_sequences_adaptive(seqs: &[ZstdSeq], try_adaptive: bool, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, prev_entropy: Option<&ZstdEncEntropyState>, upd: &mut ZstdEntropyUpdate, out: &mut Vec<u8>) {
+    fn emit_sequences_adaptive(seqs: &[ZstdSeq], try_adaptive: bool, huff_tmp: &mut Vec<u8>, enc_seqs: &mut Vec<EncSeq>, prev_entropy: PrevEntropyRef<'_>, upd: &mut ZstdEntropyUpdate, out: &mut Vec<u8>) {
         let n_seq = seqs.len();
         // High/Best or repeat-table path: encode sequences once while collecting frequencies, then select Predefined, RLE, Repeat, or adaptive FSE tables.
         let mut ll_freqs = [0u32; 36];
@@ -3463,13 +3502,9 @@ impl ZstdEncInner {
             enc_seqs.push(EncSeq { ll_c, ml_c, of_c, ll_nb, ml_nb, of_nb, ll_ex: ll_ex as u16, ml_ex: ml_ex as u16, of_ex });
         }
         huff_tmp.clear();
-        let (prev_ll, prev_of, prev_ml) = match prev_entropy {
-            Some(e) => (e.ll.as_ref(), e.of.as_ref(), e.ml.as_ref()),
-            None => (None, None, None),
-        };
-        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC.0, 6, try_adaptive, prev_ll, huff_tmp);
-        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC.0, 5, try_adaptive, prev_of, huff_tmp);
-        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC.0, 6, try_adaptive, prev_ml, huff_tmp);
+        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC.0, 6, try_adaptive, prev_entropy.ll, huff_tmp);
+        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC.0, 5, try_adaptive, prev_entropy.of, huff_tmp);
+        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC.0, 6, try_adaptive, prev_entropy.ml, huff_tmp);
         let modes_byte = (ll_mode.mode_bits() << 6) | (of_mode.mode_bits() << 4) | (ml_mode.mode_bits() << 2);
         out.push(modes_byte);
         out.extend_from_slice(huff_tmp);
@@ -3480,11 +3515,9 @@ impl ZstdEncInner {
             |ll_c, ml_c, of_c| (ll_mode.init_state(ll_c), ml_mode.init_state(ml_c), of_mode.init_state(of_c)),
             |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| (ll_mode.prev_state(ll_c, ll_st), ml_mode.prev_state(ml_c, ml_st), of_mode.prev_state(of_c, of_st)),
         );
-        if prev_entropy.is_some() {
-            upd.ll = ll_mode.into_seq_update();
-            upd.of = of_mode.into_seq_update();
-            upd.ml = ml_mode.into_seq_update();
-        }
+        upd.ll = ll_mode.into_seq_update();
+        upd.of = of_mode.into_seq_update();
+        upd.ml = ml_mode.into_seq_update();
     }
     fn flush_block(&mut self, level: super::CompressionLevel, window_log: u8, last: bool) {
         let raw_len = self.window.len() - self.block_start;
