@@ -14,27 +14,23 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_request_line_neon<const FUSED: bo
     };
     finish_request_line_simd::<FUSED>(buf, ms, ps, pe, meta, path_ok)
 });
-macro_rules! def_aarch64_tier_pair {
-    ($cfg:meta, $tf:meta, $req:ident, $req_f:ident, $resp:ident, $resp_f:ident) => {
-        define_tier_pair! {
-            cfg: $cfg, tf: $tf, assume_avx2: false,
-            req: ($req, $req_f, |b, FUSED| {
-                // SAFETY: NEON (implied by SVE2) is enabled on this function.
-                unsafe { parse_request_line_neon::<FUSED>(b) }
-            }),
-            resp: ($resp, $resp_f),
-            headers: |b, t, p, hs, he, FUSED| {
-                // SAFETY: NEON is enabled on this function and `hs..he` is a valid mutable slice of `Header`.
-                unsafe {
-                    let h = uninit_headers_from_raw(hs, he);
-                    if t < 16 { swar_parse_headers_into_const(b, p, h) } else { neon_parse_headers_into::<FUSED, IS_RESP>(b, p, h) }
-                }
-            }
+define_tier_pair! {
+    cfg: cfg(target_arch = "aarch64"),
+    tf: target_feature(enable = "neon"),
+    assume_avx2: false,
+    req: (parse_request_neon, parse_request_neon_fused, |b, FUSED| {
+        // SAFETY: NEON is enabled on this function.
+        unsafe { parse_request_line_neon::<FUSED>(b) }
+    }),
+    resp: (parse_response_neon, parse_response_neon_fused),
+    headers: |b, t, p, hs, he, FUSED| {
+        // SAFETY: NEON is enabled on this function and `hs..he` is a valid mutable slice of `Header`.
+        unsafe {
+            let h = uninit_headers_from_raw(hs, he);
+            if t < 16 { swar_parse_headers_into_const(b, p, h) } else { neon_parse_headers_into::<FUSED, IS_RESP>(b, p, h) }
         }
-    };
+    }
 }
-def_aarch64_tier_pair!(cfg(target_arch = "aarch64"), target_feature(enable = "neon"), parse_request_neon, parse_request_neon_fused, parse_response_neon, parse_response_neon_fused);
-def_aarch64_tier_pair!(cfg(all(target_arch = "aarch64", feature = "std", not(miri))), target_feature(enable = "sve2"), parse_request_sve2, parse_request_sve2_fused, parse_response_sve2, parse_response_sve2_fused);
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
 pub(crate) struct NeonHdrConsts {
@@ -354,18 +350,56 @@ def_neon_fn!(never pub(crate) unsafe fn checked_lookup_neon(sl: &[u8], hs: usize
     }
     Ok(found)
 });
-def_neon_fn!(inline pub(crate) unsafe fn parse_headers_compat_native_neon<'b>(buf: &'b [u8], pos: usize, headers: &mut [MaybeUninit<crate::Header<'b>>]) -> Result<(usize, usize), Error> {
+def_neon_fn!(inline pub(crate) unsafe fn parse_headers_compat_native_neon<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], pos: usize, headers: &mut [MaybeUninit<crate::Header<'b>>]) -> Result<(usize, usize), Error> {
     let hstart = headers.as_mut_ptr().cast::<crate::Header<'b>>();
     // SAFETY: NEON is enabled; `hstart..hstart.add(headers.len())` is valid for writes.
-    unsafe {
+    let res = unsafe {
         let hend = hstart.add(headers.len());
-        parse_headers_neon_ctl_core::<crate::Header<'b>, false, false>(buf, pos, hstart, hend).map(|(e, c, _)| (e, c)).or_else(|(ls, w, _)| {
-            parse_headers_compat_swar_tail(buf, ls, w, hstart, hend).map_err(|(e, written)| {
-                if written > 0 { restore_compat_count(headers, written); }
-                e
-            })
-        })
+        parse_headers_neon_ctl_core::<crate::Header<'b>, false, false>(buf, pos, hstart, hend).map(|(e, c, _)| (e, c)).or_else(|(ls, w, _)| parse_headers_compat_swar_tail(buf, ls, w, hstart, hend))
+    };
+    res.map_err(|(e, written)| {
+        if RESTORE_ON_ERR && written > 0 {
+            restore_compat_count(headers, written);
+        }
+        e
+    })
+});
+def_neon_fn!(never pub(crate) unsafe fn parse_request_compat_native_neon_inner<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], headers: &mut [MaybeUninit<crate::Header<'b>>]) -> Option<CompatReqNative<'b>> {
+    let total = buf.len();
+    if !(16..=MAX_TOTAL).contains(&total) {
+        return None;
     }
+    // SAFETY: NEON is enabled and `16 <= total <= MAX_TOTAL`.
+    let (ms, ps, ver, hs, _, _) = unsafe { parse_request_line_neon::<false>(buf) }.ok()?;
+    if hs >= total {
+        return None;
+    }
+    // SAFETY: `ms` and `ps` are validated ASCII spans in `buf` produced by `parse_request_line_neon`.
+    let (m, p) = unsafe { (core::str::from_utf8_unchecked(ms.as_slice(buf)), core::str::from_utf8_unchecked(ps.as_slice(buf))) };
+    // SAFETY: NEON is enabled and `hs < total`.
+    Some(unsafe { parse_headers_compat_native_neon::<RESTORE_ON_ERR>(buf, hs, headers) }.map(|(end, cnt)| (m, p, ver, end, cnt)))
+});
+def_neon_fn!(never pub(crate) unsafe fn parse_response_compat_native_neon_inner<'b, const RESTORE_ON_ERR: bool>(buf: &'b [u8], headers: &mut [MaybeUninit<crate::Header<'b>>]) -> Option<CompatRespNative<'b>> {
+    let total = buf.len();
+    if !(16..=MAX_TOTAL).contains(&total) {
+        return None;
+    }
+    let (ver, code, reason, hs, _, ascii) = crate::span::parse_response_line_meta_with(buf, 0, |s, rs| {
+        if rs + 16 <= s.len() {
+            // SAFETY: NEON is enabled and `rs + 16 <= s.len()`.
+            unsafe { scan_reason_fast_neon(s, rs) }
+        } else {
+            None
+        }
+    })
+    .ok()?;
+    if hs >= total || !ascii {
+        return None;
+    }
+    // SAFETY: `ascii` is `true`, proving every byte of `reason` is ASCII.
+    let r = unsafe { core::str::from_utf8_unchecked(reason.as_slice(buf)) };
+    // SAFETY: NEON is enabled and `hs < total`.
+    Some(unsafe { parse_headers_compat_native_neon::<RESTORE_ON_ERR>(buf, hs, headers) }.map(|(end, cnt)| (ver, code, r, end, cnt)))
 });
 def_resume_pair!(
     def_neon_fn,
