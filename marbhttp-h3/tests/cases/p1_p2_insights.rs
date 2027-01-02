@@ -72,7 +72,7 @@ fn obj3_server_connect_fin_preserves_state_and_capsule_fin_releases_stream() {
 
     // 200 OK with Content-Length MUST be rejected on CONNECT even after request FIN.
     let mut bad_resp = Vec::new();
-    assert!(s.encode_headers(0, &[(b":status", b"200"), (b"content-length", b"0")], &mut bad_resp, None).is_err());
+    assert_eq!(s.encode_headers(0, &[(b":status", b"200"), (b"content-length", b"0")], &mut bad_resp, None), Err(H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::UnexpectedBody)));
 
     // Valid 200 OK must keep stream 0 in active_datagram_streams.
     let mut ok_resp = Vec::new();
@@ -235,6 +235,171 @@ fn obj6_proxy_status_and_connect_ip_indexed_matching() {
     assert!(!sess.is_route_permitted(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 15)), 17));
     assert!(sess.is_route_permitted(IpAddr::V6("2001:db8:10::42".parse().unwrap()), 17));
     assert!(!sess.is_route_permitted(IpAddr::V6("2001:db8:10::42".parse().unwrap()), 6));
+}
+
+#[test]
+fn wave126_fused_request_fast_path_and_0rtt_rejection_preserve_h3_datagram() {
+    use marbhttp_h3::{H3Config, H3Connection, H3Error, H3Event, H3Frame};
+
+    // 1. Fused request fast path must respect H3_DATAGRAM / datagram state cleanly without losing flags.
+    let cfg = H3Config::new().with_enable_h3_datagram(true).with_enable_connect_protocol(true);
+    let mut cli = H3Connection::new_client_established(cfg);
+    let mut srv = H3Connection::new_established(cfg);
+    let (mut c_ctrl, mut s_ctrl) = (Vec::new(), Vec::new());
+    cli.encode_local_control_stream(&mut c_ctrl).unwrap();
+    srv.encode_local_control_stream(&mut s_ctrl).unwrap();
+    let _ = cli.feed_control_frame(&s_ctrl[1..]).unwrap();
+    let _ = srv.feed_control_frame(&c_ctrl[1..]).unwrap();
+    assert!(cli.h3_datagram_enabled());
+    assert!(srv.h3_datagram_enabled());
+
+    let fast_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/fast")];
+    let mut wire = Vec::new();
+    cli.encode_headers(0, fast_hdrs, &mut wire, None).unwrap();
+    marbhttp_h3::encode_h3_frame(&H3Frame::Data { payload: b"ok" }, &mut wire).unwrap();
+
+    let (ev1, c1) = srv.feed_request_frame(0, &wire, false).unwrap();
+    assert!(matches!(ev1, H3Event::RequestHeaders { .. }));
+    let (ev2, _) = srv.feed_request_frame(0, &wire[c1..], true).unwrap();
+    assert!(matches!(ev2, H3Event::Data { data, .. } if data == b"ok"));
+    assert!(srv.h3_datagram_enabled());
+
+    // 2. When local datagram is disabled, feed_datagram must reject with SettingsError.
+    let mut cli_no_dg = H3Connection::new_client_established(H3Config::new());
+    let _ = cli_no_dg.feed_control_frame(&s_ctrl[1..]).unwrap();
+    assert!(!cli_no_dg.h3_datagram_enabled());
+    assert_eq!(cli_no_dg.feed_datagram(&[0x00, b'x']), Err(H3Error::SettingsError));
+}
+
+#[test]
+fn wave126_client_wt_setup_enforces_peer_session_limit() {
+    use marbhttp_h3::{H3Config, H3Connection, H3Error};
+
+    let wt_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/s")];
+
+    // 1. Peer advertises wt_max_sessions = 2, client local cap = 0 (unlimited): 2 succeed, 3rd fails with MaxConcurrentStreamsExceeded.
+    let cli_cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+    let srv_cfg2 = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_webtransport_max_sessions(2);
+    let mut cli = H3Connection::new_client_established(cli_cfg);
+    let srv2 = H3Connection::new_established(srv_cfg2);
+    let mut s_ctrl2 = Vec::new();
+    srv2.encode_local_control_stream(&mut s_ctrl2).unwrap();
+    let _ = cli.feed_control_frame(&s_ctrl2[1..]).unwrap();
+
+    let mut out = Vec::new();
+    cli.encode_headers(0, wt_hdrs, &mut out, None).unwrap();
+    out.clear();
+    cli.encode_headers(4, wt_hdrs, &mut out, None).unwrap();
+    out.clear();
+    assert_eq!(cli.encode_headers(8, wt_hdrs, &mut out, None), Err(H3Error::MaxConcurrentStreamsExceeded));
+
+    // 2. Peer advertises wt_max_sessions = 1, client local cap = 5: min(1, 5) = 1.
+    let cli_cfg2 = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_wt_max_sessions(5);
+    let srv_cfg1 = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_webtransport_max_sessions(1);
+    let mut cli2 = H3Connection::new_client_established(cli_cfg2);
+    let srv1 = H3Connection::new_established(srv_cfg1);
+    let mut s_ctrl1 = Vec::new();
+    srv1.encode_local_control_stream(&mut s_ctrl1).unwrap();
+    let _ = cli2.feed_control_frame(&s_ctrl1[1..]).unwrap();
+    out.clear();
+    cli2.encode_headers(0, wt_hdrs, &mut out, None).unwrap();
+    out.clear();
+    assert_eq!(cli2.encode_headers(4, wt_hdrs, &mut out, None), Err(H3Error::MaxConcurrentStreamsExceeded));
+
+    // 3. Peer enables connect-protocol & datagrams, but NOT WebTransport (wt_max_sessions = 0): peer_enable_webtransport() is false.
+    let mut cli3 = H3Connection::new_client_established(cli_cfg2);
+    let srv_no_wt = H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true));
+    let mut s_ctrl0 = Vec::new();
+    srv_no_wt.encode_local_control_stream(&mut s_ctrl0).unwrap();
+    let _ = cli3.feed_control_frame(&s_ctrl0[1..]).unwrap();
+    assert!(!cli3.peer_enable_webtransport());
+}
+
+#[test]
+fn wave126_connect_udp_validates_capsule_protocol_header() {
+    use marbhttp_h3::masque::parse_connect_udp_request;
+    use marbhttp_h3::{H3Config, H3Error, H3Event};
+
+    const TEMPLATE: &str = "/.well-known/masque/udp/{target_host}/{target_port}/";
+    let run_case = |extra: &[(&[u8], &[u8])]| -> Result<u16, H3Error> {
+        let cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true);
+        let (mut cli, mut srv) = exchange_h3_settings(cfg);
+        let mut hdrs: Vec<(&[u8], &[u8])> =
+            vec![(b":method", b"CONNECT"), (b":protocol", b"connect-udp"), (b":scheme", b"https"), (b":authority", b"proxy.example"), (b":path", b"/.well-known/masque/udp/192.0.2.1/443/")];
+        hdrs.extend_from_slice(extra);
+        let mut wire = Vec::new();
+        cli.encode_headers(0, &hdrs, &mut wire, None).unwrap();
+        let (H3Event::RequestHeaders { head, .. }, _) = srv.feed_request_frame(0, &wire, false).unwrap() else {
+            panic!("expected RequestHeaders");
+        };
+        parse_connect_udp_request(TEMPLATE, &head, srv.header_scratch()).map(|t| t.port)
+    };
+
+    // Omitted Capsule-Protocol and explicit `?1` are allowed per RFC 9298.
+    assert_eq!(run_case(&[]), Ok(443));
+    assert_eq!(run_case(&[(b"capsule-protocol", b"?1")]), Ok(443));
+
+    // `?0`, malformed values, and duplicate Capsule-Protocol headers must all be rejected.
+    let bad_cases: [&[(&[u8], &[u8])]; 5] =
+        [&[(b"capsule-protocol", b"?0")], &[(b"capsule-protocol", b"?2")], &[(b"capsule-protocol", b"true")], &[(b"capsule-protocol", b"")], &[(b"capsule-protocol", b"?1"), (b"capsule-protocol", b"?1")]];
+    for bad in bad_cases {
+        assert_eq!(run_case(bad), Err(H3Error::InvalidPseudoHeader), "expected InvalidPseudoHeader for capsule-protocol={bad:?}");
+    }
+}
+
+#[test]
+fn wave126_qpack_consecutive_tail_value_hits_enforce_max_value() {
+    use marbhttp_h3::{H3Config, H3Connection, H3Error};
+    use marbhttp_header_secure::{SecureConfig, SecureError};
+
+    let mut cli = H3Connection::new_client_established(H3Config::new());
+    let big_val = vec![b'a'; 64];
+    let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"x-h1", b"small-val-1"), (b"x-h2", &big_val)];
+
+    let mut wire = Vec::new();
+    cli.encode_headers(0, hdrs, &mut wire, None).unwrap();
+
+    // Tighten max_value < 64 on a server that warms the tail-value cache with short values first,
+    // then hits the tail-value cache with a 64-byte value: consecutive tail-value cache hits must
+    // still update max_val_bound and reject with TooLarge.
+    let mut strict_sec = SecureConfig::default();
+    strict_sec.max_value = 32;
+    let mut strict_srv = H3Connection::new_established(H3Config::new().with_header_security(strict_sec));
+    let mut short_wire = Vec::new();
+    cli.encode_headers(4, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"x-h1", b"small-val-1"), (b"x-h2", b"short")], &mut short_wire, None).unwrap();
+    let _ = strict_srv.feed_request_frame(0, &short_wire, true).unwrap();
+    let _ = strict_srv.feed_request_frame(4, &short_wire, true).unwrap();
+    assert_eq!(strict_srv.feed_request_frame(8, &wire, true), Err(H3Error::HeaderSecurity(SecureError::TooLarge)));
+}
+
+#[test]
+fn wave126_frame_header_encode_fast_path_and_proxy_status_base64_next_protocol() {
+    use marbhttp_h3::masque::{parse_proxy_status, ProxyId};
+    use marbhttp_h3::{H3FrameHeader, H3FrameType};
+
+    // 1. H3FrameHeader encode & encode_into_slice roundtrips across 1-, 2-, 4-, and 8-byte varints.
+    let cases = [(0u64, 0u64), (1, 63), (0x3f, 64), (0x40, 0x3fff), (0x3fff, 0x4000), (0x4000, 0x3fff_ffff), (0x3fff_ffff, 0x4000_0000), (0x4000_0000, (1u64 << 62) - 1)];
+    for (ty, len) in cases {
+        let fh = H3FrameHeader { frame_type: H3FrameType::from_u64(ty).unwrap(), length: len };
+        let mut vec_out = Vec::new();
+        fh.encode(&mut vec_out).unwrap();
+        let mut slice_out = [0u8; 16];
+        let n = fh.encode_into_slice(&mut slice_out).unwrap();
+        assert_eq!(&slice_out[..n], vec_out.as_slice());
+        let (decoded, consumed) = H3FrameHeader::decode(&vec_out).unwrap();
+        assert_eq!(consumed, n);
+        assert_eq!(decoded, fh);
+    }
+
+    // 2. parse_proxy_status with standard base64 next-protocol and escaped quoted-string details.
+    let entries = parse_proxy_status(br#"edge; next-protocol=:aDM=:; details="hello \"world\" \\ end""#).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].proxy, ProxyId::Token(std::borrow::Cow::Borrowed("edge")));
+    assert_eq!(entries[0].next_protocol.as_deref(), Some(b"h3".as_slice()));
+    assert_eq!(entries[0].details.as_deref(), Some(r#"hello "world" \ end"#));
+
+    let entries2 = parse_proxy_status(b"edge; next-protocol=:aDI=:").unwrap();
+    assert_eq!(entries2[0].next_protocol.as_deref(), Some(b"h2".as_slice()));
 }
 
 #[cfg(feature = "quinn")]

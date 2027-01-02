@@ -574,35 +574,43 @@ pub mod frame {
             }
             Self::decode_slow(buf)
         }
-        #[inline(always)]
-        fn encode_fast(self) -> Option<([u8; 5], usize)> {
-            ret_if!(!matches!(self.frame_type, H3FrameType::Data | H3FrameType::Headers) || self.length > MAX_VARINT_4B, None);
-            let (ty, len) = (u8::from(self.frame_type == H3FrameType::Headers), self.length);
-            if len <= MAX_VARINT_1B {
-                Some(([ty, len as u8, 0, 0, 0], 2))
-            } else if len <= MAX_VARINT_2B {
-                let b = ((len as u16) | 0x4000).to_be_bytes();
-                Some(([ty, b[0], b[1], 0, 0], 3))
-            } else {
-                let b = ((len as u32) | 0x8000_0000).to_be_bytes();
-                Some(([ty, b[0], b[1], b[2], b[3]], 5))
-            }
-        }
         #[doc = "Encodes this frame header directly into `dst`, returning the number of bytes written or [`H3Error::BufferTooSmall`]."]
         #[inline(always)]
         pub fn encode_into_slice(self, dst: &mut [u8]) -> Result<usize, H3Error> {
-            if let Some((buf, n)) = self.encode_fast() {
-                dst.get_mut(..n).ok_or(H3Error::BufferTooSmall)?.copy_from_slice(&buf[..n]);
-                return Ok(n);
+            if matches!(self.frame_type, H3FrameType::Data | H3FrameType::Headers) && self.length <= MAX_VARINT_4B {
+                let (ty, len) = (u8::from(self.frame_type == H3FrameType::Headers), self.length);
+                if len <= MAX_VARINT_1B {
+                    *dst.first_chunk_mut::<2>().ok_or(H3Error::BufferTooSmall)? = [ty, len as u8];
+                    return Ok(2);
+                } else if len <= MAX_VARINT_2B {
+                    let b = ((len as u16) | 0x4000).to_be_bytes();
+                    *dst.first_chunk_mut::<3>().ok_or(H3Error::BufferTooSmall)? = [ty, b[0], b[1]];
+                    return Ok(3);
+                } else {
+                    let b = ((len as u32) | 0x8000_0000).to_be_bytes();
+                    *dst.first_chunk_mut::<5>().ok_or(H3Error::BufferTooSmall)? = [ty, b[0], b[1], b[2], b[3]];
+                    return Ok(5);
+                }
             }
             Self::encode_slow(self.frame_type, self.length, &mut marbhttp_header_secure::SliceSink::new(dst))
         }
         #[doc = "Encodes this frame header into `out`, returning the number of bytes written."]
         #[inline(always)]
         pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, H3Error> {
-            if let Some((buf, n)) = self.encode_fast() {
-                out.try_extend_from_slice(&buf[..n])?;
-                return Ok(n);
+            if matches!(self.frame_type, H3FrameType::Data | H3FrameType::Headers) && self.length <= MAX_VARINT_4B {
+                let (ty, len) = (u8::from(self.frame_type == H3FrameType::Headers), self.length);
+                if len <= MAX_VARINT_1B {
+                    out.try_extend_from_slice(&[ty, len as u8])?;
+                    return Ok(2);
+                } else if len <= MAX_VARINT_2B {
+                    let b = ((len as u16) | 0x4000).to_be_bytes();
+                    out.try_extend_from_slice(&[ty, b[0], b[1]])?;
+                    return Ok(3);
+                } else {
+                    let b = ((len as u32) | 0x8000_0000).to_be_bytes();
+                    out.try_extend_from_slice(&[ty, b[0], b[1], b[2], b[3]])?;
+                    return Ok(5);
+                }
             }
             Self::encode_slow(self.frame_type, self.length, &mut as_dyn_sink(out))
         }

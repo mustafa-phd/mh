@@ -134,6 +134,39 @@ pub async fn make_quinn_pair(alpn: &[u8], enable_datagrams: bool) -> (Endpoint, 
     (client_ep, server_ep, client_conn, server_conn)
 }
 
+pub async fn make_quinn_0rtt_endpoints(alpn: &[u8], server_accepts_0rtt: bool) -> (Endpoint, Endpoint, SocketAddr) {
+    let provider = test_crypto_provider();
+    let cert_der = decode_b64(TEST_CERT_B64);
+    let key_der = decode_b64(TEST_KEY_B64);
+
+    let mut tls_server = quinn::rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&quinn::rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(cert_der.clone())], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
+        .unwrap();
+    tls_server.alpn_protocols = vec![alpn.to_vec()];
+    tls_server.max_early_data_size = if server_accepts_0rtt { u32::MAX } else { 0 };
+    let server_cfg = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls_server).unwrap()));
+
+    let mut tls_client = quinn::rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&quinn::rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { expected: cert_der }))
+        .with_no_client_auth();
+    tls_client.alpn_protocols = vec![alpn.to_vec()];
+    tls_client.enable_early_data = true;
+    let client_cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_client).unwrap()));
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server_ep = Endpoint::server(server_cfg, bind_addr).unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+    let mut client_ep = Endpoint::client(bind_addr).unwrap();
+    client_ep.set_default_client_config(client_cfg);
+    (client_ep, server_ep, server_addr)
+}
+
 pub async fn join_driver(handle: tokio::task::JoinHandle<Result<(), QuinnH3Error>>) {
     let joined = tokio::time::timeout(Duration::from_secs(2), handle).await.expect("driver task timed out").expect("driver task panicked");
     assert!(joined.is_ok(), "driver task exited with unexpected error: {joined:?}");

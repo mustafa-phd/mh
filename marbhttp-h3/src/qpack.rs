@@ -1925,6 +1925,7 @@ impl QpackDecoder {
             (*parts.buf_len, *parts.prov_packed) = (vstart + vlen, pfx.tail_prov_base | (pbit << 48));
             let out_ric = if pfx.is_dyn { pfx.dyn_ric } else { 0 };
             scratch.block_prov.valid_pchar = pfx.tail_block_prov.valid_pchar | pbit;
+            fast.req.max_val_bound = pfx.tail_req_fin.max_val_bound.max(vlen as u16);
             return Some(out_ric);
         }
         let (bp, has_cap, out_ric) = Self::commit_tail_val(fast, &mut parts, fast.pfx.is_dyn, (hl, vstart + vlen, vlen, is_pchar));
@@ -2342,9 +2343,8 @@ impl QpackDecoder {
         ret_if!(raw_len >= 127 || tv + 1 + raw_len != tail.len(), Ok(None));
         let (raw_v, hl, vstart) = (&tail[tv + 1..], fast_ro.pfx.hdr_len as usize + 1, fast_ro.pfx.tail_vstart as usize);
         let can_cache = raw_len.wrapping_sub(1) < TAIL_RAW_MAX;
-        let tail_seed = self.dynamic.hash_seed();
         if can_cache
-            && let Some((entry, vlen, is_pchar)) = fast_ro.pfx.tail_vals.as_deref().and_then(|t| tail_val_lookup(t, tail_val_idx(raw_v, tail_seed), lb, raw_v))
+            && let Some((entry, vlen, is_pchar)) = fast_ro.pfx.tail_vals.as_deref().and_then(|t| tail_val_lookup(t, tail_val_idx(raw_v, self.dynamic.hash_seed()), lb, raw_v))
             && vstart <= FIELD_BLOCK_INLINE_BUF - TAIL_DEC_MAX
             && vstart + vlen + hl * QPACK_ENTRY_OVERHEAD <= max_field_section_size
         {
@@ -2355,12 +2355,12 @@ impl QpackDecoder {
                 return Ok(Some(Self::finish_tail_val_scratch(scratch, prov, hl, has_cap, out_ric)));
             }
         }
-        self.try_decode_tail_val_miss::<IS_DYN>(raw_v, (lb, can_cache, if can_cache { tail_val_idx(raw_v, tail_seed) } else { 0 }), (hl, vstart), scratch, max_field_section_size)
+        self.try_decode_tail_val_miss::<IS_DYN>(raw_v, (lb, can_cache), (hl, vstart), scratch, max_field_section_size)
     }
     #[cold]
     #[inline(never)]
     fn try_decode_tail_val_miss<const IS_DYN: bool>(
-        &mut self, raw_v: &[u8], (lb, can_cache, tail_idx): (u8, bool, usize), (hl, vstart): (usize, usize), scratch: &mut QpackScratch, max_field_section_size: usize,
+        &mut self, raw_v: &[u8], (lb, can_cache): (u8, bool), (hl, vstart): (usize, usize), scratch: &mut QpackScratch, max_field_section_size: usize,
     ) -> Result<Option<u64>, H3Error> {
         let Some((fast, mut parts)) = scratch.fast_and_block_inline_opt(false) else { return Ok(None) };
         let Some((vlen, vrf)) = Self::decode_str_into::<false>(raw_v, (lb & 0x80) != 0, parts.buf, vstart)? else { return Ok(None) };
@@ -2371,7 +2371,7 @@ impl QpackDecoder {
         ret_if!((vflags & HF_VAL as u16) == 0, Ok(None));
         let is_pchar = (vflags & HF_PCHAR as u16) != 0;
         if can_cache && vlen <= TAIL_DEC_MAX {
-            tail_val_insert(&mut fast.pfx.tail_vals, tail_idx, lb, raw_v, val_slice, is_pchar);
+            tail_val_insert(&mut fast.pfx.tail_vals, tail_val_idx(raw_v, self.dynamic.hash_seed()), lb, raw_v, val_slice, is_pchar);
         }
         let (prov, has_cap, out_ric) = Self::commit_tail_val(fast, &mut parts, IS_DYN, (hl, new_bpos, vlen, is_pchar));
         Ok(Some(Self::finish_tail_val_scratch(scratch, prov, hl, has_cap, out_ric)))
