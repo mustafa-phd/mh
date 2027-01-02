@@ -221,24 +221,17 @@ pub(crate) fn parse_headers_with<const RESUME: bool, const TRACK_US: bool>(
             let nstart = if RESUME && hp == 1 { hs } else { pos };
             let need_us = (RESUME && fused && (flags & crate::span::CUR_US) == 0) || (TRACK_US && us_idx == usize::MAX);
             let (scan, saw_us) = if need_us { swar_name_scan_track_us(buf, nstart) } else { (swar_name_scan(buf, nstart), false) };
+            if RESUME && fused && saw_us {
+                flags |= crate::span::CUR_US;
+            }
             match scan {
                 SwarNameScan::Colon(c) if c > ns => {
-                    if saw_us {
-                        if RESUME && fused {
-                            flags |= crate::span::CUR_US;
-                        }
-                        if TRACK_US && us_idx == usize::MAX {
-                            us_idx = cnt;
-                        }
+                    if TRACK_US && saw_us && us_idx == usize::MAX {
+                        us_idx = cnt;
                     }
                     (c, 0)
                 }
-                SwarNameScan::Eof => {
-                    if RESUME && fused && saw_us {
-                        flags |= crate::span::CUR_US;
-                    }
-                    inc!(ns, 1, tot, 0);
-                }
+                SwarNameScan::Eof => inc!(ns, 1, tot, 0),
                 _ => return Err(Error::Invalid),
             }
         };
@@ -382,10 +375,10 @@ pub(crate) fn for_each_checked_header_swar(sl: &[u8], hs: usize, mut on_hdr: imp
         let SwarNameScan::Colon(cp) = swar_name_scan(sl, pos) else { return Err(Error::Invalid) };
         ensure!(cp != pos, Error::Invalid);
         let SwarValueScan::Eol(le, cr) = swar_value_scan_inner::<false>(sl, cp + 1) else { return Err(Error::Invalid) };
-        ensure!(!cr || (le + 1 < he && sl[le + 1] == b'\n'), Error::Invalid);
+        let next_pos = consume_eol(sl, le, cr).map_err(|_| Error::Invalid)?;
         let (vs, ve) = trim_ows(sl, cp + 1, le);
         on_hdr(Span { off: pos as u32, len: (cp - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 })?;
-        pos = le + 1 + usize::from(cr);
+        pos = next_pos;
     }
     Ok(())
 }
