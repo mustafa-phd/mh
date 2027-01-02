@@ -168,7 +168,8 @@ fn remove_connection_nominated(headers: &mut HeaderMap) -> bool {
     removed
 }
 const CONN_BIT: u64 = 1u64 << KnownHeader::Connection.index();
-static OTHER_HOP: crate::Aligned64<[KnownHeader; 5]> = crate::Aligned64([KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade]);
+const TE_BIT: u64 = 1u64 << KnownHeader::Te.index();
+const OTHER_HOP_MASK: u64 = crate::known_header::HOP_BY_HOP_KNOWN_MASK & !CONN_BIT & !TE_BIT;
 /// Strips RFC 9110 §7.6.1 hop-by-hop headers from `headers` in place.
 pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
     let hop_hit = headers.known_mask()[0] & crate::known_header::HOP_BY_HOP_KNOWN_MASK;
@@ -188,12 +189,13 @@ pub fn sanitize_hop_by_hop(headers: &mut HeaderMap, keep_te_trailers: bool) {
     }
     let other_hop = hop_hit & !CONN_BIT;
     if other_hop != 0 {
-        for kh in OTHER_HOP.0 {
-            if (other_hop & (1u64 << kh.index())) != 0 {
-                removed |= headers.remove_known_no_compact(kh);
-            }
+        let mut bits = other_hop & OTHER_HOP_MASK;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            removed |= headers.remove_known_no_compact(KnownHeader::ALL[idx]);
+            bits &= bits - 1;
         }
-        if (other_hop & (1u64 << KnownHeader::Te.index())) != 0 {
+        if (other_hop & TE_BIT) != 0 {
             if !keep_te_trailers {
                 removed |= headers.remove_known_no_compact(KnownHeader::Te);
             } else {
@@ -324,10 +326,12 @@ impl RequestHead {
         Ok(())
     }
     /// Strips sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Cookie2`, sensitive-flagged entries, and `Referer` on HTTPS/WSS downgrade)
+    #[cfg(feature = "extensions")]
     #[inline]
     pub fn sanitize_redirect(&mut self, from_uri: &[u8], to_uri: &[u8]) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> {
         crate::redirect::sanitize_redirect_headers(&mut self.headers, from_uri, to_uri)
     }
+    #[cfg(feature = "extensions")]
     crate::pub_getters! {
         "Strips sensitive headers on redirect from `from_uri` to `to_uri` according to `config`." =>
             sanitize_redirect_with_config(&mut self, from_uri: &[u8], to_uri: &[u8], config: &crate::redirect::RedirectSanitizeConfig) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> =

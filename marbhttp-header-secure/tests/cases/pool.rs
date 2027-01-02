@@ -1054,3 +1054,92 @@ fn rfc8336_coalesced_origin_frame_rejects_zero_port_centrally() {
     assert_eq!(core.find_coalesced_mux(&PoolKey::new(b"https", b"bad.example", 0).with_alpn(b"h2")), None);
     assert_eq!(core.find_coalesced_mux(&PoolKey::new(b"https", b"good.example", 8443).with_alpn(b"h2")), Some(cid));
 }
+
+#[test]
+fn wave128c_max_lifetime_exclusive_and_mux() {
+    use marbhttp_header_secure::pool::{AcquireOutcome, MuxAcquireOutcome, MuxClientPoolCore, MuxReleaseOutcome, PoolConfig, PoolKey};
+
+    // 1. Exclusive pool max_lifetime_secs: connection created at t=10 with max_lifetime=50
+    //    remains valid at t=55 (idle_timeout=100), but expires at t=60 even though idle_timeout has not elapsed.
+    let cfg = PoolConfig::new().with_idle_timeout_secs(100).with_max_lifetime_secs(50);
+    let mut pool: ConnectionPool<&'static str> = ConnectionPool::new(cfg);
+    let key = PoolKey::new(b"https", b"life.example", 443);
+
+    assert_eq!(pool.release_key_with_created_at(&key, "c1", 10, 10), None);
+    assert_eq!(pool.acquire_key(&key, 55), Ok(AcquireOutcome::Reused("c1")));
+    // Re-release with original created_at=10 at now=55; at t=60 lifetime (10+50) is reached.
+    assert_eq!(pool.release_key_with_created_at(&key, "c1", 10, 55), None);
+    assert_eq!(pool.acquire_key(&key, 60), Ok(AcquireOutcome::NeedNew));
+    pool.cancel_dial(&key);
+    assert_eq!(pool.stats().total_idle, 0);
+
+    // Release when already past max_lifetime_secs is dropped immediately.
+    assert_eq!(pool.release_key_with_created_at(&key, "c_old", 10, 60), Some("c_old"));
+    assert_eq!(pool.stats().total_idle, 0);
+
+    // evict_expired evicts lifetime-expired exclusive entries even when idle_timeout is huge.
+    assert_eq!(pool.release_key_with_created_at(&key, "c2", 100, 120), None);
+    assert_eq!(pool.evict_expired(149).len(), 0);
+    assert_eq!(pool.evict_expired(150).len(), 1);
+    assert_eq!(pool.stats().total_idle, 0);
+
+    // 2. Multiplexed pool max_lifetime_secs: active mux conn drains gracefully on lifetime expiry.
+    let mut mux_pool: ConnectionPool<&'static str> = ConnectionPool::new(cfg);
+    let h2_key = PoolKey::new(b"https", b"muxlife.example", 443).with_alpn(b"h2");
+    let cid = mux_pool.register_mux_conn(&h2_key, "mux1", 10, 1, 10).unwrap();
+    // At t=59 (age 49 < 50), another stream can be acquired.
+    assert!(matches!(mux_pool.acquire_mux_stream(&h2_key, 59), Ok(MuxAcquireOutcome::Reused { id, .. }) if id == cid));
+    // At t=60 (age 50 >= 50), no new stream can be acquired even though active streams exist.
+    assert_eq!(mux_pool.acquire_mux_stream(&h2_key, 60), Ok(MuxAcquireOutcome::NeedNew));
+    mux_pool.cancel_dial(&h2_key);
+    // Releasing the two active streams at t=60 drains and removes the connection once active_streams hits 0.
+    assert_eq!(mux_pool.release_mux_stream(cid, 60), MuxReleaseOutcome::StillActive { active_streams: 1 });
+    assert_eq!(mux_pool.release_mux_stream(cid, 60), MuxReleaseOutcome::Drained("mux1"));
+    assert_eq!(mux_pool.mux_stats().mux_connections, 0);
+
+    // 3. MuxClientPoolCore exposes max_lifetime_secs and enforces it via select_target.
+    let mut core: MuxClientPoolCore<&'static str> = MuxClientPoolCore::new(cfg, AltSvcCacheConfig::new());
+    assert_eq!(core.max_lifetime_secs(), 50);
+    let (res, _, _) = core.finish_dial_taking_wakers(&h2_key, "mux-core", 10, 10);
+    let (core_cid, _) = res.unwrap();
+    assert_eq!(core.release_stream(core_cid, 15), None);
+    assert!(matches!(core.select_target(&h2_key, &[], 59), Ok(AltSvcPoolDecision::OriginReused { id, .. }) if id == core_cid));
+    assert_eq!(core.release_stream(core_cid, 59), None);
+    // At t=60, lifetime expired -> must request a new connection instead of reusing expired mux conn.
+    assert!(matches!(core.select_target(&h2_key, &[], 60), Ok(AltSvcPoolDecision::OriginNeedNew { .. })));
+}
+
+#[test]
+fn wave128c_single_pass_origin_frame_atomicity_and_sni_guard() {
+    use marbhttp_header_secure::pool::MuxClientPoolCore;
+
+    let mut core: MuxClientPoolCore<&'static str> = MuxClientPoolCore::new(PoolConfig::new().with_max_coalesced_origins_per_conn(2), AltSvcCacheConfig::new());
+    let base_key = PoolKey::new(b"https", b"primary.example", 443).with_alpn(b"h2").with_sni(b"sni-a.example");
+    let (res, _, _) = core.finish_dial_taking_wakers(&base_key, "mux-conn", 10, 10);
+    let (cid, _) = res.unwrap();
+
+    // 1. Truncated ORIGIN frame must fail atomically without registering preceding valid entries.
+    let mut truncated = Vec::new();
+    let o1 = b"https://valid-before-trunc.example";
+    truncated.extend_from_slice(&(o1.len() as u16).to_be_bytes());
+    truncated.extend_from_slice(o1);
+    truncated.extend_from_slice(&20u16.to_be_bytes());
+    truncated.extend_from_slice(b"https://short");
+    assert!(core.register_coalesced_origin_frame(cid, &truncated, |_, _| true).is_err());
+    assert_eq!(core.find_coalesced_mux(&PoolKey::new(b"https", b"valid-before-trunc.example", 443).with_alpn(b"h2").with_sni(b"sni-a.example")), None);
+
+    // 2. Filtering past denied entries still fills up to max_coalesced_origins_per_conn (2).
+    let mut filtered = Vec::new();
+    for o in [b"https://deny1.example".as_slice(), b"https://deny2.example".as_slice(), b"https://allow1.example".as_slice(), b"https://allow2.example".as_slice()] {
+        filtered.extend_from_slice(&(o.len() as u16).to_be_bytes());
+        filtered.extend_from_slice(o);
+    }
+    let added = core.register_coalesced_origin_frame(cid, &filtered, |host, _| host.starts_with(b"allow")).unwrap();
+    assert_eq!(added, 2);
+    assert_eq!(core.find_coalesced_mux(&PoolKey::new(b"https", b"allow1.example", 443).with_alpn(b"h2").with_sni(b"sni-a.example")), Some(cid));
+    assert_eq!(core.find_coalesced_mux(&PoolKey::new(b"https", b"allow2.example", 443).with_alpn(b"h2").with_sni(b"sni-a.example")), Some(cid));
+
+    // 3. Mismatched SNI on coalesced origin MUST NOT reuse the connection via select_target.
+    let wrong_sni = PoolKey::new(b"https", b"allow1.example", 443).with_alpn(b"h2").with_sni(b"sni-b.example");
+    assert!(matches!(core.select_target(&wrong_sni, &[], 15), Ok(AltSvcPoolDecision::OriginNeedNew { .. })));
+}

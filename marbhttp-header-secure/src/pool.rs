@@ -192,6 +192,7 @@ crate::doc_struct! {
         max_coalesced_origins_per_conn: usize => "Maximum number of RFC 8336 / RFC 9412 coalesced origins retained per multiplexed connection (default `64`).";
         max_total_coalesced_origins: usize => "Global cap on total coalesced origin mappings across all multiplexed connections (default `1024`).";
         idle_timeout_secs: u64 => "Idle TTL in monotonic seconds; idle connections older than this are evicted (default `90`).";
+        max_lifetime_secs: u64 => "Maximum total connection lifetime in monotonic seconds (`0` = unlimited; default `0`).";
         reuse_order: ReuseOrder => "Idle connection reuse order (`Lifo` or `Fifo`; default `Lifo`).";
     }
 }
@@ -208,6 +209,7 @@ impl PoolConfig {
             max_coalesced_origins_per_conn: 64,
             max_total_coalesced_origins: 1024,
             idle_timeout_secs: 90,
+            max_lifetime_secs: 0,
             reuse_order: ReuseOrder::Lifo,
         }
     }
@@ -226,6 +228,8 @@ impl PoolConfig {
         with_max_total_coalesced_origins(max: usize) => max_total_coalesced_origins = max,
         /// Sets the idle connection TTL in monotonic seconds.
         with_idle_timeout_secs(secs: u64) => idle_timeout_secs = secs,
+        /// Sets the maximum total connection lifetime in monotonic seconds (`0` disables the cap).
+        with_max_lifetime_secs(secs: u64) => max_lifetime_secs = secs,
         /// Sets the idle reuse order ([`ReuseOrder::Lifo`] or [`ReuseOrder::Fifo`]).
         with_reuse_order(order: ReuseOrder) => reuse_order = order,
     }
@@ -351,6 +355,7 @@ crate::doc_enum! {
 #[derive(Debug)]
 struct IdleNode<T> {
     conn: T,
+    created_at: u64,
     idle_since: u64,
     bucket_slot: u32,
     bucket_link: IntrusiveLink<u32>,
@@ -412,6 +417,7 @@ struct MuxEntry<T> {
     active_streams: usize,
     max_streams: usize,
     state: MuxConnState,
+    created_at: u64,
     idle_since: u64,
     idle_link: IntrusiveLink<u64>,
     in_idle_list: bool,
@@ -635,8 +641,14 @@ impl<T> ConnectionPool<T> {
             acquire_key_ref(&mut self, key: PoolKeyRef<'_>, now_secs: u64) -> Result<AcquireOutcome<T>, PoolError> = self.acquire_key_ref_if(key, now_secs, |_| true);
         "Releases a leased healthy exclusive connection back into the pool for `origin` at `now_secs`." =>
             release(&mut self, origin: &OriginKey, conn: T, now_secs: u64) -> Option<T> = self.release_key_ref(PoolKeyRef::from_origin(origin), conn, now_secs);
+        "Releases a leased healthy exclusive connection for `origin` with explicit creation timestamp `created_at` at `now_secs`." =>
+            release_with_created_at(&mut self, origin: &OriginKey, conn: T, created_at: u64, now_secs: u64) -> Option<T> =
+                self.release_key_ref_with_created_at(PoolKeyRef::from_origin(origin), conn, created_at, now_secs);
         "Releases a leased healthy exclusive connection for `key` at `now_secs`, returning any rejected/evicted one." =>
             release_key(&mut self, key: &PoolKey, conn: T, now_secs: u64) -> Option<T> = self.release_key_ref(key.as_ref_key(), conn, now_secs);
+        "Releases a leased healthy exclusive connection for `key` with explicit creation timestamp `created_at` at `now_secs`, returning any rejected/evicted one." =>
+            release_key_with_created_at(&mut self, key: &PoolKey, conn: T, created_at: u64, now_secs: u64) -> Option<T> =
+                self.release_key_ref_with_created_at(key.as_ref_key(), conn, created_at, now_secs);
         "Discards an active exclusive lease for `origin` without returning a connection to the idle pool." => discard(&mut self, origin: &OriginKey) = self.discard_key_ref(PoolKeyRef::from_origin(origin));
         "Discards an active exclusive lease for `key` without returning a connection to the idle pool." => discard_key(&mut self, key: &PoolKey) = self.discard_key_ref(key.as_ref_key());
         "Removes and returns all idle exclusive connections for `origin` (leaving active leases intact)." => clear_origin(&mut self, origin: &OriginKey) -> Vec<T> = self.clear_key_ref(PoolKeyRef::from_origin(origin));
@@ -697,8 +709,13 @@ impl<T> ConnectionPool<T> {
         self.evict_expired_mux_into(now_secs, usize::MAX, &mut out);
         out
     }
+    #[inline(always)]
+    fn is_lifetime_expired(&self, created_at: u64, now_secs: u64) -> bool {
+        let max_life = self.config.max_lifetime_secs;
+        max_life != 0 && now_secs.saturating_sub(created_at) >= max_life
+    }
     #[inline]
-    fn unlink_and_take_idle(&mut self, idx: u32) -> Option<(T, u32)> {
+    fn unlink_and_take_idle_with_created(&mut self, idx: u32) -> Option<(T, u64, u32)> {
         let node = self.idle_nodes.take(idx)?;
         self.global_idle.unlink_links(node.global_link, &mut self.idle_nodes, idle_global_link);
         if let Some(bucket) = self.buckets.get_mut(node.bucket_slot) {
@@ -706,14 +723,18 @@ impl<T> ConnectionPool<T> {
             bucket.idle_len = bucket.idle_len.saturating_sub(1);
         }
         self.total_idle = self.total_idle.saturating_sub(1);
-        Some((node.conn, node.bucket_slot))
+        Some((node.conn, node.created_at, node.bucket_slot))
     }
     #[inline]
-    fn push_idle_node(&mut self, slot: u32, conn: T, idle_since: u64) {
+    fn unlink_and_take_idle(&mut self, idx: u32) -> Option<(T, u32)> {
+        self.unlink_and_take_idle_with_created(idx).map(|(c, _, s)| (c, s))
+    }
+    #[inline]
+    fn push_idle_node(&mut self, slot: u32, conn: T, created_at: u64, idle_since: u64) {
         let b_tail = self.buckets.get(slot).and_then(|b| b.idle.tail());
         let b_prev = self.find_sorted_prev(b_tail, idle_since, |n| n.bucket_link.prev);
         let g_prev = self.find_sorted_prev(self.global_idle.tail(), idle_since, |n| n.global_link.prev);
-        let idx = self.idle_nodes.alloc(IdleNode { conn, idle_since, bucket_slot: slot, bucket_link: IntrusiveLink::EMPTY, global_link: IntrusiveLink::EMPTY });
+        let idx = self.idle_nodes.alloc(IdleNode { conn, created_at, idle_since, bucket_slot: slot, bucket_link: IntrusiveLink::EMPTY, global_link: IntrusiveLink::EMPTY });
         if let Some(bucket) = self.buckets.get_mut(slot) {
             bucket.idle.insert_after(b_prev, idx, &mut self.idle_nodes, idle_bucket_link);
             bucket.idle_len += 1;
@@ -725,7 +746,7 @@ impl<T> ConnectionPool<T> {
     fn evict_expired_in_slot(&mut self, slot: u32, now_secs: u64) {
         let timeout = self.config.idle_timeout_secs;
         while let Some(head) = self.buckets.get(slot).and_then(|b| b.idle.head()) {
-            let expired = self.idle_nodes.get(head).is_some_and(|n| timeout == 0 || now_secs.saturating_sub(n.idle_since) >= timeout);
+            let expired = self.idle_nodes.get(head).is_some_and(|n| timeout == 0 || now_secs.saturating_sub(n.idle_since) >= timeout || self.is_lifetime_expired(n.created_at, now_secs));
             crate::brk_if!(!expired);
             let _ = self.unlink_and_take_idle(head);
         }
@@ -759,10 +780,10 @@ impl<T> ConnectionPool<T> {
                 ReuseOrder::Lifo => b.idle.tail(),
                 ReuseOrder::Fifo => b.idle.head(),
             }) {
-                let Some((mut conn, _)) = self.unlink_and_take_idle(pop_idx) else {
+                let Some((mut conn, created_at, _)) = self.unlink_and_take_idle_with_created(pop_idx) else {
                     break;
                 };
-                if is_alive(&mut conn) {
+                if !self.is_lifetime_expired(created_at, now_secs) && is_alive(&mut conn) {
                     found = Some(conn);
                     break;
                 }
@@ -779,8 +800,13 @@ impl<T> ConnectionPool<T> {
         Ok(reused.map_or(AcquireOutcome::NeedNew, AcquireOutcome::Reused))
     }
     /// Zero-allocation-lookup variant of [`Self::release_key`] accepting a borrowed [`PoolKeyRef`].
+    #[inline]
     pub fn release_key_ref(&mut self, key: PoolKeyRef<'_>, conn: T, now_secs: u64) -> Option<T> {
-        let can_pool = !(self.draining || self.config.max_idle_per_origin == 0 || self.config.max_total_idle == 0 || self.config.idle_timeout_secs == 0);
+        self.release_key_ref_with_created_at(key, conn, now_secs, now_secs)
+    }
+    /// Zero-allocation-lookup variant of [`Self::release_key_with_created_at`] accepting a borrowed [`PoolKeyRef`].
+    pub fn release_key_ref_with_created_at(&mut self, key: PoolKeyRef<'_>, conn: T, created_at: u64, now_secs: u64) -> Option<T> {
+        let can_pool = !(self.draining || self.config.max_idle_per_origin == 0 || self.config.max_total_idle == 0 || self.config.idle_timeout_secs == 0 || self.is_lifetime_expired(created_at, now_secs));
         let (mut evicted, mut found_slot) = (None, self.find_bucket_slot(key).map(|(_, s)| s));
         if let Some(slot) = found_slot {
             if let Some(bucket) = self.buckets.get_mut(slot)
@@ -815,7 +841,7 @@ impl<T> ConnectionPool<T> {
             }
         }
         let slot = found_slot.unwrap_or_else(|| self.insert_new_bucket(key.to_owned_key()));
-        self.push_idle_node(slot, conn, now_secs);
+        self.push_idle_node(slot, conn, created_at, now_secs);
         evicted
     }
     /// Zero-allocation variant of [`Self::discard_key`] accepting a borrowed [`PoolKeyRef`].
@@ -838,12 +864,29 @@ impl<T> ConnectionPool<T> {
             let Some(head) = self.global_idle.head() else {
                 break;
             };
-            let Some(idle_since) = self.idle_nodes.get(head).map(|n| n.idle_since) else {
+            let Some((idle_since, created_at)) = self.idle_nodes.get(head).map(|n| (n.idle_since, n.created_at)) else {
                 break;
             };
-            crate::brk_if!(timeout != 0 && now_secs.saturating_sub(idle_since) < timeout);
+            crate::brk_if!(timeout != 0 && now_secs.saturating_sub(idle_since) < timeout && !self.is_lifetime_expired(created_at, now_secs));
             if let Some(conn) = self.evict_globally_oldest_idle() {
                 out.push(conn);
+            }
+        }
+        if self.config.max_lifetime_secs != 0 && out.len() < max_evictions {
+            let mut cur = self.global_idle.head();
+            while out.len() < max_evictions
+                && let Some(idx) = cur
+            {
+                let Some((next_raw, created_at)) = self.idle_nodes.get(idx).map(|n| (n.global_link.next, n.created_at)) else {
+                    break;
+                };
+                cur = u32::from_link(next_raw);
+                if self.is_lifetime_expired(created_at, now_secs)
+                    && let Some((conn, victim_slot)) = self.unlink_and_take_idle(idx)
+                {
+                    self.prune_slot_if_empty(victim_slot);
+                    out.push(conn);
+                }
             }
         }
         out
@@ -851,16 +894,29 @@ impl<T> ConnectionPool<T> {
     #[inline(always)]
     fn is_mux_idle_expired(&self, entry: &MuxEntry<T>, now_secs: u64) -> bool {
         let timeout = self.config.idle_timeout_secs;
-        entry.active_streams == 0 && (timeout == 0 || now_secs.saturating_sub(entry.idle_since) >= timeout)
+        entry.active_streams == 0 && (timeout == 0 || now_secs.saturating_sub(entry.idle_since) >= timeout || self.is_lifetime_expired(entry.created_at, now_secs))
     }
     fn evict_expired_mux_in_slot(&mut self, key: PoolKeyRef<'_>, now_secs: u64) -> Option<u32> {
+        let slot = self.find_bucket_slot(key).map(|(_, s)| s)?;
         loop {
-            let slot = self.find_bucket_slot(key).map(|(_, s)| s)?;
-            let Some(top) = self.buckets.get(slot).and_then(|b| b.mux_heap.first().copied()) else {
+            let bucket = self.buckets.get(slot)?;
+            let Some(top) = bucket.mux_heap.first().copied() else {
                 return Some(slot);
             };
-            crate::ret_if!(top.unavailable || !self.mux_conns.get(top.id.0).is_some_and(|e| self.is_mux_idle_expired(e, now_secs)), Some(slot));
-            let _ = self.remove_mux_conn(top.id);
+            let Some(entry) = self.mux_conns.get(top.id.0) else {
+                let _ = self.remove_mux_conn(top.id);
+                continue;
+            };
+            if top.unavailable {
+                return Some(slot);
+            }
+            if self.is_mux_idle_expired(entry, now_secs) {
+                let _ = self.remove_mux_conn(top.id);
+            } else if self.is_lifetime_expired(entry.created_at, now_secs) {
+                let _ = self.mark_mux_goaway(top.id);
+            } else {
+                return Some(slot);
+            }
         }
     }
     fn evict_expired_mux_into(&mut self, now_secs: u64, max_evictions: usize, out: &mut Vec<T>) {
@@ -876,6 +932,23 @@ impl<T> ConnectionPool<T> {
                 evicted += 1;
             } else {
                 break;
+            }
+        }
+        if self.config.max_lifetime_secs != 0 && evicted < max_evictions {
+            let mut cur = self.mux_idle.head();
+            while evicted < max_evictions
+                && let Some(id_raw) = cur
+            {
+                let Some((next_raw, created_at)) = self.mux_conns.get(id_raw).map(|e| (e.idle_link.next, e.created_at)) else {
+                    break;
+                };
+                cur = u64::from_link(next_raw);
+                if self.is_lifetime_expired(created_at, now_secs)
+                    && let Some(conn) = self.remove_mux_conn(MuxConnId(id_raw))
+                {
+                    out.push(conn);
+                    evicted += 1;
+                }
             }
         }
     }
@@ -1102,14 +1175,15 @@ impl<T> ConnectionPool<T> {
         })
     }
     fn try_checkout_mux_entry(&mut self, id: MuxConnId, now_secs: u64, mut is_alive: impl FnMut(&mut T) -> bool) -> Result<(usize, usize), bool> {
-        let timeout = self.config.idle_timeout_secs;
+        let (timeout, max_life) = (self.config.idle_timeout_secs, self.config.max_lifetime_secs);
         let (was_idle, active_streams, max_streams, bucket_slot, heap_pos, updated) = {
             let Some(entry) = self.mux_conns.get_mut(id.0) else {
                 return Err(false);
             };
-            let expired = entry.active_streams == 0 && (timeout == 0 || now_secs.saturating_sub(entry.idle_since) >= timeout);
+            let life_expired = max_life != 0 && now_secs.saturating_sub(entry.created_at) >= max_life;
+            let expired = entry.active_streams == 0 && (timeout == 0 || now_secs.saturating_sub(entry.idle_since) >= timeout || life_expired);
             crate::bail_if!(expired || !is_alive(&mut entry.conn), false);
-            crate::bail_if!(entry.state != MuxConnState::Active || entry.active_streams >= entry.max_streams, true);
+            crate::bail_if!(life_expired || entry.state != MuxConnState::Active || entry.active_streams >= entry.max_streams, true);
             let idle = entry.in_idle_list;
             entry.active_streams += 1;
             entry.idle_since = now_secs;
@@ -1151,7 +1225,7 @@ impl<T> ConnectionPool<T> {
     }
     fn acquire_mux_stream_with_liveness_inner(&mut self, key: &PoolKey, now_secs: u64, mut liveness: impl FnMut(&mut T) -> MuxLiveness, evicted: &mut Vec<T>, reserve_dial: bool) -> Result<MuxAcquireOutcome, PoolError> {
         crate::bail_if!(self.draining, PoolError::Draining);
-        let timeout = self.config.idle_timeout_secs;
+        let (timeout, max_life) = (self.config.idle_timeout_secs, self.config.max_lifetime_secs);
         let mut slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
         while let Some(s) = slot {
             let Some(id) = self.select_mux_in_slot(s, key.origin()) else {
@@ -1160,9 +1234,12 @@ impl<T> ConnectionPool<T> {
             let step = match self.mux_conns.get_mut(id.0) {
                 None => Err(MuxLiveness::Dead),
                 Some(entry) => {
-                    let expired = entry.active_streams == 0 && (timeout == 0 || now_secs.saturating_sub(entry.idle_since) >= timeout);
+                    let life_expired = max_life != 0 && now_secs.saturating_sub(entry.created_at) >= max_life;
+                    let expired = entry.active_streams == 0 && (timeout == 0 || now_secs.saturating_sub(entry.idle_since) >= timeout || life_expired);
                     if expired {
                         Err(MuxLiveness::Dead)
+                    } else if life_expired {
+                        Err(MuxLiveness::Draining)
                     } else {
                         match liveness(&mut entry.conn) {
                             MuxLiveness::Dead => Err(MuxLiveness::Dead),
@@ -1195,13 +1272,17 @@ impl<T> ConnectionPool<T> {
                     if let Some(c) = self.remove_mux_conn(id) {
                         evicted.push(c);
                     }
-                    slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
+                    if self.buckets.get(s).is_none() {
+                        slot = None;
+                    }
                 }
                 Err(MuxLiveness::Draining) => {
                     if let Some(c) = self.mark_mux_goaway(id) {
                         evicted.push(c);
                     }
-                    slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
+                    if self.buckets.get(s).is_none() {
+                        slot = None;
+                    }
                 }
                 Err(MuxLiveness::Alive) => break,
             }
@@ -1276,6 +1357,7 @@ impl<T> ConnectionPool<T> {
             active_streams: initial_streams,
             max_streams,
             state: MuxConnState::Active,
+            created_at: now_secs,
             idle_since: now_secs,
             idle_link: IntrusiveLink::EMPTY,
             in_idle_list: false,
@@ -1331,8 +1413,9 @@ impl<T> ConnectionPool<T> {
             if now_idle {
                 entry.idle_since = now_secs;
             }
+            let life_expired = self.config.max_lifetime_secs != 0 && now_secs.saturating_sub(entry.created_at) >= self.config.max_lifetime_secs;
             let updated = mux_heap_entry(&self.buckets, id, entry);
-            (entry.state == MuxConnState::Draining && now_idle, now_idle && entry.state == MuxConnState::Active, entry.active_streams, entry.bucket_slot, entry.bucket_heap_pos, updated)
+            ((entry.state == MuxConnState::Draining || life_expired) && now_idle, now_idle && entry.state == MuxConnState::Active && !life_expired, entry.active_streams, entry.bucket_slot, entry.bucket_heap_pos, updated)
         };
         if should_drain_remove && let Some(conn) = self.remove_mux_conn(id) {
             return MuxReleaseOutcome::Drained(conn);
@@ -1418,31 +1501,39 @@ impl<T> ConnectionPool<T> {
             return Ok(0);
         };
         crate::ret_if!(entry.key.origin().scheme() != b"https", Ok(0));
-        // Validate frame length-prefix boundaries in-place without allocating so truncated frames never partially mutate state.
+        let (max_per_conn, max_total) = (self.config.max_coalesced_origins_per_conn, self.config.max_total_coalesced_origins);
+        let cap = max_per_conn.saturating_sub(entry.coalesced_origins.len()).min(max_total.saturating_sub(self.total_coalesced_entries));
+        // Parse the entire ORIGIN frame payload in a single pass, staging borrowed OriginKeyRef entries
+        // on the stack (spilling to Vec only if > 64) so truncated frames never partially mutate state.
+        let mut stack_refs: [Option<OriginKeyRef<'_>>; 64] = [None; 64];
+        let mut stack_len = 0usize;
+        let mut heap_refs: Vec<OriginKeyRef<'_>> = Vec::new();
         for item in OriginPayloadIter::new(origin_frame_payload) {
-            let _ = item?;
+            let raw = item?;
+            if cap > 0
+                && let Some(origin_ref) = parse_ascii_origin_ref(raw)
+                && origin_ref.port() != 0
+            {
+                if stack_len < stack_refs.len() {
+                    stack_refs[stack_len] = Some(origin_ref);
+                    stack_len += 1;
+                } else {
+                    heap_refs.push(origin_ref);
+                }
+            }
         }
         entry.origin_set_initialized = true;
-        let (max_per_conn, max_total) = (self.config.max_coalesced_origins_per_conn, self.config.max_total_coalesced_origins);
-        let (mut remaining, mut added) = (max_per_conn.saturating_sub(entry.coalesced_origins.len()).min(max_total.saturating_sub(self.total_coalesced_entries)), 0usize);
-        if remaining > 0 {
-            for item in OriginPayloadIter::new(origin_frame_payload) {
-                let Ok(raw) = item else {
-                    break;
-                };
-                let Some(origin_ref) = parse_ascii_origin_ref(raw) else {
-                    continue;
-                };
-                if origin_ref.port() == 0 || !tls_san_matches(origin_ref.host(), origin_ref.port()) {
-                    continue;
-                }
-                if let Some(inserted) = entry.coalesced_origins.insert_ref(origin_ref) {
-                    Self::insert_coalesce_id_parts(&mut self.coalesce_index, &mut self.coalesce_buckets, inserted.as_ref_key(), || inserted.clone(), id);
-                    self.total_coalesced_entries += 1;
-                    added += 1;
-                    remaining -= 1;
-                    crate::brk_if!(remaining == 0);
-                }
+        let (mut remaining, mut added) = (cap, 0usize);
+        for origin_ref in stack_refs[..stack_len].iter().flatten().copied().chain(heap_refs) {
+            crate::brk_if!(remaining == 0);
+            if !tls_san_matches(origin_ref.host(), origin_ref.port()) {
+                continue;
+            }
+            if let Some(inserted) = entry.coalesced_origins.insert_ref(origin_ref) {
+                Self::insert_coalesce_id_parts(&mut self.coalesce_index, &mut self.coalesce_buckets, inserted.as_ref_key(), || inserted.clone(), id);
+                self.total_coalesced_entries += 1;
+                added += 1;
+                remaining -= 1;
             }
         }
         let (bucket_slot, pos, updated) = (entry.bucket_slot, entry.bucket_heap_pos, mux_heap_entry(&self.buckets, id, entry));
@@ -1491,6 +1582,7 @@ impl<T> ConnectionPool<T> {
             }
         }
         if let Some(id) = existing_id
+            && self.mux_conns.get(id.0).is_some_and(|e| coalesced_sni_compatible(base_key, &e.key))
             && let Some((active_streams, max_streams)) = self.checkout_mux_stream_by_id(id, now_secs)
         {
             return Ok(AltSvcPoolDecision::OriginReused { id, active_streams, max_streams });
@@ -1504,7 +1596,13 @@ impl<T> ConnectionPool<T> {
                 Err(false) => {
                     let _ = self.remove_mux_conn(id);
                 }
-                Err(true) => break,
+                Err(true) => {
+                    if self.mux_conns.get(id.0).is_some_and(|e| self.is_lifetime_expired(e.created_at, now_secs)) {
+                        let _ = self.mark_mux_goaway(id);
+                    } else {
+                        break;
+                    }
+                }
             }
         }
         if !alt_attempted
@@ -1591,26 +1689,11 @@ pub enum MuxPollStep<C> {
     Pending,
 }
 
-#[inline]
-fn parse_port_nonzero(port_bytes: &[u8]) -> Option<u16> {
-    core::str::from_utf8(port_bytes).ok()?.parse::<u16>().ok().filter(|&p| p != 0)
-}
 /// Parses an `https://host[:port]` ASCII origin string into `(host, port)` for TLS SAN verification.
+#[inline]
 pub fn parse_https_origin_host_port(raw: &[u8]) -> Option<(&[u8], u16)> {
-    let rest = raw.strip_prefix(b"https://")?;
-    if rest.is_empty() || rest.iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'@') || b.is_ascii_whitespace()) {
-        return None;
-    }
-    if let Some(after_open) = rest.strip_prefix(b"[") {
-        let close = after_open.iter().position(|&b| b == b']')?;
-        let (host, rem) = (&rest[..=close + 1], &after_open[close + 1..]);
-        return Some((host, if rem.is_empty() { 443 } else { parse_port_nonzero(rem.strip_prefix(b":")?)? }));
-    }
-    if let Some(colon) = rest.iter().rposition(|&b| b == b':') {
-        let (host, port_bytes) = (&rest[..colon], &rest[colon + 1..]);
-        return (!host.is_empty()).then(|| parse_port_nonzero(port_bytes).map(|p| (host, p))).flatten();
-    }
-    Some((rest, 443))
+    let oref = parse_ascii_origin_ref(raw)?;
+    Some((oref.host(), oref.port()))
 }
 /// Returns `true` if a coalesced connection keyed by `cand` is SNI-compatible with a request for `req`.
 #[inline]
@@ -1637,6 +1720,11 @@ impl<C> MuxClientPoolCore<C> {
     #[inline]
     pub const fn idle_timeout_secs(&self) -> u64 {
         self.idle_timeout_secs
+    }
+    /// Returns the configured maximum connection lifetime in seconds (`0` = unlimited).
+    #[inline]
+    pub const fn max_lifetime_secs(&self) -> u64 {
+        self.pool.config.max_lifetime_secs
     }
     /// Ingests an RFC 7838 `Alt-Svc` header value for `origin` at `now_secs`.
     #[inline]

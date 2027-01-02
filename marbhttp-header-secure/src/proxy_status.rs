@@ -390,43 +390,20 @@ fn parse_proxy_status_long<'a>(header_value: &'a [u8], on_entry: &mut dyn FnMut(
     Ok(count)
 }
 #[cfg(feature = "alloc")]
-const PS_TOK: u8 = 1;
-#[cfg(feature = "alloc")]
 #[doc(hidden)]
 pub const PS_TOK_START: u8 = 2;
 #[cfg(feature = "alloc")]
 #[doc(hidden)]
 pub const PS_QSTR: u8 = 4;
 #[cfg(feature = "alloc")]
-static PS_LUT: crate::Aligned64<[u8; 256]> = crate::Aligned64({
-    let mut t = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let b = i as u8;
-        let mut f = 0u8;
-        if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/') {
-            f |= PS_TOK;
-        }
-        if b.is_ascii_alphabetic() || b == b'*' {
-            f |= PS_TOK_START;
-        }
-        if b >= 0x20 && b <= 0x7e && b != b'"' && b != b'\\' {
-            f |= PS_QSTR;
-        }
-        t[i] = f;
-        i += 1;
-    }
-    t
-});
-#[cfg(feature = "alloc")]
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn ps_scan_tok(b: &[u8]) -> usize {
     let Some((&first, tail)) = b.split_first() else { return 0 };
-    crate::ret_if!((PS_LUT[first as usize] & PS_TOK_START) == 0, 0);
+    crate::ret_if!(!(first.is_ascii_alphabetic() || first == b'*'), 0);
     let mut n = 1;
     for &c in tail {
-        if (PS_LUT[c as usize] & PS_TOK) == 0 {
+        if (crate::CHAR_FLAGS[c as usize] & crate::CF_SFV_TOKEN) == 0 {
             break;
         }
         n += 1;
@@ -449,7 +426,7 @@ pub const fn swar_bad_qstr(w: u64) -> u64 {
 }
 #[cfg(feature = "alloc")]
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn ps_scan_qstr_end(b: &[u8]) -> Option<usize> {
     let mut i = 0usize;
     let (chunks, rem) = b.as_chunks::<8>();
@@ -462,7 +439,7 @@ pub fn ps_scan_qstr_end(b: &[u8]) -> Option<usize> {
         i += 8;
     }
     for &c in rem {
-        crate::ret_if!((PS_LUT[c as usize] & PS_QSTR) == 0, (c == b'"').then_some(i));
+        crate::ret_if!(!(0x20..=0x7e).contains(&c) || c == b'"' || c == b'\\', (c == b'"').then_some(i));
         i += 1;
     }
     None
@@ -475,13 +452,7 @@ pub fn ps_scan_qstr_cold(b: &[u8]) -> Option<usize> {
     ps_scan_qstr_end(b)
 }
 #[cfg(feature = "alloc")]
-#[cold]
-#[inline(never)]
-fn ps_scan_tok_cold(b: &[u8]) -> usize {
-    ps_scan_tok(b)
-}
-#[cfg(feature = "alloc")]
-#[inline(always)]
+#[inline]
 fn parse_proxy_status_fast_into<'a>(header_value: &'a [u8], mut push: impl FnMut(ProxyStatusEntry<'a>) -> bool) -> Option<usize> {
     crate::ret_if!(header_value.len() > MAX_PROXY_STATUS_PARAM_LEN, None);
     let s = core::str::from_utf8(header_value).ok()?;
@@ -569,7 +540,7 @@ fn parse_proxy_status_fast_into<'a>(header_value: &'a [u8], mut push: impl FnMut
                         entry.next_hop = Some(Cow::Borrowed(&s[i + 1..i + 1 + k]));
                         i += k + 2;
                     } else {
-                        let n = ps_scan_tok_cold(val);
+                        let n = ps_scan_tok(val);
                         crate::ret_if!(n == 0, None);
                         entry.next_hop = Some(Cow::Borrowed(&s[i..i + n]));
                         i += n;
@@ -604,7 +575,7 @@ fn parse_proxy_status_fast_into<'a>(header_value: &'a [u8], mut push: impl FnMut
 }
 #[cfg(feature = "alloc")]
 #[doc(hidden)]
-#[inline(always)]
+#[inline]
 pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'_>>> {
     let mut out = Vec::with_capacity(if header_value.len() <= 64 { 1 } else { 2 });
     parse_proxy_status_fast_into(header_value, |entry| {
@@ -646,7 +617,7 @@ fn parse_proxy_status_slow(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'
 }
 #[cfg(feature = "alloc")]
 /// Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass.
-#[inline(always)]
+#[inline]
 pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, ProxyStatusError> {
     match parse_proxy_status_fast(header_value) {
         Some(entries) => Ok(entries),

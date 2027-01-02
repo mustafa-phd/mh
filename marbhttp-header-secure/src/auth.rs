@@ -18,9 +18,9 @@
 use core::fmt;
 
 use crate::{
-    bad_alnum_mask16, bail_if, base64, byte_mask_16, chunk16, doc_enum, ensure, eq_ascii_4, find_byte_from, impl_error_display, is_ctl_byte, is_nonzero16, is_tchar, read_le_u16, scan_all_16, scan_quoted_checked,
-    sink::write_atomic, skip_ows, skip_ows_comma, trim_ows, unescape_quoted_to_sink, value_control_free, write_quoted_escaped, write_raw_quoted, ByteSink, CF_AUTH_OWS, CF_AUTH_OWS_COMMA, CF_AUTH_T68, CF_AUTH_TCHAR,
-    CHAR_FLAGS, LEN_MASK,
+    bail_if, base64, byte_mask_16, chunk16, doc_enum, ensure, eq_ascii_4, find_byte_from, impl_error_display, is_ctl_byte, is_tchar, read_le_u16, read_le_u64, scan_all_16, scan_quoted_checked, sink::write_atomic,
+    skip_ows, skip_ows_comma, swar_bad_alnum8, trim_ows, unescape_quoted_to_sink, value_control_free, write_quoted_escaped, write_raw_quoted, ByteSink, CF_AUTH_OWS, CF_AUTH_OWS_COMMA, CF_AUTH_T68, CF_AUTH_TCHAR,
+    CHAR_FLAGS,
 };
 doc_enum! { /// Error returned when parsing, decoding, or encoding RFC 9110 authentication headers.
 #[non_exhaustive]
@@ -231,7 +231,10 @@ fn scan_alnum_until16(s: &[u8], i: usize, delim: u8) -> Option<usize> {
     let m = byte_mask_16(c, delim);
     crate::ret_if!(m == 0, None);
     let l = m.trailing_zeros() as usize;
-    (l > 0 && !is_nonzero16(bad_alnum_mask16(c, &LEN_MASK[l]))).then_some(i + l)
+    crate::ret_if!(l == 0, None);
+    let w0 = read_le_u64(s, i);
+    let ok = if l <= 8 { (swar_bad_alnum8(w0) & (u64::MAX >> (64 - (l << 3)))) == 0 } else { (swar_bad_alnum8(w0) | swar_bad_alnum8(read_le_u64(s, i + l - 8))) == 0 };
+    ok.then_some(i + l)
 }
 #[inline]
 fn parse_param_val_end(s: &[u8], vs: usize) -> Result<usize, AuthError> {

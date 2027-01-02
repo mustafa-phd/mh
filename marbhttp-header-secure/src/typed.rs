@@ -119,8 +119,8 @@ impl_typed_headers! {
     SecWebSocketAccept => (TypedHeaderName::Known(KnownHeader::SecWebSocketAccept), WebSocketError, SinkOverflow, Self::parse, Self::encode);
     SecWebSocketVersion => (TypedHeaderName::Known(KnownHeader::SecWebSocketVersion), WebSocketError, SinkOverflow, Self::parse, Self::encode);
     SecWebSocketProtocol<'a> => (TypedHeaderName::Known(KnownHeader::SecWebSocketProtocol), WebSocketError, SinkOverflow, Self::parse, Self::encode);
-    Link<'a> => (TypedHeaderName::Known(KnownHeader::Link), LinkError, LinkError, Self::parse, Self::encode);
     SecWebSocketExtensions<'a> => (TypedHeaderName::Known(KnownHeader::SecWebSocketExtensions), WebSocketError, SinkOverflow, Self::parse, Self::encode);
+    Link<'a> => (TypedHeaderName::Known(KnownHeader::Link), LinkError, LinkError, Self::parse, Self::encode);
 }
 impl<'a> CombinableTypedHeader<'a> for ExtensiblePriority {
     #[inline]

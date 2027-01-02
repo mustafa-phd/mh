@@ -190,15 +190,28 @@ pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHead
     }
     None
 }
-pub(crate) const HOP_BY_HOP_KNOWN_MASK: u64 = {
-    let headers = [KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te];
+pub(crate) const fn known_mask_u64(headers: &[KnownHeader]) -> u64 {
     let (mut m, mut i) = (0u64, 0usize);
     while i < headers.len() {
         assert!(headers[i].index() < 64);
         (m, i) = (m | (1u64 << headers[i].index()), i + 1);
     }
     m
-};
+}
+#[cfg(feature = "alloc")]
+pub(crate) const fn known_mask_u128(headers: &[KnownHeader]) -> [u64; 2] {
+    let (mut m, mut i) = ([0u64; 2], 0usize);
+    while i < headers.len() {
+        let idx = headers[i].index();
+        m[idx >> 6] |= 1u64 << (idx & 63);
+        i += 1;
+    }
+    m
+}
+pub(crate) const HOP_BY_HOP_KNOWN_MASK: u64 =
+    known_mask_u64(&[KnownHeader::Connection, KnownHeader::ProxyAuthenticate, KnownHeader::ProxyAuthorization, KnownHeader::Trailer, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te]);
+#[cfg(feature = "alloc")]
+pub(crate) const H2_H3_FORBIDDEN_CONN_MASK: [u64; 2] = known_mask_u128(&[KnownHeader::Connection, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te]);
 #[doc = "Returns `true` if `header` is one of the standard RFC 9110 §7.6.1 hop-by-hop [`KnownHeader`] variants."]
 #[inline(always)]
 pub const fn is_hop_by_hop_known(header: KnownHeader) -> bool {

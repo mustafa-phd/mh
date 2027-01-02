@@ -1019,17 +1019,8 @@ impl HeaderMap {
     #[doc(hidden)]
     #[inline(always)]
     pub const fn _is_h2_h3_connection_clean(&self) -> bool {
-        const fn mask_for(hs: &[KnownHeader]) -> [u64; 2] {
-            let (mut m, mut i) = ([0u64; 2], 0);
-            while i < hs.len() {
-                let idx = hs[i].index();
-                m[idx >> 6] |= 1u64 << (idx & 63);
-                i += 1;
-            }
-            m
-        }
-        const FORBIDDEN: [u64; 2] = mask_for(&[KnownHeader::Connection, KnownHeader::TransferEncoding, KnownHeader::Upgrade, KnownHeader::Te]);
-        ((self.known_mask[0] & FORBIDDEN[0]) | (self.known_mask[1] & FORBIDDEN[1])) == 0 && (self.sec_mask & SEC_MASK_CUSTOM_HOP) == 0
+        let f = crate::known_header::H2_H3_FORBIDDEN_CONN_MASK;
+        ((self.known_mask[0] & f[0]) | (self.known_mask[1] & f[1])) == 0 && (self.sec_mask & SEC_MASK_CUSTOM_HOP) == 0
     }
     #[inline(always)]
     pub(crate) fn for_each_known_entry<'a>(&'a self, kh: KnownHeader, mut f: impl FnMut(&'a [u8], &'a [u8]) -> bool) -> bool {

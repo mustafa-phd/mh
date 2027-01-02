@@ -278,3 +278,92 @@ fn wave126b_expect_100_continue_fallback_and_outbound_rfc_framing_guards() {
     let mut cli2 = H1Conn::client();
     assert_eq!(cli2.on_send_request_head(H1RequestSpec::new(RequestMethod::Other).with_version(0).with_chunked(true)), Err(H1ConnError::InvalidFraming));
 }
+
+#[test]
+fn wave128c_pipelined_expect_fallback_max_exchanges_trailers_and_timers() {
+    use marbhttp_header_secure::h1_conn::{H1Deadline, H1TimerKind};
+
+    // 1. Pipelined (q_len == 2) Expect: 100-continue body fallback must transition the active (tail) request
+    //    out of PendingContinue instead of leaving it stuck when q_len > 1.
+    let mut srv = H1Conn::with_config(H1Role::Server, H1ConnConfig::new().with_max_pipeline(4));
+    let get = make_req_outcome(1, None, false, CONN_NONE, None, false);
+    srv.on_request_head(&get, RequestMethod::Other).unwrap();
+    // Second pipelined request carries Expect: 100-continue + 10-byte body.
+    let post_expect = make_req_outcome(1, Some(10), false, CONN_NONE, None, true);
+    srv.on_request_head(&post_expect, RequestMethod::Other).unwrap();
+    assert_eq!(srv.in_flight(), 2);
+    assert_eq!(srv.expect_state(), ExpectState::None); // head is the GET
+    assert_eq!(srv.active_request_expect_state(), ExpectState::PendingContinue); // tail is the POST
+                                                                                 // Client falls back to sending body bytes without waiting for 100 Continue.
+    srv.on_request_body_bytes(4).unwrap();
+    assert_eq!(srv.active_request_expect_state(), ExpectState::ContinueSent);
+    srv.on_request_body_bytes(6).unwrap();
+    assert!(!srv.is_reading_request_body());
+
+    // 2. max_exchanges cap: allows 2 exchanges, forces keep_alive = false on the 2nd, rejects a 3rd.
+    let mut capped = H1Conn::with_config(H1Role::Server, H1ConnConfig::new().with_max_exchanges(2));
+    let a1 = capped.on_request_head(&get, RequestMethod::Other).unwrap();
+    assert!(a1.keep_alive);
+    capped.on_send_response_head(H1ResponseSpec::new(200).with_content_length(0)).unwrap();
+    assert_eq!(capped.state(), H1State::Idle);
+
+    let a2 = capped.on_request_head(&get, RequestMethod::Other).unwrap();
+    assert!(!a2.keep_alive, "final allowed exchange must disable keep-alive");
+    capped.on_send_response_head(H1ResponseSpec::new(200).with_content_length(0)).unwrap();
+    assert_eq!(capped.state(), H1State::Closed);
+    assert_eq!(capped.on_request_head(&get, RequestMethod::Other), Err(H1ConnError::ConnectionClosed));
+
+    // 3. Chunked trailer phase (request & response): on_*_chunk_end enters ChunkedTrailers
+    //    and completes cleanly on on_*_trailers_complete.
+    let mut tr = H1Conn::server();
+    let chunked_post = make_req_outcome(1, None, true, CONN_NONE, None, true);
+    tr.on_request_head(&chunked_post, RequestMethod::Other).unwrap();
+    assert_eq!(tr.expect_state(), ExpectState::PendingContinue);
+    tr.on_request_body_bytes(5).unwrap();
+    assert_eq!(tr.expect_state(), ExpectState::ContinueSent);
+    assert!(!tr.is_reading_request_trailers());
+    tr.on_request_chunk_end().unwrap();
+    assert!(tr.is_reading_request_trailers());
+    tr.on_request_trailers_complete().unwrap();
+    assert!(!tr.is_reading_request_trailers());
+
+    tr.on_send_response_head(H1ResponseSpec::new(200).with_chunked(true)).unwrap();
+    tr.on_response_body_bytes(3).unwrap();
+    assert!(!tr.is_reading_response_trailers());
+    tr.on_response_chunk_end().unwrap();
+    assert!(tr.is_reading_response_trailers());
+    tr.on_response_trailers_complete().unwrap();
+    assert!(!tr.is_reading_response_trailers());
+    assert_eq!(tr.state(), H1State::Idle);
+
+    // Body bytes received during ChunkedTrailers fail closed with InvalidFraming.
+    let mut tr_bad = H1Conn::server();
+    tr_bad.on_request_head(&chunked_post, RequestMethod::Other).unwrap();
+    tr_bad.on_request_chunk_end().unwrap();
+    assert_eq!(tr_bad.on_request_body_bytes(1), Err(H1ConnError::InvalidFraming));
+    assert_eq!(tr_bad.state(), H1State::Closed);
+
+    // 4. Sans-IO deadline hooks: arm_header_timer, arm_idle_timer, arm_continue_timer, next_deadline, on_timeout.
+    let tcfg = H1ConnConfig::new().with_header_timeout_ms(5_000).with_idle_timeout_ms(30_000).with_continue_timeout_ms(1_000);
+    let mut tc = H1Conn::with_config(H1Role::Server, tcfg);
+    assert_eq!(tc.next_deadline(), None);
+    tc.arm_idle_timer(100);
+    assert_eq!(tc.next_deadline(), Some(H1Deadline { kind: H1TimerKind::Idle, deadline_ms: 30_100 }));
+    tc.arm_header_timer(200);
+    assert_eq!(tc.next_deadline(), Some(H1Deadline { kind: H1TimerKind::Header, deadline_ms: 5_200 }));
+
+    // Expect: 100-continue timeout transitions PendingContinue -> ContinueSent without closing.
+    tc.on_request_head(&post_expect, RequestMethod::Other).unwrap();
+    tc.arm_continue_timer(300);
+    assert_eq!(tc.next_deadline(), Some(H1Deadline { kind: H1TimerKind::Continue, deadline_ms: 1_300 }));
+    assert_eq!(tc.on_timeout(1_299), None);
+    assert_eq!(tc.on_timeout(1_300), Some(H1TimerKind::Continue));
+    assert_eq!(tc.active_request_expect_state(), ExpectState::ContinueSent);
+    assert_ne!(tc.state(), H1State::Closing);
+
+    // Header timer was disarmed when on_request_head completed; arming a new header timer and expiring it transitions into Closing.
+    assert_eq!(tc.on_timeout(5_200), None);
+    tc.arm_header_timer(2_000);
+    assert_eq!(tc.on_timeout(7_000), Some(H1TimerKind::Header));
+    assert_eq!(tc.state(), H1State::Closing);
+}
