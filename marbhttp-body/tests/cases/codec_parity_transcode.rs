@@ -584,7 +584,7 @@ fn rfc9842_dictionary_and_stacked_transcode_negotiation_and_pipelines() {
     let dict_policy = TranscodePolicy::new().with_allow_dictionary_transcode(true);
     let dcb_dec = negotiate_transcoding_request(&dcb_req, &dict_policy).unwrap();
     assert_eq!(dcb_dec.guard_reason, None);
-    assert_eq!(dcb_dec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Br, to: ContentEncoding::Zstd });
+    assert_eq!(dcb_dec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Dcb, to: ContentEncoding::Zstd });
     assert_eq!(dcb_dec.plan.headers.content_encoding, Some("zstd"));
     assert!(dcb_dec.add_vary_available_dictionary);
 

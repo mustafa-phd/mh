@@ -226,6 +226,8 @@ const fn to_hs_encoding(enc: ContentEncoding) -> marbhttp_header_secure::transco
         ContentEncoding::Deflate => HsEnc::Deflate,
         ContentEncoding::Br => HsEnc::Brotli,
         ContentEncoding::Zstd => HsEnc::Zstd,
+        ContentEncoding::Dcb => HsEnc::Dcb,
+        ContentEncoding::Dcz => HsEnc::Dcz,
     }
 }
 const fn from_hs_encoding_with_dict(enc: marbhttp_header_secure::transcode::TranscodeEncoding, allow_dict: bool) -> Option<ContentEncoding> {
@@ -236,8 +238,8 @@ const fn from_hs_encoding_with_dict(enc: marbhttp_header_secure::transcode::Tran
         HsEnc::Deflate => Some(ContentEncoding::Deflate),
         HsEnc::Brotli => Some(ContentEncoding::Br),
         HsEnc::Zstd => Some(ContentEncoding::Zstd),
-        HsEnc::Dcb if allow_dict => Some(ContentEncoding::Br),
-        HsEnc::Dcz if allow_dict => Some(ContentEncoding::Zstd),
+        HsEnc::Dcb if allow_dict => Some(ContentEncoding::Dcb),
+        HsEnc::Dcz if allow_dict => Some(ContentEncoding::Dcz),
         _ => None,
     }
 }
@@ -442,7 +444,7 @@ pub fn negotiate_transcoding_headers(
 ) -> Result<TranscodeDecision, CE> {
     use marbhttp_header_secure::transcode as hs;
     use marbhttp_header_secure::KnownHeader;
-    let origin = resp_headers.get(KnownHeader::ContentEncoding).and_then(|raw| ContentEncoding::from_token(raw).ok());
+    let origin = if policy.prefer_pass_through && policy.allowed_client != AllowedEncodings::all() { resp_headers.get(KnownHeader::ContentEncoding).and_then(|raw| ContentEncoding::from_token(raw).ok()) } else { None };
     let hs_policy = to_hs_policy(policy, origin);
     let hs_plan = hs::negotiate_transcoding_headers(status_code, req_headers, resp_headers, &hs_policy).map_err(map_hs_err)?;
     if policy.allow_stacked_transcode && hs_plan.guard_reason() == Some(TranscodeGuardReason::StackedContentEncoding) {
@@ -521,8 +523,8 @@ mod alloc_transcode {
             match enc {
                 ContentEncoding::Gzip => self.gzip,
                 ContentEncoding::Deflate => self.deflate,
-                ContentEncoding::Br => self.br,
-                ContentEncoding::Zstd => self.zstd,
+                ContentEncoding::Br | ContentEncoding::Dcb => self.br,
+                ContentEncoding::Zstd | ContentEncoding::Dcz => self.zstd,
                 ContentEncoding::Identity => CompressionLevel::None,
             }
         }
@@ -621,10 +623,10 @@ mod alloc_transcode {
         }
         /// Builds a [`ContentTranscoder`] from a negotiated [`TranscodePlan`] with explicit [`DecompressionGuardConfig`].
         ///
-        /// Rejects non-pass-through RFC 9842 dictionary plans (`Content-Encoding: dcb` / `dcz`) with [`CodecError::UnsupportedEncoding`](CE::UnsupportedEncoding)
-        /// so raw Brotli/Zstd streams are never emitted without dictionary framing; use `from_plan_with_dcb` or `from_plan_with_dcz` instead.
+        /// Rejects non-pass-through RFC 9842 dictionary plans (inbound or outbound `dcb` / `dcz`) with [`CodecError::UnsupportedEncoding`](CE::UnsupportedEncoding)
+        /// so raw Brotli/Zstd decoders or encoders are never silently built without dictionary framing; use `from_plan_with_dcb` or `from_plan_with_dcz` instead.
         pub fn from_plan_with_guard(plan: &TranscodePlan, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
-            if !plan.is_pass_through() && matches!(plan.headers.content_encoding, Some("dcb" | "dcz")) {
+            if !plan.is_pass_through() && (plan.origin.is_dictionary() || plan.target.is_dictionary() || matches!(plan.headers.content_encoding, Some("dcb" | "dcz"))) {
                 return Err(CE::UnsupportedEncoding);
             }
             match plan.action {
@@ -635,7 +637,7 @@ mod alloc_transcode {
                     Ok(Self::from_guarded_decoder(from, BoundedDecoder::new(dec, guard), ContentEncoding::Identity, level))
                 }
                 TranscodeAction::Transcode { from, to } => {
-                    bail_if!(!to.is_supported(), CE::UnsupportedEncoding);
+                    bail_if!(!to.is_supported() || to.is_dictionary(), CE::UnsupportedEncoding);
                     let dec = ContentEncodingDecoder::try_from_encoding(from)?;
                     Ok(Self::from_guarded_decoder(from, BoundedDecoder::new(dec, guard), to, level))
                 }
@@ -692,27 +694,29 @@ mod alloc_transcode {
         /// Builds a [`ContentTranscoder`] decoding an RFC 9842 `dcb` (Dictionary-Compressed Brotli) stream into `to` with decompression-bomb protection (`guard`).
         #[cfg(feature = "brotli")]
         pub fn from_dcb_decoder(dec: BoundedDecoder<crate::codec::DcbDecoder>, to: ContentEncoding, level: CompressionLevel) -> Self {
-            Self::from_transcode_decoder(ContentEncoding::Br, TranscodeDecoder::Dcb(Box::new(dec)), to, level)
+            Self::from_transcode_decoder(ContentEncoding::Dcb, TranscodeDecoder::Dcb(Box::new(dec)), to, level)
         }
         /// Builds a [`ContentTranscoder`] encoding an `identity` stream into RFC 9842 `dcb` (Dictionary-Compressed Brotli).
         #[cfg(feature = "brotli")]
         pub fn from_dcb_encoder(enc: crate::codec::DcbEncoder) -> Self {
-            Self { origin: ContentEncoding::Identity, target: ContentEncoding::Br, mode: TranscoderMode::Encode(TranscodeEncoder::Dcb(Box::new(enc))) }
+            Self { origin: ContentEncoding::Identity, target: ContentEncoding::Dcb, mode: TranscoderMode::Encode(TranscodeEncoder::Dcb(Box::new(enc))) }
         }
         /// Builds a [`ContentTranscoder`] executing an RFC 9842 `dcb` [`TranscodePlan`] (inbound `dcb` decode, outbound `dcb` encode, or decode-to-`dcb` pipeline) with `dict`.
         #[cfg(feature = "brotli")]
         pub fn from_plan_with_dcb(plan: &TranscodePlan, dict: crate::codec::BrotliSharedDictionary, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
-            let outbound_dcb = plan.headers.content_encoding == Some("dcb");
+            let outbound_dcb = plan.target == ContentEncoding::Dcb || plan.headers.content_encoding == Some("dcb");
             match plan.action {
                 TranscodeAction::PassThrough(_) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::PassThrough(IdentityCodec::new()) }),
-                TranscodeAction::Encode(ContentEncoding::Br) if outbound_dcb => Ok(Self::from_dcb_encoder(crate::codec::DcbEncoder::with_level(dict, level))),
-                TranscodeAction::Decode(ContentEncoding::Br) => Ok(Self::from_dcb_decoder(BoundedDecoder::new(crate::codec::DcbDecoder::new(dict), guard), ContentEncoding::Identity, level)),
-                TranscodeAction::Transcode { from, to } if outbound_dcb && to == ContentEncoding::Br => {
+                TranscodeAction::Encode(ContentEncoding::Dcb | ContentEncoding::Br) if outbound_dcb => Ok(Self::from_dcb_encoder(crate::codec::DcbEncoder::with_level(dict, level))),
+                TranscodeAction::Decode(ContentEncoding::Dcb | ContentEncoding::Br) if !outbound_dcb => {
+                    Ok(Self::from_dcb_decoder(BoundedDecoder::new(crate::codec::DcbDecoder::new(dict), guard), ContentEncoding::Identity, level))
+                }
+                TranscodeAction::Transcode { from, to } if outbound_dcb && matches!(to, ContentEncoding::Dcb | ContentEncoding::Br) && !from.is_dictionary() => {
                     let dec = BoundedDecoder::new(ContentEncodingDecoder::try_from_encoding(from)?, guard);
                     let enc = TranscodeEncoder::Dcb(Box::new(crate::codec::DcbEncoder::with_level(dict, level)));
-                    Ok(Self::from_transcode_pipeline(from, TranscodeDecoder::Standard(dec), to, enc))
+                    Ok(Self::from_transcode_pipeline(from, TranscodeDecoder::Standard(dec), ContentEncoding::Dcb, enc))
                 }
-                TranscodeAction::Transcode { from: ContentEncoding::Br, to } if !outbound_dcb => {
+                TranscodeAction::Transcode { from: ContentEncoding::Dcb | ContentEncoding::Br, to } if !outbound_dcb && !to.is_dictionary() => {
                     bail_if!(!to.is_supported(), CE::UnsupportedEncoding);
                     Ok(Self::from_dcb_decoder(BoundedDecoder::new(crate::codec::DcbDecoder::new(dict), guard), to, level))
                 }
@@ -722,27 +726,29 @@ mod alloc_transcode {
         /// Builds a [`ContentTranscoder`] decoding an RFC 9842 `dcz` (Dictionary-Compressed Zstandard) stream into `to` with decompression-bomb protection (`guard`).
         #[cfg(feature = "zstd")]
         pub fn from_dcz_decoder(dec: BoundedDecoder<crate::codec::DczDecoder>, to: ContentEncoding, level: CompressionLevel) -> Self {
-            Self::from_transcode_decoder(ContentEncoding::Zstd, TranscodeDecoder::Dcz(Box::new(dec)), to, level)
+            Self::from_transcode_decoder(ContentEncoding::Dcz, TranscodeDecoder::Dcz(Box::new(dec)), to, level)
         }
         /// Builds a [`ContentTranscoder`] encoding an `identity` stream into RFC 9842 `dcz` (Dictionary-Compressed Zstandard).
         #[cfg(feature = "zstd")]
         pub fn from_dcz_encoder(enc: crate::codec::DczEncoder) -> Self {
-            Self { origin: ContentEncoding::Identity, target: ContentEncoding::Zstd, mode: TranscoderMode::Encode(TranscodeEncoder::Dcz(Box::new(enc))) }
+            Self { origin: ContentEncoding::Identity, target: ContentEncoding::Dcz, mode: TranscoderMode::Encode(TranscodeEncoder::Dcz(Box::new(enc))) }
         }
         /// Builds a [`ContentTranscoder`] executing an RFC 9842 `dcz` [`TranscodePlan`] (inbound `dcz` decode, outbound `dcz` encode, or decode-to-`dcz` pipeline) with `dict_bytes`.
         #[cfg(feature = "zstd")]
         pub fn from_plan_with_dcz(plan: &TranscodePlan, dict_bytes: &[u8], level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
-            let outbound_dcz = plan.headers.content_encoding == Some("dcz");
+            let outbound_dcz = plan.target == ContentEncoding::Dcz || plan.headers.content_encoding == Some("dcz");
             match plan.action {
                 TranscodeAction::PassThrough(_) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::PassThrough(IdentityCodec::new()) }),
-                TranscodeAction::Encode(ContentEncoding::Zstd) if outbound_dcz => Ok(Self::from_dcz_encoder(crate::codec::DczEncoder::with_level(dict_bytes, level)?)),
-                TranscodeAction::Decode(ContentEncoding::Zstd) => Ok(Self::from_dcz_decoder(BoundedDecoder::new(crate::codec::DczDecoder::new(dict_bytes)?, guard), ContentEncoding::Identity, level)),
-                TranscodeAction::Transcode { from, to } if outbound_dcz && to == ContentEncoding::Zstd => {
+                TranscodeAction::Encode(ContentEncoding::Dcz | ContentEncoding::Zstd) if outbound_dcz => Ok(Self::from_dcz_encoder(crate::codec::DczEncoder::with_level(dict_bytes, level)?)),
+                TranscodeAction::Decode(ContentEncoding::Dcz | ContentEncoding::Zstd) if !outbound_dcz => {
+                    Ok(Self::from_dcz_decoder(BoundedDecoder::new(crate::codec::DczDecoder::new(dict_bytes)?, guard), ContentEncoding::Identity, level))
+                }
+                TranscodeAction::Transcode { from, to } if outbound_dcz && matches!(to, ContentEncoding::Dcz | ContentEncoding::Zstd) && !from.is_dictionary() => {
                     let dec = BoundedDecoder::new(ContentEncodingDecoder::try_from_encoding(from)?, guard);
                     let enc = TranscodeEncoder::Dcz(Box::new(crate::codec::DczEncoder::with_level(dict_bytes, level)?));
-                    Ok(Self::from_transcode_pipeline(from, TranscodeDecoder::Standard(dec), to, enc))
+                    Ok(Self::from_transcode_pipeline(from, TranscodeDecoder::Standard(dec), ContentEncoding::Dcz, enc))
                 }
-                TranscodeAction::Transcode { from: ContentEncoding::Zstd, to } if !outbound_dcz => {
+                TranscodeAction::Transcode { from: ContentEncoding::Dcz | ContentEncoding::Zstd, to } if !outbound_dcz && !to.is_dictionary() => {
                     bail_if!(!to.is_supported(), CE::UnsupportedEncoding);
                     Ok(Self::from_dcz_decoder(BoundedDecoder::new(crate::codec::DczDecoder::new(dict_bytes)?, guard), to, level))
                 }
@@ -752,12 +758,12 @@ mod alloc_transcode {
         /// Builds a [`ContentTranscoder`] decoding with `dec` and encoding into RFC 9842 `dcb` with `enc`.
         #[cfg(feature = "brotli")]
         pub fn from_guarded_decoder_to_dcb(origin: ContentEncoding, dec: BoundedDecoder<ContentEncodingDecoder>, enc: crate::codec::DcbEncoder) -> Self {
-            Self::from_transcode_pipeline(origin, TranscodeDecoder::Standard(dec), ContentEncoding::Br, TranscodeEncoder::Dcb(Box::new(enc)))
+            Self::from_transcode_pipeline(origin, TranscodeDecoder::Standard(dec), ContentEncoding::Dcb, TranscodeEncoder::Dcb(Box::new(enc)))
         }
         /// Builds a [`ContentTranscoder`] decoding with `dec` and encoding into RFC 9842 `dcz` with `enc`.
         #[cfg(feature = "zstd")]
         pub fn from_guarded_decoder_to_dcz(origin: ContentEncoding, dec: BoundedDecoder<ContentEncodingDecoder>, enc: crate::codec::DczEncoder) -> Self {
-            Self::from_transcode_pipeline(origin, TranscodeDecoder::Standard(dec), ContentEncoding::Zstd, TranscodeEncoder::Dcz(Box::new(enc)))
+            Self::from_transcode_pipeline(origin, TranscodeDecoder::Standard(dec), ContentEncoding::Dcz, TranscodeEncoder::Dcz(Box::new(enc)))
         }
         /// Returns `true` if this transcoder operates in pass-through mode.
         pub const fn is_pass_through(&self) -> bool {

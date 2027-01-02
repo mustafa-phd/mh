@@ -495,3 +495,43 @@ fn brotli_configurable_window_bits_and_large_payload_ratio() {
     let dec = crate::common::codec::run_codec_chunked(&mut BrotliDecoder::new(), &wire_w22, 65536, 65536).unwrap();
     assert_eq!(dec, big);
 }
+
+#[test]
+fn brotli_ndirect_multiblock_4tree_and_static_dict_transforms() {
+    use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CompressionLevel};
+
+    // 1. Heterogeneous 24 KiB payload: 12 KiB structured HTML/English text + 12 KiB pseudo-random binary.
+    // Exercises multi-block splitting, 4-tree UTF-8 context clustering, NDIRECT=15, and static dictionary transforms.
+    let mut mixed = Vec::with_capacity(24 * 1024);
+    let text_chunk = b"<div class=\"article\">The quick brown fox jumped over the lazy dog. This is a helpful and colorful example from example.com/about with STATUS=\"OK\" and VALUES='12345'.\n</div>";
+    while mixed.len() < 12 * 1024 {
+        mixed.extend_from_slice(text_chunk);
+    }
+    mixed.truncate(12 * 1024);
+    let mut prng = 0x517C_C1B7_2722_0A95u64;
+    for _ in 0..(12 * 1024) {
+        prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        mixed.push((prng >> 56) as u8);
+    }
+    let wire_fast = crate::common::codec::run_codec_chunked(&mut BrotliEncoder::with_level(CompressionLevel::Fast), &mixed, 32768, 32768).unwrap();
+    let wire_best = crate::common::codec::run_codec_chunked(&mut BrotliEncoder::with_level(CompressionLevel::Best), &mixed, 32768, 32768).unwrap();
+    assert!(wire_best.len() < wire_fast.len(), "expected Best ({}) < Fast ({}) on heterogeneous payload", wire_best.len(), wire_fast.len());
+    let dec = crate::common::codec::run_codec_chunked(&mut BrotliDecoder::new(), &wire_best, 4096, 4096).unwrap();
+    assert_eq!(dec, mixed);
+
+    // 2. Short-distance (1..=15) pattern exercising NDIRECT=15 direct distance codes at level >= 6.
+    let mut short_dist = Vec::with_capacity(8192);
+    for i in 0..512u32 {
+        let pat = [b'a' + (i % 7) as u8, b'0' + (i % 5) as u8, b'-', b'x'];
+        short_dist.extend_from_slice(&pat);
+        short_dist.extend_from_slice(&pat);
+        short_dist.push(b',');
+        short_dist.extend_from_slice(&pat);
+        short_dist.extend_from_slice(b";\n");
+    }
+    for lvl in [CompressionLevel::Default, CompressionLevel::Best] {
+        let wire = crate::common::codec::run_codec_chunked(&mut BrotliEncoder::with_level(lvl), &short_dist, 4096, 4096).unwrap();
+        let plain = crate::common::codec::run_codec_chunked(&mut BrotliDecoder::new(), &wire, 1024, 4096).unwrap();
+        assert_eq!(plain, short_dist, "brotli roundtrip failed for {lvl:?}");
+    }
+}

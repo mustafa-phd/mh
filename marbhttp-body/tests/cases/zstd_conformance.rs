@@ -893,3 +893,44 @@ fn zstd_configurable_window_log_and_large_payload_ratio() {
     let dec = crate::common::codec::run_codec_chunked(&mut ZstdDecoder::new(), &wire_w22, 65536, 65536).unwrap();
     assert_eq!(dec, big);
 }
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_large_window_log_and_ldm_parity() {
+    use alloc::format;
+    use alloc::vec::Vec;
+    use marbhttp_body::codec::{CompressionLevel, ZstdDecoder, ZstdEncoder};
+
+    assert_eq!(ZstdEncoder::new().with_large_window_log(4).window_log(), 10);
+    assert_eq!(ZstdEncoder::new().with_large_window_log(27).window_log(), 27);
+    assert_eq!(ZstdEncoder::new().with_large_window_log(31).window_log(), 27);
+    assert!(!ZstdEncoder::new().long_distance_matching());
+    assert!(ZstdEncoder::new().with_long_distance_matching(true).long_distance_matching());
+
+    // Payload with two identical 128 KiB blocks separated by 600 KiB of distinct filler (> 256 KiB default window).
+    let mut prng = 0xA5A5_5A5A_1234_5678u64;
+    let mut block = Vec::with_capacity(128 * 1024);
+    for i in 0..(128 * 1024 / 32) {
+        prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        block.extend_from_slice(format!("ldm-{i:06}-{prng:016x}\n").as_bytes());
+    }
+    let mut big = Vec::with_capacity(900 * 1024);
+    big.extend_from_slice(&block);
+    for i in 0..(600 * 1024 / 29) {
+        prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        big.extend_from_slice(format!("pad-{i:06}-{prng:016x}\n").as_bytes());
+    }
+    big.extend_from_slice(&block);
+
+    let wire_w18 = crate::common::codec::run_codec_chunked(&mut ZstdEncoder::with_level(CompressionLevel::Default).with_window_log(18), &big, 65536, 65536).unwrap();
+    let wire_ldm = crate::common::codec::run_codec_chunked(&mut ZstdEncoder::with_level(CompressionLevel::Default).with_large_window_log(24).with_long_distance_matching(true), &big, 65536, 65536).unwrap();
+    assert!(wire_ldm.len() + 32_768 < wire_w18.len(), "expected large-window LDM ({}) to beat window_log=18 ({}) by >32 KiB", wire_ldm.len(), wire_w18.len());
+    let dec = crate::common::codec::run_codec_chunked(&mut ZstdDecoder::with_max_window_bytes(16 * 1024 * 1024), &wire_ldm, 65536, 65536).unwrap();
+    assert_eq!(dec, big);
+
+    // Best level (>= 9, 2-position lazy match lookahead) roundtrip.
+    let sample = b"{\"service\":\"edge\",\"status\":200,\"headers\":{\"content-type\":\"application/json\"},\"ok\":true}\n".repeat(120);
+    let wire_best = crate::common::codec::run_codec_chunked(&mut ZstdEncoder::with_level(CompressionLevel::Best), &sample, 4096, 4096).unwrap();
+    let dec_best = crate::common::codec::run_codec_chunked(&mut ZstdDecoder::new(), &wire_best, 4096, 4096).unwrap();
+    assert_eq!(dec_best, sample);
+}

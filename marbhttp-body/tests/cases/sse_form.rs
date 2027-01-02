@@ -737,3 +737,40 @@ fn sse_writer_coalesced_vectored_single_call_and_direct_control_methods() {
     ref_enc.end_event(&mut ref_buf).unwrap();
     assert_eq!(w.into_inner().buf, ref_buf);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn std_form_writer_large_escaped_fields_stack_staged_single_pass() {
+    use marbhttp_body::form::{collect_form_bounded, FormConfig, FormDecoder, FormEncoder, FormError, FormWriteError, FormWriter};
+
+    let sizes = [64usize, 600, 2500, 10_000];
+    let mut fw = FormWriter::new(Vec::new(), FormEncoder::new());
+    let mut ref_enc = FormEncoder::new();
+    let mut ref_buf = Vec::new();
+    let mut expected = Vec::new();
+    for (idx, &sz) in sizes.iter().enumerate() {
+        let name = format!("field_{idx} & key");
+        let val = "hello world & 100% café! ".repeat((sz / 24) + 1);
+        let wn = fw.field(name.as_bytes(), val.as_bytes()).unwrap();
+        let rn = ref_enc.field(name.as_bytes(), val.as_bytes(), &mut ref_buf).unwrap();
+        assert_eq!(wn, rn);
+        expected.push((name.into_bytes(), val.into_bytes()));
+    }
+    let wire = fw.into_inner();
+    assert_eq!(wire, ref_buf);
+    let decoded = collect_form_bounded(&mut FormDecoder::new(FormConfig::new().with_max_total_bytes(65_536).with_max_value_bytes(32_768)), &wire, 65_536).unwrap();
+    assert_eq!(decoded, expected);
+
+    // Bounded FormWriter with large escaped field enforces policy atomically before writing any bytes.
+    let cfg = FormConfig::new().with_max_total_bytes(600).with_reject_nul(true).with_require_utf8(true);
+    let mut bfw = FormWriter::new(Vec::new(), FormEncoder::with_policy(cfg));
+    let big_val = b"hello world & more! ".repeat(40);
+    let mut with_nul = b"a ".repeat(200);
+    with_nul.push(0);
+    let mut with_bad_utf8 = b"a ".repeat(200);
+    with_bad_utf8.push(0xFF);
+    assert!(matches!(bfw.field(b"k", &big_val), Err(FormWriteError::Form(FormError::TotalBytesTooLarge))));
+    assert!(matches!(bfw.field(b"k", &with_nul), Err(FormWriteError::Form(FormError::NullByte))));
+    assert!(matches!(bfw.field(b"k", &with_bad_utf8), Err(FormWriteError::Form(FormError::InvalidUtf8))));
+    assert!(bfw.into_inner().is_empty());
+}

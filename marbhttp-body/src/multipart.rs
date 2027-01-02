@@ -3525,9 +3525,9 @@ impl<W, E: MultipartStreamEncoder> MultipartWriter<W, E> {
 }
 #[cfg(feature = "std")]
 impl<W: std::io::Write, E: MultipartStreamEncoder> MultipartWriter<W, E> {
-    fn flush_part(&mut self, f: impl FnOnce(&mut E, &mut crate::io::VecFlushSink<'_, W>) -> Result<usize, ME>) -> Result<MultipartPartWriter<'_, W, E>, MultipartWriteError> {
+    fn flush_part(&mut self, f: impl FnOnce(&mut E, &mut crate::io::StageSink<'_, 512>) -> Result<usize, ME>) -> Result<MultipartPartWriter<'_, W, E>, MultipartWriteError> {
         self.ensure_valid_boundary()?;
-        self.io.run_sink::<MultipartWriteError, _, _>(|s| f(&mut self.encoder, s))?;
+        self.io.run_staged::<MultipartWriteError, _, _>(|s| f(&mut self.encoder, s))?;
         Ok(MultipartPartWriter { writer: self })
     }
     #[doc = "Starts a generic multipart part and returns a borrowed [`MultipartPartWriter`] implementing [`std::io::Write`]."]
@@ -3568,35 +3568,28 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> MultipartWriter<W, E> {
     pub fn write_form_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), MultipartWriteError> {
         self.ensure_valid_boundary()?;
         let (w, scratch) = self.io.parts_mut();
-        scratch.clear();
-        self.encoder.start_form_part(name, None, None, [], scratch)?;
-        let res = if value.len() <= 256 {
-            if !value.is_empty() {
-                self.encoder.write_body(value, scratch)?;
+        let mut stage = crate::io::StageSink::<512>::new(scratch);
+        if let Err(e) = self.encoder.start_form_part(name, None, None, [], &mut stage) {
+            stage.discard();
+            return Err(MultipartWriteError::Multipart(e));
+        }
+        if value.len() <= 256 {
+            if !value.is_empty()
+                && let Err(e) = self.encoder.write_body(value, &mut stage)
+            {
+                stage.discard();
+                return Err(MultipartWriteError::Multipart(e));
             }
-            w.write_all(scratch).map_err(MultipartWriteError::Io)
-        } else {
-            self.encoder.write_body_with_prefix_vectored(scratch, value, w).map(|_| ())
-        };
-        scratch.clear();
+            return stage.finish(w).map_err(MultipartWriteError::Io);
+        }
+        let res = self.encoder.write_body_with_prefix_vectored(stage.as_slice(), value, w).map(|_| ());
+        stage.discard();
         res
     }
-    #[cold]
-    #[inline(never)]
-    fn finish_slow(&mut self) -> Result<(), MultipartWriteError> {
-        self.io.run_sink::<MultipartWriteError, _, _>(|s| self.encoder.finish(s))?;
-        Ok(())
-    }
-    #[inline(never)]
     fn finish_closing(&mut self) -> Result<(), MultipartWriteError> {
         self.ensure_valid_boundary()?;
-        let mut stack = [0u8; 96];
-        let mut sink = SliceSink::new(&mut stack);
-        match self.encoder.finish(&mut sink) {
-            Ok(_) => self.io.get_mut().write_all(sink.as_slice()).map_err(MultipartWriteError::Io),
-            Err(ME::SinkOverflow) => self.finish_slow(),
-            Err(e) => Err(MultipartWriteError::Multipart(e)),
-        }
+        self.io.run_staged::<MultipartWriteError, _, _>(|s| self.encoder.finish(s))?;
+        Ok(())
     }
     #[doc = "Writes the closing `--boundary--\\r\\n` delimiter and returns the underlying writer `W`."]
     pub fn finish(mut self) -> Result<W, MultipartWriteError> {

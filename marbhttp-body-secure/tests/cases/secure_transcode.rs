@@ -199,7 +199,7 @@ fn secure_transcode_rfc9842_dictionary_and_stacked_headers() {
     let dict_cfg = SecureTranscodeConfig::new().with_policy(TranscodePolicy::new().with_allow_dictionary_transcode(true));
     let req = TranscodeRequest::new().with_content_encoding(b"dcz").with_accept_encoding(b"gzip").with_available_dictionary(b":hash:");
     let dec = dict_cfg.negotiate_request(&req).unwrap();
-    assert_eq!(dec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Zstd, to: ContentEncoding::Gzip });
+    assert_eq!(dec.plan.action, TranscodeAction::Transcode { from: ContentEncoding::Dcz, to: ContentEncoding::Gzip });
     assert!(dec.add_vary_available_dictionary);
 
     let mut dcb_enc = DcbEncoder::new(br_dict.clone());
@@ -371,4 +371,59 @@ fn rfc9842_dcb_dcz_transcoding_guards_and_identity_header_fast_path() {
         let mut bad_dec = tcfg.transcoder_for_dcz(b"different-dictionary-bytes-for-negative-test", ContentEncoding::Identity, CompressionLevel::Fast).unwrap();
         assert!(run_all(&mut bad_dec, &dcz_wire).is_err());
     }
+}
+
+#[cfg(all(feature = "alloc", feature = "brotli", feature = "zstd"))]
+#[test]
+fn rfc9842_dcb_dcz_inbound_plain_decoder_rejected_and_negotiated_roundtrip() {
+    use marbhttp_body_secure::codec::{
+        BrotliSharedDictionary, CodecError, CompressionLevel, ContentEncoding, ContentEncodingDecoder, ContentEncodingEncoder, ContentTranscoder, DcbEncoder, DczEncoder, StreamCodec, TranscodeAction, TranscodePlan,
+        DCB_MAGIC, DCZ_MAGIC,
+    };
+    use marbhttp_body_secure::{SecureContentTranscoder, SecureTranscodeConfig, TranscodePolicy, TranscodeRequest};
+
+    // ContentEncoding parses dcb/dcz distinctly and plain codecs always reject them.
+    assert_eq!(ContentEncoding::from_token(b"dcb"), Ok(ContentEncoding::Dcb));
+    assert_eq!(ContentEncoding::from_token(b"dcz"), Ok(ContentEncoding::Dcz));
+    assert!(ContentEncoding::Dcb.is_dictionary() && ContentEncoding::Dcz.is_dictionary());
+    for enc in [ContentEncoding::Dcb, ContentEncoding::Dcz] {
+        assert_eq!(ContentEncodingDecoder::try_from_encoding(enc).unwrap_err(), CodecError::UnsupportedEncoding);
+        assert_eq!(ContentEncodingEncoder::try_new(enc).unwrap_err(), CodecError::UnsupportedEncoding);
+    }
+
+    let dict_bytes = b"wave128b-rfc9842-shared-dictionary-bytes-0123456789 ".repeat(16);
+    let payload = b"wave128b-rfc9842-shared-dictionary-bytes-0123456789 payload=ok ".repeat(16);
+    let br_dict = BrotliSharedDictionary::new(&dict_bytes).unwrap();
+    let tcfg = SecureTranscodeConfig::new().with_policy(TranscodePolicy::new().with_allow_dictionary_transcode(true));
+
+    // Negotiated inbound dcb/dcz plans MUST be rejected by plain from_plan() and succeed via explicit dictionary helpers.
+    for (ce, expected_from) in [(b"dcb".as_slice(), ContentEncoding::Dcb), (b"dcz".as_slice(), ContentEncoding::Dcz)] {
+        let req = TranscodeRequest::new().with_content_encoding(ce).with_accept_encoding(b"identity").with_available_dictionary(b":hash:");
+        let dec = tcfg.negotiate_request(&req).unwrap();
+        assert_eq!(dec.plan.action, TranscodeAction::Decode(expected_from));
+        assert_eq!(ContentTranscoder::from_plan(&dec.plan, CompressionLevel::Fast).unwrap_err(), CodecError::UnsupportedEncoding);
+        assert_eq!(SecureContentTranscoder::from_plan(&dec.plan, CompressionLevel::Fast, tcfg).unwrap_err(), CodecError::UnsupportedEncoding);
+    }
+
+    // End-to-end negotiated dcb -> identity and dcz -> identity via transcoder_for_plan_with_dcb/dcz.
+    let mut dcb_wire = alloc::vec![0u8; payload.len() + 512];
+    let n = DcbEncoder::new(br_dict.clone()).process(&payload, &mut dcb_wire, true).unwrap().produced;
+    dcb_wire.truncate(n);
+    assert_eq!(&dcb_wire[..4], &DCB_MAGIC);
+    let dcb_req = TranscodeRequest::new().with_content_encoding(b"dcb").with_accept_encoding(b"identity").with_available_dictionary(b":hash:");
+    let dcb_plan: TranscodePlan = tcfg.negotiate_request(&dcb_req).unwrap().plan;
+    let mut dcb_tx = tcfg.transcoder_for_plan_with_dcb(&dcb_plan, br_dict, CompressionLevel::Fast).unwrap();
+    let mut out = alloc::vec![0u8; payload.len() + 64];
+    let dp = dcb_tx.process(&dcb_wire, &mut out, true).unwrap();
+    assert!(dp.finished && &out[..dp.produced] == payload.as_slice());
+
+    let mut dcz_wire = alloc::vec![0u8; payload.len() + 512];
+    let dn = DczEncoder::new(&dict_bytes).unwrap().process(&payload, &mut dcz_wire, true).unwrap().produced;
+    dcz_wire.truncate(dn);
+    assert_eq!(&dcz_wire[..8], &DCZ_MAGIC);
+    let dcz_req = TranscodeRequest::new().with_content_encoding(b"dcz").with_accept_encoding(b"identity").with_available_dictionary(b":hash:");
+    let dcz_plan: TranscodePlan = tcfg.negotiate_request(&dcz_req).unwrap().plan;
+    let mut dcz_tx = tcfg.transcoder_for_plan_with_dcz(&dcz_plan, &dict_bytes, CompressionLevel::Fast).unwrap();
+    let zp = dcz_tx.process(&dcz_wire, &mut out, true).unwrap();
+    assert!(zp.finished && &out[..zp.produced] == payload.as_slice());
 }

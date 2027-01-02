@@ -51,8 +51,10 @@ impl AllowedEncodings {
     const DEFLATE_BIT: u8 = 1 << 2;
     const ZSTD_BIT: u8 = 1 << 3;
     const BR_BIT: u8 = 1 << 4;
-    const ALL_BITS: u8 = Self::IDENTITY_BIT | Self::GZIP_BIT | Self::DEFLATE_BIT | Self::ZSTD_BIT | Self::BR_BIT;
-    /// Allows all built-in `Content-Encoding` algorithms (`identity`, `gzip`, `deflate`, `zstd`, `br`).
+    const DCB_BIT: u8 = 1 << 5;
+    const DCZ_BIT: u8 = 1 << 6;
+    const ALL_BITS: u8 = Self::IDENTITY_BIT | Self::GZIP_BIT | Self::DEFLATE_BIT | Self::ZSTD_BIT | Self::BR_BIT | Self::DCB_BIT | Self::DCZ_BIT;
+    /// Allows all built-in `Content-Encoding` algorithms (`identity`, `gzip`, `deflate`, `zstd`, `br`, `dcb`, `dcz`).
     pub const fn all() -> Self {
         Self(Self::ALL_BITS)
     }
@@ -63,10 +65,10 @@ impl AllowedEncodings {
             bits |= Self::GZIP_BIT | Self::DEFLATE_BIT;
         }
         if cfg!(feature = "zstd") {
-            bits |= Self::ZSTD_BIT;
+            bits |= Self::ZSTD_BIT | Self::DCZ_BIT;
         }
         if cfg!(feature = "brotli") {
-            bits |= Self::BR_BIT;
+            bits |= Self::BR_BIT | Self::DCB_BIT;
         }
         Self(bits)
     }
@@ -105,6 +107,14 @@ impl AllowedEncodings {
     pub const fn with_br(self, allow: bool) -> Self {
         self.set_bit(Self::BR_BIT, allow)
     }
+    /// Enables or disables RFC 9842 `dcb` (Dictionary-Compressed Brotli).
+    pub const fn with_dcb(self, allow: bool) -> Self {
+        self.set_bit(Self::DCB_BIT, allow)
+    }
+    /// Enables or disables RFC 9842 `dcz` (Dictionary-Compressed Zstandard).
+    pub const fn with_dcz(self, allow: bool) -> Self {
+        self.set_bit(Self::DCZ_BIT, allow)
+    }
     /// Returns `true` if `enc` is permitted by this allowlist in O(1) time.
     pub const fn allows(self, enc: ContentEncoding) -> bool {
         let bit = match enc {
@@ -113,11 +123,13 @@ impl AllowedEncodings {
             ContentEncoding::Deflate => Self::DEFLATE_BIT,
             ContentEncoding::Zstd => Self::ZSTD_BIT,
             ContentEncoding::Br => Self::BR_BIT,
+            ContentEncoding::Dcb => Self::DCB_BIT,
+            ContentEncoding::Dcz => Self::DCZ_BIT,
         };
         (self.0 & bit) != 0
     }
 }
-/// Supported HTTP `Content-Encoding` coding tokens (RFC 9110 §8.4).
+/// Supported HTTP `Content-Encoding` coding tokens (RFC 9110 §8.4 and RFC 9842).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContentEncoding {
@@ -131,6 +143,10 @@ pub enum ContentEncoding {
     Zstd,
     /// RFC 7932 Brotli compression (`br`).
     Br,
+    /// RFC 9842 §4 Dictionary-Compressed Brotli (`dcb`).
+    Dcb,
+    /// RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`).
+    Dcz,
 }
 impl ContentEncoding {
     /// Parses a single trimmed `Content-Encoding` coding token case-insensitively.
@@ -145,11 +161,15 @@ impl ContentEncoding {
             Ok(Self::Zstd)
         } else if token.eq_ignore_ascii_case(b"br") {
             Ok(Self::Br)
+        } else if token.eq_ignore_ascii_case(b"dcb") {
+            Ok(Self::Dcb)
+        } else if token.eq_ignore_ascii_case(b"dcz") {
+            Ok(Self::Dcz)
         } else {
             Err(CE::UnsupportedEncoding)
         }
     }
-    /// Returns the canonical lowercase HTTP `Content-Encoding` token (`"identity"`, `"gzip"`, `"deflate"`, `"zstd"`, or `"br"`).
+    /// Returns the canonical lowercase HTTP `Content-Encoding` token (`"identity"`, `"gzip"`, `"deflate"`, `"zstd"`, `"br"`, `"dcb"`, or `"dcz"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Identity => "identity",
@@ -157,6 +177,8 @@ impl ContentEncoding {
             Self::Deflate => "deflate",
             Self::Zstd => "zstd",
             Self::Br => "br",
+            Self::Dcb => "dcb",
+            Self::Dcz => "dcz",
         }
     }
     /// Returns the `Content-Encoding` header value to emit on HTTP responses, or `None` for [`Self::Identity`].
@@ -167,13 +189,17 @@ impl ContentEncoding {
             Some(self.as_str())
         }
     }
+    /// Returns `true` if this encoding requires an RFC 9842 negotiated shared dictionary (`dcb` or `dcz`).
+    pub const fn is_dictionary(self) -> bool {
+        matches!(self, Self::Dcb | Self::Dcz)
+    }
     /// Returns `true` if this encoding is compiled into the current crate build (`identity` is always supported).
     pub const fn is_supported(self) -> bool {
         match self {
             Self::Identity => true,
             Self::Gzip | Self::Deflate => cfg!(feature = "deflate"),
-            Self::Zstd => cfg!(feature = "zstd"),
-            Self::Br => cfg!(feature = "brotli"),
+            Self::Zstd | Self::Dcz => cfg!(feature = "zstd"),
+            Self::Br | Self::Dcb => cfg!(feature = "brotli"),
         }
     }
 }
@@ -4004,10 +4030,8 @@ mod inflate {
         layers.reverse();
         Ok(layers)
     }
-    #[cfg(not(all(feature = "deflate", feature = "brotli", feature = "zstd")))]
     #[derive(Clone, Copy, Debug)]
     pub(super) struct UnsupportedCodec(pub(super) ContentEncoding);
-    #[cfg(not(all(feature = "deflate", feature = "brotli", feature = "zstd")))]
     impl StreamCodec for UnsupportedCodec {
         fn process(&mut self, _input: &[u8], _output: &mut [u8], _is_eof: bool) -> Result<CodecProgress, CE> {
             Err(CE::UnsupportedEncoding)
@@ -4029,7 +4053,6 @@ mod inflate {
                 $e::Zstd(c) => c.$method($($arg),*),
                 #[cfg(feature = "brotli")]
                 $e::Br(c) => c.$method($($arg),*),
-                #[cfg(not(all(feature = "deflate", feature = "brotli", feature = "zstd")))]
                 $e::Unsupported(c) => c.$method($($arg),*),
             }
         };
@@ -4046,7 +4069,6 @@ mod inflate {
         Zstd(Box<super::ZstdDecoder>),
         #[cfg(feature = "brotli")]
         Br(Box<super::BrotliDecoder>),
-        #[cfg(not(all(feature = "deflate", feature = "brotli", feature = "zstd")))]
         Unsupported(UnsupportedCodec),
     }
     const _: () = assert!(core::mem::size_of::<LayerCodec>() <= 16);
@@ -4062,7 +4084,6 @@ mod inflate {
                 ContentEncoding::Zstd => Some(Self::Zstd(Box::new(super::ZstdDecoder::with_max_window_bytes(_max_zstd_window_bytes)))),
                 #[cfg(feature = "brotli")]
                 ContentEncoding::Br => Some(Self::Br(Box::new(super::BrotliDecoder::with_max_window_bytes(_max_brotli_window_bytes)))),
-                #[cfg(not(all(feature = "deflate", feature = "brotli", feature = "zstd")))]
                 other => Some(Self::Unsupported(UnsupportedCodec(other))),
             }
         }
@@ -4258,21 +4279,21 @@ mod inflate {
         pub fn from_encoding(encoding: ContentEncoding) -> Self {
             Self::build(&[encoding], &DecoderPolicy::with_max_depth(DEFAULT_MAX_ENCODING_DEPTH))
         }
-        /// Builds a streaming decoder directly from a single typed [`ContentEncoding`], returning `Err(CodecError::UnsupportedEncoding)` if the encoding's crate feature is disabled.
+        /// Builds a streaming decoder directly from a single typed [`ContentEncoding`], returning `Err(CodecError::UnsupportedEncoding)` if the encoding's crate feature is disabled or requires a dictionary (`dcb`/`dcz`).
         pub fn try_from_encoding(encoding: ContentEncoding) -> Result<Self, CE> {
-            bail_if!(!encoding.is_supported(), CE::UnsupportedEncoding);
+            bail_if!(!encoding.is_supported() || encoding.is_dictionary(), CE::UnsupportedEncoding);
             Ok(Self::from_encoding(encoding))
         }
         #[doc(hidden)]
         pub fn from_encoding_outer_guarded_with_policy(
             encoding: ContentEncoding, max_depth: usize, guard: DecompressionGuardConfig, allowed: AllowedEncodings, max_gzip_header_bytes: usize, max_zstd_window_bytes: usize, max_brotli_window_bytes: usize,
         ) -> Result<Self, CE> {
-            bail_if!(!allowed.allows(encoding) || !encoding.is_supported(), CE::UnsupportedEncoding);
+            bail_if!(!allowed.allows(encoding) || !encoding.is_supported() || encoding.is_dictionary(), CE::UnsupportedEncoding);
             bail_if!(encoding != ContentEncoding::Identity && max_depth == 0, CE::EncodingDepthExceeded);
             Ok(Self::build(&[encoding], &DecoderPolicy { max_depth, guard_cfg: Some(guard), allowed, max_gzip_header_bytes, max_zstd_window_bytes, max_brotli_window_bytes, outer_guarded: true }))
         }
         fn parse_and_build(content_encoding: &[u8], policy: &DecoderPolicy) -> Result<(Option<ContentEncoding>, Self), CE> {
-            let allowed = policy.allowed.intersect(AllowedEncodings::supported());
+            let allowed = policy.allowed.intersect(AllowedEncodings::supported()).with_dcb(false).with_dcz(false);
             if policy.max_depth <= 4 {
                 let (mut inline, mut count) = ([ContentEncoding::Identity; 4], 0usize);
                 parse_content_encoding_with(content_encoding, policy.max_depth, allowed, |enc| (inline[count], count) = (enc, count + 1))?;
@@ -4298,10 +4319,10 @@ mod inflate {
         pub fn from_encodings(encodings: &[ContentEncoding]) -> Self {
             Self::build(encodings, &DecoderPolicy::with_max_depth(DEFAULT_MAX_ENCODING_DEPTH))
         }
-        /// Builds a streaming decoder from an explicit slice of [`ContentEncoding`] values in decode order, returning `Err(CodecError::UnsupportedEncoding)` if any layer's crate feature is disabled.
+        /// Builds a streaming decoder from an explicit slice of [`ContentEncoding`] values in decode order, returning `Err(CodecError::UnsupportedEncoding)` if any layer's crate feature is disabled or requires a dictionary.
         pub fn try_from_encodings(encodings: &[ContentEncoding]) -> Result<Self, CE> {
             for &enc in encodings {
-                bail_if!(!enc.is_supported(), CE::UnsupportedEncoding);
+                bail_if!(!enc.is_supported() || enc.is_dictionary(), CE::UnsupportedEncoding);
             }
             Ok(Self::from_encodings(encodings))
         }
@@ -5357,6 +5378,18 @@ mod deflate_enc {
             }
             self.finish_drain(output, out_pos, in_pos)
         }
+        fn emit_tiny_fixed_block(&mut self, tail: &[u8], output: &mut [u8], out_pos: usize, consumed: usize) -> CodecProgress {
+            put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
+            for &b in self.win.iter().chain(tail.iter()) {
+                let s = usize::from(b);
+                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.codes[s]), FIXED_LITLEN.lens[s]);
+            }
+            put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.codes[256]), FIXED_LITLEN.lens[256]);
+            self.flush_bits();
+            self.win.clear();
+            self.finished_encoding = true;
+            self.finish_drain(output, out_pos, consumed)
+        }
     }
     impl StreamCodec for DeflateEncoder {
         fn process(&mut self, input: &[u8], output: &mut [u8], is_eof: bool) -> Result<CodecProgress, CE> {
@@ -5385,16 +5418,7 @@ mod deflate_enc {
                     return Ok(CodecProgress { consumed: input.len(), produced: out_pos, finished: false });
                 }
                 if is_eof && total < MIN_MATCH {
-                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
-                    for &b in self.win.iter().chain(input.iter()) {
-                        let s = usize::from(b);
-                        put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.codes[s]), FIXED_LITLEN.lens[s]);
-                    }
-                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.codes[256]), FIXED_LITLEN.lens[256]);
-                    self.flush_bits();
-                    self.win.clear();
-                    self.finished_encoding = true;
-                    return Ok(self.finish_drain(output, out_pos, input.len()));
+                    return Ok(self.emit_tiny_fixed_block(input, output, out_pos, input.len()));
                 }
                 if is_eof && total <= (u32::MAX as usize) - 1024 && (total <= 65_536 || output.len() >= total / 2) {
                     let written = if self.win.is_empty() {
@@ -5417,15 +5441,8 @@ mod deflate_enc {
                     return Ok(CodecProgress { consumed: input.len(), produced: out_pos, finished });
                 }
             } else if self.end == 0 && self.pos == 0 && is_eof && input.len() < MIN_MATCH {
-                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
-                for &b in input {
-                    let s = usize::from(b);
-                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.codes[s]), FIXED_LITLEN.lens[s]);
-                }
-                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.codes[256]), FIXED_LITLEN.lens[256]);
-                self.flush_bits();
-                self.finished_encoding = true;
-                return Ok(self.finish_drain(output, out_pos, input.len()));
+                self.win.clear();
+                return Ok(self.emit_tiny_fixed_block(input, output, out_pos, input.len()));
             }
             self.materialize_buffered_to_lz77(output.len().max(input.len() / 2 + 1024));
             let out_limit = output.len().max(4096);
@@ -5782,7 +5799,6 @@ mod deflate {
         Zstd(super::ZstdEncoder),
         #[cfg(feature = "brotli")]
         Br(super::BrotliEncoder),
-        #[cfg(not(all(feature = "deflate", feature = "brotli", feature = "zstd")))]
         Unsupported(super::inflate::UnsupportedCodec),
     }
     /// Dynamic outbound streaming `Content-Encoding` encoder supporting `identity`, `gzip`, `deflate`, `zstd`, and `br` behind a single concrete [`StreamCodec`] type.
@@ -5797,13 +5813,13 @@ mod deflate {
         pub fn new(encoding: ContentEncoding) -> Self {
             Self::with_level(encoding, CompressionLevel::Default)
         }
-        /// Creates a new outbound encoder for `encoding` using [`CompressionLevel::Default`], returning `Err(CodecError::UnsupportedEncoding)` if the encoding's crate feature is disabled.
+        /// Creates a new outbound encoder for `encoding` using [`CompressionLevel::Default`], returning `Err(CodecError::UnsupportedEncoding)` if the encoding's crate feature is disabled or requires a dictionary.
         pub fn try_new(encoding: ContentEncoding) -> Result<Self, CE> {
             Self::try_with_level(encoding, CompressionLevel::Default)
         }
-        /// Creates a new outbound encoder for `encoding` with the given [`CompressionLevel`], returning `Err(CodecError::UnsupportedEncoding)` if the encoding's crate feature is disabled.
+        /// Creates a new outbound encoder for `encoding` with the given [`CompressionLevel`], returning `Err(CodecError::UnsupportedEncoding)` if the encoding's crate feature is disabled or requires a dictionary (`dcb`/`dcz`).
         pub fn try_with_level(encoding: ContentEncoding, level: CompressionLevel) -> Result<Self, CE> {
-            bail_if!(!encoding.is_supported(), CE::UnsupportedEncoding);
+            bail_if!(!encoding.is_supported() || encoding.is_dictionary(), CE::UnsupportedEncoding);
             Ok(Self::with_level(encoding, level))
         }
         /// Creates a new outbound encoder for `encoding` with the given [`CompressionLevel`].
@@ -5818,7 +5834,6 @@ mod deflate {
                 ContentEncoding::Zstd => EncoderInner::Zstd(super::ZstdEncoder::with_level(_level)),
                 #[cfg(feature = "brotli")]
                 ContentEncoding::Br => EncoderInner::Br(super::BrotliEncoder::with_level(_level)),
-                #[cfg(not(all(feature = "deflate", feature = "brotli", feature = "zstd")))]
                 other => EncoderInner::Unsupported(super::inflate::UnsupportedCodec(other)),
             };
             Self { inner }
@@ -5843,7 +5858,6 @@ mod deflate {
                 EncoderInner::Zstd(_) => ContentEncoding::Zstd,
                 #[cfg(feature = "brotli")]
                 EncoderInner::Br(_) => ContentEncoding::Br,
-                #[cfg(not(all(feature = "deflate", feature = "brotli", feature = "zstd")))]
                 EncoderInner::Unsupported(u) => u.0,
             }
         }
