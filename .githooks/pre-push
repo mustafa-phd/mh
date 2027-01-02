@@ -39,38 +39,6 @@ check_standards_compliance() {
     bash scripts/verify_guardrails.sh --strict-provenance --skip-aarch64
 }
 
-check_rustfmt_fuzz() {
-    rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs || return $?
-    rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
-}
-
-check_rustfmt_competitors() {
-    (
-        _comp_rc=0
-        _comp_list="$(mktemp "${TMPDIR:-/tmp}/mh_comp_rs.XXXXXX")"
-        trap 'rm -f "$_comp_list"' EXIT INT TERM
-        git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs' > "$_comp_list"
-        while IFS= read -r _comp_rs; do
-            [ -f "$_comp_rs" ] || continue
-            if ! rustfmt --config-path rustfmt.toml --edition 2024 < "$_comp_rs" | diff -u "$_comp_rs" - >&2; then
-                printf '[pre-push] FAILED: rustfmt drift in %s\n' "$_comp_rs" >&2
-                _comp_rc=1
-            fi
-        done < "$_comp_list"
-        exit "$_comp_rc"
-    )
-}
-
-check_build_fuzz() {
-    cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/fuzz" --all-targets || return $?
-    cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${TARGET_DIR}/root-fuzz" --all-targets
-}
-
-check_clippy_fuzz() {
-    cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings || return $?
-    cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/root-fuzz" --all-targets -- -D warnings
-}
-
 run_step check_lockfile
 run_step check_standards_compliance
 run_step bash scripts/test_debug_fast.sh
@@ -94,47 +62,7 @@ run_step cargo clippy --no-deps -p bench --all-features --all-targets -- -D warn
 run_step cargo clippy --no-deps -p marbhttp-h3 --features "$H3_QUINN_FEATURES" --all-targets -- -D warnings
 run_step cargo test -p marbhttp-h3 --features "$H3_QUINN_FEATURES" --lib --tests
 run_step mh_run_header_simd_matrix pre-push "$TARGET_DIR"
-case "$(uname -m)" in
-    aarch64|arm64) ;;
-    *)
-        _arm_target=0
-        if mh_has_aarch64_target; then
-            _arm_target=1
-        fi
-        _arm_qemu="$(mh_resolve_qemu_aarch64_bin 2>/dev/null || true)"
-        _arm_cc=0
-        if mh_has_aarch64_linker; then
-            _arm_cc=1
-        fi
-        if [ "$_arm_target" -eq 1 ]; then
-            run_step env RUSTFLAGS="-D warnings" cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header --target-dir "${TARGET_DIR}/simd-aarch64"
-        else
-            if [ "${STRICT_AARCH64:-0}" = "1" ]; then
-                printf '[pre-push] FAILED: STRICT_AARCH64=1 requires rustup target aarch64-unknown-linux-gnu (install: rustup target add aarch64-unknown-linux-gnu)\n' >&2
-                exit 1
-            fi
-            printf '%s %s\n' \
-                '[pre-push] WARNING: rustup target aarch64-unknown-linux-gnu is not installed; skipping `cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header`' \
-                '(install: rustup target add aarch64-unknown-linux-gnu; set STRICT_AARCH64=1 to enforce)' >&2
-        fi
-        if [ "$_arm_target" -eq 1 ] && [ "$_arm_cc" -eq 1 ] && [ -n "$_arm_qemu" ]; then
-            run_step env \
-                CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-                CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$_arm_qemu" \
-                RUSTFLAGS="-D warnings" \
-                cargo test --release -p marbhttp-header --tests --target aarch64-unknown-linux-gnu --target-dir "${TARGET_DIR}/simd-aarch64"
-        elif [ "$_arm_target" -eq 1 ]; then
-            _arm_missing=""
-            [ "$_arm_cc" -eq 1 ] || _arm_missing="${_arm_missing:+${_arm_missing}, }aarch64-linux-gnu-gcc"
-            [ -n "$_arm_qemu" ] || _arm_missing="${_arm_missing:+${_arm_missing}, }qemu-aarch64"
-            if [ "${STRICT_AARCH64:-0}" = "1" ]; then
-                printf '[pre-push] FAILED: STRICT_AARCH64=1 requires aarch64 NEON tests (missing: %s)\n' "$_arm_missing" >&2
-                exit 1
-            fi
-            printf '[pre-push] WARNING: skipping aarch64 NEON test execution (missing: %s; install: apt install gcc-aarch64-linux-gnu qemu-user; set STRICT_AARCH64=1 to enforce)\n' "$_arm_missing" >&2
-        fi
-        ;;
-esac
+run_step mh_run_aarch64_neon_gate pre-push "${TARGET_DIR}/simd-aarch64"
 run_step bash scripts/miri_verify.sh --check-targets
 if rustup toolchain list 2>/dev/null | grep -q '^nightly' && cargo +nightly miri --version >/dev/null 2>&1; then
     run_step bash scripts/miri_verify.sh --quick
@@ -163,7 +91,8 @@ if [ "$competitor_test_count" -eq 0 ]; then
     exit 1
 fi
 run_step python3 -B -m unittest bench/competitors_ext/test_merge_report.py
-run_step check_rustfmt_competitors
-run_step check_rustfmt_fuzz
-run_step check_build_fuzz
-run_step check_clippy_fuzz
+run_step mh_check_rustfmt_competitors pre-push
+run_step mh_check_rustfmt_fuzz
+run_step mh_check_build_fuzz "$TARGET_DIR"
+run_step mh_check_clippy_fuzz "$TARGET_DIR"
+run_step mh_run_fuzz_corpus_smoke "$TARGET_DIR"

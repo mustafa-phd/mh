@@ -73,10 +73,54 @@ gate_bench_feature_args() {
     done
 }
 
-# Runs a deterministic fixed-iteration HTTP/1.1 keep-alive workload against a
-# local `httpbin_mh` binary, writing schema_version=1 benchmark JSON to `json_out`.
-# When `perf_csv_out` is non-empty, wraps the `httpbin_mh` server under `perf stat`.
-gate_run_httpbin_workload() {
+# Averages multiple `perf stat -x ,` CSV files into a single `perf stat -x ,`
+# CSV file, preserving event order and hybrid PMU rows while ignoring
+# `<not counted>` / `<not supported>` when any repetition has a numeric value.
+gate_average_perf_csvs() {
+    local out_csv="$1"
+    shift
+    python3 -B - "$out_csv" "$@" <<'PY'
+import sys
+
+out_path = sys.argv[1]
+csv_paths = sys.argv[2:]
+order = []
+meta = {}
+nums = {}
+fallback = {}
+
+for path in csv_paths:
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 3:
+                continue
+            ev = parts[2]
+            if ev not in meta:
+                order.append(ev)
+                meta[ev] = (parts[1], parts[3] if len(parts) > 3 else "", parts[4] if len(parts) > 4 else "")
+                nums[ev] = []
+            try:
+                nums[ev].append(float(parts[0]))
+            except ValueError:
+                fallback.setdefault(ev, parts[0])
+
+with open(out_path, "w", encoding="utf-8") as out:
+    for ev in order:
+        unit, running, pct = meta[ev]
+        if nums[ev]:
+            avg = sum(nums[ev]) / len(nums[ev])
+            val_str = f"{avg:.6f}"
+        else:
+            val_str = fallback.get(ev, "<not counted>")
+        out.write(f"{val_str},{unit},{ev},{running},{pct}\n")
+PY
+}
+
+_gate_run_httpbin_workload_once() {
     local bin_path="$1"
     local iters="$2"
     local json_out="$3"
@@ -196,6 +240,46 @@ else:
 PY
         _cleanup_httpbin
     )
+}
+
+# Runs a deterministic fixed-iteration HTTP/1.1 keep-alive workload against a
+# local `httpbin_mh` binary, writing schema_version=1 benchmark JSON to `json_out`.
+# When `perf_csv_out` is non-empty, wraps the `httpbin_mh` server under `perf stat`
+# and repeats `repeat` times (averaging per-event counts into `perf_csv_out`).
+gate_run_httpbin_workload() {
+    local bin_path="$1"
+    local iters="$2"
+    local json_out="$3"
+    local perf_csv_out="${4:-}"
+    local perf_events="${5:-cycles,instructions,L1-dcache-load-misses,branch-misses,LLC-load-misses}"
+    local prof_file="${6:-}"
+    local repeat="${7:-1}"
+
+    if [ "$repeat" -le 1 ] || [ -z "$perf_csv_out" ]; then
+        local rep=1
+        while [ "$rep" -le "$repeat" ]; do
+            _gate_run_httpbin_workload_once "$bin_path" "$iters" "$json_out" "$perf_csv_out" "$perf_events" "$prof_file"
+            rep=$((rep + 1))
+        done
+        return 0
+    fi
+
+    local rep_dir rep=1
+    local rep_csvs=()
+    rep_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_httpbin_rep.XXXXXX")"
+    while [ "$rep" -le "$repeat" ]; do
+        local rep_csv="${rep_dir}/rep_${rep}.csv"
+        if ! _gate_run_httpbin_workload_once "$bin_path" "$iters" "$json_out" "$rep_csv" "$perf_events" "$prof_file"; then
+            rm -rf "$rep_dir"
+            return 1
+        fi
+        rep_csvs+=("$rep_csv")
+        rep=$((rep + 1))
+    done
+    gate_average_perf_csvs "$perf_csv_out" "${rep_csvs[@]}"
+    local rc=$?
+    rm -rf "$rep_dir"
+    return "$rc"
 }
 
 # Ensures `-C target-cpu=native` is enabled for hardware/PGO benchmark builds

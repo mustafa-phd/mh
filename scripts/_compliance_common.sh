@@ -462,6 +462,35 @@ mh_kani_count_verified() {
     printf '%s\n' "${_cnt:-0}"
 }
 
+mh_run_kani_packages() {
+    _tag="${1:-compliance}"
+    _log_to_stderr="${2:-0}"
+    MH_KANI_TOTAL_VERIFIED=0
+    MH_KANI_PKG_SUMMARY=""
+    MH_KANI_FAILED_PKG=""
+    for _kani_pkg in $(mh_list_kani_packages); do
+        [ -n "$_kani_pkg" ] || continue
+        _kani_out="$(cargo kani -p "$_kani_pkg")" || {
+            MH_KANI_FAILED_PKG="$_kani_pkg"
+            return 1
+        }
+        if [ "$_log_to_stderr" = "1" ]; then
+            printf '%s\n' "$_kani_out" >&2
+        else
+            printf '%s\n' "$_kani_out"
+        fi
+        _kani_verified="$(mh_kani_count_verified "$_kani_out")"
+        if [ "${_kani_verified:-0}" -lt 1 ]; then
+            MH_KANI_FAILED_PKG="$_kani_pkg"
+            printf '[%s] ERROR: cargo kani -p %s verified 0 proof harnesses; refusing hollow pass.\n' "$_tag" "$_kani_pkg" >&2
+            return 2
+        fi
+        MH_KANI_TOTAL_VERIFIED=$((MH_KANI_TOTAL_VERIFIED + _kani_verified))
+        MH_KANI_PKG_SUMMARY="${MH_KANI_PKG_SUMMARY:+${MH_KANI_PKG_SUMMARY}, }${_kani_verified} in ${_kani_pkg}"
+    done
+    return 0
+}
+
 mh_has_aarch64_target() {
     command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx 'aarch64-unknown-linux-gnu'
 }
@@ -482,6 +511,79 @@ mh_has_aarch64_linker() {
     command -v aarch64-linux-gnu-gcc >/dev/null 2>&1
 }
 
+mh_missing_aarch64_qemu_prereqs() {
+    _has_target=0
+    if mh_has_aarch64_target; then
+        _has_target=1
+    fi
+    _has_cc=0
+    if mh_has_aarch64_linker; then
+        _has_cc=1
+    fi
+    _qemu_bin="$(mh_resolve_qemu_aarch64_bin 2>/dev/null || true)"
+    _missing=""
+    [ "$_has_target" -eq 1 ] || _missing="${_missing:+${_missing}, }rustup target aarch64-unknown-linux-gnu"
+    [ "$_has_cc" -eq 1 ] || _missing="${_missing:+${_missing}, }aarch64-linux-gnu-gcc"
+    [ -n "$_qemu_bin" ] || _missing="${_missing:+${_missing}, }qemu-aarch64/qemu-aarch64-static"
+    printf '%s\n' "$_missing"
+}
+
+mh_run_aarch64_cross_check() {
+    _target_dir="${1:-${CARGO_TARGET_DIR:-target}/simd-aarch64}"
+    RUSTFLAGS="-D warnings" cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header --target-dir "$_target_dir"
+}
+
+mh_run_aarch64_qemu_tests() {
+    _target_dir="${1:-${CARGO_TARGET_DIR:-target}/simd-aarch64}"
+    _qemu_bin="${2:-$(mh_resolve_qemu_aarch64_bin 2>/dev/null || true)}"
+    [ -n "$_qemu_bin" ] || return 1
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$_qemu_bin" \
+    RUSTFLAGS="-D warnings" \
+        cargo test --release -p marbhttp-header --tests --target aarch64-unknown-linux-gnu --target-dir "$_target_dir"
+}
+
+mh_run_aarch64_neon_gate() {
+    _tag="${1:-compliance}"
+    _target_dir="${2:-${CARGO_TARGET_DIR:-target}/simd-aarch64}"
+    _strict="${3:-${STRICT_AARCH64:-0}}"
+    case "$(uname -m)" in
+        aarch64|arm64) return 0 ;;
+    esac
+    _arm_target=0
+    if mh_has_aarch64_target; then
+        _arm_target=1
+    fi
+    _arm_qemu="$(mh_resolve_qemu_aarch64_bin 2>/dev/null || true)"
+    _arm_cc=0
+    if mh_has_aarch64_linker; then
+        _arm_cc=1
+    fi
+    if [ "$_arm_target" -eq 1 ]; then
+        printf '[%s] aarch64-unknown-linux-gnu cross-compile check (marbhttp-header)\n' "$_tag"
+        mh_run_aarch64_cross_check "$_target_dir" || return $?
+    else
+        if [ "$_strict" = "1" ]; then
+            printf '[%s] FAILED: STRICT_AARCH64=1 requires rustup target aarch64-unknown-linux-gnu (install: rustup target add aarch64-unknown-linux-gnu)\n' "$_tag" >&2
+            return 1
+        fi
+        printf '%s %s\n' \
+            "[${_tag}] WARNING: rustup target aarch64-unknown-linux-gnu is not installed; skipping aarch64 cross-check" \
+            '(install: rustup target add aarch64-unknown-linux-gnu; set STRICT_AARCH64=1 to enforce)' >&2
+    fi
+    if [ "$_arm_target" -eq 1 ] && [ "$_arm_cc" -eq 1 ] && [ -n "$_arm_qemu" ]; then
+        printf '[%s] aarch64 NEON tests via %s (marbhttp-header)\n' "$_tag" "$_arm_qemu"
+        mh_run_aarch64_qemu_tests "$_target_dir" "$_arm_qemu" || return $?
+    elif [ "$_arm_target" -eq 1 ]; then
+        _arm_missing="$(mh_missing_aarch64_qemu_prereqs)"
+        if [ "$_strict" = "1" ]; then
+            printf '[%s] FAILED: STRICT_AARCH64=1 requires aarch64 NEON tests (missing: %s)\n' "$_tag" "$_arm_missing" >&2
+            return 1
+        fi
+        printf '[%s] WARNING: skipping aarch64 NEON test execution (missing: %s; install: apt install gcc-aarch64-linux-gnu qemu-user; set STRICT_AARCH64=1 to enforce)\n' "$_tag" "$_arm_missing" >&2
+    fi
+}
+
 mh_missing_quiche_build_tools() {
     _missing=""
     for _tool in cmake clang perl go; do
@@ -490,6 +592,75 @@ mh_missing_quiche_build_tools() {
         fi
     done
     printf '%s\n' "$_missing"
+}
+
+mh_check_rustfmt_competitors() {
+    _tag="${1:-compliance}"
+    (
+        _comp_rc=0
+        _comp_list="$(mktemp "${TMPDIR:-/tmp}/mh_comp_rs.XXXXXX")"
+        trap 'rm -f "$_comp_list"' EXIT INT TERM
+        git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs' > "$_comp_list"
+        while IFS= read -r _comp_rs; do
+            [ -f "$_comp_rs" ] || continue
+            if ! rustfmt --config-path rustfmt.toml --edition 2024 < "$_comp_rs" | diff -u "$_comp_rs" - >&2; then
+                printf '[%s] FAILED: rustfmt drift in %s\n' "$_tag" "$_comp_rs" >&2
+                _comp_rc=1
+            fi
+        done < "$_comp_list"
+        exit "$_comp_rc"
+    )
+}
+
+mh_check_rustfmt_fuzz() {
+    rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs || return $?
+    find fuzz -path fuzz/target -prune -o -name '*.rs' -type f -exec rustfmt --config-path rustfmt.toml --edition 2024 --check {} +
+}
+
+mh_check_build_fuzz() {
+    _target_dir="${1:-${CARGO_TARGET_DIR:-target}}"
+    _target_dir="${_target_dir%/}"
+    cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir "${_target_dir}/fuzz" --all-targets || return $?
+    cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${_target_dir}/root-fuzz" --all-targets
+}
+
+mh_check_clippy_fuzz() {
+    _target_dir="${1:-${CARGO_TARGET_DIR:-target}}"
+    _target_dir="${_target_dir%/}"
+    cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${_target_dir}/fuzz" --all-targets -- -D warnings || return $?
+    cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${_target_dir}/root-fuzz" --all-targets -- -D warnings
+}
+
+mh_run_fuzz_corpus_smoke() {
+    _target_dir="${1:-${CARGO_TARGET_DIR:-target}}"
+    _target_dir="${_target_dir%/}"
+    cargo test --manifest-path fuzz/Cargo.toml --locked --target-dir "${_target_dir}/root-fuzz" --test corpus_smoke
+}
+
+mh_run_no_std_split_matrix() {
+    _subcmd="${1:-test}"
+    # shellcheck disable=SC2086
+    cargo "$_subcmd" --no-default-features --lib --tests $MH_H1_PKGS || return $?
+    # shellcheck disable=SC2086
+    cargo "$_subcmd" --no-default-features --lib --tests $MH_H23_PKGS
+}
+
+mh_run_alloc_matrix() {
+    _subcmd="${1:-test}"
+    # shellcheck disable=SC2086
+    cargo "$_subcmd" --no-default-features --features alloc --lib --tests $MH_ALL_LIB_PKGS
+}
+
+mh_run_body_codec_matrix() {
+    _subcmd="${1:-test}"
+    _with_clippy="${2:-0}"
+    for _codec_feat in $MH_BODY_CODEC_FEATURES; do
+        cargo "$_subcmd" --no-default-features --features "$_codec_feat" --lib --tests -p marbhttp-body || return $?
+        if [ "$_with_clippy" = "1" ]; then
+            cargo clippy --no-deps --no-default-features --features "$_codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings || return $?
+        fi
+        cargo "$_subcmd" --no-default-features --features "$_codec_feat" --lib --tests -p marbhttp-body-secure || return $?
+    done
 }
 
 mh_check_header_secure_feature_matrix() {
@@ -508,20 +679,30 @@ mh_run_header_simd_matrix() {
     _tag="${1:-compliance}"
     _target_dir="${2:-${CARGO_TARGET_DIR:-target}}"
     _target_dir="${_target_dir%/}"
+    _include_override=1
+    if [ "${3:-}" = "--no-override" ]; then
+        _include_override=0
+    fi
     case "$(uname -m)" in
         x86_64|amd64)
-            printf '[%s] SIMD matrix: x86_64 scalar, v2, v3, avx2-nobmi, avx512, simd-tier-override\n' "$_tag"
+            printf '[%s] SIMD matrix: x86_64 scalar, v2, v3, avx2-nobmi, avx512%s\n' \
+                "$_tag" "$([ "$_include_override" -eq 1 ] && printf ', simd-tier-override')"
             RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir "${_target_dir}/simd-scalar" || return $?
             RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir "${_target_dir}/simd-v2" || return $?
             RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir "${_target_dir}/simd-v3" || return $?
             RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir "${_target_dir}/simd-avx2-nobmi" || return $?
             RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir "${_target_dir}/simd-avx512" || return $?
-            RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --features simd-tier-override --tests --target-dir "${_target_dir}/simd-override"
+            if [ "$_include_override" -eq 1 ]; then
+                RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --features simd-tier-override --tests --target-dir "${_target_dir}/simd-override"
+            fi
             ;;
         aarch64|arm64)
-            printf '[%s] SIMD matrix: aarch64 NEON + simd-tier-override\n' "$_tag"
+            printf '[%s] SIMD matrix: aarch64 NEON%s\n' \
+                "$_tag" "$([ "$_include_override" -eq 1 ] && printf ' + simd-tier-override')"
             RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --tests --target-dir "${_target_dir}/simd-neon" || return $?
-            RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --features simd-tier-override --tests --target-dir "${_target_dir}/simd-override"
+            if [ "$_include_override" -eq 1 ]; then
+                RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --features simd-tier-override --tests --target-dir "${_target_dir}/simd-override"
+            fi
             ;;
     esac
 }

@@ -355,6 +355,14 @@ CHECK_COMPLIANCE = {
         "nist_ssdf": ["PW.8"],
         "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
     },
+    "fuzz_corpus_smoke": {
+        "rfcs": ["RFC 9110 §5.5", "RFC 9112 §3", "RFC 9113 §4.1", "RFC 9114 §7.2"],
+        "cwes": ["CWE-20", "CWE-400", "CWE-755"],
+        "owasp_asvs_5": ["V2.2.1", "V15.3.1"],
+        "nist_800_53": ["SI-10", "SC-5"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.3"],
+    },
     "offline_self_tests": {
         "rfcs": ["RFC 9000 §16", "RFC 9110 §5.5", "RFC 9111 §4.2", "RFC 9112 §6.3", "RFC 9113 §8.2", "RFC 9114 §4.2", "RFC 9204 §4.5", "RFC 9651 §3.3"],
         "cwes": ["CWE-20", "CWE-113", "CWE-190", "CWE-400", "CWE-444", "CWE-755"],
@@ -1935,6 +1943,7 @@ run_cmd_logged() {
 }
 
 # 6a. Stage 1 AnTT proof verification (run whenever configured/available, or mandatory with --verify-antt)
+CURRENT_STEP="stage1_antt"
 if [ "$RUN_ANTT" -eq 0 ] && [ "$REQUIRE_ANTT" -eq 0 ]; then
     record_check "stage1_antt" "skip" "skipped via --skip-antt/--skip-formal"
 elif [ -d verification/antt/src ]; then
@@ -1960,6 +1969,7 @@ elif [ -d verification/antt/src ]; then
 fi
 
 # 6b. Stage 2 Rattle Bazel verification (auto-detected when installed, or mandatory with --verify-rattle / MH_RATTLE_DIR)
+CURRENT_STEP="stage2_rattle_bazel"
 if [ "$RUN_RATTLE" -eq 0 ] && [ "$REQUIRE_RATTLE" -eq 0 ]; then
     record_check "stage2_rattle_bazel" "skip" "skipped via --skip-rattle/--skip-formal"
 elif [ -f verification/rattle/MODULE.bazel ] && find verification/rattle -name '*.rt' -print -quit 2>/dev/null | grep -q .; then
@@ -1991,6 +2001,7 @@ elif [ -f verification/rattle/MODULE.bazel ] && find verification/rattle -name '
 fi
 
 # 6c. Rattle-vs-Rust differential parity test suite (enabled by default; catches model/crate drift)
+CURRENT_STEP="rattle_differential"
 if [ "$RUN_RATTLE_DIFF" -eq 1 ] && [ -f bench/tests/rattle_differential.rs ]; then
     log_msg "[guardrails] Running Rattle-vs-Rust differential suite (cargo test -p bench --test rattle_differential)..."
     RATTLE_DIFF_OUT="$(cargo test -p bench --test rattle_differential)"
@@ -2008,26 +2019,19 @@ else
 fi
 
 # 6d. Local Kani formal verification (auto-runs when cargo-kani is installed unless --skip-kani/--skip-formal; mandatory with --verify-kani/--require-formal/STRICT_KANI=1)
+CURRENT_STEP="kani_formal"
 if [ "$RUN_KANI" -eq 0 ] && [ "$REQUIRE_KANI" -eq 0 ]; then
     record_check "kani_formal" "skip" "skipped via --skip-kani/--skip-formal"
 elif cargo kani --version >/dev/null 2>&1; then
     log_msg "[guardrails] Running Kani formal verification across discovered packages ($(mh_list_kani_packages | tr '\n' ' '))..."
-    KANI_TOTAL_VERIFIED=0
-    KANI_PKG_SUMMARY=""
-    for kani_pkg in $(mh_list_kani_packages); do
-        KANI_OUT="$(cargo kani -p "$kani_pkg")"
-        log_msg "$KANI_OUT"
-        KANI_VERIFIED="$(mh_kani_count_verified "$KANI_OUT")"
-        if [ "${KANI_VERIFIED:-0}" -lt 1 ]; then
-            printf '[guardrails] ERROR: cargo kani -p %s verified 0 proof harnesses; refusing hollow pass.\n' "$kani_pkg" >&2
-            record_check "kani_formal" "fail" "cargo kani -p ${kani_pkg} verified 0 proof harnesses" 0
-            exit 1
-        fi
-        KANI_TOTAL_VERIFIED=$((KANI_TOTAL_VERIFIED + KANI_VERIFIED))
-        KANI_PKG_SUMMARY="${KANI_PKG_SUMMARY:+${KANI_PKG_SUMMARY}, }${KANI_VERIFIED} in ${kani_pkg}"
-    done
-    log_msg "[guardrails] OK: Kani verification passed (${KANI_TOTAL_VERIFIED} harness(es): ${KANI_PKG_SUMMARY})."
-    record_check "kani_formal" "pass" "cargo kani verified ${KANI_TOTAL_VERIFIED} harness(es) (${KANI_PKG_SUMMARY})" "$KANI_TOTAL_VERIFIED"
+    KANI_RUN_RC=0
+    mh_run_kani_packages guardrails "$EMIT_JSON" || KANI_RUN_RC=$?
+    if [ "$KANI_RUN_RC" -ne 0 ]; then
+        record_check "kani_formal" "fail" "cargo kani -p ${MH_KANI_FAILED_PKG:-unknown} failed (rc=${KANI_RUN_RC})" 0
+        exit 1
+    fi
+    log_msg "[guardrails] OK: Kani verification passed (${MH_KANI_TOTAL_VERIFIED} harness(es): ${MH_KANI_PKG_SUMMARY})."
+    record_check "kani_formal" "pass" "cargo kani verified ${MH_KANI_TOTAL_VERIFIED} harness(es) (${MH_KANI_PKG_SUMMARY})" "$MH_KANI_TOTAL_VERIFIED"
 elif [ "$REQUIRE_KANI" -eq 1 ]; then
     printf '[guardrails] ERROR: --verify-kani/--require-formal requested but `cargo-kani` is not installed (run: cargo install --locked kani-verifier && cargo kani setup)\n' >&2
     record_check "kani_formal" "fail" "cargo-kani not installed"
@@ -2036,8 +2040,10 @@ else
     record_check "kani_formal" "skip" "cargo-kani not installed locally (pass --verify-kani or set STRICT_KANI=1 to require)"
 fi
 
-# 6e. Offline self-tests: Kani smoke test, perf/PGO gate scripts, and rfc_conformance unit tests
+# 6e. Offline self-tests: Kani smoke test, perf/PGO gate scripts, rfc_conformance unit tests, and fuzz corpus smoke
+CURRENT_STEP="offline_self_tests"
 if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
+    CURRENT_STEP="kani_offline_smoke"
     log_msg "[guardrails] Running offline Kani harness smoke test (cargo test -p bench --lib kani_proof_helpers_smoke_test)..."
     KANI_SMOKE_OUT="$(cargo test -p bench --lib kani_proof_helpers_smoke_test)"
     log_msg "$KANI_SMOKE_OUT"
@@ -2062,6 +2068,7 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
     log_msg "[guardrails] OK: Offline Kani smoke test passed (${KANI_SMOKE_PASSED} test(s))."
     record_check "kani_offline_smoke" "pass" "kani_proof_helpers_smoke_test passed" "$KANI_SMOKE_PASSED"
 
+    CURRENT_STEP="perf_pgo_gate_self_tests"
     log_msg "[guardrails] Running offline shell syntax & perf/PGO gate self-tests..."
     run_cmd_logged sh -n .githooks/pre-commit .githooks/pre-push scripts/_compliance_common.sh
     for d in scripts bench/competitors_ext bench/verify bench/rattle-benchmark/tools verification/antt verification/rattle; do
@@ -2079,6 +2086,7 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
     run_cmd_logged bash bench/verify/run_security_verify.sh --self-test
     record_check "perf_pgo_gate_self_tests" "pass" "hooks/scripts shell syntax and perf/PGO/security-verify gate --self-test passed"
 
+    CURRENT_STEP="rfc_conformance_offline_tests"
     log_msg "[guardrails] Running offline rfc_conformance unit self-tests (cargo test -p bench --bin rfc_conformance)..."
     RFC_CONF_OUT="$(cargo test -p bench --bin rfc_conformance)"
     log_msg "$RFC_CONF_OUT"
@@ -2091,6 +2099,7 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
     log_msg "[guardrails] OK: Offline rfc_conformance unit self-tests passed (${RFC_CONF_PASSED} test(s))."
     record_check "rfc_conformance_offline_tests" "pass" "rfc_conformance offline unit tests passed" "$RFC_CONF_PASSED"
 
+    CURRENT_STEP="rattle_tools_unittest"
     if command -v python3 >/dev/null 2>&1 && [ -d bench/rattle-benchmark/tools ]; then
         log_msg "[guardrails] Running offline Rattle benchmark tool unit tests (python3 -B -m unittest discover -s bench/rattle-benchmark/tools -p 'test_*.py')..."
         run_cmd_logged python3 -B -m unittest discover -s bench/rattle-benchmark/tools -p 'test_*.py'
@@ -2099,11 +2108,29 @@ if [ "$RUN_OFFLINE_TESTS" -eq 1 ]; then
     else
         record_check "rattle_tools_unittest" "skip" "python3 or bench/rattle-benchmark/tools unavailable"
     fi
+
+    CURRENT_STEP="fuzz_corpus_smoke"
+    if [ -f fuzz/tests/corpus_smoke.rs ]; then
+        log_msg "[guardrails] Running offline fuzz corpus smoke tests (cargo test --manifest-path fuzz/Cargo.toml --test corpus_smoke)..."
+        FUZZ_SMOKE_OUT="$(mh_run_fuzz_corpus_smoke)"
+        log_msg "$FUZZ_SMOKE_OUT"
+        FUZZ_SMOKE_PASSED="$(printf '%s\n' "$FUZZ_SMOKE_OUT" | sed -nE 's/^test result: ok\. ([0-9]+) passed;.*/\1/p' | awk '{s+=$1} END {print s+0}')"
+        if [ "${FUZZ_SMOKE_PASSED:-0}" -le 0 ]; then
+            printf '[guardrails] ERROR: fuzz corpus_smoke executed 0 tests; refusing hollow pass.\n' >&2
+            record_check "fuzz_corpus_smoke" "fail" "executed 0 tests" 0
+            exit 1
+        fi
+        log_msg "[guardrails] OK: Offline fuzz corpus smoke tests passed (${FUZZ_SMOKE_PASSED} test(s))."
+        record_check "fuzz_corpus_smoke" "pass" "fuzz/tests/corpus_smoke.rs passed" "$FUZZ_SMOKE_PASSED"
+    else
+        record_check "fuzz_corpus_smoke" "skip" "fuzz/tests/corpus_smoke.rs not found"
+    fi
 else
     record_check "offline_self_tests" "skip" "skipped via --skip-offline-tests"
 fi
 
 # 6f. aarch64 cross-compile & NEON test execution visibility (native on aarch64, or cross + qemu-aarch64)
+CURRENT_STEP="aarch64_cross_compile"
 if [ "$RUN_AARCH64" -eq 0 ] && [ "$REQUIRE_AARCH64" -eq 0 ]; then
     record_check "aarch64_cross_compile" "skip" "skipped via --skip-aarch64"
     record_check "aarch64_neon_tests" "skip" "skipped via --skip-aarch64"
@@ -2113,6 +2140,7 @@ if [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
     log_msg "[guardrails] Running native aarch64 NEON compile & test check for marbhttp-header..."
     RUSTFLAGS="-D warnings" run_cmd_logged cargo check --lib --tests -p marbhttp-header
     record_check "aarch64_cross_compile" "pass" "native aarch64 cargo check --lib --tests -p marbhttp-header passed"
+    CURRENT_STEP="aarch64_neon_tests"
     RUSTFLAGS="-D warnings" run_cmd_logged cargo test --release -p marbhttp-header --tests
     log_msg "[guardrails] OK: native aarch64 NEON tests passed for marbhttp-header."
     record_check "aarch64_neon_tests" "pass" "native aarch64 NEON cargo test --release -p marbhttp-header --tests passed"
@@ -2123,8 +2151,7 @@ else
     fi
     if [ "$HAS_AARCH64_TARGET" -eq 1 ]; then
         log_msg "[guardrails] Running aarch64-unknown-linux-gnu cross-compile check (cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header)..."
-        RUSTFLAGS="-D warnings" run_cmd_logged cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header \
-            --target-dir "${CARGO_TARGET_DIR:-target}/guardrails-aarch64"
+        run_cmd_logged mh_run_aarch64_cross_check "${CARGO_TARGET_DIR:-target}/guardrails-aarch64"
         log_msg "[guardrails] OK: aarch64-unknown-linux-gnu cross-compile check passed for marbhttp-header (--lib --tests)."
         record_check "aarch64_cross_compile" "pass" "cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header passed"
     else
@@ -2138,6 +2165,7 @@ else
         record_check "aarch64_cross_compile" "skip" "$diag_cc"
     fi
 
+    CURRENT_STEP="aarch64_neon_tests"
     QEMU_AARCH64_BIN="$(mh_resolve_qemu_aarch64_bin 2>/dev/null || true)"
     HAS_AARCH64_LINKER=0
     if mh_has_aarch64_linker; then
@@ -2146,18 +2174,11 @@ else
 
     if [ "$HAS_AARCH64_TARGET" -eq 1 ] && [ "$HAS_AARCH64_LINKER" -eq 1 ] && [ -n "$QEMU_AARCH64_BIN" ]; then
         log_msg "[guardrails] Running aarch64 NEON test suite via ${QEMU_AARCH64_BIN}..."
-        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc" \
-        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$QEMU_AARCH64_BIN" \
-        RUSTFLAGS="-D warnings" \
-            run_cmd_logged cargo test --release -p marbhttp-header --tests --target aarch64-unknown-linux-gnu \
-            --target-dir "${CARGO_TARGET_DIR:-target}/guardrails-aarch64"
+        run_cmd_logged mh_run_aarch64_qemu_tests "${CARGO_TARGET_DIR:-target}/guardrails-aarch64" "$QEMU_AARCH64_BIN"
         log_msg "[guardrails] OK: aarch64 NEON tests passed via ${QEMU_AARCH64_BIN}."
         record_check "aarch64_neon_tests" "pass" "aarch64 NEON tests executed and passed via ${QEMU_AARCH64_BIN}"
     else
-        missing_arm=""
-        [ "$HAS_AARCH64_TARGET" -eq 1 ] || missing_arm="${missing_arm:+${missing_arm}, }rustup target aarch64-unknown-linux-gnu"
-        [ "$HAS_AARCH64_LINKER" -eq 1 ] || missing_arm="${missing_arm:+${missing_arm}, }aarch64-linux-gnu-gcc"
-        [ -n "$QEMU_AARCH64_BIN" ] || missing_arm="${missing_arm:+${missing_arm}, }qemu-aarch64/qemu-aarch64-static"
+        missing_arm="$(mh_missing_aarch64_qemu_prereqs)"
         diag_neon="missing prerequisites: ${missing_arm} (install: rustup target add aarch64-unknown-linux-gnu && apt install gcc-aarch64-linux-gnu qemu-user)"
         if [ "$REQUIRE_AARCH64" -eq 1 ]; then
             printf '[guardrails] ERROR: --require-aarch64: aarch64_neon_tests — %s\n' "$diag_neon" >&2
@@ -2180,15 +2201,8 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | while IFS= read -r f; do
         [ -f "$f" ] && printf '%s\0' "$f"
     done | run_cmd_logged xargs -0 -r rustfmt --config-path rustfmt.toml --edition 2024 --check
-    while IFS= read -r comp_rs; do
-        [ -f "$comp_rs" ] || continue
-        if ! rustfmt --config-path rustfmt.toml --edition 2024 < "$comp_rs" | diff -u "$comp_rs" - >&2; then
-            printf '[guardrails] ERROR: rustfmt drift in standalone competitor crate file: %s\n' "$comp_rs" >&2
-            exit 1
-        fi
-    done < <(git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs')
-    run_cmd_logged rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
-    run_cmd_logged rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
+    run_cmd_logged mh_check_rustfmt_competitors guardrails
+    run_cmd_logged mh_check_rustfmt_fuzz
     # shellcheck disable=SC2086
     run_cmd_logged cargo clippy --no-deps --no-default-features $MH_H1_PKGS --lib --tests -- -D warnings
     # shellcheck disable=SC2086
@@ -2200,10 +2214,9 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     run_cmd_logged cargo clippy --no-deps $MH_ALL_FEATURES_PKGS -p bench --all-features --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
-    run_cmd_logged cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
-    run_cmd_logged cargo clippy --no-deps --locked --manifest-path fuzz/Cargo.toml --target-dir "${TARGET_DIR}/root-fuzz" --all-targets -- -D warnings
+    run_cmd_logged mh_check_clippy_fuzz "$TARGET_DIR"
     log_msg "[guardrails] OK: pre-commit lockfile, rustfmt, and clippy feature-matrix gates passed."
-    record_check "pre_commit_gates" "pass" "locked metadata, rustfmt (incl. standalone competitors), and clippy feature matrix passed"
+    record_check "pre_commit_gates" "pass" "locked metadata, rustfmt (incl. standalone competitors & fuzz), and clippy feature matrix passed"
 fi
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
@@ -2214,11 +2227,7 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     run_cmd_logged bash scripts/test_debug_fast.sh --alloc
     run_cmd_logged bash scripts/test_debug_fast.sh --all-features
     run_cmd_logged mh_check_header_secure_feature_matrix
-    for codec_feat in $MH_BODY_CODEC_FEATURES; do
-        run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
-        run_cmd_logged cargo clippy --no-deps --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings
-        run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
-    done
+    run_cmd_logged mh_run_body_codec_matrix test 1
     run_cmd_logged mh_check_h3_slice_features
     run_cmd_logged cargo test --no-default-features --features quinn -p marbhttp-h3 --lib --tests
     missing_quiche_tools="$(mh_missing_quiche_build_tools)"
