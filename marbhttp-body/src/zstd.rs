@@ -994,35 +994,36 @@ struct ZstdDecoderDictInner {
     tables: Option<DictEntropyTables>,
     content: Vec<u8>,
 }
-fn parse_fse_table_core(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind, raw_out: Option<&mut Vec<FseEntry>>) -> Result<(u8, usize, usize), CE> {
+fn parse_fse_raw(data: &[u8], max_symbol: usize, max_log: u8, raw: &mut [FseEntry; 512]) -> Result<(u8, usize, usize), CE> {
     let mut probs = [0i16; 64];
     let (accuracy_log, sym_count, bytes_read) = read_fse_header(data, max_symbol, max_log, &mut probs)?;
     let table_size = 1usize << accuracy_log;
-    let mut raw = [EMPTY_FSE_ENTRY; 512];
     bail_if!(table_size > raw.len(), CE::InvalidData);
     build_fse_into(&mut raw[..table_size], accuracy_log, &probs[..sym_count])?;
-    if dst_buf.len() < table_size {
-        dst_buf.resize(table_size, EMPTY_SEQ_FSE_ENTRY);
-    }
-    for (dst, &src) in dst_buf[..table_size].iter_mut().zip(&raw[..table_size]) {
-        *dst = kind.bake(src.symbol, src.num_bits, src.baseline);
-    }
-    if let Some(out) = raw_out {
-        out.extend_from_slice(&raw[..table_size]);
-    }
     Ok((accuracy_log, table_size, bytes_read))
 }
-fn parse_fse_table_with_raw(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind) -> Result<(u8, usize, usize, Vec<FseEntry>), CE> {
-    let mut raw = Vec::new();
-    let (log, sz, n) = parse_fse_table_core(dst_buf, data, max_symbol, max_log, kind, Some(&mut raw))?;
-    Ok((log, sz, n, raw))
+fn bake_fse_into(dst_buf: &mut Vec<SeqFseEntry>, raw: &[FseEntry], kind: SeqKind) {
+    if dst_buf.len() < raw.len() {
+        dst_buf.resize(raw.len(), EMPTY_SEQ_FSE_ENTRY);
+    }
+    for (dst, &src) in dst_buf[..raw.len()].iter_mut().zip(raw) {
+        *dst = kind.bake(src.symbol, src.num_bits, src.baseline);
+    }
 }
 fn parse_fse_table_into(dst_buf: &mut Vec<SeqFseEntry>, data: &[u8], max_symbol: usize, max_log: u8, kind: SeqKind) -> Result<(u8, usize, usize), CE> {
-    parse_fse_table_core(dst_buf, data, max_symbol, max_log, kind, None)
+    let mut raw = [EMPTY_FSE_ENTRY; 512];
+    let (accuracy_log, table_size, bytes_read) = parse_fse_raw(data, max_symbol, max_log, &mut raw)?;
+    bake_fse_into(dst_buf, &raw[..table_size], kind);
+    Ok((accuracy_log, table_size, bytes_read))
+}
+fn bake_fse_vec(raw: &[FseEntry], kind: SeqKind) -> Vec<SeqFseEntry> {
+    let mut dst = Vec::with_capacity(raw.len());
+    bake_fse_into(&mut dst, raw, kind);
+    dst
 }
 type ParsedDictCore<'a, T> = (u32, T, [usize; 3], &'a [u8]);
-fn parse_formatted_dict_core<'a, T>(
-    bytes: &'a [u8], build_tables: impl FnOnce(HuffTable, (u8, Vec<FseEntry>, Vec<SeqFseEntry>), (u8, Vec<FseEntry>, Vec<SeqFseEntry>), (u8, Vec<FseEntry>, Vec<SeqFseEntry>)) -> T,
+fn parse_formatted_dict_core<'a, O, M, L, T>(
+    bytes: &'a [u8], build_of: impl FnOnce(u8, &[FseEntry]) -> O, build_ml: impl FnOnce(u8, &[FseEntry]) -> M, build_ll: impl FnOnce(u8, &[FseEntry]) -> L, finish: impl FnOnce(HuffTable, O, M, L) -> T,
 ) -> Result<ParsedDictCore<'a, T>, CE> {
     bail_if!(bytes.len() < 8 || le_u32(bytes, 0) != ZSTD_DICT_MAGIC, CE::InvalidData);
     let dict_id = le_u32(bytes, 4);
@@ -1030,15 +1031,16 @@ fn parse_formatted_dict_core<'a, T>(
     let mut pos = 8usize;
     let mut huff = HuffTable::new();
     pos += huff.build_from_tree_description(&bytes[pos..])?;
-    let mut of_seq = Vec::new();
-    let (of_log, _, of_n, of_raw) = parse_fse_table_with_raw(&mut of_seq, &bytes[pos..], 31, MAX_OF_LOG, SeqKind::Of)?;
+    let mut raw = [EMPTY_FSE_ENTRY; 512];
+    let (of_log, of_sz, of_n) = parse_fse_raw(&bytes[pos..], 31, MAX_OF_LOG, &mut raw)?;
     pos += of_n;
-    let mut ml_seq = Vec::new();
-    let (ml_log, _, ml_n, ml_raw) = parse_fse_table_with_raw(&mut ml_seq, &bytes[pos..], ZSTD_SEQ_TABLES.ml_base.len() - 1, MAX_ML_LOG, SeqKind::Ml)?;
+    let of = build_of(of_log, &raw[..of_sz]);
+    let (ml_log, ml_sz, ml_n) = parse_fse_raw(&bytes[pos..], ZSTD_SEQ_TABLES.ml_base.len() - 1, MAX_ML_LOG, &mut raw)?;
     pos += ml_n;
-    let mut ll_seq = Vec::new();
-    let (ll_log, _, ll_n, ll_raw) = parse_fse_table_with_raw(&mut ll_seq, &bytes[pos..], ZSTD_SEQ_TABLES.ll_base.len() - 1, MAX_LL_LOG, SeqKind::Ll)?;
+    let ml = build_ml(ml_log, &raw[..ml_sz]);
+    let (ll_log, ll_sz, ll_n) = parse_fse_raw(&bytes[pos..], ZSTD_SEQ_TABLES.ll_base.len() - 1, MAX_LL_LOG, &mut raw)?;
     pos += ll_n;
+    let ll = build_ll(ll_log, &raw[..ll_sz]);
     bail_if!(pos + 12 > bytes.len(), CE::InvalidData);
     let r0 = le_u32(bytes, pos) as usize;
     let r1 = le_u32(bytes, pos + 4) as usize;
@@ -1047,19 +1049,24 @@ fn parse_formatted_dict_core<'a, T>(
     let content = &bytes[pos..];
     bail_if!(content.is_empty(), CE::InvalidData);
     bail_if!(r0 == 0 || r1 == 0 || r2 == 0 || r0 > content.len() || r1 > content.len() || r2 > content.len(), CE::InvalidData);
-    let tables = build_tables(huff, (of_log, of_raw, of_seq), (ml_log, ml_raw, ml_seq), (ll_log, ll_raw, ll_seq));
-    Ok((dict_id, tables, [r0, r1, r2], content))
+    Ok((dict_id, finish(huff, of, ml, ll), [r0, r1, r2], content))
 }
 fn parse_formatted_dict_for_encoder(bytes: &[u8]) -> Result<ParsedDictCore<'_, ZstdEncEntropyState>, CE> {
-    parse_formatted_dict_core(bytes, |huff, (of_log, of_raw, _), (ml_log, ml_raw, _), (ll_log, ll_raw, _)| ZstdEncEntropyState {
+    parse_formatted_dict_core(bytes, FseEncTable::<29, 256>::from_dec, FseEncTable::<53, 512>::from_dec, FseEncTable::<36, 512>::from_dec, |huff, of, ml, ll| ZstdEncEntropyState {
         huff: EncHuffTable::from_huff_table(&huff),
-        of: FseEncTable::<29, 256>::from_dec(of_log, &of_raw),
-        ml: FseEncTable::<53, 512>::from_dec(ml_log, &ml_raw),
-        ll: FseEncTable::<36, 512>::from_dec(ll_log, &ll_raw),
+        of,
+        ml,
+        ll,
     })
 }
 fn parse_formatted_dict_parts(bytes: &[u8]) -> Result<ParsedDictCore<'_, DictEntropyTables>, CE> {
-    parse_formatted_dict_core(bytes, |huff, (of_log, _, of_entries), (ml_log, _, ml_entries), (ll_log, _, ll_entries)| DictEntropyTables { huff, of_entries, of_log, ml_entries, ml_log, ll_entries, ll_log })
+    parse_formatted_dict_core(
+        bytes,
+        |log, raw| (log, bake_fse_vec(raw, SeqKind::Of)),
+        |log, raw| (log, bake_fse_vec(raw, SeqKind::Ml)),
+        |log, raw| (log, bake_fse_vec(raw, SeqKind::Ll)),
+        |huff, (of_log, of_entries), (ml_log, ml_entries), (ll_log, ll_entries)| DictEntropyTables { huff, of_entries, of_log, ml_entries, ml_log, ll_entries, ll_log },
+    )
 }
 /// Reusable, pre-parsed Zstandard dictionary for [`ZstdDecoder`] supporting both raw content-only dictionaries and RFC 8878 §5 formatted dictionaries.
 ///
@@ -2393,9 +2400,9 @@ impl<const SYMS: usize, const SIZE: usize> FseEncTable<SYMS, SIZE> {
         self.prev_state_with_size(1usize << self.acc_log, sym, cur_state)
     }
 }
-static PREDEF_LL_ENC: Aligned64<FseEncTable<36, 64>> = Aligned64(FseEncTable::from_predef(6, &PREDEF_LL_TABLE));
-static PREDEF_OF_ENC: Aligned64<FseEncTable<29, 32>> = Aligned64(FseEncTable::from_predef(5, &PREDEF_OF_TABLE));
-static PREDEF_ML_ENC: Aligned64<FseEncTable<53, 64>> = Aligned64(FseEncTable::from_predef(6, &PREDEF_ML_TABLE));
+static PREDEF_LL_ENC: FseEncTable<36, 64> = FseEncTable::from_predef(6, &PREDEF_LL_TABLE);
+static PREDEF_OF_ENC: FseEncTable<29, 32> = FseEncTable::from_predef(5, &PREDEF_OF_TABLE);
+static PREDEF_ML_ENC: FseEncTable<53, 64> = FseEncTable::from_predef(6, &PREDEF_ML_TABLE);
 static LL_SMALL_CODE: crate::codec::Aligned64<[u8; 64]> = crate::codec::Aligned64({
     let mut lut = [0u8; 64];
     let mut v = 0usize;
@@ -3323,10 +3330,8 @@ impl ZstdEncInner {
             seqs,
             out,
             |s| (encode_ll(s.ll as usize), encode_ml(s.ml as usize), encode_of(s.offset_val)),
-            |ll_c, ml_c, of_c| (PREDEF_LL_ENC.0.init_state(ll_c), PREDEF_ML_ENC.0.init_state(ml_c), PREDEF_OF_ENC.0.init_state(of_c)),
-            |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| {
-                (PREDEF_LL_ENC.0.prev_state_with_size(64, ll_c, ll_st), PREDEF_ML_ENC.0.prev_state_with_size(64, ml_c, ml_st), PREDEF_OF_ENC.0.prev_state_with_size(32, of_c, of_st))
-            },
+            |ll_c, ml_c, of_c| (PREDEF_LL_ENC.init_state(ll_c), PREDEF_ML_ENC.init_state(ml_c), PREDEF_OF_ENC.init_state(of_c)),
+            |(ll_c, ml_c, of_c), (ll_st, ml_st, of_st)| (PREDEF_LL_ENC.prev_state_with_size(64, ll_c, ll_st), PREDEF_ML_ENC.prev_state_with_size(64, ml_c, ml_st), PREDEF_OF_ENC.prev_state_with_size(32, of_c, of_st)),
         );
     }
     #[inline(always)]
@@ -3405,9 +3410,9 @@ impl ZstdEncInner {
             enc_seqs.push(EncSeq { ll_c, ml_c, of_c, ll_nb, ml_nb, of_nb, ll_ex: ll_ex as u16, ml_ex: ml_ex as u16, of_ex });
         }
         huff_tmp.clear();
-        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC.0, try_adaptive, prev_entropy.ll, huff_tmp);
-        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC.0, try_adaptive, prev_entropy.of, huff_tmp);
-        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC.0, try_adaptive, prev_entropy.ml, huff_tmp);
+        let ll_mode = select_seq_fse_mode(&ll_freqs, n_seq, &PREDEF_LL_ENC, try_adaptive, prev_entropy.ll, huff_tmp);
+        let of_mode = select_seq_fse_mode(&of_freqs, n_seq, &PREDEF_OF_ENC, try_adaptive, prev_entropy.of, huff_tmp);
+        let ml_mode = select_seq_fse_mode(&ml_freqs, n_seq, &PREDEF_ML_ENC, try_adaptive, prev_entropy.ml, huff_tmp);
         let modes_byte = (ll_mode.mode_bits() << 6) | (of_mode.mode_bits() << 4) | (ml_mode.mode_bits() << 2);
         out.push(modes_byte);
         out.extend_from_slice(huff_tmp);
