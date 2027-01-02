@@ -194,6 +194,10 @@ repository evaluated or used in `mustafa-phd/mh` (`marbhttp`).
 | UBSan (`-fsanitize=undefined`) | **Used** | `bench/verify/run_security_verify.sh` (C ABI oracle `bench/verify/c_abi_oracle.c` & native harnesses when Clang/GCC UBSan is installed) |
 | MSan (`-Zsanitizer=memory`) | **Not Used** | Requires full instrumented `std`/libc rebuild on nightly; uninitialized-memory soundness (`InitBuf`/SIMD) is verified by Miri + Kani (`marbhttp-header/src/kani_proofs.rs`) |
 | TSan (`-Zsanitizer=thread`) | **Not Used** | All 6 core `marbhttp-*` crates are single-threaded sans-IO state machines; atomic SIMD dispatch ordering is verified under Miri in `scripts/miri_verify.sh` |
+| LSan (`-Zsanitizer=leak`) | **Not Used** | `#![forbid(unsafe_code)]` in 5/6 crates, Miri on `marbhttp-header` SIMD, ASan/UBSan, and Valgrind `--leak-check=full` (`bench/verify/run_security_verify.sh`) |
+| `Loom` / `Shuttle` (concurrency checkers) | **Not Used** | Core `marbhttp-*` crates are sans-IO single-threaded state machines without locks/threads; only atomic SIMD cache in `marbhttp-header/src/simd/dispatch.rs` |
+| `Proptest` / `QuickCheck` / `Bolero` (property testing) | **Not Used** | Zero-dep core crates; property & randomized coverage uses `difffuzz`, `fuzz_all`, `sec_diff`, 10 `cargo-fuzz` targets, and 136 Kani harnesses |
+| `cargo-mutants` (mutation testing) | **Not Used** | Correctness is verified via AnTT/Rattle 2,689 differential kernels, 136 Kani proofs, 350+ RFC checks, and 27 official corpora rather than mutation runs |
 | Verus (`verus-lang/verus`) | **Not Used** | Deductive proofs are standardized on Staged AnTT + Rattle (`verification/`) and Kani (`136` harnesses); a parallel Verus toolchain would duplicate specs |
 | Prusti (`viperproject/prusti-dev`) | **Not Used** | Superseded by AnTT/Rattle + Kani; Prusti lacks support for Rust edition 2024 / MSRV 1.89 and low-level SIMD intrinsics |
 | DaeDaLus (`GaloisInc/daedalus`) | **Not Used** | Generates external C++/Haskell parsers rather than verifying hand-tuned zero-dep `no_std` Rust SIMD parsers |
@@ -218,14 +222,15 @@ repository evaluated or used in `mustafa-phd/mh` (`marbhttp`).
 
 | Item / Name | Status | Location (if Used) / Reason Not Used (if Not Used) |
 |---|---|---|
-| Unit tests (`#[cfg(test)]`) | **Used** | `bench/src/{lib.rs,bytesink_mono.rs,kani_proofs.rs,parser_competitors.rs}`, `bench/src/httpbin_mh/{mod.rs,kqueue.rs}`, `bench/src/bin/*.rs` |
-| Integration tests (`tests/`) | **Used** | `marbhttp-header/tests/`, `marbhttp-header-secure/tests/`, `marbhttp-body/tests/`, `marbhttp-body-secure/tests/`, `marbhttp-h2/tests/`, `marbhttp-h3/tests/`, `bench/tests/` |
+| Unit tests (`cargo test --lib`, `#[cfg(test)]`) | **Used** | Workspace `cargo test --lib` across all 6 library crates + `bench/src/{lib.rs,bytesink_mono.rs,kani_proofs.rs,parser_competitors.rs,httpbin_mh/,bin/}` |
+| Integration tests (`tests/`) | **Used** | `marbhttp-header/tests/{integration.rs,cases/}`, `marbhttp-{header-secure,body,body-secure,h2,h3}/tests/`, `bench/tests/` |
 | Doc tests (`cargo test --doc`) | **Used** | Parallel merged `rustdoc --test` across all 6 library crates in `scripts/test_debug_fast.sh` (`--doc-only`) & `scripts/run_no_std_tests.sh` |
 | Fast parallel debug test runner | **Used** | `scripts/test_debug_fast.sh` (single `--no-run` build + LPT parallel test execution + content-hashed doctest cache; wired in `.githooks/pre-push`) |
 | `no_std` tests (`--no-default-features`) | **Used** | `scripts/run_no_std_tests.sh`, `.githooks/pre-push` (split H1 vs H2/H3 `--no-default-features` + `--features alloc` + `--doc-only --no-default-features`) |
-| Isolated feature-matrix tests | **Used** | `scripts/_compliance_common.sh` & `scripts/run_no_std_tests.sh` (`proto-h2-h3`/`crypto`/`extensions`/`pool`, `deflate`/`brotli`/`zstd`, `tokio-async`, `quinn*`) |
+| Isolated feature-matrix tests | **Used** | `scripts/run_no_std_tests.sh`, `.githooks/pre-push` (`tokio-async`, `quinn`, `quinn-proto`, `tokio-quiche`, `simd-tier-override`, `h3-quic`, `mimalloc`) |
 | Pairwise codec & feature tests | **Used** | `scripts/_compliance_common.sh` & `scripts/run_no_std_tests.sh` (`deflate,brotli`, `deflate,zstd`, `brotli,zstd` on `body*`; pairwise `header-secure` features) |
-| SIMD tier-parity & boundary-length tests | **Used** | `marbhttp-header/tests/common/tiers.rs`, `marbhttp-header/tests/cases/{simd_parity.rs,simd_tier_parity_and_bailout.rs}`, `.githooks/pre-push` |
+| Pairwise codec roundtrip/interop tests | **Used** | `bench/competitors_ext/codecs/`, `bench/competitors_ext/run_codecs.sh` (`marbhttp-body` vs `flate2`/`zlib-ng`, `brotli`, `zstd`) |
+| SIMD tier-parity & boundary-length tests | **Used** | `marbhttp-header/tests/{common/tiers.rs,cases/simd_parity.rs,cases/simd_tier_parity_and_bailout.rs}`, `.githooks/pre-push` (Scalar/SSE4.2/AVX2/AVX-512/NEON) |
 | Harness & tooling self-tests | **Used** | `bench/competitors_ext/test_*.sh`, `bench/competitors_ext/test_merge_report.py`, `bench/rattle-benchmark/tools/{run_tests.py,test_tools.py}` |
 
 ### 6.2 Built-in Conformance, Differential & Parity Harnesses
@@ -319,13 +324,13 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 | `codecs` (`run_codecs.sh`) | **Used** | `bench/competitors_ext/codecs/`, `bench/competitors_ext/run_codecs.sh`, `bench/competitors_ext/test_codecs_harness.sh` (`zlib-ng`, `flate2`, `brotli`, `zstd`) |
 | `run_all.sh` & `run_h2_h3.sh` | **Used** | `bench/competitors_ext/run_all.sh` (H1 external competitors), `bench/competitors_ext/run_h2_h3.sh` (H2/H3/QUIC external competitors) |
 | `merge_report.py` (benchmark aggregator) | **Used** | `bench/competitors_ext/merge_report.py`, `bench/competitors_ext/test_merge_report.py` |
-| `oha` HTTP load generator | **Used** | `bench/rattle-benchmark/tools/{bench.py,tail.py,test_tools.py}` (throughput & tail-latency load driver for `httpbin_mh` vs `axum`) |
-| `PeakMemorySampler` (RSS profiler) | **Used** | `bench/rattle-benchmark/tools/{bench.py,tail.py,test_tools.py}` (in-load peak RSS sampling during `oha` runs) |
+| `oha` (`hatoo/oha`) HTTP load generator | **Used** | `bench/rattle-benchmark/tools/{bench.py,tail.py,test_tools.py}` (throughput & tail-latency load driver for `httpbin_mh` vs `axum`) |
+| `psutil` / `PeakMemorySampler` (RSS) | **Used** | `bench/rattle-benchmark/tools/{bench.py,tail.py,test_tools.py}` (in-load peak RSS sampling during `oha` runs) |
 | `rattle-benchmark` runner suite | **Used** | `bench/rattle-benchmark/tools/{bench.py,tail.py,builds.py,results.py,proofs.sh}` |
 | `perf stat` PMU counter gate | **Used** | `scripts/perf_stat_gate.sh`, `scripts/_bench_gate_common.sh` (IPC, branches, branch-misses, L1/LLC cache-miss regression gate) |
 | PGO + LLVM BOLT profiling gate | **Used** | `scripts/pgo_bolt_gate.sh`, `scripts/_bench_gate_common.sh` (`-Cprofile-generate/use`, `llvm-profdata`, `llvm-bolt`) |
-| `wrk` / `h2load` / `h3load` | **Not Used** | External C/C++ load generators not bundled; E2E load & tail-latency benchmarks use `bench/src/bin/e2e_bench.rs`, `run_e2e.sh`, and `oha` in `bench/rattle-benchmark/tools/` |
-| `criterion` / `divan` / `iai-callgrind` | **Not Used** | Custom zero-overhead cycle/ns harness in `bench/src/lib.rs` with `--save-baseline`/`--compare-baseline` & `--json` avoids external benchmark-framework deps |
+| `wrk`/`wrk2`/`h2load`/`h3load`/`vegeta`/`k6`/`autocannon`/`hey`/`bombardier` | **Not Used** | Load & tail-latency benches standardize on `oha` (`bench/rattle-benchmark/tools/`) and native `e2e_bench`/`quiche_e2e` |
+| `criterion` / `divan` / `iai-callgrind` (`gungraun`) | **Not Used** | Custom zero-overhead median/IQR harness in `bench/src/lib.rs` (`--save-baseline`/`--compare-baseline`/`--json`) avoids external harness deps |
 
 ---
 
@@ -345,6 +350,11 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 | `cargo-audit` | **Not Used** | All 6 `marbhttp-*` library crates have 0 external default runtime deps with locked `Cargo.lock`; advisory scanning is not wired in `.githooks/` or `.github/workflows/` |
 | `cargo-deny` | **Not Used** | No `deny.toml` in repo; zero-dep library policy and locked `Cargo.lock` integrity are enforced by `mh_check_lockfiles` in `scripts/_compliance_common.sh` |
 | `cargo-semver-checks` | **Not Used** | Pre-1.0 workspace not published to crates.io; public API & cited-symbol stability are enforced by `rattle_differential`, `verify_guardrails.sh`, and integration tests |
+| `cargo-vet` | **Not Used** | All 6 `marbhttp-*` library crates have 0 external default runtime deps; locked `Cargo.lock` integrity is enforced by `mh_check_lockfiles` in `scripts/_compliance_common.sh` |
+| `cargo-geiger` | **Not Used** | `#![forbid(unsafe_code)]` is enforced in 5/6 crates and audited by `scripts/verify_guardrails.sh`, with `unsafe` strictly isolated to `marbhttp-header/src/simd/` |
+| `cargo-tarpaulin` / `cargo-llvm-cov` | **Not Used** | Correctness & branch coverage are verified via 2,689 Rattle differential kernels, 136 Kani proofs, 350+ RFC checks, and 27 official corpora |
+| `cargo-nextest` | **Not Used** | Superseded by zero-install `scripts/test_debug_fast.sh` (single `--no-run` build + LPT parallel execution + content-hashed doctest cache) |
+| `cargo-bloat` | **Not Used** | Superseded by `bench/verify/check_bytesink_bloat.sh` (`ByteSink` monomorphization / code-size regression gate wired in `.githooks/pre-push`) |
 | GitHub Actions Miri / test CI workflow | **Not Used** | `.github/workflows/` contains only `instant-merge.yml`; Miri (`scripts/miri_verify.sh`) and full test/clippy/SIMD matrices run locally via `.githooks/pre-push` |
 
 ---
@@ -373,7 +383,8 @@ and 1:1 verified by `scripts/verify_guardrails.sh`:
 | `c9s/h3` (C HTTP/1.x parser) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/h3/` |
 | `nikneym/hparse` (Zig SIMD HTTP/1.x) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/hparse/`, `bench/competitors_ext/test_hparse_timing_contract.sh` |
 | `uNetworking/uWebSockets` (HTTP/1.x) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/uWebSockets/` (C++20 `HttpParser.h` baseline; H2 deferred because it wraps `nghttp2`) |
-| `faf` (`TechEmpower/FrameworkBenchmarks` `Rust/faf`) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/faf/` (SSE4.2 HTTP/1.x fast-scan baseline) |
+| `faf` (`errantmind/faf` / `TechEmpower` `Rust/faf`) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/faf/` (SSE4.2 HTTP/1.x fast-scan baseline) |
+| `TechEmpower/FrameworkBenchmarks` (`مصادر.txt`) | **Used** | Upstream ref for `errantmind/faf` (`bench/competitors_ext/faf/`) and HTTP plaintext/JSON server bench patterns (`bench/competitors_ext/e2e_servers/`) |
 | `nghttp2/nghttp2` | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/nghttp2/` (C HTTP/2 & HPACK baseline) |
 | `h2o/h2o` (HTTP/2 & HTTP/3 codecs) | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/h2o/`, `bench/competitors_ext/h2o-h3/` |
 | `litespeedtech/ls-hpack` | **Used** | `bench/competitors_ext/sources.json`, `bench/competitors_ext/ls-hpack/` (C HPACK baseline) |
