@@ -72,7 +72,7 @@ pub(crate) use marbhttp_header_secure::proto_shared::{eq_diff_eqlen, swar_match_
 pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && eq_diff_eqlen::<true>(a, b) == 0
 }
-pub(crate) const MAX_WT_STREAMS: u64 = 1u64 << 60;
+pub(crate) const MAX_WT_STREAMS: u64 = marbhttp_header_secure::webtransport::WT_MAX_STREAMS_LIMIT;
 pub(crate) use marbhttp_header_secure::binary_http::{alloc_boxed_cold, alloc_boxed_slice_cold, write_atomic};
 macro_rules! define_u64_enum {
     ($(#[$meta:meta])* pub enum $ty:ident { $($var:ident = $code:literal $(=> $name:literal)?, $doc:literal;)* } $(extra: $(#[$em:meta])* $ev:ident($et:ty), $efp:pat => $efe:expr, $etp:pat => $ete:expr, $edp:pat
@@ -470,27 +470,27 @@ pub mod frame {
     #[doc = "WebTransport over HTTP/3 `WT_BUFFERED_STREAM_REJECTED` (`0x3994bd84`) stream error code."]
     pub const WT_BUFFERED_STREAM_REJECTED: u64 = 0x3994_bd84;
     #[doc = "RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`)."]
-    pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
+    pub const CAPSULE_TYPE_DATAGRAM: u64 = marbhttp_header_secure::capsule::CAPSULE_TYPE_DATAGRAM;
     #[doc = "WebTransport `CLOSE_WEBTRANSPORT_SESSION` capsule type identifier (`0x2843`)."]
-    pub const CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION: u64 = 0x2843;
+    pub const CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION: u64 = marbhttp_header_secure::webtransport::CAPSULE_TYPE_WT_CLOSE_SESSION;
     #[doc = "WebTransport `DRAIN_WEBTRANSPORT_SESSION` capsule type identifier (`0x78ae`)."]
-    pub const CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION: u64 = 0x78ae;
+    pub const CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION: u64 = marbhttp_header_secure::webtransport::CAPSULE_TYPE_WT_DRAIN_SESSION;
     #[doc = "WebTransport draft-15 `WT_MAX_DATA` capsule type identifier (`0x190b4d3d`)."]
-    pub const CAPSULE_TYPE_WT_MAX_DATA: u64 = 0x190b_4d3d;
+    pub const CAPSULE_TYPE_WT_MAX_DATA: u64 = marbhttp_header_secure::webtransport::CAPSULE_TYPE_WT_MAX_DATA;
     #[doc = "WebTransport draft-15 `WT_MAX_STREAMS` (bidi) capsule type identifier (`0x190b4d3f`)."]
-    pub const CAPSULE_TYPE_WT_MAX_STREAMS_BIDI: u64 = 0x190b_4d3f;
+    pub const CAPSULE_TYPE_WT_MAX_STREAMS_BIDI: u64 = marbhttp_header_secure::webtransport::CAPSULE_TYPE_WT_MAX_STREAMS_BIDI;
     #[doc = "WebTransport draft-15 `WT_MAX_STREAMS` (uni) capsule type identifier (`0x190b4d40`)."]
-    pub const CAPSULE_TYPE_WT_MAX_STREAMS_UNI: u64 = 0x190b_4d40;
+    pub const CAPSULE_TYPE_WT_MAX_STREAMS_UNI: u64 = marbhttp_header_secure::webtransport::CAPSULE_TYPE_WT_MAX_STREAMS_UNI;
     #[doc = "WebTransport draft-15 `WT_DATA_BLOCKED` capsule type identifier (`0x190b4d41`)."]
-    pub const CAPSULE_TYPE_WT_DATA_BLOCKED: u64 = 0x190b_4d41;
+    pub const CAPSULE_TYPE_WT_DATA_BLOCKED: u64 = marbhttp_header_secure::webtransport::CAPSULE_TYPE_WT_DATA_BLOCKED;
     #[doc = "WebTransport draft-15 `WT_STREAMS_BLOCKED` (bidi) capsule type identifier (`0x190b4d43`)."]
-    pub const CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI: u64 = 0x190b_4d43;
+    pub const CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI: u64 = marbhttp_header_secure::webtransport::CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI;
     #[doc = "WebTransport draft-15 `WT_STREAMS_BLOCKED` (uni) capsule type identifier (`0x190b4d44`)."]
-    pub const CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI: u64 = 0x190b_4d44;
+    pub const CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI: u64 = marbhttp_header_secure::webtransport::CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI;
     #[doc = "Maximum UTF-8 error message length in a `CLOSE_WEBTRANSPORT_SESSION` capsule (`1024` bytes)."]
-    pub const MAX_WEBTRANSPORT_CLOSE_MSG_LEN: usize = 1024;
-    pub(crate) const CAPSULE_TYPE_WT_MAX_STREAM_DATA_H2: u64 = 0x190b_4d3e;
-    pub(crate) const CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED_H2: u64 = 0x190b_4d42;
+    pub const MAX_WEBTRANSPORT_CLOSE_MSG_LEN: usize = marbhttp_header_secure::webtransport::WT_CLOSE_MESSAGE_MAX_LEN;
+    pub(crate) const CAPSULE_TYPE_WT_MAX_STREAM_DATA_H2: u64 = marbhttp_header_secure::webtransport::CAPSULE_TYPE_WT_MAX_STREAM_DATA;
+    pub(crate) const CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED_H2: u64 = marbhttp_header_secure::webtransport::CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED;
     define_doc_enum! {
         /// RFC 9297 §3.2 HTTP Capsule borrowing its payload slice directly from the stream `DATA` buffer.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1080,12 +1080,12 @@ pub mod frame {
         decode_wt_stream_hdr(buf, BIDI_STREAM_WEBTRANSPORT, H3Error::FrameUnexpected)
     }
     /// Encodes a WebTransport unidirectional stream header (`0x54` + `session_id` VarInt) into `out`.
-    #[inline(always)]
+    #[inline]
     pub fn encode_webtransport_uni_header<S: ByteSink + ?Sized>(session_id: u64, out: &mut S) -> Result<usize, H3Error> {
         encode_wt_stream_hdr(UNI_STREAM_WEBTRANSPORT, session_id, out)
     }
     /// Encodes a WebTransport bidirectional stream signal header (`0x41` + `session_id` VarInt) into `out`.
-    #[inline(always)]
+    #[inline]
     pub fn encode_webtransport_bidi_header<S: ByteSink + ?Sized>(session_id: u64, out: &mut S) -> Result<usize, H3Error> {
         encode_wt_stream_hdr(BIDI_STREAM_WEBTRANSPORT, session_id, out)
     }
@@ -1205,7 +1205,7 @@ pub mod frame {
         Ok((make_wt_capsule(ty, value)?, total))
     }
     /// Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations.
-    #[inline(always)]
+    #[inline]
     pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> {
         encode_capsule_dyn(capsule, &mut as_dyn_sink(out))
     }
@@ -1238,12 +1238,12 @@ pub mod frame {
         let mut varint_buf = [0u8; 8];
         let (ty, prefix_len, payload) = capsule_wire_parts(capsule, &mut varint_buf)?;
         let cap_val_len = prefix_len.checked_add(payload.len()).ok_or(H3Error::VarIntOverflow)?;
-        let cap_wire_len =
-            varint_len(ty).ok_or(H3Error::VarIntOverflow)?.checked_add(varint_len(cap_val_len as u64).ok_or(H3Error::VarIntOverflow)?).and_then(|v| v.checked_add(cap_val_len)).ok_or(H3Error::FrameTooLarge)?;
+        let mut cap_hdr = [0u8; 16];
+        let cap_hdr_len = marbhttp_header_secure::capsule::encode_raw_capsule_header(ty, cap_val_len as u64, &mut cap_hdr).map_err(map_capsule_err)?;
+        let cap_wire_len = cap_hdr_len.checked_add(cap_val_len).ok_or(H3Error::FrameTooLarge)?;
         let mut sink = marbhttp_header_secure::SliceSink::new(hdr_buf);
         H3FrameHeader { frame_type: H3FrameType::Data, length: cap_wire_len as u64 }.encode(&mut sink)?;
-        encode_varint_vec(ty, &mut sink)?;
-        encode_varint_vec(cap_val_len as u64, &mut sink)?;
+        marbhttp_header_secure::ByteSink::try_extend_from_slice(&mut sink, &cap_hdr[..cap_hdr_len]).map_err(|_| H3Error::BufferTooSmall)?;
         if prefix_len > 0 {
             marbhttp_header_secure::ByteSink::try_extend_from_slice(&mut sink, &varint_buf[..prefix_len]).map_err(|_| H3Error::BufferTooSmall)?;
         }
