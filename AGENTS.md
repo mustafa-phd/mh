@@ -33,6 +33,9 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
 - **Formatting & line width**: `rustfmt.toml` enforces Rust edition `2024` and `max_width = 220`.
 - **Lightweight workflows**: keep `.github/workflows/` lightweight auto-merge only (do not modify
   `.github/workflows/instant-merge.yml` or add heavy CI jobs).
+- **Technology & standards inventory**: keep [`TECH_AND_STANDARDS.md`](TECH_AND_STANDARDS.md) updated whenever
+  any technology, SIMD/OS primitive, standard, certification, verification tool, corpus, or competitor is
+  adopted or evaluated (with explicit `Used` / `Not Used` status and path or technical rationale).
 
 ## Required Local Verification
 

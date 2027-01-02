@@ -29,6 +29,9 @@ Sub-documents under `ref/standards/`: [`certifications-and-security.md`](./stand
 [`compliance-traceability.md`](./standards/compliance-traceability.md),
 [`test-suites-and-corpora.md`](./standards/test-suites-and-corpora.md), and
 [`perf-and-simd-tech.md`](./standards/perf-and-simd-tech.md).
+See also [`TECH_AND_STANDARDS.md`](../TECH_AND_STANDARDS.md) at the repository root for the unified
+`Used` / `Not Used` inventory of all evaluated technologies, RFCs, certifications, fuzzers, corpora, and
+competitors.
 
 ---
 

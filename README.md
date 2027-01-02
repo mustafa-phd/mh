@@ -31,8 +31,10 @@ decoupled `alloc = []`, `std = ["alloc"]`, `proto-h2-h3 = []`, `crypto = []`, `e
 `4,758` verified Rust citations, and `52.36%` `dedup_exec` (`61,783 / 117,995` LOC), paired with `10` libFuzzer
 targets (`9` in `fuzz/` + `1` in `marbhttp-header/fuzz/`).
 
-See [SECURITY.md](SECURITY.md) for the workspace security architecture, [ref/README.md](ref/README.md) for the
-complete technical reference suite, and each crate's `README.md` for API details and security contracts.
+See [SECURITY.md](SECURITY.md) for the workspace security architecture,
+[TECH_AND_STANDARDS.md](TECH_AND_STANDARDS.md) for the complete inventory of technologies, standards,
+verification tools, corpora, and competitors, [ref/README.md](ref/README.md) for the complete technical
+reference suite, and each crate's `README.md` for API details and security contracts.
 
 ## Quickstart
 
