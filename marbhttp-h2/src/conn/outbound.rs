@@ -39,12 +39,10 @@ impl H2Connection {
     /// Encodes a client request (`HEADERS` + `CONTINUATION`) into `out`, returning the allocated odd stream ID.
     #[inline(always)]
     pub fn send_request(&mut self, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
-        ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         self.send_request_inner(end_stream, &mut as_dyn_sink(out), OutboundHeaders::Pairs(headers))
     }
     /// Encodes a client request from a [`marbhttp_header_secure::RequestHead`] into `out`, returning the allocated odd stream ID.
     pub fn send_request_head(&mut self, head: &marbhttp_header_secure::RequestHead, scheme: &[u8], authority: Option<&[u8]>, end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
-        ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         let pre: RequestHeadPrefix<'_> = build_request_head_prefix(head, scheme, authority, false);
         self.send_request_inner(end_stream, &mut as_dyn_sink(out), OutboundHeaders::Head { prefix: pre.as_slice(), headers: head.headers(), skip_host: pre.skip_host, skip_protocol: pre.skip_protocol })
     }
@@ -52,23 +50,19 @@ impl H2Connection {
     pub fn send_extended_connect_head(
         &mut self, protocol: &[u8], (scheme, authority, path): (&[u8], &[u8], &[u8]), headers: &marbhttp_header_secure::HeaderMap, end_stream: bool, out: &mut (impl ByteSink + ?Sized),
     ) -> Result<u32, H2Error> {
-        ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         let pre = [(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", protocol), (b":scheme", scheme), (b":authority", authority), (b":path", path)];
         self.send_request_inner(end_stream, &mut as_dyn_sink(out), OutboundHeaders::Head { prefix: &pre, headers, skip_host: true, skip_protocol: false })
     }
     /// Encodes a client request with per-header [`IndexingMode`] control into `out`.
     pub fn send_request_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
-        ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         self.send_request_inner(end_stream, &mut as_dyn_sink(out), OutboundHeaders::Modes(headers))
     }
     /// Encodes an RFC 9113 §8.4 `PUSH_PROMISE` (+ `CONTINUATION`) on active client stream `stream_id`, returning the promised even stream ID (server only, requires `enable_push` on both sides).
     pub fn send_push_promise(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
-        ensure!(self.config.role == H2Role::Server && self.config.enable_push && self.peer_enable_push(), H2Error::ProtocolError);
         self.send_push_promise_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Pairs(headers))
     }
     /// Encodes an RFC 9113 §8.4 `PUSH_PROMISE` with per-header [`IndexingMode`] control into `out`, returning the allocated even promised stream ID.
     pub fn send_push_promise_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> {
-        ensure!(self.config.role == H2Role::Server && self.config.enable_push && self.peer_enable_push(), H2Error::ProtocolError);
         self.send_push_promise_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Modes(headers))
     }
     fn open_reserved_local_slot(&mut self, slot: u32) {
@@ -81,6 +75,7 @@ impl H2Connection {
         self.queues.on_reserved_local_opened_slot(&mut self.streams, slot);
     }
     fn send_informational_response_inner(&mut self, stream_id: u32, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
+        ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         let (_, _, w) = self.validate_and_write_headers(stream_id, false, H2OutboundKind::Response { informational: true, is_connect: false }, headers, OutboundPrecond::InfoResponse { stream_id }, out)?;
         if let Some(slot) = self.streams.slot_of(stream_id)
             && self.streams.get_slot(slot).state == StreamState::ReservedLocal
@@ -91,12 +86,10 @@ impl H2Connection {
     }
     /// Encodes a server `1xx` informational response into `out`.
     pub fn send_informational_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         self.send_informational_response_inner(stream_id, &mut as_dyn_sink(out), OutboundHeaders::Pairs(headers))
     }
     /// Encodes a server final response (`HEADERS` + `CONTINUATION`) into `out`.
     pub fn send_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         self.send_response_inner(stream_id, end_stream, &mut as_dyn_sink(out), OutboundHeaders::Pairs(headers))
     }
     /// Encodes an RFC 8470 §5.2 `425 Too Early` final response (`:status: 425`, `content-length: 0`, `END_STREAM`) into `out`.
@@ -105,7 +98,6 @@ impl H2Connection {
     }
     /// Encodes a server response from a [`marbhttp_header_secure::ResponseHead`] into `out`.
     pub fn send_response_head(&mut self, stream_id: u32, head: &marbhttp_header_secure::ResponseHead, end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         let st = head.status();
         let sb = format_status_bytes(st);
         let pre = response_head_prefix(&sb);
@@ -119,7 +111,6 @@ impl H2Connection {
     }
     /// Encodes a server final response with per-header [`IndexingMode`] control into `out`.
     pub fn send_response_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         self.send_response_inner(stream_id, end_stream, &mut as_dyn_sink(out), OutboundHeaders::Modes(headers))
     }
     /// Encodes trailing `HEADERS` (`END_STREAM`) into `out`.
@@ -460,6 +451,7 @@ impl H2Connection {
         res
     }
     fn send_request_inner(&mut self, end_stream: bool, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
+        ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
         let sid = self.next_local_stream_id();
         let (meta, _, _) =
             self.validate_and_write_headers(sid, end_stream, H2OutboundKind::Request { allow_connect_proto: self.remote_enable_connect_protocol() }, headers, OutboundPrecond::Request { sid, end_stream }, out)?;
@@ -482,6 +474,7 @@ impl H2Connection {
         Ok(sid)
     }
     fn send_push_promise_inner(&mut self, assoc_sid: u32, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
+        ensure!(self.config.role == H2Role::Server && self.config.enable_push && self.peer_enable_push(), H2Error::ProtocolError);
         let pid = self.next_local_stream_id();
         let (meta, _, _) = self.validate_and_write_headers(assoc_sid, false, H2OutboundKind::PushPromise, headers, OutboundPrecond::PushPromise { assoc_sid, promised_sid: pid }, out)?;
         self.last_local_stream_id = pid;
@@ -496,6 +489,7 @@ impl H2Connection {
         Ok(pid)
     }
     fn send_response_inner(&mut self, stream_id: u32, end_stream: bool, out: &mut dyn ByteSink, headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
+        ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
         let slot_res = self.writable_stream_slot(stream_id, false).map(|s| (s, self.streams.get_slot(s).request_method()));
         let is_c = matches!(slot_res, Ok((_, RequestMethod::Connect)));
         let (meta, expected, w) =
@@ -574,17 +568,20 @@ impl H2Connection {
         self.check_stream_out_body(slot, stream_id, total, end_stream)?;
         Ok((slot, self.conn_send_window.min(send_win).max(0) as usize))
     }
-    #[inline(never)]
-    fn send_data_slices_partial_dyn(&mut self, stream_id: u32, chunks: &[&[u8]], total: usize, end_stream: bool, out: &mut dyn ByteSink) -> Result<(usize, usize), H2Error> {
+    fn partial_data_plan(&self, stream_id: u32, total: usize, end_stream: bool) -> Result<Option<(u32, usize, bool)>, H2Error> {
         let (slot, avail) = self.prepare_partial_data(stream_id, total, end_stream)?;
-        if total == 0 {
-            return self.write_data_slices(stream_id, slot, &[], 0, end_stream, out).map(|w| (0, w));
-        }
-        if avail == 0 {
-            return Ok((0, 0));
+        if total > 0 && avail == 0 {
+            return Ok(None);
         }
         let n = total.min(avail);
-        Ok((n, self.write_data_slices(stream_id, slot, chunks, n, end_stream && n == total, out)?))
+        Ok(Some((slot, n, end_stream && n == total)))
+    }
+    #[inline(never)]
+    fn send_data_slices_partial_dyn(&mut self, stream_id: u32, chunks: &[&[u8]], total: usize, end_stream: bool, out: &mut dyn ByteSink) -> Result<(usize, usize), H2Error> {
+        let Some((slot, n, end)) = self.partial_data_plan(stream_id, total, end_stream)? else {
+            return Ok((0, 0));
+        };
+        Ok((n, self.write_data_slices(stream_id, slot, if n == 0 { &[] } else { chunks }, n, end, out)?))
     }
     /// Encodes as much of `data` as fits in available send windows, returning `(payload_bytes_sent, wire_bytes_written)`.
     #[inline(always)]
@@ -747,16 +744,10 @@ impl H2Connection {
     /// payload bytes are sent and returning `(payload_bytes_sent, wire_bytes_queued)`.
     pub fn send_data_vectored_segments_partial<'a>(&mut self, stream_id: u32, chunks: &[&'a [u8]], end_stream: bool, out: &mut Vec<FrameSegments<'a>>) -> Result<(usize, usize), H2Error> {
         let total = Self::checked_chunks_len(chunks)?;
-        let (slot, avail) = self.prepare_partial_data(stream_id, total, end_stream)?;
-        if total == 0 {
-            return self.push_vectored_data_segments((stream_id, slot), &[], 0, end_stream, true, out).map(|w| (0, w));
-        }
-        if avail == 0 {
+        let Some((slot, n, end)) = self.partial_data_plan(stream_id, total, end_stream)? else {
             return Ok((0, 0));
-        }
-        let send_len = total.min(avail);
-        let wire = self.push_vectored_data_segments((stream_id, slot), chunks, send_len, end_stream && send_len == total, true, out)?;
-        Ok((send_len, wire))
+        };
+        Ok((n, self.push_vectored_data_segments((stream_id, slot), if n == 0 { &[] } else { chunks }, n, end, true, out)?))
     }
     fn finish_data_segments<'a>(&mut self, stream_id: u32, slot: u32, data: &'a [u8], end_stream: bool, max_f: usize, avail_win: usize) -> Result<FrameSegments<'a>, H2Error> {
         let pad_len = if self.config.outbound_padding != H2PaddingPolicy::Disabled { self.select_pad_len(data.len(), (max_f - data.len()).min(avail_win.saturating_sub(data.len()))) } else { 0 };

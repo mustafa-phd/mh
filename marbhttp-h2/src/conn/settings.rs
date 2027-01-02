@@ -122,11 +122,15 @@ impl H2Connection {
     pub fn send_settings(&mut self, settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         self.send_settings_dyn(settings, &mut as_dyn_sink(out))
     }
+    fn check_send_settings_limits(&self, count: usize) -> Result<(), H2Error> {
+        ensure!(self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded);
+        ensure!(count.checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
+        ensure!(count <= self.config.max_settings_entries, H2Error::ControlFrameLimitExceeded);
+        Ok(())
+    }
     #[inline(never)]
     pub(crate) fn send_settings_dyn(&mut self, settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        ensure!(self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded);
-        ensure!(settings.len().checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
-        ensure!(settings.len() <= self.config.max_settings_entries, H2Error::ControlFrameLimitExceeded);
+        self.check_send_settings_limits(settings.len())?;
         let (role, mut enable_connect, mut no_prio, mut pending) = (self.config.role, self.config.enable_connect_protocol, self.opt_bool_flag(F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL), PendingLocalSettings::default());
         let written = encode_settings_parts_with_dyn(settings, &[], out, &mut |s| {
             s.validate()?;
@@ -167,14 +171,11 @@ impl H2Connection {
     /// Encodes local [`H2Config`](super::H2Config) parameters plus `SettingId::Unknown` extensions in one atomic `SETTINGS` frame (and connection `WINDOW_UPDATE` if needed).
     pub fn send_local_settings_with_extensions(&mut self, extensions: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         let out = &mut as_dyn_sink(out);
-        ensure!(self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded);
         for &s in extensions {
             ensure!(matches!(s.id, SettingId::Unknown(_)), H2Error::ProtocolError);
         }
-        let max_entries = self.config.max_settings_entries;
         if self.has_flag(F_LOC_SETTINGS_SENT) {
-            ensure!(extensions.len() <= max_entries, H2Error::ControlFrameLimitExceeded);
-            ensure!(extensions.len().checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
+            self.check_send_settings_limits(extensions.len())?;
             let w = encode_settings_parts_with_dyn(extensions, &[], out, &mut |_| Ok(()))?;
             self.push_pending_local_settings(PendingLocalSettings::default());
             return Ok(w);
@@ -197,8 +198,7 @@ impl H2Connection {
             }
         }
         let total = n.checked_add(extensions.len()).ok_or(H2Error::ControlFrameLimitExceeded)?;
-        ensure!(total <= max_entries, H2Error::ControlFrameLimitExceeded);
-        ensure!(total.checked_mul(6).is_some_and(|l| l <= self.effective_max_send_frame_size() as usize), H2Error::FrameSizeError);
+        self.check_send_settings_limits(total)?;
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             encode_settings_parts_with_dyn(&local[..n], extensions, out, &mut |_| Ok(()))?;
             let d = self.config.initial_connection_window_size - DEFAULT_INITIAL_WINDOW_SIZE;
@@ -395,12 +395,9 @@ impl H2Connection {
             self.check_stream_windows(min_delta, max_delta, false)?;
         }
         self.commit_remote_settings(st);
-        if !ext.is_empty() {
+        if !ext.is_empty() || !wt_buf.is_empty() {
             let c = self.cold_mut();
             ext.for_each(|(id, val)| c.record_remote_ext_setting(id, val));
-        }
-        if !wt_buf.is_empty() {
-            let c = self.cold_mut();
             wt_buf.for_each(|(id, val)| c.record_remote_wt_setting(id, val));
         }
         if seen_iws && final_delta != 0 && !self.streams.is_empty() {

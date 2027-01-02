@@ -230,18 +230,8 @@ struct DecCache {
 impl DecCache {
     fn new(hash_seed: u64) -> Self {
         let seed = if hash_seed != 0 { (hash_seed ^ (hash_seed >> 32)) as u32 | 1 } else { next_seed32() };
-        Self {
-            mru: MruHdr::EMPTY,
-            last_replace_gen: u64::MAX,
-            last_replace_key: 0,
-            tail: TailMeta::EMPTY,
-            seed,
-            _pad: 0,
-            mru_wire: [0; WIRE_INLINE_MAX],
-            tail_vals: None,
-            arena: Lru4SectionArena::new(),
-            recent_exact: [0; CACHE_RECENT_LEN],
-        }
+        let (mru, last_replace_gen, last_replace_key, tail, _pad) = (MruHdr::EMPTY, u64::MAX, 0, TailMeta::EMPTY, 0);
+        Self { mru, last_replace_gen, last_replace_key, tail, seed, _pad, mru_wire: [0; WIRE_INLINE_MAX], tail_vals: None, arena: Lru4SectionArena::new(), recent_exact: [0; CACHE_RECENT_LEN] }
     }
     fn set_mru(&mut self, slot_idx: usize) {
         let slot = &self.arena.slots[slot_idx];
@@ -478,19 +468,23 @@ impl HpackDecoder {
     /// Decodes an HPACK header block into `scratch` without per-header heap allocations.
     #[inline(always)]
     pub fn decode_into(&mut self, block: &[u8], scratch: &mut HeaderBlockScratch, max_header_list_size: usize) -> Result<(), H2Error> {
-        if self.cache.is_none() {
-            if let Ok(c) = <&[u8; 6]>::try_from(block)
-                && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE
-                && max_header_list_size >= STATIC_FAST_CAP * 60
-                && scratch.static_key == ((6u64 << 56) | (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64) | ((u16::from_le_bytes([c[4], c[5]]) as u64) << 32))
-            {
-                return Ok(());
-            }
-            if block.len().wrapping_sub(1) < STATIC_FAST_CAP && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && max_header_list_size >= STATIC_FAST_CAP * 60 {
-                return self.decode_static_populate(block, max_header_list_size, scratch);
-            }
-        } else if self.try_mru_decode(block, max_header_list_size, scratch) {
+        if self.cache.is_none()
+            && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE
+            && max_header_list_size >= STATIC_FAST_CAP * 60
+            && let Ok(c) = <&[u8; 6]>::try_from(block)
+            && scratch.static_key == ((6u64 << 56) | (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64) | ((u16::from_le_bytes([c[4], c[5]]) as u64) << 32))
+        {
             return Ok(());
+        }
+        self.decode_into_slow(block, scratch, max_header_list_size)
+    }
+    #[inline(never)]
+    fn decode_into_slow(&mut self, block: &[u8], scratch: &mut HeaderBlockScratch, max_header_list_size: usize) -> Result<(), H2Error> {
+        if self.try_mru_decode(block, max_header_list_size, scratch) {
+            return Ok(());
+        }
+        if self.cache.is_none() && block.len().wrapping_sub(1) < STATIC_FAST_CAP && self.required_table_size_update == NO_REQ_TABLE_SIZE_UPDATE && max_header_list_size >= STATIC_FAST_CAP * 60 {
+            return self.decode_static_populate(block, max_header_list_size, scratch);
         }
         self.decode_loop_outlined(block, max_header_list_size, scratch)
     }

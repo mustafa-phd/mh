@@ -150,24 +150,29 @@ pub fn encode_config_http2_settings<S: ByteSink + ?Sized>(config: &H2Config, out
 pub fn decode_http2_settings_into<S: ByteSink + ?Sized>(input: &[u8], max_frame_size: u32, out: &mut S) -> Result<usize, H2Error> {
     decode_http2_settings_into_dyn(input, max_frame_size, &mut as_dyn_sink(out))
 }
-fn for_each_b64url_setting(input: &[u8], max_frame_size: u32, max_entries: Option<usize>, mut f: impl FnMut([u8; 6], Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
+#[inline(always)]
+fn for_each_b64url_setting(input: &[u8], max_frame_size: u32, max_entries: Option<usize>, mut f: impl FnMut(Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
     let dl = b64url_decoded_len(input.len())?;
     if let Some(max_e) = max_entries {
         ensure!(dl <= max_e.saturating_mul(6), H2Error::ControlFrameLimitExceeded);
     }
     ensure!(dl <= max_frame_size as usize && dl.is_multiple_of(6), H2Error::FrameSizeError);
     for c in input.as_chunks::<8>().0 {
-        let raw = decode_b64url_setting8(c)?;
-        let s = Setting::from_bytes(&raw);
+        let (id, value) = decode_b64url_setting8_raw(c)?;
+        let s = Setting { id: SettingId::from_u16(id), value };
         s.validate()?;
-        f(raw, s)?;
+        f(s)?;
     }
     Ok(dl)
 }
 #[inline(never)]
 fn decode_http2_settings_into_dyn(input: &[u8], max_frame_size: u32, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
     let start = out.len();
-    for_each_b64url_setting(input, max_frame_size, None, |raw, _| out.try_extend_from_slice(&raw).map_err(H2Error::from)).inspect_err(|_| out.truncate(start))
+    for_each_b64url_setting(input, max_frame_size, None, |s| {
+        let (ib, vb) = (s.id.as_u16().to_be_bytes(), s.value.to_be_bytes());
+        out.try_extend_from_slice(&[ib[0], ib[1], vb[0], vb[1], vb[2], vb[3]]).map_err(H2Error::from)
+    })
+    .inspect_err(|_| out.truncate(start))
 }
 #[doc = "Decodes and validates an `HTTP2-Settings` header value (RFC 7540 §3.2.1) into any [`ByteSink`], clearing `out` first."]
 pub fn decode_http2_settings<S: ByteSink + ?Sized>(input: &[u8], max_frame_size: u32, out: &mut S) -> Result<(), H2Error> {
@@ -183,27 +188,15 @@ fn decode_b64url_setting8_raw(c: &[u8; 8]) -> Result<(u16, u32), H2Error> {
     let lo = ((b0 as u32) << 18) | ((b1 as u32) << 12) | ((b2 as u32) << 6) | (b3 as u32);
     Ok(((hi >> 8) as u16, ((hi & 0xFF) << 24) | lo))
 }
-#[inline(always)]
-fn decode_b64url_setting8(c: &[u8; 8]) -> Result<[u8; 6], H2Error> {
-    let (id, val) = decode_b64url_setting8_raw(c)?;
-    let (ib, vb) = (id.to_be_bytes(), val.to_be_bytes());
-    Ok([ib[0], ib[1], vb[0], vb[1], vb[2], vb[3]])
-}
 pub(crate) fn decode_h2c_settings_state(input: &[u8], max_frame_size: u32, max_settings_entries: usize, eff_enc_hts: usize, mut on_ext: impl FnMut(u16, u32)) -> Result<RemoteSettingsState, H2Error> {
-    let dl = b64url_decoded_len(input.len())?;
-    ensure!(dl <= max_settings_entries.saturating_mul(6), H2Error::ControlFrameLimitExceeded);
-    ensure!(dl <= max_frame_size as usize && dl.is_multiple_of(6), H2Error::FrameSizeError);
     let mut st = RemoteSettingsState::default_initial();
-    for c in input.as_chunks::<8>().0 {
-        let (id, value) = decode_b64url_setting8_raw(c)?;
-        let s = Setting { id: SettingId::from_u16(id), value };
-        s.validate()?;
-        if let SettingId::Unknown(ext_id) = s.id {
-            on_ext(ext_id, value);
-        } else {
-            st.apply_setting(s, eff_enc_hts, false)?;
+    for_each_b64url_setting(input, max_frame_size, Some(max_settings_entries), |s| match s.id {
+        SettingId::Unknown(ext_id) => {
+            on_ext(ext_id, s.value);
+            Ok(())
         }
-    }
+        _ => st.apply_setting(s, eff_enc_hts, false),
+    })?;
     Ok(st)
 }
 #[inline(always)]

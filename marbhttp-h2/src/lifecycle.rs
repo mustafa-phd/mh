@@ -45,12 +45,8 @@ impl BdpState {
             self.bytes_since_ping = self.bytes_since_ping.saturating_add(len as u64);
         }
     }
-    pub(crate) const fn match_ack(&self, opaque: [u8; 8]) -> Option<(Option<u64>, u64)> {
-        if self.ping_in_flight && u64::from_ne_bytes(self.ping_opaque) == u64::from_ne_bytes(opaque) {
-            Some((self.ping_sent_us, self.bytes_since_ping))
-        } else {
-            None
-        }
+    pub(crate) fn match_ack(&self, opaque: [u8; 8]) -> Option<(Option<u64>, u64)> {
+        (self.ping_in_flight && self.ping_opaque == opaque).then_some((self.ping_sent_us, self.bytes_since_ping))
     }
     pub(crate) fn record_rtt(&mut self, now: Option<u64>, sent: Option<u64>) -> Option<u64> {
         let rtt = now?.saturating_sub(sent?).max(1);
@@ -101,6 +97,10 @@ pub(crate) struct PendingLocalSettings {
 }
 fn compute_bdp_target(bytes: u64, cur: u32, cap: u32) -> Option<u32> {
     (bytes >= (cur as u64).saturating_mul(2) / 3 && cur < cap).then(|| bytes.saturating_mul(2).max((cur as u64).saturating_mul(2)).min(cap as u64) as u32)
+}
+fn tagged_ping_opaque(prev_seq: u64, tag: u64) -> (u64, [u8; 8]) {
+    let seq = prev_seq.wrapping_add(1);
+    (seq, (tag | (seq & 0x0000_FFFF_FFFF_FFFF)).to_be_bytes())
 }
 #[cold]
 #[inline(never)]
@@ -245,10 +245,7 @@ impl H2Connection {
         let do_idle = !do_shutdown && !do_max_age && no_ga && self.active_stream_count() == 0 && t_ref.and_then(|t| t.idle_deadline_us).is_some_and(|dl| now >= dl);
         let ka_probe = if ka_ping_dl.is_none() && self.keep_alive_probing_enabled() {
             let probe_at = *self.timers_mut().keep_alive_next_probe_us.get_or_insert_with(|| now.saturating_add(ka_int));
-            (now >= probe_at).then(|| {
-                let seq = self.timers().map_or(0, |t| t.keep_alive_seq).wrapping_add(1);
-                (seq, (0x4B41_0000_0000_0000u64 | (seq & 0x0000_FFFF_FFFF_FFFF)).to_be_bytes())
-            })
+            (now >= probe_at).then(|| tagged_ping_opaque(self.timers().map_or(0, |t| t.keep_alive_seq), 0x4B41_0000_0000_0000))
         } else {
             if ka_ping_dl.is_none()
                 && ka_int > 0
@@ -263,10 +260,7 @@ impl H2Connection {
         }
         let prev_goaway = self.local_goaway_last_stream_id;
         let prev_gs = self.timers().map(|t| (t.graceful_shutdown_ping, t.graceful_shutdown_deadline_us, t.idle_deadline_us, t.max_age_deadline_us, t.max_age_grace_deadline_us, t.rotation_ping_seq));
-        let rot_ping = do_max_age.then(|| {
-            let seq = self.timers().map_or(0, |t| t.rotation_ping_seq).wrapping_add(1);
-            (seq, (0x4147_4500_0000_0000u64 | (seq & 0x0000_FFFF_FFFF_FFFF)).to_be_bytes())
-        });
+        let rot_ping = do_max_age.then(|| tagged_ping_opaque(self.timers().map_or(0, |t| t.rotation_ping_seq), 0x4147_4500_0000_0000));
         let written = write_atomic(out, |out| -> Result<(), H2Error> {
             if do_shutdown || do_idle {
                 self.finish_graceful_shutdown(out)?;

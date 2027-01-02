@@ -249,6 +249,10 @@ impl H2Connection {
         }
         feed_res
     }
+    #[inline]
+    fn is_redundant_goaway(last_stream_id: u32, is_fatal: bool, prev: u32, prev_fatal: bool) -> bool {
+        last_stream_id > prev || (last_stream_id == prev && (!is_fatal || prev_fatal))
+    }
     #[cold]
     #[inline(never)]
     fn emit_pending_reply(&mut self, reply: PendingReply, queued: bool, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
@@ -263,17 +267,15 @@ impl H2Connection {
                 Ok(w)
             }
             PendingReply::RstStreamAndConnWindowUpdate(stream_id, error_code) => self.emit_rst_and_conn_window_update(stream_id, error_code, out),
-            PendingReply::GoAway(last_stream_id, error_code, debug_data) if queued => {
-                if self.local_goaway_last_stream_id != GOAWAY_NONE {
-                    let prev = self.local_goaway_last_stream_id - 1;
-                    let is_fatal = error_code != ErrorCode::NoError;
-                    if last_stream_id > prev || (last_stream_id == prev && (!is_fatal || self.cold.as_deref().is_some_and(|c| c.local_goaway_fatal))) {
-                        return Ok(0);
-                    }
+            PendingReply::GoAway(last_stream_id, error_code, debug_data) => {
+                if queued
+                    && self.local_goaway_last_stream_id != GOAWAY_NONE
+                    && Self::is_redundant_goaway(last_stream_id, error_code != ErrorCode::NoError, self.local_goaway_last_stream_id - 1, self.cold.as_deref().is_some_and(|c| c.local_goaway_fatal))
+                {
+                    return Ok(0);
                 }
                 self.send_goaway_dyn(last_stream_id, error_code, debug_data, out)
             }
-            PendingReply::GoAway(last_stream_id, error_code, debug_data) => self.send_goaway_dyn(last_stream_id, error_code, debug_data, out),
             PendingReply::ConnWindowUpdate => self.release_capacity_inner(0, 0, 0, out),
         }
     }
@@ -289,7 +291,7 @@ impl H2Connection {
         if let PendingReply::GoAway(last_stream_id, error_code, _) = reply {
             let is_fatal = error_code != ErrorCode::NoError;
             if let Some(prev) = self.effective_local_goaway_last_stream_id()
-                && (last_stream_id > prev || (last_stream_id == prev && (!is_fatal || self.has_fatal_local_goaway())))
+                && Self::is_redundant_goaway(last_stream_id, is_fatal, prev, self.has_fatal_local_goaway())
             {
                 return Ok(());
             }
@@ -892,32 +894,27 @@ impl H2Connection {
     }
     fn handle_continuation<'a>(&mut self, stream_id: u32, end_headers: bool, header_block: &[u8]) -> Result<H2Event<'a>, H2Error> {
         let max_list = self.active_max_header_list_size() as usize;
-        let cont = self.cold.as_deref_mut().and_then(|c| c.continuation.as_mut()).ok_or(H2Error::UnexpectedContinuation)?;
-        ensure!(cont.stream_id == stream_id, H2Error::ContinuationRequired);
-        cont.frames_seen += 1;
-        let max_wire = max_list.saturating_mul(4).saturating_add(64);
-        let (kind, frames_seen, new_len) = (cont.kind, cont.frames_seen, cont.hpack.total_wire_bytes.saturating_add(header_block.len()));
-        let abort_err = if frames_seen > self.config.max_continuation_frames {
-            Some(H2Error::ContinuationLimitExceeded)
-        } else if new_len > max_wire {
-            Some(H2Error::HeaderListTooLarge)
-        } else {
-            self.record_control_frame().err()
-        };
-        if let Some(err) = abort_err {
-            if let Some(c) = self.cold.as_deref_mut() {
-                c.continuation = None;
-            }
-            self.scratch.clear();
-            self.sync_fast_ready();
-            self.remove_if_resp_or_trailers(stream_id, kind);
-            return Err(err);
-        }
+        let cont_ref = self.cold.as_deref().and_then(|c| c.continuation.as_deref()).ok_or(H2Error::UnexpectedContinuation)?;
+        ensure!(cont_ref.stream_id == stream_id, H2Error::ContinuationRequired);
         let mut cont = self.cold.as_deref_mut().and_then(|c| c.continuation.take()).ok_or(H2Error::UnexpectedContinuation)?;
-        cont.hpack.total_wire_bytes = new_len;
-        let dec_res =
-            self.hpack.decode_stream_fragment(&mut cont.hpack, header_block, &mut self.scratch, max_list).and_then(|()| if end_headers { self.hpack.finish_stream(&mut cont.hpack, &mut self.scratch) } else { Ok(()) });
-        if let Err(err) = dec_res {
+        cont.frames_seen += 1;
+        let new_len = cont.hpack.total_wire_bytes.saturating_add(header_block.len());
+        let res = if cont.frames_seen > self.config.max_continuation_frames {
+            Err(H2Error::ContinuationLimitExceeded)
+        } else if new_len > max_list.saturating_mul(4).saturating_add(64) {
+            Err(H2Error::HeaderListTooLarge)
+        } else {
+            cont.hpack.total_wire_bytes = new_len;
+            self.record_control_frame().and_then(|()| self.hpack.decode_stream_fragment(&mut cont.hpack, header_block, &mut self.scratch, max_list)).and_then(|()| {
+                if end_headers {
+                    self.hpack.finish_stream(&mut cont.hpack, &mut self.scratch)
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        if let Err(err) = res {
+            self.scratch.clear();
             self.sync_fast_ready();
             self.remove_if_resp_or_trailers(stream_id, cont.kind);
             return Err(err);

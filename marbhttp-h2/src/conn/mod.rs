@@ -320,25 +320,18 @@ pub(super) const fn is_builtin_frame_type(frame_type: u8) -> bool {
     matches!(frame_type, 0x00..=0x09 | 0x0a | 0x0c | 0x10 | 0x11)
 }
 pub(super) fn is_valid_h2_field_value(value: &[u8]) -> bool {
-    if let (Some(&f), Some(&l)) = (value.first(), value.last())
-        && (matches!(f, b' ' | b'\t') || matches!(l, b' ' | b'\t'))
-    {
-        return false;
-    }
-    marbhttp_header_secure::value_control_free(value)
+    !value.first().is_some_and(|b| matches!(b, b' ' | b'\t')) && !value.last().is_some_and(|b| matches!(b, b' ' | b'\t')) && marbhttp_header_secure::value_control_free(value)
 }
 fn int_map_with_seed<V>(seed: u64) -> IntMap<V> {
-    if seed != 0 {
-        IntMap::with_seed(seed)
-    } else {
-        IntMap::new()
+    match seed {
+        0 => IntMap::new(),
+        s => IntMap::with_seed(s),
     }
 }
 fn int_set_with_seed(seed: u64) -> IntSet {
-    if seed != 0 {
-        IntSet::with_seed(seed)
-    } else {
-        IntSet::new()
+    match seed {
+        0 => IntSet::new(),
+        s => IntSet::with_seed(s),
     }
 }
 
@@ -375,13 +368,7 @@ pub(super) struct CapsuleState {
 }
 impl CapsuleState {
     fn with_seed(seed: u64) -> Self {
-        Self {
-            capsule_readers: int_map_with_seed(seed),
-            capsule_buffered_bytes: 0,
-            pending_eof_capsule_queue: VecDeque::new(),
-            pending_eof_capsules: int_set_with_seed(seed),
-            pending_eof_wt_capsules: int_set_with_seed(seed),
-        }
+        Self { capsule_readers: int_map_with_seed(seed), pending_eof_capsules: int_set_with_seed(seed), pending_eof_wt_capsules: int_set_with_seed(seed), ..Self::default() }
     }
     pub(super) fn is_pending_wt_eof(&self, sid: u32) -> bool {
         self.pending_eof_wt_capsules.contains(sid as u64)
@@ -914,11 +901,9 @@ impl H2Connection {
     }
     /// Consumes and returns the most recent stream-level [`StreamErrorContext`], if any.
     pub fn take_last_stream_error(&mut self) -> Option<StreamErrorContext> {
-        let res = self.last_stream_error.take().map(|(stream_id, error)| StreamErrorContext { stream_id, error_code: error.error_code(), error });
-        if res.is_some() {
-            self.sync_fast_ready();
-        }
-        res
+        let (stream_id, error) = self.last_stream_error.take()?;
+        self.sync_fast_ready();
+        Some(StreamErrorContext { stream_id, error_code: error.error_code(), error })
     }
     /// Updates the RFC 9218 [`StreamPriority`] of an active stream, returning `true` if active.
     pub fn set_stream_priority(&mut self, stream_id: u32, priority: StreamPriority) -> bool {
@@ -1033,11 +1018,9 @@ impl H2Connection {
         self.cold.as_deref().map_or(0, |c| c.local_open_streams)
     }
     pub(crate) fn stream_hash_seed(&self) -> u64 {
-        let s = self.hpack.hash_seed();
-        if s == 0 {
-            0
-        } else {
-            s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95
+        match self.hpack.hash_seed() {
+            0 => 0,
+            s => s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95,
         }
     }
     pub(super) fn inc_open_stream(&mut self, sid: u32) {
@@ -1067,11 +1050,9 @@ impl H2Connection {
         }
     }
     pub(super) fn max_reserved_remote_streams(&self) -> u32 {
-        let m = self.active_max_concurrent_streams();
-        if m == 0 {
-            0
-        } else {
-            m.clamp(8, 1_024)
+        match self.active_max_concurrent_streams() {
+            0 => 0,
+            m => m.clamp(8, 1_024),
         }
     }
     pub(super) fn clear_connect_flags_slot(&mut self, slot: u32) {
@@ -1130,15 +1111,19 @@ impl H2Connection {
         let seed = self.stream_hash_seed();
         crate::get_or_alloc_boxed(&mut self.cold, || ColdQueues::new_with_seed(seed))
     }
+    fn set_cold_stream_opt<V>(&mut self, sid: u32, val: Option<V>, map: impl FnOnce(&mut ColdQueues) -> &mut IntMap<V>) {
+        if let Some(v) = val {
+            map(self.cold_mut()).insert(sid as u64, v);
+        } else if let Some(c) = self.cold.as_deref_mut() {
+            let m = map(c);
+            if !m.is_empty() {
+                m.remove(sid as u64);
+            }
+        }
+    }
     pub(super) fn set_stream_out_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>) {
         self.streams.get_slot_mut(slot).set_flag(crate::sched::FLAG_HAS_OUT_CL, expected.is_some());
-        if let Some(cl) = expected {
-            self.cold_mut().out_body_remaining.insert(sid as u64, cl);
-        } else if let Some(c) = self.cold.as_deref_mut()
-            && !c.out_body_remaining.is_empty()
-        {
-            c.out_body_remaining.remove(sid as u64);
-        }
+        self.set_cold_stream_opt(sid, expected, |c| &mut c.out_body_remaining);
     }
     pub(super) fn check_stream_out_body(&self, slot: u32, sid: u32, len: usize, end_stream: bool) -> Result<(), H2Error> {
         if self.streams.get_slot(slot).has_flag(crate::sched::FLAG_HAS_OUT_CL) {
@@ -1175,13 +1160,7 @@ impl H2Connection {
     }
     pub(super) fn set_stream_in_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>, max_body: u64) -> Result<(), H2Error> {
         let large = self.streams.get_slot_mut(slot).set_body_expected_inline(expected, max_body)?;
-        if let Some(bt) = large {
-            self.cold_mut().large_in_bodies.insert(sid as u64, bt);
-        } else if let Some(c) = self.cold.as_deref_mut()
-            && !c.large_in_bodies.is_empty()
-        {
-            c.large_in_bodies.remove(sid as u64);
-        }
+        self.set_cold_stream_opt(sid, large, |c| &mut c.large_in_bodies);
         Ok(())
     }
     pub(crate) fn timers(&self) -> Option<&TimerState> {
@@ -1220,9 +1199,7 @@ impl H2Connection {
         self.streams.get_mut(sid).ok_or(if c { H2Error::StreamClosed } else { H2Error::ProtocolError })
     }
     pub(super) fn fail_stream<T>(&mut self, sid: u32, res: Result<T, H2Error>) -> Result<T, H2Error> {
-        res.inspect_err(|_| {
-            self.remove_stream(sid);
-        })
+        res.inspect_err(|_| _ = self.remove_stream(sid))
     }
     #[inline(always)]
     pub(super) fn record_control_frame(&mut self) -> Result<(), H2Error> {
@@ -1308,10 +1285,8 @@ impl H2Connection {
     /// assert_eq!((stats.active_streams, stats.rst_stream_count, stats.hpack_decoder_table_size), (0, 0, 0));
     /// ```
     pub fn stats(&self) -> H2ConnectionStats {
-        let (reserved_local_streams, reserved_remote_streams, control_frame_streak, data_frame_overhead, pending_settings_acks) = match self.cold.as_deref() {
-            Some(c) => (c.reserved_local_streams, c.reserved_remote_streams, c.control_frame_streak, c.data_frame_overhead, c.pending_local_settings.len() as u32),
-            None => (0, 0, 0, 0, 0),
-        };
+        let (reserved_local_streams, reserved_remote_streams, control_frame_streak, data_frame_overhead, pending_settings_acks) =
+            self.cold.as_deref().map_or((0, 0, 0, 0, 0), |c| (c.reserved_local_streams, c.reserved_remote_streams, c.control_frame_streak, c.data_frame_overhead, c.pending_local_settings.len() as u32));
         H2ConnectionStats {
             active_streams: self.streams.len(),
             local_open_streams: self.local_open_streams(),
