@@ -14,13 +14,15 @@ usage() {
     cat <<'EOF'
 Usage: bench/verify/fetch_official_corpora.sh [OPTIONS]
 
-Idempotently downloads all 26 pinned official upstream HTTP/HPACK/QPACK/Structured-Field/
+Idempotently downloads all 34 pinned official upstream HTTP/HPACK/QPACK/Structured-Field/
 URL/Smuggling/Cookie/CORS/Cache/Fetch/MIME-Sniffing/Range/CSP/Referrer/Trace-Context/
-Browser-Security/Server-Timing/OHTTP/QUIC-CVN/Proxy-Status test corpora into a private
-user-owned local cache directory (default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora)
+Browser-Security/Server-Timing/WebSocket/Compression-Dictionary/URLPattern/Nosniff/
+Content-Length/Content-Type/SWR/Content-Disposition/OHTTP/QUIC-CVN/Proxy-Status test
+corpora into a private user-owned local cache directory
+(default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora)
 without ever dirtying the git working tree.
 
-Fetched corpora (26 suites, all pinned to verified commit SHAs / SHA-256 digests):
+Fetched corpora (34 suites, all pinned to verified commit SHAs / SHA-256 digests):
   1. http2jp/hpack-test-case       (RFC 7541 HPACK wire test vectors)
   2. httpwg/structured-field-tests (RFC 9651 / RFC 9218 Priority structured fields)
   3. WPT urltestdata.json          (WHATWG / RFC 3986 URI/URL edge cases)
@@ -44,9 +46,17 @@ Fetched corpora (26 suites, all pinned to verified commit SHAs / SHA-256 digests
  21. WPT fetch/metadata/           (W3C Fetch Metadata Sec-Fetch-* fixtures, via wpt-fetch-metadata)
  22. WPT permissions-policy/       (W3C Permissions-Policy header fixtures, via wpt-permissions-policy)
  23. WPT server-timing/            (W3C Server-Timing & Timing-Allow-Origin fixtures, via wpt-server-timing)
- 24. IETF RFC 9458 (OHTTP)         (RFC 9458 Appendix A Oblivious HTTP wire vectors, via rfc9458-ohttp)
- 25. IETF RFC 9368 (QUIC CVN)      (RFC 9368 QUIC Compatible Version Negotiation spec vectors, via rfc9368-quic-cvn)
- 26. IETF RFC 9209 (Proxy-Status)  (RFC 9209 Proxy-Status header example vectors, via rfc9209-proxy-status)
+ 24. WPT websockets/               (RFC 6455 / RFC 7692 WebSocket handshake & extension fixtures, via wpt-websockets)
+ 25. WPT fetch/compression-dictionary/ (RFC 9842 Compression Dictionary Transport fixtures, via wpt-compression-dictionary)
+ 26. WPT urlpattern/resources/     (WHATWG URLPattern testdata fixtures, via wpt-urlpattern)
+ 27. WPT fetch/nosniff/            (Fetch X-Content-Type-Options: nosniff fixtures, via wpt-nosniff)
+ 28. WPT fetch/content-length/     (RFC 9110/9112 Content-Length framing fixtures, via wpt-content-length)
+ 29. WPT fetch/content-type/       (Fetch Content-Type media-type fixtures, via wpt-content-type)
+ 30. WPT fetch/stale-while-revalidate/ (RFC 5861 stale-while-revalidate cache fixtures, via wpt-stale-while-revalidate)
+ 31. WPT fetch/content-disposition/ (RFC 6266 Content-Disposition fixtures, via wpt-content-disposition)
+ 32. IETF RFC 9458 (OHTTP)         (RFC 9458 Appendix A Oblivious HTTP wire vectors, via rfc9458-ohttp)
+ 33. IETF RFC 9368 (QUIC CVN)      (RFC 9368 QUIC Compatible Version Negotiation spec vectors, via rfc9368-quic-cvn)
+ 34. IETF RFC 9209 (Proxy-Status)  (RFC 9209 Proxy-Status header example vectors, via rfc9209-proxy-status)
 
 Note: Built-in offline vectors for RFC 9111 Cache, WPT Cookie/CORS, RFC 9421
 HTTP Message Signatures, and RFC 9530 Digest always run inside rfc_conformance
@@ -403,6 +413,14 @@ fetch_wpt_shared_corpora() {
         "wpt-fetch-metadata|fetch/metadata/"
         "wpt-permissions-policy|permissions-policy/"
         "wpt-server-timing|server-timing/"
+        "wpt-websockets|websockets/"
+        "wpt-compression-dictionary|fetch/compression-dictionary/"
+        "wpt-urlpattern|urlpattern/resources/"
+        "wpt-nosniff|fetch/nosniff/"
+        "wpt-content-length|fetch/content-length/"
+        "wpt-content-type|fetch/content-type/"
+        "wpt-stale-while-revalidate|fetch/stale-while-revalidate/"
+        "wpt-content-disposition|fetch/content-disposition/"
     )
 
     local all_cached=1

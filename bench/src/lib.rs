@@ -831,6 +831,29 @@ pub fn finish_or_exit(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchRe
         std::process::exit(c);
     }
 }
+/// Saves and/or compares a baseline snapshot without emitting the microbench JSON body to stdout.
+/// Returns exit code `0` (pass), `1` (regression), or `2` (invalid/missing baseline).
+pub fn finish_baseline_check(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>, summary_to_stderr: bool) -> i32 {
+    (|| -> Result<i32, String> {
+        if let Some(p) = &cli.save_baseline {
+            save_report(p, rep)?;
+            eprintln!("Saved {} baseline ({} workloads) to {}", rep.binary, rep.results.len(), p.display());
+        }
+        if let Some(p) = &cli.compare_baseline {
+            let owned = if pre.is_none() { Some(load_report(p)?) } else { None };
+            let cmp = compare_reports_with_gate_all(pre.or(owned.as_ref()).unwrap(), rep, cli.max_regression_pct, cli.min_delta_ns, cli.gate_all)?;
+            let s = cmp.format_summary();
+            if summary_to_stderr {
+                eprint!("{s}");
+            } else {
+                print!("{s}");
+            }
+            return Ok(i32::from(!cmp.passed()));
+        }
+        Ok(0)
+    })()
+    .unwrap_or_else(|e| (eprintln!("error: {e}"), 2).1)
+}
 fn finish_benchmark_inner(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>, tsv: Option<&str>) -> i32 {
     (|| -> Result<i32, String> {
         if let Some(t) = tsv {
@@ -1415,6 +1438,115 @@ struct ComparisonReport {
     rows: Vec<ComparisonRow>,
     missing_in_baseline: Vec<String>,
     missing_in_current: Vec<String>,
+}
+
+/// Bridges `marbhttp-body`'s raw RFC 1951 DEFLATE/INFLATE codecs into `marbhttp-header-secure::websocket` RFC 7692 hooks.
+pub mod ws_deflate {
+    use marbhttp_body::codec::{CompressionLevel, DeflateDecoder, DeflateEncoder, StreamCodec};
+    use marbhttp_header_secure::websocket::{WsDeflateCompressor, WsDeflateDecompressor, WsFrameError};
+    use marbhttp_header_secure::ByteSink;
+
+    pub struct BodyWsDeflateCompressor {
+        inner: DeflateEncoder,
+        no_context_takeover: bool,
+    }
+
+    impl BodyWsDeflateCompressor {
+        pub fn new(level: CompressionLevel, no_context_takeover: bool) -> Self {
+            Self { inner: DeflateEncoder::with_level(level), no_context_takeover }
+        }
+    }
+
+    impl WsDeflateCompressor for BodyWsDeflateCompressor {
+        fn compress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
+            let mut pos = 0usize;
+            let mut tmp = [0u8; 4096];
+            while pos < input.len() {
+                let p = self.inner.process(&input[pos..], &mut tmp, false).map_err(|_| WsFrameError::CompressionFailed)?;
+                if p.produced > 0 {
+                    out.try_extend_from_slice(&tmp[..p.produced])?;
+                }
+                pos += p.consumed;
+                if p.consumed == 0 && p.produced == 0 {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), WsFrameError> {
+            let mut tmp = [0u8; 4096];
+            loop {
+                let p = if self.no_context_takeover { self.inner.full_flush(&mut tmp) } else { self.inner.sync_flush(&mut tmp) }.map_err(|_| WsFrameError::CompressionFailed)?;
+                if p.produced > 0 {
+                    out.try_extend_from_slice(&tmp[..p.produced])?;
+                }
+                if p.finished {
+                    break;
+                }
+                if p.produced == 0 {
+                    return Err(WsFrameError::CompressionFailed);
+                }
+            }
+            Ok(())
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
+
+    pub struct BodyWsDeflateDecompressor {
+        inner: DeflateDecoder,
+    }
+
+    impl Default for BodyWsDeflateDecompressor {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl BodyWsDeflateDecompressor {
+        pub fn new() -> Self {
+            Self { inner: DeflateDecoder::new() }
+        }
+    }
+
+    impl WsDeflateDecompressor for BodyWsDeflateDecompressor {
+        fn decompress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
+            let mut pos = 0usize;
+            let mut tmp = [0u8; 4096];
+            while pos < input.len() {
+                let p = self.inner.process(&input[pos..], &mut tmp, false).map_err(|_| WsFrameError::CompressionFailed)?;
+                if p.produced > 0 {
+                    out.try_extend_from_slice(&tmp[..p.produced])?;
+                }
+                pos += p.consumed;
+                if p.consumed == 0 && p.produced == 0 {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), WsFrameError> {
+            let mut tmp = [0u8; 4096];
+            loop {
+                let p = self.inner.process(&[], &mut tmp, false).map_err(|_| WsFrameError::CompressionFailed)?;
+                if p.produced > 0 {
+                    out.try_extend_from_slice(&tmp[..p.produced])?;
+                }
+                if p.produced == 0 {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
 }
 
 pub mod diff_oracle;

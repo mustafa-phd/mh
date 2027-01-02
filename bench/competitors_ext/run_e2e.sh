@@ -27,15 +27,20 @@ Options:
   --warmup <N>         Unmeasured warmup requests per worker (forwarded when specified)
   --concurrency <N>    Concurrent workers (default: 4; 2 with --self-test unless overridden)
   --h2-in-flight <N>   Max concurrent HTTP/2 (and default HTTP/3) streams per worker (forwarded to e2e_bench, e2e_servers & quiche)
-  --h3-in-flight <N>   Max concurrent HTTP/3 streams per worker (overrides --h2-in-flight for quiche)
-  --workload <LIST>    Comma-separated HTTP/3 workloads for quiche: all|h3-1rtt|h3-0rtt|h3-dgram|wt
+  --h3-in-flight <N>   Max concurrent HTTP/3 streams per worker (forwarded to e2e_bench & quiche; overrides --h2-in-flight)
+  --workload <LIST>    Comma-separated workloads for e2e_bench, uWebSockets & quiche: all|h3-1rtt|h3-0rtt|h3-dgram|wt|ws|ws-deflate
   --server-threads <N> Server worker threads (forwarded to e2e_bench, e2e_servers & uWebSockets)
   --protocol <MODE>    Protocol suite for e2e_servers: h1, h2c, or all (default: h1)
   --target-rps <N>     Enable open-loop pacing at positive target RPS (forwarded to e2e_bench & e2e_servers)
   --features <LIST>    Comma-separated Cargo features for e2e_servers (e.g. axum,xitca-web,pingora)
   --rattle-benchmark   Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh
-  --uwebsockets        Run live pinned C++ uWebSockets HTTP/1.1 E2E server benchmark (skips if unavailable)
+  --uwebsockets        Run live pinned C++ uWebSockets HTTP/1.1 + WebSocket/permessage-deflate E2E benchmark (skips if unavailable)
   --quiche             Run live Cloudflare quiche QUIC + TLS 1.3 HTTP/3 E2E server benchmark (skips if unavailable)
+  --save-baseline <P>  Save e2e_bench results to JSON baseline file
+  --baseline <P>       Compare e2e_bench results against JSON baseline file (alias: --compare-baseline)
+  --max-regression-pct <F>  Regression gate threshold % for e2e_bench (default: 5.0)
+  --min-delta-ns <F>   Minimum ns/iter delta to trigger e2e_bench regression gate (default: 1.5)
+  --gate-all           Gate all e2e_bench benchmarks (default: core)
   --offline            Do not fetch or build missing external C/C++/BoringSSL servers
   --json               Emit a single valid JSON document to stdout (merges multi-runner outputs into {"schema_version":1,"runs":[...]})
   --self-test          Run fast deterministic self-test
@@ -65,7 +70,7 @@ cleanup_server_pid() {
 }
 
 run_uwebsockets_e2e() {
-    local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6" rustflags="$7" server_threads="${8:-}"
+    local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6" rustflags="$7" server_threads="${8:-}" workload="${9:-}"
     local uws_bin="${UWS_E2E_BIN:-}"
     if [[ -z "${uws_bin}" ]]; then
         for cand in \
@@ -132,7 +137,7 @@ run_uwebsockets_e2e() {
             arch_flags=(-march=native)
         fi
         local build_err=""
-        if ! build_err="$("${cxx}" -std=c++20 -O3 "${arch_flags[@]}" -DUWS_NO_ZLIB \
+        if ! build_err="$("${cxx}" -std=c++20 -O3 "${arch_flags[@]}" \
             -I"${uws_src}/src" -I"${uws_src}/uSockets/src" \
             "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" "${usockets_lib}" -lz -lpthread \
             -o "${uws_bin}" 2>&1)"; then
@@ -191,18 +196,49 @@ run_uwebsockets_e2e() {
             exit 0
         fi
 
-        local client_args=(--bench-addr "${addr}" --stack-name uwebsockets --server-pid "${srv_pid}" --iters "${iters}" --concurrency "${concurrency}")
-        [[ -n "${warmup}" ]] && client_args+=(--warmup "${warmup}")
-        [[ -n "${target_rps}" ]] && client_args+=(--target-rps "${target_rps}")
-        [[ -n "${json_flag}" ]] && client_args+=("${json_flag}")
+        local run_http=1
+        local run_ws=1
+        if [[ -n "${workload}" ]]; then
+            run_http=0
+            run_ws=0
+            local _item=""
+            IFS=',' read -r -a _uws_wl_items <<< "${workload}"
+            for _item in "${_uws_wl_items[@]}"; do
+                case "${_item}" in
+                    all) run_http=1; run_ws=1 ;;
+                    ws|websocket|ws-deflate|permessage-deflate) run_ws=1 ;;
+                    *) run_http=1 ;;
+                esac
+            done
+        fi
 
         local rc=0
         local cargo_offline_args=()
         [[ "${offline}" -eq 1 ]] && cargo_offline_args=(--offline)
-        if [[ -n "${E2E_SERVERS_BIN:-}" && -x "${E2E_SERVERS_BIN}" ]]; then
-            "${E2E_SERVERS_BIN}" "${client_args[@]}" || rc=$?
-        else
-            (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run "${cargo_offline_args[@]}" --release -- "${client_args[@]}") || rc=$?
+
+        if [[ "${run_http}" -eq 1 ]]; then
+            local client_args=(--bench-addr "${addr}" --stack-name uwebsockets --server-pid "${srv_pid}" --iters "${iters}" --concurrency "${concurrency}")
+            [[ -n "${warmup}" ]] && client_args+=(--warmup "${warmup}")
+            [[ -n "${target_rps}" ]] && client_args+=(--target-rps "${target_rps}")
+            [[ -n "${json_flag}" ]] && client_args+=("${json_flag}")
+            if [[ -n "${E2E_SERVERS_BIN:-}" && -x "${E2E_SERVERS_BIN}" ]]; then
+                "${E2E_SERVERS_BIN}" "${client_args[@]}" || rc=$?
+            else
+                (cd "${E2E_EXT_DIR}" && RUSTFLAGS="${rustflags}" cargo run "${cargo_offline_args[@]}" --release -- "${client_args[@]}") || rc=$?
+            fi
+        fi
+
+        if [[ "${rc}" -eq 0 && "${run_ws}" -eq 1 ]]; then
+            local ws_args=(--bench-ws-addr "${addr}" --stack-name uwebsockets --server-pid "${srv_pid}" --iters "${iters}" --concurrency "${concurrency}")
+            [[ -n "${warmup}" ]] && ws_args+=(--warmup "${warmup}")
+            [[ -n "${workload}" ]] && ws_args+=(--workload "${workload}")
+            [[ -n "${target_rps}" ]] && ws_args+=(--target-rps "${target_rps}")
+            [[ -n "${json_flag}" ]] && ws_args+=("${json_flag}")
+            if [[ -n "${E2E_BENCH_BIN:-}" && -x "${E2E_BENCH_BIN}" ]]; then
+                "${E2E_BENCH_BIN}" "${ws_args[@]}" || rc=$?
+            else
+                (cd "${REPO_ROOT}" && RUSTFLAGS="${rustflags}" cargo run "${cargo_offline_args[@]}" --release -p bench --bin e2e_bench -- "${ws_args[@]}") || rc=$?
+            fi
         fi
         exit "${rc}"
     )
@@ -288,6 +324,11 @@ run_e2e_main() {
     local run_uws=0
     local run_quiche=0
     local offline=0
+    local save_baseline=""
+    local compare_baseline=""
+    local max_regression_pct=""
+    local min_delta_ns=""
+    local gate_all_flag=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -324,6 +365,16 @@ run_e2e_main() {
             --rattle-benchmark) rattle_flag="--rattle-corpus"; shift ;;
             --uwebsockets) run_uws=1; shift ;;
             --quiche) run_quiche=1; shift ;;
+            --save-baseline) save_baseline="${2:?missing value for --save-baseline}"; shift 2 ;;
+            --save-baseline=*) save_baseline="${1#--save-baseline=}"; shift ;;
+            --baseline|--compare-baseline) compare_baseline="${2:?missing value for $1}"; shift 2 ;;
+            --baseline=*) compare_baseline="${1#--baseline=}"; shift ;;
+            --compare-baseline=*) compare_baseline="${1#--compare-baseline=}"; shift ;;
+            --max-regression-pct) max_regression_pct="${2:?missing value for --max-regression-pct}"; shift 2 ;;
+            --max-regression-pct=*) max_regression_pct="${1#--max-regression-pct=}"; shift ;;
+            --min-delta-ns) min_delta_ns="${2:?missing value for --min-delta-ns}"; shift 2 ;;
+            --min-delta-ns=*) min_delta_ns="${1#--min-delta-ns=}"; shift ;;
+            --gate-all) gate_all_flag="--gate-all"; shift ;;
             --offline) offline=1; shift ;;
             --json) json_flag="--json"; shift ;;
             --self-test) self_test_flag="--self-test"; shift ;;
@@ -353,9 +404,9 @@ run_e2e_main() {
         IFS=',' read -r -a _wl_items <<< "${workload}"
         for _wl_item in "${_wl_items[@]}"; do
             case "${_wl_item}" in
-                all|h3-1rtt|h3|h3-0rtt|0rtt|h3-dgram|dgram|wt|webtransport) ;;
+                all|h3-1rtt|h3|h3-0rtt|0rtt|h3-dgram|dgram|wt|webtransport|ws|websocket|ws-deflate|permessage-deflate) ;;
                 *)
-                    echo "error: --workload contains unknown item '${_wl_item}' (expected all|h3-1rtt|h3-0rtt|h3-dgram|wt)" >&2
+                    echo "error: --workload contains unknown item '${_wl_item}' (expected all|h3-1rtt|h3-0rtt|h3-dgram|wt|ws|ws-deflate)" >&2
                     return 2
                     ;;
             esac
@@ -389,6 +440,11 @@ run_e2e_main() {
     [[ -n "${json_flag}" ]] && mh_args+=("${json_flag}")
     [[ -n "${self_test_flag}" ]] && mh_args+=("${self_test_flag}")
     [[ -n "${rattle_flag}" ]] && mh_args+=("${rattle_flag}")
+    [[ -n "${save_baseline}" ]] && mh_args+=(--save-baseline "${save_baseline}")
+    [[ -n "${compare_baseline}" ]] && mh_args+=(--baseline "${compare_baseline}")
+    [[ -n "${max_regression_pct}" ]] && mh_args+=(--max-regression-pct "${max_regression_pct}")
+    [[ -n "${min_delta_ns}" ]] && mh_args+=(--min-delta-ns "${min_delta_ns}")
+    [[ -n "${gate_all_flag}" ]] && mh_args+=("${gate_all_flag}")
 
     local cargo_offline_args=()
     [[ "${offline}" -eq 1 ]] && cargo_offline_args=(--offline)
@@ -419,7 +475,7 @@ run_e2e_main() {
         fi
 
         if [[ "${run_uws}" -eq 1 ]]; then
-            run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}" "${rustflags}" "${server_threads}"
+            run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}" "${rustflags}" "${server_threads}" "${workload}"
         fi
 
         if [[ "${run_quiche}" -eq 1 ]]; then
@@ -460,7 +516,7 @@ run_e2e_main() {
 
         if [[ "${run_uws}" -eq 1 ]]; then
             local uws_out="${json_tmp_dir}/03_uwebsockets.json"
-            run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" "${server_threads}" > "${uws_out}" || rc=$?
+            run_uwebsockets_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" "${server_threads}" "${workload}" > "${uws_out}" || rc=$?
             if [[ "${rc}" -ne 0 ]]; then
                 exit "${rc}"
             fi
@@ -480,12 +536,21 @@ run_e2e_main() {
 import json, sys
 
 docs = []
+dec = json.JSONDecoder()
 for path in sys.argv[1:]:
     with open(path, "r", encoding="utf-8") as fh:
         raw = fh.read().strip()
     if not raw:
         continue
-    docs.append(json.loads(raw))
+    idx = 0
+    n = len(raw)
+    while idx < n:
+        while idx < n and raw[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        obj, idx = dec.raw_decode(raw, idx)
+        docs.append(obj)
 
 print(json.dumps({"schema_version": 1, "runs": docs}))
 PY

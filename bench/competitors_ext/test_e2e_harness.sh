@@ -61,6 +61,12 @@ grep -q 'impl ProxyHttp for' "${E2E_DIR}/src/main.rs" || fail "e2e_servers pingo
 grep -q 'http_proxy_service' "${E2E_DIR}/src/main.rs" || fail "e2e_servers pingora-proxy must use pingora_proxy::http_proxy_service"
 [[ -f "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" ]] || fail "missing live uWebSockets/e2e_server.cpp harness"
 grep -q -- '--server-threads' "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" || fail "uWebSockets/e2e_server.cpp must support --server-threads"
+grep -q '"/ws"' "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" || fail "uWebSockets/e2e_server.cpp must expose /ws echo endpoint"
+grep -q '"/ws-deflate"' "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" || fail "uWebSockets/e2e_server.cpp must expose /ws-deflate permessage-deflate endpoint"
+grep -q 'uWS::SHARED_COMPRESSOR' "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" || fail "uWebSockets/e2e_server.cpp must enable uWS::SHARED_COMPRESSOR for permessage-deflate"
+if grep -q -- '-DUWS_NO_ZLIB' "${SCRIPT_DIR}/run_e2e.sh"; then
+    fail "run_e2e.sh must not pass -DUWS_NO_ZLIB when building uWebSockets (breaks permessage-deflate)"
+fi
 [[ -f "${SCRIPT_DIR}/quiche_e2e/Cargo.toml" ]] || fail "missing standalone quiche_e2e/Cargo.toml"
 [[ -f "${SCRIPT_DIR}/quiche_e2e/src/main.rs" ]] || fail "missing standalone quiche_e2e/src/main.rs"
 grep -q '^\[workspace\]' "${SCRIPT_DIR}/quiche_e2e/Cargo.toml" || fail "quiche_e2e/Cargo.toml must declare [workspace]"
@@ -300,6 +306,36 @@ doc = json.load(sys.stdin)
 q = doc["runs"][0]
 assert "--h3-in-flight 12" in q["args"] and "--workload wt" in q["args"], q
 ' || fail "run_e2e.sh --h3-in-flight override verification failed: ${quiche_override_out}"
+
+# Verify --h3-in-flight, --workload, and baseline flags are forwarded to e2e_bench too
+h3_wl_log="${TMP_WORK}/h3_wl_cargo.log"
+: > "${h3_wl_log}"
+STUB_CARGO_LOG="${h3_wl_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --iters 4 --concurrency 2 --h3-in-flight 12 --workload h3-1rtt,ws,ws-deflate \
+    --save-baseline "${TMP_WORK}/base.json" --baseline "${TMP_WORK}/ref.json" --max-regression-pct 7.5 --min-delta-ns 2.0 --gate-all >/dev/null
+h3_wl_line="$(sed -n '1p' "${h3_wl_log}")"
+for tok in "--h3-in-flight 12" "--workload h3-1rtt,ws,ws-deflate" "--save-baseline ${TMP_WORK}/base.json" "--baseline ${TMP_WORK}/ref.json" "--max-regression-pct 7.5" "--min-delta-ns 2.0" "--gate-all"; do
+    [[ "${h3_wl_line}" == *"${tok}"* ]] || fail "run_e2e.sh did not forward '${tok}' to e2e_bench: ${h3_wl_line}"
+done
+
+# Verify uWebSockets --workload ws,ws-deflate forwards --bench-ws-addr to E2E_BENCH_BIN
+cat > "${TMP_WORK}/bin/stub_e2e_bench" <<'EOF'
+#!/usr/bin/env bash
+echo "{\"schema_version\":1,\"stack\":\"uwebsockets-ws\",\"args\":\"$*\"}"
+EOF
+chmod +x "${TMP_WORK}/bin/stub_e2e_bench"
+uws_ws_out="$(STUB_CARGO_LOG="${uws_skip_log}" PATH="${TMP_WORK}/bin:${PATH}" \
+    UWS_E2E_BIN="${TMP_WORK}/bin/stub_uws_server" \
+    E2E_BENCH_BIN="${TMP_WORK}/bin/stub_e2e_bench" \
+    bash "${SCRIPT_DIR}/run_e2e.sh" --iters 4 --concurrency 2 --workload ws,ws-deflate --uwebsockets --json)"
+echo "${uws_ws_out}" | python3 -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert len(doc["runs"]) == 1, doc
+r = doc["runs"][0]
+assert r["stack"] == "uwebsockets-ws", r
+assert "--bench-ws-addr 127.0.0.1:" in r["args"] and "--stack-name uwebsockets" in r["args"] and "--workload ws,ws-deflate" in r["args"], r
+' || fail "run_e2e.sh uWebSockets WebSocket forwarding failed: ${uws_ws_out}"
 rc=0
 PATH="${TMP_WORK}/bin:${PATH}" bash "${SCRIPT_DIR}/run_e2e.sh" --workload bogus >/dev/null 2>&1 || rc=$?
 [[ "${rc}" -eq 2 ]] || fail "expected exit 2 for invalid --workload, got ${rc}"

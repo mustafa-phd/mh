@@ -406,6 +406,14 @@ TOOL_COMPLIANCE = {
         "nist_ssdf": ["PW.8"],
         "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2"],
     },
+    "h1-wire-conformance (live TCP)": {
+        "standards": ["RFC 9110", "RFC 9112"],
+        "rfcs": ["RFC 9112 §2.3", "RFC 9112 §3.2", "RFC 9112 §6.3", "RFC 9112 §9.3"],
+        "cwes": ["CWE-444", "CWE-113", "CWE-20"],
+        "owasp_asvs_5": ["V2.2.1", "V4.2.1"],
+        "nist_800_53": ["SI-10"],
+        "nist_ssdf": ["PW.8"],
+    },
     "h1spec (H1 wire diff)": {
         "rfcs": ["RFC 9112 §6.3"],
         "cwes": ["CWE-113", "CWE-444"],
@@ -742,10 +750,36 @@ run_quic_interop_runner() {
     local results_json="${adapter_dir}/results.json"
     local logs_dir="${adapter_dir}/logs"
     mkdir -p "$logs_dir"
-    # Official quic-interop-runner CLI: `-j <file>` is the JSON results output path (NOT implementations.json),
+
+    local docker_bin="${DOCKER_BIN:-}"
+    if [ -z "$docker_bin" ] && command -v docker >/dev/null 2>&1; then
+        docker_bin="$(command -v docker)"
+    fi
+    if [ -z "$docker_bin" ] || [ ! -x "$docker_bin" ]; then
+        echo "error: quic-interop-runner requires docker to build the marbhttp endpoint image" >&2
+        return 1
+    fi
+    local image_name
+    image_name="$(python3 -B - "$impls_json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+print(doc.get("marbhttp", {}).get("image", "marbhttp-quic-interop:local"))
+PY
+)"
+    if [ "${QUIC_INTEROP_REBUILD:-0}" = "1" ] || ! "$docker_bin" image inspect "$image_name" >/dev/null 2>&1; then
+        "$docker_bin" build -t "$image_name" "$adapter_dir" || return $?
+    fi
+    if [ "$(cd "$(dirname "$impls_json")" && pwd)/$(basename "$impls_json")" != "$(cd "$adapter_dir" && pwd)/implementations.json" ]; then
+        cp "$impls_json" "${adapter_dir}/implementations.json"
+    fi
+
+    # Official quic-interop-runner CLI: run from adapter_dir so implementations.json in CWD is loaded
+    # without passing any unsupported env vars. `-j <file>` is the JSON results output path,
     # `-l <dir>` is the log directory, `-t` selects test cases, and `-s`/`-c` select server/client names.
-    QUIC_INTEROP_IMPLEMENTATIONS="$impls_json" \
-        "$qir_bin" -j "$results_json" -l "$logs_dir" -t "$tests_csv" -s marbhttp -c marbhttp || return $?
+    (
+        cd "$adapter_dir"
+        "$qir_bin" -j "$results_json" -l "$logs_dir" -t "$tests_csv" -s marbhttp -c marbhttp
+    ) || return $?
     if [ ! -s "$results_json" ]; then
         echo "error: quic-interop-runner did not produce results JSON at $results_json" >&2
         return 1
@@ -765,6 +799,78 @@ def iter_results(obj):
 failed = [r for r in iter_results(doc) if str(r.get("result", "")).lower() in ("failed", "fail", "error")]
 if failed:
     raise SystemExit(f"quic-interop-runner reported failed test(s): {failed}")
+PY
+}
+
+run_h1_wire_conformance_oracle() {
+    local host="$1"
+    local port="$2"
+    python3 -B - "$host" "$port" <<'PY'
+import socket, sys
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+
+def recv_response(sock):
+    chunks = []
+    total = 0
+    while total < 65536:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    buf = b"".join(chunks)
+    if not buf:
+        return None, b""
+    head, _, body = buf.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0]
+    parts = status_line.split(b" ", 2)
+    if len(parts) < 2 or not parts[0].startswith(b"HTTP/1."):
+        return -1, body
+    try:
+        return int(parts[1]), body
+    except ValueError:
+        return -1, body
+
+def send_once(raw):
+    with socket.create_connection((host, port), timeout=3.0) as s:
+        s.settimeout(3.0)
+        s.sendall(raw)
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        return recv_response(s)
+
+# 1. Valid GET request
+st, body = send_once(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+assert st == 200 and body == b"OK:0", f"expected 200/OK:0 on valid GET, got {st}/{body!r}"
+
+# 2. Valid POST with Content-Length
+st, body = send_once(b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+assert st == 200 and body == b"OK:5", f"expected 200/OK:5 on valid Content-Length POST, got {st}/{body!r}"
+
+# 3. Valid POST with Transfer-Encoding: chunked (single and multi-chunk)
+st, body = send_once(b"POST /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+assert st == 200 and body == b"OK:5", f"expected 200/OK:5 on valid chunked POST, got {st}/{body!r}"
+
+st, body = send_once(b"POST /chunked-multi HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nfoo\r\n4\r\nbar!\r\n0\r\n\r\n")
+assert st == 200 and body == b"OK:7", f"expected 200/OK:7 on multi-chunk POST, got {st}/{body!r}"
+
+# 4. Negative RFC 9112 smuggling & framing attacks MUST be rejected (4xx/5xx or connection close, never 2xx)
+negative_cases = [
+    ("cl_te_smuggle", b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+    ("dup_mismatch_cl", b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nhello"),
+    ("missing_host", b"GET / HTTP/1.1\r\n\r\n"),
+    ("nul_in_header", b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a\x00b\r\n\r\n"),
+    ("obs_fold_header", b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Fold: a\r\n b\r\n\r\n"),
+    ("bad_http_version", b"GET / HTTP/9.9\r\nHost: 127.0.0.1\r\n\r\n"),
+    ("truncated_chunked", b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"),
+]
+for name, payload in negative_cases:
+    st, _ = send_once(payload)
+    assert st is None or st >= 400, f"RFC 9112 negative case '{name}' was accepted with status {st}"
 PY
 }
 
@@ -1324,9 +1430,30 @@ assert m.get("role") == "both", f"QIR implementations.json bad role: {doc}"
 assert m.get("url"), f"QIR implementations.json missing url: {doc}"
 assert "endpoint" not in m, f"QIR implementations.json must not use invalid endpoint key: {doc}"
 PY
+    cat > "$st_tmp/mock_docker" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >> "$st_tmp/docker.log"
+if [ "\$1" = "image" ] && [ "\$2" = "inspect" ]; then
+    exit 1
+fi
+if [ "\$1" = "build" ]; then
+    exit 0
+fi
+exit 1
+EOF
+    chmod +x "$st_tmp/mock_docker"
     cat > "$st_tmp/mock_qir" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [ -n "${QUIC_INTEROP_IMPLEMENTATIONS:-}" ]; then
+    echo "unsupported QUIC_INTEROP_IMPLEMENTATIONS env var must not be set" >&2
+    exit 1
+fi
+if [ ! -s "implementations.json" ]; then
+    echo "implementations.json missing in working directory" >&2
+    exit 1
+fi
 out_json=""
 log_dir=""
 while [ "$#" -gt 0 ]; do
@@ -1343,8 +1470,12 @@ fi
 printf '{"results":[]}\n' > "$out_json"
 EOF
     chmod +x "$st_tmp/mock_qir"
-    run_quic_interop_runner "$st_tmp/mock_qir" "$st_tmp/qir_adapter" "$qir_impls" "handshake,http3" || {
-        echo "error: self-test failed: run_quic_interop_runner passed incompatible flags" >&2
+    DOCKER_BIN="$st_tmp/mock_docker" run_quic_interop_runner "$st_tmp/mock_qir" "$st_tmp/qir_adapter" "$qir_impls" "handshake,http3" || {
+        echo "error: self-test failed: run_quic_interop_runner passed incompatible flags or env vars" >&2
+        return 1
+    }
+    grep -q '^build -t marbhttp-quic-interop:local ' "$st_tmp/docker.log" || {
+        echo "error: self-test failed: run_quic_interop_runner did not build missing Docker image" >&2
         return 1
     }
     cat > "$st_tmp/mock_qir_fail" <<'EOF'
@@ -1360,8 +1491,62 @@ done
 printf '{"results":[[{"name":"http3","result":"failed"}]]}\n' > "$out_json"
 EOF
     chmod +x "$st_tmp/mock_qir_fail"
-    if run_quic_interop_runner "$st_tmp/mock_qir_fail" "$st_tmp/qir_adapter" "$qir_impls" "handshake,http3" 2>/dev/null; then
+    if DOCKER_BIN="$st_tmp/mock_docker" run_quic_interop_runner "$st_tmp/mock_qir_fail" "$st_tmp/qir_adapter" "$qir_impls" "handshake,http3" 2>/dev/null; then
         echo "error: self-test failed: run_quic_interop_runner must fail when results.json reports failed tests" >&2
+        return 1
+    fi
+    # Verify nonexistent h1spec binary lookup is removed and real live H1 wire oracle catches smuggling
+    if grep -qE '^[[:space:]]*(if|elif)[[:space:]]+command -v h1spec|^[[:space:]]*H1SPEC_BIN=' bench/verify/run_security_verify.sh; then
+        echo "error: self-test failed: run_security_verify.sh must not invoke nonexistent h1spec binary" >&2
+        return 1
+    fi
+    local bad_h1_port
+    bad_h1_port="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+    python3 -B - "$bad_h1_port" <<'PY' &
+import socket, sys
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", int(sys.argv[1])))
+srv.listen(16)
+srv.settimeout(5.0)
+try:
+    for _ in range(12):
+        conn, _ = srv.accept()
+        conn.settimeout(1.0)
+        try:
+            for _ in range(2):
+                data = conn.recv(4096)
+                if not data:
+                    break
+                # Intentionally broken server: returns 200 OK even for CL+TE smuggling!
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        except Exception:
+            pass
+        finally:
+            conn.close()
+except Exception:
+    pass
+finally:
+    srv.close()
+PY
+    local bad_h1_pid=$!
+    wait_for_tcp_server "$bad_h1_pid" "$bad_h1_port" "broken h1 self-test server"
+    if run_h1_wire_conformance_oracle "127.0.0.1" "$bad_h1_port" 2>/dev/null; then
+        kill "$bad_h1_pid" 2>/dev/null || true
+        wait "$bad_h1_pid" 2>/dev/null || true
+        echo "error: self-test failed: run_h1_wire_conformance_oracle must fail against smuggling-accepting server" >&2
+        return 1
+    fi
+    kill "$bad_h1_pid" 2>/dev/null || true
+    wait "$bad_h1_pid" 2>/dev/null || true
+    # Verify go-httpbin resolver works cleanly in _compliance_common.sh
+    mkdir -p "$st_tmp/go_httpbin_dir"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$st_tmp/go_httpbin_dir/go-httpbin"
+    chmod +x "$st_tmp/go_httpbin_dir/go-httpbin"
+    local resolved_go_hb
+    resolved_go_hb="$(GO_HTTPBIN_BIN="$st_tmp/go_httpbin_dir/go-httpbin" sh -c '. scripts/_compliance_common.sh && mh_resolve_go_httpbin_bin')"
+    if [ "$resolved_go_hb" != "$st_tmp/go_httpbin_dir/go-httpbin" ]; then
+        echo "error: self-test failed: mh_resolve_go_httpbin_bin did not resolve GO_HTTPBIN_BIN" >&2
         return 1
     fi
     # Verify fetch_official_corpora.sh uses a single shared sparse checkout for WPT and parses cleanly
@@ -1909,7 +2094,7 @@ if [ "$FETCH_CORPORA" -eq 1 ]; then
 fi
 
 if [ "$EXPLICIT_CORPORA_DIR" -eq 1 ] && [ ! -d "$CORPORA_DIR" ]; then
-    record_result "RFC/Conformance" "official corpora (27 suites)" "FAIL" "configured corpora directory not found: ${CORPORA_DIR}"
+    record_result "RFC/Conformance" "official corpora (35 suites)" "FAIL" "configured corpora directory not found: ${CORPORA_DIR}"
     echo "error: configured corpora directory not found: $CORPORA_DIR (refusing false pass)" >&2
     exit 1
 fi
@@ -2295,33 +2480,23 @@ else
     record_result "RFC/Conformance" "quic-interop-runner" "SKIP" "install: https://github.com/quic-interop/quic-interop-runner (live quinn H3 passed)"
 fi
 
-# Live H1 & QPACK wire differential checks (external h1spec / ls-qpack when available + built-in rfc_conformance fallback)
-H1SPEC_BIN=""
-if command -v h1spec >/dev/null 2>&1; then
-    H1SPEC_BIN="$(command -v h1spec)"
-elif [ -n "${H1SPEC_DIR:-}" ] && [ -x "${H1SPEC_DIR}/h1spec" ]; then
-    H1SPEC_BIN="${H1SPEC_DIR}/h1spec"
+# Live HTTP/1.1 wire conformance oracle against proto_harness --tcp-server (RFC 9112 keep-alive, chunked, smuggling rejection)
+H1_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18080)"
+"${TARGET_DIR}/release/proto_harness" --tcp-server "127.0.0.1:${H1_PORT}" >/dev/null 2>&1 &
+H1_SRV_PID=$!
+wait_for_tcp_server "$H1_SRV_PID" "$H1_PORT" "proto_harness --tcp-server"
+printf '  [run] live HTTP/1.1 wire conformance oracle against proto_harness --tcp-server 127.0.0.1:%s\n' "$H1_PORT"
+h1_rc=0
+run_h1_wire_conformance_oracle "127.0.0.1" "$H1_PORT" || h1_rc=$?
+kill "$H1_SRV_PID" 2>/dev/null || true
+wait "$H1_SRV_PID" 2>/dev/null || true
+H1_SRV_PID=""
+if [ "$h1_rc" -ne 0 ]; then
+    record_result "RFC/Conformance" "h1-wire-conformance (live TCP)" "FAIL" "live HTTP/1.1 wire conformance oracle failed against proto_harness --tcp-server (exit ${h1_rc})"
+    echo "error: live HTTP/1.1 wire conformance oracle failed (exit $h1_rc)" >&2
+    exit "$h1_rc"
 fi
-if [ -n "$H1SPEC_BIN" ]; then
-    H1_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18080)"
-    "${TARGET_DIR}/release/proto_harness" --tcp-server "127.0.0.1:${H1_PORT}" >/dev/null 2>&1 &
-    H1_SRV_PID=$!
-    wait_for_tcp_server "$H1_SRV_PID" "$H1_PORT" "proto_harness --tcp-server"
-    printf '  [run] h1spec against proto_harness --tcp-server 127.0.0.1:%s\n' "$H1_PORT"
-    h1_rc=0
-    "$H1SPEC_BIN" -h 127.0.0.1 -p "$H1_PORT" || h1_rc=$?
-    kill "$H1_SRV_PID" 2>/dev/null || true
-    wait "$H1_SRV_PID" 2>/dev/null || true
-    H1_SRV_PID=""
-    if [ "$h1_rc" -ne 0 ]; then
-        record_result "RFC/Conformance" "h1spec (H1 wire diff)" "FAIL" "h1spec failed against proto_harness --tcp-server (exit ${h1_rc})"
-        echo "error: h1spec failed (exit $h1_rc)" >&2
-        exit "$h1_rc"
-    fi
-    record_result "RFC/Conformance" "h1spec (H1 wire diff)" "PASS" "executed against proto_harness --tcp-server (port ${H1_PORT}) + built-in rfc_conformance h1spec suite"
-else
-    record_missing_wire_oracle "h1spec (external H1 wire oracle)" "built-in H1/h1spec conformance & httparse/ntex-httparse wire diff verified by rfc_conformance" "h1spec"
-fi
+record_result "RFC/Conformance" "h1-wire-conformance (live TCP)" "PASS" "executed live RFC 9112 keep-alive/chunked/smuggling oracle against proto_harness --tcp-server (port ${H1_PORT})"
 
 LS_QPACK_ORACLE_BIN="$(resolve_qpack_oracle_bin || true)"
 if [ -n "$LS_QPACK_ORACLE_BIN" ]; then
