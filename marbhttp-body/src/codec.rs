@@ -1151,6 +1151,7 @@ mod lz_common {
         pub(super) hash_shift: u32,
         pub(super) hash_mask: usize,
         pub(super) prev_mask: usize,
+        pub(super) max_dist: u32,
         pub(super) max_chain: usize,
         pub(super) nice_match: usize,
         pub(super) max_insert: usize,
@@ -1376,7 +1377,7 @@ mod lz_common {
                 return (0, 0);
             }
             let gpos = win_base + (pos as u32);
-            let min_cand = gpos.saturating_sub(MAX_DIST as u32).max(win_base);
+            let min_cand = gpos.saturating_sub(p.max_dist).max(win_base);
             let mut cand = Self::insert_at_slices::<HASH4, DIRECT>(head, prev, buf, pos, win_base, p);
             if cand < min_cand || cand >= gpos {
                 return (0, 0);
@@ -2138,7 +2139,6 @@ mod inflate_deflate {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
     use marbhttp_header_secure::bail_if;
-    const WIN_SIZE: usize = 32768;
     const LIT_FAST_BITS: usize = 10;
     const LIT_FAST_SIZE: usize = 1 << LIT_FAST_BITS;
     const DIST_FAST_BITS: usize = 8;
@@ -2398,7 +2398,34 @@ mod inflate_deflate {
     impl DeflateDecoder {
         /// Creates a new streaming RFC 1951 DEFLATE decoder (lazily allocates its 32 KiB sliding window and dynamic tables on first use).
         pub fn new() -> Self {
-            Self { state: InfState::BlockHeader, bfinal: false, use_fixed: false, nbits: 0, stored_rem: 0, hlit: 0, hdist: 0, hclen: 0, cl_idx: 0, bits: 0, ring: super::RingWindow::with_cap(WIN_SIZE), dyn_tables: None }
+            Self::with_window_bits(15)
+        }
+        /// Creates a new streaming RFC 1951 DEFLATE decoder with an LZ77 sliding window of `2^window_bits` bytes (`window_bits` clamped to `8..=15`).
+        pub fn with_window_bits(window_bits: u8) -> Self {
+            let wb = window_bits.clamp(8, 15);
+            Self {
+                state: InfState::BlockHeader,
+                bfinal: false,
+                use_fixed: false,
+                nbits: 0,
+                stored_rem: 0,
+                hlit: 0,
+                hdist: 0,
+                hclen: 0,
+                cl_idx: 0,
+                bits: 0,
+                ring: super::RingWindow::with_cap(1usize << wb),
+                dyn_tables: None,
+            }
+        }
+        /// Returns the configured LZ77 sliding-window bits (`8..=15`).
+        #[inline(always)]
+        pub const fn window_bits(&self) -> u8 {
+            self.ring.cap.trailing_zeros() as u8
+        }
+        #[inline(always)]
+        pub(crate) const fn is_at_block_boundary(&self) -> bool {
+            matches!(self.state, InfState::BlockHeader | InfState::Done) && self.nbits < 8
         }
         /// Seeds the 32 KiB DEFLATE history window with the trailing bytes of a preset dictionary without producing output.
         pub(super) fn seed_dictionary(&mut self, dict: &[u8]) {
@@ -2572,6 +2599,7 @@ mod inflate_deflate {
                         let dist = ((dentry >> 16) as usize) + ((bits & ((1u64 << de) - 1)) as usize);
                         bits >>= de;
                         nbits -= de;
+                        bail_if!(dist > self.ring.cap, CE::InvalidData);
                         if op + mlen <= out_len {
                             if dist <= op {
                                 Self::copy_match_in_output(output, op, dist, mlen);
@@ -2726,7 +2754,7 @@ mod inflate_deflate {
                         };
                         db + v as u16
                     };
-                    bail_if!(usize::from(dist) > self.ring.len().saturating_add(*out_pos), CE::InvalidData);
+                    bail_if!(usize::from(dist) > self.ring.cap || usize::from(dist) > self.ring.len().saturating_add(*out_pos), CE::InvalidData);
                     let take = usize::from(mlen).min(output.len() - *out_pos);
                     if take > 0 {
                         self.copy_match(take, usize::from(dist), output, out_pos);
@@ -2909,7 +2937,7 @@ mod inflate_deflate {
                         return Ok(false);
                     };
                     self.state = if de == 0 {
-                        bail_if!(usize::from(db) > self.ring.len().saturating_add(*out_pos), CE::InvalidData);
+                        bail_if!(usize::from(db) > self.ring.cap || usize::from(db) > self.ring.len().saturating_add(*out_pos), CE::InvalidData);
                         InfState::Copy(len, db)
                     } else {
                         InfState::HuffDistExtra(len, db, de)
@@ -2921,7 +2949,7 @@ mod inflate_deflate {
                         return Ok(false);
                     };
                     let dist = db + v as u16;
-                    bail_if!(usize::from(dist) > self.ring.len().saturating_add(*out_pos), CE::InvalidData);
+                    bail_if!(usize::from(dist) > self.ring.cap || usize::from(dist) > self.ring.len().saturating_add(*out_pos), CE::InvalidData);
                     self.state = InfState::Copy(len, dist);
                 }
                 InfState::Copy(mut rem, dist) => {
@@ -3043,7 +3071,8 @@ mod inflate_deflate {
             matches!(self.state, InfState::Done)
         }
         fn reset(&mut self) {
-            self.ring.reset(WIN_SIZE);
+            let cap = self.ring.cap;
+            self.ring.reset(cap);
             (self.state, self.bfinal, self.use_fixed, self.bits, self.nbits, self.stored_rem) = (InfState::BlockHeader, false, false, 0, 0, 0);
         }
     }
@@ -4787,9 +4816,10 @@ mod deflate_enc {
         lz77_scan_block_core::<HASH4, false, true>(buf, bounds, hc, tok, freqs, params, misses)
     }
     /// Pure-Rust, zero-dependency streaming RFC 1951 raw DEFLATE encoder implementing [`StreamCodec`].
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Debug)]
     pub struct DeflateEncoder {
         level: CompressionLevel,
+        window_bits: u8,
         win: Vec<u8>,
         hc: DeflateHashChain,
         tokens: Vec<u16>,
@@ -4810,6 +4840,7 @@ mod deflate_enc {
         hash_dirty: bool,
         freqs_dirty: bool,
     }
+    marbhttp_header_secure::impl_default!(DeflateEncoder => Self::new());
     impl DeflateEncoder {
         /// Creates a new streaming raw DEFLATE encoder using [`CompressionLevel::Default`].
         pub fn new() -> Self {
@@ -4817,21 +4848,64 @@ mod deflate_enc {
         }
         /// Creates a new streaming raw DEFLATE encoder with the given [`CompressionLevel`].
         pub fn with_level(level: CompressionLevel) -> Self {
-            Self { level, win_base: 1, ..Self::default() }
+            Self::with_level_and_window_bits(level, 15)
+        }
+        /// Creates a new streaming raw DEFLATE encoder with the given [`CompressionLevel`] and LZ77 window bits (`8..=15`, clamped).
+        pub fn with_level_and_window_bits(level: CompressionLevel, window_bits: u8) -> Self {
+            Self {
+                level,
+                window_bits: window_bits.clamp(8, 15),
+                win: Vec::new(),
+                hc: DeflateHashChain::new(),
+                tokens: Vec::new(),
+                freqs: None,
+                win_base: 1,
+                pos: 0,
+                end: 0,
+                block_raw_start: 0,
+                tok_len: 0,
+                misses: 0,
+                out_buf: Vec::new(),
+                out_pos: 0,
+                bit_buf: 0,
+                bit_len: 0,
+                finished_encoding: false,
+                sync_flushing: false,
+                done: false,
+                hash_dirty: false,
+                freqs_dirty: false,
+            }
         }
         /// Returns the configured [`CompressionLevel`].
         pub const fn level(&self) -> CompressionLevel {
             self.level
         }
-        /// Seeds the LZ77 history window and hash chain with the trailing `<= 32 KiB` of `dict` without emitting bytes.
+        /// Returns the configured LZ77 sliding-window bits (`8..=15`).
+        #[inline(always)]
+        pub const fn window_bits(&self) -> u8 {
+            self.window_bits
+        }
+        #[inline(always)]
+        const fn max_dist(&self) -> u32 {
+            1u32 << self.window_bits
+        }
+        /// Seeds the LZ77 history window and hash chain with the trailing `<= 2^window_bits` bytes of `dict` without emitting bytes.
         pub(super) fn seed_dictionary(&mut self, dict: &[u8]) {
             if self.level.is_none() || dict.is_empty() {
                 return;
             }
-            let seed = &dict[dict.len().saturating_sub(WIN_SIZE)..];
+            let seed = &dict[dict.len().saturating_sub(self.max_dist() as usize)..];
             self.ensure_lz77_tables(4096);
             self.win[..seed.len()].copy_from_slice(seed);
-            let params = Lz77ProbeParams { hash_shift: 32 - HASH_BITS as u32, hash_mask: HASH_MASK, prev_mask: WIN_MASK, max_chain: self.level.max_chain(), nice_match: self.level.nice_match(), max_insert: seed.len() };
+            let params = Lz77ProbeParams {
+                hash_shift: 32 - HASH_BITS as u32,
+                hash_mask: HASH_MASK,
+                prev_mask: WIN_MASK,
+                max_dist: self.max_dist(),
+                max_chain: self.level.max_chain(),
+                nice_match: self.level.nice_match(),
+                max_insert: seed.len(),
+            };
             let is_fast = self.level.max_chain() <= 1;
             let (head, prev) = self.hc.slices_mut(HASH_SIZE, if is_fast { 0 } else { WIN_SIZE });
             if self.level.as_level() >= 6 {
@@ -5152,6 +5226,7 @@ mod deflate_enc {
                 hash_shift: 32 - hash_bits,
                 hash_mask: hash_size - 1,
                 prev_mask: prev_len.saturating_sub(1),
+                max_dist: self.max_dist(),
                 max_chain: self.level.max_chain(),
                 nice_match: self.level.nice_match(),
                 max_insert: self.level.max_insert(),
@@ -5224,6 +5299,7 @@ mod deflate_enc {
                 hash_shift: 32 - HASH_BITS as u32,
                 hash_mask: HASH_MASK,
                 prev_mask: WIN_MASK,
+                max_dist: self.max_dist(),
                 max_chain: self.level.max_chain(),
                 nice_match: self.level.nice_match(),
                 max_insert: self.level.max_insert(),
@@ -6451,3 +6527,222 @@ pub use transcode::{
 };
 #[cfg(feature = "alloc")]
 pub use transcode::{negotiate_transcoding_headers, ContentTranscoder, FallibleTranscodeBody, TranscodeBody, TranscodeData, TranscodeLevels};
+
+/// Concrete, zero-dependency, `no_std`/`alloc`-compatible RFC 7692 `permessage-deflate` backend
+/// implementing [`marbhttp_header_secure::websocket::WsDeflateCompressor`] and
+/// [`marbhttp_header_secure::websocket::WsDeflateDecompressor`] over `marbhttp-body`'s raw DEFLATE codec.
+#[cfg(feature = "deflate")]
+pub mod ws_deflate {
+    use super::{CompressionLevel, DeflateDecoder, DeflateEncoder, StreamCodec};
+    use marbhttp_header_secure::{
+        websocket::{PerMessageDeflateConfig, WsDeflateCompressor, WsDeflateDecompressor, WsFrameError, WsMessageCompressor, WsMessageDecompressor, WsRole},
+        ByteSink,
+    };
+
+    const WS_DEFLATE_SCRATCH_LEN: usize = 4096;
+
+    /// Concrete RFC 7692 `permessage-deflate` message compressor backed by [`WsRawDeflateCompressor`].
+    pub type WsDeflateMessageCompressor = WsMessageCompressor<WsRawDeflateCompressor>;
+
+    /// Concrete RFC 7692 `permessage-deflate` message decompressor backed by [`WsRawDeflateDecompressor`].
+    pub type WsDeflateMessageDecompressor = WsMessageDecompressor<WsRawDeflateDecompressor>;
+
+    /// Pure-Rust, zero-dependency, `no_std`/`alloc` raw DEFLATE backend implementing [`WsDeflateCompressor`].
+    #[derive(Clone, Debug)]
+    pub struct WsRawDeflateCompressor {
+        encoder: DeflateEncoder,
+    }
+
+    impl Default for WsRawDeflateCompressor {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl WsRawDeflateCompressor {
+        /// Creates a new WebSocket raw DEFLATE compressor with [`CompressionLevel::Default`] and 15-bit window (`32 KiB`).
+        #[inline]
+        pub fn new() -> Self {
+            Self::with_level_and_window_bits(CompressionLevel::Default, 15)
+        }
+
+        /// Creates a new WebSocket raw DEFLATE compressor with the given [`CompressionLevel`] and 15-bit window.
+        #[inline]
+        pub fn with_level(level: CompressionLevel) -> Self {
+            Self::with_level_and_window_bits(level, 15)
+        }
+
+        /// Creates a new WebSocket raw DEFLATE compressor with [`CompressionLevel::Default`] and `window_bits` (`8..=15`, clamped).
+        #[inline]
+        pub fn with_window_bits(window_bits: u8) -> Self {
+            Self::with_level_and_window_bits(CompressionLevel::Default, window_bits)
+        }
+
+        /// Creates a new WebSocket raw DEFLATE compressor with explicit [`CompressionLevel`] and `window_bits` (`8..=15`, clamped).
+        #[inline]
+        pub fn with_level_and_window_bits(level: CompressionLevel, window_bits: u8) -> Self {
+            Self { encoder: DeflateEncoder::with_level_and_window_bits(level, window_bits) }
+        }
+
+        /// Creates a new WebSocket raw DEFLATE compressor configured from a negotiated [`PerMessageDeflateConfig`] and [`WsRole`].
+        #[inline]
+        pub fn for_config(config: &PerMessageDeflateConfig, role: WsRole) -> Self {
+            Self::with_window_bits(config.effective_sender_window_bits(role))
+        }
+
+        /// Creates a new WebSocket raw DEFLATE compressor from a negotiated [`PerMessageDeflateConfig`], [`WsRole`], and [`CompressionLevel`].
+        #[inline]
+        pub fn for_config_with_level(config: &PerMessageDeflateConfig, role: WsRole, level: CompressionLevel) -> Self {
+            Self::with_level_and_window_bits(level, config.effective_sender_window_bits(role))
+        }
+
+        /// Returns the configured [`CompressionLevel`].
+        #[inline(always)]
+        pub const fn level(&self) -> CompressionLevel {
+            self.encoder.level()
+        }
+
+        /// Returns the configured LZ77 sliding-window bits (`8..=15`).
+        #[inline(always)]
+        pub const fn window_bits(&self) -> u8 {
+            self.encoder.window_bits()
+        }
+    }
+
+    impl WsDeflateCompressor for WsRawDeflateCompressor {
+        fn compress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
+            let mut scratch = [0u8; WS_DEFLATE_SCRATCH_LEN];
+            let mut in_pos = 0usize;
+            while in_pos < input.len() {
+                let prog = self.encoder.process(&input[in_pos..], &mut scratch, false).map_err(|_| WsFrameError::CompressionFailed)?;
+                if prog.produced > 0 {
+                    out.try_extend_from_slice(&scratch[..prog.produced])?;
+                }
+                in_pos += prog.consumed;
+                if prog.consumed == 0 && prog.produced == 0 {
+                    return Err(WsFrameError::CompressionFailed);
+                }
+            }
+            Ok(())
+        }
+
+        fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), WsFrameError> {
+            let mut scratch = [0u8; WS_DEFLATE_SCRATCH_LEN];
+            loop {
+                let prog = self.encoder.sync_flush(&mut scratch).map_err(|_| WsFrameError::CompressionFailed)?;
+                if prog.produced > 0 {
+                    out.try_extend_from_slice(&scratch[..prog.produced])?;
+                }
+                if prog.finished {
+                    return Ok(());
+                }
+                if prog.produced == 0 {
+                    return Err(WsFrameError::CompressionFailed);
+                }
+            }
+        }
+
+        #[inline]
+        fn reset(&mut self) {
+            self.encoder.reset();
+        }
+    }
+
+    /// Pure-Rust, zero-dependency, `no_std`/`alloc` raw DEFLATE backend implementing [`WsDeflateDecompressor`].
+    #[derive(Clone, Debug)]
+    pub struct WsRawDeflateDecompressor {
+        decoder: DeflateDecoder,
+    }
+
+    impl Default for WsRawDeflateDecompressor {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl WsRawDeflateDecompressor {
+        /// Creates a new WebSocket raw DEFLATE decompressor with a 15-bit sliding window (`32 KiB`).
+        #[inline]
+        pub fn new() -> Self {
+            Self::with_window_bits(15)
+        }
+
+        /// Creates a new WebSocket raw DEFLATE decompressor with an LZ77 sliding window of `2^window_bits` bytes (`8..=15`, clamped).
+        #[inline]
+        pub fn with_window_bits(window_bits: u8) -> Self {
+            Self { decoder: DeflateDecoder::with_window_bits(window_bits) }
+        }
+
+        /// Creates a new WebSocket raw DEFLATE decompressor configured from a negotiated [`PerMessageDeflateConfig`] and [`WsRole`].
+        #[inline]
+        pub fn for_config(config: &PerMessageDeflateConfig, role: WsRole) -> Self {
+            Self::with_window_bits(config.effective_receiver_window_bits(role))
+        }
+
+        /// Returns the configured LZ77 sliding-window bits (`8..=15`).
+        #[inline(always)]
+        pub const fn window_bits(&self) -> u8 {
+            self.decoder.window_bits()
+        }
+    }
+
+    impl WsDeflateDecompressor for WsRawDeflateDecompressor {
+        fn decompress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
+            let mut scratch = [0u8; WS_DEFLATE_SCRATCH_LEN];
+            let mut in_pos = 0usize;
+            loop {
+                let prog = self.decoder.process(&input[in_pos..], &mut scratch, false).map_err(|_| WsFrameError::DecompressionFailed)?;
+                if prog.produced > 0 {
+                    out.try_extend_from_slice(&scratch[..prog.produced])?;
+                }
+                in_pos += prog.consumed;
+                if in_pos >= input.len() && prog.produced == 0 {
+                    return Ok(());
+                }
+                if prog.consumed == 0 && prog.produced == 0 {
+                    return Err(WsFrameError::DecompressionFailed);
+                }
+            }
+        }
+
+        fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), WsFrameError> {
+            let mut scratch = [0u8; WS_DEFLATE_SCRATCH_LEN];
+            loop {
+                let prog = self.decoder.process(&[], &mut scratch, false).map_err(|_| WsFrameError::DecompressionFailed)?;
+                if prog.produced > 0 {
+                    out.try_extend_from_slice(&scratch[..prog.produced])?;
+                }
+                if prog.produced == 0 {
+                    break;
+                }
+            }
+            if self.decoder.is_finished() {
+                self.decoder.reset();
+                return Ok(());
+            }
+            if !self.decoder.is_at_block_boundary() {
+                return Err(WsFrameError::DecompressionFailed);
+            }
+            Ok(())
+        }
+
+        #[inline]
+        fn reset(&mut self) {
+            self.decoder.reset();
+        }
+    }
+
+    /// Constructs a ready-to-use [`WsDeflateMessageCompressor`] from a negotiated [`PerMessageDeflateConfig`] and [`WsRole`].
+    #[inline]
+    pub fn ws_message_compressor(config: &PerMessageDeflateConfig, role: WsRole) -> WsDeflateMessageCompressor {
+        WsMessageCompressor::for_role(WsRawDeflateCompressor::for_config(config, role), config, role)
+    }
+
+    /// Constructs a ready-to-use [`WsDeflateMessageDecompressor`] from a negotiated [`PerMessageDeflateConfig`], [`WsRole`], and maximum decompressed payload limit.
+    #[inline]
+    pub fn ws_message_decompressor(config: &PerMessageDeflateConfig, role: WsRole, max_message_payload: u64) -> WsDeflateMessageDecompressor {
+        WsMessageDecompressor::for_role(WsRawDeflateDecompressor::for_config(config, role), config, role, max_message_payload)
+    }
+}

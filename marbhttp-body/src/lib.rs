@@ -36,6 +36,8 @@ pub use crate::body::{
 };
 #[cfg(feature = "alloc")]
 pub use crate::body::{BoxBody, Collect, IntoCollectedTrailers, LocalBoxBody, ReplayBody, SyncBoxBody};
+#[cfg(feature = "deflate")]
+pub use crate::codec::ws_deflate::{ws_message_compressor, ws_message_decompressor, WsDeflateMessageCompressor, WsDeflateMessageDecompressor, WsRawDeflateCompressor, WsRawDeflateDecompressor};
 pub use crate::codec::{
     adler32_update, crc32_update, is_compressible_content_type, negotiate_transcoding, negotiate_transcoding_request, parse_dcb_header, parse_dcz_header, AcceptEncoding, AllowedEncodings, BoundedDecoder, CodecBodyError,
     CodecBodyErrorMap, CodecError, CodecProgress, ContentEncoding, DecompressionGuard, DecompressionGuardConfig, HeaderUpdates, IdentityCodec, StreamCodec, TranscodeAction, TranscodeDecision, TranscodeGuardReason,
@@ -416,6 +418,8 @@ pub mod io;
 pub mod multipart;
 pub mod ndjson;
 pub mod sse;
+#[cfg(feature = "deflate")]
+pub use crate::codec::ws_deflate;
 
 /// Zero-copy, `no_std`, safe outbound HTTP/1.1 body encoders targeting any [`ByteSink`].
 ///

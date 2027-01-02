@@ -30,6 +30,9 @@ mod multipart;
 mod sse_form;
 #[path = "cases/streaming_codecs.rs"]
 mod streaming_codecs;
+#[cfg(feature = "deflate")]
+#[path = "cases/ws_deflate.rs"]
+mod ws_deflate;
 #[path = "cases/zstd_conformance.rs"]
 mod zstd_conformance;
 #[cfg(feature = "zstd")]
