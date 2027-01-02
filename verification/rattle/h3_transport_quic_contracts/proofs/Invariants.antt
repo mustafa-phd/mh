@@ -2,21 +2,32 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
-    h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop-given,
-    h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop-given,
-    h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop-given,
-    h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop-given,
     h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop-given,
     h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop-given,
+    h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop-given,
+    h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop-given,
     h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop-given,
-    h3t_f9_transport_restore_guard_flush_bidi_fsm_loop-given,
-    h3t_f9_transport_max_data_payload_accum_fsm_loop-given,
+    h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop-given,
+    h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop-given,
+    h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop-given,
     h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop-given,
     h3t_f9_masque_requested_address_capsule_fsm_loop-given,
-    h3t_f9_transport_parts_mut_map_tx_err_fsm_loop-given,
     h3t_f9_quic_encryption_level_accessor_fsm_loop-given,
-    h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop-given,
-    h3t_f8_masque_udp_datagram_ctx_zero_fsm_loop-given,
+    h3t_f9_transport_max_data_payload_accum_fsm_loop-given,
+    h3t_f9_transport_parts_mut_map_tx_err_fsm_loop-given,
+    h3t_f9_transport_restore_guard_flush_bidi_fsm_loop-given,
+    quic_short_header_key_phase_kernel-given, quic_max_data_monotonic_kernel-given,
+    quic_new_cid_retire_check_kernel-given, quic_crypto_frame_reassembly_bound_kernel-given,
+    quic_path_challenge_response_match_kernel-given,
+    quic_varint_sequence_decode_kernel-given, quic_long_header_packet_parse_kernel-given,
+    quic_version_negotiation_select_kernel-given, quic_anti_amplification_budget_kernel-given,
+    quic_initial_datagram_len_check_kernel-given, quic_stateless_reset_token_match_kernel-given,
+    quic_retry_integrity_bounds_kernel-given, quic_ack_ranges_monotonic_kernel-given,
+    quic_stream_frame_fc_window_kernel-given, quic_transport_params_tlv_scan_kernel-given,
+    quic_driver_buffer_watermark_kernel-given, quic_max_streams_credit_gate_kernel-given,
+    quic_conn_close_frame_parse_kernel-given, quic_varint_batch_encode_into_slice-given,
+    quic_initial_zero_pad_into_slice-given,
+    h3_masque_encode_datagram_into_slice-given, h3t_f8_masque_udp_datagram_ctx_zero_fsm_loop-given,
     h3t_f8_masque_ip_capsule_prefix_valid_fsm_loop-given,
     h3t_f8_transport_flush_bidi_prio_guard_fsm_loop-given,
     h3t_f8_transport_accum_prefix_cap_fsm_loop-given,
@@ -85,17 +96,7 @@ from Rattle.h3_transport_quic_contracts.crate.given use
     quic_gso_batch_queue_loop-given,
     quic_varint_stream_decode_loop-given,
     slice_coalesced_quic_packets_count-given,
-    quic_long_hdr_version_list_scan-given,
-    quic_long_pkt_type_dispatch_scan-given,
-    quic_short_hdr_first_byte_scan-given,
-    quic_hdr_encode_slice_fast_scan-given,
-    quic_conn_close_frame_reason_scan-given,
-    quic_zero_rtt_policy_replay_scan-given,
-    masque_ip_prefix_validate_loop-given,
-    masque_addr_capsule_entries_walk-given,
-    masque_route_range_overlap_scan-given,
-    quic_long_hdr_write_prefix_scan-given,
-    masque_addr_entry_decode_walk-given
+    quic_zero_rtt_policy_replay_scan-given
 from Rattle.h3_transport_quic_contracts.specs use decode_quic_varint_spec, decode_varint_bytes_go
 from RattleGenerated.Prelude use Some, drop, length, ◌+◌, ◌-◌, ◌^◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌
 
@@ -229,158 +230,8 @@ h3_settings_frame_pairs_scan_loop = record {
   loop-k0-measure = λ now. now.l0 - now.k0;
 }
 
-abbrev pub quic_long_hdr_version_list_scan {𝓁} : quic_long_hdr_version_list_scan-given {𝓁, _}
-quic_long_hdr_version_list_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub quic_long_pkt_type_dispatch_scan {𝓁} : quic_long_pkt_type_dispatch_scan-given {𝓁, _}
-quic_long_pkt_type_dispatch_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub quic_short_hdr_first_byte_scan {𝓁} : quic_short_hdr_first_byte_scan-given {𝓁, _}
-quic_short_hdr_first_byte_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub quic_hdr_encode_slice_fast_scan {𝓁} : quic_hdr_encode_slice_fast_scan-given {𝓁, _}
-quic_hdr_encode_slice_fast_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub quic_conn_close_frame_reason_scan {𝓁} : quic_conn_close_frame_reason_scan-given {𝓁, _}
-quic_conn_close_frame_reason_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
 abbrev pub quic_zero_rtt_policy_replay_scan {𝓁} : quic_zero_rtt_policy_replay_scan-given {𝓁, _}
 quic_zero_rtt_policy_replay_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub masque_ip_prefix_validate_loop {𝓁} : masque_ip_prefix_validate_loop-given {𝓁, _}
-masque_ip_prefix_validate_loop = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub masque_addr_capsule_entries_walk {𝓁} : masque_addr_capsule_entries_walk-given {𝓁, _}
-masque_addr_capsule_entries_walk = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub masque_route_range_overlap_scan {𝓁} : masque_route_range_overlap_scan-given {𝓁, _}
-masque_route_range_overlap_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub quic_long_hdr_write_prefix_scan {𝓁} : quic_long_hdr_write_prefix_scan-given {𝓁, _}
-quic_long_hdr_write_prefix_scan = record {
-  loop-pos = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.pos ≤ now.n)
-    × (now.items ≤ now.max_items)
-    × (now.total_payload ≤ now.max_total_bytes);
-  loop-pos-measure = λ now. length now.buf - now.pos;
-  loop-scan_i = λ now.
-    (now.n ≡ length now.buf.now)
-    × (now.seg_start ≤ now.scan_i)
-    × (now.scan_i ≤ now.n);
-  loop-scan_i-measure = λ now. length now.buf - now.scan_i;
-}
-
-abbrev pub masque_addr_entry_decode_walk {𝓁} : masque_addr_entry_decode_walk-given {𝓁, _}
-masque_addr_entry_decode_walk = record {
   loop-pos = λ now.
     (now.n ≡ length now.buf.now)
     × (now.pos ≤ now.n)
@@ -707,7 +558,6 @@ h3t_f6_h3_control_stream_settings_goaway_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-
 abbrev pub h3t_f7_gso_gro_mtu_batching_fsm_loop {𝓁} : h3t_f7_gso_gro_mtu_batching_fsm_loop-given {𝓁, _}
 h3t_f7_gso_gro_mtu_batching_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
@@ -770,7 +620,7 @@ h3t_f8_masque_ip_capsule_prefix_valid_fsm_loop = record {
 
 abbrev pub h3t_f8_transport_flush_bidi_prio_guard_fsm_loop {𝓁} : h3t_f8_transport_flush_bidi_prio_guard_fsm_loop-given {𝓁, _}
 h3t_f8_transport_flush_bidi_prio_guard_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
@@ -788,74 +638,136 @@ h3t_f8_webtransport_proto_origin_neg_fsm_loop = record {
 
 abbrev pub h3t_f8_qlog_event_json_escape_budget_fsm_loop {𝓁} : h3t_f8_qlog_event_json_escape_budget_fsm_loop-given {𝓁, _}
 h3t_f8_qlog_event_json_escape_budget_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub h3t_f9_transport_restore_guard_flush_bidi_fsm_loop {𝓁} : h3t_f9_transport_restore_guard_flush_bidi_fsm_loop-given {𝓁, _}
-h3t_f9_transport_restore_guard_flush_bidi_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub h3_masque_encode_datagram_into_slice {𝓁} : h3_masque_encode_datagram_into_slice-given {𝓁, _}
+h3_masque_encode_datagram_into_slice = record {
+  cp_pay = λ now. (now.plen ≡ length now.payload.now) × (now.i ≤ now.plen) × (now.pos ≤ length now.out.old);
+  cp_pay-measure = λ now. length now.payload - now.i;
 }
 
-abbrev pub h3t_f9_transport_max_data_payload_accum_fsm_loop {𝓁} : h3t_f9_transport_max_data_payload_accum_fsm_loop-given {𝓁, _}
-h3t_f9_transport_max_data_payload_accum_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub quic_varint_sequence_decode_kernel {𝓁} : quic_varint_sequence_decode_kernel-given {𝓁, _}
+quic_varint_sequence_decode_kernel = record {
+  qtvi_loop = λ now. (now.pos ≤ length now.buf.now) × (now.count ≤ now.max_ints);
+  qtvi_loop-measure = λ now. length now.buf - now.pos;
+  qtvi_bytes = λ now. now.k ≤ now.len;
+  qtvi_bytes-measure = λ now. now.len - now.k;
 }
 
-abbrev pub h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop {𝓁} : h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop-given {𝓁, _}
-h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub quic_long_header_packet_parse_kernel {𝓁} : quic_long_header_packet_parse_kernel-given {𝓁, _}
+quic_long_header_packet_parse_kernel = record {
+  qtlh_scid = λ now. now.scan ≤ now.scid_len;
+  qtlh_scid-measure = λ now. now.scid_len - now.scan;
 }
 
-abbrev pub h3t_f9_masque_requested_address_capsule_fsm_loop {𝓁} : h3t_f9_masque_requested_address_capsule_fsm_loop-given {𝓁, _}
-h3t_f9_masque_requested_address_capsule_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub quic_version_negotiation_select_kernel {𝓁} : quic_version_negotiation_select_kernel-given {𝓁, _}
+quic_version_negotiation_select_kernel = record {
+  qtvn_loop = λ now. now.i ≤ length now.versions.now;
+  qtvn_loop-measure = λ now. length now.versions - now.i;
 }
 
-abbrev pub h3t_f9_transport_parts_mut_map_tx_err_fsm_loop {𝓁} : h3t_f9_transport_parts_mut_map_tx_err_fsm_loop-given {𝓁, _}
-h3t_f9_transport_parts_mut_map_tx_err_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub quic_anti_amplification_budget_kernel {𝓁} : quic_anti_amplification_budget_kernel-given {𝓁, _}
+quic_anti_amplification_budget_kernel = record {
+  qtamp_loop = λ now. now.i ≤ length now.rx_bytes.now;
+  qtamp_loop-measure = λ now. length now.rx_bytes - now.i;
 }
 
-abbrev pub h3t_f9_quic_encryption_level_accessor_fsm_loop {𝓁} : h3t_f9_quic_encryption_level_accessor_fsm_loop-given {𝓁, _}
-h3t_f9_quic_encryption_level_accessor_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub quic_initial_datagram_len_check_kernel {𝓁} : quic_initial_datagram_len_check_kernel-given {𝓁, _}
+quic_initial_datagram_len_check_kernel = record {
+  qtini_loop = λ now. now.i ≤ length now.lens.now;
+  qtini_loop-measure = λ now. length now.lens - now.i;
 }
 
-abbrev pub h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop {𝓁} : h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop-given {𝓁, _}
-h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub quic_stateless_reset_token_match_kernel {𝓁} : quic_stateless_reset_token_match_kernel-given {𝓁, _}
+quic_stateless_reset_token_match_kernel = record {
+  qtsrt_cmp = λ now. now.i ≤ 16;
+  qtsrt_cmp-measure = λ now. 16 - now.i;
 }
 
-abbrev pub h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop {𝓁} : h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop-given {𝓁, _}
-h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub quic_retry_integrity_bounds_kernel {𝓁} : quic_retry_integrity_bounds_kernel-given {𝓁, _}
+quic_retry_integrity_bounds_kernel = record {
+  qtrty_tag = λ now. now.i ≤ 16;
+  qtrty_tag-measure = λ now. 16 - now.i;
 }
 
-abbrev pub h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop {𝓁} : h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop-given {𝓁, _}
-h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub quic_ack_ranges_monotonic_kernel {𝓁} : quic_ack_ranges_monotonic_kernel-given {𝓁, _}
+quic_ack_ranges_monotonic_kernel = record {
+  qtack_loop = λ now. (now.i ≤ length now.gaps.now) × (now.smallest ≤ now.largest_ack);
+  qtack_loop-measure = λ now. length now.gaps - now.i;
 }
 
-abbrev pub h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop {𝓁} : h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop-given {𝓁, _}
-h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub quic_stream_frame_fc_window_kernel {𝓁} : quic_stream_frame_fc_window_kernel-given {𝓁, _}
+quic_stream_frame_fc_window_kernel = record {
+  qtsfc_loop = λ now. (now.i ≤ length now.offsets.now) × (now.high_water ≤ now.max_data);
+  qtsfc_loop-measure = λ now. length now.offsets - now.i;
 }
 
-abbrev pub h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop {𝓁} : h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop-given {𝓁, _}
-h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  loop-i-measure = λ now. length now.ops - now.i;
+abbrev pub quic_transport_params_tlv_scan_kernel {𝓁} : quic_transport_params_tlv_scan_kernel-given {𝓁, _}
+quic_transport_params_tlv_scan_kernel = record {
+  qttp_loop = λ now. (now.pos ≤ length now.buf.now) × (now.count ≤ now.max_params);
+  qttp_loop-measure = λ now. length now.buf - now.pos;
+}
+
+abbrev pub quic_driver_buffer_watermark_kernel {𝓁} : quic_driver_buffer_watermark_kernel-given {𝓁, _}
+quic_driver_buffer_watermark_kernel = record {
+  qtbwm_loop = λ now. (now.i ≤ length now.deltas.now) × (now.cur ≤ now.max_buf);
+  qtbwm_loop-measure = λ now. length now.deltas - now.i;
+}
+
+abbrev pub quic_max_streams_credit_gate_kernel {𝓁} : quic_max_streams_credit_gate_kernel-given {𝓁, _}
+quic_max_streams_credit_gate_kernel = record {
+  qtms_loop = λ now. now.i ≤ length now.stream_ids.now;
+  qtms_loop-measure = λ now. length now.stream_ids - now.i;
+}
+
+abbrev pub quic_conn_close_frame_parse_kernel {𝓁} : quic_conn_close_frame_parse_kernel-given {𝓁, _}
+quic_conn_close_frame_parse_kernel = record {
+  qtcc_reason = λ now. now.i ≤ now.rlen;
+  qtcc_reason-measure = λ now. now.rlen - now.i;
+}
+
+abbrev pub quic_varint_batch_encode_into_slice {𝓁} : quic_varint_batch_encode_into_slice-given {𝓁, _}
+quic_varint_batch_encode_into_slice = record {
+  qtve_loop = λ now. (now.i ≤ length now.vals.now) × (now.pos ≤ length now.out.old);
+  qtve_loop-measure = λ now. length now.vals - now.i;
+}
+
+abbrev pub quic_initial_zero_pad_into_slice {𝓁} : quic_initial_zero_pad_into_slice-given {𝓁, _}
+quic_initial_zero_pad_into_slice = record {
+  qtpad_loop = λ now. now.pos ≤ now.target_len;
+  qtpad_loop-measure = λ now. now.target_len - now.pos;
+}
+
+abbrev pub quic_short_header_key_phase_kernel {𝓁} : quic_short_header_key_phase_kernel-given {𝓁, _}
+quic_short_header_key_phase_kernel = record {
+  qtkp_loop = λ now. (now.i ≤ length now.first_bytes.now) × (now.cur_kp ≤ 1);
+  qtkp_loop-measure = λ now. length now.first_bytes - now.i;
+}
+
+abbrev pub quic_max_data_monotonic_kernel {𝓁} : quic_max_data_monotonic_kernel-given {𝓁, _}
+quic_max_data_monotonic_kernel = record {
+  qtmd_loop = λ now. now.i ≤ length now.updates.now;
+  qtmd_loop-measure = λ now. length now.updates - now.i;
+}
+
+abbrev pub quic_new_cid_retire_check_kernel {𝓁} : quic_new_cid_retire_check_kernel-given {𝓁, _}
+quic_new_cid_retire_check_kernel = record {
+  qtncid_loop = λ now. now.i ≤ length now.seqs.now;
+  qtncid_loop-measure = λ now. length now.seqs - now.i;
+}
+
+abbrev pub quic_crypto_frame_reassembly_bound_kernel {𝓁} : quic_crypto_frame_reassembly_bound_kernel-given {𝓁, _}
+quic_crypto_frame_reassembly_bound_kernel = record {
+  qtcry_loop = λ now. (now.i ≤ length now.offsets.now) × (now.high ≤ now.max_crypto);
+  qtcry_loop-measure = λ now. length now.offsets - now.i;
+}
+
+abbrev pub quic_path_challenge_response_match_kernel {𝓁} : quic_path_challenge_response_match_kernel-given {𝓁, _}
+quic_path_challenge_response_match_kernel = record {
+  qtpcr_loop = λ now. now.i ≤ 8;
+  qtpcr_loop-measure = λ now. 8 - now.i;
 }
 
 abbrev pub h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop {𝓁} : h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop-given {𝓁, _}
@@ -870,8 +782,74 @@ h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop = record {
   loop-i-measure = λ now. length now.ops - now.i;
 }
 
+abbrev pub h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop {𝓁} : h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop-given {𝓁, _}
+h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop {𝓁} : h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop-given {𝓁, _}
+h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
 abbrev pub h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop {𝓁} : h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop-given {𝓁, _}
 h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop = record {
-  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop {𝓁} : h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop-given {𝓁, _}
+h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop {𝓁} : h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop-given {𝓁, _}
+h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop {𝓁} : h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop-given {𝓁, _}
+h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop {𝓁} : h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop-given {𝓁, _}
+h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_masque_requested_address_capsule_fsm_loop {𝓁} : h3t_f9_masque_requested_address_capsule_fsm_loop-given {𝓁, _}
+h3t_f9_masque_requested_address_capsule_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_quic_encryption_level_accessor_fsm_loop {𝓁} : h3t_f9_quic_encryption_level_accessor_fsm_loop-given {𝓁, _}
+h3t_f9_quic_encryption_level_accessor_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_transport_max_data_payload_accum_fsm_loop {𝓁} : h3t_f9_transport_max_data_payload_accum_fsm_loop-given {𝓁, _}
+h3t_f9_transport_max_data_payload_accum_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_transport_parts_mut_map_tx_err_fsm_loop {𝓁} : h3t_f9_transport_parts_mut_map_tx_err_fsm_loop-given {𝓁, _}
+h3t_f9_transport_parts_mut_map_tx_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_transport_restore_guard_flush_bidi_fsm_loop {𝓁} : h3t_f9_transport_restore_guard_flush_bidi_fsm_loop-given {𝓁, _}
+h3t_f9_transport_restore_guard_flush_bidi_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

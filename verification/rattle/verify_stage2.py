@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -247,6 +248,62 @@ def audit_crate(crate_dir: str) -> list[str]:
                             issues.append(f"INV_SLICE_NO_DOT_NOW: {fname}.{field} uses now.{ref} without .now")
                         if is_measure and re.search(rf"\bnow\.{ref}\.now\b", expr):
                             issues.append(f"INV_MEASURE_HAS_DOT_NOW: {fname}.{field} uses now.{ref}.now in measure")
+                    if ref in params and params[ref].startswith("&mut ["):
+                        is_measure = field.endswith("-measure")
+                        if not is_measure and re.search(rf"\bnow\.{ref}\b(?!\.old)", expr):
+                            issues.append(f"INV_MUT_SLICE_NO_DOT_OLD: {fname}.{field} uses now.{ref} without .old")
+                        if is_measure and re.search(rf"\bnow\.{ref}\.old\b", expr):
+                            issues.append(f"INV_MEASURE_HAS_DOT_OLD: {fname}.{field} uses now.{ref}.old in measure")
+
+        # 3b. Priority #1 static proof-obligation checks
+        body_code_lines = [bl.split("//", 1)[0] for bl in body_lines]
+        body_joined = "\n".join(body_code_lines)
+        for bi, bcode in enumerate(body_code_lines):
+            abs_lno = sig_end + 1 + bi
+            if ".div_ceil(" in bcode:
+                issues.append(f"DIV_CEIL_FORBIDDEN: {fname} (line {abs_lno}) uses .div_ceil(...)")
+            if loops and re.search(r"\b(?:if|while)\b", bcode):
+                m_add = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*([A-Za-z0-9_]+)\s*(<=|>=|<|>)", bcode)
+                if m_add and m_add.group(1) not in ("if", "else", "while", "return", "let", "true", "false"):
+                    issues.append(
+                        f"UNCHECKED_ADD_GUARD: {fname} (line {abs_lno}) uses unchecked addition `{m_add.group(0)}` in guard"
+                    )
+        if loops and "limit_bytes" in body_joined:
+            inv_fields_txt = " ".join(e for _, e in inv_records.get(fname, []))
+            if "now.limit_bytes" not in inv_fields_txt:
+                issues.append(f"MISSING_LIMIT_BYTES_INV: {fname} uses limit_bytes in loop without now.limit_bytes invariant")
+        if loops:
+            in_lp = False
+            lp_depth = 0
+            b_depth = 0
+            lp_idx_vars: set[str] = set()
+            for bi, bcode in enumerate(body_code_lines):
+                ml_idx = re.search(r"\bwhile\s+([A-Za-z_][A-Za-z0-9_]*)\s*<", bcode)
+                if ml_idx:
+                    lp_idx_vars.add(ml_idx.group(1))
+                if re.search(r"\b(?:while|for|loop)\b", bcode) and not in_lp:
+                    in_lp = True
+                    lp_depth = b_depth
+                if in_lp:
+                    ctx = "\n".join(body_code_lines[max(0, bi - 6) : bi + 1])
+                    for m_inc in list(re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\+=\s*([^;]+);", bcode)) + list(
+                        re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\1\s*\+\s*([^;]+);", bcode)
+                    ):
+                        v_inc, rhs_inc = m_inc.group(1), m_inc.group(2).strip()
+                        if v_inc in lp_idx_vars and rhs_inc == "1":
+                            continue
+                        if re.search(rf"\b{re.escape(v_inc)}\s*(?:>=|<)\s*[A-Za-z0-9_]+|\-\s*{re.escape(v_inc)}\b", ctx):
+                            continue
+                        issues.append(
+                            f"UNGUARDED_COUNTER_INC: {fname} (line {sig_end + 1 + bi}) unguarded increment on `{v_inc}`"
+                        )
+                b_depth += bcode.count("{") - bcode.count("}")
+                if in_lp and b_depth <= lp_depth:
+                    in_lp = False
+
+    has_mut_slice = any(re.search(r"&mut\s*\[", " ".join(fl[: se - sl + 1])) for _, sl, se, _, fl in fns)
+    if not has_mut_slice:
+        issues.append("MISSING_MUT_SLICE_KERNEL: crate has 0 mutable-output-slice (&mut [T]) kernels")
 
     for inv_fn in sorted(inv_records.keys()):
         if inv_fn not in fn_names:
@@ -435,7 +492,20 @@ DOMAIN_SPECS: list[tuple[str, list[str], list[str]]] = [
 ]
 
 
-def measure_crate_metrics(crate_dir: str) -> dict[str, int]:
+_NORM_KWS = {
+    "let", "mut", "while", "for", "in", "loop", "if", "else", "return",
+    "Some", "None", "Ok", "Err", "true", "false", "as", "usize", "u8",
+    "u16", "u32", "u64", "i32", "i64", "bool", "break", "continue", "match",
+}
+
+
+def _struct_body_hash(body_lines: list[str]) -> str:
+    norm = re.sub(r"\s+", " ", " ".join(body_lines)).strip()
+    snorm = re.sub(r"\b[a-z_][a-z0-9_]*\b", lambda m: m.group(0) if m.group(0) in _NORM_KWS else "V", norm)
+    return hashlib.sha256(snorm.encode("utf-8")).hexdigest()[:16]
+
+
+def measure_crate_metrics(crate_dir: str, seen_hashes: set[str] | None = None) -> dict[str, int]:
     spec_text = open(os.path.join(crate_dir, "specs", "Lib.antt"), "r", encoding="utf-8").read()
     rt_text = open(os.path.join(crate_dir, "src", "lib.rt"), "r", encoding="utf-8").read()
     spec_decls = len(re.findall(r"^(?:abbrev\s+pub|pub)\s+[A-Za-z0-9_-]+\s*:", spec_text, re.M))
@@ -443,36 +513,55 @@ def measure_crate_metrics(crate_dir: str) -> dict[str, int]:
     fns = parse_rt_functions(rt_text)
     fn_loc = 0
     exec_loc = 0
+    dedup_exec_loc = 0
+    unique_kernels = 0
+    mut_slice_cnt = 0
     sl_cnt = 0
     for _fname, sline, sig_end, eline, flines in fns:
         fn_loc += eline - sline + 1
         sig_text = " ".join(flines[: sig_end - sline + 1])
         body_lines = [bl.split("//", 1)[0] for bl in flines[sig_end - sline + 1 :]]
-        exec_loc += sum(1 for b in body_lines if b.strip() and b.strip() != "}")
+        this_exec = sum(1 for b in body_lines if b.strip() and b.strip() != "}")
+        exec_loc += this_exec
+        bh = _struct_body_hash(body_lines)
+        if seen_hashes is None or bh not in seen_hashes:
+            if seen_hashes is not None:
+                seen_hashes.add(bh)
+            dedup_exec_loc += this_exec
+            unique_kernels += 1
+        if re.search(r"&mut\s*\[", sig_text):
+            mut_slice_cnt += 1
         if re.search(r"&(?:mut\s+)?\[", sig_text) and re.search(r"\b(?:while|for|loop)\b", " ".join(body_lines)):
             sl_cnt += 1
     return {
         "spec_decls": spec_decls,
         "spec_refs": spec_refs,
         "kernels": len(fns),
+        "unique_kernels": unique_kernels,
+        "mut_slice": mut_slice_cnt,
         "slice_loop": sl_cnt,
         "fn_loc": fn_loc,
         "exec_loc": exec_loc,
+        "dedup_exec_loc": dedup_exec_loc,
     }
 
 
 def compute_stage2_metrics(rattle_root: str) -> dict[str, object]:
     repo_root = os.path.abspath(os.path.join(rattle_root, "..", ".."))
     crate_stats: dict[str, dict[str, int]] = {}
+    seen_hashes: set[str] = set()
     for c in sorted(glob.glob(os.path.join(rattle_root, "*_contracts"))):
-        crate_stats[os.path.basename(c)] = measure_crate_metrics(c)
+        crate_stats[os.path.basename(c)] = measure_crate_metrics(c, seen_hashes)
 
     tot_specs = sum(v["spec_decls"] for v in crate_stats.values())
     tot_refs = sum(v["spec_refs"] for v in crate_stats.values())
     tot_kernels = sum(v["kernels"] for v in crate_stats.values())
+    tot_unique_kernels = sum(v["unique_kernels"] for v in crate_stats.values())
+    tot_mut_slice = sum(v["mut_slice"] for v in crate_stats.values())
     tot_sl = sum(v["slice_loop"] for v in crate_stats.values())
     tot_fn_loc = sum(v["fn_loc"] for v in crate_stats.values())
     tot_exec_loc = sum(v["exec_loc"] for v in crate_stats.values())
+    tot_dedup_exec = sum(v["dedup_exec_loc"] for v in crate_stats.values())
     tot_rust_loc = 0
     domains = []
     for dname, rs_paths, cnames in DOMAIN_SPECS:
@@ -484,6 +573,8 @@ def compute_stage2_metrics(rattle_root: str) -> dict[str, object]:
                     d_rust += sum(1 for ln in fh if ln.strip() and not ln.strip().startswith("//"))
         d_fn = sum(crate_stats.get(cn, {}).get("fn_loc", 0) for cn in cnames)
         d_ex = sum(crate_stats.get(cn, {}).get("exec_loc", 0) for cn in cnames)
+        d_dedup = sum(crate_stats.get(cn, {}).get("dedup_exec_loc", 0) for cn in cnames)
+        d_ms = sum(crate_stats.get(cn, {}).get("mut_slice", 0) for cn in cnames)
         d_sl = sum(crate_stats.get(cn, {}).get("slice_loop", 0) for cn in cnames)
         d_sp = sum(crate_stats.get(cn, {}).get("spec_decls", 0) for cn in cnames)
         tot_rust_loc += d_rust
@@ -493,10 +584,13 @@ def compute_stage2_metrics(rattle_root: str) -> dict[str, object]:
                 "rust_loc": d_rust,
                 "fn_loc": d_fn,
                 "exec_loc": d_ex,
+                "dedup_exec_loc": d_dedup,
+                "mut_slice": d_ms,
                 "slice_loop": d_sl,
                 "specs": d_sp,
                 "fn_pct": (100.0 * d_fn / d_rust) if d_rust else 0.0,
                 "exec_pct": (100.0 * d_ex / d_rust) if d_rust else 0.0,
+                "dedup_exec_pct": (100.0 * d_dedup / d_rust) if d_rust else 0.0,
                 "exec_ratio": (100.0 * d_ex / d_fn) if d_fn else 0.0,
             }
         )
@@ -504,12 +598,16 @@ def compute_stage2_metrics(rattle_root: str) -> dict[str, object]:
         "specs": tot_specs,
         "spec_refs": tot_refs,
         "kernels": tot_kernels,
+        "unique_kernels": tot_unique_kernels,
+        "mut_slice": tot_mut_slice,
         "slice_loop": tot_sl,
         "fn_loc": tot_fn_loc,
         "exec_loc": tot_exec_loc,
+        "dedup_exec_loc": tot_dedup_exec,
         "rust_loc": tot_rust_loc,
         "fn_pct": (100.0 * tot_fn_loc / tot_rust_loc) if tot_rust_loc else 0.0,
         "exec_pct": (100.0 * tot_exec_loc / tot_rust_loc) if tot_rust_loc else 0.0,
+        "dedup_exec_pct": (100.0 * tot_dedup_exec / tot_rust_loc) if tot_rust_loc else 0.0,
         "exec_ratio": (100.0 * tot_exec_loc / tot_fn_loc) if tot_fn_loc else 0.0,
         "domains": domains,
     }
@@ -584,7 +682,8 @@ def check_specs_with_antt(rattle_root: str) -> tuple[bool, str]:
             check=False,
         )
         out = (res.stdout + "\n" + res.stderr).strip()
-        return res.returncode == 0, out
+        has_warnings = any(": warning:" in ln for ln in out.splitlines())
+        return res.returncode == 0 and not has_warnings, out
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -646,16 +745,17 @@ def main() -> int:
     )
     print(
         f"Stage 2 metrics: specs={metrics['specs']} ({antt_admitted_str}, {metrics['spec_refs']} .rt bindings), "
-        f"kernels={metrics['kernels']}, slice+loop={metrics['slice_loop']}, "
+        f"kernels={metrics['kernels']} (unique={metrics['unique_kernels']}, mut_slice={metrics['mut_slice']}), "
+        f"slice+loop={metrics['slice_loop']}, "
         f"fn_loc={metrics['fn_loc']}/{metrics['rust_loc']} ({metrics['fn_pct']:.2f}%), "
-        f"exec_body={metrics['exec_loc']}/{metrics['rust_loc']} ({metrics['exec_pct']:.2f}% of Rust LOC, "
-        f"{metrics['exec_ratio']:.2f}% of fn LOC)."
+        f"exec_body={metrics['exec_loc']}/{metrics['rust_loc']} ({metrics['exec_pct']:.2f}% Rust), "
+        f"dedup_exec={metrics['dedup_exec_loc']}/{metrics['rust_loc']} ({metrics['dedup_exec_pct']:.2f}% Rust)."
     )
     for d in metrics["domains"]:
         print(
-            f"  [domain] {d['name']:22s} specs={d['specs']:3d} sl={d['slice_loop']:3d} "
+            f"  [domain] {d['name']:22s} specs={d['specs']:3d} sl={d['slice_loop']:3d} mut={d['mut_slice']:2d} "
             f"fn={d['fn_loc']:5d}/{d['rust_loc']:5d} ({d['fn_pct']:5.1f}%) "
-            f"exec={d['exec_loc']:5d} ({d['exec_pct']:5.1f}% Rust / {d['exec_ratio']:5.1f}% fn)"
+            f"dedup_exec={d['dedup_exec_loc']:5d} ({d['dedup_exec_pct']:5.1f}% Rust)"
         )
     if failing_crates > 0 or not specs_ok:
         return 1

@@ -45,8 +45,7 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     fn feed_frame_incomplete(&mut self) -> H2Error {
-        if self.last_stream_error.is_some() {
-            self.last_stream_error = None;
+        if self.last_stream_error.take().is_some() {
             self.sync_fast_ready();
         }
         self.last_consumed_frame_len = 0;
@@ -67,10 +66,7 @@ impl H2Connection {
     }
     #[inline(always)]
     fn finish_frame<'a>(&mut self, sid: u32, consumed: usize, res: Result<H2Event<'a>, H2Error>) -> Result<(H2Event<'a>, usize), H2Error> {
-        match res {
-            Ok(ev) => Ok((ev, consumed)),
-            Err(e) => Err(self.finish_frame_err(sid, e)),
-        }
+        res.map(|ev| (ev, consumed)).map_err(|e| self.finish_frame_err(sid, e))
     }
     /// Parses and processes a single HTTP/2 frame from `buf`, returning `(H2Event, bytes_consumed)` and recording [`Self::last_consumed_frame_len`].
     #[inline]
@@ -442,14 +438,13 @@ impl H2Connection {
     /// Drains queued automatic control replies (`GOAWAY`, `RST_STREAM`, `SETTINGS ACK`, `PING ACK`, or `WINDOW_UPDATE`) in FIFO order into `out`.
     #[inline]
     pub fn drain_pending_into(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        if self.cold.as_deref().is_some_and(|c| !c.pending_replies.is_empty()) {
-            match self.flush_pending_reply(&mut as_dyn_sink(out)) {
-                Ok(w) => Ok(w),
-                Err(fe) if fe.error == H2Error::BufferTooSmall && fe.written > 0 => Ok(fe.written),
-                Err(fe) => Err(fe.error),
-            }
-        } else {
-            Ok(0)
+        if !self.cold.as_deref().is_some_and(|c| !c.pending_replies.is_empty()) {
+            return Ok(0);
+        }
+        match self.flush_pending_reply(&mut as_dyn_sink(out)) {
+            Ok(w) => Ok(w),
+            Err(fe) if fe.error == H2Error::BufferTooSmall && fe.written > 0 => Ok(fe.written),
+            Err(fe) => Err(fe.error),
         }
     }
     #[inline]
@@ -986,13 +981,9 @@ impl H2Connection {
             }
             HeaderBlockKind::PushPromise { promised_stream_id } => self.finalize_push_promise(stream_id, promised_stream_id),
             HeaderBlockKind::Refused(err) => {
-                if err == H2Error::MaxConcurrentStreamsExceeded {
-                    if stream_id > self.last_remote_stream_id {
-                        self.advance_last_remote_stream_id(stream_id, true);
-                    } else {
-                        self.remove_stream(stream_id);
-                    }
-                } else if err == H2Error::StreamClosed {
+                if err == H2Error::MaxConcurrentStreamsExceeded && stream_id > self.last_remote_stream_id {
+                    self.advance_last_remote_stream_id(stream_id, true);
+                } else if matches!(err, H2Error::MaxConcurrentStreamsExceeded | H2Error::StreamClosed) {
                     self.remove_stream(stream_id);
                 }
                 Err(err)
@@ -1108,19 +1099,13 @@ impl H2Connection {
     #[inline(never)]
     fn handle_data_guard_err(&mut self, slot: u32, conn_win: i32, flow_len: i32) -> H2Error {
         let entry = self.streams.get_slot(slot);
-        if matches!(entry.state, StreamState::ReservedLocal | StreamState::ReservedRemote) {
-            return H2Error::ProtocolError;
+        match entry.state {
+            StreamState::ReservedLocal | StreamState::ReservedRemote => H2Error::ProtocolError,
+            _ if flow_len > 0 && flow_len > conn_win => H2Error::FlowControlError,
+            StreamState::HalfClosedRemote => self.reject_data_slot(slot, conn_win, flow_len, H2Error::StreamClosed),
+            _ if !entry.headers_received() => H2Error::ProtocolError,
+            _ => self.reject_data_slot(slot, conn_win, flow_len, H2Error::StreamFlowControlError),
         }
-        if flow_len > 0 && flow_len > conn_win {
-            return H2Error::FlowControlError;
-        }
-        if entry.state == StreamState::HalfClosedRemote {
-            return self.reject_data_slot(slot, conn_win, flow_len, H2Error::StreamClosed);
-        }
-        if !entry.headers_received() {
-            return H2Error::ProtocolError;
-        }
-        self.reject_data_slot(slot, conn_win, flow_len, H2Error::StreamFlowControlError)
     }
     #[cold]
     #[inline(never)]
