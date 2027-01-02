@@ -1322,6 +1322,7 @@ impl ValWireSlot {
 }
 /// 4-way set-associative SWAR-tagged cache mapping short literal values to their encoded wire bytes.
 #[doc(hidden)]
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 pub struct ValWireTable {
     tags: [u64; VAL_WIRE_SETS],
@@ -1476,6 +1477,7 @@ pub trait TemplateSlot {
 }
 /// 4-way LRU set of [`TemplateSlot`] instances.
 #[doc(hidden)]
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 pub struct TemplateSet<T> {
     /// 4-way LRU ordering.

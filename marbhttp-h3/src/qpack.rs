@@ -1314,7 +1314,7 @@ const _: () = assert!(SEC_WIRE_MAX <= LAST_WIRE_INLINE);
 type TailValEntry = marbhttp_header_secure::proto_shared::TailCacheEntry<TAIL_RAW_MAX, TAIL_DEC_MAX>;
 const _: () = assert!(core::mem::size_of::<TailValEntry>() == 64);
 qpack_getters! { @fn
-    #[inline(always)] fn tail_val_idx(raw: &[u8]) -> usize = ((marbhttp_header_secure::proto_shared::fast_tail_hash(raw, 0x517c_c1b7_2722_0a95) >> 32) as usize) & (TAIL_CACHE_SLOTS - 1);
+    #[inline(always)] fn tail_val_idx(raw: &[u8], seed: u64) -> usize = ((marbhttp_header_secure::proto_shared::fast_tail_hash(raw, seed) >> 32) as usize) & (TAIL_CACHE_SLOTS - 1);
     #[cold] #[inline(never)] fn tail_val_insert(slot: &mut Option<Box<[TailValEntry]>>, idx0: usize, lb: u8, raw: &[u8], dec: &[u8], is_pchar: bool) -> ()
         = TailValEntry::insert_with_flags::<TAIL_CACHE_SLOTS>(slot, idx0, (lb as u16) | 0x0100, raw, dec, u8::from(is_pchar));
 }
@@ -1914,7 +1914,7 @@ impl QpackDecoder {
         let hdr_match = if pfx.is_dyn { pfx.pfx_len == 2 && ((block[0] ^ pfx.pfx_b0) | (block[1] ^ pfx.pfx_b1)) == 0 && pfx.dyn_sig == self.dynamic.sig() } else { (block[0] | block[1]) == 0 };
         ret_if!(!hdr_match || raw_len.wrapping_sub(1) >= TAIL_RAW_MAX || tv + 1 + raw_len != body.len() || !FastCacheMeta::eq_wire_inline(&body[..tv], &pfx.wire.0[..tv]), None);
         let raw_v = &body[tv + 1..];
-        let (entry, vlen, is_pchar) = tail_val_lookup(pfx.tail_vals.as_deref()?, tail_val_idx(raw_v), lb, raw_v)?;
+        let (entry, vlen, is_pchar) = tail_val_lookup(pfx.tail_vals.as_deref()?, tail_val_idx(raw_v, self.dynamic.hash_seed()), lb, raw_v)?;
         let (hl, vstart) = (pfx.hdr_len as usize + 1, pfx.tail_vstart as usize);
         ret_if!(vstart > FIELD_BLOCK_INLINE_BUF - TAIL_DEC_MAX || vstart + vlen + hl * QPACK_ENTRY_OVERHEAD > max_field_section_size, None);
         let mut parts = scratch.block.as_deref_mut()?.inline_parts_mut()?;
@@ -2342,8 +2342,9 @@ impl QpackDecoder {
         ret_if!(raw_len >= 127 || tv + 1 + raw_len != tail.len(), Ok(None));
         let (raw_v, hl, vstart) = (&tail[tv + 1..], fast_ro.pfx.hdr_len as usize + 1, fast_ro.pfx.tail_vstart as usize);
         let can_cache = raw_len.wrapping_sub(1) < TAIL_RAW_MAX;
+        let tail_seed = self.dynamic.hash_seed();
         if can_cache
-            && let Some((entry, vlen, is_pchar)) = fast_ro.pfx.tail_vals.as_deref().and_then(|t| tail_val_lookup(t, tail_val_idx(raw_v), lb, raw_v))
+            && let Some((entry, vlen, is_pchar)) = fast_ro.pfx.tail_vals.as_deref().and_then(|t| tail_val_lookup(t, tail_val_idx(raw_v, tail_seed), lb, raw_v))
             && vstart <= FIELD_BLOCK_INLINE_BUF - TAIL_DEC_MAX
             && vstart + vlen + hl * QPACK_ENTRY_OVERHEAD <= max_field_section_size
         {
@@ -2354,7 +2355,7 @@ impl QpackDecoder {
                 return Ok(Some(Self::finish_tail_val_scratch(scratch, prov, hl, has_cap, out_ric)));
             }
         }
-        self.try_decode_tail_val_miss::<IS_DYN>(raw_v, (lb, can_cache, if can_cache { tail_val_idx(raw_v) } else { 0 }), (hl, vstart), scratch, max_field_section_size)
+        self.try_decode_tail_val_miss::<IS_DYN>(raw_v, (lb, can_cache, if can_cache { tail_val_idx(raw_v, tail_seed) } else { 0 }), (hl, vstart), scratch, max_field_section_size)
     }
     #[cold]
     #[inline(never)]
@@ -2441,7 +2442,7 @@ impl QpackDecoder {
                     if tv > 0 {
                         let (lb, raw_v, val_slice) = (tail[tv], &tail[tv + 1..], last_hdr.value.as_slice(parts.buf));
                         if raw_v.len().wrapping_sub(1) < TAIL_RAW_MAX && val_slice.len() <= TAIL_DEC_MAX {
-                            tail_val_insert(&mut fast.pfx.tail_vals, tail_val_idx(raw_v), lb, raw_v, val_slice, (pflags & 0x08) != 0);
+                            tail_val_insert(&mut fast.pfx.tail_vals, tail_val_idx(raw_v, self.dynamic.hash_seed()), lb, raw_v, val_slice, (pflags & 0x08) != 0);
                         }
                     }
                 }

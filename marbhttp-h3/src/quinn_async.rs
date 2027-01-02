@@ -27,9 +27,9 @@ use core::fmt;
 use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use marbhttp_header_secure::{
-    altsvc::{AltSvcCache, AltSvcCacheConfig, AltSvcError, OriginKey},
+    altsvc::{AltSvcCacheConfig, AltSvcError, OriginKey},
     binary_http::StageBuf,
-    pool::{AltSvcPoolDecision, ConnectionPool, DialOutcome, MuxAcquireOutcome, MuxConnId, MuxPoolStats, PoolConfig, PoolError, PoolKey},
+    pool::{AltSvcPoolDecision, MuxClientPoolCore, MuxConnId, MuxLiveness, MuxPollStep, MuxPoolStats, PoolConfig, PoolError, PoolKey},
     ByteSink,
 };
 use std::collections::HashMap;
@@ -2874,7 +2874,7 @@ impl QuinnH3WebTransportSession {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum QuinnH3PoolError<E = QuinnH3Error> {
-    /// Pool admission, capacity, or draining error from [`ConnectionPool`].
+    /// Pool admission, capacity, or draining error from [`marbhttp_header_secure::pool::ConnectionPool`].
     Pool(PoolError),
     /// QUIC/H3 dial or handshake error returned by the caller's dial closure.
     Dial(E),
@@ -2896,10 +2896,8 @@ impl<E: core::error::Error + 'static> core::error::Error for QuinnH3PoolError<E>
     }
 }
 struct QuinnH3PoolInner {
-    pool: ConnectionPool<QuinnH3Connection>,
-    alt_svc: AltSvcCache,
+    core: MuxClientPoolCore<QuinnH3Connection>,
     zero_rtt_cache: ZeroRttSettingsCache,
-    in_flight: HashMap<PoolKey, Arc<Notify>>,
     epoch: Instant,
 }
 impl QuinnH3PoolInner {
@@ -2911,8 +2909,8 @@ struct H3DialGuard<'a> {
     armed: bool,
 }
 quinn_fwd!(@drop H3DialGuard<'_>, s => if s.armed {
-    let notify = { let mut g = lock_mutex(s.inner); g.pool.cancel_dial(s.key); g.in_flight.remove(s.key) };
-    if let Some(n) = notify { n.notify_waiters(); }
+    let wakers = lock_mutex(s.inner).core.cancel_dial_taking_wakers(s.key);
+    wakers.into_iter().for_each(core::task::Waker::wake);
 };);
 /// Async HTTP/3 client connection pool wrapping [`marbhttp_header_secure::pool::ConnectionPool`]
 /// (O(1) singleflight dial coalescing, multiplexed stream accounting, and QUIC/GOAWAY liveness checks),
@@ -2927,7 +2925,7 @@ impl QuinnH3ClientPool {
             = Self::with_zero_rtt_cache(pool_config, alt_svc_config, ZeroRttSettingsCache::default());
         "Creates a new [`QuinnH3ClientPool`] wired to an explicit [`ZeroRttSettingsCache`] (with custom TTL or persistence hooks)."
             => with_zero_rtt_cache(pool_config: PoolConfig, alt_svc_config: AltSvcCacheConfig, zero_rtt_cache: ZeroRttSettingsCache) -> Self
-            = Self { inner: Mutex::new(QuinnH3PoolInner { pool: ConnectionPool::new(pool_config), alt_svc: AltSvcCache::new(alt_svc_config), zero_rtt_cache, in_flight: HashMap::new(), epoch: Instant::now() }) };
+            = Self { inner: Mutex::new(QuinnH3PoolInner { core: MuxClientPoolCore::new(pool_config, alt_svc_config), zero_rtt_cache, epoch: Instant::now() }) };
     }
     fn with_pool_now<R>(&self, f: impl FnOnce(&mut QuinnH3PoolInner, u64) -> R) -> R {
         let mut g = lock_mutex(&self.inner);
@@ -2943,72 +2941,73 @@ impl QuinnH3ClientPool {
         "Stores or updates remembered 0-RTT [`PeerSettings`] for `origin` in this pool's cache."
             => remember_zero_rtt_settings(s, origin: &str, settings: PeerSettings) -> () = s.zero_rtt_cache().insert(origin, settings);
         "Ingests an RFC 7838 `Alt-Svc` header value for `origin`."
-            => record_alt_svc(s, origin: &OriginKey, raw_header: &[u8]) -> Result<(), AltSvcError> = s.with_pool_now(|g, now| g.alt_svc.ingest_header(origin, raw_header, now));
+            => record_alt_svc(s, origin: &OriginKey, raw_header: &[u8]) -> Result<(), AltSvcError> = s.with_pool_now(|g, now| g.core.record_alt_svc(origin, raw_header, now));
         "Records a QUIC/H3 dial failure for an `Alt-Svc` target, applying exponential backoff and returning the cooldown timestamp."
-            => report_alt_svc_failure(s, origin: &OriginKey, failed_key: &PoolKey) -> u64 = s.with_pool_now(|g, now| g.pool.report_alt_svc_failure(origin, failed_key, &mut g.alt_svc, now));
-        "Releases one active stream slot on multiplexed connection `id`."
-            => release_stream(s, id: MuxConnId) -> () = s.with_pool_now(|g, now| { let _ = g.pool.release_mux_stream(id, now); });
+            => report_alt_svc_failure(s, origin: &OriginKey, failed_key: &PoolKey) -> u64 = s.with_pool_now(|g, now| g.core.report_alt_svc_failure(origin, failed_key, now));
+        "Releases one active stream slot on multiplexed connection `id`, dropping any drained connection outside the pool lock."
+            => release_stream(s, id: MuxConnId) -> () = drop(s.with_pool_now(|g, now| g.core.release_stream(id, now)));
         "Marks connection `id` as draining upon receiving `GOAWAY`, returning it if no streams remain active."
-            => mark_goaway(s, id: MuxConnId) -> Option<QuinnH3Connection> = lock_mutex(&s.inner).pool.mark_mux_goaway(id);
+            => mark_goaway(s, id: MuxConnId) -> Option<QuinnH3Connection> = lock_mutex(&s.inner).core.mark_goaway(id);
+        "Transitions the pool into graceful draining mode, returning all immediately idle connections."
+            => start_drain(s) -> Vec<QuinnH3Connection> = {
+                let (drained, wakers) = lock_mutex(&s.inner).core.start_drain_taking_wakers();
+                wakers.into_iter().for_each(core::task::Waker::wake);
+                drained
+            };
         "Evicts expired idle connections and returns them for clean closure."
-            => evict_expired(s) -> Vec<QuinnH3Connection> = s.with_pool_now(|g, now| g.pool.evict_expired(now));
+            => evict_expired(s) -> Vec<QuinnH3Connection> = s.with_pool_now(|g, now| g.core.evict_expired(now));
         "Returns a snapshot of multiplexed connection pool statistics."
-            => mux_stats(s) -> MuxPoolStats = lock_mutex(&s.inner).pool.mux_stats();
+            => mux_stats(s) -> MuxPoolStats = lock_mutex(&s.inner).core.mux_stats();
         "Selects or acquires a multiplexed connection for `base_key`, consulting `Alt-Svc` upgrades and `ORIGIN` coalescing."
-            => select_target(s, base_key: &PoolKey, preferred_protocols: &[&[u8]]) -> Result<AltSvcPoolDecision, PoolError> = s.with_pool_now(|g, now| {
-                let decision = g.pool.select_and_acquire_mux(base_key, &g.alt_svc, preferred_protocols, now)?;
-                if let AltSvcPoolDecision::OriginNeedNew { target_key } | AltSvcPoolDecision::AltSvcNeedNew { target_key, .. } = &decision { g.pool.discard_mux_dial(target_key); }
-                Ok(decision)
-            });
+            => select_target(s, base_key: &PoolKey, preferred_protocols: &[&[u8]]) -> Result<AltSvcPoolDecision, PoolError>
+            = s.with_pool_now(|g, now| g.core.select_target(base_key, preferred_protocols, now));
     }
     /// Acquires a stream slot on an alive, non-GOAWAY pooled [`QuinnH3Connection`] for `key`, or coalesces concurrent
     /// callers behind a singleflight async dial with O(1) wakeup and cancellation cleanup.
     pub async fn acquire_or_dial<E, F: FnOnce() -> Fut, Fut: core::future::Future<Output = Result<QuinnH3Connection, E>>>(
         &self, key: &PoolKey, max_streams: usize, dial: F,
     ) -> Result<(MuxConnId, QuinnH3Connection), QuinnH3PoolError<E>> {
-        loop {
-            let wait_notify: Option<Arc<Notify>> = {
-                let mut g = lock_mutex(&self.inner);
-                let (now, mut hit_limit) = (g.now_secs(), false);
-                match g.pool.acquire_mux_stream_if(key, now, |c| c.quic_connection().close_reason().is_none() && c.peer_goaway_id().is_none()) {
-                    Ok(MuxAcquireOutcome::Reused { id, .. }) => {
-                        if let Some(conn) = g.pool.mux_conn(id).cloned().filter(|c| c.peer_goaway_id().is_none()) {
-                            return Ok((id, conn));
+        let mut joined = false;
+        let reused = core::future::poll_fn(|cx| {
+            let mut evicted = Vec::new();
+            let poll = self.with_pool_now(|g, now| {
+                match g.core.poll_acquire_step(
+                    key,
+                    now,
+                    cx.waker(),
+                    &mut joined,
+                    |c| {
+                        if c.quic_connection().close_reason().is_some() {
+                            MuxLiveness::Dead
+                        } else if c.peer_goaway_id().is_some() {
+                            MuxLiveness::Draining
+                        } else {
+                            MuxLiveness::Alive
                         }
-                        let _ = (g.pool.release_mux_stream(id, now), g.pool.mark_mux_goaway(id));
-                    }
-                    Ok(MuxAcquireOutcome::NeedNew) => g.pool.discard_mux_dial(key),
-                    Err(PoolError::OriginLimitReached) => hit_limit = true,
-                    Err(e) => return Err(QuinnH3PoolError::Pool(e)),
+                    },
+                    &mut evicted,
+                ) {
+                    Ok(MuxPollStep::Reused(id, conn)) => core::task::Poll::Ready(Ok(Some((id, conn)))),
+                    Ok(MuxPollStep::StartDial) => core::task::Poll::Ready(Ok(None)),
+                    Ok(MuxPollStep::Pending) => core::task::Poll::Pending,
+                    Err(e) => core::task::Poll::Ready(Err(e)),
                 }
-                if let Some(n) = g.in_flight.get(key).cloned() {
-                    Some(n)
-                } else {
-                    bail_if!(hit_limit, QuinnH3PoolError::Pool(PoolError::OriginLimitReached));
-                    match g.pool.begin_dial(key).map_err(QuinnH3PoolError::Pool)? {
-                        DialOutcome::StartDial => (g.in_flight.insert(key.clone(), Arc::new(Notify::new())), None).1,
-                        DialOutcome::JoinInFlight { .. } => Some(Arc::clone(g.in_flight.entry(key.clone()).or_insert_with(|| Arc::new(Notify::new())))),
-                    }
-                }
-            };
-            let Some(notify) = wait_notify else { break };
-            let mut notified = core::pin::pin!(notify.notified());
-            notified.as_mut().enable();
-            if lock_mutex(&self.inner).in_flight.get(key).is_some_and(|cur| Arc::ptr_eq(cur, &notify)) {
-                notified.await;
-            }
+            });
+            drop(evicted);
+            poll
+        })
+        .await
+        .map_err(QuinnH3PoolError::Pool)?;
+        if let Some(pair) = reused {
+            return Ok(pair);
         }
         let mut guard = H3DialGuard { inner: &self.inner, key, armed: true };
         let conn = dial().await.map_err(QuinnH3PoolError::Dial)?;
         guard.armed = false;
-        let (res, notify) = self.with_pool_now(|g, now| {
-            let cc = conn.clone();
-            (g.pool.finish_dial(key, conn, max_streams.max(1), 1, now).map(|out| (out.id, cc)).map_err(|_| QuinnH3PoolError::Pool(PoolError::OriginLimitReached)), g.in_flight.remove(key))
-        });
-        if let Some(n) = notify {
-            n.notify_waiters();
-        }
-        res
+        let (res, wakers, evicted) = self.with_pool_now(|g, now| g.core.finish_dial_taking_wakers(key, conn, max_streams, now));
+        wakers.into_iter().for_each(core::task::Waker::wake);
+        drop(evicted);
+        res.map_err(QuinnH3PoolError::Pool)
     }
     /// Acquires a pooled connection or runs a 0-RTT-capable singleflight dial closure wired to this pool's [`ZeroRttSettingsCache`].
     pub async fn acquire_or_dial_0rtt<E, F: FnOnce(ZeroRttSettingsCache) -> Fut, Fut: core::future::Future<Output = Result<QuinnH3Connection, E>>>(

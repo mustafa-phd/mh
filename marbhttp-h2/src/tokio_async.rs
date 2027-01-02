@@ -22,10 +22,12 @@ use core::{
     task::{Context, Poll},
     time::Duration,
 };
+#[doc(hidden)]
+pub use marbhttp_header_secure::pool::{coalesced_sni_compatible, parse_https_origin_host_port};
 use marbhttp_header_secure::{
-    altsvc::{AltSvcCache, AltSvcCacheConfig, AltSvcError, OriginKey},
-    binary_http::{OriginPayloadError, OriginPayloadIter},
-    pool::{AltSvcPoolDecision, ConnectionPool, DialOutcome, MuxAcquireOutcome, MuxConnId, MuxPoolStats, MuxReleaseOutcome, PoolConfig, PoolError, PoolKey},
+    altsvc::{AltSvcCacheConfig, AltSvcError, OriginKey},
+    binary_http::OriginPayloadError,
+    pool::{AltSvcPoolDecision, MuxClientPoolCore, MuxConnId, MuxLiveness, MuxPollStep, MuxPoolStats, PoolConfig, PoolError, PoolKey},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -1695,7 +1697,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Future for TokioH2Connection<IO> {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum TokioH2PoolError<E> {
-    /// Pool admission, capacity, or draining error from [`ConnectionPool`].
+    /// Pool admission, capacity, or draining error from [`marbhttp_header_secure::pool::ConnectionPool`].
     Pool(PoolError),
     /// Transport/handshake dial error returned by the caller's dial closure.
     Dial(E),
@@ -1716,43 +1718,14 @@ impl<E: core::error::Error + 'static> core::error::Error for TokioH2PoolError<E>
         }
     }
 }
-fn parse_port_nonzero(port_bytes: &[u8]) -> Option<u16> {
-    core::str::from_utf8(port_bytes).ok()?.parse::<u16>().ok().filter(|&p| p != 0)
-}
-fn parse_https_origin_host_port(raw: &[u8]) -> Option<(&[u8], u16)> {
-    let rest = raw.strip_prefix(b"https://")?;
-    if rest.is_empty() || rest.iter().any(|&b| matches!(b, b'/' | b'?' | b'#' | b'@') || b.is_ascii_whitespace()) {
-        return None;
-    }
-    if let Some(after_open) = rest.strip_prefix(b"[") {
-        let close = after_open.iter().position(|&b| b == b']')?;
-        let (host, rem) = (&rest[..=close + 1], &after_open[close + 1..]);
-        return Some((host, if rem.is_empty() { 443 } else { parse_port_nonzero(rem.strip_prefix(b":")?)? }));
-    }
-    if let Some(colon) = rest.iter().rposition(|&b| b == b':') {
-        let (host, port_bytes) = (&rest[..colon], &rest[colon + 1..]);
-        return (!host.is_empty()).then(|| parse_port_nonzero(port_bytes).map(|p| (host, p))).flatten();
-    }
-    Some((rest, 443))
-}
-fn coalesced_sni_compatible(req: &PoolKey, cand: &PoolKey) -> bool {
-    req.sni().is_none_or(|s| cand.effective_sni().eq_ignore_ascii_case(s)) && cand.sni().is_none_or(|s| s.eq_ignore_ascii_case(cand.origin().host()) || req.effective_sni().eq_ignore_ascii_case(s))
-}
 struct TokioH2PoolInner<C> {
-    pool: ConnectionPool<C>,
-    alt_svc: AltSvcCache,
-    mux_keys: HashMap<MuxConnId, PoolKey>,
-    idle_timeout_secs: u64,
+    core: MuxClientPoolCore<C>,
     epoch: std::time::Instant,
 }
 impl<C> TokioH2PoolInner<C> {
     #[inline]
     fn now_secs(&self) -> u64 {
         self.epoch.elapsed().as_secs()
-    }
-    fn prune_mux_keys(&mut self) {
-        let pool = &self.pool;
-        self.mux_keys.retain(|id, _| pool.mux_conn(*id).is_some());
     }
 }
 struct H2DialGuard<'a, C> {
@@ -1763,13 +1736,14 @@ struct H2DialGuard<'a, C> {
 impl<C> Drop for H2DialGuard<'_, C> {
     fn drop(&mut self) {
         if self.armed {
-            self.inner.lock().unwrap_or_else(|e| e.into_inner()).pool.cancel_dial(self.key);
+            let wakers = self.inner.lock().unwrap_or_else(|e| e.into_inner()).core.cancel_dial_taking_wakers(self.key);
+            wakers.into_iter().for_each(core::task::Waker::wake);
         }
     }
 }
-/// Async HTTP/2 client connection pool integrating [`ConnectionPool`]
+/// Async HTTP/2 client connection pool integrating [`marbhttp_header_secure::pool::ConnectionPool`]
 /// (singleflight [`core::task::Waker`] dial coalescing, multiplexed stream accounting, and liveness checks)
-/// with [`AltSvcCache`] RFC 7838 discovery and failure backoff.
+/// with [`marbhttp_header_secure::altsvc::AltSvcCache`] RFC 7838 discovery and failure backoff.
 pub struct TokioH2ClientPool<C> {
     inner: Mutex<TokioH2PoolInner<C>>,
 }
@@ -1778,114 +1752,86 @@ impl<C> TokioH2ClientPool<C> {
     fn lock_inner(&self) -> MutexGuard<'_, TokioH2PoolInner<C>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn with_now<R>(&self, f: impl FnOnce(&mut TokioH2PoolInner<C>, u64) -> R) -> R {
+    fn with_now<R>(&self, f: impl FnOnce(&mut MuxClientPoolCore<C>, u64) -> R) -> R {
         let mut g = self.lock_inner();
         let now = g.now_secs();
-        f(&mut g, now)
-    }
-    fn remove_mux_with(&self, id: MuxConnId, f: impl FnOnce(&mut ConnectionPool<C>, MuxConnId) -> Option<C>) -> Option<C> {
-        let mut g = self.lock_inner();
-        f(&mut g.pool, id).inspect(|_| _ = g.mux_keys.remove(&id))
+        f(&mut g.core, now)
     }
     /// Creates a new [`TokioH2ClientPool`] with the given pool and `Alt-Svc` cache configurations.
     #[inline]
     pub fn new(pool_config: PoolConfig, alt_svc_config: AltSvcCacheConfig) -> Self {
-        let idle_timeout_secs = pool_config.idle_timeout_secs;
-        Self { inner: Mutex::new(TokioH2PoolInner { pool: ConnectionPool::new(pool_config), alt_svc: AltSvcCache::new(alt_svc_config), mux_keys: HashMap::new(), idle_timeout_secs, epoch: std::time::Instant::now() }) }
+        Self { inner: Mutex::new(TokioH2PoolInner { core: MuxClientPoolCore::new(pool_config, alt_svc_config), epoch: std::time::Instant::now() }) }
     }
     /// Returns the configured idle timeout in seconds for pooled connections.
     #[inline]
     pub fn idle_timeout_secs(&self) -> u64 {
-        self.lock_inner().idle_timeout_secs
+        self.lock_inner().core.idle_timeout_secs()
     }
     /// Ingests an RFC 7838 `Alt-Svc` header value or HTTP/2 `ALTSVC` frame payload for `origin`.
     pub fn record_alt_svc(&self, origin: &OriginKey, raw_header: &[u8]) -> Result<(), AltSvcError> {
-        self.with_now(|g, now| g.alt_svc.ingest_header(origin, raw_header, now))
+        self.with_now(|c, now| c.record_alt_svc(origin, raw_header, now))
     }
     /// Records a dial/handshake failure for an `Alt-Svc` alternative, applying exponential backoff and returning the cooldown timestamp.
     pub fn report_alt_svc_failure(&self, origin: &OriginKey, failed_key: &PoolKey) -> u64 {
-        self.with_now(|g, now| g.pool.report_alt_svc_failure(origin, failed_key, &mut g.alt_svc, now))
+        self.with_now(|c, now| c.report_alt_svc_failure(origin, failed_key, now))
     }
     /// Parses an RFC 8336 `ORIGIN` frame payload and registers only those `https` origins verified by
     /// `tls_san_matches(host, port)` against the peer's TLS certificate SANs.
     ///
     /// Unverified or non-`https` origins are excluded so an `ORIGIN` frame can never break TLS origin isolation.
-    pub fn register_coalesced_origin_frame<F>(&self, id: MuxConnId, origin_frame_payload: &[u8], mut tls_san_matches: F) -> Result<usize, OriginPayloadError>
+    pub fn register_coalesced_origin_frame<F>(&self, id: MuxConnId, origin_frame_payload: &[u8], tls_san_matches: F) -> Result<usize, OriginPayloadError>
     where
         F: FnMut(&[u8], u16) -> bool,
     {
-        let mut verified = Vec::with_capacity(origin_frame_payload.len());
-        for item in OriginPayloadIter::new(origin_frame_payload) {
-            let raw = item?;
-            if let Some((host, port)) = parse_https_origin_host_port(raw)
-                && tls_san_matches(host, port)
-                && let Ok(len) = u16::try_from(raw.len())
-            {
-                verified.extend_from_slice(&len.to_be_bytes());
-                verified.extend_from_slice(raw);
-            }
-        }
-        self.lock_inner().pool.register_coalesced_origin_frame(id, &verified)
+        self.lock_inner().core.register_coalesced_origin_frame(id, origin_frame_payload, tls_san_matches)
     }
     /// Finds a non-draining HTTPS multiplexed connection coalesced for `key` via RFC 8336 `ORIGIN`,
     /// enforcing SNI/origin compatibility so coalescing never crosses mismatched TLS SNI contexts.
     pub fn find_coalesced_mux(&self, key: &PoolKey) -> Option<MuxConnId> {
-        let g = self.lock_inner();
-        let id = g.pool.find_coalesced_mux(key)?;
-        g.mux_keys.get(&id).is_none_or(|cand| coalesced_sni_compatible(key, cand)).then_some(id)
+        self.lock_inner().core.find_coalesced_mux(key)
     }
     /// Selects or acquires a multiplexed connection for `base_key`, consulting `Alt-Svc` upgrades and `ORIGIN` coalescing.
     pub fn select_target(&self, base_key: &PoolKey, preferred_protocols: &[&[u8]]) -> Result<AltSvcPoolDecision, PoolError> {
-        self.with_now(|g, now| g.pool.select_and_acquire_mux(base_key, &g.alt_svc, preferred_protocols, now))
+        self.with_now(|c, now| c.select_target(base_key, preferred_protocols, now))
     }
     /// Releases one active stream slot on multiplexed connection `id`, dropping any drained connection outside the pool lock.
     pub fn release_stream(&self, id: MuxConnId) {
-        let evicted = self.with_now(|g, now| match g.pool.release_mux_stream(id, now) {
-            MuxReleaseOutcome::Drained(c) => (g.mux_keys.remove(&id), Some(c)).1,
-            _ => None,
-        });
-        drop(evicted);
+        drop(self.with_now(|c, now| c.release_stream(id, now)));
     }
     /// Marks connection `id` as draining upon receiving `GOAWAY`, returning it if no streams remain active.
     pub fn mark_goaway(&self, id: MuxConnId) -> Option<C> {
-        self.remove_mux_with(id, ConnectionPool::mark_mux_goaway)
+        self.lock_inner().core.mark_goaway(id)
     }
     /// Removes multiplexed connection `id` from the pool and returns it if present.
     pub fn remove_mux_conn(&self, id: MuxConnId) -> Option<C> {
-        self.remove_mux_with(id, ConnectionPool::remove_mux_conn)
+        self.lock_inner().core.remove_mux_conn(id)
     }
     /// Updates the advertised maximum concurrent streams limit for pooled multiplexed connection `id`.
     pub fn update_mux_max_streams(&self, id: MuxConnId, max_streams: usize) -> bool {
-        self.lock_inner().pool.update_mux_max_streams(id, max_streams)
+        self.lock_inner().core.update_mux_max_streams(id, max_streams)
     }
     /// Transitions the pool into graceful draining mode and returns all immediately idle connections.
     pub fn start_drain(&self) -> Vec<C> {
-        let mut g = self.lock_inner();
-        let drained = g.pool.start_drain();
-        (g.prune_mux_keys(), drained).1
+        let (drained, wakers) = self.lock_inner().core.start_drain_taking_wakers();
+        wakers.into_iter().for_each(core::task::Waker::wake);
+        drained
     }
     /// Returns `true` when the pool is draining and has no remaining active, idle, or in-flight connections.
     pub fn is_drained(&self) -> bool {
-        self.lock_inner().pool.is_drained()
+        self.lock_inner().core.is_drained()
     }
     /// Evicts expired idle connections and returns them for clean closure outside the pool lock.
     pub fn evict_expired(&self) -> Vec<C> {
-        self.with_now(|g, now| {
-            let evicted = g.pool.evict_expired(now);
-            if !evicted.is_empty() {
-                g.prune_mux_keys();
-            }
-            evicted
-        })
+        self.with_now(|c, now| c.evict_expired(now))
     }
     /// Returns a snapshot of multiplexed connection pool statistics.
     pub fn mux_stats(&self) -> MuxPoolStats {
-        self.lock_inner().pool.mux_stats()
+        self.lock_inner().core.mux_stats()
     }
 }
 impl<C: Clone> TokioH2ClientPool<C> {
     /// Acquires a stream slot on an alive pooled H2 connection for `key`, or coalesces concurrent callers
-    /// behind a singleflight async dial using [`ConnectionPool::begin_dial_with_waker`].
+    /// behind a singleflight async dial using [`marbhttp_header_secure::pool::ConnectionPool::begin_dial_with_waker`].
     pub async fn acquire_or_dial<E, F, Fut>(&self, key: &PoolKey, max_streams: usize, mut is_alive: impl FnMut(&mut C) -> bool, dial: F) -> Result<(MuxConnId, C), TokioH2PoolError<E>>
     where
         F: FnOnce() -> Fut,
@@ -1893,31 +1839,14 @@ impl<C: Clone> TokioH2ClientPool<C> {
     {
         let mut joined = false;
         let reused = core::future::poll_fn(|cx| {
-            let mut evicted = None;
+            let mut evicted = Vec::new();
             let poll = {
                 let mut g = self.lock_inner();
                 let now = g.now_secs();
-                match g.pool.acquire_mux_stream_if(key, now, &mut is_alive) {
-                    Ok(MuxAcquireOutcome::Reused { id, .. }) => {
-                        if let Some(conn) = g.pool.mux_conn(id).cloned() {
-                            return Poll::Ready(Ok(Some((id, conn))));
-                        }
-                        if let MuxReleaseOutcome::Drained(c) = g.pool.release_mux_stream(id, now) {
-                            g.mux_keys.remove(&id);
-                            evicted = Some(c);
-                        }
-                    }
-                    Ok(MuxAcquireOutcome::NeedNew) => g.pool.discard_mux_dial(key),
-                    Err(PoolError::OriginLimitReached) => {}
-                    Err(e) => return Poll::Ready(Err(e)),
-                }
-                if joined && g.pool.register_dial_waker_ref(key.as_ref_key(), cx.waker()) {
-                    return Poll::Pending;
-                }
-                joined = false;
-                match g.pool.begin_dial_with_waker(key, cx.waker()) {
-                    Ok(DialOutcome::StartDial) => Poll::Ready(Ok(None)),
-                    Ok(DialOutcome::JoinInFlight { .. }) => (joined = true, Poll::Pending).1,
+                match g.core.poll_acquire_step(key, now, cx.waker(), &mut joined, |c| if is_alive(c) { MuxLiveness::Alive } else { MuxLiveness::Dead }, &mut evicted) {
+                    Ok(MuxPollStep::Reused(id, conn)) => Poll::Ready(Ok(Some((id, conn)))),
+                    Ok(MuxPollStep::StartDial) => Poll::Ready(Ok(None)),
+                    Ok(MuxPollStep::Pending) => Poll::Pending,
                     Err(e) => Poll::Ready(Err(e)),
                 }
             };
@@ -1932,21 +1861,9 @@ impl<C: Clone> TokioH2ClientPool<C> {
         let mut guard = H2DialGuard { inner: &self.inner, key, armed: true };
         let conn = dial().await.map_err(TokioH2PoolError::Dial)?;
         guard.armed = false;
-        let (res, evicted) = {
-            let mut g = self.lock_inner();
-            let (now, conn_clone) = (g.now_secs(), conn.clone());
-            match g.pool.finish_dial(key, conn, max_streams.max(1), 1, now) {
-                Ok(out) => {
-                    g.mux_keys.insert(out.id, key.clone());
-                    if out.evicted_idle.is_some() {
-                        g.prune_mux_keys();
-                    }
-                    (Ok((out.id, conn_clone)), out.evicted_idle)
-                }
-                Err(returned) => (Err(TokioH2PoolError::Pool(PoolError::OriginLimitReached)), Some(returned)),
-            }
-        };
+        let (res, wakers, evicted) = self.with_now(|c, now| c.finish_dial_taking_wakers(key, conn, max_streams, now));
+        wakers.into_iter().for_each(core::task::Waker::wake);
         drop(evicted);
-        res
+        res.map_err(TokioH2PoolError::Pool)
     }
 }

@@ -747,3 +747,79 @@ fn tokio_h2_driver_flush_and_next_event_cancel_safety() {
         assert!(completed_flushes.load(Ordering::SeqCst) > before);
     });
 }
+
+#[test]
+fn wave124_c1_h2_pool_select_target_no_dial_leak_and_draining_error() {
+    use marbhttp_h2::tokio_async::TokioH2PoolError;
+    use marbhttp_header_secure::pool::PoolError;
+
+    block_on(async {
+        let pool: Arc<TokioH2ClientPool<u32>> = Arc::new(TokioH2ClientPool::new(PoolConfig::new().with_max_active_per_origin(1).with_max_total_mux(4).with_idle_timeout_secs(60), AltSvcCacheConfig::new()));
+        let key = PoolKey::new(b"https", b"no-leak.example", 443);
+
+        // 1. Repeated select_target() calls must NOT leak a pending dial slot under max_active_per_origin(1).
+        for _ in 0..3 {
+            assert!(matches!(pool.select_target(&key, &[b"h2"]), Ok(AltSvcPoolDecision::OriginNeedNew { .. })));
+        }
+        let (id1, c1) = pool.acquire_or_dial(&key, 8, |_| true, || async { Ok::<u32, &'static str>(11) }).await.unwrap();
+        assert_eq!(c1, 11);
+        assert!(pool.mark_goaway(id1).is_none());
+        pool.release_stream(id1);
+
+        // 2. Dial error and cancellation both release the dial slot and wake singleflight waiters.
+        let gate = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        let (p1, k1, g1, s1) = (Arc::clone(&pool), key.clone(), Arc::clone(&gate), Arc::clone(&started));
+        let t_cancel = tokio::spawn(async move {
+            let _ = p1
+                .acquire_or_dial(
+                    &k1,
+                    8,
+                    |_| true,
+                    || async move {
+                        s1.notify_one();
+                        g1.notified().await;
+                        Ok::<u32, &'static str>(99)
+                    },
+                )
+                .await;
+        });
+        started.notified().await;
+        let (p2, k2) = (Arc::clone(&pool), key.clone());
+        let t_waiter = tokio::spawn(async move { p2.acquire_or_dial(&k2, 8, |_| true, || async { Ok::<u32, &'static str>(22) }).await });
+        tokio::task::yield_now().await;
+        t_cancel.abort();
+        let _ = t_cancel.await;
+        let (id2, c2) = t_waiter.await.unwrap().unwrap();
+        assert_eq!(c2, 22);
+        assert!(pool.mark_goaway(id2).is_none());
+        pool.release_stream(id2);
+
+        // Dial error releases the dial slot cleanly.
+        let err = pool.acquire_or_dial(&key, 8, |_| true, || async { Err::<u32, &'static str>("dial-boom") }).await;
+        assert!(matches!(err, Err(TokioH2PoolError::Dial("dial-boom"))));
+
+        // 3. start_drain() during an in-flight dial surfaces PoolError::Draining (not OriginLimitReached).
+        let drain_started = Arc::new(Notify::new());
+        let drain_gate = Arc::new(Notify::new());
+        let (p3, k3, ds3, dg3) = (Arc::clone(&pool), key.clone(), Arc::clone(&drain_started), Arc::clone(&drain_gate));
+        let t_drain = tokio::spawn(async move {
+            p3.acquire_or_dial(
+                &k3,
+                8,
+                |_| true,
+                || async move {
+                    ds3.notify_one();
+                    dg3.notified().await;
+                    Ok::<u32, &'static str>(33)
+                },
+            )
+            .await
+        });
+        drain_started.notified().await;
+        let _ = pool.start_drain();
+        drain_gate.notify_one();
+        let drain_res = t_drain.await.unwrap();
+        assert!(matches!(drain_res, Err(TokioH2PoolError::Pool(PoolError::Draining))), "expected PoolError::Draining, got {drain_res:?}");
+    });
+}
