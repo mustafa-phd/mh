@@ -676,17 +676,26 @@ macro_rules! def_strict_msg {
                     Status::Partial => Ok(Status::Partial),
                 }
             }
+            #[cold]
+            #[inline(never)]
+            fn parse_default_fallback<const RESTORE: bool>(&mut self, buf: &'b [u8], ib: &mut simd::InitBuf<'_, Header<'b>>, slow_only: bool) -> Result<(usize, usize)> {
+                let cfg = span::SpanConfig::new();
+                if slow_only {
+                    self.parse_core_slow(buf, &cfg, ib)
+                } else {
+                    ib.clear();
+                    self.parse_core::<RESTORE>(buf, &cfg, ib)
+                }
+            }
             #[inline(always)]
             fn parse_default_core<const $nr: bool>(&mut self, $nb: &'b [u8], $no: &mut simd::InitBuf<'_, Header<'b>>) -> Result<(usize, usize)> {
                 let $ns = self;
                 match $native {
-                    Some(Ok(ok)) => return Ok(Status::Complete(ok)),
-                    Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* return Ok(Status::Partial); }
-                    Some(Err(_)) => return $ns.parse_core_slow($nb, &span::SpanConfig::new(), $no),
-                    None => {}
+                    Some(Ok(ok)) => Ok(Status::Complete(ok)),
+                    Some(Err(span::Error::Incomplete)) => { $($ns.$f = None;)* Ok(Status::Partial) }
+                    Some(Err(_)) => $ns.parse_default_fallback::<$nr>($nb, $no, true),
+                    None => $ns.parse_default_fallback::<$nr>($nb, $no, false),
                 }
-                $no.clear();
-                $ns.parse_core::<$nr>($nb, &span::SpanConfig::new(), $no)
             }
             #[doc = "Parses an HTTP/1.x message from `buf` using default strict rules."]
             #[inline]

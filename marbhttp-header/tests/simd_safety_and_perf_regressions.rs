@@ -189,3 +189,81 @@ fn invalid_long_host_and_long_ipv6_absolute_uri() {
     let mut hdrs = [EMPTY_HEADER; 4];
     assert!(parse_headers(b"Bad\x00Name: val\r\n\r\n", &mut hdrs).is_err());
 }
+
+#[test]
+fn pipelined_lazy_batch_cached_chunk_boundaries_match_single() {
+    let msgs: [&[u8]; 5] = [
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: b.example\r\n\r\n",
+        b"POST /api/v1/items?x=1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\nX-Trace: 0123456789abcdef\r\n\r\n",
+        b"GET /ok HTTP/1.1\r\nHost: c\r\n\r\n",
+        b"GET /long HTTP/1.1\r\nHost: d.example.com\r\nX-A: 11111111111111111111111111111111\r\nX-B: 22222222222222222222222222222222\r\n\r\n",
+    ];
+    let mut pipe = Vec::new();
+    let mut expected_offs = Vec::new();
+    for m in msgs {
+        expected_offs.push(pipe.len());
+        pipe.extend_from_slice(m);
+    }
+    let full_len = pipe.len();
+    pipe.extend_from_slice(b"GET /partial HTTP/1.1\r\nHost: e");
+
+    let mut heads = [lazy::LazyHead::default(); 8];
+    let mut offs = [0usize; 8];
+    let (cnt, consumed) = lazy::parse_heads_batch_with_offsets(&pipe, &mut heads, &mut offs).expect("lazy batch must succeed");
+    assert_eq!((cnt, consumed), (msgs.len(), full_len));
+    for i in 0..cnt {
+        assert_eq!(offs[i], expected_offs[i]);
+        let (single, single_n) = lazy::parse_head(msgs[i]).expect("single lazy parse must succeed");
+        assert_eq!(heads[i], single);
+        assert_eq!(single_n, msgs[i].len());
+    }
+}
+
+#[test]
+fn adaptive_response_batch_short_long_short_transitions() {
+    let short_r = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let long_r = concat!("HTTP/1.1 200 OK\r\n", "Content-Type: application/json\r\n", "Content-Length: 42\r\n", "Cache-Control: no-store\r\n", "X-Request-Id: 0123456789abcdef0123456789abcdef\r\n", "\r\n",).as_bytes();
+    let seq: [&[u8]; 4] = [short_r, long_r, long_r, short_r];
+    let mut buf = Vec::new();
+    for r in seq {
+        buf.extend_from_slice(r);
+    }
+    let full_len = buf.len();
+    buf.extend_from_slice(b"HTTP/1.1 204 No");
+
+    let mut rslots: [MaybeUninit<ResponseN<16>>; 6] = [const { MaybeUninit::uninit() }; 6];
+    let (parsed, cons) = parse_responses_batch_uninit(&buf, &mut rslots).expect("uninit resp batch must succeed");
+    assert_eq!((parsed.len(), cons), (4, full_len));
+    assert_eq!([parsed[0].count, parsed[1].count, parsed[2].count, parsed[3].count], [1, 4, 4, 1]);
+
+    let cfg = SecureConfig::default();
+    let mut srslots: [MaybeUninit<ResponseN<16>>; 6] = [const { MaybeUninit::uninit() }; 6];
+    let mut outcomes: [Option<SecureResponseOutcome>; 6] = [const { None }; 6];
+    let (sparsed, scons) = parse_responses_secure_batch_uninit(&buf, &mut srslots, &mut outcomes, &cfg).expect("uninit secure resp batch must succeed");
+    assert_eq!((sparsed.len(), scons), (4, full_len));
+    assert_eq!([sparsed[0].count, sparsed[1].count, sparsed[2].count, sparsed[3].count], [1, 4, 4, 1]);
+    assert!(outcomes[..4].iter().all(Option::is_some));
+}
+
+#[test]
+fn uri_and_range_16_to_32_byte_single_vector_boundaries() {
+    for len in 16..=36 {
+        let mut uri = b"/api/v1/".to_vec();
+        while uri.len() + 4 < len {
+            uri.push(b'a');
+        }
+        uri.extend_from_slice(b"?q=1");
+        uri.truncate(len);
+        let sp = marbhttp_header::span::Span { off: 0, len: uri.len() as u32 };
+        let t = parse_target(&uri, sp).expect("origin target must parse");
+        let pq = t.path_and_query.expect("origin target must have path_and_query");
+        assert_eq!(pq.path.len as usize + pq.query.map_or(0, |q| q.len as usize + 1), uri.len());
+    }
+    let r31 = b"bytes=0-499, 500-999, 1000-1499";
+    assert_eq!(r31.len(), 31);
+    let mut out = [marbhttp_header::range::ByteRangeSpec::Suffix(0); 8];
+    let n = marbhttp_header::range::parse_byte_ranges_into(r31, &mut out).expect("31B range must parse");
+    assert_eq!(n, 3);
+    assert_eq!(out[..3], [marbhttp_header::range::ByteRangeSpec::FromTo(0, 499), marbhttp_header::range::ByteRangeSpec::FromTo(500, 999), marbhttp_header::range::ByteRangeSpec::FromTo(1000, 1499),]);
+}
