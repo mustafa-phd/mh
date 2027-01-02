@@ -65,6 +65,14 @@ grep -q -- '--server-threads' "${SCRIPT_DIR}/uWebSockets/e2e_server.cpp" || fail
 [[ -f "${SCRIPT_DIR}/quiche_e2e/src/main.rs" ]] || fail "missing standalone quiche_e2e/src/main.rs"
 grep -q '^\[workspace\]' "${SCRIPT_DIR}/quiche_e2e/Cargo.toml" || fail "quiche_e2e/Cargo.toml must declare [workspace]"
 grep -q '^quiche = ' "${SCRIPT_DIR}/quiche_e2e/Cargo.toml" || fail "quiche_e2e/Cargo.toml must depend on quiche"
+python3 -B - "${SCRIPT_DIR}/quiche_e2e/src/main.rs" <<'PY' || fail "quiche_e2e must stop elapsed timer before mem_sampler.finish_all()"
+import sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+elapsed_idx = src.find("let elapsed = measured_start.map_or(")
+finish_idx = src.find("mem_sampler.finish_all()")
+assert elapsed_idx != -1 and finish_idx != -1, "missing elapsed or finish_all in quiche_e2e"
+assert elapsed_idx < finish_idx, "elapsed must be computed before mem_sampler.finish_all()"
+PY
 if grep -q 'fn response_body' "${E2E_DIR}/src/main.rs"; then
     fail "e2e_servers pingora must not implement nonexistent ServeHttp::response_body"
 fi

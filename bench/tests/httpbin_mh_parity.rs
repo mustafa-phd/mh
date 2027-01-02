@@ -691,6 +691,154 @@ fn assert_head_response(row: &CorpusRow, resp: &HttpResp, ctx: &str) {
     }
 }
 
+fn oracle_decode_b64_standard(input: &[u8]) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for &b in input {
+        if b == b'=' {
+            pad += 1;
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        if pad > 0 {
+            return None;
+        }
+        vals.push(v);
+    }
+    if vals.is_empty() && pad == 0 {
+        return Some(Vec::new());
+    }
+    if pad > 2 || !(vals.len() + pad).is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    for chunk in vals.chunks(4) {
+        match chunk {
+            [a, b, c, d] => {
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+            [a, b, c] => {
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+            }
+            [a, b] => out.push((a << 2) | (b >> 4)),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn oracle_verify_basic_auth(auth_hdr: &str, expected_user: &str, expected_pass: &str) -> bool {
+    let trimmed = auth_hdr.trim();
+    if trimmed.len() < 6 || !trimmed[..5].eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let rest = &trimmed[5..];
+    if !rest.starts_with([' ', '\t']) {
+        return false;
+    }
+    let token = rest.trim();
+    let Some(decoded) = oracle_decode_b64_standard(token.as_bytes()) else {
+        return false;
+    };
+    let Some(colon) = decoded.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    &decoded[..colon] == expected_user.as_bytes() && &decoded[colon + 1..] == expected_pass.as_bytes()
+}
+
+/// Independent RFC 9110 §14.1.2 single byte-range parser & resolver for `/range/<n>` oracle checks.
+/// Returns `Ok(Some((start, end)))` for a satisfiable range, `Ok(None)` for an unsatisfiable/inverted
+/// range (416), and `Err(())` for an invalid/multi-range/non-bytes header that should be ignored (200).
+fn oracle_parse_and_resolve_single_byte_range(rh: &str, total: usize) -> Result<Option<(usize, usize)>, ()> {
+    if total == 0 {
+        return Ok(None);
+    }
+    let trimmed = rh.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return Err(());
+    }
+    let spec = trimmed[6..].trim();
+    if spec.is_empty() || spec.contains(',') {
+        return Err(());
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return Err(());
+    };
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() && end_s.is_empty() {
+        return Err(());
+    }
+    if start_s.is_empty() {
+        if !end_s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        let Ok(suffix) = end_s.parse::<usize>() else {
+            return Ok(None);
+        };
+        if suffix == 0 {
+            return Ok(None);
+        }
+        let start = total.saturating_sub(suffix);
+        return Ok(Some((start, total - 1)));
+    }
+    if !start_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    let Ok(start) = start_s.parse::<usize>() else {
+        return Ok(None);
+    };
+    if end_s.is_empty() {
+        if start >= total {
+            return Ok(None);
+        }
+        return Ok(Some((start, total - 1)));
+    }
+    if !end_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    let Ok(end) = end_s.parse::<usize>() else {
+        return Ok(None);
+    };
+    if start > end || end >= total {
+        return Ok(None);
+    }
+    Ok(Some((start, end)))
+}
+
+fn oracle_endpoint_key(url: &str) -> Option<(String, String, u16)> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let default_port = if scheme_lc == "https" { 443 } else { 80 };
+    let (raw_host, port) = if let Some(h) = host_port.strip_prefix('[') {
+        let (addr, after) = h.split_once(']')?;
+        let p = after.strip_prefix(':').and_then(|s| s.parse::<u16>().ok()).unwrap_or(default_port);
+        (addr, p)
+    } else if let Some((h, p_s)) = host_port.rsplit_once(':') {
+        (h, p_s.parse::<u16>().ok().unwrap_or(default_port))
+    } else {
+        (host_port, default_port)
+    };
+    let host_norm = match raw_host.to_ascii_lowercase().as_str() {
+        "localhost" | "127.0.0.1" | "::1" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    };
+    Some((scheme_lc, host_norm, port))
+}
+
 fn oracle_decode_b64_urlsafe(input: &[u8]) -> Option<Vec<u8>> {
     let mut vals = Vec::with_capacity(input.len());
     let mut pad = 0usize;
@@ -1041,36 +1189,24 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
                 return;
             };
             if let Some(rh) = range_hdr {
-                let mut specs = [marbhttp_header::range::ByteRangeSpec::From(0); 8];
-                if let Ok(cnt) = marbhttp_header::range::parse_byte_ranges_into(rh.as_bytes(), &mut specs)
-                    && cnt == 1
-                {
-                    let mut resolved = [marbhttp_header::range::ResolvedByteRange { start: 0, end: 0 }; 8];
-                    let out_of_bounds_end = matches!(specs[0], marbhttp_header::range::ByteRangeSpec::FromTo(_, e) if e >= n as u64);
-                    match marbhttp_header::range::resolve_byte_ranges(&specs[..cnt], n as u64, &mut resolved) {
-                        Ok(rc) if rc >= 1 && !out_of_bounds_end => {
-                            let r0 = resolved[0];
-                            let start = r0.start as usize;
-                            let end = r0.end as usize;
-                            let expected_status = if start == 0 && end + 1 == n { 200 } else { 206 };
-                            assert_eq!(resp.status, expected_status, "{ctx}: expected {expected_status} for satisfiable range {rh}");
-                            assert_eq!(resp.hdr("content-range"), Some(format!("bytes {start}-{end}/{n}").as_str()), "{ctx}: Content-Range mismatch");
-                            assert_eq!(resp.body.len(), end - start + 1, "{ctx}: 206 body len mismatch");
-                            for (i, &b) in resp.body.iter().enumerate() {
-                                assert_eq!(b, b'a' + ((start + i) % 26) as u8, "{ctx}: 206 byte mismatch at {i}");
-                            }
-                        }
-                        _ => {
-                            assert_eq!(resp.status, 416, "{ctx}: expected 416 for unsatisfiable range {rh}");
-                            assert_eq!(resp.hdr("content-range"), Some(format!("bytes */{n}").as_str()), "{ctx}: 416 Content-Range mismatch");
+                match oracle_parse_and_resolve_single_byte_range(rh, n) {
+                    Ok(Some((start, end))) => {
+                        let expected_status = if start == 0 && end + 1 == n { 200 } else { 206 };
+                        assert_eq!(resp.status, expected_status, "{ctx}: expected {expected_status} for satisfiable range {rh}");
+                        assert_eq!(resp.hdr("content-range"), Some(format!("bytes {start}-{end}/{n}").as_str()), "{ctx}: Content-Range mismatch");
+                        assert_eq!(resp.body.len(), end - start + 1, "{ctx}: 206 body len mismatch");
+                        for (i, &b) in resp.body.iter().enumerate() {
+                            assert_eq!(b, b'a' + ((start + i) % 26) as u8, "{ctx}: 206 byte mismatch at {i}");
                         }
                     }
-                } else if rh.len() >= 6 && rh[..6].eq_ignore_ascii_case("bytes=") && rh[6..].contains('-') && !rh[6..].contains(',') {
-                    assert_eq!(resp.status, 416, "{ctx}: unsatisfiable/inverted Range header {rh} should 416");
-                    assert_eq!(resp.hdr("content-range"), Some(format!("bytes */{n}").as_str()), "{ctx}: 416 Content-Range mismatch");
-                } else {
-                    assert_eq!(resp.status, 200, "{ctx}: invalid/ignored Range header should 200");
-                    assert_eq!(resp.body.len(), n, "{ctx}: 200 range len mismatch");
+                    Ok(None) => {
+                        assert_eq!(resp.status, 416, "{ctx}: expected 416 for unsatisfiable range {rh}");
+                        assert_eq!(resp.hdr("content-range"), Some(format!("bytes */{n}").as_str()), "{ctx}: 416 Content-Range mismatch");
+                    }
+                    Err(()) => {
+                        assert_eq!(resp.status, 200, "{ctx}: invalid/ignored Range header should 200");
+                        assert_eq!(resp.body.len(), n, "{ctx}: 200 range len mismatch");
+                    }
                 }
             } else {
                 assert_eq!(resp.status, 200, "{ctx}: missing Range header should 200");
@@ -1208,16 +1344,7 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             let user_dec = segs.get(1).map(|s| pct_decode_path_segment(s)).unwrap_or_default();
             let pass_dec = segs.get(2).map(|s| pct_decode_path_segment(s)).unwrap_or_default();
             let auth_hdr = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.as_str());
-            let mut authed = false;
-            if segs.len() == 3
-                && let Some(ah) = auth_hdr
-                && let Ok(marbhttp_header_secure::auth::Credentials::Basic(b64)) = marbhttp_header_secure::auth::parse_authorization(ah.as_bytes())
-            {
-                let mut dec = vec![0u8; b64.len() + 4];
-                if let Ok(bc) = marbhttp_header_secure::auth::decode_basic_into(b64, &mut dec) {
-                    authed = bc.user_id == user_dec.as_bytes() && bc.password == pass_dec.as_bytes();
-                }
-            }
+            let authed = segs.len() == 3 && auth_hdr.is_some_and(|ah| oracle_verify_basic_auth(ah, &user_dec, &pass_dec));
             let expected_status = if segs.len() != 3 {
                 404
             } else if authed {
@@ -1302,16 +1429,7 @@ fn verify_corpus_row(rel: &str, row: &CorpusRow, body_bytes: &[u8], resp: &HttpR
             let user_dec = segs.get(1).map(|s| pct_decode_path_segment(s)).unwrap_or_default();
             let pass_dec = segs.get(2).map(|s| pct_decode_path_segment(s)).unwrap_or_default();
             let auth_hdr = row.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.as_str());
-            let mut authed = false;
-            if segs.len() == 3
-                && let Some(ah) = auth_hdr
-                && let Ok(marbhttp_header_secure::auth::Credentials::Basic(b64)) = marbhttp_header_secure::auth::parse_authorization(ah.as_bytes())
-            {
-                let mut dec = vec![0u8; b64.len() + 4];
-                if let Ok(bc) = marbhttp_header_secure::auth::decode_basic_into(b64, &mut dec) {
-                    authed = bc.user_id == user_dec.as_bytes() && bc.password == pass_dec.as_bytes();
-                }
-            }
+            let authed = segs.len() == 3 && auth_hdr.is_some_and(|ah| oracle_verify_basic_auth(ah, &user_dec, &pass_dec));
             let expected_status = if authed { 200 } else { 404 };
             assert_eq!(resp.status, expected_status, "{ctx}: expected exact hidden-basic-auth status {expected_status}, got {}", resp.status);
             if expected_status == 200 {
@@ -1750,20 +1868,21 @@ fn httpbin_mh_judge_py_differential_when_available() {
     }
 
     let allow_skip = std::env::var_os("MH_ALLOW_SKIP_JUDGE_PY").is_some_and(|v| v == "1");
-    let has_python3 = Command::new("python3").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    let py_bin = bench::resolve_httpbin_python(&manifest_dir);
+    let has_python3 = Command::new(&py_bin).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
     if !has_python3 {
         assert!(allow_skip, "python3 is required for live judge.py differential parity (set MH_ALLOW_SKIP_JUDGE_PY=1 to opt out)");
         return;
     }
 
     // Always verify judge.py and run_tests.py CLI contracts.
-    let judge_help = Command::new("python3").args(["-B", judge_py.to_str().expect("utf8 judge path"), "--help"]).output().expect("execute judge.py --help");
+    let judge_help = Command::new(&py_bin).args(["-B", judge_py.to_str().expect("utf8 judge path"), "--help"]).output().expect("execute judge.py --help");
     assert!(judge_help.status.success(), "judge.py --help failed: {}", String::from_utf8_lossy(&judge_help.stderr));
     let judge_help_out = String::from_utf8_lossy(&judge_help.stdout);
     for flag in ["--a", "--b", "--corpus", "--no-log"] {
         assert!(judge_help_out.contains(flag), "judge.py --help missing {flag}: {judge_help_out}");
     }
-    let tests_help = Command::new("python3").args(["-B", run_tests_py.to_str().expect("utf8 run_tests path"), "--help"]).output().expect("execute run_tests.py --help");
+    let tests_help = Command::new(&py_bin).args(["-B", run_tests_py.to_str().expect("utf8 run_tests path"), "--help"]).output().expect("execute run_tests.py --help");
     assert!(tests_help.status.success(), "run_tests.py --help failed: {}", String::from_utf8_lossy(&tests_help.stderr));
     assert!(String::from_utf8_lossy(&tests_help.stdout).contains("--target"), "run_tests.py --help missing --target");
 
@@ -1772,13 +1891,13 @@ fn httpbin_mh_judge_py_differential_when_available() {
 
     let require_full = std::env::var_os("MH_REQUIRE_JUDGE_PY").is_some_and(|v| v == "1");
     let full_corpus = require_full || std::env::var_os("MH_FULL_JUDGE_CORPUS").is_some_and(|v| v == "1");
-    let has_py_test_deps = Command::new("python3").args(["-B", "-c", "import werkzeug, requests"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    let has_py_test_deps = Command::new(&py_bin).args(["-B", "-c", "import werkzeug, requests"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
     let has_uv = Command::new("uv").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
 
     // 1. Run the 120-test upstream test_httpbin.py suite over HTTP when Python deps are available or required.
     if has_py_test_deps || (require_full && has_uv) {
         let mut cmd = if has_py_test_deps {
-            let mut c = Command::new("python3");
+            let mut c = Command::new(&py_bin);
             c.arg("-B");
             c
         } else {
@@ -1790,7 +1909,7 @@ fn httpbin_mh_judge_py_differential_when_available() {
             cmd.args([run_tests_py.to_str().expect("utf8 run_tests path"), "--target", &candidate, "--label", "httpbin_mh", "--no-log", "--verbose"]).current_dir(&manifest_dir).output().expect("execute run_tests.py");
         assert!(out.status.success(), "run_tests.py HTTP parity failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     } else if require_full {
-        panic!("MH_REQUIRE_JUDGE_PY=1 set but neither python3 (werkzeug, requests) nor uv is available");
+        panic!("MH_REQUIRE_JUDGE_PY=1 set but neither {} (werkzeug, requests) nor uv is available", py_bin.display());
     }
 
     // 2. Resolve external reference server (fail-closed — never trivially self-diff two Rust httpbin_mh
@@ -1823,7 +1942,7 @@ fn httpbin_mh_judge_py_differential_when_available() {
             c.args(["run", "--with", "flask", "--with", "werkzeug", "--with", "brotli", "--with", "backports.zstd", "--with", "decorator", "--with", "six", "--with", "greenlet", "python3", "-B", "-c", ref_py]);
             c
         } else {
-            let mut c = Command::new("python3");
+            let mut c = Command::new(&py_bin);
             c.args(["-B", "-c", ref_py]);
             c
         };
@@ -1855,11 +1974,12 @@ fn httpbin_mh_judge_py_differential_when_available() {
         }
         return;
     };
+    assert_ne!(oracle_endpoint_key(&reference), oracle_endpoint_key(&candidate), "MH_REF_HTTPBIN_URL ({reference}) must not point to the candidate httpbin_mh server ({candidate}); refusing to self-diff");
 
     // 3. Execute live judge.py over HTTP on both corpora in parallel against the external reference
     //    (filtering only the 10s /delay/inf rows in default fast-test mode; full 505+505 runs when
     //    MH_FULL_JUDGE_CORPUS=1 or MH_REQUIRE_JUDGE_PY=1).
-    let has_codec_deps = Command::new("python3").args(["-B", "-c", "import brotli; from backports import zstd"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    let has_codec_deps = Command::new(&py_bin).args(["-B", "-c", "import brotli; from backports import zstd"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
     let use_uv_judge = !has_codec_deps && has_uv;
 
     let mut handles = Vec::new();
@@ -1869,6 +1989,7 @@ fn httpbin_mh_judge_py_differential_when_available() {
         let ref_url = reference.clone();
         let cand_url = candidate.clone();
         let corpus_abs = manifest_dir.join(corpus_rel);
+        let py_bin_t = py_bin.clone();
         handles.push(thread::spawn(move || {
             let mut tmp_file: Option<PathBuf> = None;
             let corpus_arg = if full_corpus {
@@ -1898,7 +2019,7 @@ fn httpbin_mh_judge_py_differential_when_available() {
                 c.args(["run", "--with", "brotli", "--with", "backports.zstd", "python3", "-B"]);
                 c
             } else {
-                let mut c = Command::new("python3");
+                let mut c = Command::new(&py_bin_t);
                 c.arg("-B");
                 c
             };

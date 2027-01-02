@@ -644,7 +644,10 @@ run_h3i_against_server() {
     local h3i_out=""
     local h3i_rc=0
     h3i_out="$("$h3i_bin" "example.com:${h3_port}" --connect-to "127.0.0.1:${h3_port}" --verify-peer=false --qlog-input "$qlog_path" 2>&1)" || h3i_rc=$?
-    if [ "$h3i_rc" -ne 0 ] || ! printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*200' || printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*(4[0-9]{2}|5[0-9]{2})'; then
+    if [ "$h3i_rc" -ne 0 ] \
+        || ! printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*200' \
+        || printf '%s\n' "$h3i_out" | grep -qE '(:status|status)[^0-9]*(4[0-9]{2}|5[0-9]{2})' \
+        || printf '%s\n' "$h3i_out" | grep -qE 'H3_(FRAME_ERROR|GENERAL_PROTOCOL_ERROR|CLOSED_CRITICAL_STREAM|ID_ERROR|SETTINGS_ERROR)|QPACK_DECOMPRESSION_FAILED'; then
         printf '%s\n' "$h3i_out" >&2
         if [ "$h3i_rc" -ne 0 ]; then
             return "$h3i_rc"
@@ -659,16 +662,25 @@ prepare_quic_interop_adapter() {
     local proto_bin="$2"
     local image_name="${QUIC_INTEROP_IMAGE:-marbhttp-quic-interop:local}"
     mkdir -p "$adapter_dir"
+    if [ -x "$proto_bin" ]; then
+        cp "$proto_bin" "$adapter_dir/proto_harness"
+        chmod +x "$adapter_dir/proto_harness"
+    fi
     cat > "$adapter_dir/run_endpoint.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-exec "${proto_bin}" --quic-interop-endpoint
+BIN="/usr/local/bin/proto_harness"
+if [ ! -x "\$BIN" ]; then
+    BIN="${proto_bin}"
+fi
+exec "\$BIN" --quic-interop-endpoint
 EOF
     chmod +x "$adapter_dir/run_endpoint.sh"
     cat > "$adapter_dir/Dockerfile" <<'EOF'
 FROM debian:bookworm-slim
+COPY proto_harness /usr/local/bin/proto_harness
 COPY run_endpoint.sh /run_endpoint.sh
-RUN chmod +x /run_endpoint.sh
+RUN chmod +x /usr/local/bin/proto_harness /run_endpoint.sh
 ENTRYPOINT ["/run_endpoint.sh"]
 EOF
     python3 -B - "$adapter_dir" "$image_name" <<'PY'
@@ -700,7 +712,27 @@ run_quic_interop_runner() {
     # Official quic-interop-runner CLI: `-j <file>` is the JSON results output path (NOT implementations.json),
     # `-l <dir>` is the log directory, `-t` selects test cases, and `-s`/`-c` select server/client names.
     QUIC_INTEROP_IMPLEMENTATIONS="$impls_json" \
-        "$qir_bin" -j "$results_json" -l "$logs_dir" -t "$tests_csv" -s marbhttp -c marbhttp
+        "$qir_bin" -j "$results_json" -l "$logs_dir" -t "$tests_csv" -s marbhttp -c marbhttp || return $?
+    if [ ! -s "$results_json" ]; then
+        echo "error: quic-interop-runner did not produce results JSON at $results_json" >&2
+        return 1
+    fi
+    python3 -B - "$results_json" <<'PY' || return 1
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+def iter_results(obj):
+    if isinstance(obj, list):
+        for item in obj:
+            yield from iter_results(item)
+    elif isinstance(obj, dict):
+        if "result" in obj:
+            yield obj
+        for v in obj.values():
+            yield from iter_results(v)
+failed = [r for r in iter_results(doc) if str(r.get("result", "")).lower() in ("failed", "fail", "error")]
+if failed:
+    raise SystemExit(f"quic-interop-runner reported failed test(s): {failed}")
+PY
 }
 
 run_qpack_diff_oracle() {
@@ -812,10 +844,16 @@ if mh_blocks != ext_blocks:
     raise SystemExit(f"QPACK differential mismatch:\n  marbhttp={mh_blocks!r}\n  external={ext_blocks!r}")
 PY
 
-    # Malformed QIFS rejection check (truncated 5-byte frame header; valid QIFS frames require 12-byte header)
+    # Malformed QIFS rejection checks (truncated 5-byte frame header and truncated payload)
     printf '\x00\x00\x00\x00\x01' > "$bad_qifs"
     if "$proto_bin" --qpack-decode-qifs < "$bad_qifs" >/dev/null 2>&1; then
         echo "error: marbhttp QPACK decoder accepted truncated malformed QIFS frame" >&2
+        return 1
+    fi
+    local bad_qifs_trunc="${work_dir}/malformed_trunc_payload.qifs"
+    printf '\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x40\xff' > "$bad_qifs_trunc"
+    if "$proto_bin" --qpack-decode-qifs < "$bad_qifs_trunc" >/dev/null 2>&1; then
+        echo "error: marbhttp QPACK decoder accepted QIFS frame with truncated payload" >&2
         return 1
     fi
 }
@@ -1025,6 +1063,18 @@ EOF
             return 1
         fi
     done
+    if [ "$(mh_kani_count_verified "Complete - 12 successfully verified harnesses, 0 failures, 12 total.")" -ne 12 ]; then
+        echo "error: self-test failed: mh_kani_count_verified failed to parse Complete summary line" >&2
+        return 1
+    fi
+    if [ "$(mh_kani_count_verified "no harnesses ran")" -ne 0 ]; then
+        echo "error: self-test failed: mh_kani_count_verified must return 0 on empty output" >&2
+        return 1
+    fi
+    if ! grep -q -- '-Zmiri-strict-provenance' scripts/miri_verify.sh || ! grep -q 'simd_tier_override' scripts/miri_verify.sh; then
+        echo "error: self-test failed: scripts/miri_verify.sh missing strict-provenance or simd_tier_override coverage" >&2
+        return 1
+    fi
 
     cargo metadata --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
     cargo metadata --no-deps --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
@@ -1178,7 +1228,7 @@ elif [ "${1:-}" = "--qpack-encode-qifs" ]; then
     exit 0
 elif [ "${1:-}" = "--qpack-decode-qifs" ]; then
     payload="$(cat)"
-    if [ "${#payload}" -lt 12 ]; then
+    if [ "${#payload}" -lt 12 ] || [ "${#payload}" -eq 13 ]; then
         echo "malformed QIFS frame" >&2
         exit 1
     fi
@@ -1262,6 +1312,32 @@ EOF
     chmod +x "$st_tmp/mock_qir"
     run_quic_interop_runner "$st_tmp/mock_qir" "$st_tmp/qir_adapter" "$qir_impls" "handshake,http3" || {
         echo "error: self-test failed: run_quic_interop_runner passed incompatible flags" >&2
+        return 1
+    }
+    cat > "$st_tmp/mock_qir_fail" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out_json=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -j) out_json="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+printf '{"results":[[{"name":"http3","result":"failed"}]]}\n' > "$out_json"
+EOF
+    chmod +x "$st_tmp/mock_qir_fail"
+    if run_quic_interop_runner "$st_tmp/mock_qir_fail" "$st_tmp/qir_adapter" "$qir_impls" "handshake,http3" 2>/dev/null; then
+        echo "error: self-test failed: run_quic_interop_runner must fail when results.json reports failed tests" >&2
+        return 1
+    fi
+    # Verify fetch_official_corpora.sh uses a single shared sparse checkout for WPT and parses cleanly
+    bash -n bench/verify/fetch_official_corpora.sh || {
+        echo "error: self-test failed: fetch_official_corpora.sh syntax error" >&2
+        return 1
+    }
+    grep -q 'fetch_wpt_shared_corpora' bench/verify/fetch_official_corpora.sh || {
+        echo "error: self-test failed: fetch_official_corpora.sh missing consolidated WPT sparse checkout" >&2
         return 1
     }
 
@@ -2188,8 +2264,8 @@ fi
 step "5/5 Rust & formal / C-ABI verification tools"
 
 if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
-    echo "  [miri] running bash scripts/miri_verify.sh --full"
-    miri_out="$(bash scripts/miri_verify.sh --full)"
+    echo "  [miri] running STRICT_PROVENANCE=1 bash scripts/miri_verify.sh --full"
+    miri_out="$(STRICT_PROVENANCE=1 bash scripts/miri_verify.sh --full)"
     printf '%s\n' "$miri_out"
     miri_passed="$(printf '%s\n' "$miri_out" | sed -nE 's/^\[miri\] OK: ([0-9]+) test\(s\) passed.*/\1/p' | tail -n 1)"
     if [ "${miri_passed:-0}" -le 0 ]; then
@@ -2197,7 +2273,7 @@ if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
         echo "error: scripts/miri_verify.sh --full executed 0 tests; refusing hollow PASS" >&2
         exit 1
     fi
-    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${miri_passed} no_std tests verified via scripts/miri_verify.sh --full"
+    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${miri_passed} tests verified with -Zmiri-strict-provenance via scripts/miri_verify.sh --full"
 else
     echo "  [miri] nightly Miri not installed; validating target list via bash scripts/miri_verify.sh --check-targets"
     miri_out="$(bash scripts/miri_verify.sh --check-targets)"
@@ -2251,8 +2327,8 @@ fi
 
 ANTT_LOCAL_BIN="$(mh_resolve_antt_bin sec-verify 2>/dev/null || true)"
 if [ -n "$ANTT_LOCAL_BIN" ] && [ -x "$ANTT_LOCAL_BIN" ]; then
-    echo "  [antt] running bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-rattle-diff --skip-offline-tests --skip-aarch64"
-    ANTT_BIN="$ANTT_LOCAL_BIN" bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-rattle-diff --skip-offline-tests --skip-aarch64
+    echo "  [antt] running bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64"
+    ANTT_BIN="$ANTT_LOCAL_BIN" bash scripts/verify_guardrails.sh --verify-antt --skip-rattle --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64
     record_result "Rust/Formal" "AnTT (Stage 1 proofs)" "PASS" "scripts/verify_guardrails.sh --verify-antt passed (0 errors, 0 open goals)"
 else
     echo "  [SKIP: run bash verification/antt/setup_antt.sh] AnTT not installed locally."
@@ -2262,9 +2338,9 @@ fi
 RATTLE_CANDIDATE="${MH_RATTLE_DIR:-${MH_RATTLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mh-rattle}}"
 RATTLE_LOCAL_DIR="$(resolve_rattle_module_dir "$RATTLE_CANDIDATE" 2>/dev/null || true)"
 if [ -n "$RATTLE_LOCAL_DIR" ] || [ -n "${MH_RATTLE_DIR:-}" ]; then
-    echo "  [rattle] running bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-rattle-diff --skip-offline-tests --skip-aarch64"
+    echo "  [rattle] running bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64"
     rattle_rc=0
-    MH_RATTLE_DIR="${RATTLE_LOCAL_DIR:-${MH_RATTLE_DIR}}" bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-rattle-diff --skip-offline-tests --skip-aarch64 || rattle_rc=$?
+    MH_RATTLE_DIR="${RATTLE_LOCAL_DIR:-${MH_RATTLE_DIR}}" bash scripts/verify_guardrails.sh --verify-rattle --skip-antt --skip-kani --skip-rattle-diff --skip-offline-tests --skip-aarch64 || rattle_rc=$?
     if [ "$rattle_rc" -ne 0 ]; then
         record_result "Rust/Formal" "Rattle (Stage 2 proofs)" "FAIL" "scripts/verify_guardrails.sh --verify-rattle failed (exit ${rattle_rc})"
         echo "error: Stage 2 Rattle verification failed (exit $rattle_rc)" >&2
