@@ -202,3 +202,79 @@ fn close_delimited_eof_and_smuggling_overflow_guards() {
     assert_eq!(ovf.on_response_body_bytes(11), Err(H1ConnError::BodyOverflow));
     assert_eq!(ovf.state(), H1State::Closed);
 }
+
+#[test]
+fn wave126b_expect_100_continue_fallback_and_outbound_rfc_framing_guards() {
+    // 1. Expect: 100-continue fallback when client sends body after timeout without 100 Continue
+    let mut srv = H1Conn::server();
+    let req = make_req_outcome(1, Some(5), false, CONN_NONE, None, true);
+    let act = srv.on_request_head(&req, RequestMethod::Other).unwrap();
+    assert!(act.expect_100_continue);
+    assert_eq!(srv.expect_state(), ExpectState::PendingContinue);
+    // Client starts sending request body without receiving 100 Continue
+    srv.on_request_body_bytes(3).unwrap();
+    assert_eq!(srv.expect_state(), ExpectState::ContinueSent);
+    srv.on_request_body_bytes(2).unwrap();
+    let fin = srv.on_send_response_head(H1ResponseSpec::new(200).with_content_length(4)).unwrap();
+    assert_eq!(fin, H1ResponseAction::Final { status: 200, body_framing: H1BodyFraming::ContentLength(4), keep_alive: true });
+    assert_eq!(srv.expect_state(), ExpectState::ContinueSent);
+    assert!(srv.on_response_body_bytes(4).unwrap());
+    assert!(srv.can_reuse());
+
+    // Chunked body completion also clears PendingContinue
+    let mut srv_chunk = H1Conn::server();
+    let req_chunk = make_req_outcome(1, None, true, CONN_NONE, None, true);
+    srv_chunk.on_request_head(&req_chunk, RequestMethod::Other).unwrap();
+    assert_eq!(srv_chunk.expect_state(), ExpectState::PendingContinue);
+    srv_chunk.on_request_body_complete().unwrap();
+    assert_eq!(srv_chunk.expect_state(), ExpectState::ContinueSent);
+
+    // 0-byte body with Expect: 100-continue followed by 200 OK with body transitions PendingContinue -> ContinueSent
+    let mut srv_empty = H1Conn::server();
+    let req_empty = make_req_outcome(1, Some(0), false, CONN_NONE, None, true);
+    srv_empty.on_request_head(&req_empty, RequestMethod::Other).unwrap();
+    assert_eq!(srv_empty.expect_state(), ExpectState::PendingContinue);
+    srv_empty.on_send_response_head(H1ResponseSpec::new(200).with_content_length(2)).unwrap();
+    assert_eq!(srv_empty.expect_state(), ExpectState::ContinueSent);
+
+    // 2. Mandatory RFC 9110/9112 outbound framing checks on on_send_response_head
+    let get = make_req_outcome(1, None, false, CONN_NONE, None, false);
+
+    // version > 1 rejected
+    let mut c1 = H1Conn::server();
+    c1.on_request_head(&get, RequestMethod::Other).unwrap();
+    assert_eq!(c1.on_send_response_head(H1ResponseSpec::new(200).with_version(2)), Err(H1ConnError::InvalidFraming));
+    assert_eq!(c1.state(), H1State::Closed);
+
+    // HTTP/1.0 chunked rejected
+    let mut c2 = H1Conn::server();
+    c2.on_request_head(&get, RequestMethod::Other).unwrap();
+    assert_eq!(c2.on_send_response_head(H1ResponseSpec::new(200).with_version(0).with_chunked(true)), Err(H1ConnError::InvalidFraming));
+
+    // 1xx with Content-Length or chunked rejected
+    let mut c3 = H1Conn::server();
+    c3.on_request_head(&get, RequestMethod::Other).unwrap();
+    assert_eq!(c3.on_send_response_head(H1ResponseSpec::new(100).with_content_length(0)), Err(H1ConnError::InvalidFraming));
+
+    // 204 No Content with Content-Length or chunked rejected
+    let mut c4 = H1Conn::server();
+    c4.on_request_head(&get, RequestMethod::Other).unwrap();
+    assert_eq!(c4.on_send_response_head(H1ResponseSpec::new(204).with_content_length(0)), Err(H1ConnError::InvalidFraming));
+    let mut c5 = H1Conn::server();
+    c5.on_request_head(&get, RequestMethod::Other).unwrap();
+    assert_eq!(c5.on_send_response_head(H1ResponseSpec::new(204).with_chunked(true)), Err(H1ConnError::InvalidFraming));
+
+    // CONNECT 2xx with Content-Length or chunked rejected
+    let mut c6 = H1Conn::server();
+    c6.on_request_head(&get, RequestMethod::Connect).unwrap();
+    assert_eq!(c6.on_send_response_head(H1ResponseSpec::new(200).with_content_length(0)), Err(H1ConnError::InvalidFraming));
+    let mut c7 = H1Conn::server();
+    c7.on_request_head(&get, RequestMethod::Connect).unwrap();
+    assert_eq!(c7.on_send_response_head(H1ResponseSpec::new(200).with_chunked(true)), Err(H1ConnError::InvalidFraming));
+
+    // Client on_send_request_head rejects version > 1 and HTTP/1.0 chunked
+    let mut cli1 = H1Conn::client();
+    assert_eq!(cli1.on_send_request_head(H1RequestSpec::new(RequestMethod::Other).with_version(2)), Err(H1ConnError::InvalidFraming));
+    let mut cli2 = H1Conn::client();
+    assert_eq!(cli2.on_send_request_head(H1RequestSpec::new(RequestMethod::Other).with_version(0).with_chunked(true)), Err(H1ConnError::InvalidFraming));
+}

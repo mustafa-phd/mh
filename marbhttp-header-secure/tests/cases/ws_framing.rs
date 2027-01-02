@@ -537,3 +537,100 @@ fn rfc7692_streaming_and_oneshot_deflate_framing_utf8_bomb_and_context_takeover(
     assert_eq!(bad_comp.compress_message(Opcode::Ping, b"abc", &mut SliceSink::new(&mut wire)), Err(WsFrameError::InvalidOpcode));
     assert_eq!(decomp_keep.start_message(Opcode::Close), Err(WsFrameError::InvalidOpcode));
 }
+
+#[test]
+fn wave126b_empty_continuations_ratio_bomb_window_bits_and_fragment_recovery() {
+    let enc_hdr = |hdr: FrameHeader| -> ([u8; 16], usize) {
+        let mut buf = [0u8; 16];
+        let n = hdr.encode(&mut SliceSink::new(&mut buf)).unwrap();
+        (buf, n)
+    };
+    let dec_complete = |dec: &mut WsFrameDecoder, buf: &[u8]| -> FrameHeader {
+        match dec.decode_header(buf).unwrap() {
+            FrameHeaderStatus::Complete(h, _) => h,
+            FrameHeaderStatus::Partial(_) => panic!("expected complete header"),
+        }
+    };
+
+    // 1. Bounded zero-byte continuation frame DoS cap
+    let mut dec = WsFrameDecoder::new(WsFrameConfig::new(WsRole::Server).with_max_empty_continuations(3));
+    let (b0, n0) = enc_hdr(FrameHeader::new(false, Opcode::Text, 0).with_mask(Some([1, 2, 3, 4])));
+    let _ = dec_complete(&mut dec, &b0[..n0]);
+    let (bc, nc) = enc_hdr(FrameHeader::new(false, Opcode::Continuation, 0).with_mask(Some([1, 2, 3, 4])));
+    for _ in 0..3 {
+        let _ = dec_complete(&mut dec, &bc[..nc]);
+    }
+    assert_eq!(dec.decode_header(&bc[..nc]), Err(WsFrameError::TooManyEmptyContinuations));
+
+    // Per-message empty continuation cap cannot be bypassed by interleaving 1-byte frames; next message resets it
+    let mut dec2 = WsFrameDecoder::new(WsFrameConfig::new(WsRole::Server).with_max_empty_continuations(2));
+    let _ = dec_complete(&mut dec2, &b0[..n0]);
+    let _ = dec_complete(&mut dec2, &bc[..nc]);
+    let (b1, n1) = enc_hdr(FrameHeader::new(false, Opcode::Continuation, 1).with_mask(Some([1, 2, 3, 4])));
+    let h1 = dec_complete(&mut dec2, &b1[..n1]);
+    dec2.validate_payload_chunk(&h1, b"a", true).unwrap();
+    let _ = dec_complete(&mut dec2, &bc[..nc]);
+    assert_eq!(dec2.decode_header(&bc[..nc]), Err(WsFrameError::TooManyEmptyContinuations));
+    let (bfin, nfin) = enc_hdr(FrameHeader::new(true, Opcode::Continuation, 0).with_mask(Some([1, 2, 3, 4])));
+    let _ = dec_complete(&mut dec2, &bfin[..nfin]);
+    // New message resets empty-continuation counter
+    let _ = dec_complete(&mut dec2, &b0[..n0]);
+    let _ = dec_complete(&mut dec2, &bc[..nc]);
+    let _ = dec_complete(&mut dec2, &bfin[..nfin]);
+
+    // 2. Compression ratio bomb guard catches high expansion even below max_decompressed
+    struct BombDecompressor;
+    impl WsDeflateDecompressor for BombDecompressor {
+        fn decompress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
+            for _ in 0..input.len() * 20 {
+                out.try_push(b'X').map_err(|_| WsFrameError::PayloadTooLarge)?;
+            }
+            Ok(())
+        }
+        fn finish_message<S: ByteSink + ?Sized>(&mut self, _out: &mut S) -> Result<(), WsFrameError> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+    let mut bomb_dec = WsMessageDecompressor::new(BombDecompressor, true, 1024 * 1024).with_max_compression_ratio(10).with_compression_ratio_floor(64);
+    let mut out = [0u8; 512];
+    // 10 compressed bytes -> ratio cap = max(10 * 10, 64) = 100, but expander emits 200 bytes.
+    assert_eq!(bomb_dec.decompress_message(Opcode::Binary, &[0u8; 10], &mut SliceSink::new(&mut out)), Err(WsFrameError::PayloadTooLarge));
+
+    // 3. Out-of-range window_bits never panics in Display and fails closed in encode
+    let bad_offer = PerMessageDeflateOffer { server_no_context_takeover: false, client_no_context_takeover: false, server_max_window_bits: Some(7), client_max_window_bits: ClientMaxWindowBits::Bits(16) };
+    let rendered_offer = format!("{bad_offer}");
+    assert_eq!(rendered_offer, "permessage-deflate");
+    let mut ext_buf = [0u8; 128];
+    assert_eq!(bad_offer.encode(&mut SliceSink::new(&mut ext_buf)), Err(PerMessageDeflateError::InvalidWindowBits));
+
+    let bad_cfg = PerMessageDeflateConfig { server_no_context_takeover: true, client_no_context_takeover: false, server_max_window_bits: Some(16), client_max_window_bits: Some(0) };
+    let rendered_cfg = format!("{bad_cfg}");
+    assert_eq!(rendered_cfg, "permessage-deflate; server_no_context_takeover");
+    assert_eq!(bad_cfg.encode(&mut SliceSink::new(&mut ext_buf)), Err(PerMessageDeflateError::InvalidWindowBits));
+
+    // 4. Fragmented UTF-8 error recovery in WsFrameDecoder and active-message guard in WsMessageCompressor
+    let mut fdec = WsFrameDecoder::new(WsFrameConfig::new(WsRole::Client));
+    let (b_txt, n_txt) = enc_hdr(FrameHeader::new(false, Opcode::Text, 1));
+    let h_txt = dec_complete(&mut fdec, &b_txt[..n_txt]);
+    // Truncated 2-byte UTF-8 lead byte followed by FIN empty continuation
+    fdec.validate_payload_chunk(&h_txt, &[0xC3], true).unwrap();
+    let (b_fin, n_fin) = enc_hdr(FrameHeader::new(true, Opcode::Continuation, 0));
+    assert_eq!(fdec.decode_header(&b_fin[..n_fin]), Err(WsFrameError::InvalidUtf8));
+    // Active message state must be cleared so a new Text frame is accepted cleanly.
+    let (b_ok, n_ok) = enc_hdr(FrameHeader::new(true, Opcode::Text, 2));
+    let h_ok = dec_complete(&mut fdec, &b_ok[..n_ok]);
+    fdec.validate_payload_chunk(&h_ok, b"ok", true).unwrap();
+
+    // Invalid UTF-8 mid-stream also clears active message state
+    let h_txt2 = dec_complete(&mut fdec, &b_txt[..n_txt]);
+    assert_eq!(fdec.validate_payload_chunk(&h_txt2, &[0xFF], true), Err(WsFrameError::InvalidUtf8));
+    let h_ok2 = dec_complete(&mut fdec, &b_ok[..n_ok]);
+    fdec.validate_payload_chunk(&h_ok2, b"ok", true).unwrap();
+
+    // WsMessageCompressor rejects oneshot compress_message while a streaming message is active
+    let mut comp = WsMessageCompressor::new(StoredDeflateCompressor::new(true), true);
+    comp.start_message(Opcode::Text).unwrap();
+    let mut wbuf = [0u8; 64];
+    assert_eq!(comp.compress_message(Opcode::Text, b"hi", &mut SliceSink::new(&mut wbuf)), Err(WsFrameError::ExpectedContinuation));
+}

@@ -1092,7 +1092,11 @@ impl<T> ConnectionPool<T> {
         let (_, slot) = self.find_coalesce_slot(key.origin().as_ref_key())?;
         let candidates = &self.coalesce_buckets.get(slot)?.ids;
         self.pick_least_loaded_mux(candidates, key.origin(), |entry| {
-            entry.key.origin().scheme() == key.origin().scheme() && entry.key.tls_context_id == key.tls_context_id && entry.key.proxy == key.proxy && key.alpn().is_none_or(|req_alpn| entry.key.alpn() == Some(req_alpn))
+            entry.key.origin().scheme() == key.origin().scheme()
+                && entry.key.tls_context_id == key.tls_context_id
+                && entry.key.proxy == key.proxy
+                && key.alpn().is_none_or(|req_alpn| entry.key.alpn() == Some(req_alpn))
+                && coalesced_sni_compatible(key, &entry.key)
         })
     }
     fn try_checkout_mux_entry(&mut self, id: MuxConnId, now_secs: u64, mut is_alive: impl FnMut(&mut T) -> bool) -> Result<(usize, usize), bool> {
@@ -1140,7 +1144,10 @@ impl<T> ConnectionPool<T> {
     }
     /// Acquires a concurrent stream slot on an existing non-draining multiplexed connection for `key`, classifying candidate connections via `liveness(&mut conn)` into [`MuxLiveness::Alive`],
     /// [`MuxLiveness::Draining`] (keeping active streams alive via [`Self::mark_mux_goaway`]), or [`MuxLiveness::Dead`] (evicting immediately), pushing any evicted connections into `evicted`.
-    pub fn acquire_mux_stream_with_liveness(&mut self, key: &PoolKey, now_secs: u64, mut liveness: impl FnMut(&mut T) -> MuxLiveness, evicted: &mut Vec<T>) -> Result<MuxAcquireOutcome, PoolError> {
+    pub fn acquire_mux_stream_with_liveness(&mut self, key: &PoolKey, now_secs: u64, liveness: impl FnMut(&mut T) -> MuxLiveness, evicted: &mut Vec<T>) -> Result<MuxAcquireOutcome, PoolError> {
+        self.acquire_mux_stream_with_liveness_inner(key, now_secs, liveness, evicted, true)
+    }
+    fn acquire_mux_stream_with_liveness_inner(&mut self, key: &PoolKey, now_secs: u64, mut liveness: impl FnMut(&mut T) -> MuxLiveness, evicted: &mut Vec<T>, reserve_dial: bool) -> Result<MuxAcquireOutcome, PoolError> {
         crate::bail_if!(self.draining, PoolError::Draining);
         let timeout = self.config.idle_timeout_secs;
         let mut slot = self.find_bucket_slot(key.as_ref_key()).map(|(_, s)| s);
@@ -1197,8 +1204,22 @@ impl<T> ConnectionPool<T> {
                 Err(MuxLiveness::Alive) => break,
             }
         }
-        self.reserve_mux_dial_slot(key, slot)?;
+        if reserve_dial {
+            self.reserve_mux_dial_slot(key, slot)?;
+        } else {
+            self.check_mux_dial_capacity(slot)?;
+        }
         Ok(MuxAcquireOutcome::NeedNew)
+    }
+    #[inline]
+    fn check_mux_dial_capacity(&self, found_slot: Option<u32>) -> Result<(), PoolError> {
+        crate::bail_if!(self.config.max_active_per_origin == 0 || self.config.max_total_mux == 0, PoolError::OriginLimitReached);
+        if let Some(slot) = found_slot
+            && let Some(bucket) = self.buckets.get(slot)
+        {
+            crate::bail_if!(bucket.total_active_slots() >= self.config.max_active_per_origin, PoolError::OriginLimitReached);
+        }
+        Ok(())
     }
     /// Registers a newly established multiplexed H2/H3 connection `conn` under `key`, returning both its [`MuxConnId`] and any oldest idle multiplexed connection evicted in O(1) to satisfy
     pub fn register_mux_conn_evicting(&mut self, key: &PoolKey, conn: T, max_streams: usize, initial_streams: usize, now_secs: u64) -> Result<(MuxConnId, Option<T>), T> {
@@ -1388,11 +1409,14 @@ impl<T> ConnectionPool<T> {
     }
     /// Parses an RFC 8336 (HTTP/2) or RFC 9412 (HTTP/3) `ORIGIN` frame payload and updates the Origin Set for HTTPS multiplexed connection `id`.
     pub fn register_coalesced_origin_frame(&mut self, id: MuxConnId, origin_frame_payload: &[u8]) -> Result<usize, OriginPayloadError> {
+        self.register_coalesced_origin_frame_filtered(id, origin_frame_payload, |_, _| true)
+    }
+    fn register_coalesced_origin_frame_filtered(&mut self, id: MuxConnId, origin_frame_payload: &[u8], mut tls_san_matches: impl FnMut(&[u8], u16) -> bool) -> Result<usize, OriginPayloadError> {
         let Some(entry) = self.mux_conns.get_mut(id.0) else {
             return Ok(0);
         };
         crate::ret_if!(entry.key.origin().scheme() != b"https", Ok(0));
-        // Validate frame length-prefix boundaries without allocating so truncated frames never partially mutate state.
+        // Validate frame length-prefix boundaries in-place without allocating so truncated frames never partially mutate state.
         for item in OriginPayloadIter::new(origin_frame_payload) {
             let _ = item?;
         }
@@ -1407,6 +1431,9 @@ impl<T> ConnectionPool<T> {
                 let Some(origin_ref) = parse_ascii_origin_ref(raw) else {
                     continue;
                 };
+                if !tls_san_matches(origin_ref.host(), origin_ref.port()) {
+                    continue;
+                }
                 if let Some(inserted) = entry.coalesced_origins.insert_ref(origin_ref) {
                     Self::insert_coalesce_id_parts(&mut self.coalesce_index, &mut self.coalesce_buckets, inserted.as_ref_key(), || inserted.clone(), id);
                     self.total_coalesced_entries += 1;
@@ -1420,13 +1447,14 @@ impl<T> ConnectionPool<T> {
         self.reheap_mux_with(id, bucket_slot, pos, updated);
         Ok(added)
     }
-    fn try_acquire_alt_svc(&mut self, base_key: &PoolKey, alt: &CachedAltSvc, now_secs: u64) -> Result<Option<AltSvcPoolDecision>, PoolError> {
+    fn try_acquire_alt_svc(&mut self, base_key: &PoolKey, alt: &CachedAltSvc, now_secs: u64, reserve_dial: bool) -> Result<Option<AltSvcPoolDecision>, PoolError> {
         let eff_host = alt.effective_host(base_key.origin().host());
         let mut alt_key = PoolKey::new(base_key.origin().scheme(), eff_host, alt.port).with_sni(base_key.effective_sni()).with_alpn(&alt.protocol_id).with_tls_context_id(base_key.tls_context_id());
         if let Some(proxy) = base_key.proxy() {
             alt_key = alt_key.with_proxy(proxy);
         }
-        match self.acquire_mux_stream(&alt_key, now_secs) {
+        let mut evicted = Vec::new();
+        match self.acquire_mux_stream_with_liveness_inner(&alt_key, now_secs, |_| MuxLiveness::Alive, &mut evicted, reserve_dial) {
             Ok(MuxAcquireOutcome::Reused { id, active_streams, max_streams }) => Ok(Some(AltSvcPoolDecision::AltSvcReused { id, target_key: alt_key, active_streams, max_streams })),
             Ok(MuxAcquireOutcome::NeedNew) => Ok(Some(AltSvcPoolDecision::AltSvcNeedNew { target_key: alt_key })),
             Err(PoolError::OriginLimitReached) => Ok(None),
@@ -1435,6 +1463,9 @@ impl<T> ConnectionPool<T> {
     }
     /// Selects and acquires a multiplexed stream slot for `base_key` using integrated `ORIGIN` coalescing/suppression and [`AltSvcCache`] lookup:
     pub fn select_and_acquire_mux(&mut self, base_key: &PoolKey, alt_svc: &AltSvcCache, preferred_protocols: &[&[u8]], now_secs: u64) -> Result<AltSvcPoolDecision, PoolError> {
+        self.select_and_acquire_mux_inner(base_key, alt_svc, preferred_protocols, now_secs, true)
+    }
+    fn select_and_acquire_mux_inner(&mut self, base_key: &PoolKey, alt_svc: &AltSvcCache, preferred_protocols: &[&[u8]], now_secs: u64, reserve_dial: bool) -> Result<AltSvcPoolDecision, PoolError> {
         crate::bail_if!(self.draining, PoolError::Draining);
         let base_slot = self.evict_expired_mux_in_slot(base_key.as_ref_key(), now_secs);
         let existing_id = base_slot.and_then(|s| self.select_mux_in_slot(s, base_key.origin()));
@@ -1452,7 +1483,7 @@ impl<T> ConnectionPool<T> {
             };
             if should_upgrade {
                 alt_attempted = true;
-                if let Some(dec) = self.try_acquire_alt_svc(base_key, alt, now_secs)? {
+                if let Some(dec) = self.try_acquire_alt_svc(base_key, alt, now_secs, reserve_dial)? {
                     return Ok(dec);
                 }
             }
@@ -1476,11 +1507,15 @@ impl<T> ConnectionPool<T> {
         }
         if !alt_attempted
             && let Some(alt) = best_alt
-            && let Some(dec) = self.try_acquire_alt_svc(base_key, alt, now_secs)?
+            && let Some(dec) = self.try_acquire_alt_svc(base_key, alt, now_secs, reserve_dial)?
         {
             return Ok(dec);
         }
-        self.reserve_mux_dial_slot(base_key, base_slot)?;
+        if reserve_dial {
+            self.reserve_mux_dial_slot(base_key, base_slot)?;
+        } else {
+            self.check_mux_dial_capacity(base_slot)?;
+        }
         Ok(AltSvcPoolDecision::OriginNeedNew { target_key: base_key.clone() })
     }
     /// Reports a failed dial or handshake to an `Alt-Svc` target selected by [`Self::select_and_acquire_mux`]: releases the pending dial slot on `failed_key` and records exponential backoff in `alt_svc`
@@ -1587,7 +1622,6 @@ pub fn coalesced_sni_compatible(req: &PoolKey, cand: &PoolKey) -> bool {
 pub struct MuxClientPoolCore<C> {
     pool: ConnectionPool<C>,
     alt_svc: AltSvcCache,
-    mux_keys: IntMap<PoolKey>,
     idle_timeout_secs: u64,
 }
 impl<C> MuxClientPoolCore<C> {
@@ -1595,19 +1629,12 @@ impl<C> MuxClientPoolCore<C> {
     #[inline]
     pub fn new(pool_config: PoolConfig, alt_svc_config: AltSvcCacheConfig) -> Self {
         let idle_timeout_secs = pool_config.idle_timeout_secs;
-        Self { pool: ConnectionPool::new(pool_config), alt_svc: AltSvcCache::new(alt_svc_config), mux_keys: IntMap::new(), idle_timeout_secs }
+        Self { pool: ConnectionPool::new(pool_config), alt_svc: AltSvcCache::new(alt_svc_config), idle_timeout_secs }
     }
     /// Returns the configured idle timeout in seconds.
     #[inline]
     pub const fn idle_timeout_secs(&self) -> u64 {
         self.idle_timeout_secs
-    }
-    /// Prunes stale `mux_keys` entries whose connections are no longer resident in `pool`.
-    fn prune_mux_keys(&mut self) {
-        let stale: Vec<u64> = self.mux_keys.iter().filter_map(|(id, _)| self.pool.mux_conn(MuxConnId(id)).is_none().then_some(id)).collect();
-        for id in stale {
-            let _ = self.mux_keys.remove(id);
-        }
     }
     /// Ingests an RFC 7838 `Alt-Svc` header value for `origin` at `now_secs`.
     #[inline]
@@ -1619,51 +1646,38 @@ impl<C> MuxClientPoolCore<C> {
     pub fn report_alt_svc_failure(&mut self, origin: &OriginKey, failed_key: &PoolKey, now_secs: u64) -> u64 {
         self.pool.report_alt_svc_failure(origin, failed_key, &mut self.alt_svc, now_secs)
     }
-    /// Filters an RFC 8336 / RFC 9412 `ORIGIN` frame payload by `tls_san_matches(host, port)` and registers verified `https` origins on `id`.
-    pub fn register_coalesced_origin_frame(&mut self, id: MuxConnId, origin_frame_payload: &[u8], mut tls_san_matches: impl FnMut(&[u8], u16) -> bool) -> Result<usize, OriginPayloadError> {
-        let mut verified = Vec::with_capacity(origin_frame_payload.len());
-        for item in OriginPayloadIter::new(origin_frame_payload) {
-            let raw = item?;
-            if let Some((host, port)) = parse_https_origin_host_port(raw)
-                && tls_san_matches(host, port)
-                && let Ok(len) = u16::try_from(raw.len())
-            {
-                verified.extend_from_slice(&len.to_be_bytes());
-                verified.extend_from_slice(raw);
-            }
-        }
-        self.pool.register_coalesced_origin_frame(id, &verified)
+    /// Filters an RFC 8336 / RFC 9412 `ORIGIN` frame payload by `tls_san_matches(host, port)` and registers verified `https` origins on `id` in a single pass without staging allocations.
+    #[inline]
+    pub fn register_coalesced_origin_frame(&mut self, id: MuxConnId, origin_frame_payload: &[u8], tls_san_matches: impl FnMut(&[u8], u16) -> bool) -> Result<usize, OriginPayloadError> {
+        self.pool.register_coalesced_origin_frame_filtered(id, origin_frame_payload, tls_san_matches)
     }
-    /// Finds a non-draining HTTPS multiplexed connection coalesced for `key`, enforcing SNI compatibility.
+    /// Finds a non-draining HTTPS multiplexed connection coalesced for `key`, strictly enforcing SNI compatibility.
+    #[inline]
     pub fn find_coalesced_mux(&self, key: &PoolKey) -> Option<MuxConnId> {
-        let id = self.pool.find_coalesced_mux(key)?;
-        self.mux_keys.get(id.0).is_none_or(|cand| coalesced_sni_compatible(key, cand)).then_some(id)
+        self.pool.find_coalesced_mux(key)
     }
-    /// Selects or acquires a multiplexed connection for `base_key`, immediately releasing any reserved dial slot on `NeedNew` so callers can subsequently invoke `acquire_or_dial` without leaking slots.
+    /// Selects or acquires a multiplexed connection for `base_key` without reserving a dial slot on `NeedNew` so callers can subsequently invoke `acquire_or_dial` without leaking slots.
+    #[inline]
     pub fn select_target(&mut self, base_key: &PoolKey, preferred_protocols: &[&[u8]], now_secs: u64) -> Result<AltSvcPoolDecision, PoolError> {
-        let decision = self.pool.select_and_acquire_mux(base_key, &self.alt_svc, preferred_protocols, now_secs)?;
-        if let AltSvcPoolDecision::OriginNeedNew { target_key } | AltSvcPoolDecision::AltSvcNeedNew { target_key, .. } = &decision {
-            self.pool.discard_mux_dial(target_key);
-        }
-        Ok(decision)
+        self.pool.select_and_acquire_mux_inner(base_key, &self.alt_svc, preferred_protocols, now_secs, false)
     }
     /// Releases one active stream slot on `id`, returning any drained connection for lock-free drop.
+    #[inline]
     pub fn release_stream(&mut self, id: MuxConnId, now_secs: u64) -> Option<C> {
         match self.pool.release_mux_stream(id, now_secs) {
-            MuxReleaseOutcome::Drained(c) => {
-                let _ = self.mux_keys.remove(id.0);
-                Some(c)
-            }
+            MuxReleaseOutcome::Drained(c) => Some(c),
             _ => None,
         }
     }
     /// Marks connection `id` as draining upon receiving `GOAWAY`, returning it if no streams remain active.
+    #[inline]
     pub fn mark_goaway(&mut self, id: MuxConnId) -> Option<C> {
-        self.pool.mark_mux_goaway(id).inspect(|_| _ = self.mux_keys.remove(id.0))
+        self.pool.mark_mux_goaway(id)
     }
     /// Removes multiplexed connection `id` from the pool and returns it if present.
+    #[inline]
     pub fn remove_mux_conn(&mut self, id: MuxConnId) -> Option<C> {
-        self.pool.remove_mux_conn(id).inspect(|_| _ = self.mux_keys.remove(id.0))
+        self.pool.remove_mux_conn(id)
     }
     /// Updates the advertised maximum concurrent streams limit for pooled connection `id`.
     #[inline]
@@ -1671,10 +1685,9 @@ impl<C> MuxClientPoolCore<C> {
         self.pool.update_mux_max_streams(id, max_streams)
     }
     /// Transitions the pool into graceful draining mode, returning drained idle connections and dial wakers for lock-free drop/wake.
+    #[inline]
     pub fn start_drain_taking_wakers(&mut self) -> (Vec<C>, Vec<Waker>) {
-        let (drained, wakers) = self.pool.start_drain_taking_wakers();
-        self.prune_mux_keys();
-        (drained, wakers)
+        self.pool.start_drain_taking_wakers()
     }
     /// Returns `true` when the pool is draining and has no remaining active, idle, or in-flight connections.
     #[inline]
@@ -1682,12 +1695,9 @@ impl<C> MuxClientPoolCore<C> {
         self.pool.is_drained()
     }
     /// Evicts expired idle connections at `now_secs` and returns them for lock-free closure.
+    #[inline]
     pub fn evict_expired(&mut self, now_secs: u64) -> Vec<C> {
-        let evicted = self.pool.evict_expired(now_secs);
-        if !evicted.is_empty() {
-            self.prune_mux_keys();
-        }
-        evicted
+        self.pool.evict_expired(now_secs)
     }
     /// Returns a snapshot of multiplexed connection pool statistics.
     #[inline]
@@ -1703,22 +1713,17 @@ impl<C> MuxClientPoolCore<C> {
 impl<C: Clone> MuxClientPoolCore<C> {
     /// Performs one non-blocking acquisition or singleflight-registration step for `key`, pushing any evicted dead/idle-draining connections into `evicted` for lock-free drop.
     pub fn poll_acquire_step(&mut self, key: &PoolKey, now_secs: u64, waker: &Waker, joined: &mut bool, mut liveness: impl FnMut(&mut C) -> MuxLiveness, evicted: &mut Vec<C>) -> Result<MuxPollStep<C>, PoolError> {
-        match self.pool.acquire_mux_stream_with_liveness(key, now_secs, &mut liveness, evicted) {
+        match self.pool.acquire_mux_stream_with_liveness_inner(key, now_secs, &mut liveness, evicted, false) {
             Ok(MuxAcquireOutcome::Reused { id, .. }) => {
                 if let Some(conn) = self.pool.mux_conn(id).cloned() {
                     return Ok(MuxPollStep::Reused(id, conn));
                 }
                 if let MuxReleaseOutcome::Drained(c) = self.pool.release_mux_stream(id, now_secs) {
-                    let _ = self.mux_keys.remove(id.0);
                     evicted.push(c);
                 }
             }
-            Ok(MuxAcquireOutcome::NeedNew) => self.pool.discard_mux_dial(key),
-            Err(PoolError::OriginLimitReached) => {}
+            Ok(MuxAcquireOutcome::NeedNew) | Err(PoolError::OriginLimitReached) => {}
             Err(e) => return Err(e),
-        }
-        if !evicted.is_empty() {
-            self.prune_mux_keys();
         }
         if *joined && self.pool.register_dial_waker_ref(key.as_ref_key(), waker) {
             return Ok(MuxPollStep::Pending);
@@ -1738,13 +1743,7 @@ impl<C: Clone> MuxClientPoolCore<C> {
         let conn_clone = conn.clone();
         let (res, wakers) = self.pool.finish_dial_taking_wakers(key, conn, max_streams.max(1), 1, now_secs);
         match res {
-            Ok(out) => {
-                self.mux_keys.insert(out.id.0, key.clone());
-                if out.evicted_idle.is_some() {
-                    self.prune_mux_keys();
-                }
-                (Ok((out.id, conn_clone)), wakers, out.evicted_idle)
-            }
+            Ok(out) => (Ok((out.id, conn_clone)), wakers, out.evicted_idle),
             Err(returned) => {
                 let err = if self.pool.draining { PoolError::Draining } else { PoolError::OriginLimitReached };
                 (Err(err), wakers, Some(returned))

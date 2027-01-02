@@ -376,7 +376,12 @@ crate::pub_getters! {
 #[inline]
 pub fn encode_http1_request_head_version<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], version: u8, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
     let (vb, base) = prepare_req_head(method, target, version, headers.len(), cfg)?;
-    encode_http1_stream::<false, _>((&[method, b" ", target, vb], base, None, headers.len()), headers.iter().copied(), cfg, (true, version, true), &mut crate::sink::DynSinkRef(out), &mut |fr, hv| {
+    let mut total = base;
+    for &(n, v) in headers {
+        total = total.checked_add(n.len()).and_then(|t| t.checked_add(v.len())).and_then(|t| t.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+    }
+    ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
+    encode_http1_stream::<false, _>((&[method, b" ", target, vb], base, Some(total), headers.len()), headers.iter().copied(), cfg, (true, version, true), &mut crate::sink::DynSinkRef(out), &mut |fr, hv| {
         let (cl, te) = fr.finish_framing(version, None)?;
         finish_req_checks(method, target, hv, version, cl, te, cfg)
     })
@@ -385,7 +390,12 @@ pub fn encode_http1_request_head_version<S: ByteSink + ?Sized>(method: &[u8], ta
 #[inline]
 pub fn encode_http1_response_head_version<S: ByteSink + ?Sized>(version: u8, status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
     let (prefix, reason, base) = prepare_resp_head(version, status, headers.len(), cfg)?;
-    encode_http1_stream::<false, _>((&[prefix.as_slice(), reason, b"\r\n"], base, None, headers.len()), headers.iter().copied(), cfg, (false, version, true), &mut crate::sink::DynSinkRef(out), &mut |fr, _| {
+    let mut total = base;
+    for &(n, v) in headers {
+        total = total.checked_add(n.len()).and_then(|t| t.checked_add(v.len())).and_then(|t| t.checked_add(4)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+    }
+    ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
+    encode_http1_stream::<false, _>((&[prefix.as_slice(), reason, b"\r\n"], base, Some(total), headers.len()), headers.iter().copied(), cfg, (false, version, true), &mut crate::sink::DynSinkRef(out), &mut |fr, _| {
         fr.finish_framing(version, Some(status))?;
         Ok(())
     })
@@ -529,6 +539,7 @@ mod vectored {
         }
     }
     /// Writes a pre-serialized HTTP/1.1 `head` paired with zero-copy `body` [`IoSlice`]s to `writer` using [`Write::write_vectored`], avoiding body copies and heap allocations.
+    #[inline]
     pub fn write_vectored_head_and_body<W: Write + ?Sized>(writer: &mut W, head: &[u8], body: &[IoSlice<'_>]) -> std::io::Result<usize> {
         let mut body_idx = 0usize;
         while body_idx < body.len() && body[body_idx].is_empty() {
@@ -536,8 +547,33 @@ mod vectored {
         }
         crate::ret_if!(head.is_empty() && body_idx >= body.len(), Ok(0));
         let max_slices = usize::from(!head.is_empty()) + (body.len() - body_idx);
+        if max_slices <= 2 {
+            let (iovs, count, offered) = if head.is_empty() {
+                ([body[body_idx], IoSlice::new(&[])], 1usize, body[body_idx].len())
+            } else if body_idx >= body.len() {
+                ([IoSlice::new(head), IoSlice::new(&[])], 1usize, head.len())
+            } else {
+                ([IoSlice::new(head), body[body_idx]], 2usize, head.len().saturating_add(body[body_idx].len()))
+            };
+            match writer.write_vectored(&iovs[..count]) {
+                Ok(n) if n >= offered => return Ok(offered),
+                Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "failed to write whole vectored HTTP/1.1 frame")),
+                Ok(n) => {
+                    let (mut head_off, mut bi, mut body_off) = (0usize, body_idx, 0usize);
+                    advance_vectored(head, body, &mut head_off, &mut bi, &mut body_off, n);
+                    let rem = if body_off == 0 {
+                        write_vectored_buf::<2, W>(writer, &head[head_off..], body, 0, bi)?
+                    } else {
+                        let tail_slice = [IoSlice::new(&body[bi][body_off..])];
+                        write_vectored_buf::<2, W>(writer, &[], &tail_slice, 0, 0)?
+                    };
+                    return Ok(n.saturating_add(rem));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => return write_vectored_buf::<2, W>(writer, head, body, 0, body_idx),
+                Err(e) => return Err(e),
+            }
+        }
         match max_slices {
-            0..=2 => write_vectored_buf::<2, W>(writer, head, body, 0, body_idx),
             3..=8 => write_vectored_buf::<8, W>(writer, head, body, 0, body_idx),
             9..=16 => write_vectored_buf::<16, W>(writer, head, body, 0, body_idx),
             _ => write_vectored_buf::<STACK_IOVECS, W>(writer, head, body, 0, body_idx),

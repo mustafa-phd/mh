@@ -1262,12 +1262,8 @@ pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores:
     Ok(())
 }
 #[inline(always)]
-fn is_zero_32(a: [u8; 32]) -> bool {
-    let mut any = 0u8;
-    for &x in &a {
-        any |= x;
-    }
-    any == 0
+pub(crate) fn is_zero_32(a: [u8; 32]) -> bool {
+    a == [0u8; 32]
 }
 #[inline(always)]
 fn or_bad_range_32<const LO: u8, const SPAN: u8>(mut acc: [u8; 32], c: &[u8; 32]) -> [u8; 32] {

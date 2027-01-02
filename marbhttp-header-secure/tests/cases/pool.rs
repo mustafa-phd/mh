@@ -960,3 +960,56 @@ fn singleflight_dial_wakers_wake_after_mutex_drop_without_deadlock() {
     }
     assert_eq!(wake_state2.wakes.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn wave126b_sni_isolation_in_find_coalesced_mux_and_select_target() {
+    use marbhttp_header_secure::pool::MuxClientPoolCore;
+
+    let mut pool: ConnectionPool<&'static str> = ConnectionPool::new(PoolConfig::new());
+    let tenant_a = PoolKey::new(b"https", b"a.example", 443).with_alpn(b"h2").with_sni(b"sni-a.example");
+    let tenant_b = PoolKey::new(b"https", b"b.example", 443).with_alpn(b"h2").with_sni(b"sni-b.example");
+    let shared_origin = OriginKey::new(b"https", b"shared.example", 443);
+
+    let id_a = pool.register_mux_conn(&tenant_a, "conn-a", 100, 0, 10).unwrap();
+    assert!(pool.register_coalesced_origins(id_a, std::slice::from_ref(&shared_origin)));
+
+    // Querying shared.example with default SNI or mismatched SNI must NOT coalesce onto tenant_a.
+    let q_default = PoolKey::from_origin(shared_origin.clone()).with_alpn(b"h2");
+    let q_b = PoolKey::from_origin(shared_origin.clone()).with_alpn(b"h2").with_sni(b"sni-b.example");
+    let q_a = PoolKey::from_origin(shared_origin.clone()).with_alpn(b"h2").with_sni(b"sni-a.example");
+    assert_eq!(pool.find_coalesced_mux(&q_default), None);
+    assert_eq!(pool.find_coalesced_mux(&q_b), None);
+    assert_eq!(pool.find_coalesced_mux(&q_a), Some(id_a));
+
+    // Register tenant_b on the same coalesced origin: multi-candidate lookup skips tenant_a and selects tenant_b.
+    let id_b = pool.register_mux_conn(&tenant_b, "conn-b", 100, 0, 11).unwrap();
+    assert!(pool.register_coalesced_origins(id_b, std::slice::from_ref(&shared_origin)));
+    assert_eq!(pool.find_coalesced_mux(&q_b), Some(id_b));
+
+    // GOAWAY-draining connection must be excluded from find_coalesced_mux.
+    assert!(pool.mark_mux_goaway(id_b).is_some());
+    assert_eq!(pool.find_coalesced_mux(&q_b), None);
+
+    // MuxClientPoolCore::select_target enforces SNI isolation and does not leak a dial reservation.
+    let mut core: MuxClientPoolCore<&'static str> = MuxClientPoolCore::new(PoolConfig::new(), AltSvcCacheConfig::new());
+    let (res, _, _) = core.finish_dial_taking_wakers(&tenant_a, "core-a", 100, 20);
+    let (cid_a, _) = res.unwrap();
+    assert_eq!(core.release_stream(cid_a, 20), None);
+    // Build an RFC 8336 ORIGIN frame payload with two origins: https://shared.example and https://denied.example.
+    let mut frame = Vec::new();
+    for o in [b"https://shared.example".as_slice(), b"https://denied.example".as_slice()] {
+        frame.extend_from_slice(&(o.len() as u16).to_be_bytes());
+        frame.extend_from_slice(o);
+    }
+    let reg = core.register_coalesced_origin_frame(cid_a, &frame, |host, _port| host == b"shared.example").unwrap();
+    assert_eq!(reg, 1);
+
+    // Compatible SNI reuses cid_a via coalesced origin.
+    assert_eq!(core.select_target(&q_a, &[], 21), Ok(AltSvcPoolDecision::Coalesced { id: cid_a, via_key: tenant_a, active_streams: 1, max_streams: 100 }));
+    // Mismatched SNI must NOT reuse cid_a and must return OriginNeedNew without reserving a dial slot.
+    assert_eq!(core.select_target(&q_b, &[], 22), Ok(AltSvcPoolDecision::OriginNeedNew { target_key: q_b.clone() }));
+    assert_eq!(core.mux_stats().pending_mux_dials, 0);
+    // Denied origin was filtered out by the predicate and is not coalesced.
+    let q_denied = PoolKey::new(b"https", b"denied.example", 443).with_alpn(b"h2").with_sni(b"sni-a.example");
+    assert_eq!(core.select_target(&q_denied, &[], 23), Ok(AltSvcPoolDecision::OriginNeedNew { target_key: q_denied }));
+}

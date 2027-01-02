@@ -8,7 +8,7 @@
 //! assert_eq!(XContentTypeOptions::parse(b"nosniff").unwrap(), XContentTypeOptions::NoSniff);
 //! ```
 
-use crate::{doc_err_enum, ensure, sfv, sink::write_atomic, trim_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
+use crate::{doc_err_enum, ensure, sfv, trim_ows, ByteSink, SinkOverflow, TypedHeader, TypedHeaderName};
 doc_err_enum! { /// Error returned when parsing or encoding a browser security or Fetch Metadata header.
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum BrowserSecError {
     Empty => "Header value was empty or whitespace-only.", "empty browser security header value";
@@ -431,7 +431,7 @@ crate::doc_enum! {
     }
 }
 #[inline]
-fn write_permissions_directive(s: &mut dyn ByteSink, emitted: bool, feat: &[u8], allowlist: PermissionsAllowlist<'_>) -> Result<(), BrowserSecError> {
+fn write_permissions_directive<S: ByteSink + ?Sized>(s: &mut S, emitted: bool, feat: &[u8], allowlist: PermissionsAllowlist<'_>) -> Result<(), BrowserSecError> {
     if emitted {
         s.try_extend_from_slice(b", ")?;
     }
@@ -472,7 +472,7 @@ fn validate_permissions_directive(feat: &[u8], allowlist: PermissionsAllowlist<'
 #[inline(never)]
 fn encode_permissions_policy_dyn(directives: &[(&[u8], PermissionsAllowlist<'_>)], out: &mut dyn ByteSink) -> Result<usize, BrowserSecError> {
     ensure!(!directives.is_empty(), BrowserSecError::Empty);
-    write_atomic(out, |s| {
+    crate::sink::stage_atomic::<256, _>(out, directives.len().saturating_mul(32), |s| {
         sfv::write_dedup_iter(
             directives.iter().map(|&(feat, allowlist)| {
                 validate_permissions_directive(feat, allowlist)?;

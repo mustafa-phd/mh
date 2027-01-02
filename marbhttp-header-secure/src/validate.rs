@@ -1877,7 +1877,7 @@ pub mod h1_conn {
         #[inline]
         pub fn on_send_request_head(&mut self, spec: H1RequestSpec) -> Result<H1RequestAction, H1ConnError> {
             ensure!(self.role == H1Role::Client, H1ConnError::InvalidRole);
-            bail_if!(spec.content_length.is_some() && spec.is_chunked, self.poison(H1ConnError::InvalidFraming));
+            bail_if!(spec.version > 1 || (spec.version == 0 && spec.is_chunked) || (spec.content_length.is_some() && spec.is_chunked), self.poison(H1ConnError::InvalidFraming));
             self.accept_request_spec(spec, spec.connection.persists(spec.version), spec.upgrade && spec.connection.has_upgrade())
         }
         #[inline]
@@ -1898,13 +1898,21 @@ pub mod h1_conn {
         #[inline]
         pub fn on_request_body_bytes(&mut self, n: u64) -> Result<(), H1ConnError> {
             let res = self.req_body.advance(n).map(|_| ());
-            self.poison_res(res)
+            self.poison_res(res)?;
+            if n > 0 && self.q_len == 1 && self.queue[self.q_head as usize].expect_state == ExpectState::PendingContinue {
+                self.queue[self.q_head as usize].expect_state = ExpectState::ContinueSent;
+            }
+            Ok(())
         }
         /// Marks the active request body complete (required for `Chunked`; validates `remaining == 0` for `Content-Length`).
         #[inline]
         pub fn on_request_body_complete(&mut self) -> Result<(), H1ConnError> {
             let res = self.req_body.complete();
-            self.poison_res(res)
+            self.poison_res(res)?;
+            if self.q_len == 1 && self.queue[self.q_head as usize].expect_state == ExpectState::PendingContinue {
+                self.queue[self.q_head as usize].expect_state = ExpectState::ContinueSent;
+            }
+            Ok(())
         }
         /// Server: records an outbound interim `1xx` response (`100`, `102`, `103`, etc., excluding `101`).
         #[inline]
@@ -1916,7 +1924,12 @@ pub mod h1_conn {
         #[inline]
         pub fn on_send_response_head(&mut self, spec: H1ResponseSpec) -> Result<H1ResponseAction, H1ConnError> {
             ensure!(self.role == H1Role::Server, H1ConnError::InvalidRole);
-            bail_if!(spec.content_length.is_some() && spec.is_chunked, self.poison(H1ConnError::InvalidFraming));
+            let is_connect_2xx_front = self.q_len > 0 && is_connect_2xx(Some(spec.status), self.queue[self.q_head as usize].method);
+            let forbids_framing = (100..200).contains(&spec.status) || spec.status == 204 || is_connect_2xx_front;
+            bail_if!(
+                spec.version > 1 || (spec.version == 0 && spec.is_chunked) || (spec.content_length.is_some() && spec.is_chunked) || (forbids_framing && (spec.content_length.is_some() || spec.is_chunked)),
+                self.poison(H1ConnError::InvalidFraming)
+            );
             self.handle_response_spec(spec, spec.status == 101 && spec.has_upgrade_header && spec.connection.has_upgrade())
         }
         /// Client: processes a validated [`SecureResponseOutcome`] from the server.
@@ -1972,8 +1985,8 @@ pub mod h1_conn {
             };
             // RFC 9110 §10.1.1 / RFC 9112 §9.6: early final response while request body is unread forces close to prevent smuggling.
             let early_unread_body = self.req_body.is_active() && self.q_len == 1;
-            if early_unread_body && front.expect_state == ExpectState::PendingContinue {
-                self.queue[self.q_head as usize].expect_state = ExpectState::RejectedEarly;
+            if front.expect_state == ExpectState::PendingContinue {
+                self.queue[self.q_head as usize].expect_state = if early_unread_body { ExpectState::RejectedEarly } else { ExpectState::ContinueSent };
             }
             let resp_ka = spec.connection.persists(spec.version) && !matches!(body_framing, H1BodyFraming::CloseDelimited);
             let ka = self.keep_alive && front.keep_alive && resp_ka && !early_unread_body && !self.must_close;

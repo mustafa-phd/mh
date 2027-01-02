@@ -1004,12 +1004,24 @@ fn encode_signature_dyn(label: &[u8], raw_sig: &[u8], out: &mut dyn ByteSink) ->
     ensure!(crate::sfv::is_valid_key(label), HttpSigError::InvalidLabel);
     let b64_len = raw_sig.len().div_ceil(3).checked_mul(4).ok_or(HttpSigError::Overflow)?;
     let total = label.len().checked_add(3).and_then(|n| n.checked_add(b64_len)).ok_or(HttpSigError::Overflow)?;
-    stage_atomic::<256, _>(out, total, |st| {
-        st.try_extend_from_slice(label)?;
-        st.try_extend_from_slice(b"=:")?;
-        let _ = base64::encode_standard_into_sink(raw_sig, st)?;
-        Ok(st.try_push(b':')?)
-    })
+    crate::sink::write_claimed_or_atomic(
+        out,
+        total,
+        |dst| {
+            let ll = label.len();
+            dst[..ll].copy_from_slice(label);
+            dst[ll] = b'=';
+            dst[ll + 1] = b':';
+            let n = base64::encode_standard(raw_sig, &mut dst[ll + 2..]);
+            dst[ll + 2 + n] = b':';
+        },
+        |st| {
+            st.try_extend_from_slice(label)?;
+            st.try_extend_from_slice(b"=:")?;
+            let _ = base64::encode_standard_into_sink(raw_sig, st)?;
+            Ok(st.try_push(b':')?)
+        },
+    )
 }
 #[inline(never)]
 fn encode_signature_base_with_dyn(

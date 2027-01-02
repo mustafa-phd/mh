@@ -749,22 +749,20 @@ fn encode_basic_dyn(user_id: &[u8], password: &[u8], out: &mut dyn ByteSink) -> 
     encode_basic_sink(user_id, password, out)
 }
 #[inline]
-fn write_challenge(scheme: AuthScheme<'_>, out: &mut dyn ByteSink, body: impl FnOnce(&mut dyn ByteSink) -> Result<(), AuthError>) -> Result<usize, AuthError> {
+fn write_challenge(scheme: AuthScheme<'_>, out: &mut dyn ByteSink, est: usize, body: impl FnOnce(&mut crate::sink::StageSink<'_, 128>) -> Result<(), AuthError>) -> Result<usize, AuthError> {
     if let AuthScheme::Other(raw) = scheme {
         ensure!(is_tchar(raw), AuthError::InvalidScheme);
     }
     let sb = scheme.as_bytes();
-    write_atomic(out, |s| {
+    crate::sink::stage_atomic::<128, _>(out, est, |s| {
         s.try_extend_from_slice(sb)?;
         body(s)
     })
 }
 #[inline(never)]
 fn encode_challenge_dyn(scheme: AuthScheme<'_>, params: &[(&[u8], &[u8])], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
-    if out.is_unbounded() {
-        out.reserve(scheme.as_bytes().len() + params.iter().map(|&(k, v)| k.len() + v.len() + 5).sum::<usize>());
-    }
-    write_challenge(scheme, out, |s| {
+    let est = if out.is_unbounded() { scheme.as_bytes().len() + params.iter().map(|&(k, v)| k.len() + v.len() + 5).sum::<usize>() } else { 0 };
+    write_challenge(scheme, out, est, |s| {
         for (i, &(k, v)) in params.iter().enumerate() {
             ensure!(is_tchar(k), AuthError::InvalidParam);
             s.try_extend_from_slice(if i == 0 { b" " } else { b", " })?;
@@ -786,7 +784,7 @@ fn encode_challenge_token68_dyn(scheme: AuthScheme<'_>, token68: &[u8], out: &mu
     write_atomic(out, |s| Ok(crate::sink::write_slices::<128>(s, &[sb, b" ", token68])?))
 }
 #[inline]
-fn write_auth_param<const VALIDATE: bool>(p: AuthParam<'_>, first: bool, out: &mut dyn ByteSink) -> Result<(), AuthError> {
+fn write_auth_param<const VALIDATE: bool, S: ByteSink>(p: AuthParam<'_>, first: bool, out: &mut S) -> Result<(), AuthError> {
     if VALIDATE {
         ensure!(is_tchar(p.name), AuthError::InvalidParam);
     }
@@ -824,12 +822,10 @@ impl AuthParam<'_> {
 }
 #[inline(never)]
 fn encode_challenge_params_dyn(scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut dyn ByteSink) -> Result<usize, AuthError> {
-    if out.is_unbounded() {
-        out.reserve(scheme.as_bytes().len() + params.iter().map(|p| p.name.len() + p.value.len() + 3 + 2 * usize::from(p.quoted)).sum::<usize>());
-    }
-    write_challenge(scheme, out, |s| {
+    let est = if out.is_unbounded() { scheme.as_bytes().len() + params.iter().map(|p| p.name.len() + p.value.len() + 3 + 2 * usize::from(p.quoted)).sum::<usize>() } else { 0 };
+    write_challenge(scheme, out, est, |s| {
         for (i, &p) in params.iter().enumerate() {
-            write_auth_param::<true>(p, i == 0, s)?;
+            write_auth_param::<true, _>(p, i == 0, s)?;
         }
         Ok(())
     })
@@ -851,15 +847,13 @@ impl Challenge<'_> {
     #[inline(never)]
     fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, AuthError> {
         match self.payload {
-            AuthPayload::Empty => write_challenge(self.scheme, out, |_| Ok(())),
+            AuthPayload::Empty => write_challenge(self.scheme, out, 0, |_| Ok(())),
             AuthPayload::Token68(tok) => encode_challenge_token68_dyn(self.scheme, tok, out),
             AuthPayload::Params(iter) => {
-                if out.is_unbounded() {
-                    out.reserve(self.scheme.as_bytes().len() + 1 + iter.rest.len());
-                }
-                write_challenge(self.scheme, out, |s| {
+                let est = if out.is_unbounded() { self.scheme.as_bytes().len() + 1 + iter.rest.len() } else { 0 };
+                write_challenge(self.scheme, out, est, |s| {
                     for (i, p) in iter.enumerate() {
-                        write_auth_param::<false>(p?, i == 0, s)?;
+                        write_auth_param::<false, _>(p?, i == 0, s)?;
                     }
                     Ok(())
                 })

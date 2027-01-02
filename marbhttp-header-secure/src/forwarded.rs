@@ -295,11 +295,11 @@ fn scan_clean_comment(s: &[u8], i: usize) -> usize {
     crate::scan_clean_vchar_sp_3::<b'(', b')', b'\\'>(s, i)
 }
 #[inline]
-fn encode_raw_quoted(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+fn encode_raw_quoted<S: ByteSink>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
     write_raw_quoted(val, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, out)
 }
 #[inline]
-fn encode_param_val(val: &[u8], out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+fn encode_param_val<S: ByteSink>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
     if is_tchar(val) {
         Ok(out.try_extend_from_slice(val)?)
     } else {
@@ -456,9 +456,9 @@ impl<'a> ForwardedElement<'a> {
         Ok(())
     }
     #[inline(never)]
-    fn encode_into(&self, s: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+    fn encode_into<S: ByteSink>(&self, s: &mut S) -> Result<(), ForwardedError> {
         let mut wrote = false;
-        let mut sep = |s: &mut dyn ByteSink| -> Result<(), ForwardedError> {
+        let mut sep = |s: &mut S| -> Result<(), ForwardedError> {
             if wrote {
                 s.try_push(b';')?;
             }
@@ -520,7 +520,7 @@ pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<
     unescape_quoted_to_sink(raw, is_bad_ascii_qbyte, ForwardedError::InvalidSyntax, ForwardedError::InvalidSyntax, &mut crate::sink::DynSinkRef(out))
 }
 #[inline(never)]
-fn encode_node(node: Node<'_>, out: &mut dyn ByteSink) -> Result<(), ForwardedError> {
+fn encode_node<S: ByteSink>(node: Node<'_>, out: &mut S) -> Result<(), ForwardedError> {
     let needs_quote = matches!(node.id, NodeId::Ipv6(_)) || node.port.is_some();
     if needs_quote {
         out.try_push(b'"')?;
@@ -559,7 +559,8 @@ fn encode_node(node: Node<'_>, out: &mut dyn ByteSink) -> Result<(), ForwardedEr
 }
 #[inline]
 fn append_with_existing<'a>(
-    existing: Option<&'a [u8]>, out: &mut dyn ByteSink, mut step: impl FnMut(&'a [u8]) -> Result<Option<&'a [u8]>, ForwardedError>, write_new: impl FnOnce(&mut dyn ByteSink) -> Result<(), ForwardedError>,
+    existing: Option<&'a [u8]>, out: &mut dyn ByteSink, mut step: impl FnMut(&'a [u8]) -> Result<Option<&'a [u8]>, ForwardedError>,
+    write_new: impl FnOnce(&mut crate::sink::StageSink<'_, 128>) -> Result<(), ForwardedError>,
 ) -> Result<usize, ForwardedError> {
     let valid_existing = if let Some(trimmed) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
         let mut rem = trimmed;

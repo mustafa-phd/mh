@@ -97,11 +97,22 @@ pub const fn url_nopad_decoded_len(n: usize) -> Option<usize> {
 /// Constant-time decodes 16 standard Base64 characters into 12 bytes, accumulating invalid-byte masks into `err_acc`.
 #[inline(always)]
 pub fn decode_16(inp: &[u8; 16], out: &mut [u8; 12], err_acc: &mut [u8; 16]) {
+    let inp = core::hint::black_box(*inp);
     let mut v = [0u8; 16];
+    let mut e = [0u8; 16];
     for i in 0..16 {
-        let (val, e) = ct_val(inp[i]);
-        v[i] = val;
-        err_acc[i] |= e;
+        let b = inp[i];
+        let m_up = 0u8.wrapping_sub(u8::from(b.wrapping_sub(b'A') <= 25));
+        let m_lo = 0u8.wrapping_sub(u8::from(b.wrapping_sub(b'a') <= 25));
+        let m_dg = 0u8.wrapping_sub(u8::from(b.wrapping_sub(b'0') <= 9));
+        let m_pl = 0u8.wrapping_sub(u8::from(b == b'+'));
+        let m_sl = 0u8.wrapping_sub(u8::from(b == b'/'));
+        v[i] = (m_up & b.wrapping_sub(b'A')) | (m_lo & b.wrapping_sub(b'a' - 26)) | (m_dg & b.wrapping_add(4)) | (m_pl & 62) | (m_sl & 63);
+        e[i] = !(m_up | m_lo | m_dg | m_pl | m_sl);
+    }
+    let v = core::hint::black_box(v);
+    for i in 0..16 {
+        err_acc[i] |= e[i];
     }
     for q in 0..4 {
         decode_quad([v[q * 4], v[q * 4 + 1], v[q * 4 + 2], v[q * 4 + 3]], &mut out[q * 3..q * 3 + 3]);
@@ -118,9 +129,18 @@ pub fn encode_12(inp: &[u8; 12], out: &mut [u8; 16]) {
     for q in 0..4 {
         idx[q * 4..q * 4 + 4].copy_from_slice(&pack_3(inp[q * 3], inp[q * 3 + 1], inp[q * 3 + 2]));
     }
+    let idx = core::hint::black_box(idx);
+    let mut tmp = [0u8; 16];
     for i in 0..16 {
-        out[i] = ct_enc(idx[i]);
+        let x = idx[i] & 0x3F;
+        tmp[i] = x
+            .wrapping_add(65)
+            .wrapping_add(0u8.wrapping_sub(u8::from(x >= 26)) & 6)
+            .wrapping_sub(0u8.wrapping_sub(u8::from(x >= 52)) & 75)
+            .wrapping_sub(0u8.wrapping_sub(u8::from(x >= 62)) & 15)
+            .wrapping_add(0u8.wrapping_sub(u8::from(x == 63)) & 3);
     }
+    *out = core::hint::black_box(tmp);
 }
 /// Constant-time encodes complete 3-byte groups of `src` into `dst`, returning `(remaining_bytes, bytes_written)`.
 #[inline(never)]

@@ -762,6 +762,12 @@ pub const MAX_FRAME_HEADER_LEN: usize = 14;
 pub const DEFAULT_MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
 /// Default per-message payload limit for [`WsFrameConfig`] (64 MiB).
 pub const DEFAULT_MAX_MESSAGE_PAYLOAD: u64 = 64 * 1024 * 1024;
+/// Default maximum number of zero-byte continuation frames permitted per fragmented message (DoS guard).
+pub const DEFAULT_MAX_EMPTY_CONTINUATIONS: u32 = 64;
+/// Default maximum decompressed-to-compressed expansion ratio enforced by [`WsMessageDecompressor`] (`0` disables ratio enforcement).
+pub const DEFAULT_MAX_COMPRESSION_RATIO: u64 = 100;
+/// Default minimum decompressed byte floor before [`WsMessageDecompressor`] enforces compression-ratio limits (64 KiB).
+pub const DEFAULT_COMPRESSION_RATIO_FLOOR: u64 = 64 * 1024;
 doc_err_enum! {
     /// Error returned by RFC 6455 WebSocket wire framing, masking, or fragmentation validation.
     #[non_exhaustive]
@@ -778,6 +784,7 @@ doc_err_enum! {
         MaskedServerFrame => "Client received a masked frame from a server (RFC 6455 §5.1).", "masked server WebSocket frame";
         UnexpectedContinuation => "Received a Continuation frame without an active fragmented message.", "unexpected WebSocket continuation frame";
         ExpectedContinuation => "Received a new data frame while a fragmented message was still in progress.", "expected WebSocket continuation frame";
+        TooManyEmptyContinuations => "Fragmented message exceeded the configured cap on zero-byte continuation frames.", "too many empty WebSocket continuation frames";
         InvalidUtf8 => "Text frame or Close reason payload contained invalid UTF-8.", "invalid UTF-8 in WebSocket payload";
         InvalidClosePayload => "Close frame payload had length 1 or an invalid RFC 6455 §7.4.1 status code.", "invalid WebSocket close payload";
         CompressionFailed => "RFC 7692 `permessage-deflate` compression failed or did not end with sync-flush trailer.", "WebSocket permessage-deflate compression failed";
@@ -840,12 +847,16 @@ crate::doc_struct! {
         allow_rsv1: bool => "Whether RFC 7692 `permessage-deflate` (RSV1 on initial data frames) was negotiated.";
         max_frame_payload: u64 => "Maximum allowed payload size of a single frame in bytes.";
         max_message_payload: u64 => "Maximum allowed cumulative payload size of a fragmented message in bytes.";
+        max_empty_continuations: u32 => "Maximum allowed zero-byte continuation frames per fragmented message (default `64`).";
     }
 }
 impl WsFrameConfig {
     crate::pub_getters! {
         "Creates a strict configuration for `role` with RFC 7692 RSV1 disabled and default limits." =>
-            const fn new(role: WsRole) -> Self = Self { role, allow_rsv1: false, max_frame_payload: DEFAULT_MAX_FRAME_PAYLOAD, max_message_payload: DEFAULT_MAX_MESSAGE_PAYLOAD };
+            const fn new(role: WsRole) -> Self = Self {
+                role, allow_rsv1: false, max_frame_payload: DEFAULT_MAX_FRAME_PAYLOAD,
+                max_message_payload: DEFAULT_MAX_MESSAGE_PAYLOAD, max_empty_continuations: DEFAULT_MAX_EMPTY_CONTINUATIONS,
+            };
     }
     crate::const_setters! {
         /// Enables or disables RFC 7692 `permessage-deflate` RSV1 bit negotiation on initial data frames.
@@ -856,6 +867,8 @@ impl WsFrameConfig {
         with_max_frame_payload(limit: u64) => max_frame_payload = limit,
         /// Sets the maximum cumulative message payload size in bytes.
         with_max_message_payload(limit: u64) => max_message_payload = limit,
+        /// Sets the maximum number of zero-byte continuation frames permitted per fragmented message.
+        with_max_empty_continuations(limit: u32) => max_empty_continuations = limit,
     }
 }
 crate::doc_struct! {
@@ -893,6 +906,7 @@ impl FrameHeader {
         /// Sets or clears the 4-byte masking key.
         with_mask(mask: Option<[u8; 4]>) => mask = mask,
     }
+    #[inline]
     fn encode_to_buf(&self) -> Result<([u8; MAX_FRAME_HEADER_LEN], usize), WsFrameError> {
         ensure!(!self.rsv2 && !self.rsv3, WsFrameError::InvalidRsvBits);
         ensure!((self.payload_len >> 63) == 0, WsFrameError::PayloadLengthOverflow);
@@ -1115,6 +1129,7 @@ pub struct WsFrameDecoder {
     config: WsFrameConfig,
     active: ActiveMessage,
     message_bytes: u64,
+    empty_continuations: u32,
     text_utf8: Utf8Validator,
     close_state: CloseState,
 }
@@ -1122,7 +1137,7 @@ impl WsFrameDecoder {
     crate::pub_getters! {
         "Creates a new [`WsFrameDecoder`] from `config`." =>
             const fn new(config: WsFrameConfig) -> Self = Self {
-                config, active: ActiveMessage::None, message_bytes: 0, text_utf8: Utf8Validator::new(),
+                config, active: ActiveMessage::None, message_bytes: 0, empty_continuations: 0, text_utf8: Utf8Validator::new(),
                 close_state: CloseState { code_bytes: [0; 2], seen: 0, utf8: Utf8Validator::new() },
             };
         #[inline(always)] const config(&self) -> &WsFrameConfig => &self.config, "Returns the active [`WsFrameConfig`].";
@@ -1138,7 +1153,7 @@ impl WsFrameDecoder {
     }
     #[inline(always)]
     fn clear_message(&mut self) {
-        (self.active, self.message_bytes) = (ActiveMessage::None, 0);
+        (self.active, self.message_bytes, self.empty_continuations) = (ActiveMessage::None, 0, 0);
         self.text_utf8.reset();
     }
     /// Resets fragmentation and UTF-8 validation state while preserving configuration.
@@ -1171,7 +1186,7 @@ impl WsFrameDecoder {
             (ActiveMessage::Text { .. } | ActiveMessage::Binary { .. }, Opcode::Text | Opcode::Binary) => return Err(WsFrameError::ExpectedContinuation),
             (ActiveMessage::None, Opcode::Text | Opcode::Binary) => {
                 ensure!(hdr.payload_len <= self.config.max_message_payload, WsFrameError::PayloadTooLarge);
-                self.message_bytes = hdr.payload_len;
+                (self.message_bytes, self.empty_continuations) = (hdr.payload_len, 0);
                 self.active = if hdr.opcode == Opcode::Text {
                     self.text_utf8.reset();
                     ActiveMessage::Text { compressed: hdr.rsv1 }
@@ -1180,17 +1195,21 @@ impl WsFrameDecoder {
                 };
             }
             (ActiveMessage::Text { .. } | ActiveMessage::Binary { .. }, Opcode::Continuation) => {
-                let next_total = self.message_bytes.checked_add(hdr.payload_len).ok_or(WsFrameError::PayloadTooLarge)?;
-                ensure!(next_total <= self.config.max_message_payload, WsFrameError::PayloadTooLarge);
-                self.message_bytes = next_total;
+                if hdr.payload_len == 0 && !hdr.fin {
+                    ensure!(self.empty_continuations < self.config.max_empty_continuations, WsFrameError::TooManyEmptyContinuations);
+                    self.empty_continuations += 1;
+                } else {
+                    let next_total = self.message_bytes.checked_add(hdr.payload_len).ok_or(WsFrameError::PayloadTooLarge)?;
+                    ensure!(next_total <= self.config.max_message_payload, WsFrameError::PayloadTooLarge);
+                    self.message_bytes = next_total;
+                }
             }
             (_, Opcode::Close | Opcode::Ping | Opcode::Pong) => {}
         }
         if hdr.fin && hdr.payload_len == 0 {
-            if matches!(self.active, ActiveMessage::Text { compressed: false }) {
-                self.text_utf8.finish()?;
-            }
+            let utf8_res = if matches!(self.active, ActiveMessage::Text { compressed: false }) { self.text_utf8.finish() } else { Ok(()) };
             self.clear_message();
+            utf8_res?;
         }
         Ok(FrameHeaderStatus::Complete(hdr, consumed))
     }
@@ -1203,9 +1222,14 @@ impl WsFrameDecoder {
         }
         crate::ret_if!(header.opcode.is_control(), Ok(()));
         if matches!(self.active, ActiveMessage::Text { compressed: false }) {
-            self.text_utf8.push(chunk)?;
+            if let Err(e) = self.text_utf8.push(chunk) {
+                self.clear_message();
+                return Err(e);
+            }
             if header.fin && is_final_chunk {
-                self.text_utf8.finish()?;
+                let utf8_res = self.text_utf8.finish();
+                self.clear_message();
+                return utf8_res;
             }
         }
         if header.fin && is_final_chunk {
@@ -1256,16 +1280,31 @@ fn parse_window_bits(raw: &[u8]) -> Result<u8, PerMessageDeflateError> {
         _ => Err(PerMessageDeflateError::InvalidWindowBits),
     }
 }
-#[inline]
-fn write_window_bits<W: WsWriter + ?Sized>(w: &mut W, name: &[u8], bits: u8) -> Result<(), W::Err> {
-    w.push_bytes(b"; ")?;
-    w.push_bytes(name)?;
-    w.push_byte(b'=')?;
-    if bits < 10 {
-        w.push_byte(b'0' + bits)
-    } else {
-        w.push_bytes(&[b'1', b'0' + (bits - 10)])
-    }
+type WindowBitParams = (Option<&'static [u8]>, Option<&'static [u8]>);
+const SERVER_WINDOW_BITS_PARAMS: [&[u8]; 8] = [
+    b"; server_max_window_bits=8",
+    b"; server_max_window_bits=9",
+    b"; server_max_window_bits=10",
+    b"; server_max_window_bits=11",
+    b"; server_max_window_bits=12",
+    b"; server_max_window_bits=13",
+    b"; server_max_window_bits=14",
+    b"; server_max_window_bits=15",
+];
+const CLIENT_WINDOW_BITS_PARAMS: [&[u8]; 8] = [
+    b"; client_max_window_bits=8",
+    b"; client_max_window_bits=9",
+    b"; client_max_window_bits=10",
+    b"; client_max_window_bits=11",
+    b"; client_max_window_bits=12",
+    b"; client_max_window_bits=13",
+    b"; client_max_window_bits=14",
+    b"; client_max_window_bits=15",
+];
+#[inline(always)]
+fn window_bits_param(table: &'static [&'static [u8]; 8], bits: u8) -> Result<&'static [u8], PerMessageDeflateError> {
+    let idx = bits.checked_sub(MIN_WINDOW_BITS).filter(|&i| (i as usize) < table.len()).ok_or(PerMessageDeflateError::InvalidWindowBits)?;
+    Ok(table[idx as usize])
 }
 /// Client-offered RFC 7692 §7.1.2.2 `client_max_window_bits` state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1308,26 +1347,26 @@ impl PerMessageDeflateOffer {
         ensure!(ext.name == PERMESSAGE_DEFLATE, PerMessageDeflateError::NotPerMessageDeflate);
         let (mut offer, mut seen_mask) = (Self::new(), 0u8);
         for p in ext.params() {
-            match p.name {
-                b"server_no_context_takeover" => {
+            match (p.name.len(), p.name.first()) {
+                (26, Some(b's')) if p.name == b"server_no_context_takeover" => {
                     ensure!((seen_mask & 1) == 0, PerMessageDeflateError::DuplicateParameter);
                     ensure!(p.value.is_none(), PerMessageDeflateError::UnexpectedParameterValue);
                     seen_mask |= 1;
                     offer.server_no_context_takeover = true;
                 }
-                b"client_no_context_takeover" => {
+                (26, Some(b'c')) if p.name == b"client_no_context_takeover" => {
                     ensure!((seen_mask & 2) == 0, PerMessageDeflateError::DuplicateParameter);
                     ensure!(p.value.is_none(), PerMessageDeflateError::UnexpectedParameterValue);
                     seen_mask |= 2;
                     offer.client_no_context_takeover = true;
                 }
-                b"server_max_window_bits" => {
+                (22, Some(b's')) if p.name == b"server_max_window_bits" => {
                     ensure!((seen_mask & 4) == 0, PerMessageDeflateError::DuplicateParameter);
                     let val = p.value.ok_or(PerMessageDeflateError::MissingParameterValue)?;
                     seen_mask |= 4;
                     offer.server_max_window_bits = Some(parse_window_bits(val)?);
                 }
-                b"client_max_window_bits" => {
+                (22, Some(b'c')) if p.name == b"client_max_window_bits" => {
                     ensure!((seen_mask & 8) == 0, PerMessageDeflateError::DuplicateParameter);
                     seen_mask |= 8;
                     offer.client_max_window_bits = match p.value {
@@ -1341,7 +1380,7 @@ impl PerMessageDeflateOffer {
         Ok(offer)
     }
     #[inline]
-    fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
+    fn write_to_validated<W: WsWriter + ?Sized>(&self, swb: Option<&'static [u8]>, cwb: Option<&'static [u8]>, w: &mut W) -> Result<(), W::Err> {
         w.push_bytes(PERMESSAGE_DEFLATE)?;
         if self.server_no_context_takeover {
             w.push_bytes(b"; server_no_context_takeover")?;
@@ -1349,30 +1388,42 @@ impl PerMessageDeflateOffer {
         if self.client_no_context_takeover {
             w.push_bytes(b"; client_no_context_takeover")?;
         }
-        if let Some(bits) = self.server_max_window_bits {
-            write_window_bits(w, b"server_max_window_bits", bits)?;
+        if let Some(param) = swb {
+            w.push_bytes(param)?;
         }
-        match self.client_max_window_bits {
-            ClientMaxWindowBits::Unspecified => {}
-            ClientMaxWindowBits::Negotiable => w.push_bytes(b"; client_max_window_bits")?,
-            ClientMaxWindowBits::Bits(bits) => write_window_bits(w, b"client_max_window_bits", bits)?,
+        if let Some(param) = cwb {
+            w.push_bytes(param)?;
         }
         Ok(())
     }
+    #[inline]
+    fn validated_window_params(&self) -> Result<WindowBitParams, PerMessageDeflateError> {
+        let swb = match self.server_max_window_bits {
+            Some(bits) => Some(window_bits_param(&SERVER_WINDOW_BITS_PARAMS, bits)?),
+            None => None,
+        };
+        let cwb = match self.client_max_window_bits {
+            ClientMaxWindowBits::Unspecified => None,
+            ClientMaxWindowBits::Negotiable => Some(b"; client_max_window_bits".as_slice()),
+            ClientMaxWindowBits::Bits(bits) => Some(window_bits_param(&CLIENT_WINDOW_BITS_PARAMS, bits)?),
+        };
+        Ok((swb, cwb))
+    }
     /// Validates window-bit bounds and transactionally encodes this client offer into `out`.
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, PerMessageDeflateError> {
-        if let Some(bits) = self.server_max_window_bits {
-            ensure!(is_valid_window_bits(bits), PerMessageDeflateError::InvalidWindowBits);
-        }
-        if let ClientMaxWindowBits::Bits(bits) = self.client_max_window_bits {
-            ensure!(is_valid_window_bits(bits), PerMessageDeflateError::InvalidWindowBits);
-        }
-        Ok(write_atomic(out, |s| self.write_to(s))?)
+        let (swb, cwb) = self.validated_window_params()?;
+        Ok(write_atomic(out, |s| self.write_to_validated(swb, cwb, s))?)
     }
 }
 impl fmt::Display for PerMessageDeflateOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write_to(&mut FmtWsWriter(f))
+        let swb = self.server_max_window_bits.and_then(|bits| window_bits_param(&SERVER_WINDOW_BITS_PARAMS, bits).ok());
+        let cwb = match self.client_max_window_bits {
+            ClientMaxWindowBits::Unspecified => None,
+            ClientMaxWindowBits::Negotiable => Some(b"; client_max_window_bits".as_slice()),
+            ClientMaxWindowBits::Bits(bits) => window_bits_param(&CLIENT_WINDOW_BITS_PARAMS, bits).ok(),
+        };
+        self.write_to_validated(swb, cwb, &mut FmtWsWriter(f))
     }
 }
 crate::doc_struct! {
@@ -1543,7 +1594,7 @@ impl PerMessageDeflateConfig {
         None
     }
     #[inline]
-    fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
+    fn write_to_validated<W: WsWriter + ?Sized>(&self, swb: Option<&'static [u8]>, cwb: Option<&'static [u8]>, w: &mut W) -> Result<(), W::Err> {
         w.push_bytes(PERMESSAGE_DEFLATE)?;
         if self.server_no_context_takeover {
             w.push_bytes(b"; server_no_context_takeover")?;
@@ -1551,28 +1602,37 @@ impl PerMessageDeflateConfig {
         if self.client_no_context_takeover {
             w.push_bytes(b"; client_no_context_takeover")?;
         }
-        if let Some(bits) = self.server_max_window_bits {
-            write_window_bits(w, b"server_max_window_bits", bits)?;
+        if let Some(param) = swb {
+            w.push_bytes(param)?;
         }
-        if let Some(bits) = self.client_max_window_bits {
-            write_window_bits(w, b"client_max_window_bits", bits)?;
+        if let Some(param) = cwb {
+            w.push_bytes(param)?;
         }
         Ok(())
     }
+    #[inline]
+    fn validated_window_params(&self) -> Result<WindowBitParams, PerMessageDeflateError> {
+        let swb = match self.server_max_window_bits {
+            Some(bits) => Some(window_bits_param(&SERVER_WINDOW_BITS_PARAMS, bits)?),
+            None => None,
+        };
+        let cwb = match self.client_max_window_bits {
+            Some(bits) => Some(window_bits_param(&CLIENT_WINDOW_BITS_PARAMS, bits)?),
+            None => None,
+        };
+        Ok((swb, cwb))
+    }
     /// Validates window-bit bounds and transactionally encodes this negotiated response into `out`.
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, PerMessageDeflateError> {
-        if let Some(bits) = self.server_max_window_bits {
-            ensure!(is_valid_window_bits(bits), PerMessageDeflateError::InvalidWindowBits);
-        }
-        if let Some(bits) = self.client_max_window_bits {
-            ensure!(is_valid_window_bits(bits), PerMessageDeflateError::InvalidWindowBits);
-        }
-        Ok(write_atomic(out, |s| self.write_to(s))?)
+        let (swb, cwb) = self.validated_window_params()?;
+        Ok(write_atomic(out, |s| self.write_to_validated(swb, cwb, s))?)
     }
 }
 impl fmt::Display for PerMessageDeflateConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write_to(&mut FmtWsWriter(f))
+        let swb = self.server_max_window_bits.and_then(|bits| window_bits_param(&SERVER_WINDOW_BITS_PARAMS, bits).ok());
+        let cwb = self.client_max_window_bits.and_then(|bits| window_bits_param(&CLIENT_WINDOW_BITS_PARAMS, bits).ok());
+        self.write_to_validated(swb, cwb, &mut FmtWsWriter(f))
     }
 }
 /// Strips the RFC 7692 §7.2.1 trailing `0x00, 0x00, 0xFF, 0xFF` SYNC_FLUSH octets from `buf`, returning `None` if absent.
@@ -1660,6 +1720,7 @@ impl<S: ByteSink + ?Sized> ByteSink for TailStripSink<'_, S> {
         if len >= base {
             self.tail_len = (len - base).min(self.tail_len);
         } else {
+            self.written = self.written.saturating_sub(base - len);
             self.inner.truncate(len);
             self.tail_len = 0;
         }
@@ -1747,6 +1808,7 @@ impl<C: WsDeflateCompressor> WsMessageCompressor<C> {
     /// Compresses a complete data message in one shot, stripping [`DEFLATE_TRAILER`] and resetting context if configured.
     pub fn compress_message<S: ByteSink + ?Sized>(&mut self, opcode: Opcode, payload: &[u8], out: &mut S) -> Result<usize, WsFrameError> {
         ensure!(matches!(opcode, Opcode::Text | Opcode::Binary), WsFrameError::InvalidOpcode);
+        ensure!(!self.active, WsFrameError::ExpectedContinuation);
         let mut sink = TailStripSink::new(out);
         let res = self.compressor.compress_chunk(payload, &mut sink).and_then(|()| self.compressor.finish_message(&mut sink)).and_then(|()| sink.finish_strip());
         if self.no_context_takeover {
@@ -1800,7 +1862,10 @@ pub struct WsMessageDecompressor<D> {
     decompressor: D,
     no_context_takeover: bool,
     max_message_payload: u64,
+    max_compression_ratio: u64,
+    compression_ratio_floor: u64,
     active_opcode: Option<Opcode>,
+    compressed_bytes: u64,
     decompressed_bytes: u64,
     utf8: Utf8Validator,
 }
@@ -1808,16 +1873,34 @@ impl<D: WsDeflateDecompressor> WsMessageDecompressor<D> {
     /// Creates a new message decompressor with explicit `no_context_takeover` and decompressed payload limit.
     #[inline]
     pub const fn new(decompressor: D, no_context_takeover: bool, max_message_payload: u64) -> Self {
-        Self { decompressor, no_context_takeover, max_message_payload, active_opcode: None, decompressed_bytes: 0, utf8: Utf8Validator::new() }
+        Self {
+            decompressor,
+            no_context_takeover,
+            max_message_payload,
+            max_compression_ratio: DEFAULT_MAX_COMPRESSION_RATIO,
+            compression_ratio_floor: DEFAULT_COMPRESSION_RATIO_FLOOR,
+            active_opcode: None,
+            compressed_bytes: 0,
+            decompressed_bytes: 0,
+            utf8: Utf8Validator::new(),
+        }
     }
     /// Creates a new message decompressor configured from a negotiated [`PerMessageDeflateConfig`], [`WsRole`], and payload limit.
     #[inline]
     pub const fn for_role(decompressor: D, config: &PerMessageDeflateConfig, role: WsRole, max_message_payload: u64) -> Self {
         Self::new(decompressor, config.no_context_takeover_for_receiver(role), max_message_payload)
     }
+    crate::const_setters! {
+        /// Sets the maximum decompressed-to-compressed expansion ratio (`0` disables ratio enforcement).
+        with_max_compression_ratio(ratio: u64) => max_compression_ratio = ratio,
+        /// Sets the minimum decompressed byte floor before expansion-ratio limits are enforced.
+        with_compression_ratio_floor(floor: u64) => compression_ratio_floor = floor,
+    }
     crate::pub_getters! {
         #[inline(always)] const no_context_takeover(&self) -> bool => self.no_context_takeover, "Returns `true` if the decompressor resets its LZ77 context after each message.";
         #[inline(always)] const max_message_payload(&self) -> u64 => self.max_message_payload, "Returns the configured maximum decompressed payload size in bytes.";
+        #[inline(always)] const max_compression_ratio(&self) -> u64 => self.max_compression_ratio, "Returns the configured maximum decompressed-to-compressed expansion ratio (`0` if disabled).";
+        #[inline(always)] const compression_ratio_floor(&self) -> u64 => self.compression_ratio_floor, "Returns the minimum decompressed byte floor before expansion-ratio limits are enforced.";
         #[inline(always)] const decompressed_bytes(&self) -> u64 => self.decompressed_bytes, "Returns the number of decompressed bytes emitted for the current message.";
         #[inline(always)] const inner(&self) -> &D => &self.decompressor, "Returns a shared reference to the underlying [`WsDeflateDecompressor`].";
     }
@@ -1826,9 +1909,24 @@ impl<D: WsDeflateDecompressor> WsMessageDecompressor<D> {
     pub const fn inner_mut(&mut self) -> &mut D {
         &mut self.decompressor
     }
+    #[inline(always)]
+    const fn effective_output_cap(&self) -> u64 {
+        if self.max_compression_ratio == 0 {
+            self.max_message_payload
+        } else {
+            let by_ratio = self.compressed_bytes.saturating_mul(self.max_compression_ratio);
+            let with_floor = if by_ratio > self.compression_ratio_floor { by_ratio } else { self.compression_ratio_floor };
+            if with_floor < self.max_message_payload {
+                with_floor
+            } else {
+                self.max_message_payload
+            }
+        }
+    }
     #[inline]
     fn clear_active(&mut self) {
         self.active_opcode = None;
+        self.compressed_bytes = 0;
         self.decompressed_bytes = 0;
         self.utf8.reset();
     }
@@ -1844,14 +1942,16 @@ impl<D: WsDeflateDecompressor> WsMessageDecompressor<D> {
         ensure!(matches!(opcode, Opcode::Text | Opcode::Binary), WsFrameError::InvalidOpcode);
         ensure!(self.active_opcode.is_none(), WsFrameError::ExpectedContinuation);
         self.active_opcode = Some(opcode);
+        self.compressed_bytes = 0;
         self.decompressed_bytes = 0;
         self.utf8.reset();
         Ok(())
     }
-    /// Decompresses the next compressed fragment chunk into `out`, enforcing `max_message_payload` and UTF-8 for `Opcode::Text`.
+    /// Decompresses the next compressed fragment chunk into `out`, enforcing `max_message_payload`, expansion-ratio guards, and UTF-8 for `Opcode::Text`.
     pub fn push_chunk<S: ByteSink + ?Sized>(&mut self, compressed: &[u8], out: &mut S) -> Result<usize, WsFrameError> {
         let opcode = self.active_opcode.ok_or(WsFrameError::UnexpectedContinuation)?;
-        let remaining = self.max_message_payload.saturating_sub(self.decompressed_bytes);
+        self.compressed_bytes = self.compressed_bytes.saturating_add(compressed.len() as u64);
+        let remaining = self.effective_output_cap().saturating_sub(self.decompressed_bytes);
         let mut sink = BoundedUtf8Sink { inner: out, utf8: (opcode == Opcode::Text).then_some(&mut self.utf8), remaining, written: 0, err: None };
         let res = self.decompressor.decompress_chunk(compressed, &mut sink);
         let written = sink.written;
@@ -1876,7 +1976,7 @@ impl<D: WsDeflateDecompressor> WsMessageDecompressor<D> {
     /// Appends [`DEFLATE_TRAILER`], finalizes decompression and UTF-8 validation, resets context if required, and returns total bytes written.
     pub fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, WsFrameError> {
         let opcode = self.active_opcode.ok_or(WsFrameError::UnexpectedContinuation)?;
-        let remaining = self.max_message_payload.saturating_sub(self.decompressed_bytes);
+        let remaining = self.effective_output_cap().saturating_sub(self.decompressed_bytes);
         let mut sink = BoundedUtf8Sink { inner: out, utf8: (opcode == Opcode::Text).then_some(&mut self.utf8), remaining, written: 0, err: None };
         let res = self.decompressor.decompress_chunk(&DEFLATE_TRAILER, &mut sink).and_then(|()| self.decompressor.finish_message(&mut sink));
         let written = sink.written;
