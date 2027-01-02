@@ -422,3 +422,216 @@ fn tokio_h2_client_pool_altsvc_eviction_origin_edge_cases_and_dial_error() {
         assert_eq!(stats.mux_connections, 0);
     });
 }
+
+#[test]
+fn tokio_h2_stream_error_isolation_keeps_connection_alive() {
+    block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(65_536);
+        let (server_handle, mut accept, server_conn) = TokioH2Driver::new(server_io, H2Config::new()).split_server();
+        let server_task = tokio::spawn(server_conn);
+        let (client_handle, client_conn) = TokioH2Driver::new(client_io, H2Config::new().with_role(H2Role::Client)).split();
+        let client_task = tokio::spawn(client_conn);
+
+        // Open stream 1 with content-length: 1 and violate it with 4 bytes (stream error), then open healthy stream 3.
+        let (mut send1, recv1) =
+            client_handle.send_request(&[(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"iso.example"), (b":path", b"/bad"), (b"content-length", b"1")], false).await.unwrap();
+        let _ = send1.send_data(b"1234", true).await;
+
+        let (send3, mut recv3) = client_handle.send_request(&[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"iso.example"), (b":path", b"/ok")], true).await.unwrap();
+        let _ = send3.available_send_window().await;
+
+        let mut served_ok = false;
+        while let Some(mut req) = accept.accept_request().await {
+            if req.headers.iter().any(|(n, v)| n == b":path" && v == b"/ok") {
+                req.send.send_response(&[(b":status".as_slice(), b"200".as_slice())], false).await.unwrap();
+                req.send.send_data(b"alive", true).await.unwrap();
+                served_ok = true;
+                break;
+            }
+        }
+        assert!(served_ok);
+
+        let mut body = Vec::new();
+        while let Some(Ok(ev)) = recv3.recv_event().await {
+            if let TokioH2Event::Data { data, end_stream, .. } = ev {
+                body.extend_from_slice(&data);
+                if end_stream {
+                    break;
+                }
+            }
+        }
+        assert_eq!(body, b"alive");
+        drop(recv1);
+        drop(client_handle);
+        drop(server_handle);
+        drop(accept);
+        let _ = client_task.await;
+        let _ = server_task.await;
+    });
+}
+
+#[test]
+fn tokio_h2_hol_free_slow_stream_and_flow_control_handle() {
+    block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(65_536);
+        let (server_handle, mut accept, server_conn) = TokioH2Driver::new(server_io, H2Config::new()).with_max_write_buf(128 * 1024).split_server();
+        let server_task = tokio::spawn(server_conn);
+        let (client_handle, client_conn) = TokioH2Driver::new(client_io, H2Config::new().with_role(H2Role::Client)).with_max_write_buf(128 * 1024).split();
+        let client_task = tokio::spawn(client_conn);
+
+        // Open stream 1 (never drained by client -> slow consumer) and stream 3 (actively drained).
+        let (_send1, _recv1) = client_handle.send_request(&[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"hol.example"), (b":path", b"/slow")], true).await.unwrap();
+        let (mut send3, mut recv3) = client_handle.send_request(&[(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"hol.example"), (b":path", b"/fast")], false).await.unwrap();
+        let cap = send3.reserve_capacity(5).await.unwrap();
+        assert!(cap >= 5);
+        send3.send_data_owned(b"hello".to_vec(), true).await.unwrap();
+        let fc = recv3.capacity_handle();
+        fc.release_capacity(0).await.unwrap();
+
+        let srv_responder = tokio::spawn(async move {
+            let mut got_fast_end = false;
+            while let Some(mut req) = accept.accept_request().await {
+                if req.headers.iter().any(|(n, v)| n == b":path" && v == b"/slow") {
+                    req.send.send_response(&[(b":status".as_slice(), b"200".as_slice())], false).await.unwrap();
+                    for _ in 0..40 {
+                        req.send.send_data(&[b's'; 64], false).await.unwrap();
+                    }
+                } else if req.headers.iter().any(|(n, v)| n == b":path" && v == b"/fast") {
+                    while let Some(Ok(ev)) = req.recv.recv_event().await {
+                        if matches!(ev, TokioH2Event::Data { end_stream: true, .. }) {
+                            req.send.send_response(&[(b":status".as_slice(), b"200".as_slice())], false).await.unwrap();
+                            req.send.send_data(b"fast-ok", true).await.unwrap();
+                            got_fast_end = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            assert!(got_fast_end);
+            drop(server_handle);
+        });
+
+        let mut fast_body = Vec::new();
+        while let Some(Ok(ev)) = recv3.recv_event().await {
+            if let TokioH2Event::Data { data, end_stream, .. } = ev {
+                fast_body.extend_from_slice(&data);
+                if end_stream {
+                    break;
+                }
+            }
+        }
+        assert_eq!(fast_body, b"fast-ok");
+        srv_responder.await.unwrap();
+        drop(_recv1);
+        drop(client_handle);
+        let _ = client_task.await;
+        let _ = server_task.await;
+    });
+}
+
+#[test]
+fn tokio_h2_pool_sni_isolation_and_draining_liveness() {
+    block_on(async {
+        let pool: TokioH2ClientPool<marbhttp_h2::TokioH2Handle> = TokioH2ClientPool::new(PoolConfig::new(), AltSvcCacheConfig::new());
+        let origin = OriginKey::new(b"https", b"pool.example", 443);
+        let key_a = TokioH2ClientPool::<marbhttp_h2::TokioH2Handle>::pool_key(origin.clone(), Some(b"sni-a.example"), 1);
+        let key_b = TokioH2ClientPool::<marbhttp_h2::TokioH2Handle>::pool_key(origin, Some(b"sni-b.example"), 1);
+        assert_ne!(key_a, key_b);
+
+        let (c1, s1) = tokio::io::duplex(16_384);
+        let (h1, d1) = TokioH2Driver::new(c1, H2Config::new().with_role(H2Role::Client)).split();
+        let t1 = tokio::spawn(d1);
+        let (_sh1, sd1) = TokioH2Driver::new(s1, H2Config::new()).split();
+        let st1 = tokio::spawn(sd1);
+
+        assert_eq!(h1.liveness(), marbhttp_header_secure::pool::MuxLiveness::Alive);
+        let (id1, got1) = pool.acquire_or_dial_h2(&key_a, 8, || async { Ok::<_, &'static str>(h1.clone()) }).await.unwrap();
+        assert_eq!(got1.liveness(), marbhttp_header_secure::pool::MuxLiveness::Alive);
+        // Open an active stream so GOAWAY transitions conn 1 to Draining (not immediately Dead).
+        let (_hold_send, _hold_recv) = got1.send_request(&[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"pool.example"), (b":path", b"/hold")], false).await.unwrap();
+        got1.goaway(ErrorCode::NoError, &[]).await.unwrap();
+        assert_eq!(got1.liveness(), marbhttp_header_secure::pool::MuxLiveness::Draining);
+
+        // Next acquire_or_dial_h2 must NOT reuse the draining handle; it must dial a fresh connection.
+        let (c2, s2) = tokio::io::duplex(16_384);
+        let (h2, d2) = TokioH2Driver::new(c2, H2Config::new().with_role(H2Role::Client)).split();
+        let t2 = tokio::spawn(d2);
+        let (_sh2, sd2) = TokioH2Driver::new(s2, H2Config::new()).split();
+        let st2 = tokio::spawn(sd2);
+        let (id2, got2) = pool.acquire_or_dial_h2(&key_a, 8, || async { Ok::<_, &'static str>(h2.clone()) }).await.unwrap();
+        assert_ne!(id1, id2);
+        assert_eq!(got2.liveness(), marbhttp_header_secure::pool::MuxLiveness::Alive);
+
+        pool.release_stream(id1);
+        pool.release_stream(id2);
+        drop((pool, _hold_send, _hold_recv, got1, got2, h1, h2));
+        let _ = (t1.await, st1.await, t2.await, st2.await);
+    });
+}
+
+#[test]
+fn tokio_h2_extended_features_priority_425_capsule_and_h2c_upgrade() {
+    block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(65_536);
+        let srv_cfg = H2Config::new().with_enable_connect_protocol(true).with_wt_max_sessions(4);
+        let cli_cfg = H2Config::new().with_role(H2Role::Client).with_enable_connect_protocol(true).with_wt_max_sessions(4);
+        let (server_handle, mut accept, server_conn) = TokioH2Driver::new(server_io, srv_cfg).split_server();
+        let server_task = tokio::spawn(server_conn);
+        let (client_handle, client_conn) = TokioH2Driver::new(client_io, cli_cfg).split();
+        let client_task = tokio::spawn(client_conn);
+
+        let srv_task = tokio::spawn(async move {
+            while let Some(mut req) = accept.accept_request().await {
+                if req.headers.iter().any(|(n, v)| n == b":path" && v == b"/early") {
+                    server_handle.send_too_early(req.stream_id).await.unwrap();
+                } else {
+                    req.send.send_response(&[(b":status".as_slice(), b"200".as_slice())], false).await.unwrap();
+                    while let Some(Ok(ev)) = req.recv.recv_event().await {
+                        if matches!(ev, TokioH2Event::Data { end_stream: true, .. }) {
+                            break;
+                        }
+                    }
+                    server_handle.send_capsule(req.stream_id, 0, b"pong", true).await.unwrap();
+                    break;
+                }
+            }
+            drop(server_handle);
+        });
+
+        let (_s1, mut r1) = client_handle.send_request(&[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"ext.example"), (b":path", b"/early")], true).await.unwrap();
+        let mut saw_425 = false;
+        while let Some(Ok(ev)) = r1.recv_event().await {
+            if let TokioH2Event::ResponseHeaders { headers, .. } = ev {
+                saw_425 = headers.iter().any(|(n, v)| n == b":status" && v == b"425");
+                break;
+            }
+        }
+        assert!(saw_425);
+
+        client_handle.send_priority_update(false, 3, b"u=1, i").await.unwrap();
+        let (ec_send, mut ec_recv) = client_handle.open_extended_connect(b"websocket", b"https", b"ext.example", b"/ws", &[]).await.unwrap();
+        client_handle.send_capsule(ec_send.stream_id(), 0, b"ping", true).await.unwrap();
+        let mut got_capsule = Vec::new();
+        while let Some(Ok(ev)) = ec_recv.recv_event().await {
+            if let TokioH2Event::Data { data, end_stream, .. } = ev {
+                got_capsule.extend_from_slice(&data);
+                if end_stream {
+                    break;
+                }
+            }
+        }
+        assert!(!got_capsule.is_empty());
+        srv_task.await.unwrap();
+        drop(client_handle);
+        let _ = (client_task.await, server_task.await);
+
+        // Verify h2c upgrade entry points construct cleanly.
+        let upgrade_req = b"GET /h2c HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAgAA\r\n\r\n";
+        let (c_io, s_io) = tokio::io::duplex(16_384);
+        let (_s_drv, head, consumed) = TokioH2Driver::from_h2c_upgrade(s_io, H2Config::new(), upgrade_req).unwrap();
+        assert_eq!(consumed, upgrade_req.len());
+        assert!(head.header_count >= 4);
+        let _c_drv = TokioH2Driver::from_client_h2c_upgrade(c_io, H2Config::new().with_role(H2Role::Client)).unwrap();
+    });
+}

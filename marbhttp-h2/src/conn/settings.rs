@@ -115,7 +115,7 @@ impl H2Connection {
     pub(crate) fn send_settings_dyn(&mut self, settings: &[Setting], out: &mut dyn ByteSink) -> Result<usize, H2Error> {
         self.check_send_settings_limits(settings.len())?;
         let (role, mut enable_connect, mut no_prio, mut pending) = (self.config.role, self.config.enable_connect_protocol, self.opt_bool_flag(F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL), PendingLocalSettings::default());
-        let written = encode_settings_parts_with_dyn(settings, &[], out, &mut |s| {
+        for &s in settings {
             s.validate()?;
             match s.id {
                 SettingId::EnablePush => {
@@ -133,8 +133,16 @@ impl H2Connection {
                 SettingId::InitialWindowSize => pending.initial_window_size = Some(pending.initial_window_size.map_or((s.value, s.value, s.value), |(lo, hi, _)| (lo.min(s.value), hi.max(s.value), s.value))),
                 _ => {}
             }
-            Ok(())
-        })?;
+        }
+        if let Some((lo, hi, _)) = pending.initial_window_size
+            && !self.streams.is_empty()
+        {
+            let cur_iws = self.active_initial_window_size();
+            if lo != cur_iws || hi != cur_iws {
+                self.check_stream_windows((lo as i64) - (cur_iws as i64), (hi as i64) - (cur_iws as i64), true)?;
+            }
+        }
+        let written = encode_settings_parts_with_dyn(settings, &[], out, &mut |_| Ok(()))?;
         (self.config.enable_connect_protocol, self.config.header_security.allow_extended_connect) = (enable_connect, enable_connect);
         self.set_opt_bool_flag(F_LOC_NO_PRIO_SET, F_LOC_NO_PRIO_VAL, no_prio);
         self.config.no_rfc7540_priorities = no_prio.unwrap_or(self.config.no_rfc7540_priorities);
@@ -238,8 +246,9 @@ impl H2Connection {
         })
     }
     pub(super) fn check_stream_windows(&self, d_lo: i64, d_hi: i64, recv: bool) -> Result<(), H2Error> {
-        if let Some((lo, hi)) = self.streams.window_bounds(recv) {
-            ensure!((hi as i64) + d_hi <= MAX_WINDOW_SIZE as i64 && (lo as i64) + d_lo >= i32::MIN as i64, H2Error::WindowOverflow);
+        let bounds = if recv { self.streams.recv_window_bounds(self.active_initial_window_size()) } else { self.streams.window_bounds(false).map(|(lo, hi)| (lo as i64, hi as i64)) };
+        if let Some((lo, hi)) = bounds {
+            ensure!(hi + d_hi <= MAX_WINDOW_SIZE as i64 && lo + d_lo >= i32::MIN as i64, H2Error::WindowOverflow);
         }
         Ok(())
     }
@@ -279,19 +288,18 @@ impl H2Connection {
         self.remote_header_table_size = fin_u32;
     }
     pub(super) fn apply_acked_local_settings(&mut self) -> Result<(), H2Error> {
-        let acked = self.cold.as_deref().and_then(|c| c.pending_local_settings.front().copied()).ok_or(H2Error::ProtocolError)?;
+        let acked = self.cold.as_deref_mut().and_then(|c| c.pending_local_settings.pop_front()).ok_or(H2Error::ProtocolError)?;
+        if let Some(c) = self.cold.as_deref_mut()
+            && let Some(t) = c.timers.as_deref_mut()
+        {
+            t.settings_deadline_us = t.last_now_us.filter(|_| !c.pending_local_settings.is_empty() && self.config.settings_ack_timeout_us > 0).map(|now| now.saturating_add(self.config.settings_ack_timeout_us));
+        }
         let cur_iws = self.active_initial_window_size();
         if let Some((lo, hi, _)) = acked.initial_window_size
             && !self.streams.is_empty()
             && (lo != cur_iws || hi != cur_iws)
         {
             self.check_stream_windows((lo as i64) - (cur_iws as i64), (hi as i64) - (cur_iws as i64), true)?;
-        }
-        if let Some(c) = self.cold.as_deref_mut() {
-            c.pending_local_settings.pop_front();
-            if let Some(t) = c.timers.as_deref_mut() {
-                t.settings_deadline_us = t.last_now_us.filter(|_| !c.pending_local_settings.is_empty() && self.config.settings_ack_timeout_us > 0).map(|now| now.saturating_add(self.config.settings_ack_timeout_us));
-            }
         }
         if self.config.role == H2Role::Client
             && let Some(ep) = acked.enable_push

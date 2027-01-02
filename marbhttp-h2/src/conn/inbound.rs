@@ -254,7 +254,7 @@ impl H2Connection {
                 }
                 Ok(w)
             }
-            PendingReply::RstStreamAndConnWindowUpdate(stream_id, error_code) => self.emit_rst_and_conn_window_update(stream_id, error_code, out),
+            PendingReply::RstStreamAndConnWindowUpdate(stream_id, error_code) => self.emit_rst_and_conn_window_update(stream_id, error_code, !queued, out),
             PendingReply::GoAway(last_stream_id, error_code, debug_data) => {
                 if queued
                     && self.local_goaway_last_stream_id != GOAWAY_NONE
@@ -302,6 +302,7 @@ impl H2Connection {
             } else {
                 c.pending_replies.push_back(reply)
             }
+            self.disarm_goaway_timers(last_stream_id);
             return Ok(());
         }
         let c = self.cold_mut();
@@ -561,7 +562,7 @@ impl H2Connection {
                         && let Some(now) = t.last_now_us
                     {
                         if t.reset_ping_strikes {
-                            (t.ping_strikes, t.reset_ping_strikes) = (0, false);
+                            (t.ping_strikes, t.reset_ping_strikes, t.last_peer_ping_us) = (0, false, None);
                         }
                         if let Some(last) = t.last_peer_ping_us
                             && now.saturating_sub(last) < min_int

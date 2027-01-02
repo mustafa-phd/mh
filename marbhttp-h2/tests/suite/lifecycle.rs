@@ -49,9 +49,10 @@ fn ping_strike_outbound_headers_data_reset_and_bounded_sink_and_bypass() {
     ping_at(&mut srv, 3_000_000, 3, &mut out);
     srv.send_data(1, b"ok", false, &mut out).unwrap();
     ping_at(&mut srv, 4_000_000, 4, &mut out);
+    ping_at(&mut srv, 5_000_000, 5, &mut out);
 
-    srv.record_activity(5_000_000);
-    let fe = srv.feed_frame_into(&ping_f(false, [5; 8]), &mut SliceSink::new(&mut [0u8; 20])).unwrap_err();
+    srv.record_activity(6_000_000);
+    let fe = srv.feed_frame_into(&ping_f(false, [6; 8]), &mut SliceSink::new(&mut [0u8; 20])).unwrap_err();
     assert_eq!((fe.error, fe.written), (H2Error::PingStrikeLimitExceeded, 0));
     out.clear();
     assert_eq!(srv.drain_pending_into(&mut out), Ok(31));
@@ -208,4 +209,65 @@ fn custom_window_update_threshold_is_preserved_across_resize() {
     assert_eq!(conn.config().window_update_threshold, 4096);
     conn.set_conn_recv_window_target(65_535, &mut wire).unwrap();
     assert_eq!(conn.config().window_update_threshold, 4096);
+}
+
+#[test]
+fn ping_strike_reset_clears_last_peer_ping_timestamp() {
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_keep_alive_min_ping_interval_us(300_000_000).with_keep_alive_max_ping_strikes(0));
+    srv.feed_frame(&req_f(1, b"GET", b"/", false)).unwrap();
+    let mut out = Vec::new();
+    ping_at(&mut srv, 1_000_000, 1, &mut out);
+    srv.send_response(1, STATUS_200, false, &mut out).unwrap();
+    // Immediately after outbound activity resets strikes, the next PING must establish a fresh baseline with 0 strikes.
+    ping_at(&mut srv, 1_000_001, 2, &mut out);
+    srv.record_activity(1_000_002);
+    let err = srv.feed_frame_into(&ping_f(false, [3; 8]), &mut out).unwrap_err();
+    assert_eq!(err.error, H2Error::PingStrikeLimitExceeded);
+}
+
+#[test]
+fn queued_rst_and_conn_window_update_does_not_double_count_local_reset() {
+    let mut srv = super::common::srv_cfg(super::common::h2_cfg().with_max_local_reset_streams(2));
+    let mut out = Vec::new();
+    srv.feed_frame_into(&req_f(1, b"POST", b"/a", false), &mut out).unwrap();
+    let mut enc = marbhttp_h2::HpackEncoder::default();
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/b"), (b"content-length", b"1")], &mut blk);
+    srv.feed_frame_into(&crate::hdr_f(3, false, true, &blk), &mut out).unwrap();
+    // First local reset on stream 1 (occupies slot 1 of 2 in local_reset_streams).
+    srv.send_rst_stream(1, ErrorCode::Cancel, &mut out).unwrap();
+    // Trigger ContentLengthMismatch on stream 3 with DATA(len=4) into an 8-byte sink so RstStreamAndConnWindowUpdate is queued.
+    let bad = data_f(3, false, b"1234");
+    let mut small = [0u8; 8];
+    let fe = srv.feed_frame_into(&bad, &mut SliceSink::new(&mut small)).unwrap_err();
+    assert_eq!(fe.error, H2Error::ContentLengthMismatch);
+    assert_eq!(fe.written, 0);
+    out.clear();
+    let drained = srv.drain_pending_into(&mut out).unwrap();
+    assert!(drained >= 26);
+    // Stream 1 must STILL be in the local_reset_streams grace window (would have been evicted if stream 3 was recorded twice).
+    let grace_f = data_f(1, false, b"grace");
+    let res = srv.feed_frame_into(&grace_f, &mut out);
+    assert!(matches!(res, Ok(o) if matches!(o.event, H2Event::Ignored { stream_id: 1, .. })));
+}
+
+#[test]
+fn queued_goaway_disarms_timers_immediately() {
+    let cfg = super::common::h2_cfg().with_max_connection_idle_us(5_000_000).with_max_connection_age_us(10_000_000).with_max_connection_age_jitter_pct(0).with_graceful_shutdown_timeout_us(2_000_000);
+    let (mut srv, mut out) = (super::common::srv_cfg(cfg), Vec::new());
+    srv.record_activity(1_000_000);
+    srv.begin_graceful_shutdown(*b"shutping", &mut out).unwrap();
+    assert!(srv.next_timeout_us().is_some());
+    // Trigger a connection-level GOAWAY with a tiny sink so GOAWAY is queued instead of written immediately.
+    let mut bad = Vec::new();
+    marbhttp_h2::encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: 1 }, &mut bad).unwrap();
+    bad[9..13].copy_from_slice(&0u32.to_be_bytes());
+    let mut tiny = [0u8; 4];
+    let fe = srv.feed_frame_into(&bad, &mut SliceSink::new(&mut tiny)).unwrap_err();
+    assert!(fe.error.is_connection_error());
+    assert_eq!(fe.written, 0);
+    // Timers must already be disarmed even before drain_pending_into is called.
+    assert_eq!(srv.next_timeout_us(), None);
+    out.clear();
+    assert!(srv.drain_pending_into(&mut out).unwrap() > 0);
 }
