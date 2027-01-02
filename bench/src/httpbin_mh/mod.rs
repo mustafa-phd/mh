@@ -147,39 +147,41 @@ pub fn cached_http_date() -> [u8; 29] {
     })
 }
 
-/// Compresses `input` into `out` using a lazily initialized per-worker `GzipEncoder`.
-pub(crate) fn compress_gzip(input: &[u8], out: &mut Vec<u8>) -> bool {
+/// Compresses `input` into `out` using a lazily initialized per-worker `GzipEncoder`,
+/// returning the compressed byte count without truncating `out` so subsequent calls reuse
+/// already-initialized scratch capacity without redundant zero-fills.
+pub(crate) fn compress_gzip(input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     WORKER_ENCODERS.with(|cell| {
         let mut encs = cell.borrow_mut();
         let enc = encs.gzip.get_or_insert_with(|| GzipEncoder::with_level(CompressionLevel::Fast));
-        ConnState::compress_with(enc, input, out)
+        ConnState::compress_with_scratch(enc, input, out)
     })
 }
 
 /// Compresses `input` into `out` using a lazily initialized per-worker `ZlibEncoder`.
-pub(crate) fn compress_zlib(input: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn compress_zlib(input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     WORKER_ENCODERS.with(|cell| {
         let mut encs = cell.borrow_mut();
         let enc = encs.zlib.get_or_insert_with(|| ZlibEncoder::with_level(CompressionLevel::Fast));
-        ConnState::compress_with(enc, input, out)
+        ConnState::compress_with_scratch(enc, input, out)
     })
 }
 
 /// Compresses `input` into `out` using a lazily initialized per-worker `BrotliEncoder`.
-pub(crate) fn compress_brotli(input: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn compress_brotli(input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     WORKER_ENCODERS.with(|cell| {
         let mut encs = cell.borrow_mut();
         let enc = encs.brotli.get_or_insert_with(|| BrotliEncoder::with_level(CompressionLevel::Fast));
-        ConnState::compress_with(enc, input, out)
+        ConnState::compress_with_scratch(enc, input, out)
     })
 }
 
 /// Compresses `input` into `out` using a lazily initialized per-worker `ZstdEncoder`.
-pub(crate) fn compress_zstd(input: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn compress_zstd(input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     WORKER_ENCODERS.with(|cell| {
         let mut encs = cell.borrow_mut();
         let enc = encs.zstd.get_or_insert_with(|| ZstdEncoder::with_level(CompressionLevel::Fast));
-        ConnState::compress_with(enc, input, out)
+        ConnState::compress_with_scratch(enc, input, out)
     })
 }
 
@@ -255,6 +257,7 @@ pub struct ConnState {
     pub body_buf: Vec<u8>,
     pub json_buf: Vec<u8>,
     pub comp_buf: Vec<u8>,
+    pub(crate) comp_len: usize,
     pub req: RequestN<64>,
     pub rng_state: u64,
     pub(crate) inline_body: Option<(usize, usize)>,
@@ -275,6 +278,7 @@ impl ConnState {
             body_buf: Vec::new(),
             json_buf: Vec::with_capacity(INITIAL_JSON_CAP),
             comp_buf: Vec::new(),
+            comp_len: 0,
             req: RequestN::default(),
             rng_state: mt19937::next_entropy_u64(),
             inline_body: None,
@@ -297,7 +301,7 @@ impl ConnState {
         match self.resp_body {
             RespBody::Inline => &[],
             RespBody::JsonBuf => &self.json_buf,
-            RespBody::CompBuf => &self.comp_buf,
+            RespBody::CompBuf => &self.comp_buf[..self.comp_len],
             RespBody::Static(s) => s,
         }
     }
@@ -307,7 +311,7 @@ impl ConnState {
         self.resp_buf.clear();
         self.body_buf.clear();
         self.json_buf.clear();
-        self.comp_buf.clear();
+        self.comp_len = 0;
         self.inline_body = None;
         self.resp_body = RespBody::Inline;
         self.shrink_for_idle(0);
@@ -320,7 +324,7 @@ impl ConnState {
     #[inline]
     pub(crate) fn shrink_for_idle(&mut self, filled: usize) {
         if self.body_buf.capacity() > MAX_IDLE_BUF_CAP {
-            let old = std::mem::replace(&mut self.body_buf, Vec::with_capacity(INITIAL_BODY_CAP));
+            let old = std::mem::take(&mut self.body_buf);
             return_large_buf(old);
         }
         if self.json_buf.capacity() > MAX_IDLE_BUF_CAP {
@@ -333,11 +337,16 @@ impl ConnState {
         }
         if self.comp_buf.capacity() > MAX_IDLE_BUF_CAP {
             let old = std::mem::take(&mut self.comp_buf);
+            self.comp_len = 0;
             return_large_buf(old);
         }
-        if self.read_buf.len() > MAX_IDLE_BUF_CAP && filled <= INITIAL_READ_CAP {
-            self.read_buf.truncate(INITIAL_READ_CAP);
-            self.read_buf.shrink_to_fit();
+        if self.read_buf.capacity() > MAX_IDLE_BUF_CAP && filled <= INITIAL_READ_CAP {
+            let mut small = vec![0u8; INITIAL_READ_CAP];
+            if filled > 0 {
+                small[..filled].copy_from_slice(&self.read_buf[..filled]);
+            }
+            let old = std::mem::replace(&mut self.read_buf, small);
+            return_large_buf(old);
         }
     }
 
@@ -347,12 +356,14 @@ impl ConnState {
         cached_http_date()
     }
 
-    /// Compresses `input` with a reusable `marbhttp_body` `StreamCodec` into `self.comp_buf`.
-    pub fn compress_with<C: StreamCodec>(enc: &mut C, input: &[u8], out: &mut Vec<u8>) -> bool {
+    /// Compresses `input` with a reusable `marbhttp_body` `StreamCodec` into `out` without
+    /// re-zeroing already-initialized capacity, returning `Some(written_len)` on success.
+    pub(crate) fn compress_with_scratch<C: StreamCodec>(enc: &mut C, input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
         enc.reset();
-        out.clear();
         let cap = input.len().saturating_add(input.len() / 4).max(512);
-        out.resize(cap, 0);
+        if out.len() < cap {
+            out.resize(cap, 0);
+        }
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         loop {
             if out_pos == out.len() {
@@ -363,15 +374,26 @@ impl ConnState {
                     in_pos += p.consumed;
                     out_pos += p.produced;
                     if p.finished {
-                        out.truncate(out_pos);
-                        return true;
+                        return Some(out_pos);
                     }
                     if p.consumed == 0 && p.produced == 0 {
                         out.resize(out.len().saturating_mul(2).max(1024), 0);
                     }
                 }
-                Err(_) => return false,
+                Err(_) => return None,
             }
+        }
+    }
+
+    /// Compresses `input` with a reusable `marbhttp_body` `StreamCodec` into `out` and truncates
+    /// `out` to the exact compressed byte length.
+    pub fn compress_with<C: StreamCodec>(enc: &mut C, input: &[u8], out: &mut Vec<u8>) -> bool {
+        match Self::compress_with_scratch(enc, input, out) {
+            Some(n) => {
+                out.truncate(n);
+                true
+            }
+            None => false,
         }
     }
 }
@@ -755,7 +777,7 @@ impl Connection {
         }
         self.state.resp_buf.clear();
         self.state.json_buf.clear();
-        self.state.comp_buf.clear();
+        self.state.comp_len = 0;
         self.state.inline_body = None;
         self.state.resp_body = RespBody::Inline;
         self.state.shrink_for_idle(if keep_alive { self.filled } else { 0 });
@@ -831,15 +853,19 @@ impl Connection {
                             }
                         }
                     }
-                    if self.filled == self.state.read_buf.len() {
+                    let read_res = if self.filled == self.state.read_buf.len() {
                         if self.state.read_buf.len() >= 65_536 {
                             self.enter_error(431, "Request Header Fields Too Large");
                             continue;
                         }
                         let new_len = (self.state.read_buf.len() * 2).min(65_536);
-                        self.state.read_buf.resize(new_len, 0);
-                    }
-                    match self.stream.read(&mut self.state.read_buf[self.filled..]) {
+                        let want = new_len - self.filled;
+                        self.state.read_buf.reserve(want);
+                        read_into_vec_spare(&mut self.stream, &mut self.state.read_buf, want)
+                    } else {
+                        self.stream.read(&mut self.state.read_buf[self.filled..])
+                    };
+                    match read_res {
                         Ok(0) => return DriveStatus::Close,
                         Ok(n) => {
                             if self.filled == 0 {
@@ -930,6 +956,7 @@ impl Connection {
                         continue;
                     }
                     // Need more bytes from socket while keeping [0..head_len] intact so RequestN spans stay valid.
+                    let mut spare_want = 0usize;
                     if self.filled == self.state.read_buf.len() {
                         let unparsed = self.filled - pos;
                         if pos > head_len && unparsed < self.state.read_buf.len() - head_len {
@@ -943,10 +970,12 @@ impl Connection {
                                 continue;
                             }
                             let new_len = (self.state.read_buf.len() * 2).min(max_len);
-                            self.state.read_buf.resize(new_len, 0);
+                            spare_want = new_len - self.filled;
+                            self.state.read_buf.reserve(spare_want);
                         }
                     }
-                    match self.stream.read(&mut self.state.read_buf[self.filled..]) {
+                    let read_res = if spare_want > 0 { read_into_vec_spare(&mut self.stream, &mut self.state.read_buf, spare_want) } else { self.stream.read(&mut self.state.read_buf[self.filled..]) };
+                    match read_res {
                         Ok(0) => {
                             self.enter_error(400, "Bad Request");
                             continue;

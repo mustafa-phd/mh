@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# shellcheck source=scripts/_compliance_common.sh
+. "${ROOT_DIR}/scripts/_compliance_common.sh"
+
 DOC_ONLY=0
 FEATURE_MODE="default"
 NO_CACHE=0
@@ -91,20 +94,26 @@ case "$FEATURE_MODE" in
         H1_JSON="${TMP_DIR}/h1.json"
         H23_JSON="${TMP_DIR}/h23.json"
         if [ "$DOC_ONLY" -eq 1 ]; then
-            cargo build --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --message-format=json >"$H1_JSON"
-            cargo build --no-default-features --lib -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$H23_JSON"
+            # shellcheck disable=SC2086
+            cargo build --no-default-features --lib $MH_H1_PKGS --message-format=json >"$H1_JSON"
+            # shellcheck disable=SC2086
+            cargo build --no-default-features --lib $MH_H23_PKGS --message-format=json >"$H23_JSON"
         else
-            cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --no-run --no-fail-fast --message-format=json >"$H1_JSON"
-            cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$H23_JSON"
+            # shellcheck disable=SC2086
+            cargo test --no-default-features --lib --tests $MH_H1_PKGS --no-run --no-fail-fast --message-format=json >"$H1_JSON"
+            # shellcheck disable=SC2086
+            cargo test --no-default-features --lib --tests $MH_H23_PKGS --no-run --no-fail-fast --message-format=json >"$H23_JSON"
         fi
         JSON_SPECS=("h1:${H1_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure" "h23:${H23_JSON}:marbhttp_h2,marbhttp_h3")
         ;;
     alloc)
         ALLOC_JSON="${TMP_DIR}/alloc.json"
         if [ "$DOC_ONLY" -eq 1 ]; then
-            cargo build --no-default-features --features alloc --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$ALLOC_JSON"
+            # shellcheck disable=SC2086
+            cargo build --no-default-features --features alloc --lib $MH_ALL_LIB_PKGS --message-format=json >"$ALLOC_JSON"
         else
-            cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$ALLOC_JSON"
+            # shellcheck disable=SC2086
+            cargo test --no-default-features --features alloc --lib --tests $MH_ALL_LIB_PKGS --no-run --no-fail-fast --message-format=json >"$ALLOC_JSON"
         fi
         JSON_SPECS=("alloc:${ALLOC_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h2,marbhttp_h3")
         ;;
@@ -112,18 +121,21 @@ case "$FEATURE_MODE" in
         AF_JSON="${TMP_DIR}/all_features.json"
         H3_JSON="${TMP_DIR}/h3_features.json"
         if [ "$DOC_ONLY" -eq 1 ]; then
-            cargo build --all-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --message-format=json >"$AF_JSON"
-            cargo build --features std,quinn-proto,quinn-proto-ring,quinn --lib -p marbhttp-h3 --message-format=json >"$H3_JSON"
+            # shellcheck disable=SC2086
+            cargo build --all-features --lib $MH_ALL_FEATURES_PKGS --message-format=json >"$AF_JSON"
+            cargo build --features "$MH_H3_QUINN_FEATURES" --lib -p marbhttp-h3 --message-format=json >"$H3_JSON"
         else
-            cargo test --all-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --no-run --no-fail-fast --message-format=json >"$AF_JSON"
-            cargo test --features std,quinn-proto,quinn-proto-ring,quinn --lib --tests -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$H3_JSON"
+            # shellcheck disable=SC2086
+            cargo test --all-features --lib --tests $MH_ALL_FEATURES_PKGS --no-run --no-fail-fast --message-format=json >"$AF_JSON"
+            cargo test --features "$MH_H3_QUINN_FEATURES" --lib --tests -p marbhttp-h3 --no-run --no-fail-fast --message-format=json >"$H3_JSON"
         fi
         JSON_SPECS=("af:${AF_JSON}:marbhttp_header,marbhttp_header_secure,marbhttp_body,marbhttp_body_secure,marbhttp_h2" "h3:${H3_JSON}:marbhttp_h3")
         ;;
     default)
         WS_JSON="${TMP_DIR}/ws.json"
         if [ "$DOC_ONLY" -eq 1 ]; then
-            cargo build --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --message-format=json >"$WS_JSON"
+            # shellcheck disable=SC2086
+            cargo build --lib $MH_ALL_LIB_PKGS --message-format=json >"$WS_JSON"
         else
             cargo test --workspace --lib --tests --bins --no-run --no-fail-fast --message-format=json >"$WS_JSON"
         fi

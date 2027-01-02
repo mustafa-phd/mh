@@ -33,18 +33,18 @@ Usage: scripts/pgo_bolt_gate.sh [options]
 
 Runs an isolated multi-stage Profile-Guided Optimization (PGO) and optional
 post-link BOLT (`llvm-bolt`) build & latency comparison pipeline across hot
-marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`, `framingbench`, `e2e_bench`):
-  1. Build baseline `--release` binaries and capture baseline JSON timings.
+marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`, `framingbench`, `e2e_bench`, `httpbin_mh`):
+  1. Build baseline `--release` binaries (with `--features h3-quic` when H3 targets are selected) and capture baseline JSON timings.
   2. Build instrumented binaries (`-Cprofile-generate`) into an isolated target dir.
-  3. Execute training workloads across selected H1/H2/H3/body/framing/E2E benchmarks.
+  3. Execute training workloads across selected H1/H2/H3/body/framing/E2E/httpbin benchmarks.
   4. Merge `.profraw` profiles via `llvm-profdata merge`.
   5. Build PGO binaries (`-Cprofile-use`) into an isolated target dir.
   6. Optionally optimize PGO binaries with `llvm-bolt` when installed.
   7. Compare PGO (and BOLT) latency against baseline and emit a summary report.
 
 Options:
-  --bins <csv>                 Comma-separated subset of allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench
-                               (default: allbench,bodybench,h2bench,h3bench,framingbench).
+  --bins <csv>                 Comma-separated subset of allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench,httpbin_mh
+                               (default: allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench).
   --workdir <dir>              Isolated build/profile directory (default: target/pgo-bolt).
   --bolt                       Enable optional BOLT stage if toolchain is present (default: auto).
   --no-bolt                    Skip the post-link BOLT stage even if `llvm-bolt` is installed.
@@ -283,7 +283,18 @@ run_self_test() {
 
     local st_dir
     st_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_pgo_bolt_selftest.XXXXXX")"
-    trap 'rm -rf "$st_dir"' RETURN
+    trap 'rm -rf "${st_dir:-}"' EXIT INT TERM RETURN
+    # Verify DEFAULT_BINS includes e2e_bench and gate_bench_feature_args enables h3-quic for H3 targets.
+    case ",${DEFAULT_BINS}," in
+        *,e2e_bench,*) ;;
+        *) echo "[pgo-bolt] SELF-TEST FAIL: DEFAULT_BINS missing e2e_bench: $DEFAULT_BINS" >&2; return 1 ;;
+    esac
+    gate_bench_feature_args allbench
+    [ "${#GATE_FEATURE_ARGS[@]}" -eq 0 ] || { echo "[pgo-bolt] SELF-TEST FAIL: unexpected h3-quic for allbench" >&2; return 1; }
+    gate_bench_feature_args h3bench
+    [ "${GATE_FEATURE_ARGS[*]}" = "--features h3-quic" ] || { echo "[pgo-bolt] SELF-TEST FAIL: missing h3-quic for h3bench" >&2; return 1; }
+    gate_bench_feature_args e2e_bench
+    [ "${GATE_FEATURE_ARGS[*]}" = "--features h3-quic" ] || { echo "[pgo-bolt] SELF-TEST FAIL: missing h3-quic for e2e_bench" >&2; return 1; }
     cat > "${st_dir}/allbench.base.json" <<'EOF'
 {"binary":"allbench","schema_version":1,"results":[{"key":"w1","payload_bytes":100,"ns_per_iter":100.0,"role":"gated"},{"key":"w2","payload_bytes":200,"ns_per_iter":50.0,"role":"gated"}]}
 EOF
@@ -336,6 +347,7 @@ PY
         done
         _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --json --self-test failed" >&2; return 1; }
         _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; return 1; }
+        _PGO_GATE_SELFTEST_CHILD=1 bash "$0" --bins httpbin_mh --self-test >/dev/null 2>&1 || { echo "[pgo-bolt] SELF-TEST FAIL: --bins httpbin_mh --self-test failed" >&2; return 1; }
     fi
     # Verify e2e_bench JSON (`benchmarks` array with p50_us) comparison works cleanly.
     cat > "${st_dir}/e2e_bench.base.json" <<'EOF'
@@ -486,18 +498,25 @@ BOLT_DIR="${ABS_WORKDIR}/bolt"
 rm -rf "$PROF_DIR" "$RES_DIR" "$BOLT_DIR"
 mkdir -p "$PROF_DIR" "$RES_DIR" "$BOLT_DIR"
 
+gate_bench_feature_args "${BINS[@]}"
 BIN_ARGS=()
+if [ "${#GATE_FEATURE_ARGS[@]}" -gt 0 ]; then
+    BIN_ARGS+=("${GATE_FEATURE_ARGS[@]}")
+fi
 for b in "${BINS[@]}"; do
     BIN_ARGS+=(--bin "$b")
 done
 
 BASE_RUSTFLAGS="$(gate_native_rustflags "${RUSTFLAGS:-}")"
+HTTPBIN_PGO_ITERS="${HTTPBIN_PGO_ITERS:-2000}"
 
-log_msg "[pgo-bolt] [1/5] Building baseline release binaries (${BINS_CSV}, RUSTFLAGS=\"${BASE_RUSTFLAGS}\")..."
+log_msg "[pgo-bolt] [1/5] Building baseline release binaries (${BINS_CSV}, features=\"${GATE_FEATURE_ARGS[*]:-default}\", RUSTFLAGS=\"${BASE_RUSTFLAGS}\")..."
 RUSTFLAGS="$BASE_RUSTFLAGS" \
     cargo build --release -p bench "${BIN_ARGS[@]}" --target-dir "$BASE_TARGET" >&2
 for b in "${BINS[@]}"; do
-    if [ "$b" = "e2e_bench" ]; then
+    if [ "$b" = "httpbin_mh" ]; then
+        gate_run_httpbin_workload "${BASE_TARGET}/release/${b}" "$HTTPBIN_PGO_ITERS" "${RES_DIR}/${b}.base.json"
+    elif [ "$b" = "e2e_bench" ]; then
         "${BASE_TARGET}/release/${b}" --json > "${RES_DIR}/${b}.base.json"
     else
         "${BASE_TARGET}/release/${b}" --save-baseline "${RES_DIR}/${b}.base.json" >/dev/null
@@ -510,8 +529,12 @@ RUSTFLAGS="${BASE_RUSTFLAGS} -Cprofile-generate=${PROF_DIR}" \
 
 log_msg "[pgo-bolt] [3/5] Running training workloads across ${BINS_CSV}..."
 for b in "${BINS[@]}"; do
-    LLVM_PROFILE_FILE="${PROF_DIR}/${b}-%p-%m.profraw" \
-        "${GEN_TARGET}/release/${b}" --json >/dev/null
+    if [ "$b" = "httpbin_mh" ]; then
+        gate_run_httpbin_workload "${GEN_TARGET}/release/${b}" "$HTTPBIN_PGO_ITERS" "/dev/null" "" "" "${PROF_DIR}/${b}-%p-%m.profraw"
+    else
+        LLVM_PROFILE_FILE="${PROF_DIR}/${b}-%p-%m.profraw" \
+            "${GEN_TARGET}/release/${b}" --json >/dev/null
+    fi
 done
 
 log_msg "[pgo-bolt] [4/5] Merging profiles via ${LLVM_PROFDATA_BIN}..."
@@ -527,7 +550,9 @@ RUSTFLAGS="$PGO_RUSTFLAGS" \
     cargo build --release -p bench "${BIN_ARGS[@]}" --target-dir "$USE_TARGET" >&2
 
 for b in "${BINS[@]}"; do
-    if [ "$b" = "e2e_bench" ]; then
+    if [ "$b" = "httpbin_mh" ]; then
+        gate_run_httpbin_workload "${USE_TARGET}/release/${b}" "$HTTPBIN_PGO_ITERS" "${RES_DIR}/${b}.pgo.json"
+    elif [ "$b" = "e2e_bench" ]; then
         "${USE_TARGET}/release/${b}" --json > "${RES_DIR}/${b}.pgo.json"
     else
         "${USE_TARGET}/release/${b}" --save-baseline "${RES_DIR}/${b}.pgo.json" >/dev/null
@@ -541,6 +566,10 @@ if [ "$BOLT_AVAILABLE" -eq 1 ]; then
         PERF_DATA="${BOLT_DIR}/${b}.perf.data"
         BOLT_FDATA="${BOLT_DIR}/${b}.fdata"
         BOLT_BIN="${BOLT_DIR}/${b}.bolt"
+        if [ "$b" = "httpbin_mh" ]; then
+            log_msg "[pgo-bolt] [BOLT] SKIP: httpbin_mh server daemon is PGO-optimized; BOLT perf-record requires single-shot CLI binary."
+            continue
+        fi
         PERF2BOLT_ARGS=()
         if ! "$PERF_BIN" record -e cycles:u -j any,u -o "$PERF_DATA" -- "$PGO_BIN" --json >/dev/null 2>&1; then
             "$PERF_BIN" record -e cycles:u -o "$PERF_DATA" -- "$PGO_BIN" --json >/dev/null
