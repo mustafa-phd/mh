@@ -8,6 +8,25 @@ use marbhttp_header::{
 const ORACLE_MAX_HEADERS: usize = 48;
 pub(crate) type HeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;
 pub const ORACLE_MODE_COUNT: usize = 10;
+pub const FUZZ_RFC9842_DICT: &[u8] = b"marbhttp-rfc9842-fuzz-shared-dictionary-payload-0123456789abcdef";
+struct FuzzRfc9842Dict {
+    sha256: [u8; 32],
+    brotli: marbhttp_body::codec::BrotliSharedDictionary,
+    zstd_dec: marbhttp_body::codec::ZstdDecoderDictionary,
+    zstd_enc: marbhttp_body::codec::ZstdEncoderDictionary,
+}
+fn fuzz_rfc9842_dict() -> &'static FuzzRfc9842Dict {
+    static DICT: std::sync::OnceLock<FuzzRfc9842Dict> = std::sync::OnceLock::new();
+    DICT.get_or_init(|| FuzzRfc9842Dict {
+        sha256: marbhttp_header_secure::sig_crypto::Sha256::digest(FUZZ_RFC9842_DICT),
+        brotli: marbhttp_body::codec::BrotliSharedDictionary::new(FUZZ_RFC9842_DICT).expect("valid static brotli fuzz dict"),
+        zstd_dec: marbhttp_body::codec::ZstdDecoderDictionary::new(FUZZ_RFC9842_DICT).expect("valid static zstd dec fuzz dict"),
+        zstd_enc: marbhttp_body::codec::ZstdEncoderDictionary::new(FUZZ_RFC9842_DICT).expect("valid static zstd enc fuzz dict"),
+    })
+}
+pub fn fuzz_rfc9842_dict_sha256() -> [u8; 32] {
+    fuzz_rfc9842_dict().sha256
+}
 pub const MODE_REQ: usize = 0;
 pub const MODE_RESP: usize = 1;
 pub const MODE_HMAP: usize = 2;
@@ -2824,7 +2843,19 @@ fn verify_body_io_parity(buf: &[u8]) -> Result<(), String> {
         let id_cb_col = dbg_ctx("CodecBody Identity", id_cb.collect().collect())?;
         cbytes("CodecBody Identity rt", &id_cb_col.body, buf)?;
         let sd_cfg = SecureDecompressionConfig::new();
-        for kind in 0u8..8 {
+        let dict_ctx = fuzz_rfc9842_dict();
+        let _ = marbhttp_body::codec::parse_dcb_header(buf);
+        let _ = marbhttp_body::codec::parse_dcz_header(buf);
+        let capped_len = buf.len().min(2048);
+        let mut dcb_prefixed = Vec::with_capacity(36 + capped_len);
+        dcb_prefixed.extend_from_slice(&marbhttp_body::codec::DCB_MAGIC);
+        dcb_prefixed.extend_from_slice(&dict_ctx.sha256);
+        dcb_prefixed.extend_from_slice(&buf[..capped_len]);
+        let mut dcz_prefixed = Vec::with_capacity(40 + capped_len);
+        dcz_prefixed.extend_from_slice(&marbhttp_body::codec::DCZ_MAGIC);
+        dcz_prefixed.extend_from_slice(&dict_ctx.sha256);
+        dcz_prefixed.extend_from_slice(&buf[..capped_len]);
+        for kind in 0u8..12 {
             let mut out = Vec::new();
             let _ = match kind {
                 0 => CodecReader::<_, _, 32>::new(Cursor::new(buf), BoundedDecoder::new(DeflateDecoder::new(), gcfg)).read_to_end(&mut out),
@@ -2834,9 +2865,55 @@ fn verify_body_io_parity(buf: &[u8]) -> Result<(), String> {
                 4 => CodecReader::<_, _, 32>::new(Cursor::new(buf), BoundedDecoder::new(marbhttp_body::codec::BrotliDecoder::with_max_window_bytes(64 * 1024), gcfg)).read_to_end(&mut out),
                 5 => sd_cfg.gzip_reader(Cursor::new(buf)).read_to_end(&mut out),
                 6 => sd_cfg.with_max_zstd_window_bytes(64 * 1024).zstd_reader(Cursor::new(buf)).read_to_end(&mut out),
-                _ => sd_cfg.with_max_brotli_window_bytes(64 * 1024).br_reader(Cursor::new(buf)).read_to_end(&mut out),
+                7 => sd_cfg.with_max_brotli_window_bytes(64 * 1024).br_reader(Cursor::new(buf)).read_to_end(&mut out),
+                8 => CodecReader::<_, _, 32>::new(
+                    Cursor::new(buf),
+                    BoundedDecoder::new(marbhttp_body::codec::DcbDecoder::with_decoder(dict_ctx.brotli.clone(), marbhttp_body::codec::BrotliDecoder::with_max_window_bytes(64 * 1024)), gcfg),
+                )
+                .read_to_end(&mut out),
+                9 => CodecReader::<_, _, 32>::new(Cursor::new(buf), BoundedDecoder::new(marbhttp_body::codec::DczDecoder::from_dictionary_and_sha256(dict_ctx.zstd_dec.clone(), dict_ctx.sha256, 64 * 1024), gcfg))
+                    .read_to_end(&mut out),
+                10 => CodecReader::<_, _, 32>::new(
+                    Cursor::new(dcb_prefixed.as_slice()),
+                    BoundedDecoder::new(marbhttp_body::codec::DcbDecoder::with_decoder(dict_ctx.brotli.clone(), marbhttp_body::codec::BrotliDecoder::with_max_window_bytes(64 * 1024)), gcfg),
+                )
+                .read_to_end(&mut out),
+                _ => CodecReader::<_, _, 32>::new(
+                    Cursor::new(dcz_prefixed.as_slice()),
+                    BoundedDecoder::new(marbhttp_body::codec::DczDecoder::from_dictionary_and_sha256(dict_ctx.zstd_dec.clone(), dict_ctx.sha256, 64 * 1024), gcfg),
+                )
+                .read_to_end(&mut out),
             };
             ensure!(out.len() <= (sd_cfg.inner.max_output_bytes as usize).max(2048), "decompression exceeded guard cap");
+        }
+        if buf.len() <= 256 {
+            let mut dcb_wire = Vec::new();
+            let mut dcb_w = marbhttp_body::codec::CodecWriter::<_, _, 64>::new(&mut dcb_wire, marbhttp_body::codec::DcbEncoder::new(dict_ctx.brotli.clone()));
+            dbg_ctx("dcb enc write", std::io::Write::write_all(&mut dcb_w, buf))?;
+            dbg_ctx("dcb enc finish", dcb_w.finish())?;
+            ceq("dcb hdr hash", &marbhttp_body::codec::parse_dcb_header(&dcb_wire), &Some(dict_ctx.sha256))?;
+            let mut dcb_out = Vec::new();
+            dbg_ctx("dcb dec rt", CodecReader::<_, _, 32>::new(Cursor::new(dcb_wire.as_slice()), marbhttp_body::codec::DcbDecoder::new(dict_ctx.brotli.clone())).read_to_end(&mut dcb_out))?;
+            cbytes("dcb rt", &dcb_out, buf)?;
+
+            let mut dcz_wire = Vec::new();
+            let mut dcz_w = marbhttp_body::codec::CodecWriter::<_, _, 64>::new(
+                &mut dcz_wire,
+                marbhttp_body::codec::DczEncoder::from_dictionary_and_sha256(dict_ctx.zstd_enc.clone(), dict_ctx.sha256, marbhttp_body::codec::CompressionLevel::Default),
+            );
+            dbg_ctx("dcz enc write", std::io::Write::write_all(&mut dcz_w, buf))?;
+            dbg_ctx("dcz enc finish", dcz_w.finish())?;
+            ceq("dcz hdr hash", &marbhttp_body::codec::parse_dcz_header(&dcz_wire), &Some(dict_ctx.sha256))?;
+            let mut dcz_out = Vec::new();
+            dbg_ctx(
+                "dcz dec rt",
+                CodecReader::<_, _, 32>::new(
+                    Cursor::new(dcz_wire.as_slice()),
+                    marbhttp_body::codec::DczDecoder::from_dictionary_and_sha256(dict_ctx.zstd_dec.clone(), dict_ctx.sha256, marbhttp_body::codec::DEFAULT_MAX_ZSTD_WINDOW_BYTES),
+                )
+                .read_to_end(&mut dcz_out),
+            )?;
+            cbytes("dcz rt", &dcz_out, buf)?;
         }
         for fmt in [NdjsonFormat::Ndjson, NdjsonFormat::JsonSeq] {
             let ncfg = NdjsonConfig::new().with_format(fmt).with_max_record_bytes(4096).with_max_records(64).with_require_utf8(false).with_skip_empty_lines(true);
@@ -3056,8 +3133,15 @@ pub(super) fn verify_header_map_invariants(buf: &[u8]) -> Result<(), String> {
         chk_typed_fuzz!(eq ExtensiblePriority, "typed prio fuzz");
         chk_typed_fuzz!(some ContentDisposition<'_>, "typed cd fuzz");
         if let Ok(parsed) = SetCookie::decode(buf) {
-            dbg_ctx("typed sc fuzz", tmap.typed_append(&parsed))?;
-            ensure!(tmap.typed_get_all::<SetCookie<'_>>().any(|r| r.is_ok()), "typed sc fuzz rt");
+            match parsed.validate_security() {
+                Ok(()) => {
+                    dbg_ctx("typed sc fuzz", tmap.typed_append(&parsed))?;
+                    ensure!(tmap.typed_get_all::<SetCookie<'_>>().any(|r| r.is_ok()), "typed sc fuzz rt");
+                }
+                Err(sec_err) => {
+                    ensure!(matches!(tmap.typed_append(&parsed), Err(marbhttp_header_secure::TypedInsertError::Encode(e)) if e == sec_err), "typed sc fuzz security mismatch");
+                }
+            }
         }
         chk_typed_fuzz!(some Origin<'_>, "typed origin fuzz");
         chk_typed_fuzz!(some AccessControlAllowOrigin<'_>, "typed acao fuzz");

@@ -268,7 +268,7 @@ const BODY_TOKENS: &[&[u8]] = &[
     b"\xc1\x03\x02\x00\x00",
 ];
 
-/// Structure-aware mutator for chunked framing, compression codecs, multipart/form/SSE, and WebSocket frames.
+/// Structure-aware mutator for chunked framing, compression codecs (including RFC 9842 `dcb`/`dcz`), multipart/form/SSE, and WebSocket frames.
 pub fn mutate_body(data: &mut [u8], size: usize, max_size: usize, seed: u32) -> usize {
     let limit = effective_max(data, max_size);
     if limit == 0 {
@@ -276,7 +276,7 @@ pub fn mutate_body(data: &mut [u8], size: usize, max_size: usize, seed: u32) -> 
     }
     let mut rng = MutRng::new(seed);
     let mut buf = data[..size.min(data.len()).min(limit)].to_vec();
-    match rng.below(5) {
+    match rng.below(6) {
         0 => {
             // Build or prepend a valid/adversarial chunked frame sequence.
             let chunk_len = rng.below(24);
@@ -317,7 +317,44 @@ pub fn mutate_body(data: &mut [u8], size: usize, max_size: usize, seed: u32) -> 
             }
             buf = frame;
         }
-        2 | 3 => splice_token(&mut rng, &mut buf, BODY_TOKENS, limit),
+        2 => {
+            // Construct or mutate an RFC 9842 dcb (36B header) or dcz (40B header) wire frame.
+            let is_dcb = rng.below(2) == 0;
+            let mut sha = bench::diff_oracle::fuzz_rfc9842_dict_sha256();
+            let mut frame = Vec::with_capacity(40 + buf.len().min(256));
+            if is_dcb {
+                frame.extend_from_slice(b"\xffDCB");
+            } else {
+                frame.extend_from_slice(b"\x5e\x2a\x4d\x18\x20\x00\x00\x00");
+            }
+            match rng.below(4) {
+                0 => {
+                    // Valid magic + matching dictionary SHA-256 + mutated body payload.
+                    frame.extend_from_slice(&sha);
+                    frame.extend_from_slice(&buf[..buf.len().min(256)]);
+                }
+                1 => {
+                    // Flip a hash bit to exercise SHA-256 mismatch rejection.
+                    let bit_idx = rng.below(32);
+                    sha[bit_idx] ^= 1u8 << (rng.next_u64() & 7);
+                    frame.extend_from_slice(&sha);
+                    frame.extend_from_slice(&buf[..buf.len().min(128)]);
+                }
+                2 => {
+                    // Flip a magic byte to exercise invalid magic rejection.
+                    frame[0] ^= 0x01;
+                    frame.extend_from_slice(&sha);
+                    frame.extend_from_slice(&buf[..buf.len().min(128)]);
+                }
+                _ => {
+                    // Truncated header before full 32-byte SHA-256 hash.
+                    let cut = rng.below(32);
+                    frame.extend_from_slice(&sha[..cut]);
+                }
+            }
+            buf = frame;
+        }
+        3 | 4 => splice_token(&mut rng, &mut buf, BODY_TOKENS, limit),
         _ => light_byte_tweak(&mut rng, &mut buf, limit),
     }
     write_mutated(data, max_size, &buf)
