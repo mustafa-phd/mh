@@ -1,7 +1,8 @@
 // Live multi-threaded loopback E2E server harness for uNetworking/uWebSockets.
 // Built against the pinned uWebSockets + uSockets commit from sources.json.
 // Supports --server-threads <N> (SO_REUSEPORT per-thread uWS::App event loops),
-// prints "READY 127.0.0.1:<port>" once all workers are listening, and serves GET /health.
+// prints "READY 127.0.0.1:<port>" once all workers are listening, and serves
+// GET /health, WS /ws (uncompressed echo), and WS /ws-deflate (RFC 7692 permessage-deflate echo).
 
 #include <atomic>
 #include <condition_variable>
@@ -90,12 +91,29 @@ int main(int argc, char **argv) {
             listen_port = bound_port;
         }
 
+        struct WsPerSocketData {};
         uWS::App()
             .get("/health", [](auto *res, auto *req) {
                 (void)req;
                 res->writeStatus("200 OK")
                     ->writeHeader("Content-Type", "text/plain")
                     ->end("ok");
+            })
+            .ws<WsPerSocketData>("/ws", {
+                .compression = uWS::DISABLED,
+                .maxPayloadLength = 16 * 1024 * 1024,
+                .idleTimeout = 60,
+                .message = [](auto *ws, std::string_view message, uWS::OpCode opCode) {
+                    ws->send(message, opCode, false);
+                },
+            })
+            .ws<WsPerSocketData>("/ws-deflate", {
+                .compression = uWS::SHARED_COMPRESSOR,
+                .maxPayloadLength = 16 * 1024 * 1024,
+                .idleTimeout = 60,
+                .message = [](auto *ws, std::string_view message, uWS::OpCode opCode) {
+                    ws->send(message, opCode, true);
+                },
             })
             .listen("127.0.0.1", listen_port, [&](auto *listen_socket) {
                 std::lock_guard<std::mutex> lk(mu);

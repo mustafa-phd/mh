@@ -3,24 +3,31 @@ mod e2e_common;
 
 use bench::httpbin_mh::serve_multi_ready;
 use bench::loopback::{h2_connect_and_handshake, serve_h1_static_conn, serve_h2_conn, serve_tcp_loop};
-use bench::{decode_base64_standard, die_arg, load_httpbin_corpus_jsonl, parse_flags, parse_usize_flag, take_flag_val};
+use bench::ws_deflate::{BodyWsDeflateCompressor, BodyWsDeflateDecompressor};
+use bench::{decode_base64_standard, die_arg, finish_baseline_check, load_httpbin_corpus_jsonl, parse_flags, parse_usize_flag, preload_baseline, take_flag_val, BaselineCli, BenchReport, BenchRole};
 use e2e_common::proc_metrics::{read_proc_pss_kib, read_proc_rss_kib};
 use e2e_common::{
     announce_ready, connect_tcp_stream, json_escape, paced_start, percentile_us, read_http1_response, read_http1_response_from, run_concurrent_workers_sampled, scheduled_instant, ChildGuard, PeakMemSample, SyncGate,
 };
+use marbhttp_body::codec::CompressionLevel;
 use marbhttp_h2::H2Event;
 #[cfg(not(feature = "h3-quic"))]
 use marbhttp_h3::{
     decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint_into, parse_quic_packet_header, H3Config, H3Connection, H3Event, H3Frame, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader,
 };
 use marbhttp_header::span::{parse_request_secure_default, Request as SpanReq, SecureStatus};
+use marbhttp_header_secure::websocket::{
+    apply_mask, FrameHeader, FrameHeaderStatus, Opcode, PerMessageDeflateConfig, PerMessageDeflatePolicy, SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey, WsFrameConfig, WsFrameDecoder, WsMessageCompressor,
+    WsMessageDecompressor, WsRole,
+};
+use marbhttp_header_secure::SliceSink;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
 #[cfg(not(feature = "h3-quic"))]
 use std::net::UdpSocket;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,7 +80,52 @@ impl TcpTransport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkloadSelection {
+    h3_1rtt: bool,
+    h3_0rtt: bool,
+    h3_dgram: bool,
+    wt: bool,
+    ws: bool,
+    ws_deflate: bool,
+    explicit_filter: bool,
+}
+
+impl Default for WorkloadSelection {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl WorkloadSelection {
+    const fn all() -> Self {
+        Self { h3_1rtt: true, h3_0rtt: true, h3_dgram: true, wt: true, ws: true, ws_deflate: true, explicit_filter: false }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        let mut sel = Self { h3_1rtt: false, h3_0rtt: false, h3_dgram: false, wt: false, ws: false, ws_deflate: false, explicit_filter: true };
+        for item in raw.split(',') {
+            match item {
+                "all" => return Ok(Self::all()),
+                "h3-1rtt" | "h3" => sel.h3_1rtt = true,
+                "h3-0rtt" | "0rtt" => sel.h3_0rtt = true,
+                "h3-dgram" | "dgram" => sel.h3_dgram = true,
+                "wt" | "webtransport" => sel.wt = true,
+                "ws" | "websocket" => sel.ws = true,
+                "ws-deflate" | "permessage-deflate" => sel.ws_deflate = true,
+                other => return Err(format!("invalid --workload item '{other}'")),
+            }
+        }
+        Ok(sel)
+    }
+
+    #[cfg(feature = "h3-quic")]
+    const fn any_h3(self) -> bool {
+        self.h3_1rtt || self.h3_0rtt || self.h3_dgram || self.wt
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct E2eCli {
     help: bool,
     json: bool,
@@ -90,6 +142,14 @@ struct E2eCli {
     transport: TcpTransport,
     udp_offload: bool,
     serve: Option<String>,
+    bench_ws_addr: Option<SocketAddr>,
+    stack_name: String,
+    server_pid: Option<u32>,
+    save_baseline: Option<PathBuf>,
+    compare_baseline: Option<PathBuf>,
+    max_regression_pct: f64,
+    min_delta_ns: f64,
+    gate_all: bool,
 }
 
 impl Default for E2eCli {
@@ -110,6 +170,36 @@ impl Default for E2eCli {
             transport: TcpTransport::Auto,
             udp_offload: true,
             serve: None,
+            bench_ws_addr: None,
+            stack_name: String::from("external"),
+            server_pid: None,
+            save_baseline: None,
+            compare_baseline: None,
+            max_regression_pct: 5.0,
+            min_delta_ns: 1.5,
+            gate_all: false,
+        }
+    }
+}
+
+impl E2eCli {
+    fn baseline_cli(&self) -> BaselineCli {
+        BaselineCli {
+            json: self.json,
+            save_baseline: self.save_baseline.clone(),
+            compare_baseline: self.compare_baseline.clone(),
+            max_regression_pct: self.max_regression_pct,
+            min_delta_ns: self.min_delta_ns,
+            gate_all: self.gate_all,
+            iters: None,
+            help: self.help,
+        }
+    }
+
+    fn workload_selection(&self) -> Result<WorkloadSelection, String> {
+        match self.workload.as_deref() {
+            Some(raw) => WorkloadSelection::parse(raw),
+            None => Ok(WorkloadSelection::all()),
         }
     }
 }
@@ -122,6 +212,7 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
     let mut h2_inflight_set = false;
     let mut h3_inflight_set = false;
     let mut srv_threads_set = false;
+    let parse_f64_nonneg = |fl: &str, v: &str| v.parse::<f64>().ok().filter(|&x| x.is_finite() && x >= 0.0).ok_or_else(|| format!("{fl} expects a finite non-negative number, got '{v}'"));
     parse_flags(args, |a, i, fl, inl| match fl {
         "-h" | "--help" if inl.is_none() => {
             cli.help = true;
@@ -166,11 +257,7 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
         }
         "--workload" => {
             let val = take_flag_val(a, i, fl, inl)?;
-            for item in val.split(',') {
-                if !matches!(item, "all" | "h3-1rtt" | "h3" | "h3-0rtt" | "0rtt" | "h3-dgram" | "dgram" | "wt" | "webtransport") {
-                    return Err(format!("invalid --workload item '{item}'"));
-                }
-            }
+            let _ = WorkloadSelection::parse(val)?;
             cli.workload = Some(val.to_string());
             Ok(())
         }
@@ -195,6 +282,42 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
             cli.serve = Some(take_flag_val(a, i, fl, inl)?.to_string());
             Ok(())
         }
+        "--bench-ws-addr" => {
+            let raw = take_flag_val(a, i, fl, inl)?;
+            let addr = raw.parse::<SocketAddr>().map_err(|_| format!("invalid --bench-ws-addr value '{raw}' (expected host:port)"))?;
+            cli.bench_ws_addr = Some(addr);
+            Ok(())
+        }
+        "--stack-name" => {
+            cli.stack_name = take_flag_val(a, i, fl, inl)?.to_string();
+            Ok(())
+        }
+        "--server-pid" => {
+            let raw = take_flag_val(a, i, fl, inl)?;
+            let pid = raw.parse::<u32>().ok().filter(|&p| p > 0).ok_or_else(|| format!("invalid --server-pid value '{raw}'"))?;
+            cli.server_pid = Some(pid);
+            Ok(())
+        }
+        "--save-baseline" => {
+            cli.save_baseline = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?));
+            Ok(())
+        }
+        "--baseline" | "--compare-baseline" => {
+            cli.compare_baseline = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?));
+            Ok(())
+        }
+        "--max-regression-pct" => {
+            cli.max_regression_pct = parse_f64_nonneg(fl, take_flag_val(a, i, fl, inl)?)?;
+            Ok(())
+        }
+        "--min-delta-ns" => {
+            cli.min_delta_ns = parse_f64_nonneg(fl, take_flag_val(a, i, fl, inl)?)?;
+            Ok(())
+        }
+        "--gate-all" if inl.is_none() => {
+            cli.gate_all = true;
+            Ok(())
+        }
         _ => Err(format!("unknown argument '{}'", a[*i])),
     })?;
     if cli.self_test {
@@ -211,11 +334,13 @@ fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<E2eCli
             cli.h2_in_flight = 4;
         }
         if !h3_inflight_set {
-            cli.h3_in_flight = 4;
+            cli.h3_in_flight = if h2_inflight_set { cli.h2_in_flight } else { 4 };
         }
         if !srv_threads_set {
             cli.server_threads = 2;
         }
+    } else if !h3_inflight_set && h2_inflight_set {
+        cli.h3_in_flight = cli.h2_in_flight;
     }
     Ok(cli)
 }
@@ -2506,7 +2631,7 @@ fn run_serve_mode(mode: &str, server_threads: usize, transport: TcpTransport, ud
     #[cfg(feature = "h3-quic")]
     let _ = udp_offload;
     match mode {
-        "h1" | "h1-proxy" | "h2c" | "h2c-proxy" => {
+        "h1" | "h1-proxy" | "h2c" | "h2c-proxy" | "ws" => {
             let Ok(listener) = bind_tcp_listener_for_bench() else { return ExitCode::FAILURE };
             let Ok(addr) = listener.local_addr() else { return ExitCode::FAILURE };
             announce_ready(addr);
@@ -2514,6 +2639,7 @@ fn run_serve_mode(mode: &str, server_threads: usize, transport: TcpTransport, ud
                 "h1" => serve_h1_loop(listener, server_threads, transport, None),
                 "h1-proxy" => serve_h1_proxy_loop(listener, server_threads, transport, None),
                 "h2c-proxy" => serve_h2c_proxy_loop(listener, server_threads, transport, None),
+                "ws" => serve_ws_loop(listener, server_threads, transport, None),
                 _ => serve_h2c_loop(listener, server_threads, transport, None),
             }
             ExitCode::SUCCESS
@@ -2557,11 +2683,332 @@ struct RunCfg {
     warmup: usize,
     concurrency: usize,
     h2_in_flight: usize,
+    h3_in_flight: usize,
+    workload: WorkloadSelection,
     server_threads: usize,
     target_rps: usize,
     transport: TcpTransport,
     udp_offload: bool,
     isolate: bool,
+}
+
+const WS_BENCH_PAYLOAD: &[u8] = concat!(
+    "{\"service\":\"marbhttp-ws-e2e\",\"channel\":\"telemetry.v1\",\"status\":\"ok\",",
+    "\"metrics\":{\"rps\":125000,\"p50_us\":18.4,\"p99_us\":64.2,\"compressed\":true},",
+    "\"tags\":[\"websocket\",\"rfc6455\",\"rfc7692\",\"permessage-deflate\",\"loopback\",\"zero-copy\"],",
+    "\"padding\":\"marbhttp-permessage-deflate-benchmark-payload-marbhttp-permessage-deflate-benchmark-payload\"}"
+)
+.as_bytes();
+
+fn read_ws_frame(stream: &mut TcpStream, rbuf: &mut Vec<u8>, dec: &mut WsFrameDecoder, payload_out: &mut Vec<u8>) -> Result<FrameHeader, String> {
+    let mut tmp = [0u8; 4096];
+    let (hdr, hdr_len) = loop {
+        match dec.decode_header(rbuf).map_err(|e| format!("ws header decode: {e:?}"))? {
+            FrameHeaderStatus::Complete(h, n) => break (h, n),
+            FrameHeaderStatus::Partial(_) => {
+                let n = stream.read(&mut tmp).map_err(|e| format!("ws read header: {e}"))?;
+                if n == 0 {
+                    return Err("ws unexpected EOF reading header".into());
+                }
+                rbuf.extend_from_slice(&tmp[..n]);
+            }
+        }
+    };
+    let plen = usize::try_from(hdr.payload_len).map_err(|_| "ws payload_len overflow".to_string())?;
+    let total = hdr_len + plen;
+    while rbuf.len() < total {
+        let n = stream.read(&mut tmp).map_err(|e| format!("ws read payload: {e}"))?;
+        if n == 0 {
+            return Err("ws unexpected EOF reading payload".into());
+        }
+        rbuf.extend_from_slice(&tmp[..n]);
+    }
+    payload_out.clear();
+    payload_out.extend_from_slice(&rbuf[hdr_len..total]);
+    rbuf.drain(..total);
+    if let Some(mask) = hdr.mask {
+        apply_mask(mask, payload_out);
+    }
+    dec.validate_payload_chunk(&hdr, payload_out, true).map_err(|e| format!("ws payload validate: {e:?}"))?;
+    Ok(hdr)
+}
+
+fn write_ws_frame(stream: &mut TcpStream, fin: bool, rsv1: bool, opcode: Opcode, mask: Option<[u8; 4]>, payload: &[u8], wbuf: &mut Vec<u8>) -> Result<(), String> {
+    wbuf.clear();
+    let hdr = FrameHeader::new(fin, opcode, payload.len() as u64).with_rsv1(rsv1).with_mask(mask);
+    let mut hbuf = [0u8; 16];
+    let mut hsink = SliceSink::new(&mut hbuf);
+    let hlen = hdr.encode(&mut hsink).map_err(|e| format!("ws hdr encode: {e:?}"))?;
+    wbuf.extend_from_slice(&hbuf[..hlen]);
+    let body_off = wbuf.len();
+    wbuf.extend_from_slice(payload);
+    if let Some(m) = mask {
+        apply_mask(m, &mut wbuf[body_off..]);
+    }
+    stream.write_all(wbuf).map_err(|e| format!("ws write frame: {e}"))
+}
+
+fn serve_ws_conn(mut stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut rbuf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = rbuf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if rbuf.len() > 16_384 {
+            return;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+        }
+    };
+    let mut req = SpanReq::default();
+    let Ok(SecureStatus::Complete(_)) = parse_request_secure_default(&rbuf[..head_end], &mut req) else {
+        return;
+    };
+    let head = &rbuf[..head_end];
+    let path = req.path_slice(head);
+    let ws_key = req.headers_all(head, b"sec-websocket-key").next().and_then(|val| SecWebSocketKey::parse(val).ok());
+    let ws_ext_raw = req.headers_all(head, b"sec-websocket-extensions").next().map(|val| val.to_vec());
+    let Some(key) = ws_key else { return };
+    let accept = SecWebSocketAccept::from_key(key);
+    let mut accept_buf = [0u8; 64];
+    let mut accept_sink = SliceSink::new(&mut accept_buf);
+    if accept.encode(&mut accept_sink).is_err() {
+        return;
+    }
+    let deflate_cfg = if path == b"/ws-deflate" {
+        ws_ext_raw.as_deref().and_then(|raw| SecWebSocketExtensions::parse(raw).ok()).and_then(|exts| {
+            let policy = PerMessageDeflatePolicy::new().with_server_no_context_takeover(true).with_client_no_context_takeover(true);
+            PerMessageDeflateConfig::negotiate_from_extensions(&exts, &policy)
+        })
+    } else {
+        None
+    };
+    let mut resp = Vec::with_capacity(256);
+    resp.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
+    resp.extend_from_slice(accept_sink.as_slice());
+    resp.extend_from_slice(b"\r\n");
+    if let Some(cfg) = deflate_cfg {
+        let mut ext_buf = [0u8; 128];
+        let mut ext_sink = SliceSink::new(&mut ext_buf);
+        if cfg.encode(&mut ext_sink).is_ok() {
+            resp.extend_from_slice(b"Sec-WebSocket-Extensions: ");
+            resp.extend_from_slice(ext_sink.as_slice());
+            resp.extend_from_slice(b"\r\n");
+        }
+    }
+    resp.extend_from_slice(b"\r\n");
+    if stream.write_all(&resp).is_err() {
+        return;
+    }
+    rbuf.drain(..head_end);
+
+    let mut dec = WsFrameDecoder::new(WsFrameConfig::new(WsRole::Server).with_allow_rsv1(deflate_cfg.is_some()).with_max_frame_payload(1 << 20).with_max_message_payload(1 << 20));
+    let mut comp = deflate_cfg.map(|c| WsMessageCompressor::for_role(BodyWsDeflateCompressor::new(CompressionLevel::Fast, c.no_context_takeover_for_sender(WsRole::Server)), &c, WsRole::Server));
+    let mut decomp = deflate_cfg.map(|c| WsMessageDecompressor::for_role(BodyWsDeflateDecompressor::new(), &c, WsRole::Server, 1 << 20));
+    let mut payload = Vec::with_capacity(1024);
+    let mut plain = Vec::with_capacity(1024);
+    let mut wire = Vec::with_capacity(1024);
+    let mut wbuf = Vec::with_capacity(1024);
+
+    while let Ok(hdr) = read_ws_frame(&mut stream, &mut rbuf, &mut dec, &mut payload) {
+        match hdr.opcode {
+            Opcode::Close => {
+                let _ = write_ws_frame(&mut stream, true, false, Opcode::Close, None, &payload, &mut wbuf);
+                break;
+            }
+            Opcode::Ping => {
+                if write_ws_frame(&mut stream, true, false, Opcode::Pong, None, &payload, &mut wbuf).is_err() {
+                    break;
+                }
+            }
+            Opcode::Text | Opcode::Binary => {
+                if hdr.rsv1
+                    && let (Some(d), Some(c)) = (decomp.as_mut(), comp.as_mut())
+                {
+                    plain.clear();
+                    if d.decompress_message(hdr.opcode, &payload, &mut plain).is_err() {
+                        break;
+                    }
+                    wire.clear();
+                    if c.compress_message(hdr.opcode, &plain, &mut wire).is_err() {
+                        break;
+                    }
+                    if write_ws_frame(&mut stream, true, true, hdr.opcode, None, &wire, &mut wbuf).is_err() {
+                        break;
+                    }
+                } else if write_ws_frame(&mut stream, true, false, hdr.opcode, None, &payload, &mut wbuf).is_err() {
+                    break;
+                }
+            }
+            Opcode::Pong | Opcode::Continuation => {}
+        }
+    }
+}
+
+fn serve_ws_loop(listener: TcpListener, server_threads: usize, _transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
+    serve_tcp_multithreaded(listener, server_threads, stop, serve_ws_conn);
+}
+
+fn ws_client_handshake(stream: &mut TcpStream, path: &str, use_deflate: bool) -> Result<(Vec<u8>, Option<PerMessageDeflateConfig>), String> {
+    let key = SecWebSocketKey::from_nonce(*b"0123456789abcdef");
+    let mut key_buf = [0u8; 32];
+    let mut key_sink = SliceSink::new(&mut key_buf);
+    key.encode(&mut key_sink).map_err(|e| format!("ws key encode: {e:?}"))?;
+    let expected_accept = SecWebSocketAccept::from_key(key);
+    let mut exp_buf = [0u8; 64];
+    let mut exp_sink = SliceSink::new(&mut exp_buf);
+    expected_accept.encode(&mut exp_sink).map_err(|e| format!("ws accept encode: {e:?}"))?;
+
+    let mut req = Vec::with_capacity(256);
+    req.extend_from_slice(b"GET ");
+    req.extend_from_slice(path.as_bytes());
+    req.extend_from_slice(b" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ");
+    req.extend_from_slice(key_sink.as_slice());
+    req.extend_from_slice(b"\r\n");
+    if use_deflate {
+        req.extend_from_slice(b"Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n");
+    }
+    req.extend_from_slice(b"\r\n");
+    stream.write_all(&req).map_err(|e| format!("ws handshake write: {e}"))?;
+
+    let mut rbuf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let head_end = loop {
+        if let Some(pos) = rbuf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut tmp).map_err(|e| format!("ws handshake read: {e}"))?;
+        if n == 0 {
+            return Err("ws handshake EOF before 101".into());
+        }
+        rbuf.extend_from_slice(&tmp[..n]);
+    };
+    let head_str = std::str::from_utf8(&rbuf[..head_end]).map_err(|_| "ws handshake non-utf8".to_string())?;
+    if !head_str.starts_with("HTTP/1.1 101 ") {
+        return Err(format!("ws handshake expected 101, got: {}", head_str.lines().next().unwrap_or("")));
+    }
+    let exp_str = std::str::from_utf8(exp_sink.as_slice()).map_err(|_| "ws accept utf8".to_string())?;
+    let mut accept_ok = false;
+    let mut negotiated = None;
+    for line in head_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("sec-websocket-accept") && vt == exp_str {
+                accept_ok = true;
+            } else if kt.eq_ignore_ascii_case("sec-websocket-extensions")
+                && let Ok(exts) = SecWebSocketExtensions::parse(vt.as_bytes())
+                && let Some(ext) = exts.iter().next()
+                && let Ok(cfg) = PerMessageDeflateConfig::parse_response(&ext)
+            {
+                negotiated = Some(cfg);
+            }
+        }
+    }
+    if !accept_ok {
+        return Err("ws handshake Sec-WebSocket-Accept mismatch".into());
+    }
+    if use_deflate && negotiated.is_none() {
+        return Err("ws-deflate handshake server did not negotiate permessage-deflate".into());
+    }
+    rbuf.drain(..head_end);
+    Ok((rbuf, negotiated))
+}
+
+fn run_ws_case_on(addr: SocketAddr, name: &'static str, protocol: &'static str, path: &'static str, use_deflate: bool, opts: LoadOpts) -> Result<BenchMetric, String> {
+    let ctx = MetricContext { name, protocol, load_mode: if opts.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: opts.isolation, server_pid: opts.server_pid };
+    run_concurrent_workers(opts.concurrency, opts.iters, name, ctx, move |worker_idx, gate| {
+        let mut st = connect_tcp_stream(addr, name)?;
+        let (mut rbuf, deflate_cfg) = ws_client_handshake(&mut st, path, use_deflate)?;
+        let mut dec = WsFrameDecoder::new(WsFrameConfig::new(WsRole::Client).with_allow_rsv1(use_deflate).with_max_frame_payload(1 << 20).with_max_message_payload(1 << 20));
+        let mut comp = deflate_cfg.map(|c| WsMessageCompressor::for_role(BodyWsDeflateCompressor::new(CompressionLevel::Fast, c.no_context_takeover_for_sender(WsRole::Client)), &c, WsRole::Client));
+        let mut decomp = deflate_cfg.map(|c| WsMessageDecompressor::for_role(BodyWsDeflateDecompressor::new(), &c, WsRole::Client, 1 << 20));
+        let mut rx_payload = Vec::with_capacity(1024);
+        let mut plain = Vec::with_capacity(1024);
+        let mut wire = Vec::with_capacity(1024);
+        let mut wbuf = Vec::with_capacity(1024);
+        let mask = [0x12, 0x34, 0x56, (worker_idx as u8).wrapping_add(0x78)];
+
+        let mut roundtrip = |st: &mut TcpStream| -> Result<(), String> {
+            if use_deflate {
+                let c = comp.as_mut().ok_or("missing ws compressor")?;
+                let d = decomp.as_mut().ok_or("missing ws decompressor")?;
+                wire.clear();
+                c.compress_message(Opcode::Text, WS_BENCH_PAYLOAD, &mut wire).map_err(|e| format!("ws compress: {e:?}"))?;
+                write_ws_frame(st, true, true, Opcode::Text, Some(mask), &wire, &mut wbuf)?;
+                let hdr = read_ws_frame(st, &mut rbuf, &mut dec, &mut rx_payload)?;
+                if hdr.opcode != Opcode::Text {
+                    return Err(format!("ws-deflate unexpected opcode {:?}", hdr.opcode));
+                }
+                if hdr.rsv1 {
+                    plain.clear();
+                    d.decompress_message(Opcode::Text, &rx_payload, &mut plain).map_err(|e| format!("ws decompress: {e:?}"))?;
+                    if plain != WS_BENCH_PAYLOAD {
+                        return Err(format!("ws-deflate echo payload mismatch (len={})", plain.len()));
+                    }
+                } else if rx_payload != WS_BENCH_PAYLOAD {
+                    return Err(format!("ws-deflate uncompressed echo mismatch (len={})", rx_payload.len()));
+                }
+            } else {
+                write_ws_frame(st, true, false, Opcode::Text, Some(mask), WS_BENCH_PAYLOAD, &mut wbuf)?;
+                let hdr = read_ws_frame(st, &mut rbuf, &mut dec, &mut rx_payload)?;
+                if hdr.opcode != Opcode::Text || hdr.rsv1 || rx_payload != WS_BENCH_PAYLOAD {
+                    return Err(format!("ws echo mismatch (op={:?}, rsv1={}, len={})", hdr.opcode, hdr.rsv1, rx_payload.len()));
+                }
+            }
+            Ok(())
+        };
+
+        for _ in 0..opts.warmup {
+            roundtrip(&mut st)?;
+        }
+        if !gate.arrive() {
+            return Err(format!("{name} warmup aborted by sibling worker"));
+        }
+        let mut samples = Vec::with_capacity(opts.iters);
+        let worker_start = Instant::now();
+        for i in 0..opts.iters {
+            let t0 = paced_start(worker_start, worker_idx, i, opts.concurrency, opts.target_rps);
+            roundtrip(&mut st)?;
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let _ = write_ws_frame(&mut st, true, false, Opcode::Close, Some(mask), &1000u16.to_be_bytes(), &mut wbuf);
+        Ok(samples)
+    })
+}
+
+fn run_ws_benches(cfg: RunCfg) -> Result<Vec<BenchMetric>, String> {
+    if !cfg.workload.ws && !cfg.workload.ws_deflate {
+        return Ok(Vec::new());
+    }
+    let srv = start_tcp_server(cfg, "ws", serve_ws_loop)?;
+    let opts = LoadOpts { iters: cfg.iters, warmup: cfg.warmup, concurrency: cfg.concurrency, target_rps: cfg.target_rps, server_pid: srv.server_pid(), isolation: srv.isolation };
+    let mut out = Vec::with_capacity(2);
+    if cfg.workload.ws {
+        out.push(run_ws_case_on(srv.addr, "ws_echo", "websocket", "/ws", false, opts)?);
+    }
+    if cfg.workload.ws_deflate {
+        out.push(run_ws_case_on(srv.addr, "ws_deflate_echo", "websocket-deflate", "/ws-deflate", true, opts)?);
+    }
+    Ok(out)
+}
+
+fn run_external_ws_benches(addr: SocketAddr, cfg: RunCfg, server_pid: Option<u32>) -> Result<Vec<BenchMetric>, String> {
+    let opts = LoadOpts { iters: cfg.iters, warmup: cfg.warmup, concurrency: cfg.concurrency, target_rps: cfg.target_rps, server_pid, isolation: "external" };
+    let mut out = Vec::with_capacity(2);
+    if cfg.workload.ws || !cfg.workload.explicit_filter {
+        out.push(run_ws_case_on(addr, "ws_echo", "websocket", "/ws", false, opts)?);
+    }
+    if cfg.workload.ws_deflate || !cfg.workload.explicit_filter {
+        out.push(run_ws_case_on(addr, "ws_deflate_echo", "websocket-deflate", "/ws-deflate", true, opts)?);
+    }
+    Ok(out)
 }
 
 fn run_h1_request_case_arc(addr: SocketAddr, name: &'static str, protocol: &'static str, req: Arc<[u8]>, opts: LoadOpts) -> Result<BenchMetric, String> {
@@ -2912,7 +3359,7 @@ fn wait_h3_udp_readable(_sock: &UdpSocket, timeout: Duration) {
 #[cfg(not(feature = "h3-quic"))]
 fn run_h3_udp_open_loop_worker(state: &mut H3UdpClientState, sock: &UdpSocket, worker_idx: usize, cfg: RunCfg, iters: usize, samples: &mut Vec<u64>) -> Result<usize, String> {
     sock.set_nonblocking(true).map_err(|e| format!("h3 set_nonblocking: {e}"))?;
-    let max_in_flight = cfg.h2_in_flight.clamp(1, 64);
+    let max_in_flight = cfg.h3_in_flight.clamp(1, 64);
     let mut in_flight: [Option<Instant>; 256] = [None; 256];
     let mut in_flight_len = 0usize;
     let mut peak_in_flight = 0usize;
@@ -3101,7 +3548,15 @@ mod h3_quic_tls {
             loop {
                 match dgram_h3.recv_datagram().await {
                     Ok((sid, payload)) => {
-                        let _ = dgram_h3.send_datagram(sid, &payload);
+                        for _ in 0..50 {
+                            match dgram_h3.send_datagram(sid, &payload) {
+                                Ok(()) => break,
+                                Err(QuinnH3Error::H3(H3Error::SettingsError)) => {
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                }
+                                Err(_) => break,
+                            }
+                        }
                     }
                     Err(QuinnH3Error::H3(H3Error::SettingsError)) => {
                         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -3209,7 +3664,7 @@ mod h3_quic_tls {
     }
 
     pub(super) async fn run_h3_phase(client: &QuinnH3Connection, worker_idx: usize, cfg: RunCfg, iters: usize, record_samples: bool) -> Result<(Vec<u64>, usize), String> {
-        let max_in_flight = cfg.h2_in_flight.clamp(1, 32);
+        let max_in_flight = cfg.h3_in_flight.clamp(1, 32);
         let mut join_set: tokio::task::JoinSet<Result<u64, String>> = tokio::task::JoinSet::new();
         let mut samples = if record_samples { Vec::with_capacity(iters) } else { Vec::new() };
         let worker_start = Instant::now();
@@ -3370,15 +3825,23 @@ mod h3_quic_tls {
         })
     }
 
-    async fn run_dgram_echo_roundtrip(client: &QuinnH3Connection, stream_id: u64, seq: u64, is_wt: bool) -> Result<(), String> {
+    async fn run_dgram_echo_roundtrip(client: &QuinnH3Connection, wt_session: Option<&marbhttp_h3::WebTransportSession>, stream_id: u64, seq: u64) -> Result<(), String> {
         let mut msg = Vec::with_capacity(8 + DGRAM_PAYLOAD.len());
         msg.extend_from_slice(&seq.to_be_bytes());
         msg.extend_from_slice(DGRAM_PAYLOAD);
-        if is_wt {
-            client.send_webtransport_datagram(stream_id, &msg).map_err(|e| format!("wt dgram send: {e:?}"))?;
-        } else {
-            client.send_datagram(stream_id, &msg).map_err(|e| format!("h3 dgram send: {e:?}"))?;
+        if let Some(session) = wt_session {
+            session.send_datagram(&msg).map_err(|e| format!("wt dgram send: {e:?}"))?;
+            let rx_payload = tokio::time::timeout(Duration::from_secs(5), session.recv_datagram())
+                .await
+                .map_err(|_| "wt dgram recv timeout".to_string())?
+                .map_err(|e| format!("wt dgram recv: {e:?}"))?
+                .ok_or_else(|| "wt session closed before dgram echo".to_string())?;
+            if rx_payload != msg {
+                return Err(format!("wt dgram echo mismatch: len={}", rx_payload.len()));
+            }
+            return Ok(());
         }
+        client.send_datagram(stream_id, &msg).map_err(|e| format!("h3 dgram send: {e:?}"))?;
         let (rx_sid, rx_payload) = tokio::time::timeout(Duration::from_secs(5), client.recv_datagram()).await.map_err(|_| "h3 dgram recv timeout".to_string())?.map_err(|e| format!("h3 dgram recv: {e:?}"))?;
         if rx_sid != stream_id || rx_payload != msg {
             return Err(format!("h3 dgram echo mismatch: sid={rx_sid} expected={stream_id} len={}", rx_payload.len()));
@@ -3397,7 +3860,7 @@ mod h3_quic_tls {
             rt.block_on(async move {
                 let (ep, client, uni_task) = connect_h3_client(addr, "example.com", client_cfg, h3_bench_config(), Duration::from_secs(5), label).await?;
 
-                let _wt_session;
+                let wt_session;
                 let _anchor_stream;
                 let target_sid = if is_wt {
                     wait_for_peer_datagram_ready(&client, 0).await?;
@@ -3406,7 +3869,7 @@ mod h3_quic_tls {
                         .map_err(|_| "wt session open timed out".to_string())?
                         .map_err(|e| format!("wt session open: {e:?}"))?;
                     let sid = session.session_id();
-                    _wt_session = Some(session);
+                    wt_session = Some(session);
                     _anchor_stream = None;
                     sid
                 } else {
@@ -3418,13 +3881,13 @@ mod h3_quic_tls {
                         return Err("h3 dgram anchor did not return 2xx".into());
                     }
                     wait_for_peer_datagram_ready(&client, sid).await?;
-                    _wt_session = None;
+                    wt_session = None;
                     _anchor_stream = Some(anchor);
                     sid
                 };
 
                 for w in 0..cfg.warmup {
-                    run_dgram_echo_roundtrip(&client, target_sid, w as u64, is_wt).await?;
+                    run_dgram_echo_roundtrip(&client, wt_session.as_ref(), target_sid, w as u64).await?;
                 }
                 if !gate.arrive() {
                     uni_task.abort();
@@ -3434,7 +3897,7 @@ mod h3_quic_tls {
                 let worker_start = Instant::now();
                 for i in 0..cfg.iters {
                     let t0 = paced_start(worker_start, worker_idx, i, cfg.concurrency, cfg.target_rps);
-                    run_dgram_echo_roundtrip(&client, target_sid, (cfg.warmup + i) as u64, is_wt).await?;
+                    run_dgram_echo_roundtrip(&client, wt_session.as_ref(), target_sid, (cfg.warmup + i) as u64).await?;
                     samples.push(t0.elapsed().as_nanos() as u64);
                 }
                 client.close(H3ErrorCode::NoError, b"done");
@@ -3453,9 +3916,25 @@ mod h3_quic_tls {
     }
 
     pub fn run_h3_quic_tls_benches(cfg: RunCfg) -> Result<Vec<BenchMetric>, String> {
+        if !cfg.workload.any_h3() {
+            return Ok(Vec::new());
+        }
         let srv = start_h3_quic_server(cfg)?;
         let cert_der = test_cert_der()?;
-        Ok(vec![run_h3_quic_1rtt_on(&srv, cfg, &cert_der)?, run_h3_quic_0rtt_on(&srv, cfg, &cert_der)?, run_h3_quic_dgram_on(&srv, cfg, &cert_der, false)?, run_h3_quic_dgram_on(&srv, cfg, &cert_der, true)?])
+        let mut out = Vec::with_capacity(4);
+        if cfg.workload.h3_1rtt {
+            out.push(run_h3_quic_1rtt_on(&srv, cfg, &cert_der)?);
+        }
+        if cfg.workload.h3_0rtt {
+            out.push(run_h3_quic_0rtt_on(&srv, cfg, &cert_der)?);
+        }
+        if cfg.workload.h3_dgram {
+            out.push(run_h3_quic_dgram_on(&srv, cfg, &cert_der, false)?);
+        }
+        if cfg.workload.wt {
+            out.push(run_h3_quic_dgram_on(&srv, cfg, &cert_der, true)?);
+        }
+        Ok(out)
     }
 }
 
@@ -3471,6 +3950,9 @@ fn run_h3_benches(cfg: RunCfg) -> Result<Vec<BenchMetric>, String> {
 
 #[cfg(not(feature = "h3-quic"))]
 fn run_h3_benches(cfg: RunCfg) -> Result<Vec<BenchMetric>, String> {
+    if cfg.workload.explicit_filter && !cfg.workload.h3_1rtt {
+        return Ok(Vec::new());
+    }
     Ok(vec![run_h3_bench(cfg)?])
 }
 
@@ -3630,30 +4112,44 @@ fn build_post_64k_request() -> Arc<[u8]> {
 }
 
 fn run_all(cfg: RunCfg, rattle_corpus: bool) -> Result<Vec<BenchMetric>, String> {
-    let mut metrics = Vec::with_capacity(16);
-    metrics.push(run_h1_keepalive_bench(cfg)?);
-    metrics.push(run_h1_reverse_proxy_bench(cfg)?);
-    metrics.push(run_h2c_bench(cfg)?);
-    metrics.push(run_h2c_reverse_proxy_bench(cfg)?);
+    let mut metrics = Vec::with_capacity(18);
+    if !cfg.workload.explicit_filter {
+        metrics.push(run_h1_keepalive_bench(cfg)?);
+        metrics.push(run_h1_reverse_proxy_bench(cfg)?);
+        metrics.push(run_h2c_bench(cfg)?);
+        metrics.push(run_h2c_reverse_proxy_bench(cfg)?);
+    }
+    metrics.extend(run_ws_benches(cfg)?);
     metrics.extend(run_h3_benches(cfg)?);
 
-    let srv = start_httpbin_server(cfg)?;
-    let load_opts = LoadOpts { iters: cfg.iters, warmup: cfg.warmup, concurrency: cfg.concurrency, target_rps: cfg.target_rps, server_pid: srv.server_pid(), isolation: srv.isolation };
-    metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_get", b"GET /get?bench=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
-    metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_get_2params", b"GET /get?a=1&b=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
-    metrics.push(run_httpbin_case(
-        srv.addr,
-        "httpbin_mh_post",
-        b"POST /post HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: keep-alive\r\n\r\n{\"bench\":\"e2e_ok\"}",
-        load_opts,
-    )?);
-    metrics.push(run_h1_request_case_arc(srv.addr, "httpbin_mh_post_64k", "httpbin_mh", build_post_64k_request(), load_opts)?);
-    metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_gzip", b"GET /gzip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
-    metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_bytes_4k", b"GET /bytes/4096 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
-    if rattle_corpus {
-        metrics.push(run_rattle_corpus_case(srv.addr, load_opts)?);
+    if !cfg.workload.explicit_filter {
+        let srv = start_httpbin_server(cfg)?;
+        let load_opts = LoadOpts { iters: cfg.iters, warmup: cfg.warmup, concurrency: cfg.concurrency, target_rps: cfg.target_rps, server_pid: srv.server_pid(), isolation: srv.isolation };
+        metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_get", b"GET /get?bench=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
+        metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_get_2params", b"GET /get?a=1&b=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
+        metrics.push(run_httpbin_case(
+            srv.addr,
+            "httpbin_mh_post",
+            b"POST /post HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: keep-alive\r\n\r\n{\"bench\":\"e2e_ok\"}",
+            load_opts,
+        )?);
+        metrics.push(run_h1_request_case_arc(srv.addr, "httpbin_mh_post_64k", "httpbin_mh", build_post_64k_request(), load_opts)?);
+        metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_gzip", b"GET /gzip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
+        metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_bytes_4k", b"GET /bytes/4096 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
+        if rattle_corpus {
+            metrics.push(run_rattle_corpus_case(srv.addr, load_opts)?);
+        }
     }
     Ok(metrics)
+}
+
+fn metrics_to_bench_report(metrics: &[BenchMetric]) -> BenchReport {
+    let mut rep = BenchReport::new("e2e_bench");
+    for m in metrics {
+        let ns_per_op = if m.rps > 0.0 { 1_000_000_000.0 / m.rps } else { 0.0 };
+        rep.push_with_role(m.name, m.requests, ns_per_op, BenchRole::Gated);
+    }
+    rep
 }
 
 fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
@@ -3664,14 +4160,16 @@ fn format_json(cli: &E2eCli, metrics: &[BenchMetric]) -> String {
     let _ = write!(
         out,
         concat!(
-            "{{\"schema_version\":1,\"iters\":{},\"warmup\":{},\"concurrency\":{},\"h2_in_flight\":{},",
+            "{{\"schema_version\":1,\"stack\":\"{}\",\"iters\":{},\"warmup\":{},\"concurrency\":{},\"h2_in_flight\":{},\"h3_in_flight\":{},",
             "\"server_threads\":{},\"target_rps\":{},\"tcp_transport\":\"{}\",\"udp_offload\":{},",
             "\"allocator\":\"{}\",\"rss_kib\":{},\"pss_kib\":{},\"benchmarks\":["
         ),
+        json_escape(if cli.bench_ws_addr.is_some() { &cli.stack_name } else { "marbhttp" }),
         cli.iters,
         cli.warmup,
         cli.concurrency,
         cli.h2_in_flight,
+        cli.h3_in_flight,
         cli.server_threads,
         cli.target_rps,
         cli.transport.resolved_label(),
@@ -3739,42 +4237,67 @@ fn main() -> ExitCode {
     if cli.help {
         println!(concat!(
             "Usage: e2e_bench [OPTIONS]\n\nOptions:\n",
-            "  --iters <N>           Requests per worker (default: 200; 32 with --self-test).\n",
-            "  --warmup <N>          Unmeasured warmup requests per worker before timing (default: 32; 4 with --self-test).\n",
-            "  --concurrency <N>     Concurrent client workers (default: 4; 2 with --self-test).\n",
-            "  --h2-in-flight <N>    Max concurrent multiplexed HTTP/2 & HTTP/3 streams per worker (default: 8; 4 with --self-test).\n",
-            "  --server-threads <N>  Multi-threaded server listener/worker threads (default: 2).\n",
-            "  --target-rps <N>      Enable open-loop pacing at target RPS (measures queueing latency).\n",
-            "  --transport <MODE>    TCP server transport: auto|blocking|epoll (default: auto; epoll on Linux).\n",
-            "  --no-udp-offload      Disable Linux UDP GSO/GRO socket offload adapter.\n",
-            "  --rattle-corpus       Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh.\n",
-            "  --self-test           Fast deterministic smoke run verifying all E2E loops.\n",
-            "  --json                Emit machine-readable JSON report to stdout.\n",
-            "  --serve <MODE>        Internal isolated server subprocess mode (h1|h1-proxy|h2c|h2c-proxy|h3-quic|h3-quic-udp|httpbin).\n",
-            "  -h, --help            Print this help message and exit."
+            "  --iters <N>                 Requests per worker (default: 200; 32 with --self-test).\n",
+            "  --warmup <N>                Unmeasured warmup requests per worker before timing (default: 32; 4 with --self-test).\n",
+            "  --concurrency <N>           Concurrent client workers (default: 4; 2 with --self-test).\n",
+            "  --h2-in-flight <N>          Max concurrent multiplexed HTTP/2 streams per worker (default: 8; 4 with --self-test).\n",
+            "  --h3-in-flight <N>          Max concurrent multiplexed HTTP/3 streams per worker (defaults to --h2-in-flight).\n",
+            "  --workload <LIST>           Comma-separated suites: all|h3-1rtt|h3-0rtt|h3-dgram|wt|ws|ws-deflate.\n",
+            "  --server-threads <N>        Multi-threaded server listener/worker threads (default: 2).\n",
+            "  --target-rps <N>            Enable open-loop pacing at target RPS (measures queueing latency).\n",
+            "  --transport <MODE>          TCP server transport: auto|blocking|epoll (default: auto; epoll on Linux).\n",
+            "  --no-udp-offload            Disable Linux UDP GSO/GRO socket offload adapter.\n",
+            "  --rattle-corpus             Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh.\n",
+            "  --self-test                 Fast deterministic smoke run verifying all E2E loops.\n",
+            "  --json                      Emit machine-readable JSON report to stdout.\n",
+            "  --save-baseline <path>      Write deterministic JSON baseline snapshot to <path>.\n",
+            "  --baseline <path>           Compare current run against baseline JSON at <path> (alias: --compare-baseline).\n",
+            "  --compare-baseline <path>   Compare current run against baseline JSON at <path>.\n",
+            "  --max-regression-pct <f64>  Max allowed % slowdown before failing (default: 5.0).\n",
+            "  --min-delta-ns <f64>        Min absolute ns/op slowdown floor before failing (default: 1.5).\n",
+            "  --gate-all                  Also gate reference rows against regression thresholds.\n",
+            "  --bench-ws-addr <addr>      Benchmark an external live WebSocket server (/ws and /ws-deflate).\n",
+            "  --stack-name <name>         Label for --bench-ws-addr external server (default: external).\n",
+            "  --server-pid <pid>          External server PID for RSS/PSS memory sampling with --bench-ws-addr.\n",
+            "  --serve <MODE>              Internal isolated server subprocess mode (h1|h1-proxy|h2c|h2c-proxy|ws|h3-quic|h3-quic-udp|httpbin).\n",
+            "  -h, --help                  Print this help message and exit."
         ));
         return ExitCode::SUCCESS;
     }
     if let Some(mode) = cli.serve.as_deref() {
         return run_serve_mode(mode, cli.server_threads, cli.transport, cli.udp_offload);
     }
+    let baseline_cli = cli.baseline_cli();
+    let preloaded_baseline = preload_baseline(&baseline_cli, "e2e_bench").unwrap_or_else(die_arg);
+    let workload = cli.workload_selection().unwrap_or_else(die_arg);
     let cfg = RunCfg {
         iters: cli.iters,
         warmup: cli.warmup,
         concurrency: cli.concurrency,
         h2_in_flight: cli.h2_in_flight,
+        h3_in_flight: cli.h3_in_flight,
+        workload,
         server_threads: cli.server_threads,
         target_rps: cli.target_rps,
         transport: cli.transport,
         udp_offload: cli.udp_offload,
         isolate: true,
     };
-    match run_all(cfg, cli.rattle_corpus) {
+    let result = match cli.bench_ws_addr {
+        Some(addr) => run_external_ws_benches(addr, cfg, cli.server_pid),
+        None => run_all(cfg, cli.rattle_corpus),
+    };
+    match result {
         Ok(metrics) => {
             if cli.json {
                 println!("{}", format_json(&cli, &metrics));
             } else {
                 print!("{}", format_table(&metrics));
+            }
+            if baseline_cli.save_baseline.is_some() || baseline_cli.compare_baseline.is_some() {
+                let rep = metrics_to_bench_report(&metrics);
+                let code = finish_baseline_check(&baseline_cli, &rep, preloaded_baseline.as_ref(), cli.json);
+                return ExitCode::from(code as u8);
             }
             ExitCode::SUCCESS
         }
@@ -3812,6 +4335,14 @@ mod tests {
                 transport: TcpTransport::Auto,
                 udp_offload: true,
                 serve: None,
+                bench_ws_addr: None,
+                stack_name: String::from("external"),
+                server_pid: None,
+                save_baseline: None,
+                compare_baseline: None,
+                max_regression_pct: 5.0,
+                min_delta_ns: 1.5,
+                gate_all: false,
             }
         );
         assert_eq!(
@@ -3823,14 +4354,20 @@ mod tests {
                 "--concurrency=3",
                 "--h2-in-flight=16",
                 "--h3-in-flight=12",
-                "--workload=h3-1rtt,wt",
+                "--workload=h3-1rtt,wt,ws,ws-deflate",
                 "--server-threads",
                 "4",
                 "--target-rps",
                 "500",
                 "--transport",
                 "blocking",
-                "--no-udp-offload"
+                "--no-udp-offload",
+                "--save-baseline",
+                "/tmp/e2e_base.json",
+                "--baseline=/tmp/e2e_ref.json",
+                "--max-regression-pct=7.5",
+                "--min-delta-ns=2.0",
+                "--gate-all"
             ])
             .unwrap(),
             E2eCli {
@@ -3843,16 +4380,28 @@ mod tests {
                 concurrency: 3,
                 h2_in_flight: 16,
                 h3_in_flight: 12,
-                workload: Some("h3-1rtt,wt".to_string()),
+                workload: Some("h3-1rtt,wt,ws,ws-deflate".to_string()),
                 server_threads: 4,
                 target_rps: 500,
                 transport: TcpTransport::Blocking,
                 udp_offload: false,
                 serve: None,
+                bench_ws_addr: None,
+                stack_name: String::from("external"),
+                server_pid: None,
+                save_baseline: Some(PathBuf::from("/tmp/e2e_base.json")),
+                compare_baseline: Some(PathBuf::from("/tmp/e2e_ref.json")),
+                max_regression_pct: 7.5,
+                min_delta_ns: 2.0,
+                gate_all: true,
             }
         );
+        // When --h2-in-flight is set without --h3-in-flight, h3_in_flight inherits h2_in_flight.
+        assert_eq!(parse_cli(["--h2-in-flight=12"]).unwrap().h3_in_flight, 12);
         assert!(parse_cli(["--h3-in-flight", "0"]).is_err());
         assert!(parse_cli(["--workload", "unknown-wl"]).is_err());
+        assert!(parse_cli(["--max-regression-pct", "-1"]).is_err());
+        assert!(parse_cli(["--min-delta-ns", "nan"]).is_err());
         assert_eq!(parse_cli(["--transport=epoll"]).unwrap().transport, TcpTransport::Epoll);
         assert!(parse_cli(["--transport", "invalid"]).is_err());
         assert!(parse_cli(["--iters", "0"]).is_err());
@@ -3862,6 +4411,46 @@ mod tests {
         assert!(parse_cli(["--target-rps", "0"]).is_err());
         assert!(parse_cli(["--unknown"]).is_err());
         assert!((percentile_us(&[1000, 2000, 3000, 4000, 10_000], 0.50) - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn e2e_ws_and_deflate_and_baseline_gating() {
+        let cfg = RunCfg {
+            iters: 8,
+            warmup: 2,
+            concurrency: 2,
+            h2_in_flight: 4,
+            h3_in_flight: 4,
+            workload: WorkloadSelection::parse("ws,ws-deflate").unwrap(),
+            server_threads: 2,
+            target_rps: 0,
+            transport: TcpTransport::Auto,
+            udp_offload: true,
+            isolate: false,
+        };
+        let metrics = run_all(cfg, false).expect("ws + ws-deflate filtered run should pass");
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(metrics[0].name, "ws_echo");
+        assert_eq!(metrics[0].protocol, "websocket");
+        assert_eq!(metrics[1].name, "ws_deflate_echo");
+        assert_eq!(metrics[1].protocol, "websocket-deflate");
+        for m in &metrics {
+            assert_eq!(m.requests, 16);
+            assert!(m.rps > 0.0);
+        }
+
+        // Verify baseline save + pass + regression fail via bench::finish_baseline_check.
+        let rep = metrics_to_bench_report(&metrics);
+        let tmp_base = std::env::temp_dir().join(format!("e2e_bench_base_{}.json", std::process::id()));
+        let save_cli = BaselineCli { save_baseline: Some(tmp_base.clone()), ..BaselineCli::default() };
+        assert_eq!(finish_baseline_check(&save_cli, &rep, None, true), 0);
+        let cmp_cli = BaselineCli { compare_baseline: Some(tmp_base.clone()), max_regression_pct: 5.0, min_delta_ns: 1.5, ..BaselineCli::default() };
+        let pre = preload_baseline(&cmp_cli, "e2e_bench").expect("preload").expect("some");
+        assert_eq!(finish_baseline_check(&cmp_cli, &rep, Some(&pre), true), 0);
+        let mut regressed = rep.clone();
+        regressed.results[0].ns_per_iter = pre.results[0].ns_per_iter * 2.5 + 100.0;
+        assert_eq!(finish_baseline_check(&cmp_cli, &regressed, Some(&pre), true), 1);
+        let _ = std::fs::remove_file(&tmp_base);
     }
 
     #[test]
@@ -3888,6 +4477,8 @@ mod tests {
             warmup: cli.warmup,
             concurrency: cli.concurrency,
             h2_in_flight: cli.h2_in_flight,
+            h3_in_flight: cli.h3_in_flight,
+            workload: cli.workload_selection().unwrap(),
             server_threads: cli.server_threads,
             target_rps: cli.target_rps,
             transport: cli.transport,
@@ -3896,12 +4487,14 @@ mod tests {
         };
         let metrics = run_all(cfg, cli.rattle_corpus).expect("e2e self-test should pass");
         #[cfg(feature = "h3-quic")]
-        let expected_len = 15;
+        let expected_len = 17;
         #[cfg(not(feature = "h3-quic"))]
-        let expected_len = 12;
+        let expected_len = 14;
         assert_eq!(metrics.len(), expected_len);
         assert!(metrics.iter().any(|m| m.name == "h1_reverse_proxy_get" && m.protocol == "http/1.1-proxy"));
         assert!(metrics.iter().any(|m| m.name == "h2c_reverse_proxy_get" && m.protocol == "http/2-proxy"));
+        assert!(metrics.iter().any(|m| m.name == "ws_echo" && m.protocol == "websocket"));
+        assert!(metrics.iter().any(|m| m.name == "ws_deflate_echo" && m.protocol == "websocket-deflate"));
         assert!(metrics.iter().any(|m| m.name == "httpbin_mh_get_2params" && m.protocol == "httpbin_mh"));
         assert!(metrics.iter().any(|m| m.name == "httpbin_mh_post_64k" && m.protocol == "httpbin_mh"));
         #[cfg(feature = "h3-quic")]
@@ -3927,6 +4520,7 @@ mod tests {
         assert!(root.iter().any(|(k, _)| k == "pss_kib"));
         assert!(root.iter().any(|(k, _)| k == "warmup"));
         assert!(root.iter().any(|(k, _)| k == "h2_in_flight"));
+        assert!(root.iter().any(|(k, _)| k == "h3_in_flight"));
         assert!(root.iter().any(|(k, _)| k == "server_threads"));
         let benches = root.iter().find(|(k, _)| k == "benchmarks").map(|(_, v)| v);
         assert!(matches!(benches, Some(JVal::Arr(arr)) if arr.len() == expected_len));
@@ -4001,7 +4595,19 @@ mod tests {
 
     #[test]
     fn open_loop_h2_multiplexes_beyond_single_stream() {
-        let cfg = RunCfg { iters: 16, warmup: 2, concurrency: 1, h2_in_flight: 8, server_threads: 1, target_rps: 500_000, transport: TcpTransport::Auto, udp_offload: true, isolate: false };
+        let cfg = RunCfg {
+            iters: 16,
+            warmup: 2,
+            concurrency: 1,
+            h2_in_flight: 8,
+            h3_in_flight: 8,
+            workload: WorkloadSelection::all(),
+            server_threads: 1,
+            target_rps: 500_000,
+            transport: TcpTransport::Auto,
+            udp_offload: true,
+            isolate: false,
+        };
         let srv = start_tcp_server(cfg, "h2c", serve_h2c_loop).expect("start h2c server");
         let (mut st, mut cli, mut wbuf, mut raw_rx) = h2_connect_and_handshake(srv.addr).expect("h2 handshake");
         let _ = st.set_nodelay(true);
@@ -4017,7 +4623,19 @@ mod tests {
     #[cfg(not(feature = "h3-quic"))]
     #[test]
     fn open_loop_h3_multiplexes_beyond_single_stream() {
-        let cfg = RunCfg { iters: 16, warmup: 2, concurrency: 1, h2_in_flight: 8, server_threads: 1, target_rps: 500_000, transport: TcpTransport::Auto, udp_offload: true, isolate: false };
+        let cfg = RunCfg {
+            iters: 16,
+            warmup: 2,
+            concurrency: 1,
+            h2_in_flight: 8,
+            h3_in_flight: 8,
+            workload: WorkloadSelection::all(),
+            server_threads: 1,
+            target_rps: 500_000,
+            transport: TcpTransport::Auto,
+            udp_offload: true,
+            isolate: false,
+        };
         let srv = start_udp_server(cfg, "h3-quic-udp", serve_h3_quic_udp_loop).expect("start h3 udp server");
         let sock = UdpSocket::bind("127.0.0.1:0").expect("h3 client bind");
         sock.connect(srv.addr).expect("h3 client connect");
@@ -4031,7 +4649,19 @@ mod tests {
     #[cfg(feature = "h3-quic")]
     #[test]
     fn open_loop_h3_multiplexes_beyond_single_stream() {
-        let cfg = RunCfg { iters: 16, warmup: 2, concurrency: 1, h2_in_flight: 8, server_threads: 1, target_rps: 500_000, transport: TcpTransport::Auto, udp_offload: true, isolate: false };
+        let cfg = RunCfg {
+            iters: 16,
+            warmup: 2,
+            concurrency: 1,
+            h2_in_flight: 8,
+            h3_in_flight: 8,
+            workload: WorkloadSelection::all(),
+            server_threads: 1,
+            target_rps: 500_000,
+            transport: TcpTransport::Auto,
+            udp_offload: true,
+            isolate: false,
+        };
         let metric = run_h3_bench(cfg).expect("open-loop h3 quic bench");
         assert_eq!(metric.requests, cfg.iters);
         assert_eq!(metric.load_mode, "open-loop");
@@ -4041,7 +4671,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_epoll_tcp_transport_serves_h1_and_h2c() {
-        let cfg = RunCfg { iters: 8, warmup: 2, concurrency: 4, h2_in_flight: 4, server_threads: 2, target_rps: 0, transport: TcpTransport::Epoll, udp_offload: true, isolate: false };
+        let cfg = RunCfg {
+            iters: 8,
+            warmup: 2,
+            concurrency: 4,
+            h2_in_flight: 4,
+            h3_in_flight: 4,
+            workload: WorkloadSelection::all(),
+            server_threads: 2,
+            target_rps: 0,
+            transport: TcpTransport::Epoll,
+            udp_offload: true,
+            isolate: false,
+        };
         let h1 = run_h1_keepalive_bench(cfg).expect("epoll h1 bench");
         assert_eq!(h1.requests, 32);
         let h1_proxy = run_h1_reverse_proxy_bench(cfg).expect("epoll h1 proxy bench");
@@ -4124,7 +4766,19 @@ mod tests {
         let sent_plain = tx_plain.send_gso_batch(&payload[..64], 32, Some(rx_addr)).expect("plain segmented send");
         assert_eq!(sent_plain, 64);
 
-        let h3_cfg = RunCfg { iters: 12, warmup: 4, concurrency: 2, h2_in_flight: 4, server_threads: 2, target_rps: 0, transport: TcpTransport::Epoll, udp_offload: true, isolate: false };
+        let h3_cfg = RunCfg {
+            iters: 12,
+            warmup: 4,
+            concurrency: 2,
+            h2_in_flight: 4,
+            h3_in_flight: 4,
+            workload: WorkloadSelection::all(),
+            server_threads: 2,
+            target_rps: 0,
+            transport: TcpTransport::Epoll,
+            udp_offload: true,
+            isolate: false,
+        };
         let h3 = run_h3_bench(h3_cfg).expect("h3 udp gso batched bench");
         assert_eq!(h3.requests, 24);
     }

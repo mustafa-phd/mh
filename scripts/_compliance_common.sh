@@ -76,6 +76,23 @@ mh_has_h2spec() {
     mh_resolve_h2spec_bin >/dev/null 2>&1
 }
 
+mh_resolve_go_httpbin_bin() {
+    if [ -n "${GO_HTTPBIN_BIN:-}" ] && [ -x "${GO_HTTPBIN_BIN}" ]; then
+        printf '%s\n' "${GO_HTTPBIN_BIN}"
+        return 0
+    fi
+    if command -v go-httpbin >/dev/null 2>&1; then
+        command -v go-httpbin
+        return 0
+    fi
+    _gobin="${GOBIN:-${HOME:+${HOME%/}/go/bin}}"
+    if [ -n "$_gobin" ] && [ -x "${_gobin}/go-httpbin" ]; then
+        printf '%s\n' "${_gobin}/go-httpbin"
+        return 0
+    fi
+    return 1
+}
+
 mh_resolve_cached_corpora_dir() {
     _tag="${1:-compliance}"
     if [ -n "${MH_CORPORA_DIR:-}" ]; then
@@ -207,8 +224,15 @@ mh_run_httpbin_judge_suite() {
 
         if [ -z "$_ref_url" ]; then
             _ref_port="${HTTPBIN_REF_CI_PORT:-$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18192)}"
-            if [ -x "$_venv_gunicorn" ]; then
+            _go_httpbin_bin="$(mh_resolve_go_httpbin_bin 2>/dev/null || true)"
+            if [ "${HTTPBIN_REF_BACKEND:-}" = "go-httpbin" ] && [ -n "$_go_httpbin_bin" ]; then
+                "$_go_httpbin_bin" -host 127.0.0.1 -port "${_ref_port}" >/dev/null 2>&1 &
+                _ref_pid=$!
+            elif [ -x "$_venv_gunicorn" ]; then
                 (cd bench/rattle-benchmark/httpbin-py && exec .venv/bin/gunicorn -b "127.0.0.1:${_ref_port}" --no-control-socket httpbin:app -k gevent >/dev/null 2>&1) &
+                _ref_pid=$!
+            elif [ -n "$_go_httpbin_bin" ]; then
+                "$_go_httpbin_bin" -host 127.0.0.1 -port "${_ref_port}" >/dev/null 2>&1 &
                 _ref_pid=$!
             elif command -v uv >/dev/null 2>&1; then
                 uv run --with httpbin --with gunicorn --with gevent --with packaging --with 'werkzeug<3' --with 'flask<3' \
