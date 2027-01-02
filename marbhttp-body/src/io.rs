@@ -74,6 +74,23 @@ pub(crate) fn write_all_io_slices<W: Write>(writer: &mut W, iov: &[IoSlice<'_>])
     }
     Ok(())
 }
+pub(crate) fn write_staged<W: Write, E, WE: From<io::Error> + From<E>>(writer: &mut W, is_overflow: impl Fn(&E) -> bool, mut emit: impl FnMut(&mut dyn ByteSink) -> Result<usize, E>) -> Result<usize, WE> {
+    let mut stack = [0u8; 512];
+    let mut sink = SliceSink::new(&mut stack);
+    match emit(&mut sink) {
+        Ok(n) => {
+            writer.write_all(&stack[..n])?;
+            Ok(n)
+        }
+        Err(ref e) if is_overflow(e) => {
+            let mut buf = std::vec::Vec::new();
+            let n = emit(&mut buf)?;
+            writer.write_all(&buf)?;
+            Ok(n)
+        }
+        Err(e) => Err(WE::from(e)),
+    }
+}
 pub(crate) fn copy_into_io_slices(mut src: &[u8], bufs: &mut [IoSliceMut<'_>], buf_idx: &mut usize, buf_off: &mut usize) -> usize {
     let mut copied = 0usize;
     while !src.is_empty() && *buf_idx < bufs.len() {

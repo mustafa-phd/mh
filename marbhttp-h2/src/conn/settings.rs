@@ -168,15 +168,10 @@ impl H2Connection {
         if self.config.wt_max_sessions > 0
             && let Some(l) = self.cold.as_deref().and_then(|c| c.local_wt_settings)
         {
-            let wt = [
-                (SettingId::WtInitialMaxData, l.initial_max_data),
-                (SettingId::WtInitialMaxStreamDataUni, l.initial_max_stream_data_uni),
-                (SettingId::WtInitialMaxStreamDataBidi, l.initial_max_stream_data_bidi),
-                (SettingId::WtInitialMaxStreamsUni, l.initial_max_streams_uni),
-                (SettingId::WtInitialMaxStreamsBidi, l.initial_max_streams_bidi),
-            ];
-            for (id, v) in wt.into_iter().filter_map(|(id, o)| o.map(|v| (id, v))) {
-                (local[n], n) = (Setting { id, value: v }, n + 1);
+            for (id, v) in l.initial_entries() {
+                if let Some(value) = v {
+                    (local[n], n) = (Setting { id, value }, n + 1);
+                }
             }
         }
         let total = n.checked_add(extensions.len()).ok_or(H2Error::ControlFrameLimitExceeded)?;
@@ -204,16 +199,15 @@ impl H2Connection {
             self.apply_recv_window_delta((new_iws - old_iws) as i64);
         }
         let cfg = &self.config;
-        let (hts, mfs, mcs, mhls, iws) = (Some(cfg.header_table_size), Some(cfg.max_frame_size), Some(cfg.max_concurrent_streams), Some(cfg.max_header_list_size), cfg.initial_window_size);
-        let (initial_window_size, enable_push) = (Some((iws, iws, iws)), (cfg.role == H2Role::Client).then_some(cfg.enable_push));
+        let (hts, iws) = (Some(cfg.header_table_size), cfg.initial_window_size);
         self.push_pending_local_settings(PendingLocalSettings {
             header_table_size_min: hts,
             header_table_size: hts,
-            max_frame_size: mfs,
-            max_concurrent_streams: mcs,
-            max_header_list_size: mhls,
-            initial_window_size,
-            enable_push,
+            max_frame_size: Some(cfg.max_frame_size),
+            max_concurrent_streams: Some(cfg.max_concurrent_streams),
+            max_header_list_size: Some(cfg.max_header_list_size),
+            initial_window_size: Some((iws, iws, iws)),
+            enable_push: (cfg.role == H2Role::Client).then_some(cfg.enable_push),
         });
         Ok(written)
     }
@@ -371,7 +365,7 @@ impl H2Connection {
         if !ext.is_empty() || !wt_buf.is_empty() {
             let c = self.cold_mut();
             ext.for_each(|(id, val)| c.record_remote_ext_setting(id, val));
-            wt_buf.for_each(|(id, val)| c.record_remote_wt_setting(id, val));
+            wt_buf.for_each(|(id, val)| c.peer_wt_settings.get_or_insert_with(super::PeerWtSettings::default).apply(id, val));
         }
         if seen_iws && final_delta != 0 && !self.streams.is_empty() {
             let (cap, seed) = (self.streams.len().saturating_mul(2).max(256), self.stream_hash_seed());

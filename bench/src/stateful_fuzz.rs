@@ -21,6 +21,8 @@ use marbhttp_header_secure::pool::{AcquireOutcome, ConnectionPool, PoolConfig, P
 pub const STATEFUL_MODE_COUNT: usize = 4;
 pub const STATEFUL_MODE_NAMES: [&str; STATEFUL_MODE_COUNT] = ["stateful_h2", "stateful_h3", "stateful_quic", "stateful_wt"];
 
+const QUIC_V1: u32 = marbhttp_h3::QUIC_VERSION_1;
+const QUIC_V2: u32 = 0x6b33_43cf;
 const MAX_LIBFUZZER_STEPS: usize = 384;
 
 trait FuzzSource {
@@ -1202,8 +1204,6 @@ fn fuzz_quic_impl<S: FuzzSource>(src: &mut S, max_steps: usize, force_init_ops: 
             8 => {
                 // RFC 9368 QUIC Compatible Version Negotiation (valid roundtrip + untrusted bytes)
                 use marbhttp_h3::quic::{decode_version_information, encode_version_information, select_compatible_version, validate_server_version_information};
-                const QUIC_V1: u32 = 0x0000_0001;
-                const QUIC_V2: u32 = 0x6b33_43cf;
                 let offered: &[u32] = if src.below(2) == 0 { &[QUIC_V2, QUIC_V1] } else { &[QUIC_V1, QUIC_V2] };
                 encode_version_information(QUIC_V1, offered, &mut pkt).map_err(|e| format!("quic cvn encode: {e:?}"))?;
                 let vi = decode_version_information(&pkt).map_err(|e| format!("quic cvn decode: {e:?}"))?;
@@ -1770,8 +1770,6 @@ pub fn verify_wave112_114_invariants() -> Result<(), String> {
     // 9. Wave 115-123: RFC 9368 QUIC Compatible Version Negotiation
     {
         use marbhttp_h3::quic::{decode_version_information, encode_version_information, select_compatible_version, validate_server_version_information};
-        const QUIC_V1: u32 = 0x0000_0001;
-        const QUIC_V2: u32 = 0x6b33_43cf;
         let mut vi_wire = Vec::new();
         encode_version_information(QUIC_V1, &[QUIC_V2, QUIC_V1], &mut vi_wire).map_err(|e| format!("cvn encode: {e:?}"))?;
         let vi = decode_version_information(&vi_wire).map_err(|e| format!("cvn decode: {e:?}"))?;

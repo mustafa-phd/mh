@@ -73,13 +73,11 @@ fn scan_alt_entry_inner<const VALIDATE: bool>(s: &[u8], start: usize) -> Result<
         (protocol_id, authority, host, port)
     } else {
         let eq = _swar::find_byte_from_swar(s, i, b'=').ok_or(AltSvcError::InvalidSyntax)?;
-        let protocol_id = &s[i..eq];
-        let auth_start = eq + 2;
+        let (protocol_id, auth_start) = (&s[i..eq], eq + 2);
         let auth_end = _swar::find_byte_from_swar(s, auth_start, b'"').ok_or(AltSvcError::InvalidAuthority)?;
         let authority = &s[auth_start..auth_end];
         let colon = authority.iter().rposition(|&b| b == b':').ok_or(AltSvcError::InvalidAuthority)?;
-        let host = (colon > 0).then_some(&authority[..colon]);
-        let port = parse_u64_trusted(&authority[colon + 1..]) as u16;
+        let (host, port) = ((colon > 0).then_some(&authority[..colon]), parse_u64_trusted(&authority[colon + 1..]) as u16);
         i = skip_ows(s, auth_end + 1);
         (protocol_id, authority, host, port)
     };
@@ -147,10 +145,8 @@ impl<'a> AltSvcEntry<'a> {
     #[inline(always)] const fn new(protocol_id: &'a [u8], host: Option<&'a [u8]>, port: u16) -> Self =>
                 Self { protocol_id, authority: b"", host, port, max_age: None, persist: false }, "Constructs a new [`AltSvcEntry`] for `protocol_id`, optional `host`, and `port`.";
     }
-    #[doc = "Transactionally encodes this single `Alt-Svc` entry into `out`."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AltSvcError> {
-        self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+    crate::pub_getters! {
+        "Transactionally encodes this single `Alt-Svc` entry into `out`." => sink encode(&self, out) -> Result<usize, AltSvcError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     crate::const_setters! {
         /// Sets the `ma` freshness lifetime parameter in seconds.
@@ -229,10 +225,8 @@ impl<'a> AltSvc<'a> {
     #[inline(always)] const is_clear(&self) -> bool => self.clear, "Returns `true` if this header is the RFC 7838 `clear` directive.";
     #[inline(always)] const as_bytes(&self) -> &'a [u8] => self.raw, "Returns the validated raw wire bytes of this `Alt-Svc` header value.";
     }
-    #[doc = "Transactionally encodes the validated `Alt-Svc` wire bytes into `out`."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        write_atomic_slice(out, self.raw)
+    crate::pub_getters! {
+        "Transactionally encodes the validated `Alt-Svc` wire bytes into `out`." => sink encode(&self, out) -> Result<usize, SinkOverflow>  = write_atomic_slice(out, self.raw);
     }
     crate::pub_getters! {
     #[inline(always)] const fn iter(&self) -> AltSvcIter<'a> =>
@@ -243,8 +237,7 @@ impl<'a> AltSvc<'a> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), AltSvcError::Empty);
         crate::ret_if!(s == b"clear", Ok(Self { raw: s, clear: true }));
-        let mut i = 0usize;
-        let mut count = 0usize;
+        let (mut i, mut count) = (0usize, 0usize);
         loop {
             let (_, next_i) = scan_alt_entry_inner::<true>(s, i)?;
             count += 1;
@@ -274,10 +267,9 @@ fn encode_entries_dyn(entries: &[AltSvcEntry<'_>], out: &mut dyn ByteSink) -> Re
         Ok(())
     })
 }
-#[doc = "Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`."]
-#[inline]
-pub fn encode_entries<S: ByteSink + ?Sized>(entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError> {
-    encode_entries_dyn(entries, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    "Transactionally encodes a non-empty slice of [`AltSvcEntry`] items into `out`." =>
+        fn encode_entries[S: crate::ByteSink + ?Sized](entries: &[AltSvcEntry<'_>], out: &mut S) -> Result<usize, AltSvcError>  = encode_entries_dyn(entries, &mut crate::sink::DynSinkRef(out));
 }
 #[cfg(feature = "alloc")]
 mod cache {
@@ -319,8 +311,6 @@ mod cache {
         }
     }
     /// Zero-allocation borrowed lookup key for HTTP origins `(scheme, host, port)`.
-    ///
-    /// Comparisons are ASCII case-insensitive for `scheme` and `host`, matching [`OriginKey`]'s canonical ordering without heap allocation.
     #[derive(Clone, Copy, Debug)]
     pub struct OriginKeyRef<'a> {
         scheme: &'a [u8],
@@ -580,7 +570,6 @@ mod cache {
         link: IntrusiveLink<u32>,
     }
     /// Sans-IO RFC 7838 `Alt-Svc` cache with monotonic TTLs, `clear`/`persist` handling, O(1) intrusive FIFO/LRU origin eviction, and O(1) bounded broken-alternative / broken-H3
-    /// exponential backoff cooldown tracking.
     #[derive(Clone, Debug)]
     pub struct AltSvcCache {
         config: AltSvcCacheConfig,
@@ -633,8 +622,7 @@ mod cache {
         #[inline]
         fn find_origin_bucket(&self, origin: OriginKeyRef<'_>) -> Option<(usize, u32)> {
             crate::ret_if!(self.origins.len() == 0, None);
-            let h = hash_origin_ref(origin, self.origins.seed());
-            let nodes = &self.nodes;
+            let (h, nodes) = (hash_origin_ref(origin, self.origins.seed()), &self.nodes);
             let bucket = self.origins.find_by(h, |&slot| nodes.get(slot).is_some_and(|n| n.key.as_ref_key() == origin))?;
             Some((bucket, self.origins.vals[bucket]))
         }
@@ -685,8 +673,6 @@ mod cache {
             }
         }
         /// Ingests a pre-parsed [`AltSvc`] header for `origin` at monotonic timestamp `now_secs`.
-        ///
-        /// Handles `Alt-Svc: clear` by removing all cached alternatives for `origin`. Otherwise replaces the origin's alternatives per RFC 7838 §3.1.
         pub fn ingest(&mut self, origin: &OriginKey, alt_svc: AltSvc<'_>, now_secs: u64) {
             if alt_svc.is_clear() || self.config.max_origins == 0 || self.config.max_alternatives_per_origin == 0 {
                 self.remove_origin_slot(origin);
@@ -731,8 +717,6 @@ mod cache {
             node.alternatives.iter().filter(|alt| !alt.is_expired(now_secs) && !self.is_alt_broken_at_ref(origin, alt, now_secs)).collect()
         }
         /// Selects the best non-expired, non-broken alternative for `origin` at `now_secs`.
-        ///
-        /// If `preferred_protocols` is non-empty, returns the first matching alternative in `preferred_protocols` preference order; otherwise returns the first healthy alternative.
         pub fn best_alternative(&self, origin: &OriginKey, preferred_protocols: &[&[u8]], now_secs: u64) -> Option<&CachedAltSvc> {
             self.best_alternative_ref(origin.as_ref_key(), preferred_protocols, now_secs)
         }
@@ -784,8 +768,7 @@ mod cache {
             )
         }
         fn retain_origin_alternatives(&mut self, mut keep: impl FnMut(&CachedAltSvc) -> bool) -> usize {
-            let mut removed = 0usize;
-            let mut cur = self.lru.head();
+            let (mut removed, mut cur) = (0usize, self.lru.head());
             while let Some(slot) = cur {
                 let (next, empty) = match self.nodes.get_mut(slot) {
                     Some(node) => {
@@ -804,8 +787,6 @@ mod cache {
             removed
         }
         /// Prunes all expired cached alternatives and expired broken-cooldown entries at `now_secs`.
-        ///
-        /// Returns the number of expired alternative entries removed.
         pub fn prune_expired(&mut self, now_secs: u64) -> usize {
             let removed = self.retain_origin_alternatives(|alt| !alt.is_expired(now_secs));
             self.broken_alts.retain_by(|k, seed| hash_broken_ref(k.as_ref_key(), seed), |_, st| now_secs < st.broken_until);

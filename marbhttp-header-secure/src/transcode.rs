@@ -1,9 +1,5 @@
 //! RFC 9110 §8.8.3 / §14 and RFC 9111 §5.2.1.6 / §5.2.2.6 transcode header mutation and guard helpers.
 //!
-//! Ensures intermediaries transforming message representations respect `Cache-Control: no-transform`,
-//! weaken strong `ETag` validators, strip conflicting byte-range headers, and update or clear
-//! `Content-Encoding`, `Content-Length`, `Content-Range`, and representation digests safely.
-//!
 //! ```
 //! use marbhttp_header_secure::transcode::{
 //!     allows_transcode, has_no_transform, is_valid_etag, is_weak_etag, weaken_etag,
@@ -87,11 +83,9 @@ pub fn strip_range_for_transcode(req_headers: &mut crate::HeaderMap) {
     let _ = req_headers.remove(crate::KnownHeader::Range);
     let _ = req_headers.remove(crate::KnownHeader::IfRange);
 }
-/// Canonical lowercase names of HTTP integrity digest headers checked during transcoding
-/// (`Content-MD5`, `Content-Digest`, `Repr-Digest`, `Digest`, `Unencoded-Digest`).
+/// Canonical lowercase names of HTTP integrity digest headers checked during transcoding (`Content-MD5`, `Content-Digest`, `Repr-Digest`, `Digest`, `Unencoded-Digest`).
 pub const INTEGRITY_DIGEST_HEADERS: [&[u8]; 5] = [b"content-md5", b"content-digest", b"repr-digest", b"digest", b"unencoded-digest"];
 /// Returns `true` if `name` matches any HTTP integrity digest header name (ASCII case-insensitive):
-/// `Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, or `Unencoded-Digest`.
 #[inline]
 pub fn is_integrity_digest_header(name: &[u8]) -> bool {
     match name.len() {
@@ -102,21 +96,13 @@ pub fn is_integrity_digest_header(name: &[u8]) -> bool {
         _ => false,
     }
 }
-/// Returns `true` if `headers` contains any HTTP integrity digest header (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, or `Unencoded-Digest`).
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn has_integrity_digest_header(headers: &crate::HeaderMap) -> bool {
-    INTEGRITY_DIGEST_HEADERS.iter().any(|&h| headers.get(h).is_some())
+crate::pub_getters! {
+    #[cfg(feature = "alloc")] "Returns `true` if `headers` contains any HTTP integrity digest header (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, or `Unencoded-Digest`)." =>
+        fn has_integrity_digest_header(headers: &crate::HeaderMap) -> bool  = INTEGRITY_DIGEST_HEADERS.iter().any(|&h| headers.get(h).is_some());
 }
 #[cfg(feature = "alloc")]
 const REPRESENTATION_DIGEST_HEADERS: [&[u8]; 4] = [b"content-md5", b"content-digest", b"repr-digest", b"digest"];
 /// Applies RFC 9110 / RFC 9111 / RFC 9530 transcode header mutations to `resp_headers` atomically with respect to `Cache-Control: no-transform` enforcement.
-///
-/// When transcoding is permitted: 1. Weakens any strong `ETag` (`"v1"` -> `W/"v1"`) per RFC 9110 §8.8.3.2. 2. Updates `Content-Length` to `new_content_length`, or removes stale `Content-Length` when `None`.
-/// 3. Removes stale `Content-Range` and `Accept-Ranges` headers (representation byte offsets changed).
-/// 4. Updates `Content-Encoding` to `new_content_encoding`, or removes it when `None` under [`TranscodeMode::RepresentationChange`].
-/// 5. Removes invalidated representation integrity headers (`Content-MD5`, `Content-Digest`, `Repr-Digest`, `Digest`),
-/// preserving RFC 9530 `Unencoded-Digest` under [`TranscodeMode::RepresentationChange`] and stripping it under [`TranscodeMode::SemanticChange`].
 ///
 /// ```
 /// # #[cfg(feature = "alloc")]
@@ -180,9 +166,7 @@ pub fn apply_response_transcode(
     }
     Ok(())
 }
-// ----------------------------------------------------------------------------
 // Unified Transcode Policy Negotiation & HTTP Semantic Safety Guards
-// ----------------------------------------------------------------------------
 crate::doc_enum! {
     /// Content coding recognized by [`negotiate_transcoding`].
     #[non_exhaustive]
@@ -464,8 +448,6 @@ pub fn parse_qvalue(raw: &[u8]) -> Option<u16> {
 }
 /// Parsed RFC 9110 §12.5.3 `Accept-Encoding` preference table with fixed-point q-values (`0..=1000`).
 ///
-/// Zero-allocation and `no_std`-compatible.
-///
 /// ```
 /// use marbhttp_header_secure::transcode::{ AcceptEncoding, TranscodeEncoding, DEFAULT_TRANSCODE_PREFERENCE, };
 ///
@@ -499,9 +481,6 @@ impl AcceptEncoding {
         Self { explicit, wildcard: None }
     }
     /// Returns the effective q-value (`0..=1000`) for `enc`.
-    ///
-    /// Explicit entries take precedence over `*`. When neither `identity` nor `*` is listed, `identity` remains acceptable as a lowest-priority fallback (`1`) per RFC 9110 §12.5.3
-    /// so explicitly requested codings (e.g. `gzip;q=0.8`) are preferred over implicit `identity`.
     #[inline(always)]
     pub const fn quality(self, enc: TranscodeEncoding) -> u16 {
         match (self.explicit[enc.index()], self.wildcard) {
@@ -550,8 +529,7 @@ pub fn is_compressible_content_type(content_type: &[u8]) -> bool {
     let Some(slash) = crate::_swar::find_byte_swar(media, b'/') else {
         return true;
     };
-    let ty = trim_ows(&media[..slash]);
-    let sub = trim_ows(&media[slash + 1..]);
+    let (ty, sub) = (trim_ows(&media[..slash]), trim_ows(&media[slash + 1..]));
     match (ty.len(), ty.first().map(|&b| b | 0x20)) {
         (4, Some(b't')) if eq_ascii_ci_fast(ty, b"text") => true,
         (5, Some(b'a')) if eq_ascii_ci_fast(ty, b"audio") => false,
@@ -592,14 +570,6 @@ const fn pass_through_plan(encoding: Option<TranscodeEncoding>, guard: Option<Tr
 }
 /// Negotiates a [`TranscodePlan`] with unified RFC 9110 / RFC 9111 / RFC 9530 / RFC 9842 safety guards.
 ///
-/// Enforces all policy guards inside a single entry point: 1. `Cache-Control: no-transform` on either request or response -> pass-through ([`TranscodeGuardReason::NoTransform`]).
-/// 2. `206 Partial Content` or `Content-Range` responses -> pass-through ([`TranscodeGuardReason::PartialContent`]).
-/// 3. Stacked `Content-Encoding` lists (e.g. `gzip, br`) -> pass-through ([`TranscodeGuardReason::StackedContentEncoding`]).
-/// 4. RFC 9842 Compression Dictionary Transport (`dcb`, `dcz`, or `Available-Dictionary`) when disabled -> pass-through ([`TranscodeGuardReason::CompressionDictionaryTransport`]).
-/// 5. Strong `ETag` when `policy.allow_weaken_strong_etag == false` -> pass-through ([`TranscodeGuardReason::StrongETagPreserved`]).
-/// 6. Integrity digests (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, `Unencoded-Digest`) when
-/// `policy.allow_strip_integrity_digests == false` -> pass-through ([`TranscodeGuardReason::IntegrityDigestProtected`]).
-///
 /// ```
 /// use marbhttp_header_secure::transcode::{ negotiate_transcoding, TranscodeAction, TranscodeEncoding, TranscodeGuardReason, TranscodePolicy, TranscodeRequest, };
 ///
@@ -633,14 +603,8 @@ pub fn negotiate_transcoding(req: &TranscodeRequest<'_>, policy: &TranscodePolic
         return Ok(pass_through_plan(Some(origin), Some(TranscodeGuardReason::CompressionDictionaryTransport), false, false));
     }
     // Validate ETag syntax up front if supplied.
-    let has_strong_etag = match req.etag {
-        Some(raw) => !crate::cond::parse_etag(raw).map_err(|_| TranscodeError::InvalidETag)?.weak,
-        None => false,
-    };
-    let accept = match req.accept_encoding {
-        Some(hdr) => AcceptEncoding::parse(hdr)?,
-        None => AcceptEncoding::identity_only(),
-    };
+    let has_strong_etag = req.etag.map_or(Ok(false), |raw| crate::cond::parse_etag(raw).map(|e| !e.weak).map_err(|_| TranscodeError::InvalidETag))?;
+    let accept = req.accept_encoding.map_or_else(|| Ok(AcceptEncoding::identity_only()), AcceptEncoding::parse)?;
     let dict_vary = origin.is_dictionary_compressed() || (policy.allow_dictionary_transcode && req.available_dictionary.is_some());
     let mut target = if origin == TranscodeEncoding::Identity {
         if req.content_length.is_some_and(|n| n < policy.min_compress_bytes) {
@@ -687,7 +651,6 @@ pub fn negotiate_transcoding(req: &TranscodeRequest<'_>, policy: &TranscodePolic
     })
 }
 /// Convenience [`crate::HeaderMap`] wrapper around [`negotiate_transcoding`] that inspects all multi-valued `Cache-Control` and `Content-Encoding` header lines, `Content-Range`, `ETag`,
-/// integrity digest headers (`Digest`, `Repr-Digest`, `Content-Digest`, `Content-MD5`, `Unencoded-Digest`), and RFC 9842 `Available-Dictionary`.
 #[cfg(feature = "alloc")]
 pub fn negotiate_transcoding_headers(status_code: Option<u16>, req_headers: Option<&crate::HeaderMap>, resp_headers: &crate::HeaderMap, policy: &TranscodePolicy) -> Result<TranscodePlan, TranscodeError> {
     let req_no_transform = req_headers.is_some_and(|h| h.get_all(crate::KnownHeader::CacheControl).any(has_no_transform));

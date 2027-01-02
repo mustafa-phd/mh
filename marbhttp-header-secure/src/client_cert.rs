@@ -1,5 +1,4 @@
 //! Zero-copy, `no_std`, allocation-free RFC 9440 `Client-Cert` and `Client-Cert-Chain`
-//! Structured Field codecs built on [`crate::sfv`] and [`crate::base64`].
 //!
 //! ```
 //! use marbhttp_header_secure::client_cert::{
@@ -27,12 +26,9 @@
 //! assert_eq!(chain.len(), 2);
 //! ```
 
-use crate::{
-    base64, doc_err_enum, ensure,
-    sfv::{self, BareItem, SfvError},
-    sink::{write_atomic, write_atomic_slice, write_separated, write_wrapped_slice},
-    trim_ows, ByteSink, TypedHeaderName,
-};
+use crate::sfv::{self, BareItem, SfvError};
+use crate::sink::{write_atomic, write_atomic_slice, write_separated, write_wrapped_slice};
+use crate::{base64, doc_err_enum, ensure, trim_ows, ByteSink, TypedHeaderName};
 doc_err_enum! {
     /// Error returned when parsing or encoding RFC 9440 `Client-Cert` or `Client-Cert-Chain` headers.
     #[non_exhaustive]
@@ -45,15 +41,7 @@ doc_err_enum! {
     }
 }
 crate::impl_from_sink_overflow!(ClientCertError => Overflow);
-impl From<SfvError> for ClientCertError {
-    #[inline]
-    fn from(e: SfvError) -> Self {
-        match e {
-            SfvError::Overflow => Self::Overflow,
-            _ => Self::InvalidSyntax,
-        }
-    }
-}
+crate::impl_from!(SfvError => ClientCertError: |e| if matches!(e, SfvError::Overflow) { Self::Overflow } else { Self::InvalidSyntax });
 #[inline(always)]
 const fn der_byte_seq_len(der_len: usize) -> usize {
     der_len.div_ceil(3).saturating_mul(4).saturating_add(2)
@@ -89,15 +77,10 @@ impl<'a> ClientCert<'a> {
     crate::pub_getters! {
     "Returns the validated Base64 payload slice (without the surrounding `:` delimiters)." => const base64(&self) -> &'a [u8] = self.raw_b64;
     }
-    #[doc = "Transactionally encodes this `Client-Cert` value (`:<base64>:`) into `out`."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ClientCertError> {
-        write_wrapped_slice(out, b':', self.raw_b64, b':')
-    }
-    #[doc = "Transactionally decodes the DER-encoded X.509 certificate into `out` without heap allocation."]
-    #[inline]
-    pub fn decode_der_into<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ClientCertError> {
-        self.decode_der_dyn(&mut crate::sink::DynSinkRef(out))
+    crate::pub_getters! {
+        "Transactionally encodes this `Client-Cert` value (`:<base64>:`) into `out`." => sink encode(&self, out) -> Result<usize, ClientCertError>  = write_wrapped_slice(out, b':', self.raw_b64, b':');
+        "Transactionally decodes the DER-encoded X.509 certificate into `out` without heap allocation." =>
+            sink decode_der_into(&self, out) -> Result<usize, ClientCertError>  = self.decode_der_dyn(&mut crate::sink::DynSinkRef(out));
     }
     #[doc = "Returns the exact decoded DER certificate byte length."]
     #[inline]
@@ -138,15 +121,11 @@ impl<'a> ClientCert<'a> {
         })
     }
 }
-#[doc = "Transactionally Base64-encodes a raw DER certificate as an RFC 9440 `Client-Cert` header value (`:<base64>:`)."]
-#[inline]
-pub fn encode_client_cert<S: ByteSink + ?Sized>(der: &[u8], out: &mut S) -> Result<usize, ClientCertError> {
-    encode_client_cert_dyn(der, &mut crate::sink::DynSinkRef(out))
-}
-#[doc = "Transactionally Base64-encodes a slice of raw DER certificates as an RFC 9440 `Client-Cert-Chain` header value."]
-#[inline]
-pub fn encode_client_cert_chain<S: ByteSink + ?Sized>(chain_der: &[&[u8]], out: &mut S) -> Result<usize, ClientCertError> {
-    encode_client_cert_chain_dyn(chain_der, &mut crate::sink::DynSinkRef(out))
+crate::pub_getters! {
+    "Transactionally Base64-encodes a raw DER certificate as an RFC 9440 `Client-Cert` header value (`:<base64>:`)." =>
+        fn encode_client_cert[S: crate::ByteSink + ?Sized](der: &[u8], out: &mut S) -> Result<usize, ClientCertError>  = encode_client_cert_dyn(der, &mut crate::sink::DynSinkRef(out));
+    "Transactionally Base64-encodes a slice of raw DER certificates as an RFC 9440 `Client-Cert-Chain` header value." =>
+        fn encode_client_cert_chain[S: crate::ByteSink + ?Sized](chain_der: &[&[u8]], out: &mut S) -> Result<usize, ClientCertError>  = encode_client_cert_chain_dyn(chain_der, &mut crate::sink::DynSinkRef(out));
 }
 /// Zero-copy iterator over validated [`ClientCert`] entries in an RFC 9440 `Client-Cert-Chain` header.
 #[derive(Clone, Debug)]
@@ -194,10 +173,8 @@ impl<'a> ClientCertChain<'a> {
     "Returns the validated raw header bytes." => const as_bytes(&self) -> &'a [u8] = self.raw;
     "Returns a zero-copy iterator over all [`ClientCert`] entries in the chain." => const iter(&self) -> ClientCertChainIter<'a> = ClientCertChainIter { inner: sfv::parse_list_trusted(self.raw) };
     }
-    #[doc = "Transactionally encodes this validated `Client-Cert-Chain` header into `out`."]
-    #[inline]
-    pub fn encode<S: crate::ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ClientCertError> {
-        write_atomic_slice(out, self.raw)
+    crate::pub_getters! {
+        "Transactionally encodes this validated `Client-Cert-Chain` header into `out`." => sink encode(&self, out) -> Result<usize, ClientCertError>  = write_atomic_slice(out, self.raw);
     }
 }
 crate::typed::impl_typed_headers! {

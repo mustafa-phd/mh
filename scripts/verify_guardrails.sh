@@ -1562,17 +1562,17 @@ if os.path.isdir(rattle_root):
         if os.path.isfile(specs_file):
             with open(specs_file, "r", encoding="utf-8") as sfh:
                 rattle_antt_specs += sum(1 for ln in sfh if antt_spec_re.match(ln))
-    if rattle_antt_specs < 2400:
+    if rattle_antt_specs < 2850:
         errors.append(
-            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < PR #1053 baseline 2400"
+            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < PR #1065 baseline 2850"
         )
-    if rattle_total_kernels < 2200:
+    if rattle_total_kernels < 2680:
         errors.append(
-            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < PR #1053 baseline 2200"
+            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < PR #1065 baseline 2680"
         )
-    if citations_checked < 3700:
+    if citations_checked < 4350:
         errors.append(
-            f"rattle-citations-regression: citations_checked={citations_checked} < PR #1053 baseline 3700"
+            f"rattle-citations-regression: citations_checked={citations_checked} < PR #1065 baseline 4350"
         )
     stage2_script = os.path.join(rattle_root, "verify_stage2.py")
     if os.path.isfile(stage2_script):
@@ -1600,17 +1600,39 @@ if os.path.isdir(rattle_root):
             rattle_unique_kernels = int(stage2_match.group(1))
             rattle_mut_slice_kernels = int(stage2_match.group(2))
             rattle_dedup_exec_loc = int(stage2_match.group(3))
-            if rattle_unique_kernels < 1740:
+            if rattle_unique_kernels < 2150:
                 errors.append(
-                    f"rattle-unique-kernels-regression: unique_kernels={rattle_unique_kernels} < PR #1053 baseline 1740"
+                    f"rattle-unique-kernels-regression: unique_kernels={rattle_unique_kernels} < PR #1065 baseline 2150"
                 )
-            if rattle_mut_slice_kernels < 50:
+            if rattle_mut_slice_kernels < 200:
                 errors.append(
-                    f"rattle-mut-slice-regression: mut_slice={rattle_mut_slice_kernels} < PR #1053 baseline 50"
+                    f"rattle-mut-slice-regression: mut_slice={rattle_mut_slice_kernels} < PR #1065 baseline 200"
                 )
-            if rattle_dedup_exec_loc < 50500:
+            if rattle_dedup_exec_loc < 61000:
                 errors.append(
-                    f"rattle-dedup-exec-regression: dedup_exec={rattle_dedup_exec_loc} < PR #1053 baseline 50500"
+                    f"rattle-dedup-exec-regression: dedup_exec={rattle_dedup_exec_loc} < PR #1065 baseline 61000"
+                )
+        stage2_domain_re = re.compile(
+            r"^\s*\[domain\]\s+([a-z0-9_]+)\b.*?\bdedup_exec=\s*(\d+)\s*\(\s*([0-9]+(?:\.[0-9]+)?)%\s+Rust\)",
+            re.MULTILINE,
+        )
+        stage2_domains = {
+            m.group(1): (int(m.group(2)), float(m.group(3)))
+            for m in stage2_domain_re.finditer(stage2_proc.stdout)
+        }
+        for dname in rattle_domain_coverage:
+            if dname not in stage2_domains:
+                errors.append(
+                    f"rattle-domain-dedup-missing: domain `{dname}` missing from verify_stage2.py output"
+                )
+                continue
+            d_dedup_loc, d_dedup_pct = stage2_domains[dname]
+            rattle_domain_coverage[dname]["dedup_exec_loc"] = d_dedup_loc
+            rattle_domain_coverage[dname]["dedup_exec_pct"] = d_dedup_pct
+            rattle_domain_coverage[dname]["min_dedup_exec_pct_ratchet"] = 50.0
+            if d_dedup_pct < 50.0:
+                errors.append(
+                    f"rattle-domain-dedup-exec-regression: domain `{dname}` dedup_exec_pct={d_dedup_pct:.1f}% < PR #1065 floor 50.0%"
                 )
 
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
@@ -1976,11 +1998,13 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
 fi
 
 if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
-    log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features, single-codec isolation, tokio-async, h3-quic, simd-tier-override)..."
+    mh_enable_fast_linker
+    log_msg "[guardrails] Running feature matrix (--no-default-features, --alloc, --all-features, isolated/pairwise codecs & header-secure, tokio-async, H3 quinn/quiche, simd-tier-override)..."
     run_cmd_logged bash scripts/test_debug_fast.sh --no-default-features
     run_cmd_logged bash scripts/test_debug_fast.sh --alloc
     run_cmd_logged bash scripts/test_debug_fast.sh --all-features
-    for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES; do
+    run_cmd_logged cargo check --no-default-features -p marbhttp-header-secure --lib --tests
+    for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES $MH_HEADER_SECURE_PAIRWISE_FEATURES; do
         run_cmd_logged cargo check --no-default-features --features "$hs_feat" -p marbhttp-header-secure --lib --tests
     done
     for codec_feat in $MH_BODY_CODEC_FEATURES; do
@@ -1991,6 +2015,13 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     for h3_feat in $MH_H3_SLICE_FEATURES; do
         run_cmd_logged cargo check --no-default-features --features "$h3_feat" -p marbhttp-h3 --lib --tests
     done
+    run_cmd_logged cargo test --no-default-features --features quinn -p marbhttp-h3 --lib --tests
+    if command -v cmake >/dev/null 2>&1 && command -v clang >/dev/null 2>&1 && command -v perl >/dev/null 2>&1 && command -v go >/dev/null 2>&1; then
+        run_cmd_logged cargo clippy --no-deps -p marbhttp-h3 --features tokio-quiche --all-targets -- -D warnings
+        run_cmd_logged cargo test -p marbhttp-h3 --features tokio-quiche --lib --tests
+    else
+        log_msg "[guardrails] SKIP: marbhttp-h3 --features tokio-quiche (requires cmake, clang, perl, go)"
+    fi
     run_cmd_logged cargo test -p marbhttp-h2 --features tokio-async --lib --tests
     run_cmd_logged cargo clippy --no-deps -p bench --features h3-quic --all-targets -- -D warnings
     run_cmd_logged cargo test --no-default-features --features simd-tier-override -p marbhttp-header --tests
@@ -2004,5 +2035,5 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
             ;;
     esac
     log_msg "[guardrails] OK: full feature matrix passed."
-    record_check "feature_matrix" "pass" "no_std, alloc, all-features, single-codec (body+body-secure), tokio-async, h3-quic, simd-tier-override, and x86_64 avx2+bmi checks passed"
+    record_check "feature_matrix" "pass" "no_std, alloc, all-features, isolated/pairwise header-secure & body codecs, tokio-async, H3 quinn/quiche, simd-tier-override, and x86_64 avx2+bmi checks passed"
 fi

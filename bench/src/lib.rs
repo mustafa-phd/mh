@@ -217,8 +217,6 @@ use timing::bench_ns_per_iter;
 use timing::lower_quartile;
 
 macro_rules! ensure { ($c:expr, $($a:tt)+) => { if !($c) { return Err(format!($($a)+)); } }; }
-macro_rules! eager_len { ($($n:ident, $c:ty, $f:ident);*) => {$(#[inline] pub fn $n(w: &[u8], cfg: &$c) -> usize { let mut n = 0; $f(black_box(w), cfg, |s| n += s.len()).unwrap(); n })*}; }
-macro_rules! pub_structs { ($($v:vis $n:ident: $($f:ident: $t:ty),+);* $(;)?) => {$(#[derive(Debug, Clone, PartialEq)] $v struct $n { $($v $f: $t),+ })*}; }
 macro_rules! impl_sd {
     ($($ty:ty => $a:expr $(, $e:tt)?);* $(;)?) => {
         $(
@@ -775,6 +773,29 @@ pub fn export_manifest_payloads(dir: &Path, entries: &[ManifestPayload<'_>]) -> 
     }
     std::fs::write(dir.join("manifest.tsv"), man).map_err(|e| format!("write manifest: {e}"))
 }
+pub fn fill_repeated_pattern(pattern: &[u8], total_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(total_len);
+    while out.len() < total_len {
+        let take = (total_len - out.len()).min(pattern.len());
+        out.extend_from_slice(&pattern[..take]);
+    }
+    out
+}
+
+pub fn assert_tsv_contract(report: &BenchReport) {
+    let tsv = format_tsv_simple(report);
+    let lines: Vec<&str> = tsv.lines().collect();
+    assert_eq!(lines[0], "workload\tns_per_op\tgibs");
+    assert_eq!(lines.len(), report.results.len() + 1);
+    for line in &lines[1..] {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 3, "expected 3 TSV columns in '{line}'");
+        let ns: f64 = cols[1].parse().expect("ns_per_op float");
+        let gibs: f64 = cols[2].parse().expect("gibs float");
+        assert!(ns.is_finite() && ns > 0.0 && gibs.is_finite() && gibs > 0.0);
+    }
+}
+
 pub fn assert_bench_report_contract(report: &BenchReport, binary: &str, keys: &[&str]) {
     assert_eq!((report.binary.as_str(), report.schema_version, report.results.iter().map(|e| e.key.as_str()).collect::<Vec<_>>()), (binary, SCHEMA_VERSION, keys.to_vec()));
     report.results.iter().for_each(|e| assert!(e.ns_per_iter.is_finite() && e.ns_per_iter > 0.0 && e.payload_bytes > 0 && e.role == BenchRole::Gated, "bad entry {}", e.key));
@@ -1321,7 +1342,20 @@ fn compare_reports_with_gate_all(base: &BenchReport, curr: &BenchReport, max_pct
     let missing_in_current = if bmap.is_empty() { Vec::new() } else { base.results.iter().filter(|b| bmap.contains_key(b.key.as_str())).map(|b| b.key.clone()).collect() };
     Ok(ComparisonReport { binary: curr.binary.clone(), max_regression_pct: max_pct, min_delta_ns: min_ns, gate_all, rows, missing_in_baseline: miss_b, missing_in_current })
 }
-eager_len!(eager_chunked_len, BodyConfig, decode_chunked_with; eager_secure_chunked_len, SecureBodyConfig, decode_secure_chunked_with);
+#[inline]
+pub fn eager_chunked_len(w: &[u8], cfg: &BodyConfig) -> usize {
+    let mut n = 0;
+    decode_chunked_with(black_box(w), cfg, |s| n += s.len()).unwrap();
+    n
+}
+
+#[inline]
+pub fn eager_secure_chunked_len(w: &[u8], cfg: &SecureBodyConfig) -> usize {
+    let mut n = 0;
+    decode_secure_chunked_with(black_box(w), cfg, |s| n += s.len()).unwrap();
+    n
+}
+
 impl_sd!(
     ChunkedDecoder => false;
     SecureChunkedDecoder => false;
@@ -1332,12 +1366,55 @@ impl_sd!(
     CloseDelimitedDecoder => true, eof;
     SecureCloseDelimitedDecoder => true, eof
 );
-pub_structs! {
-    pub BenchEntry: key: String, payload_bytes: usize, ns_per_iter: f64, role: BenchRole;
-    pub BenchReport: binary: String, schema_version: u32, results: Vec<BenchEntry>;
-    pub BaselineCli: json: bool, save_baseline: Option<PathBuf>, compare_baseline: Option<PathBuf>, max_regression_pct: f64, min_delta_ns: f64, gate_all: bool, iters: Option<u64>, help: bool;
-    ComparisonRow: key: String, payload_bytes: usize, baseline_ns: f64, current_ns: f64, delta_ns: f64, delta_pct: f64, role: BenchRole, regressed: bool;
-    ComparisonReport: binary: String, max_regression_pct: f64, min_delta_ns: f64, gate_all: bool, rows: Vec<ComparisonRow>, missing_in_baseline: Vec<String>, missing_in_current: Vec<String>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchEntry {
+    pub key: String,
+    pub payload_bytes: usize,
+    pub ns_per_iter: f64,
+    pub role: BenchRole,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchReport {
+    pub binary: String,
+    pub schema_version: u32,
+    pub results: Vec<BenchEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaselineCli {
+    pub json: bool,
+    pub save_baseline: Option<PathBuf>,
+    pub compare_baseline: Option<PathBuf>,
+    pub max_regression_pct: f64,
+    pub min_delta_ns: f64,
+    pub gate_all: bool,
+    pub iters: Option<u64>,
+    pub help: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ComparisonRow {
+    key: String,
+    payload_bytes: usize,
+    baseline_ns: f64,
+    current_ns: f64,
+    delta_ns: f64,
+    delta_pct: f64,
+    role: BenchRole,
+    regressed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ComparisonReport {
+    binary: String,
+    max_regression_pct: f64,
+    min_delta_ns: f64,
+    gate_all: bool,
+    rows: Vec<ComparisonRow>,
+    missing_in_baseline: Vec<String>,
+    missing_in_current: Vec<String>,
 }
 
 pub mod diff_oracle;

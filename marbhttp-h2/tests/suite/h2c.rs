@@ -85,7 +85,13 @@ fn h2c_head_method_and_local_settings_ack_state() {
 
 #[test]
 fn h2c_upgrade_accepts_and_strips_custom_hop_by_hop_headers() {
-    let raw = b"GET /items?a=1 HTTP/1.1\r\nHost: api.example.com\r\nX-Before-Conn: drop-me\r\nConnection: Upgrade, X-Before-Conn, X-After-Conn, Priority, X-Absent\r\nConnection: HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAgAA\r\nX-After-Conn: drop-me-too\r\nPriority: u=1, i\r\nTE: trailers\r\nX-Keep: yes\r\n\r\n";
+    let raw = concat!(
+        "GET /items?a=1 HTTP/1.1\r\nHost: api.example.com\r\nX-Before-Conn: drop-me\r\n",
+        "Connection: Upgrade, X-Before-Conn, X-After-Conn, Priority, X-Absent\r\n",
+        "Connection: HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAgAA\r\n",
+        "X-After-Conn: drop-me-too\r\nPriority: u=1, i\r\nTE: trailers\r\nX-Keep: yes\r\n\r\n",
+    )
+    .as_bytes();
     let (conn, head, consumed) = upg_ok_def(raw);
     assert_eq!((consumed, head.method(conn.header_scratch()), head.authority(conn.header_scratch()), conn.stream_priority(1)), (raw.len(), b"GET".as_slice(), Some(&b"api.example.com"[..]), StreamPriority::DEFAULT));
     let sc = conn.header_scratch();
@@ -294,7 +300,11 @@ fn h2c_upgrade_into_reuses_connection_cleans_on_error_and_handles_hops_and_spill
         assert_eq!((conn.active_stream_count(), conn.last_remote_stream_id(), conn.header_scratch().len(), conn.next_writable_stream(), conn.remote_extension_setting(0xF001)), (0, 0, 0, None, None));
     }
 
-    let hop_req = b"GET /hop HTTP/1.1\r\nHost: hop.example\r\nConnection: Upgrade, HTTP2-Settings, X-Drop, Priority\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Drop: secret\r\nPriority: u=0, i\r\nTE: trailers\r\nX-Keep: ok\r\n\r\n";
+    let hop_req = concat!(
+        "GET /hop HTTP/1.1\r\nHost: hop.example\r\nConnection: Upgrade, HTTP2-Settings, X-Drop, Priority\r\n",
+        "Upgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nX-Drop: secret\r\nPriority: u=0, i\r\nTE: trailers\r\nX-Keep: ok\r\n\r\n",
+    )
+    .as_bytes();
     let (h_hop, _) = conn.from_h2c_upgrade_into(super::common::h2_cfg(), hop_req).unwrap();
     assert_eq!((h_hop.path(conn.header_scratch()), conn.stream_priority(1)), (Some(b"/hop".as_slice()), StreamPriority::DEFAULT));
     assert!(has_no_hdr(conn.header_scratch(), b"x-drop") && has_no_hdr(conn.header_scratch(), b"priority") && has_hdr(conn.header_scratch(), b"te", b"trailers") && has_hdr(conn.header_scratch(), b"x-keep", b"ok"));

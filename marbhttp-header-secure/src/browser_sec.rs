@@ -1,7 +1,5 @@
 //! Zero-dependency, `no_std`-compatible browser security headers and W3C Fetch Metadata CSRF evaluator.
 //!
-//! All headers in this module use [`crate::TypedHeaderName::Custom`] so [`crate::KnownHeader::COUNT`] remains unchanged.
-//!
 //! ```
 //! use marbhttp_header_secure::browser_sec::{evaluate_fetch_metadata, CrossOriginOpenerPolicy, FetchMetadataDecision, SecFetchDest, SecFetchMode, SecFetchSite, XContentTypeOptions};
 //! assert_eq!(evaluate_fetch_metadata(Some(SecFetchSite::CrossSite), Some(SecFetchMode::Cors), Some(SecFetchDest::Empty), false), FetchMetadataDecision::Reject);
@@ -100,9 +98,7 @@ macro_rules! def_browser_sec_header {
                 let mut last = None;
                 for part in $s.split(|&b| b == b',') {
                     let tok = trim_ows(part);
-                    if tok.is_empty() {
-                        continue;
-                    }
+                    crate::cont_if!(tok.is_empty());
                     if let Some(p) = match_tok(tok) {
                         last = Some(p);
                     } else {
@@ -248,8 +244,6 @@ pub enum XPermittedCrossDomainPolicies (b"x-permitted-cross-domain-policies", cr
     NoneThisResponse => (b"none-this-response", "`none-this-response`"),
 } }
 /// W3C `Clear-Site-Data` response header directive bitmask.
-///
-/// Represents one or more quoted directives (`"cache"`, `"cookies"`, `"storage"`, `"executionContexts"`, `"clientHints"`, or wildcard `"*"`) in a `Copy` 1-byte mask.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ClearSiteData(u8);
 impl ClearSiteData {
@@ -269,19 +263,14 @@ impl ClearSiteData {
         #[inline(always)] const contains(self, other: Self) -> bool => (self.0 & other.0) == other.0, "Returns `true` if all bits in `other` are set in `self`.";
     }
     /// Parses a comma-separated `Clear-Site-Data` header value in a single pass.
-    ///
-    /// Ignores valid unknown quoted directives (such as `"prefetchCache"` or `"prerenderCache"`) per W3C Clear Site Data §3.1,
-    /// while rejecting empty values, unquoted or malformed quoted tokens, trailing/leading commas, control bytes, and headers with no recognized directives.
     pub fn parse(input: &[u8]) -> Result<Self, BrowserSecError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), BrowserSecError::Empty);
-        let mut mask = 0u8;
-        let mut i = 0usize;
+        let (mut mask, mut i) = (0u8, 0usize);
         loop {
             ensure!(s.get(i) == Some(&b'"'), BrowserSecError::InvalidValue);
             i += 1;
-            let inner_start = i;
-            let mut has_escape = false;
+            let (inner_start, mut has_escape) = (i, false);
             let inner_end = loop {
                 let &b = s.get(i).ok_or(BrowserSecError::InvalidValue)?;
                 if b == b'"' {
@@ -343,8 +332,6 @@ impl ClearSiteData {
         Ok(pos)
     }
     /// Transactionally encodes this `Clear-Site-Data` value into `out`.
-    ///
-    /// When [`Self::ALL`] is set, emits canonical `"*"` without duplicate directives.
     #[inline]
     pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, BrowserSecError> {
         let mut buf = [0u8; 80];
@@ -388,10 +375,6 @@ pub struct PermissionsPolicy<'a> {
 }
 impl<'a> PermissionsPolicy<'a> {
     /// Validates and wraps a `Permissions-Policy` header value in a single pass using [`crate::sfv::parse_dict`].
-    ///
-    /// Each dictionary member must be either wildcard `*` or a parenthesized inner list whose items are `self`, `*`, or a valid RFC 6454 origin string (e.g. `"https://example.com"`). Valid RFC 9651 SFV
-    /// parameters on dictionary members and inner-list items are accepted per W3C Permissions Policy §6.
-    /// Rejects empty values, non-inner-list items (other than `*`), invalid origins, malformed SFV parameters, and control bytes.
     pub fn parse(input: &'a [u8]) -> Result<Self, BrowserSecError> {
         let s = trim_ows(input);
         ensure!(!s.is_empty(), BrowserSecError::Empty);
@@ -538,10 +521,9 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
     "Allows `feature` only for `origins` (`feature=(\"https://...\")`)." =>
                 fn allow_origins(self, feature: &'a [u8], origins: &'a [&'a [u8]]) -> Result<Self, BrowserSecError> = self.directive(feature, PermissionsAllowlist::Origins(origins));
     }
-    #[doc = "Validates and transactionally encodes all directives into `out` via [`crate::sfv::encode_dict_members`]."]
-    #[inline]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, BrowserSecError> {
-        encode_permissions_policy_dyn(&self.directives[..self.len], &mut crate::sink::DynSinkRef(out))
+    crate::pub_getters! {
+        "Validates and transactionally encodes all directives into `out` via [`crate::sfv::encode_dict_members`]." =>
+            sink encode(&self, out) -> Result<usize, BrowserSecError>  = encode_permissions_policy_dyn(&self.directives[..self.len], &mut crate::sink::DynSinkRef(out));
     }
     /// Appends a `(feature, allowlist)` directive, returning [`BrowserSecError::Overflow`] if capacity `N` is exceeded.
     #[inline]
@@ -562,10 +544,6 @@ impl<'a, const N: usize> PermissionsPolicyBuilder<'a, N> {
 }
 crate::doc_struct! {
     /// Hardened HTTP response security header bundle with Helmet-compatible defaults.
-    ///
-    /// Use [`HardenedResponseHeaders::helmet_defaults`] for a one-call baseline matching Helmet defaults (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`,
-    /// `Origin-Agent-Cluster: ?1`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: sameorigin`, `X-DNS-Prefetch-Control: off`, `X-Permitted-Cross-Domain-Policies: none`),
-    /// with optional `Cross-Origin-Embedder-Policy`, `Permissions-Policy`, and `Clear-Site-Data`.
     ///
     /// ```
     /// use marbhttp_header_secure::browser_sec::{HardenedResponseHeaders, XFrameOptions}; use marbhttp_header_secure::SliceSink;
@@ -681,8 +659,7 @@ impl<'a> HardenedResponseHeaders<'a> {
     fn write_http1_headers_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SinkOverflow> {
         let mut csd_buf = [0u8; 80];
         let csd_len = self.format_csd(&mut csd_buf);
-        let csd = &csd_buf[..csd_len];
-        let mut total = 0usize;
+        let (csd, mut total) = (&csd_buf[..csd_len], 0usize);
         let _ = self.visit_headers_with_csd::<core::convert::Infallible>(csd, |name, val| {
             total += name.len() + val.len() + 4;
             Ok(())
@@ -696,10 +673,9 @@ impl<'a> HardenedResponseHeaders<'a> {
         }
         crate::sink::write_claimed_or_atomic(out, total, |dst| self.write_into_slice(dst, csd), |s| self.visit_headers_with_csd(csd, |name, val| crate::http1_encode::write_hdr_direct(s, name, val)))
     }
-    #[doc = "Transactionally writes all configured headers as HTTP/1.x `name: value\\r\\n` lines into `out` without heap allocation."]
-    #[inline]
-    pub fn write_http1_headers<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SinkOverflow> {
-        self.write_http1_headers_dyn(&mut crate::sink::DynSinkRef(out))
+    crate::pub_getters! {
+        "Transactionally writes all configured headers as HTTP/1.x `name: value\\r\\n` lines into `out` without heap allocation." =>
+            sink write_http1_headers(&self, out) -> Result<usize, SinkOverflow>  = self.write_http1_headers_dyn(&mut crate::sink::DynSinkRef(out));
     }
     /// Inserts or replaces all configured security headers into `headers` using [`crate::HeaderMap::insert`].
     #[cfg(feature = "alloc")]
@@ -725,9 +701,6 @@ crate::doc_enum! {
     }
 }
 /// Evaluates the standard W3C Fetch Metadata Resource Isolation Policy for CSRF protection.
-///
-/// Permits requests when `Sec-Fetch-Site` is absent (older user agents), `same-origin`, `same-site`, or `none` (direct user navigation). For `cross-site` requests, permits only safe-method
-/// (`GET`/`HEAD`) top-level navigations whose destination is not `object` or `embed`.
 #[inline]
 pub const fn evaluate_fetch_metadata(site: Option<SecFetchSite>, mode: Option<SecFetchMode>, dest: Option<SecFetchDest>, is_safe_method: bool) -> FetchMetadataDecision {
     match site {

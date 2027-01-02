@@ -8,6 +8,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 # shellcheck source=../../scripts/_compliance_common.sh
 . "${ROOT_DIR}/scripts/_compliance_common.sh"
+mh_enable_fast_linker
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 TARGET_DIR="${TARGET_DIR%/}"
 case "$TARGET_DIR" in
@@ -490,6 +491,30 @@ TOOL_COMPLIANCE = {
         "nist_800_53": ["SI-16", "SA-11"],
         "nist_ssdf": ["PW.8"],
         "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.3"],
+    },
+    "aarch64 NEON cross-check": {
+        "rfcs": ["RFC 9112 §3"],
+        "cwes": ["CWE-119", "CWE-755"],
+        "owasp_asvs_5": ["V15.2.3"],
+        "nist_800_53": ["SI-16", "SA-11"],
+        "nist_ssdf": ["PW.6", "PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.3"],
+    },
+    "aarch64 NEON tests (QEMU)": {
+        "rfcs": ["RFC 9112 §3"],
+        "cwes": ["CWE-119", "CWE-755"],
+        "owasp_asvs_5": ["V15.2.3", "V15.3.1"],
+        "nist_800_53": ["SI-16", "SA-11"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2", "ISO/IEC/IEEE 29119-4 §5.3"],
+    },
+    "aarch64 NEON (native)": {
+        "rfcs": ["RFC 9112 §3"],
+        "cwes": ["CWE-119", "CWE-755"],
+        "owasp_asvs_5": ["V15.2.3", "V15.3.1"],
+        "nist_800_53": ["SI-16", "SA-11"],
+        "nist_ssdf": ["PW.8"],
+        "iso_29119": ["ISO/IEC/IEEE 29119-4 §5.2", "ISO/IEC/IEEE 29119-4 §5.3"],
     },
 }
 
@@ -1613,6 +1638,47 @@ time.sleep(5)" "$st_udp_port" >/dev/null 2>&1 &
         echo "error: self-test failed: crate_has_features accepted mixed valid+invalid marbhttp-h3 features" >&2
         return 1
     fi
+    for req_hs in proto-h2-h3 crypto extensions pool std; do
+        case " $MH_HEADER_SECURE_ISOLATED_FEATURES " in
+            *" $req_hs "*) ;;
+            *) echo "error: self-test failed: MH_HEADER_SECURE_ISOLATED_FEATURES missing '$req_hs'" >&2; return 1 ;;
+        esac
+    done
+    for req_body in std deflate brotli zstd deflate,brotli deflate,zstd brotli,zstd; do
+        case " $MH_BODY_CODEC_FEATURES " in
+            *" $req_body "*) ;;
+            *) echo "error: self-test failed: MH_BODY_CODEC_FEATURES missing '$req_body'" >&2; return 1 ;;
+        esac
+    done
+    for req_h3 in std quinn-proto quinn-proto-ring quinn; do
+        case " $MH_H3_SLICE_FEATURES " in
+            *" $req_h3 "*) ;;
+            *) echo "error: self-test failed: MH_H3_SLICE_FEATURES missing '$req_h3'" >&2; return 1 ;;
+        esac
+    done
+    mkdir -p "$st_tmp/mock_mold" "$st_tmp/mock_lld"
+    printf '#!/bin/sh\nexit 0\n' > "$st_tmp/mock_mold/mold"
+    printf '#!/bin/sh\nexit 0\n' > "$st_tmp/mock_lld/ld.lld"
+    chmod +x "$st_tmp/mock_mold/mold" "$st_tmp/mock_lld/ld.lld"
+    if [ "$(uname -s)" = "Linux" ]; then
+        local st_fl_mold st_fl_lld st_fl_none st_fl_keep
+        st_fl_mold="$(RUSTFLAGS="" PATH="$st_tmp/mock_mold:/bin:/usr/bin" /bin/sh -c '. scripts/_compliance_common.sh && mh_enable_fast_linker && printf "%s" "$RUSTFLAGS"')"
+        st_fl_lld="$(RUSTFLAGS="" PATH="$st_tmp/mock_lld:/bin:/usr/bin" /bin/sh -c '. scripts/_compliance_common.sh && mh_enable_fast_linker && printf "%s" "$RUSTFLAGS"')"
+        st_fl_none="$(RUSTFLAGS="-D warnings" PATH="$st_tmp/empty_bin" /bin/sh -c '. scripts/_compliance_common.sh && mh_enable_fast_linker && printf "%s" "$RUSTFLAGS"')"
+        st_fl_keep="$(RUSTFLAGS="-C link-arg=-fuse-ld=gold" PATH="$st_tmp/mock_mold:/bin:/usr/bin" /bin/sh -c '. scripts/_compliance_common.sh && mh_enable_fast_linker && printf "%s" "$RUSTFLAGS"')"
+        case "$st_fl_mold" in *"-fuse-ld=mold"*) ;; *) echo "error: self-test failed: mh_enable_fast_linker did not select mold ($st_fl_mold)" >&2; return 1 ;; esac
+        case "$st_fl_lld" in *"-fuse-ld=lld"*) ;; *) echo "error: self-test failed: mh_enable_fast_linker did not select ld.lld ($st_fl_lld)" >&2; return 1 ;; esac
+        [ "$st_fl_none" = "-D warnings" ] || { echo "error: self-test failed: mh_enable_fast_linker altered RUSTFLAGS when no fast linker exists ($st_fl_none)" >&2; return 1; }
+        [ "$st_fl_keep" = "-C link-arg=-fuse-ld=gold" ] || { echo "error: self-test failed: mh_enable_fast_linker overrode user -fuse-ld= ($st_fl_keep)" >&2; return 1; }
+    fi
+    grep -q 'doc_cmd = cmd + \["-C", f"codegen-units={cgu}"\] + rustdoc_flags' scripts/test_debug_fast.sh || {
+        echo "error: self-test failed: scripts/test_debug_fast.sh must append rustdoc_flags last so user RUSTDOCFLAGS take precedence" >&2
+        return 1
+    }
+    grep -q 'aarch64 NEON cross-check' bench/verify/run_security_verify.sh || {
+        echo "error: self-test failed: bench/verify/run_security_verify.sh missing aarch64 NEON cross-check coverage" >&2
+        return 1
+    }
     rm -f "${CRATE_FEATURES_META_CACHE:-}"
 
     printf '%s %s\n' \
@@ -1725,6 +1791,7 @@ for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES $MH_HEADER_SECURE_PAIRWISE_FE
         printf '  [skip-feature] marbhttp-header-secure lacks feature(s): %s\n' "$hs_feat"
     fi
 done
+cargo check --no-default-features -p marbhttp-header-secure --lib --tests
 for codec_feat in $MH_BODY_CODEC_FEATURES; do
     if crate_has_features marbhttp-body "$codec_feat"; then
         cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
@@ -1758,6 +1825,50 @@ case "$(uname -m)" in
         RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-avx2-nobmi"
         RUSTFLAGS="-D warnings -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx2,+bmi1,+bmi2" cargo check -p marbhttp-header --all-targets --target-dir "${TARGET_DIR}/simd-avx512"
         record_result "Core" "x86_64 SIMD tiers" "PASS" "scalar, x86-64-v2, x86-64-v3, avx2-nobmi tests + avx512 check passed"
+        ;;
+    aarch64|arm64)
+        printf '  [run] native aarch64 NEON tests (marbhttp-header)\n'
+        RUSTFLAGS="-D warnings" cargo test --release -p marbhttp-header --tests --target-dir "${TARGET_DIR}/simd-neon"
+        record_result "Core" "aarch64 NEON (native)" "PASS" "native aarch64 NEON cargo test --release -p marbhttp-header --tests passed"
+        ;;
+esac
+
+case "$(uname -m)" in
+    aarch64|arm64) ;;
+    *)
+        HAS_AARCH64_TARGET=0
+        if mh_has_aarch64_target; then
+            HAS_AARCH64_TARGET=1
+        fi
+        if [ "$HAS_AARCH64_TARGET" -eq 1 ]; then
+            printf '  [run] aarch64-unknown-linux-gnu NEON cross-compile check (marbhttp-header)\n'
+            RUSTFLAGS="-D warnings" cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header \
+                --target-dir "${TARGET_DIR}/simd-aarch64"
+            record_result "Core" "aarch64 NEON cross-check" "PASS" "cargo check --lib --tests --target aarch64-unknown-linux-gnu -p marbhttp-header passed"
+        else
+            echo "  [SKIP: rustup target add aarch64-unknown-linux-gnu] aarch64 NEON cross-check skipped."
+            record_result "Core" "aarch64 NEON cross-check" "SKIP" "install: rustup target add aarch64-unknown-linux-gnu"
+        fi
+        QEMU_AARCH64_BIN="$(mh_resolve_qemu_aarch64_bin 2>/dev/null || true)"
+        HAS_AARCH64_LINKER=0
+        if mh_has_aarch64_linker; then
+            HAS_AARCH64_LINKER=1
+        fi
+        if [ "$HAS_AARCH64_TARGET" -eq 1 ] && [ "$HAS_AARCH64_LINKER" -eq 1 ] && [ -n "$QEMU_AARCH64_BIN" ]; then
+            printf '  [run] aarch64 NEON tests via %s (marbhttp-header)\n' "$QEMU_AARCH64_BIN"
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc" \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="$QEMU_AARCH64_BIN" \
+            RUSTFLAGS="-D warnings" \
+                cargo test --release -p marbhttp-header --tests --target aarch64-unknown-linux-gnu --target-dir "${TARGET_DIR}/simd-aarch64"
+            record_result "Core" "aarch64 NEON tests (QEMU)" "PASS" "aarch64 NEON tests passed via ${QEMU_AARCH64_BIN}"
+        else
+            missing_arm=""
+            [ "$HAS_AARCH64_TARGET" -eq 1 ] || missing_arm="${missing_arm:+${missing_arm}, }aarch64-unknown-linux-gnu"
+            [ "$HAS_AARCH64_LINKER" -eq 1 ] || missing_arm="${missing_arm:+${missing_arm}, }aarch64-linux-gnu-gcc"
+            [ -n "$QEMU_AARCH64_BIN" ] || missing_arm="${missing_arm:+${missing_arm}, }qemu-aarch64"
+            printf '  [SKIP: missing %s] aarch64 NEON QEMU tests skipped.\n' "$missing_arm"
+            record_result "Core" "aarch64 NEON tests (QEMU)" "SKIP" "missing: ${missing_arm}"
+        fi
         ;;
 esac
 

@@ -104,7 +104,15 @@ pub fn drive_trl_err<D, Err>(d: &mut D, w: &[u8], mut step: impl for<'a> FnMut(&
 pub fn all_err<P: BodyPolicy<Error: Copy + Debug + PartialEq>>(w: &[u8], c: P, e: P::Error) {
     let mut u = BodyDecoder::new(Framing::Chunked, c).unwrap();
     let step = if cfg!(debug_assertions) && w.len() > 256 { 64 } else { 1 };
-    eq!(decode_chunked_with_policy(w, &c, |_| {}).unwrap_err() => e; decode_chunked_with_trailers_policy(w, &c, |_| {}).unwrap_err() => e; drive_ch(w, c, usize::MAX).unwrap_err() => e; drive_ch(w, c, step).unwrap_err() => e; decode_chunked_in_place_policy(&mut w.to_vec(), &c).unwrap_err() => e; drive_ip(w, c, step).unwrap_err() => e; drive_uni(&mut u, w, usize::MAX, false).unwrap_err() => e);
+    eq!(
+        decode_chunked_with_policy(w, &c, |_| {}).unwrap_err() => e;
+        decode_chunked_with_trailers_policy(w, &c, |_| {}).unwrap_err() => e;
+        drive_ch(w, c, usize::MAX).unwrap_err() => e;
+        drive_ch(w, c, step).unwrap_err() => e;
+        decode_chunked_in_place_policy(&mut w.to_vec(), &c).unwrap_err() => e;
+        drive_ip(w, c, step).unwrap_err() => e;
+        drive_uni(&mut u, w, usize::MAX, false).unwrap_err() => e
+    );
 }
 
 pub fn assert_unique_names(v: &[Vec<u8>]) {
@@ -125,20 +133,49 @@ pub fn assert_iter_fold_parity<P: BodyPolicy<Error: Debug + PartialEq>>(cases: &
 
 pub fn assert_latch_err<P: BodyPolicy<Error: Copy + Debug + PartialEq>>(c: P, wire: &[u8], expected: P::Error) {
     let (mut ch, mut ip, mut bd) = (ChunkedDecoder::new(c), InPlaceChunkedDecoder::new(c), BodyDecoder::new(Framing::Chunked, c).unwrap());
-    eq!(drive(&mut ch, wire, usize::MAX, ChunkedDecoder::step, |_| Err(P::Error::from(BodyError::Incomplete))) => Err(expected); ch.is_done() => false; ch.step(b"0\r\n\r\n") => Err(expected); ch.step_with_trailers(b"0\r\n\r\n", |_| {}) => Err(expected); ch.finish_eof() => Err(expected));
+    eq!(
+        drive(&mut ch, wire, usize::MAX, ChunkedDecoder::step, |_| Err(P::Error::from(BodyError::Incomplete))) => Err(expected);
+        ch.is_done() => false;
+        ch.step(b"0\r\n\r\n") => Err(expected);
+        ch.step_with_trailers(b"0\r\n\r\n", |_| {}) => Err(expected);
+        ch.finish_eof() => Err(expected)
+    );
     ch.reset();
-    eq!(ch.step(b"0\r\n\r\n") => Ok(Step::End { trailers: &[], consumed: 5 }); ip.step(&mut wire.to_vec()) => Err(expected); ip.step(&mut b"0\r\n\r\n".to_vec()) => Err(expected); ip.finish_eof() => Err(expected); drive(&mut bd, wire, usize::MAX, BodyDecoder::step, |_| Err(P::Error::from(BodyError::Incomplete))) => Err(expected); bd.step(b"0\r\n\r\n") => Err(expected); bd.step_with_trailers(b"0\r\n\r\n", |_| {}) => Err(expected); bd.finish_eof() => Err(expected));
+    eq!(
+        ch.step(b"0\r\n\r\n") => Ok(Step::End { trailers: &[], consumed: 5 });
+        ip.step(&mut wire.to_vec()) => Err(expected);
+        ip.step(&mut b"0\r\n\r\n".to_vec()) => Err(expected);
+        ip.finish_eof() => Err(expected);
+        drive(&mut bd, wire, usize::MAX, BodyDecoder::step, |_| Err(P::Error::from(BodyError::Incomplete))) => Err(expected);
+        bd.step(b"0\r\n\r\n") => Err(expected);
+        bd.step_with_trailers(b"0\r\n\r\n", |_| {}) => Err(expected);
+        bd.finish_eof() => Err(expected)
+    );
 }
 
 pub fn assert_eof_latch<P: BodyPolicy<Error: Copy + Debug + PartialEq>>(c: P, partial: &[u8]) {
     let (inc, mut ch, mut ip, mut bd) = (P::Error::from(BodyError::Incomplete), ChunkedDecoder::new(c), InPlaceChunkedDecoder::new(c), BodyDecoder::new(Framing::Chunked, c).unwrap());
     let (_, _, _) = (ch.step(partial), ip.step(&mut partial.to_vec()), bd.step(partial));
-    eq!(ch.finish_eof() => Err(inc); ip.finish_eof() => Err(inc); bd.finish_eof() => Err(inc); ch.step(b"0\r\n\r\n") => Err(inc); ip.step(&mut b"0\r\n\r\n".to_vec()) => Err(inc); bd.step(b"0\r\n\r\n") => Err(inc); ch.finish_eof() => Err(inc); ip.finish_eof() => Err(inc); bd.finish_eof() => Err(inc));
+    eq!(
+        ch.finish_eof() => Err(inc);
+        ip.finish_eof() => Err(inc);
+        bd.finish_eof() => Err(inc);
+        ch.step(b"0\r\n\r\n") => Err(inc);
+        ip.step(&mut b"0\r\n\r\n".to_vec()) => Err(inc);
+        bd.step(b"0\r\n\r\n") => Err(inc);
+        ch.finish_eof() => Err(inc);
+        ip.finish_eof() => Err(inc);
+        bd.finish_eof() => Err(inc)
+    );
     assert!(!ch.is_done() && !ip.is_done() && !bd.is_done() && bd.is_errored() && !bd.can_keep_alive());
     ch.reset();
     ip.reset();
     bd.reset(Framing::Chunked).unwrap();
-    eq!(ch.step(b"0\r\n\r\n") => Ok(Step::End { trailers: &[], consumed: 5 }); ip.step(&mut b"0\r\n\r\n".to_vec()) => Ok(InPlaceStep::End { written: 0, consumed: 5, trailers_start: 3, trailers_end: 3 }); bd.step(b"0\r\n\r\n") => Ok(Step::End { trailers: &[], consumed: 5 }));
+    eq!(
+        ch.step(b"0\r\n\r\n") => Ok(Step::End { trailers: &[], consumed: 5 });
+        ip.step(&mut b"0\r\n\r\n".to_vec()) => Ok(InPlaceStep::End { written: 0, consumed: 5, trailers_start: 3, trailers_end: 3 });
+        bd.step(b"0\r\n\r\n") => Ok(Step::End { trailers: &[], consumed: 5 })
+    );
 }
 
 pub fn overhead_trl_wire() -> Vec<u8> {

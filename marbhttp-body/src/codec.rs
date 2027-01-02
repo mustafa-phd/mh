@@ -867,9 +867,9 @@ mod gzip_header {
 pub use gzip_header::{GzipHeader, GzipHeaderBuilder};
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
 mod lz_common {
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[cfg(feature = "deflate")]
     use super::CodecError;
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[cfg(feature = "deflate")]
     use marbhttp_header_secure::bail_if;
     #[inline(always)]
     pub(super) const fn bit_rev_u16(v: u16, bits: u8) -> u16 {
@@ -1026,6 +1026,7 @@ mod lz_common {
             oneshot_lz77_scan_window::<MAX_MISS_SHIFT, CHECK_REP0, true>(input, 0, input.len(), 1, &mut st, &mut htab, &mut on_match);
             (st.anchor, st.matched_bytes)
         }
+        #[repr(C, align(64))]
         #[derive(Clone, Debug)]
         pub(crate) struct OneshotHtab {
             slots: [u16; 1024],
@@ -1573,8 +1574,8 @@ mod lz_common {
             self.pos = len;
         }
     }
-    /// Shared non-zero code-length scanner used by DEFLATE and Brotli canonical Huffman builders.
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    /// Shared non-zero code-length scanner used by DEFLATE canonical Huffman builders.
+    #[cfg(feature = "deflate")]
     #[inline(always)]
     pub(super) fn for_each_nonzero_len(lengths: &[u8], mut f: impl FnMut(usize, u8) -> Result<(), CodecError>) -> Result<(), CodecError> {
         let (chunks, rem) = lengths.as_chunks::<8>();
@@ -1598,8 +1599,33 @@ mod lz_common {
         }
         Ok(())
     }
-    /// Shared canonical Huffman length validation and `next_code` preparation for DEFLATE and Brotli.
+    /// Computes canonical Huffman starting codes per bit length from `bl_count`.
+    #[inline(always)]
+    pub(super) fn canonical_next_codes<const N: usize>(bl_count: &[u16; N], max_bits: usize) -> [u16; N] {
+        let (mut next_code, mut code) = ([0u16; N], 0u16);
+        for b in 1..=max_bits {
+            code = code.wrapping_add(bl_count[b - 1]) << 1;
+            next_code[b] = code;
+        }
+        next_code
+    }
+    /// Fills strided fast-lookup Huffman decode table entries with 4x unrolling.
     #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[inline(always)]
+    pub(super) fn fill_huff_stride<T: Copy>(fast: &mut [T], entry: T, l: usize, rev: u16) {
+        let (step, mut idx, len) = (1usize << l, usize::from(rev), fast.len());
+        let step4 = step << 2;
+        while idx + step4 <= len {
+            (fast[idx], fast[idx + step], fast[idx + step * 2], fast[idx + step * 3]) = (entry, entry, entry, entry);
+            idx += step4;
+        }
+        while idx < len {
+            fast[idx] = entry;
+            idx += step;
+        }
+    }
+    /// Shared canonical Huffman length validation and `next_code` preparation for DEFLATE.
+    #[cfg(feature = "deflate")]
     pub(super) fn prepare_canonical_huff(lengths: &[u8], nz_out: &mut [u16], allow_single_sym: bool, allow_incomplete_single: bool) -> Result<(u8, usize, u16, [u16; 16], bool), CodecError> {
         let (mut counts, mut max_bits, mut non_zero, mut last_sym) = ([0u16; 16], 0u8, 0usize, 0u16);
         for_each_nonzero_len(lengths, |sym, l| {
@@ -1622,11 +1648,7 @@ mod lz_common {
             bail_if!(left < 0, CodecError::InvalidData);
         }
         bail_if!(left > 0 && !(allow_incomplete_single && max_bits == 1 && counts[1] == 1), CodecError::InvalidData);
-        let (mut next_code, mut code) = ([0u16; 16], 0u16);
-        for b in 1..=usize::from(max_bits) {
-            next_code[b] = code;
-            code = code.wrapping_add(counts[b]) << 1;
-        }
+        let next_code = canonical_next_codes(&counts, usize::from(max_bits));
         Ok((max_bits, non_zero, last_sym, next_code, left > 0))
     }
     /// Shared LSB-first bit-writer used by DEFLATE, Zstandard, and Brotli encoders.
@@ -1984,16 +2006,6 @@ mod lz_common {
         bl_count
     }
     #[inline(always)]
-    fn init_next_codes(bl_count: &[u16; 16], max_bits: u8) -> [u16; 16] {
-        let mut next_code = [0u16; 16];
-        let mut code = 0u16;
-        for b in 1..=usize::from(max_bits) {
-            code = code.wrapping_add(bl_count[b - 1]) << 1;
-            next_code[b] = code;
-        }
-        next_code
-    }
-    #[inline(always)]
     fn next_rev_code(next_code: &mut [u16; 16], l: u8) -> u16 {
         let c = next_code[usize::from(l)];
         next_code[usize::from(l)] = c + 1;
@@ -2027,7 +2039,7 @@ mod lz_common {
         }
         let bl_count = build_huff_core(n, max_bits, lens, a, sym_ids);
         if let Some(codes) = codes {
-            let mut next_code = init_next_codes(&bl_count, max_bits);
+            let mut next_code = canonical_next_codes(&bl_count, usize::from(max_bits));
             for (s, &l) in lens[..limit].iter().enumerate() {
                 if l > 0 {
                     codes[s] = next_rev_code(&mut next_code, l);
@@ -2054,7 +2066,7 @@ mod lz_common {
             a[i] = (freqs[s].min((1 << 22) - 1) << 10) | u32::from(sym);
         }
         let bl_count = build_huff_core(n, max_bits, lens, a, sym_ids);
-        let mut next_code = init_next_codes(&bl_count, max_bits);
+        let mut next_code = canonical_next_codes(&bl_count, usize::from(max_bits));
         for &sym in active.iter() {
             let s = usize::from(sym);
             codes[s] = next_rev_code(&mut next_code, lens[s]);
@@ -2092,7 +2104,7 @@ mod lz_common {
             nz_cnt += 1;
             Ok(())
         });
-        let mut next_code = init_next_codes(&bl_count, 15);
+        let mut next_code = canonical_next_codes(&bl_count, 15);
         if nz_cnt <= 64 {
             for &p in &nz[..nz_cnt] {
                 codes[(p >> 4) as usize] = next_rev_code(&mut next_code, (p & 0x0F) as u8);
@@ -2199,6 +2211,7 @@ mod inflate_deflate {
     fn decode_fixed_dist(bits: u64, nbits: u8) -> Option<u32> {
         (nbits >= 5).then_some(FIXED_DIST_FAST.0[(bits & 31) as usize])
     }
+    #[repr(C, align(64))]
     #[derive(Clone, Debug)]
     struct HuffTable<const MAX_SYMS: usize, const FAST_BITS: usize, const FAST_SIZE: usize, const SUB_CAP: usize, const KIND: u8> {
         fast: [u32; FAST_SIZE],
@@ -2243,16 +2256,7 @@ mod inflate_deflate {
         }
         #[inline(always)]
         fn fill_fast(fast: &mut [u32], sym: usize, l: usize, rev: u16) {
-            let (entry, step, len) = (pack_entry::<KIND>(sym, l), 1usize << l, fast.len());
-            let (mut idx, step4) = (usize::from(rev), step << 2);
-            while idx + step4 <= len {
-                (fast[idx], fast[idx + step], fast[idx + step * 2], fast[idx + step * 3]) = (entry, entry, entry, entry);
-                idx += step4;
-            }
-            while idx < len {
-                fast[idx] = entry;
-                idx += step;
-            }
+            super::fill_huff_stride(fast, pack_entry::<KIND>(sym, l), l, rev);
         }
         #[cold]
         fn build_with_long(&mut self, lengths: &[u8], next_code: &mut [u16; 16], table_size: usize) -> Result<(), CE> {
@@ -4565,7 +4569,12 @@ mod deflate_enc {
     const TOK_CAP: usize = 16384;
     const MAX_STORED_BLOCK: usize = 65535;
     type DeflateHashChain = HashChain<HASH_BITS, WIN_SIZE, WIN_SIZE, MAX_MATCH, u16>;
-    static FIXED_LITLEN: ([u16; 286], [u8; 286]) = {
+    #[repr(C, align(64))]
+    struct FixedLitLen {
+        codes: [u16; 286],
+        lens: [u8; 286],
+    }
+    static FIXED_LITLEN: FixedLitLen = {
         let mut codes = [0u16; 286];
         let mut lens = [0u8; 286];
         let mut sym = 0usize;
@@ -4583,9 +4592,9 @@ mod deflate_enc {
             lens[sym] = len;
             sym += 1;
         }
-        (codes, lens)
+        FixedLitLen { codes, lens }
     };
-    static LEN_CODE_TABLE: [u8; 256] = {
+    static LEN_CODE_TABLE: super::Aligned64<[u8; 256]> = super::Aligned64({
         let mut t = [0u8; 256];
         let mut idx = 0usize;
         while idx < 29 {
@@ -4599,7 +4608,7 @@ mod deflate_enc {
             idx += 1;
         }
         t
-    };
+    });
     #[inline(always)]
     fn dist_code_index(dist: usize) -> usize {
         if dist <= 4 {
@@ -4679,6 +4688,7 @@ mod deflate_enc {
         out.push_slice(&(!len16).to_le_bytes());
         out.push_slice(raw);
     }
+    #[repr(C, align(64))]
     #[derive(Clone, Debug)]
     struct BlockFreqsBuf {
         lit: [u32; 286],
@@ -5070,7 +5080,7 @@ mod deflate_enc {
         fn write_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], raw: &[u8], freqs: &BlockFreqsBuf, is_final: bool) {
             let (lit_freq, extra_bits, match_count) = (&freqs.lit, freqs.extra_bits, freqs.match_count);
             let raw_len = raw.len();
-            let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.1) + (match_count as u64) * 5;
+            let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.lens) + (match_count as u64) * 5;
             let stored_bits = if raw_len <= MAX_STORED_BLOCK {
                 let pad = (8 - ((usize::from(*bit_len) + 3) & 7)) & 7;
                 3u64 + pad as u64 + 32 + (raw_len as u64) * 8
@@ -5089,7 +5099,7 @@ mod deflate_enc {
             } else {
                 let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
                 bw.put_bits_fast(u32::from(is_final) | 0b010, 3);
-                Self::emit_tokens::<false, _>(&mut bw, tokens, (&FIXED_LITLEN.0, &FIXED_LITLEN.1), (&[0u16; 30], &[5u8; 30]));
+                Self::emit_tokens::<false, _>(&mut bw, tokens, (&FIXED_LITLEN.codes, &FIXED_LITLEN.lens), (&[0u16; 30], &[5u8; 30]));
                 (*bit_buf, *bit_len) = bw.into_parts();
             }
         }
@@ -5276,9 +5286,9 @@ mod deflate_enc {
                 put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
                 for &b in input {
                     let s = usize::from(b);
-                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0[s]), FIXED_LITLEN.1[s]);
+                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.codes[s]), FIXED_LITLEN.lens[s]);
                 }
-                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0[256]), FIXED_LITLEN.1[256]);
+                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.codes[256]), FIXED_LITLEN.lens[256]);
                 self.flush_bits();
                 self.finished_encoding = true;
                 return Ok(self.finish_drain(output, out_pos, input.len()));

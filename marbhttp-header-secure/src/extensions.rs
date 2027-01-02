@@ -1,16 +1,10 @@
 //! Lazily boxed, `no_std` + `alloc` typed [`Extensions`] map for HTTP request and response heads.
-//!
-//! An empty [`Extensions`] container occupies a single pointer word (`Option<Box<...>>`) and performs
-//! zero heap allocations until the first extension value is inserted.
-
-use alloc::boxed::Box;
-use core::{
-    any::{Any, TypeId},
-    fmt,
-    hash::{Hash, Hasher},
-};
 
 use crate::arena::{find_empty_slot, KeyValTable, INTMAP_EMPTY};
+use alloc::boxed::Box;
+use core::any::{Any, TypeId};
+use core::fmt;
+use core::hash::{Hash, Hasher};
 
 trait AnyClone: Any + Send + Sync {
     fn clone_box(&self) -> Box<dyn AnyClone>;
@@ -210,8 +204,7 @@ impl ExtensionsInner {
                     let (_, val) = entries[i].get_or_insert_with(|| (tid, make()));
                     val.as_mut().as_any_mut()
                 } else {
-                    let n = (*len as usize).min(SMALL_CAP - 1);
-                    let val = make();
+                    let (n, val) = ((*len as usize).min(SMALL_CAP - 1), make());
                     let (_, val) = entries[n].insert((tid, val));
                     *len = (n + 1) as u8;
                     val.as_mut().as_any_mut()
@@ -293,9 +286,6 @@ impl ExtensionsInner {
 }
 /// Lazily allocated type map for attaching arbitrary `Clone + Send + Sync + 'static` state to [`crate::RequestHead`] and [`crate::ResponseHead`].
 ///
-/// Empty instances occupy a single pointer word and perform zero heap allocations.
-///
-/// # Examples
 /// ```
 /// use marbhttp_header_secure::Extensions;
 ///

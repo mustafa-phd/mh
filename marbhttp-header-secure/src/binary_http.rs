@@ -1,5 +1,4 @@
 //! Shared binary HTTP (HTTP/2 & HTTP/3) header validation, framing, body tracking, Huffman/string codecs,
-//! HTTP/1.1 translation, and HPACK/QPACK arena/scratch primitives.
 //!
 //! ```
 //! use marbhttp_header_secure::binary_http::{BodyTracker, RequestMethod};
@@ -25,7 +24,6 @@ use crate::{
     uri::{bad_pchar, has_non_empty_port, pchar_valid, scheme_valid, swar_bad_path_fast4, swar_bad_path_fast8},
     ByteSink, Header, SecureConfig, SecureError, SecureOutcome, Span, CF_CC_NOT_LOWER_TCHAR, CF_CC_UNDERSCORE, CF_PCHAR_MASK, CHAR_FLAGS,
 };
-
 /// Defines protocol-specific `RequestHead`, `ResponseHead`, error mapping, and `validate_*` wrappers.
 #[doc(hidden)]
 #[macro_export]
@@ -92,16 +90,12 @@ macro_rules! define_binary_http_validate {
             }
             #[doc = "Serializes this validated request head into an HTTP/1.1 request wire block."]
             pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> {
-                if self.protocol.is_some() {
-                    return Err(<$err>::InvalidPseudoHeader);
-                }
+                $crate::bail_if!(self.protocol.is_some(), <$err>::InvalidPseudoHeader);
                 $crate::binary_http::_write_http1_request_trusted(self.method, self.authority, self.path, self.host, self.regular_headers(sc), sc.buffer(), out).map_err(map_err)
             }
             #[doc = "Translates this validated request to HTTP/1.1 wire bytes in any [`ByteSink`] and verifies it with `marbhttp-header-secure`."]
             pub fn to_verified_http1_into(&self, sc: &$scratch, cfg: &$crate::SecureConfig, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<$crate::SecureOutcome, $err> {
-                if self.protocol.is_some() {
-                    return Err(<$err>::InvalidPseudoHeader);
-                }
+                $crate::bail_if!(self.protocol.is_some(), <$err>::InvalidPseudoHeader);
                 $crate::binary_http::write_verified_http1_request((self.method, self.authority, self.path, self.host), self.regular_headers(sc), sc.buffer(), cfg, out).map_err(map_err)
             }
             #[doc = "Translates this validated request to HTTP/1.1 wire bytes and verifies it with `marbhttp-header-secure`."]
@@ -291,12 +285,7 @@ impl core::error::Error for BinaryHttpError {
 impl_error_display!(BodyTrackerError { BodyTooLarge => "body exceeded maximum allowed length", ContentLengthMismatch => "body length did not match content-length" });
 crate::impl_from!(SecureError => BinaryHttpError: |err| Self::HeaderSecurity(err));
 crate::impl_from_sink_overflow!(BinaryHttpError => BufferTooSmall);
-impl From<(u64, u64)> for ValidationProvenance {
-    #[inline(always)]
-    fn from((valid_name, valid_value): (u64, u64)) -> Self {
-        Self { valid_name, valid_value, non_forbidden: 0, valid_pchar: 0 }
-    }
-}
+crate::impl_from!((u64, u64) => ValidationProvenance: |p| Self { valid_name: p.0, valid_value: p.1, non_forbidden: 0, valid_pchar: 0 });
 /// Per-stream `content-length` and `max_body` framing tracker shared by HTTP/2 and HTTP/3 connections.
 #[derive(Clone, Copy, Debug)]
 pub struct BodyTracker {
@@ -437,7 +426,7 @@ crate::pub_getters! {
     #[inline(always)] fn validate_trailers[const STATIC_MASKS: bool](headers: &[Header], buf: &[u8], provenance: impl Into<ValidationProvenance>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> =>
         validate_trailers_core(headers, buf, provenance.into(), STATIC_MASKS, cfg), "Validates a decoded HTTP/2 or HTTP/3 trailing header block.";
     #[inline(always)] fn write_http1_response[S: ByteSink + ?Sized](status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> =>
-        write_http1_response_inner::<false, _>(status, regular, buf, out), "Serializes a validated binary HTTP response head into an HTTP/1.1 response wire block.";
+        write_http1_response_inner::<false>(status, regular, buf, &mut crate::sink::DynSinkRef(out)), "Serializes a validated binary HTTP response head into an HTTP/1.1 response wire block.";
 }
 #[doc = "Returns `true` when every byte in `value` is a strict RFC 3986 `pchar` (excluding `%`-escapes and browser-only chars)."]
 #[inline]
@@ -774,8 +763,7 @@ fn validate_request_core(headers: &[Header], buf: &[u8], prov: ValidationProvena
         }
         idx += 1;
     }
-    let regular_start = idx;
-    let mut st = RegReqState::default();
+    let (regular_start, mut st) = (idx, RegReqState::default());
     let fast_ok = static_masks
         && all_prov_clean(prov, regular_start, headers.len() - regular_start)
         && walk_clean_fast(&headers[regular_start..], buf, cfg, 0x4110, |n, v, hv| {
@@ -1196,8 +1184,7 @@ impl<'a> OutboundHeaderValidator<'a> {
                 false
             }
             (8, b'p') if name == b"priority" => {
-                self.has_priority = true;
-                is_priority = true;
+                (self.has_priority, is_priority) = (true, true);
                 true
             }
             (14, b'c') if name == b"content-length" => {
@@ -1213,8 +1200,7 @@ impl<'a> OutboundHeaderValidator<'a> {
                 false
             }
             (16, b'c') if name == b"capsule-protocol" => {
-                self.has_capsule_protocol = true;
-                is_capsule_protocol = true;
+                (self.has_capsule_protocol, is_capsule_protocol) = (true, true);
                 true
             }
             _ => true,
@@ -1527,13 +1513,13 @@ crate::pub_getters! {
         write_http1_request(head.method, head.authority, head.path, head.host, regular, buf, out)
     }, "Serializes a [`BinaryRequestHead`] into an HTTP/1.1 request wire block, explicitly rejecting Extended `CONNECT`.";
     #[inline(always)] #[doc(hidden)] fn _write_http1_response_trusted[S: ByteSink + ?Sized](status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> =>
-        write_http1_response_inner::<true, _>(status, regular, buf, out), "";
+        write_http1_response_inner::<true>(status, regular, buf, &mut crate::sink::DynSinkRef(out)), "";
 }
 #[inline(always)]
-fn write_http1_response_inner<const TRUSTED: bool, S: ByteSink + ?Sized>(status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
+fn write_http1_response_inner<const TRUSTED: bool>(status: u16, regular: &[Header], buf: &[u8], out: &mut dyn ByteSink) -> Result<(), BinaryHttpError> {
     bail_if!(!(100..=599).contains(&status) || status == 101, BinaryHttpError::InvalidPseudoHeader);
     let head = http1_status_prefix(status);
-    write_http1_block::<TRUSTED>((&[head.as_slice(), b"\r\n"], head.len() + 2), regular, buf, (status < 200 || status == 204, None), (usize::MAX, None), None, &mut crate::sink::DynSinkRef(out)).map(|_| ())
+    write_http1_block::<TRUSTED>((&[head.as_slice(), b"\r\n"], head.len() + 2), regular, buf, (status < 200 || status == 204, None), (usize::MAX, None), None, out).map(|_| ())
 }
 /// Regular-header flag bit in static table metadata.
 #[doc(hidden)]
@@ -1816,8 +1802,6 @@ pub fn build_request_head_prefix<'a>(head: &'a crate::RequestHead, scheme: &'a [
     RequestHeadPrefix { prefix, len: plen, skip_host: authority.is_some(), skip_protocol: protocol.is_some() }
 }
 /// Finds the first strict `\r\n` line ending in `buf` using SWAR scanning, rejecting bare `\r` or `\n`.
-///
-/// Returns `Ok(Some(eol))` when `\r\n` is found, `Ok(None)` when more bytes are needed, or `Err(SecureError::BareLineEnding)` on bare `\r`/`\n`.
 #[doc(hidden)]
 #[inline]
 pub fn find_h1_line_crlf(buf: &[u8]) -> Result<Option<usize>, SecureError> {
@@ -1831,9 +1815,6 @@ pub fn find_h1_line_crlf(buf: &[u8]) -> Result<Option<usize>, SecureError> {
     }
 }
 /// Scans an HTTP/1.1 header value starting after `colon` to the next strict `\r\n` using safe 8-byte SWAR.
-///
-/// Returns `Ok(Some((val_start, val_end, eol, ctrl_free)))` where `buf[val_start..val_end]` is the OWS-trimmed value,
-/// `eol` is the offset of `\r`, and `ctrl_free` indicates no disallowed control bytes were encountered; returns `Ok(None)` on EOF or `Err(SecureError::BareLineEnding)` on bare `\r`/`\n`.
 #[doc(hidden)]
 #[inline]
 pub fn scan_h1_header_value_swar(buf: &[u8], colon: usize) -> Result<Option<(usize, usize, usize, bool)>, SecureError> {
@@ -1847,8 +1828,7 @@ pub fn scan_h1_header_value_swar(buf: &[u8], colon: usize) -> Result<Option<(usi
         vs = _swar::skip_ows(buf, vs + 1);
     }
     let slice = &buf[vs..];
-    let mut rem = slice;
-    let mut ctrl_free = true;
+    let (mut rem, mut ctrl_free) = (slice, true);
     let eol_rel = loop {
         let mut found_bad = false;
         while let Some((chunk, rest)) = rem.split_first_chunk::<16>() {
@@ -1858,8 +1838,7 @@ pub fn scan_h1_header_value_swar(buf: &[u8], colon: usize) -> Result<Option<(usi
                 for (i, &b) in bad.iter().enumerate() {
                     m |= u16::from(b != 0) << i;
                 }
-                rem = &rem[m.trailing_zeros() as usize..];
-                found_bad = true;
+                (rem, found_bad) = (&rem[m.trailing_zeros() as usize..], true);
                 break;
             }
             rem = rest;
@@ -1889,8 +1868,7 @@ pub fn scan_h1_header_value_swar(buf: &[u8], colon: usize) -> Result<Option<(usi
             break (slice.len() - after.len()) + rest_eol;
         }
     };
-    let eol = vs + eol_rel;
-    let mut val = &slice[..eol_rel];
+    let (eol, mut val) = (vs + eol_rel, &slice[..eol_rel]);
     while let Some((&b, init)) = val.split_last() {
         if matches!(b, b' ' | b'\t') {
             val = init;

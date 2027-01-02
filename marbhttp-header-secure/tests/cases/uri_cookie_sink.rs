@@ -1,18 +1,12 @@
 //! Integration tests for RFC 3986 URI normalization/percent-decoding, RFC 6265 Cookie/Set-Cookie parsing, and ByteSink behavior.
 
-use crate::common::{assert_enc_err, enc_with, with_sink};
+use crate::common::{assert_enc_err, assert_rollback, enc_with, with_sink};
 use marbhttp_header_secure::{
     cookie::{parse_cookies, parse_set_cookie, CookieError, SameSite, SetCookie},
     encode_http1_request_head, encode_http1_response_head,
     uri::{normalize_path, normalize_path_slice, percent_decode, percent_decode_slice, Decoded, UriNormalizeError},
     ByteSink, SecureConfig, SliceSink,
 };
-
-fn assert_rollback<T: PartialEq + core::fmt::Debug, E: PartialEq + core::fmt::Debug>(buf: &mut [u8], prefix: &[u8], expected: E, f: impl FnOnce(&mut SliceSink<'_>) -> Result<T, E>) {
-    let mut sink = SliceSink::new(buf);
-    sink.try_extend_from_slice(prefix).unwrap();
-    assert_eq!((f(&mut sink), sink.as_slice()), (Err(expected), prefix));
-}
 
 #[test]
 fn uri_percent_decode_fast_and_slow_paths() {

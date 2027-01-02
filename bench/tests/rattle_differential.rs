@@ -7553,39 +7553,38 @@ fn diff_oracle_header_range_and_content_range() {
     }
 }
 
+fn oracle_remove_dot_segments(path: &str) -> String {
+    let mut input = path;
+    let mut out: Vec<&str> = Vec::new();
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix("../") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("./") {
+            input = rest;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
+            out.pop();
+        } else if input == "/.." {
+            input = "/";
+            out.pop();
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            let start = usize::from(input.starts_with('/'));
+            let end = input[start..].find('/').map_or(input.len(), |i| start + i);
+            out.push(&input[..end]);
+            input = &input[end..];
+        }
+    }
+    out.concat()
+}
+
 #[test]
 fn diff_oracle_header_secure_uri_normalize_and_form() {
-    fn oracle_remove_dot_segments(path: &str) -> String {
-        let mut input = path;
-        let mut out: Vec<&str> = Vec::new();
-        while !input.is_empty() {
-            if let Some(rest) = input.strip_prefix("../") {
-                input = rest;
-            } else if let Some(rest) = input.strip_prefix("./") {
-                input = rest;
-            } else if let Some(rest) = input.strip_prefix("/./") {
-                input = &input[2..];
-                let _ = rest;
-            } else if input == "/." {
-                input = "/";
-            } else if input.starts_with("/../") {
-                input = &input[3..];
-                out.pop();
-            } else if input == "/.." {
-                input = "/";
-                out.pop();
-            } else if input == "." || input == ".." {
-                input = "";
-            } else {
-                let start = usize::from(input.starts_with('/'));
-                let end = input[start..].find('/').map_or(input.len(), |i| start + i);
-                out.push(&input[..end]);
-                input = &input[end..];
-            }
-        }
-        out.concat()
-    }
-
     for path in ["/a/b/c/./../../g", "/mid/content=5/../6", "/a/b/..", "/a/b/.", "/", "/a/./b/../c/"] {
         let got = normalize_path_cow(path.as_bytes()).expect("normalize");
         assert_eq!(got.as_ref(), oracle_remove_dot_segments(path).as_bytes(), "normalize mismatch for {path}");
@@ -8808,4 +8807,1480 @@ fn diff_oracle_h3_masque_ip_capsule_and_quic_short_header_rfc9484() {
     // Missing QUIC fixed bit (0x40 == 0) must be rejected per RFC 9000 §17.3.1.
     let bad_fixed = [0x01u8, 0xaa, 0xbb, 0xcc, 0xdd];
     assert!(parse_quic_packet_header(&bad_fixed, 4).is_err());
+}
+
+#[test]
+fn diff_oracle_header_request_streaming_byte_splits_rfc9112() {
+    fn oracle_end_of_head(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+    }
+
+    type ReqCase<'a> = (&'a [u8], &'a [u8], &'a [u8], usize);
+    let cases: &[ReqCase<'_>] = &[
+        (b"GET /hello HTTP/1.1\r\nHost: a.example\r\n\r\n", b"GET", b"/hello", 1),
+        (b"POST /v1/items?k=1 HTTP/1.1\r\nHost: api.example\r\nContent-Length: 4\r\nX-Trace: ok\r\n\r\nbody", b"POST", b"/v1/items?k=1", 3),
+        (b"DELETE /r/99 HTTP/1.0\r\nHost: legacy.example\r\nConnection: close\r\n\r\n", b"DELETE", b"/r/99", 2),
+    ];
+
+    for &(raw, exp_method, exp_path, exp_hdrs) in cases {
+        let end = oracle_end_of_head(raw).expect("oracle end of head");
+        for split in 0..=raw.len() {
+            let prefix = &raw[..split];
+            let mut req = Request::default();
+            let res = parse_request_secure_default(prefix, &mut req);
+            if split < end {
+                assert!(matches!(res, Ok(SecureStatus::Partial)), "split={split} < end={end}");
+            } else {
+                let Ok(SecureStatus::Complete(outcome)) = res else {
+                    panic!("expected Complete at split={split}, got {res:?}");
+                };
+                assert_eq!(outcome.consumed, end);
+                assert_eq!(req.method_slice(prefix), exp_method);
+                assert_eq!(req.path_slice(prefix), exp_path);
+                assert_eq!(req.count, exp_hdrs);
+            }
+        }
+    }
+}
+
+#[test]
+fn diff_oracle_header_lazy_head_vs_eager_parse_rfc9112() {
+    use marbhttp_header::lazy::{get_all, get_header, parse_head};
+
+    fn oracle_parse_headers(raw: &[u8]) -> Result<Vec<(String, String)>, &'static str> {
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("incomplete")?;
+        let head = &raw[..end + 1];
+        let mut lines = head.split(|&b| b == b'\n');
+        let _req_line = lines.next().ok_or("missing req line")?;
+        let mut out = Vec::new();
+        for line in lines {
+            let line = line.strip_suffix(b"\r").ok_or("bare lf")?;
+            if line.contains(&b'\r') {
+                return Err("bare cr");
+            }
+            let colon = line.iter().position(|&b| b == b':').ok_or("no colon")?;
+            let name = core::str::from_utf8(&line[..colon]).map_err(|_| "utf8")?.to_ascii_lowercase();
+            let val = core::str::from_utf8(&line[colon + 1..]).map_err(|_| "utf8")?.trim().to_string();
+            out.push((name, val));
+        }
+        Ok(out)
+    }
+
+    let wire = b"GET /lazy HTTP/1.1\r\nHost: ex.org\r\nX-Dup: first\r\nX-Dup: second\r\nAccept: */*\r\n\r\ntrailing";
+    let (lazy_head, lazy_n) = parse_head(wire).expect("lazy parse_head");
+    let mut eager_req = Request::default();
+    let eager_n = parse_request(wire, &mut eager_req).expect("eager parse_request");
+    assert_eq!(lazy_n, eager_n);
+
+    let oracle_hdrs = oracle_parse_headers(wire).expect("oracle headers");
+    let host_span = get_header(wire, &lazy_head, b"host").expect("lazy host");
+    assert_eq!(host_span.as_slice(wire), b"ex.org");
+    let dups: Vec<&[u8]> = get_all(wire, &lazy_head, b"X-DUP").map(|s| s.as_slice(wire)).collect();
+    let oracle_dups: Vec<&[u8]> = oracle_hdrs.iter().filter(|(k, _)| k == "x-dup").map(|(_, v)| v.as_bytes()).collect();
+    assert_eq!(dups, oracle_dups);
+
+    // Reject bare LF and obs-fold / malformed lines consistently in secure parser.
+    let mut bad_req = Request::default();
+    assert!(parse_request_secure_default(b"GET / HTTP/1.1\r\nHost: a\n\r\n", &mut bad_req).is_err());
+    assert!(parse_request_secure_default(b"GET / HTTP/1.1\r\nHost: a\r\n badfold: 1\r\n\r\n", &mut bad_req).is_err());
+}
+
+#[test]
+fn diff_oracle_header_media_type_and_qvalue_rfc9110() {
+    use marbhttp_header::media::{parse_accept_encoding, parse_media_type, parse_qvalue, ContentCoding};
+
+    fn oracle_qvalue(raw: &[u8]) -> Option<u16> {
+        let s = core::str::from_utf8(raw).ok()?;
+        if s == "0" {
+            return Some(0);
+        }
+        if s == "1" {
+            return Some(1000);
+        }
+        if let Some(frac) = s.strip_prefix("1.") {
+            return (frac.len() <= 3 && frac.bytes().all(|b| b == b'0')).then_some(1000);
+        }
+        if let Some(frac) = s.strip_prefix("0.") {
+            if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut val = 0u16;
+            for b in frac.bytes() {
+                val = val * 10 + u16::from(b - b'0');
+            }
+            for _ in frac.len()..3 {
+                val *= 10;
+            }
+            return Some(val);
+        }
+        None
+    }
+
+    for &q in &[b"0".as_slice(), b"1", b"1.0", b"1.000", b"0.5", b"0.25", b"0.125", b"0.000", b"1.001", b"0.1234", b"0.", b"2.0", b"-0.1", b"abc"] {
+        assert_eq!(parse_qvalue(q), oracle_qvalue(q), "qvalue={}", String::from_utf8_lossy(q));
+    }
+
+    let mt = parse_media_type(b"Text/HTML; Charset=\"utf-8\"; boundary=abc").expect("parse media type");
+    assert_eq!(mt.ty.to_ascii_lowercase(), b"text");
+    assert_eq!(mt.subtype.to_ascii_lowercase(), b"html");
+    assert_eq!(mt.param(b"charset"), Some(b"utf-8".as_slice()));
+    assert_eq!(mt.param(b"boundary"), Some(b"abc".as_slice()));
+    assert!(parse_media_type(b"texthtml").is_err());
+
+    let ae = parse_accept_encoding(b"gzip;q=0.5, br;q=0.9, zstd;q=1.0, deflate;q=0").expect("accept-encoding");
+    assert_eq!(ae.negotiate(&[ContentCoding::Gzip, ContentCoding::Br, ContentCoding::Zstd]), Some(ContentCoding::Zstd));
+    assert_eq!(ae.negotiate(&[ContentCoding::Deflate]), None);
+}
+
+#[test]
+fn diff_oracle_header_secure_cookie_jar_domain_path_rfc6265() {
+    fn oracle_domain_match(req_host: &str, cookie_domain: &str, host_only: bool) -> bool {
+        let rh = req_host.to_ascii_lowercase();
+        let cd = cookie_domain.to_ascii_lowercase();
+        if host_only {
+            return rh == cd;
+        }
+        rh == cd || (rh.len() > cd.len() && rh.ends_with(&cd) && rh.as_bytes()[rh.len() - cd.len() - 1] == b'.')
+    }
+
+    fn oracle_path_match(req_path: &str, cookie_path: &str) -> bool {
+        req_path == cookie_path || (req_path.starts_with(cookie_path) && (cookie_path.ends_with('/') || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
+    }
+
+    let mut jar = CookieJar::new();
+    let c1 = parse_set_cookie_strict(b"sid=abc; Domain=example.com; Path=/v1; Secure; HttpOnly").expect("c1");
+    let c2 = parse_set_cookie_strict(b"hostonly=xyz; Path=/v1/items").expect("c2");
+    assert!(jar.store_set_cookie(&c1, b"app.example.com", b"/v1/items", true, 1_000).is_ok());
+    assert!(jar.store_set_cookie(&c2, b"app.example.com", b"/v1/items", true, 1_000).is_ok());
+
+    for &(host, path, is_https) in
+        &[("app.example.com", "/v1/items", true), ("app.example.com", "/v1/items", false), ("sub.example.com", "/v1/other", true), ("evil-example.com", "/v1/items", true), ("app.example.com", "/v10/items", true)]
+    {
+        let mut hdr_buf = [0u8; 256];
+        let mut sink = marbhttp_header_secure::SliceSink::new(&mut hdr_buf);
+        let _ = jar.write_cookie_header(host.as_bytes(), path.as_bytes(), is_https, 1_050, &mut sink).expect("format cookie");
+        let got = core::str::from_utf8(sink.as_slice()).expect("utf8");
+        let want_sid = is_https && oracle_domain_match(host, "example.com", false) && oracle_path_match(path, "/v1");
+        let want_host = oracle_domain_match(host, "app.example.com", true) && oracle_path_match(path, "/v1/items");
+        assert_eq!(got.contains("sid=abc"), want_sid, "host={host} path={path} https={is_https} got={got}");
+        assert_eq!(got.contains("hostonly=xyz"), want_host, "host={host} path={path} https={is_https} got={got}");
+    }
+
+    // Max-Age=0 must evict immediately per RFC 6265bis §5.7.
+    let expire = parse_set_cookie_strict(b"sid=; Domain=example.com; Path=/v1; Max-Age=0").expect("expire");
+    assert!(jar.store_set_cookie(&expire, b"app.example.com", b"/v1/items", true, 1_000).is_ok());
+    let mut out2 = Vec::new();
+    let _ = jar.write_cookie_header(b"app.example.com", b"/v1/items", true, 1_050, &mut out2).expect("format after expire");
+    assert!(!core::str::from_utf8(&out2).expect("utf8").contains("sid="));
+}
+
+#[test]
+fn diff_oracle_header_secure_cors_and_csp_directives() {
+    let allowed = [b"https://app.example.com".as_slice(), b"https://admin.example.com".as_slice()];
+    let policy = CorsPolicy::new(CorsAllowedOrigins::List(&allowed)).with_credentials(true);
+
+    for &(origin, exp_allow) in &[("https://app.example.com", true), ("https://admin.example.com", true), ("https://app.example.com.evil.test", false), ("http://app.example.com", false), ("null", false)] {
+        let got_allow = policy.evaluate_actual(Some(origin.as_bytes())).is_ok();
+        assert_eq!(got_allow, exp_allow, "origin={origin}");
+    }
+
+    // CSP independent oracle: split on ';', lowercase directive names, split whitespace tokens.
+    let raw_csp = b"default-src 'self'; script-src https://cdn.example 'nonce-abc123'; object-src 'none'; frame-ancestors 'none'";
+    let csp = ContentSecurityPolicy::parse(raw_csp).expect("parse csp");
+    let oracle_dirs: Vec<(String, Vec<String>)> = core::str::from_utf8(raw_csp)
+        .expect("utf8")
+        .split(';')
+        .filter_map(|part| {
+            let mut it = part.split_ascii_whitespace();
+            let name = it.next()?.to_ascii_lowercase();
+            let vals: Vec<String> = it.map(str::to_string).collect();
+            Some((name, vals))
+        })
+        .collect();
+    assert_eq!(csp.directives().count(), oracle_dirs.len());
+    for (dir, (oname, ovals)) in csp.directives().zip(oracle_dirs.iter()) {
+        assert_eq!(core::str::from_utf8(dir.name).expect("utf8").to_ascii_lowercase(), *oname);
+        let got_vals: Vec<String> = dir.sources().map(|v| core::str::from_utf8(v).expect("utf8").to_string()).collect();
+        assert_eq!(got_vals, *ovals);
+    }
+}
+
+#[test]
+fn diff_oracle_header_secure_uri_normalize_and_form_decode_rfc3986() {
+    for &p in &["/a/b/c/./../../g", "/mid/content=5/../6", "/a/./b/../c/", "/", "/a/b/.."] {
+        let got = normalize_path_cow(p.as_bytes()).expect("normalize_path_cow");
+        assert_eq!(core::str::from_utf8(&got).expect("utf8"), oracle_remove_dot_segments(p), "path={p}");
+    }
+    // Security hardening: traversal above root must be rejected rather than silently clamped.
+    assert!(normalize_path_cow(b"/../../etc/passwd").is_err());
+
+    let decoded = form_decode_cow(b"hello+world%21%20%2F%3F").expect("form_decode_cow");
+    assert_eq!(decoded.as_ref(), b"hello world! /?");
+    assert!(form_decode_cow(b"bad%2Ghex").is_err());
+
+    let auth_raw = b"[2001:db8::1]:8443";
+    let auth_v6 = parse_authority_bytes(auth_raw).expect("ipv6 authority");
+    assert_eq!(auth_v6.host.as_slice(auth_raw), b"[2001:db8::1]");
+    assert_eq!(auth_v6.port, Some(8443));
+    assert!(parse_authority_bytes(b"host:99999").is_err());
+}
+
+#[test]
+fn diff_oracle_body_sse_streaming_splits_whatwg() {
+    use marbhttp_body::sse::{SseConfig, SseEventDecoder, SseEventStep};
+
+    fn oracle_parse_sse(wire: &str) -> Vec<(String, String, String)> {
+        let norm = wire.strip_prefix('\u{feff}').unwrap_or(wire).replace("\r\n", "\n").replace('\r', "\n");
+        let mut events = Vec::new();
+        let mut ev_type = String::new();
+        let mut data_lines: Vec<String> = Vec::new();
+        let mut last_id = String::new();
+        for line in norm.split('\n') {
+            if line.is_empty() {
+                if !data_lines.is_empty() {
+                    let ty = if ev_type.is_empty() { "message".to_string() } else { ev_type.clone() };
+                    events.push((ty, data_lines.join("\n"), last_id.clone()));
+                }
+                ev_type.clear();
+                data_lines.clear();
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            let (field, raw_val) = line.split_once(':').unwrap_or((line, ""));
+            let val = raw_val.strip_prefix(' ').unwrap_or(raw_val);
+            match field {
+                "event" => ev_type = val.to_string(),
+                "data" => data_lines.push(val.to_string()),
+                "id" if !val.contains('\0') => last_id = val.to_string(),
+                _ => {}
+            }
+        }
+        events
+    }
+
+    let wire = "\u{feff}: heartbeat\r\nevent: ping\r\nid: 42\r\ndata: line1\r\ndata: line2\r\n\r\ndata: plain\n\n";
+    let expected = oracle_parse_sse(wire);
+    let bytes = wire.as_bytes();
+
+    for chunk_sz in [1usize, 3, 7, bytes.len()] {
+        let mut dec = SseEventDecoder::new(SseConfig::default());
+        let mut buf = Vec::new();
+        let mut got = Vec::new();
+        for chunk in bytes.chunks(chunk_sz) {
+            buf.extend_from_slice(chunk);
+            loop {
+                match dec.step(&buf).expect("sse step") {
+                    SseEventStep::Event { event, consumed } => {
+                        let ty = if event.event.is_empty() { "message".to_string() } else { String::from_utf8(event.event).expect("utf8") };
+                        got.push((ty, String::from_utf8(event.data).expect("utf8"), String::from_utf8(event.last_event_id).expect("utf8")));
+                        buf.drain(..consumed);
+                    }
+                    SseEventStep::Incomplete { consumed } => {
+                        buf.drain(..consumed);
+                        break;
+                    }
+                }
+            }
+        }
+        dec.finish_eof().expect("sse eof");
+        assert_eq!(got, expected, "chunk_sz={chunk_sz}");
+    }
+}
+
+#[test]
+fn diff_oracle_body_ndjson_and_json_seq_streaming_rfc7464() {
+    use marbhttp_body::ndjson::{NdjsonConfig, NdjsonDecoder, NdjsonStep};
+
+    let ndjson_wire = b"{\"a\":1}\n\n{\"b\":2}\r\n{\"c\":3}\n";
+    let oracle_nd: Vec<&[u8]> = vec![b"{\"a\":1}", b"{\"b\":2}", b"{\"c\":3}"];
+
+    for chunk_sz in [1usize, 4, ndjson_wire.len()] {
+        let mut dec = NdjsonDecoder::new(NdjsonConfig::new());
+        let mut buf = Vec::new();
+        let mut got = Vec::new();
+        for chunk in ndjson_wire.chunks(chunk_sz) {
+            buf.extend_from_slice(chunk);
+            loop {
+                match dec.step(&buf).expect("ndjson step") {
+                    NdjsonStep::Record { data, consumed } => {
+                        got.push(data.to_vec());
+                        buf.drain(..consumed);
+                    }
+                    NdjsonStep::Incomplete { consumed } => {
+                        buf.drain(..consumed);
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(dec.finish_eof(&buf).expect("ndjson eof").is_none());
+        let got_refs: Vec<&[u8]> = got.iter().map(Vec::as_slice).collect();
+        assert_eq!(got_refs, oracle_nd, "ndjson chunk_sz={chunk_sz}");
+    }
+
+    // RFC 7464 JSON-seq: 0x1E <json> 0x0A, missing RS must fail.
+    let seq_wire = b"\x1e{\"ok\":true}\n\x1e[1,2,3]\n";
+    let mut seq_dec = NdjsonDecoder::new(NdjsonConfig::json_seq());
+    let mut pos = 0usize;
+    let mut seq_got = Vec::new();
+    while pos < seq_wire.len() {
+        match seq_dec.step(&seq_wire[pos..]).expect("json-seq step") {
+            NdjsonStep::Record { data, consumed } => {
+                seq_got.push(data.to_vec());
+                pos += consumed;
+            }
+            NdjsonStep::Incomplete { .. } => break,
+        }
+    }
+    assert_eq!(seq_got, vec![b"{\"ok\":true}".to_vec(), b"[1,2,3]".to_vec()]);
+    let mut bad_seq = NdjsonDecoder::new(NdjsonConfig::json_seq());
+    assert!(bad_seq.step(b"{\"no_rs\":1}\n").is_err());
+}
+
+#[test]
+fn diff_oracle_body_zstd_gzip_streaming_chunked_roundtrip() {
+    use marbhttp_body::codec::{CompressionLevel, GzipDecoder, GzipEncoder, StreamCodec, ZlibDecoder, ZlibEncoder, ZstdDecoder, ZstdEncoder};
+
+    fn run_stream_codec<C: StreamCodec>(codec: &mut C, input: &[u8], chunk_sz: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut scratch = [0u8; 256];
+        let mut pos = 0usize;
+        while pos < input.len() {
+            let end = (pos + chunk_sz).min(input.len());
+            let mut sub = pos;
+            while sub < end {
+                let p = codec.process(&input[sub..end], &mut scratch, false).expect("codec process");
+                out.extend_from_slice(&scratch[..p.produced]);
+                sub += p.consumed;
+                if p.consumed == 0 && p.produced == 0 {
+                    break;
+                }
+            }
+            pos = end;
+        }
+        loop {
+            let p = codec.process(&[], &mut scratch, true).expect("codec finish");
+            out.extend_from_slice(&scratch[..p.produced]);
+            if p.finished {
+                break;
+            }
+        }
+        out
+    }
+
+    let mut rng = Rng::new(0x124_614);
+    let mut mixed = vec![0u8; 4096];
+    for (i, b) in mixed.iter_mut().enumerate() {
+        *b = if i % 5 == 0 { b'A' + (i % 4) as u8 } else { (rng.next_u64() & 0xff) as u8 };
+    }
+    let payloads: &[&[u8]] = &[b"", b"x", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &mixed];
+
+    for &payload in payloads {
+        let gz_wire = run_stream_codec(&mut GzipEncoder::with_level(CompressionLevel::Default), payload, 64);
+        assert_eq!(run_stream_codec(&mut GzipDecoder::new(), &gz_wire, 7), payload);
+
+        let zl_wire = run_stream_codec(&mut ZlibEncoder::with_level(CompressionLevel::Default), payload, 64);
+        assert_eq!(run_stream_codec(&mut ZlibDecoder::new(), &zl_wire, 5), payload);
+
+        let zs_wire = run_stream_codec(&mut ZstdEncoder::new(), payload, 64);
+        assert_eq!(run_stream_codec(&mut ZstdDecoder::new(), &zs_wire, 11), payload);
+    }
+}
+
+#[test]
+fn diff_oracle_body_secure_chunked_limits_and_smuggling() {
+    let cfg = SecureBodyConfig::default().with_max_body(8);
+    let mut dec = SecureChunkedDecoder::new(cfg);
+    let over_wire = b"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
+    let mut pos = 0usize;
+    let mut hit_err = false;
+    while pos < over_wire.len() {
+        match dec.step(&over_wire[pos..]) {
+            Ok(Step::Data { consumed, .. }) | Ok(Step::Incomplete { consumed }) => {
+                if consumed == 0 {
+                    break;
+                }
+                pos += consumed;
+            }
+            Ok(Step::End { .. }) => break,
+            Err(_) => {
+                hit_err = true;
+                break;
+            }
+        }
+    }
+    assert!(hit_err, "expected SecureChunkedDecoder max_body=8 rejection");
+
+    // Smuggling / malformed chunk-size inputs must all be rejected.
+    for &bad in &[b"+5\r\nhello\r\n0\r\n\r\n".as_slice(), b"-1\r\n0\r\n\r\n", b"10000000000000000\r\n", b"5\nhello\n0\n\n", b"0\r\nHost: smuggled.example\r\n\r\n"] {
+        let mut d = SecureChunkedDecoder::new(SecureBodyConfig::default());
+        let mut p = 0usize;
+        let mut rejected = false;
+        while p < bad.len() {
+            match d.step(&bad[p..]) {
+                Ok(Step::Data { consumed, .. }) | Ok(Step::Incomplete { consumed }) => {
+                    if consumed == 0 {
+                        break;
+                    }
+                    p += consumed;
+                }
+                Ok(Step::End { .. }) => break,
+                Err(_) => {
+                    rejected = true;
+                    break;
+                }
+            }
+        }
+        assert!(rejected, "expected SecureChunkedDecoder rejection for {:?}", String::from_utf8_lossy(bad));
+    }
+}
+
+#[test]
+fn diff_oracle_body_secure_form_and_sse_limits() {
+    use marbhttp_body_secure::form::{FormStep, SecureFormConfig, SecureFormDecoder};
+    use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseEventDecoder};
+
+    let form_cfg = SecureFormConfig::new().with_max_fields(2);
+    let mut fdec = SecureFormDecoder::new(form_cfg);
+    let form_wire = b"a=1&b=2&c=3";
+    let mut pos = 0usize;
+    let mut form_err = false;
+    while pos < form_wire.len() {
+        match fdec.step(&form_wire[pos..]) {
+            Ok(FormStep::Name { consumed, .. }) | Ok(FormStep::Value { consumed, .. }) | Ok(FormStep::FieldEnd { consumed }) | Ok(FormStep::Incomplete { consumed }) => {
+                if consumed == 0 {
+                    break;
+                }
+                pos += consumed;
+            }
+            Ok(FormStep::End { .. }) => break,
+            Err(_) => {
+                form_err = true;
+                break;
+            }
+        }
+    }
+    if !form_err {
+        form_err = fdec.finish().is_err();
+    }
+    assert!(form_err, "expected SecureFormDecoder max_fields=2 rejection");
+
+    let sse_cfg = SecureSseConfig::new().with_max_event_bytes(16);
+    let mut sdec = SecureSseEventDecoder::new(sse_cfg);
+    assert!(sdec.step(b"data: 0123456789abcdef0123456789\n\n").is_err(), "expected SecureSseEventDecoder max_event_bytes=16 rejection");
+}
+
+#[test]
+fn diff_oracle_body_secure_timeout_and_rate_guard() {
+    use core::time::Duration;
+    use marbhttp_body_secure::timeout::{BodyTimeoutConfig, BodyTimeoutError, BodyTimeoutGuard};
+
+    struct OracleTimeoutCfg {
+        idle_lim: Option<u64>,
+        total_lim: Option<u64>,
+        min_bps: u64,
+        grace: u64,
+    }
+    fn oracle_timeout(cfg: &OracleTimeoutCfg, start: u64, last: u64, now: u64, bytes: u64) -> Result<(), BodyTimeoutError> {
+        if let Some(lim) = cfg.total_lim
+            && now.saturating_sub(start) > lim
+        {
+            return Err(BodyTimeoutError::TotalDeadlineExceeded);
+        }
+        if let Some(lim) = cfg.idle_lim
+            && now.saturating_sub(last) > lim
+        {
+            return Err(BodyTimeoutError::IdleTimeout);
+        }
+        let elapsed = now.saturating_sub(start);
+        if cfg.min_bps > 0 && elapsed > cfg.grace && bytes < cfg.min_bps.saturating_mul(elapsed) {
+            return Err(BodyTimeoutError::ThroughputTooLow);
+        }
+        Ok(())
+    }
+
+    let ocfg = OracleTimeoutCfg { idle_lim: Some(5), total_lim: Some(20), min_bps: 100, grace: 3 };
+    let cfg = BodyTimeoutConfig::new().with_idle_timeout(Some(Duration::from_secs(5))).with_total_deadline(Some(Duration::from_secs(20))).with_min_bytes_per_sec(100).with_throughput_grace(Duration::from_secs(3));
+
+    // Case 1: Idle timeout boundary (5s ok, 6s fails and latches).
+    let mut g1 = BodyTimeoutGuard::new(cfg);
+    assert_eq!(g1.record_progress(1000, Duration::from_secs(0)), Ok(()));
+    assert_eq!(g1.check(Duration::from_secs(5)), oracle_timeout(&ocfg, 0, 0, 5, 1000));
+    assert_eq!(g1.check(Duration::from_secs(6)), oracle_timeout(&ocfg, 0, 0, 6, 1000));
+    assert_eq!(g1.latched_error(), Some(BodyTimeoutError::IdleTimeout));
+
+    // Case 2: Slowloris throughput violation after grace period.
+    let mut g2 = BodyTimeoutGuard::new(cfg);
+    assert_eq!(g2.record_progress(50, Duration::from_secs(0)), Ok(()));
+    assert_eq!(g2.record_progress(50, Duration::from_secs(4)), oracle_timeout(&ocfg, 0, 0, 4, 100));
+    assert_eq!(g2.latched_error(), Some(BodyTimeoutError::ThroughputTooLow));
+
+    // Case 3: Total deadline exceeded even with steady progress.
+    let mut g3 = BodyTimeoutGuard::new(cfg);
+    for t in [0u64, 4, 8, 12, 16, 20] {
+        assert_eq!(g3.record_progress(500, Duration::from_secs(t)), Ok(()));
+    }
+    assert_eq!(g3.check(Duration::from_secs(21)), Err(BodyTimeoutError::TotalDeadlineExceeded));
+}
+
+#[test]
+fn diff_oracle_h2_frame_header_and_flags_rfc9113() {
+    use marbhttp_h2::frame::{FrameHeader, FrameType};
+
+    fn oracle_encode_h2_hdr(len: u32, ty: u8, flags: u8, stream_id: u32) -> [u8; 9] {
+        [
+            ((len >> 16) & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            (len & 0xff) as u8,
+            ty,
+            flags,
+            ((stream_id >> 24) & 0x7f) as u8,
+            ((stream_id >> 16) & 0xff) as u8,
+            ((stream_id >> 8) & 0xff) as u8,
+            (stream_id & 0xff) as u8,
+        ]
+    }
+
+    for &(len, ty_u8, flags, sid) in &[(0u32, 0x00u8, 0x01u8, 1u32), (16_384, 0x01, 0x05, 0x7fff_ffff), (8, 0x06, 0x01, 0), (12, 0x04, 0x00, 0), (4, 0x08, 0x00, 3)] {
+        let mut wire = oracle_encode_h2_hdr(len, ty_u8, flags, sid);
+        // Set reserved R-bit (0x80) in stream_id byte 5: RFC 9113 §4.1 requires ignoring it on decode.
+        wire[5] |= 0x80;
+        let parsed = FrameHeader::decode(&wire).expect("decode h2 frame header");
+        assert_eq!(parsed.length, len);
+        assert_eq!(parsed.frame_type, FrameType::from_u8(ty_u8));
+        assert_eq!(parsed.flags, flags);
+        assert_eq!(parsed.stream_id, sid & 0x7fff_ffff);
+
+        let mut re_enc = [0u8; 9];
+        parsed.encode(&mut re_enc).expect("encode h2 frame header");
+        assert_eq!(re_enc, oracle_encode_h2_hdr(len, ty_u8, flags, sid));
+    }
+}
+
+#[test]
+fn diff_oracle_h2_hpack_huffman_and_static_table_rfc7541() {
+    use marbhttp_h2::IndexingMode;
+
+    // RFC 7541 Appendix C.4.1 / static + Huffman literal roundtrip & invalid Huffman padding rejection.
+    let mut enc = HpackEncoder::new(4096);
+    let mut dec = HpackDecoder::new(4096);
+    let pairs: &[(&[u8], &[u8], IndexingMode)] = &[
+        (b":method", b"GET", IndexingMode::Indexed),
+        (b":scheme", b"https", IndexingMode::Indexed),
+        (b":path", b"/resource/42?a=1&b=2", IndexingMode::WithoutIndexing),
+        (b":authority", b"www.example.com", IndexingMode::Indexed),
+        (b"authorization", b"Bearer secret-token-value", IndexingMode::NeverIndexed),
+    ];
+    let mut wire = Vec::new();
+    enc.encode_headers_with_modes_into_sink(pairs, &mut wire).expect("hpack encode");
+    let mut scratch = HeaderBlockScratch::new();
+    dec.decode_into(&wire, &mut scratch, 8192).expect("hpack decode");
+    let got: Vec<(&[u8], &[u8])> = scratch.iter().collect();
+    let exp: Vec<(&[u8], &[u8])> = pairs.iter().map(|&(k, v, _)| (k, v)).collect();
+    assert_eq!(got, exp);
+
+    // Non-1-bit Huffman padding (0x00 trailing bits) must be rejected per RFC 7541 §5.2.
+    let mut bad_out = Vec::new();
+    assert!(huffman_decode(&[0x00], &mut bad_out, 64).is_err());
+    // Dynamic table size update exceeding negotiated max (64) must be rejected.
+    let mut dec_strict = HpackDecoder::new(64);
+    let mut s2 = HeaderBlockScratch::new();
+    // 0x3f 0x62 = dynamic table size update to 31 + 98 = 129 > 64.
+    assert!(dec_strict.decode_into(&[0x3f, 0x62], &mut s2, 4096).is_err());
+}
+
+#[test]
+fn diff_oracle_h2_flow_control_and_stream_id_monotonicity_rfc9113() {
+    use marbhttp_h2::{ErrorCode, CLIENT_PREFACE};
+
+    let mut srv = H2Connection::new(H2Config::new());
+    srv.feed_preface(CLIENT_PREFACE).expect("preface");
+
+    // Client-initiated stream with even ID (stream 2) MUST be rejected with ProtocolError (RFC 9113 §5.1.1).
+    // Minimal HEADERS frame on stream 2 with END_HEADERS | END_STREAM (0x05), indexed :method GET (0x82).
+    let even_stream = [0, 0, 1, 0x01, 0x05, 0, 0, 0, 2, 0x82];
+    let err = srv.feed_frame(&even_stream).expect_err("even client stream id");
+    assert_eq!(err.error_code(), ErrorCode::ProtocolError);
+
+    // Connection-level WINDOW_UPDATE overflowing 2^31 - 1 MUST fail with FlowControlError (RFC 9113 §6.9.1).
+    let mut srv2 = H2Connection::new(H2Config::new());
+    srv2.feed_preface(CLIENT_PREFACE).expect("preface");
+    let overflow_wu = [0, 0, 4, 0x08, 0x00, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff];
+    let err2 = srv2.feed_frame(&overflow_wu).expect_err("window overflow");
+    assert_eq!(err2.error_code(), ErrorCode::FlowControlError);
+}
+
+#[test]
+fn diff_oracle_h3_varint_minimal_and_boundaries_rfc9000() {
+    fn oracle_encode_varint(v: u64) -> Option<Vec<u8>> {
+        if v <= 63 {
+            Some(vec![v as u8])
+        } else if v <= 16_383 {
+            let b = ((v as u16) | 0x4000).to_be_bytes();
+            Some(b.to_vec())
+        } else if v <= 1_073_741_823 {
+            let b = ((v as u32) | 0x8000_0000).to_be_bytes();
+            Some(b.to_vec())
+        } else if v < (1u64 << 62) {
+            let b = (v | 0xc000_0000_0000_0000).to_be_bytes();
+            Some(b.to_vec())
+        } else {
+            None
+        }
+    }
+
+    for &v in &[0u64, 1, 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824, (1u64 << 62) - 1] {
+        let exp = oracle_encode_varint(v).expect("valid varint");
+        let mut buf = [0u8; 8];
+        let n = encode_varint(v, &mut buf).expect("encode_varint");
+        assert_eq!(&buf[..n], exp.as_slice(), "v={v}");
+        let (dec_v, dec_n) = decode_varint(&buf[..n]).expect("decode_varint");
+        assert_eq!((dec_v, dec_n), (v, n));
+        // Every truncated prefix must return Err.
+        for cut in 0..n {
+            assert!(decode_varint(&buf[..cut]).is_err(), "v={v} cut={cut}");
+        }
+    }
+
+    let mut ovf = [0u8; 8];
+    assert!(encode_varint(1u64 << 62, &mut ovf).is_err());
+}
+
+#[test]
+fn diff_oracle_h3_masque_udp_datagram_context_id_rfc9298() {
+    for &(stream_id, ctx_id, payload) in &[(0u64, 0u64, b"".as_slice()), (4, 0, b"hello-masque"), (252, 64, b"\x00\x01\x02\xff"), (65_536, 1024, b"rfc9298-udp-datagram-payload")] {
+        let mut wire = [0u8; 128];
+        let mut sink = marbhttp_header_secure::SliceSink::new(&mut wire);
+        encode_h3_masque_datagram(stream_id, ctx_id, payload, &mut sink).expect("encode masque dgram");
+        let encoded = sink.as_slice();
+
+        // Independent RFC 9298 oracle: quarter_stream_id (stream_id >> 2) varint + context_id varint + payload.
+        let (q_v, q_n) = decode_varint(encoded).expect("oracle qsid");
+        let (c_v, c_n) = decode_varint(&encoded[q_n..]).expect("oracle ctx");
+        assert_eq!((q_v, c_v), (stream_id >> 2, ctx_id));
+        assert_eq!(&encoded[q_n + c_n..], payload);
+
+        let (dec_sid, dec_ctx, dec_payload) = decode_h3_masque_datagram(encoded).expect("decode masque dgram");
+        assert_eq!(dec_sid, stream_id);
+        assert_eq!(dec_ctx, ctx_id);
+        assert_eq!(dec_payload, payload);
+    }
+
+    // Non-client-initiated bidirectional stream IDs (not divisible by 4) must be rejected.
+    let mut bad_wire = [0u8; 32];
+    let mut bad_sink = marbhttp_header_secure::SliceSink::new(&mut bad_wire);
+    assert!(encode_h3_masque_datagram(1, 0, b"x", &mut bad_sink).is_err());
+    assert!(decode_h3_masque_datagram(&[]).is_err());
+    assert!(decode_h3_masque_datagram(&[0x40]).is_err());
+}
+
+#[test]
+fn diff_oracle_h3_qpack_dynamic_insert_and_dup_rfc9204() {
+    let mut enc = QpackEncoder::new(4096, true);
+    let mut dec = QpackDecoder::new(4096, 16);
+
+    let req1: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"qpack.example"), (b":path", b"/v1/events"), (b"x-tenant", b"acme-corp-prod"), (b"x-request-id", b"req-0001")];
+    let req2: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"qpack.example"), (b":path", b"/v1/events"), (b"x-tenant", b"acme-corp-prod"), (b"x-request-id", b"req-0002")];
+
+    for (idx, hdrs) in [req1, req2].iter().enumerate() {
+        let mut block = Vec::new();
+        let mut enc_inst = Vec::new();
+        enc.encode_field_section(hdrs, &mut block, Some(&mut enc_inst));
+        if !enc_inst.is_empty() {
+            dec.feed_encoder_stream(&enc_inst).expect("feed qpack encoder stream");
+        }
+        let mut scratch = QpackScratch::default();
+        let _ = dec.decode_field_section(&block, &mut scratch, 8192).expect("qpack dynamic decode");
+        let got: Vec<(&[u8], &[u8])> = scratch.iter().collect();
+        assert_eq!(got.as_slice(), *hdrs, "qpack roundtrip #{idx}");
+    }
+}
+
+// ============================================================================
+// Wave 124-G15: 18 additional independent pure-Rust oracle differential tests
+// (3 per marbhttp-* crate: 202 -> 220 total tests)
+// ============================================================================
+
+#[test]
+fn diff_oracle_header_response_framing_matrix_rfc9112() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum OracleRespFraming {
+        NoBody,
+        ContentLength(u64),
+        Chunked,
+        CloseDelimited,
+    }
+
+    fn oracle_parse_response(raw: &str) -> Option<(u16, OracleRespFraming)> {
+        let head = raw.strip_suffix("\r\n\r\n")?;
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next()?;
+        if !status_line.starts_with("HTTP/1.0 ") && !status_line.starts_with("HTTP/1.1 ") {
+            return None;
+        }
+        let rest = &status_line[9..];
+        let code_str = rest.get(..3)?;
+        if !code_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let code: u16 = code_str.parse().ok()?;
+        let mut cl: Option<u64> = None;
+        let mut te_chunked = false;
+        for line in lines {
+            if line.contains('\n') || line.contains('\r') {
+                return None;
+            }
+            let (name, val) = line.split_once(':')?;
+            let val = val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                let parsed: u64 = val.parse().ok()?;
+                if let Some(prev) = cl
+                    && prev != parsed
+                {
+                    return None;
+                }
+                cl = Some(parsed);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                if val.eq_ignore_ascii_case("chunked") {
+                    te_chunked = true;
+                } else {
+                    return None;
+                }
+            }
+        }
+        if cl.is_some() && te_chunked {
+            return None;
+        }
+        if (100..200).contains(&code) || code == 204 || code == 304 {
+            if cl.is_some() || te_chunked {
+                return None;
+            }
+            return Some((code, OracleRespFraming::NoBody));
+        }
+        if te_chunked {
+            Some((code, OracleRespFraming::Chunked))
+        } else if let Some(n) = cl {
+            Some((code, OracleRespFraming::ContentLength(n)))
+        } else {
+            Some((code, OracleRespFraming::CloseDelimited))
+        }
+    }
+
+    let cases = [
+        "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nServer: mh\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\n\r\n",
+        "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n",
+        "HTTP/1.1 100 Continue\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+        "HTTP/1.1 20X Bad\r\n\r\n",
+    ];
+    for raw in cases {
+        let mut resp = Response::default();
+        let got = match parse_response_secure_default(raw.as_bytes(), &mut resp) {
+            Ok(SecureResponseStatus::Complete(out)) => {
+                let framing = match out.response_framing(RequestMethod::Other) {
+                    ResponseFraming::NoBody => OracleRespFraming::NoBody,
+                    ResponseFraming::ContentLength(n) => OracleRespFraming::ContentLength(n),
+                    ResponseFraming::Chunked => OracleRespFraming::Chunked,
+                    ResponseFraming::CloseDelimited => OracleRespFraming::CloseDelimited,
+                };
+                Some((resp.code, framing))
+            }
+            _ => None,
+        };
+        assert_eq!(got, oracle_parse_response(raw), "raw={raw:?}");
+    }
+}
+
+#[test]
+fn diff_oracle_header_byte_ranges_resolution_rfc9110() {
+    fn oracle_parse_ranges(raw: &str) -> Option<Vec<ByteRangeSpec>> {
+        let rest = raw.strip_prefix("bytes=")?;
+        if rest.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for part in rest.split(',') {
+            let p = part.trim();
+            let (lhs, rhs) = p.split_once('-')?;
+            if lhs.is_empty() && rhs.is_empty() {
+                return None;
+            }
+            if lhs.is_empty() {
+                let suffix: u64 = rhs.parse().ok()?;
+                out.push(ByteRangeSpec::Suffix(suffix));
+            } else if rhs.is_empty() {
+                let start: u64 = lhs.parse().ok()?;
+                out.push(ByteRangeSpec::From(start));
+            } else {
+                let start: u64 = lhs.parse().ok()?;
+                let end: u64 = rhs.parse().ok()?;
+                if start > end {
+                    return None;
+                }
+                out.push(ByteRangeSpec::FromTo(start, end));
+            }
+        }
+        Some(out)
+    }
+
+    let cases =
+        ["bytes=0-0", "bytes=0-499, 500-999", "bytes=-500", "bytes=9500-", "bytes=0-0, -1, 10-20, 30-", "bytes=10-5", "bytes=-0", "bytes=-", "bytes=", "items=0-5", "bytes=18446744073709551616-18446744073709551617"];
+    for raw in cases {
+        let mut specs = [ByteRangeSpec::From(0); 8];
+        let got = parse_byte_ranges_into(raw.as_bytes(), &mut specs).ok().map(|n| specs[..n].to_vec());
+        assert_eq!(got, oracle_parse_ranges(raw), "range={raw:?}");
+    }
+}
+
+#[test]
+fn diff_oracle_header_cache_age_and_vary_rfc9111() {
+    use marbhttp_header::cache::{calculate_age, vary_matches};
+    use marbhttp_header::cookie::HttpDate;
+
+    // RFC 9111 §5.1 independent age calculation oracle.
+    fn oracle_age(date_hdr: Option<u64>, age_hdr: u32, req_t: u64, resp_t: u64, now: u64) -> u64 {
+        let apparent = date_hdr.map_or(0, |d| resp_t.saturating_sub(d));
+        let response_delay = resp_t.saturating_sub(req_t);
+        let corrected_age_value = u64::from(age_hdr).saturating_add(response_delay);
+        let corrected_initial = apparent.max(corrected_age_value);
+        let resident = now.saturating_sub(resp_t);
+        corrected_initial.saturating_add(resident)
+    }
+
+    for &(date, age, req_t, resp_t, now) in &[(None, 0u32, 100u64, 102u64, 112u64), (Some(90), 5, 100, 105, 120), (Some(200), 10, 100, 105, 115), (Some(50), 100, 100, 110, 150), (Some(10), 0, 100, 100, 100)] {
+        let http_date = date.and_then(|d| HttpDate::from_unix_secs(d as i64));
+        assert_eq!(calculate_age(http_date, age, req_t, resp_t, now), oracle_age(date, age, req_t, resp_t, now));
+    }
+
+    // RFC 9111 §4.1 Vary matching oracle.
+    assert!(vary_matches(&[b"Accept-Encoding"], &[(b"accept-encoding", b"gzip, br")], &[(b"Accept-Encoding", b"gzip, br")]));
+    assert!(!vary_matches(&[b"Accept-Encoding"], &[(b"accept-encoding", b"gzip")], &[(b"Accept-Encoding", b"br")]));
+    assert!(!vary_matches(&[b"*"], &[(b"accept", b"*/*")], &[(b"Accept", b"*/*")]));
+}
+
+#[test]
+fn diff_oracle_header_secure_hsts_and_server_timing_rfc6797() {
+    use marbhttp_header_secure::parse_hsts;
+    use marbhttp_header_secure::server_timing::parse_duration_micros;
+
+    // Independent RFC 6797 HSTS oracle.
+    fn oracle_hsts(raw: &str) -> Option<(u64, bool, bool)> {
+        let mut max_age: Option<u64> = None;
+        let mut inc_sub = false;
+        let mut preload = false;
+        for part in raw.split(';') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = p.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                let mut vt = v.trim();
+                if vt.starts_with('"') && vt.ends_with('"') && vt.len() >= 2 {
+                    vt = &vt[1..vt.len() - 1];
+                }
+                if kl == "max-age" {
+                    if max_age.is_some() || !vt.bytes().all(|b| b.is_ascii_digit()) || vt.is_empty() {
+                        return None;
+                    }
+                    max_age = Some(vt.parse().ok()?);
+                }
+            } else {
+                let kl = p.to_ascii_lowercase();
+                if kl == "includesubdomains" {
+                    if inc_sub {
+                        return None;
+                    }
+                    inc_sub = true;
+                } else if kl == "preload" {
+                    if preload {
+                        return None;
+                    }
+                    preload = true;
+                }
+            }
+        }
+        Some((max_age?, inc_sub, preload))
+    }
+
+    for raw in ["max-age=31536000", "max-age=31536000; includeSubDomains", "max-age=\"63072000\"; includeSubDomains; preload", "max-age=0", "includeSubDomains", "max-age=10; max-age=20", "max-age=-5"] {
+        let got = parse_hsts(raw.as_bytes()).ok().map(|h| (h.max_age, h.include_sub_domains, h.preload));
+        assert_eq!(got, oracle_hsts(raw), "hsts={raw:?}");
+    }
+
+    // Independent W3C Server-Timing duration (ms -> micros) oracle.
+    for &(raw, exp) in &[("0", Some(0u64)), ("53", Some(53_000)), ("47.2", Some(47_200)), ("1.234", Some(1_234)), ("", None), ("-1", None), ("abc", None)] {
+        assert_eq!(parse_duration_micros(raw.as_bytes()), exp, "dur={raw:?}");
+    }
+}
+
+#[test]
+fn diff_oracle_header_secure_traceparent_and_priority_rfc9218() {
+    use marbhttp_header_secure::trace_context::Traceparent;
+    use marbhttp_header_secure::ExtensiblePriority;
+
+    fn oracle_traceparent_valid(s: &str) -> bool {
+        let parts: Vec<&str> = s.split('-').collect();
+        if parts.len() != 4 {
+            return false;
+        }
+        if parts[0].len() != 2 || parts[1].len() != 32 || parts[2].len() != 16 || parts[3].len() != 2 {
+            return false;
+        }
+        let is_lower_hex = |t: &str| t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !parts.iter().all(|p| is_lower_hex(p)) {
+            return false;
+        }
+        if parts[0] == "ff" {
+            return false;
+        }
+        if parts[1].bytes().all(|b| b == b'0') || parts[2].bytes().all(|b| b == b'0') {
+            return false;
+        }
+        true
+    }
+
+    for raw in [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "00-4bf92f35-00f067aa-01",
+    ] {
+        assert_eq!(Traceparent::parse(raw.as_bytes()).is_ok(), oracle_traceparent_valid(raw), "tp={raw:?}");
+    }
+
+    // RFC 9218 §4.1 Extensible Priority oracle: out-of-range `u` is ignored and defaults to 3.
+    for &(raw, exp) in &[("u=0", Some((0u8, false))), ("u=7, i", Some((7, true))), ("i", Some((3, true))), ("u=2, i=?0", Some((2, false))), ("u=8", Some((3, false))), ("u=-1", Some((3, false)))] {
+        let got = ExtensiblePriority::parse(raw.as_bytes()).map(|p| (p.urgency, p.incremental));
+        assert_eq!(got, exp, "priority={raw:?}");
+    }
+}
+
+#[test]
+fn diff_oracle_header_secure_content_digest_and_redirect_rfc9530() {
+    // Independent RFC 9530 Content-Digest + RFC 9110 redirect header sanitization oracle.
+    let valid_sha256 = b"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:";
+    let parsed = ContentDigest::parse(valid_sha256).expect("valid sha-256 content-digest");
+    let mut count = 0usize;
+    for e in parsed.iter() {
+        assert_eq!(e.algorithm, b"sha-256");
+        assert_eq!(e.value, b"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=");
+        let mut decoded = [0u8; 64];
+        let (dec_len, err_mask) = marbhttp_header_secure::base64::decode_standard_ct(e.value, &mut decoded).expect("b64 decode");
+        assert_eq!(err_mask, 0);
+        assert_eq!(dec_len, 32);
+        count += 1;
+    }
+    assert_eq!(count, 1);
+    assert!(ContentDigest::parse(b"sha-256=not-a-byte-seq").is_err());
+
+    // Redirect origin classification + sensitive header stripping oracle.
+    let from = b"https://api.example.com/v1/items";
+    let to_same = b"https://api.example.com/v2/items";
+    let to_cross = b"https://evil.example.org/collect";
+    let to_downgrade = b"http://api.example.com/v2/items";
+    assert_eq!(classify_redirect(from, to_same).expect("same"), RedirectRelation::SameOrigin);
+    assert_eq!(classify_redirect(from, to_cross).expect("cross"), RedirectRelation::CrossOrigin);
+    assert_eq!(classify_redirect(from, to_downgrade).expect("downgrade"), RedirectRelation::SchemeDowngrade);
+
+    let orig_hdrs: &[(&[u8], &[u8])] = &[(b"Authorization", b"Bearer topsecret"), (b"Cookie", b"sid=123"), (b"Proxy-Authorization", b"Basic abc"), (b"Accept", b"application/json"), (b"User-Agent", b"mh-test/1.0")];
+    let mut hm_cross = HeaderMap::new();
+    for &(k, v) in orig_hdrs {
+        hm_cross.append(k, v).expect("append");
+    }
+    assert_eq!(sanitize_redirect_headers(&mut hm_cross, from, to_cross).expect("sanitize cross"), RedirectRelation::CrossOrigin);
+    assert!(hm_cross.get(b"authorization").is_none());
+    assert!(hm_cross.get(b"cookie").is_none());
+    assert!(hm_cross.get(b"proxy-authorization").is_none());
+    assert_eq!(hm_cross.get(b"accept"), Some(b"application/json".as_slice()));
+    assert_eq!(hm_cross.get(b"user-agent"), Some(b"mh-test/1.0".as_slice()));
+
+    let mut hm_same = HeaderMap::new();
+    for &(k, v) in orig_hdrs {
+        hm_same.append(k, v).expect("append");
+    }
+    assert_eq!(sanitize_redirect_headers(&mut hm_same, from, to_same).expect("sanitize same"), RedirectRelation::SameOrigin);
+    assert_eq!(hm_same.len(), orig_hdrs.len());
+}
+
+#[test]
+fn diff_oracle_body_cl_and_close_delimited_streaming_rfc9112() {
+    use marbhttp_body::{ClDecoder, CloseDelimitedDecoder};
+
+    let payload = b"The quick brown fox jumps over the lazy dog 0123456789!";
+    let trailing = b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n";
+    let mut wire = Vec::new();
+    wire.extend_from_slice(payload);
+    wire.extend_from_slice(trailing);
+
+    for &step_sz in &[1usize, 2, 3, 7, 13, 64] {
+        let mut dec = ClDecoder::new(payload.len() as u64, BodyConfig::default()).expect("cl decoder");
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let mut done = false;
+        while pos < wire.len() && !done {
+            let end = (pos + step_sz).min(wire.len());
+            match dec.step(&wire[pos..end]).expect("cl step") {
+                Step::Data { data, consumed } => {
+                    out.extend_from_slice(data);
+                    pos += consumed;
+                }
+                Step::End { consumed, .. } => {
+                    pos += consumed;
+                    done = true;
+                }
+                Step::Incomplete { consumed } => pos += consumed,
+            }
+        }
+        assert!(done, "step_sz={step_sz}");
+        assert_eq!(out, payload, "step_sz={step_sz}");
+        assert_eq!(&wire[pos..], trailing, "trailing pipelined request must remain unconsumed");
+    }
+
+    // Close-delimited decoder oracle: must echo exact bytes and finalize cleanly on finish_eof().
+    let mut cd = CloseDelimitedDecoder::new(BodyConfig::default());
+    let mut cd_out = Vec::new();
+    for chunk in payload.chunks(5) {
+        if let Step::Data { data, consumed } = cd.step(chunk).expect("cd step") {
+            assert_eq!(consumed, chunk.len());
+            cd_out.extend_from_slice(data);
+        }
+    }
+    cd.finish_eof().expect("cd eof");
+    assert_eq!(cd_out, payload);
+}
+
+#[test]
+fn diff_oracle_body_form_urlencoded_roundtrip_whatwg() {
+    use marbhttp_body::form::{form_decode_slice, FormIter};
+
+    fn oracle_decode_component(raw: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            match raw[i] {
+                b'+' => {
+                    out.push(b' ');
+                    i += 1;
+                }
+                b'%' => {
+                    let h = bench::hex_nibble(*raw.get(i + 1)?)?;
+                    let l = bench::hex_nibble(*raw.get(i + 2)?)?;
+                    out.push((h << 4) | l);
+                    i += 3;
+                }
+                b => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    for raw in [b"hello+world%21".as_slice(), b"a%2Fb%3Dc%26d", b"", b"bad%2G", b"trunc%2"] {
+        let mut buf = [0u8; 64];
+        let got = form_decode_slice(raw, &mut buf, true).ok().map(|s| s.to_vec());
+        assert_eq!(got, oracle_decode_component(raw), "raw={raw:?}");
+    }
+
+    let query = b"k1=v+1&k2=&flag&k3=a%20b%2Fc";
+    let got_pairs: Vec<(Vec<u8>, Vec<u8>)> = FormIter::new(query)
+        .map(|(name, value)| {
+            let mut kb = [0u8; 32];
+            let mut vb = [0u8; 32];
+            let k = form_decode_slice(name, &mut kb, true).expect("k").to_vec();
+            let v = form_decode_slice(value, &mut vb, true).expect("v").to_vec();
+            (k, v)
+        })
+        .collect();
+    let exp_pairs: Vec<(Vec<u8>, Vec<u8>)> = query
+        .split(|&b| b == b'&')
+        .map(|part| {
+            let (k, v) = part.iter().position(|&b| b == b'=').map_or((part, &[][..]), |i| (&part[..i], &part[i + 1..]));
+            (oracle_decode_component(k).expect("ok"), oracle_decode_component(v).expect("ov"))
+        })
+        .collect();
+    assert_eq!(got_pairs, exp_pairs);
+}
+
+#[test]
+fn diff_oracle_body_zlib_adler32_and_in_place_chunked_rfc1950_9112() {
+    use marbhttp_body::codec::{StreamCodec, ZlibDecoder, ZlibEncoder};
+    use marbhttp_body::decode_chunked_in_place;
+
+    // Independent RFC 1950 Adler-32 oracle.
+    fn oracle_adler32(data: &[u8]) -> u32 {
+        const MOD_ADLER: u32 = 65_521;
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in data {
+            s1 = (s1 + u32::from(b)) % MOD_ADLER;
+            s2 = (s2 + s1) % MOD_ADLER;
+        }
+        (s2 << 16) | s1
+    }
+
+    let plain = b"RFC 1950 zlib framing and Adler-32 trailer verification payload 0123456789!";
+    let compressed = bench::encode_codec_vec(ZlibEncoder::new(), plain);
+    assert!(compressed.len() >= 6);
+    // RFC 1950 §2.2: CMF=8 (deflate), (CMF*256 + FLG) % 31 == 0, trailing 4 bytes = big-endian Adler-32.
+    assert_eq!(compressed[0] & 0x0f, 8);
+    assert_eq!((u16::from(compressed[0]) * 256 + u16::from(compressed[1])) % 31, 0);
+    let tail_adler = u32::from_be_bytes([compressed[compressed.len() - 4], compressed[compressed.len() - 3], compressed[compressed.len() - 2], compressed[compressed.len() - 1]]);
+    assert_eq!(tail_adler, oracle_adler32(plain));
+
+    let mut out = vec![0u8; plain.len() + 64];
+    let n = bench::run_codec_all(&mut ZlibDecoder::new(), &compressed, &mut out);
+    assert_eq!(&out[..n], plain);
+
+    // Tampered Adler-32 checksum must be rejected.
+    let mut bad = compressed.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x01;
+    let mut dec = ZlibDecoder::new();
+    let mut dec_out = vec![0u8; plain.len() + 64];
+    assert!(dec.process(&bad, &mut dec_out, true).is_err());
+
+    // In-place chunked decode oracle.
+    let mut wire = b"4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n".to_vec();
+    let res = decode_chunked_in_place(&mut wire, &BodyConfig::default()).expect("in-place chunked");
+    assert_eq!(&wire[..res.decoded_len], b"Wikipedia");
+}
+
+#[test]
+fn diff_oracle_body_secure_cl_and_close_delimited_caps() {
+    use marbhttp_body_secure::{SecureClDecoder, SecureCloseDelimitedDecoder};
+
+    let cfg = SecureBodyConfig::default().with_max_body(16);
+    // Declared CL > cap must be rejected immediately.
+    assert!(SecureClDecoder::new(17, cfg).is_err());
+
+    // Declared CL == cap must succeed across 3-byte splits.
+    let mut dec = SecureClDecoder::new(16, cfg).expect("cl at cap");
+    let data = b"0123456789abcdef";
+    let mut out = Vec::new();
+    for chunk in data.chunks(3) {
+        match dec.step(chunk).expect("cl step") {
+            Step::Data { data: d, .. } => out.extend_from_slice(d),
+            Step::End { .. } => break,
+            Step::Incomplete { .. } => {}
+        }
+    }
+    assert_eq!(out, data);
+
+    // SecureCloseDelimitedDecoder must reject once bytes exceed max_body.
+    let mut scd = SecureCloseDelimitedDecoder::new(cfg);
+    assert!(scd.step(b"0123456789abcdef").is_ok());
+    assert!(scd.step(b"!").is_err(), "17th byte must exceed 16-byte cap");
+}
+
+#[test]
+fn diff_oracle_body_secure_in_place_chunked_limits() {
+    use marbhttp_body_secure::decode_secure_chunked_in_place;
+
+    let cfg = SecureBodyConfig::default().with_max_body(10).with_max_extension(6).with_max_trailers(1);
+
+    // Valid: 2 chunks (5 + 5 = 10 bytes <= cap) with short extension and 1 trailer.
+    let mut ok_wire = b"5;a=1\r\nhello\r\n5\r\nworld\r\n0\r\nX-Check: ok\r\n\r\n".to_vec();
+    let res = decode_secure_chunked_in_place(&mut ok_wire, &cfg).expect("within limits");
+    assert_eq!(&ok_wire[..res.decoded_len], b"helloworld");
+
+    // Exceeds max_body (11 > 10).
+    let mut big_body = b"b\r\n0123456789a\r\n0\r\n\r\n".to_vec();
+    assert!(decode_secure_chunked_in_place(&mut big_body, &cfg).is_err());
+
+    // Exceeds max_extension (len(";abcdefg") = 8 > 6).
+    let mut big_ext = b"2;abcdefg\r\nhi\r\n0\r\n\r\n".to_vec();
+    assert!(decode_secure_chunked_in_place(&mut big_ext, &cfg).is_err());
+
+    // Exceeds max_trailers (2 > 1).
+    let mut too_many_trl = b"2\r\nhi\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\n".to_vec();
+    assert!(decode_secure_chunked_in_place(&mut too_many_trl, &cfg).is_err());
+
+    // Forbidden trailer (Content-Length) must be rejected.
+    let mut bad_trl = b"2\r\nhi\r\n0\r\nContent-Length: 2\r\n\r\n".to_vec();
+    assert!(decode_secure_chunked_in_place(&mut bad_trl, &cfg).is_err());
+}
+
+#[test]
+fn diff_oracle_body_secure_digest_multi_chunk_and_sha256_oracle() {
+    // Independent FIPS 180-4 SHA-256 pure-Rust oracle.
+    fn oracle_sha256(msg: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1,
+            0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138,
+            0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c,
+            0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        let mut padded = msg.to_vec();
+        padded.push(0x80);
+        while (padded.len() % 64) != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&((msg.len() as u64) * 8).to_be_bytes());
+        for block in padded.as_chunks::<64>().0 {
+            let mut w = [0u32; 64];
+            for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
+                w[i] = u32::from_be_bytes(*c);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            for (dst, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *dst = dst.wrapping_add(v);
+            }
+        }
+        let mut out = [0u8; 32];
+        for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+            *dst = word.to_be_bytes();
+        }
+        out
+    }
+
+    // Test FIPS 180-4 block-length boundaries (0, 55, 56, 64, 128 bytes) across streaming chunks.
+    for &len in &[0usize, 1, 55, 56, 64, 128] {
+        let msg: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(7)).collect();
+        let expected = oracle_sha256(&msg);
+        let mut b64_buf = [0u8; 64];
+        let b64_len = marbhttp_header_secure::base64::encode_standard(&expected, &mut b64_buf);
+        let hdr = format!("sha-256=:{}:", core::str::from_utf8(&b64_buf[..b64_len]).expect("utf8"));
+
+        let cd = ContentDigest::parse(hdr.as_bytes()).expect("parse content-digest");
+        let mut v = DigestVerifier::from_content_digest(&cd).expect("verifier");
+        for chunk in msg.chunks(11) {
+            v.update(chunk);
+        }
+        assert!(v.verify().is_ok(), "len={len}");
+
+        // Single-bit flip in expected digest must fail verification.
+        let mut flipped = expected;
+        flipped[0] ^= 0x80;
+        let b64_bad_len = marbhttp_header_secure::base64::encode_standard(&flipped, &mut b64_buf);
+        let bad_hdr = format!("sha-256=:{}:", core::str::from_utf8(&b64_buf[..b64_bad_len]).expect("utf8"));
+        let bad_cd = ContentDigest::parse(bad_hdr.as_bytes()).expect("parse bad content-digest");
+        let mut v_bad = DigestVerifier::from_content_digest(&bad_cd).expect("bad verifier");
+        v_bad.update(&msg);
+        assert!(v_bad.verify().is_err(), "tampered len={len}");
+    }
+}
+
+#[test]
+fn diff_oracle_h2_settings_validation_and_ack_rfc9113() {
+    use marbhttp_h2::{ErrorCode, CLIENT_PREFACE};
+
+    fn make_settings_frame(flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len() as u32;
+        let mut out = vec![
+            ((len >> 16) & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            (len & 0xff) as u8,
+            0x04,
+            flags,
+            ((stream_id >> 24) & 0x7f) as u8,
+            ((stream_id >> 16) & 0xff) as u8,
+            ((stream_id >> 8) & 0xff) as u8,
+            (stream_id & 0xff) as u8,
+        ];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    // RFC 9113 §3.5: first frame after client preface MUST be non-ACK SETTINGS.
+    let mut srv_ack_first = H2Connection::new(H2Config::new());
+    srv_ack_first.feed_preface(CLIENT_PREFACE).expect("preface");
+    assert_eq!(srv_ack_first.feed_frame(&make_settings_frame(0x01, 0, &[])).err().map(|e| e.error_code()), Some(ErrorCode::ProtocolError));
+
+    let cases: &[(&str, Vec<u8>, Option<ErrorCode>)] = &[
+        ("valid_ack_empty_after_settings", make_settings_frame(0x01, 0, &[]), None),
+        ("ack_nonzero_len", make_settings_frame(0x01, 0, &[0, 1, 0, 0, 0, 0]), Some(ErrorCode::FrameSizeError)),
+        ("nonzero_stream_id", make_settings_frame(0x00, 1, &[]), Some(ErrorCode::ProtocolError)),
+        ("bad_payload_mod6", make_settings_frame(0x00, 0, &[0, 1, 0, 0, 0]), Some(ErrorCode::FrameSizeError)),
+        ("bad_enable_push_2", make_settings_frame(0x00, 0, &[0, 2, 0, 0, 0, 2]), Some(ErrorCode::ProtocolError)),
+        ("bad_init_window_overflow", make_settings_frame(0x00, 0, &[0, 4, 0x80, 0, 0, 0]), Some(ErrorCode::FlowControlError)),
+        ("bad_max_frame_too_small", make_settings_frame(0x00, 0, &[0, 5, 0, 0, 0x3f, 0xff]), Some(ErrorCode::ProtocolError)),
+        ("valid_max_frame_16384", make_settings_frame(0x00, 0, &[0, 5, 0, 0, 0x40, 0x00]), None),
+    ];
+
+    let init_settings = make_settings_frame(0x00, 0, &[]);
+    for (name, frame, exp_err) in cases {
+        let mut srv = H2Connection::new(H2Config::new());
+        let mut out = Vec::new();
+        srv.send_local_settings(&mut out).expect("send local settings");
+        srv.feed_preface(CLIENT_PREFACE).expect("preface");
+        srv.feed_frame(&init_settings).expect("initial settings");
+        let got = srv.feed_frame(frame).err().map(|e| e.error_code());
+        assert_eq!(got, *exp_err, "case={name}");
+    }
+}
+
+#[test]
+fn diff_oracle_h2_rst_stream_goaway_ping_rfc9113() {
+    use marbhttp_h2::{encode_frame, parse_frame, ErrorCode, Frame};
+
+    // PING (8 bytes, stream 0) wire oracle.
+    let opaque = *b"01234567";
+    let mut buf = Vec::new();
+    let n = encode_frame(&Frame::Ping { ack: true, opaque_data: opaque }, &mut buf).expect("encode ping");
+    assert_eq!(&buf[..n], &[0, 0, 8, 0x06, 0x01, 0, 0, 0, 0, b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7']);
+    let (parsed_ping, consumed) = parse_frame(&buf[..n], 16_384).expect("parse ping");
+    assert_eq!(consumed, n);
+    assert_eq!(parsed_ping, Frame::Ping { ack: true, opaque_data: opaque });
+
+    // RST_STREAM (4 bytes, non-zero stream) wire oracle.
+    buf.clear();
+    let n_rst = encode_frame(&Frame::RstStream { stream_id: 5, error_code: ErrorCode::Cancel }, &mut buf).expect("encode rst");
+    assert_eq!(&buf[..n_rst], &[0, 0, 4, 0x03, 0x00, 0, 0, 0, 5, 0, 0, 0, 0x08]);
+    let (parsed_rst, _) = parse_frame(&buf[..n_rst], 16_384).expect("parse rst");
+    assert_eq!(parsed_rst, Frame::RstStream { stream_id: 5, error_code: ErrorCode::Cancel });
+
+    // GOAWAY (8 + debug_data bytes, stream 0, R-bit ignored on decode).
+    buf.clear();
+    let n_go = encode_frame(&Frame::GoAway { last_stream_id: 7, error_code: ErrorCode::NoError, debug_data: b"bye" }, &mut buf).expect("encode goaway");
+    let mut with_rbit = buf[..n_go].to_vec();
+    with_rbit[9] |= 0x80; // set reserved bit in last_stream_id
+    let (parsed_go, _) = parse_frame(&with_rbit, 16_384).expect("parse goaway");
+    assert_eq!(parsed_go, Frame::GoAway { last_stream_id: 7, error_code: ErrorCode::NoError, debug_data: b"bye" });
+}
+
+#[test]
+fn diff_oracle_h2_cleartext_detection_and_h2c_upgrade_rfc9113() {
+    use marbhttp_h2::{detect_cleartext_protocol, CleartextProtocol, CLIENT_PREFACE};
+
+    // Independent prefix oracle for cleartext H2 preface vs HTTP/1.x.
+    for prefix_len in 0..=CLIENT_PREFACE.len() {
+        let got = detect_cleartext_protocol(&CLIENT_PREFACE[..prefix_len]);
+        let exp = if prefix_len == CLIENT_PREFACE.len() { CleartextProtocol::H2cPriorKnowledge } else { CleartextProtocol::Incomplete };
+        assert_eq!(got, exp, "prefix_len={prefix_len}");
+    }
+    assert_eq!(detect_cleartext_protocol(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"), CleartextProtocol::Http1);
+
+    // Independent RFC 9113 §3.2 HTTP2-Settings base64url (no-pad) roundtrip oracle.
+    let raw_settings = [0u8, 3, 0, 0, 0, 100, 0, 4, 0, 1, 0, 0]; // MAX_CONCURRENT_STREAMS=100, INITIAL_WINDOW_SIZE=65536
+    let mut b64 = Vec::new();
+    let n = encode_base64url_no_pad(&raw_settings, &mut b64);
+    assert_eq!(n, b64.len());
+    assert!(!b64.contains(&b'='), "RFC 9113 §3.2.1 forbids padding");
+    let mut decoded_raw = Vec::new();
+    let dec_n = decode_http2_settings_into(&b64, 16_384, &mut decoded_raw).expect("decode http2-settings");
+    assert_eq!(dec_n, raw_settings.len());
+    assert_eq!(decoded_raw.as_slice(), &raw_settings);
+}
+
+#[test]
+fn diff_oracle_h3_settings_forbidden_h2_ids_rfc9114() {
+    use marbhttp_h3::{encode_h3_settings, parse_h3_frame, H3Setting, H3SettingId};
+
+    let settings = [H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 }, H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 16_384 }, H3Setting { id: H3SettingId::QpackBlockedStreams, value: 16 }];
+    let mut wire = Vec::new();
+    let n = encode_h3_settings(&settings, &mut wire).expect("encode h3 settings");
+
+    // Independent RFC 9114 §7.2.4 wire oracle: frame_type=0x04 varint + length varint + (id, val) varint pairs.
+    let (ft, ft_n) = decode_varint(&wire[..n]).expect("ft");
+    let (fl, fl_n) = decode_varint(&wire[ft_n..n]).expect("fl");
+    assert_eq!((ft, fl as usize), (0x04, n - ft_n - fl_n));
+
+    let (_, consumed) = parse_h3_frame(&wire[..n], 16_384).expect("parse h3 settings");
+    assert_eq!(consumed, n);
+
+    // RFC 9114 §7.2.4.1: reserved HTTP/2 setting IDs (0x02, 0x03, 0x04, 0x05) MUST trigger H3_SETTINGS_ERROR.
+    for &forbidden_id in &[0x02u64, 0x03, 0x04, 0x05] {
+        let mut bad_payload = [0u8; 16];
+        let n1 = encode_varint(forbidden_id, &mut bad_payload).expect("id");
+        let n2 = encode_varint(1, &mut bad_payload[n1..]).expect("val");
+        let mut frame = Vec::new();
+        frame.push(0x04); // frame type: SETTINGS
+        frame.push((n1 + n2) as u8);
+        frame.extend_from_slice(&bad_payload[..n1 + n2]);
+        let mut conn = H3Connection::new(H3Config::new());
+        let res = conn.feed_control_frame(&frame);
+        assert!(res.is_err(), "forbidden H2 setting id {forbidden_id:#x} must be rejected");
+    }
+}
+
+#[test]
+fn diff_oracle_h3_quic_long_header_initial_and_version_rfc9000() {
+    use marbhttp_h3::{encode_quic_packet_header, QuicPacketHeader, QUIC_VERSION_1};
+
+    let dcid = b"\x01\x02\x03\x04\x05\x06\x07\x08";
+    let scid = b"\xaa\xbb\xcc\xdd";
+    let token = b"\x10\x20\x30";
+    let hdr = QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid, scid, token, payload_len: 1200, pn_len: 2 };
+    let mut wire = Vec::new();
+    let n = encode_quic_packet_header(&hdr, &mut wire).expect("encode initial");
+
+    // Independent RFC 9000 §17.2.2 wire oracle.
+    let mut exp = Vec::new();
+    exp.push(0xc0 | (2u8 - 1)); // Long header (0x80) | Fixed bit (0x40) | Initial (0x00) | pn_len-1
+    exp.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    exp.push(dcid.len() as u8);
+    exp.extend_from_slice(dcid);
+    exp.push(scid.len() as u8);
+    exp.extend_from_slice(scid);
+    let mut vbuf = [0u8; 8];
+    let tn = encode_varint(token.len() as u64, &mut vbuf).expect("tlen");
+    exp.extend_from_slice(&vbuf[..tn]);
+    exp.extend_from_slice(token);
+    let ln = encode_varint(1200, &mut vbuf).expect("len");
+    exp.extend_from_slice(&vbuf[..ln]);
+    assert_eq!(&wire[..n], exp.as_slice());
+
+    let (parsed, consumed) = parse_quic_packet_header(&wire[..n], dcid.len()).expect("parse initial");
+    assert_eq!((parsed, consumed), (hdr, n));
+}
+
+#[test]
+fn diff_oracle_h3_webtransport_bidi_and_capsule_rfc9297() {
+    use marbhttp_h3::{decode_webtransport_bidi_header, decode_webtransport_capsule, encode_capsule, encode_webtransport_bidi_header, Capsule};
+
+    // Independent RFC 9297 Capsule oracle: type varint + length varint + payload.
+    let mut wire = Vec::new();
+    let cap = Capsule::CloseWebTransportSession { error_code: 42, message: b"bye" };
+    let n = encode_capsule(&cap, &mut wire).expect("encode capsule");
+    let (ct, ct_n) = decode_varint(&wire[..n]).expect("ctype");
+    let (cl, cl_n) = decode_varint(&wire[ct_n..n]).expect("clen");
+    assert_eq!((ct, cl as usize), (0x2843, 7));
+    assert_eq!(&wire[ct_n + cl_n..n], &[0u8, 0, 0, 42, b'b', b'y', b'e']);
+    let (wt_cap, consumed) = decode_webtransport_capsule(&wire[..n], 1024).expect("decode wt capsule");
+    assert_eq!(consumed, n);
+    assert_eq!(wt_cap, cap);
+
+    // Independent WebTransport bidi stream header oracle: 0x41 signal varint + session_id varint.
+    for &session_id in &[0u64, 4, 60, 16_384] {
+        let mut hbuf = Vec::new();
+        let hn = encode_webtransport_bidi_header(session_id, &mut hbuf).expect("encode wt bidi");
+        let (sig, s1) = decode_varint(&hbuf[..hn]).expect("sig");
+        let (sid, s2) = decode_varint(&hbuf[s1..hn]).expect("sid");
+        assert_eq!((sig, sid, s1 + s2), (0x41, session_id, hn));
+        let (dec_sid, dec_n) = decode_webtransport_bidi_header(&hbuf[..hn]).expect("decode wt bidi");
+        assert_eq!((dec_sid, dec_n), (session_id, hn));
+    }
 }

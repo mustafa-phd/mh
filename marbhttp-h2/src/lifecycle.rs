@@ -114,8 +114,7 @@ fn clamp_stream_window_target(desired: u32, base_iws: u32, active_iws: u32, pend
 }
 #[inline(always)]
 pub(crate) fn validate_window_inc(cur: i32, inc: u32) -> Result<(), H2Error> {
-    ensure!(inc != 0 && inc <= MAX_WINDOW_SIZE && (cur as i64) + (inc as i64) <= MAX_WINDOW_SIZE as i64, H2Error::WindowOverflow);
-    Ok(())
+    validate_window_inc_with_peak(cur, inc, 0)
 }
 #[inline(always)]
 pub(crate) fn validate_window_inc_with_peak(cur: i32, inc: u32, pending_peak: i64) -> Result<(), H2Error> {
@@ -267,18 +266,19 @@ impl H2Connection {
                 (t.graceful_shutdown_ping, t.graceful_shutdown_deadline_us, t.idle_deadline_us, t.max_age_deadline_us, t.max_age_grace_deadline_us, t.rotation_ping_seq) = (p, dl, idl, adl, gdl, rseq);
             }
         })?;
-        if let Some((seq, _)) = rot_ping {
+        if rot_ping.is_some() || ka_probe.is_some() {
             let grace = self.config.max_connection_age_grace_us;
             let t = self.timers_mut();
-            (t.rotation_ping_seq, t.max_age_deadline_us, t.idle_deadline_us) = (seq, None, None);
-            if grace > 0 {
-                t.max_age_grace_deadline_us = Some(now.saturating_add(grace));
+            if let Some((seq, _)) = rot_ping {
+                (t.rotation_ping_seq, t.max_age_deadline_us, t.idle_deadline_us) = (seq, None, None);
+                if grace > 0 {
+                    t.max_age_grace_deadline_us = Some(now.saturating_add(grace));
+                }
             }
-        }
-        if let Some((seq, opaque)) = ka_probe {
-            let t = self.timers_mut();
-            (t.keep_alive_seq, t.keep_alive_opaque, t.keep_alive_ping_deadline_us, t.keep_alive_next_probe_us) =
-                (seq, opaque, (ka_to > 0).then(|| now.saturating_add(ka_to)), (ka_to == 0).then(|| now.saturating_add(ka_int)));
+            if let Some((seq, opaque)) = ka_probe {
+                (t.keep_alive_seq, t.keep_alive_opaque, t.keep_alive_ping_deadline_us, t.keep_alive_next_probe_us) =
+                    (seq, opaque, (ka_to > 0).then(|| now.saturating_add(ka_to)), (ka_to == 0).then(|| now.saturating_add(ka_int)));
+            }
         }
         Ok(written)
     }
@@ -324,10 +324,9 @@ impl H2Connection {
                     let max_j = ((age_us as u128) * (jitter_pct as u128)) / 100;
                     let seed = if explicit_seed != 0 { marbhttp_header_secure::_swar::splitmix64_mix(explicit_seed ^ 0x9E37_79B9_7F4A_7C15) as u32 } else { next_seed32() };
                     let off = if max_j == 0 { 0 } else { (((seed & 0x7FFF_FFFF) as u128) % (max_j + 1)) as u64 };
-                    if (seed & 0x8000_0000) != 0 {
-                        age_us.saturating_sub(off)
-                    } else {
-                        age_us.saturating_add(off)
+                    match (seed & 0x8000_0000) != 0 {
+                        true => age_us.saturating_sub(off),
+                        false => age_us.saturating_add(off),
                     }
                 };
                 t.max_age_deadline_us = Some(now.saturating_add(dur));
@@ -444,14 +443,12 @@ impl H2Connection {
     }
     fn plan_conn_window(&self, target: u32) -> (u32, u32) {
         let clamped = target.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE);
-        if !self.has_flag(F_CONN_WIN_ANNOUNCED) {
-            let peer_win = self.unannounced_peer_conn_window(self.active_conn_recv_window());
-            let max_inc = (MAX_WINDOW_SIZE as i64 - peer_win).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
-            (clamped, (clamped - DEFAULT_INITIAL_WINDOW_SIZE).min(max_inc))
-        } else {
-            let max_inc = (MAX_WINDOW_SIZE as i32 - self.conn_recv_window).max(0) as u32;
-            (clamped, clamped.saturating_sub(self.active_conn_recv_window()).min(max_inc))
-        }
+        let (peer_win, base) = match self.has_flag(F_CONN_WIN_ANNOUNCED) {
+            false => (self.unannounced_peer_conn_window(self.active_conn_recv_window()), DEFAULT_INITIAL_WINDOW_SIZE),
+            true => (self.conn_recv_window as i64, self.active_conn_recv_window()),
+        };
+        let max_inc = (MAX_WINDOW_SIZE as i64 - peer_win).clamp(0, MAX_WINDOW_SIZE as i64) as u32;
+        (clamped, clamped.saturating_sub(base).min(max_inc))
     }
     fn commit_conn_window_update(&mut self, clamped: u32, increment: u32) {
         let cur_active = self.active_conn_recv_window();

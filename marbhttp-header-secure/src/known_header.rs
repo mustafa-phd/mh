@@ -1,6 +1,5 @@
 //! Standard 70-variant [`KnownHeader`] enum, O(1) classifier, and compact [`HeaderIndex`].
 //!
-//! # Examples
 //! ```
 //! use marbhttp_header_secure::{classify_known_header, KnownHeader};
 //! assert_eq!(classify_known_header(b"Content-Type"), Some(KnownHeader::ContentType));
@@ -176,8 +175,7 @@ pub(crate) const fn classify_known_header_const(name: &[u8]) -> Option<KnownHead
     while id < KnownHeader::COUNT {
         let row = known_name_bytes(id);
         if row.len() == len {
-            let mut i = 0usize;
-            let mut matched = true;
+            let (mut i, mut matched) = (0usize, true);
             while i < len {
                 let row_b = row[i];
                 if (name[i] | ((row_b & 0x40) >> 1)) != row_b {
@@ -207,13 +205,9 @@ pub const fn is_hop_by_hop_known(header: KnownHeader) -> bool {
     let k = header as u8;
     k < 64 && ((HOP_BY_HOP_KNOWN_MASK >> k) & 1) != 0
 }
-#[doc = "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Keep-Alive` and `Proxy-Connection`), ASCII case-insensitively."]
-#[inline]
-pub fn is_hop_by_hop_header(name: &[u8]) -> bool {
-    match classify_known_header(name) {
-        Some(kh) => is_hop_by_hop_known(kh),
-        None => eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection"),
-    }
+crate::pub_getters! {
+    "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Keep-Alive` and `Proxy-Connection`), ASCII case-insensitively." =>
+        fn is_hop_by_hop_header(name: &[u8]) -> bool  = classify_known_header(name).map_or_else(|| eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection"), is_hop_by_hop_known);
 }
 #[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping."]
 #[inline]
@@ -224,11 +218,9 @@ pub fn is_protected_forwarding_header(name: &[u8]) -> bool {
 pub(crate) const fn is_protected_connection_target_known(header: KnownHeader) -> bool {
     matches!(header, KnownHeader::Host | KnownHeader::ContentLength | KnownHeader::Authorization | KnownHeader::Forwarded | KnownHeader::XForwardedFor | KnownHeader::XForwardedHost | KnownHeader::XForwardedProto)
 }
-/// Returns `true` if `name` is a protected framing, authentication, or forwarding header
-/// (`Host`, `Content-Length`, `Authorization`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`) that `Connection` tokens must not strip.
-#[inline]
-pub fn is_protected_connection_target(name: &[u8]) -> bool {
-    classify_known_header(name).is_some_and(is_protected_connection_target_known)
+crate::pub_getters! {
+    "Returns `true` if `name` is a protected framing, authentication, or forwarding header" =>
+        fn is_protected_connection_target(name: &[u8]) -> bool  = classify_known_header(name).is_some_and(is_protected_connection_target_known);
 }
 impl HeaderIndex {
     #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."]
@@ -277,9 +269,7 @@ impl HeaderIndex {
     #[doc = "Builds a [`HeaderIndex`] in a single O(N) pass over parsed [`Header`] spans referencing `buf`."]
     #[inline]
     pub fn from_headers(buf: &[u8], headers: &[Header]) -> Self {
-        let mut idx = Self::empty();
-        let blen = buf.len() as u64;
-        let split = headers.len().min(INDEX_OVERFLOW as usize);
+        let (mut idx, blen, split) = (Self::empty(), buf.len() as u64, headers.len().min(INDEX_OVERFLOW as usize));
         let mut record = |h: &Header, slot: u8| {
             let nl = h.name.len as usize;
             crate::ret_if!(!(2..=32).contains(&nl));

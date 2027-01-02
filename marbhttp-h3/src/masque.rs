@@ -578,99 +578,67 @@ fn collect_bounded<T>(iter: impl Iterator<Item = T>, max: usize) -> Result<Vec<T
     }
     Ok(out)
 }
-fn merge_u32_intervals(v: &mut Vec<(u32, u32)>) {
+fn merge_intervals<T: Copy + Ord>(v: &mut Vec<(T, T)>, adj: impl Fn(T, T) -> bool) {
     ret_if!(v.len() < 2);
     v.sort_unstable();
     let mut w = 0usize;
     for r in 1..v.len() {
         let (s, e) = v[r];
-        if s <= v[w].1.saturating_add(1) {
+        if adj(v[w].1, s) {
             v[w].1 = v[w].1.max(e);
         } else {
-            w += 1;
-            v[w] = (s, e);
+            (w, v[w + 1]) = (w + 1, (s, e));
         }
     }
     v.truncate(w + 1);
 }
-fn merge_u128_intervals(v: &mut Vec<(u128, u128)>) {
+fn merge_proto_intervals<T: Copy + Ord>(v: &mut Vec<(u8, T, T)>, adj: impl Fn(T, T) -> bool) {
     ret_if!(v.len() < 2);
     v.sort_unstable();
     let mut w = 0usize;
     for r in 1..v.len() {
-        let (s, e) = v[r];
-        if s <= v[w].1.saturating_add(1) {
-            v[w].1 = v[w].1.max(e);
+        let (p, s, e) = v[r];
+        if p == v[w].0 && adj(v[w].2, s) {
+            v[w].2 = v[w].2.max(e);
         } else {
-            w += 1;
-            v[w] = (s, e);
+            (w, v[w + 1]) = (w + 1, (p, s, e));
         }
     }
     v.truncate(w + 1);
+}
+fn merge_u32_intervals(v: &mut Vec<(u32, u32)>) {
+    merge_intervals(v, |e, s| s <= e.saturating_add(1));
 }
 fn merge_proto_u32_intervals(v: &mut Vec<(u8, u32, u32)>) {
-    ret_if!(v.len() < 2);
-    v.sort_unstable();
-    let mut w = 0usize;
-    for r in 1..v.len() {
-        let (p, s, e) = v[r];
-        if p == v[w].0 && s <= v[w].2.saturating_add(1) {
-            v[w].2 = v[w].2.max(e);
-        } else {
-            w += 1;
-            v[w] = (p, s, e);
-        }
-    }
-    v.truncate(w + 1);
+    merge_proto_intervals(v, |e, s| s <= e.saturating_add(1));
 }
-fn merge_proto_u128_intervals(v: &mut Vec<(u8, u128, u128)>) {
-    ret_if!(v.len() < 2);
-    v.sort_unstable();
-    let mut w = 0usize;
-    for r in 1..v.len() {
-        let (p, s, e) = v[r];
-        if p == v[w].0 && s <= v[w].2.saturating_add(1) {
-            v[w].2 = v[w].2.max(e);
-        } else {
-            w += 1;
-            v[w] = (p, s, e);
-        }
-    }
-    v.truncate(w + 1);
+#[inline]
+fn contains_interval<T: Copy + Ord>(v: &[(T, T)], val: T) -> bool {
+    let idx = v.partition_point(|&(s, _)| s <= val);
+    idx > 0 && val <= v[idx - 1].1
 }
 #[inline]
 fn contains_u32(v: &[(u32, u32)], val: u32) -> bool {
-    let idx = v.partition_point(|&(s, _)| s <= val);
-    idx > 0 && val <= v[idx - 1].1
+    contains_interval(v, val)
 }
 #[inline]
-fn contains_u128(v: &[(u128, u128)], val: u128) -> bool {
-    let idx = v.partition_point(|&(s, _)| s <= val);
-    idx > 0 && val <= v[idx - 1].1
+fn contains_proto_interval<T: Copy + Ord>(v: &[(u8, T, T)], proto: u8, val: T) -> bool {
+    let idx = v.partition_point(|&(p, s, _)| (p, s) <= (proto, val));
+    idx > 0 && v[idx - 1].0 == proto && val <= v[idx - 1].2
 }
 #[inline]
 fn contains_proto_u32(v: &[(u8, u32, u32)], proto: u8, val: u32) -> bool {
-    let idx = v.partition_point(|&(p, s, _)| (p, s) <= (proto, val));
-    idx > 0 && v[idx - 1].0 == proto && val <= v[idx - 1].2
-}
-#[inline]
-fn contains_proto_u128(v: &[(u8, u128, u128)], proto: u8, val: u128) -> bool {
-    let idx = v.partition_point(|&(p, s, _)| (p, s) <= (proto, val));
-    idx > 0 && v[idx - 1].0 == proto && val <= v[idx - 1].2
+    contains_proto_interval(v, proto, val)
 }
 #[inline]
 const fn assigned_v4_range(addr: Ipv4Addr, prefix_len: u8) -> (u32, u32) {
-    let base = u32::from_be_bytes(addr.octets());
-    let mask = if prefix_len == 0 { 0 } else { u32::MAX << (32 - prefix_len) };
-    let start = base & mask;
-    (start, start | !mask)
+    let (base, mask) = (u32::from_be_bytes(addr.octets()), if prefix_len == 0 { 0 } else { u32::MAX << (32 - prefix_len) });
+    (base & mask, (base & mask) | !mask)
 }
 #[inline]
 const fn assigned_v6_range(addr: Ipv6Addr, prefix_len: u8) -> (u128, u128) {
-    let base = u128::from_be_bytes(addr.octets());
-    let mask = if prefix_len == 0 { 0 } else { u128::MAX << (128 - prefix_len) };
-    let start = base & mask;
-    (start, start | !mask)
+    let (base, mask) = (u128::from_be_bytes(addr.octets()), if prefix_len == 0 { 0 } else { u128::MAX << (128 - prefix_len) });
+    (base & mask, (base & mask) | !mask)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AssignedIpIndex {
@@ -692,13 +660,13 @@ impl AssignedIpIndex {
             }
         }
         merge_u32_intervals(&mut self.v4);
-        merge_u128_intervals(&mut self.v6);
+        merge_intervals(&mut self.v6, |e, s| s <= e.saturating_add(1));
     }
     #[inline]
     fn contains(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => contains_u32(&self.v4, u32::from_be_bytes(v4.octets())),
-            IpAddr::V6(v6) => contains_u128(&self.v6, u128::from_be_bytes(v6.octets())),
+            IpAddr::V6(v6) => contains_interval(&self.v6, u128::from_be_bytes(v6.octets())),
         }
     }
 }
@@ -744,9 +712,9 @@ impl RouteIpIndex {
             }
         }
         merge_u32_intervals(&mut self.v4_any);
-        merge_u128_intervals(&mut self.v6_any);
+        merge_intervals(&mut self.v6_any, |e, s| s <= e.saturating_add(1));
         merge_proto_u32_intervals(&mut self.v4_proto);
-        merge_proto_u128_intervals(&mut self.v6_proto);
+        merge_proto_intervals(&mut self.v6_proto, |e, s| s <= e.saturating_add(1));
     }
     #[inline]
     fn matches(&self, dst: IpAddr, ip_protocol: u8) -> bool {
@@ -757,7 +725,7 @@ impl RouteIpIndex {
             }
             IpAddr::V6(v6) => {
                 let v = u128::from_be_bytes(v6.octets());
-                contains_u128(&self.v6_any, v) || (!self.v6_proto.is_empty() && contains_proto_u128(&self.v6_proto, ip_protocol, v))
+                contains_interval(&self.v6_any, v) || (!self.v6_proto.is_empty() && contains_proto_interval(&self.v6_proto, ip_protocol, v))
             }
         }
     }

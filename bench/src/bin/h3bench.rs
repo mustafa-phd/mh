@@ -778,14 +778,6 @@ mod tests {
         for (k, exp) in [("quic_initial_header_decode", 26), ("quic_initial_header_encode", 26), ("quic_short_header_decode", 9), ("quic_short_header_encode", 9)] {
             assert_eq!(r.report.results.iter().find(|e| e.key == k).unwrap().payload_bytes, exp, "unexpected payload_bytes for {k}");
         }
-        let tsv = bench::format_tsv_simple(&r.report);
-        let lines: Vec<&str> = tsv.lines().collect();
-        assert_eq!((lines[0], lines.len()), ("workload\tns_per_op\tgibs", r.report.results.len() + 1));
-        for line in &lines[1..] {
-            let c: Vec<&str> = line.split('\t').collect();
-            assert_eq!(c.len(), 3, "expected 3 TSV columns in '{line}'");
-            let (ns, gibs): (f64, f64) = (c[1].parse().expect("ns_per_op float"), c[2].parse().expect("gibs float"));
-            assert!(ns.is_finite() && ns > 0.0 && gibs.is_finite() && gibs > 0.0);
-        }
+        bench::assert_tsv_contract(&r.report);
     }
 }
