@@ -167,33 +167,6 @@ impl ExtConnState {
         wt_pending_server_count() -> usize = |s| s.wt_counts[2] as usize;
         ext_connect_pending_count() -> usize = |s| s.wt_counts[3] as usize;
     }
-    fn adj_wt_count(&mut self, bits: u8, add: bool) {
-        for (i, c) in self.wt_counts.iter_mut().enumerate() {
-            if (bits & (1u8 << i)) != 0 {
-                *c = if add { c.saturating_add(1) } else { c.saturating_sub(1) };
-            }
-        }
-    }
-    pub(crate) fn wt_set_flag(&mut self, id: u64, bit: u8) -> bool {
-        let f = self.wt_session_states.get_or_insert_with(id, || 0);
-        let added = bit & !*f;
-        ret_if!(added == 0, false);
-        *f |= added;
-        self.adj_wt_count(added, true);
-        true
-    }
-    pub(crate) fn wt_clear_mask(&mut self, id: u64, mask: u8) -> u8 {
-        let Some(f) = self.wt_session_states.get_mut(id) else { return 0 };
-        let cleared = *f & mask;
-        if cleared != 0 {
-            *f &= !mask;
-            if *f == 0 {
-                self.wt_session_states.remove(id);
-            }
-            self.adj_wt_count(cleared, false);
-        }
-        cleared
-    }
     fwd_state! {
         @mut
         wt_clear_flag(id: u64, bit: u8) -> bool = |s| s.wt_clear_mask(id, bit) != 0;
@@ -201,6 +174,14 @@ impl ExtConnState {
         add_wt_child(session_id: u64, child_id: u64) -> () = |s| { let seed = s.hash_seed; s.wt_session_children.get_or_insert_with(session_id, || IntMap::with_seed(seed)).insert(child_id, ()); };
         for_each_wt_child(session_id: u64, f: impl FnMut(u64)) -> () = |s| { let mut f = f; if let Some(c) = s.wt_session_children.get_mut(session_id) { c.for_each_mut(|cid, _| f(cid)); } };
         remove_wt_child(session_id: u64, child_id: u64) -> () = |s| if let Some(c) = s.wt_session_children.get_mut(session_id) { c.remove(child_id); if c.is_empty() { s.wt_session_children.remove(session_id); } };
+        adj_wt_count(bits: u8, add: bool) -> () = |s| for (i, c) in s.wt_counts.iter_mut().enumerate() { if (bits & (1u8 << i)) != 0 { *c = if add { c.saturating_add(1) } else { c.saturating_sub(1) }; } };
+        wt_set_flag(id: u64, bit: u8) -> bool = |s| { let f = s.wt_session_states.get_or_insert_with(id, || 0); let added = bit & !*f; ret_if!(added == 0, false); *f |= added; s.adj_wt_count(added, true); true };
+        wt_clear_mask(id: u64, mask: u8) -> u8 = |s| {
+            let Some(f) = s.wt_session_states.get_mut(id) else { return 0 };
+            let cleared = *f & mask;
+            if cleared != 0 { *f &= !mask; if *f == 0 { s.wt_session_states.remove(id); } s.adj_wt_count(cleared, false); }
+            cleared
+        };
     }
     pub(crate) fn insert_capsule_reader(&mut self, stream_id: u64, reader: CapsuleReader) {
         self.capsule_buffered_bytes = self.capsule_buffered_bytes.saturating_add(reader.buffered_len());
@@ -393,68 +374,33 @@ impl OutStreamQueue {
         sub_bytes(consumed: usize) -> () = |s| s.total_bytes = s.total_bytes.saturating_sub(consumed);
         remove(sid: u64) -> () = |s| { let _ = s.take_entry(sid); };
         reprioritize(sid: u64, prio: H3Priority) -> () = |s| s.sched.reprioritize(sid, prio);
-    }
-    fn remove_stalled_at(&mut self, pos: u32) {
-        let idx = pos as usize;
-        if idx < self.stalled.len() {
-            self.stalled.swap_remove(idx);
-            if let Some(&moved_sid) = self.stalled.get(idx)
-                && let Some(e) = self.entries.get_mut(moved_sid)
-            {
-                e.stalled_pos = pos;
-            }
-        }
-    }
-    pub(crate) fn take_entry(&mut self, sid: u64) -> Option<PendingOutEntry> {
-        let e = self.entries.remove(sid)?;
-        self.total_bytes = self.total_bytes.saturating_sub(e.buf.len());
-        if e.stalled_pos != NOT_STALLED {
-            self.remove_stalled_at(e.stalled_pos);
-        }
-        self.sched.remove(sid);
-        Some(e)
-    }
-    pub(crate) fn insert_and_enqueue(&mut self, sid: u64, entry: PendingOutEntry, prio: H3Priority) {
-        self.total_bytes = self.total_bytes.saturating_add(entry.buf.len());
-        if let Some(prev) = self.entries.insert(sid, entry) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.buf.len());
-            if prev.stalled_pos != NOT_STALLED {
-                self.remove_stalled_at(prev.stalled_pos);
-            }
-        }
-        self.sched.push(sid, prio);
-    }
-    pub(crate) fn mark_stalled(&mut self, sid: u64) {
-        self.sched.on_stream_blocked(sid);
-        if let Some(e) = self.entries.get_mut(sid)
-            && e.stalled_pos == NOT_STALLED
-            && let Ok(pos) = u32::try_from(self.stalled.len())
-            && pos < NOT_STALLED
-        {
-            e.stalled_pos = pos;
-            self.stalled.push(sid);
-        }
-    }
-    pub(crate) fn mark_writable(&mut self, sid: u64) {
-        if let Some(e) = self.entries.get_mut(sid)
-            && e.stalled_pos != NOT_STALLED
-        {
-            let p = e.stalled_pos;
-            e.stalled_pos = NOT_STALLED;
-            self.remove_stalled_at(p);
-            self.sched.on_stream_writable(sid);
-        }
-    }
-    pub(crate) fn requeue_all_stalled(&mut self) {
-        for &sid in &self.stalled {
-            if let Some(e) = self.entries.get_mut(sid)
-                && e.stalled_pos != NOT_STALLED
-            {
-                e.stalled_pos = NOT_STALLED;
-                self.sched.on_stream_writable(sid);
-            }
-        }
-        self.stalled.clear();
+        remove_stalled_at(pos: u32) -> () = |s| {
+            let idx = pos as usize;
+            if idx < s.stalled.len() { s.stalled.swap_remove(idx); if let Some(&moved_sid) = s.stalled.get(idx) && let Some(e) = s.entries.get_mut(moved_sid) { e.stalled_pos = pos; } }
+        };
+        take_entry(sid: u64) -> Option<PendingOutEntry> = |s| {
+            let e = s.entries.remove(sid)?;
+            s.total_bytes = s.total_bytes.saturating_sub(e.buf.len());
+            if e.stalled_pos != NOT_STALLED { s.remove_stalled_at(e.stalled_pos); }
+            s.sched.remove(sid);
+            Some(e)
+        };
+        insert_and_enqueue(sid: u64, entry: PendingOutEntry, prio: H3Priority) -> () = |s| {
+            s.total_bytes = s.total_bytes.saturating_add(entry.buf.len());
+            if let Some(prev) = s.entries.insert(sid, entry) { s.total_bytes = s.total_bytes.saturating_sub(prev.buf.len()); if prev.stalled_pos != NOT_STALLED { s.remove_stalled_at(prev.stalled_pos); } }
+            s.sched.push(sid, prio);
+        };
+        mark_stalled(sid: u64) -> () = |s| {
+            s.sched.on_stream_blocked(sid);
+            if let Some(e) = s.entries.get_mut(sid) && e.stalled_pos == NOT_STALLED && let Ok(pos) = u32::try_from(s.stalled.len()) && pos < NOT_STALLED { e.stalled_pos = pos; s.stalled.push(sid); }
+        };
+        mark_writable(sid: u64) -> () = |s| if let Some(e) = s.entries.get_mut(sid) && e.stalled_pos != NOT_STALLED {
+            let p = e.stalled_pos; e.stalled_pos = NOT_STALLED; s.remove_stalled_at(p); s.sched.on_stream_writable(sid);
+        };
+        requeue_all_stalled() -> () = |s| {
+            for &sid in &s.stalled { if let Some(e) = s.entries.get_mut(sid) && e.stalled_pos != NOT_STALLED { e.stalled_pos = NOT_STALLED; s.sched.on_stream_writable(sid); } }
+            s.stalled.clear();
+        };
     }
 }
 #[derive(Clone, Debug)]
@@ -530,6 +476,25 @@ impl TransportBidiState {
             let Some(o) = s.streams.get_mut(sid).and_then(|e| e.out_state.as_mut()) else { return false };
             o.state.sent_body = next_sent; true
         };
+        take_active_out_state(sid: u64) -> () = |s| if s.active_out_count > 0 && let Some(o) = s.streams.get_mut(sid).and_then(|e| e.out_state.take()) {
+            s.unlink_out_state_entry(o.link);
+            if s.streams.get(sid).is_some_and(BidiStreamEntry::is_empty) { s.streams.remove(sid); }
+        };
+        remove_in(sid: u64) -> Option<BidiStreamState> = |s| {
+            ret_if!(s.in_count == 0, None);
+            let prev = s.streams.get_mut(sid)?.in_state.take()?;
+            s.detach_in_state(&prev);
+            if s.streams.get(sid).is_some_and(BidiStreamEntry::is_empty) { s.streams.remove(sid); }
+            Some(prev)
+        };
+        remove_all(sid: u64) -> () = |s| {
+            if let Some(e) = s.streams.remove(sid) {
+                if let Some(o) = e.out_state { s.unlink_out_state_entry(o.link); }
+                if let Some(inc) = e.in_state { s.detach_in_state(&inc); }
+            }
+            s.finished_remove_sid(sid);
+            if let Some(q) = s.out_queue.as_deref_mut() { q.remove(sid); }
+        };
     }
     #[inline(always)]
     pub(crate) fn get_out_state(&self, sid: u64) -> OutStreamState {
@@ -542,27 +507,15 @@ impl TransportBidiState {
         }
         OutStreamState::default()
     }
-    fn take_active_out_state(&mut self, sid: u64) {
-        if self.active_out_count > 0
-            && let Some(o) = self.streams.get_mut(sid).and_then(|e| e.out_state.take())
-        {
-            self.unlink_out_state_entry(o.link);
-            if self.streams.get(sid).is_some_and(BidiStreamEntry::is_empty) {
-                self.streams.remove(sid);
-            }
-        }
-    }
     pub(crate) fn record_out_state(&mut self, sid: u64, st: OutStreamState, cap: usize) {
         if st.phase() == OUT_PHASE_FINISHED {
             self.take_active_out_state(sid);
-            self.record_finished_clean_out(sid, cap);
-            return;
+            return self.record_finished_clean_out(sid, cap);
         }
         if self.active_out_count > 0
             && let Some(o) = self.streams.get_mut(sid).and_then(|e| e.out_state.as_mut())
         {
-            o.state = st;
-            return;
+            return o.state = st;
         }
         self.finished_remove_sid(sid);
         ret_if!(cap == 0);
@@ -588,38 +541,13 @@ impl TransportBidiState {
             self.in_count += 1;
         }
     }
-    pub(crate) fn remove_in(&mut self, sid: u64) -> Option<BidiStreamState> {
-        ret_if!(self.in_count == 0, None);
-        let prev = self.streams.get_mut(sid)?.in_state.take()?;
-        self.detach_in_state(&prev);
-        if self.streams.get(sid).is_some_and(BidiStreamEntry::is_empty) {
-            self.streams.remove(sid);
-        }
-        Some(prev)
-    }
-    pub(crate) fn remove_all(&mut self, sid: u64) {
-        if let Some(e) = self.streams.remove(sid) {
-            if let Some(o) = e.out_state {
-                self.unlink_out_state_entry(o.link);
-            }
-            if let Some(inc) = e.in_state {
-                self.detach_in_state(&inc);
-            }
-        }
-        self.finished_remove_sid(sid);
-        if let Some(q) = self.out_queue.as_deref_mut() {
-            q.remove(sid);
-        }
-    }
     #[cfg(any(feature = "tokio-quiche", feature = "quinn-proto"))]
     pub(crate) fn clear(&mut self) {
         self.streams.clear();
-        self.active_out_order = IntrusiveList::EMPTY;
-        self.active_out_count = 0;
+        (self.active_out_order, self.active_out_count, self.in_count, self.unstarted_in, self.in_bytes, self.out_queue) = (IntrusiveList::EMPTY, 0, 0, 0, 0, None);
         if let Some(f) = self.finished.as_deref_mut() {
             f.clear();
         }
-        (self.in_count, self.unstarted_in, self.in_bytes, self.out_queue) = (0, 0, 0, None);
     }
 }
 #[derive(Clone, Debug)]
@@ -702,6 +630,40 @@ impl StreamRegistry {
         fast_mut() -> &mut FastStreamSlots = |s| s.fast.get_or_insert_with(|| crate::alloc_boxed_cold(|| FastStreamSlots([(0, EMPTY_REQ_STATE); FAST_STREAMS])));
         insert_slow(id: u64, state: RequestStreamState) -> () = |s| { s.slow_mut().streams.insert(id, state); s.slow_flags |= SLOW_STREAMS; };
         clear_request_method(id: u64) -> () = |s| if (s.slow_flags & SLOW_METHODS) != 0 { s.clear_slow_table_cold(SLOW_METHODS, id); };
+        clear_priority(id: u64) -> () = |s| {
+            if (s.slow_flags & SLOW_PRIOS) != 0 { s.clear_slow_table_cold(SLOW_PRIOS, id); }
+            if let Some(tb) = s.transport.as_deref_mut() { tb.reprioritize(id, H3Priority::DEFAULT); }
+        };
+        register_request_method(id: u64, method: RequestMethod, cap: usize) -> () = |s| {
+            ret_if!(method == RequestMethod::Other);
+            let is_active = s.has_active(id);
+            let m = s.slow_mut();
+            m.request_methods.record(id, method, true, is_active, cap);
+            if !m.request_methods.is_empty() { s.slow_flags |= SLOW_METHODS; }
+        };
+        record_priority(id: u64, prio: H3Priority, override_existing: bool, cap: usize, qpack_blocked: bool) -> () = |s| {
+            let is_active = s.has_active(id) || qpack_blocked;
+            let m = s.slow_mut();
+            m.priorities.record(id, prio, override_existing, is_active, cap);
+            if !m.priorities.is_empty() { s.slow_flags |= SLOW_PRIOS; }
+            let effective = if override_existing { prio } else { s.stream_priority(id) };
+            if let Some(tb) = s.transport.as_deref_mut() { tb.reprioritize(id, effective); }
+        };
+        mark_meta_active(id: u64) -> () = |s| if (s.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) != 0 && let Some(m) = s.slow.as_deref_mut() {
+            if (s.slow_flags & SLOW_PRIOS) != 0 { m.priorities.mark_active(id); }
+            if (s.slow_flags & SLOW_METHODS) != 0 { m.request_methods.mark_active(id); }
+        };
+        pop_blocked(id: u64, qpack_blocked: bool) -> Option<BlockedStreamMeta> = |s| {
+            let (meta, empty) = { let bm = s.slow.as_deref_mut()?.blocked_meta.get_mut(id)?; (bm.q.pop(|m| m.kind == BlockedKind::Trailers), bm.q.is_empty()) };
+            if empty { s.remove_blocked(id, qpack_blocked); }
+            meta
+        };
+        abort_stream(id: u64, role: H3Role, qpack: &mut QpackDecoder) -> bool = |s| {
+            let cancelled = qpack.cancel_stream(id);
+            s.remove(id, role, false); s.clear_request_method(id); s.clear_priority(id); s.remove_blocked(id, false);
+            if let Some(tb) = s.transport.as_deref_mut() { let _ = tb.remove_in(id); }
+            cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0
+        };
     }
     #[inline(always)]
     const fn slot_idx(id: u64, seed: u64) -> usize {
@@ -766,58 +728,9 @@ impl StreamRegistry {
     #[inline(never)]
     fn clear_slow_table_cold(&mut self, flag: u8, id: u64) {
         if let Some(s) = self.slow.as_deref_mut() {
-            let empty = if flag == SLOW_PRIOS {
-                s.priorities.remove(id);
-                s.priorities.is_empty()
-            } else {
-                s.request_methods.remove(id);
-                s.request_methods.is_empty()
-            };
+            let empty = if flag == SLOW_PRIOS { (s.priorities.remove(id), s.priorities.is_empty()).1 } else { (s.request_methods.remove(id), s.request_methods.is_empty()).1 };
             if empty {
                 self.slow_flags &= !flag;
-            }
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn clear_priority(&mut self, id: u64) {
-        if (self.slow_flags & SLOW_PRIOS) != 0 {
-            self.clear_slow_table_cold(SLOW_PRIOS, id);
-        }
-        if let Some(tb) = self.transport.as_deref_mut() {
-            tb.reprioritize(id, H3Priority::DEFAULT);
-        }
-    }
-    pub(crate) fn register_request_method(&mut self, id: u64, method: RequestMethod, cap: usize) {
-        ret_if!(method == RequestMethod::Other);
-        let is_active = self.has_active(id);
-        let s = self.slow_mut();
-        s.request_methods.record(id, method, true, is_active, cap);
-        if !s.request_methods.is_empty() {
-            self.slow_flags |= SLOW_METHODS;
-        }
-    }
-    pub(crate) fn record_priority(&mut self, id: u64, prio: H3Priority, override_existing: bool, cap: usize, qpack_blocked: bool) {
-        let is_active = self.has_active(id) || qpack_blocked;
-        let s = self.slow_mut();
-        s.priorities.record(id, prio, override_existing, is_active, cap);
-        if !s.priorities.is_empty() {
-            self.slow_flags |= SLOW_PRIOS;
-        }
-        let effective = if override_existing { prio } else { self.stream_priority(id) };
-        if let Some(tb) = self.transport.as_deref_mut() {
-            tb.reprioritize(id, effective);
-        }
-    }
-    #[inline(always)]
-    fn mark_meta_active(&mut self, id: u64) {
-        if (self.slow_flags & (SLOW_PRIOS | SLOW_METHODS)) != 0
-            && let Some(s) = self.slow.as_deref_mut()
-        {
-            if (self.slow_flags & SLOW_PRIOS) != 0 {
-                s.priorities.mark_active(id);
-            }
-            if (self.slow_flags & SLOW_METHODS) != 0 {
-                s.request_methods.mark_active(id);
             }
         }
     }
@@ -1041,16 +954,6 @@ impl StreamRegistry {
             }
         }
     }
-    pub(crate) fn pop_blocked(&mut self, id: u64, qpack_blocked: bool) -> Option<BlockedStreamMeta> {
-        let (meta, empty) = {
-            let bm = self.slow.as_deref_mut()?.blocked_meta.get_mut(id)?;
-            (bm.q.pop(|m| m.kind == BlockedKind::Trailers), bm.q.is_empty())
-        };
-        if empty {
-            self.remove_blocked(id, qpack_blocked);
-        }
-        meta
-    }
     pub(crate) fn finish_stream(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Result<(), H3Error> {
         if (self.slow_flags & SLOW_BLOCKED) != 0
             && let Some(bm) = self.slow.as_deref_mut().and_then(|s| s.blocked_meta.get_mut(id))
@@ -1063,17 +966,6 @@ impl StreamRegistry {
             entry.finish_body()?;
         }
         Ok(())
-    }
-    pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder) -> bool {
-        let cancelled = qpack.cancel_stream(id);
-        self.remove(id, role, false);
-        self.clear_request_method(id);
-        self.clear_priority(id);
-        self.remove_blocked(id, false);
-        if let Some(tb) = self.transport.as_deref_mut() {
-            let _ = tb.remove_in(id);
-        }
-        cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0
     }
 }
 /// Sans-IO O(1) RFC 9218 §9 HTTP/3 priority scheduler backed by a reusable slab and intrusive urgency buckets (`0..=7`).

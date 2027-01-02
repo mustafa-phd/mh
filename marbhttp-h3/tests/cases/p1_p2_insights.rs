@@ -225,7 +225,7 @@ mod quinn_p1_p2 {
     use marbhttp_h3::masque::{masque_response_headers, MASQUE_CONTEXT_ID_ZERO};
     use marbhttp_h3::{H3Config, H3Error, H3ErrorCode, QuinnH3Connection, QuinnH3ControlEvent, QuinnH3Error, QuinnH3StreamFrame};
 
-    use crate::quinn_loopback::{join_driver, make_quinn_pair, spawn_uni, QuinnH3Pair};
+    use crate::quinn_loopback::{accept_wt_session, join_driver, make_quinn_pair, open_wt_session, spawn_uni, wt_async_cfg, QuinnH3Pair};
 
     fn masque_cfg() -> H3Config {
         H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true)
@@ -383,6 +383,61 @@ mod quinn_p1_p2 {
         pair.close_and_join().await;
     }
 
+    #[tokio::test]
+    async fn wave124_h8_wt_close_no_deadlock_with_buffered_streams() {
+        let pair = QuinnH3Pair::established(wt_async_cfg(65_536, 16, 16), wt_async_cfg(65_536, 16, 16), true).await;
+        let srv_accept = {
+            let s = pair.server.clone();
+            tokio::spawn(async move { accept_wt_session(&s).await })
+        };
+        let (_c_sess, sid) = open_wt_session(&pair.client, b"wt.example", b"/deadlock").await;
+        let (_s_sess, s_sid) = srv_accept.await.unwrap();
+        assert_eq!(sid, s_sid);
+
+        // Buffer both a WT uni stream and a WT bidi stream on the server without accepting them.
+        let mut uni = pair.client.open_webtransport_uni(sid).await.unwrap();
+        uni.write(b"buffered-uni").await.unwrap();
+        let mut bidi = pair.client.open_webtransport_bidi(sid).await.unwrap();
+        bidi.write(b"buffered-bidi").await.unwrap();
+
+        // Give server drivers a moment to enqueue both streams into WtSessionDemux.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Closing the server connection with buffered WT streams must not deadlock on same-thread locks.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            pair.server.close(H3ErrorCode::NoError, b"closing-with-buffered-wt");
+        })
+        .await
+        .expect("server.close deadlocked with buffered WT streams");
+
+        join_driver(pair.c_uni).await;
+        join_driver(pair.s_uni).await;
+    }
+
+    #[tokio::test]
+    async fn wave124_h8_extended_connect_accepts_1xx_before_200() {
+        let pair = QuinnH3Pair::established(wt_async_cfg(65_536, 8, 8), wt_async_cfg(65_536, 8, 8), true).await;
+        let srv = {
+            let s = pair.server.clone();
+            tokio::spawn(async move {
+                let mut st = s.accept_request_stream().await.unwrap();
+                let Some(QuinnH3StreamFrame::RequestHeaders(req)) = st.recv_frame().await.unwrap() else {
+                    panic!("expected CONNECT request");
+                };
+                assert_eq!(req.protocol(), Some(b"webtransport".as_slice()));
+                // Send 103 Early Hints before 200 OK.
+                st.send_response(&[(b":status", b"103"), (b"link", b"</app.js>; rel=preload")], false).await.unwrap();
+                st.send_response(&[(b":status", b"200")], false).await.unwrap();
+                st
+            })
+        };
+
+        let sess = tokio::time::timeout(Duration::from_secs(3), pair.client.open_webtransport_session(b"wt.example", b"/1xx")).await.unwrap().unwrap();
+        assert_eq!(sess.response().map(|r| r.status), Some(200));
+        let _srv_st = srv.await.unwrap();
+        pair.close_and_join().await;
+    }
+
     fn wt_cfg() -> H3Config {
         H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_webtransport_max_sessions(4)
     }
@@ -439,6 +494,128 @@ mod quinn_p1_p2 {
         .unwrap();
 
         pair.close_and_join().await;
+    }
+
+    #[tokio::test]
+    async fn wave124_h8_wt_session_clone_closed_managed_driver_and_zero_copy_bytes() {
+        let pair = QuinnH3Pair::established(wt_async_cfg(65_536, 8, 8), wt_async_cfg(65_536, 8, 8), true).await;
+        let srv = {
+            let s = pair.server.clone();
+            tokio::spawn(async move {
+                let mut st = s.accept_request_stream().await.unwrap();
+                let Some(QuinnH3StreamFrame::RequestHeaders(req)) = st.recv_frame().await.unwrap() else {
+                    panic!("expected CONNECT request");
+                };
+                let mut sess = s.negotiate_webtransport_session(st, &req, None, &[]).await.unwrap().with_background_driver();
+                let dg = tokio::time::timeout(Duration::from_secs(3), sess.recv_datagram_bytes()).await.unwrap().unwrap().unwrap();
+                assert_eq!(dg.as_ref(), b"wt-zero-copy-dg");
+                sess.send_datagram(b"wt-zero-copy-reply").unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                sess.close(42, b"goodbye").await.unwrap();
+            })
+        };
+
+        let client_sess = tokio::time::timeout(Duration::from_secs(3), pair.client.open_webtransport_session_managed(b"wt.example", b"/managed")).await.unwrap().unwrap();
+        let watcher = client_sess.clone();
+        let close_task = tokio::spawn(async move { watcher.closed().await });
+
+        client_sess.send_datagram(b"wt-zero-copy-dg").unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), client_sess.recv_datagram_bytes()).await.unwrap().unwrap().unwrap();
+        assert_eq!(reply.as_ref(), b"wt-zero-copy-reply");
+
+        let close_info = tokio::time::timeout(Duration::from_secs(3), close_task).await.unwrap().unwrap();
+        assert_eq!(close_info.error_code, Some(42));
+        assert_eq!(close_info.message, b"goodbye");
+        assert!(close_info.remote);
+        assert_eq!(client_sess.close_reason(), Some(close_info));
+        srv.await.unwrap();
+
+        // Also exercise zero-copy send_data_bytes on a regular HTTP/3 stream (small stack path + large chunked path).
+        let srv_data = {
+            let s = pair.server.clone();
+            tokio::spawn(async move {
+                let mut st = s.accept_request_stream().await.unwrap();
+                assert!(matches!(st.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::RequestHeaders(_)));
+                let mut body = Vec::new();
+                while let Some(frame) = st.recv_frame().await.unwrap() {
+                    if let QuinnH3StreamFrame::Data { data, .. } = frame {
+                        body.extend_from_slice(&data);
+                    }
+                }
+                assert_eq!(body.len(), 5 + 4096);
+                assert_eq!(&body[..5], b"hello");
+                st.send_response(&[(b":status", b"200")], false).await.unwrap();
+                st.send_data_bytes(Bytes::from_static(b"ok-bytes"), true).await.unwrap();
+            })
+        };
+        let mut req = pair.client.open_request_stream().await.unwrap();
+        req.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/bytes")], false).await.unwrap();
+        req.send_data_bytes(Bytes::from_static(b"hello"), false).await.unwrap();
+        req.send_data_bytes(Bytes::from(vec![b'x'; 4096]), true).await.unwrap();
+        assert!(matches!(req.recv_frame().await.unwrap().unwrap(), QuinnH3StreamFrame::ResponseHeaders(r) if r.status == 200));
+        let Some(QuinnH3StreamFrame::Data { data, .. }) = req.recv_frame().await.unwrap() else {
+            panic!("expected DATA");
+        };
+        assert_eq!(data, b"ok-bytes");
+        srv_data.await.unwrap();
+        pair.close_and_join().await;
+    }
+
+    #[tokio::test]
+    async fn wave124_h8_zero_rtt_cache_ttl_persistence_and_pool_wiring() {
+        use marbhttp_h3::quinn_async::QuinnH3ClientPool;
+        use marbhttp_h3::{PeerSettings, ZeroRttSettingsCache};
+        use std::sync::{Arc, Mutex};
+
+        let events: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let cache = ZeroRttSettingsCache::with_ttl(4, Duration::from_millis(25)).with_persistence_hook(move |origin, settings| {
+            events_cb.lock().unwrap().push((origin.to_owned(), settings.is_some()));
+        });
+
+        let mut settings = PeerSettings::default();
+        settings.max_field_section_size = Some(16_384);
+        cache.insert("https://api.example:443", settings);
+        assert_eq!(cache.get("https://api.example:443"), Some(settings));
+        assert_eq!(cache.snapshot().len(), 1);
+
+        // Pool wiring surfaces cached settings for the origin.
+        let pool = QuinnH3ClientPool::with_zero_rtt_cache(marbhttp_header_secure::pool::PoolConfig::default(), marbhttp_header_secure::altsvc::AltSvcCacheConfig::default(), cache.clone());
+        assert_eq!(pool.cached_zero_rtt_settings("https://api.example:443"), Some(settings));
+        assert_eq!(pool.zero_rtt_cache().get("https://api.example:443"), Some(settings));
+
+        // Restore snapshot into a fresh cache without triggering persistence hook.
+        let restored = ZeroRttSettingsCache::with_ttl(4, Duration::from_secs(60));
+        restored.load_entries(cache.snapshot());
+        assert_eq!(restored.get("https://api.example:443"), Some(settings));
+
+        // Wait for TTL expiry and verify eviction + hook notification.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(cache.get("https://api.example:443"), None);
+        assert_eq!(cache.prune_expired(), 0);
+        let log = events.lock().unwrap().clone();
+        assert!(log.iter().any(|(o, present)| o == "https://api.example:443" && *present));
+        assert!(log.iter().any(|(o, present)| o == "https://api.example:443" && !*present));
+    }
+
+    #[tokio::test]
+    async fn wave124_h8_rejected_0rtt_resets_partial_critical_streams() {
+        let (_c_ep, _s_ep, c_raw, s_raw) = make_quinn_pair(b"h3", false).await;
+        let client = QuinnH3Connection::from_0rtt(c_raw, H3Config::new(), marbhttp_h3::H3Role::Client, 1).unwrap();
+        let server = QuinnH3Connection::new_server(s_raw, H3Config::new()).unwrap();
+
+        client.open_control_streams().await.unwrap();
+        // Simulate rejected 0-RTT: must reset old critical streams and reopen cleanly on 1-RTT.
+        client.complete_0rtt(false).await.unwrap();
+        server.open_control_streams().await.unwrap();
+
+        let c_uni = spawn_uni(&client);
+        let s_uni = spawn_uni(&server);
+        tokio::time::timeout(Duration::from_secs(3), client.wait_peer_settings()).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server.wait_peer_settings()).await.unwrap().unwrap();
+        client.close(H3ErrorCode::NoError, b"done");
+        join_driver(c_uni).await;
+        join_driver(s_uni).await;
     }
 
     #[tokio::test]
