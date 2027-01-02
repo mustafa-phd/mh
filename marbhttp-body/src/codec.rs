@@ -1771,8 +1771,8 @@ mod lz_common {
             copy_match_overlap(output, start, dist, take);
         }
     }
-    /// Bounded circular history window shared by Zstandard and Brotli decoders.
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    /// Bounded circular history window shared by DEFLATE, Zstandard, and Brotli decoders.
+    #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
     #[derive(Clone, Debug)]
     pub(super) struct RingWindow {
         buf: alloc::vec::Vec<u8>,
@@ -1780,10 +1780,19 @@ mod lz_common {
         head: usize,
         pub(super) total_written: u64,
     }
-    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
     impl RingWindow {
+        pub(super) const fn with_cap(cap: usize) -> Self {
+            Self { buf: alloc::vec::Vec::new(), cap, head: 0, total_written: 0 }
+        }
+        #[cfg(any(feature = "brotli", feature = "zstd"))]
         pub(super) const fn new() -> Self {
-            Self { buf: alloc::vec::Vec::new(), cap: 0, head: 0, total_written: 0 }
+            Self::with_cap(0)
+        }
+        #[cfg(feature = "deflate")]
+        #[inline(always)]
+        pub(super) fn len(&self) -> usize {
+            self.buf.len()
         }
         pub(super) fn reset(&mut self, cap: usize) {
             self.buf.clear();
@@ -1846,6 +1855,7 @@ mod lz_common {
             }
         }
         /// Copies a `take`-byte LZ match at `offset` bytes back into `output[op..op + take]`, reading from `output[start_out..op]` when possible and falling back to ring history.
+        #[inline(always)]
         pub(super) fn copy_match_direct(&self, start_out: usize, op: usize, offset: usize, take: usize, output: &mut [u8]) {
             let op_rel = op - start_out;
             if offset <= op_rel {
@@ -2104,7 +2114,6 @@ mod inflate_deflate {
     use alloc::vec::Vec;
     use marbhttp_header_secure::bail_if;
     const WIN_SIZE: usize = 32768;
-    const WIN_MASK: usize = WIN_SIZE - 1;
     const LIT_FAST_BITS: usize = 10;
     const LIT_FAST_SIZE: usize = 1 << LIT_FAST_BITS;
     const DIST_FAST_BITS: usize = 8;
@@ -2352,7 +2361,7 @@ mod inflate_deflate {
         Errored(CE),
     }
     /// Pure-Rust, zero-dependency streaming RFC 1951 DEFLATE decoder implementing [`StreamCodec`].
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Debug)]
     pub struct DeflateDecoder {
         state: InfState,
         bfinal: bool,
@@ -2364,20 +2373,19 @@ mod inflate_deflate {
         hclen: u8,
         cl_idx: u16,
         bits: u64,
-        win_pos: usize,
-        win_filled: usize,
-        window: Vec<u8>,
+        ring: super::RingWindow,
         dyn_tables: Option<Box<DynTables>>,
     }
     const _: () = assert!(core::mem::size_of::<DeflateDecoder>() <= 96);
+    marbhttp_header_secure::impl_default!(DeflateDecoder => Self::new());
     impl DeflateDecoder {
         /// Creates a new streaming RFC 1951 DEFLATE decoder (lazily allocates its 32 KiB sliding window and dynamic tables on first use).
         pub fn new() -> Self {
-            Self::default()
+            Self { state: InfState::BlockHeader, bfinal: false, use_fixed: false, nbits: 0, stored_rem: 0, hlit: 0, hdist: 0, hclen: 0, cl_idx: 0, bits: 0, ring: super::RingWindow::with_cap(WIN_SIZE), dyn_tables: None }
         }
         /// Seeds the 32 KiB DEFLATE history window with the trailing bytes of a preset dictionary without producing output.
         pub(super) fn seed_dictionary(&mut self, dict: &[u8]) {
-            self.push_slice_to_window(dict);
+            self.ring.push_slice(dict);
         }
         #[inline(always)]
         fn decode_lit(&self) -> Result<Option<u32>, CE> {
@@ -2427,80 +2435,14 @@ mod inflate_deflate {
             self.nbits -= n;
             Some(v)
         }
-        fn push_slice_to_window(&mut self, data: &[u8]) {
-            let len = data.len();
-            if len == 0 {
-                return;
-            }
-            if len >= WIN_SIZE {
-                if self.window.len() != WIN_SIZE {
-                    self.window.clear();
-                    self.window.extend_from_slice(&data[len - WIN_SIZE..]);
-                } else {
-                    self.window[..WIN_SIZE].copy_from_slice(&data[len - WIN_SIZE..]);
-                }
-                self.win_pos = 0;
-                self.win_filled = WIN_SIZE;
-                return;
-            }
-            if self.window.len() < WIN_SIZE {
-                let space = WIN_SIZE - self.window.len();
-                let take = space.min(len);
-                self.window.extend_from_slice(&data[..take]);
-                let rem = len - take;
-                if rem > 0 {
-                    self.window[..rem].copy_from_slice(&data[take..]);
-                    self.win_pos = rem;
-                    self.win_filled = WIN_SIZE;
-                } else {
-                    self.win_pos = self.window.len() & WIN_MASK;
-                    self.win_filled = self.window.len();
-                }
-                return;
-            }
-            let first = (WIN_SIZE - self.win_pos).min(len);
-            self.window[self.win_pos..self.win_pos + first].copy_from_slice(&data[..first]);
-            if first < len {
-                self.window[..len - first].copy_from_slice(&data[first..]);
-            }
-            self.win_pos = (self.win_pos + len) & WIN_MASK;
-            self.win_filled = (self.win_filled + len).min(WIN_SIZE);
-        }
-        fn copy_from_window(&self, dist: usize, dst: &mut [u8]) {
-            if self.window.len() < WIN_SIZE {
-                let src = self.win_filled - dist;
-                dst.copy_from_slice(&self.window[src..src + dst.len()]);
-                return;
-            }
-            let src = self.win_pos.wrapping_sub(dist) & WIN_MASK;
-            let first = (WIN_SIZE - src).min(dst.len());
-            dst[..first].copy_from_slice(&self.window[src..src + first]);
-            if first < dst.len() {
-                let second = dst.len() - first;
-                dst[first..].copy_from_slice(&self.window[..second]);
-            }
-        }
         #[inline(always)]
         pub(super) fn copy_match_in_output(output: &mut [u8], start: usize, dist: usize, take: usize) {
             super::copy_match_in_output(output, start, dist, take);
         }
+        #[inline(always)]
         fn copy_match(&self, take: usize, dist: usize, output: &mut [u8], out_pos: &mut usize) {
-            let start = *out_pos;
-            if dist <= start {
-                Self::copy_match_in_output(output, start, dist, take);
-            } else {
-                let from_win = dist - start;
-                let win_take = take.min(from_win);
-                self.copy_from_window(from_win, &mut output[start..start + win_take]);
-                let mut copied = win_take;
-                while copied < take {
-                    let src_off = copied - from_win;
-                    let step = dist.min(take - copied);
-                    output.copy_within(src_off..src_off + step, start + copied);
-                    copied += step;
-                }
-            }
-            *out_pos = start + take;
+            self.ring.copy_match_direct(0, *out_pos, dist, take, output);
+            *out_pos += take;
         }
         fn rewind_unused_bytes(&mut self, in_pos: &mut usize) {
             let back = ((self.nbits / 8) as usize).min(*in_pos);
@@ -2676,7 +2618,7 @@ mod inflate_deflate {
         #[inline(never)]
         fn inflate_huff_loop<const FIXED: bool>(&mut self, input: &[u8], in_pos: &mut usize, output: &mut [u8], out_pos: &mut usize) -> Result<bool, CE> {
             let (mut bits, mut nbits, mut ip, mut op) = (self.bits, self.nbits, *in_pos, *out_pos);
-            let (in_len, out_len, win_filled) = (input.len(), output.len(), self.win_filled);
+            let (in_len, out_len, win_filled) = (input.len(), output.len(), self.ring.len());
             let fast_res: Result<bool, CE> = if op < out_len && in_len >= 8 {
                 let state = (&mut bits, &mut nbits, &mut ip, &mut op);
                 if FIXED {
@@ -2786,7 +2728,7 @@ mod inflate_deflate {
                         };
                         db + v as u16
                     };
-                    bail_if!(usize::from(dist) > self.win_filled.saturating_add(*out_pos), CE::InvalidData);
+                    bail_if!(usize::from(dist) > self.ring.len().saturating_add(*out_pos), CE::InvalidData);
                     let take = usize::from(mlen).min(output.len() - *out_pos);
                     if take > 0 {
                         self.copy_match(take, usize::from(dist), output, out_pos);
@@ -2969,7 +2911,7 @@ mod inflate_deflate {
                         return Ok(false);
                     };
                     self.state = if de == 0 {
-                        bail_if!(usize::from(db) > self.win_filled.saturating_add(*out_pos), CE::InvalidData);
+                        bail_if!(usize::from(db) > self.ring.len().saturating_add(*out_pos), CE::InvalidData);
                         InfState::Copy(len, db)
                     } else {
                         InfState::HuffDistExtra(len, db, de)
@@ -2981,7 +2923,7 @@ mod inflate_deflate {
                         return Ok(false);
                     };
                     let dist = db + v as u16;
-                    bail_if!(usize::from(dist) > self.win_filled.saturating_add(*out_pos), CE::InvalidData);
+                    bail_if!(usize::from(dist) > self.ring.len().saturating_add(*out_pos), CE::InvalidData);
                     self.state = InfState::Copy(len, dist);
                 }
                 InfState::Copy(mut rem, dist) => {
@@ -3009,7 +2951,7 @@ mod inflate_deflate {
             } else if matches!(self.state, InfState::Done) {
                 return check_done(input);
             }
-            if matches!(self.state, InfState::BlockHeader) && self.nbits == 0 && self.win_filled == 0 && is_eof && input.len() >= 8 && output.len() >= 258 && (input[0] & 7) == 5 {
+            if matches!(self.state, InfState::BlockHeader) && self.nbits == 0 && self.ring.len() == 0 && is_eof && input.len() >= 8 && output.len() >= 258 && (input[0] & 7) == 5 {
                 let mut in_pos = 8usize;
                 let mut out_pos = 0usize;
                 self.bfinal = true;
@@ -3034,7 +2976,7 @@ mod inflate_deflate {
                     return Ok(CodecProgress { consumed: in_pos, produced: out_pos, finished: true });
                 }
                 if out_pos > 0 && res.is_ok() {
-                    self.push_slice_to_window(&output[..out_pos]);
+                    self.ring.push_slice(&output[..out_pos]);
                 }
                 return finish_step(res, is_eof, in_pos, input.len(), out_pos, output.len(), |e| self.state = InfState::Errored(e));
             }
@@ -3095,7 +3037,7 @@ mod inflate_deflate {
                 }
             })();
             if out_pos > 0 && !matches!(res, Ok(true)) {
-                self.push_slice_to_window(&output[..out_pos]);
+                self.ring.push_slice(&output[..out_pos]);
             }
             finish_step(res, is_eof, in_pos, input.len(), out_pos, output.len(), |e| self.state = InfState::Errored(e))
         }
@@ -3103,8 +3045,8 @@ mod inflate_deflate {
             matches!(self.state, InfState::Done)
         }
         fn reset(&mut self) {
-            self.window.clear();
-            (self.state, self.bfinal, self.use_fixed, self.bits, self.nbits, self.stored_rem, self.win_pos, self.win_filled) = (InfState::BlockHeader, false, false, 0, 0, 0, 0, 0);
+            self.ring.reset(WIN_SIZE);
+            (self.state, self.bfinal, self.use_fixed, self.bits, self.nbits, self.stored_rem) = (InfState::BlockHeader, false, false, 0, 0, 0);
         }
     }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4623,7 +4565,7 @@ mod deflate_enc {
     const TOK_CAP: usize = 16384;
     const MAX_STORED_BLOCK: usize = 65535;
     type DeflateHashChain = HashChain<HASH_BITS, WIN_SIZE, WIN_SIZE, MAX_MATCH, u16>;
-    static FIXED_LITLEN: super::Aligned64<([u16; 286], [u8; 286])> = {
+    static FIXED_LITLEN: ([u16; 286], [u8; 286]) = {
         let mut codes = [0u16; 286];
         let mut lens = [0u8; 286];
         let mut sym = 0usize;
@@ -4641,22 +4583,22 @@ mod deflate_enc {
             lens[sym] = len;
             sym += 1;
         }
-        super::Aligned64((codes, lens))
+        (codes, lens)
     };
-    static LEN_CODE_TABLE: super::Aligned64<[u8; 259]> = {
-        let mut t = [0u8; 259];
+    static LEN_CODE_TABLE: [u8; 256] = {
+        let mut t = [0u8; 256];
         let mut idx = 0usize;
         while idx < 29 {
             let base = DEFLATE_TABLES.len_base[idx] as usize;
             let end = if idx == 28 { 259 } else { DEFLATE_TABLES.len_base[idx + 1] as usize };
             let mut l = base;
             while l < end {
-                t[l] = idx as u8;
+                t[l - MIN_MATCH] = idx as u8;
                 l += 1;
             }
             idx += 1;
         }
-        super::Aligned64(t)
+        t
     };
     #[inline(always)]
     fn dist_code_index(dist: usize) -> usize {
@@ -4737,20 +4679,6 @@ mod deflate_enc {
         out.push_slice(&(!len16).to_le_bytes());
         out.push_slice(raw);
     }
-    struct DynamicBlockPlan {
-        lit_lens: [u8; 286],
-        dist_lens: [u8; 30],
-        cl_lens: [u8; 19],
-        lit_codes: [u16; 286],
-        dist_codes: [u16; 30],
-        cl_codes: [u16; 19],
-        rle: [(u8, u8); 320],
-        rle_len: usize,
-        hlit: usize,
-        hdist: usize,
-        hclen: usize,
-        dyn_bits: u64,
-    }
     #[derive(Clone, Debug)]
     struct BlockFreqsBuf {
         lit: [u32; 286],
@@ -4774,7 +4702,7 @@ mod deflate_enc {
         }
         #[inline(always)]
         fn record_match(&mut self, len: usize, dist: usize) {
-            let lidx = usize::from(LEN_CODE_TABLE.0[len]);
+            let lidx = usize::from(LEN_CODE_TABLE[len - MIN_MATCH]);
             self.lit[257 + lidx] += 1;
             self.extra_bits += u64::from(DEFLATE_TABLES.len_extra[lidx]);
             let didx = dist_code_index(dist);
@@ -5023,10 +4951,11 @@ mod deflate_enc {
                     bw.put_bits_fast(u32::from(lit_codes[s]), lit_lens[s]);
                     i += 1;
                 } else {
-                    let len = usize::from(t - 256) + MIN_MATCH;
+                    let len_adj = usize::from(t - 256);
+                    let len = len_adj + MIN_MATCH;
                     let dist = usize::from(tokens[i + 1]) + 1;
                     i += 2;
-                    let lidx = usize::from(LEN_CODE_TABLE.0[len]);
+                    let lidx = usize::from(LEN_CODE_TABLE[len_adj]);
                     let lsym = 257 + lidx;
                     let llen = lit_lens[lsym];
                     let lextra = DEFLATE_TABLES.len_extra[lidx];
@@ -5042,7 +4971,7 @@ mod deflate_enc {
             bw.put_bits_fast(u32::from(lit_codes[256]), lit_lens[256]);
         }
         #[inline(never)]
-        fn plan_dynamic_block(freqs: &BlockFreqsBuf, min_other_bits: u64) -> Option<DynamicBlockPlan> {
+        fn try_write_dynamic_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], freqs: &BlockFreqsBuf, min_other_bits: u64, is_final: bool) -> bool {
             let (lit_freq, dist_freq) = (&freqs.lit, &freqs.dist);
             let mut lens = [0u8; 316];
             build_huff_lengths::<286>(lit_freq, 15, &mut lens[..286]);
@@ -5103,41 +5032,33 @@ mod deflate_enc {
                 dyn_bits += u64::from(cl_lens[usize::from(sym)]) + u64::from(cl_extra_bits(sym));
             }
             if dyn_bits >= min_other_bits {
-                return None;
+                return false;
             }
-            let mut lit_lens = [0u8; 286];
-            lit_lens.copy_from_slice(&lens[..286]);
-            let mut lit_codes = [0u16; 286];
-            let mut dist_codes = [0u16; 30];
-            let mut cl_codes = [0u16; 19];
-            build_canonical_codes(&lit_lens[..hlit], &mut lit_codes[..hlit]);
+            let (mut lit_codes, mut dist_codes, mut cl_codes) = ([0u16; 286], [0u16; 30], [0u16; 19]);
+            build_canonical_codes(&lens[..hlit], &mut lit_codes[..hlit]);
             build_canonical_codes(&dist_lens[..hdist], &mut dist_codes[..hdist]);
             build_canonical_codes(&cl_lens, &mut cl_codes);
-            Some(DynamicBlockPlan { lit_lens, dist_lens, cl_lens, lit_codes, dist_codes, cl_codes, rle, rle_len, hlit, hdist, hclen, dyn_bits })
-        }
-        #[inline(never)]
-        fn try_write_dynamic_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], freqs: &BlockFreqsBuf, min_other_bits: u64, is_final: bool) -> bool {
-            let Some(plan) = Self::plan_dynamic_block(freqs, min_other_bits) else {
-                return false;
-            };
-            out_buf.reserve_extra((plan.dyn_bits as usize / 8) + 16);
+            out_buf.reserve_extra((dyn_bits as usize / 8) + 16);
             let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
             bw.put_bits_fast(u32::from(is_final) | 0b100, 3);
-            bw.put_bits_fast((plan.hlit - 257) as u32, 5);
-            bw.put_bits_fast((plan.hdist - 1) as u32, 5);
-            bw.put_bits_fast((plan.hclen - 4) as u32, 4);
-            for &ord in &DEFLATE_TABLES.cl_order[..plan.hclen] {
-                bw.put_bits_fast(u32::from(plan.cl_lens[usize::from(ord)]), 3);
+            bw.put_bits_fast((hlit - 257) as u32, 5);
+            bw.put_bits_fast((hdist - 1) as u32, 5);
+            bw.put_bits_fast((hclen - 4) as u32, 4);
+            for &ord in &DEFLATE_TABLES.cl_order[..hclen] {
+                bw.put_bits_fast(u32::from(cl_lens[usize::from(ord)]), 3);
             }
-            for &(sym, extra) in &plan.rle[..plan.rle_len] {
+            for &(sym, extra) in &rle[..rle_len] {
                 let s = usize::from(sym);
-                bw.put_bits_fast(u32::from(plan.cl_codes[s]), plan.cl_lens[s]);
+                bw.put_bits_fast(u32::from(cl_codes[s]), cl_lens[s]);
                 let eb = cl_extra_bits(sym);
                 if eb > 0 {
                     bw.put_bits_fast(u32::from(extra), eb);
                 }
             }
-            Self::emit_tokens::<true, _>(&mut bw, tokens, (&plan.lit_codes, &plan.lit_lens), (&plan.dist_codes, &plan.dist_lens));
+            let Ok(lit_lens) = <&[u8; 286]>::try_from(&lens[..286]) else {
+                return false;
+            };
+            Self::emit_tokens::<true, _>(&mut bw, tokens, (&lit_codes, lit_lens), (&dist_codes, &dist_lens));
             (*bit_buf, *bit_len) = bw.into_parts();
             true
         }
@@ -5149,7 +5070,7 @@ mod deflate_enc {
         fn write_block<W: super::BitOut>(out_buf: &mut W, bit_buf: &mut u64, bit_len: &mut u8, tokens: &[u16], raw: &[u8], freqs: &BlockFreqsBuf, is_final: bool) {
             let (lit_freq, extra_bits, match_count) = (&freqs.lit, freqs.extra_bits, freqs.match_count);
             let raw_len = raw.len();
-            let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.0 .1) + (match_count as u64) * 5;
+            let fixed_bits = 3u64 + extra_bits + weighted_bits(lit_freq, &FIXED_LITLEN.1) + (match_count as u64) * 5;
             let stored_bits = if raw_len <= MAX_STORED_BLOCK {
                 let pad = (8 - ((usize::from(*bit_len) + 3) & 7)) & 7;
                 3u64 + pad as u64 + 32 + (raw_len as u64) * 8
@@ -5168,7 +5089,7 @@ mod deflate_enc {
             } else {
                 let mut bw = LsbBitWriter::from_parts(out_buf, *bit_buf, *bit_len);
                 bw.put_bits_fast(u32::from(is_final) | 0b010, 3);
-                Self::emit_tokens::<false, _>(&mut bw, tokens, (&FIXED_LITLEN.0 .0, &FIXED_LITLEN.0 .1), (&[0u16; 30], &[5u8; 30]));
+                Self::emit_tokens::<false, _>(&mut bw, tokens, (&FIXED_LITLEN.0, &FIXED_LITLEN.1), (&[0u16; 30], &[5u8; 30]));
                 (*bit_buf, *bit_len) = bw.into_parts();
             }
         }
@@ -5355,9 +5276,9 @@ mod deflate_enc {
                 put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
                 for &b in input {
                     let s = usize::from(b);
-                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0 .0[s]), FIXED_LITLEN.0 .1[s]);
+                    put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0[s]), FIXED_LITLEN.1[s]);
                 }
-                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0 .0[256]), FIXED_LITLEN.0 .1[256]);
+                put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.0[256]), FIXED_LITLEN.1[256]);
                 self.flush_bits();
                 self.finished_encoding = true;
                 return Ok(self.finish_drain(output, out_pos, input.len()));
