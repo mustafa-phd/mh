@@ -317,7 +317,7 @@ impl RequestHead {
     #[doc = "Resolves an RFC 3986 §5.2 redirect `location` against the current request target, validates it against `cfg`, and updates this request head's target atomically."]
     pub fn resolve_redirect_target(&mut self, location: &[u8], cfg: &SecureConfig) -> Result<(), SecureError> {
         let (cur, mut resolved) = (self.target.as_slice(), SmallBytes::<64>::new());
-        if cur.first() == Some(&b'/') { crate::uri::resolve_origin_redirect_into(cur, location, &mut resolved) } else { crate::uri::resolve_reference_into(cur, location, &mut resolved) }
+        if cur.first() == Some(&b'/') { crate::uri::resolve_origin_redirect_into(cur, location, &mut resolved) } else { crate::uri::resolve_redirect_reference_into(cur, location, &mut resolved) }
             .map_err(|_| SecureError::MalformedRequestTarget)?;
         Self::validate_req_target(self.method.as_slice(), resolved.as_slice(), cfg)?;
         self.target = resolved;

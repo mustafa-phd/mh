@@ -1238,10 +1238,11 @@ mod sfv_escape {
         // Parsed 2-param & 3-param dedup fast path
         let p3 = parse_item(b"tok;a=1;b=2;a=3").unwrap();
         assert_eq!(enc_with(64, |s| p3.encode_parsed(s)).as_slice(), b"tok;a=3;b=2");
-        // Long SWAR display string (>= 16B clean and with %xx)
+        // Long SWAR display string (>= 16B clean and with %xx; unnecessary %20 canonicalized to space)
         let long_disp = b"abcdefghijklmno0123456789%20caf%c3%a9_0123456789abcdef";
         let wire = [b"%\"".as_slice(), long_disp, b"\""].concat();
-        assert_eq!(enc_with(128, |s| parse_item(&wire).unwrap().encode_parsed(s)).as_slice(), wire.as_slice());
+        let canonical = b"%\"abcdefghijklmno0123456789 caf%c3%a9_0123456789abcdef\"";
+        assert_eq!(enc_with(128, |s| parse_item(&wire).unwrap().encode_parsed(s)).as_slice(), canonical.as_slice());
         assert_enc_err(64, SfvError::InvalidValue, |s| BareItem::DisplayString(b"0123456789abcdef\x01tail").encode(s));
     }
     #[test]

@@ -73,7 +73,7 @@ fn trailer_allowlist_empty_small_and_large() {
 fn uri_relative_ref_simd_and_query_encoding() {
     let (base, mut buf) = (b"https://example.com/a/b/c", [0u8; 256]);
     for (rel, exp) in [
-        (b"/very/long/segment/path/without/dots?alpha=1&beta=2#frag".as_slice(), Ok(b"https://example.com/very/long/segment/path/without/dots?alpha=1&beta=2".as_slice())),
+        (b"/very/long/segment/path/without/dots?alpha=1&beta=2#frag".as_slice(), Ok(b"https://example.com/very/long/segment/path/without/dots?alpha=1&beta=2#frag".as_slice())),
         (b"/very/long/segment/../normalized/path?dot=a.b/../c", Ok(b"https://example.com/very/long/normalized/path?dot=a.b/../c")),
         (b"/aaaaaaaaaaaaaaaa\0b", Err(UriResolveError::EmbeddedNul)),
     ] {

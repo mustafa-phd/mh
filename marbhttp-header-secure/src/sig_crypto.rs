@@ -996,6 +996,12 @@ mod ed25519_impl {
             }
             acc
         }
+        /// Returns `true` iff `self` lies in the 8-torsion subgroup (`[8]self == identity`).
+        #[inline]
+        fn is_small_order(self) -> bool {
+            let p8 = self.double_no_t().double_no_t().double_no_t();
+            ct_eq(&p8.x.to_bytes(), &[0u8; 32]) & ct_eq(&p8.y.sub(p8.z).to_bytes(), &[0u8; 32])
+        }
         /// Strict RFC 8032 §5.1.3 point decompression.
         fn from_bytes(bytes: &[u8; 32]) -> Option<Self> {
             let (y, sign) = Fe::from_compressed_y(bytes)?;
@@ -1201,9 +1207,11 @@ mod ed25519_impl {
         let Some(a_point) = Point::from_bytes(public_key) else {
             return false;
         };
+        crate::ret_if!(a_point.is_small_order(), false);
         let Some(r_point) = Point::from_bytes(&r_bytes) else {
             return false;
         };
+        crate::ret_if!(r_point.is_small_order(), false);
         let mut k_hash = Sha512::new();
         k_hash.update(&r_bytes);
         k_hash.update(public_key);

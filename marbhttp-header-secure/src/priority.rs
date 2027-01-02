@@ -643,6 +643,38 @@ pub mod sfv {
         Some((key, member))
     }
     #[inline]
+    fn write_display_string<const TRUSTED: bool>(s: &[u8], out: &mut dyn ByteSink) -> Result<(), SfvError> {
+        if !TRUSTED {
+            ensure!(is_valid_display_string(s), SfvError::InvalidValue);
+        }
+        let Some(first_pct) = _swar::find_byte_swar(s, b'%') else {
+            return write_wrapped(b"%\"", s, b'"', out);
+        };
+        out.try_extend_from_slice(b"%\"")?;
+        out.try_extend_from_slice(&s[..first_pct])?;
+        let mut i = first_pct;
+        while i < s.len() {
+            let Some(rel) = _swar::find_byte_swar(&s[i..], b'%') else {
+                out.try_extend_from_slice(&s[i..])?;
+                break;
+            };
+            if rel > 0 {
+                out.try_extend_from_slice(&s[i..i + rel])?;
+            }
+            let pct = i + rel;
+            let [h0, h1] = *s.get(pct + 1..pct + 3).and_then(<[u8]>::first_chunk::<2>).ok_or(SfvError::InvalidValue)?;
+            let (n0, n1) = (lower_hex_nibble(h0).ok_or(SfvError::InvalidValue)?, lower_hex_nibble(h1).ok_or(SfvError::InvalidValue)?);
+            let b = (n0 << 4) | n1;
+            if (0x20..=0x7e).contains(&b) && b != b'%' && b != b'"' {
+                out.try_push(b)?;
+            } else {
+                out.try_extend_from_slice(&s[pct..pct + 3])?;
+            }
+            i = pct + 3;
+        }
+        Ok(out.try_push(b'"')?)
+    }
+    #[inline]
     fn write_bare_item_impl<const TRUSTED: bool>(bare: BareItem<'_>, out: &mut dyn ByteSink) -> Result<(), SfvError> {
         match bare {
             BareItem::Integer(n) => {
@@ -704,12 +736,7 @@ pub mod sfv {
                 out.try_push(b'@')?;
                 write_i64_sink(n, out)?;
             }
-            BareItem::DisplayString(s) => {
-                if !TRUSTED {
-                    ensure!(is_valid_display_string(s), SfvError::InvalidValue);
-                }
-                write_wrapped(b"%\"", s, b'"', out)?;
-            }
+            BareItem::DisplayString(s) => write_display_string::<TRUSTED>(s, out)?,
         }
         Ok(())
     }
