@@ -251,7 +251,7 @@ def_avx512_uri_fn!(full #[inline(never)] ; pub(crate) unsafe fn parse_byte_range
     }
 });
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[inline(always)]
+#[inline]
 pub(crate) fn parse_byte_ranges_fast(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -376,7 +376,7 @@ def_avx512_uri_fn!(base #[inline] ; pub(crate) unsafe fn scan_reason_fast_avx512
     finish_reason_mask(buf, rs, mask)
 });
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
+#[inline]
 pub fn scan_reason_fast_sse2(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     if allow_sse2_fast() && rs + 16 <= buf.len() {
         // SAFETY: SSE2 is baseline on x86_64; `rs + 16 <= buf.len()`.
@@ -395,7 +395,7 @@ def_neon_fn!(inline pub(crate) unsafe fn scan_reason_fast_neon(buf: &[u8], rs: u
     };
     finish_reason_mask(buf, rs, if nm == 0 { 0 } else { 1u64 << (nm.trailing_zeros() >> 2) })
 });
-#[inline(always)]
+#[inline]
 pub(crate) fn scan_reason_fast_baseline(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -414,7 +414,7 @@ pub(crate) fn scan_reason_fast_baseline(buf: &[u8], rs: usize) -> Option<(Span, 
 }
 /// # Safety
 /// CPU must support AVX2+BMI1+BMI2 and all buffer offsets must stay in bounds.
-#[inline(always)]
+#[inline]
 pub(crate) unsafe fn scan_reason_fast_tier<const ASSUME_AVX2: bool>(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     #[cfg(target_arch = "x86_64")]
     if ASSUME_AVX2 && rs + 32 <= buf.len() {
@@ -423,7 +423,7 @@ pub(crate) unsafe fn scan_reason_fast_tier<const ASSUME_AVX2: bool>(buf: &[u8], 
     }
     scan_reason_fast_baseline(buf, rs)
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn scan_reason_fast(buf: &[u8], rs: usize) -> Option<(Span, usize, bool)> {
     #[cfg(target_arch = "x86_64")]
     if rs < buf.len() {
@@ -590,7 +590,7 @@ def_avx512_uri_fn!(base #[inline] ; pub(crate) unsafe fn host_valid_fast_avx512(
         (bh as u32, dm as u32)
     })
 });
-#[inline(always)]
+#[inline]
 pub(crate) fn host_valid_fast(buf: &[u8], hs: Span) -> bool {
     #[cfg(target_arch = "x86_64")]
     if try_x86_64_simd!(

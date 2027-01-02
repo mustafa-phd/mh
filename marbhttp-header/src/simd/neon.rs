@@ -106,6 +106,10 @@ def_neon_fn!(inline pub(crate) unsafe fn neon_scan_value_with_consts(buf: &[u8],
     }
     crate::scalar::swar_value_scan_inner::<false>(buf, sp)
 });
+def_neon_fn!(inline unsafe fn neon_alnum_dash_len(ptr: *const u8, off: usize, lo_tbl: uint8x16_t, hi_tbl: uint8x16_t, m0f: uint8x16_t, zero: uint8x16_t) -> usize {
+    // SAFETY: NEON is enabled and `ptr.add(off)` is valid for 16 bytes.
+    unsafe { (neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(off)))).trailing_zeros() >> 2) as usize }
+});
 def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: HeaderOut<'b>, const FUSED: bool, const IS_RESP: bool>(
     buf: &'b [u8], hs: usize, hstart: *mut H, hend: *mut H,
 ) -> Result<(usize, usize, u64), (usize, usize, u64)> {
@@ -145,18 +149,18 @@ def_neon_fn!(inline pub(crate) unsafe fn parse_headers_neon_ctl_core<'b, H: Head
                             if n0 < rem_d {
                                 n0
                             } else if line_start + 16 <= tot {
-                                (neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(line_start)))).trailing_zeros() >> 2) as usize
+                                neon_alnum_dash_len(ptr, line_start, lo_tbl, hi_tbl, m0f, zero)
                             } else {
                                 break 'main;
                             }
                         } else if line_start + 16 <= tot {
-                            (neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(line_start)))).trailing_zeros() >> 2) as usize
+                            neon_alnum_dash_len(ptr, line_start, lo_tbl, hi_tbl, m0f, zero)
                         } else {
                             let (toff, tsh) = (tot - 16, line_start - (tot - 16));
                             ((neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(toff)))) >> (tsh << 2)).trailing_zeros() >> 2) as usize
                         };
                         if nlen == 16 && line_start + 32 <= tot {
-                            nlen += (neon_nibble_mask(nibble_lut_bad_neon(lo_tbl, hi_tbl, m0f, zero, vld1q_u8(ptr.add(line_start + 16)))).trailing_zeros() >> 2) as usize;
+                            nlen += neon_alnum_dash_len(ptr, line_start + 16, lo_tbl, hi_tbl, m0f, zero);
                         }
                         let cp = line_start + nlen;
                         if nlen.wrapping_sub(1) >= 31 || cp + 2 >= at {

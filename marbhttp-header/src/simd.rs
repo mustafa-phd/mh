@@ -624,7 +624,7 @@ mod safe_plan {
             *o = tmp;
             r
         }
-        #[inline(always)]
+        #[inline]
         pub(crate) fn finish_native_req_ctl(
             b: &[u8], o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], (mlen, pe, ver, prev): (usize, usize, u8, usize), res: Result<(usize, usize), (usize, usize)>,
         ) -> Result<usize, Error> {
@@ -636,7 +636,7 @@ mod safe_plan {
                 Err(bail) => call_head(o, |h| parse_native_long_bail(b, h, headers, prev, bail, |x, hs, cnt| finish_native_req(x, hs, mlen, pe, ver, prev, cnt), crate::span::reset_request_head)),
             }
         }
-        #[inline(always)]
+        #[inline]
         pub(crate) fn finish_secure_native_req_ctl(
             pre: &[u8], headers: &mut [MaybeUninit<Header>], count: &mut usize, (mlen, pe, ver, host0_valid): (usize, usize, u8, bool), res: Result<(usize, usize, u64), (usize, usize, u64)>,
         ) -> (u64, u64) {
@@ -649,7 +649,7 @@ mod safe_plan {
                 Err(bail) => super::super::parse_secure_native_bail::<false>(pre, headers, count, bail).map_or((0, 0), |(end, cnt, sec_mask)| (pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid), sec_mask)),
             }
         }
-        #[inline(always)]
+        #[inline]
         pub(crate) fn parse_compat_with_line<'b, H, Extra, const RESTORE_ON_ERR: bool>(
             buf: &'b [u8], out: &mut H, headers: &mut [MaybeUninit<crate::Header<'b>>], parse_line: impl FnOnce(&'b [u8], &mut H) -> Result<(usize, Extra), Error>,
             parse_hdrs: impl FnOnce(&'b [u8], usize, &mut [MaybeUninit<crate::Header<'b>>]) -> Result<(usize, usize), (Error, usize)>, set_count: fn(&mut H, usize), reset: fn(&mut H),
@@ -805,7 +805,7 @@ mod safe_plan {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     mod x64_neon_plan {
         use super::*;
-        #[inline(always)]
+        #[inline]
         pub(crate) fn host_valid_from_masks(buf: &[u8], off: usize, len: usize, bh: u32, mut dm: u32) -> bool {
             let mut hlen = len;
             if bh != 0 {
@@ -827,7 +827,7 @@ mod safe_plan {
             let last_off = if dm == 0 { 0 } else { 32 - dm.leading_zeros() as usize };
             !buf[off + last_off].is_ascii_digit() || (!had_tdot && rlen <= 15 && dm.count_ones() == 3 && buf[off].is_ascii_digit() && marbhttp_header_secure::uri::_fast_canonical_ipv4(&buf[off..off + rlen]))
         }
-        #[inline(always)]
+        #[inline]
         pub(crate) fn finish_request_resume_fresh(
             o: &mut RequestHead, headers: &mut [Header], (ms, ps, ver): (Span, Span, u8), prev: usize, c: &mut ParseCursor, res: Result<(usize, usize), (usize, usize)>,
         ) -> Option<Result<usize, Error>> {
@@ -844,7 +844,7 @@ mod safe_plan {
             }
             out
         }
-        #[inline(always)]
+        #[inline]
         pub(crate) fn finish_headers_resume_ctl(c: &mut ParseCursor, cnt: usize, res: Result<(usize, usize), (usize, usize)>) -> Option<usize> {
             match res {
                 Ok((end, more)) => {
@@ -858,17 +858,6 @@ mod safe_plan {
                     None
                 }
             }
-        }
-        #[inline(always)]
-        pub(crate) fn with_req_head_resume<const N: usize>(
-            o: &mut crate::span::RequestN<N>, c: &mut ParseCursor, f: impl FnOnce(&mut RequestHead, &mut [Header], &mut ParseCursor) -> Option<Result<usize, Error>>,
-        ) -> Option<Result<usize, Error>> {
-            let mut h = RequestHead { count: o.count.min(N), ..RequestHead::default() };
-            let res = f(&mut h, &mut o.headers, c);
-            if res.is_some() || c.offset != 0 {
-                (o.method, o.path, o.version, o.count) = (h.method, h.path, h.version, h.count);
-            }
-            res
         }
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

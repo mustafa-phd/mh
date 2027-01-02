@@ -161,7 +161,7 @@ pub(crate) fn swar_name_scan(buf: &[u8], pos: usize) -> SwarNameScan {
         _ => SwarNameScan::Invalid,
     }
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn swar_name_scan_track_us(buf: &[u8], pos: usize) -> (SwarNameScan, bool) {
     let scan = swar_name_scan(buf, pos);
     let end = match scan {
@@ -315,7 +315,7 @@ pub(crate) enum PartialHeaders {
     Incomplete(usize, usize),
     TooManyHeaders(usize, usize),
 }
-#[inline(always)]
+#[inline]
 fn swar_scan_header_line<const RELAXED: bool>(buf: &[u8], pos: usize) -> Result<(Span, Span, usize), Error> {
     let cp = match swar_name_scan(buf, pos) {
         SwarNameScan::Colon(c) if c > pos => c,
@@ -370,7 +370,7 @@ pub(crate) fn swar_eol_mask(c: u64) -> u64 {
 pub(crate) fn pack_swar_bits(m: u64) -> u64 {
     (m.wrapping_mul(0x0002_0408_1020_4081) >> 56) & 0xFF
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn blank_search_scalar_tail(buf: &[u8], mut j: usize) -> Option<usize> {
     let tot = buf.len();
     while j < tot {
@@ -454,7 +454,7 @@ pub(crate) fn find_colon_or_eol_swar_slice(buf: &[u8], start: usize, end: usize)
     let at = buf[p..end].iter().position(|&b| matches!(b, b':' | b'\r' | b'\n')).map_or(end, |i| p + i);
     (at, at < end && buf[at] == b':')
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn check_candidates(buf: &[u8], base: usize, mut cand: u64, he: usize, name: &[u8], lf: u8, lt: u8) -> Option<usize> {
     let nlen = name.len();
     while cand != 0 {
@@ -519,7 +519,7 @@ pub(crate) fn ipv6_struct_valid(col: u64, n: usize) -> bool {
     ((dc & (dc >> 1)) | (dc & dc.wrapping_sub(1)) | (h2 & (h2 >> 2) & (hex >> 4)) | ((col & 1) & !(col >> 1)) | (((col >> (n - 1)) & 1) & !(col >> (n - 2))) | u64::from(if dc != 0 { groups >= 8 } else { groups != 8 }))
         == 0
 }
-#[inline(always)]
+#[inline]
 pub(crate) fn parse_abs_port_after_host(ps: &[u8], end: usize) -> Option<(Option<u16>, usize)> {
     match ps.get(end).copied() {
         None | Some(b'/' | b'?') => Some((None, end)),

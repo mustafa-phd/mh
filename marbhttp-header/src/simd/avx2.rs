@@ -883,23 +883,33 @@ pub(crate) mod avx2_only {
             ok
         }
     });
+    macro_rules! scan_hdr_name_16 {
+        ($ptr:expr, $ls:expr, $lo:expr, $hi:expr, $m0f:expr, $zero:expr) => {
+            _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!($lo, $hi, $m0f, _mm_loadu_si128($ptr.add($ls).cast())), $zero)) as u32
+        };
+    }
+    /// # Safety
+    /// Caller must ensure `ls + n + 2 < eol` implies `ls + n + 2 < total` and `ptr` is valid up to `eol`.
+    #[inline(always)]
+    unsafe fn check_hdr_tail_colon(ptr: *const u8, ls: usize, n: usize, eol: usize) -> Option<usize> {
+        let cp = ls + n;
+        // SAFETY: `cp + 2 < eol` bounds the unaligned `u16` at `cp` and byte at `cp + 2`.
+        unsafe { (n.wrapping_sub(1) < 31 && cp + 2 < eol && read_unaligned_ptr::<u16>(ptr, cp).to_le() == u16::from_le_bytes(*b": ") && *ptr.add(cp + 2) != b' ').then_some(cp) }
+    }
     def_avx2_fn!(inline_always unsafe fn parse_single_hdr_tail_avx2<'b, H: HeaderOut<'b>>(ptr: *const u8, total: usize, ls: usize, eol: usize, dst: *mut H) -> Option<usize> {
         // SAFETY: Caller verified AVX2+BMI1+BMI2, `32 <= total`, `ls < eol <= total`, and `dst` is valid for 1 write.
         unsafe {
             let m = if ls + 16 <= total {
                 let (lo, hi) = (_mm_load_si128(ALNUM_DASH_LO.as_ptr().cast()), _mm_load_si128(ALNUM_DASH_HI.as_ptr().cast()));
-                _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(lo, hi, _mm_set1_epi8(0x0f), _mm_loadu_si128(ptr.add(ls).cast())), _mm_setzero_si128())) as u32
+                scan_hdr_name_16!(ptr, ls, lo, hi, _mm_set1_epi8(0x0f), _mm_setzero_si128())
             } else { 0 };
             let n = if m != 0 { m } else {
                 let (off, sh) = hdr_tail_window_32(total, ls);
                 alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off).cast())) >> sh
             }.trailing_zeros() as usize;
-            let cp = ls + n;
-            if n.wrapping_sub(1) < 31 && cp + 2 < eol && read_unaligned_ptr::<u16>(ptr, cp).to_le() == u16::from_le_bytes(*b": ") && *ptr.add(cp + 2) != b' ' {
-                H::write_at(dst, ptr, ls, cp, cp + 2, eol);
-                return Some(n);
-            }
-            None
+            let cp = check_hdr_tail_colon(ptr, ls, n, eol)?;
+            H::write_at(dst, ptr, ls, cp, cp + 2, eol);
+            Some(n)
         }
     });
     def_avx2_fn!(inline_always unsafe fn finish_req_2hdr_avx2<'b, H: HeaderOut<'b>, const SECURE: bool>(
@@ -970,24 +980,15 @@ pub(crate) mod avx2_only {
                     let (n1, n2) = if ls2 + 16 <= total {
                         let (m0f, zero, lo_tbl, hi_tbl) =
                             (_mm_set1_epi8(0x0f), _mm_setzero_si128(), _mm_load_si128(ALNUM_DASH_LO.as_ptr().cast()), _mm_load_si128(ALNUM_DASH_HI.as_ptr().cast()));
-                        let m1 = _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(lo_tbl, hi_tbl, m0f, _mm_loadu_si128(ptr.add(ls1).cast())), zero)) as u32;
-                        let m2 = _mm_movemask_epi8(_mm_cmpeq_epi8(nibble_and_128!(lo_tbl, hi_tbl, m0f, _mm_loadu_si128(ptr.add(ls2).cast())), zero)) as u32;
+                        let (m1, m2) = (scan_hdr_name_16!(ptr, ls1, lo_tbl, hi_tbl, m0f, zero), scan_hdr_name_16!(ptr, ls2, lo_tbl, hi_tbl, m0f, zero));
                         if m1 == 0 || m2 == 0 { return None; }
                         (m1.trailing_zeros() as usize, m2.trailing_zeros() as usize)
                     } else {
                         let ((off1, sh1), (off2, sh2)) = (hdr_tail_window_32(total, ls1), hdr_tail_window_32(total, ls2));
                         ((alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off1).cast())) >> sh1).trailing_zeros() as usize, (alnum_dash_mask_256(_mm256_loadu_si256(ptr.add(off2).cast())) >> sh2).trailing_zeros() as usize)
                     };
-                    let (cp1, cp2) = (ls1 + n1, ls2 + n2);
-                    let colon_sp = u16::from_le_bytes(*b": ");
-                    if n1.wrapping_sub(1) < 31
-                        && n2.wrapping_sub(1) < 31
-                        && cp1 + 2 < eol1
-                        && cp2 + 2 < eol2
-                        && read_unaligned_ptr::<u16>(ptr, cp1).to_le() == colon_sp
-                        && read_unaligned_ptr::<u16>(ptr, cp2).to_le() == colon_sp
-                        && *ptr.add(cp1 + 2) != b' '
-                        && *ptr.add(cp2 + 2) != b' '
+                    if let Some(cp1) = check_hdr_tail_colon(ptr, ls1, n1, eol1)
+                        && let Some(cp2) = check_hdr_tail_colon(ptr, ls2, n2, eol2)
                     {
                         let (host_len, vs1, vs2) = (b0 - 6, cp1 + 2, cp2 + 2);
                         write_header_len(hstart, hs, 4, hs + 6, host_len);
@@ -1226,6 +1227,24 @@ pub(crate) mod avx2_only {
 #[cfg(target_arch = "x86_64")]
 pub(crate) use avx2_only::*;
 
+/// # Safety
+/// Caller must ensure SSE4.2 is enabled, `written > 0`, `line_start < b.len()`, and `hstart.add(written)..hend` is valid for writes.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(target_feature = "sse4.2"), target_feature(enable = "sse4.2"))]
+pub(crate) unsafe fn finish_ctl_or_sse42_tail<const FUSED: bool, const IS_RESP: bool>(
+    b: &[u8], line_start: usize, written: usize, sec_mask: u64, hstart: *mut Header, hend: *mut Header,
+) -> Result<(usize, usize, bool, usize, u64, bool), Error> {
+    // SAFETY: Caller verified SSE4.2, `written > 0`, `line_start < b.len()`, and `hstart.add(written)..hend` is valid.
+    let (end, more, tail_crlf, us_more, tail_sec, tail_ok) = unsafe { sse42_parse_headers_into::<FUSED, IS_RESP>(b, line_start, uninit_headers_from_raw(hstart.add(written), hend)) }?;
+    let cnt = written + more;
+    if !FUSED {
+        return Ok((end, cnt, true, cnt, 0, false));
+    }
+    let (us_idx, ok) = (if us_more == more { cnt } else { written + us_more }, tail_ok && cnt <= 64);
+    Ok((end, cnt, tail_crlf, us_idx, if ok { sec_mask | if written < 64 { tail_sec << written } else { 0 } } else { 0 }, ok))
+}
 #[cfg(target_arch = "x86_64")]
 macro_rules! ctl_or_sse42_headers_body {
     ($core_fn:ident, $b:expr, $pos:expr, $hstart:expr, $hend:expr) => {{
@@ -1243,14 +1262,7 @@ macro_rules! ctl_or_sse42_headers_body {
             match r {
                 Ok((end, cnt, sec_mask)) => return Ok((end, cnt, true, cnt, if FUSED { sec_mask } else { 0 }, FUSED && cnt <= 64)),
                 Err((line_start, written, sec_mask)) if written > 0 && line_start < $b.len() => {
-                    return sse42_parse_headers_into::<FUSED, IS_RESP>($b, line_start, uninit_headers_from_raw($hstart.add(written), $hend)).map(|(end, more, tail_crlf, us_more, tail_sec, tail_ok)| {
-                        let cnt = written + more;
-                        if !FUSED {
-                            return (end, cnt, true, cnt, 0, false);
-                        }
-                        let (us_idx, ok) = (if us_more == more { cnt } else { written + us_more }, tail_ok && cnt <= 64);
-                        (end, cnt, tail_crlf, us_idx, if ok { sec_mask | if written < 64 { tail_sec << written } else { 0 } } else { 0 }, ok)
-                    });
+                    return finish_ctl_or_sse42_tail::<FUSED, IS_RESP>($b, line_start, written, sec_mask, $hstart, $hend);
                 }
                 Err(_) => {}
             }
