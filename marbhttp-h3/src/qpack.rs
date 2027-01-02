@@ -404,6 +404,17 @@ impl FastCacheMeta {
         let n = a.len();
         ret_if!(n != b.len(), false);
         if n >= 64 {
+            if n <= 128
+                && let (Some(a0), Some(b0), Some(a1), Some(b1)) = (a.first_chunk::<64>(), b.first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>())
+            {
+                return (a0 == b0) & (a1 == b1);
+            }
+            if n <= 192
+                && let (Some(a0), Some(b0), Some(a1), Some(b1), Some(a2), Some(b2)) =
+                    (a.first_chunk::<64>(), b.first_chunk::<64>(), a[64..].first_chunk::<64>(), b[64..].first_chunk::<64>(), a.last_chunk::<64>(), b.last_chunk::<64>())
+            {
+                return (a0 == b0) & (a1 == b1) & (a2 == b2);
+            }
             return a == b;
         }
         if let (Some(a32), Some(b32), Some(al), Some(bl)) = (a.first_chunk::<32>(), b.first_chunk::<32>(), a.last_chunk::<32>(), b.last_chunk::<32>()) {
