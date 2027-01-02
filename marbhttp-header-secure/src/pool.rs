@@ -609,12 +609,6 @@ impl<T> ConnectionPool<T> {
         }
         Some(cur)
     }
-    fn reheap_mux(&mut self, id: MuxConnId) {
-        let Some((bucket_slot, pos)) = self.mux_conns.get(id.0).map(|e| (e.bucket_slot, e.bucket_heap_pos)) else {
-            return;
-        };
-        self.reheap_mux_at(id, bucket_slot, pos);
-    }
     #[inline]
     fn select_mux_in_slot(&self, slot: u32, _origin: &OriginKey) -> Option<MuxConnId> {
         let bucket = self.buckets.get(slot)?;
@@ -1097,25 +1091,28 @@ impl<T> ConnectionPool<T> {
         let bucket = self.coalesce_index.find_by(h, |&slot| buckets.get(slot).is_some_and(|b| b.origin.as_ref_key() == origin))?;
         Some((bucket, self.coalesce_index.vals[bucket]))
     }
-    fn insert_coalesce_id_parts(coalesce_index: &mut KeyValTable<u32>, coalesce_buckets: &mut IndexedSlab<CoalesceBucket>, origin: OriginKey, id: MuxConnId) {
-        let oref = origin.as_ref_key();
+    fn insert_coalesce_id_parts(coalesce_index: &mut KeyValTable<u32>, coalesce_buckets: &mut IndexedSlab<CoalesceBucket>, oref: OriginKeyRef<'_>, make_origin: impl FnOnce() -> OriginKey, id: MuxConnId) {
         let seed = coalesce_index.ensure_seed();
         let h = hash_origin_ref(oref, seed);
         let (bucket, existed) = coalesce_index.probe_or_grow_fill(h, u32::MAX, |&slot| coalesce_buckets.get(slot).is_some_and(|b| b.origin.as_ref_key() == oref));
         if existed {
             let slot = coalesce_index.vals[bucket];
-            if let Some(cb) = coalesce_buckets.get_mut(slot)
-                && !cb.pos.contains_key(id.0)
-            {
-                let idx = cb.ids.len() as u32;
-                cb.ids.push(id);
-                cb.pos.insert(id.0, idx);
+            if let Some(cb) = coalesce_buckets.get_mut(slot) {
+                let mut inserted = false;
+                let next_idx = cb.ids.len() as u32;
+                cb.pos.get_or_insert_with(id.0, || {
+                    inserted = true;
+                    next_idx
+                });
+                if inserted {
+                    cb.ids.push(id);
+                }
             }
             return;
         }
         let mut pos = IntMap::with_seed(seed);
         pos.insert(id.0, 0);
-        let slot = coalesce_buckets.alloc(CoalesceBucket { origin, ids: alloc::vec![id], pos });
+        let slot = coalesce_buckets.alloc(CoalesceBucket { origin: make_origin(), ids: alloc::vec![id], pos });
         (coalesce_index.keys[bucket], coalesce_index.vals[bucket], coalesce_index.len) = (h, slot, coalesce_index.len + 1);
     }
     fn remove_coalesce_id(&mut self, origin: &OriginKey, id: MuxConnId) {
@@ -1208,13 +1205,6 @@ impl<T> ConnectionPool<T> {
         Self::heap_sift_down(&mut bucket.mux_heap, &mut self.mux_conns, new_pos);
     }
     #[inline]
-    fn reheap_mux_at(&mut self, id: MuxConnId, bucket_slot: u32, pos: usize) {
-        let Some(bucket) = self.buckets.get(bucket_slot) else {
-            return;
-        };
-        let updated = self.mux_conns.get(id.0).map_or(MuxHeapEntry { id, unavailable: true, active_streams: usize::MAX }, |e| e.heap_entry(id, bucket.key.origin()));
-        self.reheap_mux_with(id, bucket_slot, pos, updated);
-    }
     fn pick_least_loaded_mux(&self, ids: &[MuxConnId], origin: &OriginKey, mut filter: impl FnMut(&MuxEntry<T>) -> bool) -> Option<MuxConnId> {
         let mut best: Option<(MuxConnId, usize)> = None;
         for &id in ids {
@@ -1361,7 +1351,7 @@ impl<T> ConnectionPool<T> {
         };
         self.mux_conns.insert(id.0, entry);
         if heap_pos > 0 {
-            self.reheap_mux_at(id, bucket_slot, heap_pos);
+            self.reheap_mux_with(id, bucket_slot, heap_pos, init_heap_entry);
         }
         self.total_active_streams = self.total_active_streams.saturating_add(initial_streams);
         if initial_streams == 0 {
@@ -1489,11 +1479,12 @@ impl<T> ConnectionPool<T> {
         for origin in origins {
             crate::brk_if!(entry.coalesced_origins.len() >= max_per_conn || self.total_coalesced_entries >= max_total);
             if origin.scheme() == b"https" && entry.coalesced_origins.insert_with(origin.as_ref_key(), || origin.clone()) {
-                Self::insert_coalesce_id_parts(&mut self.coalesce_index, &mut self.coalesce_buckets, origin.clone(), id);
+                Self::insert_coalesce_id_parts(&mut self.coalesce_index, &mut self.coalesce_buckets, origin.as_ref_key(), || origin.clone(), id);
                 self.total_coalesced_entries += 1;
             }
         }
-        self.reheap_mux(id);
+        let (bucket_slot, pos, updated) = (entry.bucket_slot, entry.bucket_heap_pos, mux_heap_entry(&self.buckets, id, entry));
+        self.reheap_mux_with(id, bucket_slot, pos, updated);
         true
     }
     /// Parses an RFC 8336 (HTTP/2) or RFC 9412 (HTTP/3) `ORIGIN` frame payload and updates the Origin Set for HTTPS multiplexed connection `id`.
@@ -1531,7 +1522,7 @@ impl<T> ConnectionPool<T> {
                     continue;
                 };
                 if let Some(inserted) = entry.coalesced_origins.insert_ref(origin_ref) {
-                    Self::insert_coalesce_id_parts(&mut self.coalesce_index, &mut self.coalesce_buckets, inserted.clone(), id);
+                    Self::insert_coalesce_id_parts(&mut self.coalesce_index, &mut self.coalesce_buckets, inserted.as_ref_key(), || inserted.clone(), id);
                     self.total_coalesced_entries += 1;
                     added += 1;
                     remaining -= 1;
