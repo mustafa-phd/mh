@@ -1,37 +1,22 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.web_security_cache_contracts.crate.given use
-    w12e_wsc_cache_understood_status_bitmask_exec-given,
-    w12e_wsc_cache_request_directives_gate_exec-given,
-    w12e_wsc_cdn_decoded_eq_percent_compare_exec-given,
-    w12e_wsc_cdn_cache_control_encode_into_slice-given,
-    w12e_wsc_proxy_status_sfv_token_validate_exec-given,
-    w12e_wsc_proxy_status_entry_encode_into_slice-given,
-    w12e_wsc_pool_mux_heap_capacity_scan_exec-given,
-    w12e_wsc_pool_key_sni_alpn_proxy_match_exec-given,
-    w12e_wsc_csp_directive_list_audit_exec-given,
-    w12e_wsc_hsts_directives_parse_exec-given,
-    w12e_wsc_cors_origin_exact_match_exec-given,
-    w12e_wsc_cdn_cache_status_forward_parse_exec-given,
-    w12e_wsc_pool_idle_global_evict_batch_exec-given,
-    w12e_wsc_cache_key_canonical_encode_into_slice-given
-from Rattle.web_security_cache_contracts.crate.given use
-    w12_wsc_cache_heuristic_status_and_age_exec-given,
-    w12_wsc_cache_vary_fields_normalize_into_slice-given,
-    w12_wsc_cdn_cache_control_parse_exec-given,
-    w12_wsc_cdn_no_vary_search_filter_into_slice-given,
-    w12_wsc_cdn_cache_status_encode_into_slice-given,
-    w12_wsc_proxy_status_str_param_encode_into_slice-given,
-    w12_wsc_proxy_status_error_hash_scan_exec-given,
-    w12_wsc_proxy_status_entries_bound_scan_exec-given,
-    w12_wsc_pool_key_origin_hash_eq_exec-given,
-    w12_wsc_pool_proto_preference_and_evict_exec-given,
-    w12_wsc_cache_revalidation_etag_match_exec-given,
-    w12_wsc_cache_expires_parts_epoch_exec-given
-
-from Rattle.web_security_cache_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
 
 from Rattle.web_security_cache_contracts.crate.given use
+    wsc_f10_cache_vary_fields_status_mask_expires_fsm_loop-given,
+    wsc_f10_cdn_cache_nvs_rules_query_params_fsm_loop-given,
+    wsc_f10_compression_dict_match_dest_dot_seg_fsm_loop-given,
+    wsc_f10_cors_comma_tok_forwarded_ext_bounds_fsm_loop-given,
+    wsc_f10_pool_idle_bucket_mux_link_tls_fsm_loop-given,
+    wsc_f10_pool_single_probe_origin_key_hash_fsm_loop-given,
+    wsc_f10_proxy_status_sfv_err_hash_str_param_fsm_loop-given,
+    wsc_f10_proxy_status_sfv_list_entry_param_bounds_fsm_loop-given,
+    wsc_f9_altsvc_encode_entries_dyn_iter_fsm_loop-given,
+    wsc_f9_altsvc_scan_entry_origin_key_fsm_loop-given,
+    wsc_f9_cache_heuristic_status_method_fsm_loop-given,
+    wsc_f9_cache_request_response_revalidation_fsm_loop-given,
+    wsc_f9_cors_known_header_mask_methods_fsm_loop-given,
+    wsc_f9_cors_origin_method_mask_headers_fsm_loop-given,
+    wsc_f9_csp_directive_keyword_hash_source_fsm_loop-given,
     cache_control_normalize_directives_into_slice-given, wsc_f8_transcode_integrity_digest_plan_fsm_loop-given,
     wsc_f8_transcode_weaken_etag_qvalue_fsm_loop-given,
     wsc_f8_csp_directive_source_wire_fsm_loop-given,
@@ -74,6 +59,34 @@ from Rattle.web_security_cache_contracts.specs use
     valid_csp_name_spec
 from RattleGenerated.Prelude use Some, drop, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
+from Rattle.web_security_cache_contracts.crate.given use
+    w12e_wsc_cache_understood_status_bitmask_exec-given,
+    w12e_wsc_cache_request_directives_gate_exec-given,
+    w12e_wsc_cdn_decoded_eq_percent_compare_exec-given,
+    w12e_wsc_cdn_cache_control_encode_into_slice-given,
+    w12e_wsc_proxy_status_sfv_token_validate_exec-given,
+    w12e_wsc_proxy_status_entry_encode_into_slice-given,
+    w12e_wsc_pool_mux_heap_capacity_scan_exec-given,
+    w12e_wsc_pool_key_sni_alpn_proxy_match_exec-given,
+    w12e_wsc_csp_directive_list_audit_exec-given,
+    w12e_wsc_hsts_directives_parse_exec-given,
+    w12e_wsc_cors_origin_exact_match_exec-given,
+    w12e_wsc_cdn_cache_status_forward_parse_exec-given,
+    w12e_wsc_pool_idle_global_evict_batch_exec-given,
+    w12e_wsc_cache_key_canonical_encode_into_slice-given
+from Rattle.web_security_cache_contracts.crate.given use
+    w12_wsc_cache_heuristic_status_and_age_exec-given,
+    w12_wsc_cache_vary_fields_normalize_into_slice-given,
+    w12_wsc_cdn_cache_control_parse_exec-given,
+    w12_wsc_cdn_no_vary_search_filter_into_slice-given,
+    w12_wsc_cdn_cache_status_encode_into_slice-given,
+    w12_wsc_proxy_status_str_param_encode_into_slice-given,
+    w12_wsc_proxy_status_error_hash_scan_exec-given,
+    w12_wsc_proxy_status_entries_bound_scan_exec-given,
+    w12_wsc_pool_key_origin_hash_eq_exec-given,
+    w12_wsc_pool_proto_preference_and_evict_exec-given,
+    w12_wsc_cache_revalidation_etag_match_exec-given,
+    w12_wsc_cache_expires_parts_epoch_exec-given
 
 abbrev pub validate_csp_wire_slice {𝓁} : validate_csp_wire_slice-given {𝓁, _}
 validate_csp_wire_slice = record {
@@ -480,24 +493,95 @@ cache_control_normalize_directives_into_slice = record {
   cc_norm-measure = λ now. length now.src - now.pos;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub wsc_f10_cache_vary_fields_status_mask_expires_fsm_loop {𝓁} : wsc_f10_cache_vary_fields_status_mask_expires_fsm_loop-given {𝓁, _}
+wsc_f10_cache_vary_fields_status_mask_expires_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub wsc_f10_cdn_cache_nvs_rules_query_params_fsm_loop {𝓁} : wsc_f10_cdn_cache_nvs_rules_query_params_fsm_loop-given {𝓁, _}
+wsc_f10_cdn_cache_nvs_rules_query_params_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub wsc_f10_compression_dict_match_dest_dot_seg_fsm_loop {𝓁} : wsc_f10_compression_dict_match_dest_dot_seg_fsm_loop-given {𝓁, _}
+wsc_f10_compression_dict_match_dest_dot_seg_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
+abbrev pub wsc_f10_cors_comma_tok_forwarded_ext_bounds_fsm_loop {𝓁} : wsc_f10_cors_comma_tok_forwarded_ext_bounds_fsm_loop-given {𝓁, _}
+wsc_f10_cors_comma_tok_forwarded_ext_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f10_pool_idle_bucket_mux_link_tls_fsm_loop {𝓁} : wsc_f10_pool_idle_bucket_mux_link_tls_fsm_loop-given {𝓁, _}
+wsc_f10_pool_idle_bucket_mux_link_tls_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f10_pool_single_probe_origin_key_hash_fsm_loop {𝓁} : wsc_f10_pool_single_probe_origin_key_hash_fsm_loop-given {𝓁, _}
+wsc_f10_pool_single_probe_origin_key_hash_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f10_proxy_status_sfv_err_hash_str_param_fsm_loop {𝓁} : wsc_f10_proxy_status_sfv_err_hash_str_param_fsm_loop-given {𝓁, _}
+wsc_f10_proxy_status_sfv_err_hash_str_param_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f10_proxy_status_sfv_list_entry_param_bounds_fsm_loop {𝓁} : wsc_f10_proxy_status_sfv_list_entry_param_bounds_fsm_loop-given {𝓁, _}
+wsc_f10_proxy_status_sfv_list_entry_param_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f9_altsvc_encode_entries_dyn_iter_fsm_loop {𝓁} : wsc_f9_altsvc_encode_entries_dyn_iter_fsm_loop-given {𝓁, _}
+wsc_f9_altsvc_encode_entries_dyn_iter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f9_altsvc_scan_entry_origin_key_fsm_loop {𝓁} : wsc_f9_altsvc_scan_entry_origin_key_fsm_loop-given {𝓁, _}
+wsc_f9_altsvc_scan_entry_origin_key_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f9_cache_heuristic_status_method_fsm_loop {𝓁} : wsc_f9_cache_heuristic_status_method_fsm_loop-given {𝓁, _}
+wsc_f9_cache_heuristic_status_method_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f9_cache_request_response_revalidation_fsm_loop {𝓁} : wsc_f9_cache_request_response_revalidation_fsm_loop-given {𝓁, _}
+wsc_f9_cache_request_response_revalidation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f9_cors_known_header_mask_methods_fsm_loop {𝓁} : wsc_f9_cors_known_header_mask_methods_fsm_loop-given {𝓁, _}
+wsc_f9_cors_known_header_mask_methods_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f9_cors_origin_method_mask_headers_fsm_loop {𝓁} : wsc_f9_cors_origin_method_mask_headers_fsm_loop-given {𝓁, _}
+wsc_f9_cors_origin_method_mask_headers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub wsc_f9_csp_directive_keyword_hash_source_fsm_loop {𝓁} : wsc_f9_csp_directive_keyword_hash_source_fsm_loop-given {𝓁, _}
+wsc_f9_csp_directive_keyword_hash_source_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
 
 abbrev pub w12_wsc_cache_heuristic_status_and_age_exec {𝓁} : w12_wsc_cache_heuristic_status_and_age_exec-given {𝓁, _}
 w12_wsc_cache_heuristic_status_and_age_exec = record {

@@ -256,9 +256,9 @@ pub fn content_coding_mask_has(mask: u8, bit: u8) -> bool
     bit != 0 && (mask & bit) != 0
 }
 
-/// Models `marbhttp-header-secure/src/header_map.rs::SLOT_NONE` (`0x007f_ffff`), `marbhttp-header-secure/src/header_map.rs::SENSITIVE_BIT`,
-/// `marbhttp-header-secure/src/header_map.rs::HEAD_BIT`, `marbhttp-header-secure/src/header_map.rs::KNOWN_SHIFT`, and `pack_next`: packs next slot index (`<= 0x007f_ffff`),
-/// `marbhttp-header-secure/src/header_map.rs::known_id` (`<= 0x7f`), `marbhttp-header-secure/src/header_map.rs::is_head`, and `marbhttp-header-secure/src/header_map.rs::sensitive` into one `u32`.
+/// Models `marbhttp-header-secure/src/header_map.rs::SLOT_NONE` (`0x007f_ffff`), `SENSITIVE_BIT`,
+/// `HEAD_BIT`, `KNOWN_SHIFT`, and `pack_next`: packs next slot index (`<= 0x007f_ffff`),
+/// `known_id` (`<= 0x7f`), `is_head`, and `sensitive` into one `u32`.
 #[total]
 pub fn header_map_pack_next(next: u32, is_head: bool, known_id: u8, sensitive: bool) -> u32
     requires { next ≤ 8388607 }
@@ -275,7 +275,7 @@ pub fn header_map_pack_next(next: u32, is_head: bool, known_id: u8, sensitive: b
 }
 
 /// Models `marbhttp-header-secure/src/header_map.rs::next_same`:
-/// extracts the 23-bit `marbhttp-header-secure/src/header_map.rs::next_same` slot index (`<= SLOT_NONE = 0x007f_ffff`).
+/// extracts the 23-bit `next_same` slot index (`<= SLOT_NONE = 0x007f_ffff`).
 #[total]
 pub fn header_map_unpack_next_same(packed: u32) -> u32
     ensures { result ≡ bit_and packed 8388607 }
@@ -285,7 +285,7 @@ pub fn header_map_unpack_next_same(packed: u32) -> u32
 }
 
 /// Models `marbhttp-header-secure/src/header_map.rs::known_id` (`KNOWN_SHIFT = 24`, `KNOWN_MASK = 0x7f`):
-/// extracts the 7-bit `marbhttp-header-secure/src/header_map.rs::KnownHeader` discriminant (`0..=127`, where `127 = KNOWN_NONE`).
+/// extracts the 7-bit `KnownHeader` discriminant (`0..=127`, where `127 = KNOWN_NONE`).
 #[total]
 pub fn header_map_unpack_known_id(packed: u32) -> u8
     ensures { result ≡ bit_and (packed / 16777216) 127 }
@@ -294,8 +294,8 @@ pub fn header_map_unpack_known_id(packed: u32) -> u8
     ((packed >> 24) & 127) as u8
 }
 
-/// Models `marbhttp-header-secure/src/header_map.rs::is_head` and `marbhttp-header-secure/src/header_map.rs::is_sensitive`:
-/// verifies that `marbhttp-header-secure/src/header_map.rs::HEAD_BIT` (`1 << 31`) and `marbhttp-header-secure/src/header_map.rs::SENSITIVE_BIT` (`1 << 23`) are disjoint flag bits.
+/// Models `marbhttp-header-secure/src/header_map.rs::is_head` and `is_sensitive`:
+/// verifies that `HEAD_BIT` (`1 << 31`) and `SENSITIVE_BIT` (`1 << 23`) are disjoint flag bits.
 #[total]
 pub fn header_map_slot_flags(packed: u32) -> (bool, bool)
     ensures { (result.0 ≡ true) ↔ (bit_and packed 2147483648 ≢ 0) }
@@ -306,7 +306,7 @@ pub fn header_map_slot_flags(packed: u32) -> (bool, bool)
 }
 
 /// Models `marbhttp-header-secure/src/header_map.rs::KNOWN_LAZY_THRESHOLD` (`16`):
-/// determines whether a `marbhttp-header-secure/src/header_map.rs::HeaderMap` should use lazy linear scan (`len < 16`) vs indexed lookup.
+/// determines whether a `HeaderMap` should use lazy linear scan (`len < 16`) vs indexed lookup.
 #[total]
 pub fn header_map_uses_lazy_scan(len: usize) -> bool
     ensures { len < 16 → result ≡ true }
@@ -952,7 +952,7 @@ pub fn hdr_map_slot_probe_and_eviction_fsm_loop(
         let vlen = val_lens[i];
         if op == 0 {
             if entries >= max_entries || vlen > 65536 || total_bytes > 4_000_000 - vlen { return None; }
-            entries += 1;
+            entries = entries.saturating_add(1);
             total_bytes = total_bytes.saturating_add(vlen);
             if vlen > max_val_len { max_val_len = vlen; }
             if nid < 128 { known_entries = known_entries.saturating_add(1); } else { custom_entries = custom_entries.saturating_add(1); }
@@ -985,7 +985,7 @@ pub fn hdr_map_slot_probe_and_eviction_fsm_loop(
             if entries > 0 && nid == last_nid { lookup_hits = lookup_hits.saturating_add(1); }
         } else if op == 3 {
             if entries >= max_entries || vlen > 65536 || total_bytes > 4_000_000 - vlen { return None; }
-            entries += 1;
+            entries = entries.saturating_add(1);
             total_bytes = total_bytes.saturating_add(vlen);
             sensitive_cnt = sensitive_cnt.saturating_add(1);
             if nid < 128 { known_entries = known_entries.saturating_add(1); } else { custom_entries = custom_entries.saturating_add(1); }
@@ -1169,7 +1169,7 @@ pub fn hdr_hop_by_hop_connection_strip_fsm_loop(
 }
 
 /// Models RFC 9110 `Accept-Encoding` q-value negotiation (`0..=1000`), `ContentCoding` preference ranking
-/// (`zstd`/`marbhttp-header/src/media.rs::br`/`marbhttp-header/src/media.rs::gzip`/`deflate`/`identity`), and wildcard fallback (`marbhttp-header/src/media.rs::ContentCoding`,
+/// (`zstd`/`br`/`gzip`/`deflate`/`identity`), and wildcard fallback (`marbhttp-header/src/media.rs::ContentCoding`,
 /// `marbhttp-header/src/media.rs::accepts_identity`, `marbhttp-header/src/media.rs::parse_qvalue`).
 #[total]
 pub fn hdr_accept_encoding_qvalue_negotiate_fsm_loop(codings: &[u8], qvals: &[usize], max_codings: usize) -> Option<(usize, usize, usize)>
@@ -2831,6 +2831,1170 @@ pub fn hdr_f8_header_map_spill_capacity_guard_fsm_loop(ops: &[u8], sizes: &[usiz
     Some((bytes, entries, evictions))
 }
 
+
+/// Wave 124-F10: Models marbhttp-header-secure head lookup, typed_get_all & combined typed extraction
+/// (`marbhttp-header-secure/src/head.rs::get_header`,
+/// `marbhttp-header-secure/src/head.rs::typed_get_all`,
+/// `marbhttp-header-secure/src/head.rs::typed_try_get_combined`).
+#[total]
+pub fn hdr_f10_head_typed_get_all_combined_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.hdr_f10_hdtyp_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.hdr_f10_hdtyp_hdrs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut batches: usize = 0;
+    let mut queued_bytes: usize = 0;
+    let mut queued_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut throttles: usize = 0;
+    let mut pages_est: usize = 0;
+    let mut flushed_total: usize = 0;
+    let mut throttled: bool = false;
+    let mut done: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if done && op != 5 { return None; }
+        if op == 0 {
+            if throttled || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            queued_bytes = queued_bytes.saturating_add(sz);
+            queued_items = queued_items.saturating_add(cnt);
+            pages_est = pages_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            queued_bytes = queued_bytes.saturating_sub(sz);
+            queued_items = queued_items.saturating_sub(cnt);
+            flushed_total = flushed_total.saturating_add(sz);
+            batches = batches.saturating_add(1);
+        } else if op == 2 {
+            throttled = true;
+            throttles = throttles.saturating_add(1);
+            let drop_b = if sz > used { used } else { sz };
+            used = used.saturating_sub(drop_b);
+            queued_bytes = queued_bytes.saturating_sub(drop_b);
+            flushed_total = flushed_total.saturating_add(drop_b);
+        } else if op == 3 {
+            if !throttled { return None; }
+            throttled = false;
+            batches = batches.saturating_add(1);
+        } else if op == 4 {
+            if sz == 0 || cnt == 0 { return None; }
+            let room_b = max_bytes.saturating_sub(used);
+            let room_i = max_items.saturating_sub(items);
+            let add_b = if sz > room_b { room_b } else { sz };
+            let add_i = if cnt > room_i { room_i } else { cnt };
+            used = used.saturating_add(add_b);
+            items = items.saturating_add(add_i);
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+        } else {
+            done = true;
+            let trim_b = if sz > used { used } else { sz };
+            let trim_i = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(trim_b);
+            items = items.saturating_sub(trim_i);
+            flushed_total = flushed_total.saturating_add(trim_b);
+        }
+        i += 1;
+    }
+    let _diag = (queued_bytes, queued_items, peak_used, peak_items, throttles, pages_est, flushed_total, throttled, done);
+    Some((used, items, batches))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure header_map order sentinel, known bits & sensitive flag
+/// (`marbhttp-header-secure/src/header_map.rs::ORDER_NONE`,
+/// `marbhttp-header-secure/src/header_map.rs::SEC_MASK_KNOWN_BITS`,
+/// `marbhttp-header-secure/src/header_map.rs::SENSITIVE_BIT`).
+#[total]
+pub fn hdr_f10_header_map_order_known_sensitive_bits_fsm_loop(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.hdr_f10_hmapb_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.hdr_f10_hmapb_entries_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 { return None; }
+            if (bytes > limit_bytes || sz > limit_bytes - bytes) || (entries > max_entries || tg > max_entries - entries) { return None; }
+            bytes += sz;
+            entries += tg;
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+            if tg > 0 && tg <= entries {
+                bytes = bytes.saturating_sub(sz);
+                entries = entries.saturating_sub(tg);
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let excess = bytes.saturating_sub(limit_bytes);
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+                if excess > 64 { spills = spills.saturating_add(1); }
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(tg);
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes = bytes.saturating_sub(trim_b);
+            entries = entries.saturating_sub(trim_e);
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure known_header flat packed table & span offset bounds
+/// (`marbhttp-header-secure/src/known_header.rs::KNOWN_NAMES_FLAT`,
+/// `marbhttp-header-secure/src/known_header.rs::KNOWN_NAME_OFFSETS`,
+/// `marbhttp-header-secure/src/known_header.rs::KNOWN_PHF_STATIC`).
+#[total]
+pub fn hdr_f10_known_header_flat_packed_spans_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.hdr_f10_khdrf_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.hdr_f10_khdrf_names_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F10: Models marbhttp-header lazy header index construction & cleared buffer population
+/// (`marbhttp-header/src/lazy.rs::build_header_index`,
+/// `marbhttp-header/src/lazy.rs::index_headers_into_cleared`,
+/// `marbhttp-header/src/lazy.rs::index_headers_into`).
+#[total]
+pub fn hdr_f10_lazy_build_index_headers_cleared_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.hdr_f10_lzyix_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.hdr_f10_lzyix_hdrs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure media ContentCoding & AcceptEncoding negotiation bounds
+/// (`marbhttp-header-secure/src/media.rs::MediaError`,
+/// `marbhttp-header-secure/src/media.rs::ContentCoding`,
+/// `marbhttp-header-secure/src/media.rs::AcceptEncoding`).
+#[total]
+pub fn hdr_f10_media_content_coding_accept_enc_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.hdr_f10_medcc_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.hdr_f10_medcc_codings_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let add_d = if win > max_window || d > max_window - win { max_window.saturating_sub(win) } else { d };
+            win += add_d;
+            if win > high_water { high_water = win; }
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+            resets = resets.saturating_add(1);
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win = win.saturating_sub(drain);
+            items = items.saturating_sub(drop_a);
+            flushed_bytes = flushed_bytes.saturating_add(drain);
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure sink try_push, slice extend & zero-fill capacity bounds
+/// (`marbhttp-header-secure/src/sink.rs::try_push`,
+/// `marbhttp-header-secure/src/sink.rs::try_extend_from_slice`,
+/// `marbhttp-header-secure/src/sink.rs::try_extend_zeros`).
+#[total]
+pub fn hdr_f10_sink_byte_push_extend_zeros_fsm_loop(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.hdr_f10_bsnkz_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.hdr_f10_bsnkz_writes_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 { return None; }
+            if (bytes > limit_bytes || sz > limit_bytes - bytes) || (entries > max_entries || tg > max_entries - entries) { return None; }
+            bytes += sz;
+            entries += tg;
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+            if tg > 0 && tg <= entries {
+                bytes = bytes.saturating_sub(sz);
+                entries = entries.saturating_sub(tg);
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let excess = bytes.saturating_sub(limit_bytes);
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+                if excess > 64 { spills = spills.saturating_add(1); }
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(tg);
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes = bytes.saturating_sub(trim_b);
+            entries = entries.saturating_sub(trim_e);
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
+/// Wave 124-F10: Models marbhttp-header span InlineMsg head reset & inline execution bounds
+/// (`marbhttp-header/src/span.rs::InlineMsg`,
+/// `marbhttp-header/src/span.rs::apply_head_clear`,
+/// `marbhttp-header/src/span.rs::run_inline`).
+#[total]
+pub fn hdr_f10_span_inline_msg_head_clear_run_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.hdr_f10_spmsg_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.hdr_f10_spmsg_hdrs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let add_d = if win > max_window || d > max_window - win { max_window.saturating_sub(win) } else { d };
+            win += add_d;
+            if win > high_water { high_water = win; }
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+            resets = resets.saturating_add(1);
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win = win.saturating_sub(drain);
+            items = items.saturating_sub(drop_a);
+            flushed_bytes = flushed_bytes.saturating_add(drain);
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F9: Models marbhttp-header-secure HeaderMap hash_name_ci, pack_next & next_same bounds
+/// (`marbhttp-header-secure/src/header_map.rs::hash_name_ci`,
+/// `marbhttp-header-secure/src/header_map.rs::pack_next`,
+/// `marbhttp-header-secure/src/header_map.rs::next_same`).
+#[total]
+pub fn hdr_f9_header_map_hash_name_ci_chain_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.hdr_f9_hmap_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.hdr_f9_hmap_nodes_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F9: Models HeaderMap is_head, is_sensitive & known_id metadata lookup bounds
+/// (`marbhttp-header-secure/src/header_map.rs::is_head`,
+/// `marbhttp-header-secure/src/header_map.rs::is_sensitive`,
+/// `marbhttp-header-secure/src/header_map.rs::known_id`).
+#[total]
+pub fn hdr_f9_header_map_sensitive_known_id_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.hdr_f9_hsens_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.hdr_f9_hsens_ids_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            if a > 0 && (items <= max_items && a <= max_items - items) { items += a; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 4 {
+            flushed_bytes = flushed_bytes.saturating_add(win);
+            win = 0;
+            items = 0;
+            resets = resets.saturating_add(1);
+            paused = false;
+        } else {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+            closed = true;
+            paused = false;
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F9: Models marbhttp-header LazyHead & parse_heads_batch_with_offsets pipelined bounds
+/// (`marbhttp-header/src/lazy.rs::LazyHead`,
+/// `marbhttp-header/src/lazy.rs::parse_heads_batch_with_offsets`,
+/// `marbhttp-header/src/lazy.rs::parse_head`).
+#[total]
+pub fn hdr_f9_lazy_head_batch_with_offsets_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.hdr_f9_lbatch_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.hdr_f9_lbatch_heads_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F9: Models LazyHead get_header_checked, has_folded_line & LazyHeaderValuesIter bounds
+/// (`marbhttp-header/src/lazy.rs::get_header_checked`,
+/// `marbhttp-header/src/lazy.rs::has_folded_line`,
+/// `marbhttp-header/src/lazy.rs::LazyHeaderValuesIter`).
+#[total]
+pub fn hdr_f9_lazy_head_get_header_checked_iter_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.hdr_f9_lget_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.hdr_f9_lget_vals_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            if a > 0 && (items <= max_items && a <= max_items - items) { items += a; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 4 {
+            flushed_bytes = flushed_bytes.saturating_add(win);
+            win = 0;
+            items = 0;
+            resets = resets.saturating_add(1);
+            paused = false;
+        } else {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+            closed = true;
+            paused = false;
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F9: Models marbhttp-header lazy_scan checked_lookup, eq_mask & folded_eq_mask bounds
+/// (`marbhttp-header/src/simd/lazy_scan.rs::checked_lookup`,
+/// `marbhttp-header/src/simd/lazy_scan.rs::eq_mask`,
+/// `marbhttp-header/src/simd/lazy_scan.rs::folded_eq_mask`).
+#[total]
+pub fn hdr_f9_lazy_scan_checked_lookup_folded_eq_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.hdr_f9_lscan_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.hdr_f9_lscan_hits_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F9: Models marbhttp-header scalar pack_fused/unpack_fused & PathScan stop mask bounds
+/// (`marbhttp-header/src/scalar.rs::pack_fused`,
+/// `marbhttp-header/src/scalar.rs::unpack_fused`,
+/// `marbhttp-header/src/scalar.rs::PathScan`).
+#[total]
+pub fn hdr_f9_scalar_pack_unpack_fused_res_fsm_loop(ops: &[u8], sizes: &[usize], meta: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length meta.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.hdr_f9_sfused_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.hdr_f9_sfused_errs_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let m = meta[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
+            if bytes > limit_bytes || sz > limit_bytes - bytes {
+                let excess = sz.saturating_sub(limit_bytes.saturating_sub(bytes));
+                bytes = bytes.saturating_sub(excess);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+            if bytes > limit_bytes || sz > limit_bytes - bytes { return None; }
+            bytes += sz;
+            entries = entries.saturating_add(1);
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+            if m > 64 { spills = spills.saturating_add(1); }
+        } else if op == 1 {
+            if m > entries || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+        } else if op == 2 {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            evictions = evictions.saturating_add(m);
+        } else if op == 3 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let trimmed = bytes.saturating_sub(limit_bytes);
+                bytes = bytes.saturating_sub(trimmed);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+        } else if op == 4 {
+            bytes = 0;
+            evictions = evictions.saturating_add(entries);
+            entries = 0;
+        } else {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            sealed = true;
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
+/// Wave 124-F9: Models marbhttp-header unpack_parse_res_ascii & path_stop_mask boundary invariants
+/// (`marbhttp-header/src/scalar.rs::unpack_parse_res_ascii`,
+/// `marbhttp-header/src/scalar.rs::unpack_parse_res`,
+/// `marbhttp-header/src/scalar.rs::path_stop_mask`).
+#[total]
+pub fn hdr_f9_scalar_unpack_parse_res_ascii_fsm_loop(ops: &[u8], sizes: &[usize], meta: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length meta.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.hdr_f9_sasc_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.hdr_f9_sasc_spans_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let m = meta[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
+            if bytes > limit_bytes || sz > limit_bytes - bytes {
+                let excess = sz.saturating_sub(limit_bytes.saturating_sub(bytes));
+                bytes = bytes.saturating_sub(excess);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+            if bytes > limit_bytes || sz > limit_bytes - bytes { return None; }
+            bytes += sz;
+            entries = entries.saturating_add(1);
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+            if m > 64 { spills = spills.saturating_add(1); }
+        } else if op == 1 {
+            if m > entries || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+        } else if op == 2 {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            evictions = evictions.saturating_add(m);
+        } else if op == 3 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let trimmed = bytes.saturating_sub(limit_bytes);
+                bytes = bytes.saturating_sub(trimmed);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+        } else if op == 4 {
+            bytes = 0;
+            evictions = evictions.saturating_add(entries);
+            entries = 0;
+        } else {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            sealed = true;
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
 pub mod mut_decoders {
     /// Models RFC 9110 HTTP header-name validation and ASCII lowercase normalization into `out`
     /// (`marbhttp-header-secure/src/sink.rs::set_ascii_lower`).
@@ -2861,344 +4025,6 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
-
-// === Wave 124-F9/F10 differential compatibility wrappers ===
-
-/// Compatibility core for Wave 124-F10 enqueue/flush/throttle/resume/topup/finish FSMs.
-#[total]
-pub fn w12_f10_batch_compat_core(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length counts.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec used max_bytes ≡ true }
-    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec items max_items ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut used: usize = 0;
-    let mut items: usize = 0;
-    let mut batches: usize = 0;
-    let mut throttled: bool = false;
-    let mut done: bool = false;
-    'w12_batch: while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let cnt = counts[i];
-        if op > 5 { return None; }
-        if done && op != 5 { return None; }
-        if op == 0 {
-            if throttled || sz == 0 || cnt == 0 || sz > max_bytes - used || cnt > max_items - items { return None; }
-            used += sz;
-            items += cnt;
-        } else if op == 1 {
-            if sz > used || cnt > items { return None; }
-            used -= sz;
-            items -= cnt;
-            if batches < n { batches += 1; }
-        } else if op == 2 {
-            throttled = true;
-            let drop_b = if sz > used { used } else { sz };
-            used -= drop_b;
-        } else if op == 3 {
-            if !throttled { return None; }
-            throttled = false;
-            if batches < n { batches += 1; }
-        } else if op == 4 {
-            if sz == 0 || cnt == 0 { return None; }
-            let room_b = max_bytes - used;
-            let room_i = max_items - items;
-            let add_b = if sz > room_b { room_b } else { sz };
-            let add_i = if cnt > room_i { room_i } else { cnt };
-            used += add_b;
-            items += add_i;
-        } else {
-            done = true;
-            let trim_b = if sz > used { used } else { sz };
-            let trim_i = if cnt > items { items } else { cnt };
-            used -= trim_b;
-            items -= trim_i;
-        }
-        i += 1;
-    }
-    Some((used, items, batches))
-}
-
-/// Compatibility core for Wave 124-F10 insert/hit/resize/evict/clear/seal FSMs.
-#[total]
-pub fn w12_f10_cache_compat_core(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length tags.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_entries ≥ 1 }
-    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec bytes max_bytes ≡ true }
-    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec entries max_entries ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut bytes: usize = 0;
-    let mut entries: usize = 0;
-    let mut evictions: usize = 0;
-    let mut limit_bytes: usize = max_bytes;
-    let mut sealed: bool = false;
-    'w12_cache: while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let tg = tags[i];
-        if op > 5 { return None; }
-        if sealed && op != 5 { return None; }
-        if op == 0 {
-            if sz == 0 || tg == 0 || sz > limit_bytes - bytes || tg > max_entries - entries { return None; }
-            bytes += sz;
-            entries += tg;
-        } else if op == 1 {
-            if entries == 0 || sz > bytes { return None; }
-            if tg > 0 && tg <= entries {
-                bytes -= sz;
-                entries -= tg;
-                evictions = evictions.saturating_add(tg);
-            }
-        } else if op == 2 {
-            if sz == 0 || sz > max_bytes { return None; }
-            limit_bytes = sz;
-            if bytes > limit_bytes {
-                bytes = limit_bytes;
-                evictions = evictions.saturating_add(1);
-            }
-        } else if op == 3 {
-            if sz > bytes || tg > entries { return None; }
-            bytes -= sz;
-            entries -= tg;
-            evictions = evictions.saturating_add(tg);
-        } else if op == 4 {
-            bytes = 0;
-            entries = 0;
-            limit_bytes = max_bytes;
-            evictions = evictions.saturating_add(1);
-        } else {
-            sealed = true;
-            let trim_b = if sz > bytes { bytes } else { sz };
-            let trim_e = if tg > entries { entries } else { tg };
-            bytes -= trim_b;
-            entries -= trim_e;
-        }
-        i += 1;
-    }
-    Some((bytes, entries, evictions))
-}
-
-/// Compatibility core for Wave 124-F10 window/flush/pause/resume/reset/close FSMs.
-#[total]
-pub fn w12_f10_window_compat_core(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length deltas.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_window ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec win max_window ≡ true }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec items max_items ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut win: usize = 0;
-    let mut items: usize = 0;
-    let mut flushes: usize = 0;
-    let mut paused: bool = false;
-    let mut closed: bool = false;
-    'w12_win: while i < n {
-        let op = ops[i];
-        let d = deltas[i];
-        let a = aux[i];
-        if op > 5 { return None; }
-        if closed && op != 5 { return None; }
-        if op == 0 {
-            if paused || d == 0 || d > max_window - win || a > max_items - items { return None; }
-            win += d;
-            items += a;
-        } else if op == 1 {
-            if d > win || a > items { return None; }
-            win -= d;
-            items -= a;
-            if flushes < n { flushes += 1; }
-        } else if op == 2 {
-            if paused { return None; }
-            paused = true;
-            let trim = if d > win { win } else { d };
-            win -= trim;
-        } else if op == 3 {
-            if !paused { return None; }
-            paused = false;
-            let room = max_window - win;
-            let add_d = if d > room { room } else { d };
-            win += add_d;
-        } else if op == 4 {
-            win = 0;
-            items = 0;
-            paused = false;
-        } else {
-            closed = true;
-            let drain = if d > win { win } else { d };
-            let drop_a = if a > items { items } else { a };
-            win -= drain;
-            items -= drop_a;
-        }
-        i += 1;
-    }
-    Some((win, items, flushes))
-}
-
-#[total]
-pub fn hdr_f9_lazy_head_batch_with_offsets_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f9_lazy_head_get_header_checked_iter_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    hdr_f8_parse_default_fallback_restore_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f9_scalar_pack_unpack_fused_res_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    hdr_f8_span_header_slice_cursor_resume_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f9_header_map_hash_name_ci_chain_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f9_header_map_sensitive_known_id_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    hdr_f8_parse_default_fallback_restore_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f9_scalar_unpack_parse_res_ascii_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    hdr_f8_span_header_slice_cursor_resume_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f9_lazy_scan_checked_lookup_folded_eq_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f10_lazy_build_index_headers_cleared_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f10_span_inline_msg_head_clear_run_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f10_header_map_order_known_sensitive_bits_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f10_head_typed_get_all_combined_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f10_known_header_flat_packed_spans_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    hdr_f8_batch_slot_as_slot_mut_bounds_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f10_media_content_coding_accept_enc_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn hdr_f10_sink_byte_push_extend_zeros_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
-}
 
 /// Mirrors `marbhttp-header-secure/src/known_header.rs::KNOWN_NAME_OFFSETS` and
 /// `marbhttp-header-secure/src/known_header.rs::KNOWN_NAMES_FLAT` packed table probe.

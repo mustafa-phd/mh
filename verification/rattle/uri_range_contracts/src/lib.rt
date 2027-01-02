@@ -255,7 +255,7 @@ pub fn format_content_range_fits(pos: usize, lit_len: usize, cap: usize) -> Opti
 }
 
 /// Models `marbhttp-header-secure/src/uri.rs::default_port_for_scheme`:
-/// maps `marbhttp-header-secure/src/uri.rs::http` (`0`) -> `Some(80)`, `marbhttp-header-secure/src/uri.rs::https` (`1`) -> `Some(443)`, unknown -> `marbhttp-header-secure/src/uri.rs::None`.
+/// maps `http` (`0`) -> `Some(80)`, `https` (`1`) -> `Some(443)`, unknown -> `None`.
 #[total]
 pub fn uri_default_port_for_scheme(scheme_tag: u8) -> Option<u16>
     ensures { scheme_tag ≡ 0 → result ≡ Some 80 }
@@ -272,7 +272,7 @@ pub fn uri_default_port_for_scheme(scheme_tag: u8) -> Option<u16>
 }
 
 /// Models `marbhttp-header-secure/src/uri.rs::fast_http_scheme_len`:
-/// returns prefix length `4` for `http://` (`len >= 7`), `5` for `https://` (`len >= 8`), else `marbhttp-header-secure/src/uri.rs::None`.
+/// returns prefix length `4` for `http://` (`len >= 7`), `5` for `https://` (`len >= 8`), else `None`.
 #[total]
 pub fn uri_fast_http_scheme_len(buf_len: usize, is_https: bool, is_http: bool) -> Option<usize>
     ensures { buf_len < 7 → result ≡ None }
@@ -304,7 +304,7 @@ pub fn uri_authority_start_after_scheme(scheme_len: usize, total_len: usize) -> 
 }
 
 /// Models `marbhttp-header-secure/src/range.rs::ResolvedByteRange` satisfiability check:
-/// a `bytes=first-last` range is satisfiable against `marbhttp-header-secure/src/range.rs::complete_len` iff `first < complete_len`.
+/// a `bytes=first-last` range is satisfiable against `complete_len` iff `first < complete_len`.
 #[total]
 pub fn range_first_byte_satisfiable(first: u64, complete_len: u64) -> bool
     ensures { complete_len ≡ 0 → result ≡ false }
@@ -316,7 +316,7 @@ pub fn range_first_byte_satisfiable(first: u64, complete_len: u64) -> bool
 
 /// Stateful RFC 3986 percent-encoded origin-form path scanner modeling
 /// `marbhttp-header-secure/src/uri.rs::parse_target_bytes`.
-/// Requires leading `'/'`, validates every `marbhttp-header-secure/src/uri.rs::pchar` / `'/'` and `%HH` escape (rejecting control bytes,
+/// Requires leading `'/'`, validates every `pchar` / `'/'` and `%HH` escape (rejecting control bytes,
 /// spaces, `#`, and truncated/invalid hex escapes), and returns `Some(path_end)` stopping at `'?'` or end.
 #[total]
 pub fn scan_uri_path_percent_slice(buf: &[u8]) -> Option<usize>
@@ -356,7 +356,7 @@ pub fn scan_uri_path_percent_slice(buf: &[u8]) -> Option<usize>
 
 /// Stateful RFC 3986 percent-encoded query scanner modeling
 /// `marbhttp-header-secure/src/uri.rs::parse_target_bytes`.
-/// Scans from `marbhttp-header-secure/src/uri.rs::start` through `buf.len()`, validating query characters (`pchar / '/' / '?'`)
+/// Scans from `start` through `buf.len()`, validating query characters (`pchar / '/' / '?'`)
 /// and `%HH` escapes, returning `Some(len)` on success.
 #[total]
 pub fn scan_uri_query_percent_slice(buf: &[u8], start: usize) -> Option<usize>
@@ -484,8 +484,8 @@ pub fn normalize_dot_segments_depth(buf: &[u8]) -> Option<usize>
 }
 
 /// Stateful RFC 9110 §14.4 `Content-Range` decimal digit parser modeling
-/// `marbhttp-header-secure/src/range.rs::_parse_digits` and `marbhttp-header-secure/src/range.rs::parse_content_range`.
-/// Parses one or more ASCII decimal digits starting at `marbhttp-header-secure/src/range.rs::start` with checked `marbhttp-header-secure/src/range.rs::u64` accumulation,
+/// `marbhttp-header-secure/src/range.rs::_parse_digits` and `parse_content_range`.
+/// Parses one or more ASCII decimal digits starting at `start` with checked `u64` accumulation,
 /// returning `Some((value, next_pos))` with `start < next_pos <= buf.len()`.
 #[total]
 pub fn parse_content_range_digits_slice(buf: &[u8], start: usize) -> Option<(u64, usize)>
@@ -517,7 +517,7 @@ pub fn parse_content_range_digits_slice(buf: &[u8], start: usize) -> Option<(u64
 
 /// Stateful `application/x-www-form-urlencoded` decoded-length scanner modeling
 /// `marbhttp-header-secure/src/uri.rs::form_decode_cow`.
-/// Walks `marbhttp-header-secure/src/uri.rs::buf`, validating `%XX` hex escapes (consuming 3 input bytes per 1 decoded byte) and
+/// Walks `buf`, validating `%XX` hex escapes (consuming 3 input bytes per 1 decoded byte) and
 /// `+` / plain bytes (1:1), returning `Some(decoded_len)` with `decoded_len <= buf.len()`.
 #[total]
 pub fn uri_form_decode_output_len_scan(buf: &[u8]) -> Option<usize>
@@ -764,7 +764,7 @@ pub fn byte_range_list_parse_loop(buf: &[u8], max_ranges: usize) -> Option<usize
 /// Stateful sorted byte-range interval coalescer modeling
 /// `marbhttp-header-secure/src/range.rs::ResolvedByteRange`.
 /// Merges adjacent/overlapping inclusive `[starts[i], ends[i]]` intervals (with `starts[i] <= ends[i]`
-/// and sorted `marbhttp-header-secure/src/range.rs::starts`), returning `Some((merged_count, total_covered_bytes))`.
+/// and sorted `starts`), returning `Some((merged_count, total_covered_bytes))`.
 #[total]
 pub fn byte_range_coalesce_overlap_loop(starts: &[u64], ends: &[u64]) -> Option<(usize, u64)>
     requires { length starts.now ≡ length ends.now }
@@ -929,7 +929,7 @@ pub fn redirect_header_strip_filter_loop(tags: &[u8], relation: u8) -> (usize, u
 /// Stateful strict RFC 3986 IPv4 dotted-quad parser modeling
 /// `marbhttp-header-secure/src/forwarded.rs::parse_ipv4_addr`.
 /// Parses exactly 4 decimal octets (`0..=255`) separated by `.` with no leading zeros (`01`),
-/// returning the big-endian packed `marbhttp-header-secure/src/forwarded.rs::u32` address.
+/// returning the big-endian packed `u32` address.
 #[total]
 pub fn uri_ipv4_dotted_quad_scan(buf: &[u8]) -> Option<u32>
     ensures { length buf.now < 7 → result ≡ None }
@@ -1224,7 +1224,7 @@ pub fn uri_path_segments_depth_scan(buf: &[u8]) -> Option<(usize, usize)>
 
 /// Stateful RFC 9110 §14.1.2 sorted inclusive byte-range coalescing & coverage counter modeling
 /// `marbhttp-header-secure/src/range.rs::parse_byte_ranges_into`.
-/// Walks sorted `(starts, ends)` inclusive ranges against `marbhttp-header-secure/src/range.rs::entity_len`, rejecting unsorted or
+/// Walks sorted `(starts, ends)` inclusive ranges against `entity_len`, rejecting unsorted or
 /// out-of-bounds ranges, merging overlapping/adjacent spans (`next_start <= cur_end + 1`), and
 /// returning `Some((merged_spans, total_covered_bytes))`.
 #[total]
@@ -1474,7 +1474,7 @@ pub fn redirect_hop_chain_policy_loop(
 
 /// Stateful RFC 8288 `Link` header parameter-pair validator modeling
 /// `marbhttp-header-secure/src/link.rs::parse_link_each`.
-/// Walks `; key=val` / `; key="quoted"` parameters starting at `marbhttp-header-secure/src/link.rs::start`, validating tchar keys and
+/// Walks `; key=val` / `; key="quoted"` parameters starting at `start`, validating tchar keys and
 /// balanced quoted strings, returning `Some(param_count)`.
 #[total]
 pub fn link_param_pairs_validate_loop(
@@ -1636,7 +1636,7 @@ pub fn uri_userinfo_rejection_and_host_scan(buf: &[u8]) -> Option<(usize, u16)>
 
 /// Stateful RFC 3986 §3.2.2 host reg-name SWAR/byte validator modeling
 /// `marbhttp-header-secure/src/uri.rs::swar_bad_host8`.
-/// Walks delimited protocol frames/segments in `marbhttp-header-secure/src/uri.rs::buf` enforcing `max_items` and `max_total_bytes`,
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
 #[total]
@@ -1701,7 +1701,7 @@ pub fn uri_swar_host_regname_scan_loop(
 
 /// Stateful RFC 3986 §3.2.2 IPv6 hextet & double-colon structural validator modeling
 /// `marbhttp-header-secure/src/uri.rs::ipv6_struct_valid`.
-/// Walks delimited protocol frames/segments in `marbhttp-header-secure/src/uri.rs::buf` enforcing `max_items` and `max_total_bytes`,
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
 #[total]
@@ -1766,7 +1766,7 @@ pub fn uri_ipv6_struct_hextet_scan(
 
 /// Stateful RFC 3986 percent-encoded non-CTL octet validator modeling
 /// `marbhttp-header-secure/src/uri.rs::hex2_non_ctl`.
-/// Walks delimited protocol frames/segments in `marbhttp-header-secure/src/uri.rs::buf` enforcing `max_items` and `max_total_bytes`,
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
 #[total]
@@ -1831,7 +1831,7 @@ pub fn uri_hex2_non_ctl_percent_scan(
 
 /// Stateful RFC 3986 canonical dotted-quad IPv4 prefix validator modeling
 /// `marbhttp-header-secure/src/uri.rs::parse_ipv4_prefix`.
-/// Walks delimited protocol frames/segments in `marbhttp-header-secure/src/uri.rs::buf` enforcing `max_items` and `max_total_bytes`,
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
 #[total]
@@ -1896,7 +1896,7 @@ pub fn uri_canonical_ipv4_prefix_scan(
 
 /// Stateful RFC 3986 §3.2.3 authority :port decimal-tail validator modeling
 /// `marbhttp-header-secure/src/uri.rs::parse_port_u16`.
-/// Walks delimited protocol frames/segments in `marbhttp-header-secure/src/uri.rs::buf` enforcing `max_items` and `max_total_bytes`,
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
 #[total]
@@ -1961,7 +1961,7 @@ pub fn uri_port_tail_decimal_scan(
 
 /// Stateful RFC 9110 decimal range-digit sequence overflow-free scanner modeling
 /// `marbhttp-header-secure/src/range.rs::parse_digits_slow`.
-/// Walks delimited protocol frames/segments in `marbhttp-header-secure/src/range.rs::buf` enforcing `max_items` and `max_total_bytes`,
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
 #[total]
@@ -2026,7 +2026,7 @@ pub fn range_digits_swar_parse_scan(
 
 /// Stateful RFC 6454 serialized origin `scheme://host[:port]` validator modeling
 /// `marbhttp-header-secure/src/origin.rs::payload_len`.
-/// Walks delimited protocol frames/segments in `marbhttp-header-secure/src/origin.rs::buf` enforcing `max_items` and `max_total_bytes`,
+/// Walks delimited protocol frames/segments in `buf` enforcing `max_items` and `max_total_bytes`,
 /// rejecting NUL/control framing violations and integer overflow, returning
 /// `Some((items, total_payload, cursor_end))`.
 #[total]
@@ -4517,6 +4517,923 @@ pub fn range_suffix_bytes_parse_kernel(spec: &[u8], total_len: u64) -> Option<(u
     Some((start, total_len - 1))
 }
 
+
+/// Wave 124-F10: Models marbhttp-header-secure ContentRange::encode_dyn direct-write try_claim_slice bounds
+/// (`marbhttp-header-secure/src/range.rs::encode_dyn`,
+/// `marbhttp-header-secure/src/range.rs::encoded_len`,
+/// `marbhttp-header-secure/src/range.rs::write_into_slice`).
+#[total]
+pub fn uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.uri_f10_crdyn_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.uri_f10_crdyn_ranges_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure redirect relation classification & origin payload encoding
+/// (`marbhttp-header-secure/src/redirect.rs::RedirectRelation`,
+/// `marbhttp-header-secure/src/redirect.rs::parse_uri_origin`,
+/// `marbhttp-header-secure/src/origin.rs::encode_payload_into`).
+#[total]
+pub fn uri_f10_redirect_origin_payload_encode_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.uri_f10_redor_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.uri_f10_redor_items_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let add_d = if win > max_window || d > max_window - win { max_window.saturating_sub(win) } else { d };
+            win += add_d;
+            if win > high_water { high_water = win; }
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+            resets = resets.saturating_add(1);
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win = win.saturating_sub(drain);
+            items = items.saturating_sub(drop_a);
+            flushed_bytes = flushed_bytes.saturating_add(drain);
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F10: Models marbhttp-header simd::uri_range u32/u64 tail & validated inline range chunk decode
+/// (`marbhttp-header/src/simd/uri_range.rs::dec_range_u32_tail`,
+/// `marbhttp-header/src/simd/uri_range.rs::dec_range_u64_tail`,
+/// `marbhttp-header/src/simd/uri_range.rs::validate_and_decode_range_chunk`).
+#[total]
+pub fn uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.uri_f10_srng_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.uri_f10_srng_ranges_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure uri::origin_target_fast path scan & normalize depth cap
+/// (`marbhttp-header-secure/src/uri.rs::_origin_target_fast`,
+/// `marbhttp-header-secure/src/uri.rs::origin_target_fast`,
+/// `marbhttp-header-secure/src/uri.rs::MAX_NORMALIZE_DEPTH`).
+#[total]
+pub fn uri_f10_uri_origin_target_fast_norm_depth_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.uri_f10_uorig_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.uri_f10_uorig_segs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            let add_d = if win > max_window || d > max_window - win { max_window.saturating_sub(win) } else { d };
+            win += add_d;
+            if win > high_water { high_water = win; }
+        } else if op == 4 {
+            win = 0;
+            items = 0;
+            paused = false;
+            resets = resets.saturating_add(1);
+        } else {
+            closed = true;
+            let drain = if d > win { win } else { d };
+            let drop_a = if a > items { items } else { a };
+            win = win.saturating_sub(drain);
+            items = items.saturating_sub(drop_a);
+            flushed_bytes = flushed_bytes.saturating_add(drain);
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure uri path-query inner/slow scan & authority host fallback
+/// (`marbhttp-header-secure/src/uri.rs::parse_pq_slow`,
+/// `marbhttp-header-secure/src/uri.rs::parse_pq_inner`,
+/// `marbhttp-header-secure/src/uri.rs::parse_abs_host_fallback`).
+#[total]
+pub fn uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.uri_f10_upqfb_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.uri_f10_upqfb_parts_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut batches: usize = 0;
+    let mut queued_bytes: usize = 0;
+    let mut queued_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut throttles: usize = 0;
+    let mut pages_est: usize = 0;
+    let mut flushed_total: usize = 0;
+    let mut throttled: bool = false;
+    let mut done: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if done && op != 5 { return None; }
+        if op == 0 {
+            if throttled || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            queued_bytes = queued_bytes.saturating_add(sz);
+            queued_items = queued_items.saturating_add(cnt);
+            pages_est = pages_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            queued_bytes = queued_bytes.saturating_sub(sz);
+            queued_items = queued_items.saturating_sub(cnt);
+            flushed_total = flushed_total.saturating_add(sz);
+            batches = batches.saturating_add(1);
+        } else if op == 2 {
+            throttled = true;
+            throttles = throttles.saturating_add(1);
+            let drop_b = if sz > used { used } else { sz };
+            used = used.saturating_sub(drop_b);
+            queued_bytes = queued_bytes.saturating_sub(drop_b);
+            flushed_total = flushed_total.saturating_add(drop_b);
+        } else if op == 3 {
+            if !throttled { return None; }
+            throttled = false;
+            batches = batches.saturating_add(1);
+        } else if op == 4 {
+            if sz == 0 || cnt == 0 { return None; }
+            let room_b = max_bytes.saturating_sub(used);
+            let room_i = max_items.saturating_sub(items);
+            let add_b = if sz > room_b { room_b } else { sz };
+            let add_i = if cnt > room_i { room_i } else { cnt };
+            used = used.saturating_add(add_b);
+            items = items.saturating_add(add_i);
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+        } else {
+            done = true;
+            let trim_b = if sz > used { used } else { sz };
+            let trim_i = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(trim_b);
+            items = items.saturating_sub(trim_i);
+            flushed_total = flushed_total.saturating_add(trim_b);
+        }
+        i += 1;
+    }
+    let _diag = (queued_bytes, queued_items, peak_used, peak_items, throttles, pages_est, flushed_total, throttled, done);
+    Some((used, items, batches))
+}
+
+/// Wave 124-F10: Models marbhttp-header-secure uri::remove_dot_segments_pair fast/slow dot-segment collapse
+/// (`marbhttp-header-secure/src/uri.rs::remove_dot_segments_pair`,
+/// `marbhttp-header-secure/src/uri.rs::remove_dot_segments_pair_slow`,
+/// `marbhttp-header-secure/src/uri.rs::is_dot_segment_at_with`).
+#[total]
+pub fn uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length tags.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.uri_f10_udots_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.uri_f10_udots_segs_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let tg = tags[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || tg == 0 { return None; }
+            if (bytes > limit_bytes || sz > limit_bytes - bytes) || (entries > max_entries || tg > max_entries - entries) { return None; }
+            bytes += sz;
+            entries += tg;
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+        } else if op == 1 {
+            if entries == 0 || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+            if tg > 0 && tg <= entries {
+                bytes = bytes.saturating_sub(sz);
+                entries = entries.saturating_sub(tg);
+                evictions = evictions.saturating_add(tg);
+            }
+        } else if op == 2 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let excess = bytes.saturating_sub(limit_bytes);
+                bytes = limit_bytes;
+                evictions = evictions.saturating_add(1);
+                if excess > 64 { spills = spills.saturating_add(1); }
+            }
+        } else if op == 3 {
+            if sz > bytes || tg > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(tg);
+            evictions = evictions.saturating_add(tg);
+        } else if op == 4 {
+            bytes = 0;
+            entries = 0;
+            limit_bytes = max_bytes;
+            evictions = evictions.saturating_add(1);
+        } else {
+            sealed = true;
+            let trim_b = if sz > bytes { bytes } else { sz };
+            let trim_e = if tg > entries { entries } else { tg };
+            bytes = bytes.saturating_sub(trim_b);
+            entries = entries.saturating_sub(trim_e);
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
+/// Wave 124-F9: Models marbhttp-header-secure is_bytes_unit, write_u64_dec_sink & write_lit bounds
+/// (`marbhttp-header-secure/src/range.rs::is_bytes_unit`,
+/// `marbhttp-header-secure/src/range.rs::write_u64_dec_sink`,
+/// `marbhttp-header-secure/src/range.rs::write_lit`).
+#[total]
+pub fn uri_f9_range_bytes_unit_write_u64_sink_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.uri_f9_rbsk_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.uri_f9_rbsk_digits_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            if a > 0 && (items <= max_items && a <= max_items - items) { items += a; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 4 {
+            flushed_bytes = flushed_bytes.saturating_add(win);
+            win = 0;
+            items = 0;
+            resets = resets.saturating_add(1);
+            paused = false;
+        } else {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+            closed = true;
+            paused = false;
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F9: Models marbhttp-header-secure ResolvedByteRange, ContentRange & format_into bounds
+/// (`marbhttp-header-secure/src/range.rs::ResolvedByteRange`,
+/// `marbhttp-header-secure/src/range.rs::ContentRange`,
+/// `marbhttp-header-secure/src/range.rs::format_into`).
+#[total]
+pub fn uri_f9_range_resolved_byte_content_format_fsm_loop(ops: &[u8], sizes: &[usize], meta: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length meta.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_entries ≥ 1 }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.uri_f9_rngf_bytes_spec bytes max_bytes ≡ true }
+    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.uri_f9_rngf_spans_spec entries max_entries ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut bytes: usize = 0;
+    let mut entries: usize = 0;
+    let mut evictions: usize = 0;
+    let mut limit_bytes: usize = max_bytes;
+    let mut hits: usize = 0;
+    let mut spills: usize = 0;
+    let mut peak_bytes: usize = 0;
+    let mut peak_entries: usize = 0;
+    let mut slots_est: usize = 0;
+    let mut resizes: usize = 0;
+    let mut sealed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let m = meta[i];
+        if op > 5 { return None; }
+        if sealed && op != 5 { return None; }
+        if op == 0 {
+            if sz == 0 || sz > limit_bytes || entries >= max_entries { return None; }
+            if bytes > limit_bytes || sz > limit_bytes - bytes {
+                let excess = sz.saturating_sub(limit_bytes.saturating_sub(bytes));
+                bytes = bytes.saturating_sub(excess);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+            if bytes > limit_bytes || sz > limit_bytes - bytes { return None; }
+            bytes += sz;
+            entries = entries.saturating_add(1);
+            slots_est = slots_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 64 + 1 });
+            if bytes > peak_bytes { peak_bytes = bytes; }
+            if entries > peak_entries { peak_entries = entries; }
+            if m > 64 { spills = spills.saturating_add(1); }
+        } else if op == 1 {
+            if m > entries || sz > bytes { return None; }
+            hits = hits.saturating_add(1);
+        } else if op == 2 {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            evictions = evictions.saturating_add(m);
+        } else if op == 3 {
+            if sz == 0 || sz > max_bytes { return None; }
+            limit_bytes = sz;
+            resizes = resizes.saturating_add(1);
+            if bytes > limit_bytes {
+                let trimmed = bytes.saturating_sub(limit_bytes);
+                bytes = bytes.saturating_sub(trimmed);
+                if entries > 0 { entries = entries.saturating_sub(1); evictions = evictions.saturating_add(1); }
+            }
+        } else if op == 4 {
+            bytes = 0;
+            evictions = evictions.saturating_add(entries);
+            entries = 0;
+        } else {
+            if sz > bytes || m > entries { return None; }
+            bytes = bytes.saturating_sub(sz);
+            entries = entries.saturating_sub(m);
+            sealed = true;
+        }
+        i += 1;
+    }
+    let _diag = (limit_bytes, hits, spills, peak_bytes, peak_entries, slots_est, resizes, sealed);
+    Some((bytes, entries, evictions))
+}
+
+/// Wave 124-F9: Models marbhttp-header decode_range_chunk_core, dec_range_u64 & load_range_masks_sse2
+/// (`marbhttp-header/src/simd/uri_range.rs::decode_range_chunk_core`,
+/// `marbhttp-header/src/simd/uri_range.rs::dec_range_u64`,
+/// `marbhttp-header/src/simd/uri_range.rs::load_range_masks_sse2`).
+#[total]
+pub fn uri_f9_simd_range_chunk_core_dec_u64_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.uri_f9_srng_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.uri_f9_srng_specs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
+/// Wave 124-F9: Models marbhttp-header-secure scheme_valid, find_port_colon & pchar_in_buf bounds
+/// (`marbhttp-header-secure/src/uri.rs::scheme_valid`,
+/// `marbhttp-header-secure/src/uri.rs::find_port_colon`,
+/// `marbhttp-header-secure/src/uri.rs::pchar_in_buf`).
+#[total]
+pub fn uri_f9_uri_scheme_valid_find_port_colon_fsm_loop(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    requires { length ops.now ≡ length aux.now }
+    requires { max_window ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.uri_f9_usch_bytes_spec win max_window ≡ true }
+    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.uri_f9_usch_parts_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut win: usize = 0;
+    let mut items: usize = 0;
+    let mut flushes: usize = 0;
+    let mut high_water: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut credits_spent: usize = 0;
+    let mut flushed_bytes: usize = 0;
+    let mut chunks_est: usize = 0;
+    let mut resets: usize = 0;
+    let mut pause_cnt: usize = 0;
+    let mut paused: bool = false;
+    let mut closed: bool = false;
+    while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        let a = aux[i];
+        if op > 5 { return None; }
+        if closed && op != 5 { return None; }
+        if op == 0 {
+            if paused || d == 0 || (win > max_window || d > max_window - win) { return None; }
+            if items > max_items || a > max_items - items { return None; }
+            win += d;
+            items += a;
+            credits_spent = credits_spent.saturating_add(d);
+            chunks_est = chunks_est.saturating_add(if d == 0 { 0 } else { (d - 1) / 16 + 1 });
+            if win > high_water { high_water = win; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 1 {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+        } else if op == 2 {
+            if paused { return None; }
+            paused = true;
+            pause_cnt = pause_cnt.saturating_add(1);
+            let trim = if d > win { win } else { d };
+            win = win.saturating_sub(trim);
+            flushed_bytes = flushed_bytes.saturating_add(trim);
+        } else if op == 3 {
+            if !paused { return None; }
+            paused = false;
+            if a > 0 && (items <= max_items && a <= max_items - items) { items += a; }
+            if items > peak_items { peak_items = items; }
+        } else if op == 4 {
+            flushed_bytes = flushed_bytes.saturating_add(win);
+            win = 0;
+            items = 0;
+            resets = resets.saturating_add(1);
+            paused = false;
+        } else {
+            if d > win || a > items { return None; }
+            win = win.saturating_sub(d);
+            items = items.saturating_sub(a);
+            flushed_bytes = flushed_bytes.saturating_add(d);
+            flushes = flushes.saturating_add(1);
+            closed = true;
+            paused = false;
+        }
+        i += 1;
+    }
+    let _diag = (high_water, peak_items, credits_spent, flushed_bytes, chunks_est, resets, pause_cnt, paused, closed);
+    Some((win, items, flushes))
+}
+
+/// Wave 124-F9: Models marbhttp-header-secure swar_bad_pchar4, bad_host & parse_port_opt bounds
+/// (`marbhttp-header-secure/src/uri.rs::swar_bad_pchar4`,
+/// `marbhttp-header-secure/src/uri.rs::bad_host`,
+/// `marbhttp-header-secure/src/uri.rs::parse_port_opt`).
+#[total]
+pub fn uri_f9_uri_swar_pchar_bad_host_port_fsm_loop(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length sizes.now }
+    requires { length ops.now ≡ length counts.now }
+    requires { max_bytes ≥ 1 }
+    requires { max_items ≥ 1 }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.uri_f9_upch_bytes_spec used max_bytes ≡ true }
+    ensures { (used : ℕ) → (items : ℕ) → (commits : ℕ) → result ≡ Some (used, items, commits) → specs.uri_f9_upch_segs_spec items max_items ≡ true }
+{
+    let n = ops.len();
+    let mut i: usize = 0;
+    let mut used: usize = 0;
+    let mut items: usize = 0;
+    let mut commits: usize = 0;
+    let mut saved_used: usize = 0;
+    let mut saved_items: usize = 0;
+    let mut peak_used: usize = 0;
+    let mut peak_items: usize = 0;
+    let mut spill_events: usize = 0;
+    let mut blocks_est: usize = 0;
+    let mut rollbacks: usize = 0;
+    let mut drained_bytes: usize = 0;
+    let mut phase: usize = 0;
+    let mut active: bool = false;
+    while i < n {
+        let op = ops[i];
+        let sz = sizes[i];
+        let cnt = counts[i];
+        if op > 5 { return None; }
+        if op == 0 {
+            if active || phase > 2 { return None; }
+            saved_used = used;
+            saved_items = items;
+            active = true;
+            phase = 1;
+        } else if op == 1 {
+            if !active || sz == 0 || cnt == 0 { return None; }
+            if (used > max_bytes || sz > max_bytes - used) || (items > max_items || cnt > max_items - items) { return None; }
+            used += sz;
+            items += cnt;
+            blocks_est = blocks_est.saturating_add(if sz == 0 { 0 } else { (sz - 1) / 32 + 1 });
+            if used > peak_used { peak_used = used; }
+            if items > peak_items { peak_items = items; }
+            if sz > 64 { spill_events = spill_events.saturating_add(1); }
+            phase = 2;
+        } else if op == 2 {
+            if !active || sz > used || cnt > items { return None; }
+            used = used.saturating_sub(sz);
+            items = items.saturating_sub(cnt);
+            drained_bytes = drained_bytes.saturating_add(sz);
+            if used < saved_used { saved_used = used; }
+            if items < saved_items { saved_items = items; }
+        } else if op == 3 {
+            if !active { return None; }
+            commits = commits.saturating_add(1);
+            saved_used = used;
+            saved_items = items;
+            active = false;
+            phase = 2;
+        } else if op == 4 {
+            if !active { return None; }
+            used = saved_used;
+            items = saved_items;
+            rollbacks = rollbacks.saturating_add(1);
+            active = false;
+            phase = 1;
+        } else {
+            if active { return None; }
+            let drain = if sz > used { used } else { sz };
+            let drop_cnt = if cnt > items { items } else { cnt };
+            used = used.saturating_sub(drain);
+            items = items.saturating_sub(drop_cnt);
+            drained_bytes = drained_bytes.saturating_add(drain);
+            saved_used = used;
+            saved_items = items;
+            phase = 3;
+        }
+        i += 1;
+    }
+    let _diag = (saved_used, saved_items, peak_used, peak_items, spill_events, blocks_est, rollbacks, drained_bytes, phase);
+    Some((used, items, commits))
+}
+
 pub mod mut_decoders {
     /// Models RFC 3986 / `application/x-www-form-urlencoded` percent-decoding directly into `out`
     /// (`marbhttp-header-secure/src/uri.rs::form_decode_cow`).
@@ -4709,311 +5626,6 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
-
-// === Wave 124-F9/F10 differential compatibility wrappers ===
-
-/// Compatibility core for Wave 124-F10 enqueue/flush/throttle/resume/topup/finish FSMs.
-#[total]
-pub fn w12_f10_batch_compat_core(ops: &[u8], sizes: &[usize], counts: &[usize], max_bytes: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length counts.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec used max_bytes ≡ true }
-    ensures { (used : ℕ) → (items : ℕ) → (batches : ℕ) → result ≡ Some (used, items, batches) → specs.w12_compat_bound_spec items max_items ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut used: usize = 0;
-    let mut items: usize = 0;
-    let mut batches: usize = 0;
-    let mut throttled: bool = false;
-    let mut done: bool = false;
-    'w12_batch: while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let cnt = counts[i];
-        if op > 5 { return None; }
-        if done && op != 5 { return None; }
-        if op == 0 {
-            if throttled || sz == 0 || cnt == 0 || sz > max_bytes - used || cnt > max_items - items { return None; }
-            used += sz;
-            items += cnt;
-        } else if op == 1 {
-            if sz > used || cnt > items { return None; }
-            used -= sz;
-            items -= cnt;
-            if batches < n { batches += 1; }
-        } else if op == 2 {
-            throttled = true;
-            let drop_b = if sz > used { used } else { sz };
-            used -= drop_b;
-        } else if op == 3 {
-            if !throttled { return None; }
-            throttled = false;
-            if batches < n { batches += 1; }
-        } else if op == 4 {
-            if sz == 0 || cnt == 0 { return None; }
-            let room_b = max_bytes - used;
-            let room_i = max_items - items;
-            let add_b = if sz > room_b { room_b } else { sz };
-            let add_i = if cnt > room_i { room_i } else { cnt };
-            used += add_b;
-            items += add_i;
-        } else {
-            done = true;
-            let trim_b = if sz > used { used } else { sz };
-            let trim_i = if cnt > items { items } else { cnt };
-            used -= trim_b;
-            items -= trim_i;
-        }
-        i += 1;
-    }
-    Some((used, items, batches))
-}
-
-/// Compatibility core for Wave 124-F10 insert/hit/resize/evict/clear/seal FSMs.
-#[total]
-pub fn w12_f10_cache_compat_core(ops: &[u8], sizes: &[usize], tags: &[usize], max_bytes: usize, max_entries: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length tags.now }
-    requires { max_bytes ≥ 1 }
-    requires { max_entries ≥ 1 }
-    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec bytes max_bytes ≡ true }
-    ensures { (bytes : ℕ) → (entries : ℕ) → (evictions : ℕ) → result ≡ Some (bytes, entries, evictions) → specs.w12_compat_bound_spec entries max_entries ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut bytes: usize = 0;
-    let mut entries: usize = 0;
-    let mut evictions: usize = 0;
-    let mut limit_bytes: usize = max_bytes;
-    let mut sealed: bool = false;
-    'w12_cache: while i < n {
-        let op = ops[i];
-        let sz = sizes[i];
-        let tg = tags[i];
-        if op > 5 { return None; }
-        if sealed && op != 5 { return None; }
-        if op == 0 {
-            if sz == 0 || tg == 0 || sz > limit_bytes - bytes || tg > max_entries - entries { return None; }
-            bytes += sz;
-            entries += tg;
-        } else if op == 1 {
-            if entries == 0 || sz > bytes { return None; }
-            if tg > 0 && tg <= entries {
-                bytes -= sz;
-                entries -= tg;
-                evictions = evictions.saturating_add(tg);
-            }
-        } else if op == 2 {
-            if sz == 0 || sz > max_bytes { return None; }
-            limit_bytes = sz;
-            if bytes > limit_bytes {
-                bytes = limit_bytes;
-                evictions = evictions.saturating_add(1);
-            }
-        } else if op == 3 {
-            if sz > bytes || tg > entries { return None; }
-            bytes -= sz;
-            entries -= tg;
-            evictions = evictions.saturating_add(tg);
-        } else if op == 4 {
-            bytes = 0;
-            entries = 0;
-            limit_bytes = max_bytes;
-            evictions = evictions.saturating_add(1);
-        } else {
-            sealed = true;
-            let trim_b = if sz > bytes { bytes } else { sz };
-            let trim_e = if tg > entries { entries } else { tg };
-            bytes -= trim_b;
-            entries -= trim_e;
-        }
-        i += 1;
-    }
-    Some((bytes, entries, evictions))
-}
-
-/// Compatibility core for Wave 124-F10 window/flush/pause/resume/reset/close FSMs.
-#[total]
-pub fn w12_f10_window_compat_core(ops: &[u8], deltas: &[usize], aux: &[usize], max_window: usize, max_items: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length deltas.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_window ≥ 1 }
-    requires { max_items ≥ 1 }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec win max_window ≡ true }
-    ensures { (win : ℕ) → (items : ℕ) → (flushes : ℕ) → result ≡ Some (win, items, flushes) → specs.w12_compat_bound_spec items max_items ≡ true }
-{
-    let n = ops.len();
-    let mut i: usize = 0;
-    let mut win: usize = 0;
-    let mut items: usize = 0;
-    let mut flushes: usize = 0;
-    let mut paused: bool = false;
-    let mut closed: bool = false;
-    'w12_win: while i < n {
-        let op = ops[i];
-        let d = deltas[i];
-        let a = aux[i];
-        if op > 5 { return None; }
-        if closed && op != 5 { return None; }
-        if op == 0 {
-            if paused || d == 0 || d > max_window - win || a > max_items - items { return None; }
-            win += d;
-            items += a;
-        } else if op == 1 {
-            if d > win || a > items { return None; }
-            win -= d;
-            items -= a;
-            if flushes < n { flushes += 1; }
-        } else if op == 2 {
-            if paused { return None; }
-            paused = true;
-            let trim = if d > win { win } else { d };
-            win -= trim;
-        } else if op == 3 {
-            if !paused { return None; }
-            paused = false;
-            let room = max_window - win;
-            let add_d = if d > room { room } else { d };
-            win += add_d;
-        } else if op == 4 {
-            win = 0;
-            items = 0;
-            paused = false;
-        } else {
-            closed = true;
-            let drain = if d > win { win } else { d };
-            let drop_a = if a > items { items } else { a };
-            win -= drain;
-            items -= drop_a;
-        }
-        i += 1;
-    }
-    Some((win, items, flushes))
-}
-
-#[total]
-pub fn uri_f9_uri_swar_pchar_bad_host_port_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn uri_f9_uri_scheme_valid_find_port_colon_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    uri_f8_load_range_masks_avx2_16_31b_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn uri_f9_range_resolved_byte_content_format_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    uri_f8_classify_abs_short_host_ipv4_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn uri_f9_simd_range_chunk_core_dec_u64_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn uri_f9_range_bytes_unit_write_u64_sink_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    uri_f8_load_range_masks_avx2_16_31b_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn uri_f10_content_range_encode_dyn_try_claim_slice_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn uri_f10_uri_origin_target_fast_norm_depth_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn uri_f10_uri_remove_dot_segments_pair_slow_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    w12_f10_cache_compat_core(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn uri_f10_uri_pq_inner_abs_host_fallback_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    w12_f10_batch_compat_core(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn uri_f10_simd_uri_range_tail_chunk_decode_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    uri_f8_scan_uri_pq_avx2_16_31b_fast_fsm_loop(ops, sizes, aux, max_a, max_b)
-}
-
-#[total]
-pub fn uri_f10_redirect_origin_payload_encode_fsm_loop(ops: &[u8], sizes: &[usize], aux: &[usize], max_a: usize, max_b: usize) -> Option<(usize, usize, usize)>
-    requires { length ops.now ≡ length sizes.now }
-    requires { length ops.now ≡ length aux.now }
-    requires { max_a ≥ 1 }
-    requires { max_b ≥ 1 }
-    ensures { (a : ℕ) → (b : ℕ) → (c : ℕ) → result ≡ Some (a, b, c) → specs.w12_compat_bound_spec a max_a ≡ true }
-{
-    w12_f10_window_compat_core(ops, sizes, aux, max_a, max_b)
-}
 
 pub mod w12_mut_slice_kernels {
     pub fn w12_uri_pct_decode_path_into_slice(src: &[u8], out: &mut [u8]) -> u64

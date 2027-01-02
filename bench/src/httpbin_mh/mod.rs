@@ -356,12 +356,6 @@ impl ConnState {
         }
     }
 
-    /// Returns the per-worker 1-second cached RFC 7231 `Date` header value.
-    #[inline]
-    pub fn date_header(&mut self) -> [u8; 29] {
-        cached_http_date()
-    }
-
     /// Compresses `input` with a reusable `marbhttp_body` `StreamCodec` into `out` without
     /// re-zeroing already-initialized capacity, returning `Some(written_len)` on success.
     pub(crate) fn compress_with_scratch<C: StreamCodec>(enc: &mut C, input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
@@ -388,18 +382,6 @@ impl ConnState {
                 }
                 Err(_) => return None,
             }
-        }
-    }
-
-    /// Compresses `input` with a reusable `marbhttp_body` `StreamCodec` into `out` and truncates
-    /// `out` to the exact compressed byte length.
-    pub fn compress_with<C: StreamCodec>(enc: &mut C, input: &[u8], out: &mut Vec<u8>) -> bool {
-        match Self::compress_with_scratch(enc, input, out) {
-            Some(n) => {
-                out.truncate(n);
-                true
-            }
-            None => false,
         }
     }
 }
@@ -536,12 +518,6 @@ fn default_worker_count() -> usize {
     {
         1
     }
-}
-
-/// Entrypoint for `httpbin_mh`: reads `BIND` (default `127.0.0.1:8080`) and optional
-/// `HTTPBIN_WORKERS` / `WORKERS` env vars, then serves forever.
-pub fn run_from_env() -> std::io::Result<()> {
-    run_from_env_with_workers(None)
 }
 
 /// Entrypoint for `httpbin_mh` with an optional validated `--workers <N>` CLI override.

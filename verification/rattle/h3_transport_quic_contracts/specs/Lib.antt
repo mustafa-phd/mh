@@ -447,8 +447,89 @@ qt_pcr_in_spec a b = leb 0 a && leb 0 b
 abbrev pub qt_pcr_res_spec : ℕ → Bool
 qt_pcr_res_spec len = eqb len 8
 
-abbrev pub w12_compat_bound_spec : ℕ → ℕ → Bool
-w12_compat_bound_spec v lim = leb v lim
+abbrev pub h3t_f10_h3csu_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_h3csu_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_h3csu_streams_spec : ℕ → ℕ → Bool
+h3t_f10_h3csu_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_h3cex_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_h3cex_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_h3cex_streams_spec : ℕ → ℕ → Bool
+h3t_f10_h3cex_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_h3tre_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_h3tre_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_h3tre_hdrs_spec : ℕ → ℕ → Bool
+h3t_f10_h3tre_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_h3trf_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_h3trf_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_h3trf_streams_spec : ℕ → ℕ → Bool
+h3t_f10_h3trf_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_mipar_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_mipar_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_mipar_addrs_spec : ℕ → ℕ → Bool
+h3t_f10_mipar_addrs_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_qarch_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_qarch_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_qarch_chunks_spec : ℕ → ℕ → Bool
+h3t_f10_qarch_chunks_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f10_qauti_bytes_spec : ℕ → ℕ → Bool
+h3t_f10_qauti_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f10_qauti_streams_spec : ℕ → ℕ → Bool
+h3t_f10_qauti_streams_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_wtem_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_wtem_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_wtem_protos_spec : ℕ → ℕ → Bool
+h3t_f9_wtem_protos_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_msqd_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_msqd_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_msqd_dgms_spec : ℕ → ℕ → Bool
+h3t_f9_msqd_dgms_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_msqa_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_msqa_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_msqa_addrs_spec : ℕ → ℕ → Bool
+h3t_f9_msqa_addrs_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_qela_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_qela_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_qela_lvls_spec : ℕ → ℕ → Bool
+h3t_f9_qela_lvls_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_trmd_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_trmd_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_trmd_steps_spec : ℕ → ℕ → Bool
+h3t_f9_trmd_steps_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_trpm_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_trpm_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_trpm_errs_spec : ℕ → ℕ → Bool
+h3t_f9_trpm_errs_spec cnt cap = leb cnt cap
+
+abbrev pub h3t_f9_trfg_bytes_spec : ℕ → ℕ → Bool
+h3t_f9_trfg_bytes_spec used cap = leb used cap
+
+abbrev pub h3t_f9_trfg_strms_spec : ℕ → ℕ → Bool
+h3t_f9_trfg_strms_spec cnt cap = leb cnt cap
 
 abbrev pub w12_qvi_enc_spec : ℕ → ℕ → Bool
 w12_qvi_enc_spec written cap = leb 1 written && leb written 8 && leb written cap
@@ -590,3 +671,24 @@ w12_q_migr_spec migrations n = leb migrations n
 
 abbrev pub w12_q_bbr_spec : ℕ → ℕ → Bool
 w12_q_bbr_spec cwnd max_c = leb cwnd max_c
+
+abbrev pub w12p_ps_scan_spec : ℕ → ℕ → Bool
+w12p_ps_scan_spec pos n = leb pos n
+
+abbrev pub w12p_cidr_merge_spec : ℕ → ℕ → Bool
+w12p_cidr_merge_spec merged n = leb merged n
+
+abbrev pub w12p_route_match_spec : ℕ → ℕ → Bool
+w12p_route_match_spec groups n = leb groups n
+
+abbrev pub w12p_cap_proto_spec : ℕ → ℕ → Bool
+w12p_cap_proto_spec consumed n = leb consumed n
+
+abbrev pub w12p_ctrl_goaway_spec : ℕ → ℕ → Bool
+w12p_ctrl_goaway_spec admitted n = leb admitted n
+
+abbrev pub w12p_cap_demux_spec : ℕ → ℕ → Bool
+w12p_cap_demux_spec dgrams n = leb dgrams n
+
+abbrev pub w12p_mut_out_spec : ℕ → ℕ → Bool
+w12p_mut_out_spec written cap = leb written cap

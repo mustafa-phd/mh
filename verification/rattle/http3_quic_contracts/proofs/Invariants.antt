@@ -2,52 +2,21 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http3_quic_contracts.crate.given use
-    w12_quic_ack_frame_encode_into-given,
-    w12_quic_new_cid_frame_encode_into-given,
-    w12_h3_push_promise_frame_encode_into-given,
-    w12_masque_addr_req_capsule_encode_into-given
-
-from Rattle.http3_quic_contracts.crate.given use
-    w12_h3_request_stream_state_machine_kernel-given,
-    w12_h3_capsule_stream_decode_kernel-given,
-    w12_h3_wt_session_table_quota_fsm_kernel-given,
-    w12_masque_ip_route_lookup_kernel-given,
-    w12_ohttp_key_configs_list_encode_into-given
-
-from Rattle.http3_quic_contracts.crate.given use
-    w12_h3_priority_update_frame_encode_into-given,
-    w12_h3_wt_bidi_fin_state_machine_kernel-given,
-    w12_h3_control_stream_frame_order_fsm_kernel-given
-
-from Rattle.http3_quic_contracts.crate.given use
-    w12_wt_flow_control_window_ledger_kernel-given,
-    w12_wt_available_protocols_sfv_encode_into-given,
-    w12_masque_ip_route_advert_capsule_encode_into-given,
-    w12_ohttp_encap_req_header_encode_into-given,
-    w12_ohttp_encap_resp_encode_into-given,
-    w12_altsvc_authority_port_parse_kernel-given,
-    w12_masque_icmpv6_checksum_fold_kernel-given
-
-from Rattle.http3_quic_contracts.crate.given use
-    w12_h3_frame_header_encode_into-given,
-    w12_h3_settings_frame_encode_into-given,
-    w12_h3_settings_frame_decode_kernel-given,
-    w12_h3_goaway_monotonic_disposition_kernel-given,
-    w12_h3_push_stream_state_machine_kernel-given,
-    w12_h3_wt_session_lifecycle_fsm_kernel-given,
-    w12_h3_wt_close_capsule_encode_into-given,
-    w12_h3_wt_protocol_negotiate_kernel-given,
-    w12_h3_wt_origin_tuple_validate_kernel-given,
-    w12_masque_udp_datagram_encode_into-given,
-    w12_masque_ip_address_assign_capsule_encode_into-given,
-    w12_masque_ipv4_ones_comp_checksum_kernel-given,
-    w12_altsvc_entry_encode_into-given,
-    w12_altsvc_header_scan_kernel-given,
-    w12_ohttp_key_config_encode_into-given
-
-from Rattle.http3_quic_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
-
-from Rattle.http3_quic_contracts.crate.given use
+    h3_f10_altsvc_trusted_u64_encode_dyn_fsm_loop-given,
+    h3_f10_early_data_too_early_reason_combine_fsm_loop-given,
+    h3_f10_h3_conn_wt_bidi_fast_cfg_goaway_fsm_loop-given,
+    h3_f10_h3_masque_capsule_addr_entries_fsm_loop-given,
+    h3_f10_h3_qlog_hook_cold_stats_on_event_fsm_loop-given,
+    h3_f10_h3_quic_reset_token_long_hdr_encode_fsm_loop-given,
+    h3_f10_masque_ip_ipv4_icmpv6_ones_comp_sum_fsm_loop-given,
+    h3_f10_ohttp_hpke_key_nonce_encode_configs_fsm_loop-given,
+    h3_f9_h3_conn_outbound_checked_encoder_box_fsm_loop-given,
+    h3_f9_h3_conn_role_clamp_varint_u64_fsm_loop-given,
+    h3_f9_h3_conn_wt_bidi_fin_custom_setting_fsm_loop-given,
+    h3_f9_h3_wt_available_protocols_negotiate_fsm_loop-given,
+    h3_f9_h3_wt_origin_policy_extract_parts_fsm_loop-given,
+    h3_f9_quic_conn_close_version_list_iter_fsm_loop-given,
+    h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop-given,
     h3_request_stream_fsm_kernel-given, h3_masque_udp_datagram_batch_kernel-given,
     h3_qlog_stats_accumulate_kernel-given,
     h3_pseudo_header_order_check_kernel-given, h3_grease_frame_type_count_kernel-given,
@@ -145,6 +114,49 @@ from Rattle.http3_quic_contracts.crate.given use
 from Rattle.http3_quic_contracts.specs use is_monotone_noninc_from, is_monotone_noninc_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
+from Rattle.http3_quic_contracts.crate.given use
+    w12_quic_ack_frame_encode_into-given,
+    w12_quic_new_cid_frame_encode_into-given,
+    w12_h3_push_promise_frame_encode_into-given,
+    w12_masque_addr_req_capsule_encode_into-given
+
+from Rattle.http3_quic_contracts.crate.given use
+    w12_h3_request_stream_state_machine_kernel-given,
+    w12_h3_capsule_stream_decode_kernel-given,
+    w12_h3_wt_session_table_quota_fsm_kernel-given,
+    w12_masque_ip_route_lookup_kernel-given,
+    w12_ohttp_key_configs_list_encode_into-given
+
+from Rattle.http3_quic_contracts.crate.given use
+    w12_h3_priority_update_frame_encode_into-given,
+    w12_h3_wt_bidi_fin_state_machine_kernel-given,
+    w12_h3_control_stream_frame_order_fsm_kernel-given
+
+from Rattle.http3_quic_contracts.crate.given use
+    w12_wt_flow_control_window_ledger_kernel-given,
+    w12_wt_available_protocols_sfv_encode_into-given,
+    w12_masque_ip_route_advert_capsule_encode_into-given,
+    w12_ohttp_encap_req_header_encode_into-given,
+    w12_ohttp_encap_resp_encode_into-given,
+    w12_altsvc_authority_port_parse_kernel-given,
+    w12_masque_icmpv6_checksum_fold_kernel-given
+
+from Rattle.http3_quic_contracts.crate.given use
+    w12_h3_frame_header_encode_into-given,
+    w12_h3_settings_frame_encode_into-given,
+    w12_h3_settings_frame_decode_kernel-given,
+    w12_h3_goaway_monotonic_disposition_kernel-given,
+    w12_h3_push_stream_state_machine_kernel-given,
+    w12_h3_wt_session_lifecycle_fsm_kernel-given,
+    w12_h3_wt_close_capsule_encode_into-given,
+    w12_h3_wt_protocol_negotiate_kernel-given,
+    w12_h3_wt_origin_tuple_validate_kernel-given,
+    w12_masque_udp_datagram_encode_into-given,
+    w12_masque_ip_address_assign_capsule_encode_into-given,
+    w12_masque_ipv4_ones_comp_checksum_kernel-given,
+    w12_altsvc_entry_encode_into-given,
+    w12_altsvc_header_scan_kernel-given,
+    w12_ohttp_key_config_encode_into-given
 
 abbrev pub validate_goaway_sequence {𝓁} : validate_goaway_sequence-given {𝓁, _}
 validate_goaway_sequence = record {
@@ -949,22 +961,94 @@ h3_qlog_stats_accumulate_kernel = record {
   h3qlg_loop-measure = λ now. length now.frame_lens - now.i;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub h3_f10_altsvc_trusted_u64_encode_dyn_fsm_loop {𝓁} : h3_f10_altsvc_trusted_u64_encode_dyn_fsm_loop-given {𝓁, _}
+h3_f10_altsvc_trusted_u64_encode_dyn_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub h3_f10_early_data_too_early_reason_combine_fsm_loop {𝓁} : h3_f10_early_data_too_early_reason_combine_fsm_loop-given {𝓁, _}
+h3_f10_early_data_too_early_reason_combine_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub h3_f10_h3_conn_wt_bidi_fast_cfg_goaway_fsm_loop {𝓁} : h3_f10_h3_conn_wt_bidi_fast_cfg_goaway_fsm_loop-given {𝓁, _}
+h3_f10_h3_conn_wt_bidi_fast_cfg_goaway_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f10_h3_masque_capsule_addr_entries_fsm_loop {𝓁} : h3_f10_h3_masque_capsule_addr_entries_fsm_loop-given {𝓁, _}
+h3_f10_h3_masque_capsule_addr_entries_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f10_h3_qlog_hook_cold_stats_on_event_fsm_loop {𝓁} : h3_f10_h3_qlog_hook_cold_stats_on_event_fsm_loop-given {𝓁, _}
+h3_f10_h3_qlog_hook_cold_stats_on_event_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f10_h3_quic_reset_token_long_hdr_encode_fsm_loop {𝓁} : h3_f10_h3_quic_reset_token_long_hdr_encode_fsm_loop-given {𝓁, _}
+h3_f10_h3_quic_reset_token_long_hdr_encode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f10_masque_ip_ipv4_icmpv6_ones_comp_sum_fsm_loop {𝓁} : h3_f10_masque_ip_ipv4_icmpv6_ones_comp_sum_fsm_loop-given {𝓁, _}
+h3_f10_masque_ip_ipv4_icmpv6_ones_comp_sum_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f10_ohttp_hpke_key_nonce_encode_configs_fsm_loop {𝓁} : h3_f10_ohttp_hpke_key_nonce_encode_configs_fsm_loop-given {𝓁, _}
+h3_f10_ohttp_hpke_key_nonce_encode_configs_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_h3_conn_outbound_checked_encoder_box_fsm_loop {𝓁} : h3_f9_h3_conn_outbound_checked_encoder_box_fsm_loop-given {𝓁, _}
+h3_f9_h3_conn_outbound_checked_encoder_box_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_h3_conn_role_clamp_varint_u64_fsm_loop {𝓁} : h3_f9_h3_conn_role_clamp_varint_u64_fsm_loop-given {𝓁, _}
+h3_f9_h3_conn_role_clamp_varint_u64_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_h3_conn_wt_bidi_fin_custom_setting_fsm_loop {𝓁} : h3_f9_h3_conn_wt_bidi_fin_custom_setting_fsm_loop-given {𝓁, _}
+h3_f9_h3_conn_wt_bidi_fin_custom_setting_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_h3_wt_available_protocols_negotiate_fsm_loop {𝓁} : h3_f9_h3_wt_available_protocols_negotiate_fsm_loop-given {𝓁, _}
+h3_f9_h3_wt_available_protocols_negotiate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_h3_wt_origin_policy_extract_parts_fsm_loop {𝓁} : h3_f9_h3_wt_origin_policy_extract_parts_fsm_loop-given {𝓁, _}
+h3_f9_h3_wt_origin_policy_extract_parts_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_quic_conn_close_version_list_iter_fsm_loop {𝓁} : h3_f9_quic_conn_close_version_list_iter_fsm_loop-given {𝓁, _}
+h3_f9_quic_conn_close_version_list_iter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop {𝓁} : h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop-given {𝓁, _}
+h3_f9_quic_encryption_level_zero_rtt_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
 abbrev pub w12_h3_frame_header_encode_into {𝓁} : w12_h3_frame_header_encode_into-given {𝓁, _}

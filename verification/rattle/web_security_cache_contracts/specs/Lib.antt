@@ -251,8 +251,95 @@ wsc_f8_wsc_redir_hops_spec cnt cap = leb cnt cap
 abbrev pub cc_norm_directives_out_bound_spec : ℕ → ℕ → ℕ → Bool
 cc_norm_directives_out_bound_spec written src_len out_len = leb written src_len && leb written out_len
 
-abbrev pub w12_compat_bound_spec : ℕ → ℕ → Bool
-w12_compat_bound_spec v lim = leb v lim
+abbrev pub wsc_f10_cachev_bytes_spec : ℕ → ℕ → Bool
+wsc_f10_cachev_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f10_cachev_fields_spec : ℕ → ℕ → Bool
+wsc_f10_cachev_fields_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f10_cdnc_bytes_spec : ℕ → ℕ → Bool
+wsc_f10_cdnc_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f10_cdnc_rules_spec : ℕ → ℕ → Bool
+wsc_f10_cdnc_rules_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f10_cdict_bytes_spec : ℕ → ℕ → Bool
+wsc_f10_cdict_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f10_cdict_rules_spec : ℕ → ℕ → Bool
+wsc_f10_cdict_rules_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f10_corsfw_bytes_spec : ℕ → ℕ → Bool
+wsc_f10_corsfw_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f10_corsfw_items_spec : ℕ → ℕ → Bool
+wsc_f10_corsfw_items_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f10_poolid_bytes_spec : ℕ → ℕ → Bool
+wsc_f10_poolid_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f10_poolid_conns_spec : ℕ → ℕ → Bool
+wsc_f10_poolid_conns_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f10_poolkp_bytes_spec : ℕ → ℕ → Bool
+wsc_f10_poolkp_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f10_poolkp_slots_spec : ℕ → ℕ → Bool
+wsc_f10_poolkp_slots_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f10_pshash_bytes_spec : ℕ → ℕ → Bool
+wsc_f10_pshash_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f10_pshash_params_spec : ℕ → ℕ → Bool
+wsc_f10_pshash_params_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f10_pstat_bytes_spec : ℕ → ℕ → Bool
+wsc_f10_pstat_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f10_pstat_entries_spec : ℕ → ℕ → Bool
+wsc_f10_pstat_entries_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f9_asve_bytes_spec : ℕ → ℕ → Bool
+wsc_f9_asve_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f9_asve_entries_spec : ℕ → ℕ → Bool
+wsc_f9_asve_entries_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f9_asvc_bytes_spec : ℕ → ℕ → Bool
+wsc_f9_asvc_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f9_asvc_entries_spec : ℕ → ℕ → Bool
+wsc_f9_asvc_entries_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f9_chur_bytes_spec : ℕ → ℕ → Bool
+wsc_f9_chur_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f9_chur_rules_spec : ℕ → ℕ → Bool
+wsc_f9_chur_rules_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f9_cch_bytes_spec : ℕ → ℕ → Bool
+wsc_f9_cch_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f9_cch_hdrs_spec : ℕ → ℕ → Bool
+wsc_f9_cch_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f9_ckhm_bytes_spec : ℕ → ℕ → Bool
+wsc_f9_ckhm_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f9_ckhm_meths_spec : ℕ → ℕ → Bool
+wsc_f9_ckhm_meths_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f9_cors_bytes_spec : ℕ → ℕ → Bool
+wsc_f9_cors_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f9_cors_hdrs_spec : ℕ → ℕ → Bool
+wsc_f9_cors_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub wsc_f9_csp_bytes_spec : ℕ → ℕ → Bool
+wsc_f9_csp_bytes_spec used cap = leb used cap
+
+abbrev pub wsc_f9_csp_dirs_spec : ℕ → ℕ → Bool
+wsc_f9_csp_dirs_spec cnt cap = leb cnt cap
 
 abbrev pub w12_wsc_cache_heuristic_status_and_age_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
 w12_wsc_cache_heuristic_status_and_age_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615

@@ -1,49 +1,21 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.http1_framing_contracts.crate.given use
-    w12g_h1_date_rfc7231_imf_fixdate_validate_exec-given,
-    w12g_h1_server_timing_metrics_scan_exec-given,
-    w12g_h1_traceparent_w3c_validate_exec-given,
-    w12g_h1_forwarded_rfc7239_encode_into_slice-given,
-    w12g_h1_if_none_match_list_scan_exec-given,
-    w12g_h1_websocket_key_24b64_validate_exec-given,
-    w12g_h1_baggage_list_member_cap_exec-given,
-    w12g_h1_prefer_header_directives_scan_exec-given,
-    w12g_h1_content_encoding_stack_depth_exec-given,
-    w12g_h1_max_forwards_decrement_encode_into_slice-given,
-    w12g_h1_upgrade_insecure_requests_check_exec-given,
-    w12g_h1_accept_ranges_unit_classify_exec-given,
-    w12g_h1_location_redirect_relative_classify_exec-given,
-    w12g_h1_link_preload_rel_extract_exec-given
-from Rattle.http1_framing_contracts.crate.given use
-    w12_h1_keepalive_timeout_max_parse_exec-given,
-    w12_h1_expect_100_continue_classify_exec-given,
-    w12_h1_upgrade_protocol_token_scan_exec-given,
-    w12_h1_request_line_encode_into_slice-given,
-    w12_h1_response_status_encode_into_slice-given,
-    w12_h1_allow_methods_bitmask_scan_exec-given,
-    w12_h1_via_pseudonym_chain_depth_exec-given,
-    w12_h1_content_disposition_filename_extract_into_slice-given,
-    w12_h1_retry_after_delta_parse_exec-given,
-    w12_h1_accept_charset_utf8_pref_exec-given,
-    w12_h1_alt_svc_entry_parse_exec-given,
-    w12_h1_te_trailers_header_validate_exec-given
 
 from Rattle.http1_framing_contracts.crate.given use
-    w12_http1_request_line_encode_into-given,
-    w12_http1_status_line_encode_into-given,
-    w12_http1_header_line_encode_into-given,
-    w12_forwarded_elements_scan_kernel-given,
-    w12_cond_etag_compare_kernel-given,
-    w12_server_timing_metric_encode_into-given,
-    w12_traceparent_w3c_parse_kernel-given,
-    w12_baggage_members_scan_kernel-given,
-    w12_ws_frame_header_encode_into-given,
-    w12_ws_payload_mask_xor_in_place-given
-
-from Rattle.http1_framing_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
-
-from Rattle.http1_framing_contracts.crate.given use
+    h1_f10_extensions_any_clone_box_mut_fsm_loop-given,
+    h1_f10_forwarded_node_id_element_xff_iter_fsm_loop-given,
+    h1_f10_header_types_secure_config_meta_fsm_loop-given,
+    h1_f10_http1_encode_prevalidated_stream_fsm_loop-given,
+    h1_f10_priority_sfv_min_int_inner_list_fsm_loop-given,
+    h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop-given,
+    h1_f10_typed_header_insert_decode_err_fsm_loop-given,
+    h1_f9_bhttp_request_method_framing_fsm_loop-given,
+    h1_f9_bhttp_to_verified_http1_into_fsm_loop-given,
+    h1_f9_h1_encode_canonical_reason_rest_fsm_loop-given,
+    h1_f9_h1_sse42_parse_header_block_fsm_loop-given,
+    h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop-given,
+    h1_f9_http1_encode_status_req_prefix_fsm_loop-given,
+    h1_f9_http1_encode_validate_one_header_fsm_loop-given,
     h1_request_line_split_kernel-given, h1_status_line_parse_kernel-given,
     http1_encode_header_line_into_slice-given, h1_f8_single_pass_vectored_spill_enc_fsm_loop-given,
     h1_f8_stage_sink_atomic_head_commit_fsm_loop-given,
@@ -113,6 +85,46 @@ from Rattle.http1_framing_contracts.crate.given use
 from Rattle.http1_framing_contracts.specs use all_eq_to, all_equal_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
+from Rattle.http1_framing_contracts.crate.given use
+    w12g_h1_date_rfc7231_imf_fixdate_validate_exec-given,
+    w12g_h1_server_timing_metrics_scan_exec-given,
+    w12g_h1_traceparent_w3c_validate_exec-given,
+    w12g_h1_forwarded_rfc7239_encode_into_slice-given,
+    w12g_h1_if_none_match_list_scan_exec-given,
+    w12g_h1_websocket_key_24b64_validate_exec-given,
+    w12g_h1_baggage_list_member_cap_exec-given,
+    w12g_h1_prefer_header_directives_scan_exec-given,
+    w12g_h1_content_encoding_stack_depth_exec-given,
+    w12g_h1_max_forwards_decrement_encode_into_slice-given,
+    w12g_h1_upgrade_insecure_requests_check_exec-given,
+    w12g_h1_accept_ranges_unit_classify_exec-given,
+    w12g_h1_location_redirect_relative_classify_exec-given,
+    w12g_h1_link_preload_rel_extract_exec-given
+from Rattle.http1_framing_contracts.crate.given use
+    w12_h1_keepalive_timeout_max_parse_exec-given,
+    w12_h1_expect_100_continue_classify_exec-given,
+    w12_h1_upgrade_protocol_token_scan_exec-given,
+    w12_h1_request_line_encode_into_slice-given,
+    w12_h1_response_status_encode_into_slice-given,
+    w12_h1_allow_methods_bitmask_scan_exec-given,
+    w12_h1_via_pseudonym_chain_depth_exec-given,
+    w12_h1_content_disposition_filename_extract_into_slice-given,
+    w12_h1_retry_after_delta_parse_exec-given,
+    w12_h1_accept_charset_utf8_pref_exec-given,
+    w12_h1_alt_svc_entry_parse_exec-given,
+    w12_h1_te_trailers_header_validate_exec-given
+
+from Rattle.http1_framing_contracts.crate.given use
+    w12_http1_request_line_encode_into-given,
+    w12_http1_status_line_encode_into-given,
+    w12_http1_header_line_encode_into-given,
+    w12_forwarded_elements_scan_kernel-given,
+    w12_cond_etag_compare_kernel-given,
+    w12_server_timing_metric_encode_into-given,
+    w12_traceparent_w3c_parse_kernel-given,
+    w12_baggage_members_scan_kernel-given,
+    w12_ws_frame_header_encode_into-given,
+    w12_ws_payload_mask_xor_in_place-given
 
 abbrev pub all_content_lengths_equal {𝓁} : all_content_lengths_equal-given {𝓁, _}
 all_content_lengths_equal = record {
@@ -753,22 +765,88 @@ h1_status_line_parse_kernel = record {
   h1sl_r-measure = λ now. length now.line - now.pos;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub h1_f10_extensions_any_clone_box_mut_fsm_loop {𝓁} : h1_f10_extensions_any_clone_box_mut_fsm_loop-given {𝓁, _}
+h1_f10_extensions_any_clone_box_mut_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub h1_f10_forwarded_node_id_element_xff_iter_fsm_loop {𝓁} : h1_f10_forwarded_node_id_element_xff_iter_fsm_loop-given {𝓁, _}
+h1_f10_forwarded_node_id_element_xff_iter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub h1_f10_header_types_secure_config_meta_fsm_loop {𝓁} : h1_f10_header_types_secure_config_meta_fsm_loop-given {𝓁, _}
+h1_f10_header_types_secure_config_meta_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_http1_encode_prevalidated_stream_fsm_loop {𝓁} : h1_f10_http1_encode_prevalidated_stream_fsm_loop-given {𝓁, _}
+h1_f10_http1_encode_prevalidated_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_priority_sfv_min_int_inner_list_fsm_loop {𝓁} : h1_f10_priority_sfv_min_int_inner_list_fsm_loop-given {𝓁, _}
+h1_f10_priority_sfv_min_int_inner_list_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop {𝓁} : h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop-given {𝓁, _}
+h1_f10_proto_shared_urgency_buckets_unlink_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f10_typed_header_insert_decode_err_fsm_loop {𝓁} : h1_f10_typed_header_insert_decode_err_fsm_loop-given {𝓁, _}
+h1_f10_typed_header_insert_decode_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f9_bhttp_request_method_framing_fsm_loop {𝓁} : h1_f9_bhttp_request_method_framing_fsm_loop-given {𝓁, _}
+h1_f9_bhttp_request_method_framing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f9_bhttp_to_verified_http1_into_fsm_loop {𝓁} : h1_f9_bhttp_to_verified_http1_into_fsm_loop-given {𝓁, _}
+h1_f9_bhttp_to_verified_http1_into_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f9_h1_encode_canonical_reason_rest_fsm_loop {𝓁} : h1_f9_h1_encode_canonical_reason_rest_fsm_loop-given {𝓁, _}
+h1_f9_h1_encode_canonical_reason_rest_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f9_h1_sse42_parse_header_block_fsm_loop {𝓁} : h1_f9_h1_sse42_parse_header_block_fsm_loop-given {𝓁, _}
+h1_f9_h1_sse42_parse_header_block_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop {𝓁} : h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop-given {𝓁, _}
+h1_f9_h1_sse42_val_eol_trim_ows_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f9_http1_encode_status_req_prefix_fsm_loop {𝓁} : h1_f9_http1_encode_status_req_prefix_fsm_loop-given {𝓁, _}
+h1_f9_http1_encode_status_req_prefix_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h1_f9_http1_encode_validate_one_header_fsm_loop {𝓁} : h1_f9_http1_encode_validate_one_header_fsm_loop-given {𝓁, _}
+h1_f9_http1_encode_validate_one_header_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
 abbrev pub w12_http1_request_line_encode_into {𝓁} : w12_http1_request_line_encode_into-given {𝓁, _}

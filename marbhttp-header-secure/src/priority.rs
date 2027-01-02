@@ -71,13 +71,13 @@ pub mod sfv {
         raw: &'a [u8],
         pos: usize,
     }
-    #[doc = "Zero-copy RFC 9651 §3.3 Item (`bare` item plus [`Params`])."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct Item<'a> {
-        #[doc = "Bare item value."]
-        pub bare: BareItem<'a>,
-        #[doc = "Associated parameters."]
-        pub params: Params<'a>,
+    crate::doc_struct! {
+        #[doc = "Zero-copy RFC 9651 §3.3 Item (`bare` item plus [`Params`])."]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct Item<'a> {
+            bare: BareItem<'a> => "Bare item value.";
+            params: Params<'a> => "Associated parameters.";
+        }
     }
     #[doc = "Zero-copy RFC 9651 §3.1.1 Inner List (`(item1 item2);params`)."]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,13 +103,13 @@ pub mod sfv {
         raw: &'a [u8],
         pos: usize,
     }
-    #[doc = "Member of an RFC 9651 List or Dictionary value (either an [`Item`] or an [`InnerList`])."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum ListMember<'a> {
-        #[doc = "Single structured item with optional parameters."]
-        Item(Item<'a>),
-        #[doc = "Parenthesized inner list of items with optional parameters."]
-        InnerList(InnerList<'a>),
+    doc_enum! {
+        #[doc = "Member of an RFC 9651 List or Dictionary value (either an [`Item`] or an [`InnerList`])."]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum ListMember<'a> {
+            "Single structured item with optional parameters." => Item(Item<'a>);
+            "Parenthesized inner list of items with optional parameters." => InnerList(InnerList<'a>);
+        }
     }
     #[derive(Clone, Debug)]
     struct SfvCursor<'a> {
@@ -131,13 +131,13 @@ pub mod sfv {
     pub type ItemEntry<'a> = (BareItem<'a>, &'a [ParamEntry<'a>]);
     #[doc = "Dictionary `(key, bare, params)` entry for RFC 9651 dictionary serialization."]
     pub type DictEntry<'a> = (&'a [u8], BareItem<'a>, &'a [ParamEntry<'a>]);
-    #[doc = "Member entry for RFC 9651 List and Dictionary serialization supporting both items and inner lists."]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum MemberEntry<'a> {
-        #[doc = "Single structured item `(bare, params)`."]
-        Item(BareItem<'a>, &'a [ParamEntry<'a>]),
-        #[doc = "Parenthesized inner list `(items, params)`."]
-        InnerList(&'a [ItemEntry<'a>], &'a [ParamEntry<'a>]),
+    doc_enum! {
+        #[doc = "Member entry for RFC 9651 List and Dictionary serialization supporting both items and inner lists."]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum MemberEntry<'a> {
+            "Single structured item `(bare, params)`." => Item(BareItem<'a>, &'a [ParamEntry<'a>]);
+            "Parenthesized inner list `(items, params)`." => InnerList(&'a [ItemEntry<'a>], &'a [ParamEntry<'a>]);
+        }
     }
     #[doc = "Dictionary `(key, member)` entry supporting both items and inner lists."]
     pub type DictMemberEntry<'a> = (&'a [u8], MemberEntry<'a>);
@@ -668,16 +668,14 @@ pub mod sfv {
                 let f = (abs % 1000) as u16;
                 let (d0, d1, d2) = ((f / 100) as u8, ((f / 10) % 10) as u8, (f % 10) as u8);
                 (buf[21], buf[22], buf[23]) = (b'0' + d0, b'0' + d1, b'0' + d2);
-                out.try_extend_from_slice(
-                    &buf[start
-                        ..21 + if d2 != 0 {
-                            3
-                        } else if d1 != 0 {
-                            2
-                        } else {
-                            1
-                        }],
-                )?;
+                let flen = if d2 != 0 {
+                    3
+                } else if d1 != 0 {
+                    2
+                } else {
+                    1
+                };
+                out.try_extend_from_slice(&buf[start..21 + flen])?;
             }
             BareItem::String(s) => write_quoted_escaped(s, |b| b != b'"' && b != b'\\', SfvError::InvalidValue, out)?,
             BareItem::RawString(s) => {
@@ -996,7 +994,7 @@ pub mod sfv {
     impl core::iter::FusedIterator for ParamsIter<'_> {}
     impl<'a> InnerList<'a> {
         crate::pub_getters! {
-        "Returns a zero-copy iterator over [`Item`] members of this inner list." => const iter(&self) -> InnerListIter<'a> = InnerListIter { raw: self.inner, pos: 0 };
+            "Returns a zero-copy iterator over [`Item`] members of this inner list." => const iter(&self) -> InnerListIter<'a> = InnerListIter { raw: self.inner, pos: 0 };
         }
         #[doc = "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings."]
         #[inline]
@@ -1089,21 +1087,21 @@ pub mod sfv {
         pub(crate) const fn as_item(self) -> Option<Item<'a>> {
             match self {
                 Self::Item(it) => Some(it),
-                Self::InnerList(_) => None,
+                _ => None,
             }
         }
         #[inline(always)]
         pub(crate) const fn as_inner_list(self) -> Option<InnerList<'a>> {
             match self {
                 Self::InnerList(il) => Some(il),
-                Self::Item(_) => None,
+                _ => None,
             }
         }
         #[inline(always)]
         pub(crate) const fn as_bare(self) -> Option<BareItem<'a>> {
             match self {
                 Self::Item(it) => Some(it.bare),
-                Self::InnerList(_) => None,
+                _ => None,
             }
         }
     }
@@ -1217,19 +1215,14 @@ pub mod sfv {
     }
     impl core::iter::FusedIterator for DictIter<'_> {}
     crate::pub_getters! {
-    "Parses an RFC 9651 §4.2.3 Structured Field Item." => fn parse_item(input: &[u8]) -> Result<Item<'_>, SfvError> = Item::parse(input);
-    "Parses an RFC 9651 §4.2.1 Structured Field List into a zero-copy streaming [`ListIter`]." => const fn parse_list(input: &[u8]) -> ListIter<'_> = ListIter(SfvCursor::new(input, false));
-    "Parses an RFC 9651 §4.2.2 Structured Field Dictionary into a zero-copy streaming [`DictIter`]." => const fn parse_dict(input: &[u8]) -> DictIter<'_> = DictIter(SfvCursor::new(input, false));
-    }
-    #[doc = "Transactionally serializes an RFC 9651 List of items and/or inner lists into `out`."]
-    #[inline]
-    pub fn encode_list_members<S: ByteSink + ?Sized>(members: &[MemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        write_comma_items(members, &mut crate::sink::DynSinkRef(out), |&m, s| write_member_entry(m, s))
-    }
-    #[doc = "Unescapes a parsed [`BareItem::String`] slice (`\\\"` and `\\\\`) into `out` without heap allocation."]
-    #[inline]
-    pub fn unescape_string<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, SfvError> {
-        write_atomic(out, |s| walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| Ok(s.try_extend_from_slice(seg)?)))
+        "Parses an RFC 9651 §4.2.3 Structured Field Item." => fn parse_item(input: &[u8]) -> Result<Item<'_>, SfvError> = Item::parse(input);
+        "Parses an RFC 9651 §4.2.1 Structured Field List into a zero-copy streaming [`ListIter`]." => const fn parse_list(input: &[u8]) -> ListIter<'_> = ListIter(SfvCursor::new(input, false));
+        "Parses an RFC 9651 §4.2.2 Structured Field Dictionary into a zero-copy streaming [`DictIter`]." => const fn parse_dict(input: &[u8]) -> DictIter<'_> = DictIter(SfvCursor::new(input, false));
+        #[inline] fn encode_list_members[S: ByteSink + ?Sized](members: &[MemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> =>
+            write_comma_items(members, &mut crate::sink::DynSinkRef(out), |&m, s| write_member_entry(m, s)), "Transactionally serializes an RFC 9651 List of items and/or inner lists into `out`.";
+        #[inline] fn unescape_string[S: ByteSink + ?Sized](raw: &[u8], out: &mut S) -> Result<usize, SfvError> =>
+            write_atomic(out, |s| walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| Ok(s.try_extend_from_slice(seg)?))),
+            "Unescapes a parsed [`BareItem::String`] slice (`\\\"` and `\\\\`) into `out` without heap allocation.";
     }
     #[cfg(any(feature = "proto-h2-h3", feature = "extensions"))]
     #[inline]
@@ -1278,11 +1271,19 @@ pub mod sfv {
             }
         }
     }
-    #[doc = "Transactionally serializes RFC 9651 parameters into `out` (canonical form, omitting `=?1` for boolean `true`)."]
-    #[inline]
-    pub fn encode_params<S: ByteSink + ?Sized>(params: &[ParamEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        crate::ret_if!(params.is_empty(), Ok(0));
-        crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), params.len() * 8, |s| write_params(params, s))
+    crate::pub_getters! {
+        #[inline] fn encode_params[S: ByteSink + ?Sized](params: &[ParamEntry<'_>], out: &mut S) -> Result<usize, SfvError> => {
+            crate::ret_if!(params.is_empty(), Ok(0));
+            crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), params.len() * 8, |s| write_params(params, s))
+        }, "Transactionally serializes RFC 9651 parameters into `out` (canonical form, omitting `=?1` for boolean `true`).";
+        #[inline] fn encode_inner_list[S: ByteSink + ?Sized](items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<usize, SfvError> =>
+            crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), items.len() * 8, |s| write_inner_list_entries(items, params, s)), "Transactionally serializes an RFC 9651 Inner List into `out`.";
+        #[inline] fn encode_dict[S: ByteSink + ?Sized](entries: &[DictEntry<'_>], out: &mut S) -> Result<usize, SfvError> =>
+            encode_dict_slice(entries, &mut crate::sink::DynSinkRef(out), |&(k, b, p)| (k, MemberEntry::Item(b, p))),
+            "Transactionally serializes an RFC 9651 Dictionary of `(key, bare, params)` entries into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins).";
+        #[inline] fn encode_dict_members[S: ByteSink + ?Sized](entries: &[DictMemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> =>
+            encode_dict_slice(entries, &mut crate::sink::DynSinkRef(out), |&(k, m)| (k, m)),
+            "Transactionally serializes an RFC 9651 Dictionary supporting both items and inner lists into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins).";
     }
     #[doc = "Transactionally serializes an RFC 9651 Item (`bare` + `params`) into `out`."]
     #[inline]
@@ -1294,11 +1295,6 @@ pub mod sfv {
             }
             Ok(())
         })
-    }
-    #[doc = "Transactionally serializes an RFC 9651 Inner List into `out`."]
-    #[inline]
-    pub fn encode_inner_list<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        crate::sink::stage_atomic::<128, _>(&mut crate::sink::DynSinkRef(out), items.len() * 8, |s| write_inner_list_entries(items, params, s))
     }
     #[doc = "Transactionally serializes an RFC 9651 List of items into `out`."]
     #[inline]
@@ -1325,16 +1321,6 @@ pub mod sfv {
             )
         })
     }
-    #[doc = "Transactionally serializes an RFC 9651 Dictionary of `(key, bare, params)` entries into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins)."]
-    #[inline]
-    pub fn encode_dict<S: ByteSink + ?Sized>(entries: &[DictEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        encode_dict_slice(entries, &mut crate::sink::DynSinkRef(out), |&(k, b, p)| (k, MemberEntry::Item(b, p)))
-    }
-    #[doc = "Transactionally serializes an RFC 9651 Dictionary supporting both items and inner lists into `out` (deduplicating duplicate keys per RFC 9651 §3.2 last-write-wins)."]
-    #[inline]
-    pub fn encode_dict_members<S: ByteSink + ?Sized>(entries: &[DictMemberEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
-        encode_dict_slice(entries, &mut crate::sink::DynSinkRef(out), |&(k, m)| (k, m))
-    }
 }
 doc_struct! { /// Canonical RFC 9218 §4 HTTP Extensible Priority parameters (`u` urgency `0..=7`, `i` incremental delivery).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct ExtensiblePriority { urgency: u8 => "Urgency level (`0` = highest, `7` = lowest, default `3`).";
@@ -1344,10 +1330,12 @@ impl ExtensiblePriority {
     #[doc = "Default RFC 9218 priority (`urgency = 3`, `incremental = false`)."]
     pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
     crate::pub_getters! {
-    #[inline(always)] const fn new(urgency: u8, incremental: bool) -> Self =>
-                Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental }, "Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`.";
-    "Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`." => fn try_parse(input: &[u8]) -> Option<Self> = Self::parse(input);
-    "Parses an RFC 9218 §4 priority value, falling back to [`Self::DEFAULT`] if `input` is malformed." => fn parse_or_default(input: &[u8]) -> Self = Self::parse(input).unwrap_or_default();
+        #[inline(always)] const fn new(urgency: u8, incremental: bool) -> Self =>
+            Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental }, "Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`.";
+        "Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`." => fn try_parse(input: &[u8]) -> Option<Self> = Self::parse(input);
+        "Parses an RFC 9218 §4 priority value, falling back to [`Self::DEFAULT`] if `input` is malformed." => fn parse_or_default(input: &[u8]) -> Self = Self::parse(input).unwrap_or_default();
+        #[inline] fn parse_headers_or_default['a, I: IntoIterator<Item = &'a [u8]>](values: I) -> Self =>
+            Self::parse_headers(values).unwrap_or_default(), "Parses multiple `Priority` header field values in order, falling back to [`Self::DEFAULT`] if any value is malformed.";
     }
     #[doc = "Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload) in a single O(n) pass."]
     #[inline]
@@ -1372,10 +1360,6 @@ impl ExtensiblePriority {
             out.parse_into::<false>(v)?;
         }
         Some(out)
-    }
-    crate::pub_getters! {
-    #[inline] fn parse_headers_or_default['a, I: IntoIterator<Item = &'a [u8]>](values: I) -> Self =>
-                Self::parse_headers(values).unwrap_or_default(), "Parses multiple `Priority` header field values in order, falling back to [`Self::DEFAULT`] if any value is malformed.";
     }
     #[cold]
     #[inline(never)]
@@ -1530,8 +1514,8 @@ crate::doc_struct! {
 }
 impl UploadLimit {
     crate::pub_getters! {
-    #[inline(always)] const fn new() -> Self =>
-                Self { max_size: None, min_size: None, expires: None, max_append_size: None, min_append_size: None }, "Creates an empty [`UploadLimit`] with all fields unset.";
+        #[inline(always)] const fn new() -> Self =>
+            Self { max_size: None, min_size: None, expires: None, max_append_size: None, min_append_size: None }, "Creates an empty [`UploadLimit`] with all fields unset.";
     }
     #[doc = "Transactionally encodes this [`UploadLimit`] dictionary into `out`."]
     #[inline]

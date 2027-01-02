@@ -1,37 +1,19 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.chunked_body_contracts.crate.given use
-    w12f_chk_chunk_size_overflow_hex_guard_exec-given,
-    w12f_chk_body_ring_drain_plan_exec-given,
-    w12f_chk_final_zero_chunk_encode_into_slice-given,
-    w12f_chk_trailer_header_declared_match_exec-given,
-    w12f_chk_body_backpressure_watermark_fsm_exec-given,
-    w12f_chk_chunk_split_mtu_plan_exec-given,
-    w12f_chk_partial_crlf_state_carry_exec-given,
-    w12f_chk_body_xor_checksum_slice_exec-given,
-    w12f_chk_body_empty_frame_skip_exec-given,
-    w12f_chk_chunk_ext_name_val_strip_into_slice-given,
-    w12f_chk_eof_close_delimited_drain_exec-given,
-    w12f_chk_body_error_latch_sticky_fsm_exec-given,
-    w12f_chk_chunk_scatter_iovec_plan_exec-given,
-    w12f_chk_trailer_fold_lowercase_into_slice-given
-from Rattle.chunked_body_contracts.crate.given use
-    w12_chk_chunk_header_hex_encode_into_slice-given,
-    w12_chk_chunk_size_and_ext_strict_parse_exec-given,
-    w12_chk_chunked_wire_copy_deframe_into_slice-given,
-    w12_chk_multi_chunk_stream_offsets_scan_exec-given,
-    w12_chk_trailer_section_parse_and_cap_exec-given,
-    w12_chk_trailer_encode_into_slice-given,
-    w12_chk_fixed_cl_remaining_drain_fsm_exec-given,
-    w12_chk_chunk_ext_quoted_val_scan_exec-given,
-    w12_chk_body_coalesce_small_chunks_into_slice-given,
-    w12_chk_body_limited_window_budget_exec-given,
-    w12_chk_chunk_zero_terminator_verify_exec-given,
-    w12_chk_chunk_frame_complete_encode_into_slice-given
-
-from Rattle.chunked_body_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
 
 from Rattle.chunked_body_contracts.crate.given use
+    chk_f10_body_io_owned_trailer_refill_buf_fsm_loop-given,
+    chk_f10_body_io_read_vectored_write_slices_fsm_loop-given,
+    chk_f10_body_lib_max_body_total_budgets_fsm_loop-given,
+    chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop-given,
+    chk_f10_body_next_frame_data_trailers_fsm_loop-given,
+    chk_f10_body_secure_timeout_clock_progress_fsm_loop-given,
+    chk_f9_body_deferred_trailers_inspect_fsm_loop-given,
+    chk_f9_body_frame_data_trailer_transitions_fsm_loop-given,
+    chk_f9_body_limited_chain_fuse_stream_fsm_loop-given,
+    chk_f9_body_secure_digest_from_headers_fsm_loop-given,
+    chk_f9_digest_algorithm_sfv_key_base64_fsm_loop-given,
+    chk_f9_digest_algorithms_multi_hash_set_fsm_loop-given,
     chunked_extension_strict_scan_kernel-given, chunked_trailer_forbidden_scan_kernel-given,
     content_length_stream_countdown_kernel-given, chunked_inplace_frame_offsets_kernel-given,
     chunked_body_decode_into_slice-given, chk_f8_body_chunk_hex_frame_stream_fsm_loop-given,
@@ -102,6 +84,34 @@ from Rattle.chunked_body_contracts.crate.given use
     chunked_validate_trailer_eol-given
 from Rattle.chunked_body_contracts.specs use parse_chunk_hex_go, parse_chunk_hex_spec
 from RattleGenerated.Prelude use drop, length, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.chunked_body_contracts.crate.given use
+    w12f_chk_chunk_size_overflow_hex_guard_exec-given,
+    w12f_chk_body_ring_drain_plan_exec-given,
+    w12f_chk_final_zero_chunk_encode_into_slice-given,
+    w12f_chk_trailer_header_declared_match_exec-given,
+    w12f_chk_body_backpressure_watermark_fsm_exec-given,
+    w12f_chk_chunk_split_mtu_plan_exec-given,
+    w12f_chk_partial_crlf_state_carry_exec-given,
+    w12f_chk_body_xor_checksum_slice_exec-given,
+    w12f_chk_body_empty_frame_skip_exec-given,
+    w12f_chk_chunk_ext_name_val_strip_into_slice-given,
+    w12f_chk_eof_close_delimited_drain_exec-given,
+    w12f_chk_body_error_latch_sticky_fsm_exec-given,
+    w12f_chk_chunk_scatter_iovec_plan_exec-given,
+    w12f_chk_trailer_fold_lowercase_into_slice-given
+from Rattle.chunked_body_contracts.crate.given use
+    w12_chk_chunk_header_hex_encode_into_slice-given,
+    w12_chk_chunk_size_and_ext_strict_parse_exec-given,
+    w12_chk_chunked_wire_copy_deframe_into_slice-given,
+    w12_chk_multi_chunk_stream_offsets_scan_exec-given,
+    w12_chk_trailer_section_parse_and_cap_exec-given,
+    w12_chk_trailer_encode_into_slice-given,
+    w12_chk_fixed_cl_remaining_drain_fsm_exec-given,
+    w12_chk_chunk_ext_quoted_val_scan_exec-given,
+    w12_chk_body_coalesce_small_chunks_into_slice-given,
+    w12_chk_body_limited_window_budget_exec-given,
+    w12_chk_chunk_zero_terminator_verify_exec-given,
+    w12_chk_chunk_frame_complete_encode_into_slice-given
 
 abbrev pub parse_chunk_size_slice {𝓁} : parse_chunk_size_slice-given {𝓁, _}
 parse_chunk_size_slice = record {
@@ -806,24 +816,77 @@ chunked_inplace_frame_offsets_kernel = record {
   chip_hex-measure = λ now. length now.buf - now.pos;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub chk_f10_body_io_owned_trailer_refill_buf_fsm_loop {𝓁} : chk_f10_body_io_owned_trailer_refill_buf_fsm_loop-given {𝓁, _}
+chk_f10_body_io_owned_trailer_refill_buf_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub chk_f10_body_io_read_vectored_write_slices_fsm_loop {𝓁} : chk_f10_body_io_read_vectored_write_slices_fsm_loop-given {𝓁, _}
+chk_f10_body_io_read_vectored_write_slices_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub chk_f10_body_lib_max_body_total_budgets_fsm_loop {𝓁} : chk_f10_body_lib_max_body_total_budgets_fsm_loop-given {𝓁, _}
+chk_f10_body_lib_max_body_total_budgets_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
+abbrev pub chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop {𝓁} : chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop-given {𝓁, _}
+chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f10_body_next_frame_data_trailers_fsm_loop {𝓁} : chk_f10_body_next_frame_data_trailers_fsm_loop-given {𝓁, _}
+chk_f10_body_next_frame_data_trailers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f10_body_secure_timeout_clock_progress_fsm_loop {𝓁} : chk_f10_body_secure_timeout_clock_progress_fsm_loop-given {𝓁, _}
+chk_f10_body_secure_timeout_clock_progress_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_body_deferred_trailers_inspect_fsm_loop {𝓁} : chk_f9_body_deferred_trailers_inspect_fsm_loop-given {𝓁, _}
+chk_f9_body_deferred_trailers_inspect_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_body_frame_data_trailer_transitions_fsm_loop {𝓁} : chk_f9_body_frame_data_trailer_transitions_fsm_loop-given {𝓁, _}
+chk_f9_body_frame_data_trailer_transitions_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_body_limited_chain_fuse_stream_fsm_loop {𝓁} : chk_f9_body_limited_chain_fuse_stream_fsm_loop-given {𝓁, _}
+chk_f9_body_limited_chain_fuse_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_body_secure_digest_from_headers_fsm_loop {𝓁} : chk_f9_body_secure_digest_from_headers_fsm_loop-given {𝓁, _}
+chk_f9_body_secure_digest_from_headers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_digest_algorithm_sfv_key_base64_fsm_loop {𝓁} : chk_f9_digest_algorithm_sfv_key_base64_fsm_loop-given {𝓁, _}
+chk_f9_digest_algorithm_sfv_key_base64_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_digest_algorithms_multi_hash_set_fsm_loop {𝓁} : chk_f9_digest_algorithms_multi_hash_set_fsm_loop-given {𝓁, _}
+chk_f9_digest_algorithms_multi_hash_set_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
 
 abbrev pub w12_chk_chunk_header_hex_encode_into_slice {𝓁} : w12_chk_chunk_header_hex_encode_into_slice-given {𝓁, _}
 w12_chk_chunk_header_hex_encode_into_slice = record {

@@ -2,55 +2,20 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.h3_transport_quic_contracts.crate.given use
-    w12_quic_path_migration_state_fsm_kernel-given,
-    w12_quic_bbr_pacing_gain_fsm_kernel-given
-
-from Rattle.h3_transport_quic_contracts.crate.given use
-    w12_quic_transport_params_block_decode_kernel-given,
-    w12_quic_cubic_congestion_epoch_kernel-given,
-    w12_quic_pn_space_ack_eliciting_tracker_kernel-given,
-    w12_quic_coalesced_datagram_split_kernel-given,
-    w12_h3_transport_frame_batch_encode_into-given
-
-from Rattle.h3_transport_quic_contracts.crate.given use
-    w12_quic_path_challenge_response_encode_into-given,
-    w12_quic_stream_frame_encode_into-given,
-    w12_quic_packet_threshold_loss_detect_kernel-given,
-    w12_quic_pacing_burst_token_bucket_kernel-given,
-    w12_quic_crypto_frame_reassembly_bounds_kernel-given,
-    w12_quic_ecn_counts_monotonic_validate_kernel-given
-
-from Rattle.h3_transport_quic_contracts.crate.given use
-    w12_quic_short_header_encode_into-given,
-    w12_quic_version_neg_packet_encode_into-given,
-    w12_quic_flow_control_credit_ledger_kernel-given,
-    w12_quic_stream_id_quota_ledger_kernel-given,
-    w12_quic_cid_rotation_pool_kernel-given,
-    w12_quic_pmtud_probe_fsm_kernel-given,
-    w12_quic_key_phase_update_tracker_kernel-given,
-    w12_quic_frame_stream_scan_kernel-given,
-    w12_h3_transport_out_err_retry_kernel-given,
-    w12_qlog_json_seq_header_encode_into-given,
-    w12_quic_alpn_h3_negotiate_kernel-given
-
-from Rattle.h3_transport_quic_contracts.crate.given use
-    w12_quic_long_header_encode_into-given,
-    w12_quic_conn_close_frame_encode_into-given,
-    w12_quic_anti_amplification_budget_kernel-given,
-    w12_quic_stateless_reset_verify_kernel-given,
-    w12_quic_transport_param_tlv_encode_into-given,
-    w12_quic_ack_ranges_validate_kernel-given,
-    w12_quic_rtt_pto_backoff_kernel-given,
-    w12_quic_newreno_cwnd_state_kernel-given,
-    w12_h3_transport_prio_flush_schedule_kernel-given,
-    w12_h3_qpack_decoder_buf_ring_into-given,
-    w12_qlog_json_escape_into-given,
-    w12_qlog_json_seq_record_encode_into-given,
-    w12_qlog_hot_cold_stats_fold_kernel-given
-
-from Rattle.h3_transport_quic_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
-
-from Rattle.h3_transport_quic_contracts.crate.given use
+    h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop-given,
+    h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop-given,
+    h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop-given,
+    h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop-given,
+    h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop-given,
+    h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop-given,
+    h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop-given,
+    h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop-given,
+    h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop-given,
+    h3t_f9_masque_requested_address_capsule_fsm_loop-given,
+    h3t_f9_quic_encryption_level_accessor_fsm_loop-given,
+    h3t_f9_transport_max_data_payload_accum_fsm_loop-given,
+    h3t_f9_transport_parts_mut_map_tx_err_fsm_loop-given,
+    h3t_f9_transport_restore_guard_flush_bidi_fsm_loop-given,
     quic_short_header_key_phase_kernel-given, quic_max_data_monotonic_kernel-given,
     quic_new_cid_retire_check_kernel-given, quic_crypto_frame_reassembly_bound_kernel-given,
     quic_path_challenge_response_match_kernel-given,
@@ -134,6 +99,62 @@ from Rattle.h3_transport_quic_contracts.crate.given use
     quic_zero_rtt_policy_replay_scan-given
 from Rattle.h3_transport_quic_contracts.specs use decode_quic_varint_spec, decode_varint_bytes_go
 from RattleGenerated.Prelude use Some, drop, length, ◌+◌, ◌-◌, ◌^◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.h3_transport_quic_contracts.crate.given use
+    w12_quic_path_migration_state_fsm_kernel-given,
+    w12_quic_bbr_pacing_gain_fsm_kernel-given,
+    w12p_masque_proxy_status_token_qstr_scan_kernel-given,
+    w12p_masque_ipv4_cidr_interval_merge_kernel-given,
+    w12p_masque_proto_route_interval_match_kernel-given,
+    w12p_qpack_capsule_protocol_sfv_bool_kernel-given,
+    w12p_h3_ctrl_id_goaway_monotonic_kernel-given,
+    w12p_quinn_capsule_event_demux_eof_kernel-given,
+    w12p_masque_address_assign_capsule_encode_into-given,
+    w12p_masque_route_adv_capsule_encode_into-given,
+    w12p_quinn_wt_fc_capsule_encode_into-given,
+    w12p_quic_gso_segment_pack_into-given
+
+from Rattle.h3_transport_quic_contracts.crate.given use
+    w12_quic_transport_params_block_decode_kernel-given,
+    w12_quic_cubic_congestion_epoch_kernel-given,
+    w12_quic_pn_space_ack_eliciting_tracker_kernel-given,
+    w12_quic_coalesced_datagram_split_kernel-given,
+    w12_h3_transport_frame_batch_encode_into-given
+
+from Rattle.h3_transport_quic_contracts.crate.given use
+    w12_quic_path_challenge_response_encode_into-given,
+    w12_quic_stream_frame_encode_into-given,
+    w12_quic_packet_threshold_loss_detect_kernel-given,
+    w12_quic_pacing_burst_token_bucket_kernel-given,
+    w12_quic_crypto_frame_reassembly_bounds_kernel-given,
+    w12_quic_ecn_counts_monotonic_validate_kernel-given
+
+from Rattle.h3_transport_quic_contracts.crate.given use
+    w12_quic_short_header_encode_into-given,
+    w12_quic_version_neg_packet_encode_into-given,
+    w12_quic_flow_control_credit_ledger_kernel-given,
+    w12_quic_stream_id_quota_ledger_kernel-given,
+    w12_quic_cid_rotation_pool_kernel-given,
+    w12_quic_pmtud_probe_fsm_kernel-given,
+    w12_quic_key_phase_update_tracker_kernel-given,
+    w12_quic_frame_stream_scan_kernel-given,
+    w12_h3_transport_out_err_retry_kernel-given,
+    w12_qlog_json_seq_header_encode_into-given,
+    w12_quic_alpn_h3_negotiate_kernel-given
+
+from Rattle.h3_transport_quic_contracts.crate.given use
+    w12_quic_long_header_encode_into-given,
+    w12_quic_conn_close_frame_encode_into-given,
+    w12_quic_anti_amplification_budget_kernel-given,
+    w12_quic_stateless_reset_verify_kernel-given,
+    w12_quic_transport_param_tlv_encode_into-given,
+    w12_quic_ack_ranges_validate_kernel-given,
+    w12_quic_rtt_pto_backoff_kernel-given,
+    w12_quic_newreno_cwnd_state_kernel-given,
+    w12_h3_transport_prio_flush_schedule_kernel-given,
+    w12_h3_qpack_decoder_buf_ring_into-given,
+    w12_qlog_json_escape_into-given,
+    w12_qlog_json_seq_record_encode_into-given,
+    w12_qlog_hot_cold_stats_fold_kernel-given
 
 abbrev pub decode_quic_varint_slice {𝓁} : decode_quic_varint_slice-given {𝓁, _}
 decode_quic_varint_slice = record {
@@ -805,22 +826,88 @@ quic_path_challenge_response_match_kernel = record {
   qtpcr_loop-measure = λ now. 8 - now.i;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop {𝓁} : h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop-given {𝓁, _}
+h3t_f10_h3_conn_state_cursor_push_trailers_pend_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop {𝓁} : h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop-given {𝓁, _}
+h3t_f10_h3_conn_wt_out_fin_fast_ext_noid_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop {𝓁} : h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop-given {𝓁, _}
+h3t_f10_h3_transport_ext_uni_checked_hdr_close_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop {𝓁} : h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop-given {𝓁, _}
+h3t_f10_h3_transport_uni_bidi_frame_overhead_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop {𝓁} : h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop-given {𝓁, _}
+h3t_f10_masque_ip_assigned_addr_range_info_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop {𝓁} : h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop-given {𝓁, _}
+h3t_f10_quinn_async_ctrl_qpack_read_chunks_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop {𝓁} : h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop-given {𝓁, _}
+h3t_f10_quinn_async_uni_type_timeout_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop {𝓁} : h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop-given {𝓁, _}
+h3t_f9_h3_wt_encode_protocol_map_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop {𝓁} : h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop-given {𝓁, _}
+h3t_f9_masque_datagram_inner_ctx_zero_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_masque_requested_address_capsule_fsm_loop {𝓁} : h3t_f9_masque_requested_address_capsule_fsm_loop-given {𝓁, _}
+h3t_f9_masque_requested_address_capsule_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_quic_encryption_level_accessor_fsm_loop {𝓁} : h3t_f9_quic_encryption_level_accessor_fsm_loop-given {𝓁, _}
+h3t_f9_quic_encryption_level_accessor_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_transport_max_data_payload_accum_fsm_loop {𝓁} : h3t_f9_transport_max_data_payload_accum_fsm_loop-given {𝓁, _}
+h3t_f9_transport_max_data_payload_accum_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_transport_parts_mut_map_tx_err_fsm_loop {𝓁} : h3t_f9_transport_parts_mut_map_tx_err_fsm_loop-given {𝓁, _}
+h3t_f9_transport_parts_mut_map_tx_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h3t_f9_transport_restore_guard_flush_bidi_fsm_loop {𝓁} : h3t_f9_transport_restore_guard_flush_bidi_fsm_loop-given {𝓁, _}
+h3t_f9_transport_restore_guard_flush_bidi_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
 abbrev pub w12_quic_long_header_encode_into {𝓁} : w12_quic_long_header_encode_into-given {𝓁, _}
@@ -1051,4 +1138,68 @@ abbrev pub w12_quic_bbr_pacing_gain_fsm_kernel {𝓁} : w12_quic_bbr_pacing_gain
 w12_quic_bbr_pacing_gain_fsm_kernel = record {
   w12_qbbr_lp = λ now. (now.i ≤ length now.delivered.now) × (now.cwnd ≤ now.max_cwnd);
   w12_qbbr_lp-measure = λ now. length now.delivered - now.i;
+}
+
+abbrev pub w12p_masque_proxy_status_token_qstr_scan_kernel {𝓁} : w12p_masque_proxy_status_token_qstr_scan_kernel-given {𝓁, _}
+w12p_masque_proxy_status_token_qstr_scan_kernel = record {
+  w12p_ps_lp = λ now. (now.i ≤ length now.buf.now) × (now.toks ≤ length now.buf.now) × (now.qstrs ≤ length now.buf.now);
+  w12p_ps_lp-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub w12p_masque_ipv4_cidr_interval_merge_kernel {𝓁} : w12p_masque_ipv4_cidr_interval_merge_kernel-given {𝓁, _}
+w12p_masque_ipv4_cidr_interval_merge_kernel = record {
+  w12p_cidr_lp = λ now. (now.i ≤ length now.addrs.now) × (now.merged ≤ length now.addrs.now) × (now.hits ≤ length now.addrs.now);
+  w12p_cidr_lp-measure = λ now. length now.addrs - now.i;
+}
+
+abbrev pub w12p_masque_proto_route_interval_match_kernel {𝓁} : w12p_masque_proto_route_interval_match_kernel-given {𝓁, _}
+w12p_masque_proto_route_interval_match_kernel = record {
+  w12p_rt_lp = λ now. (now.i ≤ length now.protos.now) × (now.groups ≤ length now.protos.now) × (now.wildcards ≤ length now.protos.now);
+  w12p_rt_lp-measure = λ now. length now.protos - now.i;
+}
+
+abbrev pub w12p_qpack_capsule_protocol_sfv_bool_kernel {𝓁} : w12p_qpack_capsule_protocol_sfv_bool_kernel-given {𝓁, _}
+w12p_qpack_capsule_protocol_sfv_bool_kernel = record {
+  w12p_cp_ws = λ now. now.i ≤ length now.val.now;
+  w12p_cp_ws-measure = λ now. length now.val - now.i;
+  w12p_cp_p = λ now. (now.i ≤ length now.val.now) × (now.params ≤ length now.val.now);
+  w12p_cp_p-measure = λ now. length now.val - now.i;
+}
+
+abbrev pub w12p_h3_ctrl_id_goaway_monotonic_kernel {𝓁} : w12p_h3_ctrl_id_goaway_monotonic_kernel-given {𝓁, _}
+w12p_h3_ctrl_id_goaway_monotonic_kernel = record {
+  w12p_cg_lp = λ now. (now.i ≤ length now.ops.now) × (now.admitted ≤ length now.ops.now);
+  w12p_cg_lp-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12p_quinn_capsule_event_demux_eof_kernel {𝓁} : w12p_quinn_capsule_event_demux_eof_kernel-given {𝓁, _}
+w12p_quinn_capsule_event_demux_eof_kernel = record {
+  w12p_cd_lp = λ now. (now.i ≤ length now.ctypes.now) × (now.dgrams ≤ length now.ctypes.now);
+  w12p_cd_lp-measure = λ now. length now.ctypes - now.i;
+}
+
+abbrev pub w12p_masque_address_assign_capsule_encode_into {𝓁} : w12p_masque_address_assign_capsule_encode_into-given {𝓁, _}
+w12p_masque_address_assign_capsule_encode_into = record {
+  w12p_aa_lp = λ now. (now.i ≤ length now.req_ids.now) × (now.pos ≤ length now.out.old);
+  w12p_aa_lp-measure = λ now. length now.req_ids - now.i;
+}
+
+abbrev pub w12p_masque_route_adv_capsule_encode_into {𝓁} : w12p_masque_route_adv_capsule_encode_into-given {𝓁, _}
+w12p_masque_route_adv_capsule_encode_into = record {
+  w12p_ra_lp = λ now. (now.i ≤ length now.starts.now) × (now.pos ≤ length now.out.old);
+  w12p_ra_lp-measure = λ now. length now.starts - now.i;
+}
+
+abbrev pub w12p_quinn_wt_fc_capsule_encode_into {𝓁} : w12p_quinn_wt_fc_capsule_encode_into-given {𝓁, _}
+w12p_quinn_wt_fc_capsule_encode_into = record {
+  w12p_wtfc_lp = λ now. (now.i ≤ length now.kinds.now) × (now.pos ≤ length now.out.old);
+  w12p_wtfc_lp-measure = λ now. length now.kinds - now.i;
+}
+
+abbrev pub w12p_quic_gso_segment_pack_into {𝓁} : w12p_quic_gso_segment_pack_into-given {𝓁, _}
+w12p_quic_gso_segment_pack_into = record {
+  w12p_gso_o = λ now. (now.i ≤ length now.seg_sizes.now) × (now.rpos ≤ length now.src.now) × (now.wpos ≤ length now.out.old);
+  w12p_gso_o-measure = λ now. length now.seg_sizes - now.i;
+  w12p_gso_c = λ now. (now.k ≤ now.sz) × (now.rpos ≤ length now.src.now) × (now.wpos ≤ length now.out.old);
+  w12p_gso_c-measure = λ now. now.sz - now.k;
 }

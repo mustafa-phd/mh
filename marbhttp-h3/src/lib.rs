@@ -647,8 +647,8 @@ pub mod frame {
     const fn map_origin_err(e: marbhttp_header_secure::origin::OriginEncodeError) -> H3Error {
         match e {
             marbhttp_header_secure::origin::OriginEncodeError::SinkOverflow => H3Error::BufferTooSmall,
-            marbhttp_header_secure::origin::OriginEncodeError::OriginTooLong => H3Error::FrameError,
             marbhttp_header_secure::origin::OriginEncodeError::PayloadOverflow => H3Error::FrameTooLarge,
+            _ => H3Error::FrameError,
         }
     }
     #[inline(never)]
@@ -1095,8 +1095,11 @@ pub mod frame {
                 Ok(Capsule::DrainWebTransportSession)
             }
             CAPSULE_TYPE_WT_MAX_DATA => Ok(Capsule::WtMaxData { max_data: decode_capsule_varint(value)? }),
-            CAPSULE_TYPE_WT_MAX_STREAMS_BIDI => Ok(Capsule::WtMaxStreamsBidi { max_streams: decode_capsule_varint(value)? }),
-            CAPSULE_TYPE_WT_MAX_STREAMS_UNI => Ok(Capsule::WtMaxStreamsUni { max_streams: decode_capsule_varint(value)? }),
+            CAPSULE_TYPE_WT_MAX_STREAMS_BIDI | CAPSULE_TYPE_WT_MAX_STREAMS_UNI => {
+                let max_streams = decode_capsule_varint(value)?;
+                bail_if!(max_streams > crate::MAX_WT_STREAMS, H3Error::CapsuleError);
+                Ok(if capsule_type == CAPSULE_TYPE_WT_MAX_STREAMS_BIDI { Capsule::WtMaxStreamsBidi { max_streams } } else { Capsule::WtMaxStreamsUni { max_streams } })
+            }
             CAPSULE_TYPE_WT_DATA_BLOCKED => Ok(Capsule::WtDataBlocked { limit: decode_capsule_varint(value)? }),
             CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI | CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI => {
                 let limit = decode_capsule_varint(value)?;
@@ -1302,9 +1305,9 @@ pub use qpack::*;
 pub use quic::*;
 #[cfg(feature = "quinn")]
 pub use quinn_async::{
-    QuinnH3BidiStream, QuinnH3Capsule, QuinnH3Connection, QuinnH3Error, QuinnH3Headers, QuinnH3MasqueTunnel, QuinnH3RecvStream, QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame,
-    QuinnH3UniStream, QuinnH3WebTransportBidiRecvStream, QuinnH3WebTransportBidiSendStream, QuinnH3WebTransportBidiStream, QuinnH3WebTransportSession, QuinnH3WebTransportUniSendStream, QuinnH3WebTransportUniStream,
-    WebTransportSession, ZeroRttSettingsCache,
+    QuinnH3BidiStream, QuinnH3Capsule, QuinnH3Connection, QuinnH3ControlEvent, QuinnH3Error, QuinnH3Headers, QuinnH3MasqueTunnel, QuinnH3MasqueTunnelRecv, QuinnH3MasqueTunnelSend, QuinnH3RecvStream,
+    QuinnH3RequestHeaders, QuinnH3ResponseHeaders, QuinnH3SendStream, QuinnH3StreamFrame, QuinnH3UniStream, QuinnH3WebTransportBidiRecvStream, QuinnH3WebTransportBidiSendStream, QuinnH3WebTransportBidiStream,
+    QuinnH3WebTransportSession, QuinnH3WebTransportUniSendStream, QuinnH3WebTransportUniStream, WebTransportSession, ZeroRttSettingsCache,
 };
 #[cfg(feature = "tokio-quiche")]
 pub use transport::TokioQuicheTransport;

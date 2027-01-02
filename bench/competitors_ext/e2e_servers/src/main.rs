@@ -2,7 +2,7 @@
 mod e2e_common;
 mod h2c;
 
-use e2e_common::{announce_ready, connect_tcp_stream, paced_start, percentile_us, read_http1_response, run_concurrent_workers_sampled, ChildGuard, PeakMemSample};
+use e2e_common::{announce_ready, connect_tcp_stream, json_escape, paced_start, percentile_us, read_http1_response, run_concurrent_workers_sampled, ChildGuard, PeakMemSample};
 use h2c::{drive_h2c_load, serve_static_h2c_listener};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -323,24 +323,6 @@ fn bench_isolated_stack(stack: &'static str, opts: DriveOpts) -> Result<BenchRes
     bench_external_addr(label, addr, Some(_child_guard.pid()), "subprocess", opts)
 }
 
-fn json_escape(s: &str) -> String {
-    let mut escaped = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(escaped, "\\u{:04x}", c as u32);
-            }
-            c => escaped.push(c),
-        }
-    }
-    escaped
-}
-
 fn format_json(results: &[BenchResult]) -> String {
     let mut out = String::with_capacity(768);
     out.push_str("{\"schema_version\":1,\"stacks\":[");
@@ -634,9 +616,7 @@ fn main() -> ExitCode {
     };
 
     let (results, failed) = if let Some(addr) = cli.bench_addr {
-        collect_external_runs(&cli.stack_name, cli.protocol, |label, use_h2c| {
-            bench_external_addr(label, addr, cli.server_pid, "external", DriveOpts { use_h2c, ..base_opts })
-        })
+        collect_external_runs(&cli.stack_name, cli.protocol, |label, use_h2c| bench_external_addr(label, addr, cli.server_pid, "external", DriveOpts { use_h2c, ..base_opts }))
     } else {
         let stacks = enabled_stacks();
         let (res, f) = match cli.protocol {
@@ -771,10 +751,7 @@ mod tests {
     fn external_protocol_selection_preserves_h2c_in_all_mode() {
         assert_eq!(external_run_plan("ext", BenchProtocol::H1), vec![("ext".to_string(), false)]);
         assert_eq!(external_run_plan("ext", BenchProtocol::H2c), vec![("ext".to_string(), true)]);
-        assert_eq!(
-            external_run_plan("ext", BenchProtocol::All),
-            vec![("ext".to_string(), false), ("ext-h2c".to_string(), true)]
-        );
+        assert_eq!(external_run_plan("ext", BenchProtocol::All), vec![("ext".to_string(), false), ("ext-h2c".to_string(), true)]);
 
         let mut seen = Vec::new();
         let (results, failed) = collect_external_runs("uwebsockets", BenchProtocol::All, |label, use_h2c| {

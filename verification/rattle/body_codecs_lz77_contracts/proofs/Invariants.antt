@@ -2,15 +2,22 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_codecs_lz77_contracts.crate.given use
-    w12_zstd_block_header_pack_into-given, w12_zstd_literals_header_encode_into-given,
-    w12_zstd_skippable_frame_encode_into-given, w12_zstd_xxh64_digest_fold_kernel-given,
-    w12_brotli_uncompressed_metablock_encode_into-given, w12_brotli_dict_transform_apply_into-given,
-    w12_deflate_stored_block_encode_into-given, w12_gzip_header_trailer_encode_into-given,
-    w12_adler32_rolling_update_kernel-given
-
-from Rattle.body_codecs_lz77_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
-
-from Rattle.body_codecs_lz77_contracts.crate.given use
+    lz_f10_brotli_dict_max_size_sha256_const_fsm_loop-given,
+    lz_f10_codec_gzip_deflate_from_token_fsm_loop-given,
+    lz_f10_codec_identity_zstd_br_bitmask_fsm_loop-given,
+    lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop-given,
+    lz_f10_transcode_encoding_pref_header_updates_fsm_loop-given,
+    lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop-given,
+    lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop-given,
+    lz_f10_zstd_skippable_magic_seq_tables_fsm_loop-given,
+    lz_f9_brotli_shared_dict_transform_enc_fsm_loop-given,
+    lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop-given,
+    lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop-given,
+    lz_f9_transcode_parse_outermost_encoding_into_fsm_loop-given,
+    lz_f9_transcode_streaming_policy_decision_fsm_loop-given,
+    lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop-given,
+    lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop-given,
+    lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop-given,
     zstd_fcs_field_decode_kernel-given, deflate_dyn_header_counts_kernel-given,
     zstd_window_exponent_scan_kernel-given, brotli_distance_extra_bits_kernel-given,
     deflate_huffman_max_depth_kernel-given, gzip_fextra_subfields_walk_kernel-given,
@@ -176,6 +183,12 @@ from Rattle.body_codecs_lz77_contracts.crate.given use
     codec_stream_eof_trailing_guard_scan-given
 from Rattle.body_codecs_lz77_contracts.specs use find_dash_dash_go, find_dash_dash_spec
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.body_codecs_lz77_contracts.crate.given use
+    w12_zstd_block_header_pack_into-given, w12_zstd_literals_header_encode_into-given,
+    w12_zstd_skippable_frame_encode_into-given, w12_zstd_xxh64_digest_fold_kernel-given,
+    w12_brotli_uncompressed_metablock_encode_into-given, w12_brotli_dict_transform_apply_into-given,
+    w12_deflate_stored_block_encode_into-given, w12_gzip_header_trailer_encode_into-given,
+    w12_adler32_rolling_update_kernel-given
 
 abbrev pub find_multipart_dash_dash {𝓁} : find_multipart_dash_dash-given {𝓁, _}
 find_multipart_dash_dash = record {
@@ -2190,22 +2203,100 @@ deflate_dyn_header_counts_kernel = record {
   ddhc_loop-measure = λ now. length now.triples - now.pos;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub lz_f10_brotli_dict_max_size_sha256_const_fsm_loop {𝓁} : lz_f10_brotli_dict_max_size_sha256_const_fsm_loop-given {𝓁, _}
+lz_f10_brotli_dict_max_size_sha256_const_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub lz_f10_codec_gzip_deflate_from_token_fsm_loop {𝓁} : lz_f10_codec_gzip_deflate_from_token_fsm_loop-given {𝓁, _}
+lz_f10_codec_gzip_deflate_from_token_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub lz_f10_codec_identity_zstd_br_bitmask_fsm_loop {𝓁} : lz_f10_codec_identity_zstd_br_bitmask_fsm_loop-given {𝓁, _}
+lz_f10_codec_identity_zstd_br_bitmask_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop {𝓁} : lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop-given {𝓁, _}
+lz_f10_header_secure_codec_prefixed_int_multi_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_transcode_encoding_pref_header_updates_fsm_loop {𝓁} : lz_f10_transcode_encoding_pref_header_updates_fsm_loop-given {𝓁, _}
+lz_f10_transcode_encoding_pref_header_updates_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop {𝓁} : lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop-given {𝓁, _}
+lz_f10_zstd_dict_magic_of_ml_log_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop {𝓁} : lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop-given {𝓁, _}
+lz_f10_zstd_predef_ll_ml_of_dist_tables_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f10_zstd_skippable_magic_seq_tables_fsm_loop {𝓁} : lz_f10_zstd_skippable_magic_seq_tables_fsm_loop-given {𝓁, _}
+lz_f10_zstd_skippable_magic_seq_tables_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_brotli_shared_dict_transform_enc_fsm_loop {𝓁} : lz_f9_brotli_shared_dict_transform_enc_fsm_loop-given {𝓁, _}
+lz_f9_brotli_shared_dict_transform_enc_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop {𝓁} : lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop-given {𝓁, _}
+lz_f9_codec_writer_ensure_out_vectored_coalesce_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop {𝓁} : lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop-given {𝓁, _}
+lz_f9_deflate_flush_bit_buf_block_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_transcode_parse_outermost_encoding_into_fsm_loop {𝓁} : lz_f9_transcode_parse_outermost_encoding_into_fsm_loop-given {𝓁, _}
+lz_f9_transcode_parse_outermost_encoding_into_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_transcode_streaming_policy_decision_fsm_loop {𝓁} : lz_f9_transcode_streaming_policy_decision_fsm_loop-given {𝓁, _}
+lz_f9_transcode_streaming_policy_decision_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop {𝓁} : lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop-given {𝓁, _}
+lz_f9_zstd_emit_sequences_adaptive_entropy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop {𝓁} : lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop-given {𝓁, _}
+lz_f9_zstd_lazy_boxed_entropy_state_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop {𝓁} : lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop-given {𝓁, _}
+lz_f9_zstd_prev_entropy_ref_borrowed_dict_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
 abbrev pub w12_zstd_block_header_pack_into {𝓁} : w12_zstd_block_header_pack_into-given {𝓁, _}

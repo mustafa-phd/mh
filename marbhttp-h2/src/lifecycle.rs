@@ -182,18 +182,10 @@ impl H2Connection {
     #[doc = "Returns the earliest active sans-IO timer deadline in microseconds (`SETTINGS ACK`, graceful-shutdown fallback, keep-alive `PING`, or connection rotation), if any."]
     pub fn next_timeout_us(&self) -> Option<u64> {
         let (t, no_ga) = (self.timers()?, self.effective_local_goaway_encoded() == GOAWAY_NONE);
-        [
-            t.settings_deadline_us,
-            t.graceful_shutdown_deadline_us,
-            t.keep_alive_ping_deadline_us,
-            t.keep_alive_next_probe_us.filter(|_| self.keep_alive_probing_enabled()),
-            t.idle_deadline_us.filter(|_| no_ga && self.active_stream_count() == 0),
-            t.max_age_deadline_us.filter(|_| no_ga),
-            t.max_age_grace_deadline_us.filter(|_| !self.is_drained()),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        let ka = t.keep_alive_next_probe_us.filter(|_| self.keep_alive_probing_enabled());
+        let idle = t.idle_deadline_us.filter(|_| no_ga && self.active_stream_count() == 0);
+        let grace = t.max_age_grace_deadline_us.filter(|_| !self.is_drained());
+        [t.settings_deadline_us, t.graceful_shutdown_deadline_us, t.keep_alive_ping_deadline_us, ka, idle, t.max_age_deadline_us.filter(|_| no_ga), grace].into_iter().flatten().min()
     }
     #[doc = "Records peer/transport activity at `now_us`, updating the monotonic clock, refilling the Rapid Reset token bucket, and resetting the idle keep-alive probe and idle rotation deadlines when configured."]
     pub fn record_activity(&mut self, now_us: u64) {
@@ -247,11 +239,8 @@ impl H2Connection {
             let probe_at = *self.timers_mut().keep_alive_next_probe_us.get_or_insert_with(|| now.saturating_add(ka_int));
             (now >= probe_at).then(|| tagged_ping_opaque(self.timers().map_or(0, |t| t.keep_alive_seq), 0x4B41_0000_0000_0000))
         } else {
-            if ka_ping_dl.is_none()
-                && ka_int > 0
-                && let Some(t) = self.timers_mut_existing()
-            {
-                t.keep_alive_next_probe_us = Some(now.saturating_add(ka_int));
+            if ka_ping_dl.is_none() && ka_int > 0 {
+                let _ = self.timers_mut_existing().map(|t| t.keep_alive_next_probe_us = Some(now.saturating_add(ka_int)));
             }
             None
         };
@@ -414,10 +403,9 @@ impl H2Connection {
         let base = self.effective_stream_initial_window_size();
         let safe = clamp_stream_window_target(target, base, self.active_initial_window_size(), self.pending_local_iws_peak_delta(), &self.streams);
         if safe == base {
-            Ok(0)
-        } else {
-            self.send_settings_dyn(&[Setting { id: SettingId::InitialWindowSize, value: safe }], &mut as_dyn_sink(out))
+            return Ok(0);
         }
+        self.send_settings_dyn(&[Setting { id: SettingId::InitialWindowSize, value: safe }], &mut as_dyn_sink(out))
     }
     pub(crate) fn pending_local_iws_peak_delta(&self) -> i64 {
         let cur_iws = self.active_initial_window_size() as i64;
@@ -522,31 +510,20 @@ impl H2Connection {
         let stream_iws = (bw_allows_growth && self.config.bdp_auto_tune_stream_window)
             .then(|| {
                 let b = self.effective_stream_initial_window_size();
-                let safe = clamp_stream_window_target(compute_bdp_target(bytes, b, cap)?, b, self.active_initial_window_size(), self.pending_local_iws_peak_delta(), &self.streams);
-                (safe > b).then_some(safe)
+                compute_bdp_target(bytes, b, cap).map(|t| clamp_stream_window_target(t, b, self.active_initial_window_size(), self.pending_local_iws_peak_delta(), &self.streams)).filter(|&safe| safe > b)
             })
             .flatten();
-        if let Some(st) = stream_iws
-            && conn_target.is_none()
-            && st > self.config.initial_connection_window_size
-        {
+        if let Some(st) = stream_iws.filter(|&st| conn_target.is_none() && st > self.config.initial_connection_window_size) {
             conn_target = Some(st.min(cap));
         }
         let conn_plan = conn_target.map(|t| self.plan_conn_window(t));
-        if stream_iws.is_some() {
-            ensure!(self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded);
-        }
+        ensure!(stream_iws.is_none() || self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded);
         if conn_plan.is_some() || stream_iws.is_some() {
             write_atomic(out, |out| -> Result<(), H2Error> {
-                if let Some((_, inc)) = conn_plan
-                    && inc > 0
-                {
+                if let Some((_, inc)) = conn_plan.filter(|&(_, inc)| inc > 0) {
                     encode_frame_inner(&Frame::WindowUpdate { stream_id: 0, increment: inc }, out)?;
                 }
-                if let Some(st) = stream_iws {
-                    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: st }], out)?;
-                }
-                Ok(())
+                stream_iws.map_or(Ok(()), |st| encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: st }], out).map(|_| ()))
             })?;
         }
         if let Some((clamped, inc)) = conn_plan {
@@ -633,10 +610,8 @@ impl H2Connection {
         })?;
         self.commit_conn_window_release(conn_plan);
         self.replenish_data_frame_overhead(consumed);
-        if s_absorb > 0
-            && let Some(w) = self.cold.as_deref_mut().and_then(|c| c.stream_recv_windows.get_mut(stream_id as u64))
-        {
-            w.active = w.active.saturating_sub(s_absorb);
+        if s_absorb > 0 {
+            let _ = self.cold.as_deref_mut().and_then(|c| c.stream_recv_windows.get_mut(stream_id as u64)).map(|w| w.active = w.active.saturating_sub(s_absorb));
         }
         if can_recv && let Some(e) = self.streams.get_mut(stream_id) {
             if emit_s {

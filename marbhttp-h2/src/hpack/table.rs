@@ -149,8 +149,7 @@ impl HeaderBlockScratch {
     #[cold]
     #[inline(never)]
     fn materialize_static(&mut self) {
-        let (key, n) = (self.static_key, (self.static_key >> 56) as usize);
-        self.clear();
+        let ((key, n), _) = ((self.static_key, (self.static_key >> 56) as usize), self.clear());
         for &b in &key.to_le_bytes()[..n] {
             let m = STATIC_META_U32[(b & 0x7F) as usize];
             self.block.push_packed_pair_padded(&STATIC_PACKED_BUF[..], (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, ((m >> 24) as u8) & 0x0F);

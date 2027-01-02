@@ -285,8 +285,71 @@ rng_suf_in_spec len = leb 0 len
 abbrev pub rng_suf_res_spec : ℕ → ℕ → Bool
 rng_suf_res_spec s e = leb s e
 
-abbrev pub w12_compat_bound_spec : ℕ → ℕ → Bool
-w12_compat_bound_spec v lim = leb v lim
+abbrev pub uri_f10_crdyn_bytes_spec : ℕ → ℕ → Bool
+uri_f10_crdyn_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_crdyn_ranges_spec : ℕ → ℕ → Bool
+uri_f10_crdyn_ranges_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_redor_bytes_spec : ℕ → ℕ → Bool
+uri_f10_redor_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_redor_items_spec : ℕ → ℕ → Bool
+uri_f10_redor_items_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_srng_bytes_spec : ℕ → ℕ → Bool
+uri_f10_srng_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_srng_ranges_spec : ℕ → ℕ → Bool
+uri_f10_srng_ranges_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_uorig_bytes_spec : ℕ → ℕ → Bool
+uri_f10_uorig_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_uorig_segs_spec : ℕ → ℕ → Bool
+uri_f10_uorig_segs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_upqfb_bytes_spec : ℕ → ℕ → Bool
+uri_f10_upqfb_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_upqfb_parts_spec : ℕ → ℕ → Bool
+uri_f10_upqfb_parts_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_udots_bytes_spec : ℕ → ℕ → Bool
+uri_f10_udots_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_udots_segs_spec : ℕ → ℕ → Bool
+uri_f10_udots_segs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f9_rbsk_bytes_spec : ℕ → ℕ → Bool
+uri_f9_rbsk_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f9_rbsk_digits_spec : ℕ → ℕ → Bool
+uri_f9_rbsk_digits_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f9_rngf_bytes_spec : ℕ → ℕ → Bool
+uri_f9_rngf_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f9_rngf_spans_spec : ℕ → ℕ → Bool
+uri_f9_rngf_spans_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f9_srng_bytes_spec : ℕ → ℕ → Bool
+uri_f9_srng_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f9_srng_specs_spec : ℕ → ℕ → Bool
+uri_f9_srng_specs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f9_usch_bytes_spec : ℕ → ℕ → Bool
+uri_f9_usch_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f9_usch_parts_spec : ℕ → ℕ → Bool
+uri_f9_usch_parts_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f9_upch_bytes_spec : ℕ → ℕ → Bool
+uri_f9_upch_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f9_upch_segs_spec : ℕ → ℕ → Bool
+uri_f9_upch_segs_spec cnt cap = leb cnt cap
 
 abbrev pub w12_uri_pct_decode_path_into_slice_spec : ℕ → ℕ → ℕ → Bool
 w12_uri_pct_decode_path_into_slice_spec a0 a1 out = leb out 18446744073709551615

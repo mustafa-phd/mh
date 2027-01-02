@@ -1,48 +1,22 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.http2_contracts.crate.given use
-    w12g_h2_stream_state_transition_fsm_exec-given,
-    w12g_h2_continuation_stream_lock_audit_exec-given,
-    w12g_h2_goaway_frame_encode_v2_into_slice-given,
-    w12g_h2_rst_stream_frame_encode_into_slice-given,
-    w12g_h2_window_update_frame_encode_into_slice-given,
-    w12g_h2_empty_frame_flood_guard_exec-given,
-    w12g_h2_ping_flood_budget_guard_exec-given,
-    w12g_h2_settings_initial_window_delta_adjust_exec-given,
-    w12g_h2_push_promise_disable_audit_exec-given,
-    w12g_h2_content_length_vs_data_sum_exec-given,
-    w12g_h2_frame_stream_zero_rule_audit_exec-given,
-    w12g_h2_h2c_upgrade_settings_b64url_decode_exec-given,
-    w12g_h2_alt_svc_frame_payload_parse_exec-given,
-    w12g_h2_origin_frame_entries_parse_exec-given
-from Rattle.http2_contracts.crate.given use
-    w12_h2_settings_frame_payload_decode_exec-given,
-    w12_h2_settings_frame_encode_into_slice-given,
-    w12_h2_window_update_delta_ledger_exec-given,
-    w12_h2_ping_frame_echo_into_slice-given,
-    w12_h2_rst_stream_rapid_reset_guard_exec-given,
-    w12_h2_data_frame_padding_strip_exec-given,
-    w12_h2_stream_id_monotonic_parity_audit_exec-given,
-    w12_h2_preface_client_magic_verify_exec-given,
-    w12_h2_frame_header_9byte_encode_into_slice-given,
-    w12_h2_priority_update_frame_parse_exec-given,
-    w12_h2_header_list_size_accounting_exec-given,
-    w12_h2_flow_control_send_quota_split_exec-given
 
 from Rattle.http2_contracts.crate.given use
-    w12_h2_frame_header_and_payload_encode_into-given,
-    w12_h2_settings_frame_encode_into-given,
-    w12_h2_settings_frame_apply_decode_kernel-given,
-    w12_h2_stream_rfc9113_lifecycle_fsm_kernel-given,
-    w12_h2_conn_and_stream_flow_control_ledger_kernel-given,
-    w12_h2_goaway_frame_encode_into-given,
-    w12_h2_header_continuation_sequence_fsm_kernel-given,
-    w12_h2_bdp_autotune_window_fsm_kernel-given,
-    w12_h2_rfc9218_urgency_bucket_scheduler_kernel-given
-
-from Rattle.http2_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
-
-from Rattle.http2_contracts.crate.given use
+    h2_f10_conn_inbound_fast_raw_capsule_dispatch_fsm_loop-given,
+    h2_f10_conn_inbound_goaway_push_cancel_fsm_loop-given,
+    h2_f10_conn_outbound_info_response_trailers_fsm_loop-given,
+    h2_f10_conn_settings_bdp_target_commit_fsm_loop-given,
+    h2_f10_frame_h2c_cleartext_b64url_detect_fsm_loop-given,
+    h2_f10_tokio_driver_bounded_read_buf_fsm_loop-given,
+    h2_f10_tokio_driver_cooperative_poll_budgets_fsm_loop-given,
+    h2_f10_tokio_driver_write_flush_timers_fsm_loop-given,
+    h2_f9_h2_frame_header_raw_write_9_fsm_loop-given,
+    h2_f9_h2_inbound_feed_preface_frame_fsm_loop-given,
+    h2_f9_h2_inbound_slow_incomplete_err_fsm_loop-given,
+    h2_f9_h2_outbound_ext_connect_push_fsm_loop-given,
+    h2_f9_h2_outbound_send_request_head_fsm_loop-given,
+    h2_f9_h2_sched_prio_buckets16_rotate_fsm_loop-given,
+    h2_f9_h2_settings_remote_apply_ack_fsm_loop-given,
     h2_settings_6byte_pairs_parse_kernel-given, h2_frame_headers_batch_walk_kernel-given,
     h2_window_update_batch_apply_kernel-given, h2_client_preface_verify_kernel-given,
     h2_f8_tokio_read_buf_bounded_drain_fsm_loop-given,
@@ -151,6 +125,45 @@ from Rattle.http2_contracts.crate.given use
     h2_rfc9113_outbound_priority_coalescing_fsm_loop-given
 from Rattle.http2_contracts.specs use apply_window_updates_spec
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from Rattle.http2_contracts.crate.given use
+    w12g_h2_stream_state_transition_fsm_exec-given,
+    w12g_h2_continuation_stream_lock_audit_exec-given,
+    w12g_h2_goaway_frame_encode_v2_into_slice-given,
+    w12g_h2_rst_stream_frame_encode_into_slice-given,
+    w12g_h2_window_update_frame_encode_into_slice-given,
+    w12g_h2_empty_frame_flood_guard_exec-given,
+    w12g_h2_ping_flood_budget_guard_exec-given,
+    w12g_h2_settings_initial_window_delta_adjust_exec-given,
+    w12g_h2_push_promise_disable_audit_exec-given,
+    w12g_h2_content_length_vs_data_sum_exec-given,
+    w12g_h2_frame_stream_zero_rule_audit_exec-given,
+    w12g_h2_h2c_upgrade_settings_b64url_decode_exec-given,
+    w12g_h2_alt_svc_frame_payload_parse_exec-given,
+    w12g_h2_origin_frame_entries_parse_exec-given
+from Rattle.http2_contracts.crate.given use
+    w12_h2_settings_frame_payload_decode_exec-given,
+    w12_h2_settings_frame_encode_into_slice-given,
+    w12_h2_window_update_delta_ledger_exec-given,
+    w12_h2_ping_frame_echo_into_slice-given,
+    w12_h2_rst_stream_rapid_reset_guard_exec-given,
+    w12_h2_data_frame_padding_strip_exec-given,
+    w12_h2_stream_id_monotonic_parity_audit_exec-given,
+    w12_h2_preface_client_magic_verify_exec-given,
+    w12_h2_frame_header_9byte_encode_into_slice-given,
+    w12_h2_priority_update_frame_parse_exec-given,
+    w12_h2_header_list_size_accounting_exec-given,
+    w12_h2_flow_control_send_quota_split_exec-given
+
+from Rattle.http2_contracts.crate.given use
+    w12_h2_frame_header_and_payload_encode_into-given,
+    w12_h2_settings_frame_encode_into-given,
+    w12_h2_settings_frame_apply_decode_kernel-given,
+    w12_h2_stream_rfc9113_lifecycle_fsm_kernel-given,
+    w12_h2_conn_and_stream_flow_control_ledger_kernel-given,
+    w12_h2_goaway_frame_encode_into-given,
+    w12_h2_header_continuation_sequence_fsm_kernel-given,
+    w12_h2_bdp_autotune_window_fsm_kernel-given,
+    w12_h2_rfc9218_urgency_bucket_scheduler_kernel-given
 
 abbrev pub apply_window_updates_batch {𝓁} : apply_window_updates_batch-given {𝓁, _}
 apply_window_updates_batch = record {
@@ -896,22 +909,94 @@ h2_client_preface_verify_kernel = record {
   h2prf_cmp-measure = λ now. 24 - now.i;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub h2_f10_conn_inbound_fast_raw_capsule_dispatch_fsm_loop {𝓁} : h2_f10_conn_inbound_fast_raw_capsule_dispatch_fsm_loop-given {𝓁, _}
+h2_f10_conn_inbound_fast_raw_capsule_dispatch_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub h2_f10_conn_inbound_goaway_push_cancel_fsm_loop {𝓁} : h2_f10_conn_inbound_goaway_push_cancel_fsm_loop-given {𝓁, _}
+h2_f10_conn_inbound_goaway_push_cancel_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub h2_f10_conn_outbound_info_response_trailers_fsm_loop {𝓁} : h2_f10_conn_outbound_info_response_trailers_fsm_loop-given {𝓁, _}
+h2_f10_conn_outbound_info_response_trailers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f10_conn_settings_bdp_target_commit_fsm_loop {𝓁} : h2_f10_conn_settings_bdp_target_commit_fsm_loop-given {𝓁, _}
+h2_f10_conn_settings_bdp_target_commit_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f10_frame_h2c_cleartext_b64url_detect_fsm_loop {𝓁} : h2_f10_frame_h2c_cleartext_b64url_detect_fsm_loop-given {𝓁, _}
+h2_f10_frame_h2c_cleartext_b64url_detect_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f10_tokio_driver_bounded_read_buf_fsm_loop {𝓁} : h2_f10_tokio_driver_bounded_read_buf_fsm_loop-given {𝓁, _}
+h2_f10_tokio_driver_bounded_read_buf_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f10_tokio_driver_cooperative_poll_budgets_fsm_loop {𝓁} : h2_f10_tokio_driver_cooperative_poll_budgets_fsm_loop-given {𝓁, _}
+h2_f10_tokio_driver_cooperative_poll_budgets_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f10_tokio_driver_write_flush_timers_fsm_loop {𝓁} : h2_f10_tokio_driver_write_flush_timers_fsm_loop-given {𝓁, _}
+h2_f10_tokio_driver_write_flush_timers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_frame_header_raw_write_9_fsm_loop {𝓁} : h2_f9_h2_frame_header_raw_write_9_fsm_loop-given {𝓁, _}
+h2_f9_h2_frame_header_raw_write_9_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_inbound_feed_preface_frame_fsm_loop {𝓁} : h2_f9_h2_inbound_feed_preface_frame_fsm_loop-given {𝓁, _}
+h2_f9_h2_inbound_feed_preface_frame_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_inbound_slow_incomplete_err_fsm_loop {𝓁} : h2_f9_h2_inbound_slow_incomplete_err_fsm_loop-given {𝓁, _}
+h2_f9_h2_inbound_slow_incomplete_err_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_outbound_ext_connect_push_fsm_loop {𝓁} : h2_f9_h2_outbound_ext_connect_push_fsm_loop-given {𝓁, _}
+h2_f9_h2_outbound_ext_connect_push_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_outbound_send_request_head_fsm_loop {𝓁} : h2_f9_h2_outbound_send_request_head_fsm_loop-given {𝓁, _}
+h2_f9_h2_outbound_send_request_head_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_sched_prio_buckets16_rotate_fsm_loop {𝓁} : h2_f9_h2_sched_prio_buckets16_rotate_fsm_loop-given {𝓁, _}
+h2_f9_h2_sched_prio_buckets16_rotate_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub h2_f9_h2_settings_remote_apply_ack_fsm_loop {𝓁} : h2_f9_h2_settings_remote_apply_ack_fsm_loop-given {𝓁, _}
+h2_f9_h2_settings_remote_apply_ack_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
 abbrev pub w12_h2_frame_header_and_payload_encode_into {𝓁} : w12_h2_frame_header_and_payload_encode_into-given {𝓁, _}

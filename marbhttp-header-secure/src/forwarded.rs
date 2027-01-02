@@ -35,21 +35,21 @@ crate::doc_enum! {
         "Obfuscated `_node` identifier per RFC 7239 §6.3." => Obfuscated(&'a [u8]);
     }
 }
-#[doc = "Validated RFC 7239 §6.2 `node-port`."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodePort<'a> {
-    #[doc = "Numeric TCP port (`0..=65535`)."]
-    Numeric(u16),
-    #[doc = "Obfuscated `_port` identifier."]
-    Obfuscated(&'a [u8]),
+crate::doc_enum! {
+    #[doc = "Validated RFC 7239 §6.2 `node-port`."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NodePort<'a> {
+        "Numeric TCP port (`0..=65535`)." => Numeric(u16);
+        "Obfuscated `_port` identifier." => Obfuscated(&'a [u8]);
+    }
 }
-#[doc = "Validated RFC 7239 `for` / `by` node (`nodename[:port]`)."]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Node<'a> {
-    #[doc = "Node identifier."]
-    pub id: NodeId<'a>,
-    #[doc = "Optional node port."]
-    pub port: Option<NodePort<'a>>,
+crate::doc_struct! {
+    #[doc = "Validated RFC 7239 `for` / `by` node (`nodename[:port]`)."]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Node<'a> {
+        id: NodeId<'a> => "Node identifier.";
+        port: Option<NodePort<'a>> => "Optional node port.";
+    }
 }
 #[doc = "Zero-copy parsed RFC 7239 `forwarded-element`."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,10 +120,13 @@ macro_rules! def_ip_cidr {
                 let mask = if prefix_len == 0 { 0 } else { <$bits>::MAX << ($max - prefix_len) };
                 Ok(Self { network: <$bits>::from_be_bytes(octets) & mask, mask, prefix_len })
             }
-            #[doc = "Creates a CIDR block from an address and `prefix_len`, masking host bits."]
-            #[inline]
-            pub const fn $from_fn(addr: $addr, prefix_len: u8) -> Result<Self, ForwardedError> {
-                Self::new(addr.octets(), prefix_len)
+            crate::pub_getters! {
+                "Creates a CIDR block from an address and `prefix_len`, masking host bits." => const fn $from_fn(addr: $addr, prefix_len: u8) -> Result<Self, ForwardedError> = Self::new(addr.octets(), prefix_len);
+                #[inline(always)] const network(&self) -> $addr => <$addr>::from_bits(self.network), "Returns the masked network address.";
+                #[inline(always)] const prefix_len(&self) -> u8 => self.prefix_len, "Returns the CIDR prefix length.";
+                #[inline(always)] const contains(&self, addr: $addr) -> bool => self.contains_octets(addr.octets()), "Returns `true` if `addr` falls inside this CIDR range in O(1) time.";
+                #[inline(always)] const contains_octets(&self, octets: [u8; $octets]) -> bool => (<$bits>::from_be_bytes(octets) & self.mask) == self.network,
+                    "Returns `true` if `octets` falls inside this CIDR range in O(1) time.";
             }
             #[doc = $doc_ex]
             #[inline]
@@ -134,16 +137,6 @@ macro_rules! def_ip_cidr {
                 let addr = $parse_addr(addr_raw).ok_or(ForwardedError::InvalidCidr)?;
                 let prefix_len = parse_prefix_len(prefix_raw, $max).ok_or(ForwardedError::InvalidCidr)?;
                 Self::$from_fn(addr, prefix_len)
-            }
-            crate::pub_getters! {
-                #[inline(always)] const network(&self) -> $addr => <$addr>::from_bits(self.network), "Returns the masked network address.";
-                #[inline(always)] const prefix_len(&self) -> u8 => self.prefix_len, "Returns the CIDR prefix length.";
-                #[inline(always)] const contains(&self, addr: $addr) -> bool => self.contains_octets(addr.octets()), "Returns `true` if `addr` falls inside this CIDR range in O(1) time.";
-            }
-            #[doc = "Returns `true` if `octets` falls inside this CIDR range in O(1) time."]
-            #[inline(always)]
-            pub const fn contains_octets(&self, octets: [u8; $octets]) -> bool {
-                (<$bits>::from_be_bytes(octets) & self.mask) == self.network
             }
         }
     };
@@ -454,13 +447,10 @@ fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(Forwarded
 }
 impl<'a> ForwardedElement<'a> {
     crate::pub_getters! {
-    "Returns the slice of parsed extension `(key, value)` pairs." => extensions(&self) -> &[(&'a [u8], &'a [u8])] = &self.extensions[..self.extension_count as usize];
-    "Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters)." => fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> = parse_forwarded_step(raw, false).map(|(el, _)| el);
-    }
-    #[doc = "Creates an empty [`ForwardedElement`] for builder-style construction before encoding."]
-    #[inline]
-    pub const fn empty() -> Self {
-        Self { by: None, for_node: None, host: None, proto: None, extensions: [(b"", b""); MAX_FORWARDED_EXTENSIONS], extension_count: 0, raw_ext_mask: 0 }
+        "Returns the slice of parsed extension `(key, value)` pairs." => extensions(&self) -> &[(&'a [u8], &'a [u8])] = &self.extensions[..self.extension_count as usize];
+        "Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters)." => fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> = parse_forwarded_step(raw, false).map(|(el, _)| el);
+        "Creates an empty [`ForwardedElement`] for builder-style construction before encoding." => const fn empty() -> Self =
+            Self { by: None, for_node: None, host: None, proto: None, extensions: [(b"", b""); MAX_FORWARDED_EXTENSIONS], extension_count: 0, raw_ext_mask: 0 };
     }
     #[doc = "Appends an unescaped extension `(key, value)` pair for builder-style construction."]
     #[inline]
@@ -604,17 +594,14 @@ impl<'a> Iterator for ForwardedIter<'a> {
 }
 impl core::iter::FusedIterator for ForwardedIter<'_> {}
 crate::pub_getters! {
-"Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]." => const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> = ForwardedIter(StreamCursor::new(input));
-"Parses an `X-Forwarded-For` header value into a zero-copy iterator of validated IP hops." =>
-        const fn parse_x_forwarded_for(input: &[u8]) -> XForwardedForIter<'_> = XForwardedForIter(StreamCursor::new(input));
+    "Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]." => const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> = ForwardedIter(StreamCursor::new(input));
+    "Parses an `X-Forwarded-For` header value into a zero-copy iterator of validated IP hops." => const fn parse_x_forwarded_for(input: &[u8]) -> XForwardedForIter<'_> = XForwardedForIter(StreamCursor::new(input));
+    "Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]." => const fn parse_via(input: &[u8]) -> ViaIter<'_> = ViaIter(StreamCursor::new(input));
 }
 #[doc = "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`."]
 #[inline]
 pub fn encode_x_forwarded_proto<S: ByteSink + ?Sized>(proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
     crate::sink::write_atomic_slice(out, parse_x_forwarded_proto(proto)?)
-}
-crate::pub_getters! {
-"Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]." => const fn parse_via(input: &[u8]) -> ViaIter<'_> = ViaIter(StreamCursor::new(input));
 }
 #[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."]
 #[inline]

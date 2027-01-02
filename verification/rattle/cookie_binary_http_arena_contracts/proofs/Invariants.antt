@@ -2,18 +2,20 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.cookie_binary_http_arena_contracts.crate.given use
-    w12_bhttp_indet_field_lines_decode_kernel-given, w12_cookie_domain_match_kernel-given,
-    w12_cookie_path_match_kernel-given, w12_arena_header_name_index_lookup_kernel-given
-
-from Rattle.cookie_binary_http_arena_contracts.crate.given use
-    w12_cookie_header_pair_scan_kernel-given, w12_set_cookie_serialize_into-given,
-    w12_bhttp_known_req_head_encode_into-given, w12_bhttp_field_section_encode_into-given,
-    w12_arena_inline_slab_push_into-given, w12_arena_field_block_compact_into-given,
-    w12_bhttp_trailing_zero_padding_verify_kernel-given
-
-from Rattle.cookie_binary_http_arena_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
-
-from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop-given,
+    cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop-given,
+    cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop-given,
+    cba_f10_browser_sec_match_tok_parse_params_fsm_loop-given,
+    cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop-given,
+    cba_f10_cookie_samesite_error_av_guard_fsm_loop-given,
+    cba_f10_cors_method_comma_list_tuple_trim_fsm_loop-given,
+    cba_f9_arena_ensure_inline_spill_headers_fsm_loop-given,
+    cba_f9_arena_field_block_inline_parts_spill_fsm_loop-given,
+    cba_f9_arena_inline_slab_field_block_fsm_loop-given,
+    cba_f9_bhttp_framing_verified_h1_encode_fsm_loop-given,
+    cba_f9_cookie_cookies_iter_strict_pair_fsm_loop-given,
+    cba_f9_cookie_multi_iter_bad_octet16_fsm_loop-given,
+    cba_f9_cookie_set_cookie_http_date_fsm_loop-given,
     cookie_set_cookie_attrs_parse_kernel-given, cookie_host_secure_prefix_gate_kernel-given,
     cookie_request_pairs_scan_kernel-given, bhttp_framing_zero_pad_verify_kernel-given,
     arena_field_block_alloc_kernel-given, cookie_max_age_clamp_batch_kernel-given,
@@ -60,6 +62,15 @@ from Rattle.cookie_binary_http_arena_contracts.specs use
     valid_cookie_av_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
+from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    w12_bhttp_indet_field_lines_decode_kernel-given, w12_cookie_domain_match_kernel-given,
+    w12_cookie_path_match_kernel-given, w12_arena_header_name_index_lookup_kernel-given
+
+from Rattle.cookie_binary_http_arena_contracts.crate.given use
+    w12_cookie_header_pair_scan_kernel-given, w12_set_cookie_serialize_into-given,
+    w12_bhttp_known_req_head_encode_into-given, w12_bhttp_field_section_encode_into-given,
+    w12_arena_inline_slab_push_into-given, w12_arena_field_block_compact_into-given,
+    w12_bhttp_trailing_zero_padding_verify_kernel-given
 
 abbrev pub bhttp_validate_zero_padding {𝓁} : bhttp_validate_zero_padding-given {𝓁, _}
 bhttp_validate_zero_padding = record {
@@ -468,22 +479,88 @@ bhttp_field_line_write_into_slice = record {
   bhfw_v-measure = λ now. length now.val - now.j;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop {𝓁} : cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop-given {𝓁, _}
+cba_f10_arena_clean_span_intmap_never_indexed_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop {𝓁} : cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop-given {𝓁, _}
+cba_f10_arena_inline_slab_heap_append_push_slow_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop {𝓁} : cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop-given {𝓁, _}
+cba_f10_binary_http_req_resp_head_body_tracker_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_browser_sec_match_tok_parse_params_fsm_loop {𝓁} : cba_f10_browser_sec_match_tok_parse_params_fsm_loop-given {𝓁, _}
+cba_f10_browser_sec_match_tok_parse_params_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop {𝓁} : cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop-given {𝓁, _}
+cba_f10_cookie_av_bad_no_semi16_set_cookie_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_cookie_samesite_error_av_guard_fsm_loop {𝓁} : cba_f10_cookie_samesite_error_av_guard_fsm_loop-given {𝓁, _}
+cba_f10_cookie_samesite_error_av_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f10_cors_method_comma_list_tuple_trim_fsm_loop {𝓁} : cba_f10_cors_method_comma_list_tuple_trim_fsm_loop-given {𝓁, _}
+cba_f10_cors_method_comma_list_tuple_trim_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f9_arena_ensure_inline_spill_headers_fsm_loop {𝓁} : cba_f9_arena_ensure_inline_spill_headers_fsm_loop-given {𝓁, _}
+cba_f9_arena_ensure_inline_spill_headers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f9_arena_field_block_inline_parts_spill_fsm_loop {𝓁} : cba_f9_arena_field_block_inline_parts_spill_fsm_loop-given {𝓁, _}
+cba_f9_arena_field_block_inline_parts_spill_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f9_arena_inline_slab_field_block_fsm_loop {𝓁} : cba_f9_arena_inline_slab_field_block_fsm_loop-given {𝓁, _}
+cba_f9_arena_inline_slab_field_block_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f9_bhttp_framing_verified_h1_encode_fsm_loop {𝓁} : cba_f9_bhttp_framing_verified_h1_encode_fsm_loop-given {𝓁, _}
+cba_f9_bhttp_framing_verified_h1_encode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f9_cookie_cookies_iter_strict_pair_fsm_loop {𝓁} : cba_f9_cookie_cookies_iter_strict_pair_fsm_loop-given {𝓁, _}
+cba_f9_cookie_cookies_iter_strict_pair_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f9_cookie_multi_iter_bad_octet16_fsm_loop {𝓁} : cba_f9_cookie_multi_iter_bad_octet16_fsm_loop-given {𝓁, _}
+cba_f9_cookie_multi_iter_bad_octet16_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub cba_f9_cookie_set_cookie_http_date_fsm_loop {𝓁} : cba_f9_cookie_set_cookie_http_date_fsm_loop-given {𝓁, _}
+cba_f9_cookie_set_cookie_http_date_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
 abbrev pub w12_cookie_header_pair_scan_kernel {𝓁} : w12_cookie_header_pair_scan_kernel-given {𝓁, _}

@@ -1,37 +1,23 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.digest_timeout_streaming_contracts.crate.given use
-    w12e_dts_want_content_digest_priority_exec-given,
-    w12e_dts_digest_base64_compare_consttime_exec-given,
-    w12e_dts_ndjson_swar_delim_stride8_exec-given,
-    w12e_dts_ndjson_json_seq_extract_into_slice-given,
-    w12e_dts_ndjson_bracket_balance_audit_exec-given,
-    w12e_dts_sse_last_event_id_sanitize_into_slice-given,
-    w12e_dts_sse_multiline_data_join_into_slice-given,
-    w12e_dts_sse_bom_strip_and_line_count_exec-given,
-    w12e_dts_timeout_sub_ts_monotonic_audit_exec-given,
-    w12e_dts_timeout_first_byte_ttfb_guard_exec-given,
-    w12e_dts_body_size_hint_bounds_merge_exec-given,
-    w12e_dts_sse_comment_keepalive_filter_into_slice-given,
-    w12e_dts_ndjson_batch_record_offsets_into_slice-given,
-    w12e_dts_timeout_reset_and_disabled_gate_exec-given
-from Rattle.digest_timeout_streaming_contracts.crate.given use
-    w12_dts_digest_sfv_header_parse_exec-given,
-    w12_dts_digest_sfv_encode_into_slice-given,
-    w12_dts_digest_algorithms_bitmask_plan_exec-given,
-    w12_dts_ndjson_fused_line_scan_exec-given,
-    w12_dts_ndjson_outbound_frame_encode_into_slice-given,
-    w12_dts_sse_split_field_dispatch_exec-given,
-    w12_dts_sse_retry_u64_parse_exec-given,
-    w12_dts_sse_event_encode_into_slice-given,
-    w12_dts_sse_event_budget_fsm_exec-given,
-    w12_dts_timeout_monotonic_deadlines_exec-given,
-    w12_dts_timeout_min_throughput_guard_exec-given,
-    w12_dts_body_frame_stream_limit_drain_exec-given
-
-from Rattle.digest_timeout_streaming_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
 
 from Rattle.digest_timeout_streaming_contracts.crate.given use
+    dts_f10_body_digest_sfv_negotiate_weights_fsm_loop-given,
+    dts_f10_body_secure_digest_entries_verify_fsm_loop-given,
+    dts_f10_body_secure_sse_decoder_event_reader_fsm_loop-given,
+    dts_f10_body_secure_timeout_init_fail_clock_fsm_loop-given,
+    dts_f10_body_sse_step_state_policy_fsm_loop-given,
+    dts_f10_cond_retry_after_http_date_etag_list_fsm_loop-given,
+    dts_f10_header_secure_digest_dict_member_iter_fsm_loop-given,
+    dts_f10_server_timing_duration_metric_params_fsm_loop-given,
+    dts_f9_body_timeout_guard_throughput_u128_fsm_loop-given,
+    dts_f9_ndjson_fused_delim_scan_stream_fsm_loop-given,
+    dts_f9_secure_digest_verifier_constant_time_fsm_loop-given,
+    dts_f9_secure_sse_writer_policy_counters_fsm_loop-given,
+    dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop-given,
+    dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop-given,
+    dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop-given,
+    dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop-given,
     sse_extract_data_line_into_slice-given, dts_f8_sse_decoder_field_line_budget_fsm_loop-given,
     dts_f8_secure_sse_encoder_limits_fsm_loop-given,
     dts_f8_ndjson_swar_delim_fused_scan_fsm_loop-given,
@@ -66,6 +52,34 @@ from Rattle.digest_timeout_streaming_contracts.crate.given use
 from Rattle.digest_timeout_streaming_contracts.specs use bytes_eq_spec, find_lf_go, find_lf_spec
 from RattleGenerated.Prelude use cond, drop, eqb, false, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
+from Rattle.digest_timeout_streaming_contracts.crate.given use
+    w12e_dts_want_content_digest_priority_exec-given,
+    w12e_dts_digest_base64_compare_consttime_exec-given,
+    w12e_dts_ndjson_swar_delim_stride8_exec-given,
+    w12e_dts_ndjson_json_seq_extract_into_slice-given,
+    w12e_dts_ndjson_bracket_balance_audit_exec-given,
+    w12e_dts_sse_last_event_id_sanitize_into_slice-given,
+    w12e_dts_sse_multiline_data_join_into_slice-given,
+    w12e_dts_sse_bom_strip_and_line_count_exec-given,
+    w12e_dts_timeout_sub_ts_monotonic_audit_exec-given,
+    w12e_dts_timeout_first_byte_ttfb_guard_exec-given,
+    w12e_dts_body_size_hint_bounds_merge_exec-given,
+    w12e_dts_sse_comment_keepalive_filter_into_slice-given,
+    w12e_dts_ndjson_batch_record_offsets_into_slice-given,
+    w12e_dts_timeout_reset_and_disabled_gate_exec-given
+from Rattle.digest_timeout_streaming_contracts.crate.given use
+    w12_dts_digest_sfv_header_parse_exec-given,
+    w12_dts_digest_sfv_encode_into_slice-given,
+    w12_dts_digest_algorithms_bitmask_plan_exec-given,
+    w12_dts_ndjson_fused_line_scan_exec-given,
+    w12_dts_ndjson_outbound_frame_encode_into_slice-given,
+    w12_dts_sse_split_field_dispatch_exec-given,
+    w12_dts_sse_retry_u64_parse_exec-given,
+    w12_dts_sse_event_encode_into_slice-given,
+    w12_dts_sse_event_budget_fsm_exec-given,
+    w12_dts_timeout_monotonic_deadlines_exec-given,
+    w12_dts_timeout_min_throughput_guard_exec-given,
+    w12_dts_body_frame_stream_limit_drain_exec-given
 
 abbrev pub find_line_feed_slice {𝓁} : find_line_feed_slice-given {𝓁, _}
 find_line_feed_slice = record {
@@ -360,24 +374,101 @@ sse_extract_data_line_into_slice = record {
   cp_sse-measure = λ now. now.val_end - now.pos;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub dts_f10_body_digest_sfv_negotiate_weights_fsm_loop {𝓁} : dts_f10_body_digest_sfv_negotiate_weights_fsm_loop-given {𝓁, _}
+dts_f10_body_digest_sfv_negotiate_weights_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub dts_f10_body_secure_digest_entries_verify_fsm_loop {𝓁} : dts_f10_body_secure_digest_entries_verify_fsm_loop-given {𝓁, _}
+dts_f10_body_secure_digest_entries_verify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub dts_f10_body_secure_sse_decoder_event_reader_fsm_loop {𝓁} : dts_f10_body_secure_sse_decoder_event_reader_fsm_loop-given {𝓁, _}
+dts_f10_body_secure_sse_decoder_event_reader_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
+abbrev pub dts_f10_body_secure_timeout_init_fail_clock_fsm_loop {𝓁} : dts_f10_body_secure_timeout_init_fail_clock_fsm_loop-given {𝓁, _}
+dts_f10_body_secure_timeout_init_fail_clock_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_body_sse_step_state_policy_fsm_loop {𝓁} : dts_f10_body_sse_step_state_policy_fsm_loop-given {𝓁, _}
+dts_f10_body_sse_step_state_policy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_cond_retry_after_http_date_etag_list_fsm_loop {𝓁} : dts_f10_cond_retry_after_http_date_etag_list_fsm_loop-given {𝓁, _}
+dts_f10_cond_retry_after_http_date_etag_list_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_header_secure_digest_dict_member_iter_fsm_loop {𝓁} : dts_f10_header_secure_digest_dict_member_iter_fsm_loop-given {𝓁, _}
+dts_f10_header_secure_digest_dict_member_iter_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f10_server_timing_duration_metric_params_fsm_loop {𝓁} : dts_f10_server_timing_duration_metric_params_fsm_loop-given {𝓁, _}
+dts_f10_server_timing_duration_metric_params_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_body_timeout_guard_throughput_u128_fsm_loop {𝓁} : dts_f9_body_timeout_guard_throughput_u128_fsm_loop-given {𝓁, _}
+dts_f9_body_timeout_guard_throughput_u128_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_ndjson_fused_delim_scan_stream_fsm_loop {𝓁} : dts_f9_ndjson_fused_delim_scan_stream_fsm_loop-given {𝓁, _}
+dts_f9_ndjson_fused_delim_scan_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_secure_digest_verifier_constant_time_fsm_loop {𝓁} : dts_f9_secure_digest_verifier_constant_time_fsm_loop-given {𝓁, _}
+dts_f9_secure_digest_verifier_constant_time_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_secure_sse_writer_policy_counters_fsm_loop {𝓁} : dts_f9_secure_sse_writer_policy_counters_fsm_loop-given {𝓁, _}
+dts_f9_secure_sse_writer_policy_counters_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop {𝓁} : dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop-given {𝓁, _}
+dts_f9_sse_control_retry_keepalive_end_vectored_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop {𝓁} : dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop-given {𝓁, _}
+dts_f9_sse_emit_data_lines_vectored_batch_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop {𝓁} : dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop-given {𝓁, _}
+dts_f9_sse_ioslice_batch_push_pair_coalesce_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop {𝓁} : dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop-given {𝓁, _}
+dts_f9_sse_validate_data_lines_single_pass_eol_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
 
 abbrev pub w12_dts_digest_sfv_header_parse_exec {𝓁} : w12_dts_digest_sfv_header_parse_exec-given {𝓁, _}
 w12_dts_digest_sfv_header_parse_exec = record {

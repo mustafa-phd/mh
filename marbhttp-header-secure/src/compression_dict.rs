@@ -82,17 +82,14 @@ crate::doc_struct! {
 impl PartialEq for UseAsDictionary<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.match_pattern == other.match_pattern && self.match_dest == other.match_dest && self.id == other.id && self.dict_type == other.dict_type
+        (self.match_pattern, self.match_dest, self.id, self.dict_type) == (other.match_pattern, other.match_dest, other.id, other.dict_type)
     }
 }
 impl Eq for UseAsDictionary<'_> {}
 impl core::hash::Hash for UseAsDictionary<'_> {
     #[inline]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.match_pattern.hash(state);
-        self.match_dest.hash(state);
-        self.id.hash(state);
-        self.dict_type.hash(state);
+        (self.match_pattern, self.match_dest, self.id, self.dict_type).hash(state);
     }
 }
 impl<'a> UseAsDictionary<'a> {
@@ -139,11 +136,7 @@ impl<'a> UseAsDictionary<'a> {
                     let unesc_len = sfv::unescaped_string_len(v)?;
                     ensure!(unesc_len <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
                     id = Some(v);
-                    if unesc_len < v.len() {
-                        raw_wire_fields |= Self::RAW_ID;
-                    } else {
-                        raw_wire_fields &= !Self::RAW_ID;
-                    }
+                    raw_wire_fields = (raw_wire_fields & !Self::RAW_ID) | if unesc_len < v.len() { Self::RAW_ID } else { 0 };
                 }
                 (4, b't') if key == b"type" => dict_type = Some(member.as_bare().and_then(BareItem::as_token).ok_or(bad)?),
                 (5, b'm') if key == b"match" => {
@@ -151,11 +144,7 @@ impl<'a> UseAsDictionary<'a> {
                     let unesc_len = sfv::unescaped_string_len(v)?;
                     ensure!(unesc_len > 0, bad);
                     match_pattern = Some(v);
-                    if unesc_len < v.len() {
-                        raw_wire_fields |= Self::RAW_MATCH;
-                    } else {
-                        raw_wire_fields &= !Self::RAW_MATCH;
-                    }
+                    raw_wire_fields = (raw_wire_fields & !Self::RAW_MATCH) | if unesc_len < v.len() { Self::RAW_MATCH } else { 0 };
                 }
                 (10, b'm') if key == b"match-dest" => {
                     let list = member.as_inner_list().ok_or(bad)?;
@@ -365,7 +354,7 @@ impl DictionaryMatchPolicy {
     fn matches_request_resolve_dot_path(&self, raw_path: &[u8], pat_query: Option<&[u8]>, req_path: &[u8], req_query: Option<&[u8]>) -> bool {
         let mut resolved_buf = crate::sink::StackSpillBuf::<DEFAULT_MAX_PATTERN_LEN>::new();
         crate::ret_if!(!resolve_path_into(raw_path, b"", false, &mut resolved_buf), false);
-        wildcard_match_linear(resolved_buf.as_slice(), req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
+        match_path_query(resolved_buf.as_slice(), pat_query, req_path, req_query)
     }
     #[cold]
     #[inline(never)]
@@ -377,12 +366,11 @@ impl DictionaryMatchPolicy {
         crate::ret_if!(!resolve_path_into(dir, pat_path_raw, crate::uri::slice_has_dot_segment(pat_path_raw), &mut resolved_buf), false);
         let pat_path = resolved_buf.as_slice();
         crate::ret_if!(pat_path.len() > self.max_pattern_len, false);
-        wildcard_match_linear(pat_path, req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
+        match_path_query(pat_path, pat_query, req_path, req_query)
     }
     #[inline]
     fn matches_request_paths(&self, pat_path_raw: &[u8], pat_query: Option<&[u8]>, dict_uri: &[u8], req_path: &[u8], req_query: Option<&[u8]>) -> bool {
         let pat_path: &[u8] = if pat_path_raw.is_empty() && pat_query.is_some() {
-            // Query-only pattern like "?v=*" inherits the dictionary's path.
             let dict_path = extract_path_and_query_parts(strip_fragment(dict_uri)).0;
             crate::ret_if!(crate::uri::slice_has_dot_segment(dict_path), self.matches_request_resolve_dot_path(dict_path, pat_query, req_path, req_query));
             dict_path
@@ -392,7 +380,7 @@ impl DictionaryMatchPolicy {
         } else {
             return self.matches_request_resolve_relative(pat_path_raw, pat_query, dict_uri, req_path, req_query);
         };
-        wildcard_match_linear(pat_path, req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
+        match_path_query(pat_path, pat_query, req_path, req_query)
     }
     #[cold]
     #[inline(never)]
@@ -449,8 +437,12 @@ impl DictionaryMatchPolicy {
         let Some(req_query) = normalize_full_uri(req_scheme, req_rest, &mut req_buf) else {
             return false;
         };
-        wildcard_match_linear(pat_base, req_buf.as_slice()) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
+        match_path_query(pat_base, pat_query, req_buf.as_slice(), req_query)
     }
+}
+#[inline]
+fn match_path_query(pat_path: &[u8], pat_query: Option<&[u8]>, req_path: &[u8], req_query: Option<&[u8]>) -> bool {
+    wildcard_match_linear(pat_path, req_path) && pat_query.is_none_or(|pq| wildcard_match_linear(pq, req_query.unwrap_or(b"")))
 }
 #[inline]
 fn write_sfv_string(val: &[u8], raw_wire: bool, s: &mut dyn ByteSink) -> Result<(), CompressionDictError> {

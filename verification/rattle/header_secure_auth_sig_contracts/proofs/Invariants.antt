@@ -2,27 +2,21 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.header_secure_auth_sig_contracts.crate.given use
-    w12_hsts_header_parse_kernel-given,
-    w12_cors_allow_headers_join_into-given,
-    w12_client_cert_chain_scan_kernel-given,
-    w12_base64url_nopad_decode_into-given
-
-from Rattle.header_secure_auth_sig_contracts.crate.given use
-    w12_auth_basic_credentials_encode_into-given, w12_http_sig_input_params_parse_kernel-given,
-    w12_sha256_block_pad_into-given, w12_cors_origin_serialize_into-given,
-    w12_csp_nonce_or_hash_source_validate_kernel-given
-
-from Rattle.header_secure_auth_sig_contracts.crate.given use
-    w12_base64_std_encode_into-given, w12_base64_std_decode_into-given, w12_base64url_nopad_encode_into-given,
-    w12_auth_bearer_header_encode_into-given, w12_auth_challenge_params_scan_kernel-given,
-    w12_http_sig_base_line_encode_into-given, w12_http_sig_covered_components_validate_kernel-given,
-    w12_sig_crypto_ct_eq_and_zeroize_into-given, w12_hsts_directive_encode_into-given,
-    w12_csp_policy_directives_scan_kernel-given, w12_cors_allow_methods_mask_parse_kernel-given,
-    w12_client_cert_sfv_byte_seq_encode_into-given
-
-from Rattle.header_secure_auth_sig_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
-
-from Rattle.header_secure_auth_sig_contracts.crate.given use
+    auth_f10_auth_quoted_token68_params_scan_fsm_loop-given,
+    auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop-given,
+    auth_f10_base64_encode_standard_into_sink_direct_fsm_loop-given,
+    auth_f10_base64_url_nopad_sink_csp_token_fsm_loop-given,
+    auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop-given,
+    auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop-given,
+    auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop-given,
+    auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop-given,
+    auth_f9_auth_basic_challenge_payload_fsm_loop-given,
+    auth_f9_auth_error_param_token_bounds_fsm_loop-given,
+    auth_f9_auth_scheme_param_iter_credentials_fsm_loop-given,
+    auth_f9_http_sig_derived_component_valid_fsm_loop-given,
+    auth_f9_http_sig_parse_input_validated_crlf_fsm_loop-given,
+    auth_f9_ohttp_error_kdf_suite_bounds_fsm_loop-given,
+    auth_f9_ohttp_hpke_kem_kdf_aead_key_config_fsm_loop-given,
     auth_bearer_token68_validate_kernel-given, auth_digest_params_scan_kernel-given,
     httpsig_covered_components_scan_kernel-given, httpsig_ct_digest_compare_kernel-given,
     httpsig_algorithm_classify_kernel-given, client_cert_sfv_der_len_kernel-given,
@@ -140,6 +134,24 @@ from Rattle.header_secure_auth_sig_contracts.specs use
     xor_or_fold_spec
 from RattleGenerated.Prelude use Some, bit_or, drop, length, take, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
+from Rattle.header_secure_auth_sig_contracts.crate.given use
+    w12_hsts_header_parse_kernel-given,
+    w12_cors_allow_headers_join_into-given,
+    w12_client_cert_chain_scan_kernel-given,
+    w12_base64url_nopad_decode_into-given
+
+from Rattle.header_secure_auth_sig_contracts.crate.given use
+    w12_auth_basic_credentials_encode_into-given, w12_http_sig_input_params_parse_kernel-given,
+    w12_sha256_block_pad_into-given, w12_cors_origin_serialize_into-given,
+    w12_csp_nonce_or_hash_source_validate_kernel-given
+
+from Rattle.header_secure_auth_sig_contracts.crate.given use
+    w12_base64_std_encode_into-given, w12_base64_std_decode_into-given, w12_base64url_nopad_encode_into-given,
+    w12_auth_bearer_header_encode_into-given, w12_auth_challenge_params_scan_kernel-given,
+    w12_http_sig_base_line_encode_into-given, w12_http_sig_covered_components_validate_kernel-given,
+    w12_sig_crypto_ct_eq_and_zeroize_into-given, w12_hsts_directive_encode_into-given,
+    w12_csp_policy_directives_scan_kernel-given, w12_cors_allow_methods_mask_parse_kernel-given,
+    w12_client_cert_sfv_byte_seq_encode_into-given
 
 abbrev pub validate_percent_encoding_slice {𝓁} : validate_percent_encoding_slice-given {𝓁, _}
 validate_percent_encoding_slice = record {
@@ -1170,22 +1182,94 @@ auth_zeroize_secret_into_slice = record {
   auzer_loop-measure = λ now. length now.buf - now.i;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub auth_f10_auth_quoted_token68_params_scan_fsm_loop {𝓁} : auth_f10_auth_quoted_token68_params_scan_fsm_loop-given {𝓁, _}
+auth_f10_auth_quoted_token68_params_scan_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop {𝓁} : auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop-given {𝓁, _}
+auth_f10_base64_b64url_dec_128_bounds_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub auth_f10_base64_encode_standard_into_sink_direct_fsm_loop {𝓁} : auth_f10_base64_encode_standard_into_sink_direct_fsm_loop-given {𝓁, _}
+auth_f10_base64_encode_standard_into_sink_direct_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_base64_url_nopad_sink_csp_token_fsm_loop {𝓁} : auth_f10_base64_url_nopad_sink_csp_token_fsm_loop-given {𝓁, _}
+auth_f10_base64_url_nopad_sink_csp_token_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop {𝓁} : auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop-given {𝓁, _}
+auth_f10_client_cert_der_byte_seq_encode_dyn_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop {𝓁} : auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop-given {𝓁, _}
+auth_f10_csp_b64_ctl_hsts_directive_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop {𝓁} : auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop-given {𝓁, _}
+auth_f10_http_sig_sfv_int_dup_prefix_verify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop {𝓁} : auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop-given {𝓁, _}
+auth_f10_sig_crypto_ct_eq_ed25519_sha256_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f9_auth_basic_challenge_payload_fsm_loop {𝓁} : auth_f9_auth_basic_challenge_payload_fsm_loop-given {𝓁, _}
+auth_f9_auth_basic_challenge_payload_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f9_auth_error_param_token_bounds_fsm_loop {𝓁} : auth_f9_auth_error_param_token_bounds_fsm_loop-given {𝓁, _}
+auth_f9_auth_error_param_token_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f9_auth_scheme_param_iter_credentials_fsm_loop {𝓁} : auth_f9_auth_scheme_param_iter_credentials_fsm_loop-given {𝓁, _}
+auth_f9_auth_scheme_param_iter_credentials_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f9_http_sig_derived_component_valid_fsm_loop {𝓁} : auth_f9_http_sig_derived_component_valid_fsm_loop-given {𝓁, _}
+auth_f9_http_sig_derived_component_valid_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f9_http_sig_parse_input_validated_crlf_fsm_loop {𝓁} : auth_f9_http_sig_parse_input_validated_crlf_fsm_loop-given {𝓁, _}
+auth_f9_http_sig_parse_input_validated_crlf_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f9_ohttp_error_kdf_suite_bounds_fsm_loop {𝓁} : auth_f9_ohttp_error_kdf_suite_bounds_fsm_loop-given {𝓁, _}
+auth_f9_ohttp_error_kdf_suite_bounds_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub auth_f9_ohttp_hpke_kem_kdf_aead_key_config_fsm_loop {𝓁} : auth_f9_ohttp_hpke_kem_kdf_aead_key_config_fsm_loop-given {𝓁, _}
+auth_f9_ohttp_hpke_kem_kdf_aead_key_config_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
 abbrev pub w12_base64_std_encode_into {𝓁} : w12_base64_std_encode_into-given {𝓁, _}

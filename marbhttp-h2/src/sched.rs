@@ -265,10 +265,9 @@ const fn pack_priority(p: StreamPriority) -> u16 {
 }
 #[inline(always)]
 const fn linked_flag(q: usize) -> u16 {
-    if q == QUEUE_WRITABLE {
-        FLAG_WRITABLE_LINKED
-    } else {
-        FLAG_READY_LINKED
+    match q {
+        QUEUE_WRITABLE => FLAG_WRITABLE_LINKED,
+        _ => FLAG_READY_LINKED,
     }
 }
 #[inline(always)]
@@ -474,23 +473,10 @@ struct StreamOverflow {
 impl StreamOverflow {
     fn new(seed_hint: u64, inline_max_sid: u32, init_cap: usize) -> Self {
         let hash_seed = normalize_stream_seed(if seed_hint != 0 { seed_hint } else { next_intmap_seed() });
-        Self {
-            entries: Vec::with_capacity(init_cap),
-            dir: SeededDirectDir::new(hash_seed),
-            hash_seed,
-            active: IntrusiveList::EMPTY,
-            active_links: Vec::new(),
-            head_idx: 0,
-            free_head: SLOT_NONE,
-            last_sid: 0,
-            last_slot: 0,
-            first_sid: 0,
-            max_sid: 0,
-            inline_max_sid,
-            sorted: true,
-            contiguous: true,
-            fast_append: true,
-        }
+        let (entries, dir, active, active_links) = (Vec::with_capacity(init_cap), SeededDirectDir::new(hash_seed), IntrusiveList::EMPTY, Vec::new());
+        let (head_idx, free_head, last_sid, last_slot, first_sid, max_sid) = (0, SLOT_NONE, 0, 0, 0, 0);
+        let (sorted, contiguous, fast_append) = (true, true, true);
+        Self { entries, dir, hash_seed, active, active_links, head_idx, free_head, last_sid, last_slot, first_sid, max_sid, inline_max_sid, sorted, contiguous, fast_append }
     }
     fn reset_retaining_capacity(&mut self, inline_max_sid: u32) {
         self.entries.clear();
@@ -549,10 +535,12 @@ impl StreamOverflow {
     #[inline(never)]
     fn grow_entries(&mut self) {
         let cur = self.entries.capacity();
-        let next = match cur {
-            0 => 64,
-            1..=128 => cur * 4,
-            _ => cur * 2,
+        let next = if cur == 0 {
+            64
+        } else if cur <= 128 {
+            cur * 4
+        } else {
+            cur * 2
         };
         self.entries.reserve_exact(next - self.entries.len());
     }
@@ -589,8 +577,7 @@ impl StreamOverflow {
                     self.free_head = (INLINE_SLOTS + i) as u32;
                 }
             }
-            self.head_idx = 0;
-            self.first_sid = 0;
+            (self.head_idx, self.first_sid) = (0, 0);
             self.materialize_active(inline_mask);
         }
     }
@@ -959,15 +946,11 @@ impl StreamTable {
                 ov.grow_entries();
             }
             if ov.entries.len() == ov.head_idx {
-                ov.first_sid = sid;
-                ov.contiguous = true;
+                (ov.first_sid, ov.contiguous) = (sid, true);
             } else {
-                if sid != ov.max_sid + 2 {
-                    ov.contiguous = false;
-                }
+                ov.contiguous &= sid == ov.max_sid + 2;
                 if sid <= ov.max_sid {
-                    ov.sorted = false;
-                    ov.fast_append = false;
+                    (ov.sorted, ov.fast_append) = (false, false);
                 }
             }
             if sid > ov.max_sid {
@@ -1343,10 +1326,7 @@ impl StreamQueues {
     pub(crate) fn on_reserved_local_opened_slot(&mut self, table: &mut StreamTable, slot: u32) {
         let e = table.get_slot(slot);
         let (writable, b, ready) = (e.is_writable(), e.prio_bucket(), e.is_data_ready());
-        if writable {
-            if self.inner.is_none() && b == DEFAULT_PRIO_BUCKET {
-                return;
-            }
+        if writable && (self.inner.is_some() || b != DEFAULT_PRIO_BUCKET) {
             self.on_window_opened_slot(table, slot, b, ready);
         }
     }
@@ -1376,8 +1356,7 @@ impl StreamQueues {
             if !e.state.has_active_send_window() {
                 continue;
             }
-            let was = e.is_writable();
-            let sid = e.sid;
+            let (was, sid) = (e.is_writable(), e.sid);
             e.send_window = ((e.send_window as i64) + delta) as i32;
             let now = e.is_writable();
             if delta > 0 && !was && now {

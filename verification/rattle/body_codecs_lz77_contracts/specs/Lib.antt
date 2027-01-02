@@ -446,8 +446,101 @@ ddhc_in_spec len = leb 0 len
 abbrev pub ddhc_res_spec : ℕ → ℕ → Bool
 ddhc_res_spec cnt len = leb cnt len
 
-abbrev pub w12_compat_bound_spec : ℕ → ℕ → Bool
-w12_compat_bound_spec v lim = leb v lim
+abbrev pub lz_f10_brdic_bytes_spec : ℕ → ℕ → Bool
+lz_f10_brdic_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_brdic_blocks_spec : ℕ → ℕ → Bool
+lz_f10_brdic_blocks_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_cdgzd_bytes_spec : ℕ → ℕ → Bool
+lz_f10_cdgzd_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_cdgzd_tokens_spec : ℕ → ℕ → Bool
+lz_f10_cdgzd_tokens_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_cdbit_bytes_spec : ℕ → ℕ → Bool
+lz_f10_cdbit_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_cdbit_layers_spec : ℕ → ℕ → Bool
+lz_f10_cdbit_layers_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_pxint_bytes_spec : ℕ → ℕ → Bool
+lz_f10_pxint_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_pxint_ints_spec : ℕ → ℕ → Bool
+lz_f10_pxint_ints_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_trprf_bytes_spec : ℕ → ℕ → Bool
+lz_f10_trprf_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_trprf_hdrs_spec : ℕ → ℕ → Bool
+lz_f10_trprf_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_zsmag_bytes_spec : ℕ → ℕ → Bool
+lz_f10_zsmag_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_zsmag_syms_spec : ℕ → ℕ → Bool
+lz_f10_zsmag_syms_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_zsprd_bytes_spec : ℕ → ℕ → Bool
+lz_f10_zsprd_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_zsprd_seqs_spec : ℕ → ℕ → Bool
+lz_f10_zsprd_seqs_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f10_zsskp_bytes_spec : ℕ → ℕ → Bool
+lz_f10_zsskp_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f10_zsskp_frames_spec : ℕ → ℕ → Bool
+lz_f10_zsskp_frames_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_br_sdict_bytes_spec : ℕ → ℕ → Bool
+lz_f9_br_sdict_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_br_sdict_xfms_spec : ℕ → ℕ → Bool
+lz_f9_br_sdict_xfms_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_cw_vec_bytes_spec : ℕ → ℕ → Bool
+lz_f9_cw_vec_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_cw_vec_slices_spec : ℕ → ℕ → Bool
+lz_f9_cw_vec_slices_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_def_fbuf_bytes_spec : ℕ → ℕ → Bool
+lz_f9_def_fbuf_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_def_fbuf_blks_spec : ℕ → ℕ → Bool
+lz_f9_def_fbuf_blks_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_tr_outer_bytes_spec : ℕ → ℕ → Bool
+lz_f9_tr_outer_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_tr_outer_layers_spec : ℕ → ℕ → Bool
+lz_f9_tr_outer_layers_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_tr_stream_bytes_spec : ℕ → ℕ → Bool
+lz_f9_tr_stream_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_tr_stream_steps_spec : ℕ → ℕ → Bool
+lz_f9_tr_stream_steps_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_zstd_adp_bytes_spec : ℕ → ℕ → Bool
+lz_f9_zstd_adp_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_zstd_adp_seqs_spec : ℕ → ℕ → Bool
+lz_f9_zstd_adp_seqs_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_zstd_ent_bytes_spec : ℕ → ℕ → Bool
+lz_f9_zstd_ent_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_zstd_ent_slots_spec : ℕ → ℕ → Bool
+lz_f9_zstd_ent_slots_spec cnt cap = leb cnt cap
+
+abbrev pub lz_f9_zstd_prev_bytes_spec : ℕ → ℕ → Bool
+lz_f9_zstd_prev_bytes_spec used cap = leb used cap
+
+abbrev pub lz_f9_zstd_prev_tabs_spec : ℕ → ℕ → Bool
+lz_f9_zstd_prev_tabs_spec cnt cap = leb cnt cap
 
 abbrev pub w12_zfh_enc_spec : ℕ → ℕ → Bool
 w12_zfh_enc_spec written cap = leb 5 written && leb written cap

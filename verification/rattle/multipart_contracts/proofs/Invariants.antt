@@ -1,9 +1,18 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.multipart_contracts.crate.given use w12_f10_batch_compat_core-given, w12_f10_cache_compat_core-given, w12_f10_window_compat_core-given
-
 from Rattle.multipart_contracts.crate.given use
+    mp_f10_body_form_safe_masks_step_fsm_loop-given,
+    mp_f10_content_disposition_rfc8187_ext_ascii_fsm_loop-given,
+    mp_f10_multipart_inline_rule_slots_matcher_fsm_loop-given,
+    mp_f10_multipart_step_field_rule_seed_fsm_loop-given,
+    mp_f10_secure_form_decoder_reader_writer_fsm_loop-given,
+    mp_f10_secure_multipart_part_budget_synthetic_hdrs_fsm_loop-given,
+    mp_f9_form_scan_unquoted_decode_utf8_fsm_loop-given,
+    mp_f9_multipart_bchar_attr_delim_suffix_fsm_loop-given,
+    mp_f9_multipart_field_rule_hash_slot_fsm_loop-given,
+    mp_f9_secure_form_config_encoder_limits_fsm_loop-given,
+    mp_f9_secure_multipart_encode_policy_part_fsm_loop-given,
     mp_media_type_prefix_check_kernel-given, form_decoded_ctl_reject_kernel-given,
     mp_total_header_bytes_budget_kernel-given, mp_form_data_name_token_check_kernel-given,
     form_decoder_total_bytes_gate_kernel-given,
@@ -1015,20 +1024,68 @@ form_decoded_ctl_reject_kernel = record {
   fmctl_loop-measure = λ now. length now.val - now.i;
 }
 
-abbrev pub w12_f10_batch_compat_core {𝓁} : w12_f10_batch_compat_core-given {𝓁, _}
-w12_f10_batch_compat_core = record {
-  w12_batch = λ now. (now.i ≤ length now.ops.now) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
-  w12_batch-measure = λ now. length now.ops - now.i;
+abbrev pub mp_f10_body_form_safe_masks_step_fsm_loop {𝓁} : mp_f10_body_form_safe_masks_step_fsm_loop-given {𝓁, _}
+mp_f10_body_form_safe_masks_step_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_cache_compat_core {𝓁} : w12_f10_cache_compat_core-given {𝓁, _}
-w12_f10_cache_compat_core = record {
-  w12_cache = λ now. (now.i ≤ length now.ops.now) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes) × (now.entries ≤ now.max_entries);
-  w12_cache-measure = λ now. length now.ops - now.i;
+abbrev pub mp_f10_content_disposition_rfc8187_ext_ascii_fsm_loop {𝓁} : mp_f10_content_disposition_rfc8187_ext_ascii_fsm_loop-given {𝓁, _}
+mp_f10_content_disposition_rfc8187_ext_ascii_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
 
-abbrev pub w12_f10_window_compat_core {𝓁} : w12_f10_window_compat_core-given {𝓁, _}
-w12_f10_window_compat_core = record {
-  w12_win = λ now. (now.i ≤ length now.ops.now) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
-  w12_win-measure = λ now. length now.ops - now.i;
+abbrev pub mp_f10_multipart_inline_rule_slots_matcher_fsm_loop {𝓁} : mp_f10_multipart_inline_rule_slots_matcher_fsm_loop-given {𝓁, _}
+mp_f10_multipart_inline_rule_slots_matcher_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f10_multipart_step_field_rule_seed_fsm_loop {𝓁} : mp_f10_multipart_step_field_rule_seed_fsm_loop-given {𝓁, _}
+mp_f10_multipart_step_field_rule_seed_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f10_secure_form_decoder_reader_writer_fsm_loop {𝓁} : mp_f10_secure_form_decoder_reader_writer_fsm_loop-given {𝓁, _}
+mp_f10_secure_form_decoder_reader_writer_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f10_secure_multipart_part_budget_synthetic_hdrs_fsm_loop {𝓁} : mp_f10_secure_multipart_part_budget_synthetic_hdrs_fsm_loop-given {𝓁, _}
+mp_f10_secure_multipart_part_budget_synthetic_hdrs_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f9_form_scan_unquoted_decode_utf8_fsm_loop {𝓁} : mp_f9_form_scan_unquoted_decode_utf8_fsm_loop-given {𝓁, _}
+mp_f9_form_scan_unquoted_decode_utf8_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f9_multipart_bchar_attr_delim_suffix_fsm_loop {𝓁} : mp_f9_multipart_bchar_attr_delim_suffix_fsm_loop-given {𝓁, _}
+mp_f9_multipart_bchar_attr_delim_suffix_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f9_multipart_field_rule_hash_slot_fsm_loop {𝓁} : mp_f9_multipart_field_rule_hash_slot_fsm_loop-given {𝓁, _}
+mp_f9_multipart_field_rule_hash_slot_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f9_secure_form_config_encoder_limits_fsm_loop {𝓁} : mp_f9_secure_form_config_encoder_limits_fsm_loop-given {𝓁, _}
+mp_f9_secure_form_config_encoder_limits_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub mp_f9_secure_multipart_encode_policy_part_fsm_loop {𝓁} : mp_f9_secure_multipart_encode_policy_part_fsm_loop-given {𝓁, _}
+mp_f9_secure_multipart_encode_policy_part_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries) × (now.limit_bytes ≤ now.max_bytes) × (now.bytes ≤ now.limit_bytes);
+  loop-i-measure = λ now. length now.ops - now.i;
 }
