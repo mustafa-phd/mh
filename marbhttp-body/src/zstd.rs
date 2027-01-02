@@ -2614,6 +2614,89 @@ impl ZstdEncoderDictionary {
         &self.inner.prefix
     }
 }
+#[derive(Debug)]
+struct ZstdSharedDictInner {
+    raw_bytes: Vec<u8>,
+    sha256: [u8; 32],
+    dict_id: Option<u32>,
+    formatted: bool,
+    decoder: ZstdDecoderDictionary,
+    #[cfg(feature = "std")]
+    encoder: std::sync::OnceLock<ZstdEncoderDictionary>,
+}
+impl ZstdSharedDictInner {
+    fn build_encoder(&self) -> ZstdEncoderDictionary {
+        if self.formatted {
+            ZstdEncoderDictionary::from_formatted_with_max_size(&self.raw_bytes, self.raw_bytes.len()).unwrap_or_else(|_| ZstdEncoderDictionary::build(None, [1, 4, 8], &self.raw_bytes, None))
+        } else {
+            ZstdEncoderDictionary::build(None, [1, 4, 8], &self.raw_bytes, None)
+        }
+    }
+}
+/// Reusable, `Arc`-backed shared Zstandard dictionary for RFC 9842 `dcz` (Dictionary-Compressed Zstandard) encoders, decoders, and transcoders.
+///
+/// Precomputes the RFC 9842 SHA-256 digest and decoder dictionary once and lazily initializes the encoder hash-chain dictionary on first encode so decode-only callers never pay encoder table allocation costs.
+#[derive(Clone, Debug)]
+pub struct ZstdSharedDictionary {
+    inner: Arc<ZstdSharedDictInner>,
+}
+impl_zstd_dict_ctors!(
+    ZstdSharedDictionary,
+    "Builds a reusable shared dictionary from",
+    "Builds a raw content-only shared dictionary",
+    "Builds a shared dictionary from RFC 8878 §5 formatted dictionary bytes",
+    raw: |bytes| {
+        let decoder = ZstdDecoderDictionary::from_raw_with_max_size(bytes, bytes.len())?;
+        Ok(Self::from_parts(bytes, false, decoder))
+    },
+    fmt: |bytes| {
+        let decoder = ZstdDecoderDictionary::from_formatted_with_max_size(bytes, bytes.len())?;
+        Ok(Self::from_parts(bytes, true, decoder))
+    }
+);
+impl ZstdSharedDictionary {
+    fn from_parts(bytes: &[u8], formatted: bool, decoder: ZstdDecoderDictionary) -> Self {
+        let sha256 = crate::digest::Sha256::digest(bytes);
+        let dict_id = decoder.dict_id();
+        Self {
+            inner: Arc::new(ZstdSharedDictInner {
+                raw_bytes: bytes.to_vec(),
+                sha256,
+                dict_id,
+                formatted,
+                decoder,
+                #[cfg(feature = "std")]
+                encoder: std::sync::OnceLock::new(),
+            }),
+        }
+    }
+    /// Returns the raw dictionary bytes.
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.inner.raw_bytes
+    }
+    /// Returns the precomputed RFC 9842 SHA-256 digest of the dictionary bytes.
+    #[inline(always)]
+    pub fn sha256(&self) -> [u8; 32] {
+        self.inner.sha256
+    }
+    /// Returns an O(1) cloned handle to the pre-parsed [`ZstdDecoderDictionary`].
+    #[inline(always)]
+    pub fn decoder_dictionary(&self) -> ZstdDecoderDictionary {
+        self.inner.decoder.clone()
+    }
+    /// Returns a handle to the [`ZstdEncoderDictionary`], lazily initializing and caching its hash-chain tables on first call under `std`.
+    pub fn encoder_dictionary(&self) -> ZstdEncoderDictionary {
+        #[cfg(feature = "std")]
+        {
+            self.inner.encoder.get_or_init(|| self.inner.build_encoder()).clone()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.inner.build_encoder()
+        }
+    }
+}
 fn write_fse_header(out: &mut Vec<u8>, acc_log: u8, probs: &[i16]) {
     let mut bw = LsbBitWriter::new(out);
     bw.put_bits(u32::from(acc_log - 5), 4);
@@ -3258,11 +3341,60 @@ impl ZstdEncInner {
             out.push_byte((len >> 12) as u8);
         }
     }
-    fn try_compress_block(&mut self, level: super::CompressionLevel, window_log: u8, ldm_enabled: bool, last: bool) -> bool {
+    #[inline(always)]
+    fn probe_rep_offset(win: &[u8], pos: usize, end: usize, win_size: usize, dict_prefix: Option<&[u8]>, dict_slid: usize, r: usize) -> usize {
+        if r == 0 || r > win_size {
+            return 0;
+        }
+        if pos >= r {
+            let rp = pos - r;
+            if win[rp] == win[pos] && win[rp + 1] == win[pos + 1] && win[rp + 2] == win[pos + 2] {
+                return match_len_u64(win, rp, pos, 3, (end - pos).min(131_074));
+            }
+        } else if let Some(prefix) = dict_prefix
+            && dict_slid == 0
+            && r <= pos + prefix.len()
+        {
+            let dp = prefix.len() - (r - pos);
+            let dlim = (prefix.len() - dp).min(end - pos).min(131_074);
+            if dlim >= 3 && prefix[dp..dp + 3] == win[pos..pos + 3] {
+                return super::match_len_slices(prefix, dp, win, pos, 3, dlim);
+            }
+        }
+        0
+    }
+    fn should_split_block(data: &[u8]) -> bool {
+        let half = data.len() / 2;
+        if half < 8192 {
+            return false;
+        }
+        let stride = (half / 2048).max(1);
+        let (mut h1, mut h2) = ([0u16; 256], [0u16; 256]);
+        let (mut n1, mut n2) = (0usize, 0usize);
+        let mut i = 0;
+        while i < half {
+            h1[usize::from(data[i])] += 1;
+            n1 += 1;
+            i += stride;
+        }
+        let mut j = half;
+        while j < data.len() && n2 < n1 {
+            h2[usize::from(data[j])] += 1;
+            n2 += 1;
+            j += stride;
+        }
+        if n1 == 0 || n2 != n1 {
+            return false;
+        }
+        let mut l1 = 0usize;
+        for k in 0..256 {
+            l1 += usize::from(h1[k].abs_diff(h2[k]));
+        }
+        l1 * 5 > n1 * 6
+    }
+    fn try_compress_block_range(&mut self, start: usize, end: usize, level: super::CompressionLevel, window_log: u8, ldm_enabled: bool, last: bool) -> bool {
         let max_chain = level.max_chain();
         let win_size = 1usize << window_log;
-        let start = self.block_start;
-        let end = self.window.len();
         let raw_len = end - start;
         if raw_len < 16 {
             return false;
@@ -3277,7 +3409,7 @@ impl ZstdEncInner {
         self.seqs.clear();
         let saved_rep = self.rep_offsets;
         let mut rep = self.rep_offsets;
-        let win = &self.window;
+        let win = &self.window[..end];
         let win_base = self.win_base;
         let mut pos = start;
         let mut anchor = start;
@@ -3286,26 +3418,30 @@ impl ZstdEncInner {
         let dict_inner = self.dict.as_ref().map(|d| &*d.inner);
         let dict_slid = self.dict_slid;
         let mut ldm_ref = if ldm_enabled { self.ldm_table.as_deref_mut() } else { None };
+        let lvl = level.as_level();
         while pos + 4 <= end {
             let cand = self.hc.insert(win, pos, win_base, use_prev, win_size);
             let mut best = (0usize, 0usize);
-            // Quick repeat-offset check (rep[0])
+            let dict_prefix = dict_inner.map(|d| d.prefix.as_slice());
+            // Probe repeat offsets (rep[0] always; rep[1] and rep[2] at level >= 3).
             let r0 = rep[0];
-            if r0 > 0 && r0 <= win_size {
-                if pos >= r0 {
-                    let rp = pos - r0;
-                    if win[rp] == win[pos] && win[rp + 1] == win[pos + 1] && win[rp + 2] == win[pos + 2] {
-                        let max_m = (end - pos).min(131_074);
-                        best = (match_len_u64(win, rp, pos, 3, max_m), r0);
+            let l0 = Self::probe_rep_offset(win, pos, end, win_size, dict_prefix, dict_slid, r0);
+            if l0 > 0 {
+                best = (l0, r0);
+            }
+            if lvl >= 3 {
+                let r1 = rep[1];
+                if r1 != r0 {
+                    let l1 = Self::probe_rep_offset(win, pos, end, win_size, dict_prefix, dict_slid, r1);
+                    if l1 > best.0 {
+                        best = (l1, r1);
                     }
-                } else if let Some(d) = dict_inner
-                    && dict_slid == 0
-                    && r0 <= pos + d.prefix.len()
-                {
-                    let dp = d.prefix.len() - (r0 - pos);
-                    let dlim = (d.prefix.len() - dp).min(end - pos).min(131_074);
-                    if dlim >= 3 && d.prefix[dp..dp + 3] == win[pos..pos + 3] {
-                        best = (super::match_len_slices(&d.prefix, dp, win, pos, 3, dlim), r0);
+                }
+                let r2 = rep[2];
+                if r2 != r0 && r2 != r1 {
+                    let l2 = Self::probe_rep_offset(win, pos, end, win_size, dict_prefix, dict_slid, r2);
+                    if l2 > best.0 {
+                        best = (l2, r2);
                     }
                 }
             }
@@ -3317,21 +3453,27 @@ impl ZstdEncInner {
             }
             let (mut best_len, mut best_dist) =
                 self.hc.probe_with_dict(win, (pos, win_base, cand), best, dict_inner.map(|d| (&d.hc, d.prefix.as_slice(), dict_slid)), false, super::ProbeLimits { max_chain, max_dist: win_size });
-            // Lazy matching at High (1-byte) and Best (2-byte) levels for stronger compression ratio.
-            if level.as_level() >= 7
-                && best_len >= 4
-                && let Some(next_best) = self.hc.try_lazy_match(win, (pos, end, win_base), use_prev, max_chain, (best_len, best_len), win_size)
-            {
-                pos += 1;
-                (best_len, best_dist) = next_best;
-                if level.as_level() >= 9
-                    && let Some(next2) = self.hc.try_lazy_match(win, (pos, end, win_base), use_prev, max_chain, (best_len, best_len), win_size)
-                {
+            // Lazy matching at High (1-byte) and Best (full lazy2) levels for stronger compression ratio.
+            if lvl >= 7 && best_len >= 4 {
+                if let Some(next_best) = self.hc.try_lazy_match(win, (pos, end, win_base), use_prev, max_chain, (best_len, best_len), win_size) {
                     pos += 1;
+                    (best_len, best_dist) = next_best;
+                    if lvl >= 9
+                        && let Some(next2) = self.hc.try_lazy_match(win, (pos, end, win_base), use_prev, max_chain, (best_len, best_len), win_size)
+                    {
+                        pos += 1;
+                        (best_len, best_dist) = next2;
+                    }
+                } else if lvl >= 9
+                    && pos + 6 <= end
+                    && let Some(next2) = self.hc.try_lazy_match(win, (pos + 1, end, win_base), use_prev, max_chain, (best_len + 1, best_len + 1), win_size)
+                {
+                    pos += 2;
                     (best_len, best_dist) = next2;
                 }
             }
-            if best_len >= 4 || (best_len >= 3 && best_dist == r0) {
+            let is_rep = best_dist == rep[0] || (lvl >= 3 && (best_dist == rep[1] || best_dist == rep[2]));
+            if best_len >= 4 || (best_len >= 3 && is_rep) {
                 misses = 0;
                 matched_bytes += best_len;
                 push_zstd_seq(win, (anchor, pos), (best_len, best_dist), &mut rep, &mut self.literals, &mut self.seqs);
@@ -3344,7 +3486,7 @@ impl ZstdEncInner {
                 anchor = pos;
             } else {
                 misses += 1;
-                pos += 1 + (misses >> 5).min(31);
+                pos += if lvl >= 9 { 1 } else { 1 + (misses >> 5).min(31) };
             }
         }
         let lz_ok = !self.seqs.is_empty() && matched_bytes > self.seqs.len() * 2 + 8;
@@ -3568,8 +3710,8 @@ impl ZstdEncInner {
         upd.of = of_mode.seq_action();
         upd.ml = ml_mode.seq_action();
     }
-    fn flush_block(&mut self, level: super::CompressionLevel, window_log: u8, ldm_enabled: bool, last: bool) {
-        let raw_len = self.window.len() - self.block_start;
+    fn emit_block_range(&mut self, start: usize, end: usize, level: super::CompressionLevel, window_log: u8, ldm_enabled: bool, last: bool) {
+        let raw_len = end - start;
         if raw_len == 0 {
             Self::push_block_header(&mut self.out_buf, last, 0, 0);
             return;
@@ -3577,15 +3719,31 @@ impl ZstdEncInner {
         let max_chain = level.max_chain();
         if max_chain > 0
             && raw_len >= 4
-            && let Some(b) = Self::is_all_same(&self.window[self.block_start..])
+            && let Some(b) = Self::is_all_same(&self.window[start..end])
         {
             Self::push_block_header(&mut self.out_buf, last, 1, raw_len);
             self.out_buf.push(b);
-        } else if max_chain > 0 && self.try_compress_block(level, window_log, ldm_enabled, last) {
+        } else if max_chain > 0 && self.try_compress_block_range(start, end, level, window_log, ldm_enabled, last) {
             // Compressed block and its 3-byte header were written directly into `self.out_buf`.
         } else {
             Self::push_block_header(&mut self.out_buf, last, 0, raw_len);
-            self.out_buf.extend_from_slice(&self.window[self.block_start..]);
+            self.out_buf.extend_from_slice(&self.window[start..end]);
+        }
+    }
+    fn flush_block(&mut self, level: super::CompressionLevel, window_log: u8, ldm_enabled: bool, last: bool) {
+        let start = self.block_start;
+        let end = self.window.len();
+        let raw_len = end - start;
+        if raw_len == 0 {
+            Self::push_block_header(&mut self.out_buf, last, 0, 0);
+            return;
+        }
+        if level.max_chain() > 0 && level.as_level() >= 6 && raw_len >= 16_384 && Self::should_split_block(&self.window[start..end]) {
+            let mid = start + raw_len / 2;
+            self.emit_block_range(start, mid, level, window_log, ldm_enabled, false);
+            self.emit_block_range(mid, end, level, window_log, ldm_enabled, last);
+        } else {
+            self.emit_block_range(start, end, level, window_log, ldm_enabled, last);
         }
         let old_base = self.win_base;
         self.hc.slide_window_tracked(&mut self.window, &mut self.block_start, &mut self.win_base, &mut self.dict_slid, 1usize << window_log);

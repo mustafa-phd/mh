@@ -489,6 +489,9 @@ where
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
     }
+    fn recycle_data(&mut self, data: Self::Data) {
+        self.inner.recycle_data(data);
+    }
 }
 #[cfg(feature = "std")]
 macro_rules! impl_digest_io_common {

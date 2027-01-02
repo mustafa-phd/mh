@@ -91,6 +91,8 @@ pub trait Body {
     fn size_hint(&self) -> SizeHint {
         SizeHint::default()
     }
+    #[doc = "Optional buffer-recycling hook allowing consumers to return a consumed [`Self::Data`] chunk so streaming adapters can reuse its allocation on the next [`Self::next_frame`] call."]
+    fn recycle_data(&mut self, _data: Self::Data) {}
     #[doc = "Wraps this body in a [`Limited`] combinator rejecting payloads exceeding `limit` bytes."]
     fn limited(self, limit: u64) -> Limited<Self>
     where
@@ -226,6 +228,9 @@ impl<B: Body + ?Sized> Body for &mut B {
     }
     fn size_hint(&self) -> SizeHint {
         (**self).size_hint()
+    }
+    fn recycle_data(&mut self, data: Self::Data) {
+        (**self).recycle_data(data);
     }
 }
 #[doc = "A [`Body`] that is always empty and yields no frames."]
@@ -374,6 +379,9 @@ impl<B: Body> Body for Limited<B> {
         let h = self.inner.size_hint();
         SizeHint::new(h.lower.min(self.remaining), Some(h.upper.map_or(self.remaining, |u| u.min(self.remaining))))
     }
+    fn recycle_data(&mut self, data: Self::Data) {
+        self.inner.recycle_data(data);
+    }
 }
 macro_rules! def_fn_combinator {
     ($name:ident, $doc:literal, $ndoc:literal) => {
@@ -414,6 +422,9 @@ macro_rules! impl_forward_body_meta {
         }
         fn size_hint(&self) -> SizeHint {
             self.inner.size_hint()
+        }
+        fn recycle_data(&mut self, data: Self::Data) {
+            self.inner.recycle_data(data);
         }
     };
 }
@@ -493,6 +504,12 @@ impl<L: Body, R: Body<Data = L::Data, Trailers = L::Trailers, Error = L::Error>>
         match self {
             Self::Left(l) => l.size_hint(),
             Self::Right(r) => r.size_hint(),
+        }
+    }
+    fn recycle_data(&mut self, data: Self::Data) {
+        match self {
+            Self::Left(l) => l.recycle_data(data),
+            Self::Right(r) => r.recycle_data(data),
         }
     }
 }
@@ -618,6 +635,9 @@ impl<B: Body<Trailers: MergeTrailers<T>>, T> Body for WithTrailers<B, T> {
     fn size_hint(&self) -> SizeHint {
         size_hint_if_done(self.inner_done, &self.inner)
     }
+    fn recycle_data(&mut self, data: Self::Data) {
+        self.inner.recycle_data(data);
+    }
 }
 #[doc = "Streaming [`Body`] combinator folding data slices into caller state in a single pass and emitting optional computed trailers at EOF."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -658,6 +678,9 @@ impl<B: Body<Trailers: MergeTrailers<T>>, S, O: FnMut(&mut S, &[u8]), F: FnOnce(
     }
     fn size_hint(&self) -> SizeHint {
         size_hint_if_done(self.inner_done, &self.inner)
+    }
+    fn recycle_data(&mut self, data: Self::Data) {
+        self.inner.recycle_data(data);
     }
 }
 #[doc = "Adapter turning any [`Iterator`] yielding `Result<BodyFrame<D, T>, E>` into a synchronous [`Body`]."]
@@ -742,6 +765,13 @@ impl<A: Body, B: Body<Data = A::Data, Trailers = A::Trailers, Error = A::Error>>
             },
         )
     }
+    fn recycle_data(&mut self, data: Self::Data) {
+        if self.first_done {
+            self.second.recycle_data(data);
+        } else {
+            self.first.recycle_data(data);
+        }
+    }
 }
 #[doc = "Streaming [`Body`] combinator that stops polling the inner body once `Ok(None)` has been observed."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -775,6 +805,9 @@ impl<B: Body> Body for Fuse<B> {
     }
     fn size_hint(&self) -> SizeHint {
         size_hint_if_done(self.done, &self.inner)
+    }
+    fn recycle_data(&mut self, data: Self::Data) {
+        self.inner.recycle_data(data);
     }
 }
 #[doc = "Iterator adapter yielding `Result<BodyFrame<B::Data, B::Trailers>, B::Error>` from any [`Body`]."]
@@ -856,6 +889,9 @@ mod alloc_body {
                     fn size_hint(&self) -> SizeHint {
                         self.inner.size_hint()
                     }
+                    fn recycle_data(&mut self, data: D) {
+                        self.inner.recycle_data(data);
+                    }
                 }
             )*
         };
@@ -919,6 +955,7 @@ mod alloc_body {
                             }
                             out.body.extend_from_slice(bytes);
                         }
+                        self.inner.recycle_data(d);
                     }
                     BodyFrame::Trailers(t) => t.extend_trailers(&mut out.trailers),
                 }
@@ -1038,6 +1075,9 @@ impl<B: Body> Body for RangeBody<B> {
         let lower = sh.lower.saturating_sub(self.skip).min(self.remaining);
         let upper = Some(sh.upper.map_or(self.remaining, |u| u.saturating_sub(self.skip).min(self.remaining)));
         SizeHint { lower, upper }
+    }
+    fn recycle_data(&mut self, data: Self::Data) {
+        self.inner.recycle_data(data.into_parts().0);
     }
 }
 

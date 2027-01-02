@@ -733,6 +733,28 @@ mod alloc_transcode {
         pub fn from_dcz_encoder(enc: crate::codec::DczEncoder) -> Self {
             Self { origin: ContentEncoding::Identity, target: ContentEncoding::Dcz, mode: TranscoderMode::Encode(TranscodeEncoder::Dcz(Box::new(enc))) }
         }
+        /// Builds a [`ContentTranscoder`] executing an RFC 9842 `dcz` [`TranscodePlan`] (inbound `dcz` decode, outbound `dcz` encode, or decode-to-`dcz` pipeline) with a reusable [`crate::codec::ZstdSharedDictionary`] in O(1) per request.
+        #[cfg(feature = "zstd")]
+        pub fn from_plan_with_dcz_shared(plan: &TranscodePlan, dict: crate::codec::ZstdSharedDictionary, level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
+            let outbound_dcz = plan.target == ContentEncoding::Dcz || plan.headers.content_encoding == Some("dcz");
+            match plan.action {
+                TranscodeAction::PassThrough(_) => Ok(Self { origin: plan.origin, target: plan.target, mode: TranscoderMode::PassThrough(IdentityCodec::new()) }),
+                TranscodeAction::Encode(ContentEncoding::Dcz | ContentEncoding::Zstd) if outbound_dcz => Ok(Self::from_dcz_encoder(crate::codec::DczEncoder::from_shared_dictionary(dict, level))),
+                TranscodeAction::Decode(ContentEncoding::Dcz | ContentEncoding::Zstd) if !outbound_dcz => {
+                    Ok(Self::from_dcz_decoder(BoundedDecoder::new(crate::codec::DczDecoder::from_shared_dictionary(dict), guard), ContentEncoding::Identity, level))
+                }
+                TranscodeAction::Transcode { from, to } if outbound_dcz && matches!(to, ContentEncoding::Dcz | ContentEncoding::Zstd) && !from.is_dictionary() => {
+                    let dec = BoundedDecoder::new(ContentEncodingDecoder::try_from_encoding(from)?, guard);
+                    let enc = TranscodeEncoder::Dcz(Box::new(crate::codec::DczEncoder::from_shared_dictionary(dict, level)));
+                    Ok(Self::from_transcode_pipeline(from, TranscodeDecoder::Standard(dec), ContentEncoding::Dcz, enc))
+                }
+                TranscodeAction::Transcode { from: ContentEncoding::Dcz | ContentEncoding::Zstd, to } if !outbound_dcz && !to.is_dictionary() => {
+                    bail_if!(!to.is_supported(), CE::UnsupportedEncoding);
+                    Ok(Self::from_dcz_decoder(BoundedDecoder::new(crate::codec::DczDecoder::from_shared_dictionary(dict), guard), to, level))
+                }
+                _ => Err(CE::UnsupportedEncoding),
+            }
+        }
         /// Builds a [`ContentTranscoder`] executing an RFC 9842 `dcz` [`TranscodePlan`] (inbound `dcz` decode, outbound `dcz` encode, or decode-to-`dcz` pipeline) with `dict_bytes`.
         #[cfg(feature = "zstd")]
         pub fn from_plan_with_dcz(plan: &TranscodePlan, dict_bytes: &[u8], level: CompressionLevel, guard: DecompressionGuardConfig) -> Result<Self, CE> {
@@ -866,6 +888,9 @@ mod alloc_transcode {
         fn is_finished(&self) -> bool {
             dispatch_transcoder!(&self.mode, c => c.is_finished(), TranscoderMode::Pipeline { enc, .. } => enc.is_finished())
         }
+        fn is_identity(&self) -> bool {
+            matches!(self.mode, TranscoderMode::PassThrough(_))
+        }
         fn reset(&mut self) {
             dispatch_transcoder!(
                 &mut self.mode,
@@ -971,6 +996,16 @@ mod alloc_transcode {
                 }
             }
         }
+        fn recycle_data_inner(&mut self, data: TranscodeData<B::Data>)
+        where
+            C: StreamCodec,
+        {
+            match (&mut self.inner, data) {
+                (TranscodeBodyInner::PassThrough(b), TranscodeData::PassThrough(d)) => b.recycle_data(d),
+                (TranscodeBodyInner::Coded(cb), TranscodeData::Transcoded(v)) => cb.recycle_data_vec(v),
+                _ => {}
+            }
+        }
     }
     impl<B: Body> TranscodeBody<B, ContentTranscoder, 8192> {
         /// Builds a [`TranscodeBody`] from a negotiated [`TranscodePlan`] using default decompression limits.
@@ -1007,10 +1042,13 @@ mod alloc_transcode {
         fn size_hint(&self) -> SizeHint {
             self.size_hint_inner()
         }
+        fn recycle_data(&mut self, data: Self::Data) {
+            self.recycle_data_inner(data);
+        }
     }
     /// Zero-cost wrapper around [`TranscodeBody`] that implements [`Body`] with [`crate::codec::CodecBodyError<B::Error>`] for any inner body error type `B::Error`.
     pub struct FallibleTranscodeBody<B: Body, C = ContentTranscoder, const OUT: usize = 8192>(TranscodeBody<B, C, OUT>);
-    crate::codec::inflate::impl_fallible_body_wrapper!(FallibleTranscodeBody, TranscodeBody, TranscodeData<B::Data>, TranscodeBody::is_done_inner, TranscodeBody::size_hint_inner);
+    crate::codec::inflate::impl_fallible_body_wrapper!(FallibleTranscodeBody, TranscodeBody, TranscodeData<B::Data>, TranscodeBody::is_done_inner, TranscodeBody::size_hint_inner, TranscodeBody::recycle_data_inner);
 }
 
 #[cfg(feature = "alloc")]

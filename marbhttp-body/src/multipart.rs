@@ -3588,8 +3588,22 @@ impl<W: std::io::Write, E: MultipartStreamEncoder> MultipartWriter<W, E> {
     }
     fn finish_closing(&mut self) -> Result<(), MultipartWriteError> {
         self.ensure_valid_boundary()?;
-        self.io.run_staged::<MultipartWriteError, _, _>(|s| self.encoder.finish(s))?;
-        Ok(())
+        let mut buf = [0u8; 80];
+        let mut sink = crate::SliceSink::new(&mut buf);
+        match self.encoder.finish(&mut sink) {
+            Ok(_) => {
+                let bytes = sink.as_slice();
+                if !bytes.is_empty() {
+                    self.io.get_mut().write_all(bytes)?;
+                }
+                Ok(())
+            }
+            Err(ME::SinkOverflow) => {
+                self.io.run_staged::<MultipartWriteError, _, _>(|s| self.encoder.finish(s))?;
+                Ok(())
+            }
+            Err(e) => Err(MultipartWriteError::Multipart(e)),
+        }
     }
     #[doc = "Writes the closing `--boundary--\\r\\n` delimiter and returns the underlying writer `W`."]
     pub fn finish(mut self) -> Result<W, MultipartWriteError> {

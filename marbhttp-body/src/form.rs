@@ -799,15 +799,15 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         self.field_inner(name, value, self.policy.limits().as_ref(), out)
     }
     #[cfg(feature = "std")]
-    fn stream_escaped_staged<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], (nf, vf): (usize, usize), need_amp: bool, writer: &mut W) -> Result<usize, FormWriteError> {
-        struct StackWriteSink<'a, W> {
+    fn stream_escaped_staged_with<W: std::io::Write, const N: usize>(&mut self, name: &[u8], value: &[u8], (nf, vf): (usize, usize), need_amp: bool, writer: &mut W) -> Result<usize, FormWriteError> {
+        struct StackWriteSink<'a, W, const N: usize> {
             writer: &'a mut W,
-            buf: [u8; 2048],
+            buf: [u8; N],
             pos: usize,
             total: usize,
             err: Option<std::io::Error>,
         }
-        impl<W: std::io::Write> StackWriteSink<'_, W> {
+        impl<W: std::io::Write, const N: usize> StackWriteSink<'_, W, N> {
             fn flush_buf(&mut self) -> Result<(), crate::SinkOverflow> {
                 if self.pos > 0 {
                     if let Err(e) = self.writer.write_all(&self.buf[..self.pos]) {
@@ -819,7 +819,7 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
                 Ok(())
             }
         }
-        impl<W: std::io::Write> ByteSink for StackWriteSink<'_, W> {
+        impl<W: std::io::Write, const N: usize> ByteSink for StackWriteSink<'_, W, N> {
             fn len(&self) -> usize {
                 self.total
             }
@@ -852,7 +852,7 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
                 Ok(())
             }
         }
-        let mut sink = StackWriteSink { writer, buf: [0u8; 2048], pos: 0, total: 0, err: None };
+        let mut sink = StackWriteSink { writer, buf: [0u8; N], pos: 0, total: 0, err: None };
         let res = (|| -> Result<(), FE> {
             if need_amp {
                 sink.try_push(b'&')?;
@@ -867,6 +867,17 @@ impl<P: FormEncodePolicy> FormEncoder<P> {
         }
         res.map_err(FormWriteError::Form)?;
         Ok(self.commit_field(sink.total))
+    }
+    #[cfg(feature = "std")]
+    fn stream_escaped_staged<W: std::io::Write>(&mut self, name: &[u8], value: &[u8], (nf, vf): (usize, usize), need_amp: bool, writer: &mut W) -> Result<usize, FormWriteError> {
+        let worst = (1usize + usize::from(need_amp)).saturating_add(name.len()).saturating_add((name.len() - nf).saturating_mul(2)).saturating_add(value.len()).saturating_add((value.len() - vf).saturating_mul(2));
+        if worst <= 128 {
+            self.stream_escaped_staged_with::<W, 128>(name, value, (nf, vf), need_amp, writer)
+        } else if worst <= 512 {
+            self.stream_escaped_staged_with::<W, 512>(name, value, (nf, vf), need_amp, writer)
+        } else {
+            self.stream_escaped_staged_with::<W, 2048>(name, value, (nf, vf), need_amp, writer)
+        }
     }
     #[cfg(feature = "std")]
     #[doc = "Encodes and writes one `(name, value)` pair directly to `writer` using stack staging or zero-copy vectored [`std::io::IoSlice`] I/O."]
@@ -1044,7 +1055,7 @@ impl<W: std::io::Write, E: FormStreamEncoder> FormWriter<W, E> {
     }
     #[doc = "Encodes and writes an iterator of `(name, value)` pairs, returning total wire bytes written."]
     pub fn fields<'a>(&mut self, iter: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<usize, FormWriteError> {
-        self.io.run_sink(|s| {
+        self.io.run_staged::<FormWriteError, _, _>(|s| {
             let mut total = 0usize;
             for (n, v) in iter {
                 total = total.saturating_add(self.encoder.field(n, v, s)?);
