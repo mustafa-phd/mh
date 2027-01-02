@@ -82,25 +82,26 @@ fn pairs_sigs(headers: &[(&[u8], &[u8])], flags: u8, seed: u64) -> (u64, u64) {
     (exact, if init.is_empty() { exact } else { admit })
 }
 #[inline(always)]
-fn for_each_outbound_header<'a, E>(headers: OutboundHeaders<'a>, mut f: impl FnMut(&'a [u8], &'a [u8], IndexingMode, Option<usize>) -> Result<(), E>) -> Result<(), E> {
+fn for_each_outbound_header<'a, E>(headers: OutboundHeaders<'a>, mut f: impl FnMut(&'a [u8], &'a [u8], IndexingMode, bool) -> Result<(), E>) -> Result<(), E> {
     match headers {
-        OutboundHeaders::Pairs(hs) => hs.iter().try_for_each(|&(n, v)| f(n, v, IndexingMode::Indexed, None)),
-        OutboundHeaders::Modes(hs) => hs.iter().try_for_each(|&(n, v, m)| f(n, v, m, None)),
+        OutboundHeaders::Pairs(hs) => hs.iter().try_for_each(|&(n, v)| f(n, v, IndexingMode::Indexed, false)),
+        OutboundHeaders::Modes(hs) => hs.iter().try_for_each(|&(n, v, m)| f(n, v, m, false)),
         OutboundHeaders::Head { prefix, headers: hm, skip_host, skip_protocol } => {
-            prefix.iter().try_for_each(|&(n, v)| f(n, v, IndexingMode::Indexed, None))?;
+            prefix.iter().try_for_each(|&(n, v)| f(n, v, IndexingMode::Indexed, false))?;
             let all_lower = hm._all_custom_names_lowercase();
-            hm._iter_outbound().filter(|&(n, _, known, _)| !should_skip_head_entry(skip_host, skip_protocol, n, known)).try_for_each(|(n, v, known, sens)| {
-                f(n, v, if sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed }, (known.is_none() && !all_lower && has_ascii_upper(n)).then(|| n.iter().position(u8::is_ascii_uppercase)).flatten())
-            })
+            hm._iter_outbound()
+                .filter(|&(n, _, known, _)| !should_skip_head_entry(skip_host, skip_protocol, n, known))
+                .try_for_each(|(n, v, known, sens)| f(n, v, if sens { IndexingMode::NeverIndexed } else { IndexingMode::Indexed }, known.is_none() && !all_lower && has_ascii_upper(n)))
         }
     }
 }
 #[inline(always)]
-fn lower_name<'a>(name: &'a [u8], first_up: Option<usize>, stack: &'a mut [u8; 256], heap: &'a mut Vec<u8>) -> &'a [u8] {
-    let Some(up) = first_up else { return name };
+fn lower_name<'a>(name: &'a [u8], needs_lower: bool, stack: &'a mut [u8; 256], heap: &'a mut Vec<u8>) -> &'a [u8] {
+    if !needs_lower {
+        return name;
+    }
     let dst = if name.len() <= stack.len() { &mut stack[..name.len()] } else { (heap.resize(name.len(), 0), &mut heap[..name.len()]).1 };
-    dst[..up].copy_from_slice(&name[..up]);
-    copy_lower_ascii_swar(&mut dst[up..], &name[up..]);
+    copy_lower_ascii_swar(dst, name);
     dst
 }
 #[inline(always)]
@@ -576,18 +577,18 @@ impl HpackEncoder {
     }
     #[inline]
     fn encode_field_deferred<'a, S: ByteSink + ?Sized, E: From<SinkOverflow>>(
-        &self, (name, value): (&'a [u8], &'a [u8]), (mode, first_up, allow_insert): (IndexingMode, Option<usize>, bool), log: &mut TxPendingLog<'a>, heap: &mut Vec<u8>, out: &mut S,
+        &self, (name, value): (&'a [u8], &'a [u8]), (mode, needs_lower, allow_insert): (IndexingMode, bool, bool), log: &mut TxPendingLog<'a>, heap: &mut Vec<u8>, out: &mut S,
         mut on_name: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<bool, E> {
         let mut stack = [0u8; 256];
-        let owned_n = lower_name(name, first_up, &mut stack, heap);
+        let owned_n = lower_name(name, needs_lower, &mut stack, heap);
         on_name(owned_n)?;
         let (idx, ins, miss_fp, _, _) = self.encode_header_core(owned_n, value, mode, allow_insert, Some(log), out)?;
         if let Some((hn_opt, he_opt, static_idx)) = ins {
             if static_idx == 0 || static_idx == 4 {
                 log.pending_miss_fp[usize::from(static_idx == 4)] = Some(0);
             }
-            let (name, owned) = if first_up.is_none() {
+            let (name, owned) = if !needs_lower {
                 (name, (u32::MAX, 0))
             } else if static_idx != 0 {
                 (static_name_at(static_idx as usize), (u32::MAX, 0))
@@ -624,19 +625,19 @@ impl HpackEncoder {
             OutboundHeaders::Head { prefix, headers: hm, .. } => prefix.len() + hm.len(),
         };
         out.reserve(n_est + usize::from(crumble_cookies) * 4);
-        for_each_outbound_header(headers, |name, value, mode, first_up| -> Result<(), H2Error> {
-            if crumble_cookies && (name == b"cookie" || (first_up.is_some() && name.eq_ignore_ascii_case(b"cookie"))) && value.contains(&b';') {
+        for_each_outbound_header(headers, |name, value, mode, needs_lower| -> Result<(), H2Error> {
+            if crumble_cookies && (name == b"cookie" || (needs_lower && name.eq_ignore_ascii_case(b"cookie"))) && value.contains(&b';') {
                 ensure!(crate::conn::is_valid_h2_field_value(value), H2Error::InvalidHeaderValue);
                 let mut emitted = false;
                 for trimmed in value.split(|&b| b == b';').map(trim_ows).filter(|s| !s.is_empty()) {
-                    (emitted, _) = (true, self.encode_field_deferred((b"cookie", trimmed), (mode, None, allow_insert), &mut log, &mut heap, out, |n| val.push(n, trimmed))?);
+                    (emitted, _) = (true, self.encode_field_deferred((b"cookie", trimmed), (mode, false, allow_insert), &mut log, &mut heap, out, |n| val.push(n, trimmed))?);
                 }
                 if !emitted {
-                    self.encode_field_deferred((b"cookie", b""), (mode, None, allow_insert), &mut log, &mut heap, out, |n| val.push(n, b""))?;
+                    self.encode_field_deferred((b"cookie", b""), (mode, false, allow_insert), &mut log, &mut heap, out, |n| val.push(n, b""))?;
                 }
                 return Ok(());
             }
-            self.encode_field_deferred((name, value), (mode, first_up, allow_insert), &mut log, &mut heap, out, |n| val.push(n, value)).map(|_| ())
+            self.encode_field_deferred((name, value), (mode, needs_lower, allow_insert), &mut log, &mut heap, out, |n| val.push(n, value)).map(|_| ())
         })?;
         Ok(log)
     }

@@ -14,12 +14,14 @@ use alloc::{
     vec::Vec,
 };
 use core::cmp::Reverse;
+#[doc(hidden)]
+pub use marbhttp_header_secure::proto_shared::for_each_header_map_entry;
 pub(crate) use marbhttp_header_secure::proto_shared::{with_header_map_stack, ENC_SEC_HDR_MAX};
 pub(crate) const SEC_KV_NAME_MAX: usize = marbhttp_header_secure::proto_shared::SEC_KV_NAME_MAX;
 const _: usize = SEC_KV_NAME_MAX;
 use marbhttp_header_secure::{
-    _swar::{copy_lower_ascii_swar, has_ascii_upper, hash_bytes_wy},
-    binary_http::{as_dyn_sink, copy_short_inline, encode_string_prefixed, is_sensitive_header, push_str_slice, should_skip_head_entry, IntMap, Lru4SectionArena, StageBuf},
+    _swar::hash_bytes_wy,
+    binary_http::{as_dyn_sink, copy_short_inline, encode_string_prefixed, is_sensitive_header, push_str_slice, IntMap, Lru4SectionArena, StageBuf},
     proto_shared::{
         fast_val_hash, has_tpl_mask, kv_matches_at, kv_matches_split, prepend_headers_prefix, push_short_prefixed, set_tpl_mask, store_kv_split, tpl_shape_bit, validate_enc_sec_kv, EncSecArenaExt, EncSecSlot,
         EncSlotExtra, TemplateSet, TemplateSlot, TplBase, ValWireTable, LIT_NAME_MAX, LIT_NAME_WIRE_MAX, SEC_KV_HDR_MAX,
@@ -244,7 +246,7 @@ fn has_never_indexed(headers: &[(&[u8], &[u8])], skip_idx: usize, sens_mask: u32
         headers.iter().enumerate().any(|(i, (n, _))| i != skip_idx && (raw_mode_for(sens_mask, i) == IndexingMode::NeverIndexed || is_sensitive_header(n)))
     }
 }
-#[repr(align(64))]
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 struct EncSecCache {
     last_slot: u8,
@@ -487,7 +489,7 @@ impl DynTplVarCache {
         crate::swar_set_u16x4(&mut self.tags[set_idx], victim, tag);
     }
 }
-#[repr(align(64))]
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 struct DynSecCache {
     drain_before: u64,
@@ -500,7 +502,7 @@ struct DynSecCache {
     arena: Lru4SectionArena<DynSecEntry, u32, ENC_SEC_SETS, ENC_SEC_SLOTS>,
     refs: Box<[DynSecRefs]>,
 }
-#[repr(align(64))]
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 struct EncodeLitCache {
     tpl_shape_mask: u32,
@@ -772,34 +774,6 @@ macro_rules! qpack_enc_methods {
             $body
         }
     )*};
-}
-#[inline]
-pub(crate) fn for_each_header_map_entry<'a>(prefix: &[(&'a [u8], &'a [u8])], headers: &'a HeaderMap, (skip_host, skip_protocol): (bool, bool), mut emit: impl FnMut(&[u8], &'a [u8], IndexingMode)) {
-    let all_lower = headers._all_custom_names_lowercase();
-    let mut lower_stack = [0u8; 64];
-    let mut lower_heap = Vec::new();
-    for &(k, v) in prefix {
-        emit(k, v, IndexingMode::Indexed);
-    }
-    for (name, value, known, sensitive) in headers._iter_outbound() {
-        if should_skip_head_entry(skip_host, skip_protocol, name, known) {
-            continue;
-        }
-        let mode = if sensitive { IndexingMode::NeverIndexed } else { IndexingMode::Indexed };
-        if known.is_none() && !all_lower && has_ascii_upper(name) {
-            if name.len() <= lower_stack.len() {
-                let dst = &mut lower_stack[..name.len()];
-                copy_lower_ascii_swar(dst, name);
-                emit(dst, value, mode);
-            } else {
-                lower_heap.resize(name.len(), 0);
-                copy_lower_ascii_swar(&mut lower_heap, name);
-                emit(&lower_heap, value, mode);
-            }
-        } else {
-            emit(name, value, mode);
-        }
-    }
 }
 impl QpackEncoder {
     pub(crate) const EMPTY_STATIC: Self = Self {

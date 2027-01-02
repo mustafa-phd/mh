@@ -264,3 +264,85 @@ async fn wave124_quinn_async_recv_cancellation_safety() {
     crate::quinn_loopback::join_driver(c_uni).await;
     crate::quinn_loopback::join_driver(s_uni).await;
 }
+
+#[cfg(feature = "quinn")]
+#[tokio::test]
+async fn wave124_c1_h3_pool_peer_goaway_drains_without_premature_eviction_and_draining_error() {
+    use marbhttp_h3::quinn_async::{QuinnH3ClientPool, QuinnH3PoolError};
+    use marbhttp_h3::{H3ErrorCode, QuinnH3Connection};
+    use marbhttp_header_secure::altsvc::AltSvcCacheConfig;
+    use marbhttp_header_secure::pool::{PoolConfig, PoolError, PoolKey};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (_ce1, _se1, cq1, sq1) = crate::quinn_loopback::make_quinn_pair(b"h3", false).await;
+    let client1 = QuinnH3Connection::new_client(cq1, crate::common::h3_cfg()).unwrap();
+    let server1 = QuinnH3Connection::new_server(sq1, crate::common::h3_cfg()).unwrap();
+    let (sr1, cr1) = tokio::join!(server1.open_control_streams(), client1.open_control_streams());
+    sr1.unwrap();
+    cr1.unwrap();
+    let c1_uni = crate::quinn_loopback::spawn_uni(&client1);
+    let s1_uni = crate::quinn_loopback::spawn_uni(&server1);
+
+    let pool = Arc::new(QuinnH3ClientPool::new(PoolConfig::default(), AltSvcCacheConfig::default()));
+    let key = PoolKey::new(b"https", b"goaway-drain.example", 443);
+
+    // Acquire two active streams on client1.
+    let c1_dial = client1.clone();
+    let (id1, _) = pool.acquire_or_dial::<&'static str, _, _>(&key, 16, || async move { Ok(c1_dial) }).await.unwrap();
+    let (id1_b, _) = pool.acquire_or_dial::<&'static str, _, _>(&key, 16, || async { Err("unexpected dial") }).await.unwrap();
+    assert_eq!(id1, id1_b);
+    assert_eq!(pool.mux_stats().total_active_streams, 2);
+
+    // Server sends GOAWAY while both streams are still active.
+    server1.begin_graceful_shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client1.peer_goaway_id().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Next acquire_or_dial MUST transition client1 to Draining (NOT evict it prematurely) and dial client2.
+    let (_ce2, _se2, cq2, _sq2) = crate::quinn_loopback::make_quinn_pair(b"h3", false).await;
+    let client2 = QuinnH3Connection::new_client(cq2, crate::common::h3_cfg()).unwrap();
+    let (id2, _) = pool.acquire_or_dial::<&'static str, _, _>(&key, 16, || async move { Ok(client2) }).await.unwrap();
+    assert_ne!(id2, id1);
+    let stats = pool.mux_stats();
+    assert_eq!(stats.draining_mux_connections, 1, "client1 must remain tracked as draining while 2 streams are active");
+    assert_eq!(stats.total_active_streams, 3, "2 active streams on draining client1 + 1 on client2");
+
+    // Releasing the first stream keeps client1 draining; releasing the second stream completes eviction.
+    pool.release_stream(id1);
+    assert_eq!(pool.mux_stats().draining_mux_connections, 1);
+    pool.release_stream(id1);
+    assert_eq!(pool.mux_stats().draining_mux_connections, 0);
+    pool.release_stream(id2);
+
+    // start_drain() during an in-flight dial surfaces PoolError::Draining.
+    let key_drain = PoolKey::new(b"https", b"drain-race.example", 443);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (_ce3, _se3, cq3, _sq3) = crate::quinn_loopback::make_quinn_pair(b"h3", false).await;
+    let client3 = QuinnH3Connection::new_client(cq3, crate::common::h3_cfg()).unwrap();
+    let (p_d, k_d, s_d, g_d) = (Arc::clone(&pool), key_drain.clone(), Arc::clone(&started), Arc::clone(&gate));
+    let t_drain = tokio::spawn(async move {
+        p_d.acquire_or_dial::<&'static str, _, _>(&k_d, 16, || async move {
+            s_d.notify_one();
+            g_d.notified().await;
+            Ok(client3)
+        })
+        .await
+    });
+    started.notified().await;
+    let _ = pool.start_drain();
+    gate.notify_one();
+    let drain_res = t_drain.await.unwrap();
+    assert!(matches!(drain_res, Err(QuinnH3PoolError::Pool(PoolError::Draining))));
+
+    client1.close(H3ErrorCode::NoError, b"done");
+    server1.close(H3ErrorCode::NoError, b"done");
+    crate::quinn_loopback::join_driver(c1_uni).await;
+    crate::quinn_loopback::join_driver(s1_uni).await;
+}
