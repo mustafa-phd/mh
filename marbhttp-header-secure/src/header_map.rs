@@ -1403,6 +1403,7 @@ impl HeaderMap {
         self.push_validated(Some(key), name, value, replace, false);
         Ok(())
     }
+    #[cfg(feature = "extensions")]
     #[inline]
     pub(crate) fn insert_custom_lower_prevalidated_no_compact(&mut self, name: &[u8], value: &[u8], replace: bool) -> Result<bool, SecureError> {
         if !self.fits_bytes(name.len(), value.len()) {

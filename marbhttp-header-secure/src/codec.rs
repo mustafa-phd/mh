@@ -893,6 +893,7 @@ impl<T: SlotInt, const N: usize> StackIndexTable<T, N> {
     pub(crate) fn find(&self, hash: usize, eq: impl FnMut(usize) -> bool) -> Option<usize> {
         self.probe(hash, eq).ok()
     }
+    #[cfg(feature = "extensions")]
     #[inline(always)]
     pub(crate) fn set_slot(&mut self, slot: usize, idx: usize) {
         self.0[slot] = T::from_usize(idx + 1);

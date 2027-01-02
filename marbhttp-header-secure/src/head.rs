@@ -457,6 +457,7 @@ impl ResponseHead {
     crate::pub_getters! {
         #[inline(always)] const status(&self) -> u16 => self.status, "Returns the numeric HTTP status code (`100..=599`).";
         #[inline(always)] const reason(&self) -> &'static str => canonical_reason(self.status), "Returns the canonical RFC 9110 reason phrase for [`Self::status`].";
+        #[cfg(feature = "extensions")]
         "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place." =>
             apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> = preset.apply_to_header_map(&mut self.headers);
     }
@@ -467,6 +468,7 @@ impl ResponseHead {
         self.status = status;
         Ok(())
     }
+    #[cfg(feature = "extensions")]
     #[doc = "Builder variant of [`Self::apply_hardened_headers`], applying a [`crate::browser_sec::HardenedResponseHeaders`] preset."]
     #[inline]
     pub fn hardened_headers(mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<Self, SecureError> {

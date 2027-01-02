@@ -37,11 +37,13 @@ pub const MAX_PROXY_STATUS_HEADER_LEN: usize = 8192;
 pub const MAX_PROXY_STATUS_PARAMS: usize = 16;
 /// Maximum raw byte length of a single `Proxy-Status` proxy identifier or parameter value accepted by [`parse_proxy_status`].
 pub const MAX_PROXY_STATUS_PARAM_LEN: usize = 1024;
-crate::def_err_enum! {
+crate::doc_err_enum! {
     /// Error returned when parsing or encoding an RFC 9209 `Proxy-Status` header value.
+    #[non_exhaustive]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
     pub enum ProxyStatusError {
-        InvalidHeaderValue => "invalid RFC 9209 Proxy-Status header value",
-        BufferTooSmall => "output buffer too small for Proxy-Status encoding",
+        InvalidHeaderValue => "invalid RFC 9209 Proxy-Status header value";
+        BufferTooSmall => "output buffer too small for Proxy-Status encoding";
     }
 }
 crate::impl_from_sink_overflow!(ProxyStatusError => BufferTooSmall);
@@ -276,14 +278,15 @@ fn encode_proxy_status_dyn(entries: &[ProxyStatusEntry<'_>], out: &mut dyn ByteS
 }
 #[cfg(feature = "alloc")]
 #[doc = "Transactionally encodes a single [`ProxyStatusEntry`] as an RFC 9209 / RFC 9651 Structured Field Item into `out`."]
-#[inline(always)]
+#[inline]
 pub fn encode_proxy_status_entry<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<usize, ProxyStatusError> {
     encode_proxy_status_dyn(core::slice::from_ref(entry), &mut as_dyn_sink(out))
 }
 #[cfg(feature = "alloc")]
-crate::pub_getters! {
-    #[inline(always)] "Transactionally encodes a non-empty slice of [`ProxyStatusEntry`] hops as an RFC 9209 `Proxy-Status` Structured Field List into `out`." =>
-        fn encode_proxy_status[S: crate::ByteSink + ?Sized](entries: &[ProxyStatusEntry<'_>], out: &mut S) -> Result<usize, ProxyStatusError>  = encode_proxy_status_dyn(entries, &mut as_dyn_sink(out));
+#[doc = "Transactionally encodes a non-empty slice of [`ProxyStatusEntry`] hops as an RFC 9209 `Proxy-Status` Structured Field List into `out`."]
+#[inline]
+pub fn encode_proxy_status<S: ByteSink + ?Sized>(entries: &[ProxyStatusEntry<'_>], out: &mut S) -> Result<usize, ProxyStatusError> {
+    encode_proxy_status_dyn(entries, &mut as_dyn_sink(out))
 }
 #[cfg(feature = "alloc")]
 #[inline]
@@ -334,8 +337,6 @@ fn decode_next_proto_b64<'a>(raw: &[u8]) -> Result<Cow<'a, [u8]>, ProxyStatusErr
     Ok(Cow::Owned(decoded))
 }
 #[cfg(feature = "alloc")]
-#[cold]
-#[inline(never)]
 fn parse_proxy_status_long<'a>(header_value: &'a [u8], on_entry: &mut dyn FnMut(ProxyStatusEntry<'a>)) -> Result<usize, ProxyStatusError> {
     crate::ensure!(header_value.len() <= MAX_PROXY_STATUS_HEADER_LEN, ProxyStatusError::InvalidHeaderValue);
     let (trimmed, mut count) = (crate::trim_ows(header_value), 0usize);
@@ -399,16 +400,7 @@ pub const PS_QSTR: u8 = 4;
 #[doc(hidden)]
 #[inline]
 pub fn ps_scan_tok(b: &[u8]) -> usize {
-    let Some((&first, tail)) = b.split_first() else { return 0 };
-    crate::ret_if!(!(first.is_ascii_alphabetic() || first == b'*'), 0);
-    let mut n = 1;
-    for &c in tail {
-        if (crate::CHAR_FLAGS[c as usize] & crate::CF_SFV_TOKEN) == 0 {
-            break;
-        }
-        n += 1;
-    }
-    n
+    sfv::scan_token_end(b, 0).unwrap_or(0)
 }
 #[cfg(feature = "alloc")]
 #[doc(hidden)]
@@ -425,202 +417,16 @@ pub const fn swar_bad_qstr(w: u64) -> u64 {
     non_ascii_or_del | below_sp | has_q | has_bs
 }
 #[cfg(feature = "alloc")]
-#[doc(hidden)]
-#[inline]
-pub fn ps_scan_qstr_end(b: &[u8]) -> Option<usize> {
-    let mut i = 0usize;
-    let (chunks, rem) = b.as_chunks::<8>();
-    for chunk in chunks {
-        let bad = swar_bad_qstr(u64::from_ne_bytes(*chunk));
-        if bad != 0 {
-            let off = (bad.trailing_zeros() >> 3) as usize;
-            return (chunk[off] == b'"').then_some(i + off);
-        }
-        i += 8;
-    }
-    for &c in rem {
-        crate::ret_if!(!(0x20..=0x7e).contains(&c) || c == b'"' || c == b'\\', (c == b'"').then_some(i));
-        i += 1;
-    }
-    None
-}
-#[cfg(feature = "alloc")]
-#[doc(hidden)]
-#[cold]
-#[inline(never)]
-pub fn ps_scan_qstr_cold(b: &[u8]) -> Option<usize> {
-    ps_scan_qstr_end(b)
-}
-#[cfg(feature = "alloc")]
-#[inline]
-fn parse_proxy_status_fast_into<'a>(header_value: &'a [u8], mut push: impl FnMut(ProxyStatusEntry<'a>) -> bool) -> Option<usize> {
-    crate::ret_if!(header_value.len() > MAX_PROXY_STATUS_PARAM_LEN, None);
-    let s = core::str::from_utf8(header_value).ok()?;
-    let b = s.as_bytes();
-    let len = b.len();
-    let mut i = 0usize;
-    while i < len && (b[i] == b' ' || b[i] == b'\t') {
-        i += 1;
-    }
-    crate::ret_if!(i >= len, None);
-    let mut count = 0usize;
-    loop {
-        crate::ret_if!(count >= MAX_PROXY_STATUS_ENTRIES, None);
-        let proxy = if b[i] == b'"' {
-            let k = ps_scan_qstr_cold(&b[i + 1..])?;
-            let val = &s[i + 1..i + 1 + k];
-            i += k + 2;
-            ProxyId::String(Cow::Borrowed(val))
-        } else {
-            let n = ps_scan_tok(&b[i..]);
-            crate::ret_if!(n == 0, None);
-            let val = &s[i..i + n];
-            i += n;
-            ProxyId::Token(Cow::Borrowed(val))
-        };
-        let mut entry = ProxyStatusEntry::from_id(proxy);
-        let mut params = 0usize;
-        while i < len && b[i] == b';' {
-            i += 1;
-            while i < len && b[i] == b' ' {
-                i += 1;
-            }
-            params += 1;
-            crate::ret_if!(params > MAX_PROXY_STATUS_PARAMS || i >= len, None);
-            let rest = &b[i..];
-            let qslot: Option<&mut Option<Cow<'_, str>>> = match rest[0] {
-                b'e' if let Some(val) = rest.strip_prefix(b"error=") => {
-                    let n = ps_scan_tok(val);
-                    crate::ret_if!(n == 0, None);
-                    entry.error = ProxyErrorType::from_token(&val[..n]);
-                    i += 6 + n;
-                    None
-                }
-                b'd' if rest.starts_with(b"details=") => {
-                    i += 8;
-                    Some(&mut entry.details)
-                }
-                b'r' if rest.starts_with(b"rcode=") => {
-                    i += 6;
-                    Some(&mut entry.rcode)
-                }
-                b'r' if let Some(val) = rest.strip_prefix(b"received-status=") => {
-                    let &[d0, d1, d2] = val.first_chunk::<3>()?;
-                    crate::ret_if!(!matches!(d0, b'1'..=b'9') || !d1.is_ascii_digit() || !d2.is_ascii_digit() || matches!(val.get(3), Some(b'0'..=b'9' | b'.')), None);
-                    entry.received_status = Some(((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16));
-                    i += 19;
-                    None
-                }
-                b'n' if let Some(val) = rest.strip_prefix(b"next-protocol=") => {
-                    if val.first() == Some(&b':') {
-                        let inner = &val[1..];
-                        let end = crate::_swar::find_byte_swar(inner, b':')?;
-                        let raw_b64 = &inner[..end];
-                        let decoded = match raw_b64 {
-                            b"aDI=" => Cow::Borrowed(b"h2".as_slice()),
-                            b"aDM=" => Cow::Borrowed(b"h3".as_slice()),
-                            b"aHR0cC8xLjE=" => Cow::Borrowed(b"http/1.1".as_slice()),
-                            b"aHR0cC8xLjA=" => Cow::Borrowed(b"http/1.0".as_slice()),
-                            _ => decode_next_proto_b64(raw_b64).ok()?,
-                        };
-                        entry.next_protocol = Some(decoded);
-                        i += 14 + end + 2;
-                    } else {
-                        let n = ps_scan_tok(val);
-                        crate::ret_if!(n == 0, None);
-                        entry.next_protocol = Some(Cow::Borrowed(&val[..n]));
-                        i += 14 + n;
-                    }
-                    None
-                }
-                b'n' if let Some(val) = rest.strip_prefix(b"next-hop=") => {
-                    i += 9;
-                    if val.first() == Some(&b'"') {
-                        let k = ps_scan_qstr_cold(&val[1..])?;
-                        entry.next_hop = Some(Cow::Borrowed(&s[i + 1..i + 1 + k]));
-                        i += k + 2;
-                    } else {
-                        let n = ps_scan_tok(val);
-                        crate::ret_if!(n == 0, None);
-                        entry.next_hop = Some(Cow::Borrowed(&s[i..i + n]));
-                        i += n;
-                    }
-                    None
-                }
-                _ => return None,
-            };
-            if let Some(slot) = qslot {
-                crate::ret_if!(b.get(i) != Some(&b'"'), None);
-                let k = ps_scan_qstr_end(&b[i + 1..])?;
-                *slot = Some(Cow::Borrowed(&s[i + 1..i + 1 + k]));
-                i += k + 2;
-            }
-        }
-        crate::ret_if!(!push(entry), None);
-        count += 1;
-        crate::ret_if!(i >= len, Some(count));
-        if b[i] != b',' {
-            while i < len && (b[i] == b' ' || b[i] == b'\t') {
-                i += 1;
-            }
-            crate::ret_if!(i >= len, Some(count));
-            crate::ret_if!(b[i] != b',', None);
-        }
-        i += 1;
-        while i < len && (b[i] == b' ' || b[i] == b'\t') {
-            i += 1;
-        }
-        crate::ret_if!(i >= len, None);
-    }
-}
-#[cfg(feature = "alloc")]
-#[doc(hidden)]
-#[inline]
-pub fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'_>>> {
-    let mut out = Vec::with_capacity(if header_value.len() <= 64 { 1 } else { 2 });
-    parse_proxy_status_fast_into(header_value, |entry| {
-        out.push(entry);
-        true
-    })?;
-    Some(out)
-}
-#[cfg(feature = "alloc")]
 /// Streaming single-pass RFC 9209 `Proxy-Status` parser that invokes `on_entry` for each hop without allocating a `Vec`.
 #[inline]
 pub fn parse_proxy_status_with<'a>(header_value: &'a [u8], mut on_entry: impl FnMut(ProxyStatusEntry<'a>)) -> Result<usize, ProxyStatusError> {
-    let mut staged: [Option<ProxyStatusEntry<'a>>; 4] = [None, None, None, None];
-    let mut n = 0usize;
-    if let Some(count) = parse_proxy_status_fast_into(header_value, |entry| {
-        if n >= staged.len() {
-            return false;
-        }
-        staged[n] = Some(entry);
-        n += 1;
-        true
-    }) {
-        for slot in &mut staged[..count] {
-            if let Some(entry) = slot.take() {
-                on_entry(entry);
-            }
-        }
-        return Ok(count);
-    }
     parse_proxy_status_long(header_value, &mut on_entry)
-}
-#[cfg(feature = "alloc")]
-#[cold]
-#[inline(never)]
-fn parse_proxy_status_slow(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, ProxyStatusError> {
-    let mut entries = Vec::with_capacity(if header_value.len() <= 64 { 1 } else { 2 });
-    parse_proxy_status_long(header_value, &mut |entry| entries.push(entry))?;
-    Ok(entries)
 }
 #[cfg(feature = "alloc")]
 /// Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass.
 #[inline]
 pub fn parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, ProxyStatusError> {
-    match parse_proxy_status_fast(header_value) {
-        Some(entries) => Ok(entries),
-        None => parse_proxy_status_slow(header_value),
-    }
+    let mut entries = Vec::with_capacity(if header_value.len() <= 64 { 1 } else { 2 });
+    parse_proxy_status_long(header_value, &mut |entry| entries.push(entry))?;
+    Ok(entries)
 }

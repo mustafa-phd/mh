@@ -554,24 +554,22 @@ impl<'a> Cookies<'a> {
         }
         Ok(())
     }
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CookieError> {
-        ensure!(!self.parts.is_empty(), CookieError::EmptyName);
-        let mut total = (self.parts.len() - 1) * 2;
-        for part in &self.parts {
-            total = total.checked_add(part.as_bytes().len()).ok_or(CookieError::Overflow)?;
+    crate::impl_encode_dyn! {
+        "Transactionally encodes all combined `Cookie` headers into `out`, joining multiple headers with `\"; \"` per RFC 9113 §8.2.3." => (&self, out) -> Result<usize, CookieError> {
+            ensure!(!self.parts.is_empty(), CookieError::EmptyName);
+            let mut total = (self.parts.len() - 1) * 2;
+            for part in &self.parts {
+                total = total.checked_add(part.as_bytes().len()).ok_or(CookieError::Overflow)?;
+            }
+            crate::sink::write_claimed_or_atomic(
+                out,
+                total,
+                |dst| {
+                    let _ = self.write_parts(&mut crate::SliceSink::new(dst));
+                },
+                |s| self.write_parts(s),
+            )
         }
-        crate::sink::write_claimed_or_atomic(
-            out,
-            total,
-            |dst| {
-                let _ = self.write_parts(&mut crate::SliceSink::new(dst));
-            },
-            |s| self.write_parts(s),
-        )
-    }
-    crate::pub_getters! {
-        "Transactionally encodes all combined `Cookie` headers into `out`, joining multiple headers with `\"; \"` per RFC 9113 §8.2.3." =>
-            sink encode(&self, out) -> Result<usize, CookieError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
 }
 #[cfg(feature = "alloc")]

@@ -30,6 +30,7 @@ pub mod baggage;
 pub mod base64;
 #[doc(hidden)]
 pub mod binary_http;
+#[cfg(feature = "extensions")]
 pub mod browser_sec;
 pub mod cache;
 pub mod cdn_cache;
@@ -42,6 +43,7 @@ pub mod cond;
 pub mod content_disposition;
 pub mod cookie;
 pub mod cors;
+#[cfg(feature = "extensions")]
 pub mod csp;
 pub mod digest;
 #[cfg(feature = "proto-h2-h3")]
@@ -82,6 +84,7 @@ pub mod redirect;
 pub mod server_timing;
 pub mod sig_crypto;
 mod sink;
+#[cfg(feature = "extensions")]
 pub mod trace_context;
 mod trailer_allowlist;
 pub mod transcode;
@@ -402,38 +405,19 @@ macro_rules! pub_getters {
         #[doc = $doc] $(#[$a])* #[inline] pub fn $name<S: $crate::ByteSink + ?Sized>(&$self, $out: &mut S) -> $ty { $body }
         $crate::pub_getters!($($rest)*);
     };
-    ($(#[$a:meta])* $doc:literal => sink $name:ident (&$self:ident, $p1:ident: $pt1:ty, $out:ident) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name<S: $crate::ByteSink + ?Sized>(&$self, $p1: $pt1, $out: &mut S) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => sink $name:ident (&$self:ident, $p1:ident: $pt1:ty, $p2:ident: $pt2:ty, $out:ident) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name<S: $crate::ByteSink + ?Sized>(&$self, $p1: $pt1, $p2: $pt2, $out: &mut S) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => sink fn $name:ident ($out:ident) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name<S: $crate::ByteSink + ?Sized>($out: &mut S) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => sink fn $name:ident ($p1:ident: $pt1:ty, $out:ident) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name<S: $crate::ByteSink + ?Sized>($p1: $pt1, $out: &mut S) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => sink fn $name:ident ($p1:ident: $pt1:ty, $p2:ident: $pt2:ty, $out:ident) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name<S: $crate::ByteSink + ?Sized>($p1: $pt1, $p2: $pt2, $out: &mut S) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $doc:literal => sink fn $name:ident ($p1:ident: $pt1:ty, $p2:ident: $pt2:ty, $p3:ident: $pt3:ty, $out:ident) -> $ty:ty = $body:expr; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* #[inline] pub fn $name<S: $crate::ByteSink + ?Sized>($p1: $pt1, $p2: $pt2, $p3: $pt3, $out: &mut S) -> $ty { $body }
-        $crate::pub_getters!($($rest)*);
-    };
-    ($($doc:literal => $vis:vis fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)+) => { $(#[doc = $doc] #[inline] $vis fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })+ };
-    ($($doc:literal => $vis:vis const fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)+) => {
-        $(#[doc = $doc] #[inline] $vis const fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })+
-    };
-    ($($doc:literal => $vis:vis fn $name:ident(&mut $this:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? { $($body:tt)* };)+) => {
-        $(#[doc = $doc] #[inline] $vis fn $name(&mut $this $(, $arg: $aty)*) $(-> $ret)? { $($body)* })+
+}
+macro_rules! impl_encode_dyn {
+    ($doc:literal => (&$self:ident, $out:ident) -> Result<usize, $err:ty> $body:block) => {
+        #[doc = $doc]
+        #[inline]
+        pub fn encode<S: crate::ByteSink + ?Sized>(&$self, out: &mut S) -> Result<usize, $err> {
+            $self.encode_dyn(&mut crate::sink::DynSinkRef(out))
+        }
+        #[inline(never)]
+        fn encode_dyn(&$self, $out: &mut dyn crate::ByteSink) -> Result<usize, $err> $body
     };
 }
+pub(crate) use impl_encode_dyn;
 /// Defines a protocol-specific streaming `CapsuleReader` wrapper around `crate::capsule::RawCapsuleReader`.
 #[cfg(feature = "proto-h2-h3")]
 #[doc(hidden)]
@@ -1186,6 +1170,7 @@ pub(crate) const fn lower_hex_nibble(b: u8) -> Option<u8> {
         _ => None,
     }
 }
+#[cfg(feature = "extensions")]
 #[inline(always)]
 pub(crate) const fn lower_hex_byte(hi: u8, lo: u8) -> Option<u8> {
     match (lower_hex_nibble(hi), lower_hex_nibble(lo)) {
@@ -2079,24 +2064,6 @@ fn validate_tchar_flags_slow(n: &[u8]) -> Result<(bool, bool), SecureError> {
     }
     Ok((has_us, has_up))
 }
-macro_rules! def_err_enum {
-    ($(#[$meta:meta])* $v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => {
-        $(#[$meta])*
-        #[non_exhaustive]
-        #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-        $v enum $n {
-            $(#[doc = $m] $k,)*
-        }
-        impl core::fmt::Display for $n {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                static MSGS: &[&str] = &[$($m,)*];
-                f.write_str(MSGS[*self as usize])
-            }
-        }
-        impl core::error::Error for $n {}
-    };
-}
-pub(crate) use def_err_enum;
 macro_rules! impl_typed_header {
     ($ty:ty, $err:ty, $kh:ident, |$v:ident| $dec:expr, |$s:ident, $o:ident| $enc:expr) => {
         impl<'a> crate::TypedHeader<'a> for $ty {

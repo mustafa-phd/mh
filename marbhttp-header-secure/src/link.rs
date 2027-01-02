@@ -131,7 +131,7 @@ fn scan_link_param<const VALIDATE: bool>(b: &[u8], start: usize) -> Result<(Link
     ensure!(i < b.len(), LinkError::InvalidParameter);
     if b[i] == b'"' {
         if VALIDATE {
-            let (value, next, _) = scan_quoted_checked(b, i + 1, |c| c < 0x20 && c != b'\t' || c == 0x7f, LinkError::InvalidParameter, LinkError::InvalidParameter)?;
+            let (value, next, _) = scan_quoted_checked(b, i + 1, crate::is_ctl_byte, LinkError::InvalidParameter, LinkError::InvalidParameter)?;
             i = skip_ows(b, next);
             ensure!(i >= b.len() || matches!(b[i], b';' | b','), LinkError::InvalidParameter);
             Ok((LinkParam { name, value, quoted: true }, i))
@@ -213,9 +213,6 @@ impl<'a> LinkValue<'a> {
     "Returns the first `type` parameter value, if present." => media_type(&self) -> Option<&'a [u8]> = self.param(b"type").map(|p| p.value);
     "Returns the first `hreflang` parameter value, if present." => hreflang(&self) -> Option<&'a [u8]> = self.param(b"hreflang").map(|p| p.value);
     }
-    crate::pub_getters! {
-        "Transactionally validates and encodes this [`LinkValue`] into `out`." => sink encode(&self, out) -> Result<usize, LinkError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
-    }
     #[doc = "Parses a single RFC 8288 `link-value` (trimmed of surrounding OWS)."]
     #[inline]
     pub fn parse(input: &'a [u8]) -> Result<Self, LinkError> {
@@ -233,31 +230,32 @@ impl<'a> LinkValue<'a> {
         };
         rel.split(|&b| matches!(b, b' ' | b'\t')).any(|r| !r.is_empty() && eq_ascii_ci_fast(r, relation))
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, LinkError> {
-        if let Some(n) = try_encode_bare_target(self.target, self.params.is_empty(), out)? {
-            return Ok(n);
-        }
-        let est = self.target.len().saturating_add(self.params.len()).saturating_add(2);
-        crate::sink::stage_atomic::<256, LinkError>(out, est, |s| {
-            s.try_push(b'<')?;
-            s.try_extend_from_slice(self.target)?;
-            s.try_push(b'>')?;
-            for p in self.params() {
-                s.try_extend_from_slice(b"; ")?;
-                s.try_extend_from_slice(p.name)?;
-                crate::cont_if!(!p.quoted && p.value.is_empty());
-                if p.quoted && (p.value.is_empty() || !is_tchar(p.value)) {
-                    s.try_extend_from_slice(b"=\"")?;
-                    s.try_extend_from_slice(p.value)?;
-                    s.try_push(b'"')?;
-                } else {
-                    s.try_push(b'=')?;
-                    s.try_extend_from_slice(p.value)?;
-                }
+    crate::impl_encode_dyn! {
+        "Transactionally validates and encodes this [`LinkValue`] into `out`." => (&self, out) -> Result<usize, LinkError> {
+            if let Some(n) = try_encode_bare_target(self.target, self.params.is_empty(), out)? {
+                return Ok(n);
             }
-            Ok(())
-        })
+            let est = self.target.len().saturating_add(self.params.len()).saturating_add(2);
+            crate::sink::stage_atomic::<256, LinkError>(out, est, |s| {
+                s.try_push(b'<')?;
+                s.try_extend_from_slice(self.target)?;
+                s.try_push(b'>')?;
+                for p in self.params() {
+                    s.try_extend_from_slice(b"; ")?;
+                    s.try_extend_from_slice(p.name)?;
+                    crate::cont_if!(!p.quoted && p.value.is_empty());
+                    if p.quoted && (p.value.is_empty() || !is_tchar(p.value)) {
+                        s.try_extend_from_slice(b"=\"")?;
+                        s.try_extend_from_slice(p.value)?;
+                        s.try_push(b'"')?;
+                    } else {
+                        s.try_push(b'=')?;
+                        s.try_extend_from_slice(p.value)?;
+                    }
+                }
+                Ok(())
+            })
+        }
     }
 }
 impl<'a> Link<'a> {

@@ -108,34 +108,27 @@ fn parse_ws_list(input: &[u8], err: WebSocketError, mut item_end: impl FnMut(&[u
     ensure!(count > 0, WebSocketError::Empty);
     Ok((s, canonical))
 }
-trait WsWriter {
-    type Err;
-    fn push_bytes(&mut self, b: &[u8]) -> Result<(), Self::Err>;
-    fn push_byte(&mut self, b: u8) -> Result<(), Self::Err>;
+struct FmtSink<'a, 'b>(&'a mut fmt::Formatter<'b>);
+impl ByteSink for FmtSink<'_, '_> {
+    #[inline]
+    fn try_push(&mut self, b: u8) -> Result<(), SinkOverflow> {
+        self.try_extend_from_slice(&[b])
+    }
+    #[inline]
+    fn try_extend_from_slice(&mut self, b: &[u8]) -> Result<(), SinkOverflow> {
+        self.0.write_str(core::str::from_utf8(b).unwrap_or("")).map_err(|_| SinkOverflow)
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        0
+    }
+    #[inline]
+    fn truncate(&mut self, _len: usize) {}
 }
-impl<S: ByteSink + ?Sized> WsWriter for S {
-    type Err = SinkOverflow;
-    #[inline(always)]
-    fn push_bytes(&mut self, b: &[u8]) -> Result<(), SinkOverflow> {
-        self.try_extend_from_slice(b)
-    }
-    #[inline(always)]
-    fn push_byte(&mut self, b: u8) -> Result<(), SinkOverflow> {
-        self.try_push(b)
-    }
-}
-struct FmtWsWriter<'a, 'b>(&'a mut fmt::Formatter<'b>);
-impl WsWriter for FmtWsWriter<'_, '_> {
-    type Err = fmt::Error;
-    #[inline(always)]
-    fn push_bytes(&mut self, b: &[u8]) -> fmt::Result {
-        self.0.write_str(core::str::from_utf8(b).unwrap_or(""))
-    }
-    #[inline(always)]
-    fn push_byte(&mut self, b: u8) -> fmt::Result {
-        let buf = [b];
-        self.push_bytes(&buf)
-    }
+type WsWriter<'a> = dyn ByteSink + 'a;
+#[inline(always)]
+fn push_bytes(w: &mut WsWriter<'_>, b: &[u8]) -> Result<(), SinkOverflow> {
+    w.try_extend_from_slice(b)
 }
 macro_rules! impl_ws_list {
     ($ty:ident, $pad:literal, $edoc:literal) => {
@@ -147,13 +140,13 @@ macro_rules! impl_ws_list {
                     out.try_extend_from_slice(self.raw)?;
                     return Ok(self.raw.len());
                 }
-                encode_ws_list(out, self.raw.len(), $pad, |s| self.write_to(s))
+                encode_ws_list(out, self.raw.len(), $pad, |s| self.write_to(&mut crate::as_dyn_sink(s)))
             }
         }
         impl fmt::Display for $ty<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 crate::ret_if!(self.canonical, f.write_str(core::str::from_utf8(self.raw).unwrap_or("")));
-                self.write_to(&mut FmtWsWriter(f))
+                self.write_to(&mut FmtSink(f)).map_err(|_| fmt::Error)
             }
         }
     };
@@ -228,15 +221,15 @@ impl<'a> Upgrade<'a> {
         Ok(Self { raw, canonical })
     }
     #[inline]
-    fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
+    fn write_to(&self, w: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
         for (idx, p) in self.iter().enumerate() {
             if idx > 0 {
-                w.push_bytes(b", ")?;
+                push_bytes(w, b", ")?;
             }
-            w.push_bytes(p.name)?;
+            push_bytes(w, p.name)?;
             if let Some(v) = p.version {
-                w.push_byte(b'/')?;
-                w.push_bytes(v)?;
+                w.try_push(b'/')?;
+                push_bytes(w, v)?;
             }
         }
         Ok(())
@@ -578,12 +571,12 @@ impl<'a> SecWebSocketProtocol<'a> {
         self.negotiate_indexed(supported)
     }
     #[inline]
-    fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
+    fn write_to(&self, w: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
         for (idx, tok) in self.iter().enumerate() {
             if idx > 0 {
-                w.push_bytes(b", ")?;
+                push_bytes(w, b", ")?;
             }
-            w.push_bytes(tok)?;
+            push_bytes(w, tok)?;
         }
         Ok(())
     }
@@ -729,23 +722,23 @@ impl<'a> SecWebSocketExtensions<'a> {
         "Returns `true` if an extension with exact token `name` is offered." => contains(&self, name: &[u8]) -> bool = self.iter().any(|e| e.name == name);
     }
     #[inline]
-    fn write_to<W: WsWriter + ?Sized>(&self, w: &mut W) -> Result<(), W::Err> {
+    fn write_to(&self, w: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
         for (idx, ext) in self.iter().enumerate() {
             if idx > 0 {
-                w.push_bytes(b", ")?;
+                push_bytes(w, b", ")?;
             }
-            w.push_bytes(ext.name)?;
+            push_bytes(w, ext.name)?;
             for p in ext.params() {
-                w.push_bytes(b"; ")?;
-                w.push_bytes(p.name)?;
+                push_bytes(w, b"; ")?;
+                push_bytes(w, p.name)?;
                 if let Some(v) = p.value {
-                    w.push_byte(b'=')?;
+                    w.try_push(b'=')?;
                     if p.quoted {
-                        w.push_byte(b'"')?;
-                        w.push_bytes(v)?;
-                        w.push_byte(b'"')?;
+                        w.try_push(b'"')?;
+                        push_bytes(w, v)?;
+                        w.try_push(b'"')?;
                     } else {
-                        w.push_bytes(v)?;
+                        push_bytes(w, v)?;
                     }
                 }
             }
@@ -1601,23 +1594,6 @@ impl PerMessageDeflateOffer {
         Ok(offer)
     }
     #[inline]
-    fn write_to_validated<W: WsWriter + ?Sized>(&self, swb: Option<&'static [u8]>, cwb: Option<&'static [u8]>, w: &mut W) -> Result<(), W::Err> {
-        w.push_bytes(PERMESSAGE_DEFLATE)?;
-        if self.server_no_context_takeover {
-            w.push_bytes(b"; server_no_context_takeover")?;
-        }
-        if self.client_no_context_takeover {
-            w.push_bytes(b"; client_no_context_takeover")?;
-        }
-        if let Some(param) = swb {
-            w.push_bytes(param)?;
-        }
-        if let Some(param) = cwb {
-            w.push_bytes(param)?;
-        }
-        Ok(())
-    }
-    #[inline]
     fn validated_window_params(&self) -> Result<WindowBitParams, PerMessageDeflateError> {
         let swb = match self.server_max_window_bits {
             Some(bits) => Some(window_bits_param(&SERVER_WINDOW_BITS_PARAMS, bits)?),
@@ -1633,8 +1609,25 @@ impl PerMessageDeflateOffer {
     /// Validates window-bit bounds and transactionally encodes this client offer into `out`.
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, PerMessageDeflateError> {
         let (swb, cwb) = self.validated_window_params()?;
-        Ok(write_atomic(out, |s| self.write_to_validated(swb, cwb, s))?)
+        Ok(write_atomic(out, |s| write_deflate_params(self.server_no_context_takeover, self.client_no_context_takeover, swb, cwb, &mut crate::as_dyn_sink(s)))?)
     }
+}
+#[inline]
+fn write_deflate_params(server_no_ctx: bool, client_no_ctx: bool, swb: Option<&'static [u8]>, cwb: Option<&'static [u8]>, w: &mut dyn ByteSink) -> Result<(), SinkOverflow> {
+    push_bytes(w, PERMESSAGE_DEFLATE)?;
+    if server_no_ctx {
+        push_bytes(w, b"; server_no_context_takeover")?;
+    }
+    if client_no_ctx {
+        push_bytes(w, b"; client_no_context_takeover")?;
+    }
+    if let Some(param) = swb {
+        push_bytes(w, param)?;
+    }
+    if let Some(param) = cwb {
+        push_bytes(w, param)?;
+    }
+    Ok(())
 }
 impl fmt::Display for PerMessageDeflateOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1644,7 +1637,7 @@ impl fmt::Display for PerMessageDeflateOffer {
             ClientMaxWindowBits::Negotiable => Some(b"; client_max_window_bits".as_slice()),
             ClientMaxWindowBits::Bits(bits) => window_bits_param(&CLIENT_WINDOW_BITS_PARAMS, bits).ok(),
         };
-        self.write_to_validated(swb, cwb, &mut FmtWsWriter(f))
+        write_deflate_params(self.server_no_context_takeover, self.client_no_context_takeover, swb, cwb, &mut FmtSink(f)).map_err(|_| fmt::Error)
     }
 }
 crate::doc_struct! {
@@ -1825,23 +1818,6 @@ impl PerMessageDeflateConfig {
         None
     }
     #[inline]
-    fn write_to_validated<W: WsWriter + ?Sized>(&self, swb: Option<&'static [u8]>, cwb: Option<&'static [u8]>, w: &mut W) -> Result<(), W::Err> {
-        w.push_bytes(PERMESSAGE_DEFLATE)?;
-        if self.server_no_context_takeover {
-            w.push_bytes(b"; server_no_context_takeover")?;
-        }
-        if self.client_no_context_takeover {
-            w.push_bytes(b"; client_no_context_takeover")?;
-        }
-        if let Some(param) = swb {
-            w.push_bytes(param)?;
-        }
-        if let Some(param) = cwb {
-            w.push_bytes(param)?;
-        }
-        Ok(())
-    }
-    #[inline]
     fn validated_window_params(&self) -> Result<WindowBitParams, PerMessageDeflateError> {
         let swb = match self.server_max_window_bits {
             Some(bits) => Some(window_bits_param(&SERVER_WINDOW_BITS_PARAMS, bits)?),
@@ -1856,14 +1832,14 @@ impl PerMessageDeflateConfig {
     /// Validates window-bit bounds and transactionally encodes this negotiated response into `out`.
     pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, PerMessageDeflateError> {
         let (swb, cwb) = self.validated_window_params()?;
-        Ok(write_atomic(out, |s| self.write_to_validated(swb, cwb, s))?)
+        Ok(write_atomic(out, |s| write_deflate_params(self.server_no_context_takeover, self.client_no_context_takeover, swb, cwb, &mut crate::as_dyn_sink(s)))?)
     }
 }
 impl fmt::Display for PerMessageDeflateConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let swb = self.server_max_window_bits.and_then(|bits| window_bits_param(&SERVER_WINDOW_BITS_PARAMS, bits).ok());
         let cwb = self.client_max_window_bits.and_then(|bits| window_bits_param(&CLIENT_WINDOW_BITS_PARAMS, bits).ok());
-        self.write_to_validated(swb, cwb, &mut FmtWsWriter(f))
+        write_deflate_params(self.server_no_context_takeover, self.client_no_context_takeover, swb, cwb, &mut FmtSink(f)).map_err(|_| fmt::Error)
     }
 }
 /// Strips the RFC 7692 §7.2.1 trailing `0x00, 0x00, 0xFF, 0xFF` SYNC_FLUSH octets from `buf`, returning `None` if absent.
@@ -2079,7 +2055,8 @@ impl<C: WsDeflateCompressor> WsMessageCompressor<C> {
         }
         res
     }
-    /// Compresses a complete data message in one shot or bypasses compression (`RSV1 = 0`) when `payload.len() < min_compress_size` or when `bypass_incompressible` is enabled and compressed output is not smaller than `payload`.
+    /// Compresses a complete data message in one shot or bypasses compression (`RSV1 = 0`) when `payload.len() < min_compress_size`
+    /// or when `bypass_incompressible` is enabled and compressed output is not smaller than `payload`.
     pub fn compress_message_or_bypass<S: ByteSink + ?Sized>(&mut self, opcode: Opcode, payload: &[u8], out: &mut S) -> Result<CompressedMessage, WsFrameError> {
         ensure!(matches!(opcode, Opcode::Text | Opcode::Binary), WsFrameError::InvalidOpcode);
         ensure!(!self.active, WsFrameError::ExpectedContinuation);

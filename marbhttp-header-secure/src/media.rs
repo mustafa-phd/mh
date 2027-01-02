@@ -14,21 +14,23 @@
 //! ```
 
 use crate::_swar::{eq_ascii_4, eq_ascii_8, find_byte_from_swar, find_byte_swar, skip_ows, skip_ows_sep};
-use crate::{def_err_enum, ensure, trim_ows, validate_token_list, ByteSink};
+use crate::{doc_err_enum, ensure, trim_ows, validate_token_list, ByteSink};
 use core::fmt;
 
-def_err_enum!(
+doc_err_enum! {
     #[doc = "Errors returned when parsing `Accept-Encoding`, `Accept`, `Accept-Language`, `Content-Encoding`, or `Content-Type` (`MediaType`) header values."]
+    #[non_exhaustive]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
     pub enum MediaError {
-        InvalidAcceptEncoding => "invalid Accept-Encoding header",
-        InvalidWeight => "invalid quality weight",
-        InvalidMediaType => "invalid Content-Type media-type",
-        InvalidParameter => "invalid media-type parameter",
-        InvalidAccept => "invalid Accept header",
-        InvalidAcceptLanguage => "invalid Accept-Language header",
-        InvalidContentEncoding => "invalid Content-Encoding header",
+        InvalidAcceptEncoding => "invalid Accept-Encoding header";
+        InvalidWeight => "invalid quality weight";
+        InvalidMediaType => "invalid Content-Type media-type";
+        InvalidParameter => "invalid media-type parameter";
+        InvalidAccept => "invalid Accept header";
+        InvalidAcceptLanguage => "invalid Accept-Language header";
+        InvalidContentEncoding => "invalid Content-Encoding header";
     }
-);
+}
 #[doc = "Standard HTTP content-coding tokens supported by [`AcceptEncoding::negotiate`]."]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ContentCoding {
@@ -275,37 +277,35 @@ fn validate_token_field(s: &[u8], invalid_err: MediaTypeBuildError) -> Result<()
     }
 }
 impl AcceptEncoding {
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
-        let mut mask = (self.accepted | self.rejected) & 0x3F;
-        crate::ret_if!(mask == 0, Ok(0));
-        crate::sink::stage_atomic::<128, crate::SinkOverflow>(out, 48, |o| {
-            let mut wrote = false;
-            while mask != 0 {
-                let idx = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                if wrote {
-                    o.try_extend_from_slice(b", ")?;
+    crate::impl_encode_dyn! {
+        "Encodes this `Accept-Encoding` header value into `out` without allocation." => (&self, out) -> Result<usize, crate::SinkOverflow> {
+            let mut mask = (self.accepted | self.rejected) & 0x3F;
+            crate::ret_if!(mask == 0, Ok(0));
+            crate::sink::stage_atomic::<128, crate::SinkOverflow>(out, 48, |o| {
+                let mut wrote = false;
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if wrote {
+                        o.try_extend_from_slice(b", ")?;
+                    }
+                    wrote = true;
+                    o.try_extend_from_slice(coding_name(idx))?;
+                    let q = if (self.rejected & (1u8 << idx)) != 0 { 0 } else { self.weights[idx] };
+                    if q < 1000 {
+                        let qb = [b';', b'q', b'=', b'0', b'.', b'0' + (q / 100) as u8, b'0' + ((q / 10) % 10) as u8, b'0' + (q % 10) as u8];
+                        let qlen = match q {
+                            0 => 4,
+                            _ if q % 10 != 0 => 8,
+                            _ if q % 100 != 0 => 7,
+                            _ => 6,
+                        };
+                        o.try_extend_from_slice(&qb[..qlen])?;
+                    }
                 }
-                wrote = true;
-                o.try_extend_from_slice(coding_name(idx))?;
-                let q = if (self.rejected & (1u8 << idx)) != 0 { 0 } else { self.weights[idx] };
-                if q < 1000 {
-                    let qb = [b';', b'q', b'=', b'0', b'.', b'0' + (q / 100) as u8, b'0' + ((q / 10) % 10) as u8, b'0' + (q % 10) as u8];
-                    let qlen = match q {
-                        0 => 4,
-                        _ if q % 10 != 0 => 8,
-                        _ if q % 100 != 0 => 7,
-                        _ => 6,
-                    };
-                    o.try_extend_from_slice(&qb[..qlen])?;
-                }
-            }
-            Ok(())
-        })
-    }
-    crate::pub_getters! {
-        "Encodes this `Accept-Encoding` header value into `out` without allocation." => sink encode(&self, out) -> Result<usize, crate::SinkOverflow>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
+                Ok(())
+            })
+        }
     }
 }
 crate::impl_typed_header!(AcceptEncoding, MediaError, AcceptEncoding, |v| Self::parse(v), |self, out| self.encode(out));
@@ -586,22 +586,21 @@ impl<'a> MediaType<'a> {
             dst[se + 2..].copy_from_slice(self.params);
         }
     }
-    fn encode_dyn(&self, out: &mut dyn crate::ByteSink) -> Result<usize, crate::SinkOverflow> {
-        let has_p = !self.params.is_empty();
-        let canonical = !has_p || crate::is_canonical_delimited::<b';', true>(self.params);
-        if canonical {
-            let total = self.ty.len() + 1 + self.subtype.len() + if has_p { 2 + self.params.len() } else { 0 };
-            if !out.claim_is_zero_fill()
-                && let Some(dst) = out.try_claim_slice(total)
-            {
-                self.write_canonical_into(dst);
-                return Ok(total);
+    crate::impl_encode_dyn! {
+        "Encodes this `MediaType` (including parameters) into `out` without allocation." => (&self, out) -> Result<usize, crate::SinkOverflow> {
+            let has_p = !self.params.is_empty();
+            let canonical = !has_p || crate::is_canonical_delimited::<b';', true>(self.params);
+            if canonical {
+                let total = self.ty.len() + 1 + self.subtype.len() + if has_p { 2 + self.params.len() } else { 0 };
+                if !out.claim_is_zero_fill()
+                    && let Some(dst) = out.try_claim_slice(total)
+                {
+                    self.write_canonical_into(dst);
+                    return Ok(total);
+                }
             }
+            crate::write_atomic(out, |o| self.write_params_to(canonical, |x| o.try_extend_from_slice(x)))
         }
-        crate::write_atomic(out, |o| self.write_params_to(canonical, |x| o.try_extend_from_slice(x)))
-    }
-    crate::pub_getters! {
-        "Encodes this `MediaType` (including parameters) into `out` without allocation." => sink encode(&self, out) -> Result<usize, crate::SinkOverflow>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
 }
 crate::impl_typed_header!(MediaType<'a>, MediaError, ContentType);
@@ -1773,14 +1772,19 @@ pub fn parse_content_encoding(input: &[u8]) -> Result<ContentEncoding<'_>, Media
     ensure!(count > 0, MediaError::InvalidContentEncoding);
     Ok(ContentEncoding { raw })
 }
-crate::def_err_enum!(#[doc = "Error returned when building a structured RFC 9110 `Content-Type` media-type."] pub enum MediaTypeBuildError {
-    InvalidType => "invalid media type token",
-    InvalidSubtype => "invalid media subtype token",
-    InvalidParamName => "invalid media-type parameter name token",
-    ControlChar => "media-type contains a forbidden control character (CR/LF/NUL/CTL)",
-    InvalidUtf8 => "media-type parameter value is not valid UTF-8",
-    BufferTooSmall => "destination byte sink overflow while encoding media-type",
-});
+crate::doc_err_enum! {
+    #[doc = "Error returned when building a structured RFC 9110 `Content-Type` media-type."]
+    #[non_exhaustive]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+    pub enum MediaTypeBuildError {
+        InvalidType => "invalid media type token";
+        InvalidSubtype => "invalid media subtype token";
+        InvalidParamName => "invalid media-type parameter name token";
+        ControlChar => "media-type contains a forbidden control character (CR/LF/NUL/CTL)";
+        InvalidUtf8 => "media-type parameter value is not valid UTF-8";
+        BufferTooSmall => "destination byte sink overflow while encoding media-type";
+    }
+}
 crate::impl_from_sink_overflow!(MediaTypeBuildError => BufferTooSmall);
 #[inline]
 fn write_media_head_to<S: crate::ByteSink + ?Sized>(ty: &[u8], subtype: &[u8], o: &mut S) -> Result<(), MediaTypeBuildError> {

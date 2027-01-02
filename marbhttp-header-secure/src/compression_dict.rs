@@ -83,9 +83,6 @@ impl<'a> UseAsDictionary<'a> {
     #[inline(always)] const fn new(match_pattern: &'a [u8]) -> Self =>
                 Self { match_pattern, match_dest: None, id: None, dict_type: None, raw_wire_fields: 0 }, "Creates a new [`UseAsDictionary`] with the required `match` URL pattern and all optional fields unset.";
     }
-    crate::pub_getters! {
-        "Transactionally encodes this [`UseAsDictionary`] header into `out`." => sink encode(&self, out) -> Result<usize, CompressionDictError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
-    }
     #[doc = "Sets the optional `id` member."]
     #[inline]
     pub const fn with_id(mut self, id: &'a [u8]) -> Self {
@@ -139,37 +136,38 @@ impl<'a> UseAsDictionary<'a> {
         let match_pattern = match_pattern.ok_or(CompressionDictError::MissingMatch)?;
         Ok(Self { match_pattern, match_dest, id, dict_type, raw_wire_fields })
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, CompressionDictError> {
-        ensure!(!self.match_pattern.is_empty(), CompressionDictError::InvalidValue);
-        if let Some(id) = self.id {
-            let logical_len = if (self.raw_wire_fields & Self::RAW_ID) != 0 { sfv::unescaped_string_len(id)? } else { id.len() };
-            ensure!(logical_len <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
-        }
-        let est = self.match_pattern.len().saturating_add(self.id.map_or(0, <[u8]>::len)).saturating_add(48);
-        stage_atomic::<128, _>(out, est, |s| {
-            s.try_extend_from_slice(b"match=")?;
-            write_sfv_string(self.match_pattern, (self.raw_wire_fields & Self::RAW_MATCH) != 0, s)?;
-            if let Some(list) = self.match_dest {
-                s.try_extend_from_slice(b", match-dest=(")?;
-                for (i, item) in list.iter().enumerate() {
-                    if i > 0 {
-                        s.try_push(b' ')?;
-                    }
-                    sfv::write_parsed_item(&item, s)?;
-                }
-                s.try_push(b')')?;
-            }
+    crate::impl_encode_dyn! {
+        "Transactionally encodes this [`UseAsDictionary`] header into `out`." => (&self, out) -> Result<usize, CompressionDictError> {
+            ensure!(!self.match_pattern.is_empty(), CompressionDictError::InvalidValue);
             if let Some(id) = self.id {
-                s.try_extend_from_slice(b", id=")?;
-                write_sfv_string(id, (self.raw_wire_fields & Self::RAW_ID) != 0, s)?;
+                let logical_len = if (self.raw_wire_fields & Self::RAW_ID) != 0 { sfv::unescaped_string_len(id)? } else { id.len() };
+                ensure!(logical_len <= MAX_DICTIONARY_ID_LEN, CompressionDictError::IdTooLong);
             }
-            if let Some(t) = self.dict_type {
-                s.try_extend_from_slice(b", type=")?;
-                sfv::write_bare_item(BareItem::Token(t), s)?;
-            }
-            Ok(())
-        })
+            let est = self.match_pattern.len().saturating_add(self.id.map_or(0, <[u8]>::len)).saturating_add(48);
+            stage_atomic::<128, _>(out, est, |s| {
+                s.try_extend_from_slice(b"match=")?;
+                write_sfv_string(self.match_pattern, (self.raw_wire_fields & Self::RAW_MATCH) != 0, s)?;
+                if let Some(list) = self.match_dest {
+                    s.try_extend_from_slice(b", match-dest=(")?;
+                    for (i, item) in list.iter().enumerate() {
+                        if i > 0 {
+                            s.try_push(b' ')?;
+                        }
+                        sfv::write_parsed_item(&item, s)?;
+                    }
+                    s.try_push(b')')?;
+                }
+                if let Some(id) = self.id {
+                    s.try_extend_from_slice(b", id=")?;
+                    write_sfv_string(id, (self.raw_wire_fields & Self::RAW_ID) != 0, s)?;
+                }
+                if let Some(t) = self.dict_type {
+                    s.try_extend_from_slice(b", type=")?;
+                    sfv::write_bare_item(BareItem::Token(t), s)?;
+                }
+                Ok(())
+            })
+        }
     }
 }
 /// Zero-copy parsed RFC 9842 §2.2 `Available-Dictionary` header (32-byte SHA-256 SFV Byte Sequence).

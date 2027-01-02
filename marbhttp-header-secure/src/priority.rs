@@ -1019,28 +1019,27 @@ pub mod sfv {
     impl<'a> InnerList<'a> {
         crate::pub_getters! {
             "Returns a zero-copy iterator over [`Item`] members of this inner list." => const iter(&self) -> InnerListIter<'a> = InnerListIter { raw: self.inner, pos: 0 };
-            "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings." =>
-                sink encode(&self, out) -> Result<usize, SfvError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
         }
-        #[inline(never)]
-        fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, SfvError> {
-            crate::sink::stage_atomic::<128, _>(out, self.inner.len().saturating_add(self.params.raw.len()).saturating_add(2), |s| {
-                s.try_push(b'(')?;
-                for (idx, it) in self.iter().enumerate() {
-                    if idx > 0 {
-                        s.try_push(b' ')?;
+        crate::impl_encode_dyn! {
+            "Transactionally serializes this parsed [`InnerList`] in canonical RFC 9651 form without double-escaping strings." => (&self, out) -> Result<usize, SfvError> {
+                crate::sink::stage_atomic::<128, _>(out, self.inner.len().saturating_add(self.params.raw.len()).saturating_add(2), |s| {
+                    s.try_push(b'(')?;
+                    for (idx, it) in self.iter().enumerate() {
+                        if idx > 0 {
+                            s.try_push(b' ')?;
+                        }
+                        write_bare_item_impl::<true>(as_parsed_bare(it.bare), s)?;
+                        if !it.params.is_empty() {
+                            write_parsed_params(&it.params, s)?;
+                        }
                     }
-                    write_bare_item_impl::<true>(as_parsed_bare(it.bare), s)?;
-                    if !it.params.is_empty() {
-                        write_parsed_params(&it.params, s)?;
+                    s.try_push(b')')?;
+                    if !self.params.is_empty() {
+                        write_parsed_params(&self.params, s)?;
                     }
-                }
-                s.try_push(b')')?;
-                if !self.params.is_empty() {
-                    write_parsed_params(&self.params, s)?;
-                }
-                Ok(())
-            })
+                    Ok(())
+                })
+            }
         }
     }
     impl<'a> Iterator for InnerListIter<'a> {
@@ -1531,7 +1530,6 @@ impl UploadLimit {
     crate::pub_getters! {
         #[inline(always)] const fn new() -> Self =>
             Self { max_size: None, min_size: None, expires: None, max_append_size: None, min_append_size: None }, "Creates an empty [`UploadLimit`] with all fields unset.";
-        "Transactionally encodes this [`UploadLimit`] dictionary into `out`." => sink encode(&self, out) -> Result<usize, sfv::SfvError>  = self.encode_dyn(&mut crate::sink::DynSinkRef(out));
     }
     crate::const_setters! {
         /// Sets the `max-size` member.
@@ -1566,27 +1564,28 @@ impl UploadLimit {
         }
         Ok(out)
     }
-    #[inline(never)]
-    fn encode_dyn(&self, out: &mut dyn ByteSink) -> Result<usize, sfv::SfvError> {
-        let fields: [(&[u8], Option<u64>); 5] =
-            [(b"max-size", self.max_size), (b"min-size", self.min_size), (b"expires", self.expires), (b"max-append-size", self.max_append_size), (b"min-append-size", self.min_append_size)];
-        crate::sink::stage_atomic::<128, _>(out, 64, |s| {
-            let mut first = true;
-            for (k, val) in fields {
-                let Some(v) = val else {
-                    continue;
-                };
-                crate::ensure!(v <= sfv::MAX_INT as u64, sfv::SfvError::NumberOutOfRange);
-                if !first {
-                    s.try_extend_from_slice(b", ")?;
+    crate::impl_encode_dyn! {
+        "Transactionally encodes this [`UploadLimit`] dictionary into `out`." => (&self, out) -> Result<usize, sfv::SfvError> {
+            let fields: [(&[u8], Option<u64>); 5] =
+                [(b"max-size", self.max_size), (b"min-size", self.min_size), (b"expires", self.expires), (b"max-append-size", self.max_append_size), (b"min-append-size", self.min_append_size)];
+            crate::sink::stage_atomic::<128, _>(out, 64, |s| {
+                let mut first = true;
+                for (k, val) in fields {
+                    let Some(v) = val else {
+                        continue;
+                    };
+                    crate::ensure!(v <= sfv::MAX_INT as u64, sfv::SfvError::NumberOutOfRange);
+                    if !first {
+                        s.try_extend_from_slice(b", ")?;
+                    }
+                    first = false;
+                    s.try_extend_from_slice(k)?;
+                    s.try_push(b'=')?;
+                    crate::_swar::write_u64_sink(v, s)?;
                 }
-                first = false;
-                s.try_extend_from_slice(k)?;
-                s.try_push(b'=')?;
-                crate::_swar::write_u64_sink(v, s)?;
-            }
-            Ok(())
-        })
+                Ok(())
+            })
+        }
     }
 }
 #[inline]
