@@ -1641,7 +1641,7 @@ pub fn verify_wave112_114_invariants() -> Result<(), String> {
 
     // 4. Wave 114: ConnectionPool acquire/release/cap/evict invariants
     let pool_origin = OriginKey::new(b"https", b"pool.example", 443);
-    let mut pool: ConnectionPool<u32> = ConnectionPool::new(PoolConfig { max_idle_per_origin: 2, max_active_per_origin: 2, max_total_idle: 4, idle_timeout_secs: 10, ..PoolConfig::default() });
+    let mut pool: ConnectionPool<u32> = ConnectionPool::new(PoolConfig::new().with_max_idle_per_origin(2).with_max_active_per_origin(2).with_max_total_idle(4).with_idle_timeout_secs(10));
     let a1 = pool.acquire(&pool_origin, 100).map_err(|e| format!("pool acquire 1: {e:?}"))?;
     let a2 = pool.acquire(&pool_origin, 100).map_err(|e| format!("pool acquire 2: {e:?}"))?;
     if !matches!(a1, AcquireOutcome::NeedNew) || !matches!(a2, AcquireOutcome::NeedNew) {

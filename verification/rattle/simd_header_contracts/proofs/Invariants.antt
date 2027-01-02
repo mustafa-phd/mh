@@ -60,6 +60,36 @@ from Rattle.simd_header_contracts.crate.given use
 from Rattle.simd_header_contracts.specs use find_colon_or_eol_go, find_colon_or_eol_spec
 from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
+from Rattle.simd_header_contracts.crate.given use
+    w12f_simd_find_first_crlf_swar8_exec-given,
+    w12f_simd_find_double_crlf_eoh_exec-given,
+    w12f_simd_colon_first_position_stride16_exec-given,
+    w12f_simd_cached_features_init_gate_exec-given,
+    w12f_simd_ascii_digit_run_parse_exec-given,
+    w12f_simd_non_ascii_highbit_lane16_exec-given,
+    w12f_simd_copy_header_name_lower_into_slice-given,
+    w12f_simd_hex_lower_encode_into_slice-given,
+    w12f_simd_space_collapse_value_into_slice-given,
+    w12f_simd_set_tier_cap_clamp_audit_exec-given,
+    w12f_simd_path_stop_mask_classify_exec-given,
+    w12f_simd_fused_error_code_decode_exec-given,
+    w12f_simd_header_line_count_and_max_len_exec-given,
+    w12f_simd_token_prefix_copy_until_delim_into_slice-given
+from Rattle.simd_header_contracts.crate.given use
+    w12_simd_fused_pack_unpack_status_exec-given,
+    w12_simd_path_scan_swar_tail_exec-given,
+    w12_simd_dispatch_tier_cap_select_exec-given,
+    w12_simd_ctl_vchar_lane32_scan_exec-given,
+    w12_simd_ascii_lower_vector_into_slice-given,
+    w12_simd_colon_crlf_mask_stride16_exec-given,
+    w12_simd_ows_trim_bounds_copy_into_slice-given,
+    w12_simd_tchar_batch_classify_exec-given,
+    w12_simd_neon_sve2_feature_probe_exec-given,
+    w12_simd_response_status_line_fast_parse_exec-given,
+    w12_simd_request_line_method_version_scan_exec-given,
+    w12_simd_header_block_span_offsets_into_slice-given,
+    w12_simd_header_name_eq_ci_stride8_exec-given,
+    w12_simd_batch_zero_copy_value_scrub_into_slice-given
 
 abbrev pub find_colon_or_eol {𝓁} : find_colon_or_eol-given {𝓁, _}
 find_colon_or_eol = record {
@@ -477,4 +507,205 @@ abbrev pub simd_f9_lazy_scan_get_header_tier_avx2_fsm_loop {𝓁} : simd_f9_lazy
 simd_f9_lazy_scan_get_header_tier_avx2_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_simd_fused_pack_unpack_status_exec {𝓁} : w12_simd_fused_pack_unpack_status_exec-given {𝓁, _}
+w12_simd_fused_pack_unpack_status_exec = record {
+  w12_simd_pf_lp = λ now. (now.i ≤ now.n) × (now.hdr_cnt ≤ now.max_headers) × (now.crlf_cnt ≤ 65535) × (now.us_cnt ≤ 65535);
+  w12_simd_pf_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_simd_path_scan_swar_tail_exec {𝓁} : w12_simd_path_scan_swar_tail_exec-given {𝓁, _}
+w12_simd_path_scan_swar_tail_exec = record {
+  w12_simd_ps_swar = λ now. now.i ≤ now.n;
+  w12_simd_ps_swar-measure = λ now. now.n - now.i;
+  w12_simd_ps_lane = λ now. now.k ≤ 8;
+  w12_simd_ps_lane-measure = λ now. 8 - now.k;
+  w12_simd_ps_tail = λ now. now.i ≤ now.n;
+  w12_simd_ps_tail-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_simd_dispatch_tier_cap_select_exec {𝓁} : w12_simd_dispatch_tier_cap_select_exec-given {𝓁, _}
+w12_simd_dispatch_tier_cap_select_exec = record {
+  w12_simd_disp_lp = λ now. (now.i ≤ now.cap) × (now.avx512_cnt ≤ 65535) × (now.avx2_cnt ≤ 65535) × (now.sse_neon_cnt ≤ 65535) × (now.scalar_cnt ≤ 65535);
+  w12_simd_disp_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_simd_ctl_vchar_lane32_scan_exec {𝓁} : w12_simd_ctl_vchar_lane32_scan_exec-given {𝓁, _}
+w12_simd_ctl_vchar_lane32_scan_exec = record {
+  w12_simd_ctl_o = λ now. (now.i ≤ now.n) × (now.obs_text ≤ 65535) × (now.htab_cnt ≤ 65535);
+  w12_simd_ctl_o-measure = λ now. now.n - now.i;
+  w12_simd_ctl_i = λ now. (now.lane ≤ 32) × (now.obs_text ≤ 65535) × (now.htab_cnt ≤ 65535);
+  w12_simd_ctl_i-measure = λ now. 32 - now.lane;
+  w12_simd_ctl_t = λ now. (now.i ≤ now.n) × (now.obs_text ≤ 65535) × (now.htab_cnt ≤ 65535);
+  w12_simd_ctl_t-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_simd_ascii_lower_vector_into_slice {𝓁} : w12_simd_ascii_lower_vector_into_slice-given {𝓁, _}
+w12_simd_ascii_lower_vector_into_slice = record {
+  w12_simd_lo_v = λ now. (now.i ≤ now.cap) × (now.folded ≤ 65535) × (now.non_ascii ≤ 65535);
+  w12_simd_lo_v-measure = λ now. now.cap - now.i;
+  w12_simd_lo_k = λ now. (now.k ≤ 16) × (now.folded ≤ 65535) × (now.non_ascii ≤ 65535);
+  w12_simd_lo_k-measure = λ now. 16 - now.k;
+  w12_simd_lo_t = λ now. (now.i ≤ now.cap) × (now.folded ≤ 65535) × (now.non_ascii ≤ 65535);
+  w12_simd_lo_t-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_simd_colon_crlf_mask_stride16_exec {𝓁} : w12_simd_colon_crlf_mask_stride16_exec-given {𝓁, _}
+w12_simd_colon_crlf_mask_stride16_exec = record {
+  w12_simd_cc_lp = λ now. (now.i ≤ now.n) × (now.crlfs ≤ now.max_lines) × (now.colons ≤ 65535);
+  w12_simd_cc_lp-measure = λ now. (now.n - now.i) + (now.max_lines - now.crlfs);
+}
+
+abbrev pub w12_simd_ows_trim_bounds_copy_into_slice {𝓁} : w12_simd_ows_trim_bounds_copy_into_slice-given {𝓁, _}
+w12_simd_ows_trim_bounds_copy_into_slice = record {
+  w12_simd_tr_l = λ now. now.lo ≤ now.n;
+  w12_simd_tr_l-measure = λ now. now.n - now.lo;
+  w12_simd_tr_r = λ now. now.lo ≤ now.hi;
+  w12_simd_tr_r-measure = λ now. now.hi - now.lo;
+  w12_simd_tr_c = λ now. now.w ≤ now.copy_len;
+  w12_simd_tr_c-measure = λ now. now.copy_len - now.w;
+}
+
+abbrev pub w12_simd_tchar_batch_classify_exec {𝓁} : w12_simd_tchar_batch_classify_exec-given {𝓁, _}
+w12_simd_tchar_batch_classify_exec = record {
+  w12_simd_tc_lp = λ now. (now.i ≤ now.n) × (now.tchars ≤ 65535) × (now.delims ≤ 65535) × (now.ws ≤ 65535) × (now.ctls ≤ 65535);
+  w12_simd_tc_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_simd_neon_sve2_feature_probe_exec {𝓁} : w12_simd_neon_sve2_feature_probe_exec-given {𝓁, _}
+w12_simd_neon_sve2_feature_probe_exec = record {
+  w12_simd_arm_lp = λ now. (now.i ≤ now.cap) × (now.sve2_hits ≤ 65535) × (now.neon_hits ≤ 65535) × (now.fallback_hits ≤ 65535);
+  w12_simd_arm_lp-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12_simd_response_status_line_fast_parse_exec {𝓁} : w12_simd_response_status_line_fast_parse_exec-given {𝓁, _}
+w12_simd_response_status_line_fast_parse_exec = record {
+  w12_simd_rl_lp = λ now. (now.i ≤ now.n) × (now.reason_len ≤ 1024);
+  w12_simd_rl_lp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_simd_request_line_method_version_scan_exec {𝓁} : w12_simd_request_line_method_version_scan_exec-given {𝓁, _}
+w12_simd_request_line_method_version_scan_exec = record {
+  w12_simd_req_m = λ now. now.i ≤ now.n;
+  w12_simd_req_m-measure = λ now. now.n - now.i;
+  w12_simd_req_t = λ now. now.i ≤ now.n;
+  w12_simd_req_t-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_simd_header_block_span_offsets_into_slice {𝓁} : w12_simd_header_block_span_offsets_into_slice-given {𝓁, _}
+w12_simd_header_block_span_offsets_into_slice = record {
+  w12_simd_sp_o = λ now. (now.pos ≤ now.n) × (now.w ≤ now.cap);
+  w12_simd_sp_o-measure = λ now. (now.n - now.pos) + (now.cap - now.w);
+  w12_simd_sp_i = λ now. (now.pos ≤ now.n) × (now.w ≤ now.cap);
+  w12_simd_sp_i-measure = λ now. now.n - now.pos;
+}
+
+abbrev pub w12_simd_header_name_eq_ci_stride8_exec {𝓁} : w12_simd_header_name_eq_ci_stride8_exec-given {𝓁, _}
+w12_simd_header_name_eq_ci_stride8_exec = record {
+  w12_simd_eq_s8 = λ now. (now.i ≤ now.n) × (now.diffs ≤ 65535);
+  w12_simd_eq_s8-measure = λ now. now.n - now.i;
+  w12_simd_eq_k = λ now. (now.k ≤ 8) × (now.diffs ≤ 65535);
+  w12_simd_eq_k-measure = λ now. 8 - now.k;
+  w12_simd_eq_t = λ now. (now.i ≤ now.n) × (now.diffs ≤ 65535);
+  w12_simd_eq_t-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12_simd_batch_zero_copy_value_scrub_into_slice {𝓁} : w12_simd_batch_zero_copy_value_scrub_into_slice-given {𝓁, _}
+w12_simd_batch_zero_copy_value_scrub_into_slice = record {
+  w12_simd_sc_lp = λ now. (now.i ≤ now.slen) × (now.w ≤ now.olen) × (now.tabs_norm ≤ 65535);
+  w12_simd_sc_lp-measure = λ now. now.slen - now.i;
+}
+
+
+abbrev pub w12f_simd_find_first_crlf_swar8_exec {𝓁} : w12f_simd_find_first_crlf_swar8_exec-given {𝓁, _}
+w12f_simd_find_first_crlf_swar8_exec = record {
+  w12f_si_cr8 = λ now. now.i ≤ now.lim;
+  w12f_si_cr8-measure = λ now. now.lim - now.i;
+  w12f_si_crk = λ now. now.k ≤ 8;
+  w12f_si_crk-measure = λ now. 8 - now.k;
+  w12f_si_crt = λ now. now.i ≤ now.lim;
+  w12f_si_crt-measure = λ now. now.lim - now.i;
+}
+
+abbrev pub w12f_simd_find_double_crlf_eoh_exec {𝓁} : w12f_simd_find_double_crlf_eoh_exec-given {𝓁, _}
+w12f_simd_find_double_crlf_eoh_exec = record {
+  w12f_si_eoh = λ now. now.i ≤ now.lim;
+  w12f_si_eoh-measure = λ now. now.lim - now.i;
+}
+
+abbrev pub w12f_simd_colon_first_position_stride16_exec {𝓁} : w12f_simd_colon_first_position_stride16_exec-given {𝓁, _}
+w12f_simd_colon_first_position_stride16_exec = record {
+  w12f_si_col = λ now. now.i ≤ now.n;
+  w12f_si_col-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_simd_cached_features_init_gate_exec {𝓁} : w12f_simd_cached_features_init_gate_exec-given {𝓁, _}
+w12f_simd_cached_features_init_gate_exec = record {
+  w12f_si_cf = λ now. (now.i ≤ now.n) × (now.hits ≤ 65535);
+  w12f_si_cf-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_simd_ascii_digit_run_parse_exec {𝓁} : w12f_simd_ascii_digit_run_parse_exec-given {𝓁, _}
+w12f_simd_ascii_digit_run_parse_exec = record {
+  w12f_si_dig = λ now. (now.i ≤ now.cap) × (now.digs ≤ 12);
+  w12f_si_dig-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12f_simd_non_ascii_highbit_lane16_exec {𝓁} : w12f_simd_non_ascii_highbit_lane16_exec-given {𝓁, _}
+w12f_simd_non_ascii_highbit_lane16_exec = record {
+  w12f_si_hi_o = λ now. (now.i ≤ now.n) × (now.high_cnt ≤ 65535);
+  w12f_si_hi_o-measure = λ now. now.n - now.i;
+  w12f_si_hi_k = λ now. (now.k ≤ 16) × (now.high_cnt ≤ 65535);
+  w12f_si_hi_k-measure = λ now. 16 - now.k;
+  w12f_si_hi_t = λ now. (now.i ≤ now.n) × (now.high_cnt ≤ 65535);
+  w12f_si_hi_t-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_simd_copy_header_name_lower_into_slice {𝓁} : w12f_simd_copy_header_name_lower_into_slice-given {𝓁, _}
+w12f_simd_copy_header_name_lower_into_slice = record {
+  w12f_si_cn = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen);
+  w12f_si_cn-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_simd_hex_lower_encode_into_slice {𝓁} : w12f_simd_hex_lower_encode_into_slice-given {𝓁, _}
+w12f_simd_hex_lower_encode_into_slice = record {
+  w12f_si_hx = λ now. (now.i ≤ now.cap) × (now.w ≤ now.olen);
+  w12f_si_hx-measure = λ now. now.cap - now.i;
+}
+
+abbrev pub w12f_simd_space_collapse_value_into_slice {𝓁} : w12f_simd_space_collapse_value_into_slice-given {𝓁, _}
+w12f_simd_space_collapse_value_into_slice = record {
+  w12f_si_sp = λ now. (now.i ≤ now.n) × (now.w ≤ now.olen) × (now.collapsed ≤ 65535);
+  w12f_si_sp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_simd_set_tier_cap_clamp_audit_exec {𝓁} : w12f_simd_set_tier_cap_clamp_audit_exec-given {𝓁, _}
+w12f_simd_set_tier_cap_clamp_audit_exec = record {
+  w12f_si_tc = λ now. (now.i ≤ now.n) × (now.clamped_cnt ≤ 65535) × (now.unchanged_cnt ≤ 65535) × (now.sum_eff ≤ 1048575);
+  w12f_si_tc-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_simd_path_stop_mask_classify_exec {𝓁} : w12f_simd_path_stop_mask_classify_exec-given {𝓁, _}
+w12f_simd_path_stop_mask_classify_exec = record {
+  w12f_si_pm = λ now. (now.i ≤ now.n) × (now.slashes ≤ 65535);
+  w12f_si_pm-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_simd_fused_error_code_decode_exec {𝓁} : w12f_simd_fused_error_code_decode_exec-given {𝓁, _}
+w12f_simd_fused_error_code_decode_exec = record {
+  w12f_si_fe = λ now. (now.i ≤ now.n) × (now.ok_cnt ≤ 65535) × (now.err_cnt ≤ 65535) × (now.sec_cnt ≤ 65535);
+  w12f_si_fe-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_simd_header_line_count_and_max_len_exec {𝓁} : w12f_simd_header_line_count_and_max_len_exec-given {𝓁, _}
+w12f_simd_header_line_count_and_max_len_exec = record {
+  w12f_si_ml = λ now. (now.i ≤ now.n) × (now.lines ≤ 65535) × (now.cur_len ≤ 65535);
+  w12f_si_ml-measure = λ now. now.n - now.i;
+}
+
+abbrev pub w12f_simd_token_prefix_copy_until_delim_into_slice {𝓁} : w12f_simd_token_prefix_copy_until_delim_into_slice-given {𝓁, _}
+w12f_simd_token_prefix_copy_until_delim_into_slice = record {
+  w12f_si_tp = λ now. (now.i ≤ now.cap) × (now.w ≤ now.cap);
+  w12f_si_tp-measure = λ now. now.cap - now.i;
 }

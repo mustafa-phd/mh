@@ -200,6 +200,7 @@ doc_err_enum! {
 }
 crate::doc_struct! {
     /// Configuration for [`ConnectionPool`].
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct PoolConfig {
         max_idle_per_origin: usize => "Maximum idle connections retained per origin/context (default `8`).";
@@ -650,147 +651,65 @@ impl<T> ConnectionPool<T> {
         slot
     }
     crate::pub_getters! {
-    #[inline(always)] const config(&self) -> PoolConfig => self.config, "Returns the pool's active [`PoolConfig`].";
-    "Returns `(idle_count, active_count)` for the full security/proxy context `key`." => key_counts(&self, key: &PoolKey) -> (usize, usize) = self.key_counts_ref(key.as_ref_key());
-    }
-    #[doc = "Acquires an exclusive connection lease for `origin` at `now_secs` with zero key allocations."]
-    #[inline]
-    pub fn acquire(&mut self, origin: &OriginKey, now_secs: u64) -> Result<AcquireOutcome<T>, PoolError> {
-        self.acquire_key_ref(PoolKeyRef::from_origin(origin), now_secs)
-    }
-    #[doc = "Acquires an exclusive connection lease isolated by `key` at `now_secs`."]
-    #[inline]
-    pub fn acquire_key(&mut self, key: &PoolKey, now_secs: u64) -> Result<AcquireOutcome<T>, PoolError> {
-        self.acquire_key_ref(key.as_ref_key(), now_secs)
-    }
-    #[doc = "Zero-allocation-lookup variant of [`Self::acquire_key`] accepting a borrowed [`PoolKeyRef`]."]
-    #[inline]
-    pub fn acquire_key_ref(&mut self, key: PoolKeyRef<'_>, now_secs: u64) -> Result<AcquireOutcome<T>, PoolError> {
-        self.acquire_key_ref_if(key, now_secs, |_| true)
-    }
-    #[doc = "Releases a leased healthy exclusive connection back into the pool for `origin` at `now_secs`."]
-    #[inline]
-    pub fn release(&mut self, origin: &OriginKey, conn: T, now_secs: u64) -> Option<T> {
-        self.release_key_ref(PoolKeyRef::from_origin(origin), conn, now_secs)
-    }
-    #[doc = "Releases a leased healthy exclusive connection for `key` at `now_secs`, returning any rejected/evicted one."]
-    #[inline]
-    pub fn release_key(&mut self, key: &PoolKey, conn: T, now_secs: u64) -> Option<T> {
-        self.release_key_ref(key.as_ref_key(), conn, now_secs)
-    }
-    #[doc = "Discards an active exclusive lease for `origin` without returning a connection to the idle pool."]
-    #[inline]
-    pub fn discard(&mut self, origin: &OriginKey) {
-        self.discard_key_ref(PoolKeyRef::from_origin(origin))
-    }
-    #[doc = "Discards an active exclusive lease for `key` without returning a connection to the idle pool."]
-    #[inline]
-    pub fn discard_key(&mut self, key: &PoolKey) {
-        self.discard_key_ref(key.as_ref_key())
-    }
-    #[doc = "Removes and returns all idle exclusive connections for `origin` (leaving active leases intact)."]
-    #[inline]
-    pub fn clear_origin(&mut self, origin: &OriginKey) -> Vec<T> {
-        self.clear_key_ref(PoolKeyRef::from_origin(origin))
-    }
-    #[doc = "Removes and returns all idle exclusive connections for `key` (leaving active leases intact)."]
-    #[inline]
-    pub fn clear_key(&mut self, key: &PoolKey) -> Vec<T> {
-        self.clear_key_ref(key.as_ref_key())
-    }
-    crate::pub_getters! {
-    "Returns a shared reference to the multiplexed connection handle `id`, if present." => mux_conn(&self, id: MuxConnId) -> Option<&T> = self.mux_conns.get(id.0).map(|e| &e.conn);
-    }
-    #[doc = "Returns a mutable reference to the multiplexed connection handle `id`, if present."]
-    #[inline]
-    pub fn mux_conn_mut(&mut self, id: MuxConnId) -> Option<&mut T> {
-        self.mux_conns.get_mut(id.0).map(|e| &mut e.conn)
-    }
-    crate::pub_getters! {
-    "Returns the lifecycle [`MuxConnState`] of `id`, if present." => mux_state(&self, id: MuxConnId) -> Option<MuxConnState> = self.mux_conns.get(id.0).map(|e| e.state);
-    "Returns `true` if multiplexed connection `id` is authoritative for `origin` (RFC 8336 §2.3-2.4)." =>
-                is_mux_authoritative_for(&self, id: MuxConnId, origin: &OriginKey) -> bool = self.mux_conns.get(id.0).is_some_and(|e| e.is_authoritative_for(origin));
-    }
-    #[doc = "Returns current exclusive [`PoolStats`] across all context buckets."]
-    #[inline]
-    pub fn stats(&self) -> PoolStats {
-        PoolStats { origins: self.bucket_index.len(), total_idle: self.total_idle, total_active: self.total_active, draining: self.draining }
-    }
-    crate::pub_getters! {
-    "Returns `(idle_count, active_count)` for `origin` using the default context with zero heap allocations." =>
-                fn origin_counts(&self, origin: &OriginKey) -> (usize, usize) = self.key_counts_ref(PoolKeyRef::from_origin(origin));
-    "Zero-allocation variant of [`Self::key_counts`] accepting a borrowed [`PoolKeyRef`]." =>
-                fn key_counts_ref(&self, key: PoolKeyRef<'_>) -> (usize, usize) = self.get_bucket(key).map_or((0, 0), |b| (b.idle_len, b.active));
-    }
-    #[doc = "Zero-allocation-lookup variant of [`Self::begin_dial`] accepting a borrowed [`PoolKeyRef`]."]
-    #[inline]
-    pub fn begin_dial_ref(&mut self, key: PoolKeyRef<'_>) -> Result<DialOutcome, PoolError> {
-        self.begin_dial_ref_inner(key, None)
-    }
-    #[doc = "Zero-allocation-lookup variant of [`Self::begin_dial_with_waker`] accepting a borrowed [`PoolKeyRef`]."]
-    #[inline]
-    pub fn begin_dial_ref_with_waker(&mut self, key: PoolKeyRef<'_>, waker: &Waker) -> Result<DialOutcome, PoolError> {
-        self.begin_dial_ref_inner(key, Some(waker))
-    }
-    #[doc = "Registers an additional async [`Waker`] to be notified when an in-flight dial for `key` finishes or is cancelled. Returns `true` if a dial is currently in flight, or `false` if not."]
-    #[inline]
-    pub fn register_dial_waker(&mut self, key: &PoolKey, waker: &Waker) -> bool {
-        self.register_dial_waker_ref(key.as_ref_key(), waker)
-    }
-    crate::pub_getters! {
-    "Returns the number of deduplicated async [`Waker`]s currently queued behind an in-flight dial for `key`." =>
-                fn dial_waker_count(&self, key: &PoolKey) -> usize = self.get_bucket(key.as_ref_key()).map_or(0, |b| b.dial_wakers.len());
-    "Returns `true` if a deduplicated dial started by [`Self::begin_dial`] is currently in flight for `key`." =>
-                fn is_dial_in_flight(&self, key: &PoolKey) -> bool = self.get_bucket(key.as_ref_key()).is_some_and(|b| b.dial_in_flight);
-    "Returns the number of coalesced waiters currently queued behind an in-flight dial for `key`." =>
-                fn dial_waiters(&self, key: &PoolKey) -> usize = self.get_bucket(key.as_ref_key()).map_or(0, |b| b.in_flight_dial_waiters);
-    }
-    #[doc = "Acquires a concurrent stream slot on an existing non-draining multiplexed connection for `key`, or reserves a pending dial slot ([`MuxAcquireOutcome::NeedNew`]) if no connection has free capacity."]
-    #[inline]
-    pub fn acquire_mux_stream(&mut self, key: &PoolKey, now_secs: u64) -> Result<MuxAcquireOutcome, PoolError> {
-        self.acquire_mux_stream_if(key, now_secs, |_| true)
-    }
-    crate::pub_getters! {
-    "Returns `(active_streams, max_streams)` for multiplexed connection `id`, if present." =>
-                fn mux_stream_counts(&self, id: MuxConnId) -> Option<(usize, usize)> = self.mux_conns.get(id.0).map(|e| (e.active_streams, e.max_streams));
-    "Returns `Some(true)` if an RFC 8336 / RFC 9412 `ORIGIN` frame has initialized the Origin Set on multiplexed connection `id`, `Some(false)` if not, or `None` if `id` is unknown." =>
-                fn is_mux_origin_set_initialized(&self, id: MuxConnId) -> Option<bool> = self.mux_conns.get(id.0).map(|e| e.origin_set_initialized);
-    }
-    #[doc = "Returns current multiplexed H2/H3 [`MuxPoolStats`] across all context buckets."]
-    #[inline]
-    pub fn mux_stats(&self) -> MuxPoolStats {
-        MuxPoolStats {
-            mux_connections: self.mux_conns.len(),
-            draining_mux_connections: self.draining_mux_count,
-            total_active_streams: self.total_active_streams,
-            pending_mux_dials: self.total_pending_mux_dials,
-            coalesced_origins: self.coalesce_index.len(),
-        }
-    }
-    #[doc = "Returns `true` once [`Self::start_drain`] has been called and all exclusive and multiplexed connections have completed."]
-    #[inline(always)]
-    pub fn is_drained(&self) -> bool {
-        self.draining && self.total_active == 0 && self.total_idle == 0 && self.mux_conns.is_empty() && self.total_pending_mux_dials == 0
-    }
-    #[doc = "Evicts the globally oldest idle multiplexed connection in O(1) list time, returning it for closure."]
-    #[inline]
-    pub fn evict_oldest_idle_mux(&mut self) -> Option<T> {
-        self.remove_mux_conn(MuxConnId(self.mux_idle.head()?))
-    }
-    #[doc = "Begins an in-flight multiplexed dial for `key` with deduplication/coalescing."]
-    #[inline]
-    pub fn begin_dial(&mut self, key: &PoolKey) -> Result<DialOutcome, PoolError> {
-        self.begin_dial_ref(key.as_ref_key())
-    }
-    #[doc = "Async singleflight variant of [`Self::begin_dial`] that registers `waker` when coalescing onto an already in-flight dial ([`DialOutcome::JoinInFlight`])."]
-    #[inline]
-    pub fn begin_dial_with_waker(&mut self, key: &PoolKey, waker: &Waker) -> Result<DialOutcome, PoolError> {
-        self.begin_dial_ref_inner(key.as_ref_key(), Some(waker))
-    }
-    #[doc = "Registers a newly established multiplexed H2/H3 connection `conn` under `key` with negotiated `max_streams` and `initial_streams` in-flight streams."]
-    #[inline]
-    pub fn register_mux_conn(&mut self, key: &PoolKey, conn: T, max_streams: usize, initial_streams: usize, now_secs: u64) -> Result<MuxConnId, T> {
-        self.register_mux_conn_evicting(key, conn, max_streams, initial_streams, now_secs).map(|(id, _)| id)
+        #[inline(always)] const config(&self) -> PoolConfig => self.config, "Returns the pool's active [`PoolConfig`].";
+        "Returns `(idle_count, active_count)` for the full security/proxy context `key`." => key_counts(&self, key: &PoolKey) -> (usize, usize) = self.key_counts_ref(key.as_ref_key());
+        "Acquires an exclusive connection lease for `origin` at `now_secs` with zero key allocations." =>
+            acquire(&mut self, origin: &OriginKey, now_secs: u64) -> Result<AcquireOutcome<T>, PoolError> = self.acquire_key_ref(PoolKeyRef::from_origin(origin), now_secs);
+        "Acquires an exclusive connection lease isolated by `key` at `now_secs`." =>
+            acquire_key(&mut self, key: &PoolKey, now_secs: u64) -> Result<AcquireOutcome<T>, PoolError> = self.acquire_key_ref(key.as_ref_key(), now_secs);
+        "Zero-allocation-lookup variant of [`Self::acquire_key`] accepting a borrowed [`PoolKeyRef`]." =>
+            acquire_key_ref(&mut self, key: PoolKeyRef<'_>, now_secs: u64) -> Result<AcquireOutcome<T>, PoolError> = self.acquire_key_ref_if(key, now_secs, |_| true);
+        "Releases a leased healthy exclusive connection back into the pool for `origin` at `now_secs`." =>
+            release(&mut self, origin: &OriginKey, conn: T, now_secs: u64) -> Option<T> = self.release_key_ref(PoolKeyRef::from_origin(origin), conn, now_secs);
+        "Releases a leased healthy exclusive connection for `key` at `now_secs`, returning any rejected/evicted one." =>
+            release_key(&mut self, key: &PoolKey, conn: T, now_secs: u64) -> Option<T> = self.release_key_ref(key.as_ref_key(), conn, now_secs);
+        "Discards an active exclusive lease for `origin` without returning a connection to the idle pool." => discard(&mut self, origin: &OriginKey) = self.discard_key_ref(PoolKeyRef::from_origin(origin));
+        "Discards an active exclusive lease for `key` without returning a connection to the idle pool." => discard_key(&mut self, key: &PoolKey) = self.discard_key_ref(key.as_ref_key());
+        "Removes and returns all idle exclusive connections for `origin` (leaving active leases intact)." => clear_origin(&mut self, origin: &OriginKey) -> Vec<T> = self.clear_key_ref(PoolKeyRef::from_origin(origin));
+        "Removes and returns all idle exclusive connections for `key` (leaving active leases intact)." => clear_key(&mut self, key: &PoolKey) -> Vec<T> = self.clear_key_ref(key.as_ref_key());
+        "Returns a shared reference to the multiplexed connection handle `id`, if present." => mux_conn(&self, id: MuxConnId) -> Option<&T> = self.mux_conns.get(id.0).map(|e| &e.conn);
+        "Returns a mutable reference to the multiplexed connection handle `id`, if present." => mux_conn_mut(&mut self, id: MuxConnId) -> Option<&mut T> = self.mux_conns.get_mut(id.0).map(|e| &mut e.conn);
+        "Returns the lifecycle [`MuxConnState`] of `id`, if present." => mux_state(&self, id: MuxConnId) -> Option<MuxConnState> = self.mux_conns.get(id.0).map(|e| e.state);
+        "Returns `true` if multiplexed connection `id` is authoritative for `origin` (RFC 8336 §2.3-2.4)." =>
+            is_mux_authoritative_for(&self, id: MuxConnId, origin: &OriginKey) -> bool = self.mux_conns.get(id.0).is_some_and(|e| e.is_authoritative_for(origin));
+        "Returns current exclusive [`PoolStats`] across all context buckets." =>
+            stats(&self) -> PoolStats = PoolStats { origins: self.bucket_index.len(), total_idle: self.total_idle, total_active: self.total_active, draining: self.draining };
+        "Returns `(idle_count, active_count)` for `origin` using the default context with zero heap allocations." =>
+            origin_counts(&self, origin: &OriginKey) -> (usize, usize) = self.key_counts_ref(PoolKeyRef::from_origin(origin));
+        "Zero-allocation variant of [`Self::key_counts`] accepting a borrowed [`PoolKeyRef`]." =>
+            key_counts_ref(&self, key: PoolKeyRef<'_>) -> (usize, usize) = self.get_bucket(key).map_or((0, 0), |b| (b.idle_len, b.active));
+        "Zero-allocation-lookup variant of [`Self::begin_dial`] accepting a borrowed [`PoolKeyRef`]." =>
+            begin_dial_ref(&mut self, key: PoolKeyRef<'_>) -> Result<DialOutcome, PoolError> = self.begin_dial_ref_inner(key, None);
+        "Zero-allocation-lookup variant of [`Self::begin_dial_with_waker`] accepting a borrowed [`PoolKeyRef`]." =>
+            begin_dial_ref_with_waker(&mut self, key: PoolKeyRef<'_>, waker: &Waker) -> Result<DialOutcome, PoolError> = self.begin_dial_ref_inner(key, Some(waker));
+        "Registers an additional async [`Waker`] to be notified when an in-flight dial for `key` finishes or is cancelled. Returns `true` if a dial is currently in flight, or `false` if not." =>
+            register_dial_waker(&mut self, key: &PoolKey, waker: &Waker) -> bool = self.register_dial_waker_ref(key.as_ref_key(), waker);
+        "Returns the number of deduplicated async [`Waker`]s currently queued behind an in-flight dial for `key`." =>
+            dial_waker_count(&self, key: &PoolKey) -> usize = self.get_bucket(key.as_ref_key()).map_or(0, |b| b.dial_wakers.len());
+        "Returns `true` if a deduplicated dial started by [`Self::begin_dial`] is currently in flight for `key`." =>
+            is_dial_in_flight(&self, key: &PoolKey) -> bool = self.get_bucket(key.as_ref_key()).is_some_and(|b| b.dial_in_flight);
+        "Returns the number of coalesced waiters currently queued behind an in-flight dial for `key`." =>
+            dial_waiters(&self, key: &PoolKey) -> usize = self.get_bucket(key.as_ref_key()).map_or(0, |b| b.in_flight_dial_waiters);
+        "Acquires a concurrent stream slot on an existing non-draining multiplexed connection for `key`, or reserves a pending dial slot ([`MuxAcquireOutcome::NeedNew`]) if no connection has free capacity." =>
+            acquire_mux_stream(&mut self, key: &PoolKey, now_secs: u64) -> Result<MuxAcquireOutcome, PoolError> = self.acquire_mux_stream_if(key, now_secs, |_| true);
+        "Returns `(active_streams, max_streams)` for multiplexed connection `id`, if present." =>
+            mux_stream_counts(&self, id: MuxConnId) -> Option<(usize, usize)> = self.mux_conns.get(id.0).map(|e| (e.active_streams, e.max_streams));
+        "Returns `Some(true)` if an RFC 8336 / RFC 9412 `ORIGIN` frame has initialized the Origin Set on multiplexed connection `id`, `Some(false)` if not, or `None` if `id` is unknown." =>
+            is_mux_origin_set_initialized(&self, id: MuxConnId) -> Option<bool> = self.mux_conns.get(id.0).map(|e| e.origin_set_initialized);
+        "Returns current multiplexed H2/H3 [`MuxPoolStats`] across all context buckets." => mux_stats(&self) -> MuxPoolStats = MuxPoolStats {
+            mux_connections: self.mux_conns.len(), draining_mux_connections: self.draining_mux_count, total_active_streams: self.total_active_streams,
+            pending_mux_dials: self.total_pending_mux_dials, coalesced_origins: self.coalesce_index.len(),
+        };
+        #[inline(always)] is_drained(&self) -> bool =>
+            self.draining && self.total_active == 0 && self.total_idle == 0 && self.mux_conns.is_empty() && self.total_pending_mux_dials == 0,
+            "Returns `true` once [`Self::start_drain`] has been called and all exclusive and multiplexed connections have completed.";
+        "Evicts the globally oldest idle multiplexed connection in O(1) list time, returning it for closure." => evict_oldest_idle_mux(&mut self) -> Option<T> = self.remove_mux_conn(MuxConnId(self.mux_idle.head()?));
+        "Begins an in-flight multiplexed dial for `key` with deduplication/coalescing." => begin_dial(&mut self, key: &PoolKey) -> Result<DialOutcome, PoolError> = self.begin_dial_ref(key.as_ref_key());
+        "Async singleflight variant of [`Self::begin_dial`] that registers `waker` when coalescing onto an already in-flight dial ([`DialOutcome::JoinInFlight`])." =>
+            begin_dial_with_waker(&mut self, key: &PoolKey, waker: &Waker) -> Result<DialOutcome, PoolError> = self.begin_dial_ref_inner(key.as_ref_key(), Some(waker));
+        "Registers a newly established multiplexed H2/H3 connection `conn` under `key` with negotiated `max_streams` and `initial_streams` in-flight streams." =>
+            register_mux_conn(&mut self, key: &PoolKey, conn: T, max_streams: usize, initial_streams: usize, now_secs: u64) -> Result<MuxConnId, T> =
+                self.register_mux_conn_evicting(key, conn, max_streams, initial_streams, now_secs).map(|(id, _)| id);
     }
     #[doc = "Evicts up to `max_evictions` expired idle multiplexed connections at `now_secs` in O(k) list steps by walking the intrusive idle-mux list from oldest to newest."]
     pub fn evict_expired_mux_bounded(&mut self, now_secs: u64, max_evictions: usize) -> Vec<T> {
@@ -860,10 +779,11 @@ impl<T> ConnectionPool<T> {
     /// is found or no idle connections remain (in which case an active slot is reserved and [`AcquireOutcome::NeedNew`] is returned).
     pub fn acquire_key_ref_if(&mut self, key: PoolKeyRef<'_>, now_secs: u64, mut is_alive: impl FnMut(&mut T) -> bool) -> Result<AcquireOutcome<T>, PoolError> {
         crate::bail_if!(self.draining, PoolError::Draining);
-        if let Some((_, slot)) = self.find_bucket_slot(key) {
+        let (slot, reused) = if let Some((_, slot)) = self.find_bucket_slot(key) {
             self.evict_expired_in_slot(slot, now_secs);
             let bucket = self.buckets.get(slot).ok_or(PoolError::OriginLimitReached)?;
             crate::bail_if!(bucket.total_active_slots() >= self.config.max_active_per_origin, PoolError::OriginLimitReached);
+            let mut found = None;
             while let Some(pop_idx) = self.buckets.get(slot).and_then(|b| match self.config.reuse_order {
                 ReuseOrder::Lifo => b.idle.tail(),
                 ReuseOrder::Fifo => b.idle.head(),
@@ -872,26 +792,20 @@ impl<T> ConnectionPool<T> {
                     break;
                 };
                 if is_alive(&mut conn) {
-                    if let Some(bucket) = self.buckets.get_mut(slot) {
-                        bucket.active += 1;
-                    }
-                    self.total_active += 1;
-                    return Ok(AcquireOutcome::Reused(conn));
+                    found = Some(conn);
+                    break;
                 }
             }
-            if let Some(bucket) = self.buckets.get_mut(slot) {
-                bucket.active += 1;
-            }
-            self.total_active += 1;
-            return Ok(AcquireOutcome::NeedNew);
-        }
-        crate::bail_if!(self.config.max_active_per_origin == 0, PoolError::OriginLimitReached);
-        let slot = self.insert_new_bucket(key.to_owned_key());
+            (slot, found)
+        } else {
+            crate::bail_if!(self.config.max_active_per_origin == 0, PoolError::OriginLimitReached);
+            (self.insert_new_bucket(key.to_owned_key()), None)
+        };
         if let Some(bucket) = self.buckets.get_mut(slot) {
-            bucket.active = 1;
+            bucket.active += 1;
         }
         self.total_active += 1;
-        Ok(AcquireOutcome::NeedNew)
+        Ok(reused.map_or(AcquireOutcome::NeedNew, AcquireOutcome::Reused))
     }
     /// Zero-allocation-lookup variant of [`Self::release_key`] accepting a borrowed [`PoolKeyRef`].
     pub fn release_key_ref(&mut self, key: PoolKeyRef<'_>, conn: T, now_secs: u64) -> Option<T> {
@@ -1086,9 +1000,7 @@ impl<T> ConnectionPool<T> {
     /// Returns `Err(conn)` if the pool is draining or at its global `max_total_mux` cap with no idle multiplexed connection available to evict.
     pub fn finish_dial(&mut self, key: &PoolKey, conn: T, max_streams: usize, initial_streams: usize, now_secs: u64) -> Result<DialFinishOutcome<T>, T> {
         let (res, wakers) = self.finish_dial_taking_wakers(key, conn, max_streams, initial_streams, now_secs);
-        for w in wakers {
-            w.wake();
-        }
+        wakers.into_iter().for_each(Waker::wake);
         res
     }
     /// Cancels an in-flight dial started via [`Self::begin_dial`], releasing its pending dial slot and returning `(waiters, wakers)` without waking them.
@@ -1107,9 +1019,7 @@ impl<T> ConnectionPool<T> {
     /// the number of coalesced waiters to wake/fail.
     pub fn cancel_dial(&mut self, key: &PoolKey) -> usize {
         let (waiters, wakers) = self.cancel_dial_taking_wakers(key);
-        for w in wakers {
-            w.wake();
-        }
+        wakers.into_iter().for_each(Waker::wake);
         waiters
     }
     #[inline]
@@ -1166,60 +1076,39 @@ impl<T> ConnectionPool<T> {
             let _ = self.coalesce_buckets.take(slot);
         }
     }
+    #[inline(always)]
+    fn place_heap_entry(heap: &mut [MuxHeapEntry], mux_conns: &mut IntMap<MuxEntry<T>>, pos: usize, entry: MuxHeapEntry) {
+        heap[pos] = entry;
+        if let Some(e) = mux_conns.get_mut(entry.id.0) {
+            e.bucket_heap_pos = pos;
+        }
+    }
     fn heap_sift_up(heap: &mut [MuxHeapEntry], mux_conns: &mut IntMap<MuxEntry<T>>, mut pos: usize) -> usize {
-        let item = heap[pos];
-        let item_key = item.key();
-        let start = pos;
+        let (item, start) = (heap[pos], pos);
         while pos > 0 {
             let parent = (pos - 1) >> 1;
-            let parent_entry = heap[parent];
-            if item_key < parent_entry.key() {
-                heap[pos] = parent_entry;
-                if let Some(e) = mux_conns.get_mut(parent_entry.id.0) {
-                    e.bucket_heap_pos = pos;
-                }
-                pos = parent;
-            } else {
-                break;
-            }
+            crate::brk_if!(item.key() >= heap[parent].key());
+            Self::place_heap_entry(heap, mux_conns, pos, heap[parent]);
+            pos = parent;
         }
         if pos != start {
-            heap[pos] = item;
-            if let Some(e) = mux_conns.get_mut(item.id.0) {
-                e.bucket_heap_pos = pos;
-            }
+            Self::place_heap_entry(heap, mux_conns, pos, item);
         }
         pos
     }
     fn heap_sift_down(heap: &mut [MuxHeapEntry], mux_conns: &mut IntMap<MuxEntry<T>>, mut pos: usize) {
-        let len = heap.len();
-        let item = heap[pos];
-        let item_key = item.key();
-        let start = pos;
+        let (len, item, start) = (heap.len(), heap[pos], pos);
         loop {
             let left = (pos << 1) + 1;
             crate::brk_if!(left >= len);
             let right = left + 1;
-            let mut best = left;
-            if right < len && heap[right].key() < heap[left].key() {
-                best = right;
-            }
-            let best_entry = heap[best];
-            if best_entry.key() < item_key {
-                heap[pos] = best_entry;
-                if let Some(e) = mux_conns.get_mut(best_entry.id.0) {
-                    e.bucket_heap_pos = pos;
-                }
-                pos = best;
-            } else {
-                break;
-            }
+            let best = if right < len && heap[right].key() < heap[left].key() { right } else { left };
+            crate::brk_if!(heap[best].key() >= item.key());
+            Self::place_heap_entry(heap, mux_conns, pos, heap[best]);
+            pos = best;
         }
         if pos != start {
-            heap[pos] = item;
-            if let Some(e) = mux_conns.get_mut(item.id.0) {
-                e.bucket_heap_pos = pos;
-            }
+            Self::place_heap_entry(heap, mux_conns, pos, item);
         }
     }
     #[inline]

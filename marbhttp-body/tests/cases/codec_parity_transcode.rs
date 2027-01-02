@@ -382,7 +382,13 @@ fn brotli_default_level_static_dict_and_transcoder_pipeline() {
     use alloc::vec;
     use marbhttp_body::codec::{BrotliDecoder, BrotliEncoder, CompressionLevel, ContentEncoding, ContentTranscoder, GzipEncoder, StreamCodec, ZstdDecoder};
 
-    let text = b"<!DOCTYPE html><html><head><title>Documentation</title></head><body><div class=\"container\"><h1>Welcome to the documentation</h1><p>This is a standard web response with common English words, headers, content-type, authorization, and application/json payloads.</p></div></body></html>";
+    let text = concat!(
+        "<!DOCTYPE html><html><head><title>Documentation</title></head><body>",
+        "<div class=\"container\"><h1>Welcome to the documentation</h1>",
+        "<p>This is a standard web response with common English words, headers, ",
+        "content-type, authorization, and application/json payloads.</p></div></body></html>"
+    )
+    .as_bytes();
     let mut br_enc = BrotliEncoder::with_level(CompressionLevel::Default);
     let mut br_out = vec![0u8; text.len() + 256];
     let ep = br_enc.process(text, &mut br_out, true).unwrap();
@@ -393,7 +399,7 @@ fn brotli_default_level_static_dict_and_transcoder_pipeline() {
     let mut back = vec![0u8; text.len() + 64];
     let dp = br_dec.process(&br_out, &mut back, true).unwrap();
     assert!(dp.finished);
-    assert_eq!(&back[..dp.produced], text.as_slice());
+    assert_eq!(&back[..dp.produced], text);
 
     // Transcode gzip -> zstd via both stack-direct fast path and tiny-output spill path.
     let mut gz = GzipEncoder::new();
@@ -420,7 +426,7 @@ fn brotli_default_level_static_dict_and_transcoder_pipeline() {
         let mut dec = vec![0u8; text.len() + 64];
         let zp = zd.process(&zstd_wire, &mut dec, true).unwrap();
         assert!(zp.finished);
-        assert_eq!(&dec[..zp.produced], text.as_slice());
+        assert_eq!(&dec[..zp.produced], text);
     }
 }
 
@@ -845,4 +851,95 @@ fn negotiate_transcoding_headers_uses_shared_integrity_digest_predicate() {
     let d = negotiate_transcoding_headers(Some(200), Some(&req), &resp, &policy).unwrap();
     assert!(!d.plan.is_pass_through());
     assert!(!d.strip_integrity_digests);
+}
+
+#[cfg(all(feature = "std", feature = "deflate"))]
+#[test]
+fn codec_reader_read_vectored_preserves_bytes_on_error_and_handles_empty_slices() {
+    use marbhttp_body::codec::{CodecError, CodecReader, GzipDecoder, GzipEncoder};
+    use std::io::{Cursor, ErrorKind, IoSliceMut, Read};
+
+    let gz = crate::common::codec::codec_all(GzipEncoder::new(), b"hello").unwrap();
+    assert!(gz.len() > 8);
+
+    // 1. Underlying I/O error on slice 1 after slice 0 already received decoded bytes:
+    //    chunk 0 holds the full deflate block plus 2 bytes of the 8-byte gzip trailer,
+    //    so slice 0 decodes b"hello" while leaving 2 buffered bytes that force slice 1
+    //    to enter step_read and trigger refill() -> ConnectionReset.
+    let split = gz.len() - 6;
+    let steps = vec![Ok(gz[..split].to_vec()), Err(std::io::Error::new(ErrorKind::ConnectionReset, "peer reset"))];
+    let mut r_io = CodecReader::<_, _, 256>::new(crate::common::io::ScriptedReader::new(steps), GzipDecoder::new());
+    let (mut s0, mut s1) = ([0u8; 5], [0u8; 16]);
+    let n = r_io.read_vectored(&mut [IoSliceMut::new(&mut s0), IoSliceMut::new(&mut s1)]).unwrap();
+    assert_eq!(n, 5);
+    assert_eq!(&s0, b"hello");
+    // All-empty vectored read must not consume or lose the deferred I/O error.
+    assert_eq!(r_io.read_vectored(&mut [IoSliceMut::new(&mut [])]).unwrap(), 0);
+    let err = r_io.read(&mut s1).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+
+    // Same deferred I/O error path verified via a subsequent read_vectored call.
+    let steps2 = vec![Ok(gz[..split].to_vec()), Err(std::io::Error::new(ErrorKind::BrokenPipe, "broken pipe"))];
+    let mut r_io2 = CodecReader::<_, _, 256>::new(crate::common::io::ScriptedReader::new(steps2), GzipDecoder::new());
+    let (mut a0, mut a1) = ([0u8; 5], [0u8; 16]);
+    assert_eq!(r_io2.read_vectored(&mut [IoSliceMut::new(&mut a0), IoSliceMut::new(&mut a1)]).unwrap(), 5);
+    assert_eq!(&a0, b"hello");
+    let err2 = r_io2.read_vectored(&mut [IoSliceMut::new(&mut a1)]).unwrap_err();
+    assert_eq!(err2.kind(), ErrorKind::BrokenPipe);
+
+    // 2. Corrupt-stream codec error (bad gzip trailer ISIZE) on slice 1 preserves slice 0 bytes.
+    let mut corrupt_gz = gz.clone();
+    *corrupt_gz.last_mut().unwrap() ^= 0xFF;
+    let mut r_corrupt = CodecReader::<_, _, 256>::new(Cursor::new(corrupt_gz), GzipDecoder::new());
+    let (mut c0, mut c1) = ([0u8; 3], [0u8; 16]);
+    assert_eq!(r_corrupt.read_vectored(&mut [IoSliceMut::new(&mut c0), IoSliceMut::new(&mut c1)]).unwrap(), 3);
+    assert_eq!(&c0, b"hel");
+    let cerr = r_corrupt.read(&mut c1).unwrap_err();
+    crate::common::io::assert_io_err(&cerr, ErrorKind::InvalidData, &CodecError::LengthMismatch);
+    // Sticky codec error remains latched on subsequent read_vectored calls.
+    let cerr2 = r_corrupt.read_vectored(&mut [IoSliceMut::new(&mut c1)]).unwrap_err();
+    crate::common::io::assert_io_err(&cerr2, ErrorKind::InvalidData, &CodecError::LengthMismatch);
+
+    // 3. Truncated stream (UnexpectedEof) on slice 1 preserves slice 0 bytes.
+    let trunc_gz = gz[..gz.len() - 4].to_vec();
+    let mut r_trunc = CodecReader::<_, _, 256>::new(Cursor::new(trunc_gz), GzipDecoder::new());
+    let (mut t0, mut t1) = ([0u8; 5], [0u8; 16]);
+    assert_eq!(r_trunc.read_vectored(&mut [IoSliceMut::new(&mut t0), IoSliceMut::new(&mut t1)]).unwrap(), 5);
+    assert_eq!(&t0, b"hello");
+    let terr = r_trunc.read_vectored(&mut [IoSliceMut::new(&mut t1)]).unwrap_err();
+    crate::common::io::assert_io_err(&terr, ErrorKind::UnexpectedEof, &CodecError::UnexpectedEof);
+
+    // 4. Empty IoSliceMut entries (all-empty, leading, interleaved) do not cause false EOF,
+    //    drop bytes, or trigger extra underlying reads when total > 0.
+    struct CountingReader<R> {
+        inner: R,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.read(buf)
+        }
+    }
+    let payload = b"vectored-empty-slices-check!";
+    let gz_full = crate::common::codec::codec_all(GzipEncoder::new(), payload).unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r_steps = vec![Ok(gz_full)];
+    let mut r_emp = CodecReader::<_, _, 256>::new(CountingReader { inner: crate::common::io::ScriptedReader::new(r_steps), calls: calls.clone() }, GzipDecoder::new());
+    assert_eq!(r_emp.read_vectored(&mut []).unwrap(), 0);
+    assert_eq!(r_emp.read_vectored(&mut [IoSliceMut::new(&mut []), IoSliceMut::new(&mut [])]).unwrap(), 0);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    let mut out = Vec::new();
+    let (mut e0, mut p0, mut e1, mut p1, mut e2) = ([0u8; 0], [0u8; 8], [0u8; 0], [0u8; 64], [0u8; 0]);
+    let got = r_emp.read_vectored(&mut [IoSliceMut::new(&mut e0), IoSliceMut::new(&mut p0), IoSliceMut::new(&mut e1), IoSliceMut::new(&mut p1), IoSliceMut::new(&mut e2)]).unwrap();
+    assert!(got >= 8);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "must not issue an extra underlying read once total > 0");
+    let first = got.min(p0.len());
+    out.extend_from_slice(&p0[..first]);
+    if got > first {
+        out.extend_from_slice(&p1[..got - first]);
+    }
+    r_emp.read_to_end(&mut out).unwrap();
+    assert_eq!(out.as_slice(), payload);
 }

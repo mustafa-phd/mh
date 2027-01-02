@@ -867,9 +867,9 @@ mod gzip_header {
 pub use gzip_header::{GzipHeader, GzipHeaderBuilder};
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
 mod lz_common {
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[cfg(feature = "deflate")]
     use super::CodecError;
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    #[cfg(feature = "deflate")]
     use marbhttp_header_secure::bail_if;
     #[inline(always)]
     pub(super) const fn bit_rev_u16(v: u16, bits: u8) -> u16 {
@@ -1573,8 +1573,8 @@ mod lz_common {
             self.pos = len;
         }
     }
-    /// Shared non-zero code-length scanner used by DEFLATE and Brotli canonical Huffman builders.
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    /// Shared non-zero code-length scanner used by DEFLATE canonical Huffman builders.
+    #[cfg(feature = "deflate")]
     #[inline(always)]
     pub(super) fn for_each_nonzero_len(lengths: &[u8], mut f: impl FnMut(usize, u8) -> Result<(), CodecError>) -> Result<(), CodecError> {
         let (chunks, rem) = lengths.as_chunks::<8>();
@@ -1598,8 +1598,8 @@ mod lz_common {
         }
         Ok(())
     }
-    /// Shared canonical Huffman length validation and `next_code` preparation for DEFLATE and Brotli.
-    #[cfg(any(feature = "deflate", feature = "brotli"))]
+    /// Shared canonical Huffman length validation and `next_code` preparation for DEFLATE.
+    #[cfg(feature = "deflate")]
     pub(super) fn prepare_canonical_huff(lengths: &[u8], nz_out: &mut [u16], allow_single_sym: bool, allow_incomplete_single: bool) -> Result<(u8, usize, u16, [u16; 16], bool), CodecError> {
         let (mut counts, mut max_bits, mut non_zero, mut last_sym) = ([0u16; 16], 0u8, 0usize, 0u16);
         for_each_nonzero_len(lengths, |sym, l| {

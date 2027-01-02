@@ -308,3 +308,45 @@ cba_f9_ck_set_bytes_spec used cap = leb used cap
 
 abbrev pub cba_f9_ck_set_attrs_spec : ℕ → ℕ → Bool
 cba_f9_ck_set_attrs_spec cnt cap = leb cnt cap
+
+abbrev pub w12_cookie_pairs_spec : ℕ → ℕ → Bool
+w12_cookie_pairs_spec cnt max_c = leb cnt max_c
+
+abbrev pub w12_setcookie_enc_spec : ℕ → ℕ → Bool
+w12_setcookie_enc_spec written cap = leb written cap
+
+abbrev pub w12_cookie_prefix_spec : ℕ → Bool
+w12_cookie_prefix_spec kind = leb kind 2
+
+abbrev pub w12_bhttp_req_enc_spec : ℕ → ℕ → Bool
+w12_bhttp_req_enc_spec written cap = leb 1 written && leb written cap
+
+abbrev pub w12_bhttp_resp_dec_spec : ℕ → ℕ → Bool
+w12_bhttp_resp_dec_spec status pos = leb 100 status && leb status 599 && leb 2 pos
+
+abbrev pub w12_bhttp_hdr_enc_spec : ℕ → ℕ → Bool
+w12_bhttp_hdr_enc_spec written cap = leb written cap
+
+abbrev pub w12_arena_slab_spec : ℕ → ℕ → Bool
+w12_arena_slab_spec used cap = leb used cap
+
+abbrev pub w12_arena_copy_spec : ℕ → ℕ → Bool
+w12_arena_copy_spec end_off cap = leb end_off cap
+
+abbrev pub w12_http_date_enc_spec : ℕ → ℕ → Bool
+w12_http_date_enc_spec written cap = eqb written 29 && leb 29 cap
+
+abbrev pub w12_bhttp_pad_spec : ℕ → ℕ → Bool
+w12_bhttp_pad_spec pad_len n = leb pad_len n
+
+abbrev pub w12_bhttp_indet_spec : ℕ → ℕ → Bool
+w12_bhttp_indet_spec cnt max_f = leb cnt max_f
+
+abbrev pub w12_ck_dom_spec : ℕ → ℕ → Bool
+w12_ck_dom_spec matched n = leb matched n
+
+abbrev pub w12_ck_path_spec : ℕ → ℕ → Bool
+w12_ck_path_spec plen rlen = leb plen rlen
+
+abbrev pub w12_arena_lookup_spec : ℕ → ℕ → Bool
+w12_arena_lookup_spec idx n = leb idx n

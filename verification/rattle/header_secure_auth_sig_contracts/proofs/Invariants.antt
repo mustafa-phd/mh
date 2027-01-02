@@ -134,6 +134,24 @@ from Rattle.header_secure_auth_sig_contracts.specs use
     xor_or_fold_spec
 from RattleGenerated.Prelude use Some, bit_or, drop, length, take, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
+from Rattle.header_secure_auth_sig_contracts.crate.given use
+    w12_hsts_header_parse_kernel-given,
+    w12_cors_allow_headers_join_into-given,
+    w12_client_cert_chain_scan_kernel-given,
+    w12_base64url_nopad_decode_into-given
+
+from Rattle.header_secure_auth_sig_contracts.crate.given use
+    w12_auth_basic_credentials_encode_into-given, w12_http_sig_input_params_parse_kernel-given,
+    w12_sha256_block_pad_into-given, w12_cors_origin_serialize_into-given,
+    w12_csp_nonce_or_hash_source_validate_kernel-given
+
+from Rattle.header_secure_auth_sig_contracts.crate.given use
+    w12_base64_std_encode_into-given, w12_base64_std_decode_into-given, w12_base64url_nopad_encode_into-given,
+    w12_auth_bearer_header_encode_into-given, w12_auth_challenge_params_scan_kernel-given,
+    w12_http_sig_base_line_encode_into-given, w12_http_sig_covered_components_validate_kernel-given,
+    w12_sig_crypto_ct_eq_and_zeroize_into-given, w12_hsts_directive_encode_into-given,
+    w12_csp_policy_directives_scan_kernel-given, w12_cors_allow_methods_mask_parse_kernel-given,
+    w12_client_cert_sfv_byte_seq_encode_into-given
 
 abbrev pub validate_percent_encoding_slice {𝓁} : validate_percent_encoding_slice-given {𝓁, _}
 validate_percent_encoding_slice = record {
@@ -1252,4 +1270,164 @@ abbrev pub auth_f9_ohttp_hpke_kem_kdf_aead_key_config_fsm_loop {𝓁} : auth_f9_
 auth_f9_ohttp_hpke_kem_kdf_aead_key_config_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_base64_std_encode_into {𝓁} : w12_base64_std_encode_into-given {𝓁, _}
+w12_base64_std_encode_into = record {
+  w12_b64e_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w12_b64e_lp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w12_base64_std_decode_into {𝓁} : w12_base64_std_decode_into-given {𝓁, _}
+w12_base64_std_decode_into = record {
+  w12_b64d_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w12_b64d_lp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w12_base64url_nopad_encode_into {𝓁} : w12_base64url_nopad_encode_into-given {𝓁, _}
+w12_base64url_nopad_encode_into = record {
+  w12_b64u_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w12_b64u_lp-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub w12_auth_bearer_header_encode_into {𝓁} : w12_auth_bearer_header_encode_into-given {𝓁, _}
+w12_auth_bearer_header_encode_into = record {
+  w12_ab_cp = λ now. (now.i ≤ length now.token.now) × (now.pos ≤ length now.out.old);
+  w12_ab_cp-measure = λ now. length now.token - now.i;
+}
+
+abbrev pub w12_auth_challenge_params_scan_kernel {𝓁} : w12_auth_challenge_params_scan_kernel-given {𝓁, _}
+w12_auth_challenge_params_scan_kernel = record {
+  w12_acp_lp = λ now. (now.i ≤ length now.hdr.now) × (now.params ≤ now.max_params);
+  w12_acp_lp-measure = λ now. length now.hdr - now.i;
+  w12_acp_k = λ now. now.i ≤ length now.hdr.now;
+  w12_acp_k-measure = λ now. length now.hdr - now.i;
+  w12_acp_q = λ now. now.i ≤ length now.hdr.now;
+  w12_acp_q-measure = λ now. length now.hdr - now.i;
+  w12_acp_t = λ now. now.i ≤ length now.hdr.now;
+  w12_acp_t-measure = λ now. length now.hdr - now.i;
+}
+
+abbrev pub w12_http_sig_base_line_encode_into {𝓁} : w12_http_sig_base_line_encode_into-given {𝓁, _}
+w12_http_sig_base_line_encode_into = record {
+  w12_sbl_c = λ now. (now.i ≤ length now.comp.now) × (now.pos ≤ length now.out.old);
+  w12_sbl_c-measure = λ now. length now.comp - now.i;
+  w12_sbl_v = λ now. (now.j ≤ length now.val.now) × (now.pos ≤ length now.out.old);
+  w12_sbl_v-measure = λ now. length now.val - now.j;
+}
+
+abbrev pub w12_http_sig_covered_components_validate_kernel {𝓁} : w12_http_sig_covered_components_validate_kernel-given {𝓁, _}
+w12_http_sig_covered_components_validate_kernel = record {
+  w12_scc_lp = λ now. (now.i ≤ length now.list_wire.now) × (now.count ≤ now.max_components);
+  w12_scc_lp-measure = λ now. length now.list_wire - now.i;
+  w12_scc_item = λ now. now.i ≤ length now.list_wire.now;
+  w12_scc_item-measure = λ now. length now.list_wire - now.i;
+}
+
+abbrev pub w12_sig_crypto_ct_eq_and_zeroize_into {𝓁} : w12_sig_crypto_ct_eq_and_zeroize_into-given {𝓁, _}
+w12_sig_crypto_ct_eq_and_zeroize_into = record {
+  w12_cteq_lp = λ now. now.i ≤ length now.a.now;
+  w12_cteq_lp-measure = λ now. length now.a - now.i;
+  w12_zero_lp = λ now. now.j ≤ length now.scratch.old;
+  w12_zero_lp-measure = λ now. length now.scratch - now.j;
+}
+
+abbrev pub w12_hsts_directive_encode_into {𝓁} : w12_hsts_directive_encode_into-given {𝓁, _}
+w12_hsts_directive_encode_into = record {
+  w12_hsts_d = λ now. now.k ≤ now.ndigits;
+  w12_hsts_d-measure = λ now. now.ndigits - now.k;
+}
+
+abbrev pub w12_csp_policy_directives_scan_kernel {𝓁} : w12_csp_policy_directives_scan_kernel-given {𝓁, _}
+w12_csp_policy_directives_scan_kernel = record {
+  w12_csp_lp = λ now. (now.i ≤ length now.policy.now) × (now.directives ≤ now.max_dirs);
+  w12_csp_lp-measure = λ now. length now.policy - now.i;
+  w12_csp_seg = λ now. now.i ≤ length now.policy.now;
+  w12_csp_seg-measure = λ now. length now.policy - now.i;
+}
+
+abbrev pub w12_cors_allow_methods_mask_parse_kernel {𝓁} : w12_cors_allow_methods_mask_parse_kernel-given {𝓁, _}
+w12_cors_allow_methods_mask_parse_kernel = record {
+  w12_cm_lp = λ now. now.i ≤ length now.hdr.now;
+  w12_cm_lp-measure = λ now. length now.hdr - now.i;
+  w12_cm_tok = λ now. now.i ≤ length now.hdr.now;
+  w12_cm_tok-measure = λ now. length now.hdr - now.i;
+}
+
+abbrev pub w12_client_cert_sfv_byte_seq_encode_into {𝓁} : w12_client_cert_sfv_byte_seq_encode_into-given {𝓁, _}
+w12_client_cert_sfv_byte_seq_encode_into = record {
+  w12_cc_lp = λ now. (now.i ≤ length now.b64_der.now) × (now.pos ≤ length now.out.old);
+  w12_cc_lp-measure = λ now. length now.b64_der - now.i;
+}
+
+abbrev pub w12_auth_basic_credentials_encode_into {𝓁} : w12_auth_basic_credentials_encode_into-given {𝓁, _}
+w12_auth_basic_credentials_encode_into = record {
+  w12_bas_u = λ now. (now.i ≤ length now.user.now) × (now.pos ≤ length now.out.old);
+  w12_bas_u-measure = λ now. length now.user - now.i;
+  w12_bas_p = λ now. (now.j ≤ length now.pass.now) × (now.pos ≤ length now.out.old);
+  w12_bas_p-measure = λ now. length now.pass - now.j;
+}
+
+abbrev pub w12_http_sig_input_params_parse_kernel {𝓁} : w12_http_sig_input_params_parse_kernel-given {𝓁, _}
+w12_http_sig_input_params_parse_kernel = record {
+  w12_sip_lp = λ now. (now.i ≤ length now.wire.now) × (now.params ≤ now.max_params);
+  w12_sip_lp-measure = λ now. length now.wire - now.i;
+  w12_sip_k = λ now. now.i ≤ length now.wire.now;
+  w12_sip_k-measure = λ now. length now.wire - now.i;
+  w12_sip_v = λ now. now.i ≤ length now.wire.now;
+  w12_sip_v-measure = λ now. length now.wire - now.i;
+}
+
+abbrev pub w12_sha256_block_pad_into {𝓁} : w12_sha256_block_pad_into-given {𝓁, _}
+w12_sha256_block_pad_into = record {
+  w12_sha_cp = λ now. (now.i ≤ length now.msg.now) × (now.pos ≤ length now.out.old);
+  w12_sha_cp-measure = λ now. length now.msg - now.i;
+  w12_sha_z = λ now. now.pos ≤ now.zero_end;
+  w12_sha_z-measure = λ now. now.zero_end - now.pos;
+}
+
+abbrev pub w12_cors_origin_serialize_into {𝓁} : w12_cors_origin_serialize_into-given {𝓁, _}
+w12_cors_origin_serialize_into = record {
+  w12_co_s = λ now. (now.i ≤ length now.scheme.now) × (now.pos ≤ length now.out.old);
+  w12_co_s-measure = λ now. length now.scheme - now.i;
+  w12_co_h = λ now. (now.j ≤ length now.host.now) × (now.pos ≤ length now.out.old);
+  w12_co_h-measure = λ now. length now.host - now.j;
+}
+
+abbrev pub w12_csp_nonce_or_hash_source_validate_kernel {𝓁} : w12_csp_nonce_or_hash_source_validate_kernel-given {𝓁, _}
+w12_csp_nonce_or_hash_source_validate_kernel = record {
+  w12_cnh_lp = λ now. now.i ≤ now.end_idx;
+  w12_cnh_lp-measure = λ now. now.end_idx - now.i;
+}
+
+abbrev pub w12_hsts_header_parse_kernel {𝓁} : w12_hsts_header_parse_kernel-given {𝓁, _}
+w12_hsts_header_parse_kernel = record {
+  w12_hp_lp = λ now. now.i ≤ length now.hdr.now;
+  w12_hp_lp-measure = λ now. length now.hdr - now.i;
+  w12_hp_tok = λ now. now.i ≤ length now.hdr.now;
+  w12_hp_tok-measure = λ now. length now.hdr - now.i;
+  w12_hp_dig = λ now. now.i ≤ length now.hdr.now;
+  w12_hp_dig-measure = λ now. length now.hdr - now.i;
+}
+
+abbrev pub w12_cors_allow_headers_join_into {𝓁} : w12_cors_allow_headers_join_into-given {𝓁, _}
+w12_cors_allow_headers_join_into = record {
+  w12_chj_outer = λ now. (now.i ≤ length now.offs.now) × (now.pos ≤ length now.out.old);
+  w12_chj_outer-measure = λ now. length now.offs - now.i;
+  w12_chj_cp = λ now. (now.k ≤ now.hlen) × (now.pos ≤ length now.out.old);
+  w12_chj_cp-measure = λ now. now.hlen - now.k;
+}
+
+abbrev pub w12_client_cert_chain_scan_kernel {𝓁} : w12_client_cert_chain_scan_kernel-given {𝓁, _}
+w12_client_cert_chain_scan_kernel = record {
+  w12_ccc_lp = λ now. (now.i ≤ length now.hdr.now) × (now.certs ≤ now.max_certs);
+  w12_ccc_lp-measure = λ now. length now.hdr - now.i;
+  w12_ccc_b64 = λ now. now.i ≤ length now.hdr.now;
+  w12_ccc_b64-measure = λ now. length now.hdr - now.i;
+}
+
+abbrev pub w12_base64url_nopad_decode_into {𝓁} : w12_base64url_nopad_decode_into-given {𝓁, _}
+w12_base64url_nopad_decode_into = record {
+  w12_b64ud_lp = λ now. (now.i ≤ length now.src.now) × (now.pos ≤ length now.out.old);
+  w12_b64ud_lp-measure = λ now. length now.src - now.i;
 }

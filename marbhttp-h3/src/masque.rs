@@ -853,37 +853,59 @@ impl ConnectIpSession {
     pub fn apply_raw_capsule(&mut self, capsule_type: u64, value: &[u8]) -> Result<(), H3Error> {
         self.apply_capsule(&decode_ip_capsule_raw(capsule_type, value)?)
     }
-}
-macro_rules! connect_ip_fwd {
-    ($($doc:literal => $fn:ident($s:ident $(, $a:ident: $ty:ty)*) -> $ret:ty = $body:expr;)*) => {
-        impl ConnectIpSession { $(#[doc = $doc] #[inline] pub fn $fn(&self $(, $a: $ty)*) -> $ret { let $s = self; $body })* }
-    };
+    /// Returns the currently assigned IP prefixes for this tunnel.
+    #[inline]
+    pub fn assigned_addresses(&self) -> &[AssignedAddress] {
+        &self.assigned_addresses
+    }
+    /// Returns the peer's advertised [`IpAddressRange`] routes.
+    #[inline]
+    pub fn peer_routes(&self) -> &[IpAddressRange] {
+        &self.peer_routes
+    }
+    /// Returns the locally advertised [`IpAddressRange`] routes.
+    #[inline]
+    pub fn local_routes(&self) -> &[IpAddressRange] {
+        &self.local_routes
+    }
+    /// Returns any currently pending [`RequestedAddress`] entries.
+    #[inline]
+    pub fn pending_requests(&self) -> &[RequestedAddress] {
+        &self.pending_requests
+    }
+    /// Returns `true` if `ip` falls within any currently assigned IP prefix.
+    #[inline]
+    pub fn is_assigned(&self, ip: IpAddr) -> bool {
+        self.assigned_index.contains(ip)
+    }
+    /// Returns `true` if `(dst, ip_protocol)` is permitted by the peer's advertised routes.
+    #[inline]
+    pub fn is_route_permitted(&self, dst: IpAddr, ip_protocol: u8) -> bool {
+        self.peer_route_index.matches(dst, ip_protocol)
+    }
+    /// Validates an outbound IP packet against RFC 9484 header rules, assigned source addresses, and peer routes (failing closed when either list is empty).
+    #[inline]
+    pub fn validate_outbound_packet(&self, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
+        let info = validate_ip_packet(packet)?;
+        bail_if!(!self.is_assigned(info.src), IpPacketError::AddressNotAssigned);
+        bail_if!(!self.is_route_permitted(info.dst, info.ip_protocol), IpPacketError::RouteNotPermitted);
+        Ok(info)
+    }
+    /// Validates an inbound IP packet against RFC 9484 header rules and assigned destination addresses (failing closed when no address is assigned).
+    #[inline]
+    pub fn validate_inbound_packet(&self, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> {
+        let info = validate_ip_packet(packet)?;
+        bail_if!(!self.is_assigned(info.dst), IpPacketError::AddressNotAssigned);
+        Ok(info)
+    }
+    /// Validates a tunneled ICMPv4/ICMPv6 error packet against this session's assigned addresses and peer routes.
+    #[inline]
+    pub fn validate_icmp_error(&self, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> {
+        validate_tunneled_icmp_error(packet, &self.assigned_addresses, &self.peer_routes)
+    }
 }
 pub(crate) fn encode_masque_wire(mut encode: impl FnMut(&mut dyn marbhttp_header_secure::ByteSink) -> Result<usize, H3Error>) -> Result<marbhttp_header_secure::binary_http::StageBuf, H3Error> {
     let mut wire = marbhttp_header_secure::binary_http::StageBuf::new(0);
     encode(&mut wire)?;
     Ok(wire)
-}
-connect_ip_fwd! {
-    "Returns the currently assigned IP prefixes for this tunnel." => assigned_addresses(s) -> &[AssignedAddress] = &s.assigned_addresses;
-    "Returns the peer's advertised [`IpAddressRange`] routes." => peer_routes(s) -> &[IpAddressRange] = &s.peer_routes;
-    "Returns the locally advertised [`IpAddressRange`] routes." => local_routes(s) -> &[IpAddressRange] = &s.local_routes;
-    "Returns any currently pending [`RequestedAddress`] entries." => pending_requests(s) -> &[RequestedAddress] = &s.pending_requests;
-    "Returns `true` if `ip` falls within any currently assigned IP prefix." => is_assigned(s, ip: IpAddr) -> bool = s.assigned_index.contains(ip);
-    "Returns `true` if `(dst, ip_protocol)` is permitted by the peer's advertised routes." => is_route_permitted(s, dst: IpAddr, ip_protocol: u8) -> bool = s.peer_route_index.matches(dst, ip_protocol);
-    "Validates an outbound IP packet against RFC 9484 header rules, assigned source addresses, and peer routes (failing closed when either list is empty)."
-        => validate_outbound_packet(s, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> = {
-            let info = validate_ip_packet(packet)?;
-            bail_if!(!s.is_assigned(info.src), IpPacketError::AddressNotAssigned);
-            bail_if!(!s.is_route_permitted(info.dst, info.ip_protocol), IpPacketError::RouteNotPermitted);
-            Ok(info)
-        };
-    "Validates an inbound IP packet against RFC 9484 header rules and assigned destination addresses (failing closed when no address is assigned)."
-        => validate_inbound_packet(s, packet: &[u8]) -> Result<IpPacketInfo, IpPacketError> = {
-            let info = validate_ip_packet(packet)?;
-            bail_if!(!s.is_assigned(info.dst), IpPacketError::AddressNotAssigned);
-            Ok(info)
-        };
-    "Validates a tunneled ICMPv4/ICMPv6 error packet against this session's assigned addresses and peer routes."
-        => validate_icmp_error(s, packet: &[u8]) -> Result<IcmpErrorInfo, IpPacketError> = validate_tunneled_icmp_error(packet, &s.assigned_addresses, &s.peer_routes);
 }

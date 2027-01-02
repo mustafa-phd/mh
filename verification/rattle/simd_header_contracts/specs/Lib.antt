@@ -301,3 +301,113 @@ simd_f9_lsc_get_bytes_spec used cap = leb used cap
 
 abbrev pub simd_f9_lsc_get_hdrs_spec : ℕ → ℕ → Bool
 simd_f9_lsc_get_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub w12_simd_fused_pack_unpack_status_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_simd_fused_pack_unpack_status_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_path_scan_swar_tail_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_simd_path_scan_swar_tail_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_dispatch_tier_cap_select_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_simd_dispatch_tier_cap_select_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_ctl_vchar_lane32_scan_exec_spec : ℕ → ℕ → Bool
+w12_simd_ctl_vchar_lane32_scan_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_ascii_lower_vector_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12_simd_ascii_lower_vector_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_colon_crlf_mask_stride16_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_simd_colon_crlf_mask_stride16_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_ows_trim_bounds_copy_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12_simd_ows_trim_bounds_copy_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_tchar_batch_classify_exec_spec : ℕ → ℕ → Bool
+w12_simd_tchar_batch_classify_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_neon_sve2_feature_probe_exec_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+w12_simd_neon_sve2_feature_probe_exec_spec a0 a1 a2 a3 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_response_status_line_fast_parse_exec_spec : ℕ → ℕ → Bool
+w12_simd_response_status_line_fast_parse_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_request_line_method_version_scan_exec_spec : ℕ → ℕ → Bool
+w12_simd_request_line_method_version_scan_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_header_block_span_offsets_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12_simd_header_block_span_offsets_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_header_name_eq_ci_stride8_exec_spec : ℕ → ℕ → ℕ → Bool
+w12_simd_header_name_eq_ci_stride8_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12_simd_batch_zero_copy_value_scrub_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12_simd_batch_zero_copy_value_scrub_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+abbrev pub w12f_simd_find_first_crlf_swar8_exec_spec : ℕ → ℕ → Bool
+w12f_simd_find_first_crlf_swar8_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_find_double_crlf_eoh_exec_spec : ℕ → ℕ → Bool
+w12f_simd_find_double_crlf_eoh_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_colon_first_position_stride16_exec_spec : ℕ → ℕ → Bool
+w12f_simd_colon_first_position_stride16_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_cached_features_init_gate_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_simd_cached_features_init_gate_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_ascii_digit_run_parse_exec_spec : ℕ → ℕ → Bool
+w12f_simd_ascii_digit_run_parse_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_non_ascii_highbit_lane16_exec_spec : ℕ → ℕ → Bool
+w12f_simd_non_ascii_highbit_lane16_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_copy_header_name_lower_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12f_simd_copy_header_name_lower_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_hex_lower_encode_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12f_simd_hex_lower_encode_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_space_collapse_value_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12f_simd_space_collapse_value_into_slice_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_set_tier_cap_clamp_audit_exec_spec : ℕ → ℕ → ℕ → Bool
+w12f_simd_set_tier_cap_clamp_audit_exec_spec a0 a1 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_path_stop_mask_classify_exec_spec : ℕ → ℕ → Bool
+w12f_simd_path_stop_mask_classify_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_fused_error_code_decode_exec_spec : ℕ → ℕ → Bool
+w12f_simd_fused_error_code_decode_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_header_line_count_and_max_len_exec_spec : ℕ → ℕ → Bool
+w12f_simd_header_line_count_and_max_len_exec_spec a0 out = leb out 18446744073709551615
+
+
+abbrev pub w12f_simd_token_prefix_copy_until_delim_into_slice_spec : ℕ → ℕ → ℕ → Bool
+w12f_simd_token_prefix_copy_until_delim_into_slice_spec a0 a1 out = leb out 18446744073709551615

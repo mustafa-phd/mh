@@ -65,30 +65,22 @@ macro_rules! impl_head_map_methods {
                 fn typed_get_combined['a, H: CombinableTypedHeader<'a>](&'a self) -> Option<Result<H, H::DecodeError>> = self.headers.typed_get_combined();
 "Decodes and combines all values for [`CombinableTypedHeader`] `H`, returning `Ok(None)` if absent." =>
                 fn typed_try_get_combined['a, H: CombinableTypedHeader<'a>](&'a self) -> Result<Option<H>, H::DecodeError> = self.headers.typed_try_get_combined();
-#[inline(always)] const version(&self) -> u8 => self.version, "Returns the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
-#[inline(always)] const headers(&self) -> &HeaderMap => &self.headers, "Returns a shared reference to the [`HeaderMap`].";
-}
-            #[doc = "Returns a mutable reference to the [`HeaderMap`]."]
-            #[inline(always)]
-            pub const fn headers_mut(&mut self) -> &mut HeaderMap {
-                &mut self.headers
-            }
-            crate::pub_getters! {
-                "Consumes this builder and returns the owned [`HeaderMap`]." => into_headers(self) -> HeaderMap = self.headers;
-            }
-            #[doc = "Strips RFC 9110 §7.6.1 hop-by-hop headers in place."]
-            #[inline]
-            pub fn sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) {
-                sanitize_hop_by_hop(&mut self.headers, keep_te_trailers)
-            }
-            crate::pub_getters! {
-                #[inline(always)] const extensions(&self) -> &Extensions => &self.extensions, "Returns a shared reference to the [`Extensions`] type map.";
-            }
-            #[doc = "Returns a mutable reference to the [`Extensions`] type map."]
-            #[inline(always)]
-            pub const fn extensions_mut(&mut self) -> &mut Extensions {
-                &mut self.extensions
-            }
+            #[inline(always)] const version(&self) -> u8 => self.version, "Returns the HTTP/1.x minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
+            #[inline(always)] const headers(&self) -> &HeaderMap => &self.headers, "Returns a shared reference to the [`HeaderMap`].";
+            "Consumes this builder and returns the owned [`HeaderMap`]." => into_headers(self) -> HeaderMap = self.headers;
+            "Strips RFC 9110 §7.6.1 hop-by-hop headers in place." => sanitize_hop_by_hop(&mut self, keep_te_trailers: bool) -> () = sanitize_hop_by_hop(&mut self.headers, keep_te_trailers);
+            #[inline(always)] const extensions(&self) -> &Extensions => &self.extensions, "Returns a shared reference to the [`Extensions`] type map.";
+        }
+        #[doc = "Returns a mutable reference to the [`HeaderMap`]."]
+        #[inline(always)]
+        pub const fn headers_mut(&mut self) -> &mut HeaderMap {
+            &mut self.headers
+        }
+        #[doc = "Returns a mutable reference to the [`Extensions`] type map."]
+        #[inline(always)]
+        pub const fn extensions_mut(&mut self) -> &mut Extensions {
+            &mut self.extensions
+        }
             #[doc = "Replaces the underlying [`HeaderMap`]."]
             #[inline]
             pub fn with_headers(mut self, headers: HeaderMap) -> Self {
@@ -331,10 +323,10 @@ impl RequestHead {
     pub fn sanitize_redirect(&mut self, from_uri: &[u8], to_uri: &[u8]) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> {
         crate::redirect::sanitize_redirect_headers(&mut self.headers, from_uri, to_uri)
     }
-    #[doc = "Strips sensitive headers on redirect from `from_uri` to `to_uri` according to `config`."]
-    #[inline]
-    pub fn sanitize_redirect_with_config(&mut self, from_uri: &[u8], to_uri: &[u8], config: &crate::redirect::RedirectSanitizeConfig) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> {
-        crate::redirect::sanitize_redirect_headers_with_config(&mut self.headers, from_uri, to_uri, config)
+    crate::pub_getters! {
+        "Strips sensitive headers on redirect from `from_uri` to `to_uri` according to `config`." =>
+            sanitize_redirect_with_config(&mut self, from_uri: &[u8], to_uri: &[u8], config: &crate::redirect::RedirectSanitizeConfig) -> Result<crate::redirect::RedirectRelation, crate::redirect::RedirectError> =
+                crate::redirect::sanitize_redirect_headers_with_config(&mut self.headers, from_uri, to_uri, config);
     }
     #[doc = "Validates against `cfg` and encodes this HTTP/1.x request head into `out` atomically."]
     #[inline]
@@ -433,9 +425,7 @@ fn visit_h2_h3_regular_headers<E>(headers: &HeaderMap, skip_host: bool, keep_te_
             crate::cont_if!(is_hop_by_hop_known(kh) || (nominated_known != 0 && (nominated_known & (1u128 << kh.index())) != 0));
             emit(name, value, sensitive)?;
         } else {
-            if (check_custom_hop && (eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection"))) || (has_nominated_custom && is_custom_connection_nominated(headers, name)) {
-                continue;
-            }
+            crate::cont_if!((check_custom_hop && (eq_ascii_ci_fast(name, b"keep-alive") || eq_ascii_ci_fast(name, b"proxy-connection"))) || (has_nominated_custom && is_custom_connection_nominated(headers, name)));
             if all_custom_lower {
                 emit(name, value, sensitive)?;
             } else {
@@ -475,13 +465,10 @@ impl ResponseHead {
     }
     impl_head_map_methods!("response");
     crate::pub_getters! {
-    #[inline(always)] const status(&self) -> u16 => self.status, "Returns the numeric HTTP status code (`100..=599`).";
-    #[inline(always)] const reason(&self) -> &'static str => canonical_reason(self.status), "Returns the canonical RFC 9110 reason phrase for [`Self::status`].";
-    }
-    #[doc = "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place."]
-    #[inline]
-    pub fn apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> {
-        preset.apply_to_header_map(&mut self.headers)
+        #[inline(always)] const status(&self) -> u16 => self.status, "Returns the numeric HTTP status code (`100..=599`).";
+        #[inline(always)] const reason(&self) -> &'static str => canonical_reason(self.status), "Returns the canonical RFC 9110 reason phrase for [`Self::status`].";
+        "Applies a [`crate::browser_sec::HardenedResponseHeaders`] preset to this response head in place." =>
+            apply_hardened_headers(&mut self, preset: &crate::browser_sec::HardenedResponseHeaders<'_>) -> Result<(), SecureError> = preset.apply_to_header_map(&mut self.headers);
     }
     #[doc = "Atomically validates and updates the numeric HTTP status code (`100..=599`)."]
     #[inline]

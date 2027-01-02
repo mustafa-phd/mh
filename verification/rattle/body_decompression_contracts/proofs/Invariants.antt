@@ -93,6 +93,11 @@ from Rattle.body_decompression_contracts.crate.given use
     streaming_window_slide_history_loop-given
 from Rattle.body_decompression_contracts.specs use sum_chunks_bounded, sum_chunks_go
 from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌<◌, ◌≤◌
+from Rattle.body_decompression_contracts.crate.given use
+    w12_zstd_fse_norm_table_validate_kernel-given, w12_zstd_rle_block_expand_into-given,
+    w12_brotli_lz77_ring_copy_into-given, w12_gzip_header_parse_kernel-given,
+    w12_content_encoding_stack_parse_kernel-given, w12_accept_encoding_qvalue_select_kernel-given,
+    w12_use_as_dict_sfv_encode_into-given, w12_avail_dict_sfv_encode_into-given
 
 abbrev pub validate_decompressed_chunk_stream {𝓁} : validate_decompressed_chunk_stream-given {𝓁, _}
 validate_decompressed_chunk_stream = record {
@@ -876,4 +881,58 @@ abbrev pub dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop {𝓁} : dec_f9_zstd_xx
 dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub w12_zstd_fse_norm_table_validate_kernel {𝓁} : w12_zstd_fse_norm_table_validate_kernel-given {𝓁, _}
+w12_zstd_fse_norm_table_validate_kernel = record {
+  w12_fse_sum = λ now. (now.i ≤ length now.probs.now) × (now.acc ≤ now.table_size);
+  w12_fse_sum-measure = λ now. length now.probs - now.i;
+}
+
+abbrev pub w12_zstd_rle_block_expand_into {𝓁} : w12_zstd_rle_block_expand_into-given {𝓁, _}
+w12_zstd_rle_block_expand_into = record {
+  w12_rle_fill = λ now. (now.i ≤ now.regen_size) × (now.pos ≤ length now.out.old);
+  w12_rle_fill-measure = λ now. now.regen_size - now.i;
+}
+
+abbrev pub w12_brotli_lz77_ring_copy_into {𝓁} : w12_brotli_lz77_ring_copy_into-given {𝓁, _}
+w12_brotli_lz77_ring_copy_into = record {
+  w12_brlz_cp = λ now. (now.k ≤ now.match_len) × (now.pos ≤ length now.out.old);
+  w12_brlz_cp-measure = λ now. now.match_len - now.k;
+}
+
+abbrev pub w12_gzip_header_parse_kernel {𝓁} : w12_gzip_header_parse_kernel-given {𝓁, _}
+w12_gzip_header_parse_kernel = record {
+  w12_gz_fname = λ now. now.pos ≤ now.cap_end;
+  w12_gz_fname-measure = λ now. now.cap_end - now.pos;
+  w12_gz_fcomm = λ now. now.pos ≤ now.cap_end;
+  w12_gz_fcomm-measure = λ now. now.cap_end - now.pos;
+}
+
+abbrev pub w12_content_encoding_stack_parse_kernel {𝓁} : w12_content_encoding_stack_parse_kernel-given {𝓁, _}
+w12_content_encoding_stack_parse_kernel = record {
+  w12_ce_scan = λ now. (now.i ≤ length now.hdr.now) × (now.depth ≤ now.max_depth);
+  w12_ce_scan-measure = λ now. length now.hdr - now.i;
+  w12_ce_tok = λ now. now.i ≤ length now.hdr.now;
+  w12_ce_tok-measure = λ now. length now.hdr - now.i;
+}
+
+abbrev pub w12_accept_encoding_qvalue_select_kernel {𝓁} : w12_accept_encoding_qvalue_select_kernel-given {𝓁, _}
+w12_accept_encoding_qvalue_select_kernel = record {
+  w12_ae_lp = λ now. (now.i ≤ length now.codecs.now) × (now.best_q ≤ 1000);
+  w12_ae_lp-measure = λ now. length now.codecs - now.i;
+}
+
+abbrev pub w12_use_as_dict_sfv_encode_into {𝓁} : w12_use_as_dict_sfv_encode_into-given {𝓁, _}
+w12_use_as_dict_sfv_encode_into = record {
+  w12_uad_m = λ now. (now.i ≤ length now.pattern.now) × (now.pos ≤ length now.out.old);
+  w12_uad_m-measure = λ now. length now.pattern - now.i;
+  w12_uad_id = λ now. (now.j ≤ length now.dict_id.now) × (now.pos ≤ length now.out.old);
+  w12_uad_id-measure = λ now. length now.dict_id - now.j;
+}
+
+abbrev pub w12_avail_dict_sfv_encode_into {𝓁} : w12_avail_dict_sfv_encode_into-given {𝓁, _}
+w12_avail_dict_sfv_encode_into = record {
+  w12_avd_cp = λ now. (now.i ≤ length now.b64_hash.now) × (now.pos ≤ length now.out.old);
+  w12_avd_cp-measure = λ now. length now.b64_hash - now.i;
 }

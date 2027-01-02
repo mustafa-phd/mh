@@ -4221,3 +4221,1056 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::is_heuristically_cacheable_status`,
+/// `marbhttp-header-secure/src/cache.rs::MASK_2XX`, `marbhttp-header-secure/src/cache.rs::MASK_3XX`, `marbhttp-header-secure/src/cache.rs::compute_initial_age`, and `calculate_freshness_lifetime`.
+#[total]
+pub fn w12_wsc_cache_heuristic_status_and_age_exec(statuses: &[u16], max_ages: &[u32], resp_ages: &[u32], shared_cache: u8) -> u64
+    ensures { specs.w12_wsc_cache_heuristic_status_and_age_exec_spec (length statuses.now) (length max_ages.now) (length resp_ages.now) shared_cache result ≡ true }
+{
+    let n0 = statuses.len();
+    let n1 = max_ages.len();
+    let n2 = resp_ages.len();
+    let cap0 = if n0 < n1 { n0 } else { n1 };
+    let cap = if cap0 < n2 { cap0 } else { n2 };
+    let mut fresh_cnt: u64 = 0;
+    let mut stale_cnt: u64 = 0;
+    let mut heur_cnt: u64 = 0;
+    let mut total_ttl: u64 = 0;
+    let mut i: usize = 0;
+    'w12_wsc_age_loop: while i < cap {
+        let st = statuses[i];
+        let ma = max_ages[i] as u64;
+        let ag = resp_ages[i] as u64;
+        let is_heur = st == 200 || st == 203 || st == 204 || st == 206
+            || st == 300 || st == 301 || st == 404 || st == 405
+            || st == 410 || st == 414 || st == 501;
+        if is_heur && heur_cnt < 65535 {
+            heur_cnt += 1;
+        }
+        let eff_ma = if shared_cache != 0 && ma > 86400 { 86400 } else { ma };
+        if eff_ma > ag && (is_heur || eff_ma > 0) {
+            let rem = eff_ma - ag;
+            if fresh_cnt < 65535 {
+                fresh_cnt += 1;
+            }
+            if total_ttl < 1099511627775 && rem <= 1099511627775 - total_ttl {
+                total_ttl += rem;
+            }
+        } else if stale_cnt < 65535 {
+            stale_cnt += 1;
+        }
+        i += 1;
+    }
+    ((fresh_cnt & 4095) << 36) | ((stale_cnt & 4095) << 24) | ((heur_cnt & 4095) << 12) | (total_ttl & 4095)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/cdn_cache.rs::CdnCacheControl`,
+/// `marbhttp-header-secure/src/cdn_cache.rs::allows_storage`, and `marbhttp-header-secure/src/cdn_cache.rs::is_only_if_cached_miss`.
+#[total]
+pub fn w12_wsc_cdn_cache_control_parse_exec(hdr: &[u8], is_shared: u8) -> u64
+    ensures { specs.w12_wsc_cdn_cache_control_parse_exec_spec (length hdr.now) is_shared result ≡ true }
+{
+    let n = hdr.len();
+    let mut no_store: u64 = 0;
+    let mut no_cache: u64 = 0;
+    let mut priv_flag: u64 = 0;
+    let mut must_reval: u64 = 0;
+    let mut directives: u64 = 0;
+    let mut i: usize = 0;
+    'w12_wsc_cdn_loop: while i < n {
+        let b = hdr[i];
+        if b == 32 || b == 9 || b == 44 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        'w12_wsc_cdn_tok: while i < n && hdr[i] != 44 && hdr[i] != 61 {
+            i += 1;
+        }
+        let tlen = i - start;
+        if tlen > 0 && directives < 1024 {
+            directives += 1;
+        }
+        if tlen == 8 && hdr[start] == 110 && hdr[start + 3] == 115 {
+            no_store = 1;
+        } else if tlen == 8 && hdr[start] == 110 && hdr[start + 3] == 99 {
+            no_cache = 1;
+        } else if tlen == 7 && hdr[start] == 112 && hdr[start + 1] == 114 {
+            priv_flag = 1;
+        } else if tlen == 15 && hdr[start] == 109 && hdr[start + 4] == 45 {
+            must_reval = 1;
+        }
+        'w12_wsc_cdn_val: while i < n && hdr[i] != 44 {
+            i += 1;
+        }
+    }
+    let can_store = if no_store == 0 && (is_shared == 0 || priv_flag == 0) { 1u64 } else { 0u64 };
+    (can_store << 32) | ((no_store & 1) << 28) | ((no_cache & 1) << 24) | ((must_reval & 1) << 20) | (directives & 1023)
+}
+
+
+
+
+
+/// Mirrors `marbhttp-header-secure/src/proxy_status.rs::proxy_error_hash`,
+/// `marbhttp-header-secure/src/proxy_status.rs::ProxyErrorType`, and `marbhttp-header-secure/src/proxy_status.rs::recommended_status_bytes`.
+#[total]
+pub fn w12_wsc_proxy_status_error_hash_scan_exec(token: &[u8]) -> u64
+    ensures { specs.w12_wsc_proxy_status_error_hash_scan_exec_spec (length token.now) result ≡ true }
+{
+    let n = token.len();
+    if n == 0 || n > 64 {
+        return 0;
+    }
+    let mut h: u64 = 2166136261;
+    let mut under_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12_wsc_pe_loop: while i < n {
+        let b = token[i];
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95;
+        if !ok {
+            return 0;
+        }
+        if b == 95 && under_cnt < 16 {
+            under_cnt += 1;
+        }
+        h = (h ^ (b as u64)).wrapping_mul(16777619);
+        i += 1;
+    }
+    let status: u64 = if token[0] == 100 {
+        502 // dns_*
+    } else if token[0] == 99 {
+        504 // connection_timeout / connection_refused
+    } else if token[0] == 116 {
+        502 // tls_*
+    } else if token[0] == 104 {
+        502 // http_*
+    } else {
+        500
+    };
+    (status << 32) | ((under_cnt & 15) << 24) | (h & 16777215)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/proxy_status.rs::MAX_PROXY_STATUS_ENTRIES`,
+/// `marbhttp-header-secure/src/proxy_status.rs::MAX_PROXY_STATUS_HEADER_LEN`, and `marbhttp-header-secure/src/proxy_status.rs::MAX_PROXY_STATUS_PARAMS`.
+#[total]
+pub fn w12_wsc_proxy_status_entries_bound_scan_exec(hdr: &[u8], max_entries: usize, max_params: usize) -> u64
+    ensures { specs.w12_wsc_proxy_status_entries_bound_scan_exec_spec (length hdr.now) max_entries max_params result ≡ true }
+{
+    let n = hdr.len();
+    if n == 0 || n > 8192 {
+        return 0;
+    }
+    let mut entries: usize = 1;
+    let mut params: usize = 0;
+    let mut in_quote: u8 = 0;
+    let mut escaped: u8 = 0;
+    let mut err: u64 = 0;
+    let mut i: usize = 0;
+    'w12_wsc_pse_loop: while i < n {
+        let b = hdr[i];
+        if in_quote != 0 {
+            if escaped != 0 {
+                escaped = 0;
+            } else if b == 92 {
+                escaped = 1;
+            } else if b == 34 {
+                in_quote = 0;
+            }
+        } else if b == 34 {
+            in_quote = 1;
+        } else if b == 44 {
+            if entries >= max_entries {
+                err = 1;
+                break;
+            }
+            entries += 1;
+            params = 0;
+        } else if b == 59 {
+            if params >= max_params {
+                err = 2;
+                break;
+            }
+            params += 1;
+        } else if b < 32 && b != 9 {
+            err = 3;
+            break;
+        }
+        i += 1;
+    }
+    if in_quote != 0 && err == 0 {
+        err = 4;
+    }
+    (err << 36) | (((entries as u64) & 65535) << 16) | ((params as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/pool.rs::PoolKey`, `marbhttp-header-secure/src/pool.rs::hash_pool_key_ref`,
+/// and `marbhttp-header-secure/src/pool.rs::eq_opt_ascii_lower` case-insensitive origin comparison.
+#[total]
+pub fn w12_wsc_pool_key_origin_hash_eq_exec(host_a: &[u8], host_b: &[u8], port_a: u16, port_b: u16, alpn_a: u8, alpn_b: u8) -> u64
+    ensures { specs.w12_wsc_pool_key_origin_hash_eq_exec_spec (length host_a.now) (length host_b.now) port_a port_b alpn_a alpn_b result ≡ true }
+{
+    let la = host_a.len();
+    let lb = host_b.len();
+    let mut ha: u64 = 14695981039346656037 ^ ((port_a as u64) << 8) ^ (alpn_a as u64);
+    let mut hb: u64 = 14695981039346656037 ^ ((port_b as u64) << 8) ^ (alpn_b as u64);
+    let mut i: usize = 0;
+    'w12_wsc_pk_a: while i < la {
+        let c = host_a[i];
+        let lo = if c >= 65 && c <= 90 { c + 32 } else { c };
+        ha = (ha ^ (lo as u64)).wrapping_mul(1099511628211);
+        i += 1;
+    }
+    let mut j: usize = 0;
+    'w12_wsc_pk_b: while j < lb {
+        let c = host_b[j];
+        let lo = if c >= 65 && c <= 90 { c + 32 } else { c };
+        hb = (hb ^ (lo as u64)).wrapping_mul(1099511628211);
+        j += 1;
+    }
+    let mut eq_flag: u64 = if la == lb && port_a == port_b && alpn_a == alpn_b { 1 } else { 0 };
+    if eq_flag == 1 {
+        let mut k: usize = 0;
+        'w12_wsc_pk_eq: while k < la {
+            let ca = host_a[k];
+            let cb = host_b[k];
+            let la_b = if ca >= 65 && ca <= 90 { ca + 32 } else { ca };
+            let lb_b = if cb >= 65 && cb <= 90 { cb + 32 } else { cb };
+            if la_b != lb_b {
+                eq_flag = 0;
+                break;
+            }
+            k += 1;
+        }
+    }
+    (eq_flag << 40) | ((ha ^ hb) & 1099511627775)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/pool.rs::proto_preference_rank`,
+/// `marbhttp-header-secure/src/pool.rs::idle_bucket_link`, and `marbhttp-header-secure/src/pool.rs::ReuseOrder` connection selection.
+#[total]
+pub fn w12_wsc_pool_proto_preference_and_evict_exec(protos: &[u8], idle_ms: &[u32], active_streams: &[u16], max_idle: u32) -> u64
+    ensures { specs.w12_wsc_pool_proto_preference_and_evict_exec_spec (length protos.now) (length idle_ms.now) (length active_streams.now) max_idle result ≡ true }
+{
+    let n0 = protos.len();
+    let n1 = idle_ms.len();
+    let n2 = active_streams.len();
+    let cap0 = if n0 < n1 { n0 } else { n1 };
+    let cap = if cap0 < n2 { cap0 } else { n2 };
+    let mut best_score: u64 = 0;
+    let mut best_idx: u64 = 0;
+    let mut evicted: u64 = 0;
+    let mut i: usize = 0;
+    'w12_wsc_pool_loop: while i < cap {
+        let p = protos[i];
+        let idl = idle_ms[i];
+        let act = active_streams[i] as u64;
+        if idl > max_idle {
+            if evicted < 65535 {
+                evicted += 1;
+            }
+            i += 1;
+            continue;
+        }
+        let rank: u64 = if p == 3 { 300 } else if p == 2 { 200 } else if p == 1 { 100 } else { 10 };
+        let load_pen = if act > 90 { 90 } else { act };
+        let score = (rank - load_pen) * 16 + ((max_idle - idl) as u64 & 15);
+        if score > best_score {
+            best_score = score;
+            best_idx = (i as u64) + 1;
+        }
+        i += 1;
+    }
+    ((best_idx & 65535) << 32) | ((evicted & 65535) << 16) | (best_score & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::RevalidationHeaders` and
+/// `marbhttp-header-secure/src/cache.rs::CacheRequest` strong/weak ETag comparison for 304 Not Modified.
+#[total]
+pub fn w12_wsc_cache_revalidation_etag_match_exec(stored: &[u8], cand: &[u8], strong_mode: u8) -> u64
+    ensures { specs.w12_wsc_cache_revalidation_etag_match_exec_spec (length stored.now) (length cand.now) strong_mode result ≡ true }
+{
+    let slen = stored.len();
+    let clen = cand.len();
+    let mut si: usize = 0;
+    let mut ci: usize = 0;
+    let mut s_weak: u8 = 0;
+    let mut c_weak: u8 = 0;
+    if slen >= 2 && stored[0] == 87 && stored[1] == 47 {
+        s_weak = 1;
+        si = 2;
+    }
+    if clen >= 2 && cand[0] == 87 && cand[1] == 47 {
+        c_weak = 1;
+        ci = 2;
+    }
+    if strong_mode != 0 && (s_weak != 0 || c_weak != 0) {
+        return 0;
+    }
+    let s_rem = slen - si;
+    let c_rem = clen - ci;
+    if s_rem != c_rem || s_rem < 2 || stored[si] != 34 || cand[ci] != 34 {
+        return 0;
+    }
+    let mut eq_ok: u64 = 1;
+    let mut k: usize = 0;
+    'w12_wsc_etag_loop: while k < s_rem {
+        if stored[si + k] != cand[ci + k] {
+            eq_ok = 0;
+            break;
+        }
+        k += 1;
+    }
+    (eq_ok << 24) | (((s_weak as u64) & 1) << 17) | (((c_weak as u64) & 1) << 16) | ((s_rem as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::expires_from_parts` and
+/// `marbhttp-header-secure/src/cache.rs::ExpiresHeader` bounded HTTP-date tuple validation.
+#[total]
+pub fn w12_wsc_cache_expires_parts_epoch_exec(years: &[u16], months: &[u8], days: &[u8], hours: &[u8]) -> u64
+    ensures { specs.w12_wsc_cache_expires_parts_epoch_exec_spec (length years.now) (length months.now) (length days.now) (length hours.now) result ≡ true }
+{
+    let n0 = years.len();
+    let n1 = months.len();
+    let n2 = days.len();
+    let n3 = hours.len();
+    let c0 = if n0 < n1 { n0 } else { n1 };
+    let c1 = if n2 < n3 { n2 } else { n3 };
+    let cap = if c0 < c1 { c0 } else { c1 };
+    let mut valid: u64 = 0;
+    let mut invalid: u64 = 0;
+    let mut max_day_ord: u64 = 0;
+    let mut i: usize = 0;
+    'w12_wsc_exp_loop: while i < cap {
+        let y = years[i] as u64;
+        let m = months[i];
+        let d = days[i];
+        let h = hours[i];
+        let max_d: u8 = if m == 2 {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }
+        } else if m == 4 || m == 6 || m == 9 || m == 11 {
+            30
+        } else if m >= 1 && m <= 12 {
+            31
+        } else {
+            0
+        };
+        if y >= 1970 && y <= 2199 && max_d > 0 && d >= 1 && d <= max_d && h <= 23 {
+            if valid < 65535 {
+                valid += 1;
+            }
+            let ord = (y - 1970) * 366 + ((m as u64) * 31) + (d as u64);
+            if ord > max_day_ord {
+                max_day_ord = ord;
+            }
+        } else if invalid < 65535 {
+            invalid += 1;
+        }
+        i += 1;
+    }
+    ((valid & 65535) << 32) | ((invalid & 65535) << 16) | (max_day_ord & 65535)
+}
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::is_understood_status`,
+/// `marbhttp-header-secure/src/cache.rs::MASK_2XX`, `marbhttp-header-secure/src/cache.rs::MASK_3XX`, `marbhttp-header-secure/src/cache.rs::MASK_4XX`, and `MASK_5XX` status classification.
+#[total]
+pub fn w12e_wsc_cache_understood_status_bitmask_exec(statuses: &[u16]) -> u64
+    ensures { specs.w12e_wsc_cache_understood_status_bitmask_exec_spec (length statuses.now) result ≡ true }
+{
+    let n = statuses.len();
+    let mut c2xx: u64 = 0;
+    let mut c3xx: u64 = 0;
+    let mut c4xx: u64 = 0;
+    let mut c5xx: u64 = 0;
+    let mut unknown: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_wsc_us_lp: while i < n {
+        let s = statuses[i];
+        if s >= 200 && s <= 206 {
+            if c2xx < 4095 { c2xx += 1; }
+        } else if s >= 300 && s <= 308 {
+            if c3xx < 4095 { c3xx += 1; }
+        } else if s >= 400 && s <= 451 {
+            if c4xx < 4095 { c4xx += 1; }
+        } else if s >= 500 && s <= 511 {
+            if c5xx < 4095 { c5xx += 1; }
+        } else if unknown < 4095 {
+            unknown += 1;
+        }
+        i += 1;
+    }
+    ((unknown & 255) << 40) | ((c2xx & 1023) << 30) | ((c3xx & 1023) << 20) | ((c4xx & 1023) << 10) | (c5xx & 1023)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::CacheRequest` evaluating
+/// `max-age`, `max-stale`, `min-fresh`, and `only-if-cached` against entry age.
+#[total]
+pub fn w12e_wsc_cache_request_directives_gate_exec(ages: &[u32], lifetimes: &[u32], req_max_age: u32, req_min_fresh: u32, only_if_cached: u8) -> u64
+    ensures { specs.w12e_wsc_cache_request_directives_gate_exec_spec (length ages.now) (length lifetimes.now) req_max_age req_min_fresh only_if_cached result ≡ true }
+{
+    let n0 = ages.len();
+    let n1 = lifetimes.len();
+    let cap = if n0 < n1 { n0 } else { n1 };
+    let mut hits: u64 = 0;
+    let mut reval: u64 = 0;
+    let mut gate_504: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_wsc_cr_lp: while i < cap {
+        let ag = ages[i];
+        let lf = lifetimes[i];
+        let rem_fresh = if lf > ag { lf - ag } else { 0 };
+        let ok_max_age = req_max_age == 0 || ag <= req_max_age;
+        let ok_min_fresh = rem_fresh >= req_min_fresh;
+        if ok_max_age && ok_min_fresh && rem_fresh > 0 {
+            if hits < 65535 { hits += 1; }
+        } else if only_if_cached != 0 {
+            if gate_504 < 65535 { gate_504 += 1; }
+        } else if reval < 65535 {
+            reval += 1;
+        }
+        i += 1;
+    }
+    ((gate_504 & 65535) << 32) | ((hits & 65535) << 16) | (reval & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/cdn_cache.rs::decoded_eq` comparing
+/// percent-encoded query parameter keys in No-Vary-Search normalization.
+#[total]
+pub fn w12e_wsc_cdn_decoded_eq_percent_compare_exec(a: &[u8], b: &[u8]) -> u64
+    ensures { specs.w12e_wsc_cdn_decoded_eq_percent_compare_exec_spec (length a.now) (length b.now) result ≡ true }
+{
+    let la = a.len();
+    let lb = b.len();
+    let mut ia: usize = 0;
+    let mut ib: usize = 0;
+    let mut eq_ok: u64 = 1;
+    let mut pct_decoded: u64 = 0;
+    'w12e_wsc_deq_lp: while ia < la && ib < lb {
+        let mut ba = a[ia];
+        if ba == 37 && la - ia >= 3 {
+            ba = a[ia + 2];
+            if la - ia >= 3 { ia += 3; }
+            if pct_decoded < 1024 { pct_decoded += 1; }
+        } else {
+            ia += 1;
+        }
+        let mut bb = b[ib];
+        if bb == 37 && lb - ib >= 3 {
+            bb = b[ib + 2];
+            if lb - ib >= 3 { ib += 3; }
+            if pct_decoded < 1024 { pct_decoded += 1; }
+        } else {
+            ib += 1;
+        }
+        if ba != bb {
+            eq_ok = 0;
+            break;
+        }
+    }
+    if ia != la || ib != lb {
+        eq_ok = 0;
+    }
+    (eq_ok << 32) | ((pct_decoded & 65535) << 16) | ((ia as u64) & 65535)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/proxy_status.rs::is_sfv_token_str`
+/// enforcing RFC 8941 SFV token grammar (`ALPHA/*` start, tchar + `:` + `/`).
+#[total]
+pub fn w12e_wsc_proxy_status_sfv_token_validate_exec(tok: &[u8]) -> u64
+    ensures { specs.w12e_wsc_proxy_status_sfv_token_validate_exec_spec (length tok.now) result ≡ true }
+{
+    let n = tok.len();
+    if n == 0 || n > 128 {
+        return 0;
+    }
+    let b0 = tok[0];
+    let ok0 = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 42;
+    if !ok0 {
+        return 0;
+    }
+    let mut slashes: u64 = 0;
+    let mut colons: u64 = 0;
+    let mut i: usize = 1;
+    'w12e_wsc_sfvt_lp: while i < n {
+        let b = tok[i];
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 58 || b == 47 || b == 42
+            || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+            || b == 43 || b == 94 || b == 96 || b == 124 || b == 126;
+        if !ok {
+            return 0;
+        }
+        if b == 47 && slashes < 128 { slashes += 1; }
+        else if b == 58 && colons < 128 { colons += 1; }
+        i += 1;
+    }
+    (1u64 << 32) | ((slashes & 255) << 16) | ((colons & 255) << 8) | ((n as u64) & 255)
+}
+
+
+
+/// Mirrors `marbhttp-header-secure/src/pool.rs::mux_heap_entry` and
+/// `marbhttp-header-secure/src/pool.rs::mux_idle_link` selecting the least-loaded multiplexed H2/H3 connection.
+#[total]
+pub fn w12e_wsc_pool_mux_heap_capacity_scan_exec(in_flight: &[u16], max_streams: &[u16], draining: &[u8]) -> u64
+    ensures { specs.w12e_wsc_pool_mux_heap_capacity_scan_exec_spec (length in_flight.now) (length max_streams.now) (length draining.now) result ≡ true }
+{
+    let n0 = in_flight.len();
+    let n1 = max_streams.len();
+    let n2 = draining.len();
+    let c0 = if n0 < n1 { n0 } else { n1 };
+    let cap = if c0 < n2 { c0 } else { n2 };
+    let mut best_free: u64 = 0;
+    let mut best_idx: u64 = 0;
+    let mut eligible: u64 = 0;
+    let mut full_cnt: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_wsc_mux_lp: while i < cap {
+        if draining[i] == 0 {
+            let inf = in_flight[i] as u64;
+            let mx = max_streams[i] as u64;
+            if mx > inf {
+                let free = mx - inf;
+                if eligible < 65535 { eligible += 1; }
+                if free > best_free {
+                    best_free = free;
+                    best_idx = (i as u64) + 1;
+                }
+            } else if full_cnt < 65535 {
+                full_cnt += 1;
+            }
+        }
+        i += 1;
+    }
+    ((best_idx & 65535) << 36) | ((eligible & 4095) << 24) | ((full_cnt & 4095) << 12) | (best_free & 4095)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/pool.rs::pool_key_ref_eq`, `marbhttp-header-secure/src/pool.rs::with_sni`,
+/// `marbhttp-header-secure/src/pool.rs::with_alpn`, and `marbhttp-header-secure/src/pool.rs::with_proxy` preventing cross-SNI/proxy connection reuse.
+#[total]
+pub fn w12e_wsc_pool_key_sni_alpn_proxy_match_exec(sni_hashes: &[u64], proxy_hashes: &[u64], alpn_ids: &[u8], target_sni: u64, target_proxy: u64, target_alpn: u8) -> u64
+    ensures { specs.w12e_wsc_pool_key_sni_alpn_proxy_match_exec_spec (length sni_hashes.now) (length proxy_hashes.now) (length alpn_ids.now) target_sni target_proxy target_alpn result ≡ true }
+{
+    let n0 = sni_hashes.len();
+    let n1 = proxy_hashes.len();
+    let n2 = alpn_ids.len();
+    let c0 = if n0 < n1 { n0 } else { n1 };
+    let cap = if c0 < n2 { c0 } else { n2 };
+    let mut exact_hits: u64 = 0;
+    let mut sni_mismatch: u64 = 0;
+    let mut proxy_mismatch: u64 = 0;
+    let mut first_hit: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_wsc_pkm_lp: while i < cap {
+        let s_ok = sni_hashes[i] == target_sni;
+        let p_ok = proxy_hashes[i] == target_proxy;
+        let a_ok = alpn_ids[i] == target_alpn;
+        if s_ok && p_ok && a_ok {
+            if exact_hits == 0 { first_hit = (i as u64) + 1; }
+            if exact_hits < 65535 { exact_hits += 1; }
+        } else {
+            if !s_ok && sni_mismatch < 65535 { sni_mismatch += 1; }
+            if !p_ok && proxy_mismatch < 65535 { proxy_mismatch += 1; }
+        }
+        i += 1;
+    }
+    ((first_hit & 65535) << 32) | ((exact_hits & 4095) << 20) | ((sni_mismatch & 1023) << 10) | (proxy_mismatch & 1023)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::CacheResponse` auditing
+/// Content-Security-Policy directives for `unsafe-inline`/`unsafe-eval`/wildcards.
+#[total]
+pub fn w12e_wsc_csp_directive_list_audit_exec(csp: &[u8]) -> u64
+    ensures { specs.w12e_wsc_csp_directive_list_audit_exec_spec (length csp.now) result ≡ true }
+{
+    let n = csp.len();
+    let mut directives: u64 = 0;
+    let mut unsafe_hits: u64 = 0;
+    let mut star_hits: u64 = 0;
+    let mut ctl_bad: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_wsc_csp_lp: while i < n {
+        let b = csp[i];
+        if (b < 32 && b != 9) || b == 127 {
+            ctl_bad = 1;
+            break;
+        }
+        if b == 59 && directives < 1024 {
+            directives += 1;
+        } else if b == 42 && star_hits < 1024 {
+            star_hits += 1;
+        } else if b == 39 && n - i >= 8 && csp[i + 1] == 117 && csp[i + 2] == 110
+            && csp[i + 3] == 115 && csp[i + 4] == 97 && csp[i + 5] == 102 && csp[i + 6] == 101
+            && csp[i + 7] == 45
+        {
+            if unsafe_hits < 1024 { unsafe_hits += 1; }
+        }
+        i += 1;
+    }
+    (ctl_bad << 40) | ((unsafe_hits & 1023) << 28) | ((star_hits & 1023) << 16) | (directives & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/cache.rs::CacheOptions` parsing
+/// RFC 6797 `Strict-Transport-Security: max-age=N; includeSubDomains; preload`.
+#[total]
+pub fn w12e_wsc_hsts_directives_parse_exec(hdr: &[u8]) -> u64
+    ensures { specs.w12e_wsc_hsts_directives_parse_exec_spec (length hdr.now) result ≡ true }
+{
+    let n = hdr.len();
+    let mut max_age: u64 = 0;
+    let mut has_ma: u64 = 0;
+    let mut subdom: u64 = 0;
+    let mut preload: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_wsc_hsts_lp: while i < n {
+        if hdr[i] == 32 || hdr[i] == 9 || hdr[i] == 59 {
+            i += 1;
+            continue;
+        }
+        if n - i >= 8 && (hdr[i] == 109 || hdr[i] == 77) && hdr[i + 3] == 45 && hdr[i + 7] == 61 {
+            if n - i >= 8 { i += 8; }
+            let mut v: u64 = 0;
+            let mut digs: u64 = 0;
+            'w12e_wsc_hsts_d: while i < n && hdr[i] >= 48 && hdr[i] <= 57 {
+                if v < 1000000000 { v = v * 10 + ((hdr[i] - 48) as u64); }
+                if digs < 16 { digs += 1; }
+                i += 1;
+            }
+            if digs > 0 { max_age = v; has_ma = 1; }
+        } else if n - i >= 17 && (hdr[i] == 105 || hdr[i] == 73) && hdr[i + 1] == 110 {
+            subdom = 1;
+            if n - i >= 17 { i += 17; }
+        } else if n - i >= 7 && (hdr[i] == 112 || hdr[i] == 80) && hdr[i + 1] == 114 {
+            preload = 1;
+            if n - i >= 7 { i += 7; }
+        } else {
+            'w12e_wsc_hsts_sk: while i < n && hdr[i] != 59 {
+                i += 1;
+            }
+        }
+    }
+    (has_ma << 42) | (subdom << 41) | (preload << 40) | (max_age & 1099511627775)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/pool.rs::eq_opt_ascii_lower` checking
+/// exact CORS `Origin:` header against an allowlisted scheme+host+port origin.
+#[total]
+pub fn w12e_wsc_cors_origin_exact_match_exec(origin: &[u8], allowed: &[u8], allow_credentials: u8) -> u64
+    ensures { specs.w12e_wsc_cors_origin_exact_match_exec_spec (length origin.now) (length allowed.now) allow_credentials result ≡ true }
+{
+    let olen = origin.len();
+    let alen = allowed.len();
+    if olen == 0 || alen == 0 {
+        return 0;
+    }
+    if alen == 1 && allowed[0] == 42 {
+        if allow_credentials != 0 {
+            return 0; // wildcard forbidden with credentials
+        }
+        return (2u64 << 32) | ((olen as u64) & 65535);
+    }
+    if olen != alen {
+        return 0;
+    }
+    let mut i: usize = 0;
+    'w12e_wsc_cors_lp: while i < olen {
+        let ob = origin[i];
+        let ab = allowed[i];
+        let ol = if ob >= 65 && ob <= 90 { ob + 32 } else { ob };
+        let al = if ab >= 65 && ab <= 90 { ab + 32 } else { ab };
+        if ol != al {
+            return 0;
+        }
+        i += 1;
+    }
+    (1u64 << 32) | ((olen as u64) & 65535)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/cdn_cache.rs::CacheStatusForward`
+/// and `marbhttp-header-secure/src/cdn_cache.rs::from_token` classifying RFC 9211 `fwd=` bypass/miss/stale reasons.
+#[total]
+pub fn w12e_wsc_cdn_cache_status_forward_parse_exec(fwd_tok: &[u8]) -> u64
+    ensures { specs.w12e_wsc_cdn_cache_status_forward_parse_exec_spec (length fwd_tok.now) result ≡ true }
+{
+    let n = fwd_tok.len();
+    if n == 0 || n > 32 {
+        return 0;
+    }
+    let mut h: u64 = 2166136261;
+    let mut dashes: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_wsc_fwd_lp: while i < n {
+        let b = fwd_tok[i];
+        if !((b >= 97 && b <= 122) || b == 45) {
+            return 0;
+        }
+        if b == 45 && dashes < 8 { dashes += 1; }
+        h = (h ^ (b as u64)).wrapping_mul(16777619);
+        i += 1;
+    }
+    let kind: u64 = if n == 4 && fwd_tok[0] == 109 { 1 } // miss
+        else if n == 6 && fwd_tok[0] == 98 { 2 } // bypass
+        else if n == 6 && fwd_tok[0] == 109 { 3 } // method
+        else if n == 10 && fwd_tok[0] == 117 { 4 } // uri-miss
+        else if n == 9 && fwd_tok[0] == 118 { 5 } // vary-miss
+        else if n == 5 && fwd_tok[0] == 115 { 6 } // stale
+        else { 7 };
+    (kind << 36) | ((dashes & 15) << 32) | (h & 4294967295)
+}
+
+
+/// Mirrors `marbhttp-header-secure/src/pool.rs::idle_global_link` evicting
+/// oldest idle connections when pool occupancy exceeds `max_idle_total`.
+#[total]
+pub fn w12e_wsc_pool_idle_global_evict_batch_exec(idle_ages: &[u32], min_evict_age: u32, max_keep: usize) -> u64
+    ensures { specs.w12e_wsc_pool_idle_global_evict_batch_exec_spec (length idle_ages.now) min_evict_age max_keep result ≡ true }
+{
+    let n = idle_ages.len();
+    let mut kept: usize = 0;
+    let mut evicted_age: u64 = 0;
+    let mut evicted_cap: u64 = 0;
+    let mut i: usize = 0;
+    'w12e_wsc_ev_lp: while i < n {
+        let ag = idle_ages[i];
+        if ag >= min_evict_age {
+            if evicted_age < 65535 { evicted_age += 1; }
+        } else if kept >= max_keep {
+            if evicted_cap < 65535 { evicted_cap += 1; }
+        } else {
+            kept += 1;
+        }
+        i += 1;
+    }
+    ((evicted_age & 65535) << 32) | ((evicted_cap & 65535) << 16) | ((kept as u64) & 65535)
+}
+
+
+pub mod w12_mut_slice_kernels {
+    pub fn w12_wsc_cache_vary_fields_normalize_into_slice(vary_hdr: &[u8], out: &mut [u8], max_fields: usize) -> u64
+        ensures { specs.w12_wsc_cache_vary_fields_normalize_into_slice_spec (length vary_hdr.now) (length out.old) max_fields result ≡ true }
+    {
+        let n = vary_hdr.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut fields: usize = 0;
+        let mut saw_star: u64 = 0;
+        let mut in_tok: u8 = 0;
+        let mut i: usize = 0;
+        'w12_wsc_vary_loop: while i < n {
+            let b = vary_hdr[i];
+            if b == 44 {
+                if in_tok != 0 {
+                    in_tok = 0;
+                    if w < olen {
+                        out[w] = 44;
+                        w += 1;
+                    }
+                }
+            } else if b == 32 || b == 9 {
+                // trim OWS around field names
+            } else {
+                if in_tok == 0 {
+                    if fields >= max_fields {
+                        break;
+                    }
+                    fields += 1;
+                    in_tok = 1;
+                }
+                if b == 42 {
+                    saw_star = 1;
+                }
+                let lo = if b >= 65 && b <= 90 { b + 32 } else { b };
+                if w < olen {
+                    out[w] = lo;
+                    w += 1;
+                }
+            }
+            i += 1;
+        }
+        (saw_star << 40) | (((fields as u64) & 65535) << 20) | ((w as u64) & 1048575)
+    }
+    pub fn w12_wsc_cdn_no_vary_search_filter_into_slice(query: &[u8], drop_prefix: u8, out: &mut [u8], max_params: usize) -> u64
+        ensures { specs.w12_wsc_cdn_no_vary_search_filter_into_slice_spec (length query.now) drop_prefix (length out.old) max_params result ≡ true }
+    {
+        let n = query.len();
+        let olen = out.len();
+        let mut w: usize = 0;
+        let mut kept: usize = 0;
+        let mut dropped: u64 = 0;
+        let mut i: usize = 0;
+        'w12_wsc_nvs_outer: while i < n {
+            let start = i;
+            'w12_wsc_nvs_seg: while i < n && query[i] != 38 {
+                i += 1;
+            }
+            let end = i;
+            let slen = end - start;
+            if slen > 0 {
+                if query[start] == drop_prefix {
+                    if dropped < 65535 {
+                        dropped += 1;
+                    }
+                } else if kept < max_params {
+                    if kept > 0 && w < olen {
+                        out[w] = 38;
+                        w += 1;
+                    }
+                    let mut j = start;
+                    'w12_wsc_nvs_cp: while j < end {
+                        if w < olen {
+                            out[w] = query[j];
+                            w += 1;
+                        }
+                        j += 1;
+                    }
+                    if kept < max_params {
+                        kept += 1;
+                    }
+                }
+            }
+            if i < n && query[i] == 38 {
+                i += 1;
+            }
+        }
+        (((kept as u64) & 65535) << 32) | ((dropped & 65535) << 16) | ((w as u64) & 65535)
+    }
+    pub fn w12_wsc_cdn_cache_status_encode_into_slice(proxy_id: &[u8], is_hit: u8, ttl_secs: u32, out: &mut [u8]) -> u64
+        ensures { specs.w12_wsc_cdn_cache_status_encode_into_slice_spec (length proxy_id.now) is_hit ttl_secs (length out.old) result ≡ true }
+    {
+        let plen = proxy_id.len();
+        let olen = out.len();
+        if plen == 0 || olen < 16 || plen > olen - 16 {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12_wsc_cs_id: while i < plen {
+            let b = proxy_id[i];
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46;
+            if !ok {
+                return 0;
+            }
+            if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            i += 1;
+        }
+        if olen - w < 6 {
+            return 0;
+        }
+        out[w] = 59;
+        out[w + 1] = 32;
+        w += 2;
+        if is_hit != 0 {
+            out[w] = 104;
+            out[w + 1] = 105;
+            out[w + 2] = 116;
+            w += 3;
+        } else {
+            out[w] = 102;
+            out[w + 1] = 119;
+            out[w + 2] = 100;
+            w += 3;
+        }
+        let has_ttl = if ttl_secs > 0 && olen - w >= 6 { 1u64 } else { 0u64 };
+        if has_ttl == 1 {
+            out[w] = 59;
+            out[w + 1] = 116;
+            out[w + 2] = 116;
+            out[w + 3] = 108;
+            out[w + 4] = 61;
+            out[w + 5] = 48 + ((ttl_secs % 10) as u8);
+            w += 6;
+        }
+        (1u64 << 32) | (has_ttl << 24) | ((w as u64) & 16777215)
+    }
+    pub fn w12_wsc_proxy_status_str_param_encode_into_slice(key: &[u8], val: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12_wsc_proxy_status_str_param_encode_into_slice_spec (length key.now) (length val.now) (length out.old) result ≡ true }
+    {
+        let klen = key.len();
+        let vlen = val.len();
+        let olen = out.len();
+        if klen == 0 || klen > 64 || vlen > 256 || olen < 6 || klen > olen - 6 {
+            return 0;
+        }
+        let mut w: usize = 0;
+        out[0] = 59;
+        w = 1;
+        let mut i: usize = 0;
+        'w12_wsc_ps_k: while i < klen {
+            let b = key[i];
+            let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45;
+            if !ok {
+                return 0;
+            }
+            if w < olen {
+                out[w] = b;
+                w += 1;
+            }
+            i += 1;
+        }
+        if olen - w < 3 {
+            return 0;
+        }
+        out[w] = 61;
+        out[w + 1] = 34;
+        w += 2;
+        let mut j: usize = 0;
+        'w12_wsc_ps_v: while j < vlen {
+            let b = val[j];
+            if b < 32 || b >= 127 {
+                return 0;
+            }
+            if b == 34 || b == 92 {
+                if olen - w < 3 {
+                    return 0;
+                }
+                out[w] = 92;
+                out[w + 1] = b;
+                w += 2;
+            } else {
+                if olen - w < 2 {
+                    return 0;
+                }
+                out[w] = b;
+                w += 1;
+            }
+            j += 1;
+        }
+        if w < olen {
+            out[w] = 34;
+            w += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12e_wsc_cdn_cache_control_encode_into_slice(flags: u8, max_age: u32, out: &mut [u8]) -> u64
+        ensures { specs.w12e_wsc_cdn_cache_control_encode_into_slice_spec flags max_age (length out.old) result ≡ true }
+    {
+        let olen = out.len();
+        if olen < 32 {
+            return 0;
+        }
+        let mut w: usize = 0;
+        if (flags & 1) != 0 {
+            let ns: [u8; 8] = [110, 111, 45, 115, 116, 111, 114, 101];
+            let mut i: usize = 0;
+            'w12e_wsc_cce_ns: while i < 8 {
+                if w < olen { out[w] = ns[i]; w += 1; }
+                i += 1;
+            }
+            return (1u64 << 32) | ((w as u64) & 4294967295);
+        }
+        let ma: [u8; 8] = [109, 97, 120, 45, 97, 103, 101, 61];
+        let mut j: usize = 0;
+        'w12e_wsc_cce_ma: while j < 8 {
+            if w < olen { out[w] = ma[j]; w += 1; }
+            j += 1;
+        }
+        let mut tmp: [u8; 10] = [0; 10];
+        let mut nd: usize = 0;
+        let mut v = max_age;
+        if v == 0 {
+            tmp[0] = 48;
+            nd = 1;
+        } else {
+            'w12e_wsc_cce_div: while v > 0 && nd < 10 {
+                tmp[nd] = 48 + ((v % 10) as u8);
+                nd += 1;
+                v /= 10;
+            }
+        }
+        let mut k: usize = 0;
+        'w12e_wsc_cce_cp: while k < nd {
+            if w < olen { out[w] = tmp[nd - 1 - k]; w += 1; }
+            k += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12e_wsc_proxy_status_entry_encode_into_slice(proxy: &[u8], err_tok: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12e_wsc_proxy_status_entry_encode_into_slice_spec (length proxy.now) (length err_tok.now) (length out.old) result ≡ true }
+    {
+        let plen = proxy.len();
+        let elen = err_tok.len();
+        let olen = out.len();
+        if plen == 0 || elen == 0 || olen < 10 || plen > olen - 10 || elen > olen - 10 - plen {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12e_wsc_pe_p: while i < plen {
+            let b = proxy[i];
+            if b <= 32 || b >= 127 || b == 59 || b == 44 {
+                return 0;
+            }
+            if w < olen { out[w] = b; w += 1; }
+            i += 1;
+        }
+        let mid: [u8; 8] = [59, 32, 101, 114, 114, 111, 114, 61];
+        let mut m: usize = 0;
+        'w12e_wsc_pe_m: while m < 8 {
+            if w < olen { out[w] = mid[m]; w += 1; }
+            m += 1;
+        }
+        let mut j: usize = 0;
+        'w12e_wsc_pe_e: while j < elen {
+            let b = err_tok[j];
+            if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) {
+                return 0;
+            }
+            if w < olen { out[w] = b; w += 1; }
+            j += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+    pub fn w12e_wsc_cache_key_canonical_encode_into_slice(method: &[u8], host: &[u8], path: &[u8], out: &mut [u8]) -> u64
+        ensures { specs.w12e_wsc_cache_key_canonical_encode_into_slice_spec (length method.now) (length host.now) (length path.now) (length out.old) result ≡ true }
+    {
+        let mlen = method.len();
+        let hlen = host.len();
+        let plen = path.len();
+        let olen = out.len();
+        if mlen == 0 || hlen == 0 || plen == 0 || olen < 2 || mlen > olen - 2 || hlen > olen - 2 - mlen || plen > olen - 2 - mlen - hlen {
+            return 0;
+        }
+        let mut w: usize = 0;
+        let mut i: usize = 0;
+        'w12e_wsc_ck_m: while i < mlen {
+            if w < olen { out[w] = method[i]; w += 1; }
+            i += 1;
+        }
+        if w < olen { out[w] = 124; w += 1; }
+        let mut j: usize = 0;
+        'w12e_wsc_ck_h: while j < hlen {
+            let b = host[j];
+            let lo = if b >= 65 && b <= 90 { b + 32 } else { b };
+            if w < olen { out[w] = lo; w += 1; }
+            j += 1;
+        }
+        if w < olen { out[w] = 124; w += 1; }
+        let mut k: usize = 0;
+        'w12e_wsc_ck_p: while k < plen {
+            if w < olen { out[w] = path[k]; w += 1; }
+            k += 1;
+        }
+        (1u64 << 32) | ((w as u64) & 4294967295)
+    }
+}

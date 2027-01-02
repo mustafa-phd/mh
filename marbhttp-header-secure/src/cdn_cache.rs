@@ -152,17 +152,12 @@ impl CdnCacheControl {
         }
     }
     crate::pub_getters! {
-    "Returns `true` if `only-if-cached` (RFC 9111 §5.2.1.7) fails due to no cached response." =>
-                const is_only_if_cached_miss(&self, has_cached_response: bool) -> bool = self.only_if_cached && !has_cached_response;
-    }
-    #[doc = "Transactionally encodes this [`CdnCacheControl`] as an RFC 9651 Structured Field Dictionary into `out`."]
-    #[inline(always)]
-    pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CdnCacheError> {
-        self.encode_into(&mut crate::sink::DynSinkRef(out))
-    }
-    crate::pub_getters! {
-    #[inline] const fn is_cacheable_status(status: u16) -> bool => matches!(status, 200 | 203 | 204 | 206 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501),
-                "Returns `true` if `status` is heuristically cacheable by default under RFC 9110 §15.1 / RFC 9111 §3 (`200`, `203`, `204`, `206`, `300`, `301`, `308`, `404`, `405`, `410`, `414`, `501`).";
+        "Returns `true` if `only-if-cached` (RFC 9111 §5.2.1.7) fails due to no cached response." =>
+            const is_only_if_cached_miss(&self, has_cached_response: bool) -> bool = self.only_if_cached && !has_cached_response;
+        #[inline(always)] fn encode[S: ByteSink + ?Sized](&self, out: &mut S) -> Result<usize, CdnCacheError> =>
+            self.encode_into(&mut crate::sink::DynSinkRef(out)), "Transactionally encodes this [`CdnCacheControl`] as an RFC 9651 Structured Field Dictionary into `out`.";
+        #[inline] const fn is_cacheable_status(status: u16) -> bool => matches!(status, 200 | 203 | 204 | 206 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501),
+            "Returns `true` if `status` is heuristically cacheable by default under RFC 9110 §15.1 / RFC 9111 §3 (`200`, `203`, `204`, `206`, `300`, `301`, `308`, `404`, `405`, `410`, `414`, `501`).";
     }
     /// Returns `Some(504)` (`504 Gateway Timeout`) when `only-if-cached` is set and no cached response is available per RFC 9111 §5.2.1.7, or `None` otherwise.
     ///
@@ -226,41 +221,37 @@ impl CdnCacheControl {
         for secs in [self.max_age, self.s_maxage, self.stale_while_revalidate, self.stale_if_error].into_iter().flatten() {
             ensure!((0..=SFV_INT_MAX).contains(&secs), CdnCacheError::InvalidDirective);
         }
-        let has_any = head_ints.iter().chain(&tail_ints).any(|(_, v)| v.is_some()) || flags.iter().any(|(_, f)| *f);
-        ensure!(has_any, CdnCacheError::Empty);
+        ensure!(head_ints.iter().chain(&tail_ints).any(|(_, v)| v.is_some()) || flags.iter().any(|(_, f)| *f), CdnCacheError::Empty);
         stage_atomic::<256, _>(out, 64, |st| {
             let mut first = true;
-            for &(k, v) in &head_ints {
-                if let Some(secs) = v {
-                    write_comma_sep(&mut first, st)?;
-                    st.try_extend_from_slice(k)?;
-                    write_i64_sink(secs, st)?;
+            let write_ints = |pairs: &[(&[u8], Option<i64>)], first: &mut bool, st: &mut dyn ByteSink| -> Result<(), CdnCacheError> {
+                for &(k, v) in pairs {
+                    if let Some(secs) = v {
+                        write_comma_sep(first, st)?;
+                        st.try_extend_from_slice(k)?;
+                        write_i64_sink(secs, st)?;
+                    }
                 }
-            }
+                Ok(())
+            };
+            write_ints(&head_ints, &mut first, st)?;
             for &(k, flag) in &flags {
                 if flag {
                     write_comma_sep(&mut first, st)?;
                     st.try_extend_from_slice(k)?;
                 }
             }
-            for &(k, v) in &tail_ints {
-                if let Some(secs) = v {
-                    write_comma_sep(&mut first, st)?;
-                    st.try_extend_from_slice(k)?;
-                    write_i64_sink(secs, st)?;
-                }
-            }
-            Ok(())
+            write_ints(&tail_ints, &mut first, st)
         })
     }
 }
-/// RFC 9211 §2 cache identifier (either a Structured Field Token or String).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CacheIdentifier<'a> {
-    /// RFC 9651 Token cache identifier (e.g. `OriginCache`, `Cloudflare`).
-    Token(&'a [u8]),
-    /// RFC 9651 String cache identifier (e.g. `"CDN Edge"`).
-    String(&'a [u8]),
+crate::doc_enum! {
+    /// RFC 9211 §2 cache identifier (either a Structured Field Token or String).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum CacheIdentifier<'a> {
+        "RFC 9651 Token cache identifier (e.g. `OriginCache`, `Cloudflare`)." => Token(&'a [u8]);
+        "RFC 9651 String cache identifier (e.g. `\"CDN Edge\"`)." => String(&'a [u8]);
+    }
 }
 crate::doc_enum! {
     /// Standard RFC 9211 §2.2 `fwd` reason tokens ordered from least to most cache-involved.
@@ -325,35 +316,24 @@ crate::doc_struct! {
         "Per-field bitmask tracking SFV String slices that came from parsed wire input containing escapes." => raw_wire_fields: u8,
     }
 }
+type CacheStatusKey<'a> = (CacheIdentifier<'a>, bool, Option<CacheStatusForward>, Option<u16>, Option<i64>, Option<bool>, Option<bool>, Option<&'a [u8]>, Option<&'a [u8]>, bool);
+impl<'a> CacheStatusEntry<'a> {
+    #[inline(always)]
+    fn eq_fields(&self) -> CacheStatusKey<'a> {
+        (self.cache, self.hit, self.fwd, self.fwd_status, self.ttl, self.stored, self.collapsed, self.key, self.detail, self.detail_is_token)
+    }
+}
 impl PartialEq for CacheStatusEntry<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.cache == other.cache
-            && self.hit == other.hit
-            && self.fwd == other.fwd
-            && self.fwd_status == other.fwd_status
-            && self.ttl == other.ttl
-            && self.stored == other.stored
-            && self.collapsed == other.collapsed
-            && self.key == other.key
-            && self.detail == other.detail
-            && self.detail_is_token == other.detail_is_token
+        self.eq_fields() == other.eq_fields()
     }
 }
 impl Eq for CacheStatusEntry<'_> {}
 impl core::hash::Hash for CacheStatusEntry<'_> {
     #[inline]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.cache.hash(state);
-        self.hit.hash(state);
-        self.fwd.hash(state);
-        self.fwd_status.hash(state);
-        self.ttl.hash(state);
-        self.stored.hash(state);
-        self.collapsed.hash(state);
-        self.key.hash(state);
-        self.detail.hash(state);
-        self.detail_is_token.hash(state);
+        self.eq_fields().hash(state);
     }
 }
 impl<'a> CacheStatusEntry<'a> {

@@ -7918,3 +7918,1624 @@ pub mod mut_decoders {
     }
 }
 pub use mut_decoders::*;
+
+// === Wave 124-F12: Production HTTP/3, WebTransport, MASQUE, Alt-Svc, Early-Data, and OHTTP Kernels ===
+
+
+/// Models RFC 9114 §7.1 HTTP/3 frame header decoder rejecting reserved HTTP/2 frame types
+/// (`marbhttp-h3/src/conn.rs::H3Role`, `marbhttp-h3/src/conn.rs::H3Event`).
+#[total]
+pub fn w12_h3_frame_header_decode_kernel(wire: &[u8]) -> Option<(u8, usize, usize)>
+    ensures { (ft : ℕ) → (pl : ℕ) → (hl : ℕ) → result ≡ Some (ft, pl, hl) → specs.w12_h3fh_dec_spec hl (length wire.now) ≡ true }
+{
+    let n = wire.len();
+    if n < 2 { return None; }
+    let b0 = wire[0];
+    if (b0 >> 6) != 0 { return None; }
+    let ft = b0 & 0x3F;
+    if ft == 0x02 || ft == 0x06 || ft == 0x08 || ft == 0x09 {
+        return None;
+    }
+    let b1 = wire[1];
+    let tag = b1 >> 6;
+    if tag == 0 {
+        Some((ft, (b1 & 0x3F) as usize, 2))
+    } else if tag == 1 {
+        if n < 3 { return None; }
+        let plen = (((b1 & 0x3F) as usize) << 8) | (wire[2] as usize);
+        Some((ft, plen, 3))
+    } else {
+        None
+    }
+}
+
+
+/// Models RFC 9114 §7.2.4 HTTP/3 `SETTINGS` payload decoder with duplicate & reserved ID rejection
+/// (`marbhttp-h3/src/conn.rs::H3Role`).
+#[total]
+pub fn w12_h3_settings_frame_decode_kernel(payload: &[u8]) -> Option<(usize, u64)>
+    ensures { (cnt : ℕ) → (mask : ℕ) → result ≡ Some (cnt, mask) → specs.w12_h3set_dec_spec cnt (length payload.now) ≡ true }
+{
+    let n = payload.len();
+    if (n & 1) != 0 { return None; }
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut seen: u64 = 0;
+    'w12_h3sd_lp: while pos < n {
+        if n - pos < 2 { return None; }
+        let id = payload[pos];
+        let val = payload[pos + 1];
+        if id > 63 || val > 63 || id == 0x02 || id == 0x03 || id == 0x04 || id == 0x05 {
+            return None;
+        }
+        let bit: u64 = 1u64 << (id as u32);
+        if (seen & bit) != 0 {
+            return None;
+        }
+        seen |= bit;
+        if count < n { count += 1; }
+        if n - pos < 2 { break; }
+        pos += 2;
+    }
+    Some((count, seen))
+}
+
+/// Models RFC 9114 §7.2.6 HTTP/3 `GOAWAY` monotonic stream-ID enforcement & disposition
+/// (`marbhttp-h3/src/conn.rs::GoAwayStreamDisposition`).
+#[total]
+pub fn w12_h3_goaway_monotonic_disposition_kernel(
+    is_server_sender: bool,
+    goaway_ids: &[u64],
+    query_stream_id: u64,
+) -> Option<(u64, usize)>
+    ensures { (last : ℕ) → (acc : ℕ) → result ≡ Some (last, acc) → specs.w12_h3go_spec acc (length goaway_ids.now) ≡ true }
+{
+    let n = goaway_ids.len();
+    if n == 0 { return None; }
+    let mut prev: u64 = goaway_ids[0];
+    if is_server_sender && (prev & 3) != 0 {
+        return None;
+    }
+    let mut accepted: usize = 1;
+    let mut i: usize = 1;
+    'w12_h3go_lp: while i < n {
+        let cur = goaway_ids[i];
+        if is_server_sender && (cur & 3) != 0 {
+            return None;
+        }
+        if cur > prev {
+            return None;
+        }
+        prev = cur;
+        if accepted < n { accepted += 1; }
+        i += 1;
+    }
+    let _allow = query_stream_id < prev;
+    Some((prev, accepted))
+}
+
+/// Models RFC 9114 §4.6 HTTP/3 push stream state bitmask transitions
+/// (`marbhttp-h3/src/conn_state.rs::PushStreamState`, `marbhttp-h3/src/conn_state.rs::PUSH_HDRS_RECV`,
+/// `marbhttp-h3/src/conn_state.rs::PUSH_TRAILERS_RECV`).
+#[total]
+pub fn w12_h3_push_stream_state_machine_kernel(events: &[u8]) -> Option<u8>
+    ensures { (st : ℕ) → result ≡ Some st → specs.w12_h3push_spec st ≡ true }
+{
+    let n = events.len();
+    let mut flags: u8 = 0;
+    let mut i: usize = 0;
+    'w12_h3ps_lp: while i < n {
+        let ev = events[i];
+        if ev == 0 {
+            if (flags & 128) != 0 { return None; }
+            flags |= 128;
+        } else if ev == 1 {
+            if (flags & 128) == 0 || (flags & 32) != 0 { return None; }
+            flags |= 64;
+        } else if ev == 2 {
+            if (flags & 128) == 0 || (flags & 32) != 0 { return None; }
+            flags |= 32;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some(flags)
+}
+
+/// Models WebTransport session lifecycle state machine (`PENDING_CLIENT`/`PENDING_SERVER`/`ACTIVE`/`DRAINING`)
+/// (`marbhttp-h3/src/conn_state.rs::WT_ST_ACTIVE`, `marbhttp-h3/src/conn_state.rs::WT_ST_DRAINING`,
+/// `marbhttp-h3/src/conn_state.rs::WT_ST_PENDING_CLIENT`).
+#[total]
+pub fn w12_h3_wt_session_lifecycle_fsm_kernel(is_server: bool, ops: &[u8]) -> Option<u8>
+    ensures { (st : ℕ) → result ≡ Some st → specs.w12_wt_fsm_spec st ≡ true }
+{
+    let n = ops.len();
+    let mut state: u8 = if is_server { 2 } else { 1 };
+    let mut i: usize = 0;
+    'w12_wtlf_lp: while i < n {
+        let op = ops[i];
+        if op == 0 {
+            if state != 1 && state != 2 { return None; }
+            state = 3;
+        } else if op == 1 {
+            if state != 3 { return None; }
+            state = 4;
+        } else if op == 2 {
+            if state == 5 { return None; }
+            state = 5;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some(state)
+}
+
+
+/// Models WebTransport `WT-Available-Protocols` preference negotiation
+/// (`marbhttp-h3/src/webtransport.rs::negotiate_wt_protocol`, `marbhttp-h3/src/webtransport.rs::parse_wt_available_protocols`).
+#[total]
+pub fn w12_h3_wt_protocol_negotiate_kernel(
+    client_protos: &[u32],
+    server_protos: &[u32],
+) -> Option<(u32, usize)>
+    ensures { (p : ℕ) → (idx : ℕ) → result ≡ Some (p, idx) → specs.w12_wt_neg_spec idx (length client_protos.now) ≡ true }
+{
+    let cn = client_protos.len();
+    let sn = server_protos.len();
+    let mut i: usize = 0;
+    'w12_wtn_lp: while i < cn {
+        let cp = client_protos[i];
+        let mut j: usize = 0;
+        'w12_wtn_s: while j < sn {
+            if server_protos[j] == cp {
+                return Some((cp, i));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Models WebTransport `Origin` header scheme/host/port tuple validation
+/// (`marbhttp-h3/src/webtransport.rs::H3OriginPolicy`, `marbhttp-h3/src/webtransport.rs::extract_wt_origin_parts`).
+#[total]
+pub fn w12_h3_wt_origin_tuple_validate_kernel(origin: &[u8]) -> Option<u8>
+    ensures { (ok : ℕ) → result ≡ Some ok → specs.w12_wt_orig_spec ok ≡ true }
+{
+    let n = origin.len();
+    if n < 10 { return None; }
+    if origin[0] != b'h' || origin[1] != b't' || origin[2] != b't' || origin[3] != b'p'
+        || origin[4] != b's' || origin[5] != b':' || origin[6] != b'/' || origin[7] != b'/'
+    {
+        return None;
+    }
+    let mut i: usize = 8;
+    'w12_wto_lp: while i < n {
+        let b = origin[i];
+        if b <= 0x20 || b >= 0x7F || b == b'/' || b == b'?' || b == b'#' {
+            return None;
+        }
+        i += 1;
+    }
+    Some(1)
+}
+
+
+
+/// Models RFC 1071 / RFC 9484 IPv4 header 16-bit ones'-complement checksum calculator
+/// (`marbhttp-header-secure/src/masque_ip.rs::ipv4_checksum`, `marbhttp-header-secure/src/masque_ip.rs::ones_complement_sum`).
+#[total]
+pub fn w12_masque_ipv4_ones_comp_checksum_kernel(hdr: &[u8]) -> Option<u16>
+    ensures { (c : ℕ) → result ≡ Some c → specs.w12_ipv4_csum_spec c ≡ true }
+{
+    let n = hdr.len();
+    if n < 20 || n > 60 || (n & 1) != 0 {
+        return None;
+    }
+    let mut sum: u32 = 0;
+    let mut i: usize = 0;
+    'w12_ipcs_lp: while i < n {
+        if n - i < 2 { break; }
+        let word: u32 = ((hdr[i] as u32) << 8) | (hdr[i + 1] as u32);
+        sum = sum.wrapping_add(word);
+        if n - i < 2 { break; }
+        i += 2;
+    }
+    let folded1 = (sum & 0xFFFF) + (sum >> 16);
+    let folded2 = (folded1 & 0xFFFF) + (folded1 >> 16);
+    Some(!(folded2 as u16))
+}
+
+/// Models RFC 9484 tunneled IPv4/IPv6 packet header version, length, and TTL/hop-limit validation
+/// (`marbhttp-header-secure/src/masque_ip.rs::validate_ip_packet`, `marbhttp-header-secure/src/masque_ip.rs::IpPacketInfo`).
+#[total]
+pub fn w12_masque_ip_packet_hdr_validate_kernel(pkt: &[u8]) -> Option<(u8, u8, usize)>
+    ensures { (v : ℕ) → (ttl : ℕ) → (hl : ℕ) → result ≡ Some (v, ttl, hl) → specs.w12_ip_pkt_spec v ≡ true }
+{
+    let n = pkt.len();
+    if n < 20 { return None; }
+    let ver = pkt[0] >> 4;
+    if ver == 4 {
+        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        let tot = ((pkt[2] as usize) << 8) | (pkt[3] as usize);
+        let ttl = pkt[8];
+        if ihl < 20 || ihl > n || tot < ihl || tot > n || ttl == 0 {
+            return None;
+        }
+        Some((4, ttl, ihl))
+    } else if ver == 6 {
+        if n < 40 { return None; }
+        let pay_len = ((pkt[4] as usize) << 8) | (pkt[5] as usize);
+        let hop_limit = pkt[7];
+        if pay_len > n - 40 || hop_limit == 0 {
+            return None;
+        }
+        Some((6, hop_limit, 40))
+    } else {
+        None
+    }
+}
+
+
+/// Models RFC 7838 `Alt-Svc` comma-separated entry list scanner & `clear` detector
+/// (`marbhttp-header-secure/src/altsvc.rs::AltSvc`, `marbhttp-header-secure/src/altsvc.rs::scan_alt_entry_inner`).
+#[total]
+pub fn w12_altsvc_header_scan_kernel(hdr: &[u8], max_entries: usize) -> Option<(usize, bool)>
+    requires { max_entries ≥ 1 }
+    ensures { (c : ℕ) → (clr : Bool) → result ≡ Some (c, clr) → specs.w12_altsvc_scan_spec c max_entries ≡ true }
+{
+    let n = hdr.len();
+    if n == 5 && hdr[0] == b'c' && hdr[1] == b'l' && hdr[2] == b'e' && hdr[3] == b'a' && hdr[4] == b'r' {
+        return Some((0, true));
+    }
+    let mut i: usize = 0;
+    let mut entries: usize = 0;
+    'w12_ass_lp: while i < n {
+        if hdr[i] == b' ' || hdr[i] == b'\t' || hdr[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let mut in_q = false;
+        let seg_start = i;
+        'w12_ass_seg: while i < n {
+            let b = hdr[i];
+            if b == b'"' {
+                in_q = !in_q;
+            } else if b == b',' && !in_q {
+                break;
+            } else if b < 0x20 && b != b'\t' {
+                return None;
+            }
+            i += 1;
+        }
+        if in_q || i == seg_start { return None; }
+        if entries >= max_entries { return None; }
+        entries += 1;
+    }
+    Some((entries, false))
+}
+
+/// Models RFC 8470 0-RTT `Early-Data: 1` replay policy evaluator (`425 Too Early` for non-safe methods)
+/// (`marbhttp-header-secure/src/early_data.rs::EarlyDataPolicy`, `marbhttp-header-secure/src/early_data.rs::TOO_EARLY_STATUS`,
+/// `marbhttp-header-secure/src/early_data.rs::EarlyDataDecision`).
+#[total]
+pub fn w12_early_data_policy_evaluate_kernel(
+    in_early_data: bool,
+    has_early_data_hdr: bool,
+    is_safe_method: bool,
+    allow_unsafe_0rtt: bool,
+) -> (u8, u16)
+    ensures { specs.w12_ed_pol_spec result.0 ≡ true }
+{
+    if !in_early_data && !has_early_data_hdr {
+        return (0, 200);
+    }
+    if is_safe_method || allow_unsafe_0rtt {
+        return (1, 200);
+    }
+    (2, 425)
+}
+
+
+
+
+/// Models WebTransport session flow-control ledger (`WT_MAX_DATA` / `WT_MAX_STREAMS_BIDI/UNI`)
+/// (`marbhttp-header-secure/src/webtransport.rs::WT_MAX_STREAMS_LIMIT`,
+/// `marbhttp-header-secure/src/webtransport.rs::CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI`).
+#[total]
+pub fn w12_wt_flow_control_window_ledger_kernel(
+    ops: &[u8],
+    deltas: &[usize],
+    init_data_limit: usize,
+) -> Option<(usize, usize)>
+    requires { length ops.now ≡ length deltas.now }
+    ensures { (u : ℕ) → (l : ℕ) → result ≡ Some (u, l) → specs.w12_wt_fc_spec u l ≡ true }
+{
+    let n = ops.len();
+    let mut data_used: usize = 0;
+    let mut data_limit: usize = init_data_limit;
+    let mut i: usize = 0;
+    'w12_wtfc_lp: while i < n {
+        let op = ops[i];
+        let d = deltas[i];
+        if op == 0 {
+            if d > data_limit - data_used { return None; }
+            data_used += d;
+        } else if op == 1 {
+            if d < data_limit { return None; }
+            data_limit = d;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((data_used, data_limit))
+}
+
+
+
+/// Models RFC 9298 MASQUE HTTP/3 datagram `quarter_stream_id + context_id(0)` decoder
+/// (`marbhttp-h3/src/masque.rs::decode_h3_masque_datagram`, `marbhttp-h3/src/masque.rs::decode_masque_context_zero`).
+#[total]
+pub fn w12_masque_udp_datagram_decode_kernel(wire: &[u8]) -> Option<(u8, usize)>
+    ensures { (qsid : ℕ) → (off : ℕ) → result ≡ Some (qsid, off) → specs.w12_msq_dg_dec_spec off (length wire.now) ≡ true }
+{
+    let n = wire.len();
+    if n < 2 { return None; }
+    let b0 = wire[0];
+    if (b0 >> 6) != 0 { return None; }
+    if wire[1] != 0x00 { return None; }
+    Some((b0 & 0x3F, 2))
+}
+
+
+
+
+/// Models RFC 7838 `Alt-Svc` `<host>:<port>` authority parser
+/// (`marbhttp-header-secure/src/altsvc.rs::parse_alt_authority`, `marbhttp-header-secure/src/altsvc.rs::parse_u64_trusted`).
+#[total]
+pub fn w12_altsvc_authority_port_parse_kernel(auth: &[u8]) -> Option<u16>
+    ensures { (p : ℕ) → result ≡ Some p → specs.w12_altsvc_auth_spec p ≡ true }
+{
+    let n = auth.len();
+    if n < 2 { return None; }
+    let mut colon_pos: usize = n;
+    let mut i: usize = 0;
+    'w12_asap_c: while i < n {
+        if auth[i] == b':' {
+            colon_pos = i;
+        }
+        i += 1;
+    }
+    if colon_pos >= n || n - colon_pos <= 1 {
+        return None;
+    }
+    let mut port: u32 = 0;
+    let mut j: usize = colon_pos + 1;
+    'w12_asap_d: while j < n {
+        let b = auth[j];
+        if b < b'0' || b > b'9' { return None; }
+        port = port * 10 + (b - b'0') as u32;
+        if port > 65535 { return None; }
+        j += 1;
+    }
+    if port == 0 { return None; }
+    Some(port as u16)
+}
+
+
+/// Models RFC 4443 / RFC 9484 ICMPv6 ones'-complement checksum fold over pseudo-header + payload
+/// (`marbhttp-header-secure/src/masque_ip.rs::icmpv6_checksum`, `marbhttp-header-secure/src/masque_ip.rs::icmpv6_pseudo_sum`).
+#[total]
+pub fn w12_masque_icmpv6_checksum_fold_kernel(pseudo_sum: u32, payload: &[u8]) -> u16
+    ensures { specs.w12_icmp6_csum_spec result ≡ true }
+{
+    let n = payload.len();
+    let mut sum: u32 = pseudo_sum;
+    let mut i: usize = 0;
+    'w12_ic6_lp: while i < n {
+        if n - i >= 2 {
+            let w: u32 = ((payload[i] as u32) << 8) | (payload[i + 1] as u32);
+            sum = sum.wrapping_add(w);
+            if n - i < 2 { break; }
+            i += 2;
+        } else {
+            let w: u32 = (payload[i] as u32) << 8;
+            sum = sum.wrapping_add(w);
+            i += 1;
+        }
+    }
+    let f1 = (sum & 0xFFFF) + (sum >> 16);
+    let f2 = (f1 & 0xFFFF) + (f1 >> 16);
+    !(f2 as u16)
+}
+
+/// Models RFC 9114 §7.2.8 HTTP/3 GREASE frame/setting identifier (`0x1f * N + 0x21`) recognizer
+/// (`marbhttp-h3/src/conn.rs::H3Event`).
+#[total]
+pub fn w12_h3_grease_identifier_check_kernel(id: u64) -> u8
+    ensures { specs.w12_h3_grease_spec result ≡ true }
+{
+    if id >= 0x21 && ((id - 0x21) % 0x1F) == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+
+/// Models `marbhttp-h3/src/conn.rs::WT_BIDI_IN_FIN` & `marbhttp-h3/src/conn.rs::WT_BIDI_OUT_FIN`
+/// WebTransport bidirectional stream half-close state machine.
+#[total]
+pub fn w12_h3_wt_bidi_fin_state_machine_kernel(events: &[u8]) -> Option<u8>
+    ensures { (m : ℕ) → result ≡ Some m → specs.w12_wt_bidi_fin_spec m ≡ true }
+{
+    let n = events.len();
+    let mut mask: u8 = 0;
+    let mut i: usize = 0;
+    'w12_wtbf_lp: while i < n {
+        let ev = events[i];
+        if ev == 0 {
+            if (mask & 1) != 0 { return None; }
+            mask |= 1;
+        } else if ev == 1 {
+            if (mask & 2) != 0 { return None; }
+            mask |= 2;
+        } else if ev == 2 {
+            if (mask & 1) != 0 { return None; }
+        } else if ev == 3 {
+            if (mask & 2) != 0 { return None; }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some(mask)
+}
+
+
+/// Models RFC 9484 MASQUE `AssignedAddress` IPv4/IPv6 CIDR prefix-length & host-bits validator
+/// (`marbhttp-header-secure/src/masque_ip.rs::AssignedAddress`, `marbhttp-header-secure/src/masque_ip.rs::IpAddressRange`).
+#[total]
+pub fn w12_masque_cidr_prefix_validate_kernel(ip_version: u8, prefix_len: u8) -> Option<u8>
+    ensures { (p : ℕ) → result ≡ Some p → specs.w12_msq_cidr_spec p ≡ true }
+{
+    if ip_version == 4 {
+        if prefix_len > 32 { return None; }
+        Some(prefix_len)
+    } else if ip_version == 6 {
+        if prefix_len > 128 { return None; }
+        Some(prefix_len)
+    } else {
+        None
+    }
+}
+
+/// Models RFC 9458 OHTTP HPKE KEM/KDF/AEAD cipher-suite registry validation
+/// (`marbhttp-header-secure/src/ohttp.rs::HpkeKemId`, `marbhttp-header-secure/src/ohttp.rs::HpkeKdfId`,
+/// `marbhttp-header-secure/src/ohttp.rs::HpkeAeadId`).
+#[total]
+pub fn w12_ohttp_hpke_suite_validate_kernel(kem_id: u16, kdf_id: u16, aead_id: u16) -> u8
+    ensures { specs.w12_ohttp_suite_spec result ≡ true }
+{
+    let kem_ok = kem_id == 0x0010 || kem_id == 0x0011 || kem_id == 0x0012 || kem_id == 0x0020 || kem_id == 0x0021;
+    let kdf_ok = kdf_id == 0x0001 || kdf_id == 0x0002 || kdf_id == 0x0003;
+    let aead_ok = aead_id == 0x0001 || aead_id == 0x0002 || aead_id == 0x0003;
+    if kem_ok && kdf_ok && aead_ok { 1 } else { 0 }
+}
+
+
+/// Models RFC 9114 §6.2.1 HTTP/3 control stream ordering (`SETTINGS` MUST be first and appear once; no DATA/HEADERS)
+/// (`marbhttp-h3/src/conn.rs::H3Role`, `marbhttp-h3/src/conn.rs::H3Event`).
+#[total]
+pub fn w12_h3_control_stream_frame_order_fsm_kernel(
+    is_server: bool,
+    frame_types: &[u8],
+) -> Option<usize>
+    ensures { (acc : ℕ) → result ≡ Some acc → specs.w12_h3_ctrl_once_spec acc (length frame_types.now) ≡ true }
+{
+    let n = frame_types.len();
+    let mut saw_settings = false;
+    let mut accepted: usize = 0;
+    let mut i: usize = 0;
+    'w12_h3co_lp: while i < n {
+        let ft = frame_types[i];
+        if ft == 0x00 || ft == 0x01 || ft == 0x05 {
+            return None;
+        }
+        if !saw_settings {
+            if ft != 0x04 { return None; }
+            saw_settings = true;
+        } else {
+            if ft == 0x04 { return None; }
+            if ft == 0x0D && !is_server { return None; }
+        }
+        if accepted < n { accepted += 1; }
+        i += 1;
+    }
+    Some(accepted)
+}
+
+/// Models RFC 9114 §4.1 HTTP/3 request/response stream frame ordering (1xx informational HEADERS -> final HEADERS -> DATA* -> optional trailers HEADERS -> FIN)
+/// (`marbhttp-h3/src/conn.rs::H3Role`, `marbhttp-h3/src/conn.rs::H3Event`, `marbhttp-h3/src/conn_state.rs::PUSH_AWAIT_FINAL`).
+#[total]
+pub fn w12_h3_request_stream_state_machine_kernel(
+    is_response: bool,
+    frame_types: &[u8],
+    is_info_1xx: &[u8],
+    cl_expected: usize,
+    data_lens: &[usize],
+) -> Option<(u8, usize)>
+    requires { length frame_types.now ≡ length is_info_1xx.now }
+    requires { length frame_types.now ≡ length data_lens.now }
+    ensures { (st : ℕ) → (bytes : ℕ) → result ≡ Some (st, bytes) → specs.w12_h3_req_fsm_spec st ≡ true }
+{
+    let n = frame_types.len();
+    // state: 0=init, 1=await_final_hdrs, 2=body_data, 3=trailers_recv, 4=fin
+    let mut state: u8 = 0;
+    let mut data_recv: usize = 0;
+    let mut i: usize = 0;
+    'w12_h3rf_lp: while i < n {
+        let ft = frame_types[i];
+        let info = is_info_1xx[i];
+        let dlen = data_lens[i];
+        if ft == 0x03 || ft == 0x04 || ft == 0x07 || ft == 0x0D {
+            return None;
+        }
+        if state == 4 {
+            return None;
+        }
+        if ft == 0x01 {
+            if state == 0 || state == 1 {
+                if is_response && info != 0 {
+                    state = 1;
+                } else {
+                    state = 2;
+                }
+            } else if state == 2 {
+                if info != 0 { return None; }
+                state = 3;
+            } else {
+                return None;
+            }
+        } else if ft == 0x00 {
+            if state != 2 { return None; }
+            if cl_expected > 0 && dlen > cl_expected - data_recv {
+                return None;
+            }
+            data_recv = data_recv.saturating_add(dlen);
+        } else if ft == 0x05 {
+            if is_response || state != 0 {
+                if !is_response { return None; }
+            }
+        } else if ft == 0xFF {
+            if state != 2 && state != 3 { return None; }
+            if cl_expected > 0 && data_recv != cl_expected {
+                return None;
+            }
+            state = 4;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((state, data_recv))
+}
+
+/// Models RFC 9297 §3.2 HTTP Capsule Protocol TLV stream parser (validating known & unknown capsules)
+/// (`marbhttp-h3/src/masque.rs::CAPSULE_PROTOCOL_HEADER`, `marbhttp-h3/src/masque.rs::CAPSULE_TYPE_ADDRESS_ASSIGN`,
+/// `marbhttp-h3/src/masque.rs::CAPSULE_TYPE_ADDRESS_REQUEST`, `marbhttp-h3/src/masque.rs::CAPSULE_TYPE_ROUTE_ADVERTISEMENT`).
+#[total]
+pub fn w12_h3_capsule_stream_decode_kernel(wire: &[u8]) -> Option<(usize, usize, usize)>
+    ensures { (cnt : ℕ) → (known : ℕ) → (unk : ℕ) → result ≡ Some (cnt, known, unk) → specs.w12_h3_cap_dec_spec cnt (length wire.now) ≡ true }
+{
+    let n = wire.len();
+    let mut pos: usize = 0;
+    let mut total: usize = 0;
+    let mut known: usize = 0;
+    let mut unknown: usize = 0;
+    'w12_h3cd_lp: while pos < n {
+        let tb = wire[pos];
+        let ctype: u64 = if (tb >> 6) == 0 {
+            pos += 1;
+            (tb & 0x3F) as u64
+        } else if (tb >> 6) == 1 {
+            if n - pos < 2 { return None; }
+            let v = (((tb & 0x3F) as u64) << 8) | (wire[pos + 1] as u64);
+            pos += 2;
+            v
+        } else {
+            return None;
+        };
+        if pos >= n { return None; }
+        let lb = wire[pos];
+        let clen: usize = if (lb >> 6) == 0 {
+            pos += 1;
+            (lb & 0x3F) as usize
+        } else if (lb >> 6) == 1 {
+            if n - pos < 2 { return None; }
+            let v = (((lb & 0x3F) as usize) << 8) | (wire[pos + 1] as usize);
+            pos += 2;
+            v
+        } else {
+            return None;
+        };
+        if clen > n - pos { return None; }
+        if ctype == 0x00 || ctype == 0x01 || ctype == 0x02 || ctype == 0x03 || ctype == 0x2843 {
+            if known < n { known += 1; }
+        } else {
+            if unknown < n { unknown += 1; }
+        }
+        pos += clen;
+        if total < n { total += 1; }
+    }
+    Some((total, known, unknown))
+}
+
+/// Models WebTransport concurrent-session table & draining quota state machine
+/// (`marbhttp-h3/src/conn_state.rs::WT_ST_ACTIVE`, `marbhttp-h3/src/conn_state.rs::WT_ST_DRAINING`,
+/// `marbhttp-h3/src/conn_state.rs::WT_ST_EXT_CONNECT_PENDING`, `marbhttp-h3/src/lib.rs::MAX_WT_STREAMS`).
+#[total]
+pub fn w12_h3_wt_session_table_quota_fsm_kernel(
+    ops: &[u8],
+    session_ids: &[u64],
+    max_sessions: usize,
+) -> Option<(usize, usize, usize)>
+    requires { length ops.now ≡ length session_ids.now }
+    requires { max_sessions ≥ 1 }
+    ensures { (act : ℕ) → (dr : ℕ) → (cl : ℕ) → result ≡ Some (act, dr, cl) → specs.w12_wt_sess_tbl_spec act max_sessions ≡ true }
+{
+    let n = ops.len();
+    let mut active: usize = 0;
+    let mut draining: usize = 0;
+    let mut closed: usize = 0;
+    let mut max_seen_sid: u64 = 0;
+    let mut i: usize = 0;
+    'w12_wtst_lp: while i < n {
+        let op = ops[i];
+        let sid = session_ids[i];
+        if (sid & 3) != 0 { return None; }
+        if op == 0 {
+            if active >= max_sessions { return None; }
+            if active > 0 && sid <= max_seen_sid { return None; }
+            max_seen_sid = sid;
+            active += 1;
+        } else if op == 1 {
+            if active == 0 { return None; }
+            active -= 1;
+            if draining < n { draining += 1; }
+        } else if op == 2 {
+            if draining > 0 {
+                draining -= 1;
+            } else if active > 0 {
+                active -= 1;
+            } else {
+                return None;
+            }
+            if closed < n { closed += 1; }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some((active, draining, closed))
+}
+
+/// Models RFC 9484 MASQUE `CONNECT-IP` IPv4 route-table range lookup with protocol filter
+/// (`marbhttp-header-secure/src/masque_ip.rs::IpAddressRange`, `marbhttp-header-secure/src/masque_ip.rs::AssignedAddress`).
+#[total]
+pub fn w12_masque_ip_route_lookup_kernel(
+    starts: &[u32],
+    ends: &[u32],
+    protos: &[u8],
+    dst_ip: u32,
+    ip_proto: u8,
+) -> Option<usize>
+    requires { length starts.now ≡ length ends.now }
+    requires { length starts.now ≡ length protos.now }
+    ensures { (idx : ℕ) → result ≡ Some idx → specs.w12_msq_route_match_spec idx (length starts.now) ≡ true }
+{
+    let n = starts.len();
+    let mut i: usize = 0;
+    'w12_mrl_lp: while i < n {
+        let s = starts[i];
+        let e = ends[i];
+        let pr = protos[i];
+        if s <= e && dst_ip >= s && dst_ip <= e && (pr == 0 || pr == ip_proto) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+
+
+
+
+
+
+pub mod w12_mut_slice_kernels {
+    /// Models RFC 9114 §7.1 HTTP/3 frame header + payload encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/conn.rs::H3Role`, `marbhttp-h3/src/conn.rs::H3Event`).
+    #[total]
+    pub fn w12_h3_frame_header_encode_into(
+        frame_type: u8,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h3fh_enc_spec w (length out.old) ≡ true }
+    {
+        if frame_type == 0x02 || frame_type == 0x06 || frame_type == 0x08 || frame_type == 0x09 || frame_type > 63 {
+            return None;
+        }
+        let plen = payload.len();
+        let cap = out.len();
+        let len_bytes: usize = if plen <= 63 { 1 } else if plen <= 16_383 { 2 } else { return None; };
+        let hdr_len = 1 + len_bytes;
+        if hdr_len > cap || plen > cap - hdr_len {
+            return None;
+        }
+        out[0] = frame_type;
+        let mut pos: usize = 1;
+        if len_bytes == 1 {
+            out[1] = plen as u8;
+            pos = 2;
+        } else {
+            out[1] = 0x40 | ((plen >> 8) as u8 & 0x3F);
+            out[2] = (plen & 0xFF) as u8;
+            pos = 3;
+        }
+        let mut i: usize = 0;
+        'w12_h3f_cp: while i < plen {
+            if pos >= cap { return None; }
+            out[pos] = payload[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9114 §7.2.4 HTTP/3 `SETTINGS` frame encoder rejecting reserved H2 setting IDs into `&mut [u8]`
+    /// (`marbhttp-h3/src/conn.rs::FAST_CFG_SERVER`).
+    #[total]
+    pub fn w12_h3_settings_frame_encode_into(
+        ids: &[u8],
+        vals: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length ids.now ≡ length vals.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h3set_enc_spec w (length out.old) ≡ true }
+    {
+        let n = ids.len();
+        let cap = out.len();
+        if n > 31 { return None; }
+        let body_len = n * 2;
+        if cap < 2 || body_len > cap - 2 {
+            return None;
+        }
+        out[0] = 0x04;
+        out[1] = body_len as u8;
+        let mut pos: usize = 2;
+        let mut seen_mask: u64 = 0;
+        let mut i: usize = 0;
+        'w12_h3se_lp: while i < n {
+            let id = ids[i];
+            let v = vals[i];
+            if id > 63 || v > 63 || id == 0x02 || id == 0x03 || id == 0x04 || id == 0x05 {
+                return None;
+            }
+            let bit: u64 = 1u64 << (id as u32);
+            if (seen_mask & bit) != 0 {
+                return None;
+            }
+            seen_mask |= bit;
+            if cap - pos < 2 { return None; }
+            out[pos] = id;
+            out[pos + 1] = v;
+            pos += 2;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models WebTransport `CLOSE_WEBTRANSPORT_SESSION` capsule encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/webtransport.rs::WT_CLOSE_MESSAGE_MAX_LEN`,
+    /// `marbhttp-header-secure/src/webtransport.rs::CAPSULE_TYPE_WT_RESET_STREAM`).
+    #[total]
+    pub fn w12_h3_wt_close_capsule_encode_into(
+        app_error: u32,
+        msg: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_wt_cls_enc_spec w (length out.old) ≡ true }
+    {
+        let mlen = msg.len();
+        let cap = out.len();
+        if mlen > 1024 { return None; }
+        let payload_len = 4 + mlen;
+        let len_bytes: usize = if payload_len <= 63 { 1 } else { 2 };
+        let hdr_len = 2 + len_bytes + 4;
+        if hdr_len > cap || mlen > cap - hdr_len {
+            return None;
+        }
+        out[0] = 0x68;
+        out[1] = 0x43;
+        let mut pos: usize = 2;
+        if len_bytes == 1 {
+            out[pos] = payload_len as u8;
+            pos += 1;
+        } else {
+            out[pos] = 0x40 | ((payload_len >> 8) as u8 & 0x3F);
+            out[pos + 1] = (payload_len & 0xFF) as u8;
+            pos += 2;
+        }
+        out[pos] = ((app_error >> 24) & 0xFF) as u8;
+        out[pos + 1] = ((app_error >> 16) & 0xFF) as u8;
+        out[pos + 2] = ((app_error >> 8) & 0xFF) as u8;
+        out[pos + 3] = (app_error & 0xFF) as u8;
+        pos += 4;
+        let mut i: usize = 0;
+        'w12_wtcl_cp: while i < mlen {
+            if pos >= cap { return None; }
+            out[pos] = msg[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9298 MASQUE `CONNECT-UDP` HTTP/3 datagram encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/masque.rs::encode_h3_masque_datagram`, `marbhttp-h3/src/masque.rs::MASQUE_CONTEXT_ID_ZERO`).
+    #[total]
+    pub fn w12_masque_udp_datagram_encode_into(
+        quarter_stream_id: u8,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_msq_dg_enc_spec w (length out.old) ≡ true }
+    {
+        let plen = payload.len();
+        let cap = out.len();
+        if quarter_stream_id > 63 || cap < 2 || plen > cap - 2 {
+            return None;
+        }
+        out[0] = quarter_stream_id;
+        out[1] = 0x00;
+        let mut pos: usize = 2;
+        let mut i: usize = 0;
+        'w12_mudp_cp: while i < plen {
+            if pos >= cap { return None; }
+            out[pos] = payload[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9484 MASQUE `ADDRESS_ASSIGN` IPv4 capsule encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/masque.rs::CAPSULE_TYPE_ADDRESS_ASSIGN`, `marbhttp-h3/src/masque.rs::MAX_MASQUE_IP_ENTRIES`).
+    #[total]
+    pub fn w12_masque_ip_address_assign_capsule_encode_into(
+        req_ids: &[u8],
+        ipv4s: &[u32],
+        prefixes: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length req_ids.now ≡ length ipv4s.now }
+        requires { length req_ids.now ≡ length prefixes.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_msq_ip_enc_spec w (length out.old) ≡ true }
+    {
+        let n = req_ids.len();
+        let cap = out.len();
+        if n == 0 || n > 8 { return None; }
+        let body_len = n * 7;
+        if cap < 2 || body_len > cap - 2 {
+            return None;
+        }
+        out[0] = 0x01;
+        out[1] = body_len as u8;
+        let mut pos: usize = 2;
+        let mut i: usize = 0;
+        'w12_mipa_lp: while i < n {
+            let rid = req_ids[i];
+            let ip = ipv4s[i];
+            let pfx = prefixes[i];
+            if rid > 63 || pfx > 32 || cap - pos < 7 {
+                return None;
+            }
+            out[pos] = rid;
+            out[pos + 1] = 4;
+            out[pos + 2] = ((ip >> 24) & 0xFF) as u8;
+            out[pos + 3] = ((ip >> 16) & 0xFF) as u8;
+            out[pos + 4] = ((ip >> 8) & 0xFF) as u8;
+            out[pos + 5] = (ip & 0xFF) as u8;
+            out[pos + 6] = pfx;
+            if cap - pos < 7 { return None; }
+            pos += 7;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 7838 `Alt-Svc: <alpn>="<host>:<port>"` entry encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/altsvc.rs::AltSvcEntry`, `marbhttp-header-secure/src/altsvc.rs::write_into`).
+    #[total]
+    pub fn w12_altsvc_entry_encode_into(
+        alpn: &[u8],
+        host: &[u8],
+        port: u16,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_altsvc_enc_spec w (length out.old) ≡ true }
+    {
+        let al = alpn.len();
+        let hl = host.len();
+        let cap = out.len();
+        if al == 0 || port == 0 || cap < 10 || al > cap - 10 || hl > cap - 10 - al {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_ase_a: while i < al {
+            let b = alpn[i];
+            if b <= 0x20 || b >= 0x7F || b == b'=' || pos >= cap { return None; }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < 2 { return None; }
+        out[pos] = b'=';
+        out[pos + 1] = b'"';
+        pos += 2;
+        let mut j: usize = 0;
+        'w12_ase_h: while j < hl {
+            let b = host[j];
+            if b <= 0x20 || b >= 0x7F || b == b'"' || pos >= cap { return None; }
+            out[pos] = b;
+            pos += 1;
+            j += 1;
+        }
+        if cap - pos < 7 { return None; }
+        out[pos] = b':';
+        pos += 1;
+        if port >= 10000 { out[pos] = b'0' + ((port / 10000) % 10) as u8; pos += 1; }
+        if port >= 1000 { out[pos] = b'0' + ((port / 1000) % 10) as u8; pos += 1; }
+        if port >= 100 { out[pos] = b'0' + ((port / 100) % 10) as u8; pos += 1; }
+        if port >= 10 { out[pos] = b'0' + ((port / 10) % 10) as u8; pos += 1; }
+        out[pos] = b'0' + (port % 10) as u8;
+        pos += 1;
+        out[pos] = b'"';
+        Some(pos + 1)
+    }
+    /// Models RFC 9458 §3.1 OHTTP HPKE key-config serializer into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/ohttp.rs::encode_key_config`, `marbhttp-header-secure/src/ohttp.rs::HpkeKemId`,
+    /// `marbhttp-header-secure/src/ohttp.rs::HpkeKdfId`, `marbhttp-header-secure/src/ohttp.rs::HpkeAeadId`).
+    #[total]
+    pub fn w12_ohttp_key_config_encode_into(
+        key_id: u8,
+        kem_id: u16,
+        pub_key: &[u8],
+        kdf_ids: &[u16],
+        aead_ids: &[u16],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length kdf_ids.now ≡ length aead_ids.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_ohttp_kc_enc_spec w (length out.old) ≡ true }
+    {
+        let pk_len = pub_key.len();
+        let sn = kdf_ids.len();
+        let cap = out.len();
+        if pk_len == 0 || pk_len > 256 || sn == 0 || sn > 16 {
+            return None;
+        }
+        let suites_bytes = sn * 4;
+        if cap < 5 || pk_len > cap - 5 || suites_bytes > cap - 5 - pk_len {
+            return None;
+        }
+        out[0] = key_id;
+        out[1] = ((kem_id >> 8) & 0xFF) as u8;
+        out[2] = (kem_id & 0xFF) as u8;
+        let mut pos: usize = 3;
+        let mut i: usize = 0;
+        'w12_okc_pk: while i < pk_len {
+            if pos >= cap { return None; }
+            out[pos] = pub_key[i];
+            pos += 1;
+            i += 1;
+        }
+        if cap - pos < 2 { return None; }
+        out[pos] = ((suites_bytes >> 8) & 0xFF) as u8;
+        out[pos + 1] = (suites_bytes & 0xFF) as u8;
+        pos += 2;
+        let mut j: usize = 0;
+        'w12_okc_su: while j < sn {
+            let kdf = kdf_ids[j];
+            let aead = aead_ids[j];
+            if cap - pos < 4 { return None; }
+            out[pos] = ((kdf >> 8) & 0xFF) as u8;
+            out[pos + 1] = (kdf & 0xFF) as u8;
+            out[pos + 2] = ((aead >> 8) & 0xFF) as u8;
+            out[pos + 3] = (aead & 0xFF) as u8;
+            pos += 4;
+            j += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9114 §7.2.3 HTTP/3 `CANCEL_PUSH` frame encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/conn_state.rs::PushStreamState`).
+    #[total]
+    pub fn w12_h3_cancel_push_frame_encode_into(push_id: u64, out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h3_cp_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if push_id <= 63 {
+            if cap < 3 { return None; }
+            out[0] = 0x03;
+            out[1] = 1;
+            out[2] = push_id as u8;
+            Some(3)
+        } else if push_id <= 16_383 {
+            if cap < 4 { return None; }
+            out[0] = 0x03;
+            out[1] = 2;
+            out[2] = 0x40 | ((push_id >> 8) as u8 & 0x3F);
+            out[3] = (push_id & 0xFF) as u8;
+            Some(4)
+        } else if push_id <= 1_073_741_823 {
+            if cap < 6 { return None; }
+            out[0] = 0x03;
+            out[1] = 4;
+            out[2] = 0x80 | ((push_id >> 24) as u8 & 0x3F);
+            out[3] = ((push_id >> 16) & 0xFF) as u8;
+            out[4] = ((push_id >> 8) & 0xFF) as u8;
+            out[5] = (push_id & 0xFF) as u8;
+            Some(6)
+        } else {
+            None
+        }
+    }
+    /// Models RFC 9114 §7.2.7 HTTP/3 `MAX_PUSH_ID` frame encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/conn_state.rs::BlockedPushMeta`).
+    #[total]
+    pub fn w12_h3_max_push_id_frame_encode_into(max_push_id: u64, out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h3_mp_enc_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if max_push_id <= 63 {
+            if cap < 3 { return None; }
+            out[0] = 0x0D;
+            out[1] = 1;
+            out[2] = max_push_id as u8;
+            Some(3)
+        } else if max_push_id <= 16_383 {
+            if cap < 4 { return None; }
+            out[0] = 0x0D;
+            out[1] = 2;
+            out[2] = 0x40 | ((max_push_id >> 8) as u8 & 0x3F);
+            out[3] = (max_push_id & 0xFF) as u8;
+            Some(4)
+        } else {
+            None
+        }
+    }
+    /// Models WebTransport `WT-Available-Protocols` SFV quoted-string list encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/webtransport.rs::encode_wt_available_protocols`,
+    /// `marbhttp-header-secure/src/webtransport.rs::encode_wt_protocol`).
+    #[total]
+    pub fn w12_wt_available_protocols_sfv_encode_into(
+        buf: &[u8],
+        offs: &[usize],
+        lens: &[usize],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length offs.now ≡ length lens.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_wt_avp_enc_spec w (length out.old) ≡ true }
+    {
+        let n = offs.len();
+        let blen = buf.len();
+        let cap = out.len();
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_wtap_o: while i < n {
+            let off = offs[i];
+            let plen = lens[i];
+            if plen == 0 || off > blen || plen > blen - off {
+                return None;
+            }
+            if i > 0 {
+                if cap - pos < 2 { return None; }
+                out[pos] = b',';
+                out[pos + 1] = b' ';
+                pos += 2;
+            }
+            if cap - pos < 2 || plen > cap - pos - 2 {
+                return None;
+            }
+            out[pos] = b'"';
+            pos += 1;
+            let mut k: usize = 0;
+            'w12_wtap_c: while k < plen {
+                let b = buf[off + k];
+                if b < 0x20 || b >= 0x7F || b == b'"' || b == b'\\' || pos >= cap {
+                    return None;
+                }
+                out[pos] = b;
+                pos += 1;
+                k += 1;
+            }
+            if pos >= cap { return None; }
+            out[pos] = b'"';
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9484 MASQUE `ROUTE_ADVERTISEMENT` IPv4 range capsule encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/masque.rs::CAPSULE_TYPE_ROUTE_ADVERTISEMENT`, `marbhttp-header-secure/src/masque_ip.rs::IpAddressRange`).
+    #[total]
+    pub fn w12_masque_ip_route_advert_capsule_encode_into(
+        starts: &[u32],
+        ends: &[u32],
+        protos: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length starts.now ≡ length ends.now }
+        requires { length starts.now ≡ length protos.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_msq_rt_enc_spec w (length out.old) ≡ true }
+    {
+        let n = starts.len();
+        let cap = out.len();
+        if n == 0 || n > 6 { return None; }
+        let body_len = n * 10;
+        if cap < 2 || body_len > cap - 2 { return None; }
+        out[0] = 0x03;
+        out[1] = body_len as u8;
+        let mut pos: usize = 2;
+        let mut i: usize = 0;
+        'w12_mra_lp: while i < n {
+            let s = starts[i];
+            let e = ends[i];
+            let pr = protos[i];
+            if s > e || cap - pos < 10 { return None; }
+            out[pos] = 4;
+            out[pos + 1] = ((s >> 24) & 0xFF) as u8;
+            out[pos + 2] = ((s >> 16) & 0xFF) as u8;
+            out[pos + 3] = ((s >> 8) & 0xFF) as u8;
+            out[pos + 4] = (s & 0xFF) as u8;
+            out[pos + 5] = ((e >> 24) & 0xFF) as u8;
+            out[pos + 6] = ((e >> 16) & 0xFF) as u8;
+            out[pos + 7] = ((e >> 8) & 0xFF) as u8;
+            out[pos + 8] = (e & 0xFF) as u8;
+            out[pos + 9] = pr;
+            if cap - pos < 10 { return None; }
+            pos += 10;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9458 §4.3 OHTTP Encapsulated Request (`key_id || kem || kdf || aead || enc || ct`) encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/ohttp.rs::encode_encapsulated_request`, `marbhttp-header-secure/src/ohttp.rs::OhttpSymmetricSuite`).
+    #[total]
+    pub fn w12_ohttp_encap_req_header_encode_into(
+        key_id: u8,
+        kem_id: u16,
+        kdf_id: u16,
+        aead_id: u16,
+        enc_key: &[u8],
+        ct: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_ohttp_req_enc_spec w (length out.old) ≡ true }
+    {
+        let el = enc_key.len();
+        let cl = ct.len();
+        let cap = out.len();
+        if el == 0 || cap < 7 || el > cap - 7 || cl > cap - 7 - el {
+            return None;
+        }
+        out[0] = key_id;
+        out[1] = ((kem_id >> 8) & 0xFF) as u8;
+        out[2] = (kem_id & 0xFF) as u8;
+        out[3] = ((kdf_id >> 8) & 0xFF) as u8;
+        out[4] = (kdf_id & 0xFF) as u8;
+        out[5] = ((aead_id >> 8) & 0xFF) as u8;
+        out[6] = (aead_id & 0xFF) as u8;
+        let mut pos: usize = 7;
+        let mut i: usize = 0;
+        'w12_oreq_e: while i < el {
+            if pos >= cap { return None; }
+            out[pos] = enc_key[i];
+            pos += 1;
+            i += 1;
+        }
+        let mut j: usize = 0;
+        'w12_oreq_c: while j < cl {
+            if pos >= cap { return None; }
+            out[pos] = ct[j];
+            pos += 1;
+            j += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9458 §4.4 OHTTP Encapsulated Response (`response_nonce || ct`) encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/ohttp.rs::encode_encapsulated_response`).
+    #[total]
+    pub fn w12_ohttp_encap_resp_encode_into(
+        resp_nonce: &[u8],
+        ct: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_ohttp_resp_enc_spec w (length out.old) ≡ true }
+    {
+        let nl = resp_nonce.len();
+        let cl = ct.len();
+        let cap = out.len();
+        if nl < 16 || nl > 64 || nl > cap || cl > cap - nl {
+            return None;
+        }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_oresp_n: while i < nl {
+            if pos >= cap { return None; }
+            out[pos] = resp_nonce[i];
+            pos += 1;
+            i += 1;
+        }
+        let mut j: usize = 0;
+        'w12_oresp_c: while j < cl {
+            if pos >= cap { return None; }
+            out[pos] = ct[j];
+            pos += 1;
+            j += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 8470 `HTTP/1.1 425 Too Early\r\nContent-Length: 0\r\n\r\n` response encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/early_data.rs::encode_too_early_http1`, `marbhttp-header-secure/src/early_data.rs::TOO_EARLY_STATUS`).
+    #[total]
+    pub fn w12_early_data_too_early_http1_encode_into(out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_ed_425_enc_spec w (length out.old) ≡ true }
+    {
+        let resp: [u8; 45] = *b"HTTP/1.1 425 Too Early\r\nContent-Length: 0\r\n\r\n";
+        if out.len() < 44 { return None; }
+        out[0] = resp[0]; out[1] = resp[1]; out[2] = resp[2]; out[3] = resp[3];
+        out[4] = resp[4]; out[5] = resp[5]; out[6] = resp[6]; out[7] = resp[7];
+        out[8] = resp[8]; out[9] = resp[9]; out[10] = resp[10]; out[11] = resp[11];
+        out[12] = resp[12]; out[13] = resp[13]; out[14] = resp[14]; out[15] = resp[15];
+        out[16] = resp[16]; out[17] = resp[17]; out[18] = resp[18]; out[19] = resp[19];
+        out[20] = resp[20]; out[21] = resp[21]; out[22] = resp[22]; out[23] = resp[23];
+        out[24] = resp[24]; out[25] = resp[25]; out[26] = resp[26]; out[27] = resp[27];
+        out[28] = resp[28]; out[29] = resp[29]; out[30] = resp[30]; out[31] = resp[31];
+        out[32] = resp[32]; out[33] = resp[33]; out[34] = resp[34]; out[35] = resp[35];
+        out[36] = resp[36]; out[37] = resp[37]; out[38] = resp[38]; out[39] = resp[39];
+        out[40] = resp[40]; out[41] = resp[41]; out[42] = resp[42]; out[43] = resp[43];
+        Some(44)
+    }
+    /// Models WebTransport `WT_RESET_STREAM` capsule encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/webtransport.rs::CAPSULE_TYPE_WT_RESET_STREAM`).
+    #[total]
+    pub fn w12_wt_reset_stream_capsule_encode_into(
+        stream_id: u8,
+        app_error: u8,
+        final_size: u8,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_wt_rst_enc_spec w (length out.old) ≡ true }
+    {
+        if stream_id > 63 || app_error > 63 || final_size > 63 || out.len() < 6 {
+            return None;
+        }
+        out[0] = 0x68;
+        out[1] = 0x45;
+        out[2] = 3;
+        out[3] = stream_id;
+        out[4] = app_error;
+        out[5] = final_size;
+        Some(6)
+    }
+    /// Models RFC 9218 §7.2 HTTP/3 `PRIORITY_UPDATE` (0x0f0700 request / 0x0f0701 push) frame encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/conn.rs::H3Role`, `marbhttp-h3/src/conn.rs::H3Event`).
+    #[total]
+    pub fn w12_h3_priority_update_frame_encode_into(
+        is_push: bool,
+        element_id: u8,
+        field_val: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h3_prio_upd_enc_spec w (length out.old) ≡ true }
+    {
+        let flen = field_val.len();
+        let cap = out.len();
+        if element_id > 63 || flen > 62 {
+            return None;
+        }
+        let payload_len = 1 + flen;
+        if cap < 6 || flen > cap - 6 {
+            return None;
+        }
+        out[0] = 0x80;
+        out[1] = 0x0F;
+        out[2] = 0x07;
+        out[3] = if is_push { 0x01 } else { 0x00 };
+        out[4] = payload_len as u8;
+        out[5] = element_id;
+        let mut pos: usize = 6;
+        let mut i: usize = 0;
+        'w12_h3pu_cp: while i < flen {
+            let b = field_val[i];
+            if b < 0x20 || b >= 0x7F || pos >= cap { return None; }
+            out[pos] = b;
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models WebTransport `WT_STOP_SENDING` capsule encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/webtransport.rs::WT_MAX_STREAMS_LIMIT`).
+    #[total]
+    pub fn w12_wt_stop_sending_capsule_encode_into(
+        stream_id: u8,
+        app_error: u8,
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_wt_stop_enc_spec w (length out.old) ≡ true }
+    {
+        if stream_id > 63 || app_error > 63 || out.len() < 5 {
+            return None;
+        }
+        out[0] = 0x68;
+        out[1] = 0x46;
+        out[2] = 2;
+        out[3] = stream_id;
+        out[4] = app_error;
+        Some(5)
+    }
+    /// Models RFC 7838 `Alt-Svc: clear` encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/altsvc.rs::AltSvc`).
+    #[total]
+    pub fn w12_altsvc_clear_encode_into(out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_altsvc_clear_enc_spec w (length out.old) ≡ true }
+    {
+        if out.len() < 5 { return None; }
+        out[0] = b'c';
+        out[1] = b'l';
+        out[2] = b'e';
+        out[3] = b'a';
+        out[4] = b'r';
+        Some(5)
+    }
+    /// Models RFC 9458 §3.2 OHTTP `application/ohttp-keys` length-prefixed KeyConfig list encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/ohttp.rs::encode_key_configs`, `marbhttp-header-secure/src/ohttp.rs::OhttpError`).
+    #[total]
+    pub fn w12_ohttp_key_configs_list_encode_into(
+        buf: &[u8],
+        offs: &[usize],
+        lens: &[usize],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length offs.now ≡ length lens.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_ohttp_bhttp_enc_spec w (length out.old) ≡ true }
+    {
+        let n = offs.len();
+        let blen = buf.len();
+        let cap = out.len();
+        if n == 0 || cap < 3 { return None; }
+        let mut pos: usize = 0;
+        let mut i: usize = 0;
+        'w12_okl_o: while i < n {
+            let off = offs[i];
+            let clen = lens[i];
+            if clen == 0 || clen > 65_535 || off > blen || clen > blen - off {
+                return None;
+            }
+            if cap - pos < 2 || clen > cap - pos - 2 {
+                return None;
+            }
+            out[pos] = ((clen >> 8) & 0xFF) as u8;
+            out[pos + 1] = (clen & 0xFF) as u8;
+            pos += 2;
+            let mut k: usize = 0;
+            'w12_okl_c: while k < clen {
+                if pos >= cap || k >= blen - off { return None; }
+                out[pos] = buf[off + k];
+                pos += 1;
+                k += 1;
+            }
+            i += 1;
+        }
+        if pos < 3 { return None; }
+        Some(pos)
+    }
+    /// Models RFC 9000 §19.3 QUIC `ACK` (0x02) frame encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/quic.rs::QuicPacketHeader`).
+    #[total]
+    pub fn w12_quic_ack_frame_encode_into(
+        largest_acked: u8,
+        ack_delay: u8,
+        first_range: u8,
+        gaps: &[u8],
+        ranges: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length gaps.now ≡ length ranges.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_q_ack_enc_spec w (length out.old) ≡ true }
+    {
+        let n = gaps.len();
+        let cap = out.len();
+        if largest_acked > 63 || ack_delay > 63 || first_range > largest_acked || n > 31 {
+            return None;
+        }
+        let extra = n * 2;
+        if cap < 5 || extra > cap - 5 {
+            return None;
+        }
+        out[0] = 0x02;
+        out[1] = largest_acked;
+        out[2] = ack_delay;
+        out[3] = n as u8;
+        out[4] = first_range;
+        let mut pos: usize = 5;
+        let mut i: usize = 0;
+        'w12_qae_lp: while i < n {
+            let g = gaps[i];
+            let r = ranges[i];
+            if g > 63 || r > 63 || cap - pos < 2 {
+                return None;
+            }
+            out[pos] = g;
+            out[pos + 1] = r;
+            pos += 2;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9000 §19.15 QUIC `NEW_CONNECTION_ID` (0x18) frame encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/quic.rs::MAX_CID_LEN`, `marbhttp-h3/src/quic.rs::STATELESS_RESET_TOKEN_LEN`).
+    #[total]
+    pub fn w12_quic_new_cid_frame_encode_into(
+        seq_num: u8,
+        retire_prior: u8,
+        cid: &[u8],
+        reset_token: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_q_new_cid_enc_spec w (length out.old) ≡ true }
+    {
+        let clen = cid.len();
+        let cap = out.len();
+        if seq_num > 63 || retire_prior > seq_num || clen == 0 || clen > 20 || reset_token.len() != 16 {
+            return None;
+        }
+        if cap < 20 || clen > cap - 20 {
+            return None;
+        }
+        out[0] = 0x18;
+        out[1] = seq_num;
+        out[2] = retire_prior;
+        out[3] = clen as u8;
+        let mut pos: usize = 4;
+        let mut i: usize = 0;
+        'w12_qnc_c: while i < clen {
+            if pos >= cap { return None; }
+            out[pos] = cid[i];
+            pos += 1;
+            i += 1;
+        }
+        let mut j: usize = 0;
+        'w12_qnc_t: while j < 16 {
+            if pos >= cap { return None; }
+            out[pos] = reset_token[j];
+            pos += 1;
+            j += 1;
+        }
+        Some(pos)
+    }
+    /// Models RFC 9114 §7.2.5 HTTP/3 `PUSH_PROMISE` (0x05) frame encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/conn_state.rs::PushStreamState`, `marbhttp-h3/src/conn_state.rs::PUSH_HDRS_RECV`).
+    #[total]
+    pub fn w12_h3_push_promise_frame_encode_into(
+        push_id: u8,
+        encoded_hdrs: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_h3_push_prom_enc_spec w (length out.old) ≡ true }
+    {
+        let hlen = encoded_hdrs.len();
+        let cap = out.len();
+        if push_id > 63 || hlen > 62 {
+            return None;
+        }
+        if cap < 3 || hlen > cap - 3 {
+            return None;
+        }
+        out[0] = 0x05;
+        out[1] = (1 + hlen) as u8;
+        out[2] = push_id;
+        let mut pos: usize = 3;
+        let mut i: usize = 0;
+        'w12_h3pp_cp: while i < hlen {
+            if pos >= cap { return None; }
+            out[pos] = encoded_hdrs[i];
+            pos += 1;
+            i += 1;
+        }
+        Some(pos)
+    }
+    /// Models WebTransport `WT_MAX_DATA` capsule encoder into `&mut [u8]`
+    /// (`marbhttp-header-secure/src/webtransport.rs::WT_MAX_STREAMS_LIMIT`).
+    #[total]
+    pub fn w12_wt_max_data_capsule_encode_into(max_data: u64, out: &mut [u8]) -> Option<usize>
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_wt_max_data_cap_spec w (length out.old) ≡ true }
+    {
+        let cap = out.len();
+        if max_data <= 63 {
+            if cap < 4 { return None; }
+            out[0] = 0x68;
+            out[1] = 0x41;
+            out[2] = 1;
+            out[3] = max_data as u8;
+            Some(4)
+        } else if max_data <= 16_383 {
+            if cap < 5 { return None; }
+            out[0] = 0x68;
+            out[1] = 0x41;
+            out[2] = 2;
+            out[3] = 0x40 | ((max_data >> 8) as u8 & 0x3F);
+            out[4] = (max_data & 0xFF) as u8;
+            Some(5)
+        } else if max_data <= 1_073_741_823 {
+            if cap < 7 { return None; }
+            out[0] = 0x68;
+            out[1] = 0x41;
+            out[2] = 4;
+            out[3] = 0x80 | ((max_data >> 24) as u8 & 0x3F);
+            out[4] = ((max_data >> 16) & 0xFF) as u8;
+            out[5] = ((max_data >> 8) & 0xFF) as u8;
+            out[6] = (max_data & 0xFF) as u8;
+            Some(7)
+        } else {
+            None
+        }
+    }
+    /// Models RFC 9484 MASQUE `ADDRESS_REQUEST` IPv4 capsule encoder into `&mut [u8]`
+    /// (`marbhttp-h3/src/masque.rs::CAPSULE_TYPE_ADDRESS_REQUEST`, `marbhttp-h3/src/masque.rs::MAX_MASQUE_IP_ENTRIES`).
+    #[total]
+    pub fn w12_masque_addr_req_capsule_encode_into(
+        req_ids: &[u8],
+        ipv4s: &[u32],
+        prefixes: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>
+        requires { length req_ids.now ≡ length ipv4s.now }
+        requires { length req_ids.now ≡ length prefixes.now }
+        ensures { (w : ℕ) → result ≡ Some w → specs.w12_msq_addr_req_spec w (length out.old) ≡ true }
+    {
+        let n = req_ids.len();
+        let cap = out.len();
+        if n == 0 || n > 8 { return None; }
+        let body_len = n * 7;
+        if cap < 2 || body_len > cap - 2 { return None; }
+        out[0] = 0x02;
+        out[1] = body_len as u8;
+        let mut pos: usize = 2;
+        let mut i: usize = 0;
+        'w12_mar_lp: while i < n {
+            let rid = req_ids[i];
+            let ip = ipv4s[i];
+            let pfx = prefixes[i];
+            if rid > 63 || pfx > 32 || cap - pos < 7 {
+                return None;
+            }
+            out[pos] = rid;
+            out[pos + 1] = 4;
+            out[pos + 2] = ((ip >> 24) & 0xFF) as u8;
+            out[pos + 3] = ((ip >> 16) & 0xFF) as u8;
+            out[pos + 4] = ((ip >> 8) & 0xFF) as u8;
+            out[pos + 5] = (ip & 0xFF) as u8;
+            out[pos + 6] = pfx;
+            if cap - pos < 7 { return None; }
+            pos += 7;
+            i += 1;
+        }
+        Some(pos)
+    }
+}
