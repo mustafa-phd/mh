@@ -838,8 +838,12 @@ rust_cite_re = re.compile(r'(marbhttp-[a-z0-9-]+/src/[A-Za-z0-9_./]+\.rs)(?:::([
 rust_file_cache = {}
 citations_checked = 0
 
+# Generalize declarative item-generating macro extraction so `def_native_mode_pair!`,
+# `def_*!`, `define_*!`, `doc_*!`, `pub_*!`, `priv_*!`, `const_*!`, `impl_*!`,
+# `delegate_*!`, `declare_*!`, and `framing_wrappers!` are all recognized without
+# requiring manual allowlist updates for future macro-generated parser definitions.
 macro_decl_re = re.compile(
-    r'\b(pub_consts|pub_getters|const_setters|def_msg_types|doc_struct|doc_struct_enum|doc_enum|doc_err_enum|def_err_enum|define_config_builders|def_methods|def_status_consts|priv_fns)!\s*([({\[] )'.replace(" ", "")
+    r'\b((?:def|define|doc|pub|priv|const|impl|delegate|declare)_[A-Za-z0-9_]*|framing_wrappers)!\s*([({\[] )'.replace(" ", "")
 )
 macro_close_delim = {"(": ")", "{": "}", "[": "]"}
 
@@ -895,7 +899,7 @@ def rust_file_has_symbol(rs_path, sym_leaf):
         if mname == "pub_consts":
             if pub_const_pat.search(body):
                 return True
-        elif mname in ("pub_getters", "priv_fns"):
+        elif mname in ("pub_getters", "priv_fns", "pub_fns"):
             if getter_pat.search(body):
                 return True
         elif mname == "const_setters":
@@ -1109,6 +1113,7 @@ if os.path.isfile(fetch_script_path) and os.path.isfile(rfc_conf_path):
     with open(rfc_conf_path, "r", encoding="utf-8") as fh:
         rfc_text = fh.read()
     fetched_raw = re.findall(r'^\s*fetch_(?:git_repo|file)\s+"([^"]+)"', fetch_text, re.MULTILINE)
+    fetched_raw.extend(re.findall(r'^\s*"([a-z0-9-]+)\|[^"]+"', fetch_text, re.MULTILINE))
     fetched_suites = set()
     for name in fetched_raw:
         if name == "wpt-urltestdata":
@@ -1205,8 +1210,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/codec.rs",
         ],
         ["body_codecs_lz77_contracts", "body_decompression_contracts"],
-        2900,
-        50,
+        15400,
+        238,
     ),
     (
         "uri_range",
@@ -1219,8 +1224,8 @@ rattle_domain_specs = [
             "marbhttp-header/src/simd/uri_range.rs",
         ],
         ["uri_range_contracts"],
-        1300,
-        24,
+        4200,
+        68,
     ),
     (
         "qpack_hpack_huffman",
@@ -1234,8 +1239,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/huffman.rs",
         ],
         ["header_compression_contracts"],
-        2350,
-        40,
+        8050,
+        130,
     ),
     (
         "quic_h3",
@@ -1256,8 +1261,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/webtransport.rs",
         ],
         ["h3_transport_quic_contracts", "http3_quic_contracts"],
-        1950,
-        23,
+        11800,
+        171,
     ),
     (
         "multipart",
@@ -1269,8 +1274,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/content_disposition.rs",
         ],
         ["multipart_contracts"],
-        1180,
-        20,
+        5100,
+        80,
     ),
     (
         "cookie_auth_http_sig",
@@ -1289,8 +1294,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/sig_crypto.rs",
         ],
         ["cookie_binary_http_arena_contracts", "header_secure_auth_sig_contracts"],
-        2600,
-        41,
+        8500,
+        127,
     ),
     (
         "chunked_http1_http2",
@@ -1368,8 +1373,8 @@ rattle_domain_specs = [
             "simd_header_contracts",
             "web_security_cache_contracts",
         ],
-        3900,
-        35,
+        32900,
+        456,
     ),
 ]
 
@@ -1510,6 +1515,27 @@ if os.path.isdir(rattle_root):
                         f"rattle-coverage-unmapped-rust-src: `{rel}` is not mapped to any domain in scripts/verify_guardrails.sh"
                     )
 
+rattle_antt_specs = 0
+if os.path.isdir(rattle_root):
+    antt_spec_re = re.compile(r'^\s*abbrev\s+pub\s+')
+    for entry in sorted(os.listdir(rattle_root)):
+        specs_file = os.path.join(rattle_root, entry, "specs", "Lib.antt")
+        if os.path.isfile(specs_file):
+            with open(specs_file, "r", encoding="utf-8") as sfh:
+                rattle_antt_specs += sum(1 for ln in sfh if antt_spec_re.match(ln))
+    if rattle_antt_specs < 1900:
+        errors.append(
+            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < Wave 124-F9 baseline 1900"
+        )
+    if rattle_total_kernels < 1950:
+        errors.append(
+            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < Wave 124-F9 baseline 1950"
+        )
+    if citations_checked < 3150:
+        errors.append(
+            f"rattle-citations-regression: citations_checked={citations_checked} < Wave 124-F9 baseline 3150"
+        )
+
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
 
@@ -1519,6 +1545,7 @@ static_payload = {
         "library_src_files_scanned": lib_src_scanned,
         "verification_files_scanned": verification_files_scanned,
         "rattle_crates_checked": rattle_crates_checked,
+        "rattle_antt_specs": rattle_antt_specs,
         "rattle_total_kernels": rattle_total_kernels,
         "rattle_slice_and_loop_kernels": rattle_total_slice_loop,
         "rattle_domain_fn_loc": rattle_total_fn_loc,
@@ -1836,9 +1863,7 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     TARGET_DIR="${CARGO_TARGET_DIR:-target}"
     TARGET_DIR="${TARGET_DIR%/}"
     log_msg "[guardrails] Running pre-commit lockfile, rustfmt, and clippy feature-matrix gates..."
-    run_cmd_logged cargo metadata --locked --format-version 1 >/dev/null
-    run_cmd_logged cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
-    run_cmd_logged cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+    run_cmd_logged mh_check_lockfiles
     run_cmd_logged cargo fmt --all -- --check
     git ls-files --cached --others --exclude-standard '*.rs' | grep -v '^bench/competitors_ext/' | while IFS= read -r f; do
         [ -f "$f" ] && printf '%s\0' "$f"
@@ -1852,12 +1877,15 @@ if [ "$RUN_PRE_COMMIT" -eq 1 ]; then
     done < <(git ls-files --cached --others --exclude-standard 'bench/competitors_ext/*.rs' 'bench/competitors_ext/**/*.rs')
     run_cmd_logged rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
     run_cmd_logged rustfmt --config-path rustfmt.toml --edition 2024 --check fuzz/fuzz_targets/*.rs
-    run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --lib --tests -- -D warnings
-    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc \
-        -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
-    run_cmd_logged cargo clippy --no-deps --no-default-features -p marbhttp-h2 -p marbhttp-h3 --lib --tests -- -D warnings
+    # shellcheck disable=SC2086
+    run_cmd_logged cargo clippy --no-deps --no-default-features $MH_H1_PKGS --lib --tests -- -D warnings
+    # shellcheck disable=SC2086
+    run_cmd_logged cargo clippy --no-deps --no-default-features --features alloc $MH_ALL_LIB_PKGS --lib --tests -- -D warnings
+    # shellcheck disable=SC2086
+    run_cmd_logged cargo clippy --no-deps --no-default-features $MH_H23_PKGS --lib --tests -- -D warnings
     run_cmd_logged cargo clippy --no-deps --workspace --all-targets -- -D warnings
-    run_cmd_logged cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p bench --all-features --all-targets -- -D warnings
+    # shellcheck disable=SC2086
+    run_cmd_logged cargo clippy --no-deps $MH_ALL_FEATURES_PKGS -p bench --all-features --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-h2 --features tokio-async --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps -p marbhttp-h3 --features std --all-targets -- -D warnings
     run_cmd_logged cargo clippy --no-deps --locked --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir "${TARGET_DIR}/fuzz" --all-targets -- -D warnings
@@ -1871,15 +1899,15 @@ if [ "$RUN_FEATURE_MATRIX" -eq 1 ]; then
     run_cmd_logged bash scripts/test_debug_fast.sh --no-default-features
     run_cmd_logged bash scripts/test_debug_fast.sh --alloc
     run_cmd_logged bash scripts/test_debug_fast.sh --all-features
-    for hs_feat in proto-h2-h3 crypto extensions pool std; do
+    for hs_feat in $MH_HEADER_SECURE_ISOLATED_FEATURES; do
         run_cmd_logged cargo check --no-default-features --features "$hs_feat" -p marbhttp-header-secure --lib --tests
     done
-    for codec_feat in std deflate brotli zstd deflate,brotli deflate,zstd brotli,zstd; do
+    for codec_feat in $MH_BODY_CODEC_FEATURES; do
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body --lib --tests
         run_cmd_logged cargo clippy --no-deps --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests -- -D warnings
         run_cmd_logged cargo test --no-default-features --features "$codec_feat" -p marbhttp-body-secure --lib --tests
     done
-    for h3_feat in quinn-proto quinn-proto-ring quinn; do
+    for h3_feat in $MH_H3_SLICE_FEATURES; do
         run_cmd_logged cargo check --no-default-features --features "$h3_feat" -p marbhttp-h3 --lib --tests
     done
     run_cmd_logged cargo test -p marbhttp-h2 --features tokio-async --lib --tests

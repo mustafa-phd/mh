@@ -198,3 +198,105 @@ uri_f7_ipv6_zone_groups_spec groups = leb groups 8
 
 abbrev pub uri_f7_ipv6_zone_len_spec : ℕ → ℕ → Bool
 uri_f7_ipv6_zone_len_spec zlen cap = leb zlen cap
+
+abbrev pub uri_f8_uri_pq_16_31_pos_spec : ℕ → ℕ → Bool
+uri_f8_uri_pq_16_31_pos_spec used cap = leb used cap
+
+abbrev pub uri_f8_uri_pq_16_31_segs_spec : ℕ → ℕ → Bool
+uri_f8_uri_pq_16_31_segs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f8_range_mask_bytes_spec : ℕ → ℕ → Bool
+uri_f8_range_mask_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f8_range_mask_specs_spec : ℕ → ℕ → Bool
+uri_f8_range_mask_specs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f8_short_host_len_spec : ℕ → ℕ → Bool
+uri_f8_short_host_len_spec used cap = leb used cap
+
+abbrev pub uri_f8_short_host_labels_spec : ℕ → ℕ → Bool
+uri_f8_short_host_labels_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f8_abs_uri_off_spec : ℕ → ℕ → Bool
+uri_f8_abs_uri_off_spec used cap = leb used cap
+
+abbrev pub uri_f8_abs_uri_parts_spec : ℕ → ℕ → Bool
+uri_f8_abs_uri_parts_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f8_range_coal_bytes_spec : ℕ → ℕ → Bool
+uri_f8_range_coal_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f8_range_coal_cnt_spec : ℕ → ℕ → Bool
+uri_f8_range_coal_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f8_origin_norm_len_spec : ℕ → ℕ → Bool
+uri_f8_origin_norm_len_spec used cap = leb used cap
+
+abbrev pub uri_f8_origin_norm_hops_spec : ℕ → ℕ → Bool
+uri_f8_origin_norm_hops_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f9_upch_bytes_spec : ℕ → ℕ → Bool
+uri_f9_upch_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f9_upch_segs_spec : ℕ → ℕ → Bool
+uri_f9_upch_segs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f9_usch_bytes_spec : ℕ → ℕ → Bool
+uri_f9_usch_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f9_usch_parts_spec : ℕ → ℕ → Bool
+uri_f9_usch_parts_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f9_rngf_bytes_spec : ℕ → ℕ → Bool
+uri_f9_rngf_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f9_rngf_spans_spec : ℕ → ℕ → Bool
+uri_f9_rngf_spans_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f9_srng_bytes_spec : ℕ → ℕ → Bool
+uri_f9_srng_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f9_srng_specs_spec : ℕ → ℕ → Bool
+uri_f9_srng_specs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f9_rbsk_bytes_spec : ℕ → ℕ → Bool
+uri_f9_rbsk_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f9_rbsk_digits_spec : ℕ → ℕ → Bool
+uri_f9_rbsk_digits_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_crdyn_bytes_spec : ℕ → ℕ → Bool
+uri_f10_crdyn_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_crdyn_ranges_spec : ℕ → ℕ → Bool
+uri_f10_crdyn_ranges_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_uorig_bytes_spec : ℕ → ℕ → Bool
+uri_f10_uorig_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_uorig_segs_spec : ℕ → ℕ → Bool
+uri_f10_uorig_segs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_udots_bytes_spec : ℕ → ℕ → Bool
+uri_f10_udots_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_udots_segs_spec : ℕ → ℕ → Bool
+uri_f10_udots_segs_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_upqfb_bytes_spec : ℕ → ℕ → Bool
+uri_f10_upqfb_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_upqfb_parts_spec : ℕ → ℕ → Bool
+uri_f10_upqfb_parts_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_srng_bytes_spec : ℕ → ℕ → Bool
+uri_f10_srng_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_srng_ranges_spec : ℕ → ℕ → Bool
+uri_f10_srng_ranges_spec cnt cap = leb cnt cap
+
+abbrev pub uri_f10_redor_bytes_spec : ℕ → ℕ → Bool
+uri_f10_redor_bytes_spec used cap = leb used cap
+
+abbrev pub uri_f10_redor_items_spec : ℕ → ℕ → Bool
+uri_f10_redor_items_spec cnt cap = leb cnt cap

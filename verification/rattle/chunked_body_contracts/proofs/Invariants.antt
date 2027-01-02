@@ -2,6 +2,24 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.chunked_body_contracts.crate.given use
+    chk_f10_body_next_frame_data_trailers_fsm_loop-given,
+    chk_f10_body_io_read_vectored_write_slices_fsm_loop-given,
+    chk_f10_body_lib_max_body_total_budgets_fsm_loop-given,
+    chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop-given,
+    chk_f10_body_secure_timeout_clock_progress_fsm_loop-given,
+    chk_f10_body_io_owned_trailer_refill_buf_fsm_loop-given,
+    chk_f9_body_frame_data_trailer_transitions_fsm_loop-given,
+    chk_f9_body_limited_chain_fuse_stream_fsm_loop-given,
+    chk_f9_body_deferred_trailers_inspect_fsm_loop-given,
+    chk_f9_digest_algorithm_sfv_key_base64_fsm_loop-given,
+    chk_f9_digest_algorithms_multi_hash_set_fsm_loop-given,
+    chk_f9_body_secure_digest_from_headers_fsm_loop-given,
+    chk_f8_body_chunk_hex_frame_stream_fsm_loop-given,
+    chk_f8_chunk_trailer_allowlist_cap_fsm_loop-given,
+    chk_f8_chunk_timeout_progress_budget_fsm_loop-given,
+    chk_f8_chunk_digest_incremental_verify_fsm_loop-given,
+    chk_f8_chunk_codec_transcode_framing_fsm_loop-given,
+    chk_f8_chunk_ndjson_sse_framing_bridge_fsm_loop-given,
     chk_f7_chunked_hex_ext_budget_fsm_loop-given,
     chk_f7_trailer_section_cap_fsm_loop-given,
     chk_f7_sse_multiline_retry_id_fsm_loop-given,
@@ -737,4 +755,112 @@ abbrev pub chk_f7_limited_body_exact_drain_fsm_loop {𝓁} : chk_f7_limited_body
 chk_f7_limited_body_exact_drain_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.lens.now) × (now.i ≤ now.n) × (now.consumed ≤ now.limit) × (now.frames ≤ now.n);
   loop-i-measure = λ now. length now.lens - now.i;
+}
+
+abbrev pub chk_f8_body_chunk_hex_frame_stream_fsm_loop {𝓁} : chk_f8_body_chunk_hex_frame_stream_fsm_loop-given {𝓁, _}
+chk_f8_body_chunk_hex_frame_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f8_chunk_trailer_allowlist_cap_fsm_loop {𝓁} : chk_f8_chunk_trailer_allowlist_cap_fsm_loop-given {𝓁, _}
+chk_f8_chunk_trailer_allowlist_cap_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f8_chunk_timeout_progress_budget_fsm_loop {𝓁} : chk_f8_chunk_timeout_progress_budget_fsm_loop-given {𝓁, _}
+chk_f8_chunk_timeout_progress_budget_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f8_chunk_digest_incremental_verify_fsm_loop {𝓁} : chk_f8_chunk_digest_incremental_verify_fsm_loop-given {𝓁, _}
+chk_f8_chunk_digest_incremental_verify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f8_chunk_codec_transcode_framing_fsm_loop {𝓁} : chk_f8_chunk_codec_transcode_framing_fsm_loop-given {𝓁, _}
+chk_f8_chunk_codec_transcode_framing_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f8_chunk_ndjson_sse_framing_bridge_fsm_loop {𝓁} : chk_f8_chunk_ndjson_sse_framing_bridge_fsm_loop-given {𝓁, _}
+chk_f8_chunk_ndjson_sse_framing_bridge_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_body_frame_data_trailer_transitions_fsm_loop {𝓁} : chk_f9_body_frame_data_trailer_transitions_fsm_loop-given {𝓁, _}
+chk_f9_body_frame_data_trailer_transitions_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_body_limited_chain_fuse_stream_fsm_loop {𝓁} : chk_f9_body_limited_chain_fuse_stream_fsm_loop-given {𝓁, _}
+chk_f9_body_limited_chain_fuse_stream_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_body_deferred_trailers_inspect_fsm_loop {𝓁} : chk_f9_body_deferred_trailers_inspect_fsm_loop-given {𝓁, _}
+chk_f9_body_deferred_trailers_inspect_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_digest_algorithm_sfv_key_base64_fsm_loop {𝓁} : chk_f9_digest_algorithm_sfv_key_base64_fsm_loop-given {𝓁, _}
+chk_f9_digest_algorithm_sfv_key_base64_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_digest_algorithms_multi_hash_set_fsm_loop {𝓁} : chk_f9_digest_algorithms_multi_hash_set_fsm_loop-given {𝓁, _}
+chk_f9_digest_algorithms_multi_hash_set_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f9_body_secure_digest_from_headers_fsm_loop {𝓁} : chk_f9_body_secure_digest_from_headers_fsm_loop-given {𝓁, _}
+chk_f9_body_secure_digest_from_headers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f10_body_next_frame_data_trailers_fsm_loop {𝓁} : chk_f10_body_next_frame_data_trailers_fsm_loop-given {𝓁, _}
+chk_f10_body_next_frame_data_trailers_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f10_body_io_read_vectored_write_slices_fsm_loop {𝓁} : chk_f10_body_io_read_vectored_write_slices_fsm_loop-given {𝓁, _}
+chk_f10_body_io_read_vectored_write_slices_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f10_body_lib_max_body_total_budgets_fsm_loop {𝓁} : chk_f10_body_lib_max_body_total_budgets_fsm_loop-given {𝓁, _}
+chk_f10_body_lib_max_body_total_budgets_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop {𝓁} : chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop-given {𝓁, _}
+chk_f10_body_ndjson_line_flags_bom_scan_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f10_body_secure_timeout_clock_progress_fsm_loop {𝓁} : chk_f10_body_secure_timeout_clock_progress_fsm_loop-given {𝓁, _}
+chk_f10_body_secure_timeout_clock_progress_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub chk_f10_body_io_owned_trailer_refill_buf_fsm_loop {𝓁} : chk_f10_body_io_owned_trailer_refill_buf_fsm_loop-given {𝓁, _}
+chk_f10_body_io_owned_trailer_refill_buf_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
 }

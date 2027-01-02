@@ -242,18 +242,10 @@ impl fmt::Display for Method {
         f.write_str(self.as_str())
     }
 }
-impl AsRef<str> for Method {
-    #[inline]
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
+macro_rules! impl_as_ref {
+    ($ty:ty, $($t:ty => $m:ident),+) => { $(impl AsRef<$t> for $ty { #[inline] fn as_ref(&self) -> &$t { self.$m() } })+ };
 }
-impl AsRef<[u8]> for Method {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
+impl_as_ref!(Method, str => as_str, [u8] => as_bytes);
 macro_rules! impl_str_from_try {
     ($ty:ty, $err:expr, $from_bytes:ident) => {
         impl TryFrom<&[u8]> for $ty {
@@ -482,18 +474,10 @@ impl TryFrom<u16> for StatusCode {
     }
 }
 impl_str_from_try!(StatusCode, Error::Status, from_bytes);
-impl PartialEq<u16> for StatusCode {
-    #[inline]
-    fn eq(&self, o: &u16) -> bool {
-        self.0 == *o
-    }
+macro_rules! impl_status_eq {
+    ($($a:ty, $b:ty => |$x:ident, $y:ident| $e:expr);+) => { $(impl PartialEq<$b> for $a { #[inline] fn eq(&self, $y: &$b) -> bool { let $x = self; $e } })+ };
 }
-impl PartialEq<StatusCode> for u16 {
-    #[inline]
-    fn eq(&self, o: &StatusCode) -> bool {
-        *self == o.0
-    }
-}
+impl_status_eq!(StatusCode, u16 => |s, o| s.0 == *o; u16, StatusCode => |s, o| *s == o.0);
 #[doc = "Error returned by [`parse_chunk_size`] when a chunk-size line is malformed."]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InvalidChunkSize;
@@ -527,10 +511,8 @@ impl<T> Status<T> {
     #[doc = "Unwraps `Status::Complete(t)`, panicking on `Status::Partial`."]
     #[inline]
     pub fn unwrap(self) -> T {
-        match self {
-            Self::Complete(t) => t,
-            Self::Partial => panic!("Tried to unwrap Status::Partial"),
-        }
+        let Self::Complete(t) = self else { panic!("Tried to unwrap Status::Partial") };
+        t
     }
 }
 struct CompatSliceSink<'a, 'h, 'b>(&'a mut simd::InitBuf<'h, Header<'b>>);
@@ -711,17 +693,10 @@ macro_rules! def_strict_msg {
     };
 }
 def_strict_msg!(
-    "Parsed HTTP/1.x request referencing slices of the input buffer.",
-    Request,
-    span::RequestHead,
-    simd::dispatch_parse_compat,
-    false,
+    "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, simd::dispatch_parse_compat, false,
     ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8),
     |r, b, o, R| simd::try_parse_request_compat_native::<R>(b, o).map(|res| res.map(|(m, p, v, pos, c)| { (r.method, r.path, r.version) = (Some(m), Some(p), Some(v)); (pos, c) })),
-    |r, _b, _c, h, mp| {
-        let (method, path) = mp;
-        (r.method, r.path, r.version) = (Some(method), Some(path), Some(h.version));
-    },
+    |r, _b, _c, h, mp| { (r.method, r.path, r.version) = (Some(mp.0), Some(mp.1), Some(h.version)); },
     |r, b, c| {
         scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| {
             (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v));
@@ -730,20 +705,11 @@ def_strict_msg!(
     }
 );
 def_strict_msg!(
-    "Parsed HTTP/1.x response referencing slices of the input buffer.",
-    Response,
-    span::ResponseHead,
-    simd::dispatch_parse_response_compat,
-    true,
+    "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, simd::dispatch_parse_response_compat, true,
     ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str),
     |r, b, o, R| simd::try_parse_response_compat_native::<R>(b, o).map(|res| res.map(|(v, code, rs, pos, c)| { (r.version, r.code, r.reason) = (Some(v), Some(code), Some(rs)); (pos, c) })),
-    |r, _b, c, h, reason_in| {
-        let mut reason = reason_in;
-        if c.allow_multiple_spaces_in_response_status_delimiters {
-            while let Some(rest) = reason.strip_prefix(' ') {
-                reason = rest;
-            }
-        }
+    |r, _b, c, h, reason| {
+        let reason = if c.allow_multiple_spaces_in_response_status_delimiters { reason.trim_start_matches(' ') } else { reason };
         (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(reason));
     },
     |r, b, c| {
@@ -881,22 +847,22 @@ pub mod uri {
 
     #[inline]
     fn parse_target_fast(span: Span, ps: &[u8], allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
-        let len = ps.len();
-        if len == 0 {
-            return Err(SecureError::MalformedRequestTarget);
-        }
-        if len < 16 {
-            return marbhttp_header_secure::uri::_parse_target_fast_direct(ps, span.off, allow_browser_target);
-        }
-        if ps[0] == b'/' {
-            if ps[1] == b'/' {
-                return Err(SecureError::MalformedRequestTarget);
+        match ps.len() {
+            0 => return Err(SecureError::MalformedRequestTarget),
+            1..16 => return marbhttp_header_secure::uri::_parse_target_fast_direct(ps, span.off, allow_browser_target),
+            _ if ps[0] == b'/' => {
+                if ps[1] == b'/' {
+                    return Err(SecureError::MalformedRequestTarget);
+                }
+                if let Some(pq) = crate::simd::scan_uri_pq_fast(ps, span.off) {
+                    return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
+                }
             }
-            if let Some(pq) = crate::simd::scan_uri_pq_fast(ps, span.off) {
-                return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
+            _ => {
+                if let Some(parsed) = crate::simd::scan_abs_http_uri_fast(ps, span.off) {
+                    return Ok(parsed);
+                }
             }
-        } else if let Some(parsed) = crate::simd::scan_abs_http_uri_fast(ps, span.off) {
-            return Ok(parsed);
         }
         marbhttp_header_secure::uri::_parse_target_slow(ps, span.off, allow_browser_target)
     }

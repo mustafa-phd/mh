@@ -46,22 +46,11 @@ static SIMD_LUTS: SimdLuts = SimdLuts {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     alnum_dash_hi: [0, 0, 1, 2, 4, 8, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0],
 };
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-const TCHAR_A: &[u8; 16] = &SIMD_LUTS.tchar_a;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-const TCHAR_A_NO_US: &[u8; 16] = &SIMD_LUTS.tchar_a_no_us;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-const TCHAR_B: &[u8; 16] = &SIMD_LUTS.tchar_b;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-const PCHAR_LO_T: &[u8; 16] = &SIMD_LUTS.pchar_lo_t;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const HOST_LO_T: &[u8; 16] = &SIMD_LUTS.host_lo_t;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const HEX_COL_LO_T: &[u8; 16] = &SIMD_LUTS.hex_col_lo_t;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const ALNUM_DASH_LO: &[u8; 16] = &SIMD_LUTS.alnum_dash_lo;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const ALNUM_DASH_HI: &[u8; 16] = &SIMD_LUTS.alnum_dash_hi;
+macro_rules! def_lut_consts {
+    ($c:meta; $($name:ident => $field:ident),+ $(,)?) => { $( #[cfg($c)] const $name: &[u8; 16] = &SIMD_LUTS.$field; )+ };
+}
+def_lut_consts!(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"); TCHAR_A => tchar_a, TCHAR_A_NO_US => tchar_a_no_us, TCHAR_B => tchar_b, PCHAR_LO_T => pchar_lo_t);
+def_lut_consts!(any(target_arch = "x86_64", target_arch = "aarch64"); HOST_LO_T => host_lo_t, HEX_COL_LO_T => hex_col_lo_t, ALNUM_DASH_LO => alnum_dash_lo, ALNUM_DASH_HI => alnum_dash_hi);
 /// # Safety
 /// all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
 #[cfg(target_arch = "x86_64")]
@@ -262,6 +251,19 @@ unsafe fn parse_compat_in_place<'b, const RESTORE_ON_ERR: bool, R>(
         }
     }
 }
+/// Resumes compat header parsing from `(pos, written)` via SWAR without re-running SIMD CTL tiers.
+///
+/// # Safety
+/// Caller must guarantee `hstart..hend` is a valid uniquely borrowed range of `crate::Header<'b>` slots and `written <= hend.offset_from(hstart)`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cold]
+#[inline(never)]
+pub(super) unsafe fn parse_headers_compat_swar_tail<'b>(buf: &'b [u8], pos: usize, written: usize, hstart: *mut crate::Header<'b>, hend: *mut crate::Header<'b>) -> Result<(usize, usize), (Error, usize)> {
+    // SAFETY: Caller guarantees `hstart.add(written)..hend` is a valid uniquely borrowed uninit slice.
+    let rem = unsafe { core::slice::from_raw_parts_mut(hstart.add(written).cast::<MaybeUninit<crate::Header<'b>>>(), hend.offset_from(hstart) as usize - written) };
+    // SAFETY: `swar_parse_headers_into_const` initializes `sp[..more]` with in-bounds ASCII header names.
+    unsafe { parse_compat_in_place::<true, _>(buf, rem, |sp| swar_parse_headers_into_const(buf, pos, sp).map(|(end, more, _, _, _, _)| (end, more))) }.map(|(e, m)| (e, written + m)).map_err(|e| (e, written))
+}
 
 #[macro_use]
 mod dispatch;
@@ -280,19 +282,22 @@ macro_rules! simd_block_scanner {
         };
         let (mut $be, mut $bn, mut $bv, mut $ms): (usize, u16, u16, u8) = (0, 0, 0, 4);
     };
-    (@scan_name $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bn:ident, $bv:ident, $ms:ident, $on_eof:expr) => {
+    (@scan_name_w $w:literal, $dat:expr, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bn:ident, $ms:ident, |$p:ident| $load:expr, |$dn:ident| $nmask:expr, $on_eof:expr) => {
         loop {
-            if !($sp < $be) {
-                let bp = if $total - $sp >= 16 { $sp } else { $total - 16 };
-                $be = bp + 16;
-                $sc.6 = _mm_loadu_si128(($ptr).add(bp) as *const __m128i);
-                $bn = simd_block_scanner!(@name_mask $sc, $sc.6);
+            if $sp >= $be {
+                let bp = if $total - $sp >= $w { $sp } else { $total - $w };
+                $be = bp + $w;
+                let $p = ($ptr).add(bp);
+                $dat = $load;
+                let $dn = $dat;
+                $bn = $nmask;
                 $ms = ($ms & 4) | 1;
             } else if ($ms & 1) == 0 {
-                $bn = simd_block_scanner!(@name_mask $sc, $sc.6);
+                let $dn = $dat;
+                $bn = $nmask;
                 $ms |= 1;
             }
-            let comb = $bn >> (16 - ($be - $sp));
+            let comb = $bn >> ($w - ($be - $sp));
             if comb == 0 {
                 if $be >= $total { $on_eof; }
                 $sp = $be;
@@ -301,26 +306,30 @@ macro_rules! simd_block_scanner {
             break $sp + comb.trailing_zeros() as usize;
         }
     };
-    (@scan_value $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr) => {
+    (@scan_value_w $w:literal, $dat:expr, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, |$p:ident| $load:expr, |$dv:ident| $vmask:expr, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr) => {
         loop {
-            if !($sp < $be) {
+            if $sp >= $be {
                 loop {
-                    let (full, bp) = ($total - $sp >= 16, if $total - $sp >= 16 { $sp } else { $total - 16 });
-                    $sc.6 = _mm_loadu_si128(($ptr).add(bp) as *const __m128i);
-                    let m = simd_block_scanner!(@val_mask $sc, $sc.6);
+                    let full = $total - $sp >= $w;
+                    let bp = if full { $sp } else { $total - $w };
+                    let $p = ($ptr).add(bp);
+                    $dat = $load;
+                    let $dv = $dat;
+                    let m = $vmask;
                     if full && m == 0 {
-                        $sp += 16;
+                        $sp += $w;
                         if $sp >= $total { $on_eof; }
                         continue;
                     }
-                    ($be, $bv, $ms) = (bp + 16, m, ($ms & 4) | 2);
+                    ($be, $bv, $ms) = (bp + $w, m, ($ms & 4) | 2);
                     break;
                 }
             } else if ($ms & 2) == 0 {
-                $bv = simd_block_scanner!(@val_mask $sc, $sc.6);
+                let $dv = $dat;
+                $bv = $vmask;
                 $ms |= 2;
             }
-            let comb = $bv >> (16 - ($be - $sp));
+            let comb = $bv >> ($w - ($be - $sp));
             if comb == 0 {
                 if $be >= $total { $on_eof; }
                 $sp = $be;
@@ -335,6 +344,12 @@ macro_rules! simd_block_scanner {
                 ValEol::Inv => return Err(Error::Invalid),
             }
         }
+    };
+    (@scan_name $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bn:ident, $bv:ident, $ms:ident, $on_eof:expr) => {
+        simd_block_scanner!(@scan_name_w 16, $sc.6, $ptr, $total, $sp, $be, $bn, $ms, |p| _mm_loadu_si128(p as *const __m128i), |d| simd_block_scanner!(@name_mask $sc, d), $on_eof)
+    };
+    (@scan_value $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr) => {
+        simd_block_scanner!(@scan_value_w 16, $sc.6, $ptr, $total, $sp, $be, $bv, $ms, |p| _mm_loadu_si128(p as *const __m128i), |d| simd_block_scanner!(@val_mask $sc, d), $on_eof, |$cr_at| $on_cr_eof)
     };
 }
 
@@ -355,17 +370,8 @@ macro_rules! parse_byte_ranges_x86_body {
         if !(16..=38).contains(&len) {
             return Err((6, 0));
         }
-        let rem = len - 6;
-        let bptr = input.as_ptr();
-        let masks = if $avx2 && len >= 32 {
-            shift_range_tail(range_classify_vec!(256 _mm256_loadu_si256(bptr.add(len - 32).cast())), 32, rem)
-        } else if $avx2 && rem > 16 {
-            let v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(load16_ptr(bptr, 6)), load16_ptr(bptr, len - 16));
-            let (b, d, c, s) = range_classify_vec!(256 v);
-            merge_range_pair((b & 0xffff, d & 0xffff, c & 0xffff, s & 0xffff), (b >> 16, d >> 16, c >> 16, s >> 16), 16, rem)
-        } else {
-            load_range_masks_sse2(bptr, 6, rem)
-        };
+        let (rem, bptr) = (len - 6, input.as_ptr());
+        let masks = if $avx2 { load_range_masks_avx2(bptr, 6, rem) } else { load_range_masks_sse2(bptr, 6, rem) };
         let (_, count) = validate_and_decode_range_chunk(bptr, 6, rem, true, masks, out, 0)?;
         Ok(count)
     }};
@@ -379,10 +385,12 @@ cfg_tier!(avx2 macro_rules! avx2_blank_hit32 {
 
 #[forbid(unsafe_code)]
 mod safe_plan {
+    #[cfg(target_arch = "x86_64")]
+    use super::parse_headers_post_ctl_tail;
     use super::InitBuf;
     use super::{
-        dispatch_parse, dispatch_parse_headers_from_raw, dispatch_parse_response, find_blank_line, for_each_checked_header_swar, name_eq_ci_unchecked, pack_fused, pack_fused_err, read_le_u16, read_le_u64,
-        slice_as_uninit_mut, swar_parse_headers_into_const, swar_parse_headers_into_track_us, FUSED_CRLF_SHIFT, FUSED_FALLBACK_ERR, FUSED_SEC_MASK_BIT, FUSED_US_SHIFT, MAX_TOTAL,
+        dispatch_parse, dispatch_parse_response, find_blank_line, for_each_checked_header_swar, name_eq_ci_unchecked, pack_fused, pack_fused_err, read_le_u16, read_le_u64, slice_as_uninit_mut,
+        swar_parse_headers_into_const, swar_parse_headers_into_track_us, FUSED_CRLF_SHIFT, FUSED_FALLBACK_ERR, FUSED_SEC_MASK_BIT, FUSED_US_SHIFT, MAX_TOTAL,
     };
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     use super::{fast_ipv4_inline, ipv6_struct_valid, port_valid_fast};
@@ -597,14 +605,6 @@ mod safe_plan {
             r
         }
         #[inline(always)]
-        pub(crate) fn finish_native_req(o: &mut RequestHead, headers: &mut [Header], mlen: usize, pe: usize, ver: u8, prev: usize, cnt: usize) {
-            let ps = mlen + 1;
-            (o.method, o.path, o.version, o.count) = (Span { off: 0, len: mlen as u32 }, Span { off: ps as u32, len: (pe - ps) as u32 }, ver, cnt);
-            if cnt < prev {
-                crate::span::clear_headers_tail(&mut headers[cnt..prev]);
-            }
-        }
-        #[inline(always)]
         pub(crate) fn with_req_head<const N: usize, R>(o: &mut crate::span::RequestN<N>, f: impl FnOnce(&mut RequestHead, &mut [Header]) -> R) -> R {
             let mut h = RequestHead { count: o.count.min(N), ..RequestHead::default() };
             let r = f(&mut h, &mut o.headers);
@@ -613,12 +613,21 @@ mod safe_plan {
         }
         #[inline(always)]
         pub(crate) fn finish_native_req_n<const N: usize>(o: &mut crate::span::RequestN<N>, mlen: usize, pe: usize, ver: u8, prev: usize, cnt: usize) {
-            with_req_head(o, |h, hdrs| finish_native_req(h, hdrs, mlen, pe, ver, prev, cnt));
+            let ps = mlen + 1;
+            (o.method, o.path, o.version, o.count) = (Span { off: 0, len: mlen as u32 }, Span { off: ps as u32, len: (pe - ps) as u32 }, ver, cnt);
+            if cnt < prev {
+                crate::span::clear_headers_tail(&mut o.headers[cnt..prev]);
+            }
+        }
+        #[cold]
+        #[inline(never)]
+        pub(crate) fn parse_request_native_fallback(b: &[u8], o: &mut RequestHead, headers: &mut [Header]) -> Result<usize, Error> {
+            parse_native_fallback(b, o, o.count.min(headers.len()), headers, dispatch_parse, crate::span::reset_request_head, |x| x.count)
         }
         #[cold]
         #[inline(never)]
         pub(crate) fn parse_request_native_fallback_n<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>) -> Result<usize, Error> {
-            with_req_head(o, |h, hdrs| parse_native_fallback(b, h, h.count.min(hdrs.len()), hdrs, dispatch_parse, crate::span::reset_request_head, |x| x.count))
+            with_req_head(o, |h, hdrs| parse_request_native_fallback(b, h, hdrs))
         }
         #[inline(always)]
         pub(crate) fn finish_native_resp(o: &mut ResponseHead, headers: &mut [Header], ver: u8, code: u16, reason: Span, prev: usize, cnt: usize) {
@@ -645,41 +654,33 @@ mod safe_plan {
         #[cold]
         #[inline(never)]
         pub(crate) fn parse_secure_native_bail<const IS_RESP: bool>(pre: &[u8], headers: &mut [Header], count: &mut usize, (line_start, written, mut sec_mask): (usize, usize, u64)) -> Option<(usize, usize, u64)> {
-            if written > headers.len() || line_start >= pre.len() {
-                *count = (*count).min(headers.len()).max(written);
+            let cap = headers.len();
+            if written <= cap
+                && line_start < pre.len()
+                && let Ok((end, more, strict_crlf, us_idx)) = swar_parse_headers_into_track_us(pre, line_start, slice_as_uninit_mut(&mut headers[written..]))
+            {
+                let cnt = written + more;
+                if strict_crlf && us_idx == more && cnt <= 64 && end <= MAX_SECURE_NATIVE_TOTAL && headers[written..cnt].iter().all(|h| h.name.len <= 63) {
+                    for (i, h) in headers.iter().enumerate().take(cnt).skip(written) {
+                        let name = h.name.as_slice(pre);
+                        if !name.is_empty() && sec_first_hit::<IS_RESP>(name.len(), name[0]) {
+                            sec_mask |= 1u64 << i;
+                        }
+                    }
+                    return Some((end, cnt, sec_mask));
+                }
+                *count = (*count).min(cap).max(cnt);
                 return None;
             }
-            match swar_parse_headers_into_track_us(pre, line_start, slice_as_uninit_mut(&mut headers[written..])) {
-                Ok((end, more, strict_crlf, us_idx)) => {
-                    let cnt = written + more;
-                    if strict_crlf && us_idx == more && cnt <= 64 && end <= MAX_SECURE_NATIVE_TOTAL {
-                        for (i, h) in headers.iter().enumerate().take(cnt).skip(written) {
-                            let name = h.name.as_slice(pre);
-                            if name.len() > 63 {
-                                *count = (*count).min(headers.len()).max(cnt);
-                                return None;
-                            }
-                            if !name.is_empty() && sec_first_hit::<IS_RESP>(name.len(), name[0]) {
-                                sec_mask |= 1u64 << i;
-                            }
-                        }
-                        return Some((end, cnt, sec_mask));
-                    }
-                    *count = (*count).min(headers.len()).max(cnt);
-                    None
-                }
-                Err(_) => {
-                    *count = headers.len();
-                    None
-                }
-            }
+            *count = if written <= cap && line_start < pre.len() { cap } else { (*count).min(cap).max(written) };
+            None
         }
         #[cold]
         #[inline(never)]
         pub(crate) fn parse_native_long_bail<H>(
             b: &[u8], o: &mut H, headers: &mut [Header], prev: usize, (line_start, written): (usize, usize), on_ok: impl FnOnce(&mut H, &mut [Header], usize), reset: fn(&mut H),
         ) -> Result<usize, Error> {
-            match dispatch_parse_headers_from_raw(b, line_start, slice_as_uninit_mut(&mut headers[written..])) {
+            match parse_headers_post_ctl_tail(b, line_start, slice_as_uninit_mut(&mut headers[written..])) {
                 Ok((end, more)) => {
                     on_ok(o, headers, written + more);
                     Ok(end)
@@ -692,8 +693,19 @@ mod safe_plan {
                 }
             }
         }
+        #[cold]
+        #[inline(never)]
+        fn parse_native_req_long_bail_n<const N: usize>(b: &[u8], o: &mut crate::span::RequestN<N>, (mlen, pe, ver, prev): (usize, usize, u8, usize), bail: (usize, usize)) -> Result<usize, Error> {
+            let on_ok = |x: &mut RequestHead, hs: &mut [Header], cnt: usize| {
+                (x.method, x.path, x.version, x.count) = (Span { off: 0, len: mlen as u32 }, Span { off: (mlen + 1) as u32, len: (pe - mlen - 1) as u32 }, ver, cnt);
+                if cnt < prev {
+                    crate::span::clear_headers_tail(&mut hs[cnt..prev]);
+                }
+            };
+            with_req_head(o, |h, hdrs| parse_native_long_bail(b, h, hdrs, prev, bail, on_ok, crate::span::reset_request_head))
+        }
         #[inline(always)]
-        pub(crate) fn finish_native_req_ctl<const N: usize>(
+        pub(crate) fn finish_native_req_ctl_n<const N: usize>(
             b: &[u8], o: &mut crate::span::RequestN<N>, (mlen, pe, ver, prev): (usize, usize, u8, usize), res: Result<(usize, usize), (usize, usize)>,
         ) -> Result<usize, Error> {
             match res {
@@ -701,21 +713,8 @@ mod safe_plan {
                     finish_native_req_n(o, mlen, pe, ver, prev, cnt);
                     Ok(end)
                 }
-                Err(bail) => with_req_head(o, |h, hdrs| parse_native_long_bail(b, h, hdrs, prev, bail, |x, hs, cnt| finish_native_req(x, hs, mlen, pe, ver, prev, cnt), crate::span::reset_request_head)),
+                Err(bail) => parse_native_req_long_bail_n(b, o, (mlen, pe, ver, prev), bail),
             }
-        }
-        #[cold]
-        #[inline(never)]
-        pub fn restore_compat_count<'b>(headers: &mut [MaybeUninit<crate::Header<'b>>], written: usize) {
-            let lim = written.min(headers.len());
-            for h in &mut headers[..lim] {
-                h.write(crate::EMPTY_HEADER);
-            }
-        }
-        #[cold]
-        #[inline(never)]
-        pub fn restore_compat_written<'b>(headers: &mut [MaybeUninit<crate::Header<'b>>], raw: u64) {
-            restore_compat_count(headers, ((raw >> 16) & 0xFFFF_FFFF) as usize);
         }
         #[inline(always)]
         pub(crate) fn with_resp_head<const N: usize>(o: &mut crate::span::ResponseN<N>, f: impl FnOnce(&mut ResponseHead, &mut [Header]) -> Result<usize, Error>) -> Result<usize, Error> {
@@ -725,16 +724,16 @@ mod safe_plan {
             res
         }
         #[inline(always)]
-        pub(crate) fn finish_secure_native_req_ctl<const N: usize>(
-            pre: &[u8], o: &mut crate::span::RequestN<N>, mlen: usize, pe: usize, ver: u8, host0_valid: bool, res: Result<(usize, usize, u64), (usize, usize, u64)>,
+        pub(crate) fn finish_secure_native_req_ctl(
+            pre: &[u8], headers: &mut [Header], count: &mut usize, (mlen, pe, ver, host0_valid): (usize, usize, u8, bool), res: Result<(usize, usize, u64), (usize, usize, u64)>,
         ) -> (u64, u64) {
             match res {
                 Ok((end, cnt, sec_mask)) if cnt <= 64 => (pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid), sec_mask),
                 Ok((_, written, _)) => {
-                    o.count = o.count.min(N).max(written);
+                    *count = (*count).min(headers.len()).max(written);
                     (0, 0)
                 }
-                Err(bail) => parse_secure_native_bail::<false>(pre, &mut o.headers, &mut o.count, bail).map_or((0, 0), |(end, cnt, sec_mask)| (pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid), sec_mask)),
+                Err(bail) => parse_secure_native_bail::<false>(pre, headers, count, bail).map_or((0, 0), |(end, cnt, sec_mask)| (pack_secure_req_native(end, cnt, mlen, pe, ver, host0_valid), sec_mask)),
             }
         }
         #[inline(always)]
@@ -765,7 +764,22 @@ mod safe_plan {
         }
     }
     #[cfg(target_arch = "x86_64")]
-    pub use x64_native::*;
+    pub(crate) use x64_native::*;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cold]
+    #[inline(never)]
+    pub fn restore_compat_count<'b>(headers: &mut [MaybeUninit<crate::Header<'b>>], written: usize) {
+        let lim = written.min(headers.len());
+        for h in &mut headers[..lim] {
+            h.write(crate::EMPTY_HEADER);
+        }
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cold]
+    #[inline(never)]
+    pub fn restore_compat_written<'b>(headers: &mut [MaybeUninit<crate::Header<'b>>], raw: u64) {
+        restore_compat_count(headers, ((raw >> 16) & 0xFFFF_FFFF) as usize);
+    }
     #[cold]
     #[inline(never)]
     pub(crate) fn checked_lookup_swar(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
@@ -1025,7 +1039,7 @@ pub use uri_range::{
     path_scan_avx2_32, path_scan_avx512_64, path_scan_inner, range_classify_neon, scan_abs_http_avx2, scan_abs_http_neon, scan_abs_http_uri_fast, scan_reason_fast_sse2, scan_uri_pq_avx512, scan_uri_pq_fast,
 };
 #[cfg(any())]
-pub use {ascii_str_unchecked, load16_sse2};
+pub use {ascii_str_unchecked, load16_sse2, HOST_LO_T, PCHAR_LO_T, TCHAR_A, TCHAR_A_NO_US, TCHAR_B};
 
 #[cfg(kani)]
 #[path = "kani_proofs.rs"]

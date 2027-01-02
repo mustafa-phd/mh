@@ -189,11 +189,6 @@ pub mod sfv {
     fn is_valid_display_string(s: &[u8]) -> bool {
         scan_display_string_end::<false>(s, 0).is_some()
     }
-    #[cfg(all(feature = "alloc", feature = "proto-h2-h3"))]
-    #[inline]
-    pub(crate) fn parse_bare_item_at<'a>(s: &'a [u8], i: &mut usize) -> Result<BareItem<'a>, SfvError> {
-        parse_bare_item::<true>(s, i)
-    }
     #[inline(always)]
     fn as_parsed_bare(bare: BareItem<'_>) -> BareItem<'_> {
         match bare {

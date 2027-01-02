@@ -1,9 +1,9 @@
 use bench::{
     decode_hex, die_arg,
     diff_oracle::{check_monotonic_secure, drive_sse, trim_ows, RequestOracle, ResponseOracle},
-    hex_nibble, httpbin_mh,
+    hex_nibble, httpbin_mh, load_httpbin_corpus_jsonl,
     loopback::{h1_exchange, h2_connect_and_handshake, h2c_client_roundtrip, read_h2_frame, run_h3_wt_udp_loopback, serve_h2_conn, spawn_h1_loopback, spawn_h2_loopback, HttpbinLoopback, H1_LOOPBACK_CASES},
-    parse_flags, parse_json_bytes, push_json_str, take_flag_val, write_json_str_array, DiffReport, JVal,
+    parse_flags, parse_json_bytes, push_json_str, resolve_httpbin_python, take_flag_val, write_json_str_array, DiffReport, JVal,
 };
 use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
 use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
@@ -27,7 +27,7 @@ use marbhttp_header::{
 use marbhttp_header_secure::{
     altsvc::{encode_entries as encode_altsvc_entries, AltSvc, AltSvcEntry},
     baggage::{find_baggage, Baggage, BaggageMember},
-    base64,
+    base64, binary_http,
     browser_sec::{
         ClearSiteData, CrossOriginEmbedderPolicy, CrossOriginOpenerPolicy, FetchMetadataDecision, PermissionsPolicy, ReferrerPolicy, SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser, XContentTypeOptions,
         XFrameOptions,
@@ -35,8 +35,9 @@ use marbhttp_header_secure::{
     cdn_cache::{CacheStatus, CdnCacheControl, NoVarySearch},
     client_cert::{encode_client_cert, encode_client_cert_chain, ClientCert, ClientCertChain},
     compression_dict::{AvailableDictionary, DictionaryId, DictionaryMatchPolicy, UseAsDictionary},
+    content_disposition::{ContentDisposition, DispositionType},
     cookie::{domain_matches, parse_cookies, parse_set_cookie, path_matches, CookieJar, CookieJarLimits, CookieRequestContext, SameSite},
-    cors::{AccessControlAllowOrigin, CompiledCorsPolicy, CorsAllowedOrigins, CorsPolicy, CorsRejectReason},
+    cors::{AccessControlAllowOrigin, CompiledCorsPolicy, CorsAllowedOrigins, CorsHeaderList, CorsPolicy, CorsRejectReason},
     csp::ContentSecurityPolicy,
     digest::{encode_digests, encode_want_digests, ContentDigest, DigestEntry, DigestPreference, ReprDigest, WantContentDigest, WantReprDigest},
     early_data::{encode_too_early_http1, has_early_data_header, EarlyData, EarlyDataDecision, EarlyDataPolicy, EarlyDataRequest},
@@ -224,6 +225,14 @@ fn suite_meta(name: &str) -> SuiteMeta {
         "corpora_rfc9368_quic_cvn" | "rfc9368_quic_cvn" => {
             meta(&["RFC 9368", "RFC 9369", "QUIC CVN"], &["RFC 9368 §3", "RFC 9368 §4", "RFC 9368 §5.2", "RFC 9368 §6.2"], &["CWE-20", "CWE-757"], &["V2.2.1", "V12.1.1"], &["SC-8", "SI-10"], SSDF_PW6_PW8)
         }
+        "modern_rfc_exact_wire_vectors" => meta(
+            &["RFC 9458", "RFC 9368", "RFC 9292", "RFC 6266", "URLPattern"],
+            &["RFC 9458 Appendix A", "RFC 9368 §3", "RFC 9292 §3", "RFC 6266 §4", "RFC 8187 §3"],
+            &["CWE-20", "CWE-113", "CWE-327", "CWE-757"],
+            &["V2.2.1", "V4.2.2", "V11.3.1", "V12.1.1"],
+            &["SC-8", "SC-13", "SI-10"],
+            SSDF_PW6_PW8,
+        ),
         "corpora_rfc9209_proxy_status" => meta(&["RFC 9209", "Proxy-Status"], &["RFC 9209 §2", "RFC 9209 §3"], &["CWE-20", "CWE-113"], &["V2.2.1", "V4.2.2"], NIST_SI10, SSDF_PW6_PW8),
         "rfc9421_http_sig" => meta(&["RFC 9421"], &["RFC 9421 §2.5", "RFC 9421 §3.1", "RFC 9421 §4.1"], &["CWE-345", "CWE-347", "CWE-208"], &["V4.2.2", "V11.5.1"], &["SC-13", "SI-7", "SI-10"], &["PW.4", "PW.8"]),
         "rfc9530_digest" => meta(&["RFC 9530"], &["RFC 9530 §2", "RFC 9530 §3", "RFC 9530 §4"], &["CWE-354", "CWE-208", "CWE-20"], &["V4.2.2", "V11.4.1"], &["SI-7", "SC-13", "SI-10"], &["PW.4", "PW.8"]),
@@ -1053,12 +1062,15 @@ fn run_rfc9421_http_sig_conformance(r: &mut ConformanceReport) {
     )
     .is_ok();
     let b26_sig = ed25519_sign(&ed_seed, b26_sink.as_slice());
+    let mut b26_sig_exp = [0u8; 64];
+    let b26_exact_bytes_ok = base64::decode_standard_ct(b"wqcAqbmYJ2ji2glfAMaRy4gruYYnx2nEFN2HN6jrnDnQCK1u02Gb04v9EDgwUPiu4A0w6vuQv5lIp5WPpBKRCw==", &mut b26_sig_exp) == Some((64, 0)) && b26_sig == b26_sig_exp;
     let mut b26_tampered = b26_sig;
     b26_tampered[0] ^= 0x01;
     let mut b26_non_canon = b26_sig;
     b26_non_canon[63] |= 0x80;
     let b26_crypto_ok = ed_keys_ok
         && b26_base_ok
+        && b26_exact_bytes_ok
         && ed25519_verify(&ed_pub_exp, b26_sink.as_slice(), &b26_sig)
         && !ed25519_verify(&ed_pub_exp, b26_sink.as_slice(), &b26_tampered)
         && !ed25519_verify(&ed_pub_exp, b26_sink.as_slice(), &b26_non_canon);
@@ -1079,10 +1091,13 @@ fn run_rfc9421_http_sig_conformance(r: &mut ConformanceReport) {
     )
     .is_ok();
     let b25_mac = hmac_sha256(hmac_key, b25_sink.as_slice());
+    let mut b25_mac_exp = [0u8; 32];
+    let b25_exact_bytes_ok = base64::decode_standard_ct(b"NH3w6nGwrjLaS9NGNWC0sik+uazl5+y3Wba+jWpSOqY=", &mut b25_mac_exp) == Some((32, 0)) && b25_mac == b25_mac_exp;
     let mut b25_bad = b25_mac;
     b25_bad[31] ^= 0xff;
     let b25_mac512 = hmac_sha512(hmac_key, b25_sink.as_slice());
     let b25_crypto_ok = b25_base_ok
+        && b25_exact_bytes_ok
         && verify_hmac_sha256(hmac_key, b25_sink.as_slice(), &b25_mac)
         && !verify_hmac_sha256(hmac_key, b25_sink.as_slice(), &b25_bad)
         && verify_hmac_sha512(hmac_key, b25_sink.as_slice(), &b25_mac512)
@@ -1619,6 +1634,105 @@ fn run_modern_rfc_conformance_suites(r: &mut ConformanceReport) {
             ("wpt_cors_negative_and_value", wpt_cors_neg_val, "WPT CORS Origin/ACAC/ACAO value & negative checks"),
         ],
     );
+
+    // 10f. Official RFC wire vectors: RFC 9458 (OHTTP), RFC 9368 (QUIC CVN), RFC 9292 (Binary HTTP), URLPattern, RFC 6266/8187 (Content-Disposition).
+    let ohttp_wire_exact = {
+        let mut info_buf = [0u8; 64];
+        let mut info_sink = SliceSink::new(&mut info_buf);
+        let info_ok = ohttp::encode_request_info(0x01, 0x0020, 0x0001, 0x0001, &mut info_sink) == Ok(29) && info_sink.as_slice() == b"message/bhttp request\x00\x01\x00\x20\x00\x01\x00\x01";
+        let kc_wire = decode_hex("002d01002031e1f05a740102115220e9af918f738674aec95f54db6e04eb705aae8e79815500080001000100010003").unwrap();
+        let list_ok = ohttp::parse_key_configs(&kc_wire).collect::<Result<Vec<_>, _>>().is_ok_and(|v| v.len() == 1 && v[0].key_id == 1 && v[0].public_key.len() == 32);
+        let resp_wire = [0x41u8; 32];
+        let resp_ok = ohttp::parse_encapsulated_response(&resp_wire, ohttp::HpkeAeadId::Aes128Gcm).is_ok_and(|er| er.response_nonce.len() == 16 && er.ciphertext.len() == 16)
+            && ohttp::parse_encapsulated_response(&resp_wire[..15], ohttp::HpkeAeadId::Aes128Gcm).is_err();
+        info_ok && list_ok && resp_ok
+    };
+    let quic_cvn_wire_exact = {
+        let mut vi_buf = [0u8; 32];
+        let mut vi_sink = SliceSink::new(&mut vi_buf);
+        let exp_vi = decode_hex("000000016b3343cf00000001").unwrap();
+        let vi_ok = quic::encode_version_information(0x0000_0001, &[0x6b33_43cf, 0x0000_0001], &mut vi_sink) == Ok(12)
+            && vi_sink.as_slice() == exp_vi.as_slice()
+            && quic::decode_version_information(&exp_vi).is_ok_and(|vi| vi.chosen_version == 0x0000_0001 && quic::select_compatible_version(0x0000_0001, &vi, &[0x6b33_43cf, 0x0000_0001]) == Ok(0x6b33_43cf))
+            && quic::encode_version_information(0x0000_0000, &[0x0000_0001], &mut SliceSink::new(&mut [0u8; 32])).is_err()
+            && quic::encode_version_information(0x0a0a_0a0a, &[0x0000_0001], &mut SliceSink::new(&mut [0u8; 32])).is_err();
+        let mut vn_buf = [0u8; 64];
+        let mut vn_sink = SliceSink::new(&mut vn_buf);
+        let exp_vn_tail = [0x00u8, 0x00, 0x00, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef, 0x04, 0xca, 0xfe, 0xba, 0xbe, 0x6b, 0x33, 0x43, 0xcf, 0x00, 0x00, 0x00, 0x01];
+        let vn_ok = quic::encode_version_negotiation_packet(b"\xde\xad\xbe\xef", b"\xca\xfe\xba\xbe", &[0x6b33_43cf, 0x0000_0001], &mut vn_sink) == Ok(23)
+            && (vn_sink.as_slice()[0] & 0x80) != 0
+            && vn_sink.as_slice()[1..] == exp_vn_tail;
+        vi_ok && vn_ok
+    };
+    let bhttp_rfc9292_exact = {
+        let cfg = marbhttp_header_secure::SecureConfig::default();
+        let mut buf = Vec::new();
+        let mut hdrs = Vec::new();
+        for &(k, v) in &[(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"www.example.com"), (b":path", b"/hello.txt"), (b"user-agent", b"curl/7.16.3 libcurl/7.16.3")] {
+            let ns = Span { off: buf.len() as u32, len: k.len() as u32 };
+            buf.extend_from_slice(k);
+            let vs = Span { off: buf.len() as u32, len: v.len() as u32 };
+            buf.extend_from_slice(v);
+            hdrs.push(marbhttp_header_secure::Header { name: ns, value: vs });
+        }
+        let req_ok = binary_http::validate_request::<false, true>(&hdrs, &buf, binary_http::ValidationProvenance::default(), &cfg).is_ok_and(|head| {
+            let mut out = [0u8; 256];
+            let mut sink = SliceSink::new(&mut out);
+            binary_http::write_http1_request_head(&head, &hdrs[4..], &buf, &mut sink).is_ok() && sink.as_slice() == b"GET /hello.txt HTTP/1.1\r\nhost: www.example.com\r\nuser-agent: curl/7.16.3 libcurl/7.16.3\r\n\r\n"
+        });
+        let mut rbuf = Vec::new();
+        let mut rhdrs = Vec::new();
+        for &(k, v) in &[(b":status".as_slice(), b"200".as_slice()), (b"content-type", b"text/plain"), (b"content-length", b"5")] {
+            let ns = Span { off: rbuf.len() as u32, len: k.len() as u32 };
+            rbuf.extend_from_slice(k);
+            let vs = Span { off: rbuf.len() as u32, len: v.len() as u32 };
+            rbuf.extend_from_slice(v);
+            rhdrs.push(marbhttp_header_secure::Header { name: ns, value: vs });
+        }
+        let resp_ok = binary_http::validate_response::<false>(&rhdrs, &rbuf, binary_http::ValidationProvenance::default(), &cfg).is_ok_and(|head| {
+            let mut out = [0u8; 256];
+            let mut sink = SliceSink::new(&mut out);
+            head.status == 200
+                && head.content_length == Some(5)
+                && binary_http::write_http1_response(head.status, &rhdrs[1..], &rbuf, &mut sink).is_ok()
+                && sink.as_slice() == b"HTTP/1.1 200 \r\ncontent-type: text/plain\r\ncontent-length: 5\r\n\r\n"
+        });
+        let tracker_ok = binary_http::BodyTracker::new(Some(5), 16).is_ok_and(|mut t| t.push(5).is_ok() && t.finish().is_ok() && t.push(1).is_err());
+        let varint_ok = decode_varint(&[0x40, 0x25]) == Ok((37, 2)) && decode_varint_minimal(&[0x40, 0x25]).is_err();
+        req_ok && resp_ok && tracker_ok && varint_ok
+    };
+    let url_pattern_exact = {
+        let pol = DictionaryMatchPolicy::new();
+        pol.matches_url_pattern(b"/app/*.js", b"/app/bundle.js")
+            && pol.matches_url_pattern(b"/api/*/items?v=*", b"/api/v2/items?v=123")
+            && pol.matches_url_pattern(b"/static/app.css", b"/static/app.css")
+            && !pol.matches_url_pattern(b"/app/*.js", b"/app/bundle.css")
+            && !pol.matches_url_pattern(b"/app/([a-z]+).js", b"/app/main.js")
+            && !pol.matches_url_pattern(b"", b"/app/main.js")
+    };
+    let rfc6266_content_disp_exact = {
+        let d_inline = ContentDisposition::parse(b"inline");
+        let d_att = ContentDisposition::parse(b"attachment; filename=\"example.html\"");
+        let d_ext = ContentDisposition::parse(b"attachment; filename=\"fallback.txt\"; filename*=UTF-8''%e2%82%ac%20rates.pdf");
+        let mut dec_buf = [0u8; 64];
+        let mut dec_sink = SliceSink::new(&mut dec_buf);
+        d_inline.is_ok_and(|d| d.kind == DispositionType::Inline && d.filename.is_none())
+            && d_att.is_ok_and(|d| d.kind == DispositionType::Attachment && d.filename == Some(b"example.html".as_slice()))
+            && d_ext.is_ok_and(|d| d.kind == DispositionType::Attachment && d.filename_ext.is_some_and(|ext| ext.decode(&mut dec_sink).is_ok() && dec_sink.as_slice() == "€ rates.pdf".as_bytes()))
+            && ContentDisposition::parse(b"").is_err()
+            && ContentDisposition::parse(b"attachment; filename=\"bad\r\n.txt\"").is_err()
+            && ContentDisposition::parse(b"attachment; filename*=UTF-8''bad%ZZ.txt").is_err()
+    };
+    r.check_all(
+        "modern_rfc_exact_wire_vectors",
+        &[
+            ("rfc9458_ohttp_appendix_a_wire_exact", ohttp_wire_exact, "RFC 9458 OHTTP HPKE info, key-config list & encap response exact wire bytes"),
+            ("rfc9368_quic_cvn_wire_exact", quic_cvn_wire_exact, "RFC 9368 QUIC CVN version_information & VN packet exact wire bytes"),
+            ("rfc9292_binary_http_wire_exact", bhttp_rfc9292_exact, "RFC 9292 Binary HTTP request/response validation, H1 projection & varint"),
+            ("url_pattern_match_and_reject_exact", url_pattern_exact, "URLPattern wildcard/query/exact match & custom-regex rejection"),
+            ("rfc6266_rfc8187_content_disposition_exact", rfc6266_content_disp_exact, "RFC 6266 / RFC 8187 Content-Disposition filename* precedence & reject"),
+        ],
+    );
 }
 
 fn run_loopback_tcp_conformance(r: &mut ConformanceReport) {
@@ -1776,18 +1890,19 @@ fn run_live_httpbin_oracle(r: &mut ConformanceReport, strict: bool) {
     };
     let run_tests_py = Path::new("bench/rattle-benchmark/tools/run_tests.py");
     let judge_py = Path::new("bench/rattle-benchmark/tools/judge.py");
+    let py_bin = resolve_httpbin_python(Path::new(env!("CARGO_MANIFEST_DIR")));
     let has_py_deps =
-        run_tests_py.is_file() && Command::new("python3").args(["-B", "-c", "import requests, werkzeug"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|st| st.success());
+        run_tests_py.is_file() && Command::new(&py_bin).args(["-B", "-c", "import requests, werkzeug"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|st| st.success());
     let (py_status, py_detail) = if has_py_deps {
         let target = format!("http://{addr}");
-        let st = Command::new("python3").args(["-B", "bench/rattle-benchmark/tools/run_tests.py", "--target", &target, "--label", "httpbin_mh", "--no-log"]).status();
+        let st = Command::new(&py_bin).args(["-B", "bench/rattle-benchmark/tools/run_tests.py", "--target", &target, "--label", "httpbin_mh", "--no-log"]).status();
         let run_ok = st.as_ref().is_ok_and(|x| x.success());
-        let has_py_httpbin = judge_py.is_file() && Command::new("python3").args(["-B", "-c", "import httpbin"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|x| x.success());
+        let has_py_httpbin = judge_py.is_file() && Command::new(&py_bin).args(["-B", "-c", "import httpbin"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|x| x.success());
         let (py_status_inner, py_detail_inner) = if !run_ok {
             (H2SpecStatus::Failed, format!("test_httpbin.py failed: {st:?}"))
         } else if !has_py_httpbin {
             let status = if strict { H2SpecStatus::MissingFailed } else { H2SpecStatus::MissingSkipped };
-            (status, "executed test_httpbin.py; python3 httpbin not installed, skipped judge.py differential".to_string())
+            (status, format!("executed test_httpbin.py; {} httpbin not installed, skipped judge.py differential", py_bin.display()))
         } else {
             struct RefChildGuard(std::process::Child);
             impl Drop for RefChildGuard {
@@ -1803,7 +1918,7 @@ fn run_live_httpbin_oracle(r: &mut ConformanceReport, strict: bool) {
                 "print(f'READY {srv.server_port}', flush=True)\n",
                 "srv.serve_forever()\n"
             );
-            let ref_res = Command::new("python3").args(["-B", "-c", py_srv_code]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn();
+            let ref_res = Command::new(&py_bin).args(["-B", "-c", py_srv_code]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn();
             match ref_res {
                 Ok(child) => {
                     let mut guard = RefChildGuard(child);
@@ -1820,7 +1935,7 @@ fn run_live_httpbin_oracle(r: &mut ConformanceReport, strict: bool) {
                         }
                         let mut all_jok = true;
                         for corpus_path in &corpora {
-                            let jst = Command::new("python3").args(["-B", "bench/rattle-benchmark/tools/judge.py", "--a", &ref_url, "--b", &target, "--corpus", corpus_path, "--no-log"]).status();
+                            let jst = Command::new(&py_bin).args(["-B", "bench/rattle-benchmark/tools/judge.py", "--a", &ref_url, "--b", &target, "--corpus", corpus_path, "--no-log"]).status();
                             if !jst.as_ref().is_ok_and(|x| x.success()) {
                                 all_jok = false;
                             }
@@ -1840,63 +1955,55 @@ fn run_live_httpbin_oracle(r: &mut ConformanceReport, strict: bool) {
         (py_status_inner, py_detail_inner)
     } else {
         let status = if strict { H2SpecStatus::MissingFailed } else { H2SpecStatus::MissingSkipped };
-        (status, "python3 requests/werkzeug not installed; skipped external test_httpbin.py / judge.py".to_string())
+        (status, format!("{} requests/werkzeug not installed; skipped external test_httpbin.py / judge.py", py_bin.display()))
     };
     let holdout_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("rattle-benchmark").join("corpus-holdout.jsonl");
-    let holdout_ok = fs::read_to_string(&holdout_path).is_ok_and(|raw| {
-        let (mut rows, mut ok) = (0usize, true);
-        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-            let Ok(JVal::Obj(obj)) = bench::parse_json_value(line) else {
-                ok = false;
-                break;
-            };
-            let get_s = |k: &str| obj.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.as_str());
-            let (Some(method), Some(path)) = (get_s("method"), get_s("path")) else {
-                ok = false;
-                break;
-            };
-            let mut wire = Vec::with_capacity(method.len() + path.len() + 128);
-            wire.extend_from_slice(method.as_bytes());
+    let holdout_ok = load_httpbin_corpus_jsonl(&holdout_path).is_ok_and(|corpus_rows| {
+        let (mut valid_rows, mut rejected_rows, mut ok) = (0usize, 0usize, true);
+        for row in &corpus_rows {
+            let mut wire = Vec::with_capacity(row.method.len() + row.path.len() + 128);
+            wire.extend_from_slice(row.method.as_bytes());
             wire.push(b' ');
-            wire.extend_from_slice(path.as_bytes());
+            wire.extend_from_slice(row.path.as_bytes());
             wire.extend_from_slice(b" HTTP/1.1\r\n");
             let mut has_host = false;
-            if let Some((_, JVal::Arr(hdrs))) = obj.iter().find(|(n, _)| n == "headers") {
-                for h in hdrs {
-                    if let JVal::Arr(pair) = h
-                        && pair.len() == 2
-                        && let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str())
-                    {
-                        if k.eq_ignore_ascii_case("host") {
-                            has_host = true;
-                        }
-                        wire.extend_from_slice(k.as_bytes());
-                        wire.extend_from_slice(b": ");
-                        wire.extend_from_slice(v.as_bytes());
-                        wire.extend_from_slice(b"\r\n");
-                    }
+            for (k, v) in &row.headers {
+                if k.eq_ignore_ascii_case("host") {
+                    has_host = true;
                 }
+                wire.extend_from_slice(k.as_bytes());
+                wire.extend_from_slice(b": ");
+                wire.extend_from_slice(v.as_bytes());
+                wire.extend_from_slice(b"\r\n");
             }
             if !has_host {
                 wire.extend_from_slice(b"Host: 127.0.0.1\r\n");
             }
             wire.extend_from_slice(b"\r\n");
             let mut mreq = SpanReq::default();
-            let bad_target = path.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'));
-            let std_method = matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "CONNECT" | "OPTIONS" | "TRACE" | "PATCH");
+            let bad_target = row.path.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'));
+            let std_method = matches!(row.method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "CONNECT" | "OPTIONS" | "TRACE" | "PATCH");
             let row_ok = match span::parse_request_secure_default(&wire, &mut mreq) {
-                Err(marbhttp_header::span::SecureError::MalformedRequestTarget) if bad_target => true,
-                Err(marbhttp_header::span::SecureError::UnknownMethod) if !std_method => true,
-                Ok(SecureStatus::Complete(_)) if !bad_target && std_method => true,
+                Err(marbhttp_header::span::SecureError::MalformedRequestTarget) if bad_target => {
+                    rejected_rows += 1;
+                    true
+                }
+                Err(marbhttp_header::span::SecureError::UnknownMethod) if !std_method => {
+                    rejected_rows += 1;
+                    true
+                }
+                Ok(SecureStatus::Complete(_)) if !bad_target && std_method => {
+                    valid_rows += 1;
+                    true
+                }
                 _ => false,
             };
             if !row_ok {
                 ok = false;
                 break;
             }
-            rows += 1;
         }
-        rows >= 500 && ok
+        corpus_rows.len() >= 500 && valid_rows >= 450 && rejected_rows > 0 && ok
     });
     let srv_ok = srv.stop().is_ok();
     let probes_ok = get_ok && status_ok && gz_ok && zstd_ok && smug_ok && redir_ssrf_ok && resp_hdr_guard_ok && cookie_dom_ok && parity_helpers_ok && holdout_ok && srv_ok;
@@ -3527,20 +3634,19 @@ fn eval_wpt_cors_expose_bb8(raw_headers: &str) -> bool {
     let Ok(SecureResponseStatus::Complete(_)) = span::parse_response_secure_default(&wire, &mut resp) else {
         return false;
     };
-    let is_tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
     let mut saw_bb8 = false;
     for val in resp.headers_all(&wire, b"access-control-expose-headers") {
-        for item in val.split(|&b| b == b',') {
-            let tok = trim_ows(item);
-            if tok.is_empty() {
-                continue;
+        if trim_ows(val).is_empty() {
+            continue;
+        }
+        match CorsHeaderList::parse(val) {
+            Ok(CorsHeaderList::Any) => {}
+            Ok(CorsHeaderList::List(list)) => {
+                if list.iter().any(|tok| tok.eq_ignore_ascii_case(b"bb-8")) {
+                    saw_bb8 = true;
+                }
             }
-            if !tok.iter().all(|&b| is_tchar(b)) {
-                return false;
-            }
-            if tok.eq_ignore_ascii_case(b"bb-8") {
-                saw_bb8 = true;
-            }
+            Err(_) => return false,
         }
     }
     saw_bb8
@@ -4260,7 +4366,7 @@ fn run_wpt_mimesniff_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
                         if !input.contains('"')
                             && let Some(exp_cs) = expected_out.split(';').skip(1).find_map(|p| p.trim().strip_prefix("charset="))
                             && !exp_cs.contains('"')
-                            && mt.param(b"charset").is_some_and(|got| !got.eq_ignore_ascii_case(exp_cs.as_bytes()))
+                            && mt.param(b"charset").is_none_or(|got| !got.eq_ignore_ascii_case(exp_cs.as_bytes()))
                         {
                             verdicts_ok = false;
                         }
@@ -4614,18 +4720,29 @@ fn run_wpt_cache_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
 }
 type HeaderValidator = fn(&[u8]) -> bool;
 
-fn run_wpt_header_corpus(r: &mut ConformanceReport, suite: &str, tag: &str, check_name: &str, dir: PathBuf, specs: &[(&str, HeaderValidator)], include_py_pairs: bool) -> usize {
-    let files = walk_corpus_files(&dir);
+struct WptHeaderCorpusSpec<'a> {
+    suite: &'a str,
+    tag: &'a str,
+    check_name: &'a str,
+    dir: PathBuf,
+    specs: &'a [(&'a str, HeaderValidator)],
+    include_py_pairs: bool,
+    skip_strict: fn(&str) -> bool,
+    expect_reject: fn(&str) -> bool,
+}
+
+fn run_wpt_header_corpus_with(r: &mut ConformanceReport, cfg: WptHeaderCorpusSpec<'_>) -> usize {
+    let files = walk_corpus_files(&cfg.dir);
     let (mut total, mut parsed_ok, mut strict_total, mut strict_failed) = (0usize, 0usize, 0usize, 0usize);
     let mut extracted = Vec::new();
     for f in &files {
         let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
         let Ok(text) = std::str::from_utf8(&raw) else { continue };
         let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
-        for &(hdr_name, validate_fn) in specs {
+        for &(hdr_name, validate_fn) in cfg.specs {
             extracted.clear();
             extract_header_lines(text, hdr_name, &mut extracted);
-            if include_py_pairs {
+            if cfg.include_py_pairs {
                 extract_py_header_pairs(text, &hdr_name.to_ascii_lowercase(), &mut extracted);
             }
             for val in &extracted {
@@ -4634,25 +4751,38 @@ fn run_wpt_header_corpus(r: &mut ConformanceReport, suite: &str, tag: &str, chec
                 }
                 total += 1;
                 let ok = validate_fn(val.as_bytes());
-                if ok {
-                    parsed_ok += 1;
-                } else if strict_valid {
-                    strict_failed += 1;
-                }
-                if strict_valid {
+                if (cfg.expect_reject)(val) {
+                    if !ok {
+                        parsed_ok += 1;
+                    } else {
+                        strict_failed += 1;
+                    }
                     strict_total += 1;
+                } else {
+                    let enforce = strict_valid && !(cfg.skip_strict)(val);
+                    if ok {
+                        parsed_ok += 1;
+                    } else if enforce {
+                        strict_failed += 1;
+                    }
+                    if enforce {
+                        strict_total += 1;
+                    }
                 }
             }
         }
     }
     if total > 0 {
         let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
-        r.check(suite, check_name, verdicts_ok, &format!("WPT {tag} verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"));
+        r.check(cfg.suite, cfg.check_name, verdicts_ok, &format!("WPT {} verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})", cfg.tag));
         if !r.quiet_stdout {
-            println!("  [corpora] {tag}: files={} total={total} parsed={parsed_ok} strict_checked={strict_total} strict_failed={strict_failed}", files.len());
+            println!("  [corpora] {}: files={} total={total} parsed={parsed_ok} strict_checked={strict_total} strict_failed={strict_failed}", cfg.tag, files.len());
         }
     }
     total
+}
+fn run_wpt_header_corpus(r: &mut ConformanceReport, suite: &str, tag: &str, check_name: &str, dir: PathBuf, specs: &[(&str, HeaderValidator)], include_py_pairs: bool) -> usize {
+    run_wpt_header_corpus_with(r, WptHeaderCorpusSpec { suite, tag, check_name, dir, specs, include_py_pairs, skip_strict: |_| false, expect_reject: |_| false })
 }
 fn run_wpt_csp_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_csp(b: &[u8]) -> bool {
@@ -4759,7 +4889,13 @@ fn run_w3c_trace_context_corpus(r: &mut ConformanceReport, root: &Path) -> usize
     }
     for val in &tracestates {
         total += 1;
-        if let Ok(ts) = Tracestate::parse(val.as_bytes()) {
+        let parsed = Tracestate::parse(val.as_bytes());
+        let known_invalid_ts = val.starts_with('=') || val.bytes().any(|b| b < 0x20 || b == 0x7f);
+        if known_invalid_ts {
+            if parsed.is_ok() {
+                verdicts_ok = false;
+            }
+        } else if let Ok(ts) = parsed {
             let _ = ts.as_slice().len();
             ts_ok += 1;
         }
@@ -4791,100 +4927,54 @@ fn run_wpt_clear_site_data_corpus(r: &mut ConformanceReport, root: &Path) -> usi
     )
 }
 fn run_wpt_coop_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-    let dir = resolve_dir_or_fallback(root.join("html").join("cross-origin-opener-policy"), root.to_path_buf());
-    let files = walk_corpus_files(&dir);
-    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed) = (0usize, 0usize, 0usize, 0usize);
-    let mut extracted = Vec::new();
-    for f in &files {
-        let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-        let Ok(text) = std::str::from_utf8(&raw) else { continue };
-        let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
-        for hdr in ["Cross-Origin-Opener-Policy", "Cross-Origin-Opener-Policy-Report-Only"] {
-            extracted.clear();
-            extract_header_lines(text, hdr, &mut extracted);
-            for val in &extracted {
-                if is_wpt_template_val(val) {
-                    continue;
-                }
-                // Skip non-standard WPT proposal tokens (same-site / unsafe-allow-outgoing) from strict failure count.
-                let is_proposal = val.starts_with("same-site") || val.contains("unsafe-allow-outgoing") || val.contains("restrict-properties");
-                total += 1;
-                let ok = CrossOriginOpenerPolicy::parse(val.as_bytes()).is_ok_and(|coop| {
-                    let mut buf = [0u8; 64];
-                    let mut sink = SliceSink::new(&mut buf);
-                    coop.encode(&mut sink).is_ok() && CrossOriginOpenerPolicy::parse(sink.as_slice()) == Ok(coop)
-                });
-                if ok {
-                    parsed_ok += 1;
-                } else if strict_valid && !is_proposal {
-                    strict_failed += 1;
-                }
-                if strict_valid && !is_proposal {
-                    strict_total += 1;
-                }
-            }
-        }
+    fn check_coop(b: &[u8]) -> bool {
+        CrossOriginOpenerPolicy::parse(b).is_ok_and(|coop| {
+            let mut buf = [0u8; 64];
+            let mut sink = SliceSink::new(&mut buf);
+            coop.encode(&mut sink).is_ok() && CrossOriginOpenerPolicy::parse(sink.as_slice()) == Ok(coop)
+        })
     }
-    if total > 0 {
-        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
-        r.check("corpora_wpt_coop", "wpt_coop_verdicts", verdicts_ok, &format!("WPT wpt-coop verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"));
-        if !r.quiet_stdout {
-            println!("  [corpora] wpt-coop: files={} total={total} parsed={parsed_ok} strict_checked={strict_total} strict_failed={strict_failed}", files.len());
-        }
+    fn is_coop_proposal(val: &str) -> bool {
+        val.starts_with("same-site") || val.contains("unsafe-allow-outgoing") || val.contains("restrict-properties")
     }
-    total
+    run_wpt_header_corpus_with(
+        r,
+        WptHeaderCorpusSpec {
+            suite: "corpora_wpt_coop",
+            tag: "wpt-coop",
+            check_name: "wpt_coop_verdicts",
+            dir: resolve_dir_or_fallback(root.join("html").join("cross-origin-opener-policy"), root.to_path_buf()),
+            specs: &[("Cross-Origin-Opener-Policy", check_coop), ("Cross-Origin-Opener-Policy-Report-Only", check_coop)],
+            include_py_pairs: false,
+            skip_strict: is_coop_proposal,
+            expect_reject: |_| false,
+        },
+    )
 }
 fn run_wpt_coep_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-    let dir = resolve_dir_or_fallback(root.join("html").join("cross-origin-embedder-policy"), root.to_path_buf());
-    let files = walk_corpus_files(&dir);
-    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed) = (0usize, 0usize, 0usize, 0usize);
-    let mut extracted = Vec::new();
-    for f in &files {
-        let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-        let Ok(text) = std::str::from_utf8(&raw) else { continue };
-        let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
-        for hdr in ["Cross-Origin-Embedder-Policy", "Cross-Origin-Embedder-Policy-Report-Only"] {
-            extracted.clear();
-            extract_header_lines(text, hdr, &mut extracted);
-            for val in &extracted {
-                if is_wpt_template_val(val) {
-                    continue;
-                }
-                let is_unknown_null_test = val.contains("unknown-should-be-parsed-as-null");
-                total += 1;
-                let ok = CrossOriginEmbedderPolicy::parse(val.as_bytes()).is_ok_and(|coep| {
-                    let mut buf = [0u8; 64];
-                    let mut sink = SliceSink::new(&mut buf);
-                    coep.encode(&mut sink).is_ok() && CrossOriginEmbedderPolicy::parse(sink.as_slice()) == Ok(coep)
-                });
-                if is_unknown_null_test {
-                    if !ok {
-                        parsed_ok += 1;
-                    } else {
-                        strict_failed += 1;
-                    }
-                    strict_total += 1;
-                } else {
-                    if ok {
-                        parsed_ok += 1;
-                    } else if strict_valid {
-                        strict_failed += 1;
-                    }
-                    if strict_valid {
-                        strict_total += 1;
-                    }
-                }
-            }
-        }
+    fn check_coep(b: &[u8]) -> bool {
+        CrossOriginEmbedderPolicy::parse(b).is_ok_and(|coep| {
+            let mut buf = [0u8; 64];
+            let mut sink = SliceSink::new(&mut buf);
+            coep.encode(&mut sink).is_ok() && CrossOriginEmbedderPolicy::parse(sink.as_slice()) == Ok(coep)
+        })
     }
-    if total > 0 {
-        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
-        r.check("corpora_wpt_coep", "wpt_coep_verdicts", verdicts_ok, &format!("WPT wpt-coep verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"));
-        if !r.quiet_stdout {
-            println!("  [corpora] wpt-coep: files={} total={total} parsed={parsed_ok} strict_checked={strict_total} strict_failed={strict_failed}", files.len());
-        }
+    fn is_unknown_null(val: &str) -> bool {
+        val.contains("unknown-should-be-parsed-as-null")
     }
-    total
+    run_wpt_header_corpus_with(
+        r,
+        WptHeaderCorpusSpec {
+            suite: "corpora_wpt_coep",
+            tag: "wpt-coep",
+            check_name: "wpt_coep_verdicts",
+            dir: resolve_dir_or_fallback(root.join("html").join("cross-origin-embedder-policy"), root.to_path_buf()),
+            specs: &[("Cross-Origin-Embedder-Policy", check_coep), ("Cross-Origin-Embedder-Policy-Report-Only", check_coep)],
+            include_py_pairs: false,
+            skip_strict: |_| false,
+            expect_reject: is_unknown_null,
+        },
+    )
 }
 fn run_wpt_fetch_metadata_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     fn check_site(b: &[u8]) -> bool {
@@ -4982,49 +5072,22 @@ fn run_wpt_permissions_policy_corpus(r: &mut ConformanceReport, root: &Path) -> 
             pp.encode(&mut sink).is_ok() && PermissionsPolicy::parse(sink.as_slice()).is_ok()
         })
     }
-    let dir = resolve_dir_or_fallback(root.join("permissions-policy"), root.to_path_buf());
-    let files = walk_corpus_files(&dir);
-    let (mut total, mut parsed_ok, mut strict_total, mut strict_failed) = (0usize, 0usize, 0usize, 0usize);
-    let mut extracted = Vec::new();
-    for f in &files {
-        let Some((ext, raw)) = read_corpus_file_if_ext(f, &["headers", "js", "py", "html", "htm"]) else { continue };
-        let Ok(text) = std::str::from_utf8(&raw) else { continue };
-        let strict_valid = ext == "headers" && !is_wpt_negative_fixture(f);
-        for hdr in ["Permissions-Policy", "Permissions-Policy-Report-Only"] {
-            extracted.clear();
-            extract_header_lines(text, hdr, &mut extracted);
-            for val in &extracted {
-                if is_wpt_template_val(val) {
-                    continue;
-                }
-                // Bare `=self` (non-inner-list) is a legacy WPT shorthand; RFC 9651 Permissions Policy uses `=(self)`.
-                let is_bare_self_shorthand = val.ends_with("=self") || val.contains("=self,") || val.contains("=self;");
-                total += 1;
-                let ok = check_pp(val.as_bytes());
-                if ok {
-                    parsed_ok += 1;
-                } else if strict_valid && !is_bare_self_shorthand {
-                    strict_failed += 1;
-                }
-                if strict_valid && !is_bare_self_shorthand {
-                    strict_total += 1;
-                }
-            }
-        }
+    fn is_bare_self_shorthand(val: &str) -> bool {
+        val.ends_with("=self") || val.contains("=self,") || val.contains("=self;")
     }
-    if total > 0 {
-        let verdicts_ok = parsed_ok > 0 && strict_failed == 0;
-        r.check(
-            "corpora_wpt_permissions_policy",
-            "wpt_permissions_policy_verdicts",
-            verdicts_ok,
-            &format!("WPT wpt-permissions-policy verdict mismatch (parsed={parsed_ok}/{total}, strict_failed={strict_failed}/{strict_total})"),
-        );
-        if !r.quiet_stdout {
-            println!("  [corpora] wpt-permissions-policy: files={} total={total} parsed={parsed_ok} strict_checked={strict_total} strict_failed={strict_failed}", files.len());
-        }
-    }
-    total
+    run_wpt_header_corpus_with(
+        r,
+        WptHeaderCorpusSpec {
+            suite: "corpora_wpt_permissions_policy",
+            tag: "wpt-permissions-policy",
+            check_name: "wpt_permissions_policy_verdicts",
+            dir: resolve_dir_or_fallback(root.join("permissions-policy"), root.to_path_buf()),
+            specs: &[("Permissions-Policy", check_pp), ("Permissions-Policy-Report-Only", check_pp)],
+            include_py_pairs: false,
+            skip_strict: is_bare_self_shorthand,
+            expect_reject: |_| false,
+        },
+    )
 }
 fn run_wpt_server_timing_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     let dir = resolve_dir_or_fallback(root.join("server-timing"), root.to_path_buf());
@@ -5751,6 +5814,28 @@ mod tests {
         let mut r_h3 = ConformanceReport::default();
         let h3_n = run_h3spec_corpus(&mut r_h3, &h3_dir);
         assert!(h3_n > 0 && r_h3.has_failures() && r_h3.failed >= 12, "expected missing h3spec symbol failures, got: {r_h3:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn wpt_cors_mime_and_trace_verdicts_catch_false_greens() {
+        assert!(eval_wpt_cors_expose_bb8("Access-Control-Expose-Headers: BB-8, X-Other"));
+        assert!(!eval_wpt_cors_expose_bb8("Access-Control-Expose-Headers: BB-8, bad header"));
+        assert!(!eval_wpt_cors_expose_bb8("Access-Control-Expose-Headers: *"));
+        let dir = std::env::temp_dir().join(format!("marb_wpt_strict_verdict_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mime_dir = dir.join("mimesniff").join("mime-types").join("resources");
+        fs::create_dir_all(&mime_dir).unwrap();
+        // Missing expected charset parameter must fail (not pass silently via is_some_and).
+        fs::write(mime_dir.join("bad_charset.json"), br#"[{"input":"text/plain","output":"text/plain;charset=utf-8"}]"#).unwrap();
+        let mut r_mime = ConformanceReport { quiet_stdout: true, ..ConformanceReport::default() };
+        let mime_n = run_wpt_mimesniff_corpus(&mut r_mime, &dir);
+        assert!(mime_n == 1 && r_mime.has_failures(), "expected missing charset verdict failure, got: {r_mime:?}");
+        // Valid URL with mismatched expected pathname must fail.
+        let url_file = dir.join("urltestdata.json");
+        fs::write(&url_file, br#"[{"input":"https://example.com/actual","base":null,"protocol":"https:","hostname":"example.com","pathname":"/different"}]"#).unwrap();
+        let mut r_url = ConformanceReport { quiet_stdout: true, ..ConformanceReport::default() };
+        let url_n = run_wpt_url_corpus(&mut r_url, &url_file);
+        assert!(url_n == 1 && r_url.has_failures(), "expected mismatched URL pathname failure, got: {r_url:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

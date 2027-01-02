@@ -1750,20 +1750,21 @@ fn httpbin_mh_judge_py_differential_when_available() {
     }
 
     let allow_skip = std::env::var_os("MH_ALLOW_SKIP_JUDGE_PY").is_some_and(|v| v == "1");
-    let has_python3 = Command::new("python3").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    let py_bin = bench::resolve_httpbin_python(&manifest_dir);
+    let has_python3 = Command::new(&py_bin).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
     if !has_python3 {
         assert!(allow_skip, "python3 is required for live judge.py differential parity (set MH_ALLOW_SKIP_JUDGE_PY=1 to opt out)");
         return;
     }
 
     // Always verify judge.py and run_tests.py CLI contracts.
-    let judge_help = Command::new("python3").args(["-B", judge_py.to_str().expect("utf8 judge path"), "--help"]).output().expect("execute judge.py --help");
+    let judge_help = Command::new(&py_bin).args(["-B", judge_py.to_str().expect("utf8 judge path"), "--help"]).output().expect("execute judge.py --help");
     assert!(judge_help.status.success(), "judge.py --help failed: {}", String::from_utf8_lossy(&judge_help.stderr));
     let judge_help_out = String::from_utf8_lossy(&judge_help.stdout);
     for flag in ["--a", "--b", "--corpus", "--no-log"] {
         assert!(judge_help_out.contains(flag), "judge.py --help missing {flag}: {judge_help_out}");
     }
-    let tests_help = Command::new("python3").args(["-B", run_tests_py.to_str().expect("utf8 run_tests path"), "--help"]).output().expect("execute run_tests.py --help");
+    let tests_help = Command::new(&py_bin).args(["-B", run_tests_py.to_str().expect("utf8 run_tests path"), "--help"]).output().expect("execute run_tests.py --help");
     assert!(tests_help.status.success(), "run_tests.py --help failed: {}", String::from_utf8_lossy(&tests_help.stderr));
     assert!(String::from_utf8_lossy(&tests_help.stdout).contains("--target"), "run_tests.py --help missing --target");
 
@@ -1772,13 +1773,13 @@ fn httpbin_mh_judge_py_differential_when_available() {
 
     let require_full = std::env::var_os("MH_REQUIRE_JUDGE_PY").is_some_and(|v| v == "1");
     let full_corpus = require_full || std::env::var_os("MH_FULL_JUDGE_CORPUS").is_some_and(|v| v == "1");
-    let has_py_test_deps = Command::new("python3").args(["-B", "-c", "import werkzeug, requests"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    let has_py_test_deps = Command::new(&py_bin).args(["-B", "-c", "import werkzeug, requests"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
     let has_uv = Command::new("uv").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
 
     // 1. Run the 120-test upstream test_httpbin.py suite over HTTP when Python deps are available or required.
     if has_py_test_deps || (require_full && has_uv) {
         let mut cmd = if has_py_test_deps {
-            let mut c = Command::new("python3");
+            let mut c = Command::new(&py_bin);
             c.arg("-B");
             c
         } else {
@@ -1790,7 +1791,7 @@ fn httpbin_mh_judge_py_differential_when_available() {
             cmd.args([run_tests_py.to_str().expect("utf8 run_tests path"), "--target", &candidate, "--label", "httpbin_mh", "--no-log", "--verbose"]).current_dir(&manifest_dir).output().expect("execute run_tests.py");
         assert!(out.status.success(), "run_tests.py HTTP parity failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     } else if require_full {
-        panic!("MH_REQUIRE_JUDGE_PY=1 set but neither python3 (werkzeug, requests) nor uv is available");
+        panic!("MH_REQUIRE_JUDGE_PY=1 set but neither {} (werkzeug, requests) nor uv is available", py_bin.display());
     }
 
     // 2. Resolve external reference server (fail-closed — never trivially self-diff two Rust httpbin_mh
@@ -1823,7 +1824,7 @@ fn httpbin_mh_judge_py_differential_when_available() {
             c.args(["run", "--with", "flask", "--with", "werkzeug", "--with", "brotli", "--with", "backports.zstd", "--with", "decorator", "--with", "six", "--with", "greenlet", "python3", "-B", "-c", ref_py]);
             c
         } else {
-            let mut c = Command::new("python3");
+            let mut c = Command::new(&py_bin);
             c.args(["-B", "-c", ref_py]);
             c
         };
@@ -1859,7 +1860,7 @@ fn httpbin_mh_judge_py_differential_when_available() {
     // 3. Execute live judge.py over HTTP on both corpora in parallel against the external reference
     //    (filtering only the 10s /delay/inf rows in default fast-test mode; full 505+505 runs when
     //    MH_FULL_JUDGE_CORPUS=1 or MH_REQUIRE_JUDGE_PY=1).
-    let has_codec_deps = Command::new("python3").args(["-B", "-c", "import brotli; from backports import zstd"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
+    let has_codec_deps = Command::new(&py_bin).args(["-B", "-c", "import brotli; from backports import zstd"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success());
     let use_uv_judge = !has_codec_deps && has_uv;
 
     let mut handles = Vec::new();
@@ -1869,6 +1870,7 @@ fn httpbin_mh_judge_py_differential_when_available() {
         let ref_url = reference.clone();
         let cand_url = candidate.clone();
         let corpus_abs = manifest_dir.join(corpus_rel);
+        let py_bin_t = py_bin.clone();
         handles.push(thread::spawn(move || {
             let mut tmp_file: Option<PathBuf> = None;
             let corpus_arg = if full_corpus {
@@ -1898,7 +1900,7 @@ fn httpbin_mh_judge_py_differential_when_available() {
                 c.args(["run", "--with", "brotli", "--with", "backports.zstd", "python3", "-B"]);
                 c
             } else {
-                let mut c = Command::new("python3");
+                let mut c = Command::new(&py_bin_t);
                 c.arg("-B");
                 c
             };

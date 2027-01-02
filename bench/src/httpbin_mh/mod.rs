@@ -24,6 +24,7 @@ use marbhttp_header::span::{parse_request_secure, RequestN, SecureStatus};
 use marbhttp_header_secure::{SecureConfig, SecureError, SecureOutcome};
 
 use self::handlers::{DispatchAction, DripPlan};
+use crate::conn_slab::ConnSlab;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -35,7 +36,7 @@ const BODY_READ_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK_META_BYTES: usize = 256 * 1024;
 const INITIAL_RESP_CAP: usize = 2 * 1024;
 const INITIAL_JSON_CAP: usize = 2 * 1024;
-pub(crate) const MAX_IDLE_BUF_CAP: usize = 64 * 1024;
+pub(crate) const MAX_IDLE_BUF_CAP: usize = 512 * 1024;
 const MAX_POOL_BUFS: usize = 8;
 const MAX_POOLED_BUF_CAP: usize = 1024 * 1024;
 const MAX_POOL_SIZE: usize = 128;
@@ -147,39 +148,41 @@ pub fn cached_http_date() -> [u8; 29] {
     })
 }
 
-/// Compresses `input` into `out` using a lazily initialized per-worker `GzipEncoder`.
-pub(crate) fn compress_gzip(input: &[u8], out: &mut Vec<u8>) -> bool {
+/// Compresses `input` into `out` using a lazily initialized per-worker `GzipEncoder`,
+/// returning the compressed byte count without truncating `out` so subsequent calls reuse
+/// already-initialized scratch capacity without redundant zero-fills.
+pub(crate) fn compress_gzip(input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     WORKER_ENCODERS.with(|cell| {
         let mut encs = cell.borrow_mut();
         let enc = encs.gzip.get_or_insert_with(|| GzipEncoder::with_level(CompressionLevel::Fast));
-        ConnState::compress_with(enc, input, out)
+        ConnState::compress_with_scratch(enc, input, out)
     })
 }
 
 /// Compresses `input` into `out` using a lazily initialized per-worker `ZlibEncoder`.
-pub(crate) fn compress_zlib(input: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn compress_zlib(input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     WORKER_ENCODERS.with(|cell| {
         let mut encs = cell.borrow_mut();
         let enc = encs.zlib.get_or_insert_with(|| ZlibEncoder::with_level(CompressionLevel::Fast));
-        ConnState::compress_with(enc, input, out)
+        ConnState::compress_with_scratch(enc, input, out)
     })
 }
 
 /// Compresses `input` into `out` using a lazily initialized per-worker `BrotliEncoder`.
-pub(crate) fn compress_brotli(input: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn compress_brotli(input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     WORKER_ENCODERS.with(|cell| {
         let mut encs = cell.borrow_mut();
         let enc = encs.brotli.get_or_insert_with(|| BrotliEncoder::with_level(CompressionLevel::Fast));
-        ConnState::compress_with(enc, input, out)
+        ConnState::compress_with_scratch(enc, input, out)
     })
 }
 
 /// Compresses `input` into `out` using a lazily initialized per-worker `ZstdEncoder`.
-pub(crate) fn compress_zstd(input: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn compress_zstd(input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     WORKER_ENCODERS.with(|cell| {
         let mut encs = cell.borrow_mut();
         let enc = encs.zstd.get_or_insert_with(|| ZstdEncoder::with_level(CompressionLevel::Fast));
-        ConnState::compress_with(enc, input, out)
+        ConnState::compress_with_scratch(enc, input, out)
     })
 }
 
@@ -255,6 +258,7 @@ pub struct ConnState {
     pub body_buf: Vec<u8>,
     pub json_buf: Vec<u8>,
     pub comp_buf: Vec<u8>,
+    pub(crate) comp_len: usize,
     pub req: RequestN<64>,
     pub rng_state: u64,
     pub(crate) inline_body: Option<(usize, usize)>,
@@ -275,6 +279,7 @@ impl ConnState {
             body_buf: Vec::new(),
             json_buf: Vec::with_capacity(INITIAL_JSON_CAP),
             comp_buf: Vec::new(),
+            comp_len: 0,
             req: RequestN::default(),
             rng_state: mt19937::next_entropy_u64(),
             inline_body: None,
@@ -297,20 +302,25 @@ impl ConnState {
         match self.resp_body {
             RespBody::Inline => &[],
             RespBody::JsonBuf => &self.json_buf,
-            RespBody::CompBuf => &self.comp_buf,
+            RespBody::CompBuf => &self.comp_buf[..self.comp_len],
             RespBody::Static(s) => s,
         }
     }
 
     /// Resets transient buffers and caps oversized allocations before returning to [`ConnStatePool`].
     pub fn reset_for_pool(&mut self) {
+        const MAX_POOL_RESP_CAP: usize = 64 * 1024;
         self.resp_buf.clear();
         self.body_buf.clear();
         self.json_buf.clear();
-        self.comp_buf.clear();
+        self.comp_len = 0;
         self.inline_body = None;
         self.resp_body = RespBody::Inline;
         self.shrink_for_idle(0);
+        if self.resp_buf.capacity() > MAX_POOL_RESP_CAP {
+            let old = std::mem::replace(&mut self.resp_buf, Vec::with_capacity(INITIAL_RESP_CAP));
+            return_large_buf(old);
+        }
         self.req.count = 0;
     }
 
@@ -320,7 +330,7 @@ impl ConnState {
     #[inline]
     pub(crate) fn shrink_for_idle(&mut self, filled: usize) {
         if self.body_buf.capacity() > MAX_IDLE_BUF_CAP {
-            let old = std::mem::replace(&mut self.body_buf, Vec::with_capacity(INITIAL_BODY_CAP));
+            let old = std::mem::take(&mut self.body_buf);
             return_large_buf(old);
         }
         if self.json_buf.capacity() > MAX_IDLE_BUF_CAP {
@@ -333,11 +343,16 @@ impl ConnState {
         }
         if self.comp_buf.capacity() > MAX_IDLE_BUF_CAP {
             let old = std::mem::take(&mut self.comp_buf);
+            self.comp_len = 0;
             return_large_buf(old);
         }
-        if self.read_buf.len() > MAX_IDLE_BUF_CAP && filled <= INITIAL_READ_CAP {
-            self.read_buf.truncate(INITIAL_READ_CAP);
-            self.read_buf.shrink_to_fit();
+        if self.read_buf.capacity() > MAX_IDLE_BUF_CAP && filled <= INITIAL_READ_CAP {
+            let mut small = vec![0u8; INITIAL_READ_CAP];
+            if filled > 0 {
+                small[..filled].copy_from_slice(&self.read_buf[..filled]);
+            }
+            let old = std::mem::replace(&mut self.read_buf, small);
+            return_large_buf(old);
         }
     }
 
@@ -347,12 +362,14 @@ impl ConnState {
         cached_http_date()
     }
 
-    /// Compresses `input` with a reusable `marbhttp_body` `StreamCodec` into `self.comp_buf`.
-    pub fn compress_with<C: StreamCodec>(enc: &mut C, input: &[u8], out: &mut Vec<u8>) -> bool {
+    /// Compresses `input` with a reusable `marbhttp_body` `StreamCodec` into `out` without
+    /// re-zeroing already-initialized capacity, returning `Some(written_len)` on success.
+    pub(crate) fn compress_with_scratch<C: StreamCodec>(enc: &mut C, input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
         enc.reset();
-        out.clear();
         let cap = input.len().saturating_add(input.len() / 4).max(512);
-        out.resize(cap, 0);
+        if out.len() < cap {
+            out.resize(cap, 0);
+        }
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         loop {
             if out_pos == out.len() {
@@ -363,15 +380,26 @@ impl ConnState {
                     in_pos += p.consumed;
                     out_pos += p.produced;
                     if p.finished {
-                        out.truncate(out_pos);
-                        return true;
+                        return Some(out_pos);
                     }
                     if p.consumed == 0 && p.produced == 0 {
                         out.resize(out.len().saturating_mul(2).max(1024), 0);
                     }
                 }
-                Err(_) => return false,
+                Err(_) => return None,
             }
+        }
+    }
+
+    /// Compresses `input` with a reusable `marbhttp_body` `StreamCodec` into `out` and truncates
+    /// `out` to the exact compressed byte length.
+    pub fn compress_with<C: StreamCodec>(enc: &mut C, input: &[u8], out: &mut Vec<u8>) -> bool {
+        match Self::compress_with_scratch(enc, input, out) {
+            Some(n) => {
+                out.truncate(n);
+                true
+            }
+            None => false,
         }
     }
 }
@@ -755,7 +783,7 @@ impl Connection {
         }
         self.state.resp_buf.clear();
         self.state.json_buf.clear();
-        self.state.comp_buf.clear();
+        self.state.comp_len = 0;
         self.state.inline_body = None;
         self.state.resp_body = RespBody::Inline;
         self.state.shrink_for_idle(if keep_alive { self.filled } else { 0 });
@@ -831,15 +859,19 @@ impl Connection {
                             }
                         }
                     }
-                    if self.filled == self.state.read_buf.len() {
+                    let read_res = if self.filled == self.state.read_buf.len() {
                         if self.state.read_buf.len() >= 65_536 {
                             self.enter_error(431, "Request Header Fields Too Large");
                             continue;
                         }
                         let new_len = (self.state.read_buf.len() * 2).min(65_536);
-                        self.state.read_buf.resize(new_len, 0);
-                    }
-                    match self.stream.read(&mut self.state.read_buf[self.filled..]) {
+                        let want = new_len - self.filled;
+                        self.state.read_buf.reserve(want);
+                        read_into_vec_spare(&mut self.stream, &mut self.state.read_buf, want)
+                    } else {
+                        self.stream.read(&mut self.state.read_buf[self.filled..])
+                    };
+                    match read_res {
                         Ok(0) => return DriveStatus::Close,
                         Ok(n) => {
                             if self.filled == 0 {
@@ -930,6 +962,7 @@ impl Connection {
                         continue;
                     }
                     // Need more bytes from socket while keeping [0..head_len] intact so RequestN spans stay valid.
+                    let mut spare_want = 0usize;
                     if self.filled == self.state.read_buf.len() {
                         let unparsed = self.filled - pos;
                         if pos > head_len && unparsed < self.state.read_buf.len() - head_len {
@@ -943,10 +976,12 @@ impl Connection {
                                 continue;
                             }
                             let new_len = (self.state.read_buf.len() * 2).min(max_len);
-                            self.state.read_buf.resize(new_len, 0);
+                            spare_want = new_len - self.filled;
+                            self.state.read_buf.reserve(spare_want);
                         }
                     }
-                    match self.stream.read(&mut self.state.read_buf[self.filled..]) {
+                    let read_res = if spare_want > 0 { read_into_vec_spare(&mut self.stream, &mut self.state.read_buf, spare_want) } else { self.stream.read(&mut self.state.read_buf[self.filled..]) };
+                    match read_res {
                         Ok(0) => {
                             self.enter_error(400, "Bad Request");
                             continue;
@@ -1316,95 +1351,6 @@ fn build_error_response(state: &mut ConnState, status: u16, reason: &str) {
     );
 }
 
-/// O(1) indexed generational slab keyed by packed `u64` tokens stored in `epoll_event.data`.
-/// Token encoding: `(generation << 32) | (slot_index + 1)`, reserving `0` for `LISTENER_TOKEN`.
-struct ConnSlab<T> {
-    slots: Vec<SlabSlot<T>>,
-    free: Vec<u32>,
-    active: usize,
-}
-
-struct SlabSlot<T> {
-    generation: u32,
-    item: Option<T>,
-}
-
-impl<T> ConnSlab<T> {
-    fn with_capacity(cap: usize) -> Self {
-        Self { slots: Vec::with_capacity(cap), free: Vec::with_capacity(cap), active: 0 }
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.active
-    }
-
-    #[inline]
-    fn encode(idx: usize, generation: u32) -> u64 {
-        (u64::from(generation) << 32) | ((idx as u64) + 1)
-    }
-
-    #[inline]
-    fn decode(token: u64) -> Option<(usize, u32)> {
-        let low = (token & 0xffff_ffff) as u32;
-        if low == 0 {
-            return None;
-        }
-        Some(((low - 1) as usize, (token >> 32) as u32))
-    }
-
-    #[inline]
-    fn insert(&mut self, item: T) -> u64 {
-        self.active += 1;
-        if let Some(idx_u32) = self.free.pop() {
-            let idx = idx_u32 as usize;
-            let slot = &mut self.slots[idx];
-            slot.item = Some(item);
-            Self::encode(idx, slot.generation)
-        } else {
-            let idx = self.slots.len();
-            self.slots.push(SlabSlot { generation: 0, item: Some(item) });
-            Self::encode(idx, 0)
-        }
-    }
-
-    #[inline]
-    fn get(&self, token: u64) -> Option<&T> {
-        let (idx, generation) = Self::decode(token)?;
-        let slot = self.slots.get(idx)?;
-        if slot.generation == generation {
-            slot.item.as_ref()
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn get_mut(&mut self, token: u64) -> Option<&mut T> {
-        let (idx, generation) = Self::decode(token)?;
-        let slot = self.slots.get_mut(idx)?;
-        if slot.generation == generation {
-            slot.item.as_mut()
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn remove(&mut self, token: u64) -> Option<T> {
-        let (idx, generation) = Self::decode(token)?;
-        let slot = self.slots.get_mut(idx)?;
-        if slot.generation != generation {
-            return None;
-        }
-        let item = slot.item.take()?;
-        slot.generation = slot.generation.wrapping_add(1);
-        self.free.push(idx as u32);
-        self.active -= 1;
-        Some(item)
-    }
-}
-
 pub(crate) trait EventReactor {
     fn on_add(&mut self, conn: &mut Connection, token: u64) -> bool;
     fn on_update(&mut self, conn: &mut Connection, token: u64) -> bool;
@@ -1605,14 +1551,12 @@ impl EventLoopState {
     #[cfg(unix)]
     #[inline]
     fn sweep_expired<R: EventReactor>(&mut self, now: Instant, reactor: &mut R) {
-        if self.conns.len() > 0 && now.duration_since(self.last_sweep) >= Duration::from_millis(250) {
+        if !self.conns.is_empty() && now.duration_since(self.last_sweep) >= Duration::from_millis(250) {
             self.last_sweep = now;
             self.expired_conns.clear();
-            for (idx, slot) in self.conns.slots.iter().enumerate() {
-                if let Some(ref conn) = slot.item
-                    && conn.is_timed_out(now)
-                {
-                    self.expired_conns.push(ConnSlab::<Connection>::encode(idx, slot.generation));
+            for (tok, conn) in self.conns.iter() {
+                if conn.is_timed_out(now) {
+                    self.expired_conns.push(tok);
                 }
             }
             for i in 0..self.expired_conns.len() {
@@ -1779,18 +1723,16 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
         pollfds.clear();
         tokens.clear();
         pollfds.push(PollFd { fd: listener.as_raw_fd(), events: POLLIN, revents: 0 });
-        for (idx, slot) in state.conns.slots.iter().enumerate() {
-            if let Some(ref conn) = slot.item {
-                let mut ev = 0i16;
-                if conn.want_read() {
-                    ev |= POLLIN;
-                }
-                if conn.want_write() {
-                    ev |= POLLOUT;
-                }
-                pollfds.push(PollFd { fd: conn.stream.as_raw_fd(), events: ev, revents: 0 });
-                tokens.push(ConnSlab::<Connection>::encode(idx, slot.generation));
+        for (tok, conn) in state.conns.iter() {
+            let mut ev = 0i16;
+            if conn.want_read() {
+                ev |= POLLIN;
             }
+            if conn.want_write() {
+                ev |= POLLOUT;
+            }
+            pollfds.push(PollFd { fd: conn.stream.as_raw_fd(), events: ev, revents: 0 });
+            tokens.push(tok);
         }
 
         let _ = poll_sys::wait(&mut pollfds, timeout_ms)?;
@@ -1829,10 +1771,8 @@ fn serve_poll_fallback(listener: TcpListener, stop: Option<Arc<AtomicBool>>) -> 
         refresh_cached_date_if_due(now);
         let mut did_work = state.accept_ready(&listener, now, &mut reactor, false);
         tokens.clear();
-        for (idx, slot) in state.conns.slots.iter().enumerate() {
-            if slot.item.is_some() {
-                tokens.push(ConnSlab::<Connection>::encode(idx, slot.generation));
-            }
+        for (tok, _) in state.conns.iter() {
+            tokens.push(tok);
         }
         for tok in tokens.drain(..) {
             if state.drive_token(tok, now, DriveReason::Poll, &mut reactor) {

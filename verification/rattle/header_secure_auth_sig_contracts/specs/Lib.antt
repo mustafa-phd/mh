@@ -427,3 +427,135 @@ auth_f7_sig_crypto_blocks_spec blocks total = leb blocks total
 
 abbrev pub auth_f7_sig_crypto_zeroized_spec : ℕ → Bool
 auth_f7_sig_crypto_zeroized_spec live = eqb live 0
+
+abbrev pub auth_f8_spill_claim_bytes_spec : ℕ → ℕ → Bool
+auth_f8_spill_claim_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f8_spill_claim_ops_spec : ℕ → ℕ → Bool
+auth_f8_spill_claim_ops_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f8_ascii_lower_bytes_spec : ℕ → ℕ → Bool
+auth_f8_ascii_lower_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f8_ascii_lower_hdrs_spec : ℕ → ℕ → Bool
+auth_f8_ascii_lower_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f8_foreach_hmap_bytes_spec : ℕ → ℕ → Bool
+auth_f8_foreach_hmap_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f8_foreach_hmap_cnt_spec : ℕ → ℕ → Bool
+auth_f8_foreach_hmap_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f8_ohttp_len_bytes_spec : ℕ → ℕ → Bool
+auth_f8_ohttp_len_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f8_ohttp_len_msgs_spec : ℕ → ℕ → Bool
+auth_f8_ohttp_len_msgs_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f8_integrity_hdr_bytes_spec : ℕ → ℕ → Bool
+auth_f8_integrity_hdr_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f8_integrity_hdr_cnt_spec : ℕ → ℕ → Bool
+auth_f8_integrity_hdr_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f8_fused_scan_bytes_spec : ℕ → ℕ → Bool
+auth_f8_fused_scan_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f8_fused_scan_hdrs_spec : ℕ → ℕ → Bool
+auth_f8_fused_scan_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f8_atomic_sink_bytes_spec : ℕ → ℕ → Bool
+auth_f8_atomic_sink_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f8_atomic_sink_writes_spec : ℕ → ℕ → Bool
+auth_f8_atomic_sink_writes_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_asch_bytes_spec : ℕ → ℕ → Bool
+auth_f9_asch_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_asch_params_spec : ℕ → ℕ → Bool
+auth_f9_asch_params_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_abas_bytes_spec : ℕ → ℕ → Bool
+auth_f9_abas_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_abas_chals_spec : ℕ → ℕ → Bool
+auth_f9_abas_chals_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_hsig_bytes_spec : ℕ → ℕ → Bool
+auth_f9_hsig_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_hsig_comps_spec : ℕ → ℕ → Bool
+auth_f9_hsig_comps_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_hspv_bytes_spec : ℕ → ℕ → Bool
+auth_f9_hspv_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_hspv_sigs_spec : ℕ → ℕ → Bool
+auth_f9_hspv_sigs_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_ohpk_bytes_spec : ℕ → ℕ → Bool
+auth_f9_ohpk_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_ohpk_suites_spec : ℕ → ℕ → Bool
+auth_f9_ohpk_suites_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_oerr_bytes_spec : ℕ → ℕ → Bool
+auth_f9_oerr_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_oerr_suites_spec : ℕ → ℕ → Bool
+auth_f9_oerr_suites_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f9_aerr_bytes_spec : ℕ → ℕ → Bool
+auth_f9_aerr_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f9_aerr_params_spec : ℕ → ℕ → Bool
+auth_f9_aerr_params_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f10_b64snk_bytes_spec : ℕ → ℕ → Bool
+auth_f10_b64snk_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_b64snk_blocks_spec : ℕ → ℕ → Bool
+auth_f10_b64snk_blocks_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f10_b64url_bytes_spec : ℕ → ℕ → Bool
+auth_f10_b64url_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_b64url_quads_spec : ℕ → ℕ → Bool
+auth_f10_b64url_quads_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f10_b64csp_bytes_spec : ℕ → ℕ → Bool
+auth_f10_b64csp_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_b64csp_tokens_spec : ℕ → ℕ → Bool
+auth_f10_b64csp_tokens_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f10_ccert_bytes_spec : ℕ → ℕ → Bool
+auth_f10_ccert_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_ccert_certs_spec : ℕ → ℕ → Bool
+auth_f10_ccert_certs_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f10_hsig_bytes_spec : ℕ → ℕ → Bool
+auth_f10_hsig_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_hsig_params_spec : ℕ → ℕ → Bool
+auth_f10_hsig_params_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f10_scryp_bytes_spec : ℕ → ℕ → Bool
+auth_f10_scryp_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_scryp_blocks_spec : ℕ → ℕ → Bool
+auth_f10_scryp_blocks_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f10_authsc_bytes_spec : ℕ → ℕ → Bool
+auth_f10_authsc_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_authsc_params_spec : ℕ → ℕ → Bool
+auth_f10_authsc_params_spec cnt cap = leb cnt cap
+
+abbrev pub auth_f10_csphst_bytes_spec : ℕ → ℕ → Bool
+auth_f10_csphst_bytes_spec used cap = leb used cap
+
+abbrev pub auth_f10_csphst_tokens_spec : ℕ → ℕ → Bool
+auth_f10_csphst_tokens_spec cnt cap = leb cnt cap

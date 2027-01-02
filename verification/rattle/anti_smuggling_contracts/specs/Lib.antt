@@ -216,3 +216,111 @@ smug_f7_trusted_scan_hdrs_spec hdrs cap = leb hdrs cap
 
 abbrev pub smug_f7_trusted_scan_err_zero_spec : ℕ → Bool
 smug_f7_trusted_scan_err_zero_spec errs = eqb errs 0
+
+abbrev pub smug_f8_smug_fused_bytes_spec : ℕ → ℕ → Bool
+smug_f8_smug_fused_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f8_smug_fused_hdrs_spec : ℕ → ℕ → Bool
+smug_f8_smug_fused_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f8_smug_trailer_bytes_spec : ℕ → ℕ → Bool
+smug_f8_smug_trailer_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f8_smug_trailer_cnt_spec : ℕ → ℕ → Bool
+smug_f8_smug_trailer_cnt_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f8_smug_host_bytes_spec : ℕ → ℕ → Bool
+smug_f8_smug_host_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f8_smug_host_hdrs_spec : ℕ → ℕ → Bool
+smug_f8_smug_host_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f8_smug_ed_bytes_spec : ℕ → ℕ → Bool
+smug_f8_smug_ed_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f8_smug_ed_reqs_spec : ℕ → ℕ → Bool
+smug_f8_smug_ed_reqs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f8_smug_ctl_bytes_spec : ℕ → ℕ → Bool
+smug_f8_smug_ctl_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f8_smug_ctl_hdrs_spec : ℕ → ℕ → Bool
+smug_f8_smug_ctl_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f8_smug_dig_bytes_spec : ℕ → ℕ → Bool
+smug_f8_smug_dig_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f8_smug_dig_hdrs_spec : ℕ → ℕ → Bool
+smug_f8_smug_dig_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_fscan_bytes_spec : ℕ → ℕ → Bool
+smug_f9_fscan_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_fscan_hdrs_spec : ℕ → ℕ → Bool
+smug_f9_fscan_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_conn_bytes_spec : ℕ → ℕ → Bool
+smug_f9_conn_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_conn_toks_spec : ℕ → ℕ → Bool
+smug_f9_conn_toks_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_obf_bytes_spec : ℕ → ℕ → Bool
+smug_f9_obf_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_obf_fields_spec : ℕ → ℕ → Bool
+smug_f9_obf_fields_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_ka_bytes_spec : ℕ → ℕ → Bool
+smug_f9_ka_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_ka_pairs_spec : ℕ → ℕ → Bool
+smug_f9_ka_pairs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_teol_bytes_spec : ℕ → ℕ → Bool
+smug_f9_teol_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_teol_lines_spec : ℕ → ℕ → Bool
+smug_f9_teol_lines_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f9_nkind_bytes_spec : ℕ → ℕ → Bool
+smug_f9_nkind_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f9_nkind_spans_spec : ℕ → ℕ → Bool
+smug_f9_nkind_spans_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f10_valfl_bytes_spec : ℕ → ℕ → Bool
+smug_f10_valfl_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f10_valfl_flags_spec : ℕ → ℕ → Bool
+smug_f10_valfl_flags_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f10_trall_bytes_spec : ℕ → ℕ → Bool
+smug_f10_trall_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f10_trall_slots_spec : ℕ → ℕ → Bool
+smug_f10_trall_slots_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f10_trcod_bytes_spec : ℕ → ℕ → Bool
+smug_f10_trcod_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f10_trcod_hdrs_spec : ℕ → ℕ → Bool
+smug_f10_trcod_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f10_scfus_bytes_spec : ℕ → ℕ → Bool
+smug_f10_scfus_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f10_scfus_lines_spec : ℕ → ℕ → Bool
+smug_f10_scfus_lines_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f10_wscls_bytes_spec : ℕ → ℕ → Bool
+smug_f10_wscls_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f10_wscls_items_spec : ℕ → ℕ → Bool
+smug_f10_wscls_items_spec cnt cap = leb cnt cap
+
+abbrev pub smug_f10_bagtr_bytes_spec : ℕ → ℕ → Bool
+smug_f10_bagtr_bytes_spec used cap = leb used cap
+
+abbrev pub smug_f10_bagtr_props_spec : ℕ → ℕ → Bool
+smug_f10_bagtr_props_spec cnt cap = leb cnt cap

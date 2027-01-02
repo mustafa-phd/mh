@@ -380,9 +380,9 @@ fn send_fixed_content(state: &mut ConnState, ctx: &ReqCtx<'_>, content_type: &st
 
 fn handle_dump_request(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction {
     let raw = &state.read_buf[..ctx.head_len];
-    let method = ctx.method(raw).to_owned();
-    let uri = ctx.raw_target(raw).to_owned();
-    let explicit_host = ctx.host.and_then(|(s, e)| std::str::from_utf8(&raw[s..e]).ok()).map(str::to_owned);
+    let method = ctx.method(raw);
+    let uri = ctx.raw_target(raw);
+    let explicit_host = ctx.host.and_then(|(s, e)| std::str::from_utf8(&raw[s..e]).ok());
 
     let mut hdrs: Vec<(String, String)> = Vec::with_capacity(state.req.count);
     for (name_b, val_b) in state.req.headers_iter(raw) {
@@ -402,9 +402,16 @@ fn handle_dump_request(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchActio
 
     state.json_buf.clear();
     let ver_str = if ctx.is_http10() { "HTTP/1.0" } else { "HTTP/1.1" };
-    let _ = write!(state.json_buf, "{method} {uri} {ver_str}\r\n");
-    if let Some(ref host) = explicit_host {
-        let _ = write!(state.json_buf, "Host: {host}\r\n");
+    state.json_buf.extend_from_slice(method.as_bytes());
+    state.json_buf.push(b' ');
+    state.json_buf.extend_from_slice(uri.as_bytes());
+    state.json_buf.push(b' ');
+    state.json_buf.extend_from_slice(ver_str.as_bytes());
+    state.json_buf.extend_from_slice(b"\r\n");
+    if let Some(host) = explicit_host {
+        state.json_buf.extend_from_slice(b"Host: ");
+        state.json_buf.extend_from_slice(host.as_bytes());
+        state.json_buf.extend_from_slice(b"\r\n");
     }
     if ctx.is_chunked {
         state.json_buf.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
@@ -496,14 +503,26 @@ fn handle_user_agent(state: &mut ConnState, ctx: &ReqCtx<'_>) -> DispatchAction 
     send_json_buf(state, ctx, 200, &[])
 }
 
+#[inline]
+fn allow_with_options(allowed: &str) -> Cow<'static, str> {
+    match allowed {
+        "POST" => Cow::Borrowed("POST, OPTIONS"),
+        "PUT" => Cow::Borrowed("PUT, OPTIONS"),
+        "PATCH" => Cow::Borrowed("PATCH, OPTIONS"),
+        "DELETE" => Cow::Borrowed("DELETE, OPTIONS"),
+        "GET" => Cow::Borrowed("GET, OPTIONS"),
+        _ => Cow::Owned(format!("{allowed}, OPTIONS")),
+    }
+}
+
 fn handle_method_body(state: &mut ConnState, ctx: &ReqCtx<'_>, allowed: &str) -> DispatchAction {
     let m = ctx.method(&state.read_buf);
     if m == "OPTIONS" {
-        let allow_hdr = format!("{allowed}, OPTIONS");
+        let allow_hdr = allow_with_options(allowed);
         return handle_options_for_route(state, ctx, &allow_hdr);
     }
     if m != allowed {
-        let allow_hdr = format!("{allowed}, OPTIONS");
+        let allow_hdr = allow_with_options(allowed);
         return send_method_not_allowed(state, ctx, &allow_hdr);
     }
     write_body_echo_json(state, ctx, true, false);
@@ -544,29 +563,23 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
 
     let mut form: Vec<(String, Vec<String>)> = Vec::new();
     let mut files: Vec<(String, Vec<String>)> = Vec::new();
-    let mut data_str: Option<String> = None;
+    let mut write_binary_data_uri = false;
     let mut parse_as_json = false;
 
     if is_form_urlencoded {
         if let Ok(s) = std::str::from_utf8(body_bytes) {
             form = parse_query_params(s);
         }
-        data_str = Some(String::new());
     } else if is_multipart {
         if let Ok(boundary) = extract_multipart_boundary(ct_bytes, 70) {
             parse_multipart_body(body_bytes, boundary, &mut form, &mut files);
         }
-        data_str = Some(String::new());
     } else if !body_bytes.is_empty() {
         if body_utf8.is_some() {
             parse_as_json = true;
         } else {
-            let mut uri = String::from("data:application/octet-stream;base64,");
-            encode_base64_into(body_bytes, &mut uri);
-            data_str = Some(uri);
+            write_binary_data_uri = true;
         }
-    } else {
-        data_str = Some(String::new());
     }
 
     let query = ctx.query(raw);
@@ -576,8 +589,10 @@ fn write_body_echo_json(state: &mut ConnState, ctx: &ReqCtx<'_>, include_json: b
     out.extend_from_slice(b"{\n  \"args\": ");
     write_query_args_json(out, query, Some(1));
     out.extend_from_slice(b",\n  \"data\": ");
-    if let Some(ref d) = data_str {
-        write_json_str(out, d);
+    if write_binary_data_uri {
+        out.extend_from_slice(b"\"data:application/octet-stream;base64,");
+        write_base64_bytes(body_bytes, out);
+        out.push(b'"');
     } else if let Some(s) = body_utf8 {
         write_json_str(out, s);
     } else {
@@ -657,17 +672,16 @@ fn handle_compressed(state: &mut ConnState, ctx: &ReqCtx<'_>, kind: Compression)
     }
     state.json_buf.extend_from_slice(b"\n}\n");
 
-    let ok = match kind {
+    let Some(body_len) = (match kind {
         Compression::Gzip => compress_gzip(&state.json_buf, &mut state.comp_buf),
         Compression::Deflate => compress_zlib(&state.json_buf, &mut state.comp_buf),
         Compression::Brotli => compress_brotli(&state.json_buf, &mut state.comp_buf),
         Compression::Zstd => compress_zstd(&state.json_buf, &mut state.comp_buf),
-    };
-    if !ok {
+    }) else {
         return send_static(state, ctx, 500, "text/plain", b"compression error", &[]);
-    }
+    };
+    state.comp_len = body_len;
 
-    let body_len = state.comp_buf.len();
     write_response_head(state, ctx, 200, "application/json", Some(body_len), &[("Content-Encoding", encoding_hdr)]);
     if !ctx.is_head && body_len > 0 {
         state.resp_body = RespBody::CompBuf;
@@ -911,10 +925,15 @@ fn handle_range(state: &mut ConnState, ctx: &ReqCtx<'_>, numbytes: usize) -> Dis
     let cr = format!("bytes {start}-{end}/{numbytes}");
     write_response_head(state, ctx, status, "application/octet-stream", Some(len), &[("ETag", etag.as_str()), ("Accept-Ranges", "bytes"), ("Content-Range", cr.as_str())]);
     if !ctx.is_head {
-        let base = state.resp_buf.len();
-        state.resp_buf.resize(base + len, 0);
-        for (i, slot) in state.resp_buf[base..].iter_mut().enumerate() {
-            *slot = b'a' + (((start + i) % 26) as u8);
+        const ALPHABET: &[u8; 26] = b"abcdefghijklmnopqrstuvwxyz";
+        state.resp_buf.reserve(len);
+        let mut remaining = len;
+        let mut offset = start % 26;
+        while remaining > 0 {
+            let chunk = (26 - offset).min(remaining);
+            state.resp_buf.extend_from_slice(&ALPHABET[offset..offset + chunk]);
+            remaining -= chunk;
+            offset = 0;
         }
     }
     DispatchAction::Respond { keep_alive: ctx.keep_alive }
@@ -2209,45 +2228,26 @@ fn title_case_header(name: &[u8]) -> String {
     out
 }
 
-/// Formats query parameters directly into `out` as sorted Python-compatible JSON
-/// (`single -> "val"`, `multiple -> ["v1", "v2"]`, `empty -> {}`) with zero heap allocation
-/// for empty or single-parameter unencoded queries.
-fn write_query_args_json(out: &mut Vec<u8>, query: &str, depth: Option<usize>) {
-    if query.is_empty() {
-        out.extend_from_slice(b"{}");
-        return;
-    }
-    if !query.contains('&') {
-        let (k_raw, v_raw) = query.split_once('=').unwrap_or((query, ""));
-        let k = percent_decode_cow(k_raw, true);
-        let v = percent_decode_cow(v_raw, true);
-        let inner = depth.map(|d| d + 1);
-        out.push(b'{');
-        write_entry_sep(out, 0, inner);
-        write_json_str(out, &k);
-        out.extend_from_slice(b": ");
-        write_json_str(out, &v);
-        if let Some(d) = depth {
-            write_nl_indent(out, d);
+const INLINE_QUERY_PAIRS: usize = 16;
+
+/// Stable zero-allocation insertion sort by key for small query-parameter slices.
+#[inline]
+fn stable_sort_query_pairs(pairs: &mut [(Cow<'_, str>, Cow<'_, str>)]) {
+    for i in 1..pairs.len() {
+        let mut j = i;
+        while j > 0 && pairs[j - 1].0 > pairs[j].0 {
+            pairs.swap(j - 1, j);
+            j -= 1;
         }
-        out.push(b'}');
-        return;
     }
-    let mut pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-        pairs.push((percent_decode_cow(k_raw, true), percent_decode_cow(v_raw, true)));
-    }
+}
+
+/// Writes a sorted slice of `(key, val)` query pairs as Python-compatible JSON.
+fn write_sorted_query_pairs_json(out: &mut Vec<u8>, pairs: &[(Cow<'_, str>, Cow<'_, str>)], depth: Option<usize>) {
     if pairs.is_empty() {
         out.extend_from_slice(b"{}");
         return;
     }
-    // `slice::sort_by` is stable, preserving duplicate value order per key.
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-
     let inner = depth.map(|d| d + 1);
     let arr_inner = depth.map(|d| d + 2);
     out.push(b'{');
@@ -2281,6 +2281,64 @@ fn write_query_args_json(out: &mut Vec<u8>, query: &str, depth: Option<usize>) {
         write_nl_indent(out, d);
     }
     out.push(b'}');
+}
+
+/// Formats query parameters directly into `out` as sorted Python-compatible JSON
+/// (`single -> "val"`, `multiple -> ["v1", "v2"]`, `empty -> {}`) with zero heap allocation
+/// for empty, single-parameter, or up to 16 unencoded query parameters.
+fn write_query_args_json(out: &mut Vec<u8>, query: &str, depth: Option<usize>) {
+    if query.is_empty() {
+        out.extend_from_slice(b"{}");
+        return;
+    }
+    if !query.contains('&') {
+        let (k_raw, v_raw) = query.split_once('=').unwrap_or((query, ""));
+        let k = percent_decode_cow(k_raw, true);
+        let v = percent_decode_cow(v_raw, true);
+        let inner = depth.map(|d| d + 1);
+        out.push(b'{');
+        write_entry_sep(out, 0, inner);
+        write_json_str(out, &k);
+        out.extend_from_slice(b": ");
+        write_json_str(out, &v);
+        if let Some(d) = depth {
+            write_nl_indent(out, d);
+        }
+        out.push(b'}');
+        return;
+    }
+    let mut stack: [(Cow<'_, str>, Cow<'_, str>); INLINE_QUERY_PAIRS] = [const { (Cow::Borrowed(""), Cow::Borrowed("")) }; INLINE_QUERY_PAIRS];
+    let mut len = 0usize;
+    let mut spilled: Option<Vec<(Cow<'_, str>, Cow<'_, str>)>> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded = (percent_decode_cow(k_raw, true), percent_decode_cow(v_raw, true));
+        if let Some(ref mut vec) = spilled {
+            vec.push(decoded);
+        } else if len < INLINE_QUERY_PAIRS {
+            stack[len] = decoded;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(INLINE_QUERY_PAIRS * 2);
+            for slot in &mut stack {
+                vec.push(std::mem::replace(slot, (Cow::Borrowed(""), Cow::Borrowed(""))));
+            }
+            vec.push(decoded);
+            spilled = Some(vec);
+        }
+    }
+    if let Some(mut pairs) = spilled {
+        // `slice::sort_by` is stable, preserving duplicate value order per key.
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        write_sorted_query_pairs_json(out, &pairs, depth);
+    } else {
+        let pairs = &mut stack[..len];
+        stable_sort_query_pairs(pairs);
+        write_sorted_query_pairs_json(out, pairs, depth);
+    }
 }
 
 #[inline]
@@ -2441,18 +2499,26 @@ fn parse_multipart_body(body: &[u8], boundary: &[u8], form: &mut Vec<(String, Ve
 
 /// Encodes `src` directly into `out` as standard Base64 using `marbhttp_header_secure::base64`
 /// with zero intermediate heap allocation or extra copy.
-fn encode_base64_into(src: &[u8], out: &mut String) {
+fn write_base64_bytes(src: &[u8], out: &mut Vec<u8>) {
     if src.is_empty() {
         return;
     }
     let enc_len = src.len().div_ceil(3) * 4;
+    out.reserve(enc_len);
+    let mut stack = [0u8; 4096];
+    for chunk in src.chunks(3072) {
+        let n = mh_base64::encode_standard(chunk, &mut stack);
+        out.extend_from_slice(&stack[..n]);
+    }
+}
+
+fn encode_base64_into(src: &[u8], out: &mut String) {
+    if src.is_empty() {
+        return;
+    }
     // SAFETY: `mh_base64::encode_standard` writes strictly ASCII Base64 bytes (`A-Za-z0-9+/=`),
-    // preserving `String`'s UTF-8 invariant after truncating to `start + n`.
-    let buf = unsafe { out.as_mut_vec() };
-    let start = buf.len();
-    buf.resize(start + enc_len, 0);
-    let n = mh_base64::encode_standard(src, &mut buf[start..]);
-    buf.truncate(start + n);
+    // preserving `String`'s UTF-8 invariant.
+    write_base64_bytes(src, unsafe { out.as_mut_vec() });
 }
 
 /// Decodes URL-safe Base64 matching Python's `base64.urlsafe_b64decode`:

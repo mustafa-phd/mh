@@ -12,27 +12,27 @@ macro_rules! define_known_headers { ($($v:ident => $name:literal),* $(,)?) => {
     #[doc = "Standard RFC 9110 HTTP request and response header names for O(1) indexed lookup via [`HeaderIndex`]."] #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum KnownHeader { $(#[doc = concat!("The `", $name, "` header.")] $v,)* }
     const KNOWN_NAMES_FLAT: &str = concat!($($name,)*);
-    const KNOWN_PACKED_LEN: usize = KNOWN_NAMES_FLAT.len();
-    const KNOWN_NAME_SPANS: [(u16, u8); KnownHeader::COUNT] = {
+    const KNOWN_NAME_OFFSETS: [u16; KnownHeader::COUNT + 1] = {
         const LENS: [u8; KnownHeader::COUNT] = [$($name.len() as u8,)*];
-        let mut spans = [(0u16, 0u8); KnownHeader::COUNT];
+        let mut offs = [0u16; KnownHeader::COUNT + 1];
         let (mut off, mut i) = (0usize, 0usize);
         while i < KnownHeader::COUNT {
-            spans[i] = (off as u16, LENS[i]);
+            offs[i] = off as u16;
             off += LENS[i] as usize;
             i += 1;
         }
-        spans
+        offs[KnownHeader::COUNT] = off as u16;
+        offs
     };
     #[inline(always)]
     const fn known_name_bytes(id: usize) -> &'static [u8] {
-        let (off, len) = KNOWN_NAME_SPANS[id];
-        KNOWN_NAMES_FLAT.as_bytes().split_at(off as usize).1.split_at(len as usize).0
+        let (off, end) = (KNOWN_NAME_OFFSETS[id] as usize, KNOWN_NAME_OFFSETS[id + 1] as usize);
+        KNOWN_NAMES_FLAT.as_bytes().split_at(off).1.split_at(end - off).0
     }
     #[inline(always)]
     const fn known_name_str(id: usize) -> &'static str {
-        let (off, len) = KNOWN_NAME_SPANS[id];
-        KNOWN_NAMES_FLAT.split_at(off as usize).1.split_at(len as usize).0
+        let (off, end) = (KNOWN_NAME_OFFSETS[id] as usize, KNOWN_NAME_OFFSETS[id + 1] as usize);
+        KNOWN_NAMES_FLAT.split_at(off).1.split_at(end - off).0
     }
     impl KnownHeader {
         #[doc = "Total number of [`KnownHeader`] variants (`70`)."] pub const COUNT: usize = [$(Self::$v,)*].len();
@@ -110,30 +110,20 @@ const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
 fn header_matches_target<'a>(h: &Header, buf: &'a [u8], target: &[u8]) -> Option<&'a [u8]> {
     (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| eq_ascii_ci_fast(n, target))).then(|| h.value.get(buf)).flatten()
 }
-#[repr(C, align(64))]
-struct KnownTable {
-    phf: [PhfSlot; 256],
-    buf: [u8; KNOWN_PACKED_LEN],
-}
-const fn build_known_table() -> KnownTable {
-    let (mut phf, mut buf, mut off, mut id) = ([PHF_EMPTY; 256], [0u8; KNOWN_PACKED_LEN], 0usize, 0usize);
+const fn build_known_phf() -> [PhfSlot; 256] {
+    let (mut phf, mut id) = ([PHF_EMPTY; 256], 0usize);
     while id < KnownHeader::COUNT {
         let b = known_name_bytes(id);
         let len = b.len();
         assert!(len >= 2 && len <= 32);
         let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]);
         assert!(phf[slot].len == 0);
-        phf[slot] = PhfSlot { off: off as u16, len: len as u8, hdr: Some(KnownHeader::ALL[id]) };
-        let mut j = 0;
-        while j < len {
-            (buf[off + j], j) = (b[j], j + 1);
-        }
-        (off, id) = (off + len, id + 1);
+        phf[slot] = PhfSlot { off: KNOWN_NAME_OFFSETS[id], len: len as u8, hdr: Some(KnownHeader::ALL[id]) };
+        id += 1;
     }
-    assert!(off == KNOWN_PACKED_LEN);
-    KnownTable { phf, buf }
+    phf
 }
-static KNOWN_TABLE_STATIC: KnownTable = build_known_table();
+static KNOWN_PHF_STATIC: crate::Aligned64<[PhfSlot; 256]> = crate::Aligned64(build_known_phf());
 #[inline(always)]
 fn eq_known_lower8(a: &[u8], b: &[u8], off: usize) -> bool {
     let (Some(&ac), Some(&bc)) = (a.get(off..).and_then(<[u8]>::first_chunk::<8>), b.get(off..).and_then(<[u8]>::first_chunk::<8>)) else { return false };
@@ -168,10 +158,10 @@ pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
     let len = name.len();
     crate::ret_if!(!(2..=32).contains(&len), None);
     let tail2 = u16::from_le_bytes([name[len - 2], name[len - 1]]) | 0x2020;
-    let slot = KNOWN_TABLE_STATIC.phf[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
+    let slot = KNOWN_PHF_STATIC[(((len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16)).wrapping_mul(PHF_MUL) >> 24) as usize];
     crate::ret_if!(slot.len as usize != len, None);
     let off = slot.off as usize;
-    let row = KNOWN_TABLE_STATIC.buf.get(off..off + len)?;
+    let row = KNOWN_NAMES_FLAT.as_bytes().get(off..off + len)?;
     if eq_known_lower_row(name, row, len) {
         slot.hdr
     } else {

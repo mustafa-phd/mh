@@ -30,7 +30,7 @@ use crate::{
 pub use crate::{h2c, sched::PriorityScheduler};
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use marbhttp_header_secure::{
-    binary_http::{next_intmap_seed, BodyTracker, BoundedIdSet, IntMap, IntSet},
+    binary_http::{as_dyn_sink, next_intmap_seed, write_atomic, BodyTracker, BoundedIdSet, IntMap, IntSet},
     ByteSink, SecureConfig,
 };
 
@@ -319,21 +319,19 @@ pub(crate) const GOAWAY_NONE: u32 = 0;
 pub(super) const fn is_builtin_frame_type(frame_type: u8) -> bool {
     matches!(frame_type, 0x00..=0x09 | 0x0a | 0x0c | 0x10 | 0x11)
 }
-#[inline]
 pub(super) fn is_valid_h2_field_value(value: &[u8]) -> bool {
-    if let (Some(&f), Some(&l)) = (value.first(), value.last())
-        && (matches!(f, b' ' | b'\t') || matches!(l, b' ' | b'\t'))
-    {
-        return false;
-    }
-    marbhttp_header_secure::value_control_free(value)
+    !value.first().is_some_and(|b| matches!(b, b' ' | b'\t')) && !value.last().is_some_and(|b| matches!(b, b' ' | b'\t')) && marbhttp_header_secure::value_control_free(value)
 }
-#[inline]
 fn int_map_with_seed<V>(seed: u64) -> IntMap<V> {
-    if seed != 0 {
-        IntMap::with_seed(seed)
-    } else {
-        IntMap::new()
+    match seed {
+        0 => IntMap::new(),
+        s => IntMap::with_seed(s),
+    }
+}
+fn int_set_with_seed(seed: u64) -> IntSet {
+    match seed {
+        0 => IntSet::new(),
+        s => IntSet::with_seed(s),
     }
 }
 
@@ -344,24 +342,16 @@ pub(super) struct ExtState {
     pub(super) remote_ext_setting_ids: Vec<u16>,
 }
 impl ExtState {
-    #[inline]
     fn with_seed(seed: u64) -> Self {
         Self { extension_frame_mask: [0; 4], remote_ext_settings: int_map_with_seed(seed), remote_ext_setting_ids: Vec::new() }
     }
-    #[inline(always)]
     const fn ext_frame_bit(frame_type: u8) -> (usize, u64) {
         ((frame_type >> 6) as usize, 1u64 << (frame_type & 63))
     }
-    #[inline(always)]
     fn set_ext_frame(&mut self, frame_type: u8, set: bool) {
         let (word, bit) = Self::ext_frame_bit(frame_type);
-        if set {
-            self.extension_frame_mask[word] |= bit;
-        } else {
-            self.extension_frame_mask[word] &= !bit;
-        }
+        self.extension_frame_mask[word] = if set { self.extension_frame_mask[word] | bit } else { self.extension_frame_mask[word] & !bit };
     }
-    #[inline(always)]
     const fn has_ext_frame(&self, frame_type: u8) -> bool {
         let (word, bit) = Self::ext_frame_bit(frame_type);
         (self.extension_frame_mask[word] & bit) != 0
@@ -377,21 +367,12 @@ pub(super) struct CapsuleState {
     pending_eof_wt_capsules: IntSet,
 }
 impl CapsuleState {
-    #[inline]
     fn with_seed(seed: u64) -> Self {
-        Self {
-            capsule_readers: int_map_with_seed(seed),
-            capsule_buffered_bytes: 0,
-            pending_eof_capsule_queue: VecDeque::new(),
-            pending_eof_capsules: if seed != 0 { IntSet::with_seed(seed) } else { IntSet::new() },
-            pending_eof_wt_capsules: if seed != 0 { IntSet::with_seed(seed) } else { IntSet::new() },
-        }
+        Self { capsule_readers: int_map_with_seed(seed), pending_eof_capsules: int_set_with_seed(seed), pending_eof_wt_capsules: int_set_with_seed(seed), ..Self::default() }
     }
-    #[inline]
     pub(super) fn is_pending_wt_eof(&self, sid: u32) -> bool {
         self.pending_eof_wt_capsules.contains(sid as u64)
     }
-    #[inline]
     fn record_pending_eof(&mut self, sid: u32, is_wt: bool) {
         if is_wt {
             self.pending_eof_wt_capsules.insert(sid as u64);
@@ -412,7 +393,6 @@ impl CapsuleState {
             self.pending_eof_capsule_queue.push_back(sid);
         }
     }
-    #[inline]
     fn take_pending_eof(&mut self, sid: u32) -> bool {
         self.pending_eof_wt_capsules.remove(sid as u64);
         if !self.pending_eof_capsules.remove(sid as u64) {
@@ -440,7 +420,6 @@ pub(crate) struct PeerWtSettings {
 }
 
 impl PeerWtSettings {
-    #[inline]
     pub(crate) fn apply(&mut self, id: crate::frame::SettingId, value: u32) {
         match id {
             crate::frame::SettingId::WtMaxSessions => self.max_sessions = Some(value),
@@ -500,38 +479,26 @@ pub(crate) struct ColdQueues {
     pub(super) peer_wt_settings: Option<PeerWtSettings>,
 }
 impl ColdQueues {
-    #[inline]
     pub(super) fn new_with_seed(seed: u64) -> Self {
-        if seed == 0 {
-            return Self::default();
+        let mut s = Self { hash_seed: seed, ..Self::default() };
+        if seed != 0 {
+            (s.pending_priorities, s.stream_recv_windows, s.stream_pending_release, s.out_body_remaining, s.large_in_bodies) =
+                (IntMap::with_seed(seed), IntMap::with_seed(seed), IntMap::with_seed(seed), IntMap::with_seed(seed), IntMap::with_seed(seed));
+            (s.local_reset_streams, s.peer_reset_streams) = (BoundedIdSet::with_seed(seed), BoundedIdSet::with_seed(seed));
         }
-        Self {
-            pending_priorities: IntMap::with_seed(seed),
-            stream_recv_windows: IntMap::with_seed(seed),
-            stream_pending_release: IntMap::with_seed(seed),
-            out_body_remaining: IntMap::with_seed(seed),
-            large_in_bodies: IntMap::with_seed(seed),
-            local_reset_streams: BoundedIdSet::with_seed(seed),
-            peer_reset_streams: BoundedIdSet::with_seed(seed),
-            hash_seed: seed,
-            ..Self::default()
-        }
+        s
     }
-    #[inline]
     pub(crate) fn timers_mut(&mut self) -> &mut TimerState {
         crate::get_or_alloc_boxed(&mut self.timers, TimerState::default)
     }
-    #[inline]
     pub(super) fn ext_mut(&mut self) -> &mut ExtState {
         let seed = self.hash_seed;
         crate::get_or_alloc_boxed(&mut self.ext, || ExtState::with_seed(seed))
     }
-    #[inline]
     pub(super) fn capsules_mut(&mut self) -> &mut CapsuleState {
         let seed = self.hash_seed;
         crate::get_or_alloc_boxed(&mut self.capsules, || CapsuleState::with_seed(seed))
     }
-    #[inline]
     pub(super) fn record_remote_ext_setting(&mut self, id: u16, value: u32) {
         let ext = self.ext_mut();
         if let Some(slot) = ext.remote_ext_settings.get_mut(id as u64) {
@@ -546,7 +513,6 @@ impl ColdQueues {
     pub(super) fn record_remote_wt_setting(&mut self, id: crate::frame::SettingId, value: u32) {
         self.peer_wt_settings.get_or_insert_with(PeerWtSettings::default).apply(id, value);
     }
-    #[inline]
     pub(super) fn record_window_unblocked(&mut self, sid: u32, cap: usize) {
         if self.window_epoch <= 1 {
             self.window_epoch = ((next_seed32() as u64) << 32) | 1;
@@ -588,15 +554,12 @@ pub struct ActiveStreams<'a> {
 }
 impl Iterator for ActiveStreams<'_> {
     type Item = (u32, StreamState);
-    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let slot = self.cur?;
-        self.cur = self.streams.next_active(slot);
-        self.remaining -= 1;
+        (self.cur, self.remaining) = (self.streams.next_active(slot), self.remaining - 1);
         let e = self.streams.get_slot(slot);
         Some((e.sid, e.state))
     }
-    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
@@ -611,20 +574,12 @@ pub struct RemoteExtensionSettings<'a> {
 }
 impl Iterator for RemoteExtensionSettings<'_> {
     type Item = (u16, u32);
-    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let map = self.map?;
-        for &id in self.ids.by_ref() {
-            if let Some(&val) = map.get(id as u64) {
-                return Some((id, val));
-            }
-        }
-        None
+        self.ids.by_ref().find_map(|&id| map.get(id as u64).map(|&val| (id, val)))
     }
-    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.ids.len();
-        (n, Some(n))
+        (self.ids.len(), Some(self.ids.len()))
     }
 }
 impl ExactSizeIterator for RemoteExtensionSettings<'_> {}
@@ -639,7 +594,6 @@ pub(super) fn add_window_i32(win: &mut i32, delta: i64) -> Result<(), H2Error> {
 
 impl H2Event<'_> {
     /// Returns the associated HTTP/2 stream ID for stream-scoped events, or `None` for connection-level events (`stream_id == 0`).
-    #[inline]
     pub const fn stream_id(&self) -> Option<u32> {
         match *self {
             Self::WindowUpdate { stream_id, .. } | Self::AltSvc { stream_id, .. } | Self::ExtensionFrame { stream_id, .. } | Self::Ignored { stream_id, .. } if stream_id != 0 => Some(stream_id),
@@ -658,7 +612,6 @@ impl H2Event<'_> {
         }
     }
     /// Returns `true` if this event carried `END_STREAM` (including trailing `HEADERS`).
-    #[inline]
     pub const fn is_end_stream(&self) -> bool {
         match *self {
             Self::RequestHeaders { end_stream, .. } | Self::Response { end_stream, .. } | Self::Data { end_stream, .. } => end_stream,
@@ -667,38 +620,22 @@ impl H2Event<'_> {
         }
     }
 }
-/// Successful outcome of [`H2Connection::feed_frame_into`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FeedOutcome<'a> {
-    /// Decoded and validated HTTP/2 event.
-    pub event: H2Event<'a>,
-    /// Number of input wire bytes consumed from `buf`.
-    pub consumed: usize,
-    /// Number of automatic reply bytes written into `out`.
-    pub written: usize,
-}
-impl core::fmt::Display for FeedError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&self.error, f)
+doc_struct! {
+    /// Successful outcome of [`H2Connection::feed_frame_into`].
+    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FeedOutcome<'a> {
+        event: H2Event<'a> => "Decoded and validated HTTP/2 event.";
+        consumed: usize => "Number of input wire bytes consumed from `buf`.";
+        written: usize => "Number of automatic reply bytes written into `out`.";
     }
 }
-impl core::error::Error for FeedError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(&self.error)
-    }
+macro_rules! impl_feed_error {
+    ($($t:ty),+) => {$(
+        impl core::fmt::Display for $t { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { core::fmt::Display::fmt(&self.error, f) } }
+        impl core::error::Error for $t { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { Some(&self.error) } }
+    )+};
 }
-impl core::fmt::Display for BatchFeedError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&self.error, f)
-    }
-}
-impl core::error::Error for BatchFeedError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-#[inline]
+impl_feed_error!(FeedError, BatchFeedError);
 pub(super) fn sink_has_capacity(out: &mut (impl ByteSink + ?Sized), n: usize) -> bool {
     if out.is_unbounded() {
         return true;
@@ -748,7 +685,6 @@ impl H2Connection {
     pub(super) fn set_flag(&mut self, f: u16, v: bool) {
         self.flags = if v { self.flags | f } else { self.flags & !f };
     }
-    #[inline(always)]
     pub(super) const fn opt_bool_flag(&self, set_bit: u16, val_bit: u16) -> Option<bool> {
         if (self.flags & set_bit) == 0 {
             None
@@ -756,14 +692,12 @@ impl H2Connection {
             Some((self.flags & val_bit) != 0)
         }
     }
-    #[inline(always)]
     pub(super) fn set_opt_bool_flag(&mut self, set_bit: u16, val_bit: u16, v: Option<bool>) {
         self.flags &= !(set_bit | val_bit);
         if let Some(b) = v {
             self.flags |= set_bit | if b { val_bit } else { 0 };
         }
     }
-    #[inline(always)]
     const fn goaway_opt(v: u32) -> Option<u32> {
         if v == GOAWAY_NONE {
             None
@@ -771,15 +705,12 @@ impl H2Connection {
             Some(v - 1)
         }
     }
-    #[inline(always)]
     pub(crate) fn active_conn_recv_window(&self) -> u32 {
         self.cold.as_deref().map_or(self.config.initial_connection_window_size, |c| if c.active_conn_recv_window == 0 { self.config.initial_connection_window_size } else { c.active_conn_recv_window })
     }
-    #[inline(always)]
     pub(crate) fn pending_conn_release(&self) -> u32 {
         self.cold.as_deref().map_or(0, |c| c.pending_conn_release)
     }
-    #[inline(always)]
     pub(super) const fn next_local_stream_id(&self) -> u32 {
         if self.last_local_stream_id != 0 {
             self.last_local_stream_id.saturating_add(2)
@@ -787,12 +718,10 @@ impl H2Connection {
             1 + !matches!(self.config.role, H2Role::Client) as u32
         }
     }
-    #[inline(always)]
     pub(crate) fn has_continuation(&self) -> bool {
         self.cold.as_deref().is_some_and(|c| c.continuation.is_some())
     }
     /// Returns the effective maximum outbound frame payload size in bytes (`min(remote_max_frame_size, config.max_send_frame_size)` when non-zero).
-    #[inline(always)]
     pub const fn effective_max_send_frame_size(&self) -> u32 {
         if self.config.max_send_frame_size != 0 && self.config.max_send_frame_size < self.remote_max_frame_size {
             self.config.max_send_frame_size
@@ -800,7 +729,6 @@ impl H2Connection {
             self.remote_max_frame_size
         }
     }
-    #[inline(always)]
     pub(crate) const fn effective_data_frame_budget(&self) -> u32 {
         match self.config.data_frame_budget {
             Some(v) => v,
@@ -808,7 +736,6 @@ impl H2Connection {
             None => DEFAULT_MIN_DATA_FRAME_BUDGET,
         }
     }
-    #[inline(always)]
     pub(crate) fn replenish_data_frame_overhead(&mut self, bytes: u32) {
         if bytes > 0
             && let Some(c) = self.cold.as_deref_mut()
@@ -826,22 +753,16 @@ impl H2Connection {
     #[inline(never)]
     fn next_padding_rand(&mut self) -> u64 {
         let seed = self.stream_hash_seed();
-        let c = self.cold_mut();
-        if c.padding_rng_state == 0 {
+        let st = &mut self.cold_mut().padding_rng_state;
+        if *st == 0 {
             let init = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            c.padding_rng_state = if init == 0 { 0xA076_1D64_78BD_642F } else { init };
+            *st = if init == 0 { 0xA076_1D64_78BD_642F } else { init };
         }
-        c.padding_rng_state = c.padding_rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = c.padding_rng_state;
-        if z == 0 {
-            c.padding_rng_state = 1;
-            z = 1;
-        }
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15).max(1);
+        let z = (*st ^ (*st >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-    #[inline]
     pub(super) fn select_pad_len(&mut self, payload_len: usize, max_pad_budget: usize) -> u8 {
         if max_pad_budget < 2 {
             return 0;
@@ -850,20 +771,9 @@ impl H2Connection {
         match self.config.outbound_padding {
             H2PaddingPolicy::Disabled => 0,
             H2PaddingPolicy::Fixed(n) => n.min(max_pad),
-            H2PaddingPolicy::BlockAlign(align) => {
-                let a = align as usize;
-                if a <= 1 || payload_len.is_multiple_of(a) {
-                    0
-                } else {
-                    let want = (a - ((payload_len + 1) % a)) as u8;
-                    want.min(max_pad)
-                }
-            }
-            H2PaddingPolicy::RandomRange { min, max } => {
-                let span = (max - min) as u64 + 1;
-                let raw = min + (self.next_padding_rand() % span) as u8;
-                raw.min(max_pad)
-            }
+            H2PaddingPolicy::BlockAlign(align) if align <= 1 || payload_len.is_multiple_of(align as usize) => 0,
+            H2PaddingPolicy::BlockAlign(align) => ((align as usize - ((payload_len + 1) % align as usize)) as u8).min(max_pad),
+            H2PaddingPolicy::RandomRange { min, max } => (min + (self.next_padding_rand() % ((max - min) as u64 + 1)) as u8).min(max_pad),
         }
     }
     #[inline(always)]
@@ -896,14 +806,10 @@ impl H2Connection {
         let (enc_cap, flags) = Self::normalize_config_in_place(&mut config);
         (config, enc_cap, flags)
     }
-    #[inline]
+    #[inline(always)]
     fn reset_for_upgrade(&mut self, config: &H2Config, clear_scratch: bool) {
-        let (enc_cap, flags) = if &self.config == config {
-            Self::config_enc_cap_and_flags(&self.config)
-        } else {
-            self.config = *config;
-            Self::normalize_config_in_place(&mut self.config)
-        };
+        self.config = *config;
+        let (enc_cap, flags) = Self::normalize_config_in_place(&mut self.config);
         self.hpack.reset_for_upgrade(self.config.header_table_size);
         if clear_scratch {
             self.scratch.clear();
@@ -994,21 +900,16 @@ impl H2Connection {
         );
     }
     /// Consumes and returns the most recent stream-level [`StreamErrorContext`], if any.
-    #[inline]
     pub fn take_last_stream_error(&mut self) -> Option<StreamErrorContext> {
-        let res = self.last_stream_error.take().map(|(stream_id, error)| StreamErrorContext { stream_id, error_code: error.error_code(), error });
-        if res.is_some() {
-            self.sync_fast_ready();
-        }
-        res
+        let (stream_id, error) = self.last_stream_error.take()?;
+        self.sync_fast_ready();
+        Some(StreamErrorContext { stream_id, error_code: error.error_code(), error })
     }
     /// Updates the RFC 9218 [`StreamPriority`] of an active stream, returning `true` if active.
-    #[inline]
     pub fn set_stream_priority(&mut self, stream_id: u32, priority: StreamPriority) -> bool {
         self.queues.set_priority(&mut self.streams, stream_id, priority)
     }
     /// Marks an active stream as data-ready (`ready = true`) or idle (`ready = false`) in O(1).
-    #[inline]
     pub fn set_stream_data_ready(&mut self, stream_id: u32, ready: bool) -> bool {
         self.queues.set_data_ready(&mut self.streams, stream_id, ready)
     }
@@ -1017,12 +918,10 @@ impl H2Connection {
         self.streams.get(stream_id).map(|e| (e.state, e.priority(), e.send_window))
     }
     /// Consumes and returns local stream IDs aborted by peer `GOAWAY(last_stream_id)`.
-    #[inline]
     pub fn take_goaway_aborted_streams(&mut self) -> Vec<u32> {
         self.cold.as_deref_mut().map_or_else(Vec::new, |c| core::mem::take(&mut c.goaway_aborted_streams))
     }
     /// Clears the recorded list of local stream IDs aborted by peer `GOAWAY`.
-    #[inline]
     pub fn clear_goaway_aborted_streams(&mut self) {
         if let Some(c) = self.cold.as_deref_mut() {
             c.goaway_aborted_streams.clear();
@@ -1035,13 +934,11 @@ impl H2Connection {
         Ok(())
     }
     /// Unregisters a previously registered HTTP/2 extension frame type so future frames revert to [`H2Event::Ignored`].
-    #[inline]
     pub fn unregister_extension_frame_type(&mut self, frame_type: u8) {
         if let Some(e) = self.cold.as_deref_mut().and_then(|c| c.ext.as_deref_mut()) {
             e.set_ext_frame(frame_type, false);
         }
     }
-    #[inline]
     pub(super) fn is_extension_frame_registered(&self, frame_type: u8) -> bool {
         self.cold.as_deref().and_then(|c| c.ext.as_deref()).is_some_and(|e| e.has_ext_frame(frame_type))
     }
@@ -1105,36 +1002,27 @@ impl H2Connection {
             cap.take_pending_eof(sid);
         }
     }
-    #[inline(always)]
     pub(crate) fn active_max_frame_size(&self) -> u32 {
         self.cold.as_deref().and_then(|c| c.active_max_frame_size).unwrap_or(self.config.max_frame_size)
     }
-    #[inline(always)]
     pub(crate) fn active_max_concurrent_streams(&self) -> u32 {
         self.cold.as_deref().and_then(|c| c.active_max_concurrent_streams).unwrap_or(self.config.max_concurrent_streams)
     }
-    #[inline(always)]
     pub(crate) fn active_max_header_list_size(&self) -> u32 {
         self.cold.as_deref().and_then(|c| c.active_max_header_list_size).unwrap_or_else(|| self.config.max_header_list_size.min(u32::MAX as usize) as u32)
     }
-    #[inline(always)]
     pub(crate) fn active_initial_window_size(&self) -> u32 {
         self.cold.as_deref().and_then(|c| c.active_initial_window_size).unwrap_or(self.config.initial_window_size)
     }
-    #[inline(always)]
     pub(super) fn local_open_streams(&self) -> u32 {
         self.cold.as_deref().map_or(0, |c| c.local_open_streams)
     }
-    #[inline(always)]
     pub(crate) fn stream_hash_seed(&self) -> u64 {
-        let s = self.hpack.hash_seed();
-        if s == 0 {
-            0
-        } else {
-            s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95
+        match self.hpack.hash_seed() {
+            0 => 0,
+            s => s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95,
         }
     }
-    #[inline(always)]
     pub(super) fn inc_open_stream(&mut self, sid: u32) {
         if self.is_peer_initiated(sid) {
             self.remote_open_streams += 1;
@@ -1142,7 +1030,6 @@ impl H2Connection {
             self.cold_mut().local_open_streams += 1;
         }
     }
-    #[inline(always)]
     pub(super) fn dec_open_stream(&mut self, sid: u32) {
         if self.is_peer_initiated(sid) {
             self.remote_open_streams -= 1;
@@ -1150,31 +1037,24 @@ impl H2Connection {
             c.local_open_streams = c.local_open_streams.saturating_sub(1);
         }
     }
-    #[inline(always)]
     pub(super) fn reserved_remote_streams(&self) -> u32 {
         self.cold.as_deref().map_or(0, |c| c.reserved_remote_streams)
     }
-    #[inline(always)]
     pub(super) fn reserved_local_streams(&self) -> u32 {
         self.cold.as_deref().map_or(0, |c| c.reserved_local_streams)
     }
-    #[inline(always)]
     pub(super) fn dec_reserved_stream(&mut self, remote: bool) {
         if let Some(c) = self.cold.as_deref_mut() {
             let cnt = if remote { &mut c.reserved_remote_streams } else { &mut c.reserved_local_streams };
             *cnt = cnt.saturating_sub(1);
         }
     }
-    #[inline(always)]
     pub(super) fn max_reserved_remote_streams(&self) -> u32 {
-        let m = self.active_max_concurrent_streams();
-        if m == 0 {
-            0
-        } else {
-            m.clamp(8, 1_024)
+        match self.active_max_concurrent_streams() {
+            0 => 0,
+            m => m.clamp(8, 1_024),
         }
     }
-    #[inline]
     pub(super) fn clear_connect_flags_slot(&mut self, slot: u32) {
         let e = self.streams.get_slot_mut(slot);
         e.flags &= !FLAG_METHOD_MASK;
@@ -1185,7 +1065,6 @@ impl H2Connection {
             }
         }
     }
-    #[inline]
     pub(super) fn remove_stream_slot_inner(&mut self, slot: u32, keep_capsules: bool) {
         let e = self.streams.get_slot(slot);
         let (sid, state, is_wt) = (e.sid, e.state, e.has_flag(crate::sched::FLAG_WT_SESSION));
@@ -1215,7 +1094,6 @@ impl H2Connection {
         self.remove_stream_slot(slot);
         true
     }
-    #[inline]
     pub(super) fn record_clean_completion(&mut self) {
         if self.rst_stream_count > 0 {
             let c = self.cold_mut();
@@ -1233,18 +1111,20 @@ impl H2Connection {
         let seed = self.stream_hash_seed();
         crate::get_or_alloc_boxed(&mut self.cold, || ColdQueues::new_with_seed(seed))
     }
-    #[inline(always)]
-    pub(super) fn set_stream_out_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>) {
-        self.streams.get_slot_mut(slot).set_flag(crate::sched::FLAG_HAS_OUT_CL, expected.is_some());
-        if let Some(cl) = expected {
-            self.cold_mut().out_body_remaining.insert(sid as u64, cl);
-        } else if let Some(c) = self.cold.as_deref_mut()
-            && !c.out_body_remaining.is_empty()
-        {
-            c.out_body_remaining.remove(sid as u64);
+    fn set_cold_stream_opt<V>(&mut self, sid: u32, val: Option<V>, map: impl FnOnce(&mut ColdQueues) -> &mut IntMap<V>) {
+        if let Some(v) = val {
+            map(self.cold_mut()).insert(sid as u64, v);
+        } else if let Some(c) = self.cold.as_deref_mut() {
+            let m = map(c);
+            if !m.is_empty() {
+                m.remove(sid as u64);
+            }
         }
     }
-    #[inline]
+    pub(super) fn set_stream_out_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>) {
+        self.streams.get_slot_mut(slot).set_flag(crate::sched::FLAG_HAS_OUT_CL, expected.is_some());
+        self.set_cold_stream_opt(sid, expected, |c| &mut c.out_body_remaining);
+    }
     pub(super) fn check_stream_out_body(&self, slot: u32, sid: u32, len: usize, end_stream: bool) -> Result<(), H2Error> {
         if self.streams.get_slot(slot).has_flag(crate::sched::FLAG_HAS_OUT_CL) {
             let rem = self.cold.as_deref().and_then(|c| c.out_body_remaining.get(sid as u64).copied()).unwrap_or(0);
@@ -1254,7 +1134,6 @@ impl H2Connection {
         }
         Ok(())
     }
-    #[inline(always)]
     pub(super) fn advance_stream_out_body(&mut self, slot: u32, sid: u32, len: usize) {
         if self.streams.get_slot(slot).has_flag(crate::sched::FLAG_HAS_OUT_CL)
             && let Some(rem) = self.cold.as_deref_mut().and_then(|c| c.out_body_remaining.get_mut(sid as u64))
@@ -1262,15 +1141,9 @@ impl H2Connection {
             *rem -= len as u64;
         }
     }
-    #[inline(always)]
     pub(super) fn finish_stream_out_body(&self, slot: u32, sid: u32) -> Result<(), H2Error> {
-        if self.streams.get_slot(slot).has_flag(crate::sched::FLAG_HAS_OUT_CL) {
-            let rem = self.cold.as_deref().and_then(|c| c.out_body_remaining.get(sid as u64).copied()).unwrap_or(0);
-            ensure!(rem == 0, H2Error::ContentLengthMismatch);
-        }
-        Ok(())
+        self.check_stream_out_body(slot, sid, 0, true)
     }
-    #[inline(always)]
     pub(super) fn push_stream_in_body(&mut self, slot: u32, sid: u32, len: usize) -> Result<(), H2Error> {
         let e = self.streams.get_slot_mut(slot);
         if !e.is_large_in_body() {
@@ -1278,7 +1151,6 @@ impl H2Connection {
         }
         self.cold.as_deref_mut().and_then(|c| c.large_in_bodies.get_mut(sid as u64)).map_or(Ok(()), |bt| bt.push(len).map_err(H2Error::from))
     }
-    #[inline(always)]
     pub(super) fn finish_stream_in_body(&self, slot: u32, sid: u32) -> Result<(), H2Error> {
         let e = self.streams.get_slot(slot);
         if !e.is_large_in_body() {
@@ -1286,27 +1158,17 @@ impl H2Connection {
         }
         self.cold.as_deref().and_then(|c| c.large_in_bodies.get(sid as u64)).map_or(Ok(()), |bt| bt.finish().map_err(|_| H2Error::ContentLengthMismatch))
     }
-    #[inline]
     pub(super) fn set_stream_in_body_expected(&mut self, slot: u32, sid: u32, expected: Option<u64>, max_body: u64) -> Result<(), H2Error> {
         let large = self.streams.get_slot_mut(slot).set_body_expected_inline(expected, max_body)?;
-        if let Some(bt) = large {
-            self.cold_mut().large_in_bodies.insert(sid as u64, bt);
-        } else if let Some(c) = self.cold.as_deref_mut()
-            && !c.large_in_bodies.is_empty()
-        {
-            c.large_in_bodies.remove(sid as u64);
-        }
+        self.set_cold_stream_opt(sid, large, |c| &mut c.large_in_bodies);
         Ok(())
     }
-    #[inline(always)]
     pub(crate) fn timers(&self) -> Option<&TimerState> {
         self.cold.as_deref().and_then(|c| c.timers.as_deref())
     }
-    #[inline(always)]
     pub(crate) fn timers_mut_existing(&mut self) -> Option<&mut TimerState> {
         self.cold.as_deref_mut().and_then(|c| c.timers.as_deref_mut())
     }
-    #[inline]
     pub(crate) fn timers_mut(&mut self) -> &mut TimerState {
         self.cold_mut().timers_mut()
     }
@@ -1320,31 +1182,24 @@ impl H2Connection {
         let c = self.cold_mut();
         (if local { &mut c.local_reset_streams } else { &mut c.peer_reset_streams }).insert(sid as u64, cap);
     }
-    #[inline]
     pub(super) fn is_locally_reset(&self, sid: u32) -> bool {
         sid != 0 && self.cold.as_deref().is_some_and(|c| c.local_reset_streams.contains(sid as u64))
     }
     /// Prunes locally reset stream IDs `<= max_stream_id` from the grace window (e.g. after a peer `PING ACK` or `GOAWAY` confirms no earlier frames remain in flight).
-    #[inline]
     pub fn prune_local_reset_streams(&mut self, max_stream_id: u32) {
         if let Some(c) = self.cold.as_deref_mut() {
             c.local_reset_streams.retain(|id| id > max_stream_id as u64);
         }
     }
-    #[inline]
     pub(super) fn closed_stream_error(&self, sid: u32) -> Option<H2Error> {
         (!self.is_locally_reset(sid)).then_some(if self.cold.as_deref().is_some_and(|c| c.peer_reset_streams.contains(sid as u64)) { H2Error::StreamClosed } else { H2Error::ConnectionStreamClosed })
     }
-    #[inline]
     pub(crate) fn active_stream_mut(&mut self, sid: u32) -> Result<&mut StreamEntry, H2Error> {
         let c = self.is_known_closed(sid);
         self.streams.get_mut(sid).ok_or(if c { H2Error::StreamClosed } else { H2Error::ProtocolError })
     }
-    #[inline]
     pub(super) fn fail_stream<T>(&mut self, sid: u32, res: Result<T, H2Error>) -> Result<T, H2Error> {
-        res.inspect_err(|_| {
-            self.remove_stream(sid);
-        })
+        res.inspect_err(|_| _ = self.remove_stream(sid))
     }
     #[inline(always)]
     pub(super) fn record_control_frame(&mut self) -> Result<(), H2Error> {
@@ -1354,7 +1209,6 @@ impl H2Connection {
         ensure!(c.control_frame_streak <= max_cf, H2Error::ControlFrameLimitExceeded);
         Ok(())
     }
-    #[inline]
     pub(super) fn effective_stream_send_window(&self, e: &StreamEntry) -> i64 {
         match e.state {
             StreamState::ReservedLocal => (e.send_window as i64) + ((self.remote_initial_window_size as i64) - (e.recv_window as i64)),
@@ -1362,7 +1216,6 @@ impl H2Connection {
             _ => e.send_window as i64,
         }
     }
-    #[inline]
     pub(super) fn effective_stream_recv_window(&self, e: &StreamEntry) -> i64 {
         match e.state {
             StreamState::ReservedRemote => (e.recv_window as i64) + ((self.active_initial_window_size() as i64) - (e.send_window as i64)),
@@ -1431,12 +1284,9 @@ impl H2Connection {
     /// let stats = conn.stats();
     /// assert_eq!((stats.active_streams, stats.rst_stream_count, stats.hpack_decoder_table_size), (0, 0, 0));
     /// ```
-    #[inline]
     pub fn stats(&self) -> H2ConnectionStats {
-        let (reserved_local_streams, reserved_remote_streams, control_frame_streak, data_frame_overhead, pending_settings_acks) = match self.cold.as_deref() {
-            Some(c) => (c.reserved_local_streams, c.reserved_remote_streams, c.control_frame_streak, c.data_frame_overhead, c.pending_local_settings.len() as u32),
-            None => (0, 0, 0, 0, 0),
-        };
+        let (reserved_local_streams, reserved_remote_streams, control_frame_streak, data_frame_overhead, pending_settings_acks) =
+            self.cold.as_deref().map_or((0, 0, 0, 0, 0), |c| (c.reserved_local_streams, c.reserved_remote_streams, c.control_frame_streak, c.data_frame_overhead, c.pending_local_settings.len() as u32));
         H2ConnectionStats {
             active_streams: self.streams.len(),
             local_open_streams: self.local_open_streams(),
@@ -1476,44 +1326,41 @@ impl H2Connection {
         #[inline] peer_wt_initial_max_streams_uni(&self) -> Option<u32> => self.peer_wt_settings().and_then(|w| w.initial_max_streams_uni), "Peer `SETTINGS_WT_INITIAL_MAX_STREAMS_UNI` (`0x2b64`).";
         #[inline] peer_wt_initial_max_streams_bidi(&self) -> Option<u32> => self.peer_wt_settings().and_then(|w| w.initial_max_streams_bidi), "Peer `SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI` (`0x2b65`).";
     }
-    #[inline]
     fn peer_wt_settings(&self) -> Option<PeerWtSettings> {
         self.cold.as_deref().and_then(|c| c.peer_wt_settings)
     }
     /// Configures optional local Draft-15 WebTransport `SETTINGS` (`0x2b61..=0x2b65`) for [`Self::send_local_settings`] and [`Self::webtransport_session_config`].
     pub fn set_local_wt_settings(&mut self, cfg: &crate::webtransport::WebTransportConfig) {
-        let sat = |v: u64| Some(v.min(u32::MAX as u64) as u32);
+        let s = |v: u64| Some(v.min(u32::MAX as u64) as u32);
+        let max_sessions = (self.config.wt_max_sessions > 0).then_some(self.config.wt_max_sessions);
         self.cold_mut().local_wt_settings = Some(PeerWtSettings {
-            max_sessions: (self.config.wt_max_sessions > 0).then_some(self.config.wt_max_sessions),
-            initial_max_data: sat(cfg.initial_max_data),
-            initial_max_stream_data_uni: sat(cfg.initial_max_stream_data_uni),
-            initial_max_stream_data_bidi: sat(cfg.initial_max_stream_data_bidi),
-            initial_max_streams_uni: sat(cfg.initial_max_streams_uni),
-            initial_max_streams_bidi: sat(cfg.initial_max_streams_bidi),
+            max_sessions,
+            initial_max_data: s(cfg.initial_max_data),
+            initial_max_stream_data_uni: s(cfg.initial_max_stream_data_uni),
+            initial_max_stream_data_bidi: s(cfg.initial_max_stream_data_bidi),
+            initial_max_streams_uni: s(cfg.initial_max_streams_uni),
+            initial_max_streams_bidi: s(cfg.initial_max_streams_bidi),
         });
     }
     /// Builds a [`crate::webtransport::WebTransportConfig`] seeded from local WebTransport settings and peer `SETTINGS_WT_INITIAL_*`.
     pub fn webtransport_session_config(&self) -> crate::webtransport::WebTransportConfig {
-        let mut cfg = crate::webtransport::WebTransportConfig::new();
-        if let Some(l) = self.cold.as_deref().and_then(|c| c.local_wt_settings) {
-            (cfg.initial_max_data, cfg.initial_max_stream_data_uni, cfg.initial_max_stream_data_bidi, cfg.initial_max_streams_uni, cfg.initial_max_streams_bidi) = (
-                l.initial_max_data.map_or(cfg.initial_max_data, u64::from),
-                l.initial_max_stream_data_uni.map_or(cfg.initial_max_stream_data_uni, u64::from),
-                l.initial_max_stream_data_bidi.map_or(cfg.initial_max_stream_data_bidi, u64::from),
-                l.initial_max_streams_uni.map_or(cfg.initial_max_streams_uni, u64::from),
-                l.initial_max_streams_bidi.map_or(cfg.initial_max_streams_bidi, u64::from),
+        let apply = |w: PeerWtSettings, d: (&mut u64, &mut u64, &mut u64, &mut u64, &mut u64)| {
+            (*d.0, *d.1, *d.2, *d.3, *d.4) = (
+                w.initial_max_data.map_or(*d.0, u64::from),
+                w.initial_max_stream_data_uni.map_or(*d.1, u64::from),
+                w.initial_max_stream_data_bidi.map_or(*d.2, u64::from),
+                w.initial_max_streams_uni.map_or(*d.3, u64::from),
+                w.initial_max_streams_bidi.map_or(*d.4, u64::from),
             );
+        };
+        let mut c = crate::webtransport::WebTransportConfig::new();
+        if let Some(l) = self.cold.as_deref().and_then(|c| c.local_wt_settings) {
+            apply(l, (&mut c.initial_max_data, &mut c.initial_max_stream_data_uni, &mut c.initial_max_stream_data_bidi, &mut c.initial_max_streams_uni, &mut c.initial_max_streams_bidi));
         }
         if let Some(p) = self.peer_wt_settings() {
-            (cfg.peer_initial_max_data, cfg.peer_initial_max_stream_data_uni, cfg.peer_initial_max_stream_data_bidi, cfg.peer_initial_max_streams_uni, cfg.peer_initial_max_streams_bidi) = (
-                p.initial_max_data.map_or(cfg.peer_initial_max_data, u64::from),
-                p.initial_max_stream_data_uni.map_or(cfg.peer_initial_max_stream_data_uni, u64::from),
-                p.initial_max_stream_data_bidi.map_or(cfg.peer_initial_max_stream_data_bidi, u64::from),
-                p.initial_max_streams_uni.map_or(cfg.peer_initial_max_streams_uni, u64::from),
-                p.initial_max_streams_bidi.map_or(cfg.peer_initial_max_streams_bidi, u64::from),
-            );
+            apply(p, (&mut c.peer_initial_max_data, &mut c.peer_initial_max_stream_data_uni, &mut c.peer_initial_max_stream_data_bidi, &mut c.peer_initial_max_streams_uni, &mut c.peer_initial_max_streams_bidi));
         }
-        cfg
+        c
     }
     /// Creates a new [`crate::webtransport::WebTransportSession`] configured from the negotiated HTTP/2 WebTransport settings on this connection.
     ///
@@ -1542,7 +1389,6 @@ impl H2Connection {
         let cap = self.streams.len().saturating_mul(2).max(256);
         self.cold_mut().record_window_unblocked(sid, cap);
     }
-    #[inline]
     pub(crate) fn for_each_unblocked_since(&self, since: u64, mut f: impl FnMut(u32)) -> bool {
         let diff = self.window_epoch().wrapping_sub(since);
         if diff == 0 {
@@ -1588,16 +1434,15 @@ impl H2Connection {
             let sid = k as u32;
             if sid <= max_sid {
                 if n < stale.len() {
-                    stale[n] = sid;
-                    n += 1;
+                    (stale[n], n) = (sid, n + 1);
                 }
             } else if next_min == 0 || sid < next_min {
                 next_min = sid;
             }
         });
-        for &sid in &stale[..n] {
+        stale[..n].iter().for_each(|&sid| {
             c.pending_priorities.remove(sid as u64);
-        }
+        });
         c.pending_priority_min_sid = next_min;
     }
     #[cold]
@@ -1732,19 +1577,16 @@ impl H2Connection {
     pub fn from_h2c_upgrade_with_seed(config: H2Config, raw: &[u8], seed: u64) -> Result<(Self, H2RequestHead, usize), H2Error> {
         Self::from_h2c_upgrade_new(config, raw, Some(seed))
     }
-    #[inline]
     fn validate_client_h2c_upgrade(config: &H2Config, method: RequestMethod) -> Result<(), H2Error> {
         ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
         ensure!(method != RequestMethod::Connect, H2Error::InvalidH2cUpgrade);
         ensure!(config.max_local_concurrent_streams > 0, H2Error::MaxConcurrentStreamsExceeded);
         Ok(())
     }
-    #[inline]
     fn finish_client_h2c_upgrade(&mut self, method: RequestMethod, out: &mut dyn ByteSink) -> Result<usize, H2Error> {
-        let written = marbhttp_header_secure::binary_http::write_atomic(out, |out| -> Result<(), H2Error> {
+        let written = write_atomic(out, |out| -> Result<(), H2Error> {
             self.write_client_preface(out)?;
-            self.send_local_settings(out)?;
-            Ok(())
+            self.send_local_settings(out).map(|_| ())
         })?;
         self.last_local_stream_id = 1;
         self.insert_stream(1, StreamInit { state: StreamState::HalfClosedLocal, expected: None, out_expected: None, headers_received: false, local_headers_sent: true, method, priority: StreamPriority::DEFAULT })?;
@@ -1754,46 +1596,37 @@ impl H2Connection {
     fn from_client_h2c_upgrade_inner(config: H2Config, method: RequestMethod, seed: Option<u64>, out: &mut dyn ByteSink) -> Result<(Self, usize), H2Error> {
         Self::validate_client_h2c_upgrade(&config, method)?;
         let mut conn = Self::new_maybe_seeded(config.with_role(H2Role::Client), seed);
-        let written = conn.finish_client_h2c_upgrade(method, out)?;
-        Ok((conn, written))
+        conn.finish_client_h2c_upgrade(method, out).map(|w| (conn, w))
     }
     /// Completes a client-side `Upgrade: h2c` handshake after `101 Switching Protocols` (RFC 7540 §3.2): writes preface + local `SETTINGS` into `out` and opens stream 1 half-closed local.
-    #[inline(always)]
     pub fn from_client_h2c_upgrade(config: H2Config, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
-        Self::from_client_h2c_upgrade_inner(config, RequestMethod::Other, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        Self::from_client_h2c_upgrade_inner(config, RequestMethod::Other, None, &mut as_dyn_sink(out))
     }
     /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake with an explicit `no_std` CSPRNG hash seed.
-    #[inline(always)]
     pub fn from_client_h2c_upgrade_with_seed(config: H2Config, seed: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
-        Self::from_client_h2c_upgrade_inner(config, RequestMethod::Other, Some(seed), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        Self::from_client_h2c_upgrade_inner(config, RequestMethod::Other, Some(seed), &mut as_dyn_sink(out))
     }
     /// Completes a client-side `Upgrade: h2c` handshake for an explicit [`RequestMethod`] (rejects [`RequestMethod::Connect`]).
-    #[inline(always)]
     pub fn from_client_h2c_upgrade_with_method(config: H2Config, method: RequestMethod, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
-        Self::from_client_h2c_upgrade_inner(config, method, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        Self::from_client_h2c_upgrade_inner(config, method, None, &mut as_dyn_sink(out))
     }
     /// Completes a client-side `Upgrade: h2c` handshake for an explicit [`RequestMethod`] and `no_std` hash seed (rejects [`RequestMethod::Connect`]).
-    #[inline(always)]
     pub fn from_client_h2c_upgrade_with_method_and_seed(config: H2Config, method: RequestMethod, seed: u64, out: &mut (impl ByteSink + ?Sized)) -> Result<(Self, usize), H2Error> {
-        Self::from_client_h2c_upgrade_inner(config, method, Some(seed), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        Self::from_client_h2c_upgrade_inner(config, method, Some(seed), &mut as_dyn_sink(out))
     }
     #[inline(never)]
     fn reset_client_h2c_upgrade_into(&mut self, config: H2Config, method: RequestMethod, raw_response: Option<&[u8]>, out: &mut dyn ByteSink) -> Result<(usize, usize), H2Error> {
         Self::validate_client_h2c_upgrade(&config, method)?;
         let consumed = raw_response.map_or(Ok(0), |raw| crate::h2c::validate_h2c_upgrade_response(raw, &config.header_security))?;
-        let cli_cfg = config.with_role(H2Role::Client);
-        self.reset_for_upgrade(&cli_cfg, true);
-        let written = self.finish_client_h2c_upgrade(method, out)?;
-        Ok((consumed, written))
+        self.reset_for_upgrade(&config.with_role(H2Role::Client), true);
+        self.finish_client_h2c_upgrade(method, out).map(|w| (consumed, w))
     }
     /// Completes a client-side cleartext HTTP/1.1 `Upgrade: h2c` handshake into an existing pooled [`H2Connection`], reusing its retained capacity without heap allocation.
-    #[inline(always)]
     pub fn from_client_h2c_upgrade_into(&mut self, config: H2Config, method: RequestMethod, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
-        self.reset_client_h2c_upgrade_into(config, method, None, &mut marbhttp_header_secure::binary_http::as_dyn_sink(out)).map(|(_, w)| w)
+        self.reset_client_h2c_upgrade_into(config, method, None, &mut as_dyn_sink(out)).map(|(_, w)| w)
     }
     /// Validates a `101 Switching Protocols` server response (`Connection: Upgrade`, `Upgrade: h2c`) and completes the client `h2c` upgrade into `self`, returning `(response_consumed, wire_written)`.
-    #[inline(always)]
     pub fn from_client_h2c_upgrade_response_into(&mut self, config: H2Config, method: RequestMethod, raw_response: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> {
-        self.reset_client_h2c_upgrade_into(config, method, Some(raw_response), &mut marbhttp_header_secure::binary_http::as_dyn_sink(out))
+        self.reset_client_h2c_upgrade_into(config, method, Some(raw_response), &mut as_dyn_sink(out))
     }
 }

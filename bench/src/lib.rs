@@ -11,6 +11,7 @@ use std::{
 };
 
 pub mod bytesink_mono;
+pub mod conn_slab;
 pub mod httpbin_mh;
 pub mod kani_proofs;
 pub mod parser_competitors;
@@ -934,6 +935,70 @@ pub fn write_json_str_array(out: &mut String, items: &[&str]) {
         push_json_str(out, item);
     }
     out.push(']');
+}
+/// Resolves the preferred Python interpreter for httpbin/judge harnesses, checking
+/// `HTTPBIN_TEST_PYTHON`, the local `rattle-benchmark/httpbin-py/.venv`, `VIRTUAL_ENV`,
+/// and finally falling back to `python3` on `PATH`.
+pub fn resolve_httpbin_python(manifest_dir: &Path) -> PathBuf {
+    if let Ok(explicit) = std::env::var("HTTPBIN_TEST_PYTHON")
+        && !explicit.is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+    let venv_dir = manifest_dir.join("rattle-benchmark").join("httpbin-py").join(".venv").join("bin");
+    for name in ["python3", "python"] {
+        let candidate = venv_dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV")
+        && !venv.is_empty()
+    {
+        let bin_dir = PathBuf::from(venv).join("bin");
+        for name in ["python3", "python"] {
+            let candidate = bin_dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("python3")
+}
+/// Parsed row from `rattle-benchmark/corpus*.jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpbinCorpusRow {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body_b64: Option<String>,
+}
+/// Loads all non-empty JSONL rows from an httpbin corpus file.
+pub fn load_httpbin_corpus_jsonl(path: &Path) -> Result<Vec<HttpbinCorpusRow>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut rows = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let val = parse_json_value(line).map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+        let method = val.get_str("method").ok_or_else(|| format!("{}:{}: missing method", path.display(), idx + 1))?.to_string();
+        let req_path = val.get_str("path").ok_or_else(|| format!("{}:{}: missing path", path.display(), idx + 1))?.to_string();
+        let mut headers = Vec::new();
+        if let Some(hdrs) = val.get_arr("headers") {
+            for h in hdrs {
+                if let Some(pair) = h.as_arr()
+                    && pair.len() == 2
+                    && let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str())
+                {
+                    headers.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+        let body_b64 = val.get_str("body_b64").map(ToString::to_string);
+        rows.push(HttpbinCorpusRow { method, path: req_path, headers, body_b64 });
+    }
+    Ok(rows)
 }
 const JSON_MAX_DEPTH: usize = 128;
 

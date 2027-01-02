@@ -651,20 +651,32 @@ impl Fe {
         let x3 = self.sq().mul(self);
         p2523.sq_n(3).mul(x3)
     }
-    fn to_bytes(self) -> [u8; 32] {
+    /// Packs a field element into canonical 256-bit 4x64-bit little-endian limbs (`< 2^255 - 19`).
+    const fn pack(self) -> [u64; 4] {
         let mut h = Self::carry(Self::carry(self.0).0).0;
         let mut q = (h[0] + 19) >> 51;
-        for &limb in &h[1..] {
-            q = (limb + q) >> 51;
-        }
+        q = (h[1] + q) >> 51;
+        q = (h[2] + q) >> 51;
+        q = (h[3] + q) >> 51;
+        q = (h[4] + q) >> 51;
         h[0] += 19 * q;
-        for i in 0..4 {
+        let mut i = 0usize;
+        while i < 4 {
             h[i + 1] += h[i] >> 51;
             h[i] &= MASK51;
+            i += 1;
         }
         h[4] &= MASK51;
+        [h[0] | (h[1] << 51), (h[1] >> 13) | (h[2] << 38), (h[2] >> 26) | (h[3] << 25), (h[3] >> 39) | (h[4] << 12)]
+    }
+    /// Unpacks 4x64-bit little-endian limbs into 5 radix-2^51 limbs.
+    #[inline(always)]
+    const fn unpack(w: [u64; 4]) -> Self {
+        Self([w[0] & MASK51, ((w[0] >> 51) | (w[1] << 13)) & MASK51, ((w[1] >> 38) | (w[2] << 26)) & MASK51, ((w[2] >> 25) | (w[3] << 39)) & MASK51, (w[3] >> 12) & MASK51])
+    }
+    fn to_bytes(self) -> [u8; 32] {
+        let words = self.pack();
         let mut out = [0u8; 32];
-        let words = [h[0] | (h[1] << 51), (h[1] >> 13) | (h[2] << 38), (h[2] >> 26) | (h[3] << 25), (h[3] >> 39) | (h[4] << 12)];
         for (i, w) in words.iter().enumerate() {
             out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
         }
@@ -713,6 +725,34 @@ impl NielsPoint {
         Self { y_plus_x: Fe::ct_select(a.y_plus_x, b.y_plus_x, choice), y_minus_x: Fe::ct_select(a.y_minus_x, b.y_minus_x, choice), xy2d: Fe::ct_select(a.xy2d, b.xy2d, choice) }
     }
 }
+/// Compact 96-byte packed affine Niels point (`3 x [u64; 4]`) for `.rodata` base tables.
+#[derive(Clone, Copy)]
+struct PackedNielsPoint([[u64; 4]; 3]);
+impl PackedNielsPoint {
+    const IDENTITY: Self = Self::pack(NielsPoint::IDENTITY);
+    const fn pack(p: NielsPoint) -> Self {
+        Self([p.y_plus_x.pack(), p.y_minus_x.pack(), p.xy2d.pack()])
+    }
+    #[inline(always)]
+    const fn unpack(self) -> NielsPoint {
+        NielsPoint { y_plus_x: Fe::unpack(self.0[0]), y_minus_x: Fe::unpack(self.0[1]), xy2d: Fe::unpack(self.0[2]) }
+    }
+    #[inline(always)]
+    fn ct_select(a: Self, b: Self, choice: u64) -> Self {
+        let mask = core::hint::black_box(0u64.wrapping_sub(choice & 1));
+        let mut out = [[0u64; 4]; 3];
+        let mut c = 0usize;
+        while c < 3 {
+            let mut i = 0usize;
+            while i < 4 {
+                out[c][i] = a.0[c][i] ^ (mask & (a.0[c][i] ^ b.0[c][i]));
+                i += 1;
+            }
+            c += 1;
+        }
+        Self(out)
+    }
+}
 /// Precomputed cached representation `(Y - X, Y + X, 2*Z, 2*d*T)` for fast unified addition.
 #[derive(Clone, Copy)]
 struct CachedPoint {
@@ -740,9 +780,9 @@ struct Point {
     z: Fe,
     t: Fe,
 }
-const fn batch_to_niels<const N: usize>(pts: &[Point; N]) -> [NielsPoint; N] {
+const fn batch_to_packed_niels<const N: usize>(pts: &[Point; N]) -> [PackedNielsPoint; N] {
     let mut prods = [Fe::ONE; N];
-    let mut out = [NielsPoint::IDENTITY; N];
+    let mut out = [PackedNielsPoint::IDENTITY; N];
     prods[0] = pts[0].z;
     let mut i = 1usize;
     while i < N {
@@ -755,12 +795,12 @@ const fn batch_to_niels<const N: usize>(pts: &[Point; N]) -> [NielsPoint; N] {
         j -= 1;
         let z_inv = inv.mul(prods[j - 1]);
         inv = inv.mul(pts[j].z);
-        out[j] = NielsPoint::from_affine(pts[j].x.mul(z_inv), pts[j].y.mul(z_inv));
+        out[j] = PackedNielsPoint::pack(NielsPoint::from_affine(pts[j].x.mul(z_inv), pts[j].y.mul(z_inv)));
     }
-    out[0] = NielsPoint::from_affine(pts[0].x.mul(inv), pts[0].y.mul(inv));
+    out[0] = PackedNielsPoint::pack(NielsPoint::from_affine(pts[0].x.mul(inv), pts[0].y.mul(inv)));
     out
 }
-const fn build_base_table() -> [[NielsPoint; 8]; 16] {
+const fn build_base_table() -> [[PackedNielsPoint; 8]; 16] {
     let mut flat = [Point::IDENTITY; 128];
     let mut base = Point::BASE;
     let mut p = 0usize;
@@ -782,8 +822,8 @@ const fn build_base_table() -> [[NielsPoint; 8]; 16] {
         base = base.double();
         p += 1;
     }
-    let niels = batch_to_niels(&flat);
-    let mut table = [[NielsPoint::IDENTITY; 8]; 16];
+    let niels = batch_to_packed_niels(&flat);
+    let mut table = [[PackedNielsPoint::IDENTITY; 8]; 16];
     let mut idx = 0usize;
     while idx < 128 {
         table[idx >> 3][idx & 7] = niels[idx];
@@ -791,8 +831,8 @@ const fn build_base_table() -> [[NielsPoint; 8]; 16] {
     }
     table
 }
-static BASE_TABLE: crate::Aligned64<[[NielsPoint; 8]; 16]> = crate::Aligned64(build_base_table());
-const fn build_base_wnaf_table() -> [NielsPoint; 16] {
+static BASE_TABLE: crate::Aligned64<[[PackedNielsPoint; 8]; 16]> = crate::Aligned64(build_base_table());
+const fn build_base_wnaf_table() -> [PackedNielsPoint; 16] {
     let b2 = CachedPoint::from_point(Point::BASE.double());
     let mut flat = [Point::IDENTITY; 16];
     flat[0] = Point::BASE;
@@ -801,9 +841,9 @@ const fn build_base_wnaf_table() -> [NielsPoint; 16] {
         flat[i] = flat[i - 1].add_cached(b2);
         i += 1;
     }
-    batch_to_niels(&flat)
+    batch_to_packed_niels(&flat)
 }
-static BASE_WNAF_TABLE: crate::Aligned64<[NielsPoint; 16]> = crate::Aligned64(build_base_wnaf_table());
+static BASE_WNAF_TABLE: crate::Aligned64<[PackedNielsPoint; 16]> = crate::Aligned64(build_base_wnaf_table());
 impl Point {
     const IDENTITY: Self = Self { x: Fe::ZERO, y: Fe::ONE, z: Fe::ONE, t: Fe::ZERO };
     /// Standard Ed25519 base point `B` (RFC 8032 §5.1).
@@ -946,18 +986,19 @@ impl Point {
         e
     }
     #[inline]
-    fn ct_lookup_niels(table: &[NielsPoint; 8], digit: i8) -> NielsPoint {
+    fn ct_lookup_niels(table: &[PackedNielsPoint; 8], digit: i8) -> NielsPoint {
         let sign = ((digit >> 7) as u8) & 1;
         let mask = digit >> 7;
         let abs = ((digit + mask) ^ mask) as u8;
-        let mut res = NielsPoint::IDENTITY;
+        let mut res = PackedNielsPoint::IDENTITY;
         let mut j = 1u8;
         while j <= 8 {
             let eq = core::hint::black_box((((abs ^ j) as u64).wrapping_sub(1) >> 63) & 1);
-            res = NielsPoint::ct_select(res, table[(j - 1) as usize], eq);
+            res = PackedNielsPoint::ct_select(res, table[(j - 1) as usize], eq);
             j += 1;
         }
-        NielsPoint::ct_select(res, res.neg(), core::hint::black_box(sign as u64))
+        let unpacked = res.unpack();
+        NielsPoint::ct_select(unpacked, unpacked.neg(), core::hint::black_box(sign as u64))
     }
     /// Constant-time fixed-base scalar multiplication `scalar * B` for `scalar < 2^255`.
     fn scalar_mul_base(scalar: &[u8; 32]) -> Self {
@@ -993,7 +1034,7 @@ impl Point {
             let d1 = n1[i];
             let d2 = n2[i];
             if d1 != 0 {
-                let pt = BASE_WNAF_TABLE[(d1.unsigned_abs() >> 1) as usize];
+                let pt = BASE_WNAF_TABLE[(d1.unsigned_abs() >> 1) as usize].unpack();
                 acc = acc.add_niels(if d1 > 0 { pt } else { pt.neg() });
             }
             if d2 != 0 {

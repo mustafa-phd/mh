@@ -236,3 +236,123 @@ h1_f7_pipeline_inflight_spec inflight cap = leb inflight cap
 
 abbrev pub h1_f7_pipeline_drained_spec : ℕ → ℕ → Bool
 h1_f7_pipeline_drained_spec drained total = leb drained total
+
+abbrev pub h1_f8_h1_vec_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_vec_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_vec_hdrs_spec : ℕ → ℕ → Bool
+h1_f8_h1_vec_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_stage_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_stage_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_stage_ops_spec : ℕ → ℕ → Bool
+h1_f8_h1_stage_ops_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_slice_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_slice_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_slice_writes_spec : ℕ → ℕ → Bool
+h1_f8_h1_slice_writes_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_pipe_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_pipe_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_pipe_msgs_spec : ℕ → ℕ → Bool
+h1_f8_h1_pipe_msgs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_pct_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_pct_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_pct_tokens_spec : ℕ → ℕ → Bool
+h1_f8_h1_pct_tokens_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f8_h1_425_bytes_spec : ℕ → ℕ → Bool
+h1_f8_h1_425_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f8_h1_425_resps_spec : ℕ → ℕ → Bool
+h1_f8_h1_425_resps_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_h1enc_bytes_spec : ℕ → ℕ → Bool
+h1_f9_h1enc_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_h1enc_hdrs_spec : ℕ → ℕ → Bool
+h1_f9_h1enc_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_h1pfx_bytes_spec : ℕ → ℕ → Bool
+h1_f9_h1pfx_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_h1pfx_lines_spec : ℕ → ℕ → Bool
+h1_f9_h1pfx_lines_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_bh1_bytes_spec : ℕ → ℕ → Bool
+h1_f9_bh1_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_bh1_hdrs_spec : ℕ → ℕ → Bool
+h1_f9_bh1_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_bmeth_bytes_spec : ℕ → ℕ → Bool
+h1_f9_bmeth_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_bmeth_reqs_spec : ℕ → ℕ → Bool
+h1_f9_bmeth_reqs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_h1rsn_bytes_spec : ℕ → ℕ → Bool
+h1_f9_h1rsn_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_h1rsn_codes_spec : ℕ → ℕ → Bool
+h1_f9_h1rsn_codes_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_h1sse_bytes_spec : ℕ → ℕ → Bool
+h1_f9_h1sse_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_h1sse_hdrs_spec : ℕ → ℕ → Bool
+h1_f9_h1sse_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f9_h1eol_bytes_spec : ℕ → ℕ → Bool
+h1_f9_h1eol_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f9_h1eol_spans_spec : ℕ → ℕ → Bool
+h1_f9_h1eol_spans_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_h1enc_bytes_spec : ℕ → ℕ → Bool
+h1_f10_h1enc_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_h1enc_hdrs_spec : ℕ → ℕ → Bool
+h1_f10_h1enc_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_psurg_bytes_spec : ℕ → ℕ → Bool
+h1_f10_psurg_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_psurg_buckets_spec : ℕ → ℕ → Bool
+h1_f10_psurg_buckets_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_prios_bytes_spec : ℕ → ℕ → Bool
+h1_f10_prios_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_prios_items_spec : ℕ → ℕ → Bool
+h1_f10_prios_items_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_extcl_bytes_spec : ℕ → ℕ → Bool
+h1_f10_extcl_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_extcl_entries_spec : ℕ → ℕ → Bool
+h1_f10_extcl_entries_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_typhi_bytes_spec : ℕ → ℕ → Bool
+h1_f10_typhi_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_typhi_hdrs_spec : ℕ → ℕ → Bool
+h1_f10_typhi_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_htype_bytes_spec : ℕ → ℕ → Bool
+h1_f10_htype_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_htype_hdrs_spec : ℕ → ℕ → Bool
+h1_f10_htype_hdrs_spec cnt cap = leb cnt cap
+
+abbrev pub h1_f10_fwdnd_bytes_spec : ℕ → ℕ → Bool
+h1_f10_fwdnd_bytes_spec used cap = leb used cap
+
+abbrev pub h1_f10_fwdnd_hops_spec : ℕ → ℕ → Bool
+h1_f10_fwdnd_hops_spec cnt cap = leb cnt cap

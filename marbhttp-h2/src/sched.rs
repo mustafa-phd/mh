@@ -15,7 +15,6 @@ pub(crate) const SLOT_NONE: u32 = u32::MAX;
 const INLINE_SLOTS: usize = 4;
 const FULL_INLINE_MASK: u16 = (1u16 << INLINE_SLOTS) - 1;
 const DEFAULT_PRIO_BUCKET: usize = 6;
-#[inline]
 pub(crate) fn next_seed32() -> u32 {
     next_intmap_seed() as u32
 }
@@ -80,20 +79,14 @@ impl<T: Copy, const N: usize> SmallBuf<T, N> {
     #[inline(always)]
     pub(crate) fn push(&mut self, item: T) {
         if self.len < N {
-            self.inline[self.len] = item;
-            self.len += 1;
+            (self.inline[self.len], self.len) = (item, self.len + 1);
         } else {
             self.spill.push(item);
         }
     }
     #[inline(always)]
     pub(crate) fn for_each(self, mut f: impl FnMut(T)) {
-        for &item in &self.inline[..self.len] {
-            f(item);
-        }
-        for item in self.spill {
-            f(item);
-        }
+        self.inline[..self.len].iter().copied().chain(self.spill).for_each(&mut f);
     }
 }
 /// Bounded O(1) writable-only RFC 9218 §9 priority scheduler backed by `SlabPriorityScheduler`, with non-incremental/incremental urgency buckets (`0..=7`) and O(1) blocked-stream unlinking.
@@ -115,12 +108,10 @@ pub struct PriorityScheduler {
 impl_default!(PriorityScheduler => Self::new());
 impl PriorityScheduler {
     /// Creates an empty [`PriorityScheduler`].
-    #[inline]
     pub const fn new() -> Self {
         Self { queues: [SlabPriorityScheduler::new(), SlabPriorityScheduler::new()], last_window_epoch: 0 }
     }
     /// Creates an empty [`PriorityScheduler`] with a caller-supplied 64-bit hash seed for `no_std` collision resistance.
-    #[inline]
     pub const fn with_seed(seed: u64) -> Self {
         Self { queues: [SlabPriorityScheduler::with_seed(seed), SlabPriorityScheduler::with_seed(seed)], last_window_epoch: 0 }
     }
@@ -130,7 +121,6 @@ impl PriorityScheduler {
         self.queues[0].active_len() == 0 && self.queues[0].blocked_len() == 0 && self.queues[1].active_len() == 0 && self.queues[1].blocked_len() == 0
     }
     /// Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries.
-    #[inline]
     pub fn push(&mut self, stream_id: u32, priority: StreamPriority) {
         if stream_id == 0 {
             return;
@@ -141,22 +131,18 @@ impl PriorityScheduler {
         self.queues[idx].push(stream_id, prio);
     }
     /// Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse.
-    #[inline]
     pub fn remove(&mut self, stream_id: u32) {
         let _ = self.queues[0].remove(stream_id) || self.queues[1].remove(stream_id);
     }
     /// Updates `stream_id`'s bucket when its RFC 9218 [`StreamPriority`] changes in O(1).
-    #[inline]
     pub fn reprioritize(&mut self, stream_id: u32, priority: StreamPriority) {
         self.push(stream_id, priority);
     }
     /// Unlinks flow-control-blocked `stream_id` from writable urgency queues in O(1) until unblocked.
-    #[inline]
     pub fn on_stream_blocked(&mut self, stream_id: u32) {
         let _ = self.queues[0].mark_blocked(stream_id) || self.queues[1].mark_blocked(stream_id);
     }
     /// Re-links previously blocked `stream_id` into its writable urgency queue in O(1) on `WINDOW_UPDATE`.
-    #[inline]
     pub fn on_window_update(&mut self, stream_id: u32) {
         let _ = self.queues[0].mark_unblocked(stream_id) || self.queues[1].mark_unblocked(stream_id);
     }
@@ -197,12 +183,10 @@ impl PriorityScheduler {
         Some(epoch)
     }
     /// Pops the next highest-priority writable stream in O(1) amortized using writable-only urgency queues with immediate unlinking of flow-control-blocked streams.
-    #[inline]
     pub fn next_stream(&mut self, conn: &H2Connection, requeue_if_incremental: bool) -> Option<u32> {
         let epoch = self.sync_epoch(conn)?;
         self.pop_next_synced(conn, epoch, requeue_if_incremental).map(|(sid, _)| sid)
     }
-    #[inline]
     fn pop_next_synced(&mut self, conn: &H2Connection, epoch: u64, requeue_if_incremental: bool) -> Option<(u32, bool)> {
         loop {
             let (q_idx, sid, stored_prio) = match (self.queues[0].peek_next().and_then(|s| self.queues[0].priority(s).map(|p| (s, p))), self.queues[1].peek_next().and_then(|s| self.queues[1].priority(s).map(|p| (s, p))))
@@ -237,7 +221,6 @@ impl PriorityScheduler {
         }
     }
     #[doc = "Pops up to `out.len()` writable streams in RFC 9218 priority order in a single call, amortizing connection window and unblock-epoch synchronization across the entire batch."]
-    #[inline]
     pub fn next_streams_batch(&mut self, conn: &H2Connection, requeue_if_incremental: bool, out: &mut [u32]) -> usize {
         if out.is_empty() {
             return 0;
@@ -245,11 +228,8 @@ impl PriorityScheduler {
         let Some(epoch) = self.sync_epoch(conn) else { return 0 };
         let mut count = 0usize;
         while count < out.len() {
-            let Some((sid, is_inc)) = self.pop_next_synced(conn, epoch, requeue_if_incremental) else {
-                break;
-            };
-            out[count] = sid;
-            count += 1;
+            let Some((sid, is_inc)) = self.pop_next_synced(conn, epoch, requeue_if_incremental) else { break };
+            (out[count], count) = (sid, count + 1);
             if requeue_if_incremental && !is_inc {
                 break;
             }
@@ -492,9 +472,8 @@ struct StreamOverflow {
     dir: SeededDirectDir,
 }
 impl StreamOverflow {
-    #[inline]
     fn new(seed_hint: u64, inline_max_sid: u32, init_cap: usize) -> Self {
-        let hash_seed = if seed_hint != 0 { normalize_stream_seed(seed_hint) } else { normalize_stream_seed(next_intmap_seed()) };
+        let hash_seed = normalize_stream_seed(if seed_hint != 0 { seed_hint } else { next_intmap_seed() });
         Self {
             entries: Vec::with_capacity(init_cap),
             dir: SeededDirectDir::new(hash_seed),
@@ -513,7 +492,6 @@ impl StreamOverflow {
             fast_append: true,
         }
     }
-    #[inline]
     fn reset_retaining_capacity(&mut self, inline_max_sid: u32) {
         self.entries.clear();
         self.dir.dir.clear();
@@ -709,7 +687,6 @@ impl StreamTable {
         }
         (self.inline_mask != 0).then(|| self.inline_mask.trailing_zeros())
     }
-    #[inline]
     pub(crate) fn next_active(&self, slot: u32) -> Option<u32> {
         if let Some(ov) = self.overflow.as_deref()
             && !ov.active_links.is_empty()
@@ -884,7 +861,8 @@ impl StreamTable {
     #[cold]
     #[inline(never)]
     fn insert_new_request_slow(&mut self, sid: u32, entry: StreamEntry, seed_hint: u64) -> u32 {
-        self.insert_slot(sid, entry, seed_hint)
+        let seed = if seed_hint != 0 { (seed_hint.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F) | 1 } else { 0 };
+        self.insert_slot(sid, entry, seed)
     }
     #[inline(always)]
     fn insert_inline_slot(&mut self, sid: u32, entry: StreamEntry, link_active: bool) -> u32 {
@@ -1017,7 +995,6 @@ impl StreamTable {
         ov.dir.record(sid, slot, hash_seed);
         slot
     }
-    #[inline]
     fn on_empty_overflow(&mut self) {
         let inline_max = if self.inline_mask == 0 { 0 } else { self.inline.iter().map(|e| e.sid).max().unwrap_or(0) };
         if let Some(ov) = self.overflow.as_deref_mut() {
@@ -1130,11 +1107,9 @@ impl StreamTable {
             self.on_empty_overflow();
         }
     }
-    #[inline]
     pub(crate) fn has_overflow(&self) -> bool {
         self.overflow.is_some()
     }
-    #[inline]
     pub(crate) fn window_bounds(&self, recv: bool) -> Option<(i32, i32)> {
         let mut cur = self.active_head();
         let (mut lo, mut hi, mut any) = (i32::MAX, i32::MIN, false);
@@ -1148,7 +1123,6 @@ impl StreamTable {
         }
         any.then_some((lo, hi))
     }
-    #[inline]
     pub(crate) fn try_for_each_mut(&mut self, mut f: impl FnMut(&mut StreamEntry) -> Result<(), H2Error>) -> Result<(), H2Error> {
         let mut cur = self.active_head();
         while let Some(slot) = cur {
@@ -1250,7 +1224,6 @@ impl StreamQueues {
             None => self.materialize_inner(table),
         }
     }
-    #[inline]
     pub(crate) fn next<const Q: usize>(&self, table: &StreamTable, conn_send_window: i32) -> Option<u32> {
         if conn_send_window <= 0 {
             return None;
@@ -1287,37 +1260,22 @@ impl StreamQueues {
         &mut self, table: &mut StreamTable, sid: u32, (recv_window, send_window): (u32, u32), (max_body, expected): (u32, Option<u32>), (end_stream, method, priority): (bool, RequestMethod, StreamPriority),
         seed_hint: u64,
     ) {
-        let (limit, bflags) = match expected {
-            Some(cl) => (cl, BODY_HAS_CL),
-            None => (max_body, 0),
-        };
-        let entry = StreamEntry::from_parts(
-            sid,
-            recv_window,
-            send_window,
-            limit,
-            bflags,
-            StreamInit { state: if end_stream { StreamState::HalfClosedRemote } else { StreamState::Open }, expected: None, out_expected: None, headers_received: true, local_headers_sent: false, method, priority },
-        );
-        let (b, writable) = (prio_bucket_of(priority), send_window > 0);
+        let (limit, bflags) = expected.map_or((max_body, 0), |cl| (cl, BODY_HAS_CL));
+        let init =
+            StreamInit { state: if end_stream { StreamState::HalfClosedRemote } else { StreamState::Open }, expected: None, out_expected: None, headers_received: true, local_headers_sent: false, method, priority };
+        let entry = StreamEntry::from_parts(sid, recv_window, send_window, limit, bflags, init);
         let slot = table.insert_new_request_slot(sid, entry, seed_hint);
-        self.after_insert(table, slot, writable, b);
+        self.after_insert(table, slot, send_window > 0, prio_bucket_of(priority));
     }
     #[inline(always)]
     pub(crate) fn insert_request_stream(
         &mut self, table: &mut StreamTable, sid: u32, (recv_window, send_window): (u32, u32), (max_body, expected): (u64, Option<u64>), (end_stream, method, priority): (bool, RequestMethod, StreamPriority),
         seed_hint: u64,
     ) -> Option<BodyTracker> {
-        let (entry, large) = StreamEntry::new_fast(
-            sid,
-            recv_window,
-            send_window,
-            max_body,
-            StreamInit { state: if end_stream { StreamState::HalfClosedRemote } else { StreamState::Open }, expected, out_expected: None, headers_received: true, local_headers_sent: false, method, priority },
-        );
-        let (b, writable) = (prio_bucket_of(priority), send_window > 0);
+        let init = StreamInit { state: if end_stream { StreamState::HalfClosedRemote } else { StreamState::Open }, expected, out_expected: None, headers_received: true, local_headers_sent: false, method, priority };
+        let (entry, large) = StreamEntry::new_fast(sid, recv_window, send_window, max_body, init);
         let slot = table.insert_new_request_slot(sid, entry, seed_hint);
-        self.after_insert(table, slot, writable, b);
+        self.after_insert(table, slot, send_window > 0, prio_bucket_of(priority));
         large
     }
     #[inline(always)]
@@ -1345,7 +1303,6 @@ impl StreamQueues {
         let _ = self.ensure_inner(table);
         self.unlink_if_linked(table, slot);
     }
-    #[inline]
     pub(crate) fn set_priority(&mut self, table: &mut StreamTable, sid: u32, priority: StreamPriority) -> bool {
         let (new_prio, Some(slot)) = (StreamPriority::new(priority.urgency, priority.incremental), table.slot_of(sid)) else { return false };
         let e = table.get_slot_mut(slot);
@@ -1364,7 +1321,6 @@ impl StreamQueues {
         }
         true
     }
-    #[inline]
     pub(crate) fn set_data_ready(&mut self, table: &mut StreamTable, sid: u32, ready: bool) -> bool {
         let Some(slot) = table.slot_of(sid) else { return false };
         let e = table.get_slot_mut(slot);
@@ -1384,7 +1340,6 @@ impl StreamQueues {
             self.link_slot::<QUEUE_READY>(table, slot, b);
         }
     }
-    #[inline]
     pub(crate) fn on_reserved_local_opened_slot(&mut self, table: &mut StreamTable, slot: u32) {
         let e = table.get_slot(slot);
         let (writable, b, ready) = (e.is_writable(), e.prio_bucket(), e.is_data_ready());
@@ -1433,9 +1388,9 @@ impl StreamQueues {
             } else if was != now {
                 let (b, ready) = (e.prio_bucket(), e.is_data_ready());
                 if now {
-                    self.on_window_opened_slot(table, slot, b, ready);
+                    self.on_window_opened_slot(table, slot, b, ready)
                 } else {
-                    self.unlink_both_slots(table, slot, b);
+                    self.unlink_both_slots(table, slot, b)
                 }
             }
         }

@@ -26,7 +26,9 @@ Options:
   --iters <N>          Requests per worker (default: 200; 32 with --self-test unless overridden)
   --warmup <N>         Unmeasured warmup requests per worker (forwarded when specified)
   --concurrency <N>    Concurrent workers (default: 4; 2 with --self-test unless overridden)
-  --h2-in-flight <N>   Max concurrent HTTP/2 streams per worker (forwarded to e2e_bench & e2e_servers)
+  --h2-in-flight <N>   Max concurrent HTTP/2 (and default HTTP/3) streams per worker (forwarded to e2e_bench, e2e_servers & quiche)
+  --h3-in-flight <N>   Max concurrent HTTP/3 streams per worker (overrides --h2-in-flight for quiche)
+  --workload <LIST>    Comma-separated HTTP/3 workloads for quiche: all|h3-1rtt|h3-0rtt|h3-dgram|wt
   --server-threads <N> Server worker threads (forwarded to e2e_bench, e2e_servers & uWebSockets)
   --protocol <MODE>    Protocol suite for e2e_servers: h1, h2c, or all (default: h1)
   --target-rps <N>     Enable open-loop pacing at positive target RPS (forwarded to e2e_bench & e2e_servers)
@@ -120,7 +122,8 @@ run_uwebsockets_e2e() {
             make -C "${uws_src}/uSockets" WITH_LIBUV=0 WITH_OPENSSL=0 >&2 || true
         fi
         if [[ -z "${cxx}" || -z "${uws_src}" || ! -f "${uws_src}/src/App.h" || ! -f "${usockets_lib}" ]]; then
-            echo "[SKIP] uWebSockets live E2E server unavailable (missing C++20 compiler or pinned uWebSockets@${uws_sha:0:12} build under ${uws_src:-${CACHE_DIR}/src/uWebSockets}); refusing to substitute parser microbench" >&2
+            echo "[SKIP] uWebSockets live E2E server unavailable (missing C++20 compiler or pinned uWebSockets@${uws_sha:0:12}" \
+                "build under ${uws_src:-${CACHE_DIR}/src/uWebSockets}); refusing to substitute parser microbench" >&2
             return 0
         fi
         mkdir -p "$(dirname "${uws_bin}")"
@@ -204,7 +207,7 @@ run_uwebsockets_e2e() {
 }
 
 run_quiche_e2e() {
-    local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6" rustflags="${7:-}"
+    local iters="$1" warmup="$2" concurrency="$3" target_rps="$4" json_flag="$5" offline="$6" rustflags="${7:-}" h3_in_flight="${8:-}" workload="${9:-}"
     local quiche_bin="${QUICHE_E2E_BIN:-}"
     if [[ -z "${quiche_bin}" ]]; then
         for cand in \
@@ -235,7 +238,8 @@ run_quiche_e2e() {
             missing_deps+=("clang/cc")
         fi
         if [[ ${#missing_deps[@]} -gt 0 ]]; then
-            echo "[SKIP] quiche live HTTP/3 E2E server unavailable (missing BoringSSL build toolchain: ${missing_deps[*]}; set QUICHE_E2E_BIN to run live QUIC/H3 E2E); refusing to substitute frame/QPACK parser microbench" >&2
+            echo "[SKIP] quiche live HTTP/3 E2E server unavailable (missing BoringSSL build toolchain: ${missing_deps[*]};" \
+                "set QUICHE_E2E_BIN to run live QUIC/H3 E2E); refusing to substitute frame/QPACK parser microbench" >&2
             return 0
         fi
         if [[ ! -f "${QUICHE_E2E_DIR}/Cargo.toml" ]]; then
@@ -255,6 +259,8 @@ run_quiche_e2e() {
 
     local q_args=(--iters "${iters}" --concurrency "${concurrency}")
     [[ -n "${warmup}" ]] && q_args+=(--warmup "${warmup}")
+    [[ -n "${h3_in_flight}" ]] && q_args+=(--h3-in-flight "${h3_in_flight}")
+    [[ -n "${workload}" ]] && q_args+=(--workload "${workload}")
     [[ -n "${target_rps}" ]] && q_args+=(--target-rps "${target_rps}")
     [[ -n "${json_flag}" ]] && q_args+=("${json_flag}")
     "${quiche_bin}" "${q_args[@]}"
@@ -268,6 +274,8 @@ run_e2e_main() {
     local concurrency="4"
     local concurrency_set="0"
     local h2_in_flight=""
+    local h3_in_flight=""
+    local workload=""
     local server_threads=""
     local protocol=""
     local target_rps=""
@@ -289,6 +297,10 @@ run_e2e_main() {
             --concurrency=*) concurrency="${1#--concurrency=}"; concurrency_set="1"; shift ;;
             --h2-in-flight) h2_in_flight="${2:?missing value for --h2-in-flight}"; shift 2 ;;
             --h2-in-flight=*) h2_in_flight="${1#--h2-in-flight=}"; shift ;;
+            --h3-in-flight) h3_in_flight="${2:?missing value for --h3-in-flight}"; shift 2 ;;
+            --h3-in-flight=*) h3_in_flight="${1#--h3-in-flight=}"; shift ;;
+            --workload) workload="${2:?missing value for --workload}"; shift 2 ;;
+            --workload=*) workload="${1#--workload=}"; shift ;;
             --server-threads) server_threads="${2:?missing value for --server-threads}"; shift 2 ;;
             --server-threads=*) server_threads="${1#--server-threads=}"; shift ;;
             --protocol) protocol="${2:?missing value for --protocol}"; shift 2 ;;
@@ -330,6 +342,24 @@ run_e2e_main() {
         echo "error: --h2-in-flight must be a positive integer, got '${h2_in_flight}'" >&2
         return 2
     fi
+    if [[ -n "${h3_in_flight}" && ! "${h3_in_flight}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: --h3-in-flight must be a positive integer, got '${h3_in_flight}'" >&2
+        return 2
+    fi
+    if [[ -n "${workload}" ]]; then
+        local _wl_item=""
+        IFS=',' read -r -a _wl_items <<< "${workload}"
+        for _wl_item in "${_wl_items[@]}"; do
+            case "${_wl_item}" in
+                all|h3-1rtt|h3|h3-0rtt|0rtt|h3-dgram|dgram|wt|webtransport) ;;
+                *)
+                    echo "error: --workload contains unknown item '${_wl_item}' (expected all|h3-1rtt|h3-0rtt|h3-dgram|wt)" >&2
+                    return 2
+                    ;;
+            esac
+        done
+    fi
+    local quiche_in_flight="${h3_in_flight:-${h2_in_flight}}"
     if [[ -n "${server_threads}" && ! "${server_threads}" =~ ^[1-9][0-9]*$ ]]; then
         echo "error: --server-threads must be a positive integer, got '${server_threads}'" >&2
         return 2
@@ -386,7 +416,7 @@ run_e2e_main() {
         fi
 
         if [[ "${run_quiche}" -eq 1 ]]; then
-            run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}" "${rustflags}"
+            run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "" "${offline}" "${rustflags}" "${quiche_in_flight}" "${workload}"
         fi
         return 0
     fi
@@ -432,7 +462,7 @@ run_e2e_main() {
 
         if [[ "${run_quiche}" -eq 1 ]]; then
             local quiche_out="${json_tmp_dir}/04_quiche.json"
-            run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" > "${quiche_out}" || rc=$?
+            run_quiche_e2e "${ext_iters}" "${warmup}" "${ext_concurrency}" "${target_rps}" "${json_flag}" "${offline}" "${rustflags}" "${quiche_in_flight}" "${workload}" > "${quiche_out}" || rc=$?
             if [[ "${rc}" -ne 0 ]]; then
                 exit "${rc}"
             fi

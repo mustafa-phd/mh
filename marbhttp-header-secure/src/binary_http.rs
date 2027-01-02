@@ -1447,10 +1447,8 @@ fn write_http1_block<const TRUSTED: bool>(
                         }
                         host_pos = Some((nc_total + 6, val.len()));
                     }
-                    (6, b'e') if name == b"expect" => {
-                        if eq_ascii_ci_fast(val, b"100-continue") {
-                            expect_100 = true;
-                        }
+                    (6, b'e') if name == b"expect" && max_hosts != usize::MAX => {
+                        expect_100 |= crate::validate::validate_expect_value(val).map_err(BinaryHttpError::HeaderSecurity)?;
                     }
                     (14, b'c') if name == b"content-length" => {
                         bail_if!(forbid_cl, BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));

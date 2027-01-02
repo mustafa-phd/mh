@@ -1098,6 +1098,13 @@ pub mod quic_tls {
         }
     }
 
+    fn build_transport_config() -> Arc<quinn::TransportConfig> {
+        let mut transport = quinn::TransportConfig::default();
+        transport.datagram_receive_buffer_size(Some(65_536));
+        transport.datagram_send_buffer_size(65_536);
+        Arc::new(transport)
+    }
+
     pub fn build_server_config() -> Result<(ServerConfig, Vec<u8>), String> {
         let cert_der = test_cert_der()?;
         let key_der = decode_base64_standard(TEST_KEY_B64)?;
@@ -1108,8 +1115,12 @@ pub mod quic_tls {
             .with_single_cert(vec![CertificateDer::from(cert_der.clone())], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
             .map_err(|e| format!("tls cert/key: {e}"))?;
         tls_server.alpn_protocols = vec![b"h3".to_vec()];
+        tls_server.max_early_data_size = u32::MAX;
+        tls_server.ticketer = quinn::rustls::crypto::ring::Ticketer::new().map_err(|e| format!("tls ticketer: {e}"))?;
         let quic_srv = QuicServerConfig::try_from(tls_server).map_err(|e| format!("quic server config: {e}"))?;
-        Ok((ServerConfig::with_crypto(Arc::new(quic_srv)), cert_der))
+        let mut srv_cfg = ServerConfig::with_crypto(Arc::new(quic_srv));
+        srv_cfg.transport_config(build_transport_config());
+        Ok((srv_cfg, cert_der))
     }
 
     fn build_client_config_inner(expected: Option<Vec<u8>>) -> Result<ClientConfig, String> {
@@ -1120,7 +1131,10 @@ pub mod quic_tls {
             .with_custom_certificate_verifier(Arc::new(TestCertVerifier { expected }))
             .with_no_client_auth();
         tls_client.alpn_protocols = vec![b"h3".to_vec()];
-        Ok(ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_client).map_err(|e| format!("quic client config: {e}"))?)))
+        tls_client.enable_early_data = true;
+        let mut cli_cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_client).map_err(|e| format!("quic client config: {e}"))?));
+        cli_cfg.transport_config(build_transport_config());
+        Ok(cli_cfg)
     }
 
     pub fn build_pinned_client_config(cert_der: Vec<u8>) -> Result<ClientConfig, String> {

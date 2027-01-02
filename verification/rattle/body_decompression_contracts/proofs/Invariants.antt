@@ -2,6 +2,28 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.body_decompression_contracts.crate.given use
+    dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop-given,
+    dec_f10_brotli_dict_data_max_size_bytes_fsm_loop-given,
+    dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop-given,
+    dec_f10_transcode_action_updates_pref_fsm_loop-given,
+    dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop-given,
+    dec_f10_body_lib_decompression_budget_limits_fsm_loop-given,
+    dec_f10_body_io_refill_error_mapping_fsm_loop-given,
+    dec_f10_compression_dict_match_dest_raw_id_fsm_loop-given,
+    dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop-given,
+    dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop-given,
+    dec_f9_codec_from_header_outer_guarded_fsm_loop-given,
+    dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop-given,
+    dec_f9_zstd_frame_header_window_parse_fsm_loop-given,
+    dec_f9_codec_flush_impl_history_reset_fsm_loop-given,
+    dec_f9_transcode_accept_encoding_select_fsm_loop-given,
+    dec_f9_compression_dict_use_as_dict_match_fsm_loop-given,
+    dec_f8_zstd_decoder_bounded_window_fsm_loop-given,
+    dec_f8_zstd_dict_decoder_entropy_fsm_loop-given,
+    dec_f8_brotli_cl_lens_repeat_space_fsm_loop-given,
+    dec_f8_brotli_prefix_arena_mtf_decode_fsm_loop-given,
+    dec_f8_brotli_dict_transform_ferment_fsm_loop-given,
+    dec_f8_streaming_codec_bomb_ratio_guard_fsm_loop-given,
     dec_f7_zstd_window_log_bomb_guard_fsm_loop-given,
     dec_f7_zstd_formatted_dict_entropy_fsm_loop-given,
     dec_f7_zstd_xxh64_frame_checksum_fsm_loop-given,
@@ -902,5 +924,137 @@ dec_f7_multilayer_encoding_stack_fsm_loop = record {
 abbrev pub dec_f7_zstd_brotli_win_clamp_fsm_loop {𝓁} : dec_f7_zstd_brotli_win_clamp_fsm_loop-given {𝓁, _}
 dec_f7_zstd_brotli_win_clamp_fsm_loop = record {
   loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.primary ≤ now.cap_a) × (now.secondary ≤ now.cap_b);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f8_zstd_decoder_bounded_window_fsm_loop {𝓁} : dec_f8_zstd_decoder_bounded_window_fsm_loop-given {𝓁, _}
+dec_f8_zstd_decoder_bounded_window_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f8_zstd_dict_decoder_entropy_fsm_loop {𝓁} : dec_f8_zstd_dict_decoder_entropy_fsm_loop-given {𝓁, _}
+dec_f8_zstd_dict_decoder_entropy_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f8_brotli_cl_lens_repeat_space_fsm_loop {𝓁} : dec_f8_brotli_cl_lens_repeat_space_fsm_loop-given {𝓁, _}
+dec_f8_brotli_cl_lens_repeat_space_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f8_brotli_prefix_arena_mtf_decode_fsm_loop {𝓁} : dec_f8_brotli_prefix_arena_mtf_decode_fsm_loop-given {𝓁, _}
+dec_f8_brotli_prefix_arena_mtf_decode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f8_brotli_dict_transform_ferment_fsm_loop {𝓁} : dec_f8_brotli_dict_transform_ferment_fsm_loop-given {𝓁, _}
+dec_f8_brotli_dict_transform_ferment_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f8_streaming_codec_bomb_ratio_guard_fsm_loop {𝓁} : dec_f8_streaming_codec_bomb_ratio_guard_fsm_loop-given {𝓁, _}
+dec_f8_streaming_codec_bomb_ratio_guard_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop {𝓁} : dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop-given {𝓁, _}
+dec_f9_brotli_dec_inner_web8k_hot_path_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop {𝓁} : dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop-given {𝓁, _}
+dec_f9_zstd_inner_huff_table_web8k_decode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_codec_from_header_outer_guarded_fsm_loop {𝓁} : dec_f9_codec_from_header_outer_guarded_fsm_loop-given {𝓁, _}
+dec_f9_codec_from_header_outer_guarded_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop {𝓁} : dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop-given {𝓁, _}
+dec_f9_zstd_xxh64_stripe_fold_verify_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_zstd_frame_header_window_parse_fsm_loop {𝓁} : dec_f9_zstd_frame_header_window_parse_fsm_loop-given {𝓁, _}
+dec_f9_zstd_frame_header_window_parse_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_codec_flush_impl_history_reset_fsm_loop {𝓁} : dec_f9_codec_flush_impl_history_reset_fsm_loop-given {𝓁, _}
+dec_f9_codec_flush_impl_history_reset_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_transcode_accept_encoding_select_fsm_loop {𝓁} : dec_f9_transcode_accept_encoding_select_fsm_loop-given {𝓁, _}
+dec_f9_transcode_accept_encoding_select_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f9_compression_dict_use_as_dict_match_fsm_loop {𝓁} : dec_f9_compression_dict_use_as_dict_match_fsm_loop-given {𝓁, _}
+dec_f9_compression_dict_use_as_dict_match_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop {𝓁} : dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop-given {𝓁, _}
+dec_f10_zstd_seq_tables_of_log_skippable_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_brotli_dict_data_max_size_bytes_fsm_loop {𝓁} : dec_f10_brotli_dict_data_max_size_bytes_fsm_loop-given {𝓁, _}
+dec_f10_brotli_dict_data_max_size_bytes_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop {𝓁} : dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop-given {𝓁, _}
+dec_f10_codec_all_bits_gzip_br_negotiation_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_transcode_action_updates_pref_fsm_loop {𝓁} : dec_f10_transcode_action_updates_pref_fsm_loop-given {𝓁, _}
+dec_f10_transcode_action_updates_pref_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop {𝓁} : dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop-given {𝓁, _}
+dec_f10_header_secure_codec_prefixed_int_encode_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_body_lib_decompression_budget_limits_fsm_loop {𝓁} : dec_f10_body_lib_decompression_budget_limits_fsm_loop-given {𝓁, _}
+dec_f10_body_lib_decompression_budget_limits_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.win ≤ now.max_window) × (now.items ≤ now.max_items);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_body_io_refill_error_mapping_fsm_loop {𝓁} : dec_f10_body_io_refill_error_mapping_fsm_loop-given {𝓁, _}
+dec_f10_body_io_refill_error_mapping_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.bytes ≤ now.max_bytes) × (now.entries ≤ now.max_entries);
+  loop-i-measure = λ now. length now.ops - now.i;
+}
+
+abbrev pub dec_f10_compression_dict_match_dest_raw_id_fsm_loop {𝓁} : dec_f10_compression_dict_match_dest_raw_id_fsm_loop-given {𝓁, _}
+dec_f10_compression_dict_match_dest_raw_id_fsm_loop = record {
+  loop-i = λ now. (now.n ≡ length now.ops.now) × (now.i ≤ now.n) × (now.used ≤ now.max_bytes) × (now.items ≤ now.max_items);
   loop-i-measure = λ now. length now.ops - now.i;
 }

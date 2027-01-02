@@ -35,20 +35,21 @@ usage() {
 Usage: scripts/perf_stat_gate.sh [options]
 
 Runs local Linux `perf stat` hardware-counter regression checks across hot
-marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`, `framingbench`, `e2e_bench`)
+marbhttp benchmark binaries (`allbench`, `bodybench`, `h2bench`, `h3bench`, `framingbench`, `e2e_bench`, `httpbin_mh`)
 using deterministic fixed-iteration workloads (`--iters N`) and normalizes
 counters per operation (`cycles_per_op`, `instructions_per_op`, misses/op).
 
 Builds with `-C target-cpu=native` unless `RUSTFLAGS` already specifies
-`target-cpu=` or `target-feature=`.
+`target-cpu=` or `target-feature=`, and enables `--features h3-quic`
+automatically whenever `h3bench` or `e2e_bench` is selected.
 
 Counters collected:
   cycles, instructions, derived IPC (instructions / cycles),
   L1-dcache-load-misses, branch-misses, LLC-load-misses (raw + per-op)
 
 Options:
-  --bins <csv>                      Comma-separated subset of allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench
-                                    (default: allbench,bodybench,h2bench,h3bench,framingbench).
+  --bins <csv>                      Comma-separated subset of allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench,httpbin_mh
+                                    (default: allbench,bodybench,h2bench,h3bench,framingbench,e2e_bench).
   --iters <N>                       Fixed iterations per workload passed to each binary (default: 10000).
   --save-baseline <path>            Write measured hardware counters as deterministic JSON.
   --compare-baseline <path>         Compare measured per-op counters against JSON baseline at <path>.
@@ -404,7 +405,18 @@ run_self_test() {
 
     local st_dir
     st_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_perf_stat_selftest.XXXXXX")"
-    trap 'rm -rf "$st_dir"' RETURN
+    trap 'rm -rf "${st_dir:-}"' EXIT INT TERM RETURN
+    # Verify DEFAULT_BINS includes e2e_bench and gate_bench_feature_args enables h3-quic for H3 targets.
+    case ",${DEFAULT_BINS}," in
+        *,e2e_bench,*) ;;
+        *) echo "[perf-stat] SELF-TEST FAIL: DEFAULT_BINS missing e2e_bench: $DEFAULT_BINS" >&2; return 1 ;;
+    esac
+    gate_bench_feature_args allbench bodybench
+    [ "${#GATE_FEATURE_ARGS[@]}" -eq 0 ] || { echo "[perf-stat] SELF-TEST FAIL: unexpected h3-quic for non-H3 bins" >&2; return 1; }
+    gate_bench_feature_args h3bench
+    [ "${GATE_FEATURE_ARGS[*]}" = "--features h3-quic" ] || { echo "[perf-stat] SELF-TEST FAIL: missing h3-quic for h3bench" >&2; return 1; }
+    gate_bench_feature_args e2e_bench
+    [ "${GATE_FEATURE_ARGS[*]}" = "--features h3-quic" ] || { echo "[perf-stat] SELF-TEST FAIL: missing h3-quic for e2e_bench" >&2; return 1; }
     # Simulate `perf stat -r 3` concatenated JSON output and verify workload count is NOT inflated.
     cat > "${st_dir}/allbench.json" <<'EOF'
 {"binary":"allbench","schema_version":1,"results":[{"key":"a","payload_bytes":10,"ns_per_iter":10.0,"role":"gated"},{"key":"b","payload_bytes":20,"ns_per_iter":20.0,"role":"gated"}]}
@@ -483,9 +495,10 @@ PY
             _PERF_GATE_SELFTEST_CHILD=1 bash "$0" $bad_args --self-test >/dev/null 2>&1 || bad_rc=$?
             [ "$bad_rc" -eq 2 ] || { echo "[perf-stat] SELF-TEST FAIL: expected exit 2 for '$bad_args', got $bad_rc" >&2; return 1; }
         done
-        # Verify --json and --bins e2e_bench flags are accepted on CLI.
+        # Verify --json, --bins e2e_bench, and --bins httpbin_mh flags are accepted on CLI.
         _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --json --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --json --self-test failed" >&2; return 1; }
         _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --bins e2e_bench --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --bins e2e_bench --self-test failed" >&2; return 1; }
+        _PERF_GATE_SELFTEST_CHILD=1 bash "$0" --bins httpbin_mh --self-test >/dev/null 2>&1 || { echo "[perf-stat] SELF-TEST FAIL: --bins httpbin_mh --self-test failed" >&2; return 1; }
     fi
     # Verify e2e_bench JSON (`benchmarks` array) workload & concurrent request count extraction works cleanly.
     cat > "${st_dir}/e2e_bench.json" <<'EOF'
@@ -578,12 +591,16 @@ PY
     exit 0
 fi
 
+gate_bench_feature_args "${BINS[@]}"
 BUILD_ARGS=(build --release -p bench --target-dir "$TARGET_DIR")
+if [ "${#GATE_FEATURE_ARGS[@]}" -gt 0 ]; then
+    BUILD_ARGS+=("${GATE_FEATURE_ARGS[@]}")
+fi
 for b in "${BINS[@]}"; do
     BUILD_ARGS+=(--bin "$b")
 done
 NATIVE_RUSTFLAGS="$(gate_native_rustflags "${RUSTFLAGS:-}")"
-log_msg "[perf-stat] Building release benchmark binaries (${BINS_CSV}, RUSTFLAGS=\"${NATIVE_RUSTFLAGS}\")..."
+log_msg "[perf-stat] Building release benchmark binaries (${BINS_CSV}, features=\"${GATE_FEATURE_ARGS[*]:-default}\", RUSTFLAGS=\"${NATIVE_RUSTFLAGS}\")..."
 if [ "$EMIT_JSON" -eq 1 ]; then
     RUSTFLAGS="$NATIVE_RUSTFLAGS" cargo "${BUILD_ARGS[@]}" >&2
 else
@@ -591,7 +608,7 @@ else
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mh_perf_stat.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
 for b in "${BINS[@]}"; do
     BIN_PATH="${TARGET_DIR}/release/${b}"
@@ -602,7 +619,11 @@ for b in "${BINS[@]}"; do
     CSV_OUT="${TMP_DIR}/${b}.csv"
     JSON_OUT="${TMP_DIR}/${b}.json"
     log_msg "[perf-stat] Measuring ${b} (iters=${ITERS}, repeat=${REPEAT}, events=${EVENTS})..."
-    perf stat -r "$REPEAT" -x , -e "$EVENTS" -o "$CSV_OUT" -- "$BIN_PATH" --json --iters "$ITERS" > "$JSON_OUT"
+    if [ "$b" = "httpbin_mh" ]; then
+        gate_run_httpbin_workload "$BIN_PATH" "$ITERS" "$JSON_OUT" "$CSV_OUT" "$EVENTS"
+    else
+        perf stat -r "$REPEAT" -x , -e "$EVENTS" -o "$CSV_OUT" -- "$BIN_PATH" --json --iters "$ITERS" > "$JSON_OUT"
+    fi
 done
 
 analyze_perf_results "$TMP_DIR" "$BINS_CSV" "$ITERS" "$SAVE_BASELINE" "$COMPARE_BASELINE" \
