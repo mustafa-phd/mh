@@ -91,6 +91,7 @@ mod validate;
 pub mod websocket;
 #[cfg(feature = "proto-h2-h3")]
 pub mod webtransport;
+pub use _swar::seed_intmap_entropy;
 #[cfg(feature = "alloc")]
 pub use altsvc::{AltSvcCache, AltSvcCacheConfig, CachedAltSvc, OriginKey, OriginKeyRef};
 pub use binary_http::RequestMethod;
@@ -666,6 +667,46 @@ pub mod _swar {
             (0, 0)
         };
         super::wymix(super::wymix(a ^ h, b ^ K1) ^ (len as u64).wrapping_mul(K0), K0 ^ seed)
+    }
+    /// Mixes caller-supplied CSPRNG/TRNG entropy into the global internal hash-table seed state.
+    ///
+    /// Under the default `std` feature, `marbhttp-header-secure` automatically seeds internal
+    /// open-addressed hash tables from OS-backed `std::collections::hash_map::RandomState`.
+    /// In `#![no_std]` deployments without ASLR (such as bare-metal or embedded targets),
+    /// fallback seeding relies only on stack/static addresses and an atomic counter, which may
+    /// be predictable across boots. Call this function once during startup (and optionally again
+    /// to re-seed) with 64 bits of hardware TRNG or CSPRNG entropy before parsing untrusted HTTP
+    /// traffic to harden internal lookup tables against HashDoS key-prediction attacks.
+    ///
+    /// Multiple calls atomically mix additional entropy into the existing state via `splitmix64`
+    /// without discarding previously mixed entropy or OS entropy.
+    ///
+    /// ```
+    /// marbhttp_header_secure::seed_intmap_entropy(0x0123_4567_89ab_cdef);
+    /// ```
+    #[cold]
+    #[inline(never)]
+    pub fn seed_intmap_entropy(entropy: u64) {
+        use core::sync::atomic::Ordering;
+        let mixed = splitmix64(entropy ^ 0x9e37_79b9_7f4a_7c15);
+        #[cfg(feature = "std")]
+        let os_mix = {
+            use core::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(mixed);
+            h.finish()
+        };
+        #[cfg(not(feature = "std"))]
+        let os_mix = 0u64;
+        let mut prev = INTMAP_SEED.load(Ordering::Relaxed);
+        loop {
+            let base = if prev == 0 { os_mix } else { prev };
+            let next = splitmix64(base ^ mixed) | 1;
+            match INTMAP_SEED.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
     }
     /// Returns a fresh per-instance randomized hash seed for open-addressed tables.
     #[doc(hidden)]

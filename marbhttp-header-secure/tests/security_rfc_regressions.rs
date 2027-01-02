@@ -318,3 +318,63 @@ fn rfc9651_display_string_canonicalization_and_validation() {
         assert_eq!(BareItem::DisplayString(bad).encode(&mut sink), Err(SfvError::InvalidValue), "encode bad={bad:?}");
     }
 }
+
+#[test]
+fn seed_intmap_entropy_mixes_entropy_and_preserves_odd_nonzero_seeds() {
+    use marbhttp_header_secure::{_swar, seed_intmap_entropy};
+    let s0 = _swar::next_intmap_seed();
+    assert_ne!(s0, 0);
+    assert_eq!(s0 & 1, 1);
+    seed_intmap_entropy(0x0123_4567_89ab_cdef);
+    let s1 = _swar::next_intmap_seed();
+    seed_intmap_entropy(0xfedc_ba98_7654_3210);
+    let s2 = _swar::next_intmap_seed();
+    seed_intmap_entropy(0);
+    let s3 = _swar::next_intmap_seed();
+    for s in [s1, s2, s3] {
+        assert_ne!(s, 0);
+        assert_eq!(s & 1, 1);
+    }
+    assert_ne!(s0, s1);
+    assert_ne!(s1, s2);
+    assert_ne!(s2, s3);
+}
+
+#[test]
+fn rfc9651_empty_binary_and_decimal_serialization_edge_cases() {
+    let empty_bin = parse_item(b"::").expect("empty RFC 9651 byte sequence must parse");
+    assert_eq!(empty_bin.bare, BareItem::ByteSequence(b""));
+    let mut buf = [0u8; 64];
+    let mut sink = SliceSink::new(&mut buf);
+    encode_item(empty_bin.bare, &[], &mut sink).expect("encode empty byte sequence");
+    assert_eq!(sink.as_slice(), b"::");
+
+    let dec_cases: &[(i64, &[u8])] =
+        &[(0, b"0.0"), (502, b"0.502"), (-502, b"-0.502"), (504, b"0.504"), (2000, b"2.0"), (10_000, b"10.0"), (999_999_999_999_999, b"999999999999.999"), (-999_999_999_999_999, b"-999999999999.999")];
+    for &(scaled, expected) in dec_cases {
+        let mut s = SliceSink::new(&mut buf);
+        encode_item(BareItem::Decimal(scaled), &[], &mut s).expect("encode valid decimal");
+        assert_eq!(s.as_slice(), expected);
+    }
+    let mut s = SliceSink::new(&mut buf);
+    assert_eq!(encode_item(BareItem::Decimal(1_000_000_000_000_000), &[], &mut s), Err(SfvError::NumberOutOfRange));
+    let mut s = SliceSink::new(&mut buf);
+    assert_eq!(encode_item(BareItem::Decimal(-1_000_000_000_000_000), &[], &mut s), Err(SfvError::NumberOutOfRange));
+}
+
+#[test]
+fn rfc9110_unsatisfiable_byte_ranges_and_media_type_tchar_params() {
+    use marbhttp_header_secure::media::parse_media_type;
+    use marbhttp_header_secure::range::{parse_byte_ranges_into, resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange};
+
+    let mut specs = [ByteRangeSpec::From(0); 4];
+    let mut resolved = [ResolvedByteRange { start: 0, end: 0 }; 4];
+    for raw in [b"bytes=13-".as_slice(), b"bytes=100000-"] {
+        let n = parse_byte_ranges_into(raw, &mut specs).expect("syntactically valid byte range");
+        assert_eq!(resolve_byte_ranges(&specs[..n], 13, &mut resolved), Ok(0));
+    }
+    for bad_mt in [b"x/x;(=x;bonus=x".as_slice(), b"x/x;x=(;bonus=x", b"text/html;charset=gbk(", b"text/html;a]=bar;b[=bar;c=bar"] {
+        assert!(parse_media_type(bad_mt).is_err(), "non-tchar parameter must be rejected: {bad_mt:?}");
+    }
+    assert!(parse_media_type(b"text/html; charset=utf-8").is_ok());
+}

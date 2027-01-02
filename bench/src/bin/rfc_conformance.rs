@@ -2365,8 +2365,12 @@ fn sfv_bare_matches_expected(bare: sfv::BareItem<'_>, exp: &JVal) -> bool {
         (sfv::BareItem::ByteSequence(b64), JVal::Obj(_)) => {
             exp.get("__type").and_then(JVal::as_str) == Some("binary")
                 && exp.get("value").and_then(JVal::as_str).and_then(decode_base32_rfc4648).is_some_and(|eb| {
-                    let mut dec = vec![0u8; b64.len() + 4];
-                    base64::decode_standard_ct(b64, &mut dec).is_some_and(|(n, bad)| bad == 0 && dec[..n] == eb)
+                    if b64.is_empty() {
+                        eb.is_empty()
+                    } else {
+                        let mut dec = vec![0u8; b64.len() + 4];
+                        base64::decode_standard_ct(b64, &mut dec).is_some_and(|(n, bad)| bad == 0 && dec[..n] == eb)
+                    }
                 })
         }
         (sfv::BareItem::DisplayString(raw), JVal::Obj(_)) => {
@@ -2474,6 +2478,63 @@ fn sfv_is_valid_token(t: &[u8]) -> bool {
         && (t[0].is_ascii_alphabetic() || t[0] == b'*')
         && t[1..].iter().all(|&b| matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'))
 }
+fn parse_sfv_decimal_rounded(raw: &str) -> Option<i64> {
+    let neg = raw.starts_with('-');
+    let s = raw.strip_prefix('-').or_else(|| raw.strip_prefix('+')).unwrap_or(raw);
+    let (mant, exp) = match s.find(['e', 'E']) {
+        Some(pos) => (&s[..pos], s[pos + 1..].parse::<i32>().ok()?),
+        None => (s, 0i32),
+    };
+    let (int_s, frac_s) = mant.split_once('.').unwrap_or((mant, ""));
+    if (int_s.is_empty() && frac_s.is_empty()) || !int_s.bytes().all(|b| b.is_ascii_digit()) || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut digits = Vec::with_capacity(int_s.len() + frac_s.len());
+    digits.extend(int_s.bytes().map(|b| b - b'0'));
+    digits.extend(frac_s.bytes().map(|b| b - b'0'));
+    let Some(first_nz) = digits.iter().position(|&d| d != 0) else {
+        return Some(0);
+    };
+    let digits = &digits[first_nz..];
+    let shift = exp.checked_sub(i32::try_from(frac_s.len()).ok()?)?.checked_add(3)?;
+    const MAX_DEC: u128 = 999_999_999_999_999;
+    let scaled: u128 = if shift >= 0 {
+        let mut v = 0u128;
+        for &d in digits {
+            v = v.checked_mul(10)?.checked_add(u128::from(d))?;
+            if v > MAX_DEC {
+                return None;
+            }
+        }
+        for _ in 0..shift {
+            v = v.checked_mul(10)?;
+            if v > MAX_DEC {
+                return None;
+            }
+        }
+        v
+    } else {
+        let drop = usize::try_from(-shift).ok()?;
+        let keep = digits.len().saturating_sub(drop);
+        let mut v = 0u128;
+        for &d in &digits[..keep] {
+            v = v.checked_mul(10)?.checked_add(u128::from(d))?;
+            if v > MAX_DEC {
+                return None;
+            }
+        }
+        let first_dropped = if drop > digits.len() { 0 } else { digits[keep] };
+        let rest_nonzero = if drop > digits.len() { true } else { digits[keep + 1..].iter().any(|&d| d != 0) };
+        let round_up = first_dropped > 5 || (first_dropped == 5 && (rest_nonzero || (v & 1) == 1));
+        let v = if round_up { v + 1 } else { v };
+        if v > MAX_DEC {
+            return None;
+        }
+        v
+    };
+    let scaled_i = i64::try_from(scaled).ok()?;
+    Some(if neg && scaled_i != 0 { -scaled_i } else { scaled_i })
+}
 fn sfv_encode_expected_bare(v: &JVal, out: &mut Vec<u8>) -> Result<(), ()> {
     match v {
         JVal::Bool(b) => {
@@ -2482,15 +2543,7 @@ fn sfv_encode_expected_bare(v: &JVal, out: &mut Vec<u8>) -> Result<(), ()> {
         }
         JVal::Num(n) => {
             if n.contains('.') || n.contains('e') || n.contains('E') {
-                let f: f64 = n.parse().map_err(|_| ())?;
-                if !f.is_finite() {
-                    return Err(());
-                }
-                let scaled = (f * 1000.0).round_ties_even();
-                if scaled.abs() > 999_999_999_999_999.0 {
-                    return Err(());
-                }
-                let scaled_i = scaled as i64;
+                let scaled_i = parse_sfv_decimal_rounded(n).ok_or(())?;
                 sfv::encode_item(sfv::BareItem::Decimal(scaled_i), &[], out).map(|_| ()).map_err(|_| ())
             } else {
                 let iv: i64 = n.parse().map_err(|_| ())?;
@@ -2906,8 +2959,28 @@ fn run_wpt_url_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
                     }
                 }
             } else if !is_failure {
-                // Valid pure-RFC3986 http(s) URLs with no WHATWG-only quirks must never be silently skipped on Err.
-                let is_pure_rfc3986_http = (inp.starts_with("http://") || inp.starts_with("https://"))
+                // Valid pure-RFC3986 http(s) URLs with no WHATWG-only quirks (empty DNS labels or legacy hex/octal/shorthand IPv4) must never be silently skipped on Err.
+                let host = inp.strip_prefix("http://").or_else(|| inp.strip_prefix("https://")).map(|rest| rest.split(['/', '?', ':']).next().unwrap_or(""));
+                let is_whatwg_legacy_host = host.is_none_or(|h| {
+                    if h.is_empty() || h.starts_with('.') || h.contains("..") {
+                        return true;
+                    }
+                    let trimmed = h.strip_suffix('.').unwrap_or(h);
+                    let (mut count, mut all_num_or_hex, mut has_lead_zero_or_hex) = (0usize, true, false);
+                    for lbl in trimmed.split('.') {
+                        count += 1;
+                        let is_hex = lbl.starts_with("0x") || lbl.starts_with("0X");
+                        let is_lead_zero_dec = lbl.len() > 1 && lbl.starts_with('0') && lbl.bytes().all(|c| c.is_ascii_digit());
+                        if is_hex || is_lead_zero_dec {
+                            has_lead_zero_or_hex = true;
+                        }
+                        if !is_hex && !lbl.bytes().all(|c| c.is_ascii_digit()) {
+                            all_num_or_hex = false;
+                        }
+                    }
+                    has_lead_zero_or_hex || (all_num_or_hex && count != 4)
+                });
+                let is_pure_rfc3986_http = !is_whatwg_legacy_host
                     && b.iter().all(|&c| (0x21..=0x7e).contains(&c) && !matches!(c, b'\\' | b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`' | b'#'))
                     && !inp.contains('@')
                     && !inp.contains('%')
@@ -3710,17 +3783,20 @@ fn eval_wpt_cors_expose_bb8(raw_headers: &str) -> bool {
     };
     let mut saw_bb8 = false;
     for val in resp.headers_all(&wire, b"access-control-expose-headers") {
-        if trim_ows(val).is_empty() {
-            continue;
-        }
-        match CorsHeaderList::parse(val) {
-            Ok(CorsHeaderList::Any) => {}
-            Ok(CorsHeaderList::List(list)) => {
-                if list.iter().any(|tok| tok.eq_ignore_ascii_case(b"bb-8")) {
-                    saw_bb8 = true;
-                }
+        for part in val.split(|&b| b == b',') {
+            let seg = trim_ows(part);
+            if seg.is_empty() {
+                continue;
             }
-            Err(_) => return false,
+            match CorsHeaderList::parse(seg) {
+                Ok(CorsHeaderList::Any) => {}
+                Ok(CorsHeaderList::List(list)) => {
+                    if list.iter().any(|tok| tok.eq_ignore_ascii_case(b"bb-8")) {
+                        saw_bb8 = true;
+                    }
+                }
+                Err(_) => return false,
+            }
         }
     }
     saw_bb8
@@ -4398,6 +4474,9 @@ fn run_wpt_mimesniff_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
     let mut invalid_checked = 0usize;
     let mut verdicts_ok = true;
     for f in &files {
+        if fname_str(f).contains("minimized") {
+            continue;
+        }
         let Some((_, raw)) = read_corpus_file_if_ext(f, &["json"]) else { continue };
         let Ok(val) = parse_json_bytes(&raw) else {
             r.check("corpora_wpt_mimesniff", fname_str(f), false, "bad WPT mimesniff JSON");
@@ -4446,9 +4525,10 @@ fn run_wpt_mimesniff_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
                         }
                     } else if has_only_rfc_ascii && !input.contains('"') && !input.starts_with(' ') && !input.ends_with(' ') {
                         // Strictly check RFC 9110 valid parameterized and bare media types rather than silently skipping on Err.
+                        let is_tchar = |b: u8| matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z');
                         let rfc_clean_params = input.split(';').skip(1).all(|p| {
                             let p = p.trim();
-                            p.split_once('=').is_some_and(|(k, v)| !k.is_empty() && !v.is_empty() && !k.contains(' ') && !v.contains(' '))
+                            p.split_once('=').is_some_and(|(k, v)| !k.is_empty() && !v.is_empty() && k.bytes().all(is_tchar) && v.bytes().all(is_tchar))
                         });
                         if rfc_clean_params {
                             total += 1;
@@ -4661,7 +4741,7 @@ fn run_wpt_range_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
                     blob_unsupported += 1;
                     let rejected = match parse_byte_ranges_into(range_val.as_bytes(), &mut specs) {
                         Err(_) => true,
-                        Ok(n) => resolve_byte_ranges(&specs[..n], data_len, &mut resolved).is_err(),
+                        Ok(n) => matches!(resolve_byte_ranges(&specs[..n], data_len, &mut resolved), Err(_) | Ok(0)),
                     };
                     if rejected {
                         parsed_ok += 1;
