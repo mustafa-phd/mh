@@ -618,7 +618,7 @@ mod linux_transport {
         }
     }
 
-    use bench::epoll_util::{bind_reuseport_listener, Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
+    use bench::epoll_util::{bind_reuseport_listener, ConnSlab, Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
     use marbhttp_header::span::{parse_response_secure_default, Response as SpanResp, SecureResponseStatus};
     use std::collections::VecDeque;
 
@@ -910,8 +910,7 @@ mod linux_transport {
         if ep.add(lfd, EPOLLIN, 0).is_err() {
             return;
         }
-        let mut conns: HashMap<u64, (C, bool)> = HashMap::with_capacity(64);
-        let mut next_token = 1u64;
+        let mut conns: ConnSlab<(C, bool)> = ConnSlab::with_capacity(64);
         let mut events = [EpollEvent { events: 0, data: 0 }; 64];
 
         while stop.as_ref().is_none_or(|s| !s.load(Ordering::Acquire)) {
@@ -936,10 +935,9 @@ mod linux_transport {
                                 if want_w {
                                     mask |= EPOLLOUT;
                                 }
-                                let id = next_token;
-                                next_token = next_token.wrapping_add(1).max(1);
-                                if ep.add(cfd, mask, id).is_ok() {
-                                    conns.insert(id, (conn, want_w));
+                                let id = conns.insert((conn, want_w));
+                                if ep.add(cfd, mask, id).is_err() {
+                                    conns.remove(id);
                                 }
                             }
                             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -952,7 +950,7 @@ mod linux_transport {
                 let mut alive = true;
                 let mut update_mask: Option<(RawFd, bool)> = None;
                 let mut dead_fd: Option<RawFd> = None;
-                if let Some((conn, prev_want_w)) = conns.get_mut(&tok) {
+                if let Some((conn, prev_want_w)) = conns.get_mut(tok) {
                     let ev_bits = ev.events;
                     if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
                         alive = false;
@@ -977,7 +975,7 @@ mod linux_transport {
                     if let Some(fd) = dead_fd {
                         ep.del(fd);
                     }
-                    conns.remove(&tok);
+                    conns.remove(tok);
                 } else if let Some((fd, want_w)) = update_mask {
                     let mut mask = EPOLLIN | EPOLLRDHUP;
                     if want_w {
@@ -985,7 +983,7 @@ mod linux_transport {
                     }
                     if ep.modify(fd, mask, tok).is_err() {
                         ep.del(fd);
-                        conns.remove(&tok);
+                        conns.remove(tok);
                     }
                 }
             }
@@ -1048,9 +1046,11 @@ mod linux_transport {
         in_flight_up: Option<u64>,
     }
 
+    const UPSTREAM_TOKEN_BIT: u64 = 1u64 << 63;
+
     struct ProxyUpstream {
         stream: TcpStream,
-        client_tok: u64,
+        client_tok: Option<u64>,
         wbuf: Vec<u8>,
         woff: usize,
         rbuf: Vec<u8>,
@@ -1059,7 +1059,7 @@ mod linux_transport {
         want_w: bool,
     }
 
-    fn parse_complete_upstream_body<'a>(buf: &'a [u8], resp: &mut SpanResp) -> Result<Option<(&'a [u8], usize)>, ()> {
+    fn parse_complete_upstream_body(buf: &[u8], resp: &mut SpanResp) -> Result<Option<(usize, usize, usize)>, ()> {
         match parse_response_secure_default(buf, resp) {
             Ok(SecureResponseStatus::Complete(out)) => {
                 let cl = out.content_length.unwrap_or(0) as usize;
@@ -1067,7 +1067,7 @@ mod linux_transport {
                 if buf.len() < total {
                     Ok(None)
                 } else {
-                    Ok(Some((&buf[out.consumed..total], total)))
+                    Ok(Some((out.consumed, total, total)))
                 }
             }
             Ok(SecureResponseStatus::Partial) => Ok(None),
@@ -1083,59 +1083,79 @@ mod linux_transport {
         if ep.add(listener.as_raw_fd(), EPOLLIN, 0).is_err() {
             return;
         }
-        let mut clients: HashMap<u64, ProxyClient> = HashMap::with_capacity(64);
-        let mut upstreams: HashMap<u64, ProxyUpstream> = HashMap::with_capacity(64);
-        let mut idle_upstreams: Vec<TcpStream> = Vec::with_capacity(32);
-        let mut next_pair = 1u64;
+        let mut clients: ConnSlab<ProxyClient> = ConnSlab::with_capacity(64);
+        let mut upstreams: ConnSlab<ProxyUpstream> = ConnSlab::with_capacity(64);
+        let mut idle_upstreams: Vec<u64> = Vec::with_capacity(32);
+        let mut free_req_bufs: Vec<Vec<u8>> = Vec::with_capacity(32);
         let mut events = [EpollEvent { events: 0, data: 0 }; 64];
 
-        let start_next_upstream = |cli_tok: u64, cli: &mut ProxyClient, upstreams: &mut HashMap<u64, ProxyUpstream>, idle_upstreams: &mut Vec<TcpStream>, next_pair: &mut u64| -> bool {
+        let start_next_upstream = |cli_tok: u64, cli: &mut ProxyClient, upstreams: &mut ConnSlab<ProxyUpstream>, idle_upstreams: &mut Vec<u64>, free_req_bufs: &mut Vec<Vec<u8>>| -> bool {
             if cli.in_flight_up.is_some() {
                 return true;
             }
-            let Some(fwd_req) = cli.pending_reqs.pop_front() else {
+            let Some(mut fwd_req) = cli.pending_reqs.pop_front() else {
                 return true;
             };
-            let mut stream = match idle_upstreams.pop() {
-                Some(s) => s,
-                None => match TcpStream::connect(up_addr) {
-                    Ok(s) => {
-                        let _ = s.set_nodelay(true);
-                        if s.set_nonblocking(true).is_err() {
-                            return false;
+            // Fast path: reuse an already-registered idle upstream socket with zero epoll_ctl or heap churn.
+            while let Some(up_tok) = idle_upstreams.pop() {
+                let Some(up) = upstreams.get_mut(up_tok) else {
+                    continue;
+                };
+                up.wbuf.clear();
+                std::mem::swap(&mut up.wbuf, &mut fwd_req);
+                up.woff = 0;
+                up.filled = 0;
+                if flush_nonblocking(&mut up.stream, &mut up.wbuf, &mut up.woff) {
+                    let want_w = up.woff < up.wbuf.len();
+                    let mod_ok = if want_w != up.want_w {
+                        up.want_w = want_w;
+                        let mut mask = EPOLLIN | EPOLLRDHUP;
+                        if want_w {
+                            mask |= EPOLLOUT;
                         }
-                        s
+                        ep.modify(up.stream.as_raw_fd(), mask, up_tok | UPSTREAM_TOKEN_BIT).is_ok()
+                    } else {
+                        true
+                    };
+                    if mod_ok {
+                        up.client_tok = Some(cli_tok);
+                        cli.in_flight_up = Some(up_tok);
+                        if free_req_bufs.len() < 64 {
+                            free_req_bufs.push(fwd_req);
+                        }
+                        return true;
                     }
-                    Err(_) => return false,
-                },
-            };
-            let mut woff = 0usize;
-            let mut wbuf = fwd_req;
-            if !flush_nonblocking(&mut stream, &mut wbuf, &mut woff) {
-                // Reconnect once if a pooled idle upstream was closed by origin.
-                let Ok(fresh) = TcpStream::connect(up_addr) else { return false };
-                let _ = fresh.set_nodelay(true);
-                if fresh.set_nonblocking(true).is_err() {
-                    return false;
                 }
-                stream = fresh;
-                woff = 0;
-                if !flush_nonblocking(&mut stream, &mut wbuf, &mut woff) {
-                    return false;
-                }
+                // Pooled idle upstream was closed by origin; recover request bytes and evict stale socket.
+                std::mem::swap(&mut up.wbuf, &mut fwd_req);
+                let fd = up.stream.as_raw_fd();
+                ep.del(fd);
+                upstreams.remove(up_tok);
             }
-            let want_w = woff < wbuf.len();
-            let up_tok = (*next_pair << 1) | 1;
-            *next_pair = next_pair.wrapping_add(1).max(1);
+            // Slow path: dial a fresh upstream socket and register it once in epoll.
+            let Ok(mut stream) = TcpStream::connect(up_addr) else {
+                return false;
+            };
+            let _ = stream.set_nodelay(true);
+            if stream.set_nonblocking(true).is_err() {
+                return false;
+            }
+            let mut woff = 0usize;
+            if !flush_nonblocking(&mut stream, &mut fwd_req, &mut woff) {
+                return false;
+            }
+            let want_w = woff < fwd_req.len();
+            let fd = stream.as_raw_fd();
             let mut mask = EPOLLIN | EPOLLRDHUP;
             if want_w {
                 mask |= EPOLLOUT;
             }
-            if ep.add(stream.as_raw_fd(), mask, up_tok).is_err() {
+            let up_tok = upstreams.insert(ProxyUpstream { stream, client_tok: Some(cli_tok), wbuf: fwd_req, woff, rbuf: vec![0u8; 2048], filled: 0, resp: SpanResp::default(), want_w });
+            if ep.add(fd, mask, up_tok | UPSTREAM_TOKEN_BIT).is_err() {
+                upstreams.remove(up_tok);
                 return false;
             }
             cli.in_flight_up = Some(up_tok);
-            upstreams.insert(up_tok, ProxyUpstream { stream, client_tok: cli_tok, wbuf, woff, rbuf: vec![0u8; 2048], filled: 0, resp: SpanResp::default(), want_w });
             true
         };
 
@@ -1154,24 +1174,21 @@ mod linux_transport {
                                 if st.set_nonblocking(true).is_err() {
                                     continue;
                                 }
-                                let cli_tok = next_pair << 1;
-                                next_pair = next_pair.wrapping_add(1).max(1);
-                                if ep.add(st.as_raw_fd(), EPOLLIN | EPOLLRDHUP, cli_tok).is_ok() {
-                                    clients.insert(
-                                        cli_tok,
-                                        ProxyClient {
-                                            stream: st,
-                                            rbuf: vec![0u8; 4096],
-                                            filled: 0,
-                                            wbuf: Vec::with_capacity(4096),
-                                            woff: 0,
-                                            req: SpanReq::default(),
-                                            peer_closed: false,
-                                            want_w: false,
-                                            pending_reqs: VecDeque::with_capacity(4),
-                                            in_flight_up: None,
-                                        },
-                                    );
+                                let cfd = st.as_raw_fd();
+                                let cli_tok = clients.insert(ProxyClient {
+                                    stream: st,
+                                    rbuf: vec![0u8; 4096],
+                                    filled: 0,
+                                    wbuf: Vec::with_capacity(4096),
+                                    woff: 0,
+                                    req: SpanReq::default(),
+                                    peer_closed: false,
+                                    want_w: false,
+                                    pending_reqs: VecDeque::with_capacity(4),
+                                    in_flight_up: None,
+                                });
+                                if ep.add(cfd, EPOLLIN | EPOLLRDHUP, cli_tok).is_err() {
+                                    clients.remove(cli_tok);
                                 }
                             }
                             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -1183,10 +1200,10 @@ mod linux_transport {
                 }
 
                 let ev_bits = ev.events;
-                if (tok & 1) == 0 {
+                if (tok & UPSTREAM_TOKEN_BIT) == 0 {
                     // Client socket event.
                     let mut alive = true;
-                    if let Some(cli) = clients.get_mut(&tok) {
+                    if let Some(cli) = clients.get_mut(tok) {
                         if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
                             alive = false;
                         }
@@ -1201,7 +1218,8 @@ mod linux_transport {
                                     match parse_request_secure_default(&cli.rbuf[pos..cli.filled], &mut cli.req) {
                                         Ok(SecureStatus::Complete(out)) => {
                                             let path = std::str::from_utf8(cli.req.path_slice(&cli.rbuf[pos..cli.filled])).unwrap_or("/health");
-                                            let mut fwd = Vec::with_capacity(128 + path.len());
+                                            let mut fwd = free_req_bufs.pop().unwrap_or_else(|| Vec::with_capacity(128 + path.len()));
+                                            fwd.clear();
                                             let _ = write!(fwd, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-proxy\r\nConnection: keep-alive\r\n\r\n");
                                             cli.pending_reqs.push_back(fwd);
                                             pos += out.consumed;
@@ -1214,7 +1232,7 @@ mod linux_transport {
                                     }
                                 }
                                 consume_buf(&mut cli.rbuf, &mut cli.filled, pos);
-                                if alive && !start_next_upstream(tok, cli, &mut upstreams, &mut idle_upstreams, &mut next_pair) {
+                                if alive && !start_next_upstream(tok, cli, &mut upstreams, &mut idle_upstreams, &mut free_req_bufs) {
                                     alive = false;
                                 }
                             }
@@ -1238,78 +1256,116 @@ mod linux_transport {
                             }
                         }
                     }
-                    if !alive && let Some(cli) = clients.remove(&tok) {
+                    if !alive && let Some(mut cli) = clients.remove(tok) {
                         ep.del(cli.stream.as_raw_fd());
+                        while let Some(buf) = cli.pending_reqs.pop_front() {
+                            if free_req_bufs.len() < 64 {
+                                free_req_bufs.push(buf);
+                            }
+                        }
                         if let Some(up_tok) = cli.in_flight_up
-                            && let Some(up) = upstreams.remove(&up_tok)
+                            && let Some(up) = upstreams.remove(up_tok)
                         {
                             ep.del(up.stream.as_raw_fd());
                         }
                     }
                 } else {
-                    // Upstream socket event.
-                    let mut up_done: Option<(u64, Option<Vec<u8>>)> = None;
-                    let mut up_alive = true;
-                    if let Some(up) = upstreams.get_mut(&tok) {
-                        if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
-                            up_alive = false;
-                        }
-                        if up_alive && (ev_bits & EPOLLOUT) != 0 && !flush_nonblocking(&mut up.stream, &mut up.wbuf, &mut up.woff) {
-                            up_alive = false;
-                        }
-                        if up_alive && (ev_bits & (EPOLLIN | EPOLLRDHUP)) != 0 {
-                            let (ok, closed) = read_into_buf(&mut up.stream, &mut up.rbuf, &mut up.filled);
-                            if !ok {
+                    // Upstream socket event (active or idle pooled socket).
+                    let up_tok = tok & !UPSTREAM_TOKEN_BIT;
+                    let mut remove_up = false;
+                    let mut done_cli: Option<(u64, bool)> = None;
+                    if let Some(up) = upstreams.get_mut(up_tok) {
+                        if let Some(cli_tok) = up.client_tok {
+                            let mut up_alive = true;
+                            let mut body_span: Option<(usize, usize, usize)> = None;
+                            if (ev_bits & (EPOLLERR | EPOLLHUP)) != 0 && (ev_bits & EPOLLIN) == 0 {
                                 up_alive = false;
-                            } else {
-                                match parse_complete_upstream_body(&up.rbuf[..up.filled], &mut up.resp) {
-                                    Ok(Some((body, _))) => {
-                                        up_done = Some((up.client_tok, Some(body.to_vec())));
-                                    }
-                                    Ok(None) if closed => {
-                                        up_alive = false;
-                                    }
-                                    Ok(None) => {}
-                                    Err(()) => {
-                                        up_alive = false;
-                                    }
-                                }
                             }
-                        }
-                        if up_alive && up_done.is_none() {
-                            let want_w = up.woff < up.wbuf.len();
-                            if want_w != up.want_w {
-                                up.want_w = want_w;
-                                let mut mask = EPOLLIN | EPOLLRDHUP;
-                                if want_w {
-                                    mask |= EPOLLOUT;
-                                }
-                                if ep.modify(up.stream.as_raw_fd(), mask, tok).is_err() {
+                            if up_alive && (ev_bits & EPOLLOUT) != 0 && !flush_nonblocking(&mut up.stream, &mut up.wbuf, &mut up.woff) {
+                                up_alive = false;
+                            }
+                            if up_alive && (ev_bits & (EPOLLIN | EPOLLRDHUP)) != 0 {
+                                let (ok, closed) = read_into_buf(&mut up.stream, &mut up.rbuf, &mut up.filled);
+                                if !ok {
                                     up_alive = false;
+                                } else {
+                                    match parse_complete_upstream_body(&up.rbuf[..up.filled], &mut up.resp) {
+                                        Ok(Some(span)) => {
+                                            body_span = Some(span);
+                                        }
+                                        Ok(None) if closed => {
+                                            up_alive = false;
+                                        }
+                                        Ok(None) => {}
+                                        Err(()) => {
+                                            up_alive = false;
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        if !up_alive && up_done.is_none() {
-                            up_done = Some((up.client_tok, None));
+                            if let Some((body_start, body_end, consumed)) = body_span {
+                                if let Some(cli) = clients.get_mut(cli_tok) {
+                                    let body = &up.rbuf[body_start..body_end];
+                                    let _ = write!(cli.wbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len());
+                                    cli.wbuf.extend_from_slice(body);
+                                }
+                                consume_buf(&mut up.rbuf, &mut up.filled, consumed);
+                                up.client_tok = None;
+                                if up.want_w {
+                                    up.want_w = false;
+                                    if ep.modify(up.stream.as_raw_fd(), EPOLLIN | EPOLLRDHUP, tok).is_err() {
+                                        remove_up = true;
+                                    }
+                                }
+                                if !remove_up && idle_upstreams.len() < 32 {
+                                    idle_upstreams.push(up_tok);
+                                } else {
+                                    remove_up = true;
+                                }
+                                if remove_up {
+                                    ep.del(up.stream.as_raw_fd());
+                                }
+                                done_cli = Some((cli_tok, true));
+                            } else if !up_alive {
+                                ep.del(up.stream.as_raw_fd());
+                                remove_up = true;
+                                done_cli = Some((cli_tok, false));
+                            } else {
+                                let want_w = up.woff < up.wbuf.len();
+                                if want_w != up.want_w {
+                                    up.want_w = want_w;
+                                    let mut mask = EPOLLIN | EPOLLRDHUP;
+                                    if want_w {
+                                        mask |= EPOLLOUT;
+                                    }
+                                    if ep.modify(up.stream.as_raw_fd(), mask, tok).is_err() {
+                                        ep.del(up.stream.as_raw_fd());
+                                        remove_up = true;
+                                        done_cli = Some((cli_tok, false));
+                                    }
+                                }
+                            }
+                        } else {
+                            // Idle pooled upstream became readable/closed: evict if peer closed or errored.
+                            let closed_or_err = (ev_bits & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0;
+                            if closed_or_err || !read_into_buf(&mut up.stream, &mut up.rbuf, &mut up.filled).0 || up.filled == 0 {
+                                ep.del(up.stream.as_raw_fd());
+                                remove_up = true;
+                            }
                         }
                     }
-                    if let Some((cli_tok, body_opt)) = up_done
-                        && let Some(up) = upstreams.remove(&tok)
-                    {
-                        ep.del(up.stream.as_raw_fd());
-                        if let Some(body) = body_opt {
-                            if idle_upstreams.len() < 32 {
-                                idle_upstreams.push(up.stream);
-                            }
+                    if remove_up {
+                        upstreams.remove(up_tok);
+                    }
+                    if let Some((cli_tok, ok)) = done_cli {
+                        if ok {
                             let mut cli_alive = true;
-                            if let Some(cli) = clients.get_mut(&cli_tok) {
+                            if let Some(cli) = clients.get_mut(cli_tok) {
                                 cli.in_flight_up = None;
-                                let _ = write!(cli.wbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len());
-                                cli.wbuf.extend_from_slice(&body);
                                 if !flush_nonblocking(&mut cli.stream, &mut cli.wbuf, &mut cli.woff) {
                                     cli_alive = false;
                                 }
-                                if cli_alive && !start_next_upstream(cli_tok, cli, &mut upstreams, &mut idle_upstreams, &mut next_pair) {
+                                if cli_alive && !start_next_upstream(cli_tok, cli, &mut upstreams, &mut idle_upstreams, &mut free_req_bufs) {
                                     cli_alive = false;
                                 }
                                 if cli_alive {
@@ -1328,16 +1384,26 @@ mod linux_transport {
                                     }
                                 }
                             }
-                            if !cli_alive && let Some(cli) = clients.remove(&cli_tok) {
+                            if !cli_alive && let Some(mut cli) = clients.remove(cli_tok) {
                                 ep.del(cli.stream.as_raw_fd());
+                                while let Some(buf) = cli.pending_reqs.pop_front() {
+                                    if free_req_bufs.len() < 64 {
+                                        free_req_bufs.push(buf);
+                                    }
+                                }
                                 if let Some(u2) = cli.in_flight_up
-                                    && let Some(up2) = upstreams.remove(&u2)
+                                    && let Some(up2) = upstreams.remove(u2)
                                 {
                                     ep.del(up2.stream.as_raw_fd());
                                 }
                             }
-                        } else if let Some(cli) = clients.remove(&cli_tok) {
+                        } else if let Some(mut cli) = clients.remove(cli_tok) {
                             ep.del(cli.stream.as_raw_fd());
+                            while let Some(buf) = cli.pending_reqs.pop_front() {
+                                if free_req_bufs.len() < 64 {
+                                    free_req_bufs.push(buf);
+                                }
+                            }
                         }
                     }
                 }
@@ -1484,6 +1550,190 @@ fn serve_h2c_loop(listener: TcpListener, server_threads: usize, transport: TcpTr
     serve_tcp_multithreaded(listener, server_threads, stop, |st| serve_h2_conn(st, b"ok-h2", b"e2e"));
 }
 
+fn serve_h2c_proxy_conn(mut cli: TcpStream, up_addr: SocketAddr, pool: &Mutex<Vec<TcpStream>>) {
+    use marbhttp_h2::{ErrorCode, ErrorScope, H2Config, H2Connection, CLIENT_PREFACE};
+
+    let _ = cli.set_nodelay(true);
+    let _ = cli.set_read_timeout(Some(Duration::from_secs(5)));
+    let cfg = H2Config::new();
+    let max_frame_size = cfg.max_frame_size as usize;
+    let mut conn = H2Connection::new(cfg);
+    let mut preface = [0u8; CLIENT_PREFACE.len()];
+    if cli.read_exact(&mut preface).is_err() || conn.feed_preface(&preface).is_err() {
+        return;
+    }
+    let mut wbuf = Vec::with_capacity(8192);
+    if conn.send_local_settings(&mut wbuf).is_err() || cli.write_all(&wbuf).is_err() {
+        return;
+    }
+    let mut rbuf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    let mut up_rbuf = Vec::with_capacity(1024);
+    let mut up_body = Vec::with_capacity(256);
+    let mut fwd_req = Vec::with_capacity(256);
+    let mut pending_paths: HashMap<u32, String> = HashMap::new();
+    let mut pending_tx: HashMap<u32, (Vec<u8>, usize)> = HashMap::new();
+    let mut ready_streams: Vec<(u32, String)> = Vec::with_capacity(16);
+
+    let forward_one = |path: &str, fwd_req: &mut Vec<u8>, up_rbuf: &mut Vec<u8>, up_body: &mut Vec<u8>| -> bool {
+        fwd_req.clear();
+        let _ = write!(fwd_req, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-By: marbhttp-h2c-proxy\r\nConnection: keep-alive\r\n\r\n");
+        let mut up_stream = match pool.lock().ok().and_then(|mut g| g.pop()) {
+            Some(s) => s,
+            None => match connect_tcp_stream(up_addr, "h2c-proxy-up") {
+                Ok(s) => s,
+                Err(_) => return false,
+            },
+        };
+        let ok = up_stream.write_all(fwd_req).is_ok() && read_http1_response_from(&mut up_stream, up_rbuf, false, true, Some(up_body)).is_ok();
+        if !ok {
+            let Ok(mut fresh) = connect_tcp_stream(up_addr, "h2c-proxy-up") else { return false };
+            if fresh.write_all(fwd_req).is_err() || read_http1_response_from(&mut fresh, up_rbuf, false, true, Some(up_body)).is_err() {
+                return false;
+            }
+            up_stream = fresh;
+        }
+        if let Ok(mut g) = pool.lock()
+            && g.len() < 32
+        {
+            g.push(up_stream);
+        }
+        true
+    };
+
+    loop {
+        match cli.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => rbuf.extend_from_slice(&tmp[..n]),
+        }
+        wbuf.clear();
+        ready_streams.clear();
+        let mut pos = 0usize;
+        let mut close_conn = false;
+        while rbuf.len() - pos >= 9 {
+            let b = &rbuf[pos..pos + 9];
+            let payload_len = ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize);
+            if payload_len > max_frame_size {
+                let _ = conn.send_goaway(conn.last_remote_stream_id(), ErrorCode::FrameSizeError, b"h2c-proxy", &mut wbuf);
+                close_conn = true;
+                break;
+            }
+            let frame_len = 9 + payload_len;
+            if rbuf.len() - pos < frame_len {
+                break;
+            }
+            match conn.feed_frame(&rbuf[pos..pos + frame_len]) {
+                Ok((H2Event::Settings { ack: false }, _)) => {
+                    let _ = conn.send_settings_ack(&mut wbuf);
+                }
+                Ok((H2Event::Ping { ack: false, opaque_data }, _)) => {
+                    let _ = conn.send_ping(opaque_data, true, &mut wbuf);
+                }
+                Ok((H2Event::WindowUpdate { .. }, _)) => {
+                    let mut sids: Vec<u32> = pending_tx.keys().copied().collect();
+                    sids.sort_unstable();
+                    for sid in sids {
+                        if pending_tx.get_mut(&sid).is_some_and(|(body, off)| match conn.send_data_partial(sid, &body[*off..], true, &mut wbuf) {
+                            Ok((n, _)) => {
+                                *off += n;
+                                *off >= body.len()
+                            }
+                            Err(_) => true,
+                        }) {
+                            pending_tx.remove(&sid);
+                        }
+                    }
+                }
+                Ok((H2Event::RequestHeaders { stream_id, head, end_stream }, _)) => {
+                    let path = head.path(conn.header_scratch()).and_then(|p| std::str::from_utf8(p).ok()).unwrap_or("/health").to_string();
+                    if end_stream {
+                        ready_streams.push((stream_id, path));
+                    } else {
+                        pending_paths.insert(stream_id, path);
+                    }
+                }
+                Ok((H2Event::Data { stream_id, end_stream: true, .. }, _)) | Ok((H2Event::Trailers { stream_id }, _)) => {
+                    let path = pending_paths.remove(&stream_id).unwrap_or_else(|| "/health".to_string());
+                    ready_streams.push((stream_id, path));
+                }
+                Ok((H2Event::RstStream { stream_id, .. }, _)) => {
+                    pending_paths.remove(&stream_id);
+                    pending_tx.remove(&stream_id);
+                }
+                Ok((H2Event::GoAway { .. }, _)) => {
+                    close_conn = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) if err.scope() == ErrorScope::Stream => {
+                    if let Some(se) = conn.take_last_stream_error() {
+                        let _ = conn.send_rst_stream(se.stream_id, se.error_code, &mut wbuf);
+                    }
+                }
+                Err(err) => {
+                    let _ = conn.send_goaway(conn.last_remote_stream_id(), err.error_code(), b"h2c-proxy", &mut wbuf);
+                    close_conn = true;
+                    break;
+                }
+            }
+            pos += frame_len;
+        }
+        if pos > 0 {
+            rbuf.drain(..pos);
+        }
+        for (sid, path) in ready_streams.drain(..) {
+            if !forward_one(&path, &mut fwd_req, &mut up_rbuf, &mut up_body) {
+                let _ = conn.send_rst_stream(sid, ErrorCode::InternalError, &mut wbuf);
+                continue;
+            }
+            if conn.send_response(sid, &[(b":status", b"200"), (b"content-type", b"application/json")], false, &mut wbuf).is_ok()
+                && let Ok((n, _)) = conn.send_data_partial(sid, &up_body, true, &mut wbuf)
+                && n < up_body.len()
+            {
+                pending_tx.insert(sid, (up_body.clone(), n));
+            }
+        }
+        if !wbuf.is_empty() && cli.write_all(&wbuf).is_err() {
+            break;
+        }
+        if close_conn {
+            break;
+        }
+    }
+}
+
+fn serve_h2c_proxy_loop(listener: TcpListener, server_threads: usize, transport: TcpTransport, stop: Option<Arc<AtomicBool>>) {
+    const UPSTREAM_RESP: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 79\r\nConnection: keep-alive\r\n\r\n{\"status\":\"ok\",\"service\":\"upstream-origin\",\"proxy\":\"marbhttp\",\"items\":[1,2,3,4]}";
+    let Ok(up_listener) = bind_tcp_listener_for_bench() else { return };
+    let Ok(up_addr) = up_listener.local_addr() else { return };
+    let up_stop = stop.as_ref().map(Arc::clone);
+    let up_threads = server_threads.max(1);
+    let up_handle = thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        if transport.use_epoll() {
+            linux_transport::serve_h1_epoll_loop(up_listener, up_threads, up_stop, UPSTREAM_RESP);
+            return;
+        }
+        serve_tcp_multithreaded(up_listener, up_threads, up_stop, |st| serve_h1_static_conn(st, UPSTREAM_RESP));
+    });
+
+    let pool: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::with_capacity(32)));
+    let pool_srv = Arc::clone(&pool);
+    serve_tcp_multithreaded(listener, server_threads, stop.clone(), move |cli| {
+        serve_h2c_proxy_conn(cli, up_addr, &pool_srv);
+    });
+
+    if let Ok(mut g) = pool.lock() {
+        g.clear();
+    }
+    if let Some(s) = stop {
+        s.store(true, Ordering::Release);
+    }
+    let _ = TcpStream::connect_timeout(&up_addr, Duration::from_millis(50));
+    let _ = up_handle.join();
+}
+
 fn start_httpbin_server(cfg: RunCfg) -> Result<ServerHandle, String> {
     if cfg.isolate {
         return spawn_isolated_server("httpbin", cfg.server_threads, cfg.transport, cfg.udp_offload);
@@ -1603,13 +1853,14 @@ fn run_serve_mode(mode: &str, server_threads: usize, transport: TcpTransport, ud
     #[cfg(feature = "h3-quic")]
     let _ = udp_offload;
     match mode {
-        "h1" | "h1-proxy" | "h2c" => {
+        "h1" | "h1-proxy" | "h2c" | "h2c-proxy" => {
             let Ok(listener) = bind_tcp_listener_for_bench() else { return ExitCode::FAILURE };
             let Ok(addr) = listener.local_addr() else { return ExitCode::FAILURE };
             announce_ready(addr);
             match mode {
                 "h1" => serve_h1_loop(listener, server_threads, transport, None),
                 "h1-proxy" => serve_h1_proxy_loop(listener, server_threads, transport, None),
+                "h2c-proxy" => serve_h2c_proxy_loop(listener, server_threads, transport, None),
                 _ => serve_h2c_loop(listener, server_threads, transport, None),
             }
             ExitCode::SUCCESS
@@ -1660,13 +1911,13 @@ struct RunCfg {
     isolate: bool,
 }
 
-fn run_h1_request_case(addr: SocketAddr, name: &'static str, protocol: &'static str, req: &'static [u8], opts: LoadOpts) -> Result<BenchMetric, String> {
+fn run_h1_request_case_arc(addr: SocketAddr, name: &'static str, protocol: &'static str, req: Arc<[u8]>, opts: LoadOpts) -> Result<BenchMetric, String> {
     let ctx = MetricContext { name, protocol, load_mode: if opts.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: opts.isolation, server_pid: opts.server_pid };
     run_concurrent_workers(opts.concurrency, opts.iters, name, ctx, move |worker_idx, gate| {
         let mut st = connect_tcp_stream(addr, name)?;
         let mut rbuf = Vec::with_capacity(8192);
         for _ in 0..opts.warmup {
-            st.write_all(req).map_err(|e| e.to_string())?;
+            st.write_all(&req).map_err(|e| e.to_string())?;
             read_http1_response(&mut st, &mut rbuf)?;
         }
         if !gate.arrive() {
@@ -1676,12 +1927,16 @@ fn run_h1_request_case(addr: SocketAddr, name: &'static str, protocol: &'static 
         let worker_start = Instant::now();
         for i in 0..opts.iters {
             let t0 = paced_start(worker_start, worker_idx, i, opts.concurrency, opts.target_rps);
-            st.write_all(req).map_err(|e| e.to_string())?;
+            st.write_all(&req).map_err(|e| e.to_string())?;
             read_http1_response(&mut st, &mut rbuf)?;
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         Ok(samples)
     })
+}
+
+fn run_h1_request_case(addr: SocketAddr, name: &'static str, protocol: &'static str, req: &'static [u8], opts: LoadOpts) -> Result<BenchMetric, String> {
+    run_h1_request_case_arc(addr, name, protocol, Arc::<[u8]>::from(req), opts)
 }
 
 fn run_h1_keepalive_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
@@ -1846,6 +2101,26 @@ fn run_h2c_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
         run_h2c_worker_loop(&mut io, hdrs, worker_idx, cfg, cfg.warmup, None)?;
         if !gate.arrive() {
             return Err("h2 warmup aborted by sibling worker".into());
+        }
+        let mut samples = Vec::with_capacity(cfg.iters);
+        run_h2c_worker_loop(&mut io, hdrs, worker_idx, cfg, cfg.iters, Some(&mut samples))?;
+        Ok(samples)
+    })
+}
+
+fn run_h2c_reverse_proxy_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
+    let srv = start_tcp_server(cfg, "h2c-proxy", serve_h2c_proxy_loop)?;
+    let addr = srv.addr;
+    let ctx = MetricContext { name: "h2c_reverse_proxy_get", protocol: "http/2-proxy", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: srv.isolation, server_pid: srv.server_pid() };
+    run_concurrent_workers(cfg.concurrency, cfg.iters, "h2-proxy", ctx, move |worker_idx, gate| {
+        let (mut st, mut cli, mut wbuf, mut raw_rx) = h2_connect_and_handshake(addr)?;
+        let _ = st.set_nodelay(true);
+        raw_rx.clear();
+        let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"127.0.0.1"), (b":path", b"/health")];
+        let mut io = H2cClientIo { st: &mut st, cli: &mut cli, wbuf: &mut wbuf, raw_rx: &mut raw_rx };
+        run_h2c_worker_loop(&mut io, hdrs, worker_idx, cfg, cfg.warmup, None)?;
+        if !gate.arrive() {
+            return Err("h2-proxy warmup aborted by sibling worker".into());
         }
         let mut samples = Vec::with_capacity(cfg.iters);
         run_h2c_worker_loop(&mut io, hdrs, worker_idx, cfg, cfg.iters, Some(&mut samples))?;
@@ -2103,9 +2378,9 @@ fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
 
 #[cfg(feature = "h3-quic")]
 mod h3_quic_tls {
-    use super::{announce_ready, run_concurrent_workers, scheduled_instant, spawn_isolated_server, BenchMetric, MetricContext, RunCfg, ServerGuardKind, ServerHandle};
+    use super::{announce_ready, paced_start, run_concurrent_workers, scheduled_instant, spawn_isolated_server, BenchMetric, MetricContext, RunCfg, ServerGuardKind, ServerHandle};
     use bench::loopback::quic_tls::{build_pinned_client_config, build_server_config, test_cert_der};
-    use marbhttp_h3::{H3Config, H3ErrorCode, QuinnH3BidiStream, QuinnH3Connection, QuinnH3StreamFrame};
+    use marbhttp_h3::{H3Config, H3Error, H3ErrorCode, QuinnH3BidiStream, QuinnH3Connection, QuinnH3Error, QuinnH3StreamFrame, ZeroRttSettingsCache};
     use quinn::Endpoint;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2113,26 +2388,48 @@ mod h3_quic_tls {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    const DGRAM_PAYLOAD: &[u8] = b"mh-h3-dgram-echo-payload";
+
+    fn h3_bench_config() -> H3Config {
+        H3Config::new().with_enable_connect_protocol(true).with_enable_h3_datagram(true).with_enable_webtransport(true).with_zero_rtt_policy(marbhttp_h3::ZeroRttPolicy::AllowAll)
+    }
+
     async fn handle_request_stream(mut stream: QuinnH3BidiStream) {
-        let mut saw_headers = false;
-        while let Ok(Some(frame)) = stream.recv_frame().await {
-            if matches!(frame, QuinnH3StreamFrame::RequestHeaders(_)) {
-                saw_headers = true;
+        let Ok(Some(first)) = stream.recv_frame().await else {
+            return;
+        };
+        let QuinnH3StreamFrame::RequestHeaders(req) = first else {
+            return;
+        };
+        let is_wt = req.protocol().is_some_and(|p| p == b"webtransport" || p == b"webtransport-h3");
+        let is_dgram_anchor = req.path() == b"/dgram";
+        if is_wt || is_dgram_anchor {
+            if stream.send_response(&[(b":status", b"200")], false).await.is_ok() {
+                while let Ok(Some(_)) = stream.recv_frame().await {}
             }
-        }
-        if !saw_headers {
             return;
         }
+        while let Ok(Some(_)) = stream.recv_frame().await {}
         let resp_hdrs: [(&[u8], &[u8]); 3] = [(b":status", b"200"), (b"content-type", b"text/plain"), (b"content-length", b"5")];
         if stream.send_response(&resp_hdrs, false).await.is_ok() {
             let _ = stream.send_data(b"ok-h3", true).await;
         }
     }
 
-    async fn serve_h3_quic_conn(conn: quinn::Connection) {
-        let Ok(h3) = QuinnH3Connection::new_server(conn, H3Config::new()) else {
+    async fn serve_h3_quic_incoming(incoming: quinn::Incoming) {
+        let Ok(connecting) = incoming.accept() else {
             return;
         };
+        let Ok((h3, zero_rtt)) = QuinnH3Connection::accept_0rtt(connecting, h3_bench_config()).await else {
+            return;
+        };
+        if let Some(z) = zero_rtt {
+            let z_h3 = h3.clone();
+            tokio::spawn(async move {
+                let _ = z.await;
+                let _ = z_h3.confirm_0rtt();
+            });
+        }
         if h3.open_control_streams().await.is_err() {
             return;
         }
@@ -2140,9 +2437,24 @@ mod h3_quic_tls {
         let uni_task = tokio::spawn(async move {
             let _ = uni_h3.drive_uni_streams().await;
         });
+        let dgram_h3 = h3.clone();
+        let dgram_task = tokio::spawn(async move {
+            loop {
+                match dgram_h3.recv_datagram().await {
+                    Ok((sid, payload)) => {
+                        let _ = dgram_h3.send_datagram(sid, &payload);
+                    }
+                    Err(QuinnH3Error::H3(H3Error::SettingsError)) => {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
         while let Ok(stream) = h3.accept_request_stream().await {
             tokio::spawn(handle_request_stream(stream));
         }
+        dgram_task.abort();
         uni_task.abort();
     }
 
@@ -2155,11 +2467,7 @@ mod h3_quic_tls {
             let local = endpoint.local_addr().map_err(|e| e.to_string())?;
             announce_ready(local);
             while let Some(incoming) = endpoint.accept().await {
-                tokio::spawn(async move {
-                    if let Ok(conn) = incoming.await {
-                        serve_h3_quic_conn(conn).await;
-                    }
-                });
+                tokio::spawn(serve_h3_quic_incoming(incoming));
             }
             Ok(())
         })
@@ -2206,11 +2514,7 @@ mod h3_quic_tls {
                     }
                     match tokio::time::timeout(Duration::from_millis(20), endpoint.accept()).await {
                         Ok(Some(incoming)) => {
-                            tokio::spawn(async move {
-                                if let Ok(conn) = incoming.await {
-                                    serve_h3_quic_conn(conn).await;
-                                }
-                            });
+                            tokio::spawn(serve_h3_quic_incoming(incoming));
                         }
                         Ok(None) => break,
                         Err(_) => {}
@@ -2311,10 +2615,44 @@ mod h3_quic_tls {
         Ok((samples, peak_in_flight))
     }
 
-    pub fn run_h3_quic_tls_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
-        let srv = start_h3_quic_server(cfg)?;
+    async fn wait_for_peer_datagram_ready(client: &QuinnH3Connection, stream_id: u64) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if client.max_datagram_payload_size(stream_id).is_some() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Err("timed out waiting for peer H3 SETTINGS_H3_DATAGRAM".into())
+    }
+
+    async fn run_one_h3_0rtt_request(ep: &Endpoint, addr: SocketAddr, cache: &ZeroRttSettingsCache, t0: Instant) -> Result<u64, String> {
+        let connecting = ep.connect(addr, "example.com").map_err(|e| format!("h3 0rtt connect: {e}"))?;
+        let (client, zero_rtt) = QuinnH3Connection::connect_0rtt_with_cache(connecting, h3_bench_config(), "example.com", cache).await.map_err(|e| format!("h3 0rtt init: {e:?}"))?;
+        let confirm_task = zero_rtt.map(|z| {
+            let c = client.clone();
+            tokio::spawn(async move {
+                let accepted = z.await;
+                let _ = c.complete_0rtt(accepted).await;
+            })
+        });
+        client.open_control_streams().await.map_err(|e| format!("h3 0rtt control: {e:?}"))?;
+        let uni_cli = client.clone();
+        let uni_task = tokio::spawn(async move {
+            let _ = uni_cli.drive_uni_streams().await;
+        });
+        let ns = run_one_h3_stream(client.clone(), t0).await?;
+        if let Some(t) = confirm_task {
+            let _ = tokio::time::timeout(Duration::from_millis(50), t).await;
+        }
+        client.close(H3ErrorCode::NoError, b"done");
+        uni_task.abort();
+        Ok(ns)
+    }
+
+    fn run_h3_quic_1rtt_on(srv: &ServerHandle, cfg: RunCfg, cert_der: &[u8]) -> Result<BenchMetric, String> {
         let addr = srv.addr;
-        let cert_der = test_cert_der()?;
+        let cert_der = cert_der.to_vec();
         let ctx = MetricContext { name: "h3_quic_tls_get", protocol: "http/3", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: srv.isolation, server_pid: srv.server_pid() };
         run_concurrent_workers(cfg.concurrency, cfg.iters, "h3-quic", ctx, move |worker_idx, gate| {
             let client_cfg = build_pinned_client_config(cert_der.clone())?;
@@ -2327,7 +2665,7 @@ mod h3_quic_tls {
                     .await
                     .map_err(|_| "h3 QUIC+TLS handshake timed out".to_string())?
                     .map_err(|e| format!("h3 handshake: {e}"))?;
-                let client = QuinnH3Connection::new_client(conn, H3Config::new()).map_err(|e| format!("h3 client init: {e:?}"))?;
+                let client = QuinnH3Connection::new_client(conn, h3_bench_config()).map_err(|e| format!("h3 client init: {e:?}"))?;
                 client.open_control_streams().await.map_err(|e| format!("h3 control streams: {e:?}"))?;
                 let uni_cli = client.clone();
                 let uni_task = tokio::spawn(async move {
@@ -2349,11 +2687,156 @@ mod h3_quic_tls {
             })
         })
     }
+
+    fn run_h3_quic_0rtt_on(srv: &ServerHandle, cfg: RunCfg, cert_der: &[u8]) -> Result<BenchMetric, String> {
+        let addr = srv.addr;
+        let cert_der = cert_der.to_vec();
+        let ctx = MetricContext { name: "h3_quic_0rtt_get", protocol: "http/3-0rtt", load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: srv.isolation, server_pid: srv.server_pid() };
+        run_concurrent_workers(cfg.concurrency, cfg.iters, "h3-0rtt", ctx, move |worker_idx, gate| {
+            let client_cfg = build_pinned_client_config(cert_der.clone())?;
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("h3 0rtt rt: {e}"))?;
+            rt.block_on(async move {
+                let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| format!("addr: {e}"))?;
+                let mut ep = Endpoint::client(bind_addr).map_err(|e| format!("h3 0rtt bind: {e}"))?;
+                ep.set_default_client_config(client_cfg);
+                let cache = ZeroRttSettingsCache::new(16);
+                // Prime TLS 1.3 NewSessionTicket and 0-RTT PeerSettings cache with one 1-RTT request.
+                let _ = run_one_h3_0rtt_request(&ep, addr, &cache, Instant::now()).await?;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+
+                for _ in 0..cfg.warmup {
+                    let _ = run_one_h3_0rtt_request(&ep, addr, &cache, Instant::now()).await?;
+                }
+                if !gate.arrive() {
+                    return Err("h3 0rtt warmup aborted by sibling worker".into());
+                }
+                let mut samples = Vec::with_capacity(cfg.iters);
+                let worker_start = Instant::now();
+                for i in 0..cfg.iters {
+                    let t0 = paced_start(worker_start, worker_idx, i, cfg.concurrency, cfg.target_rps);
+                    let ns = run_one_h3_0rtt_request(&ep, addr, &cache, t0).await?;
+                    samples.push(ns);
+                }
+                ep.wait_idle().await;
+                Ok(samples)
+            })
+        })
+    }
+
+    async fn run_dgram_echo_roundtrip(client: &QuinnH3Connection, stream_id: u64, seq: u64, is_wt: bool) -> Result<(), String> {
+        let mut msg = Vec::with_capacity(8 + DGRAM_PAYLOAD.len());
+        msg.extend_from_slice(&seq.to_be_bytes());
+        msg.extend_from_slice(DGRAM_PAYLOAD);
+        if is_wt {
+            client.send_webtransport_datagram(stream_id, &msg).map_err(|e| format!("wt dgram send: {e:?}"))?;
+        } else {
+            client.send_datagram(stream_id, &msg).map_err(|e| format!("h3 dgram send: {e:?}"))?;
+        }
+        let (rx_sid, rx_payload) = tokio::time::timeout(Duration::from_secs(5), client.recv_datagram()).await.map_err(|_| "h3 dgram recv timeout".to_string())?.map_err(|e| format!("h3 dgram recv: {e:?}"))?;
+        if rx_sid != stream_id || rx_payload != msg {
+            return Err(format!("h3 dgram echo mismatch: sid={rx_sid} expected={stream_id} len={}", rx_payload.len()));
+        }
+        Ok(())
+    }
+
+    fn run_h3_quic_dgram_on(srv: &ServerHandle, cfg: RunCfg, cert_der: &[u8], is_wt: bool) -> Result<BenchMetric, String> {
+        let addr = srv.addr;
+        let cert_der = cert_der.to_vec();
+        let (name, protocol, label) = if is_wt { ("h3_quic_wt_dgram_echo", "webtransport-h3", "h3-wt") } else { ("h3_quic_dgram_echo", "http/3-dgram", "h3-dgram") };
+        let ctx = MetricContext { name, protocol, load_mode: if cfg.target_rps > 0 { "open-loop" } else { "closed-loop" }, isolation: srv.isolation, server_pid: srv.server_pid() };
+        run_concurrent_workers(cfg.concurrency, cfg.iters, label, ctx, move |worker_idx, gate| {
+            let client_cfg = build_pinned_client_config(cert_der.clone())?;
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("{label} rt: {e}"))?;
+            rt.block_on(async move {
+                let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| format!("addr: {e}"))?;
+                let mut ep = Endpoint::client(bind_addr).map_err(|e| format!("{label} bind: {e}"))?;
+                ep.set_default_client_config(client_cfg);
+                let conn = tokio::time::timeout(Duration::from_secs(5), ep.connect(addr, "example.com").map_err(|e| format!("{label} connect: {e}"))?)
+                    .await
+                    .map_err(|_| format!("{label} handshake timed out"))?
+                    .map_err(|e| format!("{label} handshake: {e}"))?;
+                let client = QuinnH3Connection::new_client(conn, h3_bench_config()).map_err(|e| format!("{label} init: {e:?}"))?;
+                client.open_control_streams().await.map_err(|e| format!("{label} control: {e:?}"))?;
+                let uni_cli = client.clone();
+                let uni_task = tokio::spawn(async move {
+                    let _ = uni_cli.drive_uni_streams().await;
+                });
+
+                let _wt_session;
+                let _anchor_stream;
+                let target_sid = if is_wt {
+                    wait_for_peer_datagram_ready(&client, 0).await?;
+                    let session = tokio::time::timeout(Duration::from_secs(5), client.open_webtransport_session(b"example.com", b"/wt"))
+                        .await
+                        .map_err(|_| "wt session open timed out".to_string())?
+                        .map_err(|e| format!("wt session open: {e:?}"))?;
+                    let sid = session.session_id();
+                    _wt_session = Some(session);
+                    _anchor_stream = None;
+                    sid
+                } else {
+                    let mut anchor = client.open_request_stream().await.map_err(|e| format!("h3 dgram open stream: {e:?}"))?;
+                    let sid = anchor.stream_id();
+                    anchor.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/dgram")], false).await.map_err(|e| format!("h3 dgram anchor send: {e:?}"))?;
+                    let ok = tokio::time::timeout(Duration::from_secs(5), anchor.recv_frame()).await.map_err(|_| "h3 dgram anchor timeout".to_string())?.map_err(|e| format!("h3 dgram anchor recv: {e:?}"))?;
+                    if !matches!(ok, Some(QuinnH3StreamFrame::ResponseHeaders(resp)) if (200..300).contains(&resp.status)) {
+                        return Err("h3 dgram anchor did not return 2xx".into());
+                    }
+                    wait_for_peer_datagram_ready(&client, sid).await?;
+                    _wt_session = None;
+                    _anchor_stream = Some(anchor);
+                    sid
+                };
+
+                for w in 0..cfg.warmup {
+                    run_dgram_echo_roundtrip(&client, target_sid, w as u64, is_wt).await?;
+                }
+                if !gate.arrive() {
+                    uni_task.abort();
+                    return Err(format!("{label} warmup aborted by sibling worker"));
+                }
+                let mut samples = Vec::with_capacity(cfg.iters);
+                let worker_start = Instant::now();
+                for i in 0..cfg.iters {
+                    let t0 = paced_start(worker_start, worker_idx, i, cfg.concurrency, cfg.target_rps);
+                    run_dgram_echo_roundtrip(&client, target_sid, (cfg.warmup + i) as u64, is_wt).await?;
+                    samples.push(t0.elapsed().as_nanos() as u64);
+                }
+                client.close(H3ErrorCode::NoError, b"done");
+                uni_task.abort();
+                ep.wait_idle().await;
+                Ok(samples)
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub fn run_h3_quic_tls_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
+        let srv = start_h3_quic_server(cfg)?;
+        let cert_der = test_cert_der()?;
+        run_h3_quic_1rtt_on(&srv, cfg, &cert_der)
+    }
+
+    pub fn run_h3_quic_tls_benches(cfg: RunCfg) -> Result<Vec<BenchMetric>, String> {
+        let srv = start_h3_quic_server(cfg)?;
+        let cert_der = test_cert_der()?;
+        Ok(vec![run_h3_quic_1rtt_on(&srv, cfg, &cert_der)?, run_h3_quic_0rtt_on(&srv, cfg, &cert_der)?, run_h3_quic_dgram_on(&srv, cfg, &cert_der, false)?, run_h3_quic_dgram_on(&srv, cfg, &cert_der, true)?])
+    }
+}
+
+#[cfg(all(feature = "h3-quic", test))]
+fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
+    h3_quic_tls::run_h3_quic_tls_bench(cfg)
 }
 
 #[cfg(feature = "h3-quic")]
-fn run_h3_bench(cfg: RunCfg) -> Result<BenchMetric, String> {
-    h3_quic_tls::run_h3_quic_tls_bench(cfg)
+fn run_h3_benches(cfg: RunCfg) -> Result<Vec<BenchMetric>, String> {
+    h3_quic_tls::run_h3_quic_tls_benches(cfg)
+}
+
+#[cfg(not(feature = "h3-quic"))]
+fn run_h3_benches(cfg: RunCfg) -> Result<Vec<BenchMetric>, String> {
+    Ok(vec![run_h3_bench(cfg)?])
 }
 
 #[derive(Clone, Copy)]
@@ -2517,22 +3000,39 @@ fn run_rattle_corpus_case(addr: SocketAddr, opts: LoadOpts) -> Result<BenchMetri
     })
 }
 
+fn build_post_64k_request() -> Arc<[u8]> {
+    const BODY_LEN: usize = 65_536;
+    const PREFIX: &[u8] = b"{\"data\":\"";
+    const SUFFIX: &[u8] = b"\"}";
+    let pad_len = BODY_LEN - PREFIX.len() - SUFFIX.len();
+    let header = format!("POST /post HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {BODY_LEN}\r\nConnection: keep-alive\r\n\r\n");
+    let mut req = Vec::with_capacity(header.len() + BODY_LEN);
+    req.extend_from_slice(header.as_bytes());
+    req.extend_from_slice(PREFIX);
+    req.resize(req.len() + pad_len, b'a');
+    req.extend_from_slice(SUFFIX);
+    Arc::from(req)
+}
+
 fn run_all(cfg: RunCfg, rattle_corpus: bool) -> Result<Vec<BenchMetric>, String> {
-    let mut metrics = Vec::with_capacity(9);
+    let mut metrics = Vec::with_capacity(16);
     metrics.push(run_h1_keepalive_bench(cfg)?);
     metrics.push(run_h1_reverse_proxy_bench(cfg)?);
     metrics.push(run_h2c_bench(cfg)?);
-    metrics.push(run_h3_bench(cfg)?);
+    metrics.push(run_h2c_reverse_proxy_bench(cfg)?);
+    metrics.extend(run_h3_benches(cfg)?);
 
     let srv = start_httpbin_server(cfg)?;
     let load_opts = LoadOpts { iters: cfg.iters, warmup: cfg.warmup, concurrency: cfg.concurrency, target_rps: cfg.target_rps, server_pid: srv.server_pid(), isolation: srv.isolation };
     metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_get", b"GET /get?bench=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
+    metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_get_2params", b"GET /get?a=1&b=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
     metrics.push(run_httpbin_case(
         srv.addr,
         "httpbin_mh_post",
         b"POST /post HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: keep-alive\r\n\r\n{\"bench\":\"e2e_ok\"}",
         load_opts,
     )?);
+    metrics.push(run_h1_request_case_arc(srv.addr, "httpbin_mh_post_64k", "httpbin_mh", build_post_64k_request(), load_opts)?);
     metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_gzip", b"GET /gzip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
     metrics.push(run_httpbin_case(srv.addr, "httpbin_mh_bytes_4k", b"GET /bytes/4096 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n", load_opts)?);
     if rattle_corpus {
@@ -2633,7 +3133,7 @@ fn main() -> ExitCode {
             "  --rattle-corpus       Also replay bench/rattle-benchmark/corpus.jsonl against httpbin_mh.\n",
             "  --self-test           Fast deterministic smoke run verifying all E2E loops.\n",
             "  --json                Emit machine-readable JSON report to stdout.\n",
-            "  --serve <MODE>        Internal isolated server subprocess mode (h1|h1-proxy|h2c|h3-quic|h3-quic-udp|httpbin).\n",
+            "  --serve <MODE>        Internal isolated server subprocess mode (h1|h1-proxy|h2c|h2c-proxy|h3-quic|h3-quic-udp|httpbin).\n",
             "  -h, --help            Print this help message and exit."
         ));
         return ExitCode::SUCCESS;
@@ -2755,10 +3255,22 @@ mod tests {
             isolate: false,
         };
         let metrics = run_all(cfg, cli.rattle_corpus).expect("e2e self-test should pass");
-        assert_eq!(metrics.len(), 9);
-        assert!(metrics.iter().any(|m| m.name == "h1_reverse_proxy_get" && m.protocol == "http/1.1-proxy"));
         #[cfg(feature = "h3-quic")]
-        assert!(metrics.iter().any(|m| m.name == "h3_quic_tls_get" && m.protocol == "http/3"));
+        let expected_len = 15;
+        #[cfg(not(feature = "h3-quic"))]
+        let expected_len = 12;
+        assert_eq!(metrics.len(), expected_len);
+        assert!(metrics.iter().any(|m| m.name == "h1_reverse_proxy_get" && m.protocol == "http/1.1-proxy"));
+        assert!(metrics.iter().any(|m| m.name == "h2c_reverse_proxy_get" && m.protocol == "http/2-proxy"));
+        assert!(metrics.iter().any(|m| m.name == "httpbin_mh_get_2params" && m.protocol == "httpbin_mh"));
+        assert!(metrics.iter().any(|m| m.name == "httpbin_mh_post_64k" && m.protocol == "httpbin_mh"));
+        #[cfg(feature = "h3-quic")]
+        {
+            assert!(metrics.iter().any(|m| m.name == "h3_quic_tls_get" && m.protocol == "http/3"));
+            assert!(metrics.iter().any(|m| m.name == "h3_quic_0rtt_get" && m.protocol == "http/3-0rtt"));
+            assert!(metrics.iter().any(|m| m.name == "h3_quic_dgram_echo" && m.protocol == "http/3-dgram"));
+            assert!(metrics.iter().any(|m| m.name == "h3_quic_wt_dgram_echo" && m.protocol == "webtransport-h3"));
+        }
         #[cfg(not(feature = "h3-quic"))]
         {
             assert!(metrics.iter().any(|m| m.name == "h3_udp_frame_roundtrip" && m.protocol == "quic-h3-frame"));
@@ -2777,7 +3289,7 @@ mod tests {
         assert!(root.iter().any(|(k, _)| k == "h2_in_flight"));
         assert!(root.iter().any(|(k, _)| k == "server_threads"));
         let benches = root.iter().find(|(k, _)| k == "benchmarks").map(|(_, v)| v);
-        assert!(matches!(benches, Some(JVal::Arr(arr)) if arr.len() == 9));
+        assert!(matches!(benches, Some(JVal::Arr(arr)) if arr.len() == expected_len));
         let table = format_table(&metrics);
         assert!(table.contains("srv_pss"), "table output must include srv_pss column: {table}");
     }

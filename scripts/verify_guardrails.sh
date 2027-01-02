@@ -847,13 +847,6 @@ macro_decl_re = re.compile(
 )
 macro_close_delim = {"(": ")", "{": "}", "[": "]"}
 
-# Narrow compatibility map for symbols refactored in merged crate PRs whose
-# `verification/` doc-comment citations are updated in a separate track; still
-# verifies the live replacement symbol exists in the target Rust file.
-refactored_symbol_aliases = {
-    ("marbhttp-header/src/simd/dispatch.rs", "zero_headers_tail"): "BatchSlot",
-}
-
 def iter_macro_bodies(text):
     for m in macro_decl_re.finditer(text):
         name = m.group(1)
@@ -915,9 +908,6 @@ def rust_file_has_symbol(rs_path, sym_leaf):
         else:
             if ident_pat.search(body):
                 return True
-    alias = refactored_symbol_aliases.get((rs_path, sym_leaf))
-    if alias and alias != sym_leaf:
-        return rust_file_has_symbol(rs_path, alias)
     return False
 
 if os.path.isdir("verification"):
@@ -1219,8 +1209,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/codec.rs",
         ],
         ["body_codecs_lz77_contracts", "body_decompression_contracts"],
-        14500,
-        225,
+        15400,
+        238,
     ),
     (
         "uri_range",
@@ -1233,8 +1223,8 @@ rattle_domain_specs = [
             "marbhttp-header/src/simd/uri_range.rs",
         ],
         ["uri_range_contracts"],
-        3750,
-        62,
+        4200,
+        68,
     ),
     (
         "qpack_hpack_huffman",
@@ -1248,8 +1238,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/huffman.rs",
         ],
         ["header_compression_contracts"],
-        7600,
-        124,
+        8050,
+        130,
     ),
     (
         "quic_h3",
@@ -1270,8 +1260,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/webtransport.rs",
         ],
         ["h3_transport_quic_contracts", "http3_quic_contracts"],
-        10900,
-        159,
+        11800,
+        171,
     ),
     (
         "multipart",
@@ -1283,8 +1273,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/content_disposition.rs",
         ],
         ["multipart_contracts"],
-        4650,
-        74,
+        5100,
+        80,
     ),
     (
         "cookie_auth_http_sig",
@@ -1303,8 +1293,8 @@ rattle_domain_specs = [
             "marbhttp-header-secure/src/sig_crypto.rs",
         ],
         ["cookie_binary_http_arena_contracts", "header_secure_auth_sig_contracts"],
-        7550,
-        114,
+        8500,
+        127,
     ),
     (
         "chunked_http1_http2",
@@ -1382,8 +1372,8 @@ rattle_domain_specs = [
             "simd_header_contracts",
             "web_security_cache_contracts",
         ],
-        28700,
-        400,
+        32900,
+        456,
     ),
 ]
 
@@ -1524,6 +1514,27 @@ if os.path.isdir(rattle_root):
                         f"rattle-coverage-unmapped-rust-src: `{rel}` is not mapped to any domain in scripts/verify_guardrails.sh"
                     )
 
+rattle_antt_specs = 0
+if os.path.isdir(rattle_root):
+    antt_spec_re = re.compile(r'^\s*abbrev\s+pub\s+')
+    for entry in sorted(os.listdir(rattle_root)):
+        specs_file = os.path.join(rattle_root, entry, "specs", "Lib.antt")
+        if os.path.isfile(specs_file):
+            with open(specs_file, "r", encoding="utf-8") as sfh:
+                rattle_antt_specs += sum(1 for ln in sfh if antt_spec_re.match(ln))
+    if rattle_antt_specs < 1650:
+        errors.append(
+            f"rattle-antt-specs-regression: rattle_antt_specs={rattle_antt_specs} < Wave 124-F8 baseline 1650"
+        )
+    if rattle_total_kernels < 1600:
+        errors.append(
+            f"rattle-total-kernels-regression: rattle_total_kernels={rattle_total_kernels} < Wave 124-F8 baseline 1600"
+        )
+    if citations_checked < 2800:
+        errors.append(
+            f"rattle-citations-regression: citations_checked={citations_checked} < Wave 124-F8 baseline 2800"
+        )
+
 if strict_provenance_mode in ("1", "zero") and unapproved_ptr_casts:
     errors.extend(unapproved_ptr_casts)
 
@@ -1533,6 +1544,7 @@ static_payload = {
         "library_src_files_scanned": lib_src_scanned,
         "verification_files_scanned": verification_files_scanned,
         "rattle_crates_checked": rattle_crates_checked,
+        "rattle_antt_specs": rattle_antt_specs,
         "rattle_total_kernels": rattle_total_kernels,
         "rattle_slice_and_loop_kernels": rattle_total_slice_loop,
         "rattle_domain_fn_loc": rattle_total_fn_loc,
