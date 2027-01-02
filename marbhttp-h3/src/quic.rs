@@ -153,7 +153,7 @@ fn parse_quic_long_slow(buf: &[u8]) -> Result<(QuicPacketHeader<'_>, usize), H3E
     let (scid, mut pos) = (&buf[pos..pos + scid_len], pos + scid_len);
     if version == 0 {
         let versions = &buf[pos..];
-        bail_if!(versions.is_empty() || (versions.len() & 3) != 0, H3Error::InvalidQuicPacket);
+        bail_if!(!is_valid_version_negotiation_list(versions), H3Error::InvalidQuicPacket);
         return Ok((QuicPacketHeader::VersionNegotiation { dcid, scid, versions }, buf.len()));
     }
     bail_if!((first & 0x40) == 0, H3Error::InvalidQuicPacket);
@@ -274,7 +274,7 @@ fn encode_quic_packet_header_slow(header: &QuicPacketHeader<'_>, out: &mut dyn B
             write_slices_atomic(out, pos + retry_token.len() + RETRY_INTEGRITY_TAG_LEN, &[&hdr[..pos], retry_token, &integrity_tag])
         }
         QuicPacketHeader::VersionNegotiation { dcid, scid, versions } => {
-            bail_if!(dcid.len() > 255 || scid.len() > 255 || versions.is_empty() || (versions.len() & 3) != 0, H3Error::InvalidQuicPacket);
+            bail_if!(dcid.len() > 255 || scid.len() > 255 || !is_valid_version_negotiation_list(versions), H3Error::InvalidQuicPacket);
             write_slices_atomic(out, 7 + dcid.len() + scid.len() + versions.len(), &[&[0x80, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid, versions])
         }
     }
@@ -794,8 +794,18 @@ impl QuicGsoBatcher {
     );
     quic_getters!(@mut
         "Updates the maximum number of segments permitted per batch (clamped to at least 1)." set_max_segments(max_segments: usize) = |s| s.max_segments = max_segments.max(1);
-        "Updates the maximum total UDP GSO payload size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`)." set_max_payload_bytes(max_bytes: usize) = |s| s.max_payload_bytes = max_bytes.clamp(1, MAX_GSO_PAYLOAD_BYTES);
-        "Updates the path MTU / maximum single-segment size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`)." set_path_mtu(mtu: usize) = |s| s.max_segment_size = mtu.clamp(1, MAX_GSO_PAYLOAD_BYTES);
+        "Updates the maximum total UDP GSO payload size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`)." set_max_payload_bytes(max_bytes: usize) = |s| {
+            s.max_payload_bytes = max_bytes.clamp(1, MAX_GSO_PAYLOAD_BYTES);
+            if s.packet_count > 0 && s.segment_size > s.max_segment_size.min(s.max_payload_bytes) {
+                s.has_short_tail = true;
+            }
+        };
+        "Updates the path MTU / maximum single-segment size in bytes (clamped to `1..=MAX_GSO_PAYLOAD_BYTES`)." set_path_mtu(mtu: usize) = |s| {
+            s.max_segment_size = mtu.clamp(1, MAX_GSO_PAYLOAD_BYTES);
+            if s.packet_count > 0 && s.segment_size > s.max_segment_size.min(s.max_payload_bytes) {
+                s.has_short_tail = true;
+            }
+        };
         "Clears the queued batch while retaining allocated buffer capacity." clear() = |s| {
             s.buf.clear();
             (s.head, s.segment_size, s.leading_partial, s.packet_count, s.has_short_tail, s.ecn) = (0, 0, 0, 0, false, QuicEcnCodepoint::None);
@@ -871,6 +881,33 @@ impl QuicGsoBatcher {
     /// If `send_batch` returns `0 < sent < seg.data.len()` where `sent` is not a multiple of `segment_size`, the
     /// unsent remainder of that partially transmitted packet is isolated as a standalone leading segment on the next
     /// [`Self::peek`] / drain call before resuming the remaining intact packets at their original `segment_size`.
+    #[cold]
+    #[inline(never)]
+    fn finish_partial_drain(&mut self, sent: usize) {
+        if self.leading_partial > 0 {
+            self.head += sent;
+            self.leading_partial -= sent;
+            if self.leading_partial == 0 {
+                self.recompute_aligned_tail();
+            }
+            return;
+        }
+        let offset_in_seg = sent % self.segment_size;
+        self.head += sent;
+        let rem = self.buffered_bytes();
+        let lead = if offset_in_seg == 0 { rem } else { (self.segment_size - offset_in_seg).min(rem) };
+        if lead == rem {
+            self.leading_partial = 0;
+            self.recompute_aligned_tail();
+        } else {
+            self.leading_partial = lead;
+            let tail = rem - lead;
+            self.packet_count = 1 + tail.div_ceil(self.segment_size);
+            self.has_short_tail = !tail.is_multiple_of(self.segment_size);
+        }
+    }
+    /// Drains the buffered GSO batch via `send_batch`, preserving unsent tail bytes on partial send.
+    #[inline]
     pub fn drain_bytes_with<F: FnOnce(QuicGsoSegment<'_>) -> Result<usize, H3Error>>(&mut self, lifecycle: Option<&mut QuicLifecycle>, send_batch: F) -> Result<usize, H3Error> {
         let Some(seg) = self.peek() else { return Ok(0) };
         let bytes = seg.data.len();
@@ -883,28 +920,10 @@ impl QuicGsoBatcher {
         if let Some(lc) = lifecycle {
             lc.record_gso_batch_sent(sent)?;
         }
-        if self.leading_partial > 0 {
-            self.head += sent;
-            self.leading_partial -= sent;
-            if self.leading_partial == 0 {
-                self.recompute_aligned_tail();
-            }
-        } else if sent >= bytes {
+        if self.leading_partial == 0 && sent >= bytes {
             self.clear();
         } else {
-            let offset_in_seg = sent % self.segment_size;
-            self.head += sent;
-            let rem = self.buffered_bytes();
-            let lead = if offset_in_seg == 0 { rem } else { (self.segment_size - offset_in_seg).min(rem) };
-            if lead == rem {
-                self.leading_partial = 0;
-                self.recompute_aligned_tail();
-            } else {
-                self.leading_partial = lead;
-                let tail = rem - lead;
-                self.packet_count = 1 + tail.div_ceil(self.segment_size);
-                self.has_short_tail = !tail.is_multiple_of(self.segment_size);
-            }
+            self.finish_partial_drain(sent);
         }
         Ok(sent)
     }
@@ -1018,6 +1037,10 @@ pub const fn iter_coalesced_quic_packets(datagram: &[u8], short_dcid_len: usize)
 pub const TP_VERSION_INFORMATION: u64 = 0x11;
 #[doc = "Maximum number of 32-bit version entries accepted in RFC 9368 `version_information` or Version Negotiation packets (`64`)."]
 pub const MAX_VERSION_INFO_ENTRIES: usize = 64;
+#[inline]
+fn is_valid_version_negotiation_list(versions: &[u8]) -> bool {
+    !versions.is_empty() && (versions.len() & 3) == 0 && versions.len() / 4 <= MAX_VERSION_INFO_ENTRIES && !versions.as_chunks::<4>().0.iter().any(|&c| u32::from_be_bytes(c) == 0)
+}
 #[doc = "Returns `true` if `version` is a QUIC GREASE version (`0x?a?a?a?a`, RFC 9000 §15)."]
 #[inline]
 pub const fn is_grease_quic_version(version: u32) -> bool {
