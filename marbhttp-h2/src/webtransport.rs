@@ -29,7 +29,7 @@ use crate::{
     hpack::HeaderBlockScratch,
     validate::H2RequestHead,
 };
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
 pub use marbhttp_header_secure::webtransport::{
     check_same_origin, webtransport_request_headers, webtransport_request_headers_with_protocols, webtransport_response_headers, webtransport_response_headers_with_protocol, wt_stream_dir, wt_stream_is_bidi,
     wt_stream_is_client, OriginPolicy, WebTransportRequest, WebTransportSessionState, WebTransportStreamDir, CAPSULE_TYPE_WT_CLOSE_SESSION, CAPSULE_TYPE_WT_DATA_BLOCKED, CAPSULE_TYPE_WT_DRAIN_SESSION,
@@ -160,6 +160,15 @@ fn decode_pair_varint_exact(buf: &[u8]) -> Result<(u64, u64), H2Error> {
     let (v0, n0) = decode_varint(buf).map_err(map_varint_err)?;
     Ok((v0, decode_single_varint_exact(&buf[n0..])?))
 }
+fn decode_stream_limit_exact(buf: &[u8]) -> Result<u64, H2Error> {
+    let max_streams = decode_single_varint_exact(buf)?;
+    ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
+    Ok(max_streams)
+}
+fn validate_close_message(message: &[u8]) -> Result<(), H2Error> {
+    ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError);
+    Ok(())
+}
 /// Decodes a typed [`WtCapsule`] from a generic RFC 9297 [`Capsule`].
 pub fn decode_wt_capsule<'a>(capsule: &Capsule<'a>) -> Result<WtCapsule<'a>, H2Error> {
     decode_wt_capsule_parts(capsule.capsule_type(), capsule.payload())
@@ -176,8 +185,7 @@ fn decode_wt_capsule_parts<'a>(capsule_type: u64, value: &'a [u8]) -> Result<WtC
         CAPSULE_TYPE_WT_MAX_DATA => decode_single_varint_exact(value).map(|max_data| WtCapsule::MaxData { max_data }),
         CAPSULE_TYPE_WT_MAX_STREAM_DATA => decode_pair_varint_exact(value).map(|(stream_id, max_stream_data)| WtCapsule::MaxStreamData { stream_id, max_stream_data }),
         CAPSULE_TYPE_WT_MAX_STREAMS_BIDI | CAPSULE_TYPE_WT_MAX_STREAMS_UNI | CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI | CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI => {
-            let max_streams = decode_single_varint_exact(value)?;
-            ensure!(max_streams <= WT_MAX_STREAMS_LIMIT, H2Error::CapsuleError);
+            let max_streams = decode_stream_limit_exact(value)?;
             Ok(if matches!(capsule_type, CAPSULE_TYPE_WT_MAX_STREAMS_BIDI | CAPSULE_TYPE_WT_MAX_STREAMS_UNI) {
                 WtCapsule::MaxStreams { bidi: capsule_type == CAPSULE_TYPE_WT_MAX_STREAMS_BIDI, max_streams }
             } else {
@@ -188,7 +196,7 @@ fn decode_wt_capsule_parts<'a>(capsule_type: u64, value: &'a [u8]) -> Result<WtC
         CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED => decode_pair_varint_exact(value).map(|(stream_id, max_stream_data)| WtCapsule::StreamDataBlocked { stream_id, max_stream_data }),
         CAPSULE_TYPE_WT_CLOSE_SESSION => {
             let (code_bytes, message) = value.split_first_chunk::<4>().ok_or(H2Error::CapsuleError)?;
-            ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError);
+            validate_close_message(message)?;
             Ok(WtCapsule::CloseSession { error_code: u32::from_be_bytes(*code_bytes), message })
         }
         CAPSULE_TYPE_WT_DRAIN_SESSION => {
@@ -223,7 +231,7 @@ pub(crate) fn encode_wt_capsule_parts<'a>(capsule: &WtCapsule<'a>, prefix_buf: &
             plen = encode_varint(max_streams, &mut pre).map_err(map_varint_err)?;
         }
         WtCapsule::CloseSession { error_code, message } => {
-            ensure!(message.len() <= WT_CLOSE_MESSAGE_MAX_LEN && core::str::from_utf8(message).is_ok(), H2Error::CapsuleError);
+            validate_close_message(message)?;
             pre[..4].copy_from_slice(&error_code.to_be_bytes());
             (plen, body) = (4, message);
         }
@@ -314,7 +322,7 @@ struct WtFlowState {
     session_send_bytes: u64,
     next_local_seq: [u64; 2],
     closed_peer_watermark: [u64; 2],
-    closed_peer: [Vec<(u64, u64)>; 2],
+    closed_peer: [VecDeque<(u64, u64)>; 2],
 }
 /// Bounded, `#![no_std]` + `alloc` WebTransport-over-HTTP/2 session state machine with stream multiplexing,
 /// per-session and per-stream flow control, and anti-DoS resource bounds.
@@ -429,13 +437,19 @@ impl WebTransportSession {
         }
         if seq == *wm {
             *wm = wm.saturating_add(1);
-            if ivs.first().is_some_and(|&(s, _)| s == *wm) {
-                *wm = ivs.remove(0).1;
+            if ivs.front().is_some_and(|&(s, _)| s == *wm)
+                && let Some((_, end)) = ivs.pop_front()
+            {
+                *wm = end;
             }
             return Ok(());
         }
         match (idx > 0 && ivs[idx - 1].1 == seq, idx < ivs.len() && ivs[idx].0 == seq.saturating_add(1)) {
-            (true, true) => ivs[idx - 1].1 = ivs.remove(idx).1,
+            (true, true) => {
+                if let Some((_, end)) = ivs.remove(idx) {
+                    ivs[idx - 1].1 = end;
+                }
+            }
             (true, false) => ivs[idx - 1].1 = seq.saturating_add(1),
             (false, true) => ivs[idx].0 = seq,
             (false, false) => {
@@ -455,7 +469,7 @@ impl WebTransportSession {
     fn close_session_state(&mut self, error_code: u32) {
         (self.state, self.flow.close_error_code) = (WebTransportSessionState::Closed, Some(error_code));
         self.streams.clear();
-        self.flow.closed_peer.iter_mut().for_each(Vec::clear);
+        self.flow.closed_peer.iter_mut().for_each(VecDeque::clear);
     }
     fn update_tracked_stream(&mut self, stream_id: u64, f: impl FnOnce(&mut WtStreamEntry)) -> Result<(), H2Error> {
         self.check_stream_id_bounds(stream_id)?;

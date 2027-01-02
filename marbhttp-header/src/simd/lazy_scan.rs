@@ -66,6 +66,7 @@ pub(crate) fn checked_lookup(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> R
 // --- Consolidated lazy SIMD/SWAR kernels behind zero-cost SimdBlock trait ---
 pub(crate) trait SimdBlock: Copy {
     const LANES: usize;
+    const FULL_MASK: u64 = if Self::LANES == 64 { u64::MAX } else { (1u64 << Self::LANES) - 1 };
     type Vec: Copy;
     /// # Safety
     /// all raw pointers, offsets, and output ranges must be valid and in bounds for the accessed lengths.
@@ -134,13 +135,13 @@ pub(crate) unsafe fn blank_search_tier<B: SimdBlock>(buf: &[u8], hs: usize, tot:
     }
     // SAFETY: caller verified `tot >= B::LANES`, `hs >= 1`, and CPU feature support for `B`.
     unsafe {
-        let (cr, lf, ptr, mut bp, clip) = (B::splat(13), B::splat(10), buf.as_ptr(), hs - 1, if B::LANES == 64 { u64::MAX } else { (1u64 << B::LANES) - 1 });
+        let (cr, lf, ptr, mut bp) = (B::splat(13), B::splat(10), buf.as_ptr(), hs - 1);
         let mut prev_lf = 0u64;
         while bp + B::LANES <= tot {
             let d = B::load(ptr.add(bp));
             let (crm, lfm) = (B::eq_mask(d, cr), B::eq_mask(d, lf));
             let next_lf = if bp + B::LANES < tot { u64::from(*ptr.add(bp + B::LANES) == b'\n') << (B::LANES - 1) } else { 0 };
-            let blank = (((lfm << 1) | prev_lf) & (lfm | (crm & ((lfm >> 1) | next_lf)))) & clip;
+            let blank = (((lfm << 1) | prev_lf) & (lfm | (crm & ((lfm >> 1) | next_lf)))) & B::FULL_MASK;
             if blank != 0 {
                 return Some(bp + blank.trailing_zeros() as usize);
             }
@@ -152,7 +153,7 @@ pub(crate) unsafe fn blank_search_tier<B: SimdBlock>(buf: &[u8], hs: usize, tot:
             let sk = bp.max(hs) - abp;
             let d = B::load(ptr.add(abp));
             let (crm, lfm) = (B::eq_mask(d, cr), B::eq_mask(d, lf));
-            let blank = ((lfm << 1) & (lfm | (crm & (lfm >> 1)))) & clip & !((1u64 << sk) - 1);
+            let blank = ((lfm << 1) & (lfm | (crm & (lfm >> 1)))) & B::FULL_MASK & !((1u64 << sk) - 1);
             if blank != 0 {
                 return Some(abp + blank.trailing_zeros() as usize);
             }
@@ -161,17 +162,17 @@ pub(crate) unsafe fn blank_search_tier<B: SimdBlock>(buf: &[u8], hs: usize, tot:
     }
 }
 #[inline(always)]
-fn tier_tail_window(bp: usize, hs: usize, he: usize, tot: usize, lanes: usize, full_mask: u64) -> Option<(usize, u64)> {
-    if bp + lanes <= tot {
+fn tier_tail_window<B: SimdBlock>(bp: usize, hs: usize, he: usize, tot: usize) -> Option<(usize, u64)> {
+    if bp + B::LANES <= tot {
         return Some((bp, (1u64 << (he - bp)) - 1));
     }
-    let (abp, sb, eb) = (tot - lanes, bp - (tot - lanes) + usize::from(bp == hs), he - (tot - lanes));
-    (sb < eb).then(|| (abp, (if eb >= lanes { full_mask } else { (1u64 << eb) - 1 }) & !((1u64 << sb) - 1)))
+    let (abp, sb, eb) = (tot - B::LANES, bp - (tot - B::LANES) + usize::from(bp == hs), he - (tot - B::LANES));
+    (sb < eb).then(|| (abp, (if eb >= B::LANES { B::FULL_MASK } else { (1u64 << eb) - 1 }) & !((1u64 << sb) - 1)))
 }
 /// # Safety
 /// caller must uphold the target CPU feature and buffer/pointer bounds invariants.
 #[inline(always)]
-unsafe fn header_cand_mask<B: SimdBlock>(buf: &[u8], ptr: *const u8, at: usize, hs: usize, (lf, fv, tv): (B::Vec, B::Vec, B::Vec), vm: u64, full_mask: u64) -> u64 {
+unsafe fn header_cand_mask<B: SimdBlock>(buf: &[u8], ptr: *const u8, at: usize, hs: usize, (lf, fv, tv): (B::Vec, B::Vec, B::Vec), vm: u64) -> u64 {
     // SAFETY: caller guarantees `at + B::LANES <= buf.len()` and CPU feature support for `B`.
     unsafe {
         let d = B::load(ptr.add(at));
@@ -180,7 +181,7 @@ unsafe fn header_cand_mask<B: SimdBlock>(buf: &[u8], ptr: *const u8, at: usize, 
             return 0;
         }
         let pe = if at > hs { u64::from(buf[at - 1] == b'\n') } else { 0 };
-        (((B::eq_mask(d, lf) << 1) | pe) & full_mask) & fm
+        (((B::eq_mask(d, lf) << 1) | pe) & B::FULL_MASK) & fm
     }
 }
 /// # Safety
@@ -190,10 +191,9 @@ pub(crate) unsafe fn get_header_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: us
     // SAFETY: caller verified `buf.len() >= B::LANES`, `he <= buf.len()`, and CPU feature support for `B`.
     unsafe {
         let (tot, ptr, vecs, mut bp) = (buf.len(), buf.as_ptr(), (B::splat(10), B::splat(fm0), B::splat(t0)), hs);
-        let full_mask = if B::LANES == 64 { u64::MAX } else { (1u64 << B::LANES) - 1 };
         let v0 = 'hit: {
             while bp + B::LANES <= he {
-                let cand = header_cand_mask::<B>(buf, ptr, bp, hs, vecs, full_mask, full_mask);
+                let cand = header_cand_mask::<B>(buf, ptr, bp, hs, vecs, B::FULL_MASK);
                 if cand != 0
                     && let Some(v) = check_candidates(buf, bp, cand, he, name, lf0, lt0)
                 {
@@ -202,8 +202,8 @@ pub(crate) unsafe fn get_header_tier<B: SimdBlock>(buf: &[u8], hs: usize, he: us
                 bp += B::LANES;
             }
             if bp < he {
-                let (abp, vm) = tier_tail_window(bp, hs, he, tot, B::LANES, full_mask)?;
-                let cand = header_cand_mask::<B>(buf, ptr, abp, hs, vecs, vm, full_mask);
+                let (abp, vm) = tier_tail_window::<B>(bp, hs, he, tot)?;
+                let cand = header_cand_mask::<B>(buf, ptr, abp, hs, vecs, vm);
                 if cand != 0
                     && let Some(v) = check_candidates(buf, abp, cand, he, name, lf0, lt0)
                 {
@@ -829,10 +829,9 @@ pub(crate) unsafe fn next_header_matches_batch_tier<B: SimdBlock>(buf: &[u8], hs
     // SAFETY: Caller verified `buf.len() >= B::LANES`, `he <= buf.len()`, and CPU feature support for `B`.
     unsafe {
         let (tot, ptr, vecs, mut bp) = (buf.len(), buf.as_ptr(), (B::splat(10), B::splat(fm0), B::splat(t0)), hs);
-        let full_mask = if B::LANES == 64 { u64::MAX } else { (1u64 << B::LANES) - 1 };
         macro_rules! scan_blk {
             ($at:expr, $vm:expr) => {{
-                let mut cand = header_cand_mask::<B>(buf, ptr, $at, hs, vecs, $vm, full_mask);
+                let mut cand = header_cand_mask::<B>(buf, ptr, $at, hs, vecs, $vm);
                 while cand != 0 {
                     let pos = $at + cand.trailing_zeros() as usize;
                     cand &= cand - 1;
@@ -861,10 +860,10 @@ pub(crate) unsafe fn next_header_matches_batch_tier<B: SimdBlock>(buf: &[u8], hs
         while bp + B::LANES <= he {
             let at = bp;
             bp += B::LANES;
-            scan_blk!(at, full_mask);
+            scan_blk!(at, B::FULL_MASK);
         }
         if bp < he
-            && let Some((abp, vm)) = tier_tail_window(bp, hs, he, tot, B::LANES, full_mask)
+            && let Some((abp, vm)) = tier_tail_window::<B>(bp, hs, he, tot)
         {
             bp = he;
             scan_blk!(abp, vm);

@@ -568,7 +568,7 @@ mod safe_plan {
     mod x64_native {
         use super::*;
         #[inline(always)]
-        fn clear_uninit_tail(headers: &mut [MaybeUninit<Header>], cnt: usize, prev: usize) {
+        fn clear_tail_uninit_if(headers: &mut [MaybeUninit<Header>], cnt: usize, prev: usize) {
             if cnt < prev {
                 crate::span::clear_headers_tail_uninit(&mut headers[cnt..prev]);
             }
@@ -584,7 +584,7 @@ mod safe_plan {
             });
             let cnt = count_of(&h);
             *o = h;
-            clear_uninit_tail(headers, cnt, prev);
+            clear_tail_uninit_if(headers, cnt, prev);
             r
         }
         macro_rules! def_with_head {
@@ -604,7 +604,7 @@ mod safe_plan {
         pub(crate) fn finish_native_req(o: &mut RequestHead, headers: &mut [MaybeUninit<Header>], mlen: usize, pe: usize, ver: u8, prev: usize, cnt: usize) {
             let ps = mlen + 1;
             (o.method, o.path, o.version, o.count) = (Span { off: 0, len: mlen as u32 }, Span { off: ps as u32, len: (pe - ps) as u32 }, ver, cnt);
-            clear_uninit_tail(headers, cnt, prev);
+            clear_tail_uninit_if(headers, cnt, prev);
         }
         #[cold]
         #[inline(never)]
@@ -614,7 +614,7 @@ mod safe_plan {
         #[inline(always)]
         pub(crate) fn finish_native_resp(o: &mut ResponseHead, headers: &mut [MaybeUninit<Header>], ver: u8, code: u16, reason: Span, prev: usize, cnt: usize) {
             (o.version, o.code, o.reason, o.count) = (ver, code, reason, cnt);
-            clear_uninit_tail(headers, cnt, prev);
+            clear_tail_uninit_if(headers, cnt, prev);
         }
         #[cold]
         #[inline(never)]
@@ -642,7 +642,7 @@ mod safe_plan {
                     Ok(end)
                 }
                 Err(e) => {
-                    clear_uninit_tail(headers, 0, written.max(prev).min(headers.len()));
+                    clear_tail_uninit_if(headers, 0, written.max(prev).min(headers.len()));
                     reset(o);
                     Err(e)
                 }
@@ -938,7 +938,8 @@ pub use safe_plan::{avx2_ctl_tail_plan, hdr_tail_window, range_ows_span_clean, r
 #[cfg(any())]
 pub use uri_range::{
     dec_range_spec_inline, dec_range_u64, decode_range_chunk_inline, load_range_masks_avx2, load_range_masks_sse2, nibble_lut_bad_512_mask, parse_byte_ranges_avx2, parse_byte_ranges_avx2_single, parse_byte_ranges_sse2,
-    path_scan_avx2_32, path_scan_avx512_64, path_scan_inner, range_classify_neon, scan_abs_http_avx2, scan_abs_http_neon, scan_abs_http_uri_fast, scan_reason_fast_sse2, scan_uri_pq_avx512, scan_uri_pq_fast,
+    path_scan_avx2_32, path_scan_avx512_64, path_scan_inner, path_scan_inner as path_scan_fused, range_classify_neon, scan_abs_http_avx2, scan_abs_http_neon, scan_abs_http_uri_fast, scan_reason_fast_sse2,
+    scan_uri_pq_avx512, scan_uri_pq_fast,
 };
 #[cfg(any())]
 pub use {ascii_str_unchecked, load16_sse2, parse_byte_ranges_x86_body, HOST_LO_T, PCHAR_LO_T, TCHAR_A, TCHAR_A_NO_US, TCHAR_B};

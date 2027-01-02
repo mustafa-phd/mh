@@ -223,24 +223,17 @@ pub(crate) fn parse_headers_with<const RESUME: bool, const TRACK_US: bool>(
             let nstart = if RESUME && hp == 1 { hs } else { pos };
             let need_us = (RESUME && fused && (flags & crate::span::CUR_US) == 0) || (TRACK_US && us_idx == usize::MAX);
             let (scan, saw_us) = if need_us { swar_name_scan_track_us(buf, nstart) } else { (swar_name_scan(buf, nstart), false) };
+            if RESUME && fused && saw_us {
+                flags |= crate::span::CUR_US;
+            }
             match scan {
                 SwarNameScan::Colon(c) if c > ns => {
-                    if saw_us {
-                        if RESUME && fused {
-                            flags |= crate::span::CUR_US;
-                        }
-                        if TRACK_US && us_idx == usize::MAX {
-                            us_idx = cnt;
-                        }
+                    if TRACK_US && saw_us && us_idx == usize::MAX {
+                        us_idx = cnt;
                     }
                     (c, 0)
                 }
-                SwarNameScan::Eof => {
-                    if RESUME && fused && saw_us {
-                        flags |= crate::span::CUR_US;
-                    }
-                    inc!(ns, 1, tot, 0);
-                }
+                SwarNameScan::Eof => inc!(ns, 1, tot, 0),
                 _ => return Err(Error::Invalid),
             }
         };

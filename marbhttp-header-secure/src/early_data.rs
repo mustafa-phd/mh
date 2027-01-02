@@ -40,7 +40,7 @@ doc_err_enum! {
     pub enum EarlyDataError {
         Empty => "`Early-Data` header value was empty.", "empty Early-Data header value";
         InvalidValue => "`Early-Data` header value was not `1`.", "invalid Early-Data header value";
-        Overflow => "Destination [`ByteSink`] overflowed.", "Early-Data sink overflow";
+        Overflow => "Destination [`crate::ByteSink`] overflowed.", "Early-Data sink overflow";
     }
 }
 crate::impl_from_sink_overflow!(EarlyDataError => Overflow);

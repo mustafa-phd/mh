@@ -17,8 +17,10 @@ use crate::{
     varint::{decode_varint, encode_varint_into, varint_len, MAX_VARINT},
     write_atomic,
 };
-use alloc::{borrow::Cow, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[doc(hidden)]
+pub use marbhttp_header_secure::proxy_status::{parse_proxy_status_fast, ps_scan_qstr_cold, ps_scan_qstr_end, ps_scan_tok, swar_bad_qstr, PS_QSTR, PS_TOK_START};
 use marbhttp_header_secure::{
     binary_http::{as_dyn_sink, IntSet},
     sfv::{self, BareItem},
@@ -334,7 +336,7 @@ masque_wrap! {
         = marbhttp_header_secure::proxy_status::encode_proxy_status(entries, out).map_err(map_proxy_status_err);
     "Parses an RFC 9209 `Proxy-Status` Structured Field List in a single pass."
         => parse_proxy_status(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error>
-        = match parse_proxy_status_fast(header_value) { Some(v) => Ok(v), None => parse_proxy_status_slow(header_value) };
+        = marbhttp_header_secure::proxy_status::parse_proxy_status(header_value).map_err(map_proxy_status_err);
     "Transactionally encodes `entry` into `out` as an RFC 9209 `Proxy-Status` header value and returns `(recommended_status_bytes, bytes_written)` for constructing a MASQUE error response."
         => encode_masque_error_response<S: ByteSink + ?Sized>(entry: &ProxyStatusEntry<'_>, out: &mut S) -> Result<(&'static [u8], usize), H3Error>
         = Ok((entry.recommended_status_bytes(), encode_proxy_status_entry(entry, out)?));
@@ -378,192 +380,6 @@ const fn map_proxy_status_err(err: marbhttp_header_secure::proxy_status::ProxySt
     } else {
         H3Error::InvalidHeaderValue
     }
-}
-const PS_TOK: u8 = 1;
-const PS_TOK_START: u8 = 2;
-const PS_QSTR: u8 = 4;
-const PS_LUT: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let b = i as u8;
-        let mut f = 0u8;
-        if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b':' | b'/') {
-            f |= PS_TOK;
-        }
-        if b.is_ascii_alphabetic() || b == b'*' {
-            f |= PS_TOK_START;
-        }
-        if b >= 0x20 && b <= 0x7e && b != b'"' && b != b'\\' {
-            f |= PS_QSTR;
-        }
-        t[i] = f;
-        i += 1;
-    }
-    t
-};
-#[inline(always)]
-fn ps_scan_tok(b: &[u8]) -> usize {
-    let Some((&first, tail)) = b.split_first() else { return 0 };
-    ret_if!((PS_LUT[first as usize] & PS_TOK_START) == 0, 0);
-    let mut n = 1;
-    for &c in tail {
-        if (PS_LUT[c as usize] & PS_TOK) == 0 {
-            break;
-        }
-        n += 1;
-    }
-    n
-}
-#[inline(always)]
-const fn swar_bad_qstr(w: u64) -> u64 {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let non_ascii_or_del = (w | w.wrapping_add(LO)) & HI;
-    let below_sp = w.wrapping_sub(0x2020_2020_2020_2020) & HI;
-    let q = w ^ 0x2222_2222_2222_2222;
-    let has_q = q.wrapping_sub(LO) & !q & HI;
-    let bs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
-    let has_bs = bs.wrapping_sub(LO) & !bs & HI;
-    non_ascii_or_del | below_sp | has_q | has_bs
-}
-#[inline(always)]
-fn ps_scan_qstr_end(b: &[u8]) -> Option<usize> {
-    let mut i = 0usize;
-    let (chunks, rem) = b.as_chunks::<8>();
-    for chunk in chunks {
-        let bad = swar_bad_qstr(u64::from_ne_bytes(*chunk));
-        if bad != 0 {
-            let off = (bad.trailing_zeros() >> 3) as usize;
-            return (chunk[off] == b'"').then_some(i + off);
-        }
-        i += 8;
-    }
-    for &c in rem {
-        ret_if!((PS_LUT[c as usize] & PS_QSTR) == 0, (c == b'"').then_some(i));
-        i += 1;
-    }
-    None
-}
-#[cold]
-#[inline(never)]
-fn ps_scan_qstr_cold(b: &[u8]) -> Option<usize> {
-    ps_scan_qstr_end(b)
-}
-#[cold]
-#[inline(never)]
-fn ps_scan_tok_cold(b: &[u8]) -> usize {
-    ps_scan_tok(b)
-}
-#[inline(always)]
-fn parse_proxy_status_fast(header_value: &[u8]) -> Option<Vec<ProxyStatusEntry<'_>>> {
-    ret_if!(header_value.len() > MAX_PROXY_STATUS_PARAM_LEN, None);
-    let s = core::str::from_utf8(header_value).ok()?;
-    let b = s.as_bytes();
-    let len = b.len();
-    let mut i = 0usize;
-    while i < len && (b[i] == b' ' || b[i] == b'\t') {
-        i += 1;
-    }
-    ret_if!(i >= len, None);
-    let mut out = Vec::with_capacity(if len <= 64 { 1 } else { 2 });
-    loop {
-        ret_if!(out.len() >= MAX_PROXY_STATUS_ENTRIES, None);
-        let proxy = if b[i] == b'"' {
-            let k = ps_scan_qstr_cold(&b[i + 1..])?;
-            let val = &s[i + 1..i + 1 + k];
-            i += k + 2;
-            ProxyId::String(Cow::Borrowed(val))
-        } else {
-            let n = ps_scan_tok(&b[i..]);
-            ret_if!(n == 0, None);
-            let val = &s[i..i + n];
-            i += n;
-            ProxyId::Token(Cow::Borrowed(val))
-        };
-        out.push(ProxyStatusEntry { proxy, error: None, next_hop: None, next_protocol: None, received_status: None, details: None, rcode: None });
-        let entry = out.last_mut()?;
-        let mut params = 0usize;
-        while i < len && b[i] == b';' {
-            i += 1;
-            while i < len && b[i] == b' ' {
-                i += 1;
-            }
-            params += 1;
-            ret_if!(params > MAX_PROXY_STATUS_PARAMS || i >= len, None);
-            let rest = &b[i..];
-            let qslot: Option<&mut Option<Cow<'_, str>>> = match rest[0] {
-                b'e' if let Some(val) = rest.strip_prefix(b"error=") => {
-                    let n = ps_scan_tok(val);
-                    ret_if!(n == 0, None);
-                    entry.error = ProxyErrorType::from_token(&val[..n]);
-                    i += 6 + n;
-                    None
-                }
-                b'd' if rest.starts_with(b"details=") => {
-                    i += 8;
-                    Some(&mut entry.details)
-                }
-                b'r' if rest.starts_with(b"rcode=") => {
-                    i += 6;
-                    Some(&mut entry.rcode)
-                }
-                b'r' if let Some(val) = rest.strip_prefix(b"received-status=") => {
-                    let &[d0, d1, d2] = val.first_chunk::<3>()?;
-                    ret_if!(!matches!(d0, b'1'..=b'9') || !d1.is_ascii_digit() || !d2.is_ascii_digit() || matches!(val.get(3), Some(b'0'..=b'9' | b'.')), None);
-                    entry.received_status = Some(((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16));
-                    i += 19;
-                    None
-                }
-                b'n' if let Some(val) = rest.strip_prefix(b"next-protocol=") => {
-                    let n = ps_scan_tok(val);
-                    ret_if!(n == 0, None);
-                    entry.next_protocol = Some(Cow::Borrowed(&val[..n]));
-                    i += 14 + n;
-                    None
-                }
-                b'n' if let Some(val) = rest.strip_prefix(b"next-hop=") => {
-                    i += 9;
-                    if val.first() == Some(&b'"') {
-                        let k = ps_scan_qstr_cold(&val[1..])?;
-                        entry.next_hop = Some(Cow::Borrowed(&s[i + 1..i + 1 + k]));
-                        i += k + 2;
-                    } else {
-                        let n = ps_scan_tok_cold(val);
-                        ret_if!(n == 0, None);
-                        entry.next_hop = Some(Cow::Borrowed(&s[i..i + n]));
-                        i += n;
-                    }
-                    None
-                }
-                _ => return None,
-            };
-            if let Some(slot) = qslot {
-                ret_if!(b.get(i) != Some(&b'"'), None);
-                let k = ps_scan_qstr_end(&b[i + 1..])?;
-                *slot = Some(Cow::Borrowed(&s[i + 1..i + 1 + k]));
-                i += k + 2;
-            }
-        }
-        ret_if!(i >= len, Some(out));
-        if b[i] != b',' {
-            while i < len && (b[i] == b' ' || b[i] == b'\t') {
-                i += 1;
-            }
-            ret_if!(i >= len, Some(out));
-            ret_if!(b[i] != b',', None);
-        }
-        i += 1;
-        while i < len && (b[i] == b' ' || b[i] == b'\t') {
-            i += 1;
-        }
-        ret_if!(i >= len, None);
-    }
-}
-#[cold]
-#[inline(never)]
-fn parse_proxy_status_slow(header_value: &[u8]) -> Result<Vec<ProxyStatusEntry<'_>>, H3Error> {
-    marbhttp_header_secure::proxy_status::parse_proxy_status(header_value).map_err(map_proxy_status_err)
 }
 /// Builds RFC 9209 MASQUE error response headers pairing the recommended HTTP `:status` for `error` with a pre-encoded `proxy-status` header value.
 #[inline]
@@ -671,62 +487,64 @@ impl AssignedIpIndex {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct ProtoRangeSet<T> {
+    any: Vec<(T, T)>,
+    proto: Vec<(u8, T, T)>,
+}
+impl<T: Copy + Ord> ProtoRangeSet<T> {
+    const fn new() -> Self {
+        Self { any: Vec::new(), proto: Vec::new() }
+    }
+    fn clear(&mut self) {
+        self.any.clear();
+        self.proto.clear();
+    }
+    fn push(&mut self, proto: u8, s: T, e: T) {
+        if s <= e {
+            if proto == 0 {
+                self.any.push((s, e));
+            } else {
+                self.proto.push((proto, s, e));
+            }
+        }
+    }
+    #[inline]
+    fn matches(&self, proto: u8, val: T) -> bool {
+        contains_interval(&self.any, val) || (!self.proto.is_empty() && contains_proto_interval(&self.proto, proto, val))
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RouteIpIndex {
-    v4_any: Vec<(u32, u32)>,
-    v6_any: Vec<(u128, u128)>,
-    v4_proto: Vec<(u8, u32, u32)>,
-    v6_proto: Vec<(u8, u128, u128)>,
+    v4: ProtoRangeSet<u32>,
+    v6: ProtoRangeSet<u128>,
 }
 impl RouteIpIndex {
     const fn new() -> Self {
-        Self { v4_any: Vec::new(), v6_any: Vec::new(), v4_proto: Vec::new(), v6_proto: Vec::new() }
+        Self { v4: ProtoRangeSet::new(), v6: ProtoRangeSet::new() }
     }
     fn rebuild(&mut self, routes: &[IpAddressRange]) {
-        self.v4_any.clear();
-        self.v6_any.clear();
-        self.v4_proto.clear();
-        self.v6_proto.clear();
+        self.v4.clear();
+        self.v6.clear();
         for r in routes {
             match (r.start, r.end) {
-                (IpAddr::V4(s), IpAddr::V4(e)) => {
-                    let (sv, ev) = (u32::from_be_bytes(s.octets()), u32::from_be_bytes(e.octets()));
-                    if sv <= ev {
-                        if r.ip_protocol == 0 {
-                            self.v4_any.push((sv, ev));
-                        } else {
-                            self.v4_proto.push((r.ip_protocol, sv, ev));
-                        }
-                    }
-                }
-                (IpAddr::V6(s), IpAddr::V6(e)) => {
-                    let (sv, ev) = (u128::from_be_bytes(s.octets()), u128::from_be_bytes(e.octets()));
-                    if sv <= ev {
-                        if r.ip_protocol == 0 {
-                            self.v6_any.push((sv, ev));
-                        } else {
-                            self.v6_proto.push((r.ip_protocol, sv, ev));
-                        }
-                    }
-                }
+                (IpAddr::V4(s), IpAddr::V4(e)) => self.v4.push(r.ip_protocol, u32::from_be_bytes(s.octets()), u32::from_be_bytes(e.octets())),
+                (IpAddr::V6(s), IpAddr::V6(e)) => self.v6.push(r.ip_protocol, u128::from_be_bytes(s.octets()), u128::from_be_bytes(e.octets())),
                 _ => {}
             }
         }
-        merge_u32_intervals(&mut self.v4_any);
-        merge_intervals(&mut self.v6_any, |e, s| s <= e.saturating_add(1));
-        merge_proto_u32_intervals(&mut self.v4_proto);
-        merge_proto_intervals(&mut self.v6_proto, |e, s| s <= e.saturating_add(1));
+        merge_u32_intervals(&mut self.v4.any);
+        merge_intervals(&mut self.v6.any, |e, s| s <= e.saturating_add(1));
+        merge_proto_u32_intervals(&mut self.v4.proto);
+        merge_proto_intervals(&mut self.v6.proto, |e, s| s <= e.saturating_add(1));
     }
     #[inline]
     fn matches(&self, dst: IpAddr, ip_protocol: u8) -> bool {
         match dst {
             IpAddr::V4(v4) => {
                 let v = u32::from_be_bytes(v4.octets());
-                contains_u32(&self.v4_any, v) || (!self.v4_proto.is_empty() && contains_proto_u32(&self.v4_proto, ip_protocol, v))
+                contains_u32(&self.v4.any, v) || (!self.v4.proto.is_empty() && contains_proto_u32(&self.v4.proto, ip_protocol, v))
             }
-            IpAddr::V6(v6) => {
-                let v = u128::from_be_bytes(v6.octets());
-                contains_interval(&self.v6_any, v) || (!self.v6_proto.is_empty() && contains_proto_interval(&self.v6_proto, ip_protocol, v))
-            }
+            IpAddr::V6(v6) => self.v6.matches(ip_protocol, u128::from_be_bytes(v6.octets())),
         }
     }
 }
@@ -755,10 +573,12 @@ impl ConnectIpSession {
     #[doc = "Creates an empty RFC 9484 `connect-ip` session with a custom per-list entry cap (clamped to `1..=MAX_MASQUE_IP_ENTRIES`)."]
     #[inline]
     pub const fn with_max_entries(max_entries: usize) -> Self {
-        let cap = match max_entries {
-            0 => 1,
-            n if n > MAX_MASQUE_IP_ENTRIES => MAX_MASQUE_IP_ENTRIES,
-            n => n,
+        let cap = if max_entries == 0 {
+            1
+        } else if max_entries > MAX_MASQUE_IP_ENTRIES {
+            MAX_MASQUE_IP_ENTRIES
+        } else {
+            max_entries
         };
         Self {
             assigned_addresses: Vec::new(),
@@ -773,9 +593,7 @@ impl ConnectIpSession {
     #[doc = "Sets locally advertised routes, enforcing the session entry cap and IP range invariants."]
     pub fn set_local_routes(&mut self, routes: &[IpAddressRange]) -> Result<(), H3Error> {
         bail_if!(routes.len() > self.max_entries, H3Error::CapsuleError);
-        for &r in routes {
-            check_route_range(r)?;
-        }
+        routes.iter().try_for_each(|&r| check_route_range(r))?;
         self.local_routes.clear();
         self.local_routes.extend_from_slice(routes);
         Ok(())
@@ -799,9 +617,7 @@ impl ConnectIpSession {
                         self.pending_requests.retain(|r| !next.iter().any(|e| e.request_id == r.request_id));
                     } else {
                         let mut assigned_ids = IntSet::with_seed(crate::default_hash_seed());
-                        for e in &next {
-                            assigned_ids.insert(e.request_id);
-                        }
+                        next.iter().for_each(|e| _ = assigned_ids.insert(e.request_id));
                         self.pending_requests.retain(|r| !assigned_ids.contains(r.request_id));
                     }
                 }

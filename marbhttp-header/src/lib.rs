@@ -146,30 +146,6 @@ macro_rules! impl_req_target_methods {
     };
 }
 pub(crate) use impl_req_target_methods;
-macro_rules! impl_typed_header {
-    ($ty:ty, $err:ty, $kh:ident, |$v:ident| $dec:expr, |$s:ident, $o:ident| $enc:expr) => {
-        impl<'a> crate::TypedHeader<'a> for $ty {
-            type DecodeError = $err;
-            type EncodeError = crate::SinkOverflow;
-            const NAME: crate::TypedHeaderName = crate::TypedHeaderName::Known(crate::KnownHeader::$kh);
-            #[inline]
-            fn decode($v: &'a [u8]) -> core::result::Result<Self, Self::DecodeError> {
-                $dec
-            }
-            #[inline]
-            fn encode<S: crate::ByteSink + ?Sized>(&$s, $o: &mut S) -> core::result::Result<usize, Self::EncodeError> {
-                $enc
-            }
-        }
-    };
-    ($ty:ty, $err:ty, $kh:ident, copy) => {
-        crate::impl_typed_header!($ty, $err, $kh, |v| Self::parse(v), |self, out| Self::encode(*self, out));
-    };
-    ($ty:ty, $err:ty, $kh:ident) => {
-        crate::impl_typed_header!($ty, $err, $kh, |v| Self::parse(v), |self, out| Self::encode(self, out));
-    };
-}
-pub(crate) use impl_typed_header;
 #[inline(always)]
 pub(crate) fn skip_ows(b: &[u8], i: usize) -> usize {
     marbhttp_header_secure::_swar::skip_ows(b, i)
@@ -361,7 +337,19 @@ impl<'a> Allow<'a> {
         self.contains(method.as_bytes())
     }
 }
-impl_typed_header!(Allow<'a>, Error, Allow);
+impl<'a> TypedHeader<'a> for Allow<'a> {
+    type DecodeError = Error;
+    type EncodeError = SinkOverflow;
+    const NAME: TypedHeaderName = TypedHeaderName::Known(KnownHeader::Allow);
+    #[inline]
+    fn decode(v: &'a [u8]) -> result::Result<Self, Error> {
+        Self::parse(v)
+    }
+    #[inline]
+    fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> result::Result<usize, SinkOverflow> {
+        Self::encode(self, out)
+    }
+}
 impl fmt::Display for Allow<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         display_raw_token_list(self.raw, f)

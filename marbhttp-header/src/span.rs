@@ -483,11 +483,7 @@ impl SpanConfig {
     }
     #[inline(always)]
     const fn has_non_relaxed_header_leniency(&self, r: bool) -> bool {
-        if r {
-            self.has_resp_hdr_flags()
-        } else {
-            self.ignore_invalid_headers_in_requests
-        }
+        (r && self.has_resp_hdr_flags()) || (!r && self.ignore_invalid_headers_in_requests)
     }
     #[inline(always)]
     const fn is_strict(&self) -> bool {
@@ -500,11 +496,7 @@ impl SpanConfig {
     }
     #[inline(always)]
     const fn ignores_invalid_headers(&self, r: bool) -> bool {
-        if r {
-            self.ignore_invalid_headers_in_responses
-        } else {
-            self.ignore_invalid_headers_in_requests
-        }
+        (r && self.ignore_invalid_headers_in_responses) || (!r && self.ignore_invalid_headers_in_requests)
     }
     #[inline(always)]
     const fn from_secure_response(c: &SecureConfig) -> Self {
@@ -2022,7 +2014,7 @@ pub use marbhttp_header_secure::{validate_preparsed_response_headers, validate_r
 #[inline]
 pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<SecureOutcome, SecureError> {
     let status = match cfg.max_headers {
-        0..=64 => parse_request_secure(raw, &mut RequestN::<64>::default(), cfg)?,
+        ..=64 => parse_request_secure(raw, &mut RequestN::<64>::default(), cfg)?,
         #[cfg(feature = "alloc")]
         129.. => parse_request_secure_with_headers(raw, &mut RequestHead::default(), &mut alloc::vec![Header::default(); cfg.max_headers.min(raw.len() / 4 + 1)], cfg)?,
         _ => parse_request_secure(raw, &mut RequestN::<128>::default(), cfg)?,
