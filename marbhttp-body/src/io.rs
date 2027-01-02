@@ -303,9 +303,6 @@ impl<W> BufferedWriterCore<W> {
     }
 }
 impl<W: Write> BufferedWriterCore<W> {
-    pub(crate) fn run_sink<E: From<io::Error> + From<CE>, CE, T>(&mut self, f: impl FnOnce(&mut VecFlushSink<'_, W>) -> Result<T, CE>) -> Result<T, E> {
-        run_vec_flush_sink(&mut self.writer, &mut self.scratch, f)
-    }
     pub(crate) fn run_staged<E: From<io::Error> + From<CE>, CE, T>(&mut self, f: impl FnOnce(&mut StageSink<'_, 512>) -> Result<T, CE>) -> Result<T, E> {
         let mut sink = StageSink::<512>::new(&mut self.scratch);
         match f(&mut sink) {
@@ -586,15 +583,16 @@ pub struct BodyReader<R, P = BodyConfig, const BUF: usize = 4096> {
     data_end: usize,
     eof: bool,
     trailers: std::vec::Vec<OwnedTrailer>,
+    spare: std::vec::Vec<u8>,
 }
 impl<R, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF> {
     #[doc = "Wraps `inner` and `decoder` in a streaming [`std::io::Read`] adapter."]
     pub const fn new(inner: R, decoder: BodyDecoder<P>) -> Self {
-        Self { inner, decoder, buf: SpillBuf::new(), data_pos: 0, data_end: 0, eof: false, trailers: std::vec::Vec::new() }
+        Self { inner, decoder, buf: SpillBuf::new(), data_pos: 0, data_end: 0, eof: false, trailers: std::vec::Vec::new(), spare: std::vec::Vec::new() }
     }
     #[doc = "Wraps `inner` and `decoder` seeded with leftover `prefill` wire bytes (preserving exact pipelined byte order even when `prefill.len() > BUF`)."]
     pub fn with_prefill(inner: R, decoder: BodyDecoder<P>, prefill: &[u8]) -> Self {
-        Self { inner, decoder, buf: SpillBuf::with_prefill(prefill), data_pos: 0, data_end: 0, eof: false, trailers: std::vec::Vec::new() }
+        Self { inner, decoder, buf: SpillBuf::with_prefill(prefill), data_pos: 0, data_end: 0, eof: false, trailers: std::vec::Vec::new(), spare: std::vec::Vec::new() }
     }
     #[doc = "Returns a shared reference to the underlying inner reader."]
     pub const fn get_ref(&self) -> &R {
@@ -986,9 +984,19 @@ where
             let direct = self.decoder.direct_read_limit();
             let want = BUF.max(1);
             if direct >= want {
-                let mut data = std::vec![0u8; want];
-                let n = read_no_intr(&mut self.inner, &mut data)?;
+                let mut data = core::mem::take(&mut self.spare);
+                if data.len() < want {
+                    data.resize(want, 0);
+                }
+                let n = match read_no_intr(&mut self.inner, &mut data[..want]) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.spare = data;
+                        return Err(e);
+                    }
+                };
                 if n == 0 {
+                    self.spare = data;
                     self.finish_eof_io()?;
                     return Ok((!self.trailers.is_empty()).then(|| BodyFrame::Trailers(self.take_trailers())));
                 }
@@ -1005,7 +1013,12 @@ where
             chunk.len()
         };
         let can_coalesce = self.decoder.is_chunked_kind() && chunk_len < BUF && !self.decoder.is_done() && !self.buf.buffered().is_empty();
-        let mut data = std::vec::Vec::with_capacity(if can_coalesce { BUF.min(chunk_len.saturating_add(self.buf.buffered().len())) } else { chunk_len });
+        let target_cap = if can_coalesce { BUF.min(chunk_len.saturating_add(self.buf.buffered().len())) } else { chunk_len };
+        let mut data = core::mem::take(&mut self.spare);
+        data.clear();
+        if data.capacity() < target_cap {
+            data.reserve(target_cap);
+        }
         data.extend_from_slice(self.data_window());
         self.consume(chunk_len);
         if can_coalesce {
@@ -1019,6 +1032,11 @@ where
     fn size_hint(&self) -> SizeHint {
         let (b, h) = ((self.data_end - self.data_pos) as u64, self.decoder.size_hint());
         SizeHint::new(h.lower.saturating_add(b), h.upper.map(|u| u.saturating_add(b)))
+    }
+    fn recycle_data(&mut self, data: Self::Data) {
+        if data.capacity() >= self.spare.capacity() {
+            self.spare = data;
+        }
     }
 }
 #[doc = "Streaming `std::io::Write` adapter over any [`BodyEncoder`] using zero-copy vectored chunk framing."]
@@ -1065,11 +1083,13 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
     }
     #[doc = "Finalizes a chunked body with validated trailers atomically and returns `inner`."]
     pub fn finish_with_trailers<'a>(mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> io::Result<W> {
-        let mut buf = std::vec::Vec::new();
-        self.encoder.finish_with_trailers(trailers, &mut buf).map_err(|e| to_io_err(ErrorKind::InvalidInput, e))?;
-        if !buf.is_empty() {
-            self.inner.write_all(&buf)?;
+        let mut spill = std::vec::Vec::new();
+        let mut stage = StageSink::<512>::new(&mut spill);
+        if let Err(e) = self.encoder.finish_with_trailers(trailers, &mut stage) {
+            stage.discard();
+            return Err(to_io_err(ErrorKind::InvalidInput, e));
         }
+        stage.finish(&mut self.inner)?;
         Ok(self.inner)
     }
     fn write_vectored_frame(&mut self, frame: crate::VectoredChunk<'_>) -> io::Result<()> {
@@ -1105,6 +1125,7 @@ impl<W: Write, P: EncodePolicy> BodyWriter<W, P> {
                         return Ok(self.inner);
                     }
                     self.write_all(bytes)?;
+                    body.recycle_data(d);
                 }
                 BodyFrame::Trailers(t) => t.extend_trailers(&mut trailers),
             }
@@ -1190,6 +1211,7 @@ pub struct ReadBody<R, const BUF: usize = 8192> {
     next_want: usize,
     eof: bool,
     latched_err: u8,
+    spare: std::vec::Vec<u8>,
 }
 impl<R, const BUF: usize> ReadBody<R, BUF> {
     const ERR_NONE: u8 = 0;
@@ -1198,11 +1220,11 @@ impl<R, const BUF: usize> ReadBody<R, BUF> {
 
     #[doc = "Wraps `inner` into a streaming [`Body`] with unbounded [`SizeHint`]."]
     pub const fn new(inner: R) -> Self {
-        Self { inner, remaining: None, next_want: 0, eof: false, latched_err: Self::ERR_NONE }
+        Self { inner, remaining: None, next_want: 0, eof: false, latched_err: Self::ERR_NONE, spare: std::vec::Vec::new() }
     }
     #[doc = "Wraps `inner` into a streaming [`Body`] enforcing an exact `len`-byte payload with an exact [`SizeHint`] (returning an error on premature EOF or excess trailing bytes)."]
     pub const fn with_exact_len(inner: R, len: u64) -> Self {
-        Self { inner, remaining: Some(len), next_want: 0, eof: false, latched_err: Self::ERR_NONE }
+        Self { inner, remaining: Some(len), next_want: 0, eof: false, latched_err: Self::ERR_NONE, spare: std::vec::Vec::new() }
     }
     impl_inner_accessors!(R);
     #[cold]
@@ -1245,9 +1267,19 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
         } else {
             self.next_want.min(max_read)
         };
-        let mut out = std::vec![0u8; want];
-        let n = read_no_intr(&mut self.inner, &mut out)?;
+        let mut out = core::mem::take(&mut self.spare);
+        if out.len() < want {
+            out.resize(want, 0);
+        }
+        let n = match read_no_intr(&mut self.inner, &mut out[..want]) {
+            Ok(n) => n,
+            Err(e) => {
+                self.spare = out;
+                return Err(e);
+            }
+        };
         if n == 0 {
+            self.spare = out;
             self.eof = true;
             if let Some(rem) = self.remaining {
                 self.remaining = Some(0);
@@ -1276,6 +1308,11 @@ impl<R: Read, const BUF: usize> Body for ReadBody<R, BUF> {
             SizeHint::with_exact(rem)
         } else {
             SizeHint::default()
+        }
+    }
+    fn recycle_data(&mut self, data: Self::Data) {
+        if data.capacity() >= self.spare.capacity() {
+            self.spare = data;
         }
     }
 }
@@ -1310,13 +1347,18 @@ where
 {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.chunk.as_ref().is_some_and(|d| self.pos >= d.as_ref().len()) {
-            (self.chunk, self.pos) = (None, 0);
+            if let Some(old) = self.chunk.take() {
+                self.inner.recycle_data(old);
+            }
+            self.pos = 0;
         }
         while self.chunk.is_none() && !self.eof {
             match self.inner.next_frame().map_err(body_err_to_io)? {
                 Some(BodyFrame::Data(d)) => {
                     if !d.as_ref().is_empty() {
                         (self.chunk, self.pos) = (Some(d), 0);
+                    } else {
+                        self.inner.recycle_data(d);
                     }
                 }
                 Some(BodyFrame::Trailers(t)) => t.extend_trailers(&mut self.trailers),
@@ -1330,7 +1372,10 @@ where
             let len = data.as_ref().len();
             self.pos = self.pos.saturating_add(amt).min(len);
             if self.pos >= len {
-                (self.chunk, self.pos) = (None, 0);
+                if let Some(old) = self.chunk.take() {
+                    self.inner.recycle_data(old);
+                }
+                self.pos = 0;
             }
         }
     }
@@ -1382,11 +1427,15 @@ where
             if self.pos < s.len() {
                 push_slice(&s[self.pos..], self.inner.size_hint().lower);
             }
+            self.inner.recycle_data(chunk);
             self.pos = 0;
         }
         while !self.eof {
             match self.inner.next_frame().map_err(body_err_to_io)? {
-                Some(BodyFrame::Data(d)) => push_slice(d.as_ref(), self.inner.size_hint().lower),
+                Some(BodyFrame::Data(d)) => {
+                    push_slice(d.as_ref(), self.inner.size_hint().lower);
+                    self.inner.recycle_data(d);
+                }
                 Some(BodyFrame::Trailers(t)) => t.extend_trailers(&mut self.trailers),
                 None => self.eof = true,
             }

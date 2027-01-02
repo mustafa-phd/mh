@@ -325,6 +325,9 @@ impl<B: Body<Data: AsRef<[u8]>>, C: BodyClock> Body for TimeoutBody<B, C> {
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
     }
+    fn recycle_data(&mut self, data: Self::Data) {
+        self.inner.recycle_data(data);
+    }
 }
 #[cfg(feature = "std")]
 mod std_timeout {

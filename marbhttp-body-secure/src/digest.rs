@@ -238,6 +238,9 @@ where
             self.inner.size_hint()
         }
     }
+    fn recycle_data(&mut self, data: Self::Data) {
+        self.inner.recycle_data(data);
+    }
 }
 /// Streaming `std::io::Read` adapter verifying all read bytes in constant time against an RFC 9530 `Content-Digest` or `Repr-Digest` header upon reaching EOF.
 #[cfg(feature = "std")]

@@ -1464,6 +1464,46 @@ impl SecureTranscodeConfig {
         }
     }
     #[cfg(all(feature = "alloc", feature = "zstd"))]
+    /// Builds a policy-enforced [`SecureContentTranscoder`] decoding an RFC 9842 `dcz` stream with a reusable [`bcodec::ZstdSharedDictionary`] into `to` in O(1) per request.
+    pub fn transcoder_for_dcz_shared(&self, dict: bcodec::ZstdSharedDictionary, to: bcodec::ContentEncoding, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
+        bail_if!(to.is_dictionary(), bcodec::CodecError::UnsupportedEncoding);
+        self.check_dict_transcode_allowed(bcodec::ContentEncoding::Dcz, to)?;
+        bail_if!(!self.decompression.allowed_encodings.allows(bcodec::ContentEncoding::Zstd), bcodec::CodecError::UnsupportedEncoding);
+        let dec = self.decompression.wrap(bcodec::DczDecoder::from_shared_dictionary_with_max_window(dict, self.decompression.max_zstd_window_bytes));
+        Ok(SecureContentTranscoder { inner: ContentTranscoder::from_dcz_decoder(dec, to, level) })
+    }
+    #[cfg(all(feature = "alloc", feature = "zstd"))]
+    /// Builds a policy-enforced [`SecureContentTranscoder`] encoding an `identity` stream into RFC 9842 `dcz` with a reusable [`bcodec::ZstdSharedDictionary`] in O(1) per request.
+    pub fn transcoder_for_dcz_encode_shared(&self, dict: bcodec::ZstdSharedDictionary, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
+        bail_if!(
+            !self.policy.allow_dictionary_transcode || !self.policy.allowed_client.allows(bcodec::ContentEncoding::Dcz) || !self.policy.allowed_client.allows(bcodec::ContentEncoding::Zstd),
+            bcodec::CodecError::UnsupportedEncoding
+        );
+        Ok(SecureContentTranscoder { inner: ContentTranscoder::from_dcz_encoder(bcodec::DczEncoder::from_shared_dictionary(dict, level)) })
+    }
+    #[cfg(all(feature = "alloc", feature = "zstd"))]
+    /// Builds a policy-enforced [`SecureContentTranscoder`] executing an RFC 9842 `dcz` [`TranscodePlan`] with a reusable [`bcodec::ZstdSharedDictionary`] in O(1) per request.
+    pub fn transcoder_for_plan_with_dcz_shared(&self, plan: &TranscodePlan, dict: bcodec::ZstdSharedDictionary, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {
+        if plan.is_pass_through() {
+            return Ok(SecureContentTranscoder { inner: ContentTranscoder::from_plan_with_guard(plan, level, self.decompression.inner)? });
+        }
+        bail_if!(!self.policy.allow_dictionary_transcode, bcodec::CodecError::UnsupportedEncoding);
+        let outbound_dcz = plan.target == bcodec::ContentEncoding::Dcz || plan.headers.content_encoding == Some("dcz");
+        match plan.action {
+            TranscodeAction::Encode(bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd) if outbound_dcz => self.transcoder_for_dcz_encode_shared(dict, level),
+            TranscodeAction::Decode(bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd) if !outbound_dcz => self.transcoder_for_dcz_shared(dict, bcodec::ContentEncoding::Identity, level),
+            TranscodeAction::Transcode { from, to } if outbound_dcz && matches!(to, bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd) && !from.is_dictionary() => {
+                self.check_dict_transcode_allowed(from, bcodec::ContentEncoding::Dcz)?;
+                bail_if!(!self.policy.allowed_client.allows(bcodec::ContentEncoding::Zstd), bcodec::CodecError::UnsupportedEncoding);
+                let dec = self.decompression.decoder_for_typed_encoding(from)?;
+                let enc = bcodec::DczEncoder::from_shared_dictionary(dict, level);
+                Ok(SecureContentTranscoder { inner: ContentTranscoder::from_guarded_decoder_to_dcz(from, dec, enc) })
+            }
+            TranscodeAction::Transcode { from: bcodec::ContentEncoding::Dcz | bcodec::ContentEncoding::Zstd, to } if !outbound_dcz && !to.is_dictionary() => self.transcoder_for_dcz_shared(dict, to, level),
+            _ => Err(bcodec::CodecError::UnsupportedEncoding),
+        }
+    }
+    #[cfg(all(feature = "alloc", feature = "zstd"))]
     /// Builds a policy-enforced [`SecureContentTranscoder`] decoding an RFC 9842 `dcz` stream with `dict_bytes` into `to`,
     /// enforcing `self.policy.allow_dictionary_transcode`, `self.decompression.allowed_encodings`, `max_zstd_window_bytes`, and decompression-bomb limits.
     pub fn transcoder_for_dcz(&self, dict_bytes: &[u8], to: bcodec::ContentEncoding, level: bcodec::CompressionLevel) -> Result<SecureContentTranscoder, bcodec::CodecError> {

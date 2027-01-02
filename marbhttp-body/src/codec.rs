@@ -364,6 +364,10 @@ pub trait StreamCodec {
     fn sync_flush(&mut self, _output: &mut [u8]) -> Result<CodecProgress, CE> {
         Ok(CodecProgress { consumed: 0, produced: 0, finished: true })
     }
+    /// Returns `true` if this codec is a pure pass-through identity codec that copies input bytes unchanged to output.
+    fn is_identity(&self) -> bool {
+        false
+    }
     /// Returns `true` once the codec has cleanly finished its stream.
     fn is_finished(&self) -> bool;
     /// Resets the codec to its initial state for reuse on a new stream.
@@ -459,6 +463,9 @@ impl StreamCodec for IdentityCodec {
             self.finished = true;
         }
         Ok(CodecProgress { consumed: n, produced: n, finished: done })
+    }
+    fn is_identity(&self) -> bool {
+        true
     }
     fn is_finished(&self) -> bool {
         self.finished
@@ -3823,7 +3830,10 @@ mod inflate {
                 }
                 if !self.has_unconsumed_input() && !self.inner_eof {
                     self.pending_in.clear();
-                    (self.in_pos, self.current_in, self.cur_pos) = (0, None, 0);
+                    if let Some(cur) = self.current_in.take() {
+                        self.inner.recycle_data(cur);
+                    }
+                    (self.in_pos, self.cur_pos) = (0, 0);
                     self.pull_next_input_fallible(false)?;
                 }
                 let (from_pending, slice) = if self.in_pos < self.pending_in.len() {
@@ -3840,10 +3850,12 @@ mod inflate {
                         self.pending_in.clear();
                         self.in_pos = 0;
                     }
-                } else if let Some(ref cur) = self.current_in {
+                } else if self.current_in.is_some() {
                     self.cur_pos += p.consumed;
-                    if self.cur_pos >= cur.as_ref().len() {
-                        self.current_in = None;
+                    if self.cur_pos >= self.current_in.as_ref().map_or(0, |c| c.as_ref().len()) {
+                        if let Some(cur) = self.current_in.take() {
+                            self.inner.recycle_data(cur);
+                        }
                         self.cur_pos = 0;
                     }
                 }
@@ -3942,10 +3954,18 @@ mod inflate {
         fn size_hint(&self) -> SizeHint {
             crate::body::size_hint_done(self.done)
         }
+        fn recycle_data(&mut self, data: Self::Data) {
+            self.recycle_data_vec(data);
+        }
     }
     impl<B: Body, C, const OUT: usize> CodecBody<B, C, OUT> {
         pub(crate) const fn is_done(&self) -> bool {
             self.done
+        }
+        pub(crate) fn recycle_data_vec(&mut self, data: Vec<u8>) {
+            if data.capacity() >= self.scratch.capacity() {
+                self.scratch = data;
+            }
         }
     }
     /// Zero-cost wrapper around [`CodecBody`] that implements [`Body`] with [`super::CodecBodyError<B::Error>`]
@@ -3958,7 +3978,7 @@ mod inflate {
         }
     }
     macro_rules! impl_fallible_body_wrapper {
-        ($wrapper:ident, $inner:ident, $data:ty, $done:expr, $hint:expr) => {
+        ($wrapper:ident, $inner:ident, $data:ty, $done:expr, $hint:expr, $recycle:expr) => {
             impl<B, C, const OUT: usize> core::fmt::Debug for $wrapper<B, C, OUT>
             where
                 B: Body + core::fmt::Debug,
@@ -3997,11 +4017,21 @@ mod inflate {
                 fn size_hint(&self) -> SizeHint {
                     ($hint)(&self.0)
                 }
+                fn recycle_data(&mut self, data: Self::Data) {
+                    ($recycle)(&mut self.0, data);
+                }
             }
         };
     }
     pub(crate) use impl_fallible_body_wrapper;
-    impl_fallible_body_wrapper!(FallibleCodecBody, CodecBody, Vec<u8>, |inner: &CodecBody<B, C, OUT>| inner.done, |inner: &CodecBody<B, C, OUT>| if inner.done { SizeHint::with_exact(0) } else { SizeHint::default() });
+    impl_fallible_body_wrapper!(
+        FallibleCodecBody,
+        CodecBody,
+        Vec<u8>,
+        |inner: &CodecBody<B, C, OUT>| inner.done,
+        |inner: &CodecBody<B, C, OUT>| if inner.done { SizeHint::with_exact(0) } else { SizeHint::default() },
+        |inner: &mut CodecBody<B, C, OUT>, data: Vec<u8>| inner.recycle_data_vec(data)
+    );
     fn parse_content_encoding_with(header_value: &[u8], max_depth: usize, allowed: AllowedEncodings, mut push: impl FnMut(ContentEncoding)) -> Result<(), CE> {
         let mut count = 0usize;
         for part in header_value.split(|&b| b == b',') {
@@ -4436,6 +4466,9 @@ mod inflate {
             };
             res.map_err(|e| self.latch(e))
         }
+        fn is_identity(&self) -> bool {
+            self.latched_err.is_none() && matches!(&self.mode, DecoderMode::Single(layer) if matches!(layer.codec, LayerCodec::Identity(_)) && layer.guard.is_none())
+        }
         fn is_finished(&self) -> bool {
             if self.latched_err.is_some() {
                 return false;
@@ -4476,7 +4509,7 @@ pub use inflate::{parse_content_encoding, CodecBody, ContentEncodingDecoder, Fal
 #[cfg(feature = "deflate")]
 pub use inflate::{DeflateDecoder, GzipDecoder, ZlibDecoder};
 #[cfg(feature = "zstd")]
-pub use zstd::{ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES};
+pub use zstd::{ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, ZstdSharedDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES};
 #[cfg(any(feature = "brotli", feature = "zstd"))]
 #[inline(always)]
 fn copy_match_with_dict(ring: &RingWindow, dict: &[u8], frame_out_start: usize, op: usize, dist: usize, len: usize, output: &mut [u8]) {
@@ -4910,6 +4943,26 @@ mod deflate_enc {
         const fn max_dist(&self) -> u32 {
             1u32 << self.window_bits
         }
+        fn seed_window_history(&mut self, history_len: usize) {
+            let params = Lz77ProbeParams {
+                hash_shift: 32 - HASH_BITS as u32,
+                hash_mask: HASH_MASK,
+                prev_mask: WIN_MASK,
+                max_dist: self.max_dist(),
+                max_chain: self.level.max_chain(),
+                nice_match: self.level.nice_match(),
+                max_insert: history_len,
+            };
+            let is_fast = self.level.max_chain() <= 1;
+            let (head, prev) = self.hc.slices_mut(HASH_SIZE, if is_fast { 0 } else { WIN_SIZE });
+            if self.level.as_level() >= 6 {
+                DeflateHashChain::insert_range_slices::<false, false>(head, prev, &self.win, (0, history_len, 0), history_len, self.win_base, params);
+            } else if is_fast {
+                DeflateHashChain::insert_range_slices::<true, true>(head, prev, &self.win, (0, history_len, 0), history_len, self.win_base, params);
+            } else {
+                DeflateHashChain::insert_range_slices::<true, false>(head, prev, &self.win, (0, history_len, 0), history_len, self.win_base, params);
+            }
+        }
         /// Seeds the LZ77 history window and hash chain with the trailing `<= 2^window_bits` bytes of `dict` without emitting bytes.
         pub(super) fn seed_dictionary(&mut self, dict: &[u8]) {
             if self.level.is_none() || dict.is_empty() {
@@ -4918,59 +4971,103 @@ mod deflate_enc {
             let seed = &dict[dict.len().saturating_sub(self.max_dist() as usize)..];
             self.ensure_lz77_tables(4096);
             self.win[..seed.len()].copy_from_slice(seed);
-            let params = Lz77ProbeParams {
-                hash_shift: 32 - HASH_BITS as u32,
-                hash_mask: HASH_MASK,
-                prev_mask: WIN_MASK,
-                max_dist: self.max_dist(),
-                max_chain: self.level.max_chain(),
-                nice_match: self.level.nice_match(),
-                max_insert: seed.len(),
-            };
-            let is_fast = self.level.max_chain() <= 1;
-            let (head, prev) = self.hc.slices_mut(HASH_SIZE, if is_fast { 0 } else { WIN_SIZE });
-            if self.level.as_level() >= 6 {
-                DeflateHashChain::insert_range_slices::<false, false>(head, prev, &self.win, (0, seed.len(), 0), seed.len(), self.win_base, params);
-            } else if is_fast {
-                DeflateHashChain::insert_range_slices::<true, true>(head, prev, &self.win, (0, seed.len(), 0), seed.len(), self.win_base, params);
-            } else {
-                DeflateHashChain::insert_range_slices::<true, false>(head, prev, &self.win, (0, seed.len(), 0), seed.len(), self.win_base, params);
-            }
+            self.seed_window_history(seed.len());
             (self.pos, self.end, self.block_raw_start) = (seed.len(), seed.len(), seed.len());
         }
         fn materialize_buffered_to_lz77(&mut self, est_out: usize) {
             if self.win.len() < WIN_BUF_LEN {
                 let buffered_len = self.win.len();
+                let history_len = self.pos;
                 self.ensure_lz77_tables(est_out);
+                if history_len > 0 {
+                    self.seed_window_history(history_len);
+                }
                 self.end = buffered_len;
             }
+        }
+        #[inline(always)]
+        pub(super) fn can_buffer_without_output(&self, input_len: usize) -> bool {
+            !self.done
+                && !self.finished_encoding
+                && self.out_pos == self.out_buf.len()
+                && !self.level.is_none()
+                && self.level.as_level() < 6
+                && self.end == 0
+                && self.pos == 0
+                && self.win.len() < WIN_BUF_LEN
+                && self.win.len().saturating_add(input_len) <= 65_535
+        }
+        pub(super) fn sync_flush_to_sink<S: marbhttp_header_secure::ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), marbhttp_header_secure::websocket::WsFrameError> {
+            let p = self.flush_impl(&mut [], false).map_err(|_| marbhttp_header_secure::websocket::WsFrameError::CompressionFailed)?;
+            let _ = p;
+            if self.out_pos < self.out_buf.len() {
+                out.try_extend_from_slice(&self.out_buf[self.out_pos..])?;
+                self.out_buf.clear();
+                self.out_pos = 0;
+            }
+            self.done |= self.finished_encoding;
+            self.sync_flushing = false;
+            Ok(())
         }
         fn flush_impl(&mut self, output: &mut [u8], reset_history: bool) -> Result<CodecProgress, CE> {
             if self.done {
                 return Ok(CodecProgress { consumed: 0, produced: 0, finished: true });
             }
+            let mut produced = 0usize;
             if !self.finished_encoding && !self.sync_flushing {
-                if !self.win.is_empty() {
-                    if self.level.is_none() {
-                        self.emit_stored_block(false);
-                    } else {
-                        self.materialize_buffered_to_lz77(output.len().max(4096));
-                        if self.pos < self.end {
-                            self.encode_lz77(false, true, usize::MAX);
+                let lazy_uninit = self.end == 0 && self.pos == 0 && self.win.len() < WIN_BUF_LEN;
+                if lazy_uninit && !self.level.is_none() && self.level.as_level() < 6 {
+                    if self.win.is_empty() {
+                        self.emit_sync_marker();
+                    } else if self.win.len() < MIN_MATCH {
+                        self.emit_tiny_fixed_bits(&[], false);
+                        self.emit_sync_marker();
+                        if reset_history {
+                            self.win.clear();
+                        } else {
+                            let h = self.win.len();
+                            (self.pos, self.end, self.block_raw_start) = (h, h, h);
                         }
-                        if self.tok_len > 0 {
-                            self.flush_block(false);
+                    } else {
+                        let mut buf = core::mem::take(&mut self.win);
+                        produced = self.encode_oneshot_mode::<false>(&buf, output);
+                        if reset_history {
+                            buf.clear();
+                        } else {
+                            let max_d = self.max_dist() as usize;
+                            if buf.len() > max_d {
+                                buf.drain(..buf.len() - max_d);
+                            }
+                            let h = buf.len();
+                            (self.pos, self.end, self.block_raw_start) = (h, h, h);
+                        }
+                        self.win = buf;
+                    }
+                } else {
+                    if !self.win.is_empty() {
+                        if self.level.is_none() {
+                            self.emit_stored_block(false);
+                        } else {
+                            self.materialize_buffered_to_lz77(output.len().max(4096));
+                            if self.pos < self.end {
+                                self.encode_lz77(false, true, usize::MAX);
+                            }
+                            if self.tok_len > 0 {
+                                self.flush_block(false);
+                            }
                         }
                     }
-                }
-                self.emit_sync_marker();
-                if reset_history {
-                    self.advance_win_base();
-                    (self.pos, self.end, self.block_raw_start, self.misses) = (0, 0, 0, 0);
+                    self.emit_sync_marker();
+                    if reset_history {
+                        self.advance_win_base();
+                        (self.pos, self.end, self.block_raw_start, self.misses) = (0, 0, 0, 0);
+                    }
                 }
                 self.sync_flushing = true;
             }
-            let produced = self.drain_out(output);
+            if produced < output.len() {
+                produced += self.drain_out(&mut output[produced..]);
+            }
             let drained = self.out_pos == self.out_buf.len();
             if drained {
                 self.done |= self.finished_encoding;
@@ -5231,6 +5328,9 @@ mod deflate_enc {
             }
         }
         fn encode_oneshot(&mut self, input: &[u8], dst: &mut [u8]) -> usize {
+            self.encode_oneshot_mode::<true>(input, dst)
+        }
+        fn encode_oneshot_mode<const FINAL: bool>(&mut self, input: &[u8], dst: &mut [u8]) -> usize {
             let end = input.len();
             let hash_bits: u32 = match end {
                 ..=512 => 8,
@@ -5280,16 +5380,23 @@ mod deflate_enc {
                 };
                 let tok_len;
                 (pos, tok_len) = Self::lz77_scan_dispatch((is_fast, use_hash4), input, (pos, end, 1, raw_limit, scan_base), &mut self.hc, (tokens, 0), freqs, (params, &mut misses));
-                let is_final = pos == end;
+                let at_end = pos == end;
+                let is_final = FINAL && at_end;
                 if is_fast && freqs.match_count == 0 && (pos - block_start) >= 128 && (pos - block_start) <= MAX_STORED_BLOCK {
                     Self::emit_stored_block_to(&mut sink, &mut self.bit_buf, &mut self.bit_len, &input[block_start..pos], is_final);
                 } else {
                     freqs.lit[256] = 1;
                     Self::write_block(&mut sink, &mut self.bit_buf, &mut self.bit_len, &tokens[..tok_len], &input[block_start..pos], freqs, is_final);
                 }
-                if is_final {
-                    flush_bit_buf(&mut sink, &mut self.bit_buf, &mut self.bit_len);
-                    self.finished_encoding = true;
+                if at_end {
+                    if FINAL {
+                        flush_bit_buf(&mut sink, &mut self.bit_buf, &mut self.bit_len);
+                        self.finished_encoding = true;
+                    } else {
+                        put_bits(&mut sink, &mut self.bit_buf, &mut self.bit_len, 0, 3);
+                        flush_bit_buf(&mut sink, &mut self.bit_buf, &mut self.bit_len);
+                        super::BitOut::push_slice(&mut sink, &[0x00, 0x00, 0xFF, 0xFF]);
+                    }
                 }
             }
             sink.pos
@@ -5378,13 +5485,16 @@ mod deflate_enc {
             }
             self.finish_drain(output, out_pos, in_pos)
         }
-        fn emit_tiny_fixed_block(&mut self, tail: &[u8], output: &mut [u8], out_pos: usize, consumed: usize) -> CodecProgress {
-            put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b011, 3);
+        fn emit_tiny_fixed_bits(&mut self, tail: &[u8], is_final: bool) {
+            put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, 0b010 | u32::from(is_final), 3);
             for &b in self.win.iter().chain(tail.iter()) {
                 let s = usize::from(b);
                 put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.codes[s]), FIXED_LITLEN.lens[s]);
             }
             put_bits(&mut self.out_buf, &mut self.bit_buf, &mut self.bit_len, u32::from(FIXED_LITLEN.codes[256]), FIXED_LITLEN.lens[256]);
+        }
+        fn emit_tiny_fixed_block(&mut self, tail: &[u8], output: &mut [u8], out_pos: usize, consumed: usize) -> CodecProgress {
+            self.emit_tiny_fixed_bits(tail, true);
             self.flush_bits();
             self.win.clear();
             self.finished_encoding = true;
@@ -5473,7 +5583,9 @@ mod deflate_enc {
         fn reset(&mut self) {
             if self.level.is_none() || self.win.len() < WIN_BUF_LEN {
                 self.win.clear();
-                self.win_base = 1;
+                if self.hc.is_empty() {
+                    self.win_base = 1;
+                }
             } else {
                 self.advance_win_base();
             }
@@ -5873,6 +5985,9 @@ mod deflate {
         fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
             super::inflate::dispatch_codec!(&mut self.inner, EncoderInner, sync_flush(output))
         }
+        fn is_identity(&self) -> bool {
+            matches!(self.inner, EncoderInner::Identity(_))
+        }
         fn is_finished(&self) -> bool {
             super::inflate::dispatch_codec!(&self.inner, EncoderInner, is_finished())
         }
@@ -5976,8 +6091,45 @@ mod std_io {
             (self.out_pos, self.out_len) = (0, 0);
             Ok(())
         }
+        fn write_all_or_spill(&mut self, data: &[u8]) -> io::Result<()> {
+            let mut pos = 0;
+            while pos < data.len() {
+                match self.writer.write(&data[pos..]) {
+                    Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write codec output")),
+                    Ok(n) => pos += n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if e.kind() == ErrorKind::WouldBlock {
+                            let rem = &data[pos..];
+                            self.ensure_out();
+                            if self.out.len() < rem.len() {
+                                self.out.resize(rem.len(), 0);
+                            }
+                            self.out[..rem.len()].copy_from_slice(rem);
+                            (self.out_pos, self.out_len) = (0, rem.len());
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        }
         fn drain_loop(&mut self, stall_kind: ErrorKind, mark_synced: bool, mut step: impl FnMut(&mut C, &mut [u8]) -> Result<CodecProgress, CodecError>) -> io::Result<()> {
             self.flush_pending()?;
+            if self.out.is_empty() {
+                let mut stack = [0u8; 512];
+                let p = step(&mut self.codec, &mut stack).map_err(invalid_data)?;
+                if p.finished && mark_synced {
+                    self.synced = true;
+                }
+                if p.produced > 0 {
+                    self.write_all_or_spill(&stack[..p.produced])?;
+                }
+                if p.finished {
+                    return Ok(());
+                }
+                bail_if!(p.produced == 0, io::Error::new(stall_kind, CodecError::UnexpectedEof));
+            }
             self.ensure_out();
             loop {
                 let p = step(&mut self.codec, &mut self.out).map_err(invalid_data)?;
@@ -6006,7 +6158,33 @@ mod std_io {
             if buf.is_empty() {
                 return Ok(0);
             }
+            if self.out_pos == self.out_len && self.codec.is_identity() && !self.codec.is_finished() {
+                let n = self.writer.write(buf)?;
+                if n > 0 {
+                    self.synced = false;
+                }
+                return Ok(n);
+            }
             self.flush_pending()?;
+            if self.out.is_empty() && buf.len() <= 512 {
+                let mut stack = [0u8; 512];
+                let p = self.codec.process(buf, &mut stack, false).map_err(invalid_data)?;
+                if p.consumed > 0 {
+                    self.synced = false;
+                }
+                if p.produced > 0
+                    && let Err(e) = self.write_all_or_spill(&stack[..p.produced])
+                {
+                    if p.consumed > 0 && e.kind() == ErrorKind::WouldBlock {
+                        return Ok(p.consumed);
+                    }
+                    return Err(e);
+                }
+                if p.consumed > 0 {
+                    return Ok(p.consumed);
+                }
+                bail_if!(p.produced == 0, io::Error::new(ErrorKind::WriteZero, CodecError::AlreadyFinished));
+            }
             self.ensure_out();
             loop {
                 let p = self.codec.process(buf, &mut self.out, false).map_err(invalid_data)?;
@@ -6029,8 +6207,39 @@ mod std_io {
             }
         }
         fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-            if bufs.iter().all(|b| b.is_empty()) {
+            let mut total_in = 0usize;
+            let mut non_empty = 0usize;
+            for b in bufs {
+                if !b.is_empty() {
+                    total_in = total_in.saturating_add(b.len());
+                    non_empty += 1;
+                }
+            }
+            if non_empty == 0 {
                 return Ok(0);
+            }
+            if self.out_pos == self.out_len && self.codec.is_identity() && !self.codec.is_finished() {
+                if non_empty == 1 {
+                    let slice = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b);
+                    let n = self.writer.write(slice)?;
+                    if n > 0 {
+                        self.synced = false;
+                    }
+                    return Ok(n);
+                }
+                if self.out.is_empty() && total_in <= 512 {
+                    let mut stack = [0u8; 512];
+                    let mut pos = 0;
+                    for b in bufs {
+                        stack[pos..pos + b.len()].copy_from_slice(b);
+                        pos += b.len();
+                    }
+                    self.synced = false;
+                    if let Err(e) = self.write_all_or_spill(&stack[..pos]) {
+                        return if e.kind() == ErrorKind::WouldBlock { Ok(pos) } else { Err(e) };
+                    }
+                    return Ok(pos);
+                }
             }
             self.flush_pending()?;
             self.ensure_out();
@@ -6257,12 +6466,37 @@ mod std_io {
             if self.prepare_read()? {
                 return Ok(0);
             }
-            const CHUNK: usize = 8192;
+            const MIN_CHUNK: usize = 8192;
+            const MAX_CHUNK: usize = 65536;
             let start = out.len();
             let mut written = start;
             loop {
                 if written == out.len() {
-                    out.resize(written.saturating_add(CHUNK), 0);
+                    let cap = out.capacity();
+                    if cap > written {
+                        out.resize(cap, 0);
+                    } else if written > start {
+                        let mut probe = [0u8; 256];
+                        match self.step_read(&mut probe) {
+                            Ok((produced, finished)) => {
+                                if produced > 0 {
+                                    let extra = (written - start) / 2;
+                                    let grow = extra.clamp(MIN_CHUNK, MAX_CHUNK).max(produced);
+                                    out.reserve(grow);
+                                    out.extend_from_slice(&probe[..produced]);
+                                    written += produced;
+                                }
+                                if finished {
+                                    self.check_trailing_eof()?;
+                                    return Ok(written - start);
+                                }
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        out.resize(written.saturating_add(MIN_CHUNK), 0);
+                    }
                 }
                 match self.step_read(&mut out[written..]) {
                     Ok((produced, finished)) => {
@@ -6317,6 +6551,9 @@ macro_rules! impl_delegate_stream_codec {
                     self.inner.$sf(output)
                 }
             )?
+            fn is_identity(&self) -> bool {
+                self.inner.is_identity()
+            }
             fn is_finished(&self) -> bool {
                 self.inner.is_finished()
             }
@@ -6332,7 +6569,7 @@ mod rfc9842 {
     use super::{BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, DCB_MAGIC};
     use super::{CodecError as CE, CodecProgress, CompressionLevel, StreamCodec};
     #[cfg(feature = "zstd")]
-    use super::{ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DCZ_MAGIC};
+    use super::{ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, ZstdSharedDictionary, DCZ_MAGIC};
     use marbhttp_header_secure::bail_if;
     fn write_prefix<const N: usize>(hdr: &[u8; N], pos: &mut u8, output: &mut [u8]) -> usize {
         let p = usize::from(*pos);
@@ -6382,6 +6619,9 @@ mod rfc9842 {
         fn sync_flush(&mut self, output: &mut [u8]) -> Result<CodecProgress, CE> {
             self.drive_after_prefix(output, |inner, out| inner.sync_flush(out))
         }
+        fn is_identity(&self) -> bool {
+            false
+        }
         fn is_finished(&self) -> bool {
             usize::from(self.hdr_pos) == N && self.inner.is_finished()
         }
@@ -6411,6 +6651,9 @@ mod rfc9842 {
             }
             let p = self.inner.process(&input[hdr_in..], output, is_eof).inspect_err(|&e| self.latched = Some(e))?;
             Ok(CodecProgress { consumed: hdr_in + p.consumed, produced: p.produced, finished: p.finished })
+        }
+        fn is_identity(&self) -> bool {
+            false
         }
         fn is_finished(&self) -> bool {
             usize::from(self.hdr_pos) == N && self.inner.is_finished()
@@ -6478,7 +6721,7 @@ mod rfc9842 {
     pub use dcb::{DcbDecoder, DcbEncoder};
     #[cfg(feature = "zstd")]
     mod dcz {
-        use super::{build_prefixed_hdr, extract_sha256, CompressionLevel, PrefixedDecoder, PrefixedEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, CE, DCZ_MAGIC};
+        use super::{build_prefixed_hdr, extract_sha256, CompressionLevel, PrefixedDecoder, PrefixedEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, ZstdSharedDictionary, CE, DCZ_MAGIC};
         /// Streaming RFC 9842 §5 Dictionary-Compressed Zstandard (`dcz`) encoder emitting the 40-byte skippable-frame magic + SHA-256 dictionary hash header followed by a dictionary-compressed Zstd frame.
         #[derive(Clone, Debug)]
         pub struct DczEncoder {
@@ -6494,6 +6737,10 @@ mod rfc9842 {
                 let dict = ZstdEncoderDictionary::new(dict_bytes)?;
                 let sha = crate::digest::Sha256::digest(dict_bytes);
                 Ok(Self::from_dictionary_and_sha256(dict, sha, level))
+            }
+            /// Creates a new RFC 9842 `dcz` encoder from a reusable [`ZstdSharedDictionary`] and `level` without rehashing or rebuilding dictionary tables per request.
+            pub fn from_shared_dictionary(dict: ZstdSharedDictionary, level: CompressionLevel) -> Self {
+                Self::from_dictionary_and_sha256(dict.encoder_dictionary(), dict.sha256(), level)
             }
             /// Creates a new RFC 9842 `dcz` encoder from a prebuilt [`ZstdEncoderDictionary`] and its SHA-256 hash.
             pub fn from_dictionary_and_sha256(dict: ZstdEncoderDictionary, dict_sha256: [u8; 32], level: CompressionLevel) -> Self {
@@ -6517,6 +6764,14 @@ mod rfc9842 {
                 let dict = ZstdDecoderDictionary::new(dict_bytes)?;
                 let sha = crate::digest::Sha256::digest(dict_bytes);
                 Ok(Self::from_dictionary_and_sha256(dict, sha, super::super::DEFAULT_MAX_ZSTD_WINDOW_BYTES))
+            }
+            /// Creates a new RFC 9842 `dcz` decoder from a reusable [`ZstdSharedDictionary`] without rehashing or reparsing dictionary tables per request.
+            pub fn from_shared_dictionary(dict: ZstdSharedDictionary) -> Self {
+                Self::from_shared_dictionary_with_max_window(dict, super::super::DEFAULT_MAX_ZSTD_WINDOW_BYTES)
+            }
+            /// Creates a new RFC 9842 `dcz` decoder from a reusable [`ZstdSharedDictionary`] and explicit `max_window_bytes`.
+            pub fn from_shared_dictionary_with_max_window(dict: ZstdSharedDictionary, max_window_bytes: usize) -> Self {
+                Self::from_dictionary_and_sha256(dict.decoder_dictionary(), dict.sha256(), max_window_bytes)
             }
             /// Creates a new RFC 9842 `dcz` decoder from a prebuilt [`ZstdDecoderDictionary`], its SHA-256 hash, and a maximum window size in bytes.
             pub fn from_dictionary_and_sha256(dict: ZstdDecoderDictionary, dict_sha256: [u8; 32], max_window_bytes: usize) -> Self {
@@ -6565,6 +6820,7 @@ pub mod ws_deflate {
     #[derive(Clone, Debug)]
     pub struct WsRawDeflateCompressor {
         encoder: DeflateEncoder,
+        scratch: alloc::vec::Vec<u8>,
     }
 
     impl Default for WsRawDeflateCompressor {
@@ -6596,7 +6852,7 @@ pub mod ws_deflate {
         /// Creates a new WebSocket raw DEFLATE compressor with explicit [`CompressionLevel`] and `window_bits` (`8..=15`, clamped).
         #[inline]
         pub fn with_level_and_window_bits(level: CompressionLevel, window_bits: u8) -> Self {
-            Self { encoder: DeflateEncoder::with_level_and_window_bits(level, window_bits) }
+            Self { encoder: DeflateEncoder::with_level_and_window_bits(level, window_bits), scratch: alloc::vec::Vec::new() }
         }
 
         /// Creates a new WebSocket raw DEFLATE compressor configured from a negotiated [`PerMessageDeflateConfig`] and [`WsRole`].
@@ -6626,12 +6882,23 @@ pub mod ws_deflate {
 
     impl WsDeflateCompressor for WsRawDeflateCompressor {
         fn compress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
-            let mut scratch = [0u8; WS_DEFLATE_SCRATCH_LEN];
+            if input.is_empty() {
+                return Ok(());
+            }
+            if self.encoder.can_buffer_without_output(input.len()) {
+                let prog = self.encoder.process(input, &mut [], false).map_err(|_| WsFrameError::CompressionFailed)?;
+                if prog.consumed == input.len() {
+                    return Ok(());
+                }
+            }
+            if self.scratch.len() < WS_DEFLATE_SCRATCH_LEN {
+                self.scratch.resize(WS_DEFLATE_SCRATCH_LEN, 0);
+            }
             let mut in_pos = 0usize;
             while in_pos < input.len() {
-                let prog = self.encoder.process(&input[in_pos..], &mut scratch, false).map_err(|_| WsFrameError::CompressionFailed)?;
+                let prog = self.encoder.process(&input[in_pos..], &mut self.scratch, false).map_err(|_| WsFrameError::CompressionFailed)?;
                 if prog.produced > 0 {
-                    out.try_extend_from_slice(&scratch[..prog.produced])?;
+                    out.try_extend_from_slice(&self.scratch[..prog.produced])?;
                 }
                 in_pos += prog.consumed;
                 if prog.consumed == 0 && prog.produced == 0 {
@@ -6642,19 +6909,7 @@ pub mod ws_deflate {
         }
 
         fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), WsFrameError> {
-            let mut scratch = [0u8; WS_DEFLATE_SCRATCH_LEN];
-            loop {
-                let prog = self.encoder.sync_flush(&mut scratch).map_err(|_| WsFrameError::CompressionFailed)?;
-                if prog.produced > 0 {
-                    out.try_extend_from_slice(&scratch[..prog.produced])?;
-                }
-                if prog.finished {
-                    return Ok(());
-                }
-                if prog.produced == 0 {
-                    return Err(WsFrameError::CompressionFailed);
-                }
-            }
+            self.encoder.sync_flush_to_sink(out)
         }
 
         #[inline]
@@ -6667,6 +6922,8 @@ pub mod ws_deflate {
     #[derive(Clone, Debug)]
     pub struct WsRawDeflateDecompressor {
         decoder: DeflateDecoder,
+        scratch: alloc::vec::Vec<u8>,
+        drained: bool,
     }
 
     impl Default for WsRawDeflateDecompressor {
@@ -6686,7 +6943,7 @@ pub mod ws_deflate {
         /// Creates a new WebSocket raw DEFLATE decompressor with an LZ77 sliding window of `2^window_bits` bytes (`8..=15`, clamped).
         #[inline]
         pub fn with_window_bits(window_bits: u8) -> Self {
-            Self { decoder: DeflateDecoder::with_window_bits(window_bits) }
+            Self { decoder: DeflateDecoder::with_window_bits(window_bits), scratch: alloc::vec::Vec::new(), drained: true }
         }
 
         /// Creates a new WebSocket raw DEFLATE decompressor configured from a negotiated [`PerMessageDeflateConfig`] and [`WsRole`].
@@ -6704,15 +6961,22 @@ pub mod ws_deflate {
 
     impl WsDeflateDecompressor for WsRawDeflateDecompressor {
         fn decompress_chunk<S: ByteSink + ?Sized>(&mut self, input: &[u8], out: &mut S) -> Result<(), WsFrameError> {
-            let mut scratch = [0u8; WS_DEFLATE_SCRATCH_LEN];
+            if input.is_empty() {
+                return Ok(());
+            }
+            if self.scratch.len() < WS_DEFLATE_SCRATCH_LEN {
+                self.scratch.resize(WS_DEFLATE_SCRATCH_LEN, 0);
+            }
+            self.drained = false;
             let mut in_pos = 0usize;
             loop {
-                let prog = self.decoder.process(&input[in_pos..], &mut scratch, false).map_err(|_| WsFrameError::DecompressionFailed)?;
+                let prog = self.decoder.process(&input[in_pos..], &mut self.scratch, false).map_err(|_| WsFrameError::DecompressionFailed)?;
                 if prog.produced > 0 {
-                    out.try_extend_from_slice(&scratch[..prog.produced])?;
+                    out.try_extend_from_slice(&self.scratch[..prog.produced])?;
                 }
                 in_pos += prog.consumed;
                 if in_pos >= input.len() && prog.produced == 0 {
+                    self.drained = true;
                     return Ok(());
                 }
                 if prog.consumed == 0 && prog.produced == 0 {
@@ -6722,15 +6986,20 @@ pub mod ws_deflate {
         }
 
         fn finish_message<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<(), WsFrameError> {
-            let mut scratch = [0u8; WS_DEFLATE_SCRATCH_LEN];
-            loop {
-                let prog = self.decoder.process(&[], &mut scratch, false).map_err(|_| WsFrameError::DecompressionFailed)?;
-                if prog.produced > 0 {
-                    out.try_extend_from_slice(&scratch[..prog.produced])?;
+            if !self.drained {
+                if self.scratch.len() < WS_DEFLATE_SCRATCH_LEN {
+                    self.scratch.resize(WS_DEFLATE_SCRATCH_LEN, 0);
                 }
-                if prog.produced == 0 {
-                    break;
+                loop {
+                    let prog = self.decoder.process(&[], &mut self.scratch, false).map_err(|_| WsFrameError::DecompressionFailed)?;
+                    if prog.produced > 0 {
+                        out.try_extend_from_slice(&self.scratch[..prog.produced])?;
+                    }
+                    if prog.produced == 0 {
+                        break;
+                    }
                 }
+                self.drained = true;
             }
             if self.decoder.is_finished() {
                 self.decoder.reset();
@@ -6745,6 +7014,7 @@ pub mod ws_deflate {
         #[inline]
         fn reset(&mut self) {
             self.decoder.reset();
+            self.drained = true;
         }
     }
 

@@ -54,7 +54,7 @@ pub use crate::codec::{BrotliDecoder, BrotliEncoder, BrotliSharedDictionary, Dcb
 #[cfg(feature = "std")]
 pub use crate::codec::{CodecReader, CodecWriter};
 #[cfg(feature = "zstd")]
-pub use crate::codec::{DczDecoder, DczEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES};
+pub use crate::codec::{DczDecoder, DczEncoder, ZstdDecoder, ZstdDecoderDictionary, ZstdEncoder, ZstdEncoderDictionary, ZstdSharedDictionary, DEFAULT_MAX_ZSTD_DICT_BYTES};
 #[cfg(feature = "deflate")]
 pub use crate::codec::{DeflateDecoder, DeflateEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder};
 #[cfg(feature = "alloc")]
@@ -2621,10 +2621,6 @@ fn incomplete_err_rt<E: From<BE>>(chk: bool, r: u64, d: u64) -> E {
     E::from(if chk && overhead_exceeded(r, d) { BE::OverheadTooLarge } else { BE::Incomplete })
 }
 #[inline(always)]
-fn incomplete_err<const CHK: bool, E: From<BE>>(r: u64, d: u64) -> E {
-    incomplete_err_rt(CHK, r, d)
-}
-#[inline(always)]
 fn is_zero_chunk_hdr(rem: &[u8]) -> bool {
     rem.len() >= 3 && rem[0] == b'0' && starts_with_crlf(&rem[1..])
 }
@@ -2884,29 +2880,32 @@ impl UniformChunkMatcher {
         (de, w)
     }
     #[inline(always)]
-    fn try_copy_n<const N: usize, const CHECK_LIMIT: bool>(self, buf: &mut [u8], de: usize, w: usize, sz: usize, rem_max: &mut u64) -> Option<(usize, usize)> {
-        let (span, dec) = (self.step * N, (sz as u64) * (N as u64));
-        if buf.len() - de < span + 2 || (CHECK_LIMIT && dec > *rem_max) || !self.matches_n::<N>(&buf[de..de + span]) {
+    fn try_copy_n<const N: usize>(self, buf: &mut [u8], de: usize, limit_de: usize, w: usize, sz: usize, rem_max: &mut u64) -> Option<(usize, usize)> {
+        let span = self.step * N;
+        if limit_de - de < span || !self.matches_n::<N>(&buf[de..de + span]) {
             return None;
         }
-        *rem_max -= dec;
+        *rem_max -= (sz as u64) * (N as u64);
         Some(Self::copy_n::<N>(buf, de, w, self.p0, self.step, sz))
     }
-    #[inline(always)]
-    fn scan_uniform_run_in_place<const CHECK_LIMIT: bool>(self, buf: &mut [u8], mut de: usize, mut w: usize, sz: usize, rem_max: &mut u64) -> (usize, usize) {
+    #[inline(never)]
+    fn scan_uniform_run_in_place(self, buf: &mut [u8], mut de: usize, mut w: usize, sz: usize, rem_max: &mut u64) -> (usize, usize) {
         if !self.valid_step(sz) {
             return (de, w);
         }
-        while let Some(next) = self.try_copy_n::<8, CHECK_LIMIT>(buf, de, w, sz, rem_max) {
+        let avail_chunks = (buf.len() - de).saturating_sub(2) / self.step;
+        let max_chunks = if ((buf.len() - de) as u64) <= *rem_max { avail_chunks } else { avail_chunks.min((*rem_max / (sz as u64)).min(usize::MAX as u64) as usize) };
+        let limit_de = de + max_chunks * self.step;
+        while let Some(next) = self.try_copy_n::<8>(buf, de, limit_de, w, sz, rem_max) {
             (de, w) = next;
         }
-        if let Some(next) = self.try_copy_n::<4, CHECK_LIMIT>(buf, de, w, sz, rem_max) {
+        if let Some(next) = self.try_copy_n::<4>(buf, de, limit_de, w, sz, rem_max) {
             (de, w) = next;
         }
-        if let Some(next) = self.try_copy_n::<2, CHECK_LIMIT>(buf, de, w, sz, rem_max) {
+        if let Some(next) = self.try_copy_n::<2>(buf, de, limit_de, w, sz, rem_max) {
             (de, w) = next;
         }
-        if let Some(next) = self.try_copy_n::<1, CHECK_LIMIT>(buf, de, w, sz, rem_max) {
+        if let Some(next) = self.try_copy_n::<1>(buf, de, limit_de, w, sz, rem_max) {
             (de, w) = next;
         }
         (de, w)
@@ -2968,10 +2967,18 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
     }
 }
 #[inline(never)]
+fn decode_chunked_driver_checked_core<'a>(buf: &'a [u8], cfg: (u64, usize, usize, bool), on_data: &mut dyn FnMut(&'a [u8])) -> Result<SlowChunkEnd, BE> {
+    decode_chunked_driver::<true, SlowChunkEnd, BE>(buf, cfg, on_data, SlowChunkEnd::Empty, |_, pos, dec| Ok(SlowChunkEnd::Trailers(pos, dec)))
+}
+#[inline(always)]
 fn decode_chunked_driver_checked<'a, Out, E: From<BE>>(
-    buf: &'a [u8], cfg: (u64, usize, usize, bool), on_data: impl FnMut(&'a [u8]), on_empty: &mut dyn FnMut(usize) -> Out, on_trl: &mut dyn FnMut(&'a [u8], usize, u64) -> Result<Out, E>,
+    buf: &'a [u8], cfg: (u64, usize, usize, bool), mut on_data: impl FnMut(&'a [u8]), on_empty: &mut dyn FnMut(usize) -> Out, on_trl: &mut dyn FnMut(&'a [u8], usize, u64) -> Result<Out, E>,
 ) -> Result<Out, E> {
-    decode_chunked_driver::<true, Out, E>(buf, cfg, on_data, on_empty, on_trl)
+    match decode_chunked_driver_checked_core(buf, cfg, &mut on_data) {
+        Ok(SlowChunkEnd::Empty(end)) => Ok(on_empty(end)),
+        Ok(SlowChunkEnd::Trailers(pos, dec)) => on_trl(buf, pos, dec),
+        Err(e) => Err(E::from(e)),
+    }
 }
 #[inline(always)]
 fn dispatch_chunked<'a, Out, P: BodyPolicy>(
@@ -3632,7 +3639,7 @@ impl ChunkedPullCore {
     #[inline(always)]
     fn in_place_size_loop<const CHK: bool, const ONESHOT: bool, P: BodyPolicy>(&mut self, buf: &mut [u8], rw: (usize, usize), policy: &P) -> Result<InPlaceLoopOut, P::Error> {
         let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
-        match self.in_place_size_loop_core::<CHK, ONESHOT>(buf, rw, (mb, me, st, max_ext_total)).map_err(P::Error::from)? {
+        match self.in_place_size_loop_core(CHK, ONESHOT, buf, rw, (mb, me, st, max_ext_total)).map_err(P::Error::from)? {
             InPlaceCoreOut::Step(step) => Ok(InPlaceLoopOut::Step(step)),
             InPlaceCoreOut::Trailers { w, read, ds } => Ok(InPlaceLoopOut::Trailers { w, read, ds }),
             InPlaceCoreOut::OneshotTrailers { w, ds, tot } => {
@@ -3642,26 +3649,26 @@ impl ChunkedPullCore {
         }
     }
     #[inline(always)]
-    fn finish_in_place_end<const ONESHOT: bool>(&mut self, base: u64, tot: u64, written: usize, ts: usize, end: usize) -> InPlaceCoreOut {
-        if !ONESHOT {
+    fn finish_in_place_end(&mut self, oneshot: bool, base: u64, tot: u64, written: usize, ts: usize, end: usize) -> InPlaceCoreOut {
+        if !oneshot {
             (self.read, self.total, self.budget_bytes, self.state) = (base + end as u64, tot, 0, PS::Done);
         }
         InPlaceCoreOut::Step(InPlaceStep::End { written, consumed: end, trailers_start: ts, trailers_end: ts })
     }
     #[inline(never)]
-    fn in_place_size_loop_core<const CHK: bool, const ONESHOT: bool>(&mut self, buf: &mut [u8], (sr, sw): (usize, usize), (mb, me, st, max_ext_total): (u64, usize, bool, usize)) -> Result<InPlaceCoreOut, BE> {
+    fn in_place_size_loop_core(&mut self, chk: bool, oneshot: bool, buf: &mut [u8], (sr, sw): (usize, usize), (mb, me, st, max_ext_total): (u64, usize, bool, usize)) -> Result<InPlaceCoreOut, BE> {
         let (len, base, mut read, mut w, mut rem_max, mut rem_ext_total) = (
             buf.len(),
-            if ONESHOT { 0 } else { self.read - sr as u64 },
+            if oneshot { 0 } else { self.read - sr as u64 },
             sr,
             sw,
-            if ONESHOT { mb } else { mb.saturating_sub(self.total) },
-            if ONESHOT { max_ext_total } else { max_ext_total.saturating_sub(self.budget_bytes as usize) },
+            if oneshot { mb } else { mb.saturating_sub(self.total) },
+            if oneshot { max_ext_total } else { max_ext_total.saturating_sub(self.budget_bytes as usize) },
         );
-        macro_rules! set { ($($f:ident = $v:expr),*) => { if !ONESHOT { $(self.$f = $v;)* } }; }
+        macro_rules! set { ($($f:ident = $v:expr),*) => { if !oneshot { $(self.$f = $v;)* } }; }
         macro_rules! chk_ovh {
             ($r:expr, $d:expr) => {
-                bail_if!(CHK && overhead_exceeded($r, $d), BE::OverheadTooLarge);
+                bail_if!(chk && overhead_exceeded($r, $d), BE::OverheadTooLarge);
             };
         }
         loop {
@@ -3670,19 +3677,20 @@ impl ChunkedPullCore {
             let (sz, ds) = if let Some((sz, hdr, n_hex, ext)) = parse_chunk_hdr_fast(rem, me.min(rem_ext_total)) {
                 if ext != 0 {
                     rem_ext_total -= ext;
-                    if !ONESHOT {
+                    if !oneshot {
                         self.add_ext_budget(ext);
                     }
                 } else {
-                    fast_u = UniformChunkMatcher::try_new::<CHK>(rem, n_hex, sz, base + read as u64, mb - rem_max);
+                    fast_u =
+                        if chk { UniformChunkMatcher::try_new::<true>(rem, n_hex, sz, base + read as u64, mb - rem_max) } else { UniformChunkMatcher::try_new::<false>(rem, n_hex, sz, base + read as u64, mb - rem_max) };
                 }
                 (sz as u64, read + hdr)
             } else if is_zero_chunk_end(rem) {
                 let (ds, end, tot) = (read + 3, read + 5, mb - rem_max);
                 chk_ovh!(base + end as u64, tot);
-                return Ok(self.finish_in_place_end::<ONESHOT>(base, tot, w, ds, end));
+                return Ok(self.finish_in_place_end(oneshot, base, tot, w, ds, end));
             } else {
-                let parsed = if ONESHOT {
+                let parsed = if oneshot {
                     parse_chunk_size_fallback(rem, me.min(rem_ext_total), st).map(|(sz, a, ext)| {
                         rem_ext_total = rem_ext_total.saturating_sub(ext);
                         (sz, a)
@@ -3698,7 +3706,7 @@ impl ChunkedPullCore {
                         set!(read = base + read as u64, total = mb - rem_max);
                         bail_if!(e != BE::Incomplete, e);
                         chk_ovh!(base + len as u64, mb - rem_max);
-                        return if ONESHOT { Err(BE::Incomplete) } else { Ok(InPlaceCoreOut::Step(InPlaceStep::Incomplete { written: w, consumed: read })) };
+                        return if oneshot { Err(BE::Incomplete) } else { Ok(InPlaceCoreOut::Step(InPlaceStep::Incomplete { written: w, consumed: read })) };
                     }
                 }
             };
@@ -3711,9 +3719,9 @@ impl ChunkedPullCore {
                 if starts_with_crlf(&buf[ds..]) {
                     let end = ds + 2;
                     chk_ovh!(base + end as u64, tot);
-                    return Ok(self.finish_in_place_end::<ONESHOT>(base, tot, w, ds, end));
+                    return Ok(self.finish_in_place_end(oneshot, base, tot, w, ds, end));
                 }
-                if ONESHOT {
+                if oneshot {
                     return Ok(InPlaceCoreOut::OneshotTrailers { w, ds, tot });
                 }
                 set!(read = base + read as u64, total = tot, trailer_cursor = 0, trailer_count = 0, budget_bytes = 0, remaining = 0, state = PS::Trailers);
@@ -3722,7 +3730,7 @@ impl ChunkedPullCore {
             let av = len - ds;
             if sz > av as u64 {
                 bail_if!(usize::try_from(sz).is_err(), BE::ChunkSizeOverflow);
-                bail_if!(ONESHOT, incomplete_err::<CHK, BE>(ds as u64, mb - rem_max));
+                bail_if!(oneshot, incomplete_err_rt::<BE>(chk, ds as u64, mb - rem_max));
                 if av > 0 && ds != w {
                     buf.copy_within(ds..len, w);
                 }
@@ -3737,9 +3745,14 @@ impl ChunkedPullCore {
             }
             (w, rem_max) = (w + szu, rem_max - sz);
             if let Some(m) = fast_u {
-                (de, w) = if ((len - de) as u64) <= rem_max { m.scan_uniform_run_in_place::<false>(buf, de, w, szu, &mut rem_max) } else { m.scan_uniform_run_in_place::<true>(buf, de, w, szu, &mut rem_max) };
-                if UniformChunkMatcher::match_crlf_zero_end::<CHK, BE>(&buf[de..], base + de as u64, mb - rem_max)? {
-                    return Ok(self.finish_in_place_end::<ONESHOT>(base, mb - rem_max, w, de + 5, de + 7));
+                (de, w) = m.scan_uniform_run_in_place(buf, de, w, szu, &mut rem_max);
+                let matched = if chk {
+                    UniformChunkMatcher::match_crlf_zero_end::<true, BE>(&buf[de..], base + de as u64, mb - rem_max)?
+                } else {
+                    UniformChunkMatcher::match_crlf_zero_end::<false, BE>(&buf[de..], base + de as u64, mb - rem_max)?
+                };
+                if matched {
+                    return Ok(self.finish_in_place_end(oneshot, base, mb - rem_max, w, de + 5, de + 7));
                 }
             }
             read = if starts_with_crlf(&buf[de..]) {
@@ -3753,11 +3766,11 @@ impl ChunkedPullCore {
                         chk_ovh!(base + de as u64, tot);
                         bail_if!(!inc, BE::MissingChunkTerminator);
                         chk_ovh!(base + len as u64, tot);
-                        return if ONESHOT { Err(BE::Incomplete) } else { Ok(InPlaceCoreOut::Step(InPlaceStep::Incomplete { written: w, consumed: de })) };
+                        return if oneshot { Err(BE::Incomplete) } else { Ok(InPlaceCoreOut::Step(InPlaceStep::Incomplete { written: w, consumed: de })) };
                     }
                 }
             };
-            if CHK && overhead_exceeded(base + read as u64, mb - rem_max) {
+            if chk && overhead_exceeded(base + read as u64, mb - rem_max) {
                 set!(read = base + read as u64, total = mb - rem_max);
                 return Err(BE::OverheadTooLarge);
             }
